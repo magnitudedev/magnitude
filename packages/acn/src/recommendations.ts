@@ -94,11 +94,14 @@ const reaches = (rung: Rung, tokensPerSecond: number): boolean =>
 
 const isTwoBit = (name: string): boolean => /(?:^|[-_])I?Q2(?:$|[-_])/i.test(name)
 const isNativeFp4 = (name: string): boolean => /(?:^|[-_])(?:NVFP4|MXFP4)(?:$|[-_])/i.test(name)
-const isIstaRepository = (repository: string): boolean => repository.toLowerCase().startsWith("ista-daslab/")
+const isGsqRcoRepository = (repository: string): boolean => {
+  const lower = repository.toLowerCase()
+  return lower.startsWith("ista-daslab/") || lower.includes("-gsq-rco-")
+}
 
 const rungTier = (rung: Rung): number => {
   const { repository, name } = rung.quant
-  if (isIstaRepository(repository) && isTwoBit(name)) return 0
+  if (isGsqRcoRepository(repository) && isTwoBit(name)) return 0
   if (isNativeFp4(name)) return 1
   if (isTwoBit(name)) return 2
   return 3

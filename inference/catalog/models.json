@@ -905,7 +905,7 @@
       "displayName": "DeepSeek V4.1 Flash",
       "lab": "deepseek",
       "description": "Multimodal MoE model with a causal encoder-decoder, Engram memory and low active compute.",
-      "releaseDate": "2026-10-17",
+      "releaseDate": "2026-12-14",
       "parameterization": {
         "architecture": "mixtureOfExperts",
         "totalParameters": 552000000000,
@@ -913,46 +913,42 @@
       },
       "sources": [
         {
-          "repository": "ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-GGUF",
+          "repository": "AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF",
           "variants": [
             {
               "variantId": "gguf:iq2-xxs",
               "format": "IQ2_XXS",
-              "path": "DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-00001-of-00006.gguf",
+              "path": "IQ2_XXS/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00001-of-00007.gguf",
               "variantLabel": "IQ2",
               "quantizationAware": false
             }
           ],
           "projector": {
-            "path": "mmproj-DeepSeek-V4.1-Flash-1017-BF16.gguf"
+            "path": "mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf"
           },
           "license": "mit"
         },
         {
-          "repository": "unsloth/DeepSeek-V4.1-Flash-1017-GGUF",
+          "repository": "AtomicChat/DeepSeek-V4.1-Flash-1214-GGUF",
           "variants": [
             {
-              "variantId": "gguf:iq3",
-              "format": "UD-IQ3_XXS",
-              "variantLabel": "IQ3",
+              "variantId": "gguf:q3",
+              "format": "AD-Q3_K",
+              "path": "AD-Q3_K/DeepSeek-V4.1-Flash-1214-AD-Q3_K-00001-of-00009.gguf",
+              "variantLabel": "Q3",
               "quantizationAware": false
-            }
-          ],
-          "projector": {
-            "path": "mmproj-BF16.gguf"
-          },
-          "license": "mit"
-        },
-        {
-          "repository": "magnitudedev/DeepSeek-V4.1-Flash-1017-GGUF",
-          "variants": [
+            },
             {
               "variantId": "gguf:mxfp4",
-              "format": "MXFP4_MOE",
+              "format": "AD-MXFP4",
+              "path": "AD-MXFP4/DeepSeek-V4.1-Flash-1214-AD-MXFP4-00001-of-00010.gguf",
               "variantLabel": "MXFP4 QAT",
               "quantizationAware": true
             }
           ],
+          "projector": {
+            "path": "mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf"
+          },
           "license": "mit"
         }
       ],
@@ -960,8 +956,8 @@
         "method": "dspark",
         "draft": {
           "type": "file",
-          "repository": "magnitudedev/DeepSeek-V4.1-Flash-1017-GGUF",
-          "path": "DeepSeek-V4.1-Flash-1017-DSpark.gguf"
+          "repository": "AtomicChat/DeepSeek-V4.1-Flash-1214-GGUF",
+          "path": "DeepSeek-V4.1-Flash-1214-DSpark.gguf"
         }
       },
       "intelligence": {
