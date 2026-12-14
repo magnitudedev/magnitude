@@ -834,8 +834,19 @@ const WAIT_POLL_CHUNK: Duration = Duration::from_secs(1);
 /// exits cleanly instead of burning 100% CPU forever.
 const WAIT_STALL_LIMIT: Duration = Duration::from_secs(60);
 
-/// Poll a bounded Vulkan wait until it completes, fails, sees device loss, or
-/// makes no forward progress for `stall_limit` while not parked on a host gate.
+/// Why a bounded Vulkan wait declared the device lost without an explicit
+/// `VK_ERROR_DEVICE_LOST` return code.
+enum WaitAbort {
+    /// No forward GPU progress for `Duration` while unparked.
+    Stalled(Duration),
+    /// A monotonically non-decreasing Vulkan timeline semaphore counter moved
+    /// backwards (e.g. `3144 -> 0` after a silent Windows WDDM `Kernel_141` TDR).
+    Regressed { prev: u64, current: u64 },
+}
+
+/// Poll a bounded Vulkan wait until it completes, fails, sees device loss, sees
+/// a regressed timeline counter, or makes no forward progress for `stall_limit`
+/// while not parked on a host gate.
 #[allow(clippy::too_many_arguments)]
 fn poll_bounded_wait(
     chunk: Duration,
@@ -845,7 +856,7 @@ fn poll_bounded_wait(
     mut progress: impl FnMut() -> Result<Option<u64>, ExecutionError>,
     mut parked_on_host: impl FnMut() -> bool,
     mut now: impl FnMut() -> Instant,
-    on_stall: impl FnOnce(Duration) -> ExecutionError,
+    on_abort: impl FnOnce(WaitAbort) -> ExecutionError,
 ) -> Result<(), ExecutionError> {
     check_lost()?;
     let mut stalled_since = now();
@@ -864,6 +875,9 @@ fn poll_bounded_wait(
         if let Some(value) = progress()? {
             match last_progress {
                 None => last_progress = Some(value),
+                Some(prev) if value < prev => {
+                    return Err(on_abort(WaitAbort::Regressed { prev, current: value }));
+                }
                 Some(prev) if value > prev => {
                     last_progress = Some(value);
                     stalled_since = current_time;
@@ -874,7 +888,7 @@ fn poll_bounded_wait(
         }
         let elapsed = current_time.saturating_duration_since(stalled_since);
         if elapsed >= stall_limit {
-            return Err(on_stall(elapsed));
+            return Err(on_abort(WaitAbort::Stalled(elapsed)));
         }
     }
 }
@@ -1007,13 +1021,15 @@ impl Inner {
 
     /// Wait for timeline `semaphore` to reach `target`, polling in bounded
     /// chunks so device loss or a silent Windows WDDM `Kernel_141` TDR (where
-    /// `amdvlk64.dll` spins inside `vkWaitSemaphores(..., u64::MAX)` without
-    /// returning `VK_ERROR_DEVICE_LOST`) cannot wedge the worker forever.
+    /// `amdvlk64.dll` stalls `vkWaitSemaphores` or returns regressed / garbage
+    /// `u64::MAX` counter values without returning `VK_ERROR_DEVICE_LOST`)
+    /// cannot wedge the worker forever.
     pub(crate) fn wait_timeline_bounded(
         &self,
         semaphore: vk::Semaphore,
         target: u64,
         may_park_on_host: bool,
+        mut max_submitted: impl FnMut() -> u64,
     ) -> Result<(), ExecutionError> {
         poll_bounded_wait(
             WAIT_POLL_CHUNK,
@@ -1024,6 +1040,12 @@ impl Inner {
                 let current = self.vk("vkGetSemaphoreCounterValue", |device| unsafe {
                     device.get_semaphore_counter_value(semaphore)
                 })?;
+                let bound = max_submitted().max(target);
+                if current > bound {
+                    return Err(self.lose(ExecutionError::DeviceLost(format!(
+                        "vkGetSemaphoreCounterValue: timeline semaphore counter {current} exceeded submitted bound {bound} (possible silent driver TDR / device reset)"
+                    ))));
+                }
                 Ok(Some(current))
             },
             || {
@@ -1036,11 +1058,14 @@ impl Inner {
                         .is_some()
             },
             Instant::now,
-            |elapsed| {
-                self.lose(ExecutionError::DeviceLost(format!(
+            |abort| match abort {
+                WaitAbort::Stalled(elapsed) => self.lose(ExecutionError::DeviceLost(format!(
                     "vkWaitSemaphores: timeline semaphore stalled at target {target} for {}s with no GPU progress (possible silent driver TDR / device reset)",
                     elapsed.as_secs()
-                )))
+                ))),
+                WaitAbort::Regressed { prev, current } => self.lose(ExecutionError::DeviceLost(format!(
+                    "vkGetSemaphoreCounterValue: timeline semaphore counter regressed from {prev} to {current} while awaiting {target} (possible silent driver TDR / device reset)"
+                ))),
             },
         )
     }
@@ -1074,11 +1099,12 @@ impl Inner {
             || Ok(None),
             || false,
             Instant::now,
-            |elapsed| {
-                self.lose(ExecutionError::DeviceLost(format!(
+            |abort| match abort {
+                WaitAbort::Stalled(elapsed) => self.lose(ExecutionError::DeviceLost(format!(
                     "vkWaitForFences: fence stalled for {}s with no GPU progress (possible silent driver TDR / device reset)",
                     elapsed.as_secs()
-                )))
+                ))),
+                WaitAbort::Regressed { .. } => unreachable!("fence waits report no timeline counter"),
             },
         )
     }
@@ -1110,7 +1136,13 @@ impl Inner {
         if target == 0 {
             return Ok(());
         }
-        self.wait_timeline_bounded(self.timeline, target, true)
+        self.wait_timeline_bounded(self.timeline, target, true, || {
+            self.queue
+                .lock()
+                .expect("queue lock is never poisoned")
+                .next
+                .saturating_sub(1)
+        })
     }
 
     /// Give the queue every held submission, in order, up to and including
@@ -3918,9 +3950,12 @@ mod reconcile_tests {
             || Ok(Some(3144)),
             || tick.get() <= 10,
             || base + Duration::from_secs(tick.get()),
-            |elapsed| {
-                stalled_for = Some(elapsed);
-                ExecutionError::DeviceLost(format!("stalled {}s", elapsed.as_secs()))
+            |abort| match abort {
+                WaitAbort::Stalled(elapsed) => {
+                    stalled_for = Some(elapsed);
+                    ExecutionError::DeviceLost(format!("stalled {}s", elapsed.as_secs()))
+                }
+                WaitAbort::Regressed { .. } => panic!("steady counter must not regress"),
             },
         )
         .unwrap_err();
@@ -3941,10 +3976,40 @@ mod reconcile_tests {
             || Ok(None),
             || false,
             || base + Duration::from_secs(tick.get()),
-            |elapsed| ExecutionError::DeviceLost(format!("fence stalled {}s", elapsed.as_secs())),
+            |abort| match abort {
+                WaitAbort::Stalled(elapsed) => {
+                    ExecutionError::DeviceLost(format!("fence stalled {}s", elapsed.as_secs()))
+                }
+                WaitAbort::Regressed { .. } => panic!("fence wait must not regress"),
+            },
         )
         .unwrap_err();
         assert_eq!(tick.get(), 5);
         assert!(matches!(err, ExecutionError::DeviceLost(ref m) if m == "fence stalled 5s"), "{err:?}");
+
+        // 6. Post-TDR counter regression (e.g. `3144 -> 0`) immediately declares
+        //    `DeviceLost` without waiting for `stall_limit`.
+        let tick = std::cell::Cell::new(0u64);
+        let err = poll_bounded_wait(
+            chunk,
+            limit,
+            || Ok(()),
+            |_| {
+                tick.set(tick.get() + 1);
+                Ok(false)
+            },
+            || Ok(Some(if tick.get() == 1 { 3144 } else { 0 })),
+            || false,
+            || base + Duration::from_secs(tick.get()),
+            |abort| match abort {
+                WaitAbort::Regressed { prev, current } => {
+                    ExecutionError::DeviceLost(format!("regressed {prev}->{current}"))
+                }
+                WaitAbort::Stalled(_) => panic!("counter regression must abort before stall"),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(tick.get(), 2);
+        assert!(matches!(err, ExecutionError::DeviceLost(ref m) if m == "regressed 3144->0"), "{err:?}");
     }
 }
