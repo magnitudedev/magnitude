@@ -1092,7 +1092,7 @@ fn bind_domain(
         crate::ComponentLoader::vision(store, definition.clone(), package.clone())
             .unwrap_or_else(|error| panic!("{backend:?}: {error}"))
     });
-    let (domain, bindings) = ExecutorDomain::new(
+    let (mut domain, bindings) = ExecutorDomain::new(
         execution,
         definition.clone(),
         reader,
@@ -1109,6 +1109,9 @@ fn bind_domain(
     )
     .unwrap_or_else(|error| panic!("{backend:?}: {error}"));
     domain.seal_load(crate::LoadComplete::sealed());
+    domain
+        .settle_bank_after_startup()
+        .unwrap_or_else(|error| panic!("{backend:?}: {error}"));
     domain
         .begin_host_backing()
         .unwrap_or_else(|error| panic!("{backend:?}: {error}"));

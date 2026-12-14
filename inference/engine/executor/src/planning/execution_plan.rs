@@ -903,17 +903,30 @@ impl ExecutionPlanDraft {
         budget: &super::MemoryBudget,
         confirm: &mut impl FnMut(&Self, &AssessmentMemoryCharge) -> Result<Result<T, NonZeroU64>, E>,
     ) -> Result<Result<(BankCeiling, Result<(Self, C, T), NoBank>), NoBank>, E> {
-        let bank_prices = super::prices::measured(match prices {
+        let mut bank_prices = super::prices::measured(match prices {
             Priced::Measured(prices) => prices.of_bank(&ceiling.whole, definition)?,
             Priced::Pending(reason) => Priced::Pending(reason.clone()),
             Priced::Unavailable(reason) => Priced::Unavailable(reason.clone()),
         })?;
         if ceiling.whole.bank().paths == super::BankPaths::Unpriced {
-            let whole = ceiling.whole.clone();
-            ceiling = match self.rebuilt_from(&whole, definition, bound, CeilingPaths::Priced(&bank_prices), Ok)? {
-                Ok(ceiling) => ceiling,
+            let places = ceiling.places;
+            // Re-run `bank_ceiling` under `Some(prices)` — the single owner of
+            // `with_bank_residency`, `window_ladder` stepdown, and `decode_rows`
+            // fallback — so priced staging/reserve bytes that push the unpriced
+            // window's floor past `bound` step down `window_slots` cleanly
+            // instead of refusing a feasible `WeightBound`.
+            ceiling = match self.bank_ceiling(definition, bound, Some(prices))? {
+                Ok(mut priced) => {
+                    priced.places = priced.places.min(places);
+                    priced
+                }
                 Err(no) => return Ok(Err(no)),
             };
+            bank_prices = super::prices::measured(match prices {
+                Priced::Measured(prices) => prices.of_bank(&ceiling.whole, definition)?,
+                Priced::Pending(reason) => Priced::Pending(reason.clone()),
+                Priced::Unavailable(reason) => Priced::Unavailable(reason.clone()),
+            })?;
         }
         let initial = bank_paths(&bank_prices, ceiling.whole.bank(), ceiling.ceiling)?;
         let base_whole = ceiling.whole.clone();
@@ -9956,6 +9969,126 @@ mod tests {
             tight_placed.charge().largest_single_allocation_bytes <= tight_max_alloc,
             "stepped plan largest_single_allocation_bytes ({}) must fit tight_max_alloc ({tight_max_alloc})",
             tight_placed.charge().largest_single_allocation_bytes
+        );
+    }
+
+    /// Regression: two-stage `streaming()` (unpriced) -> `streamed()` (priced)
+    /// must delegate `BankPaths::Unpriced -> Priced` ceiling promotion to
+    /// `bank_ceiling(..., Some(prices))` so when priced read-ahead staging
+    /// pushes the unpriced window's floor over a tight `WeightBound::Cap`
+    /// (e.g. a 2-group 256-expert model on CUDA's 2 MiB VMM block plateau),
+    /// `window_ladder` steps down `window_slots` instead of refusing with
+    /// `PlanError::WeightBound`.
+    #[test]
+    fn streaming_then_streamed_steps_down_window_when_priced_paths_exceed_weight_cap() {
+        use crate::planning::fixtures::{descriptor, fixture_definition_of, relaid_manifest, streamed_experts_manifest};
+        use magnitude_family_contracts::{
+            ActivationFunction, ExpertSelection, FeedForwardUp, Operator, RouteNormalization, RoutedFfn, Router,
+            RouterInput, ScoreFunction, SharedExpert, SharedExpertGate,
+        };
+
+        let (_, _, device) = recorded(seismic::fixtures::recorded::rtx3090(), BackendName::Cuda, 64 << 30, RTX3090_CUDA_GRAPHS);
+        let (features, hidden, experts) = (512u64, 512u64, 256u64);
+        let silu = |gate: &str, up: &str, extents: &[u64]| FeedForwardUp::Gated {
+            activation: ActivationFunction::Silu,
+            limit: None,
+            gate: descriptor(gate, extents),
+            up: descriptor(up, extents),
+        };
+        let ffn = |block: u64| {
+            let name = |part: &str| format!("blk.{block}.{part}");
+            Operator::RoutedFfn(Box::new(RoutedFfn {
+                experts,
+                selected: 2,
+                intermediate: features,
+                router: Router {
+                    weight: descriptor(&name("ffn_gate_inp"), &[experts, hidden]),
+                    input: RouterInput::Operator,
+                    score: ScoreFunction::Softmax,
+                    selection: ExpertSelection::TopK { bias: None },
+                    media_bias: None,
+                    normalization: RouteNormalization::Sum,
+                    scale: 1.0,
+                },
+                expert_up: silu(&name("ffn_gate_exps"), &name("ffn_up_exps"), &[experts, features, hidden]),
+                expert_down: descriptor(&name("ffn_down_exps"), &[experts, hidden, features]),
+                expert_scale: None,
+                expert_output_norm: None,
+                input_basis: None,
+                latent: None,
+                shared: Some(SharedExpert {
+                    intermediate: features,
+                    up: silu(&name("ffn_gate_shexp"), &name("ffn_up_shexp"), &[features, hidden]),
+                    down: descriptor(&name("ffn_down_shexp"), &[hidden, features]),
+                    gate: SharedExpertGate::Sigmoid(descriptor(&name("ffn_gate_inp_shexp"), &[hidden])),
+                    output_norm: None,
+                }),
+            }))
+        };
+        let mut definition = fixture_definition_of(hidden);
+        let blocks = &mut definition.decoder.blocks;
+        blocks.extend([blocks[0].clone(), blocks[0].clone()]);
+        for (block, layer) in blocks.iter_mut().enumerate() {
+            layer.sublayers[1].op = ffn(block as u64);
+        }
+        let manifest = relaid_manifest(
+            streamed_experts_manifest(&definition),
+            &["blk.1.ffn_down_exps".to_owned()],
+            magnitude_artifacts::gguf::Encoding::Q4_0,
+            18,
+        );
+        let limits = crate::ResourceLimits {
+            max_launch_rows: 2,
+            max_prefill_rows: 2,
+            max_launch_slots: 2,
+            max_selected_rows: 2,
+            max_drafting_slots: 2,
+            exported_logits_rows: 0,
+            max_images_per_request: magnitude_artifacts::MAX_IMAGES_PER_REQUEST,
+            max_image_cells: 0,
+            lookahead: false,
+            chain_capacity: std::num::NonZeroUsize::MIN,
+            conversations: std::num::NonZeroUsize::MIN,
+        };
+        let plan = |bound: Option<crate::WeightBound>| {
+            let prepared = ExecutionPlanner::prepare(
+                &device,
+                &manifest,
+                &definition,
+                ComponentSelection { head: false, vision: false },
+                ExecutionPath::Native,
+                PlannedMethod::Plain,
+                KvCodec::Dense,
+                limits,
+            )
+            .unwrap();
+            let room = super::MemoryBudget::of_stable(prepared.device()).unwrap();
+            prepared
+                .streaming::<AssessmentMemoryCharge>(&definition, bound, &room)
+                .unwrap()
+                .streamed(&definition, &synthetic(), &room)
+                .unwrap()
+                .into_draft()
+        };
+
+        let whole = plan(None);
+        let bank = whole.load().expert_bank().expect("routed load banks its experts");
+        let target_slots = (bank.floor() + bank.widest().get()) / 2;
+        let cap = whole
+            .load()
+            .clone()
+            .with_bank_slots(target_slots, bank.ceiling)
+            .unwrap()
+            .weight_bytes()
+            .unwrap();
+        let capped = plan(Some(crate::WeightBound::Cap(cap)));
+        let capped_bank = capped.load().expert_bank().expect("capped load banks its experts");
+        assert!(capped_bank.window_slots() < bank.window_slots(), "priced streaming must step down window_slots to satisfy WeightBound::Cap");
+        assert!(capped_bank.slots < experts, "capped bank must be partial ({} < {experts})", capped_bank.slots);
+        assert!(
+            capped.load().weight_bytes().unwrap() <= cap,
+            "capped load weight_bytes ({}) must respect WeightBound::Cap({cap})",
+            capped.load().weight_bytes().unwrap(),
         );
     }
 }
