@@ -1539,6 +1539,78 @@ describe("HarnessConnection model-set behavior", () => {
     }).pipe(Effect.provide([BunContext.layer, FetchHttpClient.layer, BunSqliteDriverLayer]))))
   })
 
+  it("treats bracketed lines inside multi-line Codex values as content, not tables", async () => {
+    await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "magnitude-codex-multiline-" })
+      const paths = fixturePaths(root)
+      const original = [
+        'developer_instructions = """',
+        "Follow the team conventions:",
+        "[style guide](https://example.com/style)",
+        '"""',
+        'model_provider = "custom"',
+        'model = "user/model"',
+        "",
+        "[mcp_servers.docs]",
+        'command = "docs-mcp"',
+        "",
+      ].join("\n")
+      yield* writeFixtures({ [paths.codexUser]: original })
+      const service = yield* installedService(paths)
+
+      yield* service.connect(HarnessIdSchema.make("codex"), { model: Option.some(model) })
+      expect(Bun.TOML.parse(yield* fs.readFileString(paths.codexUser))).toMatchObject({
+        developer_instructions: (Bun.TOML.parse(original) as Record<string, unknown>).developer_instructions,
+        model_provider: "magnitude",
+        model: codexLocalModelId(model),
+        mcp_servers: { docs: { command: "docs-mcp" } },
+      })
+
+      yield* service.disconnect(HarnessIdSchema.make("codex"))
+      expect(Bun.TOML.parse(yield* fs.readFileString(paths.codexUser))).toEqual(Bun.TOML.parse(original))
+    }).pipe(Effect.provide([BunContext.layer, FetchHttpClient.layer, BunSqliteDriverLayer]))))
+  })
+
+  it("handles Windows CRLF line endings and multi-line values when editing Codex config.toml", async () => {
+    await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "magnitude-codex-crlf-" })
+      const paths = fixturePaths(root)
+      const original = [
+        "# Codex config",
+        'developer_instructions = """',
+        "Follow the team conventions:",
+        "[style guide](https://example.com/style)",
+        '"""',
+        'model_provider = "custom"',
+        'model = "user/model"',
+        "",
+        "[mcp_servers.docs]",
+        'command = "docs-mcp"',
+        "",
+      ].join("\r\n")
+      yield* writeFixtures({ [paths.codexUser]: original })
+      const service = yield* installedService(paths)
+
+      yield* service.connect(HarnessIdSchema.make("codex"), { model: Option.some(model) })
+      const updated = yield* fs.readFileString(paths.codexUser)
+      const tableIndex = updated.indexOf("[mcp_servers.docs]")
+      expect(tableIndex).toBeGreaterThan(-1)
+      expect(updated.slice(0, tableIndex)).toContain('model_provider = "magnitude"')
+      expect(updated.slice(0, tableIndex)).toContain(`model = "${codexLocalModelId(model)}"`)
+      expect(Bun.TOML.parse(updated)).toMatchObject({
+        developer_instructions: (Bun.TOML.parse(original) as Record<string, unknown>).developer_instructions,
+        model_provider: "magnitude",
+        model: codexLocalModelId(model),
+        mcp_servers: { docs: { command: "docs-mcp" } },
+      })
+
+      yield* service.disconnect(HarnessIdSchema.make("codex"))
+      expect(Bun.TOML.parse(yield* fs.readFileString(paths.codexUser))).toEqual(Bun.TOML.parse(original))
+    }).pipe(Effect.provide([BunContext.layer, FetchHttpClient.layer, BunSqliteDriverLayer]))))
+  })
+
   it("preserves user-edited Codex endpoint and catalog while still disconnecting", async () => {
     await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem
