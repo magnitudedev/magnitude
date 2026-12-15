@@ -376,7 +376,10 @@ pub(crate) fn check_source_cpu_only<E>(
         .map_err(|diagnostics| CheckFailure::Source(SourceError::new(diagnostics)))?;
     let (module, assets) = internals::check_cpu_only(sources, read)?;
     let mut checked = CheckedModule::decoded(module);
-    checked.assets = assets;
+    checked.assets = assets
+        .into_iter()
+        .map(|(key, text)| (key, Arc::new(AssetText::Text(text))))
+        .collect();
     Ok(checked)
 }
 
@@ -389,7 +392,10 @@ pub fn check_source_with<E>(
         .map_err(|diagnostics| CheckFailure::Source(SourceError::new(diagnostics)))?;
     let (module, assets) = internals::check(sources, read)?;
     let mut checked = CheckedModule::decoded(module);
-    checked.assets = assets;
+    checked.assets = assets
+        .into_iter()
+        .map(|(key, text)| (key, Arc::new(AssetText::Text(text))))
+        .collect();
     Ok(checked)
 }
 
@@ -403,6 +409,31 @@ pub struct NativeAsset<'a> {
     pub functions: &'a [ConstantFunction],
 }
 
+/// A native asset's text. A bundle stores the `#line`-delimited
+/// pieces of its assets once (every kernel inlines the same headers), so a
+/// decoded asset is its pieces, borrowed from the bundle and joined on the
+/// heap only when first read: a process joins the kernels it uses.
+#[derive(Debug)]
+pub(crate) enum AssetText {
+    Text(Cow<'static, str>),
+    Pieces(Box<[&'static str]>, std::sync::OnceLock<String>),
+}
+
+impl From<&'static str> for AssetText {
+    fn from(text: &'static str) -> Self {
+        Self::Text(Cow::Borrowed(text))
+    }
+}
+
+impl AssetText {
+    pub(crate) fn as_str(&self) -> &str {
+        match self {
+            Self::Text(text) => text,
+            Self::Pieces(pieces, joined) => joined.get_or_init(|| pieces.concat()),
+        }
+    }
+}
+
 /// An opaque checked semantic object: source semantics, types, effects,
 /// canonical bodies, lowering declarations, capability requirements, and
 /// stable identities. It decides nothing about targets, schedules,
@@ -413,7 +444,7 @@ pub struct CheckedModule {
     /// Native asset sources, borrowed from the bundle a build embedded
     /// (`decode_checked_bundle`), so a process holds none of them on its
     /// heap: they are most of a bundle, and a process reads one backend's.
-    pub(crate) assets: std::collections::BTreeMap<(EntryId, BackendName), Cow<'static, str>>,
+    pub(crate) assets: std::collections::BTreeMap<(EntryId, BackendName), Arc<AssetText>>,
     /// Each native implementation's declarations at element bindings, one
     /// per vector of the values of the element reads it makes at bindings
     /// asked for, formed when first asked for (`native_implementation_at`).
@@ -571,7 +602,7 @@ impl CheckedModule {
         &mut self,
         entry: EntryId,
         backend: BackendName,
-        source: Cow<'static, str>,
+        source: AssetText,
     ) -> Result<(), String> {
         if self.native_implementation(entry, backend).is_none() {
             return Err(format!(
@@ -580,7 +611,7 @@ impl CheckedModule {
                 backend.as_str()
             ));
         }
-        self.assets.insert((entry, backend), source);
+        self.assets.insert((entry, backend), Arc::new(source));
         Ok(())
     }
 
@@ -588,7 +619,7 @@ impl CheckedModule {
     /// constants its rendered prefix defines.
     pub fn native_asset(&self, entry: EntryId, backend: BackendName) -> Option<NativeAsset<'_>> {
         self.assets.get(&(entry, backend)).map(|source| NativeAsset {
-            text: source,
+            text: source.as_str(),
             constants: self.constants(),
             functions: self.constant_functions(),
         })

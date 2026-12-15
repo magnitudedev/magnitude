@@ -36,7 +36,8 @@
 use crate::check::ir::{Definition, Family};
 use crate::checked::internals::Module;
 use crate::checked::{
-    CheckedModule, ConstantFunction, EntryInfo, NativeImplementation, SourceFile, SourceSet,
+    AssetText, CheckedModule, ConstantFunction, EntryInfo, NativeImplementation, SourceFile,
+    SourceSet,
     check_source_with,
 };
 use crate::registry::BackendName;
@@ -46,7 +47,7 @@ use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 
 /// Format version of the bundle wire schema. Bumped on any wire change.
-pub const BUNDLE_FORMAT_VERSION: u32 = 18;
+pub const BUNDLE_FORMAT_VERSION: u32 = 19;
 
 /// Semantic version of the checker whose output this crate can decode.
 /// Bundles produced under a different semantic version are incompatible.
@@ -75,6 +76,17 @@ impl std::fmt::Display for CheckedBundleError {
 
 impl std::error::Error for CheckedBundleError {}
 
+/// `text` split before every `#line` marker, the boundaries
+/// include expansion writes around each inlined file. Concatenating the
+/// pieces restores `text`.
+fn asset_pieces(text: &str) -> impl Iterator<Item = &str> {
+    let mut starts: Vec<usize> = text.match_indices("\n#line ").map(|(at, _)| at + 1).collect();
+    starts.insert(0, 0);
+    starts.push(text.len());
+    starts.dedup();
+    (0..starts.len().saturating_sub(1)).map(move |i| &text[starts[i]..starts[i + 1]])
+}
+
 /// Serializes a checked module. Deterministic: equal modules yield equal
 /// bytes.
 pub fn encode_checked_bundle(module: &CheckedModule) -> Vec<u8> {
@@ -91,11 +103,37 @@ pub fn encode_checked_bundle(module: &CheckedModule) -> Vec<u8> {
         string(&mut out, &file.path);
         string(&mut out, &file.text);
     }
-    count(&mut out, module.assets.len());
-    for ((entry, backend), source) in &module.assets {
+    // each asset is its `#line`-delimited pieces, each distinct
+    // piece stored once (every kernel inlines the same library headers).
+    let mut table: Vec<&str> = Vec::new();
+    let mut ids = std::collections::HashMap::new();
+    let assets: Vec<_> = module
+        .assets
+        .iter()
+        .map(|(key, source)| {
+            let pieces = asset_pieces(source.as_str())
+                .map(|piece| {
+                    *ids.entry(piece).or_insert_with(|| {
+                        table.push(piece);
+                        (table.len() - 1) as u32
+                    })
+                })
+                .collect::<Vec<u32>>();
+            (key, pieces)
+        })
+        .collect();
+    count(&mut out, table.len());
+    for piece in &table {
+        string(&mut out, piece);
+    }
+    count(&mut out, assets.len());
+    for ((entry, backend), pieces) in assets {
         string(&mut out, &module.entries()[entry.index()].name);
         string(&mut out, backend.as_str());
-        string(&mut out, source);
+        count(&mut out, pieces.len());
+        for id in pieces {
+            out.extend_from_slice(&id.to_le_bytes());
+        }
     }
     let checked = wire::encode(inner.id, inner.program, || {
         postcard::to_stdvec(&CheckedFields::of(inner))
@@ -135,7 +173,9 @@ pub fn decode_checked_bundle(bytes: &'static [u8]) -> Result<CheckedModule, Chec
         frame
             .assets
             .into_iter()
-            .map(|(entry, backend, source)| (entry, backend, Cow::Borrowed(source))),
+            .map(|(entry, backend, pieces)| {
+                (entry, backend, AssetText::Pieces(pieces.into_boxed_slice(), Default::default()))
+            }),
     )
 }
 
@@ -165,8 +205,8 @@ pub fn check_bundle_sources(bytes: &[u8]) -> Result<CheckedModule, CheckedBundle
     // backend, which checking reads once; an implementation without its
     // asset, or an asset no implementation reads, is corrupt.
     let mut assets = std::collections::BTreeMap::new();
-    for (entry, backend, source) in frame.assets {
-        if assets.insert((entry.to_owned(), backend), source).is_some() {
+    for (entry, backend, pieces) in frame.assets {
+        if assets.insert((entry.to_owned(), backend), pieces.concat()).is_some() {
             return Err(CheckedBundleError::Corrupt);
         }
     }
@@ -175,7 +215,7 @@ pub fn check_bundle_sources(bytes: &[u8]) -> Result<CheckedModule, CheckedBundle
         &mut |entry: &str, native: &NativeImplementation| {
             assets
                 .remove(&(entry.to_owned(), native.backend))
-                .map(|source| Some(Cow::Owned(source.to_owned())))
+                .map(|source| Some(Cow::Owned(source)))
                 .ok_or(CheckedBundleError::Corrupt)
         },
     )
@@ -204,7 +244,7 @@ fn verified(bytes: &[u8]) -> Result<&[u8], CheckedBundleError> {
 
 fn with_assets<'a>(
     mut module: CheckedModule,
-    assets: impl IntoIterator<Item = (&'a str, BackendName, Cow<'static, str>)>,
+    assets: impl IntoIterator<Item = (&'a str, BackendName, AssetText)>,
 ) -> Result<CheckedModule, CheckedBundleError> {
     for (name, backend, source) in assets {
         let entry = module
@@ -385,7 +425,7 @@ struct Frame<'a> {
     source_hash: [u8; 32],
     semantic_hash: [u8; 32],
     files: Vec<(String, String)>,
-    assets: Vec<(&'a str, BackendName, &'a str)>,
+    assets: Vec<(&'a str, BackendName, Vec<&'a str>)>,
     checked: &'a [u8],
 }
 
@@ -410,11 +450,16 @@ impl<'a> Frame<'a> {
         let semantic_hash = reader.digest()?;
         let files = reader
             .counted(|reader| Ok((reader.string()?.to_owned(), reader.string()?.to_owned())))?;
+        let table = reader.counted(|reader| reader.string())?;
         let assets = reader.counted(|reader| {
             let entry = reader.string()?;
             let backend =
                 BackendName::parse(reader.string()?).ok_or(CheckedBundleError::Corrupt)?;
-            Ok((entry, backend, reader.string()?))
+            let pieces = reader.counted(|reader| {
+                let id = usize::try_from(reader.u32()?).map_err(|_| CheckedBundleError::Corrupt)?;
+                table.get(id).copied().ok_or(CheckedBundleError::Corrupt)
+            })?;
+            Ok((entry, backend, pieces))
         })?;
         let length = usize::try_from(reader.u64()?).map_err(|_| CheckedBundleError::Corrupt)?;
         let checked = reader.take(length)?;
@@ -704,6 +749,41 @@ mod tests {
             check_bundle_sources(bytes).err(),
             Some(CheckedBundleError::Corrupt)
         );
+    }
+
+    /// An asset's `#line`-delimited pieces are stored once however often
+    /// they repeat (every kernel inlines the same headers), and the asset
+    /// still decodes, and checks, to exactly its text.
+    #[test]
+    fn repeated_asset_pieces_are_stored_once_and_decode_exactly() {
+        for text in ["", "plain", "#line 1 \"a\"\nx\n", "a\n#line 1 \"h\"\nh\n#line 2 \"k\"\nk"] {
+            assert_eq!(asset_pieces(text).collect::<String>(), text);
+        }
+        let header = format!("\n#line 1 \"shared.h\"\n{}", "constant float SHARED = 1.0;\n".repeat(200));
+        let with_asset = |text: String| {
+            let mut module = checked();
+            let twice = module.entry_named("twice").unwrap();
+            module
+                .capture_native_asset(twice, BackendName::Metal, AssetText::Text(text.into()))
+                .unwrap();
+            encode_checked_bundle(&module)
+        };
+        let once = with_asset(format!("kernel{header}\n#line 3 \"twice.metal\"\nbody"));
+        let text = format!("kernel{header}\n#line 3 \"twice.metal\"\nbody{header}\n#line 9 \"twice.metal\"\ntail");
+        let repeated = with_asset(text.clone());
+        assert!(
+            repeated.len() - once.len() < header.len() / 4,
+            "the repeated header is stored again: {} -> {} bytes",
+            once.len(),
+            repeated.len()
+        );
+        let decoded = decode_checked_bundle(embedded(repeated.clone())).unwrap();
+        let twice = decoded.entry_named("twice").unwrap();
+        assert_eq!(decoded.native_asset(twice, BackendName::Metal).unwrap().text, text);
+        assert_eq!(encode_checked_bundle(&decoded), repeated);
+        let checked = check_bundle_sources(&repeated).unwrap();
+        let twice = checked.entry_named("twice").unwrap();
+        assert_eq!(checked.native_asset(twice, BackendName::Metal).unwrap().text, text);
     }
 
     #[test]
