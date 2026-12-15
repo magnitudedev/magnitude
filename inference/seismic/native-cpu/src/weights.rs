@@ -7234,17 +7234,27 @@ pub unsafe fn decode_b_panel_i8_256_fallback<W: Format, V: Vectors>(
                         vmax1 = _mm512_max_ps(vmax1, ab);
                     }
                     let gmax = _mm512_reduce_max_ps(_mm512_max_ps(vmax0, vmax1));
+                    let (scale, fast_inv) = if nonfinite != 0 {
+                        (f32::NAN, None)
+                    } else {
+                        crate::amx::i8_group_scale(gmax)
+                    };
+                    b_scales[g][r] = scale;
                     if nonfinite != 0 || gmax == 0.0 {
-                        b_scales[g][r] = if nonfinite != 0 { f32::NAN } else { 0.0 };
                         std::ptr::write_bytes(dst, 0, g_pad_len);
                         continue;
                     }
-                    b_scales[g][r] = gmax / 127.0;
-                    let vinv = _mm512_set1_ps(127.0 / gmax);
-                    for (i, &v) in vs.iter().enumerate() {
-                        let vi = _mm512_cvtps_epi32(_mm512_mul_ps(v, vinv));
-                        let vb = _mm512_cvtsepi32_epi8(vi);
-                        _mm_storeu_si128(dst.add(i * 16).cast::<__m128i>(), vb);
+                    if let Some(inv) = fast_inv {
+                        let vinv = _mm512_set1_ps(inv);
+                        for (i, &v) in vs.iter().enumerate() {
+                            let vi = _mm512_cvtps_epi32(_mm512_mul_ps(v, vinv));
+                            let vb = _mm512_cvtsepi32_epi8(vi);
+                            _mm_storeu_si128(dst.add(i * 16).cast::<__m128i>(), vb);
+                        }
+                    } else {
+                        for i in 0..GROUP {
+                            *dst.add(i) = seismic_lang::cpu::code(buf.0[i], scale) as u8;
+                        }
                     }
                 }
                 continue;
@@ -7258,16 +7268,26 @@ pub unsafe fn decode_b_panel_i8_256_fallback<W: Format, V: Vectors>(
                 }
                 gmax = gmax.max(v.abs());
             }
+            let (scale, fast_inv) = if has_nonfinite {
+                (f32::NAN, None)
+            } else {
+                crate::amx::i8_group_scale(gmax)
+            };
+            b_scales[g][r] = scale;
             if has_nonfinite || gmax == 0.0 {
-                b_scales[g][r] = if has_nonfinite { f32::NAN } else { 0.0 };
                 unsafe { std::ptr::write_bytes(dst, 0, g_pad_len) };
                 continue;
             }
-            b_scales[g][r] = gmax / 127.0;
-            let inv = 127.0 / gmax;
-            for i in 0..g_len {
-                let q = (buf.0[i] * inv).round_ties_even().clamp(-127.0, 127.0) as i8;
-                unsafe { *dst.add(i) = q as u8 };
+            if let Some(inv) = fast_inv {
+                for i in 0..g_len {
+                    let q = (buf.0[i] * inv).round_ties_even().clamp(-127.0, 127.0) as i8;
+                    unsafe { *dst.add(i) = q as u8 };
+                }
+            } else {
+                for i in 0..g_len {
+                    let q = seismic_lang::cpu::code(buf.0[i], scale);
+                    unsafe { *dst.add(i) = q as u8 };
+                }
             }
             if g_len < g_pad_len {
                 unsafe { std::ptr::write_bytes(dst.add(g_len), 0, g_pad_len - g_len) };

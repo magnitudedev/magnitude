@@ -683,7 +683,6 @@ pub(crate) fn sample_with_limits(sys: &impl Sys, limit: &StoreMemoryLimit) -> Ho
             own,
         }),
         pressure,
-        psi_stall_us: None,
         // A release of anonymous memory returns its pages in the call, and
         // a growth counts at its first touch.
         lag: Lag {

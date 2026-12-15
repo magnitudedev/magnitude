@@ -549,36 +549,7 @@ pub mod macos {
     }
 }
 
-/// A process of the machine, by its operating system's identifier: one the
-/// service owns (a measurement job), or this one ([`Self::current`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
-pub struct ProcessId(u32);
-
-impl ProcessId {
-    /// The process of the operating system's identifier `raw`.
-    pub const fn of(raw: u32) -> Self {
-        Self(raw)
-    }
-
-    /// This process.
-    pub fn current() -> Self {
-        Self(std::process::id())
-    }
-
-    /// The operating system's identifier.
-    pub const fn get(self) -> u32 {
-        self.0
-    }
-}
-
-/// What a process holds in a store at one reading ([`host_footprint`] in
-/// host RAM).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ProcessFootprint {
-    Observed(u64),
-    /// The system reports none for it: it ended, or reads no such figure.
-    Unobserved,
-}
+pub use seismic_memory::observation::{ProcessFootprint, ProcessId};
 
 /// The host RAM footprint of `process` now: macOS's physical footprint
 /// (`proc_pid_rusage`, `ri_phys_footprint`), Linux's resident anonymous
@@ -590,16 +561,16 @@ pub enum ProcessFootprint {
 /// is in none of them.
 pub fn host_footprint(process: ProcessId) -> ProcessFootprint {
     #[cfg(target_os = "macos")]
-    let bytes = macos::phys_footprint(process.0);
+    let bytes = macos::phys_footprint(process.get());
     #[cfg(target_os = "linux")]
     let bytes = {
         let driver = if process == ProcessId::current() { driver_bytes() } else { 0 };
-        std::fs::read_to_string(format!("/proc/{}/status", process.0))
+        std::fs::read_to_string(format!("/proc/{}/status", process.get()))
             .ok()
             .and_then(|status| linux::footprint_of(&status, driver))
     };
     #[cfg(windows)]
-    let bytes = windows::of(process.0).map(|counters| counters.PrivateUsage as u64);
+    let bytes = windows::of(process.get()).map(|counters| counters.PrivateUsage as u64);
     #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     let bytes: Option<u64> = {
         let _ = process;

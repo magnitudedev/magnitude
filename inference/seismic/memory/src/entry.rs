@@ -114,6 +114,18 @@ pub trait Entry: Send + Sync + 'static {
     fn on_close(&self, closed: Box<dyn FnOnce() + Send>);
     /// Whether the entry's holder is gone ([`Self::on_close`]).
     fn closed(&self) -> bool;
+    /// Optional downcast hook for same-store atomic operations such as
+    /// [`Self::transfer_to`].
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        None
+    }
+    /// Atomically transfer `bytes` of `wiring` from `self` to `dst` inside
+    /// `change`, with zero intermediate free-room window when both entries
+    /// share the same underlying store lock.
+    fn transfer_to(&self, change: &Change, dst: &dyn Entry, bytes: u64, wiring: Wiring) {
+        self.freed(change, bytes, wiring);
+        dst.took(change, bytes, wiring);
+    }
     /// Admit `bytes` more of `wiring`, before a native allocation of that
     /// size is made, inside `change` (the one of [`Self::change`] its effect
     /// is made in). Refused, nothing is allocated; admitted, the bytes are
@@ -582,8 +594,9 @@ impl CarvableCharge {
         // entry ever records outside a change.
         let _parent_change = self.pool.entry.change();
         let change = entry.change();
-        self.pool.entry.freed(&change, bytes, self.pool.wiring);
-        entry.took(&change, bytes, self.pool.wiring);
+        self.pool
+            .entry
+            .transfer_to(&change, entry.as_ref(), bytes, self.pool.wiring);
         *rem -= bytes;
         Carved {
             pool: self.pool.clone(),
@@ -650,10 +663,12 @@ impl Drop for Carved {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _parent_change = self.pool.entry.change();
         let change = self.entry.change();
-        self.entry.freed(&change, self.bytes, self.pool.wiring);
         if let Some(rem) = guard.as_mut() {
-            self.pool.entry.took(&change, self.bytes, self.pool.wiring);
+            self.entry
+                .transfer_to(&change, self.pool.entry.as_ref(), self.bytes, self.pool.wiring);
             *rem += self.bytes;
+        } else {
+            self.entry.freed(&change, self.bytes, self.pool.wiring);
         }
     }
 }

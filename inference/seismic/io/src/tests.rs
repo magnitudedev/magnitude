@@ -468,7 +468,7 @@ fn reads_coalesce_then_split_into_pieces() {
 /// A link of its own, sharing nothing: due depth and knee `(due, knee)`,
 /// its pieces cut at `read`.
 fn volume(device: u64, (due, knee): (u64, u64), read: u64) -> VolumeReads {
-    VolumeReads { id: Volume(device), shape: Shape { due, stream_due: due, knee, ahead_read: read, due_read: read, cores: 0. } }
+    VolumeReads { id: Volume(device), shape: Shape { due, stream_due: due, knee, ahead_read: read, due_read: read, window: crate::ReadWindow::Resources } }
 }
 
 /// A queued request of its own, `pieces` pieces long, on a link of no
@@ -803,45 +803,26 @@ fn a_cancelled_read_ahead_ends_with_what_it_had_in_flight_and_the_due_one_lands(
     std::fs::remove_file(path).unwrap();
 }
 
-/// An unprobed volume falls back to `Shape::PENDING` with modern NVMe/SSD
-/// defaults: 1 MiB reads (scaling to `urgent.whole_range().clamp(1 MiB, 4 MiB)`
-/// for larger experts), a `WIDEST_WINDOW` (64 MiB) knee (scaling to
-/// `4 * expert_bytes` when that exceeds `WIDEST_WINDOW`), and a `WIDEST_WINDOW`
-/// due depth (`queue_depth() == 129` at 1 MiB reads).
+/// Pending queues bound resources without reporting measured occupancy.
 #[test]
 fn unprobed_volume_uses_sane_pending_shape() {
     const MIB: u64 = 1024 * 1024;
     let lines = VolumeLines::default();
-    let urgent = Urgent { parts: vec![460 * 1024; 3], records: 8 };
-    for shape in [Shape::PENDING, lines.shape(None), lines.shape(Some(&urgent))] {
-        assert_eq!(shape, Shape::PENDING);
+    assert_eq!(lines.shape(None), Shape::PENDING);
+    for part in [460 * 1024, 3 * MIB, 6 * MIB] {
+        let urgent = Urgent { parts: vec![part; 3], records: 8 };
+        let shape = lines.shape(Some(&urgent));
+        assert_eq!(shape.window, crate::ReadWindow::Resources);
         assert_eq!(shape.due, WIDEST_WINDOW);
         assert_eq!(shape.knee, WIDEST_WINDOW);
-        assert_eq!(shape.due_read, MIB);
-        assert_eq!(shape.ahead_read, MIB);
-        assert_eq!(shape.queue_depth(), 129);
+        assert_eq!(shape.stream_due, WIDEST_WINDOW);
+        assert_eq!(shape.due_read, urgent.whole_range().min(Shape::PENDING.due_read));
+        assert_eq!(shape.ahead_read, shape.due_read);
+        assert!(shape.due_read * crate::scheduler::MAX_WORKERS as u64 <= WIDEST_WINDOW);
     }
-    // Large 8.66 MiB DeepSeek-like expert scales pending piece size to 4 MiB
-    // while fitting 4 full experts inside WIDEST_WINDOW (64 MiB).
-    let deepseek = Urgent { parts: vec![3 * MIB; 3], records: 8 };
-    let ds_shape = lines.shape(Some(&deepseek));
-    assert_eq!(ds_shape.due_read, 4 * MIB);
-    assert_eq!(ds_shape.ahead_read, 4 * MIB);
-    assert_eq!(ds_shape.knee, WIDEST_WINDOW);
-    assert_eq!(ds_shape.due, WIDEST_WINDOW);
-    // Experts larger than 16 MiB scale knee/due to 4 * expert_bytes, keeping
-    // piece size clamped at 4 MiB.
-    let huge = Urgent { parts: vec![6 * MIB; 3], records: 8 };
-    let huge_shape = lines.shape(Some(&huge));
-    assert_eq!(huge_shape.due_read, 4 * MIB);
-    assert_eq!(huge_shape.ahead_read, 4 * MIB);
-    assert_eq!(huge_shape.knee, 72 * MIB);
-    assert_eq!(huge_shape.due, 72 * MIB);
 }
 
-/// `Standing::Streamed` (prompt conveyor) cuts pieces at `Shape::stream_read()`
-/// (`ahead_read.max(4 MiB)`) rather than decode's latency-tuned `due_read`
-/// (256 KiB–1 MiB), keeping sequential prefill reads bulk-sized.
+/// Bulk pieces use the measured stream size independently of decode.
 #[test]
 fn streamed_requests_use_bulk_stream_read_piece_size() {
     const KIB: u64 = 1024;
@@ -852,17 +833,16 @@ fn streamed_requests_use_bulk_stream_read_piece_size() {
         knee: 16 * MIB,
         ahead_read: MIB,
         due_read: 256 * KIB,
-        cores: 0.5,
+        window: crate::ReadWindow::Observed { cores: 0.5, stream_read: 4 * MIB },
     };
     assert_eq!(decode_shape.stream_read(), 4 * MIB);
     assert_eq!(decode_shape.read(Standing::Parked), 256 * KIB);
     assert_eq!(decode_shape.read(Standing::Ahead), MIB);
     assert_eq!(decode_shape.read(Standing::Streamed), 4 * MIB);
 
-    // When ahead_read already exceeds 4 MiB, stream_read preserves ahead_read.
     let wide_shape = Shape { ahead_read: 8 * MIB, ..decode_shape };
-    assert_eq!(wide_shape.stream_read(), 8 * MIB);
-    assert_eq!(wide_shape.read(Standing::Streamed), 8 * MIB);
+    assert_eq!(wide_shape.stream_read(), 4 * MIB);
+    assert_eq!(wide_shape.read(Standing::Streamed), 4 * MIB);
 
     // An 8 MiB contiguous transfer splits into 2 bulk pieces for Streamed vs
     // 32 fragmented pieces for Parked at 256 KiB due_read.
@@ -1017,7 +997,7 @@ fn a_requests_shape_is_its_own_curves() {
 /// - adopted 128 KiB `loads` must not poison unprobed `decode` into 128 KiB
 ///   reads, a narrow knee, or `loads`'s `cores` (Issue #333);
 /// - adopted small `decode` must not poison unprobed large `decode` out of its
-///   `pending_for` piece size (up to 4 MiB) and `4 * expert_bytes` knee;
+///   `pending_for` limits on piece size and outstanding bytes;
 /// - adopted `decode` must not poison unprobed `loads` out of `Shape::PENDING`;
 /// - each adopted request itself still uses its own adopted curve.
 #[test]
@@ -1042,21 +1022,21 @@ fn unprobed_requests_ignore_other_requests_adopted_curves() {
     assert_eq!(loads_shape.due_read, LEAST_READ);
     assert_eq!(loads_shape.ahead_read, LEAST_READ);
     assert_eq!(loads_shape.knee, 2 * LEAST_READ);
-    assert_eq!(loads_shape.cores, 0.55);
+    assert_eq!(loads_shape.window, crate::ReadWindow::Observed { cores: 0.55, stream_read: LEAST_READ });
 
     let unprobed_small = volume.shape(Some(&small_decode));
     assert_eq!(unprobed_small, Shape::pending_for(Some(&small_decode)));
     assert_eq!(unprobed_small.due_read, MIB);
     assert_eq!(unprobed_small.ahead_read, MIB);
     assert_eq!(unprobed_small.knee, WIDEST_WINDOW);
-    assert_eq!(unprobed_small.cores, 0.);
+    assert_eq!(unprobed_small.window, crate::ReadWindow::Resources);
 
     let unprobed_large = volume.shape(Some(&large_decode));
     assert_eq!(unprobed_large, Shape::pending_for(Some(&large_decode)));
-    assert_eq!(unprobed_large.due_read, 4 * MIB);
-    assert_eq!(unprobed_large.ahead_read, 4 * MIB);
-    assert_eq!(unprobed_large.knee, 72 * MIB);
-    assert_eq!(unprobed_large.cores, 0.);
+    assert_eq!(unprobed_large.due_read, Shape::PENDING.due_read);
+    assert_eq!(unprobed_large.ahead_read, Shape::PENDING.ahead_read);
+    assert_eq!(unprobed_large.knee, WIDEST_WINDOW);
+    assert_eq!(unprobed_large.window, crate::ReadWindow::Resources);
 
     // 2. Adopted small decode + unprobed large decode + unprobed loads.
     let small_curve = Curve {
@@ -1093,7 +1073,18 @@ fn unprobed_requests_ignore_other_requests_adopted_curves() {
     adopt_volume(&source, None, &loads_curve).unwrap();
     let unique_decode = Urgent { parts: vec![614_400, 614_400, 737_280], records: 8 };
     assert_eq!(link_shape(&source, Some(&unique_decode)).unwrap(), Shape::pending_for(Some(&unique_decode)));
-    assert_eq!(read_cores([&source], &unique_decode).unwrap(), 0.);
+    let cores = read_cores([&source], &unique_decode).unwrap();
+    let observed = link_shape(&source, Some(&unique_decode)).unwrap();
+    assert!(matches!(observed.window, crate::ReadWindow::Opening { cores: measured } if measured == cores));
+    let (readers, reserved) = Reader::serving_group(std::slice::from_ref(&source), &unique_decode).unwrap();
+    assert_eq!(reserved, cores);
+    assert_eq!(readers[0].volume.shape, observed);
+    assert_eq!(read_cores([&source, &source], &unique_decode).unwrap(), cores);
+    drop(readers);
+    assert_eq!(link_shape(&source, None).unwrap(), loads_shape);
+    let cached = Reader::of_urgent(&source, CachePolicy::Cached, &unique_decode).unwrap();
+    assert_eq!(cached.volume.shape.window, crate::ReadWindow::Resources);
+    drop(cached);
     std::fs::remove_file(path).unwrap();
 }
 
@@ -1338,7 +1329,7 @@ fn a_piece_read_ahead_starts_only_while_everything_in_flight_fits_the_knee() {
 /// 3. The instant a new `Parked` demand piece arrives (layer `L+1`),
 ///    `Link::next()` strictly prioritizes it ahead of any queued `Ahead`
 ///    pieces and starts it immediately beside in-flight `Ahead` pieces.
-/// 4. On discrete PCIe (`IoPlane::default_fabric()`), a `Blocking` H2D DMA op
+/// 4. On discrete PCIe (`IoPlane::test_fabric()`), a `Blocking` H2D DMA op
 ///    on `LINK_COPY_H2D` does not falsely block `Standing::Ahead` on
 ///    `LINK_STORAGE_NVME`.
 #[test]
@@ -1348,7 +1339,7 @@ fn ahead_fills_parked_tail_while_strictly_prioritizing_new_parked_and_ignoring_u
         TransferRequest, DOMAIN_DEVICE_VRAM, LINK_COPY_H2D, LINK_STORAGE_NVME,
     };
 
-    let plane = IoPlane::new_default();
+    let plane = IoPlane::new(IoPlane::test_fabric());
     // Submit a Blocking H2D DMA op on LINK_COPY_H2D: on discrete PCIe, H2D
     // full-duplex lanes are independent of NVMe D2H and Host DDR (31 < 60 GB/s)
     // is unsaturated, so NVMe Ahead must NOT be coupled-blocked.

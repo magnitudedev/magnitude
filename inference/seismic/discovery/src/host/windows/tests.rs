@@ -704,13 +704,18 @@ fn pagefile_policy_parsing_and_expansion_room() {
 /// `windows_floor` and preserving `used = total - supply` (zero accounting drift).
 #[test]
 fn windows_user_reserve_bounds_commit_without_false_pressure_or_drift() {
+    let signed_total = |supply: Supply| {
+        i128::from(supply.free_beyond_target)
+            + i128::from(supply.clean_cache)
+            + i128::from(supply.cold_reclaimable)
+    };
     let mut machine = Machine::new();
     machine.status.ullAvailPageFile = 12 * GB;
     let baseline = sample(&machine);
     let floor = windows_floor(64 * GB);
     assert_eq!(baseline.pressure, Some(PressureLevel::Normal));
     assert_eq!(baseline.supply.total(), 12 * GB - floor);
-    let baseline_used = (baseline.total as i128) - baseline.supply.signed_total();
+    let baseline_used = i128::from(baseline.total) - signed_total(baseline.supply);
 
     let limit = seismic_topology::StoreMemoryLimit {
         max_bytes: Some(32 * GB),
@@ -719,11 +724,9 @@ fn windows_user_reserve_bounds_commit_without_false_pressure_or_drift() {
     let limited = memory::sample_with_limits(&machine, &limit);
     let extra = 8 * GB - floor;
     assert_eq!(limited.pressure, Some(PressureLevel::Normal));
-    assert_eq!(limited.user_reserve, extra);
-    assert_eq!(limited.user_cap, Some(32 * GB));
     assert_eq!(limited.total, 64 * GB - extra);
     assert_eq!(limited.supply.total(), 4 * GB);
-    let limited_used = (limited.total as i128) - limited.supply.signed_total();
+    let limited_used = i128::from(limited.total) - signed_total(limited.supply);
     assert_eq!(limited_used, baseline_used);
 
     // Even when `ullAvailPageFile` drops below `reserve_bytes` (but remains well above

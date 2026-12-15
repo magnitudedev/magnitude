@@ -28,7 +28,6 @@ pub fn m4_pro() -> HostSample {
         wired: Some(WiredFigures { limit: WiredLimit::OsDefault, wire_count: 1_795_801_088, at }),
         harm: Some(Harm { machine: 15_802_606, own: 0 }),
         pressure: Some(PressureLevel::Normal),
-        psi_stall_us: None,
         lag: Lag { release: Duration::ZERO, growth: Duration::ZERO },
         user_reserve: 0,
         user_cap: None,

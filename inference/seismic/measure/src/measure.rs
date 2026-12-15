@@ -142,43 +142,56 @@ impl fmt::Display for Reason {
     }
 }
 
+/// The executable selected for one operation of an observed replay.
+/// The request names the input to formation, the artifact and dispatch
+/// identify what actually ran. Missing pricing evidence remains visible.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct MeasuredImplementation {
+    pub artifact: String,
+    pub dispatch: [u8; 32],
+    pub request: [u8; 32],
+    pub pricing_gap: Option<String>,
+}
+
+/// One observation retains the exact ordered operations of its timed pass.
+/// Independent transfer, storage and host benchmarks have no kernel replay.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MeasuredPoint {
+    pub timing: Timing,
+    pub implementations: Vec<MeasuredImplementation>,
+}
+
+impl From<Timing> for MeasuredPoint {
+    fn from(timing: Timing) -> Self {
+        Self { timing, implementations: Vec::new() }
+    }
+}
+
+impl std::ops::Deref for MeasuredPoint {
+    type Target = Timing;
+
+    fn deref(&self) -> &Timing {
+        &self.timing
+    }
+}
+
 /// What is known of a point under its key: its measured time, or that it
 /// cannot be measured and why. A record's validity is its key; a host never
 /// evicts one.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Record {
     /// The point's measured time.
-    Measured(Timing),
+    Measured(MeasuredPoint),
     /// The point is not measured under this key, for `reason`.
     Unobtainable { reason: Reason },
 }
 
 impl Record {
-    /// The most bytes a record is written as in JSON, derived from the
-    /// widest of each kind: a timing whose numbers are all the longest a
-    /// float is written as (`-2.2250738585072014e-308`, 24 characters) with
-    /// the most samples, and a reason of [`Reason::BYTES`] control
-    /// characters, each written as a six-character escape. What a store
-    /// bounds a read of a record by.
-    pub fn largest() -> u64 {
-        let widest = -f64::MIN_POSITIVE;
-        let measured = Record::Measured(Timing {
-            median: widest,
-            interval: Some((widest, widest)),
-            samples: u32::MAX,
-        });
-        let unobtainable = Record::Unobtainable {
-            reason: Reason("\u{1}".repeat(Reason::BYTES)),
-        };
-        [measured, unobtainable]
-            .iter()
-            .map(|record| {
-                serde_json::to_vec(record)
-                    .expect("a record serializes")
-                    .len() as u64
-            })
-            .max()
-            .expect("two records")
+    /// The worker transport permits at most 1 GiB per message. Variable
+    /// replay sizes have no smaller static bound. Reject oversized storage
+    /// records before allocation and never truncate identity evidence.
+    pub const fn largest() -> u64 {
+        1 << 30
     }
 }
 
@@ -232,7 +245,7 @@ pub enum Outcome<E, G> {
     /// Its record was stored already.
     Loaded(Record),
     /// It was measured now, and its record stored.
-    Measured(Timing),
+    Measured(MeasuredPoint),
     /// The host skipped it, and it was recorded unobtainable.
     Skipped(Reason),
     /// Its work cannot be formed under its key ([`Unformed::Never`]), and
@@ -321,10 +334,13 @@ where
                 Outcome::Unformed(error),
             ),
             Err(Unformed::Now(error)) => (None, Outcome::Unmade(error)),
-            Ok(work) => match measure(work, how, Some(clocks)) {
+            Ok(work) => match measure(&work, how, Some(clocks)) {
                 Ok(measurement) => {
-                    let timing = measurement.timing();
-                    (Some(Record::Measured(timing)), Outcome::Measured(timing))
+                    let point = MeasuredPoint {
+                        timing: measurement.timing(),
+                        implementations: work.measured_implementations().to_vec(),
+                    };
+                    (Some(Record::Measured(point.clone())), Outcome::Measured(point))
                 }
                 Err(error) => (None, Outcome::Failed(error)),
             },
@@ -362,6 +378,24 @@ mod tests {
         type Error = &'static str;
         type Pending = Done;
         type Clock = ();
+
+        fn measured_implementations(&self) -> &[MeasuredImplementation] {
+            static ORDERED: std::sync::LazyLock<Vec<MeasuredImplementation>> = std::sync::LazyLock::new(|| {
+                let entry = MeasuredImplementation {
+                    artifact: "cuda;site;device-object;driver".into(),
+                    dispatch: [1; 32],
+                    request: [2; 32],
+                    pricing_gap: None,
+                };
+                vec![entry.clone(), MeasuredImplementation {
+                    dispatch: [3; 32],
+                    pricing_gap: Some("unresolved occupancy".into()),
+                    ..entry.clone()
+                }, entry]
+            });
+            &ORDERED
+        }
+
         fn submit(&self, passes: usize) -> Result<Done, &'static str> {
             self.0.map(|seconds| Done(seconds * passes as f64))
         }
@@ -393,6 +427,35 @@ mod tests {
             self.0.borrow_mut().insert(key, record.clone());
             Ok(())
         }
+    }
+
+    #[test]
+    fn measured_replay_preserves_order_and_identity_on_scope_reload() {
+        use crate::{JsonFileStore, Stored};
+        let root = tempfile::tempdir().unwrap();
+        let store = JsonFileStore::scoped_unobtainable(root.path(), "first");
+        let key = "resident";
+        let work = Fixed(Ok(2e-3));
+        let measured = measure_all(
+            vec![(key, || Ok::<_, Unformed<&str>>(&work))],
+            &Measure { stop: Stop::Count(NonZeroUsize::new(3).unwrap()), min_sample_seconds: 0.0 },
+            Deadline::default(),
+            &mut HeldClocks::new(0.05, 1e-3),
+            &store,
+            &mut |_| Attempt::Proceed,
+        );
+        let Outcome::Measured(point) = &measured[0].1 else { panic!("expected fresh measurement") };
+        assert_eq!(point.implementations, work.measured_implementations());
+        assert_eq!(point.timing.samples, 3);
+        let expected = Record::Measured(point.clone());
+        let reopened = JsonFileStore::scoped_unobtainable(root.path(), "second");
+        assert_eq!(RecordStore::load(&reopened, &key).unwrap(), Some(expected.clone()));
+        assert_eq!(RecordStore::load(&JsonFileStore::new(root.path()), &key).unwrap(), Some(expected));
+        assert_ne!(Record::SCHEMA, "record.1");
+        let old = serde_json::json!({"Measured": point.timing});
+        assert!(serde_json::from_value::<Record>(old).is_err());
+        let direct = MeasuredPoint::from(point.timing);
+        assert!(direct.implementations.is_empty());
     }
 
     /// Sampling stops once the median is resolved within the tolerance: 8
@@ -449,7 +512,7 @@ mod tests {
     #[test]
     fn points_are_formed_only_once_attempted_and_only_lasting_outcomes_are_recorded() {
         let store = Memory::default();
-        let stored = Record::Measured(Timing::of(&[1.], 0.05));
+        let stored = Record::Measured(Timing::of(&[1.], 0.05).into());
         store.store(&"stored", &stored).unwrap();
         let formed = RefCell::new(Vec::new());
         let form = |key: &'static str, work: Result<Fixed, Unformed<&'static str>>| {
@@ -535,7 +598,7 @@ mod tests {
     #[test]
     fn a_passed_deadline_expires_every_point_no_record_holds() {
         let store = Memory::default();
-        let stored = Record::Measured(Timing::of(&[1.], 0.05));
+        let stored = Record::Measured(Timing::of(&[1.], 0.05).into());
         store.store(&"stored", &stored).unwrap();
         let how = Measure {
             stop: Stop::Count(NonZeroUsize::new(3).unwrap()),

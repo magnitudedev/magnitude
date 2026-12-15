@@ -30,6 +30,12 @@ pub trait Work {
     /// What identifies the sustained clock the work runs under: the
     /// physical device's, shared by every executor of it.
     type Clock: Eq + Hash + Clone;
+    /// Ordered executable evidence of a replay-backed workload. Other
+    /// work (e.g. direct disk reads) executes no formed kernel.
+    fn measured_implementations(&self) -> &[crate::MeasuredImplementation] {
+        &[]
+    }
+
     /// Submit `passes` passes over the work as one unit, without waiting.
     /// Work timed on the host (from its submission to its completion) runs
     /// its passes before this returns: its pending passes are complete, and
@@ -60,6 +66,9 @@ impl<W: Work> Work for &W {
     type Error = W::Error;
     type Pending = W::Pending;
     type Clock = W::Clock;
+    fn measured_implementations(&self) -> &[crate::MeasuredImplementation] {
+        (**self).measured_implementations()
+    }
     fn submit(&self, passes: usize) -> Result<Self::Pending, Self::Error> {
         (**self).submit(passes)
     }

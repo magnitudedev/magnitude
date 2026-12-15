@@ -1,4 +1,4 @@
-use super::super::{ColdPages, Limit, PressureLevel, ProcessLimitKind, PsiStallUs};
+use super::super::{ColdPages, Limit, PressureLevel, ProcessLimitKind};
 use super::limits::{diagnostics, limits, own_cgroup};
 use super::memory::{host_total, sample};
 use super::*;
@@ -346,58 +346,6 @@ fn psi_tracker_sub_min_delta_poll_preserves_last_level_without_avg10_fallback() 
     assert_eq!(
         tracker.observe(path, t0 + Duration::from_millis(115), r2),
         PressureLevel::Critical
-    );
-}
-
-/// `HostSample::psi_stall_us` reports exact monotonic machine and cgroup
-/// `full total=` microsecond counters independently so consumers can measure
-/// their own quiet intervals without sharing process-global PSI state.
-#[test]
-fn sample_psi_stall_us_reports_exact_monotonic_machine_and_cgroup_full_totals() {
-    let machine = Machine::in_cgroup("psi-stall-us", "0::/app\n", V2_MOUNT);
-    machine.file("/proc/meminfo", MEMINFO);
-    assert_eq!(sample(&*machine).psi_stall_us, None);
-
-    machine.file(
-        "/sys/fs/cgroup/app/memory.pressure",
-        "some avg10=0.00 avg60=0.00 avg300=0.00 total=200\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=12345\n",
-    );
-    assert_eq!(
-        sample(&*machine).psi_stall_us,
-        Some(PsiStallUs {
-            machine_full_us: None,
-            cgroup_full_us: Some(12345),
-        })
-    );
-
-    machine.file(
-        "/proc/pressure/memory",
-        "some avg10=1.12 avg60=0.50 avg300=0.10 total=20000000000\nfull avg10=1.12 avg60=0.50 avg300=0.10 total=11684804491\n",
-    );
-    let s0 = sample(&*machine);
-    assert_eq!(
-        s0.psi_stall_us,
-        Some(PsiStallUs {
-            machine_full_us: Some(11_684_804_491),
-            cgroup_full_us: Some(12345),
-        })
-    );
-
-    machine.file(
-        "/proc/pressure/memory",
-        "some avg10=1.12 avg60=0.50 avg300=0.10 total=20000000100\nfull avg10=1.12 avg60=0.50 avg300=0.10 total=11684804591\n",
-    );
-    machine.file(
-        "/sys/fs/cgroup/app/memory.pressure",
-        "some avg10=0.00 avg60=0.00 avg300=0.00 total=500\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=12745\n",
-    );
-    let s1 = sample(&*machine);
-    assert_eq!(
-        s1.psi_stall_us
-            .unwrap()
-            .delta_full_us_since(s0.psi_stall_us.unwrap()),
-        Some(400),
-        "delta takes max(machine=+100us, cgroup=+400us) independently"
     );
 }
 
@@ -1434,7 +1382,10 @@ fn linux_user_reserve_composes_with_cgroup_without_double_reserving_or_drift() {
     machine.file("/proc/self/mountinfo", "28 1 0:25 / /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n");
     machine.file("/sys/fs/cgroup/app/memory.max", &format!("{}\n", 24 * GB));
     machine.file("/sys/fs/cgroup/app/memory.current", &format!("{}\n", 4 * GB));
-    machine.file("/sys/fs/cgroup/app/memory.stat", "active_file 0\ninactive_file 0\nfile_dirty 0\nfile_writeback 0\n");
+    machine.file(
+        "/sys/fs/cgroup/app/memory.stat",
+        "active_file 0\ninactive_file 0\nfile_dirty 0\nfile_writeback 0\n",
+    );
 
     let base = sample_with_limits(&*machine, &StoreMemoryLimit::default());
     // Cgroup 24 GiB has oom_floor = min(24 GiB / 12, 2 GiB) = 2 GiB, so supply = 24 - 4 - 2 = 18 GiB.
@@ -1450,10 +1401,8 @@ fn linux_user_reserve_composes_with_cgroup_without_double_reserving_or_drift() {
             reserve_bytes: Some(6 * GB),
         },
     );
-    assert_eq!(limited.user_reserve, 4 * GB);
     assert_eq!(limited.total, 20 * GB);
     assert_eq!(limited.supply.total(), 14 * GB);
-    assert_eq!(limited.user_cap, Some(30 * GB));
     assert_eq!(
         i128::from(limited.total) - i128::from(limited.supply.balance()),
         base_used,

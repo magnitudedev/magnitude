@@ -8,6 +8,11 @@ license.workspace = true
 libc.workspace = true
 seismic-topology.workspace = true
 seismic-threads.workspace = true
+serde.workspace = true
+tracing.workspace = true
+
+[features]
+fixtures = []
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [

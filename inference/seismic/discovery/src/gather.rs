@@ -5,7 +5,7 @@
 use crate::host;
 use seismic_native_target::ArtifactStore;
 use seismic_topology::{
-    Availability, CpuReport, HostNode, Processors, Reported, Reports, SystemIdentity, VolumeReport,
+    CpuReport, HostNode, Processors, Reported, Reports, SystemIdentity, VolumeReport,
 };
 use std::fmt;
 use std::path::PathBuf;
@@ -217,77 +217,53 @@ pub(crate) struct HostReports {
 /// kept by), the host's processors and firmware identity, the CPU's identity
 /// (which measurements are kept by) and its last-level caches, each from its
 /// sources in order or its documented value.
-pub(crate) fn host_reports(sys: &impl host::Sys) -> HostReports {
+pub(crate) fn host_reports(sys: &host::LiveSys) -> HostReports {
     let cache = host::last_level_cache(sys);
-    let processors = host::processors(sys);
-    struct HostCores(u64);
-    impl seismic_lang::device::cpu::Queries for HostCores {
-        fn worker_cores(&self) -> Option<u64> {
-            Some(self.0)
-        }
-
-        fn bf16_tiles(&self) -> Option<bool> {
-            Some(seismic_lang::cpu::host_bf16_tiles())
-        }
-    }
-    let cpu_properties = seismic_lang::device::cpu::describe(
-        &HostCores(
-            processors
-                .cores()
-                .map_or(1, |cores| u64::try_from(cores.get()).unwrap_or(1)),
-        ),
-        &Default::default(),
-    )
-    .ok()
-    .map(seismic_lang::device::DeviceProperties::Cpu);
+    // Inventory describes the pool available to the process, even when
+    // the caller is temporarily confined to the serving executor's CPUs.
+    let processors = crate::unplaced_processors();
+    let cpu = seismic_cpu::topology::report(host::cpu_identity(sys), cache, &processors);
     HostReports {
         host: host::capacity(sys),
         cpu_model: host::cpu_model(sys),
         os_build: host::os_build(sys),
         processors,
         system: SystemIdentity::from_firmware(host::firmware(sys)),
-        cpu: CpuReport {
-            name: format!("Host CPU ({})", std::env::consts::ARCH),
-            identity: host::cpu_identity(sys, cache),
-            cache,
-            availability: cpu_availability(seismic_native_cpu::Tier::detected()),
-            max_allocation: seismic_cpu::MAX_ALLOCATION_BYTES,
-            kind: seismic_cpu::topology::kind(),
-            properties: cpu_properties,
-        },
+        cpu,
     }
 }
 
-/// Discovery must enforce the same minimum instruction set as native
-/// specialization. Otherwise assessment promises a CPU that cannot form even
-/// the first import kernel (for example QEMU's default virtual CPU).
-pub(crate) fn cpu_availability(tier: Option<seismic_native_cpu::Tier>) -> Availability {
-    match tier {
-        Some(_) => Availability::Available,
-        None => Availability::Unavailable {
-            reason: format!(
-                "CPU execution requires {} ({}) or higher; \
-                 expose these CPU features to the virtual machine",
-                seismic_native_cpu::Tier::all()[0].name(),
-                seismic_native_cpu::Tier::all()[0].features(),
-            ),
-        },
+/// The placement changes every thread, so exercise it in an isolated process.
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn inventory_distinguishes_process_placement_from_changed_cpu_permissions() {
+    const CHILD: &str = "SEISMIC_CPU_INVENTORY_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "gather::inventory_distinguishes_process_placement_from_changed_cpu_permissions"])
+            .env(CHILD, "1")
+            .output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
+        return;
     }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::cpu_availability;
-    use seismic_topology::Availability;
-
-    #[test]
-    fn cpu_discovery_enforces_the_native_instruction_set_floor() {
-        let Availability::Unavailable { reason } = cpu_availability(None) else {
-            panic!("a CPU with no native instruction-set tier was admitted");
-        };
-        assert!(reason.contains(seismic_native_cpu::Tier::all()[0].features()));
-        for tier in seismic_native_cpu::Tier::all() {
-            assert_eq!(cpu_availability(Some(*tier)), Availability::Available);
-        }
+    let allowed = crate::discover_processors();
+    let cpus = allowed.allowed().iter().copied().collect::<Vec<_>>();
+    if cpus.len() < 2 {
+        return;
     }
+    let first = cpus[0];
+    let last = *cpus.last().unwrap();
+    host::place_process(&[first, last]).unwrap();
+    let before = host_reports(&host::LiveSys).processors;
+    assert_eq!(before.allowed().iter().copied().collect::<Vec<_>>(), [first, last]);
+    {
+        let _placement = crate::place_process(&[last]).unwrap();
+        assert_eq!(crate::discover_processors().allowed().len(), 1);
+        let placed = host_reports(&host::LiveSys).processors;
+        assert_eq!(placed.allowed(), before.allowed());
+        assert_eq!(placed.quota(), before.quota());
+    }
+    host::place_process(&[first]).unwrap();
+    let changed = host_reports(&host::LiveSys).processors;
+    assert_eq!(changed.allowed().iter().copied().collect::<Vec<_>>(), [first]);
 }

@@ -3,8 +3,7 @@
 
 use super::super::{
     apply_host_user_limit, beyond, binding, resolve, ColdPages, Counted, Harm, HostSample, Lag,
-    Limit, OwnReclaimed, PressureLevel, ProcessLimitKind, PsiStallUs, Scope, Supply,
-    PSI_FULL_CRITICAL_PCT,
+    Limit, OwnReclaimed, PressureLevel, ProcessLimitKind, Scope, Supply,
 };
 use super::limits::{self, Cgroups};
 use super::Sys;
@@ -145,7 +144,7 @@ pub(crate) fn sample_with_limits(sys: &impl Sys, limit: &StoreMemoryLimit) -> Ho
     let swap_free = resolve(&[((), &|| field("SwapFree:"))], (), || 0).0;
     let evicted_anon = swap_total.saturating_sub(swap_free);
     let cold_reclaimable = cold_machine.min(swap_free).min(total.saturating_sub(immediate));
-    let (pressure, psi_stall_us) = pressure(sys, &cgroups);
+    let pressure = pressure(sys, &cgroups);
     let machine = sys
         .text(Path::new("/proc/vmstat"))
         .and_then(|vmstat| refault_count(&vmstat));
@@ -214,7 +213,6 @@ pub(crate) fn sample_with_limits(sys: &impl Sys, limit: &StoreMemoryLimit) -> Ho
         wired: None,
         harm,
         pressure,
-        psi_stall_us,
         lag: Lag {
             // A free returns its pages in the call, and a cgroup's
             // `memory.current` uncharges them in it.
@@ -439,25 +437,16 @@ fn zones_info(zoneinfo: &str, keep: impl Fn(usize) -> bool) -> (u64, u64, u64, u
     (total_low, total_band, total_cma, total_cma_free)
 }
 
-/// The pressure level and raw cumulative `full total=` stall counters: the
-/// higher level of the machine's PSI (`/proc/pressure/memory`) and this
-/// process's cgroup v2's (`memory.pressure`), each where it answers, plus both
-/// raw monotonic `full total=` microsecond counters when present; none where
-/// neither answers (a kernel built without PSI, booted `psi=0`, a cgroup with
-/// `cgroup.pressure` 0, a sandbox's `/proc`).
-fn pressure(sys: &impl Sys, cgroups: &Cgroups) -> (Option<PressureLevel>, Option<PsiStallUs>) {
-    let machine = psi_sample(sys, Path::new("/proc/pressure/memory"));
+/// The pressure level: the higher level of the machine's PSI
+/// (`/proc/pressure/memory`) and this process's cgroup v2's (`memory.pressure`),
+/// each where it answers; none where neither answers (a kernel built without
+/// PSI, booted `psi=0`, a cgroup with `cgroup.pressure` 0, a sandbox's `/proc`).
+fn pressure(sys: &impl Sys, cgroups: &Cgroups) -> Option<PressureLevel> {
+    let machine = psi_level(sys, Path::new("/proc/pressure/memory"));
     let cgroup = cgroups
         .unified()
-        .and_then(|directory| psi_sample(sys, &directory.join("memory.pressure")));
-    let level = machine.map(|(l, _)| l).max(cgroup.map(|(l, _)| l));
-    let machine_full_us = machine.and_then(|(_, full)| full);
-    let cgroup_full_us = cgroup.and_then(|(_, full)| full);
-    let stall_us = (machine_full_us.is_some() || cgroup_full_us.is_some()).then_some(PsiStallUs {
-        machine_full_us,
-        cgroup_full_us,
-    });
-    (level, stall_us)
+        .and_then(|directory| psi_level(sys, &directory.join("memory.pressure")));
+    machine.max(cgroup)
 }
 
 /// Parsed fields of a Linux PSI file (`/proc/pressure/memory` or
@@ -532,7 +521,7 @@ impl PsiTracker {
 
 fn classify_psi(some_pct: f64, full_pct: f64) -> PressureLevel {
     match (some_pct, full_pct) {
-        (_, full) if full >= PSI_FULL_CRITICAL_PCT => PressureLevel::Critical,
+        (_, full) if full >= 0.5 => PressureLevel::Critical,
         (some, _) if some >= 1.0 => PressureLevel::Warn,
         _ => PressureLevel::Normal,
     }
@@ -559,20 +548,18 @@ pub(crate) fn reset_sample_history() {
     }
 }
 
-/// The pressure level and raw `full total=` microsecond counter a PSI file
-/// `path` reports: instantaneous stall rate `Δtotal_us / Δwall_us` between
-/// samples (falling back to `avg10` only on the first reading or when `total=`
-/// is absent), critical at `full >= 0.5%`, warn at `some >= 1.0%`; none where
-/// the file is missing.
+/// The pressure level a PSI file `path` reports: instantaneous stall rate
+/// `Δtotal_us / Δwall_us` between samples (falling back to `avg10` only on the
+/// first reading or when `total=` is absent), critical at `full >= 0.5%`, warn
+/// at `some >= 1.0%`; none where the file is missing.
 ///
 /// # Panics
 /// Where the file reads no level.
-fn psi_sample(sys: &impl Sys, path: &Path) -> Option<(PressureLevel, Option<u64>)> {
+fn psi_level(sys: &impl Sys, path: &Path) -> Option<PressureLevel> {
     let text = sys.text(path)?;
     let reading = parse_psi_reading(&text)
         .unwrap_or_else(|| panic!("invariant violated: {} reads {text:?}", path.display()));
-    let level = sys.observe_psi(path, reading);
-    Some((level, reading.full_total_us))
+    Some(sys.observe_psi(path, reading))
 }
 
 pub(super) fn parse_psi_reading(text: &str) -> Option<PsiReading> {

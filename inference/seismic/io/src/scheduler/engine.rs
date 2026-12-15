@@ -1,3 +1,4 @@
+use super::fixed::FixedBufferRegistry;
 use super::queue::{Piece, Queue, Returned};
 use crate::disk::{VolumeReads, LEAST_READ};
 #[cfg(doc)]
@@ -54,7 +55,7 @@ pub struct EngineWork {
 /// look misses a piece between them.
 pub fn engine_work() -> EngineWork {
     let engine = engine();
-    let mut reading: Vec<Flight> = engine
+    let reading: Vec<Flight> = engine
         .flights
         .lock()
         .expect("read workers' flights")
@@ -62,9 +63,13 @@ pub fn engine_work() -> EngineWork {
         .filter_map(|flight| flight.lock().expect("a read worker's flight").clone())
         .collect();
     #[cfg(target_os = "linux")]
-    if let Backend::Uring(ctl) = &engine.backend {
-        ctl.snapshot_flights(&mut reading);
-    }
+    let reading = {
+        let mut reading = reading;
+        if let Backend::Uring(ctl) = &engine.backend {
+            ctl.snapshot_flights(&mut reading);
+        }
+        reading
+    };
     let queue = engine.queue();
     let ended = queue.links.values().map(|link| link.book.requests()).sum();
     let last_ended = queue.links.iter().filter_map(|(volume, link)| Some((*volume, link.book.last_ended()?))).collect();
@@ -136,7 +141,21 @@ pub(crate) struct Engine {
     /// Each worker's piece in flight ([`engine_work`]).
     pub(crate) flights: Mutex<Vec<InFlight>>,
     pub(crate) buffers: Buffers,
+    pub(crate) fixed_registry: FixedBufferRegistry,
     backend: Backend,
+}
+
+pub(crate) fn register_staging_buffers_inner(buffers: Vec<Arc<dyn crate::Destination>>) -> u64 {
+    let engine = engine();
+    let id = engine.fixed_registry.register(buffers);
+    engine.wake_all();
+    id
+}
+
+pub(crate) fn unregister_staging_buffers(id: u64) {
+    let engine = engine();
+    engine.fixed_registry.unregister(id);
+    engine.wake_all();
 }
 
 /// Whether the process's read engine is currently using Linux `io_uring`.
@@ -224,6 +243,7 @@ impl Engine {
             pool: Mutex::new(Pool::default()),
             flights: Mutex::new(Vec::new()),
             buffers: Buffers::default(),
+            fixed_registry: FixedBufferRegistry::default(),
             backend,
         }
     }
@@ -327,10 +347,11 @@ impl Engine {
 
     /// Start the workers the pool counted out for its target under its
     /// lock (`pool`, released here), each past it ([`Pool::starting`]).
-    fn grow(&'static self, mut pool: MutexGuard<'_, Pool>) -> Result<(), Error> {
+    fn grow(&'static self, pool: MutexGuard<'_, Pool>) -> Result<(), Error> {
         match &self.backend {
             #[cfg(target_os = "linux")]
             Backend::Uring(ctl) if !ctl.is_failed() => {
+                let mut pool = pool;
                 if pool.started == 0 && pool.target() > 0 {
                     let ring = ctl.open_ring().map_err(Error::ThreadStart)?;
                     pool.started = 1;
@@ -462,7 +483,7 @@ impl Device {
         Device {
             due: shape.due.max(shape.stream_due),
             knee: shape.knee,
-            smallest: shape.due_read.min(shape.ahead_read),
+            smallest: shape.due_read.min(shape.ahead_read).min(shape.stream_read()),
             depth: shape.queue_depth(),
             most: 0,
         }
@@ -898,16 +919,16 @@ mod tests {
     const KIB: u64 = 1 << 10;
     const MIB: u64 = 1 << 20;
 
-    /// Expected per-device worker count for `decode`: 71 (`64 + 6 + 1`), capped
+    /// Expected per-device worker count for `decode`: 68 (`64 + 3 + 1`), capped
     /// at `MAX_WORKERS` (16 on macOS, 32 on Linux/Windows).
     const DECODE_WORKERS: usize = super::MAX_WORKERS;
 
     /// A measured M4 Pro decode link: due 32 MiB in 512 KiB reads, a knee
-    /// of 5200 KiB in 2 MiB reads (64 + 6 + 1 pieces with 1 MiB QD cap).
+    /// of 5200 KiB in 2 MiB reads (64 + 3 + 1 pieces).
     fn decode(volume: u64) -> VolumeReads {
         VolumeReads {
             id: Volume(volume),
-            shape: Shape { due: 32 * MIB, stream_due: 32 * MIB, knee: 5200 * KIB, due_read: 512 * KIB, ahead_read: 2 * MIB, cores: 0.25 },
+            shape: Shape { due: 32 * MIB, stream_due: 32 * MIB, knee: 5200 * KIB, due_read: 512 * KIB, ahead_read: 2 * MIB, window: crate::ReadWindow::Resources },
         }
     }
 
@@ -958,7 +979,7 @@ mod tests {
             let shard = round % 4;
             started += submit(&mut pool, ids[shard], &shards[shard], 1, 4 * KIB);
         }
-        assert_eq!(pool.cap(), 71, "four shards on one device share its depth");
+        assert_eq!(pool.cap(), 68, "four shards on one device share its depth");
         assert_eq!(pool.target(), DECODE_WORKERS, "4 KiB pieces hold the device's worker cap");
         assert_eq!(started, DECODE_WORKERS, "the burst started its target's workers once");
         assert!(!pool.release(ids[0]), "a claim ending beside its device's others shrinks nothing");
@@ -994,7 +1015,7 @@ mod tests {
         let mut pool = Pool::default();
         let small_volume = VolumeReads {
             id: Volume(1),
-            shape: Shape { due: 2 * MIB, stream_due: 2 * MIB, knee: 2 * MIB, due_read: 512 * KIB, ahead_read: 2 * MIB, cores: 0.25 },
+            shape: Shape { due: 2 * MIB, stream_due: 2 * MIB, knee: 2 * MIB, due_read: 512 * KIB, ahead_read: 2 * MIB, window: crate::ReadWindow::Resources },
         };
         let (big_live, small_live) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
         let big = pool.claim(&decode(1), big_live.clone());
@@ -1003,7 +1024,7 @@ mod tests {
         assert_eq!(submit(&mut pool, small, &small_live, 10, 512 * KIB), 0);
         assert_eq!(pool.target(), DECODE_WORKERS);
         assert!(pool.release(big), "dropping the deeper claim must shrink target");
-        assert_eq!(pool.target(), 7, "remaining claim needs 4 due + 2 knee + 1 = 7 workers");
+        assert_eq!(pool.target(), 6, "remaining claim needs 4 due + 1 knee + 1 = 6 workers");
         assert!(pool.release(small));
         assert_eq!(pool.target(), 0);
     }
@@ -1033,7 +1054,7 @@ mod tests {
         let live = Arc::new(AtomicUsize::new(0));
         let small = VolumeReads {
             id: Volume(1),
-            shape: Shape { due: 2 * MIB, stream_due: 2 * MIB, knee: 2 * MIB, due_read: 512 * KIB, ahead_read: 2 * MIB, cores: 0.25 },
+            shape: Shape { due: 2 * MIB, stream_due: 2 * MIB, knee: 2 * MIB, due_read: 512 * KIB, ahead_read: 2 * MIB, window: crate::ReadWindow::Resources },
         };
         let claim = pool.claim(&small, live);
         let (gen1, budget1) = pool.budget_update();
@@ -1065,11 +1086,11 @@ mod tests {
         let mut pool = Pool::default();
         let vol_a = VolumeReads {
             id: Volume(1),
-            shape: Shape { due: 2 * MIB, stream_due: 2 * MIB, knee: 2 * MIB, due_read: 512 * KIB, ahead_read: 2 * MIB, cores: 0.25 },
+            shape: Shape { due: 2 * MIB, stream_due: 2 * MIB, knee: 2 * MIB, due_read: 512 * KIB, ahead_read: 2 * MIB, window: crate::ReadWindow::Resources },
         };
         let vol_b = VolumeReads {
             id: Volume(2),
-            shape: Shape { due: 4 * MIB, stream_due: 4 * MIB, knee: 4 * MIB, due_read: 512 * KIB, ahead_read: 2 * MIB, cores: 0.25 },
+            shape: Shape { due: 4 * MIB, stream_due: 4 * MIB, knee: 4 * MIB, due_read: 512 * KIB, ahead_read: 2 * MIB, window: crate::ReadWindow::Resources },
         };
 
         let claim_a = pool.claim(&vol_a, Arc::new(AtomicUsize::new(0)));

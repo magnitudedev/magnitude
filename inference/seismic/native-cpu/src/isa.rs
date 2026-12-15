@@ -14,6 +14,21 @@
 
 pub use seismic_cpu_tiers::Tier;
 
+/// The native tier this host can actually execute. Unlike a catalogue
+/// `Tier`, this can authorize entry into a target-feature boundary.
+#[derive(Clone, Copy, Debug)]
+pub struct HostTier(Tier);
+
+impl HostTier {
+    pub fn detect() -> Option<Self> {
+        Tier::detected().map(Self)
+    }
+
+    pub fn tier(self) -> Tier {
+        self.0
+    }
+}
+
 /// An instruction-set tier token.
 ///
 /// # Safety

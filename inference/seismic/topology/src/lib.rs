@@ -31,18 +31,22 @@ pub use aperture::{
     wddm_non_local_room,
 };
 pub use kind::{HostReads, Kind, KindMemory, KindReport, NativeKind, Reach};
-pub use limits::{parse_gpu_physical_identity, MemoryLimits, StoreMemoryLimit};
+pub use limits::{
+    parse_gpu_physical_identity, parse_memory_size_bytes, MemoryLimits, StoreMemoryLimit,
+    ENV_RAM_MAX, ENV_RAM_RESERVE, ENV_VRAM_MAX, ENV_VRAM_RESERVE,
+};
 pub use model::{
-    resolve, AccessPath, AccessPathId, AllocationLimit, Availability, CacheSize, DeviceMemory,
-    DeviceTopology, Diagnostic, DiagnosticSource, Executor, ExecutorId, ExecutorKind, Grant,
-    GrantKind, GrantSource, Host, Identity, InterconnectKind, KindId, Limits, NativeAllocations,
-    PhysicalDevice, PhysicalDeviceId, PhysicalIdentity, Reported, ReportedBy, Revision, Store,
-    StoreId, StoreIdentity, StoreKind, TransferPath, TransferPathId, VolumeId,
+    resolve, AccessPath, AccessPathId, AllocationLimit, Availability, CacheSize, ConstraintId,
+    ContentionDomainId, DeviceMemory, DeviceTopology, Diagnostic, DiagnosticSource, Executor,
+    ExecutorId, ExecutorKind, Grant, GrantKind, GrantSource, GraphReplayPolicy, Host, Identity,
+    InterconnectKind, KindId, Limits, NativeAllocations, PhysicalDevice, PhysicalDeviceId,
+    PhysicalIdentity, Reported, ReportedBy, Revision, Store, StoreId, StoreIdentity, StoreKind,
+    TransferPath, TransferPathId, VolumeId,
 };
 pub use placement::{is_secondary_window_heap, mirrors_upload_to_device, place, Contract, WINDOW_BYTES};
 pub use processors::{flat_nodes, Core, HostNode, MemoryNode, PciLocation, Processors};
 pub use reports::{
-    build, AdapterReport, CpuReport, CudaMemory, CudaPeerReport, CudaReport, DrmMemory,
+    build, AdapterReport, CpuReport, CudaCapacity, CudaMemory, CudaPeerReport, CudaReport, DrmMemory,
     MetalReport, Reports, VolumeReport, VulkanHeap, VulkanMemory, VulkanReport,
 };
 pub use seismic_lang::registry::BackendName;

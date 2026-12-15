@@ -6,10 +6,6 @@
 //! headers never forces recompiling `seismic-lang`, `seismic-native-cpu`,
 //! `seismic-build`, or `magnitude-kernels-cpu`.
 
-use seismic_lang::checked::{CheckedModule, SourceSet};
-use seismic_lang::source::{CapturedAsset, LoadError, Loaded, NativeAssets};
-use std::path::{Path, PathBuf};
-
 /// Seismic's native library: `(name, text)`, included as `<seismic/<name>>`. A
 /// name's extension selects its backend (`.h` Metal, `.cuh` CUDA, `.glsl`
 /// Vulkan).
@@ -22,13 +18,25 @@ pub const NATIVE_LIBRARY: &[(&str, &str)] = &[
     ("forms.h", include_str!("../metal/forms.h")),
     ("activation.h", include_str!("../metal/activation.h")),
     ("repack.h", include_str!("../metal/repack.h")),
-    ("producers.h", include_str!(concat!(env!("OUT_DIR"), "/producers.h"))),
-    ("tables.h", include_str!(concat!(env!("OUT_DIR"), "/tables.h"))),
+    (
+        "producers.h",
+        include_str!(concat!(env!("OUT_DIR"), "/producers.h")),
+    ),
+    (
+        "tables.h",
+        include_str!(concat!(env!("OUT_DIR"), "/tables.h")),
+    ),
     ("element.cuh", include_str!("../cuda/element.cuh")),
     ("packets.cuh", include_str!("../cuda/packets.cuh")),
     ("slab.cuh", include_str!("../cuda/slab.cuh")),
-    ("producers.cuh", include_str!(concat!(env!("OUT_DIR"), "/producers.cuh"))),
-    ("tables.cuh", include_str!(concat!(env!("OUT_DIR"), "/tables.cuh"))),
+    (
+        "producers.cuh",
+        include_str!(concat!(env!("OUT_DIR"), "/producers.cuh")),
+    ),
+    (
+        "tables.cuh",
+        include_str!(concat!(env!("OUT_DIR"), "/tables.cuh")),
+    ),
     ("rows16.cuh", include_str!("../cuda/rows16.cuh")),
     ("gather.cuh", include_str!("../cuda/gather.cuh")),
     ("activation.cuh", include_str!("../cuda/activation.cuh")),
@@ -38,7 +46,10 @@ pub const NATIVE_LIBRARY: &[(&str, &str)] = &[
     ("slab.glsl", include_str!("../vulkan/slab.glsl")),
     ("activation.glsl", include_str!("../vulkan/activation.glsl")),
     ("repack.glsl", include_str!("../vulkan/repack.glsl")),
-    ("producers.glsl", include_str!(concat!(env!("OUT_DIR"), "/producers.glsl"))),
+    (
+        "producers.glsl",
+        include_str!(concat!(env!("OUT_DIR"), "/producers.glsl")),
+    ),
 ];
 
 /// The layout of the Vulkan tables buffer (`seismic_tables_t`), the
@@ -52,31 +63,11 @@ pub const VULKAN_TABLES_LAYOUT: &str = include_str!(concat!(env!("OUT_DIR"), "/t
 /// at the push constant `seismic_tables`.
 pub const VULKAN_TABLES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/tables.bin"));
 
-/// Load and check `.seismic` sources from `paths`, expanding all native
-/// assets against [`NATIVE_LIBRARY`].
-pub fn load(paths: &[PathBuf], prelude: SourceSet) -> Result<Loaded, LoadError> {
-    seismic_lang::source::load(paths, prelude, NativeAssets::All(NATIVE_LIBRARY))
-}
-
-/// Check `sources`, expanding all native assets against [`NATIVE_LIBRARY`].
-pub fn check_with_assets(
-    sources: SourceSet,
-    base: Option<&Path>,
-    roots: &[PathBuf],
-) -> Result<(CheckedModule, Vec<CapturedAsset>), LoadError> {
-    seismic_lang::source::check_with_assets(sources, base, roots, NativeAssets::All(NATIVE_LIBRARY))
-}
-
-/// Check `sources` with native assets read from `directory`, expanding
-/// against [`NATIVE_LIBRARY`].
-pub fn check_beside(sources: SourceSet, directory: &Path) -> Result<CheckedModule, LoadError> {
-    seismic_lang::source::check_beside(sources, directory, NativeAssets::All(NATIVE_LIBRARY))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use seismic_lang::source::{expand_includes_with_library, NativeAssetFile};
+    use std::path::{Path, PathBuf};
 
     fn fixture(name: &str) -> PathBuf {
         let unique = std::time::SystemTime::now()
@@ -89,6 +80,61 @@ mod tests {
         ));
         std::fs::create_dir_all(root.join("metal/common")).expect("fixture directory");
         root.canonicalize().expect("canonical fixture")
+    }
+
+    #[test]
+    fn load_program_resolves_declaring_directory_and_snapshots_includes() {
+        use seismic_lang::source::{load_program, SourceFile, SourceSet};
+        let text = r#"
+            fn copy_buf<dim N>(x: &[N] f32, out: &mut [N] f32) {
+                par for i in 0..N { out[i] = x[i]; }
+            }
+            native copy_buf for metal from "kernel.metal" {
+                launch copy_kernel {
+                    threadgroups(ceil_div(N, 32), 1, 1);
+                    threads_per_threadgroup(32, 1, 1);
+                }
+            }
+        "#;
+        let files = SourceSet::new(vec![
+            SourceFile {
+                path: "a.seismic".into(),
+                text: "// different source".into(),
+            },
+            SourceFile {
+                path: "metal/copy.seismic".into(),
+                text: text.into(),
+            },
+        ]);
+        let root = fixture("program");
+        let roots = std::slice::from_ref(&root);
+        let dir = root.join("metal");
+        std::fs::write(
+            dir.join("kernel.metal"),
+            "#include \"common/lib.h\"\nBODY\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("common/lib.h"), "ORIGINAL\n").unwrap();
+        assert!(load_program(files.clone(), roots, |_| None, NATIVE_LIBRARY, |_| {}).is_err());
+        let base = |file: &SourceFile| {
+            assert_eq!(file.path, "metal/copy.seismic");
+            Some(dir.as_path())
+        };
+        let mut dependencies = Vec::new();
+        let (_, old) = load_program(files.clone(), roots, base, NATIVE_LIBRARY, |file| {
+            dependencies.push(file.to_owned())
+        })
+        .unwrap();
+        assert_eq!(
+            dependencies,
+            [dir.join("kernel.metal"), dir.join("common/lib.h")]
+        );
+        std::fs::write(dir.join("common/lib.h"), "CHANGED\n").unwrap();
+        let (_, fresh) = load_program(files.clone(), roots, base, NATIVE_LIBRARY, |_| {}).unwrap();
+        assert!(old.values().next().unwrap().contains("ORIGINAL"));
+        assert!(fresh.values().next().unwrap().contains("CHANGED"));
+        assert!(load_program(files, &[dir.join("common")], base, NATIVE_LIBRARY, |_| {}).is_err());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -108,11 +154,26 @@ mod tests {
         };
         let (source, includes, library) =
             expand_includes_with_library(&asset, "h", &[root.clone()], NATIVE_LIBRARY).unwrap();
-        assert_eq!(library, ["packets.h", "element.h", "slab.h", "producers.h", "tables.h"]);
-        assert_eq!(includes.len(), 1, "library files are not filesystem includes");
+        assert_eq!(
+            library,
+            [
+                "packets.h",
+                "element.h",
+                "slab.h",
+                "producers.h",
+                "tables.h"
+            ]
+        );
+        assert_eq!(
+            includes.len(),
+            1,
+            "library files are not filesystem includes"
+        );
         assert!(source.starts_with("#line 1 \"seismic/packets.h\"\n"));
         assert!(source.contains("#line 1 \"seismic/element.h\"\n"));
-        assert!(!source.lines().any(|line| line.trim_start().starts_with("#include")));
+        assert!(!source
+            .lines()
+            .any(|line| line.trim_start().starts_with("#include")));
         assert_eq!(source.matches("struct Rows16 {").count(), 1);
         assert_eq!(source.matches("#define ELEMENT_OF(prefix)").count(), 1);
         assert!(source.ends_with("\nBODY\n"));
@@ -127,8 +188,9 @@ mod tests {
                 path: std::env::temp_dir().join("kernel"),
                 text: format!("#include <seismic/{name}>\n"),
             };
-            let (_, _, library) = expand_includes_with_library(&asset, extension, &[], NATIVE_LIBRARY)
-                .unwrap_or_else(|error| panic!("{name}: {error:?}"));
+            let (_, _, library) =
+                expand_includes_with_library(&asset, extension, &[], NATIVE_LIBRARY)
+                    .unwrap_or_else(|error| panic!("{name}: {error:?}"));
             assert_eq!(library.first(), Some(name), "{name}");
         }
     }

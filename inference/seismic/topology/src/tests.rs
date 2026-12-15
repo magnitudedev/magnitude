@@ -883,7 +883,7 @@ fn windows_wddm_discrete_cuda_keeps_physical_grant_and_attaches_live_dxgi_source
     let mut cuda_report = rtx3090_cuda(uuid);
     cuda_report.luid = Some(luid);
     cuda_report.memory = crate::reports::CudaMemory::Own {
-        usable: Ok(15 * GB),
+        capacity: Ok(crate::CudaCapacity::DriverTotal(15 * GB)),
     };
     reports.cuda.push(cuda_report);
     reports.adapters.push(crate::reports::AdapterReport {
@@ -915,7 +915,7 @@ fn windows_wddm_discrete_cuda_keeps_physical_grant_and_attaches_live_dxgi_source
         .expect("CUDA DeviceOnly path exists");
     let grant = device_path.grant().expect("discrete CUDA path is granted");
     assert_eq!(grant.bytes.value, 15 * GB);
-    assert_eq!(grant.bytes.by, ReportedBy::CudaUsableMemory);
+    assert_eq!(grant.bytes.by, ReportedBy::CudaDriverTotal);
     assert_eq!(grant.kind, GrantKind::DeviceOpened);
     assert_eq!(
         device_path.grant_source(),
@@ -1039,6 +1039,25 @@ fn cpu_hardware_changes_change_the_cpu_executor_identity() {
 /// alike, and a device no API reports one for gets [`CacheSize::UNREPORTED`].
 #[test]
 fn a_device_carries_the_cache_its_apis_report() {
+    let mut reports = rtx3090();
+    let gpu = PhysicalIdentity::Uuid(rtx3090_uuid());
+    let cache_for = |reports: &Reports| {
+        let devices = topology(reports);
+        let id = executor(&devices, BackendName::Cuda, &gpu).physical();
+        devices.physical_device(id).unwrap().cache()
+    };
+    let local = CacheSize {
+        bytes: crate::fixtures::RTX3090_CUDA_L2,
+        is_last_level: true,
+    };
+    assert_eq!(cache_for(&reports), local);
+    reports.vulkan[0].memory_is_host = Some(true);
+    assert_eq!(cache_for(&reports), CacheSize { is_last_level: false, ..local });
+    reports.vulkan.clear();
+    assert_eq!(cache_for(&reports), local);
+    reports.cuda[0].l2 = None;
+    assert_eq!(cache_for(&reports), CacheSize::UNREPORTED);
+
     let topology = topology(&gb10());
     let cache = |identity: &PhysicalIdentity| {
         topology
@@ -1859,7 +1878,7 @@ fn windows_wddm_discrete_cuda_and_vulkan_grant_discrete_host_aperture_while_linu
     cuda_report.total = 8 * GIB;
     cuda_report.max_allocation = 8 * GIB;
     cuda_report.memory = crate::reports::CudaMemory::Own {
-        usable: Ok(7 * GIB + (512 << 20)),
+        capacity: Ok(crate::CudaCapacity::ContextAdjusted(7 * GIB + (512 << 20))),
     };
     reports.cuda.push(cuda_report);
     reports.vulkan.push(vulkan(
@@ -1950,4 +1969,154 @@ fn windows_wddm_discrete_cuda_and_vulkan_grant_discrete_host_aperture_while_linu
             );
         }
     }
+}
+
+/// Astra `maf6za` adversarial test:
+/// - Two directed paths sharing a PCIe root complex contention domain (`gpu0 -> gpu1`
+///   and `gpu0 -> gpu2` on `HostNode::Node(0)`) report the shared contention domain.
+/// - Asymmetric peer access (`gpu0 -> gpu1` has P2P, reverse `gpu1 -> gpu0` lacks
+///   peer access) keeps `gpu1 -> gpu0` strictly non-peer and adds `HostMemoryBus`.
+/// - Host-staged buffer constraints alias the existing `DiscreteHostAperture(phys)`
+///   alongside `ConstraintId::HostRam` (single stable ID per scarce pool, charged once).
+#[test]
+fn directed_paths_share_root_and_aperture_while_reverse_lacking_peer_access_fails_closed() {
+    use crate::{ConstraintId, ContentionDomainId, CudaPeerReport, HostNode, InterconnectKind};
+
+    let uuid0 = rtx3090_uuid();
+    let mut uuid1 = uuid0;
+    uuid1[15] ^= 0x11;
+    let mut uuid2 = uuid0;
+    uuid2[15] ^= 0x22;
+
+    let mut gpu0 = rtx3090_cuda(uuid0);
+    let mut gpu1 = rtx3090_cuda(uuid1);
+    let mut gpu2 = rtx3090_cuda(uuid2);
+    gpu0.host_node = HostNode::Node(0);
+    gpu1.host_node = HostNode::Node(0);
+    gpu2.host_node = HostNode::Node(0);
+
+    // Asymmetric: gpu0 -> gpu1 and gpu0 -> gpu2 have PCIe P2P;
+    // reverse gpu1 -> gpu0 LACKS peer access!
+    gpu0.peers = vec![
+        CudaPeerReport {
+            peer_uuid: uuid1,
+            can_access_peer: true,
+            native_atomic_supported: false,
+            performance_rank: Some(1),
+            cuda_array_access_supported: false,
+        },
+        CudaPeerReport {
+            peer_uuid: uuid2,
+            can_access_peer: true,
+            native_atomic_supported: false,
+            performance_rank: Some(1),
+            cuda_array_access_supported: false,
+        },
+    ];
+    gpu1.peers = vec![CudaPeerReport {
+        peer_uuid: uuid0,
+        can_access_peer: false,
+        native_atomic_supported: false,
+        performance_rank: None,
+        cuda_array_access_supported: false,
+    }];
+    gpu2.peers = vec![];
+
+    let mut reports = rtx3090_host();
+    reports.cuda.push(gpu0);
+    reports.cuda.push(gpu1);
+    reports.cuda.push(gpu2);
+    // Also attach a Linux discrete Vulkan view of gpu0 so gpu0 has a
+    // `DiscreteHostAperture` grant on `HostRam` that staging must alias.
+    let mut vk0 = rtx3090_vulkan(uuid0);
+    vk0.host_node = HostNode::Node(0);
+    reports.vulkan.push(vk0);
+
+    let topo = topology(&reports);
+    assert_consistent(&topo);
+
+    let store_of = |uuid: [u8; 16]| {
+        let exec = executor(&topo, BackendName::Cuda, &PhysicalIdentity::Uuid(uuid));
+        let store = topo
+            .stores()
+            .iter()
+            .find(|s| matches!(s.kind(), StoreKind::DeviceMemory(p) if *p == exec.physical()))
+            .expect("discrete GPU store");
+        (exec.id(), store.id())
+    };
+    let (e0, s0) = store_of(uuid0);
+    let (e1, s1) = store_of(uuid1);
+    let (_e2, s2) = store_of(uuid2);
+
+    let p_0_to_1 = topo
+        .directed_transfer_path(s0, s1, e0)
+        .expect("gpu0 -> gpu1 path");
+    let p_0_to_2 = topo
+        .directed_transfer_path(s0, s2, e0)
+        .expect("gpu0 -> gpu2 path");
+    let p_1_to_0 = topo
+        .directed_transfer_path(s1, s0, e1)
+        .expect("gpu1 -> gpu0 reverse path");
+
+    // Forward paths have PCIe P2P; reverse direction lacking peer access does NOT.
+    assert_eq!(topo.transfer_path_is_direct_peer(p_0_to_1.id()), Some(true));
+    assert_eq!(topo.transfer_path_is_direct_peer(p_0_to_2.id()), Some(true));
+    assert_eq!(topo.transfer_path_is_direct_peer(p_1_to_0.id()), Some(false));
+    assert_eq!(p_1_to_0.interconnect(), Some(InterconnectKind::HostStaged));
+
+    // Shared PCIe root complex contention domain on Node(0) across both forward paths.
+    let root0 = ContentionDomainId::PcieRootComplex(HostNode::Node(0));
+    assert_eq!(
+        topo.transfer_contention_domains(p_0_to_1.id()),
+        Some(vec![root0.clone()])
+    );
+    assert_eq!(
+        topo.transfer_contention_domains(p_0_to_2.id()),
+        Some(vec![root0.clone()])
+    );
+    assert_eq!(
+        topo.transfer_paths_share_contention_domain(p_0_to_1.id(), p_0_to_2.id()),
+        Some(true)
+    );
+
+    // Reverse host-staged path traverses BOTH HostMemoryBus and the shared PCIe root complex.
+    let rev_domains = topo
+        .transfer_contention_domains(p_1_to_0.id())
+        .expect("reverse path domains");
+    assert!(rev_domains.contains(&ContentionDomainId::HostMemoryBus));
+    assert!(rev_domains.contains(&root0));
+    assert_eq!(
+        topo.transfer_paths_share_contention_domain(p_0_to_1.id(), p_1_to_0.id()),
+        Some(true)
+    );
+
+    // Scarce pool aliasing: Vulkan executor on gpu0 has a `DiscreteHostAperture(Uuid(uuid0))`
+    // grant; `staging_constraints` and `host_staged_transfer_constraints` alias that exact
+    // existing `ConstraintId::DiscreteHostAperture` alongside `ConstraintId::HostRam` (charged once).
+    let vk0_exec = executor(&topo, BackendName::Vulkan, &PhysicalIdentity::Uuid(uuid0));
+    let vk0_shared_path = vk0_exec.paths(Contract::Shared)[0];
+    let path_constraints = topo.path_constraints(vk0_shared_path).unwrap();
+    let expected_aperture = ConstraintId::DiscreteHostAperture(PhysicalIdentity::Uuid(uuid0));
+    assert!(path_constraints.contains(&ConstraintId::HostRam));
+    assert!(path_constraints.contains(&expected_aperture));
+
+    let staged_constraints = topo
+        .host_staged_transfer_constraints(vk0_exec.id(), e1)
+        .unwrap();
+    assert_eq!(
+        staged_constraints
+            .iter()
+            .filter(|&&ref c| *c == ConstraintId::HostRam)
+            .count(),
+        1,
+        "HostRam must be charged once per live pinned buffer"
+    );
+    assert_eq!(
+        staged_constraints
+            .iter()
+            .filter(|&&ref c| *c == expected_aperture)
+            .count(),
+        1,
+        "staging must alias existing DiscreteHostAperture(phys) once"
+    );
 }

@@ -896,3 +896,52 @@ fn live_compressor_and_paired_iogpu_eliminate_1s_host_statistics_skew() {
     );
     reset_sample_history();
 }
+
+#[test]
+fn macos_user_reserve_preserves_used_and_deducts_above_free_target() {
+    let _guard = SAMPLE_HISTORY_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    reset_sample_history();
+    let page = 16u64 << 10;
+    let total = 64 * GB;
+    let free_target_pages = (256 << 20) / page;
+    let mac = Mac::new().counts(&[
+        ("hw.memsize", total),
+        ("vm.page_free_count", (16 * GB) / page),
+        ("vm.vm_page_free_target", free_target_pages),
+        ("vm.page_pageable_external_count", (8 * GB) / page),
+    ]);
+
+    let base = super::memory::sample_with_limits(&mac, &seismic_topology::StoreMemoryLimit::default());
+    let base_used = i128::from(base.total) - i128::from(base.supply.balance());
+
+    // Reserve at or below applied `free_target` (256 MiB) is a strict no-op.
+    let at_floor = super::memory::sample_with_limits(
+        &mac,
+        &seismic_topology::StoreMemoryLimit {
+            max_bytes: Some(40 * GB),
+            reserve_bytes: Some(256 << 20),
+        },
+    );
+    assert_eq!(at_floor.total, base.total);
+    assert_eq!(at_floor.supply, base.supply);
+
+    // Reserve of 6 GiB deducts only the excess above 256 MiB and keeps `used` invariant.
+    let extra = 6 * GB - (256 << 20);
+    let limited = super::memory::sample_with_limits(
+        &mac,
+        &seismic_topology::StoreMemoryLimit {
+            max_bytes: Some(40 * GB),
+            reserve_bytes: Some(6 * GB),
+        },
+    );
+    assert_eq!(limited.total, total - extra);
+    assert_eq!(limited.supply.total(), base.supply.total() - extra);
+    assert_eq!(
+        i128::from(limited.total) - i128::from(limited.supply.balance()),
+        base_used,
+        "macOS reserve_bytes must keep used invariant"
+    );
+    reset_sample_history();
+}

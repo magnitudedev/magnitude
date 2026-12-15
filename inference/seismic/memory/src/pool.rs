@@ -202,6 +202,7 @@ pub struct Move<H> {
 pub struct Vacating<H> {
     block: BlockId,
     moves: Vec<Move<H>>,
+    copied: Vec<bool>,
 }
 
 impl<H> Vacating<H> {
@@ -211,6 +212,15 @@ impl<H> Vacating<H> {
 
     pub fn moves(&self) -> &[Move<H>] {
         &self.moves
+    }
+
+    /// Record that the destination granule `to` of a move in this vacation has
+    /// been adopted/owned by its holder so [`GranulePool::unvacate`] leaves it
+    /// in place instead of releasing it.
+    pub fn mark_copied(&mut self, to: GranuleId) {
+        if let Some(idx) = self.moves.iter().position(|mv| mv.to == to) {
+            self.copied[idx] = true;
+        }
     }
 }
 
@@ -651,7 +661,7 @@ impl<B: Blocks, H: Copy + std::fmt::Debug> GranulePool<B, H> {
         self.held.get_mut(&block).expect("a held block").state = BlockState::Vacating { moves: move_count };
         self.in_flight_moves += u64::from(move_count);
         self.free.retain(|granule| granule.block != block);
-        let moves = live
+        let moves: Vec<_> = live
             .into_iter()
             .zip(elsewhere)
             .map(|((from, holder), to)| {
@@ -663,13 +673,15 @@ impl<B: Blocks, H: Copy + std::fmt::Debug> GranulePool<B, H> {
                 Move { holder, from, from_address: self.address(from), to, to_address: self.address(to) }
             })
             .collect();
-        Some(Vacating { block, moves })
+        let copied = vec![false; moves.len()];
+        Some(Vacating { block, moves, copied })
     }
 
-    /// Give up emptying `vacating` (a copy out of it failed): its free
-    /// granules take claims again, and the granules a holder still holds
-    /// stay where they are. Granules already copied out stay at their new
-    /// places.
+    /// Give up emptying `vacating` (a copy out of it failed): atomically
+    /// release any uncopied destination granules still held in other blocks,
+    /// return `vacating`'s block to `Serving`, and return its free granules to
+    /// the free set. Granules already copied out (marked via
+    /// [`Vacating::mark_copied`]) stay at their new places.
     ///
     /// # Panics
     /// Where `vacating`'s block is not held or not vacating.
@@ -689,6 +701,11 @@ impl<B: Blocks, H: Copy + std::fmt::Debug> GranulePool<B, H> {
             .map(|(index, _)| GranuleId { block, index: index as u32 })
             .collect::<Vec<_>>();
         self.free.extend(free);
+        for (mv, copied) in vacating.moves.into_iter().zip(vacating.copied) {
+            if !copied && self.holder(mv.to).is_some() {
+                self.release(mv.to, None);
+            }
+        }
     }
 
     /// Like [`Self::vacated`], but returns `Err(vacating)` unchanged when a

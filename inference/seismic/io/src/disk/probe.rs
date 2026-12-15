@@ -43,55 +43,22 @@
 //! through the engine, 128 KiB the slowest). A reader no step waits on (a
 //! load's import: no [`Urgent`]) probes [`LEAST_READ`] alone.
 //!
-//! The probe keeps the whole curve ([`Curve`]): every point it measured, with
-//! its noise, and each lone time. Nothing is collapsed where it is measured;
-//! the link's depths and read sizes ([`Shape`]) are derived from it where
-//! they are used, by these rules (every "within the noise" is of the two
-//! points' spreads, or a median's standard error):
+//! The full curve stores every measured point with its dispersion. Two
+//! entries tie only if both support their midpoint. A single unstable arm
+//! must not hide the gap between its median and a reproducible winner.
 //!
-//! - **The knee** of a line: the narrowest window whose rate is within the
-//!   noise of its best rate. M4 Max stacked ranges: 16 to 32 deep, by the
-//!   noise; M4 Pro: 4 deep; GB10 above any decode depth.
-//! - **The knee depth**: the most in flight, parked and read ahead, beside
-//!   which a read ahead may start. A request's is set by its **range
-//!   line**: its own ranges, each one piece, read ahead through the
-//!   engine's queue with more queued than its link admits, the link's knee
-//!   that many ranges, at every depth to 8 ranges and a quarter more each
-//!   past it, to the first depth within the noise of the one before: the
-//!   reads it prices, read as they are. A line held instead by a thread a
-//!   range, each waiting for its own read before the next, paid a wake a
-//!   read and read an M4 Pro's drive 3–4% short of the engine's queue
-//!   (4.07–4.17 GB/s 3–4 deep against 4.31–4.34, `tests/read_path.rs`),
-//!   placing its knee a range deep. A range holds its piece in flight, its
-//!   bytes as the aligned read that serves it at any offset
-//!   ([`Urgent::span`]), so a knee of `k` ranges admits `k`. Its knee is the
-//!   fewest ranges whose transfers at the line's best rate cover one
-//!   range's latency, `⌈D/R₁⌉` (`latency_knee`): fewer leave the drive a
-//!   gap between reads, and each one more adds no rate and delays a parked
-//!   read arriving behind them by a range's transfer (an M4 Pro's internal
-//!   drive: about 0.12 ms for each 640 KB range more). The knee of the
-//!   line's noise placed it a range past that (cecff5's 3900 KiB, where
-//!   simulating its two-row cell at 2600 gained 2 ms a token). A knee of
-//!   other reads misplaces it: an M4 Pro's 1 MiB reads put it at 4 MiB
-//!   where its 580–710 KiB ranges reach their rate 4 deep, about 2.6 MB;
-//!   and threads reading those ranges reach 5.1 GB/s where the engine reads
-//!   a prompt's experts at 3.86, so only the engine's own reads say what
-//!   its reads ahead are served at. Its reads ahead are cut at the least
-//!   read size holding its widest range, so each is one piece, as the line
-//!   read them. A reader no step waits on reads ahead to its line's knee
-//!   (below).
-//! - **The size read ahead** with no request: of the sizes that reach the
-//!   volume's best rate, the one whose knee holds the fewest bytes, the
-//!   wider of two that tie (fewer pieces, the same depth); its knee is the
-//!   knee depth.
-//! - **The size read due:** the one a lone request, the step's whole
-//!   request ([`Urgent`]), is served soonest at through the engine, its
-//!   least median: a park waits for every piece of its request, not for its
-//!   first. Sizes within each other's noise
-//!   cost it the same, so no tie rule picks among them: one that took the
-//!   least such size by threads' timing chose 128 KiB demand reads on Mac
-//!   Metal, slower than 256 KiB through the engine (capped decode +3.4%). A
-//!   reader with no request reads due pieces at the size read ahead.
+//! - The knee is the narrowest window tied with the best measured rate.
+//!   With no request, favor the wider piece at that window to save issues.
+//!   With a request, use its whole-range line measured through the read
+//!   engine. Switch to split reads only if a measured point at its chosen
+//!   cut already beats the entire range line within the same bytes in
+//!   flight, even after accounting for dispersion. Switch read size and
+//!   depth together.
+//! - Parked requests favor the lowest measured whole-request latency.
+//!   Within those ties prefer the read with the highest observed throughput
+//!   at a depth the worker pool can provide. Keep the smaller cut on an
+//!   exact throughput tie to preserve parallelism.
+//! - Bulk requests keep the read and depth of the same winning observation.
 //! - **The due depth:** the least window holding a step's whole request,
 //!   the depth its lone time was measured at, so none of its pieces waits
 //!   on the host for another to end (Qwen3.6 on an M4 Pro's internal
@@ -114,14 +81,13 @@
 //! the median of its passes ([`read_cores`]): what the host keeps free for
 //! the pool's workers, at the deepest the link reads at once.
 //!
-//! A reader measures nothing: the probe runs where nothing waits on it
-//! ([`probe_volume`], the measurement job), a load adopts its curve
-//! ([`adopt_volume`]), and until one exists a volume reads at
-//! [`Shape::PENDING`].
+//! The background job owns full probing. A serving group opened before
+//! adoption samples its own workload at serial and feasible parallel
+//! worker counts. Ordinary unmeasured readers use only resource limits.
 
 use super::file::SourceFile;
 use super::platform::{process_cpu_seconds, thread_cpu_seconds};
-use super::volume::{EarlierChoice, Shape, VolumeReads};
+use super::volume::{EarlierChoice, ReadWindow, Shape, VolumeReads};
 #[cfg(doc)]
 use super::volume::{adopt_volume, probe_volume, read_cores};
 use super::ALIGNMENT;
@@ -151,22 +117,6 @@ const EVERY_DEPTH_TO: u64 = 8;
 /// when `depth < EVERY_DEPTH_TO`, so multi-channel NVMe saturation is
 /// measured even for large multi-MiB ranges.
 const MIN_RANGE_PROBE_WINDOW: u64 = 32 * 1024 * 1024;
-
-/// Minimum fraction of peak throughput a point must reach to qualify as a
-/// knee, preventing wide `spread` noise bars from collapsing `range_knee` or
-/// `at_best` to `depth = 1`.
-const RANGE_KNEE_FRACTION: f64 = 0.95;
-
-/// Minimum fraction of the probed `points` lines' peak throughput that a
-/// request's `ranges` line must reach; below this, the range line is treated
-/// as collapsed/under-saturated and `knee` is floored to the `points` knee.
-const RANGE_POINTS_MIN_FRACTION: f64 = 0.70;
-
-/// Minimum preferred `due_read` when tie-breaking lone timings within
-/// measurement noise: avoids 128–256 KiB fragmentation without collapsing
-/// flat/noisy curves to `whole_range()` (e.g. 8 MiB), so multi-MB expert
-/// parts still stripe across parallel reads and sustain NVMe QD.
-const PREFERRED_MIN_DUE_READ: u64 = 512 * 1024;
 
 /// The alignment grain a model file stores tensors at.
 const TENSOR_GRAIN: u64 = 32;
@@ -347,6 +297,9 @@ pub(crate) struct VolumeLines {
 /// reads, whatever other requests of the volume adopt after it; or the rule
 /// before's five figures, where only those are stored.
 enum Adopted {
+    /// Timed random uncached worker reads for an opening that preceded
+    /// the full volume job. Never merged into the job's grid.
+    Opening { size: u64, arms: Vec<OpeningArm> },
     Curve(Curve),
     Earlier(EarlierChoice),
 }
@@ -360,11 +313,52 @@ impl VolumeLines {
     pub(crate) fn shape(&self, urgent: Option<&Urgent>) -> Shape {
         match self.requests.get(&urgent.cloned()) {
             Some(Adopted::Earlier(earlier)) => earlier.shape(),
+            Some(Adopted::Opening { arms, .. }) => {
+                let point = bulk_point(arms.iter().map(OpeningArm::point));
+                Shape {
+                    due: point.window,
+                    stream_due: point.window,
+                    knee: point.window,
+                    ahead_read: point.read,
+                    due_read: point.read,
+                    window: ReadWindow::Opening { cores: point.cores },
+                }
+            }
             Some(Adopted::Curve(curve)) => {
                 Shape::of(&curve.points, urgent.map(|urgent| Request { urgent, lone: &curve.lone, ranges: &curve.ranges }))
             }
             None => Shape::pending_for(urgent),
         }
+    }
+
+    /// Claim the request's measured worker budget before choosing CPU
+    /// width. Probe one worker and the request's feasible parallelism
+    /// in alternating order when no full measurement is available.
+    /// The two live buffers per worker fit one probe window in total.
+    pub(crate) fn opening_cores(
+        &mut self,
+        urgent: &Urgent,
+        size: u64,
+        sample_queue: impl FnOnce() -> Result<Vec<OpeningArm>, Error>,
+    ) -> Result<f64, Error> {
+        let key = Some(urgent.clone());
+        let sample = match self.requests.get(&key) {
+            None => true,
+            Some(Adopted::Opening { size: previous, .. }) => *previous < size,
+            Some(Adopted::Earlier(_) | Adopted::Curve(_)) => false,
+        };
+        if sample {
+            let arms = sample_queue()?;
+            self.requests.insert(key, Adopted::Opening { size, arms });
+        }
+        let cores = match self.shape(Some(urgent)).window {
+            ReadWindow::Observed { cores, .. } | ReadWindow::Opening { cores } => cores,
+            ReadWindow::Resources => unreachable!("the request has just been measured or adopted"),
+        };
+        if !cores.is_finite() || cores < 0. {
+            return Err(Error::Invalid(format!("invalid volume worker time {cores}")));
+        }
+        Ok(cores)
     }
 
     /// Hold `curve`, probed for `urgent` through a file of `size` bytes:
@@ -430,7 +424,7 @@ impl VolumeLines {
             for at in 0..grid.len() {
                 let at = if pass % 2 == 0 { at } else { grid.len() - 1 - at };
                 let (read, window) = grid[at];
-                passes[at].push(rate(file, read, (window / read) as usize)?);
+                passes[at].push(rate(file, read, (window / read) as usize, &[])?);
             }
         }
         for read in grid.iter().map(|&(read, _)| read) {
@@ -450,6 +444,22 @@ pub(crate) struct Request<'a> {
     pub(crate) ranges: &'a [Point],
 }
 
+/// Retain a jointly observed piece and depth. Exact throughput ties use
+/// fewer workers, then less outstanding storage, independent of input order.
+fn bulk_point(points: impl Iterator<Item = Point>) -> Point {
+    points.max_by(|a, b| {
+        a.rate.total_cmp(&b.rate)
+            .then_with(|| (b.window / b.read).cmp(&(a.window / a.read)))
+            .then_with(|| b.window.cmp(&a.window))
+    }).expect("a measured volume has a point")
+}
+
+/// Neither arm gets to declare a tie solely because its own measurements
+/// are noisy. Both spreads must cover the midpoint of the medians.
+fn indistinguishable(a: f64, da: f64, b: f64, db: f64) -> bool {
+    a == b || (a > da && b > db && (a - b).abs() / 2. <= da.min(db))
+}
+
 impl Shape {
     /// How a volume of `points` is read ("A volume's curve"): for a
     /// request, its due pieces at the size it is read whole soonest at, at a
@@ -458,8 +468,7 @@ impl Shape {
     pub(crate) fn of(points: &[Point], request: Option<Request>) -> Self {
         let top = *points.iter().max_by(|a, b| a.rate.total_cmp(&b.rate)).expect("a probed point");
         let at_best = |point: &Point| {
-            point.rate >= RANGE_KNEE_FRACTION * top.rate
-                && point.rate + point.spread + top.spread >= top.rate
+            indistinguishable(point.rate, point.spread, top.rate, top.spread)
         };
         let line = |read: u64| {
             let mut line = points.iter().copied().filter(|point| point.read == read).collect::<Vec<_>>();
@@ -476,16 +485,23 @@ impl Shape {
             .min_by_key(|&(read, knee)| (knee, std::cmp::Reverse(read)))
             .expect("the best point reaches its own rate");
         let (ahead_read, knee, ahead_cores) = match &request {
-            // The range line's measured knee, its reads ahead whole ranges;
-            // cross-checked against `points` so a noisy/stalled range line can
-            // never collapse `knee` below the drive's measured saturation depth.
+            // Compare splitting only when even a narrower grid window
+            // with that piece size beats the entire whole-range response
+            // after accounting for the observed spreads. Switch both the
+            // read and its knee together, never transplant a depth.
             Some(request) => {
-                let mut knee = range_knee(request.ranges);
-                let ranges_top = request.ranges.iter().max_by(|a, b| a.rate.total_cmp(&b.rate)).expect("a probed range line");
-                if ranges_top.rate < RANGE_POINTS_MIN_FRACTION * top.rate {
-                    knee = knee.max(points_knee.next_multiple_of(request.urgent.span()));
+                let knee = range_knee(request.ranges);
+                let split_is_faster = points_read < request.urgent.whole_range()
+                    && line(points_read).iter().any(|split| {
+                        split.window <= knee && request.ranges.iter().all(|range| {
+                            split.rate - split.spread > range.rate + range.spread
+                        })
+                    });
+                if split_is_faster {
+                    (points_read, points_knee, cores_at(&line(points_read), points_knee))
+                } else {
+                    (request.urgent.whole_range(), knee, cores_at(request.ranges, knee))
                 }
-                (request.urgent.whole_range(), knee, cores_at(request.ranges, knee))
             }
             // Each size reaching the best rate, at its knee.
             None => (points_read, points_knee, cores_at(&line(points_read), points_knee)),
@@ -496,48 +512,35 @@ impl Shape {
                 .iter()
                 .min_by(|a, b| a.seconds.total_cmp(&b.seconds))
                 .expect("a request's lone times");
-            let tied = request
-                .lone
-                .iter()
-                .filter(|lone| lone.seconds <= best.seconds + best.error + lone.error)
-                .map(|lone| lone.read);
-            tied.clone()
-                .filter(|&read| read >= PREFERRED_MIN_DUE_READ)
-                .min()
-                .or_else(|| tied.max())
-                .expect("the best lone time is within its own error")
+            // Of the fastest observed lone requests choose the read
+            // with greatest throughput measured within the serving pool.
+            // Exact throughput ties keep the smaller cut for parallelism.
+            let tied = |point: &&Point| {
+                point.window / point.read <= scheduler::MAX_WORKERS as u64
+                    && request.lone.iter().any(|lone| {
+                        point.read == lone.read
+                            && indistinguishable(lone.seconds, lone.error, best.seconds, best.error)
+                    })
+            };
+            points.iter().filter(tied)
+                .max_by(|a, b| a.rate.total_cmp(&b.rate).then_with(|| b.read.cmp(&a.read)))
+                .map_or(best.read, |point| point.read)
         });
         let due_line = line(due_read);
         let full = full_rate(&due_line);
         let due = full.window.max(knee).max(request.as_ref().map_or(0, |request| request.urgent.whole()));
-        // Derive bulk-prefill (`Standing::Streamed`) byte depth directly from
-        // the volume's measured curve and bulk `stream_read` piece size: bulk
-        // transfers cut pieces at `stream_read >= 4 MiB` (up to 32x larger than
-        // decode's `due_read`), so scaling by the volume's measured piece
-        // concurrency (`<= 32` concurrent pieces, capped at `4 * WIDEST_WINDOW`)
-        // keeps fast NVMe drives saturated without inflating early-plateauing
-        // drives (`due < WIDEST_WINDOW / 2`) or touching decode's `due`/`knee`.
-        let stream_read = ahead_read.max(4 * 1024 * 1024);
-        let widest_read = *reads.last().expect("a probed read size");
-        let stream_line = line(widest_read);
-        let stream_knee = range_knee(&stream_line);
-        let target_pieces = stream_knee
-            .div_ceil(widest_read.max(LEAST_READ))
-            .max((due / due_read.max(LEAST_READ)).min(32))
-            .clamp(1, 32);
-        let bulk_depth = if due < WIDEST_WINDOW / 2 {
-            due
-        } else {
-            stream_read.saturating_mul(target_pieces)
-        };
-        let stream_due = due.max(bulk_depth).min(WIDEST_WINDOW.saturating_mul(4));
+        let stream = bulk_point(points.iter().copied());
+        let stream_due = stream.window;
         Self {
             due,
             stream_due,
             knee,
             ahead_read,
             due_read,
-            cores: cores_at(&due_line, full.window).max(ahead_cores),
+            window: ReadWindow::Observed {
+                stream_read: stream.read,
+                cores: cores_at(&due_line, full.window).max(ahead_cores).max(stream.cores),
+            },
         }
     }
 }
@@ -554,8 +557,7 @@ fn range_knee(line: &[Point]) -> u64 {
     let top = line.iter().max_by(|a, b| a.rate.total_cmp(&b.rate)).expect("a probed range line");
     line.iter()
         .filter(|point| {
-            point.rate >= RANGE_KNEE_FRACTION * top.rate
-                && point.rate + point.spread + top.spread >= top.rate
+            indistinguishable(point.rate, point.spread, top.rate, top.spread)
         })
         .map(|point| point.window)
         .min()
@@ -568,7 +570,7 @@ pub(crate) fn full_rate(line: &[Point]) -> Point {
     let top = line.iter().max_by(|a, b| a.rate.total_cmp(&b.rate)).expect("a probed point");
     *line
         .iter()
-        .filter(|point| point.rate + point.spread + top.spread >= top.rate)
+        .filter(|point| indistinguishable(point.rate, point.spread, top.rate, top.spread))
         .max_by_key(|point| point.window)
         .expect("the best is within its own noise")
 }
@@ -609,14 +611,83 @@ fn random_offset(file: &SourceFile, state: &mut u64, length: u64, grain: u64) ->
     *state % (file.size.saturating_sub(length) / grain + 1) * grain
 }
 
+/// Retain every worker arm's throughput and CPU-time observations until
+/// the request adopts its full volume curve.
+pub(crate) struct OpeningArm {
+    read: u64,
+    depth: u64,
+    passes: [(f64, f64); PASSES],
+}
+
+impl OpeningArm {
+    fn point(&self) -> Point {
+        Point::of(self.read, self.depth * self.read, &self.passes)
+    }
+}
+
+/// The opening is latency-sensitive. Time only the queue's operating
+/// endpoints, keeping this evidence separate from the full range curve.
+/// No file-wide eviction. Use the same uncached descriptor policy as the
+/// bank and include bounce copies in the measured worker occupancy.
+pub(super) fn opening_points(file: &SourceFile, urgent: &Urgent) -> Result<Vec<OpeningArm>, Error> {
+    sample_opening(file.size, urgent, |read, depth| rate(file, read, depth, &urgent.parts))
+}
+
+fn sample_opening(
+    size: u64,
+    urgent: &Urgent,
+    mut observe: impl FnMut(u64, usize) -> Result<(f64, f64), Error>,
+) -> Result<Vec<OpeningArm>, Error> {
+    if urgent.records == 0 || urgent.parts.is_empty() || urgent.parts.contains(&0) || size == 0 {
+        return Err(Error::Invalid("an opening requires nonempty file ranges".into()));
+    }
+    let limit = scheduler::MAX_WORKERS as u64;
+    let file_span = size.next_multiple_of(ALIGNMENT);
+    let read = urgent.whole_range().min(WIDEST_WINDOW / (2 * limit)).min(file_span);
+    let pieces = urgent.parts.iter().map(|bytes| bytes.div_ceil(read)).sum::<u64>();
+    let parallel = urgent.records.saturating_mul(pieces).min(limit).min(file_span / read);
+    let mut depths = vec![1];
+    if parallel > 1 {
+        depths.push(parallel);
+    }
+    let mut samples = vec![Vec::with_capacity(PASSES); depths.len()];
+    for pass in 0..PASSES {
+        for turn in 0..depths.len() {
+            let i = if pass % 2 == 0 { turn } else { depths.len() - 1 - turn };
+            let depth = depths[i];
+            let observation = observe(read, depth as usize);
+            match observation {
+                // The successful serial arm remains authoritative if this
+                // process cannot provision the requested parallel workers.
+                Err(Error::ThreadStart(_)) if depth > 1 => {
+                    depths.truncate(1);
+                    if pass % 2 == 1 {
+                        samples[0].push(observe(read, 1)?);
+                    }
+                    break;
+                }
+                result => samples[i].push(result?),
+            }
+        }
+    }
+    Ok(depths.into_iter().zip(samples)
+        .map(|(depth, samples)| OpeningArm {
+            read,
+            depth,
+            passes: samples.try_into().expect("every retained arm completed every pass"),
+        })
+        .collect())
+}
+
 /// The bytes a second `file` reads at, and the cores its reads occupy, with
 /// `depth` reads of `read` bytes in flight: `depth` threads, each reading
 /// at random aligned offsets for [`PROBE_SECONDS`] from when every one has
 /// started, each read into a buffer and copied out as a piece that does not
 /// land straight is (the most a piece costs the host).
-fn rate(file: &SourceFile, read: u64, depth: usize) -> Result<(f64, f64), Error> {
+fn rate(file: &SourceFile, read: u64, depth: usize, parts: &[u64]) -> Result<(f64, f64), Error> {
     let span = file.size.div_ceil(ALIGNMENT) * ALIGNMENT;
-    let length = read.min(span) as usize;
+    let read = read.min(span);
+    let length = read as usize;
     // Where every thread reads until, once all have started; none where one
     // could not, which ends the others at once.
     let start = (Mutex::new(None::<Option<Instant>>), Condvar::new());
@@ -630,11 +701,26 @@ fn rate(file: &SourceFile, read: u64, depth: usize) -> Result<(f64, f64), Error>
                 let until = until.expect("the probe started");
                 let began = thread_cpu_seconds()?;
                 let mut bytes = 0;
-                while until.is_some_and(|until| Instant::now() < until) {
-                    let at = random_offset(file, &mut state, length as u64, ALIGNMENT);
-                    file.read_block(at, buffer.bytes_mut())?;
-                    sink.copy_from_slice(buffer.bytes_mut());
-                    bytes += (at + length as u64).min(file.size) - at;
+                let mut part = thread as usize;
+                let mut remaining = 0;
+                while until.is_some_and(|until| bytes == 0 || Instant::now() < until) {
+                    let payload = if parts.is_empty() {
+                        read
+                    } else {
+                        if remaining == 0 {
+                            remaining = parts[part % parts.len()];
+                            part += 1;
+                        }
+                        let payload = remaining.min(read);
+                        remaining -= payload;
+                        payload
+                    };
+                    let size = payload.next_multiple_of(ALIGNMENT) as usize;
+                    let at = random_offset(file, &mut state, size as u64, ALIGNMENT);
+                    file.read_block(at, &mut buffer.bytes_mut()[..size])?;
+                    sink[..size].copy_from_slice(&buffer.bytes_mut()[..size]);
+                    std::hint::black_box(&sink[..size]);
+                    bytes += (at + payload).min(file.size) - at;
                 }
                 Ok((bytes, thread_cpu_seconds()? - began, Instant::now()))
             }
@@ -655,6 +741,9 @@ fn rate(file: &SourceFile, read: u64, depth: usize) -> Result<(f64, f64), Error>
             ended = ended.max(end);
         }
         let wall = (ended - began).as_secs_f64();
+        if bytes == 0 || wall <= 0. || !cpu.is_finite() || cpu < 0. {
+            return Err(Error::Invalid("invalid volume timing".into()));
+        }
         Ok((bytes as f64 / wall, cpu / wall))
     })
 }
@@ -686,7 +775,7 @@ fn lone(key: Volume, file: &Arc<SourceFile>, urgent: &Urgent, reads: &[u64]) -> 
     let volumes = reads
         .iter()
         .map(|&read| {
-            let volume = VolumeReads { id: key, shape: Shape { due: WIDEST_WINDOW, stream_due: WIDEST_WINDOW, knee: WIDEST_WINDOW, ahead_read: read, due_read: read, cores: 0. } };
+            let volume = VolumeReads { id: key, shape: Shape { due: WIDEST_WINDOW, stream_due: WIDEST_WINDOW, knee: WIDEST_WINDOW, ahead_read: read, due_read: read, window: ReadWindow::Resources } };
             let need = scheduler::need(&volume);
             (volume, need)
         })
@@ -758,8 +847,7 @@ fn range_line(key: Volume, file: &Arc<SourceFile>, urgent: &Urgent) -> Result<Ve
         let plateau = min_probed
             && best.is_some_and(|best| {
                 point.window >= 2 * best.window
-                    && point.rate <= best.rate + best.spread + point.spread
-                    && best.rate >= RANGE_KNEE_FRACTION * point.rate
+                    && (point.rate <= best.rate || indistinguishable(point.rate, point.spread, best.rate, best.spread))
             });
         if best.is_none_or(|best| point.rate > best.rate) {
             best = Some(point);
@@ -784,7 +872,7 @@ fn ranges_rate(key: Volume, file: &Arc<SourceFile>, urgent: &Urgent, depth: u64)
     let parts = &urgent.parts;
     let widest = *parts.iter().max().expect("a request has a range");
     let window = depth * urgent.span();
-    let volume = VolumeReads { id: key, shape: Shape { due: window, stream_due: window, knee: window, ahead_read: urgent.whole_range(), due_read: urgent.whole_range(), cores: 0. } };
+    let volume = VolumeReads { id: key, shape: Shape { due: window, stream_due: window, knee: window, ahead_read: urgent.whole_range(), due_read: urgent.whole_range(), window: ReadWindow::Resources } };
     // The pool's workers for its ranges are the probe's, while it runs.
     let need = scheduler::need(&volume);
     let outstanding = Arc::default();
@@ -877,11 +965,10 @@ mod tests {
 
     /// On a flat/noisy `lone` curve (like RTX 5090 `0dc511` with 6 MiB ranges),
     /// `due_read` must not collapse to `whole_range()` (`8192 KiB`): it picks
-    /// the smallest tied size `>= 512 KiB` so multi-MB expert parts stripe
+    /// the smallest piece reaching peak rate with the available workers, so parts stripe
     /// across parallel reads and `queue_depth()` stays well above 10.
     #[test]
     fn flat_noisy_lone_curve_does_not_collapse_due_read_to_whole_range() {
-        const KIB: u64 = 1024;
         const MIB: u64 = 1024 * 1024;
         let urgent = Urgent { parts: vec![6_120_000; 3], records: 8 };
         assert_eq!(urgent.whole_range(), 8 * MIB);
@@ -912,7 +999,7 @@ mod tests {
             Curve::range_point(&urgent, 8, 8.1e9, 0.2e9, 0.6),
         ];
         let shape = super::Shape::of(&points, Some(super::Request { urgent: &urgent, lone: &lone, ranges: &ranges }));
-        assert_eq!(shape.due_read, 512 * KIB, "flat lone curve must pick smallest tied size >= 512 KiB, not 8192 KiB");
+        assert_eq!(shape.due_read * super::scheduler::MAX_WORKERS as u64, 32 * MIB, "the smallest tied read saturating within the worker budget");
         assert!(shape.due_read < 8 * MIB);
         assert!(shape.queue_depth() > 10, "queue_depth must not starve pread pool: {}", shape.queue_depth());
     }
@@ -933,8 +1020,7 @@ mod tests {
 
     /// When a noisy/stalled `ranges` line never approaches the drive's
     /// saturation rate measured in `points`, `Shape::of` cross-checks against
-    /// `points` and floors `knee` to the `points` saturation window (in whole
-    /// ranges) so `knee` never collapses to `depth = 1`.
+    /// a smaller measured split and selects its own saturation window.
     #[test]
     fn collapsed_range_line_cross_checks_against_points_saturation_depth() {
         const MIB: u64 = 1024 * 1024;
@@ -952,8 +1038,7 @@ mod tests {
             Curve::range_point(&urgent, 2, 1.50e9, 0.4e9, 0.2),
         ];
         let shape = super::Shape::of(&points, Some(super::Request { urgent: &urgent, lone: &lone, ranges: &ranges }));
-        assert!(shape.knee >= 32 * MIB, "stalled range line must floor knee to points saturation (32 MiB), got {}", shape.knee);
-        assert_eq!(shape.knee % urgent.span(), 0, "floored knee stays a multiple of urgent.span()");
+        assert_eq!((shape.ahead_read, shape.knee), (512 * 1024, 32 * MIB));
         assert!(shape.queue_depth() > 10, "queue_depth must stay well above 10, got {}", shape.queue_depth());
     }
 
@@ -970,18 +1055,14 @@ mod tests {
             knee: 6124 * KIB,
             due_read: 8 * MIB,
             ahead_read: 8 * MIB,
-            cores: 0.5,
+            window: super::ReadWindow::Observed { cores: 0.5, stream_read: 8 * MIB },
         };
-        assert_eq!(poisoned.queue_depth(), 64 + 6 + 1);
+        assert_eq!(poisoned.queue_depth(), super::scheduler::MAX_WORKERS as u64);
         assert!(poisoned.queue_depth() > 10);
     }
 
-    /// `Shape::stream_due` derives bulk-prefill depth directly from `Volume`'s
-    /// curve and `stream_read` piece size: scales to `4 * WIDEST_WINDOW` for
-    /// 8 MiB bulk pieces on fast NVMe (even when 256 KiB decode `due` saturates
-    /// at 64 MiB), `2 * WIDEST_WINDOW` for 4 MiB bulk pieces, and stays at
-    /// `due` on early-plateauing drives (`due < 32 MiB`) without inflating
-    /// decode `due` or `knee`.
+    /// Bulk scheduling retains the measured pair even if a request has
+    /// wider parts or the demand window differs.
     #[test]
     fn stream_due_scales_from_volume_curve_without_inflating_decode_due() {
         const KIB: u64 = 1024;
@@ -1006,9 +1087,9 @@ mod tests {
         let s5 = super::Shape::of(&gen5_points, Some(super::Request { urgent: &urgent, lone: &lone, ranges: &ranges }));
         assert_eq!(s5.due, 64 * MIB);
         assert_eq!(s5.stream_read(), 4 * MIB);
-        assert_eq!(s5.stream_due, 128 * MIB);
+        assert_eq!(s5.stream_due, 64 * MIB);
 
-        // 2. 8 MiB `ahead_read` on fast NVMe (`due = 64 MiB`) scales to `256 MiB` (`4 * WIDEST_WINDOW`).
+        // 2. Larger lookahead records do not fabricate an unobserved bulk sample.
         let urgent_8m = Urgent { parts: vec![6 * MIB; 3], records: 8 };
         let ranges_8m = vec![
             Curve::range_point(&urgent_8m, 2, 10.0e9, 0.1e9, 0.4),
@@ -1016,8 +1097,8 @@ mod tests {
         ];
         let s5_8m = super::Shape::of(&gen5_points, Some(super::Request { urgent: &urgent_8m, lone: &lone, ranges: &ranges_8m }));
         assert_eq!(s5_8m.due, 64 * MIB);
-        assert_eq!(s5_8m.stream_read(), 8 * MIB);
-        assert_eq!(s5_8m.stream_due, 256 * MIB);
+        assert_eq!(s5_8m.stream_read(), 4 * MIB);
+        assert_eq!(s5_8m.stream_due, 64 * MIB);
 
         // 3. Slow early-plateauing drive (`due = 16 MiB < 32 MiB`): no inflation past `due`.
         let slow = vec![
@@ -1027,6 +1108,31 @@ mod tests {
         ];
         let s_slow = super::Shape::of(&slow, None);
         assert_eq!(s_slow.due, 16 * MIB);
-        assert_eq!(s_slow.stream_due, s_slow.due);
+        assert_eq!(s_slow.stream_due, 8 * MIB);
+    }
+    #[test]
+    fn cold_opening_uses_only_its_own_measured_queue() {
+        let urgent = Urgent { parts: vec![256 << 10], records: 4 };
+        let other = Urgent { records: 2, ..urgent.clone() };
+        let mut volume = super::VolumeLines::default();
+        let mut depths = Vec::new();
+        let cores = volume.opening_cores(&urgent, WIDEST_WINDOW, || {
+            super::sample_opening(WIDEST_WINDOW, &urgent, |read, depth| {
+                assert_eq!(read, 256 << 10);
+                depths.push(depth);
+                Ok(if depth == 1 { (2e9, 0.3) } else { (5e9, 1.25) })
+            })
+        }).unwrap();
+        assert_eq!(cores, 1.25);
+        assert_eq!(depths, [1, 4, 4, 1, 1, 4]);
+        assert_eq!(volume.shape(Some(&urgent)).queue_depth(), 4);
+        assert_eq!(volume.shape(Some(&urgent)).stream_due, 1 << 20);
+        assert_eq!(volume.opening_cores(&urgent, WIDEST_WINDOW / 2, || unreachable!()).unwrap(), cores);
+        assert!(volume.opening_cores(&other, WIDEST_WINDOW, || Err(super::Error::Invalid("failed read".into()))).is_err());
+        assert_eq!(volume.shape(Some(&other)).window, super::ReadWindow::Resources);
+        volume.adopt_earlier(Some(&urgent), super::EarlierChoice {
+            window: 1 << 20, demand: 1 << 20, read: 256 << 10, demand_read: 256 << 10, cores: 0.75,
+        });
+        assert_eq!(volume.opening_cores(&urgent, WIDEST_WINDOW, || unreachable!()).unwrap(), 0.75);
     }
 }

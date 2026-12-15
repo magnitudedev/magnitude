@@ -1,6 +1,6 @@
-//! Measuring work on a device, generically: what is timed is a [`Work`], which this crate submits and
-//! reads the seconds of; it knows nothing of devices, kernels or why a
-//! caller asks.
+//! Measurements, calibrated resource costs and performance bounds. A [`Work`]
+//! supplies the timed operation. [`links`] prices transfers against the physical
+//! topology using observations provided by the transport implementation.
 //!
 //! - **The session** ([`session`]): a placed work sampled round by round,
 //!   each sample one submission of its passes queued behind its lead (an
@@ -36,22 +36,48 @@
     )
 )]
 
+pub mod calibration;
 pub mod clock;
 mod deadline;
+pub mod floor;
 pub mod line;
+pub mod links;
 pub mod pricing;
 mod measure;
+pub mod probes;
 pub mod session;
 pub mod statistics;
 mod store;
 mod work;
 
+pub use calibration::{
+    Acquired, CacheKnee, CalibrationError, ContentionDomainKey, ContentionPhysics, ExecutorKey,
+    GigaBytesPerSec, GigaOpsPerSec, MatrixKey, Measured, MeasuredCeilings, MemoryTierPhysics,
+    Microseconds, Nanoseconds, PipeKind, PipeRateMap, Ratio, Seconds, SharedExecutionUnit,
+    StoreKey, SubmissionPhysics, TransferCurve, TransferHop, TransferRouteKey, TransferSample,
+    TransferTransportPath,
+};
 pub use clock::{warm, Clock, HeldClocks, Raise, RaiseOutcome, SustainedClock};
 pub use deadline::{Deadline, WorkError};
+pub use floor::{
+    belady_min_cold_misses, belady_min_misses, collective_bus_contention_gap_ms,
+    collective_phases_bus_contention_gap_ms, normalize_physical_slices, BoundProvenance,
+    CandidateTraffic, CollectiveTransfer, DeviceEngineWork, EngineWork, ExecutionGap, FloorError,
+    FloorLedger, FloorRung, RateCeilingKind, ResidencyCut, ServiceCutCertificate,
+    StepComputeDemand, StepExternalIoDemand, StepFloorAxis, StepFloorEvaluation,
+    StepHardwarePeakEnvelope, StepRouteAlternative, StepSemanticFloor, TransferRouting,
+};
 pub use line::{InvalidLine, Line, LineState, Sums, Terms};
 pub use measure::{
-    measure, measure_all, Attempt, Measure, Outcome, Reason, Record, RecordStore, Stop,
+    measure, measure_all, Attempt, Measure, MeasuredImplementation, MeasuredPoint, Outcome, Reason, Record, RecordStore, Stop,
     StoreError, Unformed,
+};
+pub use probes::{
+    AccessDirection, ConcurrentPortEvaluation, InterconnectContentionProbe,
+    JointProgressObservation, MemoryHierarchyProbe, ParticipantProgress,
+    ParticipantServiceInterval, PhysicalPortId, PipeThroughputProbe, PortChannelCapacities,
+    PortLeg, PortServiceModel, ProbeError, RoutePortIncidence, StorageDirectIoProbe,
+    SubmissionQuantumProbe,
 };
 pub use session::{sample, Counted, Measurement, Passes, Rounds, Slot, SlotFailure, Slotted};
 pub use statistics::{

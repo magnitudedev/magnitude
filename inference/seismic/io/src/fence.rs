@@ -73,6 +73,8 @@ pub enum FenceError {
     DeviceMismatch { expected: DeviceId, got: DeviceId },
     /// The producer queue for this timeline point is unknown to this observer.
     UnknownProducer { device: DeviceId, producer: ProducerId },
+    /// A single-batch observer was given another generation or capability.
+    PointMismatch { expected: TimelinePoint, got: TimelinePoint },
     /// The producer queue faulted; no future point on it will be reached.
     Faulted(String),
 }
@@ -88,6 +90,9 @@ impl fmt::Display for FenceError {
             }
             Self::UnknownProducer { device, producer } => {
                 write!(f, "unknown timeline producer ({device:?}, {producer:?})")
+            }
+            Self::PointMismatch { expected, got } => {
+                write!(f, "fence observes {expected:?}, received {got:?}")
             }
             Self::Faulted(reason) => write!(f, "timeline producer faulted: {reason}"),
         }

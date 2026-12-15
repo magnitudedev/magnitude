@@ -261,21 +261,18 @@ pub fn sgemm_lower_nn(
         }
     }
     for i in 0..m {
-        let c_row = &mut c[i * ldc..i * ldc + n];
-        if beta == 0.0 {
-            c_row.fill(0.0);
-        } else if beta != 1.0 {
-            for v in c_row.iter_mut() {
-                *v *= beta;
-            }
-        }
         let a_row = &a[i * lda..];
-        for p in 0..=i {
-            let ap = alpha * a_row[p];
-            let b_row = &b[p * ldb..p * ldb + n];
-            for (d, &bv) in c_row.iter_mut().zip(b_row) {
-                *d = ap.mul_add(bv, *d);
+        for j in 0..n {
+            let mut sum = 0.0f32;
+            for p in 0..=i {
+                sum = a_row[p].mul_add(b[p * ldb + j], sum);
             }
+            let dst = &mut c[i * ldc + j];
+            *dst = if beta == 0.0 {
+                alpha * sum
+            } else {
+                alpha.mul_add(sum, beta * *dst)
+            };
         }
     }
 }
@@ -444,20 +441,17 @@ fn sgemm_nn_scalar(
     ldc: usize,
 ) {
     for i in 0..m {
-        let c_row = &mut c[i * ldc..i * ldc + n];
-        if beta == 0.0 {
-            c_row.fill(0.0);
-        } else if beta != 1.0 {
-            for v in c_row.iter_mut() {
-                *v *= beta;
+        for j in 0..n {
+            let mut sum = 0.0f32;
+            for p in 0..k {
+                sum = a[i * lda + p].mul_add(b[p * ldb + j], sum);
             }
-        }
-        for p in 0..k {
-            let av = alpha * a[i * lda + p];
-            let b_row = &b[p * ldb..p * ldb + n];
-            for j in 0..n {
-                c_row[j] = av.mul_add(b_row[j], c_row[j]);
-            }
+            let dst = &mut c[i * ldc + j];
+            *dst = if beta == 0.0 {
+                alpha * sum
+            } else {
+                alpha.mul_add(sum, beta * *dst)
+            };
         }
     }
 }
@@ -1174,8 +1168,9 @@ mod tests {
                 );
             }
         }
-        // `sgemm_tn_scalar` must scale after contraction (dot-then-scale, matching
-        // SIMD paths) so `alpha * a` cannot overflow prematurely before multiplying `b`.
+        // Scalar SGEMM paths (`sgemm_tn_scalar`, `sgemm_nn_scalar`, `sgemm_lower_nn`)
+        // must scale after contraction (dot-then-scale, matching SIMD paths) so
+        // `alpha * a` cannot overflow prematurely before multiplying `b`.
         let alpha = 2.0f32.powi(80);
         let a_huge = [2.0f32.powi(60)];
         let b_tiny = [2.0f32.powi(-60)];
@@ -1183,5 +1178,15 @@ mod tests {
         sgemm_tn_scalar(1, 1, 1, alpha, &a_huge, 1, &b_tiny, 1, 0.0, &mut c_scalar, 1);
         assert!(c_scalar[0].is_finite(), "sgemm_tn_scalar overflowed: {}", c_scalar[0]);
         assert_eq!(c_scalar[0], alpha);
+
+        let mut c_nn = [f32::NAN];
+        sgemm_nn_scalar(1, 1, 1, alpha, &a_huge, 1, &b_tiny, 1, 0.0, &mut c_nn, 1);
+        assert!(c_nn[0].is_finite(), "sgemm_nn_scalar overflowed: {}", c_nn[0]);
+        assert_eq!(c_nn[0], alpha);
+
+        let mut c_lower = [f32::NAN];
+        sgemm_lower_nn(1, 1, alpha, &a_huge, 1, &b_tiny, 1, 0.0, &mut c_lower, 1);
+        assert!(c_lower[0].is_finite(), "sgemm_lower_nn overflowed: {}", c_lower[0]);
+        assert_eq!(c_lower[0], alpha);
     }
 }

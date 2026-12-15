@@ -79,6 +79,9 @@ pub struct MetalReport {
     /// `seismic_metal::profile::MetalProbeAnswers::forms_tensor_operations`, for a device the
     /// backend admits.
     pub tensor_operations: bool,
+    /// Highest observed Apple Silicon GPU family generation (`7` = M1, `8` = M2,
+    /// `9` = M3/M4, `10` = M5/NAX), or `0` if unreported.
+    pub apple_gpu_family: u8,
     /// `recommendedMaxWorkingSetSize`: on a unified device the share of
     /// host RAM it may take, on one whose memory is its own that memory.
     pub working_set: u64,
@@ -97,6 +100,8 @@ pub struct CudaReport {
     /// the device to the dedicated memory the OS reports for its adapter.
     pub luid: Option<[u8; 8]>,
     pub name: String,
+    /// CUDA compute capability `(major, minor)` queried from the device.
+    pub compute_capability: (u16, u16),
     /// `cuDriverGetVersion`.
     pub driver: String,
     /// The compute-capability and driver floors of the backend's kernels.
@@ -110,9 +115,8 @@ pub struct CudaReport {
     pub allocation_granularity: u64,
     /// `CU_DEVICE_ATTRIBUTE_INTEGRATED`, which describes the device.
     pub integrated: bool,
-    /// Whether large compute-heavy prefill runs should bypass CUDA graph
-    /// replay and execute as direct stream launches (`sm_121` / GB10).
-    pub prefers_direct_prefill: bool,
+    /// Policy for submitting large multi-kernel step graphs on this device.
+    pub graph_replay_policy: crate::GraphReplayPolicy,
     /// `CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE`; none where it reads zero.
     pub l2: Option<u64>,
     /// The host NUMA memory node this device is attached to.
@@ -164,8 +168,27 @@ pub enum CudaMemory {
     /// or one whose memory is an OS NUMA node
     /// (`CU_DEVICE_ATTRIBUTE_NUMA_CONFIG`).
     Host,
-    /// Its own, of which the device lets this process use `usable`.
-    Own { usable: Result<u64, String> },
+    /// Its own, with the provenance of the static ceiling.
+    Own { capacity: Result<CudaCapacity, String> },
+}
+
+/// The ceiling of a discrete CUDA device. Live headroom is always read
+/// from the opened executor, independently of this physical report.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CudaCapacity {
+    ContextAdjusted(u64),
+    NvmlPhysical(u64),
+    DriverTotal(u64),
+}
+
+impl CudaCapacity {
+    fn report(self) -> Reported<u64> {
+        match self {
+            Self::ContextAdjusted(bytes) => Reported::new(bytes, ReportedBy::CudaUsableMemory),
+            Self::NvmlPhysical(bytes) => Reported::new(bytes, ReportedBy::CudaNvmlPhysical),
+            Self::DriverTotal(bytes) => Reported::new(bytes, ReportedBy::CudaDriverTotal),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -297,16 +320,18 @@ fn device_memory(reports: &Reports, uuid: [u8; 16]) -> DeviceMemory {
 
 /// The cache of the GPU of `uuid`, as its CUDA view reports it:
 /// Vulkan reports no cache size, so a device without a CUDA view gets
-/// [`CacheSize::UNREPORTED`].
-fn device_cache(reports: &Reports, uuid: [u8; 16]) -> CacheSize {
+/// [`CacheSize::UNREPORTED`]. CUDA L2 misses to device memory reach the
+/// device store (Nsight Compute Profiling Guide, "Sector Misses to Device").
+/// An L2 report alone says nothing about caches on a path to host RAM.
+fn device_cache(reports: &Reports, uuid: [u8; 16], memory: DeviceMemory) -> CacheSize {
     reports
         .cuda
         .iter()
         .filter(|cuda| cuda.uuid == uuid)
-        .find_map(|cuda| cuda.l2)
+        .find_map(|cuda| cuda.l2.filter(|&bytes| bytes > 0))
         .map_or(CacheSize::UNREPORTED, |bytes| CacheSize {
             bytes,
-            is_last_level: false,
+            is_last_level: memory == DeviceMemory::Own,
         })
 }
 
@@ -392,10 +417,11 @@ pub fn build(revision: Revision, reports: &Reports) -> DeviceTopology {
             .filter(|vulkan| vulkan.kind != ExecutorKind::Cpu)
             .map(|vulkan| vulkan.uuid),
     ) {
+        let memory = device_memory(reports, uuid);
         builder.physical(
             PhysicalIdentity::Uuid(uuid),
-            device_memory(reports, uuid),
-            device_cache(reports, uuid),
+            memory,
+            device_cache(reports, uuid, memory),
             device_host_node(reports, uuid),
         );
     }
@@ -487,7 +513,15 @@ pub fn build(revision: Revision, reports: &Reports) -> DeviceTopology {
             kind: ExecutorKind::Cpu,
             name: reports.cpu.name.clone(),
             availability: cpu_availability,
-            driver: reports.os_build.clone(),
+            // Calibration covers one permitted width on this CPU. The
+            // physical host remains identical across worker restrictions.
+            driver: match reports.cpu.properties {
+                Some(seismic_lang::device::DeviceProperties::Cpu(cpu)) => {
+                    format!("{};workers={}", reports.os_build, cpu.units.get())
+                }
+                None => reports.os_build.clone(),
+                Some(_) => unreachable!("the CPU reports CPU properties"),
+            },
             limits: Limits {
                 max_allocation: AllocationLimit::AddressSpace(reports.cpu.max_allocation),
                 allocations: Ok(NativeAllocations {
@@ -497,7 +531,9 @@ pub fn build(revision: Revision, reports: &Reports) -> DeviceTopology {
                 }),
             },
             tensor_operations: false,
-            prefers_direct_prefill: false,
+            cuda_compute_capability: None,
+            metal_gpu_family: None,
+            graph_replay_policy: crate::GraphReplayPolicy::AlwaysGraphed,
             has_side_queue: false,
             wddm: false,
             properties: reports.cpu.properties,
@@ -552,7 +588,9 @@ pub fn build(revision: Revision, reports: &Reports) -> DeviceTopology {
                 }),
             },
             tensor_operations: metal.tensor_operations,
-            prefers_direct_prefill: false,
+            cuda_compute_capability: None,
+            metal_gpu_family: (metal.apple_gpu_family > 0).then_some(metal.apple_gpu_family),
+            graph_replay_policy: crate::GraphReplayPolicy::AlwaysGraphed,
             has_side_queue: false,
             wddm: false,
             properties: metal.properties,
@@ -598,8 +636,8 @@ pub fn build(revision: Revision, reports: &Reports) -> DeviceTopology {
             }
             let usable = match &cuda.memory {
                 CudaMemory::Host => None,
-                CudaMemory::Own { usable: Ok(usable) } => Some(*usable),
-                CudaMemory::Own { usable: Err(error) } => {
+                CudaMemory::Own { capacity: Ok(capacity) } => Some(capacity.report()),
+                CudaMemory::Own { capacity: Err(error) } => {
                     return Err(format!("its CUDA context could not be created: {error}"));
                 }
             };
@@ -629,7 +667,9 @@ pub fn build(revision: Revision, reports: &Reports) -> DeviceTopology {
                 }),
             },
             tensor_operations: false,
-            prefers_direct_prefill: cuda.prefers_direct_prefill,
+            cuda_compute_capability: Some(cuda.compute_capability),
+            metal_gpu_family: None,
+            graph_replay_policy: cuda.graph_replay_policy,
             has_side_queue: true,
             wddm: cuda.luid.is_some(),
             properties: cuda.properties,
@@ -650,8 +690,8 @@ pub fn build(revision: Revision, reports: &Reports) -> DeviceTopology {
                 |_| None,
             )),
             Some(usable) => {
-                // Static `DeviceTopology` capacity stays equal to physical
-                // usable VRAM (`CudaUsableMemory`) so a momentary dip at
+                // Keep the static ceiling and its accounting source
+                // separate from live headroom so a momentary dip at
                 // discovery time never permanently caps usable VRAM (#382).
                 // On Windows WDDM (`cuda.luid` matched to a DXGI adapter),
                 // attach a live `GrantSource::DxgiLocalBudget` so status
@@ -687,7 +727,7 @@ pub fn build(revision: Revision, reports: &Reports) -> DeviceTopology {
                         own.expect("a CUDA device whose memory is its own has a store")
                             .0,
                         Grant {
-                            bytes: Reported::new(usable, ReportedBy::CudaUsableMemory),
+                            bytes: usable,
                             kind: GrantKind::DeviceOpened,
                         },
                         status,
@@ -748,7 +788,9 @@ pub fn build(revision: Revision, reports: &Reports) -> DeviceTopology {
                 }),
             },
             tensor_operations: false,
-            prefers_direct_prefill: false,
+            cuda_compute_capability: None,
+            metal_gpu_family: None,
+            graph_replay_policy: crate::GraphReplayPolicy::AlwaysGraphed,
             has_side_queue: vulkan.has_side_queue,
             wddm: vulkan.kind != ExecutorKind::Cpu && vulkan.memory.luid.is_some(),
             properties: vulkan.properties,

@@ -188,11 +188,11 @@ pub enum RouteStage {
         domain: DomainId,
         src_repr: RepresentationId,
         dst_repr: RepresentationId,
-        host_bus: Option<SharedBusId>,
+        host_bus: SharedBusId,
     },
 }
 
-/// Physical pipeline plan constructed by [`Fabric::route`].
+/// Physical pipeline plan constructed by [`Fabric::routes`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RoutePlan {
     pub stages: Vec<RouteStage>,
@@ -200,7 +200,7 @@ pub struct RoutePlan {
     pub uma_collapsed: bool,
 }
 
-/// Why a [`FabricSpec`] or [`Fabric::route`] call is invalid.
+/// Why a [`FabricSpec`] or [`Fabric::routes`] call is invalid.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FabricError {
     DuplicateBus(SharedBusId),
@@ -393,172 +393,87 @@ impl Fabric {
         self.bus_to_set.get(&bus).copied()
     }
 
-    /// Construct a physical multi-hop [`RoutePlan`] from `src` to `dst`,
-    /// converting `src_repr` to `dst_repr` when they differ.
-    ///
-    /// - **UMA (`Storage -> Unified`)**: collapses to 1-hop `UnifiedDirect`
-    ///   **only** when `uma_direct_ok && src_repr == dst_repr`. When a repack
-    ///   is needed (`src_repr != dst_repr`), inserts an explicit
-    ///   [`RouteStage::Transform`] stage in the unified domain (zero PCIe hop,
-    ///   zero format logic in `seismic-io`).
-    /// - **Discrete GPU (`Storage -> DeviceVram`)**: routes
-    ///   `NvmeDirect(Storage -> HostRam)` -> optional `Transform(HostRam)` ->
-    ///   `CopyEngineH2D(HostRam -> DeviceVram)`.
-    /// - **Direct 1-hop**: selects the fastest non-`SmZeroCopy` transfer link
-    ///   connecting `src -> dst` (with optional `Transform` when `src_repr != dst_repr`).
-    pub fn route(
+    /// Enumerate simple transfer paths and every host-visible conversion
+    /// position. A peak rate cannot order these without byte counts, live
+    /// contention, staging capacity and executor-specific conversion costs.
+    /// Results are alternatives, with no preference implied by their order.
+    pub fn routes(
         &self,
         src: DomainId,
         dst: DomainId,
         src_repr: RepresentationId,
         dst_repr: RepresentationId,
         uma_direct_ok: bool,
-    ) -> Result<RoutePlan, FabricError> {
-        let needs_transform = src_repr != dst_repr;
-
-        // 1. Direct UMA Storage -> Unified route.
-        if let (DomainId::Storage(_), DomainId::Unified(_)) = (src, dst) {
-            if let Some(link) = self.best_link(src, dst, Some(LinkKind::UnifiedDirect)) {
-                let mut stages = vec![RouteStage::Transfer {
-                    link: link.id,
-                    kind: link.kind,
-                    src,
-                    dst,
-                }];
-                let uma_collapsed = uma_direct_ok && !needs_transform;
-                if needs_transform {
-                    let host_bus = link.couplings.first().map(|c| c.bus);
-                    stages.push(RouteStage::Transform {
-                        domain: dst,
+    ) -> Result<Vec<RoutePlan>, FabricError> {
+        let mut outgoing: HashMap<DomainId, Vec<&LinkSpec>> = HashMap::new();
+        for link in &self.links {
+            // SM reads do not materialize a copy in the destination domain.
+            if link.kind != LinkKind::SmZeroCopy {
+                outgoing.entry(link.src).or_default().push(link);
+            }
+        }
+        let mut plans = Vec::new();
+        let mut pending = vec![(src, Vec::<&LinkSpec>::new())];
+        while let Some((domain, path)) = pending.pop() {
+            for &link in outgoing.get(&domain).into_iter().flatten() {
+                if link.dst != dst {
+                    if link.dst != domain && !path.iter().any(|hop| hop.src == link.dst) {
+                        let mut next = path.clone();
+                        next.push(link);
+                        pending.push((link.dst, next));
+                    }
+                    continue;
+                }
+                let stages: Vec<_> = path.iter().copied().chain([link]).map(|hop| {
+                    RouteStage::Transfer {
+                        link: hop.id,
+                        kind: hop.kind,
+                        src: hop.src,
+                        dst: hop.dst,
+                    }
+                }).collect();
+                if src_repr == dst_repr {
+                    let uma_collapsed = uma_direct_ok && path.is_empty()
+                        && link.kind == LinkKind::UnifiedDirect
+                        && matches!((src, dst), (DomainId::Storage(_), DomainId::Unified(_)));
+                    plans.push(RoutePlan { stages, uma_collapsed });
+                    continue;
+                }
+                let domains = path.iter().map(|hop| hop.src).chain([domain, dst]);
+                for (index, placement) in domains.enumerate() {
+                    let Some(host_bus) = self.transform_bus(placement) else { continue };
+                    let mut converted = stages.clone();
+                    converted.insert(index, RouteStage::Transform {
+                        domain: placement,
                         src_repr,
                         dst_repr,
                         host_bus,
                     });
-                }
-                return Ok(RoutePlan { stages, uma_collapsed });
-            }
-        }
-
-        // 2. Direct 1-hop route (e.g. Storage -> HostRam, HostRam -> DeviceVram,
-        //    DeviceVram -> HostRam, DeviceVram -> DeviceVram, GpuDirectStorage).
-        if let Some(link) = self.best_transfer_link(src, dst) {
-            if !needs_transform {
-                return Ok(RoutePlan {
-                    stages: vec![RouteStage::Transfer {
-                        link: link.id,
-                        kind: link.kind,
-                        src,
-                        dst,
-                    }],
-                    uma_collapsed: false,
-                });
-            }
-            // Transform must execute in a host-accessible domain (HostRam or Unified).
-            let transform_domain = match (src, dst) {
-                (_, DomainId::HostRam(_)) | (_, DomainId::Unified(_)) => Some((dst, true)),
-                (DomainId::HostRam(_), _) | (DomainId::Unified(_), _) => Some((src, false)),
-                _ => None,
-            };
-            if let Some((dom, after_transfer)) = transform_domain {
-                let host_bus = self.host_bus_for_domain(dom);
-                let transfer = RouteStage::Transfer {
-                    link: link.id,
-                    kind: link.kind,
-                    src,
-                    dst,
-                };
-                let transform = RouteStage::Transform {
-                    domain: dom,
-                    src_repr,
-                    dst_repr,
-                    host_bus,
-                };
-                let stages = if after_transfer {
-                    vec![transfer, transform]
-                } else {
-                    vec![transform, transfer]
-                };
-                return Ok(RoutePlan {
-                    stages,
-                    uma_collapsed: false,
-                });
-            }
-        }
-
-        // 3. 2-hop route via intermediate HostRam (e.g., Storage -> HostRam -> DeviceVram).
-        let mut best_two_hop: Option<(f64, &LinkSpec, &LinkSpec)> = None;
-        for hop0 in self.links.iter().filter(|l| l.src == src && l.kind != LinkKind::SmZeroCopy) {
-            if !matches!(hop0.dst, DomainId::HostRam(_) | DomainId::Unified(_)) {
-                continue;
-            }
-            for hop1 in self
-                .links
-                .iter()
-                .filter(|l| l.src == hop0.dst && l.dst == dst && l.kind != LinkKind::SmZeroCopy)
-            {
-                let bottleneck = hop0.curve.peak_bps.min(hop1.curve.peak_bps);
-                if best_two_hop.is_none_or(|(best_bps, _, _)| bottleneck > best_bps) {
-                    best_two_hop = Some((bottleneck, hop0, hop1));
+                    plans.push(RoutePlan { stages: converted, uma_collapsed: false });
                 }
             }
         }
-
-        if let Some((_, hop0, hop1)) = best_two_hop {
-            let mut stages = Vec::with_capacity(if needs_transform { 3 } else { 2 });
-            stages.push(RouteStage::Transfer {
-                link: hop0.id,
-                kind: hop0.kind,
-                src: hop0.src,
-                dst: hop0.dst,
-            });
-            if needs_transform {
-                stages.push(RouteStage::Transform {
-                    domain: hop0.dst,
-                    src_repr,
-                    dst_repr,
-                    host_bus: self.host_bus_for_domain(hop0.dst),
-                });
-            }
-            stages.push(RouteStage::Transfer {
-                link: hop1.id,
-                kind: hop1.kind,
-                src: hop1.src,
-                dst: hop1.dst,
-            });
-            return Ok(RoutePlan {
-                stages,
-                uma_collapsed: false,
-            });
+        if plans.is_empty() {
+            Err(FabricError::NoRoute { src, dst })
+        } else {
+            Ok(plans)
         }
-
-        Err(FabricError::NoRoute { src, dst })
     }
 
-    fn best_link(&self, src: DomainId, dst: DomainId, kind: Option<LinkKind>) -> Option<&LinkSpec> {
-        self.links
-            .iter()
-            .filter(|l| l.src == src && l.dst == dst && kind.is_none_or(|k| l.kind == k))
-            .max_by(|a, b| a.curve.peak_bps.total_cmp(&b.curve.peak_bps))
-    }
-
-    fn best_transfer_link(&self, src: DomainId, dst: DomainId) -> Option<&LinkSpec> {
-        self.links
-            .iter()
-            .filter(|l| l.src == src && l.dst == dst && l.kind != LinkKind::SmZeroCopy)
-            .max_by(|a, b| a.curve.peak_bps.total_cmp(&b.curve.peak_bps))
-    }
-
-    fn host_bus_for_domain(&self, domain: DomainId) -> Option<SharedBusId> {
+    fn transform_bus(&self, domain: DomainId) -> Option<SharedBusId> {
         match domain {
-            DomainId::HostRam(node) => {
-                let candidate = SharedBusId::HostDdr(node);
-                self.bus_index.contains_key(&candidate).then_some(candidate)
+            DomainId::HostRam(node) => self.bus(SharedBusId::HostDdr(node)).map(|b| b.id),
+            DomainId::Unified(_) => {
+                // Device and SoC ids have distinct namespaces. Only a unique
+                // observed coupling identifies the unified memory bus.
+                let mut buses = self.links.iter()
+                    .filter(|link| link.src == domain || link.dst == domain)
+                    .flat_map(|link| &link.couplings)
+                    .map(|coupling| coupling.bus)
+                    .filter(|bus| matches!(bus, SharedBusId::UnifiedFabric(_)));
+                let bus = buses.next()?;
+                buses.all(|other| other == bus).then_some(bus)
             }
-            DomainId::Unified(_) => self
-                .buses
-                .iter()
-                .find(|b| matches!(b.id, SharedBusId::UnifiedFabric(_)))
-                .map(|b| b.id),
             _ => None,
         }
     }
@@ -725,6 +640,59 @@ mod tests {
     }
 
     #[test]
+    fn routes_keep_competing_paths_and_all_charged_transform_positions() {
+        let src = DomainId::Storage(VolumeId(0));
+        let dst = DomainId::DeviceVram(DeviceId(0));
+        let host = DomainId::HostRam(NumaNodeId(0));
+        let uma = DomainId::Unified(DeviceId(1));
+        let ddr = SharedBusId::HostDdr(NumaNodeId(0));
+        let soc = SharedBusId::UnifiedFabric(SocId(4));
+        let unrelated = SharedBusId::UnifiedFabric(SocId(1));
+        let link = |id, kind, src, dst, bus, peak| LinkSpec {
+            id: LinkId(id), src, dst, kind, curve: curve(peak),
+            couplings: vec![BusCoupling { bus, direction: BusDirection::Read, weight: 1.0 }],
+        };
+        let mut links = vec![
+            link(0, LinkKind::GpuDirectStorage, src, dst, ddr, 100.0),
+            link(1, LinkKind::GpuDirectStorage, src, dst, ddr, 10.0),
+            link(2, LinkKind::NvmeDirect, src, host, ddr, 40.0),
+            link(3, LinkKind::CopyEngineH2D, host, dst, ddr, 20.0),
+            link(4, LinkKind::HostMemcpy, host, uma, soc, 24.0),
+            link(5, LinkKind::CopyEngineH2D, uma, dst, soc, 20.0),
+            link(6, LinkKind::HostMemcpy, uma, host, soc, 24.0),
+            link(7, LinkKind::SmZeroCopy, host, dst, ddr, 40.0),
+        ];
+        links[0].curve.latency_s = 20e-6;
+        links[1].curve.latency_s = 1e-6;
+        for _ in 0..2 {
+            let fabric = Fabric::build(FabricSpec {
+                revision: 1,
+                buses: [unrelated, soc, ddr].map(|id| SharedBusSpec {
+                    id, peak_bps: 100e9, uncertainty_rel: 0.01,
+                }).to_vec(),
+                links: links.clone(),
+            }).unwrap();
+            let repr = RepresentationId(1);
+            let paths = fabric.routes(src, dst, repr, repr, false).unwrap();
+            let mut ids: Vec<Vec<_>> = paths.iter().map(|p| p.stages.iter().map(|s| match s {
+                RouteStage::Transfer { link, .. } => link.0,
+                _ => panic!("unchanged representation"),
+            }).collect()).collect();
+            ids.sort();
+            assert_eq!(ids, [vec![0], vec![1], vec![2, 3], vec![2, 4, 5]]);
+            let converted = fabric.routes(src, dst, repr, RepresentationId(2), false).unwrap();
+            let mut charges: Vec<_> = converted.iter().flat_map(|p| p.stages.iter())
+                .filter_map(|stage| match stage {
+                    RouteStage::Transform { host_bus, .. } => Some(*host_bus),
+                    _ => None,
+                }).collect();
+            charges.sort();
+            assert_eq!(charges, [ddr, ddr, soc]);
+            links.reverse();
+        }
+    }
+
+    #[test]
     fn route_handles_discrete_multihop_and_conditional_uma_collapse() {
         let soc = SharedBusId::UnifiedFabric(SocId(0));
         let ddr = SharedBusId::HostDdr(NumaNodeId(0));
@@ -747,20 +715,20 @@ mod tests {
 
         let r0 = RepresentationId(0);
         let r1 = RepresentationId(1);
-        let collapsed = uma
-            .route(DomainId::Storage(VolumeId(1)), DomainId::Unified(DeviceId(1)), r0, r0, true)
-            .unwrap();
+        let [collapsed]: [RoutePlan; 1] = uma
+            .routes(DomainId::Storage(VolumeId(1)), DomainId::Unified(DeviceId(1)), r0, r0, true)
+            .unwrap().try_into().unwrap();
         assert!(collapsed.uma_collapsed);
         assert_eq!(collapsed.stages.len(), 1);
 
-        let not_collapsed = uma
-            .route(DomainId::Storage(VolumeId(1)), DomainId::Unified(DeviceId(1)), r0, r0, false)
-            .unwrap();
+        let [not_collapsed]: [RoutePlan; 1] = uma
+            .routes(DomainId::Storage(VolumeId(1)), DomainId::Unified(DeviceId(1)), r0, r0, false)
+            .unwrap().try_into().unwrap();
         assert!(!not_collapsed.uma_collapsed);
 
-        let repack_uma = uma
-            .route(DomainId::Storage(VolumeId(1)), DomainId::Unified(DeviceId(1)), r0, r1, true)
-            .unwrap();
+        let [repack_uma]: [RoutePlan; 1] = uma
+            .routes(DomainId::Storage(VolumeId(1)), DomainId::Unified(DeviceId(1)), r0, r1, true)
+            .unwrap().try_into().unwrap();
         assert!(!repack_uma.uma_collapsed);
         assert_eq!(repack_uma.stages.len(), 2);
         assert!(matches!(repack_uma.stages[1], RouteStage::Transform { .. }));
@@ -796,14 +764,14 @@ mod tests {
         })
         .unwrap();
 
-        let raw = discrete
-            .route(DomainId::Storage(VolumeId(0)), DomainId::DeviceVram(DeviceId(0)), r0, r0, false)
-            .unwrap();
+        let [raw]: [RoutePlan; 1] = discrete
+            .routes(DomainId::Storage(VolumeId(0)), DomainId::DeviceVram(DeviceId(0)), r0, r0, false)
+            .unwrap().try_into().unwrap();
         assert_eq!(raw.stages.len(), 2);
 
-        let repacked = discrete
-            .route(DomainId::Storage(VolumeId(0)), DomainId::DeviceVram(DeviceId(0)), r0, r1, false)
-            .unwrap();
+        let [repacked]: [RoutePlan; 1] = discrete
+            .routes(DomainId::Storage(VolumeId(0)), DomainId::DeviceVram(DeviceId(0)), r0, r1, false)
+            .unwrap().try_into().unwrap();
         assert_eq!(repacked.stages.len(), 3);
         assert!(matches!(repacked.stages[1], RouteStage::Transform { .. }));
     }

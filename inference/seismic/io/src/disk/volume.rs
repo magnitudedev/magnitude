@@ -1,10 +1,11 @@
 use super::file::SourceFile;
 use super::platform::{evict, uncached, volume_key};
 use super::probe::{Curve, Urgent, VolumeLines, WIDEST_WINDOW};
+use crate::scheduler::MAX_WORKERS;
 use super::OpenFile;
 use crate::scheduler::Standing;
 use crate::{Error, Volume};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -14,6 +15,17 @@ use std::sync::{Arc, Mutex, OnceLock};
 pub(crate) struct VolumeReads {
     pub(crate) id: Volume,
     pub(crate) shape: Shape,
+}
+
+/// Unpriced queues are bounded by the read pool's memory and worker
+/// limits. Only a measured workload can reserve compute cores.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ReadWindow {
+    Resources,
+    /// Only the measured worker arm is available. The same depth applies
+    /// to every class, including mixed small ranges.
+    Opening { cores: f64 },
+    Observed { cores: f64, stream_read: u64 },
 }
 
 /// A link's depths, in bytes in flight, and its read sizes ("A volume's
@@ -26,76 +38,56 @@ pub(crate) struct VolumeReads {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Shape {
     pub due: u64,
-    /// Bulk-prefill (`Standing::Streamed`) in-flight byte depth derived from
-    /// the volume's measured curve (`Shape::of`): widens past decode's `due`
-    /// only when the volume's widest-read line benefits from deeper bulk
-    /// concurrency, without touching decode's `due` or `knee`.
+    /// Depth paired with the observed bulk piece size.
     pub stream_due: u64,
     pub knee: u64,
     pub ahead_read: u64,
     pub due_read: u64,
-    pub cores: f64,
+    pub window: ReadWindow,
 }
 
 impl std::fmt::Display for Shape {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             formatter,
-            "due {} KiB (stream {} KiB) in {} KiB reads, knee {} KiB in {} KiB reads, {:.2} cores",
+            "due {} KiB (stream {} KiB) in {} KiB reads, ahead {} KiB in {} KiB reads, {:?}",
             self.due >> 10,
             self.stream_due >> 10,
             self.due_read >> 10,
             self.knee >> 10,
             self.ahead_read >> 10,
-            self.cores,
+            self.window,
         )
     }
 }
 
 impl Shape {
-    /// How a volume is read before any probe of it: 1 MiB reads (avoiding
-    /// 128 KiB fragmentation on NVMe/SSD drives), a [`WIDEST_WINDOW`] (64 MiB)
-    /// knee so speculative read-ahead sustains `QD >= 4` for 8 MiB MoE experts
-    /// (GLM-5.3, DeepSeek) on Apple Silicon and NVMe SSDs instead of capping at
-    /// `QD = 1`, a [`WIDEST_WINDOW`] due depth, and a `2 * WIDEST_WINDOW`
-    /// bulk-prefill `stream_due` depth.
+    /// Divide the read pool's window among its workers before observations
+    /// exist. These are limits on outstanding work, not a saturation claim.
     pub(crate) const PENDING: Self = Self {
         due: WIDEST_WINDOW,
-        stream_due: WIDEST_WINDOW * 2,
+        stream_due: WIDEST_WINDOW,
         knee: WIDEST_WINDOW,
-        ahead_read: 1024 * 1024,
-        due_read: 1024 * 1024,
-        cores: 0.,
+        ahead_read: WIDEST_WINDOW / MAX_WORKERS as u64,
+        due_read: WIDEST_WINDOW / MAX_WORKERS as u64,
+        window: ReadWindow::Resources,
     };
 
-    /// Unprobed fallback shape for `urgent`: starts from [`Self::PENDING`]
-    /// (`knee = WIDEST_WINDOW`), sizes `ahead_read` and `due_read` to
-    /// `urgent.whole_range().clamp(1 << 20, 4 << 20)` so large experts are not
-    /// fragmented at 1 MiB, and raises `knee` (and `due`) to at least `4` full
-    /// expert spans when `4 * expert_bytes` exceeds [`WIDEST_WINDOW`] so
-    /// `QD = 4` stays full for speculative read-ahead.
     pub(crate) fn pending_for(urgent: Option<&Urgent>) -> Self {
         let mut shape = Self::PENDING;
-        if let Some(urgent) = urgent {
-            let read = urgent.whole_range().clamp(1 << 20, 4 << 20);
-            shape.ahead_read = read;
-            shape.due_read = read;
-            let expert_bytes: u64 = urgent.parts.iter().copied().sum();
-            let qd4 = expert_bytes.saturating_mul(4);
-            if qd4 > shape.knee {
-                shape.knee = qd4;
-                shape.due = shape.due.max(shape.knee);
-                shape.stream_due = shape.stream_due.max(shape.due);
-            }
+        if let Some(request) = urgent {
+            let piece = request.whole_range().min(shape.ahead_read);
+            shape.ahead_read = piece;
+            shape.due_read = piece;
         }
         shape
     }
 
-    /// Bulk read piece size for `Standing::Streamed` (prompt conveyor) reads:
-    /// at least 4 MiB so sequential prefill transfers are not fragmented at
-    /// decode's latency-tuned `due_read` (256 KiB–1 MiB).
     pub fn stream_read(&self) -> u64 {
-        self.ahead_read.max(4 * 1024 * 1024)
+        match self.window {
+            ReadWindow::Resources | ReadWindow::Opening { .. } => self.ahead_read,
+            ReadWindow::Observed { stream_read, .. } => stream_read,
+        }
     }
 
     /// The size a piece is cut at for `standing`.
@@ -107,27 +99,27 @@ impl Shape {
         }
     }
 
-    /// Maximum gap between aligned ranges coalesced into a single read:
-    /// derived from `due_read` (never larger than one due piece).
+    /// Bridge at most one aligned block, the smallest possible hole
+    /// between aligned ranges. Larger holes require evidence that an
+    /// extra read costs more than transferring and copying the gap.
     pub fn coalesce_gap(&self) -> u64 {
-        (self.due_read / 8).max(super::ALIGNMENT)
+        super::ALIGNMENT.min(self.due_read)
     }
 
-    /// Its queue depth, in pieces: each depth in the pieces its reads are
-    /// cut in (capped at 1 MiB per piece so large `due_read`/`ahead_read`
-    /// sizes never starve the worker pool on NVMe volumes), and one piece
-    /// past them. The read pool holds no more workers for a device than the
-    /// deepest of its claims' links' queue depths, so pieces submitted past
-    /// it, however many, start no worker.
+    /// A measured opening has an exact worker depth. The full grid
+    /// admits its nominal cut counts and one crossing piece. A short
+    /// fragment can occupy a worker too, so preserve the whole worker
+    /// budget where a measured cut would otherwise starve the pool.
+    /// Per-class byte windows still apply to every issue.
     pub fn queue_depth(&self) -> u64 {
-        const MAX_PIECE_FOR_QD: u64 = 1 << 20;
-        let due_pieces = self
-            .due
-            .div_ceil(self.due_read.min(MAX_PIECE_FOR_QD))
+        let due = self.due.div_ceil(self.due_read)
             .max(self.stream_due.div_ceil(self.stream_read()));
-        due_pieces
-            + self.knee.div_ceil(self.ahead_read.min(MAX_PIECE_FOR_QD))
-            + 1
+        let pieces = due + self.knee.div_ceil(self.ahead_read) + 1;
+        match self.window {
+            ReadWindow::Observed { .. } => pieces.max(MAX_WORKERS as u64),
+            ReadWindow::Resources => pieces,
+            ReadWindow::Opening { .. } => self.due / self.due_read,
+        }
     }
 }
 
@@ -152,13 +144,16 @@ impl EarlierChoice {
     /// Its figures as a link's shape: a demand piece is due, any other read
     /// ahead, which joined every byte in flight up to `window`.
     pub(crate) fn shape(&self) -> Shape {
-        Shape { due: self.demand, stream_due: self.demand, knee: self.window, ahead_read: self.read, due_read: self.demand_read, cores: self.cores }
+        Shape { due: self.demand, stream_due: self.demand, knee: self.window, ahead_read: self.read, due_read: self.demand_read, window: ReadWindow::Observed { cores: self.cores, stream_read: self.demand_read } }
     }
 }
 
 impl Curve {
     /// The rule a curve is kept by, a term of a stored curve's key, so a
-    /// curve probed by another is probed again: 10, Windows concurrent
+    /// curve probed by another is probed again. Version 11 measures
+    /// the queue with single-block gap limits, retains the operating
+    /// pair for bulk work and stops on mutually supported plateaus.
+    /// Version 10 added Windows concurrent
     /// overlapped reads (`FILE_FLAG_OVERLAPPED`) replacing synchronous
     /// `FO_SYNCHRONOUS_IO` serialization to QD = 1 (9 added minimum probe
     /// depth/window for range lines, 95% peak-rate floor on `range_knee` with
@@ -169,7 +164,7 @@ impl Curve {
     /// thread a range and counted a range by its bytes; 5 had none and took
     /// the knee of the power-of-two read sizes; 4 timed one record of a
     /// request; [`EarlierChoice`] the rule before).
-    pub const SCHEMA: u64 = 10;
+    pub const SCHEMA: u64 = 11;
 }
 
 /// Each volume's lines, by volume.
@@ -228,16 +223,41 @@ pub fn link_shape(source: &impl AsRef<OpenFile>, urgent: Option<&Urgent>) -> Res
     Ok(VolumeReads::of(source.as_ref().file(), urgent)?.shape)
 }
 
-/// The cores the read engine's workers occupy reading the volumes `sources`
-/// lie on for `urgent`, each at its deepest at once: each distinct
-/// volume's, as its probe measured them ("A volume's curve").
+/// Reserve only measured worker time. The largest open shard on each volume
+/// supplies the uncached workload if this request has no adopted service.
 pub fn read_cores<'a, S: AsRef<OpenFile> + 'a>(sources: impl IntoIterator<Item = &'a S>, urgent: &Urgent) -> Result<f64, Error> {
-    let mut volumes = Vec::<VolumeReads>::new();
-    for source in sources {
-        let volume = VolumeReads::of(source.as_ref().file(), Some(urgent))?;
-        if !volumes.iter().any(|known| known.id == volume.id) {
-            volumes.push(volume);
+    opening(sources.into_iter().map(AsRef::as_ref), urgent).map(|(_, cores)| cores)
+}
+
+/// Snapshot every volume under its own adoption lock. Reserve each
+/// volume once even when many shard paths belong to the same device.
+pub(super) fn opening<'a>(
+    sources: impl IntoIterator<Item = &'a OpenFile>,
+    urgent: &Urgent,
+) -> Result<(BTreeMap<Volume, Shape>, f64), Error> {
+    let mut volumes = BTreeMap::<Volume, &OpenFile>::new();
+    for file in sources {
+        if file.size() > 0 {
+            let entry = volumes.entry(volume_key(file.file())?).or_insert(file);
+            if file.size() > entry.size() {
+                *entry = file;
+            }
         }
     }
-    Ok(volumes.iter().map(|volume| volume.shape.cores).sum())
+    let mut total = 0.;
+    let mut shapes = BTreeMap::new();
+    for source in volumes.into_values() {
+        let (id, lines) = volume_lines(source.file())?;
+        let mut lines = lines.lock().expect("a volume's lines");
+        let cores = lines.opening_cores(urgent, source.size(), || {
+            super::probe::opening_points(&SourceFile {
+                path: source.path().into(),
+                size: source.size(),
+                through: uncached(source.file(), source.path())?,
+            }, urgent)
+        })?;
+        shapes.insert(id, lines.shape(Some(urgent)));
+        total += cores;
+    }
+    Ok((shapes, total))
 }

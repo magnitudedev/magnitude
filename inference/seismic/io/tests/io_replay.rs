@@ -668,7 +668,7 @@ fn scenario_6_conservation_fuzz_and_hot_path_latency() {
     let q_avg_ns = q_start.elapsed().as_nanos() / (q_iters as u128);
     assert!(acc > 0.0);
     eprintln!(
-        "[io_v2_replay] submit+reprice+cancel avg = {avg_ns} ns | seqlock quote() avg = {q_avg_ns} ns"
+        "[io_replay] submit+reprice+cancel avg = {avg_ns} ns | seqlock quote() avg = {q_avg_ns} ns"
     );
 
     // In debug mode allow generous headroom; in release mode enforce the < 500 ns bar.
@@ -808,7 +808,7 @@ fn residual_service_time_coupled_preemption_fence_reservation_and_pipeline() {
     assert!(contended_q.estimated_s > baseline_q.estimated_s);
 
     tl.advance(dev, prod, 1);
-    plane.poll_fence_reservations();
+    plane.poll_fence_reservations().unwrap();
     let restored_q = plane.quote(LinkId(1), 2 * 1024 * 1024).unwrap();
     assert!(
         (restored_q.effective_bps - baseline_q.effective_bps).abs() < 1.0,
@@ -848,20 +848,18 @@ fn residual_service_time_coupled_preemption_fence_reservation_and_pipeline() {
     plane.retire_issued(claimed.batch_id);
 }
 
-/// Stage 3: Real `seismic_io::Reader` storage reads debit and retire on
-/// `seismic_io::global_plane()` (`LINK_STORAGE_NVME` + `BUS_HOST_DDR` +
-/// `BUS_PCIE_ROOT`), returning to exact `0` in-flight bytes on quiescence,
-/// and bidirectional cross-link `Blocking` preemption holds on `default_fabric()`.
+/// Reader work enters the process ledger without inventing bus prices.
+/// An explicit physical graph supports measured simultaneous reservations.
 #[test]
 fn stage3_real_storage_reader_shares_global_io_plane_and_quiesces_cleanly() {
     use seismic_io::{
         global_plane, Buffer, CachePolicy, Range, Reader, Want, BUS_HOST_DDR,
-        BUS_PCIE_ROOT, DOMAIN_DEVICE_VRAM, LINK_COPY_H2D, LINK_STORAGE_NVME,
+        BUS_PCIE_ROOT, DOMAIN_DEVICE_VRAM, LINK_STORAGE_NVME,
     };
     use std::io::Write;
 
     let path = std::env::temp_dir().join(format!(
-        "seismic_io_v2_stage3_{}_{}.bin",
+        "seismic_io_stage3_{}_{}.bin",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -906,33 +904,25 @@ fn stage3_real_storage_reader_shares_global_io_plane_and_quiesces_cleanly() {
         "global_plane LINK_STORAGE_NVME must account for real Reader storage reads"
     );
     assert_eq!(after_ledger.total_in_flight_bytes(), 0);
-    assert_eq!(
-        global_plane().bus_ledger(BUS_HOST_DDR).unwrap().in_flight_weighted_bytes,
-        0
-    );
-    assert_eq!(
-        global_plane().bus_ledger(BUS_PCIE_ROOT).unwrap().in_flight_weighted_bytes,
-        0
-    );
+    assert!(global_plane().bus_ledger(BUS_HOST_DDR).is_none());
+    assert!(global_plane().bus_ledger(BUS_PCIE_ROOT).is_none());
+    assert!(global_plane().quote(LINK_STORAGE_NVME, payload.len() as u64).is_none());
 
-    // Bidirectional cross-link check on a fresh default_fabric() IoPlane:
-    // - Unsaturated HostDdr (6 + 25 = 31 GB/s < 60 GB/s): H2D Blocking does NOT
-    //   stall NVMe read-ahead.
-    // - Saturated HostDdr (+35 GB/s reservation): H2D Blocking DOES set
-    //   `has_coupled_blocking_waiting(LINK_STORAGE_NVME)`, and dropping it
-    //   clears preemption and fires the cross-link wakeup hook.
-    let plane = IoPlane::new_default();
+    // The explicit graph uses 0 = storage and 1 = H2D.
+    let plane = IoPlane::new(discrete_fabric());
+    let storage = LinkId(0);
+    let h2d = LinkId(1);
     let storage_wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let sw = Arc::clone(&storage_wakes);
     let _hook_guard = plane.register_blocking_cleared_hook(
-        LINK_STORAGE_NVME,
+        storage,
         Arc::new(move || {
             sw.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         }),
     );
     let h2d_blk = plane
         .submit(TransferRequest {
-            link: LINK_COPY_H2D,
+            link: h2d,
             key: ScheduleKey::blocking(GlobalUrgency(0), 1, 0, 1),
             bytes: 1024 * 1024,
             content_key: None,
@@ -951,11 +941,11 @@ fn stage3_real_storage_reader_shares_global_io_plane_and_quiesces_cleanly() {
             direct: true,
         })
         .unwrap();
-    assert!(!plane.has_coupled_blocking_waiting(LINK_STORAGE_NVME));
+    assert!(!plane.has_coupled_blocking_waiting(storage));
     let _sat = plane.reserve_bus_scoped(BUS_HOST_DDR, 35e9).unwrap();
-    assert!(plane.has_coupled_blocking_waiting(LINK_STORAGE_NVME));
+    assert!(plane.has_coupled_blocking_waiting(storage));
     drop(h2d_blk);
-    assert!(!plane.has_coupled_blocking_waiting(LINK_STORAGE_NVME));
+    assert!(!plane.has_coupled_blocking_waiting(storage));
     assert_eq!(storage_wakes.load(std::sync::atomic::Ordering::Acquire), 1);
 
     let _ = std::fs::remove_file(&path);

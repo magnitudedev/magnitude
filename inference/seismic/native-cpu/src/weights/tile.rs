@@ -618,28 +618,33 @@ pub(super) unsafe fn decode_b_panel_i8_256_rows8<C: Codes, K: Coefficients, cons
                 }
             }
 
-            let mut inv = [0.0f32; 8];
+            let mut row_scale = [0.0f32; 8];
             for r in 0..live {
-                if nonfinite[r] {
-                    b_scales[b][col_off + r] = f32::NAN;
-                    inv[r] = 0.0;
-                } else if gmax[r] == 0.0 {
-                    b_scales[b][col_off + r] = 0.0;
-                    inv[r] = 0.0;
+                let (scale, _) = if nonfinite[r] || !gmax[r].is_finite() {
+                    (f32::NAN, None)
                 } else {
-                    b_scales[b][col_off + r] = gmax[r] / 127.0;
-                    inv[r] = 127.0 / gmax[r];
-                }
+                    crate::amx::i8_group_scale(gmax[r])
+                };
+                b_scales[b][col_off + r] = scale;
+                row_scale[r] = scale;
             }
 
             let step_base = b * STEPS;
             for u in 0..units {
                 let mut qs = [0.0f32; 8];
                 let mut qb = [0.0f32; 8];
+                let mut slow_mask = 0u8;
                 for r in 0..live {
-                    if inv[r] != 0.0 {
-                        qs[r] = u_scales[u][r] * inv[r];
-                        qb[r] = u_biases[u][r] * inv[r];
+                    let sc_g = row_scale[r];
+                    if sc_g > 0.0 && sc_g.is_finite() {
+                        let s = (f64::from(u_scales[u][r]) / f64::from(sc_g)) as f32;
+                        let bi = (f64::from(u_biases[u][r]) / f64::from(sc_g)) as f32;
+                        if s.is_finite() && bi.is_finite() {
+                            qs[r] = s;
+                            qb[r] = bi;
+                        } else {
+                            slow_mask |= 1u8 << r;
+                        }
                     }
                 }
                 unsafe {
@@ -661,6 +666,27 @@ pub(super) unsafe fn decode_b_panel_i8_256_rows8<C: Codes, K: Coefficients, cons
                         _mm_storeu_si128(dst.add(16).cast::<__m128i>(), qhi);
                         if live < 8 {
                             b_panel[step_base + s0 + s][col_off + live..col_off + 8].fill(0);
+                        }
+                    }
+                    if slow_mask != 0 {
+                        for s in 0..steps_per_unit {
+                            let mut step_words = [0u32; 8];
+                            _mm256_storeu_si256(step_words.as_mut_ptr().cast(), raw_steps[s0 + s]);
+                            for r in 0..live {
+                                if (slow_mask & (1u8 << r)) != 0 {
+                                    let sc = u_scales[u][r];
+                                    let bi = u_biases[u][r];
+                                    let sc_g = row_scale[r];
+                                    let raw = step_words[r].to_le_bytes();
+                                    let mut q = [0u8; 4];
+                                    for j in 0..4 {
+                                        let c = (raw[j] as i8) as f32;
+                                        let val = if K::BIASED { sc.mul_add(c, bi) } else { sc * c };
+                                        q[j] = seismic_lang::cpu::code(val, sc_g) as u8;
+                                    }
+                                    b_panel[step_base + s0 + s][col_off + r] = u32::from_le_bytes(q);
+                                }
+                            }
                         }
                     }
                 }

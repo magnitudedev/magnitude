@@ -153,8 +153,10 @@ pub mod volume;
 mod waited;
 
 pub use accounting::{Class, Line, Totals, Waits};
-pub use destination::{Buffer, Destination, ALIGNED_HEADROOM};
-pub use disk::{adopt_earlier, adopt_volume, cached_pages, link_shape, probe_volume, read_cores, CachePolicy, Curve, EarlierChoice, Lone, OpenError, OpenFile, Point, Reader, Shape, Urgent, Volume, ALIGNMENT};
+pub use destination::{Buffer, Destination, ALIGNED_HEADROOM, HUGEPAGE_SIZE};
+#[cfg(target_os = "linux")]
+pub use destination::HugepageBacking;
+pub use disk::{adopt_earlier, adopt_volume, cached_pages, is_warm_cache, link_shape, probe_volume, read_cores, CachePolicy, CacheResidency, Curve, EarlierChoice, Lone, OpenError, OpenFile, Point, Reader, ReadWindow, Shape, Urgent, Volume, ALIGNMENT, WARM_CACHE_THRESHOLD_PERCENT};
 pub use error::Error;
 pub use fabric::{
     BusCoupling, BusDirection, CoupledSetId, CoupledSetSpec, DeviceId, DomainId, Fabric,
@@ -166,7 +168,7 @@ pub use fence::{FenceCapability, FenceError, HostTimeline, MultiProducerTimeline
 pub use lease::{BufferLease, LeasePool, ReaderPin, ReaderRetirementTracker, SlotKey};
 pub use metrics::{
     ActiveDemandPhase, BusLedger, BusMetrics, BusReservation, FabricHorizon, FabricMetricsStore,
-    FenceReservationId, LinkHeadroom, LinkLedger, LinkMetrics, TransferQuote,
+    FenceReservationId, FluidRelaxationQuote, LinkHeadroom, LinkLedger, LinkMetrics, TransferQuote,
 };
 pub use plane::{
     global_plane, BatchId, BlockingClearedHook, BlockingClearedHookGuard, ClaimedBatch, ClaimedOp,
@@ -181,7 +183,7 @@ pub use schedule::{
     PriorityClass, ScheduleKey,
 };
 pub use store::{Durability, Eviction, Examining, Exclusive, Held, Layout, Lease, OwnedRecord, Privacy, Record, Shared, Staged, Store, StoreError, Temporary, ABANDONED};
-pub use scheduler::{engine_work, io_uring_active, read_buffers, read_workers, AlignedRange, Deadline, Ended, Ending, EngineWork, Flight, Handle, Outstanding, Panic, Range, Want};
+pub use scheduler::{engine_work, io_uring_active, read_buffers, read_workers, register_staging_buffers, AlignedRange, Deadline, Ended, Ending, EngineWork, Flight, Handle, Outstanding, Panic, Range, RegisteredBuffers, Want};
 pub use volume::{volume_space, VolumeSpace};
 pub use waited::waited_on;
 

@@ -130,20 +130,7 @@ pub fn amx_bf16_available() -> bool {
 pub fn int8_available() -> bool {
     #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
     {
-        static HAS_AMX_INT8: OnceLock<bool> = OnceLock::new();
-        *HAS_AMX_INT8.get_or_init(|| {
-            if engine() != Bf16Engine::AmxBf16 {
-                return false;
-            }
-            if !(std::arch::is_x86_feature_detected!("avx512f")
-                && std::arch::is_x86_feature_detected!("avx512bw"))
-            {
-                return false;
-            }
-            // CPUID leaf 7 subleaf 0 EDX bit 25 = AMX-INT8.
-            let leaf7 = unsafe { std::arch::x86_64::__cpuid_count(7, 0) };
-            (leaf7.edx & (1 << 25)) != 0
-        })
+        engine() == Bf16Engine::AmxBf16 && support().int8
     }
     #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
     {
@@ -152,9 +139,10 @@ pub fn int8_available() -> bool {
 }
 
 /// Whether `(m, k)` should use the AMX-INT8 tiled projection path:
-/// requires AMX-INT8 hardware, `m >= 64`, `k >= 256` (guaranteeing `A_i8` +
-/// per-row metadata fit inside `a_tiles_bytes(m, k)`), and `m >= ceil(k / 32)`
-/// (guaranteeing `projection::parts(k, m) == 1` so every row is packed whole).
+/// requires AMX-INT8 hardware, `m >= 64`, `k >= 64` (guaranteeing `A_i8` +
+/// per-group F32 scales fit inside `a_tiles_bytes(m, k)`), and
+/// `m >= quant::blocks(k)` (`ceil(k / 256)`, guaranteeing every row is packed
+/// whole in a single pass).
 #[inline(always)]
 pub fn use_int8(m: usize, k: usize) -> bool {
     int8_available() && m >= 64 && k >= 64 && m >= crate::quant::blocks(k)
@@ -165,14 +153,74 @@ fn detect_engine() -> Bf16Engine {
     if !seismic_lang::cpu::host_bf16_tiles() {
         return Bf16Engine::None;
     }
-    // Check CPUID leaf 7 subleaf 0 EDX: bit 24 = AMX-TILE, bit 22 = AMX-BF16.
-    // SAFETY: CPUID is always available on x86_64.
-    let cpuid0 = unsafe { std::arch::x86_64::__cpuid(0) };
-    if cpuid0.eax >= 7 {
-        let leaf7 = unsafe { std::arch::x86_64::__cpuid_count(7, 0) };
-        let has_amx_tile = (leaf7.edx & (1 << 24)) != 0;
-        let has_amx_bf16 = (leaf7.edx & (1 << 22)) != 0;
-        if has_amx_tile && has_amx_bf16 {
+    if support().bf16 {
+        Bf16Engine::AmxBf16
+    } else {
+        Bf16Engine::Avx512Bf16
+    }
+}
+
+/// Host / discovered x86-64 Intel AMX tile-matrix capabilities.
+///
+/// `os_tile_perm` witnesses both `AMX-TILE` hardware support and OS
+/// `XFEATURE_XTILEDATA` tile-state permission (`arch_prctl(ARCH_REQ_XCOMP_PERM, 18)`
+/// on Linux). Individual matrix atoms (`int8`, `bf16`, `fp16`) are only
+/// advertised in `DeviceSpec` when `os_tile_perm` is `true` on `x86_64`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CpuAmxSupport {
+    /// Hardware `AMX-TILE` + OS `XFEATURE_XTILEDATA` tile-state permission.
+    pub os_tile_perm: bool,
+    /// `AMX-INT8` (`tdpbssd`, 16x16x64 `S8 × S8 -> S32`).
+    pub int8: bool,
+    /// `AMX-BF16` (`tdpbf16ps`, 16x16x32 `BF16 × BF16 -> F32`).
+    pub bf16: bool,
+    /// `AMX-FP16` (`tdpfp16ps`, 16x16x32 `F16 × F16 -> F32`).
+    pub fp16: bool,
+}
+
+impl CpuAmxSupport {
+    pub const NONE: Self = Self {
+        os_tile_perm: false,
+        int8: false,
+        bf16: false,
+        fp16: false,
+    };
+
+    /// Whether both OS tile permission and at least one AMX matrix atom are available.
+    pub const fn any_usable(self) -> bool {
+        self.os_tile_perm && (self.int8 || self.bf16 || self.fp16)
+    }
+}
+
+pub fn support() -> CpuAmxSupport {
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    {
+        static PROBED: std::sync::OnceLock<CpuAmxSupport> = std::sync::OnceLock::new();
+        *PROBED.get_or_init(|| {
+            // SAFETY: CPUID is always available on x86_64.
+            let cpuid0 = unsafe { std::arch::x86_64::__cpuid(0) };
+            if cpuid0.eax < 7 {
+                return CpuAmxSupport::NONE;
+            }
+            // CPUID leaf 7 subleaf 0 EDX:
+            //   bit 22 = AMX-BF16, bit 24 = AMX-TILE, bit 25 = AMX-INT8.
+            let leaf7_0 = unsafe { std::arch::x86_64::__cpuid_count(7, 0) };
+            let has_amx_tile = (leaf7_0.edx & (1 << 24)) != 0;
+            if !has_amx_tile {
+                return CpuAmxSupport::NONE;
+            }
+            let bf16 = (leaf7_0.edx & (1 << 22)) != 0;
+            let int8 = (leaf7_0.edx & (1 << 25)) != 0;
+            // CPUID leaf 7 subleaf 1 EAX bit 21 = AMX-FP16 (valid when leaf7_0.eax >= 1).
+            let fp16 = if leaf7_0.eax >= 1 {
+                let leaf7_1 = unsafe { std::arch::x86_64::__cpuid_count(7, 1) };
+                (leaf7_1.eax & (1 << 21)) != 0
+            } else {
+                false
+            };
+            if !(int8 || bf16 || fp16) {
+                return CpuAmxSupport::NONE;
+            }
             // Linux x86_64 SYS_arch_prctl = 158, ARCH_REQ_XCOMP_PERM = 0x1023,
             // XFEATURE_XTILEDATA = 18.
             const SYS_ARCH_PRCTL: i64 = 158;
@@ -191,12 +239,21 @@ fn detect_engine() -> Bf16Engine {
                     options(nostack),
                 );
             }
-            if ret == 0 {
-                return Bf16Engine::AmxBf16;
+            if ret != 0 {
+                return CpuAmxSupport::NONE;
             }
-        }
+            CpuAmxSupport {
+                os_tile_perm: true,
+                int8,
+                bf16,
+                fp16,
+            }
+        })
     }
-    Bf16Engine::Avx512Bf16
+    #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
+    {
+        CpuAmxSupport::NONE
+    }
 }
 
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
@@ -600,6 +657,103 @@ unsafe fn configure_tiles() -> TileGuard {
     });
     TileGuard {
         _no_send_sync: std::marker::PhantomData,
+    }
+}
+
+/// The three thread-scope matrix instructions, each with a 16x16 result.
+#[derive(Clone, Copy, Debug)]
+pub enum TileProduct {
+    Bf16,
+    F16,
+    I8,
+}
+
+/// Only available after checking both OS tile permission and the opcode.
+pub struct TileProbe(TileProduct);
+
+impl TileProbe {
+    pub fn new(product: TileProduct) -> Result<Self, String> {
+        let permission = support();
+        let enabled = match product {
+            TileProduct::Bf16 => permission.bf16,
+            TileProduct::F16 => permission.fp16,
+            TileProduct::I8 => permission.int8,
+        };
+        if permission.os_tile_perm && enabled {
+            Ok(Self(product))
+        } else {
+            Err(format!("CPU lacks OS permission or hardware for {product:?} tiles"))
+        }
+    }
+
+    pub fn products(&self, rounds: std::num::NonZeroUsize) -> usize {
+        let k = match self.0 {
+            TileProduct::I8 => A_TILE_I8_K,
+            TileProduct::Bf16 | TileProduct::F16 => A_TILE_K,
+        };
+        4 * A_TILE_ROWS * 16 * k * rounds.get()
+    }
+
+    /// Setup and teardown belong to each worker CTA, independently of
+    /// the number of K fragments consumed in that CTA.
+    pub fn session(&self) -> TileProbeSession {
+        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+        {
+            // SAFETY: construction checked both OS permission and the opcode.
+            TileProbeSession { product: self.0, _guard: unsafe { configure_tiles() } }
+        }
+        #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
+        unreachable!("this target cannot acquire tile permission")
+    }
+}
+
+pub struct TileProbeSession {
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    product: TileProduct,
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    _guard: TileGuard,
+    #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
+    unavailable: std::convert::Infallible,
+}
+
+impl TileProbeSession {
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    pub fn run(&self, rounds: std::num::NonZeroUsize) {
+        macro_rules! product {
+            ($op:literal, $bits:expr) => {{
+                let tile = [$bits; 512];
+                // SAFETY: construction verified OS permission and the exact
+                // opcode. The shared tile configuration spans each of the
+                // input's sixteen 64-byte rows and protects nested sessions.
+                unsafe {
+                    std::arch::asm!(
+                        "tilezero tmm0", "tilezero tmm1", "tilezero tmm2", "tilezero tmm3",
+                        "tileloadd tmm4, [{base} + {stride}*1]",
+                        "tileloadd tmm5, [{base} + {stride}*1]",
+                        "2:",
+                        concat!($op, " tmm0, tmm4, tmm5"),
+                        concat!($op, " tmm1, tmm4, tmm5"),
+                        concat!($op, " tmm2, tmm4, tmm5"),
+                        concat!($op, " tmm3, tmm4, tmm5"),
+                        "dec {count}", "jnz 2b",
+                        base = in(reg) tile.as_ptr(),
+                        stride = in(reg) 64usize,
+                        count = inout(reg) rounds.get() => _,
+                        options(nostack),
+                    );
+                }
+            }};
+        }
+        match self.product {
+            TileProduct::Bf16 => product!("tdpbf16ps", 0x3f80u16),
+            TileProduct::F16 => product!("tdpfp16ps", 0x3c00u16),
+            TileProduct::I8 => product!("tdpbssd", 0x0101u16),
+        }
+    }
+
+    #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
+    pub fn run(&self, _rounds: std::num::NonZeroUsize) {
+        match self.unavailable {}
     }
 }
 
@@ -1747,6 +1901,30 @@ impl<'a> I8ActivationView<'a> {
     }
 }
 
+/// Single-owner subnormal-safe AMX-INT8 group scale computation routed through
+/// `seismic_lang::cpu::scale_on::<F32Grid>`.
+///
+/// Returns `(scale, fast_inv)`:
+/// - Non-finite `amax` (`!amax.is_finite()`): `(f32::NAN, None)`
+/// - Zero `amax` (`amax == 0.0`): `(0.0, None)`
+/// - Finite `amax > 0.0`: `scale = scale_on::<F32Grid>(amax) > 0.0` (guaranteed
+///   `amax / scale <= 127.0`), with `fast_inv = Some(1.0 / scale)` when
+///   `scale >= f32::MIN_POSITIVE` (normal scale, so `1.0 / scale` is finite for
+///   SIMD `v * inv`), or `None` when `scale` is subnormal (callers quantize via
+///   `seismic_lang::cpu::code(v, scale)` in `f64`).
+#[inline(always)]
+pub(crate) fn i8_group_scale(amax: f32) -> (f32, Option<f32>) {
+    if !amax.is_finite() {
+        return (f32::NAN, None);
+    }
+    if amax == 0.0 {
+        return (0.0, None);
+    }
+    let scale = seismic_lang::cpu::scale_on::<seismic_lang::cpu::F32Grid>(amax);
+    let fast_inv = (scale >= f32::MIN_POSITIVE).then_some(1.0 / scale);
+    (scale, fast_inv)
+}
+
 /// Packs one whole F32 activation row `row` (`values.len() == k`) into
 /// `16 x 64` `i8` AMX A-tiles plus its per-group (`K_GROUP_I8 = 512`) F32
 /// scales inside `out_base` (at least `I8ActivationLayout::compute(m, k).total_bytes`
@@ -1830,13 +2008,18 @@ unsafe fn pack_a_row_i8_avx512(
         }
 
         let scale_ptr = unsafe { scales_base.add(g * m + row) };
+        let (scale, fast_inv) = if has_nonfinite {
+            (f32::NAN, None)
+        } else {
+            i8_group_scale(amax)
+        };
         if has_nonfinite || amax == 0.0 {
             // Nonfinite groups write `f32::NAN` to `a_scales[g * m + row]` so
             // `tile_i8_stream` / `tile_pair_i8_stream` route that row through
             // exact IEEE-754 F32 dot from the original activations and decoded
             // weights (preserving `+Inf + (-Inf) = NaN`, `Inf * 0 = NaN`, and
             // exact `±Inf` signs with zero fast-path overhead).
-            unsafe { scale_ptr.write(if has_nonfinite { f32::NAN } else { 0.0 }) };
+            unsafe { scale_ptr.write(scale) };
             for kt in kt_start..kt_end {
                 let dst = unsafe {
                     out_base.add(m_tile * m_tile_stride + kt * A_TILE_BYTES + row_in_tile * 64)
@@ -1846,29 +2029,44 @@ unsafe fn pack_a_row_i8_avx512(
             continue;
         }
 
-        let scale = amax / 127.0;
-        let inv = 127.0 / amax;
         unsafe { scale_ptr.write(scale) };
-        let vinv = _mm512_set1_ps(inv);
-        for kt in kt_start..kt_end {
-            let k_base = kt * 64;
-            let dst = unsafe {
-                out_base.add(m_tile * m_tile_stride + kt * A_TILE_BYTES + row_in_tile * 64)
-            };
-            if k_base + 64 <= k {
-                for off in (0..64).step_by(16) {
-                    let v = unsafe { _mm512_loadu_ps(values.as_ptr().add(k_base + off)) };
-                    let vi = _mm512_cvtps_epi32(_mm512_mul_ps(v, vinv));
-                    let vb = _mm512_cvtsepi32_epi8(vi);
-                    unsafe { _mm_storeu_si128(dst.add(off).cast::<__m128i>(), vb) };
+        if let Some(inv) = fast_inv {
+            let vinv = _mm512_set1_ps(inv);
+            for kt in kt_start..kt_end {
+                let k_base = kt * 64;
+                let dst = unsafe {
+                    out_base.add(m_tile * m_tile_stride + kt * A_TILE_BYTES + row_in_tile * 64)
+                };
+                if k_base + 64 <= k {
+                    for off in (0..64).step_by(16) {
+                        let v = unsafe { _mm512_loadu_ps(values.as_ptr().add(k_base + off)) };
+                        let vi = _mm512_cvtps_epi32(_mm512_mul_ps(v, vinv));
+                        let vb = _mm512_cvtsepi32_epi8(vi);
+                        unsafe { _mm_storeu_si128(dst.add(off).cast::<__m128i>(), vb) };
+                    }
+                } else {
+                    let mut tile_row = [0i8; 64];
+                    let rem = k - k_base;
+                    for off in 0..rem {
+                        tile_row[off] = (values[k_base + off] * inv)
+                            .round_ties_even()
+                            .clamp(-127.0, 127.0) as i8;
+                    }
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(tile_row.as_ptr().cast::<u8>(), dst, 64);
+                    }
                 }
-            } else {
+            }
+        } else {
+            for kt in kt_start..kt_end {
+                let k_base = kt * 64;
+                let dst = unsafe {
+                    out_base.add(m_tile * m_tile_stride + kt * A_TILE_BYTES + row_in_tile * 64)
+                };
                 let mut tile_row = [0i8; 64];
-                let rem = k - k_base;
+                let rem = (k - k_base).min(64);
                 for off in 0..rem {
-                    tile_row[off] = (values[k_base + off] * inv)
-                        .round_ties_even()
-                        .clamp(-127.0, 127.0) as i8;
+                    tile_row[off] = seismic_lang::cpu::code(values[k_base + off], scale);
                 }
                 unsafe {
                     std::ptr::copy_nonoverlapping(tile_row.as_ptr().cast::<u8>(), dst, 64);
@@ -4880,6 +5078,44 @@ mod tests {
                 session.gemm_nn_acc_prepacked_b(&a, 1, 32, &[], wrap_k_tiles, 16, 32, &mut c, 16);
             }));
             assert!(res.is_err(), "gemm_nn_acc_prepacked_b must reject overflowing panel_k_tiles");
+        }
+    }
+
+    #[test]
+    fn i8_group_scale_handles_normal_subnormal_zero_and_nonfinite() {
+        let (s_zero, inv_zero) = i8_group_scale(0.0);
+        assert_eq!(s_zero, 0.0);
+        assert_eq!(inv_zero, None);
+
+        for nonfinite in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let (s, inv) = i8_group_scale(nonfinite);
+            assert!(s.is_nan(), "nonfinite {nonfinite} must produce NaN scale");
+            assert_eq!(inv, None);
+        }
+
+        // Normal maxima produce finite fast_inv and exact amax / 127.0 scale.
+        for normal in [127.0f32 * f32::MIN_POSITIVE, 1.0, 127.0, f32::MAX] {
+            let (s, inv) = i8_group_scale(normal);
+            assert_eq!(s.to_bits(), (normal / 127.0).to_bits());
+            let inv = inv.expect("normal scale must yield finite fast_inv");
+            assert!(inv.is_finite() && inv > 0.0);
+        }
+
+        // Subnormal-scale maxima never underflow scale to 0.0 and route to `code` (`fast_inv == None`).
+        for tiny in [
+            127.0 * f32::MIN_POSITIVE * 0.999,
+            1e-37,
+            1e-40,
+            64.0 * f32::from_bits(1) * 0.9,
+            f32::from_bits(1),
+        ] {
+            let (s, inv) = i8_group_scale(tiny);
+            assert!(s > 0.0 && s < f32::MIN_POSITIVE, "tiny={tiny:e} -> s={s:e}");
+            assert_eq!(inv, None);
+            assert!(f64::from(s) * 127.0 >= f64::from(tiny));
+            let q = seismic_lang::cpu::code(tiny, s);
+            assert!(q >= 1 && q <= 127, "tiny={tiny:e} coded to {q}");
+            assert_eq!(seismic_lang::cpu::code(0.0, s), 0);
         }
     }
 }

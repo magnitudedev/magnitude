@@ -182,7 +182,7 @@ fn the_machine_is_discovered_and_sampled() {
 fn a_cpu_without_the_instruction_set_floor_is_unavailable_with_its_reason() {
     let mut reports = rtx3090_host();
     // What discovery reads where the CPU reports no native tier.
-    reports.cpu.availability = crate::gather::cpu_availability(None);
+    reports.cpu.availability = Availability::Unavailable { reason: "no native instruction tier".into() };
     let topology = topology(&reports);
     show("CPU-only VM without AVX", &topology);
     let cpu = topology.resolve(ExecutorSelector::HostCpu).unwrap();
@@ -191,4 +191,54 @@ fn a_cpu_without_the_instruction_set_floor_is_unavailable_with_its_reason() {
         Availability::Unavailable { .. }
     ));
     assert!(topology.access_paths().is_empty());
+}
+
+#[test]
+fn with_limits_preserves_topology_revision_and_normalizes_limits() {
+    use seismic_topology::{MemoryLimits, StoreMemoryLimit};
+    use std::collections::BTreeMap;
+
+    let inventory = Inventory::from_gathered(Vec::new(), store(), gathered(rtx3090()));
+    assert!(inventory.memory_limits().is_default());
+    let base_topology = inventory.topology();
+
+    let gpu = PhysicalIdentity::Uuid(rtx3090_uuid());
+    let mut devices = BTreeMap::new();
+    devices.insert(gpu.clone(), StoreMemoryLimit::default());
+    let empty_overlay = inventory.with_limits(MemoryLimits {
+        host: StoreMemoryLimit::default(),
+        vram: StoreMemoryLimit::default(),
+        devices,
+    });
+    assert!(Arc::ptr_eq(&base_topology, &empty_overlay.topology()));
+    assert_eq!(empty_overlay.topology().revision(), base_topology.revision());
+    assert!(empty_overlay.memory_limits().devices.is_empty());
+
+    let mut active_devices = BTreeMap::new();
+    active_devices.insert(
+        gpu,
+        StoreMemoryLimit {
+            max_bytes: Some(12 << 30),
+            reserve_bytes: None,
+        },
+    );
+    let limited = inventory.with_limits(MemoryLimits {
+        host: StoreMemoryLimit {
+            max_bytes: Some(32 << 30),
+            reserve_bytes: Some(4 << 30),
+        },
+        vram: StoreMemoryLimit {
+            max_bytes: Some(16 << 30),
+            reserve_bytes: Some(2 << 30),
+        },
+        devices: active_devices,
+    });
+    assert!(Arc::ptr_eq(&base_topology, &limited.topology()));
+    assert_eq!(limited.topology().revision(), base_topology.revision());
+    assert_eq!(limited.memory_limits().host.max_bytes, Some(32 << 30));
+    assert_eq!(limited.memory_limits().host.reserve_bytes, Some(4 << 30));
+    assert_eq!(limited.memory_limits().vram.max_bytes, Some(16 << 30));
+    assert_eq!(limited.memory_limits().devices.len(), 1);
+    // Original inventory remains untouched for clean rollback on failed runtime swap.
+    assert!(inventory.memory_limits().is_default());
 }

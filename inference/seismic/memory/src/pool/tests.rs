@@ -893,3 +893,25 @@ fn can_return_freed_distinguishes_pinned_vs_empty_and_vacatable_blocks() {
     p2.owe(2 * GRANULE);
     assert!(p2.can_return_freed(), "owed half-full blocks can vacate one into the other");
 }
+
+#[test]
+fn unvacate_releases_uncopied_destination_granules_atomically() {
+    let (mut pool, _, tally) = pool(2);
+    let older = grow(&mut pool, &tally).unwrap();
+    let newer = grow(&mut pool, &tally).unwrap();
+    let kept = pool.take(Holder::Kv(0)).unwrap();
+    let _stays = pool.take(Holder::Kv(1)).unwrap();
+    let live = pool.take(Holder::Bank(0)).unwrap();
+    assert_eq!((kept.granule.block, live.granule.block), (older, newer));
+    pool.release(kept.granule, None);
+
+    let vacating = pool.vacate(newer).expect("a granule is free elsewhere");
+    let dst = vacating.moves()[0].to;
+    assert!(pool.holder(dst).is_some(), "vacate holds destination granule");
+    // Unvacate WITHOUT manually releasing `dst` first: uncopied destination is
+    // freed atomically inside `unvacate` while source stays held.
+    pool.unvacate(vacating);
+    assert_eq!(pool.holder(live.granule), Some(Holder::Bank(0)));
+    assert_eq!(pool.holder(dst), None, "uncopied destination granule must be freed atomically");
+    assert_eq!(pool.free_granules(), 2);
+}

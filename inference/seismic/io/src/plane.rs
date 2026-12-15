@@ -14,11 +14,13 @@
 //!   priority inheritance, and [`IntermediateSlotReserve`] deadlock prevention.
 
 use crate::fabric::{
-    validate_bus_spec, validate_curve, BusCoupling, BusDirection, CoupledSetId, CoupledSetSpec,
-    DeviceId, DomainId, Fabric, FabricError, FabricSpec, LinkCurve, LinkId, LinkKind, LinkSpec,
+    validate_bus_spec, validate_curve, CoupledSetId, CoupledSetSpec,
+    DeviceId, DomainId, Fabric, FabricError, LinkCurve, LinkId,
     NumaNodeId, RepresentationId, RootComplexId, SharedBusId, SharedBusSpec, SocId, VolumeId,
 };
-use crate::fence::{TimelineObserver, TimelinePoint};
+#[cfg(test)]
+use crate::fabric::{BusCoupling, BusDirection, FabricSpec, LinkKind, LinkSpec};
+use crate::fence::{FenceError, TimelineObserver, TimelinePoint};
 use crate::lease::BufferLease;
 use crate::metrics::{
     ActiveDemandPhase, BusLedger, BusMetrics, BusReservation, FabricMetricsStore,
@@ -31,9 +33,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-/// Standard well-known `SharedBusId`s and `LinkId`s for the process-wide
-/// [`global_plane`] unifying Storage (`NvmeDirect`/`UnifiedDirect`) and
-/// CopyEngine (`CopyEngineH2D`/`D2H`) under one `CoupledSet`.
+/// Conventional role identifiers. Only an explicit physical graph assigns
+/// a bus to a role. The process-wide ledger never infers that assignment.
 pub const BUS_HOST_DDR: SharedBusId = SharedBusId::HostDdr(NumaNodeId(0));
 pub const BUS_PCIE_ROOT: SharedBusId = SharedBusId::PcieRoot(RootComplexId(0));
 pub const BUS_UNIFIED_FABRIC: SharedBusId = SharedBusId::UnifiedFabric(SocId(0));
@@ -552,26 +553,26 @@ struct PhysicalOpRecord {
     subscribers: Vec<usize>,
     /// Set once hardware retirement has occurred (`Issued -> Retired`).
     hw_retired: bool,
-    /// Estimated completion time for residual speculative service-time tracking.
-    est_service_s: f64,
-    started_at: Option<Instant>,
     fence: Option<TimelinePoint>,
     /// Index in `CoupledSetState::in_flight_speculative` while this op is
     /// `Submitting | Issued` with a speculative `admitted_class`.
     spec_idx: Option<usize>,
 }
 
+/// Prices belong either to a complete physical fabric or to each issuer's
+/// own queue. The latter has no process-wide bandwidth or byte credit.
+#[derive(Clone, Copy)]
+enum Admission {
+    Issuer,
+    Fabric { index: usize, curve: LinkCurve },
+}
+
 struct LinkState {
     id: LinkId,
-    fabric_idx: usize,
-    /// Live calibrated link curve (initialized from [`Fabric`], updated via
-    /// [`IoPlane::update_link_curve`] once hardware probes complete).
-    curve: LinkCurve,
+    admission: Admission,
     ready: IndexedMinHeap,
     ledger: LinkLedger,
     last_integral_at: Instant,
-    /// Minimum speculative quantum (seconds) used in `tau_hol = max(2λ, min_quantum_s)`.
-    min_quantum_s: f64,
     /// Active demand-claim critical sections on this link (replaces
     /// `ExpertTransport::reactor_parked`).
     demand_claims: u32,
@@ -588,7 +589,6 @@ impl LinkState {
 }
 
 struct BusState {
-    id: SharedBusId,
     fabric_idx: usize,
     /// Live calibrated shared bus specification (initialized from [`Fabric`],
     /// updated via [`IoPlane::update_bus_spec`] once hardware probes complete).
@@ -624,21 +624,21 @@ struct CoupledSetState {
     /// Arena slots of currently `Submitting | Issued` speculative ops, so
     /// `residual_speculative_service_time_s` scans only active speculative
     /// flight rather than the full op arena.
-    in_flight_speculative: Vec<usize>,
+    in_flight_speculative: Vec<SpeculativeService>,
+}
+
+struct SpeculativeService {
+    slot: usize,
+    started: Instant,
+    duration_s: f64,
 }
 
 impl CoupledSetState {
-    fn track_in_flight_speculative(&mut self, op_slot: usize) {
-        let should_track = self.ops[op_slot]
-            .as_ref()
-            .is_some_and(|op| op.admitted_class.is_speculative() && op.spec_idx.is_none());
-        if should_track {
-            let idx = self.in_flight_speculative.len();
-            self.in_flight_speculative.push(op_slot);
-            if let Some(op) = self.ops[op_slot].as_mut() {
-                op.spec_idx = Some(idx);
-            }
-        }
+    fn track_in_flight_speculative(&mut self, slot: usize, started: Instant, duration_s: f64) {
+        let op = self.ops[slot].as_mut().expect("admitted operation");
+        debug_assert!(op.admitted_class.is_speculative() && op.spec_idx.is_none());
+        op.spec_idx = Some(self.in_flight_speculative.len());
+        self.in_flight_speculative.push(SpeculativeService { slot, started, duration_s });
     }
 
     fn untrack_in_flight_speculative(&mut self, op_slot: usize) {
@@ -646,9 +646,9 @@ impl CoupledSetState {
             return;
         };
         let removed = self.in_flight_speculative.swap_remove(idx);
-        debug_assert_eq!(removed, op_slot);
+        debug_assert_eq!(removed.slot, op_slot);
         if idx < self.in_flight_speculative.len() {
-            let moved_slot = self.in_flight_speculative[idx];
+            let moved_slot = self.in_flight_speculative[idx].slot;
             if let Some(moved_op) = self.ops[moved_slot].as_mut() {
                 moved_op.spec_idx = Some(idx);
             }
@@ -717,8 +717,7 @@ impl Drop for DemandPhaseGuard {
 pub(crate) struct CoupledSetController {
     #[allow(dead_code)]
     id: CoupledSetId,
-    fabric: Arc<Fabric>,
-    metrics: Arc<FabricMetricsStore>,
+    fabric: Arc<Network>,
     next_op_id: Arc<AtomicU64>,
     next_sub_id: Arc<AtomicU64>,
     next_batch_id: Arc<AtomicU64>,
@@ -726,15 +725,14 @@ pub(crate) struct CoupledSetController {
     state: Mutex<CoupledSetState>,
     active_fence_reservations: std::sync::atomic::AtomicUsize,
     next_hook_id: AtomicU64,
-    blocking_cleared_hooks: Mutex<Vec<(u64, LinkId, BlockingClearedHook)>>,
+    blocking_cleared_hooks: Mutex<Vec<(u64, Option<LinkId>, BlockingClearedHook)>>,
 }
 
 impl CoupledSetController {
     #[allow(clippy::too_many_arguments)]
     fn new(
         spec: &CoupledSetSpec,
-        fabric: Arc<Fabric>,
-        metrics: Arc<FabricMetricsStore>,
+        fabric: Arc<Network>,
         next_op_id: Arc<AtomicU64>,
         next_sub_id: Arc<AtomicU64>,
         next_batch_id: Arc<AtomicU64>,
@@ -744,23 +742,20 @@ impl CoupledSetController {
         let mut links = Vec::with_capacity(spec.links.len());
         let mut link_map = HashMap::with_capacity(spec.links.len());
         for &link_id in &spec.links {
-            let fabric_idx = fabric.link_index(link_id).expect("valid link in coupled set");
-            let curve = fabric.links()[fabric_idx].curve;
-            let local_idx = links.len();
-            link_map.insert(link_id, local_idx);
-            let min_quantum_s = if curve.latency_s.is_finite() && curve.latency_s > 0.0 {
-                curve.latency_s
-            } else {
-                1e-6
+            let admission = match fabric.as_ref() {
+                Network::Issuers => Admission::Issuer,
+                Network::Measured { graph, .. } => {
+                    let index = graph.link_index(link_id).expect("fabric set member");
+                    Admission::Fabric { index, curve: graph.links()[index].curve }
+                }
             };
+            link_map.insert(link_id, links.len());
             links.push(LinkState {
                 id: link_id,
-                fabric_idx,
-                curve,
+                admission,
                 ready: IndexedMinHeap::default(),
                 ledger: LinkLedger::default(),
                 last_integral_at: now,
-                min_quantum_s,
                 demand_claims: 0,
                 demand_phase: None,
             });
@@ -768,12 +763,12 @@ impl CoupledSetController {
         let mut buses = Vec::with_capacity(spec.buses.len());
         let mut bus_map = HashMap::with_capacity(spec.buses.len());
         for &bus_id in &spec.buses {
+            let (fabric, _) = fabric.physical().expect("bus belongs to measured fabric");
             let fabric_idx = fabric.bus_index(bus_id).expect("valid bus in coupled set");
             let bus_spec = fabric.buses()[fabric_idx];
             let local_idx = buses.len();
             bus_map.insert(bus_id, local_idx);
             buses.push(BusState {
-                id: bus_id,
                 fabric_idx,
                 spec: bus_spec,
                 ledger: BusLedger::default(),
@@ -798,7 +793,6 @@ impl CoupledSetController {
         Arc::new(Self {
             id: spec.id,
             fabric,
-            metrics,
             next_op_id,
             next_sub_id,
             next_batch_id,
@@ -826,14 +820,14 @@ impl CoupledSetController {
 
     fn register_blocking_cleared_hook(
         self: &Arc<Self>,
-        listener_link: LinkId,
+        excluded: Option<LinkId>,
         hook: BlockingClearedHook,
     ) -> BlockingClearedHookGuard {
         let hook_id = self.next_hook_id.fetch_add(1, Ordering::Relaxed);
         self.blocking_cleared_hooks
             .lock()
             .expect("blocking_cleared_hooks")
-            .push((hook_id, listener_link, hook));
+            .push((hook_id, excluded, hook));
         BlockingClearedHookGuard {
             set: Some(Arc::clone(self)),
             hook_id,
@@ -847,19 +841,16 @@ impl CoupledSetController {
             .retain(|(id, _, _)| *id != hook_id);
     }
 
-    /// Invoke all registered `Blocking`-cleared hooks for *other* links
-    /// (`listener_link != cleared_link`) strictly OUTSIDE `self.state`.
-    /// Skipping `listener_link == cleared_link` eliminates same-link lock
-    /// re-entrancy by construction (e.g., `Queue` holding `engine.queue()`
-    /// while clearing `Blocking` on `LINK_STORAGE_NVME`).
+    /// Call outside the admission lock. Storage scheduling additionally
+    /// excludes storage callbacks, since it may hold its own queue lock.
     fn notify_blocking_cleared(&self, cleared_link: LinkId) {
         let hooks: Vec<BlockingClearedHook> = self
             .blocking_cleared_hooks
             .lock()
             .expect("blocking_cleared_hooks")
             .iter()
-            .filter_map(|(_, listener_link, hook)| {
-                (*listener_link != cleared_link).then(|| Arc::clone(hook))
+            .filter_map(|(_, excluded, hook)| {
+                (*excluded != Some(cleared_link)).then(|| Arc::clone(hook))
             })
             .collect();
         for hook in hooks {
@@ -894,13 +885,10 @@ impl CoupledSetController {
         req: TransferRequest,
         owner: OwnerTag,
     ) -> Result<TransferHandle, SubmitError> {
-        let link_spec = self
-            .fabric
-            .link(req.link)
-            .ok_or(SubmitError::UnknownLink(req.link))?;
-        if req.dst_lease.domain != link_spec.dst {
+        let dst = self.fabric.destination(req.link).ok_or(SubmitError::UnknownLink(req.link))?;
+        if req.dst_lease.domain != dst {
             return Err(SubmitError::DomainMismatch {
-                expected: link_spec.dst,
+                expected: dst,
                 got: req.dst_lease.domain,
             });
         }
@@ -968,7 +956,7 @@ impl CoupledSetController {
                         link_state.ledger.queued_bytes_by_class[new_key.class.index()] += bytes;
                     }
                     link_state.ready.update_key(op_slot, new_key);
-                    self.publish_link_metrics(&state.links[link_local_idx], &state.buses);
+                    self.publish_link_metrics(&state.links[link_local_idx]);
                 }
                 // Drop caller's unused leases outside lock.
                 if let Some(src) = req.src_lease {
@@ -1021,8 +1009,6 @@ impl CoupledSetController {
                         dst_generation,
                         subscribers: vec![sub_slot],
                         hw_retired: false,
-                        est_service_s: 0.0,
-                        started_at: None,
                         fence: None,
                         spec_idx: None,
                     },
@@ -1037,7 +1023,7 @@ impl CoupledSetController {
                 link_state.ledger.queued_ops_by_class[class_idx] += 1;
                 link_state.ledger.queued_bytes_by_class[class_idx] += req.bytes;
                 link_state.ready.push(op_slot, req.key);
-                self.publish_link_metrics(&state.links[link_local_idx], &state.buses);
+                self.publish_link_metrics(&state.links[link_local_idx]);
 
                 TransferHandle {
                     op_id,
@@ -1102,7 +1088,7 @@ impl CoupledSetController {
             }
         }
         link_state.ready.update_key(op_slot, min_key);
-        self.publish_link_metrics(&state.links[link_local_idx], &state.buses);
+        self.publish_link_metrics(&state.links[link_local_idx]);
         drop(state);
         if blocking_cleared {
             self.notify_blocking_cleared(cleared_link);
@@ -1150,7 +1136,7 @@ impl CoupledSetController {
                         {
                             blocking_cleared_link = Some(link_state.id);
                         }
-                        self.publish_link_metrics(&state.links[op.link_local_idx], &state.buses);
+                        self.publish_link_metrics(&state.links[op.link_local_idx]);
 
                         if let Some(src) = op.src_lease.take() {
                             dropped_leases.push(src);
@@ -1191,7 +1177,7 @@ impl CoupledSetController {
                                 }
                             }
                             link_state.ready.update_key(op_slot, min_key);
-                            self.publish_link_metrics(&state.links[link_local_idx], &state.buses);
+                            self.publish_link_metrics(&state.links[link_local_idx]);
                         }
                         if let Some(sub) = removed_sub {
                             cancelled_completion = Some(sub.completion);
@@ -1244,14 +1230,14 @@ impl CoupledSetController {
     /// `TimelinePoint` has been reached, invoking every observer callback
     /// strictly OUTSIDE `self.state`'s lock so synchronous callbacks can never
     /// run under reservation locks.
-    fn poll_and_reclaim_fence_reservations(&self) {
+    fn poll_and_reclaim_fence_reservations(&self) -> Result<(), FenceError> {
         if self.active_fence_reservations.load(Ordering::Acquire) == 0 {
-            return;
+            return Ok(());
         }
         let snapshot: Vec<(FenceReservationId, Arc<dyn TimelineObserver>, TimelinePoint)> = {
             let state = self.state.lock().expect("coupled set state");
             if state.fence_reservations.is_empty() {
-                return;
+                return Ok(());
             }
             state
                 .fence_reservations
@@ -1259,28 +1245,34 @@ impl CoupledSetController {
                 .map(|r| (r.id, Arc::clone(&r.observer), r.point))
                 .collect()
         };
-        let reached_ids: Vec<FenceReservationId> = snapshot
-            .into_iter()
-            .filter_map(|(id, observer, point)| {
-                observer.is_reached(point).unwrap_or(true).then_some(id)
-            })
-            .collect();
-        if reached_ids.is_empty() {
-            return;
+        // An observer failure cannot establish physical completion. Keep
+        // the reservation debited and retry on a later poll. Keep observer
+        // references alive until after unlocking: their destructors may
+        // re-enter this plane or a device driver.
+        let mut result = Ok(());
+        let mut reached = std::collections::HashSet::new();
+        for (id, observer, point) in &snapshot {
+            match observer.is_reached(*point) {
+                Ok(true) => { reached.insert(*id); }
+                Ok(false) => {}
+                Err(error) => result = result.and(Err(error)),
+            }
+        }
+        if reached.is_empty() {
+            return result;
         }
         let mut state = self.state.lock().expect("coupled set state");
         let mut idx = 0;
         let mut removed = 0usize;
         while idx < state.fence_reservations.len() {
-            if reached_ids.contains(&state.fence_reservations[idx].id) {
+            if reached.contains(&state.fence_reservations[idx].id) {
                 let res = state.fence_reservations.swap_remove_back(idx).expect("valid index");
                 removed += 1;
-                if let Some(&bus_local_idx) = state.bus_map.get(&res.bus) {
-                    let bus = &mut state.buses[bus_local_idx];
-                    bus.ledger.reserved_bps = (bus.ledger.reserved_bps - res.rate_bps).max(0.0);
-                    bus.ledger.active_reservations = bus.ledger.active_reservations.saturating_sub(1);
-                    self.publish_bus_metrics(bus);
-                }
+                let bus_local_idx = state.bus_map[&res.bus];
+                let bus = &mut state.buses[bus_local_idx];
+                bus.ledger.reserved_bps = (bus.ledger.reserved_bps - res.rate_bps).max(0.0);
+                bus.ledger.active_reservations -= 1;
+                self.publish_bus_metrics(bus);
             } else {
                 idx += 1;
             }
@@ -1289,72 +1281,45 @@ impl CoupledSetController {
             self.active_fence_reservations
                 .fetch_sub(removed, Ordering::Release);
         }
+        result
     }
 
     /// Compute total residual speculative service time (seconds) currently in
     /// flight across this entire `CoupledSet` at `now`.
     fn residual_speculative_service_time_s(state: &CoupledSetState, now: Instant) -> f64 {
         let mut total = 0.0f64;
-        for &op_slot in &state.in_flight_speculative {
+        for service in &state.in_flight_speculative {
             #[cfg(test)]
             SPEC_OP_VISITS.with(|c| c.set(c.get() + 1));
-            let op = state.ops[op_slot]
-                .as_ref()
-                .expect("tracked in-flight speculative op exists");
-            debug_assert!(
-                matches!(op.state, OpState::Submitting | OpState::Issued)
-                    && op.admitted_class.is_speculative()
-            );
-            let elapsed = op
-                .started_at
-                .map_or(0.0, |t| now.saturating_duration_since(t).as_secs_f64());
-            total += (op.est_service_s - elapsed).max(0.0);
+            let elapsed = now.saturating_duration_since(service.started).as_secs_f64();
+            total += (service.duration_s - elapsed).max(0.0);
         }
         total
     }
 
-    /// Whether two distinct links (`link_state`, `other_state`) share a
-    /// `SharedBusId` that is actually saturated / binding (combined demand +
-    /// non-IO `reserved_bps` >= bus `peak_bps`, excluding opposite full-duplex
-    /// PCIe directions that do not contend).
-    fn shares_saturated_bus(
+    /// Cross-role priority on the issuer ledger, or measured joint
+    /// contention on a physical graph.
+    fn blocking_has_precedence(
         &self,
         state: &CoupledSetState,
         link_state: &LinkState,
         other_state: &LinkState,
     ) -> bool {
-        let link_spec = &self.fabric.links()[link_state.fabric_idx];
-        let other_spec = &self.fabric.links()[other_state.fabric_idx];
-        for c1 in &link_spec.couplings {
-            for c2 in &other_spec.couplings {
-                if c1.bus != c2.bus {
-                    continue;
-                }
-                // Opposite full-duplex PCIe directions (H2D vs D2H) run concurrently
-                // without sharing the same simplex lane budget.
-                if matches!(
-                    (c1.direction, c2.direction),
-                    (BusDirection::FullDuplexH2D, BusDirection::FullDuplexD2H)
-                        | (BusDirection::FullDuplexD2H, BusDirection::FullDuplexH2D)
-                ) {
-                    continue;
-                }
-                if let Some(&bus_local_idx) = state.bus_map.get(&c1.bus) {
-                    let bus_state = &state.buses[bus_local_idx];
-                    let combined_demand = bus_state.ledger.reserved_bps
-                        + link_state.curve.peak_bps * (c1.weight as f64)
-                        + other_state.curve.peak_bps * (c2.weight as f64);
-                    if combined_demand >= bus_state.spec.peak_bps {
-                        return true;
-                    }
-                }
-            }
-        }
-        false
+        let Some((graph, metrics)) = self.fabric.physical() else {
+            // Explicit queue precedence on a process ledger. This says
+            // nothing about either link's bandwidth or bus saturation.
+            return true;
+        };
+        let (Admission::Fabric { index, curve }, Admission::Fabric { index: other, curve: other_curve }) =
+            (link_state.admission, other_state.admission) else { unreachable!("one admission policy per set") };
+        metrics.shared_lanes(index, other).any(|(bus_idx, weight, other_weight)| {
+            let bus = &state.buses[state.bus_map[&graph.buses()[bus_idx].id]];
+            bus.ledger.reserved_bps + curve.peak_bps * weight + other_curve.peak_bps * other_weight
+                >= bus.spec.peak_bps
+        })
     }
 
-    /// Check whether a `Blocking` op is queued on this link or on another link
-    /// in this `CoupledSet` sharing a **saturated** `SharedBus` with `link_local_idx`.
+    /// Include queued demand from every role sharing priority with this link.
     fn coupled_blocking_waiting(&self, state: &CoupledSetState, link_local_idx: usize) -> bool {
         let link_state = &state.links[link_local_idx];
         for other in &state.links {
@@ -1364,37 +1329,27 @@ impl CoupledSetController {
             if other.id == link_state.id {
                 return true;
             }
-            if self.shares_saturated_bus(state, link_state, other) {
+            if self.blocking_has_precedence(state, link_state, other) {
                 return true;
             }
         }
         false
     }
 
-    /// Remaining bandwidth on `bus_spec` beyond `reserved_bps`, floored by the
-    /// bus's own measured relative uncertainty (`uncertainty_rel`) so a bus
-    /// never collapses to zero effective rate under measurement noise.
     fn bus_remaining_bps(bus_spec: &SharedBusSpec, reserved_bps: f64) -> f64 {
-        let floor_frac = if bus_spec.uncertainty_rel.is_finite() && bus_spec.uncertainty_rel > 0.0 {
-            bus_spec.uncertainty_rel.clamp(1e-4, 0.5)
-        } else {
-            1e-4
-        };
-        (bus_spec.peak_bps - reserved_bps).max(bus_spec.peak_bps * floor_frac)
+        crate::metrics::bus_remaining_bps_from_rate(bus_spec.peak_bps, reserved_bps)
     }
 
-    fn effective_bps_for_link(&self, state: &CoupledSetState, link_local_idx: usize) -> f64 {
-        let link_state = &state.links[link_local_idx];
-        let link_spec = &self.fabric.links()[link_state.fabric_idx];
-        let mut cap = link_state.curve.peak_bps;
-        for coupling in &link_spec.couplings {
-            if let Some(&bus_local_idx) = state.bus_map.get(&coupling.bus) {
-                let bus_state = &state.buses[bus_local_idx];
-                let rem = Self::bus_remaining_bps(&bus_state.spec, bus_state.ledger.reserved_bps);
-                cap = cap.min(rem / (coupling.weight as f64));
-            }
+    fn effective_bps_for_link(&self, state: &CoupledSetState, link_local_idx: usize) -> Option<f64> {
+        let Admission::Fabric { index, curve } = state.links[link_local_idx].admission else { return None };
+        let (graph, metrics) = self.fabric.physical().expect("measured link");
+        let mut cap = curve.peak_bps;
+        for (bus_idx, weight) in metrics.required_bus_weights(index) {
+            let bus = &state.buses[state.bus_map[&graph.buses()[bus_idx].id]];
+            let rem = Self::bus_remaining_bps(&bus.spec, bus.ledger.reserved_bps);
+            cap = cap.min(rem / weight);
         }
-        cap.max(1.0)
+        Some(cap)
     }
 
     /// Check the three simultaneous admission invariants for `op_bytes` of `class`
@@ -1408,7 +1363,17 @@ impl CoupledSetController {
         now: Instant,
     ) -> bool {
         let link_state = &state.links[link_local_idx];
-        let curve = &link_state.curve;
+        if class.is_speculative() && self.coupled_blocking_waiting(state, link_local_idx) {
+            return false;
+        }
+        let Admission::Fabric { curve, .. } = link_state.admission else {
+            // The issuing queue owns the physical depth and batch window.
+            return true;
+        };
+        let b_eff = self.effective_bps_for_link(state, link_local_idx).expect("physical link");
+        if op_bytes > 0 && b_eff == 0.0 {
+            return false;
+        }
         let in_flight_ops = link_state.ledger.total_in_flight_ops();
         let streaming_forward_progress = class == PriorityClass::Streaming
             && link_state.ledger.in_flight_ops_by_class[PriorityClass::Streaming.index()] == 0;
@@ -1418,19 +1383,14 @@ impl CoupledSetController {
         let in_flight_bytes = link_state.ledger.total_in_flight_bytes();
 
         if class.is_speculative() {
-            // Invariant 1: Strict Blocking preemption on this link and any coupled bus.
-            if self.coupled_blocking_waiting(state, link_local_idx) {
-                return false;
-            }
             // Invariant 2: Knee cap.
             if in_flight_bytes.saturating_add(op_bytes) > curve.knee_bytes && in_flight_bytes > 0 {
                 return false;
             }
             // Invariant 3: Residual speculative service-time bound <= tau_hol.
-            let b_eff = self.effective_bps_for_link(state, link_local_idx);
-            let op_service_s = (op_bytes as f64) / b_eff;
+            let op_service_s = if op_bytes == 0 { 0.0 } else { op_bytes as f64 / b_eff };
             let residual_s = Self::residual_speculative_service_time_s(state, now);
-            let tau_hol = curve.tau_hol_s(link_state.min_quantum_s);
+            let tau_hol = curve.tau_hol_s(curve.latency_s);
             if residual_s > 0.0 && residual_s + op_service_s > tau_hol {
                 return false;
             }
@@ -1463,7 +1423,7 @@ impl CoupledSetController {
         max_batch_service_time_s: f64,
         now: Instant,
     ) -> Option<ClaimedBatch> {
-        self.poll_and_reclaim_fence_reservations();
+        self.refresh_fence_reservations();
         let mut state = self.state.lock().expect("coupled set state");
 
         let link_local_idx = *state.link_map.get(&link)?;
@@ -1497,8 +1457,7 @@ impl CoupledSetController {
         }
 
         let b_eff = self.effective_bps_for_link(&state, link_local_idx);
-        let link_fabric_idx = state.links[link_local_idx].fabric_idx;
-        let max_ops = state.links[link_local_idx].curve.max_in_flight_ops;
+        let admission = state.links[link_local_idx].admission;
 
         let mut claimed_slots: Vec<usize> = Vec::new();
         let mut batch_bytes = 0u64;
@@ -1509,7 +1468,12 @@ impl CoupledSetController {
         batch_bytes += head_bytes;
 
         // Work-conserving opportunistic drain for compatible Blocking ops.
-        if head_key.class == PriorityClass::Blocking && head_compat != BatchCompatibility::Isolated {
+        let coalescing_rate = b_eff.filter(|rate| {
+            *rate > 0.0 && head_key.class == PriorityClass::Blocking
+                && head_compat != BatchCompatibility::Isolated
+        });
+        if let (Admission::Fabric { curve, .. }, Some(rate)) = (admission, coalescing_rate) {
+            let max_ops = curve.max_in_flight_ops;
             while let Some((next_key, next_slot)) = state.links[link_local_idx].ready.peek() {
                 if next_key.class != PriorityClass::Blocking {
                     break;
@@ -1530,7 +1494,7 @@ impl CoupledSetController {
                 if projected_bytes > max_batch_bytes {
                     break;
                 }
-                if (projected_bytes as f64) / b_eff > max_batch_service_time_s {
+                if (projected_bytes as f64) / rate > max_batch_service_time_s {
                     break;
                 }
                 if state.links[link_local_idx].ledger.total_in_flight_ops() + (claimed_slots.len() as u32)
@@ -1557,8 +1521,6 @@ impl CoupledSetController {
                 let class = op.effective_key.class;
                 op.state = OpState::Submitting;
                 op.admitted_class = class;
-                op.est_service_s = (op.bytes as f64) / b_eff;
-                op.started_at = Some(now);
                 (
                     op.id,
                     class,
@@ -1569,8 +1531,10 @@ impl CoupledSetController {
                     op.direct,
                 )
             };
-            if class.is_speculative() {
-                state.track_in_flight_speculative(op_slot);
+            if class.is_speculative() && bytes > 0 {
+                if let Some(rate) = b_eff {
+                    state.track_in_flight_speculative(op_slot, now, bytes as f64 / rate);
+                }
             }
 
             let link_state = &mut state.links[link_local_idx];
@@ -1598,8 +1562,8 @@ impl CoupledSetController {
             && state.links[link_local_idx].ledger.queued_ops_by_class
                 [PriorityClass::Blocking.index()]
                 == 0;
-        self.adjust_coupled_buses(&mut state, link_fabric_idx, total_bytes, true);
-        self.publish_link_metrics(&state.links[link_local_idx], &state.buses);
+        self.adjust_coupled_buses(&mut state, admission, total_bytes, true);
+        self.publish_link_metrics(&state.links[link_local_idx]);
 
         let batch_id = BatchId(self.next_batch_id.fetch_add(1, Ordering::Relaxed));
         state.batches.insert(
@@ -1636,13 +1600,16 @@ impl CoupledSetController {
         direct: bool,
         now: Instant,
     ) -> Option<(TransferHandle, BatchId)> {
-        self.poll_and_reclaim_fence_reservations();
+        self.refresh_fence_reservations();
         let mut state = self.state.lock().expect("coupled set state");
 
         let link_local_idx = *state.link_map.get(&link)?;
-        let link_fabric_idx = state.links[link_local_idx].fabric_idx;
-        let dst_domain = self.fabric.links()[link_fabric_idx].dst;
+        let admission = state.links[link_local_idx].admission;
+        let dst_domain = self.fabric.destination(link)?;
         let b_eff = self.effective_bps_for_link(&state, link_local_idx);
+        if bytes > 0 && b_eff == Some(0.0) {
+            return None;
+        }
 
         let op_id = PhysicalOpId(self.next_op_id.fetch_add(1, Ordering::Relaxed));
         let sub_id = SubscriberId(self.next_sub_id.fetch_add(1, Ordering::Relaxed));
@@ -1685,8 +1652,6 @@ impl CoupledSetController {
                 dst_generation: 0,
                 subscribers: vec![sub_slot],
                 hw_retired: false,
-                est_service_s: (bytes as f64) / b_eff,
-                started_at: Some(now),
                 fence: None,
                 spec_idx: None,
             },
@@ -1699,8 +1664,8 @@ impl CoupledSetController {
         link_state.ledger.in_flight_ops_by_class[PriorityClass::Blocking.index()] += 1;
         link_state.ledger.in_flight_bytes_by_class[PriorityClass::Blocking.index()] += bytes;
 
-        self.adjust_coupled_buses(&mut state, link_fabric_idx, bytes, true);
-        self.publish_link_metrics(&state.links[link_local_idx], &state.buses);
+        self.adjust_coupled_buses(&mut state, admission, bytes, true);
+        self.publish_link_metrics(&state.links[link_local_idx]);
 
         let batch_id = BatchId(self.next_batch_id.fetch_add(1, Ordering::Relaxed));
         state.batches.insert(
@@ -1739,7 +1704,7 @@ impl CoupledSetController {
         let link_state = &mut state.links[link_local_idx];
         link_state.ledger.queued_ops_by_class[class.index()] += count;
         link_state.ledger.queued_bytes_by_class[class.index()] += bytes;
-        self.publish_link_metrics(&state.links[link_local_idx], &state.buses);
+        self.publish_link_metrics(&state.links[link_local_idx]);
     }
 
     /// O(1) direct reprice of `count` pieces totaling `bytes` from `old_class` to `new_class`.
@@ -1772,7 +1737,7 @@ impl CoupledSetController {
             link_state.ledger.queued_bytes_by_class[new_class.index()] += bytes;
             let cleared = old_class == PriorityClass::Blocking
                 && link_state.ledger.queued_ops_by_class[PriorityClass::Blocking.index()] == 0;
-            self.publish_link_metrics(&state.links[link_local_idx], &state.buses);
+            self.publish_link_metrics(&state.links[link_local_idx]);
             cleared
         };
         if blocking_cleared {
@@ -1801,7 +1766,7 @@ impl CoupledSetController {
                 .saturating_sub(bytes);
             let cleared = class == PriorityClass::Blocking
                 && link_state.ledger.queued_ops_by_class[PriorityClass::Blocking.index()] == 0;
-            self.publish_link_metrics(&state.links[link_local_idx], &state.buses);
+            self.publish_link_metrics(&state.links[link_local_idx]);
             cleared
         };
         if blocking_cleared {
@@ -1817,7 +1782,7 @@ impl CoupledSetController {
             let Some(&link_local_idx) = state.link_map.get(&link) else {
                 return;
             };
-            let link_fabric_idx = state.links[link_local_idx].fabric_idx;
+            let admission = state.links[link_local_idx].admission;
             let link_state = &mut state.links[link_local_idx];
             link_state.advance_integrals(now);
             link_state.ledger.queued_ops_by_class[class.index()] = link_state
@@ -1832,8 +1797,8 @@ impl CoupledSetController {
             link_state.ledger.in_flight_bytes_by_class[class.index()] += bytes;
             let cleared = class == PriorityClass::Blocking
                 && link_state.ledger.queued_ops_by_class[PriorityClass::Blocking.index()] == 0;
-            self.adjust_coupled_buses(&mut state, link_fabric_idx, bytes, true);
-            self.publish_link_metrics(&state.links[link_local_idx], &state.buses);
+            self.adjust_coupled_buses(&mut state, admission, bytes, true);
+            self.publish_link_metrics(&state.links[link_local_idx]);
             cleared
         };
         if blocking_cleared {
@@ -1855,7 +1820,7 @@ impl CoupledSetController {
         let Some(&link_local_idx) = state.link_map.get(&link) else {
             return;
         };
-        let link_fabric_idx = state.links[link_local_idx].fabric_idx;
+        let admission = state.links[link_local_idx].admission;
         let link_state = &mut state.links[link_local_idx];
         link_state.advance_integrals(now);
         link_state.ledger.in_flight_ops_by_class[class.index()] = link_state
@@ -1873,11 +1838,11 @@ impl CoupledSetController {
         } else {
             link_state.ledger.bounced_bytes += bytes;
         }
-        self.adjust_coupled_buses(&mut state, link_fabric_idx, bytes, false);
-        self.publish_link_metrics(&state.links[link_local_idx], &state.buses);
+        self.adjust_coupled_buses(&mut state, admission, bytes, false);
+        self.publish_link_metrics(&state.links[link_local_idx]);
     }
 
-    /// Whether any *other* link sharing a **saturated** coupled `SharedBusId`
+    /// Whether another role or another link on a saturated `SharedBusId`
     /// with `link` has a `PriorityClass::Blocking` op queued (cross-link preemption).
     fn has_other_coupled_blocking_waiting(&self, link: LinkId) -> bool {
         let state = self.state.lock().expect("coupled set state");
@@ -1892,7 +1857,7 @@ impl CoupledSetController {
             if other.ledger.queued_ops_by_class[PriorityClass::Blocking.index()] == 0 {
                 continue;
             }
-            if self.shares_saturated_bus(&state, link_state, other) {
+            if self.blocking_has_precedence(&state, link_state, other) {
                 return true;
             }
         }
@@ -1939,7 +1904,7 @@ impl CoupledSetController {
             assert_eq!(batch.state, OpState::Submitting);
 
             let link_local_idx = batch.link_local_idx;
-            let link_fabric_idx = state.links[link_local_idx].fabric_idx;
+            let admission = state.links[link_local_idx].admission;
             state.links[link_local_idx].advance_integrals(now);
 
             let mut total_bytes = 0u64;
@@ -1976,7 +1941,6 @@ impl CoupledSetController {
                     let key = {
                         let op = state.ops[op_slot].as_mut().expect("batch op exists");
                         op.state = OpState::Queued;
-                        op.started_at = None;
                         op.effective_key
                     };
                     let link_state = &mut state.links[link_local_idx];
@@ -1986,8 +1950,8 @@ impl CoupledSetController {
                 }
             }
 
-            self.adjust_coupled_buses(&mut state, link_fabric_idx, total_bytes, false);
-            self.publish_link_metrics(&state.links[link_local_idx], &state.buses);
+            self.adjust_coupled_buses(&mut state, admission, total_bytes, false);
+            self.publish_link_metrics(&state.links[link_local_idx]);
         }
         drop(dropped_leases);
     }
@@ -2006,7 +1970,7 @@ impl CoupledSetController {
             assert_eq!(batch.state, OpState::Submitting);
 
             let link_local_idx = batch.link_local_idx;
-            let link_fabric_idx = state.links[link_local_idx].fabric_idx;
+            let admission = state.links[link_local_idx].admission;
             state.links[link_local_idx].advance_integrals(now);
 
             let mut total_bytes = 0u64;
@@ -2042,8 +2006,8 @@ impl CoupledSetController {
                 }
             }
 
-            self.adjust_coupled_buses(&mut state, link_fabric_idx, total_bytes, false);
-            self.publish_link_metrics(&state.links[link_local_idx], &state.buses);
+            self.adjust_coupled_buses(&mut state, admission, total_bytes, false);
+            self.publish_link_metrics(&state.links[link_local_idx]);
         }
 
         let outcome = TransferOutcome::RefusedBeforeIssue(reason);
@@ -2072,7 +2036,7 @@ impl CoupledSetController {
             );
             let was_submitting = batch.state == OpState::Submitting;
             let link_local_idx = batch.link_local_idx;
-            let link_fabric_idx = state.links[link_local_idx].fabric_idx;
+            let admission = state.links[link_local_idx].admission;
             state.links[link_local_idx].advance_integrals(now);
 
             let mut total_bytes = 0u64;
@@ -2133,8 +2097,8 @@ impl CoupledSetController {
                 link_state.ledger.quarantined_ops += 1;
             }
 
-            self.adjust_coupled_buses(&mut state, link_fabric_idx, total_bytes, false);
-            self.publish_link_metrics(&state.links[link_local_idx], &state.buses);
+            self.adjust_coupled_buses(&mut state, admission, total_bytes, false);
+            self.publish_link_metrics(&state.links[link_local_idx]);
         }
 
         for (pool, slot, gen) in quarantine_callbacks {
@@ -2163,7 +2127,7 @@ impl CoupledSetController {
             assert_eq!(batch.state, OpState::Issued, "retire_issued requires Issued state");
 
             let link_local_idx = batch.link_local_idx;
-            let link_fabric_idx = state.links[link_local_idx].fabric_idx;
+            let admission = state.links[link_local_idx].admission;
             state.links[link_local_idx].advance_integrals(now);
 
             let mut total_bytes = 0u64;
@@ -2221,8 +2185,8 @@ impl CoupledSetController {
                 }
             }
 
-            self.adjust_coupled_buses(&mut state, link_fabric_idx, total_bytes, false);
-            self.publish_link_metrics(&state.links[link_local_idx], &state.buses);
+            self.adjust_coupled_buses(&mut state, admission, total_bytes, false);
+            self.publish_link_metrics(&state.links[link_local_idx]);
         }
 
         for (comp, fence) in notify {
@@ -2321,22 +2285,22 @@ impl CoupledSetController {
     }
 
     fn link_headroom(&self, link: LinkId) -> Option<LinkHeadroom> {
-        self.poll_and_reclaim_fence_reservations();
+        self.refresh_fence_reservations();
         let state = self.state.lock().expect("coupled set state");
         let link_local_idx = *state.link_map.get(&link)?;
-        let effective_bps = self.effective_bps_for_link(&state, link_local_idx);
+        let effective_bps = self.effective_bps_for_link(&state, link_local_idx)?;
         let coupled_blocking_waiting = self.coupled_blocking_waiting(&state, link_local_idx);
         let link_state = &state.links[link_local_idx];
         let in_flight_ops = link_state.ledger.total_in_flight_ops();
-        let available_ops = link_state.curve.max_in_flight_ops.saturating_sub(in_flight_ops);
+        let Admission::Fabric { curve, .. } = link_state.admission else { return None };
+        let available_ops = curve.max_in_flight_ops.saturating_sub(in_flight_ops);
         let blocking_idx = PriorityClass::Blocking.index();
         let streaming_idx = PriorityClass::Streaming.index();
         let demand_ops = link_state.ledger.in_flight_ops_by_class[blocking_idx]
             .saturating_add(link_state.ledger.queued_ops_by_class[blocking_idx]);
         let demand_bytes = link_state.ledger.in_flight_bytes_by_class[blocking_idx]
             .saturating_add(link_state.ledger.queued_bytes_by_class[blocking_idx]);
-        let available_bytes = link_state
-            .curve
+        let available_bytes = curve
             .knee_bytes
             .saturating_sub(link_state.ledger.total_in_flight_bytes());
         let forward_progress_credit = link_state.ledger.in_flight_ops_by_class[streaming_idx] == 0;
@@ -2400,14 +2364,11 @@ impl CoupledSetController {
         let mut prev_phase = None;
         let mut active = false;
         if let Some(&idx) = state.link_map.get(&link) {
-            let b_eff = self.effective_bps_for_link(&state, idx).max(1.0);
-            let estimated_wait_s = pending_bytes as f64 / b_eff;
             prev_phase = state.links[idx].demand_phase.replace(ActiveDemandPhase {
                 link,
                 step,
                 layer,
                 pending_bytes,
-                estimated_wait_s,
             });
             active = true;
         }
@@ -2512,8 +2473,12 @@ impl CoupledSetController {
         id
     }
 
-    fn poll_fence_reservations(&self) {
-        self.poll_and_reclaim_fence_reservations();
+    /// Admission and headroom remain valid with unresolved reservations
+    /// charged. Explicit polling also returns the observation error.
+    fn refresh_fence_reservations(&self) {
+        if let Err(error) = self.poll_and_reclaim_fence_reservations() {
+            tracing::error!(%error, "retaining bus reservation after failed fence observation");
+        }
     }
 
     fn link_ledger(&self, link: LinkId) -> Option<LinkLedger> {
@@ -2531,11 +2496,12 @@ impl CoupledSetController {
     fn adjust_coupled_buses(
         &self,
         state: &mut CoupledSetState,
-        link_fabric_idx: usize,
+        admission: Admission,
         bytes: u64,
         debit: bool,
     ) {
-        let couplings = &self.fabric.links()[link_fabric_idx].couplings;
+        let Admission::Fabric { index, .. } = admission else { return };
+        let couplings = &self.fabric.physical().expect("measured link").0.links()[index].couplings;
         for coupling in couplings {
             let weighted = ((bytes as f64) * (coupling.weight as f64)).round() as u64;
             if let Some(&bus_local_idx) = state.bus_map.get(&coupling.bus) {
@@ -2561,16 +2527,12 @@ impl CoupledSetController {
                 reason: "unknown link",
             });
         };
-        let fabric_idx = state.links[link_local_idx].fabric_idx;
-        state.links[link_local_idx].curve = curve;
-        state.links[link_local_idx].min_quantum_s =
-            if curve.latency_s.is_finite() && curve.latency_s > 0.0 {
-                curve.latency_s
-            } else {
-                1e-6
-            };
-        self.metrics.publish_link_curve(fabric_idx, &curve);
-        self.publish_link_metrics(&state.links[link_local_idx], &state.buses);
+        let Admission::Fabric {index, curve: live} = &mut state.links[link_local_idx].admission else {
+            return Err(FabricError::InvalidLinkCurve { link, reason: "issuer owns calibration" });
+        };
+        *live = curve;
+        self.fabric.physical().expect("measured link").1.publish_link_curve(*index, &curve);
+        self.publish_link_metrics(&state.links[link_local_idx]);
         Ok(())
     }
 
@@ -2595,23 +2557,15 @@ impl CoupledSetController {
             uncertainty_rel,
         };
         state.buses[bus_local_idx].spec = updated;
-        self.metrics.publish_bus_spec(fabric_idx, &updated);
+        self.fabric.physical().expect("measured bus").1.publish_bus_spec(fabric_idx, &updated);
         self.publish_bus_metrics(&state.buses[bus_local_idx]);
-        // Re-publish effective_bps for every link in this coupled set whose
-        // couplings include `bus`.
-        for link_state in &state.links {
-            let link_spec = &self.fabric.links()[link_state.fabric_idx];
-            if link_spec.couplings.iter().any(|c| c.bus == bus) {
-                self.publish_link_metrics(link_state, &state.buses);
-            }
-        }
         Ok(())
     }
 
     fn link_curve(&self, link: LinkId) -> Option<LinkCurve> {
         let state = self.state.lock().expect("coupled set state");
         let &idx = state.link_map.get(&link)?;
-        Some(state.links[idx].curve)
+        match state.links[idx].admission { Admission::Issuer => None, Admission::Fabric { curve, .. } => Some(curve) }
     }
 
     fn bus_spec(&self, bus: SharedBusId) -> Option<SharedBusSpec> {
@@ -2620,19 +2574,11 @@ impl CoupledSetController {
         Some(state.buses[idx].spec)
     }
 
-    fn publish_link_metrics(&self, link_state: &LinkState, buses: &[BusState]) {
-        let link_spec = &self.fabric.links()[link_state.fabric_idx];
-        let mut eff_bps = link_state.curve.peak_bps;
-        for coupling in &link_spec.couplings {
-            if let Some(bus_state) = buses.iter().find(|b| b.id == coupling.bus) {
-                let rem = Self::bus_remaining_bps(&bus_state.spec, bus_state.ledger.reserved_bps);
-                eff_bps = eff_bps.min(rem / (coupling.weight as f64));
-            }
-        }
-        self.metrics.publish_link(
-            link_state.fabric_idx,
+    fn publish_link_metrics(&self, link_state: &LinkState) {
+        let Admission::Fabric {index, ..} = link_state.admission else { return };
+        self.fabric.physical().expect("measured link").1.publish_link(
+            index,
             LinkMetrics {
-                effective_bps: eff_bps.max(1.0),
                 in_flight_bytes: link_state.ledger.total_in_flight_bytes(),
                 queued_blocking_ops: link_state.ledger.queued_ops_by_class
                     [PriorityClass::Blocking.index()],
@@ -2643,7 +2589,7 @@ impl CoupledSetController {
 
     fn publish_bus_metrics(&self, bus_state: &BusState) {
         let util = (bus_state.ledger.reserved_bps / bus_state.spec.peak_bps).clamp(0.0, 2.0);
-        self.metrics.publish_bus(
+        self.fabric.physical().expect("measured bus").1.publish_bus(
             bus_state.fabric_idx,
             BusMetrics {
                 utilization: util,
@@ -2658,35 +2604,61 @@ impl CoupledSetController {
 // Top-level IoPlane façade
 // ---------------------------------------------------------------------------
 
+/// Process roles can coexist across volumes, NUMA nodes and devices. Only
+/// a physical graph can assign bus weights and simultaneous capacities.
+enum Network {
+    Issuers,
+    Measured { graph: Fabric, metrics: FabricMetricsStore },
+}
+
+impl Network {
+    fn physical(&self) -> Option<(&Fabric, &FabricMetricsStore)> {
+        match self {
+            Self::Issuers => None,
+            Self::Measured { graph, metrics } => Some((graph, metrics)),
+        }
+    }
+
+    fn coupled_set_of_link(&self, link: LinkId) -> Option<CoupledSetId> {
+        match self {
+            Self::Issuers => self.destination(link).map(|_| CoupledSetId(0)),
+            Self::Measured {graph,..} => graph.coupled_set_of_link(link),
+        }
+    }
+    fn coupled_set_of_bus(&self, bus: SharedBusId) -> Option<CoupledSetId> {
+        self.physical()?.0.coupled_set_of_bus(bus)
+    }
+    fn destination(&self, link: LinkId) -> Option<DomainId> {
+        match self {
+            Self::Issuers => match link {
+                LINK_COPY_H2D => Some(DOMAIN_DEVICE_VRAM),
+                LINK_COPY_D2H | LINK_STORAGE_NVME => Some(DOMAIN_HOST_RAM),
+                _ => None,
+            },
+            Self::Measured {graph,..} => graph.link(link).map(|spec| spec.dst),
+        }
+    }
+}
+
 /// Top-level `seismic-io` v2 unified data-movement and contention plane.
 pub struct IoPlane {
-    fabric: Arc<Fabric>,
-    metrics: Arc<FabricMetricsStore>,
+    fabric: Arc<Network>,
     sets: Vec<Arc<CoupledSetController>>,
     batch_to_set: Mutex<HashMap<BatchId, usize>>,
 }
 
 impl IoPlane {
-    /// Derive relative measurement uncertainty directly from a probe's
-    /// observed `spread / rate` (bounded to `[0.0, 1.0]`).
+    /// Relative dispersion of a valid measured service rate.
     pub fn uncertainty_from_spread(spread_bps: f64, rate_bps: f64) -> f64 {
-        if spread_bps.is_finite() && rate_bps.is_finite() && rate_bps > 0.0 && spread_bps >= 0.0 {
-            (spread_bps / rate_bps).clamp(0.0, 1.0)
-        } else {
-            0.0
-        }
+        assert!(rate_bps.is_finite() && rate_bps > 0.0, "a measured rate must be positive");
+        let ratio = spread_bps / rate_bps;
+        assert!(ratio.is_finite() && spread_bps >= 0.0, "invalid measurement dispersion");
+        ratio
     }
 
-    /// Build the uncalibrated bootstrap [`Fabric`] coupling `CopyEngineH2D`,
-    /// `CopyEngineD2H`, and `NvmeDirect` (`LINK_STORAGE_NVME`) onto shared
-    /// `BUS_HOST_DDR` + `BUS_PCIE_ROOT` (one `CoupledSet`), plus
-    /// `BUS_UNIFIED_FABRIC`.
-    ///
-    /// Used for isolated unit tests and as the pre-probe bootstrap of
-    /// [`global_plane`]; production startup overwrites these curves and bus
-    /// rates via [`Self::update_link_curve`] and [`Self::update_bus_spec`] as
-    /// soon as hardware probes complete.
-    pub fn default_fabric() -> Fabric {
+    /// Explicit discrete machine used in physical admission tests.
+    #[cfg(test)]
+    pub(crate) fn test_fabric() -> Fabric {
         let copy_curve = LinkCurve {
             latency_s: 5.1e-6,
             peak_bps: 25e9,
@@ -2787,29 +2759,37 @@ impl IoPlane {
         .expect("default unified fabric spec is valid")
     }
 
-    /// Create an isolated [`IoPlane`] with [`Self::default_fabric`] (useful for
-    /// unit tests that should not share process-global state).
+    /// Coordinate priority, leases, and completion across issuing queues.
+    /// Queue owners provide their own measured credits and service prices.
     pub fn new_default() -> Arc<Self> {
-        Self::new(Self::default_fabric())
+        Self::build(Network::Issuers)
     }
 
-    /// Construct a new [`IoPlane`] from an immutable [`Fabric`] graph.
-    pub fn new(fabric: Fabric) -> Arc<Self> {
-        let fabric = Arc::new(fabric);
-        let metrics = Arc::new(FabricMetricsStore::new(&fabric));
+    /// Construct an explicitly measured physical contention graph.
+    pub fn new(graph: Fabric) -> Arc<Self> {
+        Self::build(Network::Measured { metrics: FabricMetricsStore::new(&graph), graph })
+    }
+
+    fn build(network: Network) -> Arc<Self> {
+        let fabric = Arc::new(network);
         let next_op_id = Arc::new(AtomicU64::new(1));
         let next_sub_id = Arc::new(AtomicU64::new(1));
         let next_batch_id = Arc::new(AtomicU64::new(1));
         let next_res_id = Arc::new(AtomicU64::new(1));
 
-        let sets = fabric
-            .coupled_sets()
-            .iter()
+        let roles;
+        let specs = match fabric.as_ref() {
+            Network::Issuers => {
+                roles = CoupledSetSpec { id: CoupledSetId(0), links: vec![LINK_COPY_H2D, LINK_COPY_D2H, LINK_STORAGE_NVME], buses: vec![] };
+                std::slice::from_ref(&roles)
+            }
+            Network::Measured { graph, .. } => graph.coupled_sets(),
+        };
+        let sets = specs.iter()
             .map(|spec| {
                 CoupledSetController::new(
                     spec,
                     Arc::clone(&fabric),
-                    Arc::clone(&metrics),
                     Arc::clone(&next_op_id),
                     Arc::clone(&next_sub_id),
                     Arc::clone(&next_batch_id),
@@ -2820,14 +2800,13 @@ impl IoPlane {
 
         Arc::new(Self {
             fabric,
-            metrics,
             sets,
             batch_to_set: Mutex::new(HashMap::new()),
         })
     }
 
-    pub fn fabric(&self) -> &Fabric {
-        &self.fabric
+    pub fn fabric(&self) -> Option<&Fabric> {
+        Some(self.fabric.physical()?.0)
     }
 
     /// Update `link`'s live calibrated [`LinkCurve`] from measured hardware
@@ -2878,21 +2857,36 @@ impl IoPlane {
     /// Lock-free seqlock quote (~15 ns) for `bytes` on `link`.
     #[inline]
     pub fn quote(&self, link: LinkId, bytes: u64) -> Option<TransferQuote> {
-        self.metrics.quote(&self.fabric, link, bytes)
+        let (graph,metrics) = self.fabric.physical()?;
+        metrics.quote(graph, link, bytes)
+    }
+
+    /// Lock-free composite **fluid-relaxation quote** across simultaneous
+    /// `(link, bytes)` demands, solving the joint multi-bus makespan LP over
+    /// live [`BusLedger`]-adjusted bus capacities when routes share a contention
+    /// lane. Returns a scheduling / [`crate::metrics::FabricHorizon`] fluid
+    /// quote, **not** a certified physical lower bound.
+    #[inline]
+    pub fn quote_composite_links(
+        &self,
+        demands: &[(LinkId, u64)],
+    ) -> Option<crate::metrics::FluidRelaxationQuote> {
+        let (graph,metrics) = self.fabric.physical()?;
+        metrics.quote_composite_links(graph, demands)
     }
 
     /// Lock-free read of one link's live metrics.
     #[inline]
     pub fn link_metrics(&self, link: LinkId) -> Option<LinkMetrics> {
-        let idx = self.fabric.link_index(link)?;
-        Some(self.metrics.read_link(idx))
+        let (graph,metrics) = self.fabric.physical()?;
+        Some(metrics.read_link(graph.link_index(link)?))
     }
 
     /// Lock-free read of one shared bus's live metrics.
     #[inline]
     pub fn bus_metrics(&self, bus: SharedBusId) -> Option<BusMetrics> {
-        let idx = self.fabric.bus_index(bus)?;
-        Some(self.metrics.read_bus(idx))
+        let (graph,metrics) = self.fabric.physical()?;
+        Some(metrics.read_bus(graph.bus_index(bus)?))
     }
 
     /// Submit a transfer request (`Queued`, zero bus debit). Automatically
@@ -2997,7 +2991,7 @@ impl IoPlane {
         Some((handle, batch_id))
     }
 
-    /// Register a wakeup hook invoked strictly outside locks whenever any link
+    /// Register a wakeup hook invoked outside the admission lock whenever any other link
     /// in `link`'s `CoupledSet` transitions `queued_ops_by_class[Blocking]`
     /// from `> 0` to `0`. Dropping the returned [`BlockingClearedHookGuard`]
     /// deregisters the hook.
@@ -3007,8 +3001,19 @@ impl IoPlane {
         link: LinkId,
         hook: BlockingClearedHook,
     ) -> BlockingClearedHookGuard {
+        self.register_wake(link, Some(link), hook)
+    }
+
+    /// An issuer with a non-reentrant event signal also needs wakeups when
+    /// another owner drains the same role's last blocking item.
+    #[must_use]
+    pub fn register_issuer_wake(&self, link: LinkId, hook: BlockingClearedHook) -> BlockingClearedHookGuard {
+        self.register_wake(link, None, hook)
+    }
+
+    fn register_wake(&self, link: LinkId, excluded: Option<LinkId>, hook: BlockingClearedHook) -> BlockingClearedHookGuard {
         if let Some(set_id) = self.fabric.coupled_set_of_link(link) {
-            self.sets[set_id.0 as usize].register_blocking_cleared_hook(link, hook)
+            self.sets[set_id.0 as usize].register_blocking_cleared_hook(excluded, hook)
         } else {
             BlockingClearedHookGuard {
                 set: None,
@@ -3056,7 +3061,7 @@ impl IoPlane {
         }
     }
 
-    /// Whether any *other* link sharing a **saturated** coupled `SharedBusId`
+    /// Whether another role or another link on a saturated `SharedBusId`
     /// with `link` has a `PriorityClass::Blocking` op queued.
     pub fn has_coupled_blocking_waiting(&self, link: LinkId) -> bool {
         let Some(set_id) = self.fabric.coupled_set_of_link(link) else {
@@ -3139,6 +3144,7 @@ impl IoPlane {
     /// Host-scoped non-IO bus reservation (debited on creation, credited on `Drop`).
     pub fn reserve_bus_scoped(&self, bus: SharedBusId, rate_bps: f64) -> Option<BusReservation> {
         let set_id = self.fabric.coupled_set_of_bus(bus)?;
+        if !rate_bps.is_finite() || rate_bps < 0.0 { return None; }
         Some(self.sets[set_id.0 as usize].reserve_bus_scoped(bus, rate_bps))
     }
 
@@ -3151,14 +3157,18 @@ impl IoPlane {
         observer: Arc<dyn TimelineObserver>,
     ) -> Option<FenceReservationId> {
         let set_id = self.fabric.coupled_set_of_bus(bus)?;
+        if !rate_bps.is_finite() || rate_bps < 0.0 { return None; }
         Some(self.sets[set_id.0 as usize].reserve_bus_until_fence(bus, rate_bps, point, observer))
     }
 
-    /// Explicitly poll and reclaim any reached GPU-fence-bound bus reservations.
-    pub fn poll_fence_reservations(&self) {
+    /// Reclaim every observed completion, reporting the first error without
+    /// skipping independent reservations. Unresolved debits remain active.
+    pub fn poll_fence_reservations(&self) -> Result<(), FenceError> {
+        let mut result = Ok(());
         for set in &self.sets {
-            set.poll_fence_reservations();
+            result = result.and(set.poll_and_reclaim_fence_reservations());
         }
+        result
     }
 
     /// Release all quarantined backing leases across all coupled sets on
@@ -3316,9 +3326,102 @@ mod work_bound_tests {
     }
 
     #[test]
+    fn issuer_ledger_orders_demand_without_pricing_a_bus() {
+        let plane = IoPlane::new_default();
+        assert!(plane.quote(LINK_COPY_H2D, 16).is_none());
+        assert!(plane.reserve_bus_scoped(BUS_HOST_DDR, 1.0).is_none());
+        let wakes = Arc::new(AtomicU64::default());
+        let signal = wakes.clone();
+        let _listener = plane.register_issuer_wake(LINK_COPY_H2D, Arc::new(move || {
+            signal.fetch_add(1, Ordering::Relaxed);
+        }));
+        for role in [LINK_STORAGE_NVME, LINK_COPY_H2D] {
+            let _queued = submit_speculative(&plane, 1, 4096);
+            plane.direct_enqueue(role, PriorityClass::Blocking, 1, 32);
+            assert!(plane.claim_next_batch(LINK_COPY_H2D, 0, 0.0).is_none());
+            plane.direct_begin(role, PriorityClass::Blocking, 32);
+            let batch = plane.claim_next_batch(LINK_COPY_H2D, 0, 0.0).unwrap();
+            plane.direct_complete(role, PriorityClass::Blocking, 32, true);
+            plane.confirm_issued(batch.batch_id, None);
+            plane.retire_issued(batch.batch_id);
+        }
+        assert_eq!(wakes.load(Ordering::Relaxed), 2);
+        assert_eq!(plane.link_ledger(LINK_COPY_H2D).unwrap().total_completed_bytes(), 8224);
+    }
+
+    #[test]
+    fn device_and_volume_prices_do_not_leak_between_openings() {
+        let open = |id: u32| {
+            let base = IoPlane::test_fabric();
+            let mut links = base.links().to_vec();
+            let device = DomainId::DeviceVram(DeviceId(u64::from(id)));
+            for link in &mut links {
+                match link.id {
+                    LINK_COPY_H2D => link.dst = device,
+                    LINK_COPY_D2H => link.src = device,
+                    LINK_STORAGE_NVME => link.src = DomainId::Storage(VolumeId(u64::from(id))),
+                    _ => unreachable!(),
+                }
+                link.curve.peak_bps = (f64::from(id) + f64::from(link.id.0)) * 1e9;
+            }
+            IoPlane::new(Fabric::build(FabricSpec {
+                revision: u64::from(id), links, buses: base.buses().to_vec(),
+            }).unwrap())
+        };
+        for (a, b) in [(1, 2), (2, 1)] {
+            let first = open(a);
+            let second = open(b);
+            for link in [LINK_COPY_H2D, LINK_COPY_D2H, LINK_STORAGE_NVME] {
+                let mut invalid = first.link_curve(link).unwrap();
+                invalid.peak_bps = 0.0;
+                assert!(first.update_link_curve(link, invalid).is_err());
+                for (plane, id) in [(&first, a), (&second, b)] {
+                    assert_eq!(plane.quote(link, 4096).unwrap().effective_bps,
+                        (f64::from(id) + f64::from(link.0)) * 1e9);
+                    assert!(global_plane().update_link_curve(link, plane.link_curve(link).unwrap()).is_err());
+                    assert!(global_plane().quote(link, 4096).is_none());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn duplicated_lanes_match_admission_and_quote() {
+        let base = IoPlane::test_fabric();
+        let mut links = base.links().to_vec();
+        let copy = links.iter_mut().find(|link| link.id == LINK_COPY_H2D).unwrap();
+        let ddr = *copy.couplings.iter().find(|c| c.bus == BUS_HOST_DDR).unwrap();
+        copy.couplings.extend([ddr, ddr]);
+        let plane = IoPlane::new(Fabric::build(FabricSpec {
+            revision: 1, links, buses: base.buses().to_vec(),
+        }).unwrap());
+        let quote = plane.quote(LINK_COPY_H2D, 4096).unwrap();
+        assert_eq!(quote.effective_bps, 60e9 / 3.);
+        assert_eq!(plane.link_headroom(LINK_COPY_H2D).unwrap().effective_bps, quote.effective_bps);
+        plane.direct_enqueue(LINK_STORAGE_NVME, PriorityClass::Blocking, 1, 32);
+        assert!(plane.has_coupled_blocking_waiting(LINK_COPY_H2D));
+        plane.direct_cancel(LINK_STORAGE_NVME, PriorityClass::Blocking, 1, 32);
+    }
+
+    #[test]
+    fn exhausted_bus_stops_claims_until_release() {
+        let plane = IoPlane::new(IoPlane::test_fabric());
+        let _queued = submit_speculative(&plane, 1, 4096);
+        let peak = plane.bus_spec(BUS_PCIE_ROOT).unwrap().peak_bps;
+        let held = plane.reserve_bus_scoped(BUS_PCIE_ROOT, peak).unwrap();
+        assert!(plane.claim_next_batch(LINK_COPY_H2D, 0, 0.0).is_none());
+        assert!(plane.claim_direct_blocking(LINK_COPY_H2D, 1, true).is_none());
+        assert_eq!(plane.link_headroom(LINK_COPY_H2D).unwrap().effective_bps, 0.0);
+        drop(held);
+        let batch = plane.claim_next_batch(LINK_COPY_H2D, 0, 0.0).unwrap();
+        plane.confirm_issued(batch.batch_id, None);
+        plane.retire_issued(batch.batch_id);
+    }
+
+    #[test]
     fn work_bound_residual_speculative_service_time_independent_of_arena_size() {
         let measure = |unrelated_queued: u64| -> usize {
-            let plane = IoPlane::new_default();
+            let plane = IoPlane::new(IoPlane::test_fabric());
             let now = Instant::now();
             let _active = submit_speculative(&plane, 1, 4096);
             let batch = plane
@@ -3356,10 +3459,10 @@ mod work_bound_tests {
 
     #[test]
     fn calibration_updates_effective_bps_quotes_and_can_admit_bounds() {
-        let plane = IoPlane::new_default();
+        let plane = IoPlane::new(IoPlane::test_fabric());
         let now = Instant::now();
 
-        // Initially reflects uncalibrated bootstrap defaults (25 GB/s H2D, 60 GB/s DDR).
+        // Initially reflects this test graph (25 GB/s H2D, 60 GB/s DDR).
         let before_q = plane.quote(LINK_COPY_H2D, 8 * 1024 * 1024).unwrap();
         assert!((before_q.effective_bps - 25e9).abs() < 1e3);
 
@@ -3391,9 +3494,7 @@ mod work_bound_tests {
             after_q.effective_bps
         );
         assert!((after_q.latency_s - 25.0e-6).abs() < 1e-12);
-        assert!(
-            (plane.link_metrics(LINK_COPY_H2D).unwrap().effective_bps - 53e9).abs() < 1e3
-        );
+        assert_eq!(plane.link_headroom(LINK_COPY_H2D).unwrap().effective_bps, 53e9);
 
         // CoupledSetController::effective_bps_for_link and can_admit reflect the
         // calibrated knee_bytes (2 MiB) and max_in_flight_ops (2).
@@ -3406,7 +3507,7 @@ mod work_bound_tests {
         {
             let state = set.state.lock().expect("state");
             let local_idx = state.link_map[&LINK_COPY_H2D];
-            let eff = set.effective_bps_for_link(&state, local_idx);
+            let eff = set.effective_bps_for_link(&state, local_idx).unwrap();
             assert!((eff - 53e9).abs() < 1e3, "effective_bps_for_link={eff}");
             // 1 MiB in flight + 1 MiB fits the 2 MiB knee (and tau_hol = 100 µs >= 38 µs).
             assert!(set.can_admit(&state, local_idx, PriorityClass::Prefetch, 1024 * 1024, now));
@@ -3452,14 +3553,47 @@ mod work_bound_tests {
     #[test]
     fn link_quantum_and_uncertainty_derive_from_curve_and_probe() {
         assert!((IoPlane::uncertainty_from_spread(1.5e9, 50.0e9) - 0.03).abs() < 1e-12);
-        assert_eq!(IoPlane::uncertainty_from_spread(0.0, 0.0), 0.0);
+        assert_eq!(IoPlane::uncertainty_from_spread(2.0, 1.0), 2.0);
         let bus = SharedBusSpec {
             id: BUS_PCIE_ROOT,
             peak_bps: 32.0e9,
             uncertainty_rel: 0.02,
         };
         let rem = CoupledSetController::bus_remaining_bps(&bus, 32.0e9);
-        assert!((rem - 32.0e9 * 0.02).abs() < 1e-6);
+        assert_eq!(rem, 0.0);
+    }
+
+    #[test]
+    fn fence_reservation_only_reclaims_observed_points_across_faults() {
+        use crate::fabric::ProducerId;
+        use crate::fence::{FenceCapability, MultiProducerTimeline};
+
+        let plane = IoPlane::new(IoPlane::test_fabric());
+        let timeline = MultiProducerTimeline::new();
+        let device = DeviceId(0);
+        let point = |producer| TimelinePoint::new(device, ProducerId(producer), 1, FenceCapability::HostOnly);
+        for (producer, rate) in [(1, 1e9), (2, 2e9), (3, 4e9)] {
+            plane.reserve_bus_until_fence(BUS_HOST_DDR, rate, point(producer), timeline.clone()).unwrap();
+        }
+        timeline.register(device, ProducerId(2));
+        timeline.advance(device, ProducerId(3), 1);
+        assert_eq!(
+            plane.poll_fence_reservations(),
+            Err(FenceError::UnknownProducer { device, producer: ProducerId(1) }),
+        );
+        let ledger = || plane.bus_ledger(BUS_HOST_DDR).unwrap();
+        assert_eq!(ledger().reserved_bps, 3e9);
+        assert_eq!(ledger().active_reservations, 2);
+
+        timeline.advance(device, ProducerId(1), 1);
+        timeline.fault(device, ProducerId(2), "lost observer");
+        assert_eq!(plane.poll_fence_reservations(), Err(FenceError::Faulted("lost observer".into())));
+        assert_eq!(ledger().reserved_bps, 2e9);
+        assert_eq!(ledger().active_reservations, 1);
+        // Opportunistic admission polling must preserve that debit too.
+        plane.link_headroom(LINK_COPY_H2D).unwrap();
+        assert_eq!(ledger().reserved_bps, 2e9);
+        assert_eq!(ledger().active_reservations, 1);
     }
 
     #[test]
@@ -3507,7 +3641,7 @@ mod work_bound_tests {
             }
         }
 
-        let plane = IoPlane::new_default();
+        let plane = IoPlane::new(IoPlane::test_fabric());
         let pool_a = Arc::new(ReentrantPool {
             plane: Arc::clone(&plane),
             quarantined: AtomicU32::new(0),
@@ -3573,7 +3707,7 @@ mod work_bound_tests {
         assert_eq!(plane.quarantined_lease_count(), 0);
 
         // Fence reservation observer callback must also run strictly outside `CoupledSetState`.
-        let bus = plane.fabric.buses()[0].id;
+        let bus = plane.fabric().unwrap().buses()[0].id;
         let obs = Arc::new(ReentrantObserver {
             plane: Arc::clone(&plane),
             bus,
@@ -3585,14 +3719,14 @@ mod work_bound_tests {
             TimelinePoint::new(DeviceId(0), ProducerId(1), 1, FenceCapability::HostOnly),
             obs.clone(),
         );
-        plane.poll_fence_reservations();
+        plane.poll_fence_reservations().unwrap();
         assert_eq!(obs.calls.load(AtomicOrdering::Acquire), 1);
         assert_eq!(plane.bus_ledger(bus).unwrap().active_reservations, 0);
     }
 
     #[test]
     fn link_headroom_keeps_qd_bytes_and_bps_distinct() {
-        let plane = IoPlane::new_default();
+        let plane = IoPlane::new(IoPlane::test_fabric());
         let initial = plane.link_headroom(LINK_COPY_H2D).expect("headroom");
         assert_eq!(initial.in_flight_ops, 0);
         assert!(initial.available_ops > 0);
@@ -3624,7 +3758,7 @@ mod work_bound_tests {
 
     #[test]
     fn demand_claim_and_phase_handoff_suspends_h2d_during_nvme_without_underflow() {
-        let plane = IoPlane::new_default();
+        let plane = IoPlane::new(IoPlane::test_fabric());
         assert!(!plane.has_demand_claim(LINK_COPY_H2D));
         assert_eq!(plane.active_demand_phase(LINK_STORAGE_NVME), None);
 
@@ -3646,7 +3780,6 @@ mod work_bound_tests {
                 assert_eq!(active.step, 42);
                 assert_eq!(active.layer, 7);
                 assert_eq!(active.pending_bytes, 16 * 1024 * 1024);
-                assert!(active.estimated_wait_s > 0.0);
             }
             assert!(plane.has_demand_claim(LINK_COPY_H2D));
             assert_eq!(plane.active_demand_phase(LINK_STORAGE_NVME), None);
@@ -3671,7 +3804,7 @@ mod work_bound_tests {
 
     #[test]
     fn streaming_forward_progress_credit_survives_blocking_saturation() {
-        let plane = IoPlane::new_default();
+        let plane = IoPlane::new(IoPlane::test_fabric());
         let now = Instant::now();
         let tight = LinkCurve {
             latency_s: 10e-6,
@@ -3735,7 +3868,7 @@ mod work_bound_tests {
 
     #[test]
     fn teardown_quarantined_for_owner_scopes_release_strictly_to_owner() {
-        let plane = IoPlane::new_default();
+        let plane = IoPlane::new(IoPlane::test_fabric());
         let owner_a = OwnerTag(101);
         let owner_b = OwnerTag(202);
         let submit_for = |owner: OwnerTag, seq: u64| {

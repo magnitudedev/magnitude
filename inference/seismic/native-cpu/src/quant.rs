@@ -264,31 +264,7 @@ pub fn quantize(x: &[f32], out: &mut [Q8Block]) {
     }
 }
 
-/// The format a block's scale is stored in, whose grid the rule rounds it
-/// to: F32 for the CPU, F16 for Metal's INT8 form.
-pub trait ScaleGrid {
-    /// The least normal value of the grid.
-    const LEAST_NORMAL: f32;
-    /// `value` rounded to nearest on the grid.
-    fn nearest(value: f32) -> f32;
-    /// The grid value above `scale`, a subnormal or zero one.
-    fn above(scale: f32) -> f32;
-}
-
-/// F32 scales.
-pub struct F32Grid;
-
-impl ScaleGrid for F32Grid {
-    const LEAST_NORMAL: f32 = f32::MIN_POSITIVE;
-    #[inline(always)]
-    fn nearest(value: f32) -> f32 {
-        value
-    }
-    #[inline(always)]
-    fn above(scale: f32) -> f32 {
-        f32::from_bits(scale.to_bits() + 1)
-    }
-}
+pub use seismic_lang::cpu::{F32Grid, ScaleGrid, code, scale_on};
 
 /// F16 scales.
 pub struct F16Grid;
@@ -303,30 +279,6 @@ impl ScaleGrid for F16Grid {
     fn above(scale: f32) -> f32 {
         f16_to_f32(f32_to_f16(scale) + 1)
     }
-}
-
-/// The scale of a group whose largest magnitude is `maximum`, on grid `G`:
-/// `maximum / 127` rounded to nearest, or where that is subnormal, rounded
-/// up onto the subnormal grid, so `maximum / d ≤ 127` and `d > 0` for every
-/// nonzero `maximum`. A normal `d` rounded down leaves `maximum / d` within
-/// one ulp of 127, which still rounds to 127.
-#[inline(always)]
-pub fn scale_on<G: ScaleGrid>(maximum: f32) -> f32 {
-    let d = G::nearest(maximum / 127.0);
-    // F64 holds `d · 127` exactly.
-    if d < G::LEAST_NORMAL && f64::from(d) * 127.0 < f64::from(maximum) {
-        G::above(d)
-    } else {
-        d
-    }
-}
-
-/// The code of `value` under `scale`: the exact quotient (an F64 quotient of
-/// two F32 values rounds like it) rounded once, half away from zero; 0 / 0
-/// and a NaN scale code 0.
-#[inline(always)]
-pub fn code(value: f32, scale: f32) -> i8 {
-    (f64::from(value) / f64::from(scale)).round() as i8
 }
 
 /// Quantizes a group on grid `G`: its scale, and its codes into `codes`

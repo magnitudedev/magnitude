@@ -27,7 +27,8 @@ pub struct ProgramSource {
 /// caller fixes it (Vulkan forms its pipeline with it; Metal forms a pipeline
 /// that admits it), and the backend's specialization constants (Vulkan's
 /// view lengths; empty elsewhere).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProgramEntry {
     pub symbol: String,
     pub group_size: Option<[u32; 3]>,
@@ -131,7 +132,6 @@ pub trait Artifact: Sized + Send + Sync {
 /// Offline tooling that serves nothing:
 /// - The runtime's coverage of whether a program forms
 ///   (`native/coverage/forming.rs`); its caller keeps the verdicts.
-/// - `seismic/hardware/vulkan-facts`: a standalone fact-collection binary.
 ///
 /// [`compile`]: Toolchain::compile
 /// [`load`]: Toolchain::load

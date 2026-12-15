@@ -2,8 +2,7 @@
 //! ([`JsonFileStore`]): one file per key, named by the digest of the key's
 //! JSON, in the directory of its value's schema ([`Stored`]).
 
-use crate::measure::{Reason, Record, RecordStore, StoreError};
-use crate::statistics::Timing;
+use crate::measure::{MeasuredPoint, Reason, Record, RecordStore, StoreError};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -71,18 +70,10 @@ impl JsonFileStore {
     /// scope or under a different scope load as absent so upgrades automatically
     /// re-attempt previously-unobtainable points.
     pub fn scoped_unobtainable(directory: &Path, scope: impl Into<String>) -> Self {
-        let mut scope = scope.into();
-        if scope.len() > MAX_UNOBTAINABLE_SCOPE_BYTES {
-            let mut end = MAX_UNOBTAINABLE_SCOPE_BYTES;
-            while !scope.is_char_boundary(end) {
-                end -= 1;
-            }
-            scope.truncate(end);
-        }
         Self {
             directory: directory.to_owned(),
             store: std::sync::OnceLock::new(),
-            unobtainable_scope: Some(scope),
+            unobtainable_scope: Some(scope.into()),
         }
     }
 
@@ -209,15 +200,12 @@ impl JsonFileStore {
     }
 }
 
-/// Maximum byte length of a [`JsonFileStore::scoped_unobtainable`] scope tag.
-const MAX_UNOBTAINABLE_SCOPE_BYTES: usize = 256;
-
 /// On-disk JSON representation for scoped [`RecordStore`] access under the same
-/// `"record.1"` schema as [`Record`]: `Measured` serializes identically to
+/// `"record.2"` schema as [`Record`]: `Measured` serializes identically to
 /// `Record::Measured`, while `Unobtainable` carries an optional `scope` tag.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 enum DiskRecord {
-    Measured(Timing),
+    Measured(MeasuredPoint),
     Unobtainable {
         reason: Reason,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -229,42 +217,18 @@ impl Stored for DiskRecord {
     const SCHEMA: &'static str = Record::SCHEMA;
 }
 
-impl DiskRecord {
-    fn largest_scoped() -> u64 {
-        let widest = -f64::MIN_POSITIVE;
-        let measured = Self::Measured(Timing {
-            median: widest,
-            interval: Some((widest, widest)),
-            samples: u32::MAX,
-        });
-        let unobtainable = Self::Unobtainable {
-            reason: Reason::new("\u{1}".repeat(Reason::BYTES)),
-            scope: Some("\u{1}".repeat(MAX_UNOBTAINABLE_SCOPE_BYTES)),
-        };
-        [measured, unobtainable]
-            .iter()
-            .map(|record| {
-                serde_json::to_vec(record)
-                    .expect("a disk record serializes")
-                    .len() as u64
-            })
-            .max()
-            .expect("two disk records")
-    }
-}
-
 impl Stored for Record {
-    const SCHEMA: &'static str = "record.1";
+    const SCHEMA: &'static str = "record.2";
 }
 
 /// Records under serializable keys, each read bounded by
-/// [`Record::largest`] (or [`DiskRecord::largest_scoped`] when scoped).
+/// [`Record::largest`].
 impl<K: Serialize> RecordStore<K> for JsonFileStore {
     fn load(&self, key: &K) -> Result<Option<Record>, StoreError> {
         let Some(current_scope) = self.unobtainable_scope.as_deref() else {
             return JsonFileStore::load(self, key, Record::largest());
         };
-        match JsonFileStore::load::<DiskRecord>(self, key, DiskRecord::largest_scoped())? {
+        match JsonFileStore::load::<DiskRecord>(self, key, Record::largest())? {
             None => Ok(None),
             Some(DiskRecord::Measured(timing)) => Ok(Some(Record::Measured(timing))),
             Some(DiskRecord::Unobtainable { reason, scope }) => {
@@ -274,17 +238,14 @@ impl<K: Serialize> RecordStore<K> for JsonFileStore {
     }
 
     fn store(&self, key: &K, record: &Record) -> Result<(), StoreError> {
-        let Some(current_scope) = self.unobtainable_scope.as_ref() else {
+        let (Some(scope), Record::Unobtainable { reason }) = (&self.unobtainable_scope, record) else {
             return JsonFileStore::store(self, key, record, Record::largest());
         };
-        let disk = match record {
-            Record::Measured(timing) => DiskRecord::Measured(*timing),
-            Record::Unobtainable { reason } => DiskRecord::Unobtainable {
-                reason: reason.clone(),
-                scope: Some(current_scope.clone()),
-            },
+        let disk = DiskRecord::Unobtainable {
+            reason: reason.clone(),
+            scope: Some(scope.clone()),
         };
-        JsonFileStore::store(self, key, &disk, DiskRecord::largest_scoped())
+        JsonFileStore::store(self, key, &disk, Record::largest())
     }
 }
 
@@ -350,7 +311,7 @@ mod tests {
             median: widest,
             interval: Some((widest, widest)),
             samples: u32::MAX,
-        });
+        }.into());
         RecordStore::store(&store, &key, &measured).unwrap();
         assert_eq!(RecordStore::load(&store, &key).unwrap(), Some(measured));
         let skipped = Record::Unobtainable {
@@ -359,7 +320,7 @@ mod tests {
         RecordStore::store(&store, &key, &skipped).unwrap();
         assert_eq!(RecordStore::load(&store, &key).unwrap(), Some(skipped));
         let path = directory.path().join(store.path::<Record>(&key).unwrap());
-        std::fs::write(&path, vec![b' '; Record::largest() as usize + 1]).unwrap();
+        std::fs::File::create(&path).unwrap().set_len(Record::largest() + 1).unwrap();
         assert!(RecordStore::load(&store, &key).is_err());
         std::fs::write(&path, b"{").unwrap();
         assert!(RecordStore::load(&store, &key).is_err());
@@ -467,8 +428,10 @@ mod tests {
     fn scoped_unobtainable_invalidates_across_builds_while_preserving_measured() {
         let directory = tempfile::tempdir().unwrap();
         let legacy = JsonFileStore::new(directory.path());
-        let build_a = JsonFileStore::scoped_unobtainable(directory.path(), "0.3.22+src.aaaa");
-        let build_b = JsonFileStore::scoped_unobtainable(directory.path(), "0.3.23+src.bbbb");
+        // Build identity may differ only after a long shared prefix.
+        let prefix = "toolchain".repeat(40);
+        let build_a = JsonFileStore::scoped_unobtainable(directory.path(), format!("{prefix}.aaaa"));
+        let build_b = JsonFileStore::scoped_unobtainable(directory.path(), format!("{prefix}.bbbb"));
 
         let measured_key = ("probe", "measured");
         let legacy_poison_key = ("probe", "legacy-poison");
@@ -480,7 +443,7 @@ mod tests {
             samples: 12,
         };
         // Pre-upgrade records written without a scope (simulating 0.3.20 / 0.3.21).
-        RecordStore::store(&legacy, &measured_key, &Record::Measured(timing)).unwrap();
+        RecordStore::store(&legacy, &measured_key, &Record::Measured(timing.into())).unwrap();
         RecordStore::store(
             &legacy,
             &legacy_poison_key,
@@ -491,7 +454,7 @@ mod tests {
         .unwrap();
 
         // Build A sees the legacy Measured record, ignores the legacy Unobtainable.
-        assert_eq!(RecordStore::load(&build_a, &measured_key).unwrap(), Some(Record::Measured(timing)));
+        assert_eq!(RecordStore::load(&build_a, &measured_key).unwrap(), Some(Record::Measured(timing.into())));
         assert_eq!(RecordStore::load(&build_a, &legacy_poison_key).unwrap(), None);
 
         // Build A writes an Unobtainable record: visible to Build A, invisible to Build B.
@@ -503,6 +466,6 @@ mod tests {
         assert_eq!(RecordStore::load(&build_b, &build_a_poison_key).unwrap(), None);
 
         // Build B still preserves the Measured record untouched.
-        assert_eq!(RecordStore::load(&build_b, &measured_key).unwrap(), Some(Record::Measured(timing)));
+        assert_eq!(RecordStore::load(&build_b, &measured_key).unwrap(), Some(Record::Measured(timing.into())));
     }
 }

@@ -30,8 +30,8 @@ mod tests;
 pub use gather::DiscoveryError;
 pub use host::{
     host_commit_headroom, host_sample, host_sample_with_limits, reset_host_sample_history,
-    ColdPages, Counted, Harm, HostSample, Lag, OwnReclaimed, PressureLevel, PsiStallUs, Supply,
-    WiredFigures, WiredLimit, PSI_FULL_CRITICAL_PCT,
+    ColdPages, Counted, Harm, HostSample, Lag, OwnReclaimed, PressureLevel, Supply, WiredFigures,
+    WiredLimit,
 };
 pub use inventory::Inventory;
 pub use pressure::{PressureEvents, PressureWaker, Wake};
@@ -40,8 +40,9 @@ pub use processors::{
     MemoryNode, PciLocation, ProcessPlacement, Processors,
 };
 pub use seismic_topology::{
-    parse_gpu_physical_identity, FormFactor, HardwareIdentity, MemoryLimits, StoreMemoryLimit,
-    SystemIdentity,
+    parse_gpu_physical_identity, parse_memory_size_bytes, FormFactor, HardwareIdentity,
+    MemoryLimits, StoreMemoryLimit, SystemIdentity, ENV_RAM_MAX, ENV_RAM_RESERVE, ENV_VRAM_MAX,
+    ENV_VRAM_RESERVE,
 };
 pub use status::{ObservationError, RuntimeStatus, Sample, Status};
 pub use volume::{identify as volume_identity, volume_available};

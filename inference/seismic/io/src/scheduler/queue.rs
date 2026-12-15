@@ -718,7 +718,7 @@ mod work_bound_tests {
             knee: 64 * MIB,
             ahead_read: 4 * MIB,
             due_read: MIB,
-            cores: 0.25,
+            window: crate::ReadWindow::Resources,
         };
         let volume = VolumeReads { id: Volume(777), shape };
         let exe = std::env::current_exe().expect("current_exe");

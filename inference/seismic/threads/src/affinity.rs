@@ -314,6 +314,18 @@ fn allowed_cores_and_siblings() -> Option<Vec<(usize, Vec<usize>)>> {
     Some(cores)
 }
 
+/// Returns all distinct physical-core primary CPUs in the calling thread's
+/// current affinity mask, in ascending CPU order. Returns `None` if
+/// `sched_getaffinity` fails or yields no CPUs.
+pub fn physical_cpus() -> Option<Vec<usize>> {
+    let cores = allowed_cores_and_siblings()?;
+    if cores.is_empty() {
+        None
+    } else {
+        Some(cores.into_iter().map(|(primary, _)| primary).collect())
+    }
+}
+
 /// Returns `count` distinct physical-core CPUs from the calling thread's
 /// current affinity mask when SMT siblings are present and at least `count`
 /// distinct physical cores are available.
@@ -334,6 +346,15 @@ pub fn distinct_physical_cpus(count: usize) -> Option<Vec<usize>> {
 /// SMT sibling CPUs belonging to those exact `physical` cores (total
 /// `<= max_total`) when any of those cores has an allowed SMT sibling.
 pub fn physical_then_smt_cpus(physical: usize, max_total: usize) -> Option<Vec<usize>> {
+    physical_then_smt_placement(physical, max_total).map(|(cpus, _)| cpus)
+}
+
+/// The ordinal of each added sibling's physical participant comes from
+/// the same snapshot as the pinned CPU IDs. Allowed cores can be asymmetric.
+pub fn physical_then_smt_placement(
+    physical: usize,
+    max_total: usize,
+) -> Option<(Vec<usize>, Vec<u32>)> {
     if physical <= 1 || max_total <= physical {
         return None;
     }
@@ -343,15 +364,17 @@ pub fn physical_then_smt_cpus(physical: usize, max_total: usize) -> Option<Vec<u
     }
     let selected = &cores[..physical];
     let mut cpus: Vec<usize> = selected.iter().map(|(primary, _)| *primary).collect();
-    for (_, siblings) in selected {
+    let mut owners = Vec::new();
+    for (core, (_, siblings)) in selected.iter().enumerate() {
         for &sib in siblings {
             if cpus.len() >= max_total {
                 break;
             }
             cpus.push(sib);
+            owners.push(u32::try_from(core).ok()?);
         }
     }
-    (cpus.len() > physical).then_some(cpus)
+    (cpus.len() > physical).then_some((cpus, owners))
 }
 
 #[cfg(test)]
