@@ -281,6 +281,22 @@ const hasExecutableOnPath = (name: string) => Effect.gen(function* () {
   return false
 })
 
+export const linuxReleaseRustflags = (
+  hostId: string,
+  hasLld: boolean,
+): readonly string[] => {
+  if (!hostId.startsWith("linux-")) return []
+  // Drop DWARF sections from the final Linux ELF while keeping .symtab function names and .eh_frame unwinding.
+  const flags = ["-C", "strip=debuginfo"]
+  // Do not use lld on Linux ARM64: upstream LLVM #138254 mis-relaxes GCC-emitted AArch64
+  // ADRP+LDR GOT loads (e.g. aws-lc-sys OPENSSL_armcap_P), causing deterministic SIGILL.
+  // GNU ld.bfd (via build-essential) is unaffected; Linux x64 keeps lld.
+  if (hasLld && !hostId.startsWith("linux-arm64")) {
+    flags.push("-C", "link-arg=-fuse-ld=lld")
+  }
+  return flags
+}
+
 export const buildInference = ({
   host,
   profile,
@@ -295,16 +311,9 @@ export const buildInference = ({
         Effect.mapError((cause) => new InferenceBuildFailed({ message: `unable to clean ${targetDirectory}: ${String(cause)}` })),
       )
     }
-    const isLinux = host.id.startsWith("linux-")
-    const useLinuxLld = release && isLinux && (yield* hasExecutableOnPath("ld.lld").pipe(Effect.orElseSucceed(() => false)))
-    const releaseRustflags: string[] = []
-    if (isLinux) {
-      // Drop DWARF sections from the final Linux ELF while keeping .symtab function names and .eh_frame unwinding.
-      releaseRustflags.push("-C", "strip=debuginfo")
-      if (useLinuxLld) {
-        releaseRustflags.push("-C", "link-arg=-fuse-ld=lld")
-      }
-    }
+    const hasLld = release && host.id.startsWith("linux-")
+      && (yield* hasExecutableOnPath("ld.lld").pipe(Effect.orElseSucceed(() => false)))
+    const releaseRustflags = linuxReleaseRustflags(host.id, hasLld)
     const messages = yield* runCargoBuild([
       "build",
       ...(release ? ["--release", "--locked", "--target", host.rustTarget] : []),

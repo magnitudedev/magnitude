@@ -1,7 +1,7 @@
 import { Effect, Stream } from "effect"
 import { resolve } from "node:path"
 import { describe, expect, test } from "vitest"
-import { cargoExecutables, InferenceBuildFailed, readCargoMessages } from "./compile"
+import { cargoExecutables, InferenceBuildFailed, linuxReleaseRustflags, readCargoMessages } from "./compile"
 import { installationEnvironment } from "./smoke"
 
 const lines = (...values: readonly string[]) => Stream.fromIterable(values)
@@ -28,6 +28,14 @@ describe("inference compilation", () => {
   test("rejects a malformed Cargo message", async () => {
     const error = await Effect.runPromise(readCargoMessages(lines("{not json"), () => Effect.void).pipe(Effect.flip))
     expect(error).toBeInstanceOf(InferenceBuildFailed)
+  })
+
+  test("omits lld on linux-arm64 release builds to avoid LLVM #138254 AArch64 GOT relaxation SIGILL", () => {
+    expect(linuxReleaseRustflags("linux-x64-gnu", true)).toEqual(["-C", "strip=debuginfo", "-C", "link-arg=-fuse-ld=lld"])
+    expect(linuxReleaseRustflags("linux-x64-gnu", false)).toEqual(["-C", "strip=debuginfo"])
+    expect(linuxReleaseRustflags("linux-arm64-gnu", true)).toEqual(["-C", "strip=debuginfo"])
+    expect(linuxReleaseRustflags("darwin-arm64", true)).toEqual([])
+    expect(linuxReleaseRustflags("windows-x64-msvc", true)).toEqual([])
   })
 })
 
