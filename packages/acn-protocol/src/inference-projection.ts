@@ -2,9 +2,10 @@ import { Option } from "effect"
 import type * as InferenceSchema from "@magnitudedev/icn-protocol/schemas"
 import {
   LocalInferenceDeviceIdSchema,
-  LocalInferenceMemoryDomainIdSchema,
   type GpuInterconnect,
+  type LocalInferenceMemoryDomainId,
   type LocalModelPlacement,
+  type MemoryAssessment,
   type MemoryShortage,
   type ModelInstanceAllocation,
   type ModelLoadDevice,
@@ -14,6 +15,10 @@ import {
   type ModelStreamingStatus,
   type StreamingResize,
 } from "./schemas/model-state"
+import {
+  identityMemoryDomainFold,
+  type MemoryDomainFold,
+} from "./schemas/inference-projection"
 
 export const projectInferenceInterconnect = (
   interconnect: InferenceSchema.HardwareInterconnect,
@@ -52,49 +57,109 @@ const projectInferenceResize = (resize: InferenceSchema.StreamingResize): Stream
     ? { _tag: "Shrank", to: resize.to, by: resize.by, atUnixMs: resize.atUnixMs }
     : { _tag: "Grew", from: resize.from, by: resize.by, atUnixMs: resize.atUnixMs }
 
+export const projectInferenceMemoryAssessments = (
+  domains: readonly InferenceSchema.MemoryAssessment[],
+  fold: MemoryDomainFold = identityMemoryDomainFold,
+): readonly MemoryAssessment[] => {
+  const merged = new Map<LocalInferenceMemoryDomainId, MemoryAssessment>()
+  for (const domain of domains) {
+    const memoryDomainId = fold.canonicalDomainId(domain.memoryDomainId)
+    const existing = merged.get(memoryDomainId)
+    if (existing === undefined) {
+      merged.set(memoryDomainId, {
+        memoryDomainId,
+        capacityBytes: domain.capacityBytes,
+        requiredBytes: domain.requiredBytes,
+        remainingBytes: domain.remainingBytes,
+      })
+    } else {
+      const capacityBytes = existing.capacityBytes + domain.capacityBytes
+      const requiredBytes = existing.requiredBytes + domain.requiredBytes
+      merged.set(memoryDomainId, {
+        memoryDomainId,
+        capacityBytes,
+        requiredBytes,
+        remainingBytes: capacityBytes - requiredBytes,
+      })
+    }
+  }
+  return [...merged.values()]
+}
+
 const projectInferenceStreaming = (
   streaming: InferenceSchema.ModelStreamingStatus,
-): ModelStreamingStatus => ({
-  experts: streaming.experts,
-  slots: streaming.slots,
-  floorSlots: streaming.floorSlots,
-  ceilingSlots: streaming.ceilingSlots,
-  tiers: streaming.tiers.map((tier) => ({
-    memoryDomainId: LocalInferenceMemoryDomainIdSchema.make(tier.memoryDomainId),
-    bytes: tier.bytes,
-  })),
-  host: Option.map(streaming.host, (host) => ({
-    memoryDomainId: LocalInferenceMemoryDomainIdSchema.make(host.memoryDomainId),
-    slots: host.slots,
-    ceilingSlots: host.ceilingSlots,
-    bytes: host.bytes,
-    lastResize: Option.map(host.lastResize, projectInferenceResize),
-  })),
-  diskBytes: streaming.diskBytes,
-  tables: streaming.tables.map((table) => ({
-    records: table.records,
-    floorRecords: table.floorRecords,
-    ceilingRecords: table.ceilingRecords,
-    bytes: table.bytes,
-    lastResize: Option.map(table.lastResize, projectInferenceResize),
-  })),
-  lastResize: Option.map(streaming.lastResize, projectInferenceResize),
-})
+  fold: MemoryDomainFold = identityMemoryDomainFold,
+): ModelStreamingStatus => {
+  const tiers = new Map<LocalInferenceMemoryDomainId, ModelStreamingStatus["tiers"][number]>()
+  for (const tier of streaming.tiers) {
+    const memoryDomainId = fold.canonicalDomainId(tier.memoryDomainId)
+    const existing = tiers.get(memoryDomainId)
+    tiers.set(
+      memoryDomainId,
+      existing === undefined
+        ? { memoryDomainId, bytes: tier.bytes }
+        : { memoryDomainId, bytes: existing.bytes + tier.bytes },
+    )
+  }
+  return {
+    experts: streaming.experts,
+    slots: streaming.slots,
+    floorSlots: streaming.floorSlots,
+    ceilingSlots: streaming.ceilingSlots,
+    tiers: [...tiers.values()],
+    host: Option.map(streaming.host, (host) => ({
+      memoryDomainId: fold.canonicalDomainId(host.memoryDomainId),
+      slots: host.slots,
+      ceilingSlots: host.ceilingSlots,
+      bytes: host.bytes,
+      lastResize: Option.map(host.lastResize, projectInferenceResize),
+    })),
+    diskBytes: streaming.diskBytes,
+    tables: streaming.tables.map((table) => ({
+      records: table.records,
+      floorRecords: table.floorRecords,
+      ceilingRecords: table.ceilingRecords,
+      bytes: table.bytes,
+      lastResize: Option.map(table.lastResize, projectInferenceResize),
+    })),
+    lastResize: Option.map(streaming.lastResize, projectInferenceResize),
+  }
+}
 
 export const projectInferenceAllocation = (
   allocation: InferenceSchema.ModelInstanceAllocation,
-): ModelInstanceAllocation => ({
-  contextWindowTokens: allocation.contextWindowTokens,
-  memoryDomains: allocation.memoryDomains.map((domain) => ({
-    memoryDomainId: domain.memoryDomainId as ModelInstanceAllocation["memoryDomains"][number]["memoryDomainId"],
-    modelBytes: domain.modelBytes,
-    contextBytes: domain.contextBytes,
-    computeBytes: domain.computeBytes,
-    auxiliaryBytes: domain.auxiliaryBytes,
-  })),
-  promptGroupPlaces: allocation.promptGroupPlaces,
-  streaming: Option.map(allocation.streaming, projectInferenceStreaming),
-})
+  fold: MemoryDomainFold = identityMemoryDomainFold,
+): ModelInstanceAllocation => {
+  const memoryDomains = new Map<LocalInferenceMemoryDomainId, ModelInstanceAllocation["memoryDomains"][number]>()
+  for (const domain of allocation.memoryDomains) {
+    const memoryDomainId = fold.canonicalDomainId(domain.memoryDomainId)
+    const existing = memoryDomains.get(memoryDomainId)
+    memoryDomains.set(
+      memoryDomainId,
+      existing === undefined
+        ? {
+            memoryDomainId,
+            modelBytes: domain.modelBytes,
+            contextBytes: domain.contextBytes,
+            computeBytes: domain.computeBytes,
+            auxiliaryBytes: domain.auxiliaryBytes,
+          }
+        : {
+            memoryDomainId,
+            modelBytes: existing.modelBytes + domain.modelBytes,
+            contextBytes: existing.contextBytes + domain.contextBytes,
+            computeBytes: existing.computeBytes + domain.computeBytes,
+            auxiliaryBytes: existing.auxiliaryBytes + domain.auxiliaryBytes,
+          },
+    )
+  }
+  return {
+    contextWindowTokens: allocation.contextWindowTokens,
+    memoryDomains: [...memoryDomains.values()],
+    promptGroupPlaces: allocation.promptGroupPlaces,
+    streaming: Option.map(allocation.streaming, (streaming) => projectInferenceStreaming(streaming, fold)),
+  }
+}
 
 export const projectInferenceLoadDevice = (
   device: InferenceSchema.ModelLoadDevice,
@@ -127,6 +192,7 @@ const projectMemoryShortage = (shortage: InferenceSchema.MemoryShortage): Memory
 
 export const projectInferenceResidency = (
   instance: InferenceSchema.ModelInstance,
+  fold: MemoryDomainFold = identityMemoryDomainFold,
 ): ModelResidency => {
   switch (instance.lifecycle._tag) {
     case "Loading": return {
@@ -140,7 +206,7 @@ export const projectInferenceResidency = (
       const mesh = Option.map(instance.lifecycle.mesh ?? Option.none(), projectInferenceMeshPlacement)
       return {
         _tag: "Ready",
-        allocation: projectInferenceAllocation(instance.lifecycle.allocation),
+        allocation: projectInferenceAllocation(instance.lifecycle.allocation, fold),
         device: projectInferenceLoadDevice(instance.lifecycle.device),
         ...(devices.length > 0 ? { devices } : {}),
         ...(Option.isSome(mesh) ? { mesh: mesh.value } : {}),
@@ -150,7 +216,7 @@ export const projectInferenceResidency = (
       _tag: "Stopping",
       reason: instance.lifecycle.reason,
       allocation: instance.lifecycle.allocation._tag === "Resident"
-        ? { _tag: "Resident", allocation: projectInferenceAllocation(instance.lifecycle.allocation.allocation) }
+        ? { _tag: "Resident", allocation: projectInferenceAllocation(instance.lifecycle.allocation.allocation, fold) }
         : { _tag: "Planned", allocation: Option.map(instance.lifecycle.allocation.allocation, projectInferenceLoadPlan) },
     }
     case "Stopped": return { _tag: "Stopped", reason: instance.lifecycle.reason }

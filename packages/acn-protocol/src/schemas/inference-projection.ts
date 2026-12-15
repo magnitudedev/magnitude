@@ -5,6 +5,7 @@ import {
   LocalInferenceDeviceIdSchema,
   LocalInferenceMemoryDomainIdSchema,
   type LocalInferenceHardware,
+  type LocalInferenceMemoryDomainId,
   type MachineFormFactor,
   type MachineIdentityObservation,
 } from "./model-state"
@@ -113,6 +114,45 @@ const resolveHostOsCapacity = (store: InferenceSchema.HardwareStore) => {
   return { configuredLimit, isContainerLimited, osHostCapacityBytes }
 }
 
+/**
+ * Canonical mapping from raw ICN store IDs to projected ACN memory domain IDs.
+ * Integrated GPU BIOS carve-out stores fold into the host RAM (`system`) domain
+ * across hardware, allocations, streaming tiers, and assessments.
+ */
+export interface MemoryDomainFold {
+  readonly canonicalDomainId: (storeId: string) => LocalInferenceMemoryDomainId
+  readonly key: string
+}
+
+export const identityMemoryDomainFold: MemoryDomainFold = {
+  canonicalDomainId: (storeId) => LocalInferenceMemoryDomainIdSchema.make(storeId),
+  key: "",
+}
+
+export const memoryDomainFoldFromHardware = (
+  hardware: InferenceSchema.HardwareSnapshot,
+): MemoryDomainFold => {
+  const hostStoreId = LocalInferenceMemoryDomainIdSchema.make(hardware.host_ram.store.id)
+  const integratedPhysicalIds = new Set(
+    hardware.physical_devices
+      .filter((physical) => physical.kind === "integrated_gpu")
+      .map((physical) => physical.id),
+  )
+  const integratedCarveoutStoreIds = new Set(
+    hardware.device_memory
+      .filter((memory) => integratedPhysicalIds.has(memory.physical_device_id))
+      .map((memory) => memory.store.id),
+  )
+  const key = `${hostStoreId}:${[...integratedCarveoutStoreIds].sort().join(",")}`
+  return {
+    canonicalDomainId: (storeId) =>
+      integratedCarveoutStoreIds.has(storeId)
+        ? hostStoreId
+        : LocalInferenceMemoryDomainIdSchema.make(storeId),
+    key,
+  }
+}
+
 export const projectInferenceHardware = (
   hardware: InferenceSchema.HardwareSnapshot,
   instances: InferenceSchema.ModelInstancesSnapshot,
@@ -122,6 +162,7 @@ export const projectInferenceHardware = (
   const placements = yield* resolvePlacements(hardware)
   const active = yield* resolveActive(hardware, instances)
   const gpuUnusedReason = resolveGpuUnusedReason(hardware, active, deviceBytes(hardware, placements))
+  const memoryDomainFold = memoryDomainFoldFromHardware(hardware)
   const integratedPhysicalIds = new Set(
     hardware.physical_devices
       .filter(physical => physical.kind === "integrated_gpu")
@@ -130,7 +171,6 @@ export const projectInferenceHardware = (
   const integratedCarveoutMemory = hardware.device_memory.filter(memory =>
     integratedPhysicalIds.has(memory.physical_device_id),
   )
-  const integratedCarveoutStoreIds = new Set(integratedCarveoutMemory.map(memory => memory.store.id))
   const discreteDeviceMemory = hardware.device_memory.filter(memory =>
     !integratedPhysicalIds.has(memory.physical_device_id),
   )
@@ -170,9 +210,7 @@ export const projectInferenceHardware = (
         deviceId: LocalInferenceDeviceIdSchema.make(executor.id),
         backend: executor.backend,
         memoryDomainIds: [...new Set(placements.get(executor.id)!.map(path =>
-          LocalInferenceMemoryDomainIdSchema.make(
-            integratedCarveoutStoreIds.has(path.store) ? host.store.id : path.store,
-          )))],
+          memoryDomainFold.canonicalDomainId(path.store)))],
       })),
     }]
   })

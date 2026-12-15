@@ -1,9 +1,12 @@
-import { Option, Schema } from "effect"
+import { Effect, Option, Schema } from "effect"
 import { describe, expect, it } from "vitest"
+import { HardwareSnapshot, ModelInstance, ModelInstancesSnapshot } from "@magnitudedev/icn-protocol/schemas"
+import { memoryDomainFoldFromHardware, projectInferenceHardware, projectInferenceResidency } from "@magnitudedev/acn-protocol"
 import { LocalModelFitResidencySchema, type LocalModel, type StreamingResize } from "@magnitudedev/sdk"
 import { servingHardware } from "../application/fixtures/hardware"
 import { makeSetupModel, streamedFitResidency, streamedReadyResidency } from "../application/fixtures/model"
 import { formatMemoryCapacity, formatMemorySize, formatStorageSize } from "./format-bytes"
+import { deriveHardwareMemoryView } from "./hardware-memory"
 import {
   fitResidencyFacts,
   localModelExpertFacts,
@@ -109,6 +112,119 @@ describe("model serving facts", () => {
   it("states places, and nothing of experts, for a load without a bank", () => {
     const resident = { ...allocation(["system"]), streaming: Option.none() }
     expect(modelServingFacts(resident, discrete)).toEqual([["Prompt group places", "1 of 8"]])
+  })
+
+  it("renders a streamed MoE expert bank on an AMD 780M iGPU carve-out without throwing (#612)", () => {
+    const igpuId = "uuid:00000000c60000000000000000000000"
+    const carveoutStoreId = `device-memory:${igpuId}`
+    const GiB = 1024 ** 3
+    const rawHardware = Schema.decodeUnknownSync(HardwareSnapshot)({
+      captured_at: 1,
+      platform: "linux",
+      architecture: "x86_64",
+      form_factor: "mini_pc",
+      native_build: "test",
+      topology_fingerprint: "test",
+      chip_cores: 8,
+      logical_cpus: 16,
+      cpu_pool_cores: 8,
+      selected_executor: "vulkan:0",
+      physical_devices: [
+        {
+          id: "host:cpu",
+          kind: "cpu",
+          executors: [{
+            id: "host-cpu",
+            backend: "cpu",
+            name: "AMD Ryzen 7 8745HS",
+            description: "AMD Ryzen 7 8745HS (cpu)",
+            device_placement: [0],
+            upload_placement: [],
+            availability: { type: "available", stable_capacity_bytes: 27 * GiB },
+          }],
+        },
+        {
+          id: igpuId,
+          kind: "integrated_gpu",
+          executors: [{
+            id: "vulkan:0",
+            backend: "vulkan",
+            name: "AMD Radeon 780M",
+            description: "AMD Radeon 780M (vulkan)",
+            device_placement: [1, 2],
+            upload_placement: [2],
+            availability: { type: "available", stable_capacity_bytes: 28 * GiB },
+          }],
+        },
+      ],
+      host_ram: {
+        store: {
+          id: "system",
+          total_capacity_bytes: 27 * GiB,
+          capacity_basis: "linux_mem_total",
+          allocation_capacity_bytes: 27 * GiB,
+        },
+        current_free_bytes: 12 * GiB,
+      },
+      device_memory: [{
+        physical_device_id: igpuId,
+        store: {
+          id: carveoutStoreId,
+          total_capacity_bytes: 4 * GiB,
+          capacity_basis: "vulkan_heap",
+          allocation_capacity_bytes: 4 * GiB,
+        },
+        current_free_bytes: 12 * GiB,
+      }],
+      volumes: [],
+      access_paths: [
+        { id: 0, executor: "host-cpu", store: "system" },
+        { id: 1, executor: "vulkan:0", store: carveoutStoreId },
+        { id: 2, executor: "vulkan:0", store: "system" },
+      ],
+      transfer_paths: [],
+      backend_diagnostics: [],
+    })
+    const rawInstanceEncoded = {
+      id: "instance-780m",
+      modelId: "hf:sergiogmn/Qwen4-35B-A3B-Cyber-GGUF/Qwen4-35B-A3B-Cyber-GSQ-RCO-IQ2_S-00001-of-00002.gguf",
+      lifecycle: {
+        _tag: "Ready" as const,
+        allocation: {
+          contextWindowTokens: 32_768,
+          memoryDomains: [
+            { memoryDomainId: carveoutStoreId, modelBytes: 14 * GiB, contextBytes: 1 * GiB, computeBytes: GiB / 2, auxiliaryBytes: GiB / 2 },
+          ],
+          promptGroupPlaces: { held: 1, capacity: 4 },
+          streaming: {
+            experts: 128,
+            slots: 64,
+            floorSlots: 8,
+            ceilingSlots: 96,
+            tiers: [
+              { memoryDomainId: carveoutStoreId, bytes: 10 * GiB },
+              { memoryDomainId: "system", bytes: 4 * GiB },
+            ],
+            diskBytes: 18 * GiB,
+            tables: [],
+          },
+        },
+        device: { id: "vulkan:0", backend: "vulkan" as const },
+      },
+    }
+    const rawInstance = Schema.decodeUnknownSync(ModelInstance)(rawInstanceEncoded)
+    const projectedHardware = Effect.runSync(projectInferenceHardware(
+      rawHardware,
+      Schema.decodeUnknownSync(ModelInstancesSnapshot)({ revision: 1, instances: [rawInstanceEncoded] }),
+    ))
+    const residency = projectInferenceResidency(rawInstance, memoryDomainFoldFromHardware(rawHardware))
+    const projectedAllocation = Option.getOrThrow(residentModelAllocation(residency))
+
+    const facts = modelServingFacts(projectedAllocation, Option.some(projectedHardware))
+    expect(facts).toContainEqual(["Experts in Unified memory", formatMemorySize(14 * GiB)])
+    const view = deriveHardwareMemoryView(projectedHardware, Option.some(projectedAllocation))
+    expect(view.domains).toHaveLength(1)
+    expect(view.domains[0]).toMatchObject({ id: "system", kind: "UnifiedMemory", weightsBytes: 14.5 * GiB })
   })
 })
 

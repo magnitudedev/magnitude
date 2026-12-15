@@ -4,9 +4,11 @@ import { ReasoningEffortSchema } from "@magnitudedev/ai/provider/model"
 import {
   AssessmentEnvironmentIdSchema,
   HuggingFaceRepositoryIdSchema,
+  LocalInferenceMemoryDomainIdSchema,
   ModelAssessmentIdSchema,
   ModelIdSchema,
   type LocalModelOrigin,
+  type MemoryDomainFold,
 } from "@magnitudedev/acn-protocol"
 import type {
   ModelAssessment,
@@ -554,5 +556,55 @@ describe("local acquisition projection", () => {
       _tag: "Installing",
       progress: { stage: "publishing", completedBytes: 7, totalBytes: 7, bytesPerSecond: Option.none() },
     }))
+  })
+
+  it("folds integrated GPU carve-out domains onto system in projected assessments so requiredSystemMemoryBytes agrees (#612)", () => {
+    const carveoutStoreId = "device-memory:uuid:00000000c60000000000000000000000"
+    const fold: MemoryDomainFold = {
+      canonicalDomainId: (storeId) =>
+        LocalInferenceMemoryDomainIdSchema.make(storeId === carveoutStoreId ? "system" : storeId),
+      key: `system:${carveoutStoreId}`,
+    }
+    const snapshot = {
+      environmentId: "env-780m",
+      measurement: { _tag: "Measured" },
+      models: { _tag: "Pending" },
+    } as unknown as ModelAssessmentsSnapshot
+    const assessment = {
+      _tag: "Fits",
+      assessmentId: "fit-780m",
+      profile: { contextLength: 32_768 },
+      served: { contextLength: 32_768 },
+      memory: [{
+        memoryDomainId: carveoutStoreId,
+        capacityBytes: 28_000,
+        requiredBytes: 20_000,
+        remainingBytes: 8_000,
+      }],
+      memoryBreakdown: { weightsBytes: 16_000, contextBytes: 3_000, overheadBytes: 1_000 },
+      placement: {
+        deviceBytes: 16_000,
+        hostBytes: 0,
+        diskBytes: 0,
+        lookupDiskBytes: 0,
+        mesh: Option.none(),
+      },
+      residency: {
+        _tag: "Resident",
+        performance: { _tag: "Pending" },
+      },
+      drafter: { _tag: "None" },
+    } as unknown as ModelAssessment
+
+    const projected = projectAssessment(snapshot, assessment, fold)
+    expect(projected._tag).toBe("Fits")
+    if (projected._tag !== "Fits") throw new Error("expected Fits")
+    expect(projected.memory.domains).toEqual([{
+      memoryDomainId: "system",
+      capacityBytes: 28_000,
+      requiredBytes: 20_000,
+      remainingBytes: 8_000,
+    }])
+    expect(projected.memory.requiredSystemMemoryBytes).toBe(20_000)
   })
 })

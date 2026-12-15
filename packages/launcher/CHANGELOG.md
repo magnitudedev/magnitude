@@ -4,6 +4,8 @@
 
 ### Patch Changes
 
+- Fold integrated GPU BIOS carve-out memory domains (`device-memory:uuid:...`) into the canonical `system` domain across hardware, allocations, streamed expert bank tiers, and assessments so streamed MoE models on Linux/Windows APUs (e.g., AMD Radeon 780M, Strix Halo) load and display status cleanly ([#612](https://github.com/magnitudedev/magnitude/issues/612)).
+
 - [#594](https://github.com/magnitudedev/magnitude/pull/594) [`3711504`](https://github.com/magnitudedev/magnitude/commit/37115040760cab34c5e02a0ec7468d60248d17e9) Thanks [@MSedgeMC](https://github.com/MSedgeMC)! - Add `magnitude completion <bash|zsh|fish|powershell>` to generate shell completion scripts from the command tree.
 
 - [#250](https://github.com/magnitudedev/magnitude/pull/250) [`ebea931`](https://github.com/magnitudedev/magnitude/commit/ebea931a08d302d6d80a568c9abb410763e13a77) Thanks [@Abhishek-B-R](https://github.com/Abhishek-B-R)! - Connecting Codex no longer writes its settings into a multi-line value (such as developer_instructions) when a line inside it starts with a bracket.

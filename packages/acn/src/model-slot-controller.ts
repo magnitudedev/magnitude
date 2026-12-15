@@ -30,9 +30,9 @@ import {
 } from "@magnitudedev/acn-protocol"
 import { MagnitudeStorage } from "@magnitudedev/storage"
 import { ReasoningEffortSchema, type ProviderId, type ProviderModelId } from "@magnitudedev/providers/client"
-import { canonicalLocalModelId, projectInferenceResidency } from "@magnitudedev/acn-protocol"
+import { canonicalLocalModelId, memoryDomainFoldFromHardware, projectInferenceResidency } from "@magnitudedev/acn-protocol"
 import { PROVIDER_ID as LOCAL_PROVIDER_ID } from "@magnitudedev/icn/provider"
-import { IcnInstances } from "@magnitudedev/icn"
+import { IcnHardware, IcnInstances } from "@magnitudedev/icn"
 import { ModelSelection } from "./model-selection"
 import { AcnChanges } from "./changes"
 import { LocalProviderOfferings } from "./local-provider-offerings"
@@ -119,13 +119,14 @@ export const ModelSlotControllerLive: Layer.Layer<
   ModelSlotController,
   never,
   ModelSelection | MagnitudeStorage | LocalModels | LocalProviderOfferings
-    | ProviderModelCatalog | IcnInstances | AcnChanges
+    | ProviderModelCatalog | IcnHardware | IcnInstances | AcnChanges
 > = Layer.scoped(ModelSlotController, Effect.gen(function* () {
   const modelSelection = yield* ModelSelection
   const storage = yield* MagnitudeStorage
   const localModels = yield* LocalModels
   const localOfferings = yield* LocalProviderOfferings
   const catalog = yield* ProviderModelCatalog
+  const hardware = yield* IcnHardware
   const instances = yield* IcnInstances
   const changes = yield* AcnChanges
   const scope = yield* Scope.Scope
@@ -255,6 +256,7 @@ export const ModelSlotControllerLive: Layer.Layer<
     const previousAggregate = yield* SubscriptionRef.get(aggregate)
     const previous = previousAggregate.state
     const offerings = yield* localOfferings.list
+    const memoryDomainFold = memoryDomainFoldFromHardware((yield* hardware.get).state)
     const instanceState = yield* instances.get
 
     const buildSlot = (slotId: SlotId, selection: Option.Option<SlotSelection>): ModelSlot =>
@@ -308,7 +310,7 @@ export const ModelSlotControllerLive: Layer.Layer<
             candidate.modelId === selected.providerModelId)
           const residency = instance === undefined
             ? { _tag: "Unloaded" as const }
-            : projectInferenceResidency(instance)
+            : projectInferenceResidency(instance, memoryDomainFold)
           const props = {
             slotId,
             selection: selected,
@@ -415,6 +417,12 @@ export const ModelSlotControllerLive: Layer.Layer<
     Stream.runForEach(() => reconcileAndRebuild),
   ), scope)
   yield* Effect.forkIn(instances.changes.pipe(Stream.runForEach(() => rebuild)), scope)
+  yield* Effect.forkIn(hardware.changes.pipe(
+    Stream.map(({ state }) => memoryDomainFoldFromHardware(state).key),
+    Stream.changes,
+    Stream.drop(1),
+    Stream.runForEach(() => rebuild),
+  ), scope)
 
   const reject = (slotId: SlotId, message: string) =>
     new ModelSlotMutationRejected({ slotId, message })
