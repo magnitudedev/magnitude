@@ -502,9 +502,9 @@ fn until_shutdown<S: futures_util::Stream + Send + 'static>(
 pub struct HealthResponse {
     status: &'static str,
     ready: bool,
-    /// The fields below identify the build and instance. They are absent from
-    /// an answer that did not carry the owner capability: a peer on the LAN
-    /// sees only that the service is up (see [`health`]).
+    // The fields below identify the build and instance. They are absent from
+    // an answer that did not carry the owner capability: a peer on the LAN
+    // sees only that the service is up (see `health`).
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(nullable = false)]
     version: Option<&'static str>,
