@@ -913,29 +913,22 @@
       },
       "sources": [
         {
-          "repository": "unsloth/DeepSeek-V4.1-Flash-1214-GGUF",
+          "repository": "magnitudedev/DeepSeek-V4.1-Flash-1214-GGUF",
           "variants": [
             {
               "variantId": "gguf:iq2",
-              "format": "UD-IQ2_XXS",
+              "format": "IQ2_XXS",
+              "path": "IQ2_XXS/DeepSeek-V4.1-Flash-1214-IQ2_XXS-00001-of-00006.gguf",
               "variantLabel": "IQ2",
               "quantizationAware": false
             },
             {
               "variantId": "gguf:iq3",
-              "format": "UD-IQ3_XXS",
+              "format": "IQ3_XXS",
+              "path": "IQ3_XXS/DeepSeek-V4.1-Flash-1214-IQ3_XXS-00001-of-00007.gguf",
               "variantLabel": "IQ3",
               "quantizationAware": false
-            }
-          ],
-          "projector": {
-            "path": "mmproj-BF16.gguf"
-          },
-          "license": "mit"
-        },
-        {
-          "repository": "magnitudedev/DeepSeek-V4.1-Flash-1214-GGUF",
-          "variants": [
+            },
             {
               "variantId": "gguf:mxfp4",
               "format": "MXFP4",
