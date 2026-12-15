@@ -72,7 +72,7 @@ const tomlScalar = (value: string): string => JSON.stringify(value)
 /** A line starts a statement only when the text before it is complete TOML, not inside a multi-line value. */
 const startsTomlStatement = (lines: ReadonlyArray<string>, index: number): boolean => {
   try {
-    parseToml(lines.slice(0, index).join("\n"))
+    parseToml(lines.slice(0, index).join("\n") + "\n")
     return true
   } catch {
     return false
