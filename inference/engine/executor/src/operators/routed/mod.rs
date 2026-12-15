@@ -19,24 +19,16 @@
 //! 5. a latent operator projects the latent sum up onto `base`
 //!    (`dense_output`).
 
-pub(crate) mod fused_graph;
-pub(crate) mod graph;
-pub(crate) mod grouped;
-pub(crate) mod split;
-pub(crate) mod streamed;
-
 use crate::error::PlanError;
-use crate::programs::graph::facts::Numbers;
-use seismic::Argument;
 use crate::{DenseScales, RoutedBinding, ScalableWeight, SublayerTail};
 use magnitude_family_contracts::{
     ActivationFunction, Decoder, ExpertSelection, FeedForwardUp, GluLimit, Operator, OutputForm,
     RouteNormalization, RoutedFfn, RouterInput, ScoreFunction, SharedExpert, SharedExpertGate,
     WeightKind,
 };
-use seismic::{Dim, Element};
+use seismic::Element;
 
-use super::dense_ffn::activation_code_for;
+use super::dense_ffn::activation_code;
 
 /// An expansion's form, activation code and clamp.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -44,7 +36,7 @@ pub struct Expansion {
     /// Gated (`act(gate) · up`) or up-only (`act(up)`).
     pub gated: bool,
     pub activation: i32,
-    /// The gated expansion's clamp or SITU softcap (`glu`'s, its entries' LB).
+    /// The gated expansion's hard clamp or paired SITU softcap.
     pub limit: Option<GluLimit>,
 }
 
@@ -52,140 +44,15 @@ impl Expansion {
     pub(crate) fn of(up: &FeedForwardUp) -> Self {
         Self {
             gated: up.gate().is_some(),
-            activation: activation_code_for(up),
+            activation: activation_code(up.activation()),
             limit: up.limit(),
         }
     }
-
-    /// What its graph branches on: its form and clamp (the clamp sets its
-    /// entries' `LB` static).
-    pub(crate) fn form(self) -> ExpansionForm {
-        ExpansionForm { gated: self.gated, limit: self.limit }
-    }
-
-    /// Its activation code as a number, which reaches only its entries'
-    /// `activation` argument.
-    pub(crate) fn activation_number(self) -> u64 {
-        crate::operators::code(self.activation)
-    }
 }
 
-/// An [`Expansion`]'s structure: gated or up-only, and its clamp. Its
-/// activation code is a number of its graph.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct ExpansionForm {
-    pub gated: bool,
-    pub limit: Option<GluLimit>,
-}
-
-/// Per-rank Expert Ownership (E-split) filter bindings for a routed layer:
-/// keeps global `E` for routing and preserves global expert IDs in `[start, end)`
-/// (remapping to local `[0, end - start)` when `rebase` is true for physically
-/// sliced resident stacks, or preserving global IDs when `rebase` is false for
-/// streamed expert banks), mapping unowned experts to `-1`.
-pub(crate) struct OwnedExperts<'a, G: crate::programs::graph::draft::GraphDraft + 'a> {
-    pub start: u64,
-    pub end: u64,
-    pub rebase: bool,
-    pub own_routes: G::Binding<'a, magnitude_kernels::routed_own_routes::Entry>,
-}
-
-impl<'a, G: crate::programs::graph::draft::GraphDraft + 'a> OwnedExperts<'a, G> {
-    /// Mask `routes` (`[rows, selected]`) to `[self.start, self.end)`, rebasing
-    /// to local `[0, self.end - self.start)` when `self.rebase` is true or
-    /// preserving global IDs otherwise, and mapping unowned choices to `-1`.
-    pub(super) fn filter_routes(
-        self,
-        graph: &mut G,
-        rows: &Dim,
-        selected: &Dim,
-        routes: &seismic::WorkflowTensor,
-    ) -> Result<seismic::WorkflowTensor, crate::programs::graph::GraphError> {
-        Ok(graph
-            .enqueue(
-                self.own_routes,
-                &[("M", rows.clone()), ("K", selected.clone())],
-                magnitude_kernels::routed_own_routes::WorkflowArgs {
-                    routes: routes.into(),
-                    e_start: (self.start as i32).into(),
-                    e_end: (self.end as i32).into(),
-                    rebase: i32::from(self.rebase).into(),
-                },
-            )?
-            .value)
-    }
-}
-
-impl<'a, G: crate::programs::graph::draft::GraphDraft + 'a> Copy for OwnedExperts<'a, G> {}
-impl<'a, G: crate::programs::graph::draft::GraphDraft + 'a> Clone for OwnedExperts<'a, G> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
-/// Opt-in router probe configuration for building a single routed layer graph.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub(crate) struct RoutedProbeHook {
-    /// Export the router's computed `routes` (`[M, K] i32`) and `scores`/`weights`
-    /// (`[M, K] f32`) local tensors after selection.
-    pub export_routes: bool,
-    /// Bind an external `[M, K] i32` input port for `routes` and feed it to
-    /// downstream expert consumers instead of the router's computed `routes`.
-    pub force_routes: bool,
-    /// Bind an external `[M, K] f32` input port for `scores`/`weights` and feed
-    /// it to downstream combine consumers instead of the router's computed values.
-    pub force_scores: bool,
-}
-
-/// Optional graph ports and exported tensors captured while building one
-/// routed FFN graph under [`RoutedProbeHook`].
-#[derive(Clone, Default)]
-pub(crate) struct RoutedProbePorts {
-    pub forced_routes_in: Option<seismic::NativePort>,
-    pub forced_scores_in: Option<seismic::NativePort>,
-    pub routes_out: Option<seismic::WorkflowTensor>,
-    pub scores_out: Option<seismic::WorkflowTensor>,
-}
-
-/// Optionally attach external forced `routes`/`scores` ports and record the
-/// computed local `routes`/`scores` workflow tensors for export.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn apply_routed_probe<'a, G: crate::programs::graph::draft::GraphDraft + 'a, E: seismic::EntryContract + 'a>(
-    graph: &mut G,
-    entry: G::Binding<'a, E>,
-    dimensions: &[(&str, impl Clone + Into<Dim>)],
-    routes_local: &seismic::NativePort,
-    scores_local: &seismic::NativePort,
-    weights_param: &str,
-    probe: Option<RoutedProbeHook>,
-    probe_out: Option<&mut Option<RoutedProbePorts>>,
-) -> Result<(seismic::WorkflowTensor, seismic::WorkflowTensor), crate::programs::graph::GraphError> {
-    let Some(hook) = probe else {
-        return Ok((routes_local.tensor().clone(), scores_local.tensor().clone()));
-    };
-    let forced_routes_in = hook
-        .force_routes
-        .then(|| graph.port_for(entry, "routes", dimensions))
-        .transpose()?;
-    let forced_scores_in = hook
-        .force_scores
-        .then(|| graph.port_for(entry, weights_param, dimensions))
-        .transpose()?;
-    let effective_routes = forced_routes_in
-        .as_ref()
-        .map_or_else(|| routes_local.tensor().clone(), |p| p.tensor().clone());
-    let effective_scores = forced_scores_in
-        .as_ref()
-        .map_or_else(|| scores_local.tensor().clone(), |p| p.tensor().clone());
-    if let Some(slot) = probe_out {
-        *slot = Some(RoutedProbePorts {
-            forced_routes_in,
-            forced_scores_in,
-            routes_out: hook.export_routes.then(|| routes_local.tensor().clone()),
-            scores_out: hook.export_routes.then(|| scores_local.tensor().clone()),
-        });
-    }
-    Ok((effective_routes, effective_scores))
+/// The row bound separating decode from grouped routed execution.
+pub(crate) fn decodes(rows: u64) -> bool {
+    rows <= magnitude_kernels::entries::constants::VERIFY_ROWS
 }
 
 /// Every static axis and numerical parameter of a general routed operator
@@ -295,203 +162,71 @@ impl GeneralRoutedShape {
             input_basis: routed.input_basis.is_some(),
         })
     }
+}
 
-    /// The operator's numbers as constant dimensions.
-    fn numbers(&self) -> GeneralRoutedNumbers {
-        crate::programs::graph::facts::constant(self.split(None).1)
-    }
+/// Single authority for whether a routed FFN form supports the CPU site
+/// (`routed_down_sited`) alongside the device decoder graph.
+///
+/// The CPU site folds misses into a hidden-width sum; forms requiring a
+/// device-side latent projection, input-basis rotation, per-expert output
+/// RMSNorm (`routed_down_norm_combine`, which has no CPU-site signal port),
+/// or shared-expert output norm cannot use the CPU site.
+pub(crate) fn supports_cpu_site(
+    latent: bool,
+    input_basis: bool,
+    expert_output_norm: bool,
+    shared_output_norm: bool,
+) -> bool {
+    !(latent || input_basis || expert_output_norm || shared_output_norm)
+}
 
-    /// The operator's topology and its numbers: every static axis apart
-    /// from its form.
-    pub(crate) fn split(
-        &self,
-        input_basis: Option<magnitude_family_contracts::RoutedInputBasis>,
-    ) -> (GeneralRoutedForm<f64>, GeneralRoutedNumbers<u64>) {
-        let (rht_seed, rht_layer) = match input_basis {
-            Some(magnitude_family_contracts::RoutedInputBasis::Rht256 { seed, layer }) => {
-                (seed, u64::from(layer))
-            }
-            None => (0, 0),
-        };
-        (
-            GeneralRoutedForm {
-                latent: self.latent,
-                experts_expansion: self.experts_expansion.form(),
-                shared: self.shared.map(|(_, expansion)| expansion.form()),
-                normalization_epsilon: f64::from(f32::from_bits(self.normalization_epsilon)),
-                scale: f64::from(f32::from_bits(self.scale)),
-                bias: self.bias,
-                media_bias: self.media_bias,
-                expert_scale: self.expert_scale,
-                router_norm: self.router_norm,
-                shared_output_norm: self
-                    .shared_output_norm_epsilon
-                    .map(|bits| f64::from(f32::from_bits(bits))),
-                expert_output_norm: self
-                    .expert_output_norm_epsilon
-                    .map(|bits| f64::from(f32::from_bits(bits))),
-                input_basis: self.input_basis,
-            },
-            GeneralRoutedNumbers {
-                hidden: self.hidden,
-                experts: self.experts,
-                selected: self.selected,
-                intermediate: self.intermediate,
-                expert_hidden: self.expert_hidden,
-                activation: self.experts_expansion.activation_number(),
-                score: crate::operators::code(self.score),
-                normalization: crate::operators::code(self.normalization),
-                rht_seed,
-                rht_layer,
-                shared: self.shared.map(|(features, expansion)| SharedExpertNumbers {
-                    features,
-                    activation: expansion.activation_number(),
-                }),
-            },
+impl GeneralRoutedShape {
+    /// Whether this routed shape supports the CPU site (`supports_cpu_site`).
+    pub(crate) fn supports_cpu_site(&self) -> bool {
+        supports_cpu_site(
+            self.latent,
+            self.input_basis,
+            self.expert_output_norm_epsilon.is_some(),
+            self.shared_output_norm_epsilon.is_some(),
         )
     }
 
-    /// [`GeneralRoutedNumbers::expert_scale_extent`] of the operator.
-    pub fn expert_scale_extent(&self, down: u64) -> u64 {
-        let (form, numbers) = (self.split(None).0, self.numbers());
-        numbers.expert_scale_extent(&form, Dim::from(down)).fixed()
+    /// The CPU site publishes a folded hidden-width sum. These forms
+    /// require a device-side projection or ordered per-choice values before
+    /// the fold. A standalone CPU arithmetic verdict cannot supply them.
+    pub(crate) fn requires_device_projection(&self) -> bool {
+        !self.supports_cpu_site()
     }
 
-    /// [`GeneralRoutedNumbers::select_dimensions`] of the operator.
-    pub fn select_dimensions(&self, rows: u64) -> [(&'static str, u64); 4] {
-        self.numbers().select_dimensions(&Dim::from(rows)).map(|(name, dim)| (name, dim.fixed()))
-    }
-
-    /// [`GeneralRoutedNumbers::expert_dimensions`] of the operator.
-    pub fn expert_dimensions(&self, rows: u64) -> [(&'static str, u64); 5] {
-        self.numbers().expert_dimensions(&Dim::from(rows)).map(|(name, dim)| (name, dim.fixed()))
-    }
-}
-
-/// What decides a general routed operator's graph beside its numbers
-/// ([`GeneralRoutedNumbers`]): every form of its [`GeneralRoutedShape`].
-/// Its reals `R`: the model's (`f64`), a key's (`RealIndex`), or its
-/// builder's arguments.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct GeneralRoutedForm<R = Argument<f64>> {
-    pub latent: bool,
-    pub experts_expansion: ExpansionForm,
-    /// The shared expert's expansion, where it has one.
-    pub shared: Option<ExpansionForm>,
-    pub normalization_epsilon: R,
-    pub scale: R,
-    pub bias: bool,
-    pub media_bias: bool,
-    pub expert_scale: bool,
-    pub router_norm: bool,
-    /// Shared expert output RMSNorm epsilon, when present.
-    pub shared_output_norm: Option<R>,
-    /// Per-expert output RMSNorm epsilon, when present.
-    pub expert_output_norm: Option<R>,
-    /// Whether online `rht256` input-basis rotation is active on routed experts.
-    pub input_basis: bool,
-}
-
-impl<R> Numbers<R> for GeneralRoutedForm<R> {
-    type Of<E> = GeneralRoutedForm<E>;
-    fn map<E>(self, f: &mut impl FnMut(R) -> E) -> GeneralRoutedForm<E> {
-        GeneralRoutedForm {
-            latent: self.latent,
-            experts_expansion: self.experts_expansion,
-            shared: self.shared,
-            normalization_epsilon: f(self.normalization_epsilon),
-            scale: f(self.scale),
-            bias: self.bias,
-            media_bias: self.media_bias,
-            expert_scale: self.expert_scale,
-            router_norm: self.router_norm,
-            shared_output_norm: self.shared_output_norm.map(&mut *f),
-            expert_output_norm: self.expert_output_norm.map(f),
-            input_basis: self.input_basis,
-        }
-    }
-}
-
-/// The numbers of a general routed operator ([`GeneralRoutedShape`]): its
-/// residual's width, experts, selected experts, expert features, the width
-/// its experts act in, the codes its entries take as arguments (the
-/// experts' activation, `routed_select`'s `score` and `normalization`), and
-/// its shared expert's.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct GeneralRoutedNumbers<D = Dim> {
-    pub hidden: D,
-    pub experts: D,
-    pub selected: D,
-    pub intermediate: D,
-    pub expert_hidden: D,
-    pub activation: D,
-    pub score: D,
-    pub normalization: D,
-    pub rht_seed: D,
-    pub rht_layer: D,
-    pub shared: Option<SharedExpertNumbers<D>>,
-}
-
-/// A shared expert's features and activation code.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct SharedExpertNumbers<D = Dim> {
-    pub features: D,
-    pub activation: D,
-}
-
-/// A form's code as a number of its graph.
-impl<D> Numbers<D> for GeneralRoutedNumbers<D> {
-    type Of<E> = GeneralRoutedNumbers<E>;
-    fn map<E>(self, f: &mut impl FnMut(D) -> E) -> GeneralRoutedNumbers<E> {
-        GeneralRoutedNumbers {
-            hidden: f(self.hidden),
-            experts: f(self.experts),
-            selected: f(self.selected),
-            intermediate: f(self.intermediate),
-            expert_hidden: f(self.expert_hidden),
-            activation: f(self.activation),
-            score: f(self.score),
-            normalization: f(self.normalization),
-            rht_seed: f(self.rht_seed),
-            rht_layer: f(self.rht_layer),
-            shared: self.shared.map(|shared| SharedExpertNumbers {
-                features: f(shared.features),
-                activation: f(shared.activation),
-            }),
-        }
-    }
-}
-
-impl GeneralRoutedNumbers {
     /// The extent of the combine's per-expert scale port (`routed_select`'s
     /// ES) given the down weight's per-expert scale extent `down`: the stored
     /// output scales' (E) where the operator has them, else `down` (plan
     /// admission refuses both at once).
-    pub fn expert_scale_extent<R>(&self, form: &GeneralRoutedForm<R>, down: Dim) -> Dim {
-        match form.expert_scale {
-            true => self.experts.clone(),
+    pub fn expert_scale_extent(&self, down: u64) -> u64 {
+        match self.expert_scale {
+            true => self.experts,
             false => down,
         }
     }
 
     /// `routed_select`'s dimensions.
-    pub fn select_dimensions(&self, rows: &Dim) -> [(&'static str, Dim); 4] {
+    pub fn select_dimensions(&self, rows: u64) -> [(&'static str, u64); 4] {
         [
-            ("M", rows.clone()),
-            ("H", self.hidden.clone()),
-            ("E", self.experts.clone()),
-            ("K", self.selected.clone()),
+            ("M", rows),
+            ("H", self.hidden),
+            ("E", self.experts),
+            ("K", self.selected),
         ]
     }
 
     /// The decode expert entries' dimensions, in the experts' width.
-    pub fn expert_dimensions(&self, rows: &Dim) -> [(&'static str, Dim); 5] {
+    pub fn expert_dimensions(&self, rows: u64) -> [(&'static str, u64); 5] {
         [
-            ("M", rows.clone()),
-            ("H", self.expert_hidden.clone()),
-            ("E", self.experts.clone()),
-            ("K", self.selected.clone()),
-            ("F", self.intermediate.clone()),
+            ("M", rows),
+            ("H", self.expert_hidden),
+            ("E", self.experts),
+            ("K", self.selected),
+            ("F", self.intermediate),
         ]
     }
 }
@@ -564,7 +299,7 @@ pub(crate) fn routed_ffn(op: &Operator) -> Option<&RoutedFfn> {
 }
 
 /// The expansion function of the fused form's experts (`is_fused`).
-pub(crate) const FUSED_ACTIVATION: i32 = magnitude_kernels::cpu_library::cpu::lib::core::functions::SILU;
+pub(crate) const FUSED_ACTIVATION: i32 = super::dense_ffn::activation_code(ActivationFunction::Silu);
 
 /// The routed form Qwen's fused entries implement: a softmax top-k router on
 /// the normalized input without bias, the plain sum normalization, SiLU-gated
@@ -592,6 +327,7 @@ pub(crate) fn is_fused(routed: &RoutedFfn) -> bool {
         && silu_gated(&routed.expert_up)
         && routed.expert_scale.is_none()
         && routed.expert_output_norm.is_none()
+        && routed.input_basis.is_none()
         && routed.latent.is_none()
         && routed.shared.as_ref().is_some_and(|shared| {
             silu_gated(&shared.up)
@@ -785,6 +521,13 @@ pub(super) fn binding(
         .transpose()?;
     let expert_up = scalable(WeightKind::ExpertUp)?;
     let expert_down = scalable(WeightKind::ExpertDown)?;
+    // A down accumulator scale must precede RMS. Moving it to the route
+    // weight changes both the denominator and the activation rounding.
+    if expert_down.scale != 0 && shape.expert_output_norm_epsilon.is_some() {
+        return Err(PlanError::Unsupported(
+            "scaled expert down projection before per-expert RMS normalization",
+        ));
+    }
     // The route's one per-expert scale port holds either.
     if expert_down.scale != 0 && shape.expert_scale {
         return Err(PlanError::Unsupported(
@@ -928,6 +671,35 @@ mod tests {
         routed.router.media_bias = Some(descriptor("exp_probs_b_vl", &[routed.experts]));
         assert_eq!(admit_media(decoder, false), Ok(()));
         assert_eq!(admit_media(decoder, true), Ok(()));
+    }
+
+    #[test]
+    fn scaled_down_cannot_move_across_expert_rms() {
+        let mut routed = deepseek41();
+        let bind = |r: &RoutedFfn, scaled| {
+            binding(
+                r,
+                &OutputForm::Residual,
+                false,
+                5120,
+                |_| Ok(Element::f32()),
+                |kind| Ok(ScalableWeight {
+                    element: Element::bf16(),
+                    scale: if scaled && kind == WeightKind::ExpertDown { r.experts } else { 0 },
+                }),
+                Element::bf16(),
+                false,
+            )
+        };
+        assert_eq!(bind(&routed, true).unwrap().scales.experts.down, routed.experts);
+        routed.expert_output_norm = Some(magnitude_family_contracts::RmsNorm {
+            weight: descriptor("exp_out_norm", &[routed.experts, 5120]),
+            epsilon: 1e-6,
+        });
+        assert!(bind(&routed, false).unwrap().expert_output_norm.is_some());
+        assert_eq!(bind(&routed, true), Err(PlanError::Unsupported(
+            "scaled expert down projection before per-expert RMS normalization",
+        )));
     }
 
     #[test]

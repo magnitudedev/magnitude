@@ -44,7 +44,7 @@
 
 #[cfg(test)]
 use crate::expert_lines::Miss;
-use crate::expert_lines::ExpertLines;
+use crate::expert_lines::{ExpertLines, HostTier};
 use crate::lines::ReadLine;
 use std::collections::HashMap;
 
@@ -176,7 +176,7 @@ impl StepInputs<'_> {
     /// and its moves (none without a host tier: the GPU reads them in place
     /// from its own memory).
     pub(crate) fn layer_service(lines: &ExpertLines, load: LayerLoad, ready: f64) -> (f64, f64) {
-        let Some(memory) = lines.host.memory else {
+        let HostTier::Discrete(discrete) = lines.host.tier else {
             return (0., 0.);
         };
         let total_misses = load.tier + load.file;
@@ -186,17 +186,17 @@ impl StepInputs<'_> {
         let schedule = lines.serve_decode_uniform(hit_ns, load.tier, load.file, load.rows, ready);
         let end_seconds = schedule.gpu_ns.max(schedule.cpu_ns) * 1e-9;
         // Host memory bounds the CPU, the link and the moves together:
-        // every miss and every moved record leaves it at `t_ram` (or the
-        // measured concurrent `t_joint` when both CPU and link read concurrently).
+        // every miss and every moved record leaves it at `memory` (or the
+        // measured concurrent `joint_memory` when both CPU and link read concurrently).
         let bus_ns = if schedule.served_cpu && schedule.link_count > 0 {
-            lines.host.contended_memory().unwrap_or(memory).get()
+            discrete.joint_memory.max(discrete.memory).get()
         } else {
-            memory.get()
+            discrete.memory.get()
         };
         let leave = (total_misses as f64 + lines.gpu.moves.records) * bus_ns * 1e-9;
         let hit = hit_ns * 1e-9;
         let link_line = if schedule.served_cpu && schedule.link_count > 0 {
-            lines.gpu.contended_link_line()
+            lines.contended_link_line()
         } else {
             lines.gpu.link
         };
@@ -213,9 +213,9 @@ impl StepInputs<'_> {
     /// or the link serves them, within it); without one its compute once
     /// its misses are whole at `ready`; `busy` the device's reads' end.
     fn finish(&self, lines: &ExpertLines, route: f64, ready: f64, tau: f64, busy: f64, service: f64) -> f64 {
-        match lines.host.memory {
-            Some(_) => self.advance(route, tau, busy) + service,
-            None => self.advance(route.max(ready), tau, busy),
+        match lines.host.tier {
+            HostTier::Discrete(_) => self.advance(route, tau, busy) + service,
+            HostTier::Unified { .. } => self.advance(route.max(ready), tau, busy),
         }
     }
 
@@ -226,7 +226,7 @@ impl StepInputs<'_> {
         match demand {
             0 => 0.,
             _ => {
-                let bytes = lines.host.record_bytes as f64;
+                let bytes = lines.host.record_bytes() as f64;
                 device.read(route, demand as f64, bytes) + lines.landed(demand, bytes * device.byte)
             }
         }
@@ -330,17 +330,17 @@ impl StepInputs<'_> {
                 (lines, hinted, wrong, demand)
             })
             .collect::<Vec<_>>();
-        let bytes = runs.iter().zip(&reads).map(|(run, &(lines, _, wrong, _))| run.layers as f64 * lines.host.record_bytes as f64 * (run.load.file as f64 + wrong)).sum::<f64>();
+        let bytes = runs.iter().zip(&reads).map(|(run, &(lines, _, wrong, _))| run.layers as f64 * lines.host.record_bytes() as f64 * (run.load.file as f64 + wrong)).sum::<f64>();
         let mut device = Device::new(self.read);
         let byte = device.byte;
         // What `count` misses of run `at`'s layer add past their reads' end.
-        let landing = |at: usize, count: u64| reads[at].0.landed(count, reads[at].0.host.record_bytes as f64 * byte);
+        let landing = |at: usize, count: u64| reads[at].0.landed(count, reads[at].0.host.record_bytes() as f64 * byte);
         let mut ready = vec![0f64; runs.len()];
         // Under a token's lead every read is issued at the step's start, in
         // layer order, wrong hints after each layer's own.
         if lead_layers.is_none() {
             for (at, &(lines, hinted, wrong, demand)) in reads.iter().enumerate() {
-                let bytes = lines.host.record_bytes as f64;
+                let bytes = lines.host.record_bytes() as f64;
                 let started = hinted + demand;
                 if started > 0 {
                     ready[at] = device.read(0., started as f64, bytes) + landing(at, started);
@@ -362,13 +362,13 @@ impl StepInputs<'_> {
                 let ahead = |device: &mut Device| match lead_layers {
                     Some(0) => {
                         let (lines, _, wrong, _) = reads[at];
-                        device.read(route, wrong, lines.host.record_bytes as f64);
+                        device.read(route, wrong, lines.host.record_bytes() as f64);
                     }
                     Some(lead) => {
                         let Some((ahead, &(lines, hinted, wrong, _))) = at.checked_add(lead).and_then(|ahead| Some((ahead, reads.get(ahead)?))) else {
                             return;
                         };
-                        let bytes = lines.host.record_bytes as f64;
+                        let bytes = lines.host.record_bytes() as f64;
                         if hinted > 0 {
                             ready[ahead] = ready[ahead].max(device.read(route, hinted as f64, bytes) + landing(ahead, hinted));
                         }
@@ -414,7 +414,7 @@ impl StepInputs<'_> {
             let lines = &self.lines[first];
             assert!(self.lines[first..first + run.layers].iter().all(|layer| layer == lines), "invariant violated: a run's layers have one line");
             first += run.layers;
-            bytes += run.layers as f64 * lines.host.record_bytes as f64 * run.load.file as f64;
+            bytes += run.layers as f64 * lines.host.record_bytes() as f64 * run.load.file as f64;
             let mut left = run.layers;
             while left > 0 {
                 let (route, queued) = (end, device.free - end);
@@ -591,8 +591,9 @@ fn distinct<K: std::hash::Hash + Eq, T>(items: impl IntoIterator<Item = (K, T, u
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::expert_lines::{GpuLines, Hits, HostLines, LandingLine, Moves, Nanoseconds, Pass, PassLine, Site};
+    use crate::expert_lines::{CpuOffload, DiscreteHost, GpuLines, Hits, HostLines, LandingLine, Nanoseconds, Pass, PassLine, Site, ZERO_RECORD_LINE};
     use crate::lines::{FileLine, RecordLine};
+    use std::num::NonZeroU64;
 
     /// A record alone in 1 ms at 2 GB/s: 2 MB records, `λ` 0.
     const READ: ReadLine = match ReadLine::new(0., 1. / 2e9) {
@@ -604,7 +605,10 @@ mod tests {
     /// of nothing.
     fn unified() -> ExpertLines {
         let none = PassLine { weights: Nanoseconds::try_from(0).unwrap(), row: Nanoseconds::try_from(0).unwrap() };
-        ExpertLines { host: HostLines { cpu: None, memory: None, joint_memory: None, landing: None, record_bytes: 2_000_000 }, gpu: GpuLines { link: none, resident: none, moves: Moves::NONE, baseline_dma: None, contended_link: None } }
+        ExpertLines {
+            host: HostLines::unified(ZERO_RECORD_LINE, NonZeroU64::new(2_000_000).unwrap()),
+            gpu: GpuLines::unified(none),
+        }
     }
 
     fn landed_host() -> FileLine {
@@ -612,9 +616,21 @@ mod tests {
     }
 
     fn landed_line(landing: LandingLine) -> ExpertLines {
-        let mut landed = unified();
-        landed.host.landing = Some(landing);
-        landed
+        let none = PassLine { weights: Nanoseconds::try_from(0).unwrap(), row: Nanoseconds::try_from(0).unwrap() };
+        let record = NonZeroU64::new(2_000_000).unwrap();
+        match landing {
+            LandingLine::Device(convert) => ExpertLines {
+                host: HostLines::unified(convert, record),
+                gpu: GpuLines::unified(none),
+            },
+            LandingLine::Host(file) => ExpertLines {
+                host: HostLines::discrete(
+                    DiscreteHost::uncontended(CpuOffload::Disabled, Nanoseconds::try_from(0).unwrap(), none.weights, file),
+                    record,
+                ),
+                gpu: GpuLines::new(none, none),
+            },
+        }
     }
 
     fn load(file: u64, recall: f64) -> LayerLoad {
@@ -673,7 +689,7 @@ mod tests {
     /// read in place waits behind them, so the CPU takes it.
     #[test]
     fn the_links_moves_are_a_term_of_the_run() {
-        let lines = [ExpertLines::reference(2_000_000).moving(Some((10e-3, 0.))); 4];
+        let lines = [ExpertLines::reference(2_000_000).moving((10e-3, 0.)); 4];
         let token = inputs(&lines, Lead::Token, 1.);
         let quiet = runs(&[load(0, 1.); 4]);
         let run = token.run([(&quiet[..], 1)]);
@@ -681,7 +697,7 @@ mod tests {
         close(run.link, 40e-3);
         close(run.total, 40e-3);
         let tier = LayerLoad { tier: 1, ..load(0, 1.) };
-        let served = ExpertLines::reference(2_000_000).moving(Some((10e-3, 0.))).serve(Pass::Decode, &[Hits { experts: 7., rows: 1. }], &[Miss { rows: 1., ready_seconds: 0. }]);
+        let served = ExpertLines::reference(2_000_000).moving((10e-3, 0.)).serve(Pass::Decode, &[Hits { experts: 7., rows: 1. }], &[Miss { rows: 1., ready_seconds: 0. }]);
         assert_eq!(served.sites, [Site::Cpu]);
         close(token.run([(&runs(&[tier; 4])[..], 1)]).link, 40e-3);
     }
@@ -806,9 +822,8 @@ mod tests {
             Cell { compute: 13.54e-3, head: 0.87e-3, latency: 0.284e-3, rate: 2.57e9, sustained: 2.78e9, landing: (0.052e-3, 0.052e-3), misses: 83.7, recall: 0.41, precision: 0.62, lead: 1.42, measured: 77.0e-3 },
         ];
         for cell in cells {
-            let mut line = unified();
-            line.host.record_bytes = 1_900_544;
-            line.host.landing = Some(LandingLine::Host(FileLine { landing: RecordLine::new(cell.landing.0, cell.landing.1).unwrap() }));
+            let mut line = landed_line(LandingLine::Host(FileLine { landing: RecordLine::new(cell.landing.0, cell.landing.1).unwrap() }));
+            line.host.record_bytes = NonZeroU64::new(1_900_544).unwrap();
             let lines = [line; 40];
             let step = StepInputs {
                 compute: cell.compute,
@@ -876,8 +891,9 @@ mod tests {
     #[test]
     fn service_matches_expert_lines_serve_for_uniform_misses() {
         let base = ExpertLines::reference(ExpertLines::REFERENCE_RECORD);
-        let moving = base.moving(Some((100e-6, 0.5)));
-        let unsited = ExpertLines { host: HostLines { cpu: None, ..base.host }, ..base };
+        let moving = base.moving((100e-6, 0.5));
+        let mut unsited = base;
+        unsited.host.as_discrete_mut().unwrap().cpu = CpuOffload::Disabled;
         for lines in [base, moving, unsited] {
             let layer_lines = [lines];
             let step_in = inputs(&layer_lines, Lead::Layers(0.), 1.);
@@ -891,7 +907,7 @@ mod tests {
                 misses.extend(std::iter::repeat_n(Miss { rows: layer_load.rows, ready_seconds: ready }, file as usize));
                 let served = lines.serve(Pass::Decode, &[Hits { experts: hits_experts, rows: layer_load.rows }], &misses);
 
-                let memory = lines.host.memory.unwrap().get();
+                let memory = lines.host.as_discrete().unwrap().memory.get();
                 let hit = hits_experts * lines.gpu.resident.nanoseconds(layer_load.rows) * 1e-9;
                 let leave = (total_misses as f64 + lines.gpu.moves.records) * memory * 1e-9;
                 let expected_service = (served.end_seconds.max(leave) - hit).max(0.);

@@ -494,7 +494,7 @@ fn a_cut_of_a_whole_banks_reserve_keeps_resident_layers_whole() {
     let conveying = Conveying::of(4);
     let tier = 2 * EXPERTS as u32 + RESERVE;
     let harness = lending_bank("whole-reserve-cut", EXPERTS, 2 * EXPERTS as u64, 2, STAGING, conveying, tier, Placer::Bank, false, 0, true);
-    let whole = |layer: usize| harness.layers[layer].5.load(constants::POLICY_WHOLE as usize);
+    let whole = |layer: usize| harness.layers[layer].5.load(magnitude_kernels::entries::constants::POLICY_WHOLE as usize);
     assert!((0..2).all(|layer| whole(layer) == 1), "a bank imported whole is resident");
     let shared = harness.watcher.shared().clone();
     let candidates = Candidates { shallowest: 20, deepest: 20, records: Box::new(|slots| vec![slots]) };
@@ -522,8 +522,8 @@ fn evicting_one_layer_in_a_pooled_bank_keeps_disjoint_whole_layers_resident() {
     // Reserve is 2, K = 2 (`reserve + K = 4`), so 1 partial layer (7 records) leaves >= 4 evictable records.
     let total = 4 * EXPERTS as u32;
     let harness = lending_bank("per-layer-shrink", EXPERTS, total as u64, 4, STAGING, conveying, total, Placer::Bank, false, 0, true);
-    let whole = |layer: usize| harness.layers[layer].5.load(constants::POLICY_WHOLE as usize);
-    let resolved = |layer: usize| harness.layers[layer].5.load(constants::POLICY_RESOLVED as usize);
+    let whole = |layer: usize| harness.layers[layer].5.load(magnitude_kernels::entries::constants::POLICY_WHOLE as usize);
+    let resolved = |layer: usize| harness.layers[layer].5.load(magnitude_kernels::entries::constants::POLICY_RESOLVED as usize);
     assert!((0..4).all(|layer| whole(layer) == 1 && resolved(layer) == 1), "all 4 layers start whole");
 
     // Touch layers 0, 1, 2 so layer 3 is coldest and evicted first by the shrink.
@@ -567,8 +567,8 @@ fn partial_pooled_store_keeps_policy_resolved_clear_for_non_home_full_layer() {
     // 2 layers of 8 experts each = 16 experts, but store only holds 14 records
     // (partial bank, never whole).
     let harness = lending("partial-resolved", EXPERTS, 14, 2, STAGING, DECODE, 14, Placer::Bank, false);
-    let whole = |layer: usize| harness.layers[layer].5.load(constants::POLICY_WHOLE as usize);
-    let resolved = |layer: usize| harness.layers[layer].5.load(constants::POLICY_RESOLVED as usize);
+    let whole = |layer: usize| harness.layers[layer].5.load(magnitude_kernels::entries::constants::POLICY_WHOLE as usize);
+    let resolved = |layer: usize| harness.layers[layer].5.load(magnitude_kernels::entries::constants::POLICY_RESOLVED as usize);
 
     // Land all 8 experts of layer 1 (records will be assigned sequentially from 0..8,
     // NOT layer 1's home 8..16), while layer 0 remains empty.

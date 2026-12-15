@@ -4,8 +4,8 @@
 //! test chooses ([`Watch::look`]), so the host's load is never its input;
 //! one test runs the thread.
 
+use crate::experts::layout::{MailboxTable, ScratchRequest};
 use super::*;
-use magnitude_kernels::SlotTable;
 use seismic::{BackendName, Devices, Element, Tensor};
 use magnitude_cost_model::ReadLine;
 use crate::watched::VolumeBound;
@@ -17,7 +17,7 @@ const PIECE: u64 = 128 << 10;
 use std::path::Path;
 use std::sync::mpsc;
 
-fn slots(table: SlotTable) -> ExchangeTable {
+fn slots(table: MailboxTable) -> ExchangeTable {
     let device = crate::test_support::open_backend(&Devices::discover(&[]).unwrap(), BackendName::Cpu).unwrap();
     ExchangeTable::new(Tensor::shared(&seismic::Charges::tally(&device), Element::i32(), &[table.words()]).unwrap(), table, &super::super::Pulse::new()).unwrap()
 }
@@ -74,7 +74,7 @@ fn a_read_that_never_ends_trips_with_no_read_line() {
         }) as Box<dyn Fn() -> Reads + Send>
     };
     let unanswered = || {
-        let slots = slots(SlotTable::file(4, 2));
+        let slots = slots(MailboxTable::file(4, 2));
         slots.request(6, 0);
         vec![Watched { kind: Kind::File, layer: 3, slots }]
     };
@@ -98,7 +98,7 @@ fn a_read_that_never_ends_trips_with_no_read_line() {
 fn the_watchdogs_thread_trips_with_its_report_and_stops_when_dropped() {
     let limit = Duration::from_millis(20);
     let start = |ended: Ended| {
-        let slots = slots(SlotTable::file(4, 2));
+        let slots = slots(MailboxTable::file(4, 2));
         slots.request(6, 0);
         let (tripped, report) = mpsc::channel();
         let watchdog = Watchdog::start(
@@ -130,9 +130,8 @@ fn an_unanswered_lane_of_each_kind_trips_with_its_report() {
     let (limit, began) = (Duration::from_millis(50), Instant::now());
     let bounds = bounds(limit, volumes(1e-3));
     for (kind, table, lane) in [
-        (Kind::File, SlotTable::file(4, 2), 0),
-        (Kind::Site, SlotTable::site(2, 4), 0),
-        (Kind::Scratch, SlotTable::scratch(4, 3), constants::ROUND_LANE(1)),
+        (Kind::File, MailboxTable::file(4, 2), 0),
+        (Kind::Scratch, MailboxTable::scratch(4, 3), ScratchRequest::round(1)),
     ] {
         let slots = slots(table);
         // Step 6 requests the lane and is never answered; step 5's request
@@ -158,7 +157,7 @@ fn an_unanswered_lane_of_each_kind_trips_with_its_report() {
 fn a_violation_stored_by_a_kernel_trips_at_once_with_its_message() {
     let (limit, began) = (Duration::from_secs(10), Instant::now());
     let bounds = bounds(limit, volumes(1e-3));
-    let slots = slots(SlotTable::file(4, 2));
+    let slots = slots(MailboxTable::file(4, 2));
     slots.request(6, 0);
     let mut watch = watch(vec![Watched { kind: Kind::File, layer: 3, slots }], Box::new(|| Park::Clear), Box::new(|_| false), Box::new(idle), began);
     assert!(watch.look(began + limit / 10, &bounds).is_none(), "tripped with nothing wrong");
@@ -183,7 +182,7 @@ fn a_lane_whose_read_is_in_flight_trips_only_past_its_volumes_bound() {
     let (limit, began) = (Duration::from_millis(30), Instant::now());
     let period = limit / 10;
     let unanswered = || {
-        let slots = slots(SlotTable::file(4, 2));
+        let slots = slots(MailboxTable::file(4, 2));
         slots.request(6, 0);
         vec![Watched { kind: Kind::File, layer: 3, slots }]
     };
@@ -243,9 +242,9 @@ fn a_lane_whose_read_is_in_flight_trips_only_past_its_volumes_bound() {
 #[test]
 fn only_a_lane_the_device_waits_on_trips() {
     let (limit, began) = (Duration::from_millis(20), Instant::now());
-    let scratch = slots(SlotTable::scratch(4, 2));
-    scratch.request(1, constants::SCRATCH_ASK);
-    let file = slots(SlotTable::file(4, 2));
+    let scratch = slots(MailboxTable::scratch(4, 2));
+    scratch.request(1, ScratchRequest::ASK);
+    let file = slots(MailboxTable::file(4, 2));
     file.request(2, 0);
     file.answer(2, 0, true);
     file.request(3, 0);
@@ -315,7 +314,7 @@ fn idle_watchdog_parks_until_active_without_polling() {
     let events = Arc::new(Events::default());
     let is_active = Arc::new(AtomicBool::new(false));
     let looks_count = Arc::new(AtomicUsize::new(0));
-    let slots = slots(SlotTable::file(4, 2));
+    let slots = slots(MailboxTable::file(4, 2));
     let (tripped, report) = mpsc::channel();
     let watchdog = Watchdog::start(
         vec![Watched { kind: Kind::File, layer: 0, slots: slots.clone() }],

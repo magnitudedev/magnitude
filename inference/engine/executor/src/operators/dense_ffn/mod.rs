@@ -2,8 +2,6 @@
 //! `dense_expand` computes, their activation codes, weight roles and program
 //! binding.
 
-pub(crate) mod graph;
-
 use super::{PlanError, WeightPush, tail};
 use crate::{DenseBinding, DenseScales, ScalableWeight};
 use magnitude_family_contracts::{
@@ -31,24 +29,11 @@ pub(super) fn admit(dense: &DenseFfn) -> Result<(), PlanError> {
 
 /// The feed-forward entries' `activation` code: 0 SiLU, 1 GELU-tanh,
 /// 2 ReLU².
-pub(crate) fn activation_code(function: ActivationFunction) -> i32 {
+pub(crate) const fn activation_code(function: ActivationFunction) -> i32 {
     match function {
         ActivationFunction::Silu => 0,
         ActivationFunction::GeluTanh => 1,
         ActivationFunction::ReluSquared => 2,
-    }
-}
-
-/// The feed-forward entries' `activation` code for a [`FeedForwardUp`]:
-/// 3 (SITU) when `GluLimit::Softcap` is active, else [`activation_code`].
-pub(crate) fn activation_code_for(up: &FeedForwardUp) -> i32 {
-    if matches!(
-        up.limit(),
-        Some(magnitude_family_contracts::GluLimit::Softcap { .. })
-    ) {
-        3
-    } else {
-        activation_code(up.activation())
     }
 }
 
@@ -94,7 +79,7 @@ pub(super) fn binding(
     );
     Ok(DenseBinding {
         features: dense.intermediate,
-        function: activation_code_for(&dense.up),
+        function: activation_code(dense.up.activation()),
         limit: dense.up.limit(),
         norm: lookup(WeightKind::InputNorm)?,
         gate: gate.map(|gate| gate.element),

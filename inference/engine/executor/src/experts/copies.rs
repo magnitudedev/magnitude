@@ -1,23 +1,9 @@
-//! Unified device transfer plane (`Copies`) built on `seismic_io::IoPlane`:
+//! Expert transfers for demand, prefill, speculative staging, promotion and write-back.
 //!
-//! Owns **every** `CopyEngineH2D` and `CopyEngineD2H` submission on the
-//! device's transfer queue (`seismic::Transfer`) — both background/prefill
-//! batches (`LinkMover`, `Scratch`) AND synchronous `Blocking` decode demand
-//! misses (`ExpertTransport::land_decode_misses`) — through ONE `IoPlane`
-//! `CoupledSet` admission owner:
-//!
-//! - **Zero competing authorities:** `Copies`'s old private `waiting` queue
-//!   and hardcoded `MAX_RUNNING = 2` are deleted. `IoPlane` owns priority
-//!   ordering (`ScheduleKey`), `reprice`, `cancel`, `Blocking` preemption
-//!   across coupled `HostDdr` + `PcieRoot`, knee cap, and residual speculative
-//!   service-time bounding (`τ_hol`).
-//! - **Four-state issue boundary (`Queued -> Submitting -> Issued -> Retired | Quarantined`):**
-//!   All `IoPlane` and `Copies` locks are released before entering
-//!   `Transfer::copy` / `Transfer::copy_synced`. Definite pre-issue refusals
-//!   roll back credits immediately; ambiguous/partial failures transition to
-//!   `Quarantined` and retain backing tensors until explicit teardown.
-//! - **Shadow quote telemetry:** `Copies::shadow_quote_h2d()` reads
-//!   `IoPlane::quote()` lock-free (~35 ns) for read-only contention telemetry.
+//! The shared `IoPlane` orders work and accounts for link and bus contention.
+//! Each `Copies` owns the payloads and completion queue for one issuer. Driver
+//! calls run outside both locks. Definite pre-issue refusals return credits
+//! immediately. Ambiguous failures retain backing tensors until teardown.
 
 use super::events::Events;
 use super::transport::{ExpertTransport, ScratchGenId, TransferId};
@@ -25,18 +11,17 @@ use seismic::{Tensor, Transfer, TransferError, TransferItem, TransferRun, Transf
 use seismic_io::{
     global_plane, BatchCompatibility, BatchId, BufferLease, GlobalUrgency, IoPlane, LinkId,
     OwnerTag, PhysicalOpId, PlacementRequirement, PriorityClass, ScheduleKey, TransferHandle,
-    TransferQuote, TransferRequest, BUS_HOST_DDR, BUS_PCIE_ROOT, DOMAIN_DEVICE_VRAM,
+    TransferRequest, DOMAIN_DEVICE_VRAM,
     DOMAIN_HOST_RAM, LINK_COPY_D2H, LINK_COPY_H2D, LINK_STORAGE_NVME,
 };
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-/// `IoPlane` Link ID for Host RAM -> Device VRAM DMA (`PrefillFill`, `Stage`,
-/// `Promote`, and synchronous `Blocking` decode demand).
+/// Host RAM to device VRAM for prefill, staging and promotion.
 pub(in crate::experts) const LINK_H2D: LinkId = LINK_COPY_H2D;
 
 /// `IoPlane` Link ID for Device VRAM -> Host RAM write-back DMA (`WriteBack`).
@@ -49,65 +34,6 @@ const VRAM_DOMAIN: seismic_io::DomainId = DOMAIN_DEVICE_VRAM;
 /// whether the load stopped: a bound, not a latency, as the batch's
 /// completion ends the wait.
 const BOUND: Duration = Duration::from_millis(50);
-
-/// Derive per-issuer-turn `(max_bytes, max_service_s)` batch caps directly
-/// from `IoPlane`'s probed `LinkCurve` (`due_depth_bytes`, `peak_bps`,
-/// `tau_hol_s`), eliminating duplicate hardcoded batch limits.
-fn issuer_batch_caps_from_curve(curve: Option<seismic_io::LinkCurve>) -> (u64, f64) {
-    match curve {
-        Some(c) => {
-            let max_bytes = c.due_depth_bytes.max(1);
-            let burst_s = if c.peak_bps.is_finite() && c.peak_bps > 0.0 {
-                max_bytes as f64 / c.peak_bps
-            } else {
-                0.0
-            };
-            let max_service_s = burst_s.max(c.tau_hol_s(c.latency_s)).max(1e-6);
-            (max_bytes, max_service_s)
-        }
-        None => (u64::MAX, f64::INFINITY),
-    }
-}
-
-/// Derive the wait bound for `copy_synced` batches (which omit host callbacks
-/// so compute waits via hardware events) from the link's measured `tau_hol_s`
-/// (`2 * latency_s`, clamped within `[1 µs, BOUND]`).
-fn synced_wait_bound_from_curve(curve: Option<seismic_io::LinkCurve>) -> Duration {
-    match curve {
-        Some(c) => {
-            let secs = c.tau_hol_s(c.latency_s);
-            if secs.is_finite() && secs > 0.0 {
-                Duration::from_secs_f64(secs.clamp(1e-6, BOUND.as_secs_f64()))
-            } else {
-                BOUND
-            }
-        }
-        None => BOUND,
-    }
-}
-
-#[cfg(test)]
-mod curve_cap_tests {
-    use super::*;
-
-    #[test]
-    fn issuer_caps_and_synced_wait_derive_from_link_curve() {
-        let gen5 = seismic_io::LinkCurve {
-            latency_s: 5.0e-6,
-            peak_bps: 50.0e9,
-            knee_bytes: 4 << 20,
-            due_depth_bytes: 32 << 20,
-            max_in_flight_ops: 8,
-            alignment_bytes: 256,
-            uncertainty_rel: 0.02,
-        };
-        let (max_bytes, max_service_s) = issuer_batch_caps_from_curve(Some(gen5));
-        assert_eq!(max_bytes, 32 << 20);
-        assert!((max_service_s - (32u64 << 20) as f64 / 50.0e9).abs() < 1e-12);
-        let synced = synced_wait_bound_from_curve(Some(gen5));
-        assert_eq!(synced, Duration::from_micros(10));
-    }
-}
 
 /// One run of a batch (`seismic::TransferRun`): `bytes` from `source` at
 /// `source_offset` to `destination` at `destination_offset`, held by the
@@ -149,6 +75,7 @@ fn batch_bytes(items: &[BatchItem]) -> u64 {
 /// `seismic_io::ScheduleKey` (`Blocking` / `Prefetch` / `Background`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(in crate::experts) enum TransferPriority {
+    Demand,
     PrefillFill,
     WriteBack,
     Promote,
@@ -160,14 +87,14 @@ impl TransferPriority {
     fn link(self) -> LinkId {
         match self {
             Self::WriteBack => LINK_D2H,
-            Self::PrefillFill | Self::Promote | Self::Stage { .. } => LINK_H2D,
+            Self::Demand | Self::PrefillFill | Self::Promote | Self::Stage { .. } => LINK_H2D,
         }
     }
 
     /// Convert to a total-ordered, NaN-free `seismic_io::ScheduleKey`.
     fn to_schedule_key(self, seq: u64) -> ScheduleKey {
         match self {
-            Self::PrefillFill => ScheduleKey::blocking(GlobalUrgency(0), 0, 0, seq),
+            Self::Demand | Self::PrefillFill => ScheduleKey::blocking(GlobalUrgency(0), 0, 0, seq),
             // Background VRAM->Host eviction (`LINK_D2H`) is high urgency on D2H
             // without tripping cross-link `Blocking` preemption on `LINK_STORAGE_NVME`.
             Self::WriteBack => ScheduleKey::streaming(GlobalUrgency(0), 0, 0, seq),
@@ -191,59 +118,46 @@ pub(in crate::experts) struct PrefillBatch {
     pub window: u64,
     pub generation: ScratchGenId,
     pub publish_sync: bool,
-    /// Optional upstream `NativeQueue::Fill` fence (`routed_round`) that this
+    /// Optional upstream fill queue fence that this
     /// transfer batch must wait on via `Transfer::copy_after` (e.g. before
     /// copying GPU-converted `ScratchRing -> Bank` seeds).
     pub wait_after: Option<TransferSync>,
-    /// Optional additional `NativeQueue::Fill` fence to publish alongside this
+    /// Optional additional fill queue fence to publish alongside this
     /// batch's own `TransferSync` when `publish_sync` is true and `wait_after`
     /// was not already chained onto the transfer stream.
     pub extra_sync: Option<TransferSync>,
 }
 
-/// RAII guard for one synchronous `Blocking` decode demand DMA batch issued
-/// through [`Copies::issue_decode_demand`] on the shared [`IoPlane`].
-///
-/// - Calling [`Self::retire`] transitions `Issued -> Retired` on `IoPlane`,
-///   crediting exact wire/bus bytes once `DecodeBack` retires (or after DMA
-///   wait on abort).
-/// - Calling [`Self::quarantine`] (or dropping without explicit retirement)
-///   transitions `Issued -> Quarantined` on `IoPlane`.
-pub(in crate::experts) struct DemandFlightGuard {
-    plane: Arc<IoPlane>,
-    batch_id: BatchId,
-    _handle: TransferHandle,
-    settled: bool,
-}
+/// Process-unique, so a different queue cannot accept a stale local index.
+/// A ticket is retired by its single settlement owner or by cancellation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(in crate::experts) struct CopyTicket(std::num::NonZeroU64);
 
-impl DemandFlightGuard {
-    pub(in crate::experts) fn retire(mut self) {
-        if !self.settled {
-            self.settled = true;
-            self.plane.retire_issued(self.batch_id);
-        }
+impl CopyTicket {
+    fn new() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .expect("copy ticket space exhausted");
+        Self(std::num::NonZeroU64::new(id).expect("copy ticket starts at one"))
     }
 
-    pub(in crate::experts) fn quarantine(mut self, reason: &str) {
-        if !self.settled {
-            self.settled = true;
-            self.plane.quarantine_batch(self.batch_id, reason);
-        }
+    #[cfg(test)]
+    pub(in crate::experts) fn fixture(id: u64) -> Self {
+        Self(std::num::NonZeroU64::new(u64::MAX - id).unwrap())
     }
 }
 
-impl Drop for DemandFlightGuard {
-    fn drop(&mut self) {
-        if !self.settled {
-            self.settled = true;
-            self.plane
-                .quarantine_batch(self.batch_id, "DemandFlightGuard dropped without explicit retirement");
-        }
-    }
+enum TicketState {
+    Waiting(PhysicalOpId),
+    Submitted,
+    Landed,
+    Refused(String),
+    // Device-use fences on the tensors govern retirement after queue teardown.
+    Quarantined { _items: Vec<BatchItem> },
 }
 
 struct QueuedPayload {
-    ticket: u64,
+    ticket: CopyTicket,
     items: Vec<BatchItem>,
     stage_transfer: Option<TransferId>,
     prefill: Option<PrefillBatch>,
@@ -252,19 +166,35 @@ struct QueuedPayload {
 
 /// In-flight batch metadata: ticket, completion value, `IoPlane` batch id,
 /// subscriber handle, held items, optional tracked `ExpertTransport` transfer
-/// id, and whether it was issued synced.
+/// id.
 struct RunningBatch {
-    ticket: u64,
+    ticket: CopyTicket,
     value: u64,
     batch_id: BatchId,
     _handle: TransferHandle,
     items: Vec<BatchItem>,
     stage_transfer: Option<TransferId>,
-    synced: bool,
 }
 
-/// The device's unified transfer plane, shared by `LinkMover`, `Scratch`, and
-/// `ExpertTransport::land_decode_misses`.
+/// Refusal permits a reservation to be returned. A failed submission or
+/// wait does not prove that the device has stopped touching either end.
+#[derive(Debug, PartialEq, Eq)]
+pub(in crate::experts) enum CopyFailure {
+    Inactive,
+    Refused(String),
+    Quarantined(String),
+}
+
+impl std::fmt::Display for CopyFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Inactive => f.write_str("foreign or retired copy ticket"),
+            Self::Refused(reason) | Self::Quarantined(reason) => f.write_str(reason),
+        }
+    }
+}
+
+/// Queued transfers for one issuer sharing the process-wide admission ledger.
 #[derive(Clone)]
 pub(in crate::experts) struct Copies {
     inner: Arc<Inner>,
@@ -280,83 +210,80 @@ struct Inner {
     _blocking_cleared_guard: seismic_io::BlockingClearedHookGuard,
     transfer: Transfer,
     events: Arc<Events>,
-    /// Non-owning handle back to the owning `ExpertTransport` so attaching
-    /// `Copies` into `DecodeDmaState::shared_copies` never forms an
-    /// `ExpertTransport <-> Copies` reference cycle that leaks `Stores` and
-    /// `PoolClass::Records(rank)` pools on teardown.
-    transport: Option<Weak<ExpertTransport>>,
-    next_ticket: AtomicU64,
+    /// Completion callbacks must not extend the lifetime of expert storage.
+    transport: Weak<ExpertTransport>,
     state: Mutex<State>,
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        // Only unmanaged plane reservations belong to this owner. The
+        // tensors below retain their own storage and device-use fences.
+        self.plane.teardown_quarantined_for_owner(self.owner);
+    }
 }
 
 #[derive(Default)]
 struct State {
-    /// Highest ticket posted so far (for diagnostics/tests).
+    /// Number of batches posted by this queue.
     posted: u64,
     /// Queued payloads keyed by `PhysicalOpId` (scheduling/order/preemption is
     /// owned exclusively by `IoPlane`).
     queued_by_op: HashMap<PhysicalOpId, QueuedPayload>,
-    /// Index `ticket -> PhysicalOpId` for `reprice` / `cancel` / `is_begun`.
-    ticket_to_op: HashMap<u64, PhysicalOpId>,
+    /// Live tickets, including completed batches awaiting settlement.
+    tickets: HashMap<CopyTicket, TicketState>,
     /// Currently submitting batch `(ticket, started_at)` for diagnostics.
-    issuing: Option<(u64, std::time::Instant)>,
+    issuing: Option<(CopyTicket, std::time::Instant)>,
     /// Highest ticket issued so far (for diagnostics).
     issued: u64,
     /// Issued batches awaiting hardware completion in stream order.
     running: VecDeque<RunningBatch>,
-    /// Batches refused before issue, by ticket.
-    refused: BTreeMap<u64, String>,
     /// Poisoned prefill generations (refused partial/final batch).
     poisoned_generations: HashMap<ScratchGenId, String>,
     /// Cancelled batches' items deferred to drop on the issuer thread (outside
     /// `residency` and `NoBlockingAllocationGuard`).
     cancelled: Vec<Vec<BatchItem>>,
-    /// Backing items of `Quarantined` batches retained permanently until teardown.
-    quarantined_items: Vec<Vec<BatchItem>>,
     /// Terminal queue fault (after ambiguous/partial failure or wait fault).
     fault: Option<String>,
+    stopped: bool,
 }
 
 impl State {
+    fn closed(&self) -> Option<&str> {
+        self.fault.as_deref()
+            .or_else(|| self.stopped.then_some("copy issuer stopped"))
+    }
+
     fn flight(&self) -> usize {
         self.queued_by_op.len() + usize::from(self.issuing.is_some()) + self.running.len()
+            + self.fault.as_ref().map_or(0, |_| {
+                self.tickets.values().filter(|t| matches!(t, TicketState::Quarantined { .. })).count()
+            })
     }
 
-    fn is_waiting(&self, ticket: u64) -> bool {
-        self.ticket_to_op.contains_key(&ticket)
-    }
-
-    fn is_in_flight(&self, ticket: u64) -> bool {
-        self.is_waiting(ticket)
-            || self.issuing.is_some_and(|(t, _)| t == ticket)
-            || self.running.iter().any(|b| b.ticket == ticket)
+    fn waiting(&self, ticket: CopyTicket) -> Option<PhysicalOpId> {
+        match self.tickets.get(&ticket) {
+            Some(TicketState::Waiting(op)) => Some(*op),
+            _ => None,
+        }
     }
 }
 
 impl Copies {
-    pub fn new(transfer: Transfer, events: Arc<Events>) -> Self {
-        Self::with_plane(IoPlane::new_default(), transfer, events, None)
-    }
-
-    /// Production constructor: shares the process-wide `seismic_io::global_plane()`
-    /// so Storage (`NvmeDirect`) and CopyEngine (`CopyEngineH2D`/`D2H`) share
-    /// the exact same `CoupledSet` (`HostDdr` + `PcieRoot`) admission owner.
-    ///
-    /// Takes a [`Weak`] reference to `ExpertTransport` so `DecodeDmaState`
-    /// owning a strong `Copies` (`shared_copies`) stays strictly acyclic.
+    /// Storage and copy queues coordinate pending demand on the same ledger.
     pub fn with_transport(transfer: Transfer, events: Arc<Events>, transport: Weak<ExpertTransport>) -> Self {
-        Self::with_plane(Arc::clone(global_plane()), transfer, events, Some(transport))
+        Self::with_plane(Arc::clone(global_plane()), transfer, events, transport)
     }
 
-    pub fn with_plane(
+    fn with_plane(
         plane: Arc<IoPlane>,
         transfer: Transfer,
         events: Arc<Events>,
-        transport: Option<Weak<ExpertTransport>>,
+        transport: Weak<ExpertTransport>,
     ) -> Self {
         let owner = OwnerTag(NEXT_COPIES_OWNER.fetch_add(1, Ordering::Relaxed));
         let weak_events = Arc::downgrade(&events);
-        let blocking_cleared_guard = plane.register_blocking_cleared_hook(
+        let blocking_cleared_guard = plane.register_issuer_wake(
             LINK_H2D,
             Arc::new(move || {
                 if let Some(ev) = weak_events.upgrade() {
@@ -372,7 +299,6 @@ impl Copies {
                 transfer,
                 events,
                 transport,
-                next_ticket: AtomicU64::new(1),
                 state: Mutex::default(),
             }),
         }
@@ -383,115 +309,8 @@ impl Copies {
         &self.inner.plane
     }
 
-    /// Lock-free read-only shadow quote for `bytes` on `CopyEngineH2D` (~35 ns).
-    pub fn shadow_quote_h2d(&self, bytes: u64) -> TransferQuote {
-        self.inner
-            .plane
-            .quote(LINK_H2D, bytes)
-            .expect("LINK_H2D exists in copy fabric")
-    }
-
-    /// Lock-free read-only shadow quote for `bytes` on `NvmeDirect` (`LINK_STORAGE_NVME`).
-    pub fn shadow_quote_storage(&self, bytes: u64) -> TransferQuote {
-        self.inner
-            .plane
-            .quote(LINK_STORAGE_NVME, bytes)
-            .expect("LINK_STORAGE_NVME exists in unified fabric")
-    }
-
-    /// Underlying hardware transfer queue (for waiting on a submitted demand
-    /// timeline value during abort).
-    pub fn transfer(&self) -> &Transfer {
-        &self.inner.transfer
-    }
-
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
         self.inner.state.lock().expect("the transfer queue's batches")
-    }
-
-    /// Single-path synchronous `PriorityClass::Blocking` decode demand issue
-    /// through the shared [`IoPlane`] `CopyEngineH2D` `CoupledSet`:
-    ///
-    /// 1. Atomically claims `Submitting` credits on `IoPlane` (debits
-    ///    `CopyEngineH2D` + `HostDdr` + `PcieRoot`, preempting speculative work).
-    /// 2. Releases all locks before invoking `transfer.copy_synced(items)` on
-    ///    the caller's dedicated high-priority demand `Transfer` stream (never
-    ///    contending with background `LinkMover` `Promote`/`Stage` copies).
-    /// 3. Transitions `Submitting -> Issued` (returning [`DemandFlightGuard`]),
-    ///    `Submitting -> Retired` on `RefusedBeforeIssue`, or
-    ///    `Submitting -> Quarantined` on ambiguous/partial failure.
-    pub fn issue_decode_demand(
-        &self,
-        transfer: &Transfer,
-        items: &[TransferItem<'_>],
-        bytes: u64,
-    ) -> Result<(u64, TransferSync, DemandFlightGuard), TransferError> {
-        self.issue_decode_demand_with(bytes, |_issued_prefix| transfer.copy_synced(items))
-    }
-
-    /// Claim `LINK_H2D` admission BEFORE running `submit` (so multi-step raw
-    /// H2D + GPU repack + tail copy batches execute under one fabric
-    /// reservation). `submit` sets `*issued_prefix = true` as soon as any
-    /// device work has been queued; if `submit` subsequently fails while
-    /// `*issued_prefix` is true, the batch is quarantined and returned as
-    /// `TransferError::Execution` (`refused_before_issue() == false`).
-    pub fn issue_decode_demand_with<F>(
-        &self,
-        bytes: u64,
-        submit: F,
-    ) -> Result<(u64, TransferSync, DemandFlightGuard), TransferError>
-    where
-        F: FnOnce(&mut bool) -> Result<(u64, TransferSync), TransferError>,
-    {
-        let (handle, batch_id) = self
-            .inner
-            .plane
-            .claim_direct_blocking(LINK_H2D, bytes.max(1), true)
-            .expect("LINK_H2D exists in copy fabric");
-
-        // Zero locks held across the hardware driver calls.
-        let mut issued_prefix = false;
-        let result = submit(&mut issued_prefix);
-        match result {
-            Ok((value, sync)) => {
-                self.inner
-                    .plane
-                    .confirm_issued(batch_id, Some(sync.timeline_point()));
-                let quote = self.shadow_quote_h2d(bytes);
-                tracing::trace!(
-                    bytes,
-                    est_us = quote.estimated_s * 1e6,
-                    eff_gbps = quote.effective_bps / 1e9,
-                    bus_util = quote.bus_utilization,
-                    "seismic-io v2 shadow quote (decode demand H2D)"
-                );
-                let guard = DemandFlightGuard {
-                    plane: Arc::clone(&self.inner.plane),
-                    batch_id,
-                    _handle: handle,
-                    settled: false,
-                };
-                Ok((value, sync, guard))
-            }
-            Err(error) => {
-                if !issued_prefix && error.refused_before_issue() {
-                    self.inner
-                        .plane
-                        .refuse_before_issue(batch_id, error.to_string());
-                    Err(error)
-                } else {
-                    let msg = error.to_string();
-                    self.inner.plane.quarantine_batch(batch_id, msg.clone());
-                    if error.refused_before_issue() {
-                        Err(TransferError::Execution(
-                            seismic::ExecutionError::SubmissionFailed(msg),
-                        ))
-                    } else {
-                        Err(error)
-                    }
-                }
-            }
-        }
     }
 
     fn post(
@@ -500,18 +319,31 @@ impl Copies {
         items: Vec<BatchItem>,
         stage_transfer: Option<TransferId>,
         prefill: Option<PrefillBatch>,
-    ) -> u64 {
-        let ticket = self.inner.next_ticket.fetch_add(1, Ordering::Relaxed);
+    ) -> CopyTicket {
+        let ticket = CopyTicket::new();
         let bytes = batch_bytes(&items);
         let link = priority.link();
         let dst_domain = if link == LINK_D2H { HOST_DOMAIN } else { VRAM_DOMAIN };
-        let key = priority.to_schedule_key(ticket);
+        let key = priority.to_schedule_key(ticket.0.get());
 
         // Hold `self.state()` across `plane.submit_owned` + `queued_by_op.insert`
         // (strict `Copies::state -> IoPlane` lock order) so `claim_next_from_plane`
         // can NEVER observe an op whose payload has not yet been inserted.
         {
             let mut state = self.state();
+            // Formation may have reserved directory slots before the watch
+            // faulted. Return a refused ticket so their owner can unwind them.
+            state.posted += 1;
+            if let Some(reason) = state.closed().map(str::to_owned) {
+                state.tickets.insert(ticket, TicketState::Refused(reason));
+                state.cancelled.push(items);
+                drop(state);
+                if let (Some(transport), Some(id)) = (self.transport(), stage_transfer) {
+                    transport.cancel_unbegun_hint(id);
+                }
+                self.inner.events.notify();
+                return ticket;
+            }
             let handle = self
                 .inner
                 .plane
@@ -539,8 +371,7 @@ impl Copies {
                 )
                 .expect("LINK_H2D/LINK_D2H submit succeeds");
             let op_id = handle.op_id;
-            state.posted = state.posted.max(ticket);
-            state.ticket_to_op.insert(ticket, op_id);
+            state.tickets.insert(ticket, TicketState::Waiting(op_id));
             state.queued_by_op.insert(
                 op_id,
                 QueuedPayload {
@@ -556,12 +387,26 @@ impl Copies {
         ticket
     }
 
+    /// Submit one blocking batch through the common issuer. The host
+    /// cannot publish Ready until the driver completion watch retires it.
+    pub fn copy_demand(&self, items: Vec<BatchItem>) -> Result<(), CopyFailure> {
+        assert!(!items.is_empty());
+        let ticket = self.post(TransferPriority::Demand, items, None, None);
+        loop {
+            let seen = self.inner.events.seen();
+            if self.take_completed(ticket)? {
+                return Ok(());
+            }
+            self.inner.events.wait(seen);
+        }
+    }
+
     /// Post a prefill scratch-fill DMA batch at `PriorityClass::Blocking`.
-    pub fn post_prefill(&self, items: Vec<BatchItem>, prefill: PrefillBatch) -> Result<u64, String> {
+    pub fn post_prefill(&self, items: Vec<BatchItem>, prefill: PrefillBatch) -> Result<CopyTicket, String> {
         {
             let state = self.state();
-            if let Some(fault) = &state.fault {
-                return Err(fault.clone());
+            if let Some(fault) = state.closed() {
+                return Err(fault.to_owned());
             }
             if let Some(reason) = state.poisoned_generations.get(&prefill.generation) {
                 return Err(reason.clone());
@@ -572,11 +417,11 @@ impl Copies {
 
     /// Post an async D2H `ScratchRing -> HostTier` warming batch on `LINK_D2H`
     /// at `TransferPriority::WriteBack` (never blocks `PrefillFill` H2D).
-    pub fn post_prefill_write_back(&self, items: Vec<BatchItem>) -> Result<u64, String> {
+    pub fn post_prefill_write_back(&self, items: Vec<BatchItem>) -> Result<CopyTicket, String> {
         {
             let state = self.state();
-            if let Some(fault) = &state.fault {
-                return Err(fault.clone());
+            if let Some(fault) = state.closed() {
+                return Err(fault.to_owned());
             }
         }
         Ok(self.post(TransferPriority::WriteBack, items, None, None))
@@ -587,7 +432,7 @@ impl Copies {
         depth: usize,
         priority: TransferPriority,
         form: impl FnOnce() -> (Vec<Run>, T),
-    ) -> Result<Option<(T, u64)>, String> {
+    ) -> Result<Option<(T, CopyTicket)>, String> {
         self.post_items_within(depth, priority, || {
             let (runs, formed) = form();
             (runs.into_iter().map(BatchItem::Run).collect(), formed)
@@ -599,7 +444,7 @@ impl Copies {
         depth: usize,
         priority: TransferPriority,
         form: impl FnOnce() -> (Vec<BatchItem>, T),
-    ) -> Result<Option<(T, u64)>, String> {
+    ) -> Result<Option<(T, CopyTicket)>, String> {
         self.post_tracked_within(depth, priority, || {
             let (items, formed) = form();
             (items, formed, None)
@@ -611,12 +456,12 @@ impl Copies {
         depth: usize,
         priority: TransferPriority,
         form: impl FnOnce() -> (Vec<BatchItem>, T, Option<TransferId>),
-    ) -> Result<Option<(T, u64)>, String> {
+    ) -> Result<Option<(T, CopyTicket)>, String> {
         assert!(depth > 0, "a transfer queue keeps a batch in flight");
         {
             let state = self.state();
-            if let Some(fault) = &state.fault {
-                return Err(fault.clone());
+            if let Some(fault) = state.closed() {
+                return Err(fault.to_owned());
             }
             if state.flight() >= depth {
                 return Ok(None);
@@ -627,29 +472,26 @@ impl Copies {
     }
 
     /// Reprice an unbegun queued batch via `IoPlane`'s `TransferHandle::reprice`.
-    pub fn reprice(&self, ticket: u64, priority: TransferPriority) -> bool {
+    pub fn reprice(&self, ticket: CopyTicket, priority: TransferPriority) -> bool {
         let state = self.state();
-        let Some(&op_id) = state.ticket_to_op.get(&ticket) else {
+        let Some(op_id) = state.waiting(ticket) else {
             return false;
         };
-        let Some(payload) = state.queued_by_op.get(&op_id) else {
-            return false;
-        };
-        payload.handle.reprice(priority.to_schedule_key(ticket));
+        let payload = state.queued_by_op.get(&op_id).expect("waiting ticket owns a payload");
+        payload.handle.reprice(priority.to_schedule_key(ticket.0.get()));
         true
     }
 
     /// Cancel an unbegun queued batch via `IoPlane` (zero bus debit; defers
     /// dropping tensor items to the issuer thread outside residency locks).
-    pub fn cancel(&self, ticket: u64) -> bool {
+    pub fn cancel(&self, ticket: CopyTicket) -> bool {
         let stage_transfer = {
             let mut state = self.state();
-            let Some(op_id) = state.ticket_to_op.remove(&ticket) else {
+            let Some(op_id) = state.waiting(ticket) else {
                 return false;
             };
-            let Some(payload) = state.queued_by_op.remove(&op_id) else {
-                return false;
-            };
+            state.tickets.remove(&ticket);
+            let payload = state.queued_by_op.remove(&op_id).expect("waiting ticket owns a payload");
             // Detach from `IoPlane` while still holding `self.state()` (strict
             // `Copies::state -> IoPlane` lock order) so `claim_next_from_plane`
             // can never claim a cancelled op whose payload was already removed.
@@ -667,8 +509,8 @@ impl Copies {
     }
 
     /// Whether `ticket` has already begun issuing (not waiting in `IoPlane`).
-    pub fn is_begun(&self, ticket: u64) -> bool {
-        !self.state().is_waiting(ticket)
+    pub fn is_begun(&self, ticket: CopyTicket) -> bool {
+        self.state().waiting(ticket).is_none()
     }
 
     /// Total batches posted and not yet complete.
@@ -686,35 +528,34 @@ impl Copies {
         self.state().posted
     }
 
-    /// Whether `ticket` is complete, or why it failed.
-    pub fn completed(&self, ticket: u64) -> Result<bool, String> {
-        let state = self.state();
-        if let Some(reason) = state.refused.get(&ticket) {
-            return Err(reason.clone());
+    /// Consume a successful receipt exactly once. Absence (cancelled,
+    /// stale or foreign) can never certify completion. A fault keeps its
+    /// identity and backing even if the caller retries settlement.
+    pub fn take_completed(&self, ticket: CopyTicket) -> Result<bool, CopyFailure> {
+        let mut state = self.state();
+        match state.tickets.get(&ticket) {
+            Some(TicketState::Waiting(_) | TicketState::Submitted) => Ok(false),
+            Some(TicketState::Landed) => {
+                state.tickets.remove(&ticket);
+                Ok(true)
+            }
+            Some(TicketState::Refused(reason)) => Err(CopyFailure::Refused(reason.clone())),
+            Some(TicketState::Quarantined { .. }) => Err(CopyFailure::Quarantined(
+                state.fault.clone().expect("quarantine belongs to a faulted stream"),
+            )),
+            None => Err(CopyFailure::Inactive),
         }
-        if state.is_in_flight(ticket) {
-            return match &state.fault {
-                Some(fault) => Err(fault.clone()),
-                None => Ok(false),
-            };
-        }
-        Ok(true)
     }
 
-    /// Diagnostic summary including live `IoPlane` coupled-bus ledger & shadow quotes.
+    /// Observed queue and completion state across issuers.
     pub fn describe(&self) -> String {
         let state = self.state();
         let h2d = self.inner.plane.link_ledger(LINK_H2D).unwrap_or_default();
         let d2h = self.inner.plane.link_ledger(LINK_D2H).unwrap_or_default();
         let nvme = self.inner.plane.link_ledger(LINK_STORAGE_NVME).unwrap_or_default();
-        let ddr = self.inner.plane.bus_ledger(BUS_HOST_DDR).unwrap_or_default();
-        let pcie = self.inner.plane.bus_ledger(BUS_PCIE_ROOT).unwrap_or_default();
-        let q_h2d = self.shadow_quote_h2d(2 * 1024 * 1024);
-        let q_nvme = self.shadow_quote_storage(2 * 1024 * 1024);
         format!(
-            "posted through {}, {} waiting, issuing {:?}, issued through {}, running {:?}, \
-             io_plane(h2d={}B, d2h={}B, nvme={}B, ddr={}B, pcie={}B, quarantined={}, \
-             quote_h2d={:.2}GB/s, quote_nvme={:.2}GB/s), refused {:?}, fault {:?}",
+            "posted {}, {} waiting, issuing {:?}, issued through {}, running {:?}, \
+             io_plane(h2d={}B, d2h={}B, nvme={}B, quarantined={}), refused {:?}, fault {:?}",
             state.posted,
             state.queued_by_op.len(),
             state.issuing.map(|(ticket, since)| (ticket, since.elapsed())),
@@ -727,24 +568,19 @@ impl Copies {
             h2d.total_in_flight_bytes(),
             d2h.total_in_flight_bytes(),
             nvme.total_in_flight_bytes(),
-            ddr.in_flight_weighted_bytes,
-            pcie.in_flight_weighted_bytes,
             h2d.quarantined_ops + d2h.quarantined_ops + nvme.quarantined_ops,
-            q_h2d.effective_bps / 1e9,
-            q_nvme.effective_bps / 1e9,
-            state.refused,
-            state.fault,
+            state.tickets.iter().filter_map(|(ticket, status)| match status {
+                TicketState::Refused(reason) => Some((ticket, reason)),
+                _ => None,
+            }).collect::<Vec<_>>(),
+            state.closed(),
         )
     }
 
-    /// Release quarantined backing items & `IoPlane` leases on device teardown.
-    pub fn teardown_quarantined(&self) -> usize {
-        let items = {
-            let mut state = self.state();
-            std::mem::take(&mut state.quarantined_items)
-        };
-        drop(items);
-        self.inner.plane.teardown_quarantined()
+    /// Plane bookkeeping only. Removing a lease cannot certify device drain.
+    #[cfg(test)]
+    fn teardown_quarantined(&self) -> usize {
+        self.inner.plane.teardown_quarantined_for_owner(self.inner.owner)
     }
 
     /// Start the issuer and completion-watch threads until `stopped` returns true.
@@ -768,13 +604,19 @@ impl Copies {
     }
 
     fn transport(&self) -> Option<Arc<ExpertTransport>> {
-        self.inner.transport.as_ref().and_then(Weak::upgrade)
+        self.inner.transport.upgrade()
     }
 
     fn drain_stopped(&self) {
-        let (remaining, cancelled) = {
+        let (remaining, cancelled, outstanding) = {
             let mut state = self.state();
-            state.ticket_to_op.clear();
+            state.stopped = true;
+            let reason = state.closed().expect("issuer stopped").to_owned();
+            for status in state.tickets.values_mut() {
+                if matches!(status, TicketState::Waiting(_)) {
+                    *status = TicketState::Refused(reason.clone());
+                }
+            }
             let remaining: Vec<(Vec<BatchItem>, Option<TransferId>, Option<PrefillBatch>)> = state
                 .queued_by_op
                 .drain()
@@ -784,8 +626,13 @@ impl Copies {
                 })
                 .collect();
             let cancelled = std::mem::take(&mut state.cancelled);
-            (remaining, cancelled)
+            (remaining, cancelled, !state.running.is_empty())
         };
+        // The watch may already have exited. This is the last issuer
+        // turn, so no driver submission can appear after this check.
+        if outstanding {
+            self.fault("copy issuer stopped before completion".into(), None);
+        }
         drop(cancelled);
         let transport = self.transport();
         for (items, stage_transfer, prefill) in remaining {
@@ -798,7 +645,7 @@ impl Copies {
                     );
                 }
                 if let Some(id) = stage_transfer {
-                    transport.fault_transfer(id, "copy issuer stopped".to_string());
+                    transport.cancel_unbegun_hint(id);
                 }
             }
             drop(items);
@@ -810,15 +657,15 @@ impl Copies {
 
     /// Claim the next admissible batch from `IoPlane`: checks `Blocking`
     /// `LINK_H2D` (`PrefillFill`), then `LINK_D2H` (`WriteBack`), then
-    /// remaining `LINK_H2D` (`Stage` / `Promote`). All preemption, knee-cap,
-    /// and residual speculative service-time bounds are enforced by `IoPlane`.
+    /// remaining staging and promotions. The bank already sized each batch
+    /// and reserved its records. The ledger decides cross-owner priority.
     fn claim_next_from_plane(&self) -> Option<(BatchId, QueuedPayload)> {
         // Hold `self.state()` across `plane.claim_next_batch_for_owner` +
         // `queued_by_op.remove` (strict `Copies::state -> IoPlane` lock order),
         // eliminating both publish-before-insert and cancel-before-detach races
         // AND cross-instance claims on `global_plane()` by construction.
         let mut state = self.state();
-        if state.queued_by_op.is_empty() {
+        if state.closed().is_some() || state.queued_by_op.is_empty() {
             return None;
         }
         let h2d_has_blocking = self
@@ -832,20 +679,20 @@ impl Copies {
             [LINK_D2H, LINK_H2D]
         };
         for link in order {
-            let (max_bytes, max_service_s) =
-                issuer_batch_caps_from_curve(self.inner.plane.link_curve(link));
+            // Every queue item is already a complete, isolated device batch.
+            // A zero coalescing budget admits the head and no extra item.
             if let Some(claimed) = self.inner.plane.claim_next_batch_for_owner(
                 link,
                 self.inner.owner,
-                max_bytes,
-                max_service_s,
+                0,
+                0.0,
             ) {
                 let op_id = claimed.ops[0].op_id;
                 let payload = state
                     .queued_by_op
                     .remove(&op_id)
                     .expect("claimed op has payload in Copies");
-                state.ticket_to_op.remove(&payload.ticket);
+                state.tickets.insert(payload.ticket, TicketState::Submitted);
                 state.issuing = Some((payload.ticket, std::time::Instant::now()));
                 return Some((claimed.batch_id, payload));
             }
@@ -858,64 +705,35 @@ impl Copies {
         let events = &self.inner.events;
         loop {
             let seen = events.seen();
-            if stopped() {
-                self.drain_stopped();
-                return;
-            }
-            let (cancelled, has_queued) = {
+            let stopped = stopped();
+            let cancelled = {
                 let mut state = self.state();
-                (std::mem::take(&mut state.cancelled), !state.queued_by_op.is_empty())
+                if stopped || state.fault.is_some() {
+                    drop(state);
+                    self.drain_stopped();
+                    events.notify();
+                    return;
+                }
+                std::mem::take(&mut state.cancelled)
             };
             drop(cancelled);
 
             let Some((batch_id, payload)) = self.claim_next_from_plane() else {
-                if has_queued {
-                    // Queued speculative work yielded to a coupled link on
-                    // `IoPlane` (e.g. Blocking NVMe or another `Copies` on
-                    // `global_plane()`), which does not hold our `Events`.
-                    let wait = synced_wait_bound_from_curve(self.inner.plane.link_curve(LINK_H2D));
-                    events.wait_at_most(seen, wait);
-                } else {
-                    events.wait(seen);
-                }
+                // The same event observes local posts, cancellations and
+                // blocking demand cleared by other owners of any role.
+                events.wait(seen);
                 continue;
             };
-            let QueuedPayload {
-                ticket,
-                items: batch,
-                stage_transfer,
-                prefill,
-                handle,
-            } = payload;
-
-            // If an earlier partial batch for this prefill generation was
-            // refused, refuse before touching the hardware transfer stream.
-            if let Some(prefill) = &prefill {
-                let poisoned = {
-                    let state = self.state();
-                    state.poisoned_generations.get(&prefill.generation).cloned()
-                };
+            if let Some(prefill) = &payload.prefill {
+                let poisoned = self.state().poisoned_generations.get(&prefill.generation).cloned();
                 if let Some(reason) = poisoned {
-                    self.inner.plane.refuse_before_issue(batch_id, reason.clone());
-                    if let Some(transport) = self.transport() {
-                        transport.poison_prefill_generation(
-                            prefill.generation,
-                            prefill.sequence,
-                            reason.clone(),
-                        );
-                    }
-                    let mut state = self.state();
-                    state.issuing = None;
-                    state.issued = state.issued.max(ticket);
-                    state.refused.insert(ticket, reason);
-                    drop(state);
-                    drop(handle);
+                    self.refuse(batch_id, payload, reason);
                     events.notify();
                     continue;
                 }
             }
 
-            let items = batch
+            let items = payload.items
                 .iter()
                 .map(|item| match item {
                     BatchItem::Run(run) => TransferItem::Run(TransferRun {
@@ -932,9 +750,9 @@ impl Copies {
                     },
                 })
                 .collect::<Vec<_>>();
-            let wait_after = prefill.as_ref().and_then(|p| p.wait_after.as_ref());
-            let need_sync = stage_transfer.is_some()
-                || prefill.as_ref().is_some_and(|p| p.publish_sync)
+            let wait_after = payload.prefill.as_ref().and_then(|p| p.wait_after.as_ref());
+            let need_sync = payload.stage_transfer.is_some()
+                || payload.prefill.as_ref().is_some_and(|p| p.publish_sync)
                 || wait_after.is_some();
 
             // ZERO locks held across the driver call.
@@ -953,87 +771,117 @@ impl Copies {
             };
             drop(items);
 
-            match issued {
-                Ok((value, sync)) => {
-                    let point = sync.as_ref().map(TransferSync::timeline_point);
-                    self.inner.plane.confirm_issued(batch_id, point);
-
-                    let transport = self.transport();
-                    if let (Some(transport), Some(id), Some(sync)) =
-                        (&transport, stage_transfer, sync.as_ref())
-                    {
-                        transport.attach_sync(id, sync.clone());
-                        transport.drain_deferred_syncs();
-                    }
-                    if let (Some(transport), Some(prefill), Some(sync)) =
-                        (&transport, prefill.filter(|p| p.publish_sync), sync)
-                    {
-                        let mut syncs = vec![sync];
-                        if let Some(extra) = prefill.extra_sync {
-                            syncs.push(extra);
-                        }
-                        transport.publish_prefill_sync(
-                            prefill.layer,
-                            prefill.sequence,
-                            prefill.window,
-                            prefill.generation,
-                            syncs,
-                        );
-                    }
-                    let mut state = self.state();
-                    state.issuing = None;
-                    state.issued = state.issued.max(ticket);
-                    state.running.push_back(RunningBatch {
-                        ticket,
-                        value,
-                        batch_id,
-                        _handle: handle,
-                        items: batch,
-                        stage_transfer,
-                        synced: need_sync,
-                    });
-                }
-                Err(error) => {
-                    let msg = error.to_string();
-                    if error.refused_before_issue() {
-                        self.inner.plane.refuse_before_issue(batch_id, msg.clone());
-                    } else {
-                        // Ambiguous/partial driver failure -> Quarantined!
-                        // Backing items stay pinned until explicit teardown.
-                        self.inner.plane.quarantine_batch(batch_id, msg.clone());
-                    }
-                    let transport = self.transport();
-                    if let (Some(transport), Some(id)) = (&transport, stage_transfer) {
-                        transport.fault_transfer(id, msg.clone());
-                        transport.drain_deferred_syncs();
-                    }
-                    if let Some(prefill) = &prefill {
-                        if let Some(transport) = &transport {
-                            transport.poison_prefill_generation(
-                                prefill.generation,
-                                prefill.sequence,
-                                msg.clone(),
-                            );
-                        }
-                    }
-                    let mut state = self.state();
-                    if !error.refused_before_issue() {
-                        state.quarantined_items.push(batch);
-                    }
-                    if let Some(prefill) = &prefill {
-                        state
-                            .poisoned_generations
-                            .entry(prefill.generation)
-                            .or_insert_with(|| msg.clone());
-                    }
-                    state.issuing = None;
-                    state.issued = state.issued.max(ticket);
-                    state.refused.insert(ticket, msg);
-                    drop(state);
-                    drop(handle);
-                }
-            }
+            self.finish_issue(batch_id, payload, issued);
             events.notify();
+        }
+    }
+
+    fn refuse(&self, batch_id: BatchId, payload: QueuedPayload, reason: String) {
+        self.inner.plane.refuse_before_issue(batch_id, reason.clone());
+        if let Some(transport) = self.transport() {
+            if let Some(id) = payload.stage_transfer {
+                transport.cancel_unbegun_hint(id);
+            }
+            if let Some(prefill) = &payload.prefill {
+                transport.poison_prefill_generation(prefill.generation, prefill.sequence, reason.clone());
+            }
+        }
+        let mut state = self.state();
+        if let Some(prefill) = &payload.prefill {
+            state.poisoned_generations.entry(prefill.generation).or_insert_with(|| reason.clone());
+        }
+        state.issuing = None;
+        state.issued = state.issued.max(payload.ticket.0.get());
+        state.tickets.insert(payload.ticket, TicketState::Refused(reason));
+    }
+
+    fn finish_issue(
+        &self,
+        batch_id: BatchId,
+        mut payload: QueuedPayload,
+        issued: Result<(u64, Option<TransferSync>), TransferError>,
+    ) {
+        let (value, sync) = match issued {
+            Ok(result) => result,
+            Err(error) if error.refused_before_issue() => {
+                return self.refuse(batch_id, payload, error.to_string());
+            }
+            Err(error) => {
+                self.fault(error.to_string(), Some((batch_id, payload)));
+                return;
+            }
+        };
+        self.inner.plane.confirm_issued(batch_id, sync.as_ref().map(TransferSync::timeline_point));
+        let transport = self.transport();
+        // Publish before making this batch waitable. Transport rejects
+        // publication and lookup once ended, including a racing head fault.
+        // Dropping the last event can enter the driver, so keep it outside
+        // the queue lock.
+        if let (Some(transport), Some(id), Some(sync)) = (&transport, payload.stage_transfer, sync.as_ref()) {
+            transport.attach_sync(id, sync.clone());
+        }
+        if let (Some(transport), Some(prefill), Some(sync)) =
+            (&transport, payload.prefill.take().filter(|p| p.publish_sync), sync)
+        {
+            let mut syncs = vec![sync];
+            syncs.extend(prefill.extra_sync);
+            transport.publish_prefill_sync(
+                prefill.layer, prefill.sequence, prefill.window, prefill.generation, syncs,
+            );
+        }
+        let mut state = self.state();
+        if let Some(fault) = &state.fault {
+            // The head failed while the issuer was inside the driver.
+            let reason = fault.clone();
+            drop(state);
+            self.fault(reason, Some((batch_id, payload)));
+            return;
+        }
+        let QueuedPayload { ticket, items, stage_transfer, handle, .. } = payload;
+        state.issuing = None;
+        state.issued = state.issued.max(ticket.0.get());
+        state.running.push_back(RunningBatch {
+            ticket, value, batch_id, _handle: handle, items, stage_transfer,
+        });
+        drop(state);
+        if let (Some(_), Some(transport)) = (stage_transfer, transport) {
+            transport.drain_deferred_syncs();
+        }
+    }
+
+    /// A partial submission or a lost wait invalidates every outstanding
+    /// submission on this stream. Keep the first failure, including when
+    /// the other thread returns from a driver call after the fault.
+    fn fault(&self, reason: String, mut issuing: Option<(BatchId, QueuedPayload)>) {
+        // A failed submission can still carry the last upstream event.
+        let _prefill = issuing.as_mut().and_then(|(_, payload)| payload.prefill.take());
+        let transport = self.transport();
+        let mut state = self.state();
+        let running = std::mem::take(&mut state.running);
+        if let Some((_, payload)) = &issuing {
+            state.issuing = None;
+            state.issued = state.issued.max(payload.ticket.0.get());
+        }
+        let fault = state.fault.get_or_insert(reason).clone();
+        if let Some(transport) = &transport {
+            transport.end_serving(fault.clone());
+        }
+        let mut quarantine = |ticket, batch_id, stage_transfer, items| {
+            self.inner.plane.quarantine_batch(batch_id, fault.clone());
+            if let (Some(transport), Some(id)) = (&transport, stage_transfer) {
+                transport.fault_transfer(id, fault.clone());
+            }
+            state.tickets.insert(ticket, TicketState::Quarantined { _items: items });
+        };
+        for b in running {
+            quarantine(b.ticket, b.batch_id, b.stage_transfer, b.items);
+        }
+        if let Some((batch_id, payload)) = issuing {
+            quarantine(payload.ticket, batch_id, payload.stage_transfer, payload.items);
+        }
+        drop(state);
+        if let Some(transport) = transport {
+            transport.drain_deferred_syncs();
         }
     }
 
@@ -1048,71 +896,44 @@ impl Copies {
             }
             let earliest = {
                 let state = self.state();
-                state
-                    .fault
-                    .is_none()
-                    .then(|| state.running.front().map(|b| (b.value, b.synced)))
-                    .flatten()
+                if state.fault.is_some() {
+                    return;
+                }
+                state.running.front().map(|b| b.value)
             };
-            let Some((value, synced)) = earliest else {
+            let Some(value) = earliest else {
                 events.wait(seen);
                 continue;
             };
-            let timeout = if synced {
-                synced_wait_bound_from_curve(self.inner.plane.link_curve(LINK_H2D))
-            } else {
-                BOUND
-            };
-            match self.inner.transfer.wait(value, timeout) {
+            match self.inner.transfer.wait(value, BOUND) {
                 Ok(false) => continue,
-                Ok(true) => {
-                    // Mark `Landed` in `ExpertTransport` BEFORE popping from
-                    // `running` so `Copies::completed(batch) == Ok(true)`
-                    // strictly implies `TransferState::Landed`.
-                    let stage_transfer = self.state().running.front().and_then(|b| b.stage_transfer);
-                    let transport = self.transport();
-                    if let (Some(id), Some(transport)) = (stage_transfer, &transport) {
-                        transport.complete_dma(id);
-                    }
-                    let completed = self.state().running.pop_front();
-                    if let Some(batch) = completed {
-                        self.inner.plane.retire_issued(batch.batch_id);
-                        drop(batch);
-                    }
-                    if let (Some(_), Some(transport)) = (stage_transfer, &transport) {
-                        transport.drain_deferred_syncs();
-                    }
-                }
-                Err(error) => {
-                    let msg = error.to_string();
-                    let (faulted_ids, batch_ids): (Vec<TransferId>, Vec<BatchId>) = {
-                        let mut state = self.state();
-                        state.fault = Some(msg.clone());
-                        let ids = state
-                            .running
-                            .iter()
-                            .filter_map(|b| b.stage_transfer)
-                            .collect();
-                        let bids = state.running.iter().map(|b| b.batch_id).collect();
-                        // Retain backing items of all in-flight batches in quarantine.
-                        let drained: Vec<RunningBatch> = state.running.drain(..).collect();
-                        for b in drained {
-                            state.quarantined_items.push(b.items);
-                        }
-                        (ids, bids)
-                    };
-                    for bid in batch_ids {
-                        self.inner.plane.quarantine_batch(bid, msg.clone());
-                    }
-                    if let Some(transport) = self.transport() {
-                        for id in faulted_ids {
-                            transport.fault_transfer(id, msg.clone());
-                        }
-                        transport.drain_deferred_syncs();
-                    }
-                }
+                result => self.finish_wait(result),
             }
             events.notify();
+        }
+    }
+
+    fn finish_wait(&self, result: Result<bool, TransferError>) {
+        match result {
+            Ok(false) => {}
+            Ok(true) => {
+                let transport = self.transport();
+                let mut state = self.state();
+                if state.fault.is_some() {
+                    return;
+                }
+                let batch = state.running.pop_front().expect("waited for the running head");
+                if let (Some(id), Some(transport)) = (batch.stage_transfer, &transport) {
+                    transport.complete_dma(id);
+                }
+                state.tickets.insert(batch.ticket, TicketState::Landed);
+                drop(state);
+                self.inner.plane.retire_issued(batch.batch_id);
+                if let (Some(_), Some(transport)) = (batch.stage_transfer, transport) {
+                    transport.drain_deferred_syncs();
+                }
+            }
+            Err(error) => self.fault(error.to_string(), None),
         }
     }
 }
@@ -1120,6 +941,7 @@ impl Copies {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use seismic_io::TransferOutcome;
     use std::sync::atomic::AtomicBool;
 
     fn cpu_copies() -> (seismic::Device, Copies) {
@@ -1129,8 +951,123 @@ mod tests {
             .expect("open CPU device");
         let transfer = Transfer::new(&device).expect("CPU transfer");
         let events = Arc::new(Events::default());
-        let copies = Copies::new(transfer, events);
+        let copies = Copies::with_plane(IoPlane::new_default(), transfer, events, Weak::new());
         (device, copies)
+    }
+
+    fn lost_completion() -> TransferError {
+        TransferError::Execution(seismic::ExecutionError::SubmissionFailed("lost fence".into()).unfenced())
+    }
+
+    #[test]
+    fn copy_ticket_wait_fault_preserves_prior_outcomes_and_quarantines_late_issue() {
+        use crate::experts::transport::{DestSlot, ExpertKey};
+
+        let (device, mut copies) = cpu_copies();
+        let transport = ExpertTransport::new_registry_only();
+        Arc::get_mut(&mut copies.inner).unwrap().transport = Arc::downgrade(&transport);
+        let charges = seismic::Charges::tally(&device);
+        let claim = |slot: usize| {
+            let dest = DestSlot { group: 0, slot };
+            let id = transport.register_hint(ExpertKey { group: 0, layer: 0, expert: slot }, slot, dest);
+            let word = Tensor::from_host(&charges, seismic::Element::i32(), &[1], &[0; 4]).unwrap();
+            let storage = word.observe_storage();
+            let items = vec![BatchItem::Signal(Signal { word, index: 0, value: 1 })];
+            let ticket = copies.post(TransferPriority::PrefillFill, items, Some(id), None);
+            let (batch, payload) = copies.claim_next_from_plane().unwrap();
+            assert_eq!(ticket, payload.ticket);
+            (batch, payload, (ticket, dest, storage))
+        };
+        let (batch, payload, (done, _, done_storage)) = claim(0);
+        copies.finish_issue(batch, payload, Ok((1, None)));
+        copies.finish_wait(Ok(false));
+        assert_eq!(copies.take_completed(done), Ok(false));
+        copies.finish_wait(Ok(true));
+        assert_eq!(done_storage.charged_bytes(), None);
+
+        let (batch, payload, (refused, slot, refused_storage)) = claim(1);
+        copies.finish_issue(batch, payload, Err(TransferError::Run("bad view".into())));
+        let refusal = copies.take_completed(refused);
+        assert!(matches!(refusal, Err(CopyFailure::Refused(_))));
+        assert!(transport.can_reuse_slot(slot));
+        assert_eq!(refused_storage.charged_bytes(), None);
+
+        // The issuer has left the lock to submit a third batch when the
+        // head fails. A previously published prefill must also stop being usable.
+        let (batch, payload, head) = claim(2);
+        copies.finish_issue(batch, payload, Ok((2, None)));
+        let (batch, payload, tail) = claim(3);
+        copies.finish_issue(batch, payload, Ok((3, None)));
+        let (batch, payload, late) = claim(4);
+        let queued = copies.post(TransferPriority::Promote, Vec::new(), None, None);
+        transport.publish_prefill_sync(0, 7, 0, ScratchGenId(1), Vec::new());
+        copies.finish_wait(Err(lost_completion()));
+        assert!(transport.take_prefill_sync(0, 7, 0).is_err());
+        assert_eq!(copies.take_completed(late.0), Ok(false));
+        copies.finish_issue(batch, payload, Ok((4, None)));
+        assert!(copies.claim_next_from_plane().is_none());
+        copies.drain_stopped();
+        assert!(matches!(copies.take_completed(queued), Err(CopyFailure::Refused(_))));
+        assert_eq!(copies.take_completed(done), Ok(true));
+        assert_eq!(copies.take_completed(refused), refusal);
+        assert_eq!(copies.flight(), 3);
+        assert_eq!(copies.teardown_quarantined(), 3);
+        for (ticket, slot, storage) in [head, tail, late] {
+            assert!(matches!(copies.take_completed(ticket), Err(CopyFailure::Quarantined(_))));
+            assert!(transport.is_quarantined(slot));
+            assert!(storage.charged_bytes().is_some());
+        }
+    }
+
+    #[test]
+    fn copy_ticket_cancellation_foreign_queue_and_repeated_settlement_never_succeed() {
+        let (_device, copies) = cpu_copies();
+        let (_, other) = cpu_copies();
+        let cancelled = copies.post(TransferPriority::Promote, Vec::new(), None, None);
+        assert!(copies.cancel(cancelled));
+        assert_eq!(copies.take_completed(cancelled), Err(CopyFailure::Inactive));
+        let ticket = copies.post(TransferPriority::Promote, Vec::new(), None, None);
+        let (batch, payload) = copies.claim_next_from_plane().unwrap();
+        copies.finish_issue(batch, payload, Ok((1, None)));
+        copies.finish_wait(Ok(true));
+        assert_eq!(other.take_completed(ticket), Err(CopyFailure::Inactive));
+        assert_eq!(copies.take_completed(ticket), Ok(true));
+        assert_eq!(copies.take_completed(ticket), Err(CopyFailure::Inactive));
+        assert!(copies.state().tickets.is_empty());
+    }
+
+    #[test]
+    fn copy_ticket_shutdown_releases_plane_credits_without_claiming_completion() {
+        let (_, copies) = cpu_copies();
+        let plane = Arc::clone(copies.plane());
+        let ticket = copies.post(TransferPriority::Promote, Vec::new(), None, None);
+        let (batch, payload) = copies.claim_next_from_plane().unwrap();
+        copies.finish_issue(batch, payload, Ok((1, None)));
+        copies.drain_stopped();
+        assert!(matches!(copies.take_completed(ticket), Err(CopyFailure::Quarantined(_))));
+        let ledger = plane.link_ledger(LINK_H2D).unwrap();
+        assert_eq!(ledger.total_in_flight_bytes(), 0);
+        assert_eq!(ledger.total_completed_bytes(), 0);
+        assert_eq!(plane.quarantined_lease_count(), 1);
+        drop(copies);
+        assert_eq!(plane.quarantined_lease_count(), 0);
+    }
+
+    #[test]
+    fn copy_ticket_partial_issue_invalidates_outstanding_wait_and_closes_admission() {
+        let (_device, copies) = cpu_copies();
+        let head = copies.post(TransferPriority::Promote, Vec::new(), None, None);
+        let (batch, payload) = copies.claim_next_from_plane().unwrap();
+        copies.finish_issue(batch, payload, Ok((1, None)));
+        let partial = copies.post(TransferPriority::WriteBack, Vec::new(), None, None);
+        let (batch, payload) = copies.claim_next_from_plane().unwrap();
+        copies.finish_issue(batch, payload, Err(lost_completion()));
+        copies.finish_wait(Ok(true));
+        for ticket in [head, partial] {
+            assert!(matches!(copies.take_completed(ticket), Err(CopyFailure::Quarantined(_))));
+        }
+        assert!(copies.post_prefill_write_back(Vec::new()).is_err());
+        assert_eq!(copies.teardown_quarantined(), 2);
     }
 
     /// Priority ordering (`PrefillFill > WriteBack > Stage { step, layer, p } > Promote`),
@@ -1173,7 +1110,7 @@ mod tests {
         copies.inner.plane.confirm_issued(b_prefill, None);
         copies.inner.plane.retire_issued(b_prefill);
 
-        // WriteBack (`Blocking` on D2H) preempts all Stage and Promote batches.
+        // WriteBack (`Streaming` on D2H) preempts all Stage and Promote batches.
         let (b_wb, p_wb) = copies.claim_next_from_plane().expect("wb claimed");
         assert_eq!(p_wb.ticket, t_wb);
         assert!(!copies.cancel(t_wb), "cannot cancel a batch already claimed/submitting");
@@ -1217,18 +1154,16 @@ mod tests {
         assert_eq!(d2h.total_in_flight_bytes(), 0);
     }
 
-    /// Stage 2: `Blocking` decode demand issued via `issue_decode_demand` shares
-    /// the exact same `IoPlane` ledger as background `Copies`, updates exact
-    /// in-flight/completed bytes, exposes lock-free shadow `quote()`, and
-    /// drains cleanly on shutdown with zero hangs or leaked credits.
     #[test]
-    fn blocking_decode_demand_shares_io_plane_and_drains_cleanly() {
+    fn blocking_and_background_transfers_share_credits_and_drain_cleanly() {
         let (device, copies) = cpu_copies();
         let charges = seismic::Charges::tally(&device);
         let src = seismic::Tensor::from_host(&charges, seismic::Element::i32(), &[2], &[42, 0, 0, 0, 99, 0, 0, 0]).unwrap();
         let dst = seismic::Tensor::from_host(&charges, seismic::Element::i32(), &[2], &[0u8; 8]).unwrap();
 
-        // Issue a Blocking decode demand transfer through `Copies::issue_decode_demand`.
+        let plane = copies.plane();
+        let (handle, batch) = plane.claim_direct_blocking(LINK_H2D, 8, true).unwrap();
+        assert_eq!(plane.link_ledger(LINK_H2D).unwrap().submitting_bytes, 8);
         let items = [TransferItem::Run(TransferRun {
             source: &src,
             source_offset: 0,
@@ -1236,21 +1171,17 @@ mod tests {
             destination_offset: 0,
             bytes: 8,
         })];
-        let (_, sync, guard) = copies
-            .issue_decode_demand(copies.transfer(), &items, 8)
-            .expect("demand DMA");
+        let (_, sync) = copies.inner.transfer.copy_synced(&items).expect("blocking DMA");
+        let fence = Some(sync.timeline_point());
+        plane.confirm_issued(batch, fence);
         assert!(sync.is_reached().unwrap());
-        assert_eq!(
-            copies.plane().link_ledger(LINK_H2D).unwrap().total_in_flight_bytes(),
-            8,
-            "IoPlane debits demand DMA bytes while flight guard is active"
-        );
-        let q = copies.shadow_quote_h2d(2 * 1024 * 1024);
-        assert!(q.effective_bps > 0.0 && q.estimated_s > 0.0);
+        assert_eq!(handle.outcome(), None);
+        assert_eq!(plane.link_ledger(LINK_H2D).unwrap().total_in_flight_bytes(), 8);
+        assert!(plane.quote(LINK_H2D, 2 * 1024 * 1024).is_none());
 
-        // Retiring the flight guard returns in-flight bytes to exact 0.
-        guard.retire();
-        let ledger = copies.plane().link_ledger(LINK_H2D).unwrap();
+        plane.retire_issued(batch);
+        assert_eq!(handle.outcome(), Some(TransferOutcome::Completed { fence }));
+        let ledger = plane.link_ledger(LINK_H2D).unwrap();
         assert_eq!(ledger.total_in_flight_bytes(), 0);
         assert_eq!(ledger.completed_bytes_by_class[PriorityClass::Blocking.index()], 8);
 
@@ -1258,6 +1189,16 @@ mod tests {
         let stopped = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::clone(&stopped);
         let threads = copies.start(move || stop_flag.load(Ordering::Acquire)).unwrap();
+        // Distinguish a newly fenced demand batch from the direct copy
+        // above. Both carriers must be visible before any later submission.
+        copies.copy_demand([0, 4].map(|offset| BatchItem::Run(Run {
+            source: src.clone(),
+            source_offset: offset,
+            destination: dst.clone(),
+            destination_offset: 4 - offset,
+            bytes: 4,
+        })).into()).expect("tier demand copy");
+        assert_eq!(dst.read_to_host().unwrap(), [99, 0, 0, 0, 42, 0, 0, 0]);
         let ticket = copies.post(
             TransferPriority::Promote,
             vec![BatchItem::Run(Run {
@@ -1271,7 +1212,7 @@ mod tests {
             None,
         );
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        while !copies.completed(ticket).unwrap() {
+        while !copies.take_completed(ticket).unwrap() {
             assert!(std::time::Instant::now() < deadline, "promote copy timed out");
             std::thread::sleep(Duration::from_millis(1));
         }
@@ -1280,63 +1221,48 @@ mod tests {
         for t in threads {
             t.join().expect("thread exited cleanly");
         }
-        assert_eq!(copies.plane().link_ledger(LINK_H2D).unwrap().total_in_flight_bytes(), 0);
+        let ledger = plane.link_ledger(LINK_H2D).unwrap();
+        assert_eq!(ledger.total_in_flight_bytes(), 0);
+        assert_eq!(ledger.completed_bytes_by_class[PriorityClass::Blocking.index()], 16);
+        assert_eq!(ledger.completed_bytes_by_class[PriorityClass::Background.index()], 8);
         assert_eq!(copies.teardown_quarantined(), 0);
     }
 
-    /// Stage 2: an active `Blocking` decode demand miss on `CopyEngineH2D`
-    /// shares the `CoupledSet` with `Prefetch`/`Background`, a quarantined
-    /// `DemandFlightGuard` increments `quarantined_ops` and never leaks
-    /// in-flight bytes, and `teardown_quarantined()` drains cleanly.
     #[test]
-    fn blocking_decode_quarantine_and_speculative_preemption_on_shared_plane() {
+    fn blocking_prefill_preempts_promotion_and_teardown_is_owner_scoped() {
         let (device, copies) = cpu_copies();
-        let charges = seismic::Charges::tally(&device);
-        let src = seismic::Tensor::from_host(&charges, seismic::Element::i32(), &[2], &[7, 0, 0, 0, 8, 0, 0, 0]).unwrap();
-        let dst = seismic::Tensor::from_host(&charges, seismic::Element::i32(), &[2], &[0u8; 8]).unwrap();
-
-        // Queue a speculative Promote (Background) and a Blocking PrefillFill.
-        let t_bg = copies.post(TransferPriority::Promote, Vec::new(), None, None);
-        let t_blk = copies.post(TransferPriority::PrefillFill, Vec::new(), None, None);
-
-        // Blocking strictly preempts Background on the shared IoPlane.
-        let (b_blk, p_blk) = copies.claim_next_from_plane().expect("blocking preempts background");
-        assert_eq!(p_blk.ticket, t_blk);
-        copies.inner.plane.confirm_issued(b_blk, None);
-        copies.inner.plane.retire_issued(b_blk);
-
-        // Cancel the remaining queued background copy cleanly (zero bus debit).
-        assert!(copies.cancel(t_bg));
-
-        // Issue a Blocking decode demand and simulate ambiguous/partial failure -> Quarantined.
-        let items = [TransferItem::Run(TransferRun {
-            source: &src,
-            source_offset: 0,
-            destination: &dst,
-            destination_offset: 0,
-            bytes: 8,
-        })];
-        let (_, _, guard) = copies
-            .issue_decode_demand(copies.transfer(), &items, 8)
-            .expect("demand DMA");
-        guard.quarantine("simulated partial issue failure");
-
-        let ledger = copies.plane().link_ledger(LINK_H2D).unwrap();
-        assert_eq!(ledger.total_in_flight_bytes(), 0, "quarantined op releases wire credit");
-        assert_eq!(ledger.quarantined_ops, 1);
-        assert_eq!(copies.plane().quarantined_lease_count(), 1);
+        let plane = copies.plane();
+        let other = Copies::with_plane(
+            Arc::clone(plane),
+            Transfer::new(&device).unwrap(),
+            Arc::new(Events::default()),
+            Weak::new(),
+        );
+        let background = copies.post(TransferPriority::Promote, Vec::new(), None, None);
+        for queue in [&copies, &other] {
+            let ticket = queue.post(TransferPriority::PrefillFill, Vec::new(), None, None);
+            let (batch, payload) = queue.claim_next_from_plane().expect("blocking prefill");
+            assert_eq!(payload.ticket, ticket);
+            plane.confirm_issued(batch, None);
+            plane.quarantine_batch(batch, "device fault after issue");
+            assert!(matches!(payload.handle.outcome(), Some(TransferOutcome::Quarantined(_))));
+        }
+        assert!(copies.cancel(background));
+        let ledger = plane.link_ledger(LINK_H2D).unwrap();
+        assert_eq!(ledger.total_in_flight_bytes(), 0);
+        assert_eq!(ledger.quarantined_ops, 2);
+        assert_eq!(plane.quarantined_lease_count(), 2);
         assert_eq!(copies.teardown_quarantined(), 1);
-        assert_eq!(copies.plane().quarantined_lease_count(), 0);
+        assert_eq!(plane.quarantined_lease_count(), 1);
+        assert_eq!(other.teardown_quarantined(), 1);
+        assert_eq!(plane.quarantined_lease_count(), 0);
     }
 
     /// Stage 3 + regression guard (Causes A & B):
     /// - `TransferPriority::WriteBack` (`Streaming`) never trips cross-link
     ///   `Blocking` preemption on `LINK_STORAGE_NVME`.
-    /// - When `BUS_HOST_DDR` is unsaturated (6 GB/s NVMe + 25 GB/s H2D < 60 GB/s),
-    ///   a `Blocking` NVMe op does NOT stall `LINK_COPY_H2D` speculative promotes.
-    /// - Once `BUS_HOST_DDR` is saturated (e.g. concurrent CPU-site reservation),
-    ///   a `Blocking` NVMe op DOES preempt `LINK_COPY_H2D` speculative promotes,
-    ///   and clearing the `Blocking` op fires the cross-link wakeup hook.
+    /// - Queued storage demand preempts speculative copies and wakes them
+    ///   when cleared, without claiming a particular physical topology.
     #[test]
     fn cross_link_storage_blocking_preempts_h2d_speculative_on_shared_plane() {
         seismic::testing::setup_only();
@@ -1351,60 +1277,24 @@ mod tests {
             Arc::clone(&shared_plane),
             transfer,
             Arc::clone(&events),
-            None,
+            Weak::new(),
         );
 
         // 1. WriteBack (`Streaming` on `LINK_D2H`) must NEVER trip cross-link
         //    `Blocking` preemption on `LINK_STORAGE_NVME`, even on a saturated bus.
-        let _ddr_sat_wb = shared_plane
-            .reserve_bus_scoped(BUS_HOST_DDR, 35e9)
-            .expect("saturate HostDdr");
         let t_wb = copies.post(TransferPriority::WriteBack, Vec::new(), None, None);
         assert!(
             !shared_plane.has_coupled_blocking_waiting(LINK_STORAGE_NVME),
             "WriteBack must not trip cross-link Blocking preemption on LINK_STORAGE_NVME"
         );
         assert!(copies.cancel(t_wb));
-        drop(_ddr_sat_wb);
-
-        // 2. Unsaturated HostDdr (6 + 25 = 31 GB/s < 60 GB/s) + full-duplex PCIe:
-        //    Blocking NVMe must NOT stall H2D speculative Promote.
         let t_bg_unsat = copies.post(TransferPriority::Promote, Vec::new(), None, None);
-        let storage_blocking_unsat = shared_plane
-            .submit(TransferRequest {
-                link: LINK_STORAGE_NVME,
-                key: ScheduleKey::blocking(GlobalUrgency(0), 1, 0, 1),
-                bytes: 2 * 1024 * 1024,
-                content_key: None,
-                placement: PlacementRequirement::FixedDestination,
-                compatibility: BatchCompatibility::Isolated,
-                src_lease: None,
-                dst_lease: BufferLease::unmanaged(
-                    DOMAIN_HOST_RAM,
-                    NonNull::dangling(),
-                    0,
-                    0,
-                    2 * 1024 * 1024,
-                    4096,
-                    0,
-                ),
-                direct: true,
-            })
-            .unwrap();
         let (bid_unsat, payload_unsat) = copies
             .claim_next_from_plane()
-            .expect("unsaturated HostDdr must NOT cross-preempt H2D Promote");
+            .expect("no pending storage demand");
         assert_eq!(payload_unsat.ticket, t_bg_unsat);
         shared_plane.confirm_issued(bid_unsat, None);
         shared_plane.retire_issued(bid_unsat);
-        drop(storage_blocking_unsat);
-
-        // 3. Saturated HostDdr (35 + 6 + 25 = 66 GB/s >= 60 GB/s):
-        //    Blocking NVMe MUST preempt H2D speculative Promote, and clearing
-        //    it wakes `Copies` so H2D Promote resumes cleanly.
-        let _ddr_sat = shared_plane
-            .reserve_bus_scoped(BUS_HOST_DDR, 35e9)
-            .expect("saturate HostDdr");
         let t_bg = copies.post(TransferPriority::Promote, Vec::new(), None, None);
         let storage_blocking = shared_plane
             .submit(TransferRequest {
@@ -1430,12 +1320,11 @@ mod tests {
 
         assert!(
             copies.claim_next_from_plane().is_none(),
-            "H2D Background promote must yield while Blocking NVMe is queued on saturated HostDdr"
+            "H2D Background promote must yield while Blocking NVMe is queued"
         );
 
-        // Shadow quotes work lock-free for both storage and H2D links.
-        assert!(copies.shadow_quote_storage(2 * 1024 * 1024).effective_bps > 0.0);
-        assert!(copies.shadow_quote_h2d(2 * 1024 * 1024).effective_bps > 0.0);
+        assert!(shared_plane.quote(LINK_STORAGE_NVME, 2 * 1024 * 1024).is_none());
+        assert!(shared_plane.quote(LINK_H2D, 2 * 1024 * 1024).is_none());
 
         // Drop (cancel) the Blocking NVMe read -> H2D Promote is immediately admitted!
         drop(storage_blocking);
@@ -1445,10 +1334,9 @@ mod tests {
         assert_eq!(payload.ticket, t_bg);
         shared_plane.confirm_issued(bid, None);
         shared_plane.retire_issued(bid);
-        drop(_ddr_sat);
 
-        assert_eq!(shared_plane.bus_ledger(BUS_HOST_DDR).unwrap().in_flight_weighted_bytes, 0);
-        assert_eq!(shared_plane.bus_ledger(BUS_PCIE_ROOT).unwrap().in_flight_weighted_bytes, 0);
+        assert_eq!(shared_plane.link_ledger(LINK_H2D).unwrap().total_in_flight_bytes(), 0);
+        assert_eq!(shared_plane.link_ledger(LINK_D2H).unwrap().total_in_flight_bytes(), 0);
     }
 
     /// Regression test for `expert-copies-issue` panic ("claimed op has payload
@@ -1471,13 +1359,13 @@ mod tests {
             Arc::clone(&shared_plane),
             Transfer::new(&device).expect("CPU transfer A"),
             Arc::new(Events::default()),
-            None,
+            Weak::new(),
         );
         let copies_b = Copies::with_plane(
             Arc::clone(&shared_plane),
             Transfer::new(&device).expect("CPU transfer B"),
             Arc::new(Events::default()),
-            None,
+            Weak::new(),
         );
 
         let stopped = Arc::new(AtomicBool::new(false));
@@ -1534,14 +1422,14 @@ mod tests {
 
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         for &t in &tickets_a {
-            while !copies_a.completed(t).unwrap() {
-                assert!(std::time::Instant::now() < deadline, "copies_a ticket {t} timed out");
+            while !copies_a.take_completed(t).unwrap() {
+                assert!(std::time::Instant::now() < deadline, "copies_a ticket {t:?} timed out");
                 std::thread::sleep(Duration::from_millis(1));
             }
         }
         for &t in &tickets_b {
-            while !copies_b.completed(t).unwrap() {
-                assert!(std::time::Instant::now() < deadline, "copies_b ticket {t} timed out");
+            while !copies_b.take_completed(t).unwrap() {
+                assert!(std::time::Instant::now() < deadline, "copies_b ticket {t:?} timed out");
                 std::thread::sleep(Duration::from_millis(1));
             }
         }
@@ -1554,8 +1442,8 @@ mod tests {
         }
         assert_eq!(shared_plane.link_ledger(LINK_H2D).unwrap().total_in_flight_bytes(), 0);
         assert_eq!(shared_plane.link_ledger(LINK_D2H).unwrap().total_in_flight_bytes(), 0);
-        assert_eq!(shared_plane.bus_ledger(BUS_HOST_DDR).unwrap().in_flight_weighted_bytes, 0);
-        assert_eq!(shared_plane.bus_ledger(BUS_PCIE_ROOT).unwrap().in_flight_weighted_bytes, 0);
+        assert_eq!(shared_plane.link_ledger(LINK_H2D).unwrap().total_in_flight_bytes(), 0);
+        assert_eq!(shared_plane.link_ledger(LINK_D2H).unwrap().total_in_flight_bytes(), 0);
     }
 
     /// Proof cases #1, #2, and #4 end-to-end on `ExpertTransport` + `Copies`.
@@ -1604,39 +1492,22 @@ mod tests {
     }
 
     #[test]
-    fn issue_decode_demand_with_quarantines_after_partial_prefix_refusal() {
-        let (_device, copies) = cpu_copies();
-        // Case 1: refusal before any prefix is issued stays `refused_before_issue()`.
-        let err_before = match copies.issue_decode_demand_with(4096, |issued_prefix| {
-            assert!(!*issued_prefix);
-            Err(seismic::TransferError::RefusedBeforeIssue(
-                seismic::ExecutionError::SubmissionFailed("no work issued".into()),
-            ))
-        }) {
-            Err(e) => e,
-            Ok(_) => panic!("must fail before issue"),
-        };
-        assert!(err_before.refused_before_issue());
-        assert_eq!(
-            copies.inner.plane.link_ledger(LINK_H2D).unwrap().total_in_flight_bytes(),
-            0
-        );
+    fn submitting_refusal_releases_storage_but_partial_issue_quarantines_it() {
+        let plane = IoPlane::new_default();
+        let (before, batch) = plane.claim_direct_blocking(LINK_H2D, 4096, true).unwrap();
+        plane.refuse_before_issue(batch, "no work issued");
+        assert!(matches!(before.outcome(), Some(TransferOutcome::RefusedBeforeIssue(_))));
+        assert_eq!(plane.link_ledger(LINK_H2D).unwrap().total_in_flight_bytes(), 0);
+        assert_eq!(plane.quarantined_lease_count(), 0);
 
-        // Case 2: once `issued_prefix` is true, even a `RefusedBeforeIssue` from
-        // the trailing dispatch is promoted to `Execution` (`!refused_before_issue()`)
-        // and quarantined so caller never releases slots/holds while the prefix runs.
-        let err_after = match copies.issue_decode_demand_with(4096, |issued_prefix| {
-            *issued_prefix = true;
-            Err(seismic::TransferError::RefusedBeforeIssue(
-                seismic::ExecutionError::SubmissionFailed("tail refused after raw H2D".into()),
-            ))
-        }) {
-            Err(e) => e,
-            Ok(_) => panic!("must fail after partial prefix"),
-        };
-        assert!(
-            !err_after.refused_before_issue(),
-            "partial-prefix failure must never be reported as refused_before_issue"
-        );
+        let (partial, batch) = plane.claim_direct_blocking(LINK_H2D, 4096, true).unwrap();
+        plane.quarantine_batch(batch, "tail refused after first copy");
+        assert!(matches!(partial.outcome(), Some(TransferOutcome::Quarantined(_))));
+        let ledger = plane.link_ledger(LINK_H2D).unwrap();
+        assert_eq!(ledger.submitting_bytes, 0);
+        assert_eq!(ledger.total_in_flight_bytes(), 0);
+        assert_eq!(ledger.total_completed_bytes(), 0);
+        assert_eq!(plane.quarantined_lease_count(), 1);
+        assert_eq!(plane.teardown_quarantined(), 1);
     }
 }

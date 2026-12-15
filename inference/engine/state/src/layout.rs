@@ -463,16 +463,10 @@ impl HistoryDomains {
                 .map_err(|error| error.to_string())
         };
         match (&indexer.keys, rows) {
-            // A rounding would be state no indexer form keeps.
-            (
-                IndexerKeys::Pooled(
-                    pooled @ PooledRows {
-                        rounding: RowRounding::None,
-                        ..
-                    },
-                ),
-                _,
-            ) => {
+            // Pooling rounds the complete key before publication. Its
+            // F32 plane represents every rounded code exactly. The pending
+            // projection and gates remain F32 until their group completes.
+            (IndexerKeys::Pooled(pooled), _) => {
                 let rate = host(pooled.rate, "selection block")?;
                 if rate < 2 {
                     return Err("a selection block holds at least two rows".into());
@@ -480,9 +474,6 @@ impl HistoryDomains {
                 let window = pending(keys, &pooled.pool, width)?
                     .ok_or("pooled indexer keys of a pool without pending tokens")?;
                 self.produce(rate, Some(window), component(DType::F32, false)?)
-            }
-            (IndexerKeys::Pooled(_), _) => {
-                Err("rounded pooled indexer keys have no state layout".into())
             }
             // F32 holds a rounded key's values exactly, and the scoring
             // entry reads one key element (`indexer_score`).
@@ -1682,7 +1673,7 @@ mod tests {
 
     /// An attention whose selected read's indexer pools its keys by `pool`
     /// under `norm` at rate 4 over keys of 64.
-    fn selected_attention(pool: Pool, norm: PoolNorm) -> Operator {
+    fn selected_attention(pool: Pool, norm: PoolNorm, rounding: RowRounding) -> Operator {
         let Operator::Attention(mut attention) = attention() else {
             unreachable!("an attention operator")
         };
@@ -1700,7 +1691,7 @@ mod tests {
                 projection: weight(&[64, 32]),
                 pool,
                 norm,
-                rounding: RowRounding::None,
+                rounding,
             }),
             head_weights: HeadWeights::Uniform,
             scale: 0.125,
@@ -1718,13 +1709,18 @@ mod tests {
                 norm: magnitude_family_contracts::LayerNorm { weight: weight(&[64]), epsilon: 1e-6 },
                 bias: weight(&[64]),
             },
+            RowRounding::None,
         )
     }
 
     /// The Window and Block components of a selected read whose indexer
     /// pools its keys by `pool` under `norm` at rate 4 over keys of 64.
-    fn pooled_key_layout(pool: Pool, norm: PoolNorm) -> (Vec<ComponentDescriptor>, Vec<ComponentDescriptor>) {
-        let attention = selected_attention(pool, norm);
+    fn pooled_key_layout(
+        pool: Pool,
+        norm: PoolNorm,
+        rounding: RowRounding,
+    ) -> (Vec<ComponentDescriptor>, Vec<ComponentDescriptor>) {
+        let attention = selected_attention(pool, norm, rounding);
         let decoder = decoder(ActivationDType::BF16, vec![block(attention)]);
         let layout = ModelStateLayout::derive(&decoder, &[], KvCodec::AffineK8V4, 0).unwrap();
         let [
@@ -1753,8 +1749,13 @@ mod tests {
     /// named by part.
     #[test]
     fn a_pooled_key_indexer_keeps_its_raw_and_block_keys() {
-        let layout = pooled_key_layout(Pool::Mean, PoolNorm::Pooled(norm(64)));
-        assert_eq!(layout, (vec![index_keys(64, true)], vec![index_keys(64, false)]));
+        for rounding in [
+            RowRounding::None,
+            block_rounding(BlockElement::E2M1, 16, BlockScale::E4M3, 6.0 * 2f64.powi(-9)),
+        ] {
+            let layout = pooled_key_layout(Pool::Mean, PoolNorm::Pooled(norm(64)), rounding);
+            assert_eq!(layout, (vec![index_keys(64, true)], vec![index_keys(64, false)]));
+        }
     }
 
     /// GLM's: each pending token's normed key and its gate scores beside
@@ -1767,6 +1768,7 @@ mod tests {
                 norm: magnitude_family_contracts::LayerNorm { weight: weight(&[64]), epsilon: 1e-6 },
                 bias: weight(&[64]),
             },
+            RowRounding::None,
         );
         assert_eq!(layout, (vec![index_keys(128, true)], vec![index_keys(64, false)]));
     }

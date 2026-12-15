@@ -233,6 +233,10 @@ pub(crate) fn fixture_manifest(definition: &ModelDefinition) -> PackageManifest 
         crate::operators::head_weights(head).expect("fixture head block indices fit u32")
     });
     let descriptors = std::iter::once(&decoder.entry.embedding)
+        .chain(match &decoder.entry.norm {
+            Some(magnitude_family_contracts::EntryNorm::Rms { norm, .. }) => Some(&norm.weight),
+            _ => None,
+        })
         .chain(
             crate::operators::decoder_weights(decoder)
                 .into_iter()
@@ -281,7 +285,6 @@ pub(crate) fn fixture_manifest(definition: &ModelDefinition) -> PackageManifest 
 /// The planning fixture with a separate DFlash draft, which owns its output
 /// projection or reads the target's (`owns_output`). The projection the
 /// draft reads is Q8_0, the form a progressive readout is offered for.
-#[cfg(test)]
 pub(crate) fn separate_draft_fixture(owns_output: bool) -> (ModelDefinition, PackageManifest) {
     use magnitude_family_contracts::{
         BlockAttention, BlockLayout, DraftDefinition, DraftEmbedding, DraftMethod, TapPoint,
@@ -360,11 +363,10 @@ pub(crate) fn separate_draft_fixture(owns_output: bool) -> (ModelDefinition, Pac
 /// The planning fixture over four hyper-connection streams: its lone
 /// attention mixer reads through a mix site and scatters into the
 /// streams, and its exit is a hyper-connection head, with no output
-/// norm. Its hidden width is the mix sites' (`mix_site_hidden`), so
-/// every backend's kernels admit it.
+/// norm. The stream projection takes H as an unconstrained runtime dimension.
 pub fn hyper_connection_fixture_definition() -> ModelDefinition {
     use magnitude_family_contracts::{HyperConnectionMixing, HyperConnections};
-    let hidden = mix_site_hidden();
+    let hidden = HIDDEN;
     let mut definition = fixture_definition_of(hidden);
     let decoder = &mut definition.decoder;
     decoder.residual = ResidualForm::HyperConnections(HyperConnections {
@@ -380,56 +382,25 @@ pub fn hyper_connection_fixture_definition() -> ModelDefinition {
     definition
 }
 
+/// A locally executable multi-stream target with a draft tap that cannot
+/// yet be exchanged across ranks. Reuse the single-stream draft's one
+/// hidden-width tap and its own output projection.
+pub fn multistream_draft_fixture() -> (ModelDefinition, PackageManifest) {
+    use magnitude_family_contracts::{SublayerIndex, TapPoint};
+    let (mut base, mut package) = separate_draft_fixture(true);
+    let mut definition = hyper_connection_fixture_definition();
+    let mut draft = base.draft.take().unwrap();
+    draft.taps = vec![TapPoint::Sublayer(SublayerIndex { block: 0, sublayer: 0 })];
+    definition.draft = Some(draft);
+    definition.validate().unwrap();
+    let mut manifest = fixture_manifest(&definition);
+    manifest.draft = package.draft.take();
+    (definition, manifest)
+}
+
 /// The streams and low rank of the hyper-connection fixtures.
 pub(crate) const STREAMS: u64 = 4;
 const RANK: u64 = 64;
-
-/// The smallest multiple of the planning fixture's hidden width at which
-/// every backend's `stream_mix_down` declares a configuration for the
-/// hyper-connection fixtures' mix sites (`STREAMS` streams, rank `RANK`),
-/// with and without inject weights: read from each backend's declared
-/// domain, so no fixture built at it names a shape a backend has no
-/// configuration for.
-pub(crate) fn mix_site_hidden() -> u64 {
-    use seismic::{BackendName, Element, NativeSpecialization, NativeSpecializationError};
-    let elements = [
-        ("A", Element::bf16()),
-        ("NW", Element::f16()),
-        ("DW", Element::f16()),
-        ("IW", Element::f16()),
-    ];
-    let implementations = BackendName::ALL.map(|backend| {
-        seismic::generated::native_implementation_at::<magnitude_kernels::stream_mix_down::Entry>(backend, &elements)
-            .expect("the kernels bundle resolves `stream_mix_down`")
-            .unwrap_or_else(|| panic!("{backend:?} implements `stream_mix_down`"))
-            .at_device(&seismic::device::BackendFloor(backend))
-    });
-    let admits = |implementation: &seismic::OnDevice, hidden: u64, injected: bool| {
-        let statics = implementation.statics.iter().fold(NativeSpecialization::new(), |statics, name| {
-            let value = match name.as_str() {
-                "H" => hidden,
-                "S" => STREAMS,
-                "LR" => RANK,
-                "C" => u64::from(injected),
-                other => unreachable!("`stream_mix_down` declares no static `{other}`"),
-            };
-            statics.with_static(name.clone(), value)
-        });
-        match implementation.admits(&statics) {
-            Ok(()) => true,
-            Err(NativeSpecializationError::Inadmissible) => false,
-            Err(error) => panic!("`stream_mix_down`'s domain is evaluable: {error}"),
-        }
-    };
-    (1..=64)
-        .map(|multiple| multiple * HIDDEN)
-        .find(|&hidden| {
-            implementations
-                .iter()
-                .all(|implementation| admits(implementation, hidden, true) && admits(implementation, hidden, false))
-        })
-        .expect("every backend's `stream_mix_down` admits a mix site at some fixture hidden width")
-}
 
 /// A mix site at hidden width `hidden`, with inject weights when
 /// `injected`.

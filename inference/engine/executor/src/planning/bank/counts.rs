@@ -35,24 +35,28 @@ impl ExpertBankPlan {
     /// The bank's counts ([`BankCounts`]), derived from the plan as it is
     /// now. Why a charge does not fit `u64`.
     pub fn counts(&self) -> Result<BankCounts, String> {
-        let groups = 0..self.groups().len();
-        let slots = (0..=self.ceiling)
-            .map(|slots| {
-                Ok(Held {
-                    records: groups.clone().map(|group| self.records_at(group, slots)).collect(),
-                    charge: self.resident_charge(slots)?,
-                })
-            })
-            .collect::<Result<_, String>>()?;
+        let holdings = |tier, ceiling| {
+            let mut held: Vec<Held> = Vec::new();
+            for coordinate in 0..=ceiling {
+                let records: Vec<_> = (0..self.groups().len()).map(|group| match tier {
+                    super::BankTier::Bank => self.records_at(group, coordinate),
+                    super::BankTier::Host => self.host_records(group, coordinate),
+                }).collect();
+                // A growth can only join new slabs and a shrink can only
+                // retire existing ones. Equal total bytes alone cannot prove
+                // that a transition between heterogeneous groups is legal.
+                if let Some(previous) = held.last() {
+                    assert!(previous.records.iter().zip(&records).all(|(before, after)| before <= after),
+                        "{tier:?} records are not nested at coordinate {coordinate}");
+                }
+                let charge = self.records_charge(tier, |group| records[group])?;
+                held.push(Held { records, charge });
+            }
+            Ok::<_, String>(held)
+        };
+        let slots = holdings(super::BankTier::Bank, self.ceiling)?;
         let host = match self.host_ceiling() {
-            Some(ceiling) => (0..=ceiling)
-                .map(|host| {
-                    Ok(Held {
-                        records: groups.clone().map(|group| self.host_records(group, host)).collect(),
-                        charge: self.host_charge(host)?,
-                    })
-                })
-                .collect::<Result<_, String>>()?,
+            Some(ceiling) => holdings(super::BankTier::Host, ceiling)?,
             None => Vec::new(),
         };
         let host_saturation = (0..=self.ceiling)

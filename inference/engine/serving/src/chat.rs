@@ -1078,7 +1078,10 @@ pub(crate) fn validate_request(
         frequency_penalty: request.frequency_penalty,
         seed: request.seed,
     })?;
-    let suppressed_tokens = suppressed_tokens(request.logit_bias.unwrap_or_default())?;
+    let suppressed_tokens = match request.logit_bias {
+        Some(logit_bias) => suppressed_tokens(logit_bias)?,
+        None => BTreeSet::new(),
+    };
     // A request that does not cache its prompt shares nothing, so its salt
     // is moot once validated.
     let partition = cache_salt(request.cache_salt)?;

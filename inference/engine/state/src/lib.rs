@@ -27,7 +27,7 @@ pub use mesh::{
 };
 
 pub use codec::{
-    AFFINE_GROUP, AffineGeometry, Codec, CodecIdentity, CodecSpec, ComponentDescriptor,
+    AffineGeometry, Codec, CodecIdentity, CodecSpec, ComponentDescriptor,
     ComponentRole, HistoryEncoding, HistoryValue, KvCodec, LayerRef, LayoutError, PlaneDescriptor, PlaneName,
     VectorKind,
 };
@@ -56,6 +56,12 @@ pub enum Error {
     BanksExhausted {
         capacity: usize,
     },
+    /// Growth failed and at least one cleanup failed too. Keep the original
+    /// refusal and every rank's cleanup faults in unwind order.
+    ProvisionRollback {
+        cause: Box<Error>,
+        failures: Vec<(usize, seismic::TensorError)>,
+    },
     /// A step's rows need a slab its provisioning did not back: the step
     /// fits once it provisions.
     Unbacked,
@@ -83,6 +89,13 @@ impl std::fmt::Display for Error {
             Self::BanksExhausted { capacity } => {
                 write!(f, "all {capacity} recurrent banks have live claims")
             }
+            Self::ProvisionRollback { cause, failures } => {
+                write!(f, "{cause}")?;
+                for (rank, error) in failures {
+                    write!(f, ", rank {rank} rollback failed ({error})")?;
+                }
+                Ok(())
+            }
             Self::Unbacked => f.write_str("a step's rows need a slab its provisioning did not back"),
             Self::UnsupportedBankComponent(component) => {
                 write!(f, "recurrent bank component {component:?} is not supported")
@@ -97,7 +110,14 @@ impl std::fmt::Display for Error {
     }
 }
 
-impl std::error::Error for Error {}
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::ProvisionRollback { cause, .. } => Some(cause.as_ref()),
+            _ => None,
+        }
+    }
+}
 
 impl Error {
     /// Whether this refuses a step only until it provisions as usual: its
@@ -261,6 +281,7 @@ impl Arena {
         self.slabs.get(&slab) == Some(&SlabState::Admitted)
     }
 
+    #[cfg(test)]
     fn backed_slabs(&self) -> BTreeSet<usize> {
         self.slabs.keys().copied().collect()
     }
@@ -1522,8 +1543,7 @@ impl StoreBindings {
     /// allocation returns a capacity error without publishing tentative
     /// backing or changing accepted state.
     pub fn provision(&mut self, demands: &[RowDemand], banks: usize) -> Result<(), Error> {
-        self.store
-            .provision_with_growth(demands, &[], banks, GrowthChoice::Preferred)
+        self.provision_with_growth(demands, &[], banks, GrowthChoice::Preferred)
     }
 
     /// Back slabs for one step's `demands` and, held in reserve, for the
@@ -1537,8 +1557,35 @@ impl StoreBindings {
         banks: usize,
         choice: GrowthChoice,
     ) -> Result<(), Error> {
-        self.store
-            .provision_with_growth(demands, queued, banks, choice)
+        Self::provision_ranks(std::slice::from_mut(self), demands, queued, banks, choice)
+    }
+
+    /// One growth operation across the participating ranks. Keep only changes
+    /// a later rank could have to undo, so a single rank needs no rank vector.
+    fn provision_ranks(
+        ranks: &mut [Self],
+        demands: &[RowDemand],
+        queued: &[RowDemand],
+        banks: usize,
+        choice: GrowthChoice,
+    ) -> Result<(), Error> {
+        let last = ranks.len() - 1;
+        let mut previous = Vec::with_capacity(last);
+        for (rank, bindings) in ranks.iter().enumerate() {
+            let mut changes = Provision::new(&bindings.store);
+            if let Err(cause) = changes.grow(demands, queued, banks, choice) {
+                return Err(rollback_provision(
+                    cause,
+                    previous,
+                    changes,
+                    Provision::rollback,
+                ));
+            }
+            if rank != last {
+                previous.push(changes);
+            }
+        }
+        Ok(())
     }
 
     /// Release every slab beyond the room `next` claims: what the admitted
@@ -1624,12 +1671,115 @@ pub enum GrowthChoice {
     Preferred,
 }
 
-/// Snapshot of one rank's pre-provision history slab states and recurrent
-/// bank backing, used by [`MeshStateStore::provision`] to unwind ranks `0..p`
-/// atomically if rank `p` fails.
-struct ProvisionSnapshot {
-    history_slabs: Vec<BTreeMap<usize, SlabState>>,
-    recurrent: Option<(BTreeSet<usize>, usize)>,
+/// Only mutations made by this provision. Adding a batch of slabs and
+/// admitting a step each publish all or nothing and return the affected
+/// indices, including any previously reserved slabs the step admitted.
+struct Provision<'a> {
+    store: &'a StateStore,
+    history: Vec<(HistoryDomainId, Vec<usize>)>,
+    recurrent: Vec<usize>,
+    admitted: Vec<(HistoryDomainId, usize)>,
+}
+
+impl<'a> Provision<'a> {
+    fn new(store: &'a StateStore) -> Self {
+        Self {
+            store,
+            history: Vec::new(),
+            recurrent: Vec::new(),
+            admitted: Vec::new(),
+        }
+    }
+
+    fn grow(
+        &mut self,
+        demands: &[RowDemand],
+        queued: &[RowDemand],
+        banks: usize,
+        choice: GrowthChoice,
+    ) -> Result<(), Error> {
+        let bank_slabs = self.store.bank_growth_slabs(banks)?;
+        let plans = self
+            .store
+            .history_growth_plans(&[demands, queued].concat(), choice)?;
+        for (index, count) in plans.into_iter().enumerate() {
+            if count != 0 {
+                let domain = HistoryDomainId(index);
+                let added = self.store.add_history_slabs(domain, count)?;
+                self.history.push((domain, added));
+            }
+        }
+        if bank_slabs != 0 {
+            self.recurrent = self.store.add_bank_slabs(bank_slabs)?;
+        }
+        self.admitted = self.store.admit(demands)?;
+        Ok(())
+    }
+
+    /// No advance can claim tentative rows or banks. Restore placement and
+    /// release each independent batch even if another release fails.
+    fn rollback(self) -> Vec<seismic::TensorError> {
+        let store = self.store;
+        store.withdraw(&self.admitted);
+        let mut failures = Vec::new();
+        let mut released = ShrinkRelease::default();
+        {
+            let mut backing = store.backing.borrow_mut();
+            if !self.recurrent.is_empty() {
+                let recurrent = backing.recurrent.as_mut().expect("provisioned bank slabs");
+                match store.release_bank_slabs(recurrent, &self.recurrent) {
+                    Ok(bytes) => released.recurrent = bytes,
+                    Err(error) => failures.push(error),
+                }
+            }
+            for (domain, added) in self.history.into_iter().rev() {
+                match store.release_history_slabs(&mut backing, domain.0, &added) {
+                    Ok(bytes) => released.history += bytes,
+                    Err(error) => failures.push(error),
+                }
+            }
+        }
+        let mut return_bytes = |pool: &Pool, bytes| {
+            if bytes != 0 {
+                if let Err(error) = pool.return_freed_sync(bytes) {
+                    failures.push(error);
+                }
+            }
+        };
+        if store.has_separate_recurrent_pool() {
+            return_bytes(
+                store.recurrent_pool().expect("separate recurrent pool"),
+                released.recurrent,
+            );
+            return_bytes(&store.pool, released.history);
+        } else {
+            return_bytes(&store.pool, released.total());
+        }
+        failures
+    }
+}
+
+/// Always unwind the failing rank first and then every completed rank.
+/// A refusal is retryable only under its original policy and a clean unwind.
+fn rollback_provision<T>(
+    cause: Error,
+    previous: Vec<T>,
+    failed: T,
+    mut rollback: impl FnMut(T) -> Vec<seismic::TensorError>,
+) -> Error {
+    let mut failures = Vec::new();
+    let current = (previous.len(), failed);
+    for (rank, changes) in std::iter::once(current).chain(previous.into_iter().enumerate().rev()) {
+        failures.extend(rollback(changes).into_iter().map(|error| (rank, error)));
+    }
+    if failures.is_empty() {
+        cause
+    } else {
+        Error::ProvisionRollback {
+            cause: Box::new(cause),
+            failures,
+        }
+    }
 }
 
 impl StateStore {
@@ -2189,181 +2339,6 @@ impl StateStore {
             .ok_or_else(|| Error::Request("state slab claim overflows".into()))
     }
 
-    fn provision_with_growth(
-        &self,
-        demands: &[RowDemand],
-        queued: &[RowDemand],
-        banks: usize,
-        choice: GrowthChoice,
-    ) -> Result<(), Error> {
-        let bank_slabs = self.bank_growth_slabs(banks)?;
-        let plans = self.history_growth_plans(&[demands, queued].concat(), choice)?;
-        // Growth of every domain and the banks is one fallible operation.
-        let before = self
-            .domains
-            .iter()
-            .map(|domain| domain.arena.borrow().backed_slabs())
-            .collect::<Vec<_>>();
-        for (index, &slabs) in plans.iter().enumerate() {
-            if let Err(error) = self.add_history_slabs(HistoryDomainId(index), slabs) {
-                self.rollback_history_growth(&before)?;
-                return Err(error);
-            }
-        }
-        if bank_slabs != 0 {
-            if let Err(error) = self.add_bank_slabs(bank_slabs) {
-                self.rollback_history_growth(&before)?;
-                return Err(error);
-            }
-        }
-        // Every slab the step's demands admit lies in the prefix backed for
-        // them and the queued rows.
-        self.admit(demands).map(drop)
-    }
-
-    /// Restore every domain's published history backing when a later part
-    /// of one aggregate growth fails. No advance has claimed the newly added
-    /// rows.
-    fn rollback_history_growth(&self, before: &[BTreeSet<usize>]) -> Result<(), Error> {
-        let mut freed = 0u64;
-        for (index, (domain, before)) in self.domains.iter().zip(before).enumerate() {
-            let added = domain
-                .arena
-                .borrow()
-                .slabs
-                .keys()
-                .copied()
-                .filter(|slab| !before.contains(slab))
-                .collect::<Vec<_>>();
-            if added.is_empty() {
-                continue;
-            }
-            self.backing.borrow_mut().history.mutate_domain(
-                index,
-                |history| -> Result<(), Error> {
-                    for slab in &added {
-                        history.slabs.free_slab(*slab)?;
-                        domain.arena.borrow_mut().unback_empty_slab(*slab);
-                    }
-                    history.rows = domain.backed_extent(&history.slabs);
-                    Ok(())
-                },
-            )?;
-            freed += added.len() as u64;
-        }
-        if freed > 0 {
-            self.pool.return_freed_sync(freed * self.pool.granule())?;
-        }
-        Ok(())
-    }
-
-    /// Snapshot of backed/admitted slabs and recurrent bank backing taken
-    /// before a multi-rank provision so a later rank's failure can unwind
-    /// this rank to its exact pre-provision state.
-    fn provision_snapshot(&self) -> ProvisionSnapshot {
-        let history_slabs = self
-            .domains
-            .iter()
-            .map(|domain| domain.arena.borrow().slabs.clone())
-            .collect();
-        let recurrent = self.backing.borrow().recurrent.as_ref().map(|recurrent| {
-            (
-                recurrent.slabs().backed().into_iter().collect(),
-                recurrent.banks(),
-            )
-        });
-        ProvisionSnapshot {
-            history_slabs,
-            recurrent,
-        }
-    }
-
-    /// Restore this rank's history slabs, slab admissions, and recurrent bank
-    /// slabs to `snapshot` after a multi-rank provision fails on another rank.
-    /// No advance has claimed any newly added rows or banks.
-    fn rollback_provision(&self, snapshot: ProvisionSnapshot) -> Result<(), Error> {
-        let mut freed_history = 0u64;
-        for (index, (domain, before)) in self
-            .domains
-            .iter()
-            .zip(snapshot.history_slabs)
-            .enumerate()
-        {
-            // Withdraw any previously-reserved slab that was admitted during this provision.
-            {
-                let mut arena = domain.arena.borrow_mut();
-                for (&slab, &state) in &before {
-                    if state == SlabState::Reserved && arena.is_admitted(slab) {
-                        arena.withdraw_slab(slab);
-                    }
-                }
-            }
-            let added = domain
-                .arena
-                .borrow()
-                .slabs
-                .keys()
-                .copied()
-                .filter(|slab| !before.contains_key(slab))
-                .collect::<Vec<_>>();
-            if added.is_empty() {
-                continue;
-            }
-            self.backing.borrow_mut().history.mutate_domain(
-                index,
-                |history| -> Result<(), Error> {
-                    for slab in &added {
-                        history.slabs.free_slab(*slab)?;
-                        domain.arena.borrow_mut().unback_empty_slab(*slab);
-                    }
-                    history.rows = domain.backed_extent(&history.slabs);
-                    Ok(())
-                },
-            )?;
-            freed_history += added.len() as u64;
-        }
-        if freed_history > 0 {
-            self.pool
-                .return_freed_sync(freed_history * self.pool.granule())?;
-        }
-
-        if let Some((before_bank_slabs, before_committed_banks)) = snapshot.recurrent {
-            let mut freed_banks = 0u64;
-            let mut backing = self.backing.borrow_mut();
-            if let Some(recurrent) = backing.recurrent.as_mut() {
-                let reserved = self.bank_capacity.storage_total()?;
-                let added = recurrent
-                    .slabs()
-                    .backed()
-                    .into_iter()
-                    .filter(|slab| !before_bank_slabs.contains(slab))
-                    .collect::<Vec<_>>();
-                if !added.is_empty() {
-                    recurrent.mutate_slabs(|slabs, banks| -> Result<(), Error> {
-                        for slab in &added {
-                            slabs.free_slab(*slab)?;
-                            let start = slab * self.bank_slab_banks;
-                            let end = (start + self.bank_slab_banks).min(reserved);
-                            self.banks.mark_slab_unavailable(start, end);
-                        }
-                        if before_committed_banks < *banks {
-                            self.banks.resize(*banks, before_committed_banks);
-                            *banks = before_committed_banks;
-                        }
-                        Ok(())
-                    })?;
-                    freed_banks = added.len() as u64;
-                }
-            }
-            drop(backing);
-            if freed_banks > 0 {
-                let rpool = self.recurrent_pool.as_ref().unwrap_or(&self.pool);
-                rpool.return_freed_sync(freed_banks * rpool.granule())?;
-            }
-        }
-        Ok(())
-    }
-
     fn bank_growth_slabs(&self, banks: usize) -> Result<usize, Error> {
         let shortage = banks.saturating_sub(self.banks.available());
         if shortage == 0 || !self.has_recurrent_components() {
@@ -2379,7 +2354,8 @@ impl StateStore {
         let backed = slabs.backed().into_iter().collect::<BTreeSet<_>>();
         let mut additional = 0;
         let mut added_banks = 0;
-        for index in 0..reserved.div_ceil(self.bank_slab_banks) {
+        // Plan exactly the writable slots that add_bank_slabs can back.
+        for index in self.bank_start_slab()..reserved.div_ceil(self.bank_slab_banks) {
             if !backed.contains(&index) && added_banks < shortage {
                 let start = index * self.bank_slab_banks;
                 added_banks += (start + self.bank_slab_banks).min(reserved) - start;
@@ -2557,65 +2533,80 @@ impl StateStore {
         Ok(self.shrink_pools(next, false, true)?.recurrent)
     }
 
-    fn shrink_pools(&self, next: &NextSteps, shrink_history: bool, shrink_recurrent: bool) -> Result<ShrinkRelease, Error> {
-        let mut history_released = 0u64;
-        let mut recurrent_released = 0u64;
+    fn shrink_pools(
+        &self,
+        next: &NextSteps,
+        shrink_history: bool,
+        shrink_recurrent: bool,
+    ) -> Result<ShrinkRelease, Error> {
+        let mut released = ShrinkRelease::default();
         let mut backing = self.backing.borrow_mut();
         let (history_victims, recurrent_victims) = self.shrink_victims(&backing, next)?;
         if shrink_history {
             for (index, victims) in history_victims.into_iter().enumerate() {
-                if victims.is_empty() {
-                    continue;
-                }
-                let domain = &self.domains[index];
-                backing
-                    .history
-                    .mutate_domain(index, |history| -> Result<(), Error> {
-                        for slab in victims {
-                            assert!(history.slabs.free_slab(slab)?, "a backed history slab frees");
-                            domain.arena.borrow_mut().unback_empty_slab(slab);
-                            history_released += 1;
-                        }
-                        history.rows = domain.backed_extent(&history.slabs);
-                        Ok(())
-                    })?;
-            }
-        }
-        let mut recurrent_granule = 0u64;
-        if shrink_recurrent {
-            if let Some(recurrent) = backing.recurrent.as_mut() {
-                recurrent_granule = recurrent.slabs().pool().granule();
-                let reserved = self.bank_capacity.storage_total()?;
-                let span = |slab: usize| {
-                    let start = slab * self.bank_slab_banks;
-                    start..(start + self.bank_slab_banks).min(reserved)
-                };
-                if !recurrent_victims.is_empty() {
-                    recurrent.mutate_slabs(|slabs, banks| -> Result<(), Error> {
-                        for slab in recurrent_victims {
-                            assert!(slabs.free_slab(slab)?, "a backed bank slab frees");
-                            recurrent_released += 1;
-                            let range = span(slab);
-                            self.banks.mark_slab_unavailable(range.start, range.end);
-                        }
-                        let extent = slabs
-                            .backed()
-                            .into_iter()
-                            .map(|slab| span(slab).end)
-                            .max()
-                            .unwrap_or(1);
-                        if extent < *banks {
-                            self.banks.resize(*banks, extent);
-                            *banks = extent;
-                        }
-                        Ok(())
-                    })?;
+                if !victims.is_empty() {
+                    released.history +=
+                        self.release_history_slabs(&mut backing, index, &victims)?;
                 }
             }
         }
-        Ok(ShrinkRelease {
-            history: history_released * self.pool.granule(),
-            recurrent: recurrent_released * recurrent_granule,
+        if shrink_recurrent && !recurrent_victims.is_empty() {
+            let recurrent = backing.recurrent.as_mut().expect("backed bank slabs");
+            released.recurrent = self.release_bank_slabs(recurrent, &recurrent_victims)?;
+        }
+        Ok(released)
+    }
+
+    fn release_history_slabs(
+        &self,
+        backing: &mut StoreBacking,
+        index: usize,
+        victims: &[usize],
+    ) -> Result<u64, seismic::TensorError> {
+        let domain = &self.domains[index];
+        backing.history.mutate_domain(index, |history| {
+            let count = history.slabs.free_slabs(victims)?;
+            assert_eq!(count, victims.len(), "every history slab was backed");
+            let mut arena = domain.arena.borrow_mut();
+            for &slab in victims {
+                arena.unback_empty_slab(slab);
+            }
+            history.rows = domain.backed_extent(&history.slabs);
+            Ok(count as u64 * history.slabs.pool().granule())
+        })
+    }
+
+    fn release_bank_slabs(
+        &self,
+        recurrent: &mut RecurrentBacking,
+        victims: &[usize],
+    ) -> Result<u64, seismic::TensorError> {
+        let reserved = self
+            .bank_capacity
+            .storage_total()
+            .expect("validated bank capacity");
+        let span = |slab: usize| {
+            let start = slab * self.bank_slab_banks;
+            start..(start + self.bank_slab_banks).min(reserved)
+        };
+        recurrent.mutate_slabs(|slabs, banks| {
+            let count = slabs.free_slabs(victims)?;
+            assert_eq!(count, victims.len(), "every bank slab was backed");
+            for &slab in victims {
+                let range = span(slab);
+                self.banks.mark_slab_unavailable(range.start, range.end);
+            }
+            let extent = slabs
+                .backed()
+                .into_iter()
+                .map(|slab| span(slab).end)
+                .max()
+                .unwrap_or(1);
+            if extent < *banks {
+                self.banks.resize(*banks, extent);
+                *banks = extent;
+            }
+            Ok(count as u64 * slabs.pool().granule())
         })
     }
 
@@ -2635,76 +2626,54 @@ impl StateStore {
         )
     }
 
-    /// Add whole history slabs to a domain, into its lowest unbacked slots,
-    /// held in reserve until a step's demand admits them.
-    fn add_history_slabs(&self, domain: HistoryDomainId, count: usize) -> Result<(), Error> {
-        if count == 0 {
-            return Ok(());
-        }
-        let mut backing = self.backing.borrow_mut();
-        backing
+    /// A refused batch publishes no slots. The pool may have grown before
+    /// the refusal, so give its newly empty blocks back immediately.
+    fn add_slabs(
+        slabs: &SlabTensor,
+        start: usize,
+        count: usize,
+    ) -> Result<Vec<usize>, seismic::TensorError> {
+        slabs
+            .add_slabs_from(start, count, SlabFill::Zeroed)
+            .inspect_err(|_| {
+                slabs.pool().return_empty_blocks();
+            })
+    }
+
+    /// Back the lowest free history slots in reserve until a step admits them.
+    fn add_history_slabs(
+        &self,
+        domain: HistoryDomainId,
+        count: usize,
+    ) -> Result<Vec<usize>, Error> {
+        self.backing
+            .borrow_mut()
             .history
-            .mutate_domain(domain.0, |history| -> Result<(), Error> {
-                let slab = &mut history.slabs;
-                let mut added = Vec::new();
-                for _ in 0..count {
-                    match slab.add_slab(SlabFill::Zeroed) {
-                        Ok(index) => added.push(index),
-                        Err(error) => {
-                            for index in &added {
-                                slab.free_slab(*index)?;
-                            }
-                            if !added.is_empty() {
-                                self.pool
-                                    .return_freed_sync(added.len() as u64 * self.pool.granule())?;
-                            }
-                            return Err(error.into());
-                        }
-                    }
-                }
+            .mutate_domain(domain.0, |history| {
+                let added = Self::add_slabs(&history.slabs, 0, count)?;
                 let domain = &self.domains[domain.0];
                 let mut arena = domain.arena.borrow_mut();
-                for index in added {
+                for &index in &added {
                     arena.back_slab(index);
                     history.rows = history
                         .rows
                         .max(((index + 1) * domain.slab_rows).min(domain.capacity));
                 }
-                Ok(())
+                Ok(added)
             })
     }
 
-    /// Add whole bank slabs into the lowest unbacked writable slots.
-    fn add_bank_slabs(&self, count: usize) -> Result<(), Error> {
-        if count == 0 {
-            return Ok(());
-        }
-        let start_slab = self.bank_start_slab();
+    /// Back the lowest free writable bank slots.
+    fn add_bank_slabs(&self, count: usize) -> Result<Vec<usize>, Error> {
+        let reserved = self.bank_capacity.storage_total()?;
         let mut backing = self.backing.borrow_mut();
         let recurrent = backing
             .recurrent
             .as_mut()
             .expect("recurrent layout has slabs");
-        let rpool = self.recurrent_pool.as_ref().unwrap_or(&self.pool);
-        recurrent.mutate_slabs(|slab, banks| -> Result<(), Error> {
-            let mut added = Vec::new();
-            for _ in 0..count {
-                match slab.add_slab_from(start_slab, SlabFill::Zeroed) {
-                    Ok(index) => added.push(index),
-                    Err(error) => {
-                        for index in &added {
-                            slab.free_slab(*index)?;
-                        }
-                        if !added.is_empty() {
-                            rpool
-                                .return_freed_sync(added.len() as u64 * rpool.granule())?;
-                        }
-                        return Err(error.into());
-                    }
-                }
-            }
-            let reserved = self.bank_capacity.storage_total()?;
-            for index in added {
+        recurrent.mutate_slabs(|slabs, banks| {
+            let added = Self::add_slabs(slabs, self.bank_start_slab(), count)?;
+            for &index in &added {
                 let start = index * self.bank_slab_banks;
                 let end = (start + self.bank_slab_banks).min(reserved);
                 if end > *banks {
@@ -2713,7 +2682,7 @@ impl StateStore {
                 }
                 self.banks.mark_slab_available(start, end);
             }
-            Ok(())
+            Ok(added)
         })
     }
 
@@ -3602,9 +3571,8 @@ mod tests {
         .unwrap()
     }
 
-    /// A bank of more than a slab's target holds one bank per slab: the
-    /// store commits the seed's slab and the slab of the writable bank a
-    /// sequence's first step writes, so that step grows nothing.
+    /// At one bank per slab, the zero seed stays unbacked. The first step
+    /// uses the committed writable bank, and the seed adds no capacity.
     #[test]
     fn a_first_step_grows_no_bank_slab() {
         let (store, _bindings) = OwnDevice::cpu_of(WIDE_BANK_BYTES)
@@ -3619,6 +3587,10 @@ mod tests {
         assert_eq!(store.bank_slab_banks(), 1);
         assert_eq!(store.available_banks(), BankCapacity { active: 2, in_flight: 1, retained: 0 }.startup_banks().unwrap() - 1);
         assert_eq!(store.growth_claim(&[], &[], 1).unwrap().minimum_bytes, 0);
+        assert_eq!(
+            store.growth_claim(&[], &[], 4).unwrap_err(),
+            Error::BanksExhausted { capacity: 3 }
+        );
     }
 
     /// The bytes of a bank of 20 Mi F32 words, more than a slab's target:

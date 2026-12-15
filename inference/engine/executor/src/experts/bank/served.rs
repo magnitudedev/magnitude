@@ -1,7 +1,7 @@
 use super::{ExpertBank, HeldTable};
 use magnitude_cost_model::LiveDecode;
 use crate::planning::BankTier;
-use crate::domain::{BankHolding, BankResize, BankResized, BankStep, DomainError, ElasticBank, ExpertResidency, GrowthMode, ResizeTimes, TableResidency};
+use crate::domain::{BankHolding, BankResize, BankResized, BankStep, DomainError, ElasticBank, ExpertResidency, ResizeTimes, TableResidency};
 use crate::experts::derived::{BankShape, HoldingTarget};
 use crate::memory::ledger::{CacheReclaimer, Claim, CommittedKind, DeviceLedgers, ReclaimError, ReclaimOutcome, Recorded, ReliefBoundary};
 use crate::CompletionWake;
@@ -42,7 +42,7 @@ impl CacheReclaimer for TableReclaimer {
         let (Some(bank), Some(table)) = (self.bank.upgrade(), self.table.upgrade()) else {
             return Ok(ReclaimOutcome::AtFloor);
         };
-        if keep_table_resident(&bank, self.ceiling).map_err(ReclaimError::Invariant)? {
+        if keep_table_resident(&bank, self.ceiling).map_err(ReclaimError)? {
             return Ok(ReclaimOutcome::AtFloor);
         }
         // Wait for a gap between flights before mutating a stored table's slabs.
@@ -54,7 +54,7 @@ impl CacheReclaimer for TableReclaimer {
             return Ok(ReclaimOutcome::AtFloor);
         }
         let (block, granule) = (bank.plan.table_block(), bank.plan.table_granule());
-        let charge = |records: u64| crate::planning::BankTable::charge(block, granule, records).map_err(ReclaimError::Invariant);
+        let charge = |records: u64| crate::planning::BankTable::charge(block, granule, records).map_err(ReclaimError);
         let Some(to) = crate::planning::releasing(from, self.floor, need, charge)? else {
             return Ok(ReclaimOutcome::AtFloor);
         };
@@ -62,7 +62,7 @@ impl CacheReclaimer for TableReclaimer {
         let tier = bank
             .plan
             .holding_storage(holding)
-            .ok_or_else(|| ReclaimError::Invariant(format!("{holding:?} of a bank without it")))?;
+            .ok_or_else(|| ReclaimError(format!("{holding:?} of a bank without it")))?;
         let before = table.charged_bytes();
         let floor_charge = charge(self.floor)?;
         let returned = bank
@@ -70,9 +70,9 @@ impl CacheReclaimer for TableReclaimer {
             .changes()
             .clone()
             .back(|_| {
-                match table.resize(to).map_err(|error| ReclaimError::Invariant(error.to_string()))? {
+                match table.resize(to).map_err(|error| ReclaimError(error.to_string()))? {
                     Ok(()) => {}
-                    Err(refusal) => return Err(ReclaimError::Invariant(format!("stored table refused shrink: {refusal}"))),
+                    Err(refusal) => return Err(ReclaimError(format!("stored table refused shrink: {refusal}"))),
                 }
                 let after = table.charged_bytes();
                 let released = before.saturating_sub(after);
@@ -80,7 +80,7 @@ impl CacheReclaimer for TableReclaimer {
                 bank.cache.fit(holding, above);
                 let returned = bank
                     .return_freed_sync(tier, released.max(need))
-                    .map_err(|error| ReclaimError::Invariant(error.to_string()))?;
+                    .map_err(|error| ReclaimError(error.to_string()))?;
                 Ok(returned)
             })?;
         match returned {
@@ -341,40 +341,6 @@ impl ServedBank {
         Ok(BankStep::Begun(tier))
     }
 
-    fn storage_overlap_per_layer(&self, read_line: Option<magnitude_cost_model::ReadLine>) -> Vec<f64> {
-        let read_s_per_byte = read_line.map_or(0.0, |line| line.seconds_per_byte());
-        let raw_slots = self.bank.slots();
-        let host = self.bank.host_slots().max(self.bank.plan.host_slots);
-        self.bank
-            .plan
-            .layers()
-            .iter()
-            .map(|layer| {
-                let total = layer.experts;
-                if read_s_per_byte <= 0.0 || total == 0 || layer.selected == 0 {
-                    return 0.0;
-                }
-                let vram = self.bank.plan.layer_vram_slots(layer, raw_slots).min(total);
-                let total_held = vram.saturating_add(host).min(total);
-                if total_held >= total {
-                    return 0.0;
-                }
-                // Conditional Zipf probability P(storage miss | VRAM miss) from the
-                // canonical MissModel: reflects actual NVMe-backed miss share instead
-                // of naive linear (E - V - H)/E, which severely overstates overlap
-                // when Host RAM covers the hot working set (e.g. 386/512 -> >94% hit).
-                let model = magnitude_cost_model::MissModel::of(total, layer.selected.min(total));
-                let vram_miss = model.misses(vram as f64 / total as f64);
-                let storage_miss = model.misses(total_held as f64 / total as f64);
-                let storage_given_vram_miss = if vram_miss > 0.0 {
-                    (storage_miss / vram_miss).clamp(0.0, 1.0)
-                } else {
-                    0.0
-                };
-                storage_given_vram_miss * read_s_per_byte
-            })
-            .collect()
-    }
 }
 
 impl ElasticBank for ServedBank {
@@ -638,7 +604,7 @@ impl ElasticBank for ServedBank {
         self.bank.plan.streamed_layers(lines)
     }
 
-    fn grow(&self, ledgers: &DeviceLedgers, holding: BankHolding, to: u64, mode: GrowthMode, wake: CompletionWake) -> Result<BankStep, DomainError> {
+    fn grow(&self, ledgers: &DeviceLedgers, holding: BankHolding, to: u64, wake: CompletionWake) -> Result<BankStep, DomainError> {
         // Hard load-phase barrier: refuse elastic growth until `seal_load(LoadComplete)`.
         if !self.bank.is_serving() {
             return Ok(BankStep::Deferred);
@@ -661,17 +627,11 @@ impl ElasticBank for ServedBank {
         let from = self.holding_charge(holding, at)?;
         let bytes = self.holding_charge(holding, to)? - from;
         let ledger = ledgers.of(tier);
-        let Ok(claim) = ledger.change(|keeping| match tier {
-            BankTier::Host => ledger.backing_pinned(&keeping.claims(), bytes),
-            BankTier::Bank => ledger.backing(&keeping.claims(), ledger.records_class(), bytes),
-        }) else {
+        if !self.bank.cache.admit_growth(ledger, tier, holding, bytes) {
             return Ok(BankStep::Deferred);
-        };
-        // Merged into the holding's single `Cached` entry immediately so
-        // synchronous admission reclaim can reclaim a running growth.
-        self.bank.cache.grow(holding, claim);
+        }
         let step = match holding {
-            BankHolding::Experts => self.bank.grow(to, ledger.clone(), mode, wake),
+            BankHolding::Experts => self.bank.grow(to, ledger.clone(), wake),
             BankHolding::Table { table: index } => self.resize_table(index, to, Instant::now(), Duration::ZERO, wake),
             BankHolding::Host => self.bank.grow_host(to, ledger.clone(), wake),
         };

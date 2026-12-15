@@ -1,3 +1,4 @@
+use crate::experts::layout::RouteHeader;
 use super::*;
 
 /// A request whose misses all landed after its route resolved them (a
@@ -253,7 +254,7 @@ fn a_parked_routing_record_of_a_broken_count_panics() {
     let harness = hosted("parked-count", 4, STAGING);
     let step = harness.step();
     let sequence = step.sequence();
-    let count = (sequence % WORDS.flight) as usize * WORDS.routing_words() as usize + constants::RING_COUNT as usize;
+    let count = (sequence % WORDS.flight) as usize * WORDS.routing_words() as usize + RouteHeader::COUNT as usize;
     harness.route_sourced(&step, 0, &[], &[]);
     for broken in [-1, WORDS.choices as i32 + 1] {
         harness.layers[0].4.store(count, broken);

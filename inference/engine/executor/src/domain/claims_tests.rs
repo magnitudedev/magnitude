@@ -32,20 +32,27 @@ fn committed_of<F: crate::domain::ProgramFamily>(
         .collect()
 }
 
-/// A load commits its arena on the device's ledger as it starts, before
-/// any prompt or bank growth (memory-failures items 22, 33, 50): one claim
-/// holding what its graph scratch charged, so a bank sized from the ledger
-/// afterwards can never take the room places run in.
+/// The initial arena retains only physically allocated buffers on each
+/// store. A split device can have all startup storage on its host.
 #[test]
-fn a_load_commits_its_arena_before_any_prompt() {
+fn a_load_commits_only_actual_slot_allocations_before_any_prompt() {
+    use crate::memory::ledger::{CommittedKind, Holding};
     for backend in bank_backends() {
         let (domain, _bindings) = banked_chain(backend, 4, 3);
-        let arena = committed_of(&domain, crate::memory::ledger::CommittedKind::Arena);
         let (claim, allocated, _) = domain.arena_terms();
-        assert!(
-            matches!(arena.as_slice(), [bytes] if *bytes > 0 && *bytes == claim) && claim == allocated,
-            "{backend:?}: the arena's claims {arena:?}, {allocated} bytes of them allocated"
-        );
+        let device_claims = committed_of(&domain, CommittedKind::Arena);
+        assert_eq!(device_claims.iter().sum::<u64>(), claim);
+        assert_eq!(claim, allocated);
+        let ledgers = domain.resources.ledgers();
+        let host = if ledgers.has_separate_host() {
+            ledgers.host().entries().into_iter()
+                .filter(|entry| entry.holding == Holding::Committed(CommittedKind::Arena))
+                .map(|entry| entry.bytes)
+                .sum()
+        } else {
+            0
+        };
+        assert!(claim + host > 0, "{backend:?}: state copy storage is backed at startup");
     }
 }
 
@@ -191,7 +198,8 @@ fn a_taken_idle_cache_with_no_slot_left_goes_in_a_change() {
         ledger.change(|keeping| ledger.execute(&keeping.claims(), plan, ReliefBoundary::InFlight));
         assert!(domain.idle_class.taken(), "{backend:?}: the relief took the idle slots' cache");
         // The slots are released apart from their cache, which stays taken.
-        assert!(domain.resources.release_idle_slots(Vec::new(), None, crate::CompletionWake::new(|| {})), "{backend:?}");
+        let retired = crate::domain::ProgramFamily::release_group(&*domain.family, domain.quiet().unwrap()).unwrap();
+        assert!(domain.resources.release_idle_slots(Vec::new(), retired, crate::CompletionWake::new(|| {})), "{backend:?}");
         while domain.advance_slot_release().is_none() {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
@@ -270,7 +278,7 @@ fn a_class_opening_short_of_room_never_takes_its_own_idle_slots() {
         assert!(idle > 0, "{backend:?}: the closed class idles as cache");
         // A class of three places grows a place's slots past the idle two.
         let device = domain.domain.device().clone();
-        let demand = super::class_demand(&domain.execution, &domain.resources, &*domain.family, &device, 3, None).unwrap();
+        let demand = super::class_demand(&domain.execution, &domain.resources, &*domain.family, 3, None).unwrap();
         let (grows, _) = domain.resources.ledgers().placed(&device, demand);
         assert!(grows > 0, "{backend:?}: a third place grows slots");
         // Another holding takes every byte of free room, none of the cache:
@@ -660,7 +668,7 @@ fn open_group_reclaims_elastic_bank_and_bank_growth_preserves_warm_graph_slots()
         let _ = domain.advance_state_pool_release();
         let ledger = domain.resources.ledgers().device().clone();
         let device = domain.domain.device().clone();
-        let demand = super::class_demand(&domain.execution, &domain.resources, &*domain.family, &device, 3, None).unwrap();
+        let demand = super::class_demand(&domain.execution, &domain.resources, &*domain.family, 3, None).unwrap();
         let (on_device, _) = domain.resources.ledgers().placed(&device, demand);
         assert!(on_device > 0, "{backend:?}: 3-place class requires device bytes");
 

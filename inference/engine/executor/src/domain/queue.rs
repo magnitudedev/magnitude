@@ -144,8 +144,8 @@ enum Follow {
 /// advance, following the entry of the step before, and its launch leases.
 pub(super) struct QueuedPriming {
     advance: OwnedSuccessorAdvance,
-    graph_workspace: NativeGraphWorkspaceLease,
-    graph_output: NativeGraphOutputLease,
+    graph_workspace: WorkspaceLease,
+    graph_output: OutputLease,
 }
 
 /// Deferred drafter state reservation for a chained prompt chunk: its drafter
@@ -376,9 +376,8 @@ impl<F: ProgramFamily> QueuedStep<F> {
             .map(|priming| priming.submission.finish().map(drop));
         // The wait stays in the host's turn: a request that stops decoding
         // plainly pays for the step it discarded in its next launch. Its
-        // output completes as a used step's does (its reads land, its expert
-        // bank's step completes, releasing what it held); the slots' read
-        // failures fail nothing, as no sequence takes its outputs.
+        // stored reads and expert step still retire. No sequence consumes
+        // the discarded outputs, so per-slot read failures are irrelevant.
         let finished = self.flight.submission.finish().map(|completed| {
             let (core, output) = completed.into_parts();
             let completed = output.complete(
@@ -1037,10 +1036,6 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         let Some(front) = self.queued_front(&predicted, before, entry.as_ref())? else {
             return Ok(());
         };
-        // The successor is a chain of one: its output and the spare.
-        let Ok(spare) = self.resources.target_graph().acquire_output() else {
-            return Ok(());
-        };
         let Some(launch) = self.build_successor(
             flight.submission.launch().advances(),
             &predicted,
@@ -1059,9 +1054,40 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         };
         let started = Instant::now();
         let epoch = self.launch_epoch();
-        let (submission, _) = match self.submit_chain(Chain::one(launch), spare) {
+        let (submission, _) = match self.submit_chain(Chain::one(launch)) {
             Ok(submitted) => submitted.split_first(),
-            Err(refusal) => return Err(DomainError::from(refusal.error)),
+            Err(crate::programs::ChainRefusal::Unsubmitted { error, .. }) => {
+                return Err(DomainError::from(error));
+            }
+            Err(crate::programs::ChainRefusal::Partial {
+                error,
+                committed,
+                unsubmitted,
+            }) => {
+                drop(unsubmitted);
+                let (first_committed, rest_committed) = committed.split_first();
+                let mut committed_errors = Vec::new();
+                for (idx, mut sub) in std::iter::once(first_committed)
+                    .chain(rest_committed)
+                    .enumerate()
+                {
+                    if let Err(dev_err) = sub.completion().result() {
+                        tracing::error!(
+                            link_index = idx,
+                            error = %dev_err,
+                            "committed prefix link failed during partial chain refusal retirement"
+                        );
+                        committed_errors.push(format!("link {idx}: {dev_err}"));
+                    }
+                }
+                if committed_errors.is_empty() {
+                    return Err(DomainError::from(error));
+                }
+                return Err(DomainError::Device(crate::DeviceError::Execution(format!(
+                    "{error}; committed prefix retirement also failed: {}",
+                    committed_errors.join("; ")
+                ))));
+            }
         };
         self.queue = Queue::Successor(self.queued_step(
             flight,
@@ -1157,7 +1183,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     /// Whether a plain pipelined decode continuation should pause so the next
     /// launch returns to [`ExecutorDomain::front_pass`]: only on a fronting
     /// load (`self.fronts()`) once [`TwoRowPricing`] wants a non-plain
-    /// pass or a backed-off plain-streak verify re-probe is due. Non-fronting
+    /// pass with complete evidence. Non-fronting
     /// loads (e.g. DFlash or adaptive non-fronting MTP) are driven by
     /// `DraftController` and must keep plain continuations pipelined.
     pub(super) fn plain_continuation_blocked(&self, requests: usize) -> Result<bool, DomainError> {
@@ -1170,23 +1196,9 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         }
     }
 
-    /// The chained decode continuation `operations` at the depths it runs,
-    /// none where the regime wants a verify pass of the launch
-    /// (`magnitude_cost_model::Regime::pass`): a verify pass is never
-    /// queued, so the pass after the flight is the host's to build, in the
-    /// form the regime wants then (`ExecutorDomain::front_pass`). Else, of
-    /// the slots whose chain reaches a front row (`continuation_of`,
-    /// within the context), each as deep as its chain reaches and the regime
-    /// wants of the launch (`TwoRowPricing::regime`), as many fronting,
-    /// first first, as a chained launch's rows hold beside every exact row
-    /// at that depth (`crate::two_row::fronted_requests`); every other slot
-    /// one row. Its rows so fit a chained launch
-    /// (`crate::ResourceLimits::chained_rows`), the budget the owner claims
-    /// it within, and each slot's context. A row the chain does not reach
-    /// runs idle on its exact token (`guess_chain`'s `next_selected`), so no
-    /// depth refuses a continuation, and the host builds the same pass as
-    /// it claims it (`ExecutorDomain::front_pass`,
-    /// `crate::FrontGrant::Exactly`).
+    /// A queued successor can only implement a priced front depth that
+    /// its chain can already supply. Defer verification or an unreachable
+    /// depth to the host. Never redistribute guessed rows by request order.
     fn at_chain_depths(&self, operations: Vec<Operation>) -> Result<Option<Vec<Operation>>, DomainError> {
         let requests = operations.len();
         let reaching = operations.iter().filter(|operation| operation.front_rows() > 0).count();
@@ -1203,20 +1215,13 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             Some(FrontRegime { depth, .. }) => depth,
             None => 0,
         };
-        let mut fronting = crate::two_row::fronted_requests(self.chained_rows(), requests, depth).min(reaching);
-        if depth == 0 || fronting == 0 {
+        if depth == 0 {
             return Ok(Some(operations.iter().map(at_plain).collect()));
         }
-        Ok(Some(operations
-            .iter()
-            .map(|operation| match operation.front_rows() > 0 && fronting > 0 {
-                true => {
-                    fronting -= 1;
-                    at_depth(operation, depth.min(operation.front_rows()))
-                }
-                false => at_depth(operation, 0),
-            })
-            .collect()))
+        if operations.iter().any(|operation| operation.front_rows() < depth) {
+            return Ok(None);
+        }
+        Ok(Some(operations.iter().map(|operation| at_depth(operation, depth)).collect()))
     }
 
     /// The front head launch of `predicted`, a step queued behind another,
@@ -1432,11 +1437,8 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 // predecessor at its depth, or idle the exact selection
                 // past the chain (`claimed`). A predecessor's exact row that
                 // selected no token refuses the whole claim, and the queued
-                // step is orphaned. Every table row the queued step read for
-                // a token is the token's (a landed read,
-                // `DeviceTable::read_selected`). A slot whose table rows
-                // could not be read is claimed all the same: its sequence
-                // fails when the step finishes, and the others continue
+                // step is orphaned. A stored-table read failure still allows
+                // the claim. Only the affected sequence fails at completion
                 // (`finish_target_work`).
                 TargetTokens::Selected { .. } => claimed(&step.predicted[slot], step.reads[slot], selected)?,
                 TargetTokens::Host(..) => step.predicted[slot].clone(),
@@ -1738,7 +1740,6 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             SuccessorTokens::Selected { selected, guesses } => {
                 let rows = batch.class().rows() as u64;
                 if selected
-                    .tensor()
                     .extents()
                     .first()
                     .is_none_or(|extent| *extent < rows)
@@ -1794,13 +1795,9 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             ),
         };
         let graph = self.resources.target_graph();
-        let readout = self.resources.target_readout_graph(super::projected_rows(predicted));
-        let (Ok(graph_workspace), Ok(graph_output), Ok(readout_workspace), Ok(readout_output)) = (
-            graph.acquire_workspace(),
-            graph.acquire_output(),
-            readout.acquire_workspace(),
-            readout.acquire_output(),
-        ) else {
+        let (Ok(graph_workspace), Ok(graph_output)) =
+            (graph.acquire_workspace(), graph.acquire_output())
+        else {
             return Ok(None);
         };
         let boundary = if predicted.iter().any(|op| {
@@ -1830,8 +1827,6 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             tokens,
             graph_workspace,
             graph_output,
-            readout_workspace,
-            readout_output,
         )
         .with_boundary(boundary);
         match ValidatedTargetLaunch::new(

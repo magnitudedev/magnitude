@@ -7,14 +7,19 @@
 
 use super::priced::Priced;
 use crate::planning::ExpertBankPlan;
-use magnitude_cost_model::{CpuLines, ExpertLines, ExpertPass, HostLines, LineError, Nanoseconds, PolicyLayout};
-use magnitude_kernels::constants;
+use magnitude_cost_model::{
+    CpuLines, CpuOffload, DiscreteHost, ExpertLines, ExpertPass, HostLines, HostStorageAccess,
+    LineError, Nanoseconds, PolicyLayout,
+};
+use magnitude_cost_model::expert_lines::{ZERO_FILE_LINE, ZERO_RECORD_LINE};
+use magnitude_kernels::entries::constants;
 use serde::{Deserialize, Serialize};
 use std::fmt;
+use std::num::NonZeroU64;
 use std::sync::Arc;
 
 /// Where the route's policy words lie, as the kernels' sources declare them
-/// (`streaming_words.seismic`): what the cost function writes the lines at
+/// (`routed.seismic`): what the cost function writes the lines at
 /// ([`ExpertLines::policy`]).
 pub const POLICY_LAYOUT: PolicyLayout = PolicyLayout {
     words: constants::POLICY_WORDS as usize,
@@ -35,8 +40,7 @@ pub const POLICY_LAYOUT: PolicyLayout = PolicyLayout {
 /// that has them stored.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct StoredCpuSite {
-    pub workers: Option<usize>,
-    pub lines: std::collections::BTreeMap<usize, CpuLines>,
+    pub costs: std::collections::BTreeMap<usize, super::CpuCosts>,
 }
 
 /// What the bank holds of a streamed layer's lines on the host's side: its
@@ -46,10 +50,24 @@ pub struct StoredCpuSite {
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BankLines {
     pub cpu: Option<CpuLines>,
+    /// Worker count fixed at pool opening, even before timing arrives.
+    #[serde(default)]
+    cpu_workers: Option<usize>,
     pub record_bytes: u64,
 }
 
 impl BankLines {
+    /// Bind to the pool actually opened. Later measurements can update
+    /// the price, never the width already fixed by the readers' budget.
+    pub(crate) fn bind_cpu_pool(&mut self, workers: usize, costs: Option<&super::CpuCosts>) {
+        self.cpu_workers = Some(workers);
+        self.reprice_cpu(costs);
+    }
+
+    pub fn reprice_cpu(&mut self, costs: Option<&super::CpuCosts>) {
+        self.cpu = self.cpu_workers.and_then(|width| costs?.lines.get(&width).copied());
+    }
+
     /// Each streamed layer's lines as the bank opens, by its group
     /// (`plan`'s): one expert's stored bytes. The CPU's lines are measured
     /// where their pool is built.
@@ -65,7 +83,7 @@ impl BankLines {
                     .map(|(_, tensor)| tensor.stored_bytes())
                     .sum::<Result<u64, _>>()
                     .map_err(|reason| HostLinesError::Record { group, reason })?;
-                Ok(Self { cpu: None, record_bytes })
+                Ok(Self { cpu: None, cpu_workers: None, record_bytes })
             })
             .collect::<Result<Vec<_>, HostLinesError>>()?;
         Ok(plan.layers().iter().map(|layer| groups[layer.group]).collect())
@@ -120,34 +138,53 @@ pub fn host_lines(plan: &ExpertBankPlan, bank: &[BankLines], byte_seconds: Optio
                 .transpose()
         })
         .collect::<Result<Vec<_>, HostLinesError>>()?;
-    Ok(plan
-        .layers()
+    let zero_ns = Nanoseconds::try_from(0).expect("zero nanoseconds fits policy word");
+    plan.layers()
         .iter()
         .zip(bank)
-        .map(|(layer, bank)| HostLines { cpu: bank.cpu, memory: memory[layer.group], joint_memory: None, landing: None, record_bytes: bank.record_bytes })
-        .collect())
+        .map(|(layer, bank)| {
+            let record_bytes = NonZeroU64::new(bank.record_bytes).ok_or_else(|| HostLinesError::Record {
+                group: layer.group,
+                reason: "bank group has zero record bytes".into(),
+            })?;
+            Ok(match memory[layer.group] {
+                Some(mem) => {
+                    let cpu = match bank.cpu {
+                        Some(cpu) => CpuOffload::Enabled(cpu),
+                        None => CpuOffload::Disabled,
+                    };
+                    HostLines::discrete(
+                        DiscreteHost::uncontended(cpu, mem, zero_ns, ZERO_FILE_LINE),
+                        record_bytes,
+                    )
+                }
+                None => HostLines::unified(ZERO_RECORD_LINE, record_bytes),
+            })
+        })
+        .collect()
 }
 
 /// Each streamed layer's lines: the host's the load measured (`host`, in
 /// decoder order) and the GPU's its kernels' costs price (`pass`). A host
 /// tier's link line is host storage's routes of the costs, which nothing
-/// else stands in for: pending until the job reads them (a standing
-/// request, `CostWalk::Whole`), and unavailable where a GPU line is past a
-/// policy word.
+/// else stands in for: unavailable where host storage is unobtainable or a
+/// GPU line is past a policy word.
 pub fn expert_lines(host: &[HostLines], pass: &ExpertPass) -> Priced<Arc<[ExpertLines]>> {
-    let lines = host
-        .iter()
-        .enumerate()
-        .map(|(layer, &host)| pass.lines(layer).map(|gpu| gpu.map(|gpu| ExpertLines { host, gpu })))
-        .collect::<Option<Result<Arc<[ExpertLines]>, LineError>>>();
-    match lines {
-        None => match pass.host_unobtainable() {
-            Some(unread) => Priced::Unavailable(format!("the executor's costs cannot read host storage, the link line's: {unread}")),
-            None => Priced::Pending(super::PendingPrices::standing(super::PointRequest::Costs(super::CostWalk::Whole))),
-        },
-        Some(Ok(lines)) => Priced::Measured(lines),
-        Some(Err(error)) => Priced::Unavailable(format!("a GPU line: {error}")),
+    let mut lines = Vec::with_capacity(host.len());
+    for (layer, &host) in host.iter().enumerate() {
+        match pass.lines(layer) {
+            Ok(HostStorageAccess::Unified(gpu) | HostStorageAccess::Discrete(gpu)) => {
+                lines.push(ExpertLines { host, gpu });
+            }
+            Ok(HostStorageAccess::Unobtainable(unread)) => {
+                return Priced::Unavailable(format!(
+                    "the executor's costs cannot read host storage, the link line's: {unread}"
+                ));
+            }
+            Err(error) => return Priced::Unavailable(format!("a GPU line: {error}")),
+        }
     }
+    Priced::Measured(lines.into())
 }
 
 /// The shares of the decode's time a promotion's copy runs beside, each the
@@ -167,7 +204,11 @@ pub struct Beside {
 /// None where a hit saves nothing (the lines the load fits can price a miss
 /// at or below a hit): no read earns the copy.
 pub fn copy_hits(lines: &ExpertLines, copy: &super::TierCopyCosts, beside: Beside) -> Option<f64> {
-    let cpu = lines.host.cpu.map_or(f64::INFINITY, |cpu| cpu.expert.nanoseconds(1.));
+    let cpu = lines
+        .host
+        .as_discrete()
+        .and_then(|d| d.cpu.lines())
+        .map_or(f64::INFINITY, |cpu| cpu.expert.nanoseconds(1.));
     let saved = cpu.min(lines.gpu.link.nanoseconds(1.)) - lines.gpu.resident.nanoseconds(1.);
     (saved > 0.).then(|| copy_nanoseconds(lines, copy, beside) / saved)
 }
@@ -185,119 +226,43 @@ pub fn copy_hits(lines: &ExpertLines, copy: &super::TierCopyCosts, beside: Besid
 /// (`beside.cpu`), as a memory-bound site runs no faster than the memory
 /// the copy reads too.
 pub fn copy_nanoseconds(lines: &ExpertLines, copy: &super::TierCopyCosts, beside: Beside) -> f64 {
-    let link = copy.transfer.transfer_seconds(lines.host.record_bytes as f64) * 1e9;
+    let link = copy.transfer.transfer_seconds(lines.host.record_bytes() as f64) * 1e9;
     for share in [beside.cpu, beside.link] {
         assert!((0. ..=1.).contains(&share), "a share of the time: {share}");
     }
-    let memory = match (lines.host.cpu, lines.host.memory) {
-        (Some(_), Some(memory)) => memory.get() * beside.cpu,
-        (None, _) => 0.,
-        (Some(_), None) => unreachable!("a CPU site reads a host tier, whose record read a memory line prices"),
+    let memory = match lines.host.as_discrete() {
+        Some(discrete) if matches!(discrete.cpu, CpuOffload::Enabled(_)) => discrete.memory.get() * beside.cpu,
+        _ => 0.,
     };
     link + copy.stall(link) + link * beside.link + memory
 }
 
-/// How a discrete-tier layer moves missed host-RAM experts during decode,
-/// governing both runtime router pricing (`experts::watcher::residency`) and
-/// pre-load streamed assessment (`assessment::streamed`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DecodeDmaMode {
-    /// Neither this layer nor any other layer in the bank runs decode DMA
-    /// (for example on Windows WDDM or `direct_tier` zero-copy layers).
-    /// In-place zero-copy reads and CPU-site are priced honestly against
-    /// actual in-place link costs (`routed_zerocopy`).
-    Disabled,
-    /// The bank runs decode DMA on target layers, while this layer (such as a
-    /// draft layer) reads in place. Shared `HostRam` bus contention is still
-    /// governed by hardware PCIe DMA, so DMA-priced suppression applies here.
-    BankOnly,
-    /// This layer runs decode DMA (`DecodeFront -> DMA -> DecodeBack`).
-    Layer,
-}
-
-/// Layer `lines` as both runtime assignment and pre-load streamed assessment
-/// price them beside measured `TierCopyCosts`:
-/// - Populates `host.joint_memory` from `copy.concurrent_host_byte_seconds`.
-/// - Raises in-place `gpu.link.weights` to measured `routed_zerocopy_byte_seconds`.
-/// - For `DecodeDmaMode::Layer`, prices `gpu.link.weights` at CE DMA + resident
-///   when faster than zero-copy.
-/// - Populates `gpu.contended_link` from `copy.concurrent_dma_byte_seconds`.
-/// - For `DecodeDmaMode::BankOnly`, clears `host.cpu` when DMA-priced contention
-///   suppresses CPU-site.
-pub fn decode_dma_lines(
-    mut lines: ExpertLines,
-    copy: Option<&super::TierCopyCosts>,
-    mode: DecodeDmaMode,
-) -> ExpertLines {
+/// Price expert reads in place using the measured route bandwidth and
+/// interference from concurrent host transfers. The watcher and the load
+/// planner must use the same costs when choosing a CPU site.
+pub fn tier_read_lines(mut lines: ExpertLines, copy: Option<&super::TierCopyCosts>) -> ExpertLines {
     let Some(copy) = copy else {
         return lines;
     };
-    if let (Some(mem), Some(joint_bs)) = (lines.host.memory, copy.concurrent_host_byte_seconds) {
-        let joint_seconds = lines.host.record_bytes as f64 * joint_bs;
-        if joint_seconds.is_finite() && joint_seconds > 0.0 {
-            let joint_ns = Nanoseconds::saturating(joint_seconds);
-            lines.host.joint_memory = Some(joint_ns.max(mem));
+    let record_bytes = lines.host.record_bytes() as f64;
+    let seconds = |rate: Option<f64>| {
+        rate.map(|per_byte| record_bytes * per_byte)
+            .filter(|value| value.is_finite() && *value > 0.0)
+    };
+    if let Some(zero_copy) = seconds(copy.routed_zerocopy_byte_seconds) {
+        lines.gpu.link.weights = lines.gpu.link.weights.max(Nanoseconds::saturating(zero_copy));
+    }
+    if let Some(discrete) = lines.host.as_discrete_mut() {
+        if let Some(joint) = seconds(copy.concurrent_host_byte_seconds) {
+            discrete.joint_memory = discrete.memory.max(Nanoseconds::saturating(joint));
+        }
+        if let Some(contended) = seconds(copy.concurrent_dma_byte_seconds) {
+            let transfer = copy.transfer.transfer_seconds(record_bytes);
+            let penalty = (contended - transfer).max(0.0);
+            discrete.contended_link = Nanoseconds::saturating(lines.gpu.link.weights.get() * 1e-9 + penalty);
         }
     }
-    let dma_ns = copy.transfer.transfer_seconds(lines.host.record_bytes as f64) * 1e9;
-    let contended_dma_ns = copy
-        .concurrent_dma_byte_seconds
-        .map(|bs| lines.host.record_bytes as f64 * bs * 1e9)
-        .filter(|ns| ns.is_finite() && *ns > 0.0)
-        .map(|ns| ns.max(dma_ns));
-    let mut dma_priced = lines;
-    let zc_ns = copy
-        .routed_zerocopy_byte_seconds
-        .filter(|bs| bs.is_finite() && *bs > 0.0)
-        .map_or(lines.gpu.link.weights.get(), |bs| {
-            (lines.host.record_bytes as f64 * bs * 1e9).max(lines.gpu.link.weights.get())
-        });
-    if zc_ns > lines.gpu.link.weights.get() {
-        if let Ok(ns) = Nanoseconds::try_from(zc_ns.round() as u32) {
-            lines.gpu.link.weights = ns;
-            dma_priced.gpu.link.weights = ns;
-        }
-    }
-    let landed_ns = dma_ns + lines.gpu.resident.weights.get();
-    let uses_dma_link = landed_ns.is_finite() && landed_ns > 0.0 && landed_ns < zc_ns;
-    if uses_dma_link {
-        if let Ok(ns) = Nanoseconds::try_from(landed_ns.round() as u32) {
-            dma_priced.gpu.link.weights = ns;
-        }
-    }
-    if (uses_dma_link || copy.concurrent_host_byte_seconds.is_some())
-        && dma_ns.is_finite()
-        && dma_ns > 0.0
-    {
-        if let Ok(dma) = Nanoseconds::try_from(dma_ns.round() as u32) {
-            dma_priced.gpu.baseline_dma = Some(match dma_priced.gpu.baseline_dma {
-                Some(prev) => prev.min(dma),
-                None => dma,
-            });
-        }
-    }
-    if let Some(contended_dma_ns) = contended_dma_ns {
-        let contended_ns = if uses_dma_link {
-            contended_dma_ns + dma_priced.gpu.resident.weights.get()
-        } else {
-            dma_priced.gpu.link.weights.get() + (contended_dma_ns - dma_ns).max(0.0)
-        };
-        let contended_ns = contended_ns.max(dma_priced.gpu.link.weights.get());
-        dma_priced.gpu.contended_link = Some(Nanoseconds::saturating(contended_ns * 1e-9));
-        let in_place_contended = (lines.gpu.link.weights.get() + (contended_dma_ns - dma_ns).max(0.0))
-            .max(lines.gpu.link.weights.get());
-        lines.gpu.contended_link = Some(Nanoseconds::saturating(in_place_contended * 1e-9));
-    }
-    match mode {
-        DecodeDmaMode::Layer => dma_priced,
-        DecodeDmaMode::BankOnly => {
-            if dma_priced.effective_cpu().is_none() {
-                lines.host.cpu = None;
-            }
-            lines
-        }
-        DecodeDmaMode::Disabled => lines,
-    }
+    lines
 }
 
 #[cfg(test)]
@@ -307,6 +272,30 @@ mod tests {
 
     fn lines() -> ExpertLines {
         ExpertLines::reference(ExpertLines::REFERENCE_RECORD)
+    }
+
+    #[test]
+    fn reprice_uses_the_pool_left_by_readers() {
+        let topology = seismic::fixtures::recorded::rtx3090();
+        let processors = &topology.host().processors;
+        let budget = processors.quota().get();
+        let pool = crate::experts::Machine::of(processors, budget, budget - 1, seismic::HostNode::Any);
+        let worker = lines().host.as_discrete().unwrap().cpu.lines().unwrap();
+        let mut wide = worker;
+        wide.handshake = Nanoseconds::saturating(worker.handshake.get() + 1.);
+        let costs = super::super::CpuCosts {
+            workers: 2,
+            lines: Arc::new([(1, worker), (2, wide)].into()),
+        };
+        let threads = pool.site_pool(Some(costs.workers)).unwrap();
+        assert_eq!(threads.count(), 1);
+        let mut held = BankLines { record_bytes: 64, cpu: None, cpu_workers: None };
+        held.bind_cpu_pool(threads.count(), None);
+        assert_eq!(held.cpu, None);
+        held.reprice_cpu(Some(&costs));
+        assert_eq!(held.cpu, Some(worker));
+        held.bind_cpu_pool(3, Some(&costs));
+        assert_eq!(held.cpu, None);
     }
 
     /// A copy is priced in the reads it must save: its record over the
@@ -323,19 +312,24 @@ mod tests {
         // queue's is.
         let transfer = ReadLine::new(5e-6, 1e-10).unwrap();
         let copy = super::super::TierCopyCosts { blocks: 1, whole_seconds: (records * bytes) as f64 * 3e-10, stall_share: 0.5, transfer, back: transfer, concurrent_host_byte_seconds: None, concurrent_dma_byte_seconds: None, routed_zerocopy_byte_seconds: None };
-        let saved = lines.host.cpu.unwrap().expert.nanoseconds(1.).min(lines.gpu.link.nanoseconds(1.)) - lines.gpu.resident.nanoseconds(1.);
-        let link = lines.host.record_bytes as f64 * 1e-10 * 1e9;
-        let memory = lines.host.memory.unwrap().get();
+        let discrete = lines.host.as_discrete().unwrap();
+        let saved = discrete.cpu.lines().unwrap().expert.nanoseconds(1.).min(lines.gpu.link.nanoseconds(1.)) - lines.gpu.resident.nanoseconds(1.);
+        let link = lines.host.record_bytes() as f64 * 1e-10 * 1e9;
+        let memory = discrete.memory.get();
         let close = |got: f64, want: f64| assert!((got - want).abs() <= want * 1e-12, "{got} against {want}");
         let idle = Beside::default();
         close(copy_hits(&lines, &copy, idle).unwrap(), link * 1.5 / saved);
         close(copy_hits(&lines, &copy, Beside { cpu: 0.25, link: 0. }).unwrap(), (link * 1.5 + memory * 0.25) / saved);
         close(copy_hits(&lines, &copy, Beside { cpu: 0.25, link: 0.4 }).unwrap(), (link * 1.9 + memory * 0.25) / saved);
-        let unsited = ExpertLines { host: HostLines { cpu: None, ..lines.host }, ..lines };
+        let unsited_host = HostLines::discrete(
+            DiscreteHost { cpu: CpuOffload::Disabled, ..*discrete },
+            lines.host.record_bytes,
+        );
+        let unsited = ExpertLines { host: unsited_host, ..lines };
         close(copy_nanoseconds(&unsited, &copy, Beside { cpu: 1., link: 0. }), link * 1.5);
         // A miss that costs no more than a hit saves nothing: no read
         // earns a copy, at a link at or below the resident line.
-        let flat = ExpertLines { host: HostLines { cpu: None, ..lines.host }, gpu: GpuLines { link: lines.gpu.resident, ..lines.gpu } };
+        let flat = ExpertLines { host: unsited_host, gpu: GpuLines { link: lines.gpu.resident, ..lines.gpu } };
         assert_eq!(copy_hits(&flat, &copy, idle), None);
         let cheaper = PassLine { weights: Nanoseconds::saturating(lines.gpu.resident.nanoseconds(1.) * 1e-9 / 2.), ..lines.gpu.resident };
         let under = ExpertLines { gpu: GpuLines { link: cheaper, ..flat.gpu }, ..flat };
@@ -344,47 +338,15 @@ mod tests {
 
 
     mod route {
-        //! The route's assignment (`assign`, routed.seismic's reference
-        //! body, which every native is admitted against) computes
-        //! [`ExpertLines::serve`]: on the inputs the route has (one step's
-        //! choices, each distinct expert's rows its choices, every record
-        //! whole at the router, the policy words of the lines), the CPU's
-        //! experts are exactly the function's.
+        //! Compare the actual typed request producer with the cost model.
+        //! A rank owns only its local tier misses. An absent expert is not
+        //! eligible for a host assignment on this rank.
         use super::super::*;
+        use crate::experts::{ExpertTransportRings, RingKind};
         use magnitude_cost_model::{GpuLines, Hits, Miss, Moves, Pass, PassLine, RowCost, RowLine, Site, SiteLines};
-        use seismic_lang::checked::CheckedModule;
-        use seismic_lang::entry::ElementBindings;
-        use seismic_lang::failure::SourceTermination;
-        use seismic_lang::interp::{Arg, Interpreter, TensorData};
-        use seismic_lang::types::DType;
-
-        fn module() -> CheckedModule {
-            crate::test_support::check_kernels()
-        }
-
-        /// The sources `assign` leaves of `routes` (`M` rows of `K`, none a
-        /// front row) resolved to `records` under `policy`.
-        fn assign(module: &CheckedModule, k: usize, routes: &[i32], records: &[i32], policy: &[i32]) -> Vec<i32> {
-            let m = routes.len() / k;
-            let entry = module.entry(module.entry_named("assign").unwrap(), &ElementBindings::new()).unwrap();
-            let mut interpreter = Interpreter::new(&entry);
-            let mut tensor = |shape: Vec<usize>, values: &[i32]| {
-                Arg::Tensor(interpreter.add_tensor(TensorData::dense(DType::I32, shape, values.iter().map(|&v| f64::from(v)).collect())))
-            };
-            let sources = magnitude_kernels::source_words(records, &vec![-1; records.len()]);
-            let arguments = [
-                tensor(vec![m, k], routes),
-                tensor(vec![constants::POLICY_WORDS as usize], policy),
-                Arg::Scalar(seismic_lang::reference_math::ReferenceScalar::I32(0)),
-                Arg::Scalar(seismic_lang::reference_math::ReferenceScalar::I32(m as i32)),
-                tensor(vec![constants::SOURCE_ROWS as usize, m, k], &sources),
-            ];
-            let outcome = interpreter.run(&arguments).unwrap();
-            assert!(!matches!(outcome.termination(), SourceTermination::Failed(_)), "assign failed");
-            let input = outcome.inputs().find(|input| input.ordinal() == 4).unwrap();
-            let sources = input.tensor();
-            (0..sources.element_count()).map(|at| sources.read(at).unwrap() as i32).collect()
-        }
+        use magnitude_kernels::entries::routed_site_request as request;
+        use seismic::kernel::{CertifiedTensor, KernelEntry, ensure_ring_header_buffer};
+        use seismic::{Charges, Element, Tensor};
 
         /// A small deterministic generator (xorshift).
         struct Draw(u64);
@@ -399,8 +361,25 @@ mod tests {
         }
 
         #[test]
+        #[ignore = "requires hardware device discovery"]
         fn the_routes_assignment_is_the_cost_functions() {
-            let module = module();
+            let device = seismic::Devices::discover(&[]).unwrap().open_backend(seismic::BackendName::Cpu).unwrap();
+            let charges = Charges::tally(&device);
+            let ring = ExpertTransportRings::new(2).ring(RingKind::CpuSite);
+            ensure_ring_header_buffer(&ring, &charges).unwrap();
+            // The same request spans one-row and multi-row cases.
+            let kernel = device.prepare_kernel::<request::Entry>(
+                &request::Spec { a: Element::f32(), precision: seismic::PrecisionContract::default() },
+            ).unwrap();
+            let tensor = |el, shape: &[u64], values: &[i32]| {
+                let bytes = values.iter().flat_map(|word| word.to_le_bytes()).collect::<Vec<_>>();
+                Tensor::from_host(&charges, el, shape, &bytes).unwrap()
+            };
+            let shared = |el, shape: &[u64]| Tensor::shared(&charges, el, shape).unwrap();
+            let read = |t: &Tensor| {
+                t.read_to_host().unwrap().chunks_exact(4)
+                    .map(|bytes| i32::from_le_bytes(bytes.try_into().unwrap())).collect::<Vec<_>>()
+            };
             let (k, experts) = (4usize, 12i32);
             let mut draw = Draw(0x9e37_79b9_7f4a_7c15);
             for case in 0..200 {
@@ -429,44 +408,88 @@ mod tests {
                     .collect::<Vec<_>>();
                 let ns = |low: u64, high: u64| Nanoseconds::try_from((low + draw.below(high - low)) as u32).unwrap();
                 let mut ns = ns;
+                let zero_ns = Nanoseconds::try_from(0).unwrap();
+                let link = PassLine { weights: ns(20_000, 150_000), row: ns(0, 60_000) };
+                let resident = PassLine { weights: ns(1_000, 10_000), row: ns(0, 5_000) };
+                let cpu = CpuLines {
+                    expert: RowLine { one: ns(20_000, 90_000), row: RowCost::Measured(ns(0, 20_000)) },
+                    handshake: ns(0, 10_000),
+                };
                 let (memory, joint_memory) = match case % 3 {
-                    0 => (None, None),
-                    1 => (Some(ns(10_000, 160_000)), None),
-                    _ => (Some(ns(10_000, 120_000)), Some(ns(15_000, 160_000))),
+                    0 => (zero_ns, zero_ns),
+                    1 => {
+                        let m = ns(10_000, 160_000);
+                        (m, m)
+                    }
+                    _ => {
+                        let m = ns(10_000, 120_000);
+                        (m, m.max(ns(15_000, 160_000)))
+                    }
+                };
+                let contended_link = match case % 2 {
+                    0 => link.weights,
+                    _ => ns(20_000, 260_000),
                 };
                 let lines = ExpertLines {
-                    host: HostLines {
-                        cpu: Some(CpuLines {
-                            expert: RowLine { one: ns(20_000, 90_000), row: RowCost::Measured(ns(0, 20_000)) },
-                            handshake: ns(0, 10_000),
-                        }),
-                        memory,
-                        joint_memory,
-                        landing: None,
-                        record_bytes: 1,
-                    },
+                    host: HostLines::discrete(
+                        DiscreteHost::new(
+                            CpuOffload::Enabled(cpu),
+                            memory,
+                            joint_memory,
+                            contended_link,
+                            ZERO_FILE_LINE,
+                        )
+                        .unwrap(),
+                        NonZeroU64::new(1).unwrap(),
+                    ),
                     gpu: GpuLines {
-                        link: PassLine { weights: ns(20_000, 150_000), row: ns(0, 60_000) },
-                        resident: PassLine { weights: ns(1_000, 10_000), row: ns(0, 5_000) },
                         moves: Moves { link: ns(0, 300_000), records: 0. },
-                        baseline_dma: None,
-                        contended_link: match case % 2 {
-                            0 => None,
-                            _ => Some(ns(20_000, 260_000)),
-                        },
+                        ..GpuLines::new(link, resident)
                     },
                 };
                 let mut policy = vec![0; constants::POLICY_WORDS as usize];
-                for (word, value) in ExpertLines::policy(&POLICY_LAYOUT, SiteLines::Measured(lines.host.cpu.as_ref().unwrap()), Some(&lines)) {
+                for (word, value) in lines.policy(&POLICY_LAYOUT, SiteLines::Measured(&cpu)) {
                     policy[word] = value;
                 }
-                // `resolve` in `routed.seismic` calls `assign` only when `POLICY_PRICED != 0`;
-                // otherwise every miss stays on the link path (site = -1).
-                let sources = if policy[constants::POLICY_PRICED as usize] != 0 {
-                    assign(&module, k, &routes, &records, &policy)
-                } else {
-                    magnitude_kernels::source_words(&records, &vec![-1; records.len()])
+                let shape = [m as u64, k as u64];
+                let input = Tensor::zeros(&charges, Element::f32(), &shape).unwrap();
+                let ids = tensor(Element::u32(), &shape, &routes);
+                let mut sources = tensor(Element::i32(), &shape, &records);
+                let words = tensor(Element::i32(), &[constants::POLICY_WORDS], &policy);
+                let mut rows_out = shared(Element::f32(), &shape);
+                let mut assignments = shared(Element::i32(), &shape);
+                let mut routes_out = shared(Element::i32(), &shape);
+                let mut scores_out = shared(Element::f32(), &shape);
+                let (lease, _) = ring.instance().reserve_device_signal(Vec::new()).unwrap();
+                let key = lease.key();
+                let args = request::Args {
+                    normalized: &input,
+                    routes: CertifiedTensor::host(&ids),
+                    scores: &input,
+                    sources: &mut sources,
+                    policy: &words,
+                    site_rows: &mut rows_out,
+                    site_assignments: &mut assignments,
+                    site_routes: &mut routes_out,
+                    site_scores: &mut scores_out,
+                    site_ring: &ring,
+                    slot: u64::from(key.physical_record),
+                    lane: 0,
+                    epoch: key.epoch,
                 };
+                let mut encoded = request::Entry::bind_args(&args, None);
+                for (dim, size) in [("E", experts as u64), ("S", 112), ("TR", 62), ("FLIGHT", 2), ("LANES", 1)] {
+                    encoded.push_dim(dim, size);
+                }
+                let mut batch = device.batch();
+                let selected = kernel.bind_encoded(&encoded).unwrap();
+                batch.enqueue_encoded(&selected, &encoded).unwrap();
+                batch.submit().unwrap().wait().unwrap();
+                let gpu = read(&sources);
+                let cpu = read(&assignments);
+                assert_eq!(read(&routes_out), routes);
+                ring.instance().publish_prefix(key, 1, false, true).unwrap();
+                ring.instance().complete_device_signal(lease);
                 // The host function over the same step: each distinct
                 // expert in first-choice order, its rows its choices.
                 let mut distinct = Vec::<i32>::new();
@@ -477,14 +500,13 @@ mod tests {
                 }
                 let rows = |expert: i32| routes.iter().filter(|&&chosen| chosen == expert).count() as f64;
                 let hit = distinct.iter().filter(|&&expert| state[expert as usize] == 0).map(|&expert| Hits { experts: 1., rows: rows(expert) }).collect::<Vec<_>>();
-                let missed = distinct.iter().copied().filter(|&expert| state[expert as usize] != 0).collect::<Vec<_>>();
+                let missed = distinct.iter().copied().filter(|&expert| state[expert as usize] == 1).collect::<Vec<_>>();
                 let misses = missed.iter().map(|&expert| Miss { rows: rows(expert), ready_seconds: 0. }).collect::<Vec<_>>();
                 let served = lines.serve(Pass::Decode, &hit, &misses);
-                let count = routes.len();
                 for (choice, &expert) in routes.iter().enumerate() {
-                    let (record, site) = (sources[constants::SOURCE_RECORD as usize * count + choice], sources[constants::SOURCE_SITE as usize * count + choice]);
+                    let (record, site) = (gpu[choice], cpu[choice]);
                     let expected = match missed.iter().position(|&miss| miss == expert).map(|at| served.sites[at]) {
-                        Some(Site::Cpu) => (-1, match state[expert as usize] { 1 => 50 + expert, _ => -2 }),
+                        Some(Site::Cpu) => (-1, 50 + expert),
                         _ => (records[choice], -1),
                     };
                     assert_eq!((record, site), expected, "case {case}: choice {choice} (expert {expert}) of {routes:?}, {served:?}");

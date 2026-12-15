@@ -1,4 +1,6 @@
+use crate::experts::layout::PlacementRow;
 use super::*;
+use crate::experts::copies::CopyTicket;
 
 /// Residency's jobs wait on no request: while a prompt step's round 0 has
 /// not arrived, a decode step's miss lands into the tier, and once that
@@ -272,7 +274,6 @@ fn zero_recopy_demand_landing_five_way_invariant_test() {
     use crate::experts::reuse::{Evidence, Reuse};
     use crate::experts::transport::{DestSlot, ExpertTransport};
     use crate::experts::Words;
-    use magnitude_kernels::constants;
     use seismic::{BackendName, Charges, Element, Tensor, Transfer, TransferItem, TransferRun};
 
     let device = crate::test_support::open_backend(
@@ -288,8 +289,8 @@ fn zero_recopy_demand_landing_five_way_invariant_test() {
     const V: usize = 1; // Victim expert in slot 1 (held by Flight 1)
     const E: usize = 2; // New demand-landed expert (lands into slot 1)
 
-    let bank_map_tensor = Tensor::shared(&charges, Element::i32(), &[EXPERTS as u64, constants::MAP_WORDS]).unwrap();
-    let bank_map = StampedMap::new(Words::new(bank_map_tensor, EXPERTS as u64 * constants::MAP_WORDS, 0).unwrap());
+    let bank_map_tensor = Tensor::shared(&charges, Element::i32(), &[EXPERTS as u64, PlacementRow::WORDS]).unwrap();
+    let bank_map = StampedMap::new(Words::new(bank_map_tensor, EXPERTS as u64 * PlacementRow::WORDS, 0).unwrap());
     let map = bank_map.view().clone();
 
     let tier_map_tensor = Tensor::shared(&charges, Element::i32(), &[EXPERTS as u64]).unwrap();
@@ -352,7 +353,7 @@ fn zero_recopy_demand_landing_five_way_invariant_test() {
     let mut completed = Vec::new();
     for (group, record, (layer, expert)) in directory.queued() {
         let tier = directory.hold_tier(layer, expert).expect("tier kept");
-        directory.copy(group, record, tier, 1);
+        directory.copy(group, record, tier, CopyTicket::fixture(1));
         completed.push((group, record));
     }
     directory.promoted(completed, Point::whole(0, 0, 0), &steps);

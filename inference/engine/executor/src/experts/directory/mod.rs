@@ -36,6 +36,7 @@
 mod replay;
 mod stack;
 
+use super::copies::CopyTicket;
 use super::host_records::{admitted, Admit, Claim, Demand, Grant, HostRecords, InboundTable, Kept, Located, Resolution, Taking};
 use super::map::{LandingMap, StampedMap};
 use super::records::{Back, BankRecords, Record};
@@ -59,7 +60,7 @@ use super::exchange;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SeedMode {
     /// Only seed into `Record::Free` slots (required under async `tier_copy_dma`
-    /// where `Copies` runs on `NativeQueue::Transfer` without a `Compute ->
+    /// where `Copies` runs on the transfer queue without a `Compute ->
     /// Transfer` barrier against other layers' in-flight `Pass` readers).
     FreeOnly,
     /// May also evict unpinned, non-pooled `Record::Held` victims (used by
@@ -623,8 +624,7 @@ impl Exit {
         self.back
     }
 
-    /// An exit that writes nothing back, where a test plays the bank.
-    #[cfg(test)]
+    /// An exit that writes nothing back (evicted to file).
     pub(super) fn to_file(staged: Staged) -> Self {
         Self { staged, back: None }
     }
@@ -1060,16 +1060,7 @@ impl Directory {
             let directory = (&bank, &host[..], placer);
             let tiers = (0..records.len()).map(|group| Self::tiers_of(placer).iter().map(|&tier| Self::records_of(directory, group, tier)).collect::<Vec<_>>()).collect::<Vec<_>>();
             let behind = crate::planning::FlightDepth::PIPELINED.steps(super::DEPTHS as u64) as usize + super::DEPTHS;
-            let time = Time::new(&tiers, behind);
-            {
-                let mut times = time.lock();
-                for (group, group_homes) in homes.iter().enumerate() {
-                    let group_layers = group_homes.len().max(1) as u64;
-                    let max_experts = group_homes.iter().map(|&(_, layer)| bank.experts(layer) as u64).max().unwrap_or(0);
-                    times.set_group_geometry(group, group_layers, max_experts);
-                }
-            }
-            time
+            Time::new(&tiers, behind)
         };
         let observed_p_miss = {
             let times = time.lock();
@@ -2950,13 +2941,13 @@ impl Directory {
     }
 
     /// The releases' write-backs copying, each (group, record, batch).
-    pub fn backing(&self) -> Vec<(usize, BankRecord, u64)> {
+    pub fn backing(&self) -> Vec<(usize, BankRecord, CopyTicket)> {
         self.bank.backing()
     }
 
     /// Queued write-back of releasing `record` of group `group` copies by
     /// batch `batch`.
-    pub fn back_copy(&mut self, group: usize, record: BankRecord, batch: u64) {
+    pub fn back_copy(&mut self, group: usize, record: BankRecord, batch: CopyTicket) {
         self.bank.back_copy(group, record, batch);
     }
 
@@ -3037,7 +3028,7 @@ impl Directory {
     }
 
     /// The promotions copying, each (group, record, batch).
-    pub fn copying(&self) -> Vec<(usize, BankRecord, u64)> {
+    pub fn copying(&self) -> Vec<(usize, BankRecord, CopyTicket)> {
         self.bank.copying()
     }
 
@@ -3085,6 +3076,10 @@ impl Directory {
     }
 
     /// Number of currently `Record::Free` slots in `group`.
+    pub fn has_free_records(&self, group: usize, count: usize) -> bool {
+        self.bank.free(group).take(count).count() == count
+    }
+
     pub fn free_count(&self, group: usize) -> usize {
         self.bank.free(group).count()
     }
@@ -3109,7 +3104,7 @@ impl Directory {
     /// Record an opportunistic DMA staging copy into `slot` of `group`
     /// ([`BankRecords::stage`]).
     #[allow(clippy::too_many_arguments)]
-    pub fn stage(&mut self, group: usize, slot: usize, staged: Staged, target_step: Step, tier: HostRecord, batch: u64, parity: u8) {
+    pub fn stage(&mut self, group: usize, slot: usize, staged: Staged, target_step: Step, tier: HostRecord, batch: CopyTicket, parity: u8) {
         self.bank.stage(group, slot, staged, target_step, tier, batch, parity);
     }
 
@@ -3166,13 +3161,13 @@ impl Directory {
     }
 
     /// In-flight opportunistic staging DMA batches: `(group, slot, batch)`.
-    pub fn staging_copying(&self) -> Vec<(usize, usize, u64)> {
+    pub fn staging_copying(&self) -> Vec<(usize, usize, CopyTicket)> {
         self.bank.staging_copying()
     }
 
     /// Active staging entry for `staged` in `group`, if any:
     /// `(slot, target_step, batch)`.
-    pub fn staged_entry(&self, group: usize, staged: Staged) -> Option<(usize, Step, Option<u64>)> {
+    pub fn staged_entry(&self, group: usize, staged: Staged) -> Option<(usize, Step, Option<CopyTicket>)> {
         self.bank.staged_entry(group, staged)
     }
 
@@ -3188,7 +3183,7 @@ impl Directory {
 
     /// Queued promotion `record` of group `group` copies from tier record
     /// `tier`, held, by batch `batch` ([`BankRecords::copy`]).
-    pub fn copy(&mut self, group: usize, record: BankRecord, tier: HostRecord, batch: u64) {
+    pub fn copy(&mut self, group: usize, record: BankRecord, tier: HostRecord, batch: CopyTicket) {
         self.bank.copy(group, record, tier, batch);
     }
 
@@ -3251,6 +3246,30 @@ impl Directory {
             Some(slot) => DemandSlotClaim::Allocated { staged, slot },
             None => DemandSlotClaim::Overflow { staged },
         }
+    }
+
+    /// A demand copy may claim only a reusable free destination. Other
+    /// placements and speculative DMA retain ownership of their records.
+    pub(in crate::experts) fn claim_tier_copy(
+        &mut self,
+        group: usize,
+        staged: Staged,
+        record: HostRecord,
+        lending: bool,
+        can_reuse: impl FnMut(usize) -> bool,
+    ) -> Option<usize> {
+        if self.placing(staged) || self.staged_entry(group, staged).is_some() {
+            return None;
+        }
+        let DemandSlotClaim::Allocated { staged: actual, slot } =
+            self.claim_demand_landing(group, record.0, lending, can_reuse)
+        else {
+            return None;
+        };
+        assert_eq!(actual, Some(staged), "the pinned host record identifies the selected expert");
+        self.bank.reserve_tier_copy(group, slot, staged);
+        self.resettle(staged.0, staged.1);
+        Some(slot)
     }
 
     /// Number of routed layers tracked by this directory.
@@ -3688,7 +3707,7 @@ impl Directory {
                         return Decision::Release;
                     };
                     if self.bank.held(layer, expert).is_some()
-                        || self.bank.placing_contains(staged)
+                        || self.bank.placing(staged)
                     {
                         return Decision::Release;
                     }
@@ -3880,7 +3899,7 @@ impl Directory {
                 Decision::PromoteOnly => {
                     let staged @ (layer, expert) = staged.expect("PromoteOnly implies Some(staged)");
                     // Re-check duplicate promotion within the same batch.
-                    if self.bank.held(layer, expert).is_none() && !self.bank.placing_contains(staged) {
+                    if self.bank.held(layer, expert).is_none() && !self.bank.placing(staged) {
                         let bank = &mut self.bank;
                         let last_visits = &self.last_visits;
                         let promoted = steps.unresolved(progress, |unresolved| {
@@ -3899,7 +3918,7 @@ impl Directory {
                 Decision::PromoteAndEvict { victim, victim_record } => {
                     let staged @ (layer, expert) = staged.expect("PromoteAndEvict implies Some(staged)");
                     if self.bank.held(layer, expert).is_none()
-                        && !self.bank.placing_contains(staged)
+                        && !self.bank.placing(staged)
                         && self.bank.held(victim.0, victim.1) == Some(victim_record)
                     {
                         let victim_lacked = !self.host[group].complete()
@@ -4003,6 +4022,339 @@ impl Directory {
         }
         promoted_any
     }
+
+}
+
+/// One route resolved under residency. Existing hits need only a reader
+/// lease. Exclusive claims alone drive file reads, ready signals and
+/// publication, in the physical store selected at load time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileLandingPlan {
+    pub held_hits: Vec<(usize, usize)>,
+    pub new_claims: Vec<(usize, usize, Staged)>,
+}
+
+impl Directory {
+    /// Current physical bank slot for a resident expert on either topology.
+    pub fn bank_slot_of(&self, layer: usize, expert: usize) -> Option<usize> {
+        match self.placer {
+            crate::planning::Placer::Bank => self.host[self.bank.group(layer)].file_hit((layer, expert)),
+            crate::planning::Placer::Tier => self.bank.held(layer, expert),
+        }
+    }
+
+    /// Resolve all hits before choosing any victims. The physical store
+    /// owns both the claims and the mappings published after completion.
+    pub fn claim_file_landing_slots(
+        &mut self,
+        group: usize,
+        layer: usize,
+        missed_experts: &[usize],
+        live_hit_slots: &[usize],
+        unmap_until: UnmapStep,
+        lending: bool,
+        mut can_reuse: impl FnMut(usize) -> bool,
+    ) -> Result<FileLandingPlan, String> {
+        assert_eq!(self.bank.group(layer), group, "file landing in the layer's group");
+        let mut protected: Vec<usize> = live_hit_slots.to_vec();
+        let mut held_hits: Vec<(usize, usize)> = Vec::new();
+        let mut to_land: Vec<usize> = Vec::with_capacity(missed_experts.len());
+
+        // Pass 1: resolve ALL existing `Record::Held` hits first and add their
+        // slots to `protected` before any eviction decision runs. Regardless of
+        // route order (`[A, B]` vs `[B, A]`), a `Held` expert in this step can
+        // never be evicted or rewritten by another miss in the same step.
+        for &expert in missed_experts {
+            if to_land.contains(&expert) || held_hits.iter().any(|&(held, _)| held == expert) {
+                continue;
+            }
+            let hit = match self.placer {
+                crate::planning::Placer::Bank => self.host[group].resolve_file_hit((layer, expert)),
+                crate::planning::Placer::Tier => self.bank.held(layer, expert),
+            };
+            if let Some(slot) = hit {
+                held_hits.push((expert, slot));
+                if !protected.contains(&slot) {
+                    protected.push(slot);
+                }
+            } else {
+                to_land.push(expert);
+            }
+        }
+
+        if self.placer == crate::planning::Placer::Bank {
+            let slots = self.host[group].claim_file_landings(
+                layer, &to_land, unmap_until, lending,
+                |s| !protected.contains(&s) && can_reuse(s),
+            )?;
+            let new_claims = slots.into_iter().zip(to_land)
+                .map(|(slot, expert)| (group, slot as usize, (layer, expert)))
+                .collect();
+            return Ok(FileLandingPlan { held_hits, new_claims });
+        }
+
+        let cap = self.bank.records(group).len();
+        // Pass 2: allocate exclusive `Record::DemandLanding` slots strictly for
+        // experts not already `Held`, never touching any `protected` or
+        // reader-pinned (`!can_reuse`) slot.
+        let mut new_claims: Vec<(usize, usize, Staged)> = Vec::with_capacity(to_land.len());
+        for expert in to_land {
+            let staged = (layer, expert);
+            let preferred = Some(self.home(layer) + expert);
+            let slot = if let Some(free_slot) = self.bank.claim_demand_landing_preferred(
+                group,
+                Some(staged),
+                preferred,
+                lending,
+                |s| !protected.contains(&s) && can_reuse(s),
+            ) {
+                free_slot
+            } else {
+                let victim_slot = (0..cap).find(|&s| {
+                    if protected.contains(&s) || !can_reuse(s) {
+                        return false;
+                    }
+                    let super::records::Record::Held((v_layer, _)) = self.bank.records(group)[s]
+                    else {
+                        return false;
+                    };
+                    !self.is_layer_whole_published(v_layer)
+                });
+                let Some(v_slot) = victim_slot else {
+                    for (g, s, _) in new_claims.drain(..) {
+                        self.bank.release_demand_landing(g, s);
+                    }
+                    return Err(format!(
+                        "FileLanding: no evictable unpinned bank slot in group {group} (cap={cap})"
+                    ));
+                };
+                let victim = self
+                    .bank
+                    .evict_held_for_demand_landing(group, v_slot, staged, unmap_until);
+                self.left_bank(victim.0, victim.1, None);
+                v_slot
+            };
+            if !protected.contains(&slot) {
+                protected.push(slot);
+            }
+            new_claims.push((group, slot, staged));
+        }
+
+        Ok(FileLandingPlan {
+            held_hits,
+            new_claims,
+        })
+    }
+
+    /// Make completed writes visible from the first unresolved visit.
+    pub fn commit_file_landing_slots(
+        &mut self,
+        claimed: &[(usize, usize, Staged)],
+        from: impl Fn(usize) -> super::watcher::MapFrom,
+    ) {
+        for &(group, slot, staged) in claimed {
+            if self.placer == crate::planning::Placer::Bank {
+                let record = u32::try_from(slot).expect("unified bank records fit u32");
+                self.host[group].publish_file_landing(record, staged, from(staged.0).into());
+                self.landed(staged.0, HostRecord(record), staged.1, None);
+            } else {
+                // Read-through DMA cannot spend the next layer's reserved
+                // demand capacity. The pinned host copy remains available.
+                let transient = self.bank.placing_at(staged, slot)
+                    && !self.has_free_records(group, self.demand_replenish_target(group));
+                if transient || !self.bank.promote_demand_landing(group, slot, staged, &from) {
+                    self.bank.release_demand_landing(group, slot);
+                } else {
+                    self.time.lock().moved(group, Tier::COMPUTE);
+                    self.tier(staged.0).banked(staged);
+                }
+                self.resettle(staged.0, staged.1);
+            }
+        }
+    }
+
+    /// Return slots only if no ready signal was published or completion
+    /// is proven. A delayed writer requires quarantine instead.
+    pub fn abort_file_landing_slots(&mut self, claimed: &[(usize, usize, Staged)]) {
+        for &(group, slot, staged) in claimed {
+            match self.placer {
+                crate::planning::Placer::Bank => self.host[group].abort_file_landing(slot as u32, staged),
+                crate::planning::Placer::Tier => {
+                    self.bank.release_demand_landing(group, slot);
+                    self.resettle(staged.0, staged.1);
+                }
+            }
+        }
+    }
+
+    /// Leave destinations inaccessible while a delayed writer may exist.
+    pub fn defer_file_landing_slots(&mut self, claimed: &[(usize, usize, Staged)]) {
+        // Unified destinations stay in Host::Landing. Neither a new read
+        // nor eviction can recycle that record while completion is unknown.
+        if self.placer == crate::planning::Placer::Tier {
+            for &(group, slot, _) in claimed {
+                self.bank.defer_demand_release(group, slot);
+            }
+        }
+    }
+
+    /// Reserve space for a completely cold launch without ever invalidating
+    /// a slot already advertised to another layer in this step. A held slot
+    /// omitted from the placement is still in the directory. A later miss
+    /// can therefore resolve it as a hit without a second file read.
+    pub fn snapshot_for_routes(
+        &self,
+        routes: &[(usize, usize)],
+        tiered: bool,
+    ) -> (BankPlacementSnapshot, Vec<(usize, usize)>, bool) {
+        let (mut snapshot, mut pins) = self.snapshot_held_placements();
+        let mut needed = vec![0; self.homes.len()];
+        let mut has_miss = vec![false; self.homes.len()];
+        for &(stack, choices) in routes {
+            let group = self.bank.group(stack);
+            let slots = &snapshot.held_slots[stack];
+            let tier = &snapshot.tier_slots[stack];
+            // Once a slot is hidden, even a fully cached layer may miss.
+            needed[group] = needed[group].max(choices.min(slots.len()));
+            has_miss[group] |= slots.iter().zip(tier).any(|(s, t)| s.is_none() && !(tiered && t.is_some()));
+        }
+        for (group, count) in needed.iter_mut().enumerate() {
+            *count = if has_miss[group] {
+                let free = match self.placer {
+                    crate::planning::Placer::Bank => self.host[group].file_ready(),
+                    crate::planning::Placer::Tier => self.bank.free(group).take(*count).count(),
+                };
+                count.saturating_sub(free)
+            } else {
+                0
+            };
+        }
+        // Prefer keeping direct hits whenever possible. The snapshot and
+        // its pin list are changed together before either leaves residency.
+        for prefer_tier in [true, false] {
+            if needed.iter().all(|&n| n == 0) { break; }
+            pins.retain(|&(group, slot)| {
+                if needed[group] == 0 { return true; }
+                let (stack, expert) = match self.placer {
+                    crate::planning::Placer::Bank => {
+                        // Older readers may still hold the slot. Do not repin
+                        // it here: the actual claim waits for their release.
+                        let Some(victim) = self.host[group].kept_at(slot as u32) else {
+                            return true;
+                        };
+                        victim
+                    }
+                    crate::planning::Placer::Tier => {
+                        let Record::Held(staged) = self.bank.records(group)[slot] else {
+                            unreachable!("snapshot pins name held slots")
+                        };
+                        staged
+                    }
+                };
+                if self.is_layer_whole_published(stack)
+                    || (prefer_tier && !(tiered && snapshot.tier_slots[stack][expert].is_some())) {
+                    return true;
+                }
+                snapshot.held_slots[stack][expert] = None;
+                needed[group] -= 1;
+                false
+            });
+        }
+        (snapshot, pins, has_miss.into_iter().any(|missing| missing))
+    }
+
+    #[cfg(test)]
+    fn all_held_slots(&self) -> Vec<(usize, usize)> {
+        self.snapshot_held_placements().1
+    }
+
+    /// Project each resident once, returning a pin for every bank slot
+    /// advertised. Callers must acquire those pins and any host holds
+    /// before releasing residency.
+    pub fn snapshot_held_placements(&self) -> (BankPlacementSnapshot, Vec<(usize, usize)>) {
+        let mut held_group_slots = Vec::new();
+        let mut held_slots = Vec::with_capacity(self.bank.layers());
+        let mut tier_slots = Vec::with_capacity(self.bank.layers());
+        for layer in 0..self.bank.layers() {
+            let experts = self.bank.experts(layer);
+            let group = self.bank.group(layer);
+            let mut held_row = Vec::with_capacity(experts);
+            let mut tier_row = Vec::with_capacity(experts);
+            for expert in 0..experts {
+                let held = self.bank_slot_of(layer, expert);
+                if let Some(slot) = held {
+                    held_group_slots.push((group, slot));
+                }
+                held_row.push(held);
+                tier_row.push(match self.placer {
+                    crate::planning::Placer::Tier => self.host[group].file_hit((layer, expert))
+                        .map(|record| record as u32),
+                    crate::planning::Placer::Bank => None,
+                });
+            }
+            held_slots.push(held_row);
+            tier_slots.push(tier_row);
+        }
+        (
+            BankPlacementSnapshot {
+                held_slots,
+                tier_slots,
+            },
+            held_group_slots,
+        )
+    }
+}
+
+/// Immutable per-layer bank `Held` and host-tier placement snapshot captured
+/// atomically under the residency lock alongside its [`super::transport::StepSnapshotPin`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BankPlacementSnapshot {
+    /// Bank slots advertised to this step and pinned by its StepSnapshotPin.
+    /// On unified memory these are records in the single host store.
+    pub held_slots: Vec<Vec<Option<usize>>>,
+    /// Persistent host copies on a tiered device, absent on unified memory.
+    pub tier_slots: Vec<Vec<Option<u32>>>,
+}
+
+impl BankPlacementSnapshot {
+    /// Project one pinned layer into the computation's compact ExpertSlot
+    /// encoding. A hit takes precedence over the same expert's tier copy.
+    pub(crate) fn encode_layer(
+        &self,
+        layer: usize,
+        experts: u64,
+        bank_slots: u64,
+        tier_limit: Option<u64>,
+    ) -> Result<Vec<i32>, String> {
+        let (Some(held), Some(tier)) = (self.held_slots.get(layer), self.tier_slots.get(layer)) else {
+            return Err(format!("missing bank snapshot for layer {layer}"));
+        };
+        if held.len() as u64 != experts || tier.len() != held.len() {
+            return Err(format!(
+                "bank snapshot layer {layer} experts ({}/{}) != expected {experts}",
+                held.len(), tier.len()
+            ));
+        }
+        held.iter().zip(tier).map(|(&slot, &record)| {
+            if let Some(slot) = slot {
+                if slot as u64 >= bank_slots {
+                    return Err(format!("bank slot {slot} exceeds extent {bank_slots}"));
+                }
+                return i32::try_from(slot).map_err(|_| format!("bank slot {slot} exceeds ExpertSlot"));
+            }
+            if let Some(record) = record {
+                if u64::from(record) >= tier_limit.unwrap_or(0) {
+                    return Err(format!("tier record {record} exceeds extent {tier_limit:?}"));
+                }
+                return i32::try_from(-2 - i64::from(record))
+                    .map_err(|_| format!("tier record {record} exceeds ExpertSlot"));
+            }
+            Ok(-1)
+        }).collect()
+    }
+}
+
+impl Directory {
 
     /// Release an unpromoted or aborted `Record::DemandLanding` slot: returns
     /// it to `Record::Free` immediately when `can_reuse` is `true`, or defers
@@ -4411,7 +4763,7 @@ impl Directory {
     /// strictly into `Record::Free` slots.
     ///
     /// Under async `tier_copy_dma`, `Copies` issues `ScratchRing -> Bank` D2D
-    /// seed copies on `NativeQueue::Transfer` without a `Compute -> Transfer`
+    /// seed copies on the transfer queue without a `Compute -> Transfer`
     /// barrier: evicting a `Record::Held` slot belonging to another layer in
     /// the same bank group would overwrite weights an in-flight `Compute` pass
     /// is still reading. `FreeOnly` eliminates that hazard by construction.

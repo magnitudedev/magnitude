@@ -10,7 +10,7 @@
 //! physical representations and codec planes; the platform policy owns each
 //! domain's stable capacity and reserve.
 
-use super::resources::{NativeGraphCharge, history_row_bytes, recurrent_bank_bytes};
+use super::resources::{SlotCharge, history_row_bytes, recurrent_bank_bytes};
 use super::{
     ComponentSelection, ModelLoadPlan, PlannedMethod, ResourceLimits,
 };
@@ -18,6 +18,10 @@ use crate::assessment::{DomainFit, MemoryBreakdown, stage_timer};
 use crate::memory::ClaimDemand;
 use crate::platform::{DomainRole, is_unified_host};
 use crate::{AttestedPrograms, GraphError};
+use crate::inventory::{KernelSpecialization, TargetKernelCache};
+use crate::programs::graph::draft::DraftCensus;
+use std::sync::Arc;
+use std::collections::HashSet;
 use magnitude_family_contracts::ModelDefinition;
 use magnitude_state::{BankCapacity, KvCodec, ModelStateLayout};
 use seismic::BackendName;
@@ -176,27 +180,28 @@ impl ComponentDemands {
         })
     }
 
-    /// Peak committed device weight + binding-constant bytes across Decode and
-    /// Vision phases (for `DeviceProcessBytes::derive` spare-budget sizing).
-    pub fn peak_committed_device_bytes(
+    /// Device bytes committed before block-packing slack. The target's
+    /// constants and startup state are shared across decode and vision.
+    pub(crate) fn peak_committed_device_bytes(
         self,
         deferred_bank_bytes: u64,
-        target_binding_constants: u64,
-    ) -> u64 {
-        let decode = self
-            .target
-            .device
-            .saturating_add(self.head.device)
-            .saturating_add(target_binding_constants)
-            .saturating_add(self.head_binding_constants);
-        let vision = self
-            .target
-            .device
-            .saturating_sub(deferred_bank_bytes)
-            .saturating_add(self.vision.device)
-            .saturating_add(target_binding_constants)
-            .saturating_add(self.vision_binding_constants);
-        decode.max(vision)
+        bindings: &[(usize, u64)],
+        startup_state_bytes: u64,
+    ) -> Result<u64, String> {
+        let overflow = || "device commitment overflows".to_owned();
+        let shared = bindings.iter()
+            .filter(|&&(owner, _)| owner == 3)
+            .try_fold(startup_state_bytes, |total, &(_, bytes)| total.checked_add(bytes))
+            .ok_or_else(overflow)?;
+        let decode = self.target.device
+            .checked_add(self.head.device)
+            .and_then(|bytes| bytes.checked_add(self.head_binding_constants))
+            .ok_or_else(overflow)?;
+        let vision = self.target_floor(deferred_bank_bytes)?.device
+            .checked_add(self.vision.device)
+            .and_then(|bytes| bytes.checked_add(self.vision_binding_constants))
+            .ok_or_else(overflow)?;
+        shared.checked_add(decode.max(vision)).ok_or_else(overflow)
     }
 }
 
@@ -232,16 +237,15 @@ pub struct AssessmentMemoryTerms {
 }
 
 /// Peak runtime storage claimed by a single max-class vision encode
-/// (`VisionGraphPool` activation workspace, sync, upload region, output
-/// arena, and incremental recorded graph memory), allocated lazily on
+/// (`VisionPool` activation workspace, upload region, output
+/// buffers, and incremental recorded graph memory), allocated lazily on
 /// `provision_vision` and disjoint from `component_upload_bytes` (lazy
 /// vision weight import staging).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct VisionGraphRuntimeBounds {
-    /// Device-only storage: `workspace_bytes + sync_bytes + output_bytes + graph_demand.device`.
+    /// Device-only storage: `workspace_bytes + output_bytes + graph_demand.device`.
     pub device_bytes: u64,
-    /// Serial upload-region bytes (`VisionGraphClass::upload_regions`),
-    /// mirrored to device VRAM when `mirrors_upload_to_device` is true.
+    /// Host-written input bytes read directly by the program.
     pub upload_region_bytes: u64,
     /// Incremental recorded-graph upload-contract bytes (`graph_demand.upload`).
     pub recorded_upload_bytes: u64,
@@ -258,8 +262,8 @@ impl VisionGraphRuntimeBounds {
     }
 
     /// Decompose one max-class vision encode into `(device_bytes, host_bytes)`
-    /// for `(topology, executor)` using the same upload-mirroring contract as
-    /// `VisionGraphPool::activation_demand` and `split_graph_upload_adjustment`.
+    /// for `(topology, executor)` using the same upload contract as
+    /// `VisionPool::activation_demand` and `split_graph_upload_adjustment`.
     pub fn placed(
         self,
         topology: &DeviceTopology,
@@ -271,16 +275,8 @@ impl VisionGraphRuntimeBounds {
         {
             return Ok((0, 0));
         }
-        let mirrors = seismic::mirrors_upload_to_device(topology, executor);
-        let footprint =
-            seismic::UploadRegionFootprint::of(&[self.upload_region_bytes], mirrors)
-                .ok_or_else(|| "vision runtime upload footprint overflows".to_owned())?;
-        let device = self
-            .device_bytes
-            .checked_add(footprint.device)
-            .ok_or_else(|| "vision runtime device byte count overflows".to_owned())?;
-        let upload = footprint
-            .upload
+        let device = self.device_bytes;
+        let upload = self.upload_region_bytes
             .checked_add(self.recorded_upload_bytes)
             .ok_or_else(|| "vision runtime upload byte count overflows".to_owned())?;
         let placed = StoreDemands::from_claim_demand(
@@ -309,11 +305,10 @@ pub struct AssessmentMemoryBounds {
     /// Every graph pool and bound constant
     /// (`AssessmentGraphResourceBounds::total_bytes`).
     pub graph_bytes: u64,
-    /// Startup graph upload region bytes across all families
-    /// (`AssessmentGraphResourceBounds::startup_upload_bytes`), counted once
-    /// inside `graph_bytes` and decomposed per-store / per-mirror in
-    /// [`AssessmentMemoryCharge::store_demands`].
+    /// Host-written bytes included in graph_bytes, placed under Upload.
     pub graph_upload_bytes: u64,
+    /// Host-readable storage included in graph_bytes, placed under Shared.
+    pub graph_shared_bytes: u64,
     /// What the startup graphs (`AssessmentGraphResourceBounds::recorded_graphs`)
     /// hold on the planned device, in its device and upload storage.
     pub recorded_graph_bytes: u64,
@@ -333,17 +328,13 @@ pub struct AssessmentMemoryBounds {
     /// Import upload peak of a lazy optional component (`vision`) loaded
     /// during serving when a request first needs it.
     pub component_upload_bytes: u64,
-    /// Max-class runtime `VisionGraphPool` storage (workspace + sync + upload +
+    /// Max-class runtime `VisionPool` storage (workspace + sync + upload +
     /// output + incremental recorded graph) claimed lazily on `provision_vision`
     /// in Phase B2-Vision, disjoint from `component_upload_bytes`.
     pub vision_runtime_graph: VisionGraphRuntimeBounds,
-    /// Host heap of the sealed target graphs
-    /// (`TargetGraphBounds::sealed`): system RAM
-    /// like the host tables, held from sealing on.
+    /// Host memory retained by prepared state-copy handles.
     pub sealed_graph_host_bytes: SealedGraphHostBytes,
-    /// Host heap of the static bindings of those graphs
-    /// (`PlannedSealedGraphs::bound`): system RAM, held from the binding of
-    /// the resident weights on, after the import.
+    /// Separate static binding storage, if owned outside the prepared programs.
     pub bound_graph_host_bytes: u64,
     /// Host heap of the drafter's graphs
     /// (`AssessmentGraphResourceBounds::drafter_graph_host_bytes`).
@@ -379,29 +370,34 @@ impl AssessmentMemoryBounds {
     }
 }
 
-/// What a load's worker holds of its device's memory outside every charged
-/// allocation: the driver objects its device's creation makes where the
-/// usable capacity does not already exclude them, the driver objects of the
-/// native kernels it prepares (Vulkan pipelines; CUDA modules measure
-/// none), and the free space of the blocks its allocations are carved from
-/// that no other allocation can use. Each is a cost measured on the backend,
-/// the kernels' times a count the plan fixes (`DeviceProcessCosts::of`), or
-/// the weights' layout under the backend's block rule. A unified device's
-/// are part of its worker's host bytes, which are measured with them, so
-/// they are zero there.
+/// Process reservations constrain admission. Even a backend fit describes
+/// recorded workers only and cannot certify the footprint of a future PID.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProcessReservationBasis {
+    /// No additional process reservation against this store.
+    AccountedElsewhere,
+    /// Derived from loads on the named backend or driver family.
+    BackendFit,
+    /// At least one term is an operational allowance without a local fit.
+    UnmeasuredPolicy,
+}
+
+/// Extra device process reservation. The allocator replay owns slack
+/// independently of the driver policy for context and program objects.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DeviceProcessBytes {
+    pub basis: ProcessReservationBasis,
     pub context: u64,
     pub programs: u64,
     pub slack: u64,
 }
 
-/// The measured device cost of a load's worker on one backend.
+/// Driver reservation coefficients.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct DeviceProcessCosts {
     context: u64,
     per_kernel: u64,
-    slack: u64,
+    basis: ProcessReservationBasis,
 }
 
 impl DeviceProcessCosts {
@@ -430,7 +426,7 @@ impl DeviceProcessCosts {
     ///   16 MB + 1.0 MB/kernel.
     /// - `VK_DRIVER_ID_MESA_RADV` (3): measured 67 MB context and 3.5 MB/kernel
     ///   on Linux Radeon PRO V710.
-    /// - `VK_DRIVER_ID_AMD_PROPRIETARY` (1) and any unmeasured driver: measured
+    /// - `VK_DRIVER_ID_AMD_PROPRIETARY` (1) measured
     ///   74 MB context and 7.5 MB/kernel on Windows Radeon PRO V710.
     ///
     /// The block allocator holds free space beside the charge; it depends on
@@ -450,21 +446,21 @@ impl DeviceProcessCosts {
             BackendName::Metal | BackendName::Cpu | BackendName::Cuda => Self {
                 context: 0,
                 per_kernel: 0,
-                slack: 0,
+                basis: ProcessReservationBasis::AccountedElsewhere,
             },
             BackendName::Vulkan => {
-                let (context, per_kernel) = match vulkan_driver_id(driver) {
-                    Some(VK_DRIVER_ID_NVIDIA_PROPRIETARY) => {
-                        (VULKAN_NVIDIA_CONTEXT, VULKAN_NVIDIA_PER_KERNEL)
-                    }
-                    Some(VK_DRIVER_ID_MESA_RADV) => (VULKAN_RADV_CONTEXT, VULKAN_RADV_PER_KERNEL),
-                    _ => (VULKAN_DEFAULT_CONTEXT, VULKAN_DEFAULT_PER_KERNEL),
+                let (context, per_kernel, basis) = match vulkan_driver_id(driver) {
+                    Some(VK_DRIVER_ID_NVIDIA_PROPRIETARY) =>
+                        (VULKAN_NVIDIA_CONTEXT, VULKAN_NVIDIA_PER_KERNEL, ProcessReservationBasis::BackendFit),
+                    Some(VK_DRIVER_ID_MESA_RADV) =>
+                        (VULKAN_RADV_CONTEXT, VULKAN_RADV_PER_KERNEL, ProcessReservationBasis::BackendFit),
+                    Some(VK_DRIVER_ID_AMD_PROPRIETARY) =>
+                        (VULKAN_AMD_CONTEXT, VULKAN_AMD_PER_KERNEL, ProcessReservationBasis::BackendFit),
+                    // Existing Vulkan admission allowance for other or unidentified
+                    // drivers. No device measurement is implied for those workers.
+                    _ => (VULKAN_AMD_CONTEXT, VULKAN_AMD_PER_KERNEL, ProcessReservationBasis::UnmeasuredPolicy),
                 };
-                Self {
-                    context,
-                    per_kernel,
-                    slack: 0,
-                }
+                Self { context, per_kernel, basis }
             }
         }
     }
@@ -472,6 +468,7 @@ impl DeviceProcessCosts {
 
 /// Khronos `VkDriverId` values encoded by `seismic-vulkan` in
 /// `seismic::Identity::driver` (`"vulkan driver <id> version ..."`).
+const VK_DRIVER_ID_AMD_PROPRIETARY: i32 = 1;
 const VK_DRIVER_ID_MESA_RADV: i32 = 3;
 const VK_DRIVER_ID_NVIDIA_PROPRIETARY: i32 = 4;
 
@@ -484,49 +481,46 @@ fn vulkan_driver_id(driver: Option<&str>) -> Option<i32> {
         .ok()
 }
 
-const VULKAN_DEFAULT_CONTEXT: u64 = 74_000_000;
-const VULKAN_DEFAULT_PER_KERNEL: u64 = 7_500_000;
+const VULKAN_AMD_CONTEXT: u64 = 74_000_000;
+const VULKAN_AMD_PER_KERNEL: u64 = 7_500_000;
 const VULKAN_RADV_CONTEXT: u64 = 67_000_000;
 const VULKAN_RADV_PER_KERNEL: u64 = 3_500_000;
 const VULKAN_NVIDIA_CONTEXT: u64 = 16_000_000;
 const VULKAN_NVIDIA_PER_KERNEL: u64 = 1_000_000;
 
 impl DeviceProcessBytes {
-    /// The device bytes of a load on `backend` (with optional topology driver
+    /// The device bytes of a load on `executor` (with optional topology driver
     /// string) that prepares `kernels` native kernels (`HostProcessBytes::kernels`)
     /// and whose weights allocate `allocations` of the device's memory in order
-    /// (`ModelLoadPlan::device_allocations`). The blocks' free space is the
-    /// measured allowance, or what those allocations strand when replayed
-    /// through the backend's own block rule (`seismic::device_block_packing`),
-    /// whichever is more.
+    /// (`ModelLoadPlan::device_allocations`). The replay determines stranded space.
     pub fn derive_for_driver(
-        backend: BackendName,
+        executor: &Executor,
         driver: Option<&str>,
         kernels: u64,
         allocations: impl IntoIterator<Item = (usize, u64)>,
         spare_budget: Option<u64>,
     ) -> Result<Self, String> {
-        let costs = DeviceProcessCosts::of(backend, driver);
-        let stranded = replayed_stranded_bytes(backend, allocations, spare_budget)?;
+        let costs = DeviceProcessCosts::of(executor.backend(), driver);
+        let stranded = replayed_stranded_bytes(executor, allocations, spare_budget)?;
         Ok(Self {
+            basis: costs.basis,
             context: costs.context,
             programs: costs
                 .per_kernel
                 .checked_mul(kernels)
                 .ok_or("prepared program device bytes overflow")?,
-            slack: costs.slack.max(stranded),
+            slack: stranded,
         })
     }
 
-    /// Convenience wrapper over [`Self::derive_for_driver`] using conservative
-    /// backend-default driver costs (`driver = None`).
+    /// Use the driver reported by the selected executor.
     pub fn derive(
-        backend: BackendName,
+        executor: &Executor,
         kernels: u64,
         allocations: impl IntoIterator<Item = (usize, u64)>,
         spare_budget: Option<u64>,
     ) -> Result<Self, String> {
-        Self::derive_for_driver(backend, None, kernels, allocations, spare_budget)
+        Self::derive_for_driver(executor, Some(executor.driver()), kernels, allocations, spare_budget)
     }
 
     /// Re-evaluate block-packing `slack` for updated `allocations` and
@@ -534,11 +528,11 @@ impl DeviceProcessBytes {
     /// `programs` bytes.
     pub fn with_replayed_slack(
         self,
-        backend: BackendName,
+        executor: &Executor,
         allocations: impl IntoIterator<Item = (usize, u64)>,
         spare_budget: Option<u64>,
     ) -> Result<Self, String> {
-        let stranded = replayed_stranded_bytes(backend, allocations, spare_budget)?;
+        let stranded = replayed_stranded_bytes(executor, allocations, spare_budget)?;
         Ok(Self {
             slack: stranded,
             ..self
@@ -554,7 +548,7 @@ impl DeviceProcessBytes {
 }
 
 /// Exact device backing bytes a ledger owner making `allocations` requires
-/// under `backend`'s block allocator (`seismic::device_block_packing`), using
+/// under `executor`'s block allocator (`seismic::replay_device_blocks`), using
 /// the same `with_owner_claims` + `with_spare_budget` halving rule as runtime
 /// `charge_block_for` and [`DeviceProcessBytes::derive`].
 ///
@@ -565,7 +559,7 @@ impl DeviceProcessBytes {
 /// Propagates arithmetic overflow as `Err(...)` (never silently returning an
 /// unroundable logical size).
 pub fn device_claim_bytes_for_allocations(
-    backend: BackendName,
+    executor: &Executor,
     allocations: impl IntoIterator<Item = u64>,
     available_room: Option<u64>,
 ) -> Result<u64, String> {
@@ -581,7 +575,7 @@ pub fn device_claim_bytes_for_allocations(
     }
     let spare_budget = available_room.map(|room| room.saturating_sub(logical));
     let stranded = replayed_stranded_bytes(
-        backend,
+        executor,
         allocs.into_iter().map(|bytes| (0usize, bytes)),
         spare_budget,
     )?;
@@ -600,7 +594,7 @@ pub fn device_claim_bytes_for_allocations(
 ///   tables, so `bank_growth` owns only the incremental slab-table deltas
 ///   above `floor_bank` (empty when `slots == floor`, yielding `Ok(0)`).
 pub fn bank_growth_device_claim_bytes(
-    backend: BackendName,
+    executor: &Executor,
     candidate_bank: &super::ExpertBankPlan,
     floor_bank: &super::ExpertBankPlan,
     growth_device_logical: u64,
@@ -629,7 +623,7 @@ pub fn bank_growth_device_claim_bytes(
         .checked_sub(unpooled_logical)
         .ok_or_else(|| "bank growth device bytes underflow unpooled allocations".to_owned())?;
     let unpooled_backing = device_claim_bytes_for_allocations(
-        backend,
+        executor,
         unpooled_allocs,
         Some(live_room.saturating_sub(pooled_device)),
     )?;
@@ -638,48 +632,18 @@ pub fn bank_growth_device_claim_bytes(
         .ok_or_else(|| "bank growth backing bytes overflow".to_owned())
 }
 
-/// Replay one phase's `(owner, bytes)` allocations through `backend`'s
-/// per-entry block allocator.
-fn replay_single_phase_stranded(
-    backend: BackendName,
-    allocations: &[(usize, u64)],
-    spare_budget: Option<u64>,
-) -> Result<u64, String> {
-    let Some(mut packing) = seismic::device_block_packing(backend) else {
-        return Ok(0);
-    };
-    let mut owner_claims: std::collections::BTreeMap<usize, u64> = std::collections::BTreeMap::new();
-    for &(owner, bytes) in allocations {
-        let total = owner_claims.entry(owner).or_insert(0);
-        *total = total.saturating_add(bytes);
-    }
-    packing = packing.with_owner_claims(owner_claims);
-    if let Some(spare) = spare_budget {
-        packing = packing.with_spare_budget(spare);
-    }
-    for &(owner, bytes) in allocations {
-        packing
-            .allocate_for_owner(owner, bytes, 1)
-            .map_err(|error| error.to_string())?;
-    }
-    Ok(packing.stranded_bytes())
-}
-
-/// What `backend`'s blocks holding `(owner, bytes)` allocations, in order,
+/// What `executor`'s blocks holding `(owner, bytes)` allocations, in order,
 /// placed by its own per-entry block rule with per-owner claim bounds and
-/// optional store `spare_budget`, leave stranded (`DeviceBlockPacking::stranded_bytes`):
+/// optional store `spare_budget`, leave stranded:
 /// 0 where the device's memory is the host's. When both drafter (`1`/`4`) and
 /// vision (`2`/`5`) owners are present, replays the mutually-exclusive Decode
 /// (`0, 1, 3, 4`) and Vision (`0, 2, 3, 5`) phases separately and returns the
 /// larger stranded slack.
 fn replayed_stranded_bytes(
-    backend: BackendName,
+    executor: &Executor,
     allocations: impl IntoIterator<Item = (usize, u64)>,
     spare_budget: Option<u64>,
 ) -> Result<u64, String> {
-    if seismic::device_block_packing(backend).is_none() {
-        return Ok(0);
-    }
     let allocations: Vec<(usize, u64)> = allocations.into_iter().collect();
     let has_head = allocations.iter().any(|&(owner, _)| owner == 1 || owner == 4);
     let has_vision = allocations.iter().any(|&(owner, _)| owner == 2 || owner == 5);
@@ -694,23 +658,18 @@ fn replayed_stranded_bytes(
             .copied()
             .filter(|&(owner, _)| owner != 1 && owner != 4)
             .collect();
-        let decode_stranded = replay_single_phase_stranded(backend, &decode, spare_budget)?;
-        let vision_stranded = replay_single_phase_stranded(backend, &vision, spare_budget)?;
+        let decode_stranded = seismic::replay_device_blocks(executor, &decode, spare_budget)?;
+        let vision_stranded = seismic::replay_device_blocks(executor, &vision, spare_budget)?;
         return Ok(decode_stranded.max(vision_stranded));
     }
-    replay_single_phase_stranded(backend, &allocations, spare_budget)
+    seismic::replay_device_blocks(executor, &allocations, spare_budget)
 }
 
-/// What a load's worker holds in host RAM that no planned holding names:
-/// the runtime it opens its device in, the model's vocabulary, the programs
-/// it prepares and, for a model that reads images, the vision encoder's
-/// graphs and programs prepared when a request first sends one. Each term
-/// is a count the model's plan fixes times a cost measured on the backend
-/// (`HostProcessCosts::of`), held from its preparation to the end of
-/// serving, so their sum bounds what the worker holds of them at any moment
-/// of the load and while serving.
+/// Host admission allowance beyond the plan's holdings. The worker's
+/// observed footprint remains the authority once its process exists.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HostProcessBytes {
+    pub basis: ProcessReservationBasis,
     pub runtime: u64,
     pub vocabulary: u64,
     pub programs: u64,
@@ -720,11 +679,10 @@ pub struct HostProcessBytes {
     pub kernels: u64,
 }
 
-/// The measured host cost of a load's worker on one backend. Every cost is
-/// a measurement of real loads on that backend, not a margin: what a worker holds beyond its
-/// planned holdings, apportioned to the counts that drive it.
+/// Worker admission coefficients and their scope.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct HostProcessCosts {
+    basis: ProcessReservationBasis,
     runtime: u64,
     per_token: u64,
     per_kernel: u64,
@@ -740,7 +698,7 @@ impl HostProcessCosts {
             .ok_or_else(|| "prepared program host bytes overflow".to_owned())
     }
 
-    /// Each backend's costs are measured from its loads: the process
+    /// The CPU and Metal fits use recorded loads. The process
     /// footprint at load end less everything the plan holds then is the
     /// worker's own memory, and the costs are the least-overestimating ones
     /// under which no measured load exceeds its plan.
@@ -770,16 +728,26 @@ impl HostProcessCosts {
     ///
     /// CUDA and Vulkan hold their workers' host bytes in host RAM beside
     /// a dedicated device, not measured there; they take Metal's.
-    fn of(backend: BackendName) -> Self {
+    fn of(backend: BackendName, vision: bool) -> Self {
         let metal = Self {
+            basis: ProcessReservationBasis::BackendFit,
             runtime: METAL_RUNTIME,
             per_token: METAL_PER_TOKEN,
             per_kernel: METAL_PER_KERNEL,
             vision: METAL_VISION,
         };
         match backend {
-            BackendName::Metal | BackendName::Vulkan | BackendName::Cuda => metal,
+            BackendName::Metal => metal,
+            BackendName::Vulkan | BackendName::Cuda => Self {
+                basis: ProcessReservationBasis::UnmeasuredPolicy,
+                ..metal
+            },
             BackendName::Cpu => Self {
+                basis: if vision {
+                    ProcessReservationBasis::UnmeasuredPolicy
+                } else {
+                    ProcessReservationBasis::BackendFit
+                },
                 runtime: CPU_RUNTIME,
                 per_token: CPU_PER_TOKEN,
                 per_kernel: CPU_PER_KERNEL,
@@ -794,16 +762,15 @@ impl HostProcessCosts {
 /// storage is host RAM (`host`, a unified device), its runtime and programs' host bytes
 /// (`HostProcessCosts`), which a load's worker is charged for the same.
 pub fn measurement_process_bytes(
-    backend: BackendName,
-    driver: Option<&str>,
+    executor: &Executor,
     kernels: u64,
     host: bool,
 ) -> Result<u64, String> {
-    let device = DeviceProcessBytes::derive_for_driver(backend, driver, kernels, [], None)?.bytes()?;
+    let device = DeviceProcessBytes::derive_for_driver(executor, Some(executor.driver()), kernels, [], None)?.bytes()?;
     if !host {
         return Ok(device);
     }
-    let costs = HostProcessCosts::of(backend);
+    let costs = HostProcessCosts::of(executor.backend(), false);
     costs
         .programs(kernels)?
         .checked_add(costs.runtime)
@@ -820,30 +787,8 @@ const CPU_PER_TOKEN: u64 = 1_452;
 const CPU_PER_KERNEL: u64 = 6_045_000;
 
 impl HostProcessBytes {
-    /// The worker's unplanned host bytes for a load of `programs` (the
-    /// load's program plan under `limits`) on `backend`.
-    pub fn derive(
-        definition: &ModelDefinition,
-        load: &ModelLoadPlan,
-        programs: &super::ProgramPlan,
-        limits: ResourceLimits,
-        backend: BackendName,
-    ) -> Result<Self, String> {
-        let kernels = crate::native::kernel_requests(
-            backend,
-            programs,
-            definition,
-            load,
-            crate::TuningLimits::of(limits, load, definition),
-        )
-        .map_err(|failure| crate::CatalogError::native(backend, failure).to_string())?
-        .len() as u64;
-        Self::from_kernel_count(definition, programs, backend, kernels)
-    }
-
-    /// The worker's unplanned host bytes derived directly from the
-    /// deduplicated `SizingDraft` kernel set in `graph` plus non-graph
-    /// import/glue kernels from `programs`, without walking `CheckedModule`.
+    /// The runtime prepares the same typed catalog whose distinct inputs
+    /// formation inventories. Price it once regardless of repeated use.
     pub(crate) fn from_graph_bounds(
         definition: &ModelDefinition,
         programs: &super::ProgramPlan,
@@ -851,116 +796,9 @@ impl HostProcessBytes {
         backend: BackendName,
     ) -> Result<Self, String> {
         stage_timer::time_stage(|t, ns| t.host_process_ns += ns, || {
-        use seismic::{EntryContract, KernelRequest};
-        use std::collections::{BTreeMap, HashSet};
-
-        let mut seen: HashSet<KernelRequest> = graph.target.census.kernels.clone();
-        seen.extend(graph.other_kernels.iter().cloned());
-        seen.extend(graph.state_kernels.iter().cloned());
-
-        fn insert_kernel(
-            seen: &mut HashSet<KernelRequest>,
-            backend: BackendName,
-            entry: &'static str,
-            elements: &[(&str, seismic::Element)],
-            statics: BTreeMap<String, u64>,
-        ) {
-            seen.insert(KernelRequest {
-                backend,
-                entry,
-                elements: elements
-                    .iter()
-                    .map(|&(name, el)| (name.to_owned(), el))
-                    .collect::<BTreeMap<_, _>>(),
-                statics,
-            });
-        }
-        let mut add = |entry: &'static str, elements: &[(&str, seismic::Element)]| {
-            insert_kernel(&mut seen, backend, entry, elements, BTreeMap::new());
-        };
-        let filter_statics = |names: &[&'static str], dims: &[(&str, u64)]| -> BTreeMap<String, u64> {
-            names
-                .iter()
-                .filter_map(|&name| {
-                    dims.iter()
-                        .find(|&&(dim, _)| dim == name)
-                        .map(|&(_, v)| (name.to_owned(), v))
-                })
-                .collect()
-        };
-
-        // Non-graph weight import kernels (`native::preparation::imports`).
-        for slot in programs.imports() {
-            match *slot {
-                super::ImportProgramSlot::Dense { source, resident } => {
-                    add(
-                        "import_dense",
-                        &[
-                            ("E", seismic::Element::dense(source)),
-                            ("U", seismic::Element::dense(resident)),
-                        ],
-                    );
-                }
-                super::ImportProgramSlot::Repack { source, resident } => {
-                    if super::packing_run(resident).is_some() {
-                        add("packing_bound", &[("W", resident)]);
-                    }
-                    add("repack_weight", &[("E", source), ("U", resident)]);
-                }
-            }
-        }
-
-        // Non-graph glue kernels (`native::preparation::Preparation::glue` & `target`).
-        if let Ok(shape) = <magnitude_kernels::shape_rows::Entry as EntryContract>::contract_node_shape(backend) {
-            insert_kernel(
-                &mut seen,
-                backend,
-                "shape_rows",
-                &[],
-                filter_statics(
-                    shape.statics,
-                    &[
-                        ("V", definition.decoder.vocabulary),
-                        ("Hn", magnitude_batching::HISTORY_WIDTH as u64),
-                    ],
-                ),
-            );
-        }
-        if let Ok(shape) = <magnitude_kernels::sample_rows::Entry as EntryContract>::contract_node_shape(backend) {
-            insert_kernel(
-                &mut seen,
-                backend,
-                "sample_rows",
-                &[],
-                filter_statics(shape.statics, &[("V", definition.decoder.vocabulary)]),
-            );
-        }
-        let mut add = |entry: &'static str, elements: &[(&str, seismic::Element)]| {
-            insert_kernel(&mut seen, backend, entry, elements, BTreeMap::new());
-        };
-        add("conditioning_overlay", &[]);
-        let feature_activation = programs
-            .head()
-            .and_then(|head| head.blocks().first())
-            .map_or(programs.target().embedding().activation, |head| head.conditioning);
-        add("feature_copy", &[("A", feature_activation)]);
-        if programs.drafter().is_some() {
-            add("token_confidence", &[]);
-        }
-        if programs.copies_token_rows() {
-            add("selection_notice", &[]);
-        }
-        for &element in programs.state().copies() {
-            add("copy_rows", &[("A", element)]);
-        }
-        if let Some(head) = programs.head() {
-            for block in head.blocks() {
-                add("feature_copy", &[("A", block.conditioning)]);
-                add("feature_rows", &[("A", block.conditioning)]);
-            }
-        }
-
-        Self::from_kernel_count(definition, programs, backend, seen.len() as u64)
+            let imports = crate::native::ImportKernels::specializations(programs);
+            let count = graph.all_kernels(&imports).collect::<HashSet<_>>().len();
+            Self::from_kernel_count(definition, programs, backend, count as u64)
         })
     }
 
@@ -970,8 +808,9 @@ impl HostProcessBytes {
         backend: BackendName,
         kernels: u64,
     ) -> Result<Self, String> {
-        let costs = HostProcessCosts::of(backend);
+        let costs = HostProcessCosts::of(backend, programs.vision().is_some());
         Ok(Self {
+            basis: costs.basis,
             runtime: costs.runtime,
             vocabulary: costs
                 .per_token
@@ -996,12 +835,8 @@ impl HostProcessBytes {
     }
 }
 
-/// The host heap a load's sealed target graphs hold (their plans, the
-/// prepared graphs that hold them and the family's constant values) and
-/// its state copy graphs, from both sides (`PlannedSealedGraphs`). The
-/// readout, head, draft and vision graphs are not in it. The two are one figure wherever the
-/// plan fixes which blocks share a sealed plan, and apart where blocks of
-/// one shape read layer scales the plan does not know.
+/// Bounds on program storage retained on the host. The state-copy handle
+/// array has a known size from its distinct prepared elements.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SealedGraphHostBytes {
     /// No load holds more: what a load is held to a domain's capacity by
@@ -1069,20 +904,12 @@ pub struct AssessmentMemoryCharge {
     /// Per-owner device binding-constant allocation extents `(owner, bytes)`
     /// included in `bounds.device_process` alongside `ModelLoadPlan::device_allocations()`.
     pub binding_constant_allocations: Vec<(usize, u64)>,
-    /// Elastic `IdleClass` (`GraphSlots` + `prefill_arena` + merged-pass)
-    /// demand for `held_pass` beyond the decode-only startup floor.
+    /// Extra flight, table and bank storage above the startup slot count.
     pub idle_class_demand: ClaimDemand,
-    /// The pass its certified family holds, within the arena's cap
-    /// (`TargetGraphBounds::group_bytes`): the most places a prompt group's
-    /// class claims as it opens (`ExecutorDomain::open_group`), part of no
-    /// figure the load commits.
+    /// Maximum prompt places admitted together when opening a group.
     pub held_pass: super::PassLaunches,
-    /// Largest single device/upload allocation required by this planned load
-    /// (shared startup workspace arena, elastic prefill arena at `held_pass`,
-    /// standalone vision workspace arena, per-family sync/output/upload slot
-    /// buffers, bound constants, resident weights, upload staging peaks, state
-    /// slabs/blocks/tables, and expert-bank lent/unpooled/pool allocations).
-    /// Must fit within `device.limits().max_allocation.bytes()`.
+    /// Largest single allocation among the program tensors, weights,
+    /// upload staging, state tables, pool blocks and expert-bank storage.
     pub largest_single_allocation_bytes: u64,
 }
 
@@ -1201,52 +1028,16 @@ pub enum AssessmentFitVerdict {
     },
 }
 
-/// A target graph family's checked bounds.
+/// The decoder owns both compute and readout storage. Its compiled
+/// generation owns the executable and all retained buffers.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TargetGraphBounds {
-    /// Its pools at the startup slots.
-    pub charge: NativeGraphCharge,
-    /// The graphs a load seals and the host heap they hold, from the
-    /// sealer's own enumeration: one count, or bounds from both sides where
-    /// blocks that read a layer scale could share a plan
-    /// (`PlannedSealedGraphs::exact`). Host memory, not part of
-    /// `AssessmentGraphResourceBounds::total_bytes`.
-    pub sealed: crate::PlannedSealedGraphs,
-    /// The constants and floor buffers its binding allocates.
+    pub charge: SlotCharge,
     pub binding_constant_bytes: u64,
-    /// Individual device allocation extents summed by `binding_constant_bytes`.
     pub binding_constant_allocations: Vec<u64>,
-    /// Per-contract demand its own buffers and elastic prefill workspace arena
-    /// of a prompt group hold beyond the floor's (`CheckedTargetFamily::group_demand`).
-    pub group_demand: super::ByPass<ClaimDemand>,
-    /// Largest single contiguous buffer allocation required by `GroupBuffers`
-    /// at `pass` after chunking multi-place row buffers by `max_allocation`
-    /// (`CheckedTargetFamily::group_largest_allocation`).
-    pub group_largest_allocation: super::ByPass<u64>,
-    /// Elastic prefill workspace arena bytes allocated as a single
-    /// `NativeExecutionArena` when a prompt group of `pass` places opens.
-    pub prefill_arena: super::ByPass<u64>,
-    /// Accumulated launch census and deduplicated kernel set recorded by
-    /// `SizingDraft` during assessment.
-    pub(crate) census: crate::programs::graph::sizing::TargetFamilySizingCensus,
-}
-
-impl TargetGraphBounds {
-    fn of(
-        family: crate::programs::native_target_graph::CheckedTargetFamily,
-        slots: super::GraphSlots,
-    ) -> Result<Self, String> {
-        Ok(Self {
-            charge: NativeGraphCharge::from_checked(family.resources.storage, family.upload_regions, slots, family.graphs)?,
-            sealed: family.sealed,
-            binding_constant_bytes: family.resources.binding_constant_bytes,
-            binding_constant_allocations: family.resources.binding_constant_allocations,
-            group_demand: family.group_demand,
-            group_largest_allocation: family.group_largest_allocation,
-            prefill_arena: family.prefill_arena,
-            census: family.census,
-        })
-    }
+    pub pass: super::PassLaunches,
+    pub(crate) census: crate::assessment::demand::TargetCensus,
+    kernels: Arc<HashSet<KernelSpecialization>>,
 }
 
 /// A projector's vision family's checked bounds. No drafter changes the
@@ -1255,46 +1046,36 @@ impl TargetGraphBounds {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VisionGraphBounds {
     /// Its pools at the startup slots.
-    pub charge: NativeGraphCharge,
+    pub charge: SlotCharge,
     /// Max single-class `GraphCensus` recorded by one vision encode
-    /// (`VisionGraphPool` allocates one class family per encode).
+    /// (`VisionPool` allocates one class family per encode).
     pub single_class_recorded: seismic::GraphCensus,
     /// The constants its binding allocates.
     pub binding_constant_bytes: u64,
     /// Individual device allocation extents summed by `binding_constant_bytes`.
     pub binding_constant_allocations: Vec<u64>,
     /// Deduplicated kernels referenced by the vision family.
-    pub(crate) kernels: std::collections::HashSet<seismic::KernelRequest>,
+    pub(crate) kernels: HashSet<KernelSpecialization>,
 }
 
-/// What a drafted plan's certification gives of its target's plan alone at
-/// the same holding of experts: its target family without the drafter's
-/// writes, its readout family without the drafter's features, and the vision
-/// family both hold. Every other family of the target alone is its own
-/// ([`AssessmentGraphResourceBounds::of_target`]).
+/// A projector is invariant when stripping the draft. Always plan the
+/// decoder from the plain target itself, without draft taps or feature writes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UndraftedBounds {
-    pub target: TargetGraphBounds,
     pub vision: Option<VisionGraphBounds>,
-    pub(crate) readout: (NativeGraphCharge, crate::programs::graph::sizing::ReadoutSizingCensus),
 }
 
-/// Checked graph-pool demand and distinct bound constants from the same class
-/// enumeration and slot multipliers as native preparation: an upper bound for
-/// every graph pool a clean load commits on the selected backend. Deriving
-/// it builds every graph a load prepares, so it fails with
-/// `GraphError::KernelDomain` exactly when the model's program calls a kernel
-/// outside its domain on the backend.
+/// Physical decoder storage, auxiliary program slots and separately bound
+/// constants derived from the same typed plans used at preparation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AssessmentGraphResourceBounds {
     pub target: TargetGraphBounds,
-    pub readout: NativeGraphCharge,
-    pub head: Option<NativeGraphCharge>,
-    pub vision: Option<NativeGraphCharge>,
+    pub head: Option<SlotCharge>,
+    pub vision: Option<SlotCharge>,
     /// Max single-class `GraphCensus` recorded by one vision encode (default
     /// zero when `vision` is `None`).
     pub vision_single_class_recorded: seismic::GraphCensus,
-    pub state: NativeGraphCharge,
+    pub state: SlotCharge,
     pub binding_constant_bytes: u64,
     /// Owner-tagged device allocation extents of all bound constant families
     /// (`owner 3` = target, `owner 4` = drafter/head, `owner 5` = vision),
@@ -1302,72 +1083,53 @@ pub struct AssessmentGraphResourceBounds {
     /// through `DeviceProcessBytes::derive` at the same live spare budget.
     pub binding_constant_allocations: Vec<(usize, u64)>,
     pub total_bytes: u64,
-    /// What the startup activations' launches record
-    /// (`NativeGraphCharge::launch`): the graphs a load keeps before any
-    /// prompt group grows its class, which a device's graph cost prices
-    /// (`AssessmentHeaderBounds::with_graph_resource_bound`).
+    /// Captured graphs retained at startup.
     pub recorded_graphs: seismic::GraphCensus,
-    /// The host heap of the state copy graphs a load prepares
-    /// (`PreparedStateCopyGraphs::host_heap`): their sealed plans and what
-    /// stores them, exact from the classes the load prepares. Host memory,
-    /// not part of `total_bytes`.
-    pub sealed_state_graphs: seismic::HostHeap,
-    /// The host heap of the drafter's graphs (a head's, a shared head's or
-    /// a separate draft's): each class's sealed plan and the family's one
-    /// copy of each constant value, exact from the classes the load
-    /// prepares. Host memory, not part of `total_bytes`.
+    /// Host memory for the prepared state-copy handles.
+    pub state_handle_bytes: u64,
+    /// Structural host storage for the planned drafter classes.
     pub drafter_graph_host_bytes: u64,
-    /// Decode readout calls recorded by `SizingDraft` for `DecodeDemand`.
-    pub(crate) readout_census: crate::programs::graph::sizing::ReadoutSizingCensus,
-    /// Decode-regime drafter calls retained from `SizingOutline` for `DraftDemand`.
-    pub(crate) draft_census: Option<crate::programs::graph::sizing::DraftFamilySizingCensus>,
-    /// Deduplicated kernels referenced by non-target, non-state families
-    /// (readout, head/shared_head/draft, vision).
-    pub(crate) other_kernels: std::collections::HashSet<seismic::KernelRequest>,
+    /// Ordered calls and distinct specializations for the planned draft.
+    pub(crate) draft_census: Option<DraftCensus>,
+    /// Deduplicated kernels referenced by the vision family.
+    pub(crate) vision_kernels: HashSet<KernelSpecialization>,
     /// Deduplicated kernels referenced by the state copy family.
-    pub(crate) state_kernels: std::collections::HashSet<seismic::KernelRequest>,
-    /// Target recurrent bank capacity for which `state` and `sealed_state_graphs`
+    pub(crate) state_kernels: HashSet<KernelSpecialization>,
+    /// Target recurrent bank capacity for which `state` and `state_handle_bytes`
     /// were certified (`None` when the model has no recurrent state).
     pub(crate) state_bank_capacity: Option<BankCapacity>,
 }
 
 impl AssessmentGraphResourceBounds {
-    /// The device's shared startup workspace arena: the largest workspace of
-    /// the startup families (matching `ResourcePlan::arena_bytes`).
-    pub fn arena_bytes(&self) -> u64 {
-        let charges: Vec<&NativeGraphCharge> = [
-            Some(&self.target.charge),
-            Some(&self.readout),
-            self.head.as_ref(),
-            self.vision.as_ref(),
-            Some(&self.state),
-        ]
-        .into_iter()
-        .flatten()
-        .collect();
-        super::resources::arena_bytes(&charges)
+    fn all_kernels<'a>(
+        &'a self,
+        imports: &'a HashSet<KernelSpecialization>,
+    ) -> impl Iterator<Item = &'a KernelSpecialization> {
+        imports.iter()
+            .chain(self.target.kernels.iter())
+            .chain(self.draft_census.iter().flat_map(|draft| &draft.kernels))
+            .chain(&self.vision_kernels)
+            .chain(&self.state_kernels)
     }
 
-    /// Largest single device/upload allocation required by this graph family
-    /// set at `pass`: shared startup workspace arena, elastic target prefill
-    /// workspace arena at `pass`, standalone vision workspace arena, per-family
-    /// slot sync/output/upload regions, and bound constant buffers.
-    pub fn largest_single_allocation(&self, pass: super::PassLaunches) -> u64 {
-        let mut largest = self
-            .arena_bytes()
-            .max(*self.target.prefill_arena.at(pass))
-            .max(*self.target.group_largest_allocation.at(pass))
-            .max(self.vision.as_ref().map_or(0, |v| v.workspace_bytes));
-        for charge in [
+    pub(crate) fn specializations(&self, programs: &super::ProgramPlan) -> HashSet<KernelSpecialization> {
+        let imports = crate::native::ImportKernels::specializations(programs);
+        self.all_kernels(&imports).cloned().collect()
+    }
+
+    fn charges(&self) -> impl Iterator<Item = &SlotCharge> {
+        [
             Some(&self.target.charge),
-            Some(&self.readout),
             self.head.as_ref(),
             self.vision.as_ref(),
             Some(&self.state),
-        ]
-        .into_iter()
-        .flatten()
-        {
+        ].into_iter().flatten()
+    }
+
+    /// Largest slot, constant or workspace allocation in the production plan.
+    pub fn largest_single_allocation(&self) -> u64 {
+        let mut largest = 0u64;
+        for charge in self.charges() {
             largest = largest.max(charge.largest_slot_allocation());
         }
         for &(_, bytes) in &self.binding_constant_allocations {
@@ -1376,161 +1138,30 @@ impl AssessmentGraphResourceBounds {
         largest
     }
 
-    /// Startup upload region bytes across every family's startup activations
-    /// (one copy per non-zero region, matching `total_bytes`).
-    pub fn startup_upload_bytes(&self) -> Result<u64, String> {
-        let charges = [
-            Some(&self.target.charge),
-            Some(&self.readout),
-            self.head.as_ref(),
-            self.vision.as_ref(),
-            Some(&self.state),
-        ];
-        charges.into_iter().flatten().try_fold(0u64, |total, charge| {
-            let activations = u64::try_from(charge.activations)
-                .map_err(|_| "graph activation count exceeds u64".to_owned())?;
-            let per_activation = charge.upload_footprint()?.upload;
-            per_activation
-                .checked_mul(activations)
-                .and_then(|bytes| total.checked_add(bytes))
-                .ok_or_else(|| "startup upload region byte count overflows".to_owned())
-        })
-    }
-
-    /// Additional device graph census added to `self.recorded_graphs` when a
-    /// prompt group of `pass` places grows graph pools beyond their 1-place
-    /// floor (`NativeGraphPool::hold_graphs`).
-    pub fn idle_class_graphs(
-        &self,
-        pass: super::PassLaunches,
-        limits: super::ResourceLimits,
-        fronts: bool,
-    ) -> Result<seismic::GraphCensus, String> {
-        let places = pass.get();
-        if places <= 1 {
-            return Ok(seismic::GraphCensus::default());
-        }
-        let floor = limits.class_slots(1, fronts);
-        let grown = limits.class_slots(places, fronts);
-        let delta = |charge: &NativeGraphCharge, lo: crate::GraphSlots, hi: crate::GraphSlots| -> Result<seismic::GraphCensus, String> {
-            let decode = u64::try_from(lo.activations).map_err(|_| "idle class graph slots exceed u64".to_owned())?;
-            let held = decode;
-            let next = u64::try_from(hi.activations.max(lo.activations))
-                .map_err(|_| "idle class graph slots exceed u64".to_owned())?;
-            charge
-                .graphs
-                .held_with_decode(next, decode.min(next))
-                .and_then(|after| Some((after, charge.graphs.held_with_decode(held, decode.min(held))?)))
-                .and_then(|(after, before)| after.minus(before))
-                .ok_or_else(|| "idle class graph census overflows".to_owned())
-        };
-        let target = delta(&self.target.charge, floor.target, grown.target)?;
-        let readout = delta(&self.readout, floor.readout, grown.readout)?;
-        let head = self
-            .head
-            .as_ref()
-            .map_or(Ok(seismic::GraphCensus::default()), |charge| delta(charge, floor.head, grown.head))?;
-        target
-            .plus(readout)
-            .and_then(|census| census.plus(head))
-            .ok_or_else(|| "idle class graph census overflows".to_owned())
-    }
-
-    /// Workspace capacity covered by the shared startup arena for the target
-    /// family (`max(arena_bytes, target.charge.workspace_bytes)` when the
-    /// target family has non-zero workspace, matching
-    /// `PreparedTargetGraphs::covered_workspace_bytes`).
-    pub(crate) fn covered_workspace_bytes(&self) -> u64 {
-        if self.target.charge.workspace_bytes > 0 {
-            self.arena_bytes().max(self.target.charge.workspace_bytes)
-        } else {
-            0
-        }
-    }
-
-    /// Additional per-contract storage demand held warm in `IdleClass`
-    /// (`CacheKind::GraphSlots`) when a prompt group of `pass` places opens:
-    /// the extra activations and output slots beyond the 1-place floor across
-    /// target (`Outputs::Device`), readout (`Outputs::Host`), and head
-    /// (`Outputs::Host`) graph pools (under `mirrors_upload`), the incremental
-    /// recorded device graphs (`graph_demand`), `GroupBuffers` + elastic prefill
-    /// workspace arena (`target.group_demand.at(pass)`), any streamed bank's
-    /// per-place words (`bank.placed_demand(pass)`), and any non-banked
-    /// streamed table's per-place staging buffers
-    /// (`ModelLoadPlan::streamed_table_staging_delta`).
-    #[allow(clippy::too_many_arguments)]
+    /// Incremental storage when a prompt group grows past its startup slots.
+    /// Decoder scratch and outputs are in the same slot as readout.
     pub fn idle_class_demand(
         &self,
         pass: super::PassLaunches,
         limits: super::ResourceLimits,
         load: &super::ModelLoadPlan,
-        mirrors_upload: bool,
         graph_cost: seismic::GraphCost,
     ) -> Result<ClaimDemand, String> {
         let places = pass.get();
         let fronts = load.chains_front();
         let floor = limits.class_slots(1, fronts);
         let grown = limits.class_slots(places, fronts);
-        let delta = |charge: &NativeGraphCharge, lo: crate::GraphSlots, hi: crate::GraphSlots, host_outputs: bool| -> Result<ClaimDemand, String> {
-            let acts = hi.activations.saturating_sub(lo.activations) as u64;
-            let outs = hi.output.saturating_sub(lo.output) as u64;
-            let footprint = charge.with_mirrors_upload(mirrors_upload)?.upload_footprint()?;
-            let per_act_device = charge
-                .sync_bytes
-                .checked_add(footprint.device)
-                .ok_or_else(|| "idle class sync byte count overflows".to_owned())?;
-            let acts_device = acts
-                .checked_mul(per_act_device)
-                .ok_or_else(|| "idle class sync byte count overflows".to_owned())?;
-            let upload = acts
-                .checked_mul(footprint.upload)
-                .ok_or_else(|| "idle class upload byte count overflows".to_owned())?;
-            let output = outs
-                .checked_mul(charge.output_bytes)
-                .ok_or_else(|| "idle class output byte count overflows".to_owned())?;
-            Ok(if host_outputs {
-                ClaimDemand {
-                    device: acts_device,
-                    upload,
-                    shared: output,
-                    ..Default::default()
-                }
-            } else {
-                ClaimDemand {
-                    device: acts_device
-                        .checked_add(output)
-                        .ok_or_else(|| "idle class device byte count overflows".to_owned())?,
-                    upload,
-                    ..Default::default()
-                }
-            })
+        let (target, mut extra_graphs) =
+            self.target.charge.growth_demand(floor.target, grown.target)?;
+        let head = match &self.head {
+            Some(head) => {
+                let (bytes, graphs) = head.growth_demand(floor.head, grown.head)?;
+                extra_graphs = extra_graphs.plus(graphs).ok_or("idle class graph census overflow")?;
+                bytes
+            }
+            None => ClaimDemand::default(),
         };
-        let target = delta(&self.target.charge, floor.target, grown.target, false)?;
-        let readout = delta(&self.readout, floor.readout, grown.readout, true)?;
-        let head = self
-            .head
-            .as_ref()
-            .map_or(Ok(ClaimDemand::default()), |charge| delta(charge, floor.head, grown.head, true))?;
-        let graphs = super::resources::graph_demand(
-            graph_cost,
-            self.recorded_graphs,
-            self.idle_class_graphs(pass, limits, fronts)?,
-        )?;
-        let mut group = *self.target.group_demand.at(pass);
-        let prefill_arena = *self.target.prefill_arena.at(pass);
-        let covered_workspace = self.covered_workspace_bytes();
-        let effective_prefill_arena = if prefill_arena > covered_workspace {
-            prefill_arena
-        } else {
-            0
-        };
-        if effective_prefill_arena != prefill_arena {
-            group.device = group
-                .device
-                .checked_sub(prefill_arena)
-                .and_then(|bytes| bytes.checked_add(effective_prefill_arena))
-                .ok_or_else(|| "target prefill arena exceeds group demand".to_owned())?;
-        }
+        let graphs = super::resources::graph_demand(graph_cost, self.recorded_graphs, extra_graphs)?;
         let placed = match load.expert_bank() {
             Some(bank) => {
                 let places = NonZeroU64::new(u64::try_from(places).map_err(|_| "pass places exceed u64")?)
@@ -1544,10 +1175,8 @@ impl AssessmentGraphResourceBounds {
             ..Default::default()
         };
         target
-            .checked_plus(readout)
-            .and_then(|demand| demand.checked_plus(head))
+            .checked_plus(head)
             .and_then(|demand| demand.checked_plus(graphs))
-            .and_then(|demand| demand.checked_plus(group))
             .and_then(|demand| demand.checked_plus(placed))
             .and_then(|demand| demand.checked_plus(stagings))
             .ok_or_else(|| "idle class byte count overflows".to_owned())
@@ -1566,8 +1195,7 @@ impl AssessmentGraphResourceBounds {
         topology: &DeviceTopology,
         executor: &Executor,
     ) -> Result<u64, String> {
-        let mirrors = seismic::mirrors_upload_to_device(topology, executor);
-        let demand = self.idle_class_demand(pass, limits, load, mirrors, graph_cost)?;
+        let demand = self.idle_class_demand(pass, limits, load, graph_cost)?;
         let unified_host = is_unified_host(topology, executor);
         if unified_host {
             demand
@@ -1592,9 +1220,8 @@ impl AssessmentGraphResourceBounds {
             .map(|(bounds, _)| bounds)
     }
 
-    /// [`Self::derive`], also returning the target-family layout cache handle
-    /// so subsequent `reusing_non_target` / `at_pass` / drafted derivations
-    /// reuse invariant entry, per-layer, and block-shape layouts.
+    /// Derive the typed families together, retaining the target binding set
+    /// for placements whose prepared entries are identical.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn derive_with_cache(
         definition: &ModelDefinition,
@@ -1604,26 +1231,15 @@ impl AssessmentGraphResourceBounds {
         method: PlannedMethod,
         limits: super::ResourceLimits,
         backend: BackendName,
-        cache: Option<&std::sync::Arc<dyn std::any::Any + Send + Sync>>,
-    ) -> Result<(Self, std::sync::Arc<dyn std::any::Any + Send + Sync>), GraphError> {
-        Self::validate_program_plan(plan, method)?;
-        let (bounds, _vision, _undrafted_readout, cache) = Self::derive_parallel(
-            definition,
-            load,
-            plan,
-            state,
-            method,
-            limits,
-            backend,
-            false,
-            || Self::target_at_pass_with_cache(definition, load, plan, state, limits, backend, cache),
+        cache: Option<&Arc<TargetKernelCache>>,
+    ) -> Result<(Self, Arc<TargetKernelCache>), GraphError> {
+        let (bounds, _, cache) = Self::derive_with_undrafted_and_cache(
+            definition, load, plan, state, method, limits, backend, cache,
         )?;
         Ok((bounds, cache))
     }
 
-    /// The bounds of `load`'s target family alone, certified at its pass
-    /// (`ModelLoadPlan::pass`), optionally reusing a cached target-family
-    /// layout table from another holding/pass of the same target.
+    #[allow(clippy::too_many_arguments)]
     fn target_at_pass_with_cache(
         definition: &ModelDefinition,
         load: &ModelLoadPlan,
@@ -1631,33 +1247,92 @@ impl AssessmentGraphResourceBounds {
         state: &super::StateResourcePlan,
         limits: super::ResourceLimits,
         backend: BackendName,
-        cache: Option<&std::sync::Arc<dyn std::any::Any + Send + Sync>>,
-    ) -> Result<(TargetGraphBounds, std::sync::Arc<dyn std::any::Any + Send + Sync>), GraphError> {
+        cache: Option<&Arc<TargetKernelCache>>,
+    ) -> Result<(TargetGraphBounds, Arc<TargetKernelCache>), GraphError> {
         stage_timer::time_stage(|t, ns| t.target_ns += ns, || {
-            let target = match cache {
-                Some(cache) => crate::programs::native_target_graph::CheckedTargetFamily::certify_with_cache(
-                    cache,
-                    backend,
-                    load,
-                    &definition.decoder,
-                    state,
-                    plan.target(),
-                    limits,
-                    load.pass(limits),
-                )?,
-                None => crate::programs::native_target_graph::checked_target_family(
-                    backend,
-                    load,
-                    &definition.decoder,
-                    state,
-                    plan.target(),
-                    limits,
-                    load.pass(limits),
-                )?,
+            let target = plan.target();
+            crate::programs::decoder::builder::supports_target_plan(&definition.decoder, target)
+                .map_err(|e| e.to_string())?;
+            let charge = super::resources::target_charge(definition, load, target, state, limits)?;
+            let allocations = crate::programs::decoder::DecoderProgram::binding_constants_allocations(&definition.decoder)?;
+            let precision = crate::ResolvedNumericalProfile::standard().contract();
+            let kernels = TargetKernelCache::for_plan(
+                &definition.decoder, load, target, precision.clone(), cache,
+            )?;
+            let bounds = TargetGraphBounds {
+                charge,
+                binding_constant_bytes: allocation_total(&allocations)?,
+                binding_constant_allocations: allocations,
+                pass: load.pass(limits),
+                census: crate::assessment::demand::TargetCensus::derive(definition, load, target, limits, backend, precision)?,
+                kernels: Arc::clone(&kernels.kernels),
             };
-            let handle = target.cache_handle();
-            Ok((TargetGraphBounds::of(target, limits.startup_slots(load.chains_front()).target)?, handle))
+            Ok((bounds, kernels))
         })
+    }
+
+    /// Re-derive context-dependent target and state bounds at a smaller served
+    /// `definition.decoder.context_limit` without re-deriving kernel inventory
+    /// or decode census (which are invariant to `context_limit`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn at_context(
+        &self,
+        definition: &ModelDefinition,
+        load: &ModelLoadPlan,
+        plan: &super::ProgramPlan,
+        state: &super::StateResourcePlan,
+        method: PlannedMethod,
+        limits: super::ResourceLimits,
+    ) -> Result<Self, GraphError> {
+        Self::validate_program_plan(plan, method)?;
+        let target_plan = plan.target();
+        let charge = super::resources::target_charge(definition, load, target_plan, state, limits)?;
+        let allocations =
+            crate::programs::decoder::DecoderProgram::binding_constants_allocations(&definition.decoder)?;
+        let target = TargetGraphBounds {
+            charge,
+            binding_constant_bytes: allocation_total(&allocations)?,
+            binding_constant_allocations: allocations,
+            pass: self.target.pass,
+            census: self.target.census.clone(),
+            kernels: Arc::clone(&self.target.kernels),
+        };
+        let others = self
+            .binding_constant_bytes
+            .checked_sub(self.target.binding_constant_bytes)
+            .ok_or("checked graph constant charge underflow")?;
+        let bank_capacity = state_bank_capacity(state);
+        let (state_charge, state_handle_bytes, state_kernels) =
+            if self.state_bank_capacity == bank_capacity {
+                (
+                    self.state.clone(),
+                    self.state_handle_bytes,
+                    self.state_kernels.clone(),
+                )
+            } else {
+                Self::state_bounds(load, plan, state, limits)?
+            };
+        let other_allocs: Vec<(usize, u64)> = self
+            .binding_constant_allocations
+            .iter()
+            .copied()
+            .filter(|&(owner, _)| owner != 3)
+            .collect();
+        Self::compose(
+            target,
+            self.head.clone(),
+            self.vision.clone(),
+            self.vision_single_class_recorded,
+            state_charge,
+            others,
+            other_allocs,
+            state_handle_bytes,
+            self.drafter_graph_host_bytes,
+            self.draft_census.clone(),
+            self.vision_kernels.clone(),
+            state_kernels,
+            bank_capacity,
+        )
     }
 
     /// These bounds of a load that differs from theirs only in its pass
@@ -1672,8 +1347,8 @@ impl AssessmentGraphResourceBounds {
         method: PlannedMethod,
         limits: super::ResourceLimits,
         backend: BackendName,
-        cache: Option<&std::sync::Arc<dyn std::any::Any + Send + Sync>>,
-    ) -> Result<(Self, std::sync::Arc<dyn std::any::Any + Send + Sync>), GraphError> {
+        cache: Option<&Arc<TargetKernelCache>>,
+    ) -> Result<(Self, Arc<TargetKernelCache>), GraphError> {
         self.derive_reusing_non_target_with_cache(definition, load, plan, state, method, limits, backend, cache)
     }
 
@@ -1693,8 +1368,8 @@ impl AssessmentGraphResourceBounds {
         method: PlannedMethod,
         limits: super::ResourceLimits,
         backend: BackendName,
-        cache: Option<&std::sync::Arc<dyn std::any::Any + Send + Sync>>,
-    ) -> Result<(Self, std::sync::Arc<dyn std::any::Any + Send + Sync>), GraphError> {
+        cache: Option<&Arc<TargetKernelCache>>,
+    ) -> Result<(Self, Arc<TargetKernelCache>), GraphError> {
         Self::validate_program_plan(plan, method)?;
         let (target, handle) =
             Self::target_at_pass_with_cache(definition, load, plan, state, limits, backend, cache)?;
@@ -1703,15 +1378,15 @@ impl AssessmentGraphResourceBounds {
             .checked_sub(self.target.binding_constant_bytes)
             .ok_or("checked graph constant charge underflow")?;
         let bank_capacity = state_bank_capacity(state);
-        let (state_charge, sealed_state_graphs, state_kernels) =
+        let (state_charge, state_handle_bytes, state_kernels) =
             if self.state_bank_capacity == bank_capacity {
                 (
                     self.state.clone(),
-                    self.sealed_state_graphs.clone(),
+                    self.state_handle_bytes,
                     self.state_kernels.clone(),
                 )
             } else {
-                Self::state_bounds(load, state, limits, backend)?
+                Self::state_bounds(load, plan, state, limits)?
             };
         let other_allocs: Vec<(usize, u64)> = self
             .binding_constant_allocations
@@ -1721,66 +1396,48 @@ impl AssessmentGraphResourceBounds {
             .collect();
         let bounds = Self::compose(
             target,
-            self.readout.clone(),
             self.head.clone(),
             self.vision.clone(),
             self.vision_single_class_recorded,
             state_charge,
             others,
             other_allocs,
-            sealed_state_graphs,
+            state_handle_bytes,
             self.drafter_graph_host_bytes,
-            self.readout_census.clone(),
             self.draft_census.clone(),
-            self.other_kernels.clone(),
+            self.vision_kernels.clone(),
             state_kernels,
             bank_capacity,
         )?;
         Ok((bounds, handle))
     }
 
-    /// Certify the state copy graph family for `state`.
     fn state_bounds(
         load: &ModelLoadPlan,
+        plan: &super::ProgramPlan,
         state: &super::StateResourcePlan,
         limits: super::ResourceLimits,
-        backend: BackendName,
-    ) -> Result<
-        (
-            NativeGraphCharge,
-            seismic::HostHeap,
-            std::collections::HashSet<seismic::KernelRequest>,
-        ),
-        GraphError,
-    > {
-        let (state_storage, state_graphs, sealed_state_graphs, state_kernels) =
-            stage_timer::time_stage(
-                |t, ns| t.vision_state_ns += ns,
-                || -> Result<_, GraphError> {
-                    let row_classes = magnitude_batching::row_classes(limits.max_launch_rows)
-                        .into_iter()
-                        .map(|rows| rows as u64)
-                        .collect::<Vec<_>>();
-                    crate::programs::native_state::checked_copy_family_with_kernels(
-                        backend,
-                        crate::programs::native_state::state_copy_classes(
-                            state.target_state(),
-                            state.head_state(),
-                            &row_classes,
-                        )?,
-                    )
-                },
+    ) -> Result<(SlotCharge, u64, HashSet<KernelSpecialization>), GraphError> {
+        use crate::programs::native_state::{state_copy_classes, state_copy_storage, state_copy_heap, state_copy_spec};
+        stage_timer::time_stage(|t, ns| t.vision_state_ns += ns, || {
+            let rows = magnitude_batching::row_classes(limits.max_launch_rows)
+                .into_iter().map(|rows| rows as u64).collect::<Vec<_>>();
+            let classes = state_copy_classes(state.target_state(), state.head_state(), &rows)?;
+            let charge = SlotCharge::serial(
+                state_copy_storage(&classes)?, seismic::LaunchGraphs::default(),
+                limits.startup_slots(load.chains_front()).state,
             )?;
-        let state_charge =
-            NativeGraphCharge::serial(state_storage, state_graphs, limits.startup_slots(load.chains_front()).state)?;
-        Ok((state_charge, sealed_state_graphs, state_kernels))
+            let elements = plan.state().copies().iter().copied();
+            let handle_bytes = state_copy_heap(elements.clone());
+            let kernels = elements.map(|element| {
+                KernelSpecialization::of::<magnitude_kernels::entries::copy_rows::Entry>(
+                    &state_copy_spec(element), seismic::kernel::RowRegime::General,
+                )
+            }).collect();
+            Ok((charge, handle_bytes, kernels))
+        })
     }
 
-    /// [`Self::derive`], with the bounds of the same target's family
-    /// without its drafter's writes (its draft taps and the residual its
-    /// head is conditioned on): the target family a load of the target alone
-    /// at the same holding of experts prepares, from the one certification
-    /// of the layouts both families seal into.
     pub fn derive_with_undrafted(
         definition: &ModelDefinition,
         load: &ModelLoadPlan,
@@ -1795,8 +1452,8 @@ impl AssessmentGraphResourceBounds {
             .map(|(bounds, undrafted, _)| (bounds, undrafted))
     }
 
-    /// [`Self::derive_with_undrafted`], optionally reusing an existing target-family
-    /// layout cache handle and returning the shared handle.
+    /// [`Self::derive_with_undrafted`], optionally reusing an existing target kernel
+    /// cache handle and returning the shared handle.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn derive_with_undrafted_and_cache(
         definition: &ModelDefinition,
@@ -1806,135 +1463,26 @@ impl AssessmentGraphResourceBounds {
         method: PlannedMethod,
         limits: super::ResourceLimits,
         backend: BackendName,
-        cache: Option<&std::sync::Arc<dyn std::any::Any + Send + Sync>>,
-    ) -> Result<(Self, UndraftedBounds, std::sync::Arc<dyn std::any::Any + Send + Sync>), GraphError> {
+        cache: Option<&Arc<TargetKernelCache>>,
+    ) -> Result<(Self, UndraftedBounds, Arc<TargetKernelCache>), GraphError> {
         Self::validate_program_plan(plan, method)?;
-        let slots = limits.startup_slots(load.chains_front()).target;
-        let (bounds, vision, undrafted_readout, (undrafted, cache)) = Self::derive_parallel(
-            definition,
-            load,
-            plan,
-            state,
-            method,
-            limits,
-            backend,
-            true,
-            || {
-                let [target, undrafted] = stage_timer::time_stage(|t, ns| t.target_ns += ns, || {
-                    match cache {
-                        Some(cache) => crate::programs::native_target_graph::CheckedTargetFamily::certify_and_undrafted_with_cache(
-                            cache,
-                            backend,
-                            load,
-                            &definition.decoder,
-                            state,
-                            plan.target(),
-                            limits,
-                            load.pass(limits),
-                        ),
-                        None => crate::programs::native_target_graph::checked_target_and_undrafted(
-                            backend,
-                            load,
-                            &definition.decoder,
-                            state,
-                            plan.target(),
-                            limits,
-                            load.pass(limits),
-                        ),
-                    }
-                })?;
-                let cache = target.cache_handle();
-                Ok((
-                    TargetGraphBounds::of(target, slots)?,
-                    (TargetGraphBounds::of(undrafted, slots)?, cache),
-                ))
-            },
-        )?;
-        let undrafted_readout =
-            undrafted_readout.expect("derive_parallel with_undrafted_readout returns undrafted readout");
-        Ok((
-            bounds,
-            UndraftedBounds {
-                target: undrafted,
-                vision,
-                readout: undrafted_readout,
-            },
-            cache,
-        ))
-    }
-
-    /// Run `certify_target` on the calling thread concurrently with the
-    /// independent non-target families (`drafter` on one worker when present;
-    /// `vision`, `readout`, and `state` on another), merging results and errors
-    /// in deterministic serial order.
-    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-    fn derive_parallel<T>(
-        definition: &ModelDefinition,
-        load: &ModelLoadPlan,
-        plan: &super::ProgramPlan,
-        state: &super::StateResourcePlan,
-        method: PlannedMethod,
-        limits: super::ResourceLimits,
-        backend: BackendName,
-        with_undrafted_readout: bool,
-        certify_target: impl FnOnce() -> Result<(TargetGraphBounds, T), GraphError>,
-    ) -> Result<
-        (
-            Self,
-            Option<VisionGraphBounds>,
-            Option<(NativeGraphCharge, crate::programs::graph::sizing::ReadoutSizingCensus)>,
-            T,
-        ),
-        GraphError,
-    > {
-        let has_drafter = plan.drafter().is_some();
-        let ((vrs_result, drafter_result), target_result) = crate::assessment::pool::join(
-            || {
-                let _sizing = crate::programs::graph::sizing::SizingScope::enter();
-                let run_vrs = || {
-                    let _sizing = crate::programs::graph::sizing::SizingScope::enter();
-                    let vision = Self::vision(definition, load, plan, limits, backend);
-                    let readout = if with_undrafted_readout {
-                        Self::readout_bounds_with_undrafted(definition, load, limits, backend)
-                            .map(|(drafted, plain)| (drafted, Some(plain)))
-                    } else {
-                        Self::readout_bounds(definition, load, limits, backend)
-                            .map(|drafted| (drafted, None))
-                    };
-                    let state_bounds = Self::state_bounds(load, state, limits, backend);
-                    (vision, readout, state_bounds)
-                };
-                if has_drafter {
-                    crate::assessment::pool::join(run_vrs, || {
-                        Self::drafter_bounds(definition, load, plan, state, method, limits, backend)
-                    })
-                } else {
-                    (
-                        run_vrs(),
-                        Self::drafter_bounds(definition, load, plan, state, method, limits, backend),
-                    )
-                }
-            },
-            certify_target,
+        let ((vision, state_bounds), (target, draft)) = crate::assessment::pool::join(
+            || (
+                Self::vision(definition, load, plan, limits, backend),
+                Self::state_bounds(load, plan, state, limits),
+            ),
+            || crate::assessment::pool::join(
+                || Self::target_at_pass_with_cache(definition, load, plan, state, limits, backend, cache),
+                || Self::drafter_bounds(definition, load, plan, state, method, limits, backend, crate::ResolvedNumericalProfile::standard().contract()),
+            ),
         );
-        let (target, extra) = target_result?;
-        let (vision, readout, state_bounds) = vrs_result;
+        let (target, cache) = target?;
         let vision = vision?;
-        let ((readout, readout_census), undrafted_readout) = readout?;
-        let drafter = drafter_result?;
-        let (state_charge, sealed_state_graphs, state_kernels) = state_bounds?;
-        let bounds = Self::compose_non_target(
-            target,
-            vision.clone(),
-            readout,
-            readout_census,
-            drafter,
-            state_charge,
-            sealed_state_graphs,
-            state_kernels,
-            state_bank_capacity(state),
+        let (state_charge, state_handles, state_kernels) = state_bounds?;
+        let graph = Self::compose_non_target(
+            target, vision.clone(), draft?, state_charge, state_handles, state_kernels, state_bank_capacity(state),
         )?;
-        Ok((bounds, vision, undrafted_readout, extra))
+        Ok((graph, UndraftedBounds { vision }, cache))
     }
 
     /// The bounds of `plan`'s vision family, of a projector's load.
@@ -1961,8 +1509,8 @@ impl AssessmentGraphResourceBounds {
                             patch_rows,
                         )?;
                     Ok(Some(VisionGraphBounds {
-                        charge: NativeGraphCharge::serial(vision_graph.storage, vision_graph.graphs, limits.startup_slots(load.chains_front()).vision)?,
-                        single_class_recorded: vision_graph.storage.recorded,
+                        charge: SlotCharge::serial(vision_graph.storage, vision_graph.graphs, limits.startup_slots(load.chains_front()).vision)?,
+                        single_class_recorded: vision_graph.single_class_recorded,
                         binding_constant_bytes: vision_graph.binding_constant_bytes,
                         binding_constant_allocations: vision_graph.binding_constant_allocations,
                         kernels,
@@ -1998,59 +1546,6 @@ impl AssessmentGraphResourceBounds {
         Ok(plan)
     }
 
-    /// Certify the readout graph family for `load`.
-    fn readout_bounds(
-        definition: &ModelDefinition,
-        load: &ModelLoadPlan,
-        limits: super::ResourceLimits,
-        backend: BackendName,
-    ) -> Result<(NativeGraphCharge, crate::programs::graph::sizing::ReadoutSizingCensus), GraphError> {
-        let (readout_storage, readout_graphs, readout_census) = stage_timer::time_stage(
-            |t, ns| t.readout_ns += ns,
-            || crate::programs::graph::readout::checked_readout_storage_with_census(backend, load, &definition.decoder, limits),
-        )?;
-        let readout = NativeGraphCharge::serial(readout_storage, readout_graphs, limits.startup_slots(load.chains_front()).readout)?;
-        Ok((readout, readout_census))
-    }
-
-    /// Certify `load`'s readout graph family alongside its drafter-free target
-    /// readout family in one pass, reusing un-fused regimes already certified
-    /// for `load`.
-    #[allow(clippy::type_complexity)]
-    fn readout_bounds_with_undrafted(
-        definition: &ModelDefinition,
-        load: &ModelLoadPlan,
-        limits: super::ResourceLimits,
-        backend: BackendName,
-    ) -> Result<
-        (
-            (NativeGraphCharge, crate::programs::graph::sizing::ReadoutSizingCensus),
-            (NativeGraphCharge, crate::programs::graph::sizing::ReadoutSizingCensus),
-        ),
-        GraphError,
-    > {
-        let (
-            (drafted_storage, drafted_graphs, drafted_census),
-            (plain_storage, plain_graphs, plain_census),
-        ) = stage_timer::time_stage(
-            |t, ns| t.readout_ns += ns,
-            || crate::programs::graph::readout::checked_readout_storage_with_undrafted(backend, load, &definition.decoder, limits),
-        )?;
-        let drafted = NativeGraphCharge::serial(
-            drafted_storage,
-            drafted_graphs,
-            limits.startup_slots(load.chains_front()).readout,
-        )?;
-        let plain = NativeGraphCharge::serial(
-            plain_storage,
-            plain_graphs,
-            limits.startup_slots(false).readout,
-        )?;
-        Ok(((drafted, drafted_census), (plain, plain_census)))
-    }
-
-    /// Certify only the drafter family and return its retained
-    /// `DraftFamilySizingCensus` (or `None` when `plan` has no drafter).
     pub(crate) fn drafter_census_direct(
         definition: &ModelDefinition,
         load: &ModelLoadPlan,
@@ -2059,8 +1554,9 @@ impl AssessmentGraphResourceBounds {
         method: PlannedMethod,
         limits: super::ResourceLimits,
         backend: BackendName,
-    ) -> Result<Option<crate::programs::graph::sizing::DraftFamilySizingCensus>, GraphError> {
-        Ok(Self::drafter_bounds(definition, load, plan, state, method, limits, backend)?.census)
+        precision: seismic::PrecisionContract,
+    ) -> Result<Option<DraftCensus>, GraphError> {
+        Ok(Self::drafter_bounds(definition, load, plan, state, method, limits, backend, precision)?.census)
     }
 
     /// Certify the drafter graph family (`shared_head`, `draft`, or `head`)
@@ -2073,173 +1569,54 @@ impl AssessmentGraphResourceBounds {
         method: PlannedMethod,
         limits: super::ResourceLimits,
         backend: BackendName,
+        precision: seismic::PrecisionContract,
     ) -> Result<DrafterBounds, GraphError> {
-        let slots = limits.startup_slots(load.chains_front());
-        match (plan.drafter(), state.head_state()) {
-            // A head reading target history keeps no state of its own.
-            (Some(super::DrafterProgramPlan::SharedHead(shared)), None) => {
-                stage_timer::time_stage(|t, ns| t.other_drafter_ns += ns, || -> Result<_, GraphError> {
-                    let geometry = crate::programs::native_shared_head::SharedHeadGeometry::new(
-                        definition, state, shared,
-                    )?;
-                    let (head_graph, kernels, census) =
-                        crate::programs::native_shared_head::checked_shared_head_family_with_kernels(
-                            backend,
-                            load,
-                            &geometry,
-                            crate::programs::native_shared_head::shared_head_graph_classes(
-                                limits,
-                                method.draft_rows(),
-                            )?,
-                        )?;
-                    Ok(DrafterBounds {
-                        head: Some(NativeGraphCharge::serial(head_graph.storage, head_graph.graphs, slots.head)?),
-                        constant_bytes: head_graph.binding_constant_bytes,
-                        constant_allocations: head_graph.binding_constant_allocations,
-                        host_bytes: head_graph.host_heap.bytes,
-                        kernels,
-                        census: (!census.widths.is_empty()).then_some(census),
-                    })
-                })
-            }
-            (Some(super::DrafterProgramPlan::Draft(draft_plan)), Some(head_state)) => {
-                stage_timer::time_stage(|t, ns| t.other_drafter_ns += ns, || -> Result<_, GraphError> {
-                    let draft = definition
-                        .draft
-                        .as_ref()
-                        .ok_or("a draft program without a draft")?;
-                    let geometry =
-                        crate::programs::native_draft::DraftGeometry::new(definition, head_state)?;
-                    let (draft_graph, kernels, census) = crate::programs::native_draft::checked_draft_family_with_kernels(
-                        backend,
-                        load,
-                        draft_plan,
-                        &geometry,
-                        crate::programs::native_draft::draft_graph_classes(
-                            limits,
-                            method.draft_rows(),
-                            &method.block_widths(),
-                            draft,
-                            draft_plan.has_bank(),
-                        )?,
-                    )?;
-                    Ok(DrafterBounds {
-                        head: Some(NativeGraphCharge::serial(draft_graph.storage, draft_graph.graphs, slots.head)?),
-                        constant_bytes: draft_graph.binding_constant_bytes,
-                        constant_allocations: draft_graph.binding_constant_allocations,
-                        host_bytes: draft_graph.host_heap.bytes,
-                        kernels,
-                        census: (!census.widths.is_empty()).then_some(census),
-                    })
-                })
-            }
-            (Some(super::DrafterProgramPlan::Head(head)), Some(head_state)) => {
-                stage_timer::time_stage(|t, ns| t.native_head_ns += ns, || -> Result<_, GraphError> {
-                    let binding = *head.blocks().first().ok_or("head program has no block")?;
-                    let has_bank = head.has_bank();
-                    let head = definition
-                        .head
-                        .as_ref()
-                        .ok_or("head graph requires a draft head")?;
-                    let head_block = crate::operators::CausalHeadBlock::of(
-                        head,
-                        head.blocks
-                            .first()
-                            .ok_or("head graph requires a draft head block")?,
-                    )
-                    .map_err(|error| error.to_string())?;
-                    let (head_graph, kernels, census) = crate::programs::native_head::checked_head_family_with_kernels(
-                        backend,
-                        load,
-                        &definition.decoder,
-                        head_block,
-                        binding,
-                        crate::programs::native_head::head_graph_classes(
-                            limits,
-                            head_state.head_geometry()?,
-                            method.draft_rows(),
-                            load.chains_front(),
-                            has_bank,
-                        )?,
-                    )?;
-                    Ok(DrafterBounds {
-                        head: Some(NativeGraphCharge::serial(head_graph.storage, head_graph.graphs, slots.head)?),
-                        constant_bytes: head_graph.binding_constant_bytes,
-                        constant_allocations: head_graph.binding_constant_allocations,
-                        host_bytes: head_graph.host_heap.bytes,
-                        kernels,
-                        census: (!census.widths.is_empty()).then_some(census),
-                    })
-                })
-            }
-            (None, None) => Ok(DrafterBounds::default()),
-            _ => Err("drafter program and state disagree".into()),
+        if plan.drafter().is_none() {
+            return Ok(DrafterBounds::default());
         }
+        stage_timer::time_stage(|t, ns| t.other_drafter_ns += ns, || {
+            let (storage, graphs, census, constants) = crate::programs::native_drafter::drafter_resources(
+                load, definition, plan, state, limits, method, precision, backend,
+            )?;
+            Ok(DrafterBounds {
+                head: Some(SlotCharge::head(storage, graphs, limits.startup_slots(load.chains_front()).head)?),
+                constant_bytes: allocation_total(&constants)?,
+                constant_allocations: constants,
+                host_bytes: census.host_bytes()?,
+                census: Some(census),
+            })
+        })
     }
 
-    /// The bounds of a load of `plan` (its [`Self::program_plan`]) whose
-    /// target, vision, and readout families' are `target`, `vision`, and
-    /// `readout`: every other family's certified here.
+    /// Plan the plain decoder using its actual plain bindings and state.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn of_target(
+    pub(crate) fn without_drafter(
         definition: &ModelDefinition,
         load: &ModelLoadPlan,
         plan: &super::ProgramPlan,
         state: &super::StateResourcePlan,
-        method: PlannedMethod,
         limits: super::ResourceLimits,
         backend: BackendName,
-        target: TargetGraphBounds,
-        vision: Option<VisionGraphBounds>,
-        readout: (NativeGraphCharge, crate::programs::graph::sizing::ReadoutSizingCensus),
-    ) -> Result<Self, GraphError> {
-        let (readout, readout_census) = readout;
-        let has_drafter = plan.drafter().is_some();
-        let (drafter, state_bounds) = if has_drafter {
-            crate::assessment::pool::join(
-                || {
-                    let _sizing = crate::programs::graph::sizing::SizingScope::enter();
-                    Self::drafter_bounds(definition, load, plan, state, method, limits, backend)
-                },
-                || Self::state_bounds(load, state, limits, backend),
-            )
-        } else {
-            (
-                Self::drafter_bounds(definition, load, plan, state, method, limits, backend),
-                Self::state_bounds(load, state, limits, backend),
-            )
-        };
-        let drafter = drafter?;
-        let (state_charge, sealed_state_graphs, state_kernels) = state_bounds?;
-        Self::compose_non_target(
-            target,
-            vision,
-            readout,
-            readout_census,
-            drafter,
-            state_charge,
-            sealed_state_graphs,
-            state_kernels,
-            state_bank_capacity(state),
-        )
+        undrafted: UndraftedBounds,
+    ) -> Result<(Self, Arc<TargetKernelCache>), GraphError> {
+        Self::validate_program_plan(plan, PlannedMethod::Plain)?;
+        let (target, cache) = Self::target_at_pass_with_cache(definition, load, plan, state, limits, backend, None)?;
+        let (state_charge, handles, kernels) = Self::state_bounds(load, plan, state, limits)?;
+        let bounds = Self::compose_non_target(target, undrafted.vision, DrafterBounds::default(),
+            state_charge, handles, kernels, state_bank_capacity(state))?;
+        Ok((bounds, cache))
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn compose_non_target(
         target: TargetGraphBounds,
         vision: Option<VisionGraphBounds>,
-        readout: NativeGraphCharge,
-        readout_census: crate::programs::graph::sizing::ReadoutSizingCensus,
         drafter: DrafterBounds,
-        state_charge: NativeGraphCharge,
-        sealed_state_graphs: seismic::HostHeap,
-        state_kernels: std::collections::HashSet<seismic::KernelRequest>,
+        state_charge: SlotCharge,
+        state_handle_bytes: u64,
+        state_kernels: HashSet<KernelSpecialization>,
         bank_capacity: Option<BankCapacity>,
     ) -> Result<Self, GraphError> {
-        let mut other_kernels = std::collections::HashSet::new();
-        other_kernels.extend(readout_census.kernels.iter().cloned());
-        other_kernels.extend(drafter.kernels);
-        let (vision, vision_single_class_recorded, vision_constant_bytes, vision_allocs) = match vision {
+        let (vision, vision_single_class_recorded, vision_constant_bytes, vision_allocs, vision_kernels) = match vision {
             Some(VisionGraphBounds {
                 charge,
                 single_class_recorded,
@@ -2247,15 +1624,15 @@ impl AssessmentGraphResourceBounds {
                 binding_constant_allocations,
                 kernels,
             }) => {
-                other_kernels.extend(kernels);
                 (
                     Some(charge),
                     single_class_recorded,
                     binding_constant_bytes,
                     binding_constant_allocations,
+                    kernels,
                 )
             }
-            None => (None, seismic::GraphCensus::default(), 0, Vec::new()),
+            None => (None, seismic::GraphCensus::default(), 0, Vec::new(), HashSet::new()),
         };
         let others = drafter
             .constant_bytes
@@ -2266,18 +1643,16 @@ impl AssessmentGraphResourceBounds {
         other_allocs.extend(vision_allocs.into_iter().map(|bytes| (5usize, bytes)));
         Self::compose(
             target,
-            readout,
             drafter.head,
             vision,
             vision_single_class_recorded,
             state_charge,
             others,
             other_allocs,
-            sealed_state_graphs,
+            state_handle_bytes,
             drafter.host_bytes,
-            readout_census,
             drafter.census,
-            other_kernels,
+            vision_kernels,
             state_kernels,
             bank_capacity,
         )
@@ -2285,23 +1660,21 @@ impl AssessmentGraphResourceBounds {
 
     /// The bounds of the target family `target` beside the other families'
     /// charges and `others`, their bound constants: the one composition
-    /// of the bounds ([`Self::of_target`], [`Self::derive_reusing_non_target_with_cache`]).
+    /// of the bounds ([`Self::without_drafter`], [`Self::derive_reusing_non_target_with_cache`]).
     #[allow(clippy::too_many_arguments)]
     fn compose(
         target: TargetGraphBounds,
-        readout: NativeGraphCharge,
-        head: Option<NativeGraphCharge>,
-        vision: Option<NativeGraphCharge>,
+        head: Option<SlotCharge>,
+        vision: Option<SlotCharge>,
         vision_single_class_recorded: seismic::GraphCensus,
-        state: NativeGraphCharge,
+        state: SlotCharge,
         others: u64,
         other_allocations: Vec<(usize, u64)>,
-        sealed_state_graphs: seismic::HostHeap,
+        state_handle_bytes: u64,
         drafter_graph_host_bytes: u64,
-        readout_census: crate::programs::graph::sizing::ReadoutSizingCensus,
-        draft_census: Option<crate::programs::graph::sizing::DraftFamilySizingCensus>,
-        other_kernels: std::collections::HashSet<seismic::KernelRequest>,
-        state_kernels: std::collections::HashSet<seismic::KernelRequest>,
+        draft_census: Option<DraftCensus>,
+        vision_kernels: HashSet<KernelSpecialization>,
+        state_kernels: HashSet<KernelSpecialization>,
         state_bank_capacity: Option<BankCapacity>,
     ) -> Result<Self, GraphError> {
         let binding_constant_bytes = target
@@ -2314,7 +1687,6 @@ impl AssessmentGraphResourceBounds {
         binding_constant_allocations.extend(other_allocations);
         let charges = [
             Some(&target.charge),
-            Some(&readout),
             head.as_ref(),
             vision.as_ref(),
             Some(&state),
@@ -2328,7 +1700,6 @@ impl AssessmentGraphResourceBounds {
         let recorded_graphs = super::resources::startup_graphs(&charges)?;
         Ok(Self {
             target,
-            readout,
             head,
             vision,
             vision_single_class_recorded,
@@ -2337,11 +1708,10 @@ impl AssessmentGraphResourceBounds {
             binding_constant_allocations,
             total_bytes,
             recorded_graphs,
-            sealed_state_graphs,
+            state_handle_bytes,
             drafter_graph_host_bytes,
-            readout_census,
             draft_census,
-            other_kernels,
+            vision_kernels,
             state_kernels,
             state_bank_capacity,
         })
@@ -2350,12 +1720,15 @@ impl AssessmentGraphResourceBounds {
 
 #[derive(Default)]
 struct DrafterBounds {
-    head: Option<NativeGraphCharge>,
+    head: Option<SlotCharge>,
     constant_bytes: u64,
     constant_allocations: Vec<u64>,
     host_bytes: u64,
-    kernels: std::collections::HashSet<seismic::KernelRequest>,
-    census: Option<crate::programs::graph::sizing::DraftFamilySizingCensus>,
+    census: Option<DraftCensus>,
+}
+
+fn allocation_total(allocations: &[u64]) -> Result<u64, String> {
+    allocations.iter().try_fold(0u64, |sum, bytes| sum.checked_add(*bytes).ok_or_else(|| "binding constants overflow".to_owned()))
 }
 
 fn state_bank_capacity(state: &super::StateResourcePlan) -> Option<BankCapacity> {
@@ -2389,8 +1762,13 @@ pub(crate) fn deferred_bank_bytes(load: &ModelLoadPlan) -> Result<u64, String> {
 }
 
 impl AssessmentHeaderBounds {
-    pub fn derive(load: &ModelLoadPlan) -> Result<Self, String> {
-        let qualification_peak_bytes = AttestedPrograms::qualification_peak_bytes(load)?;
+    pub fn derive(
+        load: &ModelLoadPlan,
+        programs: &crate::ProgramPlan,
+        executor: &Executor,
+    ) -> Result<Self, String> {
+        let qualification_peak_bytes =
+            AttestedPrograms::qualification_demand_for_programs(load, programs, executor)?.device;
         let target_upload_peak_bytes = load.target_upload_peak_bytes();
         let head_upload_peak_bytes = load.head_upload_peak_bytes();
         let component_upload_bytes = load.vision_upload_peak_bytes();
@@ -2415,7 +1793,7 @@ impl AssessmentHeaderBounds {
         device_process: DeviceProcessBytes,
     ) -> Result<AssessmentMemoryBounds, String> {
         let recorded = graph_cost
-            .bytes(graph.recorded_graphs)
+            .reservation(graph.recorded_graphs)
             .ok_or("the startup graphs' memory overflows")?;
         let vision_runtime_graph = if let Some(vision) = graph.vision.as_ref() {
             let extra_graphs = super::resources::graph_demand(
@@ -2423,17 +1801,11 @@ impl AssessmentHeaderBounds {
                 graph.recorded_graphs,
                 graph.vision_single_class_recorded,
             )?;
-            let device_bytes = vision
-                .workspace_bytes
-                .checked_add(vision.sync_bytes)
-                .and_then(|bytes| bytes.checked_add(vision.output_bytes))
+            let device_bytes = vision.activation.device
+                .checked_add(vision.output.device)
                 .and_then(|bytes| bytes.checked_add(extra_graphs.device))
                 .ok_or("vision runtime device graph bytes overflow")?;
-            let upload_region_bytes = vision
-                .upload_regions
-                .iter()
-                .try_fold(0u64, |acc, &bytes| acc.checked_add(bytes))
-                .ok_or("vision runtime upload region bytes overflow")?;
+            let upload_region_bytes = vision.activation.upload;
             VisionGraphRuntimeBounds {
                 device_bytes,
                 upload_region_bytes,
@@ -2442,9 +1814,11 @@ impl AssessmentHeaderBounds {
         } else {
             VisionGraphRuntimeBounds::default()
         };
+        let startup = super::resources::startup_demand(graph.charges())?;
         Ok(AssessmentMemoryBounds {
             graph_bytes: graph.total_bytes,
-            graph_upload_bytes: graph.startup_upload_bytes()?,
+            graph_upload_bytes: startup.upload,
+            graph_shared_bytes: startup.shared,
             recorded_graph_bytes: recorded
                 .device
                 .checked_add(recorded.upload)
@@ -2455,24 +1829,13 @@ impl AssessmentHeaderBounds {
             head_upload_peak_bytes: self.head_upload_peak_bytes,
             component_upload_bytes: self.component_upload_bytes,
             vision_runtime_graph,
-            // The target's sealed plans, the prepared graphs that hold
-            // them and the family's constant values, and the state copy
-            // graphs, which the plan fixes.
+            // Decoder images are charged as prepared programs. Only state
+            // copy handles and the drafter's retained graph remain separate.
             sealed_graph_host_bytes: SealedGraphHostBytes {
-                at_most: graph
-                    .target
-                    .sealed
-                    .at_most_bytes()
-                    .and_then(|bytes| bytes.checked_add(graph.sealed_state_graphs.bytes))
-                    .ok_or("assessment sealed graph bytes overflow")?,
-                at_least: graph
-                    .target
-                    .sealed
-                    .at_least_bytes()
-                    .and_then(|bytes| bytes.checked_add(graph.sealed_state_graphs.bytes))
-                    .ok_or("assessment sealed graph bytes overflow")?,
+                at_most: graph.state_handle_bytes,
+                at_least: graph.state_handle_bytes,
             },
-            bound_graph_host_bytes: graph.target.sealed.bound.bytes,
+            bound_graph_host_bytes: 0,
             drafter_graph_host_bytes: graph.drafter_graph_host_bytes,
             host_process,
             device_process,
@@ -2896,7 +2259,7 @@ impl AssessmentMemoryCharge {
     /// The charge of `load`, a load that differs from this charge's only in
     /// its expert bank's slots: of its weight demand (all of its weights, a
     /// bank's committed records among them), its deferred bank bytes, its
-    /// header bounds' qualification peak, and its budget-dependent device
+    /// budget-dependent device
     /// block-packing slack (`device_process`), the terms a bank's slots move.
     /// Every other term is of the bank's structure alone
     /// (`assessment::StructuralCharge`); its upload windows are, which
@@ -2904,29 +2267,23 @@ impl AssessmentMemoryCharge {
     pub fn at_bank_slots(
         self,
         load: &ModelLoadPlan,
-        backend: BackendName,
+        executor: &Executor,
         budget: &super::MemoryBudget,
     ) -> Result<Self, String> {
         let components = ComponentDemands::from_load_and_constants(
             load,
             &self.binding_constant_allocations,
         )?;
-        let qualification_peak_bytes = AttestedPrograms::qualification_peak_bytes(load)?;
         let deferred = deferred_bank_bytes(load)?;
-        let target_binding_constants = self
-            .binding_constant_allocations
-            .iter()
-            .filter(|&&(owner, _)| owner == 3)
-            .fold(0u64, |acc, &(_, bytes)| acc.saturating_add(bytes));
-        let committed = components
-            .peak_committed_device_bytes(deferred, target_binding_constants)
-            .saturating_add(self.startup_state_bytes);
+        let committed = components.peak_committed_device_bytes(
+            deferred, &self.binding_constant_allocations, self.startup_state_bytes,
+        )?;
         let allocations = load
             .device_allocations()?
             .into_iter()
             .chain(self.binding_constant_allocations.iter().copied());
         let device_process = self.bounds.device_process.with_replayed_slack(
-            backend,
+            executor,
             allocations,
             Some(budget.device_spare_budget(committed)),
         )?;
@@ -2935,7 +2292,6 @@ impl AssessmentMemoryCharge {
         Self::compose_components(
             components,
             AssessmentMemoryBounds {
-                qualification_peak_bytes,
                 device_process,
                 ..self.bounds
             },
@@ -3012,60 +2368,29 @@ impl AssessmentMemoryCharge {
             .unwrap_or(0))
     }
 
-    /// Decompose `bounds.graph_upload_bytes` (startup graph upload regions) and
-    /// `bounds.recorded_graph_upload_bytes` (recorded-graph argument chunks on
-    /// `Contract::Upload`, matching `ResourcePlan::recorded_graph_demand`) on a
-    /// split topology through `StoreDemands::from_claim_demand`, returning
-    /// `(device_reduction_from_single_count, host_addition)`.
+    /// Subtract host-resident bytes from the single-store total using
+    /// each backend's placement of Upload and Shared. These can differ
+    /// even when both contracts are host visible.
     fn split_graph_upload_adjustment(
         &self,
         topology: &DeviceTopology,
         executor: &Executor,
     ) -> Result<(u64, u64), String> {
-        let mut device_reduction = 0u64;
-        let mut host_addition = 0u64;
-        if self.bounds.graph_upload_bytes > 0 {
-            let mirrors = seismic::mirrors_upload_to_device(topology, executor);
-            let footprint = seismic::UploadRegionFootprint::of(&[self.bounds.graph_upload_bytes], mirrors)
-                .ok_or_else(|| "graph upload footprint overflows".to_owned())?;
-            let placed = StoreDemands::from_claim_demand(
-                topology,
-                executor,
-                ClaimDemand {
-                    device: footprint.device,
-                    upload: footprint.upload,
-                    ..Default::default()
-                },
-            )?;
-            device_reduction = self
-                .bounds
-                .graph_upload_bytes
-                .checked_sub(placed.device_bytes())
-                .ok_or_else(|| "device graph upload exceeds planned graph upload".to_owned())?;
-            host_addition = placed.host_store_bytes().unwrap_or(0);
+        let demand = ClaimDemand {
+            upload: self.bounds.graph_upload_bytes
+                .checked_add(self.bounds.recorded_graph_upload_bytes)
+                .ok_or("startup upload bytes overflow")?,
+            shared: self.bounds.graph_shared_bytes,
+            ..Default::default()
+        };
+        let bytes = demand.checked_bytes().ok_or("host-visible storage overflows")?;
+        if bytes == 0 {
+            return Ok((0, 0));
         }
-        if self.bounds.recorded_graph_upload_bytes > 0 {
-            let placed = StoreDemands::from_claim_demand(
-                topology,
-                executor,
-                ClaimDemand {
-                    upload: self.bounds.recorded_graph_upload_bytes,
-                    ..Default::default()
-                },
-            )?;
-            let recorded_reduction = self
-                .bounds
-                .recorded_graph_upload_bytes
-                .checked_sub(placed.device_bytes())
-                .ok_or_else(|| "device recorded graph upload exceeds planned recorded graph upload".to_owned())?;
-            device_reduction = device_reduction
-                .checked_add(recorded_reduction)
-                .ok_or_else(|| "graph upload device reduction overflows".to_owned())?;
-            host_addition = host_addition
-                .checked_add(placed.host_store_bytes().unwrap_or(0))
-                .ok_or_else(|| "graph upload host addition overflows".to_owned())?;
-        }
-        Ok((device_reduction, host_addition))
+        let placed = StoreDemands::from_claim_demand(topology, executor, demand)?;
+        let reduction = bytes.checked_sub(placed.device_bytes())
+            .ok_or("placed device storage exceeds the startup storage")?;
+        Ok((reduction, placed.host_store_bytes().unwrap_or(0)))
     }
 
     /// Per-store memory demand decomposed once from [`Self::weight_demand`] and
@@ -3088,8 +2413,7 @@ impl AssessmentMemoryCharge {
     }
 
     /// Per-store memory demand for a whole-resident plan, optionally including
-    /// serving-only elastic [`Self::idle_class_demand`] (`prefill_arena` +
-    /// merged-pass buffers) under actual executor store contracts:
+    /// serving-only elastic [`Self::idle_class_demand`] under actual executor store contracts:
     /// computes `serving + idle` per store first, then takes
     /// `max(qualification, loading, serving + idle)` so serving-only `IdleClass`
     /// is never charged beside earlier non-coexisting `qualification` or
@@ -3539,6 +2863,18 @@ impl AssessmentMemoryCharge {
             .ok_or_else(|| "short-context decode steady charge overflows".to_owned())
     }
 
+    /// Physical weight allocation in the separate host domain on a split device.
+    pub fn host_weight_bytes(
+        &self,
+        topology: &DeviceTopology,
+        executor: &Executor,
+    ) -> Result<u64, String> {
+        match self.components {
+            Some(components) => Ok(self.phase_peaks(components, topology, executor)?.host_weights),
+            None => self.split_host_weight_bytes(topology, executor),
+        }
+    }
+
     /// Device-side runtime overhead (prepared programs, graph pools, recorded
     /// graphs, workspace, device process bytes, and loading peaks) excluding
     /// resident weights and workload state.
@@ -3555,11 +2891,7 @@ impl AssessmentMemoryCharge {
         let device_weights = match demands {
             StoreDemands::Unified { .. } => total_weights,
             StoreDemands::Split { .. } => {
-                let host_weights = if let Some(components) = self.components {
-                    self.phase_peaks(components, topology, executor)?.host_weights
-                } else {
-                    self.split_host_weight_bytes(topology, executor)?
-                };
+                let host_weights = self.host_weight_bytes(topology, executor)?;
                 total_weights.saturating_sub(host_weights)
             }
         };

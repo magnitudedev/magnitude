@@ -36,8 +36,8 @@
 //! ends the thread and joins it: while no table lives, no pulse thread
 //! runs, so none outlives its load.
 
+use crate::experts::layout::{Mailbox, MailboxTable};
 use super::Words;
-use magnitude_kernels::{SlotTable, constants};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
@@ -50,7 +50,7 @@ const FASTEST_SPIN: Duration = Duration::from_nanos(70);
 /// How late a beat may come before a wait may have ended: the device's
 /// least patience, less one period for the beat's own way to the device.
 fn late() -> Duration {
-    FASTEST_SPIN * constants::PULSE_SPINS as u32 - Duration::from_millis(constants::PULSE_MS)
+    FASTEST_SPIN * magnitude_kernels::entries::constants::PULSE_SPINS as u32 - Duration::from_millis(magnitude_kernels::entries::constants::PULSE_MS)
 }
 
 /// A table's place in a pulse: its words are beaten for as long as it
@@ -64,7 +64,7 @@ pub(super) struct Pulsed {
 struct Beaten {
     id: u64,
     words: Words,
-    table: SlotTable,
+    table: MailboxTable,
 }
 
 impl Beaten {
@@ -74,7 +74,7 @@ impl Beaten {
         let words = self.words.in_place();
         for slot in 0..self.table.slots() {
             for lane in 0..self.table.lanes() {
-                let idx = (self.table.lane(slot, lane) + constants::SLOT_PULSE) as usize;
+                let idx = (self.table.lane(slot, lane) + Mailbox::PULSE) as usize;
                 words[idx].store(beat as u32, Ordering::Relaxed);
             }
         }
@@ -98,7 +98,7 @@ impl Beaten {
         for &sequence in sequences {
             let slot = sequence % slots;
             for lane in 0..lanes {
-                let idx = (self.table.lane(slot, lane) + constants::SLOT_PULSE) as usize;
+                let idx = (self.table.lane(slot, lane) + Mailbox::PULSE) as usize;
                 words[idx].store(beat as u32, Ordering::Relaxed);
             }
         }
@@ -110,7 +110,7 @@ impl Beaten {
     fn expiries(&self) -> Vec<u64> {
         (0..self.table.slots())
             .flat_map(|slot| (0..self.table.lanes()).map(move |lane| (slot, lane)))
-            .map(|(slot, lane)| self.words.load_u64((self.table.lane(slot, lane) + constants::SLOT_EXPIRED) as usize))
+            .map(|(slot, lane)| self.words.load_u64((self.table.lane(slot, lane) + Mailbox::EXPIRED) as usize))
             .collect()
     }
 }
@@ -405,7 +405,7 @@ impl Pulse {
 
     /// `words` (laid out as `table`) joined to the pulse, beaten at once and
     /// then with every beat while the returned place lives.
-    pub(super) fn join(&self, words: Words, table: SlotTable) -> Result<Pulsed, String> {
+    pub(super) fn join(&self, words: Words, table: MailboxTable) -> Result<Pulsed, String> {
         let mut beating = self.inner.beating.lock().expect("a pulse never panics");
         let id = beating.next_id;
         beating.next_id += 1;
@@ -463,7 +463,7 @@ impl Pulse {
 /// generation, wakes it and joins it); a beat later than [`late`] is counted
 /// ([`Pulse::late_beats`]).
 fn beat(inner: &Inner, generation: u64) {
-    let period = Duration::from_millis(constants::PULSE_MS);
+    let period = Duration::from_millis(magnitude_kernels::entries::constants::PULSE_MS);
     let mut beating = inner.beating.lock().expect("a pulse never panics");
     loop {
         beating = inner
@@ -507,7 +507,7 @@ mod tests {
     #[test]
     fn idle_pulse_parks_without_beating_and_beats_immediately_on_activation() {
         let device = crate::test_support::open_backend(&Devices::discover(&[]).unwrap(), BackendName::Cpu).unwrap();
-        let table = SlotTable::file(2, 1);
+        let table = MailboxTable::file(2, 1);
         let words = Words::new(
             Tensor::shared(&seismic::Charges::tally(&device), Element::i32(), &[table.words()]).unwrap(),
             table.words(),
@@ -518,12 +518,12 @@ mod tests {
         pulse.set_active(false);
         let _pulsed = pulse.join(words.clone(), table).unwrap();
 
-        let beat_word = || words.load((table.lane(0, 0) + constants::SLOT_PULSE) as usize);
+        let beat_word = || words.load((table.lane(0, 0) + Mailbox::PULSE) as usize);
         let initial = beat_word();
         assert_ne!(initial, 0, "joining writes an initial beat");
 
         // Wait past `late()` while inactive: no beats advance, no late beats counted.
-        std::thread::sleep(late() + Duration::from_millis(3 * constants::PULSE_MS));
+        std::thread::sleep(late() + Duration::from_millis(3 * magnitude_kernels::entries::constants::PULSE_MS));
         assert_eq!(beat_word(), initial, "idle pulse must not beat while inactive");
         assert_eq!(pulse.late_beats(), 0, "idle time must not count as late beats");
 
@@ -533,16 +533,16 @@ mod tests {
         assert_ne!(on_activate, initial, "activation must beat immediately");
         assert_eq!(pulse.late_beats(), 0, "reactivation after idle must not count as late");
 
-        let deadline = Instant::now() + Duration::from_millis(50 * constants::PULSE_MS);
+        let deadline = Instant::now() + Duration::from_millis(50 * magnitude_kernels::entries::constants::PULSE_MS);
         while beat_word() == on_activate {
             assert!(Instant::now() < deadline, "active pulse did not resume periodic beating");
-            std::thread::sleep(Duration::from_millis(constants::PULSE_MS));
+            std::thread::sleep(Duration::from_millis(magnitude_kernels::entries::constants::PULSE_MS));
         }
 
         // Deactivating parks the pulse again.
         pulse.set_active(false);
         let after_stop = beat_word();
-        std::thread::sleep(Duration::from_millis(5 * constants::PULSE_MS));
+        std::thread::sleep(Duration::from_millis(5 * magnitude_kernels::entries::constants::PULSE_MS));
         assert_eq!(beat_word(), after_stop, "deactivated pulse must stop beating");
     }
 
@@ -552,11 +552,11 @@ mod tests {
     #[test]
     fn step_scoped_pulse_beats_only_active_slots_and_skips_scratch_during_decode() {
         let device = crate::test_support::open_backend(&Devices::discover(&[]).unwrap(), BackendName::Cpu).unwrap();
-        let decode_table = SlotTable::file(64, 1);
-        let scratch_table = SlotTable::scratch(64, 4);
-        let tiny_table = SlotTable::file(4, 1);
+        let decode_table = MailboxTable::file(64, 1);
+        let scratch_table = MailboxTable::scratch(64, 4);
+        let tiny_table = MailboxTable::file(4, 1);
 
-        let make_words = |table: SlotTable| {
+        let make_words = |table: MailboxTable| {
             Words::new(
                 Tensor::shared(&seismic::Charges::tally(&device), Element::i32(), &[table.words()]).unwrap(),
                 table.words(),
@@ -574,8 +574,8 @@ mod tests {
         let _p2 = pulse.join(scratch_words.clone(), scratch_table).unwrap();
         let _p3 = pulse.join(tiny_words.clone(), tiny_table).unwrap();
 
-        let read_beat = |words: &Words, table: SlotTable, slot: u64, lane: u64| {
-            words.load((table.lane(slot, lane) + constants::SLOT_PULSE) as usize)
+        let read_beat = |words: &Words, table: MailboxTable, slot: u64, lane: u64| {
+            words.load((table.lane(slot, lane) + Mailbox::PULSE) as usize)
         };
         let decode_init = read_beat(&decode_words, decode_table, 0, 0);
         let scratch_init = read_beat(&scratch_words, scratch_table, 3, 2);
@@ -622,7 +622,7 @@ mod tests {
         // Empty step set parks the pulse cleanly.
         pulse.set_steps(&[], false);
         let after_stop = read_beat(&decode_words, decode_table, 3, 0);
-        std::thread::sleep(Duration::from_millis(5 * constants::PULSE_MS));
+        std::thread::sleep(Duration::from_millis(5 * magnitude_kernels::entries::constants::PULSE_MS));
         assert_eq!(read_beat(&decode_words, decode_table, 3, 0), after_stop);
     }
 }

@@ -14,7 +14,7 @@ const SITE_SAMPLES: u64 = 16;
 /// the handshake; requests of one expert of one row, of a decode row's
 /// choices and of one expert of every decode row), each on a pool of its
 /// own, over a layer of its own.
-pub(crate) fn measure_cpu_site(charges: &seismic::Charges, form: &crate::assessment::CpuForm) -> Result<(usize, magnitude_cost_model::CpuLines), String> {
+pub(crate) fn measure_cpu_site(charges: &seismic::Charges, form: &crate::assessment::CpuForm) -> Result<crate::assessment::CpuCosts, String> {
     use super::{SiteRecords, SiteScales, SiteTensors};
     let count = (form.choices * SITE_SAMPLES).min(form.experts);
     let records = |record: crate::planning::RecordTensor| -> Result<SiteRecords, String> {
@@ -35,13 +35,23 @@ pub(crate) fn measure_cpu_site(charges: &seismic::Charges, form: &crate::assessm
         .map(|_| vec![1.0f32; shape.experts * shape.hidden].into());
     let scales = SiteScales { gate: None, up: None, output_norm };
     let owned = || super::SiteLayer::owned(charges, tensors.clone(), scales.clone(), shape);
-    let machine = super::Machine::discover(&charges.device(), 0.)?;
-    let request = (shape.choices.min(tensors.up.count()), 1);
-    let threads = machine
-        .sized(|threads| Ok(super::measure_site(owned()?, threads, &[request])?.remove(0)))
-        .map_err(|reason| format!("the expert compute pool could not be sized: {reason}"))?;
+    let device = charges.device();
+    let machine = super::Machine::site_machine(device.topology(), device.info());
     let experts = shape.choices.min(tensors.up.count());
-    let measure = |requests: &[(usize, usize)]| super::measure_site(owned()?, &threads, requests);
-    let lines = magnitude_cost_model::CpuLines::measured(experts, shape.rows, &measure).map_err(|error| error.to_string())?;
-    Ok((threads.count(), lines))
+    let mut lines = std::collections::BTreeMap::new();
+    // The sizing sample is already one of the four line samples. Keep
+    // each candidate's lines: file reads can cap the pool and a different
+    // layer can select a wider pool shared by every visit.
+    let preferred = machine.sized(|threads| {
+        let stage = std::cell::Cell::new(None);
+        let measured = magnitude_cost_model::CpuLines::measured(experts, shape.rows, &|requests| {
+            let samples = super::measure_site(owned()?, threads, requests)?;
+            let index = requests.iter().position(|&r| r == (experts, 1)).expect("decode operating point");
+            stage.set(Some(samples[index]));
+            Ok(samples)
+        }).map_err(|error| error.to_string())?;
+        lines.insert(threads.count(), measured);
+        Ok(stage.get().expect("measured operating point"))
+    }).map_err(|reason| format!("the expert compute pool could not be sized: {reason}"))?;
+    Ok(crate::assessment::CpuCosts { workers: preferred.count(), lines: std::sync::Arc::new(lines) })
 }

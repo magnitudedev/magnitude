@@ -349,7 +349,7 @@ pub struct FrontSkips {
 
 /// The most front rows a pass runs: the decode form's rows past its exact
 /// row (`VERIFY_ROWS`).
-pub const FRONT_DEPTHS: usize = magnitude_kernels::constants::VERIFY_ROWS as usize - 1;
+pub const FRONT_DEPTHS: usize = magnitude_kernels::entries::constants::VERIFY_ROWS as usize - 1;
 
 impl FrontSkips {
     /// What was counted after `start`, a count of the same load taken earlier.
@@ -565,7 +565,7 @@ fn parked_union(intervals: Vec<(Instant, Instant)>, step_start: Instant, step_en
 /// [`magnitude_cost_model::ReadAdmission`] (the single owner of drive
 /// binding, drive line, and demand/plain stall) with a test-only override.
 pub(super) struct ReadPrice {
-    admission: magnitude_cost_model::ReadAdmission,
+    admission: Option<magnitude_cost_model::ReadAdmission>,
     /// The break-even a test admits at in place of the measured one
     /// ([`Telemetry::admit_at`]).
     #[cfg(test)]
@@ -576,13 +576,13 @@ impl ReadPrice {
     /// A price before anything is measured.
     #[cfg(test)]
     pub(super) fn unpriced() -> Self {
-        Self { admission: magnitude_cost_model::ReadAdmission::default(), even: None }
+        Self { admission: None, even: None }
     }
 
     /// A price with an explicit [`magnitude_cost_model::ReadAdmission`].
     #[cfg(test)]
     pub(super) fn priced(admission: magnitude_cost_model::ReadAdmission) -> Self {
-        Self { admission, even: None }
+        Self { admission: Some(admission), even: None }
     }
 
     /// Whether a read ahead of `bytes` of an expert used with probability
@@ -601,19 +601,20 @@ impl ReadPrice {
     /// Whether a read ahead of `bytes` of an expert used with probability
     /// `p` is admitted given `idle` seconds of remaining per-layer idle
     /// compute (`ReadAdmission::break_even`).
-    /// Before the line is measured a read's transfer time is 0, and every
-    /// read is admitted.
+    /// Admission needs both measured wire service and demand stall.
     pub(super) fn admits_with_idle(&self, p: f64, bytes: u64, idle: f64) -> bool {
         assert!(bytes > 0, "a read ahead reads an expert's bytes");
         #[cfg(test)]
         if let Some(even) = self.even {
             return p >= even;
         }
-        self.admission.admits(
-            p,
-            magnitude_cost_model::Bytes(bytes),
-            magnitude_cost_model::Seconds::non_negative(idle),
-        )
+        self.admission.is_some_and(|admission| {
+            admission.admits(
+                p,
+                magnitude_cost_model::Bytes(bytes),
+                magnitude_cost_model::Seconds::non_negative(idle),
+            )
+        })
     }
 
     /// Whether a test-only fixed break-even override (`Telemetry::admit_at`) is active.
@@ -625,56 +626,57 @@ impl ReadPrice {
     /// Mean resident compute seconds per decode pass (`Terms::compute`).
     #[cfg(test)]
     pub(super) fn compute(&self) -> f64 {
-        self.admission.terms.compute
+        self.admission.map_or(0.0, |admission| admission.terms.compute)
     }
 
     /// Mean non-drive pass duration (`compute.max(link).max(cpu).max(memory)`)
     /// during which `PathKind::Drive` I/O overlaps with GPU compute and
     /// RAM -> VRAM DMA.
     pub(super) fn non_drive_pass_seconds(&self) -> f64 {
-        self.admission.terms.non_drive_time()
+        self.admission.map_or(0.0, |admission| admission.terms.non_drive_time())
     }
 
     /// Whether the drive (or shared `HostMemory`) is the binding resource
     /// (`ReadAdmission::binds`).
     pub(super) fn binds(&self) -> bool {
-        self.admission.binds()
+        self.admission.is_some_and(|admission| admission.binds())
     }
 
     /// Whether the drive transport itself is the binding resource
     /// (`PathAdmission::drive_binds`).
     pub(super) fn drive_binds(&self) -> bool {
-        self.admission.drive_binds()
+        self.admission.is_some_and(|admission| admission.drive_binds())
     }
 
     /// Whether exposed synchronous drive misses are actively parking decode
     /// steps (`PathAdmission::has_exposed_stall`).
     pub(super) fn has_exposed_stall(&self) -> bool {
-        self.admission.has_exposed_stall()
+        self.admission.is_some_and(|admission| admission.has_exposed_stall())
     }
 
     /// Whether live decode layers have `drive >= compute` with exposed
     /// per-layer drive demand stalls (`PathAdmission::drive_exceeds_compute`),
     /// even when PCIe H2D `link` dominates whole-step pass time.
     pub(super) fn drive_exceeds_compute(&self) -> bool {
-        self.admission.drive_exceeds_compute()
+        self.admission.is_some_and(|admission| admission.drive_exceeds_compute())
     }
 
     /// Whether the shared `ContentionDomain::HostMemory` bus is a binding
     /// resource (`PathAdmission::host_memory_binds`).
     #[cfg(test)]
     pub(super) fn host_memory_binds(&self) -> bool {
-        self.admission.host_memory_binds()
+        self.admission.is_some_and(|admission| admission.host_memory_binds())
     }
 
     /// Single-owner signed expected critical-path saving in miss-equivalent
     /// uses (`PathAdmission::expected_saving_uses`).
-    pub(super) fn expected_saving_uses(&self, p: f64, bytes: u64, free_slack: f64) -> f64 {
+    pub(super) fn expected_saving_uses(&self, p: f64, bytes: u64, free_slack: f64) -> Result<f64, magnitude_cost_model::ReadObligation> {
         #[cfg(test)]
         if let Some(even) = self.even {
-            return if p >= even { p } else { 0.0 };
+            return Ok(if p >= even { p } else { 0.0 });
         }
-        self.admission.expected_saving_uses(
+        let admission = self.admission.ok_or(magnitude_cost_model::ReadObligation::Transfer)?;
+        admission.expected_saving_uses(
             p,
             magnitude_cost_model::Bytes(bytes),
             magnitude_cost_model::Seconds::non_negative(free_slack),
@@ -683,23 +685,23 @@ impl ReadPrice {
 
     /// Per-step idle drive slack `(C - U * t_bw).max(0.0)`.
     pub(super) fn slack_seconds(&self) -> f64 {
-        self.admission.slack_seconds()
+        self.admission.map_or(0.0, |admission| admission.slack_seconds())
     }
 
     /// Per-layer idle drive slack `((C - U * t_bw).max(0.0)) / L`.
     pub(super) fn layer_idle(&self, layers: usize) -> f64 {
-        self.admission.layer_idle(layers)
+        self.admission.map_or(0.0, |admission| admission.layer_idle(layers))
     }
 
     /// Per-step speculative prefetch byte budget `(C - U * t_bw).max(0.0) * P_peak`.
     pub(super) fn prefetch_byte_budget(&self) -> u64 {
-        self.admission.prefetch_byte_budget()
+        self.admission.map_or(0, |admission| admission.prefetch_byte_budget())
     }
 
     /// Pipelined marginal bandwidth time `t_bw = b / P_peak` of an expert of
     /// `bytes` on the measured drive line; `0.0` before the line is measured.
     pub(super) fn transfer_seconds(&self, bytes: u64) -> f64 {
-        self.admission.transfer_seconds(bytes)
+        self.admission.map_or(0.0, |admission| admission.transfer_seconds(bytes))
     }
 
     /// Measured per-expert drive service time for speculative budget
@@ -707,11 +709,13 @@ impl ReadPrice {
     /// latency + filesystem overhead such as APFS `F_NOCACHE`), floored at
     /// `transfer_seconds(bytes)` so pipelined bandwidth is never underpriced.
     pub(super) fn measured_read_seconds(&self, bytes: u64) -> f64 {
-        let t_bw = self.admission.transfer_seconds(bytes);
-        self.admission
-            .effective_stall(bytes)
-            .filter(|s| s.is_finite() && *s > 0.0)
-            .unwrap_or(t_bw)
+        let Some(admission) = self.admission else {
+            return 0.0;
+        };
+        let t_bw = admission.transfer_seconds(bytes);
+        admission
+            .effective_stall(magnitude_cost_model::Bytes(bytes))
+            .as_f64()
             .max(t_bw)
     }
 
@@ -801,9 +805,10 @@ impl PassService {
         let mut service = Self { link: moved.0, ..Self::default() };
         let (mut memory, layers) = (0., lines.len() as f64);
         for (layer, lines) in lines.iter().enumerate() {
-            let Some(line) = lines.host.memory else {
+            let Some(discrete) = lines.host.as_discrete() else {
                 continue;
             };
+            let line = discrete.memory;
             let tiered_count = tiered[layer].len() as u64;
             let misses = tiered_count + absent[layer];
             let (cpu, path) = sites[layer];
@@ -834,11 +839,10 @@ impl PassService {
 fn host_memory_secs_per_byte(lines: &[ExpertLines]) -> Option<f64> {
     let (mut sum, mut count) = (0.0, 0usize);
     for layer in lines {
-        if let Some(mem) = layer.host.contended_memory() {
-            if layer.host.record_bytes > 0 {
-                sum += (mem.get() * 1e-9) / layer.host.record_bytes as f64;
-                count += 1;
-            }
+        if let Some(discrete) = layer.host.as_discrete() {
+            let mem = discrete.joint_memory.max(discrete.memory);
+            sum += (mem.get() * 1e-9) / layer.host.record_bytes() as f64;
+            count += 1;
         }
     }
     (count > 0).then(|| sum / count as f64)
@@ -1368,12 +1372,6 @@ struct DriveClock {
     /// arrives or the decode step ends. Measuring demand-idle -> next-request
     /// avoids feedback collapse when speculative reads fill the gap.
     demand_idle_since: Option<Instant>,
-    /// Model/step-derived upper bound (`4 * layer_compute_s`) on a single
-    /// inter-layer compute gap sample to reject scheduler pauses or inter-request
-    /// spans without dropping valid slow-GPU / large-model layer tails. `None`
-    /// before pricing or the first decode step completes (all finite positive
-    /// samples accepted).
-    max_layer_tail_secs: Option<f64>,
     /// Current `(regime_epoch, bank_epoch)` keying `c_layer_tail`.
     regime: RegimeEpoch,
     bank_epoch: u64,
@@ -1392,7 +1390,6 @@ impl Default for DriveClock {
             active_since: None,
             active_ns: 0,
             demand_idle_since: None,
-            max_layer_tail_secs: None,
             regime: RegimeEpoch::ZERO,
             bank_epoch: 0,
             c_layer_tail: RegimeWindow::new(RegimeEpoch::ZERO, 0),
@@ -1406,14 +1403,15 @@ impl DriveClock {
     }
 
     fn is_decode_active(&self) -> bool {
-        self.active_decode_steps > 0 && !self.in_draft_window
+        // During overlapping steps the read and request may belong to
+        // different sequences. Only one step permits attribution.
+        self.active_decode_steps == 1 && !self.in_draft_window
     }
 
     fn observe_layer_tail(&mut self, now: Instant) {
         if let Some(since) = self.demand_idle_since.take() {
             let gap = now.saturating_duration_since(since).as_secs_f64();
-            let within_bound = self.max_layer_tail_secs.is_none_or(|bound| gap <= bound);
-            if gap > 0.0 && gap.is_finite() && within_bound {
+            if gap > 0.0 {
                 let tally = self.c_layer_tail.count(self.regime, self.bank_epoch);
                 tally.sum_secs += gap;
                 tally.count += 1;
@@ -1858,23 +1856,15 @@ impl DriveEngagement {
         }
     }
 
-    /// Update the model/step-derived outlier bound (`4 * layer_compute_secs`)
-    /// for `c_layer_tail` so slow GPUs / large models never drop valid layer
-    /// tails while scheduler pauses and inter-request spans are rejected.
-    pub(super) fn set_layer_compute_bound(&self, layer_compute_secs: f64) {
-        if layer_compute_secs.is_finite() && layer_compute_secs > 0.0 {
-            self.clock.lock().expect("drive engagement clock").max_layer_tail_secs =
-                Some(4.0 * layer_compute_secs);
-        }
-    }
-
     /// Advance the `(regime_epoch, bank_epoch)` keying `c_layer_tail`.
     pub(super) fn sync_regime_epoch(&self, regime: RegimeEpoch, bank_epoch: u64) {
         let mut clock = self.clock.lock().expect("drive engagement clock");
         if regime > clock.regime {
+            clock.demand_idle_since = None;
             clock.regime = regime;
             clock.bank_epoch = bank_epoch;
         } else if regime == clock.regime && bank_epoch > clock.bank_epoch {
+            clock.demand_idle_since = None;
             clock.bank_epoch = bank_epoch;
         }
     }
@@ -2497,10 +2487,6 @@ pub(super) struct Telemetry {
     /// ([`Residency::publish_policy`](super::residency::Residency::publish_policy),
     /// while no step runs).
     whole: Arc<[AtomicBool]>,
-    /// Per layer, whether `POLICY_RESOLVED` is published (`whole` or group's
-    /// host tier settled outside `0..lent`), updated atomically beside
-    /// `whole` in [`Residency::publish_policy`].
-    resolved: Arc<[AtomicBool]>,
     /// The first step whose group has not ended: the reads of every group
     /// before it are ready to feed ([`Self::ended`], [`Self::feed`]). A
     /// step's end only raises it, so the thread ending steps never waits
@@ -2539,18 +2525,12 @@ pub(super) struct Telemetry {
     /// The block runs a sampled step's streamed layers took, by step and
     /// layer, until the step completes or ends ([`Self::block_sampled`]);
     /// under a lock of its own, never held with another.
-    sampled: Mutex<BTreeMap<(Step, usize), Sampled>>,
+    sampled: Mutex<BTreeMap<(Step, usize), (f64, f64)>>,
     /// Real-route drive duty, hidden vs exposed bytes, and prefetch hit/waste
     /// engagement counters.
     engagement: DriveEngagement,
     /// Optional empirical floor telemetry (`MAGNITUDE_ROUTE_STATS=1`).
     route_stats: Option<Mutex<RouteStats>>,
-}
-
-/// A sampled block run: its spans and the marks at its ends.
-struct Sampled {
-    spans: seismic::NativeSpans,
-    marks: (usize, usize),
 }
 
 /// A completed sampled decode step's blocks: the lines it was sampled by,
@@ -2599,7 +2579,11 @@ impl Costs {
         epoch: u64,
         lines: &ExpertLines,
     ) -> Option<[f64; 2]> {
-        lines.host.cpu.and_then(|cpu| self.sites[layer].line(regime, epoch, cpu))
+        lines
+            .host
+            .as_discrete()
+            .and_then(|d| d.cpu.lines())
+            .and_then(|cpu| self.sites[layer].line(regime, epoch, cpu))
     }
 
     /// Streamed layer `layer`'s block line as its sampled steps took,
@@ -2611,7 +2595,11 @@ impl Costs {
     /// its observations alone never tell apart.
     fn block(&self, layer: usize, lines: &ExpertLines) -> Option<[f64; 4]> {
         let mut line = self.blocks[layer];
-        let cpu = lines.host.cpu.map_or(0., |cpu| cpu.expert.one.get() * 1e-9);
+        let cpu = lines
+            .host
+            .as_discrete()
+            .and_then(|d| d.cpu.lines())
+            .map_or(0., |cpu| cpu.expert.one.get() * 1e-9);
         for (term, seconds) in [(1, lines.gpu.resident.nanoseconds(1.) * 1e-9), (2, lines.gpu.link.nanoseconds(1.) * 1e-9), (3, cpu)] {
             line.seed(std::array::from_fn(|at| f64::from(u8::from(at == term))), seconds);
         }
@@ -2824,7 +2812,6 @@ impl Telemetry {
             shadow_state,
             shadow_events: Arc::new(crate::experts::events::Events::default()),
             whole: Arc::from(layers.iter().map(|_| AtomicBool::new(false)).collect::<Vec<_>>()),
-            resolved: Arc::from(layers.iter().map(|_| AtomicBool::new(false)).collect::<Vec<_>>()),
             feedable: AtomicU64::new(0),
             resize_generation: AtomicU64::new(0),
             storage_baseline,
@@ -3010,11 +2997,11 @@ impl Telemetry {
     }
 
     /// Step `sequence`'s run of streamed layer `layer`'s block was sampled
-    /// (`spans`, `marks` at its ends): its device time is read once the
+    /// as one traced submission. Its device time is read once the
     /// step completes ([`Self::complete_step`]), or dropped as it ends
     /// ([`Self::end_step`]).
-    pub(super) fn block_sampled(&self, sequence: Step, layer: usize, spans: seismic::NativeSpans, marks: (usize, usize)) {
-        self.sampled.lock().expect("the sampled blocks").insert((sequence, layer), Sampled { spans, marks });
+    pub(super) fn block_sampled(&self, sequence: Step, layer: usize, submission: &seismic::TracedSubmission) {
+        self.sampled.lock().expect("the sampled blocks").insert((sequence, layer), submission.device);
     }
 
     /// Completed step `sequence`'s sampled blocks, sampled by `lines`: each
@@ -3026,12 +3013,15 @@ impl Telemetry {
             sampled.append(&mut runs.split_off(&(sequence + 1, 0)));
             runs
         };
-        // The step completed, so its work passed both marks: a stamp that
-        // does not read is the device's error.
         let seconds = runs
             .into_iter()
-            .map(|((_, layer), Sampled { spans, marks: (from, to) })| {
-                spans.seconds(from, to).map(|seconds| (layer, seconds)).map_err(|error| CompletionError { layer, error: error.to_string() })
+            .map(|((_, layer), (start, end))| {
+                let elapsed = end - start;
+                if elapsed.is_finite() && elapsed >= 0.0 {
+                    Ok((layer, elapsed))
+                } else {
+                    Err(CompletionError { layer, error: format!("invalid device interval {start}..{end}") })
+                }
             })
             .collect::<Result<_, _>>()?;
         Ok(SampledBlocks { lines, seconds, rows: self.read_rows(records) })
@@ -3083,9 +3073,21 @@ impl Telemetry {
             .iter()
             .zip(&self.routing.maps)
             .enumerate()
-            .map(|(layer, (lines, &(group, _)))| {
-                let site = costs.site(layer, regime, bank_epoch, lines);
-                lines.landed_by(self.landing(costs, group)).sited(site).passed(costs.block(layer, lines)).moving(moves)
+            .map(|(layer, (&lines, &(group, _)))| {
+                let mut lines = lines;
+                if let Some(landing) = self.landing(costs, group) {
+                    lines = lines.landed_by(landing);
+                }
+                if let Some(site) = costs.site(layer, regime, bank_epoch, &lines) {
+                    lines = lines.sited(site);
+                }
+                if let Some(block) = costs.block(layer, &lines) {
+                    lines = lines.passed(block);
+                }
+                if let Some(moves) = moves {
+                    lines = lines.moving(moves);
+                }
+                lines
             })
             .collect()
     }
@@ -3193,17 +3195,6 @@ impl Telemetry {
     /// `layer` is now `whole`, or not.
     pub(super) fn whole(&self, layer: usize, whole: bool) {
         self.whole[layer].store(whole, Ordering::Release);
-    }
-
-    /// `layer` is now `resolved` (`POLICY_RESOLVED`), or not.
-    pub(super) fn set_resolved(&self, layer: usize, resolved: bool) {
-        self.resolved[layer].store(resolved, Ordering::Release);
-    }
-
-    /// Whether `layer` currently has `POLICY_RESOLVED == 1` published on the
-    /// device, read lock-free.
-    pub(super) fn is_resolved(&self, layer: usize) -> bool {
-        self.resolved.get(layer).is_some_and(|flag| flag.load(Ordering::Acquire))
     }
 
     /// Shared live per-layer `POLICY_WHOLE` flags, updated atomically whenever
@@ -3540,7 +3531,10 @@ impl Telemetry {
                 // site serves only a priced layer, and a request whose lines
                 // were unpriced since has no row cost to place it by.
                 let (cpu, rows, path) = sited(layer);
-                let row = priced.and_then(|lines| lines[layer].host.cpu).map(|cpu| cpu.expert.row.bound().get() * 1e-9);
+                let row = priced
+                    .and_then(|lines| lines[layer].host.as_discrete())
+                    .and_then(|d| d.cpu.lines())
+                    .map(|cpu| cpu.expert.row.bound().get() * 1e-9);
                 if work == LaunchWork::Generation {
                     if let Some(row) = row.filter(|_| cpu > 0) {
                         costs.sites[layer].observe(regime, bank_epoch, cpu, rows, path.as_secs_f64(), row);
@@ -3615,10 +3609,6 @@ impl Telemetry {
                         (times.regime_epoch(), times.bank_epoch())
                     };
                     self.engagement.sync_regime_epoch(regime, bank_epoch);
-                    if !resized && cost.seconds > 0.0 && !self.routing.maps.is_empty() {
-                        self.engagement
-                            .set_layer_compute_bound(cost.seconds / self.routing.maps.len() as f64);
-                    }
                     let step_totals: seismic_io::Totals = cost.storage.iter().map(|&(_, span)| span).sum();
                     if step_totals.busy > 0.0 {
                         let mut decode_storage = self.decode_storage.lock().expect("watcher decode storage");
@@ -4065,18 +4055,19 @@ impl Telemetry {
         #[cfg(test)]
         if let Some(admission) = self.test_admission.lock().expect("test admission").clone() {
             return ReadPrice {
-                admission,
+                admission: Some(admission),
                 even: *self.even.lock().expect("the admitted break-even"),
             };
         }
         let line = self.line();
         let mut recorded = self.lock();
         let costs = &mut recorded.costs;
+        let host_memory = match costs.host_memory_secs_per_byte.and_then(magnitude_cost_model::PositiveF64::new) {
+            Some(secs_per_byte) => magnitude_cost_model::HostMemoryDomain::DiscreteDdr { secs_per_byte },
+            None => magnitude_cost_model::HostMemoryDomain::Unified,
+        };
         ReadPrice {
-            admission: costs
-                .passes
-                .read_admission(line)
-                .with_host_memory_secs_per_byte(costs.host_memory_secs_per_byte),
+            admission: line.map(|line| costs.passes.read_admission(line, host_memory)),
             #[cfg(test)]
             even: *self.even.lock().expect("the admitted break-even"),
         }
@@ -4173,8 +4164,14 @@ impl Telemetry {
     }
 
     /// Link-path admission pricer (`PathKind::Link`) over the measured passes.
-    pub(super) fn link_admission(&self, link_line: Option<magnitude_cost_model::ReadLine>) -> magnitude_cost_model::PathAdmission {
-        self.lock().costs.passes.link_admission(link_line)
+    pub(super) fn link_admission(&self, link_line: magnitude_cost_model::ReadLine) -> magnitude_cost_model::PathAdmission {
+        let mut recorded = self.lock();
+        let costs = &mut recorded.costs;
+        let host_memory = match costs.host_memory_secs_per_byte.and_then(magnitude_cost_model::PositiveF64::new) {
+            Some(secs_per_byte) => magnitude_cost_model::HostMemoryDomain::DiscreteDdr { secs_per_byte },
+            None => magnitude_cost_model::HostMemoryDomain::Unified,
+        };
+        costs.passes.link_admission(link_line, host_memory)
     }
 
     /// The promotions' copies completed: `records` records whose copies
@@ -4208,74 +4205,21 @@ impl Telemetry {
         self.lock().costs.passes.terms()
     }
 
-    /// What the regime is decided on, as the measured passes say
-    /// ([`Passes::measured`]), beside the ranking's misses at each depth of
-    /// foresight as its shadows last read them ([`Self::shadow`]), and the
-    /// guesses' stand rates as their one owner holds them; none before a
-    /// decode pass is timed.
+    /// Timed single-chain passes own demand. The ranking shadows are
+    /// diagnostics only and cannot supply missing form/depth observations.
     pub(super) fn measured(&self) -> Option<Measured> {
         if !self.shadows_needed.swap(true, Ordering::AcqRel) {
             crate::experts::reuse::Reuse::of(&self.ranking).enable_shadows();
             self.shadow_events.notify();
         }
-        let current_regime = self.horizon.lock().regime_epoch();
-        let (gaps, live_front_delta) = {
-            let state = self.shadow_state.lock().expect("watcher telemetry shadow state");
-            (state.gaps, state.front_delta)
-        };
-        // If live execution in the current physical regime beats the shadow
-        // (`Δ = U_real − U_shadow < 0`), carry that negative baseline offset
-        // onto unmeasured depths' shadow bounds so they are compared
-        // apples-to-apples against executing depths rather than penalized by
-        // `|Δ|` and locked out of exploration.
-        let min_negative_delta = (0..2usize)
-            .flat_map(|form| (0..DEPTHS).map(move |depth| (form, depth)))
-            .filter_map(|(form, depth)| {
-                let gap = gaps[form][depth]?;
-                match gap.delta {
-                    crate::experts::reuse::Delta::Measured { regime, delta, .. } if regime == current_regime => Some(delta),
-                    _ => None,
-                }
-            })
-            .fold(0.0_f64, f64::min);
-        // Every front depth is calibrated by the single shared live front
-        // baseline `Δ_front` in the current regime (mirroring `Δ_verify`
-        // below) so single-step `n = 1` noise at `depth >= 1` can never freeze
-        // out `Front(0)` with a hallucinated miss advantage.
-        let shared_front_offset = match live_front_delta {
-            Some((regime, delta)) if regime == current_regime => delta,
-            _ => min_negative_delta,
-        };
-        let front = std::array::from_fn(|depth| {
-            gaps[0][depth].map(|gap| {
-                let misses = (gap.shadow + shared_front_offset).max(0.0);
-                match gap.delta {
-                    crate::experts::reuse::Delta::Measured { regime, .. } if regime == current_regime => {
-                        magnitude_cost_model::Needed::Executed(misses)
-                    }
-                    _ => magnitude_cost_model::Needed::Shadow(misses),
-                }
-            })
-        });
-        // Every verify depth is priced via `Needed::Shadow(u_row)` calibrated
-        // by the single shared live verify baseline `Δ_verify` in the current
-        // regime (falling back to `min_negative_delta` before the first verify
-        // pass in this regime). `Regime::verify_pass_and_emitted` then applies
-        // `shadow_verify_misses(u_row, k)` + live `Stands` analytically, so no
-        // verify depth can freeze out others via single-step route variance.
-        let verify = std::array::from_fn(|depth| {
-            gaps[1][depth].map(|gap| {
-                let offset = match gap.delta {
-                    crate::experts::reuse::Delta::Measured { regime, delta, .. } if regime == current_regime => delta,
-                    _ => min_negative_delta,
-                };
-                magnitude_cost_model::Needed::Shadow((gap.shadow + offset).max(0.0))
-            })
-        });
-        let needed = [front, verify];
-        let measured = self.lock().costs.passes.measured(self.routing.experts.len(), needed, &self.stands);
-        if measured.is_some() && gaps[0].iter().any(Option::is_some) {
+        let measured = self.lock().costs.passes.measured(self.routing.experts.len(), &self.stands);
+        if measured.is_some() && tracing::enabled!(tracing::Level::DEBUG) {
+            let (gaps, front_delta) = {
+                let state = self.shadow_state.lock().expect("watcher telemetry shadow state");
+                (state.gaps, state.front_delta)
+            };
             tracing::debug!(
+                ?front_delta,
                 "expert shadow gaps: {}",
                 gaps[0]
                     .iter()
@@ -4498,7 +4442,12 @@ fn block_point(lines: &ExpertLines, read: &ReadRows, sited: (u64, u64), seconds:
         _ => cpu as f64 * ExpertLines::rows_past_first(&lines.gpu.link, cpu_rows as f64 / cpu as f64),
     };
     let sited_rows = cpu_rows.checked_sub(cpu).expect("every expert a request serves names a row");
-    let sited_cpu = lines.host.cpu.map_or(0., |site| site.expert.row.bound().get() * 1e-9) * sited_rows as f64;
+    let sited_cpu = lines
+        .host
+        .as_discrete()
+        .and_then(|d| d.cpu.lines())
+        .map_or(0., |site| site.expert.row.bound().get() * 1e-9)
+        * sited_rows as f64;
     let rows = past(&lines.gpu.resident, &read.hits) + past(&lines.gpu.link, &read.misses) - sited_link + sited_cpu;
     ([1., read.hits.len() as f64, links as f64, cpu as f64], seconds - rows)
 }
@@ -4587,7 +4536,13 @@ mod tests {
     #[test]
     fn a_pass_holds_each_resource_its_misses_cross() {
         let tiered = ExpertLines::reference(ExpertLines::REFERENCE_RECORD);
-        let unified = ExpertLines { host: magnitude_cost_model::HostLines { cpu: None, memory: None, ..tiered.host }, ..tiered };
+        let unified = ExpertLines {
+            host: magnitude_cost_model::HostLines::unified(
+                magnitude_cost_model::expert_lines::ZERO_RECORD_LINE,
+                tiered.host.record_bytes,
+            ),
+            ..tiered
+        };
         let routed = |layer: usize, experts: usize| RoutedRead { sequence: 0, layer, experts: (0..experts).collect(), choices: experts as u64 };
         let service = PassService::of(
             &[tiered, tiered, unified],
@@ -4729,21 +4684,20 @@ mod tests {
         assert!((seconds - 0.05).abs() < 1e-6, "{seconds}");
     }
 
-    /// A read ahead is admitted where its probability of use reaches the
-    /// break-even of a read of its bytes on the drive's line
-    /// (`magnitude_cost_model::ReadAdmission::break_even`), whatever named it, an exact row's
-    /// hint or a front row's name: where the drive binds (68 ms of reads a
-    /// 100 ms pass computing 35 ms, a miss stalling 0.96 ms), a 1 MB expert
-    /// read in 1 ms is admitted from about 0.511, so a front hint at 0.15
-    /// is not; beside a resident-bound pass the drive's slack admits it.
-    /// Before the line is measured every read is admitted.
+    /// Only queue credit still available to this read can hide wire time.
+    /// The admission threshold needs observed demand stall and a transfer line.
     #[test]
     fn a_read_ahead_is_admitted_at_its_measured_break_even() {
         let line = ReadLine::new(0.25e-3, 1e-9).expect("a line");
         let price = |pass: Pass, line: Option<ReadLine>| {
             let mut passes = Passes::new(Time::new(&[vec![1]], 8));
             passes.timed(pass);
-            ReadPrice::priced(passes.read_admission(line))
+            match line {
+                Some(line) => ReadPrice::priced(
+                    passes.read_admission(line, magnitude_cost_model::HostMemoryDomain::Unified),
+                ),
+                None => ReadPrice::unpriced(),
+            }
         };
         let bound = price(
             Pass { rows: 1, depth: 0, seconds: 0.1, parked: 0.085, misses: 68., drive: 0.068, ..Pass::default() },
@@ -4756,12 +4710,13 @@ mod tests {
             Pass { rows: 1, depth: 0, seconds: 0.05, parked: 0.018, misses: 21., drive: 0.021, ..Pass::default() },
             Some(line),
         );
-        assert!(resident.admits(0.15, 1_000_000), "an idle drive's read saves a stall at no cost");
+        assert!(!resident.admits(0.15, 1_000_000));
+        assert!(resident.admits_with_idle(0.15, 1_000_000, resident.slack_seconds()));
         let unmeasured = price(
             Pass { rows: 1, depth: 0, seconds: 0.1, parked: 0.085, misses: 68., drive: 0.068, ..Pass::default() },
             None,
         );
-        assert!(unmeasured.admits(0.01, 1_000_000), "no line: every read admitted");
+        assert!(!unmeasured.admits(1., 1_000_000));
     }
 
     /// A window's classes of reads ahead: bytes issued for a front row's
@@ -5042,36 +4997,27 @@ mod served_tests {
     }
 
     #[test]
-    fn c_layer_tail_scales_bound_with_model_compute_and_resets_on_regime_epoch() {
+    fn c_layer_tail_is_scoped_to_one_decode_step_and_regime() {
         let engagement = super::DriveEngagement::default();
-        // Slow GPU / large model: 80 ms/layer -> outlier bound is 4 * 80 ms = 320 ms.
-        // Old hardcoded 50 ms clamp would drop every valid 80 ms sample.
-        engagement.set_layer_compute_bound(0.080);
-        let t0 = std::time::Instant::now();
-        engagement.on_decode_began(t0);
-        engagement.demand_read_started();
-        engagement.demand_read_finished(1_000_000);
-        engagement.on_layer_request(std::time::Instant::now() + std::time::Duration::from_millis(80));
-        let tail = engagement.c_layer_tail();
-        assert!(
-            (0.075..=0.095).contains(&tail),
-            "80 ms layer tail must be accepted under 320 ms model-derived bound, got {tail}"
-        );
+        let t = std::time::Instant::now();
+        let later = t + std::time::Duration::from_millis(500);
+        engagement.on_decode_began(t);
+        engagement.clock.lock().unwrap().demand_idle_since = Some(t);
+        engagement.on_layer_request(later);
+        assert_eq!(engagement.c_layer_tail(), 0.5);
 
-        // Scheduler pause (500 ms > 320 ms bound) must be rejected without poisoning the window.
-        engagement.demand_read_started();
-        engagement.demand_read_finished(1_000_000);
-        engagement.on_layer_request(std::time::Instant::now() + std::time::Duration::from_millis(500));
-        let tail_after_pause = engagement.c_layer_tail();
-        assert!(
-            (tail_after_pause - tail).abs() < 1e-9,
-            "500 ms outlier above 4x bound must be ignored, got {tail_after_pause} vs {tail}"
-        );
+        // Crossing a step boundary invalidates even a short gap.
+        engagement.clock.lock().unwrap().demand_idle_since = Some(later);
+        engagement.on_decode_ended(later);
+        engagement.on_decode_began(later);
+        engagement.on_layer_request(later + std::time::Duration::from_millis(1));
+        assert_eq!(engagement.c_layer_tail(), 0.5);
 
-        // Advancing regime_epoch invalidates stale measurements from the old regime.
+        engagement.clock.lock().unwrap().demand_idle_since = Some(later);
         engagement.sync_regime_epoch(crate::experts::horizon::RegimeEpoch::ZERO.next(), 1);
-        assert_eq!(engagement.c_layer_tail(), 0.0, "regime_epoch advance must reset c_layer_tail");
-        engagement.on_decode_ended(std::time::Instant::now());
+        engagement.on_layer_request(later + std::time::Duration::from_millis(1));
+        assert_eq!(engagement.c_layer_tail(), 0.0);
+        engagement.on_decode_ended(later);
     }
 
     #[test]

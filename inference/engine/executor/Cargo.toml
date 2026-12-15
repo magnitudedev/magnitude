@@ -9,13 +9,13 @@ libc = "0.2"
 magnitude-artifacts = { path = "../artifacts" }
 magnitude-batching = { path = "../batching" }
 magnitude-cost-model = { path = "../cost-model" }
+magnitude-family-common = { path = "../families/common", features = ["catalog-headers"] }
 magnitude-family-contracts = { path = "../families/contracts" }
+magnitude-family-registry = { path = "../families/registry" }
 magnitude-ggml.workspace = true
 magnitude-kernels = { path = "../kernels" }
-magnitude-line-kernels = { path = "../line-kernels", optional = true }
 magnitude-state = { path = "../state" }
-seismic.workspace = true
-seismic-collectives.workspace = true
+seismic = { workspace = true, features = ["coverage"] }
 seismic-io.workspace = true
 seismic-threads.workspace = true
 serde.workspace = true
@@ -25,11 +25,6 @@ sha2 = "=0.11.0"
 tracing.workspace = true
 
 [features]
-# Development-only tuning survey (`native::tuning::survey`): every admissible
-# configuration of every tuned entry is measured and recorded for replaying
-# the search. Enabled only through `magnitude-engine`'s `tuning-survey`
-# feature by `magnitude-harness`; never by a served engine.
-tuning-survey = []
 # Development-only routing replay (`experts::directory::replay`): eviction
 # over a run's recorded routing. Enabled only through `magnitude-engine`'s
 # `expert-routing` feature by `magnitude-harness`; never by a served engine.
@@ -38,7 +33,7 @@ expert-routing = []
 # itself reaches, measured on request by a tool's measurement job. Enabled
 # only through `magnitude-engine`'s `machine-line` feature by
 # `magnitude-harness` and `magnitude-assess`; never by a served engine.
-machine-line = ["dep:magnitude-line-kernels"]
+machine-line = ["seismic/machine-line"]
 # Test-only: the controlled execution domain (`fixtures`), its family and its
 # fake expert bank, for the tests of the owners above the domain, and the
 # expert watchers' stall (`starve`). Enabled only as a
@@ -51,6 +46,7 @@ fixtures = ["seismic/fixtures", "magnitude-cost-model/fixtures"]
 gimli = { version = "0.32", default-features = false, features = ["read-core"] }
 
 [dev-dependencies]
+seismic-exec.workspace = true
 # The reference lines (`magnitude_cost_model`).
 magnitude-cost-model = { path = "../cost-model", features = ["fixtures"] }
 # The registered families and the catalog's headers, for the assessment terms
@@ -67,14 +63,16 @@ magnitude-family-qwen4exp = { path = "../families/qwen4exp" }
 # The recorded machines' topologies, for fit and assessment over the spec's
 # situations (`platform::policy`, `planning::assessment`).
 seismic = { workspace = true, features = ["fixtures"] }
-# The kernels' reference bodies, which the cost function's host test runs
-# (`assessment::cost`).
+seismic-memory = { workspace = true, features = ["fixtures"] }
+# Independent language fixtures for generated code and storage tests.
 seismic-lang.workspace = true
-seismic-native-library.workspace = true
-seismic-std.workspace = true
 
 [build-dependencies]
 magnitude-source-identity = { path = "../source-identity" }
+
+[[bin]]
+name = "magnitude-inspect"
+path = "src/bin/magnitude-inspect.rs"
 
 [lints]
 workspace = true

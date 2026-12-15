@@ -1,5 +1,5 @@
 //! A prompt's merged-expert passes: the pass sizes a load's arena holds
-//! one of ([`pass_ladder`], `ByPass`); the routed seconds a prompt takes in
+//! one of ([`pass_ladder`]); the routed seconds a prompt takes in
 //! passes of a size are the cost model's
 //! (`magnitude_cost_model::routed_prompt_seconds`).
 

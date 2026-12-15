@@ -165,7 +165,7 @@ const ROW_CLASS_KL: f64 = 1e-4;
 #[test]
 fn a_verification_row_scores_its_history_as_plain_decode_does() {
     const PROMPT: usize = 37;
-    const ROWS: usize = magnitude_kernels::constants::VERIFY_ROWS as usize;
+    const ROWS: usize = magnitude_kernels::entries::constants::VERIFY_ROWS as usize;
     let mtp = crate::planning::fixtures::with_mtp_head(crate::planning::fixtures::fixture_definition());
     let proposals = (ROWS - 1) as u8;
     let loads = [
@@ -1160,7 +1160,13 @@ fn test_measures(domain: &ExecutorDomain, pricing: &Pricing) -> crate::LoadMeasu
     let lines = Priced::Measured(
         bank_lines
             .iter()
-            .map(|bank| ExpertLines { host: HostLines { record_bytes: bank.record_bytes, ..reference.host }, ..reference })
+            .map(|bank| ExpertLines {
+                host: HostLines {
+                    record_bytes: std::num::NonZeroU64::new(bank.record_bytes).expect("non-zero bank record bytes"),
+                    ..reference.host
+                },
+                ..reference
+            })
             .collect(),
     );
     let mut measures = pricing.measures(lines, Priced::Pending(crate::assessment::PendingPrices::standing(crate::assessment::PointRequest::Costs(crate::assessment::CostWalk::Required))));
@@ -1287,13 +1293,10 @@ fn a_whole_bank_shrunk_between_decode_steps_scores_as_resident() {
     }
 }
 
-/// A whole bank shrunk between decode steps on CUDA, where graphs are
-/// recorded as a run first needs one: the decode launch's graphs were
-/// recorded as its slots were made (`seismic::NativeGraphFamily::record_decode`),
-/// so a shrink with no memory left to allocate, every ledger of the device
-/// bound to what it charges, begins and completes, and its step records
-/// none. The steps before it ran the whole bank's resident forms; none after
-/// it does.
+/// Shrinking a fully resident CUDA bank between decode steps must work
+/// after every device ledger is bound to its current charges. The next
+/// step must reuse the prepared graphs without recording another one
+/// or running the previous fully resident form.
 #[test]
 #[ignore = "needs a CUDA device: run with --ignored on one"]
 fn a_whole_banks_shrink_step_records_no_graph() {
@@ -1951,7 +1954,7 @@ fn shrunk_bank_scores_as_resident(
 /// Rows of one prompt chunk, the launch row bound of the chain test: a
 /// prompt class, above the decode form's rows (`VERIFY_ROWS`), so every
 /// routed layer splits into its front and back around the group's pass.
-const CHUNK_ROWS: usize = 2 * magnitude_kernels::constants::VERIFY_ROWS as usize;
+const CHUNK_ROWS: usize = 2 * magnitude_kernels::entries::constants::VERIFY_ROWS as usize;
 
 /// Prompt chunk `chunk` of `chunks` of `rows` rows of `request`'s own
 /// prompt, each row's features and its last row's logits demanded; the last
@@ -3373,8 +3376,12 @@ fn cpu_loads_whole_and_tier_placed_expert_banks() {
         capacity,
     )
     .unwrap();
-    let mut programs = AttestedPrograms::prepare_draft(
-        &base_draft,
+    let choices = base_draft.load().readout_choices().to_vec();
+    let base_draft = base_draft
+        .finalize_readout(&definition, &choices, &crate::MemoryBudget::of_selected_stable(&selected).unwrap())
+        .unwrap();
+    let (base_draft, mut programs) = AttestedPrograms::prepare_draft(
+        base_draft,
         &seismic::Charges::tally(&device),
         crate::TuningContext {
             definition: &definition,
@@ -3382,29 +3389,9 @@ fn cpu_loads_whole_and_tier_placed_expert_banks() {
             observer: &crate::UnreportedTuning,
             cache: None,
             numerical_profile: crate::ResolvedNumericalProfile::standard(),
-            settings: crate::TuningSettings::STANDARD,
         },
-        crate::UnpreparedUnits::ServeDefaults,
     )
     .unwrap();
-    let base_draft = base_draft
-        .finalize_readout(&definition, programs.readout_choices(), &crate::MemoryBudget::of_selected_stable(&selected).unwrap())
-        .unwrap();
-    let target_graphs = programs
-        .prepare_target_graphs(
-            &device,
-            base_draft.load(),
-            &definition.decoder,
-            &base_state,
-            base_draft.programs().target(),
-            limits,
-            base_draft.load().pass(limits),
-            &seismic::Workers::new(1),
-        )
-        .unwrap();
-    let target_readout_graphs = programs
-        .prepare_target_readout_graphs(&device, base_draft.load(), &definition.decoder, limits)
-        .unwrap();
     programs
         .prepare_auxiliary_graphs(
             &device,
@@ -3418,15 +3405,12 @@ fn cpu_loads_whole_and_tier_placed_expert_banks() {
         .unwrap();
     let base_resources = ResourcePlanner::plan_with_state(
         base_state,
-        &target_graphs,
-        &target_readout_graphs,
+        base_draft.programs().target(),
         programs.drafter_graphs(),
         None,
-        programs.state_graphs().unwrap(),
+        programs.state_copies().unwrap(),
     )
     .unwrap();
-    programs.install_target_graphs(target_graphs);
-    programs.install_target_readout_graphs(target_readout_graphs);
     let programs = Rc::new(programs);
 
     let load_resident_target = |draft: crate::ExecutionPlanDraft| {
@@ -3574,12 +3558,7 @@ fn cpu_loads_whole_and_tier_placed_expert_banks() {
         let bank = tier_target.bank.as_ref().expect("tier-placed bank opened on CPU");
         let first_layer = &bank.plan().layers()[0];
         let tier_up = bank
-            .part(
-                first_layer.scope,
-                crate::planning::BankPart::Tier {
-                    kind: crate::planning::RoutedTensor::Up,
-                },
-            )
+            .tier_tensor(first_layer.scope, crate::planning::RoutedTensor::Up)
             .unwrap();
         let empty_tier = tier_up.slice_leading(0, 0).unwrap();
         assert_eq!(empty_tier.extents()[0], 0);
@@ -3608,7 +3587,7 @@ fn cpu_loads_whole_and_tier_placed_expert_banks() {
             // Start a Host growth: Host waits, but Bank does NOT wait and can
             // begin an Experts VRAM growth concurrently.
             assert_eq!(
-                served.grow(&tier_ledgers, crate::BankHolding::Host, 2, crate::domain::GrowthMode::Serving, wake()).unwrap(),
+                served.grow(&tier_ledgers, crate::BankHolding::Host, 2, wake()).unwrap(),
                 crate::domain::BankStep::Begun(BankTier::Host),
             );
             assert!(served.growth_waits(BankTier::Host).unwrap());
@@ -3618,7 +3597,7 @@ fn cpu_loads_whole_and_tier_placed_expert_banks() {
             );
             let target_slots = bank.slots() + 2;
             assert_eq!(
-                served.grow(&tier_ledgers, crate::BankHolding::Experts, target_slots, crate::domain::GrowthMode::Serving, wake()).unwrap(),
+                served.grow(&tier_ledgers, crate::BankHolding::Experts, target_slots, wake()).unwrap(),
                 crate::domain::BankStep::Begun(BankTier::Bank),
                 "Experts VRAM growth must begin while Host growth is running"
             );

@@ -1,6 +1,6 @@
-use magnitude_kernels::constants;
-use seismic::DType;
-use std::{fmt, sync::Arc};
+use seismic::{DType, Element};
+use std::fmt;
+use std::sync::{Arc, LazyLock};
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CodecIdentity(Arc<str>);
@@ -125,19 +125,18 @@ pub struct CodecSpec {
     pub packing: u8,
 }
 
-/// Values per (scale, zero) pair of the affine K8/V4 codec: llama.cpp's
-/// q8_0/q4_0 block size. A head width must be a multiple of it. The codec's
-/// geometry is the kernels' (`attention.seismic`), which every backend's
-/// reader reads.
-pub const AFFINE_GROUP: usize = constants::AFFINE_GROUP as usize;
-/// The affine K8/V4 codec's key and value code bits.
-const AFFINE_KEY_BITS: u8 = code_bits(constants::AFFINE_KEY_BITS);
-const AFFINE_VALUE_BITS: u8 = code_bits(constants::AFFINE_VALUE_BITS);
-
-/// A kernel constant's code bits, which a `u32` code word holds.
-const fn code_bits(bits: u64) -> u8 {
-    assert!(bits >= 1 && bits <= 32, "a code fits a u32 word");
-    bits as u8
+/// Project the same writable representation used by attention into the
+/// state allocator's code and coefficient planes.
+fn affine_codec(name: &str) -> Codec {
+    let layout = Element::named(name)
+        .and_then(Element::multi_plane_projection)
+        .unwrap_or_else(|| panic!("missing writable KV representation {name}"));
+    assert_eq!(layout.coeffs_per_group, 2, "{name} requires a scale and bias");
+    Codec::Affine {
+        bits: u8::try_from(layout.code_bits).expect("a code fits a u32 word"),
+        group: layout.group as usize,
+        scale_dtype: layout.coeff_dtype,
+    }
 }
 
 /// Host-selectable KV storage policy. These names are the stable public
@@ -176,9 +175,8 @@ impl KvCodec {
     }
 
     /// A history whose values have their own vector, with widths per
-    /// attention head. Affine K8/V4 splits every (history row, head) vector
-    /// into groups of [`AFFINE_GROUP`] values.
-    pub const fn spec(self, dense_dtype: DType, key_width: usize, value_width: usize) -> CodecSpec {
+    /// attention head. Each affine vector carries its declared group size.
+    pub fn spec(self, dense_dtype: DType, key_width: usize, value_width: usize) -> CodecSpec {
         let (key, value) = self.codecs(dense_dtype);
         CodecSpec {
             key,
@@ -192,24 +190,17 @@ impl KvCodec {
     }
 
     /// The policy's key and value codecs.
-    const fn codecs(self, dense_dtype: DType) -> (Codec, Codec) {
+    fn codecs(self, dense_dtype: DType) -> (Codec, Codec) {
         match self {
             Self::Dense => (
                 Codec::Dense { dtype: dense_dtype },
                 Codec::Dense { dtype: dense_dtype },
             ),
-            Self::AffineK8V4 => (
-                Codec::Affine {
-                    bits: AFFINE_KEY_BITS,
-                    group: AFFINE_GROUP,
-                    scale_dtype: DType::F16,
-                },
-                Codec::Affine {
-                    bits: AFFINE_VALUE_BITS,
-                    group: AFFINE_GROUP,
-                    scale_dtype: DType::F16,
-                },
-            ),
+            Self::AffineK8V4 => {
+                static CODECS: LazyLock<(Codec, Codec)> =
+                    LazyLock::new(|| (affine_codec("AffineK8"), affine_codec("AffineV4")));
+                *CODECS
+            }
             Self::RotatedK4V4 => (
                 Codec::RotatedLloydMax {
                     bits: 4,
@@ -789,7 +780,7 @@ mod tests {
             ),
             Err(LayoutError::InvalidGroup {
                 width: 48,
-                group: AFFINE_GROUP
+                group: 32
             })
         ));
         let dense = ComponentDescriptor::new(

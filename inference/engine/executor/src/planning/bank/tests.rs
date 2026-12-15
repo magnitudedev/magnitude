@@ -1,11 +1,34 @@
+use crate::experts::layout::{LandingEntry, PlacementRow, ScratchRequest, TransferList};
 use super::*;
 use super::records::record_bytes;
 use crate::error::PlanError;
 use magnitude_family_contracts::WeightKind;
-use magnitude_kernels::constants::VERIFY_ROWS;
 use crate::planning::ModelLoadPlan;
 use crate::planning::weights::{Holding, representation_bytes};
 use magnitude_family_contracts::{ImportTransform, ModelDefinition, Operator};
+
+/// Frozen workload from the historical density regression. These synthetic
+/// fixtures have uncapped rank probabilities. They exercise a declining
+/// benefit per slot, which the independent uniform scenario cannot express.
+pub(super) struct SkewedTrace(Vec<f64>);
+
+impl SkewedTrace {
+    pub(super) fn new(experts: u64, choices: u64) -> Self {
+        let mut p: Vec<_> = (1..=experts)
+            .map(|rank| (rank as f64 + 0.10 * experts as f64).powf(-1.5))
+            .collect();
+        let scale = choices as f64 / p.iter().sum::<f64>();
+        for probability in &mut p {
+            *probability *= scale;
+            assert!(*probability <= 1.);
+        }
+        Self(p)
+    }
+
+    pub(super) fn marginal_hits(&self, slot: u64, rows: f64) -> f64 {
+        1. - (1. - self.0[slot as usize]).powf(rows)
+    }
+}
 
 impl ModelLoadPlan {
     /// The plan at its bank's least slots, of one chain place.
@@ -76,6 +99,10 @@ fn bank_growth_device_claim_bytes_handles_non_tiered_floor_above_floor_and_tiere
     let manifest = streamed_experts_manifest(&definition);
     let selection = crate::ComponentSelection { head: false, vision: false };
     let backend = seismic::BackendName::Cuda;
+    let topology = seismic::fixtures::recorded::rtx3090();
+    let executor = topology.executors().iter()
+        .find(|executor| executor.backend() == backend)
+        .unwrap();
     let resident = crate::ModelLoadPlan::derive(
         &manifest,
         &definition,
@@ -105,7 +132,7 @@ fn bank_growth_device_claim_bytes_handles_non_tiered_floor_above_floor_and_tiere
     // Floor-only (`slots == floor`): growth == 0 -> Ok(0), never underflows!
     assert_eq!(
         crate::planning::bank_growth_device_claim_bytes(
-            backend,
+            executor,
             floor_bank,
             floor_bank,
             0,
@@ -122,7 +149,7 @@ fn bank_growth_device_claim_bytes_handles_non_tiered_floor_above_floor_and_tiere
         .checked_minus(floor_demand)
         .unwrap();
     let above_priced = crate::planning::bank_growth_device_claim_bytes(
-        backend,
+        executor,
         above_load.expert_bank().unwrap(),
         floor_bank,
         above_growth.device,
@@ -149,7 +176,7 @@ fn bank_growth_device_claim_bytes_handles_non_tiered_floor_above_floor_and_tiere
         .unwrap();
     let t_bank = t_floor_load.expert_bank().unwrap();
     let t_priced = crate::planning::bank_growth_device_claim_bytes(
-        backend,
+        executor,
         t_bank,
         t_bank,
         t_growth.device,
@@ -265,6 +292,7 @@ fn bank_of(groups: &[usize], slots: u64, experts: impl Fn(usize) -> u64, form: R
                     selected: 8,
                     resident: form.each(|_| Ok::<_, ()>(resident())).unwrap(),
                     shared_down: None,
+                    accepts_cpu_sum: true,
                     expert_output_norm: false,
                     input_basis: None,
                 });
@@ -276,17 +304,10 @@ fn bank_of(groups: &[usize], slots: u64, experts: impl Fn(usize) -> u64, form: R
         })
         .collect();
     let layers = BankLayers::new(layers).unwrap();
-    let structured = conveyor::Structured::new(8, HostTier::Linked, groups, layers, None, VERIFY_ROWS).unwrap();
+    let structured = conveyor::Structured::new(8, HostTier::Linked, groups, layers, None, magnitude_kernels::entries::constants::VERIFY_ROWS).unwrap();
     let allocations = seismic::NativeAllocations::EXACT;
     let blocks = size_pool_blocks(structured.granules(), allocations).unwrap();
-    let residency = ResidencyOrder::default_for(
-        structured.groups(),
-        structured.layers(),
-        VERIFY_ROWS,
-        1,
-        HostTier::Linked.placer(),
-        true,
-    );
+    let residency = ResidencyOrder::default_for(structured.groups(), structured.layers());
     ExpertBankPlan {
         structured,
         backend: seismic::BackendName::Cuda,
@@ -300,13 +321,10 @@ fn bank_of(groups: &[usize], slots: u64, experts: impl Fn(usize) -> u64, form: R
         resident: false,
         host_slots: 0,
         host_cap: None,
-        decode_stage_cap: None,
         places: 1,
         head_steps: 1,
         pass: crate::PassLaunches::FLOOR,
         direct_prefill_once: false,
-        pass_chunk_div: 1,
-        pass_experts_shared: false,
         prefill_idle_class_bytes: 0,
         prefill_idle_host_bytes: 0,
         flights: FlightDepth::PIPELINED,
@@ -338,22 +356,11 @@ fn restructured(
     change: impl FnOnce(&mut HostTier, &mut Vec<BankGroup>),
 ) -> ExpertBankPlan {
     let decode_rows = plan.decode_rows();
-    let head_steps = plan.head_steps;
-    let has_side_queue = plan.has_side_queue;
-    let backend = plan.backend;
     let (selected, mut host, mut groups, layers) = plan.structured.into_parts();
     change(&mut host, &mut groups);
     let structured = conveyor::Structured::new(selected, host, groups, layers, None, decode_rows).unwrap();
     let blocks = size_pool_blocks(structured.granules(), plan.allocations).unwrap();
-    let tier_copy_dma = host == HostTier::Linked && backend.fills_beside_compute() && has_side_queue;
-    let residency = ResidencyOrder::default_for(
-        structured.groups(),
-        structured.layers(),
-        decode_rows,
-        head_steps,
-        host.placer(),
-        tier_copy_dma,
-    );
+    let residency = ResidencyOrder::default_for(structured.groups(), structured.layers());
     let mapped_bank = matches!(host, HostTier::Unified(_));
     ExpertBankPlan { structured, blocks, residency, mapped_bank, ..plan }
 }
@@ -386,7 +393,7 @@ fn beside(plan: ExpertBankPlan, host: HostTier) -> ExpertBankPlan {
 fn the_minimum_is_what_progress_holds_at_once() {
     let linked = beside(bank(&[37, 3], 0), HostTier::Linked);
     let unified = beside(bank(&[37, 3], 1), HostTier::Unified(Parking::InKernels));
-    let request = (VERIFY_ROWS * 8).min(256);
+    let request = (magnitude_kernels::entries::constants::VERIFY_ROWS * 8).min(256);
     // The tier's reserve: its priced path's (a demand reclaims at its park).
     let reserve = PATHS.reserve;
     assert_eq!((request, reserve, linked.tier_reserve()), (128, 16, 16));
@@ -661,10 +668,13 @@ fn a_banks_counts_are_its_plans_derivations_at_every_count() {
 fn a_tiered_records_host_held_misses_are_priced_as_served() {
     use magnitude_cost_model::{DecodePrice, ExpertLines, FormSeconds, HeldSlots, StreamedLayers};
     let lines = ExpertLines::reference(1_000_000);
-    let layers = StreamedLayers::new(vec![4], 4, std::sync::Arc::from([lines]));
+    let layers = StreamedLayers::uniform_top_k(vec![4], 4, std::sync::Arc::from([lines]));
     let decode = crate::domain::fixtures::misses_at(3, 100);
     let price = DecodePrice::new(layers, decode, crate::domain::fixtures::READ, FormSeconds { resident: 0.015, streamed: 0.015 });
-    let sat = price.saturation().expect("the decode found its reads") as usize;
+    let sat = match price.saturation() {
+        magnitude_cost_model::BankSaturation::Slots(s) => s as usize,
+        magnitude_cost_model::BankSaturation::Unobserved => panic!("the decode found its reads"),
+    };
     assert_eq!(sat, 4, "the misses stop falling at the decode's 4 slots");
     let held = HeldSlots::tiered(1, sat - 1);
     let step = |held: &HeldSlots| price.step(held);
@@ -677,7 +687,7 @@ fn a_tiered_records_host_held_misses_are_priced_as_served() {
     // (4 · 19.7 µs = 78.8 µs).
     let cpu = lines.effective_cpu().unwrap();
     let served = (cpu.handshake.get() + 2. * cpu.expert.nanoseconds(1.)).max(2. * lines.gpu.link.nanoseconds(1.)) * 1e-9;
-    let memory = 4. * lines.host.memory.unwrap().get() * 1e-9;
+    let memory = 4. * lines.host.as_discrete().unwrap().memory.get() * 1e-9;
     let expected = served.max(memory);
     assert!((tiered.exposed_seconds - expected).abs() < 1e-12, "{tiered:?} vs {expected}");
 }
@@ -740,15 +750,15 @@ fn a_host_tier_holds_each_groups_records_in_their_resident_form() {
     assert_eq!(plan.host_charge(60).unwrap(), charge_host(180, 144));
     assert_eq!(plan.host_charge(0).unwrap(), charge_host(144, 144));
     assert_eq!(without.host_charge(2).unwrap(), 0);
-    // A host tier adds its records, host memory, and the words the
-    // device serves from it by: each layer's tier map; and each layer's
-    // CPU site table, rows and output, four bytes each.
-    let site = |layer: usize| {
-        let binding = plan.binding(layer).unwrap();
-        let (table, hidden) = (binding.words.site(), binding.record.down.matrix[0]);
-        table.words() + table.slots() * 2 * VERIFY_ROWS * hidden
-    };
-    let words = plan.layers().iter().map(|layer| layer.experts).sum::<u64>() + (0..plan.layers().len()).map(site).sum::<u64>();
+    // The bank owns the tier maps. A typed graph owns site request
+    // and output planes for exactly its live row count.
+    let words = plan.stacks().map(|layer| layer.experts).sum::<u64>();
+    let tier_maps = plan.stacks()
+        .map(|layer| host_page_bytes(4 * layer.experts).unwrap())
+        .sum::<u64>();
+    // CUDA mirrors each host placement prefix through its own pinned ring.
+    let slot_words = crate::experts::mirror::staging_slot_words(PlacementRow::STAGE, words * PlacementRow::STAGE);
+    let mirror_ring = crate::experts::mirror::STAGING_SLOTS as u64 * host_page_bytes(4 * slot_words).unwrap();
     // The conveyor and the scratch lie in their lenders' lent records,
     // allocations of their own beside the pools.
     let (held, bare) = (plan.storage_demand().unwrap(), without.storage_demand().unwrap());
@@ -757,26 +767,29 @@ fn a_host_tier_holds_each_groups_records_in_their_resident_form() {
         ClaimDemand::checked_sum(layout.lent.iter().flat_map(|lent| lent.iter().map(|(_, lent)| lent.storage_demand(plan.host()).unwrap()))).unwrap()
     };
     // Beside the commits, each placer's own slab records' span.
-    let commits = |plan: &ExpertBankPlan| (0..plan.groups().len()).map(|group| 4 * plan.slab_records(group)).sum::<u64>();
+    let commits = |plan: &ExpertBankPlan| {
+        (0..plan.groups().len())
+            .map(|group| host_page_bytes(4 * plan.records(group)).unwrap())
+            .sum::<u64>()
+    };
     // Every landing launch declares its list, whoever places.
     assert_eq!(
         held.shared - lent(&plan).shared - commits(&plan),
-        bare.shared - lent(&without).shared - commits(&without) + 4 * words
+        bare.shared - lent(&without).shared - commits(&without) + tier_maps + mirror_ring
     );
     assert_eq!(
         (held.host - lent(&plan).host) - (bare.host - lent(&without).host),
         plan.host_charge(0).unwrap() + plan.absent_demand().host + plan.slab_table_demand().unwrap().host
     );
-    // Admission charges a site only for the layers it admitted one for,
-    // and only where a tier lets the plan hold one; a refusal is kept.
+    // A refused layer cannot receive site work, and admission does not
+    // duplicate the graph's site planes in the bank.
     let sites = (0..plan.layers().len())
         .map(|layer| if layer == 0 { LayerSite::Served } else { LayerSite::Refused("refused".into()) })
         .collect::<Vec<_>>();
     let admitted = plan.clone().with_sites(sites.clone()).unwrap();
-    assert_eq!(plan.bytes().unwrap() - admitted.bytes().unwrap(), 4 * (1..plan.layers().len()).map(site).sum::<u64>());
-    assert!(admitted.layout().unwrap().layers.iter().map(|layer| layer.sited.is_some()).eq((0..plan.layers().len()).map(|layer| layer == 0)));
-    assert!(admitted.part_shape(0, BankPart::SiteOutput).is_ok());
-    assert!(admitted.part_shape(1, BankPart::SiteOutput).is_err());
+    assert_eq!(plan.layout().unwrap().owned().len(), admitted.layout().unwrap().owned().len());
+    assert!(admitted.sited(0));
+    assert!(!admitted.sited(1));
     assert_eq!(admitted.refused_sites(), (1..plan.layers().len()).map(|layer| (layer, "refused".to_owned())).collect::<Vec<_>>());
     assert!(without.clone().with_sites(sites).is_err(), "no site without a tier");
     assert!(plan.with_sites(vec![LayerSite::Served]).is_err(), "an admission names every layer");
@@ -790,7 +803,7 @@ fn a_host_tier_holds_each_groups_records_in_their_resident_form() {
 /// records.
 #[test]
 fn the_demand_reserve_holds_the_widest_decode_set() {
-    let expected = (VERIFY_ROWS * 8).min(256);
+    let expected = (magnitude_kernels::entries::constants::VERIFY_ROWS * 8).min(256);
     let parked = |parking| beside(bank(&[37, 3], 1), HostTier::Unified(parking));
     let (kernels, boundaries) = (parked(Parking::InKernels), parked(Parking::AtBoundaries));
     assert_eq!((kernels.demand_records(), boundaries.demand_records()), (expected, expected));
@@ -799,10 +812,19 @@ fn the_demand_reserve_holds_the_widest_decode_set() {
     for layer in [0, 39] {
         assert_eq!(words(kernels.part_shape(layer, BankPart::LandingList).unwrap()), kernels.binding(layer).unwrap().words.landing_words());
         for round in 0..kernels.rounds() {
-            let list = kernels.part_shape(layer, BankPart::RoundList { round: round as u8 }).unwrap();
-            assert_eq!(words(list), magnitude_kernels::constants::LANDING_ENTRY(kernels.round_records()));
+            let list = kernels.part_shape(layer, BankPart::RoundList { round }).unwrap();
+            assert_eq!(words(list), LandingEntry::entry(kernels.round_records()));
         }
     }
+}
+
+#[test]
+fn scratch_round_identity_spans_the_full_window() {
+    let rounds = BankPart::every(512).filter_map(|part| match part {
+        BankPart::RoundList { round } => Some(round),
+        _ => None,
+    });
+    assert!(rounds.eq(0..512));
 }
 
 /// `demand_records()` equals `K` when `widest == 1` (so `K == 1`) and
@@ -824,11 +846,11 @@ fn demand_records_sizes_for_single_and_multi_row_decode() {
         assert_eq!(single.staging_records() - single.demand_records(), single.ahead_records(), "{host:?} widest == 1");
 
         let capped = with_shape(8, 24, host);
-        assert_eq!(capped.demand_records(), (VERIFY_ROWS * 8).min(24), "{host:?} widest == 24");
+        assert_eq!(capped.demand_records(), (magnitude_kernels::entries::constants::VERIFY_ROWS * 8).min(24), "{host:?} widest == 24");
         assert_eq!(capped.staging_records() - capped.demand_records(), capped.ahead_records(), "{host:?} widest == 24");
 
         let wide = with_shape(8, 256, host);
-        assert_eq!(wide.demand_records(), (VERIFY_ROWS * 8).min(256), "{host:?} widest == 256");
+        assert_eq!(wide.demand_records(), (magnitude_kernels::entries::constants::VERIFY_ROWS * 8).min(256), "{host:?} widest == 256");
         assert_eq!(wide.staging_records() - wide.demand_records(), wide.ahead_records(), "{host:?} widest == 256");
     }
 }
@@ -1044,13 +1066,11 @@ fn a_bank_holds_its_stored_table_in_granule_records() {
         blocks - held.resident_bytes,
         "the pool's spare granules are the bank's"
     );
-    assert_eq!(held.record_table_entries().unwrap(), records);
-    let ported = banked.clone().with_record_ports(seismic::BackendName::Cuda);
-    assert_eq!(ported.weight_device_allocations(held).unwrap(), Vec::<u64>::new(), "banked stored table's slot table is host-shared, not device-only");
+    assert_eq!(banked.weight_device_allocations(held).unwrap(), Vec::<u64>::new(), "banked stored table's slot table is host-shared, not device-only");
     let directory = held.storage_bytes().unwrap() - held.resident_bytes;
     let slot_table = seismic::record_table_bytes(records).unwrap();
     assert_eq!(
-        ported.weight_storage_bytes(held).unwrap(),
+        banked.weight_storage_bytes(held).unwrap(),
         held.resident_bytes + directory + slot_table,
         "planned storage bytes include the banked stored table's host-shared slot address table"
     );
@@ -1166,6 +1186,103 @@ fn a_banks_layers_have_experts() {
     assert_eq!(BankLayers::new(empty), None);
 }
 
+/// A linked host can own cold records even when a graph cannot consume
+/// the CPU site's folded output. Exercise each special form independently
+/// and in combination, including latent-width and rotated plain experts.
+#[test]
+fn routed_projection_keeps_host_records_without_admitting_cpu_arithmetic() {
+    use crate::planning::fixtures::{descriptor, fixture_definition_of, fixture_manifest, LIMITS};
+    use magnitude_family_contracts::{
+        ActivationFunction, ExpertSelection, FeedForwardUp, LatentExperts, RmsNorm,
+        RouteNormalization, RoutedFfn, RoutedInputBasis, Router, RouterInput,
+        ScoreFunction, SharedExpert, SharedExpertGate,
+    };
+
+    let cold_set = 2 * magnitude_kernels::entries::constants::VERIFY_ROWS;
+    let (hidden, experts, features) = (512, 2 * cold_set, 256);
+    // Include an equal-width latent projection. Extents alone cannot
+    // distinguish that operator from an ordinary hidden-width expert.
+    for bits in 0..=16 {
+        let width = if bits & 1 != 0 { 256 } else { hidden };
+        let plain = |name, dims: &[u64]| FeedForwardUp::Plain {
+            activation: ActivationFunction::ReluSquared,
+            up: descriptor(name, dims),
+        };
+        let mut definition = fixture_definition_of(hidden);
+        definition.decoder.blocks[0].sublayers[1].op = Operator::RoutedFfn(Box::new(RoutedFfn {
+            experts,
+            selected: 2,
+            intermediate: features,
+            router: Router {
+                weight: descriptor("router", &[experts, hidden]),
+                input: RouterInput::Operator,
+                score: ScoreFunction::Sigmoid,
+                selection: ExpertSelection::TopK { bias: Some(descriptor("bias", &[experts])) },
+                media_bias: None,
+                normalization: RouteNormalization::SumPlusEpsilon(1e-6),
+                scale: 1.0,
+            },
+            expert_up: plain("up", &[experts, features, width]),
+            expert_down: descriptor("down", &[experts, width, features]),
+            expert_scale: None,
+            latent: (bits & 1 != 0 || bits == 16).then(|| LatentExperts {
+                width,
+                down: descriptor("latent.down", &[width, hidden]),
+                up: descriptor("latent.up", &[hidden, width]),
+            }),
+            input_basis: (bits & 2 != 0).then_some(RoutedInputBasis::Rht256 { seed: 42, layer: 0 }),
+            expert_output_norm: (bits & 4 != 0).then(|| RmsNorm {
+                weight: descriptor("expert.norm", &[experts, width]),
+                epsilon: 1e-5,
+            }),
+            shared: Some(SharedExpert {
+                intermediate: features,
+                up: plain("shared.up", &[features, hidden]),
+                down: descriptor("shared.down", &[hidden, features]),
+                gate: SharedExpertGate::None,
+                output_norm: (bits & 8 != 0).then(|| RmsNorm {
+                    weight: descriptor("shared.norm", &[hidden]),
+                    epsilon: 1e-6,
+                }),
+            }),
+        }));
+        definition.validate().unwrap();
+        let load = ModelLoadPlan::derive(
+            &fixture_manifest(&definition),
+            &definition,
+            crate::ComponentSelection { head: false, vision: false },
+            Layout::Rows32,
+            crate::PlannedMethod::Plain,
+            LIMITS,
+        )
+        .unwrap()
+        // A full-width window on one layer lends all records as scratch,
+        // making even the minimum bank whole. Fund one top-2 verification set.
+        .with_expert_bank(&definition, cold_set, Some(cold_set), 1, FlightDepth::PIPELINED, cuda(HostTier::Linked))
+        .unwrap();
+        let bank = load.expert_bank().unwrap();
+        assert!(!bank.whole(), "fixture must exercise misses");
+        assert!(bank.layout().unwrap().host.is_some());
+        let host = bank.host_ceiling().unwrap();
+        assert!(host > 0 && bank.host_charge(host).unwrap() > 0);
+        assert_eq!(bank.sited(0), bits == 0);
+        assert!(!bank.binding(0).unwrap().cpu_site);
+        for verdict in [LayerSite::Pending, LayerSite::Served] {
+            let admitted = bank.clone().with_sites(vec![verdict.clone()]);
+            if bits == 0 {
+                let binding = admitted.unwrap().binding(0).unwrap();
+                assert_eq!(binding.cpu_site, verdict == LayerSite::Served);
+            } else {
+                assert!(admitted.is_err(), "special projection mask {bits}");
+            }
+        }
+        let device = bank.clone().with_sites(vec![LayerSite::Unserved]).unwrap();
+        assert_eq!(device.host_charge(host), bank.host_charge(host));
+        assert!(!device.binding(0).unwrap().cpu_site);
+        assert!(device.with_sites(vec![LayerSite::Served]).is_err());
+    }
+}
+
 /// Every routed layer's expert stacks become its group's records: the
 /// shape every member addresses, charged its own slots, imported from
 /// nothing; the weights grow by a granule a record a slot commits, and the program
@@ -1213,8 +1330,8 @@ fn a_bank_plans_every_routed_layer_into_its_groups_records() {
             continue;
         };
         let tensor = *bank.groups()[group].record.get(RoutedTensor::of(weight.role.kind).unwrap()).unwrap();
-        assert_eq!(bank.slab_records(group), 64 + bank.decode_stage_slots(group));
-        assert_eq!(weight.shape, [bank.slab_records(group), tensor.matrix[0], tensor.matrix[1]]);
+        assert_eq!(bank.records(group), 64);
+        assert_eq!(weight.shape, [bank.records(group), tensor.matrix[0], tensor.matrix[1]]);
         assert_eq!(weight.resident_bytes, floor * tensor.record_bytes().unwrap());
         assert_eq!(weight.source_bytes, 0);
     }
@@ -1255,13 +1372,10 @@ fn a_bank_plans_every_routed_layer_into_its_groups_records() {
     assert_eq!(whole.unbanked(), resident);
 }
 
-/// A banked load's target graphs build on Metal at every class, beside a
-/// linked tier and as the one store: the streamed decode and
-/// scratch-served forms check against the entries' contracts and
-/// natives (a convert's conveyor and scratch, views of one store's
-/// records, alias no binding).
+/// Both bank placements need the typed decoder's input rows, coordinates,
+/// and independently leased selected-token rows in the startup claim.
 #[test]
-fn banked_target_graphs_build_on_metal() {
+fn banked_target_reserves_input_and_output_on_metal() {
     use crate::planning::fixtures::{qwen4exp_fixture_definition, streamed_experts_manifest};
     use crate::{
         ExecutionPath, PlannedMethod, ResourceCapacity, ResourceLimits, ResourcePlanner,
@@ -1322,21 +1436,20 @@ fn banked_target_graphs_build_on_metal() {
         },
     )
     .unwrap();
-    let upload_regions = crate::programs::native_target_graph::checked_target_family(
-        backend,
-        &load,
-        &definition.decoder,
-        &state,
-        plan.target(),
-        limits,
-        crate::PassLaunches::whole_chain(limits),
-    )
-    .unwrap_or_else(|error| panic!("{error}"))
-    .upload_regions;
-    // A step's runs that hold an upload region: its entry, the launch's
-    // controls, which every block binds (the mixers' and the n-gram
-    // input's tables), and block 0's front, which writes its sequence.
-    assert_eq!(upload_regions.len(), 3);
+    let charge = crate::planning::target_charge(&definition, &load, plan.target(), &state, limits)
+        .expect("banked target storage");
+    let rows = limits.max_launch_rows as u64;
+    // The token and four coordinate columns are simultaneous uploads.
+    assert!(charge.activation.upload >= rows * 5 * 4);
+    assert_eq!(charge.output.upload, rows * 4);
+    // Token and status columns and their packed readback.
+    assert!(charge.output.shared >= limits.max_selected_rows as u64 * 16);
+    let startup = charge.startup_demand().unwrap();
+    assert_eq!(
+        startup.upload,
+        charge.activation.upload * charge.activations as u64
+            + charge.output.upload * charge.output_slots as u64
+    );
     }
 }
 
@@ -1378,12 +1491,9 @@ fn a_discrete_vulkan_conveyor_lies_in_its_host_tier() {
     );
 }
 
-/// Vulkan enables `tier_copy_dma` and `decode_dma` ONLY when the device is
-/// discrete (`HostTier::Linked`) AND exposes a distinct side queue
-/// (`has_side_queue == true`). Single-queue Vulkan devices and unified-memory
-/// Vulkan devices keep both `tier_copy_dma == false` and `decode_dma == false`.
+/// Vulkan prefill copies require a linked host tier and a dedicated side queue.
 #[test]
-fn vulkan_tier_copy_dma_and_decode_dma_require_side_queue_and_tiered_host() {
+fn vulkan_tier_copy_dma_requires_side_queue_and_tiered_host() {
     use crate::planning::fixtures::{qwen4exp_fixture_definition, streamed_experts_manifest};
     let definition = qwen4exp_fixture_definition();
     let manifest = streamed_experts_manifest(&definition);
@@ -1414,14 +1524,6 @@ fn vulkan_tier_copy_dma_and_decode_dma_require_side_queue_and_tiered_host() {
         )
         .unwrap();
     assert!(with_side_linked.expert_bank().unwrap().tier_copy_dma());
-    assert!(
-        with_side_linked
-            .expert_bank()
-            .unwrap()
-            .decode_dma(seismic::BackendName::Vulkan),
-        "discrete Vulkan with a side queue must enable decode_dma"
-    );
-
     let single_queue_linked = resident
         .clone()
         .with_expert_bank_at_floor(
@@ -1441,14 +1543,6 @@ fn vulkan_tier_copy_dma_and_decode_dma_require_side_queue_and_tiered_host() {
         !single_queue_linked.expert_bank().unwrap().tier_copy_dma(),
         "single-queue Vulkan device must not enable tier_copy_dma"
     );
-    assert!(
-        !single_queue_linked
-            .expert_bank()
-            .unwrap()
-            .decode_dma(seismic::BackendName::Vulkan),
-        "single-queue Vulkan device must not enable decode_dma"
-    );
-
     let unified_with_side = resident
         .with_expert_bank_at_floor(
             &definition,
@@ -1466,111 +1560,6 @@ fn vulkan_tier_copy_dma_and_decode_dma_require_side_queue_and_tiered_host() {
     assert!(
         !unified_with_side.expert_bank().unwrap().tier_copy_dma(),
         "unified Vulkan device must not enable tier_copy_dma"
-    );
-    assert!(
-        !unified_with_side
-            .expert_bank()
-            .unwrap()
-            .decode_dma(seismic::BackendName::Vulkan),
-        "unified Vulkan device must not enable decode_dma"
-    );
-
-    assert!(
-        crate::experts::decode_dma_enabled(seismic::BackendName::Vulkan),
-        "decode_dma_enabled must be true for Vulkan"
-    );
-
-    // Boundary-parked Vulkan disables decode_dma only when the backed host
-    // tier guarantees full expert coverage even across allowed runtime shrink
-    // to `floor()` (no mandatory 3-tier SSD file CE waves) AND even at maximum
-    // promotion reuse (`2 * sm_pull <= h2d`, e.g. V710 26.69 vs 3.38 GB/s)
-    // CE DMA can never beat SM pull. Near-parity links (`sm <= h2d < 2 * sm`),
-    // uncapped RAM-limited partial host (`host_cap = None, host_slots = 0`),
-    // host tiers that only cover current `slots` but not `floor()` after
-    // runtime shrink, and 3-tier SSD-capped banks all keep decode_dma enabled.
-    let mut vk_slow_sdma = with_side_linked.expert_bank().unwrap().clone();
-    vk_slow_sdma.prefill_stage = Some(crate::planning::PrefillStageRates {
-        h2d: magnitude_cost_model::ReadLine::new(0.0, 1.0 / 3.38e9).unwrap(),
-        sm_pull: magnitude_cost_model::ReadLine::new(0.0, 1.0 / 26.69e9).unwrap(),
-        vram: magnitude_cost_model::ReadLine::new(0.0, 1.0 / 336.6e9).unwrap(),
-        stall_share: None,
-        sm_stage: None,
-        step_round_trip: None,
-    });
-    let required_at_floor = vk_slow_sdma.host_saturation_at(vk_slow_sdma.floor());
-    assert!(required_at_floor > 0, "partial bank must require host slots at floor");
-
-    // (a) Uncapped partial host (`host_cap = None, host_slots = 0`) still
-    // needs file misses and must keep decode_dma enabled.
-    let mut vk_uncapped_partial_host = vk_slow_sdma.clone();
-    vk_uncapped_partial_host.host_cap = None;
-    vk_uncapped_partial_host.host_slots = 0;
-    assert!(
-        vk_uncapped_partial_host.decode_dma(seismic::BackendName::Vulkan),
-        "uncapped partial host (host_cap=None, host_slots=0) must keep decode_dma enabled"
-    );
-
-    // (b) Host slots covering only current `slots` (strictly less than
-    // `host_saturation_at(floor())`) must keep decode_dma enabled for runtime
-    // shrink down to `floor()`.
-    let mut vk_shrink_exposed = vk_slow_sdma.clone();
-    vk_shrink_exposed.host_cap = None;
-    vk_shrink_exposed.host_slots = required_at_floor - 1;
-    assert!(
-        vk_shrink_exposed.decode_dma(seismic::BackendName::Vulkan),
-        "host_slots below host_saturation_at(floor()) must keep decode_dma enabled for runtime shrink"
-    );
-
-    // Full host coverage through `floor()` with `2 * sm_pull <= h2d` disables
-    // boundary-parked Vulkan decode_dma while keeping CUDA enabled.
-    vk_slow_sdma.host_slots = required_at_floor;
-    assert!(
-        !vk_slow_sdma.decode_dma(seismic::BackendName::Vulkan),
-        "boundary-parked Vulkan must skip decode_dma when 2 * sm_pull <= h2d and host covers all through floor"
-    );
-    assert!(
-        vk_slow_sdma.decode_dma(seismic::BackendName::Cuda),
-        "CUDA parks in kernels and keeps decode_dma enabled regardless of sm_pull vs h2d"
-    );
-
-    // 3-tier host cap (mandatory SSD file CE waves) keeps decode_dma enabled
-    // even when 2 * sm_pull <= h2d.
-    let mut vk_three_tier = vk_slow_sdma.clone();
-    vk_three_tier.host_cap = Some(0);
-    assert!(
-        vk_three_tier.decode_dma(seismic::BackendName::Vulkan),
-        "3-tier Vulkan bank with SSD file misses must keep decode_dma enabled"
-    );
-
-    // Near-parity link (`h2d = 20 GB/s`, `sm_pull = 26.69 GB/s` -> `sm < h2d`
-    // raw, but `2 * sm_pull > h2d` under promotion reuse) keeps decode_dma
-    // enabled so promotion reuse can still cross over.
-    let mut vk_near_parity = with_side_linked.expert_bank().unwrap().clone();
-    vk_near_parity.prefill_stage = Some(crate::planning::PrefillStageRates {
-        h2d: magnitude_cost_model::ReadLine::new(0.0, 1.0 / 20.0e9).unwrap(),
-        sm_pull: magnitude_cost_model::ReadLine::new(0.0, 1.0 / 26.69e9).unwrap(),
-        vram: magnitude_cost_model::ReadLine::new(0.0, 1.0 / 336.6e9).unwrap(),
-        stall_share: None,
-        sm_stage: None,
-        step_round_trip: None,
-    });
-    assert!(
-        vk_near_parity.decode_dma(seismic::BackendName::Vulkan),
-        "Vulkan near-parity link where promotion reuse can pay off (2 * sm > h2d) must keep decode_dma enabled"
-    );
-
-    let mut vk_fast_sdma = with_side_linked.expert_bank().unwrap().clone();
-    vk_fast_sdma.prefill_stage = Some(crate::planning::PrefillStageRates {
-        h2d: magnitude_cost_model::ReadLine::new(0.0, 1.0 / 53.0e9).unwrap(),
-        sm_pull: magnitude_cost_model::ReadLine::new(0.0, 1.0 / 26.69e9).unwrap(),
-        vram: magnitude_cost_model::ReadLine::new(0.0, 1.0 / 336.6e9).unwrap(),
-        stall_share: None,
-        sm_stage: None,
-        step_round_trip: None,
-    });
-    assert!(
-        vk_fast_sdma.decode_dma(seismic::BackendName::Vulkan),
-        "discrete Vulkan must keep decode_dma enabled when h2d beats sm_pull"
     );
 }
 
@@ -1678,7 +1667,6 @@ fn a_bank_charges_every_allocation_of_its_layout() {
         + plan.resident_charge(plan.slots).unwrap()
         + plan.host_charge(0).unwrap()
         + plan.absent_demand().bytes()
-        + plan.shared_decode_stage_bytes().unwrap()
         + plan.slab_table_demand().unwrap().bytes();
     assert_eq!(plan.bytes().unwrap(), total);
     let records = (0..plan.layers().len()).map(|index| plan.banked_bytes(index).unwrap().into_iter().sum::<u64>());
@@ -1707,70 +1695,51 @@ fn a_banks_placed_words_grow_with_its_places() {
     assert!(plan.placed(places.checked_add(1).unwrap()).is_err(), "beyond the plan's places");
 }
 
-/// Fixed-lifetime `BankLayout::vram_stage` single-authority admission & sizing:
-/// - Missing measurements (`prefill_stage == None`) -> `None` (`0 B` charge, SM-pull),
-/// - Tight-VRAM (`slots < 32`, e.g. 12 GB RTX 3060) -> `None` (`0 B` charge),
-/// - RTX 5090 geometry (`50.1 GB/s` CE vs `50.6 GB/s` SM-pull, `1,640 GB/s` VRAM)
-///   -> admitted (`k = 1`, exact aligned bytes `<= slot_bytes()`, CE overlaps SM compute),
-/// - RTX 3090 geometry (`21.6 GB/s` CE vs `20.0 GB/s` SM-pull, `836 GB/s` VRAM)
-///   -> admitted (CE overlaps SM compute, freeing 95% of SM transfer time),
-/// - UMA (`vram ~= sm_pull`) or severely crippled CE -> rejected (`None`, `0 B` charge).
+/// Serial transfer and conversion must beat SM pull without relying
+/// on an unmeasured amount of concurrent compute.
 #[test]
-fn vram_stage_records_derives_from_link_plateau_and_residency_budget() {
+fn vram_stage_requires_measured_service_and_aligned_space() {
     use magnitude_cost_model::ReadLine;
     let ds4_expert_bytes = 3 * 3_041_280u64;
     let gen5_real = PrefillStageRates {
         h2d: ReadLine::new(20e-6, 1.0 / 50.12e9).unwrap(),
         sm_pull: ReadLine::new(0.0, 1.0 / 50.58e9).unwrap(),
         vram: ReadLine::new(0.0, 1.0 / 1640e9).unwrap(),
-        stall_share: StallShare::new(0.13),
-        sm_stage: None,
-        step_round_trip: None,
+        stall_share: StallShare::new(0.13).unwrap(),
     };
     let gen4_3090_real = PrefillStageRates {
         h2d: ReadLine::new(25e-6, 1.0 / 21.6e9).unwrap(),
         sm_pull: ReadLine::new(0.0, 1.0 / 20.0e9).unwrap(),
         vram: ReadLine::new(0.0, 1.0 / 836e9).unwrap(),
         // Measured RTX 3090 concurrent-DMA stall ratio (`1 - 0.0275 / 0.0400 = 0.3125`).
-        stall_share: StallShare::new(0.3125),
-        sm_stage: None,
-        step_round_trip: None,
+        stall_share: StallShare::new(0.3125).unwrap(),
     };
     let uma_like = PrefillStageRates {
         h2d: ReadLine::new(0.0, 1.0 / 400e9).unwrap(),
         sm_pull: ReadLine::new(0.0, 1.0 / 400e9).unwrap(),
         vram: ReadLine::new(0.0, 1.0 / 400e9).unwrap(),
-        stall_share: None,
-        sm_stage: None,
-        step_round_trip: None,
+        stall_share: StallShare::new(0.0).unwrap(),
     };
     let crippled_ce = PrefillStageRates {
         h2d: ReadLine::new(20e-6, 1.0 / 20.0e9).unwrap(),
         sm_pull: ReadLine::new(0.0, 1.0 / 50.0e9).unwrap(),
         vram: ReadLine::new(0.0, 1.0 / 1640e9).unwrap(),
-        stall_share: StallShare::new(0.50),
-        sm_stage: None,
-        step_round_trip: None,
+        stall_share: StallShare::new(0.50).unwrap(),
     };
-    assert!(
-        super::layout::prefill_stage_beats_sm_pull(gen5_real, ds4_expert_bytes, 124.0 / 384.0),
-        "Gen5 RTX 5090 CE DMA + VRAM convert must beat SM-pull even when isolated sm_pull ~= h2d"
-    );
-    assert!(
-        super::layout::prefill_stage_beats_sm_pull(gen4_3090_real, ds4_expert_bytes, 130.0 / 384.0),
-        "Gen4 RTX 3090 CE DMA + VRAM convert must beat SM-pull by freeing SM compute"
-    );
-    assert!(
-        !super::layout::prefill_stage_beats_sm_pull(uma_like, ds4_expert_bytes, 0.5),
-        "UMA geometry (vram ~= sm_pull) must reject CE staging"
-    );
-    assert!(
-        !super::layout::prefill_stage_beats_sm_pull(crippled_ce, ds4_expert_bytes, 0.5),
-        "severely slower/contended CE must reject CE staging"
-    );
+    for rates in [gen5_real, gen4_3090_real, uma_like, crippled_ce] {
+        assert!(!super::layout::prefill_stage_beats_sm_pull(rates, ds4_expert_bytes));
+    }
+    // The old gate credited 7 s of freed SM time a second time.
+    let slower = PrefillStageRates {
+        h2d: ReadLine::new(0.0, 12.0).unwrap(),
+        vram: ReadLine::new(0.0, 1.5).unwrap(),
+        sm_pull: ReadLine::new(0.0, 10.0).unwrap(),
+        stall_share: StallShare::new(0.0).unwrap(),
+    };
+    assert!(!super::layout::prefill_stage_beats_sm_pull(slower, 1));
     // Degenerate `>= 1.0` / non-finite values are unrepresentable in `StallShare`
     // and rejected by `prefill_stage_rates_of`.
-    for bad_stall in [1.0, 1.5, f64::NAN, f64::INFINITY] {
+    for bad_stall in [-0.1, 1.0, 1.5, f64::NAN, f64::INFINITY] {
         assert!(StallShare::new(bad_stall).is_none(), "bad stall_share={bad_stall} must be rejected");
     }
     // Guard against inverting `ExecutorCosts::weight_rate` (bytes/sec -> seconds/byte):
@@ -1779,17 +1748,18 @@ fn vram_stage_records_derives_from_link_plateau_and_residency_budget() {
     let mut synth_figures = crate::assessment::synthetic::streamed_figures();
     synth_figures.transfer = Some(gen5_real.h2d);
     synth_figures.sm_pull_bulk = Some(gen5_real.sm_pull);
+    assert!(crate::planning::prefill_stage_rates_of(&synth_costs, &synth_figures).is_none());
     synth_figures.transfer_stall_share = Some(0.10);
     let derived = crate::planning::prefill_stage_rates_of(&synth_costs, &synth_figures)
         .expect("synthetic measured rates derive PrefillStageRates");
-    assert_eq!(derived.stall_share, StallShare::new(0.10));
+    assert_eq!(derived.stall_share, StallShare::new(0.10).unwrap());
     let mut bad_figures = synth_figures;
     bad_figures.transfer_stall_share = Some(1.0);
     assert!(crate::planning::prefill_stage_rates_of(&synth_costs, &bad_figures).is_none());
     let expected_bps = synth_costs.weight_rate(
         seismic::measure::pricing::Storage::Device,
         seismic::Element::bf16(),
-    );
+    ).expect("synthetic BF16 bandwidth");
     assert!(
         (derived.vram.seconds_per_byte() - 1.0 / expected_bps).abs() < 1e-18,
         "vram rate must be 1 / weight_rate ({}), got {}",
@@ -1801,11 +1771,9 @@ fn vram_stage_records_derives_from_link_plateau_and_residency_budget() {
     // H2D so launch overhead does not dominate the tiny fixture record size.
     let gen5_fixture = PrefillStageRates {
         h2d: ReadLine::new(0.0, 1.0 / 50.12e9).unwrap(),
-        sm_pull: ReadLine::new(0.0, 1.0 / 50.58e9).unwrap(),
+        sm_pull: ReadLine::new(0.0, 1.0 / 26.4e9).unwrap(),
         vram: ReadLine::new(0.0, 1.0 / 1640e9).unwrap(),
-        stall_share: StallShare::new(0.13),
-        sm_stage: None,
-        step_round_trip: None,
+        stall_share: StallShare::new(0.13).unwrap(),
     };
     let base_large = ExpertBankPlan {
         places: 4,
@@ -1827,9 +1795,9 @@ fn vram_stage_records_derives_from_link_plateau_and_residency_budget() {
     // Missing measurements NEVER admit vram_stage (0 B charge, SM-pull).
     assert!(cuda_unmeasured.vram_stage_half_bytes().unwrap().is_none());
     assert!(cuda_unmeasured.layout().unwrap().vram_stage.is_none());
-    // Tight-VRAM (`slots < 32`) NEVER allocates vram_stage even with fast rates.
-    assert!(cuda_tight.vram_stage_half_bytes().unwrap().is_none());
-    assert!(cuda_tight.layout().unwrap().vram_stage.is_none());
+    // A small slot count alone says nothing about available aligned space.
+    assert_eq!(cuda_tight.vram_stage_half_bytes().unwrap().is_some(),
+               cuda_tight.layout().unwrap().vram_stage.is_some());
     // UMA geometry (`vram ~= sm_pull`) cleanly selects 0 B SM-pull fallback.
     assert!(cuda_uma.vram_stage_half_bytes().unwrap().is_none());
     assert!(cuda_uma.layout().unwrap().vram_stage.is_none());
@@ -1892,8 +1860,8 @@ fn layers_of_different_expert_counts_size_their_records_by_their_own() {
     assert_eq!((plan.committed_records(0), plan.committed_records(1)), (expected_g0, expected_g1));
     assert!(!plan.whole() && bank_of(&[2, 1], plan.max_slots(), |layer| experts[layer], RecordForm::Up).whole());
     let shape = |layer, part| plan.part_shape(layer, part).unwrap().1;
-    assert_eq!(shape(0, BankPart::SlotMap), [240, constants::MAP_WORDS]);
-    assert_eq!(shape(0, BankPart::Map), [240 + 496, constants::MAP_WORDS]);
+    assert_eq!(shape(0, BankPart::SlotMap), [240, PlacementRow::WORDS]);
+    assert_eq!(shape(0, BankPart::Map), [240 + 496, PlacementRow::WORDS]);
     assert_eq!(shape(1, BankPart::GroupReads), [496]);
     assert_eq!(shape(0, BankPart::ScratchFlags), [496]);
     assert_eq!(shape(2, BankPart::Scratch { kind: RoutedTensor::Up })[0], 304);
@@ -1953,7 +1921,7 @@ fn cpu_site_host_demand_accounts_norm_weights_and_flight_buffers() {
     layers[0].expert_output_norm = true;
     let flight = normed.site_slots();
     let hidden = normed.groups()[layers[0].group].record.down.matrix[0];
-    let entries = VERIFY_ROWS * layers[0].selected;
+    let entries = magnitude_kernels::entries::constants::VERIFY_ROWS * layers[0].selected;
     let expected_host_4 = layers[0].experts * hidden * 4
         + flight * entries * hidden * 4
         + flight * 4 * entries * 4;
@@ -1963,7 +1931,7 @@ fn cpu_site_host_demand_accounts_norm_weights_and_flight_buffers() {
         normed.groups().to_vec(),
         BankLayers::new(layers).unwrap(),
         None,
-        VERIFY_ROWS,
+        magnitude_kernels::entries::constants::VERIFY_ROWS,
     )
     .unwrap();
     normed.structured = structured;
@@ -1999,13 +1967,13 @@ fn cpu_site_host_demand_accounts_norm_weights_and_flight_buffers() {
 #[test]
 fn scratch_rounds_deliver_every_expert() {
     let plan = bank(&[4], 64);
-    assert_eq!(plan.staging_records(), (VERIFY_ROWS * 8).min(256) + PATHS.ahead);
+    assert_eq!(plan.staging_records(), (magnitude_kernels::entries::constants::VERIFY_ROWS * 8).min(256) + PATHS.ahead);
     assert_eq!(plan.round_records(), 64);
     assert_eq!(plan.rounds(), 4);
     let table = plan.binding(0).unwrap().words.scratch();
-    assert_eq!(table.lanes(), constants::ROUND_LANE(4));
-    assert_eq!(table.width(), constants::SCRATCH_SLOT);
-    assert_eq!(table.lane(1, constants::ROUND_LANE(3)), (table.lanes() + constants::ROUND_LANE(3)) * table.width());
+    assert_eq!(table.lanes(), ScratchRequest::round(4));
+    assert_eq!(table.width(), ScratchRequest::WORDS);
+    assert_eq!(table.lane(1, ScratchRequest::round(3)), (table.lanes() + ScratchRequest::round(3)) * table.width());
 }
 
 /// Every placed part's instances begin at whole u64s at any count of
@@ -2066,7 +2034,7 @@ fn windowed_scratch_bounds_lending_and_layout() {
     assert_eq!(full.window_rounds(), widest.div_ceil(round));
     assert_eq!(full.rounds(), full.window_rounds());
     assert_eq!(full.layer_window(0), widest);
-    assert_eq!(full.expert_list_words(), constants::LIST_ENTRY(widest));
+    assert_eq!(full.expert_list_words(), TransferList::entry(widest));
     assert_eq!(windowed(&full, widest).unwrap(), full);
 
     assert!(windowed(&full, round - 1).is_err());
@@ -2080,7 +2048,7 @@ fn windowed_scratch_bounds_lending_and_layout() {
     assert_eq!(win.window_rounds(), 1);
     assert_eq!(win.rounds(), p);
     assert_eq!(win.layer_window(0), w);
-    assert_eq!(win.expert_list_words(), constants::LIST_ENTRY(w));
+    assert_eq!(win.expert_list_words(), TransferList::entry(w));
     assert!(win.prompt_records(0) < full.prompt_records(0));
     assert!(win.least_records(0) < full.least_records(0));
     assert!(win.lent(0) < full.lent(0));
@@ -2126,7 +2094,7 @@ fn a_banks_staging_and_reserve_are_its_priced_paths() {
 /// `Census::new` does not panic.
 #[test]
 fn layers_with_different_shared_down_quants_get_distinct_routed_kinds_in_census() {
-    use magnitude_cost_model::{Census, Kind, LaunchCounts, LayerCall, RoutedCall};
+    use magnitude_cost_model::{Census, Launches, StepLaunches, LayerCall, RoutedCall};
     use seismic::measure::pricing::{Bytes, Format, Work};
 
     let mut plan = bank(&[2], 64);
@@ -2151,17 +2119,16 @@ fn layers_with_different_shared_down_quants_get_distinct_routed_kinds_in_census(
     let decode_rows = 1u64;
     let call = |format: &'static str, bytes: u64, layer: usize| {
         (
-            Kind {
-                work: Work {
-                    weights: vec![Bytes { format: Format(format), bytes }],
-                    ..Work::default()
-                },
-                launches: LaunchCounts::new(vec![Ok(1); decode_rows as usize]),
+            Work {
+                weights: vec![Bytes { format: Format(format), bytes }],
+                ..Work::default()
             },
             Some(LayerCall::Routed(RoutedCall { kind: kinds[layer], layer })),
         )
     };
-    let census = Census::new([call("q4k", 1024, 0), call("q6k", 1536, 1)], 0, decode_rows);
+    let counts = [(kinds[0], 1), (kinds[1], 1)];
+    let launches = Launches::for_classes(decode_rows, [1], move |_| Ok(StepLaunches { total: 2, routed: counts.into() }));
+    let census = Census::new([call("q4k", 1024, 0), call("q6k", 1536, 1)], 0, launches);
     assert_eq!(census.kinds().len(), 2);
 }
 
@@ -2248,14 +2215,7 @@ fn target_and_draft_bank(target_layers: usize, draft_layers: usize, paths: BankP
     )
     .unwrap();
     plan.blocks = size_pool_blocks(structured.granules(), plan.allocations).unwrap();
-    plan.residency = ResidencyOrder::default_for(
-        structured.groups(),
-        structured.layers(),
-        plan.decode_rows(),
-        plan.head_steps,
-        HostTier::Linked.placer(),
-        plan.tier_copy_dma(),
-    );
+    plan.residency = ResidencyOrder::default_for(structured.groups(), structured.layers());
     plan.structured = structured;
     plan.paths = paths;
     plan
@@ -2369,7 +2329,6 @@ fn draft_only_staging_pools_and_host_records_omit_hint_records() {
 ///    reclaims duplicate Host RAM without under-covering any expert.
 #[test]
 fn unified_marginal_residency_matches_optimal_2d_split_on_rtx5090_and_m5_pro() {
-    use magnitude_cost_model::MissModel;
 
     // Build DS4 + DSpark geometry:
     //   Group 0 (target): 40 layers, E=384, K=6, ~8.80 MB/record
@@ -2400,8 +2359,8 @@ fn unified_marginal_residency_matches_optimal_2d_split_on_rtx5090_and_m5_pro() {
         plan
     };
 
-    let target_model = MissModel::of(384, 6);
-    let draft_model = MissModel::of(128, 6);
+    let target_model = SkewedTrace::new(384, 6);
+    let draft_model = SkewedTrace::new(128, 6);
     let round_miss_seconds = |v_t: u64, v_d: u64, b_t: f64, b_d: f64, s_t: f64, s_d: f64, decode_rows: u64| -> f64 {
         let r_t = decode_rows as f64;
         let r_d = decode_rows.saturating_sub(1).max(1) as f64;
@@ -2849,7 +2808,7 @@ fn banked_mtp_head_sizes_routing_records_for_max_head_steps() {
 ///    - `landing_records()` and `host_records(0, 0)` hold at least `min(E, VERIFY_ROWS * K)`
 ///      records so a floor-sized host tier never deadlocks on a `M = 16` short prompt.
 ///    - `RegionWords::sites == plan.site_slots() == flights.steps(15) == 30`, matching
-///      `SiteTable` and `Parks::publications` so 15 chained `DraftDecode` steps in flight
+///      the CPU worker cells so 15 chained `DraftDecode` steps in flight
 ///      never clobber earlier steps' publication slots.
 #[test]
 fn class_wide_hard_capacities_hold_for_short_prompts_and_chained_head_steps() {
@@ -2858,8 +2817,8 @@ fn class_wide_hard_capacities_hold_for_short_prompts_and_chained_head_steps() {
     let words_of = |(_, extents): (seismic::Element, Vec<u64>)| extents.iter().product::<u64>();
 
     for selected in [6u64, 10] {
-        let max_distinct = (VERIFY_ROWS * selected).min(256);
-        let expected_landing_words = magnitude_kernels::constants::LANDING_ENTRY(VERIFY_ROWS * selected);
+        let max_distinct = (magnitude_kernels::entries::constants::VERIFY_ROWS * selected).min(256);
+        let expected_landing_words = LandingEntry::entry(magnitude_kernels::entries::constants::VERIFY_ROWS * selected);
         let with_selected = |plan: &ExpertBankPlan| {
             let mut layers: Vec<BankLayer> = plan.layers().to_vec();
             for layer in &mut layers {
@@ -2874,10 +2833,10 @@ fn class_wide_hard_capacities_hold_for_short_prompts_and_chained_head_steps() {
             let (_, _, groups, _) = plan.structured.into_parts();
             plan.structured = conveyor::Structured::new(selected, host, groups, layers, None, 1).unwrap();
             assert_eq!(plan.decode_rows(), 1);
-            assert_eq!(plan.table_choices(), VERIFY_ROWS * selected);
+            assert_eq!(plan.table_choices(), magnitude_kernels::entries::constants::VERIFY_ROWS * selected);
 
             let binding = plan.binding(0).unwrap();
-            assert_eq!(binding.words.choices, VERIFY_ROWS * selected);
+            assert_eq!(binding.words.choices, magnitude_kernels::entries::constants::VERIFY_ROWS * selected);
             assert_eq!(binding.words.landing_words(), expected_landing_words);
             assert_eq!(words_of(plan.part_shape(0, BankPart::LandingList).unwrap()), expected_landing_words);
 
@@ -2935,10 +2894,10 @@ fn class_wide_hard_capacities_hold_for_short_prompts_and_chained_head_steps() {
         assert_eq!(linked.decode_rows(), 1);
         assert_eq!(linked.demand_records(), selected);
         assert!(
-            linked.landing_records() >= VERIFY_ROWS * selected,
+            linked.landing_records() >= magnitude_kernels::entries::constants::VERIFY_ROWS * selected,
             "K={selected}: landing_records {} < {}",
             linked.landing_records(),
-            VERIFY_ROWS * selected,
+            magnitude_kernels::entries::constants::VERIFY_ROWS * selected,
         );
         assert!(
             linked.host_records(0, 0) >= max_distinct + linked.host_lent(0),
@@ -2950,16 +2909,9 @@ fn class_wide_hard_capacities_hold_for_short_prompts_and_chained_head_steps() {
         let binding = linked.binding(0).unwrap();
         assert_eq!(linked.site_slots(), FlightDepth::PIPELINED.steps(15));
         assert_eq!(binding.words.sites, 30);
-        assert_eq!(binding.words.site().slots(), 30);
-        assert_eq!(linked.part_shape(0, BankPart::SiteTable).unwrap().1[0], 30);
-        assert_eq!(linked.part_shape(0, BankPart::SiteRows).unwrap().1[0], 30);
-        assert_eq!(linked.part_shape(0, BankPart::SiteOutput).unwrap().1[0], 30);
-
-        // 15 chained `DraftDecode` steps in flight map to 15 distinct publication slots
-        // (`step % 30`) with zero clobbering.
-        let slots = binding.words.site().slots();
+        let slots = binding.words.sites;
         let used: std::collections::BTreeSet<u64> = (1..=15).map(|step| step % slots).collect();
-        assert_eq!(used.len(), 15, "15 chained head steps must occupy 15 distinct site/publication slots");
+        assert_eq!(used.len(), 15, "15 chained head steps must occupy 15 distinct site worker slots");
     }
 }
 
@@ -2978,7 +2930,9 @@ fn shared_physical_stacks_allocate_p_stacks_and_share_homes_across_visits() {
     let looped_layers = vec![
         BankLayer { scope: sub(0), physical_stack: 0, ..rep0.clone() },
         BankLayer { scope: sub(1), physical_stack: 1, ..rep1.clone() },
-        BankLayer { scope: sub(2), physical_stack: 0, ..rep0 },
+        // Visit 2 uses the same records as visit 0, with a different
+        // consumer of the per-expert values.
+        BankLayer { scope: sub(2), physical_stack: 0, accepts_cpu_sum: false, ..rep0 },
         BankLayer { scope: sub(3), physical_stack: 1, ..rep1 },
     ];
     let layers = BankLayers::new(looped_layers).expect("valid looped BankLayers");
@@ -2996,12 +2950,20 @@ fn shared_physical_stacks_allocate_p_stacks_and_share_homes_across_visits() {
         record: base.groups()[0].record,
         layers: NonEmpty::new(vec![0, 1]).unwrap(),
     }];
-    let structured = conveyor::Structured::new(8, HostTier::Linked, groups, layers, None, VERIFY_ROWS).unwrap();
+    let structured = conveyor::Structured::new(8, HostTier::Linked, groups, layers, None, magnitude_kernels::entries::constants::VERIFY_ROWS).unwrap();
     let allocations = seismic::NativeAllocations::EXACT;
     let blocks = size_pool_blocks(structured.granules(), allocations).unwrap();
     let looped = ExpertBankPlan { structured, blocks, ..base.clone() };
 
     assert_eq!(looped.num_stacks(), 2);
+    assert!(looped.sited(0) && !looped.sited(2));
+    assert!(looped.clone().with_sites(vec![LayerSite::Served; 4]).is_err());
+    let mut verdicts = vec![LayerSite::Served; 4];
+    verdicts[2] = LayerSite::Unserved;
+    let admitted = looped.clone().with_sites(verdicts).unwrap();
+    assert!(admitted.binding(0).unwrap().cpu_site);
+    assert!(!admitted.binding(2).unwrap().cpu_site);
+
     assert_eq!(looped.home(0), looped.home(2), "shared visits map to the same home");
     assert_eq!(looped.home(1), looped.home(3), "shared visits map to the same home");
     assert_ne!(looped.home(0), looped.home(1));
@@ -3100,7 +3062,7 @@ fn multi_group_raw_slots_exceeding_target_experts_reports_actual_target_vram_slo
         groups,
         BankLayers::new(layers_vec).unwrap(),
         None,
-        VERIFY_ROWS,
+        magnitude_kernels::entries::constants::VERIFY_ROWS,
     )
     .unwrap();
 
@@ -3135,7 +3097,7 @@ fn multi_group_raw_slots_exceeding_target_experts_reports_actual_target_vram_slo
 
     let experts: Vec<u64> = plan.layers().iter().map(|l| l.experts).collect();
     let lines: std::sync::Arc<[ExpertLines]> = vec![ExpertLines::reference(1_000_000); experts.len()].into();
-    let streamed = StreamedLayers::new(experts, 8, lines);
+    let streamed = StreamedLayers::uniform_top_k(experts, 8, lines);
 
     let held = plan.held_slots(raw_slots, host_slots);
     let held_runtime = plan.held_slots_runtime(raw_slots, host_slots);
@@ -3177,12 +3139,11 @@ fn multi_group_raw_slots_exceeding_target_experts_reports_actual_target_vram_slo
 /// A banked load with a separate drafter (`own_history == false`, e.g. DSpark
 /// or DFlash) sets `fronts_target() == true` and `chains_front() == false`,
 /// copies token rows for `kept_guesses` without keeping host token rows for
-/// `guess_chain`, and certifies target entry graphs with `kept_guesses` bound.
+/// `guess_chain`, and reserves their whole row class independently of selection width.
 #[test]
 fn banked_separate_drafter_fronts_target_without_chaining() {
     use crate::planning::fixtures::{LIMITS, qwen4exp_fixture_definition_of, streamed_experts_manifest};
     use crate::planning::weights::HeadWeightsPlan;
-    use crate::programs::native_target_graph::checked_entry_graph_storage;
 
     let definition = qwen4exp_fixture_definition_of(2, 16);
     let manifest = streamed_experts_manifest(&definition);
@@ -3214,8 +3175,7 @@ fn banked_separate_drafter_fronts_target_without_chaining() {
 
     // 2. Banked separate drafter (`own_history == false`, e.g. DSpark / DFlash):
     //    fronts_target == true, chains_front == false, copies_token_rows == true,
-    //    keeps_token_rows unchanged from plain, and target entry graph seals
-    //    cleanly with `kept_guesses` bound.
+    //    keeps_token_rows unchanged from plain.
     let mut separate = plain.clone();
     separate.head = Some(HeadWeightsPlan {
         weights: Vec::new(),
@@ -3230,8 +3190,26 @@ fn banked_separate_drafter_fronts_target_without_chaining() {
         plain.keeps_token_rows(),
         "banked separate drafter must not force keeps_token_rows for guess_chain"
     );
-    checked_entry_graph_storage(backend, &separate, &definition.decoder, 8, true)
-        .expect("target entry graph for banked separate drafter must seal with kept_guesses bound");
+    // Fronting does not change the target weights. Exercise their actual
+    // decoder projection with fewer selected rows than input token rows.
+    let codec = magnitude_state::KvCodec::Dense;
+    let plan = plain.program_plan(&definition, codec).unwrap();
+    let limits = crate::ResourceLimits { max_selected_rows: 2, ..LIMITS };
+    let state = crate::ResourcePlanner::state_plan(
+        &definition,
+        &plain,
+        crate::PlannedMethod::Plain,
+        codec,
+        limits,
+        crate::ResourceCapacity {
+            domain_bytes: 16 * 1024 * 1024 * 1024,
+            tensor_operations: crate::TensorOperations::Absent,
+            allocations: seismic::NativeAllocations::EXACT,
+        },
+    ).unwrap();
+    let charge = crate::planning::target_charge(&definition, &separate, plan.target(), &state, limits)
+        .expect("banked target accepts front rows without an embedded head");
+    assert_eq!(charge.output.upload, 4 * limits.max_launch_rows as u64);
 
     // 3. Banked embedded head (`own_history == true`): both fronts_target and chains_front.
     let mut embedded = plain.clone();
@@ -3552,13 +3530,9 @@ fn strix_halo_windows_unified_bank_places_in_device_local_heap_first() {
     );
 }
 
-/// `ExpertBankPlan::decode_dma` must follow immutable load-time `resident`
-/// authority (`!self.resident`), never mutable `!self.whole()`: when post-upload
-/// `claim_bank_growth` (`with_load_slots`) grows a streamed CUDA bank to
-/// `max_slots`, `decode_dma(Cuda)` stays `true` so `ExpertBank::open` still
-/// starts `DecodeReactor` matching graphs already sealed before import.
+/// A streamed bank can grow whole without changing its original import mode.
 #[test]
-fn decode_dma_tracks_resident_flag_across_load_growth() {
+fn streamed_import_allows_home_views_after_load_growth() {
     use crate::planning::fixtures::{LIMITS, qwen4exp_fixture_definition_of, streamed_experts_manifest};
 
     let definition = qwen4exp_fixture_definition_of(2, 32);
@@ -3583,15 +3557,12 @@ fn decode_dma_tracks_resident_flag_across_load_growth() {
         mapped_bank: false,
     };
 
-    // Whole resident bank (`with_whole_expert_bank`) sets `resident == true` and
-    // keeps `decode_dma` disabled on all backends.
     let whole = resident
         .with_whole_expert_bank(&definition, None, 1, FlightDepth::PIPELINED, substrate)
         .unwrap();
     let whole_bank = whole.expert_bank().unwrap();
     assert!(whole_bank.resident);
     assert!(whole_bank.whole());
-    assert!(!whole_bank.decode_dma(backend));
 
     // A streamed bank planned below max_slots has `resident == false`.
     let floor = whole_bank.floor();
@@ -3601,21 +3572,11 @@ fn decode_dma_tracks_resident_flag_across_load_growth() {
     let floor_bank = streamed.expert_bank().unwrap();
     assert!(!floor_bank.resident);
     assert!(!floor_bank.whole());
-    assert!(floor_bank.decode_dma(backend));
-    assert!(!floor_bank.decode_dma(seismic::BackendName::Cpu));
-
-    // Post-upload `claim_bank_growth` (`with_load_slots`) grows `slots` to
-    // `max_slots` while preserving `resident == false`: `decode_dma(Cuda)`
-    // must remain `true` so `DecodeReactor` starts and matches sealed graphs.
     let floor_may_hold_homes = floor_bank.may_hold_homes();
     let grown = streamed.clone().with_load_slots(max_slots, 0).unwrap();
     let grown_bank = grown.expert_bank().unwrap();
     assert!(grown_bank.whole(), "grown bank holds every expert in VRAM");
     assert!(!grown_bank.resident, "with_load_slots preserves streamed import authority");
-    assert!(
-        grown_bank.decode_dma(backend),
-        "decode_dma(Cuda) must stay true after with_load_slots grows to max_slots"
-    );
     assert!(
         floor_may_hold_homes && grown_bank.may_hold_homes(),
         "elastic bank with ceiling == max_slots must allow home views across load growth"
@@ -3630,12 +3591,9 @@ fn decode_dma_tracks_resident_flag_across_load_growth() {
     }
 }
 
-/// On Windows WDDM (`wddm == true`), a non-resident `Placer::Tier` bank on
-/// both CUDA and Vulkan disables unified `decode_dma` while keeping prefill
-/// `tier_copy_dma()` enabled; Linux and Windows TCC (`wddm == false`) keep
-/// both enabled.
+/// Prefill side-queue transfers are available on both WDDM and TCC.
 #[test]
-fn wddm_disables_cuda_and_vulkan_decode_dma_while_keeping_tier_copy_dma() {
+fn prefill_tier_copy_enabled_on_wddm_and_tcc() {
     use crate::planning::fixtures::{LIMITS, qwen4exp_fixture_definition_of, streamed_experts_manifest};
 
     let definition = qwen4exp_fixture_definition_of(2, 32);
@@ -3669,10 +3627,6 @@ fn wddm_disables_cuda_and_vulkan_decode_dma_while_keeping_tier_copy_dma() {
         assert!(!wddm_bank.resident);
         assert!(wddm_bank.substrate().wddm);
         assert!(
-            !wddm_bank.decode_dma(backend),
-            "Windows WDDM must disable unified decode_dma on streamed {backend:?} banks"
-        );
-        assert!(
             wddm_bank.tier_copy_dma(),
             "Windows WDDM must keep prefill tier_copy_dma enabled on {backend:?}"
         );
@@ -3685,10 +3639,6 @@ fn wddm_disables_cuda_and_vulkan_decode_dma_while_keeping_tier_copy_dma() {
         assert_eq!(non_wddm_bank.placer(), Placer::Tier);
         assert!(!non_wddm_bank.resident);
         assert!(!non_wddm_bank.substrate().wddm);
-        assert!(
-            non_wddm_bank.decode_dma(backend),
-            "Linux and Windows TCC (wddm == false) must keep unified decode_dma enabled on {backend:?}"
-        );
         assert!(non_wddm_bank.tier_copy_dma());
     }
 }
@@ -3975,17 +3925,9 @@ fn radeon_780m_3heap_unmapped_carveout_uses_device_only_bank_and_upload_conveyor
     assert!(bank.tables.is_empty());
 }
 
-/// Regression for Issue #355: single-owner `ExpertBankPlan::launches_routed_round`
-/// and `prefill_gpu_rounds` must match runtime dispatch:
-/// - Discrete Vulkan with `tier_copy_dma` never launches `routed_round` (host
-///   repacks into `HostTier` + async DMA; `OnceStage::Fill` is skipped).
-/// - Discrete CUDA with `tier_copy_dma` launches non-spinning GPU `routed_round`
-///   (`PrefillConverter`) while `!whole()`.
-/// - Whole banks never launch `routed_round`.
-/// - Non-`tier_copy_dma` streamed banks (unified / single-queue) launch
-///   `routed_round` via `OnceStage::Fill` (`prefill_gpu_rounds == false`).
+/// Check the fill stream eligibility against placement and residency.
 #[test]
-fn launches_routed_round_matches_runtime_dispatch_single_owner() {
+fn cuda_prefill_conversion_requires_streamed_tiered_side_queue() {
     use crate::planning::fixtures::{qwen4exp_fixture_definition, streamed_experts_manifest};
     let definition = qwen4exp_fixture_definition();
     let manifest = streamed_experts_manifest(&definition);
@@ -4017,8 +3959,7 @@ fn launches_routed_round_matches_runtime_dispatch_single_owner() {
         .unwrap();
     let bank = discrete_vulkan.expert_bank().unwrap();
     assert!(bank.tier_copy_dma() && !bank.whole());
-    assert!(!bank.launches_routed_round(), "discrete Vulkan tier_copy_dma must never launch routed_round");
-    assert!(!bank.prefill_gpu_rounds());
+    assert!(!bank.uses_cuda_prefill_conversion());
 
     let discrete_cuda = resident
         .clone()
@@ -4037,8 +3978,7 @@ fn launches_routed_round_matches_runtime_dispatch_single_owner() {
         .unwrap();
     let bank = discrete_cuda.expert_bank().unwrap();
     assert!(bank.tier_copy_dma() && !bank.whole());
-    assert!(bank.launches_routed_round(), "discrete CUDA tier_copy_dma must launch routed_round");
-    assert!(bank.prefill_gpu_rounds());
+    assert!(bank.uses_cuda_prefill_conversion());
 
     let whole_slots = bank.layers()[0].experts;
     let whole_cuda = resident
@@ -4062,8 +4002,7 @@ fn launches_routed_round_matches_runtime_dispatch_single_owner() {
         .unwrap();
     let bank = whole_cuda.expert_bank().unwrap();
     assert!(bank.whole());
-    assert!(!bank.launches_routed_round(), "whole bank must never launch routed_round");
-    assert!(!bank.prefill_gpu_rounds());
+    assert!(!bank.uses_cuda_prefill_conversion());
 
     let single_queue_vulkan = resident
         .with_expert_bank_at_floor(
@@ -4081,6 +4020,144 @@ fn launches_routed_round_matches_runtime_dispatch_single_owner() {
         .unwrap();
     let bank = single_queue_vulkan.expert_bank().unwrap();
     assert!(!bank.tier_copy_dma() && !bank.whole());
-    assert!(bank.launches_routed_round(), "non-tier_copy_dma streamed bank launches OnceStage::Fill routed_round");
-    assert!(!bank.prefill_gpu_rounds());
+    assert!(!bank.uses_cuda_prefill_conversion());
+}
+
+#[test]
+fn full_at_load_does_not_freeze_an_elastic_bank_at_home() {
+    let mut elastic = bank(&[4], 256);
+    elastic.resident = true;
+    assert!(elastic.whole());
+    assert!(elastic.floor() < elastic.slots);
+    assert!(!elastic.fixed_homes());
+    assert!(!elastic.binding(0).unwrap().resident);
+    let rows = elastic.admitted_prefill_rows(512);
+    assert!(rows > 0);
+    let padded = magnitude_batching::row_class(rows).unwrap() as u64;
+    assert!((padded * 8).min(256) <= elastic.least_records(0));
+}
+
+/// Exhaust the two-phase, physical-granule problem independently of the
+/// search and verify every tied witness through its installed path.
+#[test]
+fn residency_frontier_preserves_all_nested_grants_and_ties() {
+    use magnitude_cost_model::{BankPrices, ExpertLines, FormSeconds, HeldSlots, PassLayers, WorkloadRates};
+    use std::collections::BTreeSet;
+
+    let bank = bank_of(&[4, 4], 16, |_| 16, RecordForm::Gated);
+    let costs = crate::assessment::synthetic::costs();
+    let mut floors = [0u64; 2];
+    for (g, f) in floors.iter_mut().enumerate() {
+        *f = (0..=16).rev().find(|&v| 4 * v <= bank.least_records(g)).unwrap();
+    }
+    assert!(floors.iter().all(|&v| v < 16));
+    let charge = |v: [u64; 2]| bank.pooled_charge_for(bank.blocks(), |g| {
+        (4 * v[g]).max(bank.least_records(g)) - bank.lent(g)
+    }).unwrap();
+    let points = (floors[0]..=16).flat_map(|x| (floors[1]..=16).map(move |y| [x, y])).collect::<Vec<_>>();
+    let partial = charge([floors[0] + 1, floors[1] + 1]);
+    let limit = charge([floors[0] + 2, floors[1] + 2]);
+    assert!(charge(floors) < partial && partial < limit);
+    // A declared zero frequency is an exact indifference control. All
+    // distinct assignments, including inactive-service ties, must survive.
+    for frequency in [0., 1.] {
+        let mut rates = WorkloadRates::prior(0.012, 100., 512., 0.1);
+        rates.decode_steps_per_s *= frequency;
+        rates.requests_per_s *= frequency;
+        let crate::assessment::Priced::Measured(pass) = crate::assessment::expert_pass(&bank, &costs).unwrap() else {
+            panic!("synthetic costs price pass");
+        };
+        let routed = PassLayers::of(&pass, [16; 8], 8);
+        let layers = bank.streamed_layers(vec![ExpertLines::reference(1_000_000); 8].into());
+        let prices = BankPrices::new(layers, pass, routed, 1, LINE,
+            FormSeconds { resident: 0.01, streamed: 0.012 }, rates, 256, 512, 8);
+        let mut best = f64::INFINITY;
+        let mut expected = BTreeSet::new();
+        for &d in &points {
+            if charge(d) > limit { continue; }
+            let at = |v: [u64; 2]| HeldSlots::per_layer((0..8).map(|i| (v[i / 4] as usize, (16 - v[i / 4]) as usize)).collect());
+            let step = prices.step_seconds(&at(d));
+            for &p in &points {
+                if p[0] > d[0] || p[1] > d[1] || charge(p) > partial || (charge(d) <= partial && p != d) {
+                    continue;
+                }
+                let score = rates.decode_steps_per_s * step + rates.requests_per_s * prices.prompt_seconds(2, &at(p));
+                if score < best { expected.clear(); best = score; }
+                if score == best { expected.insert((d, p)); }
+            }
+        }
+        if frequency == 0. { assert!(expected.len() > 2); }
+        let solve = |budget| bank.residency_frontier(budget, partial, u64::MAX, u64::MAX, &prices, 2, 0., 0., |_| Ok(true)).unwrap();
+        let frontier = solve(limit);
+        assert_eq!(frontier.best_seconds(), Some(best));
+        let mut actual = BTreeSet::new();
+        for choice in frontier.choices() {
+            let plan = bank.with_residency(&choice, limit).unwrap();
+            let vector = |s| [plan.group_vram_slots(0, s), plan.group_vram_slots(1, s)];
+            let d = vector(plan.slots);
+            let p = vector(plan.prefill_slots());
+            assert!(actual.insert((d, p)));
+            assert_eq!(plan.resident_charge(plan.slots).unwrap(), charge(d));
+            assert_eq!(plan.resident_charge(plan.prefill_slots()).unwrap(), charge(p));
+            assert_eq!(plan.host_cap, Some(16));
+            let counts = plan.counts().unwrap();
+            let shape = crate::experts::derived::BankShape::new(
+                plan.tier_block_bytes(BankTier::Bank), counts.floor(), plan.ceiling, plan.ceiling,
+            );
+            for (room, anchor) in [(limit, plan.slots), (partial, plan.prefill_slots())] {
+                let target = crate::experts::derived::target_slots(
+                    room - counts.resident_charge(counts.floor()), &shape, &|s| counts.resident_charge(s),
+                );
+                assert_eq!(target, anchor);
+                let last = (plan.floor()..=plan.ceiling).rev().find(|&s| plan.resident_charge(s).unwrap() <= room);
+                assert_eq!(last, Some(anchor));
+            }
+        }
+        assert_eq!(actual, expected);
+        assert!(solve(charge(floors) - 1).choices().next().is_none());
+
+        // Whole decode retires every tier slot. A subsequent prompt can
+        // keep live growth rights, but cannot spend a future host fill.
+        let whole = bank.residency_frontier(
+            charge([16,16]), partial, u64::MAX, u64::MAX, &prices, 2, 0., 0., |d| Ok(d.whole()),
+        ).unwrap();
+        let selected = whole.choices().next().expect("whole decode admitted");
+        let installed = bank.with_residency(&selected, charge([16,16])).unwrap();
+        assert_eq!(installed.host_slots, 0);
+        assert!(installed.whole() && installed.prefill_slots() < installed.slots);
+        let prompt = installed.held_slots_runtime(installed.prefill_slots(), 0);
+        let score = rates.decode_steps_per_s * prices.step_seconds(&HeldSlots::bank(16))
+            + rates.requests_per_s * prices.prompt_seconds(2, &prompt);
+        assert_eq!(whole.best_seconds(), Some(score));
+    }
+}
+
+/// The full product has over 10^24 vectors. Positive service advantage at
+/// whole residency excludes every partial box after the whole quote.
+/// A competing placement callback must never see a pruned leaf.
+#[test]
+fn residency_frontier_prunes_funded_mixed_width_product() {
+    use magnitude_cost_model::{BankPrices, ExpertLines, FormSeconds, PassLayers, WorkloadRates};
+    let bank = bank_of(&[4; 10], 384, |i| if i < 36 { 384 } else { 128 }, RecordForm::Gated);
+    let costs = crate::assessment::synthetic::costs();
+    let crate::assessment::Priced::Measured(pass) = crate::assessment::expert_pass(&bank, &costs).unwrap() else {
+        panic!("synthetic costs price pass");
+    };
+    let routed = PassLayers::of(&pass, bank.layers().iter().map(|l| l.experts), 8);
+    let layers = bank.streamed_layers(vec![ExpertLines::reference(1_000_000); 40].into());
+    let prices = BankPrices::new(layers, pass, routed, 1, LINE,
+        FormSeconds { resident: 0.01, streamed: 0.02 },
+        WorkloadRates::prior(0.012, 100., 512., 0.1), 256, 512, 8);
+    let limit = bank.resident_charge(bank.max_slots()).unwrap();
+    let mut admissions = 0;
+    let result = bank.residency_frontier(limit, limit, u64::MAX, u64::MAX, &prices, 2, 0., 0., |d| {
+        assert!(d.whole(), "every streamed step exceeds the admitted resident time");
+        admissions += 1;
+        Ok(true)
+    }).unwrap();
+    assert_eq!(admissions, 1);
+    assert_eq!(result.choices().count(), 1);
+    let winner = result.choices().next().unwrap();
+    assert!(winner.decode.whole() && winner.prefill.whole());
+    assert_eq!(winner.decode.bytes(), limit);
 }

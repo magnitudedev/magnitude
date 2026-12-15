@@ -348,7 +348,7 @@ impl Machine {
     /// first node, a power of two of its cores (a single-node machine's
     /// curve has its minimum within the node), each within the quota's
     /// limit.
-    fn candidates(&self) -> Vec<ComputeThreads> {
+    pub(crate) fn candidates(&self) -> Vec<ComputeThreads> {
         let cores = self.nodes.iter().map(Vec::len).sum::<usize>();
         let first = self.nodes.first().map_or(0, Vec::len);
         let whole = self.nodes.iter().scan(0, |filled, node| {
@@ -390,6 +390,24 @@ impl Machine {
         }
     }
 
+    pub(crate) fn site_node(topology: &seismic::DeviceTopology, executor: &seismic::Executor) -> seismic::HostNode {
+        topology.physical_device(executor.physical()).expect("executor belongs to topology").host_node()
+    }
+
+    /// Candidate placements for a discrete accelerator before the
+    /// read engine reserves its cores. The job and planner must see
+    /// the same candidates, including their NUMA order.
+    pub(crate) fn site_machine(topology: &seismic::DeviceTopology, executor: &seismic::Executor) -> Self {
+        let processors = &topology.host().processors;
+        let host_node = Self::site_node(topology, executor);
+        Self::of(
+            processors,
+            processors.quota().get(),
+            busy_threads(1, 0.),
+            host_node,
+        )
+    }
+
     /// Upper bound on CPU site worker threads on `topology` beside `executor`
     /// (`read_cores = 0.0`, optional stored `workers`), using the exact
     /// [`Self::site_pool`] sizing rule without querying
@@ -399,16 +417,7 @@ impl Machine {
         executor: &seismic::Executor,
         workers: Option<usize>,
     ) -> u64 {
-        let processors = &topology.host().processors;
-        let host_node = topology
-            .physical_device(executor.physical())
-            .map_or(seismic::HostNode::Any, |device| device.host_node());
-        let machine = Self::of(
-            processors,
-            processors.quota().get(),
-            busy_threads(1, 0.),
-            host_node,
-        );
+        let machine = Self::site_machine(topology, executor);
         machine
             .site_pool(workers)
             .or_else(|_| machine.widest())
@@ -714,6 +723,9 @@ impl Compute {
             return None;
         }
         let _rest = self.inner.rest.lock().expect("compute rest");
+        if self.inner.stop.load(Ordering::Acquire) {
+            return None;
+        }
         self.inner.flights.fetch_add(1, Ordering::AcqRel);
         // Only one noticing worker polls for incoming site requests; the
         // remaining workers stay parked until `site.take()` actually claims
@@ -723,9 +735,7 @@ impl Compute {
         Some(Flight { inner: self.inner.clone() })
     }
 
-    /// Wake the parked noticing worker immediately when `DecodeFront` has
-    /// published at least one CPU-site choice (`SOURCE_SITE >= 0`), eliminating
-    /// the `NOTICER_PARK_INTERVAL` wakeup latency while `DecodeDma` is issued.
+    /// Make the newly queued work visible immediately to a parked observer.
     pub(crate) fn wake_noticer(&self) {
         self.inner.noticer_woken.store(true, Ordering::Release);
         if self.inner.noticer_parked.load(Ordering::Acquire) {
@@ -782,14 +792,6 @@ impl Compute {
         self.inner.site.address(views)
     }
 
-    /// What gates the site's requests and observes its every answer from now
-    /// on (`Site::gated`).
-    pub(in crate::experts) fn gated(&self, gate: Arc<dyn super::site::SiteGate>) {
-        self.inner.site.gated(gate);
-    }
-
-    /// Record that the site failed step `step`'s request at streamed layer
-    /// `layer`, of its request's `rows` (`Site::failed`).
     #[cfg(test)]
     pub(crate) fn fail_site(&self, step: u64, layer: usize, rows: std::collections::BTreeSet<usize>) {
         self.inner.site.failed(step, layer, rows, "a test's failure");
@@ -875,12 +877,13 @@ fn work(inner: &Inner, worker: usize) {
     #[cfg(not(target_os = "macos"))]
     const WORKER_SPIN_LIMIT: u32 = 32;
     const NOTICER_PARK_INTERVAL: std::time::Duration = std::time::Duration::from_micros(100);
+    let mut scratch = inner.site.launch_scratch();
     let mut seen = 0;
     #[cfg(not(target_os = "macos"))]
     let mut idle_spins: u32 = 0;
     loop {
         let stopping = inner.stop.load(Ordering::Acquire);
-        let served = inner.site.serve(worker, &mut seen);
+        let served = inner.site.serve(worker, &mut seen, &mut scratch);
         match served {
             WorkerTurn::Ran => {
                 #[cfg(not(target_os = "macos"))]

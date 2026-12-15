@@ -75,7 +75,7 @@ pub struct RowRange {
 /// What a stored table's steps read after they were queued: the rows its
 /// filler read for a step, which the step's gate waited on. A step of rows
 /// the host knew is waited on only for rows no prefetch held; a step of rows
-/// the device selected reads its rows once its notice reaches the host.
+/// the device selected reads its rows once the selection reaches the host.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TableWaits {
     /// Steps of host-known rows, those of them that read rows after they were
@@ -225,90 +225,66 @@ pub struct StoredStep {
     pub value: u64,
 }
 
-/// Where the steps that read selected tokens copy them for the host
-/// (`EntryNotice`): two host-shared `[rows, 2]` copies, which the steps take
-/// in turn, and a timeline each step raises to its value once its copy is
-/// written. Step `v` writes copy `v % 2`, which step `v + 2` writes next:
-/// it does so only once the gate step `v` waits at has opened, after the
-/// filler read the copy.
-pub struct SelectionNotice {
-    copies: seismic::Tensor,
-    timeline: seismic::Timeline<Reached>,
-    /// The last step's value.
-    next: Mutex<u64>,
+/// A gather sees the same record geometry for a paged table and a fully
+/// resident weight. Only a paged table translates logical IDs through a directory.
+pub(crate) struct RowBinding<'a> {
+    pub slots: seismic::Tensor,
+    pub directory: Option<&'a seismic::Tensor>,
+    pub logical_rows: u64,
+    pub records_per_slab: u32,
 }
 
-/// One step's selection notice: the copy it writes and its value.
-pub struct NoticeStep {
-    pub tokens: seismic::Tensor,
-    pub timeline: seismic::Timeline<Reached>,
-    pub value: u64,
-}
-
-impl SelectionNotice {
-    /// The I32 extents of a notice's copies for steps of at most `rows` rows.
-    pub fn extents(rows: u64) -> [u64; 3] {
-        [2, rows, 2]
+impl RowBinding<'_> {
+    pub(crate) fn resident_geometry(tensor: &seismic::Tensor) -> Result<([u64; 3], u64), seismic::TensorError> {
+        let [records, rows, width] = match *tensor.extents() {
+            [rows, width] => [1, rows, width],
+            [records, rows, width] => [records, rows, width],
+            _ => return Err(seismic::TensorError::SlabLayout(
+                "a resident n-gram table is a matrix or a stack of matrices".into(),
+            )),
+        };
+        let logical_rows = records.checked_mul(rows).ok_or_else(|| {
+            seismic::TensorError::SlabLayout("n-gram table row count overflow".into())
+        })?;
+        Ok(([records, rows, width], logical_rows))
     }
 
-    /// The notice's copies: what it holds.
-    pub fn copies(&self) -> &seismic::Tensor {
-        &self.copies
-    }
-
-    /// A notice for steps of at most `rows` rows on `device`.
-    pub fn new(charges: &seismic::Charges, rows: u64) -> Result<Self, String> {
-        let failed = |error: &dyn std::fmt::Display| format!("selection notice: {error}");
+    /// Lend a resident matrix (or a stack of records) directly to the slot
+    /// store. The logical region retains the original allocation.
+    pub(crate) fn resident(
+        charges: &seismic::Charges,
+        tensor: &seismic::Tensor,
+    ) -> Result<Self, seismic::TensorError> {
+        let (shape, logical_rows) = Self::resident_geometry(tensor)?;
+        let allocation = tensor.reshape(&shape)?;
+        // All records are lent. The pool never grows or claims a free slot.
+        let pool = seismic::Pool::open(
+            &seismic::PoolCharges::one(charges),
+            seismic::Contract::DeviceOnly,
+            seismic::BLOCK_ALIGNMENT,
+            seismic::BLOCK_ALIGNMENT,
+        )?;
+        let store = lend_records(charges, &pool, allocation)?;
         Ok(Self {
-            copies: seismic::Tensor::words(charges, seismic::Element::i32(), &Self::extents(rows))
-                .map_err(|error| failed(&error))?,
-            timeline: seismic::Timeline::new(&charges.device()).map_err(|error| failed(&error))?,
-            next: Mutex::new(0),
-        })
-    }
-
-    /// The notice of the next step that reads `rows` selected tokens.
-    pub fn next(&self, rows: u64) -> Result<NoticeStep, String> {
-        let mut next = self.next.lock().expect("selection notice lock");
-        let value = *next + 1;
-        let copy = value % 2;
-        let tokens = self
-            .copies
-            .slice_leading(copy, copy + 1)
-            .and_then(|copy| copy.reshape(&self.copies.extents()[1..]))
-            .and_then(|copy| copy.slice_leading(0, rows))
-            .map_err(|error| format!("selection notice: {error}"))?;
-        *next = value;
-        Ok(NoticeStep {
-            tokens,
-            timeline: self.timeline.clone(),
-            value,
+            slots: store.logical_region(0)?,
+            directory: None,
+            logical_rows,
+            records_per_slab: u32::try_from(store.rows_per_slab()).expect("one record per slab"),
         })
     }
 }
 
-impl NoticeStep {
-    /// The step's selected (token, status) rows, once the device has copied
-    /// them.
-    pub fn read(&self) -> Result<Vec<[i32; 2]>, String> {
-        if !self.timeline.wait(self.value, SLOT_WAIT).map_err(|error| format!("the step's selected tokens: {error}"))? {
-            return Err("the step's selected tokens never reached the host".into());
-        }
-        let mut bytes = vec![0u8; self.tokens.byte_len() as usize];
-        // SAFETY: the device wrote the copy before the signal waited for;
-        // the next step to write it waits for a gate this step's filler
-        // opens after this read.
-        unsafe { self.tokens.read_shared(0, &mut bytes) }.map_err(|error| error.to_string())?;
-        Ok(bytes
-            .chunks_exact(8)
-            .map(|pair| {
-                [
-                    i32::from_le_bytes(pair[..4].try_into().expect("four bytes")),
-                    i32::from_le_bytes(pair[4..].try_into().expect("four bytes")),
-                ]
-            })
-            .collect())
-    }
+fn lend_records(
+    charges: &seismic::Charges,
+    pool: &seismic::Pool,
+    allocation: seismic::Tensor,
+) -> Result<seismic::SlabTensor, seismic::TensorError> {
+    let records = allocation.extents()[0];
+    let region = seismic::SlabRegion {
+        element: allocation.element(),
+        row_shape: allocation.extents()[1..].to_vec(),
+    };
+    seismic::SlabTensor::in_pool_over(charges, pool, 1, records, &[region], vec![allocation])
 }
 
 /// A table whose slots the host fills, converting its rows as stored.
@@ -410,16 +386,16 @@ impl Slots {
             .map_err(|_| seismic::TensorError::SlabLayout("records exceed host domain".into()))?;
         let rows = usize::try_from(record_rows)
             .map_err(|_| seismic::TensorError::SlabLayout("record rows exceed host domain".into()))?;
-        let regions = vec![seismic::SlabRegion { element: resident, row_shape: vec![record_rows, width] }];
         match layout {
             StoredSlots::Whole { pool, .. } => {
                 // The store's one region lent whole: every record's rows,
                 // record after record, each record a lent slab.
                 let allocation = seismic::Tensor::shared(charges, resident, &[records, record_rows, width])?;
-                let store = seismic::SlabTensor::in_pool_over(charges, pool, 1, records, &regions, vec![allocation.clone()])?;
+                let store = lend_records(charges, pool, allocation.clone())?;
                 Ok(Self { store, record_rows: rows, backing: Backing::Whole(allocation) })
             }
             StoredSlots::Banked { pool, .. } => {
+                let regions = [seismic::SlabRegion { element: resident, row_shape: vec![record_rows, width] }];
                 let store = seismic::SlabTensor::in_pool(charges, pool, 1, records, &regions)?;
                 store.add_slabs(count, seismic::SlabFill::Zeroed)?;
                 Ok(Self { store, record_rows: rows, backing: Backing::Banked(pool.clone()) })
@@ -739,6 +715,16 @@ impl StoredTable {
     /// the slab store's logical region, valid across resizes.
     pub fn slots_tensor(&self) -> &seismic::Tensor {
         &self.shared.slots
+    }
+
+    pub(crate) fn row_binding(&self) -> RowBinding<'_> {
+        RowBinding {
+            slots: self.slots_tensor().clone(),
+            directory: Some(self.directory()),
+            logical_rows: self.shared.rows,
+            records_per_slab: u32::try_from(self.shared.store.store.rows_per_slab())
+                .expect("one record per slab"),
+        }
     }
 
     /// The directory readers find a row's slot in (`gathered_row`).
@@ -1630,10 +1616,15 @@ fn hold(holds: &mut HashMap<u64, Vec<u64>>, row: u64, holder: u64) {
 }
 
 #[cfg(test)]
+pub(crate) use tests::table as test_table;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use magnitude_kernels::entries::stored_rows;
+    use seismic::kernel::{certify_host_indices_u32, CertifiedTensor};
+    use seismic::{BackendName, PrecisionContract, Tensor};
     use seismic_io::CachePolicy;
-    use seismic::{BackendName, Element};
 
     const ROWS: u64 = 4096;
     const WIDTH: u64 = 160;
@@ -1648,6 +1639,65 @@ mod tests {
 
     fn resident() -> Element {
         Element::named("iq4g32s@rows16").unwrap()
+    }
+
+    fn row_reader<'a>(
+        charges: &'a seismic::Charges,
+        binding: RowBinding<'a>,
+        activation: Element,
+    ) -> impl Fn(&[Option<u64>]) -> Tensor + 'a {
+        let spec = crate::operators::compiled::stored_rows_spec(
+            activation,
+            binding.slots.element(),
+            binding.directory.is_some(),
+            PrecisionContract::Exact,
+        );
+        let kernel = charges.device().prepare_kernel::<stored_rows::Entry>(&spec).unwrap();
+        move |selections| {
+            let indices = selections
+                .iter()
+                .map(|row| row.map_or(u32::MAX, |r| u32::try_from(r).unwrap()))
+                .collect::<Vec<_>>();
+            let count = indices.len() as u64;
+            let bytes = indices.iter().flat_map(|id| id.to_le_bytes()).collect::<Vec<_>>();
+            let tokens = Tensor::from_host(charges, Element::i32(), &[count], &bytes).unwrap();
+            let bound = binding.logical_rows;
+            let cert = certify_host_indices_u32(&tokens, &indices, bound, Some(u32::MAX.into())).unwrap();
+            let shape = [count, binding.slots.extents()[2]];
+            // A missing selection must explicitly write zeros, even into a reused buffer.
+            let size = usize::try_from(activation.canonical_byte_len(&shape).unwrap()).unwrap();
+            let mut rows = Tensor::from_host(charges, activation, &shape, &vec![0xff; size]).unwrap();
+            kernel
+                .dispatch_with_dims(
+                    &stored_rows::Args {
+                        slots: &binding.slots,
+                        tokens: CertifiedTensor::certified(&tokens, cert),
+                        directory: binding.directory,
+                        records_per_slab: binding.records_per_slab,
+                        rows: &mut rows,
+                    },
+                    &Default::default(),
+                    &[("V", bound)],
+                )
+                .unwrap();
+            rows
+        }
+    }
+
+    #[test]
+    fn a_resident_matrix_and_record_stack_gather_the_same_rows() {
+        let charges = seismic::Charges::tally(&device());
+        let values = (0..32).flat_map(|i| (i as f32).to_le_bytes()).collect::<Vec<_>>();
+        for shape in [&[4, 8][..], &[2, 2, 8][..]] {
+            let input = Tensor::from_host(&charges, Element::f32(), shape, &values).unwrap();
+            let binding = RowBinding::resident(&charges, &input).unwrap();
+            drop(input);
+            let read = row_reader(&charges, binding, Element::f32());
+            let output = read(&[Some(3), None, Some(0)]).read_to_host().unwrap();
+            assert_eq!(&output[..32], &values[96..]);
+            assert_eq!(&output[32..64], &[0; 32]);
+            assert_eq!(&output[64..], &values[..32]);
+        }
     }
 
     /// Table row `row` as stored: five IQ4_NL blocks whose scale bytes name
@@ -1667,7 +1717,7 @@ mod tests {
             .unwrap()
     }
 
-    fn table(name: &str, slots: u64, form: DirectoryForm) -> (std::path::PathBuf, StoredTable) {
+    pub(crate) fn table(name: &str, slots: u64, form: DirectoryForm) -> (std::path::PathBuf, StoredTable) {
         let path = file(name);
         let device = device();
         let table = StoredTable::new(
@@ -1808,37 +1858,30 @@ mod tests {
             step
         };
         // Every slot holds a row, exposed as a 3D `[records, record_rows, width]`
-        // slab view that `stored_rows` binds directly through its record port.
+        // slab view that `stored_rows` binds through the store's address table.
         assert_eq!(table.slots_tensor().extents(), &[4, 256, WIDTH]);
         let every = rows(1024, 0);
         let step = run(every.clone());
         assert_eq!(table.failure(step.value), None);
-        let entry = magnitude_kernels::stored_rows::native_entry_with(
-            magnitude_kernels::stored_rows::Elements {
-                E: resident(),
-                A: Element::bf16(),
-            },
-        );
-        let spec = entry
-            .offered(&device)
-            .unwrap()
-            .unwrap()
-            .default_specialization(&seismic::NativeSpecialization::new().with_static("W", WIDTH))
-            .unwrap();
-        let kernel = entry.prepare(&device, &spec).unwrap();
-        let query = [every[0] as i32, 0, every[300] as i32, 0]
-            .into_iter()
-            .flat_map(i32::to_le_bytes)
-            .collect::<Vec<_>>();
-        let tokens = seismic::Tensor::from_host(&charges, Element::i32(), &[2, 2], &query).unwrap();
-        let decoded = kernel
-            .call(&charges, magnitude_kernels::stored_rows::Args {
-                slots: table.slots_tensor(),
-                tokens: &tokens,
-                directory: table.directory(),
-            })
-            .unwrap();
-        assert_eq!(decoded.value.extents(), &[2, WIDTH]);
+        let decode = row_reader(&charges, table.row_binding(), Element::bf16());
+        // Sample a different local row in every slab. A shape-only check would
+        // miss a kernel treating the address table itself as packed weights.
+        let sample = {
+            let state = table.shared.state.lock().unwrap();
+            [0, 257, 514, 771].map(|slot| state.directory.held(slot))
+        };
+        let decoded = decode(&sample);
+        drop(decode);
+        assert_eq!(decoded.extents(), &[4, WIDTH]);
+        let bytes = decoded.read_to_host().unwrap();
+        for (row, actual) in sample.into_iter().zip(bytes.chunks_exact(2 * WIDTH as usize)) {
+            let reference = resident().decode_host(&[1, WIDTH], &slot_row(row.unwrap())).unwrap();
+            for (word, value) in actual.chunks_exact(2).zip(reference) {
+                let got = f32::from_bits(u32::from(u16::from_le_bytes(word.try_into().unwrap())) << 16);
+                let expected = seismic_lang::registry::bf16_round(value as f32);
+                assert!(got.to_bits() == expected.to_bits() || got.is_nan() && expected.is_nan());
+            }
+        }
         assert!(table.resize(2).is_err(), "a shrink waits for every queued step's read");
         read_done(&step);
         table.resize(2).unwrap().unwrap();
@@ -2006,7 +2049,6 @@ mod tests {
     #[test]
     fn a_gridded_row_from_two_files_decodes_exactly() {
         use magnitude_family_contracts::{ImportTransform, ScaleCodes};
-        use magnitude_kernels::stored_rows;
         const ROWS: u64 = 64;
         const WIDTH: u64 = 256;
         let code = |row: u64, column: u64| (row * 37 + column) as u8;
@@ -2059,24 +2101,10 @@ mod tests {
             // published.
             assert!(step.gate.wait_signalled(step.value, Duration::from_secs(10)).unwrap(), "{backend:?}: the filler never filled the step");
             assert_eq!(table.failure(step.value), None);
-            let kernel = stored_rows::native_for_device_with(
-                &device,
-                stored_rows::Elements { E: resident, A: Element::f32() },
-                &seismic::generated::native_implementation::<stored_rows::Entry>(&device)
-                    .unwrap()
-                    .unwrap()
-                    .default_specialization(&seismic::NativeSpecialization::new().with_static("W", WIDTH))
-                    .unwrap(),
-            )
-            .unwrap();
-            let selections = (0..ROWS as i32).flat_map(|row| [row, 0]).flat_map(i32::to_le_bytes).collect::<Vec<_>>();
-            let tokens = seismic::Tensor::from_host(&charges, Element::i32(), &[ROWS, 2], &selections).unwrap();
-            let rows = kernel
-                .call(&charges, stored_rows::Args { slots: table.slots_tensor(), tokens: &tokens, directory: table.directory() })
-                .unwrap()
-                .value
-                .read_to_host()
-                .unwrap();
+            let decode = row_reader(&charges, table.row_binding(), Element::f32());
+            let selections = (0..ROWS).map(Some).collect::<Vec<_>>();
+            let rows = decode(&selections).read_to_host().unwrap();
+            read_done(&step);
             for (at, value) in rows.chunks_exact(4).enumerate() {
                 let (row, column) = (at as u64 / WIDTH, at as u64 % WIDTH);
                 let value = f32::from_le_bytes(value.try_into().unwrap());
@@ -2280,25 +2308,11 @@ mod tests {
     /// named, give identical `stored_rows` outputs for the same steps, while
     /// their slots hold different rows: each step's launch rows are the rows
     /// it names, a padding row past its batch slots and a failed selection
-    /// (both -1), which read zeros, not whatever row slot 0 holds.
+    /// (both absent), which read zeros regardless of what slot 0 holds.
     #[test]
     fn a_cold_and_a_warm_table_read_identical_rows() {
-        use magnitude_kernels::stored_rows;
         let device = device();
         let charges = seismic::Charges::tally(&device);
-        let kernel = stored_rows::native_for_device_with(
-            &device,
-            stored_rows::Elements {
-                E: resident(),
-                A: Element::bf16(),
-            },
-            &seismic::generated::native_implementation::<stored_rows::Entry>(&device)
-                .unwrap()
-                .unwrap()
-                .default_specialization(&seismic::NativeSpecialization::new().with_static("W", WIDTH))
-                .unwrap(),
-        )
-        .unwrap();
         let steps = [[30, 41], [2, 3], [5, 7], [30, 2], [9, 41], [3, 5]];
         for form in [DirectoryForm::Dense, DirectoryForm::Hashed] {
             let kept = std::env::temp_dir().join(format!(
@@ -2324,6 +2338,7 @@ mod tests {
                 )
                 .unwrap();
                 table.seed().unwrap();
+                let decode = row_reader(&charges, table.row_binding(), Element::bf16());
                 let read = steps
                     .iter()
                     .map(|&[first, second]| {
@@ -2331,35 +2346,20 @@ mod tests {
                             .queue(StepRows::Known(vec![vec![first], vec![second]]))
                             .unwrap();
                         assert!(step.gate.wait_signalled(step.value, Duration::from_secs(10)).unwrap());
-                        let selections = [first as i32, 0, -1, 0, second as i32, 0, -1, 1];
-                        let tokens = seismic::Tensor::from_host(
-                            &charges,
-                            Element::i32(),
-                            &[4, 2],
-                            &selections.iter().flat_map(|value| value.to_le_bytes()).collect::<Vec<_>>(),
-                        )
-                        .unwrap();
-                        let rows = kernel
-                            .call(&charges, stored_rows::Args {
-                                slots: table.slots_tensor(),
-                                tokens: &tokens,
-                                directory: table.directory(),
-                            })
-                            .unwrap()
-                            .value
-                            .read_to_host()
-                            .unwrap();
+                        let selections = [Some(first), None, Some(second), None];
+                        let rows = decode(&selections).read_to_host().unwrap();
                         let slot_zero = table.shared.state.lock().unwrap().directory.held(0);
                         read_done(&step);
                         (rows, slot_zero)
                     })
                     .collect::<Vec<_>>();
+                drop(decode);
                 drop(table);
                 read
             };
             let cold = run();
             let warm = run();
-            // The loads differ where the -1 rows used to read.
+            // The loads differ where the absent rows used to read.
             assert!(
                 cold.iter().zip(&warm).any(|(cold, warm)| cold.1 != warm.1),
                 "{form:?}: slot 0 held the same rows cold and warm"

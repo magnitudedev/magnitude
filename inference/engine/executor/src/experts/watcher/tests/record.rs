@@ -14,39 +14,31 @@ fn a_gap_between_steps_is_no_steps_time() {
     assert!(seconds <= step.as_secs_f64(), "the step's time ({seconds} s) took in the gap: it ran {step:?}");
 }
 
-/// `ShardedMeshExecutor` prepares `StepRoute::Decode` steps via
-/// `prepare_mesh_bank_step` (calling `ExpertStep::decoding` with each
-/// sequence's distinct `RequestId`) so `horizon`'s clock ring registers the
-/// step before `step.complete()` runs, interleaved sequences stay isolated in
-/// per-request watcher state, `refuse()` releases its ring entry cleanly, and
-/// `closed(request_id)` retires per-request state on release.
+/// Distinct sequences must register decode metadata before completion,
+/// and refusing a step must release its clock entry for retry.
 #[test]
 fn mesh_decode_bank_step_registers_on_horizon_clock_and_completes() {
+    let decode = |step: crate::experts::ExpertStep, request, position, token| {
+        step.decoding(std::iter::once(crate::experts::DecodeRow {
+            position,
+            request,
+            ahead: None,
+            token: Some(crate::operation::TokenId(token)),
+        }), 0)
+    };
     let harness = harness("mesh-decode-complete", EXPERTS, 2);
     let req_a = crate::operation::RequestId(101);
     let req_b = crate::operation::RequestId(102);
 
     // 1. Interleaved generation decode steps for distinct sequences A and B:
     //    both register on horizon clock with their own RequestId and complete.
-    let step_a = crate::mesh::sharded::prepare_mesh_bank_step(
-        harness.begun(),
-        crate::experts::StepRoute::Decode,
-        req_a,
-        64,
-        &[42],
-    );
+    let step_a = decode(harness.begun(), req_a, 64, 42);
     harness.request_at(&step_a, 0, &[0, 1]);
     step_a
         .complete()
         .expect("prepared mesh decode step A must complete without horizon panic");
 
-    let step_b = crate::mesh::sharded::prepare_mesh_bank_step(
-        harness.begun(),
-        crate::experts::StepRoute::Decode,
-        req_b,
-        12,
-        &[77],
-    );
+    let step_b = decode(harness.begun(), req_b, 12, 77);
     harness.request_at(&step_b, 0, &[2, 3]);
     step_b
         .complete()
@@ -54,24 +46,12 @@ fn mesh_decode_bank_step_registers_on_horizon_clock_and_completes() {
 
     // 2. Later-rank refusal: `refuse()` releases the registered clock ring entry
     //    cleanly so a subsequent retry for the same RequestId completes cleanly.
-    let refused = crate::mesh::sharded::prepare_mesh_bank_step(
-        harness.begun(),
-        crate::experts::StepRoute::Decode,
-        req_a,
-        65,
-        &[43],
-    );
+    let refused = decode(harness.begun(), req_a, 65, 43);
     refused
         .refuse()
         .expect("refused prepared decode step must release clock entry cleanly");
 
-    let retry = crate::mesh::sharded::prepare_mesh_bank_step(
-        harness.begun(),
-        crate::experts::StepRoute::Decode,
-        req_a,
-        65,
-        &[43],
-    );
+    let retry = decode(harness.begun(), req_a, 65, 43);
     harness.request_at(&retry, 0, &[0, 1]);
     retry
         .complete()

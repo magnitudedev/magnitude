@@ -50,6 +50,7 @@
 //! wait. The rounds convert only the experts read from the file, and their
 //! lists name only those.
 
+use crate::experts::layout::ScratchRequest;
 use super::core::{At, Core, Listed, Taken};
 use super::link::Copier;
 use super::prefetch::Prefetch;
@@ -58,7 +59,7 @@ use super::{Shared, Step, low_word};
 use crate::experts::{ListBounds, Words};
 use crate::experts::compute::Urgency;
 use crate::experts::conveyor::{Conveyor, ConveyorLanding, Serving, State, readiness};
-use crate::experts::copies::{BatchItem, Run, Signal};
+use crate::experts::copies::{BatchItem, CopyFailure, CopyTicket, Run, Signal};
 use crate::experts::directory::{BankRecord, Directory, HostRecord, Point, SeedMode};
 use crate::experts::host_records::{Claim, Taking};
 use crate::experts::landing::Converting;
@@ -66,7 +67,6 @@ use crate::experts::source::Read;
 use crate::experts::staging::Staged;
 use crate::experts::transport::{DestSlot, PassKey, PassReaderEvent, ReaderId, ScratchGenId};
 use seismic_io::Want;
-use magnitude_kernels::constants;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Instant;
@@ -142,40 +142,12 @@ fn ahead_queue_bound(knee_bytes: u64, expert_bytes: u64, workers: usize) -> usiz
 /// (`ReadAdmission::break_even(expert_bytes, idle_s)`).
 fn admits_prefill_prefetch(
     hit_prob: f64,
-    admission: &magnitude_cost_model::ReadAdmission,
+    admission: &super::telemetry::ReadPrice,
     expert_bytes: u64,
     idle_s: f64,
 ) -> bool {
     hit_prob > 0.0
-        && admission.admits(
-            hit_prob,
-            magnitude_cost_model::Bytes(expert_bytes),
-            magnitude_cost_model::Seconds::non_negative(idle_s),
-        )
-}
-
-/// Build a drive-grounded [`magnitude_cost_model::ReadAdmission`] for
-/// cross-layer prefill prefetch from the calibrated `LINK_STORAGE_NVME` quote.
-fn prefill_storage_admission(expert_bytes: u64) -> magnitude_cost_model::ReadAdmission {
-    let line = seismic_io::global_plane()
-        .quote(seismic_io::LINK_STORAGE_NVME, expert_bytes)
-        .and_then(|q| {
-            let spb = if q.effective_bps.is_finite() && q.effective_bps > 0.0 {
-                1.0 / q.effective_bps
-            } else {
-                0.0
-            };
-            magnitude_cost_model::ReadLine::new(q.latency_s.max(0.0), spb).ok()
-        });
-    magnitude_cost_model::ReadAdmission::drive(
-        magnitude_cost_model::Terms {
-            drive: 1.0,
-            ..magnitude_cost_model::Terms::default()
-        },
-        line,
-        None,
-        None,
-    )
+        && admission.admits_with_idle(hit_prob, expert_bytes, idle_s)
 }
 
 /// Compact FIFO ring allocator over the lender's existing `0..capacity` (`lent`)
@@ -222,7 +194,7 @@ struct GenerationState {
     published_any: bool,
     any_copy_posted: bool,
     in_flight_gpu_converts: usize,
-    in_flight_copies: Vec<(u64, Vec<(usize, HostRecord)>)>,
+    in_flight_copies: Vec<(CopyTicket, Vec<(usize, HostRecord)>)>,
     readers_open: bool,
     active_readers: HashSet<ReaderId>,
     quarantined: bool,
@@ -337,11 +309,10 @@ impl ScratchRing {
     /// Attach an in-flight `Copies` batch ticket (and its pinned source
     /// `HostRecord`s, which may be empty for seed-only D2D batches reading
     /// scratch) to `generation`.
-    fn record_copy_batch(&mut self, generation: ScratchGenId, ticket: u64, held: Vec<(usize, HostRecord)>) {
-        if let Some(gen) = self.generations.get_mut(&generation) {
-            gen.any_copy_posted = true;
-            gen.in_flight_copies.push((ticket, held));
-        }
+    fn record_copy_batch(&mut self, generation: ScratchGenId, ticket: CopyTicket, held: Vec<(usize, HostRecord)>) {
+        let gen = self.generations.get_mut(&generation).expect("posted copy owns a scratch generation");
+        gen.any_copy_posted = true;
+        gen.in_flight_copies.push((ticket, held));
     }
 
     fn mark_published(&mut self, generation: ScratchGenId) {
@@ -387,6 +358,7 @@ impl ScratchRing {
         self.try_retire(generation)
     }
 
+    #[cfg(test)]
     fn is_live(&self, generation: ScratchGenId) -> bool {
         self.generations
             .get(&generation)
@@ -412,7 +384,7 @@ impl ScratchRing {
     /// published `TransferSync` (which `enqueue_prefill_dma` waits on via GPU
     /// semaphore), while steps with earlier unpublished partial batches still
     /// wait for those exact tickets to settle.
-    fn copies_settled(&self, generation: ScratchGenId, tickets: &[u64]) -> bool {
+    fn copies_settled(&self, generation: ScratchGenId, tickets: &[CopyTicket]) -> bool {
         self.generations.get(&generation).is_some_and(|gen| {
             !gen.quarantined
                 && !gen.retired
@@ -521,7 +493,7 @@ impl ScratchRing {
     ///   pinned and its `ScratchRing` slots withheld!) and reports `error`.
     fn settle_copies(
         &mut self,
-        completed: impl Fn(u64) -> Result<bool, String>,
+        mut completed: impl FnMut(CopyTicket) -> Result<bool, String>,
     ) -> (Vec<(usize, HostRecord)>, Option<String>, bool) {
         let gen_ids: Vec<ScratchGenId> = self
             .generations
@@ -803,6 +775,20 @@ impl SetSlot {
     fn ring_slot(&self) -> Option<usize> {
         self.cold().and_then(|cold| cold.ring_slot)
     }
+}
+
+/// Unmerged launches occupy separate windows. The merged tail is
+/// partitioned by the number of launch regions in one window.
+pub(super) fn pass_ranges(
+    runs: usize,
+    merged: usize,
+    launches: usize,
+) -> impl Iterator<Item = std::ops::Range<usize>> {
+    let first = runs.saturating_sub(merged.max(1));
+    let width = launches.max(1);
+    (0..first)
+        .map(|i| i..i + 1)
+        .chain((first..runs).step_by(width).map(move |i| i..i.saturating_add(width).min(runs)))
 }
 
 /// One pass set of a tier: its chain-place range and per-expert state.
@@ -1209,15 +1195,15 @@ pub(super) struct Scratch {
     /// Shared `Copies` queue handle for posting `TransferPriority::PrefillFill`.
     copier: Option<Copier>,
     /// Optional non-spinning GPU prefill converter (`routed_round` on
-    /// `NativeQueue::Fill`) for discrete CUDA `tier_copy_dma`.
+    /// the fill queue) for discrete CUDA `tier_copy_dma`.
     converter: Option<Arc<dyn crate::experts::gpu_convert::PrefillConverter>>,
-    /// In-flight `routed_round` batches on `NativeQueue::Fill`. Each entry
+    /// In-flight `routed_round` batches on the fill queue. Each entry
     /// pins its raw `Conveyor` records until `completion.wait()` returns `Ok(())`.
     in_flight_gpu_converts: Vec<InFlightGpuConvert>,
     /// In-flight async D2H `ScratchRing -> HostTier` warming batches on `Copies`
     /// (`TransferPriority::WriteBack`), whose `HostTier` records stay `Landing`
     /// (non-readable) until their D2H ticket completes cleanly.
-    in_flight_d2h_warms: Vec<InFlightD2hWarm>,
+    in_flight_d2h_warms: HashMap<CopyTicket, InFlightD2hWarm>,
     /// Demand-derived subset of `0..lent` leased for the active prompt group on
     /// `Placer::Bank` (`None` = full `0..lent` lease).
     lease_records: Option<Vec<u32>>,
@@ -1340,7 +1326,7 @@ enum AsyncServe {
 }
 
 /// One in-flight non-spinning GPU prefill conversion batch (`routed_round` on
-/// `NativeQueue::Fill`). Raw `Conveyor` records stay held until `completion`
+/// the fill queue). Raw `Conveyor` records stay held until `completion`
 /// retires cleanly.
 struct InFlightGpuConvert {
     generation: ScratchGenId,
@@ -1354,8 +1340,6 @@ struct InFlightGpuConvert {
 /// (`LINK_D2H`), keeping `ScratchRing` pinned via `generation` and `HostTier`
 /// records non-readable (`Landing`) until `ticket` completes cleanly.
 struct InFlightD2hWarm {
-    ticket: u64,
-    generation: ScratchGenId,
     layer: usize,
     experts: Vec<(usize, crate::experts::host_records::Grant, Option<Step>)>,
 }
@@ -1373,14 +1357,14 @@ struct Opened {
     /// batches as cold experts land in `HostTier` prevents pinning all `cold`
     /// records simultaneously when `host_slots < cold.len()`.
     ring_slots: Option<Vec<(usize, usize, bool)>>,
-    /// Latest `NativeQueue::Fill` `TransferSync` produced by GPU `routed_round`
+    /// Latest the fill queue `TransferSync` produced by GPU `routed_round`
     /// batches for this `(layer, sequence, window)` pass.
     gpu_fill_sync: Option<seismic::TransferSync>,
     /// `Copies` tickets posted by THIS `(layer, sequence, window)` with
     /// `publish_sync == false` (partial streaming batches whose `TransferSync`
     /// was not published to `ExpertTransport`). Cleared when a subsequent
     /// `publish_sync == true` batch on the same FIFO queue supersedes them.
-    unpublished_copies: Vec<u64>,
+    unpublished_copies: Vec<CopyTicket>,
 }
 
 /// A request's rounds ([`RequestStage::Rounds`]): its cold experts read from the
@@ -1421,7 +1405,7 @@ impl Scratch {
             copier,
             converter,
             in_flight_gpu_converts: Vec::new(),
-            in_flight_d2h_warms: Vec::new(),
+            in_flight_d2h_warms: HashMap::new(),
             lease_records: None,
             pillar_c_attempted: None,
             proactive_live: HashSet::new(),
@@ -1492,7 +1476,7 @@ impl Scratch {
         }
         let tier = self.tiers.iter().find(|tier| tier.layer == layer);
         let scratch = &core.layers[layer].scratch;
-        let sequence = scratch.earliest_requested(start..visible_end, constants::SCRATCH_ASK, |step| !shared.steps.ended(step))?;
+        let sequence = scratch.earliest_requested(start..visible_end, ScratchRequest::ASK, |step| !shared.steps.ended(step))?;
         let at = shared.steps.at(sequence, layer, layers);
         let place = usize::try_from(sequence - at.point.group).expect("a group's places");
         let taken = match tier {
@@ -1574,13 +1558,13 @@ impl Scratch {
             .filter_map(|layer| {
                 let l = core.layers.get(layer)?;
                 let asks: Vec<u64> = (first..=last)
-                    .filter(|&seq| l.scratch.requested(seq, constants::SCRATCH_ASK))
+                    .filter(|&seq| l.scratch.requested(seq, ScratchRequest::ASK))
                     .collect();
                 let missing: Vec<(u64, u64)> = (first..=last)
                     .filter(|seq| !asks.contains(seq))
-                    .map(|seq| (seq, l.scratch.request_of(seq, constants::SCRATCH_ASK)))
+                    .map(|seq| (seq, l.scratch.request_of(seq, ScratchRequest::ASK)))
                     .collect();
-                let whole = l.policy.load(constants::POLICY_WHOLE as usize);
+                let whole = l.policy.load(magnitude_kernels::entries::constants::POLICY_WHOLE as usize);
                 Some(format!(
                     "layer {layer}: pub={}, asks={asks:?}, missing_req={missing:?}, whole={whole}",
                     self.published[layer]
@@ -1763,7 +1747,7 @@ impl Scratch {
         let mut progressed = false;
 
         // 1. Settle completed non-spinning GPU `routed_round` batches on
-        //    `NativeQueue::Fill`: release raw `Conveyor` records ONLY after
+        //    the fill queue: release raw `Conveyor` records ONLY after
         //    `completion.wait()` returns `Ok(())`, and optionally enqueue
         //    async D2H `ScratchRing -> HostTier` warming on `LINK_D2H`
         //    (0.00 s CPU repacking, keeps `HostTier` warm for Request 2).
@@ -1809,39 +1793,31 @@ impl Scratch {
         // 2. Settle in-flight `Copies` batches (`PrefillFill` H2D/seed D2D and
         //    `WriteBack` D2H warming).
         if let Some(copier) = &self.copier {
-            if !self.in_flight_d2h_warms.is_empty() {
-                let mut remaining_warms = Vec::new();
-                for warm in std::mem::take(&mut self.in_flight_d2h_warms) {
-                    let warm_stack = core.stack(warm.layer);
-                    match copier.copies.completed(warm.ticket) {
-                        Ok(false) => remaining_warms.push(warm),
-                        Ok(true) => {
-                            progressed = true;
-                            let ok = self.ring.is_live(warm.generation);
-                            for (expert, grant, read) in warm.experts {
-                                let tier_rec = HostRecord(grant.record());
-                                if ok {
-                                    grant.map();
-                                    core.directory.landed_prompt(warm_stack, tier_rec, expert, read);
-                                } else {
-                                    core.directory.unlanded(warm_stack, tier_rec);
-                                }
-                            }
-                        }
-                        Err(error) => {
-                            tracing::warn!(layer = warm.layer, %error, "prefill D2H warming copy failed; ending serving");
-                            progressed = true;
-                            for (_, grant, _) in warm.experts {
-                                core.directory.unlanded(warm_stack, HostRecord(grant.record()));
-                            }
-                            shared.end_serving(format!("a prefill D2H warming copy: {error}"));
+            // The ring consumes each receipt once. Warming settles its
+            // destination on that same observation, before retiring the source.
+            let warms = &mut self.in_flight_d2h_warms;
+            let (released_records, first_error, copy_progressed) = self.ring.settle_copies(|ticket| {
+                let settled = match copier.copies.take_completed(ticket) {
+                    Ok(false) => return Ok(false),
+                    Ok(true) => Ok(()),
+                    Err(CopyFailure::Refused(reason)) => Err(reason),
+                    // An uncertain DMA still owns its landing and its source.
+                    Err(error) => return Err(error.to_string()),
+                };
+                if let Some(warm) = warms.remove(&ticket) {
+                    let stack = core.stack(warm.layer);
+                    for (expert, grant, read) in warm.experts {
+                        let record = HostRecord(grant.record());
+                        if settled.is_ok() {
+                            grant.map();
+                            core.directory.landed_prompt(stack, record, expert, read);
+                        } else {
+                            core.directory.unlanded(stack, record);
                         }
                     }
                 }
-                self.in_flight_d2h_warms = remaining_warms;
-            }
-            let (released_records, first_error, copy_progressed) =
-                self.ring.settle_copies(|ticket| copier.copies.completed(ticket));
+                settled.map(|()| true)
+            });
             progressed |= copy_progressed;
             for (layer, record) in released_records {
                 core.directory.unhold_tier(core.stack(layer), record);
@@ -1911,9 +1887,7 @@ impl Scratch {
         match copier.copies.post_prefill_write_back(items) {
             Ok(ticket) => {
                 self.ring.record_copy_batch(generation, ticket, Vec::new());
-                self.in_flight_d2h_warms.push(InFlightD2hWarm {
-                    ticket,
-                    generation,
+                self.in_flight_d2h_warms.insert(ticket, InFlightD2hWarm {
                     layer,
                     experts: claimed,
                 });
@@ -2168,8 +2142,7 @@ impl Scratch {
                 let steps = self.conveyor.serving.expect("the conveyor serves the group").group.steps();
                 let sets: Vec<PassSet> = if core.extents.windows > 1 {
                     let merged = shared.steps.merges_of(group, layer);
-                    crate::programs::native_target_graph::Passes::with_launches(core.extents.pass_launches)
-                        .sets(steps as usize, merged)
+                    pass_ranges(steps as usize, merged, core.extents.pass_launches)
                         .map(|range| PassSet::new(range, experts))
                         .collect()
                 } else if steps > 0 {
@@ -2582,7 +2555,7 @@ impl Scratch {
                     let next_experts = core.layers[next_layer].experts;
                     let expert_bytes = core.layers[next_layer].expert_bytes();
                     let max_ahead = ahead_queue_bound(knee, expert_bytes, shared.compute.workers());
-                    let admission = prefill_storage_admission(expert_bytes);
+                    let admission = shared.telemetry.price();
                     let uniform_p = prefill_hit_probability(next_experts, selected, tokens);
                     let obs = if self.tail_total_cold > 0 {
                         TailObservation::Observed {
@@ -2935,7 +2908,7 @@ impl Scratch {
         let async_dma = core.extents.tier_copy_dma;
         if async_dma && self.converter.is_some() {
             // GPU-side `routed_round` converts cold conveyor reads directly on
-            // `NativeQueue::Fill` (`serve_async_dma`) and warms `HostTier` via
+            // the fill queue (`serve_async_dma`) and warms `HostTier` via
             // async `LINK_D2H` write-back: burn zero CPU `HostCompute` threads.
             return;
         }
@@ -3680,7 +3653,7 @@ impl Scratch {
         //      (`PrefillFill`), zero conversion, preserves Request-2 reuse.
         //    - Cold NVMe reads (`State::Held { record }`) when a GPU
         //      `PrefillConverter` is present: non-spinning `routed_round` on
-        //      `NativeQueue::Fill` directly into `ScratchRing` (zero CPU
+        //      the fill queue directly into `ScratchRing` (zero CPU
         //      repacking, zero extra VRAM). Raw conveyor records stay held
         //      until `routed_round` completes in `settle_prefill_copies`.
         let mut need_convey = false;
@@ -3794,7 +3767,7 @@ impl Scratch {
                 }
             }
         }
-        // Poll latest submitted `NativeQueue::Fill` fence for this generation
+        // Poll latest submitted the fill queue fence for this generation
         // (zero CUDA driver calls inside `no_blocking_allocation`).
         let mut waiting_gpu_submit = false;
         for convert in &self.in_flight_gpu_converts {
@@ -3840,12 +3813,12 @@ impl Scratch {
                 let read = tier_routed.iter().map(|&(expert, ..)| expert).collect::<Vec<_>>();
                 let set_experts = &tier.sets[set_index].experts;
                 let filled = |expert: usize| set_experts[expert].is_cold() && !set_experts[expert].is_failed();
-                // Under async `tier_copy_dma`, `Copies` runs on `NativeQueue::Transfer`
+                // Under async `tier_copy_dma`, `Copies` runs on the transfer queue
                 // without a `Compute -> Transfer` barrier against other layers'
                 // in-flight `Pass` readers: seed strictly into `Record::Free`
                 // slots that are also unpinned/unquarantined in `ExpertTransport`.
                 // On `tier_copy_dma`, `PrefillFill` runs D2D seed copies on
-                // `NativeQueue::Transfer`: allow replacing a `Record::Held`
+                // the transfer queue: allow replacing a `Record::Held`
                 // slot ONLY when it is proven reader-free (no `ExpertTransport`
                 // consumer lease, same layer so no other layer's active pass
                 // can read it, and every earlier step before `scratch_group`
@@ -3987,7 +3960,7 @@ impl Scratch {
         } else {
             let copier = self.copier.as_ref().expect("tier_copy_dma holds Copies handle");
             // If this final batch copies GPU-converted `ScratchRing` slots into
-            // `Bank` (seeds), chain `Copies` after `NativeQueue::Fill`'s
+            // `Bank` (seeds), chain `Copies` after the fill queue's
             // `gpu_fill_sync` via `Transfer::copy_after` so every seeded slot
             // is fully written before D2D read. Otherwise publish `gpu_fill_sync`
             // alongside `Copies`'s sync so `Pass(L)` waits on both streams.
@@ -4085,8 +4058,8 @@ impl Scratch {
         }
         if window == 0 {
             let table = &core.layers[layer].scratch;
-            table.store(sequence, constants::SCRATCH_ASK, constants::SCRATCH_STAGED, 0);
-            table.answer(sequence, constants::SCRATCH_ASK, false);
+            table.store(sequence, ScratchRequest::ASK, ScratchRequest::STAGED, 0);
+            table.answer(sequence, ScratchRequest::ASK, false);
         }
         AsyncServe::Done
     }
@@ -4218,7 +4191,6 @@ impl Scratch {
         // step that routed it: decided once at window 0, then copied and
         // committed per window while each window's slots hold its experts.
         let mut seeded = 0;
-        let mut seed_pairs: Vec<(i32, i32)> = Vec::new();
         if sequence == last {
             if window == 0 {
                 // Phase-aware bulk conveyor extension release: on unified
@@ -4318,7 +4290,7 @@ impl Scratch {
             }
             let first = core.directory.seeded_from(core.layers[layer].group);
             let tier = &self.tiers[index];
-            seed_pairs = tier
+            let seed_pairs: Vec<(i32, i32)> = tier
                 .seeds
                 .as_deref()
                 .unwrap_or(&[])
@@ -4353,24 +4325,15 @@ impl Scratch {
         }
         let tier = ListBounds { from: core.layers[layer].lists.tier, to: lw as u64, lent: 0 };
         core.layers[layer].tiered.publish_list(sequence, &listed, tier);
-        shared.transport.publish_prefill_plan(
-            layer,
-            sequence,
-            window,
-            crate::experts::transport::PrefillPlan {
-                listed,
-                seeds: seed_pairs,
-            },
-        );
         // The window's staged count in its first round lane, which
         // `routed_scratch_grids` reads after round 0's answer, and at window 0
         // the request lane's answer.
         let table = &core.layers[layer].scratch;
-        let base_lane = constants::ROUND_LANE(window * core.extents.window_rounds);
-        table.store(sequence, base_lane, constants::SCRATCH_STAGED, cold.len() as i32);
+        let base_lane = ScratchRequest::round(window * core.extents.window_rounds);
+        table.store(sequence, base_lane, ScratchRequest::STAGED, cold.len() as i32);
         if window == 0 {
-            table.store(sequence, constants::SCRATCH_ASK, constants::SCRATCH_STAGED, cold.len() as i32);
-            table.answer(sequence, constants::SCRATCH_ASK, false);
+            table.store(sequence, ScratchRequest::ASK, ScratchRequest::STAGED, cold.len() as i32);
+            table.answer(sequence, ScratchRequest::ASK, false);
         }
         Rounds {
             hits,
@@ -4465,15 +4428,15 @@ impl Scratch {
                 // set's).
                 let mut after = Vec::with_capacity(2);
                 if round + 1 < window_rounds {
-                    after.push((sequence, constants::ROUND_LANE(base + round + 1)));
+                    after.push((sequence, ScratchRequest::round(base + round + 1)));
                 }
                 if round + 1 == rounds.rounds {
                     if place + 1 < set.end {
-                        after.push((group + (place + 1) as u64, constants::ROUND_LANE(base)));
+                        after.push((group + (place + 1) as u64, ScratchRequest::round(base)));
                     } else if window + 1 < core.extents.windows {
-                        after.push((group + set.start as u64, constants::ROUND_LANE((window + 1) * window_rounds)));
+                        after.push((group + set.start as u64, ScratchRequest::round((window + 1) * window_rounds)));
                     } else if let Some(next_start) = next_set_start {
-                        after.push((group + next_start as u64, constants::ROUND_LANE(0)));
+                        after.push((group + next_start as u64, ScratchRequest::round(0)));
                     }
                 }
                 core.taken.push(Taken {
@@ -4492,7 +4455,7 @@ impl Scratch {
             rounds.served.bytes += chunk.len() as u64 * expert_bytes;
             rounds.took.conveyed += chunk.len() as u64;
             if round != last_round {
-                table.answer(sequence, constants::ROUND_LANE(base + round), false);
+                table.answer(sequence, ScratchRequest::round(base + round), false);
                 shared.parks.settle();
             }
             rounds.round += 1;
@@ -4597,7 +4560,7 @@ impl Scratch {
                 // the pass or seed commit).
                 let table = &core.layers[layer].scratch;
                 for round in (last_round..window_rounds).rev() {
-                    table.answer(sequence, constants::ROUND_LANE(base + round), false);
+                    table.answer(sequence, ScratchRequest::round(base + round), false);
                     shared.parks.settle();
                 }
             }
@@ -4707,7 +4670,7 @@ impl Scratch {
 #[cfg(test)]
 mod tests {
     use super::{
-        HostRecord, Lease, PassReaderEvent, ReaderId, ScratchRing, compose_rounds, prefill_hit_probability,
+        CopyTicket, HostRecord, Lease, PassReaderEvent, ReaderId, ScratchRing, compose_rounds, prefill_hit_probability,
     };
     use crate::experts::directory::{Directory, HostTier, Placement};
     use super::super::steps::ScratchGroup;
@@ -4962,7 +4925,7 @@ mod tests {
         let form = [1usize; 3];
         let gen = ring.begin_or_get_generation(1, 0, 0, 0);
         let _slots = ring.alloc(gen, &form, 8, 3);
-        ring.record_copy_batch(gen.generation, 42, vec![(0, HostRecord(7))]);
+        ring.record_copy_batch(gen.generation, CopyTicket::fixture(42), vec![(0, HostRecord(7))]);
 
         // Cancel before GPU submit (0 readers): closes reader admission, but
         // producer is still open AND copy ticket 42 is still in flight.
@@ -4976,7 +4939,7 @@ mod tests {
         assert_eq!(ring.used, 3);
 
         // Copy ticket 42 completes -> source pin returned AND generation retires!
-        let (released, err, progressed) = ring.settle_copies(|t| Ok(t == 42));
+        let (released, err, progressed) = ring.settle_copies(|t| Ok(t == CopyTicket::fixture(42)));
         assert!(err.is_none());
         assert!(progressed);
         assert_eq!(released, vec![(0, HostRecord(7))]);
@@ -5028,7 +4991,7 @@ mod tests {
         let gen = ring.begin_or_get_generation(1, 0, 0, 0);
         let _slots = ring.alloc(gen, &form, 8, 2);
         // Seed-only batch: empty HostRecord pin list, reading ScratchRing -> Bank.
-        ring.record_copy_batch(gen.generation, 99, Vec::new());
+        ring.record_copy_batch(gen.generation, CopyTicket::fixture(99), Vec::new());
         ring.finish_producer(gen.generation);
 
         let r1 = ReaderId(1);
@@ -5040,7 +5003,7 @@ mod tests {
         assert_eq!(ring.used, 2);
 
         // Once seed copy ticket 99 completes on Copies, generation retires!
-        let (released, err, progressed) = ring.settle_copies(|t| Ok(t == 99));
+        let (released, err, progressed) = ring.settle_copies(|t| Ok(t == CopyTicket::fixture(99)));
         assert!(released.is_empty());
         assert!(err.is_none());
         assert!(progressed);
@@ -5059,7 +5022,7 @@ mod tests {
         // Case 1: Queue-wide fault on an in-flight `Copies` batch.
         let gen_copy_fault = ring.begin_or_get_generation(1, 0, 0, 0);
         let _s0 = ring.alloc(gen_copy_fault, &form, 8, 3);
-        ring.record_copy_batch(gen_copy_fault.generation, 7, vec![(0, HostRecord(11))]);
+        ring.record_copy_batch(gen_copy_fault.generation, CopyTicket::fixture(7), vec![(0, HostRecord(11))]);
         ring.finish_producer(gen_copy_fault.generation);
         let r0 = ReaderId(1);
         assert!(ring.register_reader(gen_copy_fault.generation, r0));
@@ -5107,13 +5070,13 @@ mod tests {
         let form = [1usize; 2];
         let gen = ring.begin_or_get_generation(1, 0, 0, 0);
         let _slots = ring.alloc(gen, &form, 4, 2);
-        ring.record_copy_batch(gen.generation, 17, vec![(0, HostRecord(3))]);
+        ring.record_copy_batch(gen.generation, CopyTicket::fixture(17), vec![(0, HostRecord(3))]);
 
         // Group ends on the device: close admission, then settle copies.
         assert!(!ring.close_group_admission(1));
         let (released, first_error, progressed) =
             ring.settle_copies(|ticket| {
-                assert_eq!(ticket, 17);
+                assert_eq!(ticket, CopyTicket::fixture(17));
                 Err("dma queue fault".into())
             });
         assert!(released.is_empty(), "faulted copy must keep HostRecord source pins held");
@@ -5160,16 +5123,16 @@ mod tests {
         // Active Copies batch blocks only callers holding its ticket (`11`);
         // a sibling step with no unpublished partial copies (`&[]`) or an
         // unrelated ticket (`&[99]`) does not stall on ticket 11.
-        ring.record_copy_batch(gen1.generation, 11, vec![(0, HostRecord(1))]);
+        ring.record_copy_batch(gen1.generation, CopyTicket::fixture(11), vec![(0, HostRecord(1))]);
         assert!(ring.copies_settled(gen1.generation, &[]));
-        assert!(ring.copies_settled(gen1.generation, &[99]));
-        assert!(!ring.copies_settled(gen1.generation, &[11]));
-        let (released, err, progressed) = ring.settle_copies(|t| Ok(t == 11));
+        assert!(ring.copies_settled(gen1.generation, &[CopyTicket::fixture(99)]));
+        assert!(!ring.copies_settled(gen1.generation, &[CopyTicket::fixture(11)]));
+        let (released, err, progressed) = ring.settle_copies(|t| Ok(t == CopyTicket::fixture(11)));
         assert_eq!(released, vec![(0, HostRecord(1))]);
         assert!(err.is_none());
         assert!(progressed);
         assert!(ring.copies_settled(gen1.generation, &[]));
-        assert!(ring.copies_settled(gen1.generation, &[11]));
+        assert!(ring.copies_settled(gen1.generation, &[CopyTicket::fixture(11)]));
 
         // In-flight GPU convert pins gen1 even after producer + reader close.
         ring.record_gpu_convert(gen1.generation);
@@ -5189,18 +5152,18 @@ mod tests {
         let gen2 = ring.begin_or_get_generation(2, 0, 0, 0);
         let _slots2 = ring.alloc(gen2, &form, 4, 2);
         ring.record_gpu_convert(gen2.generation);
-        ring.record_copy_batch(gen2.generation, 22, vec![(0, HostRecord(2))]);
+        ring.record_copy_batch(gen2.generation, CopyTicket::fixture(22), vec![(0, HostRecord(2))]);
         assert!(!ring.finish_gpu_convert(gen1.generation), "stale gen1 completion is a no-op");
         assert!(ring.is_live(gen2.generation));
         assert!(ring.copies_settled(gen2.generation, &[]));
-        assert!(ring.copies_settled(gen2.generation, &[99]));
-        assert!(!ring.copies_settled(gen2.generation, &[22]));
+        assert!(ring.copies_settled(gen2.generation, &[CopyTicket::fixture(99)]));
+        assert!(!ring.copies_settled(gen2.generation, &[CopyTicket::fixture(22)]));
 
         // Quarantined gen2 must NOT report copies_settled even for `&[]` or
         // an unrelated ticket.
         ring.quarantine(gen2.generation);
         assert!(!ring.copies_settled(gen2.generation, &[]));
-        assert!(!ring.copies_settled(gen2.generation, &[99]));
+        assert!(!ring.copies_settled(gen2.generation, &[CopyTicket::fixture(99)]));
     }
 
     /// Regression test (`mgyvnk`): a duplicate `finish_gpu_convert` on a live
@@ -5328,7 +5291,7 @@ mod tests {
 
     #[test]
     fn prefill_prefetch_uses_read_admission_break_even_and_knee_bound() {
-        use magnitude_cost_model::{ReadAdmission, ReadLine, Terms};
+        use magnitude_cost_model::{DemandStall, HostMemoryDomain, NonNegativeF64, ReadAdmission, ReadLine, Terms};
         let expert_bytes = 4 * 1024 * 1024;
         // Drive-knee queue bound derives from max(workers, ceil(knee / expert_bytes)).
         assert_eq!(super::ahead_queue_bound(32 * 1024 * 1024, expert_bytes, 4), 8);
@@ -5336,19 +5299,24 @@ mod tests {
         assert_eq!(super::ahead_queue_bound(4 * 1024 * 1024, expert_bytes, 12), 12);
         assert_eq!(super::ahead_queue_bound(0, expert_bytes, 0), 1);
 
-        // High-latency / fast-bandwidth drive: break_even = t_bw / (lambda + t_bw)
-        // = 0.2 ms / (0.8 ms + 0.2 ms) = 0.20, admitting hit_prob = 0.30 (which
+        // Measured 1 ms demand stall and a fast drive: break_even = t_bw / stall
+        // = 0.2 ms / 1 ms = 0.20, admitting hit_prob = 0.30 (which
         // the old hardcoded 0.80 threshold wrongly rejected).
         let drive_bound = Terms { drive: 1.0, ..Terms::default() };
+        let stall_1ms = DemandStall::LiveObserved(NonNegativeF64::new(1e-3).unwrap());
         let fast_line = ReadLine::new(0.8e-3, 0.2e-3 / expert_bytes as f64).unwrap();
-        let fast_adm = ReadAdmission::drive(drive_bound, Some(fast_line), None, None);
+        let fast_adm = super::super::telemetry::ReadPrice::priced(
+            ReadAdmission::drive(drive_bound, fast_line, stall_1ms, HostMemoryDomain::Unified),
+        );
         assert!(super::admits_prefill_prefetch(0.30, &fast_adm, expert_bytes, 0.0));
         assert!(!super::admits_prefill_prefetch(0.10, &fast_adm, expert_bytes, 0.0));
 
-        // Saturated low-latency drive: break_even = 0.9 ms / (0.1 ms + 0.9 ms) = 0.90,
+        // Same demand stall and a slower drive: break_even = 0.9 ms / 1 ms = 0.90,
         // rejecting hit_prob = 0.80 when idle = 0, but admitting when idle slack covers t_bw.
         let slow_line = ReadLine::new(0.1e-3, 0.9e-3 / expert_bytes as f64).unwrap();
-        let slow_adm = ReadAdmission::drive(drive_bound, Some(slow_line), None, None);
+        let slow_adm = super::super::telemetry::ReadPrice::priced(
+            ReadAdmission::drive(drive_bound, slow_line, stall_1ms, HostMemoryDomain::Unified),
+        );
         assert!(!super::admits_prefill_prefetch(0.80, &slow_adm, expert_bytes, 0.0));
         assert!(super::admits_prefill_prefetch(0.80, &slow_adm, expert_bytes, 0.9e-3));
 

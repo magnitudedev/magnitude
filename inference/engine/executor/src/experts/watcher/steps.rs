@@ -23,7 +23,6 @@ use crate::experts::directory::{Park, Piece, Point};
 use crate::experts::events::Events;
 use crate::FlightDepth;
 use crate::operation::{LaunchWork, RequestId};
-use magnitude_kernels::constants::VERIFY_ROWS;
 use crate::programs::Chain;
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::{NonZeroU64, NonZeroU8};
@@ -1631,15 +1630,6 @@ impl Shared {
                     domain: DecodeDomain::TargetDecode,
                     launch: None,
                     recorded: None,
-                    // A decode step issues a site flight, through which one of
-                    // the executor's workers polls the site's requests: none
-                    // where no layer's split leaves the CPU features, nor while
-                    // every sited layer is whole, which asks the CPU nothing.
-                    _flight: self
-                        .sites_served
-                        .load(std::sync::atomic::Ordering::Acquire)
-                        .then(|| self.compute.flight())
-                        .flatten(),
                     // A decode step on its flight's stamp times its blocks by
                     // the lines it begins under, once they are priced.
                     sampled: self.telemetry.samples(admission.next).then(|| self.priced()).flatten(),
@@ -1648,11 +1638,6 @@ impl Shared {
                     domain: DecodeDomain::DraftDecode,
                     launch: None,
                     recorded: None,
-                    _flight: self
-                        .sites_served
-                        .load(std::sync::atomic::Ordering::Acquire)
-                        .then(|| self.compute.flight())
-                        .flatten(),
                     sampled: self.telemetry.samples(admission.next).then(|| self.priced()).flatten(),
                 }),
             };
@@ -1694,7 +1679,7 @@ pub(crate) struct ExpertStep {
 }
 
 /// A step's route form and its form-specific state: a grouped step carries
-/// none; a decode step owns its launch, recording flag, site flight, and
+/// none; a decode step owns its launch, recording flag, and
 /// block-timing sample lines.
 /// Per-row prompt routes exported from grouped prefill (`SplitValues::crossing.routes`)
 /// to seed `TokenRoutes` before decode step 1.
@@ -1729,9 +1714,6 @@ struct DecodeStep {
     /// Its decode launch's rows and context.
     launch: Option<DecodeLaunch>,
     recorded: Option<Recording>,
-    /// The site flight a decode step issues while it runs, where the load
-    /// has site work.
-    _flight: Option<crate::experts::compute::Flight>,
     /// The lines a sampled decode step's blocks are timed by
     /// (`Telemetry::samples`), decided as it begins; none of a step not
     /// sampled.
@@ -1845,7 +1827,7 @@ impl GuessedRows {
 pub(super) struct DecodeLaunch {
     pub(super) rows: usize,
     /// Its rows' requests and positions, the first `rows` ([`Self::placed`]).
-    placed: [(RequestId, u64); VERIFY_ROWS as usize],
+    placed: [(RequestId, u64); magnitude_kernels::entries::constants::VERIFY_ROWS as usize],
     pub(super) tokens: u64,
     pub(super) guessed: GuessedRows,
 }
@@ -1941,9 +1923,9 @@ impl ExpertStep {
         assert_eq!(decode.domain, DecodeDomain::TargetDecode, "a draft decode step has no target decode launch");
         let count = rows.len();
         assert!(count > 0, "a decode launch runs a row");
-        assert!((count + padding) as u64 <= magnitude_kernels::constants::VERIFY_ROWS, "a decode launch of {count} rows and {padding} padding");
+        assert!((count + padding) as u64 <= magnitude_kernels::entries::constants::VERIFY_ROWS, "a decode launch of {count} rows and {padding} padding");
         let (mut front, mut acceptable, mut reading, mut tokens, mut sequences) = (0u32, 0u32, 0u64, 0u64, 0u32);
-        let mut verifying = [RequestId(0); VERIFY_ROWS as usize];
+        let mut verifying = [RequestId(0); magnitude_kernels::entries::constants::VERIFY_ROWS as usize];
         let mut verifying_requests = 0usize;
         let rows = rows.collect::<Box<[_]>>();
         for (index, row) in rows.iter().enumerate() {
@@ -1968,7 +1950,7 @@ impl ExpertStep {
                 );
             }
         }
-        let mut placed = [(RequestId(0), 0); VERIFY_ROWS as usize];
+        let mut placed = [(RequestId(0), 0); magnitude_kernels::entries::constants::VERIFY_ROWS as usize];
         for (at, row) in placed.iter_mut().zip(rows.iter()) {
             *at = (row.request, row.position);
         }
@@ -2305,13 +2287,13 @@ impl ExpertStep {
             lend: Default::default(),
             covers: Default::default(),
             resizing: ResizeHandoff::new(),
+            rehoming: Default::default(),
             traffic_held: Default::default(),
             traffic_quiet: Default::default(),
             backing: Default::default(),
             joins: super::Joins::new(),
             life: Life::new(),
             // An executor of no thread and no site layer.
-            sites_served: std::sync::atomic::AtomicBool::new(true),
             compute: crate::experts::HostCompute::start(Vec::new(), &crate::experts::ComputeThreads::unplaced(Vec::new()))
                 .unwrap()
                 .handle(),
@@ -2328,6 +2310,7 @@ impl ExpertStep {
             prices: std::sync::Mutex::new(None),
             settled: Default::default(),
             transport: crate::experts::transport::ExpertTransport::new_registry_only(),
+            landing_waits: Default::default(),
             read_line: None,
             policy: Default::default(),
             mirror: None,

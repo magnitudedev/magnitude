@@ -487,67 +487,6 @@ fn fragmented_multiblock_reclaim_vacates_one_block_without_collateral_wipeout() 
     changes.change(|_| drop((claim, bank_records, stores)));
 }
 
-/// Shared global tail decode-stage scratch (`Stores::alias_tail_stage`) maps
-/// multiple groups' `[stage_base .. stage_base + stage_slots)` ranges onto ONE
-/// shared backing tensor outside the pool's granule tracker: zero pool blocks
-/// are charged for tail scratch, `present()` excludes tail slots, subsequent
-/// `claim_to()` growth never collides with `stage_base`, and writes to group 0's
-/// tail slot are visible through group 1's aliased tail slot.
-#[test]
-fn stores_alias_tail_stage_shares_one_backing_and_excludes_present() {
-    let device = crate::test_support::open_backend(&seismic::Devices::discover(&[]).unwrap(), seismic::BackendName::Cpu).unwrap();
-    let stage_base = 16u64;
-    let stage_slots = 4u64;
-    let total_slots = stage_base + stage_slots;
-    let regions = [seismic::SlabRegion { element: seismic::Element::i32(), row_shape: vec![16] }];
-    let layout = seismic::SlabLayout::for_regions(1, total_slots, &regions).unwrap();
-    let granule = layout.slab_bytes.next_multiple_of(layout.slab_alignment);
-    let block_bytes = 4 * granule;
-    let block = seismic::BlockSize { bytes: block_bytes, held: block_bytes, absent: granule };
-
-    let scope = crate::memory::ledger::Ledgers::strict();
-    let _owner = scope.changes().own();
-    let ledger = scope.ledger(seismic::StoreIdentity::HostRam, Arc::new(crate::memory::ledger::LoadShape { stores: Vec::new() }));
-    ledger.read(ledger.sampled(Instant::now()), crate::memory::supply::Reading::device(1 << 40, 1 << 40, crate::domain::fixtures::NO_LAG));
-    let changes = scope.changes().clone();
-    let entries = ledger.pool_block(crate::memory::ledger::PoolClass::PRIMARY_RECORDS, std::num::NonZeroU64::new(block_bytes).unwrap());
-    let charges = seismic::Charges::tally(&device);
-    let pool = seismic::Pool::open(&entries.charges(&device, seismic::Contract::Shared), seismic::Contract::Shared, granule, block_bytes).unwrap();
-    let store0 = seismic::SlabTensor::in_pool(&charges, &pool, 1, total_slots, &regions).unwrap();
-    let store1 = seismic::SlabTensor::in_pool(&charges, &pool, 1, total_slots, &regions).unwrap();
-    let stores = Arc::new(Stores::new(
-        vec![(pool.clone(), block)],
-        vec![0, 0],
-        vec![(store0, 0, vec![64]), (store1, 0, vec![64])],
-    ));
-    let claim = ledger
-        .change(|keeping| ledger.backing(&keeping.claims(), crate::memory::ledger::PoolClass::PRIMARY_RECORDS, 2 * stage_base * granule))
-        .expect("32 slabs fit");
-    // SAFETY: test immediately initializes or inspects aliased tail slots.
-    let backing = unsafe { seismic::Tensor::uninitialized(&charges, seismic::Element::u32(), &[(stage_slots * granule) / 4]) }.unwrap();
-
-    changes.change(|_| {
-        let initial = stores.claim_to(0, 8).unwrap();
-        assert_eq!(initial, (0..8).collect::<Vec<_>>());
-        let tail0 = stores.alias_tail_stage(0, stage_base, stage_slots, &backing, granule).unwrap();
-        let tail1 = stores.alias_tail_stage(1, stage_base, stage_slots, &backing, granule).unwrap();
-        assert_eq!(tail0, (16..20).collect::<Vec<_>>());
-        assert_eq!(tail1, (16..20).collect::<Vec<_>>());
-    });
-    assert_eq!(stores.present(0), 8, "present() must exclude aliased tail decode stage scratch");
-    assert_eq!(stores.present(1), 0, "present() must exclude aliased tail decode stage scratch");
-    assert_eq!(stores.charged(), 2 * block_bytes, "aliased tail slots must consume zero pool blocks (only 8 slabs = 2 blocks)");
-
-    changes.change(|_| {
-        let growth = stores.claim_to(0, 12).unwrap();
-        assert_eq!(growth, (8..12).collect::<Vec<_>>(), "claim_to must claim below stage_base");
-    });
-    assert_eq!(stores.present(0), 12);
-    assert_eq!(stores.charged(), 3 * block_bytes, "12 slabs = 3 blocks, zero pool charge for aliased tail slots");
-
-    changes.change(|_| drop((claim, stores, backing)));
-}
-
 /// Issue #529 regression: when multi-group growth claims a new slot for group 0
 /// (allocating a new block in the shared pool) and group 1 hits a capacity
 /// refusal, `grow_by_slots` rolls back group 0 cleanly without panicking,

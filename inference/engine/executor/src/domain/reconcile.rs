@@ -156,6 +156,13 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                         bank.discarded(step, request);
                     }
                 }
+                // Check target publication BEFORE committing head advances so a
+                // chain-opening/joining failure aborts the head advances and
+                // keeps target and head state atomic.
+                if let Err(error) = published {
+                    self.return_head_advances(request, head);
+                    return Err(error);
+                }
                 // Then the head advances commit what they always commit, whatever
                 // the decision: a prompt chunk's drafter entry its every row, and the
                 // front head launch behind a chained forward its one entry row (the
@@ -209,7 +216,6 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                         }
                     }
                 }
-                published?;
                 let boundary = match &pending.outcome {
                     Outcome::Forward { rows, .. } => rows
                         .last()

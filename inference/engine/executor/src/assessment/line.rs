@@ -1,10 +1,7 @@
-//! The machine's line: what the hardware itself reaches on an executor,
-//! which floors are judged against (a kernel's floor is the larger of its
-//! bytes over the stream rate and its multiply-adds over its operand's
-//! peak): the rate device memory streams at, and the arithmetic peak of
-//! each operand type the backend's forms multiply in. The third figure of
-//! the line, an empty dependent launch, is the executor's costs' launch
-//! ([`super::ExecutorCosts::launch`]), which the launch graph measures.
+//! The machine line records achieved memory bandwidth, arithmetic throughput
+//! for each operand type, and the launch cost from [`super::ExecutorCosts::launch`].
+//! The rates support empirical comparisons. Faster implementations may exist,
+//! so dividing a workload by a measured rate cannot certify a physical floor.
 //!
 //! The line is a development measurement and runs only on request, and is
 //! built only with the `machine-line` feature (so no served engine carries
@@ -13,7 +10,7 @@
 //! a tool that needs it has the measurement job take its requests alone
 //! ([`super::requests::line_outstanding`]).
 //!
-//! Each figure is a dedicated kernel's (`line/line.seismic`) doing only what it
+//! Each figure times a dedicated runtime hardware probe doing only what it
 //! measures, never one of our kernels, timed by the measurement job at
 //! every value of its one declared parameter, UNROLL (the independent loads
 //! or multiply chains a lane keeps in flight): the figure is the fastest,
@@ -35,21 +32,18 @@
 //! by.
 
 use super::executor_costs::{
-    executor_identity, failed, largest_cache, named, rotation_sets, ExecutorCostsError, Formation, MeasuredCost, Walks,
+    executor_identity, largest_cache, named, rotation_sets, ExecutorCostsError, MeasuredCost, Walks,
 };
 use super::streaming_costs::{MemoryCosts, Sweeps};
-use magnitude_line_kernels::{line_f32, line_int8, line_matrix, line_matrix_f32, line_stream};
+pub use seismic::line::Operand;
+use seismic::{
+    line::{LineProbes, Probe, ROW_GROUP_VALUES},
+    HARDWARE_PROBE_REV,
+};
 use seismic::measure::{Reason, Record, RecordStore, StoreError, Timing, Unformed};
-use seismic::{BackendName, Device, DeviceTopology, Element, Entry, Executor, NativeKernel, Point, PointKey, Tensor};
+use seismic::{BackendName, DeviceTopology, Executor, PointKey};
 use std::cell::OnceCell;
 use std::fmt;
-
-/// The parameter every probe is timed at each value of.
-const UNROLL: &str = "UNROLL";
-
-/// The f32 values one 32-lane group's 16-byte loads read at UNROLL 1: a
-/// stream row's values are a multiple of them times its UNROLL.
-const GROUP_VALUES: u64 = 32 * 4;
 
 /// The f32 values of the stream's rows, each row length a probe of its own:
 /// which streams fastest is the device's. An M4 Pro streams 2 KiB rows at
@@ -58,47 +52,13 @@ const GROUP_VALUES: u64 = 32 * 4;
 /// (CUDA) and 870 (Vulkan), and 2 KiB rows at 870 and 862. A row length is
 /// timed at each UNROLL its row holds whole (UNROLL to 4 at 2 KiB, to 16 at
 /// 8 KiB).
-const ROW_VALUES: [u64; 2] = [GROUP_VALUES * 4, GROUP_VALUES * 16];
+const ROW_VALUES: [u64; 2] = [ROW_GROUP_VALUES * 4, ROW_GROUP_VALUES * 16];
 
 /// The bytes one call of the stream reads: 0.3 ms at an RTX 3090's
 /// 0.9 TB/s, 1 ms at an M4 Pro's or a GB10's quarter of that, so a launch's
 /// microseconds are under 1% of a call, and a point's share of the job
 /// holds tens of samples (each at least tuning's least device time).
 const STREAM_CALL_BYTES: u64 = 256 << 20;
-
-/// What a peak probe's lanes are seeded with, and write back: an f32 whose
-/// half and bf16 are exact, twice which truncates to the int8 operand 1, so
-/// every product stays far from overflow over a probe's steps.
-const SEED: f32 = 0.5;
-
-/// An operand type the forms multiply in, whose peak the line holds.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Operand {
-    /// Fused f32 multiply-adds.
-    F32,
-    /// 16-bit matrix multiply-adds into f32: Metal's half simdgroup
-    /// matrices, CUDA's bf16 MMA, Vulkan's f16 cooperative matrices.
-    Matrix,
-    /// f32 matrix multiply-adds into f32: Metal's float simdgroup matrices,
-    /// the operand of its token-packing form, whose every multiply-add
-    /// carries two products (so that form's floor is half its products
-    /// over this peak).
-    MatrixF32,
-    /// int8 multiply-adds into i32: CUDA's s8 MMA, the CPU tier's
-    /// quantized dots.
-    Int8,
-}
-
-impl Operand {
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::F32 => "f32",
-            Self::Matrix => "matrix",
-            Self::MatrixF32 => "matrix_f32",
-            Self::Int8 => "int8",
-        }
-    }
-}
 
 /// One probe's figure: the fastest of its timings, and the UNROLL it ran at.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -236,73 +196,6 @@ impl From<StoreError> for MachineLineError {
     }
 }
 
-/// A probe kernel: a call's arguments, one of its operands' inputs and an
-/// output.
-trait Probe: Entry + Send + Sync {
-    fn args<'a>(operands: &'a Operands, input: &'a Tensor, out: &'a mut Tensor) -> Self::Args<'a>;
-
-    /// Why `device` lacks the probe's operand, where a property of the
-    /// device says so, which the probe's declaration cannot: a kernel's
-    /// identity, which keys its records, names no device.
-    fn lacking(_device: &Device) -> Option<String> {
-        None
-    }
-}
-
-impl Probe for line_stream::Entry {
-    fn args<'a>(_operands: &'a Operands, input: &'a Tensor, out: &'a mut Tensor) -> Self::Args<'a> {
-        line_stream::Args { input, out }
-    }
-}
-
-impl Probe for line_f32::Entry {
-    fn args<'a>(operands: &'a Operands, x: &'a Tensor, out: &'a mut Tensor) -> Self::Args<'a> {
-        line_f32::Args { x, steps: operands.steps(), out }
-    }
-}
-
-impl Probe for line_matrix::Entry {
-    fn args<'a>(operands: &'a Operands, x: &'a Tensor, out: &'a mut Tensor) -> Self::Args<'a> {
-        line_matrix::Args { x, steps: operands.steps(), out }
-    }
-
-    fn lacking(device: &Device) -> Option<String> {
-        match device.properties() {
-            // The forms run tensor operations here, which the probe does not time.
-            seismic::device::DeviceProperties::Metal(properties) if properties.tensor_ops.holds() => {
-                Some("the forms run tensor operations on this device, which the probe does not time".to_owned())
-            }
-            _ => (device.forms_matrix_path() == Some(false))
-                .then(|| "the device has no cooperative matrices to form".to_owned()),
-        }
-    }
-}
-
-impl Probe for line_matrix_f32::Entry {
-    fn args<'a>(operands: &'a Operands, x: &'a Tensor, out: &'a mut Tensor) -> Self::Args<'a> {
-        line_matrix_f32::Args { x, steps: operands.steps(), out }
-    }
-}
-
-impl Probe for line_int8::Entry {
-    fn args<'a>(operands: &'a Operands, x: &'a Tensor, out: &'a mut Tensor) -> Self::Args<'a> {
-        line_int8::Args { x, steps: operands.steps(), out }
-    }
-
-    /// The CPU's quantized dots are the tier's instructions; a tier with none
-    /// would time a scalar loop of ours, not the hardware.
-    fn lacking(device: &Device) -> Option<String> {
-        match device.properties() {
-            seismic::device::DeviceProperties::Cpu(_)
-                if seismic::cpu::Tier::detected().is_none_or(|tier| tier.quantized_dots() == 0) =>
-            {
-                Some("the CPU's tier has no quantized dot instructions".to_owned())
-            }
-            _ => None,
-        }
-    }
-}
-
 /// The shape of the probes on an executor.
 #[derive(Clone, Copy, Debug)]
 struct Shape {
@@ -351,88 +244,53 @@ impl Shape {
         self.call_bytes / (columns * 4)
     }
 
-    /// What a stream's call of rows of `columns` values reads, its key's
-    /// point.
-    fn stream(self, columns: u64) -> (f64, Vec<(&'static str, u64)>) {
-        (self.call_bytes as f64, vec![("rows", self.rows(columns)), ("columns", columns), ("sets", self.sets)])
-    }
-
     /// The multiply-adds a lane of `operand`'s peak makes.
     fn steps(self, operand: Operand) -> u64 {
         self.steps[operand as usize]
     }
 
-    /// `operand`'s peak's operations a call at `multiple` times its steps,
-    /// a multiply-add two, and its key's point.
-    fn peak(self, operand: Operand, multiple: u64) -> (f64, Vec<(&'static str, u64)>) {
-        let steps = self.steps(operand) * multiple;
-        (2. * (self.lanes * steps) as f64, vec![("lanes", self.lanes), ("steps", steps)])
-    }
 }
 
-/// One probe on an executor: its formation, its declared UNROLL values in
-/// ascending order, and what a call does (its units and its key's point).
-struct Plan<E: Entry> {
-    formation: Formation<E>,
-    unrolls: Vec<u64>,
+/// The workload, work units per call and valid chain counts always come
+/// from the same probe. Records are keyed by the hardware suite revision.
+struct Plan {
+    probe: Probe,
+    unrolls: &'static [u64],
     units: f64,
-    point: Vec<(&'static str, u64)>,
 }
 
-impl<E: Probe> Plan<E> {
-    /// The probe of `E` formed at `statics` on `backend`, none where the
-    /// backend has no implementation of it (its forms multiply no such
-    /// operand).
-    fn of(
-        backend: BackendName,
-        entry: seismic::BoundEntry<E>,
-        statics: &[(&'static str, u64)],
-        (units, point): (f64, Vec<(&'static str, u64)>),
-    ) -> Result<Option<Self>, ExecutorCostsError> {
-        let Some(implementation) = seismic::generated::native_implementation_for_backend::<E>(backend)
-            .map_err(|error| failed(E::NAME)(&error))?
-        else {
-            return Ok(None);
+impl Plan {
+    fn of(backend: BackendName, probe: Probe) -> Self {
+        let units = match probe {
+            Probe::Rows { rows, columns, .. } => (rows * columns * 4) as f64,
+            Probe::Peak { lanes, steps, .. } => 2. * (lanes * steps) as f64,
         };
-        let parameter = implementation
-            .params
-            .iter()
-            .find(|parameter| parameter.name == UNROLL)
-            .ok_or_else(|| ExecutorCostsError::new(format!("`{}` declares no {UNROLL} on {}", E::NAME, backend.as_str())))?;
-        let mut unrolls = parameter.values.clone();
-        unrolls.sort_unstable();
-        Ok(Some(Self { formation: Formation::new(entry, statics), unrolls, units, point }))
+        Self { probe, units, unrolls: probe.unrolls(backend) }
     }
 
-    /// The key of its point at `unroll`.
-    fn key(
-        &self,
-        identity: &seismic::Identity,
-        backend: BackendName,
-        tensor_ops: bool,
-        unroll: u64,
-    ) -> Result<PointKey, ExecutorCostsError> {
-        Ok(PointKey {
+    fn key(&self, identity: &seismic::Identity, unroll: u64) -> PointKey {
+        PointKey {
             subject: seismic::PointSubject::executor(identity),
-            kernels: vec![self.formation.identity(backend, tensor_ops)?],
-            configuration: named(&[("unroll", unroll)]),
-            point: named(&self.point),
-        })
+            kernels: Vec::new(),
+            configuration: named(&[(self.probe.name(), u64::from(HARDWARE_PROBE_REV)), ("unroll", unroll)]),
+            point: match self.probe {
+                Probe::Rows { rows, columns, sets } => named(&[("rows", rows), ("columns", columns), ("sets", sets)]),
+                Probe::Peak { lanes, steps, .. } => named(&[("lanes", lanes), ("steps", steps)]),
+            },
+        }
     }
 
     /// The record at `unroll`: its timing, or why it is unobtainable.
     fn load(
         &self,
         identity: &seismic::Identity,
-        backend: BackendName,
-        tensor_ops: bool,
         store: &dyn RecordStore<PointKey>,
         unroll: u64,
     ) -> Result<Result<Timing, Reason>, MachineLineError> {
-        match store.load(&self.key(identity, backend, tensor_ops, unroll)?)? {
-            Some(Record::Measured(timing)) => Ok(Ok(timing)),
+        match store.load(&self.key(identity, unroll))? {
+            Some(Record::Measured(timing)) => Ok(Ok(timing.timing)),
             Some(Record::Unobtainable { reason }) => Ok(Err(reason)),
-            None => Err(MachineLineError::Unrecorded { probe: E::NAME, unroll }),
+            None => Err(MachineLineError::Unrecorded { probe: self.probe.name(), unroll }),
         }
     }
 
@@ -441,14 +299,12 @@ impl<E: Probe> Plan<E> {
     fn stored(
         &self,
         identity: &seismic::Identity,
-        backend: BackendName,
-        tensor_ops: bool,
         store: &dyn RecordStore<PointKey>,
     ) -> Result<Result<Rate<Line>, Reason>, MachineLineError> {
         let mut rates = Vec::new();
         let mut unobtainable = None;
-        for &unroll in &self.unrolls {
-            match self.load(identity, backend, tensor_ops, store, unroll)? {
+        for &unroll in self.unrolls {
+            match self.load(identity, store, unroll)? {
                 Ok(timing) => rates.push((unroll, MeasuredCost::rate(self.units, &timing))),
                 Err(reason) => {
                     unobtainable.get_or_insert(reason);
@@ -461,75 +317,14 @@ impl<E: Probe> Plan<E> {
         }
     }
 
-    /// Time each configuration in the measurement job (`walks`), each
-    /// formed, all at once on the host's threads, when the first is made,
-    /// its calls rotating through `operands`' inputs (made once), each into
-    /// an output of its own; none on a device that lacks the operand
-    /// ([`Probe::lacking`]).
-    fn measure(
-        &self,
-        walks: &mut Walks<'_, '_>,
-        operands: &OnceCell<Result<Operands, ExecutorCostsError>>,
-        make: impl Fn(&seismic::Charges) -> Result<Operands, ExecutorCostsError>,
-    ) -> Result<(), ExecutorCostsError> {
-        let (device, charges) = (walks.device(), walks.charges().clone());
-        let charges = &charges;
+    fn measure(&self, walks: &mut Walks<'_, '_>, probes: &mut LineProbes) {
         let identity = walks.identity();
-        let tensor_ops = device.info().forms_tensor_operations();
-        let kernels = OnceCell::<Vec<Result<NativeKernel<E>, ExecutorCostsError>>>::new();
-        for (index, &unroll) in self.unrolls.iter().enumerate() {
-            let (kernels, make) = (&kernels, &make);
-            walks.time(self.key(&identity, device.backend(), tensor_ops, unroll)?, false, move || {
-                if let Some(lacking) = E::lacking(device) {
-                    return Err(Unformed::Never(ExecutorCostsError::new(lacking)));
-                }
-                let kernel = kernels.get_or_init(|| {
-                    seismic::Workers::of_the_host().each(&self.unrolls, |&unroll| {
-                        self.formation.form_at(device, (UNROLL, unroll))
-                    })
-                })[index]
-                    .as_ref()
-                    .map_err(|error| Unformed::Never(error.clone()))?;
-                let operands = operands
-                    .get_or_init(|| make(charges))
-                    .as_ref()
-                    .map_err(|error| Unformed::Now(error.clone()))?;
-                let mut outs = operands
-                    .inputs
-                    .iter()
-                    .map(|_| Tensor::zeros(charges, Element::f32(), &[operands.outputs]))
-                    .collect::<Result<Vec<_>, _>>()
-                    .map_err(|error| Unformed::Now(failed("a probe's output")(&error)))?;
-                kernel
-                    .point(
-                        charges,
-                        operands
-                            .inputs
-                            .iter()
-                            .zip(&mut outs)
-                            .map(|(input, out)| E::args(operands, input, out))
-                            .collect(),
-                    )
-                    .map(Point::Kernel)
-                    .map_err(|error| Unformed::Now(failed(E::NAME)(&error)))
+        for &unroll in self.unrolls {
+            walks.time(self.key(&identity, unroll), walks.device().backend() == BackendName::Cpu, || {
+                probes.prepare(self.probe, unroll)
+                    .map_err(|error| match error { Unformed::Never(e) => Unformed::Never(ExecutorCostsError::new(e)), Unformed::Now(e) => Unformed::Now(ExecutorCostsError::new(e)) })
             });
         }
-        Ok(())
-    }
-}
-
-/// The inputs a probe's calls rotate through (a peak's one), a peak's steps
-/// (`[0, S]`, no values) and the length of a call's output.
-struct Operands {
-    inputs: Vec<Tensor>,
-    steps: Option<Tensor>,
-    outputs: u64,
-}
-
-impl Operands {
-    /// A peak's steps.
-    fn steps(&self) -> &Tensor {
-        self.steps.as_ref().expect("a peak's operands hold its steps")
     }
 }
 
@@ -539,34 +334,16 @@ impl Operands {
 const MULTIPLES: [u64; 3] = [1, 2, 4];
 
 /// One operand's peak probe, formed at each of [`MULTIPLES`] of its steps.
-struct Ladder<E: Entry> {
-    plans: [Plan<E>; 3],
+struct Ladder {
+    plans: [Plan; 3],
 }
 
-impl<E: Probe> Ladder<E> {
-    fn of(
-        backend: BackendName,
-        entry: &seismic::BoundEntry<E>,
-        shape: Shape,
-        operand: Operand,
-    ) -> Result<Option<Self>, ExecutorCostsError> {
-        let mut plans = Vec::with_capacity(MULTIPLES.len());
-        for multiple in MULTIPLES {
-            let statics = [("S", shape.steps(operand) * multiple)];
-            // A backend with no implementation has none at any multiple.
-            let Some(plan) = Plan::of(backend, entry.clone(), &statics, shape.peak(operand, multiple))? else {
-                return Ok(None);
-            };
-            plans.push(plan);
-        }
-        let plans = plans.try_into().unwrap_or_else(|plans: Vec<_>| {
-            unreachable!(
-                "a plan of each of the {} multiples, not {}",
-                MULTIPLES.len(),
-                plans.len()
-            )
+impl Ladder {
+    fn of(backend: BackendName, shape: Shape, operand: Operand) -> Option<Self> {
+        let plans = MULTIPLES.map(|multiple| {
+            Plan::of(backend, Probe::Peak { operand, lanes: shape.lanes, steps: shape.steps(operand) * multiple })
         });
-        Ok(Some(Self { plans }))
+        (!plans[0].unrolls.is_empty()).then_some(Self { plans })
     }
 
     fn points(&self) -> usize {
@@ -579,16 +356,14 @@ impl<E: Probe> Ladder<E> {
     fn stored(
         &self,
         identity: &seismic::Identity,
-        backend: BackendName,
-        tensor_ops: bool,
         store: &dyn RecordStore<PointKey>,
     ) -> Result<Peak, MachineLineError> {
         let mut points = Vec::new();
         let mut unobtainable = None;
-        for &unroll in &self.plans[0].unrolls {
+        for &unroll in self.plans[0].unrolls {
             let mut timings = Vec::with_capacity(MULTIPLES.len());
             for plan in &self.plans {
-                match plan.load(identity, backend, tensor_ops, store, unroll)? {
+                match plan.load(identity, store, unroll)? {
                     Ok(timing) => timings.push(timing),
                     Err(reason) => {
                         unobtainable.get_or_insert(reason);
@@ -623,23 +398,10 @@ impl<E: Probe> Ladder<E> {
         Ok(Peak::Unscaled { unroll: *unroll, ratio: marginal.ratio, seconds: marginal.seconds })
     }
 
-    fn measure(&self, walks: &mut Walks<'_, '_>, shape: Shape, operand: Operand) -> Result<(), ExecutorCostsError> {
-        for (plan, multiple) in self.plans.iter().zip(MULTIPLES) {
-            let steps = shape.steps(operand) * multiple;
-            plan.measure(walks, &OnceCell::new(), |charges: &seismic::Charges| {
-                let bytes = (0..shape.lanes).flat_map(|_| SEED.to_le_bytes()).collect::<Vec<_>>();
-                let input = Tensor::from_host(charges, Element::f32(), &[shape.lanes], &bytes)
-                    .map_err(|error| failed("a peak's seeds")(&error))?;
-                let steps = Tensor::zeros(charges, Element::i32(), &[0, steps])
-                    .map_err(|error| failed("a peak's steps")(&error))?;
-                Ok(Operands {
-                    inputs: vec![input],
-                    steps: Some(steps),
-                    outputs: shape.lanes,
-                })
-            })?;
+    fn measure(&self, walks: &mut Walks<'_, '_>, probes: &mut LineProbes) {
+        for plan in &self.plans {
+            plan.measure(walks, probes);
         }
-        Ok(())
     }
 }
 
@@ -710,46 +472,37 @@ fn reached(rates: &[(u64, MeasuredCost)]) -> Option<Rate<Line>> {
 
 /// The probes on an executor.
 struct Probes {
-    shape: Shape,
     /// The stream's probe at each row length ([`ROW_VALUES`]), on a device
     /// with memory of its own.
-    stream: Option<[Plan<line_stream::Entry>; 2]>,
+    stream: Option<[Plan; 2]>,
     /// The readers of the CPU's stream, its host memory's sweeps
     /// ([`host_readers`]); none on a device.
     host: Option<Result<[u64; 2], ExecutorCostsError>>,
     peaks: (
-        Option<Ladder<line_f32::Entry>>,
-        Option<Ladder<line_matrix::Entry>>,
-        Option<Ladder<line_matrix_f32::Entry>>,
-        Option<Ladder<line_int8::Entry>>,
+        Option<Ladder>,
+        Option<Ladder>,
+        Option<Ladder>,
+        Option<Ladder>,
     ),
 }
 
 impl Probes {
-    fn of(topology: &DeviceTopology, executor: &Executor) -> Result<Self, ExecutorCostsError> {
+    fn of(topology: &DeviceTopology, executor: &Executor) -> Self {
         let backend = executor.backend();
         let shape = Shape::of(topology, executor);
-        let [short, long] = ROW_VALUES.map(|columns| {
-            Plan::of(backend, line_stream::native_entry(), &[], shape.stream(columns)).map(|plan| {
-                plan.map(|mut plan| {
-                    plan.unrolls.retain(|unroll| columns % (GROUP_VALUES * unroll) == 0);
-                    plan
-                })
-            })
-        });
-        let stream = short?.zip(long?).map(|(short, long)| [short, long]);
-        assert_eq!(stream.is_none(), backend == BackendName::Cpu, "only the CPU's stream is the host's sweeps");
-        Ok(Self {
-            shape,
+        let stream = (backend != BackendName::Cpu).then(|| ROW_VALUES.map(|columns| {
+            Plan::of(backend, Probe::Rows { rows: shape.rows(columns), columns, sets: shape.sets })
+        }));
+        Self {
             stream,
             host: (backend == BackendName::Cpu).then(|| host_readers(topology)),
             peaks: (
-                Ladder::of(backend, &line_f32::native_entry(), shape, Operand::F32)?,
-                Ladder::of(backend, &line_matrix::native_entry(), shape, Operand::Matrix)?,
-                Ladder::of(backend, &line_matrix_f32::native_entry(), shape, Operand::MatrixF32)?,
-                Ladder::of(backend, &line_int8::native_entry(), shape, Operand::Int8)?,
+                Ladder::of(backend, shape, Operand::F32),
+                Ladder::of(backend, shape, Operand::Matrix),
+                Ladder::of(backend, shape, Operand::MatrixF32),
+                Ladder::of(backend, shape, Operand::Int8),
             ),
-        })
+        }
     }
 
     /// The points of every probe.
@@ -766,8 +519,8 @@ impl Probes {
 
 impl MachineLine {
     /// The points the measurement job takes of it on `executor`.
-    pub(super) fn points(topology: &DeviceTopology, executor: &Executor) -> Result<usize, ExecutorCostsError> {
-        Ok(Probes::of(topology, executor)?.points())
+    pub(super) fn points(topology: &DeviceTopology, executor: &Executor) -> usize {
+        Probes::of(topology, executor).points()
     }
 
     /// The line `store`'s records give `executor`, measuring and forming
@@ -778,21 +531,19 @@ impl MachineLine {
         store: &dyn RecordStore<PointKey>,
     ) -> Result<Self, MachineLineError> {
         let identity = executor_identity(topology, executor)?;
-        let backend = executor.backend();
-        let tensor_ops = executor.forms_tensor_operations();
-        let Probes { stream, host, peaks: (f32, matrix, matrix_f32, int8), .. } = Probes::of(topology, executor)?;
+        let Probes { stream, host, peaks: (f32, matrix, matrix_f32, int8) } = Probes::of(topology, executor);
         let mut peaks = Vec::new();
         if let Some(ladder) = f32 {
-            peaks.push((Operand::F32, ladder.stored(&identity, backend, tensor_ops, store)?));
+            peaks.push((Operand::F32, ladder.stored(&identity, store)?));
         }
         if let Some(ladder) = matrix {
-            peaks.push((Operand::Matrix, ladder.stored(&identity, backend, tensor_ops, store)?));
+            peaks.push((Operand::Matrix, ladder.stored(&identity, store)?));
         }
         if let Some(ladder) = matrix_f32 {
-            peaks.push((Operand::MatrixF32, ladder.stored(&identity, backend, tensor_ops, store)?));
+            peaks.push((Operand::MatrixF32, ladder.stored(&identity, store)?));
         }
         if let Some(ladder) = int8 {
-            peaks.push((Operand::Int8, ladder.stored(&identity, backend, tensor_ops, store)?));
+            peaks.push((Operand::Int8, ladder.stored(&identity, store)?));
         }
         // The stream last; an unobtainable one leaves the peaks.
         let stream = match (stream, host) {
@@ -800,7 +551,7 @@ impl MachineLine {
                 let mut fastest: Option<Rate<Rows>> = None;
                 let mut unobtainable = None;
                 for (plan, columns) in plans.iter().zip(ROW_VALUES) {
-                    match plan.stored(&identity, backend, tensor_ops, store)? {
+                    match plan.stored(&identity, store)? {
                         Ok(rate) => {
                             let rate = rate.map(|line| Rows { line, row_bytes: columns * 4 });
                             if fastest.is_none_or(|best| {
@@ -833,32 +584,20 @@ impl MachineLine {
     pub(super) fn measure(walks: &mut Walks<'_, '_>) -> Result<(), ExecutorCostsError> {
         walks.bounded();
         let device = walks.device();
-        let Probes { shape, stream, host, peaks: (f32, matrix, matrix_f32, int8) } =
-            Probes::of(device.topology(), device.info())?;
+        let Probes { stream, host, peaks: (f32, matrix, matrix_f32, int8) } =
+            Probes::of(device.topology(), device.info());
         if let Some(Ok(readers)) = host {
             measure_host(readers, walks)?;
         }
-        for (plan, columns) in stream.iter().flatten().zip(ROW_VALUES) {
-            let rows = shape.rows(columns);
-            plan.measure(walks, &OnceCell::new(), |charges| {
-                let inputs = (0..shape.sets)
-                    .map(|_| Tensor::zeros(charges, Element::f32(), &[rows, columns]))
-                    .collect::<Result<_, _>>()
-                    .map_err(|error| failed("the stream's rows")(&error))?;
-                Ok(Operands { inputs, steps: None, outputs: rows })
-            })?;
+        if let Some(plans) = stream {
+            let mut probes = walks.charges().line_probes();
+            for plan in plans {
+                plan.measure(walks, &mut probes);
+            }
         }
-        if let Some(ladder) = f32 {
-            ladder.measure(walks, shape, Operand::F32)?;
-        }
-        if let Some(ladder) = matrix {
-            ladder.measure(walks, shape, Operand::Matrix)?;
-        }
-        if let Some(ladder) = matrix_f32 {
-            ladder.measure(walks, shape, Operand::MatrixF32)?;
-        }
-        if let Some(ladder) = int8 {
-            ladder.measure(walks, shape, Operand::Int8)?;
+        let mut probes = walks.charges().line_probes();
+        for ladder in [f32, matrix, matrix_f32, int8].into_iter().flatten() {
+            ladder.measure(walks, &mut probes);
         }
         Ok(())
     }
@@ -966,7 +705,7 @@ fn sweep_rate(
     let mut sweeps = [None, None];
     for (sweep, bytes) in sweeps.iter_mut().zip([0, span]) {
         match store.load(&sweep_key(topology, readers, span, bytes))? {
-            Some(Record::Measured(timing)) => *sweep = Some(timing),
+            Some(Record::Measured(timing)) => *sweep = Some(timing.timing),
             Some(Record::Unobtainable { reason }) => return Ok(Err(Stream::Unobtainable(reason))),
             None => return Err(MachineLineError::UnrecordedSweep { readers, bytes }),
         }
@@ -1106,15 +845,14 @@ mod tests {
             .find(|executor| executor.backend() == BackendName::Cpu)
             .expect("the host's CPU is an executor");
         let identity = executor_identity(topology, executor).unwrap();
-        let probes = Probes::of(topology, executor).unwrap();
+        let probes = Probes::of(topology, executor);
         let store = HeldStore::default();
         assert!(matches!(
             MachineLine::stored(topology, executor, &store),
             Err(MachineLineError::Unrecorded { probe: "line_f32", .. })
         ));
         assert!(probes.stream.is_none(), "the CPU's stream is the host's sweeps");
-        let backend = executor.backend();
-        let time = |key: PointKey, timing| store.store(&key, &Record::Measured(timing)).unwrap();
+        let time = |key: PointKey, timing: Timing| store.store(&key, &Record::Measured(timing.into())).unwrap();
         // The stream is the host's sweeps: at the pool's readers a span
         // read in 2 s beyond the sweep of none, at more readers in 3 s.
         let [pool, wider] = host_readers(topology).unwrap();
@@ -1127,7 +865,6 @@ mod tests {
         let (f32, matrix, matrix_f32, int8) = &probes.peaks;
         assert!(matrix.is_none() && matrix_f32.is_none(), "the CPU's forms multiply no matrix operand");
         let (f32, int8) = (f32.as_ref().unwrap(), int8.as_ref().unwrap());
-        let tensor_ops = executor.forms_tensor_operations();
         // Every UNROLL a second faster than the one before at its multiples
         // (a call's fixed 1 s beside a work of `work` seconds a multiple),
         // or with the work not growing past 2S.
@@ -1136,16 +873,16 @@ mod tests {
                 let work = 8. - index as f64 * 0.5;
                 for (plan, multiple) in f32.plans.iter().zip(MULTIPLES) {
                     let grown = if scales { multiple as f64 } else { multiple.min(2) as f64 };
-                    time(plan.key(&identity, backend, tensor_ops, unroll).unwrap(), super::timing(1. + work * grown, Some(0.05)));
+                    time(plan.key(&identity, unroll), super::timing(1. + work * grown, Some(0.05)));
                 }
             }
         };
         let reason = Reason::new("no int8 dots here".to_owned());
         for plan in &int8.plans {
-            for &unroll in &plan.unrolls {
+            for &unroll in plan.unrolls {
                 store
                     .store(
-                        &plan.key(&identity, backend, tensor_ops, unroll).unwrap(),
+                        &plan.key(&identity, unroll),
                         &Record::Unobtainable { reason: reason.clone() },
                     )
                     .unwrap();

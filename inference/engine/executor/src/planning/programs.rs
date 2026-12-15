@@ -15,7 +15,7 @@ use crate::operators::routed::GeneralRoutedBinding;
 use crate::operators::short_conv::ShortConvBinding;
 use crate::operators::state_space::StateSpaceBinding;
 use crate::operators::streams::{BlockStreams, SinkhornBinding, SinkhornExit};
-use crate::operators::vision::{VisionGeometry, VisionKernel, VisionProgram, VisionProjection};
+pub use crate::operators::vision::VisionProgram as VisionProgramPlan;
 use crate::operators::{
     self, CausalHeadBlock, attention_slot, feed_forward_slot, mixer_slot, paired_block,
 };
@@ -111,8 +111,21 @@ enum BlockFeedForward {
     Banked(BankedFeedForward, super::BankBinding),
 }
 
+/// Presence of separate scale tensors on the block's optional ports.
+/// The resident representation alone does not determine this.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) struct CompanionScales {
+    pub short_conv_input: bool,
+    pub short_conv_output: bool,
+    pub short_conv_value: bool,
+    pub mixer_output: bool,
+    pub ngram_key: bool,
+    pub ngram_value: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TargetBlockProgramSlot {
+    pub(crate) scales: CompanionScales,
     mixer: MixerProgramSlot,
     /// Absent for a lone mixer block.
     feed_forward: Option<BlockFeedForward>,
@@ -129,6 +142,7 @@ pub struct TargetBlockProgramSlot {
 impl TargetBlockProgramSlot {
     pub fn new(mixer: MixerProgramSlot, feed_forward: Option<FeedForwardProgramSlot>) -> Self {
         Self {
+            scales: CompanionScales::default(),
             mixer,
             feed_forward: feed_forward.map(BlockFeedForward::Whole),
             per_layer: None,
@@ -216,8 +230,17 @@ pub struct TapProgramPlan {
     pub streams: Option<u64>,
 }
 
+/// Unweighted RMS is part of token gathering. Weighted RMS consumes the
+/// widened residual and its own learned weights after activation rounding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EntryNormBinding {
+    Unweighted,
+    Weighted(Element),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TargetProgramPlan {
+    shard: Option<crate::mesh::sharded::RankShardingFlags>,
     embedding: EmbeddingBinding,
     blocks: Vec<TargetBlockProgramSlot>,
     readout: ReadoutBinding,
@@ -226,11 +249,14 @@ pub struct TargetProgramPlan {
     selection: DType,
     /// The per-layer entry the blocks' per-layer inputs come from.
     per_layer: Option<PerLayerEntryBinding>,
-    /// Weighted entry RMSNorm element (`EntryNorm::Rms`), when present.
-    entry_norm: Option<Element>,
+    entry_norm: Option<EntryNormBinding>,
 }
 
 impl TargetProgramPlan {
+    pub(crate) fn shard(&self) -> Option<crate::mesh::sharded::RankShardingFlags> {
+        self.shard
+    }
+
     pub fn new(
         embedding: EmbeddingBinding,
         blocks: Vec<TargetBlockProgramSlot>,
@@ -240,6 +266,7 @@ impl TargetProgramPlan {
         selection: DType,
     ) -> Self {
         Self {
+            shard: None,
             embedding,
             blocks,
             readout,
@@ -255,7 +282,7 @@ impl TargetProgramPlan {
         Self { per_layer, ..self }
     }
 
-    pub fn with_entry_norm(self, entry_norm: Option<Element>) -> Self {
+    pub fn with_entry_norm(self, entry_norm: Option<EntryNormBinding>) -> Self {
         Self { entry_norm, ..self }
     }
 
@@ -264,8 +291,7 @@ impl TargetProgramPlan {
         self.per_layer
     }
 
-    /// Weighted entry RMSNorm element (`EntryNorm::Rms`), when present.
-    pub fn entry_norm(&self) -> Option<Element> {
+    pub fn entry_norm(&self) -> Option<EntryNormBinding> {
         self.entry_norm
     }
 
@@ -275,8 +301,14 @@ impl TargetProgramPlan {
         self.blocks.iter().any(|block| {
             matches!(
                 block.feed_forward(),
-                Some(FeedForwardProgramSlot::GeneralRouted(binding)) if binding.shape.media_bias
-            ) || block.ngram().is_some_and(|ng| ng.rule.media_blocking != 0)
+                Some(
+                    FeedForwardProgramSlot::GeneralRouted(binding)
+                        | FeedForwardProgramSlot::Parallel(crate::ParallelBinding {
+                            routed: binding,
+                            ..
+                        })
+                ) if binding.shape.media_bias
+            ) || block.ngram().is_some_and(|ng| ng.rule.media_blocking)
         })
     }
 
@@ -289,12 +321,31 @@ impl TargetProgramPlan {
         self.embedding
     }
 
+    /// A bank template can be priced in both forms, even when it starts
+    /// with room for every expert. The decoder selects stages from this flag.
+    pub(crate) fn with_expert_residency(mut self, resident: bool) -> Self {
+        for block in &mut self.blocks {
+            if let Some(BlockFeedForward::Banked(_, bank)) = &mut block.feed_forward {
+                bank.resident = resident;
+            }
+        }
+        self
+    }
+
     pub fn blocks(&self) -> &[TargetBlockProgramSlot] {
         &self.blocks
     }
 
     pub fn readout(&self) -> ReadoutBinding {
         self.readout
+    }
+
+    pub(crate) fn residual_feature_width(&self) -> Option<u64> {
+        self.features.and_then(|f| f.residual_width)
+    }
+
+    pub(crate) fn feature_layout(&self, hidden: u64) -> (Element, u64) {
+        self.residual_feature_width().map_or((self.readout.activation, hidden), |width| (Element::f32(), width))
     }
 
     pub fn features(&self) -> Option<FeaturesBinding> {
@@ -421,9 +472,8 @@ pub struct DraftProgramPlan {
     blocks: Vec<DraftBlockBinding>,
     /// The block's token table: the draft's own or the target's.
     embedding: EmbeddingBinding,
-    /// Target weighted entry RMSNorm element (`EntryNorm::Rms`) when the draft
-    /// shares the target's embedding table.
-    entry_norm: Option<Element>,
+    /// The target entry normalization when sharing its embedding table.
+    entry_norm: Option<EntryNormBinding>,
     output_norm: Element,
     /// The owned or target-shared vocabulary projection.
     projection: ReadoutHead,
@@ -482,7 +532,7 @@ impl DraftProgramPlan {
         self.embedding
     }
 
-    pub fn entry_norm(&self) -> Option<Element> {
+    pub fn entry_norm(&self) -> Option<EntryNormBinding> {
         self.entry_norm
     }
 
@@ -571,61 +621,6 @@ pub struct SharedHeadProgramPlan {
     pub activation: Element,
 }
 
-/// The projector's vision program (`operators::vision`): its distinct
-/// kernel specializations in first-use order, the invocations of each
-/// projecting one in program order (what its tuning case measures), and the
-/// tower's rows of an image.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct VisionProgramPlan {
-    kernels: Vec<VisionKernel>,
-    projections: Vec<(VisionKernel, Vec<VisionProjection>)>,
-    geometry: VisionGeometry,
-}
-
-impl VisionProgramPlan {
-    pub(crate) fn new(program: &VisionProgram) -> Self {
-        let mut projections: Vec<(VisionKernel, Vec<VisionProjection>)> = Vec::new();
-        for op in &program.ops {
-            let Some(projection) = op.operands.projection() else {
-                continue;
-            };
-            match projections.iter_mut().find(|(kernel, _)| *kernel == op.kernel) {
-                Some((_, invocations)) => invocations.push(projection),
-                None => projections.push((op.kernel.clone(), vec![projection])),
-            }
-        }
-        Self {
-            kernels: program.kernels().into_iter().cloned().collect(),
-            projections,
-            geometry: VisionGeometry {
-                cell_rows: program.cell_rows,
-                registers: program.registers,
-            },
-        }
-    }
-
-    pub fn kernels(&self) -> &[VisionKernel] {
-        &self.kernels
-    }
-
-    /// Each invocation of the projecting kernel `kernel`, in program order.
-    ///
-    /// # Panics
-    ///
-    /// When the program invokes no projecting kernel `kernel`.
-    pub fn projections(&self, kernel: &VisionKernel) -> &[VisionProjection] {
-        self.projections
-            .iter()
-            .find(|(planned, _)| planned == kernel)
-            .map(|(_, invocations)| invocations.as_slice())
-            .unwrap_or_else(|| panic!("vision kernel {kernel:?} projects nothing"))
-    }
-
-    pub fn geometry(&self) -> VisionGeometry {
-        self.geometry
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StateProgramPlan {
     copies: Vec<Element>,
@@ -657,9 +652,7 @@ pub enum DrafterProgramPlan {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProgramPlan {
     imports: Vec<ImportProgramSlot>,
-    /// Whether its steps hold the token row copy (`selection_notice`): its
-    /// entries do (`ModelLoadPlan::copies_token_rows`), or a landed read of
-    /// rows the device selects copies its selection for the host.
+    /// Whether the model entries need host-visible token rows.
     copies_token_rows: bool,
     target: TargetProgramPlan,
     drafter: Option<Box<DrafterProgramPlan>>,
@@ -668,6 +661,11 @@ pub struct ProgramPlan {
 }
 
 impl ProgramPlan {
+    pub(super) fn with_shard(mut self, rank: Option<crate::mesh::sharded::RankShardingFlags>) -> Self {
+        self.target.shard = rank;
+        self
+    }
+
     pub(crate) fn new(
         definition: &ModelDefinition,
         imports: Vec<ImportProgramSlot>,
@@ -744,11 +742,20 @@ impl ProgramPlan {
         &self.imports
     }
 
-    /// Whether its steps hold the token row copy (`selection_notice`): its
-    /// entries do (`ModelLoadPlan::copies_token_rows`), or a landed read of
-    /// rows the device selects copies its selection for the host.
+    /// Whether the model entries need host-visible token rows.
     pub fn copies_token_rows(&self) -> bool {
         self.copies_token_rows
+    }
+
+    /// Resolve the CPU site at the same point as the bank verdict.
+    pub(super) fn bind_cpu_sites(&mut self, bank: &super::ExpertBankPlan) {
+        for (index, layer) in bank.layers().iter().enumerate() {
+            if layer.is_draft() { continue; }
+            let block = &mut self.target.blocks[layer.sublayer().block as usize];
+            if let Some(BlockFeedForward::Banked(_, binding)) = &mut block.feed_forward {
+                binding.cpu_site = bank.site_served(index);
+            }
+        }
     }
 
     pub fn target(&self) -> &TargetProgramPlan {
@@ -809,7 +816,7 @@ pub(super) fn derive_program_plan(
     host_tables: &[HostTablePlan],
     readout_choices: &[super::ReadoutClassChoice],
     bank: Option<&super::ExpertBankPlan>,
-    entry_copies_token_rows: bool,
+    copies_token_rows: bool,
     history: KvCodec,
 ) -> Result<ProgramPlan, PlanError> {
     operators::admit(definition, head.is_some())?;
@@ -826,15 +833,6 @@ pub(super) fn derive_program_plan(
             imports.push(slot);
         }
     }
-    // Steps hold the token row copy where their entries do
-    // (`ModelLoadPlan::copies_token_rows`), and where a read of rows the
-    // device selects from an imported table copies its selection for the
-    // host, which lands them in the table's landing slots.
-    let copies_token_rows = entry_copies_token_rows
-        || target
-            .iter()
-            .chain(head.unwrap_or_default())
-            .any(WeightPlan::lands_selected_rows);
     let activation = activation_dtype(definition.decoder.activation_dtype);
     let active_element = Element::dense(activation);
     let embedding = EmbeddingBinding {
@@ -966,6 +964,21 @@ pub(super) fn derive_program_plan(
             },
         );
     }
+    for weight in target.iter().filter(|w| w.scale.is_some()) {
+        let WeightScope::TargetSublayer(site) = weight.role.scope else {
+            continue;
+        };
+        let scales = &mut blocks[site.block as usize].scales;
+        match weight.role.kind {
+            WeightKind::ShortConvInputGate => scales.short_conv_input = true,
+            WeightKind::ShortConvOutputGate => scales.short_conv_output = true,
+            WeightKind::ShortConvValue => scales.short_conv_value = true,
+            WeightKind::AttentionOutput | WeightKind::RecurrentOutput => scales.mixer_output = true,
+            WeightKind::NGramKey => scales.ngram_key = true,
+            WeightKind::NGramValue => scales.ngram_value = true,
+            _ => {}
+        }
+    }
     let per_layer_entry = decoder
         .entry
         .per_layer
@@ -1044,17 +1057,28 @@ pub(super) fn derive_program_plan(
         .transpose()?;
     let entry_norm = match &decoder.entry.norm {
         Some(magnitude_family_contracts::EntryNorm::Rms { .. }) => {
-            Some(lookup(target, WeightScope::Target, WeightKind::EntryNorm)?)
+            Some(EntryNormBinding::Weighted(lookup(
+                target,
+                WeightScope::Target,
+                WeightKind::EntryNorm,
+            )?))
         }
-        _ => None,
+        Some(magnitude_family_contracts::EntryNorm::Unweighted(_)) => {
+            Some(EntryNormBinding::Unweighted)
+        }
+        None => None,
     };
+    let residual_width = definition.head.as_ref()
+        .filter(|head| head.residual_conditioning())
+        .map(|head| head.conditioning_width(decoder));
     let target_program = TargetProgramPlan::new(
         embedding,
         blocks,
         readout,
         Some(FeaturesBinding {
             norm: readout.norm,
-            activation: active_element,
+            activation: if residual_width.is_some() { Element::f32() } else { active_element },
+            residual_width,
         }),
         taps,
         activation,
@@ -1196,7 +1220,7 @@ pub(super) fn derive_program_plan(
             let program = operators::vision::vision_program(description, &|role| {
                 lookup(weights, role.scope, role.kind)
             })?;
-            Some(VisionProgramPlan::new(&program))
+            Some(program)
         }
         (_, None) => None,
         _ => {
@@ -1314,7 +1338,7 @@ fn shared_head_program_plan(
 fn draft_program_plan(
     draft: &DraftDefinition,
     hidden: u64,
-    target_entry_norm: Option<Element>,
+    target_entry_norm: Option<EntryNormBinding>,
     target: &[WeightPlan],
     weights: &[WeightPlan],
     activation: Element,

@@ -278,7 +278,6 @@ fn bank_regrows_immediately_from_ledger_valuation_after_shrink() {
             wired: None,
             harm: Some(seismic::Harm { machine: 0, own: 0 }),
             pressure: Some(seismic::PressureLevel::Normal),
-            psi_stall_us: None,
             lag: NO_LAG,
             user_reserve: 0,
             user_cap: None,
@@ -383,144 +382,195 @@ fn a_built_pass_fronts_nothing_before_a_pass_is_timed() {
     for whole in [false, true] {
         let pricing = super::TwoRowPricing {
             measured: None,
-            prices: crate::domain::fixtures::load_costs(None).prices,
-            depth: 1,
             rows: crate::CHAINED_ROWS,
             verifies: 3,
             whole,
             yielded: false,
             overhead: None,
         };
+        assert!(matches!(pricing.selection(1, 1), Err(super::FrontPending::NoMeasurements)));
         assert_eq!(
             pricing.built(&requests, &requests).unwrap(),
-            crate::FrontPass::Built { form: crate::BuiltForm::Front, depths: std::collections::BTreeMap::new() },
+            crate::FrontPass::Built { form: crate::BuiltForm::Plain, depths: std::collections::BTreeMap::new() },
             "whole={whole}"
         );
     }
 }
 
-/// Whole-bank and zero-miss partial-bank loads price verify passes against
-/// plain decode on resident compute, verify stand rates, and verify turn
-/// overhead, and transition seamlessly to and from streamed front passes as
-/// the bank shrinks or grows.
+impl super::TwoRowPricing {
+    /// Single-request pricing for the watcher's real turnover-window tests.
+    pub(crate) fn one_guess(measured: crate::experts::Measured, verifying: bool) -> Self {
+        let verifies = usize::from(verifying);
+        Self {
+            measured: Some(measured),
+            rows: 2,
+            verifies,
+            whole: false,
+            yielded: false,
+            overhead: Some(magnitude_cost_model::VerifyOverhead::fixed(0.)),
+        }
+    }
+}
+
+fn resident_terms(compute: f64) -> magnitude_cost_model::Terms {
+    magnitude_cost_model::Terms { compute, drive: 0., link: 0., cpu: 0., memory: 0. }
+}
+
+/// Every offered width has its own observed compute time, including the
+/// forms that will lose. Individual controls remove one observation at a time.
+fn observed_passes() -> crate::experts::Measured {
+    use crate::experts::DEPTHS;
+    crate::experts::Measured {
+        layers: 48,
+        depth: 1,
+        verifying: true,
+        terms: std::array::from_fn(|k| Some(resident_terms(0.032 + 0.002 * k as f64))),
+        verify_terms: std::array::from_fn(|k| (k > 0).then(|| resident_terms(0.032 + 0.002 * k as f64))),
+        plain_streak: 0,
+        verify_streak: 0,
+        paths: None,
+        stall: None,
+        front_stall: [None; DEPTHS - 1],
+        verify_stall: [None; DEPTHS - 1],
+        needed: [[None; DEPTHS]; 2],
+        stand: Some(0.95),
+        accepts: [Some(0.9); DEPTHS - 1],
+        fresh: [None; DEPTHS - 1],
+        held: None,
+    }
+}
+
+fn measured_pricing(measured: crate::experts::Measured) -> super::TwoRowPricing {
+    super::TwoRowPricing {
+        measured: Some(measured),
+        rows: crate::CHAINED_ROWS,
+        verifies: 4,
+        whole: true,
+        yielded: false,
+        overhead: Some(magnitude_cost_model::VerifyOverhead::fixed(0.005)),
+    }
+}
+
+#[test]
+fn explicit_front_trial_requires_the_declared_chain() {
+    use magnitude_cost_model::Form;
+    let request = crate::RequestId(7);
+    let mut pricing = measured_pricing(observed_passes());
+    pricing.measured = None;
+    pricing.rows = 3;
+    pricing.verifies = 1;
+    assert_pending_plain(&pricing);
+    assert_eq!(pricing.trial(request, 1, Form::Verify(1)).unwrap(), crate::FrontPass::Built {
+        form: crate::BuiltForm::Verify, depths: [(request, 1)].into(),
+    });
+    assert!(pricing.trial(request, 2, Form::Front(2)).is_ok());
+    assert!(pricing.trial(request, 1, Form::Front(2)).is_err());
+    assert!(pricing.trial(request, 3, Form::Front(3)).is_err());
+    assert!(pricing.trial(request, 2, Form::Verify(2)).is_err());
+    assert!(pricing.trial(request, 0, Form::Verify(0)).is_err());
+    assert!(pricing.built(&[request], &[crate::RequestId(8)]).is_err());
+    pricing.yielded = true;
+    assert!(pricing.trial(request, 1, Form::Verify(1)).is_err());
+    assert!(pricing.trial(request, 0, Form::Front(0)).is_ok());
+}
+
+fn assert_pending_plain(pricing: &super::TwoRowPricing) {
+    let requests = [crate::RequestId(1)];
+    assert!(pricing.selection(1, 1).is_err());
+    assert!(pricing.regime(1, 1).unwrap().is_none());
+    assert!(!pricing.breaks_plain_continuation(1).unwrap());
+    assert_eq!(
+        pricing.built(&requests, &requests).unwrap(),
+        crate::FrontPass::Built { form: crate::BuiltForm::Plain, depths: Default::default() },
+    );
+}
+
+#[test]
+fn two_row_pricing_requires_each_offered_form_and_joint_demand() {
+    use magnitude_cost_model::Form;
+    let complete = measured_pricing(observed_passes());
+    assert!(matches!(complete.selection(2, 2), Err(super::FrontPending::JointDemand)));
+    let mut incomplete = observed_passes();
+    incomplete.verify_terms[3] = None;
+    let missing = measured_pricing(incomplete);
+    assert!(matches!(missing.selection(1, 1),
+        Err(super::FrontPending::Missing(forms)) if forms == [Form::Verify(3)]));
+    assert_pending_plain(&missing);
+    let mut incomplete = observed_passes();
+    incomplete.terms[1] = None;
+    let missing = measured_pricing(incomplete);
+    assert!(matches!(missing.selection(1, 1),
+        Err(super::FrontPending::Missing(forms)) if forms == [Form::Front(1)]));
+    assert_pending_plain(&missing);
+    let mut incomplete = observed_passes();
+    incomplete.accepts[2] = None;
+    assert_pending_plain(&measured_pricing(incomplete));
+    assert_pending_plain(&super::TwoRowPricing { overhead: None, ..complete });
+}
+
 #[test]
 fn whole_bank_and_zero_miss_loads_price_verify_passes_and_transition_cleanly() {
     use crate::RequestId;
-    use magnitude_cost_model::{Form, Needed, PathTerm, Terms, Waste};
+    use magnitude_cost_model::{Form, Needed, PathTerm, Waste};
     let requests = [RequestId(1)];
-    let prices = crate::domain::fixtures::load_costs(None).prices;
-    let compute = |seconds: f64| Terms { compute: seconds, drive: 0., link: 0., cpu: 0., memory: 0. };
-    let mut plain_terms = [None; crate::experts::DEPTHS];
-    plain_terms[0] = Some(compute(0.032));
-    let zero_miss = crate::experts::Measured {
-        layers: 48,
-        depth: 0,
-        verifying: false,
-        terms: plain_terms,
-        verify_terms: [None; crate::experts::DEPTHS],
-        verify_samples: [0; crate::experts::DEPTHS],
-        plain_streak: 0,
-        plain_reprobe_interval: crate::experts::PLAIN_REPROBE_INTERVAL,
-        verify_streak: 0,
-        verify_reprobe_interval: crate::experts::VERIFY_REPROBE_INTERVAL,
-        verify_reprobe_active: false,
-        paths: None,
-        stall: None,
-        front_stall: [None; crate::experts::DEPTHS - 1],
-        verify_stall: [None; crate::experts::DEPTHS - 1],
-        needed: [[None; crate::experts::DEPTHS]; 2],
-        stand: None,
-        accepts: [None; crate::experts::DEPTHS - 1],
-        fresh: [None; crate::experts::DEPTHS - 1],
-        held: None,
-    };
-    let pricing = |measured: crate::experts::Measured, whole: bool, verifies: usize, overhead: Option<f64>| super::TwoRowPricing {
-        measured: Some(measured),
-        prices: prices.clone(),
-        depth: 1,
-        rows: crate::CHAINED_ROWS,
-        verifies,
-        whole,
-        yielded: false,
-        overhead: overhead.map(magnitude_cost_model::VerifyOverhead::fixed),
-    };
+    let mut initial = observed_passes();
+    initial.verifying = false;
+    initial.depth = 0;
+    initial.terms[1..].fill(None);
+    initial.verify_terms.fill(None);
+    initial.accepts.fill(None);
+    assert_pending_plain(&measured_pricing(initial));
 
-    // 1. Whole bank after the first plain pass: no misses, no shadows yet ->
-    //    regime chooses Verify (never Front), built pass clamps to depth 1
-    //    (running + 1) because the previous pass was a front/plain pass.
-    let whole_initial = pricing(zero_miss.clone(), true, 4, None);
-    let regime = whole_initial.regime(1, 1).unwrap().expect("whole bank prices after first pass");
-    assert_eq!(regime.depth, 0, "whole bank never runs front rows");
-    assert!(matches!(regime.pass, Form::Verify(d) if d >= 1), "whole bank chooses Verify: {:?}", regime.pass);
+    let measured = observed_passes();
+    let whole = measured_pricing(measured.clone());
+    let selection = whole.selection(1, 1).unwrap();
+    assert_eq!(selection.depth, 0);
+    assert_eq!(selection.pass, Form::Verify(4));
     assert_eq!(
-        whole_initial.built(&requests, &requests).unwrap(),
-        crate::FrontPass::Built { form: crate::BuiltForm::Verify, depths: std::collections::BTreeMap::from([(RequestId(1), 1)]) }
+        whole.built(&requests, &requests).unwrap(),
+        crate::FrontPass::Built { form: crate::BuiltForm::Verify, depths: [(RequestId(1), 4)].into() }
     );
-
-    // 2. Whole bank after a verify pass with high acceptance and measured turn
-    //    overhead: unclamped verify depth > 1.
-    let mut high_accept = zero_miss.clone();
-    high_accept.depth = 1;
-    high_accept.verifying = true;
-    high_accept.verify_terms[1] = Some(compute(0.034));
-    high_accept.accepts = [Some(0.9); crate::experts::DEPTHS - 1];
-    let whole_verifying = pricing(high_accept.clone(), true, 4, Some(0.005));
-    let built = whole_verifying.built(&requests, &requests).unwrap();
-    match built {
-        crate::FrontPass::Built { form: crate::BuiltForm::Verify, depths } => {
-            let depth = depths.get(&RequestId(1)).copied().unwrap_or(0);
-            assert!(depth > 1 && depth <= 4, "expected verify depth in 2..=4, got {depth}");
-        }
-        other => panic!("expected BuiltForm::Verify, got {other:?}"),
+    let mut low = measured.clone();
+    low.accepts.fill(Some(0.05));
+    let low = super::TwoRowPricing {
+        overhead: Some(magnitude_cost_model::VerifyOverhead::fixed(0.020)),
+        ..measured_pricing(low)
+    };
+    let disabled = super::TwoRowPricing {
+        verifies: 0, overhead: None, ..measured_pricing(measured.clone())
+    };
+    for pricing in [low, disabled] {
+        assert_eq!(pricing.selection(1, 1).unwrap().pass, Form::Front(0));
+        assert_eq!(
+            pricing.built(&requests, &requests).unwrap(),
+            crate::FrontPass::Built { form: crate::BuiltForm::Plain, depths: Default::default() },
+        );
     }
 
-    // 3. Whole bank with low acceptance and turn overhead falls back to plain
-    //    decode (Front(0), empty depths -> BuiltForm::Plain).
-    let mut low_accept = high_accept.clone();
-    low_accept.accepts = [Some(0.05); crate::experts::DEPTHS - 1];
-    let whole_low = pricing(low_accept, true, 4, Some(0.020));
-    let regime = whole_low.regime(1, 1).unwrap().expect("whole bank prices at low acceptance");
-    assert_eq!(regime.pass, Form::Front(0));
-    assert_eq!(
-        whole_low.built(&requests, &requests).unwrap(),
-        crate::FrontPass::Built { form: crate::BuiltForm::Plain, depths: std::collections::BTreeMap::new() }
-    );
-
-    // 4. Whole bank with verifies == 0 produces plain decode.
-    let whole_no_verify = pricing(zero_miss.clone(), true, 0, None);
-    assert_eq!(
-        whole_no_verify.built(&requests, &requests).unwrap(),
-        crate::FrontPass::Built { form: crate::BuiltForm::Plain, depths: std::collections::BTreeMap::new() }
-    );
-
-    // 5. Partial bank with zero misses over the window also prices Verify
-    //    instead of returning None.
-    let partial_zero_miss = pricing(high_accept.clone(), false, 4, Some(0.005));
-    let regime = partial_zero_miss.regime(1, 1).unwrap().expect("zero-miss partial bank prices");
-    assert_eq!(regime.depth, 0);
-    assert!(matches!(regime.pass, Form::Verify(_)), "{:?}", regime.pass);
-
-    // 6. Streamed <-> whole transition: drive-bound partial bank chooses
-    //    Front(k), and once whole == true it immediately ignores stale
-    //    streaming misses and chooses Verify.
-    let drive = PathTerm {
+    let partial = |m| super::TwoRowPricing { whole: false, ..measured_pricing(m) };
+    assert_pending_plain(&partial(measured.clone()));
+    let mut streamed = measured;
+    let obs_zero = magnitude_cost_model::LiveObservation::observed(magnitude_cost_model::NonNegativeF64::ZERO);
+    streamed.paths = Some(vec![PathTerm {
         seconds: 1e-3,
-        wasted: Waste { front: vec![Some(0.); crate::experts::DEPTHS], verify: vec![Some(0.); crate::experts::DEPTHS] },
-    };
-    let needed_row: [Option<Needed>; crate::experts::DEPTHS] =
-        std::array::from_fn(|k| Some(Needed::Executed(245. - 4. * k as f64)));
-    let mut streamed = high_accept;
-    streamed.paths = Some(vec![drive]);
-    streamed.needed = [needed_row, needed_row];
-    streamed.stand = Some(0.95);
-    let partial_drive = pricing(streamed.clone(), false, 4, Some(0.005));
-    let regime = partial_drive.regime(1, 1).unwrap().expect("drive-bound partial bank prices");
-    assert!(matches!(regime.pass, Form::Front(d) if d >= 1), "drive-bound partial bank fronts: {:?}", regime.pass);
-    let grown_whole = pricing(streamed, true, 4, Some(0.005));
-    let regime = grown_whole.regime(1, 1).unwrap().expect("grown whole bank prices");
-    assert_eq!(regime.depth, 0, "whole bank drops stale streaming misses");
-    assert!(regime.regime.paths.is_empty(), "whole bank clears path terms");
-    assert!(matches!(regime.pass, Form::Verify(d) if d >= 1), "whole bank verifies: {:?}", regime.pass);
+        wasted: Waste {
+            front: vec![obs_zero; crate::experts::DEPTHS],
+            verify: vec![obs_zero; crate::experts::DEPTHS],
+        },
+    }]);
+    streamed.needed = [[Some(Needed::Executed(0.)); crate::experts::DEPTHS]; 2];
+    streamed.stall = Some(0.);
+    streamed.front_stall.fill(Some(0.));
+    streamed.verify_stall.fill(Some(0.));
+    assert_eq!(partial(streamed.clone()).selection(1, 1).unwrap().pass, Form::Verify(4));
+    streamed.needed[0] = std::array::from_fn(|k| Some(Needed::Executed(245. - 4. * k as f64)));
+    streamed.needed[1].fill(Some(Needed::Executed(245.)));
+    let regime = partial(streamed.clone()).selection(1, 1).unwrap();
+    assert!(matches!(regime.pass, Form::Front(d) if d >= 1), "{:?}", regime.pass);
+    let grown = measured_pricing(streamed).selection(1, 1).unwrap();
+    assert_eq!(grown.depth, 0);
+    assert!(grown.regime.paths.is_empty());
+    assert_eq!(grown.pass, Form::Verify(4));
 }
 
 /// A whole banked domain still returns `TwoRowPricing` so verify passes are
@@ -591,6 +641,16 @@ fn sub_noise_experts_grow_does_not_starve_host_grow() {
         BankTier::Host => &host,
     };
     let no_pause = [0.0; BankTier::COUNT];
+
+    // A preempted growth can resume inside an already backed block.
+    let plateau = HoldingTarget {
+        charge: Box::new(move |slots| slots.div_ceil(3) * block_bytes),
+        ..experts
+    };
+    assert_eq!(
+        super::select_bank_move(&[(&plateau, 102)], ledger_of, &[None; BankTier::COUNT], &no_pause, 0, false, t0),
+        Some((BankHolding::Experts, BankMove::Grow { to: 102 })),
+    );
 
     // Before a resize pause is observed, any >= 1-block growth is admitted
     // (no arbitrary 256 MiB / sat_charge/64 suppression).
@@ -1302,7 +1362,6 @@ fn post_warmup_settled_read_absorbs_load_overhead_without_poisoning_pinned_headr
         wired: None,
         harm: Some(seismic::Harm { machine: 0, own: 0 }),
         pressure: Some(seismic::PressureLevel::Normal),
-        psi_stall_us: None,
         lag: NO_LAG,
         user_reserve: 0,
         user_cap: None,
@@ -1373,7 +1432,6 @@ fn two_row_pricing_scales_verify_overhead_with_depth_instead_of_collapsing_to_fr
     use crate::RequestId;
     use magnitude_cost_model::{Form, Terms, VerifyOverhead};
     let requests = [RequestId(1)];
-    let prices = crate::domain::fixtures::load_costs(None).prices;
     let compute = |seconds: f64| Terms { compute: seconds, drive: 0., link: 0., cpu: 0., memory: 0. };
     let mut terms = [None; crate::experts::DEPTHS];
     let mut verify_terms = [None; crate::experts::DEPTHS];
@@ -1395,12 +1453,8 @@ fn two_row_pricing_scales_verify_overhead_with_depth_instead_of_collapsing_to_fr
         verifying: true,
         terms,
         verify_terms,
-        verify_samples: [crate::experts::MIN_VERIFY_SAMPLES; crate::experts::DEPTHS],
         plain_streak: 0,
-        plain_reprobe_interval: crate::experts::PLAIN_REPROBE_INTERVAL,
         verify_streak: 0,
-        verify_reprobe_interval: crate::experts::VERIFY_REPROBE_INTERVAL,
-        verify_reprobe_active: false,
         paths: None,
         stall: None,
         front_stall: [None; crate::experts::DEPTHS - 1],
@@ -1413,8 +1467,6 @@ fn two_row_pricing_scales_verify_overhead_with_depth_instead_of_collapsing_to_fr
     };
     let pricing = |overhead: VerifyOverhead| super::TwoRowPricing {
         measured: Some(measured.clone()),
-        prices: prices.clone(),
-        depth: 1,
         rows: crate::CHAINED_ROWS,
         verifies: crate::experts::DEPTHS - 1,
         whole: true,
@@ -1443,12 +1495,43 @@ fn two_row_pricing_scales_verify_overhead_with_depth_instead_of_collapsing_to_fr
     }
 }
 
-/// A freshly retained KV prefix (`hits == 0`) has already paid its prefill cost
-/// and must receive a non-zero recompute value (`hits.max(1)`), so memory relief
-/// evicts lower-value `Bank` cache before touching the active conversation's
-/// prefix cache.
 #[test]
-fn freshly_retained_zero_hit_prefix_is_valued_ahead_of_lower_value_bank_slot() {
+fn fractional_prefix_observations_reverse_ledger_relief_at_break_even() {
+    use crate::memory::policy::{CacheKind, Value, rank_cache_victims};
+    use seismic_memory::ledger::Ledgers;
+    use seismic::memory::ledger::{Reading, Reclaim};
+    use seismic::{PhysicalIdentity, StoreIdentity};
+    use std::num::NonZeroU64;
+
+    let bytes = NonZeroU64::new(4096).unwrap();
+    // At 2 rows/s the bank saves the equivalent of half a row.
+    for (observed, victim) in [
+        (0.0, CacheKind::Prefix),
+        (0.25, CacheKind::Prefix),
+        (0.75, CacheKind::Bank),
+    ] {
+        let now = Instant::now();
+        let ledgers = Ledgers::scripted(move || now);
+        let owner = ledgers.mint_owner();
+        let ledger = ledgers.ledger(StoreIdentity::DeviceMemory(PhysicalIdentity::Registry(2)));
+        ledger.read(ledger.sampled(now), Reading::device(TOTAL, TOTAL, NO_LAG));
+        let hold = |kind: CacheKind, value| ledger.cache(
+            kind.owner_tag(owner), kind.reclaim_class(), bytes.get(), &[], value, Reclaim::Unbacked,
+        ).unwrap();
+        let _bank = hold(CacheKind::Bank, Value::per_byte(0.25, bytes));
+        let _prefix = hold(CacheKind::Prefix, super::observed_prefix_value(observed, 2.0, bytes));
+        let ranked = rank_cache_victims(
+            &ledger.snapshot(), owner, Relief::CacheOnly, &[], &Default::default(),
+        );
+        assert_eq!(ranked.len(), 2);
+        assert_eq!(ranked[0].kind, victim);
+    }
+}
+
+/// A prefix with measured savings keeps its fractional per-lookup
+/// benefit when compared with the marginal benefit of a bank slot.
+#[test]
+fn observed_prefix_savings_outweigh_lower_value_bank_slot() {
     use crate::domain::fixtures::{misses_at, price_growth};
     use crate::memory::ledger::{CacheKind, Frees, Relief, ReliefBoundary};
 
@@ -1471,11 +1554,10 @@ fn freshly_retained_zero_hit_prefix_is_valued_ahead_of_lower_value_bank_slot() {
         ledger.change(|_| domain.state_slabs.settle(&ledger, (prefix_bytes, prefix_bytes, 0, 0), (0, 0, 0, 0)));
         assert_eq!(ledger.estimate().cache_of(CacheKind::Prefix), prefix_bytes, "{backend:?}");
 
-        // Value caches with a freshly retained prefix (`hits == 0`).
-        domain.value_cache(Some((10_000, 0))).unwrap();
+        domain.value_cache(Some(10_000.5)).unwrap();
 
         // Relief past cheaper cache (Spare/GraphSlots) by half a bank slot must
-        // take from the lower-value Bank and leave the zero-hit Prefix untouched.
+        // take from the lower-value Bank and leave the measured Prefix untouched.
         let bank_before = ledger.estimate().cache_of(CacheKind::Bank);
         assert!(bank_before >= row, "{backend:?}: bank holds cache above floor");
         let need = cheaper_than_the_bank(&ledger) + row / 2;
@@ -1487,7 +1569,7 @@ fn freshly_retained_zero_hit_prefix_is_valued_ahead_of_lower_value_bank_slot() {
         assert_eq!(
             ledger.estimate().cache_of(CacheKind::Prefix),
             prefix_bytes,
-            "{backend:?}: freshly retained zero-hit prefix must not be evicted before lower-value bank"
+            "{backend:?}: higher-value prefix must not be evicted before lower-value bank"
         );
         assert_eq!(domain.prefix_owed(), 0, "{backend:?}: prefix owes nothing");
         assert!(
@@ -1497,74 +1579,24 @@ fn freshly_retained_zero_hit_prefix_is_valued_ahead_of_lower_value_bank_slot() {
     }
 }
 
-/// When measured verify compute pushes `Regime::pass()` to `Form::Front(0)`,
-/// `TwoRowPricing::built` chooses `BuiltForm::Plain` while `!reprobe_due` and
-/// re-probes `Verify(1)` once `Passes`'s exponential-backoff schedule sets
-/// `reprobe_due = true`.
 #[test]
-fn slow_verify_falls_back_to_plain_and_reprobes_when_due() {
-    use crate::RequestId;
-    use magnitude_cost_model::{Form, Terms};
-    let requests = [RequestId(1)];
-    let prices = crate::domain::fixtures::load_costs(None).prices;
-    let compute = |seconds: f64| Terms { compute: seconds, drive: 0., link: 0., cpu: 0., memory: 0. };
-    let mut terms = [None; crate::experts::DEPTHS];
-    terms[0] = Some(compute(0.030));
-    let mut verify_terms = [None; crate::experts::DEPTHS];
-    verify_terms[1] = Some(compute(0.200));
-    let mut verify_samples = [0; crate::experts::DEPTHS];
-    verify_samples[1] = crate::experts::MIN_VERIFY_SAMPLES;
-    let mut measured = crate::experts::Measured {
-        layers: 48,
-        depth: 0,
-        verifying: false,
-        terms,
-        verify_terms,
-        verify_samples,
-        plain_streak: 0,
-        plain_reprobe_interval: crate::experts::PLAIN_REPROBE_INTERVAL,
-        verify_streak: 0,
-        verify_reprobe_interval: crate::experts::VERIFY_REPROBE_INTERVAL,
-        verify_reprobe_active: false,
-        paths: None,
-        stall: None,
-        front_stall: [None; crate::experts::DEPTHS - 1],
-        verify_stall: [None; crate::experts::DEPTHS - 1],
-        needed: [[None; crate::experts::DEPTHS]; 2],
-        stand: None,
-        accepts: [Some(0.85); crate::experts::DEPTHS - 1],
-        fresh: [None; crate::experts::DEPTHS - 1],
-        held: None,
-    };
-    let make_pricing = |measured: crate::experts::Measured| super::TwoRowPricing {
-        measured: Some(measured),
-        prices: prices.clone(),
-        depth: 1,
-        rows: crate::CHAINED_ROWS,
-        verifies: 4,
-        whole: true,
-        yielded: false,
-        overhead: None,
-    };
-
-    // 1. Proven slow 200 ms Verify(1) -> regime chooses Plain (`Form::Front(0)`)
-    //    while `plain_streak < plain_reprobe_interval`.
-    let locked = make_pricing(measured.clone());
-    assert_eq!(locked.regime(1, 1).unwrap().unwrap().pass, Form::Front(0));
-    assert_eq!(
-        locked.built(&requests, &requests).unwrap(),
-        crate::FrontPass::Built { form: crate::BuiltForm::Plain, depths: std::collections::BTreeMap::new() }
-    );
-
-    // 2. Once `plain_streak` reaches `plain_reprobe_interval`, `built()`
-    //    re-probes `Verify(1)` so a transient spike cannot permanently lock out
-    //    drafting.
-    measured.plain_streak = crate::experts::PLAIN_REPROBE_INTERVAL;
-    let reprobing = make_pricing(measured);
-    assert_eq!(
-        reprobing.built(&requests, &requests).unwrap(),
-        crate::FrontPass::Built { form: crate::BuiltForm::Verify, depths: std::collections::BTreeMap::from([(RequestId(1), 1)]) }
-    );
+fn slow_verify_selects_plain_even_at_a_reprobe_boundary() {
+    use magnitude_cost_model::Form;
+    let mut measured = observed_passes();
+    measured.terms[0] = Some(resident_terms(0.030));
+    measured.verify_terms[1..].fill(Some(resident_terms(0.200)));
+    measured.accepts.fill(Some(0.85));
+    let requests = [crate::RequestId(1)];
+    for streak in [0, 16, u64::MAX] {
+        measured.plain_streak = streak;
+        let pricing = measured_pricing(measured.clone());
+        assert_eq!(pricing.selection(1, 1).unwrap().pass, Form::Front(0));
+        assert!(!pricing.breaks_plain_continuation(1).unwrap());
+        assert_eq!(
+            pricing.built(&requests, &requests).unwrap(),
+            crate::FrontPass::Built { form: crate::BuiltForm::Plain, depths: Default::default() },
+        );
+    }
 }
 
 /// A whole banked domain holds every expert in VRAM and never reads storage, so
@@ -1622,223 +1654,80 @@ fn whole_bank_prices_without_storage_costs_and_unpriced_front_pass_is_plain() {
     }
 }
 
-/// On a whole bank where Pass 1 left an inflated `T(0)` baseline (locking
-/// `Regime::pass()` into slower `Verify`), reaching `verify_reprobe_interval`
-/// forces a `BuiltForm::Plain` re-measure; and when `Plain` is confirmed faster,
-/// `TwoRowPricing::built()` obeys the backed-off `plain_reprobe_interval` rather
-/// than re-probing every 16 passes.
 #[test]
-fn verify_streak_reprobes_plain_and_plain_reprobe_obeys_backed_off_interval() {
-    use crate::RequestId;
-    use magnitude_cost_model::{Form, Terms};
-    let requests = [RequestId(1)];
-    let prices = crate::domain::fixtures::load_costs(None).prices;
-    let compute = |seconds: f64| Terms { compute: seconds, drive: 0., link: 0., cpu: 0., memory: 0. };
-
-    // 1. Inflated T(0) = 60 ms locks whole bank into slower Verify (~49.2 ms/tok).
-    let mut terms = [None; crate::experts::DEPTHS];
-    terms[0] = Some(compute(0.060));
-    let mut verify_terms = [None; crate::experts::DEPTHS];
-    let mut verify_samples = [0; crate::experts::DEPTHS];
-    for k in 1..crate::experts::DEPTHS {
-        verify_terms[k] = Some(compute(0.050 + 0.005 * k as f64));
-        verify_samples[k] = crate::experts::MIN_VERIFY_SAMPLES;
+fn verify_and_plain_respond_to_new_timings_without_streak_overrides() {
+    use magnitude_cost_model::{Form, VerifyOverhead};
+    let mut measured = observed_passes();
+    measured.terms = std::array::from_fn(|k| Some(resident_terms(0.060 + 0.005 * k as f64)));
+    measured.verify_terms = std::array::from_fn(|k| (k > 0).then(|| resident_terms(0.050 + 0.005 * k as f64)));
+    measured.accepts.fill(Some(0.30));
+    let requests = [crate::RequestId(1)];
+    let pricing = |m| super::TwoRowPricing {
+        overhead: Some(VerifyOverhead::fixed(0.009)), ..measured_pricing(m)
+    };
+    for streak in [0, 31, 32, u64::MAX] {
+        measured.verify_streak = streak;
+        let before = pricing(measured.clone());
+        assert!(matches!(before.selection(1, 1).unwrap().pass, Form::Verify(d) if d >= 1));
+        assert!(before.breaks_plain_continuation(1).unwrap());
+        assert!(matches!(before.built(&requests, &requests).unwrap(),
+            crate::FrontPass::Built { form: crate::BuiltForm::Verify, .. }));
     }
-    let mut measured = crate::experts::Measured {
-        layers: 48,
-        depth: 1,
-        verifying: true,
-        terms,
-        verify_terms,
-        verify_samples,
-        plain_streak: 0,
-        plain_reprobe_interval: crate::experts::PLAIN_REPROBE_INTERVAL,
-        verify_streak: crate::experts::VERIFY_REPROBE_INTERVAL - 1,
-        verify_reprobe_interval: crate::experts::VERIFY_REPROBE_INTERVAL,
-        verify_reprobe_active: false,
-        paths: None,
-        stall: None,
-        front_stall: [None; crate::experts::DEPTHS - 1],
-        verify_stall: [None; crate::experts::DEPTHS - 1],
-        needed: [[None; crate::experts::DEPTHS]; 2],
-        stand: None,
-        accepts: [Some(0.30); crate::experts::DEPTHS - 1],
-        fresh: [None; crate::experts::DEPTHS - 1],
-        held: None,
-    };
-    let make_pricing = |measured: crate::experts::Measured| super::TwoRowPricing {
-        measured: Some(measured),
-        prices: prices.clone(),
-        depth: 1,
-        rows: crate::CHAINED_ROWS,
-        verifies: 4,
-        whole: true,
-        yielded: false,
-        overhead: Some(magnitude_cost_model::VerifyOverhead::fixed(0.009)),
-    };
-    // Before verify_reprobe_interval: Regime chooses Verify (locked in over inflated 60 ms T(0)).
-    let before = make_pricing(measured.clone());
-    assert!(
-        matches!(before.regime(1, 1).unwrap().unwrap().pass, Form::Verify(d) if d >= 1),
-        "inflated 60 ms T(0) must lock regime into Verify"
-    );
-    assert!(matches!(
-        before.built(&requests, &requests).unwrap(),
-        crate::FrontPass::Built { form: crate::BuiltForm::Verify, .. }
-    ));
-    // At verify_reprobe_interval: built() forces BuiltForm::Plain and Pass 1 allows
-    // pipelining Pass 2 behind it (`breaks_plain_continuation == false`).
-    measured.verify_streak = crate::experts::VERIFY_REPROBE_INTERVAL;
-    let remeasure = make_pricing(measured.clone());
-    assert_eq!(
-        remeasure.built(&requests, &requests).unwrap(),
-        crate::FrontPass::Built {
-            form: crate::BuiltForm::Plain,
-            depths: std::collections::BTreeMap::new(),
-        }
-    );
-    assert!(
-        !remeasure.breaks_plain_continuation(1).unwrap(),
-        "Pass 1 of verify_reprobe must allow pipelining Pass 2 behind it"
-    );
-    // Once Pass 1 completes (`verify_reprobe_active == true`), Pass 2 still builds
-    // Plain while breaking further pipelining until Pass 2's measurement settles.
-    measured.verify_streak = 0;
-    measured.verify_reprobe_active = true;
-    let remeasure_pass2 = make_pricing(measured.clone());
-    assert_eq!(
-        remeasure_pass2.built(&requests, &requests).unwrap(),
-        crate::FrontPass::Built {
-            form: crate::BuiltForm::Plain,
-            depths: std::collections::BTreeMap::new(),
-        }
-    );
-    assert!(
-        remeasure_pass2.breaks_plain_continuation(1).unwrap(),
-        "Pass 2 of verify_reprobe must not queue Pass 3 before T(0) refreshes"
-    );
-    measured.verify_reprobe_active = false;
-
-    // 2. Once refreshed to true T(0) = 45 ms (< 49.2 ms), Plain wins; with
-    //    backed-off plain_reprobe_interval = 64, streak = 16 stays Plain.
-    measured.terms[0] = Some(compute(0.045));
+    measured.terms[0] = Some(resident_terms(0.045));
     measured.depth = 0;
     measured.verifying = false;
-    measured.verify_streak = 0;
-    measured.plain_streak = crate::experts::PLAIN_REPROBE_INTERVAL;
-    measured.plain_reprobe_interval = 64;
-    let settled = make_pricing(measured.clone());
-    assert_eq!(settled.regime(1, 1).unwrap().unwrap().pass, Form::Front(0));
-    assert_eq!(
-        settled.built(&requests, &requests).unwrap(),
-        crate::FrontPass::Built {
-            form: crate::BuiltForm::Plain,
-            depths: std::collections::BTreeMap::new(),
-        }
-    );
-    measured.plain_streak = 64;
-    let backed_off_reprobe = make_pricing(measured);
-    assert_eq!(
-        backed_off_reprobe.built(&requests, &requests).unwrap(),
-        crate::FrontPass::Built {
-            form: crate::BuiltForm::Verify,
-            depths: std::collections::BTreeMap::from([(RequestId(1), 1)]),
-        }
-    );
-    assert!(
-        backed_off_reprobe.breaks_plain_continuation(1).unwrap(),
-        "plain_reprobe_due must break pipelined plain continuation"
-    );
-    assert!(
-        !settled.breaks_plain_continuation(1).unwrap(),
-        "settled plain regime before reprobe interval must keep pipelining"
-    );
-    assert!(
-        before.breaks_plain_continuation(1).unwrap(),
-        "verify-preferring regime must break pipelined plain continuation"
-    );
+    for streak in [16, 64] {
+        measured.plain_streak = streak;
+        let settled = pricing(measured.clone());
+        assert_eq!(settled.selection(1, 1).unwrap().pass, Form::Front(0));
+        assert!(!settled.breaks_plain_continuation(1).unwrap());
+        assert_eq!(settled.built(&requests, &requests).unwrap(),
+            crate::FrontPass::Built { form: crate::BuiltForm::Plain, depths: Default::default() });
+    }
 }
 
-/// Owner #3 acceptance test: `Shadows` depth is observational coverage, NEVER
-/// launch feasibility. When `rows = CHAINED_ROWS (16)` is feasible while
-/// `Shadows` only observed `decode_rows = 8` (or `4`), `TwoRowPricing::regime()`
-/// must return `Ok(Some(FrontRegime))` covering all 16 feasible depths, report
-/// exact `observational_coverage_depths`, and supply explicit unmeasured priors
-/// (`Needed::Shadow(last_observed)`, `wasted = None`, `stall = None`) for legal
-/// widths beyond learned shadow depth instead of suppressing the regime.
+/// All legal depths remain in the request. A missing tail or a shadow
+/// estimate for a required observation leaves the whole decision pending.
 #[test]
-fn owner3_legal_width_beyond_learned_shadow_depth_receives_explicit_prior_never_none() {
-    use magnitude_cost_model::{Needed, PathTerm, Terms, Waste};
-    let prices = crate::domain::fixtures::load_costs(None).prices;
+fn two_row_pricing_requires_observations_across_the_legal_width() {
+    use magnitude_cost_model::{Needed, PathTerm, Waste};
     for observed_depth in [8usize, 4usize] {
-        let mut terms = [None; crate::experts::DEPTHS];
-        terms[0] = Some(Terms { compute: 0.045, drive: 0.015, link: 0., cpu: 0., memory: 0. });
         let mut needed = [[None; crate::experts::DEPTHS]; 2];
         for d in 0..observed_depth {
             needed[0][d] = Some(Needed::Executed(10.0 - 0.5 * d as f64));
             needed[1][d] = Some(Needed::Shadow(10.0 - 0.25 * d as f64));
         }
+        let obs_waste = magnitude_cost_model::LiveObservation::observed(
+            magnitude_cost_model::NonNegativeF64::new(0.001).unwrap(),
+        );
         let drive = PathTerm {
             seconds: 0.0018,
             wasted: Waste {
-                front: vec![Some(0.001); crate::experts::DEPTHS],
-                verify: vec![Some(0.001); crate::experts::DEPTHS],
+                front: vec![obs_waste; crate::experts::DEPTHS],
+                verify: vec![obs_waste; crate::experts::DEPTHS],
             },
         };
-        let measured = crate::experts::Measured {
-            layers: 40,
-            depth: 0,
-            verifying: false,
-            terms,
-            verify_terms: [None; crate::experts::DEPTHS],
-            verify_samples: [0; crate::experts::DEPTHS],
-            plain_streak: 0,
-            plain_reprobe_interval: crate::experts::PLAIN_REPROBE_INTERVAL,
-            verify_streak: 0,
-            verify_reprobe_interval: crate::experts::VERIFY_REPROBE_INTERVAL,
-            verify_reprobe_active: false,
-            paths: Some(vec![drive]),
-            stall: Some(0.0018),
-            front_stall: [None; crate::experts::DEPTHS - 1],
-            verify_stall: [None; crate::experts::DEPTHS - 1],
-            needed,
-            stand: Some(0.85),
-            accepts: [Some(0.85); crate::experts::DEPTHS - 1],
-            fresh: [Some(4.0); crate::experts::DEPTHS - 1],
-            held: None,
+        let mut measured = observed_passes();
+        measured.paths = Some(vec![drive]);
+        measured.needed = needed;
+        measured.stall = Some(0.0018);
+        measured.front_stall.fill(Some(0.0018));
+        measured.verify_stall.fill(Some(0.0018));
+        let pricing = |m| super::TwoRowPricing {
+            verifies: 15, whole: false, ..measured_pricing(m)
         };
-        let pricing = super::TwoRowPricing {
-            measured: Some(measured),
-            prices: prices.clone(),
-            depth: 1,
-            rows: crate::CHAINED_ROWS,
-            verifies: 15,
-            whole: false,
-            yielded: false,
-            overhead: None,
-        };
-        let front_regime = pricing
-            .regime(1, 1)
-            .unwrap()
-            .expect("regime must never suppress legal widths beyond learned shadow depth");
-        assert_eq!(front_regime.observational_coverage_depths, observed_depth);
-        assert_eq!(front_regime.regime.resident.len(), crate::CHAINED_ROWS);
-        assert_eq!(front_regime.regime.needed.front.len(), crate::CHAINED_ROWS);
-        assert_eq!(front_regime.regime.needed.verify.len(), crate::CHAINED_ROWS);
-        assert_eq!(front_regime.regime.paths[0].wasted.front.len(), crate::CHAINED_ROWS);
-        assert_eq!(front_regime.regime.paths[0].wasted.verify.len(), crate::CHAINED_ROWS);
-        // Depths beyond observed shadow coverage receive explicit unmeasured
-        // `Needed::Shadow(last_observed)` and `wasted = None`.
-        let last_front_misses = 10.0 - 0.5 * (observed_depth - 1) as f64;
-        for d in observed_depth..crate::CHAINED_ROWS {
-            assert_eq!(front_regime.regime.needed.front[d], Needed::Shadow(last_front_misses));
-            assert_eq!(front_regime.regime.paths[0].wasted.front[d], None);
-            assert_eq!(front_regime.regime.paths[0].wasted.verify[d], None);
-        }
-        // Legal widths beyond learned shadow depth remain priceable.
-        let prior = front_regime.regime.verify_prior(15);
+        assert_pending_plain(&pricing(measured.clone()));
+        measured.needed[0][observed_depth..].fill(Some(Needed::Executed(6.)));
+        measured.needed[1][observed_depth..].fill(Some(Needed::Executed(7.)));
+        assert_pending_plain(&pricing(measured.clone()));
+        measured.needed[1][..observed_depth].fill(Some(Needed::Executed(8.)));
+        let full = pricing(measured).selection(1, 1).unwrap();
+        assert_eq!(full.regime.resident.len(), crate::CHAINED_ROWS);
+        assert_eq!(full.regime.needed.front.len(), crate::CHAINED_ROWS);
+        assert_eq!(full.regime.needed.verify.len(), crate::CHAINED_ROWS);
+        let prior = full.regime.verify_prior(15);
         assert_eq!(prior.len(), 16);
-        assert!(prior.iter().all(|&s| s.is_finite() && s > 0.0));
+        assert!(prior.iter().all(|&s| s.is_finite() && s > 0.));
     }
 }
 
@@ -2052,64 +1941,23 @@ fn host_bank_growth_evicts_yielding_idle_graph_slots() {
     assert_eq!(domain.idle_class.bytes(), 0, "IdleClass must be released");
 }
 
-/// WholeForm::Bank + MTP width selection with high acceptance (~95%):
-/// 1. With clean unobserved `fresh = [None; ...]` (no corrupt `0.0` prefix from
-///    empty whole-bank route reads), `TwoRowPricing::regime()` extrapolates
-///    unmeasured deeper verify depths smoothly and expands `K` past `2..3`
-///    whenever wider `K` lowers `ms/tok` over `K=0` and `K=2..3`.
-/// 2. Under `whole -> partial` (when streaming miss cost returns) or when
-///    per-depth survival drops, the exact same `TwoRowPricing` narrows `K`.
+/// Width expands only once wider passes and their conditional survival have
+/// been measured. A survival drop or reintroduced misses narrow it again.
 #[test]
 fn whole_bank_mtp_expands_without_empty_fresh_cliff_and_narrows_on_partial_or_drop() {
-    use magnitude_cost_model::{Form, Needed, PathTerm, Terms, VerifyOverhead, Waste};
-    let prices = crate::domain::fixtures::load_costs(None).prices;
-    let compute = |seconds| Terms { compute: seconds, drive: 0., link: 0., cpu: 0., memory: 0. };
-
-    // Measured compute through k=3 (modeled on sparky/M4 Pro Qwen3.8 Q2):
-    // k=0: 31.6 ms, k=1: 38.3 ms, k=2: 50.3 ms, k=3: 50.5 ms;
-    // overhead: 5.2 ms fixed + 3.0 ms/step; ~95% conditional acceptance on 1..=3.
-    let mut terms = [None; crate::experts::DEPTHS];
-    terms[0] = Some(compute(0.0316));
-    let mut verify_terms = [None; crate::experts::DEPTHS];
-    verify_terms[1] = Some(compute(0.0383));
-    verify_terms[2] = Some(compute(0.0503));
-    verify_terms[3] = Some(compute(0.0505));
-    let mut verify_samples = [0u64; crate::experts::DEPTHS];
-    verify_samples[1] = 4;
-    verify_samples[2] = 4;
-    verify_samples[3] = 20;
-    let mut accepts = [None; crate::experts::DEPTHS - 1];
-    accepts[0] = Some(0.98);
-    accepts[1] = Some(0.98);
-    accepts[2] = Some(0.95);
-
-    let base_measured = crate::experts::Measured {
-        layers: 48,
-        depth: 3,
-        verifying: true,
-        terms,
-        verify_terms,
-        verify_samples,
-        plain_streak: 0,
-        plain_reprobe_interval: crate::experts::PLAIN_REPROBE_INTERVAL,
-        verify_streak: 0,
-        verify_reprobe_interval: crate::experts::VERIFY_REPROBE_INTERVAL,
-        verify_reprobe_active: false,
-        paths: None,
-        stall: None,
-        front_stall: [None; crate::experts::DEPTHS - 1],
-        verify_stall: [None; crate::experts::DEPTHS - 1],
-        needed: [[None; crate::experts::DEPTHS]; 2],
-        stand: None,
-        accepts,
-        fresh: [None; crate::experts::DEPTHS - 1],
-        held: None,
-    };
+    use magnitude_cost_model::{Form, Needed, PathTerm, VerifyOverhead, Waste};
+    let mut base_measured = observed_passes();
+    base_measured.depth = 3;
+    base_measured.terms[0] = Some(resident_terms(0.0316));
+    base_measured.verify_terms[1] = Some(resident_terms(0.0383));
+    base_measured.verify_terms[2] = Some(resident_terms(0.0503));
+    base_measured.verify_terms[3] = Some(resident_terms(0.0505));
+    base_measured.verify_terms[4..].fill(None);
+    base_measured.accepts[..3].copy_from_slice(&[Some(0.98), Some(0.98), Some(0.95)]);
+    base_measured.accepts[3..].fill(None);
 
     let make_pricing = |measured: crate::experts::Measured, whole: bool| super::TwoRowPricing {
         measured: Some(measured),
-        prices: prices.clone(),
-        depth: 4096,
         rows: crate::CHAINED_ROWS,
         verifies: 15,
         whole,
@@ -2117,7 +1965,12 @@ fn whole_bank_mtp_expands_without_empty_fresh_cliff_and_narrows_on_partial_or_dr
         overhead: Some(VerifyOverhead { fixed: 0.0052, per_step: 0.0030 }),
     };
 
-    // 1. Clean unobserved `fresh = [None; ...]`: smooth scaling, expands past k=3!
+    assert_pending_plain(&make_pricing(base_measured.clone(), true));
+    for k in 4..crate::experts::DEPTHS {
+        let extra = (k - 3) as f64;
+        base_measured.verify_terms[k] = Some(resident_terms(0.0505 + 0.004 * extra + 0.0007 * extra * extra));
+        base_measured.accepts[k - 1] = Some(0.95);
+    }
     let clean = make_pricing(base_measured.clone(), true)
         .regime(1, 1)
         .unwrap()
@@ -2155,17 +2008,20 @@ fn whole_bank_mtp_expands_without_empty_fresh_cliff_and_narrows_on_partial_or_dr
     let mut needed = [[None; crate::experts::DEPTHS]; 2];
     for d in 0..crate::experts::DEPTHS {
         needed[0][d] = Some(Needed::Executed(40.0));
-        needed[1][d] = Some(Needed::Shadow(40.0));
+        needed[1][d] = Some(Needed::Executed(40.0 + d as f64 * 5.));
     }
     partial.needed = needed;
+    let obs_zero = magnitude_cost_model::LiveObservation::observed(magnitude_cost_model::NonNegativeF64::ZERO);
     partial.paths = Some(vec![PathTerm {
         seconds: 0.0025, // 100 ms/tok drive-bound
         wasted: Waste {
-            front: vec![Some(0.0); crate::experts::DEPTHS],
-            verify: vec![Some(0.0); crate::experts::DEPTHS],
+            front: vec![obs_zero; crate::experts::DEPTHS],
+            verify: vec![obs_zero; crate::experts::DEPTHS],
         },
     }]);
     partial.stall = Some(0.0025);
+    partial.front_stall.fill(Some(0.0025));
+    partial.verify_stall.fill(Some(0.0025));
     let partial_regime = make_pricing(partial, false).regime(1, 1).unwrap().unwrap();
     assert!(
         partial_regime.pass.depth() < clean_k,
@@ -3565,7 +3421,8 @@ fn observed_decode_steps_and_per_prompt_prefix_horizon_prevent_bank_sawtooth() {
         domain.served.borrow_mut().prompt_groups = 1;
         domain.served.borrow_mut().decode_steps = 1;
         domain.value_cache(None).unwrap();
-        let single_step_per_byte = ledger.estimate().bank_value().seconds_per_byte();
+        let single_step_per_byte =
+            crate::memory::ledger::ValueExt::seconds_per_byte(ledger.estimate().bank_value());
         assert!(single_step_per_byte > 0.0, "{backend:?}: bank must save positive seconds/byte per step");
 
         // At 20x single-step per-byte savings, a fresh Turn-1 Prefix beats
@@ -3609,7 +3466,7 @@ fn observed_decode_steps_and_per_prompt_prefix_horizon_prevent_bank_sawtooth() {
     }
 }
 
-/// Regression for #416: `VisionGraphPool` idle slots must:
+/// Regression for #416: `VisionPool` idle slots must:
 /// 1. Release idle slots from other patch classes in `provision_vision` before
 ///    growing a different class (no cross-class accumulation across images).
 /// 2. Transition to evictable `CacheKind::GraphSlots` and reclaim cleanly via
@@ -3627,7 +3484,7 @@ fn vision_graph_pool_releases_prior_classes_and_reclaims_idle_slots_without_idle
     let base_committed = device_ledger.estimate().committed();
 
     // Verify `IdleClass` is empty throughout this test so `make_gs_reclaimer`
-    // must reclaim `VisionGraphPool` on its own without returning `AtFloor`.
+    // must reclaim `VisionPool` on its own without returning `AtFloor`.
     assert!(domain.idle_class.held_places().is_none());
     assert!(!domain.idle_class.taken());
 
@@ -3643,7 +3500,7 @@ fn vision_graph_pool_releases_prior_classes_and_reclaims_idle_slots_without_idle
     let class4_cached = device_ledger.estimate().cache_of(CacheKind::GraphSlots);
     assert!(
         class4_cached > 0,
-        "idled VisionGraphPool class 4 slots must be accounted as evictable CacheKind::GraphSlots"
+        "idled VisionPool class 4 slots must be accounted as evictable CacheKind::GraphSlots"
     );
 
     // 2. Provisioning the same class re-commits its warm cached slots in place
@@ -3690,24 +3547,24 @@ fn vision_graph_pool_releases_prior_classes_and_reclaims_idle_slots_without_idle
     );
 
     // 4. Synchronous ledger pressure with an EMPTY `IdleClass` must reclaim
-    //    `VisionGraphPool` slots via `make_gs_reclaimer` instead of hitting `AtFloor`.
+    //    `VisionPool` slots via `make_gs_reclaimer` instead of hitting `AtFloor`.
     let free_before = device_ledger.estimate().free();
     let need = free_before + class16_cached;
     let pressure_claim = device_ledger
         .change(|keeping| {
             device_ledger.claim_at(&keeping.claims(), None, CommittedKind::Scratch, need)
         })
-        .expect("ledger admission must synchronously reclaim idle VisionGraphPool slots even when IdleClass is empty");
+        .expect("ledger admission must synchronously reclaim idle VisionPool slots even when IdleClass is empty");
     {
         let pool = domain.resources.vision_graph().expect("vision graph pool");
-        assert!(!pool.has_idle_slots(), "reclaimer must drain all idle VisionGraphPool slots");
+        assert!(!pool.has_idle_slots(), "reclaimer must drain all idle VisionPool slots");
         assert_eq!(pool.available_workspace(16), 0);
         assert_eq!(pool.available_output(16), 0);
     }
     assert_eq!(device_ledger.estimate().cache_of(CacheKind::GraphSlots), 0);
     drop(pressure_claim);
 
-    // 5. Unloading `OptionalComponent::Vision` drains idle `VisionGraphPool` slots
+    // 5. Unloading `OptionalComponent::Vision` drains idle `VisionPool` slots
     //    whether they are currently cached or committed.
     domain.bind_component(ReservationLane::Vision).unwrap();
     domain.provision_vision(16).unwrap();
@@ -3719,7 +3576,7 @@ fn vision_graph_pool_releases_prior_classes_and_reclaims_idle_slots_without_idle
     domain.unload_component(OptionalComponent::Vision, ());
     {
         let pool = domain.resources.vision_graph().expect("vision graph pool");
-        assert!(!pool.has_idle_slots(), "unload_component(Vision) must drain idle VisionGraphPool slots");
+        assert!(!pool.has_idle_slots(), "unload_component(Vision) must drain idle VisionPool slots");
     }
     assert_eq!(device_ledger.estimate().cache_of(CacheKind::Vision), 0);
     assert_eq!(device_ledger.estimate().cache_of(CacheKind::GraphSlots), 0);
@@ -3727,7 +3584,7 @@ fn vision_graph_pool_releases_prior_classes_and_reclaims_idle_slots_without_idle
 
     // 6. Re-bind vision, provision committed (non-idled) slots, idle only the
     //    vision component, and verify synchronous reclaim of `CacheKind::Vision`
-    //    also drains idle `VisionGraphPool` slots cleanly.
+    //    also drains idle `VisionPool` slots cleanly.
     domain.bind_component(ReservationLane::Vision).unwrap();
     domain.provision_vision(4).unwrap();
     domain.idle_optional();
@@ -4035,61 +3892,33 @@ fn counterfactual_rejects_uncalibrated_tiny_growth_and_persists_rejection() {
     );
 }
 
-/// Regression for issue #382: `TwoRowPricing::built()` must honor
-/// `verify_reprobe` when `Regime::pass()` chooses `Form::Front(k >= 1)`,
-/// allowing a sustained multi-row front streak to reprobe `BuiltForm::Plain`
-/// and escape a stale cold-start `Plain(0)` baseline.
+/// A measured front winner survives the watcher threshold. A new plain
+/// measurement changes the selected form only once plain is cheaper.
 #[test]
-fn front_depth_regime_honors_verify_reprobe_to_plain() {
+fn front_depth_regime_requires_new_evidence_to_switch_to_plain() {
     use crate::RequestId;
-    use magnitude_cost_model::{Form, Needed, PathTerm, Terms, Waste};
-
-    let prices = crate::domain::fixtures::load_costs(None).prices;
-    let compute = |s: f64| Terms { compute: s, drive: 0.0, link: 0.0, cpu: 0.0, memory: 0.0 };
-    let path = PathTerm {
+    use magnitude_cost_model::{Form, Needed, PathTerm, Waste};
+    let mut measured = observed_passes();
+    measured.depth = 3;
+    measured.verifying = false;
+    measured.verify_streak = 31;
+    let obs_zero = magnitude_cost_model::LiveObservation::observed(magnitude_cost_model::NonNegativeF64::ZERO);
+    measured.paths = Some(vec![PathTerm {
         seconds: 0.0002,
         wasted: Waste {
-            front: vec![Some(0.0); crate::experts::DEPTHS],
-            verify: vec![Some(0.0); crate::experts::DEPTHS],
+            front: vec![obs_zero; crate::experts::DEPTHS],
+            verify: vec![obs_zero; crate::experts::DEPTHS],
         },
-    };
-    let mut front_needed = [None; crate::experts::DEPTHS];
-    let mut verify_needed = [None; crate::experts::DEPTHS];
-    for d in 0..crate::experts::DEPTHS {
-        // Stale cold-start Front(0..3) = 150 misses vs warm Front(3) = 80 misses.
-        let m = if d < 3 { 150.0 } else { 80.0 };
-        front_needed[d] = Some(Needed::Executed(m));
-        verify_needed[d] = Some(Needed::Executed(m));
-    }
-    let mut terms = [None; crate::experts::DEPTHS];
-    terms[0] = Some(compute(0.008));
-    terms[3] = Some(compute(0.012));
-    let mut measured = crate::experts::Measured {
-        layers: 40,
-        depth: 3,
-        verifying: false,
-        terms,
-        verify_terms: [None; crate::experts::DEPTHS],
-        verify_samples: [0; crate::experts::DEPTHS],
-        plain_streak: 0,
-        plain_reprobe_interval: crate::experts::PLAIN_REPROBE_INTERVAL,
-        verify_streak: crate::experts::VERIFY_REPROBE_INTERVAL - 1,
-        verify_reprobe_interval: crate::experts::VERIFY_REPROBE_INTERVAL,
-        verify_reprobe_active: false,
-        paths: Some(vec![path]),
-        stall: Some(0.0),
-        front_stall: [Some(0.0); crate::experts::DEPTHS - 1],
-        verify_stall: [Some(0.0); crate::experts::DEPTHS - 1],
-        needed: [front_needed, verify_needed],
-        stand: Some(0.5),
-        accepts: [Some(0.2); crate::experts::DEPTHS - 1],
-        fresh: [Some(0.5); crate::experts::DEPTHS - 1],
-        held: Some(0.35),
-    };
+    }]);
+    measured.terms = std::array::from_fn(|k| Some(resident_terms(0.008 + 0.004 * k as f64 / 3.)));
+    measured.needed[0] = std::array::from_fn(|k| Some(Needed::Executed(if k == 3 { 80. } else { 150. })));
+    measured.needed[1].fill(Some(Needed::Executed(150.)));
+    measured.stall = Some(0.);
+    measured.front_stall.fill(Some(0.));
+    measured.verify_stall.fill(Some(0.));
+    measured.accepts.fill(Some(0.2));
     let make_pricing = |m: crate::experts::Measured| super::TwoRowPricing {
         measured: Some(m),
-        prices: prices.clone(),
-        depth: 0,
         rows: 8,
         whole: false,
         verifies: 3,
@@ -4098,7 +3927,7 @@ fn front_depth_regime_honors_verify_reprobe_to_plain() {
     };
     let requests = [RequestId(1)];
 
-    // Before reprobe threshold: regime selects Front(3) over stale Front(0).
+    // A longer streak alone does not change the preferred depth.
     let before = make_pricing(measured.clone());
     assert_eq!(before.regime(1, 1).unwrap().unwrap().pass, Form::Front(3));
     assert_eq!(
@@ -4109,15 +3938,16 @@ fn front_depth_regime_honors_verify_reprobe_to_plain() {
         }
     );
 
-    // At VERIFY_REPROBE_INTERVAL: built() forces BuiltForm::Plain(0) to refresh Front(0).
-    measured.verify_streak = crate::experts::VERIFY_REPROBE_INTERVAL;
-    let reprobe = make_pricing(measured);
+    measured.verify_streak = 32;
+    let unchanged = make_pricing(measured.clone());
+    assert_eq!(unchanged.selection(1, 1).unwrap().pass, Form::Front(3));
+    assert_eq!(unchanged.built(&requests, &requests).unwrap(), before.built(&requests, &requests).unwrap());
+    measured.needed[0][0] = Some(Needed::Executed(10.));
+    let cheaper = make_pricing(measured);
+    assert_eq!(cheaper.selection(1, 1).unwrap().pass, Form::Front(0));
     assert_eq!(
-        reprobe.built(&requests, &requests).unwrap(),
-        crate::FrontPass::Built {
-            form: crate::BuiltForm::Plain,
-            depths: std::collections::BTreeMap::new(),
-        }
+        cheaper.built(&requests, &requests).unwrap(),
+        crate::FrontPass::Built { form: crate::BuiltForm::Plain, depths: Default::default() }
     );
 }
 
@@ -4129,7 +3959,7 @@ fn decode_price_cache_cadence_and_invalidation() {
     use magnitude_cost_model::{DecodePrice, ExpertLines, FormSeconds, ReadLine, StreamedLayers};
 
     let lines = ExpertLines::reference(4_000_000);
-    let streamed = StreamedLayers::new(vec![64; 4], 4, std::sync::Arc::from(vec![lines; 4]));
+    let streamed = StreamedLayers::uniform_top_k(vec![64; 4], 4, std::sync::Arc::from(vec![lines; 4]));
     let read = ReadLine::new(1e-4, 1.0 / 4e9).unwrap();
     let price = DecodePrice::prior(streamed, 1.0, read, FormSeconds { resident: 0.005, streamed: 0.007 });
 
@@ -4151,4 +3981,88 @@ fn decode_price_cache_cadence_and_invalidation() {
     assert!(cache.is_fresh(1, 16, 111));
     assert!(!cache.is_fresh(1, 16, 112), "must refresh once delta reaches stride");
     assert!(!cache.is_fresh(1, 16, 50), "live_steps reset must invalidate");
+}
+
+/// Cold-start -> observed selection lifecycle: `TwoRowPricing::pending_obligations`
+/// and `TwoRowPricing::selection` surface every typed `FrontPending` / `RegimeObligation`
+/// (including `NoMeasurements`, `Acceptance`, `HostTurn`, `PathWaste`, and `EqualCost`)
+/// until all required observations arrive, at which point `selection` admits the winning form.
+#[test]
+fn cold_start_to_observed_regime_selection_preserves_typed_obligations() {
+    use magnitude_cost_model::{
+        Form, LiveObservation, Needed, NonNegativeF64, PathTerm, RegimeEvidence,
+        RegimeObligation, VerifyOverhead, Waste,
+    };
+
+    let make = |measured, overhead| super::TwoRowPricing {
+        measured,
+        rows: 2,
+        verifies: 1,
+        whole: false,
+        yielded: false,
+        overhead,
+    };
+
+    // 1. Cold start: no measurements yet.
+    let cold = make(None, None);
+    assert_eq!(cold.pending_obligations(1, 1), Some(super::FrontPending::NoMeasurements));
+    assert_pending_plain(&cold);
+
+    // 2. Partial observations: missing acceptance, host turn overhead, and path waste.
+    let mut m = observed_passes();
+    m.terms[0] = Some(resident_terms(0.030));
+    m.terms[1] = Some(resident_terms(0.036));
+    m.verify_terms[1] = Some(resident_terms(0.036));
+    m.needed = [[Some(Needed::Executed(10.0)); crate::experts::DEPTHS]; 2];
+    m.stall = Some(0.001);
+    m.front_stall.fill(Some(0.001));
+    m.verify_stall.fill(Some(0.001));
+    m.accepts.fill(None);
+    m.paths = Some(vec![PathTerm {
+        seconds: 0.001,
+        wasted: Waste::unobserved(crate::experts::DEPTHS),
+    }]);
+    let partial = make(Some(m.clone()), None);
+    let Some(super::FrontPending::Regime(obligations)) = partial.pending_obligations(1, 1) else {
+        panic!("expected typed Regime obligations on partial observations");
+    };
+    assert!(obligations.contains(&RegimeObligation { form: Form::Verify(1), missing: RegimeEvidence::Acceptance }));
+    assert!(obligations.contains(&RegimeObligation { form: Form::Verify(1), missing: RegimeEvidence::HostTurn }));
+    assert!(obligations.contains(&RegimeObligation { form: Form::Front(0), missing: RegimeEvidence::PathWaste(0) }));
+    assert_pending_plain(&partial);
+
+    // 3. Equal-cost tie between Front(0) and Verify(1) surfaces `EqualCost` explicitly.
+    //    Plain: 0.030 + 10 * 0.001 = 0.040 s/tok.
+    //    Verify(1) with accept = 1.0 (emitted = 2), compute = 0.060, overhead = 0.0:
+    //    (0.060 + 20 * 0.001) / 2 = 0.040 s/tok (exact tie!).
+    let obs_zero = LiveObservation::observed(NonNegativeF64::ZERO);
+    m.paths = Some(vec![PathTerm {
+        seconds: 0.001,
+        wasted: Waste {
+            front: vec![obs_zero; crate::experts::DEPTHS],
+            verify: vec![obs_zero; crate::experts::DEPTHS],
+        },
+    }]);
+    m.accepts[0] = Some(1.0);
+    m.verify_terms[1] = Some(resident_terms(0.060));
+    let tied = make(Some(m.clone()), Some(VerifyOverhead::fixed(0.0)));
+    let Some(super::FrontPending::Regime(tie_obs)) = tied.pending_obligations(1, 1) else {
+        panic!("expected typed EqualCost obligation on tie");
+    };
+    assert!(
+        tie_obs.contains(&RegimeObligation {
+            form: Form::Verify(1),
+            missing: RegimeEvidence::EqualCost(Form::Front(0)),
+        }),
+        "expected EqualCost obligation, got {tie_obs:?}"
+    );
+    assert_pending_plain(&tied);
+
+    // 4. Strictly observed improvement settles selection to `Form::Verify(1)`.
+    m.verify_terms[1] = Some(resident_terms(0.040));
+    let resolved = make(Some(m), Some(VerifyOverhead::fixed(0.0)));
+    assert_eq!(resolved.pending_obligations(1, 1), None);
+    let selected = resolved.selection(1, 1).expect("fully observed strict winner must select");
+    assert_eq!(selected.pass, Form::Verify(1));
+    assert!(resolved.breaks_plain_continuation(1).unwrap());
 }

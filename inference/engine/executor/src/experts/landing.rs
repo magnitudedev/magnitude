@@ -36,11 +36,11 @@
 //! The watcher learns a landing once its end is recorded ([`Ended`],
 //! `Directory::landed`).
 
+use crate::experts::layout::{FileRequest, LandingEntry};
 use super::compute::Urgency;
 use super::host_records::Grant;
 use super::source::Records;
 use super::watcher::Step;
-use magnitude_kernels::constants;
 use seismic::cpu::repack::RowConversion;
 
 /// What a choice's source word (SOURCE_RECORD) names, by who places the
@@ -86,7 +86,7 @@ pub(in crate::experts) fn host_source(placer: crate::planning::Placer, record: u
 /// the record's byte size and available worker threads, bounded to a single
 /// L2-resident working set (`<= 256 KiB`) and aligned to at least one quant
 /// tile (`row_bytes`).
-fn conversion_piece_bytes(record_bytes: usize, worker_threads: usize, row_bytes: usize) -> usize {
+pub(crate) fn conversion_piece_bytes(record_bytes: usize, worker_threads: usize, row_bytes: usize) -> usize {
     const L2_WORKING_SET: usize = 256 << 10;
     let workers = worker_threads.max(1);
     let per_worker = record_bytes.div_ceil(workers).min(L2_WORKING_SET);
@@ -140,9 +140,9 @@ impl LandingList {
     /// (LANDING_ENTRY), naming records within `bounds`. Words that end
     /// within an entry are an invariant violation.
     pub fn new(words: super::Words, bounds: super::ListBounds) -> Self {
-        let (first, stride) = (constants::LANDING_ENTRY(0), constants::LANDING_ENTRY(1) - constants::LANDING_ENTRY(0));
+        let (first, stride) = (LandingEntry::entry(0), LandingEntry::entry(1) - LandingEntry::entry(0));
         let entries = (words.len() as u64 - first) / stride;
-        assert_eq!(constants::LANDING_ENTRY(entries), words.len() as u64, "a landing list's words hold whole entries");
+        assert_eq!(LandingEntry::entry(entries), words.len() as u64, "a landing list's words hold whole entries");
         Self { words, bounds, entries: entries as usize, head: std::sync::Mutex::new((0, 0)) }
     }
 
@@ -153,7 +153,7 @@ impl LandingList {
 
     /// The word `word` of entry `entry`.
     fn word(entry: usize, word: u64) -> usize {
-        (constants::LANDING_ENTRY(entry as u64) + word) as usize
+        (LandingEntry::entry(entry as u64) + word) as usize
     }
 
     /// Append `(from, to)` for step `sequence` with zero per-tensor lead
@@ -179,14 +179,14 @@ impl LandingList {
         let entry = head.1;
         assert!(entry < self.entries, "landing entry {entry} of a list of {}", self.entries);
         assert!(self.bounds.admits(from, to), "landing entry {entry}, ({from}, {to}), outside {:?}", self.bounds);
-        self.words.store(Self::word(entry, constants::LANDING_FROM), from);
-        self.words.store(Self::word(entry, constants::LANDING_TO), to);
-        self.words.store(Self::word(entry, constants::LANDING_LEAD_GATE), i32::try_from(leads[0]).expect("gate lead fits i32"));
-        self.words.store(Self::word(entry, constants::LANDING_LEAD_UP), i32::try_from(leads[1]).expect("up lead fits i32"));
-        self.words.store(Self::word(entry, constants::LANDING_LEAD_DOWN), i32::try_from(leads[2]).expect("down lead fits i32"));
+        self.words.store(Self::word(entry, LandingEntry::FROM), from);
+        self.words.store(Self::word(entry, LandingEntry::TO), to);
+        self.words.store(Self::word(entry, LandingEntry::LEAD_GATE), i32::try_from(leads[0]).expect("gate lead fits i32"));
+        self.words.store(Self::word(entry, LandingEntry::LEAD_UP), i32::try_from(leads[1]).expect("up lead fits i32"));
+        self.words.store(Self::word(entry, LandingEntry::LEAD_DOWN), i32::try_from(leads[2]).expect("down lead fits i32"));
         head.1 += 1;
         let low = super::watcher::low_word(sequence) as u32;
-        self.words.store_u64(constants::LANDING_HEAD as usize, u64::from(low) | (head.1 as u64) << 32);
+        self.words.store_u64(LandingEntry::HEAD as usize, u64::from(low) | (head.1 as u64) << 32);
         Some(entry)
     }
 
@@ -194,20 +194,20 @@ impl LandingList {
     /// it placed the entry's every item, so its record converted from is
     /// read.
     pub fn done(&self, sequence: Step, entry: usize) -> bool {
-        self.words.load(Self::word(entry, constants::LANDING_DONE)) == super::watcher::low_word(sequence)
+        self.words.load(Self::word(entry, LandingEntry::DONE)) == super::watcher::low_word(sequence)
     }
 
     /// The entries the head counts for step `sequence`, each (from, to), as
     /// the device reads them.
     #[cfg(test)]
     pub fn listed(&self, sequence: Step) -> Vec<(i32, i32)> {
-        let head = self.words.load_u64(constants::LANDING_HEAD as usize);
+        let head = self.words.load_u64(LandingEntry::HEAD as usize);
         let count = match head as u32 == super::watcher::low_word(sequence) as u32 {
             true => (head >> 32) as usize,
             false => 0,
         };
         (0..count)
-            .map(|entry| (self.words.load(Self::word(entry, constants::LANDING_FROM)), self.words.load(Self::word(entry, constants::LANDING_TO))))
+            .map(|entry| (self.words.load(Self::word(entry, LandingEntry::FROM)), self.words.load(Self::word(entry, LandingEntry::TO))))
             .collect()
     }
 
@@ -215,7 +215,7 @@ impl LandingList {
     /// DONE, the step's low word.
     #[cfg(test)]
     pub fn place(&self, sequence: Step, entry: usize) {
-        self.words.store(Self::word(entry, constants::LANDING_DONE), super::watcher::low_word(sequence));
+        self.words.store(Self::word(entry, LandingEntry::DONE), super::watcher::low_word(sequence));
     }
 }
 
@@ -841,243 +841,6 @@ pub(in crate::experts) struct PipelinedLanding {
     state: std::sync::Arc<PipelinedState>,
 }
 
-/// Lazy host-tier fallback payload for a direct GPU-repacked demand miss:
-/// untouched on the normal VRAM-allocated path (dropped unmapped when GPU H2D
-/// retires, releasing `StagingPool` immediately with zero CPU conversion), and
-/// submitted at `Urgency::waited()` ONLY if `DemandSlotClaim::Overflow` occurs.
-struct RawHostFallback {
-    grant: Grant,
-    tensors: Vec<LandingTensor>,
-    account: std::sync::Arc<LandingAccount>,
-    compute: super::compute::Compute,
-    then: Box<dyn FnOnce() + Send>,
-}
-
-struct RawDirectState {
-    fallback: std::sync::Mutex<Option<RawHostFallback>>,
-    ended: Ended,
-}
-
-impl RawDirectState {
-    /// Submit the deferred HostTier CPU conversion at demand priority for a
-    /// rare VRAM `Overflow`, transferring `ended` ownership to `PipelinedLanding`.
-    fn run_fallback(&self) {
-        let Some(fb) = self.fallback.lock().expect("raw direct fallback").take() else {
-            return;
-        };
-        let pipelined = PipelinedLanding::new(
-            fb.grant,
-            fb.tensors.len(),
-            Urgency::waited(),
-            fb.account,
-            self.ended.clone(),
-            fb.then,
-        );
-        for tensor in fb.tensors {
-            // SAFETY: NVMe read has finished, staging is held until `ended` is
-            // set by `pipelined`, and the HostTier record is unmapped until
-            // `grant.map()` fires at `pipelined` completion.
-            unsafe { pipelined.submit_tensor(tensor, &fb.compute) };
-        }
-    }
-}
-
-enum RawH2dHoldInner {
-    Pipelined(std::sync::Arc<PipelinedState>),
-    Direct(std::sync::Arc<RawDirectState>),
-}
-
-/// Guard keeping a demand landing's raw staging record pinned until GPU raw
-/// H2D + repack has retired on `DecodeBack`.
-pub(in crate::experts) struct RawH2dHold {
-    inner: RawH2dHoldInner,
-}
-
-/// Ownership ticket for a full-duplex async D2H HostTier warm copy: maps
-/// `grant` and marks `ended` landed (`true`) ONLY once the D2H transfer event
-/// completes; dropping without calling [`Self::finish(true)`] cleanly drops
-/// `grant` unmapped and marks `ended` unlanded (`false`).
-pub(in crate::experts) struct D2hWarmTicket {
-    grant: Option<Grant>,
-    ended: Ended,
-    then: Option<Box<dyn FnOnce() + Send>>,
-}
-
-impl D2hWarmTicket {
-    /// Complete the HostTier warm copy: `ok == true` maps `HostTier` and fires
-    /// `ended.set(true)`; `ok == false` drops `grant` unmapped and fires
-    /// `ended.set(false)`.
-    pub fn finish(mut self, ok: bool) {
-        let grant = self.grant.take();
-        let then = self.then.take();
-        if ok {
-            if let Some(grant) = grant {
-                grant.map();
-            }
-            if self.ended.get().is_none() {
-                self.ended.set(true);
-            }
-            if let Some(then) = then {
-                then();
-            }
-        } else {
-            drop(grant);
-            if self.ended.get().is_none() {
-                self.ended.set(false);
-            }
-        }
-    }
-}
-
-impl Drop for D2hWarmTicket {
-    fn drop(&mut self) {
-        let _ = self.grant.take();
-        let _ = self.then.take();
-        if self.ended.get().is_none() {
-            self.ended.set(false);
-        }
-    }
-}
-
-impl RawH2dHold {
-    /// Take ownership of the HostTier `Grant` + `Ended` handle to warm
-    /// `HostTier` via full-duplex async D2H after GPU `repack_weight` lands
-    /// into VRAM. Returns `None` if already taken or not a `Direct` hold.
-    pub fn take_d2h_ticket(&self) -> Option<D2hWarmTicket> {
-        let RawH2dHoldInner::Direct(state) = &self.inner else {
-            return None;
-        };
-        let fb = state.fallback.lock().expect("raw direct fallback").take()?;
-        Some(D2hWarmTicket {
-            grant: Some(fb.grant),
-            ended: state.ended.clone(),
-            then: Some(fb.then),
-        })
-    }
-
-    /// Detach any unused fallback [`LandingTensor`]s (for off-thread drop so
-    /// the caller never runs synchronous backend `Allocation::drop`) and
-    /// immediately drop the unused `HostTier` [`Grant`] + mark `ended`
-    /// unlanded (`false`) so `Prefetch::settle` recycles `StagingPool` and
-    /// `HostTier` without waiting for `DecodeBack` retirement.
-    ///
-    /// Idempotent: returns empty if fallback was already taken by
-    /// [`Self::take_d2h_ticket`], `run_fallback`, or a prior call.
-    pub fn finish_unlanded_tensors(&self) -> Vec<LandingTensor> {
-        let RawH2dHoldInner::Direct(state) = &self.inner else {
-            return Vec::new();
-        };
-        let Some(fb) = state.fallback.lock().expect("raw direct fallback").take() else {
-            return Vec::new();
-        };
-        let RawHostFallback {
-            grant,
-            tensors,
-            account: _,
-            compute: _,
-            then: _,
-        } = fb;
-        drop(grant);
-        if state.ended.get().is_none() {
-            state.ended.set(false);
-        }
-        tensors
-    }
-
-    /// Create a direct zero-CPU-repack hold whose `StagingPool` record is
-    /// released immediately when GPU H2D retires (dropping `grant` unmapped so
-    /// `Directory::unlanded` frees the `HostTier` slot cleanly), while retaining
-    /// lazy `Urgency::waited()` CPU fallback for rare VRAM `Overflow`.
-    pub fn direct(
-        grant: Grant,
-        tensors: Vec<LandingTensor>,
-        account: std::sync::Arc<LandingAccount>,
-        compute: super::compute::Compute,
-        ended: Ended,
-        then: impl FnOnce() + Send + 'static,
-    ) -> std::sync::Arc<Self> {
-        std::sync::Arc::new(Self {
-            inner: RawH2dHoldInner::Direct(std::sync::Arc::new(RawDirectState {
-                fallback: std::sync::Mutex::new(Some(RawHostFallback {
-                    grant,
-                    tensors,
-                    account,
-                    compute,
-                    then: Box::new(then),
-                })),
-                ended,
-            })),
-        })
-    }
-}
-
-impl Drop for RawH2dHold {
-    fn drop(&mut self) {
-        match &self.inner {
-            RawH2dHoldInner::Pipelined(state) => state.tensor_done(),
-            RawH2dHoldInner::Direct(state) => {
-                // If `run_fallback` was never called (normal VRAM-allocated
-                // path or aborted flight), drop `grant` unmapped and mark
-                // `ended` false so `Prefetch::settle` immediately releases
-                // `StagingPool` and frees the unused `HostTier` slot.
-                let unused = state.fallback.lock().expect("raw direct fallback").take();
-                if unused.is_some() {
-                    drop(unused);
-                    if state.ended.get().is_none() {
-                        state.ended.set(false);
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// One raw stored tensor region in pinned host staging ready for direct H2D
-/// copy + GPU `repack_weight` on `Placer::Tier`.
-#[derive(Clone)]
-pub(in crate::experts) struct RawRegionSource {
-    pub tensor: seismic::Tensor,
-    pub lead: u64,
-    pub bytes: u64,
-}
-
-/// Raw stored expert payload published directly from NVMe read completion to
-/// Phase B decode DMA so `file_gate` bypasses host CPU `RowConversion`.
-#[derive(Clone)]
-pub(in crate::experts) struct RawFileEntry {
-    pub tier_record: usize,
-    pub regions: Vec<RawRegionSource>,
-    pub hold: Option<std::sync::Arc<RawH2dHold>>,
-    pub urgency: std::sync::Arc<Urgency>,
-    pub ended: Ended,
-}
-
-impl RawFileEntry {
-    /// Fallback for rare VRAM slot overflow: trigger HostTier CPU conversion
-    /// at demand priority and wait until the HostTier record is whole and mapped.
-    pub fn wait_host_ready(&mut self, events: &super::events::Events) -> bool {
-        if let Some(hold) = self.hold.take() {
-            match &hold.inner {
-                RawH2dHoldInner::Direct(state) => state.run_fallback(),
-                RawH2dHoldInner::Pipelined(_) => self.urgency.hasten(),
-            }
-            drop(hold);
-        } else {
-            self.urgency.hasten();
-        }
-        loop {
-            if let Some(landed) = self.ended.get() {
-                return landed;
-            }
-            let seen = events.seen();
-            if let Some(landed) = self.ended.get() {
-                return landed;
-            }
-            events.wait_at_most(seen, std::time::Duration::from_millis(1));
-        }
-    }
-}
-
 impl PipelinedLanding {
     pub fn new(
         grant: Grant,
@@ -1087,35 +850,6 @@ impl PipelinedLanding {
         ended: Ended,
         then: impl FnOnce() + Send + 'static,
     ) -> Self {
-        Self::new_inner(grant, tensor_count, 0, urgency, account, ended, then).0
-    }
-
-    /// Like [`Self::new`], reserving one extra hold token ([`RawH2dHold`]) so
-    /// `ended` (and `StagingPool::release`) cannot fire until both the
-    /// background HostTier conversion and the direct GPU raw H2D consumer drop
-    /// their hold.
-    pub fn with_extra_hold(
-        grant: Grant,
-        tensor_count: usize,
-        urgency: std::sync::Arc<Urgency>,
-        account: std::sync::Arc<LandingAccount>,
-        ended: Ended,
-        then: impl FnOnce() + Send + 'static,
-    ) -> (Self, std::sync::Arc<RawH2dHold>) {
-        let (landing, hold) = Self::new_inner(grant, tensor_count, 1, urgency, account, ended, then);
-        (landing, hold.expect("extra_holds == 1 always produces RawH2dHold"))
-    }
-
-    fn new_inner(
-        grant: Grant,
-        tensor_count: usize,
-        extra_holds: usize,
-        urgency: std::sync::Arc<Urgency>,
-        account: std::sync::Arc<LandingAccount>,
-        ended: Ended,
-        then: impl FnOnce() + Send + 'static,
-    ) -> (Self, Option<std::sync::Arc<RawH2dHold>>) {
-        let total = tensor_count + extra_holds;
         let state = std::sync::Arc::new(PipelinedState {
             grant: std::sync::Mutex::new(Some(grant)),
             ended,
@@ -1123,14 +857,13 @@ impl PipelinedLanding {
             urgency,
             cancelled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             failed: std::sync::atomic::AtomicBool::new(false),
-            remaining: std::sync::atomic::AtomicUsize::new(total),
+            remaining: std::sync::atomic::AtomicUsize::new(tensor_count),
             account,
             submitted: std::sync::OnceLock::new(),
             began: std::sync::OnceLock::new(),
             worked: std::sync::atomic::AtomicU64::new(0),
         });
-        let hold = (extra_holds > 0).then(|| std::sync::Arc::new(RawH2dHold { inner: RawH2dHoldInner::Pipelined(state.clone()) }));
-        if total == 0 {
+        if tensor_count == 0 {
             if let Some(grant) = state.grant.lock().expect("a pipelined landing's grant").take() {
                 grant.map();
             }
@@ -1139,7 +872,7 @@ impl PipelinedLanding {
                 then();
             }
         }
-        (Self { state }, hold)
+        Self { state }
     }
 
     /// Submit one completed tensor's conversion job to `compute`.
@@ -1241,10 +974,6 @@ pub(in crate::experts) struct Answer {
     /// The request's absent experts not yet answered, shared by each of
     /// their answers: the last one answers the slot.
     pub pending: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-    /// Shared failure latch across all absent experts of this request: once
-    /// any choice is rejected (e.g. revoked raw GPU repack handoff), the final
-    /// `file.answer` fails the slot regardless of completion order.
-    pub failed: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Who placed what it answers (`Extents::placer`).
     pub placer: crate::planning::Placer,
     /// The watcher's steps, whose ownership of the step's slot an answer is
@@ -1253,10 +982,6 @@ pub(in crate::experts) struct Answer {
     /// The load's parks, which an answer settles (a landing launch's park
     /// opens at the slot's answer where parks are submission boundaries).
     pub parks: std::sync::Arc<super::Parks>,
-    /// The load's transport, notified per landed expert so Phase B decode DMA
-    /// streams ready host-tier records over PCIe immediately without waiting
-    /// for slower straggler NVMe reads in the same layer.
-    pub transport: std::sync::Arc<super::transport::ExpertTransport>,
 }
 
 impl Answer {
@@ -1272,47 +997,15 @@ impl Answer {
         let sequence = self.sequence;
         self.steps.while_owned(sequence, |_| {
             for &choice in &self.choices {
-                self.file.store(sequence, 0, constants::FILE_ENTRY(choice as u64) + constants::FILE_RECORD, source);
+                self.file.store(sequence, 0, FileRequest::entry(choice as u64) + FileRequest::RECORD, source);
             }
-            let _woke_decode = self.transport.publish_decode_file_ready(self.layer, sequence, &self.choices, source);
             let slot = self.pending.fetch_sub(1, std::sync::atomic::Ordering::AcqRel) == 1;
             if slot {
-                let failed = self.failed.load(std::sync::atomic::Ordering::Acquire);
-                self.file.answer(sequence, 0, failed);
-                self.transport.notify_decode_file_ready();
+                // Missing experts are marked per choice and failed per row.
+                self.file.answer(sequence, 0, false);
                 self.steps.events().notify();
             }
             seismic_io::timeline::note(seismic_io::timeline::Kind::Noted("answer"), sequence as u64, (self.layer as i64, record.is_some() as i64, slot as i64));
-        });
-        self.parks.settle();
-    }
-
-    /// Answer each choice immediately upon NVMe read completion with raw
-    /// pinned-staging regions (`raw`) so Phase B decode DMA can upload raw
-    /// stored bytes and run GPU `repack_weight` on the transfer stream without
-    /// waiting for host CPU `RowConversion`.
-    pub fn publish_raw(&self, record: u32, raw: RawFileEntry) {
-        let source = host_source(self.placer, record as usize);
-        let sequence = self.sequence;
-        self.steps.while_owned(sequence, |_| {
-            let woke_decode = self.transport.publish_decode_file_ready_raw(self.layer, sequence, &self.choices, source, raw);
-            let effective_source = if woke_decode { source } else { -1 };
-            for &choice in &self.choices {
-                self.file.store(sequence, 0, constants::FILE_ENTRY(choice as u64) + constants::FILE_RECORD, effective_source);
-            }
-            if !woke_decode {
-                self.failed.store(true, std::sync::atomic::Ordering::Release);
-            }
-            let slot = self.pending.fetch_sub(1, std::sync::atomic::Ordering::AcqRel) == 1;
-            if slot {
-                let failed = self.failed.load(std::sync::atomic::Ordering::Acquire);
-                self.file.answer(sequence, 0, failed);
-                self.transport.notify_decode_file_ready();
-            }
-            if slot || woke_decode {
-                self.steps.events().notify();
-            }
-            seismic_io::timeline::note(seismic_io::timeline::Kind::Noted("answer"), sequence as u64, (self.layer as i64, i64::from(woke_decode), slot as i64));
         });
         self.parks.settle();
     }
@@ -1535,168 +1228,6 @@ mod tests {
         assert_eq!(map_fail.load(0), -1, "failed pipelined landing must leave tier record unmapped");
     }
 
-    #[test]
-    fn pipelined_landing_with_extra_hold_waits_for_raw_h2d_hold_before_mapping_and_ending() {
-        let device = crate::test_support::open_backend(&seismic::Devices::discover(&[]).unwrap(), BackendName::Cpu).unwrap();
-        let events = Arc::new(Events::default());
-        let map = Words::on_cpu(&device, 2, -1);
-        let mut host = HostRecords::new(
-            1,
-            1,
-            vec![(0, 2, Some(LandingMap::Tier(map.clone())))],
-            Resolution::AfterStore,
-            (0, 0),
-            Arc::new(InboundTable::new(&[2])),
-        );
-        let crate::experts::host_records::Claim::Taken(grant) =
-            host.claim((0, 0), 0, Taking::Out, (|_, _| (), |_, _| true))
-        else {
-            panic!("claim ready tier record");
-        };
-        let ended = Ended::new(&events);
-        let urgency = Urgency::ahead(seismic_io::Want::undated(0.0));
-        let (pipelined, hold) = PipelinedLanding::with_extra_hold(
-            grant,
-            0,
-            urgency.clone(),
-            Arc::new(LandingAccount::default()),
-            ended.clone(),
-            || {},
-        );
-        // Zero tensors converted, but RawH2dHold is still alive: must NOT map or end yet.
-        assert_eq!(ended.get(), None, "ended must stay None while RawH2dHold is alive");
-        assert_eq!(map.load(0), -1, "HostTier map must stay -1 while RawH2dHold is alive");
-        drop(pipelined);
-        assert_eq!(ended.get(), None);
-        drop(hold);
-        assert_eq!(ended.get(), Some(true), "dropping RawH2dHold must complete ended");
-        assert_eq!(map.load(0), 0, "HostTier map must publish tier record once hold drops");
-    }
-
-    /// Astra `m957t4` #1: when one choice's `Answer::publish_raw` is rejected
-    /// (revoked/unauthorized raw handoff) in a multi-choice file request, the
-    /// final `file.answer` MUST fail the exchange slot regardless of whether
-    /// the rejected `publish_raw` completes before or after an ordinary
-    /// `Answer::publish`.
-    #[test]
-    fn answer_publish_raw_rejection_fails_slot_in_both_completion_orders() {
-        use crate::experts::compute::{ComputeThreads, HostCompute};
-        use crate::experts::exchange::{Answer as ExchangeAnswer, ExchangeTable, Pulse};
-        use crate::experts::transport::ExpertTransport;
-        use crate::experts::watcher::Steps;
-        use crate::experts::Parks;
-        use crate::planning::{FlightDepth, Placer};
-        use std::sync::atomic::{AtomicBool, AtomicUsize};
-
-        let device =
-            crate::test_support::open_backend(&seismic::Devices::discover(&[]).unwrap(), BackendName::Cpu)
-                .unwrap();
-        let host_compute = HostCompute::start(Vec::new(), &ComputeThreads::placeable(1)).unwrap();
-        let compute = host_compute.handle();
-
-        for reject_first in [true, false] {
-            let charges = seismic::Charges::tally(&device);
-            let file_desc = magnitude_kernels::SlotTable::file(4, 2);
-            let file_tensor = Tensor::words(&charges, Element::i32(), &[file_desc.words()]).unwrap();
-            let file = ExchangeTable::new(file_tensor, file_desc, &Pulse::of(BackendName::Cpu)).unwrap();
-            let steps = Arc::new(Steps::new(FlightDepth::SERIAL, 1, Pulse::of(BackendName::Cpu)));
-            let events = steps.events().clone();
-            let parks = Arc::new(Parks::new(
-                seismic::Timeline::new(&device).unwrap(),
-                Vec::new(),
-                events.clone(),
-            ));
-            // Registry-only transport (no active unified decode flight):
-            // `publish_decode_file_ready_raw` always rejects and returns `false`.
-            let transport = ExpertTransport::new(None);
-            let seq = steps.begin_group(1, None);
-            steps.own_played(seq);
-
-            let mut host = HostRecords::new(
-                1,
-                1,
-                vec![(0, 2, None)],
-                Resolution::AfterStore,
-                (0, 0),
-                Arc::new(InboundTable::new(&[2])),
-            );
-            let crate::experts::host_records::Claim::Taken(grant) =
-                host.claim((0, 0), 0, Taking::Out, (|_, _| (), |_, _| true))
-            else {
-                panic!("claim ready tier record");
-            };
-            let ended = Ended::new(&events);
-            let hold = RawH2dHold::direct(
-                grant,
-                Vec::new(),
-                Arc::new(LandingAccount::default()),
-                compute.clone(),
-                ended.clone(),
-                || {},
-            );
-            let raw = RawFileEntry {
-                tier_record: 0,
-                regions: Vec::new(),
-                hold: Some(hold),
-                urgency: Urgency::waited(),
-                ended: ended.clone(),
-            };
-
-            let pending = Arc::new(AtomicUsize::new(2));
-            let failed = Arc::new(AtomicBool::new(false));
-            let ans_raw = Answer {
-                layer: 0,
-                file: file.clone(),
-                sequence: seq,
-                choices: vec![0],
-                pending: Arc::clone(&pending),
-                failed: Arc::clone(&failed),
-                placer: Placer::Tier,
-                steps: Arc::clone(&steps),
-                parks: Arc::clone(&parks),
-                transport: Arc::clone(&transport),
-            };
-            let ans_plain = Answer {
-                layer: 0,
-                file: file.clone(),
-                sequence: seq,
-                choices: vec![1],
-                pending: Arc::clone(&pending),
-                failed: Arc::clone(&failed),
-                placer: Placer::Tier,
-                steps: Arc::clone(&steps),
-                parks: Arc::clone(&parks),
-                transport: Arc::clone(&transport),
-            };
-
-            if reject_first {
-                ans_raw.publish_raw(0, raw);
-                assert_eq!(file.answer_of(seq, 0), None, "slot must not answer while 1 choice pending");
-                ans_plain.publish(Some(1));
-            } else {
-                ans_plain.publish(Some(1));
-                assert_eq!(file.answer_of(seq, 0), None, "slot must not answer while 1 choice pending");
-                ans_raw.publish_raw(0, raw);
-            }
-
-            assert_eq!(
-                file.load(seq, 0, constants::FILE_ENTRY(0) + constants::FILE_RECORD),
-                -1,
-                "rejected raw choice must store -1 (reject_first={reject_first})"
-            );
-            assert_eq!(
-                file.answer_of(seq, 0),
-                Some(ExchangeAnswer::Failed),
-                "final slot answer must be Failed in both completion orders (reject_first={reject_first})"
-            );
-            assert_eq!(
-                ended.get(),
-                Some(false),
-                "rejected RawH2dHold must drop immediately (reject_first={reject_first})"
-            );
-        }
-    }
-
     /// Boundary-parked backends (Vulkan, `boundary_parked = true`) stamp
     /// `LANDING_DONE` from workgroup 0 without cross-WG arrival barriers;
     /// `DeviceLanding::converted(past)` must therefore refuse to observe
@@ -1711,7 +1242,7 @@ mod tests {
         let after = crate::experts::directory::Point::whole(7, 2, 7);
 
         for boundary_parked in [true, false] {
-            let words = Words::on_cpu(&device, constants::LANDING_ENTRY(1), 0);
+            let words = Words::on_cpu(&device, LandingEntry::entry(1), 0);
             let list = Arc::new(LandingList::new(
                 words,
                 super::super::ListBounds { from: 4, to: 4, lent: 0 },

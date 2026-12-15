@@ -1,8 +1,6 @@
 //! Typed callable numerical programs and their submission lifecycle.
 
 pub(crate) mod graph;
-pub(crate) mod invocation_demand;
-pub(crate) mod native_constants;
 pub(crate) mod native_draft;
 pub(crate) mod native_draft_rnn;
 pub(crate) mod native_drafter;
@@ -10,25 +8,27 @@ pub(crate) mod native_head;
 pub(crate) mod native_import;
 pub(crate) mod native_shared_head;
 pub(crate) mod native_state;
-pub(crate) mod native_target;
-pub(crate) mod native_target_graph;
 pub(crate) mod native_vision;
 mod submission;
+pub(crate) mod target_types;
+pub mod decoder;
 
 pub use graph::GraphError;
-pub use graph::readout::PreparedTargetReadoutGraphs;
 pub use native_draft::PreparedDraftGraphs;
 pub use native_drafter::PreparedDrafterGraphs;
 pub use native_head::PreparedHeadGraphs;
-pub use native_state::PreparedStateCopyGraphs;
-pub use native_target::{CommitSpan, StoredRead, TargetOutput, TargetReadoutGraphResult};
-pub use native_target_graph::{
-    PlannedSealedGraphs, PreparedTargetGraphs, SealReport, SealedGraphsHeap,
-};
+pub use native_state::PreparedStateCopies;
 pub use native_vision::PreparedVisionGraphs;
+pub use target_types::{CommitSpan, StoredRead, TargetOutput, TargetReadoutGraphResult};
 pub use submission::{
     CompletedWork, DeviceSubmission, ProgramSubmission, ReadySubmission, SubmittedHead,
     SubmittedTarget,
+};
+pub use decoder::{
+    UnsupportedModel, ModelSupport, NodeActions, RowClass, StateBindings,
+    StepGraphComposer, StepGraphLayout, StepLaunchMetadata, StepPlanKey, StepProgram,
+    TargetCatalog, DecoderProgram, TargetProgramError, TargetWeights,
+    build_target_step_graph, supports_decoder, supports_target_plan,
 };
 
 use crate::{
@@ -38,35 +38,12 @@ use crate::{
     VisionLaunchCore,
 };
 
-/// Submit one ready native graph run and wait for its outcome. Programs
-/// that chain several runs submit them without waiting instead and check
-/// every completion once all are queued.
-pub(crate) fn run_graph(
-    ready: seismic::ReadyNativeGraphRun<'_>,
-) -> Result<seismic::NativeGraphOutputs, seismic::CallError> {
-    let (outputs, completion) = ready.submit()?;
-    completion.wait()?;
-    Ok(outputs)
-}
-
 pub type CompletedTargetWork = CompletedWork<TargetLaunchCore, TargetOutput>;
 pub type CompletedHeadWork = CompletedWork<HeadLaunchCore, HeadOutput>;
 
-/// What a head step leaves the host.
-pub struct HeadOutput {
-    /// What its selections make.
-    pub selected: HeadSelected,
-    /// The step's landed reads of table rows its device work selected
-    /// (`DeviceTable::read_selected`), completed once the step completed.
-    pub landed_reads: Vec<crate::device_table::SubmittedRead>,
-    /// The steps of a streamed load's expert bank when the drafter runs banked
-    /// MoE layers (one per pass of a chained head graph), completed once the
-    /// drafter step completes.
-    pub(crate) expert_steps: Vec<crate::experts::ExpertStep>,
-}
-
-/// What a head step's selections make.
-pub enum HeadSelected {
+/// Results of one head step. The submission itself owns all work needed
+/// to publish these values, including expert service retirement.
+pub enum HeadOutput {
     /// Nothing: a causal-only step selects nothing.
     Causal,
     /// A drafting step's proposals, with the drafter's confidence in each.
@@ -76,8 +53,9 @@ pub enum HeadSelected {
     Chain(FrontOutput),
 }
 
-/// What a front launch's chain (`guess_chain`) leaves: the pass's next
-/// guesses, and the token rows and guesses of the step queued behind it.
+/// Logical rows of a front launch's chain (`guess_chain`). The next
+/// device step can read token and kind columns directly. The host reads
+/// the current pass's guesses only after the launch has retired.
 pub struct FrontOutput {
     /// `[entry row class, 2]` (guess, kind) rows: the chain of the slot
     /// whose exact selection is entry row `s` holds its guess at depth `d`
@@ -100,8 +78,7 @@ impl FrontOutput {
         let invalid = |detail: String| SubmitError::Invariant(InvariantError { context: "front guesses", detail });
         let bytes = self
             .guesses
-            .tensor()
-            .read_to_host()
+            .read_guesses_to_host()
             .map_err(|error| SubmitError::Device(crate::DeviceError::Transfer(error.to_string())))?;
         if !bytes.len().is_multiple_of(8) {
             return Err(invalid("guess byte count is not a row multiple".into()));
@@ -136,37 +113,13 @@ pub struct HeadSelections {
 impl HeadOutput {
     /// A front launch's chain; none of any other step.
     pub fn front(&self) -> Option<&FrontOutput> {
-        match &self.selected {
-            HeadSelected::Chain(chain) => Some(chain),
-            HeadSelected::Causal | HeadSelected::Proposals(_) => None,
+        match self {
+            Self::Chain(chain) => Some(chain),
+            Self::Causal | Self::Proposals(_) => None,
         }
-    }
-
-    /// The step completed: its landed reads bring the rows they landed into
-    /// slots of their own (`SubmittedRead::complete`), and any banked draft
-    /// expert step completes. Fails when a read could not land or the bank
-    /// watcher failed.
-    pub fn complete_landed_reads(&mut self) -> Result<(), SubmitError> {
-        std::mem::take(&mut self.landed_reads)
-            .into_iter()
-            .try_for_each(crate::device_table::SubmittedRead::complete)
-            .map_err(|detail| {
-                SubmitError::Invariant(InvariantError {
-                    context: "landed table rows",
-                    detail,
-                })
-            })?;
-        for step in std::mem::take(&mut self.expert_steps) {
-            step.complete().map_err(|failure| {
-                SubmitError::Invariant(InvariantError {
-                    context: "draft expert bank step",
-                    detail: format!("{failure:?}"),
-                })
-            })?;
-        }
-        Ok(())
     }
 }
+
 pub type CompletedVisionWork = CompletedWork<VisionLaunchCore, GraphOutputTensor>;
 pub type CompletedStateWork = CompletedWork<StateLaunchCore, ()>;
 pub type CompletedImportWork = CompletedWork<ImportLaunchCore, ResidentWeightSlot>;
@@ -349,30 +302,35 @@ impl<A, B> Chain<(A, B)> {
 pub trait TargetProgram {
     type Submission: ProgramSubmission<CompletedWork = CompletedTargetWork>;
 
-    /// Submit a chain of launches, each chained on the one before: every
-    /// launch's entry, then each block over every launch in chain order,
-    /// then every launch's readout, one submission per launch. Each graph
-    /// of a launch reads only the latest output of that launch's graph
-    /// before it, so between graphs every launch holds one output: the
-    /// chain's graphs rotate its launches' output slots and `spare`, each
-    /// writing the one free slot and freeing the one it read. A rejected
-    /// chain returns its still-owned launches so the domain can terminate
-    /// their groups without losing state ownership. A streamed load's chain
-    /// reads memory by `pressure` between its submissions, and cuts the
-    /// expert bank's one store beside its running steps where memory runs
-    /// short (`ExpertBank::release_running`).
+    /// One submission per launch. Each owns its flight permits through
+    /// completion. The decoder owns its physical buffers and the resulting
+    /// views keep the output allocation leased independently. A refusal
+    /// returns every unsubmitted advance to the domain for reconciliation.
     fn submit(
         &mut self,
         chain: Chain<ValidatedTargetLaunch>,
-        spare: crate::TargetGraphOutputLease,
         pressure: &dyn Fn() -> Option<crate::domain::RunningPressure>,
-    ) -> Result<Chain<Self::Submission>, ChainRefusal>;
+    ) -> Result<Chain<Self::Submission>, ChainRefusal<Self::Submission>>;
 }
 
-/// A refused chain: why, and its still-owned launches.
-pub struct ChainRefusal {
-    pub error: SubmitError,
-    pub chain: Chain<ValidatedTargetLaunch>,
+/// Why a target chain submission did not submit every link in full.
+pub enum ChainRefusal<S> {
+    /// Refused before any link was issued to the device; the caller still owns
+    /// the entire unsubmitted chain and may restore its advances cleanly.
+    Unsubmitted {
+        error: SubmitError,
+        chain: Chain<ValidatedTargetLaunch>,
+    },
+    /// A later link failed AFTER the non-empty prefix `committed` was already
+    /// issued to the device. The committed submissions remain owned and
+    /// in-flight (their advances MUST NOT be restored as unsubmitted and their
+    /// backings MUST NOT be reused before retirement); `unsubmitted` holds the
+    /// remaining unissued links.
+    Partial {
+        error: SubmitError,
+        committed: Chain<S>,
+        unsubmitted: Vec<ValidatedTargetLaunch>,
+    },
 }
 
 pub trait HeadProgram {

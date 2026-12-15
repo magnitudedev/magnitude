@@ -6,7 +6,7 @@
 //! - **Misses** ([`MissModel`]): the one generic model of how a bank of a
 //!   share `s` of a layer's experts misses its routed experts, the share
 //!   `m(s, r)` of a step's distinct routed experts it lacks, from that layer's
-//!   `E` and `k` under a single Zipf locality assumption. A layer reads `D(r)`
+//!   `E` and `k` under the explicitly supplied routing scenario. A layer reads `D(r)`
 //!   distinct experts a step of `r` rows, so a bank of `slots` misses
 //!   `m(slots/E, r)·D(r)` of them, spread over steps as evenly as they fall;
 //!   of those misses, the ones a host tier also lacks (`m(host/E, r)·D(r)`,
@@ -40,11 +40,48 @@
 //! projection of this step's: it is the measured regime's
 //! ([`crate::regime`]).
 //!
-use crate::expert_lines::ExpertLines;
+use crate::expert_lines::{ExpertLines, TierTransfer};
 use crate::lines::ReadLine;
 use crate::miss_model::MissModel;
 use crate::step::{LayerLoad, LayerRun, ReadAhead, StepInputs};
+use crate::LiveObservation;
 use std::collections::HashMap;
+
+pub(crate) mod residency;
+
+/// Routing distribution used to price streamed layer misses (Exogenous E3).
+#[derive(Clone, Copy, Debug)]
+pub enum RoutingModel<'a> {
+    /// Load-time planning prior (declared [`crate::RoutingScenario`] / `MissModel`).
+    GenericPrior,
+    /// Live empirical per-layer routing histogram observed during decode.
+    LiveObserved(&'a LiveDecode),
+}
+
+/// Owned routing source held inside [`DecodePrice`] (Exogenous E3).
+#[derive(Clone, Debug, PartialEq)]
+pub enum DecodeRouting {
+    GenericPrior,
+    LiveObserved(LiveDecode),
+}
+
+impl DecodeRouting {
+    pub fn as_model(&self) -> RoutingModel<'_> {
+        match self {
+            Self::GenericPrior => RoutingModel::GenericPrior,
+            Self::LiveObserved(live) => RoutingModel::LiveObserved(live),
+        }
+    }
+}
+
+/// Whether live decode reads have revealed a bank-size saturation point (Exogenous E3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum BankSaturation {
+    /// No layer has yet observed a repeat read in its ranking stack.
+    Unobserved,
+    /// Fewest slots past which observed reads stop falling.
+    Slots(u64),
+}
 
 
 /// What a bank of some size misses at a layer: the share of a step's routed
@@ -81,12 +118,16 @@ impl LayerReads {
     }
 
     /// The fewest slots past which a bigger bank catches no further read: the
-    /// depth past the deepest read found in the stack; none of a layer that
-    /// has found no read there yet.
-    fn saturation(&self) -> Option<u64> {
+    /// depth past the deepest read found in the stack; [`BankSaturation::Unobserved`]
+    /// for a layer that has found no repeat read yet.
+    fn saturation(&self) -> BankSaturation {
         let first = *self.misses.last().expect("a layer's reads have a first-read bucket");
         let found = self.misses.iter().position(|&tail| tail == first).expect("the last bucket is its own tail");
-        (found > 0).then_some(found as u64)
+        if found > 0 {
+            BankSaturation::Slots(found as u64)
+        } else {
+            BankSaturation::Unobserved
+        }
     }
 }
 
@@ -124,24 +165,30 @@ impl LiveDecode {
         Shares { misses: reads.misses[at] as f64 / all as f64, requests: 1. - (1. - missing).powf(self.rows.recip()) }
     }
 
-    /// The distinct experts a step of `layer` read, its mean over the
-    /// counted steps (each read counted once, at its depth); none where it
-    /// read nothing, where the generic model's `D(r)` stands.
-    fn routed(&self, layer: usize) -> Option<f64> {
+    /// Distinct experts a step of `layer` read, with explicit fallback to the
+    /// declared generic routing prior when the layer has not yet been observed (Exogenous E3).
+    fn layer_routed(&self, layer: usize, prior: impl FnOnce() -> f64) -> LiveObservation<f64> {
         if self.steps == 0 {
-            return None;
+            return LiveObservation::unobserved(prior());
         }
         match self.layers[layer].misses[0] {
-            0 => None,
-            all => Some(all as f64 / self.steps as f64),
+            0 => LiveObservation::unobserved(prior()),
+            all => LiveObservation::observed(all as f64 / self.steps as f64),
         }
     }
 
     /// The fewest slots past which its reads stop falling
-    /// ([`LayerReads::saturation`]): the deepest layer's; none before any
-    /// layer found a read in its stack.
-    fn saturation(&self) -> Option<u64> {
-        self.layers.iter().filter_map(LayerReads::saturation).max()
+    /// ([`LayerReads::saturation`]): the deepest layer's; [`BankSaturation::Unobserved`]
+    /// before any layer found a repeat read in its stack.
+    fn saturation(&self) -> BankSaturation {
+        self.layers
+            .iter()
+            .filter_map(|reads| match reads.saturation() {
+                BankSaturation::Slots(s) => Some(s),
+                BankSaturation::Unobserved => None,
+            })
+            .max()
+            .map_or(BankSaturation::Unobserved, BankSaturation::Slots)
     }
 }
 
@@ -201,12 +248,12 @@ impl StreamedLayers {
     ///
     /// # Panics
     /// Where there is no layer, or a layer has no lines of its own.
-    pub fn new(experts: Vec<u64>, choices: u64, lines: std::sync::Arc<[ExpertLines]>) -> Self {
+    pub fn uniform_top_k(experts: Vec<u64>, choices: u64, lines: std::sync::Arc<[ExpertLines]>) -> Self {
         let specs = experts
             .into_iter()
             .map(|experts| StreamedLayer { experts, choices, draft: false })
             .collect();
-        Self::of_layers(specs, lines)
+        Self::of_layers(crate::RoutingScenario::IndependentUniformTopK, specs, lines)
     }
 
     /// Streamed layers with per-layer `(experts, choices, draft)` descriptors,
@@ -215,7 +262,7 @@ impl StreamedLayers {
     ///
     /// # Panics
     /// Where there is no layer, or `lines.len() != layers.len()`.
-    pub fn of_layers(layers: Vec<StreamedLayer>, lines: std::sync::Arc<[ExpertLines]>) -> Self {
+    pub fn of_layers(scenario: crate::RoutingScenario, layers: Vec<StreamedLayer>, lines: std::sync::Arc<[ExpertLines]>) -> Self {
         assert!(!layers.is_empty(), "a streamed plan streams a layer");
         assert_eq!(lines.len(), layers.len(), "a streamed layer's lines are its own");
         let mut runs = Vec::<StreamedRun>::new();
@@ -233,7 +280,7 @@ impl StreamedLayers {
                     experts: layer.experts,
                     choices: layer.choices,
                     draft: layer.draft,
-                    model: MissModel::of(layer.experts, layer.choices),
+                    model: scenario.misses(layer.experts, layer.choices),
                     layers: 1,
                 }),
             }
@@ -320,15 +367,19 @@ impl StreamedLayers {
         true
     }
 
+    fn period_length(&self) -> usize {
+        self.runs.iter().map(|run| run.experts).max().expect("a streamed plan streams a layer") as usize
+    }
+
     /// Prepare the deduplicated step patterns of a period of `rows` rows
-    /// holding `held` (and `live`'s reads where counted), reusable across
+    /// holding `held` under `routing` ([`RoutingModel`]), reusable across
     /// compute times (such as context depths) via
     /// [`StreamedPeriod::step_seconds`].
-    pub fn prepare(&self, live: Option<&LiveDecode>, held: &HeldSlots, rows: f64) -> StreamedPeriod<'_> {
+    pub fn prepare(&self, routing: RoutingModel<'_>, held: &HeldSlots, rows: f64) -> StreamedPeriod<'_> {
         if self.whole(held) {
             return StreamedPeriod { layers: self, kind: PeriodKind::Whole };
         }
-        if let Some((mean_service, mean_link)) = self.no_file_means(live, held, rows) {
+        if let Some((mean_service, mean_link)) = self.no_file_means(routing, held, rows) {
             return StreamedPeriod {
                 layers: self,
                 kind: PeriodKind::NoFile { mean_service, mean_link },
@@ -336,7 +387,7 @@ impl StreamedLayers {
         }
         StreamedPeriod {
             layers: self,
-            kind: PeriodKind::WithFile(self.period(live, held, rows)),
+            kind: PeriodKind::WithFile(self.period(routing, held, rows)),
         }
     }
 
@@ -346,9 +397,8 @@ impl StreamedLayers {
     /// additive and independent, and each layer takes at most 3 distinct tier
     /// miss counts (`0`, `q`, `q + 1`) across the period. Returns `None` if
     /// any layer has `filed > 0`.
-    fn no_file_means(&self, live: Option<&LiveDecode>, held: &HeldSlots, rows: f64) -> Option<(f64, f64)> {
-        let period = self.runs.iter().map(|run| run.experts).max().expect("a streamed plan streams a layer") as usize;
-        let inv_period = 1.0 / period as f64;
+    fn no_file_means(&self, routing: RoutingModel<'_>, held: &HeldSlots, rows: f64) -> Option<(f64, f64)> {
+        let period = self.period_length();
         let mut mean_service = 0.0f64;
         let mut mean_link = 0.0f64;
         let mut layer = 0usize;
@@ -357,77 +407,48 @@ impl StreamedLayers {
             let eval_layer = |lines: &ExpertLines,
                               shares: &dyn Fn(usize) -> Shares,
                               routed: f64,
-                              (vram, host): (usize, usize),
-                              count: usize|
+                              (vram, host): (usize, usize)|
              -> Option<(f64, f64)> {
-                let misses = |slots: usize| (shares(slots).misses * routed * period as f64).round() as usize;
-                let total = misses(vram);
-                let filed = misses(vram.saturating_add(host)).min(total);
-                if filed > 0 {
+                let counts = PeriodCounts::of(shares, routed, (vram, host), rows, period);
+                if counts.filed > 0 {
                     return None;
                 }
-                let missing = 1. - (1. - shares(vram).requests).powf(rows);
-                let requests = ((missing * period as f64).round() as usize).clamp(total.min(1), total.min(period));
                 let quiet = LayerLoad { routed, rows: run.choices as f64 * rows / routed, ..LayerLoad::default() };
-                let quiet_steps = period - requests;
-                let (mut svc, mut lnk) = (0.0f64, 0.0f64);
-                if quiet_steps > 0 {
-                    let (s, l) = StepInputs::layer_service(lines, quiet, 0.0);
-                    svc += s * quiet_steps as f64;
-                    lnk += l * quiet_steps as f64;
-                }
-                if requests > 0 {
-                    let q = total / requests;
-                    let r = total % requests;
-                    let low_steps = requests - r;
-                    if low_steps > 0 {
-                        let (s, l) = StepInputs::layer_service(lines, LayerLoad { tier: q as u64, ..quiet }, 0.0);
-                        svc += s * low_steps as f64;
-                        lnk += l * low_steps as f64;
-                    }
-                    if r > 0 {
-                        let (s, l) = StepInputs::layer_service(lines, LayerLoad { tier: (q + 1) as u64, ..quiet }, 0.0);
-                        svc += s * r as f64;
-                        lnk += l * r as f64;
-                    }
-                }
-                let weight = count as f64 * inv_period;
-                Some((svc * weight, lnk * weight))
+                Some(counts.tier_means(lines, quiet, period))
             };
-            match live {
-                None if !held.is_per_layer() => {
+            match routing {
+                RoutingModel::GenericPrior if !held.is_per_layer() => {
                     let (s, l) = eval_layer(
                         &self.lines[layer],
                         &model,
                         run.model.routed(rows),
                         (held.slots, held.host),
-                        run.layers,
                     )?;
-                    mean_service += s;
-                    mean_link += l;
+                    for _ in 0..run.layers {
+                        mean_service += s;
+                        mean_link += l;
+                    }
                 }
-                None => {
+                RoutingModel::GenericPrior => {
                     for at in layer..layer + run.layers {
                         let (s, l) = eval_layer(
                             &self.lines[at],
                             &model,
                             run.model.routed(rows),
                             held.layer(at),
-                            1,
                         )?;
                         mean_service += s;
                         mean_link += l;
                     }
                 }
-                Some(live) => {
+                RoutingModel::LiveObserved(live) => {
                     for at in layer..layer + run.layers {
-                        let routed = live.routed(at).unwrap_or_else(|| run.model.routed(rows));
+                        let routed = live.layer_routed(at, || run.model.routed(rows)).copied();
                         let (s, l) = eval_layer(
                             &self.lines[at],
                             &|slots| live.shares(at, slots, || model(slots)),
                             routed,
                             held.layer(at),
-                            1,
                         )?;
                         mean_service += s;
                         mean_link += l;
@@ -440,22 +461,13 @@ impl StreamedLayers {
     }
 
     /// `T` of a decode step of `rows` rows holding `held` of each layer's
-    /// experts, on `compute` (`C` of each form): a whole bank's
-    /// ([`Self::whole`]) the resident form's alone; any other's the streamed
-    /// form's, its file reads along `read`, its misses those its own decode
-    /// read (`live`) at the layers it read, the generic model's
-    /// ([`MissModel`]) elsewhere: each
-    /// layer's misses and requests as whole counts over a period of the
-    /// widest layer's `E` steps, each spread as evenly as integers allow,
-    /// priced by the one step model over the period ([`Self::period`]), with
-    /// no read ahead.
-    pub fn step_seconds(&self, live: Option<&LiveDecode>, read: ReadLine, held: &HeldSlots, rows: f64, compute: FormSeconds) -> StreamedStep {
+    /// experts, on `compute` (`C` of each form), priced under `routing`
+    /// ([`RoutingModel`]).
+    pub fn step_seconds(&self, routing: RoutingModel<'_>, read: ReadLine, held: &HeldSlots, rows: f64, compute: FormSeconds) -> StreamedStep {
         if self.whole(held) {
             return StreamedStep { compute_seconds: compute.resident, exposed_seconds: 0., total_seconds: compute.resident };
         }
-        // Closed-form exact O(L) fast path when zero layers have file misses:
-        // avoids allocating or simulating the full `period × layers` table.
-        if let Some((mean_service, mean_link)) = self.no_file_means(live, held, rows) {
+        if let Some((mean_service, mean_link)) = self.no_file_means(routing, held, rows) {
             let compute_seconds = compute.streamed;
             let total_seconds = (compute_seconds + mean_service).max(mean_link);
             return StreamedStep {
@@ -464,12 +476,8 @@ impl StreamedLayers {
                 total_seconds,
             };
         }
-        // With `live` per-layer measurements (`width == self.layers()`), nearly
-        // every step across the period has a distinct `(tier, file)` vector;
-        // evaluate directly over the flat period buffer without building a
-        // one-shot deduplication map or cloning per-step pattern `Vec`s.
-        if live.is_some() {
-            let (flat, width) = self.fill_period(live, held, rows);
+        if matches!(routing, RoutingModel::LiveObserved(_)) {
+            let (flat, width) = self.fill_period(routing, held, rows, None);
             let compute_seconds = compute.streamed;
             let step = step_inputs(compute_seconds, read, ReadAhead::NONE, &self.lines)
                 .run_unique_no_ahead(flat.chunks_exact(width).map(|row| (row, 1)));
@@ -479,15 +487,15 @@ impl StreamedLayers {
                 total_seconds: step.total,
             };
         }
-        self.prepare(None, held, rows).step_seconds(read, compute)
+        self.prepare(RoutingModel::GenericPrior, held, rows).step_seconds(read, compute)
     }
 
-    fn fill_period(&self, live: Option<&LiveDecode>, held: &HeldSlots, rows: f64) -> (Vec<LayerRun>, usize) {
-        let period = self.runs.iter().map(|run| run.experts).max().expect("a streamed plan streams a layer") as usize;
-        // Pre-coalesce consecutive layers with equal `(run, held.layer)` when
-        // `live` is `None` so per-layer holdings across uniform groups still
-        // run in one column per group.
-        let sub_runs: Vec<(usize, usize, (usize, usize))> = if live.is_none() {
+    fn fill_period(
+        &self, routing: RoutingModel<'_>, held: &HeldSlots, rows: f64,
+        prepared: Option<&dyn Fn(usize, (usize, usize)) -> (f64, PeriodCounts)>,
+    ) -> (Vec<LayerRun>, usize) {
+        let period = self.period_length();
+        let sub_runs: Vec<(usize, usize, (usize, usize))> = if matches!(routing, RoutingModel::GenericPrior) {
             let mut out = Vec::new();
             let mut layer = 0usize;
             for (run_idx, run) in self.runs.iter().enumerate() {
@@ -510,27 +518,36 @@ impl StreamedLayers {
         } else {
             Vec::new()
         };
-        let width = match live {
-            None => sub_runs.len(),
-            Some(_) => self.layers(),
+        let width = match routing {
+            RoutingModel::GenericPrior => sub_runs.len(),
+            RoutingModel::LiveObserved(_) => self.layers(),
         };
         let mut flat = vec![LayerRun { load: LayerLoad::default(), layers: 0 }; period * width];
-        match live {
-            None => {
+        match routing {
+            RoutingModel::GenericPrior => {
                 for (col, &(run_idx, layers, pair)) in sub_runs.iter().enumerate() {
                     let run = &self.runs[run_idx];
-                    let model = |slots: usize| generic_shares(&run.model, slots as f64 / run.experts as f64, rows);
-                    fill_layer_period(&model, run.model.routed(rows), run.choices, pair, rows, period, layers, &mut flat, width, col);
+                    let (routed, counts) = match prepared {
+                        Some(get) => get(run_idx, pair),
+                        None => {
+                            let model = |slots: usize| generic_shares(&run.model, slots as f64 / run.experts as f64, rows);
+                            let routed = run.model.routed(rows);
+                            (routed, PeriodCounts::of(&model, routed, pair, rows, period))
+                        }
+                    };
+                    fill_layer_period(counts, routed, run.choices, rows, period, layers, &mut flat, width, col);
                 }
             }
-            Some(live) => {
+            RoutingModel::LiveObserved(live) => {
                 let mut col = 0;
                 let mut layer = 0;
                 for run in &self.runs {
                     let model = |slots: usize| generic_shares(&run.model, slots as f64 / run.experts as f64, rows);
                     for at in layer..layer + run.layers {
-                        let routed = live.routed(at).unwrap_or_else(|| run.model.routed(rows));
-                        fill_layer_period(&|slots| live.shares(at, slots, || model(slots)), routed, run.choices, held.layer(at), rows, period, 1, &mut flat, width, col);
+                        let routed = live.layer_routed(at, || run.model.routed(rows)).copied();
+                        let shares = |slots| live.shares(at, slots, || model(slots));
+                        let counts = PeriodCounts::of(&shares, routed, held.layer(at), rows, period);
+                        fill_layer_period(counts, routed, run.choices, rows, period, 1, &mut flat, width, col);
                         col += 1;
                     }
                     layer += run.layers;
@@ -540,19 +557,11 @@ impl StreamedLayers {
         (flat, width)
     }
 
-    /// The period of the widest layer's `E` steps of `rows` rows holding
-    /// `held`, aggregated into distinct step patterns in order first seen with
-    /// their step counts: its layers' loads ([`fill_layer_period`]) as runs of
-    /// consecutive layers whose inputs are one by construction, their misses
-    /// and distinct experts `live`'s where it read and the generic model's
-    /// elsewhere ([`LiveDecode::shares`], [`LiveDecode::routed`]).
-    /// The generic model loads a kind's consecutive layers alike, so without
-    /// `live` a run is its kind's (split only where per-layer holdings differ);
-    /// a load's own reads differ layer by layer,
-    /// so with it each layer is a run of its own. Within a period every group's
-    /// `routed`, `rows`, `recall` and `layers` are fixed, so `(tier, file)`
-    /// across groups identifies each distinct step exactly.
-    fn period(&self, live: Option<&LiveDecode>, held: &HeldSlots, rows: f64) -> Vec<(Vec<LayerRun>, usize)> {
+    fn period(&self, routing: RoutingModel<'_>, held: &HeldSlots, rows: f64) -> Vec<(Vec<LayerRun>, usize)> {
+        Self::patterns(self.fill_period(routing, held, rows, None))
+    }
+
+    fn patterns((flat, width): (Vec<LayerRun>, usize)) -> Vec<(Vec<LayerRun>, usize)> {
         #[derive(Clone, Copy)]
         struct RowKey<'a>(&'a [LayerRun]);
         impl PartialEq for RowKey<'_> {
@@ -575,7 +584,6 @@ impl StreamedLayers {
             }
         }
 
-        let (flat, width) = self.fill_period(live, held, rows);
         const LINEAR_LIMIT: usize = 8;
         let mut patterns = Vec::<(RowKey<'_>, usize)>::new();
         let mut seen = HashMap::<RowKey<'_>, usize>::new();
@@ -610,14 +618,21 @@ impl StreamedLayers {
     pub(crate) fn pass_reads(
         &self,
         read: ReadLine,
-        tier_dma: Option<ReadLine>,
+        tier_transfer: TierTransfer,
         held: &HeldSlots,
         rows: f64,
     ) -> f64 {
         if self.whole(held) {
             return 0.;
         }
-        let patterns = self.period(None, held, rows);
+        Self::mean_stage(&self.period(RoutingModel::GenericPrior, held, rows), |layer, tier, file| {
+            let lines = &self.lines[layer];
+            let layer_transfer = tier_transfer.resolve_for_layer(&lines.host.tier);
+            lines.group_stage_with_dma(&read, layer_transfer, tier, file)
+        })
+    }
+
+    fn mean_stage(patterns: &[(Vec<LayerRun>, usize)], stage: impl Fn(usize, u64, u64) -> f64) -> f64 {
         let total_steps: usize = patterns.iter().map(|(_, count)| *count).sum();
         let weighted: f64 = patterns
             .iter()
@@ -625,9 +640,7 @@ impl StreamedLayers {
                 let mut layer = 0;
                 let mut step_seconds = 0.;
                 for run in runs {
-                    let lines = &self.lines[layer];
-                    step_seconds += run.layers as f64
-                        * lines.group_stage_with_dma(&read, tier_dma, run.load.tier, run.load.file);
+                    step_seconds += run.layers as f64 * stage(layer, run.load.tier, run.load.file);
                     layer += run.layers;
                 }
                 *count as f64 * step_seconds
@@ -659,18 +672,13 @@ impl StreamedLayers {
         saturation_bytes: u64,
     ) -> Option<crate::PathRecords> {
         assert!(decode_rows > 0, "invariant violated: path_records decode_rows must be positive");
-        let single = self.prepare(None, held, 1.0);
+        let single = self.prepare(RoutingModel::GenericPrior, held, 1.0);
         let single_reads = single.step_seconds(read, FormSeconds { resident: 0., streamed: 0. }).total_seconds;
-        // Overlapped decode step duration (`max(C, reads)`): a drive-bound step
-        // (`single_reads >= compute.streamed`) is filled by its reads and
-        // releases each victim as its move is issued (`release_load == 0`).
-        // Using un-overlapped `ReadAhead::NONE` (`C + reads`) falsely made
-        // `step - single_reads == C` even when 100% drive-bound!
         let overlapped_step = compute.streamed.max(single_reads);
         let burst_reads = if decode_rows == 1 {
             single_reads
         } else {
-            self.prepare(None, held, decode_rows as f64)
+            self.prepare(RoutingModel::GenericPrior, held, decode_rows as f64)
                 .step_seconds(read, FormSeconds { resident: 0., streamed: 0. })
                 .total_seconds
         };
@@ -757,9 +765,8 @@ pub fn step_inputs(compute: f64, read: ReadLine, ahead: ReadAhead, lines: &[Expe
 /// ([`StreamedLayers::step_seconds`]).
 pub struct DecodePrice {
     layers: StreamedLayers,
-    /// The decode the load counted; none before it counted a step, when the
-    /// generic model alone prices it ([`Self::prior`]).
-    live: Option<LiveDecode>,
+    /// Explicit exogenous E3 routing source: live observed decode reads or generic prior.
+    routing: DecodeRouting,
     rows: f64,
     depth: u32,
     read: ReadLine,
@@ -772,7 +779,7 @@ impl DecodePrice {
     pub fn new(layers: StreamedLayers, live: LiveDecode, read: ReadLine, compute: FormSeconds) -> Self {
         assert_eq!(layers.layers(), live.layers.len(), "a decode's reads are of its streamed layers");
         assert!(live.rows.is_finite() && live.rows > 0., "a decode's mean rows must be finite and positive, got {}", live.rows);
-        Self { layers, rows: live.rows, depth: live.depth, live: Some(live), read, compute }
+        Self { layers, rows: live.rows, depth: live.depth, routing: DecodeRouting::LiveObserved(live), read, compute }
     }
 
     /// The decode before the load counted a step: the generic model's misses
@@ -782,7 +789,7 @@ impl DecodePrice {
     /// replace at each layer it reads once it counts them ([`Self::new`]).
     pub fn prior(layers: StreamedLayers, rows: f64, read: ReadLine, compute: FormSeconds) -> Self {
         assert!(rows.is_finite() && rows > 0., "a decode's prior rows must be finite and positive, got {rows}");
-        Self { layers, live: None, rows, depth: 0, read, compute }
+        Self { layers, routing: DecodeRouting::GenericPrior, rows, depth: 0, read, compute }
     }
 
     /// The context tokens a row of the counted decode reads.
@@ -797,13 +804,16 @@ impl DecodePrice {
 
     /// The step holding `held`.
     pub fn step(&self, held: &HeldSlots) -> StreamedStep {
-        self.layers.step_seconds(self.live.as_ref(), self.read, held, self.rows, self.compute)
+        self.layers.step_seconds(self.routing.as_model(), self.read, held, self.rows, self.compute)
     }
 
-    /// The fewest slots at which the decode's own reads stop falling; none
-    /// before it found a read in its stack.
-    pub fn saturation(&self) -> Option<u64> {
-        self.live.as_ref().and_then(LiveDecode::saturation)
+    /// The fewest slots at which the decode's own reads stop falling;
+    /// [`BankSaturation::Unobserved`] before any layer found a repeat read.
+    pub fn saturation(&self) -> BankSaturation {
+        match &self.routing {
+            DecodeRouting::GenericPrior => BankSaturation::Unobserved,
+            DecodeRouting::LiveObserved(live) => live.saturation(),
+        }
     }
 }
 
@@ -812,6 +822,55 @@ impl DecodePrice {
 fn generic_shares(model: &MissModel, share: f64, rows: f64) -> Shares {
     let share = share.min(1.);
     Shares { misses: model.misses_for(share, rows), requests: model.requests(share) }
+}
+
+/// A layer has this many cold records and requests over the model period.
+/// The same counts determine the ordered timeline and its marginal histogram.
+#[derive(Clone, Copy)]
+struct PeriodCounts {
+    total: usize,
+    filed: usize,
+    requests: usize,
+}
+
+impl PeriodCounts {
+    fn of(
+        shares: &dyn Fn(usize) -> Shares,
+        routed: f64,
+        (vram, host): (usize, usize),
+        rows: f64,
+        period: usize,
+    ) -> Self {
+        let device = shares(vram);
+        let misses = |s: Shares| (s.misses * routed * period as f64).round() as usize;
+        let total = misses(device);
+        let filed = if host == 0 { total } else { misses(shares(vram.saturating_add(host))).min(total) };
+        let missing = 1. - (1. - device.requests).powf(rows);
+        let requests = ((missing * period as f64).round() as usize).clamp(total.min(1), total.min(period));
+        Self { total, filed, requests }
+    }
+
+    /// The number of steps at each total miss count, ignoring readiness.
+    fn histogram(self, period: usize) -> impl Iterator<Item = (u64, usize)> {
+        let (q, r) = match self.requests {
+            0 => (0, 0),
+            n => (self.total / n, self.total % n),
+        };
+        [(0, period - self.requests), (q as u64, self.requests - r), (q as u64 + 1, r)]
+            .into_iter()
+            .filter(|&(_, n)| n != 0)
+    }
+
+    fn tier_means(self, lines: &ExpertLines, quiet: LayerLoad, period: usize) -> (f64, f64) {
+        let (mut svc, mut lnk) = (0., 0.);
+        for (tier, steps) in self.histogram(period) {
+            let (s, l) = StepInputs::layer_service(lines, LayerLoad { tier, ..quiet }, 0.);
+            svc += s * steps as f64;
+            lnk += l * steps as f64;
+        }
+        let weight = 1. / period as f64;
+        (svc * weight, lnk * weight)
+    }
 }
 
 /// Fill column `col` of row-major `flat` (`period × width`) with a layer's
@@ -823,10 +882,9 @@ fn generic_shares(model: &MissModel, share: f64, rows: f64) -> Shares {
 /// among them as evenly again.
 #[allow(clippy::too_many_arguments)]
 fn fill_layer_period(
-    shares: &dyn Fn(usize) -> Shares,
+    PeriodCounts { total, filed, requests }: PeriodCounts,
     routed: f64,
     choices: u64,
-    (vram, host): (usize, usize),
     rows: f64,
     period: usize,
     layers: usize,
@@ -834,11 +892,6 @@ fn fill_layer_period(
     width: usize,
     col: usize,
 ) {
-    let misses = |slots: usize| (shares(slots).misses * routed * period as f64).round() as usize;
-    let total = misses(vram);
-    let filed = misses(vram.saturating_add(host)).min(total);
-    let missing = 1. - (1. - shares(vram).requests).powf(rows);
-    let requests = ((missing * period as f64).round() as usize).clamp(total.min(1), total.min(period));
     let quiet = LayerLoad { routed, rows: choices as f64 * rows / routed, ..LayerLoad::default() };
     let quiet_run = LayerRun { load: quiet, layers };
     for step in 0..period {
@@ -859,7 +912,8 @@ fn fill_layer_period(
 #[cfg(test)]
 fn layer_period(shares: &dyn Fn(usize) -> Shares, routed: f64, choices: u64, held: &HeldSlots, rows: f64, period: usize) -> Vec<LayerLoad> {
     let mut flat = vec![LayerRun { load: LayerLoad::default(), layers: 1 }; period];
-    fill_layer_period(shares, routed, choices, held.layer(0), rows, period, 1, &mut flat, 1, 0);
+    let counts = PeriodCounts::of(shares, routed, held.layer(0), rows, period);
+    fill_layer_period(counts, routed, choices, rows, period, 1, &mut flat, 1, 0);
     flat.into_iter().map(|run| run.load).collect()
 }
 
@@ -878,7 +932,7 @@ pub struct StreamedStep {
 /// depend on `v_l` and file misses depend on `v_l + h_l`. When `layers` is
 /// `Some`, each streamed layer `i` carries its own `(v_i, h_i)` pair in
 /// decoder order.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct HeldSlots {
     pub slots: usize,
     pub host: usize,
@@ -930,7 +984,7 @@ mod tests {
     /// host tier takes those it holds and a whole bank misses none.
     #[test]
     fn a_layer_misses_as_the_generic_model_gives() {
-        let model = MissModel::of(32, 4);
+        let model = crate::RoutingScenario::IndependentUniformTopK.misses(32, 4);
         let shares = |slots: usize| generic_shares(&model, slots as f64 / 32., 1.);
         let period = |held: &HeldSlots| layer_period(&shares, 4., 4, held, 1., 320);
         // 8 of 32 experts, a quarter: 4 a row, one row.
@@ -947,16 +1001,32 @@ mod tests {
         assert!(period(&HeldSlots::bank(32)).iter().all(|load| load.tier + load.file == 0));
     }
 
+    #[test]
+    fn no_file_uniform_and_explicit_holdings_have_identical_service_bits() {
+        let lines = ExpertLines::reference(4_000_000);
+        let streamed = StreamedLayers::uniform_top_k(vec![49; 37], 4, std::sync::Arc::from(vec![lines; 37]));
+        let pair = |(service, link): (f64, f64)| (service.to_bits(), link.to_bits());
+        for v in 0..49 {
+            let compact = HeldSlots::tiered(v, 49 - v);
+            let explicit = HeldSlots::per_layer(vec![(v, 49 - v); 37]);
+            assert_eq!(
+                pair(streamed.no_file_means(RoutingModel::GenericPrior, &compact, 1.).unwrap()),
+                pair(streamed.no_file_means(RoutingModel::GenericPrior, &explicit, 1.).unwrap()),
+                "device holdings {v}",
+            );
+        }
+    }
+
     /// The last slot that makes a bank whole saves the streamed form's own
     /// compute beside its misses: at every expert but one the step runs the
     /// streamed form, at every expert the resident form and misses nothing.
     #[test]
     fn a_whole_bank_saves_the_streamed_forms_compute() {
         let lines = ExpertLines::reference(1_000_000);
-        let layers = StreamedLayers::new(vec![32, 32], 4, std::sync::Arc::from([lines, lines]));
+        let layers = StreamedLayers::uniform_top_k(vec![32, 32], 4, std::sync::Arc::from([lines, lines]));
         let read = READ;
         let compute = FormSeconds { resident: 0.010, streamed: 0.0115 };
-        let step = |slots| layers.step_seconds(None, read, &HeldSlots::bank(slots), 1., compute).total_seconds;
+        let step = |slots| layers.step_seconds(RoutingModel::GenericPrior, read, &HeldSlots::bank(slots), 1., compute).total_seconds;
         assert_eq!(step(32), compute.resident, "a whole bank decodes the resident forms and misses nothing");
         assert!(
             step(31) - step(32) >= compute.streamed - compute.resident,
@@ -974,8 +1044,8 @@ mod tests {
     fn a_layers_own_reads_price_it_once_it_has_read() {
         // Four experts: reads found at depths 0 and 1, and a first read.
         let reads = LayerReads::of_depths(&[2, 1, 0, 0, 1], &[1, 1, 0, 0, 1]);
-        assert_eq!(reads.saturation(), Some(2));
-        assert_eq!(LayerReads::of_depths(&[0, 0, 0, 0, 3], &[0, 0, 0, 0, 3]).saturation(), None);
+        assert_eq!(reads.saturation(), BankSaturation::Slots(2));
+        assert_eq!(LayerReads::of_depths(&[0, 0, 0, 0, 3], &[0, 0, 0, 0, 3]).saturation(), BankSaturation::Unobserved);
         let live = LiveDecode { layers: vec![reads], steps: 1, rows: 1., depth: 100 };
         let model = Shares { misses: 0.5, requests: 1. };
         let measured = |slots| live.shares(0, slots, || model);
@@ -984,7 +1054,11 @@ mod tests {
         assert_eq!(measured(4).misses, 0.25, "past its deepest read, its first read");
         let none = LiveDecode { layers: vec![LayerReads::of_depths(&[0; 5], &[0; 5])], steps: 1, rows: 1., depth: 100 };
         assert_eq!(none.shares(0, 2, || model), model, "a layer that read nothing is the model's");
-        assert_eq!((live.routed(0), none.routed(0)), (Some(4.), None), "its 4 reads in its one step");
+        assert_eq!(
+            (live.layer_routed(0, || 99.), none.layer_routed(0, || 99.)),
+            (LiveObservation::Observed(4.), LiveObservation::Unobserved { prior: 99. }),
+            "its 4 reads in its one step"
+        );
     }
 
     /// Deduplicating a period into weighted distinct patterns preserves the
@@ -993,9 +1067,9 @@ mod tests {
     #[test]
     fn prepared_period_deduplicates_steps_and_matches_expanded_run() {
         let lines = ExpertLines::reference(1_000_000);
-        let layers = StreamedLayers::new(vec![512; 4], 8, std::sync::Arc::from([lines; 4]));
+        let layers = StreamedLayers::uniform_top_k(vec![512; 4], 8, std::sync::Arc::from([lines; 4]));
         let held = HeldSlots::tiered(120, 300);
-        let prepared = layers.prepare(None, &held, 1.);
+        let prepared = layers.prepare(RoutingModel::GenericPrior, &held, 1.);
         let PeriodKind::WithFile(ref patterns) = prepared.kind else {
             panic!("expected PeriodKind::WithFile when vram + host < experts");
         };
@@ -1011,7 +1085,7 @@ mod tests {
             FormSeconds { resident: 0.010, streamed: 0.012 },
             FormSeconds { resident: 0.020, streamed: 0.025 },
         ] {
-            let direct = layers.step_seconds(None, READ, &held, 1., compute);
+            let direct = layers.step_seconds(RoutingModel::GenericPrior, READ, &held, 1., compute);
             let reused = prepared.step_seconds(READ, compute);
             assert_eq!(reused, direct);
             let reference = step_inputs(compute.streamed, READ, ReadAhead::NONE, &layers.lines).run(expanded.iter().copied());
@@ -1019,7 +1093,7 @@ mod tests {
         }
 
         // Whole bank skips period construction and returns resident compute.
-        let whole = layers.prepare(None, &HeldSlots::bank(512), 1.);
+        let whole = layers.prepare(RoutingModel::GenericPrior, &HeldSlots::bank(512), 1.);
         assert!(matches!(whole.kind, PeriodKind::Whole));
         let compute = FormSeconds { resident: 0.010, streamed: 0.012 };
         assert_eq!(whole.step_seconds(READ, compute), StreamedStep { compute_seconds: 0.010, exposed_seconds: 0., total_seconds: 0.010 });
@@ -1032,12 +1106,12 @@ mod tests {
     #[test]
     fn prompt_pass_reads_uses_group_stage_without_compute_double_count() {
         let lines = ExpertLines::reference(ExpertLines::REFERENCE_RECORD);
-        let layers = StreamedLayers::new(vec![32, 32], 4, std::sync::Arc::from([lines, lines]));
+        let layers = StreamedLayers::uniform_top_k(vec![32, 32], 4, std::sync::Arc::from([lines, lines]));
         // 8 slots in VRAM, 24 disjoint in host tier: every miss is served from host tier.
         let held = HeldSlots::tiered(8, 24);
         let rows = 512.;
-        let group_reads = layers.pass_reads(READ, None, &held, rows);
-        let more_rows = layers.pass_reads(READ, None, &held, 2048.);
+        let group_reads = layers.pass_reads(READ, TierTransfer::LinkZeroCopy, &held, rows);
+        let more_rows = layers.pass_reads(READ, TierTransfer::LinkZeroCopy, &held, 2048.);
         // At 512 rows all 32 experts are routed, 24 miss VRAM and are staged over the link.
         let expected = 2. * lines.group_stage(&READ, 24, 0);
         assert!((group_reads - expected).abs() < 1e-12, "group_reads={group_reads}, expected={expected}");
@@ -1045,7 +1119,7 @@ mod tests {
         // rows once all experts are routed), without charging per-row compute.
         assert!((group_reads - more_rows).abs() < 1e-12, "group_reads ({group_reads}) must stay independent of row count ({more_rows})");
         // Whole bank has zero prompt miss reads.
-        assert_eq!(layers.pass_reads(READ, None, &HeldSlots::bank(32), rows), 0.);
+        assert_eq!(layers.pass_reads(READ, TierTransfer::LinkZeroCopy, &HeldSlots::bank(32), rows), 0.);
     }
 
     /// A `LiveDecode` with zero counted steps or non-positive/non-finite rows
@@ -1058,7 +1132,7 @@ mod tests {
 
         let zero_steps = LiveDecode { layers: vec![reads.clone()], steps: 0, rows: 1., depth: 100 };
         assert_eq!(zero_steps.shares(0, 1, || model), model);
-        assert_eq!(zero_steps.routed(0), None);
+        assert_eq!(zero_steps.layer_routed(0, || 4.), LiveObservation::Unobserved { prior: 4. });
 
         for bad_rows in [0., -1., f64::NAN, f64::INFINITY] {
             let bad = LiveDecode { layers: vec![reads.clone()], steps: 1, rows: bad_rows, depth: 100 };
@@ -1074,7 +1148,7 @@ mod tests {
         let lines = ExpertLines::reference(1_000_000);
         let num_layers = 40usize;
         let experts = 256u64;
-        let layers = StreamedLayers::new(
+        let layers = StreamedLayers::uniform_top_k(
             vec![experts; num_layers],
             8,
             std::sync::Arc::from(vec![lines; num_layers]),
@@ -1097,8 +1171,8 @@ mod tests {
         let live = LiveDecode { layers: live_layers, steps: 10, rows: 1., depth: 8192 };
         let compute = FormSeconds { resident: 0.008, streamed: 0.012 };
         for held in [HeldSlots::tiered(227, 29), HeldSlots::tiered(208, 48), HeldSlots::bank(220)] {
-            let direct = layers.step_seconds(Some(&live), READ, &held, 1., compute);
-            let prepared = layers.prepare(Some(&live), &held, 1.).step_seconds(READ, compute);
+            let direct = layers.step_seconds(RoutingModel::LiveObserved(&live), READ, &held, 1., compute);
+            let prepared = layers.prepare(RoutingModel::LiveObserved(&live), &held, 1.).step_seconds(READ, compute);
             assert!(
                 (direct.total_seconds - prepared.total_seconds).abs() < 1e-12,
                 "direct ({}) must match prepared ({}) for {held:?}",
@@ -1116,28 +1190,45 @@ mod tests {
     /// 7.5x cliff at 70% residency.
     #[test]
     fn near_resident_moe_estimates_reflect_locality_without_cliff() {
-        use crate::expert_lines::{GpuLines, HostLines, LandingLine, Moves, Nanoseconds, PassLine};
+        use crate::expert_lines::{GpuLines, HostLines, Nanoseconds, PassLine};
         use crate::lines::RecordLine;
+        use std::num::NonZeroU64;
 
         let zero = PassLine { weights: Nanoseconds::try_from(0).unwrap(), row: Nanoseconds::try_from(0).unwrap() };
         let unified_line = |record_bytes: u64| ExpertLines {
-            host: HostLines {
-                cpu: None,
-                memory: None,
-                joint_memory: None,
-                landing: Some(LandingLine::Device(RecordLine::new(0., 5e-5).unwrap())),
-                record_bytes,
-            },
-            gpu: GpuLines { link: zero, resident: zero, moves: Moves::NONE, baseline_dma: None, contended_link: None },
+            host: HostLines::unified(
+                RecordLine::new(0., 5e-5).unwrap(),
+                NonZeroU64::new(record_bytes).unwrap(),
+            ),
+            gpu: GpuLines::unified(zero),
         };
         let m4_max_ssd = ReadLine::new(3e-4, 1. / 5.5e9).unwrap();
 
         // IQ3_S (~3.1 MB/expert, C_res ~15 ms, C_str ~17 ms): monotone across residency.
         let iq3_lines = std::sync::Arc::from(vec![unified_line(3_100_000); 48]);
-        let iq3 = StreamedLayers::new(vec![512; 48], 10, iq3_lines);
+        let iq3 = StreamedLayers::uniform_top_k(vec![512; 48], 10, iq3_lines);
         let iq3_compute = FormSeconds { resident: 0.015, streamed: 0.017 };
+        // Frozen synthetic depth tails for the original fixture: 10,000
+        // steps, ten selections each. Locality belongs to the supplied trace,
+        // never to an unobserved model. Retain all original throughput bars.
+        let tails = [
+            (0, 100000, 10000), (154, 28472, 9678), (215, 19715, 8934),
+            (256, 15357, 8164), (358, 7514, 5465), (435, 3310, 2883),
+            (486, 1038, 999), (512, 0, 0),
+        ];
+        let mut misses = vec![0; 513];
+        let mut requests = vec![0; 513];
+        for pair in tails.windows(2) {
+            let (slot, m, r) = pair[0];
+            misses[slot] = m - pair[1].1;
+            requests[slot] = r - pair[1].2;
+        }
+        let live = LiveDecode {
+            layers: vec![LayerReads::of_depths(&misses, &requests); 48],
+            steps: 10000, rows: 1., depth: 0,
+        };
         let tps = |layers: &StreamedLayers, slots: usize, compute: FormSeconds| {
-            1. / layers.step_seconds(None, m4_max_ssd, &HeldSlots::bank(slots), 1., compute).total_seconds
+            1. / layers.step_seconds(RoutingModel::LiveObserved(&live), m4_max_ssd, &HeldSlots::bank(slots), 1., compute).total_seconds
         };
         let tps_30 = tps(&iq3, 154, iq3_compute);
         let tps_50 = tps(&iq3, 256, iq3_compute);
@@ -1152,9 +1243,9 @@ mod tests {
         assert!((tps_100 - 1. / 0.015).abs() < 1e-6);
 
         // NVFP4 (~4.9 MB/expert, ~42% resident) and Q6_K_XL (~6.5 MB/expert, ~30% resident).
-        let nvfp4 = StreamedLayers::new(vec![512; 48], 10, std::sync::Arc::from(vec![unified_line(4_900_000); 48]));
+        let nvfp4 = StreamedLayers::uniform_top_k(vec![512; 48], 10, std::sync::Arc::from(vec![unified_line(4_900_000); 48]));
         let tps_nvfp4 = tps(&nvfp4, 215, FormSeconds { resident: 0.017, streamed: 0.019 });
-        let q6 = StreamedLayers::new(vec![512; 48], 10, std::sync::Arc::from(vec![unified_line(6_500_000); 48]));
+        let q6 = StreamedLayers::uniform_top_k(vec![512; 48], 10, std::sync::Arc::from(vec![unified_line(6_500_000); 48]));
         let tps_q6 = tps(&q6, 154, FormSeconds { resident: 0.019, streamed: 0.021 });
         assert!(tps_q6 < tps_nvfp4 && tps_nvfp4 < tps_70, "q6={tps_q6:.2}, nvfp4={tps_nvfp4:.2}, iq3={tps_70:.2}");
         assert!(tps_nvfp4 > 8. && tps_q6 > 5., "nvfp4={tps_nvfp4:.2}, q6={tps_q6:.2}");
@@ -1164,32 +1255,31 @@ mod tests {
     /// CPU-enabled and CPU-suppressed `ExpertLines` across `(tier, file, ready, rows)`.
     #[test]
     fn serve_decode_uniform_matches_serve_decode() {
-        use crate::expert_lines::{CpuLines, GpuLines, HostLines, Miss, Moves, Nanoseconds, PassLine, RowCost, RowLine};
+        use crate::expert_lines::{CpuLines, CpuOffload, DiscreteHost, GpuLines, HostLines, Miss, Moves, Nanoseconds, PassLine, RowCost, RowLine, ZERO_FILE_LINE};
+        use std::num::NonZeroU64;
         let ns = |v: u32| Nanoseconds::try_from(v).unwrap();
         let pass = |w: u32, r: u32| PassLine { weights: ns(w), row: ns(r) };
+        let mut gpu = GpuLines::new(pass(150_000, 5_000), pass(20_000, 1_000));
+        gpu.moves = Moves { link: ns(80_000), records: 1.0 };
         let with_cpu = ExpertLines {
-            host: HostLines {
-                cpu: Some(CpuLines {
-                    handshake: ns(50_000),
-                    expert: RowLine { one: ns(200_000), row: RowCost::Measured(ns(10_000)) },
-                }),
-                memory: Some(ns(60_000)),
-                joint_memory: Some(ns(90_000)),
-                landing: None,
-                record_bytes: 1_000_000,
-            },
-            gpu: GpuLines {
-                link: pass(150_000, 5_000),
-                resident: pass(20_000, 1_000),
-                moves: Moves { link: ns(80_000), records: 1.0 },
-                baseline_dma: None,
-                contended_link: Some(ns(220_000)),
-            },
+            host: HostLines::discrete(
+                DiscreteHost::new(
+                    CpuOffload::Enabled(CpuLines {
+                        handshake: ns(50_000),
+                        expert: RowLine { one: ns(200_000), row: RowCost::Measured(ns(10_000)) },
+                    }),
+                    ns(60_000),
+                    ns(90_000),
+                    ns(220_000),
+                    ZERO_FILE_LINE,
+                )
+                .unwrap(),
+                NonZeroU64::new(1_000_000).unwrap(),
+            ),
+            gpu,
         };
-        let without_cpu = ExpertLines {
-            host: HostLines { cpu: None, ..with_cpu.host },
-            ..with_cpu
-        };
+        let mut without_cpu = with_cpu;
+        without_cpu.host.as_discrete_mut().unwrap().cpu = CpuOffload::Disabled;
         for lines in [&with_cpu, &without_cpu] {
             for hit_ns in [0.0, 50_000.0, 500_000.0] {
                 for tier in [0u64, 1, 3, 8] {
@@ -1231,7 +1321,7 @@ mod tests {
         let experts = 512usize;
         let num_layers = 48usize;
         let lines = ExpertLines::reference(4_000_000);
-        let streamed = StreamedLayers::new(vec![experts as u64; num_layers], 8, std::sync::Arc::from(vec![lines; num_layers]));
+        let streamed = StreamedLayers::uniform_top_k(vec![experts as u64; num_layers], 8, std::sync::Arc::from(vec![lines; num_layers]));
         let layers = (0..num_layers)
             .map(|layer| {
                 let mut misses = vec![0u64; experts + 1];
@@ -1269,7 +1359,7 @@ mod tests {
         let experts = 64usize;
         let num_layers = 8usize;
         let lines = ExpertLines::reference(4_000_000);
-        let streamed = StreamedLayers::new(
+        let streamed = StreamedLayers::uniform_top_k(
             vec![experts as u64; num_layers],
             4,
             std::sync::Arc::from(vec![lines; num_layers]),
@@ -1296,19 +1386,19 @@ mod tests {
         let per_layer_held = HeldSlots::per_layer((0..num_layers).map(|l| (12 + l * 2, experts)).collect());
         let uniform_held = HeldSlots::tiered(16, experts);
 
-        for (held, live_opt) in [
-            (&uniform_held, None),
-            (&per_layer_held, None),
-            (&uniform_held, Some(&live)),
-            (&per_layer_held, Some(&live)),
+        for (held, routing) in [
+            (&uniform_held, RoutingModel::GenericPrior),
+            (&per_layer_held, RoutingModel::GenericPrior),
+            (&uniform_held, RoutingModel::LiveObserved(&live)),
+            (&per_layer_held, RoutingModel::LiveObserved(&live)),
         ] {
-            let period = streamed.prepare(live_opt, held, 1.5);
+            let period = streamed.prepare(routing, held, 1.5);
             assert!(
                 matches!(period.kind, PeriodKind::NoFile { .. }),
                 "expected NoFile fast path when vram + host >= experts"
             );
             let fast = period.step_seconds(READ, compute);
-            let patterns = streamed.period(live_opt, held, 1.5);
+            let patterns = streamed.period(routing, held, 1.5);
             let general = step_inputs(compute.streamed, READ, ReadAhead::NONE, &streamed.lines)
                 .run_unique_no_ahead(patterns.iter().map(|(runs, count)| (runs.as_slice(), *count)));
             assert!(

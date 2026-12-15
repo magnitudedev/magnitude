@@ -3,12 +3,17 @@
 
 use super::{ImportProgram, ReadySubmission};
 use crate::{
+    mesh::{NoSourceReaders, SourceReaders},
+    native::AttestedImport,
     DeviceError, ImportLaunchCore, ImportWorkspaceLease, ResidentWeightSlot, Stored, SubmitError,
-    ValidatedImportLaunch, WeightStorageIdentity, native::AttestedImport,
+    ValidatedImportLaunch, WeightStorageIdentity,
 };
-use magnitude_kernels::{import_dense, packing_bound, repack_weight};
+use magnitude_kernels::entries::{import_dense, packing_bound, repack_weight};
+use seismic::{
+    kernel::{DispatchBatch, FixedExactKernel, FormedCompiledKernel},
+    Tensor,
+};
 use seismic_io::Want;
-use seismic::{NativeKernel, NativeTensorBatch, Tensor};
 
 pub struct NativeImportProgram {
     identity: WeightStorageIdentity,
@@ -20,13 +25,17 @@ impl NativeImportProgram {
         Self { identity, handle }
     }
 
-    /// Add a validated import to a device batch. The returned launch keeps
-    /// its mapped or staged source and resident destination owned until the
-    /// batch has completed.
-    pub(crate) fn enqueue(
+    /// Add a validated import to a device batch, resolving staged source reads
+    /// through `readers` (e.g. `CachePolicy::Cached` readers for warm shards)
+    /// instead of the artifact's default uncached reader. Zero-copy mapped
+    /// sources (`workspace.upload_mut().is_none()`) skip host I/O completely.
+    /// The returned launch keeps its mapped or staged source and resident
+    /// destination owned until the batch completes.
+    pub(crate) fn enqueue_with_readers(
         &self,
-        batch: &mut NativeTensorBatch,
+        batch: &mut DispatchBatch,
         mut launch: ValidatedImportLaunch,
+        readers: &dyn SourceReaders,
     ) -> Result<ValidatedImportLaunch, (SubmitError, ValidatedImportLaunch)> {
         let result = (|| -> Result<(), SubmitError> {
             let (core, workspace, destination) = launch.submission_parts_mut();
@@ -36,7 +45,14 @@ impl NativeImportProgram {
                     detail: "launch destination differs from the attested weight slot".into(),
                 }));
             }
-            fill_staged_source(core.source().stored(), core.plan(), workspace.upload_mut())?;
+            if let Some(upload) = workspace.upload_mut() {
+                fill_staged_source_with_readers(
+                    core.source().stored(),
+                    core.plan(),
+                    upload,
+                    readers,
+                )?;
+            }
             let (resident, bound) = destination.parts_mut();
             enqueue_into(&self.handle, batch, workspace.source(), resident, bound)
         })();
@@ -53,22 +69,15 @@ impl ImportProgram for NativeImportProgram {
     fn submit(
         &mut self,
         charges: &seismic::Charges,
-        mut launch: ValidatedImportLaunch,
+        launch: ValidatedImportLaunch,
     ) -> Result<Self::Submission, (SubmitError, ValidatedImportLaunch)> {
-        let result = (|| -> Result<(), SubmitError> {
-            let (core, workspace, destination) = launch.submission_parts_mut();
-            if core.plan().storage_identity() != self.identity {
-                return Err(SubmitError::Invariant(crate::InvariantError {
-                    context: "native import program",
-                    detail: "launch destination differs from the attested weight slot".into(),
-                }));
-            }
-            fill_staged_source(core.source().stored(), core.plan(), workspace.upload_mut())?;
-            let (resident, bound) = destination.parts_mut();
-            import_into(&self.handle, charges, workspace.source(), resident, bound)
-        })();
-        if let Err(error) = result {
-            return Err((error, launch));
+        let mut batch = charges.device().batch();
+        let launch = self.enqueue_with_readers(&mut batch, launch, &NoSourceReaders)?;
+        if let Err(error) = batch
+            .submit_with_charges(charges)
+            .and_then(|done| done.wait())
+        {
+            return Err((SubmitError::from_dispatch(error), launch));
         }
         let (core, workspace, destination) = launch.into_submission_parts();
         Ok(ReadySubmission::new(core, workspace, destination))
@@ -76,35 +85,54 @@ impl ImportProgram for NativeImportProgram {
 }
 
 /// Stream `stored`'s range of its artifact, each chunk to `sink` with its
-/// offset in the range as it lands: one stream on its volume's link, around
-/// the file cache (`FileSource::stream`, a load's: no deadline).
-fn stream_stored(
+/// offset in the range as it lands: one stream on its volume's link, through
+/// the source-keyed reader from `readers` when present or around the file
+/// cache (`FileSource::stream`) otherwise.
+fn stream_stored_with_readers(
     stored: &Stored,
+    readers: &dyn SourceReaders,
     sink: &mut dyn FnMut(u64, &[u8]) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
     let (source, offset, length) = stored.file_range();
-    source.stream(offset, length, Want::undated(0.), sink)
+    match crate::mesh::resolve_reader_for(readers, source) {
+        Some(reader) => reader.stream(offset, length, Want::undated(0.), sink),
+        None => source.stream(offset, length, Want::undated(0.), sink),
+    }
 }
 
 /// Write a staged upload from its stored source, the one way every import
 /// does: where the host addresses the upload in place (host memory, unified
 /// memory), the stored range read straight into it; otherwise each chunk of
-/// the range written into it as it lands ([`stream_stored`]); or, where the
-/// host prepares the bytes, the range gathered whole and transformed.
+/// the range written into it as it lands ([`stream_stored_with_readers`]); or,
+/// where the host prepares the bytes, the range gathered whole and transformed.
 pub(crate) fn fill_staged_source(
     stored: &Stored,
     plan: &crate::WeightPlan,
     upload: &mut Tensor,
 ) -> Result<(), SubmitError> {
+    fill_staged_source_with_readers(stored, plan, upload, &NoSourceReaders)
+}
+
+/// [`fill_staged_source`], resolving alternate readers per [`FileSource`] from
+/// `readers` (e.g. a `CachePolicy::Cached` reader when the shard is already
+/// warm in the OS page cache).
+pub(crate) fn fill_staged_source_with_readers(
+    stored: &Stored,
+    plan: &crate::WeightPlan,
+    upload: &mut Tensor,
+    readers: &dyn SourceReaders,
+) -> Result<(), SubmitError> {
     let transfer = |error: String| SubmitError::Device(DeviceError::Transfer(error));
     if !plan.slice.is_full() {
         let bytes = if plan.host_prepared() {
-            let raw = stored_source_bytes(stored)?;
+            let raw = stored_source_bytes_with_readers(stored, readers)?;
             let transformed =
-                crate::import_transforms::upload_bytes(plan, stored, raw).map_err(transfer)?;
+                crate::import_transforms::upload_bytes_with_readers(plan, stored, raw, readers)
+                    .map_err(transfer)?;
             slice_transformed_upload_bytes(plan, stored, &transformed).map_err(transfer)?
         } else {
-            crate::mesh::slice_stored_upload_bytes(stored, &plan.slice).map_err(transfer)?
+            crate::mesh::slice_stored_upload_bytes_with_readers(stored, &plan.slice, readers)
+                .map_err(transfer)?
         };
         if upload.byte_len() != bytes.len() as u64 {
             return Err(transfer("sliced source byte length differs from its tensor".into()));
@@ -112,8 +140,10 @@ pub(crate) fn fill_staged_source(
         return upload.write_from_host(&bytes).map_err(|error| transfer(error.to_string()));
     }
     if plan.host_prepared() {
-        let bytes = stored_source_bytes(stored)?;
-        let bytes = crate::import_transforms::upload_bytes(plan, stored, bytes).map_err(transfer)?;
+        let bytes = stored_source_bytes_with_readers(stored, readers)?;
+        let bytes =
+            crate::import_transforms::upload_bytes_with_readers(plan, stored, bytes, readers)
+                .map_err(transfer)?;
         if upload.byte_len() != bytes.len() as u64 {
             return Err(transfer("transformed source byte length differs from its tensor".into()));
         }
@@ -132,9 +162,18 @@ pub(crate) fn fill_staged_source(
         // until it is filled (`ResourceAllocator::import_workspace`), and its
         // `length` bytes from its first byte are its own (its byte length).
         let bytes = unsafe { std::slice::from_raw_parts_mut(base.as_ptr(), length) };
-        return source.read_into_for(offset, bytes, Want::undated(0.)).map_err(|error| transfer(error.to_string()));
+        return match crate::mesh::resolve_reader_for(readers, source) {
+            Some(reader) => reader
+                .read_at([(offset, bytes)], Want::undated(0.))
+                .map_err(|error| transfer(error.to_string())),
+            None => source
+                .read_into_for(offset, bytes, Want::undated(0.))
+                .map_err(|error| transfer(error.to_string())),
+        };
     }
-    upload.write_chunks(|write| stream_stored(stored, write)).map_err(|error| transfer(error.to_string()))
+    upload
+        .write_chunks(|write| stream_stored_with_readers(stored, readers, write))
+        .map_err(|error| transfer(error.to_string()))
 }
 
 /// Apply `plan.slice` to already host-transformed upload bytes (e.g. a fused
@@ -176,8 +215,15 @@ fn slice_transformed_upload_bytes(
     }
 }
 
-/// The artifact bytes of one stored source tensor ([`stream_stored`]).
+/// The artifact bytes of one stored source tensor ([`stream_stored_with_readers`]).
 pub(crate) fn stored_source_bytes(stored: &Stored) -> Result<Vec<u8>, SubmitError> {
+    stored_source_bytes_with_readers(stored, &NoSourceReaders)
+}
+
+fn stored_source_bytes_with_readers(
+    stored: &Stored,
+    readers: &dyn SourceReaders,
+) -> Result<Vec<u8>, SubmitError> {
     let transfer = |error: String| SubmitError::Device(DeviceError::Transfer(error));
     let length = usize::try_from(stored.file_range().2)
         .map_err(|_| transfer("stored tensor exceeds the host address range".into()))?;
@@ -185,8 +231,10 @@ pub(crate) fn stored_source_bytes(stored: &Stored) -> Result<Vec<u8>, SubmitErro
     bytes
         .try_reserve_exact(length)
         .map_err(|error| transfer(format!("stored tensor of {length} bytes: {error}")))?;
-    stream_stored(stored, &mut |_, chunk| Ok(bytes.extend_from_slice(chunk)))
-        .map_err(|error| transfer(error.to_string()))?;
+    stream_stored_with_readers(stored, readers, &mut |_, chunk| {
+        Ok(bytes.extend_from_slice(chunk))
+    })
+    .map_err(|error| transfer(error.to_string()))?;
     Ok(bytes)
 }
 
@@ -203,91 +251,94 @@ pub(crate) fn import_into(
     source: &Tensor,
     destination: &Tensor,
     bound: Option<&mut Tensor>,
-) -> Result<(), SubmitError> {
-    let view = import_view(destination.extents())?;
-    let source = shaped(source, &view, "source")?;
-    let mut resident = shaped(destination, &view, "resident")?;
-    match handle {
-        AttestedImport::Dense(handle) => handle
-            .call_into(
-                charges,
-                import_dense::Args { source: &source },
-                import_dense::OutputArgs {
-                    value: &mut resident,
-                },
-            )
-            .map(|_| ()),
-        AttestedImport::Repack { repack, .. } => repack
-            .call_into(
-                charges,
-                repack_weight::Args { source: &source },
-                repack_weight::OutputArgs {
-                    value: &mut resident,
-                },
-            )
-            .map(|_| ()),
-    }
-    .map_err(SubmitError::from_call)?;
-    match bound {
-        Some(bound) => bound_entry(handle)?
-            .call(charges, packing_bound::Args {
-                weight: destination,
-                bound,
+) -> Result<(crate::KernelSpecialization, [u8; 32]), SubmitError> {
+    let mut batch = charges.device().batch();
+    let selected = enqueue_import(handle, &mut batch, source, destination, bound,
+        |device, selected, encoded| {
+            let regime = seismic::kernel::RowRegime::General;
+            Ok(match handle {
+                AttestedImport::Dense(_) => crate::KernelSpecialization::observation::<import_dense::Entry>(
+                    device, selected, encoded, regime,
+                )?,
+                AttestedImport::Repack { .. } => crate::KernelSpecialization::observation::<repack_weight::Entry>(
+                    device, selected, encoded, regime,
+                )?,
             })
-            .map(|_| ())
-            .map_err(SubmitError::from_call),
-        None => Ok(()),
-    }
+        },
+    )?;
+    batch.submit_with_charges(charges)?.wait()?;
+    Ok(selected)
 }
 
-/// Queue one import and the weight's packing bound: `import_into`,
-/// completed with the batch.
-pub(crate) fn enqueue_into(
+/// Queue one weight and its optional packing bound.
+fn enqueue_into(
     handle: &AttestedImport,
-    batch: &mut NativeTensorBatch,
+    batch: &mut DispatchBatch,
     source: &Tensor,
     destination: &Tensor,
     bound: Option<&mut Tensor>,
 ) -> Result<(), SubmitError> {
+    enqueue_import(handle, batch, source, destination, bound, |_, _, _| Ok(()))
+}
+
+/// Streamed tables have neither a packing bound nor an allocation allowance.
+pub(crate) fn enqueue_tile(
+    handle: &AttestedImport,
+    batch: &mut DispatchBatch,
+    source: &Tensor,
+    destination: &Tensor,
+) -> Result<(), SubmitError> {
+    enqueue_import(handle, batch, source, destination, None, |_, selected, _| {
+        crate::native::require_scratch_free(selected)
+    })
+}
+
+fn enqueue_import<R>(
+    handle: &AttestedImport,
+    batch: &mut DispatchBatch,
+    source: &Tensor,
+    destination: &Tensor,
+    bound: Option<&mut Tensor>,
+    inspect: impl FnOnce(
+        &seismic::Device,
+        &FormedCompiledKernel,
+        &seismic::kernel::DispatchEncoder<'_>,
+    ) -> Result<R, SubmitError>,
+) -> Result<R, SubmitError> {
     let view = import_view(destination.extents())?;
     let source = shaped(source, &view, "source")?;
     let mut resident = shaped(destination, &view, "resident")?;
-    match handle {
-        AttestedImport::Dense(handle) => batch.push(
-            handle,
-            import_dense::Args { source: &source },
-            import_dense::OutputArgs {
-                value: &mut resident,
-            },
-        ),
-        AttestedImport::Repack { repack, .. } => batch.push(
-            repack,
-            repack_weight::Args { source: &source },
-            repack_weight::OutputArgs {
-                value: &mut resident,
-            },
-        ),
+    // Select both calls before appending anything to the batch. The bound
+    // is over the original two-dimensional weight, not its import view.
+    let bound_args = bound.map(|bound| packing_bound::Args { weight: destination, bound });
+    let bound_outputs = Default::default();
+    let bound_call = bound_args.as_ref().map(|args| {
+        Ok::<_, SubmitError>(bound_entry(handle)?.encode(args, Some(&bound_outputs), &[])?)
+    }).transpose()?;
+    let dense;
+    let repacked;
+    let dense_outputs = Default::default();
+    let repack_outputs = Default::default();
+    let (device, selected, encoded) = match handle {
+        AttestedImport::Dense(kernel) => {
+            dense = import_dense::Args { source: &source, destination: &mut resident };
+            kernel.encode(&dense, Some(&dense_outputs), &[])?
+        }
+        AttestedImport::Repack { repack, .. } => {
+            repacked = repack_weight::Args { source: &source, destination: &mut resident };
+            repack.encode(&repacked, Some(&repack_outputs), &[])?
+        }
+    };
+    let result = inspect(device, &selected, &encoded)?;
+    batch.enqueue_encoded(&selected, &encoded)?;
+    if let Some((_, selected_bound, bound_encoded)) = bound_call {
+        batch.enqueue_encoded(&selected_bound, &bound_encoded)?;
     }
-    .map_err(SubmitError::from_call)?;
-    match bound {
-        Some(bound) => batch
-            .push(
-                bound_entry(handle)?,
-                packing_bound::Args {
-                    weight: destination,
-                    bound,
-                },
-                packing_bound::OutputArgs,
-            )
-            .map_err(SubmitError::from_call),
-        None => Ok(()),
-    }
+    Ok(result)
 }
 
-/// Queue one import per leading matrix of `source` into its record's plain
-/// view (`record_at`), completed in one batch: for a backend whose import
-/// entries write ordinary storage rather than a record table
-/// (`!AttestedImport::writes_records`).
+/// The import entries take an ordinary matrix view. Resolve the physical
+/// record for each matrix and queue all of them in a single submission.
 pub(crate) fn import_records(
     handle: &AttestedImport,
     charges: &seismic::Charges,
@@ -298,7 +349,7 @@ pub(crate) fn import_records(
     let transfer = |detail: String| SubmitError::Device(DeviceError::Transfer(detail));
     let view = import_view(extents)?;
     let source = shaped(source, &view, "source")?;
-    let mut batch = NativeTensorBatch::new(charges);
+    let mut batch = charges.device().batch();
     for index in 0..view[0] {
         let matrix = source
             .slice_leading(index, index + 1)
@@ -306,7 +357,10 @@ pub(crate) fn import_records(
         let record = record_at(index).map_err(transfer)?;
         enqueue_into(handle, &mut batch, &matrix, &record, None)?;
     }
-    batch.submit().and_then(|done| done.wait()).map_err(SubmitError::from_call)
+    batch
+        .submit_with_charges(charges)
+        .and_then(|done| done.wait())
+        .map_err(SubmitError::from_dispatch)
 }
 
 /// Import a whole banked expert stack (`[E, N, K]`) in bounded upload chunks
@@ -343,12 +397,8 @@ pub(crate) fn import_expert_ranges_bounded(
     let import_full = || -> Result<(), String> {
         let source = crate::resources::filled_import(weight, stored, charges)
             .map_err(|error| error.to_string())?;
-        if handle.writes_records() {
-            import_into(handle, charges, &source, records, None).map_err(|error| error.to_string())
-        } else {
-            import_records(handle, charges, &source, records.extents(), record_at)
-                .map_err(|error| error.to_string())
-        }
+        import_records(handle, charges, &source, records.extents(), record_at)
+            .map_err(|error| error.to_string())
     };
     let [experts, n, k] = import_view(&weight.shape).map_err(|error| error.to_string())?;
     if experts == 0 || !weight.slice.is_full() {
@@ -394,15 +444,10 @@ pub(crate) fn import_expert_ranges_bounded(
                 chunk_weight.descriptor.shape[0] = count;
                 let source = crate::resources::filled_import(&chunk_weight, &chunk_stored, charges)
                     .map_err(|error| error.to_string())?;
-                if handle.writes_records() {
-                    let dest = records
-                        .slice_leading(start, start + count)
-                        .map_err(|error| error.to_string())?;
-                    import_into(handle, charges, &source, &dest, None).map_err(|error| error.to_string())?;
-                } else {
-                    import_records(handle, charges, &source, &[count, n, k], &|i| record_at(start + i))
-                        .map_err(|error| error.to_string())?;
-                }
+                import_records(handle, charges, &source, &[count, n, k], &|i| {
+                    record_at(start + i)
+                })
+                .map_err(|error| error.to_string())?;
                 start += count;
             }
         }
@@ -473,17 +518,10 @@ pub(crate) fn import_expert_ranges_bounded(
                 &mut tail_upload
             };
             fill_chunk(upload, chunk_offset, chunk_len)?;
-            if handle.writes_records() {
-                let dest = records
-                    .slice_leading(start, start + count)
-                    .map_err(|error| error.to_string())?;
-                import_into(handle, charges, upload, &dest, None).map_err(|error| error.to_string())?;
-            } else {
-                import_records(handle, charges, upload, &[count, n, k], &|i| {
-                    record_at(start + i)
-                })
-                .map_err(|error| error.to_string())?;
-            }
+            import_records(handle, charges, upload, &[count, n, k], &|i| {
+                record_at(start + i)
+            })
+            .map_err(|error| error.to_string())?;
             start += count;
         }
     }
@@ -491,7 +529,9 @@ pub(crate) fn import_expert_ranges_bounded(
 }
 
 /// The entry that makes the packing bound of a weight `handle` imports.
-fn bound_entry(handle: &AttestedImport) -> Result<&NativeKernel<packing_bound::Entry>, SubmitError> {
+fn bound_entry(
+    handle: &AttestedImport,
+) -> Result<&FixedExactKernel<packing_bound::Entry>, SubmitError> {
     match handle {
         AttestedImport::Repack {
             bound: Some(bound), ..
@@ -531,7 +571,13 @@ fn shaped(tensor: &Tensor, view: &[u64; 3], role: &str) -> Result<Tensor, Submit
 #[cfg(test)]
 mod tests {
     use super::*;
-    use seismic::{BackendName, Element};
+    use seismic::{BackendName, Element, PrecisionContract};
+
+    // Expose any unwritten padding to the byte-for-byte repack checks.
+    fn poisoned_destination(charges: &seismic::Charges, element: Element, shape: &[u64]) -> Tensor {
+        let bytes = element.canonical_byte_len(shape).unwrap();
+        Tensor::from_host(charges, element, shape, &vec![0xa5; bytes as usize]).unwrap()
+    }
 
     #[test]
     fn staged_source_streams_the_exact_file_range() {
@@ -618,6 +664,205 @@ mod tests {
         assert!(import_view(&[]).is_err());
     }
 
+    #[test]
+    fn dense_import_places_converted_matrices_in_their_physical_records() {
+        let catalog = seismic::Devices::discover(&[]).unwrap();
+        let device = crate::test_support::open_backend(&catalog, BackendName::Cpu).unwrap();
+        let charges = seismic::Charges::tally(&device);
+        let kernel = device
+            .prepare_fixed_exact_kernel::<import_dense::Entry>(&import_dense::Spec {
+                e: Element::f32(),
+                u: Element::bf16(),
+                precision: PrecisionContract::Exact,
+            })
+            .unwrap();
+        let import = AttestedImport::Dense(kernel.into());
+        let values = (1..=12).map(|i| i as f32).collect::<Vec<_>>();
+        let source = Tensor::from_host(
+            &charges,
+            Element::f32(),
+            &[12],
+            &values
+                .iter()
+                .flat_map(|value| value.to_le_bytes())
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let records = [
+            Tensor::zeros(&charges, Element::bf16(), &[2, 3]).unwrap(),
+            Tensor::zeros(&charges, Element::bf16(), &[2, 3]).unwrap(),
+        ];
+        import_records(&import, &charges, &source, &[2, 2, 3], &|index| {
+            Ok(records[1 - index as usize].clone())
+        })
+        .unwrap();
+        for (record, values) in records.iter().rev().zip(values.chunks_exact(6)) {
+            let expected = values
+                .iter()
+                .flat_map(|value| ((value.to_bits() >> 16) as u16).to_le_bytes())
+                .collect::<Vec<_>>();
+            assert_eq!(record.read_to_host().unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn packing_bound_reads_the_repacked_destination_in_the_same_batch() {
+        let opt_catalog = seismic::Devices::discover(&[]).unwrap();
+        let opt_device = crate::test_support::open_backend(&opt_catalog, BackendName::Cpu).unwrap();
+        assert!(!opt_device.is_qualification());
+
+        let qual_catalog =
+            seismic::testing::discover_for_numerical_qualification(&[]).unwrap();
+        let qual_cpu = qual_catalog
+            .topology()
+            .executors()
+            .iter()
+            .find(|e| e.backend() == BackendName::Cpu)
+            .expect("CPU executor for qualification")
+            .id();
+        let qual_device =
+            seismic::testing::open_numerical_fixture(&qual_catalog, qual_cpu).unwrap();
+        assert!(qual_device.is_qualification());
+
+        for device in [opt_device, qual_device] {
+            let charges = seismic::Charges::tally(&device);
+            let e = Element::named("gguf_q4_0").unwrap();
+            let u = Element::stored("q4g32s", seismic::Layout::Rows32).unwrap();
+            let repack = device
+                .prepare_fixed_exact_kernel::<repack_weight::Entry>(&repack_weight::Spec {
+                    e,
+                    u,
+                    precision: PrecisionContract::Exact,
+                })
+                .unwrap();
+            let bound_kernel = device
+                .prepare_fixed_exact_kernel::<packing_bound::Entry>(&packing_bound::Spec {
+                    w: u,
+                    precision: PrecisionContract::Exact,
+                })
+                .unwrap();
+            let import = AttestedImport::Repack {
+                repack: repack.into(),
+                bound: Some(bound_kernel.into()),
+            };
+            // Q4_0 packets contain a unit f16 scale and 32 nibbles centred
+            // at 8. The first run's maximum is on row zero and the second
+            // run's maximum is on row one.
+            let mut bytes = Vec::new();
+            for packet in [0xf0, 0x88, 0x88, 0x00] {
+                bytes.extend_from_slice(&0x3c00_u16.to_le_bytes());
+                bytes.extend_from_slice(&[packet; 16]);
+            }
+            let source = Tensor::from_host(&charges, e, &[2, 64], &bytes).unwrap();
+            let resident = Tensor::zeros(&charges, u, &[2, 64]).unwrap();
+            let mut bound = Tensor::zeros(&charges, Element::f32(), &[2]).unwrap();
+            let (probe, _) =
+                import_into(&import, &charges, &source, &resident, Some(&mut bound)).unwrap();
+            let dims = &probe.bindings().known_dims;
+            assert_eq!([dims["B"], dims["N"], dims["K"]], [1, 2, 64]);
+            assert_eq!(
+                resident.read_to_host().unwrap(),
+                u.repack_host(e, &[2, 64], &bytes).unwrap(),
+            );
+            let expected = [16.0_f32 * (64.0 + 49.0), 32.0 * 64.0]
+                .into_iter()
+                .flat_map(f32::to_le_bytes)
+                .collect::<Vec<_>>();
+            assert_eq!(bound.read_to_host().unwrap(), expected);
+            if !device.is_qualification() {
+                assert!(device.qualification_receipt().is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn packing_bound_fixed_exact_runs_on_optimize_and_qualification_cpu() {
+        let opt_catalog = seismic::Devices::discover(&[]).unwrap();
+        let opt_device = crate::test_support::open_backend(&opt_catalog, BackendName::Cpu).unwrap();
+        assert!(!opt_device.is_qualification());
+
+        let qual_catalog =
+            seismic::testing::discover_for_numerical_qualification(&[]).unwrap();
+        let qual_cpu = qual_catalog
+            .topology()
+            .executors()
+            .iter()
+            .find(|e| e.backend() == BackendName::Cpu)
+            .expect("CPU executor for qualification")
+            .id();
+        let qual_device =
+            seismic::testing::open_numerical_fixture(&qual_catalog, qual_cpu).unwrap();
+        assert!(qual_device.is_qualification());
+
+        let e = Element::named("gguf_q4_0").unwrap();
+        let u = Element::stored("q4g32s", seismic::Layout::Rows32).unwrap();
+        let mut bytes = Vec::new();
+        for packet in [0xf0, 0x88, 0x88, 0x00] {
+            bytes.extend_from_slice(&0x3c00_u16.to_le_bytes());
+            bytes.extend_from_slice(&[packet; 16]);
+        }
+        let repacked = u.repack_host(e, &[2, 64], &bytes).unwrap();
+        let expected = [16.0_f32 * (64.0 + 49.0), 32.0 * 64.0]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect::<Vec<_>>();
+
+        // Negative control 1: non-Exact precision contract is structurally rejected.
+        assert!(opt_device
+            .prepare_fixed_exact_kernel::<packing_bound::Entry>(&packing_bound::Spec {
+                w: u,
+                precision: PrecisionContract::relative_rms(0.01).unwrap(),
+            })
+            .is_err());
+
+        // Negative control 2: ranked `prepare_kernel` (`CompiledKernel`) still enforces
+        // `SearchObjective::Optimize` + `authorize_selection` on an Optimize device.
+        {
+            let charges = seismic::Charges::tally(&opt_device);
+            let resident = Tensor::from_host(&charges, u, &[2, 64], &repacked).unwrap();
+            let mut bound = Tensor::zeros(&charges, Element::f32(), &[2]).unwrap();
+            let ranked = opt_device
+                .prepare_kernel::<packing_bound::Entry>(&packing_bound::Spec {
+                    w: u,
+                    precision: PrecisionContract::Exact,
+                })
+                .unwrap();
+            assert!(
+                ranked
+                    .dispatch_in_place(&packing_bound::Args {
+                        weight: &resident,
+                        bound: &mut bound,
+                    })
+                    .is_err(),
+                "ranked prepare_kernel::<packing_bound> must remain rejected by Optimize authorize_selection"
+            );
+        }
+
+        // Positive control: `prepare_fixed_exact_kernel` succeeds on BOTH Optimize
+        // and Qualification CPU devices and produces exact packing bounds.
+        for device in [opt_device, qual_device] {
+            let charges = seismic::Charges::tally(&device);
+            let resident = Tensor::from_host(&charges, u, &[2, 64], &repacked).unwrap();
+            let mut bound = Tensor::zeros(&charges, Element::f32(), &[2]).unwrap();
+            let fixed = device
+                .prepare_fixed_exact_kernel::<packing_bound::Entry>(&packing_bound::Spec {
+                    w: u,
+                    precision: PrecisionContract::Exact,
+                })
+                .unwrap();
+            fixed
+                .dispatch_in_place(&packing_bound::Args {
+                    weight: &resident,
+                    bound: &mut bound,
+                })
+                .unwrap();
+            assert_eq!(bound.read_to_host().unwrap(), expected);
+            if !device.is_qualification() {
+                assert!(device.qualification_receipt().is_none());
+            }
+        }
+    }
+
     /// A shaped packed import (flat source upload, model-shaped resident
     /// destination) in the Metal execution layout decodes exactly as the
     /// host reference of the registered conversion, including a row count
@@ -640,21 +885,16 @@ mod tests {
                 .collect::<Vec<_>>();
             let source =
                 Tensor::from_host(&charges, source_element, &[17 * 512], &source_bytes).unwrap();
-            // SAFETY: this import is a pure result that must write every
-            // physical byte, including packed padding.
-            let resident =
-                unsafe { Tensor::uninitialized(&charges, resident_element, &shape) }.unwrap();
-            let kernel = repack_weight::native_for_device_with(
-                &device,
-                repack_weight::Elements {
-                    E: source_element,
-                    U: resident_element,
-                },
-                &seismic::NativeSpecialization::new(),
-            )
-            .unwrap();
+            let resident = poisoned_destination(&charges, resident_element, &shape);
+            let kernel = device
+                .prepare_fixed_exact_kernel::<repack_weight::Entry>(&repack_weight::Spec {
+                    e: source_element,
+                    u: resident_element,
+                    precision: PrecisionContract::Exact,
+                })
+                .unwrap();
             let repack = AttestedImport::Repack {
-                repack: kernel,
+                repack: kernel.into(),
                 bound: None,
             };
             import_into(&repack, &charges, &source, &resident, None).unwrap();
@@ -762,19 +1002,16 @@ mod tests {
             slice: crate::mesh::AxisSlice::Full,
         };
         let source = crate::resources::filled_import(&weight, &stored, &charges).unwrap();
-        // SAFETY: the packed import writes every resident byte before readback.
-        let resident = unsafe { Tensor::uninitialized(&charges, resident_element, &shape) }.unwrap();
-        let kernel = repack_weight::native_for_device_with(
-            &device,
-            repack_weight::Elements {
-                E: source_element,
-                U: resident_element,
-            },
-            &seismic::NativeSpecialization::new(),
-        )
-        .unwrap();
+        let resident = poisoned_destination(&charges, resident_element, &shape);
+        let kernel = device
+            .prepare_fixed_exact_kernel::<repack_weight::Entry>(&repack_weight::Spec {
+                e: source_element,
+                u: resident_element,
+                precision: PrecisionContract::Exact,
+            })
+            .unwrap();
         let repack = AttestedImport::Repack {
-            repack: kernel,
+            repack: kernel.into(),
             bound: None,
         };
         import_into(&repack, &charges, &source, &resident, None).unwrap();
@@ -788,7 +1025,7 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn packed_and_dense_imports_share_one_native_batch() {
+    fn packed_and_dense_imports_share_one_batch() {
         let catalog = seismic::Devices::discover(&[]).unwrap();
         // Only a host with Metal runs it.
         if !crate::test_support::available(&catalog, BackendName::Metal) {
@@ -806,34 +1043,29 @@ mod tests {
             .into_iter()
             .flat_map(f32::to_le_bytes)
             .collect::<Vec<_>>();
-        let packed = Tensor::from_host(&charges, packed_element, &[17 * 512], &packed_bytes).unwrap();
+        let packed =
+            Tensor::from_host(&charges, packed_element, &[17 * 512], &packed_bytes).unwrap();
         let dense = Tensor::from_host(&charges, dense_element, &[4], &dense_bytes).unwrap();
-        // SAFETY: both import entries write their complete physical results.
-        let packed_result =
-            unsafe { Tensor::uninitialized(&charges, resident_element, &[17, 512]) }.unwrap();
-        let dense_result = unsafe { Tensor::uninitialized(&charges, dense_element, &[4]) }.unwrap();
-        let packed_kernel = repack_weight::native_for_device_with(
-            &device,
-            repack_weight::Elements {
-                E: packed_element,
-                U: resident_element,
-            },
-            &seismic::NativeSpecialization::new(),
-        )
-        .unwrap();
-        let dense_kernel = import_dense::native_for_device_with(
-            &device,
-            import_dense::Elements {
-                E: dense_element,
-                U: dense_element,
-            },
-            &seismic::NativeSpecialization::new(),
-        )
-        .unwrap();
-        let mut batch = NativeTensorBatch::new(&charges);
+        let packed_result = poisoned_destination(&charges, resident_element, &[17, 512]);
+        let dense_result = poisoned_destination(&charges, dense_element, &[4]);
+        let packed_kernel = device
+            .prepare_fixed_exact_kernel::<repack_weight::Entry>(&repack_weight::Spec {
+                e: packed_element,
+                u: resident_element,
+                precision: PrecisionContract::Exact,
+            })
+            .unwrap();
+        let dense_kernel = device
+            .prepare_fixed_exact_kernel::<import_dense::Entry>(&import_dense::Spec {
+                e: dense_element,
+                u: dense_element,
+                precision: PrecisionContract::Exact,
+            })
+            .unwrap();
+        let mut batch = device.batch();
         enqueue_into(
             &AttestedImport::Repack {
-                repack: packed_kernel,
+                repack: packed_kernel.into(),
                 bound: None,
             },
             &mut batch,
@@ -843,14 +1075,14 @@ mod tests {
         )
         .unwrap();
         enqueue_into(
-            &AttestedImport::Dense(dense_kernel),
+            &AttestedImport::Dense(dense_kernel.into()),
             &mut batch,
             &dense,
             &dense_result,
             None,
         )
         .unwrap();
-        batch.submit().unwrap().wait().unwrap();
+        batch.submit_with_charges(&charges).unwrap().wait().unwrap();
         assert_eq!(
             packed_result.read_to_host().unwrap(),
             resident_element

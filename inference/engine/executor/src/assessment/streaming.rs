@@ -206,6 +206,9 @@ mod tests {
     #[test]
     fn a_lone_first_back_is_taken_only_where_it_saves_more_than_its_pass() {
         let (costs, bf16) = (crate::assessment::fixtures::costs(), crate::assessment::format_of(seismic::Element::bf16()));
+        let crate::assessment::Priced::Measured(host_reads) = costs.host_reads() else {
+            panic!("fixture costs have measured host reads");
+        };
         let pass = ExpertPass::new(
             costs.rates(&[bf16], &[]),
             vec![(
@@ -213,8 +216,8 @@ mod tests {
                 vec![seismic::measure::pricing::Bytes { format: bf16, bytes: 3_000_000 }],
                 vec![seismic::measure::pricing::Flops { format: bf16, flops: 1 }],
             ); 2],
-            costs.host_reads(),
-        );
+            host_reads,
+        ).unwrap();
         let union = GroupUnion::new(4, 4, (0..64).map(|expert| (expert, 2)).collect());
         let unions = [&union, &union];
         let lines = lines(3_000_000, 2);

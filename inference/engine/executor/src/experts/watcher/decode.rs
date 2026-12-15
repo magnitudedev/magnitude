@@ -24,6 +24,7 @@
 //! ended and its record is claimed (`prefetch::Join`), so neither waits
 //! for the other.
 
+use crate::experts::layout::FileRequest;
 use super::{Shared, Step};
 use super::core::{At, Core, ReadTable, RoutingRecord};
 use super::prefetch::{self, Landings, Named, Naming, Posting, Prefetch, Reading};
@@ -34,7 +35,6 @@ use crate::experts::landing::{Answer, Source};
 use crate::experts::staging::{Staged, StagingPool};
 use crate::experts::{ExchangeTable, Words};
 use crate::planning::RegionWords;
-use magnitude_kernels::constants;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Instant;
@@ -54,7 +54,6 @@ pub(super) struct Serving<'a> {
 pub(super) fn fail(core: &Core, shared: &Shared, layer: usize, sequence: Step, reason: String) {
     shared.steps.fail(sequence, reason);
     core.layers[layer].file.answer(sequence, 0, true);
-    shared.transport.notify_decode_file_ready();
     shared.events().notify();
     shared.parks.settle();
 }
@@ -92,6 +91,18 @@ pub(super) struct Posted {
     choices: Vec<Option<usize>>,
     absent: Vec<usize>,
     read: Option<PostedRead>,
+    consumed: bool,
+}
+
+impl Drop for Posted {
+    fn drop(&mut self) {
+        if !self.consumed && !std::thread::panicking() {
+            panic!(
+                "Posted request (layer {}, step {}) dropped without being served or given up",
+                self.layer, self.sequence
+            );
+        }
+    }
 }
 
 /// The reads a look posted of a request's experts, all at one instant
@@ -159,6 +170,15 @@ impl Look {
         Some(sequence)
     }
 
+    /// Rewind `served[layer]` if a posted request could not be served (e.g.
+    /// `rehoming` started between `Look::look` and acquiring `Residency`) so
+    /// the next look after rehoming observes the request again.
+    pub(super) fn rewind(&mut self, layer: usize, sequence: Step) {
+        if self.served[layer] == sequence {
+            self.served[layer] = sequence.saturating_sub(1);
+        }
+    }
+
     /// Take each layer's next request where the device's requests are the
     /// host's to read (`Parks::decode_visible_end`: parked at a `Park`,
     /// waiting in kernels, or unified `DecodeFront` completed on a
@@ -166,6 +186,9 @@ impl Look {
     /// a request's reads are the step's critical path, and nothing of
     /// residency's stands before them.
     pub(super) fn look(&mut self, shared: &Shared, began: Began) -> Vec<Posted> {
+        if shared.is_rehoming() {
+            return Vec::new();
+        }
         let parked = shared.parks.parked();
         (0..self.layers.len())
             .filter_map(|layer| {
@@ -193,12 +216,12 @@ impl Look {
         // leave its choices unsourced: an invariant violation, which ends
         // serving (`Requests::serve`).
         assert_eq!(
-            watched.policy.load(constants::POLICY_RESOLVED as usize),
+            watched.policy.load(magnitude_kernels::entries::constants::POLICY_RESOLVED as usize),
             0,
             "step {sequence} requested the file at layer {layer}, whose experts cannot be absent"
         );
         let (file, experts, width) = (&watched.file, watched.experts, self.words.choices);
-        let count = file.load(sequence, 0, constants::FILE_COUNT);
+        let count = file.load(sequence, 0, FileRequest::COUNT);
         // The route requests at most the decode form's choices, each an
         // absent expert or -1 - a held one (routed.seismic).
         let count = usize::try_from(count)
@@ -208,11 +231,11 @@ impl Look {
         let mut absent: Vec<usize> = Vec::new();
         let mut choices = Vec::with_capacity(count);
         for choice in 0..count {
-            let entry = constants::FILE_ENTRY(choice as u64);
-            let word = file.load(sequence, 0, entry + constants::FILE_CHOICE);
+            let entry = FileRequest::entry(choice as u64);
+            let word = file.load(sequence, 0, entry + FileRequest::CHOICE);
             // No record is the step's until its landing writes it
             // (`parked_reads`).
-            file.store(sequence, 0, entry + constants::FILE_RECORD, -1);
+            file.store(sequence, 0, entry + FileRequest::RECORD, -1);
             match usize::try_from(word) {
                 Ok(expert) => {
                     assert!(expert < experts, "a request names expert {word} of {experts}");
@@ -260,7 +283,7 @@ impl Look {
                 .collect();
             PostedRead { landings, submitted }
         });
-        Posted { sequence, layer, noticed, choices, absent, read }
+        Posted { sequence, layer, noticed, choices, absent, read, consumed: false }
     }
 }
 
@@ -487,14 +510,25 @@ impl Posted {
     /// Give up this request's posted reads, serving having ended before
     /// residency served it ([`give_up`]); its choices are refused with the
     /// rest (`liveness::refuse`). Whether it posted any.
-    pub(super) fn give_up(self, core: &mut Core, prefetch: &Prefetch, shared: &Shared) -> bool {
-        let Some(PostedRead { landings, .. }) = self.read else {
+    pub(super) fn give_up(mut self, core: &mut Core, prefetch: &Prefetch, shared: &Shared) -> bool {
+        self.consumed = true;
+        let Some(PostedRead { landings, .. }) = self.read.take() else {
             return false;
         };
         for (expert, record, posting) in landings {
             give_up(core, prefetch, shared, (self.layer, expert), record, posting.ok());
         }
         true
+    }
+
+    fn take_parts(mut self) -> (Instant, Vec<Option<usize>>, Vec<usize>, Option<PostedRead>) {
+        self.consumed = true;
+        (
+            self.noticed,
+            std::mem::take(&mut self.choices),
+            std::mem::take(&mut self.absent),
+            self.read.take(),
+        )
     }
 }
 
@@ -694,7 +728,7 @@ impl Decode {
             posted.give_up(core, prefetch, shared);
             return;
         }
-        let Posted { noticed: started, choices, absent, read, .. } = posted;
+        let (started, choices, absent, read) = posted.take_parts();
         let point = at.point;
         let (layer, sequence) = (point.layer, point.sequence);
         let width = core.extents.words.choices;
@@ -708,18 +742,15 @@ impl Decode {
         let placer = core.extents.placer;
         // Each absent expert answers once, the last the slot.
         let pending = Arc::new(std::sync::atomic::AtomicUsize::new(absent.len()));
-        let failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let answer_of = |expert: usize| Answer {
             layer,
             file: file.clone(),
             sequence,
             choices: named(expert).collect(),
             pending: pending.clone(),
-            failed: failed.clone(),
             placer,
             steps: shared.steps.clone(),
             parks: shared.parks.clone(),
-            transport: shared.transport.clone(),
         };
         let naming = Naming { layer, sequence, named: started };
         // Each absent expert's landing: the look's read, a read ahead's,

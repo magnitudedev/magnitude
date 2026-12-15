@@ -415,38 +415,99 @@ impl AcceptanceProfile {
     ///    or `prior_stand` at depth 1 when no verify depth-1 rate is measured yet.
     /// 2. This generation's single-settlement [`PassOutcomeTracker`] per-depth
     ///    empirical conditional rate (`matched / judged`).
-    /// 3. For any deeper unmeasured depth, carries forward the last measured
-    ///    shallower conditional rate (`1.0` before any depth is measured),
-    ///    matching `magnitude_cost_model::Regime::verify_emitted`.
+    /// 3. Carry the most recent measured conditional rate into deeper
+    ///    unmeasured slots as a projection. A missing first rate has no anchor.
     pub fn from_empirical(
         len: usize,
         prior_accepts: Option<&[Option<f64>]>,
         prior_stand: Option<f64>,
         tracker: &PassOutcomeTracker,
-    ) -> Self {
-        let mut bound = 1.0f64;
+    ) -> Option<Self> {
+        let rate = |x: &f64| (0.0..=1.0).contains(x);
+        let mut anchor = None;
         let mut cond = Vec::with_capacity(len);
         for idx in 0..len {
-            let depth = idx + 1;
-            let measured = prior_accepts
-                .and_then(|accepts| accepts.get(idx).copied().flatten())
-                .or(if idx == 0 { prior_stand } else { None })
-                .or_else(|| tracker.conditional_rate(depth));
-            let p = match measured {
-                Some(rate) => {
-                    let clamped = if rate.is_finite() {
-                        rate.clamp(0.0, 1.0)
-                    } else {
-                        0.0
-                    };
-                    bound = clamped;
-                    clamped
-                }
-                None => bound,
-            };
-            cond.push(p);
+            anchor = prior_accepts
+                .and_then(|rates| rates.get(idx).copied().flatten())
+                .filter(rate)
+                .or_else(|| prior_stand.filter(|p| idx == 0 && rate(p)))
+                .or_else(|| tracker.conditional_rate(idx + 1))
+                .or(anchor);
+            cond.push(anchor?);
         }
-        Self::Conditional(cond)
+        Some(Self::Conditional(cond))
+    }
+}
+
+/// Causal provenance of an [`AcceptanceProfile`]: distinguishes observed
+/// empirical survival from an explicitly authorized prior so an uncalibrated
+/// fallback (such as an all-ones vector) can never silently stand in for
+/// observed survival.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum AcceptanceBasis {
+    /// Backed by empirical verification observations (or calibrated online means).
+    Observed,
+    /// Explicitly authorized structural or exploration prior. Never establishes
+    /// observed survival.
+    AuthorizedPrior,
+}
+
+/// An [`AcceptanceProfile`] paired with its explicit causal [`AcceptanceBasis`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct CausalAcceptance {
+    pub profile: AcceptanceProfile,
+    pub basis: AcceptanceBasis,
+}
+
+impl CausalAcceptance {
+    /// Construct an observed survival profile backed by empirical measurements.
+    pub fn observed(profile: AcceptanceProfile) -> Self {
+        Self {
+            profile,
+            basis: AcceptanceBasis::Observed,
+        }
+    }
+
+    /// Construct an explicitly authorized prior profile (never establishes
+    /// observed survival).
+    pub fn authorized_prior(profile: AcceptanceProfile) -> Self {
+        Self {
+            profile,
+            basis: AcceptanceBasis::AuthorizedPrior,
+        }
+    }
+
+    /// Build an observed [`CausalAcceptance`] from empirical runtime data.
+    /// Returns `None` when no observed anchor exists (refusing to fabricate an
+    /// uncalibrated all-ones fallback).
+    pub fn from_empirical(
+        len: usize,
+        prior_accepts: Option<&[Option<f64>]>,
+        prior_stand: Option<f64>,
+        tracker: &PassOutcomeTracker,
+    ) -> Option<Self> {
+        AcceptanceProfile::from_empirical(len, prior_accepts, prior_stand, tracker)
+            .map(Self::observed)
+    }
+
+    pub fn is_observed(&self) -> bool {
+        self.basis == AcceptanceBasis::Observed
+    }
+
+    pub fn is_prior(&self) -> bool {
+        self.basis == AcceptanceBasis::AuthorizedPrior
+    }
+
+    pub fn cumulative_survival(&self) -> Vec<f64> {
+        self.profile.cumulative_survival()
+    }
+
+    pub fn len(&self) -> usize {
+        self.profile.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.profile.is_empty()
     }
 }
 
@@ -763,60 +824,50 @@ pub struct PassCostModel {
 }
 
 impl PassCostModel {
-    /// Build a real measured [`PassCostModel`] from a live [`StreamedVerifyPrior`]
-    /// snapshot produced by `ExecutorDomain::streamed_verify_prior`:
-    /// - `compute.by_rows`: live resident compute `C(1 + m)` (`compute_seconds`,
-    ///   falling back to `verify_seconds` if a fixture omitted `compute_seconds`).
-    /// - `io`: live compulsory demand I/O `I/O(k)` (`io_seconds`) and trailing
-    ///   front waste (`front_waste_per_row`), both in seconds (`*_per_miss = 1.0`).
-    /// - `front_credit`: multi-row diminishing stall savings per front row
-    ///   (`front_stall_saved_by_row`, or derived via
-    ///   `magnitude_cost_model::diminishing_front_stall_saved` from
-    ///   `front_stall_saved_per_row` when the per-row vector is absent), less
-    ///   `carryover_covered_by_front`. Gated ONLY on actual exposed future
-    ///   stall (NOT on `io > compute`), so both path-bound (`D > C`) and
-    ///   compute-heavier UMA (`0 < D < C`, e.g. Sparky GB10 paying synchronous
-    ///   SSD stall) credit `F` whenever `S * saved > ΔC + waste`, while pure
-    ///   resident / zero-stall GPU-bound regimes (`saved == 0`) still get `F = 0`.
-    /// - `verify_host_overhead_seconds`: measured host turn after a verify pass.
-    pub fn from_streamed_prior(prior: &StreamedVerifyPrior) -> Self {
-        let by_rows = if !prior.compute_seconds.is_empty() {
-            prior.compute_seconds.clone()
-        } else if !prior.verify_seconds.is_empty() {
-            prior.verify_seconds.clone()
-        } else {
-            vec![1.0]
-        };
-        let exact_row_misses = prior.io_seconds.first().copied().unwrap_or(0.0).max(0.0);
+    /// Project a pass from a streamed regime. The executor supplies modeled
+    /// costs, including any known turn overhead. Neither a zero overhead nor
+    /// an empty carryover trace establishes an observed zero. A total-only
+    /// curve cannot justify moving speculative traffic into compute slack.
+    pub fn from_streamed_prior(prior: &StreamedVerifyPrior) -> Option<Self> {
+        if !Self::supports_prior(prior) {
+            return None;
+        }
+        // A total-only curve prices the whole launch. Without a compute/I/O
+        // split it cannot also authorize hiding future work behind compute.
+        if prior.compute_seconds.is_empty() || prior.io_seconds.is_empty() {
+            return Some(Self::launch_curve(
+                prior.verify_seconds.clone(),
+                prior.verify_host_overhead_seconds,
+                prior.verify_host_overhead_per_step_seconds,
+            ));
+        }
+        let by_rows = prior.compute_seconds.clone();
+        let exact_row_misses = prior.io_seconds[0];
         let verify_marginal_misses: Vec<f64> = prior
             .io_seconds
             .windows(2)
             .map(|w| (w[1] - w[0]).max(0.0))
             .collect();
-        let has_io = exact_row_misses > 0.0
-            || verify_marginal_misses.iter().any(|&m| m > 0.0);
+        let has_io = exact_row_misses > 0.0 || verify_marginal_misses.iter().any(|&m| m > 0.0);
         let has_tail_waste = prior.front_waste_per_row.iter().any(|&w| w > 0.0);
-        let max_front_cap = magnitude_executor::CHAINED_ROWS.saturating_sub(1);
+        // Credit only as many rows as have a corresponding waste estimate.
+        let max_front_cap = prior
+            .front_waste_per_row
+            .len()
+            .min(magnitude_executor::CHAINED_ROWS.saturating_sub(1));
         let exposed_future_wait_by_front: Vec<f64> = if !prior.front_stall_saved_by_row.is_empty() {
             prior
                 .front_stall_saved_by_row
                 .iter()
                 .take(max_front_cap)
-                .map(|&s| if s.is_finite() { s.max(0.0) } else { 0.0 })
+                .copied()
                 .collect()
-        } else if prior.front_stall_saved_per_row > 0.0 {
-            let max_front = prior
-                .front_waste_per_row
-                .len()
-                .max(by_rows.len().saturating_sub(1))
-                .clamp(1, max_front_cap);
-            let c_step = by_rows.first().copied().unwrap_or(0.0).max(0.0);
-            let total_exposed = exact_row_misses.max(prior.front_stall_saved_per_row);
+        } else if prior.front_stall_saved_per_row > 0.0 && max_front_cap > 0 {
             magnitude_cost_model::pipeline_front_stall_saved(
-                total_exposed,
-                if c_step > 0.0 { c_step } else { prior.front_stall_saved_per_row },
+                exact_row_misses.max(prior.front_stall_saved_per_row),
+                by_rows[0],
                 &[],
-                max_front,
+                max_front_cap,
             )
         } else {
             Vec::new()
@@ -827,7 +878,7 @@ impl PassCostModel {
                 .carryover_covered_by_front
                 .iter()
                 .take(exposed_future_wait_by_front.len())
-                .map(|&c| if c.is_finite() { c.max(0.0) } else { 0.0 })
+                .copied()
                 .collect();
             FrontCreditModel {
                 exposed_future_wait_by_front,
@@ -836,7 +887,7 @@ impl PassCostModel {
         } else {
             FrontCreditModel::default()
         };
-        Self {
+        Some(Self {
             compute: ComputePricing { by_rows },
             io: RowMissPricing::ExpectedRates {
                 exact_row_misses,
@@ -848,31 +899,90 @@ impl PassCostModel {
                 ddr_contention_seconds_per_miss: 0.0,
             },
             front_credit,
-            verify_host_overhead_seconds: prior.verify_host_overhead_seconds.max(0.0),
-            verify_host_overhead_per_step_seconds: prior.verify_host_overhead_per_step_seconds.max(0.0),
+            verify_host_overhead_seconds: prior.verify_host_overhead_seconds,
+            verify_host_overhead_per_step_seconds: prior.verify_host_overhead_per_step_seconds,
             non_verify_host_overhead_seconds: 0.0,
-        }
+        })
+    }
+
+    pub(crate) fn supports_prior(prior: &StreamedVerifyPrior) -> bool {
+        let split = !prior.compute_seconds.is_empty() && !prior.io_seconds.is_empty();
+        (split || !prior.verify_seconds.is_empty())
+            && prior
+                .compute_seconds
+                .iter()
+                .chain(&prior.verify_seconds)
+                .all(|&s| s.is_finite() && s > 0.0)
+            && prior
+                .io_seconds
+                .iter()
+                .chain(&prior.front_waste_per_row)
+                .chain(&prior.front_stall_saved_by_row)
+                .chain(&prior.carryover_covered_by_front)
+                .copied()
+                .chain([
+                    prior.front_stall_saved_per_row,
+                    prior.verify_host_overhead_seconds,
+                    prior.verify_host_overhead_per_step_seconds,
+                ])
+                .all(|s| s.is_finite() && s >= 0.0)
     }
 
     /// Build a resident/analytical [`PassCostModel`] from a load's [`LaunchPrices`]
     /// snapshot for `1..=max_rows` rows at context `depth`.
+    ///
+    /// Populates `compute.by_rows` strictly from pure `device_seconds` and
+    /// `verify_host_overhead_seconds` / `non_verify_host_overhead_seconds`
+    /// strictly from `host_round_trip_seconds` so `step_round_trip` is charged
+    /// exactly once per pass rather than double-counted.
     pub fn from_launch_prices(prices: &LaunchPrices, max_rows: usize, depth: u32) -> Option<Self> {
         let cap = max_rows.max(1);
         let banked = prices.is_banked();
+        let select = |b: magnitude_cost_model::launch::FormTimingBreakdown| {
+            if banked { b.streamed } else { b.resident }
+        };
         let mut by_rows = Vec::with_capacity(cap);
-        for rows in 1..=cap {
-            let secs = if rows == 1 {
-                prices.plain_seconds(1, depth).ok()
-            } else {
-                prices.verify_seconds(1, rows as u32, depth).ok()
-            }
-            .map(|f| if banked { f.streamed } else { f.resident })?;
-            if !secs.is_finite() || secs <= 0.0 {
+        let plain = select(prices.plain_breakdown(1, depth).ok()?);
+        if !plain.device_seconds.is_finite()
+            || plain.device_seconds <= 0.0
+            || !plain.host_round_trip_seconds.is_finite()
+            || plain.host_round_trip_seconds < 0.0
+        {
+            return None;
+        }
+        by_rows.push(plain.device_seconds);
+        let mut verify_host_overhead = None;
+        for rows in 2..=cap {
+            let verify = select(prices.verify_breakdown(1, rows as u32, depth).ok()?);
+            if !verify.device_seconds.is_finite()
+                || verify.device_seconds <= 0.0
+                || !verify.host_round_trip_seconds.is_finite()
+                || verify.host_round_trip_seconds < 0.0
+            {
                 return None;
             }
-            by_rows.push(secs);
+            by_rows.push(verify.device_seconds);
+            verify_host_overhead.get_or_insert(verify.host_round_trip_seconds);
         }
-        Some(Self {
+        let verify_host_overhead_seconds = match verify_host_overhead {
+            Some(overhead) => overhead,
+            None => {
+                let verify1 = select(prices.verify_breakdown(1, 1, depth).ok()?);
+                if !verify1.host_round_trip_seconds.is_finite()
+                    || verify1.host_round_trip_seconds < 0.0
+                {
+                    return None;
+                }
+                verify1.host_round_trip_seconds
+            }
+        };
+        let mut model = Self::launch_curve(by_rows, verify_host_overhead_seconds, 0.0);
+        model.non_verify_host_overhead_seconds = plain.host_round_trip_seconds;
+        Some(model)
+    }
+
+    pub(crate) fn launch_curve(by_rows: Vec<f64>, fixed: f64, per_step: f64) -> Self {
+        Self {
             compute: ComputePricing { by_rows },
             io: RowMissPricing::ExpectedRates {
                 exact_row_misses: 0.0,
@@ -884,34 +994,15 @@ impl PassCostModel {
                 ddr_contention_seconds_per_miss: 0.0,
             },
             front_credit: FrontCreditModel::default(),
-            verify_host_overhead_seconds: prices.step_round_trip_seconds().max(0.0),
-            verify_host_overhead_per_step_seconds: 0.0,
-            non_verify_host_overhead_seconds: 0.0,
-        })
-    }
-
-    /// Unpriced unit-compute model used only when no runtime [`StreamedVerifyPrior`]
-    /// or [`LaunchPrices`] has been observed (e.g. isolated unit tests without an
-    /// executor domain).
-    pub fn unit_compute(max_rows: usize) -> Self {
-        Self {
-            compute: ComputePricing {
-                by_rows: vec![1.0; max_rows.max(1)],
-            },
-            io: RowMissPricing::ExpectedRates {
-                exact_row_misses: 0.0,
-                verify_marginal_misses: Vec::new(),
-                front_tail_misses: Vec::new(),
-                demand_seconds_per_miss: 0.0,
-                speculative_seconds_per_miss: 0.0,
-                displacement_seconds_per_miss: 0.0,
-                ddr_contention_seconds_per_miss: 0.0,
-            },
-            front_credit: FrontCreditModel::default(),
-            verify_host_overhead_seconds: 0.0,
-            verify_host_overhead_per_step_seconds: 0.0,
+            verify_host_overhead_seconds: fixed,
+            verify_host_overhead_per_step_seconds: per_step,
             non_verify_host_overhead_seconds: 0.0,
         }
+    }
+
+    #[cfg(test)]
+    pub fn unit_compute(max_rows: usize) -> Self {
+        Self::launch_curve(vec![1.0; max_rows.max(1)], 0.0, 0.0)
     }
 }
 
@@ -934,7 +1025,7 @@ pub struct PassPricing {
     pub host_overhead_seconds: f64,
     /// Useful future-wait credit from `F` beyond carryover (0 when suppressed by rejection/EOS).
     pub front_credit_seconds: f64,
-    /// Net effective round seconds (`>= 1e-9`).
+    /// Net effective round seconds.
     pub total_round_seconds: f64,
     /// Expected tokens committed by this pass (`1 + Σ_{j=0..K} S_j`; `F` emits 0 tokens).
     pub expected_tokens: f64,
@@ -968,7 +1059,7 @@ pub struct DraftBudgetPlan {
 /// - `generated` may strictly exceed `verify + front` (unused proposals still
 ///   paid `pricing.draft_seconds`).
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct DecodePassPlan {
+pub struct DecodePassPlan<P = PassPricing> {
     pub pass_id: PassId,
     /// Actual proposals generated (`actual G`).
     pub generated: usize,
@@ -981,11 +1072,23 @@ pub struct DecodePassPlan {
     pub idle_front: usize,
     /// Reserved row capacity granted to this request (`>= 1 + K + F + idle_front`).
     pub reserved_capacity: usize,
-    /// Full cost breakdown for this sealed plan.
-    pub pricing: PassPricing,
+    /// Scored decisions own their quote. Execution can also honor an unpriced grant.
+    pub pricing: P,
 }
 
-impl DecodePassPlan {
+impl<P> DecodePassPlan<P> {
+    pub(crate) fn map_pricing<T>(self, map: impl FnOnce(P) -> T) -> DecodePassPlan<T> {
+        DecodePassPlan {
+            pass_id: self.pass_id,
+            generated: self.generated,
+            verify: self.verify,
+            front: self.front,
+            idle_front: self.idle_front,
+            reserved_capacity: self.reserved_capacity,
+            pricing: map(self.pricing),
+        }
+    }
+
     /// Total physical rows executed by this pass (`1 + K + F + idle_front`).
     pub const fn total_rows(&self) -> usize {
         1 + self.verify + self.front + self.idle_front
@@ -1047,6 +1150,40 @@ impl DecodePassPlan {
 /// Single-owner scorer for both Decision Time 1 (pre-draft `G`) and Decision
 /// Time 2 (post-proposal `(K, F)`).
 pub struct DecodePassScorer;
+
+// Retain all equal-rate alternatives until the resource objective is applied.
+struct RateLeaders<T> {
+    best_rate: f64,
+    first: Option<T>,
+    ties: Vec<T>,
+}
+
+impl<T> RateLeaders<T> {
+    fn new() -> Self {
+        Self {
+            best_rate: f64::NEG_INFINITY,
+            first: None,
+            ties: Vec::new(),
+        }
+    }
+
+    fn offer(&mut self, rate: f64, candidate: T) {
+        assert!(rate.is_finite() && rate >= 0.0);
+        if self.first.is_none() || rate > self.best_rate {
+            self.best_rate = rate;
+            self.first = Some(candidate);
+            self.ties.clear();
+        } else if rate == self.best_rate {
+            self.ties.push(candidate);
+        }
+    }
+
+    fn least<K: Ord>(self, resources: impl Fn(&T) -> K) -> Option<T> {
+        std::iter::once(self.first?)
+            .chain(self.ties)
+            .min_by_key(resources)
+    }
+}
 
 impl DecodePassScorer {
     /// Score a single `(G, K, F)` candidate under the exact pricing contract.
@@ -1125,11 +1262,13 @@ impl DecodePassScorer {
         let unhidden_future_wait =
             (total_exposed_wait.min(path_slack) - front_credit_seconds).max(0.0);
         let effective_pass = pass_body + unhidden_future_wait;
-        let total_round_seconds = (draft_seconds + effective_pass).max(1e-9);
+        let total_round_seconds = draft_seconds + effective_pass;
         // Only the exact row + `K` acceptable rows within `effective_verify_horizon()`
         // (`remaining_tokens.min(eos_at)`) can emit tokens; `F` and `idle_front` emit 0.
         let effective_k = k.min(horizon.effective_verify_horizon());
         let expected_tokens = 1.0 + cum_survival.iter().take(effective_k).copied().sum::<f64>();
+        assert!(total_round_seconds.is_finite() && total_round_seconds > 0.0,
+            "a scored pass needs positive finite duration");
         let rate_tps = expected_tokens / total_round_seconds;
         PassPricing {
             draft_seconds,
@@ -1146,43 +1285,36 @@ impl DecodePassScorer {
         }
     }
 
-    /// Choose the best `(K, F)` for a fixed `actual_g`, `draft_seconds`, and
-    /// `reserved_capacity` (`>= 1`), enforcing `0 <= K + F <= actual_g`,
+    /// Choose the best `(K, F)` for a fixed `actual_g`, `draft_seconds`,
+    /// and `reserved_capacity` (`>= 1`), enforcing `0 <= K + F <= actual_g`,
     /// `K <= horizon.effective_verify_horizon()`, and `1 + K + F <= reserved_capacity`.
     fn best_kf(
         actual_g: usize,
         draft_seconds: f64,
         reserved_capacity: usize,
-        cum_survival: &[f64],
+        acceptance: &AcceptanceProfile,
         horizon: HorizonLimits,
         costs: &PassCostModel,
-    ) -> (usize, usize, PassPricing) {
+    ) -> Result<(usize, usize, PassPricing), String> {
         let max_extra = actual_g.min(reserved_capacity.saturating_sub(1));
         let max_k = max_extra.min(horizon.effective_verify_horizon());
-        let mut best: Option<(usize, usize, PassPricing)> = None;
+        let cum_survival = acceptance.cumulative_survival();
+        let mut best = RateLeaders::new();
         for k in 0..=max_k {
             for f in 0..=(max_extra - k) {
-                let pricing =
-                    Self::score_candidate(draft_seconds, k, f, cum_survival, horizon, costs);
-                let better = match best {
-                    None => true,
-                    Some((bk, bf, bp)) => {
-                        if pricing.rate_tps > bp.rate_tps + 1e-12 {
-                            true
-                        } else if (pricing.rate_tps - bp.rate_tps).abs() <= 1e-12 {
-                            // Tie-break: fewer total rows, then smaller F, then smaller K.
-                            (k + f, f, k) < (bk + bf, bf, bk)
-                        } else {
-                            false
-                        }
-                    }
-                };
-                if better {
-                    best = Some((k, f, pricing));
-                }
+                let pricing = Self::score_candidate(
+                    draft_seconds,
+                    k,
+                    f,
+                    &cum_survival,
+                    horizon,
+                    costs,
+                );
+                best.offer(pricing.rate_tps, (k, f, pricing));
             }
         }
-        best.expect("at least (0, 0) is always feasible")
+        best.least(|(k, f, _)| (*k + *f, *f))
+            .ok_or_else(|| "no offered verification width fits the grant and horizon".into())
     }
 
     /// Choose the best `(K, F)` restricted to `allowed_k` using the single
@@ -1262,6 +1394,44 @@ impl DecodePassScorer {
         )
     }
 
+    /// Causal unchained seal entrypoint requiring an explicit [`CausalAcceptance`]
+    /// basis (`Observed` vs `AuthorizedPrior`).
+    ///
+    /// When `acceptance.basis == AcceptanceBasis::AuthorizedPrior` and
+    /// `allow_prior_front_credit == false` (e.g. an exploration ceiling prior),
+    /// speculative front-row credit is suppressed (`effective_max_front = 0`) so
+    /// an unobserved prior can never fabricate future-wait front credit.
+    #[allow(clippy::too_many_arguments)]
+    pub fn seal_causal_unchained_plan_on_widths(
+        pass_id: PassId,
+        actual_generated: usize,
+        draft_seconds_paid: f64,
+        reserved_capacity: usize,
+        allowed_k: impl IntoIterator<Item = usize>,
+        max_front: usize,
+        acceptance: &CausalAcceptance,
+        allow_prior_front_credit: bool,
+        horizon: HorizonLimits,
+        costs: &PassCostModel,
+    ) -> Result<DecodePassPlan, String> {
+        let effective_max_front = match acceptance.basis {
+            AcceptanceBasis::Observed => max_front,
+            AcceptanceBasis::AuthorizedPrior if allow_prior_front_credit => max_front,
+            AcceptanceBasis::AuthorizedPrior => 0,
+        };
+        Self::seal_unchained_plan_on_widths(
+            pass_id,
+            actual_generated,
+            draft_seconds_paid,
+            reserved_capacity,
+            allowed_k,
+            effective_max_front,
+            &acceptance.profile,
+            horizon,
+            costs,
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn seal_plan_on_widths_inner(
         pass_id: PassId,
@@ -1287,25 +1457,7 @@ impl DecodePassScorer {
             .exposed_future_wait_by_front
             .iter()
             .any(|&s| s > 0.0);
-        let mut best: Option<(usize, usize, PassPricing)> = None;
-        let mut consider = |k: usize, f: usize| {
-            let pricing = Self::score_candidate(draft_seconds_paid, k, f, &cum, horizon, costs);
-            let better = match best {
-                None => true,
-                Some((bk, bf, bp)) => {
-                    if pricing.rate_tps > bp.rate_tps + 1e-12 {
-                        true
-                    } else if (pricing.rate_tps - bp.rate_tps).abs() <= 1e-12 {
-                        (k + f, f, k) < (bk + bf, bf, bk)
-                    } else {
-                        false
-                    }
-                }
-            };
-            if better {
-                best = Some((k, f, pricing));
-            }
-        };
+        let mut legal_pairs = BTreeSet::new();
         for w in allowed_k {
             if w <= max_k {
                 let max_f = match unchained_max_front {
@@ -1321,7 +1473,7 @@ impl DecodePassScorer {
                     None => max_extra - w,
                 };
                 for f in 0..=max_f {
-                    consider(w, f);
+                    legal_pairs.insert((w, f));
                 }
             }
             // When trailing front rows are enabled and carry positive future-wait
@@ -1340,19 +1492,30 @@ impl DecodePassScorer {
                     for f in 1..=max_split_f {
                         let k = w - f;
                         if k <= max_k {
-                            consider(k, f);
+                            legal_pairs.insert((k, f));
                         }
                     }
                 }
             }
         }
-        let (verify, front, pricing) = best.unwrap_or_else(|| {
-            (
-                0,
-                0,
-                Self::score_candidate(draft_seconds_paid, 0, 0, &cum, horizon, costs),
-            )
-        });
+        if legal_pairs.is_empty() {
+            return Err("no offered verification width fits the grant and horizon".into());
+        }
+        let mut best = RateLeaders::new();
+        for (k, f) in legal_pairs {
+            let pricing = Self::score_candidate(
+                draft_seconds_paid,
+                k,
+                f,
+                &cum,
+                horizon,
+                costs,
+            );
+            best.offer(pricing.rate_tps, (k, f, pricing));
+        }
+        let (verify, front, pricing) = best
+            .least(|(k, f, _)| (*k + *f, *f))
+            .ok_or_else(|| "no offered verification width fits the grant and horizon".to_owned())?;
         Ok(DecodePassPlan {
             pass_id,
             generated: actual_generated,
@@ -1381,13 +1544,18 @@ impl DecodePassScorer {
         // `G` may exceed `K + F` (e.g. a fixed block drafter `G = 8` under a
         // 4-row verify offer `K = 3`), so enumerate all drafter-feasible `G`
         // while `best_kf` enforces `1 + K + F <= offered_capacity`.
-        let cum = population_acceptance.cumulative_survival();
         let feasible = drafter.feasible_widths(usize::MAX);
-        let mut best: Option<DraftBudgetPlan> = None;
+        let mut best = RateLeaders::new();
         for g in feasible {
             let draft_seconds = drafter.draft_seconds(g);
-            let (k, f, pricing) =
-                Self::best_kf(g, draft_seconds, offered_capacity, &cum, horizon, costs);
+            let (k, f, pricing) = Self::best_kf(
+                g,
+                draft_seconds,
+                offered_capacity,
+                population_acceptance,
+                horizon,
+                costs,
+            )?;
             let candidate = DraftBudgetPlan {
                 pass_id,
                 generated: g,
@@ -1397,30 +1565,11 @@ impl DecodePassScorer {
                 projected_front: f,
                 projected_pricing: pricing,
             };
-            let better = match best {
-                None => true,
-                Some(prev) => {
-                    if candidate.projected_pricing.rate_tps
-                        > prev.projected_pricing.rate_tps + 1e-12
-                    {
-                        true
-                    } else if (candidate.projected_pricing.rate_tps
-                        - prev.projected_pricing.rate_tps)
-                        .abs()
-                        <= 1e-12
-                    {
-                        (candidate.generated, candidate.projected_front, candidate.projected_verify)
-                            < (prev.generated, prev.projected_front, prev.projected_verify)
-                    } else {
-                        false
-                    }
-                }
-            };
-            if better {
-                best = Some(candidate);
-            }
+            best.offer(candidate.projected_pricing.rate_tps, candidate);
         }
-        best.ok_or_else(|| "no feasible generation budget".into())
+        // Equal throughput needs no extra proposals, target rows or speculative tail.
+        best.least(|p| (p.generated, p.projected_verify + p.projected_front, p.projected_front))
+            .ok_or_else(|| "no feasible generation budget".into())
     }
 
     /// **Decision Time 2 (Post-Proposal, Post-Grant):** once `actual_generated`
@@ -1444,15 +1593,14 @@ impl DecodePassScorer {
         if reserved_capacity == 0 {
             return Err("reserved capacity must be at least 1 (the exact row)".into());
         }
-        let cum = proposal_acceptance.cumulative_survival();
         let (verify, front, pricing) = Self::best_kf(
             actual_generated,
             draft_seconds_paid,
             reserved_capacity,
-            &cum,
+            proposal_acceptance,
             horizon,
             costs,
-        );
+        )?;
         debug_assert!(verify + front <= actual_generated);
         debug_assert!(1 + verify + front <= reserved_capacity);
         Ok(DecodePassPlan {
@@ -1567,7 +1715,7 @@ pub fn seal_batch_plans(
         // Evaluate multi-row steps `1..=(desired[idx] - reserved[idx]).min(remaining)`
         // by gain-per-row so a zero-marginal plateau (e.g. verify overhead at K=1
         // paid off at K=2..3) never prematurely halts batch allocation.
-        let mut best_step: Option<(usize, usize, f64, f64)> = None;
+        let mut steps = RateLeaders::new();
         for (idx, c) in admitted.iter().enumerate() {
             let max_step = desired[idx].saturating_sub(reserved[idx]).min(remaining);
             if max_step == 0 {
@@ -1585,18 +1733,14 @@ pub fn seal_batch_plans(
                 )?;
                 let gain = next_plan.pricing.rate_tps - current_rate[idx];
                 let gain_per_row = gain / step as f64;
-                if gain > 0.0
-                    && best_step.is_none_or(|(bidx, bstep, bgpr, _)| {
-                        gain_per_row > bgpr + 1e-12
-                            || ((gain_per_row - bgpr).abs() <= 1e-12
-                                && (step, reserved[idx]) < (bstep, reserved[bidx]))
-                    })
-                {
-                    best_step = Some((idx, step, gain_per_row, next_plan.pricing.rate_tps));
+                if gain > 0.0 {
+                    steps.offer(gain_per_row, (idx, step, next_plan.pricing.rate_tps));
                 }
             }
         }
-        let Some((winner, step, _, new_rate)) = best_step else {
+        // Smaller grants preserve shared capacity. At the same cost serve the
+        // request with fewer rows first, then preserve scheduler order.
+        let Some((winner, step, new_rate)) = steps.least(|&(idx, step, _)| (step, reserved[idx])) else {
             break;
         };
         reserved[winner] += step;
@@ -1693,7 +1837,7 @@ impl PassOutcome {
     /// `1 + K` target samples (same committed prefix as `F = 0`, plus
     /// separately judged verify and front branch predictions).
     pub fn from_samples(
-        plan: &DecodePassPlan,
+        plan: &DecodePassPlan<impl Sized>,
         proposals: &[TokenId],
         samples: &[TokenId],
         stops: &BTreeSet<TokenId>,
@@ -1763,7 +1907,7 @@ impl PassOutcome {
     }
 
     /// Build a discarded outcome for a cancelled/aborted pass.
-    pub fn discarded(pass_id: PassId, plan: Option<&DecodePassPlan>, proposals: &[TokenId]) -> Self {
+    pub fn discarded(pass_id: PassId, plan: Option<&DecodePassPlan<()>>, proposals: &[TokenId]) -> Self {
         let mut branches = Vec::new();
         if let Some(plan) = plan {
             let used = (plan.verify + plan.front).min(proposals.len());
@@ -1790,7 +1934,7 @@ impl PassOutcome {
 
 #[derive(Clone, Debug)]
 struct PendingPass {
-    plan: DecodePassPlan,
+    plan: DecodePassPlan<()>,
     proposals: Vec<TokenId>,
     completed: bool,
 }
@@ -1831,7 +1975,7 @@ impl PassOutcomeTracker {
     /// If a verdict arrived before feed (`verdict-before-feed`), settles ONCE
     /// immediately and returns `Some(outcome)`.
     /// If the pass was already cancelled/settled, returns `None`.
-    pub fn feed(&mut self, plan: DecodePassPlan, proposals: Vec<TokenId>) -> Option<PassOutcome> {
+    pub fn feed(&mut self, plan: DecodePassPlan<impl Sized>, proposals: Vec<TokenId>) -> Option<PassOutcome> {
         let id = plan.pass_id;
         if self.is_settled(id) {
             return None;
@@ -1842,7 +1986,7 @@ impl PassOutcomeTracker {
         self.pending.insert(
             id,
             PendingPass {
-                plan,
+                plan: plan.map_pricing(|_| ()),
                 proposals,
                 completed: false,
             },
@@ -1988,6 +2132,49 @@ mod tests {
             generation: gen,
             pass,
         }
+    }
+
+    #[test]
+    fn score_exact_ties_and_subnanosecond_rounds() {
+        let mut leaders = RateLeaders::new();
+        leaders.offer(1.0, 1);
+        leaders.offer(1.0 + f64::EPSILON, 4);
+        leaders.offer(1.0 + f64::EPSILON, 2);
+        assert_eq!(leaders.ties, [2]);
+        assert_eq!(leaders.least(|&rows| rows), Some(2));
+
+        let tracker = PassOutcomeTracker::default();
+        assert_eq!(AcceptanceProfile::from_empirical(2, None, None, &tracker), None);
+        assert_eq!(
+            AcceptanceProfile::from_empirical(2, Some(&[None, Some(0.8)]), None, &tracker),
+            None
+        );
+        assert_eq!(
+            AcceptanceProfile::from_empirical(2, Some(&[Some(0.0)]), None, &tracker),
+            Some(AcceptanceProfile::Conditional(vec![0.0, 0.0]))
+        );
+        let incomplete = StreamedVerifyPrior {
+            compute_seconds: vec![0.01; 2],
+            io_seconds: vec![0.002; 2],
+            front_stall_saved_per_row: 0.001,
+            ..Default::default()
+        };
+        assert_eq!(
+            PassCostModel::from_streamed_prior(&incomplete)
+                .unwrap()
+                .front_credit,
+            FrontCreditModel::default()
+        );
+        let mut costs = PassCostModel::unit_compute(1);
+        costs.compute.by_rows[0] = 2.5e-10;
+        let quote = DecodePassScorer::score_candidate(0.0, 0, 0, &[], HorizonLimits::UNBOUNDED, &costs);
+        assert_eq!(quote.total_round_seconds, 2.5e-10);
+        assert!(PassCostModel::from_streamed_prior(&StreamedVerifyPrior::default()).is_none());
+        assert!(PassCostModel::from_streamed_prior(&StreamedVerifyPrior {
+            verify_seconds: vec![0.01, f64::NAN],
+            ..Default::default()
+        })
+        .is_none());
     }
 
     fn base_compute() -> ComputePricing {
@@ -2914,7 +3101,7 @@ mod tests {
             verify_host_overhead_seconds: 0.001,
             ..Default::default()
         };
-        let r1_costs = PassCostModel::from_streamed_prior(&r1_prior);
+        let r1_costs = PassCostModel::from_streamed_prior(&r1_prior).unwrap();
         assert!(
             r1_costs.front_credit.exposed_future_wait_by_front.is_empty(),
             "resident zero-stall regime must grant zero front credit"
@@ -2949,7 +3136,7 @@ mod tests {
             7,
             &AcceptanceProfile::Conditional(vec![0.95; 6]),
             HorizonLimits::UNBOUNDED,
-            &PassCostModel::from_streamed_prior(&r1b_prior),
+            &PassCostModel::from_streamed_prior(&r1b_prior).unwrap(),
         )
         .unwrap();
         assert_eq!(
@@ -2970,7 +3157,7 @@ mod tests {
             verify_host_overhead_seconds: 0.003,
             ..Default::default()
         };
-        let sparky_costs = PassCostModel::from_streamed_prior(&sparky_prior);
+        let sparky_costs = PassCostModel::from_streamed_prior(&sparky_prior).unwrap();
         assert!(
             !sparky_costs.front_credit.exposed_future_wait_by_front.is_empty(),
             "0 < D < C exposed-stall UMA must retain front credit"
@@ -3005,7 +3192,7 @@ mod tests {
             verify_host_overhead_seconds: 0.002,
             ..Default::default()
         };
-        let r2_costs = PassCostModel::from_streamed_prior(&r2_prior);
+        let r2_costs = PassCostModel::from_streamed_prior(&r2_prior).unwrap();
         let r2_acc = AcceptanceProfile::Conditional(vec![0.95; 7]);
         let r2_plan = DecodePassScorer::seal_unchained_plan_on_widths(
             pass_id(2, 1, 1),
@@ -3038,7 +3225,7 @@ mod tests {
             verify_host_overhead_seconds: 0.003,
             ..Default::default()
         };
-        let r3_costs = PassCostModel::from_streamed_prior(&r3_prior);
+        let r3_costs = PassCostModel::from_streamed_prior(&r3_prior).unwrap();
         let r3_high = DecodePassScorer::seal_plan(
             pass_id(3, 1, 1),
             6,
@@ -3081,7 +3268,7 @@ mod tests {
             verify_host_overhead_seconds: 0.025,
             ..Default::default()
         };
-        let r4_costs = PassCostModel::from_streamed_prior(&r4_prior);
+        let r4_costs = PassCostModel::from_streamed_prior(&r4_prior).unwrap();
         let r4_plan = DecodePassScorer::seal_plan(
             pass_id(4, 1, 1),
             6,
@@ -3104,7 +3291,7 @@ mod tests {
         // Carryover suppression & non-double-counting invariant:
         let mut r4_carry = r4_prior.clone();
         r4_carry.carryover_covered_by_front = vec![0.032, 0.032, 0.032, 0.032, 0.012, 0.0];
-        let r4_carry_costs = PassCostModel::from_streamed_prior(&r4_carry);
+        let r4_carry_costs = PassCostModel::from_streamed_prior(&r4_carry).unwrap();
         let r4_carry_plan = DecodePassScorer::seal_plan(
             pass_id(4, 1, 2),
             6,
@@ -3227,5 +3414,199 @@ mod tests {
         )
         .unwrap();
         assert!(tracker.record_verdict(late).is_none());
+    }
+
+    #[test]
+    fn r3_causal_fork_replay_decode_pass_plan_nonanticipation_and_prior_contract() {
+        // 1. CausalAcceptance::from_empirical refuses to fabricate an all-ones
+        //    fallback when no empirical observations exist.
+        let empty_tracker = PassOutcomeTracker::default();
+        assert!(
+            CausalAcceptance::from_empirical(4, None, None, &empty_tracker).is_none(),
+            "missing empirical survival must return None instead of fabricating all-ones"
+        );
+
+        // 2. AuthorizedPrior with allow_prior_front_credit=false suppresses
+        //    front-row credit (F=0) while Observed allows F>0 when slack exists.
+        let costs = PassCostModel {
+            compute: ComputePricing {
+                by_rows: vec![0.020, 0.022, 0.024, 0.026],
+            },
+            io: RowMissPricing::ExpectedRates {
+                exact_row_misses: 0.005,
+                verify_marginal_misses: vec![0.002, 0.002, 0.002],
+                front_tail_misses: vec![0.001, 0.001],
+                demand_seconds_per_miss: 1.0,
+                speculative_seconds_per_miss: 0.0,
+                displacement_seconds_per_miss: 0.0,
+                ddr_contention_seconds_per_miss: 0.0,
+            },
+            front_credit: FrontCreditModel {
+                exposed_future_wait_by_front: vec![0.012, 0.010],
+                carryover_covered_by_front: vec![0.0, 0.0],
+            },
+            verify_host_overhead_seconds: 0.0,
+            verify_host_overhead_per_step_seconds: 0.0,
+            non_verify_host_overhead_seconds: 0.0,
+        };
+        let pass_id = PassId {
+            request: RequestId(7),
+            generation: 1,
+            pass: 3,
+        };
+        let prior = CausalAcceptance::authorized_prior(AcceptanceProfile::Cumulative(vec![
+            0.78, 0.55, 0.35,
+        ]));
+        let prior_plan = DecodePassScorer::seal_causal_unchained_plan_on_widths(
+            pass_id,
+            3,
+            0.002,
+            4,
+            [0, 1, 2, 3],
+            2,
+            &prior,
+            false,
+            HorizonLimits::UNBOUNDED,
+            &costs,
+        )
+        .unwrap();
+        assert_eq!(
+            prior_plan.front, 0,
+            "unobserved exploration prior must not fabricate F>0 front credit"
+        );
+
+        // 3. Forked-replay nonanticipation at the seal cut: identical observable
+        //    prefix produces identical sealed (K, F) and pricing; divergent
+        //    future verification outcomes only affect PassOutcome AFTER the cut.
+        let observed = CausalAcceptance::observed(AcceptanceProfile::Cumulative(vec![
+            0.85, 0.70, 0.50,
+        ]));
+        let fork_a = DecodePassScorer::seal_causal_unchained_plan_on_widths(
+            pass_id,
+            3,
+            0.002,
+            4,
+            [0, 1, 2, 3],
+            2,
+            &observed,
+            true,
+            HorizonLimits::UNBOUNDED,
+            &costs,
+        )
+        .unwrap();
+        let fork_b = DecodePassScorer::seal_causal_unchained_plan_on_widths(
+            pass_id,
+            3,
+            0.002,
+            4,
+            [0, 1, 2, 3],
+            2,
+            &observed,
+            true,
+            HorizonLimits::UNBOUNDED,
+            &costs,
+        )
+        .unwrap();
+        assert_eq!(fork_a, fork_b, "identical observable prefix must seal identically");
+        assert!(fork_a.verify + fork_a.front <= fork_a.generated);
+        assert!(fork_a.total_rows() <= fork_a.reserved_capacity);
+        // Unchained K==0 forbids F>0.
+        let zero_k = DecodePassScorer::seal_causal_unchained_plan_on_widths(
+            pass_id,
+            3,
+            0.002,
+            4,
+            [0],
+            2,
+            &observed,
+            true,
+            HorizonLimits::UNBOUNDED,
+            &costs,
+        )
+        .unwrap();
+        assert_eq!((zero_k.verify, zero_k.front), (0, 0));
+    }
+
+    #[test]
+    fn from_launch_prices_charges_host_round_trip_exactly_once() {
+        use magnitude_cost_model::{Census, Launches, StepLaunches, TargetCensus};
+        use seismic_measure::pricing::{Bytes, Figures, Flops, Format, Rates, RowSlopeLine, Storage, Work};
+        use std::collections::BTreeMap;
+
+        let f16 = Format("f16");
+        let work = Work {
+            weights: vec![Bytes { format: f16, bytes: 100_000_000 }],
+            row_flops: vec![Flops { format: f16, flops: 200_000_000 }],
+            ..Work::default()
+        };
+        let launches = Launches::for_classes(8, [1, 2, 4, 8], |_| {
+            Ok(StepLaunches { total: 10, routed: BTreeMap::new() })
+        });
+        let census = Census::new([(work, None)], 0, launches);
+        let step_round_trip = 0.0025;
+        let step_pipelined = 0.0004;
+        let figures = Figures {
+            rates: Rates {
+                activation: f16,
+                weights: vec![(Storage::Device, f16, 100e9)],
+                flops: vec![(f16, 100e12)],
+                history: Vec::new(),
+                launch: 5e-6,
+                decode: Some(RowSlopeLine { fixed: 0.0, row: 1.0 / 20e12 }),
+            },
+            composition: Ok(1.0),
+            step_pipelined,
+            step_round_trip,
+        };
+        let prices = LaunchPrices::new(TargetCensus::resident(census), figures, true);
+        let model = PassCostModel::from_launch_prices(&prices, 5, 0).unwrap();
+
+        // Plain pass (k = 0, 1 row): device_seconds + 1 * plain host_round_trip_seconds.
+        let plain_b = prices.plain_breakdown(1, 0).unwrap().resident;
+        let plain_scored = DecodePassScorer::score_candidate(
+            0.0,
+            0,
+            0,
+            &[],
+            HorizonLimits::UNBOUNDED,
+            &model,
+        );
+        assert!((plain_scored.compute_seconds - plain_b.device_seconds).abs() < 1e-15);
+        assert!((plain_scored.host_overhead_seconds - plain_b.host_round_trip_seconds).abs() < 1e-15);
+        assert!(
+            (plain_scored.total_round_seconds
+                - (plain_b.device_seconds + plain_b.host_round_trip_seconds))
+                .abs()
+                < 1e-15,
+            "plain pass must charge host_round_trip exactly once"
+        );
+
+        // Verify pass (k = 3, 4 rows): device_seconds + 1 * step_round_trip (NOT + 2 * step_round_trip!).
+        let verify_b = prices.verify_breakdown(1, 4, 0).unwrap().resident;
+        assert!((verify_b.host_round_trip_seconds - step_round_trip).abs() < 1e-15);
+        let verify_scored = DecodePassScorer::score_candidate(
+            0.0,
+            3,
+            0,
+            &[0.9, 0.8, 0.7],
+            HorizonLimits::UNBOUNDED,
+            &model,
+        );
+        assert!((verify_scored.compute_seconds - verify_b.device_seconds).abs() < 1e-15);
+        assert!((verify_scored.host_overhead_seconds - verify_b.host_round_trip_seconds).abs() < 1e-15);
+        assert!(
+            (verify_scored.total_round_seconds
+                - (verify_b.device_seconds + verify_b.host_round_trip_seconds))
+                .abs()
+                < 1e-15,
+            "verify pass must charge step_round_trip exactly once, got total={} expected={} (double would be {})",
+            verify_scored.total_round_seconds,
+            verify_b.device_seconds + verify_b.host_round_trip_seconds,
+            verify_b.device_seconds + 2.0 * verify_b.host_round_trip_seconds,
+        );
+        assert!(
+            (verify_scored.total_round_seconds - prices.verify_seconds(1, 4, 0).unwrap().resident).abs()
+                < 1e-15
+        );
     }
 }

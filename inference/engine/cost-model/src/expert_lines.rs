@@ -32,14 +32,12 @@
 //! expert's bytes and arithmetic, each storage's own route ([`GpuLines`]).
 //!
 //! A layer's misses can be served only after its router, and the only GPU
-//! work of the layer that does not wait on them is its hits. Each distinct
-//! missed expert, the most rows first (ties in their order), goes to the
-//! site it ends soonest on, the CPU's queue from the router and the GPU's
-//! from its hits, its reads in place no sooner than the link is free of the
-//! step's moves beside them ([`Moves`]); the CPU wins a tie, then the link
-//! (principle 2). So each miss goes where the makespan of the GPU, the link
-//! and the CPU ends least, host memory's reads being the same whichever
-//! serves it. The layer then adds
+//! work of the layer that does not wait on them is its hits. The decoder
+//! minimizes the later of the two queue ends over whole-record assignments.
+//! A tie minimizes CPU completion, CPU records and then GPU completion.
+//! Only equivalent witnesses are resolved by the stable input ordering.
+//! Neither a backlog nor a delayed file release is a sustained rate.
+//! The layer then adds
 //!
 //! ```text
 //! exposed = end − hits
@@ -60,6 +58,16 @@
 use crate::lines::{FileLine, ReadLine, RecordLine};
 use serde::{Deserialize, Serialize};
 use std::fmt;
+use std::num::NonZeroU64;
+
+/// Zero-cost per-record landing line (for tests or zero-overhead landing).
+pub const ZERO_RECORD_LINE: RecordLine = match RecordLine::new(0.0, 0.0) {
+    Ok(line) => line,
+    Err(_) => panic!("zero record line is valid"),
+};
+
+/// Zero-cost host file landing line.
+pub const ZERO_FILE_LINE: FileLine = FileLine { landing: ZERO_RECORD_LINE };
 
 /// A line's whole nanoseconds, the nearest to what was measured, at most a
 /// policy word's (`i32::MAX`, 2.1 s): every line of the cost function, so
@@ -298,44 +306,60 @@ impl CpuLines {
 
 /// The GPU's lines over a layer's expert: its record read in place where
 /// the host tier holds it (over the link; on unified memory, the GPU's own
-/// memory), and from the GPU's memory; and the moves the link carries
-/// beside a step's reads of the layer ([`Moves`]).
+/// memory), and from the GPU's memory; the frozen load-time pure PCIe DMA
+/// transfer time (`link.weights - resident.weights`); and the moves the link
+/// carries beside a step's reads of the layer ([`Moves`]).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct GpuLines {
     pub link: PassLine,
     pub resident: PassLine,
     pub moves: Moves,
     /// Load-time pure PCIe DMA transfer time (`link.weights - resident.weights`),
-    /// frozen before runtime [`ExpertLines::passed`] observations mutate
-    /// `link.weights`. `None` before `passed()` has been applied (or in legacy
-    /// serialized records), in which case `link.weights - resident.weights` is
-    /// the load-time baseline.
-    #[serde(default)]
-    pub baseline_dma: Option<Nanoseconds>,
-    /// Contended link weight-read time per expert when CPU-site runs
-    /// concurrently with PCIe H2D DMA on the shared `HostRam` bus (measured
-    /// from `TierCopyCosts::concurrent_dma_byte_seconds`). `None` when
-    /// unmeasured or uncontended (unified memory), in which case contended
-    /// link time equals uncontended `link.weights`.
-    #[serde(default)]
-    pub contended_link: Option<Nanoseconds>,
+    /// frozen at construction so runtime [`ExpertLines::passed`] observations
+    /// updating `link.weights` never alter the DMA baseline.
+    pub baseline_dma: Nanoseconds,
 }
 
 impl GpuLines {
-    /// Load-time pure PCIe DMA transfer time (`link.weights - resident.weights`),
-    /// immune to runtime [`ExpertLines::passed`] inflation of `link.weights`.
-    pub fn dma_ns(&self) -> f64 {
-        self.baseline_dma.map_or_else(
-            || (self.link.weights.get() - self.resident.weights.get()).max(0.),
-            Nanoseconds::get,
-        )
+    /// Construct GPU lines from calibrated link and resident pass lines,
+    /// freezing `baseline_dma = (link.weights - resident.weights).max(0)`.
+    pub fn new(link: PassLine, resident: PassLine) -> Self {
+        let dma = link.weights.0.saturating_sub(resident.weights.0);
+        Self {
+            link,
+            resident,
+            moves: Moves::NONE,
+            baseline_dma: Nanoseconds(dma),
+        }
     }
 
-    /// Contended link line when CPU-site runs concurrently with PCIe DMA:
-    /// `weights` is at least `self.link.weights`, keeping `self.link.row`.
-    pub fn contended_link_line(&self) -> PassLine {
-        let weights = self.contended_link.map_or(self.link.weights, |contended| contended.max(self.link.weights));
-        PassLine { weights, row: self.link.row }
+    /// Construct GPU lines for unified memory (no separate discrete link;
+    /// `link == resident`, `baseline_dma == 0`).
+    pub const fn unified(resident: PassLine) -> Self {
+        Self {
+            link: resident,
+            resident,
+            moves: Moves::NONE,
+            baseline_dma: Nanoseconds(0),
+        }
+    }
+
+    /// Load-time pure PCIe DMA transfer time (`baseline_dma`),
+    /// immune to runtime [`ExpertLines::passed`] inflation of `link.weights`.
+    pub fn dma_ns(&self) -> f64 {
+        self.baseline_dma.get()
+    }
+
+    /// A single-row GPU-only selector cannot know which tier entries
+    /// it will choose before launching. Each choice is distinct. The
+    /// singleton pays the whole host round trip and H2D batch intercept,
+    /// so a strict singleton win covers every nonempty subset. Keep the
+    /// direct route on a tie or when outstanding moves share the link.
+    pub fn demand_beats_direct(&self, transfer: ReadLine, bytes: u64, round_trip: f64) -> bool {
+        let resident = self.resident.nanoseconds(1.);
+        self.moves.link.get() == 0. && bytes != 0 && round_trip > 0.
+            && transfer.seconds_per_byte() > 0. && resident > 0.
+            && (round_trip + transfer.seconds(bytes)) * 1e9 + resident < self.link.nanoseconds(1.)
     }
 }
 
@@ -358,41 +382,206 @@ impl Moves {
     pub const NONE: Self = Self { link: Nanoseconds(0), records: 0. };
 }
 
-/// A streamed layer's lines on the host's side: the bank's (the executor's `BankLines`),
-/// and where the bank has a host tier, one tier record's read from host
-/// memory at the memory's whole read rate (every CPU reading,
-/// the executor's `MemoryCosts`), none without one (unified memory's bank has no
-/// tier).
+/// Whether CPU offload is enabled on a discrete host tier.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum CpuOffload {
+    Disabled,
+    Enabled(CpuLines),
+}
+
+impl CpuOffload {
+    pub const fn as_lines(&self) -> Option<&CpuLines> {
+        match self {
+            Self::Disabled => None,
+            Self::Enabled(lines) => Some(lines),
+        }
+    }
+
+    pub const fn lines(self) -> Option<CpuLines> {
+        match self {
+            Self::Disabled => None,
+            Self::Enabled(lines) => Some(lines),
+        }
+    }
+}
+
+/// Why a [`DiscreteHost`] configuration violates its bus-contention invariant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostTopologyError {
+    /// Concurrent `joint_memory` time cannot be faster than uncontended `memory` time.
+    JointFasterThanUncontended { memory_ns: u32, joint_ns: u32 },
+}
+
+impl fmt::Display for HostTopologyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::JointFasterThanUncontended { memory_ns, joint_ns } => write!(
+                f,
+                "contended joint_memory ({joint_ns} ns) cannot be less than uncontended memory ({memory_ns} ns)"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for HostTopologyError {}
+
+/// Calibrated discrete host tier: optional CPU offload, uncontended host RAM
+/// read time, contended `DMA ∥ CPU` joint host RAM time (`>= memory`),
+/// contended PCIe link weight-read time, and host-side file landing line.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DiscreteHost {
+    pub cpu: CpuOffload,
+    /// One tier record's uncontended read time (`b / B_mem`) from host memory.
+    pub memory: Nanoseconds,
+    /// One tier record's read time (`b / B_joint`) from shared `HostRam` under
+    /// concurrent `DMA ∥ CPU` traffic (`>= memory`).
+    pub joint_memory: Nanoseconds,
+    /// Contended PCIe link weight-read time per expert when CPU-site runs
+    /// concurrently with PCIe H2D DMA on the shared `HostRam` bus.
+    pub contended_link: Nanoseconds,
+    /// Host-tier file landing line (`fixed + n * record`).
+    pub landing: FileLine,
+}
+
+impl DiscreteHost {
+    /// Construct a discrete host tier, verifying `joint_memory >= memory`.
+    pub fn new(
+        cpu: CpuOffload,
+        memory: Nanoseconds,
+        joint_memory: Nanoseconds,
+        contended_link: Nanoseconds,
+        landing: FileLine,
+    ) -> Result<Self, HostTopologyError> {
+        if joint_memory < memory {
+            return Err(HostTopologyError::JointFasterThanUncontended {
+                memory_ns: memory.0,
+                joint_ns: joint_memory.0,
+            });
+        }
+        Ok(Self {
+            cpu,
+            memory,
+            joint_memory,
+            contended_link,
+            landing,
+        })
+    }
+
+    /// Construct a discrete host tier with uncontended bus/link rates
+    /// (`joint_memory == memory`, `contended_link == link_weights`).
+    pub const fn uncontended(
+        cpu: CpuOffload,
+        memory: Nanoseconds,
+        link_weights: Nanoseconds,
+        landing: FileLine,
+    ) -> Self {
+        Self {
+            cpu,
+            memory,
+            joint_memory: memory,
+            contended_link: link_weights,
+            landing,
+        }
+    }
+}
+
+/// Static host-memory topology of a streamed expert layer: unified memory vs
+/// discrete GPU + host RAM tier. Eliminates cross-topology optionality
+/// (`memory: None` paired with `cpu: Some`, or `Unified` paired with `FileLine`).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum HostTier {
+    /// Unified memory (Apple Silicon, DGX Spark): no separate host RAM tier,
+    /// no PCIe link contention, device landing converts records in place.
+    Unified { landing: RecordLine },
+    /// Discrete GPU with separate host RAM tier, PCIe link, optional CPU offload,
+    /// and host-side file landing.
+    Discrete(DiscreteHost),
+}
+
+/// How a prompt group stages host-tier misses into GPU memory.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum TierTransfer {
+    /// Unified memory: records stay in place with zero host-to-device copy.
+    UnifiedInPlace,
+    /// Discrete GPU without async CE H2D DMA: staged over the GPU link line.
+    LinkZeroCopy,
+    /// Discrete GPU with measured Copy-Engine H2D DMA line (`tier_copy_dma`).
+    DiscreteDma(ReadLine),
+}
+
+impl TierTransfer {
+    /// Default topology-matched transfer mode when no separate CE DMA line is attached.
+    pub const fn for_host(tier: &HostTier) -> Self {
+        match tier {
+            HostTier::Unified { .. } => Self::UnifiedInPlace,
+            HostTier::Discrete(_) => Self::LinkZeroCopy,
+        }
+    }
+
+    /// Resolve a bank-level transfer policy for a specific layer's [`HostTier`]:
+    /// unified layers with the default `LinkZeroCopy` bank policy resolve to
+    /// `UnifiedInPlace`, while explicit mismatches (`DiscreteDma` on unified or
+    /// `UnifiedInPlace` on discrete) still fail [`Self::assert_matches_tier`].
+    pub const fn resolve_for_layer(self, tier: &HostTier) -> Self {
+        match (tier, self) {
+            (HostTier::Unified { .. }, Self::LinkZeroCopy) => Self::UnifiedInPlace,
+            _ => self,
+        }
+    }
+
+    /// Assert that `self` matches the layer's static [`HostTier`] topology.
+    pub fn assert_matches_tier(&self, tier: &HostTier) {
+        match (tier, self) {
+            (HostTier::Unified { .. }, Self::UnifiedInPlace)
+            | (HostTier::Discrete(_), Self::LinkZeroCopy | Self::DiscreteDma(_)) => {}
+            (HostTier::Unified { .. }, Self::LinkZeroCopy | Self::DiscreteDma(_)) => {
+                panic!("invariant violated: discrete link/DMA transfer ({self:?}) on unified HostTier");
+            }
+            (HostTier::Discrete(_), Self::UnifiedInPlace) => {
+                panic!("invariant violated: UnifiedInPlace transfer on discrete HostTier");
+            }
+        }
+    }
+}
+
+/// A streamed layer's lines on the host's side: its static host-memory topology
+/// ([`HostTier`]) and non-zero expert record byte size.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct HostLines {
-    pub cpu: Option<CpuLines>,
-    pub memory: Option<Nanoseconds>,
-    /// One tier record's read time (`b / B_joint`) from the shared `HostRam`
-    /// bus under concurrent `DMA ∥ CPU` traffic, when measured by the
-    /// topology-grounded contention probe (`TierCopyCosts::concurrent_host_byte_seconds`).
-    ///
-    /// `None` on unified memory (where `memory` is also `None`) or before the
-    /// concurrent probe has been recorded, in which case shared-bus contention
-    /// falls back conservatively to `memory` (`B_joint <= B_mem`).
-    #[serde(default)]
-    pub joint_memory: Option<Nanoseconds>,
-    /// What a request's file misses add past their reads' end as they land,
-    /// at the one site its bank lands them ([`LandingLine`]); none before
-    /// any line of that site is had.
-    pub landing: Option<LandingLine>,
-    pub record_bytes: u64,
+    pub tier: HostTier,
+    pub record_bytes: NonZeroU64,
 }
 
 impl HostLines {
-    /// One tier record's read time (`b / B_joint`) on the shared `HostRam` bus
-    /// under concurrent `DMA ∥ CPU` traffic: the measured `joint_memory` (at
-    /// least `memory`, since concurrent traffic cannot exceed uncontended
-    /// `HostRam` bandwidth), or `memory` as the conservative analytical
-    /// fallback when `joint_memory` is unprobed. `None` on unified memory
-    /// (`memory == None`).
-    pub fn contended_memory(&self) -> Option<Nanoseconds> {
-        let mem = self.memory?;
-        Some(self.joint_memory.map_or(mem, |joint| joint.max(mem)))
+    /// Construct host lines for unified memory.
+    pub const fn unified(landing: RecordLine, record_bytes: NonZeroU64) -> Self {
+        Self { tier: HostTier::Unified { landing }, record_bytes }
+    }
+
+    /// Construct host lines for a discrete GPU host tier.
+    pub const fn discrete(discrete: DiscreteHost, record_bytes: NonZeroU64) -> Self {
+        Self { tier: HostTier::Discrete(discrete), record_bytes }
+    }
+
+    /// Non-zero expert record size in bytes.
+    pub const fn record_bytes(&self) -> u64 {
+        self.record_bytes.get()
+    }
+
+    /// Access the discrete host tier, if this layer runs on a discrete GPU.
+    pub const fn as_discrete(&self) -> Option<&DiscreteHost> {
+        match &self.tier {
+            HostTier::Unified { .. } => None,
+            HostTier::Discrete(d) => Some(d),
+        }
+    }
+
+    /// Mutable access to the discrete host tier, if this layer runs on a discrete GPU.
+    pub fn as_discrete_mut(&mut self) -> Option<&mut DiscreteHost> {
+        match &mut self.tier {
+            HostTier::Unified { .. } => None,
+            HostTier::Discrete(d) => Some(d),
+        }
     }
 }
 
@@ -558,73 +747,88 @@ pub(crate) struct DecodeSchedule {
     pub link_count: u64,
 }
 
+impl DecodeSchedule {
+    // Minimize latency, then release the CPU site sooner, use fewer
+    // host records, and finally free the link queue sooner. Record
+    // identities are canonicalized only after these objectives tie.
+    fn objective(&self, other: &Self) -> std::cmp::Ordering {
+        self.gpu_ns.max(self.cpu_ns).total_cmp(&other.gpu_ns.max(other.cpu_ns))
+            .then_with(|| self.cpu_ns.total_cmp(&other.cpu_ns))
+            .then_with(|| other.link_count.cmp(&self.link_count))
+            .then_with(|| self.gpu_ns.total_cmp(&other.gpu_ns))
+    }
+}
+
 impl ExpertLines {
-    /// The lines with `observed`, the landing line the load observes of
-    /// its landings' site beside the lines it was priced on, where it has
-    /// one.
-    pub fn landed_by(self, observed: Option<LandingLine>) -> Self {
-        let landing = observed.or(self.host.landing);
-        Self { host: HostLines { landing, ..self.host }, ..self }
+    /// Contended link line when CPU-site runs concurrently with PCIe DMA:
+    /// on discrete hosts `weights` is at least `self.gpu.link.weights`, keeping
+    /// `self.gpu.link.row`; on unified memory equals `self.gpu.link`.
+    pub fn contended_link_line(&self) -> PassLine {
+        match self.host.tier {
+            HostTier::Unified { .. } => self.gpu.link,
+            HostTier::Discrete(discrete) => PassLine {
+                weights: discrete.contended_link.max(self.gpu.link.weights),
+                row: self.gpu.link.row,
+            },
+        }
     }
 
-    /// The lines with the CPU site's line as the load observes its
-    /// requests take (`[fixed, per expert]` seconds, an expert of one row,
-    /// its rows past the first at the job's row cost, which it keeps), in
-    /// place of the line the job measured on an idle machine, where a site
-    /// serves: what its requests take beside the machine's other work,
-    /// which the route then weighs against the link. A term past a policy
-    /// word is priced at a word's most ([`Nanoseconds::saturating`]).
-    pub fn sited(self, observed: Option<[f64; 2]>) -> Self {
-        let (Some(cpu), Some([fixed, expert])) = (self.host.cpu, observed) else {
+    /// Replace the landing line with a live observed [`LandingLine`] matching
+    /// this layer's static [`HostTier`] topology (Exogenous E5).
+    ///
+    /// # Panics
+    /// Where `observed` does not match this layer's static topology (`Device`
+    /// for `Unified`, `Host` for `Discrete`).
+    pub fn landed_by(self, observed: LandingLine) -> Self {
+        let tier = match (self.host.tier, observed) {
+            (HostTier::Unified { .. }, LandingLine::Device(landing)) => HostTier::Unified { landing },
+            (HostTier::Discrete(discrete), LandingLine::Host(landing)) => {
+                HostTier::Discrete(DiscreteHost { landing, ..discrete })
+            }
+            (tier, observed) => {
+                panic!("invariant violated: observed landing {observed:?} incompatible with {tier:?}");
+            }
+        };
+        Self { host: HostLines { tier, ..self.host }, ..self }
+    }
+
+    /// Replace the discrete CPU site's line with live observed request times
+    /// (`[fixed, per expert]` seconds, Exogenous E5), keeping its row cost.
+    /// No-op when CPU offload is disabled or on unified memory.
+    pub fn sited(self, observed: [f64; 2]) -> Self {
+        let HostTier::Discrete(mut discrete) = self.host.tier else {
             return self;
         };
+        let CpuOffload::Enabled(cpu) = discrete.cpu else {
+            return self;
+        };
+        let [fixed, expert] = observed;
         let (handshake, one) = (Nanoseconds::saturating(fixed), Nanoseconds::saturating(expert));
-        let cpu = CpuLines { handshake, expert: RowLine { one, ..cpu.expert } };
-        Self { host: HostLines { cpu: Some(cpu), ..self.host }, ..self }
+        discrete.cpu = CpuOffload::Enabled(CpuLines { handshake, expert: RowLine { one, ..cpu.expert } });
+        Self { host: HostLines { tier: HostTier::Discrete(discrete), ..self.host }, ..self }
     }
 
-    /// The lines with the GPU's per-expert costs as the load observes its
-    /// sampled steps' blocks take (`[fixed, per hit, per link miss, per
-    /// sited miss]` seconds, an expert of one row, its rows past the first
-    /// at the job's lines, which it keeps): a hit's in place of the
-    /// resident line's weights, a link miss's in place of the link line's,
-    /// what each costs the device beside the machine's other work. A term
-    /// past a policy word is priced at a word's most
-    /// ([`Nanoseconds::saturating`]).
-    pub fn passed(self, observed: Option<[f64; 4]>) -> Self {
-        let Some([_, hit, link, _]) = observed else {
-            return self;
-        };
-        // Freeze the load-time pure DMA baseline before overwriting `link.weights`
-        // so runtime contention inflation of `link.weights` cannot shrink `t_spare`
-        // in `effective_cpu_for` and trigger a positive-feedback spiral.
-        let baseline_dma = self.gpu.baseline_dma.or_else(|| {
-            let t_link_ns = self.gpu.link.weights.get();
-            (t_link_ns > 0.).then(|| {
-                let dma_ns = (t_link_ns - self.gpu.resident.weights.get()).max(0.);
-                Nanoseconds::saturating(dma_ns * 1e-9)
-            })
-        });
+    /// Replace the GPU's per-hit and per-link-miss costs with live observed
+    /// block times (`[fixed, per hit, per link miss, per sited miss]` seconds,
+    /// Exogenous E5), preserving load-time `baseline_dma` so runtime link
+    /// inflation cannot trigger a positive-feedback loop.
+    pub fn passed(self, observed: [f64; 4]) -> Self {
+        let [_, hit, link, _] = observed;
         let refined = |line: PassLine, seconds: f64| PassLine { weights: Nanoseconds::saturating(seconds), ..line };
         Self {
             gpu: GpuLines {
                 link: refined(self.gpu.link, link),
                 resident: refined(self.gpu.resident, hit),
-                baseline_dma,
                 ..self.gpu
             },
             ..self
         }
     }
 
-    /// The lines with the link's moves as the load measures them
-    /// ([`Moves`]), where it measured any: the layer's reads in place then
-    /// wait behind them. A term past a policy word is priced at a word's
-    /// most ([`Nanoseconds::saturating`]).
-    pub fn moving(self, observed: Option<(f64, f64)>) -> Self {
-        let Some((link, records)) = observed else {
-            return self;
-        };
+    /// Update the link's observed promotion moves (`(link_seconds, records)`,
+    /// Exogenous E5).
+    pub fn moving(self, observed: (f64, f64)) -> Self {
+        let (link, records) = observed;
         assert!(records.is_finite() && records >= 0., "a step's moved records: {records}");
         Self { gpu: GpuLines { moves: Moves { link: Nanoseconds::saturating(link), records }, ..self.gpu }, ..self }
     }
@@ -637,186 +841,199 @@ impl ExpertLines {
     }
 
     /// What `count` file misses of the layer requested together add past
-    /// their reads' end, at the one site its bank lands them
-    /// ([`LandingLine`]; none had yet: nothing to price).
+    /// their reads' end, at the one site its bank lands them.
     pub fn landed(&self, count: u64, record_read_seconds: f64) -> f64 {
-        match (count, self.host.landing) {
-            (0, _) | (_, None) => 0.,
-            (count, Some(landing)) => landing.seconds(count, record_read_seconds),
+        if count == 0 {
+            return 0.;
+        }
+        match self.host.tier {
+            HostTier::Unified { landing } => LandingLine::Device(landing).seconds(count, record_read_seconds),
+            HostTier::Discrete(discrete) => LandingLine::Host(discrete.landing).seconds(count, record_read_seconds),
         }
     }
 
     /// When `count` file misses of the layer requested together are whole
-    /// in the tier: their one read along `line` and their landing (along
-    /// the landing line where it was measured; their read alone before).
+    /// in the tier: their one read along `line` and their landing.
     pub fn filed(&self, line: &ReadLine, count: u64) -> f64 {
-        let record_read = line.transfer_seconds(self.host.record_bytes as f64);
-        line.seconds(count * self.host.record_bytes) + self.landed(count, record_read)
+        let bytes = self.host.record_bytes();
+        let record_read = line.transfer_seconds(bytes as f64);
+        line.seconds(count * bytes) + self.landed(count, record_read)
     }
 
-    /// Effective CPU lines for decode assignment, accounting for shared
-    /// `HostRam` bus contention between PCIe DMA (`Link`) and CPU-site (`Cpu`).
+    /// Effective CPU lines for decode assignment on a discrete host, accounting
+    /// for shared `HostRam` bus contention between PCIe DMA (`Link`) and CPU-site (`Cpu`).
     ///
-    /// When `host.contended_memory()` is `Some(t_joint)` (discrete GPU sharing
-    /// `HostRam` with the CPU):
-    /// - `B_joint = b / t_joint` is the aggregate `HostRam` read throughput
-    ///   under concurrent `DMA ∥ CPU` traffic (measured, or conservatively
-    ///   bounded by `B_mem = b / host.memory` when unprobed).
-    /// - `B_dma = b / t_dma` uses the load-time baseline pure PCIe DMA time
-    ///   ([`GpuLines::dma_ns`], frozen before runtime [`Self::passed`] updates
-    ///   mutate `gpu.link.weights`), preventing runtime contention from
-    ///   shrinking the shared-bus cost in a positive-feedback loop.
-    /// - When `t_joint >= t_dma` (`B_joint <= B_dma`), PCIe DMA alone saturates
-    ///   the shared `HostRam` bus leaving zero net throughput gain from
-    ///   concurrent CPU-site, so `Site::Cpu` is suppressed (`None`).
-    /// - When `gpu.contended_link` is measured, the DMA slowdown under
-    ///   contention is priced directly on the GPU link side via
-    ///   [`GpuLines::contended_link_line`], so the CPU's contended bus time
-    ///   follows exact bandwidth conservation
-    ///   `1 / t_cpu_bus = 1 / t_joint - 1 / t_dma_contended` (`b / B_cpu_contended`),
-    ///   avoiding double-counting DMA slowdown on both sides.
-    /// - When `gpu.contended_link` is unmeasured (`None`), falls back to the
-    ///   spare-headroom bound `t_spare = (t_joint * t_dma) / (t_dma - t_joint)`
-    ///   (suppressed when `t_spare` exceeds `t_dma + cpu.one + handshake`).
-    ///
-    /// On unified memory (`host.memory == None`), there is no separate `Link`
-    /// sharing `HostRam` with the CPU, so `cpu` is returned unchanged.
+    /// Returns `None` on unified memory (no discrete host tier) or when shared-bus
+    /// contention leaves zero residual bandwidth for CPU service.
     pub fn effective_cpu_for(&self, cpu: CpuLines) -> Option<CpuLines> {
-        let Some(t_joint) = self.host.contended_memory() else {
-            return Some(cpu);
+        let HostTier::Discrete(discrete) = self.host.tier else {
+            return None;
         };
+        let t_joint = discrete.joint_memory.max(discrete.memory);
         let t_joint_ns = t_joint.get();
-        if t_joint_ns <= 0. || (self.gpu.baseline_dma.is_none() && self.gpu.link.weights.get() <= 0.) {
+        if t_joint_ns <= 0. || self.gpu.baseline_dma.get() <= 0. {
             return Some(cpu);
         }
         let t_dma_ns = self.gpu.dma_ns();
-        // Zero net HostRam throughput gain alongside saturated PCIe DMA (`B_joint <= B_dma`).
-        if t_joint_ns >= t_dma_ns {
-            return None;
-        }
-        let t_dma_eff_ns = match self.gpu.contended_link {
-            Some(contended) => (contended.get() - self.gpu.resident.weights.get()).max(t_dma_ns),
-            None => t_dma_ns,
-        };
+        let t_dma_eff_ns = (discrete.contended_link.get() - self.gpu.resident.weights.get()).max(t_dma_ns);
         if t_joint_ns >= t_dma_eff_ns {
             return None;
         }
-        // Residual HostRam bandwidth left for the CPU beside DMA (`1/t_joint - 1/t_dma_eff`):
-        // pricing `t_cpu_bus_ns` into `effective_one` keeps CPU eligibility and
-        // `serve_decode` burst makespan strictly monotone in `cpu.one`,
-        // `handshake`, `t_dma`, and `t_joint` with zero heuristic thresholds.
-        let t_cpu_bus_ns = (t_joint_ns * t_dma_eff_ns) / (t_dma_eff_ns - t_joint_ns);
-        let effective_one_ns = cpu.expert.one.get().max(t_cpu_bus_ns);
-        // Exact aggregate-throughput gate when contended DMA is measured:
-        // offloading any C in 1..=N can beat uncontended GPU-only only if
-        // `1 / t_link_contended + 1 / t_cpu_eff > 1 / t_link_uncontended`.
-        if let Some(contended) = self.gpu.contended_link {
-            let t_link_u_ns = t_dma_ns + self.gpu.resident.weights.get();
-            let t_link_c_ns = contended.get().max(t_link_u_ns);
-            if t_link_u_ns > 0.
-                && t_link_c_ns > 0.
-                && effective_one_ns > 0.
-                && (1. / t_link_c_ns) + (1. / effective_one_ns) <= (1. / t_link_u_ns)
-            {
-                return None;
-            }
-        }
-        let effective_one = Nanoseconds::saturating(effective_one_ns * 1e-9);
+        // Subtract concurrent DMA bandwidth before inverting the residual.
+        // Both inputs are whole i32 policy words, so their product and
+        // half-denominator fit u64. Round once to the nearest nanosecond.
+        // Overstating service by clipping to the largest word is unsound.
+        let joint = t_joint_ns as u64;
+        let dma = t_dma_eff_ns as u64;
+        let spare = dma - joint;
+        let bus_ns = (joint * dma + spare / 2) / spare;
+        let bus = Nanoseconds::try_from(u32::try_from(bus_ns).ok()?).ok()?;
+        // Static policy words cannot reprice midway through a transfer.
+        // Compare actual queue clocks at assignment: an existing backlog,
+        // late release or row-heavy burst can make offload worthwhile.
+        let effective_one = cpu.expert.one.max(bus);
         Some(CpuLines {
             expert: RowLine { one: effective_one, ..cpu.expert },
             handshake: cpu.handshake,
         })
     }
 
-    /// [`Self::effective_cpu_for`] applied to `self.host.cpu`.
+    /// [`Self::effective_cpu_for`] applied to the discrete tier's CPU offload.
     pub fn effective_cpu(&self) -> Option<CpuLines> {
-        self.host.cpu.and_then(|cpu| self.effective_cpu_for(cpu))
+        match self.host.tier {
+            HostTier::Unified { .. } => None,
+            HostTier::Discrete(discrete) => discrete.cpu.lines().and_then(|cpu| self.effective_cpu_for(cpu)),
+        }
     }
 
-    /// Assign each decode miss in `misses` (already ordered fewest-rows-first) to
-    /// the CPU or the GPU in place, starting the GPU queue at `hit_ns` and
-    /// notifying `on_site(tag, site)` for each assigned miss.
-    ///
-    /// Evaluates GPU-only uncontended (`C = 0`, `gpu.link`) against offloading
-    /// the first `C` of `N` misses to CPU (`cpu_lines` + handshake) while the
-    /// remaining `N - C` run on GPU at the contended link rate
-    /// (`gpu.contended_link_line()`). Offloads to CPU only when the joint
-    /// makespan `max(T_gpu(N - C), T_cpu(C))` is strictly less than uncontended
-    /// GPU-only completion time `T_gpu_only(N)`, selecting the `C` minimizing
-    /// makespan (ties to smaller `C`).
-    ///
-    /// Single owner of the decode-miss tie-breaking, handshake, shared-bus
-    /// contention and link-busy rules shared by [`Self::serve`],
-    /// [`Self::policy`] and [`crate::step::StepInputs`].
+    /// A work-conserving queue may take ready records in release order.
+    /// Exchanging two inverted releases cannot increase its completion time.
+    /// Compare the uncontended route separately: every path in the split
+    /// frontier pays the contended rate for *all* its link records.
     pub(crate) fn serve_decode<T>(
         &self,
         hit_ns: f64,
         misses: impl IntoIterator<Item = (T, Miss)>,
         mut on_site: impl FnMut(T, Site),
     ) -> DecodeSchedule {
-        let link_busy = self.gpu.moves.link.get();
-        let Some(lines) = self.effective_cpu() else {
-            let mut gpu_uncontended = hit_ns;
-            let mut total = 0u64;
-            for (tag, miss) in misses {
-                let ready_ns = miss.ready_seconds * 1e9;
-                gpu_uncontended = gpu_uncontended.max(ready_ns).max(link_busy) + self.gpu.link.nanoseconds(miss.rows);
+        let mut items: Vec<_> = misses.into_iter().collect();
+        let link = self.contended_link_line();
+        let flat = |m: &Miss| m.rows * link.row.get() <= link.weights.get();
+        // Stable within equal prices. Linear records retain first-choice
+        // order, as in routed_site_request's descending subset-sum update.
+        items.sort_by(|(_, a), (_, b)| {
+            a.ready_seconds.total_cmp(&b.ready_seconds)
+                .then_with(|| flat(b).cmp(&flat(a)))
+                .then_with(|| if flat(a) && flat(b) { a.rows.total_cmp(&b.rows) } else { std::cmp::Ordering::Equal })
+        });
+        let n = items.len();
+        let busy = self.gpu.moves.link.get();
+        let alone = items.iter().fold(hit_ns, |gpu, (_, m)| {
+            gpu.max(m.ready_seconds * 1e9).max(busy) + self.gpu.link.nanoseconds(m.rows)
+        });
+        let mut best = DecodeSchedule { cpu_ns: 0., gpu_ns: alone, served_cpu: false, link_count: n as u64 };
+        let Some(cpu) = self.effective_cpu() else {
+            for (tag, _) in items {
                 on_site(tag, Site::Link);
-                total += 1;
             }
-            return DecodeSchedule {
-                gpu_ns: gpu_uncontended,
-                cpu_ns: 0f64,
-                served_cpu: false,
-                link_count: total,
-            };
+            return best;
         };
-        let items: Vec<(T, Miss)> = misses.into_iter().collect();
-        let mut gpu_uncontended = hit_ns;
-        for (_, miss) in &items {
-            let ready_ns = miss.ready_seconds * 1e9;
-            gpu_uncontended = gpu_uncontended.max(ready_ns).max(link_busy) + self.gpu.link.nanoseconds(miss.rows);
+
+        // Uniform rows with at most two releases have an allocation-free
+        // crossing solver. Equal times form one tier, preserving first choice.
+        let tier = items.partition_point(|(_, m)| m.ready_seconds == 0.);
+        if let Some((_, last)) = items.last().filter(|(_, last)| {
+            items.iter().all(|(_, m)| m.rows == last.rows && (m.ready_seconds == 0. || m.ready_seconds == last.ready_seconds))
+        }) {
+            let (schedule, early) = self.uniform_assignment(hit_ns, tier as u64, (n-tier) as u64, last.rows, last.ready_seconds);
+            let late = n as u64 - schedule.link_count - early;
+            for (i, (tag, _)) in items.into_iter().enumerate() {
+                let assigned = (i as u64) < early || (i >= tier && ((i-tier) as u64) < late);
+                on_site(tag, if assigned { Site::Cpu } else { Site::Link });
+            }
+            return schedule;
         }
-        let (mut best_c, mut best_t, mut best_gpu, mut best_cpu) = (0usize, gpu_uncontended, gpu_uncontended, 0f64);
-        if !items.is_empty() {
-            let contended_link = self.gpu.contended_link_line();
-            let mut cpu_ns = 0f64;
-            for c in 1..=items.len() {
-                let miss = items[c - 1].1;
-                let ready_ns = miss.ready_seconds * 1e9;
-                let handshake = if c == 1 { lines.handshake.get() } else { 0. };
-                cpu_ns = cpu_ns.max(ready_ns) + lines.expert.nanoseconds(miss.rows) + handshake;
-                let mut gpu_c = hit_ns;
-                for (_, rem) in &items[c..] {
-                    let rem_ready = rem.ready_seconds * 1e9;
-                    gpu_c = gpu_c.max(rem_ready).max(link_busy) + contended_link.nanoseconds(rem.rows);
-                }
-                let makespan = gpu_c.max(cpu_ns);
-                if makespan < best_t {
-                    best_t = makespan;
-                    best_c = c;
-                    best_gpu = gpu_c;
-                    best_cpu = cpu_ns;
-                }
+
+        // Heterogeneous real-valued estimates and arbitrary releases need
+        // both queue clocks. Keep the handshake-pending state separate.
+        // For fixed host count, every future extension is monotone in both
+        // clocks. A later release can erase strict clock advantages, so only
+        // prune when the canonical witness is also no worse in that case.
+        #[derive(Clone)]
+        struct Label {
+            gpu: f64,
+            cpu: f64,
+            flat: usize,
+            assigned: Vec<usize>,
+        }
+        impl Label {
+            fn witness(&self, other: &Self) -> std::cmp::Ordering {
+                other.flat.cmp(&self.flat)
+                    .then_with(|| self.assigned.iter().rev().cmp(other.assigned.iter().rev()))
             }
         }
-        let total = items.len();
-        for (index, (tag, _)) in items.into_iter().enumerate() {
-            let site = if index < best_c { Site::Cpu } else { Site::Link };
-            on_site(tag, site);
+        let mut frontier = vec![Label { gpu: hit_ns, cpu: 0., flat: 0, assigned: Vec::new() }];
+        for (index, (_, miss)) in items.iter().enumerate() {
+            let ready = miss.ready_seconds * 1e9;
+            let mut next = Vec::with_capacity(frontier.len() * 2);
+            for mut on_link in frontier {
+                let mut on_cpu = on_link.clone();
+                on_link.gpu = on_link.gpu.max(ready).max(busy) + link.nanoseconds(miss.rows);
+                on_cpu.cpu = on_cpu.cpu.max(ready) + cpu.expert.nanoseconds(miss.rows)
+                    + if on_cpu.assigned.is_empty() { cpu.handshake.get() } else { 0. };
+                on_cpu.assigned.push(index);
+                on_cpu.flat += usize::from(flat(miss));
+                next.extend([on_link, on_cpu]);
+            }
+            next.sort_unstable_by(|a,b| a.assigned.len().cmp(&b.assigned.len())
+                .then_with(|| a.cpu.total_cmp(&b.cpu))
+                .then_with(|| a.gpu.total_cmp(&b.gpu))
+                .then_with(|| a.witness(b)));
+            let mut keep: Vec<Label> = Vec::new();
+            let mut base = 0;
+            let mut last = None;
+            // A queue may still be serving the early batch even after
+            // its peer took a late job at this same release time.
+            let delayed = items[index + 1..].last().is_some_and(|(_, m)| m.ready_seconds > 0.);
+            for candidate in next {
+                let count = candidate.assigned.len();
+                if last != Some(count) {
+                    base = keep.len();
+                    last = Some(count);
+                }
+                let dominated = if delayed {
+                    keep[base..].iter().any(|p| p.gpu <= candidate.gpu && p.witness(&candidate).is_le())
+                } else {
+                    keep[base..].last().is_some_and(|p| p.gpu <= candidate.gpu)
+                };
+                if !dominated {
+                    keep.push(candidate);
+                }
+            }
+            frontier = keep;
         }
-        DecodeSchedule {
-            gpu_ns: best_gpu,
-            cpu_ns: best_cpu,
-            served_cpu: best_c > 0,
-            link_count: (total - best_c) as u64,
+        let mut chosen: Option<Label> = None;
+        for label in frontier {
+            if label.assigned.is_empty() {
+                continue;
+            }
+            let candidate = DecodeSchedule {
+                cpu_ns: label.cpu, gpu_ns: label.gpu, served_cpu: true,
+                link_count: (n-label.assigned.len()) as u64,
+            };
+            let order = candidate.objective(&best);
+            if order.is_lt() || (order.is_eq() && chosen.as_ref().is_some_and(|old| label.witness(old).is_lt())) {
+                best = candidate;
+                chosen = Some(label);
+            }
         }
+        let mut assigned = chosen.iter().flat_map(|p| p.assigned.iter().copied()).peekable();
+        for (index, (tag,_)) in items.into_iter().enumerate() {
+            on_site(tag, if assigned.next_if_eq(&index).is_some() { Site::Cpu } else { Site::Link });
+        }
+        best
     }
 
-    /// Allocation-free specialization of [`Self::serve_decode`] for `tier`
-    /// host-tier misses (ready at `0.0`) followed by `file` file misses (ready
-    /// at `file_ready_seconds`), all with `rows` rows: O(1) when the CPU site
-    /// is absent or suppressed, and O(`tier + file`) otherwise.
     pub(crate) fn serve_decode_uniform(
         &self,
         hit_ns: f64,
@@ -825,68 +1042,72 @@ impl ExpertLines {
         rows: f64,
         file_ready_seconds: f64,
     ) -> DecodeSchedule {
+        self.uniform_assignment(hit_ns, tier, file, rows, file_ready_seconds).0
+    }
+
+    /// Allocate early and late jobs independently. For fixed early CPU count
+    /// the CPU clock is nondecreasing in the late count, the GPU clock
+    /// nonincreasing. The last point before crossing and the first after
+    /// suffice. The zero-link-cost plateau also includes the first legal
+    /// count. Across positive early counts the crossing only moves left.
+    /// The first CPU record pays one handshake after its release.
+    fn uniform_assignment(
+        &self, hit_ns: f64, tier: u64, file: u64, rows: f64, file_ready_seconds: f64,
+    ) -> (DecodeSchedule, u64) {
         let total = tier + file;
-        if total == 0 {
-            return DecodeSchedule { gpu_ns: hit_ns, cpu_ns: 0f64, served_cpu: false, link_count: 0 };
-        }
-        let link_busy = self.gpu.moves.link.get();
-        let file_ready_ns = file_ready_seconds * 1e9;
-        let gpu_finish = |t_rem: u64, f_rem: u64, link_ns: f64| {
+        let ready = file_ready_seconds * 1e9;
+        let gpu_finish = |early: u64, late: u64, ns: f64| {
             let mut gpu = hit_ns;
-            if t_rem > 0 {
-                gpu = gpu.max(link_busy) + t_rem as f64 * link_ns;
+            if early > 0 {
+                gpu = gpu.max(self.gpu.moves.link.get()) + early as f64 * ns;
             }
-            if f_rem > 0 {
-                gpu = gpu.max(file_ready_ns).max(link_busy) + f_rem as f64 * link_ns;
+            if late > 0 {
+                gpu = gpu.max(ready).max(self.gpu.moves.link.get()) + late as f64 * ns;
             }
             gpu
         };
-        let gpu_uncontended = gpu_finish(tier, file, self.gpu.link.nanoseconds(rows));
-        let Some(lines) = self.effective_cpu() else {
-            return DecodeSchedule {
-                gpu_ns: gpu_uncontended,
-                cpu_ns: 0f64,
-                served_cpu: false,
-                link_count: total,
-            };
+        let mut best = DecodeSchedule {
+            gpu_ns: gpu_finish(tier,file,self.gpu.link.nanoseconds(rows)),
+            cpu_ns: 0., served_cpu: false, link_count: total,
         };
-        let contended_link_ns = self.gpu.contended_link_line().nanoseconds(rows);
-        let expert_ns = lines.expert.nanoseconds(rows);
-        let handshake_ns = lines.handshake.get();
-        let (mut best_c, mut best_t, mut best_gpu, mut best_cpu) = (0u64, gpu_uncontended, gpu_uncontended, 0f64);
-        let mut cpu_ns = 0f64;
-        for c in 1..=total {
-            let ready_ns = if c <= tier { 0.0 } else { file_ready_ns };
-            let handshake = if c == 1 { handshake_ns } else { 0. };
-            cpu_ns = cpu_ns.max(ready_ns) + expert_ns + handshake;
-            let t_rem = tier.saturating_sub(c);
-            let f_rem = (total - c) - t_rem;
-            let gpu_c = gpu_finish(t_rem, f_rem, contended_link_ns);
-            let makespan = gpu_c.max(cpu_ns);
-            if makespan < best_t {
-                best_t = makespan;
-                best_c = c;
-                best_gpu = gpu_c;
-                best_cpu = cpu_ns;
+        let Some(cpu) = self.effective_cpu() else { return (best, 0) };
+        let link = self.contended_link_line().nanoseconds(rows);
+        let service = cpu.expert.nanoseconds(rows);
+        let mut selected = 0;
+        let mut cross = file;
+        for early in 0..=tier {
+            let first = u64::from(early == 0);
+            if first > file { continue; }
+            if early == 1 { cross = file; }
+            let at = |late: u64| {
+                let start = if early == 0 { ready } else { 0. };
+                let host = start + cpu.handshake.get() + early as f64 * service;
+                DecodeSchedule {
+                    cpu_ns: if late == 0 { host } else { host.max(ready) + late as f64 * service },
+                    gpu_ns: gpu_finish(tier-early, file-late, link),
+                    served_cpu: true, link_count: total-early-late,
+                }
+            };
+            while cross > first {
+                let prev = at(cross-1);
+                if prev.cpu_ns < prev.gpu_ns { break; }
+                cross -= 1;
+            }
+            for late in [first, cross.saturating_sub(1).max(first), cross] {
+                let candidate = at(late);
+                let order = candidate.objective(&best);
+                if order.is_lt() || (order.is_eq() && early > selected) {
+                    selected = early;
+                    best = candidate;
+                }
             }
         }
-        DecodeSchedule {
-            gpu_ns: best_gpu,
-            cpu_ns: best_cpu,
-            served_cpu: best_c > 0,
-            link_count: total - best_c,
-        }
+        (best, selected)
     }
 
     /// The layer's distinct missed experts served in `pass` beside its GPU
-    /// `hits` (each expert at its resident line): each, the fewest rows first
-    /// (ties in their order), at the site of the pass it ends soonest on,
-    /// the CPU's queue from the router (its first paying the handshake) and
-    /// the GPU's from its hits, a read in place no sooner than the link is
-    /// free of the step's moves, the CPU winning a tie, then in place; and
-    /// what that adds to the step (module doc). Without a CPU site a decode
-    /// reads every miss in place; a group moves every miss, its fill the
-    /// link's own (a decode step's moves are no group pass's).
+    /// `hits` (each expert at its resident line). Decode preserves the
+    /// input identity of every record across both ordered service queues.
     pub fn serve(&self, pass: Pass, hits: &[Hits], misses: &[Miss]) -> ServedMisses {
         let hit = hits.iter().map(|hits| hits.experts * self.gpu.resident.nanoseconds(hits.rows)).sum::<f64>();
         if pass == Pass::Group {
@@ -894,9 +1115,9 @@ impl ExpertLines {
             // earliest-ready first, over the link from a host tier (none
             // without one: unified memory's pass reads the bank's records in
             // place), then the pass computes the hits and the moved experts.
-            let move_ns = match self.host.memory {
-                Some(_) => self.gpu.link.weights.get(),
-                None => 0.,
+            let move_ns = match self.host.tier {
+                HostTier::Discrete(_) => self.gpu.link.weights.get(),
+                HostTier::Unified { .. } => 0.,
             };
             let mut ready: Vec<f64> = misses.iter().map(|miss| miss.ready_seconds * 1e9).collect();
             ready.sort_by(f64::total_cmp);
@@ -906,15 +1127,13 @@ impl ExpertLines {
             let end_seconds = (moves + hit + moved) * 1e-9;
             return ServedMisses { sites: vec![Site::Copy; misses.len()], end_seconds, exposed, moved_compute_seconds: moved * 1e-9 };
         }
-        let mut order = (0..misses.len()).collect::<Vec<_>>();
-        order.sort_by(|&a, &b| misses[a].rows.total_cmp(&misses[b].rows));
         let mut sites = vec![Site::Link; misses.len()];
         let DecodeSchedule { gpu_ns: gpu, cpu_ns: cpu, served_cpu: served, .. } =
-            self.serve_decode(hit, order.into_iter().map(|index| (index, misses[index])), |index, site| sites[index] = site);
+            self.serve_decode(hit, misses.iter().copied().enumerate(), |index, site| sites[index] = site);
         // The CPU's queue carries the handshake once it served any: of what
         // it ran past the GPU's, its experts' part shown first, the
         // handshake's the rest.
-        let handshake = match (served, self.host.cpu) {
+        let handshake = match (served, self.host.as_discrete().and_then(|d| d.cpu.lines())) {
             (true, Some(lines)) => lines.handshake.get(),
             _ => 0.,
         };
@@ -939,20 +1158,22 @@ impl ExpertLines {
     /// resident compute. Single owner shared by runtime `Stages` and plan-time
     /// [`crate::BankPrices::prompt_seconds`].
     pub fn group_stage(&self, line: &ReadLine, tiered: u64, filed: u64) -> f64 {
-        self.group_stage_with_dma(line, None, tiered, filed)
+        self.group_stage_with_dma(line, TierTransfer::for_host(&self.host.tier), tiered, filed)
     }
 
-    /// [`Self::group_stage`], pricing host-tier fills along the measured CE
-    /// H2D DMA line (`tier_dma`, capped at `self.gpu.link.weights`) when
-    /// `tier_copy_dma` moves cold experts asynchronously over DMA rather than
-    /// via SM zero-copy.
+    /// [`Self::group_stage`], pricing host-tier fills along `tier_transfer`
+    /// (measured CE H2D DMA capped at `self.gpu.link.weights` for
+    /// [`TierTransfer::DiscreteDma`], GPU link line for
+    /// [`TierTransfer::LinkZeroCopy`], or in-place for
+    /// [`TierTransfer::UnifiedInPlace`]).
     pub fn group_stage_with_dma(
         &self,
         line: &ReadLine,
-        tier_dma: Option<ReadLine>,
+        tier_transfer: TierTransfer,
         tiered: u64,
         filed: u64,
     ) -> f64 {
+        tier_transfer.assert_matches_tier(&self.host.tier);
         if tiered == 0 && filed == 0 {
             return 0.;
         }
@@ -961,8 +1182,8 @@ impl ExpertLines {
             count => self.filed(line, count),
         };
         let mut lines = *self;
-        if let (Some(_), Some(dma)) = (lines.host.memory, tier_dma) {
-            let dma_ns = dma.transfer_seconds(lines.host.record_bytes as f64) * 1e9;
+        if let TierTransfer::DiscreteDma(dma) = tier_transfer {
+            let dma_ns = dma.transfer_seconds(lines.host.record_bytes() as f64) * 1e9;
             if dma_ns.is_finite() && dma_ns > 0.0 && dma_ns < lines.gpu.link.weights.get() {
                 if let Ok(weights) = Nanoseconds::try_from(dma_ns.round() as u32) {
                     lines.gpu.link.weights = weights;
@@ -976,35 +1197,39 @@ impl ExpertLines {
         lines.staged(&misses)
     }
 
-    /// The policy words of the layer's lines (`streaming_words.seismic`'s
+    /// Static unpriced policy words before calibrated lines exist: clears
+    /// `POLICY_PRICED` so every miss runs on the GPU path with CPU-site off.
+    pub fn unpriced_policy(layout: &PolicyLayout) -> Vec<(usize, i32)> {
+        vec![(layout.priced, 0)]
+    }
+
+    /// The policy words of this calibrated layer's lines (`streaming_words.seismic`'s
     /// policy after its home), each `(word, value)` at `layout`'s offsets:
     /// POLICY_PRICED set, and the GPU's words and a site's effective CPU words
-    /// ([`Self::effective_cpu_for`]) written, once every line the assignment
-    /// reads is measured (`lines`, and a site's own, `site`) and shared-bus
-    /// contention leaves spare headroom for CPU-site; else POLICY_PRICED clear
-    /// and no line written, so every miss is served on the GPU's path, the CPU
-    /// site off.
-    pub fn policy(layout: &PolicyLayout, site: SiteLines<'_>, lines: Option<&Self>) -> Vec<(usize, i32)> {
+    /// ([`Self::effective_cpu_for`]) written once CPU site lines are measured
+    /// (or unsited) and shared-bus contention leaves spare headroom; else
+    /// POLICY_PRICED clear and no line written.
+    pub fn policy(&self, layout: &PolicyLayout, site: SiteLines<'_>) -> Vec<(usize, i32)> {
         let mut words = Vec::with_capacity(layout.words);
-        let (cpu, lines, priced) = match (site, lines) {
-            (SiteLines::Unsited, Some(lines)) => (None, Some(lines), true),
-            (SiteLines::Measured(cpu), Some(lines)) => match lines.effective_cpu_for(*cpu) {
-                Some(effective) => (Some(effective), Some(lines), true),
-                None => (None, None, false),
+        let (cpu, emit_gpu, priced) = match site {
+            SiteLines::Unsited => (None, true, true),
+            SiteLines::Measured(cpu) => match self.effective_cpu_for(*cpu) {
+                Some(effective) => (Some(effective), true, true),
+                None => (None, false, false),
             },
-            (SiteLines::Pending, _) | (_, None) => (None, None, false),
+            SiteLines::Pending => (None, false, false),
         };
         if let Some(cpu) = cpu {
             words.extend([(layout.cpu, cpu.expert.one), (layout.cpu_row, cpu.expert.row.bound()), (layout.handshake, cpu.handshake)]);
         }
-        if let Some(lines) = lines {
+        if emit_gpu {
             words.extend([
-                (layout.link, lines.gpu.link.weights),
-                (layout.link_contended, lines.gpu.contended_link_line().weights),
-                (layout.link_row, lines.gpu.link.row),
-                (layout.link_busy, lines.gpu.moves.link),
-                (layout.hit, lines.gpu.resident.weights),
-                (layout.hit_row, lines.gpu.resident.row),
+                (layout.link, self.gpu.link.weights),
+                (layout.link_contended, self.contended_link_line().weights),
+                (layout.link_row, self.gpu.link.row),
+                (layout.link_busy, self.gpu.moves.link),
+                (layout.hit, self.gpu.resident.weights),
+                (layout.hit_row, self.gpu.resident.row),
             ]);
         }
         let mut words = words.into_iter().map(|(word, line)| (word, line.word())).collect::<Vec<_>>();
@@ -1013,47 +1238,38 @@ impl ExpertLines {
     }
 }
 
+#[cfg(any(test, feature = "fixtures"))]
 impl ExpertLines {
     /// The record bytes [`Self::reference`] states its bandwidth terms at.
     pub const REFERENCE_RECORD: u64 = 1_930_000;
 
     /// The reference RTX 3090 host's lines over records of `record_bytes` bytes,
-    /// stored and resident alike, which fixtures price by. Its bandwidth
-    /// terms are the machine's rates over the record, as a load derives or
-    /// measures them over each group's own (the executor's `host_lines`,
-    /// `ExpertPass::lines`), here stated at its 1.93 MB records: the CPU 40
-    /// µs an expert of one row from RAM; the link 86 µs in place; host
-    /// memory 38 µs a record (51.2 GB/s); the GPU 5 µs a resident expert.
-    /// Its other terms hold at any record: the CPU 1 µs a row more and a
-    /// 4 µs handshake, the GPU 0.1 µs a row over the link or resident; no
-    /// landing line.
+    /// stored and resident alike, which fixtures price by.
     pub fn reference(record_bytes: u64) -> Self {
+        let record = NonZeroU64::new(record_bytes).expect("reference record_bytes must be non-zero");
         let ns = |nanoseconds: u32| Nanoseconds::try_from(nanoseconds).expect("a fixture line");
-        // A bandwidth term: `nanoseconds` at the reference record, at its
-        // rate over `record_bytes`.
         let rate = |nanoseconds: u64| {
-            let record = Self::REFERENCE_RECORD;
-            let scaled = (nanoseconds * record_bytes + record / 2) / record;
+            let reference = Self::REFERENCE_RECORD;
+            let scaled = (nanoseconds * record_bytes + reference / 2) / reference;
             ns(u32::try_from(scaled).expect("a fixture line within u32 nanoseconds"))
         };
+        let link = PassLine { weights: rate(86_000), row: ns(100) };
+        let resident = PassLine { weights: rate(5_000), row: ns(100) };
+        let cpu = CpuLines {
+            expert: RowLine { one: rate(40_000), row: RowCost::Measured(ns(1_000)) },
+            handshake: ns(4_000),
+        };
         Self {
-            host: HostLines {
-                cpu: Some(CpuLines {
-                    expert: RowLine { one: rate(40_000), row: RowCost::Measured(ns(1_000)) },
-                    handshake: ns(4_000),
-                }),
-                memory: Some(rate(38_000)),
-                joint_memory: None,
-                landing: None,
-                record_bytes,
-            },
-            gpu: GpuLines {
-                link: PassLine { weights: rate(86_000), row: ns(100) },
-                resident: PassLine { weights: rate(5_000), row: ns(100) },
-                moves: Moves::NONE,
-                baseline_dma: None,
-                contended_link: None,
-            },
+            host: HostLines::discrete(
+                DiscreteHost::uncontended(
+                    CpuOffload::Enabled(cpu),
+                    rate(38_000),
+                    link.weights,
+                    ZERO_FILE_LINE,
+                ),
+                record,
+            ),
+            gpu: GpuLines::new(link, resident),
         }
     }
 }
@@ -1066,11 +1282,30 @@ mod tests {
         ExpertLines::reference(ExpertLines::REFERENCE_RECORD)
     }
 
-    /// Reference lines without shared `HostRam` bus contention (`memory: None`),
+    #[test]
+    fn tier_demand_charges_resident_service_and_whole_round_trip() {
+        let mut gpu = lines().gpu;
+        let transfer = ReadLine::new(1e-6, 1e-9).unwrap();
+        gpu.link = PassLine::of(10e-6, 1e-6).unwrap();
+        gpu.resident = PassLine::of(2e-6, 4e-6).unwrap();
+        assert!(gpu.demand_beats_direct(transfer, 3999, 1e-6));
+        assert!(!gpu.demand_beats_direct(transfer, 4000, 1e-6), "direct wins ties");
+        assert!(!gpu.demand_beats_direct(transfer, 3999, 0.));
+        assert!(!gpu.demand_beats_direct(transfer, 3999, f64::NAN));
+        assert!(!gpu.demand_beats_direct(transfer, 0, 1e-6));
+        gpu.moves.link = Nanoseconds::of(1e-6).unwrap();
+        assert!(!gpu.demand_beats_direct(transfer, 3999, 1e-6));
+    }
+
+    /// Reference lines without shared `HostRam` bus contention (`memory = 0 ns`),
     /// for testing pure two-queue makespan and handshake arithmetic.
     fn uncontended_lines() -> ExpertLines {
-        let base = lines();
-        ExpertLines { host: HostLines { memory: None, joint_memory: None, ..base.host }, ..base }
+        let mut base = lines();
+        if let Some(d) = base.host.as_discrete_mut() {
+            d.memory = Nanoseconds(0);
+            d.joint_memory = Nanoseconds(0);
+        }
+        base
     }
 
     fn misses(count: usize, rows: f64) -> Vec<Miss> {
@@ -1113,16 +1348,16 @@ mod tests {
     /// layer that reads nothing in place never waits for the moves.
     #[test]
     fn moves_on_the_link_send_misses_to_the_cpu() {
-        let lines = uncontended_lines().moving(Some((100e-6, 0.5)));
+        let lines = uncontended_lines().moving((100e-6, 0.5));
         assert_eq!(lines.gpu.moves, Moves { link: Nanoseconds(100_000), records: 0.5 });
         let four = lines.serve(Pass::Decode, &hits(9.), &misses(4, 1.));
         assert_eq!(four.at(Site::Cpu), 4, "{four:?}");
         assert!((four.end_seconds - 164e-6).abs() < 1e-12, "{four:?}");
-        let unsited = ExpertLines { host: HostLines { cpu: None, ..lines.host }, ..lines };
+        let mut unsited = lines;
+        unsited.host.as_discrete_mut().unwrap().cpu = CpuOffload::Disabled;
         let one = unsited.serve(Pass::Decode, &hits(9.), &misses(1, 1.));
         assert!((one.end_seconds - 186e-6).abs() < 1e-12, "{one:?}");
         assert_eq!(unsited.serve(Pass::Decode, &hits(9.), &[]).exposed, Exposed::default());
-        assert_eq!(lines.moving(None), lines);
     }
 
     /// The handshake is the CPU's first miss's: one miss beside 45 µs of
@@ -1139,29 +1374,107 @@ mod tests {
         assert!((shown.exposed.handshake_seconds - 4e-6).abs() < 1e-12, "{shown:?}");
     }
 
+    #[test]
+    fn exact_site_record_multiplicities_and_release_crossings() {
+        let ns = |n: u32| Nanoseconds::try_from(n).unwrap();
+        let mut lines = uncontended_lines();
+        lines.gpu.link = PassLine { weights: ns(4), row: ns(4) };
+        lines.gpu.moves.link = ns(1);
+        lines.host.as_discrete_mut().unwrap().contended_link = ns(4);
+        lines.host.as_discrete_mut().unwrap().cpu = CpuOffload::Enabled(CpuLines {
+            expert: RowLine { one: ns(4), row: RowCost::Measured(ns(1)) },
+            handshake: ns(1),
+        });
+        let mut demand = misses(2, 1.);
+        demand[1].rows = 3.;
+        let served = lines.serve(Pass::Decode, &[], &demand);
+        assert_eq!(served.sites, [Site::Link, Site::Cpu]);
+        assert_eq!(served.end_seconds, 7. * 1e-9);
+
+        // Enumerate every subset independently, including tie resources,
+        // delayed file queues, and both signs of the CPU intercept.
+        for (one, slope, row, contended) in [(4, 1, 4, 4), (2, 5, 2, 5), (3, 0, 1, 8)] {
+            let cpu = CpuLines {
+                expert: RowLine { one: ns(one), row: RowCost::Measured(ns(slope)) },
+                handshake: ns(1),
+            };
+            lines.host.as_discrete_mut().unwrap().cpu = CpuOffload::Enabled(cpu);
+            lines.gpu.link.row = ns(row);
+            lines.host.as_discrete_mut().unwrap().contended_link = ns(contended);
+            for n in 1usize..=5 {
+                for tier in 0..=n {
+                    for busy in [1, 13] {
+                        lines.gpu.moves.link = ns(busy);
+                        for pattern in 0..(1usize << n) {
+                            let batch: Vec<_> = (0..n).map(|i| Miss {
+                                rows: if pattern >> i & 1 == 0 { 1. } else { 3. },
+                                ready_seconds: if i < tier { 0. } else { 16. * 1e-9 },
+                            }).collect();
+                            let eval = |mask: usize| {
+                                let mut host = 0u64;
+                                let mut gpu = 0u64;
+                                let mut count = 0u32;
+                                for (i, m) in batch.iter().enumerate() {
+                                    let ready = if i < tier { 0 } else { 16 };
+                                    if mask >> i & 1 == 1 {
+                                        host = host.max(ready) + u64::from(count == 0) + cpu.expert.nanoseconds(m.rows) as u64;
+                                        count += 1;
+                                    } else {
+                                        let floor = if mask == 0 { 4 } else { contended };
+                                        gpu = gpu.max(ready).max(busy as u64) + floor.max(row * m.rows as u32) as u64;
+                                    }
+                                }
+                                (host.max(gpu), host, count, gpu)
+                            };
+                            let mut order: Vec<_> = (0..n).collect();
+                            let is_flat = |i: usize| row * batch[i].rows as u32 <= contended;
+                            order.sort_by_key(|&i| (i >= tier, !is_flat(i), if is_flat(i) { batch[i].rows as u32 } else { 0 }));
+                            let key = |mask: usize| {
+                                let mut flats = 0;
+                                let mut id = 0;
+                                for (rank, &i) in order.iter().enumerate() {
+                                    if mask >> i & 1 != 0 {
+                                        flats += usize::from(is_flat(i));
+                                        id |= 1usize << rank;
+                                    }
+                                }
+                                (eval(mask), std::cmp::Reverse(flats), id)
+                            };
+                            let optimum = (0..(1usize << n)).min_by_key(|&mask| key(mask)).unwrap();
+                            let answer = lines.serve(Pass::Decode, &[], &batch);
+                            let mask = answer.sites.iter().enumerate().fold(0, |bits, (i, site)| {
+                                bits | (usize::from(*site == Site::Cpu) << i)
+                            });
+                            assert_eq!(mask, optimum, "batch={batch:?}, lines={lines:?}");
+                            assert!((answer.end_seconds * 1e9 - eval(optimum).0 as f64).abs() < 1e-9);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// Fewest-rows-first assigns cheap 1-row misses to CPU while multi-row
     /// misses stay on GPU where extra rows are free over the link.
     #[test]
     fn fewest_rows_first_assigns_one_row_misses_to_cpu_before_multi_row() {
         let ns = |v: u32| Nanoseconds::try_from(v).unwrap();
+        let link = PassLine { weights: ns(100_000), row: ns(100) };
+        let resident = PassLine { weights: ns(5_000), row: ns(100) };
         let lines = ExpertLines {
-            host: HostLines {
-                cpu: Some(CpuLines {
-                    expert: RowLine { one: ns(60_000), row: RowCost::Measured(ns(40_000)) },
-                    handshake: ns(0),
-                }),
-                memory: None,
-                joint_memory: None,
-                landing: None,
-                record_bytes: 1,
-            },
-            gpu: GpuLines {
-                link: PassLine { weights: ns(100_000), row: ns(100) },
-                resident: PassLine { weights: ns(5_000), row: ns(100) },
-                moves: Moves::NONE,
-                baseline_dma: None,
-                contended_link: None,
-            },
+            host: HostLines::discrete(
+                DiscreteHost::uncontended(
+                    CpuOffload::Enabled(CpuLines {
+                        expert: RowLine { one: ns(60_000), row: RowCost::Measured(ns(40_000)) },
+                        handshake: ns(0),
+                    }),
+                    ns(0),
+                    link.weights,
+                    ZERO_FILE_LINE,
+                ),
+                NonZeroU64::new(1).unwrap(),
+            ),
+            gpu: GpuLines::new(link, resident),
         };
         let served = lines.serve(
             Pass::Decode,
@@ -1178,7 +1491,8 @@ mod tests {
         let lines = lines();
         let wide = lines.serve(Pass::Decode, &[], &misses(2, 512.));
         assert_eq!(wide.at(Site::Link), 2, "{wide:?}");
-        let unsited = ExpertLines { host: HostLines { cpu: None, ..lines.host }, ..lines };
+        let mut unsited = lines;
+        unsited.host.as_discrete_mut().unwrap().cpu = CpuOffload::Disabled;
         let in_place = unsited.serve(Pass::Decode, &hits(9.), &misses(3, 1.));
         assert_eq!(in_place.at(Site::Link), 3);
         assert!((in_place.exposed.gpu_seconds - 3. * 86e-6).abs() < 1e-12);
@@ -1221,11 +1535,10 @@ mod tests {
     #[test]
     fn the_gpu_lines_are_what_sampled_blocks_took() {
         let lines = lines();
-        let passed = lines.passed(Some([100e-6, 20e-6, 300e-6, 50e-6]));
+        let passed = lines.passed([100e-6, 20e-6, 300e-6, 50e-6]);
         assert_eq!((passed.gpu.resident.weights.get(), passed.gpu.link.weights.get()), (20_000., 300_000.));
         assert_eq!((passed.gpu.resident.row, passed.gpu.link.row), (lines.gpu.resident.row, lines.gpu.link.row));
-        assert_eq!(lines.passed(Some([100e-6, 20e-6, 5., 0.])).gpu.link.weights.word(), i32::MAX);
-        assert_eq!(lines.passed(None), lines);
+        assert_eq!(lines.passed([100e-6, 20e-6, 5., 0.]).gpu.link.weights.word(), i32::MAX);
     }
 
     /// Rows past an expert's first along a GPU line are what its arithmetic
@@ -1244,15 +1557,15 @@ mod tests {
     #[test]
     fn the_site_line_is_what_its_requests_took() {
         let lines = lines();
-        let sited = lines.sited(Some([30e-6, 400e-6]));
-        let cpu = sited.host.cpu.unwrap();
+        let sited = lines.sited([30e-6, 400e-6]);
+        let cpu = sited.host.as_discrete().unwrap().cpu.lines().unwrap();
         assert_eq!((cpu.handshake.get(), cpu.expert.one.get()), (30_000., 400_000.));
-        assert_eq!(cpu.expert.row, lines.host.cpu.unwrap().expert.row);
-        let slow = lines.sited(Some([30e-6, 5.])).host.cpu.unwrap();
+        assert_eq!(cpu.expert.row, lines.host.as_discrete().unwrap().cpu.lines().unwrap().expert.row);
+        let slow = lines.sited([30e-6, 5.]).host.as_discrete().unwrap().cpu.lines().unwrap();
         assert_eq!(slow.expert.one.word(), i32::MAX);
-        assert_eq!(lines.sited(None), lines);
-        let unsited = ExpertLines { host: HostLines { cpu: None, ..lines.host }, ..lines };
-        assert_eq!(unsited.sited(Some([30e-6, 400e-6])), unsited);
+        let mut unsited = lines;
+        unsited.host.as_discrete_mut().unwrap().cpu = CpuOffload::Disabled;
+        assert_eq!(unsited.sited([30e-6, 400e-6]), unsited);
     }
 
     /// The policy words are the lines' nanoseconds; the GPU's and
@@ -1264,10 +1577,10 @@ mod tests {
         let lines = uncontended_lines();
         // A layout of its own: each word at an offset no other takes.
         let layout = PolicyLayout { words: 11, cpu: 0, cpu_row: 1, handshake: 2, link: 3, link_contended: 9, link_row: 4, link_busy: 8, hit: 5, hit_row: 6, priced: 7 };
-        let words = |site, priced| ExpertLines::policy(&layout, site, priced).into_iter().collect::<std::collections::BTreeMap<_, _>>();
+        let words = |l: &ExpertLines, site| l.policy(&layout, site).into_iter().collect::<std::collections::BTreeMap<_, _>>();
         let word = |offset: usize| offset;
-        let sited = SiteLines::Measured(lines.host.cpu.as_ref().unwrap());
-        let both = words(sited, Some(&lines));
+        let sited = SiteLines::Measured(lines.host.as_discrete().unwrap().cpu.as_lines().unwrap());
+        let both = words(&lines, sited);
         assert_eq!(both[&word(layout.cpu)], 40_000);
         assert_eq!(both[&word(layout.cpu_row)], 1_000);
         assert_eq!(both[&word(layout.handshake)], 4_000);
@@ -1278,17 +1591,17 @@ mod tests {
         // With shared HostRam contention (`memory = 38 µs`, `dma = 86 - 5 = 81 µs`),
         // POLICY_CPU_NS reflects the spare-headroom marginal cost `71_581 ns`.
         let contended = self::lines();
-        let contended_words = words(SiteLines::Measured(contended.host.cpu.as_ref().unwrap()), Some(&contended));
+        let contended_words = words(&contended, SiteLines::Measured(contended.host.as_discrete().unwrap().cpu.as_lines().unwrap()));
         assert_eq!(contended_words[&word(layout.cpu)], 71_581);
         assert_eq!(contended_words[&word(layout.priced)], 1);
-        let unpriced = words(sited, None);
+        let unpriced: std::collections::BTreeMap<_, _> = ExpertLines::unpriced_policy(&layout).into_iter().collect();
         assert_eq!(unpriced[&word(layout.priced)], 0);
         assert!(!unpriced.contains_key(&word(layout.link)));
         assert!(!unpriced.contains_key(&word(layout.cpu)));
-        let pending = words(SiteLines::Pending, Some(&lines));
+        let pending = words(&lines, SiteLines::Pending);
         assert_eq!(pending[&word(layout.priced)], 0);
         assert!(!pending.contains_key(&word(layout.link)) && !pending.contains_key(&word(layout.cpu)));
-        let unsited = words(SiteLines::Unsited, Some(&lines));
+        let unsited = words(&lines, SiteLines::Unsited);
         assert_eq!(unsited[&word(layout.priced)], 1);
         assert!(!unsited.contains_key(&word(layout.cpu)));
         assert_eq!(Nanoseconds::of(1.6e-9), Ok(Nanoseconds(2)));
@@ -1348,8 +1661,8 @@ mod tests {
         assert_eq!(lines.expert.row, RowCost::Measured(Nanoseconds(25_000)));
     }
 
-    /// Build `ExpertLines` for a 3 MB expert given link bandwidth (`b_link_gbs`),
-    /// uncontended HostRam bandwidth (`b_mem_gbs`, `None` on unified memory),
+    /// Build discrete `ExpertLines` for a 3 MB expert given link bandwidth (`b_link_gbs`),
+    /// uncontended HostRam bandwidth (`b_mem_gbs`, `None` for zero-cost uncontended bus),
     /// measured concurrent `DMA ∥ CPU` aggregate bandwidth (`b_joint_gbs`), and
     /// uncontended CPU-site time (`cpu_ns`).
     fn topology_lines(
@@ -1361,24 +1674,26 @@ mod tests {
         const RECORD: u64 = 3_000_000;
         let ns_of_gbs = |gbs: f64| Nanoseconds::of(RECORD as f64 / (gbs * 1e9)).unwrap();
         let ns = |v: u32| Nanoseconds::try_from(v).unwrap();
+        let link = PassLine { weights: ns(ns_of_gbs(b_link_gbs).0 + 5_000), row: ns(100) };
+        let resident = PassLine { weights: ns(5_000), row: ns(100) };
+        let memory = b_mem_gbs.map_or(ns(0), ns_of_gbs);
+        let joint = b_joint_gbs.map_or(memory, ns_of_gbs).max(memory);
         ExpertLines {
-            host: HostLines {
-                cpu: Some(CpuLines {
-                    expert: RowLine { one: ns(cpu_ns), row: RowCost::Measured(ns(1_000)) },
-                    handshake: ns(4_000),
-                }),
-                memory: b_mem_gbs.map(ns_of_gbs),
-                joint_memory: b_joint_gbs.map(ns_of_gbs),
-                landing: None,
-                record_bytes: RECORD,
-            },
-            gpu: GpuLines {
-                link: PassLine { weights: ns(ns_of_gbs(b_link_gbs).0 + 5_000), row: ns(100) },
-                resident: PassLine { weights: ns(5_000), row: ns(100) },
-                moves: Moves::NONE,
-                baseline_dma: None,
-                contended_link: None,
-            },
+            host: HostLines::discrete(
+                DiscreteHost::new(
+                    CpuOffload::Enabled(CpuLines {
+                        expert: RowLine { one: ns(cpu_ns), row: RowCost::Measured(ns(1_000)) },
+                        handshake: ns(4_000),
+                    }),
+                    memory,
+                    joint,
+                    link.weights,
+                    ZERO_FILE_LINE,
+                )
+                .unwrap(),
+                NonZeroU64::new(RECORD).unwrap(),
+            ),
+            gpu: GpuLines::new(link, resident),
         }
     }
 
@@ -1390,12 +1705,12 @@ mod tests {
     fn gen5_dual_channel_ddr5_suppresses_cpu_site() {
         let layout = PolicyLayout { words: 11, cpu: 0, cpu_row: 1, handshake: 2, link: 3, link_contended: 9, link_row: 4, link_busy: 8, hit: 5, hit_row: 6, priced: 7 };
         let words = |lines: &ExpertLines| {
-            ExpertLines::policy(&layout, SiteLines::Measured(lines.host.cpu.as_ref().unwrap()), Some(lines))
+            lines
+                .policy(&layout, SiteLines::Measured(lines.host.as_discrete().unwrap().cpu.as_lines().unwrap()))
                 .into_iter()
                 .collect::<std::collections::BTreeMap<_, _>>()
         };
 
-        // Measured arbitration slowdown: `B_joint = 42.0 GB/s < B_link = 43.6 GB/s`.
         let contended = topology_lines(43.6, Some(47.8), Some(42.0), 75_000);
         assert_eq!(contended.effective_cpu(), None);
         let served = contended.serve(Pass::Decode, &hits(2.), &misses(8, 1.));
@@ -1405,9 +1720,6 @@ mod tests {
         assert_eq!(pol[&layout.priced], 0, "POLICY_PRICED must be cleared when CPU-site has zero headroom");
         assert!(!pol.contains_key(&layout.cpu));
 
-        // Conservative analytical fallback (unprobed `joint_memory: None`, `B_joint = B_mem = 47.8 GB/s`):
-        // spare headroom is only `4.2 GB/s` (`t_spare ≈ 714 µs`), so pricing `t_spare`
-        // directly into `effective_one` keeps all 8 decode misses on Link (`C = 0`).
         let analytical = topology_lines(43.6, Some(47.8), None, 75_000);
         let eff = analytical.effective_cpu().expect("positive spare headroom prices t_spare");
         assert!(eff.expert.one.get() > 700_000., "expected ~714 us residual bus cost, got {}", eff.expert.one.get());
@@ -1452,49 +1764,53 @@ mod tests {
         let epyc = topology_lines(43.6, Some(300.0), Some(295.0), 75_000);
         let uncontended = topology_lines(43.6, None, None, 75_000);
 
-        assert_eq!(epyc.effective_cpu(), epyc.host.cpu, "EPYC spare headroom must not throttle CPU-site");
+        assert_eq!(epyc.effective_cpu(), epyc.host.as_discrete().unwrap().cpu.lines(), "EPYC spare headroom must not throttle CPU-site");
         let served = epyc.serve(Pass::Decode, &hits(2.), &misses(8, 1.));
         let served_uncontended = uncontended.serve(Pass::Decode, &hits(2.), &misses(8, 1.));
         assert_eq!(served.sites, served_uncontended.sites);
         assert!(served.at(Site::Cpu) >= 3, "CPU should run in parallel with Gen5 DMA on EPYC: {served:?}");
     }
 
-    /// 4. Unified memory (Apple Silicon / GB10): `HostLines::memory == None`
-    ///    -> `contended_memory()` is `None` and CPU pricing is completely unaffected.
+    /// 4. Unified memory (Apple Silicon / GB10): `HostTier::Unified` cannot hold
+    ///    a discrete CPU offload site or discrete bus contention by construction.
     #[test]
     fn unified_memory_has_no_shared_link_contention() {
-        let unified = topology_lines(43.6, None, Some(40.0), 75_000);
-        assert_eq!(unified.host.contended_memory(), None);
-        assert_eq!(unified.effective_cpu(), unified.host.cpu);
+        let ns = |v: u32| Nanoseconds::try_from(v).unwrap();
+        let unified = ExpertLines {
+            host: HostLines::unified(ZERO_RECORD_LINE, NonZeroU64::new(3_000_000).unwrap()),
+            gpu: GpuLines::unified(PassLine { weights: ns(5_000), row: ns(100) }),
+        };
+        assert!(unified.host.as_discrete().is_none());
+        assert_eq!(unified.effective_cpu(), None);
+        assert_eq!(unified.contended_link_line(), unified.gpu.link);
     }
 
-    /// 5. Backward compatibility: existing cached `HostLines` JSON without
-    ///    `joint_memory` deserializes cleanly with `joint_memory: None`.
+    /// 5. `DiscreteHost::new` rejects inverted contention (`joint_memory < memory`)
+    ///    and serializes/deserializes cleanly without optional fields.
     #[test]
-    fn host_lines_deserializes_without_joint_memory_field() {
-        let legacy_json = r#"{"cpu":null,"memory":38000,"landing":null,"record_bytes":1930000}"#;
-        let host: HostLines = serde_json::from_str(legacy_json).expect("legacy HostLines JSON must deserialize");
-        assert_eq!(host.memory, Some(Nanoseconds(38_000)));
-        assert_eq!(host.joint_memory, None);
-        assert_eq!(host.contended_memory(), Some(Nanoseconds(38_000)));
+    fn discrete_host_rejects_inverted_contention_and_roundtrips() {
+        let ns = |v: u32| Nanoseconds::try_from(v).unwrap();
+        assert_eq!(
+            DiscreteHost::new(CpuOffload::Disabled, ns(38_000), ns(30_000), ns(86_000), ZERO_FILE_LINE),
+            Err(HostTopologyError::JointFasterThanUncontended { memory_ns: 38_000, joint_ns: 30_000 })
+        );
+        let host = HostLines::discrete(
+            DiscreteHost::uncontended(CpuOffload::Disabled, ns(38_000), ns(86_000), ZERO_FILE_LINE),
+            NonZeroU64::new(1_930_000).unwrap(),
+        );
+        let json = serde_json::to_string(&host).unwrap();
+        let back: HostLines = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, host);
     }
 
     /// 6. Pure DMA transfer time (`gpu.link.weights - gpu.resident.weights`) is
-    ///    used for `HostRam` bus contention: on Gen5 2-ch DDR5 (`B_dma = 43.57 GB/s`,
-    ///    `resident = 12 µs`, `link = dma + resident`), a contended `B_joint = 43.0 GB/s`
-    ///    is below `B_dma` (even though above `b / link`), so CPU-site is suppressed (`None`).
-    ///    On Gen4 3090 (`B_dma = 19.31 GB/s`, `B_joint = 36.90 GB/s`), CPU-site stays enabled.
+    ///    used for `HostRam` bus contention.
     #[test]
     fn effective_cpu_compares_against_pure_dma_excluding_resident_compute() {
-        // 54d009 Gen5 2-ch DDR5: at B_joint = B_mem = 47.83 GB/s > B_dma = 43.57 GB/s,
-        // B_spare = 4.26 GB/s (`t_spare ≈ 704 µs`), so pricing `t_spare` into
-        // `effective_one` keeps all 8 decode misses on Link (`C = 0`).
         let gen5_54d009 = topology_lines(43.57, Some(47.83), Some(47.83), 180_000);
         assert!(gen5_54d009.effective_cpu().unwrap().expert.one.get() > 700_000.);
         assert_eq!(gen5_54d009.serve(Pass::Decode, &hits(2.), &misses(8, 1.)).at(Site::Cpu), 0);
 
-        // Even with a much slower CPU (`cpu.one = 2,000 µs` on Ryzen 9800X3D IQ2_XXS),
-        // `effective_one` stays `>= 2,000 µs` and keeps multi-miss bursts on Link (`C = 0`).
         let gen5_slow_cpu = topology_lines(49.06, Some(54.0), Some(52.0), 2_000_000);
         assert!(gen5_slow_cpu.effective_cpu().unwrap().expert.one.get() >= 2_000_000.);
         assert_eq!(gen5_slow_cpu.serve(Pass::Decode, &hits(2.), &misses(20, 1.)).at(Site::Cpu), 0);
@@ -1502,7 +1818,6 @@ mod tests {
         let gen5 = topology_lines(43.57, Some(47.8), Some(43.0), 75_000);
         assert_eq!(gen5.effective_cpu(), None);
 
-        // eb8096 Gen4 3090: B_dma = 19.31 GB/s, B_joint = 36.90 GB/s -> CPU-site stays enabled!
         let gen4_3090 = topology_lines(19.31, Some(47.8), Some(36.90), 261_000);
         assert!(gen4_3090.effective_cpu().is_some(), "Gen4 3090 (B_joint 36.9 >> B_dma 19.31) must keep CPU-site enabled");
     }
@@ -1513,51 +1828,44 @@ mod tests {
     #[test]
     fn passed_never_shrinks_effective_cpu_or_enables_suppressed_site() {
         let ns = |v: u32| Nanoseconds::try_from(v).unwrap();
-        let make_host = |t_dma_ns: u32, t_joint_ns: u32, cpu_ns: u32| ExpertLines {
-            host: HostLines {
-                cpu: Some(CpuLines {
-                    expert: RowLine { one: ns(cpu_ns), row: RowCost::Measured(ns(1_000)) },
-                    handshake: ns(4_000),
-                }),
-                memory: Some(ns(t_joint_ns)),
-                joint_memory: Some(ns(t_joint_ns)),
-                landing: None,
-                record_bytes: 3_000_000,
-            },
-            gpu: GpuLines {
-                link: PassLine { weights: ns(t_dma_ns + 5_000), row: ns(100) },
-                resident: PassLine { weights: ns(5_000), row: ns(100) },
-                moves: Moves::NONE,
-                baseline_dma: None,
-                contended_link: None,
-            },
+        let make_host = |t_dma_ns: u32, t_joint_ns: u32, cpu_ns: u32| {
+            let link = PassLine { weights: ns(t_dma_ns + 5_000), row: ns(100) };
+            let resident = PassLine { weights: ns(5_000), row: ns(100) };
+            ExpertLines {
+                host: HostLines::discrete(
+                    DiscreteHost::uncontended(
+                        CpuOffload::Enabled(CpuLines {
+                            expert: RowLine { one: ns(cpu_ns), row: RowCost::Measured(ns(1_000)) },
+                            handshake: ns(4_000),
+                        }),
+                        ns(t_joint_ns),
+                        link.weights,
+                        ZERO_FILE_LINE,
+                    ),
+                    NonZeroU64::new(3_000_000).unwrap(),
+                ),
+                gpu: GpuLines::new(link, resident),
+            }
         };
 
-        // High-headroom host (`t_joint / t_dma = 50 / 100 = 0.50`, `t_spare = 100 µs`):
-        // inflating `gpu.link.weights` via `passed()` must keep `effective_cpu_for`
-        // pinned to the load-time `t_spare = 100 µs`, even across repeated updates.
         let high = make_host(100_000, 50_000, 40_000);
-        let cpu = high.host.cpu.unwrap();
+        let cpu = high.host.as_discrete().unwrap().cpu.lines().unwrap();
         let before = high.effective_cpu_for(cpu).expect("50% headroom enables CPU-site");
         assert_eq!(before.expert.one, ns(100_000));
 
-        let contended_once = high.passed(Some([10e-6, 5e-6, 220e-6, 50e-6]));
+        let contended_once = high.passed([10e-6, 5e-6, 220e-6, 50e-6]);
         let after_once = contended_once.effective_cpu_for(cpu).expect("still enabled");
         assert_eq!(after_once.expert.one, before.expert.one, "passed() must not shrink t_spare");
 
-        let contended_twice = contended_once.passed(Some([10e-6, 5e-6, 400e-6, 50e-6]));
+        let contended_twice = contended_once.passed([10e-6, 5e-6, 400e-6, 50e-6]);
         let after_twice = contended_twice.effective_cpu_for(cpu).expect("still enabled");
         assert_eq!(after_twice.expert.one, before.expert.one, "repeated passed() must preserve load-time baseline_dma");
 
-        // Narrow-headroom DDR4 host (`t_joint / t_dma = 44 / 50 = 0.88`):
-        // residual bus time `t_spare = (44*50)/(50-44) = 366_667 ns` stays pinned
-        // to load-time `baseline_dma` even when `passed()` inflates `gpu.link.weights`
-        // from 55 µs to 115 µs (which would otherwise shrink `t_spare` to 73.3 µs).
         let ddr4 = make_host(50_000, 44_000, 40_000);
-        let ddr4_cpu = ddr4.host.cpu.unwrap();
+        let ddr4_cpu = ddr4.host.as_discrete().unwrap().cpu.lines().unwrap();
         let ddr4_before = ddr4.effective_cpu_for(ddr4_cpu).expect("positive spare headroom prices t_spare");
         assert_eq!(ddr4_before.expert.one, ns(366_667));
-        let ddr4_passed = ddr4.passed(Some([10e-6, 5e-6, 115e-6, 50e-6]));
+        let ddr4_passed = ddr4.passed([10e-6, 5e-6, 115e-6, 50e-6]);
         let ddr4_after = ddr4_passed.effective_cpu_for(ddr4_cpu).expect("still priced at load-time t_spare");
         assert_eq!(
             ddr4_after.expert.one,
@@ -1574,42 +1882,40 @@ mod tests {
     fn ddr4_narrow_headroom_suppresses_cpu_site_while_high_headroom_keeps_it_enabled() {
         let ns = |v: u32| Nanoseconds::try_from(v).unwrap();
         let layout = PolicyLayout { words: 11, cpu: 0, cpu_row: 1, handshake: 2, link: 3, link_contended: 9, link_row: 4, link_busy: 8, hit: 5, hit_row: 6, priced: 7 };
-        let make = |t_dma_ns: u32, t_joint_ns: u32| ExpertLines {
-            host: HostLines {
-                cpu: Some(CpuLines {
-                    expert: RowLine { one: ns(40_000), row: RowCost::Measured(ns(1_000)) },
-                    handshake: ns(4_000),
-                }),
-                memory: Some(ns(t_joint_ns)),
-                joint_memory: Some(ns(t_joint_ns)),
-                landing: None,
-                record_bytes: 3_000_000,
-            },
-            gpu: GpuLines {
-                link: PassLine { weights: ns(t_dma_ns + 5_000), row: ns(100) },
-                resident: PassLine { weights: ns(5_000), row: ns(100) },
-                moves: Moves::NONE,
-                baseline_dma: None,
-                contended_link: None,
-            },
+        let make = |t_dma_ns: u32, t_joint_ns: u32| {
+            let link = PassLine { weights: ns(t_dma_ns + 5_000), row: ns(100) };
+            let resident = PassLine { weights: ns(5_000), row: ns(100) };
+            ExpertLines {
+                host: HostLines::discrete(
+                    DiscreteHost::uncontended(
+                        CpuOffload::Enabled(CpuLines {
+                            expert: RowLine { one: ns(40_000), row: RowCost::Measured(ns(1_000)) },
+                            handshake: ns(4_000),
+                        }),
+                        ns(t_joint_ns),
+                        link.weights,
+                        ZERO_FILE_LINE,
+                    ),
+                    NonZeroU64::new(3_000_000).unwrap(),
+                ),
+                gpu: GpuLines::new(link, resident),
+            }
         };
 
-        // DDR4 host: `t_joint / t_dma = 44 / 50 = 0.88` -> `t_spare = 366_667 ns`,
-        // so narrow bursts (N <= 6) stay strictly GPU-only (`366.7 + 4 > 6 * 55`).
         let ddr4 = make(50_000, 44_000);
         assert_eq!(ddr4.effective_cpu().unwrap().expert.one, ns(366_667));
         let served = ddr4.serve(Pass::Decode, &hits(2.), &misses(6, 1.));
         assert_eq!(served.at(Site::Cpu), 0, "{served:?}");
         assert_eq!(served.at(Site::Link), 6, "{served:?}");
 
-        // Exact zero-spare-bandwidth boundary (`t_joint == t_dma`) -> suppressed (`None`).
         let boundary = make(50_000, 50_000);
         assert_eq!(boundary.effective_cpu(), None);
-        let pol: std::collections::BTreeMap<_, _> =
-            ExpertLines::policy(&layout, SiteLines::Measured(boundary.host.cpu.as_ref().unwrap()), Some(&boundary)).into_iter().collect();
+        let pol: std::collections::BTreeMap<_, _> = boundary
+            .policy(&layout, SiteLines::Measured(boundary.host.as_discrete().unwrap().cpu.as_lines().unwrap()))
+            .into_iter()
+            .collect();
         assert_eq!(pol[&layout.priced], 0);
 
-        // High-headroom host: `t_joint / t_dma = 50 / 100 = 0.50` -> enabled with `t_spare = 100 µs`.
         let high = make(100_000, 50_000);
         let eff = high.effective_cpu().expect("50% headroom must keep CPU-site enabled");
         assert_eq!(eff.expert.one, ns(100_000));
@@ -1619,71 +1925,53 @@ mod tests {
 
     /// 9. Contended DMA rate physics: offloading C of N experts to CPU-site
     ///    is chosen iff `max((N - C) * t_dma_contended, fixed + C * t_cpu) < N * t_dma_uncontended`.
-    ///    Covers C=0 (contention makes every split slower), C>0 (strictly faster),
-    ///    C=N (all misses on CPU -> 0 GPU DMA so no DMA contention), exact tie
-    ///    (stays at C=0), and zero contention (`t_dma_contended == t_dma_uncontended`).
     #[test]
     fn contended_dma_rate_governs_cpu_offload_split() {
         let ns = |v: u32| Nanoseconds::try_from(v).unwrap();
-        let make = |link_ns: u32, contended_ns: u32, cpu_ns: u32, handshake_ns: u32| ExpertLines {
-            host: HostLines {
-                cpu: Some(CpuLines {
-                    expert: RowLine { one: ns(cpu_ns), row: RowCost::Measured(ns(0)) },
-                    handshake: ns(handshake_ns),
-                }),
-                memory: None,
-                joint_memory: None,
-                landing: None,
-                record_bytes: 3_000_000,
-            },
-            gpu: GpuLines {
-                link: PassLine { weights: ns(link_ns), row: ns(0) },
-                resident: PassLine { weights: ns(0), row: ns(0) },
-                moves: Moves::NONE,
-                baseline_dma: None,
-                contended_link: Some(ns(contended_ns)),
-            },
+        let make = |link_ns: u32, contended_ns: u32, cpu_ns: u32, handshake_ns: u32| {
+            let link = PassLine { weights: ns(link_ns), row: ns(0) };
+            let resident = PassLine { weights: ns(0), row: ns(0) };
+            ExpertLines {
+                host: HostLines::discrete(
+                    DiscreteHost::new(
+                        CpuOffload::Enabled(CpuLines {
+                            expert: RowLine { one: ns(cpu_ns), row: RowCost::Measured(ns(0)) },
+                            handshake: ns(handshake_ns),
+                        }),
+                        ns(0),
+                        ns(0),
+                        ns(contended_ns),
+                        ZERO_FILE_LINE,
+                    )
+                    .unwrap(),
+                    NonZeroU64::new(3_000_000).unwrap(),
+                ),
+                gpu: GpuLines::new(link, resident),
+            }
         };
 
-        // Case A (3060-32g / DDR4 contention): uncontended 100 µs, contended 180 µs,
-        // CPU 180 µs, handshake 20 µs, N = 3.
-        // GPU-only = 300 µs; C=1: max(360, 200)=360; C=2: max(180, 380)=380; C=3: 560.
-        // Every split is slower -> C = 0!
         let slow_split = make(100_000, 180_000, 180_000, 20_000);
         let served = slow_split.serve(Pass::Decode, &[], &misses(3, 1.));
         assert_eq!((served.at(Site::Cpu), served.at(Site::Link)), (0, 3), "{served:?}");
         assert!((served.end_seconds - 300e-6).abs() < 1e-12, "{served:?}");
 
-        // Case B (exact tie): uncontended 100 µs, contended 160 µs, CPU 250 µs,
-        // handshake 50 µs, N = 8.
-        // GPU-only = 800 µs; C=3: max(5*160=800, 50+750=800) = 800 µs (tie, not strictly faster).
-        // Must stay at C = 0!
         let exact_tie = make(100_000, 160_000, 250_000, 50_000);
         let served = exact_tie.serve(Pass::Decode, &[], &misses(8, 1.));
         assert_eq!((served.at(Site::Cpu), served.at(Site::Link)), (0, 8), "{served:?}");
         assert!((served.end_seconds - 800e-6).abs() < 1e-12, "{served:?}");
 
-        // Case C (strictly faster split under contention): uncontended 100 µs,
-        // contended 120 µs, CPU 150 µs, handshake 10 µs, N = 8.
-        // GPU-only = 800 µs; C=3: max(5*120=600, 10+450=460)=600; C=4: max(480, 610)=610.
-        // Optimal split is C = 3 (600 µs < 800 µs).
         let fast_split = make(100_000, 120_000, 150_000, 10_000);
         let served = fast_split.serve(Pass::Decode, &[], &misses(8, 1.));
         assert_eq!((served.at(Site::Cpu), served.at(Site::Link)), (3, 5), "{served:?}");
         assert!((served.end_seconds - 600e-6).abs() < 1e-12, "{served:?}");
 
-        // Case D (C = N: all misses on CPU -> 0 GPU misses -> no DMA contention):
-        // uncontended 100 µs, contended 500 µs, CPU 40 µs, handshake 10 µs, N = 1.
-        // GPU-only = 100 µs; C=1: gpu=0, cpu=50 µs < 100 µs -> C = 1!
         let all_cpu = make(100_000, 500_000, 40_000, 10_000);
         let served = all_cpu.serve(Pass::Decode, &[], &misses(1, 1.));
         assert_eq!((served.at(Site::Cpu), served.at(Site::Link)), (1, 0), "{served:?}");
         assert!((served.end_seconds - 50e-6).abs() < 1e-12, "{served:?}");
 
-        // Case E (zero contention: contended == uncontended): matches uncontended schedule.
         let zero_cont = make(100_000, 100_000, 150_000, 10_000);
-        let no_field = ExpertLines { gpu: GpuLines { contended_link: None, ..zero_cont.gpu }, ..zero_cont };
-        assert_eq!(zero_cont.serve(Pass::Decode, &[], &misses(8, 1.)), no_field.serve(Pass::Decode, &[], &misses(8, 1.)));
+        assert_eq!(zero_cont.contended_link_line(), zero_cont.gpu.link);
     }
 
     /// 10. Bandwidth conservation when `contended_link` and `joint_memory` are both
@@ -1691,31 +1979,29 @@ mod tests {
     #[test]
     fn effective_cpu_with_contended_link_conserves_joint_bandwidth() {
         let ns = |v: u32| Nanoseconds::try_from(v).unwrap();
-        // B_dma_uncontended = 20 GB/s (150 µs), B_dma_contended = 14 GB/s (214.286 µs),
-        // B_cpu_contended = 18 GB/s (166.667 µs) -> B_joint = 32 GB/s (93.75 µs).
         const RECORD: f64 = 3_000_000.0;
         let t_dma = (RECORD / 20e9 * 1e9).round() as u32;
         let t_dma_cont = (RECORD / 14e9 * 1e9).round() as u32;
         let t_joint = (RECORD / 32e9 * 1e9).round() as u32;
-        let resident = 5_000u32;
+        let resident_ns = 5_000u32;
+        let link = PassLine { weights: ns(t_dma + resident_ns), row: ns(100) };
+        let resident = PassLine { weights: ns(resident_ns), row: ns(100) };
         let lines = ExpertLines {
-            host: HostLines {
-                cpu: Some(CpuLines {
-                    expert: RowLine { one: ns(120_000), row: RowCost::Measured(ns(1_000)) },
-                    handshake: ns(4_000),
-                }),
-                memory: Some(ns(60_000)),
-                joint_memory: Some(ns(t_joint)),
-                landing: None,
-                record_bytes: RECORD as u64,
-            },
-            gpu: GpuLines {
-                link: PassLine { weights: ns(t_dma + resident), row: ns(100) },
-                resident: PassLine { weights: ns(resident), row: ns(100) },
-                moves: Moves::NONE,
-                baseline_dma: Some(ns(t_dma)),
-                contended_link: Some(ns(t_dma_cont + resident)),
-            },
+            host: HostLines::discrete(
+                DiscreteHost::new(
+                    CpuOffload::Enabled(CpuLines {
+                        expert: RowLine { one: ns(120_000), row: RowCost::Measured(ns(1_000)) },
+                        handshake: ns(4_000),
+                    }),
+                    ns(60_000),
+                    ns(t_joint),
+                    ns(t_dma_cont + resident_ns),
+                    ZERO_FILE_LINE,
+                )
+                .unwrap(),
+                NonZeroU64::new(RECORD as u64).unwrap(),
+            ),
+            gpu: GpuLines::new(link, resident),
         };
         let eff = lines.effective_cpu().expect("B_joint=32 > B_dma=20 keeps CPU enabled");
         let expected_cpu_bus = RECORD / 18e9 * 1e9;
@@ -1726,63 +2012,66 @@ mod tests {
         );
     }
 
-    /// 11. Backward compatibility: legacy `GpuLines` JSON without `contended_link`
-    ///     deserializes cleanly with `contended_link: None`.
+    /// 11. `GpuLines` round-trips cleanly with mandatory `baseline_dma`.
     #[test]
-    fn gpu_lines_deserializes_without_contended_link() {
-        let legacy = r#"{"link":{"weights":86000,"row":100},"resident":{"weights":5000,"row":100},"moves":{"link":0,"records":0.0}}"#;
-        let gpu: GpuLines = serde_json::from_str(legacy).expect("legacy GpuLines JSON must deserialize");
-        assert_eq!(gpu.contended_link, None);
-        assert_eq!(gpu.contended_link_line(), gpu.link);
+    fn gpu_lines_roundtrips_with_mandatory_baseline_dma() {
+        let gpu = GpuLines::new(
+            PassLine { weights: Nanoseconds(86_000), row: Nanoseconds(100) },
+            PassLine { weights: Nanoseconds(5_000), row: Nanoseconds(100) },
+        );
+        assert_eq!(gpu.baseline_dma, Nanoseconds(81_000));
+        let json = serde_json::to_string(&gpu).unwrap();
+        let back: GpuLines = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, gpu);
     }
 
-    /// 12. Regression for RTX 5090 Gen5 (`97c186`): when `contended_link` is
-    ///     measured (`link = 30.7 µs`, `contended_link = 61.0 µs`, `cpu = 89.5 µs`),
-    ///     CPU-site MUST be suppressed (`None`, 0 CPU jobs even with link-busy moves
-    ///     and N = 1..2 misses) both when `t_joint >= baseline_dma` and when
-    ///     `1 / t_link_contended + 1 / t_cpu <= 1 / t_link_uncontended`.
+    /// RTX 5090 Gen5. An idle link wins these bursts. While prior moves
+    /// occupy it, CPU service can complete before the next transfer starts.
     #[test]
-    fn rtx5090_gen5_with_contended_link_suppresses_cpu_site() {
+    fn exact_site_gen5_checks_backlog_and_contended_headroom() {
         let ns = |v: u32| Nanoseconds::try_from(v).unwrap();
-        let make = |t_joint_ns: u32| ExpertLines {
-            host: HostLines {
-                cpu: Some(CpuLines {
-                    expert: RowLine { one: ns(89_543), row: RowCost::Measured(ns(1_000)) },
-                    handshake: ns(4_000),
-                }),
-                memory: Some(ns(t_joint_ns)),
-                joint_memory: Some(ns(t_joint_ns)),
-                landing: None,
-                record_bytes: 1_350_000,
-            },
-            gpu: GpuLines {
-                link: PassLine { weights: ns(30_734), row: ns(100) },
-                resident: PassLine { weights: ns(2_700), row: ns(100) },
-                moves: Moves { link: ns(200_000), records: 1. },
-                baseline_dma: Some(ns(28_034)),
-                contended_link: Some(ns(60_973)),
-            },
+        let make = |t_joint_ns: u32| {
+            let link = PassLine { weights: ns(30_734), row: ns(100) };
+            let resident = PassLine { weights: ns(2_700), row: ns(100) };
+            let mut gpu = GpuLines::new(link, resident);
+            gpu.moves = Moves { link: ns(200_000), records: 1. };
+            ExpertLines {
+                host: HostLines::discrete(
+                    DiscreteHost::new(
+                        CpuOffload::Enabled(CpuLines {
+                            expert: RowLine { one: ns(89_543), row: RowCost::Measured(ns(1_000)) },
+                            handshake: ns(4_000),
+                        }),
+                        ns(t_joint_ns),
+                        ns(t_joint_ns),
+                        ns(60_973),
+                        ZERO_FILE_LINE,
+                    )
+                    .unwrap(),
+                    NonZeroU64::new(1_350_000).unwrap(),
+                ),
+                gpu,
+            }
         };
 
-        // Case 1: `t_joint >= baseline_dma` (B_joint <= B_dma_uncontended) with contended_link set.
-        let saturated = make(29_000);
-        assert_eq!(saturated.effective_cpu(), None);
-        assert_eq!(saturated.passed(Some([10e-6, 2.7e-6, 120e-6, 90e-6])).effective_cpu(), None);
-        assert_eq!(saturated.serve(Pass::Decode, &hits(2.), &misses(2, 1.)).at(Site::Cpu), 0);
-
-        // Case 2: `t_joint < baseline_dma` slightly (7% headroom), but contended DMA
-        // doubles to 61.0 µs so `1/60.97 + 1/89.54 = 0.0276 <= 1/30.73 = 0.0325` -> None.
-        let narrow = make(26_000);
-        assert_eq!(narrow.effective_cpu(), None);
-        assert_eq!(narrow.serve(Pass::Decode, &hits(2.), &misses(1, 1.)).at(Site::Cpu), 0);
-        assert_eq!(narrow.serve(Pass::Decode, &hits(2.), &misses(2, 1.)).at(Site::Cpu), 0);
+        for joint in [26_000, 29_000] {
+            let busy = make(joint);
+            let idle = ExpertLines { gpu: GpuLines { moves: Moves::NONE, ..busy.gpu }, ..busy };
+            assert_eq!(busy.effective_cpu().unwrap().expert.one, ns(89_543));
+            for count in [1, 2] {
+                let batch = misses(count, 1.);
+                assert_eq!(idle.serve(Pass::Decode, &hits(2.), &batch).at(Site::Cpu), 0);
+                assert_eq!(busy.serve(Pass::Decode, &hits(2.), &batch).at(Site::Cpu), count);
+            }
+        }
+        let full = make(60_973 - 2_700);
+        assert_eq!(make(60_973 - 2_701).effective_cpu(), None);
+        assert_eq!(full.effective_cpu(), None);
+        assert_eq!(full.serve(Pass::Decode, &hits(2.), &misses(2, 1.)).at(Site::Cpu), 0);
     }
 
     /// 13. Dual-channel DDR4 Gen4 host (`B_dma = 19.9 GB/s`, `B_dma_cont = 14 GB/s`,
-    ///     `B_joint = 26 GB/s`, `B_dma < B_joint < 1.5 * B_dma`): when `contended_link`
-    ///     is measured, exact aggregate-throughput conservation keeps CPU-site enabled
-    ///     so small bursts stay GPU-only (`C = 0`) while wide verify bursts (`N = 20`)
-    ///     split across `DMA || CPU` with strictly shorter makespan.
+    ///     `B_joint = 26 GB/s`, `B_dma < B_joint < 1.5 * B_dma`).
     #[test]
     fn ddr4_dual_channel_contended_link_admits_cpu_for_wide_verify_burst() {
         let ns = |v: u32| Nanoseconds::try_from(v).unwrap();
@@ -1790,62 +2079,57 @@ mod tests {
         let t_dma = (RECORD / 19.9e9 * 1e9).round() as u32;
         let t_dma_cont = (RECORD / 14.0e9 * 1e9).round() as u32;
         let t_joint = (RECORD / 26.0e9 * 1e9).round() as u32;
-        let resident = 12_000u32;
+        let resident_ns = 12_000u32;
+        let link = PassLine { weights: ns(t_dma + resident_ns), row: ns(200) };
+        let resident = PassLine { weights: ns(resident_ns), row: ns(200) };
         let lines = ExpertLines {
-            host: HostLines {
-                cpu: Some(CpuLines {
-                    expert: RowLine { one: ns(450_000), row: RowCost::Measured(ns(5_000)) },
-                    handshake: ns(10_000),
-                }),
-                memory: Some(ns((RECORD / 32.0e9 * 1e9).round() as u32)),
-                joint_memory: Some(ns(t_joint)),
-                landing: None,
-                record_bytes: RECORD as u64,
-            },
-            gpu: GpuLines {
-                link: PassLine { weights: ns(t_dma + resident), row: ns(200) },
-                resident: PassLine { weights: ns(resident), row: ns(200) },
-                moves: Moves::NONE,
-                baseline_dma: Some(ns(t_dma)),
-                contended_link: Some(ns(t_dma_cont + resident)),
-            },
+            host: HostLines::discrete(
+                DiscreteHost::new(
+                    CpuOffload::Enabled(CpuLines {
+                        expert: RowLine { one: ns(450_000), row: RowCost::Measured(ns(5_000)) },
+                        handshake: ns(10_000),
+                    }),
+                    ns((RECORD / 32.0e9 * 1e9).round() as u32),
+                    ns(t_joint),
+                    ns(t_dma_cont + resident_ns),
+                    ZERO_FILE_LINE,
+                )
+                .unwrap(),
+                NonZeroU64::new(RECORD as u64).unwrap(),
+            ),
+            gpu: GpuLines::new(link, resident),
         };
         assert!(lines.effective_cpu().is_some(), "aggregate B_joint=26 > B_dma=19.9 must keep CPU enabled");
         let single = lines.serve(Pass::Decode, &[], &misses(1, 1.));
         assert_eq!(single.at(Site::Cpu), 0, "single miss N=1 stays GPU-only: {single:?}");
         let wide = lines.serve(Pass::Decode, &[], &misses(20, 1.));
         assert!(wide.at(Site::Cpu) > 0, "wide verify burst N=20 must split DMA||CPU: {wide:?}");
-        let gpu_only_s = 20.0 * f64::from(t_dma + resident) * 1e-9;
+        let gpu_only_s = 20.0 * f64::from(t_dma + resident_ns) * 1e-9;
         assert!(wide.end_seconds < gpu_only_s, "split makespan {} must beat GPU-only {gpu_only_s}", wide.end_seconds);
 
-        // Handshake monotonicity & small/large burst behavior on identical lines:
-        // 1. With `t_dma = 100 us`, `t_joint = 83.333 us` (`t_spare = 500 us`),
-        //    raising `handshake` from 0 to 110 us must NEVER turn a veto into
-        //    eligibility or introduce/widen a CPU split for the same burst, both
-        //    with and without measured `contended_link`.
-        let make_at = |handshake_ns: u32, contended_link: Option<Nanoseconds>| ExpertLines {
-            host: HostLines {
-                cpu: Some(CpuLines {
-                    expert: RowLine { one: ns(200_000), row: RowCost::Measured(ns(2_000)) },
-                    handshake: ns(handshake_ns),
-                }),
-                memory: Some(ns(83_333)),
-                joint_memory: Some(ns(83_333)),
-                landing: None,
-                record_bytes: RECORD as u64,
-            },
-            gpu: GpuLines {
-                link: PassLine { weights: ns(110_000), row: ns(200) },
-                resident: PassLine { weights: ns(10_000), row: ns(200) },
-                moves: Moves::NONE,
-                baseline_dma: Some(ns(100_000)),
-                contended_link,
-            },
+        let make_at = |handshake_ns: u32, contended_link: Nanoseconds| {
+            let link = PassLine { weights: ns(110_000), row: ns(200) };
+            let resident = PassLine { weights: ns(10_000), row: ns(200) };
+            ExpertLines {
+                host: HostLines::discrete(
+                    DiscreteHost::new(
+                        CpuOffload::Enabled(CpuLines {
+                            expert: RowLine { one: ns(200_000), row: RowCost::Measured(ns(2_000)) },
+                            handshake: ns(handshake_ns),
+                        }),
+                        ns(83_333),
+                        ns(83_333),
+                        contended_link,
+                        ZERO_FILE_LINE,
+                    )
+                    .unwrap(),
+                    NonZeroU64::new(RECORD as u64).unwrap(),
+                ),
+                gpu: GpuLines::new(link, resident),
+            }
         };
-        // Unmeasured contended_link: `t_spare ≈ 500 us` is priced into `effective_one`;
-        // raising `handshake` from 0 to 110 us never loosens eligibility or widens CPU split.
-        let unmeasured_0 = make_at(0, None);
-        let unmeasured_110 = make_at(110_000, None);
+        let unmeasured_0 = make_at(0, ns(110_000));
+        let unmeasured_110 = make_at(110_000, ns(110_000));
         let spare_0 = unmeasured_0.effective_cpu().unwrap().expert.one;
         assert_eq!(spare_0, unmeasured_110.effective_cpu().unwrap().expert.one);
         assert!((spare_0.get() - 500_000.).abs() < 20., "expected ~500 us, got {}", spare_0.get());
@@ -1854,28 +2138,24 @@ mod tests {
                 <= unmeasured_0.serve(Pass::Decode, &[], &misses(8, 1.)).at(Site::Cpu)
         );
 
-        // CPU-latency monotonicity (no `contended_link`, `t_dma = 100 us`,
-        // `t_joint = 60 us`, `handshake = 0` -> `t_spare = 150 us`):
-        // a slower CPU (`cpu.one = 60 us` or `200 us` vs `40 us`) must NEVER
-        // enable or widen a CPU split on a multi-miss burst.
-        let make_cpu = |cpu_one_ns: u32| ExpertLines {
-            host: HostLines {
-                cpu: Some(CpuLines {
-                    expert: RowLine { one: ns(cpu_one_ns), row: RowCost::Measured(ns(1_000)) },
-                    handshake: ns(0),
-                }),
-                memory: Some(ns(60_000)),
-                joint_memory: Some(ns(60_000)),
-                landing: None,
-                record_bytes: RECORD as u64,
-            },
-            gpu: GpuLines {
-                link: PassLine { weights: ns(110_000), row: ns(200) },
-                resident: PassLine { weights: ns(10_000), row: ns(200) },
-                moves: Moves::NONE,
-                baseline_dma: Some(ns(100_000)),
-                contended_link: None,
-            },
+        let make_cpu = |cpu_one_ns: u32| {
+            let link = PassLine { weights: ns(110_000), row: ns(200) };
+            let resident = PassLine { weights: ns(10_000), row: ns(200) };
+            ExpertLines {
+                host: HostLines::discrete(
+                    DiscreteHost::uncontended(
+                        CpuOffload::Enabled(CpuLines {
+                            expert: RowLine { one: ns(cpu_one_ns), row: RowCost::Measured(ns(1_000)) },
+                            handshake: ns(0),
+                        }),
+                        ns(60_000),
+                        link.weights,
+                        ZERO_FILE_LINE,
+                    ),
+                    NonZeroU64::new(RECORD as u64).unwrap(),
+                ),
+                gpu: GpuLines::new(link, resident),
+            }
         };
         let cpu_40 = make_cpu(40_000);
         let cpu_60 = make_cpu(60_000);
@@ -1895,15 +2175,9 @@ mod tests {
             burst_60.at(Site::Cpu),
         );
 
-        // Measured contended_link where aggregate throughput strictly beats
-        // uncontended GPU-only (1/130 + 1/250 > 1/110):
-        // - Small burst (N=1) stays GPU-only even at handshake=0.
-        // - Large burst (N=20) splits DMA||CPU at handshake=0.
-        // - Increasing handshake monotonically reduces/preserves CPU assignment
-        //   for every burst width and never introduces a split where none existed.
-        let low_hs = make_at(0, Some(ns(130_000)));
-        let mid_hs = make_at(110_000, Some(ns(130_000)));
-        let high_hs = make_at(2_000_000, Some(ns(130_000)));
+        let low_hs = make_at(0, ns(130_000));
+        let mid_hs = make_at(110_000, ns(130_000));
+        let high_hs = make_at(2_000_000, ns(130_000));
         assert_eq!(low_hs.serve(Pass::Decode, &[], &misses(1, 1.)).at(Site::Cpu), 0);
         assert_eq!(mid_hs.serve(Pass::Decode, &[], &misses(1, 1.)).at(Site::Cpu), 0);
         assert_eq!(high_hs.serve(Pass::Decode, &[], &misses(1, 1.)).at(Site::Cpu), 0);

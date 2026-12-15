@@ -16,8 +16,8 @@
 //!   strictly disjoint by construction:
 //!   - Words `0..5` (`MAP_FROM`, `MAP_UNTIL`, `MAP_RECORD` = 20 contiguous
 //!     bytes) are owned exclusively by `StampedMap`, patched at step boundaries
-//!     via `Device::submit_fill_copies` on `NativeQueue::Fill` (ordered before
-//!     subsequent `NativeQueue::Compute` work by Seismic's allocation hazards).
+//!     via `Device::submit_fill_copies` on the fill queue (ordered before
+//!     subsequent the compute queue work by Seismic's allocation hazards).
 //!   - Word `5` (`MAP_STAGE` = 4 bytes) is owned exclusively by `LinkMover`'s
 //!     Copy-Engine `TransferItem::Signal`, written directly into `map_dev` and
 //!     never overwritten by host patches.
@@ -27,27 +27,27 @@
 //!   zero locks, and zero synchronization.
 //! - Incremental `map` patches snapshot into a pre-allocated ring of
 //!   pinned host staging buffers (`StagingSlot`) and submit non-blocking
-//!   `Device::submit_fill_copies` (`NativeQueue::Fill`); previous slot
+//!   `Device::submit_fill_copies` (the fill queue); previous slot
 //!   completions are reaped without stalling unless all 8 slots remain active.
 
+use crate::experts::layout::PlacementRow;
 use crate::planning::{BankLayout, ExpertBankPlan};
 use crate::residency::WeightImportError;
-use magnitude_kernels::constants::{MAP_STAGE, MAP_WORDS};
-use seismic::{CallError, Charges, Contract, Device, Element, NativeGraphCompletion, Tensor, TransferRun};
+use seismic::{CallError, Charges, Contract, Device, Element, FillCompletion, Tensor, TransferRun};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-const STAGING_SLOTS: usize = 8;
-const STAGING_CAP_WORDS: u64 = 16_384; // 64 KiB/slot -> at most 512 KiB host ring for normal models
+pub(crate) const STAGING_SLOTS: usize = 8;
+pub(crate) const STAGING_CAP_WORDS: u64 = 16_384; // 64 KiB/slot -> at most 512 KiB host ring for normal models
 
 /// Number of leading bytes in each `map` entry owned by `StampedMap`
 /// (`MAP_FROM` [0..2], `MAP_UNTIL` [2..4], `MAP_RECORD` [4..5] = 20 bytes).
 /// Word `5` (`MAP_STAGE`) is owned exclusively by `LinkMover`'s Copy-Engine
 /// signal and is never touched by host patches.
-pub(in crate::experts) const MAP_HOST_PREFIX_BYTES: u64 = MAP_STAGE * 4;
-const _: () = assert!(MAP_STAGE == 5, "MAP_STAGE must immediately follow MAP_FROM, MAP_UNTIL, MAP_RECORD");
-const _: () = assert!(MAP_WORDS == 6, "map entry layout must be 6 i32 words");
+pub(in crate::experts) const MAP_HOST_PREFIX_BYTES: u64 = PlacementRow::STAGE * 4;
+const _: () = assert!(PlacementRow::STAGE == 5, "PlacementRow::STAGE must immediately follow PlacementRow::FROM, PlacementRow::UNTIL, PlacementRow::RECORD");
+const _: () = assert!(PlacementRow::WORDS == 6, "map entry layout must be 6 i32 words");
 
 /// Immutable host-shadow snapshot of one `StampedMap` row's words `0..5`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -88,10 +88,8 @@ enum SyncError {
     /// Unsubmitted error or proven-fenced partial issue failure: unsubmitted
     /// dirty state is restored and a later sync may safely retry.
     Retryable(String),
-    /// `CallError::Unfenced` or an unproven completion drain failure: async
-    /// DMA may still be reading staging/host buffers, so both the staging slot
-    /// and mirror are permanently poisoned rather than retrying or mutating
-    /// `shared_words()`.
+    /// DMA may still read staging or host buffers after a lost completion.
+    /// Both the staging slot and mirror remain permanently poisoned.
     Unfenced(String),
 }
 
@@ -108,32 +106,28 @@ impl SyncError {
 }
 
 struct SyncBatch {
-    completion: NativeGraphCompletion,
+    completion: FillCompletion,
     issue_failed: bool,
 }
 
 impl SyncBatch {
-    fn from_completion(completion: NativeGraphCompletion) -> Self {
+    fn from_completion(completion: FillCompletion) -> Self {
         let issue_failed = completion.has_issue_failure();
         Self { completion, issue_failed }
     }
 }
 
 struct SlotCompletion {
-    completion: NativeGraphCompletion,
+    completion: FillCompletion,
     /// `submit_fill_copies` returns `Ok(completion)` with `has_issue_failure()`
-    /// when a prefix was submitted to `NativeQueue::Fill` before encoding
+    /// when a prefix was submitted to the fill queue before encoding
     /// failed. Retain it so the staging buffer is not freed or reused early,
     /// while ignoring the already-reported issue error on later slot drain
-    /// (unless the prefix's own fence failed via `CallError::Unfenced`).
+    /// only if the prefix's own fence proved completion.
     reported_issue_failure: bool,
 }
 
 impl SlotCompletion {
-    fn is_complete(&self) -> bool {
-        self.completion.is_complete()
-    }
-
     fn classify_wait(
         reported_issue_failure: bool,
         context: &str,
@@ -141,7 +135,7 @@ impl SlotCompletion {
     ) -> Result<(), SyncError> {
         match result {
             Ok(()) => Ok(()),
-            Err(error) if reported_issue_failure && !matches!(error, CallError::Unfenced { .. }) => Ok(()),
+            Err(error) if reported_issue_failure && error.unfenced_error().is_none() => Ok(()),
             Err(error) => Err(SyncError::Unfenced(format!("{context}: {error}"))),
         }
     }
@@ -152,22 +146,12 @@ impl SlotCompletion {
 }
 
 struct StagingSlot {
-    /// Declared before `tensor` so Drop awaits any active `NativeQueue::Fill`
-    /// transfer before releasing the pinned host staging buffer.
+    /// Drop the completion first. It owns the final wait and quarantines
+    /// the backing allocation if physical retirement cannot be proved.
     inflight: Option<SlotCompletion>,
-    /// Set before awaiting `inflight` and cleared only after quiescence is
-    /// proven, permanently retiring this slot on any unproven drain failure or
-    /// `CallError::Unfenced`.
+    /// Set before awaiting `inflight` and cleared only after proven drain.
     poisoned: bool,
     tensor: Tensor,
-}
-
-impl Drop for StagingSlot {
-    fn drop(&mut self) {
-        if let Some(slot) = self.inflight.take() {
-            let _ = slot.completion.wait();
-        }
-    }
 }
 
 struct StagingRing {
@@ -175,13 +159,19 @@ struct StagingRing {
     cursor: usize,
 }
 
+/// Single-owner `StagingRing` slot word count shared by `ExpertBankPlan` and
+/// `DeviceTableMirror::from_parts`.
+pub(crate) fn staging_slot_words(largest_words: u64, total_words: u64) -> u64 {
+    if total_words == 0 {
+        0
+    } else {
+        total_words.min(STAGING_CAP_WORDS).max(largest_words)
+    }
+}
+
 impl StagingRing {
     fn open(charges: &Charges, largest_words: u64, total_words: u64) -> Result<Self, WeightImportError> {
-        let slot_words = if total_words == 0 {
-            0
-        } else {
-            total_words.min(STAGING_CAP_WORDS).max(largest_words)
-        };
+        let slot_words = staging_slot_words(largest_words, total_words);
         let mut slots = Vec::with_capacity(STAGING_SLOTS);
         if slot_words > 0 {
             for _ in 0..STAGING_SLOTS {
@@ -198,32 +188,47 @@ impl StagingRing {
     }
 
     fn acquire(&mut self) -> Result<usize, SyncError> {
-        self.acquire_with(|done| done.wait_drained("device mirror fill wait failed"))
+        self.acquire_with(FillCompletion::is_complete, |done| {
+            done.wait_drained("device mirror fill wait failed")
+        })
     }
 
     fn acquire_with(
         &mut self,
+        poll: impl Fn(&FillCompletion) -> Result<bool, CallError>,
         wait: impl FnOnce(SlotCompletion) -> Result<(), SyncError>,
     ) -> Result<usize, SyncError> {
         let len = self.slots.len();
         debug_assert!(len > 0, "acquire called on empty staging ring");
-        let drain_idx = (0..len)
-            .map(|offset| (self.cursor + offset) % len)
-            .find(|&idx| {
-                !self.slots[idx].poisoned
-                    && self.slots[idx]
-                        .inflight
-                        .as_ref()
-                        .is_none_or(SlotCompletion::is_complete)
-            })
-            .or_else(|| {
-                (0..len)
-                    .map(|offset| (self.cursor + offset) % len)
-                    .find(|&idx| !self.slots[idx].poisoned)
-            })
-            .ok_or_else(|| {
-                SyncError::Unfenced("all device mirror staging slots are poisoned".into())
-            })?;
+        let mut candidate = None;
+        for offset in 0..len {
+            let idx = (self.cursor + offset) % len;
+            let slot = &mut self.slots[idx];
+            if slot.poisoned {
+                continue;
+            }
+            match slot.inflight.as_ref().map_or(Ok(true), |done| poll(&done.completion)) {
+                Ok(true) => {
+                    candidate = Some(idx);
+                    break;
+                }
+                Ok(false) => {
+                    // Wait for the oldest live transfer only if every slot is busy.
+                    candidate.get_or_insert(idx);
+                }
+                Err(error) => {
+                    // No proof of retirement. Keep both the completion and
+                    // staging allocation and fail before touching another slot.
+                    slot.poisoned = true;
+                    return Err(SyncError::Unfenced(format!(
+                        "device mirror fill poll failed on slot {idx}: {error}"
+                    )));
+                }
+            }
+        }
+        let drain_idx = candidate.ok_or_else(|| {
+            SyncError::Unfenced("all device mirror staging slots are poisoned".into())
+        })?;
         if self.slots[drain_idx].inflight.is_some() {
             // Retire the slot until drain quiescence is proven so an unproven
             // failure can never return this staging buffer for `shared_words()` reuse.
@@ -249,7 +254,7 @@ pub(in crate::experts) struct DeviceTableMirror {
     device: Device,
     dirty_epoch: AtomicU64,
     flushed_epoch: AtomicU64,
-    /// Latched on `CallError::Unfenced` or an unproven slot drain failure so no
+    /// Latched on an unfenced issue or a lost completion so no
     /// subsequent `sync` mutates staging buffers or issues behind unfenced DMA.
     poisoned: AtomicBool,
     sync_lock: Mutex<()>,
@@ -278,15 +283,15 @@ impl DeviceTableMirror {
         let mut largest_words: u64 = 0;
         let mut total_words: u64 = 0;
         for map in &map_host {
-            let rows = map.byte_len() / (MAP_WORDS * 4);
-            let patch_words = rows.saturating_mul(MAP_STAGE);
+            let rows = map.byte_len() / (PlacementRow::WORDS * 4);
+            let patch_words = rows.saturating_mul(PlacementRow::STAGE);
             if patch_words > 0 {
-                largest_words = largest_words.max(MAP_STAGE);
+                largest_words = largest_words.max(PlacementRow::STAGE);
                 total_words = total_words.saturating_add(patch_words);
             }
         }
         // Reserve one staging slot for `policy`-only submissions when no map exists so
-        // `NativeGraphCompletion` is still retained in the ring without synchronous `.wait()`.
+        // `FillCompletion` is still retained in the ring without synchronous `.wait()`.
         let ring = StagingRing::open(charges, largest_words.max(1), total_words.max(1))?;
         let staging_tensors: Vec<Tensor> = ring.slots.iter().map(|slot| slot.tensor.clone()).collect();
         Ok(Arc::new(Self {
@@ -392,7 +397,7 @@ impl DeviceTableMirror {
         if !runs.is_empty() {
             let completion = match self.device.submit_fill_copies(&runs) {
                 Ok(completion) => completion,
-                Err(error @ CallError::Unfenced { .. }) => {
+                Err(error) if error.unfenced_error().is_some() => {
                     self.poisoned.store(true, Ordering::Release);
                     return Err(format!("initial device mirror sync unfenced: {error}"));
                 }
@@ -419,8 +424,8 @@ impl DeviceTableMirror {
     }
 
     /// Flush every dirty host-shadow mutation into device VRAM asynchronously
-    /// via `Device::submit_fill_copies` (`NativeQueue::Fill` with automatic
-    /// allocation-hazard ordering before subsequent `NativeQueue::Compute`
+    /// via `Device::submit_fill_copies` (the fill queue with automatic
+    /// allocation-hazard ordering before subsequent the compute queue
     /// launches), returning the number of `TransferRun`s submitted (`0` in
     /// steady-state decode with zero locks and zero H2D traffic).
     ///
@@ -431,7 +436,7 @@ impl DeviceTableMirror {
     pub(in crate::experts) fn sync(&self) -> Result<usize, String> {
         self.sync_classified(|runs| match self.device.submit_fill_copies(runs) {
             Ok(completion) => Ok(SyncBatch::from_completion(completion)),
-            Err(error @ CallError::Unfenced { .. }) => {
+            Err(error) if error.unfenced_error().is_some() => {
                 Err(SyncError::Unfenced(format!("device mirror sync unfenced: {error}")))
             }
             Err(error) => Err(SyncError::Retryable(format!("device mirror sync failed: {error}"))),
@@ -536,12 +541,12 @@ impl DeviceTableMirror {
                     .map_err(|error| SyncError::Retryable(format!("mirror staging words failed: {error}")))?;
 
                 while map_pos < dirty_entries.len() {
-                    let patch_words = MAP_STAGE as usize;
+                    let patch_words = PlacementRow::STAGE as usize;
                     if staged_words > 0 && staged_words + patch_words > cap_words {
                         break;
                     }
                     let ((group, row), snapshot) = dirty_entries[map_pos];
-                    let row_word_base = row * MAP_WORDS;
+                    let row_word_base = row * PlacementRow::WORDS;
                     let slice = &dst_words[staged_words..staged_words + patch_words];
                     slice[0].store(snapshot.from as u32, Ordering::Relaxed);
                     slice[1].store((snapshot.from >> 32) as u32, Ordering::Relaxed);
@@ -653,7 +658,6 @@ mod tests {
     use crate::experts::Words;
     use crate::experts::map::{LandingMap, StampedMap, stage_word};
     use crate::experts::watcher::{MapStep, Steps, UnmapStep};
-    use magnitude_kernels::constants::{MAP_FROM, MAP_RECORD, MAP_UNTIL, POLICY_RESOLVED, POLICY_WHOLE, POLICY_WORDS};
 
     fn cpu_device() -> Device {
         crate::test_support::open_backend(&seismic::Devices::discover(&[]).unwrap(), seismic::BackendName::Cpu).unwrap()
@@ -661,15 +665,15 @@ mod tests {
 
     fn make_test_mirror(device: &Device, experts: u64) -> (Arc<DeviceTableMirror>, Words, Words) {
         let charges = Charges::tally(device);
-        let policy_host = Words::aligned_cpu_tensor(device, POLICY_WORDS);
+        let policy_host = Words::aligned_cpu_tensor(device, magnitude_kernels::entries::constants::POLICY_WORDS);
         let policy_dev = Tensor::mirrored(&charges, &policy_host).unwrap();
-        let map_host = Words::aligned_cpu_tensor(device, experts * MAP_WORDS)
-            .reshape(&[experts, MAP_WORDS])
+        let map_host = Words::aligned_cpu_tensor(device, experts * PlacementRow::WORDS)
+            .reshape(&[experts, PlacementRow::WORDS])
             .unwrap();
-        let map_dev = Tensor::zeros(&charges, Element::i32(), &[experts, MAP_WORDS]).unwrap();
+        let map_dev = Tensor::zeros(&charges, Element::i32(), &[experts, PlacementRow::WORDS]).unwrap();
         let slot_map_dev = map_dev.slice_leading(0, experts).unwrap();
-        let policy_w = Words::new(policy_host.clone(), POLICY_WORDS, 0).unwrap();
-        let map_w = Words::new(map_host.clone(), experts * MAP_WORDS, 0).unwrap();
+        let policy_w = Words::new(policy_host.clone(), magnitude_kernels::entries::constants::POLICY_WORDS, 0).unwrap();
+        let map_w = Words::new(map_host.clone(), experts * PlacementRow::WORDS, 0).unwrap();
         let mirror = DeviceTableMirror::from_parts(
             &charges,
             vec![policy_host],
@@ -709,11 +713,11 @@ mod tests {
         mirror.sync_initial().unwrap();
         assert_eq!(mirror.sync().unwrap(), 0, "steady state after initial sync must issue 0 copies");
 
-        policy_w.store(POLICY_WHOLE as usize, 1);
+        policy_w.store(magnitude_kernels::entries::constants::POLICY_WHOLE as usize, 1);
         mirror.mark_policy_dirty(0);
         assert_eq!(mirror.sync().unwrap(), 1, "only dirty policy layer is copied");
         wait_dev_settled(&mirror);
-        assert_eq!(read_i32s(mirror.policy_dev(0))[POLICY_WHOLE as usize], 1);
+        assert_eq!(read_i32s(mirror.policy_dev(0))[magnitude_kernels::entries::constants::POLICY_WHOLE as usize], 1);
         assert_eq!(mirror.sync().unwrap(), 0, "subsequent steady-state sync issues 0 copies");
     }
 
@@ -727,7 +731,7 @@ mod tests {
         // Simulate LinkMover Copy-Engine writing word 5 (MAP_STAGE) directly into map_dev for expert 1.
         let ce_stage = stage_word(42, 9);
         let mut dev_words = read_i32s(mirror.map_dev(0));
-        dev_words[1 * MAP_WORDS as usize + MAP_STAGE as usize] = ce_stage;
+        dev_words[1 * PlacementRow::WORDS as usize + PlacementRow::STAGE as usize] = ce_stage;
         let bytes: Vec<u8> = dev_words.iter().flat_map(|w| w.to_le_bytes()).collect();
         mirror.map_dev(0).clone().write_from_host(&bytes).unwrap();
 
@@ -737,21 +741,21 @@ mod tests {
         wait_dev_settled(&mirror);
 
         let after = read_i32s(mirror.map_dev(0));
-        let base = 1 * MAP_WORDS as usize;
-        assert_eq!(after[base + MAP_RECORD as usize], 5);
+        let base = 1 * PlacementRow::WORDS as usize;
+        assert_eq!(after[base + PlacementRow::RECORD as usize], 5);
         assert_eq!(
-            u64::from(after[base + MAP_FROM as usize] as u32)
-                | (u64::from(after[base + MAP_FROM as usize + 1] as u32) << 32),
+            u64::from(after[base + PlacementRow::FROM as usize] as u32)
+                | (u64::from(after[base + PlacementRow::FROM as usize + 1] as u32) << 32),
             10
         );
         assert_eq!(
-            u64::from(after[base + MAP_UNTIL as usize] as u32)
-                | (u64::from(after[base + MAP_UNTIL as usize + 1] as u32) << 32),
+            u64::from(after[base + PlacementRow::UNTIL as usize] as u32)
+                | (u64::from(after[base + PlacementRow::UNTIL as usize + 1] as u32) << 32),
             u64::MAX
         );
         assert_eq!(
-            after[base + MAP_STAGE as usize], ce_stage,
-            "20-byte host prefix patch must NEVER clobber LinkMover's word 5 (MAP_STAGE)"
+            after[base + PlacementRow::STAGE as usize], ce_stage,
+            "20-byte host prefix patch must NEVER clobber LinkMover's word 5 (PlacementRow::STAGE)"
         );
     }
 
@@ -790,13 +794,13 @@ mod tests {
         let ce_stage_0 = stage_word(11, 2) as i32;
         let ce_stage_1 = stage_word(11, 5) as i32;
         let mut init = read_i32s(mirror.map_dev(0));
-        init[MAP_STAGE as usize] = ce_stage_0;
-        init[MAP_WORDS as usize + MAP_STAGE as usize] = ce_stage_1;
+        init[PlacementRow::STAGE as usize] = ce_stage_0;
+        init[PlacementRow::WORDS as usize + PlacementRow::STAGE as usize] = ce_stage_1;
         let bytes: Vec<u8> = init.iter().flat_map(|w| w.to_le_bytes()).collect();
         mirror.map_dev(0).clone().write_from_host(&bytes).unwrap();
 
         // First batch of mutations: policy and map expert 0.
-        policy_w.store(POLICY_WHOLE as usize, 1);
+        policy_w.store(magnitude_kernels::entries::constants::POLICY_WHOLE as usize, 1);
         mirror.mark_policy_dirty(0);
         stamped.map(0, 4, MapStep::at(7));
 
@@ -810,15 +814,15 @@ mod tests {
         // Retry must publish BOTH the restored first batch and the second mutation.
         assert_eq!(mirror.sync().unwrap(), 3);
         wait_dev_settled(&mirror);
-        assert_eq!(read_i32s(mirror.policy_dev(0))[POLICY_WHOLE as usize], 1);
+        assert_eq!(read_i32s(mirror.policy_dev(0))[magnitude_kernels::entries::constants::POLICY_WHOLE as usize], 1);
 
         let map_after = read_i32s(mirror.map_dev(0));
-        assert_eq!(map_after[MAP_RECORD as usize], 4);
-        assert_eq!(map_after[MAP_STAGE as usize], ce_stage_0, "retry must preserve CE-owned MAP_STAGE on expert 0");
-        assert_eq!(map_after[MAP_WORDS as usize + MAP_RECORD as usize], 9);
+        assert_eq!(map_after[PlacementRow::RECORD as usize], 4);
+        assert_eq!(map_after[PlacementRow::STAGE as usize], ce_stage_0, "retry must preserve CE-owned PlacementRow::STAGE on expert 0");
+        assert_eq!(map_after[PlacementRow::WORDS as usize + PlacementRow::RECORD as usize], 9);
         assert_eq!(
-            map_after[MAP_WORDS as usize + MAP_STAGE as usize], ce_stage_1,
-            "retry must preserve CE-owned MAP_STAGE on expert 1"
+            map_after[PlacementRow::WORDS as usize + PlacementRow::STAGE as usize], ce_stage_1,
+            "retry must preserve CE-owned PlacementRow::STAGE on expert 1"
         );
         assert_eq!(mirror.sync().unwrap(), 0, "clean steady state after retry");
     }
@@ -830,14 +834,14 @@ mod tests {
         mirror.sync_initial().unwrap();
 
         for (whole, resolved) in [(0, 0), (0, 1), (1, 1), (1, 0)] {
-            policy_w.store(POLICY_WHOLE as usize, whole);
-            policy_w.store(POLICY_RESOLVED as usize, resolved);
+            policy_w.store(magnitude_kernels::entries::constants::POLICY_WHOLE as usize, whole);
+            policy_w.store(magnitude_kernels::entries::constants::POLICY_RESOLVED as usize, resolved);
             mirror.mark_policy_dirty(0);
             assert_eq!(mirror.sync().unwrap(), 1);
             wait_dev_settled(&mirror);
             let dev_words = read_i32s(mirror.policy_dev(0));
-            assert_eq!(dev_words[POLICY_WHOLE as usize], whole);
-            assert_eq!(dev_words[POLICY_RESOLVED as usize], resolved);
+            assert_eq!(dev_words[magnitude_kernels::entries::constants::POLICY_WHOLE as usize], whole);
+            assert_eq!(dev_words[magnitude_kernels::entries::constants::POLICY_RESOLVED as usize], resolved);
         }
     }
 
@@ -858,7 +862,7 @@ mod tests {
                 .sync_with(|runs| {
                     for run in runs {
                         if run.bytes == MAP_HOST_PREFIX_BYTES
-                            && run.destination_offset == ((round % 8) as u64) * MAP_WORDS * 4
+                            && run.destination_offset == ((round % 8) as u64) * PlacementRow::WORDS * 4
                         {
                             staged_copy = Some((run.source.clone(), (run.source_offset / 4) as usize));
                         }
@@ -876,7 +880,7 @@ mod tests {
             stamped.map(round % 8, 999, MapStep::at(round as u64 + 100));
             let (staged_src, start) = staged_copy.expect("sync submitted run for mutated expert");
             let staged_words = staged_src.shared_words().unwrap();
-            assert_eq!(staged_words[start + MAP_RECORD as usize].load(Ordering::Relaxed) as i32, val);
+            assert_eq!(staged_words[start + PlacementRow::RECORD as usize].load(Ordering::Relaxed) as i32, val);
         }
         wait_dev_settled(&mirror);
     }
@@ -903,7 +907,7 @@ mod tests {
                 for iter in 0..200 {
                     let _res = r_a.lock().unwrap();
                     s_a.unbegun(|_| {
-                        policy_w.store(POLICY_WHOLE as usize, (iter & 1) as i32);
+                        policy_w.store(magnitude_kernels::entries::constants::POLICY_WHOLE as usize, (iter & 1) as i32);
                         m_a.mark_policy_dirty(0);
                     });
                     stamped.map(iter % 4, iter + 1, MapStep::at(iter as u64 + 1));
@@ -945,7 +949,7 @@ mod tests {
         mirror.sync_initial().unwrap();
         let initial_epoch = mirror.flushed_epoch.load(Ordering::Acquire);
 
-        policy_w.store(POLICY_WHOLE as usize, 1);
+        policy_w.store(magnitude_kernels::entries::constants::POLICY_WHOLE as usize, 1);
         mirror.mark_policy_dirty(0);
         stamped.map(0, 7, MapStep::at(12));
 
@@ -981,12 +985,12 @@ mod tests {
         // Retry with clean `sync()` advances to slot 1 and publishes restored dirty state.
         assert_eq!(mirror.sync().unwrap(), 2);
         wait_dev_settled(&mirror);
-        assert_eq!(read_i32s(mirror.policy_dev(0))[POLICY_WHOLE as usize], 1);
+        assert_eq!(read_i32s(mirror.policy_dev(0))[magnitude_kernels::entries::constants::POLICY_WHOLE as usize], 1);
         let map_after = read_i32s(mirror.map_dev(0));
-        assert_eq!(map_after[MAP_RECORD as usize], 7);
+        assert_eq!(map_after[PlacementRow::RECORD as usize], 7);
         assert_eq!(
-            u64::from(map_after[MAP_FROM as usize] as u32)
-                | (u64::from(map_after[MAP_FROM as usize + 1] as u32) << 32),
+            u64::from(map_after[PlacementRow::FROM as usize] as u32)
+                | (u64::from(map_after[PlacementRow::FROM as usize + 1] as u32) << 32),
             12
         );
         assert_eq!(mirror.sync().unwrap(), 0);
@@ -999,7 +1003,7 @@ mod tests {
         }
         wait_dev_settled(&mirror);
         let final_map = read_i32s(mirror.map_dev(0));
-        assert_eq!(final_map[MAP_RECORD as usize], 10 + (STAGING_SLOTS + 1) as i32);
+        assert_eq!(final_map[PlacementRow::RECORD as usize], 10 + (STAGING_SLOTS + 1) as i32);
         assert_eq!(mirror.sync().unwrap(), 0);
     }
 
@@ -1106,11 +1110,11 @@ mod tests {
         wait_dev_settled(&mirror);
         assert_eq!(mirror.sync().unwrap(), 0);
         let final_map = read_i32s(mirror.map_dev(0));
-        assert_eq!(final_map[MAP_FROM as usize], 0);
-        assert_eq!(final_map[MAP_FROM as usize + 1], 0);
-        assert_eq!(final_map[MAP_UNTIL as usize], 0);
-        assert_eq!(final_map[MAP_UNTIL as usize + 1], 0);
-        assert_eq!(final_map[MAP_RECORD as usize], 2);
+        assert_eq!(final_map[PlacementRow::FROM as usize], 0);
+        assert_eq!(final_map[PlacementRow::FROM as usize + 1], 0);
+        assert_eq!(final_map[PlacementRow::UNTIL as usize], 0);
+        assert_eq!(final_map[PlacementRow::UNTIL as usize + 1], 0);
+        assert_eq!(final_map[PlacementRow::RECORD as usize], 2);
     }
 
     #[test]
@@ -1125,13 +1129,38 @@ mod tests {
         assert_eq!(mirror.sync().unwrap(), 1);
         assert!(mirror.staging.lock().unwrap().slots[0].inflight.is_some());
 
-        // An unproven wait failure during `acquire_with` must keep the slot poisoned
-        // rather than clearing `inflight` and returning the slot for reuse.
+        // An uncertain poll is terminal even if a later slot is free and
+        // even when the original issue failure has already been reported.
         {
             let mut ring = mirror.staging.lock().unwrap();
             ring.cursor = 0;
+            let failed_poll = || CallError::Execution(
+                seismic::ExecutionError::SynchronizationFailed("synthetic poll failure".into()).unfenced()
+            );
+            let error = ring.acquire_with(
+                |_| Err(failed_poll()),
+                |_| panic!("an uncertain poll cannot consume the completion"),
+            ).expect_err("an uncertain poll must stop acquisition");
+            assert!(error.is_unfenced());
+            assert!(ring.slots[0].poisoned);
+            assert!(ring.slots[0].inflight.is_some());
+            assert_eq!(ring.cursor, 0);
+            assert!(matches!(
+                super::SlotCompletion::classify_wait(true, "previous issue", Err(failed_poll())),
+                Err(super::SyncError::Unfenced(_))
+            ));
+        }
+
+        // Exercise the separate drain failure on another live slot.
+        stamped.map(1, 6, MapStep::at(11));
+        assert_eq!(mirror.sync().unwrap(), 1);
+
+        // Even after a consumed wait, a failure must prevent reuse.
+        {
+            let mut ring = mirror.staging.lock().unwrap();
+            ring.cursor = 1;
             let err = ring
-                .acquire_with(|done| {
+                .acquire_with(FillCompletion::is_complete, |done| {
                     super::SlotCompletion::classify_wait(
                         done.reported_issue_failure,
                         "synthetic drain wait failure",
@@ -1146,10 +1175,10 @@ mod tests {
                 .expect("unproven drain wait failure must error");
             assert!(err.is_unfenced());
             assert!(
-                ring.slots[0].poisoned,
+                ring.slots[1].poisoned,
                 "failed drain must leave staging slot permanently poisoned"
             );
-            assert!(ring.slots[0].inflight.is_none());
+            assert!(ring.slots[1].inflight.is_none());
             // Poisoning all remaining slots must reject future acquires cleanly.
             for slot in &mut ring.slots {
                 slot.poisoned = true;
@@ -1158,7 +1187,7 @@ mod tests {
             assert!(exhausted.is_unfenced());
         }
 
-        // Fresh mirror hitting `CallError::Unfenced` poisons both slot and mirror so
+        // A fresh mirror losing its completion poisons both slot and mirror so
         // later retries never mutate staging words or submit behind unfenced DMA.
         let (mirror2, policy_w2, map_w2) = make_test_mirror(&device, 4);
         let stamped2 = StampedMap::new_mirrored(map_w2, MapMirror::new(mirror2.clone(), 0, 0), 0);
@@ -1168,7 +1197,7 @@ mod tests {
         mirror2.staging.lock().unwrap().slots[0].tensor.shared_words().unwrap()[0]
             .store(sentinel, Ordering::Relaxed);
         let err = mirror2
-            .sync_classified(|_| Err(super::SyncError::Unfenced("synthetic CallError::Unfenced".into())))
+            .sync_classified(|_| Err(super::SyncError::Unfenced("synthetic unfenced issue".into())))
             .err()
             .expect("unfenced submit must fail");
         assert!(err.is_unfenced());
@@ -1177,7 +1206,7 @@ mod tests {
 
         // Subsequent mutations & `sync()` / `sync_initial()` reject immediately without
         // touching staging `shared_words()` or invoking submit.
-        policy_w2.store(POLICY_WHOLE as usize, 1);
+        policy_w2.store(magnitude_kernels::entries::constants::POLICY_WHOLE as usize, 1);
         mirror2.mark_policy_dirty(0);
         let mut called = false;
         let retry_err = mirror2

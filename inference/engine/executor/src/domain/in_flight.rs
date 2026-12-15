@@ -356,8 +356,8 @@ pub(super) enum PrimingContinuation {
 /// where nobody claims it, its launch never run.
 pub(super) struct FrontHead<A> {
     pub(super) slots: Vec<SecuredFrontSlot<A>>,
-    pub(super) graph_workspace: NativeGraphWorkspaceLease,
-    pub(super) graph_output: NativeGraphOutputLease,
+    pub(super) graph_workspace: WorkspaceLease,
+    pub(super) graph_output: OutputLease,
 }
 
 pub(super) struct SecuredFrontSlot<A> {

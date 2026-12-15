@@ -1,12 +1,10 @@
 //! Metadata-only model assessment.
 //!
-//! Every model is assessed analytically from its headers and
-//! allocation-free execution plan: memory fit ([`assess`]), and decode speed
-//! at each requested depth ([`estimate`]) from its per-call decode demand
-//! ([`demand`], each call's launches from its entry's declaration,
-//! [`launches`]) over its executor's measured kernel costs
-//! ([`executor_costs`]). No model is loaded and nothing runs on a device:
-//! the costs derive from measurements the measurement job recorded. A
+//! Assessment projects an allocation-free execution plan from headers.
+//! Memory fit comes from [`assess`]. Decode speed uses the conditional
+//! selected schedule for each row class and visible history ([`launches`]).
+//! Uncomposed workloads use a call forecast ([`demand`], [`executor_costs`]).
+//! No model is loaded and nothing runs on a device during assessment. A
 //! streamed decode is priced from the plan's structure through the one step
 //! model ([`streamed`]), on the machine's stored figures and the one generic
 //! miss model; a load prices its own bank on the same step, beside what its
@@ -18,7 +16,7 @@ pub mod assess;
 #[cfg(test)]
 mod catalog;
 #[cfg(test)]
-mod draft_traces;
+pub(crate) mod draft_census;
 pub mod cost;
 pub mod demand;
 pub mod estimate;
@@ -33,7 +31,7 @@ pub mod misses;
 mod parity;
 #[cfg(test)]
 mod target_outlines;
-pub mod pool;
+pub use seismic_threads::pool;
 pub mod priced;
 pub mod requests;
 pub mod stage_timer;
@@ -41,19 +39,18 @@ pub mod streamed;
 pub mod streaming;
 pub mod streaming_costs;
 #[cfg(test)]
-mod vision_traces;
+mod vision_classes;
 #[cfg(any(test, feature = "fixtures"))]
 pub mod synthetic;
 
 pub use assess::{
     assess_execution_fit, assess_execution_fit_with_priced_bank, decode_demand, draft_demand,
     estimate_execution, launch_prices, lookahead, execution_memory_charge, execution_memory_charge_for_budget, PricedBankContext,
-    StructuralCharge, TargetLayoutCache, prepare_execution_assessment, AssessmentRequest,
+    StructuralCharge, prepare_execution_assessment, AssessmentRequest,
     ColdSource, DomainFit, ExecutionAssessment, ExecutionFit, ExecutionShortfall, ExpertShares,
     FileOnly, MemoryBreakdown, ModelPlacement, PreparedDemands, PreparedExecutionAssessment,
     Residency,
 };
-pub use crate::programs::graph::sizing::SizingScope;
 pub use demand::{format_of, layout_of, Call, DecodeDemand, DraftDemand, DraftWidthDemand};
 pub use estimate::{
     estimate_decode, estimate_decode_speculative, expert_pass, performance_depths,
@@ -61,13 +58,13 @@ pub use estimate::{
 };
 pub use executor_costs::{
     ChainCost, CostWalk, Derived, ExecutorCosts, ExecutorCostsError, FormatRates, Held, HistoryCosts,
-    MatrixCosts, MeasuredCost, Measurement, Placement, Placements, Required, RouteCosts, StoredCosts,
-    WeightRate, Whose, HISTORY_LAYOUTS, MEASUREMENT_SECONDS,
+    MatrixCosts, MeasuredCost, Measurement, Placement, Placements, Required, RouteCosts, StoreScope,
+    StoredCosts, WeightRate, Whose, HISTORY_LAYOUTS, MEASUREMENT_SECONDS,
 };
-pub use launches::{Declarations, Kernel, Launches, Words};
+pub use launches::{Kernel, Launches};
 #[cfg(feature = "machine-line")]
 pub use line::{Line, MachineLine, MachineLineError, Operand, Peak, Rate, Rows, Stream, Sweep};
-pub use cost::{copy_hits, copy_nanoseconds, decode_dma_lines, expert_lines, host_lines, BankLines, Beside, DecodeDmaMode, HostLinesError, StoredCpuSite, POLICY_LAYOUT};
+pub use cost::{copy_hits, copy_nanoseconds, tier_read_lines, expert_lines, host_lines, BankLines, Beside, HostLinesError, StoredCpuSite, POLICY_LAYOUT};
 pub use priced::Priced;
 pub(crate) use streaming_costs::CpuForm;
 #[cfg(feature = "machine-line")]
@@ -84,19 +81,21 @@ pub use streaming_costs::{
     CpuCosts, GraphMemory, RequestReads, StorageCosts, StorageError, TierCopyCosts, TierCopyError, TierCopyPoint, StoredVolume, VolumeCosts,
 };
 
+pub use crate::inventory::TargetKernelCache;
 use crate::GraphError;
 use std::fmt;
 
-/// An assessment failure: it produces no result. A kernel domain violation
-/// (`Graph(GraphError::KernelDomain)`) is a property of the model on the
-/// backend, which the engine classifies as unsupported; every other failure
-/// is operational, and the service drops the target.
+/// A failed assessment retains its stage and the underlying diagnosis.
 #[derive(Clone, Debug, PartialEq)]
 pub enum AssessmentError {
+    /// A memory charge needs a standing measurement.
+    Pending(PendingPrices),
     /// The model's plans could not be derived from its headers.
     Plan(String),
     /// Header-derived demand is inconsistent with the plans.
     Demand(String),
+    /// The measured profile cannot price a requested operation.
+    Price(seismic::measure::pricing::PriceError),
     /// The model's graphs could not be built on the planned backend.
     Graph(GraphError),
     /// The load's kernel inventory could not be formed on the backend.
@@ -114,7 +113,9 @@ pub enum AssessmentError {
 impl fmt::Display for AssessmentError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Pending(prices) => prices.fmt(formatter),
             Self::Plan(message) => write!(formatter, "assessment planning failed: {message}"),
+            Self::Price(error) => error.fmt(formatter),
             Self::Demand(message) => write!(formatter, "assessment demand failed: {message}"),
             Self::Graph(error) => {
                 write!(formatter, "assessment graph construction failed: {error}")
@@ -132,16 +133,18 @@ impl fmt::Display for AssessmentError {
 
 impl From<crate::PlanError> for AssessmentError {
     fn from(error: crate::PlanError) -> Self {
-        Self::Plan(error.to_string())
+        match error {
+            crate::PlanError::Pending(prices) => Self::Pending(prices),
+            crate::PlanError::Price(error) => Self::Price(error),
+            other => Self::Plan(other.to_string()),
+        }
     }
 }
 
 impl std::error::Error for AssessmentError {}
 
-/// A price's refusal as a demand failure, its reason as the cost model
-/// states it.
 impl From<seismic::measure::pricing::PriceError> for AssessmentError {
     fn from(error: seismic::measure::pricing::PriceError) -> Self {
-        Self::Demand(error.to_string())
+        Self::Price(error)
     }
 }

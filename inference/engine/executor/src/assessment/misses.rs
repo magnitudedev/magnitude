@@ -218,8 +218,10 @@ mod tests {
         // Keep a host tier present (`memory: Some(...)`) with effectively
         // uncontended HostRam bandwidth so this test exercises pure two-queue
         // makespan arithmetic without shared-bus CPU throttling.
-        base.host.memory = Some(magnitude_cost_model::Nanoseconds::try_from(1).unwrap());
-        base.host.joint_memory = None;
+        let one_ns = magnitude_cost_model::Nanoseconds::try_from(1).unwrap();
+        let discrete = base.host.as_discrete_mut().expect("reference lines are discrete");
+        discrete.memory = one_ns;
+        discrete.joint_memory = one_ns;
         base
     }
 

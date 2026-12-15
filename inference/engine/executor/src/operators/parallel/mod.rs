@@ -3,8 +3,6 @@
 //! residual (Gemma 4 26B), joined by `moe_tail` through the sublayer's
 //! post-norm tail.
 
-pub(crate) mod graph;
-
 use super::{PlanError, dense_ffn, routed, tail};
 use crate::{DenseBranchBinding, ParallelBinding, SublayerTail};
 use magnitude_family_contracts::{

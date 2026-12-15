@@ -7,10 +7,10 @@ pub struct CapabilityPlan {
 /// The most proposals one round drafts, by any method: its verification
 /// carries them and their anchor in at most `VERIFY_ROWS` rows. Every width up
 /// to the planned maximum has sealed head graphs, so this bounds load work.
-pub const MAX_DRAFT_PROPOSALS: u8 = (magnitude_kernels::constants::VERIFY_ROWS - 1) as u8;
+pub const MAX_DRAFT_PROPOSALS: u8 = (magnitude_kernels::entries::constants::VERIFY_ROWS - 1) as u8;
 const _: () = assert!(
-    magnitude_kernels::constants::VERIFY_ROWS >= 2
-        && magnitude_kernels::constants::VERIFY_ROWS - 1 <= u8::MAX as u64,
+    magnitude_kernels::entries::constants::VERIFY_ROWS >= 2
+        && magnitude_kernels::entries::constants::VERIFY_ROWS - 1 <= u8::MAX as u64,
     "a verification's proposals (VERIFY_ROWS - 1) are at least one and fit u8"
 );
 

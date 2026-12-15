@@ -16,10 +16,10 @@ use super::{
         ServiceLimits,
     },
     prefix_cache::{
-        CachePoint, MIN_BRANCH_GAIN, MIN_PREFIX_HIT, PrefixCache, PrefixCacheCapacity, PrefixPath,
+        CachePoint, PrefixThresholds, PrefixCache, PrefixCacheCapacity, PrefixPath,
         PrefixRetention,
     },
-    protocol::{RequestSnapshot, RoomGrant, RoomRefusal, WorkerReply},
+    protocol::{HotReloadError, HotReloadReceipt, RequestSnapshot, RoomGrant, RoomRefusal, WorkerReply},
     publication::{
         CapacityResource, ModelUnloadCause, PublicationPermit, PublicationQueue,
         PublicationReceiver, PublicationSender, PublicationWake, PublicationWakeKind, PublishError,
@@ -54,27 +54,19 @@ fn make_resident_excluded(uses_drafter: bool, needs_vision: bool) -> &'static [C
     }
 }
 
-/// Cache kinds that must not be evicted while relieving a prompt group's own
-/// `provision()` / `submit_group()` capacity shortfall:
-/// - a mandatory 1-place `IdleClass` (`CacheKind::GraphSlots`) would only be
-///   reallocated identically on retry and livelock;
-/// - when binding/restoring an unbound optional drafter head fails ledger
-///   admission, `Ledger::admit_or_reclaim` already accounted for all
-///   `Reclaim::Backed` `CacheKind::Bank` bytes, so excluding `CacheKind::Bank`
-///   avoids thrashing hot expert slots when `free + Bank < drafter_bytes`
-///   while still letting `Prefix` / `Spare` / `Vision` relief run and retry
-///   `admit_or_reclaim` (which synchronously reclaims `Bank` once total room
-///   suffices).
+/// Head admission already counts reclaimable bank bytes. Retrying after
+/// evicting those same bytes would only churn the bank. Other caches can
+/// still yield space and make the next admission succeed.
 fn group_provision_excluded<F: ProgramFamily>(
     domain: &ExecutorDomain<F>,
     operations: &[Operation],
 ) -> &'static [CacheKind] {
-    let protect_graph = domain.idle_class_required_by(operations);
-    let skip_bank = !domain.head_is_bound() && magnitude_executor::operations_require_head(operations);
-    match (protect_graph, skip_bank) {
-        (true, true) => &[CacheKind::GraphSlots, CacheKind::Bank],
-        (true, false) => &[CacheKind::GraphSlots],
-        (false, true) => &[CacheKind::Bank],
+    let exclude_bank = !domain.head_is_bound() && magnitude_executor::operations_require_head(operations);
+    let exclude_graph = domain.idle_class_required_by(operations);
+    match (exclude_bank, exclude_graph) {
+        (true, true) => &[CacheKind::Bank, CacheKind::GraphSlots],
+        (true, false) => &[CacheKind::Bank],
+        (false, true) => &[CacheKind::GraphSlots],
         (false, false) => &[],
     }
 }
@@ -93,39 +85,39 @@ struct BranchPlan {
     awaited: Option<(RequestId, usize)>,
 }
 
-/// Whether retaining a state at `point` is worth a split prefill chunk and a
-/// retained state: a hit, inside the prompt, and at least
-/// [`MIN_BRANCH_GAIN`] rows beyond `from`, where the request resumes.
-fn worthwhile(point: usize, from: usize, prompt: usize) -> bool {
-    point >= MIN_PREFIX_HIT && point >= from + MIN_BRANCH_GAIN && point < prompt
+/// Only a measured or explicitly declared gain can justify an extra
+/// split or a wait on an in-flight request.
+fn worthwhile(thresholds: PrefixThresholds, point: usize, from: usize, prompt: usize) -> bool {
+    point >= thresholds.min_prefix_hit() && point < prompt
+        && thresholds.min_branch_gain().is_some_and(|gain| point.saturating_sub(from) >= gain)
 }
 
 /// Plan a branch point at `point` when it is worthwhile over both `from`
 /// and the deepest branch point already planned below it.
-fn plan_branch(branches: &mut BTreeSet<usize>, point: usize, from: usize, prompt: usize) {
+fn plan_branch(thresholds: PrefixThresholds, branches: &mut BTreeSet<usize>, point: usize, from: usize, prompt: usize) {
     let below = branches.range(..point).next_back().copied().unwrap_or(0);
-    if !branches.contains(&point) && worthwhile(point, from.max(below), prompt) {
+    if !branches.contains(&point) && worthwhile(thresholds, point, from.max(below), prompt) {
         branches.insert(point);
     }
 }
 
 /// Plan a declared cache point at `point` when it is a hit inside the prompt
 /// beyond `from`, where the request resumes. Unlike a discovered divergence,
-/// a declared point is not held to [`MIN_BRANCH_GAIN`]: the host declares it
+/// a declared point is not held to the branch gain: the host declares it
 /// where later requests are expected to diverge, and each turn of a
 /// conversation resumes at the point its previous turn declared. A turn
 /// shorter than the gain would otherwise retain nothing beyond where it
 /// resumed, so every following turn would resume there too and recompute
 /// all the turns since.
-fn plan_declared(branches: &mut BTreeSet<usize>, point: usize, from: usize, prompt: usize) {
-    if point >= MIN_PREFIX_HIT && point > from && point < prompt {
+fn plan_declared(thresholds: PrefixThresholds, branches: &mut BTreeSet<usize>, point: usize, from: usize, prompt: usize) {
+    if point >= thresholds.min_prefix_hit() && point > from && point < prompt {
         branches.insert(point);
     }
 }
 
 /// Where a peer's prefill stops within the prefix it shares with a new
 /// request, up to `shared` rows: its deepest planned point there. That is
-/// `shared` itself, or a point fewer than [`MIN_BRANCH_GAIN`] rows below it
+/// `shared` itself, or a point fewer than the branch gain rows below it
 /// (such as a declared cache point) that kept `shared` from being planned.
 fn peer_stop(branches: &BTreeSet<usize>, shared: usize) -> Option<usize> {
     branches.range(..=shared).next_back().copied()
@@ -133,13 +125,14 @@ fn peer_stop(branches: &BTreeSet<usize>, shared: usize) -> Option<usize> {
 
 /// The prefix a new request waits for: `in_flight`, the deepest stop a peer
 /// is still prefilling toward, when it is worth resuming from over the
-/// deepest cached entry (`resumed`) and within [`MIN_BRANCH_GAIN`] rows of
+/// deepest cached entry (`resumed`) and within the branch gain rows of
 /// the deepest prefix the request shares with a cached path or a peer
 /// (`deepest`); otherwise the request plans its own branch. Only an entry is
 /// a resume point: a cached path sharing the prefix without an entry ending
 /// in it saves the request nothing, so it never stands in for the peer.
-fn awaited_prefix(in_flight: usize, deepest: usize, resumed: usize, prompt: usize) -> Option<usize> {
-    (worthwhile(in_flight, resumed, prompt) && in_flight + MIN_BRANCH_GAIN > deepest)
+fn awaited_prefix(thresholds: PrefixThresholds, in_flight: usize, deepest: usize, resumed: usize, prompt: usize) -> Option<usize> {
+    (worthwhile(thresholds, in_flight, resumed, prompt)
+        && deepest.saturating_sub(in_flight) < thresholds.min_branch_gain()?)
         .then_some(in_flight)
 }
 
@@ -160,7 +153,7 @@ fn prompt_boundary(record: &Record, generation: &Generation) -> Option<usize> {
     let prefix = record.prefix.as_ref()?;
     let boundary = generation.prompt().len().checked_sub(1)?;
     (!prefix.prefill_retained
-        && boundary >= MIN_PREFIX_HIT
+        && boundary >= prefix.thresholds.min_prefix_hit()
         && generation.layout().boundary(boundary))
     .then_some(boundary)
 }
@@ -170,8 +163,8 @@ fn prompt_boundary(record: &Record, generation: &Generation) -> Option<usize> {
 /// where a request can resume from it: deep enough to be a hit, at an exact
 /// input boundary of `layout` (never inside an indivisible media span), and
 /// beside a method checkpoint that accounts for the same rows.
-fn resumes_from_stop(layout: &InputLayout, position: usize, method: &MethodCheckpoint) -> bool {
-    position >= MIN_PREFIX_HIT && layout.boundary(position) && method.accounts_for(position)
+pub fn resumes_from_stop(thresholds: PrefixThresholds, layout: &InputLayout, position: usize, method: &MethodCheckpoint) -> bool {
+    position >= thresholds.min_prefix_hit() && layout.boundary(position) && method.accounts_for(position)
 }
 
 /// The first position after `position` where the request's prefill stops
@@ -450,6 +443,7 @@ enum TerminalRetention {
 /// [`PrefixRetention::Retain`]. Absent when the request is transient, so
 /// dead prefix-cache state cannot exist without participation.
 struct PrefixParticipation {
+    thresholds: PrefixThresholds,
     /// The cached prefix the request's residency forked, protected while
     /// work derived from it is submitted.
     source: Option<u64>,
@@ -473,8 +467,9 @@ struct PrefixParticipation {
 }
 
 impl PrefixParticipation {
-    fn new(branches: BTreeSet<usize>, user_branch: Option<usize>) -> Self {
+    fn new(branches: BTreeSet<usize>, user_branch: Option<usize>, thresholds: PrefixThresholds) -> Self {
         Self {
+            thresholds,
             source: None,
             last_retained: None,
             retained: Vec::new(),
@@ -1404,6 +1399,20 @@ fn trace_flights_enabled() -> bool {
     *ENABLED.get_or_init(|| std::env::var_os("MAGNITUDE_TRACE_FLIGHTS").is_some())
 }
 
+/// Sticky lifecycle phase of a [`Service`]. Once unloading begins (from memory
+/// pressure or host shutdown), the phase never reverts to [`Self::Serving`] and
+/// no new group or flight may launch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ServicePhase {
+    Serving,
+    Unloading {
+        error: RequestError,
+        /// Whether a memory-pressure unload has already been reported via
+        /// [`Ran::unload`]. Shutdown-initiated unloads start as `true`.
+        unload_reported: bool,
+    },
+}
+
 /// Everything the owner holds except its pipeline.
 struct Service<F: ProgramFamily> {
     scheduler: Scheduler,
@@ -1418,9 +1427,8 @@ struct Service<F: ProgramFamily> {
     pinned_prefixes: std::rc::Rc<std::cell::RefCell<BTreeSet<u64>>>,
     /// What the owner holds of memory between flights ([`between_flights`]).
     memory: BetweenFlights,
-    /// The model unloaded for memory since the run last asked
-    /// ([`MemoryHost::unload`]).
-    unloaded: bool,
+    /// Sticky service lifecycle phase (`Serving` -> `Unloading`).
+    phase: ServicePhase,
     /// The timed reading the run's last step that read memory left
     /// ([`Self::ran`]).
     reread: Reread,
@@ -1632,10 +1640,8 @@ pub trait MemoryHost {
     fn evict_one_prefix(&mut self) -> bool {
         false
     }
-    /// The retained prefix worth least: the prefill tokens it saves and its
-    /// hits since it was retained, which value the prefixes' cache
-    /// (`ExecutorDomain::value_cache`); none without one.
-    fn prefix_value(&self) -> Option<(u64, u64)>;
+    /// The next victim's marginal tokens per observed lookup, if observed.
+    fn prefix_value(&self) -> Option<f64>;
     /// The requests the host can evict now: the only ones a real
     /// shortage's relief names ([`Self::preempt`]).
     fn evictable(&self) -> BTreeSet<RequestId>;
@@ -1706,7 +1712,7 @@ impl<F: ProgramFamily> Owner<F> {
                 prefix_cache,
                 pinned_prefixes,
                 memory: BetweenFlights::new(),
-                unloaded: false,
+                phase: ServicePhase::Serving,
                 reread: Reread::Unread,
                 wakes,
                 pre_submit: None,
@@ -1730,6 +1736,11 @@ impl<F: ProgramFamily> Owner<F> {
             PrefixCacheCapacity::from_resource_plan(plan),
             wakes,
         )
+    }
+
+    /// Set a declared policy or measured break-even thresholds for future requests.
+    pub fn set_prefix_thresholds(&mut self, thresholds: crate::prefix_cache::PrefixThresholds) {
+        self.service.prefix_cache.borrow_mut().set_thresholds(thresholds);
     }
 
     /// Logical admission: record the request and hand the host its stream.
@@ -1901,6 +1912,23 @@ impl<F: ProgramFamily> Owner<F> {
         inspect(&self.service.domain)
     }
 
+    /// Hot-reload `(row_class, demand)` in place on the live domain's
+    /// single-owner `DecoderProgram::generation_registry`, preserving
+    /// resident state and keeping any in-flight `PinnedStepCompletion`s
+    /// pinned until drained.
+    pub fn hot_reload_row_class(
+        &self,
+        row_class: magnitude_executor::programs::RowClass,
+        demand: magnitude_executor::Demand,
+    ) -> Result<HotReloadReceipt, HotReloadError> {
+        let Some(result) = self.service.domain.hot_reload_row_class(row_class, demand) else {
+            return Err(HotReloadError::Unsupported {
+                reason: "active program family does not own a target program".into(),
+            });
+        };
+        result.map(HotReloadReceipt::from).map_err(HotReloadError::from)
+    }
+
     /// Consume a reserved wake for this request's exact queue. Output credit
     /// lets a request waiting on it start its next round; receiver closure
     /// releases the request.
@@ -1922,6 +1950,12 @@ impl<F: ProgramFamily> Owner<F> {
 
     /// Terminate every live request with `error`: the lifecycle is draining.
     pub fn terminate_all(&mut self, error: RequestError) {
+        if matches!(self.service.phase, ServicePhase::Serving) {
+            self.service.phase = ServicePhase::Unloading {
+                error: error.clone(),
+                unload_reported: true,
+            };
+        }
         let members = match &mut self.pipeline {
             Pipeline::InFlight(round, _) => Some(&mut round.members),
             Pipeline::Idle(_) => None,
@@ -2048,7 +2082,7 @@ impl<F: ProgramFamily> Service<F> {
                 Some((producer, through)) => Stage::AwaitingPrefix { producer, through },
                 None => Stage::NonResident(None),
             };
-            (Some(PrefixParticipation::new(plan.branches, user_branch)), stage)
+            (Some(PrefixParticipation::new(plan.branches, user_branch, self.prefix_cache.borrow().thresholds())), stage)
         } else {
             (None, Stage::NonResident(None))
         };
@@ -2094,12 +2128,16 @@ impl<F: ProgramFamily> Service<F> {
         cache_points: &[usize],
         members: Option<&mut BTreeMap<RequestId, Member>>,
     ) -> BranchPlan {
+        let thresholds = self.prefix_cache.borrow().thresholds();
         let resumed = self.prefix_cache.borrow().deepest(path, bound);
         let mut branches = BTreeSet::new();
         for &point in cache_points {
             if !self.prefix_cache.borrow().holds(path, point) {
-                plan_declared(&mut branches, point, resumed, path.len());
+                plan_declared(thresholds, &mut branches, point, resumed, path.len());
             }
+        }
+        if thresholds.min_branch_gain().is_none() {
+            return BranchPlan { branches, awaited: None };
         }
         let mut deepest = self.prefix_cache.borrow().shared_boundary(path);
         // The deepest shared prefix a live peer is still prefilling toward
@@ -2125,6 +2163,7 @@ impl<F: ProgramFamily> Service<F> {
             let shared = path.shared_with_prompt_of(PrefixPath::of(generation));
             deepest = deepest.max(shared);
             plan_branch(
+                prefix.thresholds,
                 &mut prefix.branches,
                 shared,
                 generation.resident_position(),
@@ -2146,14 +2185,14 @@ impl<F: ProgramFamily> Service<F> {
                 }
             }
         }
-        if !worthwhile(deepest, resumed, path.len()) {
+        if !worthwhile(thresholds, deepest, resumed, path.len()) {
             return BranchPlan {
                 branches,
                 awaited: None,
             };
         }
         if let Some((producer, through)) = in_flight.and_then(|(producer, stop)| {
-            awaited_prefix(stop, deepest, resumed, path.len()).map(|through| (producer, through))
+            awaited_prefix(thresholds, stop, deepest, resumed, path.len()).map(|through| (producer, through))
         }) {
             // A peer computes this prefix now: wait for it to be cached.
             return BranchPlan {
@@ -2161,7 +2200,7 @@ impl<F: ProgramFamily> Service<F> {
                 awaited: Some((producer, through)),
             };
         }
-        plan_branch(&mut branches, deepest, resumed, path.len());
+        plan_branch(thresholds, &mut branches, deepest, resumed, path.len());
         BranchPlan {
             branches,
             awaited: None,
@@ -2352,6 +2391,30 @@ impl<F: ProgramFamily> Service<F> {
         }
     }
 
+    fn is_unloading(&self) -> bool {
+        matches!(self.phase, ServicePhase::Unloading { .. })
+    }
+
+    fn unloading_error(&self) -> Option<RequestError> {
+        match &self.phase {
+            ServicePhase::Serving => None,
+            ServicePhase::Unloading { error, .. } => Some(error.clone()),
+        }
+    }
+
+    fn take_unload_report(&mut self) -> bool {
+        match &mut self.phase {
+            ServicePhase::Unloading {
+                unload_reported: reported @ false,
+                ..
+            } => {
+                *reported = true;
+                true
+            }
+            _ => false,
+        }
+    }
+
     fn drive(&mut self, mut pipeline: Pipeline<F>, now: u64) -> Result<(Pipeline<F>, Ran), Fatal> {
         self.time(now).map_err(|error| (None, error))?;
         let mut unload = false;
@@ -2361,9 +2424,10 @@ impl<F: ProgramFamily> Service<F> {
         // the controls and events that arrived during the flight.
         let mut submitted = false;
         let mut deferred_boundary = false;
+        let mut stepped_at_boundary = false;
         loop {
             pipeline = match pipeline {
-                Pipeline::InFlight(round, mut active) => {
+                Pipeline::InFlight(mut round, mut active) => {
                     if submitted || !active.flight.completion().is_complete() {
                         // A routine flight-boundary memory probe runs here in
                         // the shadow of the submitted GPU flight rather than
@@ -2371,10 +2435,15 @@ impl<F: ProgramFamily> Service<F> {
                         let boundary = std::mem::take(&mut deferred_boundary);
                         // The round's members end with a fatal error, not
                         // dropped with the round.
-                        if let Err(error) = self.step(None, boundary) {
-                            return Err((Some(round.members), error));
+                        if !self.is_unloading() {
+                            if let Err(error) = self.step(None, boundary) {
+                                return Err((Some(round.members), error));
+                            }
                         }
-                        unload |= std::mem::take(&mut self.unloaded);
+                        if let Some(error) = self.unloading_error() {
+                            self.terminalize_all(error, Some(&mut round.members));
+                        }
+                        unload |= self.take_unload_report();
                         if let Some(trace) = &mut self.pre_submit {
                             trace.drive_exits += 1;
                         }
@@ -2384,20 +2453,22 @@ impl<F: ProgramFamily> Service<F> {
                     // submits the round's next flight; routine OS/driver reads
                     // run in the shadow of that flight above.
                     submitted = true;
-                    self.reconcile(round, active, &mut deferred_boundary)?
+                    self.reconcile(round, active, &mut deferred_boundary, &mut stepped_at_boundary)?
                 }
                 Pipeline::Idle(mut bindings) => {
-                    let t_step = self.pre_submit.is_some().then(Instant::now);
-                    self.step(Some(&mut bindings), false).map_err(|error| (None, error))?;
-                    if let (Some(trace), Some(t)) = (&mut self.pre_submit, t_step) {
-                        trace.step_idle += t.elapsed();
+                    if !self.is_unloading() && !std::mem::take(&mut stepped_at_boundary) {
+                        let t_step = self.pre_submit.is_some().then(Instant::now);
+                        self.step(Some(&mut bindings), false).map_err(|error| (None, error))?;
+                        if let (Some(trace), Some(t)) = (&mut self.pre_submit, t_step) {
+                            trace.step_idle += t.elapsed();
+                        }
                     }
-                    unload |= std::mem::take(&mut self.unloaded);
-                    // Unloading terminated every request: nothing is left to
-                    // select, and observing again would decide it again.
-                    if unload {
+                    unload |= self.take_unload_report();
+                    // Unloading is sticky: once entered, terminate everything,
+                    // never select or launch another group or flight.
+                    if self.is_unloading() {
                         self.publish_ready().map_err(|error| (None, error))?;
-                        return Ok((Pipeline::Idle(bindings), self.ran(false, true)));
+                        return Ok((Pipeline::Idle(bindings), self.ran(false, unload)));
                     }
                     let t_pub = self.pre_submit.is_some().then(Instant::now);
                     self.publish_ready().map_err(|error| (None, error))?;
@@ -2418,10 +2489,10 @@ impl<F: ProgramFamily> Service<F> {
                         Selected::Empty => {
                             if std::mem::take(&mut deferred_boundary) {
                                 self.step(Some(&mut bindings), true).map_err(|error| (None, error))?;
-                                unload |= std::mem::take(&mut self.unloaded);
-                                if unload {
+                                unload |= self.take_unload_report();
+                                if self.is_unloading() {
                                     self.publish_ready().map_err(|error| (None, error))?;
-                                    return Ok((Pipeline::Idle(bindings), self.ran(false, true)));
+                                    return Ok((Pipeline::Idle(bindings), self.ran(false, unload)));
                                 }
                             }
                             // Waiting for work is no launch's service.
@@ -3643,6 +3714,10 @@ impl<F: ProgramFamily> Service<F> {
     /// Submit the round's next groups until one is on the device or the
     /// round is exhausted.
     fn advance(&mut self, mut round: Round, mut bindings: StateBindings) -> Result<Pipeline<F>, Fatal> {
+        debug_assert!(
+            !self.is_unloading(),
+            "invariant violated: advance called while service is unloading"
+        );
         let mut submit_retries = 0usize;
         let mut submit_exhausted: BTreeSet<magnitude_executor::memory::ledger::EntryId> = BTreeSet::new();
         let mut shrink_cap: Option<usize> = None;
@@ -4344,6 +4419,7 @@ impl<F: ProgramFamily> Service<F> {
         mut round: Round,
         active: ActiveGroup<F>,
         deferred_boundary: &mut bool,
+        stepped_at_boundary: &mut bool,
     ) -> Result<Pipeline<F>, Fatal> {
         let ActiveGroup {
             flight,
@@ -4394,6 +4470,13 @@ impl<F: ProgramFamily> Service<F> {
             }
         };
         self.epoch.advance();
+        if let Some(error) = self.unloading_error() {
+            // Sticky unload: terminate every remaining request and round member
+            // and finish the round cleanly without launching another flight.
+            self.terminalize_all(error, Some(&mut round.members));
+            self.finish_round(round).map_err(|error| (None, error))?;
+            return Ok(Pipeline::Idle(bindings));
+        }
         // The flight's boundary: run cheap in-memory bookkeeping (and any
         // urgent read from pressure, completed resizes, or owed readings)
         // before launching the next flight, and defer routine OS/driver probes
@@ -4405,16 +4488,16 @@ impl<F: ProgramFamily> Service<F> {
         if let Err(error) = self.step(Some(&mut bindings), false) {
             return Err((Some(round.members), error));
         }
+        *stepped_at_boundary = true;
         if let (Some(trace), Some(t)) = (&mut self.pre_submit, t_step) {
             trace.step_boundary += t.elapsed();
         }
         if boundary && self.memory().boundary_read_due(holdings, !is_head) {
             *deferred_boundary = true;
         }
-        if self.unloaded {
+        if let Some(error) = self.unloading_error() {
             // The unload terminated every request outside the round; the
             // round's members end with them, and the round with its flight.
-            let error = RequestError::ModelUnloaded { cause: ModelUnloadCause::MemoryPressure };
             self.terminalize_all(error, Some(&mut round.members));
             self.finish_round(round).map_err(|error| (None, error))?;
             return Ok(Pipeline::Idle(bindings));
@@ -4915,7 +4998,7 @@ impl<F: ProgramFamily> Service<F> {
                 let position = generation.resident_position();
                 let resumable = generation
                     .method_checkpoint()
-                    .is_ok_and(|method| resumes_from_stop(generation.layout(), position, &method));
+                    .is_ok_and(|method| resumes_from_stop(self.prefix_cache.borrow().thresholds(), generation.layout(), position, &method));
                 if !resumable {
                     return Ok(());
                 }
@@ -5171,13 +5254,16 @@ impl<F: ProgramFamily> MemoryHost for Service<F> {
 
     fn unload(&mut self) {
         tracing::error!(requests = self.requests.len(), "unloading the model: a real memory shortage persists with nothing of ours pending");
-        self.unloaded = true;
-        self.terminalize_all(
-            RequestError::ModelUnloaded {
-                cause: ModelUnloadCause::MemoryPressure,
-            },
-            None,
-        );
+        let error = RequestError::ModelUnloaded {
+            cause: ModelUnloadCause::MemoryPressure,
+        };
+        if matches!(self.phase, ServicePhase::Serving) {
+            self.phase = ServicePhase::Unloading {
+                error: error.clone(),
+                unload_reported: false,
+            };
+        }
+        self.terminalize_all(error, None);
     }
 
     fn sync_pinned_prefixes(&self) {
@@ -5204,11 +5290,10 @@ impl<F: ProgramFamily> MemoryHost for Service<F> {
         }
     }
 
-    fn prefix_value(&self) -> Option<(u64, u64)> {
+    fn prefix_value(&self) -> Option<f64> {
         self.prefix_cache
             .borrow()
             .least_expected_tokens()
-            .map(|expected| (expected.round() as u64, 1))
     }
 
     /// Those that can be evicted now ([`Self::can_evict`]); a chain's
@@ -5331,6 +5416,16 @@ fn combine_yielded(evicted_prefixes: bool, yielded: Yielded) -> Yielded {
     }
 }
 
+// Explicit thresholds used by the synthetic branch and claim fixtures.
+#[cfg(test)]
+const MIN_PREFIX_HIT: usize = 64;
+#[cfg(test)]
+const MIN_BRANCH_GAIN: usize = 128;
+#[cfg(test)]
+fn fixture_thresholds() -> PrefixThresholds {
+    PrefixThresholds::declared(MIN_PREFIX_HIT, MIN_BRANCH_GAIN).unwrap()
+}
+
 #[cfg(test)]
 mod branch_plan_tests {
     use super::{
@@ -5347,18 +5442,18 @@ mod branch_plan_tests {
     fn a_request_waits_for_a_peer_stop_just_below_their_divergence() {
         let (declared, shared, prompt) = (14864, 14891, 14908);
         let mut peer = BTreeSet::from([declared, prompt - 6]);
-        plan_branch(&mut peer, shared, 0, prompt);
+        plan_branch(super::fixture_thresholds(), &mut peer, shared, 0, prompt);
         assert!(!peer.contains(&shared));
         assert_eq!(peer_stop(&peer, shared), Some(declared));
-        assert_eq!(awaited_prefix(declared, shared, 0, prompt), Some(declared));
+        assert_eq!(awaited_prefix(super::fixture_thresholds(), declared, shared, 0, prompt), Some(declared));
         // The divergence itself, when planned, is awaited as before.
-        assert_eq!(awaited_prefix(shared, shared, 0, prompt), Some(shared));
+        assert_eq!(awaited_prefix(super::fixture_thresholds(), shared, shared, 0, prompt), Some(shared));
         // Not a stop too far below the divergence, one not worth resuming
         // from (an entry already ends at or near it), or none at all.
-        assert_eq!(awaited_prefix(shared - MIN_BRANCH_GAIN, shared, 0, prompt), None);
-        assert_eq!(awaited_prefix(declared, shared, declared, prompt), None);
-        assert_eq!(awaited_prefix(declared, shared, declared - 1, prompt), None);
-        assert_eq!(awaited_prefix(0, shared, 0, prompt), None);
+        assert_eq!(awaited_prefix(super::fixture_thresholds(), shared - MIN_BRANCH_GAIN, shared, 0, prompt), None);
+        assert_eq!(awaited_prefix(super::fixture_thresholds(), declared, shared, declared, prompt), None);
+        assert_eq!(awaited_prefix(super::fixture_thresholds(), declared, shared, declared - 1, prompt), None);
+        assert_eq!(awaited_prefix(super::fixture_thresholds(), 0, shared, 0, prompt), None);
         assert_eq!(peer_stop(&BTreeSet::from([prompt - 6]), shared), None);
     }
 
@@ -5375,7 +5470,7 @@ mod branch_plan_tests {
         let cached_path = shared;
         let resumed = 0;
         let deepest = cached_path.max(shared);
-        assert_eq!(awaited_prefix(declared, deepest, resumed, prompt), Some(declared));
+        assert_eq!(awaited_prefix(super::fixture_thresholds(), declared, deepest, resumed, prompt), Some(declared));
     }
 
     /// A short turn of a conversation: it resumes where the previous turn
@@ -5389,16 +5484,26 @@ mod branch_plan_tests {
         let mut branches = BTreeSet::new();
         for point in [466, 483] {
             assert!(point < resumed + MIN_BRANCH_GAIN);
-            plan_declared(&mut branches, point, resumed, prompt);
+            plan_declared(super::fixture_thresholds(), &mut branches, point, resumed, prompt);
         }
         assert_eq!(branches, BTreeSet::from([466, 483]));
         // Never at or below the resume point, below a hit, or past the prompt.
         let mut branches = BTreeSet::new();
         for point in [resumed - 1, resumed, prompt] {
-            plan_declared(&mut branches, point, resumed, prompt);
+            plan_declared(super::fixture_thresholds(), &mut branches, point, resumed, prompt);
         }
-        plan_declared(&mut branches, MIN_PREFIX_HIT - 1, 0, prompt);
+        plan_declared(super::fixture_thresholds(), &mut branches, MIN_PREFIX_HIT - 1, 0, prompt);
         assert!(branches.is_empty());
+    }
+
+    #[test]
+    fn requested_reuse_needs_no_proposed_split_or_wait() {
+        let policy = super::PrefixThresholds::Requested;
+        let mut branches = BTreeSet::new();
+        plan_declared(policy, &mut branches, 3, 0, 1024);
+        plan_branch(policy, &mut branches, 900, 0, 1024);
+        assert_eq!(branches, BTreeSet::from([3]));
+        assert_eq!(awaited_prefix(policy, 900, 900, 0, 1024), None);
     }
 
     #[test]
@@ -5407,17 +5512,17 @@ mod branch_plan_tests {
         let mut branches = BTreeSet::new();
         // Below a hit, at or past the prompt's end, or too near the resume
         // point: not worth a split chunk and a retained state.
-        plan_branch(&mut branches, MIN_PREFIX_HIT - 1, 0, prompt);
-        plan_branch(&mut branches, prompt, 0, prompt);
-        plan_branch(&mut branches, 1000 + MIN_BRANCH_GAIN - 1, 1000, prompt);
+        plan_branch(super::fixture_thresholds(), &mut branches, MIN_PREFIX_HIT - 1, 0, prompt);
+        plan_branch(super::fixture_thresholds(), &mut branches, prompt, 0, prompt);
+        plan_branch(super::fixture_thresholds(), &mut branches, 1000 + MIN_BRANCH_GAIN - 1, 1000, prompt);
         assert!(branches.is_empty());
         // A branch point, then a divergence just beyond it and one far
         // beyond it.
-        plan_branch(&mut branches, 5800, 0, prompt);
-        plan_branch(&mut branches, 5800 + MIN_BRANCH_GAIN - 1, 0, prompt);
-        plan_branch(&mut branches, 5800 + MIN_BRANCH_GAIN, 0, prompt);
+        plan_branch(super::fixture_thresholds(), &mut branches, 5800, 0, prompt);
+        plan_branch(super::fixture_thresholds(), &mut branches, 5800 + MIN_BRANCH_GAIN - 1, 0, prompt);
+        plan_branch(super::fixture_thresholds(), &mut branches, 5800 + MIN_BRANCH_GAIN, 0, prompt);
         // A shallower point is planned below the deeper ones.
-        plan_branch(&mut branches, 3000, 0, prompt);
+        plan_branch(super::fixture_thresholds(), &mut branches, 3000, 0, prompt);
         assert_eq!(
             branches,
             BTreeSet::from([3000, 5800, 5800 + MIN_BRANCH_GAIN])
@@ -5518,7 +5623,7 @@ mod timing_tests {
     #[test]
     fn only_live_work_outside_the_round_competes_with_a_queued_chunk() {
         let record = || Record {
-            prefix: Some(PrefixParticipation::new(BTreeSet::new(), None)),
+            prefix: Some(PrefixParticipation::new(BTreeSet::new(), None, PrefixThresholds::Requested)),
             ..super::front_rows_tests::record()
         };
         let request = |stage| Request {
@@ -5977,6 +6082,7 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
         // Case A: `over` exceeds `required` and is coverable by evicting `ids[2]`.
         let coverable = magnitude_executor::memory::ledger::Short {
             store: store.clone(),
+            constraint: None,
             required: tiny_required,
             over: one_req_need,
         };
@@ -5999,6 +6105,7 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
         let huge_over = 4_511_149_824u64;
         let uncoverable = magnitude_executor::memory::ledger::Short {
             store,
+            constraint: None,
             required: tiny_required,
             over: huge_over,
         };
@@ -6335,8 +6442,8 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
     fn a_stop_short_of_a_hit_is_not_retained() {
         let layout = InputLayout::new(2 * MIN_PREFIX_HIT, vec![]).unwrap();
         let plain = super::MethodCheckpoint::Plain;
-        assert!(!super::resumes_from_stop(&layout, MIN_PREFIX_HIT - 1, &plain));
-        assert!(super::resumes_from_stop(&layout, MIN_PREFIX_HIT, &plain));
+        assert!(!super::resumes_from_stop(super::fixture_thresholds(), &layout, MIN_PREFIX_HIT - 1, &plain));
+        assert!(super::resumes_from_stop(super::fixture_thresholds(), &layout, MIN_PREFIX_HIT, &plain));
     }
 
     /// A request stopped inside an indivisible media span leaves nothing
@@ -6359,9 +6466,9 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
         )
         .unwrap();
         let plain = super::MethodCheckpoint::Plain;
-        assert!(!super::resumes_from_stop(&layout, image.start + 3, &plain), "inside the image");
-        assert!(super::resumes_from_stop(&layout, image.end, &plain), "at the image's end");
-        assert!(super::resumes_from_stop(&layout, causal.start + 3, &plain), "inside a causal span");
+        assert!(!super::resumes_from_stop(super::fixture_thresholds(), &layout, image.start + 3, &plain), "inside the image");
+        assert!(super::resumes_from_stop(super::fixture_thresholds(), &layout, image.end, &plain), "at the image's end");
+        assert!(super::resumes_from_stop(super::fixture_thresholds(), &layout, causal.start + 3, &plain), "inside a causal span");
     }
 
     /// Two loads in one process, each with its own owner, admit in turn:
@@ -6628,6 +6735,7 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
         );
         let capacity = PrefixCacheCapacity { max_entries: 4, workload_state_bytes: u64::MAX };
         let mut owner = Owner::with_prefix_cache_capacity(domain, bindings, limits(), capacity, Arc::new(NoWakes)).unwrap();
+        owner.set_prefix_thresholds(fixture_thresholds());
         let make_gen = |tokens: Vec<TokenId>| {
             let options = Options {
                 max_tokens: 2,
@@ -6799,6 +6907,7 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
         );
         let capacity = PrefixCacheCapacity { max_entries: 8, workload_state_bytes: u64::MAX };
         let mut owner = Owner::with_prefix_cache_capacity(domain, bindings, limits(), capacity, Arc::new(NoWakes)).unwrap();
+        owner.set_prefix_thresholds(fixture_thresholds());
         let make_gen = |question: u32| {
             let options = Options {
                 max_tokens: 2,
@@ -7839,7 +7948,7 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
             "mid-submit capacity refusal must shrink CacheKind::Bank synchronously ({bank_before} -> {bank_after})"
         );
         assert!(owner.snapshot(req1).is_some(), "retried request stays alive");
-        assert!(!owner.service.unloaded, "model must not unload on capacity refusal");
+        assert!(!owner.service.is_unloading(), "model must not unload on capacity refusal");
     }
 
     /// Regression for #568: repeated mid-submit byte refusals (such as 256 MiB
@@ -7910,7 +8019,7 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
             "persistent mid-submit refusal must retry boundedly (2..={}), got {attempts} attempts",
             MAX_SUBMIT_CAPACITY_RETRIES + 1
         );
-        assert!(!owner.service.unloaded, "persistent capacity refusal must never unload the model");
+        assert!(!owner.service.is_unloading(), "persistent capacity refusal must never unload the model");
         assert!(owner.snapshot(req2).is_none(), "persistently refused request retired cleanly");
         let pub_msg = rx2.poll_next(&mut std::task::Context::from_waker(std::task::Waker::noop()));
         assert!(
@@ -8071,7 +8180,7 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
             .run(10)
             .expect("persistent concurrent mid-submit refusal must be non-fatal and deadlock-free");
         fixtures::CAPACITY_REFUSALS.with(|c| c.set(None));
-        assert!(!owner.service.unloaded, "model must stay loaded");
+        assert!(!owner.service.is_unloading(), "model must stay loaded");
         assert!(owner.snapshot(req1).is_none(), "req1 must retire cleanly");
         assert!(owner.snapshot(req2).is_none(), "req2 must retire cleanly");
         let waker = std::task::Waker::noop();

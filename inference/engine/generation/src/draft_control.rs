@@ -30,11 +30,18 @@
 //! Requests verified in one launch share its rows ([`share_rows`]).
 
 use crate::decode_pass_plan::{
-    AcceptanceProfile, BatchPlanCandidate, ComputePricing, DecodePassPlan, DecodePassScorer,
-    FrontCreditModel, HorizonLimits, PassCostModel, PassId, PassShape, RowMissPricing,
-    TargetTimingKey, seal_batch_plans,
+    AcceptanceBasis, AcceptanceProfile, BatchPlanCandidate, CausalAcceptance, ComputePricing,
+    DecodePassPlan, DecodePassScorer, HorizonLimits, PassCostModel, PassId, PassShape,
+    RowMissPricing, TargetTimingKey, seal_batch_plans,
 };
-use magnitude_cost_model::LaunchPrices;
+use magnitude_cost_model::{DraftLaunch, DraftMethod, DraftStatus, LaunchPrices};
+
+fn launch_draft_method(prices: &LaunchPrices) -> Option<DraftMethod> {
+    match prices.draft_status() {
+        DraftStatus::Enabled(method) => Some(method),
+        DraftStatus::Disabled => None,
+    }
+}
 use magnitude_executor::{draft_ladder, LaunchDuration, RequestId, StreamedVerifyPrior, TokenId};
 use std::{
     collections::BTreeMap,
@@ -1117,7 +1124,7 @@ impl<'a> RoundCosts<'a> {
                         self.context_class as u32,
                     )
                     .ok()
-                    .flatten()
+                    .and_then(DraftLaunch::seconds)
             });
         let plain_rows = self.sequences.max(1);
         let banked_draft = self.draft_regime_id.0.is_some();
@@ -1478,7 +1485,7 @@ impl<'a> RoundCosts<'a> {
             .switching(generated > 0)
             .and_then(|switch| self.switch(switch))
             .map_or(0.0, |switch| self.switch_weight * switch);
-        (self.draft(generated) + self.verify(self.sequences * (verified + 1)) + switch).max(1e-9)
+        self.draft(generated) + self.verify(self.sequences * (verified + 1)) + switch
     }
 
     /// What a round generating `generated` that is a look pays for its
@@ -1512,7 +1519,7 @@ impl<'a> RoundCosts<'a> {
             .and_then(|switch| self.switch(switch))
             .map_or(0.0, |switch| self.switch_weight * switch);
         if let Some(prior) = self.verify_prior {
-            let mut model = PassCostModel::from_streamed_prior(prior);
+            let mut model = PassCostModel::from_streamed_prior(prior).expect("validated streamed cost curve");
             let row_count = 1 + max_v;
             let mut by_rows = Vec::with_capacity(row_count);
             let mut anchored_io = Vec::with_capacity(row_count);
@@ -1555,22 +1562,9 @@ impl<'a> RoundCosts<'a> {
         let by_rows = (0..=max_v)
             .map(|v| self.verify(self.sequences * (v + 1)))
             .collect();
-        PassCostModel {
-            compute: ComputePricing { by_rows },
-            io: RowMissPricing::ExpectedRates {
-                exact_row_misses: 0.0,
-                verify_marginal_misses: Vec::new(),
-                front_tail_misses: Vec::new(),
-                demand_seconds_per_miss: 0.0,
-                speculative_seconds_per_miss: 0.0,
-                displacement_seconds_per_miss: 0.0,
-                ddr_contention_seconds_per_miss: 0.0,
-            },
-            front_credit: FrontCreditModel::default(),
-            verify_host_overhead_seconds: switch,
-            verify_host_overhead_per_step_seconds: 0.0,
-            non_verify_host_overhead_seconds: switch,
-        }
+        let mut model = PassCostModel::launch_curve(by_rows, switch, 0.0);
+        model.non_verify_host_overhead_seconds = switch;
+        model
     }
 
     /// The price of a round's launches when both are measured here in the
@@ -1590,8 +1584,17 @@ pub struct DraftOutlook {
     context_class: usize,
     /// How often its blocks are right through each depth of this block.
     right: Vec<f64>,
+    /// Causal provenance of `right` (`Observed` vs `AuthorizedPrior`).
+    basis: AcceptanceBasis,
     /// Seconds its drafter launch took.
     draft_seconds: f64,
+}
+
+impl DraftOutlook {
+    /// Causal provenance of this outlook's acceptance vector.
+    pub fn basis(&self) -> AcceptanceBasis {
+        self.basis
+    }
 }
 
 /// The target rows each of several requests takes in one verification
@@ -1600,7 +1603,7 @@ pub struct DraftOutlook {
 /// single-owner [`seal_batch_plans`], evaluating each power-of-two launch row
 /// class and picking the class committing the most tokens per second.
 /// `None` when fewer than two requests share the launch: one request decides
-/// for itself.
+/// for itself. Without a target duration, the scheduler retains the grant.
 pub fn share_rows(outlooks: &[DraftOutlook], rows: usize) -> Option<Vec<usize>> {
     let requests = outlooks.len();
     if requests < 2 || rows < requests {
@@ -1617,6 +1620,11 @@ pub fn share_rows(outlooks: &[DraftOutlook], rows: usize) -> Option<Vec<usize>> 
     loop {
         let budget = class.min(rows).min(requests + max_proposals);
         let class_verify = costs.verify(budget);
+        if !(class_verify.is_finite() && class_verify > 0.0) {
+            // No cross-class rate comparison is possible yet. The scheduler
+            // retains its row grants while this launch collects a sample.
+            return None;
+        }
         // Within a fixed launch row class `budget`, every request shares the
         // same launch time `class_verify`, so `seal_batch_plans` allocates
         // extra rows to the highest-acceptance proposals across requests
@@ -1634,24 +1642,7 @@ pub fn share_rows(outlooks: &[DraftOutlook], rows: usize) -> Option<Vec<usize>> 
                 draft_seconds_paid: 0.0,
                 acceptance: AcceptanceProfile::Cumulative(outlook.right.clone()),
                 horizon: HorizonLimits::UNBOUNDED,
-                costs: PassCostModel {
-                    compute: ComputePricing {
-                        by_rows: vec![class_verify.max(1e-9); 1 + outlook.right.len()],
-                    },
-                    io: RowMissPricing::ExpectedRates {
-                        exact_row_misses: 0.0,
-                        verify_marginal_misses: Vec::new(),
-                        front_tail_misses: Vec::new(),
-                        demand_seconds_per_miss: 0.0,
-                        speculative_seconds_per_miss: 0.0,
-                        displacement_seconds_per_miss: 0.0,
-                        ddr_contention_seconds_per_miss: 0.0,
-                    },
-                    front_credit: FrontCreditModel::default(),
-                    verify_host_overhead_seconds: 0.0,
-                    verify_host_overhead_per_step_seconds: 0.0,
-                    non_verify_host_overhead_seconds: 0.0,
-                },
+                costs: PassCostModel::launch_curve(vec![class_verify; 1 + outlook.right.len()], 0.0, 0.0),
                 cancelled: false,
             })
             .collect();
@@ -1662,7 +1653,7 @@ pub fn share_rows(outlooks: &[DraftOutlook], rows: usize) -> Option<Vec<usize>> 
             .map(|plan| plan.pricing.expected_tokens)
             .sum();
         let used_rows = sealed.total_reserved_rows;
-        let rate = tokens / (drafted + costs.verify(budget)).max(1e-9);
+        let rate = tokens / (drafted + class_verify);
         if best.as_ref().is_none_or(|(_, best_rate)| rate > *best_rate) {
             let shares = sealed.plans.iter().map(|plan| plan.total_rows()).collect();
             best = Some((shares, rate));
@@ -1832,6 +1823,7 @@ impl DraftLoad {
     ///   prior-regime `target_costs` (and `draft_costs` only when the
     ///   drafter itself is banked/streamed via [`LaunchPrices::is_draft_banked`]).
     pub fn observe_streamed(&self, prior: Option<StreamedVerifyPrior>) {
+        let prior = prior.filter(PassCostModel::supports_prior);
         let mut state = self.lock();
         let prev_target_regime = state.target_regime_id();
         let prev_draft_regime = state.draft_regime_id();
@@ -1849,7 +1841,7 @@ impl DraftLoad {
                 prev.structural_epoch == next.structural_epoch
                     && prev_plain > 0.0
                     && next_plain > 0.0
-                    && (next_plain - prev_plain).abs() > 1e-12
+                    && next_plain != prev_plain
             }
             _ => false,
         };
@@ -2367,22 +2359,92 @@ impl DraftController {
         matches!(self.switch, SwitchStage::QueuedBehind(..))
     }
 
+    /// Whether at least one proposal depth has observed verification outcomes.
+    pub fn has_observed_survival(&self) -> bool {
+        self.depths.iter().any(|slot| slot.means.blocks > 0)
+    }
+
+    /// Causal acceptance profile with explicit [`AcceptanceBasis`] provenance:
+    /// `Observed` once at least one depth has been scored, `AuthorizedPrior`
+    /// before any empirical verification outcome exists.
+    pub fn causal_right(&self) -> CausalAcceptance {
+        let draft_method = self
+            .load
+            .lock()
+            .launch_prices
+            .as_ref()
+            .and_then(launch_draft_method);
+        self.causal_right_with_method(draft_method)
+    }
+
+    fn causal_right_with_method(&self, draft_method: Option<DraftMethod>) -> CausalAcceptance {
+        let right = self.right_with_method(draft_method);
+        if self.has_observed_survival() {
+            CausalAcceptance::observed(AcceptanceProfile::Cumulative(right))
+        } else {
+            CausalAcceptance::authorized_prior(AcceptanceProfile::Cumulative(right))
+        }
+    }
+
+    /// Explicitly authorized exploration ceiling prior for wider-look gain
+    /// estimation (replacing any uncalibrated all-ones fallback vector).
+    /// Requires an explicit [`DraftMethod`] (never silently defaulting an
+    /// absent method), monotonically bounded by
+    /// `max(observed, sigma_prior(method, depth))` and tagged
+    /// [`AcceptanceBasis::AuthorizedPrior`].
+    fn authorized_exploration_ceiling(
+        &self,
+        right: &[f64],
+        draft_method: DraftMethod,
+    ) -> CausalAcceptance {
+        let mut prior_survival = 1.0f64;
+        let mut bound = 1.0f64;
+        let ceiling: Vec<f64> = right
+            .iter()
+            .enumerate()
+            .map(|(idx, &obs)| {
+                prior_survival *= magnitude_cost_model::sigma_prior(draft_method, idx + 1);
+                let est = obs.max(prior_survival).clamp(0.0, 1.0);
+                bound = bound.min(est);
+                bound
+            })
+            .collect();
+        CausalAcceptance::authorized_prior(AcceptanceProfile::Cumulative(ceiling))
+    }
+
     /// How often a block is expected to be right through each depth, from
     /// depth 1 (see [`DepthMeans`]). A block right through a depth is right
     /// through every shallower one, so no depth is rated above a shallower
-    /// one. Unscored depths keep optimistic [`UNSCORED`] (`1.0`), carrying
-    /// the deepest measured depth's live acceptance forward so high-acceptance
-    /// workloads explore deeper widths instead of getting trapped by a
-    /// pessimistic offline prior.
+    /// one. Unscored depths use the structural `sigma_prior(method, depth)`
+    /// survival curve when [`LaunchPrices`] provides a [`DraftMethod`], and
+    /// fall back to [`UNSCORED`] (`1.0`) when no cost model is attached.
     pub fn right(&self) -> Vec<f64> {
+        let draft_method = self
+            .load
+            .lock()
+            .launch_prices
+            .as_ref()
+            .and_then(launch_draft_method);
+        self.right_with_method(draft_method)
+    }
+
+    fn right_with_method(&self, draft_method: Option<DraftMethod>) -> Vec<f64> {
         let mut bound = 1.0f64;
+        let mut prior_survival = 1.0f64;
         let mut active: Option<(usize, f64, f64, f64)> = None;
         self.depths
             .iter()
             .enumerate()
             .map(|(idx, slot)| {
                 let depth = idx + 1;
-                let mut est = slot.means.estimate();
+                if let Some(method) = draft_method {
+                    prior_survival *= magnitude_cost_model::sigma_prior(method, depth);
+                }
+                let mut est = if slot.means.blocks == 0 && draft_method.is_some() {
+                    prior_survival
+                } else {
+                    slot.means.estimate()
+                };
                 if slot.means.blocks > 0 && slot.means.unscored_rounds == 0 {
                     bound = bound.min(est);
                     active = Some((depth, bound, slot.means.usual, slot.means.text()));
@@ -2467,6 +2529,11 @@ impl DraftController {
             load: self.load.clone(),
             context_class: self.context_class,
             right,
+            basis: if self.has_observed_survival() {
+                AcceptanceBasis::Observed
+            } else {
+                AcceptanceBasis::AuthorizedPrior
+            },
             draft_seconds,
         })
     }
@@ -2568,20 +2635,33 @@ impl DraftController {
         generated: usize,
         limit: usize,
     ) -> (usize, f64) {
-        let max_v = limit.min(generated).min(right.len());
         let horizon_len = limit.min(right.len());
+        let profile = AcceptanceProfile::Cumulative(right[..horizon_len].to_vec());
+        let acceptance = if self.has_observed_survival() {
+            CausalAcceptance::observed(profile)
+        } else {
+            CausalAcceptance::authorized_prior(profile)
+        };
+        self.verified_causal(&acceptance, true, costs, generated, limit)
+    }
+
+    fn verified_causal(
+        &self,
+        acceptance: &CausalAcceptance,
+        allow_prior_front_credit: bool,
+        costs: &RoundCosts,
+        generated: usize,
+        limit: usize,
+    ) -> (usize, f64) {
+        let max_v = limit.min(generated).min(acceptance.len());
+        let horizon_len = limit.min(acceptance.len());
         let pass_costs = costs.pass_cost_model(generated, max_v);
-        // Use the full population survival horizon `right[..horizon_len]` across
-        // all candidate `generated` widths so `FrontCreditModel::total_exposed_wait`
-        // is evaluated on a consistent time horizon when comparing `G = 0`, narrow
-        // `G`, and wider `G` with `F > 0`.
-        let acceptance = AcceptanceProfile::Cumulative(right[..horizon_len].to_vec());
         // Pass `horizon_len` (not `max_v`) as `max_front` so `G = 0` does not
         // trip the `max_front == 0` verify-only suppression of `front_credit`:
-        // `seal_unchained_plan_on_widths` already enforces `F == 0` for `K == 0`
+        // `seal_causal_unchained_plan_on_widths` already enforces `F == 0` for `K == 0`
         // while keeping `total_exposed_wait` consistent across `G = 0` and `G > 0`.
         let max_front = if costs.verify_prior.is_some() { horizon_len } else { 0 };
-        let plan = DecodePassScorer::seal_unchained_plan_on_widths(
+        let plan = DecodePassScorer::seal_causal_unchained_plan_on_widths(
             PassId {
                 request: RequestId(0),
                 generation: 0,
@@ -2592,7 +2672,8 @@ impl DraftController {
             1 + max_v,
             self.verify_widths(max_v, costs.is_streamed()),
             max_front,
-            &acceptance,
+            acceptance,
+            allow_prior_front_credit,
             HorizonLimits::UNBOUNDED,
             &pass_costs,
         )
@@ -2664,13 +2745,14 @@ impl DraftController {
                 self.chosen,
             )
             .sharing_switches(self.depths.first().map_or(MEMORY, |slot| slot.means.weight()));
-            let plain_rate = 1.0 / costs.round(0, 0);
+            let plain_seconds = costs.round(0, 0);
             let max_pld = if self.plain_probe_followup {
             0
         } else {
             pld_match_len.min(limit).min(self.pld_depths.len())
         };
-            if max_pld > 0 {
+            if max_pld > 0 && costs.verify(costs.sequences) > 0.0 {
+                let plain_rate = 1.0 / plain_seconds;
                 let pld_right = self.pld_right(max_pld);
                 let pass_costs = costs.pass_cost_model(max_pld, max_pld);
                 let acceptance = AcceptanceProfile::Cumulative(pld_right);
@@ -2760,7 +2842,24 @@ impl DraftController {
             self.chosen,
         )
         .sharing_switches(self.depths.first().map_or(MEMORY, |slot| slot.means.weight()));
-        let right = self.right();
+        let right = self.right_with_method(
+            state
+                .launch_prices
+                .as_ref()
+                .and_then(launch_draft_method),
+        );
+        if costs.verify(costs.sequences) <= 0.0 {
+            // With no target anchor, sample the widest legal block once for
+            // depth coverage. If a wider pass has already run, sample plain.
+            let generated = if costs.own_target().is_some_and(|own| own.has_any_pure()) {
+                0
+            } else {
+                self.widths(limit).max().expect("plain is legal")
+            };
+            drop(load);
+            self.chosen = Some(generated > 0);
+            return self.schedule_choice(anchored, RoundChoice { generated, verified: 0, look: true }, None);
+        }
         // Decision Time 1 (Pre-Draft): choose the fastest legal generation
         // budget `G` on the drafter's discrete ladder using the full
         // `(K, F)`-aware rate from `DecodePassScorer`. Of equal rates the narrowest.
@@ -2837,29 +2936,48 @@ impl DraftController {
         let plain = costs.own_target().and_then(|own| own.pure_verify(costs.sequences));
         // On streamed MoE (`verify_prior.is_some()`), `derived_plain_prior()`
         // already prices `V(1)` in the current regime: do not hijack active
-        // drafting rounds into back-to-back M = 1 plain decode bursts. Whole-bank
-        // resident MoE loads (`launch_prices.is_banked() && verify_prior.is_none()`,
-        // where `serving_heap::streamed_verify_prior` returns `None` because all
-        // routed experts fit in memory) have no streamed regime prior, so they
-        // must still settle unproven `V(1)` samples (`plain_unsettled`) and run
-        // periodic `plain_look` probes to adapt to live disk-backed table latency.
+        // drafting rounds into back-to-back M = 1 plain decode bursts unless
+        // `streamed_plain_settling` is finishing an active plain settle.
+        // Whole-bank resident MoE loads (`launch_prices.is_banked() &&
+        // verify_prior.is_none()`, where `serving_heap::streamed_verify_prior`
+        // returns `None` because all routed experts fit in memory) have no
+        // streamed regime prior, so they must still settle unproven `V(1)`
+        // samples (`plain_unsettled`) and run periodic `plain_look` probes to
+        // adapt to live disk-backed table latency. Non-banked loads with
+        // `launch_prices` already have analytical plain pricing, so suppress
+        // initial `plain_unsettled` M = 1 hijacks there (periodic `plain_look`
+        // still confirms live plain speed).
         let streamed_target = costs.verify_prior.is_some();
+        let has_analytical_plain_prior =
+            costs.launch_prices.is_some_and(|prices| !prices.is_banked());
         let plain_unsettled = fastest > 0
+            && !has_analytical_plain_prior
             && (!streamed_target || state.streamed_plain_settling)
             && plain.is_some_and(|plain| !plain.proven());
-        // How much faster than the fastest pair a width could be at best:
-        // its rate if every proposal it drafts were right, over the fastest
-        // pair's, less one.
+        // How much faster than the fastest pair a width could be at best under
+        // the explicitly authorized structural exploration ceiling prior (never
+        // an uncalibrated all-ones fallback or silently defaulted draft method),
+        // over the fastest pair's, less one.
         // And what a round generating it loses to the fastest pair: its
         // time beyond what its tokens take at the fastest pair's rate, with
         // the whole of the switches it makes as a look.
-        let all_right = vec![1.0; right.len()];
+        let exploration_ceiling = state
+            .launch_prices
+            .as_ref()
+            .and_then(launch_draft_method)
+            .map(|method| self.authorized_exploration_ceiling(&right, method));
         let wider = self
             .widths(limit)
             .filter(|generated| *generated > fastest)
             .map(|generated| {
-                let (_, best) = self.verified(&all_right, &costs, generated, limit);
-                let (verified, _) = self.verified(&right, &costs, generated, limit);
+                let (verified, current_rate) = self.verified(&right, &costs, generated, limit);
+                let best = match &exploration_ceiling {
+                    Some(ceiling) => {
+                        self.verified_causal(ceiling, false, &costs, generated, limit)
+                            .1
+                    }
+                    None => current_rate,
+                };
                 let expected_tokens = 1.0 + right[..verified].iter().sum::<f64>();
                 let lost = costs.round(generated, verified) + costs.excursion(generated)
                     - expected_tokens / rate;
@@ -2897,7 +3015,7 @@ impl DraftController {
                     .filter(|&g| g > 0)
                     .filter_map(|g| {
                         let expected = 1.0 + right[..g.min(right.len())].iter().sum::<f64>();
-                        let min_round = (costs.draft(g) + plain_verify).max(1e-9);
+                        let min_round = costs.draft(g) + plain_verify;
                         let max_rate = expected / min_round;
                         (max_rate > rate).then_some((g, max_rate))
                     })
@@ -2962,8 +3080,9 @@ impl DraftController {
             .copied()
             .filter(|(generated, gain, _)| *generated > kept && *gain > 0.0)
             .max_by(|a, b| {
-                let worth = |(_, gain, lost): &(usize, f64, f64)| gain / lost.max(1e-12);
-                worth(a).total_cmp(&worth(b)).then(a.0.cmp(&b.0))
+                // All surviving gains are positive. Compare by cross product:
+                // a look with no loss beats one that consumes the budget.
+                (a.1 * b.2).total_cmp(&(b.1 * a.2)).then(a.0.cmp(&b.0))
             });
         let generated = match look {
             Some((generated, gain, lost)) => {
@@ -3151,9 +3270,18 @@ impl DraftController {
             verified: 0,
             look: knee_probe.is_some() || wider_unsettled.is_some() || generated != kept,
         };
+        self.schedule_choice(anchored, choice, probe_verify)
+    }
+
+    fn schedule_choice(
+        &mut self,
+        anchored: bool,
+        choice: RoundChoice,
+        probe_verify: Option<usize>,
+    ) -> DraftDecision {
         // Without its anchor's feature the round drafts nothing; the decode
         // queued behind it prepares, and the round after drafts this choice.
-        let generated = if anchored { generated } else { 0 };
+        let generated = if anchored { choice.generated } else { 0 };
         if choice.generated > generated {
             self.switch = SwitchStage::QueuedBehind(choice, probe_verify);
         } else {
@@ -3279,6 +3407,13 @@ impl DraftController {
             let state = self.load.lock();
             let costs = self.costs(&state);
             let max_v = limit.min(right.len());
+            if costs.verify(costs.sequences) <= 0.0 {
+                // No rate estimate is attached to a cold calibration pass.
+                self.sealed_plan = None;
+                self.choice.verified = max_v;
+                self.timing.expected = ExpectedLaunch::Target;
+                return max_v;
+            }
             let pass_costs = costs.pass_cost_model(self.choice.generated, max_v);
             let acceptance = AcceptanceProfile::Cumulative(right[..max_v].to_vec());
             let pass_id = PassId {
@@ -4418,5 +4553,107 @@ mod pld_tests {
                 "consistent hardware cliff at comp=8 (every sample >1.25x pooled) must avoid g=7 (got g={g})"
             );
         }
+    }
+
+    #[test]
+    fn r3_causal_fork_replay_draft_controller_nonanticipation_and_prior_contract() {
+        let make_load = || {
+            let load = Arc::new(DraftLoad::default());
+            {
+                let mut state = load.lock();
+                let draft_key = (DraftRegimeId(None), 64, 1);
+                let target_key = (TargetRegimeId(None), 64, 1);
+                let drafts = state.draft_costs.entry(draft_key).or_default();
+                for g in [1, 3, 5] {
+                    drafts.insert(g, Durations::settled(&[(1, 0.005), (2, 0.005), (3, 0.005)]));
+                }
+                let target = state.target_costs.entry(target_key).or_default();
+                target.outcomes.insert(
+                    TargetTimingKey::pure(1),
+                    Durations::settled(&[(1, 0.030), (2, 0.030), (3, 0.030)]),
+                );
+                target.outcomes.insert(
+                    TargetTimingKey::pure(2),
+                    Durations::settled(&[(1, 0.032), (2, 0.032), (3, 0.032)]),
+                );
+                target.outcomes.insert(
+                    TargetTimingKey::pure(4),
+                    Durations::settled(&[(1, 0.036), (2, 0.036), (3, 0.036)]),
+                );
+                target.outcomes.insert(
+                    TargetTimingKey::pure(6),
+                    Durations::settled(&[(1, 0.042), (2, 0.042), (3, 0.042)]),
+                );
+                state.rounds = 3;
+            }
+            load
+        };
+
+        // 1. Explicit prior contract: fresh controller has no observed survival
+        //    and its exploration ceiling is a calibrated prior, never all-ones.
+        let fresh = DraftController::new(5, make_load());
+        assert!(!fresh.has_observed_survival());
+        assert!(fresh.causal_right().is_prior());
+        let ceiling = fresh.authorized_exploration_ceiling(&[0.0; 5], DraftMethod::Block);
+        assert!(ceiling.is_prior());
+        let surv = ceiling.cumulative_survival();
+        assert!(
+            surv[0] < 1.0 && surv.windows(2).all(|w| w[0] >= w[1] && w[1] > 0.0),
+            "authorized exploration ceiling must be calibrated (< 1.0) and monotone: {surv:?}"
+        );
+        let mtp_ceiling = fresh.authorized_exploration_ceiling(&[0.0; 5], DraftMethod::Mtp);
+        assert!(mtp_ceiling.is_prior());
+        assert!(
+            mtp_ceiling.cumulative_survival()[0] < surv[0],
+            "explicit DraftMethod::Mtp prior must differ from DraftMethod::Block"
+        );
+
+        // 2. Forked-replay nonanticipation at draft & seal cuts: two independent
+        //    controllers with identical observable prefix make identical draft
+        //    and verify decisions before divergent future verification outcomes.
+        let mut fork_a = DraftController::new(5, make_load());
+        let mut fork_b = DraftController::new(5, make_load());
+        let prefix_tokens: Vec<TokenId> = (1..=5).map(TokenId).collect();
+        let conf = [0.9f32, 0.8, 0.7, 0.6, 0.5];
+
+        // Shared observed prefix round (both see acceptance of first 3 tokens).
+        for ctrl in [&mut fork_a, &mut fork_b] {
+            let g = ctrl.generate(5, 64, true);
+            ctrl.timed(TimedLaunch::Draft, dur(5), 1, g);
+            ctrl.drafted(g, &prefix_tokens[..g], Some(&conf[..g]));
+            let v = ctrl.verify(5);
+            ctrl.timed(TimedLaunch::Target, dur(36), 1, 1 + v);
+            ctrl.committed(&[TokenId(1), TokenId(2), TokenId(3), TokenId(999)]);
+            assert!(ctrl.has_observed_survival());
+            assert!(ctrl.causal_right().is_observed());
+        }
+
+        // At the cut: identical observable history -> identical generate & verify.
+        let g_a = fork_a.generate(5, 64, true);
+        let g_b = fork_b.generate(5, 64, true);
+        assert_eq!(g_a, g_b, "draft cut must be identical across forks with same prefix");
+        fork_a.timed(TimedLaunch::Draft, dur(5), 1, g_a);
+        fork_b.timed(TimedLaunch::Draft, dur(5), 1, g_b);
+        fork_a.drafted(g_a, &prefix_tokens[..g_a], Some(&conf[..g_a]));
+        fork_b.drafted(g_b, &prefix_tokens[..g_b], Some(&conf[..g_b]));
+        assert_eq!(
+            fork_a.outlook().unwrap().basis(),
+            AcceptanceBasis::Observed
+        );
+        let v_a = fork_a.verify(5);
+        let v_b = fork_b.verify(5);
+        assert_eq!(v_a, v_b, "seal/verify cut must be identical across forks with same prefix");
+        assert_eq!(fork_a.sealed_plan(), fork_b.sealed_plan());
+
+        // Divergent future verification outcomes arrive AFTER the cut:
+        // Fork A accepts all proposals; Fork B rejects immediately at depth 1.
+        fork_a.timed(TimedLaunch::Target, dur(36), 1, 1 + v_a);
+        fork_b.timed(TimedLaunch::Target, dur(36), 1, 1 + v_b);
+        fork_a.committed(&[TokenId(1), TokenId(2), TokenId(3), TokenId(4), TokenId(5), TokenId(6)]);
+        fork_b.committed(&[TokenId(888)]);
+        assert!(
+            fork_a.right()[0] > fork_b.right()[0],
+            "post-cut observations must update each fork independently"
+        );
     }
 }

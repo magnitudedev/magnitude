@@ -54,6 +54,18 @@ pub fn growth_target<E>(
     Ok(Some(fitting))
 }
 
+fn admit_routed_rows(requested: usize, experts: u64, selected: u64, capacity: u64) -> usize {
+    let requested = requested.min(magnitude_batching::MAX_CLASS_ROWS);
+    let capacity = capacity.min(u64::from(seismic::kernel::ChannelHeaderWord::MAX_READY_ITEMS));
+    if requested == 0 || capacity >= experts {
+        return requested;
+    }
+    magnitude_batching::row_classes(requested).into_iter().rev()
+        .find(|&rows| (rows as u64).saturating_mul(selected) <= capacity)
+        .expect("the bank's decode working set holds at least one complete routed row")
+        .min(requested)
+}
+
 impl ExpertBankPlan {
     /// Group `group`'s committed records at `slots` slots: each of its
     /// layers' slots ([`Self::layer_slots`]), where the host places beside
@@ -64,7 +76,11 @@ impl ExpertBankPlan {
     /// than its slots; the global slots are not raised for it, so no other
     /// group is charged its bound.
     pub fn records_at(&self, group: usize, slots: u64) -> u64 {
-        let held = self.member_layers(group).map(|layer| self.layer_vram_slots(layer, slots)).sum::<u64>();
+        self.group_records(group, self.group_vram_slots(group, slots))
+    }
+
+    pub(super) fn group_records(&self, group: usize, slots_in_group: u64) -> u64 {
+        let held = self.member_layers(group).map(|layer| layer.experts.min(slots_in_group)).sum::<u64>();
         let landing = match self.placer() {
             Placer::Tier => 0,
             Placer::Bank => self.group_tier_reserve(),
@@ -79,7 +95,13 @@ impl ExpertBankPlan {
     /// one record. Speed is not its concern (the assessment's
     /// estimate at the floor reports that).
     pub fn least_records(&self, group: usize) -> u64 {
-        self.decode_records(group).max(self.prompt_records(group)).max(1)
+        self.least_records_with_reserve(group, self.group_tier_reserve())
+    }
+
+    pub(super) fn least_records_with_reserve(&self, group: usize, reserve: u64) -> u64 {
+        self.decode_records_with_reserve(group, reserve)
+            .max(self.prompt_records_with_reserve(group, reserve))
+            .max(1)
     }
 
     /// The records of group `group`'s bank a prompt group holds live at
@@ -91,47 +113,58 @@ impl ExpertBankPlan {
     /// take; none of any other group, whose experts a prompt group never
     /// takes. The one place the prompt group's need is stated.
     pub fn prompt_records(&self, group: usize) -> u64 {
+        self.prompt_records_with_reserve(group, self.group_tier_reserve())
+    }
+
+    fn prompt_records_with_reserve(&self, group: usize, reserve: u64) -> u64 {
         if group != self.lender_group() {
             return 0;
         }
         let lent = self.scratch().lender.records;
         match self.placer() {
-            Placer::Bank => lent + self.group_tier_reserve(),
+            Placer::Bank => lent + reserve,
             Placer::Tier => lent,
         }
     }
 
-    /// The records group `group` holds for a decode step to make progress,
-    /// from what takes a bank record and how long it holds it.
-    ///
-    /// - Where the device places from a host tier (`Placer::Tier`, a
-    ///   discrete device), no decode step takes a bank record: every miss is
-    ///   served from the tier (the CPU site computes it, or the device reads
-    ///   it in place over the link), every file miss lands into a tier record
-    ///   (`landing::Source`), and a promotion only replaces a record's
-    ///   expert. None.
-    /// - Where the host places into the bank (`Placer::Bank`, unified
-    ///   memory, the one store), every file miss lands into a bank record. A
-    ///   step parked at layer `l` for its misses takes a ready record, or
-    ///   reclaims a kept one no resolution at or after the park may name
-    ///   (`decode::ready_record`). The device runs in (group, layer,
-    ///   sequence) order, so a park proves every earlier step past `l`: of
-    ///   the steps in flight (`FlightDepth::steps`: the groups in flight,
-    ///   a decode step's lookahead successor, a prompt group's places) only the parked step's resolution of one
-    ///   layer holds records at once, its hits and its landings together at
-    ///   most `R = min(VERIFY_ROWS · K, E)` distinct experts, the widest
-    ///   member's `E` (`decode::parked_reads`). A step begun behind it holds
-    ///   records only through graces stamped past the park, which the
-    ///   reserve's unmappings make and keep, ready and graced together, to at
-    ///   most the tier's reserve (`HostRecords::refill`,
-    ///   [`Self::tier_reserve`]). So the group
-    ///   holds `R` beside the reserve: whatever the graces hold, `R` of the
-    ///   rest are ready, kept and reclaimable, or landing and so soon kept.
+    /// An entirely cold layer can miss both tiers. Its routed landing
+    /// writes every distinct selected expert into the bank before its first
+    /// consumer. No prior hit or host residency is a capacity guarantee.
     pub fn decode_records(&self, group: usize) -> u64 {
-        match self.placer() {
+        self.decode_records_with_reserve(group, self.group_tier_reserve())
+    }
+
+    fn decode_records_with_reserve(&self, group: usize, reserve: u64) -> u64 {
+        self.request_records(group) + match self.placer() {
             Placer::Tier => 0,
-            Placer::Bank => self.request_records(group) + self.group_tier_reserve(),
+            Placer::Bank => reserve,
         }
+    }
+
+    /// The maximum cold set guaranteed to fit after any legal shrink.
+    /// A whole-layer policy must leave this many slots available whenever
+    /// another layer in the same pool is only partially resident.
+    pub(crate) fn landing_capacity(&self, group: usize) -> u64 {
+        let reserve = match self.placer() {
+            Placer::Tier => 0,
+            Placer::Bank => self.group_tier_reserve(),
+        };
+        (self.least_records(group) - reserve).min(self.widest_member(group))
+    }
+
+    /// Bound one streamed prefill chunk by the worst distinct route set
+    /// of a single layer. Count padded row classes, since selectors operate
+    /// over their entire launch shape. The minimum bank survives shrink.
+    pub(crate) fn admitted_prefill_rows(&self, requested: usize) -> usize {
+        if self.fixed_homes() || requested == 0 {
+            return requested;
+        }
+        let mut admitted = requested;
+        for layer in self.layers().iter() {
+            let capacity = self.landing_capacity(layer.group);
+            admitted = admitted.min(admit_routed_rows(admitted, layer.experts, layer.selected, capacity));
+        }
+        admitted
     }
 
     /// One decode request's distinct experts at most, at any of group
@@ -145,7 +178,7 @@ impl ExpertBankPlan {
             .map(|layer| layer.selected)
             .max()
             .unwrap_or_else(|| self.selected());
-        decode_set(selected, self.widest_member(group), magnitude_kernels::constants::VERIFY_ROWS)
+        decode_set(selected, self.widest_member(group), magnitude_kernels::entries::constants::VERIFY_ROWS)
     }
 
     /// Host-tier slots for `layer` at `(device_slots, host_slots)`:
@@ -154,10 +187,11 @@ impl ExpertBankPlan {
     /// full cover (`HostRecords::complete()` / `tier_complete()`) with zero
     /// NVMe spills.
     pub fn layer_host_slots(&self, layer: &super::BankLayer, device_slots: u64, host_slots: u64) -> u64 {
-        if !self.tiered() {
-            return 0;
-        }
-        if self.layer_vram_slots(layer, device_slots) >= layer.experts {
+        self.host_for_layer(layer, self.layer_vram_slots(layer, device_slots), host_slots)
+    }
+
+    pub(super) fn host_for_layer(&self, layer: &super::BankLayer, vram: u64, host_slots: u64) -> u64 {
+        if !self.tiered() || vram >= layer.experts {
             return 0;
         }
         host_slots.min(layer.experts)
@@ -226,10 +260,20 @@ impl ExpertBankPlan {
         host_slots: u64,
         paths: super::BankPaths,
     ) -> u64 {
+        self.host_group_records(group, |l| self.layer_vram_slots(l, device_slots), host_slots, paths)
+    }
+
+    fn host_group_records(
+        &self,
+        group: usize,
+        held: impl Fn(&super::BankLayer) -> u64,
+        host_slots: u64,
+        paths: super::BankPaths,
+    ) -> u64 {
         match self.tiered() {
             true => (self
                 .member_layers(group)
-                .map(|layer| self.layer_host_slots(layer, device_slots, host_slots))
+                .map(|layer| self.host_for_layer(layer, held(layer), host_slots))
                 .sum::<u64>()
                 .max(self.group_landing_records_with_paths(group, paths))
                 + self.host_lent(group))
@@ -253,15 +297,21 @@ impl ExpertBankPlan {
         host_slots: u64,
         paths: super::BankPaths,
     ) -> Result<u64, String> {
+        self.host_charge_for(|l| self.layer_vram_slots(l, device_slots), host_slots, paths)
+    }
+
+    pub(super) fn host_charge_for(
+        &self,
+        held: impl Fn(&super::BankLayer) -> u64 + Copy,
+        host_slots: u64,
+        paths: super::BankPaths,
+    ) -> Result<u64, String> {
         if !self.tiered() {
             return Ok(0);
         }
-        self.pooled_charge_for(self.blocks(), |group| {
-            self.host_records_at_with_paths(group, device_slots, host_slots, paths)
-                .checked_sub(self.host_lent(group))
-                .expect("a group's host records hold its lent ones")
+        self.records_charge(super::BankTier::Host, |group| {
+            self.host_group_records(group, held, host_slots, paths)
         })
-        .ok_or_else(|| "host tier bytes overflow".to_owned())
     }
 
     /// What the host tier's pools are charged at `host_slots` host slots
@@ -317,16 +367,18 @@ impl ExpertBankPlan {
 
     /// What the bank demands ([`Self::storage_demand`]), by the part that
     /// owns each byte: its layout's ([`BankLayout::owned`]), the places a
-    /// group holds at its floor's one, its shared tail decode-stage backing,
+    /// group holds at its floor's one, the slab address tables,
     /// and its pools' granules ([`Self::pooled_charges`]), each part's sum.
     pub fn charges(&self) -> Result<Vec<(&'static str, ClaimDemand)>, String> {
         let (layout, floor) = (self.layout()?, self.placed_allocations(NonZeroU64::MIN)?);
+        let mirror = self.device_mirror_allocations(&layout)?;
         let mut charges = Vec::<(&'static str, ClaimDemand)>::new();
-        let owned = layout.owned().into_iter().chain(floor.iter().map(|allocation| ("places", allocation)));
+        let owned = layout
+            .owned()
+            .into_iter()
+            .chain(floor.iter().map(|allocation| ("places", allocation)))
+            .chain(mirror.iter().map(|allocation| ("device_mirror", allocation)));
         let pooled = self.pooled_charges()?;
-        let shared_stage = self.shared_decode_stage_bytes()?;
-        let shared_stage_entry = (shared_stage > 0)
-            .then_some(Ok(("decode_stage", ClaimDemand { device: shared_stage, ..ClaimDemand::default() })));
         let slab_tables = self.slab_table_demand()?;
         let slab_tables_entry = (slab_tables.bytes() > 0).then_some(Ok(("slab_tables", slab_tables)));
         let site_host = self.site_host_demand()?;
@@ -334,7 +386,6 @@ impl ExpertBankPlan {
         let owned = owned
             .map(|(owner, allocation)| Ok::<_, String>((owner, allocation.storage_demand(self.host())?)))
             .chain(pooled.into_iter().map(Ok))
-            .chain(shared_stage_entry)
             .chain(slab_tables_entry)
             .chain(site_host_entry);
         for owned in owned {
@@ -346,4 +397,13 @@ impl ExpertBankPlan {
         }
         Ok(charges)
     }
+}
+
+#[test]
+fn routed_prefill_caps_cold_demand_at_admissible_launch_classes() {
+    assert_eq!(admit_routed_rows(512, 256, 6, 100), 16);
+    assert_eq!(admit_routed_rows(512, 96, 6, 96), 512);
+    assert_eq!(admit_routed_rows(13, 256, 6, 96), 13);
+    assert_eq!(admit_routed_rows(13, 256, 6, 78), 8);
+    assert_eq!(admit_routed_rows(0, 256, 6, 78), 0);
 }

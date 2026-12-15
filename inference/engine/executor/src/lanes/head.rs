@@ -1,12 +1,49 @@
 //! Sole join of head rows, tentative state, conditioning, and pooled memory.
 
 use crate::{
-    FeatureRows, InvariantError, NativeGraphOutputLease, NativeGraphWorkspaceLease, PoolClass,
+    FeatureRows, InvariantError, OutputLease, WorkspaceLease, PoolClass,
     ResourceDomainId,
 };
 use magnitude_batching::{coalesce_spans, FrontContinuation, HeadPasses, ValidatedHeadBatch};
 use magnitude_state::{SequenceState, StateStore, TentativeAdvance};
 use std::rc::Rc;
+
+/// Device-resident conditioning features held alive for a head launch:
+/// either a pooled target graph output or an independently owned device row
+/// (such as a closing prefill chunk's boundary feature).
+pub struct DeviceFeatures(DeviceFeaturesInner);
+
+enum DeviceFeaturesInner {
+    Graph(crate::GraphOutputTensor),
+    Owned(crate::FeatureRef),
+}
+
+impl DeviceFeatures {
+    pub fn graph(tensor: crate::GraphOutputTensor) -> Self {
+        Self(DeviceFeaturesInner::Graph(tensor))
+    }
+
+    pub fn owned(feature: crate::FeatureRef) -> Result<Self, crate::ResourceError> {
+        feature.allocation().tensor()?;
+        Ok(Self(DeviceFeaturesInner::Owned(feature)))
+    }
+
+    pub fn tensor(&self) -> &seismic::Tensor {
+        match &self.0 {
+            DeviceFeaturesInner::Graph(tensor) => tensor.tensor(),
+            DeviceFeaturesInner::Owned(feature) => feature
+                .allocation()
+                .tensor()
+                .expect("invariant violated: DeviceFeatures::owned verified tensor presence"),
+        }
+    }
+}
+
+impl From<crate::GraphOutputTensor> for DeviceFeatures {
+    fn from(tensor: crate::GraphOutputTensor) -> Self {
+        Self::graph(tensor)
+    }
+}
 
 /// What conditions a head launch's entry rows.
 pub enum HeadConditioning {
@@ -14,10 +51,11 @@ pub enum HeadConditioning {
     Rows(Vec<FeatureRows>),
     /// A lone slot's entry rows, conditioned by the leading rows of a target
     /// feature output on the device (`[rows, hidden]` activation rows): a
-    /// prompt chunk's entry drafted behind the chunk. Holding the output
-    /// keeps its arena from recycling until the entry is drafted.
+    /// prompt chunk's entry drafted behind the chunk, or a closing boundary
+    /// feature. Holding the output keeps its backing from recycling until the
+    /// entry is drafted.
     Features {
-        current: crate::GraphOutputTensor,
+        current: DeviceFeatures,
         previous: Option<crate::FeatureRef>,
     },
     /// A front launch's entry rows (`HeadPasses::Front`), behind the
@@ -33,7 +71,7 @@ pub enum HeadConditioning {
 pub struct FrontReads {
     /// The step's `[rows, 2]` (token, status) selections.
     pub selected: crate::GraphOutputTensor,
-    /// The step's `[rows, 2]` (token, status) token rows, row `r` the one
+    /// The step's input tokens, as indices or a selection lease. Row `r` is the one
     /// selection `r` was made on: a decode pass's own, the prompt's closing
     /// chunk's from its last row on.
     pub tokens: crate::GraphOutputTensor,
@@ -91,8 +129,8 @@ pub enum HeadState {
 pub struct HeadLaunchInputs {
     batch: ValidatedHeadBatch,
     state: HeadState,
-    graph_workspace: NativeGraphWorkspaceLease,
-    graph_output: NativeGraphOutputLease,
+    graph_workspace: WorkspaceLease,
+    graph_output: OutputLease,
 }
 
 impl HeadLaunchInputs {
@@ -101,8 +139,8 @@ impl HeadLaunchInputs {
         advances: Vec<TentativeAdvance>,
         conditioning: HeadConditioning,
         windowed: bool,
-        graph_workspace: NativeGraphWorkspaceLease,
-        graph_output: NativeGraphOutputLease,
+        graph_workspace: WorkspaceLease,
+        graph_output: OutputLease,
     ) -> Self {
         Self {
             batch,
@@ -122,8 +160,8 @@ impl HeadLaunchInputs {
         batch: ValidatedHeadBatch,
         reads: TargetReads,
         conditioning: Vec<FeatureRows>,
-        graph_workspace: NativeGraphWorkspaceLease,
-        graph_output: NativeGraphOutputLease,
+        graph_workspace: WorkspaceLease,
+        graph_output: OutputLease,
     ) -> Self {
         Self {
             batch,
@@ -271,14 +309,18 @@ impl HeadLaunchInputs {
         continuing: &[Option<FrontContinuation>],
         domain: &ResourceDomainId,
     ) -> Result<(), String> {
-        use magnitude_kernels::constants::VERIFY_ROWS;
+        use magnitude_kernels::entries::constants::VERIFY_ROWS;
         let rows = self.batch.class().rows();
-        let holds = |tensor: &crate::GraphOutputTensor| match tensor.tensor().extents() {
+        let holds = |tensor: &crate::GraphOutputTensor| match tensor.extents() {
             [held, ..] => usize::try_from(*held).is_ok_and(|held| held >= rows),
             [] => false,
         };
-        let pairs = |tensor: &crate::GraphOutputTensor| matches!(tensor.tensor().extents(), [_, 2]);
-        if !holds(&reads.selected) || !pairs(&reads.selected) || !holds(&reads.tokens) || !pairs(&reads.tokens) {
+        let pairs = |tensor: &crate::GraphOutputTensor| matches!(tensor.extents(), [_, 2]);
+        let indices = matches!(reads.tokens.extents(), [_])
+            && reads.tokens.element() == seismic::Element::i32();
+        if !holds(&reads.selected) || !pairs(&reads.selected) || !holds(&reads.tokens)
+            || !(indices || reads.tokens.device_selection_tokens().is_some())
+        {
             return Err(format!("a front launch's selections or token rows hold fewer than its {rows} class rows"));
         }
         if continuing.len() > VERIFY_ROWS as usize {
@@ -516,8 +558,8 @@ fn boundary_feature(feature: &crate::FeatureRef, domain: &ResourceDomainId) -> b
 
 pub struct ValidatedHeadLaunch {
     core: HeadLaunchCore,
-    graph_workspace: NativeGraphWorkspaceLease,
-    graph_output: NativeGraphOutputLease,
+    graph_workspace: WorkspaceLease,
+    graph_output: OutputLease,
 }
 
 impl ValidatedHeadLaunch {
@@ -562,8 +604,8 @@ impl ValidatedHeadLaunch {
         &mut self,
     ) -> (
         &HeadLaunchCore,
-        &mut NativeGraphWorkspaceLease,
-        &mut NativeGraphOutputLease,
+        &mut WorkspaceLease,
+        &mut OutputLease,
     ) {
         (
             &self.core,
@@ -575,8 +617,8 @@ impl ValidatedHeadLaunch {
         self,
     ) -> (
         HeadLaunchCore,
-        NativeGraphWorkspaceLease,
-        NativeGraphOutputLease,
+        WorkspaceLease,
+        OutputLease,
     ) {
         (self.core, self.graph_workspace, self.graph_output)
     }

@@ -3,6 +3,7 @@
 use super::queue::Behind;
 use super::*;
 use crate::programs::SubmittedTarget;
+use magnitude_state::{HistoryDomainId, OwnedAdvanceBindings};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 static TARGET_PREFILL_LAUNCH_TRACED: AtomicBool = AtomicBool::new(false);
@@ -242,7 +243,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 domain.put_head_state(operation.request(), priming.advance.abort());
             }
         };
-        let (first, requests, spare) = match self.build_target_launch(operations, reservation) {
+        let (first, requests) = match self.build_target_launch(operations, reservation) {
             Ok(built) => built,
             Err(failure) => {
                 abort(self, priming, front);
@@ -278,7 +279,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         // (CUDA's): elsewhere it records its graphs at first use, as any
         // new shape's.
         let shrink_step = (decodes && std::mem::take(&mut self.shrink_step) && self.family.records_decode_ahead()).then(|| self.family.graph_replays().recorded);
-        let submitted = self.submit_chain(chain, spare);
+        let submitted = self.submit_chain(chain);
         if let Some(before) = shrink_step {
             assert_eq!(
                 self.family.graph_replays().recorded,
@@ -288,9 +289,10 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         }
         let (submission, queued) = match submitted {
             Ok(submissions) => submissions.split_first(),
-            Err(crate::programs::ChainRefusal { error, chain }) => {
-                // The rest of the chain follows the first launch's advances
-                // and returns its rows and banks as it drops.
+            Err(crate::programs::ChainRefusal::Unsubmitted { error, chain }) => {
+                // No link was issued to the device: restore link 0's advances
+                // as unsubmitted; the rest of the chain follows link 0's
+                // advances and returns its rows and banks as it drops.
                 let (core, _) = chain.split_first().0.into_submission_parts();
                 let advances = core.into_advances();
                 self.restore_advances(requests, advances);
@@ -303,6 +305,46 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                     ),
                     other => Unsubmitted::Failed(other.into()),
                 });
+            }
+            Err(crate::programs::ChainRefusal::Partial {
+                error,
+                committed,
+                unsubmitted,
+            }) => {
+                // One or more leading links were ALREADY issued to the device.
+                // NEVER restore their advances as unsubmitted or drop their
+                // backings before device retirement.
+                drop(unsubmitted);
+                let (first_committed, rest_committed) = committed.split_first();
+                let mut committed_errors = Vec::new();
+                for (idx, mut sub) in std::iter::once(first_committed)
+                    .chain(rest_committed)
+                    .enumerate()
+                {
+                    if let Err(dev_err) = sub.completion().result() {
+                        tracing::error!(
+                            link_index = idx,
+                            error = %dev_err,
+                            "committed prefix link failed during partial chain refusal retirement"
+                        );
+                        committed_errors.push(format!("link {idx}: {dev_err}"));
+                    }
+                }
+                abort(self, priming, front);
+                let reported = if committed_errors.is_empty() {
+                    match error {
+                        crate::SubmitError::Capacity(capacity) => DomainError::Capacity(
+                            capacity.normalize_resource(self.resources.ledgers().has_separate_host()),
+                        ),
+                        other => other.into(),
+                    }
+                } else {
+                    DomainError::Device(crate::DeviceError::Execution(format!(
+                        "{error}; committed prefix retirement also failed: {}",
+                        committed_errors.join("; ")
+                    )))
+                };
+                return Err(Unsubmitted::Failed(reported));
             }
         };
         let flight_requests = requests.iter().map(|(request, ..)| *request).collect::<Vec<_>>();
@@ -386,8 +428,8 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         chunk: &Operation,
         advance: TentativeAdvance,
         previous: Option<FeatureRef>,
-        graph_workspace: NativeGraphWorkspaceLease,
-        graph_output: NativeGraphOutputLease,
+        graph_workspace: WorkspaceLease,
+        graph_output: OutputLease,
     ) -> Result<TargetWork<F>, DomainError> {
         let Operation::Forward {
             request,
@@ -447,7 +489,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             batch,
             vec![advance],
             HeadConditioning::Features {
-                current: features,
+                current: features.into(),
                 previous,
             },
             windowed,
@@ -516,7 +558,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             broken("its entry rows differ from its step's selected rows");
         }
         let start = first.checked_sub(readout.window).unwrap_or_else(|| broken("its step's first selected row precedes the readout window"));
-        let held = *tokens.tensor().extents().first().unwrap_or_else(|| broken("its step's token rows have no rows extent"));
+        let held = *tokens.extents().first().unwrap_or_else(|| broken("its step's token rows have no rows extent"));
         let tokens = tokens.slice_leading(start as u64, held).unwrap_or_else(|error| broken(&error.to_string()));
         let features = match &output.boundary {
             // The closing chunk's lone entry row reads its boundary feature.
@@ -572,8 +614,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         front: FrontFlight<F::HeadSubmission>,
     ) -> Result<FinishedFront, DomainError> {
         let completed = front.submission.finish().map_err(DomainError::Device)?;
-        let (core, mut output) = completed.into_parts();
-        output.complete_landed_reads().map_err(DomainError::Submit)?;
+        let (core, output) = completed.into_parts();
         let guesses = output
             .front()
             .expect("invariant violated: a front head launch makes no chain")
@@ -631,7 +672,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
 
     /// The group's target launch over its reserved advances and leases,
     /// with each operation's request, rows, conditioning, kind and
-    /// committed rows, and the spare output slot of the chain it heads. A
+    /// committed rows. A
     /// refused launch restores the accepted states.
     #[allow(clippy::type_complexity)]
     fn build_target_launch(
@@ -642,7 +683,6 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         (
             ValidatedTargetLaunch,
             Vec<(RequestId, usize, Option<crate::ConditioningRef>, WorkKind, usize)>,
-            NativeGraphOutputLease,
         ),
         Unsubmitted,
     > {
@@ -650,9 +690,6 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             advances,
             graph_workspace,
             graph_output,
-            spare_output,
-            readout_workspace,
-            readout_output,
             priming: _,
             front: _,
             boundary,
@@ -792,8 +829,6 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             TargetTokens::Host(host_slots),
             graph_workspace,
             graph_output,
-            readout_workspace,
-            readout_output,
         )
         .with_boundary(boundary);
         match ValidatedTargetLaunch::new(
@@ -803,7 +838,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             self.definition.decoder.hidden as usize,
             self.definition.head.as_ref().map_or(self.definition.decoder.hidden, |head| head.conditioning_width(&self.definition.decoder)) as usize,
         ) {
-            Ok(launch) => Ok((launch, metadata, spare_output)),
+            Ok(launch) => Ok((launch, metadata)),
             Err((inputs, error)) => {
                 let advances = inputs.into_advances();
                 self.restore_advances(metadata, advances);
@@ -1007,18 +1042,16 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             flight.requests.len(),
             "invariant violated: a completed target flight's slots differ from its requests"
         );
-        // A sequence whose weights (stored-table rows, landed rows or a
-        // streamed layer's experts) could not be read in this step read
-        // others: it is poisoned, and this outcome and every later one of
-        // it fail. The step's other sequences are unaffected. A step the
-        // expert bank interrupted (a late beat of its load's pulse) poisons
-        // nothing: every request of it is interrupted, to be re-run (below).
+        // A failed stored-table or expert read poisons the affected sequence
+        // for this and every later outcome. Other sequences continue. If
+        // the expert bank interrupts the step, all requests run again below
+        // without poisoning any sequence.
         let step_timing = crate::experts::StepTiming::measured(
             target_ended,
             !matches!(target_timed, Timed::Untimed),
             !matches!(timed, Timed::Untimed),
         );
-        let crate::programs::native_target::CompletedTargetOutput {
+        let crate::programs::target_types::CompletedTargetOutput {
             readout: output,
             commits,
             boundary,
@@ -1029,8 +1062,8 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             .complete(batch, super::recording(self.expert_measures(), core.work()), step_timing)
             .map_err(DomainError::Invariant)?;
         let interrupted = match experts {
-            crate::programs::native_target::ExpertStepEnd::Ran => None,
-            crate::programs::native_target::ExpertStepEnd::Interrupted(reason) => Some(reason),
+            crate::programs::target_types::ExpertStepEnd::Ran => None,
+            crate::programs::target_types::ExpertStepEnd::Interrupted(reason) => Some(reason),
         };
         for ((request, ..), failure) in flight.requests.iter().zip(failures) {
             if let Some(error) = failure {
@@ -1058,7 +1091,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 .expect("invariant violated: completed target has no selection tensor")
                 .slice_leading(0, upload.select_rows.len() as u64)
                 .map_err(|error| error.to_string())?;
-            let bytes = tensor.tensor().read_to_host().map_err(|error| {
+            let bytes = tensor.read_selected_to_host().map_err(|error| {
                 DomainError::Device(crate::DeviceError::Transfer(error.to_string()))
             })?;
             self.selection_read = Some(Instant::now());
@@ -1445,27 +1478,6 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         }
     }
 
-    /// Per history read of the target store (`StateStore::history_reads`),
-    /// whether its layers attend media rows bidirectionally
-    /// (`operators::attention::admit_media`).
-    fn bidirectional_reads(&self) -> Result<Vec<bool>, String> {
-        let store_reads = self.target_store.history_reads();
-        let mut reads = vec![false; store_reads.len()];
-        for (index, sublayer) in self.definition.decoder.sublayers() {
-            let magnitude_family_contracts::Operator::Attention(attention) = &sublayer.op else {
-                continue;
-            };
-            if attention.media_rows == magnitude_family_contracts::MediaRowAttention::Bidirectional
-            {
-                let read = store_reads
-                    .read(magnitude_state::LayerRef::Target(index.block))
-                    .ok_or("an attention layer has no history read")?;
-                reads[read] = true;
-            }
-        }
-        Ok(reads)
-    }
-
     /// The launch audit's stored values (`MAGNITUDE_TRACE_TARGET_BLOCK_ROWS`,
     /// a comma list of physical rows): once a target launch of `launch_rows`
     /// rows completes, every Block domain plane's values at those rows (the
@@ -1537,7 +1549,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         // A media row's span end; an advance never splits a span. The
         // history reads whose layers attend media bidirectionally read every
         // fresh row of the span.
-        let bidirectional = self.bidirectional_reads()?;
+        let bidirectional = bidirectional_reads(&self.target_store, &self.definition.decoder)?;
         let span_end = |index: usize| {
             slices
                 .iter()
@@ -1624,6 +1636,65 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     }
 }
 
+/// Per history read of the target store (`StateStore::history_reads`),
+/// whether its layers attend media rows bidirectionally
+/// (`operators::attention::admit_media`).
+pub(crate) fn bidirectional_reads(
+    store: &StateStore,
+    decoder: &magnitude_family_contracts::Decoder,
+) -> Result<Vec<bool>, String> {
+    let store_reads = store.history_reads();
+    let mut reads = vec![false; store_reads.len()];
+    for (index, sublayer) in decoder.sublayers() {
+        let magnitude_family_contracts::Operator::Attention(attention) = &sublayer.op else {
+            continue;
+        };
+        if attention.media_rows == magnitude_family_contracts::MediaRowAttention::Bidirectional {
+            let read = store_reads
+                .read(magnitude_state::LayerRef::Target(index.block))
+                .ok_or("an attention layer has no history read")?;
+            reads[read] = true;
+        }
+    }
+    Ok(reads)
+}
+
+/// A target slot and a rank of a mesh advance expose the same history to
+/// the row builder. The transaction retaining the claims stays with its owner.
+pub(crate) trait HistoryAdvance {
+    fn position(&self) -> usize;
+    fn bindings(&self) -> OwnedAdvanceBindings<'_>;
+    fn visible_ranges(&self, domain: HistoryDomainId, from: usize) -> Vec<(usize, usize)>;
+}
+
+impl HistoryAdvance for TentativeAdvance {
+    fn position(&self) -> usize {
+        self.position()
+    }
+
+    fn bindings(&self) -> OwnedAdvanceBindings<'_> {
+        self.bindings()
+    }
+
+    fn visible_ranges(&self, domain: HistoryDomainId, from: usize) -> Vec<(usize, usize)> {
+        self.visible_ranges(domain, from)
+    }
+}
+
+impl HistoryAdvance for OwnedStateAdvance {
+    fn position(&self) -> usize {
+        self.position()
+    }
+
+    fn bindings(&self) -> OwnedAdvanceBindings<'_> {
+        self.bindings()
+    }
+
+    fn visible_ranges(&self, domain: HistoryDomainId, from: usize) -> Vec<(usize, usize)> {
+        self.visible_ranges(domain, from)
+    }
+}
+
 /// The histories row `index` of `advance` reads and writes, one per history
 /// read of `store` (`StateStore::history_reads`). A stored domain's: its
 /// accepted rows from the query's window start, the advance's fresh rows
@@ -1636,9 +1707,9 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
 /// (0 for a target launch, whose rows are its advance's; a draft head's
 /// chained row is a launch of its own): the advance's rows before it are
 /// stored history, not the launch's fresh rows.
-pub(super) fn row_histories(
+pub(crate) fn row_histories(
     store: &StateStore,
-    advance: &TentativeAdvance,
+    advance: &impl HistoryAdvance,
     appends: &SlotAppends,
     index: usize,
     pass_start: usize,
@@ -1701,6 +1772,7 @@ pub(super) fn row_histories(
                 *domain,
                 appended,
                 index,
+                pass_start,
                 end(stored_reads + position),
             )
         });
@@ -1718,7 +1790,7 @@ pub(super) fn row_histories(
 /// `appended` is the advance's runs in `domain` (`AppendedRuns::of`).
 pub(crate) fn indexer_history(
     store: &StateStore,
-    advance: &TentativeAdvance,
+    advance: &impl HistoryAdvance,
     appended: &AppendedRuns,
     domain: magnitude_state::HistoryDomainId,
     index: usize,
@@ -1771,7 +1843,7 @@ pub(crate) fn indexer_history(
 /// the first that many, every block complete through the row (the
 /// model's `(position + 1) / rate` visible blocks less the accepted ones),
 /// and the block it completes, the last it reads, if any.
-pub(crate) fn advance_blocks(rate: usize, start: usize, position: usize) -> (usize, Option<usize>) {
+fn advance_blocks(rate: usize, start: usize, position: usize) -> (usize, Option<usize>) {
     let read = (position + 1) / rate - start / rate;
     (read, ((position + 1) % rate == 0).then(|| read - 1))
 }
@@ -1868,7 +1940,7 @@ impl AppendedRuns {
     /// The runs of the rows `advance` appends to `domain`.
     pub(crate) fn of(
         store: &StateStore,
-        advance: &TentativeAdvance,
+        advance: &impl HistoryAdvance,
         domain: magnitude_state::HistoryDomainId,
     ) -> Self {
         Self::new(
@@ -1978,27 +2050,27 @@ impl AppendedRuns {
 /// of each compressed causal stored domain (`cached_causal_domain`) and each
 /// produced domain (`StateStore::is_produced_domain`), by domain, and of each
 /// Shared source domain, in `HistoryReads::shared_sources` order.
-pub(super) struct SlotAppends {
+pub(crate) struct SlotAppends {
     causal: Vec<Option<AppendedRuns>>,
     shared: Vec<(magnitude_state::HistoryDomainId, AppendedRuns)>,
 }
 
 impl SlotAppends {
-    pub(super) fn of(store: &StateStore, advance: &TentativeAdvance) -> Self {
+    pub(crate) fn of(store: &StateStore, advance: &impl HistoryAdvance) -> Self {
         Self::reading(store, advance, |domain| {
             cached_causal_domain(store, domain) || store.is_produced_domain(domain)
         })
     }
 
-    /// The appended runs of every stored domain: a draft head's chained
-    /// rows read all of their advance's earlier rows as stored history.
-    pub(super) fn every_domain(store: &StateStore, advance: &TentativeAdvance) -> Self {
+    /// An advance split across launches reads earlier launches' rows as
+    /// stored history in every domain.
+    pub(crate) fn every_domain(store: &StateStore, advance: &impl HistoryAdvance) -> Self {
         Self::reading(store, advance, |_| true)
     }
 
     fn reading(
         store: &StateStore,
-        advance: &TentativeAdvance,
+        advance: &impl HistoryAdvance,
         read: impl Fn(magnitude_state::HistoryDomainId) -> bool,
     ) -> Self {
         Self {
@@ -2025,7 +2097,7 @@ impl SlotAppends {
 /// of a cached-causal or produced domain when an earlier row of its launch
 /// appended them, and a Block domain's row the blocks the advance completed
 /// through it, the one it completes even alone (`advance_blocks`).
-pub(super) fn reserved_segments(
+pub(crate) fn reserved_segments(
     store: &StateStore,
     domain_spans: impl Fn(magnitude_state::HistoryDomainId) -> usize,
     rows: usize,
@@ -2077,7 +2149,7 @@ pub(super) fn reserved_segments(
 /// position.
 pub(crate) fn accepted_history(
     store: &StateStore,
-    advance: &TentativeAdvance,
+    advance: &impl HistoryAdvance,
     domain: magnitude_state::HistoryDomainId,
     index: usize,
 ) -> Result<(Vec<[i32; 2]>, usize), String> {
@@ -2111,10 +2183,11 @@ pub(crate) fn accepted_history(
 /// in `domain`.
 fn shared_read_history(
     store: &StateStore,
-    advance: &TentativeAdvance,
+    advance: &impl HistoryAdvance,
     domain: magnitude_state::HistoryDomainId,
     appended: &AppendedRuns,
     index: usize,
+    pass_start: usize,
     bidirectional_end: Option<usize>,
 ) -> Result<RowHistory, String> {
     let (mut visible, fresh_start) = accepted_history(store, advance, domain, index)?;
@@ -2136,7 +2209,7 @@ fn shared_read_history(
     visible.extend(appended.shared_appended(start, end)?);
     Ok(RowHistory {
         visible,
-        fresh_start: i32::try_from(index).map_err(|_| "fresh start exceeds i32")?,
+        fresh_start: i32::try_from(index - pass_start).map_err(|_| "fresh start exceeds i32")?,
         bidirectional_end: None,
         destination: -1,
     })

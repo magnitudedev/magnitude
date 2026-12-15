@@ -117,7 +117,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             "invariant violated: request {} resumes at row {resumes}, past the {rows} rows it opens with",
             request.0
         );
-        let needs_vision = !entry.images.is_empty();
+        let needs_vision = self.request_needs_vision_encode(request, from);
         // If an earlier in-flight relief pass logically took the idle drafter
         // head, park or unload it before opening the new request so later
         // restoration needs zero `head_upload_peak_bytes` staging.

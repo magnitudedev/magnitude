@@ -39,28 +39,29 @@ pub struct SelectedDevice {
     pub graph_cost: GraphPricing,
 }
 
-/// What a selected executor's recorded graphs are priced at for their
-/// census: the device's own cost, or its backend's bound until that is
-/// measured. It serializes as which of the two it is and the cost, which is
-/// how it enters an identity.
+/// Only this executor's recording measurement can price its census.
+/// Pending contributes an outstanding standing point to a cold preview.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(tag = "pricing", content = "cost", rename_all = "snake_case")]
 pub enum GraphPricing {
-    /// As its backend measured it (`seismic::Devices::graph_cost`), on
-    /// opening the device or by the measurement job
-    /// (`assessment::GraphMemory`).
     Measured(seismic::GraphCost),
-    /// Its backend's bound (`seismic::unmeasured_graph_cost`), until the
-    /// measurement job stores the device's own: a load requests that of the
-    /// job (`assessment::PointRequest::GraphCost`), and later loads read it.
-    Bound(seismic::GraphCost),
+    Pending,
 }
 
 impl GraphPricing {
-    /// The cost a plan charges its graphs at.
-    pub fn cost(self) -> seismic::GraphCost {
+    pub fn recorded(self) -> Option<seismic::GraphCost> {
         match self {
-            Self::Measured(cost) | Self::Bound(cost) => cost,
+            Self::Measured(seismic::GraphCost::CudaObserved { .. }) | Self::Pending => None,
+            Self::Measured(cost) => Some(cost),
+        }
+    }
+
+    pub fn cost(self) -> Result<seismic::GraphCost, crate::PlanError> {
+        match self {
+            Self::Measured(cost) => Ok(cost),
+            Self::Pending => Err(crate::PlanError::Pending(
+                crate::assessment::PendingPrices::standing(crate::assessment::PointRequest::GraphCost),
+            )),
         }
     }
 }
@@ -120,10 +121,6 @@ pub enum PlatformError {
     Memory(MemoryPolicyError),
     Resolve(ResolveError),
     Open(OpenError),
-    Policy {
-        path: ExecutionPath,
-        outcome: String,
-    },
     Qualification(CatalogError),
     Records(crate::assessment::ExecutorCostsError),
 }
@@ -135,9 +132,6 @@ impl fmt::Display for PlatformError {
             Self::Memory(error) => write!(formatter, "{error}"),
             Self::Resolve(error) => write!(formatter, "{error}"),
             Self::Open(error) => write!(formatter, "{error}"),
-            Self::Policy { path, outcome } => {
-                write!(formatter, "platform rejected path {path}: {outcome}")
-            }
             Self::Qualification(error) => write!(formatter, "{error}"),
             Self::Records(error) => write!(formatter, "{error}"),
         }
@@ -156,7 +150,6 @@ pub fn select_device(
     request: DeviceRequest,
     release: &ReleaseRate,
 ) -> Result<SelectedDevice, PlatformError> {
-    enforce_phase_one(path)?;
     let topology = catalog.topology();
     let info = select(&topology, path, request).map_err(PlatformError::Selection)?;
     let status = catalog.status(&topology, info.id());
@@ -166,12 +159,8 @@ pub fn select_device(
     Ok(selected(&topology, &status, release, info, GraphPricing::Measured(graph_cost)))
 }
 
-/// [`select_device`] with no device opened and nothing measured, what a
-/// load and an assessment select by: its graph cost as the kernel cache at
-/// `root` records it (`assessment::GraphMemory`), or, without a cache or
-/// until the measurement job stored it there, its backend's bound
-/// (`seismic::unmeasured_graph_cost`), so a load always plans, charges and
-/// records its graphs.
+/// Select without opening a device. Missing graph prices are resolved
+/// by the measurement job for a preview or when the worker opens the device.
 pub fn select_recorded(
     catalog: &Devices,
     path: ExecutionPath,
@@ -179,7 +168,6 @@ pub fn select_recorded(
     release: &ReleaseRate,
     root: Option<&std::path::Path>,
 ) -> Result<SelectedDevice, PlatformError> {
-    enforce_phase_one(path)?;
     let topology = catalog.topology();
     let info = select(&topology, path, request).map_err(PlatformError::Selection)?;
     let status = catalog.status(&topology, info.id());
@@ -187,9 +175,7 @@ pub fn select_recorded(
     Ok(selected(&topology, &status, release, info, graph_cost))
 }
 
-/// Whether two executors represent the same hardware GPU/CPU model and driver
-/// so stored per-device standing measurements taken on one peer apply
-/// identically to the other.
+/// Matching model and driver metadata does not identify a measurement subject.
 pub fn same_device_model(a: &Executor, b: &Executor) -> bool {
     a.backend() == b.backend()
         && a.kind() == b.kind()
@@ -198,10 +184,7 @@ pub fn same_device_model(a: &Executor, b: &Executor) -> bool {
         && a.properties() == b.properties()
 }
 
-/// What `info`'s graphs are priced at from the kernel cache at `root`: the
-/// device's own cost once the measurement job recorded it there, an identical
-/// peer executor's recorded cost on homogeneous multi-GPU topologies, or its
-/// backend's bound until then and without a cache.
+/// Use only measurements for this executor. CPU and Metal have no driver graph storage.
 pub fn graph_pricing(
     topology: &seismic::DeviceTopology,
     info: &Executor,
@@ -210,37 +193,17 @@ pub fn graph_pricing(
     let recorded = match root {
         Some(root) => {
             let records = crate::KernelCache::measurement_records(root);
-            match crate::assessment::GraphMemory::stored(topology, info, &records)
+            crate::assessment::GraphMemory::stored(topology, info, &records)
                 .map_err(PlatformError::Records)?
-            {
-                Some(recorded) => Some(recorded),
-                None => {
-                    let unified = topology.shared_ranges_lie_in_device_memory(info);
-                    let mut peer_recorded = None;
-                    for peer in topology.executors() {
-                        if peer.id() == info.id()
-                            || !same_device_model(info, peer)
-                            || topology.shared_ranges_lie_in_device_memory(peer) != unified
-                        {
-                            continue;
-                        }
-                        if let Some(found) =
-                            crate::assessment::GraphMemory::stored(topology, peer, &records)
-                                .map_err(PlatformError::Records)?
-                        {
-                            peer_recorded = Some(found);
-                            break;
-                        }
-                    }
-                    peer_recorded
-                }
-            }
         }
         None => None,
     };
     Ok(match recorded {
         Some(recorded) => GraphPricing::Measured(recorded),
-        None => GraphPricing::Bound(seismic::unmeasured_graph_cost(info.backend())),
+        None => match info.backend() {
+            seismic::BackendName::Metal | seismic::BackendName::Cpu => GraphPricing::Measured(seismic::GraphCost::None),
+            seismic::BackendName::Cuda | seismic::BackendName::Vulkan => GraphPricing::Pending,
+        },
     })
 }
 
@@ -271,7 +234,6 @@ pub fn open_selected(
     selector: ExecutorSelector,
     config: PlatformConfig,
 ) -> Result<OpenedPlatform, PlatformError> {
-    enforce_phase_one(config.path)?;
     let id = catalog.resolve(selector).map_err(PlatformError::Resolve)?;
     // The device charges the process's ledger of each store it reaches.
     let stores = crate::memory::ledger::Ledgers::process().stores(catalog.reached_stores(id));
@@ -290,30 +252,22 @@ pub fn open_selected(
     Ok(OpenedPlatform { selector, device })
 }
 
-fn enforce_phase_one(path: ExecutionPath) -> Result<(), PlatformError> {
-    match path {
-        ExecutionPath::Native => Ok(()),
-        ExecutionPath::Planned => Err(PlatformError::Policy {
-            path,
-            outcome: "Planned remains unavailable until compiler convergence gate G6".into(),
-        }),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn phase_one_rejects_planned_without_qualification() {
-        assert!(matches!(
-            enforce_phase_one(ExecutionPath::Planned),
-            Err(PlatformError::Policy {
-                path: ExecutionPath::Planned,
-                ..
-            })
-        ));
-        assert!(enforce_phase_one(ExecutionPath::Native).is_ok());
+    fn missing_graph_price_requests_measurement_without_seeding_the_pool() {
+        let pricing = GraphPricing::Pending;
+        assert_eq!(pricing.recorded(), None);
+        assert!(matches!(pricing.cost(), Err(crate::PlanError::Pending(pending))
+            if pending == crate::assessment::PendingPrices::standing(crate::assessment::PointRequest::GraphCost)));
+        let cost = seismic::GraphCost::Chunked { launch: 0, chunk: 256 << 10 };
+        assert_eq!(GraphPricing::Measured(cost).recorded(), Some(cost));
+        assert_eq!(GraphPricing::Measured(cost).cost().unwrap(), cost);
+        let local = seismic::GraphCost::CudaObserved { graphs: 1, launches: 8 };
+        assert_eq!(GraphPricing::Measured(local).recorded(), None);
+        assert_eq!(GraphPricing::Measured(local).cost().unwrap(), local);
     }
 
     #[test]

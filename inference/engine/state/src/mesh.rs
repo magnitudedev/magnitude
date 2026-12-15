@@ -13,11 +13,10 @@
 //! commit so ranks cannot drift, swap, or reorder across a submission boundary.
 //!
 //! When `P == 1`, every type stores its single rank inline (`PerRank::Single`)
-//! and delegates directly to [`StateStore`] with zero extra heap allocations
-//! and zero synchronization overhead. When `P > 1`, every fallible mutation
-//! (`provision`, `prepare_advance`, `commit`, `relocate`, etc.) either succeeds
-//! across all `P` ranks or unwinds every already-mutated rank `0..p` back to
-//! its exact pre-call state so no rank can ever drift out of lockstep.
+//! and uses the same provisioning operation without extra rank allocations.
+//! Provisioning unwinds every affected rank on refusal. If cleanup itself
+//! fails, [`Error::ProvisionRollback`] reports the original refusal and the
+//! cleanup faults together.
 
 #![allow(clippy::result_large_err)]
 
@@ -409,39 +408,15 @@ impl MeshStateStore {
     /// Provision backing slabs across all ranks for one step's `demands` and
     /// `banks` free recurrent banks.
     ///
-    /// For `P == 1`, delegates directly to `ranks[0]` with zero extra
-    /// allocations. For `P > 1`, if rank `p` fails (e.g. [`Error::Capacity`],
-    /// [`Error::BanksExhausted`], or [`Error::Tensor`]), every newly backed or
-    /// admitted slab on ranks `0..=p` is unwound and returned to its pool
-    /// before returning `Err`.
+    /// If any rank fails, attempt to unwind every affected rank before
+    /// returning the refusal. [`Error::ProvisionRollback`] retains the
+    /// refusal and all cleanup faults if the unwind itself fails.
     pub fn provision(&mut self, demands: &[RowDemand], banks: usize) -> Result<(), Error> {
-        match &mut self.ranks {
-            PerRank::Single(rank) => {
-                rank.provision_with_growth(demands, &[], banks, GrowthChoice::Preferred)
-            }
-            PerRank::Multi(ranks) => {
-                let mut snapshots = Vec::with_capacity(ranks.len());
-                for index in 0..ranks.len() {
-                    let snapshot = ranks[index].store.provision_snapshot();
-                    if let Err(error) = ranks[index].provision_with_growth(
-                        demands,
-                        &[],
-                        banks,
-                        GrowthChoice::Preferred,
-                    ) {
-                        // Unwind rank `index` (in case it partially mutated) and all
-                        // earlier ranks `0..index` in reverse order.
-                        ranks[index].store.rollback_provision(snapshot)?;
-                        for (prev, prev_snapshot) in ranks[..index].iter().zip(snapshots).rev() {
-                            prev.store.rollback_provision(prev_snapshot)?;
-                        }
-                        return Err(error);
-                    }
-                    snapshots.push(snapshot);
-                }
-                Ok(())
-            }
-        }
+        let ranks = match &mut self.ranks {
+            PerRank::Single(rank) => std::slice::from_mut(rank),
+            PerRank::Multi(ranks) => ranks.as_mut_slice(),
+        };
+        StoreBindings::provision_ranks(ranks, demands, &[], banks, GrowthChoice::Preferred)
     }
 
     /// Create a fresh logical sequence across all `P` ranks, bound to this
@@ -1206,8 +1181,7 @@ mod tests {
         BankCapacity, CodecSpec, ComponentDescriptor, ComponentSpec, HistoryDomainLayout,
         HistoryDomainPlan, LayerRef, OwnDevice,
     };
-    use seismic::{Contract, DType, Pool, PoolCharges};
-    use std::sync::Arc;
+    use seismic::DType;
 
     const TOKEN: HistoryDomainId = HistoryDomainId(0);
 
@@ -1240,27 +1214,6 @@ mod tests {
                 banks,
             )
             .map(|(_, bindings)| bindings)
-    }
-
-    fn open_bounded_device(granule: u64, limit_bytes: u64) -> OwnDevice {
-        let catalog = seismic::Devices::discover(&[]).expect("devices discovered");
-        let (device, _unbounded_tally) = seismic::testing::open_backend_tallied(
-            &catalog,
-            seismic::BackendName::Cpu,
-            Default::default(),
-        )
-        .expect("CPU backend opens");
-        let identity = seismic::memory::Store::identity(&_unbounded_tally).clone();
-        let tally = seismic::memory::Tally::limited(identity, limit_bytes);
-        let entry: Arc<dyn seismic::memory::Entry> = Arc::new(tally.clone());
-        let charges = PoolCharges::one(&device.charges_in(Contract::DeviceOnly, entry));
-        let pool = Pool::open(&charges, Contract::DeviceOnly, granule, granule)
-            .expect("bounded pool opens");
-        OwnDevice {
-            device: Rc::new(device),
-            tally,
-            pool,
-        }
     }
 
     #[test]
@@ -1660,13 +1613,45 @@ mod tests {
     }
 
     #[test]
+    fn provision_rollback_attempts_every_rank_and_preserves_all_errors() {
+        let cause = Error::BanksExhausted { capacity: 3 };
+        let fault = |message: &str| seismic::TensorError::SlabLayout(message.into());
+        let mut order = Vec::new();
+        let error = crate::rollback_provision(cause.clone(), vec![0, 1], 2, |rank| {
+            order.push(rank);
+            match rank {
+                2 => vec![fault("bank"), fault("history")],
+                1 => vec![fault("pool")],
+                _ => Vec::new(),
+            }
+        });
+        assert_eq!(order, [2, 1, 0]);
+        assert!(!error.until_provisioned());
+        assert_eq!(
+            error,
+            Error::ProvisionRollback {
+                cause: Box::new(cause.clone()),
+                failures: vec![
+                    (2, fault("bank")),
+                    (2, fault("history")),
+                    (1, fault("pool"))
+                ],
+            }
+        );
+        assert_eq!(
+            crate::rollback_provision(cause.clone(), vec![0, 1], 2, |_| Vec::new()),
+            cause,
+        );
+    }
+
+    #[test]
     fn partial_failure_on_rank1_provision_unwinds_rank0_with_zero_leak_or_drift() {
         // 1 MiB granule:
         // Rank 0 (3 KV heads, head_dim=64, F16): 5 pages/slab (1280 rows/slab).
         // Rank 1 (5 KV heads, head_dim=64, F16): 3 pages/slab (768 rows/slab).
         let granule = 1 << 20;
         let dev0 = OwnDevice::cpu_of(granule);
-        let dev1 = open_bounded_device(granule, 2 * granule + 256 * 1024);
+        let dev1 = OwnDevice::cpu_of(granule);
 
         let banks = BankCapacity {
             active: 2,
@@ -1686,15 +1671,16 @@ mod tests {
         let r0_pool_held_before = dev0.pool.held_bytes();
         let r1_committed_before = mesh.rank_store(1).committed_bytes();
         let r1_free_before = mesh.rank_store(1).free_rows(TOKEN);
+        let r1_pool_held_before = dev1.pool.held_bytes();
 
+        // Allow the first of two new history blocks, then refuse the second.
+        dev1.tally.bound(dev1.tally.held() + dev1.pool.block_bytes());
+        let demands = [RowDemand {
+            domain: TOKEN,
+            rows: 2048,
+        }];
         let err = mesh
-            .provision(
-                &[RowDemand {
-                    domain: TOKEN,
-                    rows: 2048,
-                }],
-                0,
-            )
+            .provision(&demands, 0)
             .expect_err("rank 1 must fail allocation");
         assert!(
             matches!(err, Error::Tensor(_) | Error::Capacity { .. }),
@@ -1712,6 +1698,10 @@ mod tests {
         assert_eq!(dev0.pool.held_bytes(), r0_pool_held_before);
         assert_eq!(mesh.rank_store(1).committed_bytes(), r1_committed_before);
         assert_eq!(mesh.rank_store(1).free_rows(TOKEN), r1_free_before);
+        assert_eq!(dev1.pool.held_bytes(), r1_pool_held_before);
+
+        dev1.tally.bound(u64::MAX);
+        mesh.provision(&demands, 0).unwrap();
     }
 
     #[test]
@@ -1878,13 +1868,11 @@ mod tests {
 
     #[test]
     fn partial_failure_on_rank1_bank_provision_unwinds_rank0_bank_slabs() {
-        // Identical BankCapacity on both ranks; rank 0 succeeds growing bank slabs
-        // (384 KiB/bank => 2 banks/slab) while rank 1 hits its pool limit while
-        // provisioning 5 free banks (1 MiB/bank => 1 bank/slab, startup = 2 MiB,
-        // pool cap = 3.25 MiB so 4 additional bank slabs fail).
+        // Both ranks need five writable banks. Rank 0 has two banks per
+        // slab, while rank 1 has one and must grow by four slabs.
         let granule = 1 << 20;
         let dev0 = OwnDevice::cpu_of(granule);
-        let dev1 = open_bounded_device(granule, 3 * granule + 256 * 1024);
+        let dev1 = OwnDevice::cpu_of(granule);
         let banks = BankCapacity {
             active: 1,
             in_flight: 1,
@@ -1924,7 +1912,9 @@ mod tests {
         let r0_pool_held_before = dev0.pool.held_bytes();
         let r1_banks_before = mesh.rank_store(1).available_banks();
         let r1_committed_before = mesh.rank_store(1).committed_bytes();
+        let r1_pool_held_before = dev1.pool.held_bytes();
 
+        dev1.tally.bound(dev1.tally.held() + dev1.pool.block_bytes());
         let err = mesh
             .provision(&[], 5)
             .expect_err("rank 1 must fail bank slab allocation");
@@ -1942,6 +1932,10 @@ mod tests {
         assert_eq!(dev0.pool.held_bytes(), r0_pool_held_before);
         assert_eq!(mesh.rank_store(1).available_banks(), r1_banks_before);
         assert_eq!(mesh.rank_store(1).committed_bytes(), r1_committed_before);
+        assert_eq!(dev1.pool.held_bytes(), r1_pool_held_before);
+
+        dev1.tally.bound(u64::MAX);
+        mesh.provision(&[], 5).unwrap();
     }
 
     #[test]

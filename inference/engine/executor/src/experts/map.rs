@@ -27,18 +27,24 @@
 //! A step is one u64 at an even word, stored and loaded as one 64-bit
 //! access, so no reader assembles a step the host never held.
 
+use crate::experts::layout::PlacementRow;
 use super::Words;
 use super::directory::Point;
 use super::mirror::{MapMirror, MapRowSnapshot};
 use super::watcher::{MapStep, Step, Steps, Unbegun, UnmapStep};
-use magnitude_kernels::constants::{MAP_FROM, MAP_RECORD, MAP_STAGE, MAP_UNTIL, MAP_WORDS};
 use std::sync::Mutex;
+
+/// Sentinel `MAP_STAGE` word meaning unstaged (no valid staged slot).
+/// Written at initialization and explicitly restored by `LinkMover` once a
+/// staged `(step, layer)` is served so a stale 16-bit step tag can never
+/// collide after 65,536 steps (ABA wraparound).
+pub(in crate::experts) const STAGE_UNSTAGED: i32 = 0;
 
 /// Encode an opportunistic DMA staging publication for `(step, record)` into
 /// the 32-bit `MAP_STAGE` word: high 16 bits = `step & 0xFFFF`, low 16 bits =
-/// `record + 1` (so `0` is always unstaged).
+/// `record + 1` (so `STAGE_UNSTAGED` / `0` is always unstaged).
 pub(in crate::experts) fn stage_word(step: Step, record: usize) -> i32 {
-    assert!(record < u16::MAX as usize, "staged bank record {record} exceeds 16-bit MAP_STAGE slot");
+    assert!(record < u16::MAX as usize, "staged bank record {record} exceeds 16-bit PlacementRow::STAGE slot");
     ((((step as u32) & 0xFFFF) << 16) | ((record as u32) + 1)) as i32
 }
 
@@ -66,7 +72,7 @@ pub(in crate::experts) struct MapView {
 impl MapView {
     /// Its experts.
     pub fn experts(&self) -> usize {
-        self.words.len() / MAP_WORDS as usize
+        self.words.len() / PlacementRow::WORDS as usize
     }
 
     /// The underlying host-shared map tensor.
@@ -81,8 +87,24 @@ impl MapView {
         self.signal_tensor.as_ref().unwrap_or_else(|| self.words.tensor())
     }
 
+    /// Whether `MAP_STAGE` lives in a device-VRAM mirror tensor (requiring a
+    /// Copy-Engine `Signal` write) rather than the host-shared `Words` tensor.
+    pub fn has_device_mirror(&self) -> bool {
+        self.signal_tensor.is_some()
+    }
+
+    /// Clear `expert`'s `MAP_STAGE` word to [`STAGE_UNSTAGED`] directly in
+    /// host-shared memory (only valid when `!self.has_device_mirror()`).
+    pub fn clear_stage_host(&self, expert: usize) {
+        assert!(
+            !self.has_device_mirror(),
+            "mirrored PlacementRow::STAGE must be cleared via Copy-Engine TransferItem::Signal"
+        );
+        self.words.store(Self::word(expert, PlacementRow::STAGE), STAGE_UNSTAGED);
+    }
+
     fn word(expert: usize, word: u64) -> usize {
-        expert * MAP_WORDS as usize + word as usize
+        expert * PlacementRow::WORDS as usize + word as usize
     }
 
     fn load(&self, expert: usize, word: u64) -> i32 {
@@ -96,19 +118,19 @@ impl MapView {
     /// The step `expert`'s entry is mapped from: no step before it
     /// resolves the entry to its record.
     pub fn from(&self, expert: usize) -> Step {
-        self.load_step(expert, MAP_FROM)
+        self.load_step(expert, PlacementRow::FROM)
     }
 
     /// The step `expert`'s entry is unmapped from: no step from it on
     /// resolves the entry to its record.
     pub fn until(&self, expert: usize) -> Step {
-        self.load_step(expert, MAP_UNTIL)
+        self.load_step(expert, PlacementRow::UNTIL)
     }
 
     /// The record the map holds `expert` in while mapped, none unmapped.
     pub fn held(&self, expert: usize) -> Option<usize> {
-        let record = usize::try_from(self.load(expert, MAP_RECORD)).ok()?;
-        (self.load_step(expert, MAP_UNTIL) == ALWAYS).then_some(record)
+        let record = usize::try_from(self.load(expert, PlacementRow::RECORD)).ok()?;
+        (self.load_step(expert, PlacementRow::UNTIL) == ALWAYS).then_some(record)
     }
 
     /// The record step `step` holds `expert` in, as the device resolves it
@@ -116,10 +138,10 @@ impl MapView {
     /// the host decides a step's hits by, so it reads no record the
     /// device's step does not, and leaves none unfilled that it reads.
     pub fn resolve(&self, expert: usize, step: Step) -> Option<usize> {
-        let until = self.load_step(expert, MAP_UNTIL);
-        let from = self.load_step(expert, MAP_FROM);
+        let until = self.load_step(expert, PlacementRow::UNTIL);
+        let from = self.load_step(expert, PlacementRow::FROM);
         (from <= step && step < until)
-            .then(|| usize::try_from(self.load(expert, MAP_RECORD)).expect("a mapped entry names a record"))
+            .then(|| usize::try_from(self.load(expert, PlacementRow::RECORD)).expect("a mapped entry names a record"))
     }
 }
 
@@ -139,10 +161,10 @@ impl StampedMap {
     pub fn new(words: Words) -> Self {
         let map = Self { view: MapView { words, signal_tensor: None }, mirror: None, write_lock: Mutex::new(()) };
         for expert in 0..map.view.experts() {
-            map.store(expert, MAP_RECORD, -1);
-            map.store(expert, MAP_STAGE, 0);
-            map.store_step(expert, MAP_FROM, 0);
-            map.store_step(expert, MAP_UNTIL, 0);
+            map.store(expert, PlacementRow::RECORD, -1);
+            map.store(expert, PlacementRow::STAGE, 0);
+            map.store_step(expert, PlacementRow::FROM, 0);
+            map.store_step(expert, PlacementRow::UNTIL, 0);
         }
         map
     }
@@ -153,10 +175,10 @@ impl StampedMap {
         let signal_tensor = Some(mirror.signal_tensor(layer_rep));
         let map = Self { view: MapView { words, signal_tensor }, mirror: Some(mirror), write_lock: Mutex::new(()) };
         for expert in 0..map.view.experts() {
-            map.store(expert, MAP_RECORD, -1);
-            map.store(expert, MAP_STAGE, 0);
-            map.store_step(expert, MAP_FROM, 0);
-            map.store_step(expert, MAP_UNTIL, 0);
+            map.store(expert, PlacementRow::RECORD, -1);
+            map.store(expert, PlacementRow::STAGE, 0);
+            map.store_step(expert, PlacementRow::FROM, 0);
+            map.store_step(expert, PlacementRow::UNTIL, 0);
         }
         map
     }
@@ -193,9 +215,9 @@ impl StampedMap {
 
     fn store_map_locked(&self, expert: usize, record: usize, from: Step) {
         let record = i32::try_from(record).expect("bank records fit i32");
-        self.store(expert, MAP_RECORD, record);
-        self.store_step(expert, MAP_FROM, from);
-        self.store_step(expert, MAP_UNTIL, ALWAYS);
+        self.store(expert, PlacementRow::RECORD, record);
+        self.store_step(expert, PlacementRow::FROM, from);
+        self.store_step(expert, PlacementRow::UNTIL, ALWAYS);
         if let Some(mirror) = &self.mirror {
             mirror.mark_dirty(expert, MapRowSnapshot { from, until: ALWAYS, record });
         }
@@ -223,10 +245,10 @@ impl StampedMap {
 
     fn unmap_locked(&self, expert: usize, until: UnmapStep) {
         let until = until.step();
-        self.store_step(expert, MAP_UNTIL, until);
+        self.store_step(expert, PlacementRow::UNTIL, until);
         if let Some(mirror) = &self.mirror {
             let from = self.view.from(expert);
-            let record = self.view.load(expert, MAP_RECORD);
+            let record = self.view.load(expert, PlacementRow::RECORD);
             mirror.mark_dirty(expert, MapRowSnapshot { from, until, record });
         }
     }
@@ -237,8 +259,8 @@ impl StampedMap {
     /// record no resolution after that store names).
     pub fn unmap_record(&self, expert: usize, record: usize, until: UnmapStep) {
         let _guard = self.write_lock.lock().expect("stamped map write");
-        let names = usize::try_from(self.view.load(expert, MAP_RECORD)).is_ok_and(|named| named == record);
-        if names && until.step() < self.view.load_step(expert, MAP_UNTIL) {
+        let names = usize::try_from(self.view.load(expert, PlacementRow::RECORD)).is_ok_and(|named| named == record);
+        if names && until.step() < self.view.load_step(expert, PlacementRow::UNTIL) {
             self.unmap_locked(expert, until);
         }
     }
@@ -350,8 +372,8 @@ mod tests {
 
     fn map(experts: u64) -> StampedMap {
         let cpu = crate::test_support::open_backend(&seismic::Devices::discover(&[]).unwrap(), seismic::BackendName::Cpu).unwrap();
-        let words = experts * MAP_WORDS;
-        let tensor = seismic::Tensor::shared(&seismic::Charges::tally(&cpu), seismic::Element::i32(), &[experts, MAP_WORDS]).unwrap();
+        let words = experts * PlacementRow::WORDS;
+        let tensor = seismic::Tensor::shared(&seismic::Charges::tally(&cpu), seismic::Element::i32(), &[experts, PlacementRow::WORDS]).unwrap();
         StampedMap::new(Words::new(tensor, words, 7).unwrap())
     }
 
@@ -364,11 +386,15 @@ mod tests {
         assert_eq!((0..3).map(|expert| view.held(expert)).collect::<Vec<_>>(), [None; 3]);
         map.map(1, 5, MapStep::at((1 << 33) + 2));
         assert_eq!(view.held(1), Some(5));
-        assert_eq!(view.load_step(1, MAP_FROM), (1 << 33) + 2);
+        assert_eq!(view.resolve(1, (1 << 33) + 1), None);
+        assert_eq!(view.resolve(1, (1 << 33) + 2), Some(5));
+        assert_eq!(view.load_step(1, PlacementRow::FROM), (1 << 33) + 2);
         map.unmap(1, UnmapStep::at((1 << 33) + 9));
         assert_eq!(view.held(1), None);
-        assert_eq!(view.load_step(1, MAP_UNTIL), (1 << 33) + 9);
-        assert_eq!(view.load(1, MAP_RECORD), 5, "an unmap leaves the record and FROM");
+        assert_eq!(view.resolve(1, (1 << 33) + 8), Some(5));
+        assert_eq!(view.resolve(1, (1 << 33) + 9), None);
+        assert_eq!(view.load_step(1, PlacementRow::UNTIL), (1 << 33) + 9);
+        assert_eq!(view.load(1, PlacementRow::RECORD), 5, "an unmap leaves the record and FROM");
     }
 
     /// A map entry's words as the device reads them, against the host's

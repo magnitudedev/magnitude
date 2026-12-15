@@ -112,14 +112,16 @@ mod telemetry;
 pub(in crate::experts) mod tests;
 
 pub(in crate::experts) use self::core::{
-    At, Extents, Group, Layer, ListRecords, LoadWords, PlacedLayerWords, PlacedWords, Pool, StoredPart, StoredTensor,
+    At, Extents, Group, Layer, ListRecords, LoadWords, PlacedLayerWords, PlacedWords, Pool, StoredTensor,
 };
+#[cfg(test)]
+pub(in crate::experts) use self::core::StoredPart;
 pub(crate) use parks::{ParkKind, ParkSite, Parks};
-pub(crate) use passes::{DEPTHS, Measured, MIN_VERIFY_SAMPLES, PLAIN_REPROBE_INTERVAL, VERIFY_REPROBE_INTERVAL};
+pub(crate) use passes::{DEPTHS, Measured};
 pub(in crate::experts) use link::Copier;
 pub(crate) use resize::{Candidates, Evicted, Evicting, Join, ShrinkOutcome};
 pub(in crate::experts) use resize::CommittedGroupRehome;
-pub(crate) use steps::{AheadOf, DecodeRow, ExpertStep, GroupServing, PromptRoutes, ScratchGroup, Recording, Step, StepFailure, StepRoute, StepTiming, low_word};
+pub(crate) use steps::{AheadOf, DecodeRow, ExpertStep, GroupServing, ScratchGroup, Recording, Step, StepFailure, StepRoute, StepTiming, low_word};
 pub use routes::{RecordedRoutes, RoutedStep};
 pub use telemetry::{ExpertCosts, GroupCost, GroupLayer, LayerTimeline, Span, StepTimeline, LayerCost, LayerExperts, StepCost, STEP_TRACE};
 
@@ -167,6 +169,60 @@ pub(super) enum VerifyOutcome {
     Discarded,
 }
 
+/// A ticket belongs to one bank. Concurrent requests can retire out of
+/// order, so a guard removes only its own window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LandingWait {
+    step: u64,
+    layer: usize,
+    submitted: std::time::Instant,
+    bytes: u64,
+}
+
+#[derive(Default)]
+struct LandingWaits {
+    active: Mutex<Vec<LandingWait>>,
+}
+
+struct Waiting<'a> {
+    owner: &'a LandingWaits,
+    request: LandingWait,
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        let mut active = self.owner.active.lock().expect("pending file landings");
+        let index = active.iter().position(|r| *r == self.request).expect("live landing");
+        active.swap_remove(index);
+    }
+}
+
+impl LandingWaits {
+    fn begin(&self, request: LandingWait) -> Waiting<'_> {
+        self.active.lock().expect("pending file landings").push(request);
+        Waiting { owner: self, request }
+    }
+
+    fn oldest(&self) -> Option<LandingWait> {
+        self.active.lock().expect("pending file landings").iter().min_by_key(|request| request.submitted).copied()
+    }
+}
+
+#[test]
+fn landing_windows_retire_out_of_order_within_their_bank() {
+    let bank = LandingWaits::default();
+    let other = LandingWaits::default();
+    let first = LandingWait { step: 1, layer: 2, bytes: 4096, submitted: std::time::Instant::now() };
+    let second = LandingWait { step: 2, submitted: first.submitted + std::time::Duration::from_millis(1), ..first };
+    let earlier = bank.begin(first);
+    let later = bank.begin(second);
+    assert!(other.oldest().is_none());
+    drop(earlier);
+    assert_eq!(bank.oldest(), Some(second));
+    drop(later);
+    assert!(bank.oldest().is_none());
+}
+
 /// What steps and serving share, each part its module's.
 pub(crate) struct Shared {
     /// Shared with every answer, which writes under its step's ownership of
@@ -203,14 +259,8 @@ pub(crate) struct Shared {
     life: Life,
     /// The landings' account over the load, logged as the watcher stops.
     landings: Arc<crate::experts::landing::LandingAccount>,
-    /// The host compute executor's handle: landings are submitted to it,
-    /// and decode steps issue its site flights.
-    pub(super) compute: crate::experts::Compute,
-    /// Whether a decode step's route can assign the CPU anything: some
-    /// layer with a site is not whole, as residency last published
-    /// (`Residency::publish_policy`, while no step runs). Only then does a
-    /// decode step issue a site flight, whose workers spin.
-    pub(super) sites_served: std::sync::atomic::AtomicBool,
+    /// The host compute executor for landing and signalled site work.
+    pub(in crate::experts) compute: crate::experts::Compute,
     /// The device's waits where they are submission boundaries, which each
     /// run's parks register with and every answer settles.
     pub(crate) parks: Arc<Parks>,
@@ -224,6 +274,7 @@ pub(crate) struct Shared {
     /// What a copy over the link costs, once measured
     /// (`assessment::TierCopyCosts`): what a promotion's copy is priced at.
     copy: Mutex<Option<crate::assessment::TierCopyCosts>>,
+    landing_waits: LandingWaits,
     /// Measured storage read line (`WatcherParts::line`) used by async
     /// `SplitDmaCost` overlap pricing.
     read_line: Option<magnitude_cost_model::ReadLine>,
@@ -253,6 +304,11 @@ pub(crate) struct Shared {
     /// Optional device-VRAM mirror for `policy`, `tier`, and `map` tables on
     /// discrete CUDA, marked dirty on host-shadow policy updates.
     pub(super) mirror: Option<Arc<crate::experts::mirror::DeviceTableMirror>>,
+    /// True between `Ask::BeginRehome` and `Ask::CommitRehome`: pauses all
+    /// look/request serving and background promotions, covers, and landings
+    /// while the owner thread performs physical slab permutations / H2D copies
+    /// / disk imports outside `NoBlockingAllocationGuard`.
+    rehoming: std::sync::atomic::AtomicBool,
     /// Pageable RAM overflow cache shared with `Look`, `Core`, and `ExpertBank`.
     pub(crate) overflow: Arc<crate::experts::overflow::HostOverflow>,
 }
@@ -319,7 +375,6 @@ impl Shared {
             joins: Joins::new(),
             life: Life::new(),
             compute,
-            sites_served: std::sync::atomic::AtomicBool::new(true),
             parks,
             landings: Default::default(),
             priced: Mutex::new(None),
@@ -331,11 +386,21 @@ impl Shared {
             prices: Mutex::new(None),
             settled: Default::default(),
             transport,
+            landing_waits: LandingWaits::default(),
             read_line,
             policy: Mutex::default(),
             mirror,
+            rehoming: std::sync::atomic::AtomicBool::new(false),
             overflow,
         })
+    }
+
+    pub(super) fn is_rehoming(&self) -> bool {
+        self.rehoming.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(super) fn set_rehoming(&self, value: bool) {
+        self.rehoming.store(value, std::sync::atomic::Ordering::Release);
     }
 
     /// Tell the interest ledger `told`, and wake the service that drains
@@ -465,8 +530,8 @@ impl Shared {
     }
 
     /// Step `sequence`'s run of layer `layer`'s block was sampled.
-    pub(crate) fn block_sampled(&self, sequence: Step, layer: usize, spans: seismic::NativeSpans, marks: (usize, usize)) {
-        self.telemetry.block_sampled(sequence, layer, spans, marks);
+    pub(crate) fn block_sampled(&self, sequence: Step, layer: usize, submission: &seismic::TracedSubmission) {
+        self.telemetry.block_sampled(sequence, layer, submission);
     }
 
     /// Whether any hold of the load's traffic stands ([`Self::hold_traffic`]).
@@ -480,13 +545,6 @@ impl Shared {
     /// (`Residency::publish_lines`, `Residency::publish_policy`), this an
     /// event.
     pub fn price(&self, lines: Option<Arc<[ExpertLines]>>, passes: Option<magnitude_cost_model::ExpertPass>, prices: Option<magnitude_cost_model::LaunchPrices>) {
-        if let Some(ref launch_prices) = prices {
-            let layers = self.telemetry.layer_count();
-            if layers > 0 {
-                let per_layer = launch_prices.per_layer_decode_seconds(layers);
-                self.telemetry.engagement().set_layer_compute_bound(per_layer);
-            }
-        }
         *self.priced.lock().expect("the priced lines") = lines;
         *self.passes.lock().expect("the priced passes") = passes.map(Arc::new);
         *self.prices.lock().expect("the launch prices") = prices;
@@ -846,13 +904,6 @@ impl Shared {
         self.telemetry.live_steps()
     }
 
-    /// Whether streamed layer `layer` currently has `POLICY_RESOLVED == 1`
-    /// published on the device (either whole in VRAM or its group's host tier
-    /// is settled outside `0..lent`, so zero file misses can occur). Lock-free.
-    pub(crate) fn layer_resolved(&self, layer: usize) -> bool {
-        self.telemetry.is_resolved(layer)
-    }
-
     /// What the decode's passes measured, which the regime bit is decided
     /// on (`passes::Measured`); none before a pass is timed.
     pub fn measured(&self) -> Option<Measured> {
@@ -950,7 +1001,7 @@ impl Shared {
     }
 
     pub(in crate::experts) fn steps_idle(&self) -> bool {
-        self.steps.idle()
+        self.steps.idle() && self.transport.snapshots_idle()
     }
 
     pub(in crate::experts) fn record_growth_refusal(&self) {
@@ -972,6 +1023,7 @@ impl Shared {
 
 /// The running watcher: serving's threads and what they share.
 pub(super) struct Watcher {
+    table: Arc<ReadTable>,
     shared: Arc<Shared>,
     /// The host compute executor, stopped once serving has ended.
     compute: Option<crate::experts::HostCompute>,
@@ -982,6 +1034,7 @@ pub(super) struct Watcher {
     residency: Option<JoinHandle<()>>,
     shadows: Option<JoinHandle<()>>,
     copies: Vec<JoinHandle<()>>,
+    demand_queue: Option<super::copies::Copies>,
     /// The parks' keeper, where parks are submission boundaries.
     keeper: Option<JoinHandle<()>>,
     /// The exchange's watchdog over the load (`liveness::watch`).
@@ -1030,9 +1083,26 @@ pub(super) struct WatcherParts {
     /// and `Copies`.
     pub transport: Arc<crate::experts::transport::ExpertTransport>,
     /// Optional non-spinning GPU prefill converter (`routed_round` on
-    /// `NativeQueue::Fill`) for discrete CUDA `tier_copy_dma`.
+    /// the fill queue) for discrete CUDA `tier_copy_dma`.
     pub prefill_converter: Option<Arc<dyn crate::experts::gpu_convert::PrefillConverter>>,
     pub mirror: Option<Arc<crate::experts::mirror::DeviceTableMirror>>,
+}
+
+/// Holds are released only after proven completion. A failed or abandoned
+/// submission leaves its host records unavailable for reuse by the directory.
+pub(in crate::experts) struct TierSnapshotPin {
+    state: Arc<crate::experts::yielding::Yielding<Residency>>,
+    records: Vec<(usize, crate::experts::directory::HostRecord)>,
+}
+
+impl TierSnapshotPin {
+    pub(super) fn release(self) {
+        let mut held = residency::lock(&self.state);
+        for (stack, record) in self.records {
+            held.core.directory.unhold_tier(stack, record);
+        }
+        held.shared.events().notify();
+    }
 }
 
 impl Watcher {
@@ -1186,8 +1256,9 @@ impl Watcher {
             }
             crate::planning::Placer::Bank => Arc::new(crate::experts::overflow::HostOverflow::empty()),
         };
+        let table = Arc::new(ReadTable::new(source, pools, &layers));
         let mut core = Core {
-            table: Arc::new(ReadTable::new(source, pools, &layers)),
+            table: table.clone(),
             directory,
             layers,
             stack_visits,
@@ -1206,9 +1277,7 @@ impl Watcher {
             crate::planning::Placer::Tier => core
                 .layers
                 .iter()
-                .map(|layer| {
-                    core.groups[layer.group].tier.as_ref().map(|tensors| tensors.iter().map(|tensor| tensor.records.bytes()).sum::<u64>())
-                })
+                .map(|layer| core.groups[layer.group].tier_record_bytes())
                 .collect::<Option<Vec<_>>>(),
             crate::planning::Placer::Bank => None,
         };
@@ -1237,11 +1306,10 @@ impl Watcher {
             let layers = core
                 .layers
                 .iter()
-                .map(|layer| parks::ParkLayer { file: layer.file.clone(), scratch: layer.scratch.clone(), site: layer.site.clone() })
+                .map(|layer| parks::ParkLayer { file: layer.file.clone(), scratch: layer.scratch.clone() })
                 .collect();
             Arc::new(Parks::new(timeline, layers, steps.events().clone()))
         };
-        compute.handle().gated(parks.clone());
         let answers = liveness::Answers {
             records: in_flight,
             bytes: largest,
@@ -1264,38 +1332,6 @@ impl Watcher {
         // The transfer queue the promotions queue on, whose completions its
         // watch announces.
         let copies = copier.as_ref().map(|copier| copier.copies.clone());
-        // Configure the single-owner `DecodeTransientBudget` per group on
-        // partial discrete-GPU tier banks with M7 decode DMA active, using the
-        // load's actual max decode batch (`extents.decode_rows`) so M=1
-        // non-speculative decode never pays a speculative verify residency tax
-        // and background promotions never exhaust `DecodeDMA`'s `DemandLanding`
-        // floor (`dma_overflow == 0`).
-        // Always configure the transient decode budget whenever `decode_dma` is
-        // armed (even if an elastic bank starts `whole`), so a later runtime
-        // shrink immediately activates `demand_floor` without leaving
-        // `decode_params` unset. Groups whose VRAM capacity already fits every
-        // member expert start with `group_splitting = false` (`demand_floor = 0`).
-        if core.extents.placer == crate::planning::Placer::Tier
-            && shared.transport.has_decode_dma()
-        {
-            // Start at `M = 1` (`demand_floor = K`); `Residency::learn_told`
-            // dynamically scales `decode_budget` to the live `M_active` of each
-            // `Launched::Decode` step so compile-time `VERIFY_ROWS` never
-            // steals permanent VRAM across multi-group banks.
-            core.directory.configure_decode_budget(
-                1,
-                core.extents.selected,
-                1,
-            );
-            for group in 0..core.groups.len() {
-                let active = !core.directory.group_fits_all_experts(group)
-                    && core
-                        .layers
-                        .iter()
-                        .any(|layer| layer.group == group && !layer.draft);
-                core.directory.set_group_splitting(group, active);
-            }
-        }
         // The ledger's rates are the ranking's (`Reuse::rates`), keyed by visit layer.
         let ranking = core.directory.ranking();
         let visit_groups: Vec<usize> = core.layers.iter().map(|layer| layer.group).collect();
@@ -1320,7 +1356,6 @@ impl Watcher {
             ),
             link: LinkMover::new(),
             asked: None,
-            rehoming: false,
             opened: Instant::now(),
             complete: false,
             lines: None,
@@ -1338,12 +1373,14 @@ impl Watcher {
         // From here a thread that cannot start drops the watcher, which
         // stops and joins those that did.
         let mut watcher = Self {
+            table,
             shared: shared.clone(),
             compute: Some(compute),
             requests: None,
             residency: None,
             shadows: None,
             copies: Vec::new(),
+            demand_queue: copies.clone(),
             keeper: None,
             watchdog: None,
             state: residency.clone(),
@@ -1435,13 +1472,13 @@ impl Watcher {
                 };
                 layer
                     .policy
-                    .store(magnitude_kernels::constants::POLICY_OWN_MASKED as usize, masked);
+                    .store(magnitude_kernels::entries::constants::POLICY_OWN_MASKED as usize, masked);
                 layer
                     .policy
-                    .store(magnitude_kernels::constants::POLICY_OWN_START as usize, start);
+                    .store(magnitude_kernels::entries::constants::POLICY_OWN_START as usize, start);
                 layer
                     .policy
-                    .store(magnitude_kernels::constants::POLICY_OWN_END as usize, end);
+                    .store(magnitude_kernels::entries::constants::POLICY_OWN_END as usize, end);
                 if let Some(mirror) = &held.shared.mirror {
                     mirror.mark_policy_dirty(index);
                 }
@@ -1470,448 +1507,298 @@ impl Watcher {
         residency::lock(&self.state).core.directory.lent(group, record as usize)
     }
 
-    /// Claim unified VRAM slots in `group` for a phase's on-demand decode DMA
-    /// misses in a single `residency::lock_deferred` hold, synchronously
-    /// claim, retiring `finish` first while updating `m_active`, draining
-    /// completed `Staging`/`Releasing`/deferred demand slots, finishing
-    /// previous layer(s)' completed `DemandLanding` slots first, reclaiming
-    /// already-served `Record::Held` victims if `Free + StageIdle` are
-    /// exhausted, and replenishing `Free` headroom at the end of the same lock hold.
-    #[allow(clippy::too_many_arguments)]
-    pub(in crate::experts) fn claim_demand_slots(
+    /// Claim only the selected, pinned host records. A concurrent placement,
+    /// slot shortage or busy queue retains mapped reads for those experts.
+    /// The step's original source pins remain until the GPU has retired.
+    pub(in crate::experts) fn copy_tier_demand(
         &self,
+        bank: Arc<super::ExpertBank>,
+        layer: usize,
+        selected: &[usize],
+        original: &super::transport::TierDemand,
+    ) -> Result<Option<super::transport::ClaimedLandingCommit>, String> {
+        use super::transport::{ClaimedLandingCommit, DestSlot};
+        let queue = self.demand_queue.as_ref().expect("admitted a transfer queue");
+        let _demand = self.shared.transport.enter_demand_flight();
+        let mut items = Vec::new();
+        let mut claims = Vec::new();
+        let mut records = Vec::new();
+        {
+            let mut held = residency::lock(&self.state);
+            let core = &mut held.core;
+            let stack = core.stack(layer);
+            let group = core.layers[layer].group;
+            let lending = core.steps.lending();
+            if !queue.idle() {
+                return Ok(None);
+            }
+            self.shared.transport.with_slot_reuse(|can_reuse| {
+                for &expert in selected {
+                    if !core.owns_layer_expert(layer, expert) {
+                        continue;
+                    }
+                    let staged = (stack, expert);
+                    let tier = original.record(expert);
+                    let Some(slot) = core.directory.claim_tier_copy(
+                        group, staged, tier, lending, |slot| can_reuse(DestSlot { group, slot }),
+                    ) else { continue };
+                    let pin = core.directory.hold_tier(stack, expert).expect("pinned tier source");
+                    assert_eq!(tier, pin);
+                    records.push((stack, pin));
+                    claims.push((group, slot, staged));
+                    link::append_tier_copy(&mut items, &core.groups[group], tier, slot);
+                }
+            });
+        }
+        if claims.is_empty() {
+            return Ok(None);
+        }
+        let sources = TierSnapshotPin { state: self.state.clone(), records };
+        let mut commit = ClaimedLandingCommit::unpublished(bank, claims, Vec::new(), Some(sources));
+        // An adoption fence could be ordered behind this very landing.
+        // A mapped read needs no new ownership or cross-queue wait.
+        if items.iter().any(|item| match item {
+            super::copies::BatchItem::Run(run) => !run.source.is_adopted() || !run.destination.is_adopted(),
+            super::copies::BatchItem::Signal(_) => unreachable!("tier records contain only carrier runs"),
+        }) {
+            return Ok(None);
+        }
+        commit.copy_tier(queue, items)?;
+        Ok(Some(commit))
+    }
+
+    pub(in crate::experts) fn read_file_landing(
+        &self,
+        step: u64,
+        layer: usize,
+        claimed: &[(usize, usize, crate::experts::staging::Staged)],
+        planes: &crate::experts::transport::FileLandingPlanes,
+    ) -> Result<(), String> {
+        self.table.read_landing(layer, claimed.iter().map(|&(_, _, (_, expert))| expert), planes, |bytes, submitted| {
+            let waiting = self.shared.landing_waits.begin(LandingWait { step, layer, bytes, submitted });
+            self.shared.events().notify();
+            waiting
+        })
+    }
+
+    /// Claim only rank-local misses under the same lock as hit pinning.
+    pub(in crate::experts) fn claim_file_landing_slots(
+        &self,
+        caller_step_id: u64,
         group: usize,
         layer: usize,
-        sequence: u64,
-        rows: u64,
-        tier_records: &[u32],
-        finish: &[DemandLandingToFinish],
-        replenish_target: Option<usize>,
-        observe_misses: Option<usize>,
-        nonblocking: bool,
-    ) -> Vec<crate::experts::directory::DemandSlotClaim> {
-        if tier_records.is_empty()
-            && finish.is_empty()
-            && replenish_target.is_none()
-            && observe_misses.is_none()
-        {
-            return Vec::new();
-        }
-        let mut held = if nonblocking {
-            match residency::try_lock_deferred(&self.state) {
-                Some(held) => held,
-                None => {
-                    return vec![
-                        crate::experts::directory::DemandSlotClaim::Overflow { staged: None };
-                        tier_records.len()
-                    ];
-                }
-            }
-        } else {
-            residency::lock_deferred(&self.state)
-        };
+        mut missed_experts: Vec<usize>,
+        live_hit_slots: &[usize],
+    ) -> Result<
+        (
+            crate::experts::directory::FileLandingPlan,
+            Vec<crate::experts::transport::HitRecordLease>,
+            Option<TierSnapshotPin>,
+        ),
+        String,
+    > {
         let transport = self.shared.transport.clone();
-        let core = &mut held.core;
-        let visit_count = core.layers.len();
-        let (directory, steps) = (&mut core.directory, &core.steps);
-        let progress = steps.point(sequence, layer, sequence);
-        directory.set_decode_rows(rows as usize);
-        let phase_b_fast = finish.is_empty();
-        // Drain expired `Staging` slots before entering `with_slot_reuse` so
-        // `try_release_hint_slot` never nests the `transport.registry` mutex.
-        // Skip on incremental Phase B calls (`finish.is_empty()`) since Phase A
-        // just drained the directory for this `(sequence, layer)`.
-        if !phase_b_fast {
-            directory.drain_staging_with(progress, steps, |g, slot| {
-                transport.try_release_hint_slot(crate::experts::transport::DestSlot { group: g, slot })
-            });
-        }
-        let mut claims = Vec::with_capacity(tier_records.len());
-        let mut landed_at_home = false;
-        let mut reclaimed_host_slots: Vec<(usize, usize)> = Vec::new();
-        let tier_copy_dma = core.extents.tier_copy_dma;
-        transport.with_slot_reuse(|mut can_reuse| {
-            let mut promoted_groups: Vec<usize> = Vec::new();
-            for prev in finish {
-                let (promoted, at_home) = finish_demand_landings_in_lock(
-                    directory,
-                    steps,
-                    prev.layer,
-                    prev.sequence,
-                    &prev.slots,
-                    tier_copy_dma,
-                    &mut reclaimed_host_slots,
-                    &mut can_reuse,
-                );
-                if promoted {
-                    if let Some(first) = prev.slots.first() {
-                        if !promoted_groups.contains(&first.group) {
-                            promoted_groups.push(first.group);
-                        }
-                    }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let observed_epoch = transport.pin_epoch();
+            let attempt = {
+                let mut held = residency::lock(&self.state);
+                let core = &mut held.core;
+                // An absent source can denote a route executed on another rank.
+                // Only local misses may claim slots or publish landed indices.
+                // Draft layers remain replicated under the same ownership rule.
+                if let Some(&invalid) = missed_experts.iter().find(|&&e| e >= core.layers[layer].experts) {
+                    return Err(format!("file landing expert {invalid} outside layer {layer}"));
                 }
-                landed_at_home |= at_home;
-            }
-            // Immediately reclaim any `Releasing` or deferred `DemandLanding`
-            // slots already proven past by `progress` and unpinned in transport
-            // instead of waiting for the background `expert-residency` thread.
-            if !phase_b_fast {
-                directory.drain_with(progress, steps, |g, slot| {
-                    can_reuse(crate::experts::transport::DestSlot { group: g, slot })
-                });
-                directory.drain_demand_landings(|g, slot| {
-                    can_reuse(crate::experts::transport::DestSlot { group: g, slot })
-                });
-            }
-            let lending = steps.lending();
-            let mut claimed_count = 0usize;
-            let mut overflows: Vec<(usize, Option<(usize, usize)>)> = Vec::new();
-            for (idx, &tier_record) in tier_records.iter().enumerate() {
-                let claim = directory.claim_demand_landing(group, tier_record, lending, |slot| {
-                    can_reuse(crate::experts::transport::DestSlot { group, slot })
-                        && transport.is_bank_slot_adopted(group, slot)
-                });
-                match claim {
-                    crate::experts::directory::DemandSlotClaim::Allocated { .. } => {
-                        claimed_count += 1;
-                    }
-                    crate::experts::directory::DemandSlotClaim::Overflow { staged } => {
-                        overflows.push((idx, staged));
-                    }
-                    crate::experts::directory::DemandSlotClaim::AlreadyHeld { .. } => {}
-                }
-                claims.push(claim);
-            }
-            if phase_b_fast && !overflows.is_empty() {
-                // Lazy fallback: drain only if Phase B actually hit `Overflow`.
-                directory.drain_with(progress, steps, |g, slot| {
-                    can_reuse(crate::experts::transport::DestSlot { group: g, slot })
-                });
-                directory.drain_demand_landings(|g, slot| {
-                    can_reuse(crate::experts::transport::DestSlot { group: g, slot })
-                });
-                let mut still_overflows = Vec::with_capacity(overflows.len());
-                for (claim_idx, staged) in overflows {
-                    let claim = directory.claim_demand_landing(
+                missed_experts.retain(|&e| core.owns_layer_expert(layer, e));
+                let stack = core.stack(layer);
+                let lending = core.steps.lending();
+                let unmap_until = core
+                    .steps
+                    .unbegun_beside_frontier(|_, at| crate::experts::watcher::UnmapStep::from(at));
+                let directory = &mut core.directory;
+                let mut result = Err("unreachable".to_owned());
+                // Every advertised slot is immutable even for this caller:
+                // later layers may still read their pinned placements.
+                transport.with_slot_reuse(|can_reuse| {
+                    result = directory.claim_file_landing_slots(
                         group,
-                        tier_records[claim_idx],
+                        stack,
+                        &missed_experts,
+                        live_hit_slots,
+                        unmap_until,
                         lending,
-                        |slot| {
-                            can_reuse(crate::experts::transport::DestSlot { group, slot })
-                                && transport.is_bank_slot_adopted(group, slot)
-                        },
+                        |slot| can_reuse(crate::experts::transport::DestSlot { group, slot }),
                     );
-                    match claim {
-                        crate::experts::directory::DemandSlotClaim::Allocated { .. } => {
-                            claims[claim_idx] = claim;
-                            claimed_count += 1;
-                        }
-                        crate::experts::directory::DemandSlotClaim::AlreadyHeld { .. } => {
-                            claims[claim_idx] = claim;
-                        }
-                        crate::experts::directory::DemandSlotClaim::Overflow { .. } => {
-                            still_overflows.push((claim_idx, staged));
-                        }
-                    }
-                }
-                overflows = still_overflows;
-            }
-            let mut remaining_overflows = overflows.len();
-            if !overflows.is_empty() {
-                let reclaimed = steps.unbegun_with_served(progress, visit_count, |at, park, is_served| {
-                    directory.reclaim_served_demand_landings(
-                        group,
-                        &overflows,
-                        at,
-                        park,
-                        progress,
-                        is_served,
-                        |slot| {
-                            can_reuse(crate::experts::transport::DestSlot { group, slot })
-                                && transport.is_bank_slot_adopted(group, slot)
-                        },
-                    )
                 });
-                for (claim_idx, staged, slot) in reclaimed {
-                    claims[claim_idx] =
-                        crate::experts::directory::DemandSlotClaim::Allocated { staged, slot };
-                    claimed_count += 1;
-                    remaining_overflows -= 1;
-                }
-            }
-            if (directory.tier_complete() && replenish_target.is_some())
-                || remaining_overflows > 0
-                || promoted_groups.contains(&group)
-            {
-                let want_free = if directory.tier_complete() {
-                    replenish_target
-                        .unwrap_or(0)
-                        .max(claimed_count + remaining_overflows)
-                } else {
-                    0
-                };
-                steps.unbegun(|at| {
-                    directory.replenish_demand_free(group, want_free, at, |slot| {
-                        can_reuse(crate::experts::transport::DestSlot { group, slot })
-                    })
-                });
-            }
-            for prev_group in promoted_groups {
-                if (replenish_target.is_some() || remaining_overflows > 0) && prev_group == group {
-                    continue;
-                }
-                steps.unbegun(|at| {
-                    directory.replenish_demand_free(prev_group, 0, at, |slot| {
-                        can_reuse(crate::experts::transport::DestSlot { group: prev_group, slot })
-                    })
-                });
-            }
-        });
-        if let Some(misses) = observe_misses {
-            directory.observe_demand_misses(group, misses, rows as usize);
-        }
-        for (reclaimed_group, tier_record) in reclaimed_host_slots {
-            transport.bump_source_generation(reclaimed_group, tier_record);
-        }
-        let has_backs = !directory.backs_queued().is_empty();
-        // Do NOT call `directory.surrender_banked(at)` on the decode demand-landing
-        // hot path: on 3-tier (`!tier_complete`) hosts, eagerly destroying the
-        // Host-RAM copy of freshly landed demand experts pumps hot Host-RAM experts
-        // through VRAM and drops them to NVMe when VRAM later evicts them.
-        // `Directory::promotions_with` remains the single owner of `surrender_banked`.
-        if landed_at_home {
-            held.publish_policy();
-        }
-        drop(held);
-        if has_backs {
-            self.shared.events().notify();
-        }
-        claims
-    }
-
-    /// Release aborted `Record::DemandLanding` slots: returns unpinned slots to
-    /// `Free` immediately and defers release under residency for any slot still
-    /// pinned by a joined consumer (matching normal finish).
-    pub(in crate::experts) fn abort_demand_slots(&self, slots: &[(usize, usize)]) {
-        if slots.is_empty() {
-            return;
-        }
-        let mut held = residency::lock_deferred(&self.state);
-        let transport = self.shared.transport.clone();
-        let directory = &mut held.core.directory;
-        transport.with_slot_reuse(|can_reuse| {
-            for &(group, slot) in slots {
-                let reusable = can_reuse(crate::experts::transport::DestSlot { group, slot });
-                directory.release_demand_landing(group, slot, reusable);
-            }
-        });
-    }
-
-    /// Zero-recopy O(1) completion of freshly landed `DemandSlot`s: promotes
-    /// qualifying slots `DemandLanding -> Held` (with `copy_hits = 0.0`) and
-    /// publishes via `StampedMap::map_covering`, or returns unpromoted slots
-    /// to `Free` (deferring if a joined consumer still pins the slot).
-    /// When `publish` is `true` (end of step), dropping the residency lock
-    /// publishes layer-held telemetry once; mid-step calls defer publication.
-    pub(in crate::experts) fn finish_demand_landings(
-        &self,
-        layer: usize,
-        sequence: u64,
-        slots: &[crate::experts::transport::DemandSlot],
-        publish: bool,
-    ) {
-        if slots.is_empty() {
-            return;
-        }
-        let mut held = if publish {
-            residency::lock(&self.state)
-        } else {
-            residency::lock_deferred(&self.state)
-        };
-        let transport = self.shared.transport.clone();
-        let core = &mut held.core;
-        let tier_copy_dma = core.extents.tier_copy_dma;
-        let (directory, steps) = (&mut core.directory, &core.steps);
-        let mut landed_at_home = false;
-        let mut reclaimed_host_slots: Vec<(usize, usize)> = Vec::new();
-        transport.with_slot_reuse(|mut can_reuse| {
-            let (promoted, at_home) = finish_demand_landings_in_lock(
-                directory,
-                steps,
-                layer,
-                sequence,
-                slots,
-                tier_copy_dma,
-                &mut reclaimed_host_slots,
-                &mut can_reuse,
-            );
-            landed_at_home = at_home;
-            if promoted {
-                let group = slots[0].group;
-                steps.unbegun(|at| {
-                    directory.replenish_demand_free(group, 0, at, |slot| {
-                        can_reuse(crate::experts::transport::DestSlot { group, slot })
-                    })
-                });
-            }
-        });
-        for (reclaimed_group, tier_record) in reclaimed_host_slots {
-            transport.bump_source_generation(reclaimed_group, tier_record);
-        }
-        let has_backs = !directory.backs_queued().is_empty();
-        if landed_at_home {
-            held.publish_policy();
-        }
-        drop(held);
-        if has_backs {
-            self.shared.events().notify();
-        }
-    }
-
-    /// Finish a batch of completed demand landings in a single lock hold.
-    pub(in crate::experts) fn finish_demand_landings_batch(
-        &self,
-        finishes: &[DemandLandingToFinish],
-        publish: bool,
-    ) {
-        self.finish_demand_landings_batch_inner(finishes, publish, None);
-    }
-
-    fn finish_demand_landings_batch_inner(
-        &self,
-        finishes: &[DemandLandingToFinish],
-        publish: bool,
-        observe_demand: Option<(usize, usize, usize)>,
-    ) {
-        let has_finishes = finishes.iter().any(|f| !f.slots.is_empty());
-        if !has_finishes && observe_demand.is_none() {
-            return;
-        }
-        let mut held = if publish {
-            residency::lock(&self.state)
-        } else {
-            residency::lock_deferred(&self.state)
-        };
-        let transport = self.shared.transport.clone();
-        let core = &mut held.core;
-        let tier_copy_dma = core.extents.tier_copy_dma;
-        let (directory, steps) = (&mut core.directory, &core.steps);
-        let mut landed_at_home = false;
-        let mut reclaimed_host_slots: Vec<(usize, usize)> = Vec::new();
-        if has_finishes {
-            if let Some(last) = finishes.last() {
-                let progress = steps.point(last.sequence, last.layer, last.sequence);
-                directory.drain_staging_with(progress, steps, |g, slot| {
-                    transport.try_release_hint_slot(crate::experts::transport::DestSlot { group: g, slot })
-                });
-            }
-            transport.with_slot_reuse(|mut can_reuse| {
-                let mut promoted_groups: Vec<usize> = Vec::new();
-                for prev in finishes {
-                    let (promoted, at_home) = finish_demand_landings_in_lock(
-                        directory,
-                        steps,
-                        prev.layer,
-                        prev.sequence,
-                        &prev.slots,
-                        tier_copy_dma,
-                        &mut reclaimed_host_slots,
-                        &mut can_reuse,
-                    );
-                    if promoted {
-                        if let Some(first) = prev.slots.first() {
-                            if !promoted_groups.contains(&first.group) {
-                                promoted_groups.push(first.group);
+                match result {
+                    Ok(plan) => {
+                        // Still holding `residency::lock(&self.state)`, pin every
+                        // `Held` slot read by this step via `HitRecordLease`.
+                        let mut pin_slots: Vec<usize> = live_hit_slots.to_vec();
+                        for &(_, slot) in &plan.held_hits {
+                            if !pin_slots.contains(&slot) {
+                                pin_slots.push(slot);
                             }
                         }
+                        // On unified memory the physical bank is the host
+                        // store. A hit discovered after the original snapshot
+                        // must hold its host record until this layer retires.
+                        let host_hits = (core.extents.placer == crate::planning::Placer::Bank
+                            && !plan.held_hits.is_empty()).then(|| {
+                            let mut records = Vec::with_capacity(plan.held_hits.len());
+                            for &(expert, slot) in &plan.held_hits {
+                                let record = directory.hold_tier(stack, expert)
+                                    .expect("a resolved unified hit is held under residency");
+                                assert_eq!(record.0 as usize, slot);
+                                records.push((stack, record));
+                            }
+                            TierSnapshotPin { state: Arc::clone(&self.state), records }
+                        });
+                        let hit_leases = transport.pin_hit_records(group, &pin_slots);
+                        return Ok((plan, hit_leases, host_hits));
                     }
-                    landed_at_home |= at_home;
+                    Err(err) => err,
                 }
-                for group in promoted_groups {
-                    steps.unbegun(|at| {
-                        directory.replenish_demand_free(group, 0, at, |slot| {
-                            can_reuse(crate::experts::transport::DestSlot { group, slot })
-                        })
-                    });
-                }
-            });
-        }
-        for (reclaimed_group, tier_record) in reclaimed_host_slots {
-            transport.bump_source_generation(reclaimed_group, tier_record);
-        }
-        if let Some((group, misses, rows)) = observe_demand {
-            directory.set_decode_rows(rows);
-            directory.observe_demand_misses(group, misses, rows);
-        }
-        let has_backs = !directory.backs_queued().is_empty();
-        if landed_at_home {
-            held.publish_policy();
-        }
-        drop(held);
-        if has_backs {
-            self.shared.events().notify();
+            };
+            // Residency lock is DROPPED before waiting on any concurrent unpin
+            // or older in-flight step pin (bounded backpressure, zero deadlock).
+            let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                return Err(attempt);
+            };
+            if !transport.wait_for_pin_epoch_change(
+                group,
+                caller_step_id,
+                observed_epoch,
+                remaining,
+            ) {
+                return Err(attempt);
+            }
         }
     }
-}
 
-/// Completed decode DMA landing slots whose transport leases have already been
-/// released, ready to be settled inside `Residency`.
-pub(in crate::experts) struct DemandLandingToFinish {
-    pub layer: usize,
-    pub sequence: u64,
-    pub slots: Vec<crate::experts::transport::DemandSlot>,
-}
-
-/// Settle `slots` for `(layer, sequence)` while holding `Residency` and
-/// `transport.with_slot_reuse`. Returns `(promoted_any, landed_at_home)`.
-#[allow(clippy::too_many_arguments)]
-fn finish_demand_landings_in_lock(
-    directory: &mut crate::experts::directory::Directory,
-    steps: &Steps,
-    layer: usize,
-    sequence: u64,
-    slots: &[crate::experts::transport::DemandSlot],
-    tier_copy_dma: bool,
-    reclaimed_host_slots: &mut Vec<(usize, usize)>,
-    can_reuse: &mut impl FnMut(crate::experts::transport::DestSlot) -> bool,
-) -> (bool, bool) {
-    if slots.is_empty() {
-        return (false, false);
-    }
-    // `slots` belong to a completed layer `(sequence, layer)` whose transport
-    // leases have already been released, so the device is strictly past `layer`
-    // for `sequence`.
-    let progress = if layer + 1 < directory.layers() {
-        steps.point(sequence, layer + 1, sequence)
-    } else {
-        steps.after(sequence)
-    };
-    let batch: Vec<(usize, usize, Option<(usize, usize)>, bool)> = slots
-        .iter()
-        .map(|&slot| {
-            let reusable = can_reuse(crate::experts::transport::DestSlot {
-                group: slot.group,
-                slot: slot.slot,
-            });
-            (slot.group, slot.slot, slot.staged, reusable)
-        })
-        .collect();
-    let promoted_any = directory.finish_demand_landings_batch_with_reuse(
-        &batch,
-        progress,
-        steps,
-        tier_copy_dma,
-        reclaimed_host_slots,
-        |g, slot| can_reuse(crate::experts::transport::DestSlot { group: g, slot }),
-    );
-    let landed_at_home = promoted_any
-        && slots.iter().any(|slot| {
-            slot.staged.is_some_and(|(staged_layer, staged_expert)| {
-                slot.slot == directory.home(staged_layer) + staged_expert
-                    && directory.held(staged_layer, staged_expert) == Some(slot.slot)
-            })
+    /// Atomically snapshot every currently `Record::Held` placement AND acquire
+    /// its [`StepSnapshotPin`] under a SINGLE `residency::lock(&self.state)`
+    /// critical section so no concurrent miss step can evict a snapshotted slot
+    /// between reading the placement map and pinning it.
+    pub(in crate::experts) fn snapshot_and_pin_for_step(
+        &self,
+        tiered: bool,
+        requests: &[(usize, usize)],
+        candidates: impl Iterator<Item = (usize, usize, usize)>,
+    ) -> Result<(
+        crate::experts::directory::BankPlacementSnapshot,
+        crate::experts::transport::StepSnapshotPin,
+        Vec<usize>,
+    ), String> {
+        // A younger reader cannot advertise slots reserved for an older
+        // cold step. Concurrent all-hit steps need no such exclusion.
+        let transport = &self.shared.transport;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let mut held = loop {
+            let held = residency::lock(&self.state);
+            if !transport.landing_active() {
+                break held;
+            }
+            drop(held);
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() || !transport.wait_for_landing(remaining) {
+                return Err("timed out waiting for the earlier bank landing to retire".to_owned());
+            }
+        };
+        let (snapshot, group_slots, needs_landing) = held.core.directory.snapshot_for_routes(requests, tiered);
+        let mut records = Vec::new();
+        for (stack, row) in snapshot.held_slots.iter().enumerate() {
+            for (expert, &bank_slot) in row.iter().enumerate() {
+                let visible = if tiered {
+                    snapshot.tier_slots[stack][expert].map(|record| record as usize)
+                } else {
+                    bank_slot
+                };
+                if let Some(slot) = visible {
+                    let record = held.core.directory.hold_tier(stack, expert)
+                        .expect("a visible host placement is kept under residency");
+                    assert_eq!(record.0 as usize, slot);
+                    records.push((stack, record));
+                }
+            }
+        }
+        let tier = (!records.is_empty()).then(|| TierSnapshotPin {
+            state: Arc::clone(&self.state),
+            records,
         });
-    (promoted_any, landed_at_home)
+        let dests: Vec<crate::experts::transport::DestSlot> = group_slots
+            .into_iter()
+            .map(|(group, slot)| crate::experts::transport::DestSlot { group, slot })
+            .collect();
+        // A demand copy takes the same free slots as a cold step. Decide
+        // while the snapshot lock is still held and take its landing right
+        // before any younger step can count these slots as available.
+        let mut demand = Vec::new();
+        let mut candidates = candidates.peekable();
+        let pricing = || Some((self.shared.copy()?, self.shared.priced()?, self.shared.launch_prices()?));
+        let available = !needs_landing && candidates.peek().is_some()
+            && self.demand_queue.as_ref().is_some_and(|queue| queue.idle());
+        if let Some((copy, lines, prices)) = available.then(pricing).flatten() {
+            let core = &held.core;
+            for (signal, visit, choices) in candidates {
+                let group = core.layers[visit].group;
+                let stack = core.stack(visit);
+                let Some(bytes) = core.groups[group].tier_record_bytes() else { continue };
+                if lines[visit].gpu.demand_beats_direct(copy.transfer, bytes, prices.step_round_trip_seconds())
+                    && snapshot.held_slots[stack].iter().any(Option::is_none)
+                    && core.directory.has_free_records(group, choices)
+                {
+                    demand.push(signal);
+                }
+            }
+        }
+        let pin = transport.pin_step_placements(dests, tier, needs_landing || !demand.is_empty());
+        Ok((snapshot, pin, demand))
+    }
+
+    pub(in crate::experts) fn commit_file_landing_slots(
+        &self,
+        claimed: &[(usize, usize, crate::experts::staging::Staged)],
+    ) {
+        if claimed.is_empty() {
+            return;
+        }
+        let mut held = residency::lock(&self.state);
+        #[cfg(test)]
+        held.shared.landings.device.fetch_add(claimed.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        let core = &mut held.core;
+        let progress = core
+            .steps
+            .unbegun_beside_frontier(|frontier, _| core.steps.after(frontier));
+        core.steps.unresolved(progress, |unresolved| {
+            core.directory
+                .commit_file_landing_slots(claimed, |stack| unresolved.from(*core.stack_visits[stack].last().expect("a streamed stack has a visit")));
+        });
+    }
+
+    pub(in crate::experts) fn abort_file_landing_slots(
+        &self,
+        claimed: &[(usize, usize, crate::experts::staging::Staged)],
+    ) {
+        if claimed.is_empty() {
+            return;
+        }
+        let mut held = residency::lock(&self.state);
+        held.core.directory.abort_file_landing_slots(claimed);
+    }
+
+    pub(in crate::experts) fn defer_file_landing_slots(
+        &self,
+        claimed: &[(usize, usize, crate::experts::staging::Staged)],
+    ) {
+        if claimed.is_empty() {
+            return;
+        }
+        let mut held = residency::lock(&self.state);
+        held.core.directory.defer_file_landing_slots(claimed);
+    }
+
 }
 
 /// The load's account of its landings and of its starved steps, once

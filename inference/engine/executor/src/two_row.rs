@@ -43,7 +43,7 @@
 use crate::operation::{Guess, Rows};
 use crate::RequestId;
 use std::collections::BTreeMap;
-use magnitude_kernels::constants::VERIFY_ROWS;
+use magnitude_kernels::entries::constants::VERIFY_ROWS;
 
 /// The most entry rows a front head launch takes, behind a launch of
 /// chained forwards (`crate::Operation::entry_rows`): the decode form's

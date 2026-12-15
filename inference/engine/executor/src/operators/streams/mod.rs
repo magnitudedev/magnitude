@@ -1,5 +1,5 @@
 //! Hyper-connection residual streams (`streams.seismic`). Under
-//! `ResidualForm::HyperConnections` the residual between block graphs is the
+//! `ResidualForm::HyperConnections` the residual between blocks is the
 //! S streams as one `[M, S * H]` F32 tensor: block 0 widens the embedded rows
 //! to S copies (`repeat_rows`), each sublayer reads its input through a mix
 //! site (`stream_mix_down`, `stream_mix_up`: the per-stream partials its
@@ -12,12 +12,10 @@
 //! sublayer's input norm), mixed by the previous site's `pre` or its own
 //! (`SinkhornInput`), and the join row post | comb its sublayer's output
 //! joins with. Mixing by the previous site's, a site also gives its own
-//! `pre`, which crosses every boundary between graphs beside the streams
-//! ([`ResidualCarry`]); block 0 starts it one-hot. The decoder's exit
+//! `pre`, which passes to the next site alongside the streams.
+//! Block 0 starts it one-hot. The decoder's exit
 //! collapses the streams (`stream_collapse`) by the last site's `pre` or
 //! into their mean, which the readout normalizes.
-
-pub(crate) mod graph;
 
 use crate::error::PlanError;
 use crate::operators::ExitMix;
@@ -26,27 +24,21 @@ use magnitude_family_contracts::{
 };
 use seismic::Element;
 
-/// The geometry of a decoder's streams: S streams of `hidden`, and how its
-/// mix sites form their coefficients. The stream count is topology (the
-/// graphs repeat over it); the width and rank are numbers `D`. Sinkhorn
-/// mixing names whose `pre` its sites mix by, which is topology, and
-/// carries `M`: the model's numerics (`SinkhornMixing`), or in a graph's
-/// numbers (`numbers`) its iteration count, a number the kernel loops over,
-/// whose topology holds the epsilons as reals.
+/// The residual stream count, hidden width and coefficient computation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct StreamsGeometry<D = u64, M = SinkhornMixing> {
-    pub hidden: D,
+pub struct StreamsGeometry {
+    pub hidden: u64,
     pub streams: u64,
-    pub mixing: StreamsMixing<D, M>,
+    pub mixing: StreamsMixing,
 }
 
 /// How every mix site of a decoder forms its coefficients
 /// (`HyperConnectionMixing`): through a low-rank bottleneck, or by one
-/// Sinkhorn projection of numerics `M` mixing by the `pre` `input` names.
+/// Sinkhorn projection mixing by the `pre` `input` names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum StreamsMixing<D = u64, M = SinkhornMixing> {
-    LowRank { rank: D },
-    Sinkhorn { input: SinkhornInput, numerics: M },
+pub enum StreamsMixing {
+    LowRank { rank: u64 },
+    Sinkhorn { input: SinkhornInput, numerics: SinkhornMixing },
 }
 
 /// `stream_mix_sinkhorn`'s `P` under `input`: 1 when a site mixes by the
@@ -57,6 +49,21 @@ pub(crate) fn carried(input: SinkhornInput) -> u64 {
         SinkhornInput::PreviousSite => 1,
         SinkhornInput::OwnSite => 0,
     }
+}
+
+/// PreviousSite starts each row with all its weight on the first stream.
+pub(crate) fn initial_pre(rows: u64, streams: u64) -> Result<Vec<u8>, String> {
+    let width = streams.checked_mul(4).and_then(|n| usize::try_from(n).ok())
+        .filter(|&n| n > 0).ok_or("invalid Sinkhorn stream width")?;
+    let len = usize::try_from(rows).ok().and_then(|n| n.checked_mul(width))
+        .ok_or("Sinkhorn seed exceeds address space")?;
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(len).map_err(|e| format!("allocate Sinkhorn seed: {e}"))?;
+    bytes.resize(len, 0);
+    for row in bytes.chunks_exact_mut(width) {
+        row[..4].copy_from_slice(&1f32.to_le_bytes());
+    }
+    Ok(bytes)
 }
 
 /// How the decoder's exit collapses Sinkhorn streams (`stream_collapse`).
@@ -129,123 +136,29 @@ impl std::hash::Hash for SinkhornMixing {
     }
 }
 
-impl SinkhornMixing {
-    /// Its epsilons as a graph's topology holds them.
-    pub(crate) fn topology(self) -> SinkhornTopology<f64> {
-        SinkhornTopology {
-            epsilon: f64::from(self.epsilon),
-            norm_epsilon: f64::from(self.norm_epsilon),
-        }
-    }
-}
-
-/// The Sinkhorn mixing's epsilons as a graph's topology holds them, as
-/// reals `R` (`SinkhornMixing`); its iteration count is a number of the
-/// graph's streams geometry.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct SinkhornTopology<R = seismic::Argument<f64>> {
-    pub epsilon: R,
-    pub norm_epsilon: R,
-}
-
-impl<R> crate::programs::graph::facts::Numbers<R> for SinkhornTopology<R> {
-    type Of<E> = SinkhornTopology<E>;
-    fn map<E>(self, f: &mut impl FnMut(R) -> E) -> SinkhornTopology<E> {
-        SinkhornTopology {
-            epsilon: f(self.epsilon),
-            norm_epsilon: f(self.norm_epsilon),
-        }
-    }
-}
-
-impl<D> crate::programs::graph::facts::Numbers<D> for StreamsGeometry<D, D> {
-    type Of<E> = StreamsGeometry<E, E>;
-    fn map<E>(self, f: &mut impl FnMut(D) -> E) -> StreamsGeometry<E, E> {
-        StreamsGeometry {
-            hidden: f(self.hidden),
-            streams: self.streams,
-            mixing: match self.mixing {
-                StreamsMixing::LowRank { rank } => StreamsMixing::LowRank { rank: f(rank) },
-                StreamsMixing::Sinkhorn { input, numerics: iterations } => {
-                    StreamsMixing::Sinkhorn { input, numerics: f(iterations) }
-                }
-            },
-        }
-    }
-}
-
-impl<D: Clone, M> StreamsGeometry<D, M> {
+impl StreamsGeometry {
     /// The width of a row of the streams, `S * H`.
-    pub fn width(&self) -> D
-    where
-        D: std::ops::Mul<u64, Output = D>,
-    {
-        self.hidden.clone() * self.streams
+    pub fn width(&self) -> u64 {
+        self.hidden.checked_mul(self.streams).expect("stream width exceeds u64")
     }
 
     /// The low-rank sites' geometry, of low-rank mixing.
-    pub fn low_rank(&self) -> Option<LowRankGeometry<D>> {
+    pub fn low_rank(&self) -> Option<LowRankGeometry> {
         match &self.mixing {
             StreamsMixing::LowRank { rank } => Some(LowRankGeometry {
-                hidden: self.hidden.clone(),
+                hidden: self.hidden,
                 streams: self.streams,
-                rank: rank.clone(),
+                rank: *rank,
             }),
             StreamsMixing::Sinkhorn { .. } => None,
         }
     }
 
     /// The Sinkhorn numerics, of Sinkhorn mixing.
-    pub fn sinkhorn(&self) -> Option<&M> {
+    pub fn sinkhorn(&self) -> Option<&SinkhornMixing> {
         match &self.mixing {
             StreamsMixing::Sinkhorn { numerics, .. } => Some(numerics),
             StreamsMixing::LowRank { .. } => None,
-        }
-    }
-
-    /// The width of the `pre` a row of the streams carries from site to
-    /// site: S under Sinkhorn mixing by the previous site's, none else.
-    pub fn carried_pre(&self) -> Option<u64> {
-        match self.mixing {
-            StreamsMixing::Sinkhorn { input: SinkhornInput::PreviousSite, .. } => Some(self.streams),
-            StreamsMixing::Sinkhorn { input: SinkhornInput::OwnSite, .. } | StreamsMixing::LowRank { .. } => None,
-        }
-    }
-
-    /// The width of a row of the streams' join values `IN`: an inject value
-    /// per stream, and under Sinkhorn mixing the comb after them.
-    pub fn join_width(&self) -> u64 {
-        match self.mixing {
-            StreamsMixing::LowRank { .. } => self.streams,
-            StreamsMixing::Sinkhorn { .. } => self.streams + self.streams * self.streams,
-        }
-    }
-}
-
-impl<D> StreamsGeometry<D, D> {
-    /// Its numbers as a graph builder takes them.
-    pub(crate) fn dims(self) -> StreamsGeometry<seismic::Dim, seismic::Dim>
-    where
-        D: Into<seismic::Dim>,
-    {
-        crate::programs::graph::facts::Numbers::map(self, &mut Into::into)
-    }
-}
-
-impl StreamsGeometry {
-    /// Its numbers as a graph's numbers hold them: the Sinkhorn iteration
-    /// count in place of the mixing's numerics, whose epsilons the graph's
-    /// topology holds (`SinkhornMixing::topology`).
-    pub(crate) fn numbers(self) -> StreamsGeometry<u64, u64> {
-        StreamsGeometry {
-            hidden: self.hidden,
-            streams: self.streams,
-            mixing: match self.mixing {
-                StreamsMixing::LowRank { rank } => StreamsMixing::LowRank { rank },
-                StreamsMixing::Sinkhorn { input, numerics } => {
-                    StreamsMixing::Sinkhorn { input, numerics: u64::from(numerics.iterations) }
-                }
-            },
         }
     }
 
@@ -281,73 +194,20 @@ impl StreamsGeometry {
             mixing,
         }))
     }
-
 }
 
 /// S low-rank streams of `hidden`, and the rank of their mix sites.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct LowRankGeometry<D = u64> {
-    pub hidden: D,
+pub struct LowRankGeometry {
+    pub hidden: u64,
     pub streams: u64,
-    pub rank: D,
+    pub rank: u64,
 }
 
-impl<D: Clone> LowRankGeometry<D> {
+impl LowRankGeometry {
     /// The width of a row of the streams, `S * H`.
-    pub fn width(&self) -> D
-    where
-        D: std::ops::Mul<u64, Output = D>,
-    {
-        self.hidden.clone() * self.streams
-    }
-
-    /// Its numbers as a graph builder takes them.
-    pub(crate) fn dims(self) -> LowRankGeometry<seismic::Dim>
-    where
-        D: Into<seismic::Dim>,
-    {
-        LowRankGeometry { hidden: self.hidden.into(), streams: self.streams, rank: self.rank.into() }
-    }
-}
-
-/// What crosses every boundary between graphs of the residual: its rows (the
-/// `[rows, S * H]` streams, or one `[rows, H]` stream), and under Sinkhorn
-/// mixing by the previous site's pre the `[rows, S]` F32 `pre` of the last
-/// site run over them, which the next site reads
-/// ([`StreamsGeometry::carried_pre`]). A block's graph reads and leaves one,
-/// as its input and output ports; a split block's front leaves it to its
-/// back; a run binds it from graph to graph.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct ResidualCarry<T> {
-    pub rows: T,
-    pub pre: Option<T>,
-}
-
-impl<T> ResidualCarry<T> {
-    /// The rows of a residual that carries no `pre`.
-    pub fn rows(rows: T) -> Self {
-        Self { rows, pre: None }
-    }
-
-    pub fn as_ref(&self) -> ResidualCarry<&T> {
-        ResidualCarry {
-            rows: &self.rows,
-            pre: self.pre.as_ref(),
-        }
-    }
-
-    pub fn map<U>(self, mut map: impl FnMut(T) -> U) -> ResidualCarry<U> {
-        ResidualCarry {
-            rows: map(self.rows),
-            pre: self.pre.map(map),
-        }
-    }
-
-    pub fn try_map<U, E>(self, mut map: impl FnMut(T) -> Result<U, E>) -> Result<ResidualCarry<U>, E> {
-        Ok(ResidualCarry {
-            rows: map(self.rows)?,
-            pre: self.pre.map(map).transpose()?,
-        })
+    pub fn width(&self) -> u64 {
+        self.hidden.checked_mul(self.streams).expect("stream width exceeds u64")
     }
 }
 

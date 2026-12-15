@@ -1,102 +1,152 @@
-//! Bounded Seismic graph storage owned by the executor resource plan.
+//! Bounded per-flight storage. Each active launch owns private scratch
+//! and upload memory. Output storage follows published results independently.
 
-use crate::{CapacityError, GraphSlots, InvariantError, ResourceDomainId, ResourceKind, planning::class_bytes};
-use seismic::{
-    NativeExecutionArena, NativeGraphFamily, NativeGraphFamilyOutputSlot, NativeGraphFamilySlot,
-    NativeGraphOutputs, NativeGraphPlan, Tensor, WorkflowTensor,
-};
+use crate::{CapacityError, GraphSlots, ResourceDomainId, ResourceKind, planning::class_bytes};
+use seismic::{Element, Tensor, TensorError};
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
-    sync::atomic::{AtomicU64, Ordering},
 };
 
-static NEXT_SLOT_ID: AtomicU64 = AtomicU64::new(1);
-
-/// One family's graph storage. Activations cover the launches of the family
-/// in flight at once; each holds its upload regions and binds the device's
-/// one workspace arena. Output slots outlive their launches (a request
-/// retains its last published features), so their count follows the live
-/// requests: they grow one slot at a time under a heap claim. Both start at
-/// the floor of a prompt group of one place and grow to the class a group is
-/// granted (`hold`); what idles beyond the held class is released as
-/// surplus, and the held class itself down to the floor in Reclaim.
-pub struct NativeGraphPool {
-    domain: ResourceDomainId,
-    family: NativeGraphFamily,
-    arena: NativeExecutionArena,
-    /// Workspace bytes required of `arena` by every slot created in this pool
-    /// (startup floor workspace for target; full family workspace otherwise).
-    workspace_bytes: u64,
-    sync_bytes: u64,
-    upload_regions: Vec<u64>,
-    mirrors_upload: bool,
-    /// Sync and upload regions of one activation (including VRAM mirror when
-    /// `mirrors_upload` is true).
-    activation_bytes: u64,
-    output_bytes: u64,
-    /// Who reads its outputs ([`Outputs`]).
-    outputs: Outputs,
-    /// The slots of a group of one place, never released.
-    floor: GraphSlots,
-    /// The slots of the class held now: the floor or more.
-    held: Cell<GraphSlots>,
-    /// Activations and output slots allocated now, lent or free.
-    allocated: Cell<GraphSlots>,
-    /// Peak activation slots ever allocated in this pool: recorded device
-    /// graphs live in the device's replay cache across `release_idle_slots`
-    /// and remain charged to the device's committed entry, so reopening a
-    /// prompt-group class up to this width adds no new graph budget.
-    high_water_activations: Cell<usize>,
-    workspace: FreeSlots<NativeGraphFamilySlot>,
-    output: FreeSlots<NativeGraphFamilyOutputSlot>,
+/// Exact bytes of one typed launch. The program lays out its own tensor
+/// views. Planning, allocation and growth all use this same description.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ProgramStorage {
+    pub workspace: u64,
+    pub upload: u64,
+    pub output: u64,
 }
 
-/// Who reads a family's outputs. The host reads a selection as its step
-/// completes, with the next step already queued: read from device memory, it
-/// would queue a copy behind that step and hold the host until it ends, so
-/// no step would ever be queued ahead.
+impl ProgramStorage {
+    pub fn most(self, other: Self) -> Self {
+        Self {
+            workspace: self.workspace.max(other.workspace),
+            upload: self.upload.max(other.upload),
+            output: self.output.max(other.output),
+        }
+    }
+
+    /// Storage contracts of exactly the activations and retained outputs
+    /// added by a class increase. Shared by admission and the allocator.
+    pub(crate) fn growth_demand(
+        self,
+        allocated: GraphSlots,
+        slots: GraphSlots,
+        outputs: Outputs,
+    ) -> Result<crate::memory::ClaimDemand, &'static str> {
+        slots.added_demand(allocated, self.activation_demand(), self.output_demand(outputs))
+    }
+
+    pub(crate) fn output_demand(self, outputs: Outputs) -> crate::memory::ClaimDemand {
+        let mut demand = crate::memory::ClaimDemand::default();
+        match outputs {
+            Outputs::Device => demand.device = self.output,
+            Outputs::Host => demand.shared = self.output,
+        }
+        demand
+    }
+
+    pub(crate) fn activation_demand(self) -> crate::memory::ClaimDemand {
+        crate::memory::ClaimDemand {
+            device: self.workspace,
+            upload: self.upload,
+            ..Default::default()
+        }
+    }
+
+    fn activation(self, charges: &seismic::Charges) -> Result<Workspace, TensorError> {
+        Ok(Workspace {
+            scratch: Storage::allocate(charges, self.workspace, Tensor::zeros)?,
+            upload: Storage::allocate(charges, self.upload, Tensor::upload)?,
+        })
+    }
+
+    fn output(self, charges: &seismic::Charges, outputs: Outputs) -> Result<Storage, TensorError> {
+        Storage::allocate(
+            charges,
+            self.output,
+            match outputs {
+                Outputs::Host => Tensor::shared,
+                Outputs::Device => Tensor::zeros,
+            },
+        )
+    }
+}
+
+/// Byte-addressable allocation. The dense boolean representation is one
+/// byte and permits regions of any element, including floating point.
+/// Empty areas allocate nothing, including on devices with a minimum size.
+struct Storage(Option<Tensor>);
+
+impl Storage {
+    fn allocate(
+        charges: &seismic::Charges,
+        bytes: u64,
+        allocate: fn(&seismic::Charges, Element, &[u64]) -> Result<Tensor, TensorError>,
+    ) -> Result<Self, TensorError> {
+        Ok(Self(
+            (bytes != 0)
+                .then(|| allocate(charges, Element::bool(), &[bytes]))
+                .transpose()?,
+        ))
+    }
+
+    fn region(
+        &self,
+        element: Element,
+        extents: &[u64],
+        offset: u64,
+    ) -> Result<Tensor, TensorError> {
+        self.0
+            .as_ref()
+            .expect("a program using a slot region must reserve storage")
+            .region(element, extents, offset)
+    }
+
+    fn release(self) -> u64 {
+        Tensor::reclaimable_bytes(self.0.iter()).expect("a slot's storage fits u64")
+    }
+}
+
+struct Workspace {
+    scratch: Storage,
+    upload: Storage,
+}
+
+impl Workspace {
+    fn release(self) -> u64 {
+        self.scratch.release() + self.upload.release()
+    }
+}
+
+pub struct SlotPool {
+    domain: ResourceDomainId,
+    storage: ProgramStorage,
+    outputs: Outputs,
+    floor: GraphSlots,
+    held: Cell<GraphSlots>,
+    allocated: Cell<GraphSlots>,
+    workspace: FreeSlots<Workspace>,
+    output: FreeSlots<Storage>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Outputs {
-    /// Device work reads them: `DeviceOnly`.
     Device,
-    /// The host reads them: `Shared`.
     Host,
 }
 
-impl NativeGraphPool {
-    /// The startup slots of `charge`: its activations in `arena`, each with
-    /// its upload regions, and its startup output slots. Each activation's
-    /// slot is a launch in flight of its family's graph hold
-    /// (`seismic::NativeGraphFamily::graphs`).
+impl SlotPool {
     pub(crate) fn new(
         domain: ResourceDomainId,
-        family: &NativeGraphFamily,
-        charge: &crate::NativeGraphCharge,
-        arena: &NativeExecutionArena,
+        storage: ProgramStorage,
+        floor: GraphSlots,
         charges: &seismic::Charges,
         outputs: Outputs,
-        decode_copies: usize,
     ) -> Result<Self, super::AllocationError> {
-        assert_eq!(
-            family.mirrors_upload(),
-            charge.mirrors_upload,
-            "invariant violated: graph family upload mirroring differs from admitted charge"
-        );
-        let floor = GraphSlots {
-            activations: charge.activations,
-            output: charge.output_slots,
-        };
         let pool = Self {
             domain,
-            family: family.clone(),
-            arena: arena.clone(),
-            workspace_bytes: charge.workspace_bytes,
-            sync_bytes: charge.sync_bytes,
-            upload_regions: charge.upload_regions.clone(),
-            mirrors_upload: charge.mirrors_upload,
-            activation_bytes: charge.activation_bytes(),
-            output_bytes: charge.output_bytes,
+            storage,
             outputs,
             floor,
             held: Cell::new(floor),
@@ -104,148 +154,65 @@ impl NativeGraphPool {
                 activations: 0,
                 output: 0,
             }),
-            high_water_activations: Cell::new(0),
-            workspace: Rc::new(RefCell::new(Vec::new())),
-            output: Rc::new(RefCell::new(Vec::new())),
+            workspace: Rc::default(),
+            output: Rc::default(),
         };
-        // Cap decode-capable flights at the floor's activations: extra slots
-        // grown later for prompt-group chains (`grow_class`) serve prefill
-        // chains only and never run decode or pin further copies of decode
-        // graphs.
-        pool.family
-            .cap_decode_flights(floor.activations)
-            .map_err(super::AllocationError::Tensor)?;
         pool.grow_with_floor(charges, floor, true)?;
-        // Record each floor flight's decode graphs at load time while memory
-        // serves them so no decode step records a graph (including a bank
-        // shrink's under pressure). Extra slots grown later for prompt-group
-        // chains (`grow_class`) serve prefill chains only and never run decode.
-        if floor.activations > 0 {
-            if decode_copies > 1 {
-                pool.family.try_set_decode_copies(decode_copies);
-            }
-            pool.family.record_decode().map_err(super::AllocationError::Tensor)?;
-        }
         Ok(pool)
     }
 
-    /// Additional `GraphCensus` required to pin one extra decode-class copy
-    /// per floor decode flight (`pinned * floor.activations`).
-    pub(crate) fn decode_extra_census(&self) -> Option<seismic::GraphCensus> {
-        if self.floor.activations == 0 {
-            return None;
-        }
-        self.family
-            .graphs()
-            .pinned
-            .times(u64::try_from(self.floor.activations).ok()?)
+    #[doc(hidden)]
+    pub fn new_host_for_test(
+        domain: ResourceDomainId,
+        storage: ProgramStorage,
+        charges: &seismic::Charges,
+    ) -> Result<Self, super::AllocationError> {
+        Self::new(
+            domain,
+            storage,
+            GraphSlots {
+                activations: 1,
+                output: 1,
+            },
+            charges,
+            Outputs::Host,
+        )
     }
 
-    /// Enable `copies` pinned decode-class copies when post-load headroom
-    /// covers them, falling back cleanly to `1` copy if recording fails.
-    pub(crate) fn try_enable_decode_copies(&self, copies: usize) -> bool {
-        if self.floor.activations == 0 || copies <= 1 {
-            return false;
-        }
-        if !self.family.try_set_decode_copies(copies) {
-            return false;
-        }
-        if self.family.record_decode().is_err() {
-            self.family.try_set_decode_copies(1);
-            return false;
-        }
-        true
-    }
-
-    /// Construct a single-activation, single-output-slot [`NativeGraphPool`]
-    /// backed by a tallied [`NativeExecutionArena`] for a standalone component
-    /// (such as rank-0 `ShardedDrafterRuntime`).
     pub(crate) fn single_tallied(
         domain: ResourceDomainId,
-        family: &NativeGraphFamily,
-        charges: &seismic::Charges,
+        storage: ProgramStorage,
+        device: &seismic::Device,
         outputs: Outputs,
     ) -> Result<Self, super::AllocationError> {
-        let workspace_bytes = family.workspace_bytes();
-        let arena = NativeExecutionArena::new(charges, workspace_bytes)
-            .map_err(super::AllocationError::Tensor)?;
-        let charge = crate::NativeGraphCharge {
-            workspace_bytes,
-            sync_bytes: family.sync_bytes(),
-            output_bytes: family.output_bytes(),
-            upload_regions: vec![family.upload_bytes()],
-            mirrors_upload: family.mirrors_upload(),
-            activations: 1,
-            output_slots: 1,
-            committed_bytes: 0,
-            graphs: family.graphs(),
-        };
-        Self::new(domain, family, &charge, &arena, charges, outputs, 1)
+        Self::new(
+            domain,
+            storage,
+            GraphSlots {
+                activations: 1,
+                output: 1,
+            },
+            &seismic::Charges::tally(device),
+            outputs,
+        )
     }
 
-    /// Per-contract claim demand [`Self::grow`] of `slots` allocates, from
-    /// the single runtime footprint authority (`seismic::UploadRegionFootprint`),
-    /// routing output arenas to `DeviceOnly` or `Shared` according to `self.outputs`.
-    pub(crate) fn hold_demand(&self, slots: GraphSlots) -> Result<crate::memory::ClaimDemand, &'static str> {
-        let allocated = self.allocated.get();
-        let added_activations = u64::try_from(slots.activations.saturating_sub(allocated.activations))
-            .map_err(|_| OVERFLOW)?;
-        let added_outputs = u64::try_from(slots.output.saturating_sub(allocated.output))
-            .map_err(|_| OVERFLOW)?;
-        let footprint = seismic::UploadRegionFootprint::of(&self.upload_regions, self.mirrors_upload)
-            .ok_or(OVERFLOW)?;
-        let per_activation_device = self
-            .sync_bytes
-            .checked_add(footprint.device)
-            .ok_or(OVERFLOW)?;
-        let acts_device = per_activation_device
-            .checked_mul(added_activations)
-            .ok_or(OVERFLOW)?;
-        let output = self
-            .output_bytes
-            .checked_mul(added_outputs)
-            .ok_or(OVERFLOW)?;
-        let upload = footprint
-            .upload
-            .checked_mul(added_activations)
-            .ok_or(OVERFLOW)?;
-        Ok(match self.outputs {
-            Outputs::Device => crate::memory::ClaimDemand {
-                device: acts_device.checked_add(output).ok_or(OVERFLOW)?,
-                upload,
-                ..Default::default()
-            },
-            Outputs::Host => crate::memory::ClaimDemand {
-                device: acts_device,
-                upload,
-                shared: output,
-                ..Default::default()
-            },
-        })
-    }
-
-    /// What the activations up to `slots`' count beyond the peak activations
-    /// already allocated in this pool add to the device's graph budget:
-    /// recorded device graphs persist in the device's replay cache across
-    /// `release_idle_slots`, so re-growing tensor slots up to
-    /// `self.high_water_activations` requires no new graph budget.
-    pub(crate) fn hold_graphs(&self, slots: GraphSlots) -> Option<seismic::GraphCensus> {
-        let graphs = self.family.graphs();
-        let decode = u64::try_from(self.floor.activations).ok()?;
-        let allocated = self.allocated.get().activations;
-        let high_water = self.high_water_activations.get();
-        let held = u64::try_from(high_water.max(allocated)).ok()?;
-        let grown = u64::try_from(slots.activations.max(high_water).max(allocated)).ok()?;
-        graphs
-            .held_with_decode(grown, decode.min(grown))?
-            .minus(graphs.held_with_decode(held, decode.min(held))?)
+    pub(crate) fn hold_demand(
+        &self,
+        slots: GraphSlots,
+    ) -> Result<crate::memory::ClaimDemand, &'static str> {
+        self.storage.growth_demand(self.allocated.get(), slots, self.outputs)
     }
 
     /// Allocate activations and output slots up to `slots`' counts, held
     /// only by [`Self::hold`]. The caller holds a heap claim for
     /// [`Self::hold_demand`] across this call. On a failure what was
     /// allocated idles until released.
-    pub(crate) fn grow(&self, charges: &seismic::Charges, slots: GraphSlots) -> Result<(), super::AllocationError> {
+    pub(crate) fn grow(
+        &self,
+        charges: &seismic::Charges,
+        slots: GraphSlots,
+    ) -> Result<(), super::AllocationError> {
         self.grow_with_floor(charges, slots, false)
     }
 
@@ -257,23 +224,35 @@ impl NativeGraphPool {
     ) -> Result<(), super::AllocationError> {
         while self.allocated.get().activations < slots.activations {
             let slot = self
-                .family
-                .new_slot_in_bounded(charges, &self.arena, &self.upload_regions, self.workspace_bytes)
-                .map_err(super::AllocationError::Workflow)?;
-            let claimed = if floor { Claimed::floor(slot) } else { Claimed::under_class(slot) };
+                .storage
+                .activation(charges)
+                .map_err(super::AllocationError::Tensor)?;
+            let claimed = if floor {
+                Claimed::floor(slot)
+            } else {
+                Claimed::under_class(slot)
+            };
             self.workspace.borrow_mut().push(claimed);
             let mut allocated = self.allocated.get();
             allocated.activations += 1;
             self.allocated.set(allocated);
-            self.high_water_activations
-                .set(self.high_water_activations.get().max(allocated.activations));
         }
         while self.allocated.get().output < slots.output {
-            let slot = self.new_output(charges).map_err(super::AllocationError::Tensor)?;
-            let claimed = if floor { Claimed::floor(slot) } else { Claimed::under_class(slot) };
+            let slot = self
+                .new_output(charges)
+                .map_err(super::AllocationError::Tensor)?;
+            let claimed = if floor {
+                Claimed::floor(slot)
+            } else {
+                Claimed::under_class(slot)
+            };
             self.push_output(claimed);
         }
         Ok(())
+    }
+
+    pub(crate) fn allocated_slots(&self) -> GraphSlots {
+        self.allocated.get()
     }
 
     /// Whether the pool already holds at least `slots` allocated activations
@@ -303,26 +282,24 @@ impl NativeGraphPool {
         &self.domain
     }
 
-    /// The slots of a group of one place, never released.
-    pub(crate) fn floor(&self) -> GraphSlots {
-        self.floor
-    }
-
     /// Physical arenas owned by this pool, including slots currently lent
     /// to a submission or a published output view.
     pub fn committed_bytes(&self) -> Result<u64, &'static str> {
         let allocated = self.allocated.get();
         class_bytes(
-            self.activation_bytes,
+            self.storage
+                .workspace
+                .checked_add(self.storage.upload)
+                .ok_or(OVERFLOW)?,
             allocated.activations,
-            self.output_bytes,
+            self.storage.output,
             allocated.output,
         )
     }
 
     /// The charge of one more output slot.
-    pub fn output_slot_bytes(&self) -> u64 {
-        self.output_bytes
+    pub(crate) fn output_demand(&self) -> crate::memory::ClaimDemand {
+        self.storage.output_demand(self.outputs)
     }
 
     pub fn available_workspace(&self) -> usize {
@@ -334,21 +311,22 @@ impl NativeGraphPool {
     }
 
     /// Allocate one more output slot under `held`, the claim of its
-    /// [`Self::output_slot_bytes`], kept until the slot is released.
-    pub(crate) fn grow_claimed_output(&self, device: &seismic::Device, held: crate::memory::ledger::Held) -> Result<(), seismic::TensorError> {
+    /// [`Self::output_demand`], kept until the slot is released.
+    pub(crate) fn grow_claimed_output(
+        &self,
+        device: &seismic::Device,
+        held: crate::memory::ledger::Held,
+    ) -> Result<(), seismic::TensorError> {
         let slot = Claimed::allocate(device, held, |charges| self.new_output(charges))?;
         self.push_output(slot);
         Ok(())
     }
 
-    fn new_output(&self, charges: &seismic::Charges) -> Result<NativeGraphFamilyOutputSlot, seismic::TensorError> {
-        match self.outputs {
-            Outputs::Device => self.family.new_output_slot(charges),
-            Outputs::Host => self.family.new_host_output_slot(charges),
-        }
+    fn new_output(&self, charges: &seismic::Charges) -> Result<Storage, TensorError> {
+        self.storage.output(charges, self.outputs)
     }
 
-    fn push_output(&self, slot: Claimed<NativeGraphFamilyOutputSlot>) {
+    fn push_output(&self, slot: Claimed<Storage>) {
         self.output.borrow_mut().push(slot);
         let mut allocated = self.allocated.get();
         allocated.output += 1;
@@ -362,7 +340,12 @@ impl NativeGraphPool {
     /// acquisition/recycling reorders `free`. Lent slots stay until their last
     /// view drops.
     pub(crate) fn release_idle(&self, idle: &mut IdleSlots) {
-        fn release<S>(free: &mut Vec<Claimed<S>>, allocated: &mut usize, kept: usize, into: &mut Vec<Claimed<S>>) {
+        fn release<S>(
+            free: &mut Vec<Claimed<S>>,
+            allocated: &mut usize,
+            kept: usize,
+            into: &mut Vec<Claimed<S>>,
+        ) {
             let mut releasable = allocated.saturating_sub(kept);
             let mut i = free.len();
             while releasable > 0 && i > 0 {
@@ -376,39 +359,28 @@ impl NativeGraphPool {
         }
         let mut allocated = self.allocated.get();
         let held = self.held.get();
-        release(&mut self.workspace.borrow_mut(), &mut allocated.activations, held.activations, &mut idle.activations);
-        release(&mut self.output.borrow_mut(), &mut allocated.output, held.output, &mut idle.outputs);
+        release(
+            &mut self.workspace.borrow_mut(),
+            &mut allocated.activations,
+            held.activations,
+            &mut idle.activations,
+        );
+        release(
+            &mut self.output.borrow_mut(),
+            &mut allocated.output,
+            held.output,
+            &mut idle.outputs,
+        );
         self.allocated.set(allocated);
     }
 
-    pub fn acquire_workspace(&self) -> Result<NativeGraphWorkspaceLease, CapacityError> {
-        let slot = self
-            .workspace
-            .borrow_mut()
-            .pop()
-            .ok_or_else(|| CapacityError::new(ResourceKind::Workspace, 1, 0))?;
-        Ok(NativeGraphWorkspaceLease {
-            domain: self.domain.clone(),
-            slot: Some(slot),
-            free: self.workspace.clone(),
-        })
+    pub fn acquire_workspace(&self) -> Result<WorkspaceLease, CapacityError> {
+        Lease::take(&self.domain, &self.workspace, ResourceKind::Workspace).map(WorkspaceLease)
     }
 
-    pub fn acquire_output(&self) -> Result<NativeGraphOutputLease, CapacityError> {
-        let slot = self
-            .output
-            .borrow_mut()
-            .pop()
-            .ok_or_else(|| CapacityError::new(ResourceKind::Output, 1, 0))?;
-        let Claimed { slot_id, slot, claims, floor } = slot;
-        Ok(NativeGraphOutputLease {
-            domain: self.domain.clone(),
-            slot_id,
-            slot: LeaseSlot::Free(slot),
-            claims: claims.into_committed(),
-            floor,
-            free: self.output.clone(),
-        })
+    pub fn acquire_output(&self) -> Result<OutputLease, CapacityError> {
+        Lease::take(&self.domain, &self.output, ResourceKind::Output)
+            .map(|lease| OutputLease(Rc::new(lease)))
     }
 }
 
@@ -418,66 +390,41 @@ impl NativeGraphPool {
 /// an encode claims an activation and an output slot of its class under the
 /// heap, the image holds its slot until its features are released, and free
 /// slots are released when idle.
-pub struct VisionGraphPool {
+pub struct VisionPool {
     domain: ResourceDomainId,
-    classes: Vec<VisionGraphClass>,
+    classes: Vec<VisionClass>,
 }
 
-struct VisionGraphClass {
+struct VisionClass {
     patch_rows: u64,
-    family: NativeGraphFamily,
+    storage: ProgramStorage,
     activations: Cell<usize>,
     outputs: Cell<usize>,
-    workspace: FreeSlots<NativeGraphFamilySlot>,
-    output: FreeSlots<NativeGraphFamilyOutputSlot>,
+    workspace: FreeSlots<Workspace>,
+    output: FreeSlots<Storage>,
 }
 
-impl VisionGraphClass {
-    /// An encode runs one graph at a time to completion.
-    fn upload_regions(&self) -> Vec<u64> {
-        crate::planning::serial_upload_regions(self.family.upload_bytes())
-    }
-
-    /// Per-contract claim demand of one activation's own workspace, sync
-    /// region, and upload regions (including VRAM mirror when
-    /// `self.family.mirrors_upload()` is true).
-    fn activation_demand(&self) -> crate::memory::ClaimDemand {
-        let footprint =
-            seismic::UploadRegionFootprint::of(&self.upload_regions(), self.family.mirrors_upload())
-                .expect("vision activation upload regions fit u64");
-        let device = self
-            .family
-            .workspace_bytes()
-            .checked_add(self.family.sync_bytes())
-            .and_then(|bytes| bytes.checked_add(footprint.device))
-            .expect("vision activation device bytes fit u64");
-        crate::memory::ClaimDemand {
-            device,
-            upload: footprint.upload,
-            ..Default::default()
-        }
-    }
-
-    /// One activation's own workspace, sync region and upload regions.
+impl VisionClass {
     fn activation_bytes(&self) -> u64 {
-        self.activation_demand()
+        self.storage
+            .activation_demand()
             .checked_bytes()
             .expect("vision activation bytes fit u64")
     }
 }
 
-impl VisionGraphPool {
-    pub(crate) fn new<'a>(
+impl VisionPool {
+    pub(crate) fn new(
         domain: ResourceDomainId,
-        classes: impl IntoIterator<Item = (u64, &'a NativeGraphFamily)>,
+        classes: impl IntoIterator<Item = (u64, ProgramStorage)>,
     ) -> Self {
         Self {
             domain,
             classes: classes
                 .into_iter()
-                .map(|(patch_rows, family)| VisionGraphClass {
+                .map(|(patch_rows, storage)| VisionClass {
                     patch_rows,
-                    family: family.clone(),
+                    storage,
                     activations: Cell::new(0),
                     outputs: Cell::new(0),
                     workspace: Rc::new(RefCell::new(Vec::new())),
@@ -487,7 +434,7 @@ impl VisionGraphPool {
         }
     }
 
-    fn class(&self, patch_rows: u64) -> Result<&VisionGraphClass, CapacityError> {
+    fn class(&self, patch_rows: u64) -> Result<&VisionClass, CapacityError> {
         self.classes
             .iter()
             .find(|class| class.patch_rows == patch_rows)
@@ -495,33 +442,23 @@ impl VisionGraphPool {
     }
 
     /// Per-contract claim demand of one activation of the class of `patch_rows`:
-    /// its own workspace, sync region, and upload regions.
-    pub fn activation_demand(&self, patch_rows: u64) -> Result<crate::memory::ClaimDemand, CapacityError> {
-        Ok(self.class(patch_rows)?.activation_demand())
+    /// its own workspace and upload storage.
+    pub fn activation_demand(
+        &self,
+        patch_rows: u64,
+    ) -> Result<crate::memory::ClaimDemand, CapacityError> {
+        Ok(self.class(patch_rows)?.storage.activation_demand())
     }
 
     /// The charge of one activation of the class of `patch_rows`: its own
-    /// workspace, sync region, and upload regions.
+    /// workspace and upload storage.
     pub fn activation_bytes(&self, patch_rows: u64) -> Result<u64, CapacityError> {
         Ok(self.class(patch_rows)?.activation_bytes())
     }
 
-    /// What the next activation of the class of `patch_rows` adds to the
-    /// device's graph budget: the class family's hold at one activation more
-    /// beyond its hold now (`seismic::LaunchGraphs::held`).
-    pub fn activation_graphs(&self, patch_rows: u64) -> Result<seismic::GraphCensus, CapacityError> {
-        let class = self.class(patch_rows)?;
-        let graphs = class.family.graphs();
-        let held = class.activations.get() as u64;
-        Ok(graphs
-            .held(held + 1)
-            .and_then(|grown| grown.minus(graphs.held(held)?))
-            .expect("a vision class's graph census fits u64"))
-    }
-
     /// The charge of one output slot of the class of `patch_rows`.
     pub fn output_bytes(&self, patch_rows: u64) -> Result<u64, CapacityError> {
-        Ok(self.class(patch_rows)?.family.output_bytes())
+        Ok(self.class(patch_rows)?.storage.output)
     }
 
     pub fn available_workspace(&self, patch_rows: u64) -> usize {
@@ -535,11 +472,21 @@ impl VisionGraphPool {
     }
 
     /// Allocate one more activation of the class of `patch_rows` under
-    /// `held`, the claim of its [`Self::activation_bytes`] and graphs, kept
+    /// `held`, the claim of its [`Self::activation_bytes`], kept
     /// until the activation is released.
-    pub(crate) fn grow_activation(&self, device: &seismic::Device, patch_rows: u64, held: crate::memory::ledger::Held) -> Result<(), VisionGrowth> {
+    pub(crate) fn grow_activation(
+        &self,
+        device: &seismic::Device,
+        patch_rows: u64,
+        held: crate::memory::ledger::Held,
+    ) -> Result<(), VisionGrowth> {
         let class = self.class(patch_rows).map_err(VisionGrowth::Class)?;
-        let slot = Claimed::allocate(device, held, |charges| class.family.new_slot(charges, &class.upload_regions()).map_err(VisionGrowth::Device))?;
+        let slot = Claimed::allocate(device, held, |charges| {
+            class
+                .storage
+                .activation(charges)
+                .map_err(VisionGrowth::Device)
+        })?;
         class.workspace.borrow_mut().push(slot);
         class.activations.set(class.activations.get() + 1);
         Ok(())
@@ -548,9 +495,19 @@ impl VisionGraphPool {
     /// Allocate one more output slot of the class of `patch_rows` under
     /// `held`, the claim of its [`Self::output_bytes`], kept until the slot
     /// is released.
-    pub(crate) fn grow_output(&self, device: &seismic::Device, patch_rows: u64, held: crate::memory::ledger::Held) -> Result<(), VisionGrowth> {
+    pub(crate) fn grow_output(
+        &self,
+        device: &seismic::Device,
+        patch_rows: u64,
+        held: crate::memory::ledger::Held,
+    ) -> Result<(), VisionGrowth> {
         let class = self.class(patch_rows).map_err(VisionGrowth::Class)?;
-        let slot = Claimed::allocate(device, held, |charges| class.family.new_output_slot(charges).map_err(VisionGrowth::Device))?;
+        let slot = Claimed::allocate(device, held, |charges| {
+            class
+                .storage
+                .output(charges, Outputs::Device)
+                .map_err(VisionGrowth::Device)
+        })?;
         class.output.borrow_mut().push(slot);
         class.outputs.set(class.outputs.get() + 1);
         Ok(())
@@ -565,10 +522,13 @@ impl VisionGraphPool {
     ) -> Result<(), VisionGrowth> {
         let class = self.class(patch_rows).map_err(VisionGrowth::Class)?;
         let slot = class
-            .family
-            .new_slot(charges, &class.upload_regions())
+            .storage
+            .activation(charges)
             .map_err(VisionGrowth::Device)?;
-        class.workspace.borrow_mut().push(Claimed::under_class(slot));
+        class
+            .workspace
+            .borrow_mut()
+            .push(Claimed::under_class(slot));
         class.activations.set(class.activations.get() + 1);
         Ok(())
     }
@@ -582,51 +542,23 @@ impl VisionGraphPool {
     ) -> Result<(), VisionGrowth> {
         let class = self.class(patch_rows).map_err(VisionGrowth::Class)?;
         let slot = class
-            .family
-            .new_output_slot(charges)
+            .storage
+            .output(charges, Outputs::Device)
             .map_err(VisionGrowth::Device)?;
         class.output.borrow_mut().push(Claimed::under_class(slot));
         class.outputs.set(class.outputs.get() + 1);
         Ok(())
     }
 
-    pub fn acquire_workspace(
-        &self,
-        patch_rows: u64,
-    ) -> Result<NativeGraphWorkspaceLease, CapacityError> {
+    pub fn acquire_workspace(&self, patch_rows: u64) -> Result<WorkspaceLease, CapacityError> {
         let class = self.class(patch_rows)?;
-        let slot = class
-            .workspace
-            .borrow_mut()
-            .pop()
-            .ok_or_else(|| CapacityError::new(ResourceKind::Workspace, 1, 0))?;
-        debug_assert!(
-            slot.claims.is_committed(),
-            "vision workspace slot must be kept committed before acquisition"
-        );
-        Ok(NativeGraphWorkspaceLease {
-            domain: self.domain.clone(),
-            slot: Some(slot),
-            free: class.workspace.clone(),
-        })
+        Lease::take(&self.domain, &class.workspace, ResourceKind::Workspace).map(WorkspaceLease)
     }
 
-    pub fn acquire_output(&self, patch_rows: u64) -> Result<NativeGraphOutputLease, CapacityError> {
+    pub fn acquire_output(&self, patch_rows: u64) -> Result<OutputLease, CapacityError> {
         let class = self.class(patch_rows)?;
-        let slot = class
-            .output
-            .borrow_mut()
-            .pop()
-            .ok_or_else(|| CapacityError::new(ResourceKind::Output, 1, 0))?;
-        let Claimed { slot_id, slot, claims, floor } = slot;
-        Ok(NativeGraphOutputLease {
-            domain: self.domain.clone(),
-            slot_id,
-            slot: LeaseSlot::Free(slot),
-            claims: claims.into_committed(),
-            floor,
-            free: class.output.clone(),
-        })
+        Lease::take(&self.domain, &class.output, ResourceKind::Output)
+            .map(|lease| OutputLease(Rc::new(lease)))
     }
 
     /// Whether any class holds a free (unlent) activation or output slot.
@@ -725,7 +657,10 @@ impl VisionGraphPool {
             out: &mut Vec<Claimed<S>>,
         ) {
             while let Some(slot) = free.last_mut() {
-                if slot.claims.keep(keeping, crate::memory::ledger::CommittedKind::Component) {
+                if slot
+                    .claims
+                    .keep(keeping, crate::memory::ledger::CommittedKind::Component)
+                {
                     break;
                 }
                 if let Some(discarded) = free.pop() {
@@ -758,10 +693,15 @@ impl VisionGraphPool {
                 continue;
             }
             let (activations, outputs) = (idle.activations.len(), idle.outputs.len());
-            idle.activations.extend(class.workspace.borrow_mut().drain(..));
+            idle.activations
+                .extend(class.workspace.borrow_mut().drain(..));
             idle.outputs.extend(class.output.borrow_mut().drain(..));
-            class.activations.set(class.activations.get() - (idle.activations.len() - activations));
-            class.outputs.set(class.outputs.get() - (idle.outputs.len() - outputs));
+            class
+                .activations
+                .set(class.activations.get() - (idle.activations.len() - activations));
+            class
+                .outputs
+                .set(class.outputs.get() - (idle.outputs.len() - outputs));
         }
     }
 
@@ -772,10 +712,15 @@ impl VisionGraphPool {
     pub(crate) fn release_idle(&self, idle: &mut IdleSlots) {
         for class in &self.classes {
             let (activations, outputs) = (idle.activations.len(), idle.outputs.len());
-            idle.activations.extend(class.workspace.borrow_mut().drain(..));
+            idle.activations
+                .extend(class.workspace.borrow_mut().drain(..));
             idle.outputs.extend(class.output.borrow_mut().drain(..));
-            class.activations.set(class.activations.get() - (idle.activations.len() - activations));
-            class.outputs.set(class.outputs.get() - (idle.outputs.len() - outputs));
+            class
+                .activations
+                .set(class.activations.get() - (idle.activations.len() - activations));
+            class
+                .outputs
+                .set(class.outputs.get() - (idle.outputs.len() - outputs));
         }
     }
 
@@ -785,7 +730,7 @@ impl VisionGraphPool {
             class_bytes(
                 class.activation_bytes(),
                 class.activations.get(),
-                class.family.output_bytes(),
+                class.storage.output,
                 class.outputs.get(),
             )?
             .checked_add(bytes)
@@ -794,16 +739,14 @@ impl VisionGraphPool {
     }
 }
 
-const OVERFLOW: &str = "a graph pool's bytes overflow";
+const OVERFLOW: &str = "a slot pool's bytes overflow";
 
-/// Free graph slots the pools gave up, which release their storage (each
-/// slot's upload regions and record tables, and its family's graphs beyond
-/// the slots left) as they are released ([`Self::release`]): on the load's
-/// release thread (`AllocatedResources::release_idle_slots`).
+/// Retired slots. The release worker drops backing storage before
+/// returning the corresponding ledger claims.
 #[derive(Default)]
 pub(crate) struct IdleSlots {
-    activations: Vec<Claimed<NativeGraphFamilySlot>>,
-    outputs: Vec<Claimed<NativeGraphFamilyOutputSlot>>,
+    activations: Vec<Claimed<Workspace>>,
+    outputs: Vec<Claimed<Storage>>,
 }
 
 impl IdleSlots {
@@ -813,8 +756,17 @@ impl IdleSlots {
 
     /// Release every slot: the bytes the device is no longer charged.
     pub(crate) fn release(self) -> u64 {
-        let activations = self.activations.into_iter().map(|slot| slot.release(NativeGraphFamilySlot::release));
-        activations.chain(self.outputs.into_iter().map(|slot| slot.release(NativeGraphFamilyOutputSlot::release))).sum()
+        let activations = self
+            .activations
+            .into_iter()
+            .map(|slot| slot.release(Workspace::release));
+        activations
+            .chain(
+                self.outputs
+                    .into_iter()
+                    .map(|slot| slot.release(Storage::release)),
+            )
+            .sum()
     }
 }
 
@@ -823,7 +775,7 @@ type FreeSlots<S> = Rc<RefCell<Vec<Claimed<S>>>>;
 
 /// Ledger holdings attached to a pooled graph slot: committed while lent or
 /// freshly provisioned, or turned in place into evictable cache while idle in
-/// `VisionGraphPool`.
+/// `VisionPool`.
 enum SlotClaims {
     Committed(Vec<crate::memory::ledger::Claim>),
     Cached(Vec<crate::memory::ledger::Cached>),
@@ -832,15 +784,6 @@ enum SlotClaims {
 impl SlotClaims {
     fn is_committed(&self) -> bool {
         matches!(self, Self::Committed(_))
-    }
-
-    fn into_committed(self) -> Vec<crate::memory::ledger::Claim> {
-        match self {
-            Self::Committed(claims) => claims,
-            Self::Cached(_) => {
-                panic!("invariant violated: cached graph slot acquired without being kept committed")
-            }
-        }
     }
 
     fn bytes_in(&self, store: &seismic::StoreIdentity) -> u64 {
@@ -884,7 +827,8 @@ impl SlotClaims {
             } else {
                 host_reclaim
             };
-            matches!(reclaim, crate::memory::ledger::Reclaim::Unbacked) && claim.allocated_bytes() > 0
+            matches!(reclaim, crate::memory::ledger::Reclaim::Unbacked)
+                && claim.allocated_bytes() > 0
         });
         if has_unbacked_allocated {
             return;
@@ -918,7 +862,7 @@ impl SlotClaims {
             return true;
         };
         let cached = std::mem::take(cached);
-        match keeping.keep(cached, kind) {
+        match crate::memory::ledger::keep_cached(keeping, cached, kind) {
             Ok(claims) => {
                 *self = Self::Committed(claims);
                 true
@@ -935,7 +879,6 @@ impl SlotClaims {
 /// released with it: a slot grown one at a time holds its own; one of a
 /// held class holds none, its class's claim paying for it.
 pub(crate) struct Claimed<S> {
-    slot_id: u64,
     slot: S,
     claims: SlotClaims,
     /// Floor slot charged to `ArenaClaim`: never released by `release_idle`.
@@ -952,7 +895,6 @@ impl<S> Claimed<S> {
     ) -> Result<Self, E> {
         let slot = held.allocate(device, make)?;
         Ok(Self {
-            slot_id: NEXT_SLOT_ID.fetch_add(1, Ordering::Relaxed),
             slot,
             claims: SlotClaims::Committed(held.into_claims()),
             floor: false,
@@ -962,7 +904,6 @@ impl<S> Claimed<S> {
     /// A permanent floor slot charged to `ArenaClaim`.
     fn floor(slot: S) -> Self {
         Self {
-            slot_id: NEXT_SLOT_ID.fetch_add(1, Ordering::Relaxed),
             slot,
             claims: SlotClaims::Committed(Vec::new()),
             floor: true,
@@ -972,7 +913,6 @@ impl<S> Claimed<S> {
     /// A slot of a held class, under its class's claim.
     fn under_class(slot: S) -> Self {
         Self {
-            slot_id: NEXT_SLOT_ID.fetch_add(1, Ordering::Relaxed),
             slot,
             claims: SlotClaims::Committed(Vec::new()),
             floor: false,
@@ -982,13 +922,16 @@ impl<S> Claimed<S> {
     /// Release the slot's storage by `release`, then its claims, within
     /// the change its release runs in (`AllocatedResources::release_idle_slots`).
     fn release(self, release: impl FnOnce(S) -> u64) -> u64 {
-        let Self { slot_id: _, slot, claims, floor: _ } = self;
+        let Self {
+            slot,
+            claims,
+            floor: _,
+        } = self;
         let released = release(slot);
         drop(claims);
         released
     }
 }
-
 
 /// A failed vision slot growth: a class the load did not prepare, or the
 /// device's refusal.
@@ -997,286 +940,330 @@ pub(crate) enum VisionGrowth {
     Device(seismic::TensorError),
 }
 
-pub struct NativeGraphWorkspaceLease {
+/// An activation returns at submission retirement. An output returns
+/// after both retirement and the last published tensor view.
+struct Lease<S> {
     domain: ResourceDomainId,
-    slot: Option<Claimed<NativeGraphFamilySlot>>,
-    free: FreeSlots<NativeGraphFamilySlot>,
+    slot: Option<Claimed<S>>,
+    free: FreeSlots<S>,
 }
 
-impl NativeGraphWorkspaceLease {
-    pub fn domain(&self) -> &ResourceDomainId {
-        &self.domain
-    }
-
-    /// Stable allocator-issued identity of the leased workspace slot,
-    /// preserved across pool checkout/return moves.
-    pub fn slot_id(&self) -> u64 {
-        self.slot.as_ref().expect("graph workspace lease is live").slot_id
-    }
-
-    pub fn slot_mut(&mut self) -> &mut NativeGraphFamilySlot {
-        &mut self.slot.as_mut().expect("graph workspace lease is live").slot
-    }
-}
-
-impl Drop for NativeGraphWorkspaceLease {
-    fn drop(&mut self) {
-        if let Some(slot) = self.slot.take() {
-            self.free.borrow_mut().push(slot);
-        }
-    }
-}
-
-enum LeaseSlot {
-    Free(NativeGraphFamilyOutputSlot),
-    Active(NativeGraphOutputs),
-    Empty,
-}
-
-/// An output reservation owns one family arena. Activation transfers it into
-/// an RAII [`ActiveGraphOutput`] guard that recycles the arena back to its
-/// pool on drop unless explicitly held back in a lease or published into a
-/// [`GraphOutputOwner`].
-pub struct NativeGraphOutputLease {
-    domain: ResourceDomainId,
-    slot_id: u64,
-    slot: LeaseSlot,
-    /// The slot's claims, kept while it is free or held active.
-    claims: Vec<crate::memory::ledger::Claim>,
-    floor: bool,
-    free: FreeSlots<NativeGraphFamilyOutputSlot>,
-}
-
-/// RAII guard for an activated [`NativeGraphOutputs`] slot. Dropping it
-/// without publishing or parking it back in a lease recycles the output arena
-/// directly back into its admitted pool.
-pub struct ActiveGraphOutput {
-    slot_id: u64,
-    outputs: Option<NativeGraphOutputs>,
-    claims: Vec<crate::memory::ledger::Claim>,
-    floor: bool,
-    free: FreeSlots<NativeGraphFamilyOutputSlot>,
-}
-
-impl ActiveGraphOutput {
-    /// Pass the active outputs through a fallible execution step that returns
-    /// them alongside a secondary value (such as a completion or timing spans).
-    pub fn run<T, E>(
-        mut self,
-        f: impl FnOnce(NativeGraphOutputs) -> Result<(NativeGraphOutputs, T), E>,
-    ) -> Result<(Self, T), E> {
-        let outputs = self.outputs.take().expect("active graph output is live");
-        let (outputs, value) = f(outputs)?;
-        self.outputs = Some(outputs);
-        Ok((self, value))
-    }
-
-    /// Pass the active outputs through a fallible execution step that returns
-    /// them directly.
-    pub fn run_outputs<E>(
-        mut self,
-        f: impl FnOnce(NativeGraphOutputs) -> Result<NativeGraphOutputs, E>,
-    ) -> Result<Self, E> {
-        let outputs = self.outputs.take().expect("active graph output is live");
-        let outputs = f(outputs)?;
-        self.outputs = Some(outputs);
-        Ok(self)
-    }
-
-    /// Publish a completed graph's outputs. Every exported tensor returned
-    /// through this owner retains the physical output arena. Final drop
-    /// recycles it into the same admitted pool.
-    pub fn publish(mut self) -> GraphOutputOwner {
-        let outputs = self.outputs.take().expect("active graph output is live");
-        GraphOutputOwner {
-            claim: Rc::new(GraphOutputClaim {
-                slot_id: self.slot_id,
-                outputs: Some(outputs),
-                claims: std::mem::take(&mut self.claims),
-                floor: self.floor,
-                free: self.free.clone(),
-            }),
-        }
-    }
-}
-
-impl Drop for ActiveGraphOutput {
-    fn drop(&mut self) {
-        let Some(outputs) = self.outputs.take() else {
-            return;
-        };
-        let slot = outputs
-            .recycle()
-            .expect("an active graph output was dropped while exported tensor views were still live");
-        self.free.borrow_mut().push(Claimed {
-            slot_id: self.slot_id,
-            slot,
-            claims: SlotClaims::Committed(std::mem::take(&mut self.claims)),
-            floor: self.floor,
-        });
-    }
-}
-
-impl NativeGraphOutputLease {
-    pub fn domain(&self) -> &ResourceDomainId {
-        &self.domain
-    }
-
-    pub fn activate(
-        &mut self,
-        plan: &NativeGraphPlan,
-    ) -> Result<ActiveGraphOutput, InvariantError> {
-        let LeaseSlot::Free(slot) = std::mem::replace(&mut self.slot, LeaseSlot::Empty) else {
-            panic!("graph output lease is live");
-        };
-        let claims = std::mem::take(&mut self.claims);
-        let outputs = slot.activate(plan).map_err(|error| InvariantError {
-            context: "target graph output",
-            detail: error.to_string(),
-        })?;
-        Ok(ActiveGraphOutput {
-            slot_id: self.slot_id,
-            outputs: Some(outputs),
-            claims,
-            floor: self.floor,
-            free: self.free.clone(),
+impl<S> Lease<S> {
+    fn take(
+        domain: &ResourceDomainId,
+        free: &FreeSlots<S>,
+        kind: ResourceKind,
+    ) -> Result<Self, CapacityError> {
+        let slot = free
+            .borrow_mut()
+            .pop()
+            .ok_or_else(|| CapacityError::new(kind, 1, 0))?;
+        assert!(
+            slot.claims.is_committed(),
+            "a cached slot must be committed before use"
+        );
+        Ok(Self {
+            domain: domain.clone(),
+            slot: Some(slot),
+            free: free.clone(),
         })
     }
 
-    /// Park an activated output back into this empty lease so the lease owns
-    /// its recycling until [`Self::recycle_active`] or drop.
-    pub fn hold(&mut self, mut active: ActiveGraphOutput) {
-        assert!(
-            matches!(self.slot, LeaseSlot::Empty),
-            "graph output lease already holds a slot"
-        );
-        debug_assert!(
-            Rc::ptr_eq(&self.free, &active.free),
-            "active graph output belongs to a different pool"
-        );
-        let outputs = active.outputs.take().expect("active graph output is live");
-        self.slot_id = active.slot_id;
-        self.slot = LeaseSlot::Active(outputs);
-        self.claims = std::mem::take(&mut active.claims);
-        self.floor = active.floor;
-    }
-
-    pub fn active_outputs(&self) -> Option<&NativeGraphOutputs> {
-        match &self.slot {
-            LeaseSlot::Active(outputs) => Some(outputs),
-            LeaseSlot::Free(_) | LeaseSlot::Empty => None,
-        }
-    }
-
-    pub fn is_active(&self) -> bool {
-        matches!(self.slot, LeaseSlot::Active(_))
-    }
-
-    pub fn recycle_active(&mut self) -> Result<(), InvariantError> {
-        let LeaseSlot::Active(outputs) = std::mem::replace(&mut self.slot, LeaseSlot::Empty) else {
-            return Err(InvariantError {
-                context: "target graph output",
-                detail: "output arena is not active".into(),
-            });
-        };
-        self.slot = LeaseSlot::Free(outputs.recycle().map_err(|error| InvariantError {
-            context: "target graph output",
-            detail: error.to_string(),
-        })?);
-        Ok(())
+    fn storage(&self) -> &S {
+        &self.slot.as_ref().expect("lease is live").slot
     }
 }
 
-impl Drop for NativeGraphOutputLease {
+impl<S> Drop for Lease<S> {
     fn drop(&mut self) {
-        let slot = match std::mem::replace(&mut self.slot, LeaseSlot::Empty) {
-            LeaseSlot::Free(slot) => slot,
-            LeaseSlot::Active(outputs) => outputs
-                .recycle()
-                .expect("an active graph output lease was dropped while exported tensor views were still live"),
-            LeaseSlot::Empty => return,
-        };
-        self.free.borrow_mut().push(Claimed {
-            slot_id: self.slot_id,
-            slot,
-            claims: SlotClaims::Committed(std::mem::take(&mut self.claims)),
-            floor: self.floor,
-        });
+        self.free
+            .borrow_mut()
+            .push(self.slot.take().expect("each lease returns exactly once"));
     }
 }
 
-struct GraphOutputClaim {
-    slot_id: u64,
-    outputs: Option<NativeGraphOutputs>,
-    claims: Vec<crate::memory::ledger::Claim>,
-    floor: bool,
-    free: FreeSlots<NativeGraphFamilyOutputSlot>,
-}
+pub struct WorkspaceLease(Lease<Workspace>);
 
-impl Drop for GraphOutputClaim {
-    fn drop(&mut self) {
-        let Some(outputs) = self.outputs.take() else {
-            return;
-        };
-        let slot = outputs
-            .recycle()
-            .expect("a graph output view outlived its last ownership claim");
-        self.free.borrow_mut().push(Claimed {
-            slot_id: self.slot_id,
-            slot,
-            claims: SlotClaims::Committed(std::mem::take(&mut self.claims)),
-            floor: self.floor,
-        });
+impl WorkspaceLease {
+    pub fn domain(&self) -> &ResourceDomainId {
+        &self.0.domain
+    }
+
+    pub(crate) fn region(
+        &self,
+        element: Element,
+        extents: &[u64],
+        byte_offset: u64,
+    ) -> Result<Tensor, TensorError> {
+        self.0
+            .storage()
+            .scratch
+            .region(element, extents, byte_offset)
+    }
+
+    pub(crate) fn upload(
+        &self,
+        element: Element,
+        extents: &[u64],
+        byte_offset: u64,
+    ) -> Result<Tensor, TensorError> {
+        self.0
+            .storage()
+            .upload
+            .region(element, extents, byte_offset)
     }
 }
 
 #[derive(Clone)]
-pub struct GraphOutputOwner {
-    claim: Rc<GraphOutputClaim>,
-}
+pub struct OutputLease(Rc<Lease<Storage>>);
 
-impl GraphOutputOwner {
-    pub fn tensor(&self, result: &WorkflowTensor) -> Option<GraphOutputTensor> {
-        let tensor = self.claim.outputs.as_ref()?.exported(result)?;
-        Some(GraphOutputTensor {
-            tensor,
-            claim: self.claim.clone(),
-        })
+impl OutputLease {
+    pub fn domain(&self) -> &ResourceDomainId {
+        &self.0.domain
+    }
+
+    pub(crate) fn region(
+        &self,
+        element: Element,
+        extents: &[u64],
+        byte_offset: u64,
+    ) -> Result<Tensor, TensorError> {
+        self.0.storage().region(element, extents, byte_offset)
+    }
+
+    pub(crate) fn publish(&self, tensor: Tensor) -> GraphOutputTensor {
+        GraphOutputTensor::with_lease_guard(tensor, self.0.clone())
+    }
+
+    pub(crate) fn publish_selection(
+        &self,
+        packed: Tensor,
+        tokens: Tensor,
+        status: Option<Tensor>,
+    ) -> GraphOutputTensor {
+        let mut result = self.publish(packed);
+        result.selection = Some(DeviceSelection::new(tokens, Column::Status(status)));
+        result
+    }
+
+    pub(crate) fn publish_guesses(
+        &self,
+        packed: Tensor,
+        tokens: Tensor,
+        kinds: Tensor,
+    ) -> GraphOutputTensor {
+        let mut result = self.publish(packed);
+        result.selection = Some(DeviceSelection::new(tokens, Column::GuessKind(kinds)));
+        result
     }
 }
 
-pub struct GraphOutputTensor {
-    // Rust drops fields in declaration order. Release this tensor handle
-    // before the final claim attempts to recycle the output arena.
-    tensor: Tensor,
-    claim: Rc<GraphOutputClaim>,
+#[derive(Clone)]
+enum Column {
+    Status(Option<Tensor>),
+    GuessKind(Tensor),
 }
 
-impl Clone for GraphOutputTensor {
-    fn clone(&self) -> Self {
+#[derive(Clone)]
+struct DeviceSelection {
+    tokens: Tensor,
+    column: Column,
+    packed_ready: Rc<Cell<bool>>,
+}
+
+impl DeviceSelection {
+    fn new(tokens: Tensor, column: Column) -> Self {
+        assert_eq!(tokens.element(), Element::i32(), "optional tokens use signed indices");
+        if let Column::Status(Some(values)) | Column::GuessKind(values) = &column {
+            assert_eq!(values.element(), Element::u32(), "selection metadata uses u32");
+        }
         Self {
-            tensor: self.tensor.clone(),
-            claim: self.claim.clone(),
+            tokens,
+            column,
+            packed_ready: Rc::default(),
         }
     }
+
+    fn packed(&self) -> Result<Vec<u8>, TensorError> {
+        let &[rows] = self.tokens.extents() else {
+            return Err(TensorError::HostIo(
+                "selection tokens must be one-dimensional".into(),
+            ));
+        };
+        let tokens = self.tokens.read_to_host()?;
+        let column = match &self.column {
+            Column::Status(None) => vec![0; tokens.len()],
+            Column::Status(Some(values)) | Column::GuessKind(values) => {
+                if values.extents() != [rows] {
+                    return Err(TensorError::HostIo(
+                        "selection column shape differs from tokens".into(),
+                    ));
+                }
+                values.read_to_host()?
+            }
+        };
+        pack_device_selection_from_slices(rows as usize, &tokens, &column)
+    }
+}
+
+fn pack_device_selection_from_slices(
+    rows: usize,
+    tok_bytes: &[u8],
+    status_bytes: &[u8],
+) -> Result<Vec<u8>, seismic::TensorError> {
+    let expected = (rows as u64).checked_mul(4).ok_or_else(|| {
+        seismic::TensorError::HostIo(format!("selection row count overflow: {rows}"))
+    })?;
+    if tok_bytes.len() as u64 != expected {
+        return Err(seismic::TensorError::HostByteLength {
+            expected,
+            actual: tok_bytes.len() as u64,
+        });
+    }
+    if status_bytes.len() as u64 != expected {
+        return Err(seismic::TensorError::HostByteLength {
+            expected,
+            actual: status_bytes.len() as u64,
+        });
+    }
+    let bytes = rows.checked_mul(8).ok_or_else(|| {
+        seismic::TensorError::HostIo(format!("packed selection size overflows for {rows} rows"))
+    })?;
+    let mut packed = Vec::with_capacity(bytes);
+    for (tc, sc) in tok_bytes.chunks_exact(4).zip(status_bytes.chunks_exact(4)) {
+        let tok_i32 = i32::from_le_bytes([tc[0], tc[1], tc[2], tc[3]]);
+        if tok_i32 < -1 {
+            return Err(TensorError::HostIo(format!("invalid device-selected token {tok_i32}")));
+        }
+        let status_raw = u32::from_le_bytes([sc[0], sc[1], sc[2], sc[3]]);
+        let status_i32 = i32::try_from(status_raw).map_err(|_| {
+            seismic::TensorError::HostIo(format!(
+                "device-selected status {status_raw} exceeds i32::MAX"
+            ))
+        })?;
+        packed.extend_from_slice(&tok_i32.to_le_bytes());
+        packed.extend_from_slice(&status_i32.to_le_bytes());
+    }
+    Ok(packed)
+}
+
+#[derive(Clone)]
+pub struct GraphOutputTensor {
+    // Rust drops fields in declaration order. Release tensor handles
+    // before the final claim attempts to recycle the output arena.
+    tensor: Tensor,
+    selection: Option<DeviceSelection>,
+    claim: Option<Rc<dyn std::any::Any>>,
 }
 
 impl GraphOutputTensor {
+    /// Pure metadata accessor for the logical tensor extents (never triggers
+    /// host transfer or packed-selection materialization).
+    pub fn extents(&self) -> &[u64] {
+        self.tensor.extents()
+    }
+
+    /// Pure metadata accessor for the logical tensor element type (never
+    /// triggers host transfer or packed-selection materialization).
+    pub fn element(&self) -> seismic::Element {
+        self.tensor.element()
+    }
+
+    /// Pure device tensor accessor for non-lazy outputs (or already-materialized
+    /// packed selections). Fails closed on unmaterialized split device
+    /// selections so callers can never silently observe a stale/uninitialized
+    /// pooled packed buffer.
     pub fn tensor(&self) -> &Tensor {
+        assert!(
+            self.selection
+                .as_ref()
+                .is_none_or(|sel| sel.packed_ready.get()),
+            "invariant violated: GraphOutputTensor::tensor() called on unmaterialized device selection; use read_selected_to_host(), device_selection_tokens(), extents(), element(), or packed_tensor()"
+        );
         &self.tensor
+    }
+
+    /// Fallibly materialize the `[rows, 2] i32` packed selection tensor on
+    /// device for consumers of the interleaved layout.
+    /// Propagates any host transfer, length mismatch, or upload error without
+    /// ever marking the packed buffer ready or exposing stale pooled bytes.
+    pub fn packed_tensor(&self) -> Result<&Tensor, seismic::TensorError> {
+        if let Some(sel) = &self.selection {
+            if !sel.packed_ready.get() {
+                let packed = sel.packed()?;
+                let mut dst = self.tensor.clone();
+                dst.write_from_host(&packed)?;
+                sel.packed_ready.set(true);
+            }
+        }
+        Ok(&self.tensor)
+    }
+
+    /// Device-resident `Option<Index<V>>` (`[rows] i32`, `-1` = absent)
+    /// produced directly by `sample_rows`, avoiding any host round-trip when
+    /// consumed by a subsequent whole-resident device step.
+    pub(crate) fn device_selection_tokens(&self) -> Option<&Tensor> {
+        self.selection.as_ref().map(|sel| &sel.tokens)
+    }
+
+    pub(crate) fn read_guesses_to_host(&self) -> Result<Vec<u8>, TensorError> {
+        assert!(!matches!(self.selection.as_ref().map(|s| &s.column), Some(Column::Status(_))),
+            "selection status is not a guess kind");
+        self.read_selected_to_host()
+    }
+
+    /// Read packed `[rows, 2] i32` `(token, status)` selection bytes directly
+    /// to host without writing a packed mirror back to the device.
+    pub fn read_selected_to_host(&self) -> Result<Vec<u8>, seismic::TensorError> {
+        if let Some(sel) = &self.selection {
+            if !sel.packed_ready.get() {
+                return sel.packed();
+            }
+        }
+        self.tensor.read_to_host()
+    }
+
+    /// Whether a split device selection has been materialized onto the packed
+    /// device tensor via host packing (always `false` on whole-resident device
+    /// chains and direct host reads).
+    pub fn is_selection_host_packed(&self) -> bool {
+        self.selection
+            .as_ref()
+            .is_some_and(|sel| sel.packed_ready.get())
+    }
+
+    #[doc(hidden)]
+    pub fn from_device_selection_for_test(packed: Tensor, tokens: Tensor, status: Tensor) -> Self {
+        let mut result = Self::standalone(packed);
+        result.selection = Some(DeviceSelection::new(tokens, Column::Status(Some(status))));
+        result
     }
 
     pub(crate) fn standalone(tensor: Tensor) -> Self {
         Self {
             tensor,
-            claim: Rc::new(GraphOutputClaim {
-                slot_id: 0,
-                outputs: None,
-                claims: Vec::new(),
-                floor: false,
-                free: Rc::new(RefCell::new(Vec::new())),
-            }),
+            selection: None,
+            claim: None,
         }
+    }
+
+    pub(crate) fn with_lease_guard(tensor: Tensor, guard: Rc<dyn std::any::Any>) -> Self {
+        Self {
+            tensor,
+            selection: None,
+            claim: Some(guard),
+        }
+    }
+
+    pub(crate) fn with_device_selection(
+        packed: Tensor,
+        tokens: Tensor,
+        status: Tensor,
+        guard: Rc<dyn std::any::Any>,
+    ) -> Self {
+        let mut result = Self::with_lease_guard(packed, guard);
+        result.selection = Some(DeviceSelection::new(tokens, Column::Status(Some(status))));
+        result
     }
 
     #[cfg(test)]
@@ -1285,16 +1272,33 @@ impl GraphOutputTensor {
     }
 
     pub fn slice_leading(&self, start: u64, end: u64) -> Result<Self, seismic::TensorError> {
+        let selection = match &self.selection {
+            Some(sel) => Some(DeviceSelection {
+                tokens: sel.tokens.slice_leading(start, end)?,
+                column: match &sel.column {
+                    Column::Status(status) => Column::Status(
+                        status
+                            .as_ref()
+                            .map(|values| values.slice_leading(start, end))
+                            .transpose()?,
+                    ),
+                    Column::GuessKind(kinds) => Column::GuessKind(kinds.slice_leading(start, end)?),
+                },
+                packed_ready: if sel.packed_ready.get() {
+                    Rc::clone(&sel.packed_ready)
+                } else {
+                    Rc::new(std::cell::Cell::new(false))
+                },
+            }),
+            None => None,
+        };
         Ok(Self {
             tensor: self.tensor.slice_leading(start, end)?,
+            selection,
             claim: self.claim.clone(),
         })
     }
 }
-
-pub type TargetGraphPool = NativeGraphPool;
-pub type TargetGraphWorkspaceLease = NativeGraphWorkspaceLease;
-pub type TargetGraphOutputLease = NativeGraphOutputLease;
 
 #[cfg(test)]
 mod tests {
@@ -1313,218 +1317,198 @@ mod tests {
     /// held on the ledger.
     #[test]
     fn a_freed_slots_claim_is_released_with_it() {
-        use crate::memory::{ClaimDemand, ledger::{CommittedKind, DeviceLedgers, Ledgers}};
-        let catalog = seismic::Devices::discover(&[]).expect("devices are discovered");
-        let device = crate::test_support::open_backend(&catalog, seismic::BackendName::Cpu).expect("the CPU backend opens");
-        let shape = std::sync::Arc::new(crate::memory::ledger::LoadShape { stores: Vec::new() });
-        let (ledgers, _) = DeviceLedgers::open_in(&Ledgers::new(), &device, shape)
-            .read_scripted(crate::memory::supply::Reading::device(8 << 30, 8 << 30, crate::domain::fixtures::NO_LAG));
-        let held = ledgers.changes().change(|keeping| ledgers.claim(&keeping.claims(), &device, CommittedKind::GroupClass, ClaimDemand { device: 1 << 20, ..Default::default() })).expect("room");
-        let slot = super::Claimed::allocate(&device, held, |_| Ok::<_, ()>(())).expect("made");
-        assert_eq!(ledgers.device().estimate().committed(), 1 << 20, "the freed slot's claim is held until its release");
-        assert_eq!(slot.release(|()| 0), 0);
-        assert_eq!(ledgers.device().estimate().committed(), 0, "the released slot's claim is gone");
-    }
-
-    /// Dropping an `ActiveGraphOutput` without publishing or parking it back
-    /// into a lease recycles the physical output slot directly to its pool.
-    #[test]
-    fn dropping_active_graph_output_returns_slot_to_pool() {
+        use crate::memory::{
+            ClaimDemand,
+            ledger::{CommittedKind, DeviceLedgers, Ledgers},
+        };
         let catalog = seismic::Devices::discover(&[]).expect("devices are discovered");
         let device = crate::test_support::open_backend(&catalog, seismic::BackendName::Cpu)
             .expect("the CPU backend opens");
-        let implementation = magnitude_kernels::selection_notice::native_implementation(&device)
-            .expect("selection_notice implementation")
-            .expect("CPU supports selection_notice");
-        let copy = magnitude_kernels::selection_notice::native_for_device(
-            &device,
-            &implementation
-                .default_specialization(&seismic::NativeSpecialization::new())
-                .expect("default specialization"),
-        )
-        .expect("selection_notice compiles");
-        let mut graph = device.native_graph();
-        let src = graph.port(seismic::Element::i32(), &[2, 2]).expect("src port");
-        let mut dst = graph
-            .local_for(&copy, "notice", &[("M", 2)])
-            .expect("dst local");
-        graph
-            .enqueue(
-                &copy,
-                magnitude_kernels::selection_notice::WorkflowArgs {
-                    selection: src.tensor().into(),
-                    notice: dst.tensor_mut().into(),
-                },
-            )
-            .expect("enqueue");
-        graph.export(dst.tensor()).expect("export");
-        let plan = graph.seal().expect("seal");
-        let family = seismic::NativeGraphFamily::new(&[plan.clone()], 0).expect("family");
-        let charges = seismic::Charges::tally(&device);
-        let arena = seismic::NativeExecutionArena::new(&charges, family.workspace_bytes().max(1))
-            .expect("arena");
-        let charge = crate::NativeGraphCharge {
-            activations: 1,
-            output_slots: 1,
-            workspace_bytes: family.workspace_bytes(),
-            sync_bytes: family.sync_bytes(),
-            output_bytes: family.output_bytes(),
-            upload_regions: crate::planning::serial_upload_regions(family.upload_bytes()),
-            mirrors_upload: family.mirrors_upload(),
-            committed_bytes: 0,
-            graphs: family.graphs(),
-        };
-        let pool = super::NativeGraphPool::new(
-            crate::ResourceDomainId::new("test").expect("domain"),
-            &family,
-            &charge,
-            &arena,
-            &charges,
-            super::Outputs::Host,
-            1,
-        )
-        .expect("pool");
-        assert_eq!(pool.available_output(), 1);
-        let mut lease = pool.acquire_output().expect("acquire output");
-        assert_eq!(pool.available_output(), 0);
-        let active = lease.activate(&plan).expect("activate");
-        assert_eq!(pool.available_output(), 0);
-        drop(active);
-        assert_eq!(
-            pool.available_output(),
-            1,
-            "dropping ActiveGraphOutput recycles the slot to the pool"
+        let shape = std::sync::Arc::new(crate::memory::ledger::LoadShape { stores: Vec::new() });
+        let (ledgers, _) = DeviceLedgers::open_in(&Ledgers::new(), &device, shape).read_scripted(
+            crate::memory::supply::Reading::device(
+                8 << 30,
+                8 << 30,
+                crate::domain::fixtures::NO_LAG,
+            ),
         );
-        drop(lease);
+        let held = ledgers
+            .changes()
+            .change(|keeping| {
+                ledgers.claim(
+                    &keeping.claims(),
+                    &device,
+                    CommittedKind::GroupClass,
+                    ClaimDemand {
+                        device: 1 << 20,
+                        ..Default::default()
+                    },
+                )
+            })
+            .expect("room");
+        let slot = super::Claimed::allocate(&device, held, |_| Ok::<_, ()>(())).expect("made");
         assert_eq!(
-            pool.available_output(),
-            1,
-            "dropping the emptied lease does not double-return"
+            ledgers.device().estimate().committed(),
+            1 << 20,
+            "the freed slot's claim is held until its release"
+        );
+        assert_eq!(slot.release(|()| 0), 0);
+        assert_eq!(
+            ledgers.device().estimate().committed(),
+            0,
+            "the released slot's claim is gone"
         );
     }
 
-    /// Near-cap discrete (`mirrors_upload = true`) and UMA (`mirrors_upload = false`)
-    /// planner charges match actual runtime `NativeGraphPool`, `VisionGraphPool`,
-    /// and ledger claims for recorded upload regions, activation growth, and
-    /// vision slot growth.
     #[test]
-    fn native_and_vision_slot_growth_demands_match_runtime_upload_regions() {
-        use crate::memory::{ClaimDemand, ledger::{CommittedKind, DeviceLedgers, Ledgers, LoadShape}};
-
-        let catalog = seismic::Devices::discover(&[]).expect("devices are discovered");
-        let device = crate::test_support::open_backend(&catalog, seismic::BackendName::Cpu)
-            .expect("CPU backend opens");
+    fn views_and_submissions_retain_their_output_until_both_retire() {
+        let catalog = seismic::Devices::discover(&[]).unwrap();
+        let device =
+            crate::test_support::open_backend(&catalog, seismic::BackendName::Cpu).unwrap();
         let charges = seismic::Charges::tally(&device);
-
-        // Compile a minimal graph with a non-zero external input (`upload_bytes > 0`)
-        // to drive real `NativeGraphFamily`, `NativeGraphPool`, and `VisionGraphPool`.
-        let implementation = magnitude_kernels::selection_notice::native_implementation(&device)
-            .expect("selection_notice implementation")
-            .expect("CPU supports selection_notice");
-        let copy = magnitude_kernels::selection_notice::native_for_device(
-            &device,
-            &implementation
-                .default_specialization(&seismic::NativeSpecialization::new())
-                .expect("default specialization"),
-        )
-        .expect("selection_notice compiles");
-        const M: u64 = 262_144;
-        let mut graph = device.native_graph();
-        let src = graph
-            .input_for(&copy, "selection", &[("M", M)])
-            .expect("src upload input");
-        let mut dst = graph
-            .local_for(&copy, "notice", &[("M", M)])
-            .expect("dst local");
-        graph
-            .enqueue(
-                &copy,
-                magnitude_kernels::selection_notice::WorkflowArgs {
-                    selection: src.tensor().into(),
-                    notice: dst.tensor_mut().into(),
-                },
-            )
-            .expect("enqueue");
-        graph.export(dst.tensor()).expect("export");
-        let plan = graph.seal().expect("seal");
-        let family = seismic::NativeGraphFamily::new(&[plan], 0).expect("family");
-        let upload_bytes = family.upload_bytes();
-        assert!(upload_bytes > 0, "fixture must exercise non-zero UploadRegion bytes");
-
-        let regions = crate::planning::serial_upload_regions(upload_bytes);
-        let arena = seismic::NativeExecutionArena::new(&charges, family.workspace_bytes().max(1))
-            .expect("arena");
-        let base_charge = crate::NativeGraphCharge {
-            activations: 1,
-            output_slots: 1,
-            workspace_bytes: family.workspace_bytes(),
-            sync_bytes: family.sync_bytes(),
-            output_bytes: family.output_bytes(),
-            upload_regions: regions.clone(),
-            mirrors_upload: family.mirrors_upload(),
-            committed_bytes: 0,
-            graphs: family.graphs(),
-        };
-
-        // 1. Runtime `NativeGraphPool` growth (`1 -> 3` activations) vs planner
-        //    `NativeGraphCharge::growth_demand` + actual runtime `Charges` tally.
-        let pool = super::NativeGraphPool::new(
-            crate::ResourceDomainId::new("test").expect("domain"),
-            &family,
-            &base_charge,
-            &arena,
+        let pool = super::SlotPool::new_host_for_test(
+            crate::ResourceDomainId::new("output").unwrap(),
+            super::ProgramStorage {
+                workspace: 16,
+                upload: 16,
+                output: 32,
+            },
             &charges,
-            super::Outputs::Host,
-            1,
         )
-        .expect("pool");
-        let floor = crate::GraphSlots { activations: 1, output: 1 };
-        let grown = crate::GraphSlots { activations: 3, output: 3 };
-        let pool_growth_demand = pool.hold_demand(grown).expect("hold_demand");
-        let (planner_growth_demand, _) = base_charge.growth_demand(floor, grown).expect("growth_demand");
-        assert_eq!(pool_growth_demand, planner_growth_demand);
+        .unwrap();
+        let workspace = pool.acquire_workspace().unwrap();
+        let map = workspace.upload(seismic::Element::i32(), &[3], 4).unwrap();
+        let scratch = workspace.region(seismic::Element::i32(), &[4], 0).unwrap();
+        assert!(!map.shares_allocation(&scratch));
+        assert!(workspace.upload(seismic::Element::i32(), &[4], 4).is_err());
+        drop((map, scratch, workspace));
+        assert_eq!(pool.available_workspace(), 1);
 
-        let footprint_uma = family
-            .upload_footprint(&regions)
-            .expect("UMA upload footprint");
-        assert_eq!(
-            footprint_uma,
-            seismic::UploadRegionFootprint {
-                upload: upload_bytes,
-                device: 0,
-            }
+        let submitted = pool.acquire_output().unwrap();
+        let result = submitted.publish(
+            submitted
+                .region(seismic::Element::i32(), &[4, 2], 0)
+                .unwrap(),
         );
+        let view = result.slice_leading(1, 3).unwrap();
+        drop(result);
+        drop(submitted);
+        assert!(pool.acquire_output().is_err());
+        drop(view);
+        assert_eq!(pool.available_output(), 1);
+
+        let submitted = pool.acquire_output().unwrap();
+        let result = submitted.publish(
+            submitted
+                .region(seismic::Element::i32(), &[4, 2], 0)
+                .unwrap(),
+        );
+        drop(result);
+        assert!(pool.acquire_output().is_err());
+        drop(submitted);
+        assert_eq!(pool.available_output(), 1);
+    }
+
+    #[test]
+    fn planned_growth_matches_ordinary_and_vision_slot_storage() {
+        use crate::memory::{
+            ClaimDemand,
+            ledger::{CommittedKind, DeviceLedgers, Ledgers, LoadShape},
+        };
+        let catalog = seismic::Devices::discover(&[]).unwrap();
+        let device =
+            crate::test_support::open_backend(&catalog, seismic::BackendName::Cpu).unwrap();
+        let charges = seismic::Charges::tally(&device);
+        const M: u64 = 262_144;
+        let storage = super::ProgramStorage {
+            workspace: M,
+            upload: M * 8,
+            output: M * 4,
+        };
+        let floor = crate::GraphSlots {
+            activations: 1,
+            output: 1,
+        };
+        let grown = crate::GraphSlots {
+            activations: 3,
+            output: 3,
+        };
+        let base_charge = crate::SlotCharge::serial(storage, Default::default(), floor).unwrap();
+        assert!(base_charge.admits(storage, super::Outputs::Device));
+        for different in [
+            super::ProgramStorage {
+                workspace: storage.workspace + 4,
+                ..storage
+            },
+            super::ProgramStorage {
+                output: storage.output + 4,
+                ..storage
+            },
+            super::ProgramStorage {
+                upload: storage.upload + 4,
+                ..storage
+            },
+        ] {
+            assert!(!base_charge.admits(different, super::Outputs::Device));
+        }
+        let pool = super::SlotPool::new(
+            crate::ResourceDomainId::new("test").unwrap(),
+            storage,
+            floor,
+            &charges,
+            super::Outputs::Device,
+        )
+        .unwrap();
+        let pool_growth_demand = pool.hold_demand(grown).unwrap();
+        let (planner_growth_demand, _) = base_charge.growth_demand(floor, grown).unwrap();
+        assert_eq!(pool_growth_demand, planner_growth_demand);
         assert_eq!(
             pool_growth_demand,
             ClaimDemand {
-                device: 2 * family.sync_bytes() + 2 * family.output_bytes(),
-                upload: 2 * upload_bytes,
+                device: 2 * (storage.workspace + storage.output),
+                upload: 2 * storage.upload,
                 ..Default::default()
             }
         );
 
-        // Near-cap runtime `DeviceLedgers` admission for UMA (`mirrors_upload = false`):
+        // Near-cap runtime `DeviceLedgers` admission for UMA:
         // passes at exact cap, refuses 1 byte short, and matches `pool.committed_bytes()`.
         let pre_pool_committed = pool.committed_bytes().unwrap();
         let cap = pool_growth_demand.checked_bytes().unwrap();
         let shape = std::sync::Arc::new(LoadShape { stores: Vec::new() });
         let (tight_ledgers, _) = DeviceLedgers::open_in(&Ledgers::new(), &device, shape.clone())
-            .read_scripted(crate::memory::supply::Reading::device(cap - 1, cap - 1, crate::domain::fixtures::NO_LAG));
+            .read_scripted(crate::memory::supply::Reading::device(
+                cap - 1,
+                cap - 1,
+                crate::domain::fixtures::NO_LAG,
+            ));
         assert!(
             tight_ledgers
                 .changes()
                 .change(|keeping| {
-                    tight_ledgers.claim(&keeping.claims(), &device, CommittedKind::GroupClass, pool_growth_demand)
+                    tight_ledgers.claim(
+                        &keeping.claims(),
+                        &device,
+                        CommittedKind::GroupClass,
+                        pool_growth_demand,
+                    )
                 })
                 .is_err(),
             "near-cap ledger must refuse 1 byte below UMA activation growth"
         );
-        let (exact_ledgers, _) = DeviceLedgers::open_in(&Ledgers::new(), &device, shape)
-            .read_scripted(crate::memory::supply::Reading::device(cap, cap, crate::domain::fixtures::NO_LAG));
+        let (exact_ledgers, _) =
+            DeviceLedgers::open_in(&Ledgers::new(), &device, shape).read_scripted(
+                crate::memory::supply::Reading::device(cap, cap, crate::domain::fixtures::NO_LAG),
+            );
         let held_growth = exact_ledgers
             .changes()
             .change(|keeping| {
-                exact_ledgers.claim(&keeping.claims(), &device, CommittedKind::GroupClass, pool_growth_demand)
+                exact_ledgers.claim(
+                    &keeping.claims(),
+                    &device,
+                    CommittedKind::GroupClass,
+                    pool_growth_demand,
+                )
             })
             .expect("exact UMA cap must admit activation growth");
         assert_eq!(exact_ledgers.device().estimate().committed(), cap);
@@ -1533,31 +1517,12 @@ mod tests {
         drop(held_growth);
         assert_eq!(exact_ledgers.device().estimate().committed(), 0);
 
-        // 2. Runtime `VisionGraphPool` slot growth (`activation_demand` +
-        //    actual `grow_activation` runtime charges) vs `NativeGraphCharge`
-        //    + discrete CUDA mirror check.
-        let vision_pool = super::VisionGraphPool::new(
-            crate::ResourceDomainId::new("vision").expect("domain"),
-            [(M, &family)],
+        let vision_pool = super::VisionPool::new(
+            crate::ResourceDomainId::new("vision").unwrap(),
+            [(M, storage)],
         );
-        let expected_vision_uma = ClaimDemand {
-            device: family.workspace_bytes() + family.sync_bytes() + footprint_uma.device,
-            upload: footprint_uma.upload,
-            ..Default::default()
-        };
-        let vision_uma_demand = vision_pool.activation_demand(M).expect("vision activation_demand");
-        assert_eq!(vision_uma_demand, expected_vision_uma);
-        assert_eq!(
-            vision_uma_demand,
-            base_charge
-                .activation_demand()
-                .unwrap()
-                .checked_plus(ClaimDemand {
-                    device: family.workspace_bytes(),
-                    ..Default::default()
-                })
-                .unwrap()
-        );
+        let vision_uma_demand = vision_pool.activation_demand(M).unwrap();
+        assert_eq!(vision_uma_demand, base_charge.activation);
         let vision_cap = vision_uma_demand.checked_bytes().unwrap();
         let shape = std::sync::Arc::new(LoadShape { stores: Vec::new() });
         let (vision_tight, _) = DeviceLedgers::open_in(&Ledgers::new(), &device, shape.clone())
@@ -1570,7 +1535,12 @@ mod tests {
             vision_tight
                 .changes()
                 .change(|keeping| {
-                    vision_tight.claim(&keeping.claims(), &device, CommittedKind::Component, vision_uma_demand)
+                    vision_tight.claim(
+                        &keeping.claims(),
+                        &device,
+                        CommittedKind::Component,
+                        vision_uma_demand,
+                    )
                 })
                 .is_err(),
             "near-cap ledger must refuse 1 byte below vision slot growth"
@@ -1584,44 +1554,36 @@ mod tests {
         let held_vision = vision_exact
             .changes()
             .change(|keeping| {
-                vision_exact.claim(&keeping.claims(), &device, CommittedKind::Component, vision_uma_demand)
+                vision_exact.claim(
+                    &keeping.claims(),
+                    &device,
+                    CommittedKind::Component,
+                    vision_uma_demand,
+                )
             })
             .expect("exact UMA cap must admit vision slot growth");
         assert_eq!(vision_exact.device().estimate().committed(), vision_cap);
         match vision_pool.grow_activation(&device, M, held_vision) {
             Ok(()) => {}
-            Err(super::VisionGrowth::Class(e)) => panic!("vision_pool.grow_activation Class error: {e}"),
-            Err(super::VisionGrowth::Device(e)) => panic!("vision_pool.grow_activation Device error: {e}"),
+            Err(super::VisionGrowth::Class(e)) => {
+                panic!("vision_pool.grow_activation Class error: {e}")
+            }
+            Err(super::VisionGrowth::Device(e)) => {
+                panic!("vision_pool.grow_activation Device error: {e}")
+            }
         }
         assert_eq!(vision_pool.committed_bytes().unwrap(), vision_cap);
 
-        // Discrete CUDA (`mirrors_upload = true`) counterparts: `UploadRegionFootprint`
-        // counts BOTH `upload` (HostRam `Contract::Upload`) AND `device` mirror
-        // (`Contract::DeviceOnly`) on recorded regions, activation growth, and
-        // vision slot growth.
-        let mirrored_fp = seismic::UploadRegionFootprint::of(&regions, true).unwrap();
+        let head = crate::SlotCharge::head(storage, Default::default(), floor).unwrap();
+        assert!(head.admits(storage, super::Outputs::Host));
+        assert!(!head.admits(storage, super::Outputs::Device));
+        let (growth, _) = head.growth_demand(floor, grown).unwrap();
         assert_eq!(
-            mirrored_fp,
-            seismic::UploadRegionFootprint {
-                upload: upload_bytes,
-                device: upload_bytes,
-            }
-        );
-        let mirrored_charge = base_charge.with_mirrors_upload(true).unwrap();
-        let (mirrored_growth, _) = mirrored_charge.growth_demand(floor, grown).unwrap();
-        assert_eq!(
-            mirrored_growth,
+            growth,
             ClaimDemand {
-                device: 2 * (family.sync_bytes() + upload_bytes) + 2 * family.output_bytes(),
-                upload: 2 * upload_bytes,
-                ..Default::default()
-            }
-        );
-        assert_eq!(
-            mirrored_charge.activation_demand().unwrap(),
-            ClaimDemand {
-                device: family.sync_bytes() + upload_bytes,
-                upload: upload_bytes,
+                device: 2 * storage.workspace,
+                upload: 2 * storage.upload,
+                shared: 2 * storage.output,
                 ..Default::default()
             }
         );

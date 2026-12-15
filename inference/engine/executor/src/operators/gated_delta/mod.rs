@@ -3,8 +3,6 @@
 //! the `kimi_delta_*` entries): the forms the recurrent entries implement,
 //! their weight roles and program binding.
 
-pub(crate) mod graph;
-
 use super::{PlanError, WeightPush};
 use crate::{RecurrentBinding, RecurrentForm};
 use magnitude_family_contracts::{
@@ -230,6 +228,10 @@ pub(super) fn binding(
     Ok(RecurrentBinding {
         key_heads: operator.key_heads,
         value_heads: operator.value_heads,
+        grouped: matches!(
+            operator.head_mapping,
+            magnitude_family_contracts::RecurrentHeadMapping::Grouped
+        ),
         width: operator.width,
         convolution_width: operator.convolution_width,
         decay_width: operator.decay_width(),

@@ -20,17 +20,17 @@
 //!    copy-engine depth with `Reuse`-ranked promotions into the permanent bank,
 //!    with reserve sizing from the decode miss curve.
 
+use crate::experts::layout::PlacementRow;
 use super::Shared;
 use super::core::Core;
 use crate::assessment::TierCopyCosts;
-use crate::experts::copies::{BatchItem, Run, Signal, TransferPriority};
+use crate::experts::copies::{BatchItem, CopyFailure, CopyTicket, Run, Signal, TransferPriority};
 use crate::experts::directory::{BankRecord, HostRecord, MissCurve, Point};
 use crate::experts::interest::{Act, Admit, Class, Ledger, Read as ReadState, Scheduled};
-use crate::experts::map::stage_word;
+use crate::experts::map::{STAGE_UNSTAGED, stage_word};
 use crate::experts::staging::Staged;
 use crate::experts::watcher::Step;
 use magnitude_cost_model::{PathAdmission, PathKind};
-use magnitude_kernels::constants::{MAP_STAGE, MAP_WORDS};
 use seismic_io::FabricHorizon;
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -82,13 +82,26 @@ pub(super) struct LinkMover {
     /// Issue timestamps of in-flight opportunistic staging copies `(group, slot) -> (target_step, issued_at)`
     /// so `settle` can report landed link-staged hints to `NameLedger::link_landed`.
     stage_issued: HashMap<(usize, usize), (Step, Instant)>,
+    /// Live non-zero `MAP_STAGE` marks `(rep, expert) -> (stack_layer, target_step)`
+    /// written by `post_stage`. Explicitly cleared to `STAGE_UNSTAGED` (`0`) once
+    /// `(target_step, stack_layer)` is served so a stale 16-bit step tag can never
+    /// collide after 65,536 steps (ABA wraparound).
+    live_stage_marks: HashMap<(usize, usize), (usize, Step)>,
+    /// In-flight Copy-Engine batches carrying `MAP_STAGE = 0` clear signals for
+    /// mirrored maps, reaped via `copier.copies.take_completed(batch)`.
+    stage_clear_batches: Vec<CopyTicket>,
     /// Total opportunistic staging transfers landed (for one-time activation telemetry log).
     staged_total: u64,
 }
 
 impl LinkMover {
     pub(super) fn new() -> Self {
-        Self { stage_issued: HashMap::new(), staged_total: 0 }
+        Self {
+            stage_issued: HashMap::new(),
+            live_stage_marks: HashMap::new(),
+            stage_clear_batches: Vec::new(),
+            staged_total: 0,
+        }
     }
 
     /// Settle every completed write-back, permanent promotion, and opportunistic
@@ -100,10 +113,12 @@ impl LinkMover {
         let copy = line(core, shared);
         let bytes = record_bytes(core);
 
+        // Failed submissions still own both endpoints. Leave the directory's
+        // source hold and destination reservation intact unless no DMA began.
         // 1. Write-backs completed (settled unconditionally even if link
         //    telemetry is unavailable so `directory.moving()` always drains).
         for (group, record, batch) in core.directory.backing() {
-            match copier.copies.completed(batch) {
+            match copier.copies.take_completed(batch) {
                 Ok(false) => {}
                 Ok(true) => {
                     core.directory.written_back(group, record, true);
@@ -113,7 +128,9 @@ impl LinkMover {
                     moved = true;
                 }
                 Err(error) => {
-                    core.directory.written_back(group, record, false);
+                    if matches!(error, CopyFailure::Refused(_)) {
+                        core.directory.written_back(group, record, false);
+                    }
                     shared.end_serving(format!("a release's write-back into the host tier: {error}"));
                     moved = true;
                 }
@@ -123,11 +140,13 @@ impl LinkMover {
         // 2. Permanent promotions completed.
         let mut completed = Vec::new();
         for (group, record, batch) in core.directory.copying() {
-            match copier.copies.completed(batch) {
+            match copier.copies.take_completed(batch) {
                 Ok(false) => {}
                 Ok(true) => completed.push((group, record)),
                 Err(error) => {
-                    core.directory.unpromoted(group, record);
+                    if matches!(error, CopyFailure::Refused(_)) {
+                        core.directory.unpromoted(group, record);
+                    }
                     shared.end_serving(format!("a promotion's copy into the bank: {error}"));
                     moved = true;
                 }
@@ -152,7 +171,7 @@ impl LinkMover {
         let mut staged_count = 0usize;
         let now = Instant::now();
         for (group, slot, batch) in core.directory.staging_copying() {
-            match copier.copies.completed(batch) {
+            match copier.copies.take_completed(batch) {
                 Ok(false) => {}
                 Ok(true) => {
                     let (stack, expert) = core.directory.staged_landed(group, slot);
@@ -167,7 +186,9 @@ impl LinkMover {
                 }
                 Err(error) => {
                     self.stage_issued.remove(&(group, slot));
-                    core.directory.unstage(group, slot);
+                    if matches!(error, CopyFailure::Refused(_)) {
+                        core.directory.unstage(group, slot);
+                    }
                     shared.end_serving(format!("an opportunistic staging copy into the bank: {error}"));
                     moved = true;
                 }
@@ -187,7 +208,7 @@ impl LinkMover {
                 tracing::info!(
                     staged_count,
                     staged_bytes,
-                    "LinkMover async DMA staging ring active (MAP_STAGE)"
+                    "LinkMover async DMA staging ring active (PlacementRow::STAGE)"
                 );
             }
         }
@@ -196,6 +217,88 @@ impl LinkMover {
         //    deferred demand landings, and landed staging slots no longer pinned
         //    by any joined demand consumer in `ExpertTransport`.
         moved |= Self::drain_directory(core, shared, progress);
+
+        // 5. Reap completed `MAP_STAGE` clear batches and explicitly clear any
+        //    retired `MAP_STAGE` marks once `(target_step, layer)` is served so
+        //    stale 16-bit step tags can never ABA-collide 65,536 steps later.
+        moved |= self.clear_retired_stage_marks(core, shared, copier, progress);
+        moved
+    }
+
+    fn clear_retired_stage_marks(
+        &mut self,
+        core: &Core,
+        shared: &Shared,
+        copier: &Copier,
+        progress: Point,
+    ) -> bool {
+        let mut moved = false;
+        let mut remaining_batches = Vec::with_capacity(self.stage_clear_batches.len());
+        for batch in self.stage_clear_batches.drain(..) {
+            match copier.copies.take_completed(batch) {
+                Ok(false) => remaining_batches.push(batch),
+                Ok(true) => moved = true,
+                Err(error) => {
+                    shared.end_serving(format!("clearing retired PlacementRow::STAGE signals: {error}"));
+                    moved = true;
+                }
+            }
+        }
+        self.stage_clear_batches = remaining_batches;
+        if self.live_stage_marks.is_empty() {
+            return moved;
+        }
+        let in_flight: HashSet<(usize, usize)> = core
+            .directory
+            .staging_copying()
+            .into_iter()
+            .filter_map(|(group, slot, _)| match core.directory.bank_record(group, slot) {
+                Some(crate::experts::records::Record::Staging { staged: (layer, expert), .. }) => {
+                    Some((core.stack_rep(layer), expert))
+                }
+                _ => None,
+            })
+            .collect();
+        let mut host_cleared = Vec::new();
+        let mut mirrored_keys = Vec::new();
+        let mut mirrored_signals = Vec::new();
+        for (&(rep, expert), &(layer, target_step)) in &self.live_stage_marks {
+            if in_flight.contains(&(rep, expert)) || !core.steps.step_served(target_step, layer, progress) {
+                continue;
+            }
+            let map = &core.layers[rep].map;
+            if map.has_device_mirror() {
+                mirrored_keys.push((rep, expert));
+                mirrored_signals.push(BatchItem::Signal(Signal {
+                    word: map.signal_tensor().clone(),
+                    index: (expert as u64) * PlacementRow::WORDS + PlacementRow::STAGE,
+                    value: STAGE_UNSTAGED,
+                }));
+            } else {
+                map.clear_stage_host(expert);
+                host_cleared.push((rep, expert));
+                moved = true;
+            }
+        }
+        for key in host_cleared {
+            self.live_stage_marks.remove(&key);
+        }
+        if !mirrored_signals.is_empty() {
+            match copier.copies.post_items_within(usize::MAX, TransferPriority::WriteBack, || (mirrored_signals, ())) {
+                Ok(Some(((), batch))) => {
+                    self.stage_clear_batches.push(batch);
+                    for key in mirrored_keys {
+                        self.live_stage_marks.remove(&key);
+                    }
+                    moved = true;
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    shared.end_serving(format!("posting retired PlacementRow::STAGE clear signals: {error}"));
+                    moved = true;
+                }
+            }
+        }
         moved
     }
 
@@ -262,7 +365,9 @@ impl LinkMover {
         let bytes = record_bytes(core);
         let mut moved = false;
         for back @ (group, record, ..) in backs {
-            let base_depth = copy.as_ref().map_or(1, |copy| copy.depth(bytes[group]));
+            // A release before calibration still owns one record. No rate
+            // is inferred to authorize additional overlapping transfers.
+            let base_depth = copy.as_ref().map_or(1, |copy| copy.back_depth(bytes[group]));
             let depth = permanent_post_depth(base_depth, copier.copies.flight(), core.directory.staging_copying().len());
             match post_back(core, copier, depth, back) {
                 Ok(true) => moved = true,
@@ -310,7 +415,7 @@ impl LinkMover {
             return moved;
         };
         let bytes = record_bytes(core);
-        let admission = shared.telemetry.link_admission(Some(copy.transfer));
+        let admission = shared.telemetry.link_admission(copy.transfer);
 
         // Priority 1: Write-backs (free bank records promotions/leases wait for).
         // Depth excludes in-flight opportunistic `Stage` batches so already-
@@ -419,24 +524,27 @@ impl LinkMover {
         });
 
         let layers = core.layers.len();
-        // Span the remaining shared idle compute window across the active burst
-        // (`0.0` whenever Link or shared HostMemory binds), plus any live
-        // Phase-B NVMe-wait window (`pending_file_bytes / B_drive`) where
-        // `DecodeReactor` is blocked on storage I/O and the PCIe link is idle.
+        // Count the measured service window of this bank's oldest live
+        // ticket once. Elapsed time, shared-memory contention and issued
+        // work consume slack, even if the watcher visits multiple groups.
         let remaining_layers = layers.saturating_sub(progress.layer.saturating_add(1)).max(1);
         let c_window = admission.shared_idle_window(remaining_layers, layers);
-        let file_wait = seismic_io::global_plane().active_demand_phase(seismic_io::LINK_STORAGE_NVME);
-        let nvme_wait_slack = file_wait
-            .map(|phase| {
-                shared
-                    .read_line()
-                    .map(|drive| drive.transfer_seconds(phase.pending_bytes as f64))
-                    .unwrap_or(phase.estimated_wait_s)
-            })
-            .unwrap_or(0.0);
+        let file_wait = shared.landing_waits.oldest().filter(|_| !admission.host_memory_binds());
+        let nvme_wait_slack = file_wait.and_then(|phase| {
+            let drive = shared.read_line().or_else(|| shared.telemetry.line())?;
+            Some((drive.transfer_seconds(phase.bytes as f64) - phase.submitted.elapsed().as_secs_f64()).max(0.0))
+        }).unwrap_or(0.0);
         let active_idle_window = c_window.max(nvme_wait_slack);
         let draft_idle = ledger.draft_window_remaining(Instant::now());
         let wanted_all = ledger.wanted();
+        let queued_on_link = core.directory.copying().into_iter()
+            .map(|(g, _, _)| copy.transfer.transfer_seconds(bytes[g] as f64))
+            .chain(core.directory.staging_copying().into_iter()
+                .map(|(g, _, _)| copy.transfer.transfer_seconds(bytes[g] as f64)))
+            .chain(core.directory.backing().into_iter()
+                .map(|(g, _, _)| copy.back.transfer_seconds(bytes[g] as f64)))
+            .sum();
+        let idle = Cell::new(FabricHorizon::new(active_idle_window, draft_idle, queued_on_link));
 
         for group in 0..core.groups.len() {
             let ring_half = core.directory.stage_ring_half(group);
@@ -453,10 +561,6 @@ impl LinkMover {
             // `copy.depth`) so all hints for `l+1..=l+HINT_LEADS` stream back-
             // to-back at PCIe line rate without per-pair host wakeups.
             let stage_depth = copy.depth(record_bytes).max(ring_half);
-            let queued_batches = core.directory.copying().len() + core.directory.backing().len() + core.directory.staging_copying().len();
-            let queued_on_link = queued_batches as f64 * copy.transfer.transfer_seconds(record_bytes as f64);
-            let idle = Cell::new(FabricHorizon::new(active_idle_window, draft_idle, queued_on_link));
-
             // Gather wanted experts in `group` plus any currently-copying staging
             // experts (so fallen/passed unbegun staging batches can be cancelled).
             let mut candidates: Vec<Staged> = wanted_all
@@ -552,7 +656,7 @@ impl LinkMover {
                                 continue;
                             };
                             let priority = TransferPriority::Stage { step: target_step, layer, p };
-                            match post_stage(core, shared, copier, stage_depth, priority, group, slot, target_step, dir_staged) {
+                            match self.post_stage(core, shared, copier, stage_depth, priority, group, slot, target_step, dir_staged) {
                                 Ok(Some((tier, ticket))) => {
                                     self.stage_issued.insert((group, slot), (target_step, Instant::now()));
                                     core.directory.stage(group, slot, dir_staged, target_step, tier, ticket, (target_step & 1) as u8);
@@ -578,10 +682,6 @@ impl LinkMover {
             // `P(e_{L+1} | e_L)` (merged with `Reuse` fallback) and stream
             // them into `wait_step`'s parity staging ring (`MAP_STAGE`) within
             // the free PCIe window.
-            let carryover_cap = (ring_half / 2).max(1);
-            let room_for_step = |directory: &crate::experts::directory::Directory, target_step: Step| {
-                carryover_cap.saturating_sub(directory.staged_for_step(group, target_step))
-            };
             if nvme_wait_slack > 0.0 && idle.get().remaining() > 0.0 {
                 if let Some(phase) = file_wait {
                     let (wait_step, wait_layer) = (phase.step, phase.layer);
@@ -664,11 +764,11 @@ impl LinkMover {
                             let t_bw = admission.transfer_seconds(record_bytes);
                             let free_slack = budget.remaining();
                             if free_slack <= 0.0
-                                || admission.expected_saving_uses(
+                                || !admission.expected_saving_uses(
                                     p_pred,
                                     magnitude_cost_model::Bytes(record_bytes),
                                     magnitude_cost_model::Seconds::non_negative(free_slack),
-                                ) <= 0.0
+                                ).is_ok_and(|saving| saving > 0.0)
                             {
                                 continue;
                             }
@@ -688,7 +788,7 @@ impl LinkMover {
                                 layer: next_layer,
                                 p: p_pred.clamp(0.0, 1.0),
                             };
-                            match post_stage(
+                            match self.post_stage(
                                 core,
                                 shared,
                                 copier,
@@ -767,11 +867,11 @@ impl LinkMover {
                     let mut budget = idle.get();
                     let t_bw = admission.transfer_seconds(record_bytes);
                     let free_slack = budget.remaining();
-                    if admission.expected_saving_uses(
+                    if !admission.expected_saving_uses(
                         cand.p_next,
                         magnitude_cost_model::Bytes(record_bytes),
                         magnitude_cost_model::Seconds::non_negative(free_slack),
-                    ) <= 0.0
+                    ).is_ok_and(|saving| saving > 0.0)
                     {
                         continue;
                     }
@@ -783,7 +883,7 @@ impl LinkMover {
                         continue;
                     };
                     let priority = TransferPriority::Stage { step: target_step, layer: core.stack_rep(cand.layer), p: cand.p_next.clamp(0.0, 1.0) };
-                    match post_stage(core, shared, copier, stage_depth, priority, group, slot, target_step, (cand.layer, cand.expert)) {
+                    match self.post_stage(core, shared, copier, stage_depth, priority, group, slot, target_step, (cand.layer, cand.expert)) {
                         Ok(Some((tier, ticket))) => {
                             self.stage_issued.insert((group, slot), (target_step, Instant::now()));
                             core.directory.stage(group, slot, (cand.layer, cand.expert), target_step, tier, ticket, (target_step & 1) as u8);
@@ -849,55 +949,71 @@ impl LinkMover {
         shared.promoted.store(directory.asked(), std::sync::atomic::Ordering::Relaxed);
         !asked.promotions.is_empty() || !asked.releases.is_empty() || !asked.surrendered.is_empty()
     }
+    /// Post one expert's opportunistic H2D staging copy runs followed by a
+    /// `TransferItem::Signal` writing `MAP_STAGE` on the copy engine itself,
+    /// registered with `ExpertTransport` so decode demand can join the in-flight
+    /// transfer instead of issuing a duplicate PCIe copy.
+    #[allow(clippy::too_many_arguments)]
+    fn post_stage(
+        &mut self,
+        core: &mut Core,
+        shared: &Shared,
+        copier: &Copier,
+        depth: usize,
+        priority: TransferPriority,
+        group: usize,
+        slot: usize,
+        target_step: Step,
+        (layer, expert): Staged,
+    ) -> Result<Option<(HostRecord, CopyTicket)>, String> {
+        let rep = core.stack_rep(layer);
+        let (directory, groups, layers) = (&mut core.directory, &core.groups, &core.layers);
+        let signal_value = stage_word(target_step, slot);
+        let signal_index = (expert as u64) * PlacementRow::WORDS + PlacementRow::STAGE;
+        let signal_word = layers[rep].map.signal_tensor().clone();
+        let posted = copier.copies.post_tracked_within(depth, priority, || {
+            let tier = directory.hold_tier(layer, expert).expect("a selected staging candidate's tier record is kept");
+            let transfer_id = shared.transport.register_hint(
+                crate::experts::transport::ExpertKey { group, layer, expert },
+                tier.0 as usize,
+                crate::experts::transport::DestSlot { group, slot },
+            );
+            let mut items = Vec::new();
+            append_tier_copy(&mut items, &groups[group], tier, slot);
+            items.push(BatchItem::Signal(Signal {
+                word: signal_word,
+                index: signal_index,
+                value: signal_value,
+            }));
+            (items, tier, Some(transfer_id))
+        })?;
+        if posted.is_some() {
+            self.live_stage_marks.insert((rep, expert), (layer, target_step));
+        }
+        Ok(posted)
+    }
 }
 
-/// Post one expert's opportunistic H2D staging copy runs followed by a
-/// `TransferItem::Signal` writing `MAP_STAGE` on the copy engine itself,
-/// registered with `ExpertTransport` so decode demand can join the in-flight
-/// transfer instead of issuing a duplicate PCIe copy.
-#[allow(clippy::too_many_arguments)]
-fn post_stage(
-    core: &mut Core,
-    shared: &Shared,
-    copier: &Copier,
-    depth: usize,
-    priority: TransferPriority,
-    group: usize,
+/// All H2D placements copy the same physical record, including every
+/// carrier in the order used to construct the bank.
+pub(super) fn append_tier_copy(
+    items: &mut Vec<BatchItem>,
+    group: &super::Group,
+    tier: HostRecord,
     slot: usize,
-    target_step: Step,
-    (layer, expert): Staged,
-) -> Result<Option<(HostRecord, u64)>, String> {
-    let rep = core.stack_rep(layer);
-    let (directory, groups, layers) = (&mut core.directory, &core.groups, &core.layers);
-    let signal_value = stage_word(target_step, slot);
-    let signal_index = (expert as u64) * MAP_WORDS + MAP_STAGE;
-    let signal_word = layers[rep].map.signal_tensor().clone();
-    let posted = copier.copies.post_tracked_within(depth, priority, || {
-        let tier = directory.hold_tier(layer, expert).expect("a selected staging candidate's tier record is kept");
-        let transfer_id = shared.transport.register_hint(
-            crate::experts::transport::ExpertKey { group, layer, expert },
-            tier.0 as usize,
-            crate::experts::transport::DestSlot { group, slot },
-        );
-        let tensors = groups[group].tier.as_ref().expect("opportunistic staging copies from its group's host tier");
-        let mut items = Vec::with_capacity(tensors.len() + 1);
-        for (index, tensor) in tensors.iter().enumerate() {
-            items.push(BatchItem::Run(Run {
-                source: tensor.records.tensor(u64::from(tier.0)).clone(),
-                source_offset: 0,
-                destination: groups[group].bank_view(index, slot),
-                destination_offset: 0,
-                bytes: tensor.records.bytes(),
-            }));
-        }
-        items.push(BatchItem::Signal(Signal {
-            word: signal_word,
-            index: signal_index,
-            value: signal_value,
+) {
+    let tensors = group.tier.as_ref().expect("a tier copy requires a mapped source");
+    assert_eq!(tensors.len(), group.bank.len());
+    items.reserve(tensors.len());
+    for (index, tensor) in tensors.iter().enumerate() {
+        items.push(BatchItem::Run(Run {
+            source: tensor.records.tensor(u64::from(tier.0)).clone(),
+            source_offset: 0,
+            destination: group.bank_view(index, slot),
+            destination_offset: 0,
+            bytes: tensor.records.bytes(),
         }));
-        (items, tier, Some(transfer_id))
-    })?;
-    Ok(posted)
+    }
 }
 
 /// Post a permanent promotion's copy batch at `TransferPriority::Promote`,
@@ -918,20 +1034,8 @@ fn post_promote(
             tier.0 as usize,
             crate::experts::transport::DestSlot { group, slot: record.index() },
         );
-        let tensors = groups[group].tier.as_ref().expect("a promotion copies from its group's host tier");
-        let runs = tensors
-            .iter()
-            .enumerate()
-            .map(|(index, tensor)| {
-                BatchItem::Run(Run {
-                    source: tensor.records.tensor(u64::from(tier.0)).clone(),
-                    source_offset: 0,
-                    destination: groups[group].bank_view(index, record.index()),
-                    destination_offset: 0,
-                    bytes: tensor.records.bytes(),
-                })
-            })
-            .collect();
+        let mut runs = Vec::new();
+        append_tier_copy(&mut runs, &groups[group], tier, record.index());
         (runs, tier, Some(transfer_id))
     })?;
     let Some((tier, ticket)) = posted else {
@@ -1011,7 +1115,7 @@ fn line(core: &Core, shared: &Shared) -> Option<TierCopyCosts> {
 fn record_bytes(core: &Core) -> Vec<u64> {
     core.groups
         .iter()
-        .map(|group| group.tier.as_ref().map_or(0, |tensors| tensors.iter().map(|tensor| tensor.records.bytes()).sum()))
+        .map(|group| group.tier_record_bytes().unwrap_or(0))
         .collect()
 }
 
@@ -1023,7 +1127,9 @@ mod tests {
     use crate::experts::interest::{Act, Class, Ledger, Name, Read as ReadState, Source, Stands, When};
     use crate::experts::map::{decode_stage_word, stage_word};
     use crate::experts::watcher::At;
-    use magnitude_cost_model::{PathAdmission, PathKind, ReadLine, Terms};
+    use magnitude_cost_model::{
+        DemandStall, HostMemoryDomain, NonNegativeF64, PathAdmission, PathKind, ReadLine, Terms,
+    };
     use seismic_io::FabricHorizon;
     use std::cell::Cell;
     use std::time::Instant;
@@ -1097,7 +1203,7 @@ mod tests {
             let mut completed = Vec::new();
             for (group, record, (layer, expert)) in directory.queued() {
                 let tier = directory.hold_tier(layer, expert).expect("tier kept");
-                directory.copy(group, record, tier, ticket);
+                directory.copy(group, record, tier, super::CopyTicket::fixture(ticket));
                 ticket += 1;
                 completed.push((group, record));
             }
@@ -1137,8 +1243,8 @@ mod tests {
 
     #[test]
     fn stage_word_falls_back_when_unlanded_or_stale_step() {
-        assert_eq!(decode_stage_word(0, 1), None, "zero-initialized MAP_STAGE is unstaged");
-        assert_eq!(decode_stage_word(0, 0), None, "step 0 with zero MAP_STAGE is unstaged");
+        assert_eq!(decode_stage_word(0, 1), None, "zero-initialized PlacementRow::STAGE is unstaged");
+        assert_eq!(decode_stage_word(0, 0), None, "step 0 with zero PlacementRow::STAGE is unstaged");
 
         let word = stage_word(42, 0);
         assert_ne!(word, 0, "slot 0 must encode to a non-zero word");
@@ -1150,6 +1256,10 @@ mod tests {
         let wrapped = stage_word(high_step, 127);
         assert_eq!(decode_stage_word(wrapped, high_step), Some(127));
         assert_eq!(decode_stage_word(wrapped, high_step + 1), None);
+        // Without clearing, step + 65536 aliases the 16-bit tag; clearing to
+        // STAGE_UNSTAGED (0) on slot retirement eliminates the ABA collision.
+        assert_eq!(decode_stage_word(word, 42 + (1u64 << 16)), Some(0));
+        assert_eq!(decode_stage_word(crate::experts::map::STAGE_UNSTAGED, 42 + (1u64 << 16)), None);
     }
 
     /// `NameLedger::schedule_for_path(PathKind::Link, ...)` schedules predicted
@@ -1180,9 +1290,9 @@ mod tests {
         let pcie_line = ReadLine::new(5e-6, 40e-6 / bytes as f64).unwrap();
         let admission = PathAdmission::link(
             Terms { compute: 0.020, drive: 0.0, link: 0.045, cpu: 0.025, memory: 0.015 },
-            Some(pcie_line),
-            Some(80e-6),
-            None,
+            pcie_line,
+            DemandStall::LiveObserved(NonNegativeF64::new(80e-6).unwrap()),
+            HostMemoryDomain::Unified,
         );
         let idle = Cell::new(FabricHorizon::new(0.0, 100e-6, 0.0));
         let scheduled = ledger.schedule_for_path(
@@ -1251,11 +1361,12 @@ mod tests {
         assert!(!transport.demand_active());
 
         // 1. HostMemory binds (memory 60 ms >= compute 50 ms, link 35 ms, drive 25 ms).
+        let stall_80us = DemandStall::LiveObserved(NonNegativeF64::new(80e-6).unwrap());
         let mem_bound = PathAdmission::link(
             Terms { compute: 0.050, drive: 0.025, link: 0.035, cpu: 0.010, memory: 0.060 },
-            Some(pcie),
-            Some(80e-6),
-            None,
+            pcie,
+            stall_80us,
+            HostMemoryDomain::Unified,
         );
         assert!(mem_bound.binds());
         assert!(mem_bound.host_memory_binds());
@@ -1277,9 +1388,9 @@ mod tests {
         //    but NOT on drive_in_flight alone since HostMemory does not bind.
         let link_only = PathAdmission::link(
             Terms { compute: 0.050, drive: 0.025, link: 0.060, cpu: 0.010, memory: 0.030 },
-            Some(pcie),
-            Some(80e-6),
-            None,
+            pcie,
+            stall_80us,
+            HostMemoryDomain::Unified,
         );
         assert!(link_only.binds());
         assert!(!link_only.host_memory_binds());
@@ -1290,9 +1401,9 @@ mod tests {
         // 3. Compute-bound (neither Link nor HostMemory binds): never defers.
         let compute_bound = PathAdmission::link(
             Terms { compute: 0.050, drive: 0.010, link: 0.015, cpu: 0.005, memory: 0.020 },
-            Some(pcie),
-            Some(80e-6),
-            None,
+            pcie,
+            stall_80us,
+            HostMemoryDomain::Unified,
         );
         assert!(!compute_bound.binds());
         assert!(!compute_bound.host_memory_binds());

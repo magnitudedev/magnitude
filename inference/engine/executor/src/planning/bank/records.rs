@@ -1,6 +1,5 @@
 use super::table::stored_rows;
 use crate::error::{PlanError, UnstreamedExperts};
-use magnitude_kernels::constants::VERIFY_ROWS;
 use crate::planning::weights::{Holding, WeightPlan, representation_bytes};
 use magnitude_family_contracts::{FeedForwardUp, ModelDefinition, Operator, RoutedFfn, WeightKind, WeightRole, WeightScope};
 use seismic::Element;
@@ -94,7 +93,7 @@ pub fn routed_experts(definition: &ModelDefinition) -> Result<u64, PlanError> {
 /// each select `selected` experts across `decode_rows` rows (`decode_rows · K`):
 /// the most a decode request names at a layer.
 pub(crate) fn decode_choices(selected: u64, decode_rows: u64) -> u64 {
-    decode_rows.clamp(1, VERIFY_ROWS) * selected
+    decode_rows.clamp(1, magnitude_kernels::entries::constants::VERIFY_ROWS) * selected
 }
 
 /// The decode set of a model whose rows each select `selected` of at most

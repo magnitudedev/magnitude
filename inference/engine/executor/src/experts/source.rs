@@ -560,6 +560,18 @@ pub(super) struct ExpertSource {
 }
 
 impl ExpertSource {
+    /// Open just the bound expert shards, including draft stacks. Reader
+    /// depths and the CPU reservation come from the same volume snapshot.
+    pub fn serving(files: &[std::path::PathBuf], urgent: &seismic_io::Urgent) -> Result<(Self, f64), String> {
+        let sources = files.iter()
+            .map(|path| seismic_io::OpenFile::open(path).map_err(seismic_io::Error::from)
+                .map_err(|error| format!("expert source {}: {error}", path.display())))
+            .collect::<Result<Vec<_>, _>>()?;
+        let (files, cores) = Reader::serving_group(&sources, urgent)
+            .map_err(|error| format!("expert read queues: {error}"))?;
+        Ok((Self { files }, cores))
+    }
+
     /// The model's `files`, read for decode requests of `urgent`.
     pub fn open(files: &[std::path::PathBuf], urgent: &seismic_io::Urgent) -> Result<Self, String> {
         let files = files

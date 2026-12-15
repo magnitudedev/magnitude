@@ -6,12 +6,13 @@
 //! assessment reports it `Incompatible` rather than failing on a device.
 
 pub(crate) mod attention;
-pub(crate) mod block;
 pub(crate) mod block_attn_res;
+pub(crate) mod compiled;
 pub(crate) mod dense_ffn;
 pub(crate) mod draft;
 pub(crate) mod gated_delta;
 pub(crate) mod ngram;
+#[cfg(test)]
 pub(crate) mod output;
 pub(crate) mod parallel;
 pub(crate) mod per_layer;
@@ -26,257 +27,15 @@ use crate::error::PlanError;
 use magnitude_family_contracts::{
     Attention, Block, BlockAttentionInput, BlockAttentionNorm, BlockAttentionQueries,
     BlockAttentionStream, BlockTransition, BranchOutput, CausalShortConv, CrossPassInput,
-    CrossPassMessage, Decoder, DenseFfn, EntryNorm, ExitNorm, ExitSite, GluLimit,
-    Head, HeadBlock, HeadChain, HeadComponent, HeadHistory, HeadInput, HeadReadout,
-    HyperConnectionExit, HyperConnectionInput, HyperConnectionWeights, InputNorm, LayerNorm,
-    LowRankGatedSite, MessageController, MessageControllerPart, ModelDefinition, Operator,
-    OutputForm, ProposalReadoutPolicy, ResidualForm, RmsNorm, RoutedFfn, RouterInput, Sublayer,
-    SublayerIndex, VisionWeight, VocabularyProjection, WeightDescriptor, WeightKind, WeightRole,
-    WeightScope,
+    CrossPassMessage, Decoder, DenseFfn, ExitNorm, ExitSite, Head, HeadBlock,
+    HeadChain, HeadComponent, HeadHistory, HeadInput, HeadReadout, HyperConnectionExit,
+    HyperConnectionInput, HyperConnectionWeights, InputNorm, LayerNorm, LowRankGatedSite,
+    MessageController, MessageControllerPart, ModelDefinition, Operator, OutputForm,
+    ProposalReadoutPolicy, ResidualForm, RmsNorm, RoutedFfn, RouterInput, Sublayer, SublayerIndex,
+    VisionWeight, VocabularyProjection, WeightDescriptor, WeightKind, WeightRole, WeightScope,
 };
 use magnitude_family_contracts::{HistoryReads, NGramGate, ShortConv, StateSpace};
-use crate::programs::graph::GraphError;
-use seismic::{Argument, ArgumentWord, Dim, Element};
-
-/// The target store's recurrent bank as a graph of `N` of its components
-/// reads it ([`split_bank`]): its banks, the banks a slab holds, and each
-/// component's extents past its bank axis. Their elements are topology.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct RecurrentBank<D, const N: usize> {
-    pub banks: D,
-    pub slab_banks: D,
-    pub components: [Vec<D>; N],
-}
-
-impl<D: Clone, const N: usize> RecurrentBank<D, N> {
-    /// The `[banks, ..]` extents of component `index` of the `N`.
-    pub(crate) fn extents(&self, index: usize) -> Vec<D> {
-        std::iter::once(self.banks.clone())
-            .chain(self.components[index].iter().cloned())
-            .collect()
-    }
-}
-
-impl<D, const N: usize> crate::programs::graph::facts::Numbers<D> for RecurrentBank<D, N> {
-    type Of<E> = RecurrentBank<E, N>;
-    fn map<E>(self, f: &mut impl FnMut(D) -> E) -> RecurrentBank<E, N> {
-        RecurrentBank {
-            banks: f(self.banks),
-            slab_banks: f(self.slab_banks),
-            components: self.components.map(|component| component.into_iter().map(&mut *f).collect()),
-        }
-    }
-}
-
-/// The `N` recurrent components of the target store from `component_index`
-/// on: their elements, and the bank they lie in ([`RecurrentBank`]).
-pub(crate) fn split_bank<const N: usize>(
-    state: &crate::StateResourcePlan,
-    component_index: usize,
-) -> Result<([Element; N], RecurrentBank<u64, N>), crate::programs::graph::GraphError> {
-    let store = state.target_state();
-    let banks = u64::try_from(store.bank_capacity.storage_total().map_err(|error| error.to_string())?)
-        .map_err(|_| "recurrent bank count exceeds u64")?;
-    let slab_banks = u64::from(store.bank_slab_banks()?);
-    let components = store
-        .recurrent_components
-        .get(component_index..component_index + N)
-        .ok_or_else(|| format!("recurrent state components {component_index}..+{N} are absent"))?;
-    let elements = std::array::from_fn(|index| Element::dense(components[index].dtype));
-    let extents = components
-        .iter()
-        .map(|component| {
-            component
-                .shape
-                .iter()
-                .map(|&extent| u64::try_from(extent).map_err(|_| "recurrent state extent exceeds u64".to_owned()))
-                .collect::<Result<Vec<_>, String>>()
-        })
-        .collect::<Result<Vec<_>, String>>()?;
-    let components = extents
-        .try_into()
-        .unwrap_or_else(|_| unreachable!("{N} components were taken"));
-    Ok((elements, RecurrentBank { banks, slab_banks, components }))
-}
-
-/// How a sublayer's output joins the residual (`scatter`): into `streams`
-/// hyper-connection streams by a mix site's join values (`[M, IN]`: a
-/// low-rank site's inject values, `IN = streams`; a Sinkhorn site's post |
-/// comb, `IN = streams + streams²`), or into one stream (`[M, 0]`, no
-/// inject).
-pub(crate) struct Join {
-    /// The mix site's join values; none for one stream.
-    pub values: Option<seismic::WorkflowTensor>,
-    pub streams: Dim,
-    /// The width `IN` of a row of the join values.
-    pub width: Dim,
-    /// The class dimension the joined rows follow in their graph, if any.
-    pub class: Option<&'static str>,
-    /// Whether `attention_output` skips `round_A` to emit an unrounded F32
-    /// partial for a sharded `ExactF32` AllReduce that applies one `round_A`
-    /// after summing across ranks and before adding the residual.
-    pub unrounded: bool,
-}
-
-impl Join {
-    /// The join of a single residual stream whose rows follow the graph's
-    /// class dimension `class` (none: fixed rows).
-    pub(crate) fn single(class: Option<&'static str>) -> Self {
-        Self {
-            values: None,
-            streams: Dim::from(1),
-            width: Dim::from(0),
-            class,
-            unrounded: false,
-        }
-    }
-
-    /// The join into `geometry`'s streams by a site's join `values`, its
-    /// rows following the class dimension `class`.
-    pub(crate) fn streams<E: Clone>(
-        geometry: &streams::StreamsGeometry<E, E>,
-        values: seismic::WorkflowTensor,
-        class: Option<&'static str>,
-    ) -> Self {
-        Self {
-            values: Some(values),
-            streams: Dim::from(geometry.streams),
-            width: Dim::from(geometry.join_width()),
-            class,
-            unrounded: false,
-        }
-    }
-
-    /// Emit unrounded F32 partials (skipping `round_A` in `attention_output`)
-    /// so a sharded `ExactF32` AllReduce applies one `round_A` after summing.
-    pub(crate) fn unrounded(mut self) -> Self {
-        self.unrounded = true;
-        self
-    }
-
-    /// The `unrounded` scalar argument for `attention_output`.
-    pub(crate) fn unrounded_arg(&self) -> Argument<i32> {
-        i32::from(self.unrounded).into()
-    }
-
-    /// The inject port an output entry over `rows` rows binds: the mix
-    /// site's values, or for one stream an empty `[rows, 0]` constant of
-    /// the class's rows, made only by an entry that binds it.
-    pub(crate) fn inject<G: crate::programs::graph::draft::GraphDraft>(
-        &self,
-        graph: &mut G,
-        rows: impl Into<Dim>,
-        constants: &mut Vec<crate::programs::native_constants::GraphConstant>,
-    ) -> Result<seismic::WorkflowTensor, crate::programs::graph::GraphError> {
-        match &self.values {
-            Some(values) => Ok(values.clone()),
-            None => {
-                crate::programs::native_constants::GraphConstant::absent_rows(
-                    graph,
-                    &rows.into(),
-                    self.class,
-                    constants,
-                )
-            }
-        }
-    }
-
-    /// The output entries' join dimensions `SN` and `IN`.
-    pub(crate) fn dimensions(&self) -> [(&'static str, Dim); 2] {
-        [("SN", self.streams.clone()), ("IN", self.width.clone())]
-    }
-}
-
-/// A sublayer's input as its consumer entry reads it: `rows` formed per
-/// `form` (`form_input`), the residual under the sublayer's input norm or a
-/// mix site's partials.
-#[derive(Clone, Copy)]
-pub(crate) struct SublayerInput<'t> {
-    pub rows: &'t seismic::WorkflowTensor,
-    pub form: InputForm,
-}
-
-impl<'t> SublayerInput<'t> {
-    /// The single residual stream `rows` under the sublayer's input norm.
-    pub(crate) fn single(rows: &'t seismic::WorkflowTensor) -> Self {
-        Self {
-            rows,
-            form: InputForm::SINGLE,
-        }
-    }
-}
-
-/// The static `LB` extent word for a gated expansion's `limit`: 0 for no
-/// limit, the F32 bit pattern for a hard clamp (`GluLimit::Clamp`), or the
-/// packed `(gate_cap_bf16 << 16) | up_cap_bf16` word for SITU softcapping
-/// (`GluLimit::Softcap`).
-pub(crate) fn glu_limit_word(limit: Option<GluLimit>) -> u64 {
-    match limit {
-        None => 0,
-        Some(GluLimit::Clamp(cap)) => u64::from((f64::from(cap) as f32).to_bits()),
-        Some(GluLimit::Softcap { gate_cap, up_cap }) => magnitude_kernels::situ_limit_word(
-            f64::from(gate_cap) as f32,
-            f64::from(up_cap) as f32,
-        ),
-    }
-}
-
-/// A gated expansion's `LB` static dimension and bound `glu_limit` host port,
-/// derived from one single [`glu_limit_word`] so specialization and the bound
-/// argument extent cannot diverge.
-pub(crate) struct GluLimitBinding {
-    word: u64,
-    port: seismic::WorkflowTensorView,
-}
-
-impl GluLimitBinding {
-    /// Derives both `LB` and the `[0, LB]` `glu_limit` view from `limit`,
-    /// backed by `table` (any i32 tensor of the call).
-    pub(crate) fn new(table: &seismic::WorkflowTensor, limit: Option<GluLimit>) -> Self {
-        let word = glu_limit_word(limit);
-        let port = table.slice_leading(0, 0).reshape(&[0, word]);
-        Self { word, port }
-    }
-
-    /// The `LB` dimension entry for the call's specialization/enqueue dimensions.
-    pub(crate) fn dim(&self) -> (&'static str, Dim) {
-        ("LB", Dim::from(self.word))
-    }
-
-    /// The bound `glu_limit` host port at extents `[0, LB]`.
-    pub(crate) fn port(&self) -> &seismic::WorkflowTensorView {
-        &self.port
-    }
-}
-
-/// A gated expansion's host port `glu_limit` for `limit`: no values, at
-/// extents `[0, LB]` (`glu_limit_word`, the static its kernels compile the
-/// clamp or softcap from), viewed from `table`, any i32 tensor of the call.
-pub(crate) fn glu_limit(
-    table: &seismic::WorkflowTensor,
-    limit: Option<GluLimit>,
-) -> seismic::WorkflowTensorView {
-    GluLimitBinding::new(table, limit).port
-}
-
-/// A grouped expert pass's host port `chunk_div` for `div`: no values, at
-/// extents `[0, CD]` (`div.max(1)`), viewed from `table`, any i32 tensor of
-/// the call.
-pub(crate) fn chunk_div(
-    table: &seismic::WorkflowTensor,
-    div: u64,
-) -> seismic::WorkflowTensorView {
-    table.slice_leading(0, 0).reshape(&[0, div.max(1)])
-}
-
-/// A zero-row host marker carrying `RHT` (`0` or `1`) as its trailing static
-/// dimension for `routed_experts_up`.
-pub(crate) fn rht_flag(
-    table: &seismic::WorkflowTensor,
-    enabled: bool,
-) -> seismic::WorkflowTensorView {
-    table.slice_leading(0, 0).reshape(&[0, u64::from(enabled)])
-}
+use seismic::Element;
 
 /// How a sublayer's consumer entry forms its input row (`form_input`):
 /// the sum of `parts` partial rows, normalized by the sublayer's input norm
@@ -377,7 +136,9 @@ pub(crate) fn exit_output_descriptor(
             .output
             .slice_rows(0, active)
             .map(std::borrow::Cow::Owned)
-            .map_err(|_| PlanError::Topology("exit output cannot be sliced to unpadded vocabulary")),
+            .map_err(|_| {
+                PlanError::Topology("exit output cannot be sliced to unpadded vocabulary")
+            }),
         _ => Ok(std::borrow::Cow::Borrowed(&decoder.exit.output)),
     }
 }
@@ -400,7 +161,10 @@ pub(crate) fn exit_weights(decoder: &Decoder) -> Vec<(WeightRole, &WeightDescrip
                 ),
                 query,
             ),
-            (role(WeightScope::Target, WeightKind::OutputNorm), &norm.weight),
+            (
+                role(WeightScope::Target, WeightKind::OutputNorm),
+                &norm.weight,
+            ),
         ],
         ExitNorm::Rms(RmsNorm { weight, .. }) | ExitNorm::Layer(LayerNorm { weight, .. }) => {
             vec![(role(WeightScope::Target, WeightKind::OutputNorm), weight)]
@@ -435,7 +199,9 @@ fn mix_source(input: &HyperConnectionInput) -> Result<SublayerSource<'_>, PlanEr
         HyperConnectionInput {
             site: HyperConnectionWeights::LowRankGated(_),
             norm: Some(_),
-        } => Err(PlanError::Unsupported("a normalized low-rank hyper-connection input")),
+        } => Err(PlanError::Unsupported(
+            "a normalized low-rank hyper-connection input",
+        )),
         HyperConnectionInput {
             site: HyperConnectionWeights::Sinkhorn(_),
             norm: Some(norm),
@@ -443,7 +209,9 @@ fn mix_source(input: &HyperConnectionInput) -> Result<SublayerSource<'_>, PlanEr
         HyperConnectionInput {
             site: HyperConnectionWeights::Sinkhorn(_),
             norm: None,
-        } => Err(PlanError::Unsupported("an unnormalized Sinkhorn hyper-connection input")),
+        } => Err(PlanError::Unsupported(
+            "an unnormalized Sinkhorn hyper-connection input",
+        )),
     }
 }
 
@@ -484,7 +252,9 @@ impl ExitMix<'_> {
             HyperConnectionExit {
                 site: ExitSite::Own(_),
                 norm: Some(_),
-            } => Err(PlanError::Unsupported("a normalized low-rank hyper-connection exit")),
+            } => Err(PlanError::Unsupported(
+                "a normalized low-rank hyper-connection exit",
+            )),
             HyperConnectionExit {
                 site: ExitSite::PreviousSite,
                 norm: Some(norm),
@@ -492,7 +262,9 @@ impl ExitMix<'_> {
             HyperConnectionExit {
                 site: ExitSite::PreviousSite,
                 norm: None,
-            } => Err(PlanError::Unsupported("an unnormalized previous-site hyper-connection exit")),
+            } => Err(PlanError::Unsupported(
+                "an unnormalized previous-site hyper-connection exit",
+            )),
             HyperConnectionExit {
                 site: ExitSite::Mean,
                 norm: Some(norm),
@@ -500,7 +272,9 @@ impl ExitMix<'_> {
             HyperConnectionExit {
                 site: ExitSite::Mean,
                 norm: None,
-            } => Err(PlanError::Unsupported("an unnormalized mean hyper-connection exit")),
+            } => Err(PlanError::Unsupported(
+                "an unnormalized mean hyper-connection exit",
+            )),
         }
     }
 
@@ -600,7 +374,9 @@ pub(crate) fn head_weights(head: &Head) -> Result<Vec<(WeightRole, &WeightDescri
             ExitNorm::HyperConnectionHead(exit) => exit_site_weights(exit, scope, &mut weights),
             ExitNorm::BlockAttention { query, norm } => {
                 weights.push((
-                    role(WeightKind::BlockAttentionQuery(BlockAttentionStream::Shared)),
+                    role(WeightKind::BlockAttentionQuery(
+                        BlockAttentionStream::Shared,
+                    )),
                     query,
                 ));
                 weights.push((role(WeightKind::OutputNorm), &norm.weight));
@@ -833,7 +609,10 @@ fn push_cross_pass_weights<'a>(
     scope: WeightScope,
     weights: &mut Vec<(WeightRole, &'a WeightDescriptor)>,
 ) {
-    weights.push((role(scope, WeightKind::CrossPassQuery(stream)), &message.query));
+    weights.push((
+        role(scope, WeightKind::CrossPassQuery(stream)),
+        &message.query,
+    ));
     let MessageController {
         down, gain, forget, ..
     } = &message.controller;
@@ -886,20 +665,32 @@ fn input_weights<'a>(
             match &input.queries {
                 BlockAttentionQueries::Partial => {}
                 BlockAttentionQueries::Single(query) => weights.push((
-                    role(scope, WeightKind::BlockAttentionQuery(BlockAttentionStream::Shared)),
+                    role(
+                        scope,
+                        WeightKind::BlockAttentionQuery(BlockAttentionStream::Shared),
+                    ),
                     query,
                 )),
                 BlockAttentionQueries::SplitQkv { query, key, value } => {
                     weights.push((
-                        role(scope, WeightKind::BlockAttentionQuery(BlockAttentionStream::Query)),
+                        role(
+                            scope,
+                            WeightKind::BlockAttentionQuery(BlockAttentionStream::Query),
+                        ),
                         query,
                     ));
                     weights.push((
-                        role(scope, WeightKind::BlockAttentionQuery(BlockAttentionStream::Key)),
+                        role(
+                            scope,
+                            WeightKind::BlockAttentionQuery(BlockAttentionStream::Key),
+                        ),
                         key,
                     ));
                     weights.push((
-                        role(scope, WeightKind::BlockAttentionQuery(BlockAttentionStream::Value)),
+                        role(
+                            scope,
+                            WeightKind::BlockAttentionQuery(BlockAttentionStream::Value),
+                        ),
                         value,
                     ));
                 }
@@ -921,15 +712,24 @@ fn input_weights<'a>(
                 }
                 BlockAttentionNorm::SplitQkv { query, key, value } => {
                     weights.push((
-                        role(scope, WeightKind::BlockAttentionInputNorm(BlockAttentionStream::Query)),
+                        role(
+                            scope,
+                            WeightKind::BlockAttentionInputNorm(BlockAttentionStream::Query),
+                        ),
                         &query.weight,
                     ));
                     weights.push((
-                        role(scope, WeightKind::BlockAttentionInputNorm(BlockAttentionStream::Key)),
+                        role(
+                            scope,
+                            WeightKind::BlockAttentionInputNorm(BlockAttentionStream::Key),
+                        ),
                         &key.weight,
                     ));
                     weights.push((
-                        role(scope, WeightKind::BlockAttentionInputNorm(BlockAttentionStream::Value)),
+                        role(
+                            scope,
+                            WeightKind::BlockAttentionInputNorm(BlockAttentionStream::Value),
+                        ),
                         &value.weight,
                     ));
                 }
@@ -948,7 +748,10 @@ pub(crate) fn hyper_connection_weights<'a>(
     match site {
         HyperConnectionWeights::LowRankGated(site) => low_rank_weights(site, scope, weights),
         HyperConnectionWeights::Sinkhorn(site) => weights.extend([
-            (role(scope, WeightKind::HyperConnectionFunction), &site.function),
+            (
+                role(scope, WeightKind::HyperConnectionFunction),
+                &site.function,
+            ),
             (role(scope, WeightKind::HyperConnectionBase), &site.base),
             (role(scope, WeightKind::HyperConnectionScale), &site.scale),
         ]),
@@ -1182,9 +985,9 @@ impl SublayerSource<'_> {
             (Self::Mix(_), WeightKind::InputNorm) => Ok(Element::f32()),
             (Self::BlockAttention(input), WeightKind::InputNorm) => match &input.norm {
                 BlockAttentionNorm::Shared(_) => lookup(WeightKind::InputNorm),
-                BlockAttentionNorm::SplitQkv { .. } => {
-                    lookup(WeightKind::BlockAttentionInputNorm(BlockAttentionStream::Query))
-                }
+                BlockAttentionNorm::SplitQkv { .. } => lookup(WeightKind::BlockAttentionInputNorm(
+                    BlockAttentionStream::Query,
+                )),
             },
             _ => lookup(kind),
         }
@@ -1354,19 +1157,9 @@ pub(crate) fn admit(definition: &ModelDefinition, head: bool) -> Result<(), Plan
     }
     let decoder = &definition.decoder;
     let streams = streams::StreamsGeometry::of(decoder)?;
-    if matches!(
-        decoder.entry.norm,
-        Some(EntryNorm::Rms {
-            text_only: false,
-            ..
-        })
-    ) {
-        return Err(PlanError::Unsupported("non-text-only weighted entry norm"));
-    }
-    // `embedding_rows` scales (`embedding_transform`) and normalizes text
-    // rows. Media rows enter as their projector leaves them: a family whose
-    // text rows are normalized at entry normalizes its media rows in its
-    // projector (Muse's `perception_emb_norm`).
+    // Unweighted entry RMS is applied by the embedding gather for text
+    // and by the vision projector for media. Weighted RMS follows its
+    // text-only or all-row contract in the entry graph.
     attention::admit_media(decoder, definition.vision.is_some())?;
     routed::admit_media(decoder, definition.vision.is_some())?;
     ngram::admit_media(decoder, definition.vision.is_some())?;
@@ -1379,7 +1172,9 @@ pub(crate) fn admit(definition: &ModelDefinition, head: bool) -> Result<(), Plan
         ExitNorm::HyperConnectionHead(exit) => match ExitMix::of(exit)? {
             // The streams' collapse is a Sinkhorn streams' entry.
             ExitMix::Mean(_) if streams.is_some_and(|streams| streams.sinkhorn().is_none()) => {
-                return Err(PlanError::Unsupported("a mean exit over low-rank hyper-connection streams"));
+                return Err(PlanError::Unsupported(
+                    "a mean exit over low-rank hyper-connection streams",
+                ));
             }
             exit => exit.epsilon(),
         },
@@ -1430,15 +1225,10 @@ pub(crate) fn admit(definition: &ModelDefinition, head: bool) -> Result<(), Plan
                     "draft head block without feed-forward",
                 ));
             };
-            // A general routed form is the body's, over a single residual;
-            // the parallel form has no head lowering.
             if matches!(feed_forward.op, FeedForward::Parallel(_)) {
-                return Err(PlanError::Unsupported("draft head parallel feed-forward form"));
-            }
-            if matches!(feed_forward.op, FeedForward::GeneralRouted(_))
-                && matches!(block.residual, ResidualForm::HyperConnections(_))
-            {
-                return Err(PlanError::Unsupported("draft head general routed feed-forward over low-rank streams"));
+                return Err(PlanError::Unsupported(
+                    "draft head parallel feed-forward form",
+                ));
             }
             let expected = match block.residual {
                 ResidualForm::Single => OutputForm::Residual,
@@ -1528,10 +1318,14 @@ pub(crate) fn attention_slot(
         ));
     };
     if operator.history.len() > 1 {
-        return Err(PlanError::Unsupported("a draft block's attention over more than one source"));
+        return Err(PlanError::Unsupported(
+            "a draft block's attention over more than one source",
+        ));
     }
     if context.is_none() && !matches!(operator.fresh().reads, HistoryReads::Visible) {
-        return Err(PlanError::Unsupported("a separate draft's selected attention"));
+        return Err(PlanError::Unsupported(
+            "a separate draft's selected attention",
+        ));
     }
     let lookup = |kind| paired.mixer_input.lookup(kind, &lookup);
     attention::binding(
@@ -1625,12 +1419,12 @@ pub(crate) fn mixer_slot(
             history,
             site,
         )?),
-        Mixer::GatedDelta(operator) => {
-            Slot::Recurrent(gated_delta::binding(operator, lookup, &scalable, activation)?)
-        }
-        Mixer::StateSpace(operator) => {
-            Slot::StateSpace(state_space::binding(operator, hidden, lookup, scalable, activation)?)
-        }
+        Mixer::GatedDelta(operator) => Slot::Recurrent(gated_delta::binding(
+            operator, lookup, &scalable, activation,
+        )?),
+        Mixer::StateSpace(operator) => Slot::StateSpace(state_space::binding(
+            operator, hidden, lookup, scalable, activation,
+        )?),
         Mixer::ShortConv(operator) => Slot::ShortConv(short_conv::binding(
             operator,
             paired.mixer_output,
@@ -1668,9 +1462,13 @@ pub(crate) fn feed_forward_slot(
             local_scalable,
             activation,
         )?),
-        FeedForward::Routed(operator) => {
-            Slot::Routed(routed::fused_binding(operator, hidden, local, local_scalable, activation)?)
-        }
+        FeedForward::Routed(operator) => Slot::Routed(routed::fused_binding(
+            operator,
+            hidden,
+            local,
+            local_scalable,
+            activation,
+        )?),
         FeedForward::GeneralRouted(operator) => Slot::GeneralRouted(routed::binding(
             operator,
             sublayer.output,
@@ -1752,8 +1550,10 @@ pub(crate) fn paired_block(block: &Block) -> Result<PairedBlock<'_>, PlanError> 
     // and join their output through it (`attention_output`'s `Join`); the
     // state-space and short-convolution kernels read only the normalized
     // residual row.
-    if matches!(mixer_input, SublayerSource::Sinkhorn(_) | SublayerSource::Mix(_))
-        && matches!(mixer_op, Mixer::StateSpace(_) | Mixer::ShortConv(_))
+    if matches!(
+        mixer_input,
+        SublayerSource::Sinkhorn(_) | SublayerSource::Mix(_)
+    ) && matches!(mixer_op, Mixer::StateSpace(_) | Mixer::ShortConv(_))
     {
         return Err(PlanError::Unsupported(
             "a hyper-connection input to a state-space or short-convolution mixer",
@@ -1863,45 +1663,23 @@ pub(crate) fn code(code: i32) -> u64 {
     u64::try_from(code).expect("a form's code is non-negative")
 }
 
-/// A number a kernel's integer argument takes (a count, or a code of a
-/// form the graph does not branch on): guarded to fit the argument's word.
-pub(crate) fn scalar<T: ArgumentWord>(dim: &Dim, what: &str) -> Result<Argument<T>, GraphError> {
-    dim.word::<T>().ok_or_else(|| format!("{what} exceeds its argument").into())
-}
-
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use magnitude_family_contracts::GluCap;
-    use seismic::{BackendName, NativeGraphMetadata};
+    use super::compiled::glu_limits;
+    use magnitude_family_contracts::GluLimit;
+    use seismic::kernel::F32Bits;
 
     #[test]
-    fn glu_limit_binding_matches_specialization_and_port_for_all_variants() {
-        let mut graph = NativeGraphMetadata::new(BackendName::Metal);
-        let table = graph.port(Element::i32(), &[4, 2]).unwrap().tensor().clone();
-
-        let clamp = GluLimit::Clamp(GluCap::new(7.0).unwrap());
-        let softcap = GluLimit::Softcap {
-            gate_cap: GluCap::new(15.0).unwrap(),
-            up_cap: GluCap::new(10.0).unwrap(),
-        };
-
-        let cases = [
-            (None, 0u64),
-            (Some(clamp), u64::from(7.0f32.to_bits())),
-            (Some(softcap), magnitude_kernels::situ_limit_word(15.0, 10.0)),
-        ];
-
-        for (limit, expected_word) in cases {
-            let binding = GluLimitBinding::new(&table, limit);
-            assert_eq!(binding.word, expected_word);
-            assert_eq!(binding.dim(), ("LB", Dim::from(expected_word)));
-            let _port: &seismic::WorkflowTensorView = binding.port();
-        }
-
-        // Softcap must carry a nonzero packed word (distinct from `GluLimit::word`, which is 0).
-        let softcap_word = glu_limit_word(Some(softcap));
-        assert_ne!(softcap_word, 0);
-        assert_ne!(softcap_word, GluLimit::word(Some(softcap)));
+    fn staged_glu_limits_preserve_both_f32_caps() {
+        let bits = |v| Some(F32Bits::from_f32(v));
+        assert_eq!(glu_limits(None), (None, None, None));
+        assert_eq!(
+            glu_limits(Some(GluLimit::new(7.0).unwrap())),
+            (bits(7.0), None, None)
+        );
+        assert_eq!(
+            glu_limits(Some(GluLimit::softcap(1.003, 1.005).unwrap())),
+            (None, bits(1.003), bits(1.005))
+        );
     }
 }

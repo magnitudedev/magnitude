@@ -10,8 +10,10 @@
 
 use crate::census::RoutedKind;
 use crate::compute::ExpertPass;
+use crate::expert_lines::TierTransfer;
 use crate::lines::ReadLine;
-use crate::streamed::{FormSeconds, HeldSlots, StreamedLayers};
+pub use crate::streamed::residency::ResidencyBounds;
+use crate::streamed::{FormSeconds, HeldSlots, RoutingModel, StreamedLayers};
 use seismic_measure::pricing::expert_union;
 use std::fmt;
 
@@ -65,111 +67,77 @@ impl fmt::Display for PriorOverflow {
 
 impl std::error::Error for PriorOverflow {}
 
-/// The workload prior before a load serves, with no request history to
-/// read: one stream that prefills half the planned context, then decodes
-/// the other half, a row at a time. The plan prices its holdings with it,
-/// and serving starts every load's meter from it, banked or not.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// The standard assessment quote consists of a full-context prefill
+/// and a terminal one-row decode, each admitted independently. These
+/// coordinates specify comparable work, not observed request frequencies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Prior {
-    prefill_tokens: u64,
-    decode_steps: u64,
-    /// The depth a decode step is priced at: the middle of the decode.
-    pub decode_depth: u32,
-    /// The prefill's launches of `launch_rows` rows each, priced at the
-    /// middle of the prompt.
+    prompt_rows: u32,
     launch_rows: u32,
-    prefill_launches: u64,
-    prefill_depth: u32,
-    /// The rows of one launch's region of a prompt pass: the widest row
-    /// class of a launch.
     pub region_rows: u64,
 }
 
 impl Prior {
-    /// The prior of a load planning `context` rows of context in launches
-    /// of at most `launch_rows` rows, the widest row class of which is
-    /// `region_rows`.
-    ///
-    /// # Panics
-    /// Where `launch_rows` or `region_rows` is zero.
-    pub fn of(context: u64, launch_rows: u64, region_rows: u64) -> Result<Self, PriorOverflow> {
+    /// Price every admitted prompt launch, including a partial final one.
+    pub fn full_prompt(context: u64, launch_rows: u64, region_rows: u64) -> Result<Self, PriorOverflow> {
+        assert!(context > 0, "invariant violated: a terminal row needs a nonempty context");
         assert!(launch_rows > 0, "invariant violated: a prior's launch has at least one row");
         assert!(region_rows > 0, "invariant violated: a prior's region has at least one row");
-        let narrow = |figure: u64| u32::try_from(figure).map_err(|_| PriorOverflow);
-        let context = context.max(2);
-        let prefill_tokens = context / 2;
-        let decode_steps = context - prefill_tokens;
         Ok(Self {
-            prefill_tokens,
-            decode_steps,
-            decode_depth: narrow(prefill_tokens + decode_steps / 2)?,
-            launch_rows: narrow(launch_rows)?,
-            prefill_launches: prefill_tokens.div_ceil(launch_rows),
-            prefill_depth: narrow(prefill_tokens / 2)?,
+            prompt_rows: u32::try_from(context).map_err(|_| PriorOverflow)?,
+            launch_rows: u32::try_from(launch_rows).map_err(|_| PriorOverflow)?,
             region_rows,
         })
     }
 
-    /// Expected decode steps per prompt in this workload prior.
-    pub fn decode_steps(&self) -> u64 {
-        self.decode_steps
+    pub fn launches(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
+        (0..self.prompt_rows).step_by(self.launch_rows as usize)
+            .map(|depth| (self.launch_rows.min(self.prompt_rows - depth), depth))
     }
 
-    /// The prior's rates, its decode steps `step_seconds` each and its
-    /// prefill's launches priced on the resident step `resident(rows,
-    /// depth)`.
-    pub fn rates<E>(&self, step_seconds: f64, resident: impl Fn(u32, u32) -> Result<f64, E>) -> Result<WorkloadRates, E> {
-        let launch = resident(self.launch_rows, self.prefill_depth)?;
-        let prefill_seconds = self.prefill_launches as f64 * launch;
-        Ok(WorkloadRates::prior(step_seconds, self.decode_steps as f64, self.prefill_tokens as f64, prefill_seconds))
+    pub fn decode_depth(&self) -> u32 {
+        self.prompt_rows - 1
+    }
+
+    /// One terminal decode per full-prompt comparison.
+    pub fn decode_steps(&self) -> u64 {
+        1
+    }
+
+    pub fn rates<E>(&self, step_seconds: f64, mut resident: impl FnMut(u32, u32) -> Result<f64, E>) -> Result<WorkloadRates, E> {
+        let mut prefill_seconds = 0.;
+        for (rows, depth) in self.launches() {
+            prefill_seconds += resident(rows, depth)?;
+        }
+        Ok(WorkloadRates::prior(step_seconds, self.decode_steps() as f64, self.prompt_rows as f64, prefill_seconds))
     }
 }
 
 /// Consecutive or not, the streamed layers of one routed kind: their kind
 /// ([`ExpertPass::kind`]), its experts, the experts a row selects, how
-/// many layers are of it, and the bytes of one merged expert output row
-/// (`[H] A` in `merged.experts`, `0` when unspecified).
+/// many layers are of it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PassLayers {
     pub kind: RoutedKind,
     pub experts: u64,
     pub selected: u64,
     pub layers: u64,
-    pub merged_row_bytes: u64,
 }
 
 impl PassLayers {
     /// The streamed layers of `passes` grouped by their routed kind, each
     /// layer's `experts` in decoder order, `selected` a row, in order of
-    /// first appearance (with `merged_row_bytes = 0`).
+    /// first appearance.
     ///
     /// # Panics
     /// Where two layers of one kind have other experts.
     pub fn of(passes: &ExpertPass, experts: impl IntoIterator<Item = u64>, selected: u64) -> Vec<Self> {
-        Self::of_with_rows(passes, experts.into_iter().map(|e| (e, 0)), selected)
-    }
-
-    /// The streamed layers of `passes` grouped by their routed kind, each
-    /// layer's `(experts, merged_row_bytes)` in decoder order, `selected` a
-    /// row, in order of first appearance.
-    ///
-    /// # Panics
-    /// Where two layers of one kind disagree on `experts` or `merged_row_bytes`.
-    pub fn of_with_rows(
-        passes: &ExpertPass,
-        layers: impl IntoIterator<Item = (u64, u64)>,
-        selected: u64,
-    ) -> Vec<Self> {
         let mut kinds = Vec::<Self>::new();
-        for (layer, (experts, merged_row_bytes)) in layers.into_iter().enumerate() {
+        for (layer, experts) in experts.into_iter().enumerate() {
             let kind = passes.kind(layer);
             match kinds.iter_mut().find(|known| known.kind == kind) {
                 Some(known) => {
                     assert_eq!(known.experts, experts, "invariant violated: layers of {kind:?} have other experts");
-                    assert_eq!(
-                        known.merged_row_bytes, merged_row_bytes,
-                        "invariant violated: layers of {kind:?} have other merged row bytes"
-                    );
                     known.layers += 1;
                 }
                 None => kinds.push(Self {
@@ -177,7 +145,6 @@ impl PassLayers {
                     experts,
                     selected,
                     layers: 1,
-                    merged_row_bytes,
                 }),
             }
         }
@@ -185,44 +152,52 @@ impl PassLayers {
     }
 }
 
-/// How a prompt pass executes its grouped expert projection:
-/// - `chunk_div`: number of sequential block chunks (`pass_chunk_div >= 1`)
-///   that `routed_experts` splits its grouped blocks into to bound
-///   intermediate VRAM scratch.
-/// - `experts_shared`: whether `merged.experts` (`[B, T, H] A`) is placed in
-///   host-mapped shared memory (`Store::Shared`, written and read across the
-///   host link) instead of device memory (`Store::Device`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PassForm {
-    pub chunk_div: u64,
-    pub experts_shared: bool,
-}
+/// Tile height shared by grouped expert placement, pass planning, and the
+/// decoder's grouped prefill tensors. Every active expert pads to this height.
+pub const ROUTED_TILE_ROWS: u64 = 16;
 
-impl PassForm {
-    /// Unchunked, device-resident grouped expert pass (`chunk_div = 1`,
-    /// `experts_shared = false`).
-    pub const DEVICE: Self = Self { chunk_div: 1, experts_shared: false };
-}
-
-/// Minimum sequential kernel launches per extra chunk in `routed_experts`
-/// (`grids`, `expand`, `down`).
-const CHUNK_LAUNCHES: u64 = 3;
-
-/// Per-expert block height (`TILE_ROWS`) that grouped prefill pads each active
-/// expert's token list to.
-pub const ROUTED_TILE_ROWS: u64 = 32;
-
-/// Expected GEMM rows executed for `choices` routed token-expert assignments
-/// across `experts` active experts when each active expert pads to a multiple
-/// of [`ROUTED_TILE_ROWS`]: at least one full tile per active expert, and half
-/// a tile of trailing zero-padding on average.
-pub(crate) fn routed_padded_choices(experts: f64, choices: f64) -> f64 {
-    let tile = ROUTED_TILE_ROWS as f64;
-    if experts > 0.0 {
-        (choices + experts * ((tile - 1.0) / 2.0)).max(experts * tile)
-    } else {
-        0.0
+/// Expected rows in the grouped contractions under the same independent
+/// row routing as `expert_union`. Each expert receives a binomial count
+/// X with probability selected / experts per row. The device emits
+/// ceil(X / T) blocks of T rows. Compute the expected padding from X mod T
+/// by cyclic convolution, with storage independent of the prompt length.
+pub(crate) fn routed_padded_choices(experts: u64, selected: u64, rows: u64) -> f64 {
+    const T: usize = ROUTED_TILE_ROWS as usize;
+    type Residues = [f64; T];
+    fn add_counts(left: Residues, right: Residues) -> Residues {
+        let mut sum = [0.; T];
+        for (a, pa) in left.into_iter().enumerate() {
+            for (b, pb) in right.iter().enumerate() {
+                sum[(a + b) % T] += pa * pb;
+            }
+        }
+        sum
     }
+
+    assert!(selected > 0 && selected <= experts);
+    if rows <= ROUTED_TILE_ROWS {
+        return ROUTED_TILE_ROWS as f64 * expert_union(experts, selected, rows);
+    }
+    let probability = selected as f64 / experts as f64;
+    let mut group = [0.; T];
+    group[0] = 1. - probability;
+    group[1] = probability;
+    let mut total = [0.; T];
+    total[0] = 1.;
+    let mut remaining = rows;
+    while remaining != 0 {
+        if remaining & 1 != 0 {
+            total = add_counts(total, group);
+        }
+        remaining >>= 1;
+        if remaining != 0 {
+            group = add_counts(group, group);
+        }
+    }
+    let padding = total.iter().enumerate().skip(1)
+        .map(|(r, mass)| (T - r) as f64 * mass)
+        .sum::<f64>();
+    rows as f64 * selected as f64 + experts as f64 * padding
 }
 
 /// The routed seconds a prompt of `prompt_rows` rows takes in passes over
@@ -248,81 +223,44 @@ pub(crate) fn routed_prompt_seconds(
     launches: u64,
     reads: &dyn Fn(u64) -> f64,
 ) -> f64 {
-    routed_prompt_seconds_for(passes, routed, windows, region_rows, prompt_rows, launches, PassForm::DEVICE, None, reads)
+    prompt_passes(passes, routed, windows, region_rows, prompt_rows, launches)
+        .map(|(rows, count, compute)| count as f64 * (compute + reads(rows)))
+        .fold(0., |sum, pass| sum + pass)
 }
 
-/// [`routed_prompt_seconds`] for a specific grouped-pass execution form
-/// ([`PassForm`]):
-/// - When `form.chunk_div > 1`, each extra chunk (`chunk_div - 1`) in
-///   `routed_experts` adds [`CHUNK_LAUNCHES`] sequential kernel launches per
-///   layer per window per pass plus boundary expert weight re-reads across
-///   adjacent chunks.
-/// - When `form.experts_shared` is true, `merged.experts` (`[B, T, H] A`) lies
-///   in host-mapped shared memory (`Store::Shared`) instead of device memory
-///   (`Store::Device`), so every live routed choice (`rows * selected`) pays
-///   one write (`routed_experts` down epilogue) and one read (`routed_combine`
-///   / `routed_scatter`) across the host link at the net link-vs-VRAM penalty
-///   ([`ExpertPass::shared_activation_penalty_s_per_byte`]).
-///
-/// # Panics
-/// Where `region_rows` or `launches` is zero, or their product overflows `u64`.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn routed_prompt_seconds_for(
-    passes: &ExpertPass,
-    routed: &[PassLayers],
+fn prompt_passes<'a>(
+    passes: &'a ExpertPass,
+    routed: &'a [PassLayers],
     windows: u64,
     region_rows: u64,
     prompt_rows: u64,
     launches: u64,
-    form: PassForm,
-    shared_s_per_byte: Option<f64>,
-    reads: &dyn Fn(u64) -> f64,
-) -> f64 {
+) -> impl Iterator<Item = (u64, u64, f64)> + 'a {
     assert!(region_rows > 0, "invariant violated: a prompt pass's region has at least one row");
     assert!(launches > 0, "invariant violated: a prompt pass runs at least one launch");
     let pass_rows = region_rows.checked_mul(launches).expect("invariant violated: a prompt pass's rows overflow u64");
-    let windows = windows.max(1) as f64;
-    let extra_chunks = form.chunk_div.max(1) - 1;
-    let launch_s = passes.launch_seconds();
-    let shared_penalty_spb = if form.experts_shared {
-        passes.shared_activation_penalty_s_per_byte(shared_s_per_byte)
-    } else {
-        0.0
-    };
-    let one = |rows: u64| -> f64 {
-        routed
-            .iter()
-            .map(|kind| {
-                let union = expert_union(kind.experts, kind.selected, rows);
-                let experts = union / windows;
-                let choices = (rows * kind.selected) as f64 / windows;
-                let compute_and_weights = passes.kind_seconds(
-                    kind.kind,
-                    experts,
-                    routed_padded_choices(experts, choices),
-                );
-                let chunk_overhead = if extra_chunks > 0 {
-                    let boundary_experts = (extra_chunks as f64).min(experts);
-                    (extra_chunks * CHUNK_LAUNCHES) as f64 * launch_s
-                        + passes.kind_weight_seconds(kind.kind, boundary_experts)
-                } else {
-                    0.0
-                };
-                // Each live choice writes `[H] A` to `merged.experts` (down
-                // epilogue) and reads `[H] A` back (combine/scatter).
-                let shared_overhead = if shared_penalty_spb > 0.0 && kind.merged_row_bytes > 0 {
-                    let live_bytes = (rows * kind.selected) as f64 * kind.merged_row_bytes as f64;
-                    2.0 * live_bytes * shared_penalty_spb
-                } else {
-                    0.0
-                };
-                kind.layers as f64 * (windows * (compute_and_weights + chunk_overhead) + shared_overhead)
-            })
-            .sum::<f64>()
-            + reads(rows)
-    };
-    let (whole, rest) = (prompt_rows / pass_rows, prompt_rows % pass_rows);
-    whole as f64 * one(pass_rows) + if rest > 0 { one(rest) } else { 0.0 }
+    assert!(windows > 0, "a grouped pass requires at least one window");
+    let windows = windows as f64;
+    [(pass_rows, prompt_rows / pass_rows), (prompt_rows % pass_rows, 1)]
+        .into_iter()
+        .filter(|&(rows, count)| rows != 0 && count != 0)
+        .map(move |(rows, count)| {
+            let compute = routed
+                .iter()
+                .map(|kind| {
+                    let union = expert_union(kind.experts, kind.selected, rows);
+                    let experts = union / windows;
+                    let padded = routed_padded_choices(kind.experts, kind.selected, rows) / windows;
+                    let compute_and_weights = passes.kind_seconds(
+                        kind.kind,
+                        experts,
+                        padded,
+                    );
+                    kind.layers as f64 * windows * compute_and_weights
+                })
+                .sum::<f64>();
+            (rows, count, compute)
+        })
 }
 
 /// The prices of one bank's holdings under the workload prior: its layers
@@ -340,8 +278,7 @@ pub struct BankPrices {
     region_rows: u64,
     prompt_rows: u64,
     decode_rows: u64,
-    shared_s_per_byte: Option<f64>,
-    tier_dma: Option<ReadLine>,
+    tier_transfer: TierTransfer,
 }
 
 impl BankPrices {
@@ -368,6 +305,15 @@ impl BankPrices {
     ) -> Self {
         assert!(region_rows > 0, "invariant violated: a bank's prompt region has at least one row");
         assert!(decode_rows > 0, "invariant violated: a bank's decode row budget is at least one row");
+        let tier_transfer = if layers
+            .lines()
+            .iter()
+            .any(|l| matches!(l.host.tier, crate::expert_lines::HostTier::Discrete(_)))
+        {
+            TierTransfer::LinkZeroCopy
+        } else {
+            TierTransfer::UnifiedInPlace
+        };
         Self {
             layers,
             pass,
@@ -379,53 +325,55 @@ impl BankPrices {
             region_rows,
             prompt_rows,
             decode_rows,
-            shared_s_per_byte: None,
-            tier_dma: None,
+            tier_transfer,
         }
     }
 
-    /// Attach a measured host-mapped SM-pull / zero-copy rate (`seconds / byte`)
-    /// for pricing host-shared `merged.experts` passes (`PassForm::experts_shared`).
-    pub fn with_shared_s_per_byte(mut self, shared_s_per_byte: Option<f64>) -> Self {
-        self.shared_s_per_byte = shared_s_per_byte.filter(|spb| spb.is_finite() && *spb > 0.0);
+    /// Attach an explicit [`TierTransfer`] mode (e.g. [`TierTransfer::DiscreteDma`]
+    /// for asynchronous CE H2D DMA fills in [`Self::prompt_seconds`]).
+    ///
+    /// # Panics
+    /// Where `tier_transfer` conflicts with the layers' static [`crate::HostTier`].
+    pub fn with_tier_transfer(mut self, tier_transfer: TierTransfer) -> Self {
+        for lines in self.layers.lines() {
+            tier_transfer.assert_matches_tier(&lines.host.tier);
+        }
+        self.tier_transfer = tier_transfer;
         self
     }
 
-    /// Attach the measured CE H2D DMA line for pricing asynchronous host-tier
-    /// prefill fills (`tier_copy_dma`) in [`Self::prompt_seconds_for`].
-    pub fn with_tier_dma(mut self, tier_dma: Option<ReadLine>) -> Self {
-        self.tier_dma = tier_dma;
-        self
+    /// Conservative time for any non-whole holding. Includes rounding
+    /// of the file-backed timeline even when no particular misses are known.
+    pub fn streamed_lower_bound(&self) -> f64 {
+        self.layers.streamed_floor(self.compute.streamed)
+    }
+
+    /// Prepare lower bounds shared by all boxes of one pass geometry.
+    pub fn residency_bounds(&self, launches: u64) -> ResidencyBounds<'_> {
+        let mut bounds = self.layers.decode_envelope(self.compute, self.read);
+        for (rows, count, compute) in prompt_passes(
+            &self.pass, &self.routed, self.windows, self.region_rows, self.prompt_rows, launches,
+        ) {
+            bounds.add_pass(rows, count, compute, self.tier_transfer);
+        }
+        bounds
     }
 
     /// A decode step's seconds holding `held` of each layer's experts.
     pub fn step_seconds(&self, held: &HeldSlots) -> f64 {
-        self.layers.step_seconds(None, self.read, held, 1.0, self.compute).total_seconds
+        self.layers.step_seconds(RoutingModel::GenericPrior, self.read, held, 1.0, self.compute).total_seconds
     }
 
-    /// A whole-context prompt's routed seconds in unchunked, device-resident
-    /// passes of `launches` launches holding `held` ([`Self::prompt_seconds_for`]
-    /// at [`PassForm::DEVICE`]).
+    /// Routed computation and storage misses of each prompt pass.
     pub fn prompt_seconds(&self, launches: u64, held: &HeldSlots) -> f64 {
-        self.prompt_seconds_for(launches, held, PassForm::DEVICE)
-    }
-
-    /// A whole-context prompt's routed seconds in passes of `launches`
-    /// launches holding `held` under `form`: each pass's compute, the reads of
-    /// its misses ([`StreamedLayers::pass_reads`]), chunked-pass overhead
-    /// (`form.chunk_div > 1`), and host-link traffic for `merged.experts` when
-    /// `form.experts_shared` is set.
-    pub fn prompt_seconds_for(&self, launches: u64, held: &HeldSlots, form: PassForm) -> f64 {
-        let reads = |rows: u64| self.layers.pass_reads(self.read, self.tier_dma, held, rows as f64);
-        routed_prompt_seconds_for(
+        let reads = |rows: u64| self.layers.pass_reads(self.read, self.tier_transfer, held, rows as f64);
+        routed_prompt_seconds(
             &self.pass,
             &self.routed,
             self.windows,
             self.region_rows,
             self.prompt_rows,
             launches,
-            form,
-            self.shared_s_per_byte,
             &reads,
         )
     }
@@ -446,21 +394,6 @@ impl BankPrices {
     /// The model store's read line.
     pub fn read(&self) -> ReadLine {
         self.read
-    }
-
-    /// Seconds to reload `evicted_bytes` of resident bank slots displaced by a
-    /// prompt pass's working set: along the measured host-tier DMA line when
-    /// `from_host_tier` is true, else along the model store's read line.
-    pub fn refill_seconds(&self, evicted_bytes: u64, from_host_tier: bool) -> f64 {
-        if evicted_bytes == 0 {
-            return 0.0;
-        }
-        let line = if from_host_tier {
-            self.tier_dma.unwrap_or(self.read)
-        } else {
-            self.read
-        };
-        line.seconds(evicted_bytes)
     }
 
     /// The free records the model store's path needs for moves of `bytes`
@@ -575,19 +508,36 @@ mod tests {
             launch: 0.,
             decode: None,
         };
-        ExpertPass::new(rates, Vec::new(), HostReads::Read)
+        ExpertPass::new(rates, Vec::new(), HostReads::Read).unwrap()
+    }
+
+    #[test]
+    fn full_prompt_quote_preserves_units_and_launch_boundaries() {
+        let quote = Prior::full_prompt(75, 32, 32).unwrap();
+        assert_eq!(quote.launches().collect::<Vec<_>>(), [(32, 0), (32, 32), (11, 64)]);
+        assert_eq!(quote.decode_depth(), 74);
+        for scale in [1., 1024.] {
+            let rates = quote.rates(2. * scale, |rows, depth| Ok::<_, ()>((rows + depth) as f64 * scale)).unwrap();
+            assert_eq!(rates.requests_per_s * scale, 1. / (32. + 64. + 75. + 2.));
+            assert_eq!(rates.decode_steps_per_s, rates.requests_per_s);
+            assert_eq!(rates.prefill_tokens_per_s * scale, 75. / (32. + 64. + 75.));
+        }
+        let one = Prior::full_prompt(1, 32, 32).unwrap();
+        assert_eq!(one.launches().collect::<Vec<_>>(), [(1, 0)]);
+        assert_eq!(one.decode_depth(), 0);
+        assert_eq!(Prior::full_prompt(u64::MAX, 32, 32), Err(PriorOverflow));
     }
 
     #[test]
     #[should_panic(expected = "invariant violated")]
     fn prior_rejects_zero_launch_rows() {
-        let _ = Prior::of(1024, 0, 16);
+        let _ = Prior::full_prompt(1024, 0, 16);
     }
 
     #[test]
     #[should_panic(expected = "invariant violated")]
     fn prior_rejects_zero_region_rows() {
-        let _ = Prior::of(1024, 16, 0);
+        let _ = Prior::full_prompt(1024, 16, 0);
     }
 
     #[test]

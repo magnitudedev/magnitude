@@ -1,3 +1,4 @@
+use crate::experts::layout::{LandingEntry, PlacementRow, ScratchRequest, TransferList};
 use super::*;
 use crate::assessment::Notice;
 
@@ -85,7 +86,7 @@ fn a_conveyors_records_cycle_as_rounds_convert() {
             scratch.request(step.sequence(), round(index));
             assert_eq!(until_answered(scratch, step.sequence(), round(index)), Answer::Answered);
             if index == 0 {
-                rounds = (scratch.load(step.sequence(), round(0), constants::SCRATCH_STAGED) as u64)
+                rounds = (scratch.load(step.sequence(), round(0), ScratchRequest::STAGED) as u64)
                     .div_ceil(ROUND_RECORDS);
             }
             // Until the device arrives at the next round, this round's
@@ -149,7 +150,7 @@ fn a_rounds_answer_needs_no_transfer() {
     release.send(()).unwrap();
     writer.join().unwrap();
     assert_eq!(harness.verdict(0, decode.sequence()), Some(Answer::Answered));
-    assert_eq!(harness.tiered[0].load(constants::LIST_SEQUENCE as usize), low_word(prompt.sequence()));
+    assert_eq!(harness.tiered[0].load(TransferList::SEQUENCE as usize), low_word(prompt.sequence()));
     assert_eq!(tiered, [(record, 5)], "the tier list names 5 at its tier record");
     harness.park(&prompt, 0);
     decode.complete().unwrap();
@@ -300,7 +301,7 @@ fn a_groups_requests_of_a_layer_are_served_in_order_once_their_rounds_arrive() {
         harness.second.store(expert, i32::from((1..3).contains(&expert)));
     }
     for step in &steps {
-        scratch.request(step.sequence(), constants::SCRATCH_ASK);
+        scratch.request(step.sequence(), ScratchRequest::ASK);
     }
     // Requested, but no round has arrived: neither is served.
     std::thread::sleep(Duration::from_millis(50));
@@ -478,9 +479,9 @@ fn a_groups_last_step_seeds_the_most_recent_experts() {
     let steps = harness.group(&[StepRoute::Grouped; 2]);
     let seeds = &harness.seeds[0];
     harness.scratch(&steps[0], 0, &[6, 7]);
-    assert_ne!(seeds.load(constants::LIST_SEQUENCE as usize), low_word(steps[0].sequence()));
+    assert_ne!(seeds.load(TransferList::SEQUENCE as usize), low_word(steps[0].sequence()));
     harness.scratch(&steps[1], 0, &[0, 1, 2, 3, 4, 5, 7]);
-    assert_eq!(seeds.load(constants::LIST_SEQUENCE as usize), low_word(steps[1].sequence()));
+    assert_eq!(seeds.load(TransferList::SEQUENCE as usize), low_word(steps[1].sequence()));
     let listed = listed(seeds);
     // The last step's experts, the highest first; expert 6, routed only
     // by the step before, ranks below them all.
@@ -503,7 +504,7 @@ fn a_running_steps_seeds_wait_for_its_end_and_a_tainted_ones_are_never_mapped() 
     harness.scratch(&step, 0, &[3, 4]);
     assert_eq!(harness.commit_seeds(&step, 0).len(), 2, "layer 0 seeds 3 and 4");
     let before = pulse.late_beats();
-    pulse.beat_after(Duration::from_millis(4 * constants::PULSE_SPINS as u64 * 70 / 1_000_000));
+    pulse.beat_after(Duration::from_millis(4 * magnitude_kernels::entries::constants::PULSE_SPINS as u64 * 70 / 1_000_000));
     assert_eq!(pulse.late_beats(), before + 1, "the late beat was never counted");
     // The device passes layer 0: its request at layer 1 arrives and is
     // served, the step still running.
@@ -535,7 +536,7 @@ fn a_last_step_expiring_before_its_request_is_taken_seeds_nothing_there() {
     assert_eq!(harness.commit_seeds(&step, 0).len(), 2, "layer 0 seeds 3 and 4");
     // The device reaches layer 1, the host's pulse still, and its wait
     // there ends on it before the host takes the request.
-    pulse.beat_after(Duration::from_millis(4 * constants::PULSE_SPINS as u64 * 70 / 1_000_000));
+    pulse.beat_after(Duration::from_millis(4 * magnitude_kernels::entries::constants::PULSE_SPINS as u64 * 70 / 1_000_000));
     harness.expire(&step, 1);
     assert_eq!(harness.seed_pairs(&step, 1), [], "layer 1's seed copy copies layer 0's seeds");
     assert!(matches!(step.complete(), Err(StepFailure::Interrupted(_))));
@@ -554,7 +555,7 @@ fn a_later_steps_expiry_in_a_merged_prompt_group_interrupts_earlier_steps() {
     let (s0, s1) = (steps.remove(0), steps.remove(0));
     harness.scratch(&s0, 0, &[3]);
     harness.scratch(&s1, 0, &[4]);
-    pulse.beat_after(Duration::from_millis(4 * constants::PULSE_SPINS as u64 * 70 / 1_000_000));
+    pulse.beat_after(Duration::from_millis(4 * magnitude_kernels::entries::constants::PULSE_SPINS as u64 * 70 / 1_000_000));
     // Only the second step's wait expired on the still pulse; s0's own
     // SLOT_EXPIRED was never written.
     harness.expire(&s1, 0);
@@ -836,17 +837,17 @@ fn a_layer_is_whole_independent_of_partial_siblings_in_its_group() {
     // The tier keeps every expert either layer lands, beyond its reserve.
     let harness = lending("whole-layer", EXPERTS, 2 * EXPERTS as u64, 2, STAGING, DECODE, STAGING + 2 * EXPERTS as u32, Placer::Tier, true);
     let shared = harness.watcher.shared();
-    let whole = |layer: usize| harness.layers[layer].5.load(constants::POLICY_WHOLE as usize);
-    let resolved = |layer: usize| harness.layers[layer].5.load(constants::POLICY_RESOLVED as usize);
+    let whole = |layer: usize| harness.layers[layer].5.load(magnitude_kernels::entries::constants::POLICY_WHOLE as usize);
+    let resolved = |layer: usize| harness.layers[layer].5.load(magnitude_kernels::entries::constants::POLICY_RESOLVED as usize);
     harness.promoted(0, &(0..EXPERTS).collect::<Vec<_>>());
     harness.promoted(1, &(0..6).collect::<Vec<_>>());
     assert_eq!(shared.holdings().0, [EXPERTS, 6]);
     // Layer 0 holds all of its experts at home; layer 1 is still partial.
-    until(&harness.layers[0].5, constants::POLICY_WHOLE as usize, 1);
+    until(&harness.layers[0].5, magnitude_kernels::entries::constants::POLICY_WHOLE as usize, 1);
     assert_eq!((whole(0), whole(1)), (1, 0), "a full layer at home is whole while its sibling is partial");
     assert_eq!(resolved(0), 1, "a whole layer is also resolved");
     harness.promoted(1, &[6, 7]);
-    until(&harness.layers[1].5, constants::POLICY_WHOLE as usize, 1);
+    until(&harness.layers[1].5, magnitude_kernels::entries::constants::POLICY_WHOLE as usize, 1);
     assert_eq!((whole(0), whole(1)), (1, 1));
 }
 
@@ -985,7 +986,7 @@ fn a_group_claims_its_lent_records_and_returns_them_empty() {
 fn a_whole_banks_prompt_group_reads_nothing_and_claims_no_lent_record() {
     let conveying = Conveying::of(4);
     let harness = lending_bank("whole-store", EXPERTS, 2 * EXPERTS as u64, 2, STAGING, conveying, 2 * EXPERTS as u32, Placer::Bank, false, 0, true);
-    let whole = (0..2).all(|layer| harness.layers[layer].5.load(constants::POLICY_WHOLE as usize) == 1);
+    let whole = (0..2).all(|layer| harness.layers[layer].5.load(magnitude_kernels::entries::constants::POLICY_WHOLE as usize) == 1);
     assert!(whole, "a bank imported whole into the one store is whole");
     let steps = begin(harness.watcher.shared(), &[StepRoute::Grouped; 2], !whole).unwrap();
     for step in steps {
@@ -1642,7 +1643,7 @@ fn reclaim_slots_yielded_borrower_in_same_round_re_conveys_immediately() {
 /// - 8 layers across 4 distinct mixed-quant `scratch_form`s (`layer % 4`),
 /// - `windows == 1` with 8 chain places and multi-set merges (`1`, `4`, `8`),
 /// - tight `HostTier` (< 2 layers) and tight `Conveyor` (< 1 layer),
-/// - exact `native_target.rs::run_sets` wavefront where `Front(L+1, set 0)`
+/// - exact prefill wavefront where `Front(L+1, set 0)`
 ///   publishes before `Pass(L, set 1..)` runs,
 /// - mid-prefill `HostTier` growth (`from.step() > last`),
 /// - byte-for-byte verification of every cold expert landed in `ScratchRing`.
@@ -1650,7 +1651,7 @@ fn reclaim_slots_yielded_borrower_in_same_round_re_conveys_immediately() {
 fn async_dma_scratch_ring_deepseek_stress() {
     use crate::experts::copies::Copies;
     use crate::experts::transport::{ExpertTransport, PassKey, PassReaderEvent, ReaderId, ScratchGenId};
-    use crate::programs::native_target_graph::Passes;
+    use crate::experts::watcher::scratch::pass_ranges;
 
     const STRESS_LAYERS: usize = 8;
     const STRESS_EXPERTS: usize = 8;
@@ -1749,7 +1750,7 @@ fn async_dma_scratch_ring_deepseek_stress() {
     };
 
     let maps: Vec<StampedMap> = (0..STRESS_LAYERS)
-        .map(|_| StampedMap::new(words(STRESS_EXPERTS as u64 * constants::MAP_WORDS, 0)))
+        .map(|_| StampedMap::new(words(STRESS_EXPERTS as u64 * PlacementRow::WORDS, 0)))
         .collect();
     let tier_maps: Vec<Words> = (0..STRESS_LAYERS).map(|_| words(STRESS_EXPERTS as u64, -1)).collect();
     let scratch_tables: Vec<ExchangeTable> = (0..STRESS_LAYERS)
@@ -1780,17 +1781,16 @@ fn async_dma_scratch_ring_deepseek_stress() {
                 stack: index,
                 next_visit: None,
                 draft: false,
-                direct_tier: false,
                 experts: STRESS_EXPERTS,
                 layer_window: STRESS_EXPERTS,
                 map: maps[index].view().clone(),
                 file: file_tables[index].clone(),
                 scratch: scratch_tables[index].clone(),
                 routing: words(stress_words.flight * stress_words.routing_words(), 0),
-                keys: words(stress_words.flight * constants::VERIFY_ROWS * STRESS_EXPERTS as u64, 0),
-                policy: words(constants::POLICY_WORDS, 0),
+                keys: words(stress_words.flight * magnitude_kernels::entries::constants::VERIFY_ROWS * STRESS_EXPERTS as u64, 0),
+                policy: words(magnitude_kernels::entries::constants::POLICY_WORDS, 0),
                 front: words(stress_words.ring_words(), 0),
-                site: None,
+                cpu_site: false,
                 stored: (0..3).map(stored_tensor).collect(),
                 slots: None,
                 scratch_tensors: Some(scratch_backing.clone()),
@@ -1798,11 +1798,11 @@ fn async_dma_scratch_ring_deepseek_stress() {
                 scratch_form: vec![index % 4 + 1; 3],
                 landing: None,
                 rounds: (0..stress_words.rounds)
-                    .map(|_| LandingList::new(words(constants::LANDING_ENTRY(ROUND_RECORDS), 0), round_bounds))
+                    .map(|_| LandingList::new(words(LandingEntry::entry(ROUND_RECORDS), 0), round_bounds))
                     .collect(),
                 lists: ListRecords { bank: STRESS_BANK_RECORDS, tier: tier_extent },
-                tiered: words(constants::LIST_ENTRY(STRESS_EXPERTS as u64), 0),
-                seeds: words(constants::LIST_ENTRY(STRESS_EXPERTS as u64), 0),
+                tiered: words(TransferList::entry(STRESS_EXPERTS as u64), 0),
+                seeds: words(TransferList::entry(STRESS_EXPERTS as u64), 0),
                 windows: layer_windows[index].clone(),
             }
         })
@@ -1823,6 +1823,7 @@ fn async_dma_scratch_ring_deepseek_stress() {
             footprints: Vec::new(),
             group_reads: reads.iter().map(|r| PlacedLayerWords { group_reads: r.clone(), stride: STRESS_EXPERTS }).collect(),
             groups: vec![Group {
+                landing_capacity: 2,
                 commits,
                 tier: Some(tier_tensors),
                 bank: bank_views,
@@ -1907,14 +1908,13 @@ fn async_dma_scratch_ring_deepseek_stress() {
             }
         }
 
-        // Exact `native_target.rs::run_sets` wavefront:
+        // Each wave overlaps a new front with the preceding back.
         // index = 0..=STRESS_LAYERS; `block = index.checked_sub(1)`.
-        // `merges_of(group, at)` is per-layer, matching `native_target.rs`'s `sets[at]`.
+        // `merges_of(group, at)` is per layer.
         for index in 0..=STRESS_LAYERS {
             let block = index.checked_sub(1);
             let merged = block.map_or(1, |at| watcher.shared().steps.merges_of(seqs[0], at));
-            let pass_sets: Vec<std::ops::Range<usize>> = Passes::with_launches(STRESS_PLACES)
-                .sets(STRESS_PLACES, merged)
+            let pass_sets: Vec<std::ops::Range<usize>> = pass_ranges(STRESS_PLACES, merged, STRESS_PLACES)
                 .collect();
             for set in &pass_sets {
                 if let Some(at) = block {
@@ -2001,7 +2001,7 @@ fn async_dma_scratch_ring_deepseek_stress() {
                         for e in 0..STRESS_EXPERTS {
                             flags[place].store(e, if routed[index][place].contains(&e) { 1 } else { 0 });
                         }
-                        scratch_tables[index].request(seqs[place], constants::SCRATCH_ASK);
+                        scratch_tables[index].request(seqs[place], ScratchRequest::ASK);
                         watcher.shared().events().notify();
                     }
                 }
@@ -2133,7 +2133,7 @@ fn async_dma_delayed_layer_reader_preserves_window_table_and_held_bank_payload_a
     };
 
     let maps: Vec<StampedMap> = (0..LAYERS)
-        .map(|_| StampedMap::new(words(EXP as u64 * constants::MAP_WORDS, 0)))
+        .map(|_| StampedMap::new(words(EXP as u64 * PlacementRow::WORDS, 0)))
         .collect();
     let tier_maps: Vec<Words> = (0..LAYERS).map(|_| words(EXP as u64, -1)).collect();
     let scratch_tables: Vec<ExchangeTable> = (0..LAYERS)
@@ -2166,28 +2166,27 @@ fn async_dma_delayed_layer_reader_preserves_window_table_and_held_bank_payload_a
                 stack: index,
                 next_visit: None,
                 draft: false,
-                direct_tier: false,
                 experts: EXP,
                 layer_window: EXP,
                 map: maps[index].view().clone(),
                 file: file_tables[index].clone(),
                 scratch: scratch_tables[index].clone(),
                 routing: words(region_words.flight * region_words.routing_words(), 0),
-                keys: words(region_words.flight * constants::VERIFY_ROWS * EXP as u64, 0),
-                policy: words(constants::POLICY_WORDS, 0),
+                keys: words(region_words.flight * magnitude_kernels::entries::constants::VERIFY_ROWS * EXP as u64, 0),
+                policy: words(magnitude_kernels::entries::constants::POLICY_WORDS, 0),
                 front: words(region_words.ring_words(), 0),
-                site: None,
+                cpu_site: false,
                 stored: (0..3).map(stored_tensor).collect(),
                 slots: None,
                 scratch_tensors: Some(scratch_backing.clone()),
                 scratch_form: vec![1, 1, 1],
                 landing: None,
                 rounds: (0..region_words.rounds)
-                    .map(|_| LandingList::new(words(constants::LANDING_ENTRY(ROUND_RECORDS), 0), round_bounds))
+                    .map(|_| LandingList::new(words(LandingEntry::entry(ROUND_RECORDS), 0), round_bounds))
                     .collect(),
                 lists: ListRecords { bank: BANK_RECS, tier: u64::from(tier_total) },
-                tiered: words(constants::LIST_ENTRY(EXP as u64), 0),
-                seeds: words(constants::LIST_ENTRY(EXP as u64), 0),
+                tiered: words(TransferList::entry(EXP as u64), 0),
+                seeds: words(TransferList::entry(EXP as u64), 0),
                 windows: layer_windows[index].clone(),
             }
         })
@@ -2208,6 +2207,7 @@ fn async_dma_delayed_layer_reader_preserves_window_table_and_held_bank_payload_a
             footprints: Vec::new(),
             group_reads: reads.iter().map(|r| PlacedLayerWords { group_reads: r.clone(), stride: EXP }).collect(),
             groups: vec![Group {
+                landing_capacity: 2,
                 commits: commits.clone(),
                 tier: Some(tier_tensors),
                 bank: bank_views,
@@ -2272,7 +2272,7 @@ fn async_dma_delayed_layer_reader_preserves_window_table_and_held_bank_payload_a
         for e in 0..EXP {
             flags[0].store(e, if e < 2 { 1 } else { 0 });
         }
-        scratch_tables[0].request(seq1, constants::SCRATCH_ASK);
+        scratch_tables[0].request(seq1, ScratchRequest::ASK);
         watcher.shared().events().notify();
         let ready0 = transport.take_prefill_sync(0, seq1, 0).unwrap();
         let key0 = PassKey { generation: ready0.generation, group: seq1, layer: 0, set_start: 0, window: 0 };
@@ -2293,7 +2293,7 @@ fn async_dma_delayed_layer_reader_preserves_window_table_and_held_bank_payload_a
         for e in 0..EXP {
             flags[0].store(e, 0);
         }
-        scratch_tables[1].request(seq1, constants::SCRATCH_ASK);
+        scratch_tables[1].request(seq1, ScratchRequest::ASK);
         watcher.shared().events().notify();
         let ready1 = transport.take_prefill_sync(1, seq1, 0).unwrap();
         let key1 = PassKey { generation: ready1.generation, group: seq1, layer: 1, set_start: 0, window: 0 };
@@ -2340,7 +2340,7 @@ fn async_dma_delayed_layer_reader_preserves_window_table_and_held_bank_payload_a
         for e in 0..EXP {
             flags[0].store(e, if e == 0 || e == 1 || e == 3 || e == 4 { 1 } else { 0 });
         }
-        scratch_tables[0].request(seq2, constants::SCRATCH_ASK);
+        scratch_tables[0].request(seq2, ScratchRequest::ASK);
         watcher.shared().events().notify();
         let ready0 = transport.take_prefill_sync(0, seq2, 0).unwrap();
         let key0 = PassKey { generation: ready0.generation, group: seq2, layer: 0, set_start: 0, window: 0 };
@@ -2365,7 +2365,7 @@ fn async_dma_delayed_layer_reader_preserves_window_table_and_held_bank_payload_a
         for e in 0..EXP {
             flags[0].store(e, if e == 4 || e == 5 { 1 } else { 0 });
         }
-        scratch_tables[1].request(seq2, constants::SCRATCH_ASK);
+        scratch_tables[1].request(seq2, ScratchRequest::ASK);
         watcher.shared().events().notify();
         let ready1 = transport.take_prefill_sync(1, seq2, 0).unwrap();
         let key1 = PassKey { generation: ready1.generation, group: seq2, layer: 1, set_start: 0, window: 0 };
@@ -2572,7 +2572,7 @@ fn gpu_prefill_convert_forced_wrap_d2h_warming_and_cancel_restart() {
         parts: vec![StoredPart { file: 0, base: kind as u64 * EXP as u64 * RECORD, pitch: RECORD, bytes: RECORD }],
         pool: kind,
     };
-    let map = StampedMap::new(words(EXP as u64 * constants::MAP_WORDS, 0));
+    let map = StampedMap::new(words(EXP as u64 * PlacementRow::WORDS, 0));
     let tier_map = words(EXP as u64, -1);
     let scratch_table = ExchangeTable::new(Words::aligned_cpu_tensor(&device, region_words.scratch().words()), region_words.scratch(), steps.pulse()).unwrap();
     let file_table = ExchangeTable::new(Words::aligned_cpu_tensor(&device, region_words.file().words()), region_words.file(), steps.pulse()).unwrap();
@@ -2583,29 +2583,28 @@ fn gpu_prefill_convert_forced_wrap_d2h_warming_and_cancel_restart() {
         stack: 0,
         next_visit: None,
         draft: false,
-                direct_tier: false,
         experts: EXP,
         layer_window: EXP,
         map: map.view().clone(),
         file: file_table,
         scratch: scratch_table.clone(),
         routing: words(region_words.flight * region_words.routing_words(), 0),
-        keys: words(region_words.flight * constants::VERIFY_ROWS * EXP as u64, 0),
-        policy: words(constants::POLICY_WORDS, 0),
+        keys: words(region_words.flight * magnitude_kernels::entries::constants::VERIFY_ROWS * EXP as u64, 0),
+        policy: words(magnitude_kernels::entries::constants::POLICY_WORDS, 0),
         front: words(region_words.ring_words(), 0),
-        site: None,
+        cpu_site: false,
         stored: (0..3).map(stored_tensor).collect(),
         slots: None,
         scratch_tensors: Some(scratch_backing.clone()),
         scratch_form: vec![0; 3],
         landing: None,
         rounds: vec![LandingList::new(
-            words(constants::LANDING_ENTRY(CONV_RECS), 0),
+            words(LandingEntry::entry(CONV_RECS), 0),
             ListBounds { from: CONV_RECS, to: EXP as u64, lent: 0 },
         )],
         lists: ListRecords { bank: BANK_RECS, tier: u64::from(tier_total) },
-        tiered: words(constants::LIST_ENTRY(EXP as u64), 0),
-        seeds: words(constants::LIST_ENTRY(EXP as u64), 0),
+        tiered: words(TransferList::entry(EXP as u64), 0),
+        seeds: words(TransferList::entry(EXP as u64), 0),
         windows: vec![window_table.clone()],
     };
     let converted = Arc::new(AtomicUsize::new(0));
@@ -2624,6 +2623,7 @@ fn gpu_prefill_convert_forced_wrap_d2h_warming_and_cancel_restart() {
             footprints: Vec::new(),
             group_reads: vec![PlacedLayerWords { group_reads: words(crate::FlightDepth::PIPELINED.steps(1) * EXP as u64, 0), stride: EXP }],
             groups: vec![Group {
+                landing_capacity: 2,
                 commits: words(BANK_RECS, 0),
                 tier: Some(tier_tensors),
                 bank: bank_views,
@@ -2692,7 +2692,7 @@ fn gpu_prefill_convert_forced_wrap_d2h_warming_and_cancel_restart() {
         for e in 0..EXP {
             flag_words.store(e, 1);
         }
-        scratch_table.request(seq1, constants::SCRATCH_ASK);
+        scratch_table.request(seq1, ScratchRequest::ASK);
         watcher.shared().events().notify();
         let ready = transport.take_prefill_sync(0, seq1, 0).unwrap();
         assert_eq!(converted.load(Ordering::Relaxed), EXP, "all 6 cold experts must convert on GPU");
@@ -2736,7 +2736,7 @@ fn gpu_prefill_convert_forced_wrap_d2h_warming_and_cancel_restart() {
         for e in 0..EXP {
             flag_words.store(e, 1);
         }
-        scratch_table.request(seq2, constants::SCRATCH_ASK);
+        scratch_table.request(seq2, ScratchRequest::ASK);
         watcher.shared().events().notify();
         let ready = transport.take_prefill_sync(0, seq2, 0).unwrap();
         let after_req2 = converted.load(Ordering::Relaxed);
@@ -2781,7 +2781,7 @@ fn gpu_prefill_convert_forced_wrap_d2h_warming_and_cancel_restart() {
         for e in 0..EXP {
             flag_words.store(e, if e < 3 { 1 } else { 0 });
         }
-        scratch_table.request(seq4, constants::SCRATCH_ASK);
+        scratch_table.request(seq4, ScratchRequest::ASK);
         watcher.shared().events().notify();
         let ready = transport.take_prefill_sync(0, seq4, 0).unwrap();
         let key = PassKey { generation: ready.generation, group: seq4, layer: 0, set_start: 0, window: 0 };

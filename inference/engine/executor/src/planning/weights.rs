@@ -16,10 +16,7 @@ use magnitude_family_contracts::{
     WeightDescriptor, WeightKind, WeightRole, WeightScope,
 };
 use magnitude_state::KvCodec;
-use crate::operators::{code, scalar};
-use crate::programs::graph::GraphError;
-use crate::programs::graph::facts::{Numbers, constant};
-use seismic::{Argument, BackendName, DType, Dim, Element, GgufScales, Grid, Layout, MetalPacking, OperandRecipe};
+use seismic::{BackendName, DType, Element, GgufScales, Grid, Layout, OperandRecipe};
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasher, Hasher};
@@ -202,14 +199,6 @@ pub struct StreamedRows {
     /// tiles pass through, as stored. 0 of a table whose rows the host
     /// writes into their slots (`TableFill::Stored`).
     pub staging_rows: u64,
-    /// The landing slots, the last rows of `shape`'s slots: where a read of
-    /// rows the device selects finds each row it names that the other slots
-    /// do not hold, landed by the host as stored (`landing_bytes`) and
-    /// converted ahead of the read. The most rows one such read of the load
-    /// names (`selected_read_rows`); 0 of a load without
-    /// one, and of a stored table, whose filler writes every row a read
-    /// names into its slots.
-    pub landing_rows: u64,
     /// How readers find a row's slot.
     pub directory: DirectoryForm,
     pub fill: TableFill,
@@ -228,16 +217,10 @@ pub struct TableFlights {
 }
 
 impl TableFlights {
-    /// A launch brings a table's absent tiles at most twice: as the host
-    /// builds it (`ResidentTable::indices`), and as the host observes its
-    /// completion, landing its selected read's tiles in slots of their own
-    /// (`SubmittedRead::complete`).
-    pub const BRINGS: usize = 2;
-
-    /// The stagings a held class of `places` places has in flight
-    /// ([`super::FlightDepth::capacity`]).
+    /// One batch of missing tiles per gather, including device selections
+    /// resolved before binding the gather.
     pub fn stagings(self, places: usize) -> usize {
-        self.flights.capacity(places, self.lanes, Self::BRINGS) + usize::from(self.fronts) * Self::BRINGS
+        self.flights.capacity(places, self.lanes, 1) + usize::from(self.fronts)
     }
 }
 
@@ -387,20 +370,6 @@ impl WeightPlan {
         )
     }
 
-    /// Whether the weight is an imported table whose landing slots hold the
-    /// rows a read of rows the device selects names that its other slots do
-    /// not (`StreamedRows::landing_rows`).
-    pub fn lands_selected_rows(&self) -> bool {
-        matches!(
-            self.streamed(),
-            Some(StreamedRows {
-                fill: TableFill::Imported(_),
-                landing_rows: 1..,
-                ..
-            })
-        )
-    }
-
     /// The source code depth retained by a progressive placement.
     pub(crate) fn progressive_depth(&self) -> Option<ProgressiveCodeDepth> {
         self.descriptor.progressive().map(|(_, depth)| depth)
@@ -418,10 +387,9 @@ impl WeightPlan {
     }
 
     /// The shape `[R, F]` of a streamed table's device directory
-    /// (`DirectoryForm`); `[0, 1]`, the empty directory, of a weight held
-    /// whole.
+    /// (`DirectoryForm`), empty unless slots are read via the device directory.
     pub fn directory_shape(&self) -> [u64; 2] {
-        self.streamed().map_or([0, 1], |streamed| {
+        self.streamed().filter(|table| table.fill == TableFill::Stored).map_or([0, 1], |streamed| {
             [
                 streamed
                     .directory
@@ -438,14 +406,13 @@ impl WeightPlan {
     }
 
     /// The stored bytes of a streamed table's rows its slots do not hold
-    /// (its landing slots hold a read's rows only until it converts them),
     /// each as the model file stores it: what its steps read from the file.
     /// None of a weight held otherwise.
     pub fn unheld_bytes(&self) -> Result<u64, String> {
         let Some(streamed) = self.streamed() else {
             return Ok(0);
         };
-        let held = self.table_slots().saturating_sub(streamed.landing_rows).min(streamed.table_rows);
+        let held = self.table_slots().min(streamed.table_rows);
         representation_bytes(self.source, &[1, self.table_width()])?
             .checked_mul(streamed.table_rows - held)
             .ok_or_else(|| "unheld table bytes overflow".to_owned())
@@ -461,22 +428,15 @@ impl WeightPlan {
         vec![rows, self.table_width()]
     }
 
-    /// The allocations a streamed table holds beside its slots: the
-    /// directory, the staging its tiles pass through and the landing staging
-    /// its landing slots are converted from, both as stored, and the notice a
-    /// selected read's step copies its `[rows, 2]` selection into. Zeros for
-    /// a weight held whole.
-    pub fn streamed_bytes(&self) -> Result<[u64; 4], String> {
-        let Some(streamed) = self.streamed() else {
-            return Ok([0; 4]);
+    /// Additional tensor storage beside slots. Stored tables publish a
+    /// directory, imported tables submit conversions through a staging ring.
+    pub fn streamed_bytes(&self) -> Result<[u64; 2], String> {
+        let directory = if self.stored_in_slots() {
+            representation_bytes(Element::i32(), &self.directory_shape())?
+        } else {
+            0
         };
-        let rows = |rows| self.table_rows_shape(rows);
-        Ok([
-            representation_bytes(Element::i32(), &self.directory_shape())?,
-            self.staging_bytes(1)?,
-            representation_bytes(self.upload, &rows(streamed.landing_rows))?,
-            representation_bytes(Element::i32(), &[streamed.landing_rows, 2])?,
-        ])
+        Ok([directory, self.staging_bytes(1)?])
     }
 
     /// The stagings a streamed table's tiles pass through, as stored, that a
@@ -518,53 +478,12 @@ impl WeightPlan {
         }
     }
 
-    /// The entries of the record table the weight's storage holds where its
-    /// import entry writes it through a record port
-    /// (`ModelLoadPlan::with_record_ports`): a weight imported whole binds
-    /// its import view's matrices (`native_import::import_view`), and a
-    /// streamed imported table's slots hold the table of their tiles, into
-    /// which every run and landed read binds (`DeviceTable::new`); a stored
-    /// table's slots, which `stored_rows` reads through a record port, hold
-    /// the table of their records (`StoredTable::new`). None of a weight no
-    /// entry imports: a banked stack (its records are the bank's) and a
-    /// plane the host places.
-    pub fn record_table_entries(&self) -> Result<u64, String> {
-        match self.holding {
-            Holding::Banked { .. } => Ok(0),
-            Holding::Streamed(StreamedRows {
-                fill: TableFill::Stored,
-                ..
-            }) => Ok(self.shape[0]),
-            Holding::Streamed(_) => Ok(self.shape[0] / self.resident.tile_rows()),
-            Holding::Whole if self.placed_on_host() => Ok(0),
-            Holding::Whole => crate::programs::native_import::import_view(&self.shape)
-                .map(|[matrices, ..]| matrices)
-                .map_err(|error| error.to_string()),
-        }
-    }
-
     /// The extent of the weight's accumulator-scale port: 0 without a
     /// second-level scale, else its resident scale's (1 for a matrix, the
     /// stack's matrix count for a stacked weight).
     pub fn scale_extent(&self) -> u64 {
         self.scale.as_ref().map_or(0, |scale| scale.extent)
     }
-}
-
-/// A resident weight's token packing: a weight in the layout the
-/// token-packing projection forms read (Metal's `rows32`) that the form
-/// admits (`Element::metal_packing`); `None` for any other.
-fn packing(resident: Element) -> Option<MetalPacking> {
-    (resident.layout() == Layout::Rows32)
-        .then(|| resident.metal_packing())
-        .flatten()
-}
-
-/// The columns of one run of a resident weight's packing bound, the columns
-/// that share a scale, for a weight with a token packing; `None` for any
-/// other.
-pub fn packing_run(resident: Element) -> Option<u64> {
-    packing(resident).map(|packing| u64::from(packing.run()))
 }
 
 /// The extent of a weight's packing bound (the `packing_bound` entry), the
@@ -575,7 +494,7 @@ pub fn packing_run(resident: Element) -> Option<u64> {
 /// (`kernels/metal/lib/projection/packing.h`) certify their activation gains
 /// against it rather than against every row of the format.
 fn packing_bound(resident: Element, logical: &[u64]) -> u64 {
-    match (logical, packing_run(resident)) {
+    match (logical, resident.packing_run()) {
         ([_, columns], Some(run)) if columns % run == 0 => columns / run,
         _ => 0,
     }
@@ -696,10 +615,10 @@ pub struct EmbeddingBinding {
     pub activation: Element,
 }
 
-/// A rounding as the entries take it (`rounding.seismic`'s four scalars):
+/// A rounding as the entries take it (`attention.seismic`'s four scalars):
 /// the one conversion of a [`RowRounding`] to them, for every entry that
-/// rounds a row. A graph holds its scalars as numbers
-/// ([`RoundingArgs::words`]) and its floor, held as its bits, as a real.
+/// rounds a row. The floor uses its f32 bit pattern so that the set of
+/// rounding parameters has a stable identity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct RoundingArgs {
     pub block: i32,
@@ -721,18 +640,6 @@ impl RoundingArgs {
         f32::from_bits(self.amax_floor_bits)
     }
 
-    /// A graph's part of it: its integer scalars as numbers and its floor
-    /// as a real, which reach only its entries' arguments; none where it
-    /// rounds nothing.
-    pub(crate) fn part(self) -> Option<(RoundingWords<u64>, f64)> {
-        self.rounds().then(|| {
-            (
-                RoundingWords { block: code(self.block), element: code(self.element), scale: code(self.scale) },
-                f64::from(self.amax_floor()),
-            )
-        })
-    }
-
     /// Whether the Metal and CUDA entries can round a `width`-value row
     /// with it (`round_lanes`): they spread the row over 32 lanes of
     /// `width / 32` values, and a run lies within one lane or spans a power
@@ -751,47 +658,6 @@ impl RoundingArgs {
         // stays within a lane or spans a power of two of whole lanes.
         let runs = width / block;
         width.is_multiple_of(32) && (runs.is_multiple_of(32) || runs.is_power_of_two())
-    }
-}
-
-/// A rounding's integer scalars (`block`, `element`, `scale`) as numbers of
-/// a graph; its floor is a real ([`RoundingArgs::part`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct RoundingWords<D = Dim> {
-    pub block: D,
-    pub element: D,
-    pub scale: D,
-}
-
-impl<D> Numbers<D> for RoundingWords<D> {
-    type Of<E> = RoundingWords<E>;
-    fn map<E>(self, f: &mut impl FnMut(D) -> E) -> RoundingWords<E> {
-        RoundingWords { block: f(self.block), element: f(self.element), scale: f(self.scale) }
-    }
-}
-
-/// A rounding as an entry's four scalar arguments.
-#[derive(Clone, Copy)]
-pub(crate) struct RoundingArguments {
-    pub block: Argument<i32>,
-    pub element: Argument<i32>,
-    pub scale: Argument<i32>,
-    pub amax_floor: Argument<f32>,
-}
-
-impl RoundingArguments {
-    /// The arguments of a graph's rounding part ([`RoundingArgs::part`]):
-    /// every scalar 0 where it has none.
-    pub(crate) fn of(part: Option<(&RoundingWords, &Argument<f64>)>) -> Result<Self, GraphError> {
-        Ok(match part {
-            Some((words, amax_floor)) => Self {
-                block: scalar(&words.block, "a rounding's run")?,
-                element: scalar(&words.element, "a rounding's element code")?,
-                scale: scalar(&words.scale, "a rounding's scale code")?,
-                amax_floor: amax_floor.f32(),
-            },
-            None => Self { block: 0.into(), element: 0.into(), scale: 0.into(), amax_floor: 0.0.into() },
-        })
     }
 }
 
@@ -819,18 +685,14 @@ pub fn rounding_args(rounding: RowRounding) -> RoundingArgs {
     }
 }
 
-/// The static axes the attention entries are specialized to: its
-/// structure and its numbers. Optional parts of the operator are axes of
-/// extent 0 or 1 (`attention.seismic`), which its [`AttentionForm`]
-/// decides.
+/// The attention form controls optional arguments. The widths determine
+/// the extents bound by those arguments.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct AttentionShape<T = (), A = ()> {
     pub form: AttentionForm<T, A>,
-    pub widths: AttentionWidths<u64>,
+    pub widths: AttentionWidths,
     /// The layer's trained key rounding (`ProjectedRows::rounding`), applied
-    /// to each prepared key before it is attended and stored: the dense
-    /// entries' `KR` ([`Self::rounds_keys`]) and their four `key_*`
-    /// scalars.
+    /// to each prepared key before it is attended and stored.
     pub key_rounding: RoundingArgs,
 }
 
@@ -844,156 +706,61 @@ impl<T, A> AttentionShape<T, A> {
         }
     }
 
-    /// Its numbers as constant dimensions: what every arithmetic of it below
-    /// is computed from ([`AttentionWidths`]).
-    fn dims(&self) -> AttentionWidths<Dim> {
-        constant(self.widths)
-    }
-
+    /// Number of query heads.
     pub fn heads(&self) -> u64 {
-        self.dims().heads().fixed()
+        self.widths.kv_heads.checked_mul(self.widths.group).expect("validated query head count")
     }
 
-    /// `KR` ∈ {0, 1}: whether the dense entries round each prepared key.
-    pub fn rounds_keys(&self) -> u64 {
-        u64::from(self.key_rounding.rounds())
-    }
-
-    /// `I` ∈ {0, W}: gate columns after each query head's W columns.
+    /// Gate columns appended to each query head.
     pub fn interleaved_gate(&self) -> u64 {
-        self.dims().interleaved_gate(&self.form).fixed()
+        match self.form.gate {
+            GateSpec::Interleaved => self.widths.width,
+            GateSpec::None | GateSpec::Separate(..) => 0,
+        }
     }
 
-    /// `U` ∈ {0, 1, W}: separate gate values per query head.
+    /// Separate gate values per query head.
     pub fn separate_gate(&self) -> u64 {
-        self.dims().separate_gate(&self.form).fixed()
+        match self.form.gate {
+            GateSpec::None | GateSpec::Interleaved => 0,
+            GateSpec::Separate(SeparateGate::Head, _) => 1,
+            GateSpec::Separate(SeparateGate::Element, _) => self.widths.width,
+        }
     }
 
-    /// Whether the shape takes a form beyond the base dense mix every
-    /// backend's decode entry is held to: a query norm apart from the key's,
-    /// stored-key values, adjacent or trailing pairs, the output rotary,
-    /// rounded keys or picks. Only such a shape's decode classes may attend
-    /// with the prefill entry (`operators::attention::graph::dense_decodes`).
-    pub fn extends_base_form(&self) -> bool {
-        let form = &self.form;
-        form.query_norm != form.key_norm
-            || form.stored_key()
-            || form.is_absorbed()
-            || form.rotary_adjacent
-            || form.rotary_trailing
-            || form.output_rotary
-            || self.key_rounding.rounds()
-            || self.widths.picks != 0
-    }
-
-    /// `Q`: query (and interleaved gate) projection rows.
+    /// Query and interleaved gate projection rows.
     pub fn query_rows(&self) -> u64 {
-        self.dims().query_rows(&self.form).fixed()
+        let columns = self.widths.width.checked_add(self.interleaved_gate()).expect("validated query width");
+        self.heads().checked_mul(columns).expect("validated query projection")
     }
 
-    /// `GR`: separate gate projection rows.
     pub fn gate_rows(&self) -> u64 {
-        self.dims().gate_rows(&self.form).fixed()
+        self.heads().checked_mul(self.separate_gate()).expect("validated gate projection")
     }
 
-    /// `K`: key projection rows.
+    fn kv_width(&self) -> u64 {
+        self.widths.kv_heads.checked_mul(self.widths.width).expect("validated key/value width")
+    }
+
     pub fn key_rows(&self) -> u64 {
-        self.dims().key_rows(&self.form).fixed()
+        if self.form.is_fresh() { self.kv_width() } else { 0 }
     }
 
-    /// `V`: value projection rows.
     pub fn value_rows(&self) -> u64 {
-        self.dims().value_rows(&self.form).fixed()
-    }
-
-    /// `VK` ∈ {0, 1}: whether the values are the stored keys.
-    pub fn stored_key(&self) -> u64 {
-        u64::from(self.form.stored_key())
+        if self.form.projects_values() { self.kv_width() } else { 0 }
     }
 
     /// Unrotated columns of a head.
     pub fn static_width(&self) -> u64 {
-        self.dims().static_width().fixed()
+        let rotated = self.widths.rotary_pairs.checked_mul(2).expect("validated rotary width");
+        self.widths.width.checked_sub(rotated).expect("rotary columns fit in a head")
     }
-
-    /// The projection entry's dimensions at `rows` rows, its query segment
-    /// projecting `query_segment` rows (`AttentionBinding::query_segment_rows`).
-    pub fn project_dimensions(&self, rows: u64, query_segment: u64) -> [(&'static str, u64); 6] {
-        fixed(self.dims().project_dimensions(&self.form, Dim::from(rows), Dim::from(query_segment)))
-    }
-
-    /// Projection of history rows has no query or gate outputs.
-    pub fn key_value_dimensions(&self, rows: u64) -> [(&'static str, u64); 6] {
-        fixed(self.dims().key_value_dimensions(&self.form, Dim::from(rows)))
-    }
-
-    /// The static axes of the fused attention entries.
-    pub fn mix_statics(&self) -> [(&'static str, u64); 16] {
-        fixed(self.dims().mix_statics(&self.form))
-    }
-
-    /// The static axes of the dense fused entries: the shared ones, then
-    /// the key rounding and the second source's picks, which no K8/V4 entry
-    /// holds.
-    pub fn dense_mix_statics(&self) -> Vec<(&'static str, u64)> {
-        let widths = self.dims();
-        self.mix_statics()
-            .into_iter()
-            .chain(fixed(widths.dense_statics(self.key_rounding.rounds())))
-            .collect()
-    }
-
-    /// The dense fused entries' dimensions: [`Self::mix_dimensions`], the
-    /// key rounding, the picks and the second source's plane rows `TS`.
-    pub fn dense_mix_dimensions(
-        &self,
-        rows: u64,
-        history_rows: u64,
-        segments: u64,
-        selected_rows: u64,
-    ) -> Vec<(&'static str, u64)> {
-        let widths = self.dims();
-        self.mix_dimensions(rows, history_rows, segments)
-            .into_iter()
-            .chain(fixed(widths.dense_statics(self.key_rounding.rounds())))
-            .chain([("TS", selected_rows)])
-            .collect()
-    }
-
-    /// The fused entries' dimensions for `rows` rows over `history_rows`
-    /// history rows read in `segments` visible spans.
-    pub fn mix_dimensions(
-        &self,
-        rows: u64,
-        history_rows: u64,
-        segments: u64,
-    ) -> [(&'static str, u64); 19] {
-        fixed(self.dims().mix_dimensions(
-            &self.form,
-            Dim::from(rows),
-            Dim::from(history_rows),
-            Dim::from(segments),
-        ))
-    }
-}
-
-impl AttentionShape {
-    /// Whether the cache-publishing entries lack the fused entries' axis
-    /// `name`.
-    pub fn unread_by_appends(name: &str) -> bool {
-        matches!(name, "G" | "I" | "U" | "SK" | "NQ" | "RO" | "R" | "KS" | "TS" | "AB")
-    }
-}
-
-/// Named dimensions of constant [`Dim`]s as their values.
-fn fixed<const N: usize>(dimensions: [(&'static str, Dim); N]) -> [(&'static str, u64); N] {
-    dimensions.map(|(name, dimension)| (name, dimension.fixed()))
 }
 
 /// Where an attention's gate values come from: none, `W` columns after each
 /// query head's in its projection (`I = W`), or a separate projection
 /// segment ([`SeparateGate`]) carrying `T` (`()` in a shape's form,
-/// `Element` in a kernel binding, `PackedWeight` in a graph's weights).
+/// `Element` in a kernel binding).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum GateSpec<T = ()> {
     None,
@@ -1200,196 +967,18 @@ impl<T, A> AttentionForm<T, A> {
     }
 }
 
-/// An [`AttentionShape`]'s numbers: `D`, `KV`, `G`, `P`, `W` and `KS`. As
-/// [`Dim`]s, with its [`AttentionForm`], they are the one owner of the
-/// shape's arithmetic, which a graph's builder records and the shape's
-/// own accessors evaluate at constants.
+/// Physical extents of an attention layer. Its form determines which
+/// projections are present and the number of rows each one produces.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct AttentionWidths<D> {
-    /// `D`: the hidden width.
-    pub hidden: D,
-    /// `KV`: key/value heads.
-    pub kv_heads: D,
-    /// `G`: query heads per key/value head.
-    pub group: D,
-    /// `P`: rotated pairs of a head.
-    pub rotary_pairs: D,
-    /// `W = 2P + S`: the head width.
-    pub width: D,
-    /// `KS`: the picks each row reads from the layer's second, index-list
-    /// source (its selection's `top`); 0 for a layer reading one source.
-    /// The dense attending entries alone hold it.
-    pub picks: D,
-}
-
-impl<D> Numbers<D> for AttentionWidths<D> {
-    type Of<E> = AttentionWidths<E>;
-    fn map<E>(self, f: &mut impl FnMut(D) -> E) -> AttentionWidths<E> {
-        AttentionWidths {
-            hidden: f(self.hidden),
-            kv_heads: f(self.kv_heads),
-            group: f(self.group),
-            rotary_pairs: f(self.rotary_pairs),
-            width: f(self.width),
-            picks: f(self.picks),
-        }
-    }
-}
-
-/// `1` where `flag` holds, else `0`: a 0/1 axis.
-pub(crate) fn axis(flag: bool) -> Dim {
-    Dim::from(u64::from(flag))
-}
-
-impl AttentionWidths<Dim> {
-    /// `KV · G`: the query heads.
-    pub(crate) fn heads(&self) -> Dim {
-        &self.kv_heads * &self.group
-    }
-
-    /// `I`: gate columns after each query head's.
-    pub(crate) fn interleaved_gate<T, A>(&self, form: &AttentionForm<T, A>) -> Dim {
-        match form.gate {
-            GateSpec::Interleaved => self.width.clone(),
-            GateSpec::None | GateSpec::Separate(..) => Dim::from(0),
-        }
-    }
-
-    /// `U`: separate gate values per query head.
-    pub(crate) fn separate_gate<T, A>(&self, form: &AttentionForm<T, A>) -> Dim {
-        match form.gate {
-            GateSpec::None | GateSpec::Interleaved => Dim::from(0),
-            GateSpec::Separate(SeparateGate::Head, _) => Dim::from(1),
-            GateSpec::Separate(SeparateGate::Element, _) => self.width.clone(),
-        }
-    }
-
-    /// `Q`: query (and interleaved gate) projection rows.
-    pub(crate) fn query_rows<T, A>(&self, form: &AttentionForm<T, A>) -> Dim {
-        self.heads() * (&self.width + self.interleaved_gate(form))
-    }
-
-    /// `GR`: separate gate projection rows.
-    pub(crate) fn gate_rows<T, A>(&self, form: &AttentionForm<T, A>) -> Dim {
-        self.heads() * self.separate_gate(form)
-    }
-
-    /// `KV · W`: a row's keys or values.
-    pub(crate) fn key_width(&self) -> Dim {
-        &self.kv_heads * &self.width
-    }
-
-    /// `K`: key projection rows.
-    pub(crate) fn key_rows<T, A>(&self, form: &AttentionForm<T, A>) -> Dim {
-        match form.is_fresh() {
-            true => self.key_width(),
-            false => Dim::from(0),
-        }
-    }
-
-    /// `V`: value projection rows.
-    pub(crate) fn value_rows<T, A>(&self, form: &AttentionForm<T, A>) -> Dim {
-        match form.projects_values() {
-            true => self.key_width(),
-            false => Dim::from(0),
-        }
-    }
-
-    /// `S`: a head's unrotated columns.
-    pub(crate) fn static_width(&self) -> Dim {
-        &self.width - &self.rotary_pairs * 2
-    }
-
-    /// The projection entry's dimensions at `rows` rows, its query segment
-    /// projecting `query_segment` rows: the query projection's rows, or a
-    /// low-rank query's `rank` rows of `qr`.
-    pub(crate) fn project_dimensions<T, A>(
-        &self,
-        form: &AttentionForm<T, A>,
-        rows: Dim,
-        query_segment: Dim,
-    ) -> [(&'static str, Dim); 6] {
-        [
-            ("M", rows),
-            ("D", self.hidden.clone()),
-            ("Q", query_segment),
-            ("GR", self.gate_rows(form)),
-            ("K", self.key_rows(form)),
-            ("V", self.value_rows(form)),
-        ]
-    }
-
-    /// A projection of history rows alone: no query or gate outputs.
-    pub(crate) fn key_value_dimensions<T, A>(
-        &self,
-        form: &AttentionForm<T, A>,
-        rows: Dim,
-    ) -> [(&'static str, Dim); 6] {
-        let mut dimensions = self.project_dimensions(form, rows, Dim::from(0));
-        dimensions[3].1 = Dim::from(0);
-        dimensions
-    }
-
-    /// The static axes of the fused attention entries.
-    pub(crate) fn mix_statics<T, A>(&self, form: &AttentionForm<T, A>) -> [(&'static str, Dim); 16] {
-        [
-            ("KV", self.kv_heads.clone()),
-            ("G", self.group.clone()),
-            ("P", self.rotary_pairs.clone()),
-            ("S", self.static_width()),
-            ("I", self.interleaved_gate(form)),
-            ("U", self.separate_gate(form)),
-            ("F", axis(form.is_fresh())),
-            ("NQ", axis(form.query_norm)),
-            ("N", axis(form.key_norm)),
-            ("NV", axis(form.value_norm)),
-            ("SK", axis(form.sinks)),
-            ("RA", axis(form.rotary_adjacent)),
-            ("RT", axis(form.rotary_trailing)),
-            ("RO", axis(form.output_rotary)),
-            ("VK", axis(form.stored_key())),
-            ("AB", axis(form.is_absorbed())),
-        ]
-    }
-
-    /// The dense fused entries' own static axes: whether they round keys
-    /// (`rounds`) and the second source's picks, which no K8/V4 entry holds.
-    pub(crate) fn dense_statics(&self, rounds: bool) -> [(&'static str, Dim); 2] {
-        [("KR", axis(rounds)), ("KS", self.picks.clone())]
-    }
-
-    /// The fused entries' dimensions for `rows` rows over `history_rows`
-    /// history rows read in `segments` visible spans.
-    pub(crate) fn mix_dimensions<T, A>(
-        &self,
-        form: &AttentionForm<T, A>,
-        rows: Dim,
-        history_rows: Dim,
-        segments: Dim,
-    ) -> [(&'static str, Dim); 19] {
-        let [kv, g, p, s, i, u, f, nq, n, nv, sk, ra, rt, ro, vk, ab] = self.mix_statics(form);
-        [
-            ("M", rows),
-            ("T", history_rows),
-            kv,
-            g,
-            p,
-            s,
-            i,
-            u,
-            f,
-            nq,
-            n,
-            nv,
-            sk,
-            ra,
-            rt,
-            ro,
-            vk,
-            ab,
-            ("R", segments),
-        ]
-    }
+pub struct AttentionWidths {
+    pub hidden: u64,
+    pub kv_heads: u64,
+    /// Query heads per key/value head.
+    pub group: u64,
+    pub rotary_pairs: u64,
+    pub width: u64,
+    /// Picks from a second, index-list source. Zero for a single source.
+    pub picks: u64,
 }
 
 /// An attention operator's kernel binding. Structural segments (`gate`,
@@ -1535,31 +1124,16 @@ pub enum CandidatesBinding {
 /// the restricted indexers' `top` picks (`candidate_rows`' `K`, which fills
 /// a pool of fewer units).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct CandidatePool<D = u64> {
-    pub blocks: D,
-    pub block_units: D,
-    pub top: D,
+pub struct CandidatePool {
+    pub blocks: u64,
+    pub block_units: u64,
+    pub top: u64,
 }
 
 impl CandidatePool {
-    /// [`CandidatePool::units`] of the model's pool.
+    /// Capacity of the candidate list for one row.
     pub fn units(&self) -> u64 {
-        constant(*self).units().fixed()
-    }
-}
-
-impl CandidatePool<Dim> {
-    /// The most units a row's pool list holds: its blocks' units, which
-    /// the fill never exceeds (`top ≤ blocks · block_units`).
-    pub(crate) fn units(&self) -> Dim {
-        &self.blocks * &self.block_units
-    }
-}
-
-impl<D> Numbers<D> for CandidatePool<D> {
-    type Of<E> = CandidatePool<E>;
-    fn map<E>(self, f: &mut impl FnMut(D) -> E) -> CandidatePool<E> {
-        CandidatePool { blocks: f(self.blocks), block_units: f(self.block_units), top: f(self.top) }
+        self.blocks.checked_mul(self.block_units).expect("validated candidate pool capacity")
     }
 }
 
@@ -1673,12 +1247,12 @@ impl AttentionBinding {
         let Some(selection) = self.selection else {
             return false;
         };
-        if selection.keys.gate.is_some()
-            || !matches!(
-                selection.indexer.input,
-                magnitude_family_contracts::IndexerInput::Hidden
-            )
-        {
+        // Pool gates and head weights have independent output segments.
+        // Neither changes the input row or the arithmetic of the Q/K pair.
+        if !matches!(
+            selection.indexer.input,
+            magnitude_family_contracts::IndexerInput::Hidden
+        ) {
             return false;
         }
         let recipe = self.query_segment().operand_recipe();
@@ -1786,7 +1360,18 @@ pub struct SelectionBinding {
     pub indexer: IndexerBinding,
 }
 
-/// A selected read's pooled keys (`IndexerKeys::Pooled`, unrounded): the
+impl SelectionBinding {
+    pub(crate) fn scratch_key(&self) -> (u64, u64, u64, u64) {
+        (
+            self.indexer.heads,
+            self.indexer.width,
+            self.indexer.top,
+            self.shape.words,
+        )
+    }
+}
+
+/// A selected read's pooled keys (`IndexerKeys::Pooled`): the
 /// per-token key projection's element and the softmax gate's (none for a
 /// mean pool), whether the gate has a per-place term (`PR` = rate), and the
 /// keys' norm: on the pooled key, or per token with its bias (`TN`).
@@ -1857,6 +1442,7 @@ pub enum SublayerTail {
 pub struct RecurrentBinding {
     pub key_heads: u64,
     pub value_heads: u64,
+    pub grouped: bool,
     pub width: u64,
     pub convolution_width: u64,
     /// Log-decays per value head and row (`GatedDelta::decay_width`).
@@ -2028,6 +1614,8 @@ impl ReadoutHead {
 pub struct FeaturesBinding {
     pub norm: Element,
     pub activation: Element,
+    /// Raw F32 residual conditioning is gathered before the exit transform.
+    pub residual_width: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -2154,12 +1742,6 @@ pub struct ModelLoadPlan {
     /// The expert bank of a load that streams its routed experts
     /// (`with_expert_bank`): the target's expert stacks are `Banked`.
     pub(super) bank: Option<super::ExpertBankPlan>,
-    /// The backend whose native import entries write the weights through
-    /// record ports (`with_record_ports`), which on a backend that binds
-    /// record tables leaves each imported weight's storage holding one
-    /// (`WeightPlan::record_table_entries`); none of a load no native
-    /// entry imports.
-    pub(super) record_ports: Option<seismic::BackendName>,
     /// Whether the load traces its routes: any expert bank it streams
     /// through records them (`ExpertBankPlan::recording`), whatever bank a
     /// plan builds of it.
@@ -2187,6 +1769,8 @@ pub struct ModelLoadPlan {
     /// selection kernels only; rank-0 drafter kernels continue to use the full
     /// `definition.decoder.active_vocabulary()`.
     pub(super) target_readout_vocabulary: Option<u64>,
+    /// Shared by placement, kernel inventory, attestation and execution.
+    rank: Option<crate::mesh::sharded::RankShardingFlags>,
     /// O(1) role lookup over `target`, `head`, and `vision` in `weights()`
     /// order; rebuilt whenever those vectors change shape or roles.
     role_index: FxHashMap<WeightRole, WeightSlot>,
@@ -2215,13 +1799,13 @@ impl ModelLoadPlan {
             readout_choices: Vec::new(),
             unplaced_output: Vec::new(),
             bank: Some(bank),
-            record_ports: None,
             recorded_routes: false,
-            decode_rows: magnitude_kernels::constants::VERIFY_ROWS,
+            decode_rows: magnitude_kernels::entries::constants::VERIFY_ROWS,
             head_steps: 1,
             prefill_submission: crate::programs::graph::PrefillSubmission::Graphed,
             parks_drafter_for_prefill: false,
             target_readout_vocabulary: None,
+            rank: None,
             role_index: FxHashMap::default(),
             bank_table_index: FxHashMap::default(),
         };
@@ -2321,6 +1905,7 @@ impl ModelLoadPlan {
         }
         let mut plan = self.clone();
         plan.target = sliced_target;
+        plan.rank = Some(crate::mesh::sharded::RankShardingFlags::for_rank(rank, shard_plan));
         // Sharded mesh readout uses packed output weights (`finalize_readout`
         // is never invoked on `P >= 2`), so drop progressive readout candidates.
         plan.readout_candidates.clear();
@@ -2427,18 +2012,6 @@ impl ModelLoadPlan {
     /// recording per-slot device graph executables (`ExpertBankPlan::direct_prefill_once`).
     pub fn direct_prefill_once(&self) -> bool {
         self.bank.as_ref().is_some_and(|bank| bank.direct_prefill_once)
-    }
-
-    /// Chunk divisor (`1`, `2`, or `4`) for CUDA `routed_experts` /
-    /// `routed_experts_up` intermediate scratch (`ExpertBankPlan::pass_chunk_div`).
-    pub fn pass_chunk_div(&self) -> u64 {
-        self.bank.as_ref().map_or(1, |bank| bank.pass_chunk_div.max(1))
-    }
-
-    /// Whether `merged.experts` is placed in host-mapped shared memory
-    /// (`ExpertBankPlan::pass_experts_shared`).
-    pub fn pass_experts_shared(&self) -> bool {
-        self.bank.as_ref().is_some_and(|bank| bank.pass_experts_shared)
     }
 
     /// Every weight byte the load holds, wherever it lies (what a weight
@@ -2795,7 +2368,7 @@ fn weight_demands_by_component(load: &ModelLoadPlan) -> Result<[ClaimDemand; 3],
         let demand = if weight.banked().is_some() {
             // The bank's `storage_demand()` is the single owner of all banked
             // expert records, lent allocations, and scales; retain only any
-            // per-weight device metadata (packing bound / record table).
+            // per-weight packing bound.
             let full = load.weight_storage_demand(weight)?;
             let scale = weight.scale.as_ref().map_or(0, |scale| scale.resident_bytes);
             let device = full
@@ -2833,30 +2406,6 @@ impl ModelLoadPlan {
 
     pub fn head(&self) -> Option<&[WeightPlan]> {
         self.head.as_ref().map(|head| head.weights.as_slice())
-    }
-
-    /// Whether target steps carry a per-row media mask (`LaunchControl::MediaMask`):
-    /// true iff the load has a vision component and the target uses either
-    /// media-row router selection biases (`Router::media_bias`) or blocking
-    /// n-gram media rules (`NGramMedia::Blocking`).
-    pub(crate) fn has_media_mask(&self, decoder: &magnitude_family_contracts::Decoder) -> bool {
-        if self.vision.is_none() {
-            return false;
-        }
-        decoder.blocks.iter().any(|block| {
-            block.sublayers.iter().any(|sublayer| match &sublayer.op {
-                magnitude_family_contracts::Operator::RoutedFfn(routed) => {
-                    routed.router.media_bias.is_some()
-                }
-                magnitude_family_contracts::Operator::NGramInput(ngram) => {
-                    ngram.hash.media == magnitude_family_contracts::NGramMedia::Blocking
-                }
-                magnitude_family_contracts::Operator::Parallel(branches) => branches.iter().any(
-                    |branch| matches!(&branch.op, magnitude_family_contracts::Operator::RoutedFfn(routed) if routed.router.media_bias.is_some()),
-                ),
-                _ => false,
-            })
-        })
     }
 
     pub fn vision(&self) -> Option<&[WeightPlan]> {
@@ -2949,13 +2498,13 @@ impl ModelLoadPlan {
             readout_choices: Vec::new(),
             unplaced_output: Vec::new(),
             bank: None,
-            record_ports: None,
             recorded_routes: false,
-            decode_rows: magnitude_kernels::constants::VERIFY_ROWS,
+            decode_rows: magnitude_kernels::entries::constants::VERIFY_ROWS,
             head_steps: 1,
             prefill_submission: crate::programs::graph::PrefillSubmission::Graphed,
             parks_drafter_for_prefill: false,
             target_readout_vocabulary: None,
+            rank: None,
             role_index: fx_map(),
             bank_table_index: fx_map(),
         };
@@ -3030,14 +2579,14 @@ impl ModelLoadPlan {
             self.bank.as_ref(),
             self.copies_token_rows(),
             history,
-        )
+        ).map(|plan| plan.with_shard(self.rank))
     }
 
     /// Plan every selected weight of a load of `limits` drafting by
     /// `method`. Packed weights become resident in `layout`
     /// (`resident_layout` of the engine's execution path and device
-    /// backend); streamed tables stage for the load's flights and land the
-    /// rows its reads of selected rows name (`selected_read_rows`).
+    /// backend); streamed tables stage for the load's flights and fit
+    /// a full gather of selected rows (`selected_read_rows`).
     pub fn derive(
         manifest: &PackageManifest,
         definition: &ModelDefinition,
@@ -3421,33 +2970,23 @@ impl ModelLoadPlan {
             readout_choices: Vec::new(),
             unplaced_output: Vec::new(),
             bank: None,
-            record_ports: None,
             recorded_routes: false,
-            decode_rows: magnitude_kernels::constants::VERIFY_ROWS,
+            decode_rows: magnitude_kernels::entries::constants::VERIFY_ROWS,
             head_steps: method.head_steps(),
             prefill_submission: crate::programs::graph::PrefillSubmission::Graphed,
             parks_drafter_for_prefill: false,
             target_readout_vocabulary: None,
+            rank: None,
             role_index,
             bank_table_index: fx_map(),
         };
         Ok(load)
     }
 
-    /// The load as `backend`'s native import entries import it: through
-    /// record ports, whose tables its weights' storage holds where the
-    /// backend binds them.
-    pub fn with_record_ports(self, backend: seismic::BackendName) -> Self {
-        Self {
-            record_ports: Some(backend),
-            ..self
-        }
-    }
-
     /// Size any expert bank built from this load for at most `decode_rows`
     /// rows per decode step (`1..=VERIFY_ROWS`).
     pub(crate) fn with_decode_rows(mut self, decode_rows: u64) -> Self {
-        self.decode_rows = decode_rows.clamp(1, magnitude_kernels::constants::VERIFY_ROWS);
+        self.decode_rows = decode_rows.clamp(1, magnitude_kernels::entries::constants::VERIFY_ROWS);
         self
     }
 
@@ -3524,34 +3063,6 @@ impl ModelLoadPlan {
             .is_some_and(|head| head.weights.iter().any(|w| w.role.kind == WeightKind::DraftOutput))
     }
 
-    /// Storage bytes of any optional `DraftOutput` coarse-shortlist weight (`0` if absent).
-    pub fn draft_shortlist_bytes(&self) -> Result<u64, String> {
-        let Some(head) = &self.head else {
-            return Ok(0);
-        };
-        let mut total = 0u64;
-        for w in &head.weights {
-            if w.role.kind == WeightKind::DraftOutput {
-                total = total
-                    .checked_add(self.weight_storage_bytes(w)?)
-                    .ok_or_else(|| "draft shortlist byte count overflows".to_owned())?;
-            }
-        }
-        Ok(total)
-    }
-
-    /// Storage bytes of the target's `Output` projection (`0` if absent).
-    pub fn target_output_bytes(&self) -> Result<u64, String> {
-        let role = WeightRole {
-            scope: WeightScope::Target,
-            kind: WeightKind::Output,
-        };
-        match self.target_weight(role) {
-            Some(weight) => self.weight_storage_bytes(weight),
-            None => Ok(0),
-        }
-    }
-
     /// Drop any optional `DraftOutput` coarse-shortlist weight so the drafter
     /// falls back to the target's `Output` projection when the streamed expert
     /// bank residency it displaces outweighs its readout speedup.
@@ -3566,16 +3077,19 @@ impl ModelLoadPlan {
         self
     }
 
-    /// Resolve how target-prefill launches of `rows` rows submit under `limits`
-    /// using this load's single stored [`PrefillSubmission`] decision, folded
-    /// with `direct_prefill_once` so `block.rs`, `certify.rs`, and `prepared.rs`
-    /// share one authority for `Stage::Run` submission mode.
+    /// Warmup and live submission use the same row-class policy. The
+    /// decision is made before dispatch slices an active prefix of a class.
+    pub(crate) fn target_graph_capture(&self, rows: usize, limits: crate::ResourceLimits) -> bool {
+        self.target_prefill_submission(rows as u64, limits) == crate::programs::graph::SubmissionMode::Graphed
+    }
+
+    /// Resolve how target-prefill launches submit for the selected load.
     pub fn target_prefill_submission(
         &self,
         rows: u64,
         limits: crate::ResourceLimits,
     ) -> crate::programs::graph::SubmissionMode {
-        if self.direct_prefill_once() && rows > magnitude_kernels::constants::VERIFY_ROWS {
+        if self.direct_prefill_once() && rows > magnitude_kernels::entries::constants::VERIFY_ROWS {
             return crate::programs::graph::SubmissionMode::Direct;
         }
         self.prefill_submission.mode_for_target_prefill(rows, limits)
@@ -3591,17 +3105,37 @@ impl ModelLoadPlan {
 
     /// Every byte `weight`, one of this load's, holds: its allocations
     /// (`WeightPlan::storage_bytes`) and the record table its storage holds
-    /// (Seismic's rule, `seismic::record_table_bytes`).
+    /// (Seismic's rule, `seismic::record_table_bytes`), unrounded so it matches
+    /// `ResidentWeight::storage_bytes()` bit-for-bit.
     pub fn weight_storage_bytes(&self, weight: &WeightPlan) -> Result<u64, String> {
-        self.weight_storage_demand(weight)?.checked_bytes()
+        self.weight_storage_demand_parts(weight, false)?
+            .checked_bytes()
             .ok_or_else(|| "resident weight byte count overflows".to_owned())
     }
 
-    /// A weight's physical demand ([`Self::weight_storage_bytes`]) by where
-    /// each of its allocations lies: its device storage is
-    /// [`Self::weight_device_allocations`].
+    /// A weight's physical ledger demand by where each of its allocations lies:
+    /// its device storage is [`Self::weight_device_allocations`], and every
+    /// host-shared allocation is rounded up to whole `host_page()` pages to
+    /// match `HostMapped` / `HostPinned` ledger charges.
     fn weight_storage_demand(&self, weight: &WeightPlan) -> Result<ClaimDemand, String> {
-        let bytes = weight.storage_bytes()?;
+        self.weight_storage_demand_parts(weight, true)
+    }
+
+    fn weight_storage_demand_parts(
+        &self,
+        weight: &WeightPlan,
+        round_shared_to_host_page: bool,
+    ) -> Result<ClaimDemand, String> {
+        let charge_shared = |bytes: u64| -> Result<u64, String> {
+            if bytes == 0 {
+                return Ok(0);
+            }
+            if round_shared_to_host_page {
+                super::bank::host_page_bytes(bytes)
+            } else {
+                Ok(bytes)
+            }
+        };
         let device = self
             .weight_device_allocation_sizes(weight)?
             .into_iter()
@@ -3610,28 +3144,33 @@ impl ModelLoadPlan {
         // A banked weight's resident bytes are granules of the bank's pool.
         let pooled = ClaimDemand::pooled(crate::planning::BankTier::Bank, weight.resident_bytes);
         if weight.banked().is_some() {
-            return pooled.checked_plus(ClaimDemand { device, ..ClaimDemand::default() }).ok_or_else(|| "banked weight demand overflows".to_owned());
+            return pooled
+                .checked_plus(ClaimDemand { device, ..ClaimDemand::default() })
+                .ok_or_else(|| "banked weight demand overflows".to_owned());
         }
         if weight.stored_in_slots() {
+            let [directory, _] = weight.streamed_bytes()?;
+            let mut shared = charge_shared(directory)?;
             if let Some(table) = self.bank_table(weight) {
                 // StoredTable::new claims every record at load, not its
                 // floor, a granule each (`BankTable::plan`). Its own slot
                 // address table (`Slots::allocate_table`) replaces the
                 // ordinary record table, in host-shared storage.
-                let directory = bytes.checked_sub(weight.resident_bytes).ok_or("stored table directory charge underflows")?;
                 let slot_table = seismic::record_table_bytes(table.records.get())
                     .ok_or_else(|| "stored table record table byte count overflows".to_owned())?;
-                let shared = directory.checked_add(slot_table).ok_or("stored table shared demand overflows")?;
-                return pooled.checked_plus(ClaimDemand { shared, ..ClaimDemand::default() }).ok_or_else(|| "stored table demand overflows".to_owned());
+                let shared = shared
+                    .checked_add(charge_shared(slot_table)?)
+                    .ok_or("stored table shared demand overflows")?;
+                return pooled
+                    .checked_plus(ClaimDemand { shared, ..ClaimDemand::default() })
+                    .ok_or_else(|| "stored table demand overflows".to_owned());
             }
-            return Ok(ClaimDemand { shared: bytes, device, ..ClaimDemand::default() });
+            shared = shared
+                .checked_add(charge_shared(weight.resident_bytes)?)
+                .ok_or("stored table shared demand overflows")?;
+            return Ok(ClaimDemand { shared, device, ..ClaimDemand::default() });
         }
-        // DeviceTable owns ordinary slots and regular staging, but its
-        // directory, landed-read staging and notice are host-shared.
-        let [directory, _, landed, notice] = weight.streamed_bytes()?;
-        let shared = directory.checked_add(landed).and_then(|bytes| bytes.checked_add(notice))
-            .ok_or("streamed table shared storage overflows")?;
-        Ok(ClaimDemand { device, shared, ..ClaimDemand::default() })
+        Ok(ClaimDemand { device, ..ClaimDemand::default() })
     }
 
     /// The bank's own table of `weight`, a table whose slots the host fills
@@ -3643,36 +3182,25 @@ impl ModelLoadPlan {
             .and_then(|&index| bank.tables.get(index))
     }
 
-    /// The device storage `weight`, one of this load's, allocates from the
-    /// device's own memory (a dedicated device's blocks,
-    /// `seismic::device_block_packing`), each allocation in the order its
-    /// import makes it: its resident tensor, packing bound and scale, the
-    /// record table its import binds (Seismic's rule,
-    /// `seismic::record_table_bytes`; ordinary record tables use
-    /// `DeviceInner::allocate` on every backend, independently of the
-    /// tensor's own placement) and a streamed table's staging. A banked
-    /// stack's records lie in the bank's reserved pages, and a stored
-    /// table's slots and every table's directory, landing staging and
-    /// notice in host-shared storage, outside these. Their sum is the
-    /// weight's device demand.
-    fn weight_device_allocation_sizes(&self, weight: &WeightPlan) -> Result<[u64; 5], String> {
-        let tables = match self.record_ports {
-            Some(_) => seismic::record_table_bytes(weight.record_table_entries()?)
-                .ok_or_else(|| "record table byte count overflows".to_owned())?,
-            None => 0,
-        };
+    /// In allocation order. Imports write the resident tensor directly.
+    /// Stored tables use one address per slab. A bank owns its address
+    /// table in shared storage, accounted in `weight_storage_demand_parts`.
+    fn weight_device_allocation_sizes(&self, weight: &WeightPlan) -> Result<[u64; 4], String> {
         if weight.stored_in_slots() {
-            // The bank's own table replaces the ordinary record table.
-            Ok([if self.bank_table(weight).is_some() { 0 } else { tables }, 0, 0, 0, 0])
-        } else {
-            Ok([
-                if weight.banked().is_some() { 0 } else { weight.resident_bytes },
-                weight.bound.checked_mul(4).ok_or("packing bound byte count overflows")?,
-                weight.scale.as_ref().map_or(0, |scale| scale.resident_bytes),
-                tables,
-                weight.streamed_bytes()?[1],
-            ])
+            let table = if self.bank_table(weight).is_some() {
+                0
+            } else {
+                seismic::record_table_bytes(weight.shape[0])
+                    .ok_or_else(|| "stored table address size overflows".to_owned())?
+            };
+            return Ok([table, 0, 0, 0]);
         }
+        Ok([
+            if weight.banked().is_some() { 0 } else { weight.resident_bytes },
+            weight.bound.checked_mul(4).ok_or("packing bound byte count overflows")?,
+            weight.scale.as_ref().map_or(0, |scale| scale.resident_bytes),
+            weight.streamed_bytes()?[1],
+        ])
     }
 
     pub fn weight_device_allocations(&self, weight: &WeightPlan) -> Result<Vec<u64>, String> {
@@ -3699,6 +3227,27 @@ impl ModelLoadPlan {
             Ok(())
         })?;
         Ok(allocations)
+    }
+
+    /// Per-allocation physical backing rounding overhead (`backing_bytes(b) - b`)
+    /// for all non-bank device weight allocations of component `component`
+    /// (`0` target, `1` head, `2` vision). Zero on CUDA/Vulkan (`backing == b`);
+    /// exact per-buffer page rounding on Metal (`16 KiB` `mapped_buffer`) and CPU.
+    pub fn component_weight_device_backing_overhead(
+        &self,
+        component: usize,
+        backing_bytes: impl Fn(u64) -> u64,
+    ) -> Result<u64, String> {
+        let mut overhead = 0u64;
+        for (owner, bytes) in self.non_bank_device_allocations()? {
+            if owner == component {
+                let extra = backing_bytes(bytes).saturating_sub(bytes);
+                overhead = overhead
+                    .checked_add(extra)
+                    .ok_or_else(|| "weight device backing overhead overflows".to_owned())?;
+            }
+        }
+        Ok(overhead)
     }
 
     /// Every device allocation of the load's weights
@@ -4066,8 +3615,8 @@ pub struct NGramBinding {
     pub activation: Element,
 }
 
-/// The form of an n-gram input's row rule (`NGramHash`): the one owner of
-/// `ngram_rows`'s statics, which every backend specializes on a subset of.
+/// The n-gram row geometry and optional token map. A boundary is an
+/// optional scalar argument supplied independently at dispatch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct NGramRowRule {
     /// Predecessors the rule reads (C): its orders are 2..=C + 1.
@@ -4076,11 +3625,9 @@ pub struct NGramRowRule {
     pub heads_per_order: u64,
     /// The token map's entries (V), 0 where tokens hash as themselves.
     pub mapped: u64,
-    /// Boundary tokens (NB): 1 where one cuts the lookback, else 0.
-    pub boundaries: u64,
-    /// Blocking media mask (NM): 1 when vision is attached and media rows block
-    /// lookback and zero their gate (`NGramMedia::Blocking`), else 0.
-    pub media_blocking: u64,
+    /// Blocking media mask: true when vision is attached and media rows block
+    /// lookback and zero their gate (`NGramMedia::Blocking`).
+    pub media_blocking: bool,
 }
 
 impl NGramRowRule {
@@ -4089,22 +3636,8 @@ impl NGramRowRule {
             context: hash.context,
             heads_per_order: hash.heads_per_order,
             mapped: hash.token_map.as_ref().map_or(0, |map| map.len() as u64),
-            boundaries: u64::from(hash.boundary.is_some()),
-            media_blocking: u64::from(
-                vision && hash.media == magnitude_family_contracts::NGramMedia::Blocking,
-            ),
+            media_blocking: vision && hash.media == magnitude_family_contracts::NGramMedia::Blocking,
         }
-    }
-
-    /// `ngram_rows`'s statics.
-    pub fn statics(self) -> [(&'static str, u64); 5] {
-        [
-            ("C", self.context),
-            ("P", self.heads_per_order),
-            ("V", self.mapped),
-            ("NB", self.boundaries),
-            ("NM", self.media_blocking),
-        ]
     }
 }
 
@@ -4458,10 +3991,8 @@ fn push_weights(
 ///   a second-level scale accompanies them).
 ///
 /// Then it is planned as any weight is. An n-gram table is a stored table
-/// instead (`push_stored_table`). A streamed table stages for the load's
-/// flights and holds landing slots after its slots for the most rows one
-/// of its reads of rows the device selects names (`StreamedRows::
-/// landing_rows`), whole tiles of them (`reads`).
+/// instead (`push_stored_table`). An imported table must hold a complete
+/// selection even if every index misses on a different tile.
 #[allow(clippy::too_many_arguments)]
 fn push_gathered_table(
     out: &mut Vec<WeightPlan>,
@@ -4494,7 +4025,9 @@ fn push_gathered_table(
         ..form
     })?;
     let tile = streamed.resident.tile_rows();
-    let slots = STREAMED_TABLE_ROWS - STREAMED_TABLE_ROWS % tile;
+    let selected_tiles = reads.selected_rows.checked_mul(tile)
+        .ok_or("selected table tile count overflows")?;
+    let slots = (STREAMED_TABLE_ROWS - STREAMED_TABLE_ROWS % tile).max(selected_tiles);
     let table_rows = streamed.shape[0];
     if read_whole
         || slots == 0
@@ -4513,15 +4046,12 @@ fn push_gathered_table(
     // The load uploads the rows that fill the slots; nothing more of the
     // table is ever uploaded at once.
     streamed.source_bytes = representation_bytes(streamed.upload, &streamed.shape)?;
-    let landing_rows = reads.selected_rows.div_ceil(tile) * tile;
-    streamed.shape[0] = slots + landing_rows;
     streamed.resident_bytes = representation_bytes(streamed.resident, &streamed.shape)?;
     streamed.holding = Holding::Streamed(StreamedRows {
         table_rows,
         // The largest step any backend admits, each row of which may bring
         // its tile.
-        staging_rows: slots.min(magnitude_batching::MAX_CLASS_ROWS as u64 * tile),
-        landing_rows,
+        staging_rows: slots.min((magnitude_batching::MAX_CLASS_ROWS as u64 * tile).max(selected_tiles)),
         directory: DirectoryForm::of(table_rows, slots),
         fill: TableFill::Imported(reads.flights),
     });
@@ -4529,7 +4059,7 @@ fn push_gathered_table(
     Ok(())
 }
 
-/// What a load's streamed tables stage and land: the flights their stagings
+/// What a load's streamed tables stage: the flights their stagings
 /// serve, and the most rows one read of rows the device selects names
 /// (`selected_read_rows`).
 #[derive(Clone, Copy)]
@@ -4668,7 +4198,7 @@ fn push_stored_table(
     table.holding = Holding::Streamed(StreamedRows {
         table_rows,
         staging_rows: 0,
-        landing_rows: 0,
+
         directory: DirectoryForm::of(table_rows, slots),
         fill: TableFill::Stored,
     });
@@ -5482,12 +5012,10 @@ pub fn streamed_layout(layout: Layout) -> Layout {
 
 /// The layout resident packed weights use for an execution path on a device
 /// backend (spec S1/E7): native kernels read the backend's own
-/// (`BackendName::resident_layout`), every planned (compiled) kernel the
-/// `packet` layout.
+/// (`BackendName::resident_layout`).
 pub fn resident_layout(path: ExecutionPath, backend: BackendName) -> Layout {
     match path {
         ExecutionPath::Native => backend.resident_layout(),
-        ExecutionPath::Planned => Layout::Packet,
     }
 }
 
@@ -5651,6 +5179,16 @@ pub fn resident_elements(layout: Layout) -> Vec<Element> {
                     }
                 }
             }
+        }
+    }
+    // A shortlist is generated during import and has no source-file
+    // encoding in Encoding::ALL. Include the actual transformed storage
+    // selected by plan_target_output_shortlist on this layout.
+    if let Some(shortlist) = resident_storage(
+        crate::shortlist::upload_element(), ScaledActivations::Rounded, DType::BF16, layout,
+    ) {
+        if !elements.contains(&shortlist) {
+            elements.push(shortlist);
         }
     }
     elements
@@ -5872,7 +5410,7 @@ mod stored_table_tests {
     use magnitude_family_contracts::SublayerIndex;
 
     #[test]
-    fn imported_table_shared_state_uses_upload_but_slots_and_record_table_use_device() {
+    fn imported_table_only_charges_device_for_slots_and_staging() {
         let definition = crate::planning::fixtures::fixture_definition();
         let manifest = crate::planning::fixtures::fixture_manifest(&definition);
         let limits = crate::ResourceLimits { max_launch_rows: 2, max_prefill_rows: 2, max_launch_slots: 2, max_selected_rows: 2,
@@ -5894,16 +5432,14 @@ mod stored_table_tests {
                 selected_rows: selected_read_rows(&definition, super::super::PlannedMethod::Plain, limits).unwrap(),
             }).unwrap();
         load.rebuild_role_index();
-        let load = load.with_record_ports(BackendName::Vulkan);
         let table = &load.target[0];
-        assert!(table.lands_selected_rows());
-        let [directory, staged, landed, notice] = table.streamed_bytes().unwrap();
+        assert!(matches!(table.streamed().unwrap().fill, TableFill::Imported(_)));
+        let [directory, staged] = table.streamed_bytes().unwrap();
+        assert_eq!(directory, 0);
         let demand = load.weight_demands().unwrap()[0];
-        assert_eq!(demand.shared, directory + landed + notice);
-        assert_eq!(demand.device, table.resident_bytes + staged
-            + seismic::record_table_bytes(table.record_table_entries().unwrap()).unwrap());
-        assert_eq!(demand.checked_bytes().unwrap(), table.storage_bytes().unwrap()
-            + seismic::record_table_bytes(table.record_table_entries().unwrap()).unwrap());
+        assert_eq!(demand.shared, 0);
+        assert_eq!(demand.device, table.resident_bytes + staged);
+        assert_eq!(demand.checked_bytes().unwrap(), table.storage_bytes().unwrap());
     }
 
     fn ngram_role() -> WeightRole {
@@ -7409,7 +6945,7 @@ mod draft_path_floor_tests {
             holding: Holding::Streamed(StreamedRows {
                 table_rows: 65536,
                 staging_rows: 512,
-                landing_rows: 16,
+
                 directory: DirectoryForm::Dense,
                 fill: TableFill::Imported(flights),
             }),
@@ -7439,13 +6975,13 @@ mod draft_path_floor_tests {
             readout_choices: Vec::new(),
             unplaced_output: Vec::new(),
             bank: None,
-            record_ports: None,
             recorded_routes: false,
-            decode_rows: magnitude_kernels::constants::VERIFY_ROWS,
+            decode_rows: magnitude_kernels::entries::constants::VERIFY_ROWS,
             head_steps: 1,
             prefill_submission: crate::programs::graph::PrefillSubmission::Graphed,
             parks_drafter_for_prefill: false,
             target_readout_vocabulary: None,
+            rank: None,
             role_index: FxHashMap::default(),
             bank_table_index: FxHashMap::default(),
         };

@@ -1,3 +1,4 @@
+use crate::experts::layout::TransferList;
 use super::*;
 
 /// A read that fails with an I/O error maps nothing and answers its
@@ -64,7 +65,7 @@ fn a_step_whose_wait_outlasted_a_still_pulse_is_interrupted_and_the_load_goes_on
         harness.commit_seeds(&step, index);
     }
     let before = pulse.late_beats();
-    pulse.beat_after(Duration::from_millis(4 * constants::PULSE_SPINS as u64 * 70 / 1_000_000));
+    pulse.beat_after(Duration::from_millis(4 * magnitude_kernels::entries::constants::PULSE_SPINS as u64 * 70 / 1_000_000));
     assert_eq!(pulse.late_beats(), before + 1, "the late beat was never counted");
     // Its wait at layer 0 outlasted the still pulse, as its kernel records.
     harness.expire(&step, 0);
@@ -90,12 +91,12 @@ fn a_step_whose_wait_outlasted_a_still_pulse_is_interrupted_and_the_load_goes_on
     // nothing is interrupted.
     let step = harness.request(&[2]);
     let before = pulse.late_beats();
-    pulse.beat_after(Duration::from_millis(constants::PULSE_SPINS as u64 * 70 / 2_000_000));
+    pulse.beat_after(Duration::from_millis(magnitude_kernels::entries::constants::PULSE_SPINS as u64 * 70 / 2_000_000));
     assert_eq!(pulse.late_beats(), before, "a short stall counted as late");
     assert!(step.complete().is_ok(), "a step spanning a short stall is interrupted");
     // A late beat no wait of the step outlasted interrupts nothing either.
     let step = harness.request(&[2]);
-    pulse.beat_after(Duration::from_millis(4 * constants::PULSE_SPINS as u64 * 70 / 1_000_000));
+    pulse.beat_after(Duration::from_millis(4 * magnitude_kernels::entries::constants::PULSE_SPINS as u64 * 70 / 1_000_000));
     assert!(step.complete().is_ok(), "a step no wait of which expired is interrupted");
     assert!(shared.steps.interruptions().starts_with(&counted(1)), "{}", shared.steps.interruptions());
 }
@@ -122,7 +123,7 @@ fn a_failed_steps_experts_are_the_next_routing_steps() {
     converted.dedup();
     assert_eq!(converted, [0, 1]);
     let seeds = listed(&harness.seeds[0]);
-    assert_eq!(harness.seeds[0].load(constants::LIST_SEQUENCE as usize), low_word(steps[1].sequence()));
+    assert_eq!(harness.seeds[0].load(TransferList::SEQUENCE as usize), low_word(steps[1].sequence()));
     assert!(!seeds.is_empty() && seeds.iter().all(|&(expert, _)| expert != 7), "expert 7 is not seeded");
     let mut steps = steps.into_iter();
     assert!(matches!(steps.next().unwrap().complete(), Err(StepFailure::Read { .. })));

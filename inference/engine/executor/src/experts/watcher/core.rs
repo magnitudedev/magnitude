@@ -1,6 +1,7 @@
 //! What every part of serving reads: the load's layers and groups, the
 //! directory, the source, and how far the device is retired.
 
+use crate::experts::layout::RouteHeader;
 use super::{Steps, low_word};
 use super::steps::Owned;
 use crate::experts::{ExchangeTable, Words};
@@ -9,9 +10,9 @@ use crate::experts::directory::{Directory, Point};
 use crate::experts::landing::{Landing, LandingTensor, TierTensor};
 use crate::experts::host_records::Grant;
 use crate::experts::map::MapView;
-use crate::experts::source::{ExpertSource, Read, Records};
+use crate::experts::source::{ExpertSource, Outcome, Read, Records};
+use crate::experts::transport::FileLandingPlanes;
 use crate::planning::RegionWords;
-use magnitude_kernels::constants;
 use std::sync::Arc;
 
 /// One routed tensor of a streamed layer as the model file stores it:
@@ -34,6 +35,30 @@ pub(in crate::experts) struct StoredPart {
 }
 
 impl StoredTensor {
+    /// Resolve a stored stack once. All serving paths share the open files
+    /// and the same per-part offsets, including split planar formats.
+    pub(in crate::experts) fn bind(
+        stack: &crate::planning::StoredStack,
+        pool: usize,
+        files: &mut Vec<std::path::PathBuf>,
+    ) -> Result<Self, String> {
+        let mut parts = Vec::with_capacity(stack.parts.len());
+        for part in &stack.parts {
+            let file = files.iter().position(|path| *path == part.path).unwrap_or_else(|| {
+                files.push(part.path.clone());
+                files.len() - 1
+            });
+            let base = part.offset.checked_add(part.first).ok_or("expert part offset overflow")?;
+            let last = stack.experts.saturating_sub(1);
+            last.checked_mul(part.pitch)
+                .and_then(|offset| base.checked_add(offset))
+                .and_then(|offset| offset.checked_add(part.bytes))
+                .ok_or("expert stack extent overflow")?;
+            parts.push(StoredPart { file, base, pitch: part.pitch, bytes: part.bytes });
+        }
+        Ok(Self { parts, pool })
+    }
+
     /// One expert's record as stored: its parts' bytes.
     pub fn bytes(&self) -> u64 {
         self.parts.iter().map(|part| part.bytes).sum()
@@ -66,9 +91,6 @@ pub(in crate::experts) struct Layer {
     /// records only for non-draft layers, and draft decode steps only for
     /// draft layers.
     pub draft: bool,
-    /// Whether this layer reads host-RAM misses directly via zero-copy
-    /// (`ExpertBankPlan::direct_tier_for_group`) instead of CE DMA.
-    pub direct_tier: bool,
     /// Its experts: its map's extent.
     pub experts: usize,
     /// Its scratch window slots (`ExpertBankPlan::layer_window`).
@@ -100,8 +122,8 @@ pub(in crate::experts) struct Layer {
     /// written between flights (`Residency::publish_policy`), its line words
     /// at any turn (`Residency::publish_lines`).
     pub policy: Words,
-    /// Its CPU site's table of the exchange, where it has a site.
-    pub site: Option<ExchangeTable>,
+    /// This visit has an admitted CPU endpoint. Pricing may still be pending.
+    pub cpu_site: bool,
     /// Each routed tensor of its record, in record order, shared with the
     /// load's read table ([`ReadTable`]).
     pub stored: Arc<[StoredTensor]>,
@@ -221,10 +243,10 @@ impl RoutingRecord {
         let word = |at: u64| words.load(base + at as usize);
         CopiedRecord {
             sequence,
-            written: word(constants::RING_SEQUENCE),
-            count: word(constants::RING_COUNT),
-            guesses: word(constants::RING_GUESSES),
-            choices: (0..shape.choices).map(|choice| (word(constants::ROUTING_EXPERT(choice)), word(shape.routing_source(choice)))).collect(),
+            written: word(RouteHeader::SEQUENCE),
+            count: word(RouteHeader::COUNT),
+            guesses: word(RouteHeader::GUESSES),
+            choices: (0..shape.choices).map(|choice| (word(RouteHeader::expert(choice)), word(shape.routing_source(choice)))).collect(),
         }
     }
 
@@ -319,6 +341,8 @@ impl RoutingRecord {
 /// A bank group's per-record words, over every record its tensors reserve,
 /// and the records committed at the start.
 pub(in crate::experts) struct Group {
+    /// Worst-case landing demand admitted to the physical pool.
+    pub landing_capacity: usize,
     /// Each record's seed commit (`routed_seed_commit`): the step whose
     /// seed the device copied into it.
     pub commits: Words,
@@ -337,6 +361,11 @@ pub(in crate::experts) struct Group {
 }
 
 impl Group {
+    /// The physical bytes one complete tier transfer actually submits.
+    pub(super) fn tier_record_bytes(&self) -> Option<u64> {
+        Some(self.tier.as_ref()?.iter().map(|tensor| tensor.records.bytes()).sum())
+    }
+
     /// Resolve the bank record view for routed tensor `tensor` at slot
     /// `record` on demand for the duration of a promotion or write-back copy.
     pub(super) fn bank_view(&self, tensor: usize, record: usize) -> seismic::Tensor {
@@ -461,10 +490,20 @@ impl ReadTable {
         }
     }
 
-    /// Read alignment required for demand reads of `layer`: always
-    /// `AllowAlignedLead` — both host conversion (`Converting`) and device
-    /// landing (`routed_land`, via `LANDING_LEAD_*`) honor
-    /// `ticket.tensor_leads()` so direct `pread` lands zero-bounce.
+    /// Newly claimed experts land straight in the channel payload. The
+    /// watcher validated each rank-local expert while claiming its slot.
+    pub(super) fn read_landing<G>(
+        &self,
+        layer: usize,
+        experts: impl ExactSizeIterator<Item = usize> + Clone,
+        planes: &FileLandingPlanes,
+        waiting: impl FnOnce(u64, std::time::Instant) -> G,
+    ) -> Result<(), String> {
+        planes.read_records(&self.source, &self.stored[layer], experts, waiting)
+    }
+
+    /// Host conversions consume the per-tensor lead reported by the read
+    /// ticket. Typed device landings above use exact zero-lead records.
     pub(super) fn demand_alignment(&self, _layer: usize) -> crate::experts::source::ReadAlignment {
         crate::experts::source::ReadAlignment::AllowAlignedLead
     }
@@ -512,6 +551,66 @@ impl ReadTable {
                 stored.reads(tensor, expert, records, record)
             })
             .collect()
+    }
+}
+
+impl FileLandingPlanes {
+    /// One read-engine request per file across the entire batch of misses.
+    /// Only the occupied prefix is borrowed. Its lease prevents device
+    /// readers until the ticket has drained and the host publishes Ready.
+    fn read_records<G>(
+        &self,
+        source: &ExpertSource,
+        stored: &[StoredTensor],
+        experts: impl ExactSizeIterator<Item = usize> + Clone,
+        waiting: impl FnOnce(u64, std::time::Instant) -> G,
+    ) -> Result<(), String> {
+        let planes = self.staging_gate.iter().chain([&self.staging_up, &self.staging_down]);
+        if stored.len() != 2 + usize::from(self.staging_gate.is_some()) {
+            return Err("FileLanding wrong number of routed tensors".into());
+        }
+        let mut reads = Vec::with_capacity(stored.len() * experts.len());
+        for (tensor, (stack, plane)) in stored.iter().zip(planes).enumerate() {
+            let count = experts.len() as u64;
+            let prefix = plane.record_region(0, count)
+                .map_err(|e| format!("FileLanding staging tensor {tensor}: {e}"))?;
+            let records = Records::rows(&prefix, stack.bytes(), count)
+                .map_err(|e| format!("FileLanding exact record extent mismatch for tensor {tensor}: {e}"))?;
+            for (row, expert) in experts.clone().enumerate() {
+                reads.extend(stack.reads(tensor, expert, &records, row as u64));
+            }
+        }
+        let bytes = reads.iter().map(Read::bytes).sum();
+        let submitted = std::time::Instant::now();
+        let ticket = source.request(reads, seismic_io::Want::now())?;
+        let _waiting = waiting(bytes, submitted);
+        match ticket.wait() {
+            Outcome::Read => Ok(()),
+            Outcome::Failed(reason) => Err(format!("FileLanding read: {reason}")),
+            Outcome::Panicked(panic) => panic!("expert read worker panicked: {panic:?}"),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stage_from_stacks(
+        &self,
+        stacks: &[&crate::planning::StoredStack],
+        experts: &[usize],
+    ) -> Result<(), String> {
+        let mut files = Vec::new();
+        let mut stored = Vec::new();
+        for stack in stacks {
+            if experts.iter().any(|&expert| expert as u64 >= stack.experts) {
+                return Err("expert outside stack".into());
+            }
+            stored.push(StoredTensor::bind(stack, stored.len(), &mut files)?);
+        }
+        let urgent = seismic_io::Urgent {
+            parts: stored.iter().flat_map(|stack| stack.parts.iter().map(|part| part.bytes)).collect(),
+            records: experts.len() as u64,
+        };
+        let source = ExpertSource::open(&files, &urgent)?;
+        self.read_records(&source, &stored, experts.iter().copied(), |_, _| ())
     }
 }
 

@@ -2,11 +2,6 @@
 //! the attention entries implement, their static axes, weight roles and
 //! program binding.
 
-pub(crate) mod graph;
-pub(crate) mod pooled;
-pub(crate) mod selection;
-pub(crate) mod split;
-
 use super::{PlanError, WeightPush, tail};
 use crate::planning::{AttentionForm, AttentionWidths, GateSpec, KeyValueSpec, SeparateGate, ValueSpec};
 use crate::{
@@ -25,6 +20,78 @@ use magnitude_family_contracts::{
 };
 use magnitude_state::{CodecSpec, HistoryEncoding, KvCodec};
 use seismic::{DType, Element};
+
+/// Per rotary pair, the coordinate axis that drives it: the interleaved
+/// multi-axis layout assigns pairs to axes round-robin until each axis's
+/// section is exhausted; a table rotates by the text position, axis 0.
+pub(crate) fn rotary_components(rotary: &Rotary) -> Result<Vec<i32>, String> {
+    let (width, sections, axis_pattern) = match rotary {
+        Rotary::None => return Ok(Vec::new()),
+        Rotary::Table { pairs, .. } => return Ok(vec![0; pairs.len()]),
+        Rotary::Interleaved {
+            width,
+            sections,
+            axis_pattern,
+            ..
+        } => (width, sections, axis_pattern),
+    };
+    let pairs = usize::try_from(width / 2).map_err(|_| "rotary width exceeds host domain")?;
+    let first = *axis_pattern.first().ok_or("rotary axis pattern is empty")?;
+    if axis_pattern.len() == 1 {
+        return Ok(vec![i32::from(first); pairs]);
+    }
+    if axis_pattern.len() != 3
+        || sections.len() < 3
+        || sections[3..].iter().any(|section| *section != 0)
+    {
+        return Err("unsupported rotary axis and section mapping".into());
+    }
+    let axis_one_end = sections[1]
+        .checked_mul(3)
+        .ok_or("rotary section exceeds host domain")?;
+    let axis_two_end = sections[2]
+        .checked_mul(3)
+        .ok_or("rotary section exceeds host domain")?;
+    Ok((0..pairs)
+        .map(|index| {
+            let index = index as u64;
+            let axis = if index % 3 == 1 && index < axis_one_end {
+                1
+            } else if index % 3 == 2 && index < axis_two_end {
+                2
+            } else {
+                0
+            };
+            i32::from(axis_pattern[axis])
+        })
+        .collect())
+}
+
+/// Per rotary pair `p` of `P`, its angular frequency: `base^(-2p / 2P)` for
+/// the interleaved layout, evaluated in f64 and rounded once to f32, or the
+/// table's own frequency.
+pub(crate) fn rotary_frequencies(rotary: &Rotary) -> Vec<f32> {
+    match rotary {
+        Rotary::None => Vec::new(),
+        Rotary::Interleaved { width, base, .. } => {
+            let pairs = width / 2;
+            (0..pairs)
+                .map(|pair| base.powf(-((2 * pair) as f64) / (2 * pairs) as f64) as f32)
+                .collect()
+        }
+        Rotary::Table { pairs, .. } => pairs.iter().map(|pair| pair.frequency as f32).collect(),
+    }
+}
+
+/// Per rotary pair, the amplitude its rotation is scaled by (1 is exact
+/// identity scaling).
+pub(crate) fn rotary_amplitudes(rotary: &Rotary) -> Vec<f32> {
+    match rotary {
+        Rotary::None => Vec::new(),
+        Rotary::Interleaved { width, .. } => vec![1.0; (width / 2) as usize],
+        Rotary::Table { pairs, .. } => pairs.iter().map(|pair| pair.amplitude as f32).collect(),
+    }
+}
 
 /// The rows of an attention's first source, the one its fresh rows join:
 /// its own projected rows, or those of the earlier layer it shares.
@@ -76,7 +143,7 @@ fn pooled_sources(attention: &Attention) -> impl Iterator<Item = &PooledRows> {
 /// A selected read over the layer's token rows (its first source's
 /// `HistoryReads::Selected`): its indexer, scoring units of `keys.rate`
 /// rows, and those pooled keys, which `pool_rows` makes into the keys'
-/// Window and Block (`graph::select`).
+/// Window and Block.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct SelectedRead<'a> {
     pub indexer: &'a Indexer,
@@ -99,9 +166,6 @@ pub(crate) fn selected_read(reads: &HistoryReads) -> Result<Option<SelectedRead<
             "indexer keys over token rows other than pooled keys",
         ));
     };
-    if !matches!(keys.rounding, RowRounding::None) {
-        return Err(PlanError::Unsupported("rounded pooled indexer keys"));
-    }
     // Validation admits no pooled indexer keys of one row.
     assert!(!matches!(keys.pool, Pool::Identity), "validated pooled indexer keys pool at least two rows");
     if !matches!(indexer.candidates, Candidates::All) {
@@ -149,21 +213,6 @@ pub(crate) enum PickedSource<'a> {
         picker: SublayerIndex,
         picker_part: u64,
     },
-}
-
-impl PickedSource<'_> {
-    /// The pooled source whose planes the second source of block `block`'s
-    /// attention reads: part `part` of its own rows, or of its source
-    /// layer's. A graph shared by blocks of one shape names no block; each
-    /// block keeps its own (`PreparedTargetGraphs::pooled_source`).
-    pub(crate) fn pooled(&self, block: u32) -> pooled::PooledSource {
-        match *self {
-            Self::Own { part, .. } => pooled::PooledSource { block, part },
-            Self::Reindex { source, part, .. } | Self::Reused { source, part, .. } => {
-                pooled::PooledSource { block: source.block, part }
-            }
-        }
-    }
 }
 
 /// An attention sublayer at `index` of `decoder`: what its second source
@@ -394,13 +443,12 @@ pub(crate) fn list_scores(context: u64, rate: u64) -> u64 {
 /// The trained roundings of an index-list source's own indexer as its
 /// entries take them: its query rows' (`indexer_score`) and those of the
 /// keys it writes (`indexer_keys`), none for keys it shares, which their
-/// owner writes. The one reading of them for its binding
-/// (`IndexerBinding`) and its graphs (`pooled::IndexBlock`).
+/// owner writes.
 pub(crate) fn indexer_roundings(indexer: &Indexer) -> (crate::planning::RoundingArgs, crate::planning::RoundingArgs) {
     let keys = match &indexer.keys {
         IndexerKeys::Latent { rounding, .. } => crate::planning::rounding_args(*rounding),
         IndexerKeys::Shared { .. } => crate::planning::RoundingArgs::NONE,
-        // A selected read's pooled keys, which it admits unrounded.
+        // The owner rounds each complete pooled key before publication.
         IndexerKeys::Pooled(keys) => crate::planning::rounding_args(keys.rounding),
     };
     (crate::planning::rounding_args(indexer.query.rounding), keys)
@@ -417,7 +465,7 @@ fn key_rounding(attention: &Attention) -> RowRounding {
 }
 
 /// The attention forms the attention entries implement: a full query, or a
-/// low-rank one composed of two projections (`graph::attention`), either
+/// low-rank one composed of two projections, either
 /// meeting the keys directly or absorbed per head by `project_rows`, a full or
 /// grouped low-rank output projection (its groups' products by
 /// `project_rows`, then the output projection over them), any output gate, a
@@ -980,8 +1028,9 @@ fn selection_key(attention: &Attention) -> Result<Option<String>, PlanError> {
                 HeadNorm::None => None,
             };
             Ok(format!(
-                "selected {} {pool} {norm} {:?} {query_norm:?} {}",
+                "selected {} {pool} {norm} {:?} {:?} {query_norm:?} {}",
                 read.keys.rate,
+                read.keys.rounding,
                 read.indexer.query.input,
                 indexer_key(None, 0, read.indexer)?,
             ))
@@ -1021,7 +1070,7 @@ fn picked_key(attention: &Attention, site: Option<DecoderSite<'_>>) -> Result<Op
                 PickedSource::Own { part, rows, indexer } => format!(
                     "own {} {} {:?} {:?} {:?} {}",
                     rows.rate,
-                    pooled::gated(rows),
+                    matches!(rows.pool, Pool::SoftmaxGated { .. }),
                     pooled_norm(rows)?.epsilon,
                     rows.rounding,
                     // [`picked_source`] admits latent keys alone.
@@ -1089,8 +1138,9 @@ pub(super) fn binding(
     site: Option<DecoderSite<'_>>,
 ) -> Result<AttentionBinding, PlanError> {
     let shape = shape(hidden, attention, site)?;
-    // Every projection binds its second-level scale at its accumulator-scale
-    // port (`attention_project`'s QS, GS, KS, VS, `attention_output`'s OS).
+    // Accumulator-scale ports are available on Q/G/K/V and output.
+    // Selected-read IQ/IK segments have no such port and require lookup,
+    // which rejects a second-level scale while retaining imported grid scales.
     let projection = |kind| scalable(kind).map(|weight| weight.element);
     // Rounded rows are stored in BF16 (`magnitude_state::history_codec`),
     // which the entries read as their activation element.
@@ -1111,14 +1161,21 @@ pub(super) fn binding(
         ));
     }
     // An own indexer's binding: its query, head weights and candidates.
-    let indexer_binding = |part: u32, indexer: &Indexer| {
+    let indexer_binding = |part: u32, indexer: &Indexer,
+                           projection: &dyn Fn(WeightKind) -> Result<Element, PlanError>| {
         let (query_rounding, key_rounding) = indexer_roundings(indexer);
         Ok::<_, PlanError>(IndexerBinding {
             input: indexer.query.input,
             heads: indexer.heads,
             width: indexer.width,
             top: indexer.top,
-            query_norm: u64::from(matches!(indexer.query.norm, HeadNorm::Rms(_))),
+            query_norm: match indexer.query.norm {
+                HeadNorm::None => 0,
+                HeadNorm::Rms(_) => 1,
+                HeadNorm::L2Clip { .. } => {
+                    return Err(PlanError::Unsupported("L2-clip indexer query norm"));
+                }
+            },
             query: projection(WeightKind::IndexerQuery)?,
             head_weights: match indexer.head_weights {
                 HeadWeights::Uniform => None,
@@ -1135,14 +1192,14 @@ pub(super) fn binding(
         Some(PickedSource::Reindex { source, part, indexer }) => Some(PickedBinding::Reindex {
             source: source.block,
             part,
-            indexer: indexer_binding(part, indexer)?,
+            indexer: indexer_binding(part, indexer, &projection)?,
         }),
         Some(PickedSource::Own { part, rows, indexer }) => {
             Some(PickedBinding::Own(PooledBinding {
                 part,
                 rate: rows.rate,
                 projection: projection(WeightKind::PooledProjection)?,
-                gate: match pooled::gated(rows) {
+                gate: match matches!(rows.pool, Pool::SoftmaxGated { .. }) {
                     true => Some(projection(WeightKind::PooledGate)?),
                     false => None,
                 },
@@ -1150,7 +1207,7 @@ pub(super) fn binding(
                 rounding: crate::planning::rounding_args(rows.rounding),
                 key: projection(WeightKind::IndexerKey)?,
                 key_norm: lookup(WeightKind::IndexerKeyNorm)?,
-                indexer: indexer_binding(part, indexer)?,
+                indexer: indexer_binding(part, indexer, &projection)?,
             }))
         }
     };
@@ -1158,19 +1215,19 @@ pub(super) fn binding(
     let selection = selected_read(&attention.fresh().reads)?
         .map(|read| {
             let gate = match read.keys.pool {
-                Pool::SoftmaxGated { .. } => Some(projection(WeightKind::IndexerKeyGate)?),
+                Pool::SoftmaxGated { .. } => Some(lookup(WeightKind::IndexerKeyGate)?),
                 Pool::Mean | Pool::Identity => None,
             };
             Ok::<_, PlanError>(SelectionBinding {
                 shape: read_shape(read, context),
                 keys: SelectionKeysBinding {
-                    projection: projection(WeightKind::IndexerKey)?,
+                    projection: lookup(WeightKind::IndexerKey)?,
                     gate,
                     place: matches!(read.keys.pool, Pool::SoftmaxGated { position: Some(_), .. }),
                     norm: lookup(WeightKind::IndexerKeyNorm)?,
                     token_norm: matches!(read.keys.norm, PoolNorm::Token { .. }),
                 },
-                indexer: indexer_binding(0, read.indexer)?,
+                indexer: indexer_binding(0, read.indexer, &lookup)?,
             })
         })
         .transpose()?;
@@ -1297,6 +1354,29 @@ pub(crate) fn admit_shared(decoder: &Decoder) -> Result<(), PlanError> {
 pub(crate) mod tests {
     use super::*;
 
+    #[test]
+    fn rotary_components_interleave_axes_with_section_cutoffs() {
+        let rotary = Rotary::Interleaved {
+            width: 14,
+            base: 10_000.0,
+            sections: vec![4, 2, 1, 0],
+            axis_pattern: vec![0, 1, 2],
+        };
+        assert_eq!(rotary_components(&rotary).unwrap(), [0, 1, 2, 0, 1, 0, 0]);
+    }
+
+    #[test]
+    fn rotary_frequencies_fall_geometrically_from_one() {
+        let rotary = Rotary::Interleaved {
+            width: 4,
+            base: 10_000.0,
+            sections: vec![2, 0, 0, 0],
+            axis_pattern: vec![0],
+        };
+        assert_eq!(rotary_frequencies(&rotary), [1.0, 0.01]);
+        assert_eq!(rotary_amplitudes(&rotary), [1.0, 1.0]);
+    }
+
     fn pair(frequency: f64) -> RotaryPair {
         RotaryPair {
             frequency,
@@ -1305,7 +1385,7 @@ pub(crate) mod tests {
     }
 
     pub(crate) mod selected {
-        use crate::programs::native_target_graph::checked_target_family_storage;
+        use crate::planning::target_charge;
         use crate::{
             ComponentSelection, ExecutionPath, MixerProgramSlot, ModelLoadPlan, PlannedMethod,
             ResourceCapacity, ResourceLimits, ResourcePlanner, SelectionShape, resident_layout,
@@ -1554,10 +1634,10 @@ pub(crate) mod tests {
 
         /// A grouped low-rank output plans as its grouped `a` product
         /// (`project_rows` over two groups of 128 attended columns, rank 32)
-        /// then `b` as the output projection over those products, and its
-        /// graphs certify on every backend at every row class.
+        /// then `b` as the output projection over those products. Check
+        /// workspace planning for every backend.
         #[test]
-        fn grouped_output_plans_its_grouped_product_and_certifies_on_every_backend() {
+        fn grouped_output_plans_its_grouped_product_and_sizes_storage_on_every_backend() {
             let (definition, manifest) = selected(false, true);
             definition.validate().unwrap();
             let limits = limits();
@@ -1601,15 +1681,8 @@ pub(crate) mod tests {
                     },
                 )
                 .unwrap();
-                let certified = checked_target_family_storage(
-                    backend,
-                    &load,
-                    &definition.decoder,
-                    &state,
-                    plan.target(),
-                    limits,
-                );
-                certified.unwrap_or_else(|error| panic!("{backend:?}: {error}"));
+                target_charge(&definition, &load, plan.target(), &state, limits)
+                    .unwrap_or_else(|error| panic!("{backend:?}: {error}"));
             }
         }
 
@@ -1703,14 +1776,12 @@ pub(crate) mod tests {
         /// width (`Q` = 4·64 off the rank-64 `qr`), absorbed per head by
         /// `project_rows` into the 128-wide queries its history entries
         /// attend with over one stored-key latent plane, and the grouped
-        /// value products. Its graphs certify on every backend at every row
-        /// class; on the GPUs its decode classes attend with the prefill
-        /// entries. Head width 64 and latent width 128 lie
+        /// value products. Head width 64 and latent width 128 lie
         /// inside every backend's projection domain (CUDA's projections
         /// reduce over multiples of 64), and the latent is wider than the
         /// head so a transposition of the two shows.
         #[test]
-        fn absorbed_latent_attention_plans_and_certifies() {
+        fn absorbed_latent_attention_plans_and_sizes_storage() {
             let (definition, manifest) = absorbed();
             let limits = limits();
             for backend in BackendName::ALL {
@@ -1740,14 +1811,8 @@ pub(crate) mod tests {
                     binding.grouped.map(|grouped| grouped.shape),
                     Some(crate::GroupedOutputShape { groups: 4, inputs: 128, rank: 64 })
                 );
-                assert_eq!((binding.shape.widths.width, binding.shape.stored_key()), (128, 1));
-                assert_eq!(
-                    crate::operators::attention::graph::dense_decodes(backend, binding).unwrap(),
-                    // CUDA's decode holds no stored key; the others' vector
-                    // forms (F32 products) hold this narrow a group.
-                    backend != BackendName::Cuda,
-                    "{backend:?}"
-                );
+                assert_eq!(binding.shape.widths.width, 128);
+                assert!(binding.shape.form.stored_key());
                 let state = ResourcePlanner::state_plan(
                     &definition,
                     &load,
@@ -1761,15 +1826,8 @@ pub(crate) mod tests {
                     },
                 )
                 .unwrap();
-                let certified = checked_target_family_storage(
-                    backend,
-                    &load,
-                    &definition.decoder,
-                    &state,
-                    plan.target(),
-                    limits,
-                );
-                certified.unwrap_or_else(|error| panic!("{backend:?}: {error}"));
+                target_charge(&definition, &load, plan.target(), &state, limits)
+                    .unwrap_or_else(|error| panic!("{backend:?}: {error}"));
             }
         }
 
@@ -1868,15 +1926,8 @@ pub(crate) mod tests {
                     },
                 )
                 .unwrap();
-                let certified = checked_target_family_storage(
-                    backend,
-                    &load,
-                    &definition.decoder,
-                    &state,
-                    plan.target(),
-                    limits,
-                );
-                certified.unwrap_or_else(|error| panic!("{backend:?}: {error}"));
+                target_charge(&definition, &load, plan.target(), &state, limits)
+                    .unwrap_or_else(|error| panic!("{backend:?}: {error}"));
             }
         }
 
@@ -1903,10 +1954,9 @@ pub(crate) mod tests {
 
         /// A stored-key window layer's state holds the key plane alone (two
         /// kv heads of 64 bf16 values: 256 bytes a row, half of K + V), and
-        /// its graphs bind that one plane and certify on every backend at
-        /// every row class.
+        /// the decoder can size the resulting single-plane plan.
         #[test]
-        fn stored_key_history_plans_one_plane_and_certifies_where_natives_read_it() {
+        fn stored_key_history_plans_one_plane_and_sizes_decoder_storage() {
             let (definition, manifest) = stored_key_window();
             let limits = limits();
             for backend in BackendName::ALL {
@@ -1927,7 +1977,7 @@ pub(crate) mod tests {
                 let MixerProgramSlot::Attention(binding) = plan.target().blocks()[0].mixer() else {
                     panic!("an attention block");
                 };
-                assert_eq!(binding.shape.stored_key(), 1);
+                assert!(binding.shape.form.stored_key());
                 assert_eq!(binding.shape.value_rows(), 0);
                 let state = ResourcePlanner::state_plan(
                     &definition,
@@ -1948,15 +1998,8 @@ pub(crate) mod tests {
                         assert_eq!(component.row_bytes().unwrap(), 2 * 64 * 2);
                     }
                 }
-                let certified = checked_target_family_storage(
-                    backend,
-                    &load,
-                    &definition.decoder,
-                    &state,
-                    plan.target(),
-                    limits,
-                );
-                certified.unwrap_or_else(|error| panic!("{backend:?}: {error}"));
+                target_charge(&definition, &load, plan.target(), &state, limits)
+                    .unwrap_or_else(|error| panic!("{backend:?}: {error}"));
             }
             // Stored-key rows are the model's own dense store: a K8/V4 host
             // codec leaves them dense.
@@ -2195,13 +2238,69 @@ pub(crate) mod tests {
             }
         }
 
+        // Verify the graph's actual scratch lifetimes across two layers.
+        // In particular the restricted scorer and its top-k must agree on
+        // the candidate spans, while reuse has no second scoring stage.
+        fn check_picked_graph(
+            decoder: &Decoder,
+            plan: &crate::TargetProgramPlan,
+            state: &crate::StateResourcePlan,
+            reindex: bool,
+        ) {
+            use crate::programs::decoder::{
+                bind::RowClass,
+                builder::{MixerStageNodes, build_target_step_graph},
+            };
+            use seismic::kernel::StepNodeKind::KernelLaunch;
+            let (graph, layout) = build_target_step_graph(
+                seismic::DeviceId(0), decoder, plan, Some(state),
+                RowClass::Prefill { rows: 32, segments: 2 },
+                magnitude_batching::Demand::LOGITS, false,
+            ).unwrap();
+            let [first, second] = [0, 1].map(|i| match layout.blocks[i].mixer {
+                MixerStageNodes::Attention(nodes) => nodes,
+                _ => unreachable!(),
+            });
+            let feeds = |writer, reader| {
+                let KernelLaunch { scratch_writes, .. } = &graph.node(writer).unwrap().kind else { unreachable!() };
+                let KernelLaunch { scratch_reads, .. } = &graph.node(reader).unwrap().kind else { unreachable!() };
+                assert!(scratch_writes.iter().any(|w| scratch_reads.contains(&w.slot)),
+                    "{writer:?} does not feed {reader:?}");
+            };
+            let picker = first.picked.unwrap();
+            let own = picker.own.unwrap();
+            feeds(first.rank.unwrap().wide, picker.query);
+            feeds(own.project, own.pool);
+            feeds(own.pool, own.key_project);
+            feeds(own.pool, own.keys);
+            feeds(own.key_project, own.keys);
+            assert!(graph.node(picker.score).unwrap().predecessors.contains(&own.keys));
+            feeds(picker.query, picker.score);
+            feeds(picker.heads.unwrap(), picker.score);
+            feeds(picker.score, picker.topk);
+            feeds(picker.topk, first.kv);
+            if reindex {
+                let candidates = picker.candidates.unwrap();
+                feeds(picker.score, candidates.blocks);
+                feeds(candidates.blocks, candidates.topk);
+                feeds(candidates.topk, candidates.rows);
+                let next = second.picked.unwrap();
+                assert!(next.own.is_none() && next.candidates.is_none());
+                feeds(candidates.rows, next.score);
+                feeds(candidates.rows, next.topk);
+                feeds(next.topk, second.kv);
+            } else {
+                assert!(picker.candidates.is_none() && second.picked.is_none());
+                feeds(picker.topk, second.kv);
+            }
+        }
+
         /// Slice C's Full and Reuse layers plan their rounded keys (`KR`)
         /// and two picks a row (`KS`), the Full layer its own pooled source
-        /// and the Reuse layer its source's, and their graphs (the pooling,
-        /// the indexer, the shared picks table) certify on the CPU, Metal
-        /// and CUDA at every row class.
+        /// and the Reuse layer its source's. Check the decoder's storage
+        /// requirements on CPU, Metal and CUDA.
         #[test]
-        fn compressed_full_and_reuse_layers_plan_and_certify_on_cpu_metal_and_cuda() {
+        fn compressed_full_and_reuse_layers_plan_and_size_storage_on_cpu_metal_and_cuda() {
             let (definition, manifest) = compressed(CompressedForm::FullAndReuse);
             let limits = limits();
             for backend in [BackendName::Cpu, BackendName::Metal, BackendName::Cuda] {
@@ -2231,7 +2330,7 @@ pub(crate) mod tests {
                 for binding in &bindings {
                     assert!(binding.shape.key_rounding.rounds());
                     assert_eq!(binding.shape.widths.picks, 2);
-                    assert_eq!(binding.shape.stored_key(), 1);
+                    assert!(binding.shape.form.stored_key());
                 }
                 assert!(matches!(
                     bindings[0].picked,
@@ -2243,6 +2342,19 @@ pub(crate) mod tests {
                     }))
                 ));
                 assert_eq!(bindings[1].picked, Some(crate::PickedBinding::Reused));
+                use crate::operators::compiled::{PickedPoolSpec, picked_specs};
+                let specs = picked_specs(&bindings[0], true, Default::default()).unwrap().unwrap();
+                let own = specs.own.unwrap();
+                assert!(own.project.has_query_weight && own.project.has_gate_weight);
+                assert_eq!(own.project.y, seismic::Element::f32());
+                assert!(!own.project.has_indexer_query_weight && !own.project.has_indexer_key_weight);
+                assert!(own.key_project.has_query_weight && specs.query.has_query_weight);
+                assert!(matches!(own.pool, PickedPoolSpec::Rows(pool) if pool.rate == 2 && pool.has_g
+                    && pool.y == bindings[0].activation));
+                assert!(specs.query.has_input_norm);
+                assert_eq!(specs.query.nw, bindings[0].low_rank_query.unwrap().norm);
+                assert!(specs.candidates.is_none());
+                assert!(picked_specs(&bindings[1], true, Default::default()).unwrap().is_none());
                 let state = ResourcePlanner::state_plan(
                     &definition,
                     &load,
@@ -2260,15 +2372,9 @@ pub(crate) mod tests {
                 assert!(window.is_some());
                 assert!(blocks.rows as u64 >= CONTEXT / 2);
                 assert!(state.target_state().pooled_history(1, 1).is_none());
-                checked_target_family_storage(
-                    backend,
-                    &load,
-                    &definition.decoder,
-                    &state,
-                    plan.target(),
-                    limits,
-                )
-                .unwrap_or_else(|error| panic!("{backend:?}: {error}"));
+                check_picked_graph(&definition.decoder, plan.target(), &state, false);
+                target_charge(&definition, &load, plan.target(), &state, limits)
+                    .unwrap_or_else(|error| panic!("{backend:?}: {error}"));
             }
         }
 
@@ -2276,11 +2382,10 @@ pub(crate) mod tests {
         /// layer restricted to it bind their indexers (the Full layer its
         /// own ungated rows and keys, the pool listed for the Reindex
         /// layer's top; the Reindex layer block 0's rows and keys), the
-        /// rate-1 rows keep no Window domain, and their graphs (the
-        /// identity pooling without a window, the pool, the restricted
-        /// indexer over its table) certify on the CPU, Metal and CUDA.
+        /// rate-1 rows keep no Window domain, and the decoder can size
+        /// both forms on CPU, Metal and CUDA.
         #[test]
-        fn identity_rows_and_a_reindex_layer_plan_and_certify_on_cpu_metal_and_cuda() {
+        fn identity_rows_and_a_reindex_layer_plan_and_size_storage_on_cpu_metal_and_cuda() {
             let (definition, manifest) = compressed(SMALL_POOL);
             let limits = limits();
             let pool = crate::CandidatePool {
@@ -2338,6 +2443,24 @@ pub(crate) mod tests {
                         },
                     }) if restricted == pool
                 ));
+                use crate::operators::compiled::{PickedPoolSpec, picked_specs};
+                let specs = picked_specs(&bindings[0], true, Default::default()).unwrap().unwrap();
+                let own = specs.own.unwrap();
+                assert!(!own.project.has_query_weight && own.project.has_gate_weight);
+                assert!(matches!(own.pool, PickedPoolSpec::Identity(pool) if pool.y == bindings[0].activation));
+                let candidates = specs.candidates.unwrap();
+                assert_eq!(u64::from(candidates.blocks.bu), pool.block_units);
+                assert_eq!(u64::from(candidates.topk.k), pool.blocks);
+                assert_eq!(u64::from(candidates.rows.k), pool.top);
+                let reindex = picked_specs(&bindings[1], true, Default::default()).unwrap().unwrap();
+                assert!(reindex.own.is_none() && reindex.candidates.is_none());
+                assert_eq!(reindex.topk.k, 2);
+                let mut invalid = bindings[1];
+                let Some(crate::PickedBinding::Reindex { ref mut indexer, .. }) = invalid.picked else {
+                    unreachable!()
+                };
+                indexer.top = u64::from(u32::MAX) + 1;
+                assert!(picked_specs(&invalid, true, Default::default()).is_err());
                 let state = ResourcePlanner::state_plan(
                     &definition,
                     &load,
@@ -2355,20 +2478,13 @@ pub(crate) mod tests {
                 assert!(window.is_none());
                 assert!(blocks.rows as u64 >= CONTEXT);
                 assert!(state.target_state().pooled_history(1, 1).is_none());
-                checked_target_family_storage(
-                    backend,
-                    &load,
-                    &definition.decoder,
-                    &state,
-                    plan.target(),
-                    limits,
-                )
-                .unwrap_or_else(|error| panic!("{backend:?}: {error}"));
+                check_picked_graph(&definition.decoder, plan.target(), &state, true);
+                target_charge(&definition, &load, plan.target(), &state, limits)
+                    .unwrap_or_else(|error| panic!("{backend:?}: {error}"));
             }
         }
 
-        /// A stored-key window layer's graphs prepare on this host's device
-        /// with the one-plane storage the checked family certifies.
+        /// Prepare the stored-key layer's decoder catalog on the selected device.
         #[test]
         fn stored_key_history_prepares_on_the_selected_device() {
             let catalog = seismic::Devices::discover(&[]).unwrap();
@@ -2416,8 +2532,8 @@ pub(crate) mod tests {
                 },
             )
             .unwrap();
-            let programs = crate::AttestedPrograms::prepare_draft(
-                &draft,
+            let (draft, _programs) = crate::AttestedPrograms::prepare_draft(
+                draft,
                 &seismic::Charges::tally(&device),
                 crate::TuningContext {
                     definition: &definition,
@@ -2425,29 +2541,16 @@ pub(crate) mod tests {
                     observer: &crate::UnreportedTuning,
                     cache: None,
                     numerical_profile: crate::ResolvedNumericalProfile::standard(),
-                    settings: crate::TuningSettings::STANDARD,
                 },
-                crate::UnpreparedUnits::ServeDefaults,
             )
             .unwrap();
-            programs
-                .prepare_target_graphs(
-                    &device,
-                    draft.load(),
-                    &definition.decoder,
-                    &state,
-                    draft.programs().target(),
-                    limits,
-                    draft.load().pass(limits),
-                    &seismic::Workers::new(1),
-                )
-                .unwrap();
+            crate::programs::decoder::supports_target_plan(&definition.decoder, draft.programs().target())
+                .expect("admit the prepared target");
         }
 
         /// The grouped output's kernels prepare at their defaults on this
         /// host's device (the grouped `project_rows`, then `attention_output`
-        /// over its products), and its graphs prepare with the storage the
-        /// checked family certifies.
+        /// over its products). The decoder also reports nonzero workspace.
         #[test]
         fn grouped_output_prepares_on_the_selected_device() {
             let catalog = seismic::Devices::discover(&[]).unwrap();
@@ -2495,8 +2598,8 @@ pub(crate) mod tests {
                 },
             )
             .unwrap();
-            let programs = crate::AttestedPrograms::prepare_draft(
-                &draft,
+            let (draft, _programs) = crate::AttestedPrograms::prepare_draft(
+                draft,
                 &seismic::Charges::tally(&device),
                 crate::TuningContext {
                     definition: &definition,
@@ -2504,49 +2607,33 @@ pub(crate) mod tests {
                     observer: &crate::UnreportedTuning,
                     cache: None,
                     numerical_profile: crate::ResolvedNumericalProfile::standard(),
-                    settings: crate::TuningSettings::STANDARD,
                 },
-                crate::UnpreparedUnits::ServeDefaults,
             )
             .unwrap();
-            let target = programs
-                .prepare_target_graphs(
-                    &device,
-                    draft.load(),
-                    &definition.decoder,
-                    &state,
-                    draft.programs().target(),
-                    limits,
-                    draft.load().pass(limits),
-                    &seismic::Workers::new(1),
-                )
-                .unwrap();
-            let checked = checked_target_family_storage(
-                device.backend(),
+            crate::programs::decoder::supports_target_plan(&definition.decoder, draft.programs().target())
+                .expect("admit the prepared target");
+            let checked = target_charge(
+                &definition,
                 draft.load(),
-                &definition.decoder,
-                &state,
                 draft.programs().target(),
+                &state,
                 limits,
             )
             .unwrap();
-            assert_eq!(target.workspace_bytes(), checked.storage.workspace);
+            assert!(checked.activation.device > 0);
         }
 
         /// A selected read binds its indexer at the served context, keeps
-        /// its raw keys and block keys in their own domains, and its graphs
-        /// (the checked metadata route of the production fragment: the
-        /// indexer, the Segments decode and the WorkList prefill) certify on
-        /// every backend at every row class, with a full and with a
-        /// low-rank query (its `qr` rows widened and projected up).
+        /// its raw keys and block keys in their own domains, and has
+        /// well-defined storage for both full and low-rank queries.
         #[test]
-        fn selected_attention_plans_its_indexer_and_certifies_on_every_backend() {
+        fn selected_attention_plans_its_indexer_and_sizes_storage_on_every_backend() {
             for low_rank in [false, true] {
-                plans_and_certifies(low_rank);
+                plans_and_sizes_storage(low_rank);
             }
         }
 
-        fn plans_and_certifies(low_rank: bool) {
+        fn plans_and_sizes_storage(low_rank: bool) {
             let (definition, manifest) = selected(low_rank, false);
             definition.validate().unwrap();
             assert_eq!(definition.deferred_forms(), []);
@@ -2629,17 +2716,10 @@ pub(crate) mod tests {
                         );
                         assert!(blocks.rows as u64 >= CONTEXT / 4);
                     }
-                    checked_target_family_storage(
-                        backend,
-                        &load,
-                        &definition.decoder,
-                        &state,
-                        plan.target(),
-                        limits,
-                    )
-                    .unwrap_or_else(|error| {
-                        panic!("{backend:?} {codec:?} low-rank {low_rank}: {error}")
-                    });
+                    target_charge(&definition, &load, plan.target(), &state, limits)
+                        .unwrap_or_else(|error| {
+                            panic!("{backend:?} {codec:?} low-rank {low_rank}: {error}")
+                        });
                 }
             }
         }
@@ -2789,8 +2869,7 @@ pub(crate) mod tests {
         // (`pool_rows`, `indexer_score`).
         admit(&selected, 1e-6).unwrap();
         // GLM-5.3-Flash's keys, normed per token with a bias and gated by
-        // place, are admitted; a candidate pool over token rows and
-        // rounded keys are refused by name.
+        // place, are admitted. A rounded key uses the same F32 index plane.
         fn indexer(selected: &mut Attention) -> &mut Indexer {
             let HistoryReads::Selected(Selection::Own(indexer)) = &mut selected.history[0].reads else {
                 unreachable!()
@@ -2828,14 +2907,16 @@ pub(crate) mod tests {
                 amax_floor: 6.0 * 2f64.powi(-9),
             },
         );
-        for (refused, expected) in [
-            (pooled, "a candidate pool over token rows"),
-            (rounded, "rounded pooled indexer keys"),
-        ] {
-            match admit(&refused, 1e-6) {
-                Err(PlanError::Unsupported(reason)) => assert_eq!(reason, expected),
-                other => panic!("admitted as {other:?}"),
-            }
+        admit(&rounded, 1e-6).unwrap();
+        assert_ne!(selection_key(&rounded).unwrap(), selection_key(&selected).unwrap());
+        let read = admitted_selection(&rounded).unwrap();
+        let (query, key) = indexer_roundings(read.indexer);
+        assert!(!query.rounds());
+        assert_eq!(key, crate::planning::rounding_args(read.keys.rounding));
+        assert_eq!(key.block, 16);
+        match admit(&pooled, 1e-6) {
+            Err(PlanError::Unsupported(reason)) => assert_eq!(reason, "a candidate pool over token rows"),
+            other => panic!("admitted as {other:?}"),
         }
     }
 

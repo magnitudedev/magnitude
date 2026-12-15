@@ -44,6 +44,93 @@ pub enum WorkerCommand {
     /// The measurement job stored new records: price the experts again
     /// from what is stored.
     Reprice,
+    /// Hot-reload the live target program's compiled plan for `(row_class, demand)`
+    /// in place via `DecoderProgram::hot_reload_row_class`.
+    HotReloadRowClass {
+        row_class: magnitude_executor::programs::RowClass,
+        demand: magnitude_executor::Demand,
+    },
+}
+
+/// Device-free summary of a live row-class hot-reload publication.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HotReloadReceipt {
+    pub family: String,
+    pub new_generation: u64,
+    pub superseded_generation: Option<u64>,
+    /// Whether the superseded generation had already drained all in-flight
+    /// pins at publication (`false` while an in-flight step still pins the old
+    /// generation via `PinnedStepCompletion`).
+    pub superseded_retired: bool,
+}
+
+impl From<magnitude_executor::programs::decoder::PublishReceipt> for HotReloadReceipt {
+    fn from(receipt: magnitude_executor::programs::decoder::PublishReceipt) -> Self {
+        Self {
+            family: receipt.primary.family.0.clone(),
+            new_generation: receipt.primary.new_generation.0,
+            superseded_generation: receipt.primary.superseded_generation().map(|id| id.0),
+            superseded_retired: receipt.is_superseded_retired(),
+        }
+    }
+}
+
+/// Fail-closed error returned by live row-class hot-reload.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HotReloadError {
+    /// Candidate violates active ABI or persistent resident-state contract
+    /// (`GenerationError::IncompatibleReload`).
+    IncompatibleReload {
+        active_generation: u64,
+        reason: String,
+    },
+    /// Building/compiling the candidate row-class plan failed.
+    BuildFailed { reason: String },
+    /// Other `GenerationRegistry` error.
+    Generation { reason: String },
+    /// Active execution owner / program family does not support live hot-reload.
+    Unsupported { reason: String },
+}
+
+impl fmt::Display for HotReloadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::IncompatibleReload {
+                active_generation,
+                reason,
+            } => write!(
+                f,
+                "incompatible hot-reload against active generation G{active_generation}: {reason}"
+            ),
+            Self::BuildFailed { reason } => write!(f, "hot-reload build failed: {reason}"),
+            Self::Generation { reason } => write!(f, "hot-reload generation error: {reason}"),
+            Self::Unsupported { reason } => write!(f, "hot-reload unsupported: {reason}"),
+        }
+    }
+}
+
+impl std::error::Error for HotReloadError {}
+
+impl From<magnitude_executor::programs::decoder::TargetReloadError> for HotReloadError {
+    fn from(error: magnitude_executor::programs::decoder::TargetReloadError) -> Self {
+        use magnitude_executor::programs::decoder::{GenerationError, TargetReloadError};
+        match error {
+            TargetReloadError::Build(err) => Self::BuildFailed {
+                reason: err.to_string(),
+            },
+            TargetReloadError::Generation(GenerationError::IncompatibleReload {
+                active,
+                reason,
+            }) => Self::IncompatibleReload {
+                active_generation: active.0,
+                reason,
+            },
+            TargetReloadError::Trial(reason) => Self::Generation { reason },
+            TargetReloadError::Generation(err) => Self::Generation {
+                reason: err.to_string(),
+            },
+        }
+    }
 }
 
 /// The answer to a measurement room's claim.
@@ -181,6 +268,8 @@ pub enum WorkerReply {
     },
     /// A measurement room's claim is held; its answer follows.
     MeasurementRoom(RoomGrant),
+    /// The answer to `WorkerCommand::HotReloadRowClass`.
+    HotReloaded(Result<HotReloadReceipt, HotReloadError>),
     Acknowledged,
 }
 

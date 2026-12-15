@@ -35,7 +35,6 @@ use crate::experts::directory::{MissCurve, Point};
 use crate::experts::interest::{Launched, Ledger, Told};
 use crate::experts::staging::Staged;
 use crate::experts::yielding::Yielding;
-use magnitude_kernels::constants;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, MutexGuard};
@@ -203,12 +202,10 @@ impl PromptRouteBacklog {
 }
 
 /// The policy words a run's encoding reads, as residency stages them
-/// ([`Residency::publish_policy`]): each streamed layer's, and whether a
-/// CPU site serves any layer.
+/// ([`Residency::publish_policy`]), one entry per streamed layer.
 #[derive(Clone, Debug, PartialEq)]
 pub(in crate::experts) struct PolicyWords {
     layers: Vec<LayerPolicy>,
-    served: bool,
 }
 
 impl PolicyWords {
@@ -252,11 +249,6 @@ pub(super) struct Residency {
     pub(super) link: LinkMover,
     /// A resize asked, waiting until nothing moves a record.
     pub(super) asked: Option<Asked>,
-    /// True between `Ask::BeginRehome` and `Ask::CommitRehome`: pauses all
-    /// background promotions, covers, and landings while the owner thread
-    /// performs physical slab permutations / H2D copies / disk imports outside
-    /// `NoBlockingAllocationGuard`.
-    pub(super) rehoming: bool,
     /// When residency opened, and whether the host tier keeps every expert
     /// (`Directory::tier_complete`), as last published.
     pub(super) opened: Instant,
@@ -313,7 +305,7 @@ pub(super) fn lock_deferred(residency: &Yielding<Residency>) -> Held<'_> {
 }
 
 /// Non-blocking [`lock_deferred`]: acquires `Residency` only if uncontended so
-/// `DecodeReactor` can fall back immediately to lock-free flight-owned tail
+/// `the foreground service` can fall back immediately to lock-free flight-owned tail
 /// decode-stage slots instead of blocking behind background watcher work.
 pub(super) fn try_lock_deferred(residency: &Yielding<Residency>) -> Option<Held<'_>> {
     match residency.try_hold() {
@@ -363,7 +355,7 @@ impl<'a> Held<'a> {
     }
 
     /// Yield a foreground holder (`Requests::serve`) once when another
-    /// foreground holder (e.g. `DecodeReactor`) is waiting, re-acquiring as a
+    /// foreground holder (e.g. `the foreground service`) is waiting, re-acquiring as a
     /// foreground holder so `Residency::keep` can never starve it.
     pub(super) fn yield_to_waiters(self, residency: &'a Yielding<Residency>) -> Self {
         let publish = self.publish_on_drop;
@@ -827,7 +819,7 @@ impl Residency {
         if let Some(asked) = self.asked.take().or_else(|| self.shared.resizing.asked().map(Asked::taken)) {
             return self.serve_resize(asked, turn, copier);
         }
-        if self.rehoming {
+        if self.shared.is_rehoming() {
             return false;
         }
         // Drain `Told` events (`DraftWindow`, `Began`, `Completed`) before
@@ -972,7 +964,7 @@ impl Residency {
     /// so `HINT_LEADS=2` hints dispatch PCIe DMA within microseconds instead
     /// of waiting for `Residency::keep`'s background `TURN`.
     pub(super) fn rings(&mut self, shared: &Arc<Shared>, served: &[Step], mut freed: bool, copier: Option<&Copier>) -> bool {
-        if self.rehoming {
+        if self.shared.is_rehoming() {
             return false;
         }
         if self.core.directory.all_groups_whole() {
@@ -1332,9 +1324,9 @@ impl Residency {
         // `POLICY_WHOLE == 1`. When a group is partially whole, ensure the
         // non-whole records outside `[0 .. lent)` still leave enough evictable
         // headroom so mid-flight demand/refill/promotions/seeds never starve:
-        // - `Placer::Bank`: `reserve + 2 * K` (tier reserve + cut-in pool + one
-        //   decode step's choices) beyond `lent`.
-        // - `Placer::Tier`: at least `K` bank records beyond `lent`.
+        // A selected layer can miss on every row of the padded launch.
+        // Keep its admitted landing capacity available independently of
+        // the predicted hit rate and the current number of whole layers.
         let need = self.core.extents.selected;
         for group in 0..self.core.groups.len() {
             let group_stacks: Vec<usize> = (0..self.core.stack_visits.len())
@@ -1343,16 +1335,17 @@ impl Residency {
             if group_stacks.iter().all(|&stack| whole[self.core.stack_rep(stack)]) {
                 continue;
             }
+            let landing = self.core.groups[group].landing_capacity;
             let (total_records, lent_in_group, min_evictable) = match self.core.extents.placer {
                 crate::planning::Placer::Bank => (
                     directory.host(group).records() as usize,
                     directory.host_lent(group) as usize,
-                    directory.host(group).reserve() + 2 * need,
+                    directory.host(group).reserve() + landing.max(2 * need),
                 ),
                 crate::planning::Placer::Tier => (
                     directory.records()[group],
                     directory.lender().filter(|&(g, _)| g == group).map_or(0, |(_, count)| count),
-                    need.max(1),
+                    landing.max(need).max(1),
                 ),
             };
             let usable = total_records.saturating_sub(lent_in_group);
@@ -1374,7 +1367,6 @@ impl Residency {
                 }
             }
         }
-        let served = self.core.layers.iter().enumerate().any(|(index, layer)| layer.site.is_some() && !whole[index]);
         // `POLICY_RESOLVED` may only be set when the layer is `whole` (protected
         // in Tier 0 at home) or its group's entire host tier is settled outside
         // `0..lent` (so no layer in the group can miss the tier and trigger
@@ -1396,19 +1388,17 @@ impl Residency {
                 home: self.homes[index],
             })
             .collect();
-        let words = PolicyWords { layers, served };
+        let words = PolicyWords { layers };
         let (shared, layers) = (Arc::downgrade(&self.shared), &self.core.layers);
         self.shared.stage_policy(words, || {
             let policies = layers.iter().map(|layer| layer.policy.clone()).collect::<Vec<_>>();
             Box::new(move |words: &PolicyWords| {
                 let shared = shared.upgrade().expect("a load's staged policy is written while it serves");
-                shared.sites_served.store(words.served, std::sync::atomic::Ordering::Release);
                 for (index, (policy, layer)) in policies.iter().zip(&words.layers).enumerate() {
                     shared.telemetry.whole(index, layer.whole);
-                    shared.telemetry.set_resolved(index, layer.resolved);
-                    policy.store(constants::POLICY_WHOLE as usize, i32::from(layer.whole));
-                    policy.store(constants::POLICY_RESOLVED as usize, i32::from(layer.resolved));
-                    policy.store(constants::POLICY_HOME as usize, layer.home);
+                    policy.store(magnitude_kernels::entries::constants::POLICY_WHOLE as usize, i32::from(layer.whole));
+                    policy.store(magnitude_kernels::entries::constants::POLICY_RESOLVED as usize, i32::from(layer.resolved));
+                    policy.store(magnitude_kernels::entries::constants::POLICY_HOME as usize, layer.home);
                     if let Some(mirror) = &shared.mirror {
                         mirror.mark_policy_dirty(index);
                     }
@@ -1451,7 +1441,7 @@ impl Residency {
                 self.core.directory.price_copies(stack, crate::assessment::copy_hits(lines, copy, beside));
                 // A write-back holds the link its record's transfer out of
                 // the device, on the transfer queue's line that way.
-                let link = copy.back.transfer_seconds(lines.host.record_bytes as f64);
+                let link = copy.back.transfer_seconds(lines.host.record_bytes() as f64);
                 let price = terms.map(|(terms, drive, demand_stall)| crate::experts::directory::WriteBack {
                     terms,
                     drive,
@@ -1461,84 +1451,26 @@ impl Residency {
                 self.core.directory.price_write_backs(stack, price);
             }
         }
-        // A layer whose misses the transport lands by DMA beside the step
-        // (`DecodeFront -> DMA -> DecodeBack`) reads them from the bank, so
-        // its link line is the copy's ([`decode_dma_lines`]). The CPU's line
-        // is the site's own: as its requests took on this load once it
-        // served one (`Telemetry::refined`), the job's before; the
-        // assignment weighs it against the GPU's at those prices alone.
-        let all_groups_whole = self.core.directory.all_groups_whole();
-        let has_decode_dma = !all_groups_whole && self.shared.transport.has_decode_dma();
-        for group in 0..self.core.groups.len() {
-            // Only reserve decode-miss splitting headroom when the group's
-            // current VRAM capacity cannot hold all its experts; once capacity
-            // reaches `total_experts` (including after a shrink+regrow),
-            // `free >= unheld` holds by pigeonhole principle so promotions can
-            // refill all experts to `group_whole == true` without deadlocking
-            // behind `demand_floor >= K`.
-            let active = has_decode_dma
-                && !self.core.directory.group_fits_all_experts(group)
-                && self
-                    .core
-                    .layers
-                    .iter()
-                    .any(|layer| layer.group == group && !layer.draft);
-            self.core.directory.set_group_splitting(group, active);
-        }
-        let mut initial_log = None;
-        let saved_reads_per_layer: Vec<f64> = {
-            let reuse = self.core.directory.reuse_now();
-            (0..self.core.layers.len())
-                .map(|index| reuse.compute_saved_reads(self.core.stack(index)))
-                .collect()
-        };
-        let words = self
-            .core
-            .layers
-            .iter()
-            .enumerate()
-            .map(|(index, layer)| {
-                let dma_mode = match (has_decode_dma, layer.draft, layer.direct_tier) {
-                    (false, _, _) => DecodeDmaMode::Disabled,
-                    (true, true, _) | (true, false, true) => DecodeDmaMode::BankOnly,
-                    (true, false, false) => DecodeDmaMode::Layer,
-                };
-                let adjusted = priced.as_ref().map(|lines| decode_dma_lines(lines[index], copy.as_ref(), dma_mode));
-                let site = match (&layer.site, adjusted.as_ref().and_then(|lines| lines.host.cpu.as_ref())) {
-                    (None, _) => SiteLines::Unsited,
-                    (Some(_), None) => SiteLines::Pending,
-                    (Some(_), Some(cpu)) => SiteLines::Measured(cpu),
-                };
-                let mut policy_words = ExpertLines::policy(&crate::assessment::POLICY_LAYOUT, site, adjusted.as_ref());
-                let saved_reads = if dma_mode == DecodeDmaMode::Layer {
-                    saved_reads_per_layer[index]
-                } else {
-                    0.0
-                };
-                let ce_min = self.shared.transport.tier_ce_min_experts_with_saved_reads(index, saved_reads) as i32;
-                policy_words.push((magnitude_kernels::constants::POLICY_CE_MIN_EXPERTS as usize, ce_min));
-                if index == 0 && !self.logged_initial_lines && adjusted.is_some() {
-                    let word = |of: usize| policy_words.iter().find_map(|&(word, value)| (word == of).then_some(value));
-                    let layout = &crate::assessment::POLICY_LAYOUT;
-                    let adj = adjusted.as_ref().unwrap();
-                    initial_log = Some((
-                        dma_mode == DecodeDmaMode::Layer,
-                        ce_min,
-                        word(layout.link),
-                        word(layout.link_contended),
-                        word(layout.cpu),
-                        adj.gpu.dma_ns().round() as u64,
-                        adj.host.contended_memory().map(|t| t.get().round() as u64),
-                        adj.gpu.contended_link.map(|t| t.get().round() as u64),
-                        adj.host.cpu.map(|c| c.expert.one.get().round() as u64),
-                    ));
-                }
-                policy_words
-            })
-            .collect::<Vec<_>>();
-        if let Some((unified_dma, ce_min, link_ns, link_contended_ns, cpu_ns, dma_raw_ns, joint_raw_ns, contended_raw_ns, cpu_raw_ns)) = initial_log {
+        // The router reads tier records in place. Use the same measured
+        // contention and zero-copy prices as the assessment.
+        let words = self.core.layers.iter().enumerate().map(|(index, layer)| {
+            let adjusted = priced.as_ref().map(|lines| crate::assessment::tier_read_lines(lines[index], copy.as_ref()));
+            let site = match (
+                layer.cpu_site,
+                adjusted.as_ref().and_then(|lines| lines.host.as_discrete()).and_then(|d| d.cpu.as_lines()),
+            ) {
+                (false, _) => SiteLines::Unsited,
+                (true, None) => SiteLines::Pending,
+                (true, Some(cpu)) => SiteLines::Measured(cpu),
+            };
+            match adjusted.as_ref() {
+                Some(lines) => lines.policy(&crate::assessment::POLICY_LAYOUT, site),
+                None => ExpertLines::unpriced_policy(&crate::assessment::POLICY_LAYOUT),
+            }
+        }).collect::<Vec<_>>();
+        if !self.logged_initial_lines && priced.is_some() {
             self.logged_initial_lines = true;
-            tracing::info!("expert pricing (layer 0): unified_dma={unified_dma} POLICY_CE_MIN_EXPERTS={ce_min} POLICY_LINK_NS={link_ns:?} POLICY_LINK_CONTENDED_NS={link_contended_ns:?} POLICY_CPU_NS={cpu_ns:?} raw_dma_ns={dma_raw_ns} raw_joint_ns={joint_raw_ns:?} raw_contended_ns={contended_raw_ns:?} raw_cpu_ns={cpu_raw_ns:?}");
+            tracing::info!(first_layer = ?words.first(), "expert tier and CPU site prices");
         }
         if self.lines.as_ref() == Some(&words) {
             return;
@@ -1635,13 +1567,10 @@ fn classify_link_stage_hit(chosen: &mut crate::experts::interest::Chosen, link_l
     staged_hit
 }
 
-/// Whether a layer and its owning bank run decode-miss CE DMA (`DecodeFront ->
-/// DMA -> DecodeBack`) beside decode steps.
-use crate::assessment::{decode_dma_lines, DecodeDmaMode};
-
 #[cfg(test)]
 mod tests {
-    use super::{classify_link_stage_hit, decode_dma_lines, DecodeDmaMode};
+    use super::classify_link_stage_hit;
+    use crate::assessment::tier_read_lines;
     use crate::experts::horizon::Time;
     use crate::experts::interest::{Chosen, Ledger, Stands};
     use std::time::Instant;
@@ -1697,239 +1626,34 @@ mod tests {
         assert!(!ledger.has_link_landed(5, 0, 4));
     }
 
-    /// A layer whose misses land by DMA reads them from the bank: its link
-    /// line is the copy's transfer plus a resident read (a 3 MB expert at
-    /// 48 GB/s, 62.5 µs, beside 15 µs resident), where that undercuts the
-    /// read in place (270 µs); a layer that reads in place, or whose read
-    /// in place is the cheaper, keeps its lines, and the CPU's line is
-    /// never touched.
     #[test]
-    fn a_dma_landed_layer_is_priced_at_its_copy() {
-        use magnitude_cost_model::{CpuLines, ExpertLines, GpuLines, HostLines, Moves, Nanoseconds, PassLine, ReadLine, RowCost, RowLine};
-        let ns = |v: u32| Nanoseconds::try_from(v).unwrap();
-        let lines = ExpertLines {
-            gpu: GpuLines {
-                link: PassLine { weights: ns(270_000), row: ns(1_000) },
-                resident: PassLine { weights: ns(15_000), row: ns(1_000) },
-                moves: Moves::NONE,
-                baseline_dma: None,
-                contended_link: None,
-            },
-            host: HostLines {
-                cpu: Some(CpuLines { expert: RowLine { one: ns(75_000), row: RowCost::Measured(ns(1_000)) }, handshake: ns(4_000) }),
-                memory: Some(ns(40_000)),
-                joint_memory: None,
-                landing: None,
-                record_bytes: 3_000_000,
-            },
-        };
-        let line = ReadLine::new(0.0, 1.0 / 48e9).unwrap();
-        let copy = crate::assessment::TierCopyCosts { blocks: 0, whole_seconds: 0.0, stall_share: 0.0, transfer: line, back: line, concurrent_host_byte_seconds: None, concurrent_dma_byte_seconds: None, routed_zerocopy_byte_seconds: None };
-        let landed = decode_dma_lines(lines, Some(&copy), DecodeDmaMode::Layer);
-        assert_eq!(landed.gpu.link.weights.get() as u64, 77_500);
-        assert_eq!(landed.host, lines.host);
-        assert_eq!(decode_dma_lines(lines, Some(&copy), DecodeDmaMode::BankOnly), lines);
-        assert_eq!(decode_dma_lines(lines, Some(&copy), DecodeDmaMode::Disabled), lines);
-        assert_eq!(decode_dma_lines(lines, None, DecodeDmaMode::Layer), lines);
-        let near = ExpertLines { gpu: GpuLines { link: PassLine { weights: ns(70_000), ..lines.gpu.link }, ..lines.gpu }, ..lines };
-        assert_eq!(decode_dma_lines(near, Some(&copy), DecodeDmaMode::Layer), near);
-
-        // Measured concurrent `DMA ∥ CPU` contention populates `host.joint_memory`
-        // for both split-DMA and in-place layers and suppresses CPU when `B_joint <= B_link`.
-        let gen5_line = ReadLine::new(0.0, 1.0 / 43.6e9).unwrap();
-        let gen5_copy = crate::assessment::TierCopyCosts {
+    fn tier_policy_uses_measured_read_cost_and_requires_cpu_admission() {
+        use magnitude_cost_model::{ExpertLines, ReadLine, SiteLines};
+        let lines = ExpertLines::reference(3_000_000);
+        let transfer = ReadLine::new(0.0, 1.0 / 48e9).unwrap();
+        let copy = crate::assessment::TierCopyCosts {
             blocks: 0,
             whole_seconds: 0.0,
             stall_share: 0.0,
-            transfer: gen5_line,
-            back: gen5_line,
-            concurrent_host_byte_seconds: Some(1.0 / 42.0e9),
+            transfer,
+            back: transfer,
+            concurrent_host_byte_seconds: Some(1.0 / 30e9),
             concurrent_dma_byte_seconds: None,
-            routed_zerocopy_byte_seconds: None,
+            routed_zerocopy_byte_seconds: Some(1.0 / 10e9),
         };
-        let gen5_lines = ExpertLines {
-            gpu: GpuLines {
-                link: PassLine { weights: ns(270_000), row: ns(1_000) },
-                resident: PassLine { weights: ns(2_000), row: ns(1_000) },
-                moves: Moves::NONE,
-                baseline_dma: None,
-                contended_link: None,
-            },
-            host: HostLines {
-                cpu: Some(CpuLines { expert: RowLine { one: ns(75_000), row: RowCost::Measured(ns(1_000)) }, handshake: ns(4_000) }),
-                memory: Some(Nanoseconds::of(3_000_000.0 / 47.8e9).unwrap()),
-                joint_memory: None,
-                landing: None,
-                record_bytes: 3_000_000,
-            },
-        };
-        let adjusted = decode_dma_lines(gen5_lines, Some(&gen5_copy), DecodeDmaMode::Layer);
-        assert_eq!(adjusted.host.joint_memory, Some(Nanoseconds::of(3_000_000.0 / 42.0e9).unwrap()));
-        assert_eq!(adjusted.effective_cpu(), None, "Gen5 + 2-ch DDR5 (B_joint=42 GB/s < B_link=43.6 GB/s) must suppress CPU-site");
-        let in_place_adjusted = decode_dma_lines(gen5_lines, Some(&gen5_copy), DecodeDmaMode::BankOnly);
-        assert_eq!(in_place_adjusted.host.joint_memory, adjusted.host.joint_memory);
-        assert_eq!(
-            in_place_adjusted.effective_cpu(),
-            None,
-            "Gen5 bus contention must also suppress CPU-site on non-splitting (draft) layers when bank runs decode DMA"
-        );
-        // When the entire bank disables decode DMA (e.g. Windows WDDM),
-        // hypothetical CE DMA must NOT suppress CPU-site against slower SM zero-copy.
-        let wddm_adjusted = decode_dma_lines(gen5_lines, Some(&gen5_copy), DecodeDmaMode::Disabled);
-        assert!(
-            wddm_adjusted.effective_cpu().is_some(),
-            "DecodeDmaMode::Disabled (Windows WDDM) must keep CPU-site enabled against slow SM zero-copy"
-        );
-
-        // Even when runtime `passed()` inflates `resident.weights` so `dma_ns + resident >= zc_ns`
-        // (`uses_dma_link == false`), hardware PCIe `baseline_dma` must still be recorded when
-        // `concurrent_host_byte_seconds` is measured so Gen5 CPU-site stays suppressed.
-        let inflated_resident = ExpertLines {
-            gpu: GpuLines {
-                link: PassLine { weights: ns(500_000), row: ns(1_000) },
-                resident: PassLine { weights: ns(450_000), row: ns(1_000) },
-                baseline_dma: Some(ns(400_000)),
-                ..gen5_lines.gpu
-            },
-            ..gen5_lines
-        };
-        assert_eq!(
-            decode_dma_lines(inflated_resident, Some(&gen5_copy), DecodeDmaMode::Layer).effective_cpu(),
-            None,
-            "inflated resident.weights making uses_dma_link=false must never re-enable Gen5 CPU-site"
-        );
-    }
-
-    #[test]
-    fn gen5_effective_cpu_none_suppresses_cpu_site_on_both_split_target_and_non_split_draft_layers() {
-        use magnitude_cost_model::{
-            CpuLines, ExpertLines, GpuLines, Hits, HostLines, Miss, Moves, Nanoseconds, Pass, PassLine, ReadLine, RowCost, RowLine, Site, SiteLines,
-        };
-        let ns = |v: u32| Nanoseconds::try_from(v).unwrap();
-        // Gen5 2-ch DDR5: B_dma = 43.6 GB/s, B_joint = 42.0 GB/s, B_mem = 47.8 GB/s.
-        let gen5_transfer = ReadLine::new(0.0, 1.0 / 43.6e9).unwrap();
-        let gen5_copy = crate::assessment::TierCopyCosts {
-            blocks: 0,
-            whole_seconds: 0.0,
-            stall_share: 0.0,
-            transfer: gen5_transfer,
-            back: gen5_transfer,
-            concurrent_host_byte_seconds: Some(1.0 / 42.0e9),
-            concurrent_dma_byte_seconds: None,
-            routed_zerocopy_byte_seconds: None,
-        };
-        // DSpark draft layer: 18.84 MB/expert MXFP4, SM zero-copy link ~1.7 ms, resident ~40 µs.
-        let dspark_bytes = 18_840_000u64;
-        let draft_lines = ExpertLines {
-            gpu: GpuLines {
-                link: PassLine { weights: ns(1_700_000), row: ns(1_000) },
-                resident: PassLine { weights: ns(40_000), row: ns(1_000) },
-                moves: Moves::NONE,
-                baseline_dma: None,
-                contended_link: None,
-            },
-            host: HostLines {
-                cpu: Some(CpuLines {
-                    expert: RowLine { one: ns(450_000), row: RowCost::Measured(ns(2_000)) },
-                    handshake: ns(10_000),
-                }),
-                memory: Some(Nanoseconds::of(dspark_bytes as f64 / 47.8e9).unwrap()),
-                joint_memory: None,
-                landing: None,
-                record_bytes: dspark_bytes,
-            },
-        };
-        let misses = vec![Miss { rows: 1., ready_seconds: 0. }; 8];
-        let hits = [Hits { experts: 2., rows: 1. }];
-
-        for mode in [DecodeDmaMode::Layer, DecodeDmaMode::BankOnly] {
-            let adjusted = decode_dma_lines(draft_lines, Some(&gen5_copy), mode);
-            assert_eq!(
-                adjusted.effective_cpu(),
-                None,
-                "mode={mode:?}: Gen5 must suppress CPU-site"
-            );
-            let served = adjusted.serve(Pass::Decode, &hits, &misses);
-            let cpu_assigned = served.sites.iter().filter(|&&s| s == Site::Cpu).count();
-            assert_eq!(
-                cpu_assigned,
-                0,
-                "mode={mode:?}: cpu_site must be 0"
-            );
-            let site = match adjusted.host.cpu.as_ref() {
-                Some(cpu) => SiteLines::Measured(cpu),
-                None => SiteLines::Pending,
-            };
-            let policy: std::collections::BTreeMap<_, _> =
-                ExpertLines::policy(&crate::assessment::POLICY_LAYOUT, site, Some(&adjusted)).into_iter().collect();
-            assert_eq!(
-                policy[&crate::assessment::POLICY_LAYOUT.priced], 0,
-                "mode={mode:?}: POLICY_PRICED must be 0 when CPU-site is suppressed"
-            );
-        }
-
-        // Gen4 3090 (B_dma = 19.3 GB/s, B_joint = 36.9 GB/s): ample HostRam headroom keeps CPU-site enabled.
-        let gen4_transfer = ReadLine::new(0.0, 1.0 / 19.3e9).unwrap();
-        let gen4_copy = crate::assessment::TierCopyCosts {
-            blocks: 0,
-            whole_seconds: 0.0,
-            stall_share: 0.0,
-            transfer: gen4_transfer,
-            back: gen4_transfer,
-            concurrent_host_byte_seconds: Some(1.0 / 36.9e9),
-            concurrent_dma_byte_seconds: None,
-            routed_zerocopy_byte_seconds: None,
-        };
-        for mode in [DecodeDmaMode::Layer, DecodeDmaMode::BankOnly, DecodeDmaMode::Disabled] {
-            let adjusted = decode_dma_lines(draft_lines, Some(&gen4_copy), mode);
-            assert!(
-                adjusted.effective_cpu().is_some(),
-                "mode={mode:?}: Gen4 3090 must keep CPU-site enabled"
-            );
-        }
-
-        // Real DDR4 contention on Gen4 (3060-32g): uncontended DMA 20 GB/s (150 µs),
-        // contended DMA 11 GB/s (272.7 µs), aggregate B_joint = 26 GB/s (> 20 GB/s),
-        // CPU 320 µs -> decode_dma_lines wires concurrent_dma_byte_seconds into
-        // contended_link and serve() keeps all 4 misses on GPU (C = 0) because every
-        // contended split is slower than 4 * 155 µs uncontended.
-        let ddr4_transfer = ReadLine::new(0.0, 1.0 / 20.0e9).unwrap();
-        let ddr4_copy = crate::assessment::TierCopyCosts {
-            blocks: 0,
-            whole_seconds: 0.0,
-            stall_share: 0.0,
-            transfer: ddr4_transfer,
-            back: ddr4_transfer,
-            concurrent_host_byte_seconds: Some(1.0 / 26.0e9),
-            concurrent_dma_byte_seconds: Some(1.0 / 11.0e9),
-            routed_zerocopy_byte_seconds: None,
-        };
-        let ddr4_lines = ExpertLines {
-            gpu: GpuLines {
-                link: PassLine { weights: ns(350_000), row: ns(100) },
-                resident: PassLine { weights: ns(5_000), row: ns(100) },
-                moves: Moves::NONE,
-                baseline_dma: None,
-                contended_link: None,
-            },
-            host: HostLines {
-                cpu: Some(CpuLines {
-                    expert: RowLine { one: ns(320_000), row: RowCost::Measured(ns(1_000)) },
-                    handshake: ns(10_000),
-                }),
-                memory: Some(Nanoseconds::of(3_000_000.0 / 30.0e9).unwrap()),
-                joint_memory: None,
-                landing: None,
-                record_bytes: 3_000_000,
-            },
-        };
-        let adjusted = decode_dma_lines(ddr4_lines, Some(&ddr4_copy), DecodeDmaMode::Layer);
-        assert_eq!(adjusted.gpu.link.weights.get() as u64, 155_000);
-        let contended_expected = (3_000_000.0_f64 / 11.0e9 * 1e9 + 5_000.0).round() as u64;
-        assert_eq!(adjusted.gpu.contended_link.unwrap().get() as u64, contended_expected);
-        let served = adjusted.serve(Pass::Decode, &[], &vec![Miss { rows: 1., ready_seconds: 0. }; 4]);
-        assert_eq!(served.sites.iter().filter(|&&s| s == Site::Cpu).count(), 0, "{served:?}");
-        assert_eq!(served.sites.iter().filter(|&&s| s == Site::Link).count(), 4, "{served:?}");
+        assert_eq!(tier_read_lines(lines, None), lines);
+        let adjusted = tier_read_lines(lines, Some(&copy));
+        assert_eq!(adjusted.gpu.link.weights.get().round() as u64, 300_000);
+        let adj_discrete = adjusted.host.as_discrete().expect("reference lines are discrete");
+        let orig_discrete = lines.host.as_discrete().expect("reference lines are discrete");
+        assert_eq!(adj_discrete.joint_memory.get().round() as u64, 100_000);
+        assert_eq!(adj_discrete.cpu, orig_discrete.cpu);
+        let layout = &crate::assessment::POLICY_LAYOUT;
+        let pending = adjusted.policy(layout, SiteLines::Pending);
+        assert_eq!(pending, vec![(layout.priced, 0)]);
+        let unsited = adjusted.policy(layout, SiteLines::Unsited);
+        assert!(unsited.contains(&(layout.priced, 1)));
+        assert!(unsited.contains(&(layout.link, adjusted.gpu.link.weights.word())));
     }
 
     #[test]

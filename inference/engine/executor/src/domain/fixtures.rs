@@ -390,7 +390,7 @@ pub fn fixture_over(
     head: bool,
     device_request: platform::DeviceRequest,
 ) -> Fixture {
-    fixture_over_with_state_block_granules(definition, manifest, limits, method, control, head, device_request, 1)
+    fixture_over_with_state_block_granules(definition, manifest, limits, method, control, head, device_request, 1, FixtureOpening::Serving)
 }
 
 /// Request the CPU backend without exposing `seismic::BackendName` across the
@@ -418,7 +418,25 @@ pub fn fixture_with_state_block_granules(
         false,
         device_request,
         min_state_block_granules,
+        FixtureOpening::Serving,
     )
+}
+
+/// Group demand exercises state allocation and admission with the controlled
+/// family. It issues numerical probes but never times a decoder implementation.
+#[cfg(test)]
+pub(super) fn group_demand_fixture(definition: ModelDefinition, limits: ResourceLimits) -> Fixture {
+    let manifest = tiny_manifest(&definition);
+    fixture_over_with_state_block_granules(
+        definition, manifest, limits, PlannedMethod::Plain, None, false, cpu_device(),
+        16, FixtureOpening::Numerical,
+    )
+}
+
+enum FixtureOpening {
+    Serving,
+    #[cfg(test)]
+    Numerical,
 }
 
 /// Build a minimal 1-block routed MoE `GeneralRouted` (`shared = None`)
@@ -722,8 +740,8 @@ fn plan_only_fixture(
         capacity_bytes,
     )
     .unwrap();
-    let mut programs = AttestedPrograms::prepare_draft(
-        &base_draft,
+    let (base_draft, mut programs) = AttestedPrograms::prepare_draft(
+        base_draft,
         &seismic::Charges::tally(&device),
         crate::TuningContext {
             definition: &base_definition,
@@ -731,26 +749,9 @@ fn plan_only_fixture(
             observer: &crate::UnreportedTuning,
             cache: None,
             numerical_profile: crate::ResolvedNumericalProfile::standard(),
-            settings: crate::TuningSettings::STANDARD,
         },
-        crate::UnpreparedUnits::ServeDefaults,
     )
     .unwrap();
-    let target_graphs = programs
-        .prepare_target_graphs(
-            &device,
-            base_draft.load(),
-            &base_definition.decoder,
-            &base_state,
-            base_draft.programs().target(),
-            base_limits,
-            base_draft.load().pass(base_limits),
-            &seismic::Workers::new(1),
-        )
-        .unwrap();
-    let target_readout_graphs = programs
-        .prepare_target_readout_graphs(&device, base_draft.load(), &base_definition.decoder, base_limits)
-        .unwrap();
     programs
         .prepare_auxiliary_graphs(
             &device,
@@ -764,11 +765,10 @@ fn plan_only_fixture(
         .unwrap();
     let resources_plan = ResourcePlanner::plan_with_state(
         base_state,
-        &target_graphs,
-        &target_readout_graphs,
+        base_draft.programs().target(),
         programs.drafter_graphs(),
         None,
-        programs.state_graphs().unwrap(),
+        programs.state_copies().unwrap(),
     )
     .unwrap();
 
@@ -828,11 +828,9 @@ fn plan_only_fixture(
             &execution,
             charges,
             id,
-            &target_graphs,
-            &target_readout_graphs,
             programs.drafter_graphs(),
             None,
-            programs.state_graphs().unwrap(),
+            programs.state_copies().unwrap(),
             &ledgers,
         )
     })
@@ -852,7 +850,7 @@ fn plan_only_fixture(
         execution,
         definition,
         resources,
-        DeviceReader::open(reading.clone(), release, device).unwrap(),
+        DeviceReader::open(reading.clone(), device).unwrap(),
         store,
         None,
         None,
@@ -863,6 +861,7 @@ fn plan_only_fixture(
             bank: None,
             waiting: usize::MAX,
             optional: None,
+            group_words: Default::default(),
             release_group_retired: false,
             prefill_arena_bytes: 0,
             prefill_arena_bytes_per_row: 0,
@@ -888,16 +887,23 @@ fn fixture_over_with_state_block_granules(
     head: bool,
     device_request: platform::DeviceRequest,
     min_state_block_granules: u64,
+    opening: FixtureOpening,
 ) -> Fixture {
     assert!(!(head && method.drafts()), "a drafted fixture's head store is its plan's");
-    let catalog = seismic::Devices::discover(&[]).expect("devices are discovered");
+    let catalog = match opening {
+        FixtureOpening::Serving => seismic::Devices::discover(&[]),
+        #[cfg(test)]
+        FixtureOpening::Numerical => seismic::testing::discover_for_numerical_qualification(&[]),
+    }.expect("devices are discovered");
     let release = platform::ReleaseRate::of_machine(None);
     let selected = platform::select_device(&catalog, ExecutionPath::Native, device_request, &release)
         .unwrap_or_else(|error| panic!("{device_request} selects a device: {error}"));
-    let device = Rc::new(
-        crate::test_support::open(&catalog, catalog.resolve(selected.info.selector()).unwrap())
-            .unwrap_or_else(|error| panic!("the selected device opens: {error}")),
-    );
+    let id = catalog.resolve(selected.info.selector()).unwrap();
+    let device = Rc::new(match opening {
+        FixtureOpening::Serving => crate::test_support::open(&catalog, id),
+        #[cfg(test)]
+        FixtureOpening::Numerical => seismic::testing::open_numerical_fixture(&catalog, id),
+    }.unwrap_or_else(|error| panic!("the selected device opens: {error}")));
     let definition = Rc::new(definition);
     let capacity_bytes = ResourceCapacity {
         domain_bytes: crate::MemoryBudget::of_selected_stable(&selected).unwrap().capacity().min(512 * 1024 * 1024),
@@ -927,8 +933,8 @@ fn fixture_over_with_state_block_granules(
         capacity_bytes,
     )
     .unwrap();
-    let mut programs = AttestedPrograms::prepare_draft(
-        &draft,
+    let (draft, mut programs) = AttestedPrograms::prepare_draft(
+        draft,
         &seismic::Charges::tally(&device),
         crate::TuningContext {
             definition: &definition,
@@ -936,26 +942,9 @@ fn fixture_over_with_state_block_granules(
             observer: &crate::UnreportedTuning,
             cache: None,
             numerical_profile: crate::ResolvedNumericalProfile::standard(),
-            settings: crate::TuningSettings::STANDARD,
         },
-        crate::UnpreparedUnits::ServeDefaults,
     )
     .unwrap();
-    let target_graphs = programs
-        .prepare_target_graphs(
-            &device,
-            draft.load(),
-            &definition.decoder,
-            &state,
-            draft.programs().target(),
-            limits,
-            draft.load().pass(limits),
-            &seismic::Workers::new(1),
-        )
-        .unwrap();
-    let target_readout_graphs = programs
-        .prepare_target_readout_graphs(&device, draft.load(), &definition.decoder, limits)
-        .unwrap();
     programs
         .prepare_auxiliary_graphs(
             &device,
@@ -969,11 +958,10 @@ fn fixture_over_with_state_block_granules(
         .unwrap();
     let resources_plan = ResourcePlanner::plan_with_state(
         state,
-        &target_graphs,
-        &target_readout_graphs,
+        draft.programs().target(),
         programs.drafter_graphs(),
         None,
-        programs.state_graphs().unwrap(),
+        programs.state_copies().unwrap(),
     )
     .unwrap();
     let execution = Rc::new(draft.admit(resources_plan).unwrap());
@@ -1028,11 +1016,9 @@ fn fixture_over_with_state_block_granules(
             &execution,
             charges,
             id,
-            &target_graphs,
-            &target_readout_graphs,
             programs.drafter_graphs(),
             None,
-            programs.state_graphs().unwrap(),
+            programs.state_copies().unwrap(),
             &ledgers,
         )
     })
@@ -1062,7 +1048,7 @@ fn fixture_over_with_state_block_granules(
         execution,
         definition,
         resources,
-        DeviceReader::open(reading.clone(), release, device).unwrap(),
+        DeviceReader::open(reading.clone(), device).unwrap(),
         store,
         head,
         None,
@@ -1073,6 +1059,7 @@ fn fixture_over_with_state_block_granules(
             bank: None,
             waiting: usize::MAX,
             optional: None,
+            group_words: Default::default(),
             release_group_retired: false,
             prefill_arena_bytes: 0,
             prefill_arena_bytes_per_row: 0,
@@ -1440,17 +1427,21 @@ pub fn measure_load(domain: &mut ExecutorDomain<TestFamily>, bindings: &mut Stat
 /// launch: its launches cost their step alone too, its front gates price
 /// every value alike, and its hints cost nothing.
 pub fn load_costs(bank: Option<&crate::ExpertBankPlan>) -> crate::LoadCosts {
-    use magnitude_cost_model::{Census, Kind, LaunchCounts, LayerCall, RoutedCall, TargetCensus};
-    use seismic::measure::pricing::{Experts, Work};
-    let decode_rows = magnitude_kernels::constants::VERIFY_ROWS;
-    let launches = || LaunchCounts::new(vec![Ok(0); decode_rows as usize]);
-    let routed = |(layer, kind)| {
-        let work = Work { experts: Some(Experts { experts: 1, selected: 1, slab_bytes: Vec::new(), slab_flops: Vec::new() }), ..Work::default() };
-        (Kind { work, launches: launches() }, Some(LayerCall::Routed(RoutedCall { kind, layer })))
+    use magnitude_cost_model::{Census, Launches, StepLaunches, LayerCall, RoutedCall, TargetCensus};
+    use seismic::measure::pricing::{RoutedSlabs, Work};
+    let decode_rows = magnitude_kernels::entries::constants::VERIFY_ROWS;
+    let launches = |routed: std::collections::BTreeMap<_, _>| {
+        Launches::for_classes(decode_rows, [u64::MAX], move |_| Ok(StepLaunches { total: 0, routed: routed.clone() }))
     };
-    let resident = Census::new(std::iter::empty(), 0, decode_rows);
+    let routed = |(layer, kind)| {
+        let work = Work { experts: Some(RoutedSlabs { experts: 1, selected: 1, slab_bytes: Vec::new(), slab_flops: Vec::new() }), ..Work::default() };
+        (work, Some(LayerCall::Routed(RoutedCall { kind, layer })))
+    };
+    let resident = Census::new(std::iter::empty(), 0, launches(Default::default()));
     let streamed = bank.map(|bank| {
-        Census::new(bank.routed_kinds().into_iter().enumerate().map(routed), 0, decode_rows)
+        let kinds = bank.routed_kinds();
+        let counts = kinds.iter().map(|&kind| (kind, 0)).collect();
+        Census::new(kinds.into_iter().enumerate().map(routed), 0, launches(counts))
     });
     let figures = seismic::measure::pricing::Figures {
         composition: Ok(1.),
@@ -1458,7 +1449,11 @@ pub fn load_costs(bank: Option<&crate::ExpertBankPlan>) -> crate::LoadCosts {
         step_round_trip: 0.015,
         ..crate::assessment::synthetic::costs().figures(&[&resident])
     };
-    let prices = magnitude_cost_model::LaunchPrices::new(TargetCensus::of(resident, streamed), figures, true);
+    let target = match streamed {
+        Some(streamed) => TargetCensus::banked(resident, streamed),
+        None => TargetCensus::resident(resident),
+    };
+    let prices = magnitude_cost_model::LaunchPrices::new(target, figures, true);
     crate::LoadCosts { prices }
 }
 
@@ -1542,7 +1537,7 @@ pub(crate) fn with_fake_bank_mut<R>(domain: &mut ExecutorDomain<TestFamily>, f: 
 /// The planning fixture's streamed model: a domain over it plans an expert
 /// bank, which a load's pricing prices.
 pub use crate::planning::fixtures::{
-    qwen4exp_fixture_definition, qwen4exp_fixture_definition_of, streamed_experts_manifest,
+    multistream_draft_fixture, qwen4exp_fixture_definition, qwen4exp_fixture_definition_of, streamed_experts_manifest,
 };
 
 #[derive(Default)]
@@ -1644,7 +1639,7 @@ impl<L, W, O> ProgramSubmission for PendingSubmission<L, W, O> {
 
 type HeadTestWork = PendingSubmission<
     crate::HeadLaunchCore,
-    (NativeGraphWorkspaceLease, NativeGraphOutputLease),
+    (WorkspaceLease, OutputLease),
     crate::programs::HeadOutput,
 >;
 
@@ -1737,6 +1732,9 @@ pub struct TestFamily {
     /// An optional component's constants, a tensor of its own: what the
     /// optional holding classifies.
     pub(crate) optional: Option<seismic::Tensor>,
+    /// One device word for each place in a held group, exercising physical
+    /// charge and retirement even though this family dispatches no kernels.
+    group_words: std::cell::RefCell<Option<seismic::Tensor>>,
     /// Test hook: when true, `release_group` returns `Some` so async detach
     /// surrender accounting in `ServingHeap` can be exercised deterministically.
     pub(crate) release_group_retired: bool,
@@ -1878,14 +1876,14 @@ impl crate::memory::ledger::CacheReclaimer for FakeBankReclaimer {
                 let drop_slots = need.div_ceil(row).min(at - 1);
                 let to = at - drop_slots;
                 for &slot in backed.iter().rev().take(drop_slots as usize) {
-                    self.slots.free_slab(slot).map_err(|error| ReclaimError::Invariant(error.to_string()))?;
+                    self.slots.free_slab(slot).map_err(|error| ReclaimError(error.to_string()))?;
                 }
                 let returned = cache.changes().clone().back(|_| {
                     let returned = self
                         .slots
                         .pool()
                         .return_freed_sync(drop_slots * row)
-                        .map_err(|error| ReclaimError::Invariant(error.to_string()))?;
+                        .map_err(|error| ReclaimError(error.to_string()))?;
                     cache.fit(crate::BankHolding::Experts, to.saturating_sub(1) * row);
                     Ok(returned)
                 })?;
@@ -2321,12 +2319,12 @@ impl ElasticBank for FakeBank {
     /// Its one streamed layer of 4 experts, each step routing 4, on the
     /// reference lines of 1 MB records, whatever lines the load priced.
     fn streamed_layers(&self, _lines: std::sync::Arc<[magnitude_cost_model::ExpertLines]>) -> magnitude_cost_model::StreamedLayers {
-        magnitude_cost_model::StreamedLayers::new(vec![4], 4, std::sync::Arc::from([magnitude_cost_model::ExpertLines::reference(1_000_000)]))
+        magnitude_cost_model::StreamedLayers::uniform_top_k(vec![4], 4, std::sync::Arc::from([magnitude_cost_model::ExpertLines::reference(1_000_000)]))
     }
 
     /// Its slots' growth takes its cache on `ledgers` first, as the served
     /// bank's does.
-    fn grow(&self, ledgers: &crate::memory::ledger::DeviceLedgers, holding: crate::BankHolding, to: u64, _mode: super::GrowthMode, wake: crate::CompletionWake) -> Result<BankStep, DomainError> {
+    fn grow(&self, ledgers: &crate::memory::ledger::DeviceLedgers, holding: crate::BankHolding, to: u64, wake: crate::CompletionWake) -> Result<BankStep, DomainError> {
         if !self.is_serving() {
             return Ok(BankStep::Deferred);
         }
@@ -2546,11 +2544,11 @@ impl TestFamily {
     }
 }
 impl ProgramFamily for TestFamily {
-    type TargetSubmission = TestSubmission<TargetLaunchCore, (), crate::TargetOutput>;
+    type TargetSubmission = TestSubmission<TargetLaunchCore, crate::TargetLaunchWorkspace, crate::TargetOutput>;
     type HeadSubmission = ControlledHeadSubmission;
     type VisionSubmission = PendingFailureSubmission<CompletedVisionWork>;
     type StateSubmission =
-        ReadySubmission<crate::StateLaunchCore, crate::NativeGraphWorkspaceLease, ()>;
+        ReadySubmission<crate::StateLaunchCore, crate::WorkspaceLease, ()>;
     fn bind_head(&self, _: &seismic::Charges, _: crate::ResidentHead, _: &ModelDefinition) -> Result<(), String> {
         Ok(())
     }
@@ -2589,6 +2587,13 @@ impl ProgramFamily for TestFamily {
         }
     }
 
+    fn group_demand(&self, places: usize) -> Result<crate::memory::ClaimDemand, String> {
+        Ok(crate::memory::ClaimDemand {
+            device: if places > 1 { std::mem::size_of::<u32>() as u64 * places as u64 } else { 0 },
+            ..Default::default()
+        })
+    }
+
     fn group_demand_for(
         &self,
         places: usize,
@@ -2607,7 +2612,7 @@ impl ProgramFamily for TestFamily {
             return 0;
         }
         match max_rows {
-            Some(rows) if rows > magnitude_kernels::constants::VERIFY_ROWS => {
+            Some(rows) if rows > magnitude_kernels::entries::constants::VERIFY_ROWS => {
                 if self.prefill_arena_bytes_per_row > 0 {
                     let bucket = crate::batching::row_class(rows as usize).unwrap_or(rows as usize) as u64;
                     bucket.saturating_mul(self.prefill_arena_bytes_per_row)
@@ -2621,16 +2626,26 @@ impl ProgramFamily for TestFamily {
 
     fn hold_group(
         &self,
-        _charges: &seismic::Charges,
-        _places: std::num::NonZeroUsize,
+        charges: &seismic::Charges,
+        places: std::num::NonZeroUsize,
         _quiet: super::Quiet,
     ) -> Result<(), crate::resources::AllocationError> {
-        self.in_gap().map_err(|detail| crate::resources::AllocationError::Plan(crate::error::InvariantError { context: "a group's places", detail }))
+        self.in_gap().map_err(|detail| crate::resources::AllocationError::Plan(crate::error::InvariantError {
+            context: "a group's places",
+            detail,
+        }))?;
+        let words = (places.get() > 1).then(|| {
+            seismic::Tensor::zeros(charges, seismic::Element::u32(), &[places.get() as u64])
+        }).transpose().map_err(crate::resources::AllocationError::Tensor)?;
+        self.group_words.replace(words);
+        Ok(())
     }
 
     fn release_group(&self, _quiet: super::Quiet) -> Result<Option<Box<dyn FnOnce() + Send>>, String> {
         self.in_gap()?;
-        Ok(self.release_group_retired.then(|| Box::new(|| {}) as Box<dyn FnOnce() + Send>))
+        let words = self.group_words.take();
+        Ok((self.release_group_retired || words.is_some())
+            .then(|| Box::new(move || drop(words)) as Box<dyn FnOnce() + Send>))
     }
 
     fn prepared_program_bytes(&self) -> u64 {
@@ -2645,9 +2660,8 @@ impl ProgramFamily for TestFamily {
     fn submit_target(
         &self,
         chain: Chain<ValidatedTargetLaunch>,
-        _spare: crate::TargetGraphOutputLease,
         _pressure: &dyn Fn(&dyn ElasticBank) -> Option<crate::domain::RunningPressure>,
-    ) -> Result<Chain<Self::TargetSubmission>, crate::programs::ChainRefusal>
+    ) -> Result<Chain<Self::TargetSubmission>, crate::programs::ChainRefusal<Self::TargetSubmission>>
     {
         // The fixture runs no kernels, so it plans no readout for logits or
         // selections; feature-only primed chunks with a boundary tensor return
@@ -2659,12 +2673,12 @@ impl ProgramFamily for TestFamily {
                 context: "controlled fixture",
                 detail: "the fixture plans no readout for a launch demanding outputs".into(),
             });
-            return Err(crate::programs::ChainRefusal { error, chain });
+            return Err(crate::programs::ChainRefusal::Unsubmitted { error, chain });
         }
         if REJECTED.with(|rejected| rejected.get()) == Some(0) {
             REJECTED.with(|rejected| rejected.set(Some(chain.len())));
             let error = crate::DeviceError::Execution("the fixture rejects the chain".into());
-            return Err(crate::programs::ChainRefusal {
+            return Err(crate::programs::ChainRefusal::Unsubmitted {
                 error: crate::SubmitError::Device(error),
                 chain,
             });
@@ -2685,11 +2699,11 @@ impl ProgramFamily for TestFamily {
                     available,
                 },
             ));
-            return Err(crate::programs::ChainRefusal { error, chain });
+            return Err(crate::programs::ChainRefusal::Unsubmitted { error, chain });
         }
         let now = std::time::Instant::now();
         Ok(chain.map(|launch| {
-            let (core, _) = launch.into_submission_parts();
+            let (core, workspace) = launch.into_submission_parts();
             let boundary = core.boundary().cloned();
             let readout = (!core.batch().upload().out_rows.is_empty()).then(|| {
                 let tensor = boundary
@@ -2707,7 +2721,7 @@ impl ProgramFamily for TestFamily {
             });
             self.submit(
                 core,
-                (),
+                workspace,
                 crate::TargetOutput {
                     boundary,
                     readout,
@@ -2715,13 +2729,10 @@ impl ProgramFamily for TestFamily {
                         first: now,
                         last: now,
                     },
-                    landed_reads: Vec::new(),
                     stored_reads: STORED_READS
                         .with(|reads| std::mem::take(&mut *reads.borrow_mut())),
                     expert_step: EXPERT_STEPS.with(|steps| steps.borrow_mut().take()),
                     retained: Vec::new(),
-                    decode_reactor_banks: Vec::new(),
-                    prompt_routes: None,
                     cold_prep: false,
                 },
             )
@@ -2738,11 +2749,7 @@ impl ProgramFamily for TestFamily {
             completion: PendingCompletion(control),
             core,
             workspace: (workspace, output),
-            output: crate::programs::HeadOutput {
-                selected: crate::programs::HeadSelected::Causal,
-                landed_reads: Vec::new(),
-                expert_steps: Vec::new(),
-            },
+            output: crate::programs::HeadOutput::Causal,
         }))
     }
     fn submit_vision(

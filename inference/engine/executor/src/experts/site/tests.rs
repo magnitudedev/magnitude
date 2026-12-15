@@ -11,6 +11,10 @@ fn cpu() -> seismic::Device {
 
 const RECORDS: usize = 3;
 
+fn silu_product(gate: f32, up: f32) -> f32 {
+    gate / (1.0 + (-gate).exp()) * up
+}
+
 /// Each of the fixture's experts' gate and up scales.
 fn scales() -> SiteScales {
     SiteScales { gate: Some([0.5, 1.25, 2.0].into()), up: Some([1.5, 0.75, 1.0].into()), output_norm: None }
@@ -28,13 +32,13 @@ fn fixture(device: &seismic::Device) -> (SiteLayer, [Vec<f32>; 3]) {
 fn clamped_fixture(device: &seismic::Device, limit: Option<GluLimit>) -> (SiteLayer, [Vec<f32>; 3]) {
     let charges = seismic::Charges::tally(device);
     let shape = SiteShape {
-        table: magnitude_kernels::SlotTable::site(2, 4),
+        flight: 2,
         rows: 2,
         choices: 2,
         experts: RECORDS,
         hidden: 64,
         features: 128,
-        function: functions::SILU,
+        function: ActivationFunction::Silu,
         limit,
         expert_output_norm: None,
         input_basis: None,
@@ -100,7 +104,7 @@ fn clamped_reference(
                 (weight, values)
             })
             .collect::<Vec<_>>();
-        let (row_value, row_bound) = super::reference(functions::SILU, limit, &x[row * h..(row + 1) * h], &experts);
+        let (row_value, row_bound) = super::reference(0, limit, &x[row * h..(row + 1) * h], &experts);
         value.extend(row_value);
         bound.extend(row_bound);
     }
@@ -217,6 +221,37 @@ fn a_clamped_sites_every_choice_is_clamped() {
     );
 }
 
+/// A single-row graph followed by a verify graph uses one worker cell
+/// with different lease extents, including a repeated logical step. Its
+/// zero-choice answer must overwrite the entire reused output plane.
+#[test]
+fn worker_cell_uses_each_tickets_live_rows() {
+    let device = cpu();
+    let (layer, values) = fixture(&device);
+    let pool = HostCompute::start(vec![layer], &threads(2)).unwrap();
+    let handle = pool.handle();
+    let layer = &handle.layers()[0];
+    let _flight = handle.flight().unwrap();
+    let x = rows();
+    let entries = [(0, 0, 1.0, 0)];
+    let mut row = layer.payload(1, &entries, &x);
+    row.rows = row.rows.slice_leading(0, 1).unwrap();
+    row.output = row.output.slice_leading(0, 1).unwrap();
+    layer.inbox.push(row).ok().expect("site open");
+    assert_eq!(answer(layer, 1, 1), 1);
+    let got = layer.output(1);
+    let (expected, bound) = reference(&values, &entries, &x);
+    for ((got, expected), bound) in got[..64].iter().zip(expected).zip(bound) {
+        assert!((got - expected).abs() <= bound);
+    }
+    let mut verify = layer.payload(1, &[], &x);
+    let reply = Arc::new(ring::Reply::default());
+    verify.answer = reply.clone();
+    layer.inbox.push(verify).ok().expect("site open");
+    wait_site_ready(|| reply.stamp(), 1, || handle.is_stopped(), Duration::from_secs(10), || "second lease".into()).unwrap();
+    assert!(layer.output(1).iter().all(|&value| value == 0.));
+}
+
 /// An answer only moves its slot's word forward: a late publish for an
 /// earlier step, failed or not, leaves a later step's answer as it is.
 #[test]
@@ -224,16 +259,16 @@ fn an_answer_never_moves_a_slots_word_backwards() {
     let device = cpu();
     let (layer, _) = fixture(&device);
     // Odd steps, all slot 1's.
-    layer.publish(7, false);
-    layer.publish(5, false);
+    layer.samples[1].reply.publish(7, false);
+    layer.samples[1].reply.publish(5, false);
     assert_eq!(layer.ready(1), 7);
-    layer.publish(5, true);
+    layer.samples[1].reply.publish(5, true);
     assert_eq!(layer.ready(1), 7);
-    layer.publish(9, true);
+    layer.samples[1].reply.publish(9, true);
     assert_eq!(layer.ready(1), 9 | FAILED);
-    layer.publish(9, false);
+    layer.samples[1].reply.publish(9, false);
     assert_eq!(layer.ready(1), 9 | FAILED, "a step is answered once");
-    layer.publish(11, false);
+    layer.samples[1].reply.publish(11, false);
     assert_eq!(layer.ready(1), 11);
 }
 
@@ -246,10 +281,9 @@ fn a_malformed_request_panics_when_read() {
     let (layer, _) = fixture(&device);
     let malformed = [(4, (0, RECORDS + 4, 1.0, 0), "tier record"), (6, (1, 0, 1.0, RECORDS), "expert"), (8, (2, 0, 1.0, 0), "row")];
     for (step, entry, named) in malformed {
-        layer.request(step, &[entry], &rows());
         let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut work = Work::empty(layer.shape, layer.scales.output_norm.clone(), 1);
-            layer.prepare(layer.shape.slot(step), step, &mut work);
+            layer.prepare(layer.payload(step, &[entry], &rows()), &mut work);
         }));
         let why = read.err().unwrap_or_else(|| panic!("step {step}'s request is read"));
         let why = why.downcast_ref::<String>().cloned().unwrap_or_default();
@@ -414,13 +448,13 @@ fn packed(device: &seismic::Device, h: usize, f: usize, count: usize) -> SiteTen
 /// experts of `h` channels and `f` features, two slots.
 fn packed_shape(rows: usize, choices: usize, experts: usize, h: usize, f: usize) -> SiteShape {
     SiteShape {
-        table: magnitude_kernels::SlotTable::site(2, (rows * choices) as u64),
+        flight: 2,
         rows,
         choices,
         experts,
         hidden: h,
         features: f,
-        function: functions::SILU,
+        function: ActivationFunction::Silu,
         limit: None,
         expert_output_norm: None,
         input_basis: None,
@@ -457,7 +491,7 @@ fn packed_records_are_served_where_they_lie() {
         let product = (0..f)
             .map(|feature| {
                 let at = (record * f + feature) * h;
-                functions::glu::<F32>(functions::SILU, dot(&values[0][at..at + h], x), dot(&values[1][at..at + h], x))
+                silu_product(dot(&values[0][at..at + h], x), dot(&values[1][at..at + h], x))
             })
             .collect::<Vec<_>>();
         for channel in 0..h {
@@ -475,7 +509,7 @@ fn packed_records_are_served_where_they_lie() {
 /// each row's answer is the one it has alone, bit for bit: every share of
 /// the expert is fixed by its record and the pool alone, and the quantized
 /// dot of several activation rows gives each row the sums it has alone
-/// (`Weights::dot_q8`), so nothing is reassociated, for any pool.
+/// regardless of the batch specialization.
 #[test]
 fn an_expert_of_several_rows_answers_each_as_alone() {
     let device = cpu();
@@ -548,8 +582,8 @@ fn the_site_counts_each_answered_requests_experts_and_path() {
 fn the_reference_site_measures() {
     for backend in [seismic::BackendName::Cuda, seismic::BackendName::Vulkan] {
         let form = crate::assessment::CpuForm::reference(backend).unwrap().expect("a discrete backend streams");
-        let (workers, lines) = measure_cpu_site(&seismic::Charges::tally(&cpu()), &form).unwrap_or_else(|error| panic!("{backend:?}: {error}"));
-        assert!(workers > 0 && lines.expert.one.get() > 0., "{backend:?}: {workers} workers, {lines:?}");
+        let costs = measure_cpu_site(&seismic::Charges::tally(&cpu()), &form).unwrap_or_else(|error| panic!("{backend:?}: {error}"));
+        assert!(costs.workers > 0 && costs.lines[&costs.workers].expert.one.get() > 0., "{backend:?}: {costs:?}");
     }
 }
 
@@ -576,10 +610,10 @@ fn host_reads_of_a_site_slot_canonicalize_nans() {
     }
 }
 
-/// Tiled q8 (`Weights::tile_q8`) and whole-group inline quantization
-/// (`no_k_split`) produce bit-for-bit identical outputs to single-row (`M = 1`)
+/// Multi-row CPU worker projections produce bit-for-bit identical outputs
+/// to single-row (`M = 1`)
 /// execution across `Q2_0`, `Q2_K`, `IQ2_XXS`, `IQ1_M`, and `Q4_0` at
-/// `M = 1, 2, 4, 8, 12` for both `no_k_split` and K-split worker counts.
+/// `M = 1, 2, 3, 4, 8, 12` for both `no_k_split` and K-split worker counts.
 #[test]
 fn tiled_formats_multi_row_matches_single_row_bit_for_bit() {
     let device = cpu();
@@ -638,7 +672,7 @@ fn tiled_formats_multi_row_matches_single_row_bit_for_bit() {
         drop(ref_flight);
         drop(ref_compute);
 
-        // Compare against `M = 1, 2, 4, 8, 12` across `workers = 2` (`no_k_split`: 8 groups >= 4)
+        // Compare against `M = 1, 2, 3, 4, 8, 12` across `workers = 2` (`no_k_split`: 8 groups >= 4)
         // and `workers = 5` (K-split: 8 groups < 10).
         for workers in [2usize, 5] {
             let tensors = SiteTensors {
@@ -651,7 +685,7 @@ fn tiled_formats_multi_row_matches_single_row_bit_for_bit() {
             let handle = compute.handle();
             let flight = handle.flight().unwrap();
             let layer = &handle.layers()[0];
-            for (idx, m) in [1usize, 2, 4, 8, 12].into_iter().enumerate() {
+            for (idx, m) in [1usize, 2, 3, 4, 8, 12].into_iter().enumerate() {
                 let step = 1 + idx as u64;
                 let slot = step as usize % 2;
                 let entries = (0..m).map(|row| (row, 1, 0.25 + 0.05 * row as f32, 1)).collect::<Vec<_>>();
@@ -762,7 +796,7 @@ fn per_expert_output_norm_matches_reference_across_workers_and_rows() {
                 let at = (record * f + feat) * h;
                 let g = gate_scales[expert] * dot(&values[0][at..at + h], xr);
                 let u = up_scales[expert] * dot(&values[1][at..at + h], xr);
-                functions::glu::<F32>(functions::SILU, g, u)
+                silu_product(g, u)
             })
             .collect::<Vec<_>>();
         let down: Vec<f32> = (0..h)
@@ -781,13 +815,13 @@ fn per_expert_output_norm_matches_reference_across_workers_and_rows() {
     }
 
     let shape = SiteShape {
-        table: magnitude_kernels::SlotTable::site(2, (rows * choices) as u64),
+        flight: 2,
         rows,
         choices,
         experts,
         hidden: h,
         features: f,
-        function: functions::SILU,
+        function: ActivationFunction::Silu,
         limit: None,
         expert_output_norm: Some(epsilon.to_bits()),
         input_basis: None,
@@ -869,13 +903,13 @@ fn per_expert_output_norm_mixed_host_device_routes_zero_unassigned_rows() {
         SiteRecords::new(records, r, c, element).unwrap()
     };
     let shape = SiteShape {
-        table: magnitude_kernels::SlotTable::site(2, (rows * choices) as u64),
+        flight: 2,
         rows,
         choices,
         experts,
         hidden: h,
         features: f,
-        function: functions::SILU,
+        function: ActivationFunction::Silu,
         limit: None,
         expert_output_norm: Some(epsilon.to_bits()),
         input_basis: None,
@@ -911,7 +945,7 @@ fn per_expert_output_norm_mixed_host_device_routes_zero_unassigned_rows() {
         let product = (0..f)
             .map(|feat| {
                 let at = (record * f + feat) * h;
-                functions::glu::<F32>(functions::SILU, dot(&values[0][at..at + h], xr), dot(&values[1][at..at + h], xr))
+                silu_product(dot(&values[0][at..at + h], xr), dot(&values[1][at..at + h], xr))
             })
             .collect::<Vec<_>>();
         let down: Vec<f32> = (0..h).map(|ch| dot(&values[2][(record * h + ch) * f..][..f], &product)).collect();
@@ -939,7 +973,6 @@ fn per_expert_output_norm_mixed_host_device_routes_zero_unassigned_rows() {
 
 #[test]
 fn cpu_site_rht256_matches_canonical_reference() {
-    use magnitude_kernels::cpu_library::cpu::lib::core::rht;
 
     let device = cpu();
     let charges = seismic::Charges::tally(&device);
@@ -960,11 +993,11 @@ fn cpu_site_rht256_matches_canonical_reference() {
 
     let mut up_rot = up_canon.clone();
     for row in up_rot.chunks_exact_mut(h) {
-        rht::transform_row_f32(row, seed, layer_idx, rht::ROLE_UP, 0);
+        rht::transform_row_f32(row, seed, layer_idx, rht::Role::Up, 0);
     }
     let mut down_rot = down_canon.clone();
     for row in down_rot.chunks_exact_mut(f) {
-        rht::transform_row_f32(row, seed, layer_idx, rht::ROLE_DOWN, 0);
+        rht::transform_row_f32(row, seed, layer_idx, rht::Role::Down, 0);
     }
 
     let make_records = |vals: &[f32], r: usize, c: usize| {
@@ -981,13 +1014,13 @@ fn cpu_site_rht256_matches_canonical_reference() {
 
     let run = |up_vals: &[f32], down_vals: &[f32], input_basis: Option<(u64, u32)>| {
         let shape = SiteShape {
-            table: magnitude_kernels::SlotTable::site(2, (rows * choices) as u64),
+            flight: 2,
             rows,
             choices,
             experts,
             hidden: h,
             features: f,
-            function: 2, // ReLU^2
+            function: ActivationFunction::ReluSquared,
             limit: None,
             expert_output_norm: Some(epsilon.to_bits()),
             input_basis,
@@ -1024,4 +1057,29 @@ fn cpu_site_rht256_matches_canonical_reference() {
     let rel_l2 = (sq_err / sq_ref.max(1e-12)).sqrt();
     // CPU site quantizes activations to Q8 blocks; canonical vs rotated Q8 noise is ~1%.
     assert!(rel_l2 < 2.5e-2, "CPU site rht256 parity failed: rel_l2={rel_l2}");
+}
+
+/// Every routed record rotates the same partition. Derive each panel's
+/// demanded widths from individual owner assignments, including a short
+/// final K group and shares that start and end within a single tile.
+#[test]
+fn cpu_site_forms_cover_all_rotated_partial_widths() {
+    for (h, f, workers) in [(17, 5, 8), (512, 256, 5), (1057, 67, 9), (4096, 256, 13)] {
+        let shape = packed_shape(4, 2, 2, h, f);
+        let plans = program::projection_widths(shape, workers);
+        let groups = quant::blocks(h);
+        let units = f.div_ceil(TILE) * groups;
+        for record in 0..workers {
+            let mut demanded = BTreeSet::from([h]);
+            for worker in 0..workers {
+                let mut rows = BTreeMap::<usize, usize>::new();
+                for unit in expands(worker, workers, record, units) {
+                    let start = unit % groups * quant::Q8_BLOCK;
+                    *rows.entry(unit / groups).or_default() += (h - start).min(quant::Q8_BLOCK);
+                }
+                demanded.extend(rows.into_values());
+            }
+            assert_eq!(demanded, plans);
+        }
+    }
 }

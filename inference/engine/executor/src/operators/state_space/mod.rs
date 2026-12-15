@@ -7,7 +7,7 @@
 //!    `attention_project` with only its query segment (the K1 projection with
 //!    an RMS prologue; the other segments are empty);
 //! 2. the state advance over the layer's bank, `state_space_step` for row
-//!    classes below [`CHUNKED_ROWS`](crate::operators::gated_delta::graph::CHUNKED_ROWS),
+//!    classes below the chunking threshold,
 //!    `state_space_chunk` from there;
 //! 3. the SiLU(z) gate and the grouped RMS, `state_space_gate`;
 //! 4. the output projection plus the residual, `attention_output` over
@@ -17,33 +17,30 @@
 //! state, tape) and follows the same slot and version contract, so the
 //! block's state and control ports are the recurrent ones.
 
-pub(crate) mod graph;
-
 use crate::ScalableWeight;
 use crate::error::PlanError;
 use magnitude_family_contracts::StateSpace;
-use crate::programs::graph::facts::{Numbers, constant};
-use seismic::{Dim, Element};
+use seismic::Element;
 
 /// Every static axis of a state-space mixer over a `hidden`-wide residual:
-/// the model's numbers (`u64`), or a graph's dimensions of them ([`Dim`]),
+/// one concrete shape shared by planning and execution,
 /// whose arithmetic is the one owner of every size derived from them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct StateSpaceShape<D = u64> {
+pub struct StateSpaceShape {
     /// `D`: the hidden width.
-    pub hidden: D,
+    pub hidden: u64,
     /// `NH`.
-    pub heads: D,
+    pub heads: u64,
     /// `P`: channels per head.
-    pub head_width: D,
+    pub head_width: u64,
     /// `N`: state columns per head channel.
-    pub state: D,
+    pub state: u64,
     /// `G`: groups of heads sharing `B` and `C`.
-    pub groups: D,
+    pub groups: u64,
     /// `C`: convolution taps, the current row included.
-    pub convolution_width: D,
+    pub convolution_width: u64,
     /// `U`: heads per output norm group.
-    pub norm_heads: D,
+    pub norm_heads: u64,
 }
 
 impl StateSpaceShape {
@@ -61,110 +58,65 @@ impl StateSpaceShape {
         })
     }
 
-    /// Its numbers as constant dimensions.
-    pub fn dims(&self) -> StateSpaceShape<Dim> {
-        constant(*self)
-    }
-
     pub fn inner(&self) -> u64 {
-        self.dims().inner().fixed()
+        self.heads.checked_mul(self.head_width).expect("state-space inner width exceeds u64")
     }
 
-    pub fn channels(&self) -> u64 {
-        self.dims().channels().fixed()
-    }
-
-    pub fn projection_width(&self) -> u64 {
-        self.dims().projection_width().fixed()
-    }
-
-    pub fn norm_groups(&self) -> u64 {
-        self.dims().norm_groups().fixed()
-    }
-
-    pub fn tape_width(&self) -> u64 {
-        self.dims().tape_width().fixed()
-    }
-
-    pub fn state_statics(&self) -> [(&'static str, u64); 5] {
-        self.dims().state_statics().map(|(name, dim)| (name, dim.fixed()))
-    }
-
-    pub fn project_dimensions(&self, rows: u64) -> [(&'static str, u64); 8] {
-        self.dims()
-            .project_dimensions(&Dim::from(rows))
-            .map(|(name, dim)| (name, dim.fixed()))
-    }
-
-    pub fn output_dimensions(&self, rows: u64) -> [(&'static str, u64); 6] {
-        self.dims()
-            .output_dimensions(&Dim::from(rows))
-            .map(|(name, dim)| (name, dim.fixed()))
-    }
-}
-
-impl<D> Numbers<D> for StateSpaceShape<D> {
-    type Of<E> = StateSpaceShape<E>;
-    fn map<E>(self, f: &mut impl FnMut(D) -> E) -> StateSpaceShape<E> {
-        StateSpaceShape {
-            hidden: f(self.hidden),
-            heads: f(self.heads),
-            head_width: f(self.head_width),
-            state: f(self.state),
-            groups: f(self.groups),
-            convolution_width: f(self.convolution_width),
-            norm_heads: f(self.norm_heads),
-        }
-    }
-}
-
-impl StateSpaceShape<Dim> {
-    pub fn inner(&self) -> Dim {
-        &self.heads * &self.head_width
+    fn group_width(&self) -> u64 {
+        self.groups.checked_mul(self.state).expect("state-space group width exceeds u64")
     }
 
     /// Convolved channels: `x | B | C`.
-    pub fn channels(&self) -> Dim {
-        self.inner() + &self.groups * &self.state * 2u64
+    pub fn channels(&self) -> u64 {
+        self.group_width()
+            .checked_mul(2)
+            .and_then(|bc| self.inner().checked_add(bc))
+            .expect("state-space channel count exceeds u64")
     }
 
     /// `J`: the projection row, `z | x | B | C | dt`.
-    pub fn projection_width(&self) -> Dim {
-        self.inner() + self.channels() + &self.heads
+    pub fn projection_width(&self) -> u64 {
+        self.inner()
+            .checked_add(self.channels())
+            .and_then(|width| width.checked_add(self.heads))
+            .expect("state-space projection width exceeds u64")
     }
 
     /// Output norm groups.
-    pub fn norm_groups(&self) -> Dim {
-        &self.heads / &self.norm_heads
+    pub fn norm_groups(&self) -> u64 {
+        self.heads / self.norm_heads
     }
 
     /// Row width of the bank's tape: `u = δ·x | B | decay`.
-    pub fn tape_width(&self) -> Dim {
-        self.inner() + &self.groups * &self.state + &self.heads
+    pub fn tape_width(&self) -> u64 {
+        self.inner()
+            .checked_add(self.group_width())
+            .and_then(|width| width.checked_add(self.heads))
+            .expect("state-space tape width exceeds u64")
     }
 
     /// `attention_project`'s dimensions: the query segment only.
-    pub fn project_dimensions(&self, rows: &Dim) -> [(&'static str, Dim); 8] {
+    pub fn project_dimensions(&self, rows: u64) -> [(&'static str, u64); 8] {
         [
-            ("M", rows.clone()),
-            ("D", self.hidden.clone()),
+            ("M", rows),
+            ("D", self.hidden),
             ("Q", self.projection_width()),
-            ("GR", Dim::from(0u64)),
-            ("K", Dim::from(0u64)),
-            ("V", Dim::from(0u64)),
-            ("IQ", Dim::from(0u64)),
-            ("IK", Dim::from(0u64)),
+            ("GR", 0),
+            ("K", 0),
+            ("V", 0),
+            ("IQ", 0),
+            ("IK", 0),
         ]
     }
 
     /// The statics the state entries fix.
-    pub fn state_statics(&self) -> [(&'static str, Dim); 5] {
+    pub fn state_statics(&self) -> [(&'static str, u64); 5] {
         [
-            ("NH", self.heads.clone()),
-            ("P", self.head_width.clone()),
-            ("G", self.groups.clone()),
-            ("N", self.state.clone()),
-            ("C", self.convolution_width.clone()),
+            ("NH", self.heads),
+            ("P", self.head_width),
+            ("G", self.groups),
+            ("N", self.state),
+            ("C", self.convolution_width),
         ]
     }
 
@@ -172,46 +124,46 @@ impl StateSpaceShape<Dim> {
     /// with `tape_rows` tape rows each.
     pub fn state_dimensions(
         &self,
-        rows: &Dim,
-        slots: &Dim,
-        banks: &Dim,
-        tape_rows: &Dim,
-    ) -> [(&'static str, Dim); 9] {
+        rows: u64,
+        slots: u64,
+        banks: u64,
+        tape_rows: u64,
+    ) -> [(&'static str, u64); 9] {
         let [heads, width, groups, state, taps] = self.state_statics();
         [
-            ("M", rows.clone()),
-            ("B", slots.clone()),
-            ("S", banks.clone()),
+            ("M", rows),
+            ("B", slots),
+            ("S", banks),
             heads,
             width,
             groups,
             state,
             taps,
-            ("T", tape_rows.clone()),
+            ("T", tape_rows),
         ]
     }
 
     /// `state_space_gate`'s dimensions.
-    pub fn gate_dimensions(&self, rows: &Dim) -> [(&'static str, Dim); 5] {
+    pub fn gate_dimensions(&self, rows: u64) -> [(&'static str, u64); 5] {
         [
-            ("M", rows.clone()),
+            ("M", rows),
             ("G", self.norm_groups()),
-            ("U", self.norm_heads.clone()),
-            ("P", self.head_width.clone()),
+            ("U", self.norm_heads),
+            ("P", self.head_width),
             ("J", self.projection_width()),
         ]
     }
 
     /// `attention_output`'s dimensions: `heads` heads of `head_width`.
-    pub fn output_dimensions(&self, rows: &Dim) -> [(&'static str, Dim); 6] {
+    pub fn output_dimensions(&self, rows: u64) -> [(&'static str, u64); 6] {
         // One residual stream (`scatter` without inject).
         [
-            ("M", rows.clone()),
-            ("D", self.hidden.clone()),
-            ("SN", Dim::from(1u64)),
-            ("IN", Dim::from(0u64)),
-            ("Q", self.heads.clone()),
-            ("W", self.head_width.clone()),
+            ("M", rows),
+            ("D", self.hidden),
+            ("SN", 1),
+            ("IN", 0),
+            ("Q", self.heads),
+            ("W", self.head_width),
         ]
     }
 }
@@ -243,6 +195,7 @@ pub struct StateSpaceScales {
 /// whole heads.
 pub(crate) fn admit(space: &StateSpace) -> Result<(), PlanError> {
     if space.head_width == 0
+        || space.norm_group == 0
         || !space.norm_group.is_multiple_of(space.head_width)
         || !space
             .heads
@@ -308,3 +261,6 @@ pub(super) fn binding(
         },
     })
 }
+
+#[cfg(test)]
+mod tests;

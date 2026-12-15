@@ -23,9 +23,9 @@
 //! reached until an answer releases it, whether or not its lane's request
 //! was ever written: such a park is watched as a lane is ([`Parked`]).
 
+use crate::experts::layout::ScratchRequest;
 use super::{FAILED, ExchangeTable};
 use crate::experts::events::Events;
-use magnitude_kernels::constants;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use crate::watched::{HostClock, Reads, Serving, UNPRICED_PROGRESS, VolumeBound};
@@ -36,7 +36,6 @@ use std::time::{Duration, Instant};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::experts) enum Kind {
     File,
-    Site,
     Scratch,
 }
 
@@ -44,8 +43,8 @@ impl Kind {
     /// The lanes of a slot of this kind the device waits on.
     fn waited(self, lanes: u64) -> std::ops::Range<u64> {
         match self {
-            Self::File | Self::Site => 0..1,
-            Self::Scratch => constants::ROUND_LANE(0)..lanes,
+            Self::File => 0..1,
+            Self::Scratch => ScratchRequest::round(0)..lanes,
         }
     }
 }
@@ -452,7 +451,7 @@ fn report(
         .filter(|watched| watched.kind == Kind::Scratch)
         .flat_map(|watched| {
             (0..watched.slots.table().slots()).filter_map(move |slot| {
-                let (request, answer) = watched.slots.held(slot, constants::SCRATCH_ASK);
+                let (request, answer) = watched.slots.held(slot, ScratchRequest::ASK);
                 (request != 0 && answer & !FAILED < request && !ended(request)).then_some((watched.layer, slot, request, answer))
             })
         })

@@ -9,14 +9,12 @@
 //! over the tokens it knows to bring a streamed table's rows to their slots
 //! before a step reads them.
 
-pub(crate) mod graph;
-
 use super::PlanError;
 use super::streams::StreamsGeometry;
 use crate::planning::NGramRowRule;
 use crate::{NGramBinding, NGramGateForm, NGramTaps};
 use magnitude_family_contracts::{
-    Decoder, InputNorm, NGramGate, NGramInput, NGramMedia, OutputForm, Sublayer, WeightKind,
+    Decoder, InputNorm, NGramGate, NGramInput, OutputForm, Sublayer, WeightKind,
 };
 use seismic::Element;
 

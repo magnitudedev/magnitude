@@ -1,9 +1,11 @@
 //! The worker binds one program family before constructing its numerical domain.
 //! Every lane keeps its concrete submission type through completion and finish.
 
+use crate::programs::decoder::{DecoderProgram, PrefillCoverageQuery, TargetSubmission};
 use crate::programs::{
-    Chain, CompletedHeadWork, CompletedStateWork, CompletedTargetWork, CompletedVisionWork, HeadProgram,
-    ProgramSubmission, StateProgram, SubmittedHead, SubmittedTarget, TargetProgram, VisionProgram,
+    Chain, CompletedHeadWork, CompletedStateWork, CompletedTargetWork, CompletedVisionWork,
+    HeadProgram, ProgramSubmission, StateProgram, SubmittedHead, SubmittedTarget,
+    TargetProgram, VisionProgram,
 };
 use crate::{
     AttestedPrograms, ResidentHead, ResidentTarget, ResidentVision, SubmitError,
@@ -218,11 +220,8 @@ pub trait ElasticBank {
     /// begins: [`BankStep::Deferred`]): expert slots' and host slots' storage is backed off this thread
     /// a slot at a time, each slot joining the bank as soon as it is backed,
     /// beside running steps, `wake` completed once the growth ends; table
-    /// records' are backed now. `mode` distinguishes post-startup settlement
-    /// ([`GrowthMode::Startup`]) from runtime serving growth
-    /// ([`GrowthMode::Serving`]) for unwired-UMA sustained-stall pacing while
-    /// enforcing the exact same capacity law in both modes.
-    fn grow(&self, ledgers: &crate::memory::ledger::DeviceLedgers, holding: BankHolding, to: u64, mode: GrowthMode, wake: crate::CompletionWake) -> Result<BankStep, super::DomainError>;
+    /// records' are backed now.
+    fn grow(&self, ledgers: &crate::memory::ledger::DeviceLedgers, holding: BankHolding, to: u64, wake: crate::CompletionWake) -> Result<BankStep, super::DomainError>;
 
     /// The storage `holding` lies in, which its resizes are of: each store
     /// resizes on its own ([`BankStep::Begun`]).
@@ -395,26 +394,6 @@ impl OptionalComponent {
     pub const ALL: [Self; 2] = [Self::Drafter, Self::Vision];
 }
 
-/// Latency/stall scheduling mode for elastic expert-bank growth.
-///
-/// Both modes enforce the exact same capacity safety law (`headroom >= delta`
-/// across immediate supply, `cache_reserve`, `unit`, `rise`, competing
-/// unbacked commitments, unallocated prefill, `newly_evicted`, live grant,
-/// `cap`, and `user_cap`); they differ only in how sustained host stalls
-/// during unwired-UMA growth are tolerated while capacity remains available.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum GrowthMode {
-    /// Post-startup settlement (`settle_bank_after_startup` /
-    /// `settle_device_bank_sync`) before live serving begins: allows bounded
-    /// quiet-probe retries up to `STARTUP_STALL_RECOVERY_DWELL` (2 s) before
-    /// retreating on an uninterrupted external stall.
-    Startup,
-    /// Runtime serving growth (`follow_cache_targets` / `follow_live_target`):
-    /// retreats immediately if a quiet re-sample confirms the host remains
-    /// stalled with zero allocation in flight.
-    Serving,
-}
-
 /// What asking an elastic bank for a resize came to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BankStep {
@@ -546,10 +525,8 @@ pub trait ProgramFamily: 'static {
     /// Unbind `component`: released while idle, or its class's storage
     /// was refused.
     fn unbind_optional(&self, component: OptionalComponent);
-    /// What the load's graphs cost serving so far, by family: graphs
-    /// recorded and replays that updated a graph's parameters, of its own
-    /// plans alone beside other loads on the device
-    /// (`seismic::Device::graph_replays`).
+    /// Replay counters are device-scoped. Two programs sharing a device
+    /// must not each attribute its counters to their own launches.
     fn family_graph_replays(&self) -> Vec<(&'static str, seismic::GraphReplays)>;
 
     /// Whether the target's decode graphs are recorded ahead of their first
@@ -599,20 +576,6 @@ pub trait ProgramFamily: 'static {
         Ok(0)
     }
 
-    /// Unallocated runtime-scratch reserve kept committed inside the target's
-    /// `CommittedKind::Arena` claim after load (non-zero for `BlockAttnRes`
-    /// lazy control upload regions).
-    fn target_runtime_scratch_bytes(&self) -> Result<u64, String> {
-        Ok(0)
-    }
-
-    /// Unallocated runtime-scratch reserve kept committed inside the bound
-    /// head component's `CommittedKind::Component` claim (non-zero for RNN
-    /// DSpark drafters' bounded per-graph I/O buffers).
-    fn head_runtime_scratch_bytes(&self) -> u64 {
-        0
-    }
-
     fn optional_constant_bytes(&self) -> Result<u64, &'static str> {
         Ok(0)
     }
@@ -623,9 +586,9 @@ pub trait ProgramFamily: 'static {
         Ok(Default::default())
     }
 
-    /// Row-bucketed variant of [`Self::group_demand`]: sizes the 1-place
+    /// Row-bucketed variant of [`Self::group_demand`]: sizes any 1-place
     /// elastic prefill arena to `max_rows` when `places == 1` and
-    /// `max_rows.is_some()`.
+    /// `max_rows > VERIFY_ROWS`.
     fn group_demand_for(
         &self,
         places: usize,
@@ -635,9 +598,28 @@ pub trait ProgramFamily: 'static {
     }
 
     /// Elastic prefill arena bytes required for `(places, max_rows)`, or `0`
-    /// when the shared startup arena covers it.
+    /// when the family allocates no upfront `hold_group` prefill arena.
     fn prefill_arena_bytes_for(&self, _places: usize, _max_rows: Option<u64>) -> u64 {
         0
+    }
+
+    /// Whether `family` currently holds a live, physically backed prefill
+    /// allocation matching the exact target key geometry in `query` (rows
+    /// bucket, segments, demand, selection mode, mask, and overlays).
+    ///
+    /// Strictly separate from [`Self::prefill_arena_bytes_for`], which computes
+    /// an upper-bound sizing estimate. Families whose prefill row-class scratch
+    /// is lazily bound and evicted inside the target program (`NativeFamily`)
+    /// override this to query live resident row-class bindings directly,
+    /// treating [`PrefillCoverageQuery::Unproved`] as unproved (`false`)
+    /// whenever `arena > 0` so callers never phantom-reuse across unbound,
+    /// evicted, or segment/demand-mismatched geometries.
+    fn live_prefill_arena_covers(
+        &self,
+        _places: usize,
+        _query: PrefillCoverageQuery,
+    ) -> bool {
+        true
     }
 
     /// Hold a prompt group of `places` places' buffers in place of any held
@@ -665,7 +647,7 @@ pub trait ProgramFamily: 'static {
         self.hold_group(charges, places, quiet)
     }
 
-    /// Detach a group's buffers and elastic prefill arena synchronously,
+    /// Detach a group's buffers synchronously,
     /// returning any retired backing to drop on the `Releases` worker: only
     /// between flights, as [`Self::hold_group`]. Allocates nothing.
     fn release_group(&self, _quiet: super::Quiet) -> Result<Option<Box<dyn FnOnce() + Send>>, String> {
@@ -711,16 +693,15 @@ pub trait ProgramFamily: 'static {
     /// `capacity` (`ExecutorDomain::group_size`).
     fn waiting_group(&self, capacity: usize) -> usize;
 
-    /// Submit a chain of target launches and its spare output slot
+    /// Submit a chain of target launches
     /// (`TargetProgram::submit`), its encoding reading memory between its
     /// submissions by `pressure`, handed the family's expert bank
     /// (`ExpertBank::release_running`).
     fn submit_target(
         &self,
         chain: Chain<ValidatedTargetLaunch>,
-        spare: crate::TargetGraphOutputLease,
         pressure: &dyn Fn(&dyn ElasticBank) -> Option<RunningPressure>,
-    ) -> Result<Chain<Self::TargetSubmission>, crate::programs::ChainRefusal>;
+    ) -> Result<Chain<Self::TargetSubmission>, crate::programs::ChainRefusal<Self::TargetSubmission>>;
     /// Whether `submission` paid one-time cold preparation (lazy bound-family
     /// creation, Metal/Vulkan PSO compile, or waiting on a concurrent cold
     /// build), disqualifying its wall-clock duration from launch-cost timing
@@ -740,18 +721,35 @@ pub trait ProgramFamily: 'static {
         &self,
         launch: ValidatedStateLaunch,
     ) -> Result<Self::StateSubmission, (SubmitError, ValidatedStateLaunch)>;
+
+    /// Hot-reload `(row_class, demand)` in place on the family's single-owner
+    /// [`crate::programs::DecoderProgram`] generation registry, preserving
+    /// resident state and keeping any in-flight pinned steps alive until
+    /// drained. Returns `None` for families without a target program.
+    fn hot_reload_row_class(
+        &self,
+        _row_class: crate::programs::RowClass,
+        _demand: crate::Demand,
+    ) -> Option<
+        Result<
+            crate::programs::decoder::PublishReceipt,
+            crate::programs::decoder::TargetReloadError,
+        >,
+    > {
+        None
+    }
 }
 
 pub struct NativeFamily {
     programs: Rc<AttestedPrograms>,
     resident: ResidentTarget,
-    target: std::cell::RefCell<crate::programs::native_target::NativeTargetProgram>,
+    target: std::cell::RefCell<Box<DecoderProgram>>,
     state: std::cell::RefCell<crate::programs::native_state::NativeStateProgram>,
     head: std::cell::RefCell<Option<crate::programs::native_drafter::NativeDrafterProgram>>,
     /// The streamed tables the bound head holds of its own, beside the
     /// target's: their stagings follow the class held as the target's do,
     /// held for the class held when it binds by `hold_bound_head`.
-    head_tables: std::cell::RefCell<Vec<std::rc::Rc<crate::device_table::DeviceTable>>>,
+    head_tables: std::cell::RefCell<Vec<std::sync::Arc<crate::device_table::DeviceTable>>>,
     vision: std::cell::RefCell<Option<crate::programs::native_vision::NativeVisionProgram>>,
     /// The load's expert bank and its moves' kernels; none of a load whose
     /// experts are held whole.
@@ -797,24 +795,13 @@ impl NativeFamily {
         programs: Rc<AttestedPrograms>,
         resident: ResidentTarget,
         geometry: Decoder,
-        shared_arena_bytes: u64,
         ledgers: &crate::memory::ledger::DeviceLedgers,
         recorded: &mut crate::memory::ledger::Recorded,
     ) -> Result<Self, super::DomainError> {
         let invariant = |detail: String| super::DomainError::invariant(detail);
-        let binding_constants = programs
-            .target_graphs()
-            .expect("invariant violated: a target graph family bound before it was prepared")
-            .binding_constant_bytes()
-            .map_err(invariant)?;
         let target = programs
-            .bind_target(charges, resident.clone(), geometry, shared_arena_bytes)
+            .bind_target(charges, ledgers, &resident, geometry)
             .map_err(|error| invariant(error.to_string()))?;
-        assert_eq!(
-            target.constant_bytes().map_err(|error| invariant(error.into()))?,
-            binding_constants,
-            "invariant violated: a bound target graph's constants differ from the claimed charge"
-        );
         let state = programs.bind_state(&charges.device());
         let bank = resident
             .bank
@@ -851,8 +838,8 @@ impl NativeFamily {
 
     /// Every streamed table a lane's launches name rows of, each once: the
     /// target's and the bound head's own.
-    fn device_tables(&self) -> Vec<std::rc::Rc<crate::device_table::DeviceTable>> {
-        let mut tables: Vec<std::rc::Rc<crate::device_table::DeviceTable>> = Vec::new();
+    fn device_tables(&self) -> Vec<std::sync::Arc<crate::device_table::DeviceTable>> {
+        let mut tables: Vec<std::sync::Arc<crate::device_table::DeviceTable>> = Vec::new();
         self.resident.visit_weights(|weight| {
             if let Some(table) = weight.table().device() {
                 tables.push(table.clone());
@@ -861,7 +848,7 @@ impl NativeFamily {
         tables.extend(self.head_tables.borrow().iter().cloned());
         let mut unique = Vec::with_capacity(tables.len());
         for table in tables {
-            if !unique.iter().any(|held| std::rc::Rc::ptr_eq(held, &table)) {
+            if !unique.iter().any(|held| std::sync::Arc::ptr_eq(held, &table)) {
                 unique.push(table);
             }
         }
@@ -878,8 +865,7 @@ fn places_of(places: usize) -> Result<std::num::NonZeroU64, String> {
 }
 
 impl ProgramFamily for NativeFamily {
-    type TargetSubmission =
-        <crate::programs::native_target::NativeTargetProgram as TargetProgram>::Submission;
+    type TargetSubmission = TargetSubmission;
     type HeadSubmission =
         <crate::programs::native_drafter::NativeDrafterProgram as HeadProgram>::Submission;
     type VisionSubmission =
@@ -907,7 +893,7 @@ impl ProgramFamily for NativeFamily {
                 .embedding
                 .table()
                 .device()
-                .filter(|table| !target.iter().any(|held| std::rc::Rc::ptr_eq(held, table)))
+                .filter(|table| !target.iter().any(|held| std::sync::Arc::ptr_eq(held, table)))
                 .cloned();
             let head = self
                 .programs
@@ -950,12 +936,7 @@ impl ProgramFamily for NativeFamily {
         self.head.borrow().is_some()
     }
     fn family_graph_replays(&self) -> Vec<(&'static str, seismic::GraphReplays)> {
-        let mut families = self.programs.graph_replays();
-        families.push(("target overlays", self.target.borrow().overlay_graph_replays()));
-        families
-    }
-    fn records_decode_ahead(&self) -> bool {
-        self.programs.records_decode_ahead()
+        vec![("device", self.target.borrow().device().graph_replays())]
     }
     fn has_planned_host_tier(&self) -> bool {
         self.bank.as_ref().is_some_and(crate::experts::ServedBank::has_planned_host_tier)
@@ -1028,37 +1009,17 @@ impl ProgramFamily for NativeFamily {
     }
 
     fn target_constant_bytes(&self) -> Result<u64, &'static str> {
-        self.target.borrow().constant_bytes()
+        DecoderProgram::binding_constants_allocations(self.target.borrow().geometry())
+            .map_err(|_| "decoder constant allocation size overflows")?
+            .into_iter()
+            .try_fold(0u64, u64::checked_add)
+            .ok_or("decoder constants overflow")
     }
 
-    fn target_runtime_scratch_bytes(&self) -> Result<u64, String> {
-        self.target.borrow().runtime_scratch_bytes()
-    }
-
-    fn head_runtime_scratch_bytes(&self) -> u64 {
-        self.head
-            .borrow()
-            .as_ref()
-            .map_or(0, crate::programs::native_drafter::NativeDrafterProgram::runtime_scratch_bytes)
-    }
-
-    /// A group's graph buffers and, of a streamed load, its places' bank
-    /// words (`ExpertBank::placed_demand`), each beside the floor's.
+    /// Bank words, streamed table stagings, and decoder prefill scratch delta
+    /// above `VERIFY_ROWS`.
     fn group_demand(&self, places: usize) -> Result<crate::memory::ClaimDemand, String> {
-        let bank = match &self.resident.bank {
-            Some(bank) => bank.placed_demand(places_of(places)?)?,
-            None => Default::default(),
-        };
-        // Each streamed table's stagings beyond the floor's
-        // (`DeviceTable::hold_places`).
-        let stagings = self.device_tables().iter().try_fold(0u64, |bytes, table| {
-            let grown = table.staging_bytes(places)?.saturating_sub(table.staging_bytes(1)?);
-            bytes.checked_add(grown).ok_or_else(|| "a group's stagings overflow".to_owned())
-        })?;
-        let target = self.target.borrow().group_demand(places)?;
-        bank.checked_plus(target)
-            .and_then(|demand| demand.checked_plus(crate::memory::ClaimDemand { device: stagings, ..Default::default() }))
-            .ok_or_else(|| "a group's demand overflows".to_owned())
+        self.group_demand_for(places, None)
     }
 
     fn group_demand_for(
@@ -1074,9 +1035,9 @@ impl ProgramFamily for NativeFamily {
             let grown = table.staging_bytes(places)?.saturating_sub(table.staging_bytes(1)?);
             bytes.checked_add(grown).ok_or_else(|| "a group's stagings overflow".to_owned())
         })?;
-        let target = self.target.borrow().group_demand_for(places, max_rows)?;
-        bank.checked_plus(target)
-            .and_then(|demand| demand.checked_plus(crate::memory::ClaimDemand { device: stagings, ..Default::default() }))
+        let prefill = self.target.borrow().prefill_demand_for(places, max_rows);
+        bank.checked_plus(crate::memory::ClaimDemand { device: stagings, ..Default::default() })
+            .and_then(|demand| demand.checked_plus(prefill))
             .ok_or_else(|| "a group's demand overflows".to_owned())
     }
 
@@ -1084,23 +1045,21 @@ impl ProgramFamily for NativeFamily {
         self.target.borrow().prefill_arena_bytes_for(places, max_rows)
     }
 
-    /// Hold a group's graph buffers and its places' bank words, each
-    /// allocated first, so a failure of either keeps both held before; the
-    /// bank's words are the steps' once the buffers are held.
+    fn live_prefill_arena_covers(
+        &self,
+        places: usize,
+        query: PrefillCoverageQuery,
+    ) -> bool {
+        self.target
+            .borrow()
+            .live_prefill_arena_covers(places, query)
+    }
+
+    /// Allocate every staging before publishing the new bank and table places.
     fn hold_group(
         &self,
         charges: &seismic::Charges,
         places: std::num::NonZeroUsize,
-        quiet: super::Quiet,
-    ) -> Result<(), crate::resources::AllocationError> {
-        self.hold_group_for(charges, places, None, quiet)
-    }
-
-    fn hold_group_for(
-        &self,
-        charges: &seismic::Charges,
-        places: std::num::NonZeroUsize,
-        max_rows: Option<u64>,
         _quiet: super::Quiet,
     ) -> Result<(), crate::resources::AllocationError> {
         let invariant = |detail: String| {
@@ -1124,10 +1083,8 @@ impl ProgramFamily for NativeFamily {
         } else {
             Vec::new()
         };
-        self.target.borrow().hold_group(charges, places, max_rows)?;
         if let Some((bank, placed)) = placed {
             if let Err(detail) = bank.hold_places(placed) {
-                self.target.borrow().release_group();
                 return Err(invariant(detail));
             }
         }
@@ -1140,7 +1097,6 @@ impl ProgramFamily for NativeFamily {
     }
 
     fn release_group(&self, _quiet: super::Quiet) -> Result<Option<Box<dyn FnOnce() + Send>>, String> {
-        let target_retired = self.target.borrow().take_group();
         let mut table_retired = Vec::new();
         for table in self.device_tables() {
             table_retired.extend(table.take_places());
@@ -1151,15 +1107,19 @@ impl ProgramFamily for NativeFamily {
         } else {
             None
         };
-        if target_retired.is_none() && table_retired.is_empty() && bank_retired.is_none() {
+        let target_retired = self
+            .target
+            .borrow_mut()
+            .detach_rows(|rows| rows > crate::programs::decoder::bind::VERIFY_MAX_ROWS);
+        if table_retired.is_empty() && bank_retired.is_none() && target_retired.is_none() {
             return Ok(None);
         }
         Ok(Some(Box::new(move || {
+            drop(table_retired);
+            drop(bank_retired);
             if let Some(release) = target_retired {
                 release();
             }
-            drop(table_retired);
-            drop(bank_retired);
         })))
     }
 
@@ -1189,7 +1149,7 @@ impl ProgramFamily for NativeFamily {
     /// prompt chunks is (`ExecutorDomain::behind`).
     fn chains(&self, rows: usize) -> bool {
         self.resident.bank.is_none()
-            || !crate::operators::routed::fused_graph::decodes(rows as u64)
+            || !crate::operators::routed::decodes(rows as u64)
     }
 
     /// The size rule (`ExpertBank::group_size`): enough chunks that their
@@ -1205,11 +1165,10 @@ impl ProgramFamily for NativeFamily {
     fn submit_target(
         &self,
         chain: Chain<ValidatedTargetLaunch>,
-        spare: crate::TargetGraphOutputLease,
         pressure: &dyn Fn(&dyn ElasticBank) -> Option<RunningPressure>,
-    ) -> Result<Chain<Self::TargetSubmission>, crate::programs::ChainRefusal> {
+    ) -> Result<Chain<Self::TargetSubmission>, crate::programs::ChainRefusal<Self::TargetSubmission>> {
         let bank = self.bank.as_ref().map(|bank| bank as &dyn ElasticBank);
-        self.target.borrow_mut().submit(chain, spare, &|| bank.and_then(pressure))
+        self.target.borrow_mut().submit(chain, &|| bank.and_then(pressure))
     }
     fn submit_head(
         &self,
@@ -1236,5 +1195,246 @@ impl ProgramFamily for NativeFamily {
         launch: ValidatedStateLaunch,
     ) -> Result<Self::StateSubmission, (SubmitError, ValidatedStateLaunch)> {
         self.state.borrow_mut().submit(launch)
+    }
+    fn hot_reload_row_class(
+        &self,
+        row_class: crate::programs::RowClass,
+        demand: crate::Demand,
+    ) -> Option<
+        Result<
+            crate::programs::decoder::PublishReceipt,
+            crate::programs::decoder::TargetReloadError,
+        >,
+    > {
+        Some(self.target.borrow_mut().hot_reload_row_class(row_class, demand, None))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::fixtures::loaded::{Banked, fixture, limits, load};
+    use seismic::{BackendName, Devices};
+
+    #[test]
+    fn native_family_prefill_arena_steps_down_and_release_group_evicts_prefill_rows() {
+        use crate::domain::{PreparedModelInput, ReservedResources};
+        use crate::{Operation, PhysicalDecision, RequestId, TokenId, WorkKind};
+
+        let catalog = Devices::discover(&[]).expect("discover devices");
+        let backend = BackendName::Cpu;
+        let (_dir, definition, package) = fixture("native_family_prefill_arena");
+        let lim = limits(512, false, 1, 1);
+        let (mut domain, mut bindings, _, _) = load(
+            &catalog,
+            &definition,
+            &package,
+            backend,
+            lim,
+            Banked::Whole,
+        );
+        let verify_rows = magnitude_kernels::entries::constants::VERIFY_ROWS;
+
+        // 1. Decode/verify floor (`<= VERIFY_ROWS`) requires 0 extra prefill arena.
+        assert_eq!(domain.family.prefill_arena_bytes_for(0, Some(512)), 0);
+        assert_eq!(domain.family.prefill_arena_bytes_for(1, Some(1)), 0);
+        assert_eq!(domain.family.prefill_arena_bytes_for(1, Some(verify_rows)), 0);
+
+        // 2. Prefill buckets above `VERIFY_ROWS` have strictly positive, monotone
+        //    `target_plan_storage` deltas and feed `group_demand_for`.
+        let arena_32 = domain.family.prefill_arena_bytes_for(1, Some(32));
+        let arena_64 = domain.family.prefill_arena_bytes_for(1, Some(64));
+        let arena_512 = domain.family.prefill_arena_bytes_for(1, Some(512));
+        assert!(arena_32 > 0, "32-row prefill bucket must report positive arena delta");
+        assert!(arena_64 >= arena_32, "64-row bucket ({arena_64}) must be >= 32-row ({arena_32})");
+        assert!(arena_512 > arena_32, "512-row bucket ({arena_512}) must exceed 32-row ({arena_32})");
+        assert_eq!(
+            domain.family.prefill_arena_bytes_for(1, None),
+            arena_512,
+            "unbounded 1-place prefill must report worst-case max_launch_rows delta"
+        );
+        assert_eq!(
+            domain.family.prefill_arena_bytes_for(2, Some(32)),
+            arena_512,
+            "multi-place group must cover worst-case prefill delta"
+        );
+        let demand_512 = domain.family.group_demand_for(1, Some(512)).unwrap();
+        assert!(
+            demand_512.device >= arena_512,
+            "group_demand_for(1, Some(512)).device ({}) must cover prefill_arena_bytes_for ({arena_512})",
+            demand_512.device
+        );
+
+        // 3. `fitting_prefill_rows_for_room` steps down on tight VRAM and floors at `VERIFY_ROWS`.
+        let device = domain.domain.device();
+        let ledgers = domain.resources.ledgers();
+        let device_need = |rows: u64| {
+            let d = domain.family.group_demand_for(1, Some(rows)).unwrap();
+            ledgers.placed(device, d).0
+        };
+        let need_32 = device_need(32);
+        let need_64 = device_need(64);
+        let need_512 = device_need(512);
+        assert!(need_512 > need_64 && need_64 >= need_32 && need_32 > 0);
+        assert_eq!(domain.fitting_prefill_rows_for_room(512, need_512, false), 512);
+        let stepped = domain.fitting_prefill_rows_for_room(512, need_64, false);
+        assert!(
+            stepped >= 64 && stepped < 512,
+            "tight room ({need_64} < {need_512}) must step down below 512 (got {stepped})"
+        );
+        assert_eq!(
+            domain.fitting_prefill_rows_for_room(512, need_32 - 1, false),
+            verify_rows as usize,
+            "room below 32-row bucket must floor cleanly at VERIFY_ROWS"
+        );
+
+        // 4. Cold 1-place open -> close -> reopen under VRAM pressure must NOT
+        //    phantom-reuse an unbound prefill arena without ledger admission.
+        let request = RequestId(77);
+        domain
+            .install_input(request, PreparedModelInput::continuation_only())
+            .unwrap();
+        assert!(domain.open_served(&mut bindings, request, None).unwrap().is_empty());
+        let prefill_op = Operation::Forward {
+            request,
+            kind: WorkKind::Prefill,
+            tokens: vec![TokenId(1); 32],
+            position: 0,
+            conditioning: None,
+            demand: crate::batching::Demand::NONE,
+            select: Vec::new(),
+            front: Vec::new(),
+            chain: None,
+            committed: 32,
+            prime: None,
+        };
+        assert!(
+            !domain.family.live_prefill_arena_covers(
+                1,
+                PrefillCoverageQuery::plain(Some(32), Some(crate::Demand::NONE), Some(1)),
+            ),
+            "cold NativeFamily must report live_prefill_arena_covers == false before bind"
+        );
+        domain.open_group(&mut bindings, std::slice::from_ref(&prefill_op)).unwrap();
+        domain.close_group().unwrap();
+        // Exhaust free device room on the real ledger so any attempt to re-admit
+        // must fail unless phantom reuse erroneously bypassed admission.
+        let ledger = domain.resources.ledgers().device().clone();
+        let pressure_pin = ledger.change(|keeping| {
+            ledger
+                .claim_units(
+                    &keeping.claims(),
+                    crate::memory::ledger::CommittedKind::Scratch,
+                    std::num::NonZeroU64::MIN,
+                    u64::MAX,
+                )
+                .0
+        });
+        assert!(
+            matches!(
+                domain.open_group(&mut bindings, std::slice::from_ref(&prefill_op)),
+                Err(crate::domain::DomainError::Capacity(_))
+            ),
+            "cold 1-place open->close->reopen under pressure must refuse instead of phantom-reusing"
+        );
+        drop(pressure_pin);
+
+        // 5. Execute a real 32-row prefill step and 1-row decode step through
+        //    `ExecutorDomain<NativeFamily>`, verify live reuse under pressure
+        //    for matching `(rows, demand)`, verify NO phantom reuse for a
+        //    mismatched demand, and verify `release_group` detaches cached
+        //    prefill row classes (causing reopen under pressure to refuse).
+        let run_op = |domain: &mut crate::domain::ExecutorDomain<NativeFamily>,
+                      mut bindings: crate::StateBindings,
+                      op: Operation,
+                      rows: usize| {
+            let ops = vec![op];
+            let resources = domain.reserve(&mut bindings, &ops).unwrap().into_resources();
+            let ReservedResources::Target(reservation) = resources else {
+                panic!("target operation produced another reservation lane");
+            };
+            let flight = domain
+                .submit_target(bindings, &ops, reservation)
+                .unwrap_or_else(|failure| panic!("target submission failed: {}", failure.error()));
+            let (mut pending, bindings) = domain.finish_target(flight).unwrap();
+            domain
+                .reconcile(pending.pop().unwrap(), PhysicalDecision::rows(rows))
+                .unwrap();
+            bindings
+        };
+        let bindings = run_op(&mut domain, bindings, prefill_op.clone(), 32);
+        let decode_op = Operation::Forward {
+            request,
+            kind: WorkKind::Decode,
+            tokens: vec![TokenId(2)],
+            position: 32,
+            conditioning: None,
+            demand: crate::batching::Demand::NONE,
+            select: Vec::new(),
+            front: Vec::new(),
+            chain: None,
+            committed: 1,
+            prime: None,
+        };
+        let mut bindings = run_op(&mut domain, bindings, decode_op, 1);
+
+        assert!(domain.family.target.borrow().has_row_count(1));
+        assert!(domain.family.target.borrow().has_row_count(32));
+        assert!(domain.family.live_prefill_arena_covers(
+            1,
+            PrefillCoverageQuery::plain(Some(32), Some(crate::Demand::NONE), Some(1)),
+        ));
+        assert!(!domain.family.live_prefill_arena_covers(
+            1,
+            PrefillCoverageQuery::plain(Some(32), Some(crate::Demand::NONE), Some(2)),
+        ));
+        assert!(!domain.family.live_prefill_arena_covers(
+            1,
+            PrefillCoverageQuery::plain(Some(32), Some(crate::Demand::NONE), None),
+        ));
+        assert!(!domain.family.live_prefill_arena_covers(
+            1,
+            PrefillCoverageQuery::plain(Some(32), Some(crate::Demand::LOGITS), Some(1)),
+        ));
+
+        let quiet = domain.quiet().expect("idle domain is quiet");
+        let release = ProgramFamily::release_group(&*domain.family, quiet)
+            .expect("release_group succeeds")
+            .expect("release_group must retire cached 32-row prefill class");
+        assert!(
+            !domain.family.target.borrow().has_row_count(32),
+            "prefill row class must be evicted by release_group"
+        );
+        assert!(
+            domain.family.target.borrow().has_row_count(1),
+            "decode row class must survive release_group"
+        );
+        release();
+        // Post-eviction reopen under VRAM pressure must refuse (no phantom reuse).
+        let pressure_pin = ledger.change(|keeping| {
+            ledger
+                .claim_units(
+                    &keeping.claims(),
+                    crate::memory::ledger::CommittedKind::Scratch,
+                    std::num::NonZeroU64::MIN,
+                    u64::MAX,
+                )
+                .0
+        });
+        assert!(
+            matches!(
+                domain.open_group(&mut bindings, std::slice::from_ref(&prefill_op)),
+                Err(crate::domain::DomainError::Capacity(_))
+            ),
+            "post-eviction reopen under pressure must refuse instead of phantom-reusing"
+        );
+        drop(pressure_pin);
+        let quiet_after = domain.quiet().expect("idle domain stays quiet");
+        assert!(
+            ProgramFamily::release_group(&*domain.family, quiet_after)
+                .unwrap()
+                .is_none(),
+            "subsequent release_group with no cached prefill rows must return None"
+        );
     }
 }

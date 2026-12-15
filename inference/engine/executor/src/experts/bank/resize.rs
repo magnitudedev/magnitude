@@ -11,9 +11,9 @@
 //! pool returns its empty blocks.
 
 use super::ExpertBank;
-use crate::domain::{BankHolding, BankResized, BankStep, DomainError, GrowthMode, ResizeTimes, RunningBegun, RunningPressure, Trip};
+use crate::domain::{BankHolding, BankResized, BankStep, DomainError, ResizeTimes, RunningBegun, RunningPressure, Trip};
 use crate::experts::source::Records;
-use crate::experts::watcher::{Candidates, Evicted, Evicting, Join, ScratchGroup};
+use crate::experts::watcher::{Candidates, Evicted, Evicting, Join};
 use crate::memory::ledger::{CacheReclaimer, Changes, Ledger, ReclaimError, ReclaimOutcome, ReliefBoundary};
 use crate::planning::{BankTier, Placer};
 use crate::storage_thread::{Done, StorageThread};
@@ -110,11 +110,6 @@ pub(in crate::experts) struct Stores {
     group_pool: Vec<usize>,
     groups: Vec<SlabTensor>,
     lent: Vec<u64>,
-    /// Dedicated tail VRAM scratch slots (`stage_base .. stage_base + 4`) backed
-    /// at open for unified zero-switch 3-tier decode (`routed_stage_host`).
-    /// Charged to the load ledger in `charged_per_pool()`, excluded from
-    /// directory-usable `present()` and `claim_to()`.
-    reserved_tail: Vec<AtomicU64>,
     record_bytes: Vec<Vec<u64>>,
     rise_gate: Arc<RiseGate>,
 }
@@ -136,8 +131,7 @@ impl Stores {
             lent.push(leading);
             record_bytes.push(bytes);
         }
-        let reserved_tail = (0..stores.len()).map(|_| AtomicU64::new(0)).collect();
-        Self { pools, group_pool, groups: stores, lent, reserved_tail, record_bytes, rise_gate: Arc::new(RiseGate::new()) }
+        Self { pools, group_pool, groups: stores, lent, record_bytes, rise_gate: Arc::new(RiseGate::new()) }
     }
 
     /// The pool at index `pool`.
@@ -155,10 +149,9 @@ impl Stores {
     }
 
     /// The directory-usable records group `group` holds: its slabs, lent ones
-    /// included, excluding dedicated tail decode stage scratch slots.
+    /// included. Decode staging is carved inside the bank at open.
     pub(super) fn present(&self, group: usize) -> u64 {
-        (self.group(group).backed_count() as u64)
-            .saturating_sub(self.reserved_tail[group].load(Ordering::Acquire))
+        self.group(group).backed_count() as u64
     }
 
     /// Count of device-ordered table repoints (`moves::submit`) submitted for
@@ -169,7 +162,7 @@ impl Stores {
 
     /// Per-pool whole-block charge (`BlockSize::charge`) holding a granule for
     /// each backed record beyond the lent ones in every group mapped to that
-    /// pool (including dedicated tail decode stage scratch slots).
+    /// pool.
     pub(super) fn charged_per_pool(&self) -> Vec<u64> {
         let mut per_pool = vec![0u64; self.pools.len()];
         for group in 0..self.groups.len() {
@@ -236,32 +229,6 @@ impl Stores {
         charges: &seismic::Charges,
     ) -> Result<(), TensorError> {
         self.group(group).permute_slots(moves, scratch_slot, charges)
-    }
-
-    /// Alias `count` tail decode-stage scratch slots starting at `start_slot`
-    /// (`plan.records(group)`) onto the shared global backing tensor `backing`
-    /// (stride `slot_stride_bytes >= group_granule`), outside the group's pool
-    /// granule tracker and excluded from `present()` / `claim_to()`.
-    pub(in crate::experts) fn alias_tail_stage(
-        &self,
-        group: usize,
-        start_slot: u64,
-        count: u64,
-        backing: &Tensor,
-        slot_stride_bytes: u64,
-    ) -> Result<Vec<usize>, TensorError> {
-        if count == 0 {
-            return Ok(Vec::new());
-        }
-        seismic::memory::assert_blocking_allocation_allowed("Stores::alias_tail_stage");
-        let store = self.group(group);
-        let start = usize::try_from(start_slot)
-            .map_err(|_| TensorError::SlabLayout("stage_base exceeds host domain".into()))?;
-        let count_usize = usize::try_from(count)
-            .map_err(|_| TensorError::SlabLayout("stage count exceeds host domain".into()))?;
-        let aliased = store.alias_buffer_from(start, count_usize, backing, slot_stride_bytes)?;
-        self.reserved_tail[group].fetch_add(aliased.len() as u64, Ordering::AcqRel);
-        Ok(aliased)
     }
 
     /// Free `claimed` of group `group`, which nothing read: a lent-slot
@@ -369,19 +336,9 @@ impl Stores {
         Ok(returned)
     }
 
-    /// Largest block size across the pools.
-    fn max_block_bytes(&self) -> u64 {
-        self.pools.iter().map(|(pool, _)| pool.block_bytes()).max().expect("non-empty pools")
-    }
-
     /// Whether any pool has at least one full block's worth of free granules.
     fn has_free_block(&self) -> bool {
         self.pools.iter().any(|(pool, _)| pool.free_granules() as u64 * pool.granule() >= pool.block_bytes())
-    }
-
-    /// Total free granule bytes across all pools.
-    fn free_bytes(&self) -> u64 {
-        self.pools.iter().map(|(pool, _)| pool.free_granules() as u64 * pool.granule()).sum()
     }
 
     /// Record `record` of group `group`'s region `region`, while it is
@@ -390,22 +347,6 @@ impl Stores {
     /// `Slots::slabs` leaf lock (never held across allocation or submission).
     pub(in crate::experts) fn view(&self, group: usize, region: usize, record: usize) -> Option<Tensor> {
         self.group(group).slab_region(record, region).expect("a record and region lie in their group's store")
-    }
-
-    /// Non-blocking variant of [`Self::view`] returning `Some` only when any
-    /// pending slab-adoption copy (`Slots::adopt`) has already settled
-    /// (`Tensor::is_adopted`). Callers on gate-answering paths (such as
-    /// `DecodeReactor`) MUST use this so unordered transfer-queue copies never
-    /// block on `wait_adopted()` behind a parked compute-queue host gate.
-    pub(in crate::experts) fn adopted_view(&self, group: usize, region: usize, record: usize) -> Option<Tensor> {
-        self.view(group, region, record).filter(Tensor::is_adopted)
-    }
-
-    /// Whether `record` in `group` is backed and has no pending slab-adoption
-    /// copy (`Slots::adopt`) queued on the compute queue. Lock-free after the
-    /// `Slots::slabs` leaf lookup; all regions of a slab share one `SlabHold`.
-    pub(in crate::experts) fn is_adopted(&self, group: usize, record: usize) -> bool {
-        self.view(group, 0, record).is_some_and(|tensor| tensor.is_adopted())
     }
 
     /// Single-record slab view of `record` in group `group`'s region `region`,
@@ -527,38 +468,19 @@ pub(super) enum TierResize {
     Idle,
     /// Synchronous admission/relief reclaim executing outside the commitment
     /// lock; carries any completed `BankResized` produced by stopping an
-    /// in-flight growth or retiring shrink so `advance()` still pairs cleanly
+    /// in-flight growth or a completed shrink so `advance()` still pairs cleanly
     /// when reclaim finishes.
     Reclaiming { pending_report: Option<BankResized> },
     /// Growing on the tier's `StorageThread` under an active ledger backing
     /// grant (`backing == true` for initial post-load host-tier backing).
     Growing { growing: Growing, backing: bool },
-    /// In-flight chain eviction awaiting submission of `after` block
-    /// (Compiler Invariant #2 / `StepGraph` page protocol).
-    RetiringInFlight(Retiring),
     /// Completed resize awaiting telemetry harvest by `advance()`.
     Completed(BankResized),
     /// Unrecoverable invariant break: no further resize runs on this tier.
     Broken(String),
 }
 
-/// In-flight state preempted when entering [`TierResize::Reclaiming`].
-struct ReclaimPreempt {
-    growing: Option<(Growing, bool)>,
-    retiring: Option<Retiring>,
-}
-
 impl TierResize {
-    fn take_retiring(&mut self) -> Option<Retiring> {
-        match std::mem::replace(self, Self::Idle) {
-            Self::RetiringInFlight(retiring) => Some(retiring),
-            other => {
-                *self = other;
-                None
-            }
-        }
-    }
-
     fn take_completed(&mut self) -> Option<BankResized> {
         match std::mem::replace(self, Self::Idle) {
             Self::Completed(resized) => Some(resized),
@@ -569,9 +491,8 @@ impl TierResize {
         }
     }
 
-    /// Enter [`Self::Reclaiming`], returning any stopped in-flight growth and
-    /// any pending in-flight retiring shrink to flush outside the lock.
-    fn enter_reclaiming(&mut self) -> Result<ReclaimPreempt, String> {
+    /// Stop an active growth before synchronous eviction.
+    fn enter_reclaiming(&mut self) -> Result<Option<(Growing, bool)>, String> {
         match std::mem::replace(self, Self::Reclaiming { pending_report: None }) {
             Self::Broken(reason) => {
                 *self = Self::Broken(reason.clone());
@@ -580,16 +501,13 @@ impl TierResize {
             Self::Reclaiming { .. } => {
                 panic!("invariant violated: concurrent tier reclaim despite reclaim_lock");
             }
-            Self::Idle => Ok(ReclaimPreempt { growing: None, retiring: None }),
+            Self::Idle => Ok(None),
             Self::Completed(report) => {
                 *self = Self::Reclaiming { pending_report: Some(report) };
-                Ok(ReclaimPreempt { growing: None, retiring: None })
+                Ok(None)
             }
             Self::Growing { growing, backing } => {
-                Ok(ReclaimPreempt { growing: Some((growing, backing)), retiring: None })
-            }
-            Self::RetiringInFlight(retiring) => {
-                Ok(ReclaimPreempt { growing: None, retiring: Some(retiring) })
+                Ok(Some((growing, backing)))
             }
         }
     }
@@ -614,33 +532,11 @@ impl TierResize {
 }
 
 /// Single shrink request dispatched through [`ExpertBank::execute_shrink`].
-enum ShrinkRequest<'a> {
+enum ShrinkRequest {
     /// Synchronous admission or idle relief reclaim (`ReliefBoundary::Idle`).
     SyncReclaim { need: u64 },
     /// Derived-target shrink between flights (`ReliefBoundary::Idle`).
     Target { cuts: (u64, u64), decided: Instant, queued: Duration },
-    /// Mid-chain shrink beside an active scratch-served prompt group
-    /// (`ReliefBoundary::InFlight`, Compiler Invariant #2).
-    InFlightChain {
-        chain: ScratchGroup,
-        submitted: Option<usize>,
-        pressure: &'a dyn Fn() -> Option<RunningPressure>,
-    },
-}
-
-/// A shrink's evicted records, each group's, whose storage returns once
-/// every pass that may read them is submitted: beside the running chain
-/// whose last step is `last`, every pass of block `after` (at once where
-/// none: its steps had decided no hit of them), and at any boundary between
-/// flights. From `from` slots to `to`, the records charged `charged` before.
-pub(super) struct Retiring {
-    from: u64,
-    to: u64,
-    charged: u64,
-    evicted: Vec<Vec<u32>>,
-    last: u64,
-    after: Option<usize>,
-    begun: Begun,
 }
 
 /// A growth of a store's records from `from` slots, the records charged
@@ -1010,7 +906,7 @@ impl ExpertBank {
     pub(crate) fn settle_device_bank_sync(
         &self,
         ledgers: &crate::memory::ledger::DeviceLedgers,
-        device_growth_reserve: u64,
+        device_growth_reserve: crate::experts::derived::RankReserve,
     ) -> Result<u64, DomainError> {
         self.cache.attach_ledgers(ledgers);
         if !self.is_serving() {
@@ -1032,21 +928,23 @@ impl ExpertBank {
         );
         let charge = |slots: u64| self.counts.resident_charge(slots);
         let est = ledger.estimate();
-        let grow_room = est.startup_bank_room(self.plan.prefill_idle_class_bytes, device_growth_reserve);
+        // Rank settlement already projects physical placement and credits
+        // committed row slots. The single-device idle class is a different
+        // admission and must not be deducted again.
+        let grow_room = est.startup_bank_room(0, device_growth_reserve.device(&est));
         let target = crate::experts::derived::target_slots(grow_room, &shape, &charge);
         if target <= from {
             return Ok(from);
         }
-        let bytes = charge(target).saturating_sub(charge(from));
-        let Ok(claim) = ledger.change(|keeping| ledger.backing(&keeping.claims(), ledger.records_class(), bytes)) else {
+        let bytes = charge(target) - charge(from);
+        if !self.cache.admit_growth(ledger, BankTier::Bank, BankHolding::Experts, bytes) {
             return Ok(from);
-        };
-        self.cache.grow(BankHolding::Experts, claim);
+        }
         let (tx, rx) = std::sync::mpsc::channel();
         let wake = CompletionWake::new(move || {
             let _ = tx.send(());
         });
-        let step = self.grow(target, ledger.clone(), GrowthMode::Startup, wake)?;
+        let step = self.grow(target, ledger.clone(), wake)?;
         if !matches!(step, BankStep::Begun(_)) {
             self.cache.fit(BankHolding::Experts, self.above_floor(BankTier::Bank, self.slots()));
             return Ok(self.slots());
@@ -1074,7 +972,7 @@ impl ExpertBank {
         &self,
         ledgers: &crate::memory::ledger::DeviceLedgers,
         allow_grow: bool,
-        device_growth_reserve: u64,
+        device_growth_reserve: crate::experts::derived::RankReserve,
         make_wake: &dyn Fn() -> CompletionWake,
     ) -> Result<LiveBankStep, DomainError> {
         if !self.is_serving() {
@@ -1139,7 +1037,7 @@ impl ExpertBank {
                 owed: self
                     .cache
                     .deficit(BankHolding::Experts, self.above_floor(BankTier::Bank, at)),
-                prefill_reserve: self.plan.prefill_idle_class_bytes,
+                prefill_reserve: 0,
                 device_headroom: None,
                 shape: crate::experts::derived::BankShape::new(
                     bank_block,
@@ -1165,7 +1063,7 @@ impl ExpertBank {
                 owed: self
                     .cache
                     .deficit(BankHolding::Host, self.above_floor(BankTier::Host, host)),
-                prefill_reserve: self.plan.prefill_idle_host_bytes,
+                prefill_reserve: 0,
                 device_headroom: self.device.host_tier_headroom(),
                 shape: crate::experts::derived::BankShape::host(
                     host_block,
@@ -1179,7 +1077,7 @@ impl ExpertBank {
         if targets.is_empty() {
             return Ok(if changed { LiveBankStep::Changed } else { LiveBankStep::Idle });
         }
-        let derived = crate::experts::derived::derive_with_device_reserve(
+        let derived = crate::experts::derived::derive_with_rank_reserve(
             ledgers,
             &targets,
             device_growth_reserve,
@@ -1247,23 +1145,13 @@ impl ExpertBank {
                         pool.wake_on_release(move || w.complete());
                         return Ok(LiveBankStep::Running);
                     }
-                    let from_bytes = (target.charge)(target.at);
-                    let bytes = (target.charge)(want).saturating_sub(from_bytes);
-                    if bytes == 0 {
+                    let bytes = (target.charge)(want) - (target.charge)(target.at);
+                    let ledger = ledgers.of(tier);
+                    if !self.cache.admit_growth(ledger, tier, target.holding, bytes) {
                         continue;
                     }
-                    let ledger = ledgers.of(tier);
-                    let Ok(claim) = ledger.change(|keeping| match tier {
-                        BankTier::Host => ledger.backing_pinned(&keeping.claims(), bytes),
-                        BankTier::Bank => {
-                            ledger.backing(&keeping.claims(), ledger.records_class(), bytes)
-                        }
-                    }) else {
-                        continue;
-                    };
-                    self.cache.grow(target.holding, claim);
                     let step = match target.holding {
-                        BankHolding::Experts => self.grow(want, ledger.clone(), GrowthMode::Serving, make_wake()),
+                        BankHolding::Experts => self.grow(want, ledger.clone(), make_wake()),
                         BankHolding::Host => self.grow_host(want, ledger.clone(), make_wake()),
                         BankHolding::Table { .. } => Ok(BankStep::AtLimit),
                     };
@@ -1365,18 +1253,18 @@ impl ExpertBank {
         &self,
         ledgers: &crate::memory::ledger::DeviceLedgers,
     ) -> Result<(), DomainError> {
-        self.begin_host_backing_shared(ledgers, 1, 0)
+        self.begin_host_backing_shared(ledgers, 1, None)
     }
 
     /// Start background backing of the linked host tier, partitioning live
     /// pinned `HostRam` across `shared_host_ranks` concurrent mesh ranks in
-    /// the same process and reserving `extra_host_reserve` for unbound lazy
-    /// components.
+    /// the same process. Keep this rank's demand against its driver heap
+    /// and all ranks' outstanding host demand against shared RAM.
     pub(crate) fn begin_host_backing_shared(
         &self,
         ledgers: &crate::memory::ledger::DeviceLedgers,
         shared_host_ranks: usize,
-        extra_host_reserve: u64,
+        mesh: Option<(crate::experts::derived::RankReserve, u64)>,
     ) -> Result<(), DomainError> {
         if !self.is_serving() {
             return Err(DomainError::invariant(
@@ -1395,13 +1283,17 @@ impl ExpertBank {
         }
         let host_estimate = ledgers.host().estimate();
         let planned = self.plan.host_slots;
-        let prefill_host = host_estimate.unallocated_prefill_reserve(self.plan.prefill_idle_host_bytes);
+        let (prefill_host, peers) = match mesh {
+            Some((rank, peers)) => (rank.host(&host_estimate), peers),
+            None => (host_estimate.unallocated_prefill_reserve(self.plan.prefill_idle_host_bytes), 0),
+        };
         let device_room = self.device.host_tier_headroom();
+        let total_host_reserve = prefill_host.saturating_add(peers);
         let mut clamped = crate::experts::derived::clamped_host_slots_for_share(
             &host_estimate,
             &self.plan,
             shared_host_ranks.max(1),
-            extra_host_reserve,
+            total_host_reserve,
         );
         if let Some(device_room) = device_room {
             clamped = clamped.min(self.device_host_slots(planned, device_room, prefill_host));
@@ -1443,7 +1335,7 @@ impl ExpertBank {
                 &host_estimate,
                 &self.plan,
                 shared_host_ranks.max(1),
-                extra_host_reserve,
+                total_host_reserve,
             );
             if overflow_upper > clamped {
                 self.configure_host_overflow(ledgers, clamped, overflow_upper);
@@ -1551,7 +1443,6 @@ impl ExpertBank {
             BankTier::Host,
             Joining::Landed { tier_views: true },
             Some(host_ledger),
-            if backing { GrowthMode::Startup } else { GrowthMode::Serving },
             &tier.thread,
             wake,
         );
@@ -1574,7 +1465,6 @@ impl ExpertBank {
         tier: BankTier,
         joining: Joining,
         tier_ledger: Option<Ledger>,
-        mode: GrowthMode,
         thread: &StorageThread,
         wake: CompletionWake,
     ) -> Growing {
@@ -1695,97 +1585,29 @@ impl ExpertBank {
                     }
                     return fits;
                 }
-                if unwired_uma {
-                    let sample_uma = || {
-                        let estimate = ledger.estimate();
-                        let sample = device.host_sample();
-                        let live_grant = device.unified_heap_headroom();
-                        let headroom = estimate.live_uma_bank_headroom_with_grant(
-                            &sample,
-                            live_grant,
-                            prefill_idle_class_bytes,
-                            0,
-                            self_reserved_unbacked,
-                        );
-                        let obs = UmaGuardSample {
-                            headroom,
-                            pressure: sample.pressure,
-                            psi_stall_us: sample.psi_stall_us,
-                            at: sample.at,
-                        };
-                        (obs, (estimate, sample, live_grant))
-                    };
-                    let wait_quiet = |duration: Duration| -> bool {
-                        let deadline = Instant::now() + duration;
-                        loop {
-                            let seen = shared.events().seen();
-                            if stopping.load(Ordering::Acquire) {
-                                return false;
-                            }
-                            let Some(remaining) = deadline.checked_duration_since(Instant::now())
-                            else {
-                                return true;
-                            };
-                            if remaining.is_zero() {
-                                return true;
-                            }
-                            shared.events().wait_at_most(seen, remaining);
-                        }
-                    };
-                    let (decision, (estimate, sample, live_grant)) =
-                        check_unwired_uma_guard(delta, mode, sample_uma, wait_quiet);
-                    return match decision {
-                        UnwiredUmaGuardDecision::Admit => true,
-                        UnwiredUmaGuardDecision::CapacityRefused { headroom } => {
-                            tracing::warn!(
-                                "unwired UMA bank growth stopped before slot {at} of {to}: live UMA headroom \
-                                 ({headroom} bytes; free_beyond_target={} bytes, clean_cache={} bytes, \
-                                 evicted_anon={} bytes, pressure={:?}, cache_reserve={} bytes, \
-                                 planned_prefill={prefill_idle_class_bytes} bytes, guarantee={} bytes, \
-                                 live_grant={live_grant:?}) cannot back {delta} more bytes",
-                                sample.supply.free_beyond_target,
-                                sample.supply.clean_cache,
-                                sample.evicted_anon,
-                                sample.pressure,
-                                estimate.cache_reserve(),
-                                estimate.guarantee(),
-                            );
-                            false
-                        }
-                        UnwiredUmaGuardDecision::SustainedStall {
-                            quiet_elapsed,
-                            headroom,
-                            delta_full_us,
-                            quiet_full_pct,
-                        } => {
-                            tracing::warn!(
-                                "unwired UMA bank growth retreated before slot {at} of {to} ({mode:?}): \
-                                 sustained Critical host stall persisted across quiet_elapsed_ms={} with zero \
-                                 allocation in flight (quiet_full_pct={:?}, delta_full_us={:?}, \
-                                 headroom={headroom} bytes, free_beyond_target={} bytes, clean_cache={} bytes, \
-                                 evicted_anon={} bytes, live_grant={live_grant:?})",
-                                quiet_elapsed.as_millis(),
-                                quiet_full_pct,
-                                delta_full_us,
-                                sample.supply.free_beyond_target,
-                                sample.supply.clean_cache,
-                                sample.evicted_anon,
-                            );
-                            false
-                        }
-                        UnwiredUmaGuardDecision::Preempted => false,
-                    };
-                }
                 let sample = device.host_sample();
-                let headroom = estimate.live_wired_bank_headroom(&sample, self_reserved_unbacked);
+                let live_grant = unwired_uma.then(|| device.unified_heap_headroom()).flatten();
+                let headroom = if unwired_uma {
+                    estimate.live_uma_bank_headroom_with_grant(
+                        &sample,
+                        live_grant,
+                        prefill_idle_class_bytes,
+                        0,
+                        self_reserved_unbacked,
+                    )
+                } else {
+                    estimate.live_wired_bank_headroom(&sample, self_reserved_unbacked)
+                };
                 let fits = headroom >= delta;
                 if !fits {
                     tracing::warn!(
-                        "wired UMA bank growth stopped before slot {at} of {to}: live UMA headroom \
+                        "{} UMA bank growth stopped before slot {at} of {to}: live UMA headroom \
                          ({headroom} bytes; free_beyond_target={} bytes, clean_cache={} bytes, \
                          evicted_anon={} bytes, pressure={:?}, cache_reserve={} bytes, \
-                         planned_prefill={prefill_idle_class_bytes} bytes, guarantee={} bytes) \
+                         planned_prefill={prefill_idle_class_bytes} bytes, guarantee={} bytes, \
+                         live_grant={live_grant:?}) \
                          cannot back {delta} more bytes",
+                        if unwired_uma { "unwired" } else { "wired" },
                         sample.supply.free_beyond_target,
                         sample.supply.clean_cache,
                         sample.evicted_anon,
@@ -1915,7 +1737,7 @@ impl ExpertBank {
             Ok(ShrinkOutcome::Target(step)) => Ok(step),
             Ok(_) => unreachable!("Target request always returns ShrinkOutcome::Target"),
             Err(ShrinkError::Domain(err)) => Err(err),
-            Err(ShrinkError::Reclaim(ReclaimError::Invariant(reason))) => Err(DomainError::invariant(reason)),
+            Err(ShrinkError::Reclaim(ReclaimError(reason))) => Err(DomainError::invariant(reason)),
         }
     }
 
@@ -1975,7 +1797,7 @@ impl ExpertBank {
     /// thread, each slot joining the bank as soon as every group holds it
     /// ([`Self::growing`]). Refused (`BankStep::Deferred`) during
     /// `BankPhase::Loading`.
-    pub(super) fn grow(&self, to: u64, bank_ledger: Ledger, mode: GrowthMode, wake: CompletionWake) -> Result<BankStep, DomainError> {
+    pub(super) fn grow(&self, to: u64, bank_ledger: Ledger, wake: CompletionWake) -> Result<BankStep, DomainError> {
         if !self.is_serving() {
             return Ok(BankStep::Deferred);
         }
@@ -1990,26 +1812,14 @@ impl ExpertBank {
             Placer::Tier => Joining::Bank,
             Placer::Bank => Joining::Landed { tier_views: self.plan.mapped_bank },
         };
-        let growing = self.growing(&self.stores, (&commitment.slots, to), BankTier::Bank, joining, Some(bank_ledger), mode, &self.resize_thread, wake);
+        let growing = self.growing(&self.stores, (&commitment.slots, to), BankTier::Bank, joining, Some(bank_ledger), &self.resize_thread, wake);
         commitment.resize = TierResize::Growing { growing, backing: false };
         Ok(BankStep::Begun(BankTier::Bank))
     }
 
-    /// [`ElasticBank::advance`]: at a boundary between flights every pass
-    /// is submitted, so a retiring in-flight shrink's evicted records return
-    /// to the pool here; a completed resize is reported, and a growth finishes
-    /// once its resize thread ended it.
+    /// Harvest completed shrinks and finish growth once the resize worker ends.
     pub(super) fn advance(&self) -> Result<Option<BankResized>, DomainError> {
         let mut commitment = self.commitment();
-        if let Some(retiring) = commitment.resize.take_retiring() {
-            match self.retired(retiring) {
-                Ok(shrunk) => commitment.resize = TierResize::Completed(shrunk),
-                Err(error) => {
-                    commitment.resize = TierResize::Broken(error.to_string());
-                    return Err(error);
-                }
-            }
-        }
         if let Some(mut resized) = commitment.resize.take_completed() {
             let drained = self.drain_owed(&self.stores, "expert bank")?;
             if let BankResized::Shrunk { returned, .. } = &mut resized {
@@ -2034,12 +1844,6 @@ impl ExpertBank {
                 Err(DomainError::invariant(reason))
             }
         }
-    }
-
-    /// `retiring`'s records returned to the pool: its shrink, done.
-    fn retired(&self, retiring: Retiring) -> Result<BankResized, DomainError> {
-        let Retiring { from, to, charged, evicted, begun, .. } = retiring;
-        self.release(&self.stores, BankTier::Bank, (from, to), charged, &evicted, begun)
     }
 
     /// Whether a resize of the bank's records runs, until its advance
@@ -2071,14 +1875,44 @@ impl ExpertBank {
         }
     }
 
-    /// At a submission boundary of the scratch-served chain, funnelled through
-    /// the single [`Self::execute_shrink`] state machine (`ShrinkRequest::InFlightChain`).
-    pub(crate) fn release_running(&self, chain: ScratchGroup, submitted: Option<usize>, pressure: &dyn Fn() -> Option<RunningPressure>) -> Option<usize> {
-        match self.execute_shrink(BankTier::Bank, ShrinkRequest::InFlightChain { chain, submitted, pressure }) {
-            Ok(ShrinkOutcome::InFlight(awaits)) => awaits,
-            Ok(_) => unreachable!("InFlightChain request always returns ShrinkOutcome::InFlight"),
-            Err(_) => None,
+    /// Process pressure before the next step takes a placement. Eviction
+    /// under residency observes earlier steps' pins. A cold step reserves
+    /// its landing window until completion, so relief may be deferred.
+    pub(crate) fn release_at_boundary(
+        &self,
+        pressure: &dyn Fn() -> Option<RunningPressure>,
+    ) -> Result<(), String> {
+        let started = Instant::now();
+        let floor = self.counts.floor();
+        let from = {
+            let commitment = self.commitment();
+            if !matches!(commitment.resize, TierResize::Idle) || commitment.running.is_some() {
+                return Ok(());
+            }
+            commitment.slots.load(Ordering::Acquire)
+        };
+        if from <= floor || self.transport.landing_active() {
+            return Ok(());
         }
+        // The pressure callback may inspect the bank. Never hold its
+        // commitment or the residency lock across the callback.
+        let Some(RunningPressure { bytes }) = pressure().filter(|p| p.bytes != 0) else {
+            return Ok(());
+        };
+        let decided = Instant::now();
+        let releasing = |bytes| crate::planning::releasing(from, floor, bytes, |at| {
+            Ok::<_, std::convert::Infallible>(self.counts.resident_charge(at))
+        }).unwrap_or_else(|never| match never {});
+        let (Some(shallowest), Some(deepest)) = (releasing(0), releasing(bytes)) else {
+            return Ok(());
+        };
+        let step = self.shrink(BankTier::Bank, (shallowest, deepest), decided, Duration::ZERO)
+            .map_err(|error| error.to_string())?;
+        if matches!(step, BankStep::Begun(_)) {
+            let begun = RunningBegun { decided, held: started.elapsed() };
+            assert!(self.commitment().running.replace(begun).is_none());
+        }
+        Ok(())
     }
 
     /// Return `freed` bytes of `tier`'s table pool to the OS, what a shrink of
@@ -2118,20 +1952,13 @@ impl ExpertBank {
             Ok(ShrinkOutcome::Reclaimed(outcome)) => Ok(outcome),
             Ok(_) => unreachable!("SyncReclaim request always returns ShrinkOutcome::Reclaimed"),
             Err(ShrinkError::Reclaim(err)) => Err(err),
-            Err(ShrinkError::Domain(err)) => Err(ReclaimError::Invariant(err.to_string())),
+            Err(ShrinkError::Domain(err)) => Err(ReclaimError(err.to_string())),
         }
     }
 
-    /// The single shrink authority on [`ExpertBank`], handling all three shrink
-    /// modes through one [`TierResize`] state machine:
-    /// - [`ShrinkRequest::Target`]: idle-boundary target shrink (`follow_cache_targets`).
-    /// - [`ShrinkRequest::InFlightChain`]: mid-chain eviction beside a running
-    ///   scratch-served prompt group (`StepGraph` / Compiler Invariant #2).
-    /// - [`ShrinkRequest::SyncReclaim`]: synchronous admission/relief reclaim
-    ///   stopping any in-flight growth, flushing any `RetiringInFlight`,
-    ///   holding traffic, evicting down to floor, and returning blocks via
-    ///   `return_freed_sync` (preserving Compiler Invariant #1 `steps_idle()`).
-    fn execute_shrink(&self, tier: BankTier, request: ShrinkRequest<'_>) -> Result<ShrinkOutcome, ShrinkError> {
+    /// Pressure relief and idle target changes use the same pinned-victim
+    /// selection. Admission reclaim additionally waits for the pool to drain.
+    fn execute_shrink(&self, tier: BankTier, request: ShrinkRequest) -> Result<ShrinkOutcome, ShrinkError> {
         match request {
             ShrinkRequest::Target { cuts, decided, queued } => {
                 let candidates = self.candidates(tier, cuts).map_err(ShrinkError::Domain)?;
@@ -2166,84 +1993,6 @@ impl ExpertBank {
                 }
                 .map_err(ShrinkError::Domain)?;
                 Ok(ShrinkOutcome::Target(step))
-            }
-            ShrinkRequest::InFlightChain { chain, submitted, pressure } => {
-                debug_assert_eq!(tier, BankTier::Bank, "in-flight chain shrink runs on device BankTier::Bank");
-                let started = Instant::now();
-                // Memory is read outside the commitment's lock.
-                let short = {
-                    let commitment = self.commitment();
-                    matches!(commitment.resize, TierResize::Idle)
-                        && commitment.slots.load(Ordering::Acquire) > self.counts.floor()
-                };
-                let short = short.then(pressure).flatten().filter(|pressure| pressure.bytes > 0);
-                let mut commitment = self.commitment();
-                if !matches!(commitment.resize, TierResize::RetiringInFlight(_)) {
-                    let Some(RunningPressure { bytes }) = short.filter(|_| matches!(commitment.resize, TierResize::Idle)) else {
-                        return Ok(ShrinkOutcome::InFlight(None));
-                    };
-                    let (from, floor) = (commitment.slots.load(Ordering::Acquire), self.counts.floor());
-                    let decided = Instant::now();
-                    let charge = |at| Ok::<_, std::convert::Infallible>(self.counts.resident_charge(at));
-                    let releasing = |b| crate::planning::releasing(from, floor, b, charge).unwrap_or_else(|never| match never {});
-                    if let (Some(shallowest), Some(deepest)) = (releasing(0), releasing(bytes)) {
-                        let candidates = match self.candidates(BankTier::Bank, (shallowest, deepest)) {
-                            Ok(candidates) => candidates,
-                            Err(error) => {
-                                commitment.resize = TierResize::Broken(format!("a shrink beside a running chain: {error}"));
-                                return Ok(ShrinkOutcome::InFlight(None));
-                            }
-                        };
-                        let charged = self.charged();
-                        match self.watcher.shared().shrink(self.evicting(BankTier::Bank), candidates, Some(chain)) {
-                            Ok(Some(Evicted { slots, records, decided: layer, trip })) => {
-                                tracing::info!(from, shallowest, deepest, short = bytes, "the expert bank is shrunk beside a running chain");
-                                let to = slots as u64;
-                                commitment.slots.store(to, Ordering::Release);
-                                assert!(
-                                    commitment.running.replace(RunningBegun { decided, held: started.elapsed() }).is_none(),
-                                    "a running shrink's beginning is taken before the next begins"
-                                );
-                                // Compiler Invariant #2: wait until every pass of `after` is
-                                // submitted before freeing evicted slabs.
-                                let after = layer.map(|layer| self.plan.layers()[layer].sublayer().block as usize);
-                                let begun = Begun { decided, queued: Duration::ZERO, planned: trip.picked + trip.served, trip };
-                                commitment.resize = TierResize::RetiringInFlight(Retiring {
-                                    from,
-                                    to,
-                                    charged,
-                                    evicted: records,
-                                    last: chain.last(),
-                                    after,
-                                    begun,
-                                });
-                            }
-                            Ok(None) => {}
-                            Err(reason) => {
-                                commitment.resize = TierResize::Broken(reason);
-                                return Ok(ShrinkOutcome::InFlight(None));
-                            }
-                        }
-                    }
-                }
-                let TierResize::RetiringInFlight(retiring) = &commitment.resize else {
-                    return Ok(ShrinkOutcome::InFlight(None));
-                };
-                // Due once every pass of the decided block is submitted, or at once
-                // beside a later chain, whose steps resolve none of them.
-                let awaits = (retiring.last == chain.last())
-                    .then_some(retiring.after)
-                    .flatten()
-                    .filter(|&block| submitted.is_none_or(|through| through < block));
-                if awaits.is_some() {
-                    return Ok(ShrinkOutcome::InFlight(awaits));
-                }
-                let retiring = commitment.resize.take_retiring().expect("a release is due");
-                match self.retired(retiring) {
-                    Ok(shrunk) => commitment.resize = TierResize::Completed(shrunk),
-                    Err(error) => commitment.resize = TierResize::Broken(error.to_string()),
-                }
-                Ok(ShrinkOutcome::InFlight(None))
             }
             ShrinkRequest::SyncReclaim { need } => {
                 if need == 0 {
@@ -2288,16 +2037,13 @@ impl ExpertBank {
                     }
                 }
 
-                // 1. Transition the tier into `TierResize::Reclaiming`,
-                //    stopping any in-flight `Growing` and capturing any
-                //    `RetiringInFlight` to flush outside the commitment lock.
-                let ReclaimPreempt { growing: stopped, retiring } = match tier {
-                    BankTier::Bank => self.commitment().resize.enter_reclaiming().map_err(|r| ShrinkError::Reclaim(ReclaimError::Invariant(r)))?,
+                let stopped = match tier {
+                    BankTier::Bank => self.commitment().resize.enter_reclaiming().map_err(|r| ShrinkError::Reclaim(ReclaimError(r)))?,
                     BankTier::Host => {
                         let Some(mut host) = self.host() else {
                             return Ok(ShrinkOutcome::Reclaimed(ReclaimOutcome::AtFloor));
                         };
-                        host.commitment.resize.enter_reclaiming().map_err(|r| ShrinkError::Reclaim(ReclaimError::Invariant(r)))?
+                        host.commitment.resize.enter_reclaiming().map_err(|r| ShrinkError::Reclaim(ReclaimError(r)))?
                     }
                 };
                 let _reclaiming = ReclaimGuard { bank: self, tier };
@@ -2333,25 +2079,12 @@ impl ExpertBank {
                                     }
                                 }
                             }
-                            return Err(ShrinkError::Reclaim(ReclaimError::Invariant(reason)));
+                            return Err(ShrinkError::Reclaim(ReclaimError(reason)));
                         }
                     }
                 }
 
-                // 2. Flush any pending `RetiringInFlight` shrink on Bank,
-                //    recording its report so `advance()` pairs cleanly.
-                if let Some(retiring) = retiring {
-                    match self.retired(retiring) {
-                        Ok(shrunk) => self.commitment().resize.set_reclaim_report(shrunk),
-                        Err(error) => {
-                            let reason = error.to_string();
-                            self.commitment().resize = TierResize::Broken(reason.clone());
-                            return Err(ShrinkError::Reclaim(ReclaimError::Invariant(reason)));
-                        }
-                    }
-                }
-
-                // 3. Loop across eviction passes until `total_returned >= need`,
+                // Loop across eviction passes until `total_returned >= need`,
                 //    the tier reaches its floor, or nothing further can evict.
                 let mut total_returned = 0u64;
                 let mut total_released = 0u64;
@@ -2362,7 +2095,6 @@ impl ExpertBank {
                     BankTier::Host => self.host().map_or(0, |h| h.commitment.slots.load(Ordering::Acquire)),
                 };
                 let mut current_from = initial_from;
-                let block_bytes = stores.max_block_bytes();
                 let charge_fn = self.tier_charge(tier);
                 let charge = |at| Ok::<_, std::convert::Infallible>(charge_fn(&self.counts, at));
 
@@ -2373,18 +2105,18 @@ impl ExpertBank {
                         .changes()
                         .clone()
                         .back(|_| stores.return_freed_sync(deficit))
-                        .map_err(|error| ShrinkError::Reclaim(ReclaimError::Invariant(error.to_string())))?;
+                        .map_err(|error| ShrinkError::Reclaim(ReclaimError(error.to_string())))?;
                     if flushed == 0 && stores.has_free_block() {
                         if _traffic.is_none() {
                             _traffic = Some(self.watcher.shared().hold_traffic());
-                            self.watcher.shared().wait_traffic_quiet().map_err(|e| ShrinkError::Reclaim(ReclaimError::Invariant(e)))?;
+                            self.watcher.shared().wait_traffic_quiet().map_err(|e| ShrinkError::Reclaim(ReclaimError(e)))?;
                         }
                         flushed = self
                             .cache
                             .changes()
                             .clone()
                             .back(|_| stores.return_freed_sync(deficit))
-                            .map_err(|error| ShrinkError::Reclaim(ReclaimError::Invariant(error.to_string())))?;
+                            .map_err(|error| ShrinkError::Reclaim(ReclaimError(error.to_string())))?;
                     }
                     total_returned = total_returned.saturating_add(flushed);
                     if total_returned >= need {
@@ -2401,41 +2133,34 @@ impl ExpertBank {
                         break;
                     }
 
-                    let evict_bytes = if !evicted_any {
-                        let already_free = stores.free_bytes();
-                        let target_blocks = deficit.div_ceil(block_bytes).saturating_mul(block_bytes);
-                        match target_blocks.saturating_sub(already_free) {
-                            0 => deficit,
-                            bytes => bytes,
-                        }
-                    } else {
-                        block_bytes.max(deficit)
-                    };
-
+                    // The charge already accounts for unused space in each
+                    // pool's last block. Free granules in a different pool
+                    // cannot contribute to releasing that block. Re-read the
+                    // remaining physical deficit after each actual return.
                     let shallowest = crate::planning::releasing(from, floor, 0, charge).unwrap_or_else(|never| match never {});
-                    let deepest = crate::planning::releasing(from, floor, evict_bytes, charge).unwrap_or_else(|never| match never {});
+                    let deepest = crate::planning::releasing(from, floor, deficit, charge).unwrap_or_else(|never| match never {});
                     let (Some(shallowest), Some(deepest)) = (shallowest, deepest) else {
                         break;
                     };
 
                     if _traffic.is_none() {
                         _traffic = Some(self.watcher.shared().hold_traffic());
-                        self.watcher.shared().wait_traffic_quiet().map_err(|e| ShrinkError::Reclaim(ReclaimError::Invariant(e)))?;
+                        self.watcher.shared().wait_traffic_quiet().map_err(|e| ShrinkError::Reclaim(ReclaimError(e)))?;
                     }
                     let evicting = self.evicting(tier);
                     let charged = stores.charged();
                     let candidates = self
                         .candidates(tier, (shallowest, deepest))
-                        .map_err(|error| ShrinkError::Reclaim(ReclaimError::Invariant(error.to_string())))?;
+                        .map_err(|error| ShrinkError::Reclaim(ReclaimError(error.to_string())))?;
                     let Evicted { slots, records, .. } = match self
                         .watcher
                         .shared()
                         .shrink_outcome(evicting, candidates, None)
-                        .map_err(|e| ShrinkError::Reclaim(ReclaimError::Invariant(e)))?
+                        .map_err(|e| ShrinkError::Reclaim(ReclaimError(e)))?
                     {
                         crate::experts::watcher::ShrinkOutcome::Evicted(evicted) => evicted,
                         crate::experts::watcher::ShrinkOutcome::WritingBack => {
-                            self.watcher.shared().wait_traffic_quiet().map_err(|e| ShrinkError::Reclaim(ReclaimError::Invariant(e)))?;
+                            self.watcher.shared().wait_traffic_quiet().map_err(|e| ShrinkError::Reclaim(ReclaimError(e)))?;
                             continue;
                         }
                         crate::experts::watcher::ShrinkOutcome::Unavailable => break,
@@ -2455,7 +2180,7 @@ impl ExpertBank {
                     }
                     let (released, returned) = self
                         .release_evicted(&stores, tier, to, charged, &records, Some(deficit))
-                        .map_err(|error| ShrinkError::Reclaim(ReclaimError::Invariant(error.to_string())))?;
+                        .map_err(|error| ShrinkError::Reclaim(ReclaimError(error.to_string())))?;
                     evicted_any = true;
                     current_from = to;
                     total_released = total_released.saturating_add(released);
@@ -2485,7 +2210,6 @@ impl ExpertBank {
 
 enum ShrinkOutcome {
     Target(BankStep),
-    InFlight(Option<usize>),
     Reclaimed(ReclaimOutcome),
 }
 
@@ -2517,139 +2241,6 @@ impl CacheReclaimer for BankReclaimer {
         };
         bank.reclaim(self.tier, need)
     }
-}
-
-/// Quiet pause duration between an allocation-adjacent `PressureLevel::Critical`
-/// tick and a zero-allocation-in-flight confirmation sample on unwired UMA
-/// during background `GrowthMode::Serving`. Strictly exceeds Linux
-/// `PsiTracker`'s `PSI_MIN_DELTA` (10 ms) and gives a clean self-scoped
-/// `[s_before, s_after]` wall window for measuring cumulative `PsiStallUs`
-/// deltas with zero allocation in flight.
-const UMA_STALL_QUIET_PROBE: Duration = Duration::from_millis(25);
-
-/// One live observation consumed by [`check_unwired_uma_guard`].
-#[derive(Clone, Copy, Debug)]
-struct UmaGuardSample {
-    headroom: u64,
-    pressure: Option<seismic::PressureLevel>,
-    psi_stall_us: Option<seismic::PsiStallUs>,
-    at: Instant,
-}
-
-/// Outcome of the unwired-UMA per-OS-block growth guard, separating capacity
-/// safety (`headroom < delta`) from sustained host stall confirmation while
-/// zero allocation is in flight.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum UnwiredUmaGuardDecision {
-    /// Admissible capacity fits and the host is not in a sustained stall.
-    Admit,
-    /// Capacity (`headroom < delta`) refused allocation: stop immediately with 0 overshoot.
-    CapacityRefused { headroom: u64 },
-    /// Sustained `full >= 0.5%` (or fallback `Critical`) persisted with zero allocation in flight.
-    SustainedStall {
-        quiet_elapsed: Duration,
-        headroom: u64,
-        delta_full_us: Option<u64>,
-        quiet_full_pct: Option<f64>,
-    },
-    /// Growth was preempted (`stopping` set) while probing a stall.
-    Preempted,
-}
-
-/// Evaluate one unwired-UMA per-block growth guard step:
-/// - Capacity refusal (`headroom < delta`, enforcing `cache_reserve`, `unit`,
-///   `planned_prefill`, `newly_evicted` swap growth, `live_grant`, `cap`, and
-///   `user_cap`) always stops immediately with 0 overshoot.
-/// - When capacity fits (`headroom >= delta`) and `pressure != Critical`, admits immediately.
-/// - When `pressure == Critical` and raw `psi_stall_us` counters are absent (e.g.
-///   Windows unwired UMA where `Critical` signals a real low-memory notification or
-///   commit exhaustion rather than a Linux PSI compaction tick), retreats immediately
-///   with zero quiet-probe delay in both `Startup` and `Serving`.
-/// - When `pressure == Critical` on Linux PSI (`psi_stall_us.is_some()`):
-///   - In `GrowthMode::Startup` (one-time load settlement with zero user requests
-///     active), `headroom >= delta` already guarantees non-scarce immediate supply
-///     above `cache_reserve + unit + planned_prefill + newly_evicted`; Linux high-order
-///     (`order-9`) compaction bursts on fragmented hosts must not abort startup with
-///     tens of GiB free (which would leave the bank half-empty and push compaction
-///     stalls onto live user requests), so admit while capacity holds.
-///   - In `GrowthMode::Serving`, pause with ZERO allocation in flight for
-///     `UMA_STALL_QUIET_PROBE` (25 ms) and re-sample both capacity and raw
-///     `PsiStallUs`: any capacity drop stops immediately (`CapacityRefused`), a
-///     confirmed `quiet_full_pct >= 0.5%` (or lost/reset counter) retreats
-///     immediately (`SustainedStall`) to protect active request latency, and a
-///     cleared self-induced tick admits immediately.
-fn check_unwired_uma_guard<T>(
-    delta: u64,
-    mode: GrowthMode,
-    mut sample_fn: impl FnMut() -> (UmaGuardSample, T),
-    mut wait_quiet: impl FnMut(Duration) -> bool,
-) -> (UnwiredUmaGuardDecision, T) {
-    let (prev_obs, last_ctx) = sample_fn();
-    if prev_obs.headroom < delta {
-        return (
-            UnwiredUmaGuardDecision::CapacityRefused {
-                headroom: prev_obs.headroom,
-            },
-            last_ctx,
-        );
-    }
-    if prev_obs.pressure != Some(seismic::PressureLevel::Critical) {
-        return (UnwiredUmaGuardDecision::Admit, last_ctx);
-    }
-    if prev_obs.psi_stall_us.is_none() {
-        return (
-            UnwiredUmaGuardDecision::SustainedStall {
-                quiet_elapsed: Duration::ZERO,
-                headroom: prev_obs.headroom,
-                delta_full_us: None,
-                quiet_full_pct: None,
-            },
-            last_ctx,
-        );
-    }
-    if mode == GrowthMode::Startup {
-        return (UnwiredUmaGuardDecision::Admit, last_ctx);
-    }
-    if !wait_quiet(UMA_STALL_QUIET_PROBE) {
-        return (UnwiredUmaGuardDecision::Preempted, last_ctx);
-    }
-    let (obs, last_ctx) = sample_fn();
-    if obs.headroom < delta {
-        return (
-            UnwiredUmaGuardDecision::CapacityRefused {
-                headroom: obs.headroom,
-            },
-            last_ctx,
-        );
-    }
-    let dt = obs
-        .at
-        .saturating_duration_since(prev_obs.at)
-        .max(UMA_STALL_QUIET_PROBE);
-    let quiet_stall = obs
-        .psi_stall_us
-        .zip(prev_obs.psi_stall_us)
-        .and_then(|(after, before)| after.delta_full_us_since(before))
-        .map(|delta_full_us| {
-            let quiet_full_pct = 100.0 * (delta_full_us as f64) / (dt.as_secs_f64() * 1e6);
-            (delta_full_us, quiet_full_pct)
-        });
-    let still_critical = match quiet_stall {
-        Some((_, quiet_full_pct)) => quiet_full_pct >= seismic::PSI_FULL_CRITICAL_PCT,
-        None => true,
-    };
-    if !still_critical {
-        return (UnwiredUmaGuardDecision::Admit, last_ctx);
-    }
-    (
-        UnwiredUmaGuardDecision::SustainedStall {
-            quiet_elapsed: UMA_STALL_QUIET_PROBE,
-            headroom: obs.headroom,
-            delta_full_us: quiet_stall.map(|(d, _)| d),
-            quiet_full_pct: quiet_stall.map(|(_, p)| p),
-        },
-        last_ctx,
-    )
 }
 
 /// Effective WDDM discrete VRAM growth headroom, bounded by both live DXGI
@@ -2775,7 +2366,6 @@ mod rise_gate_tests {
                 wired: None,
                 harm: monitored.then_some(seismic::Harm { machine: 0, own: 0 }),
                 pressure: monitored.then_some(seismic::PressureLevel::Normal),
-                psi_stall_us: None,
                 lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
                 user_reserve: 0,
                 user_cap: None,
@@ -2891,10 +2481,6 @@ mod rise_gate_tests {
             }),
             harm: Some(seismic::Harm { machine: 0, own: 0 }),
             pressure: Some(pressure),
-            psi_stall_us: Some(seismic::PsiStallUs {
-                machine_full_us: Some(10_000),
-                cgroup_full_us: None,
-            }),
             lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
             user_reserve: 0,
             user_cap: None,
@@ -2978,11 +2564,10 @@ mod rise_gate_tests {
         use super::{BankHolding, BankResized, TierResize};
         let mut state = TierResize::Idle;
         assert!(state.take_completed().is_none());
-        assert!(state.take_retiring().is_none());
 
         // Idle -> Reclaiming -> Idle
         let preempt = state.enter_reclaiming().expect("idle enters reclaiming");
-        assert!(preempt.growing.is_none() && preempt.retiring.is_none());
+        assert!(preempt.is_none());
         assert!(matches!(state, TierResize::Reclaiming { pending_report: None }));
         state.finish_reclaiming();
         assert!(matches!(state, TierResize::Idle));
@@ -2995,7 +2580,7 @@ mod rise_gate_tests {
         };
         state = TierResize::Completed(report);
         let preempt = state.enter_reclaiming().expect("completed enters reclaiming");
-        assert!(preempt.growing.is_none() && preempt.retiring.is_none());
+        assert!(preempt.is_none());
         assert!(matches!(state, TierResize::Reclaiming { pending_report: Some(_) }));
         state.finish_reclaiming();
         assert!(matches!(
@@ -3053,519 +2638,5 @@ mod rise_gate_tests {
             wddm_local_commit_bounded_headroom(20 * GIB, Some(200 * MIB), 337 * MIB),
             0
         );
-    }
-
-    #[test]
-    fn unwired_uma_guard_separates_transient_self_stall_from_sustained_stall_and_capacity() {
-        use super::{
-            check_unwired_uma_guard, GrowthMode, UmaGuardSample, UnwiredUmaGuardDecision,
-            UMA_STALL_QUIET_PROBE,
-        };
-        use seismic::{PressureLevel, PsiStallUs};
-        use std::collections::VecDeque;
-        use std::time::{Duration, Instant};
-
-        const MIB: u64 = 1 << 20;
-        const DELTA: u64 = 256 * MIB;
-        const AMPLE: u64 = 48 * 1024 * MIB;
-        let t0 = Instant::now();
-        let obs = |headroom: u64, pressure: Option<PressureLevel>| UmaGuardSample {
-            headroom,
-            pressure,
-            psi_stall_us: None,
-            at: t0,
-        };
-
-        // 1. Transient self-induced `Critical` tick during allocation that clears
-        //    on the quiet re-sample -> growth CONTINUES (`Admit`) in `Serving`
-        //    (after 1 quiet probe) and immediately in `Startup` (0 waits while
-        //    capacity holds).
-        for (mode, expected_waits) in [
-            (GrowthMode::Serving, vec![UMA_STALL_QUIET_PROBE]),
-            (GrowthMode::Startup, vec![]),
-        ] {
-            let stall = Some(PsiStallUs {
-                machine_full_us: Some(10_000),
-                cgroup_full_us: None,
-            });
-            let mut samples = VecDeque::from([
-                (
-                    UmaGuardSample {
-                        headroom: AMPLE,
-                        pressure: Some(PressureLevel::Critical),
-                        psi_stall_us: stall,
-                        at: t0,
-                    },
-                    "after_alloc",
-                ),
-                (
-                    UmaGuardSample {
-                        headroom: AMPLE,
-                        pressure: Some(PressureLevel::Normal),
-                        psi_stall_us: stall,
-                        at: t0 + UMA_STALL_QUIET_PROBE,
-                    },
-                    "quiet_clear",
-                ),
-            ]);
-            let mut waits = Vec::new();
-            let (decision, tag) = check_unwired_uma_guard(
-                DELTA,
-                mode,
-                || samples.pop_front().expect("scripted sample"),
-                |d| {
-                    waits.push(d);
-                    true
-                },
-            );
-            assert_eq!(decision, UnwiredUmaGuardDecision::Admit, "{mode:?} must not self-veto transient stall");
-            assert_eq!(tag, if mode == GrowthMode::Serving { "quiet_clear" } else { "after_alloc" });
-            assert_eq!(waits, expected_waits);
-        }
-
-        // 2. Sparky `bench-58a820` regression: even when `sample.pressure` remains
-        //    `Critical` during the quiet probe (e.g. stale 10-second `avg10 = 1.12%`),
-        //    if raw `psi_stall_us` did NOT advance (`Δfull_us == 0`) across the quiet
-        //    window, `Serving` MUST ADMIT immediately (zero false retreat!).
-        {
-            let stall = Some(PsiStallUs {
-                machine_full_us: Some(11_684_804_491),
-                cgroup_full_us: Some(0),
-            });
-            let mut samples = VecDeque::from([
-                (
-                    UmaGuardSample {
-                        headroom: AMPLE,
-                        pressure: Some(PressureLevel::Critical),
-                        psi_stall_us: stall,
-                        at: t0,
-                    },
-                    "before_quiet",
-                ),
-                (
-                    UmaGuardSample {
-                        headroom: AMPLE,
-                        pressure: Some(PressureLevel::Critical),
-                        psi_stall_us: stall,
-                        at: t0 + UMA_STALL_QUIET_PROBE,
-                    },
-                    "quiet_zero_delta",
-                ),
-            ]);
-            let mut waits = Vec::new();
-            let (decision, tag) = check_unwired_uma_guard(
-                DELTA,
-                GrowthMode::Serving,
-                || samples.pop_front().expect("scripted sample"),
-                |d| {
-                    waits.push(d);
-                    true
-                },
-            );
-            assert_eq!(
-                decision,
-                UnwiredUmaGuardDecision::Admit,
-                "Serving must admit immediately when raw psi_stall_us Δfull_us == 0"
-            );
-            assert_eq!(tag, "quiet_zero_delta");
-            assert_eq!(waits, vec![UMA_STALL_QUIET_PROBE]);
-        }
-
-        // 3. Genuine sustained `psi_stall_us` advance (`>= 0.5%` = 250 us / 25_000 us = 1.0%)
-        //    during the quiet window with zero allocation in flight:
-        //    - `Serving` retreats immediately after 1 quiet probe (25 ms).
-        //    - `Startup` retreats after `STARTUP_STALL_RECOVERY_DWELL` (2 s).
-        {
-            let mut samples = VecDeque::from([
-                (
-                    UmaGuardSample {
-                        headroom: AMPLE,
-                        pressure: Some(PressureLevel::Critical),
-                        psi_stall_us: Some(PsiStallUs {
-                            machine_full_us: Some(10_000),
-                            cgroup_full_us: Some(0),
-                        }),
-                        at: t0,
-                    },
-                    "t0",
-                ),
-                (
-                    UmaGuardSample {
-                        headroom: AMPLE,
-                        pressure: Some(PressureLevel::Normal), // raw delta overrides stale pressure!
-                        psi_stall_us: Some(PsiStallUs {
-                            machine_full_us: Some(10_250), // +250 us over 25_000 us = 1.0% >= 0.5%
-                            cgroup_full_us: Some(0),
-                        }),
-                        at: t0 + UMA_STALL_QUIET_PROBE,
-                    },
-                    "t25ms",
-                ),
-            ]);
-            let mut waits = Vec::new();
-            let (decision, tag) = check_unwired_uma_guard(
-                DELTA,
-                GrowthMode::Serving,
-                || samples.pop_front().expect("scripted sample"),
-                |d| {
-                    waits.push(d);
-                    true
-                },
-            );
-            assert_eq!(
-                decision,
-                UnwiredUmaGuardDecision::SustainedStall {
-                    quiet_elapsed: UMA_STALL_QUIET_PROBE,
-                    headroom: AMPLE,
-                    delta_full_us: Some(250),
-                    quiet_full_pct: Some(1.0),
-                }
-            );
-            assert_eq!(tag, "t25ms");
-            assert_eq!(waits, vec![UMA_STALL_QUIET_PROBE]);
-        }
-        {
-            // Startup on Linux PSI (`bench-5c8525` fragmented-GB10 regression):
-            // high-order compaction PSI bursts with ample non-scarce headroom
-            // (`headroom >= delta`) MUST NOT abort startup growth (avoiding
-            // leaving 130 slots empty and pushing compaction onto live requests).
-            let mut waits = Vec::new();
-            let (decision, _) = check_unwired_uma_guard(
-                DELTA,
-                GrowthMode::Startup,
-                || {
-                    (
-                        UmaGuardSample {
-                            headroom: AMPLE,
-                            pressure: Some(PressureLevel::Critical),
-                            psi_stall_us: Some(PsiStallUs {
-                                machine_full_us: Some(10_000),
-                                cgroup_full_us: None,
-                            }),
-                            at: t0,
-                        },
-                        "startup_compaction",
-                    )
-                },
-                |d| {
-                    waits.push(d);
-                    true
-                },
-            );
-            assert_eq!(decision, UnwiredUmaGuardDecision::Admit);
-            assert!(waits.is_empty());
-        }
-
-        // 4. Non-PSI platforms (e.g. Windows unwired UMA where `psi_stall_us` is
-        //    `None` and `Critical` signals low-memory notification / commit scarcity)
-        //    retreat immediately with 0 quiet-probe waits in BOTH `Serving` and `Startup`.
-        for mode in [GrowthMode::Serving, GrowthMode::Startup] {
-            let mut waits = Vec::new();
-            let (decision, tag) = check_unwired_uma_guard(
-                DELTA,
-                mode,
-                || (obs(AMPLE, Some(PressureLevel::Critical)), "win_crit"),
-                |d| {
-                    waits.push(d);
-                    true
-                },
-            );
-            assert_eq!(
-                decision,
-                UnwiredUmaGuardDecision::SustainedStall {
-                    quiet_elapsed: Duration::ZERO,
-                    headroom: AMPLE,
-                    delta_full_us: None,
-                    quiet_full_pct: None,
-                },
-                "{mode:?} must retreat immediately on non-PSI Critical pressure"
-            );
-            assert_eq!(tag, "win_crit");
-            assert!(waits.is_empty());
-        }
-        {
-            // Linux PSI: if a cgroup counter present before the quiet probe disappears
-            // mid-probe, recovery is unproven -> fail closed (never admit on quiet machine alone).
-            let mut samples = VecDeque::from([
-                (
-                    UmaGuardSample {
-                        headroom: AMPLE,
-                        pressure: Some(PressureLevel::Critical),
-                        psi_stall_us: Some(PsiStallUs {
-                            machine_full_us: Some(10_000),
-                            cgroup_full_us: Some(500),
-                        }),
-                        at: t0,
-                    },
-                    "before",
-                ),
-                (
-                    UmaGuardSample {
-                        headroom: AMPLE,
-                        pressure: Some(PressureLevel::Normal),
-                        psi_stall_us: Some(PsiStallUs {
-                            machine_full_us: Some(10_000),
-                            cgroup_full_us: None,
-                        }),
-                        at: t0 + UMA_STALL_QUIET_PROBE,
-                    },
-                    "cgroup_gone",
-                ),
-            ]);
-            let (decision, tag) = check_unwired_uma_guard(
-                DELTA,
-                GrowthMode::Serving,
-                || samples.pop_front().expect("scripted sample"),
-                |_| true,
-            );
-            assert_eq!(
-                decision,
-                UnwiredUmaGuardDecision::SustainedStall {
-                    quiet_elapsed: UMA_STALL_QUIET_PROBE,
-                    headroom: AMPLE,
-                    delta_full_us: None,
-                    quiet_full_pct: None,
-                }
-            );
-            assert_eq!(tag, "cgroup_gone");
-        }
-        // 5. Capacity drop during `Serving` quiet re-sample stops immediately with
-        //    0 overshoot EVEN IF `quiet.pressure` drops back to `Normal`.
-        {
-            let mut samples = VecDeque::from([
-                (
-                    UmaGuardSample {
-                        headroom: AMPLE,
-                        pressure: Some(PressureLevel::Critical),
-                        psi_stall_us: Some(PsiStallUs { machine_full_us: Some(10_000), cgroup_full_us: None }),
-                        at: t0,
-                    },
-                    "before_drop",
-                ),
-                (
-                    UmaGuardSample {
-                        headroom: DELTA - 1,
-                        pressure: Some(PressureLevel::Normal),
-                        psi_stall_us: Some(PsiStallUs { machine_full_us: Some(10_000), cgroup_full_us: None }),
-                        at: t0 + UMA_STALL_QUIET_PROBE,
-                    },
-                    "after_drop",
-                ),
-            ]);
-            let (decision, tag) = check_unwired_uma_guard(
-                DELTA,
-                GrowthMode::Serving,
-                || samples.pop_front().expect("scripted sample"),
-                |_| true,
-            );
-            assert_eq!(
-                decision,
-                UnwiredUmaGuardDecision::CapacityRefused {
-                    headroom: DELTA - 1
-                },
-                "Serving must refuse immediately when quiet sample drops below delta"
-            );
-            assert_eq!(tag, "after_drop");
-        }
-
-        // 6. Preemption (`wait_quiet` returns false when `stopping` is set) exits immediately.
-        let mut samples = VecDeque::from([(
-            UmaGuardSample {
-                headroom: AMPLE,
-                pressure: Some(PressureLevel::Critical),
-                psi_stall_us: Some(PsiStallUs { machine_full_us: Some(10_000), cgroup_full_us: None }),
-                at: t0,
-            },
-            "preempted",
-        )]);
-        let (decision, _) = check_unwired_uma_guard(
-            DELTA,
-            GrowthMode::Serving,
-            || samples.pop_front().expect("scripted sample"),
-            |_| false,
-        );
-        assert_eq!(decision, UnwiredUmaGuardDecision::Preempted);
-
-        // 7. Liveness: once the host stall subsides on the next scheduling cycle
-        //    with capacity still available, growth resumes immediately with 0 waits.
-        let mut waits = 0usize;
-        let (decision, _) = check_unwired_uma_guard(
-            DELTA,
-            GrowthMode::Serving,
-            || (obs(AMPLE, Some(PressureLevel::Normal)), "resumed"),
-            |_| {
-                waits += 1;
-                true
-            },
-        );
-        assert_eq!(decision, UnwiredUmaGuardDecision::Admit);
-        assert_eq!(waits, 0);
-    }
-
-    #[test]
-    fn unwired_uma_guard_enforces_swap_eviction_and_live_grant_on_quiet_resample() {
-        use super::{check_unwired_uma_guard, GrowthMode, UmaGuardSample, UnwiredUmaGuardDecision};
-        use crate::memory::ledger::{
-            CommittedKind, DeviceGrant, DeviceLedgers, Ledgers, LoadShape, PoolClass, Sample,
-        };
-        use std::collections::VecDeque;
-        use std::num::NonZeroU64;
-        use std::sync::Arc;
-        use std::time::{Duration, Instant};
-
-        const MIB: u64 = 1 << 20;
-        const GIB: u64 = 1 << 30;
-        const TOTAL: u64 = 128 * GIB;
-        const SLOT: u64 = 256 * MIB;
-        const RECLAIM_BAND: u64 = 256 * MIB;
-        const PREFILL: u64 = 2 * GIB;
-
-        let t0 = Instant::now();
-        let mk_sample = |at: Instant,
-                         free_beyond_target: i64,
-                         evicted_anon: u64,
-                         pressure: seismic::PressureLevel,
-                         user_cap: Option<u64>| seismic::HostSample {
-            at,
-            page_bytes: 4096,
-            total: TOTAL,
-            supply: seismic::Supply {
-                free_beyond_target,
-                clean_cache: 0,
-                cold_reclaimable: 8 * GIB,
-            },
-            reclaim_band: RECLAIM_BAND,
-            counted: seismic::Counted { at, lag: Duration::ZERO },
-            cold: seismic::ColdPages { machine: 8 * GIB, own: Some(0) },
-            evicted_anon,
-            own_reclaimed: None,
-            wired: None,
-            harm: Some(seismic::Harm { machine: 0, own: 0 }),
-            pressure: Some(pressure),
-            psi_stall_us: Some(seismic::PsiStallUs {
-                machine_full_us: Some(10_000),
-                cgroup_full_us: None,
-            }),
-            lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
-            user_reserve: 0,
-            user_cap,
-        };
-
-        let scope = Ledgers::scripted(move || t0);
-        let s0 = mk_sample(t0, (40 * GIB) as i64, 1 * GIB, seismic::PressureLevel::Normal, Some(100 * GIB));
-        let (ledgers, _) = DeviceLedgers::unified_in(&scope, Arc::new(LoadShape { stores: Vec::new() }))
-            .read_granted(
-                &Sample::scripted(scope.changes(), s0),
-                DeviceGrant::HostLimit { limit: 120 * GIB, dedicated: 4 * GIB },
-            );
-        let ledger = ledgers.device().clone();
-        let pool = ledger.pool_block(PoolClass::PRIMARY_RECORDS, NonZeroU64::new(SLOT).unwrap());
-        let _load = ledger
-            .change(|keeping| ledger.claim_at(&keeping.claims(), None, CommittedKind::Load, 20 * GIB))
-            .expect("committed load fits");
-        ledger
-            .change(|_| _load.entry().take(&_load.entry().change(), 20 * GIB, seismic::memory::Wiring::Pageable))
-            .expect("backed");
-        // Re-read after opening the records pool so `est.read.unit == SLOT`.
-        let s1 = mk_sample(
-            t0 + Duration::from_secs(1),
-            (40 * GIB) as i64,
-            1 * GIB,
-            seismic::PressureLevel::Normal,
-            Some(100 * GIB),
-        );
-        ledgers.read_granted(
-            &Sample::scripted(scope.changes(), s1),
-            DeviceGrant::HostLimit { limit: 120 * GIB, dedicated: 4 * GIB },
-        );
-        // Unbacked competing claim (512 MiB) must be deducted.
-        let _competing = ledger
-            .change(|keeping| ledger.claim_at(&keeping.claims(), None, CommittedKind::Load, 512 * MIB))
-            .expect("competing claim fits");
-
-        let est = ledger.estimate();
-        assert_eq!(est.block_unit(), SLOT);
-        let cache_reserve = est.cache_reserve();
-
-        // Initial sample has Critical PSI but ample capacity; quiet re-sample sees
-        // pressure drop to Normal while `evicted_anon` grew enough to exhaust
-        // headroom below `SLOT` -> guard MUST refuse immediately (`CapacityRefused`).
-        let free_just_above_slot = cache_reserve + SLOT + PREFILL + 512 * MIB + SLOT;
-        // Deducting `dedicated` (4 GiB) because `live_grant` reports `device_local_left = 0`.
-        let s_initial = mk_sample(
-            t0 + Duration::from_secs(1) + Duration::from_millis(10),
-            free_just_above_slot as i64,
-            1 * GIB,
-            seismic::PressureLevel::Critical,
-            Some(100 * GIB),
-        );
-        let s_quiet_swapped = mk_sample(
-            t0 + Duration::from_secs(1) + Duration::from_millis(35),
-            free_just_above_slot as i64,
-            1 * GIB + 128 * MIB,
-            seismic::PressureLevel::Normal,
-            Some(100 * GIB),
-        );
-        let grant_ok = seismic::memory::Grant {
-            left: 80 * GIB,
-            device_local_left: Some(0),
-            max_block_left: Some(4 * GIB),
-        };
-        let mut seq = VecDeque::from([(s_initial.clone(), grant_ok), (s_quiet_swapped, grant_ok)]);
-        let (decision, _) = check_unwired_uma_guard(
-            SLOT,
-            GrowthMode::Serving,
-            || {
-                let (sample, grant) = seq.pop_front().expect("scripted sample");
-                let headroom = est.live_uma_bank_headroom_with_grant(&sample, Some(grant), PREFILL, 0, 0);
-                (
-                    UmaGuardSample {
-                        headroom,
-                        pressure: sample.pressure,
-                        psi_stall_us: sample.psi_stall_us,
-                        at: sample.at,
-                    },
-                    (),
-                )
-            },
-            |_| true,
-        );
-        assert_eq!(
-            decision,
-            UnwiredUmaGuardDecision::CapacityRefused {
-                headroom: SLOT - 128 * MIB
-            },
-            "evicted_anon rise during quiet re-sample must refuse even when pressure drops to Normal"
-        );
-
-        // `live_grant.max_block_left < SLOT` refuses immediately even with abundant host supply.
-        let grant_frag = seismic::memory::Grant {
-            left: 80 * GIB,
-            device_local_left: Some(0),
-            max_block_left: Some(SLOT - 1),
-        };
-        let (frag_decision, _) = check_unwired_uma_guard(
-            SLOT,
-            GrowthMode::Startup,
-            || {
-                let headroom = est.live_uma_bank_headroom_with_grant(&s_initial, Some(grant_frag), PREFILL, 0, 0);
-                (
-                    UmaGuardSample {
-                        headroom,
-                        pressure: s_initial.pressure,
-                        psi_stall_us: s_initial.psi_stall_us,
-                        at: s_initial.at,
-                    },
-                    (),
-                )
-            },
-            |_| true,
-        );
-        assert_eq!(
-            frag_decision,
-            UnwiredUmaGuardDecision::CapacityRefused { headroom: SLOT - 1 }
-        );
-
-        drop(pool);
     }
 }

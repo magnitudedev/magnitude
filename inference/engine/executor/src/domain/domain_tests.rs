@@ -543,29 +543,25 @@ fn a_group_takes_the_places_its_plan_holds() {
     assert_eq!(group_places_opened(fixture_with(None, false, false)), 1, "a plan of one place holds no class");
 }
 
-/// A prompt chunk's readout exports at most its final row, so the places a
-/// group's class holds beyond the floor's, once a group opens with chunks
-/// behind it, are charged what that exports, whatever the load's widest
-/// export; the launch pool's floor holds the widest.
+/// Grow concurrency for the whole group without allocating a second
+/// set of readout buffers beside the decoder's row-plan leases.
 #[test]
-fn a_groups_places_hold_what_a_prompt_chunk_exports() {
-    let load = |exported| {
-        let limits = ResourceLimits {
-            exported_logits_rows: exported,
-            ..limits(2, 3, false)
-        };
+fn readout_concurrency_does_not_duplicate_decoder_storage() {
+    for exported_logits_rows in [1, 2] {
+        let limits = ResourceLimits { exported_logits_rows, ..limits(2, 3, false) };
         let (mut domain, mut bindings) =
             fixture_of(tiny_definition(), limits, None, false, platform::DeviceRequest::Automatic);
         let operations = group_opening(&mut domain, &mut bindings);
         domain.open_group(&mut bindings, &operations).unwrap();
-        assert_eq!(domain.group_places().get(), 3, "the group holds its chain's places");
-        let floor = domain.resources.target_readout_graph(usize::MAX).committed_bytes().unwrap();
-        let places = domain.resources.target_readout_graph(1).committed_bytes().unwrap();
-        (floor, places)
-    };
-    let ((narrow_floor, narrow_places), (wide_floor, wide_places)) = (load(1), load(2));
-    assert!(wide_floor > narrow_floor, "the floor's readout holds the widest export");
-    assert_eq!(wide_places, narrow_places);
+        assert_eq!(domain.group_places().get(), 3);
+        let readout = domain.resources.target_graph();
+        assert_eq!(readout.available_workspace(), 3);
+        assert_eq!(readout.available_output(), 4);
+        assert_eq!(readout.committed_bytes().unwrap(), 0);
+        let target = domain.execution.resources().target_graph();
+        assert!(target.output.device > 0);
+        assert!(target.output.shared > 0);
+    }
 }
 
 /// A prompt chunk plans the rest of its group behind it, or without chains
@@ -934,7 +930,6 @@ fn open_group_yields_spare_slabs_only_when_uncached_room_is_short() {
             &domain.execution,
             &domain.resources,
             &*domain.family,
-            &device,
             3,
             None,
         )
@@ -2640,7 +2635,7 @@ fn deferred_priming_keeps_pending_completion_and_reports_device_failure() {
 
 /// Form real owned state advances and a checked head launch, with controlled
 /// completion instead of numerical kernels. This fixture borrows the plain
-/// model's readout pool for the head's leases; no graph consumes those buffers.
+/// model's target pool for the head's permits; no graph consumes those buffers.
 /// The target has two final prompt rows and the head has their one known
 /// successor. The scheduler's final-prompt detection is outside this fixture.
 fn target_with_pending_priming(
@@ -2697,8 +2692,7 @@ fn attach_pending_priming(
     .unwrap();
     let row_bytes = domain.head_conditioning_bytes();
     let conditioning = FeatureRows::new(vec![0u8; row_bytes].into(), 1).unwrap();
-    // The launch pool: only it holds any launch's projected rows.
-    let pool = domain.resources.target_readout_graph(usize::MAX);
+    let pool = domain.resources.target_graph();
     let inputs = crate::HeadLaunchInputs::new(
         batch,
         vec![advance],
@@ -2720,11 +2714,7 @@ fn attach_pending_priming(
         completion: PendingCompletion(control.clone()),
         core,
         workspace: (workspace, output),
-        output: crate::programs::HeadOutput {
-            selected: crate::programs::HeadSelected::Causal,
-            landed_reads: Vec::new(),
-            expert_steps: Vec::new(),
-        },
+        output: crate::programs::HeadOutput::Causal,
     });
     assert!(flight.work.priming.is_none());
     flight.work.priming = Some(PrimingFlight {
@@ -2754,7 +2744,7 @@ fn publish_before_priming(
 fn deferred_priming_commits_after_target_publication_and_releases_leases() {
     let request = RequestId(93);
     let (mut domain, flight, control) = target_with_pending_priming(request);
-    let held_outputs = domain.resources.target_readout_graph(usize::MAX).available_output();
+    let held_outputs = domain.resources.target_graph().available_output();
     let (pending, mut priming) = publish_before_priming(&mut domain, flight);
     domain
         .reconcile(pending, PhysicalDecision::rows(2))
@@ -2770,7 +2760,7 @@ fn deferred_priming_commits_after_target_publication_and_releases_leases() {
         "no eviction before head completion"
     );
     assert_eq!(
-        domain.resources.target_readout_graph(usize::MAX).available_output(),
+        domain.resources.target_graph().available_output(),
         held_outputs
     );
     let woke = Arc::new(AtomicBool::new(false));
@@ -2786,7 +2776,7 @@ fn deferred_priming_commits_after_target_publication_and_releases_leases() {
     assert_eq!(checkpoint.target.position(), 2);
     assert_eq!(checkpoint.head.as_ref().unwrap().position(), 1);
     assert_eq!(
-        domain.resources.target_readout_graph(usize::MAX).available_output(),
+        domain.resources.target_graph().available_output(),
         held_outputs + 1
     );
     // The returned binding right is usable only after the second flight ends.
@@ -3099,8 +3089,9 @@ fn a_forward_replaces_the_tokens_at_and_after_its_position() {
 #[test]
 fn host_rows_from_the_token_history_equal_the_device_rows() {
     use magnitude_family_contracts::{NGramHash, NGramMedia};
-    use magnitude_kernels::ngram_rows;
-    use seismic::{BackendName, Element, NativeSpecialization, SlabRegion, Tensor};
+    use magnitude_kernels::entries::ngram_rows;
+    use seismic::kernel::{CertifiedTensor, record_host_tensor_shadow};
+    use seismic::{BackendName, Element, PrecisionContract, SlabRegion, Tensor};
     let raw = NGramHash {
         context: 2,
         heads_per_order: 8,
@@ -3131,23 +3122,11 @@ fn host_rows_from_the_token_history_equal_the_device_rows() {
                 .unwrap_or_else(|error| panic!("an available {backend:?} executor opens: {error}"))
         })
         .collect::<Vec<_>>();
-    let ints = |charges: &seismic::Charges, shape: &[u64], values: &[i32]| {
-        Tensor::from_host(
-            charges,
-            Element::i32(),
-            shape,
-            &values.iter().flat_map(|value| value.to_le_bytes()).collect::<Vec<_>>(),
-        )
-        .unwrap()
-    };
-    let words = |charges: &seismic::Charges, values: &[u64]| {
-        Tensor::from_host(
-            charges,
-            Element::u64(),
-            &[values.len() as u64],
-            &values.iter().flat_map(|value| value.to_le_bytes()).collect::<Vec<_>>(),
-        )
-        .unwrap()
+    let words = |charges: &seismic::Charges, element: Element, bytes: Vec<u8>| {
+        let width = element.dtype().unwrap().bytes() as usize;
+        let tensor = Tensor::from_host(charges, element, &[(bytes.len() / width) as u64], &bytes).unwrap();
+        record_host_tensor_shadow(&tensor, &bytes);
+        tensor
     };
     let tokens = |values: &[u32]| values.iter().map(|value| crate::TokenId(*value)).collect::<Vec<_>>();
     // (position, tokens, the version read (bank, tape rows), stop, the bank
@@ -3167,7 +3146,7 @@ fn host_rows_from_the_token_history_equal_the_device_rows() {
             banks,
             &[SlabRegion {
                 element: Element::u32(),
-                row_shape: vec![context + tape, 1],
+                row_shape: vec![context + tape],
             }],
             1,
         )
@@ -3181,24 +3160,21 @@ fn host_rows_from_the_token_history_equal_the_device_rows() {
                 .unwrap();
         }
         let mut window = slabs.logical_region(0).unwrap();
-        let implementation = seismic::generated::native_implementation::<ngram_rows::Entry>(&device)
-            .unwrap()
-            .unwrap();
-        // The statics the backend declares, of the rule's one owner.
-        let statics = crate::planning::NGramRowRule::of(hash, false)
-            .statics()
-            .into_iter()
-            .filter(|(name, _)| implementation.statics.iter().any(|declared| declared == name))
-            .fold(NativeSpecialization::new(), |statics, (name, value)| {
-                statics.with_static(name, value)
-            });
-        let kernel = ngram_rows::native_for_device(
-            &device,
-            &implementation.default_specialization(&statics).unwrap(),
-        )
-        .unwrap();
-        let map = hash.token_map.as_deref().unwrap_or(&[]);
-        let boundary = hash.boundary.map(|token| token as i32).into_iter().collect::<Vec<_>>();
+        let rule = crate::planning::NGramRowRule::of(hash, false);
+        let kernel = device.prepare_kernel::<ngram_rows::Entry>(
+            &crate::operators::compiled::ngram_rows_spec(rule, PrecisionContract::Exact),
+        ).unwrap();
+        let indices = |values: &[u32]| words(
+            &charges, Element::u32(), values.iter().flat_map(|v| v.to_le_bytes()).collect(),
+        );
+        let wide = |values: &[u64]| words(
+            &charges, Element::u64(), values.iter().flat_map(|v| v.to_le_bytes()).collect(),
+        );
+        let map = hash.token_map.as_deref().map(indices);
+        let multipliers = wide(&hash.multipliers);
+        let sizes = wide(&hash.sizes);
+        let offsets = wide(&hash.offsets);
+        let embedding_rows = hash.offsets.iter().zip(&hash.sizes).map(|(a, b)| a + b).max().unwrap();
         let mut history = super::input::TokenHistory::default();
         for (position, fed, (source, taped), stop, target, accepted) in &steps {
             let fed = tokens(fed);
@@ -3213,41 +3189,41 @@ fn host_rows_from_the_token_history_equal_the_device_rows() {
                 .collect::<Vec<_>>();
             let host = hash.rows(&preceding, &fed.iter().map(|token| u64::from(token.0)).collect::<Vec<_>>());
             let rows = fed.len();
-            let result = kernel
-                .call(&charges, ngram_rows::Args {
-                    tokens: &ints(
-                        &charges,
-                        &[rows as u64, 2],
-                        &fed.iter().flat_map(|token| [token.0 as i32, 0]).collect::<Vec<_>>(),
-                    ),
-                    multipliers: &words(&charges, &hash.multipliers),
-                    sizes: &words(&charges, &hash.sizes),
-                    offsets: &words(&charges, &hash.offsets),
-                    map: &Tensor::from_host(
-                        &charges,
-                        Element::u32(),
-                        &[map.len() as u64],
-                        &map.iter().flat_map(|id| id.to_le_bytes()).collect::<Vec<_>>(),
-                    )
-                    .unwrap(),
-                    boundary: &ints(&charges, &[boundary.len() as u64], &boundary),
-                    media_mask: &ints(&charges, &[0], &[]),
-                    segments: &ints(&charges, &[2, 2], &[0, rows as i32, rows as i32, rows as i32]),
-                    stop: &ints(&charges, &[1], &[*stop]),
-                    previous_bank: &ints(&charges, &[1], &[*source]),
-                    previous_tape: &ints(&charges, &[1], &[*taped]),
-                    following_bank: &ints(&charges, &[1], &[*target]),
+            let token_ids = words(
+                &charges, Element::i32(), fed.iter().flat_map(|token| token.0.to_le_bytes()).collect(),
+            );
+            let mut result = Tensor::zeros(&charges, Element::i32(), &[rows as u64, heads as u64]).unwrap();
+            let mut dims = vec![("E", embedding_rows), ("C", context), ("P", rule.heads_per_order), ("T", tape)];
+            if map.is_none() {
+                dims.push(("V", 64));
+            }
+            kernel.enqueue_call_with_dims(
+                &charges,
+                ngram_rows::Args {
+                    tokens: CertifiedTensor::host(&token_ids),
+                    media_mask: None,
+                    multipliers: &multipliers,
+                    sizes: &sizes,
+                    offsets: &offsets,
+                    map: map.as_ref(),
+                    boundary: hash.boundary,
+                    segments: CertifiedTensor::host(&wide(&[(rows as u64) << 32])),
+                    stop: CertifiedTensor::host(&indices(&[*stop as u32])),
+                    previous_bank: CertifiedTensor::host(&indices(&[*source as u32])),
+                    previous_tape: CertifiedTensor::host(&indices(&[*taped as u32])),
+                    following_bank: CertifiedTensor::host(&indices(&[*target as u32])),
                     window: &mut window,
-                    fill: hash.fill as i32,
+                    fill: hash.fill as u32,
                     slab_banks: slab_banks as u32,
-                })
-                .unwrap()
-                .value;
+                    rows: &mut result,
+                },
+                &dims,
+            ).unwrap().wait().unwrap();
             let device_rows = result
                 .read_to_host()
                 .unwrap()
-                .chunks_exact(8)
-                .map(|pair| u64::from(u32::from_le_bytes(pair[..4].try_into().unwrap())))
+                .chunks_exact(4)
+                .map(|row| u64::from(u32::from_le_bytes(row.try_into().unwrap())))
                 .collect::<Vec<_>>();
             assert_eq!(device_rows.len(), rows * heads);
             assert_eq!(device_rows, host, "{backend}: step at {position}");
@@ -3980,7 +3956,7 @@ fn in_flight_read_memory_and_running_pressure_defer_backed_reclaimer_until_idle(
     });
     let weak = Arc::downgrade(&reclaimer) as std::sync::Weak<dyn CacheReclaimer>;
     let backed_piece = ledger
-        .cached_with(CacheKind::Bank, extra_bank_bytes, Reclaim::Backed(weak))
+        .cache(CacheKind::Bank, extra_bank_bytes, Reclaim::Backed(weak))
         .expect("backed bank cache fits");
     backed_piece.value(crate::memory::ledger::Value::NONE);
     *reclaimer.piece.lock().unwrap() = Some(backed_piece);
@@ -6000,7 +5976,6 @@ fn settle_under_zero_bank_free_registers_prefix_and_mandatory_open_group_reclaim
         &domain.execution,
         &domain.resources,
         &*domain.family,
-        &device,
         1,
         Some(512),
     )
@@ -6097,7 +6072,7 @@ fn fitting_prefill_rows_steps_down_to_sealed_bucket_and_upgrades_idle_arena_with
     set_free(4 * 1024 * 1024, 40);
     assert_eq!(
         domain.fitting_prefill_rows(2048),
-        magnitude_kernels::constants::VERIFY_ROWS as usize
+        magnitude_kernels::entries::constants::VERIFY_ROWS as usize
     );
 
     // 5. Reactive `smaller_prefill_rows` on a refused 1024-row prefill op.
@@ -6122,7 +6097,7 @@ fn fitting_prefill_rows_steps_down_to_sealed_bucket_and_upgrades_idle_arena_with
     );
     assert_eq!(
         domain.smaller_prefill_rows(
-            &[make_op(magnitude_kernels::constants::VERIFY_ROWS as usize)],
+            &[make_op(magnitude_kernels::entries::constants::VERIFY_ROWS as usize)],
             4 * 1024 * 1024,
         ),
         None
@@ -6144,10 +6119,6 @@ fn fitting_prefill_rows_steps_down_to_sealed_bucket_and_upgrades_idle_arena_with
     domain.close_group().unwrap();
     assert_eq!(domain.idle_class.held_arena_bytes(), 64 * per_row);
 
-    // Hold a 16 MiB fake allocation on the ledger? No — `IdleClass` holds a
-    // `CacheKind::GraphSlots` claim for 16 MiB (its `fit_allocated` is 0 on
-    // `TestFamily` because `TestFamily::hold_group` allocates no real tensor,
-    // so verify `idle_class` is released when upgrading from 64 -> 512).
     set_free(128 * 1024 * 1024 + 64 * 1024, 70);
     domain.open_group(&mut bindings, &[make_op(512)]).unwrap();
     assert_eq!(
@@ -6179,7 +6150,10 @@ fn fitting_prefill_rows_enforces_max_allocation_bytes_even_with_unlimited_room()
         1,
     );
     let max_alloc = domain.domain.device().info().limits().max_allocation.bytes();
-    assert!(max_alloc < u64::MAX, "CPU max_allocation must be finite ({max_alloc})");
+    assert!(
+        max_alloc < u64::MAX,
+        "CPU max_allocation must be finite ({max_alloc})"
+    );
 
     // 512 * per_row <= max_alloc < 576 * per_row (next row_class above 512).
     let per_row_512 = max_alloc / 550;
@@ -6198,7 +6172,7 @@ fn fitting_prefill_rows_enforces_max_allocation_bytes_even_with_unlimited_room()
     domain.with_family_mut(|f| f.prefill_arena_bytes_per_row = per_row_huge);
     assert_eq!(
         domain.fitting_prefill_rows_for_room(2048, u64::MAX, true),
-        magnitude_kernels::constants::VERIFY_ROWS as usize,
+        magnitude_kernels::entries::constants::VERIFY_ROWS as usize,
         "when even 32 rows exceeds max_allocation, must floor cleanly at VERIFY_ROWS"
     );
 }

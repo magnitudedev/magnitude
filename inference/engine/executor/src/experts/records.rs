@@ -57,11 +57,12 @@
 //! could use marks the records changed ([`BankRecords::take_changed`]), so
 //! the promotions are asked again.
 
+use super::copies::CopyTicket;
 use super::directory::{BankRecord, Exit, HostRecord, Point, Promotion, bank_record};
 use super::map::{MapView, StampedMap};
 use super::staging::Staged;
 use super::watcher::{MapFrom, MapStep, ScratchGroup, Step, UnmapStep};
-use std::collections::HashSet;
+use std::collections::HashMap;
 
 /// What a bank record holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -98,7 +99,7 @@ pub(super) enum Record {
         staged: Staged,
         target_step: Step,
         tier: Option<HostRecord>,
-        batch: Option<u64>,
+        batch: Option<CopyTicket>,
         parity: u8,
     },
     /// Backed by storage whose slab-table repoint was queued on the device
@@ -128,7 +129,7 @@ pub(super) enum Record {
 pub(super) struct Back {
     pub staged: Staged,
     pub tier: HostRecord,
-    pub batch: Option<u64>,
+    pub batch: Option<CopyTicket>,
 }
 
 /// Where a promotion is.
@@ -138,7 +139,7 @@ pub(super) enum Moving {
     Queued,
     /// Copying from tier record `tier`, which it holds, by the copy
     /// engine's batch `batch`.
-    Copying { tier: HostRecord, batch: u64 },
+    Copying { tier: HostRecord, batch: CopyTicket },
 }
 
 /// A group's records, a bit per record set while it is free, the count the
@@ -218,9 +219,9 @@ pub(super) struct BankRecords {
     /// Experts unheld since the last [`Self::take_evicted`] drain (`None` when
     /// more than [`MAX_EVICTED_LOG`] accumulated and the caller must scan).
     evicted_log: Option<Vec<Staged>>,
-    /// The experts a promotion or a seed takes a record for: no second
+    /// The slot a promotion, tier demand or seed takes per expert. No second
     /// placement takes one, so an expert is in one record at most.
-    placing: HashSet<Staged>,
+    placing: HashMap<Staged, usize>,
     /// The records promotions, releases, fills, opportunistic staging, and
     /// device-repoint-pending growths take, (group, record), in the order they
     /// were taken.
@@ -301,7 +302,7 @@ impl BankRecords {
             layers: layers.iter().map(|&(group, experts)| (group, vec![None; experts])).collect(),
             layer_held: vec![0; layers.len()].into_boxed_slice(),
             evicted_log: Some(Vec::new()),
-            placing: HashSet::new(),
+            placing: HashMap::new(),
             promoting: Vec::new(),
             releasing: Vec::new(),
             filling: Vec::new(),
@@ -408,7 +409,7 @@ impl BankRecords {
 
     /// Whether a promotion or a seed takes a record for `staged`.
     pub fn placing(&self, staged: Staged) -> bool {
-        self.placing.contains(&staged)
+        self.placing.contains_key(&staged)
     }
 
     /// Group `group`'s records.
@@ -526,6 +527,11 @@ impl BankRecords {
             _ => 2,
         };
         let old = self.groups[group].contents[record];
+        if let Record::DemandLanding { staged: Some(staged) } = old {
+            if self.placing_at(staged, record) {
+                self.placing.remove(&staged);
+            }
+        }
         self.changed |= kind(old) != kind(content);
         self.groups[group].set(record, content);
         let id = super::pool::SlotId { group, slot: record };
@@ -626,9 +632,9 @@ impl BankRecords {
         self.groups[group].present - lent
     }
 
-    /// Whether `staged` is currently being placed by a promotion or seed.
-    pub fn placing_contains(&self, staged: Staged) -> bool {
-        self.placing.contains(&staged)
+    /// Whether this exact destination owns the pending placement.
+    pub fn placing_at(&self, staged: Staged, slot: usize) -> bool {
+        self.placing.get(&staged) == Some(&slot)
     }
 
     /// Claim a `Record::Free` usable slot in `group` for an on-demand decode
@@ -671,6 +677,15 @@ impl BankRecords {
         Some(record)
     }
 
+    /// Reserve the placement against promotion, seeds and other demand
+    /// copies until this exact destination retires. A concurrent file claim
+    /// for the same expert must never release this reservation.
+    pub fn reserve_tier_copy(&mut self, group: usize, slot: usize, staged: Staged) {
+        assert_eq!(self.group(staged.0), group);
+        assert_eq!(self.records(group)[slot], Record::DemandLanding { staged: Some(staged) });
+        assert!(self.placing.insert(staged, slot).is_none());
+    }
+
     /// O(1) zero-recopy promotion of a completed `Record::DemandLanding` slot
     /// directly to `Record::Held(staged)` and mapped via `StampedMap::map_covering`
     /// from `from(staged.0)`. Returns `false` (and leaves the slot for release)
@@ -688,12 +703,36 @@ impl BankRecords {
             self.groups[group].contents[record]
         );
         assert_eq!(self.layers[staged.0].0, group, "demand landing layer {} belongs to group {}, not {group}", staged.0, self.layers[staged.0].0);
-        if self.layers[staged.0].1[staged.1].is_some() || self.placing.contains(&staged) {
+        if self.layers[staged.0].1[staged.1].is_some()
+            || self.placing.get(&staged).is_some_and(|&other| other != record)
+        {
             return false;
         }
         self.hold(staged, record);
         self.map(staged, record, from(staged.0).into());
         true
+    }
+
+    /// Evict a `Record::Held(victim)` slot directly into `Record::DemandLanding { staged: Some(staged) }`,
+    /// immediately unmapping `victim` in the live `SlotMap` at `until` so no subsequent
+    /// step can ever read `victim`'s stale slot after `staged` overwrites its bytes.
+    pub fn evict_held_for_demand_landing(
+        &mut self,
+        group: usize,
+        record: usize,
+        staged: Staged,
+        until: UnmapStep,
+    ) -> Staged {
+        let Record::Held(victim) = self.groups[group].contents[record] else {
+            panic!(
+                "record {record} of group {group} is not Held ({:?})",
+                self.groups[group].contents[record]
+            );
+        };
+        let exit = Exit::to_file(victim);
+        let evicted = self.unhold(group, record, until, &exit);
+        self.set(group, record, Record::DemandLanding { staged: Some(staged) });
+        evicted
     }
 
     /// Return a `Record::DemandLanding` slot directly to `Record::Free` once
@@ -871,7 +910,7 @@ impl BankRecords {
         let record = record.index();
         assert!(self.usable(group, record), "a promotion into lent record {record}");
         assert_eq!(self.groups[group].contents[record], Record::Free, "a promotion takes a free record");
-        assert!(self.placing.insert((layer, expert)), "expert {expert} of layer {layer} is placed twice");
+        assert!(self.placing.insert((layer, expert), record).is_none(), "expert {expert} of layer {layer} is placed twice");
         self.set(group, record, Record::Promoting((layer, expert), Moving::Queued));
         self.promoting.push((group, record));
     }
@@ -1034,7 +1073,7 @@ impl BankRecords {
     }
 
     /// The promotions copying, each (group, record, batch).
-    pub fn copying(&self) -> Vec<(usize, BankRecord, u64)> {
+    pub fn copying(&self) -> Vec<(usize, BankRecord, CopyTicket)> {
         self.promoting
             .iter()
             .filter_map(|&(group, record)| match self.groups[group].contents[record] {
@@ -1057,7 +1096,7 @@ impl BankRecords {
     }
 
     /// The releases' write-backs copying, each (group, record, batch).
-    pub fn backing(&self) -> Vec<(usize, BankRecord, u64)> {
+    pub fn backing(&self) -> Vec<(usize, BankRecord, CopyTicket)> {
         self.releasing
             .iter()
             .filter_map(|&(group, record)| match self.groups[group].contents[record] {
@@ -1069,7 +1108,7 @@ impl BankRecords {
 
     /// Queued write-back of releasing `record` of group `group` copies by
     /// batch `batch`.
-    pub fn back_copy(&mut self, group: usize, BankRecord(record): BankRecord, batch: u64) {
+    pub fn back_copy(&mut self, group: usize, BankRecord(record): BankRecord, batch: CopyTicket) {
         let record = record as usize;
         let Record::Releasing { layer, from, until, back: Some(back @ Back { batch: None, .. }) } = self.groups[group].contents[record] else {
             panic!("record {record} of group {group} copies no queued write-back");
@@ -1213,7 +1252,7 @@ impl BankRecords {
         staged: Staged,
         target_step: Step,
         tier: HostRecord,
-        batch: u64,
+        batch: CopyTicket,
         parity: u8,
     ) {
         assert_eq!(self.groups[group].contents[slot], Record::Free, "staging takes a free pool slot");
@@ -1313,7 +1352,7 @@ impl BankRecords {
     }
 
     /// In-flight staging DMA batches: each `(group, slot, batch)`.
-    pub fn staging_copying(&self) -> Vec<(usize, usize, u64)> {
+    pub fn staging_copying(&self) -> Vec<(usize, usize, CopyTicket)> {
         self.staging
             .iter()
             .filter_map(|&(group, record)| match self.groups[group].contents[record] {
@@ -1332,7 +1371,7 @@ impl BankRecords {
 
     /// Active staging entry for `staged` in `group`, if any:
     /// `(slot, target_step, batch)`.
-    pub fn staged_entry(&self, group: usize, staged: Staged) -> Option<(usize, Step, Option<u64>)> {
+    pub fn staged_entry(&self, group: usize, staged: Staged) -> Option<(usize, Step, Option<CopyTicket>)> {
         self.staging.iter().find_map(|&(g, record)| {
             if g != group {
                 return None;
@@ -1346,7 +1385,7 @@ impl BankRecords {
 
     /// Queued promotion `record` of group `group` copies from tier record
     /// `tier`, which it holds, by batch `batch`.
-    pub fn copy(&mut self, group: usize, BankRecord(record): BankRecord, tier: HostRecord, batch: u64) {
+    pub fn copy(&mut self, group: usize, BankRecord(record): BankRecord, tier: HostRecord, batch: CopyTicket) {
         let record = record as usize;
         let Record::Promoting(staged, Moving::Queued) = self.groups[group].contents[record] else {
             panic!("record {record} of group {group} copies no queued promotion");
@@ -1428,7 +1467,7 @@ impl BankRecords {
                 point.group
             );
         }
-        assert!(self.placing.insert(staged), "expert {staged:?} is placed twice");
+        assert!(self.placing.insert(staged, record).is_none(), "expert {staged:?} is placed twice");
         let victim = self.vacate(group, record, scratch_group.into(), exit);
         self.set(group, record, Record::Filling(staged, point));
         self.filling.push((group, record));
@@ -1564,7 +1603,7 @@ impl BankRecords {
                     left.extend(self.vacate(group, record, scratch_group.into(), Some(exit)));
                 }
                 Record::Promoting(staged, Moving::Queued) => {
-                    assert!(self.placing.remove(&staged), "queued promotion of {staged:?} was not placing");
+                    assert!(self.placing.remove(&staged).is_some(), "queued promotion of {staged:?} was not placing");
                     self.promoting.retain(|&taken| taken != (group, record));
                 }
                 // Landed speculative staging slot (`batch: None, tier: None`)
@@ -1704,8 +1743,8 @@ impl BankRecords {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::experts::layout::PlacementRow;
     use crate::experts::Words;
-    use magnitude_kernels::constants::MAP_WORDS;
 
     const EXPERTS: usize = 8;
 
@@ -1714,8 +1753,8 @@ mod tests {
     /// and the map's view.
     fn bank() -> (BankRecords, MapView) {
         let cpu = crate::test_support::open_backend(&seismic::Devices::discover(&[]).unwrap(), seismic::BackendName::Cpu).unwrap();
-        let words = EXPERTS as u64 * MAP_WORDS;
-        let tensor = seismic::Tensor::shared(&seismic::Charges::tally(&cpu), seismic::Element::i32(), &[EXPERTS as u64, MAP_WORDS]).unwrap();
+        let words = EXPERTS as u64 * PlacementRow::WORDS;
+        let tensor = seismic::Tensor::shared(&seismic::Charges::tally(&cpu), seismic::Element::i32(), &[EXPERTS as u64, PlacementRow::WORDS]).unwrap();
         let map = StampedMap::new(Words::new(tensor, words, 0).unwrap());
         let view = map.view().clone();
         (BankRecords::new(&[4], &[(0, EXPERTS)], Some((vec![map], (0, 2), vec![0]))), view)
@@ -1723,11 +1762,35 @@ mod tests {
 
     fn bank_with_staging(records: usize, lent: usize, stage_slots: usize) -> (BankRecords, MapView) {
         let cpu = crate::test_support::open_backend(&seismic::Devices::discover(&[]).unwrap(), seismic::BackendName::Cpu).unwrap();
-        let words = EXPERTS as u64 * MAP_WORDS;
-        let tensor = seismic::Tensor::shared(&seismic::Charges::tally(&cpu), seismic::Element::i32(), &[EXPERTS as u64, MAP_WORDS]).unwrap();
+        let words = EXPERTS as u64 * PlacementRow::WORDS;
+        let tensor = seismic::Tensor::shared(&seismic::Charges::tally(&cpu), seismic::Element::i32(), &[EXPERTS as u64, PlacementRow::WORDS]).unwrap();
         let map = StampedMap::new(Words::new(tensor, words, 0).unwrap());
         let view = map.view().clone();
         (BankRecords::new(&[records], &[(0, EXPERTS)], Some((vec![map], (0, lent), vec![stage_slots]))), view)
+    }
+
+    #[test]
+    fn tier_demand_destination_excludes_a_second_placement_until_retirement() {
+        let mut bank = BankRecords::new(&[2], &[(0, 3)], None);
+        let expert = (0, 1);
+        let claim = |bank: &mut BankRecords| {
+            let slot = bank.claim_demand_landing(0, Some(expert), false, |s| s == 1).unwrap();
+            bank.reserve_tier_copy(0, slot, expert);
+            slot
+        };
+        let slot = claim(&mut bank);
+        assert!(bank.placing(expert));
+        assert_eq!(bank.held(0, 1), None);
+        let other = bank.claim_demand_landing(0, Some(expert), false, |_| true).unwrap();
+        assert!(!bank.promote_demand_landing(0, other, expert, |_| MapFrom::at(1)));
+        bank.release_demand_landing(0, other);
+        assert!(bank.placing(expert));
+        bank.release_demand_landing(0, slot);
+        assert!(!bank.placing(expert));
+        let slot = claim(&mut bank);
+        assert!(bank.promote_demand_landing(0, slot, expert, |_| MapFrom::at(1)));
+        assert!(!bank.placing(expert));
+        assert_eq!(bank.held(0, 1), Some(slot));
     }
 
     fn promotion(record: u32, expert: usize) -> Promotion {
@@ -1738,7 +1801,7 @@ mod tests {
     /// its promotion's copy completed.
     fn promoted(bank: &mut BankRecords, record: u32, expert: usize, from: Step) {
         bank.promote(&promotion(record, expert));
-        bank.copy(0, BankRecord(record), HostRecord(0), 0);
+        bank.copy(0, BankRecord(record), HostRecord(0), CopyTicket::fixture(0));
         bank.promoted(vec![(0, BankRecord(record))], |_| MapFrom::at(from));
     }
 
@@ -1781,10 +1844,10 @@ mod tests {
         bank.release(0, BankRecord(2), UnmapStep::at(9), Exit::written_back((0, 3), HostRecord(5)));
         assert_eq!(bank.backs_queued(), [(0, BankRecord(2), (0, 3), HostRecord(5))]);
         assert!(!bank.evictable(0).any(|(record, _)| record == 2), "a shrink never takes a record a write-back reads");
-        bank.back_copy(0, BankRecord(2), 7);
-        assert_eq!((bank.backs_queued(), bank.backing()), (vec![], vec![(0, BankRecord(2), 7)]));
+        bank.back_copy(0, BankRecord(2), CopyTicket::fixture(7));
+        assert_eq!((bank.backs_queued(), bank.backing()), (vec![], vec![(0, BankRecord(2), CopyTicket::fixture(7))]));
         assert!(!bank.drain(Point::whole(12, 0, 12), &steps), "past every step it was mapped for, its copy still reads it");
-        assert_eq!(bank.backed(0, BankRecord(2)), Back { staged: (0, 3), tier: HostRecord(5), batch: Some(7) });
+        assert_eq!(bank.backed(0, BankRecord(2)), Back { staged: (0, 3), tier: HostRecord(5), batch: Some(CopyTicket::fixture(7)) });
         assert!(bank.drain(Point::whole(12, 0, 12), &steps) && bank.free(0).any(|record| record == 2));
     }
 
@@ -1858,7 +1921,7 @@ mod tests {
         // Put a Queued promotion in lent record 0 and an in-flight Copying promotion in lent record 1.
         bank.promote(&promotion(0, 5));
         bank.promote(&promotion(1, 6));
-        bank.copy(0, BankRecord(1), HostRecord(9), 77);
+        bank.copy(0, BankRecord(1), HostRecord(9), CopyTicket::fixture(77));
         assert_eq!(bank.lent_queued(), vec![(0, BankRecord(0))]);
 
         // Lease cancels Queued record 0 immediately, waits for Copying record 1.
@@ -1966,7 +2029,7 @@ mod tests {
         assert_eq!(bank.covering(0), 2, "a lent release covers no want");
         assert!(bank.lent_held().is_empty() && bank.lease(ScratchGroup::at(3, 2), Vec::new()).is_empty());
         assert!(!bank.leased());
-        bank.back_copy(0, BankRecord(1), 7);
+        bank.back_copy(0, BankRecord(1), CopyTicket::fixture(7));
         bank.backed(0, BankRecord(1));
         assert!(bank.drain(Point::whole(3, 0, 3), &steps));
         assert!(bank.lease(ScratchGroup::at(3, 2), Vec::new()).is_empty());
@@ -2068,15 +2131,15 @@ mod tests {
 
         // Step 2 (even), layer 0: takes slot 0 even though lent == 0.
         assert_eq!(bank.free_stage_slot(0, 2), Some(0));
-        bank.stage(0, 0, (0, 5), 2, HostRecord(10), 42, 0);
+        bank.stage(0, 0, (0, 5), 2, HostRecord(10), CopyTicket::fixture(42), 0);
         assert!(bank.moving(), "in-flight staging must mark BankRecords::moving()");
         assert!(bank.staging_in_flight());
-        assert_eq!(bank.staging_copying(), vec![(0, 0, 42)]);
-        assert_eq!(bank.staged_entry(0, (0, 5)), Some((0, 2, Some(42))));
+        assert_eq!(bank.staging_copying(), vec![(0, 0, CopyTicket::fixture(42))]);
+        assert_eq!(bank.staged_entry(0, (0, 5)), Some((0, 2, Some(CopyTicket::fixture(42)))));
         // Even half is full; odd half (step 3) takes slot 1 concurrently.
         assert_eq!(bank.free_stage_slot(0, 2), None);
         assert_eq!(bank.free_stage_slot(0, 3), Some(1));
-        bank.stage(0, 1, (0, 6), 3, HostRecord(11), 43, 1);
+        bank.stage(0, 1, (0, 6), 3, HostRecord(11), CopyTicket::fixture(43), 1);
 
         // Progress passes layer 0 of step 2 while DMA is still in flight -> must NOT drain!
         assert!(!bank.drain_staging(Point::whole(2, 1, 2), &steps));
@@ -2096,7 +2159,7 @@ mod tests {
         // must NOT drain before step 4 begins, AND must NOT mark `moving()` once
         // landed (so a resize waiting on `moving()` cannot deadlock!).
         assert_eq!(bank.free_stage_slot(0, 4), Some(0));
-        bank.stage(0, 0, (0, 7), 4, HostRecord(12), 44, 0);
+        bank.stage(0, 0, (0, 7), 4, HostRecord(12), CopyTicket::fixture(44), 0);
         assert_eq!(bank.staged_landed(0, 0), ((0, 7), HostRecord(12)));
         assert!(!bank.drain_staging(Point::whole(3, 10, 3), &steps), "future step 4 must not drain before beginning");
 
@@ -2111,7 +2174,7 @@ mod tests {
         // `0..2` cleanly without colliding with active staging slots.
         let (mut disjoint, _) = bank_with_staging(6, 2, 2);
         assert_eq!(disjoint.free_stage_slot(0, 2), Some(2));
-        disjoint.stage(0, 2, (0, 5), 2, HostRecord(10), 99, 0);
+        disjoint.stage(0, 2, (0, 5), 2, HostRecord(10), CopyTicket::fixture(99), 0);
         assert!(disjoint.lease(ScratchGroup::at(4, 1), Vec::new()).is_empty());
         assert!(disjoint.leased(), "prompt lease on 0..2 succeeds without colliding with staging ring 2..4");
     }
@@ -2166,7 +2229,7 @@ mod tests {
         let (mut bank, _) = bank_with_staging(8, 4, 4);
         // Simulate opportunistic staging of a future decode step (target_step = 99)
         // landing into record 0 (inside the lender group's 0..4 lent range).
-        bank.stage(0, 0, (0, 7), 99, HostRecord(1), 42, 1);
+        bank.stage(0, 0, (0, 7), 99, HostRecord(1), CopyTicket::fixture(42), 1);
         let _ = bank.staged_landed(0, 0);
         // Request 2 prefill calls lease() while target_step 99 has not run:
         // landed staging slot 0 must be reclaimed immediately so leased() == true.

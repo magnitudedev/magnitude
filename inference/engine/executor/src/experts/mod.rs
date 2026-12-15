@@ -45,26 +45,20 @@
 //!   promotions, read-ahead and the policy words) and the transfer queue's
 //!   completions, one module per responsibility behind its façade.
 //!
-//! Word layouts and failure rules are `streaming_words.seismic`'s.
+//! Host records live in `layout`. The device protocol lives in `stream_ring`.
 
-/// Whether M7 on-demand async DMA decode landing (`DecodeFront -> DMA -> DecodeBack`)
-/// is enabled (default `true` on `Placer::Tier` partial banks whose backend
-/// supports async tier DMA, i.e. CUDA and Vulkan with a side transfer queue;
-/// set `MAGNITUDE_DECODE_DMA=0` to measure Part A `LinkMover` lookahead alone).
-pub(crate) fn decode_dma_enabled(backend: seismic::BackendName) -> bool {
-    backend.supports_async_tier_dma()
-        && std::env::var_os("MAGNITUDE_DECODE_DMA").is_none_or(|v| v != "0")
-}
-
+use crate::experts::layout::{TransferList, TransferPair};
 mod bank;
-pub(crate) use bank::{HomeImporter, HomeRegionImport, HomeStackImport, UnifiedDecodeFlight};
+pub(crate) use bank::{HomeImporter, HomeRegionImport, HomeStackImport};
 mod compute;
 mod conveyor;
 mod copies;
 mod directory;
+pub(crate) use directory::BankPlacementSnapshot;
 mod events;
 mod exchange;
 pub(crate) mod gpu_convert;
+pub(crate) use landing::conversion_piece_bytes;
 mod horizon;
 mod host_records;
 #[allow(dead_code)]
@@ -72,8 +66,9 @@ mod interest;
 mod landing;
 #[cfg(test)]
 pub(crate) use landing::LandingList;
+pub(crate) mod layout;
 mod map;
-mod mirror;
+pub(crate) mod mirror;
 pub(crate) mod overflow;
 pub(crate) mod pool;
 mod records;
@@ -82,20 +77,24 @@ mod site;
 mod source;
 mod staging;
 pub(crate) mod transport;
+pub(crate) mod stream_ring;
 mod watcher;
 mod yielding;
+
+pub(crate) use stream_ring::{ExpertTransportRings, RingKind};
 
 pub use bank::{GroupLend, ExpertCosts, GroupCost, GroupLayer, LayerTimeline, LoadComplete, Span, StepTimeline, LayerCost, LayerExperts, RecordedRoutes, RoutedStep, StepCost, STEP_TRACE};
 pub(crate) use directory::Ranks;
 pub(crate) use horizon::{RegimeEpoch, RegimeWindow, Tally};
 pub(crate) use compute::{Compute, ComputeThreads, HostCompute, Machine};
-pub(crate) use site::{SiteLayer, SiteRecords, SiteScales, SiteShape, SiteTensors, gated, measure as measure_site, measure_cpu_site};
+pub(crate) use site::{supported as cpu_site_supported, BankSite, CpuSiteJob, SiteForm, SiteShape, admit_site, assess_sites, measure as measure_site, measure_cpu_site};
 pub use site::{SITE_TERM_NAMES, SiteServed};
 #[cfg(test)]
 pub(crate) use site::{Answered, ExpertValues, reference as site_reference};
 pub(crate) use exchange::ExchangeTable;
-pub(crate) use watcher::{AheadOf, DecodeRow, DEPTHS, GroupServing, Measured, MIN_VERIFY_SAMPLES, PLAIN_REPROBE_INTERVAL, VERIFY_REPROBE_INTERVAL, ParkKind, ParkSite, Parks, ScratchGroup, Step};
-pub(crate) use bank::ChainServing;
+pub(crate) use watcher::{DecodeRow, DEPTHS, Measured, Parks, Step};
+#[cfg(test)]
+pub(crate) use watcher::{AheadOf, GroupServing};
 pub(crate) use bank::derived;
 #[cfg(any(test, feature = "fixtures"))]
 pub(crate) use bank::cache;
@@ -105,9 +104,8 @@ pub use directory::{LayerCurve, MissCurve, RoutedRead};
 pub use directory::{Recency, replay};
 pub use bank::LoadPools;
 pub(crate) use bank::Places;
-pub(crate) use bank::{ExpertBank, ExpertStep, HeldTable, LiveBankStep, PooledRecords, PromptRoutes, Recording, ServedBank, StepFailure, StepRoute, StepTiming, fixture_pool, pooled_records, pooled_slabs};
+pub(crate) use bank::{ExpertBank, ExpertStep, HeldTable, LiveBankStep, PooledRecords, Recording, ServedBank, StepFailure, StepRoute, StepTiming, fixture_pool, pooled_records, pooled_slabs};
 
-use magnitude_kernels::constants;
 
 /// The records a list's entries may name: each entry's from record below
 /// `from` and its to record below `to`, the leading extents of the tensors
@@ -241,7 +239,7 @@ impl Words {
     /// the rest.
     pub(crate) fn publish_list(&self, sequence: watcher::Step, pairs: &[(i32, i32)], bounds: ListBounds) {
         self.write_list(pairs, bounds);
-        self.store(constants::LIST_SEQUENCE as usize, watcher::low_word(sequence));
+        self.store(TransferList::SEQUENCE as usize, watcher::low_word(sequence));
     }
 
     /// Write a list's pairs, then its count: a list the device reads only
@@ -250,17 +248,17 @@ impl Words {
     /// pairs than the list holds, is an invariant violation.
     pub(crate) fn write_list(&self, pairs: &[(i32, i32)], bounds: ListBounds) {
         assert!(
-            constants::LIST_ENTRY(pairs.len() as u64) as usize <= self.len,
+            TransferList::entry(pairs.len() as u64) as usize <= self.len,
             "a list of {} entries in {} words",
             pairs.len(),
             self.len
         );
         for (index, &(from, to)) in pairs.iter().enumerate() {
             assert!(bounds.admits(from, to), "list entry {index}, ({from}, {to}), outside {bounds:?}");
-            let entry = constants::LIST_ENTRY(index as u64) as usize;
-            self.store(entry + constants::LIST_FROM as usize, from);
-            self.store(entry + constants::LIST_TO as usize, to);
+            let entry = TransferList::entry(index as u64) as usize;
+            self.store(entry + TransferPair::FROM as usize, from);
+            self.store(entry + TransferPair::TO as usize, to);
         }
-        self.store(constants::LIST_COUNT as usize, pairs.len() as i32);
+        self.store(TransferList::COUNT as usize, pairs.len() as i32);
     }
 }

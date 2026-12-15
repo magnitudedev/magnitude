@@ -70,6 +70,36 @@ struct ObservedPricing {
     launch_prices: Option<magnitude_cost_model::LaunchPrices>,
 }
 
+// The scheduler can grant rows before the first observation. Such a pass
+// produces evidence for the next decision without entering a rate comparison.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum PassBasis {
+    Streamed,
+    Launch,
+    Adaptive,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum GrantReason {
+    NoCost,
+    NoAcceptance(PassBasis),
+    ClippedAdaptive,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ExecutionPrice {
+    GrantOnly(GrantReason),
+    Projected(PassBasis, PassPricing),
+}
+
+type ExecutionPlan = DecodePassPlan<ExecutionPrice>;
+
+struct PassForecast {
+    costs: PassCostModel,
+    acceptance: AcceptanceProfile,
+    basis: PassBasis,
+}
+
 /// Request-local grammar state. Staging returns an independent validated successor;
 /// it cannot mutate the original state, and installing it cannot fail after commit.
 pub trait Constraint: Send {
@@ -374,7 +404,7 @@ pub struct Generation {
     /// Single-owner single-settlement outcome tracker for decode passes.
     pass_outcomes: PassOutcomeTracker,
     /// Active in-flight sealed decode pass and its proposals (if any).
-    active_pass: Option<(DecodePassPlan, Vec<TokenId>)>,
+    active_pass: Option<(DecodePassPlan<()>, Vec<TokenId>)>,
     /// Most recently settled decode pass outcome.
     last_pass_outcome: Option<PassOutcome>,
     /// Live runtime pricing observed from the executor domain.
@@ -841,9 +871,9 @@ impl Generation {
                         FrontGrant::Verify(_) | FrontGrant::Mixed { .. }
                             if self.method.trails() && max_drafts > 0 =>
                         {
-                            let (costs, acceptance, has_real) =
-                                self.pass_cost_and_acceptance(1 + max_drafts, max_drafts);
-                            if has_real {
+                            if let Ok(PassForecast { costs, acceptance, .. }) =
+                                self.pass_forecast(1 + max_drafts, max_drafts)
+                            {
                                 let (max_k, max_front) = match effective_grant {
                                     FrontGrant::Mixed { verify, front } => {
                                         (verify.min(max_drafts), front.min(max_drafts))
@@ -867,9 +897,7 @@ impl Generation {
                                         eos_at: None,
                                     },
                                     &costs,
-                                )
-                                .map(|plan| (plan.verify + plan.front).min(max_drafts))
-                                .unwrap_or(max_drafts)
+                                )?.productive_guesses()
                             } else {
                                 max_drafts
                             }
@@ -960,7 +988,7 @@ impl Generation {
                         if let Some(settled) = self.pass_outcomes.feed(plan, proposals.clone()) {
                             self.last_pass_outcome = Some(settled);
                         } else {
-                            self.active_pass = Some((plan, proposals));
+                            self.active_pass = Some((plan.map_pricing(|_| ()), proposals));
                         }
                     }
                     return Ok(next);
@@ -1032,17 +1060,23 @@ impl Generation {
                             .min(limit.saturating_sub(verify))
                             .min(magnitude_executor::CHAINED_ROWS.saturating_sub(1 + verify))
                     };
+                    let clipped = (verify, front) != (sealed.verify, sealed.front) || sealed.idle_front != 0;
                     sealed.pass_id = pass_id;
                     sealed.generated = sealed.generated.max(all_tokens.len());
                     sealed.verify = verify;
                     sealed.front = front;
                     sealed.idle_front = 0;
                     sealed.reserved_capacity = cap;
-                    sealed
+                    sealed.map_pricing(|quote| if clipped {
+                        ExecutionPrice::GrantOnly(GrantReason::ClippedAdaptive)
+                    } else {
+                        ExecutionPrice::Projected(PassBasis::Adaptive, quote)
+                    })
                 } else {
                     self.seal_verify_pass(
                         pass_id,
-                        all_tokens.len(),
+                        acceptable.len(),
+                        front_tokens.len(),
                         1 + limit,
                         remaining_after_exact,
                     )?
@@ -1069,7 +1103,7 @@ impl Generation {
                 if let Some(settled) = self.pass_outcomes.feed(plan, all_tokens.clone()) {
                     self.last_pass_outcome = Some(settled);
                 } else {
-                    self.active_pass = Some((plan, all_tokens));
+                    self.active_pass = Some((plan.map_pricing(|_| ()), all_tokens));
                 }
                 round
             }
@@ -1103,71 +1137,84 @@ impl Generation {
         }
     }
 
-    /// Build the single-owner [`PassCostModel`] and empirical [`AcceptanceProfile`]
-    /// from observed runtime pricing (`StreamedVerifyPrior` / `LaunchPrices`) and
-    /// settled [`PassOutcomeTracker`] conditional acceptance counts.
-    fn pass_cost_and_acceptance(
-        &self,
-        max_rows: usize,
-        proposal_len: usize,
-    ) -> (PassCostModel, AcceptanceProfile, bool) {
-        let observed = self
-            .pricing
-            .lock()
-            .expect("generation pricing lock poisoned");
-        let (costs, has_real_pricing) = if let Some(prior) = observed.streamed_prior.as_ref() {
-            (PassCostModel::from_streamed_prior(prior), true)
-        } else if let Some(prices) = observed.launch_prices.as_ref() {
-            let depth = self.resident_position.max(1).next_power_of_two() as u32;
-            match PassCostModel::from_launch_prices(prices, max_rows, depth) {
-                Some(costs) => (costs, true),
-                None => (PassCostModel::unit_compute(max_rows), false),
-            }
+    // Acquire both projections from one observation. A streamed regime is
+    // evidence about a cost model, not proof that the next branch will stand.
+    fn pass_forecast(&self, max_rows: usize, proposal_len: usize) -> Result<PassForecast, GrantReason> {
+        let observed = self.pricing.lock().expect("generation pricing lock poisoned");
+        let prior = observed.streamed_prior.as_ref();
+        let (costs, basis) = if let Some(costs) = prior.and_then(PassCostModel::from_streamed_prior) {
+            (costs, PassBasis::Streamed)
         } else {
-            (PassCostModel::unit_compute(max_rows), false)
+            let prices = observed.launch_prices.as_ref().ok_or(GrantReason::NoCost)?;
+            let depth = self.resident_position.max(1).next_power_of_two() as u32;
+            let costs =
+                PassCostModel::from_launch_prices(prices, max_rows, depth).ok_or(GrantReason::NoCost)?;
+            (costs, PassBasis::Launch)
         };
         let acceptance = AcceptanceProfile::from_empirical(
             proposal_len,
-            observed
-                .streamed_prior
-                .as_ref()
-                .map(|p| p.accepts.as_slice()),
-            observed.streamed_prior.as_ref().and_then(|p| p.stand),
+            prior.map(|p| p.accepts.as_slice()),
+            prior.and_then(|p| p.stand),
             &self.pass_outcomes,
-        );
-        (costs, acceptance, has_real_pricing)
+        )
+        .ok_or(GrantReason::NoAcceptance(basis))?;
+        Ok(PassForecast {
+            costs,
+            acceptance,
+            basis,
+        })
     }
 
-    /// Seal a verify pass through the single-owner [`DecodePassScorer`],
-    /// using the real measured [`PassCostModel`] and empirical acceptance.
     fn seal_verify_pass(
         &self,
         pass_id: PassId,
-        actual_generated: usize,
+        acceptable: usize,
+        front: usize,
         reserved_capacity: usize,
         remaining_after_exact: usize,
-    ) -> Result<DecodePassPlan, String> {
-        let (costs, acceptance, has_real_pricing) =
-            self.pass_cost_and_acceptance(reserved_capacity, actual_generated);
-        let acceptance = if has_real_pricing {
-            acceptance
-        } else {
-            AcceptanceProfile::Conditional(vec![1.0; actual_generated])
+    ) -> Result<ExecutionPlan, String> {
+        let generated = acceptable + front;
+        let max_k = acceptable
+            .min(remaining_after_exact)
+            .min(reserved_capacity.saturating_sub(1));
+        let PassForecast {
+            costs,
+            acceptance,
+            basis,
+        } = match self.pass_forecast(reserved_capacity, generated) {
+            Ok(forecast) => forecast,
+            Err(reason) => {
+                // Follow the method's legal grant without promoting a front
+                // guess to verified or moving one past a truncated prefix.
+                let keep_front = if max_k > 0 && max_k == acceptable {
+                    front
+                        .min(reserved_capacity.saturating_sub(1 + max_k))
+                        .min(magnitude_executor::CHAINED_ROWS.saturating_sub(1 + max_k))
+                } else {
+                    0
+                };
+                return Ok(DecodePassPlan {
+                    pass_id,
+                    generated,
+                    verify: max_k,
+                    front: keep_front,
+                    idle_front: 0,
+                    reserved_capacity,
+                    pricing: ExecutionPrice::GrantOnly(reason),
+                });
+            }
         };
-        let fronts_target = self.method_factory.requires().head
-            && self
-                .pricing
-                .lock()
-                .expect("generation pricing lock poisoned")
-                .streamed_prior
-                .is_some();
-        let max_front = if fronts_target { actual_generated } else { 0 };
+        let max_front = if self.method_factory.requires().head && basis == PassBasis::Streamed {
+            generated
+        } else {
+            front
+        };
         DecodePassScorer::seal_unchained_plan_on_widths(
             pass_id,
-            actual_generated,
+            generated,
             0.0,
             reserved_capacity,
-            0..=actual_generated,
+            0..=max_k,
             max_front,
             &acceptance,
             HorizonLimits {
@@ -1176,11 +1223,11 @@ impl Generation {
             },
             &costs,
         )
+        .map(|plan| plan.map_pricing(|quote| ExecutionPrice::Projected(basis, quote)))
     }
 
-    /// Seal a `TwoRowDecode` pass through the single-owner [`DecodePassScorer`]
-    /// using the real measured [`PassCostModel`] and empirical acceptance,
-    /// preserving embedded chain semantics (never forcing a new drafter).
+    /// Honor the embedded chain grant. Reprice legal widths when cost
+    /// and acceptance projections are both available.
     fn seal_front_pass(
         &self,
         pass_id: PassId,
@@ -1189,7 +1236,7 @@ impl Generation {
         limit: usize,
         grant: FrontGrant,
         remaining_after_exact: usize,
-    ) -> Result<(Rows, (DecodePassPlan, Vec<TokenId>)), String> {
+    ) -> Result<(Rows, (ExecutionPlan, Vec<TokenId>)), String> {
         let raw_rows = self.front_rows(two_row, allowance, limit, grant);
         let reserved_capacity = raw_rows.row_count();
         match grant {
@@ -1209,31 +1256,52 @@ impl Generation {
                     FrontGrant::Mixed { front, .. } => front.min(raw_guesses.len()),
                     _ => 0,
                 };
-                let (costs, acceptance, _has_real_pricing) =
-                    self.pass_cost_and_acceptance(reserved_capacity, proposals.len());
+                let forecast = self.pass_forecast(reserved_capacity, proposals.len());
                 // `TwoRowPricing` already owns Plain vs Verify (and `plain_reprobe`
                 // `Verify(1)`): when acceptable guesses are granted and horizon allows,
                 // keep `K >= 1` so `FrontEntry::Verify` never degrades to a 1-row
                 // `Decode` that fails to judge `Stands` or reset `plain_streak`.
                 let min_k = usize::from(max_k > 0 && remaining_after_exact > 0);
-                let mut plan = DecodePassScorer::seal_unchained_plan_on_widths(
-                    pass_id,
-                    proposals.len(),
-                    0.0,
-                    reserved_capacity,
-                    min_k..=max_k,
-                    max_front,
-                    &acceptance,
-                    HorizonLimits {
-                        remaining_tokens: remaining_after_exact,
-                        eos_at: None,
-                    },
-                    &costs,
-                )?;
+                let mut plan = match forecast {
+                    Ok(PassForecast {
+                        costs,
+                        acceptance,
+                        basis,
+                    }) => DecodePassScorer::seal_unchained_plan_on_widths(
+                        pass_id,
+                        proposals.len(),
+                        0.0,
+                        reserved_capacity,
+                        min_k..=max_k,
+                        max_front,
+                        &acceptance,
+                        HorizonLimits {
+                            remaining_tokens: remaining_after_exact,
+                            eos_at: None,
+                        },
+                        &costs,
+                    )?
+                    .map_pricing(|quote| ExecutionPrice::Projected(basis, quote)),
+                    Err(reason) => {
+                        let verify = max_k.min(remaining_after_exact);
+                        DecodePassPlan {
+                            pass_id,
+                            generated: proposals.len(),
+                            verify,
+                            front: if verify > 0 && verify == max_k {
+                                max_front
+                            } else {
+                                0
+                            },
+                            idle_front: 0,
+                            reserved_capacity,
+                            pricing: ExecutionPrice::GrantOnly(reason),
+                        }
+                    }
+                };
                 plan.generated = two_row.chain_len().max(proposals.len());
                 let acceptable = proposals[..plan.verify].to_vec();
-                let front_guesses =
-                    candidate_guesses[plan.verify..plan.verify + plan.front].to_vec();
+                let front_guesses = candidate_guesses[plan.verify..plan.verify + plan.front].to_vec();
                 let rows = Rows::pass(acceptable, front_guesses, 0);
                 Ok((rows, (plan, proposals)))
             }
@@ -1241,21 +1309,29 @@ impl Generation {
                 let front_guesses = raw_rows.guesses();
                 let idle_front = raw_rows.front_rows().saturating_sub(front_guesses.len());
                 let proposals: Vec<TokenId> = front_guesses.iter().map(|g| g.token).collect();
-                let (costs, acceptance, _has_real_pricing) =
-                    self.pass_cost_and_acceptance(reserved_capacity, proposals.len());
-                let cum = acceptance.cumulative_survival();
-                let pricing = DecodePassScorer::score_candidate_with_idle(
-                    0.0,
-                    0,
-                    front_guesses.len(),
-                    idle_front,
-                    &cum,
-                    HorizonLimits {
-                        remaining_tokens: remaining_after_exact,
-                        eos_at: None,
-                    },
-                    &costs,
-                );
+                let forecast = self.pass_forecast(reserved_capacity, proposals.len());
+                let pricing = match forecast {
+                    Err(reason) => ExecutionPrice::GrantOnly(reason),
+                    Ok(PassForecast {
+                        costs,
+                        acceptance,
+                        basis,
+                    }) => ExecutionPrice::Projected(
+                        basis,
+                        DecodePassScorer::score_candidate_with_idle(
+                            0.0,
+                            0,
+                            front_guesses.len(),
+                            idle_front,
+                            &acceptance.cumulative_survival(),
+                            HorizonLimits {
+                                remaining_tokens: remaining_after_exact,
+                                eos_at: None,
+                            },
+                            &costs,
+                        ),
+                    ),
+                };
                 let plan = DecodePassPlan {
                     pass_id,
                     generated: two_row.chain_len().max(proposals.len()),
@@ -2407,6 +2483,13 @@ mod seal_front_pass_real_pricing_tests {
     use super::*;
     use magnitude_executor::StreamedVerifyPrior;
 
+    fn quote(plan: &ExecutionPlan) -> PassPricing {
+        let ExecutionPrice::Projected(_, price) = plan.pricing else {
+            panic!("expected a scored pass: {plan:?}");
+        };
+        price
+    }
+
     fn fronting_generation(proposals: usize, chain: Vec<Guess>) -> Generation {
         let options = Options {
             max_tokens: 64,
@@ -2458,6 +2541,38 @@ mod seal_front_pass_real_pricing_tests {
                 },
             })
             .collect()
+    }
+
+    #[test]
+    fn cold_grants_do_not_create_costs_or_survival() {
+        let gen = fronting_generation(4, make_chain(4));
+        let id = PassId {
+            request: RequestId(1),
+            generation: 0,
+            pass: 0,
+        };
+        let plan = gen.seal_verify_pass(id, 3, 1, 5, 2).unwrap();
+        assert_eq!((plan.verify, plan.front), (2, 0));
+        assert_eq!(plan.pricing, ExecutionPrice::GrantOnly(GrantReason::NoCost));
+        gen.observe_streamed_prior(Some(StreamedVerifyPrior::default()));
+        assert_eq!(
+            gen.seal_verify_pass(id, 3, 1, 5, 4).unwrap().pricing,
+            plan.pricing
+        );
+        gen.observe_streamed_prior(Some(StreamedVerifyPrior {
+            verify_seconds: vec![0.01; 5],
+            ..Default::default()
+        }));
+        let (rows, (plan, _)) = gen
+            .seal_front_pass(id, gen.two_row.as_ref().unwrap(), 5, 4, FrontGrant::Verify(4), 63)
+            .unwrap();
+        assert_eq!(
+            plan.pricing,
+            ExecutionPrice::GrantOnly(GrantReason::NoAcceptance(PassBasis::Streamed))
+        );
+        assert_eq!(rows.acceptable().len(), 4);
+        assert_eq!(plan.front, 0);
+        assert_eq!(gen.pass_outcomes.conditional_rate(1), None);
     }
 
     /// Reproduces GLM-5.3 UD-IQ2_XXS + Embedded MTP (`f6ec8c` on RTX 5090):
@@ -2517,9 +2632,9 @@ mod seal_front_pass_real_pricing_tests {
         assert_eq!(rows.acceptable().len(), plan.verify);
         assert_eq!(rows.guesses().len(), plan.front);
         assert!(
-            plan.pricing.compulsory_io_seconds >= 0.040,
+            quote(&plan).compulsory_io_seconds >= 0.040,
             "sealed plan must reflect real compulsory I/O, got {}",
-            plan.pricing.compulsory_io_seconds
+            quote(&plan).compulsory_io_seconds
         );
     }
 
@@ -2695,8 +2810,8 @@ mod seal_front_pass_real_pricing_tests {
         assert_eq!(plan.front, 2);
         assert_eq!(plan.idle_front, 2);
         assert_eq!(rows.row_count(), 5);
-        assert!((plan.pricing.compulsory_io_seconds - 0.040).abs() < 1e-12);
-        assert!((plan.pricing.compute_seconds - 0.012).abs() < 1e-12);
+        assert!((quote(&plan).compulsory_io_seconds - 0.040).abs() < 1e-12);
+        assert!((quote(&plan).compute_seconds - 0.012).abs() < 1e-12);
     }
 
     /// Reproduces `e13e3b` (`rtx3090-64g-gen4` Qwen3.8 path-bound `TwoRowDecode`):

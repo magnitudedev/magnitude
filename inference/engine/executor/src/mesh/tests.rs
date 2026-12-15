@@ -7,7 +7,7 @@
 //! 3. Zero-slack (overlap == 0) sharded prefill -> sharded 1-token decode
 //!    witness AND its funded mirror (sharded prefill -> rank-0 1-token decode
 //!    with replicated KV on rank 0).
-//! 4. P = 1 zero-overhead check: 0 pinned buffers, 0 waits, 0 AllReduce graph nodes.
+//! 4. Single-rank budget and endpoint behavior. The collective backend checks zero graph nodes.
 
 use super::*;
 use crate::planning::MeshBudget;
@@ -18,17 +18,25 @@ use magnitude_cost_model::{
 };
 use magnitude_family_contracts::{ProgressivePlane, WeightKind, WeightRole, WeightScope};
 use seismic::{Grid, GridScale};
-use seismic_collectives::{CollectiveDType, CollectiveGraph, CollectiveGroup};
+
+pub(super) fn load_calibrated_mesh(
+    group: DeviceGroup,
+    plan: MeshShardPlan,
+    inits: Vec<ShardedRankInit>,
+    max_seq_len: usize,
+) -> Result<ShardedMeshExecutor, String> {
+    let charges = group
+        .devices()
+        .iter()
+        .map(seismic::Charges::tally)
+        .collect::<Vec<_>>();
+    let mut mesh = ShardedMeshExecutor::load(group, plan, inits, max_seq_len)?;
+    mesh.calibrate_host_staged(&charges)?;
+    Ok(mesh)
+}
 
 #[test]
 fn p1_zero_overhead_invariants() {
-    let collectives = CollectiveGroup::local();
-    assert!(collectives.is_local());
-    assert_eq!(collectives.rank_count(), 1);
-    let graph = CollectiveGraph::Local;
-    assert_eq!(graph.nodes_per_rank(), 0);
-    assert_eq!(graph.steps_per_graph(), 0);
-
     let budget = MeshBudget::single(crate::MemoryBudget::fixed(16 << 30, Some(32 << 30)));
     assert!(budget.is_single());
     assert_eq!(budget.rank_count(), 1);
@@ -267,10 +275,10 @@ fn zero_slack_and_funded_mirror_prefill_decode_coverage() {
     let rtx5090 = DeviceCapability::measured(1.79e12, 209e12, 30 << 30, 12e-6);
     let zero_slack_plan = solve_placement(&PlacementInput::two_device(
         [rtx5090.clone(), rtx5090.clone()],
-        link,
+        link.clone(),
         big_model.clone(),
         2 << 30,
-        WorkloadPrior::default(),
+        WorkloadPrior::request(2048, 1).uniform_scenario(),
     ))
     .expect("2x 5090 zero-slack placement");
     assert_eq!(zero_slack_plan.active_devices.len(), 2);
@@ -319,8 +327,8 @@ fn zero_slack_and_funded_mirror_prefill_decode_coverage() {
         small_model.clone(),
         1 << 30,
         WorkloadPrior {
-            decode_weight: 0.2,
-            prefill_weight: 0.8,
+            routing: magnitude_cost_model::RoutingAssumption::Unspecified,
+            mix: magnitude_cost_model::WorkloadMix::weighted(0.2, 0.8),
             prefill_rows: 2048,
         },
     ))
@@ -505,14 +513,15 @@ fn moe_shard_plan_aligned_asymmetric_and_unaligned_fallback() {
         link.clone(),
         geom.clone(),
         2 << 30,
-        WorkloadPrior::default(),
+        WorkloadPrior::request(2048, 1).uniform_scenario(),
     ))
     .expect("2x 5090 symmetric placement");
     sym_placement.full_model_overlap_funded = false;
-    sym_placement.expert_placement = magnitude_cost_model::ExpertPlacement::FeatureSplit {
-        ranges: Vec::new(),
-        shared_ranges: Vec::new(),
-    };
+    sym_placement.expert_ownership =
+        magnitude_cost_model::ExpertOwnership::Resident(magnitude_cost_model::ExpertPlacement::FeatureSplit {
+            ranges: Vec::new(),
+            shared_ranges: Vec::new(),
+        });
     assert_eq!(sym_placement.active_devices.len(), 2);
 
     // 1. Qwen3.6-35B-A3B geometry: F=512, S=512, Q2_K k_align=256 -> [0..256), [256..512).
@@ -774,7 +783,7 @@ fn recurrent_gated_delta_sharding_tiled_grouped_and_fallback() {
     let link = LinkCurve::single_regime(InterconnectKind::HostStaged, 10e-6, 14.56e9, 15e-6);
     let rtx5090 = DeviceCapability::measured(1.79e12, 209e12, 6 << 30, 12e-6);
     let mut geom = ModelGeometry::dense(2048, 24576, 2, 16, 40, 248320, 1.0, 256);
-    geom.recurrent = Some(RecurrentGeometry {
+    geom.mixer = magnitude_cost_model::MixerArch::HybridRecurrent(RecurrentGeometry {
         layers: 30,
         key_heads: 16,
         value_heads: 32,
@@ -782,7 +791,7 @@ fn recurrent_gated_delta_sharding_tiled_grouped_and_fallback() {
         tiled: true,
         uniform: true,
         total_sharded_weight_bytes: 30 * 25 * 1024 * 1024,
-        step_sharded_weight_bytes: None,
+        step_sharded_weight_bytes: 0,
         total_sharded_state_bytes: 30 * 2 * 1024 * 1024,
         total_state_flops_per_row: 30 * 2 * 32 * 128 * 128,
     });
@@ -803,7 +812,7 @@ fn recurrent_gated_delta_sharding_tiled_grouped_and_fallback() {
         link,
         geom.clone(),
         2 << 30,
-        WorkloadPrior::default(),
+        WorkloadPrior::request(2048, 1).uniform_scenario(),
     ))
     .expect("2x 5090 HostStaged placement");
     p2_repl.sublayers.attention.q_head_ranges =
@@ -815,7 +824,7 @@ fn recurrent_gated_delta_sharding_tiled_grouped_and_fallback() {
     let plan_replicated = MeshShardPlan::from_definition(&def_tiled, &p2_repl)
         .expect("replicated default plan");
     for r in 0..2 {
-        assert!(!plan_replicated.ranks[r].recurrent.as_ref().unwrap().is_sharded());
+        assert!(!plan_replicated.ranks[r].recurrent[&(0, 0, None)].is_sharded());
     }
 
     // 1. End-to-end solver -> loader on NVLink (Qwen3.6 geometry: NK=16, NV=32, W=128, P=2).
@@ -825,7 +834,7 @@ fn recurrent_gated_delta_sharding_tiled_grouped_and_fallback() {
         nvlink,
         geom,
         2 << 30,
-        WorkloadPrior::default(),
+        WorkloadPrior::request(2048, 1).uniform_scenario(),
     ))
     .expect("2x 5090 NVLink placement");
     p2_nvlink.sublayers.attention.q_head_ranges =
@@ -839,7 +848,7 @@ fn recurrent_gated_delta_sharding_tiled_grouped_and_fallback() {
     let plan_tiled = MeshShardPlan::from_definition(&def_tiled, &p2_nvlink)
         .expect("solver -> loader Tiled P=2 shard plan");
     for r in 0..2 {
-        let rec = plan_tiled.ranks[r].recurrent.as_ref().expect("recurrent shard");
+        let rec = &plan_tiled.ranks[r].recurrent[&(0, 0, None)];
         assert!(rec.is_sharded());
         // Loader must match exact solver-certified ranges.
         assert_eq!(rec.key_heads, solved_ranges[r].0);
@@ -925,7 +934,7 @@ fn recurrent_gated_delta_sharding_tiled_grouped_and_fallback() {
     let plan_grouped = MeshShardPlan::from_definition(&def_grouped, &p2_grouped)
         .expect("Grouped KDA P=2 shard plan");
     for r in 0..2 {
-        let rec = plan_grouped.ranks[r].recurrent.as_ref().unwrap();
+        let rec = &plan_grouped.ranks[r].recurrent[&(0, 0, None)];
         assert!(rec.is_sharded());
         assert_eq!(
             rec.key_heads,
@@ -1023,9 +1032,175 @@ fn recurrent_gated_delta_sharding_tiled_grouped_and_fallback() {
 }
 
 #[test]
+fn hybrid_rank_views_match_physical_operands_and_preserve_complete_groups() {
+    use magnitude_cost_model::{
+        partition_recurrent_heads, ExpertPlacement, IndexRange, RecurrentPlacement,
+    };
+    use magnitude_family_contracts::*;
+
+    let hidden = 2048;
+    let delta = |heads, low_rank| {
+        synthetic_gated_delta_definition(
+            hidden,
+            16,
+            heads,
+            128,
+            RecurrentHeadMapping::Tiled,
+            low_rank,
+            low_rank,
+            32768,
+        )
+        .decoder
+        .blocks
+        .remove(0)
+    };
+    let mut def = synthetic_routed_definition(hidden, 16, 2, 128, 8, 2, 512, None, 32768);
+    let norm = |name: &str, width| RmsNorm {
+        weight: WeightDescriptor::stored(name, [width]),
+        epsilon: 1e-6,
+    };
+    let branch = |sub: Sublayer, name| Branch {
+        input: sub.input,
+        op: sub.op,
+        output: BranchOutput::Norm(norm(name, hidden)),
+    };
+    let mut recurrent = delta(32, false);
+    let dense = recurrent.sublayers.remove(1);
+    let routed = def.decoder.blocks[0].sublayers.remove(1);
+    def.decoder.blocks[0].sublayers.push(Sublayer {
+        input: InputNorm::None,
+        op: Operator::Parallel(vec![
+            branch(dense, "dense.norm"),
+            branch(routed, "moe.norm"),
+        ]),
+        post_conv: None,
+        output: OutputForm::PostNorm(norm("tail.norm", hidden)),
+    });
+    let mixer = |op| Block {
+        transition: None,
+        sublayers: vec![Sublayer {
+            input: InputNorm::Rms(norm("mixer.norm", hidden)),
+            op,
+            post_conv: None,
+            output: OutputForm::Residual,
+        }],
+    };
+    def.decoder.blocks.push(recurrent);
+    def.decoder
+        .blocks
+        .push(mixer(Operator::ShortConv(Box::new(ShortConv {
+            channels: 768,
+            width: 3,
+            input_gate: WeightDescriptor::stored("conv.b", [768, hidden]),
+            value: WeightDescriptor::stored("conv.x", [768, hidden]),
+            output_gate: WeightDescriptor::stored("conv.c", [768, hidden]),
+            convolution: WeightDescriptor::stored("conv.taps", [768, 3]),
+            output: WeightDescriptor::stored("conv.out", [hidden, 768]),
+        }))));
+    def.decoder
+        .blocks
+        .push(mixer(Operator::StateSpace(Box::new(StateSpace {
+            heads: 8,
+            head_width: 64,
+            state: 32,
+            groups: 2,
+            convolution_width: 4,
+            projection: WeightDescriptor::stored("ssm.proj", [1160, hidden]),
+            convolution: WeightDescriptor::stored("ssm.taps", [640, 4]),
+            convolution_bias: WeightDescriptor::stored("ssm.bias", [640]),
+            time_bias: WeightDescriptor::stored("ssm.time", [8]),
+            decay: WeightDescriptor::stored("ssm.decay", [8]),
+            skip: WeightDescriptor::stored("ssm.skip", [8]),
+            norm: norm("ssm.norm", 512),
+            norm_group: 128,
+            output: WeightDescriptor::stored("ssm.out", [hidden, 512]),
+        }))));
+    def.validate().unwrap();
+    assert_eq!(sharded_mesh_unsupported_feature(&def), None);
+    let gpu = DeviceCapability::measured(1.79e12, 209e12, 30 << 30, 12e-6);
+    let mut placement = solve_placement(&PlacementInput::two_device(
+        [gpu.clone(), gpu],
+        LinkCurve::single_regime(InterconnectKind::NvLink, 0.0, 1e12, 0.0),
+        ModelGeometry::dense(hidden, 8192, 2, 16, 40, 32768, 0.5, 256),
+        2 << 30,
+        WorkloadPrior::request(2048, 1).uniform_scenario(),
+    ))
+    .unwrap();
+    placement.full_model_overlap_funded = false;
+    placement.recurrent_mixers = RecurrentPlacement::Sharded {
+        ranges: partition_recurrent_heads(16, 32, 128, true, &[1, 1], 256).unwrap(),
+    };
+    placement.expert_ownership =
+        magnitude_cost_model::ExpertOwnership::Resident(ExpertPlacement::ExpertOwned {
+            expert_ranges: vec![IndexRange::new(0, 3), IndexRange::new(3, 8)],
+            shared_owner: magnitude_cost_model::SharedExpertOwner::NoneInModel,
+        });
+    let plan = MeshShardPlan::from_definition(&def, &placement).unwrap();
+    for rank in 0..2 {
+        let local = shard_model_definition(&def, &plan, rank).unwrap();
+        let local_weights: std::collections::HashMap<_, _> =
+            crate::operators::decoder_weights(&local.decoder)
+                .into_iter()
+                .collect();
+        for (role, w) in crate::operators::decoder_weights(&def.decoder) {
+            let slice = plan.weight_slice_for_shape(role, rank, &w.shape).unwrap();
+            assert_eq!(
+                slice.sliced_shape(&w.shape).unwrap(),
+                local_weights[&role].shape,
+                "{role:?}"
+            );
+        }
+        assert_eq!(local.decoder.blocks[2..], def.decoder.blocks[2..]);
+        let Operator::Parallel(branches) = &local.decoder.blocks[0].sublayers[1].op else {
+            panic!("missing parallel FFN");
+        };
+        let Operator::DenseFfn(dense) = &branches[0].op else {
+            panic!("missing dense")
+        };
+        let Operator::RoutedFfn(routed) = &branches[1].op else {
+            panic!("missing routed")
+        };
+        assert_eq!(dense.intermediate, 2048);
+        assert_eq!(routed.experts, 8);
+        assert_eq!(routed.expert_down.shape[0], [3, 5][rank]);
+    }
+
+    // An explicitly supplied partition must fit every recurrent operator.
+    // A low-rank gate keeps its down projection whole on both ranks.
+    def.decoder.blocks.push(delta(32, true));
+    let mixed = MeshShardPlan::from_definition(&def, &placement).unwrap();
+    let scope = WeightScope::TargetSublayer(SublayerIndex {
+        block: 4,
+        sublayer: 0,
+    });
+    let slice = |kind| {
+        mixed
+            .weight_slice_for(WeightRole { scope, kind }, 1)
+            .unwrap()
+    };
+    assert_eq!(slice(WeightKind::RecurrentGate), AxisSlice::Full);
+    assert_eq!(
+        slice(WeightKind::RecurrentGateUp),
+        AxisSlice::Rows {
+            start: 2048,
+            len: 2048
+        }
+    );
+    assert_eq!(
+        slice(WeightKind::RecurrentTimeBias),
+        AxisSlice::Rows {
+            start: 2048,
+            len: 2048
+        }
+    );
+    def.decoder.blocks[4] = delta(64, true);
+    assert!(MeshShardPlan::from_definition(&def, &placement).is_err());
+}
+
+#[test]
 fn device_group_from_devices_p1_non_cuda_and_mixed_backend() {
-    use seismic::{BackendName, Charges, Element, Tensor};
-    use seismic_collectives::{CollectiveError, HostStagedConfig};
+    use seismic::BackendName;
+    use seismic::group::CollectiveError;
 
     let catalog = seismic::Devices::discover(&[]).expect("discover devices");
     let cpu0 = crate::test_support::open_backend(&catalog, BackendName::Cpu)
@@ -1037,30 +1212,23 @@ fn device_group_from_devices_p1_non_cuda_and_mixed_backend() {
     let g1 = DeviceGroup::from_devices(vec![cpu0.clone()]).expect("P=1 DeviceGroup");
     assert!(g1.is_single());
     assert_eq!(g1.rank_count(), 1);
-    assert!(g1.collectives().is_local());
+    assert!(!g1.is_host_staged());
 
     // 2. P = 2 non-CUDA uses HostStagedCrossBackend.
     let g2 = DeviceGroup::from_devices(vec![cpu0.clone(), cpu1.clone()])
         .expect("P=2 non-CUDA DeviceGroup");
     assert!(!g2.is_single());
     assert_eq!(g2.rank_count(), 2);
-    assert!(g2.collectives().as_cuda().is_none());
-    let hs = g2
-        .collectives()
-        .as_host_staged()
-        .expect("non-CUDA group must use HostStagedCrossBackend");
-    assert!(!hs.is_mixed_backend());
+    assert!(g2.is_host_staged());
+    assert!(!g2.is_mixed_backend());
 
     // 3. Mixed-backend (Metal + CPU when Metal is available on host).
     if let Ok(metal) = crate::test_support::open_backend(&catalog, BackendName::Metal) {
         let mixed = DeviceGroup::from_devices(vec![metal.clone(), cpu0.clone()])
             .expect("mixed Metal + CPU DeviceGroup");
         assert_eq!(mixed.rank_count(), 2);
-        assert!(mixed
-            .collectives()
-            .as_host_staged()
-            .expect("mixed group uses HostStagedCrossBackend")
-            .is_mixed_backend());
+        assert!(mixed.is_host_staged());
+        assert!(mixed.is_mixed_backend());
 
         // Duplicate physical GPU is rejected as DuplicateParticipant.
         let dup = DeviceGroup::from_devices(vec![metal.clone(), metal]);
@@ -1071,48 +1239,6 @@ fn device_group_from_devices_p1_non_cuda_and_mixed_backend() {
                 ..
             })
         ));
-    }
-
-    // 4. DeviceHostStagedEndpoint executes real Tensor all_reduce_sum via read_to_host / write_from_host.
-    let c0 = Charges::tally(&cpu0);
-    let c1 = Charges::tally(&cpu1);
-    let mut t0 = Tensor::zeros(&c0, Element::f32(), &[4]).expect("alloc rank 0 tensor");
-    let mut t1 = Tensor::zeros(&c1, Element::f32(), &[4]).expect("alloc rank 1 tensor");
-    let v0: Vec<u8> = [1.5f32, -2.0, 0.25, 10.0]
-        .iter()
-        .flat_map(|v| v.to_le_bytes())
-        .collect();
-    let v1: Vec<u8> = [2.5f32, 7.0, -0.25, -4.0]
-        .iter()
-        .flat_map(|v| v.to_le_bytes())
-        .collect();
-    t0.write_from_host(&v0).expect("write t0");
-    t1.write_from_host(&v1).expect("write t1");
-
-    let ep0 = DeviceHostStagedEndpoint::new(0, cpu0);
-    let ep1 = DeviceHostStagedEndpoint::new(1, cpu1);
-    let h0 = ep0.register_tensor(t0.clone());
-    let h1 = ep1.register_tensor(t1.clone());
-
-    let mut group = CollectiveGroup::host_staged_cross_backend(
-        HostStagedConfig::new(),
-        vec![Box::new(ep0), Box::new(ep1)],
-    )
-    .expect("host-staged group");
-    let ticket = group
-        .all_reduce_sum(CollectiveDType::F32, 4, &[h0, h1])
-        .expect("all_reduce_sum");
-    group.drain(ticket).expect("drain");
-
-    let expected = [4.0f32, 5.0, 0.0, 6.0];
-    for (rank, t) in [&t0, &t1].iter().enumerate() {
-        let got: Vec<f32> = t
-            .read_to_host()
-            .expect("read reduced tensor")
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-            .collect();
-        assert_eq!(got, expected, "rank {rank} reduced tensor mismatch");
     }
 }
 
@@ -1126,7 +1252,7 @@ fn non_cuda_p2_sharded_mesh_executor_prefill_and_decode_matches_p1() {
         AttestedPrograms, ComponentSelection, DeviceReader, ExecutionPath, ExecutionPlanner,
         ExecutorDomain, LoadPools, MachineReading, Operation, Outcome, PhysicalDecision,
         PlannedMethod, RequestId, ReservedResources, ResidencyStore, ResourceDomainId,
-        ResourcePlanner, TokenId, TuningContext, TuningSettings, UnpreparedUnits,
+        ResourcePlanner, TokenId, TuningContext,
         UnreportedTuning, WorkKind,
     };
     use magnitude_family_contracts::PreparedModelInput;
@@ -1272,8 +1398,7 @@ fn non_cuda_p2_sharded_mesh_executor_prefill_and_decode_matches_p1() {
     let devices = vec![cpu0.clone(), cpu1.clone()];
     let device_group =
         DeviceGroup::from_devices(devices.clone()).expect("DeviceGroup::from_devices P=2 CPU");
-    assert!(device_group.collectives().as_host_staged().is_some());
-    assert!(device_group.collectives().as_cuda().is_none());
+    assert!(device_group.is_host_staged());
 
     let vocab = definition.decoder.vocabulary;
     let hidden = definition.decoder.hidden;
@@ -1300,7 +1425,7 @@ fn non_cuda_p2_sharded_mesh_executor_prefill_and_decode_matches_p1() {
         link,
         geom,
         64 << 20,
-        WorkloadPrior::default(),
+        WorkloadPrior::request(2048, 1).uniform_scenario(),
     ))
     .expect("solve P=2 placement");
     // Exercise sharded attention (Q heads split, KV replicated since kv_heads=1),
@@ -1405,8 +1530,8 @@ fn non_cuda_p2_sharded_mesh_executor_prefill_and_decode_matches_p1() {
         let prepare_def =
             definition_for_readout_prepare_with_owned(&sharded_def, readout_vocab, owned_experts)
                 .expect("prepare_def");
-        let attested = AttestedPrograms::prepare_draft(
-            &draft,
+        let (draft, attested) = AttestedPrograms::prepare_draft(
+            draft,
             &charges,
             TuningContext {
                 definition: &prepare_def,
@@ -1414,9 +1539,7 @@ fn non_cuda_p2_sharded_mesh_executor_prefill_and_decode_matches_p1() {
                 observer: &UnreportedTuning,
                 cache: None,
                 numerical_profile: &numerical_profile,
-                settings: TuningSettings::STANDARD,
             },
-            UnpreparedUnits::ServeDefaults,
         )
         .expect("prepare_draft");
         let resources = ResourcePlanner::plan_sharded(state_plan.clone()).expect("plan_sharded");
@@ -1426,7 +1549,6 @@ fn non_cuda_p2_sharded_mesh_executor_prefill_and_decode_matches_p1() {
             Rc::new(MachineReading::new(Rc::new(
                 seismic::Devices::discover(&[]).expect("discover"),
             ))),
-            crate::platform::ReleaseRate::of_machine(None),
             Rc::new(device.clone()),
         )
         .expect("DeviceReader");
@@ -1486,10 +1608,13 @@ fn non_cuda_p2_sharded_mesh_executor_prefill_and_decode_matches_p1() {
     }
 
     let max_seq_len = 256usize;
-    let mut mesh = ShardedMeshExecutor::load(device_group, shard_plan, rank_inits, max_seq_len)
+    let mut mesh = load_calibrated_mesh(device_group, shard_plan, rank_inits, max_seq_len)
         .expect("ShardedMeshExecutor::load P=2 non-CUDA");
     assert!(!mesh.uses_whole_step_graph());
     assert!(!mesh.supports_vision());
+    let calibrated = mesh.link_curve_bound().clone();
+    assert!(mesh.calibrate_host_staged(&[]).is_err());
+    assert_eq!(mesh.link_curve_bound(), &calibrated);
 
     let seq = mesh.create_sequence().expect("create_sequence");
     let prefill_i32: Vec<i32> = prefill_tokens.iter().map(|&t| t as i32).collect();
@@ -1564,7 +1689,7 @@ fn non_cuda_p3_full_model_resident_dense_ffn_matches_p1() {
         AttestedPrograms, ComponentSelection, DeviceReader, ExecutionPath, ExecutionPlanner,
         ExecutorDomain, LoadPools, MachineReading, Operation, Outcome, PhysicalDecision,
         PlannedMethod, RequestId, ReservedResources, ResidencyStore, ResourceDomainId,
-        ResourcePlanner, TokenId, TuningContext, TuningSettings, UnpreparedUnits,
+        ResourcePlanner, TokenId, TuningContext,
         UnreportedTuning, WorkKind,
     };
     use magnitude_cost_model::{
@@ -1710,7 +1835,7 @@ fn non_cuda_p3_full_model_resident_dense_ffn_matches_p1() {
         group_links,
         model: geom,
         target_kv_budget_bytes: 64 << 20,
-        workload: WorkloadPrior::default(),
+        workload: WorkloadPrior::request(2048, 1).uniform_scenario(),
     })
     .expect("solve P=3 placement");
     placement.active_devices = vec![0, 1, 2];
@@ -1826,8 +1951,8 @@ fn non_cuda_p3_full_model_resident_dense_ffn_matches_p1() {
         let prepare_def =
             definition_for_readout_prepare_with_owned(&sharded_def, readout_vocab, owned_experts)
                 .expect("prepare_def");
-        let attested = AttestedPrograms::prepare_draft(
-            &draft,
+        let (draft, attested) = AttestedPrograms::prepare_draft(
+            draft,
             &charges,
             TuningContext {
                 definition: &prepare_def,
@@ -1835,9 +1960,7 @@ fn non_cuda_p3_full_model_resident_dense_ffn_matches_p1() {
                 observer: &UnreportedTuning,
                 cache: None,
                 numerical_profile: &numerical_profile,
-                settings: TuningSettings::STANDARD,
             },
-            UnpreparedUnits::ServeDefaults,
         )
         .expect("prepare_draft");
         let resources = ResourcePlanner::plan_sharded(state_plan.clone()).expect("plan_sharded");
@@ -1847,7 +1970,6 @@ fn non_cuda_p3_full_model_resident_dense_ffn_matches_p1() {
             Rc::new(MachineReading::new(Rc::new(
                 seismic::Devices::discover(&[]).expect("discover"),
             ))),
-            crate::platform::ReleaseRate::of_machine(None),
             Rc::new(device.clone()),
         )
         .expect("DeviceReader");
@@ -1906,7 +2028,7 @@ fn non_cuda_p3_full_model_resident_dense_ffn_matches_p1() {
         });
     }
 
-    let mut mesh = ShardedMeshExecutor::load(device_group, shard_plan, rank_inits, 256)
+    let mut mesh = load_calibrated_mesh(device_group, shard_plan, rank_inits, 256)
         .expect("ShardedMeshExecutor::load P=3 full_model_resident");
     let seq = mesh.create_sequence().expect("create_sequence");
     let prefill_i32: Vec<i32> = prefill_tokens.iter().map(|&t| t as i32).collect();
@@ -1967,7 +2089,7 @@ fn non_cuda_p2_sharded_vision_encode_and_overlay_matches_p1() {
         ExecutionPath, ExecutionPlanner, LoadPools, MachineReading, Operation, Outcome,
         PhysicalDecision, PlannedMethod, RequestId, ReservedResources, ResidencyStore,
         ResourceDomainId, ResourcePlanner, ShardedVisionRuntime, TokenId, TuningContext,
-        TuningSettings, UnpreparedUnits, UnreportedTuning, WorkKind,
+        UnreportedTuning, WorkKind,
     };
     use magnitude_artifacts::{
         media::{DType, PreparedTensor},
@@ -2327,7 +2449,7 @@ fn non_cuda_p2_sharded_vision_encode_and_overlay_matches_p1() {
         link,
         geom,
         64 << 20,
-        WorkloadPrior::default(),
+        WorkloadPrior::request(2048, 1).uniform_scenario(),
     ))
     .expect("solve P=2 placement");
     placement.sublayers.attention.q_head_ranges = vec![
@@ -2433,8 +2555,8 @@ fn non_cuda_p2_sharded_vision_encode_and_overlay_matches_p1() {
         let prepare_def =
             definition_for_readout_prepare_with_owned(&sharded_def, readout_vocab, owned_experts)
                 .expect("prepare_def");
-        let mut attested = AttestedPrograms::prepare_draft(
-            &draft,
+        let (draft, mut attested) = AttestedPrograms::prepare_draft(
+            draft,
             &charges,
             TuningContext {
                 definition: &prepare_def,
@@ -2442,9 +2564,7 @@ fn non_cuda_p2_sharded_vision_encode_and_overlay_matches_p1() {
                 observer: &UnreportedTuning,
                 cache: None,
                 numerical_profile: &numerical_profile,
-                settings: TuningSettings::STANDARD,
             },
-            UnpreparedUnits::ServeDefaults,
         )
         .expect("prepare_draft");
         let max_image_cells = draft.policy().limits().max_image_cells;
@@ -2460,7 +2580,6 @@ fn non_cuda_p2_sharded_vision_encode_and_overlay_matches_p1() {
             Rc::new(MachineReading::new(Rc::new(
                 seismic::Devices::discover(&[]).expect("discover"),
             ))),
-            crate::platform::ReleaseRate::of_machine(None),
             Rc::new(device.clone()),
         )
         .expect("DeviceReader");
@@ -2548,7 +2667,7 @@ fn non_cuda_p2_sharded_vision_encode_and_overlay_matches_p1() {
         });
     }
 
-    let mut mesh = ShardedMeshExecutor::load(device_group, shard_plan, rank_inits, 256)
+    let mut mesh = load_calibrated_mesh(device_group, shard_plan, rank_inits, 256)
         .expect("ShardedMeshExecutor::load P=2 vision");
     assert!(
         mesh.supports_vision(),
@@ -2728,7 +2847,7 @@ fn build_p2_cpu_sharded_executor(
     use crate::{
         AttestedPrograms, ComponentSelection, DeviceReader, ExecutionPath, ExecutionPlanner,
         LoadPools, MachineReading, PlannedMethod, ResidencyStore, ResourceDomainId,
-        ResourcePlanner, TuningContext, TuningSettings, UnpreparedUnits, UnreportedTuning,
+        ResourcePlanner, TuningContext, UnreportedTuning,
     };
     use magnitude_state::KvCodec;
     use seismic::{BackendName, Charges};
@@ -2848,8 +2967,8 @@ fn build_p2_cpu_sharded_executor(
         let prepare_def =
             definition_for_readout_prepare_with_owned(&sharded_def, readout_vocab, owned_experts)
                 .expect("prepare_def");
-        let attested = AttestedPrograms::prepare_draft(
-            &draft,
+        let (draft, attested) = AttestedPrograms::prepare_draft(
+            draft,
             &charges,
             TuningContext {
                 definition: &prepare_def,
@@ -2857,9 +2976,7 @@ fn build_p2_cpu_sharded_executor(
                 observer: &UnreportedTuning,
                 cache: None,
                 numerical_profile: &numerical_profile,
-                settings: TuningSettings::STANDARD,
             },
-            UnpreparedUnits::ServeDefaults,
         )
         .expect("AttestedPrograms::prepare_draft");
         let resources = ResourcePlanner::plan_sharded(state_plan.clone()).expect("plan_sharded");
@@ -2869,7 +2986,6 @@ fn build_p2_cpu_sharded_executor(
             Rc::new(MachineReading::new(Rc::new(
                 seismic::Devices::discover(&[]).expect("discover"),
             ))),
-            crate::platform::ReleaseRate::of_machine(None),
             Rc::new(device.clone()),
         )
         .expect("DeviceReader");
@@ -2928,7 +3044,7 @@ fn build_p2_cpu_sharded_executor(
         });
     }
 
-    ShardedMeshExecutor::load(device_group, shard_plan, rank_inits, max_seq_len)
+    load_calibrated_mesh(device_group, shard_plan, rank_inits, max_seq_len)
         .expect("ShardedMeshExecutor::load P=2")
 }
 
@@ -3076,7 +3192,7 @@ fn cpu_p2_speculative_verify_and_partial_rollback_matches_p1_reference() {
         link,
         geom,
         64 << 20,
-        WorkloadPrior::default(),
+        WorkloadPrior::request(2048, 1).uniform_scenario(),
     ))
     .expect("solve P=2 placement");
     placement.sublayers.attention.q_head_ranges = vec![
@@ -3357,7 +3473,7 @@ fn cpu_p2_ngram_step_verify_commit_prefix_and_abort_history_matches_p1_reference
         link,
         geom,
         64 << 20,
-        WorkloadPrior::default(),
+        WorkloadPrior::request(2048, 1).uniform_scenario(),
     ))
     .expect("solve P=2 placement");
     placement.sublayers.attention.q_head_ranges = vec![IndexRange::new(0, 1), IndexRange::new(1, 2)];
@@ -3365,10 +3481,11 @@ fn cpu_p2_ngram_step_verify_commit_prefix_and_abort_history_matches_p1_reference
     placement.sublayers.attention.kv_replicated = true;
     placement.sublayers.vocab.ranges =
         vec![IndexRange::new(0, vocab / 2), IndexRange::new(vocab / 2, vocab)];
-    placement.expert_placement = ExpertPlacement::ExpertOwned {
-        expert_ranges: vec![IndexRange::new(0, 16), IndexRange::new(16, 32)],
-        shared_owner: None,
-    };
+    placement.expert_ownership =
+        magnitude_cost_model::ExpertOwnership::Resident(ExpertPlacement::ExpertOwned {
+            expert_ranges: vec![IndexRange::new(0, 16), IndexRange::new(16, 32)],
+            shared_owner: magnitude_cost_model::SharedExpertOwner::NoneInModel,
+        });
 
     let mut mesh = build_p2_cpu_sharded_executor(
         &catalog,
@@ -3581,7 +3698,7 @@ fn p4_sharded_dflash2_shared_output_prepare_bind_and_draft() {
     use crate::mesh::sharded::{
         default_sharded_limits_for_method, definition_for_readout_prepare,
         plan_sharded_state_with_method, resolve_readout_vocab, shard_model_definition,
-        RankReadoutVocab, ShardedDrafterRuntime, ShardedMeshExecutor, ShardedRankInit,
+        RankReadoutVocab, ShardedDrafterRuntime, ShardedRankInit,
     };
     use crate::mesh::DeviceGroup;
     use crate::planning::fixtures::separate_draft_fixture;
@@ -3590,7 +3707,7 @@ fn p4_sharded_dflash2_shared_output_prepare_bind_and_draft() {
         DraftWidths, ExecutionPath, ExecutionPlanner, FeatureRows, HeadFeatures, HeadPhase,
         LoadPools, MachineReading, Operation, PlannedMethod, RequestId, ResidencyStore,
         ResourceDomainId, ResourcePlanner, Sampling, SelectSpec, Shaping, TokenId, TuningContext,
-        TuningSettings, UnpreparedUnits, UnreportedTuning,
+        UnreportedTuning,
     };
     use magnitude_artifacts::gguf::{Encoding, TensorDescriptor};
     use magnitude_artifacts::Package;
@@ -3765,7 +3882,7 @@ fn p4_sharded_dflash2_shared_output_prepare_bind_and_draft() {
         group_links,
         model: geom,
         target_kv_budget_bytes: 64 << 20,
-        workload: WorkloadPrior::default(),
+        workload: WorkloadPrior::request(2048, 1).uniform_scenario(),
     })
     .expect("solve P=4 placement");
     placement.sublayers.attention.q_head_ranges = (0..P as u64)
@@ -3937,8 +4054,8 @@ fn p4_sharded_dflash2_shared_output_prepare_bind_and_draft() {
             .with_sharded_load(&sharded_def, sharded_load_for_prepare)
             .expect("with_sharded_load");
         let charges = Charges::tally(&device);
-        let mut attested = AttestedPrograms::prepare_draft(
-            &draft,
+        let (draft, mut attested) = AttestedPrograms::prepare_draft(
+            draft,
             &charges,
             TuningContext {
                 definition: &sharded_def,
@@ -3946,9 +4063,7 @@ fn p4_sharded_dflash2_shared_output_prepare_bind_and_draft() {
                 observer: &UnreportedTuning,
                 cache: None,
                 numerical_profile,
-                settings: TuningSettings::STANDARD,
             },
-            UnpreparedUnits::ServeDefaults,
         )
         .expect("prepare_draft P=4 rank");
         if rank == 0 {
@@ -3971,7 +4086,6 @@ fn p4_sharded_dflash2_shared_output_prepare_bind_and_draft() {
         let attested_rc = Rc::new(attested);
         let reader = DeviceReader::open(
             Rc::new(MachineReading::new(Rc::clone(&catalog))),
-            release,
             Rc::new(device.clone()),
         )
         .expect("DeviceReader");
@@ -4065,7 +4179,7 @@ fn p4_sharded_dflash2_shared_output_prepare_bind_and_draft() {
     }
 
     let mut mesh =
-        ShardedMeshExecutor::load(device_group, shard_plan, rank_inits, 256).expect("load P=4 mesh");
+        load_calibrated_mesh(device_group, shard_plan, rank_inits, 256).expect("load P=4 mesh");
     let seq = mesh.create_sequence().expect("create seq");
     let (seq, out) = mesh
         .step_tokens(seq, &[1, 5, 12], true)
@@ -4134,7 +4248,7 @@ fn p2_sharded_dflash_own_output_and_mtp_head_prepare_and_bind() {
     };
     use crate::{
         AttestedPrograms, ComponentSelection, DraftWidths, ExecutionPath, ExecutionPlanner,
-        PlannedMethod, TuningContext, TuningSettings, UnpreparedUnits, UnreportedTuning,
+        PlannedMethod, TuningContext, UnreportedTuning,
     };
     use magnitude_artifacts::gguf::Encoding;
     use magnitude_artifacts::Package;
@@ -4182,7 +4296,7 @@ fn p2_sharded_dflash_own_output_and_mtp_head_prepare_and_bind() {
             link,
             geom,
             64 << 20,
-            WorkloadPrior::default(),
+            WorkloadPrior::request(2048, 1).uniform_scenario(),
         ))
         .expect("solve P=2");
         placement.sublayers.attention.q_head_ranges =
@@ -4310,8 +4424,8 @@ fn p2_sharded_dflash_own_output_and_mtp_head_prepare_and_bind() {
             .with_sharded_load(&sharded_def0, load0.with_target_readout_vocabulary(rvs[0].vocab_len))
             .unwrap();
         let charges = Charges::tally(&cpu0);
-        let mut attested = AttestedPrograms::prepare_draft(
-            &draft0,
+        let (draft0, mut attested) = AttestedPrograms::prepare_draft(
+            draft0,
             &charges,
             TuningContext {
                 definition: &sharded_def0,
@@ -4319,9 +4433,7 @@ fn p2_sharded_dflash_own_output_and_mtp_head_prepare_and_bind() {
                 observer: &UnreportedTuning,
                 cache: None,
                 numerical_profile,
-                settings: TuningSettings::STANDARD,
             },
-            UnpreparedUnits::ServeDefaults,
         )
         .expect("prepare_draft P=2 own-output DFlash");
         attested
@@ -4449,8 +4561,8 @@ fn p2_sharded_dflash_own_output_and_mtp_head_prepare_and_bind() {
             .with_sharded_load(&sharded_def0, load0.with_target_readout_vocabulary(rvs[0].vocab_len))
             .unwrap();
         let charges = Charges::tally(&cpu0);
-        let mut attested = AttestedPrograms::prepare_draft(
-            &draft0,
+        let (draft0, mut attested) = AttestedPrograms::prepare_draft(
+            draft0,
             &charges,
             TuningContext {
                 definition: &sharded_def0,
@@ -4458,9 +4570,7 @@ fn p2_sharded_dflash_own_output_and_mtp_head_prepare_and_bind() {
                 observer: &UnreportedTuning,
                 cache: None,
                 numerical_profile,
-                settings: TuningSettings::STANDARD,
             },
-            UnpreparedUnits::ServeDefaults,
         )
         .expect("prepare_draft P=2 embedded MTP");
         attested
@@ -4817,7 +4927,7 @@ fn inkling2_looped_nvfp4_mxfp8_expert_owned_p2_parity() {
     use crate::{
         AttestedPrograms, ComponentSelection, DeviceReader, ExecutionPath, ExecutionPlanner,
         MachineReading, PlannedMethod, ResidencyStore, ResourceDomainId, ResourcePlanner,
-        TuningContext, TuningSettings, UnpreparedUnits, UnreportedTuning,
+        TuningContext, UnreportedTuning,
     };
     use magnitude_artifacts::Package;
     use magnitude_cost_model::{
@@ -4969,8 +5079,8 @@ fn inkling2_looped_nvfp4_mxfp8_expert_owned_p2_parity() {
             let prepare_def =
                 definition_for_readout_prepare_with_owned(&sharded_def, readout_vocab, owned_len)
                     .expect("prepare_def");
-            let attested = AttestedPrograms::prepare_draft(
-                &draft,
+            let (draft, attested) = AttestedPrograms::prepare_draft(
+                draft,
                 &charges,
                 TuningContext {
                     definition: &prepare_def,
@@ -4978,9 +5088,7 @@ fn inkling2_looped_nvfp4_mxfp8_expert_owned_p2_parity() {
                     observer: &UnreportedTuning,
                     cache: None,
                     numerical_profile: &numerical_profile,
-                    settings: TuningSettings::STANDARD,
                 },
-                UnpreparedUnits::ServeDefaults,
             )
             .expect("prepare_draft");
             let resources =
@@ -4991,7 +5099,6 @@ fn inkling2_looped_nvfp4_mxfp8_expert_owned_p2_parity() {
                 Rc::new(MachineReading::new(Rc::new(
                     seismic::Devices::discover(&[]).expect("discover"),
                 ))),
-                crate::platform::ReleaseRate::of_machine(None),
                 Rc::new(device.clone()),
             )
             .expect("reader");
@@ -5050,7 +5157,7 @@ fn inkling2_looped_nvfp4_mxfp8_expert_owned_p2_parity() {
                 drafter: None,
             });
         }
-        ShardedMeshExecutor::load(device_group, shard_plan, rank_inits, 256)
+        load_calibrated_mesh(device_group, shard_plan, rank_inits, 256)
             .expect("ShardedMeshExecutor::load looped inkling2")
     };
 
@@ -5058,7 +5165,13 @@ fn inkling2_looped_nvfp4_mxfp8_expert_owned_p2_parity() {
     let hidden = definition.decoder.hidden;
     let dev_cap = DeviceCapability::measured(100e9, 1e12, 4u64 << 30, 5e-6);
     let mut geom = ModelGeometry::dense(hidden, 0, 2, 4, 8, vocab, 2.0, 64);
-    geom.moe = Some(MoeGeometry::resident(4, 2, hidden, 128, 1.0));
+    geom.moe = magnitude_cost_model::MoeArch::Routed(MoeGeometry::resident(
+        4,
+        2,
+        hidden,
+        128,
+        magnitude_cost_model::PositiveF64::try_new(1.0).unwrap(),
+    ));
     let link = LinkCurve::single_regime(InterconnectKind::NvLink, 0.0, 1e12, 0.0);
     let make_p2_placement = |expert_placement: ExpertPlacement| {
         let mut placement = solve_placement(&PlacementInput::two_device(
@@ -5066,7 +5179,7 @@ fn inkling2_looped_nvfp4_mxfp8_expert_owned_p2_parity() {
             link.clone(),
             geom.clone(),
             64 << 20,
-            WorkloadPrior::default(),
+            WorkloadPrior::request(2048, 1).uniform_scenario(),
         ))
         .expect("solve P=2 placement");
         placement.full_model_overlap_funded = false;
@@ -5079,7 +5192,8 @@ fn inkling2_looped_nvfp4_mxfp8_expert_owned_p2_parity() {
             IndexRange::new(0, vocab / 2),
             IndexRange::new(vocab / 2, vocab),
         ];
-        placement.expert_placement = expert_placement;
+        placement.expert_ownership =
+            magnitude_cost_model::ExpertOwnership::Resident(expert_placement);
         placement
     };
 
@@ -5113,7 +5227,7 @@ fn inkling2_looped_nvfp4_mxfp8_expert_owned_p2_parity() {
     // 2. P = 2 ExpertOwned (`AxisSlice::Leading` on NVFP4 & MXFP8 expert stacks).
     let placement = make_p2_placement(ExpertPlacement::ExpertOwned {
         expert_ranges: vec![IndexRange::new(0, 2), IndexRange::new(2, 4)],
-        shared_owner: None,
+        shared_owner: magnitude_cost_model::SharedExpertOwner::NoneInModel,
     });
 
     let mut mesh = build_mesh("eo", &placement, 2);
@@ -5291,9 +5405,9 @@ fn slice_planar_3d_mxfp8_and_fp8_grid_all_slice_kinds() {
 ///   token-for-token;
 /// - Runs a 69-token multi-chunk prefill (`32 + 37`) with multi-flush priming
 ///   (`0 -> 32 -> 68`) + speculative draft at position 68 + verify/commit;
-/// - Verifies `ShardedRowClassGraphs` shares ONE `NativeExecutionArena` across
-///   layers (`arena_bytes < sum_of_plan_workspaces`), bounds retained row
-///   classes `<= MAX_RETAINED_ROW_CLASSES` across many shapes, and leaks zero
+/// - Measures each rank's retained step workspace, checks that repeating a
+///   shape reuses its physical slots and memory pressure returns their bytes,
+///   bounds retention across many shapes, and leaks zero
 ///   KV/slot state after errors (`step_drafter` mismatch, `abort_verify`) and
 ///   sequence release.
 #[test]
@@ -5301,7 +5415,7 @@ fn p2_sharded_dflash2_multi_token_prefill_speculative_decode_shared_workspace_an
     use crate::domain::fixtures::loaded::write_gguf_tensors;
     use crate::mesh::sharded::{
         default_sharded_limits_for_method, plan_sharded_state_with_method, resolve_readout_vocab,
-        shard_model_definition, ShardedDrafterRuntime, ShardedMeshExecutor, ShardedRankInit,
+        shard_model_definition, ShardedDrafterRuntime, ShardedRankInit,
         MAX_RETAINED_ROW_CLASSES,
     };
     use crate::mesh::DeviceGroup;
@@ -5311,7 +5425,7 @@ fn p2_sharded_dflash2_multi_token_prefill_speculative_decode_shared_workspace_an
         DraftWidths, ExecutionPath, ExecutionPlanner, FeatureRows, HeadFeatures, HeadPhase,
         LaunchWork, LoadPools, MachineReading, Operation, PlannedMethod, RequestId, ResidencyStore,
         ResourceDomainId, ResourcePlanner, Sampling, SelectSpec, Shaping, TokenId, TuningContext,
-        TuningSettings, UnpreparedUnits, UnreportedTuning,
+        UnreportedTuning,
     };
     use magnitude_artifacts::gguf::{Encoding, TensorDescriptor};
     use magnitude_artifacts::Package;
@@ -5488,7 +5602,7 @@ fn p2_sharded_dflash2_multi_token_prefill_speculative_decode_shared_workspace_an
         group_links,
         model: geom,
         target_kv_budget_bytes: 64 << 20,
-        workload: WorkloadPrior::default(),
+        workload: WorkloadPrior::request(2048, 1).uniform_scenario(),
     })
     .expect("solve P=2 placement");
     placement.sublayers.attention.q_head_ranges = vec![IndexRange::new(0, 2), IndexRange::new(2, 4)];
@@ -5612,8 +5726,8 @@ fn p2_sharded_dflash2_multi_token_prefill_speculative_decode_shared_workspace_an
             .with_sharded_load(&sharded_def, sharded_load_for_prepare)
             .expect("with_sharded_load");
         let charges = Charges::tally(&device);
-        let mut attested = AttestedPrograms::prepare_draft(
-            &draft,
+        let (draft, mut attested) = AttestedPrograms::prepare_draft(
+            draft,
             &charges,
             TuningContext {
                 definition: &sharded_def,
@@ -5621,9 +5735,7 @@ fn p2_sharded_dflash2_multi_token_prefill_speculative_decode_shared_workspace_an
                 observer: &UnreportedTuning,
                 cache: None,
                 numerical_profile,
-                settings: TuningSettings::STANDARD,
             },
-            UnpreparedUnits::ServeDefaults,
         )
         .expect("prepare_draft");
         if rank == 0 {
@@ -5644,7 +5756,6 @@ fn p2_sharded_dflash2_multi_token_prefill_speculative_decode_shared_workspace_an
         let attested_rc = Rc::new(attested);
         let reader = DeviceReader::open(
             Rc::new(MachineReading::new(Rc::clone(&catalog))),
-            release,
             Rc::new(device.clone()),
         )
         .expect("DeviceReader");
@@ -5738,7 +5849,7 @@ fn p2_sharded_dflash2_multi_token_prefill_speculative_decode_shared_workspace_an
     }
 
     let mut mesh =
-        ShardedMeshExecutor::load(device_group, shard_plan, rank_inits, 256).expect("load P=2 mesh");
+        load_calibrated_mesh(device_group, shard_plan, rank_inits, 256).expect("load P=2 mesh");
     assert_eq!(
         mesh.drafter_max_entry_rows(),
         Some(max_rows as usize),
@@ -6044,34 +6155,43 @@ fn p2_sharded_dflash2_multi_token_prefill_speculative_decode_shared_workspace_an
         mesh.release_sequence(seq).expect("release seq69");
     }
 
-    // 4. Verify shared workspace arena across the 2 decoder layers (`arena < sum(plan_ws)`),
-    //    bounded row-class retention across > MAX_RETAINED_ROW_CLASSES shapes, and 0 leaked KV bytes.
-    let (arena_bytes, plan_ws_sum) = mesh
-        .row_class_workspace_stats(0, (37, 1))
-        .or_else(|| mesh.row_class_workspace_stats(0, (32, 1)))
-        .expect("retained prefill row class must exist");
-    assert!(
-        arena_bytes > 0 && arena_bytes < plan_ws_sum,
-        "shared workspace arena ({arena_bytes} B) must be strictly smaller than sum of per-layer workspaces ({plan_ws_sum} B)"
-    );
-    for len in [5usize, 7, 9, 11, 13, 15] {
+    // 4. Churn more classes than the cache can hold. Check each rank's real
+    // step buffers rather than a sum of independently estimated layer sizes.
+    let run_shape = |mesh: &mut ShardedMeshExecutor, len: i32| {
         let seq = mesh.create_sequence().expect("shape seq");
-        let toks: Vec<i32> = (1..=len as i32).collect();
+        let toks: Vec<i32> = (1..=len).collect();
         let (seq, _) = mesh.step_tokens(seq, &toks, false).expect("shape step");
         mesh.release_sequence(seq).expect("release shape seq");
+    };
+    for len in [5, 7, 9, 11, 13, 15] {
+        run_shape(&mut mesh, len);
+        for (rank, count) in mesh.retained_row_class_counts().into_iter().enumerate() {
+            assert!(
+                (1..=MAX_RETAINED_ROW_CLASSES).contains(&count),
+                "rank {rank} retained {count} classes after {len} rows"
+            );
+        }
     }
-    for (r, count) in mesh.retained_row_class_counts().into_iter().enumerate() {
-        assert!(
-            count <= MAX_RETAINED_ROW_CLASSES,
-            "rank {r} retained row classes ({count}) must stay <= {MAX_RETAINED_ROW_CLASSES}"
-        );
-    }
-    let _ = mesh.reclaim_under_pressure();
-    for (r, count) in mesh.retained_row_class_counts().into_iter().enumerate() {
-        assert!(
-            count <= 1,
-            "reclaim_under_pressure must evict non-decode cached row classes on rank {r} (got {count})"
-        );
+    let workspace = |mesh: &ShardedMeshExecutor| {
+        (0..P)
+            .map(|rank| {
+                let (largest, total) = mesh
+                    .row_class_workspace_stats(rank, (15, 1))
+                    .expect("last row class must remain resident");
+                assert!(largest > 0, "rank {rank} retained no activation workspace");
+                assert_eq!(total, largest, "rank {rank} duplicated a serial step's workspace");
+                total
+            })
+            .collect::<Vec<_>>()
+    };
+    let retained = workspace(&mesh);
+    run_shape(&mut mesh, 15);
+    assert_eq!(workspace(&mesh), retained, "warm step grew its workspace");
+    let reclaimed = mesh.reclaim_under_pressure();
+    assert!(reclaimed >= retained.iter().sum::<u64>());
+    for (rank, count) in mesh.retained_row_class_counts().into_iter().enumerate() {
+        assert!(count <= 1, "rank {rank} retained {count} classes after pressure");
+        assert!(mesh.row_class_workspace_stats(rank, (15, 1)).is_none());
     }
     assert_eq!(
         mesh.mesh_state_occupied_bytes(),
@@ -6122,9 +6242,7 @@ fn p2_qwen4exp_low_rank_hc_rank1_execution_planner_prepares_both_ranks() {
         &status,
         &release,
         info,
-        crate::platform::GraphPricing::Bound(seismic::unmeasured_graph_cost(
-            seismic::BackendName::Cuda,
-        )),
+        crate::platform::GraphPricing::Measured(seismic::GraphCost::Pooled { graph: 92_663, launch: 8_102, granule: 2 << 20 }),
     );
 
     let hidden = definition.decoder.hidden;
@@ -6150,11 +6268,17 @@ fn p2_qwen4exp_low_rank_hc_rank1_execution_planner_prepares_both_ranks() {
         link,
         geom,
         64 << 20,
-        WorkloadPrior::default(),
+        WorkloadPrior::request(2048, 1).uniform_scenario(),
     ))
     .expect("solve P=2 placement");
     placement.full_model_overlap_funded = false;
-    placement.expert_placement = magnitude_cost_model::ExpertPlacement::Replicated;
+    placement.expert_ownership = magnitude_cost_model::ExpertOwnership::Streamed {
+        ranges: vec![
+            magnitude_cost_model::IndexRange::new(0, 32),
+            magnitude_cost_model::IndexRange::new(32, 64),
+        ],
+        shared_owner: magnitude_cost_model::SharedExpertOwner::Rank(0),
+    };
 
     // Streamed EP sharding owned by `MeshShardPlan` (identical to production
     // `MeshExpertBank` P=2): Rank 0 owns shared expert, Rank 1 drops it.

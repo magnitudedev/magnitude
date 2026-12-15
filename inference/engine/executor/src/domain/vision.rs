@@ -10,8 +10,8 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         &mut self,
         bindings: StateBindings,
         operation: &Operation,
-        workspace: NativeGraphWorkspaceLease,
-        output: NativeGraphOutputLease,
+        workspace: WorkspaceLease,
+        output: OutputLease,
     ) -> Result<VisionFlight<F>, SubmitFailure> {
         let (request, image, batch) = match self.vision_batch(operation) {
             Ok(checked) => checked,
@@ -160,7 +160,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             physical_duration: duration,
             timed,
         };
-        // The flight's workspace lease has returned to `VisionGraphPool`; turn
+        // The flight's workspace lease has returned to `VisionPool`; turn
         // its idle claim into evictable `CacheKind::GraphSlots` immediately.
         self.idle_vision_slots();
         Ok((pending, bindings))

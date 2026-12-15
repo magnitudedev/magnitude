@@ -14,11 +14,10 @@
 //!   past their reads as the host lands them into a host tier (on unified
 //!   memory the device's convert prices it, `cost::LandingLine`).
 //! - **The convert's ceiling** ([`ConvertCosts`]), per bank group: a stored
-//!   record's conversion into its resident form by a landing launch
-//!   (`routed_land`, every routed tensor of each entry), from staging and
-//!   into records both in the device's own memory, wherever a load lays
-//!   them, every entry landed and its slot answered before the launch: the
-//!   slope through launches of one record and of [`CONVERTED_RECORDS`].
+//!   record's conversion into its resident form, using the same exact
+//!   per-plane repacks as GPU prefill. Both staging and destination are
+//!   device-local. The line measures one record and [`CONVERTED_RECORDS`]
+//!   records, excluding host publication and file service.
 //! - **The host memory's read line** ([`MemoryCosts`]), where a bank has a
 //!   host tier (a record's read from it,
 //!   [`magnitude_cost_model::HostLines::memory`]): reading `b` bytes of host
@@ -37,15 +36,16 @@
 //! construction ([`Terms`]), and a recorded line that breaks them is
 //! refused as it is read.
 
-use super::executor_costs::{executor_identity, failed, named, ExecutorCostsError, Formation, Walks};
-use crate::operators::routed::streamed::land_launch;
+use super::executor_costs::{every_row, executor_identity, failed, named, ExecutorCostsError, Formation, OutputCase, Walks};
+use crate::experts::layout::TransferList;
 use crate::planning::{BankBinding, ExpertBankPlan, RecordTensor, RecordTensors};
-use magnitude_kernels::{constants, dense_output, routed_copy, routed_gate_up, routed_land};
+use magnitude_kernels::entries::{constants::VERIFY_ROWS, dense_output, repack_weight, routed_copy, routed_gate_up};
+use seismic::kernel::{CertifiedTensor, MeasurementKernel, KernelEntry};
 use seismic::measure::{
     Gauge, InvalidLine, Pending, Reason, Record, RecordStore, StoreError, Sums, Terms, Timing, Unformed, Work,
 };
 use seismic::{
-    Device, DeviceTopology, Element, Executor, GraphTiming, NativeKernel, Point,
+    Device, DeviceTopology, Element, Executor, GraphTiming, Point, PrecisionContract,
     PointKey, Tensor,
 };
 use std::cell::OnceCell;
@@ -96,7 +96,7 @@ impl Pending<String> for Done {
     }
 }
 
-/// The records a convert ceiling's larger landing launch converts
+/// The records a convert ceiling's larger batch converts
 /// ([`ConvertCosts`]): enough of a record's row tiles that the device is
 /// full however few rows a record holds.
 pub const CONVERTED_RECORDS: u64 = 64;
@@ -155,63 +155,54 @@ fn rising(points: [(u64, f64); 2]) -> Option<Terms<2>> {
     sums.fit().and_then(Result::ok).filter(|terms| terms.slope() > 0.)
 }
 
-/// A bank group's record as a landing launch converts it: each routed
+/// A bank group's record as the converter repacks it: each routed
 /// tensor's stored form into its resident one. What a convert ceiling's
 /// points are requested by (`PointRequest::Convert`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct ConvertForm {
     pub record: RecordTensors<RecordTensor>,
 }
 
 impl ConvertForm {
-    /// The landing launch converting every routed tensor of
-    /// [`CONVERTED_RECORDS`] staging records into as many records, of one
-    /// row's one choice (`K` 1), an up-only record's gate views empty in its
-    /// up's elements.
-    pub(super) fn land(&self) -> Formation<routed_land::Entry> {
-        let RecordTensors { gate, up, down } = self.record;
-        let gate = gate.unwrap_or(up);
-        Formation::new(
-            routed_land::native_entry_with(routed_land::Elements {
-                SG: gate.source,
-                SU: up.source,
-                SD: down.source,
-                UG: gate.resident,
-                UU: up.resident,
-                UD: down.resident,
-                A: Element::bf16(),
-            }),
-            &[("K", 1)],
-        )
+    /// Match the production GPU prefill converter. Each stored plane is
+    /// repacked once, and all planes share a single submission.
+    pub(super) fn repacks(&self) -> RecordTensors<Formation<repack_weight::Entry>> {
+        self.record.map(|_, tensor| Formation::new(repack_weight::Spec {
+            e: tensor.source,
+            u: tensor.resident,
+            precision: PrecisionContract::Exact,
+        }))
     }
 
-    fn key(&self, executor: &seismic::Identity, backend: seismic::BackendName, tensor_ops: bool, converted: u64) -> Result<PointKey, ExecutorCostsError> {
+    pub(super) fn key(
+        &self,
+        executor: &seismic::Identity,
+        backend: seismic::BackendName,
+        tensor_ops: bool,
+        converted: u64,
+    ) -> PointKey {
         // Measured with any load beside it holding its own traffic
         // (`SCHEMA`).
         let mut configuration = named(&[("convert", CONVERTED_RECORDS), SCHEMA]);
         for (index, (_, tensor)) in self.record.iter().enumerate() {
             configuration.extend(named(&[(&format!("{index}.n"), tensor.matrix[0]), (&format!("{index}.k"), tensor.matrix[1])]));
         }
-        Ok(PointKey {
+        PointKey {
             subject: seismic::PointSubject::executor(executor),
-            kernels: vec![self.land().identity(backend, tensor_ops)?],
+            kernels: self.repacks().into_iter()
+                .map(|plane| plane.identity(backend, tensor_ops))
+                .collect(),
             configuration,
             point: named(&[("converted", converted)]),
-        })
+        }
     }
 }
 
+#[cfg(test)]
 impl ConvertForm {
-    /// The form the measurement job reads a machine's convert on, of no
-    /// model: gate, up and down at about a catalog expert's size, stored as
-    /// Q4_K and resident as `backend` keeps it; none on a backend with no
-    /// convert, which streams nothing. A streamed estimate prices a record's
-    /// landing by its bytes at this form's rate
-    /// ([`Self::stored_byte_seconds`]).
+    /// A three-plane Q4_K fixture using the backend's resident layout.
     pub(crate) fn reference(backend: seismic::BackendName) -> Result<Option<Self>, ExecutorCostsError> {
-        let convert = seismic::generated::native_implementation_for_backend::<routed_land::Entry>(backend)
-            .map_err(|cause| failed("routed_land")(&cause))?;
-        if convert.is_none() {
+        if !backend.streams_experts() {
             return Ok(None);
         }
         let source = Element::named("gguf_q4_k").expect("the registry names Q4_K's stored form");
@@ -222,18 +213,6 @@ impl ConvertForm {
         // staging and records of down are `[hidden, features]`.
         let down = RecordTensor { matrix: [tensor.matrix[1], tensor.matrix[0]], ..tensor };
         Ok(Some(Self { record: RecordTensors { gate: Some(tensor), up: tensor, down } }))
-    }
-
-    /// `record_seconds`, this form's convert of a record, over its stored
-    /// bytes.
-    pub(crate) fn stored_byte_seconds(&self, record_seconds: f64) -> Result<f64, ExecutorCostsError> {
-        let bytes = self
-            .record
-            .iter()
-            .map(|(_, tensor)| tensor.stored_bytes())
-            .sum::<Result<u64, _>>()
-            .map_err(|cause| failed("the reference convert form")(&cause))?;
-        Ok(record_seconds / bytes as f64)
     }
 }
 
@@ -257,127 +236,36 @@ impl RecordStore<PointKey> for Remeasure<'_> {
     }
 }
 
-/// One landing launch's graph (`routed_land`): the first `converted`
-/// entries of its landing list, staging record `i` into record `i`, both
-/// zero and in the device's own memory, every entry landed and the step's
-/// file slot answered before it, so it waits for no host.
+/// Measure the complete conversion of one contiguous group. Device-local
+/// staging isolates conversion from the transfer, which has its own price.
+/// The file-landing ticket is single-use and cannot be replayed as a probe.
 fn convert_point(
     charges: &seismic::Charges,
-    kernel: &NativeKernel<routed_land::Entry>,
+    kernels: RecordTensors<&MeasurementKernel<repack_weight::Entry>>,
     form: &ConvertForm,
     converted: u64,
 ) -> Result<Point, ExecutorCostsError> {
     let error = failed("convert point");
-    let records = converted.max(1);
-    let sequence = 1;
-    let shared = |extents: &[u64], set: &[(u64, i32)]| {
-        let tensor = Tensor::shared(charges, Element::i32(), extents).map_err(|cause| error(&cause))?;
-        for &(index, value) in set {
-            tensor.store_release(4 * index, u32::from_ne_bytes(value.to_ne_bytes())).map_err(|cause| error(&cause))?;
-        }
-        Ok::<_, ExecutorCostsError>(tensor)
+    let zeros = |(element, extents): (Element, [u64; 3])| {
+        Tensor::zeros(charges, element, &extents).map_err(|cause| error(&cause))
     };
-    // The step, its file slot of one choice requested and answered, and its
-    // landing list of `converted` entries.
-    let table = magnitude_kernels::SlotTable::file(1, 1);
-    let slot = table.lane(sequence as u64, 0);
-    let file = [(slot + constants::SLOT_REQUEST, sequence), (slot + constants::SLOT_ANSWER, sequence)];
-    let landing = [(constants::LANDING_HEAD, sequence), (constants::LANDING_HEAD + 1, converted as i32)]
-        .into_iter()
-        .chain((0..records).flat_map(|entry| {
-            let at = magnitude_kernels::constants::LANDING_ENTRY(entry);
-            [(at + constants::LANDING_FROM, entry as i32), (at + constants::LANDING_TO, entry as i32)]
-        }))
-        .collect::<Vec<_>>();
-    let mut graph = charges.device().native_graph();
-    let mut port = |element, extents: &[u64]| graph.port(element, extents).map_err(|cause| error(&cause));
-    let step = port(Element::i32(), &[constants::STEP_WORDS])?;
-    let mut file_port = port(Element::i32(), &table.extents())?;
-    let mut sources = port(Element::i32(), &[constants::SOURCE_ROWS, 1, 1])?;
-    let policy = port(Element::i32(), &[constants::POLICY_WORDS])?;
-    let mut list = port(Element::i32(), &[magnitude_kernels::constants::LANDING_ENTRY(records)])?;
-    let grid = port(Element::i32(), &[3])?;
-    // An up-only record's gate views hold no record, in its up's form.
-    let RecordTensors { gate, up, down } = form.record;
-    let tensors = [(gate.unwrap_or(up), if gate.is_some() { records } else { 0 }), (up, records), (down, records)];
-    // The staging and the records of each tensor, in the tensors' own forms
-    // and extents the bank lays them out in (`RecordTensor`).
-    let [staging_gate, staging_up, staging_down] = tensors.map(|(tensor, held)| {
-        let (element, extents) = tensor.stored_tensor(held);
-        port(element, &extents)
-    });
-    let [gate_records, up_records, down_records] = tensors.map(|(tensor, held)| {
-        let (element, extents) = tensor.resident_tensor(held);
-        port(element, &extents)
-    });
-    let staging = [staging_gate?, staging_up?, staging_down?];
-    let [mut gate_records, mut up_records, mut down_records] = [gate_records?, up_records?, down_records?];
-    // The launch parks, as the load's does: its park node is bound answered
-    // below, as every word it awaits already holds its answer.
-    let [_, hidden] = up.matrix;
-    let empty_routes = port(Element::i32(), &[0, 1])?;
-    let empty_weights = port(Element::f32(), &[0, 1])?;
-    let empty_norm = port(Element::bf16(), &[0, hidden])?;
-    let mut empty_site = port(Element::i32(), &[0, 0])?;
-    let mut empty_site_rows = port(Element::f32(), &[0, constants::VERIFY_ROWS, hidden])?;
-    let park = land_launch(
-        &mut graph,
-        kernel,
-        &[] as &[(&str, u64)],
-        routed_land::WorkflowArgs {
-            step: step.tensor().into(),
-            file: file_port.tensor_mut().into(),
-            sources: sources.tensor_mut().into(),
-            policy: policy.tensor().into(),
-            landing: list.tensor_mut().into(),
-            staging_gate: staging[0].tensor().into(),
-            staging_up: staging[1].tensor().into(),
-            staging_down: staging[2].tensor().into(),
-            gate: gate_records.tensor_mut().into(),
-            up: up_records.tensor_mut().into(),
-            down: down_records.tensor_mut().into(),
-            grid: grid.tensor().into(),
-            routes: empty_routes.tensor().into(),
-            weights: empty_weights.tensor().into(),
-            normalized: empty_norm.tensor().into(),
-            site: empty_site.tensor_mut().into(),
-            site_rows: empty_site_rows.tensor_mut().into(),
-        },
-        &policy,
-    )
-    .map_err(|cause| error(&cause))?;
-    let mut bound = vec![
-        (step, shared(&[constants::STEP_WORDS], &[(constants::STEP_LOW, sequence)])?),
-        (file_port, shared(&table.extents(), &file)?),
-        (sources, shared(&[constants::SOURCE_ROWS, 1, 1], &[])?),
-        (policy, shared(&[constants::POLICY_WORDS], &[])?),
-        (list, shared(&[magnitude_kernels::constants::LANDING_ENTRY(records)], &landing)?),
-        // The grid the route writes of a step that requested: every group,
-        // where the bank places.
-        (grid, shared(&[3], &[(0, crate::planning::Placer::Bank.land_groups()), (1, 1), (2, 1)])?),
-        (empty_routes, Tensor::zeros(&charges, Element::i32(), &[0, 1]).map_err(|cause| error(&cause))?),
-        (empty_weights, Tensor::zeros(&charges, Element::f32(), &[0, 1]).map_err(|cause| error(&cause))?),
-        (empty_norm, Tensor::zeros(&charges, Element::bf16(), &[0, hidden]).map_err(|cause| error(&cause))?),
-        (empty_site, Tensor::zeros(&charges, Element::i32(), &[0, 0]).map_err(|cause| error(&cause))?),
-        (empty_site_rows, Tensor::zeros(&charges, Element::f32(), &[0, constants::VERIFY_ROWS, hidden]).map_err(|cause| error(&cause))?),
-    ];
-    let zeros = |(element, extents): (Element, [u64; 3])| Tensor::zeros(charges, element, &extents).map_err(|cause| error(&cause));
-    for ((staging, records), (tensor, held)) in staging.into_iter().zip([gate_records, up_records, down_records]).zip(tensors) {
-        bound.push((staging, zeros(tensor.stored_tensor(held))?));
-        bound.push((records, zeros(tensor.resident_tensor(held))?));
+    let mut batch = charges.device().measurement_batch();
+    for (tensor, kernel) in form.record.zip(kernels) {
+        let source = zeros(tensor.stored_tensor(converted))?;
+        let mut destination = zeros(tensor.resident_tensor(converted))?;
+        batch.enqueue(
+            kernel,
+            &repack_weight::Args { source: &source, destination: &mut destination },
+            &Default::default(),
+        ).map_err(|cause| error(&cause))?;
     }
-    let plan = graph.seal().map_err(|cause| error(&cause))?;
-    let mut bindings = plan.bindings();
-    for (port, tensor) in &bound {
-        bindings.set(charges, port, tensor).map_err(|cause| error(&cause))?;
-    }
-    bindings.set_answered(park).map_err(|cause| error(&cause))?;
-    plan.point(charges, bindings, GraphTiming::Device).map(Point::Graph).map_err(|cause| error(&cause))
+    // The cost line prices a complete record, including all its planes.
+    batch.into_measurement(charges, GraphTiming::Device, 1).map_err(|cause| error(&cause))
 }
 
 /// The convert's ceiling on an executor, per bank group: a record of the
 /// group's form converted from the device's own memory into it, the
-/// slope's seconds through landing launches of one record and of
+/// slope's seconds through conversion batches of one record and of
 /// [`CONVERTED_RECORDS`], each timed by the measurement job on the device
 /// at its sustained clock and kept in the record store, so a form is
 /// measured once per executor. It holds wherever
@@ -401,7 +289,7 @@ impl ConvertCosts {
     ) -> Result<Self, CeilingError> {
         let identity = executor_identity(topology, executor)?;
         let [one, most] = [1, CONVERTED_RECORDS].map(|converted| {
-            let key = form.key(&identity, executor.backend(), executor.forms_tensor_operations(), converted)?;
+            let key = form.key(&identity, executor.backend(), executor.forms_tensor_operations(), converted);
             let timing = match store.load(&key)? {
                 Some(Record::Measured(timing)) => timing,
                 Some(Record::Unobtainable { reason }) => return Err(CeilingError::Unobtainable { count: converted, reason }),
@@ -425,7 +313,7 @@ impl ConvertCosts {
         match Self::stored(topology, executor, form, store) {
             Ok(costs) => super::Priced::Measured(costs),
             Err(CeilingError::Unrecorded { .. } | CeilingError::Flat { .. }) => {
-                super::Priced::Pending(super::PendingPrices::standing(super::PointRequest::Convert(form)))
+                super::Priced::Pending(super::PendingPrices::load(super::PointRequest::Convert(form)))
             }
             Err(error) => super::Priced::Unavailable(error.to_string()),
         }
@@ -486,7 +374,7 @@ impl ConvertCosts {
 }
 
 impl ConvertForm {
-    /// Peak memory demand of [`Self::measure`] across one landing launch at
+    /// Peak memory demand of [`Self::measure`] across one conversion batch at
     /// [`CONVERTED_RECORDS`], rounded to `granularity` (the backend's native
     /// allocation granularity, `>= 1`), so a caller beside a live bank can
     /// pre-claim its room via [`crate::memory::ledger::DeviceLedgers::claim_measurement`].
@@ -494,14 +382,9 @@ impl ConvertForm {
         let error = failed("convert measure demand");
         let granularity = granularity.max(1);
         let round = |bytes: u64| bytes.next_multiple_of(granularity);
-        let records = CONVERTED_RECORDS;
-        let RecordTensors { gate, up, down } = self.record;
-        let tensors = [(gate.unwrap_or(up), if gate.is_some() { records } else { 0 }), (up, records), (down, records)];
+        let held = CONVERTED_RECORDS;
         let mut device = 0u64;
-        for (tensor, held) in tensors {
-            if held == 0 {
-                continue;
-            }
+        for tensor in self.record {
             let (stored_el, stored_ext) = tensor.stored_tensor(held);
             let stored_bytes = stored_el.canonical_byte_len(&stored_ext).map_err(|cause| error(&cause))?;
             let (resident_el, resident_ext) = tensor.resident_tensor(held);
@@ -511,24 +394,14 @@ impl ConvertForm {
                 .and_then(|total| total.checked_add(round(resident_bytes)))
                 .ok_or_else(|| error(&"convert demand overflows u64"))?;
         }
-        let table = magnitude_kernels::SlotTable::file(1, 1);
-        let file_words: u64 = table.extents().iter().product();
-        let shared_words = constants::STEP_WORDS
-            + file_words
-            + constants::SOURCE_ROWS
-            + constants::POLICY_WORDS
-            + magnitude_kernels::constants::LANDING_ENTRY(records)
-            + 3;
         Ok(crate::memory::ClaimDemand {
             device,
-            shared: round(4 * shared_words),
             ..crate::memory::ClaimDemand::default()
         })
     }
 
-    /// Measure the form's points in the measurement job (`walks`): landing
-    /// launches of one record and of [`CONVERTED_RECORDS`], consuming the
-    /// kernel formed on the job's worker pool.
+    /// Measure one record and [`CONVERTED_RECORDS`] in separate batches.
+    /// The job's worker pool has already formed every plane's kernel.
     pub(super) fn measure(&self, walks: &mut Walks<'_, '_>) -> Result<(), ExecutorCostsError> {
         walks.bounded();
         let (device, charges) = (walks.device(), walks.charges());
@@ -542,7 +415,7 @@ impl ConvertForm {
         let mut all_measured = true;
         let mut last_key = None;
         for converted in [1, CONVERTED_RECORDS] {
-            let key = self.key(&walks.identity(), device.backend(), device.info().forms_tensor_operations(), converted)?;
+            let key = self.key(&walks.identity(), device.backend(), device.info().forms_tensor_operations(), converted);
             last_key = Some(key.clone());
             all_measured &= walks.time_convert_in(key, self, target, move |kernel| {
                 convert_point(charges, kernel, self, converted)
@@ -565,7 +438,7 @@ impl ConvertForm {
 /// storage in place into device memory: a prompt fill's tier copy): the
 /// fewest whose reads reach the link's rate, `⌈R_link / r_block⌉`, from a
 /// copy of [`TIER_COPY_PROBE`] on one block (`r_block`) and on a list's
-/// whole grid (`magnitude_kernels::LIST_BLOCKS`; `R_link`: the link, every
+/// whole grid (`TransferList::BLOCKS`; `R_link`: the link, every
 /// block's reads in flight). More blocks move no faster and
 /// take the SMs compute beside them needs: a 59 MB copy on 512 blocks hid
 /// 2% of itself under the 35B's expert pass on an RTX 3090, on 2 blocks 78%,
@@ -788,45 +661,54 @@ impl From<StoreError> for TierCopyError {
 
 impl TierCopyCosts {
     fn formation() -> Formation<routed_copy::Entry> {
-        let (records, bytes) = TIER_COPY_PROBE;
-        Formation::new(
-            routed_copy::native_entry_with(routed_copy::Elements { U: Element::bool() }),
-            &[("S", records), ("D", records), ("L", records), ("N", 1), ("K", bytes)],
-        )
-    }
-
-    fn key(identity: &seismic::Identity, backend: seismic::BackendName, tensor_ops: bool, blocks: u32) -> Result<PointKey, ExecutorCostsError> {
-        let (records, bytes) = TIER_COPY_PROBE;
-        Ok(PointKey {
-            subject: seismic::PointSubject::executor(identity),
-            kernels: vec![Self::formation().identity(backend, tensor_ops)?],
-            configuration: named(&[("tier_copy", 1), ("records", records), ("bytes", bytes), SCHEMA]),
-            point: named(&[("blocks", u64::from(blocks))]),
+        Formation::new(routed_copy::Spec {
+            u: Element::u32(),
+            precision: PrecisionContract::Exact,
         })
     }
 
+    fn key(
+        identity: &seismic::Identity,
+        backend: seismic::BackendName,
+        tensor_ops: bool,
+        blocks: u32,
+    ) -> PointKey {
+        let (records, bytes) = TIER_COPY_PROBE;
+        PointKey {
+            subject: seismic::PointSubject::executor(identity),
+            kernels: vec![Self::formation().identity(backend, tensor_ops)],
+            configuration: named(&[("tier_copy", 1), ("records", records), ("bytes", bytes), SCHEMA]),
+            point: named(&[("blocks", u64::from(blocks))]),
+        }
+    }
+
     fn stall_formation() -> Formation<dense_output::Entry> {
-        let (h, f) = STALL_GEMV_PROBE;
-        Formation::new(
-            dense_output::native_entry_with(dense_output::Elements {
-                A: Element::bf16(),
-                DW: Element::bf16(),
-            }),
-            &[("H", h), ("SN", 1), ("IN", 0), ("F", f), ("DS", 0), ("DB", 0)],
-        )
+        Formation::new(dense_output::Spec {
+            a: Element::bf16(),
+            dw: Element::bf16(),
+            has_inject: false,
+            has_down_scale: false,
+            has_down_bound: false,
+            precision: PrecisionContract::default(),
+        })
     }
 
     /// The stall probe's key: a read-only decode GEMV (`dense_output`) over
     /// [`STALL_GEMV_PROBE`] bf16 weights in device memory, each run its own
     /// submission, `beside` an H2D transfer-queue copy.
-    fn stall_key(identity: &seismic::Identity, backend: seismic::BackendName, tensor_ops: bool, beside: Beside) -> Result<PointKey, ExecutorCostsError> {
+    fn stall_key(
+        identity: &seismic::Identity,
+        backend: seismic::BackendName,
+        tensor_ops: bool,
+        beside: Beside,
+    ) -> PointKey {
         let (h, f) = STALL_GEMV_PROBE;
-        Ok(PointKey {
+        PointKey {
             subject: seismic::PointSubject::executor(identity),
-            kernels: vec![Self::stall_formation().identity(backend, tensor_ops)?],
+            kernels: vec![Self::stall_formation().identity(backend, tensor_ops)],
             configuration: named(&[("copy_stall", 2), ("rows", h), ("cols", f), SCHEMA]),
             point: named(&[("beside_copy", beside.point())]),
-        })
+        }
     }
 
     /// A transfer-queue batch's key: `records` of the probe's records
@@ -880,26 +762,20 @@ impl TierCopyCosts {
     }
 
     fn routed_zerocopy_formation(element: Element) -> Formation<routed_gate_up::Entry> {
-        let (k, h, f) = ROUTED_ZC_PROBE;
-        Formation::new(
-            routed_gate_up::native_entry_with(routed_gate_up::Elements {
-                A: Element::bf16(),
-                EGW: element,
-                EUW: element,
-            }),
-            &[
-                ("M", 1),
-                ("H", h),
-                ("E", 1),
-                ("K", k),
-                ("F", f),
-                ("GS", 0),
-                ("US", 0),
-                ("XS", constants::SOURCE_ROWS),
-                ("TR", k),
-                ("LB", 0),
-            ],
-        )
+        Formation::new(routed_gate_up::Spec {
+            act: routed_gate_up::GluActivation::Silu,
+            glu_limit: None,
+            gate_cap: None,
+            up_cap: None,
+            a: Element::bf16(),
+            egw: element,
+            euw: element,
+            has_tier_gate: true,
+            has_tier_up: true,
+            has_gate_scale: false,
+            has_up_scale: false,
+            precision: PrecisionContract::default(),
+        })
     }
 
     /// Key for the routed quantized zero-copy link probe (`routed_gate_up`
@@ -910,14 +786,14 @@ impl TierCopyCosts {
         backend: seismic::BackendName,
         tensor_ops: bool,
         element: Element,
-    ) -> Result<PointKey, ExecutorCostsError> {
+    ) -> PointKey {
         let (k, h, f) = ROUTED_ZC_PROBE;
-        Ok(PointKey {
+        PointKey {
             subject: seismic::PointSubject::executor(identity),
-            kernels: vec![Self::routed_zerocopy_formation(element).identity(backend, tensor_ops)?],
+            kernels: vec![Self::routed_zerocopy_formation(element).identity(backend, tensor_ops)],
             configuration: named(&[("routed_zerocopy", 1), ("selected", k), ("hidden", h), ("features", f), SCHEMA]),
             point: named(&[("rows", 1)]),
-        })
+        }
     }
 
     /// Total quantized host-mapped weight bytes read by one [`ROUTED_ZC_PROBE`]
@@ -942,71 +818,24 @@ impl TierCopyCosts {
         }
     }
 
-    /// Measured SM-staging seconds-per-byte over the host-device link: prefers
-    /// the measured routed zero-copy probe (`routed_zerocopy_byte_seconds`),
-    /// falling back to the measured GPU-SM bulk copy probe (`whole_seconds` over
-    /// `TIER_COPY_PROBE`), or `None` if neither is positive/finite.
-    pub fn sm_stage_byte_seconds(&self) -> Option<f64> {
-        if let Some(measured) = self.routed_zerocopy_byte_seconds {
-            if measured.is_finite() && measured > 0.0 {
-                return Some(measured);
-            }
-        }
-        let probe_bytes = (TIER_COPY_PROBE.0 * TIER_COPY_PROBE.1) as f64;
-        if self.whole_seconds.is_finite() && self.whole_seconds > 0.0 && probe_bytes > 0.0 {
-            Some(self.whole_seconds / probe_bytes)
-        } else {
-            None
-        }
-    }
-
-    /// Effective zero-copy seconds-per-byte for routed quantized experts over
-    /// the host-device link: the slower (larger s/B) of the measured routed
-    /// zero-copy kernel probe and `fallback_s_per_byte` (from `ExpertLines`),
-    /// so bulk contiguous BF16 link rates never overstate gathered quantized
-    /// zero-copy throughput.
-    pub fn effective_zerocopy_byte_seconds(&self, fallback_s_per_byte: f64) -> f64 {
-        match self.routed_zerocopy_byte_seconds {
-            Some(measured) if measured.is_finite() && measured > 0.0 => {
-                if fallback_s_per_byte.is_finite() && fallback_s_per_byte > 0.0 {
-                    measured.max(fallback_s_per_byte)
-                } else {
-                    measured
-                }
-            }
-            _ => fallback_s_per_byte,
-        }
-    }
-
-    /// Effective aggregate `HostRam` read seconds-per-byte (`1 / B_joint`)
-    /// under concurrent `DMA ∥ CPU` traffic: the measured concurrent probe
-    /// value when available (clamped below at `host_memory_byte_seconds`, since
-    /// concurrent traffic cannot exceed uncontended `HostRam` bandwidth), or
-    /// the conservative analytical fallback `host_memory_byte_seconds` when not
-    /// yet probed.
-    pub fn joint_host_byte_seconds(&self, host_memory_byte_seconds: f64) -> f64 {
-        self.concurrent_host_byte_seconds
-            .map_or(host_memory_byte_seconds, |measured| measured.max(host_memory_byte_seconds))
-    }
-
     /// The costs on `executor` that `store`'s records give, measuring and
     /// forming nothing; why there are none: a load copies on a list's whole
     /// grid until the job has measured them.
     pub fn stored(topology: &DeviceTopology, executor: &Executor, store: &dyn RecordStore<PointKey>) -> Result<Self, TierCopyError> {
         let (backend, tensor_ops, identity) = (executor.backend(), executor.forms_tensor_operations(), executor_identity(topology, executor)?);
-        let grid = magnitude_kernels::LIST_BLOCKS;
+        let grid = TransferList::BLOCKS;
         let timing = |key: PointKey, point: TierCopyPoint| match store.load(&key)? {
-            Some(Record::Measured(timing)) => Ok(timing),
+            Some(Record::Measured(timing)) => Ok(timing.timing),
             Some(Record::Unobtainable { reason }) => Err(TierCopyError::Unobtainable { point, reason }),
             None => Err(TierCopyError::Unrecorded { point }),
         };
         let median = |key: PointKey, point: TierCopyPoint| timing(key, point).map(|timing| timing.median);
-        let [one, whole] = [1, grid].map(|blocks| median(Self::key(&identity, backend, tensor_ops, blocks)?, TierCopyPoint::Copy { blocks }));
+        let [one, whole] = [1, grid].map(|blocks| median(Self::key(&identity, backend, tensor_ops, blocks), TierCopyPoint::Copy { blocks }));
         let [one, whole] = [one?, whole?];
         // A block's rate against the link's, `R_link / r_block`, is the one
         // block's time over the whole grid's.
         let blocks = (one / whole).ceil().clamp(1., f64::from(grid)) as u32;
-        let [alone, beside] = [Beside::Alone, Beside::Copy].map(|beside| timing(Self::stall_key(&identity, backend, tensor_ops, beside)?, beside.named()));
+        let [alone, beside] = [Beside::Alone, Beside::Copy].map(|beside| timing(Self::stall_key(&identity, backend, tensor_ops, beside), beside.named()));
         let (alone, beside) = (alone?, beside?);
         // The work beside a copy takes at least its time alone. Faster beside
         // it within the timings' intervals, a copy stalls nothing the probe
@@ -1049,7 +878,7 @@ impl TierCopyCosts {
         let routed_zerocopy_byte_seconds = match super::executor_costs::chain_element(backend) {
             Some(element) => {
                 let zc_seconds = median(
-                    Self::routed_zerocopy_key(&identity, backend, tensor_ops, element)?,
+                    Self::routed_zerocopy_key(&identity, backend, tensor_ops, element),
                     TierCopyPoint::RoutedZeroCopy,
                 )?;
                 let zc_bytes = Self::routed_zerocopy_bytes(element)? as f64;
@@ -1087,7 +916,7 @@ impl TierCopyCosts {
                 | TierCopyError::Transfer(_)
                 | TierCopyError::ConcurrentHostRead { .. }
                 | TierCopyError::RoutedZeroCopy { .. },
-            ) => super::Priced::Pending(super::PendingPrices::load(super::PointRequest::TierCopy)),
+            ) => super::Priced::Pending(super::PendingPrices::standing(super::PointRequest::TierCopy)),
             Err(error) => super::Priced::Unavailable(error.to_string()),
         }
     }
@@ -1112,15 +941,17 @@ impl TierCopyCosts {
         let probe = records * bytes;
         let (h, f) = STALL_GEMV_PROBE;
         let gemv_weights = h * f * 2;
-        let small = h * 4 + f * 2 + 4 + h * 4;
+        // Residual, product, row index and output are separate allocations.
+        let activations = 2 * round(h * 4) + round(f * 2) + round(4);
         // Routed quantized zero-copy probe (~151 MiB Q4_K in shared host memory
         // + ~19 MiB resident dummy slot in device memory, conservative 1 B/param bound).
         let (zc_k, zc_h, zc_f) = ROUTED_ZC_PROBE;
-        let zc_shared = 2 * zc_k * zc_h * zc_f;
-        let zc_device = 2 * zc_h * zc_f + zc_k * zc_f * 2;
+        let zc_shared = 2 * round(zc_k * zc_h * zc_f);
+        let zc_device = 2 * round(zc_h * zc_f) + round(zc_k * zc_f * 2)
+            + round(zc_h * 2) + 2 * round(zc_k * 4);
         crate::memory::ClaimDemand {
-            device: (round(probe) + round(gemv_weights) + round(small)).max(round(zc_device)),
-            shared: round(probe).max(round(zc_shared)),
+            device: (round(probe) + round(gemv_weights) + activations).max(zc_device),
+            shared: round(probe).max(zc_shared),
             ..crate::memory::ClaimDemand::default()
         }
     }
@@ -1139,9 +970,9 @@ impl TierCopyCosts {
         let remeasuring_transfer = matches!(initial, Err(TierCopyError::Transfer(_)));
         let remeasuring_stall = matches!(initial, Err(TierCopyError::FasterBeside { .. }));
         let remeasure = Remeasure(store);
-        let formed = OnceCell::<Result<NativeKernel<routed_copy::Entry>, ExecutorCostsError>>::new();
-        for blocks in [1, magnitude_kernels::LIST_BLOCKS] {
-            let key = Self::key(&walks.identity(), device.backend(), device.info().forms_tensor_operations(), blocks)?;
+        let formed = OnceCell::<Result<MeasurementKernel<routed_copy::Entry>, ExecutorCostsError>>::new();
+        for blocks in [1, TransferList::BLOCKS] {
+            let key = Self::key(&walks.identity(), device.backend(), device.info().forms_tensor_operations(), blocks);
             let formed = &formed;
             walks.time(key, true, move || {
                 let kernel = formed
@@ -1185,17 +1016,17 @@ impl TierCopyCosts {
         }
         // The device's read-only GEMV work queued alone, then beside a copy the
         // transfer queue runs throughout its timing.
-        let stall_formed = OnceCell::<Result<NativeKernel<dense_output::Entry>, ExecutorCostsError>>::new();
+        let stall_formed = OnceCell::<Result<MeasurementKernel<dense_output::Entry>, ExecutorCostsError>>::new();
         let stall_store: &dyn RecordStore<PointKey> = if remeasuring_stall { &remeasure } else { store };
         let mut all_stall_measured = true;
         let mut last_stall_key = None;
         for beside in [Beside::Alone, Beside::Copy] {
-            let key = Self::stall_key(&walks.identity(), device.backend(), device.info().forms_tensor_operations(), beside)?;
+            let key = Self::stall_key(&walks.identity(), device.backend(), device.info().forms_tensor_operations(), beside);
             last_stall_key = Some(key.clone());
             let stall_formed = &stall_formed;
             let point = move || {
                 let kernel = stall_formed
-                    .get_or_init(|| Self::stall_formation().form(device, None))
+                    .get_or_init(|| Self::stall_formation().form(device, Some((1, 1))))
                     .as_ref()
                     .map_err(|error| Unformed::Never(error.clone()))?;
                 stall_gemv_point(charges, kernel).map_err(Unformed::Now)
@@ -1258,6 +1089,8 @@ impl TierCopyCosts {
                 }
             }
         }
+        // The claim covers the larger of the transfer and routed phases.
+        drop((copied, into));
         // Measure true routed quantized zero-copy throughput over the link
         // using `routed_gate_up` reading `Q4_K` gate+up slabs from host-mapped
         // shared memory (`TierCopyPoint::RoutedZeroCopy`).
@@ -1269,11 +1102,11 @@ impl TierCopyCosts {
                 device.backend(),
                 device.info().forms_tensor_operations(),
                 element,
-            )?;
-            let zc_formed = OnceCell::<Result<NativeKernel<routed_gate_up::Entry>, ExecutorCostsError>>::new();
+            );
+            let zc_formed = OnceCell::<Result<MeasurementKernel<routed_gate_up::Entry>, ExecutorCostsError>>::new();
             let measured = walks.time_in(key.clone(), true, zc_store, move || {
                 let kernel = zc_formed
-                    .get_or_init(|| Self::routed_zerocopy_formation(element).form(device, None))
+                    .get_or_init(|| Self::routed_zerocopy_formation(element).form(device, Some((1, 1))))
                     .as_ref()
                     .map_err(|error| Unformed::Never(error.clone()))?;
                 routed_zerocopy_point(charges, kernel, element).map_err(Unformed::Now)
@@ -1301,9 +1134,18 @@ impl TierCopyCosts {
     /// `max(2, 1 + ⌈λ / (b · s)⌉)` ([`Self::transfer`]). A due copy then
     /// waits behind at most that many records.
     pub fn depth(&self, bytes: u64) -> usize {
-        let record = self.transfer.transfer_seconds(bytes as f64);
+        Self::queue_depth(self.transfer, bytes)
+    }
+
+    /// Write-back latency and bandwidth are measured in the reverse direction.
+    pub(crate) fn back_depth(&self, bytes: u64) -> usize {
+        Self::queue_depth(self.back, bytes)
+    }
+
+    fn queue_depth(line: ReadLine, bytes: u64) -> usize {
+        let record = line.transfer_seconds(bytes as f64);
         assert!(record > 0., "a record of {bytes} bytes crosses the transfer queue in no time");
-        (1 + (self.transfer.latency_seconds() / record).ceil() as usize).max(2)
+        (1 + (line.latency_seconds() / record).ceil() as usize).max(2)
     }
 }
 
@@ -1483,103 +1325,73 @@ impl Work for TransferBatches<'_> {
 /// A copy of [`TIER_COPY_PROBE`]'s records from host-shared memory, read in
 /// place over the link as a tier's records are, into device memory on
 /// `blocks` blocks, its list staged in device memory as the copy reads it.
-fn tier_copy_point(charges: &seismic::Charges, kernel: &NativeKernel<routed_copy::Entry>, blocks: u32) -> Result<Point, ExecutorCostsError> {
+fn tier_copy_point(charges: &seismic::Charges, kernel: &MeasurementKernel<routed_copy::Entry>, blocks: u32) -> Result<Point, ExecutorCostsError> {
     let error = failed("tier copy point");
     let (records, bytes) = TIER_COPY_PROBE;
-    let byte = Element::bool();
-    let shape = [records, 1, bytes];
-    let sequence = 1i32;
-    let step = magnitude_kernels::step_words(sequence as u64, 0);
-    let words = magnitude_kernels::constants::LIST_ENTRY(records);
-    let mut list = vec![0i32; words as usize];
-    list[constants::LIST_SEQUENCE as usize] = sequence;
-    list[constants::LIST_COUNT as usize] = records as i32;
-    for entry in 0..records {
-        let at = magnitude_kernels::constants::LIST_ENTRY(entry) as usize;
-        list[at + constants::LIST_FROM as usize] = entry as i32;
-        list[at + constants::LIST_TO as usize] = entry as i32;
+    let words = bytes / 4;
+    let shape = [records, 1, words];
+    let source = Tensor::shared(charges, Element::u32(), &shape).map_err(|cause| error(&cause))?;
+    let destination = Tensor::zeros(charges, Element::u32(), &shape).map_err(|cause| error(&cause))?;
+    let count = u32::try_from(records).map_err(|cause| error(&cause))?;
+    let indices = (0..count).flat_map(u32::to_le_bytes).collect::<Vec<_>>();
+    let list = Tensor::from_host(charges, Element::u32(), &[records], &indices).map_err(|cause| error(&cause))?;
+    let device = charges.device();
+
+    // Factor each record into independent rows and contiguous words. Rebinding
+    // a dense view changes no bytes. Test the compiler's resolved grid, since
+    // rows may be tiled or grouped and a row count is not a CTA count.
+    // Only the exact requested grid is ever submitted or priced.
+    let target = u64::from(blocks);
+    for exponent in 0..=words.ilog2() {
+        let rows = 1u64 << exponent;
+        let shape = [records, rows, words / rows];
+        let src = source.reshape(&shape).map_err(|cause| error(&cause))?;
+        let mut dst = destination.reshape(&shape).map_err(|cause| error(&cause))?;
+        let args = routed_copy::Args {
+            source: &src,
+            list_epoch: 1,
+            step_epoch: 1,
+            list_count: count,
+            list_from: CertifiedTensor::host(&list),
+            list_to: CertifiedTensor::host(&list),
+            destination: &mut dst,
+        };
+        let mut batch = device.measurement_batch();
+        batch.enqueue(kernel, &args, &Default::default()).map_err(|cause| error(&cause))?;
+        let grid = {
+            let mut launches = batch.launches();
+            let (Some(launch), None) = (launches.next(), launches.next()) else {
+                return Err(error(&"a tier copy must be a single launch"));
+            };
+            launch.grid
+        };
+        if let seismic::kernel::ResolvedGrid::Direct(grid) = grid {
+            if grid.into_iter().product::<u64>() == target {
+                return batch.into_measurement(charges, GraphTiming::Device, 1).map_err(|cause| error(&cause));
+            }
+        }
     }
-    let i32_bytes = |values: &[i32]| values.iter().flat_map(|word| word.to_le_bytes()).collect::<Vec<_>>();
-    let tensors = [
-        // Host memory the device reads in place over the link, as a tier's.
-        Tensor::shared(charges, byte, &shape).map_err(|cause| error(&cause))?,
-        Tensor::from_host(charges, Element::i32(), &[words], &i32_bytes(&list)).map_err(|cause| error(&cause))?,
-        Tensor::from_host(charges, Element::i32(), &[constants::STEP_WORDS], &i32_bytes(&step)).map_err(|cause| error(&cause))?,
-        Tensor::zeros(charges, byte, &shape).map_err(|cause| error(&cause))?,
-        Tensor::from_host(charges, Element::i32(), &[3], &i32_bytes(&[blocks as i32, 1, 1])).map_err(|cause| error(&cause))?,
-    ];
-    let mut graph = charges.device().native_graph();
-    let mut ports = Vec::with_capacity(tensors.len());
-    for tensor in &tensors {
-        ports.push(graph.port(tensor.element(), &tensor.extents()).map_err(|cause| error(&cause))?);
-    }
-    let [source_port, list_port, step_port, destination_port, grid_port] = &mut ports[..] else {
-        unreachable!("five ports");
-    };
-    graph
-        .enqueue(
-            kernel,
-            routed_copy::WorkflowArgs {
-                source: source_port.tensor().into(),
-                list: list_port.tensor().into(),
-                step: step_port.tensor().into(),
-                destination: destination_port.tensor_mut().into(),
-                grid: grid_port.tensor().into(),
-            },
-        )
-        .map_err(|cause| error(&cause))?;
-    let plan = graph.seal().map_err(|cause| error(&cause))?;
-    let mut bindings = plan.bindings();
-    for (port, tensor) in ports.iter().zip(&tensors) {
-        bindings.set(charges, port, tensor).map_err(|cause| error(&cause))?;
-    }
-    plan.point(charges, bindings, GraphTiming::Device).map(Point::Graph).map_err(|cause| error(&cause))
+    Err(error(&format!("the compiled copy cannot issue {blocks} blocks for {records} records of {bytes} bytes")))
 }
 
 /// A read-only decode GEMV (`dense_output`) over [`STALL_GEMV_PROBE`] bf16
 /// weights in device memory, submitted as its own queued run so concurrent
 /// H2D copies measure real decode-GEMV interference rather than VRAM-write
 /// contention.
-fn stall_gemv_point(charges: &seismic::Charges, kernel: &NativeKernel<dense_output::Entry>) -> Result<Point, ExecutorCostsError> {
+fn stall_gemv_point(charges: &seismic::Charges, kernel: &MeasurementKernel<dense_output::Entry>) -> Result<Point, ExecutorCostsError> {
     let error = failed("stall gemv point");
     let (h, f) = STALL_GEMV_PROBE;
-    let tensors = [
-        Tensor::zeros(charges, Element::f32(), &[1, h]).map_err(|cause| error(&cause))?,
-        Tensor::zeros(charges, Element::f32(), &[1, 0]).map_err(|cause| error(&cause))?,
-        Tensor::zeros(charges, Element::bf16(), &[1, f]).map_err(|cause| error(&cause))?,
-        Tensor::zeros(charges, Element::bf16(), &[h, f]).map_err(|cause| error(&cause))?,
-        Tensor::from_host(charges, Element::i32(), &[1], &0i32.to_le_bytes()).map_err(|cause| error(&cause))?,
-        Tensor::zeros(charges, Element::f32(), &[0]).map_err(|cause| error(&cause))?,
-        Tensor::zeros(charges, Element::f32(), &[0]).map_err(|cause| error(&cause))?,
-    ];
-    let mut graph = charges.device().native_graph();
-    let mut ports = Vec::with_capacity(tensors.len());
-    for tensor in &tensors {
-        ports.push(graph.port(tensor.element(), &tensor.extents()).map_err(|cause| error(&cause))?);
-    }
-    let [residual_port, inject_port, product_port, weight_port, rows_port, scale_port, bound_port] = &mut ports[..] else {
-        unreachable!("seven ports");
+    let zeros = |element, shape: &[u64]| Tensor::zeros(charges, element, shape).map_err(|cause| error(&cause));
+    let mut case = OutputCase {
+        residual: zeros(Element::f32(), &[1, 1, h])?,
+        product: zeros(Element::bf16(), &[1, f])?,
+        down: zeros(Element::bf16(), &[h, f])?,
+        out_rows: every_row(charges, 1)?,
+        out: zeros(Element::f32(), &[1, 1, h])?,
     };
-    graph
-        .enqueue(
-            kernel,
-            dense_output::WorkflowArgs {
-                residual: residual_port.tensor().into(),
-                inject: inject_port.tensor().into(),
-                product: product_port.tensor().into(),
-                down_weight: weight_port.tensor().into(),
-                out_rows: rows_port.tensor().into(),
-                down_scale: scale_port.tensor().into(),
-                down_bound: bound_port.tensor().into(),
-            },
-        )
-        .map_err(|cause| error(&cause))?;
-    let plan = graph.seal().map_err(|cause| error(&cause))?;
-    let mut bindings = plan.bindings();
-    for (port, tensor) in ports.iter().zip(&tensors) {
-        bindings.set(charges, port, tensor).map_err(|cause| error(&cause))?;
-    }
-    plan.point(charges, bindings, GraphTiming::Queued).map(Point::Graph).map_err(|cause| error(&cause))
+    let mut batch = charges.device().measurement_batch();
+    case.enqueue(&mut batch, kernel).map_err(|cause| error(&cause))?;
+    batch.into_measurement(charges, GraphTiming::Queued, 1).map_err(|cause| error(&cause))
 }
 
 /// A single-row `routed_gate_up` pass reading [`ROUTED_ZC_PROBE`] distinct
@@ -1588,88 +1400,43 @@ fn stall_gemv_point(charges: &seismic::Charges, kernel: &NativeKernel<dense_outp
 /// quantized zero-copy throughput on the link.
 fn routed_zerocopy_point(
     charges: &seismic::Charges,
-    kernel: &NativeKernel<routed_gate_up::Entry>,
+    kernel: &MeasurementKernel<routed_gate_up::Entry>,
     element: Element,
 ) -> Result<Point, ExecutorCostsError> {
     let error = failed("routed zero-copy point");
     let (k, h, f) = ROUTED_ZC_PROBE;
-    let k_usize = usize::try_from(k).map_err(|cause| error(&cause))?;
-    let i32_bytes = |values: &[i32]| values.iter().flat_map(|word| word.to_le_bytes()).collect::<Vec<_>>();
-    let routes_words: Vec<i32> = (0..k_usize as i32).collect();
-    // Negative sources `-2 - slot` direct `routed_gate_up` to read every choice
-    // from `tier_gate[slot]` and `tier_up[slot]` in host-mapped shared memory.
-    let tier_records: Vec<i32> = (0..k_usize as i32).map(|slot| -2 - slot).collect();
-    let sources_words = magnitude_kernels::source_words(&tier_records, &vec![-1; k_usize]);
+    let choices = u32::try_from(k).map_err(|cause| error(&cause))?;
+    let routes = (0..choices).flat_map(u32::to_le_bytes).collect::<Vec<_>>();
+    // ExpertSlot::Absent occupies -1. The next k negative codes name
+    // every tier slot once, so every choice reads a distinct host record.
+    let sources = (0..choices).flat_map(|i| (u32::MAX - 1 - i).to_le_bytes()).collect::<Vec<_>>();
     let normalized = Tensor::zeros(charges, Element::bf16(), &[1, h]).map_err(|cause| error(&cause))?;
-    let routes = Tensor::from_host(charges, Element::i32(), &[1, k], &i32_bytes(&routes_words)).map_err(|cause| error(&cause))?;
-    let sources = Tensor::from_host(
-        charges,
-        Element::i32(),
-        &[constants::SOURCE_ROWS, 1, k],
-        &i32_bytes(&sources_words),
-    )
-    .map_err(|cause| error(&cause))?;
+    let routes = Tensor::from_host(charges, Element::u32(), &[1, k], &routes).map_err(|cause| error(&cause))?;
+    let sources = Tensor::from_host(charges, Element::i32(), &[1, k], &sources).map_err(|cause| error(&cause))?;
     let expert_gate = Tensor::zeros(charges, element, &[1, f, h]).map_err(|cause| error(&cause))?;
     let expert_up = Tensor::zeros(charges, element, &[1, f, h]).map_err(|cause| error(&cause))?;
     let tier_gate = Tensor::shared(charges, element, &[k, f, h]).map_err(|cause| error(&cause))?;
     let tier_up = Tensor::shared(charges, element, &[k, f, h]).map_err(|cause| error(&cause))?;
-    let gate_scale = Tensor::zeros(charges, Element::f32(), &[0]).map_err(|cause| error(&cause))?;
-    let up_scale = Tensor::zeros(charges, Element::f32(), &[0]).map_err(|cause| error(&cause))?;
-    let tensors = [
-        normalized,
-        routes,
-        sources,
-        expert_gate,
-        expert_up,
-        tier_gate,
-        tier_up,
-        gate_scale,
-        up_scale,
-    ];
-    let mut graph = charges.device().native_graph();
-    let mut ports = Vec::with_capacity(tensors.len());
-    for tensor in &tensors {
-        ports.push(graph.port(tensor.element(), &tensor.extents()).map_err(|cause| error(&cause))?);
-    }
-    let [
-        normalized_port,
-        routes_port,
-        sources_port,
-        expert_gate_port,
-        expert_up_port,
-        tier_gate_port,
-        tier_up_port,
-        gate_scale_port,
-        up_scale_port,
-    ] = &ports[..]
-    else {
-        unreachable!("nine ports");
+    let mut product = Tensor::zeros(charges, Element::bf16(), &[1, k, f]).map_err(|cause| error(&cause))?;
+    let args = routed_gate_up::Args {
+        normalized: &normalized,
+        routes: CertifiedTensor::host(&routes),
+        sources: CertifiedTensor::host(&sources),
+        expert_gate: &expert_gate,
+        expert_up: &expert_up,
+        tier_gate: Some(&tier_gate),
+        tier_up: Some(&tier_up),
+        gate_scale: None,
+        up_scale: None,
+        product: &mut product,
     };
-    let glu_limit = crate::operators::glu_limit(routes_port.tensor(), None);
-    let _product = graph
-        .enqueue(
-            kernel,
-            routed_gate_up::WorkflowArgs {
-                normalized: normalized_port.tensor().into(),
-                routes: routes_port.tensor().into(),
-                sources: sources_port.tensor().into(),
-                expert_gate: expert_gate_port.tensor().into(),
-                expert_up: expert_up_port.tensor().into(),
-                tier_gate: tier_gate_port.tensor().into(),
-                tier_up: tier_up_port.tensor().into(),
-                activation: 0i32.into(),
-                gate_scale: gate_scale_port.tensor().into(),
-                up_scale: up_scale_port.tensor().into(),
-                glu_limit: (&glu_limit).into(),
-            },
-        )
+    let mut encoded = routed_gate_up::Entry::bind_args(&args, None);
+    // No scale arrays are present to supply the logical route bound.
+    encoded.push_dim("E", k);
+    let mut batch = charges.device().measurement_batch();
+    batch.enqueue_encoded(kernel, &encoded)
         .map_err(|cause| error(&cause))?;
-    let plan = graph.seal().map_err(|cause| error(&cause))?;
-    let mut bindings = plan.bindings();
-    for (port, tensor) in ports.iter().zip(&tensors) {
-        bindings.set(charges, port, tensor).map_err(|cause| error(&cause))?;
-    }
-    plan.point(charges, bindings, GraphTiming::Device).map(Point::Graph).map_err(|cause| error(&cause))
+    batch.into_measurement(charges, GraphTiming::Device, 1).map_err(|cause| error(&cause))
 }
 
 /// The value `store` records measured at `key`, none while unrecorded. The
@@ -1704,7 +1471,8 @@ impl GraphMemory {
         PointKey {
             subject: seismic::PointSubject::executor(identity),
             kernels: Vec::new(),
-            configuration: named(&[("graph_memory", 1)]),
+            // CUDA revision 2 stores upper bounds from joint granule intervals.
+            configuration: named(&[("graph_memory", if identity.backend == seismic::BackendName::Cuda { 2 } else { 1 })]),
             point: named(&[(term, 1)]),
         }
     }
@@ -1725,13 +1493,19 @@ impl GraphMemory {
         let Some(values) = values else {
             return Ok(None);
         };
+        // The record store represents points as f64. Do not reinterpret
+        // an invalid or incomplete measurement as a zero-byte charge.
+        if !values.iter().all(|&v| (0.0..=9_007_199_254_740_992.0).contains(&v) && v.fract() == 0.0) {
+            return Ok(None);
+        }
         let values = values.into_iter().map(|value| value as u64).collect::<Vec<_>>();
-        Ok(Some(match (backend, values.as_slice()) {
+        let cost = match (backend, values.as_slice()) {
             (seismic::BackendName::Cuda, &[graph, launch, granule]) => seismic::GraphCost::Pooled { graph, launch, granule },
             (seismic::BackendName::Vulkan, &[launch, chunk]) => seismic::GraphCost::Chunked { launch, chunk },
             (seismic::BackendName::Cpu | seismic::BackendName::Metal, &[]) => seismic::GraphCost::None,
             (backend, _) => unreachable!("{backend:?}'s graph memory holds its terms"),
-        }))
+        };
+        Ok(cost.applies_to(backend).then_some(cost))
     }
 
     /// Record what `device`, opened with its backend's measurement, holds.
@@ -1740,12 +1514,14 @@ impl GraphMemory {
         let values = match device.graph_cost() {
             seismic::GraphCost::Pooled { graph, launch, granule } => vec![graph, launch, granule],
             seismic::GraphCost::Chunked { launch, chunk } => vec![launch, chunk],
+            // A witnessed attempt belongs only to this live context.
+            seismic::GraphCost::CudaObserved { .. } => return Ok(()),
             seismic::GraphCost::None => Vec::new(),
         };
         let error = failed("graph memory record");
         for (term, value) in Self::terms(device.backend()).iter().zip(values) {
             let timing = Timing { median: value as f64, interval: None, samples: 1 };
-            store.store(&Self::key(&identity, term), &Record::Measured(timing)).map_err(|cause| error(&cause))?;
+            store.store(&Self::key(&identity, term), &Record::Measured(timing.into())).map_err(|cause| error(&cause))?;
         }
         Ok(())
     }
@@ -1871,7 +1647,7 @@ impl VolumeCosts {
         });
         for (term, at, value) in points.chain(lone).chain(ranges) {
             let timing = Timing { median: value, interval: None, samples: 1 };
-            store.store(&Self::key(topology, file, urgent, schema, term, &at)?, &Record::Measured(timing)).map_err(|cause| error(&cause))?;
+            store.store(&Self::key(topology, file, urgent, schema, term, &at)?, &Record::Measured(timing.into())).map_err(|cause| error(&cause))?;
         }
         Ok(())
     }
@@ -2066,7 +1842,7 @@ impl Work for StorageReads<'_> {
 /// record form and extents, nothing of a model's weights, so a site of any
 /// model of this form reads the same lines. Every extent of a site derives
 /// from it (`experts::SiteShape::of`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct CpuForm {
     pub(crate) record: RecordTensors<RecordTensor>,
     pub(crate) choices: u64,
@@ -2081,10 +1857,8 @@ pub struct CpuForm {
     /// Whether online `rht256` input-basis rotation is active.
     #[serde(default)]
     pub(crate) input_basis: bool,
-    /// The site table's slots, and the choices of the decode form's widest
-    /// launch it holds.
+    /// Worker cells available for concurrent requests of this form.
     pub(crate) flight: u64,
-    pub(crate) widest: u64,
 }
 
 /// A CPU site's pool on this executor, a requested point: the workers it
@@ -2092,20 +1866,17 @@ pub struct CpuForm {
 /// job on records of the form, so no load times the CPU; a load opens its
 /// pool at the stored workers, or the machine's widest, and its site stays
 /// off (`SiteLines::Pending`) until the lines are stored.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct CpuCosts {
+    /// Preferred width of this layer alone.
     pub workers: usize,
-    pub lines: magnitude_cost_model::CpuLines,
+    /// Actual timing at every placement the load can use.
+    pub lines: std::sync::Arc<std::collections::BTreeMap<usize, magnitude_cost_model::CpuLines>>,
 }
 
 impl CpuForm {
-    /// The site the measurement job reads a machine's CPU lines on, of no
-    /// model: the reference convert's record (`ConvertForm::reference`), a
-    /// decode row's 8 choices of a layer's 256 experts, expanding by the
-    /// fused routed activation, a served load's steps in flight; none on a
-    /// backend that streams nothing. A streamed estimate prices a sited
-    /// miss's record at this form's lines scaled by its bytes
-    /// ([`Self::lines_of`]).
+    /// Representative site for measurement and admission fixtures.
+    #[cfg(test)]
     pub(crate) fn reference(backend: seismic::BackendName) -> Result<Option<Self>, ExecutorCostsError> {
         const CHOICES: u64 = 8;
         Ok(ConvertForm::reference(backend)?.map(|convert| Self {
@@ -2117,68 +1888,11 @@ impl CpuForm {
             expert_output_norm: None,
             input_basis: false,
             flight: crate::planning::FlightDepth::PIPELINED.steps(1),
-            widest: CHOICES * magnitude_kernels::constants::VERIFY_ROWS,
         }))
     }
 
-    /// `lines`, this form's site, for a record of `record_bytes` resident
-    /// bytes and `record` tensors: scaled by the larger of the byte ratio
-    /// (memory-bandwidth Roofline) and the per-quant-weighted element ratio
-    /// (compute/dequantization Roofline via [`seismic::cpu::relative_element_time`],
-    /// so formats slower per element than the reference `Q4_K` site are never
-    /// optimistically priced at `Q4_K` speed), with the handshake preserved.
-    pub(crate) fn lines_of_record(
-        &self,
-        lines: magnitude_cost_model::CpuLines,
-        record_bytes: u64,
-        record: &RecordTensors<RecordTensor>,
-    ) -> Result<magnitude_cost_model::CpuLines, ExecutorCostsError> {
-        let ref_element = self.record.up.resident.id();
-        let weighted_elements: f64 = record
-            .iter()
-            .map(|(_, tensor)| {
-                let elems = tensor.matrix[0].saturating_mul(tensor.matrix[1]) as f64;
-                elems * seismic::cpu::relative_element_time(tensor.resident.id(), ref_element)
-            })
-            .sum();
-        self.lines_of_weighted(lines, record_bytes, weighted_elements)
-    }
-
-    fn lines_of_weighted(
-        &self,
-        lines: magnitude_cost_model::CpuLines,
-        record_bytes: u64,
-        weighted_elements: f64,
-    ) -> Result<magnitude_cost_model::CpuLines, ExecutorCostsError> {
-        use magnitude_cost_model::{Nanoseconds, RowCost};
-        let bytes = self
-            .record
-            .iter()
-            .map(|(_, tensor)| tensor.record_bytes())
-            .sum::<Result<u64, _>>()
-            .map_err(|cause| failed("the reference site form")(&cause))?;
-        let elements: u64 = self
-            .record
-            .iter()
-            .map(|(_, tensor)| tensor.matrix[0].saturating_mul(tensor.matrix[1]))
-            .sum();
-        let byte_ratio = record_bytes as f64 / bytes as f64;
-        let compute_ratio = if elements > 0 && weighted_elements > 0.0 {
-            weighted_elements / elements as f64
-        } else {
-            0.0
-        };
-        let ratio = byte_ratio.max(compute_ratio);
-        let scale = |line: Nanoseconds| Nanoseconds::of(line.get() * 1e-9 * ratio).map_err(|cause| failed("a sited record's line")(&cause));
-        let row = match lines.expert.row {
-            RowCost::Measured(row) => RowCost::Measured(scale(row)?),
-            RowCost::AtMost(row) => RowCost::AtMost(scale(row)?),
-        };
-        Ok(magnitude_cost_model::CpuLines { expert: magnitude_cost_model::RowLine { one: scale(lines.expert.one)?, row }, handshake: lines.handshake })
-    }
-
     /// The form of a site over `binding`, expanding as `form`.
-    pub(crate) fn of(binding: &BankBinding, form: crate::native::SiteForm) -> Self {
+    pub(crate) fn of(binding: &BankBinding, form: crate::experts::SiteForm) -> Self {
         Self {
             record: binding.record,
             choices: binding.selected,
@@ -2187,30 +1901,37 @@ impl CpuForm {
             limit: form.limit,
             expert_output_norm: form.expert_output_norm,
             input_basis: form.input_basis,
-            flight: binding.words.site().slots(),
-            widest: binding.words.choices,
+            flight: binding.words.sites,
         }
     }
 
-    fn key(&self, topology: &DeviceTopology, term: &str) -> PointKey {
+    pub(super) fn key(&self, topology: &DeviceTopology, executor: &Executor, workers: usize, term: &str) -> PointKey {
         let mut configuration = named(&[
             ("cpu_site", 1),
-            ("rows", magnitude_kernels::constants::VERIFY_ROWS),
+            ("workers", workers as u64),
+            ("rows", VERIFY_ROWS),
             ("choices", self.choices),
             ("experts", self.experts),
             ("hidden", self.record.down.matrix[0]),
             ("features", self.record.up.matrix[0]),
             ("function", u64::from(self.function as u32)),
             ("flight", self.flight),
-            ("widest", self.widest),
             ("threads", topology.host().processors.quota().get() as u64),
         ]);
         configuration.insert(format!("tier_{:?}", seismic::cpu::Tier::detected()), 1);
-        configuration.insert(format!("cpu_lib_{}", seismic::cpu::VERSION), 1);
-        // A clamped site's limit as its word; an unclamped site's key is
-        // the one it had before sites clamped.
-        if self.limit.is_some() {
-            configuration.insert("limit".to_owned(), crate::operators::glu_limit_word(self.limit));
+        let node = crate::experts::Machine::site_node(topology, executor);
+        configuration.insert(format!("cpu_site_node_{node:?}"), 1);
+        configuration.insert(format!("cpu_site_{}", super::SiteRequest::site_build()), 1);
+        // Site cost depends on the same staged values as the projection.
+        match self.limit {
+            None => {}
+            Some(magnitude_family_contracts::GluLimit::Clamp(cap)) => {
+                configuration.insert("limit".to_owned(), cap.bits_f32());
+            }
+            Some(magnitude_family_contracts::GluLimit::Softcap { gate_cap, up_cap }) => {
+                configuration.insert("gate_cap".to_owned(), gate_cap.bits_f32());
+                configuration.insert("up_cap".to_owned(), up_cap.bits_f32());
+            }
         }
         if let Some(eps) = self.expert_output_norm {
             configuration.insert("expert_output_norm".to_owned(), u64::from(eps));
@@ -2232,69 +1953,66 @@ impl CpuForm {
 }
 
 impl CpuCosts {
-    /// What `store` records of `form`'s site on `topology`'s host; none until
-    /// the job measured it.
+    /// A pool serving multiple forms must fit the widest winning team.
+    /// The read engine can further cap it at opening.
+    pub(crate) fn shared_width<'a>(forms: impl Iterator<Item = &'a Self>) -> Option<usize> {
+        forms.map(|costs| costs.workers).max()
+    }
+
+    /// A form is ready only when the pool the load can actually
+    /// open has prices. The worker preference is published last.
     pub(super) fn stored(
         topology: &DeviceTopology,
-        _executor: &Executor,
+        executor: &Executor,
         form: &CpuForm,
         store: &dyn RecordStore<PointKey>,
     ) -> Result<Option<Self>, ExecutorCostsError> {
         use magnitude_cost_model::{CpuLines, Nanoseconds, RowCost, RowLine};
         let error = failed("CPU site record");
-        let term = |term: &str| measured(store, &form.key(topology, term), "CPU site record");
-        let (workers, one, handshake) = (term("workers")?, term("one")?, term("handshake")?);
-        let (exact, at_most) = (term("row")?, term("row_at_most")?);
-        let (Some(workers), Some(one), Some(handshake)) = (workers, one, handshake) else {
-            return Ok(None);
-        };
+        let term = |workers, term: &str| measured(store, &form.key(topology, executor, workers, term), "CPU site record");
+        let Some(workers) = term(0, "workers")? else { return Ok(None) };
         let ns = |value: f64| Nanoseconds::of(value).map_err(|cause| error(&cause));
-        let row = match (exact, at_most) {
-            (Some(row), _) => RowCost::Measured(ns(row)?),
-            (None, Some(row)) => RowCost::AtMost(ns(row)?),
-            (None, None) => return Ok(None),
-        };
-        let lines = CpuLines { expert: RowLine { one: ns(one)?, row }, handshake: ns(handshake)? };
-        Ok(Some(Self { workers: workers as usize, lines }))
-    }
-
-    /// [`Self::stored`] in its [`Priced`] state, owning the mapping from an
-    /// unrecorded site to [`PointRequest::CpuSite`].
-    pub(super) fn priced(
-        topology: &DeviceTopology,
-        executor: &Executor,
-        form: &CpuForm,
-        store: &dyn RecordStore<PointKey>,
-    ) -> super::Priced<Self> {
-        match Self::stored(topology, executor, form, store) {
-            Ok(Some(costs)) => super::Priced::Measured(costs),
-            Ok(None) => super::Priced::Pending(super::PendingPrices::standing(super::PointRequest::CpuSite(form.clone()))),
-            Err(error) => super::Priced::Unavailable(error.to_string()),
+        let mut lines = std::collections::BTreeMap::new();
+        for placement in crate::experts::Machine::site_machine(topology, executor).candidates() {
+            let width = placement.count();
+            let (Some(one), Some(handshake)) = (term(width, "one")?, term(width, "handshake")?) else {
+                return Ok(None);
+            };
+            let row = match term(width, "row")? {
+                Some(row) => RowCost::Measured(ns(row)?),
+                None => match term(width, "row_at_most")? {
+                    Some(row) => RowCost::AtMost(ns(row)?),
+                    None => return Ok(None),
+                },
+            };
+            lines.insert(width, CpuLines { expert: RowLine { one: ns(one)?, row }, handshake: ns(handshake)? });
         }
+        if workers != workers as usize as f64 || !lines.contains_key(&(workers as usize)) {
+            return Err(error(&"preferred worker count is not an available placement"));
+        }
+        Ok(Some(Self { workers: workers as usize, lines: std::sync::Arc::new(lines) }))
     }
 
-    /// Size `form`'s pool and measure its lines in the job, stored.
     pub(super) fn measure(charges: &seismic::Charges, form: &CpuForm, store: &dyn RecordStore<PointKey>) -> Result<(), ExecutorCostsError> {
         use magnitude_cost_model::RowCost;
         let error = failed("CPU site");
-        let topology = charges.device().topology().clone();
-        let (workers, lines) = crate::experts::measure_cpu_site(charges, form).map_err(|cause| error(&cause))?;
-        let seconds = |nanoseconds: f64| nanoseconds * 1e-9;
-        let (row, row_term) = match lines.expert.row {
-            RowCost::Measured(row) => (row, "row"),
-            RowCost::AtMost(row) => (row, "row_at_most"),
-        };
-        let terms = [
-            ("workers", workers as f64),
-            ("one", seconds(lines.expert.one.get())),
-            ("handshake", seconds(lines.handshake.get())),
-            (row_term, seconds(row.get())),
-        ];
-        for (term, value) in terms {
+        let device = charges.device();
+        let costs = crate::experts::measure_cpu_site(charges, form).map_err(|cause| error(&cause))?;
+        let put = |width, term, value| {
             let timing = Timing { median: value, interval: None, samples: 1 };
-            store.store(&form.key(&topology, term), &Record::Measured(timing)).map_err(|cause| error(&cause))?;
+            store.store(&form.key(device.topology(), device.info(), width, term), &Record::Measured(timing.into()))
+                .map_err(|cause| error(&cause))
+        };
+        for (&width, lines) in costs.lines.iter() {
+            let (row, row_term) = match lines.expert.row {
+                RowCost::Measured(row) => (row, "row"),
+                RowCost::AtMost(row) => (row, "row_at_most"),
+            };
+            put(width, "one", lines.expert.one.get() * 1e-9)?;
+            put(width, "handshake", lines.handshake.get() * 1e-9)?;
+            put(width, row_term, row.get() * 1e-9)?;
         }
-        Ok(())
+        put(0, "workers", costs.workers as f64)
     }
 }
 
@@ -2541,28 +2259,8 @@ impl MemoryCosts {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use magnitude_kernels::entries::routed_list_grid;
     use seismic::measure::{Attempt, Measure, Outcome, Stop};
-
-    /// A reference record's seconds price its stored bytes.
-    /// A sited record's CPU lines are the reference site's in proportion to
-    /// the bytes it reads, its handshake as the reference measured it.
-    #[test]
-    fn a_sited_record_reads_at_the_reference_site_by_its_bytes() {
-        use magnitude_cost_model::{CpuLines, Nanoseconds, RowCost, RowLine};
-        let form = CpuForm::reference(seismic::BackendName::Cuda).unwrap().unwrap();
-        let bytes = form.record.iter().map(|(_, tensor)| tensor.record_bytes().unwrap()).sum::<u64>();
-        let ns = |value: f64| Nanoseconds::of(value * 1e-9).unwrap();
-        let lines = CpuLines { expert: RowLine { one: ns(100_000.), row: RowCost::Measured(ns(10_000.)) }, handshake: ns(30_000.) };
-        assert_eq!(form.lines_of_weighted(lines, bytes, 0.0).unwrap(), lines);
-        let twice = CpuLines { expert: RowLine { one: ns(200_000.), row: RowCost::Measured(ns(20_000.)) }, handshake: ns(30_000.) };
-        assert_eq!(form.lines_of_weighted(lines, 2 * bytes, 0.0).unwrap(), twice);
-        let ref_elems: u64 = form.record.iter().map(|(_, t)| t.matrix[0] * t.matrix[1]).sum();
-        assert_eq!(form.lines_of_weighted(lines, bytes / 2, ref_elems as f64).unwrap(), lines);
-        // Same-representation record preserves exact lines; a 2× slower compute-weighted
-        // element count scales the site time by 2× even when record_bytes is smaller.
-        assert_eq!(form.lines_of_record(lines, bytes, &form.record).unwrap(), lines);
-        assert_eq!(form.lines_of_weighted(lines, bytes / 2, 2.0 * ref_elems as f64).unwrap(), twice);
-    }
 
     /// A sweep's words are the span's, each written by the reader whose
     /// share it is: the shares tile the span in order whatever the reader
@@ -2588,16 +2286,20 @@ mod tests {
         assert_eq!(costs(90e-6).depth(3_000_000), 2);
         assert_eq!(costs(0.).depth(3_000_000), 2, "always keeps at least one queued behind the running transfer");
         assert_eq!(costs(300e-6).depth(3_000_000), 3);
+        let mut asymmetric = costs(90e-6);
+        asymmetric.back = costs(300e-6).back;
+        assert_eq!(asymmetric.depth(3_000_000), 2);
+        assert_eq!(asymmetric.back_depth(3_000_000), 3);
     }
 
     #[test]
-    fn the_reference_convert_prices_a_stored_byte() {
+    fn conversion_fixture_uses_three_packed_q4k_planes() {
         assert_eq!(ConvertForm::reference(seismic::BackendName::Cpu).unwrap(), None, "the CPU streams nothing");
         let form = ConvertForm::reference(seismic::BackendName::Cuda).unwrap().unwrap();
         // Three matrices of 512 x 2048 Q4_K weights, half a byte each and
         // its blocks' scales.
-        let bytes = 1. / form.stored_byte_seconds(1.).unwrap();
-        assert!((3. * 512. * 1024.) < bytes && bytes < (3. * 512. * 2048.), "{bytes}");
+        let bytes: u64 = form.record.iter().map(|(_, tensor)| tensor.stored_bytes().unwrap()).sum();
+        assert_eq!(bytes, 3 * 512 * 2048 / 256 * 144);
     }
     use seismic::Measurer;
 
@@ -2614,7 +2316,8 @@ mod tests {
             let unrecorded = GraphMemory::stored(device.topology(), device.info(), &store).unwrap();
             GraphMemory::record(&device, &store).unwrap();
             let recorded = GraphMemory::stored(device.topology(), device.info(), &store).unwrap();
-            assert_eq!(recorded, Some(device.graph_cost()));
+            let expected = crate::platform::GraphPricing::Measured(device.graph_cost()).recorded();
+            assert_eq!(recorded, expected);
             assert!(matches!(unrecorded, None | Some(seismic::GraphCost::None)), "{unrecorded:?}");
         }
     }
@@ -2636,7 +2339,7 @@ mod tests {
             let device = crate::test_support::open_backend(&devices, backend)
                 .unwrap_or_else(|error| panic!("an available {backend:?} executor opens: {error}"));
             let store = seismic::measure::HeldStore::default();
-            let mut measurer = Measurer::new(crate::SEARCH_SETTINGS.error_rate, crate::MIN_SAMPLE_SECONDS);
+            let mut measurer = Measurer::new(crate::MEASUREMENT_ERROR_RATE, crate::MIN_SAMPLE_SECONDS);
             let deadline = super::super::requests::JobDeadlines::new(std::time::Instant::now(), std::time::Duration::from_secs(30));
             let requests = super::super::Outstanding { standing: Vec::new(), loads: vec![super::super::requests::PointRequest::TierCopy] };
             super::super::requests::measure(&mut measurer, &seismic::Charges::tally(&device), &store, &requests, deadline, &mut |_| Attempt::Proceed, &mut |_, _| ()).unwrap();
@@ -2644,6 +2347,91 @@ mod tests {
             let rate = 1. / costs.link_byte_seconds();
             eprintln!("{backend:?}: link ceiling {:.2} GB/s on {} blocks, a copy stalls {:.0}% of the work beside it", rate / 1e9, costs.blocks, costs.stall_share * 100.);
             assert!(rate > 5e9, "{backend:?}: {rate} bytes a second");
+        }
+    }
+
+    /// The seed probe must use the device-staged indices within the same
+    /// submission, so a host readback cannot hide a missing dependency.
+    fn seed_copy_batch(
+        charges: &seismic::Charges,
+        list_grid: &MeasurementKernel<routed_list_grid::Entry>,
+        copy: &MeasurementKernel<routed_copy::Entry>,
+        args: routed_copy::Args<'_>,
+    ) -> Result<seismic::kernel::MeasurementBatch, Unformed<String>> {
+        let shape = args.list_from.tensor.extents();
+        let indices = || Tensor::zeros(charges, Element::u32(), shape)
+            .map_err(|cause| Unformed::Now(cause.to_string()));
+        let mut staged_from = indices()?;
+        let mut staged_to = indices()?;
+        let blocks = [TransferList::BLOCKS, 0, 0].into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>();
+        let mut grid = Tensor::from_host(charges, Element::u32(), &[3], &blocks)
+            .map_err(|cause| Unformed::Now(cause.to_string()))?;
+        let mut batch = charges.device().measurement_batch();
+        {
+            let stage = routed_list_grid::Args {
+                list_epoch: args.list_epoch,
+                step_epoch: args.step_epoch,
+                list_count: args.list_count,
+                list_from: args.list_from,
+                list_to: args.list_to,
+                staged_from: &mut staged_from,
+                staged_to: &mut staged_to,
+                grid: &mut grid,
+            };
+            let mut encoded = routed_list_grid::Entry::bind_args(&stage, None);
+            encoded.push_dim("S", args.source.extents()[0]);
+            encoded.push_dim("D", args.destination.extents()[0]);
+            batch.enqueue_encoded(list_grid, &encoded)
+                .map_err(|cause| Unformed::Now(cause.to_string()))?;
+        }
+        batch.enqueue(copy, &routed_copy::Args {
+            source: args.source,
+            list_epoch: args.list_epoch,
+            step_epoch: args.step_epoch,
+            list_count: args.list_count,
+            list_from: CertifiedTensor::host(&staged_from),
+            list_to: CertifiedTensor::host(&staged_to),
+            destination: args.destination,
+        }, &Default::default()).map_err(|cause| Unformed::Now(cause.to_string()))?;
+        Ok(batch)
+    }
+
+    #[test]
+    fn seed_copy_consumes_staged_indices_in_one_submission() {
+        let device = crate::test_support::open_backend(
+            &seismic::Devices::discover(&[]).unwrap(), seismic::BackendName::Cpu,
+        ).unwrap();
+        let charges = seismic::Charges::tally(&device);
+        let copy = TierCopyCosts::formation().form(&device, None).unwrap();
+        let list_grid = Formation::<routed_list_grid::Entry>::new(routed_list_grid::Spec {
+            precision: PrecisionContract::Exact,
+        }).form(&device, None).unwrap();
+        let bytes = |words: &[u32]| words.iter().copied().flat_map(u32::to_le_bytes).collect::<Vec<_>>();
+        let tensor = |shape: &[u64], words: &[u32]| {
+            Tensor::from_host(&charges, Element::u32(), shape, &bytes(words)).unwrap()
+        };
+        let source = tensor(&[3, 2, 2], &[u32::MAX, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+        let from = tensor(&[3], &[2, 0, 1]);
+        let to = tensor(&[3], &[1, 1, 0]);
+        let mut destination = tensor(&[2, 2, 2], &[13; 8]);
+        for (epoch, count, expected) in [
+            (6, 3, [13; 8]),
+            (7, 1, [13, 13, 13, 13, 9, 10, 11, 12]),
+            (7, 2, [13, 13, 13, 13, u32::MAX, 2, 3, 4]),
+            (7, 3, [5, 6, 7, 8, u32::MAX, 2, 3, 4]),
+        ] {
+            let batch = seed_copy_batch(&charges, &list_grid, &copy, routed_copy::Args {
+                source: &source,
+                list_epoch: epoch,
+                step_epoch: 7,
+                list_count: count,
+                list_from: CertifiedTensor::host(&from),
+                list_to: CertifiedTensor::host(&to),
+                destination: &mut destination,
+            }).unwrap();
+            let point = batch.into_measurement(&charges, GraphTiming::Waited, 1).unwrap();
+            Work::submit(&point, 1).unwrap().wait().unwrap();
+            assert_eq!(destination.read_to_host().unwrap(), bytes(&expected));
         }
     }
 
@@ -2662,13 +2450,12 @@ mod tests {
             expert_output_norm: None,
             input_basis: false,
             flight: 4,
-            widest: 4 * magnitude_kernels::constants::VERIFY_ROWS,
         };
         let store = seismic::measure::HeldStore::default();
         assert_eq!(CpuCosts::stored(device.topology(), device.info(), &form, &store).unwrap(), None);
         CpuCosts::measure(&seismic::Charges::tally(&device), &form, &store).unwrap();
         let stored = CpuCosts::stored(device.topology(), device.info(), &form, &store).unwrap().expect("stored");
-        assert!(stored.workers > 0 && stored.lines.expert.one.get() > 0., "{stored:?}");
+        assert!(stored.workers > 0 && stored.lines[&stored.workers].expert.one.get() > 0., "{stored:?}");
     }
 
     /// A window's demand reads are the difference of its ends' sums, and
@@ -2690,119 +2477,70 @@ mod tests {
     }
 
     /// `routed_copy`'s device time at a prompt group's seed shape (Q4_K
-    /// records of 589,824 bytes, copied as bytes): the seed copy of 256
+    /// records of 589,824 bytes, copied as words): the seed copy of 256
     /// records into 512, each side the device's own memory or reserved
     /// device storage (a lent scratch's, the bank's records'), at a list for another step
     /// (copying nothing) and at 1, 16 and every entry, the list host-shared
-    /// as the bank holds it, the copy on the grid `routed_list_grid` writes
-    /// of its list, reading the list it stages, as a step launches it. It
-    /// prints them. A CUDA host's profile, run on one by name with
-    /// `--ignored`.
+    /// as the bank holds it. The copy reads the planes staged on device
+    /// by `routed_list_grid`. The shared epoch check suppresses stale work.
     #[test]
     #[ignore]
     fn the_seed_copy_at_a_prompt_groups_shape() {
-        use magnitude_kernels::{routed_copy, routed_list_grid};
         let device = crate::test_support::open_backend(&seismic::Devices::discover(&[]).expect("devices are discovered"), seismic::BackendName::Cuda)
             .expect("a CUDA device opens");
-        let byte = Element::bool();
         let per = 589_824u64;
-        let formation = Formation::new(routed_copy::native_entry_with(routed_copy::Elements { U: byte }), &[]);
+        let formation = TierCopyCosts::formation();
         let copy = formation.form(&device, None).unwrap();
-        let grid_formation = Formation::new(routed_list_grid::native_entry(), &[]);
+        let grid_formation = Formation::<routed_list_grid::Entry>::new(routed_list_grid::Spec { precision: PrecisionContract::Exact });
         let list_grid = grid_formation.form(&device, None).unwrap();
         let identity = executor_identity(device.topology(), device.info()).unwrap();
-        let error_rate = crate::SEARCH_SETTINGS.error_rate;
+        let error_rate = crate::MEASUREMENT_ERROR_RATE;
         let how = Measure { stop: Stop::Resolved { error_rate }, min_sample_seconds: crate::MIN_SAMPLE_SECONDS };
-        let step_words = magnitude_kernels::step_words(1, 0).iter().flat_map(|word| word.to_le_bytes()).collect::<Vec<_>>();
         let charges = seismic::Charges::tally(&device);
-        let step = Tensor::from_host(&charges, Element::i32(), &[constants::STEP_WORDS], &step_words).unwrap();
         let (sources, destinations) = (256u64, 512u64);
-        // Each side either the device's own memory or pooled as the bank's
-        // records are.
-        let tensor = |pooled: bool, records: u64| match pooled {
-            true => {
+        // Bind one physical slab of the pool. The contiguous copy entry
+        // cannot use a logical view that spans disjoint slab allocations.
+        let tensor = |pooled: bool, records: u64| {
+            let rows = u64::from(TransferList::BLOCKS);
+            let words = per / (4 * rows);
+            assert_eq!(4 * rows * words, per);
+            if pooled {
                 let contract = crate::planning::BankTier::Bank.contract_on(&device);
-                let pooled = crate::experts::pooled_records(&charges, contract, byte, &[1, per], records, records).unwrap();
-                (pooled.records.clone(), Some(pooled))
+                let regions = [seismic::SlabRegion { element: Element::u32(), row_shape: vec![rows, words] }];
+                let store = crate::experts::pooled_slabs(&charges, contract, records, records, &regions, 1).unwrap();
+                let index = store.add_slab(seismic::SlabFill::Zeroed).unwrap();
+                (store.slab_region(index, 0).unwrap().unwrap(), Some(store))
+            } else {
+                (Tensor::zeros(&charges, Element::u32(), &[records, rows, words]).unwrap(), None)
             }
-            false => (Tensor::zeros(&charges, byte, &[records, 1, per]).unwrap(), None),
         };
+        let indices = (0..sources as u32).flat_map(u32::to_le_bytes).collect::<Vec<_>>();
+        let mut list = Tensor::shared(&charges, Element::u32(), &[sources]).unwrap();
+        list.write_from_host(&indices).unwrap();
         for (source_pooled, destination_pooled) in [(false, true), (false, false), (true, false), (true, true)] {
             let (source, _source_store) = tensor(source_pooled, sources);
-            let (destination, _destination_store) = tensor(destination_pooled, destinations);
+            let (mut destination, _destination_store) = tensor(destination_pooled, destinations);
             let placed = |pooled: bool| if pooled { "pooled" } else { "device" };
             for (copied, sequence) in [(0u64, 0), (1, 1), (16, 1), (sources, 1)] {
-                let words = magnitude_kernels::constants::LIST_ENTRY(sources);
-                let mut list = vec![0i32; words as usize];
-                list[constants::LIST_SEQUENCE as usize] = sequence;
-                list[constants::LIST_COUNT as usize] = copied.max(1) as i32;
-                for entry in 0..copied.max(1) {
-                    let at = magnitude_kernels::constants::LIST_ENTRY(entry) as usize;
-                    list[at + constants::LIST_FROM as usize] = entry as i32;
-                    list[at + constants::LIST_TO as usize] = entry as i32;
-                }
-                let list_tensor = Tensor::shared(&charges, Element::i32(), &[words]).unwrap();
-                let bytes = list.iter().flat_map(|word| word.to_le_bytes()).collect::<Vec<_>>();
-                // SAFETY: no device work uses the list yet.
-                unsafe { list_tensor.write_shared(0, &bytes).unwrap() };
                 let point = || {
-                    let mut graph = device.native_graph();
-                    let port = |graph: &mut seismic::NativeGraph, element, extents: &[u64]| graph.port(element, extents);
-                    let source_port = port(&mut graph, byte, &[sources, 1, per]).map_err(|cause| Unformed::Now(cause.to_string()))?;
-                    let list_port = port(&mut graph, Element::i32(), &[words]).map_err(|cause| Unformed::Now(cause.to_string()))?;
-                    let step_port = port(&mut graph, Element::i32(), &[constants::STEP_WORDS]).map_err(|cause| Unformed::Now(cause.to_string()))?;
-                    let mut destination_port =
-                        port(&mut graph, byte, &[destinations, 1, per]).map_err(|cause| Unformed::Now(cause.to_string()))?;
-                    let mut grid_port = port(&mut graph, Element::i32(), &[3]).map_err(|cause| Unformed::Now(cause.to_string()))?;
-                    let mut staged_port = port(&mut graph, Element::i32(), &[words]).map_err(|cause| Unformed::Now(cause.to_string()))?;
-                    graph
-                        .enqueue(
-                            &list_grid,
-                            routed_list_grid::WorkflowArgs {
-                                list: list_port.tensor().into(),
-                                step: step_port.tensor().into(),
-                                grid: grid_port.tensor_mut().into(),
-                                staged: staged_port.tensor_mut().into(),
-                            },
-                        )
-                        .map_err(|cause| Unformed::Now(cause.to_string()))?;
-                    graph
-                        .enqueue(
-                            &copy,
-                            routed_copy::WorkflowArgs {
-                                source: source_port.tensor().into(),
-                                list: staged_port.tensor().into(),
-                                step: step_port.tensor().into(),
-                                destination: destination_port.tensor_mut().into(),
-                                grid: grid_port.tensor().into(),
-                            },
-                        )
-                        .map_err(|cause| Unformed::Now(cause.to_string()))?;
-                    let plan = graph.seal().map_err(|cause| Unformed::Now(cause.to_string()))?;
-                    let mut bindings = plan.bindings();
-                    // A seed copy's blocks, the grid's first word, which
-                    // its host writes (`ExpertBank::open`).
-                    let blocks = (magnitude_kernels::LIST_BLOCKS as i32).to_le_bytes().into_iter().chain([0; 8]).collect::<Vec<_>>();
-                    let grid = Tensor::from_host(&charges, Element::i32(), &[3], &blocks).map_err(|cause| Unformed::Now(cause.to_string()))?;
-                    let staged = Tensor::zeros(&charges, Element::i32(), &[words]).map_err(|cause| Unformed::Now(cause.to_string()))?;
-                    for (port, tensor) in [
-                        (&source_port, &source),
-                        (&list_port, &list_tensor),
-                        (&step_port, &step),
-                        (&destination_port, &destination),
-                        (&grid_port, &grid),
-                        (&staged_port, &staged),
-                    ] {
-                        bindings.set(&charges, port, tensor).map_err(|cause| Unformed::Now(cause.to_string()))?;
-                    }
-                    plan.point(&charges, bindings, GraphTiming::Device).map(Point::Graph).map_err(|cause| Unformed::Now(cause.to_string()))
+                    let listed = list.slice_leading(0, copied.max(1)).map_err(|cause| Unformed::Now(cause.to_string()))?;
+                    let batch = seed_copy_batch(&charges, &list_grid, &copy, routed_copy::Args {
+                        source: &source,
+                        list_epoch: sequence,
+                        step_epoch: 1,
+                        list_count: copied.max(1) as u32,
+                        list_from: CertifiedTensor::host(&listed),
+                        list_to: CertifiedTensor::host(&listed),
+                        destination: &mut destination,
+                    })?;
+                    batch.into_measurement(&charges, GraphTiming::Device, 1).map_err(|cause| Unformed::Now(cause.to_string()))
                 };
                 let tensor_ops = device.info().forms_tensor_operations();
                 let key = PointKey {
                     subject: seismic::PointSubject::executor(&identity),
                     kernels: vec![
-                        grid_formation.identity(device.backend(), tensor_ops).unwrap(),
-                        formation.identity(device.backend(), tensor_ops).unwrap(),
+                        grid_formation.identity(device.backend(), tensor_ops),
+                        formation.identity(device.backend(), tensor_ops),
                     ],
                     configuration: named(&[("S", sources), ("D", destinations)]),
                     point: named(&[("copied", copied)]),
@@ -2828,10 +2566,8 @@ mod tests {
         }
     }
 
-    /// The landing launch is measured as the measurement job builds it, on
-    /// every native backend the run selects with an available executor: its
-    /// graph is valid (the launch parks, its park bound answered) and its
-    /// convert rises with the records landed.
+    /// Every selected GPU runs the same plane batch as the measurement
+    /// job. The measured cost must rise with the number of records.
     #[test]
     fn the_reference_convert_is_measured_on_every_native_backend() {
         let devices = seismic::Devices::discover(&[]).unwrap();
@@ -2845,12 +2581,12 @@ mod tests {
         for &backend in &available {
             let device = crate::test_support::open_backend(&devices, backend)
                 .unwrap_or_else(|error| panic!("an available {backend:?} executor opens: {error}"));
-            let form = ConvertForm::reference(backend).unwrap().expect("a native backend lands");
+            let form = ConvertForm::reference(backend).unwrap().expect("a GPU with streaming support has a reference conversion");
             let records = std::env::temp_dir().join(format!("convert-line-{}-{backend:?}", std::process::id()));
             let store = seismic::measure::JsonFileStore::new(&records);
-            let mut measurer = Measurer::new(crate::SEARCH_SETTINGS.error_rate, crate::MIN_SAMPLE_SECONDS);
+            let mut measurer = Measurer::new(crate::MEASUREMENT_ERROR_RATE, crate::MIN_SAMPLE_SECONDS);
             let deadline = super::super::requests::JobDeadlines::new(std::time::Instant::now(), std::time::Duration::from_secs(300));
-            let requests = super::super::Outstanding { standing: vec![super::super::PointRequest::Convert(form)], loads: Vec::new() };
+            let requests = super::super::Outstanding { standing: Vec::new(), loads: vec![super::super::PointRequest::Convert(form)] };
             let mut visited = Vec::new();
             let ended = super::super::requests::measure(&mut measurer, &seismic::Charges::tally(&device), &store, &requests, deadline, &mut |_| Attempt::Proceed, &mut |key, outcome| {
                 visited.push(format!("{}: {outcome:?}", key.point["converted"]));
@@ -2875,7 +2611,7 @@ mod tests {
         let mem_key = MemoryCosts::key(&topology, 8, 64 << 20, 64 << 20);
         assert!(matches!(mem_key.subject, seismic::PointSubject::Host(_)));
         let form = CpuForm::reference(seismic::BackendName::Cuda).unwrap().unwrap();
-        let cpu_key = form.key(&topology, "one");
+        let cpu_key = form.key(&topology, &topology.executors()[0], 1, "one");
         assert!(matches!(cpu_key.subject, seismic::PointSubject::Host(_)));
         assert!(cpu_key.configuration.contains_key("threads"));
     }
@@ -2910,7 +2646,7 @@ mod tests {
         let (zc_k, zc_h, zc_f) = ROUTED_ZC_PROBE;
         let zc_shared = (2 * zc_k * zc_h * zc_f).next_multiple_of(GRANULE);
         let tier = TierCopyCosts::measure_demand(GRANULE);
-        assert_eq!(tier.device, probe + gemv_weights + GRANULE, "transfer dest + GEMV weights + 1 granularity block for small tensors");
+        assert_eq!(tier.device, probe + gemv_weights + 4 * GRANULE, "each GEMV tensor requires its own allocation");
         assert_eq!(tier.shared, probe.max(zc_shared), "host-shared probe buffer covers peak of tier-copy and routed zero-copy probes");
 
         let form = ConvertForm::reference(seismic::BackendName::Cuda)
@@ -2918,7 +2654,7 @@ mod tests {
             .expect("cuda has a reference convert form");
         let convert = form.measure_demand(GRANULE).expect("convert demand computes");
         assert!(convert.device >= 2 * GRANULE, "convert demand covers staging and resident tensors");
-        assert_eq!(convert.shared, GRANULE, "convert shared metadata rounds to 1 granularity block");
+        assert_eq!(convert.shared, 0, "the device-only repack batch needs no host-shared control words");
     }
 
     #[test]
@@ -2931,13 +2667,9 @@ mod tests {
             .find(|executor| executor.backend() == seismic::BackendName::Cuda)
             .expect("rtx3090 fixture has a CUDA executor");
         let identity = executor_identity(&topology, cuda).unwrap();
-        let copy_key = match TierCopyCosts::key(&identity, cuda.backend(), cuda.forms_tensor_operations(), 1) {
-            Ok(key) => key,
-            Err(err) if err.to_string().contains("NVRTC is unavailable") => return,
-            Err(err) => panic!("unexpected TierCopyCosts::key error: {err}"),
-        };
-        let alone_key = TierCopyCosts::stall_key(&identity, cuda.backend(), cuda.forms_tensor_operations(), Beside::Alone).unwrap();
-        let beside_key = TierCopyCosts::stall_key(&identity, cuda.backend(), cuda.forms_tensor_operations(), Beside::Copy).unwrap();
+        let copy_key = TierCopyCosts::key(&identity, cuda.backend(), cuda.forms_tensor_operations(), 1);
+        let alone_key = TierCopyCosts::stall_key(&identity, cuda.backend(), cuda.forms_tensor_operations(), Beside::Alone);
+        let beside_key = TierCopyCosts::stall_key(&identity, cuda.backend(), cuda.forms_tensor_operations(), Beside::Copy);
         assert_ne!(alone_key.kernels, copy_key.kernels, "stall probe must use read-only GEMV, not VRAM-write routed_copy");
         assert_eq!(alone_key.kernels, beside_key.kernels);
         assert_eq!(alone_key.configuration.get("copy_stall"), Some(&2));
@@ -2981,13 +2713,13 @@ mod tests {
         RecordStore::store(
             &store,
             &MemoryCosts::key(&topology, expected, span, 0),
-            &Record::Measured(Timing { median: 1e-4, interval: None, samples: 8 }),
+            &Record::Measured(Timing { median: 1e-4, interval: None, samples: 8 }.into()),
         )
         .unwrap();
         RecordStore::store(
             &store,
             &MemoryCosts::key(&topology, expected, span, span),
-            &Record::Measured(Timing { median: 5e-3, interval: None, samples: 8 }),
+            &Record::Measured(Timing { median: 5e-3, interval: None, samples: 8 }.into()),
         )
         .unwrap();
         assert!(
@@ -3003,23 +2735,26 @@ mod tests {
         );
 
         let form = CpuForm::reference(seismic::BackendName::Cuda).unwrap().unwrap();
-        let cpu_key = form.key(&topology, "workers");
+        let cpu_key = form.key(&topology, cuda, 0, "workers");
         assert_eq!(
             cpu_key.configuration.get("threads").copied(),
             Some(expected),
             "CpuForm::key must key threads by topology quota {expected}, not live {live}"
         );
-        for (term, median) in [("workers", 4.0), ("one", 1e-4), ("handshake", 2e-5), ("row", 1e-5)] {
-            RecordStore::store(
-                &store,
-                &form.key(&topology, term),
-                &Record::Measured(Timing { median, interval: None, samples: 8 }),
-            )
-            .unwrap();
+        let put = |width, term, median| RecordStore::store(
+            &store,
+            &form.key(&topology, cuda, width, term),
+            &Record::Measured(Timing { median, interval: None, samples: 8 }.into()),
+        ).unwrap();
+        put(0, "workers", 1.0);
+        for placement in crate::experts::Machine::site_machine(&topology, cuda).candidates() {
+            for (term, median) in [("one", 1e-4), ("handshake", 2e-5), ("row", 1e-5)] {
+                put(placement.count(), term, median);
+            }
         }
         assert!(
-            matches!(CpuCosts::priced(&topology, cuda, &form, &store), super::super::Priced::Measured(_)),
-            "CpuCosts::priced must find records stored under topology quota"
+            matches!(CpuCosts::stored(&topology, cuda, &form, &store), Ok(Some(_))),
+            "CpuCosts::stored must find records stored under topology quota"
         );
 
         #[cfg(feature = "machine-line")]
@@ -3040,8 +2775,8 @@ mod tests {
         let zero_key = MemoryCosts::key(&topology, readers, span, 0);
         let span_key = MemoryCosts::key(&topology, readers, span, span);
         // A non-rising line (e.g. from a transient stall) stays Pending so a measurement job can overwrite it.
-        RecordStore::store(&store, &zero_key, &Record::Measured(Timing { median: 5e-3, interval: None, samples: 1 })).unwrap();
-        RecordStore::store(&store, &span_key, &Record::Measured(Timing { median: 4e-3, interval: None, samples: 1 })).unwrap();
+        RecordStore::store(&store, &zero_key, &Record::Measured(Timing { median: 5e-3, interval: None, samples: 1 }.into())).unwrap();
+        RecordStore::store(&store, &span_key, &Record::Measured(Timing { median: 4e-3, interval: None, samples: 1 }.into())).unwrap();
         assert!(matches!(MemoryCosts::priced(&topology, executor, readers, &store), super::super::Priced::Pending(_)));
         assert!(super::super::PointRequest::HostMemory { readers }.outstanding(&topology, executor, &store, None));
         // Remeasure hides Measured records so measure_all re-measures them, while preserving Unobtainable.
@@ -3068,7 +2803,6 @@ mod tests {
     /// cache missing the concurrent `DMA ∥ CPU` probe points reports `Pending`
     /// so only the new points are probed; once recorded, `TierCopyCosts::stored`
     /// derives `concurrent_host_byte_seconds = 1 / (B_dma + B_cpu)` and
-    /// `joint_host_byte_seconds` clamps conservatively at `host_memory_byte_seconds`.
     /// On unified memory (`gb10`), `shares_host_ram_bus` is false so
     /// `concurrent_host_byte_seconds` is `None` without requiring those points.
     #[test]
@@ -3077,14 +2811,14 @@ mod tests {
             let identity = executor_identity(topology, executor).unwrap();
             let (backend, tensor_ops) = (executor.backend(), executor.forms_tensor_operations());
             let (records, bytes) = TIER_COPY_PROBE;
-            let grid = magnitude_kernels::LIST_BLOCKS;
+            let grid = TransferList::BLOCKS;
             let put = |key: PointKey, median: f64| {
-                RecordStore::store(store, &key, &Record::Measured(Timing { median, interval: None, samples: 4 })).unwrap();
+                RecordStore::store(store, &key, &Record::Measured(Timing { median, interval: None, samples: 4 }.into())).unwrap();
             };
-            put(TierCopyCosts::key(&identity, backend, tensor_ops, 1).unwrap(), 4e-3);
-            put(TierCopyCosts::key(&identity, backend, tensor_ops, grid).unwrap(), 2e-3);
-            put(TierCopyCosts::stall_key(&identity, backend, tensor_ops, Beside::Alone).unwrap(), 1e-3);
-            put(TierCopyCosts::stall_key(&identity, backend, tensor_ops, Beside::Copy).unwrap(), 1.1e-3);
+            put(TierCopyCosts::key(&identity, backend, tensor_ops, 1), 4e-3);
+            put(TierCopyCosts::key(&identity, backend, tensor_ops, grid), 2e-3);
+            put(TierCopyCosts::stall_key(&identity, backend, tensor_ops, Beside::Alone), 1e-3);
+            put(TierCopyCosts::stall_key(&identity, backend, tensor_ops, Beside::Copy), 1.1e-3);
             for direction in [Direction::In, Direction::Out] {
                 put(TierCopyCosts::transfer_key(&identity, 1, direction), 5e-6 + bytes as f64 / 20e9);
                 put(TierCopyCosts::transfer_key(&identity, records, direction), 5e-6 + (records * bytes) as f64 / 20e9);
@@ -3092,7 +2826,7 @@ mod tests {
             if let Some(element) = super::super::executor_costs::chain_element(backend) {
                 let zc_bytes = TierCopyCosts::routed_zerocopy_bytes(element).unwrap() as f64;
                 put(
-                    TierCopyCosts::routed_zerocopy_key(&identity, backend, tensor_ops, element).unwrap(),
+                    TierCopyCosts::routed_zerocopy_key(&identity, backend, tensor_ops, element),
                     zc_bytes / 18e9,
                 );
             }
@@ -3138,23 +2872,19 @@ mod tests {
         RecordStore::store(
             &store,
             &TierCopyCosts::concurrent_dma_key(&identity, readers, span),
-            &Record::Measured(Timing { median: (records * bytes) as f64 / 20e9, interval: None, samples: 4 }),
+            &Record::Measured(Timing { median: (records * bytes) as f64 / 20e9, interval: None, samples: 4 }.into()),
         )
         .unwrap();
         RecordStore::store(
             &store,
             &TierCopyCosts::concurrent_cpu_key(&identity, readers, span),
-            &Record::Measured(Timing { median: span as f64 / 24e9, interval: None, samples: 4 }),
+            &Record::Measured(Timing { median: span as f64 / 24e9, interval: None, samples: 4 }.into()),
         )
         .unwrap();
 
         let costs = TierCopyCosts::stored(&discrete, discrete_exec, &store).expect("stored with concurrent points");
         let b_joint = 1. / costs.concurrent_host_byte_seconds.expect("discrete GPU has concurrent_host_byte_seconds");
         assert!((b_joint - 44e9).abs() / 44e9 < 1e-12, "expected 44 GB/s, got {b_joint}");
-        // Clamped conservatively at host_memory_byte_seconds:
-        assert!((costs.joint_host_byte_seconds(1. / 47.8e9) - 1. / 44e9).abs() < 1e-18);
-        assert!((costs.joint_host_byte_seconds(1. / 40.0e9) - 1. / 40.0e9).abs() < 1e-18);
-
         // Unified memory: no shared HostRam bus -> succeeds without concurrent probe points.
         let unified_exec = unified.executors().iter().find(|e| e.backend() == backend).unwrap();
         assert!(!unified.shares_host_ram_bus(unified_exec));
@@ -3182,13 +2912,13 @@ mod tests {
         let identity = executor_identity(&topology, executor).unwrap();
         let tensor_ops = executor.forms_tensor_operations();
         let (records, bytes) = TIER_COPY_PROBE;
-        let grid = magnitude_kernels::LIST_BLOCKS;
+        let grid = TransferList::BLOCKS;
         let store = seismic::measure::HeldStore::default();
         let put = |key: PointKey, timing: Timing| {
-            RecordStore::store(&store, &key, &Record::Measured(timing)).unwrap();
+            RecordStore::store(&store, &key, &Record::Measured(timing.into())).unwrap();
         };
-        put(TierCopyCosts::key(&identity, backend, tensor_ops, 1).unwrap(), Timing { median: 4e-3, interval: None, samples: 4 });
-        put(TierCopyCosts::key(&identity, backend, tensor_ops, grid).unwrap(), Timing { median: 2e-3, interval: None, samples: 4 });
+        put(TierCopyCosts::key(&identity, backend, tensor_ops, 1), Timing { median: 4e-3, interval: None, samples: 4 });
+        put(TierCopyCosts::key(&identity, backend, tensor_ops, grid), Timing { median: 2e-3, interval: None, samples: 4 });
         for direction in [Direction::In, Direction::Out] {
             put(
                 TierCopyCosts::transfer_key(&identity, 1, direction),
@@ -3202,14 +2932,14 @@ mod tests {
         if let Some(element) = super::super::executor_costs::chain_element(backend) {
             let zc_bytes = TierCopyCosts::routed_zerocopy_bytes(element).unwrap() as f64;
             put(
-                TierCopyCosts::routed_zerocopy_key(&identity, backend, tensor_ops, element).unwrap(),
+                TierCopyCosts::routed_zerocopy_key(&identity, backend, tensor_ops, element),
                 Timing { median: zc_bytes / 18e9, interval: None, samples: 4 },
             );
         }
 
         // Simulate transient `FasterBeside`: `beside_high < alone_low`.
-        let alone_key = TierCopyCosts::stall_key(&identity, backend, tensor_ops, Beside::Alone).unwrap();
-        let copy_key = TierCopyCosts::stall_key(&identity, backend, tensor_ops, Beside::Copy).unwrap();
+        let alone_key = TierCopyCosts::stall_key(&identity, backend, tensor_ops, Beside::Alone);
+        let copy_key = TierCopyCosts::stall_key(&identity, backend, tensor_ops, Beside::Copy);
         put(alone_key.clone(), Timing { median: 1.0e-3, interval: Some((0.95e-3, 1.05e-3)), samples: 8 });
         put(copy_key.clone(), Timing { median: 0.75e-3, interval: Some((0.72e-3, 0.78e-3)), samples: 8 });
 

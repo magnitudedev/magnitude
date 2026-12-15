@@ -1,7 +1,8 @@
+use crate::experts::layout::TransferList;
 use super::{ExpertBank, PoolConveyor, allocate_placed, homes, placed_words, slot_maps, write_blocks};
 use crate::experts::conveyor::{Carrier, LentPool, Lending};
 use crate::experts::source::{ExpertSource, Records};
-use crate::experts::watcher::{Copier, Extents, Group, Layer, ListRecords, LoadWords, PlacedWords, Pool, Steps, StoredPart, StoredTensor, Watcher, WatcherParts};
+use crate::experts::watcher::{Copier, Extents, Group, Layer, ListRecords, LoadWords, PlacedWords, Pool, Steps, StoredTensor, Watcher, WatcherParts};
 use crate::experts::directory::{HostTier as TierStart, Placement};
 use crate::experts::landing::{LandingList, TierTensor};
 use crate::experts::map::{LandingMap, StampedMap};
@@ -103,9 +104,8 @@ impl ExpertBank {
         plan: &ExpertBankPlan,
         artifact: &GgufArtifact,
         draft: Option<&GgufArtifact>,
-        sites: &[Option<crate::native::BankSite>],
+        sites: &[Option<crate::experts::BankSite>],
         expert_output_norms: &[Option<Arc<[f32]>>],
-        rounds: Option<&[seismic::NativeKernel<magnitude_kernels::routed_round::Entry>]>,
         lines: std::sync::Arc<[crate::assessment::BankLines]>,
         cpu: &crate::assessment::StoredCpuSite,
         pools: LoadPools,
@@ -118,7 +118,6 @@ impl ExpertBank {
             draft,
             sites,
             expert_output_norms,
-            rounds,
             lines,
             cpu,
             pools,
@@ -134,9 +133,8 @@ impl ExpertBank {
         plan: &ExpertBankPlan,
         artifact: &GgufArtifact,
         draft: Option<&GgufArtifact>,
-        sites: &[Option<crate::native::BankSite>],
+        sites: &[Option<crate::experts::BankSite>],
         expert_output_norms: &[Option<Arc<[f32]>>],
-        rounds: Option<&[seismic::NativeKernel<magnitude_kernels::routed_round::Entry>]>,
         lines: std::sync::Arc<[crate::assessment::BankLines]>,
         cpu: &crate::assessment::StoredCpuSite,
         pools: LoadPools,
@@ -217,7 +215,7 @@ impl ExpertBank {
                 .map(|group| {
                     let pool = &pools[plan.group_pool(group)];
                     let (extent, lent) = match tier {
-                        BankTier::Bank => (plan.slab_records(group), plan.lent(group)),
+                        BankTier::Bank => (plan.records(group), plan.lent(group)),
                         BankTier::Host => (plan.host_extent(group), plan.host_lent(group)),
                     };
                     let record = &plan.groups()[group].record;
@@ -260,37 +258,14 @@ impl ExpertBank {
         let deriving = std::time::Instant::now();
         let counts = Arc::new(plan.counts()?);
         tracing::info!("derived the bank's counts up to {} slots in {:.1} ms", plan.ceiling, deriving.elapsed().as_secs_f64() * 1e3);
-        // Each store's records at the load: the bank's at its planned slots,
-        // a host tier's at no host slots (its backing to the plan's beside
-        // the fill, `ExpertBank::back_host`), claimed lowest first, so each
-        // group holds records 0 onward. The pool charges their granules,
-        // so the claims are one change.
-        let decode_stage_active = plan.decode_dma(charges.device().backend());
-        let shared_tail_stage = if decode_stage_active {
-            if let Some((stage_slots, slot_stride_bytes)) = plan.shared_decode_stage_spec() {
-                let total_bytes = stage_slots
-                    .checked_mul(slot_stride_bytes)
-                    .ok_or("shared decode stage bytes overflow")?;
-                assert_eq!(total_bytes % 4, 0, "invariant violated: shared decode stage bytes must be 4-byte aligned");
-                // SAFETY: Every tail decode-stage slot is written by
-                // `routed_stage_host` or `DecodeReactor` CE DMA before
-                // `DecodeBack` reads it, and serialized across layers by the
-                // compute stream + `land_gate`.
-                let backing = unsafe { Tensor::uninitialized(charges, seismic::Element::u32(), &[total_bytes / 4]) }
-                    .map_err(|error| WeightImportError::allocating(plan.bank_contract(), &error))?;
-                Some((backing, slot_stride_bytes))
-            } else {
-                None
-            }
-        } else {
-            None
-        };
+        // Claim the load coordinate in the same schedule that subsequent
+        // joins and evictions use. The host tier starts at coordinate zero.
         // Hard load-phase invariant: streamed banks open strictly at
         // `plan.floor()` during `BankPhase::Loading` so elastic cache slots
         // can never allocate before `ExecutorDomain`, `bind_head`,
         // `measure_load`, and `warm_up` complete. Whole-resident banks open at
         // `plan.slots` (committed resident weights imported via `import_whole`).
-        let initial_slots = if plan.whole() { plan.slots } else { plan.floor() };
+        let initial_slots = if plan.whole() { plan.slots } else { counts.floor() };
         changes.change(|_| {
             (0..plan.groups().len()).try_for_each(|group| {
                 let claimed = |tier: BankTier| {
@@ -301,11 +276,6 @@ impl ExpertBank {
                     move |error: seismic::TensorError| WeightImportError::allocating(contract, &error)
                 };
                 bank_stores.claim_to(group, counts.records_at(group, initial_slots)).map_err(claimed(BankTier::Bank))?;
-                if let Some((ref backing, slot_stride_bytes)) = shared_tail_stage {
-                    bank_stores
-                        .alias_tail_stage(group, plan.records(group), plan.decode_stage_slots(group), backing, slot_stride_bytes)
-                        .map_err(claimed(BankTier::Bank))?;
-                }
                 if let Some(host) = &host_stores {
                     host.claim_to(group, counts.host_records(group, 0)).map_err(claimed(BankTier::Host))?;
                 }
@@ -330,7 +300,7 @@ impl ExpertBank {
         // writes the rest): a list's whole grid, until a tier copy's over the
         // link are measured (`Self::tier_copy_blocks`).
         for grid in [&layout.load.tier_grid, &layout.load.seed_grid] {
-            write_blocks(grid, magnitude_kernels::LIST_BLOCKS)
+            write_blocks(grid, TransferList::BLOCKS)
                 .map_err(|error| WeightImportError::allocating(seismic::Contract::DeviceOnly, &error))?;
         }
         for (w, tensor) in layout.load.window.iter().enumerate() {
@@ -341,23 +311,6 @@ impl ExpertBank {
                 .map_err(|error| WeightImportError::allocating(seismic::Contract::DeviceOnly, &error))?;
         }
         let (staging_pools, pool_of) = plan.staging_pools();
-        let staging_views = if plan.placer() == Placer::Bank {
-            let count = plan.unified_staging_records_with_paths(plan.paths);
-            staging_pools
-                .iter()
-                .map(|pool| {
-                    let slot_bytes = plan.unified_staging_slot_bytes(pool.kind)?;
-                    layout
-                        .staging
-                        .get(pool.kind)
-                        .ok_or("a staging pool of a tensor the record lacks")?
-                        .carried_records(pool.source, &[count, pool.matrix[0], pool.matrix[1]], slot_bytes)
-                        .map_err(|error| format!("staging view failed: {error}"))
-                })
-                .collect::<Result<Vec<_>, String>>()?
-        } else {
-            Vec::new()
-        };
         let conveyor = plan.conveyor();
         // Each pool's conveyor: its view of the lender's lent records as the
         // conveyor's layout lays it there, plainly: the one store's on
@@ -385,19 +338,8 @@ impl ExpertBank {
         // (`ExpertBankPlan::scratch`).
         let scratch_plan = plan.scratch();
         let lender = lent_of(BankTier::Bank, scratch_plan.lender.group).ok_or("a scratch beside no lent bank records")?;
-        // On discrete CUDA (`tier_copy_dma`), `NativeQueue::Fill` writes
-        // GPU-converted prefill experts into dynamic `ScratchRing` slots while
-        // `NativeQueue::Compute` concurrently reads disjoint `ScratchRing`
-        // (layer L-1) and `Bank` slots from the same lent `Allocation`.
-        // Cross-queue ordering is enforced strictly by the generation protocol
-        // (`PrefillReady.syncs` fences + `ScratchRing` slot leases +
-        // `PassReaderEvent::Complete`), so opt out of coarse per-allocation
-        // `queue_order` serialization between `Fill` and `Compute`.
-        if plan.tier_copy_dma() && charges.device().backend().supports_async_tier_dma() && !plan.whole() {
-            for (_, tensor) in lender.iter() {
-                tensor.order_by_protocol();
-            }
-        }
+        // Keep automatic Fill/Compute ordering on the entire lender. A
+        // ScratchRing slot lease does not order every alias of the bank.
         let forms = plan.layer_scratch_forms();
         let scratch = plan
             .layers()
@@ -418,7 +360,7 @@ impl ExpertBank {
             })
             .collect::<Result<Vec<_>, String>>()?;
         // Small fixed-lifetime `BankLayout`-budgeted VRAM raw staging for
-        // discrete CUDA CE DMA H2D -> VRAM-local `routed_round`: slice
+        // discrete CUDA CE DMA H2D -> VRAM-local `repack_weight`: slice
         // `CONVERTER_SLOTS` (= 2) physically disjoint `[stage_records, ...]`
         // halves from `layout.vram_stage` (separate `Allocation` from
         // `lender`'s `ScratchRing`, sized to the H2D link plateau within one
@@ -479,17 +421,6 @@ impl ExpertBank {
         };
         let homes = plan.may_hold_homes().then(|| homes(plan, &layout)).transpose()?;
         let slot_maps = slot_maps(plan, &layout)?;
-        let layer_residents = layout
-            .layers
-            .iter()
-            .map(|layer| {
-                let whole = magnitude_kernels::constants::POLICY_WHOLE;
-                layer
-                    .policy
-                    .slice_leading(whole, whole + 1)
-                    .map_err(|error| format!("a layer's resident policy view failed: {error}"))
-            })
-            .collect::<Result<Vec<_>, String>>()?;
         let mirror = (charges.device().backend() == seismic::BackendName::Cuda && plan.tiered())
             .then(|| crate::experts::mirror::DeviceTableMirror::open(charges, plan, &layout))
             .transpose()?;
@@ -502,7 +433,7 @@ impl ExpertBank {
             Placer::Tier => Some(host_stores.as_ref().ok_or("a bank the device places beside no host tier")?),
             Placer::Bank => plan.mapped_bank.then_some(&bank_stores),
         };
-        let (watcher, lines, scratch_tables, transport) = watch(
+        let (watcher, lines, transport) = watch(
             charges,
             plan,
             artifact,
@@ -517,7 +448,6 @@ impl ExpertBank {
             vram_stage.as_ref().map(|(r, v)| (*r, v.as_slice())),
             sites,
             expert_output_norms,
-            rounds,
             lines,
             cpu,
             slots.clone(),
@@ -538,20 +468,11 @@ impl ExpertBank {
                 }))
             })
             .transpose()?;
-        let decode_reactor = transport
-            .has_decode_dma()
-            .then(|| super::DecodeReactor::start(&charges.device(), transport.clone()))
-            .transpose()?;
-        debug_assert_eq!(decode_reactor.is_some(), plan.decode_dma(charges.device().backend()));
         let bank = Self {
             layout,
             floor,
             held: Mutex::new(None),
             device: charges.device(),
-            pool_of,
-            staging_views,
-            conveyors,
-            scratch,
             homes,
             #[cfg(test)]
             resident_decodes: std::sync::atomic::AtomicU64::new(0),
@@ -559,11 +480,8 @@ impl ExpertBank {
             host_stores: host_stores_direct,
             host,
             host_backing_started: std::sync::atomic::AtomicBool::new(false),
-            slot_maps,
-            layer_residents,
             watcher,
             lines,
-            scratch_tables,
             commitment: Mutex::new(Commitment::new(slots)),
             last_resize: Mutex::new(None),
             resize_thread: StorageThread::start("expert-bank-resize")?,
@@ -572,16 +490,12 @@ impl ExpertBank {
             counts,
             cache: Arc::new(super::cache::BankCache::new(changes)),
             transport,
-            decode_reactor,
             mirror,
             home_importer,
             overflow_reclaimer: Mutex::new(None),
             phase: std::sync::atomic::AtomicU8::new(super::PHASE_LOADING),
         };
         let bank = Arc::new(bank);
-        if let Some(reactor) = &bank.decode_reactor {
-            reactor.attach_bank(Arc::downgrade(&bank));
-        }
         bank.cache.set_reclaimer(BankTier::Bank, super::resize::BankReclaimer::new(&bank, BankTier::Bank));
         if bank.host.is_some() {
             bank.cache.set_reclaimer(BankTier::Host, super::resize::BankReclaimer::new(&bank, BankTier::Host));
@@ -621,9 +535,8 @@ fn watch(
     conveyors: &[PoolConveyor],
     scratch: &[RecordTensors<Tensor>],
     vram_stage: Option<(u64, &[[Tensor; 2]])>,
-    sites: &[Option<crate::native::BankSite>],
+    sites: &[Option<crate::experts::BankSite>],
     expert_output_norms: &[Option<Arc<[f32]>>],
-    rounds: Option<&[seismic::NativeKernel<magnitude_kernels::routed_round::Entry>]>,
     lines: std::sync::Arc<[crate::assessment::BankLines]>,
     cpu: &crate::assessment::StoredCpuSite,
     slots: Arc<AtomicU64>,
@@ -634,7 +547,6 @@ fn watch(
     (
         Watcher,
         std::sync::Arc<[crate::assessment::BankLines]>,
-        Vec<ExchangeTable>,
         Arc<crate::experts::transport::ExpertTransport>,
     ),
     crate::residency::WeightImportError,
@@ -671,18 +583,6 @@ fn watch(
                 .collect::<Result<Vec<_>, String>>()
         })
         .transpose()?;
-    // The host compute executor's threads, sized once for the load: the
-    // executor lands every file miss into the tier and serves every sited
-    // layer's CPU misses.
-    let device = layout.load.resident.device();
-    // A decode request reads at most a row's selected experts of one layer,
-    // each a record stored as its routed tensors' ranges: the read engine
-    // reads the files for it.
-    let urgent = plan.urgent()?;
-    let read_cores = seismic_io::read_cores(artifact.sources().map(|source| &**source), &urgent)
-        .map_err(|error| format!("the read engine's cores: {error}"))?;
-    let machine = super::Machine::discover(&device, read_cores)?;
-    let (site_layers, lines, threads) = site_lines(plan, layout, tiers.as_deref(), sites, expert_output_norms, lines, &machine, cpu, steps.pulse())?;
     let mut files = Vec::<std::path::PathBuf>::new();
     let mut watched = Vec::with_capacity(layout.layers.len());
     let mut bank_maps = Vec::new();
@@ -693,28 +593,12 @@ fn watch(
     for (stack_id, stored_stack) in stacks.iter().enumerate() {
         let rep = plan.stack_representative(stack_id);
         let group = plan.layers()[rep].group;
-        let stored = plan.groups()[group]
-            .record
-            .iter()
-            .zip(stored_stack.iter())
+        if stored_stack.form() != pool_of[rep].form() {
+            return Err(format!("expert stack {stack_id} and its staging pools have different gates").into());
+        }
+        let stored = stored_stack.iter()
             .zip(pool_of[rep].iter())
-            .map(|(((_, _), (_, stack)), (_, &pool))| {
-                let parts = stack
-                    .parts
-                    .iter()
-                    .map(|part| {
-                        let file = match files.iter().position(|path| *path == part.path) {
-                            Some(file) => file,
-                            None => {
-                                files.push(part.path.clone());
-                                files.len() - 1
-                            }
-                        };
-                        StoredPart { file, base: part.offset + part.first, pitch: part.pitch, bytes: part.bytes }
-                    })
-                    .collect();
-                Ok::<_, String>(StoredTensor { parts, pool })
-            })
+            .map(|((_, stack), (_, &pool))| StoredTensor::bind(stack, pool, &mut files))
             .collect::<Result<Vec<_>, _>>()?;
         stack_stored.push(stored.into());
         // Every entry unmapped, its one writer the bank's records beside a
@@ -746,6 +630,17 @@ fn watch(
         landing_maps.push(landing);
         map_views.push(view);
     }
+    // The host compute executor's threads, sized once for the load: the
+    // executor lands every file miss into the tier and serves every sited
+    // layer's CPU misses.
+    let device = layout.load.resident.device();
+    // A decode request reads at most a row's selected experts of one layer,
+    // each a record stored as its routed tensors' ranges: the read engine
+    // reads the files for it.
+    let urgent = plan.urgent()?;
+    let (source, read_cores) = ExpertSource::serving(&files, &urgent)?;
+    let machine = super::Machine::discover(&device, read_cores)?;
+    let (site_layers, lines, threads) = site_lines(plan, layout, tiers.as_deref(), sites, expert_output_norms, lines, &machine, cpu)?;
     let scratch_forms = plan.layer_scratch_forms();
     // Where the host addresses the scratch (the one store's on unified
     // memory, beside the conveyor), its slots carry experts too.
@@ -788,7 +683,6 @@ fn watch(
             stack,
             next_visit: plan.next_visit_of(index),
             draft: plan.layers()[index].is_draft(),
-            direct_tier: plan.direct_tier_for_group(group),
             experts: usize::try_from(experts).map_err(|_| "experts exceed the host")?,
             layer_window: usize::try_from(layer_window).map_err(|_| "layer window exceeds the host")?,
             map: map_views[stack].clone(),
@@ -798,7 +692,7 @@ fn watch(
             keys: words(&layer.keys, 0)?,
             front: words(&layer.front, 0)?,
             policy: words(&layer.policy, 0)?,
-            site: site_layers.iter().find(|site| site.layer() == index).map(|site| site.slots().clone()),
+            cpu_site: site_layers.iter().any(|site| site.layer() == index),
             stored,
             slots,
             scratch_tensors: plan.tier_copy_dma().then(|| {
@@ -992,8 +886,7 @@ fn watch(
         let reserve = group_tier_reserve(global_reserve, plan.groups().len(), selected);
         TierStart { records, lent, reserve, placement }
     };
-    // Single hardware transfer queue shared across `Copies` (`LinkMover` +
-    // `Scratch`) and `DecodeDmaState` (`land_decode_misses`) via one `IoPlane`.
+    // Promotions and prefill share the same physical transfer queue.
     let shared_transfer = match plan.placer() {
         Placer::Tier => Some(
             seismic::Transfer::new(&device)
@@ -1001,241 +894,13 @@ fn watch(
         ),
         Placer::Bank => None,
     };
-    // Single owner `ExpertTransport` shared across `LinkMover` (`Copies`),
-    // `Scratch` (prefill DMA plans), and `ExpertBank` (M7 decode DMA + prefill DMA).
-    let decode_dma = if plan.decode_dma(charges.device().backend()) {
-        // Dedicated high-priority CUDA Copy stream & lock for latency-critical
-        // `DecodeReactor` demand H2D + `signal_decode_gate`, isolated from
-        // background `LinkMover` `Promote`/`Stage` traffic on `shared_transfer`.
-        let transfer = seismic::Transfer::new_high_priority(&device)
-            .map_err(|error| format!("the device's demand transfers: {error}"))?;
-        let words_count = magnitude_kernels::constants::SOURCE_ROWS
-            * magnitude_kernels::constants::VERIFY_ROWS
-            * plan.selected();
-        let ready_words_count = magnitude_kernels::constants::READY_RING_WORDS;
-        let alloc_words = |count: u64| -> Result<(Tensor, Words), crate::residency::WeightImportError> {
-            let tensor = Tensor::words(charges, seismic::Element::i32(), &[count]).map_err(|error| {
-                crate::residency::WeightImportError::of_allocation(
-                    seismic::Contract::Words,
-                    crate::resources::AllocationError::Tensor(error),
-                )
-            })?;
-            let words = Words::new(tensor.clone(), count, 0)?;
-            Ok((tensor, words))
-        };
-        // Size source-table ring slots from model/plan geometry:
-        // `max_in_flight_flights * streamed_layers`, bounded by
-        // `MAX_HOST_GATED_DECODE_SLOTS` (64; `DirectBatch::replay` drains
-        // `HostGatedFlightGuard` via pooled `cuEventQuery`).
-        let source_slot_count =
-            crate::experts::transport::decode_source_slots_for(watched.len(), plan.flights.groups());
-        let front_sources_dev_pool = Tensor::zeros(
-            charges,
-            seismic::Element::i32(),
-            &[(source_slot_count as u64) * words_count],
-        )
-        .map_err(|error| {
-            crate::residency::WeightImportError::of_allocation(
-                seismic::Contract::DeviceOnly,
-                crate::resources::AllocationError::Tensor(error),
-            )
-        })?;
-        let back_sources_dev_pool = Tensor::zeros(
-            charges,
-            seismic::Element::i32(),
-            &[(source_slot_count as u64) * words_count],
-        )
-        .map_err(|error| {
-            crate::residency::WeightImportError::of_allocation(
-                seismic::Contract::DeviceOnly,
-                crate::resources::AllocationError::Tensor(error),
-            )
-        })?;
-        let file_sources_dev_pool = Tensor::zeros(
-            charges,
-            seismic::Element::i32(),
-            &[(source_slot_count as u64) * words_count],
-        )
-        .map_err(|error| {
-            crate::residency::WeightImportError::of_allocation(
-                seismic::Contract::DeviceOnly,
-                crate::resources::AllocationError::Tensor(error),
-            )
-        })?;
-        let mut source_slots = Vec::with_capacity(source_slot_count);
-        for slot_i in 0..source_slot_count {
-            let (front_sources, front_sources_words) = alloc_words(words_count)?;
-            let (back_sources, back_sources_words) = alloc_words(words_count)?;
-            let (file_sources, file_sources_words) = alloc_words(words_count)?;
-            let start = (slot_i as u64) * words_count;
-            let front_sources_dev = front_sources_dev_pool
-                .slice_leading(start, start + words_count)
-                .map_err(|error| format!("decode front_sources_dev slice failed: {error}"))?;
-            let back_sources_dev = back_sources_dev_pool
-                .slice_leading(start, start + words_count)
-                .map_err(|error| format!("decode back_sources_dev slice failed: {error}"))?;
-            let file_sources_dev = file_sources_dev_pool
-                .slice_leading(start, start + words_count)
-                .map_err(|error| format!("decode file_sources_dev slice failed: {error}"))?;
-            let (ready_slot, ready_slot_words) = alloc_words(ready_words_count)?;
-            source_slots.push(crate::experts::transport::DecodeSourceSlot {
-                front_sources,
-                front_sources_words,
-                front_sources_dev: Some(front_sources_dev),
-                back_sources,
-                back_sources_words,
-                back_sources_dev: Some(back_sources_dev),
-                file_sources,
-                file_sources_words,
-                file_sources_dev: Some(file_sources_dev),
-                ready_slot,
-                ready_slot_words,
-            });
-        }
-        let stage_bases: Vec<u64> = (0..plan.groups().len()).map(|g| plan.records(g)).collect();
-        let has_tail_stage = plan.shared_decode_stage_spec().is_some();
-        let stage_slots_per_layer: Vec<u32> = plan
-            .layers()
-            .iter()
-            .map(|layer| if has_tail_stage { plan.decode_stage_slots(layer.group) as u32 } else { 0 })
-            .collect();
-        let file_tables: Vec<ExchangeTable> = watched.iter().map(|layer| layer.file.clone()).collect();
-        let draft_layers: Vec<bool> = watched.iter().map(|layer| layer.draft).collect();
-        let layer_selected: Vec<usize> = (0..watched.len())
-            .map(|index| {
-                let binding = plan.binding(index)?;
-                usize::try_from(binding.selected).map_err(|_| "selected experts exceed host".to_string())
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let stack_of: Vec<usize> = watched.iter().map(|layer| layer.stack).collect();
-        let mut dma_state = crate::experts::transport::DecodeDmaState::new(
-            transfer,
-            landed
-                .ok_or_else(|| "decode DMA requires a landed tier store".to_owned())?
-                .clone(),
-            bank.clone(),
-            source_slots,
-            stage_bases,
-            stage_slots_per_layer,
-            &layer_selected,
-            &draft_layers,
-            file_tables,
-            steps.events().clone(),
-        )
-        .with_stacks(stack_of);
-        if charges.device().backend() == seismic::BackendName::Cuda && plan.shared_decode_stage_spec().is_some() {
-            let mut groups: Vec<Option<Vec<crate::experts::transport::GpuRepackRegion>>> =
-                Vec::with_capacity(plan.groups().len());
-            let mut any_repack = false;
-            for g in 0..plan.groups().len() {
-                let record = &plan.groups()[g].record;
-                let stage_base = plan.records(g) as usize;
-                let stage_count = plan.decode_stage_slots(g) as usize;
-                let mut regions = Vec::new();
-                let mut ok = stage_count > 0;
-                for (r, (kind, _)) in plan.regions(g).iter().enumerate() {
-                    if !ok {
-                        break;
-                    }
-                    let Some(rt) = record.get(*kind) else {
-                        ok = false;
-                        break;
-                    };
-                    let (Ok(stored_bytes), Ok(resident_bytes)) = (rt.stored_bytes(), rt.record_bytes()) else {
-                        ok = false;
-                        break;
-                    };
-                    if stored_bytes > resident_bytes {
-                        ok = false;
-                        break;
-                    }
-                    let Ok(dst_logical) = bank.region(g, r) else {
-                        ok = false;
-                        break;
-                    };
-                    let extents = [1, rt.matrix[0], rt.matrix[1]];
-                    let mut stage_views = Vec::with_capacity(stage_count);
-                    let mut stage_raw_views = Vec::with_capacity(stage_count);
-                    for s in 0..stage_count {
-                        let Some(sv) = bank.view(g, r, stage_base + s) else {
-                            ok = false;
-                            break;
-                        };
-                        let Ok(raw_v) = sv.carried_records(rt.source, &extents, stored_bytes) else {
-                            ok = false;
-                            break;
-                        };
-                        stage_views.push(sv);
-                        stage_raw_views.push(raw_v);
-                    }
-                    if !ok {
-                        break;
-                    }
-                    let kernel = if rt.source == rt.resident {
-                        None
-                    } else {
-                        match magnitude_kernels::repack_weight::native_for_device_with(
-                            &charges.device(),
-                            magnitude_kernels::repack_weight::Elements {
-                                E: rt.source,
-                                U: rt.resident,
-                            },
-                            &seismic::NativeSpecialization::new(),
-                        ) {
-                            Ok(k) => Some(k),
-                            Err(err) => {
-                                tracing::debug!(
-                                    group = g,
-                                    source = rt.source.name(),
-                                    resident = rt.resident.name(),
-                                    "GPU decode repack unavailable for region, falling back to host repack: {err}"
-                                );
-                                ok = false;
-                                break;
-                            }
-                        }
-                    };
-                    regions.push(crate::experts::transport::GpuRepackRegion {
-                        source: rt.source,
-                        matrix: rt.matrix,
-                        stored_bytes,
-                        dst_logical,
-                        stage_views,
-                        stage_raw_views,
-                        kernel,
-                    });
-                }
-                if ok && !regions.is_empty() {
-                    any_repack = true;
-                    groups.push(Some(regions));
-                } else {
-                    groups.push(None);
-                }
-            }
-            if any_repack {
-                match seismic::Transfer::new(&charges.device()) {
-                    Ok(d2h_transfer) => {
-                        tracing::info!(
-                            groups = groups.iter().filter(|g| g.is_some()).count(),
-                            total_groups = groups.len(),
-                            "enabled direct raw-GGUF H2D + GPU repack_weight + full-duplex D2H HostTier warming on CUDA"
-                        );
-                        dma_state = dma_state.with_gpu_repack(crate::experts::transport::GpuRepackPlan {
-                            groups,
-                            d2h_transfer,
-                        });
-                    }
-                    Err(err) => {
-                        tracing::warn!("failed to open dedicated CUDA D2H transfer stream for GPU repack, falling back to host repack: {err}");
-                    }
-                }
-            }
-        }
-        Some(dma_state)
-    } else {
-        None
-    };
-    let transport = crate::experts::transport::ExpertTransport::new(decode_dma);
+    let stream_ring_records = crate::experts::stream_ring::ring_records_for_bank(
+        plan.layers().len(),
+        plan.flights.steps(1) as usize,
+    );
+    let transport = crate::experts::transport::ExpertTransport::new_with_stream_ring_records(
+        stream_ring_records,
+    );
     // What promotions and opportunistic staging copy with, beside a host tier:
     // the device's transfer queue, wired to `transport` so decode demand joins
     // in-flight staging copies.
@@ -1246,7 +911,6 @@ fn watch(
                 steps.events().clone(),
                 Arc::downgrade(&transport),
             );
-            transport.attach_copies(copies.clone());
             Some(Copier { copies })
         }
         None => None,
@@ -1265,16 +929,18 @@ fn watch(
         .enumerate()
         .map(|(index, group)| {
             Ok(Group {
+                landing_capacity: usize::try_from(plan.landing_capacity(index))
+                    .map_err(|_| "landing capacity exceeds the host")?,
                 commits: Words::new(group.commits.clone(), plan.records(index), 0)?,
                 tier: tiers.as_ref().map(|tiers| tiers[index].clone()),
                 bank: bank_records.next().unwrap_or_default(),
                 // The bank records the directory places into: none where
                 // landings land into the bank itself (their records are the
                 // landings'). Read directly from `bank.present(index)` (the
-                // physically backed count at `initial_slots`, matching lines
-                // 926 and 968) rather than `plan.committed_records(index)` so
-                // `BankRecords` never claims unbacked records above `plan.floor()`
-                // during `BankPhase::Loading` or panics on subsequent growth.
+                // physically backed count at `initial_slots`) rather than
+                // `plan.committed_records(index)` so `BankRecords` never claims
+                // unbacked records above `plan.floor()` during
+                // `BankPhase::Loading` or panics on subsequent growth.
                 records: match plan.placer() {
                     Placer::Tier => usize::try_from(bank.present(index))
                         .map_err(|_| "committed records exceed the host")?,
@@ -1284,12 +950,11 @@ fn watch(
         })
         .collect::<Result<Vec<_>, String>>()?;
     let prefill_converter: Option<Arc<dyn crate::experts::gpu_convert::PrefillConverter>> =
-        if let Some(rounds) = rounds {
+        if plan.uses_cuda_prefill_conversion() {
             let conveyor_tensors: Vec<Tensor> = conveyors.iter().map(|c| c.conveyor.clone()).collect();
             let converter = crate::experts::gpu_convert::CudaPrefillConverter::new(
                 charges,
                 plan,
-                rounds,
                 pool_of,
                 &conveyor_tensors,
                 vram_stage,
@@ -1301,7 +966,6 @@ fn watch(
             None
         };
     let compute = super::HostCompute::serving_with_placement(site_layers, &threads, place_process)?;
-    let tables = watched.iter().map(|layer| layer.scratch.clone()).collect();
     if let Some(m) = &mirror {
         m.sync_initial()?;
     }
@@ -1334,7 +998,7 @@ fn watch(
         staging: u32::try_from(binding.staging).map_err(|_| "staging records exceed u32")?,
         host,
         carrier,
-        source: ExpertSource::open(&files, &urgent)?,
+        source,
         compute,
         copier,
         steps,
@@ -1345,7 +1009,7 @@ fn watch(
         prefill_converter,
         mirror,
     })
-    .map(|watcher| (watcher, lines, tables, transport))
+    .map(|watcher| (watcher, lines, transport))
     .map_err(Into::into)
 }
 
@@ -1400,11 +1064,11 @@ pub(in crate::experts) fn group_tier_reserve(global_reserve: usize, groups: usiz
 
 #[cfg(test)]
 mod tests {
+    use crate::experts::layout::PlacementRow;
     use super::{group_tier_reserve, stage_slot_count};
     use crate::experts::Words;
     use crate::experts::map::StampedMap;
     use crate::experts::records::BankRecords;
-    use magnitude_kernels::constants::MAP_WORDS;
 
     fn decode_permanent_capacity(
         slots_per_layer: usize,
@@ -1439,11 +1103,11 @@ mod tests {
         for (group, &count) in group_layers.iter().enumerate() {
             for _ in 0..count {
                 layers.push((group, experts_per_layer));
-                let words = experts_per_layer as u64 * MAP_WORDS;
+                let words = experts_per_layer as u64 * PlacementRow::WORDS;
                 let tensor = seismic::Tensor::shared(
                     &seismic::Charges::tally(&cpu),
                     seismic::Element::i32(),
-                    &[experts_per_layer as u64, MAP_WORDS],
+                    &[experts_per_layer as u64, PlacementRow::WORDS],
                 )
                 .unwrap();
                 maps.push(StampedMap::new(Words::new(tensor, words, 0).unwrap()));

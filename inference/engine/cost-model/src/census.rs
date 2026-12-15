@@ -1,50 +1,9 @@
-//! The census: what one launch's calls read and compute, kind by kind
-//! ([`Census`]). A kind is one call's work ([`Work`]) and its native
-//! launches at each decode row count ([`LaunchCounts`]); a launch makes its
-//! kinds' calls, each kind as many times as its
-//! multiplicity. The census is the cost model's input contract: producing
-//! one (the executor's decode demand, from a load's plans and its
-//! backend's declarations) is not the cost model's.
+//! A row class and workload select one conditional price. The logical
+//! census separately describes input demand for uncomposed forecasts.
 
-use seismic_measure::pricing::{Format, Layout, PriceError, Work};
+use seismic_measure::pricing::{Format, Layout, MissingServiceRates, PriceError, SelectedEstimate, Work};
 use std::collections::BTreeMap;
-
-/// The native launches one call of a kind dispatches at each decode row
-/// count, one to the decode row classes' most ([`Self::decode_rows`]): a
-/// launch of up to that many rows runs its decode forms, beyond them its
-/// prefill forms, each call one launch. At a count its entry's prepared
-/// specializations dispatch no one count of, why.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LaunchCounts(Vec<Result<u64, String>>);
-
-impl LaunchCounts {
-    /// The counts at one row up to the decode row classes' most, in order.
-    ///
-    /// # Panics
-    /// Where `counts` is empty: a decode launch has at least one row.
-    pub fn new(counts: Vec<Result<u64, String>>) -> Self {
-        assert!(!counts.is_empty(), "a kind's launches are counted at one row at least");
-        Self(counts)
-    }
-
-    /// The most rows a decode launch has.
-    pub fn decode_rows(&self) -> u64 {
-        self.0.len() as u64
-    }
-
-    /// The launches at `rows` rows, a decode row count.
-    pub fn at(&self, rows: u64) -> Result<u64, PriceError> {
-        assert!((1..=self.decode_rows()).contains(&rows), "invariant violated: {rows} rows is no decode row count");
-        self.0[rows as usize - 1].clone().map_err(PriceError::Launches)
-    }
-}
-
-/// One kind of call: what it reads and computes, and its launches.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Kind {
-    pub work: Work,
-    pub launches: LaunchCounts,
-}
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// A streamed routed layer's routed kind: one numbering a load's
 /// ([`Self::number`]), by which its routed passes reach their price
@@ -87,36 +46,215 @@ pub enum LayerCall {
     Routed(RoutedCall),
 }
 
+/// Dispatch inventory for a workload without a composed device estimate.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StepLaunches {
+    pub total: u64,
+    pub routed: BTreeMap<RoutedKind, u64>,
+}
+
+/// A selected physical plan carries its own economic decision. An
+/// uncomposed workload has only its dispatch inventory. Isolated routed
+/// subgraphs are counterfactual workloads, separate from whole-step cost.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ClassQuote {
+    Selected {
+        estimate: Arc<SelectedEstimate>,
+        routed: BTreeMap<RoutedKind, u64>,
+    },
+    /// Physical dispatches remain usable for layout and other workload
+    /// forecasts. The selected workload cannot use a partial device price.
+    Unpriced {
+        counts: StepLaunches,
+        missing: MissingServiceRates,
+    },
+    Forecast(StepLaunches),
+}
+
+impl ClassQuote {
+    pub fn launches(&self) -> u64 {
+        match self {
+            Self::Selected { estimate, .. } => estimate.launches,
+            Self::Unpriced { counts, .. } | Self::Forecast(counts) => counts.total,
+        }
+    }
+
+    pub(crate) fn routed(&self) -> &BTreeMap<RoutedKind, u64> {
+        match self {
+            Self::Selected { routed, .. } => routed,
+            Self::Unpriced { counts, .. } | Self::Forecast(counts) => &counts.routed,
+        }
+    }
+}
+
+/// Whether a compiled launch graph reads KV history inputs (static graph property).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HistoryDomain {
+    /// Graph reads no KV history inputs: one quote per row class across all depths.
+    Stateless,
+    /// Graph reads KV history up to `max_history` visible tokens.
+    ContextWindow { max_history: u32 },
+}
+
+/// Depth coordinate for a class quote lookup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum HistoryDepth {
+    /// Isolated dispatch inquiry without a workload history depth (or stateless graph).
+    Isolated,
+    /// Concrete workload context depth in tokens.
+    At(u32),
+}
+
+impl HistoryDepth {
+    pub const fn tokens(self) -> Option<u32> {
+        match self {
+            Self::Isolated => None,
+            Self::At(tokens) => Some(tokens),
+        }
+    }
+}
+
+type Quote = Result<Arc<ClassQuote>, String>;
+type ClassCache = Mutex<BTreeMap<HistoryDepth, Arc<OnceLock<Quote>>>>;
+
+/// One selection per row class and effective history. Static workloads
+/// share one cell across all depths. Clones share both plans and failures.
+#[derive(Clone)]
+pub struct Launches {
+    decode_rows: u64,
+    history: HistoryDomain,
+    missing_launch: bool,
+    by_class: Arc<BTreeMap<u64, ClassCache>>,
+    quote: Arc<dyn Fn(u64, HistoryDepth) -> Quote + Send + Sync>,
+}
+
+impl Launches {
+    /// Workloads with no composed graph, such as drafter calls.
+    pub fn for_classes(
+        decode_rows: u64,
+        classes: impl IntoIterator<Item = u64>,
+        quote: impl Fn(u64) -> Result<StepLaunches, String> + Send + Sync + 'static,
+    ) -> Self {
+        Self::for_workloads(decode_rows, classes, HistoryDomain::Stateless, move |rows, _| {
+            quote(rows).map(ClassQuote::Forecast)
+        })
+    }
+
+    /// Every key is the upper bound of one physical row class. `history`
+    /// declares statically whether the graph is [`HistoryDomain::Stateless`]
+    /// or bounded by [`HistoryDomain::ContextWindow`]. Beyond `max_history`,
+    /// additional context does not change the offer.
+    pub fn for_workloads(
+        decode_rows: u64,
+        classes: impl IntoIterator<Item = u64>,
+        history: HistoryDomain,
+        quote: impl Fn(u64, HistoryDepth) -> Result<ClassQuote, String> + Send + Sync + 'static,
+    ) -> Self {
+        let by_class = classes.into_iter().map(|rows| (rows, ClassCache::default())).collect::<BTreeMap<_, _>>();
+        assert!(decode_rows > 0 && by_class.range(decode_rows..).next().is_some());
+        Self {
+            decode_rows,
+            history,
+            missing_launch: false,
+            by_class: Arc::new(by_class),
+            quote: Arc::new(move |rows, depth| quote(rows, depth).map(Arc::new)),
+        }
+    }
+
+    /// Only for nonempty selected graphs whose every admitted plan
+    /// needs a launch observation missing from this target snapshot.
+    pub fn with_missing_launch_observation(mut self) -> Self {
+        self.missing_launch = true;
+        self
+    }
+
+    /// The static history domain of this launch graph.
+    pub const fn history_domain(&self) -> HistoryDomain {
+        self.history
+    }
+
+    /// An isolated dispatch inquiry has no workload depth.
+    pub fn at(&self, rows: u64) -> Result<Arc<ClassQuote>, PriceError> {
+        self.at_depth(rows, HistoryDepth::Isolated)
+    }
+
+    pub fn at_depth(&self, rows: u64, depth: HistoryDepth) -> Result<Arc<ClassQuote>, PriceError> {
+        self.lookup(rows, depth, false)
+    }
+
+    fn lookup(&self, rows: u64, depth: HistoryDepth, price_only: bool) -> Result<Arc<ClassQuote>, PriceError> {
+        if rows == 0 {
+            return Err(PriceError::DecodeRows { rows, decode_rows: self.decode_rows });
+        }
+        let (&class, cache) = self.by_class.range(rows..).next()
+            .ok_or_else(|| PriceError::Launches(format!("no serving class covers {rows} rows")))?;
+        // A stateless graph shares one key across all depths. For a context-window
+        // graph, an isolated inquiry stays distinct from empty-history replay `At(0)`.
+        let effective_depth = match (self.history, depth) {
+            (HistoryDomain::Stateless, _) => HistoryDepth::Isolated,
+            (HistoryDomain::ContextWindow { .. }, HistoryDepth::Isolated) => HistoryDepth::Isolated,
+            (HistoryDomain::ContextWindow { max_history }, HistoryDepth::At(d)) => {
+                HistoryDepth::At(d.min(max_history))
+            }
+        };
+        let cell = cache.lock().expect("class quote cache").entry(effective_depth).or_default().clone();
+        // Never cache a price prerequisite as a graph outcome. Explicit
+        // inspections still form the graph. Reuse their actual result,
+        // including any failed provider or legality check.
+        if price_only && self.missing_launch && cell.get().is_none() {
+            return Err(PriceError::Uninspected { missing: MissingServiceRates::LAUNCH });
+        }
+        cell.get_or_init(|| (self.quote)(class, effective_depth)).clone().map_err(PriceError::Launches)
+    }
+}
+
+impl std::fmt::Debug for Launches {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Launches")
+            .field("decode_rows", &self.decode_rows)
+            .field("history", &self.history)
+            .field("classes", &self.by_class.keys())
+            .finish()
+    }
+}
+
+impl PartialEq for Launches {
+    fn eq(&self, other: &Self) -> bool {
+        self.decode_rows == other.decode_rows
+            && self.history == other.history
+            && self.missing_launch == other.missing_launch
+            && (Arc::ptr_eq(&self.by_class, &other.by_class)
+                || (self.by_class.keys().eq(other.by_class.keys())
+                    && self.by_class.keys().all(|&rows| self.at(rows) == other.at(rows))))
+    }
+}
+
 /// What one launch's calls read and compute: its distinct kinds, each with
 /// its multiplicity (the calls of it the launch makes), and the submissions
 /// its calls end beyond its own (a streamed layer's parks and publications
 /// where the backend's parks are submission boundaries), each a submit and
-/// a wait beside device time. Every kind counts its launches at the same
-/// decode row classes. Each routed kind of its streamed layers maps to the
+/// a wait beside device time. Each routed kind of its streamed layers maps to the
 /// kinds of a layer's routed calls, in call order (`routed`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Census {
-    kinds: Vec<Kind>,
+    kinds: Vec<Work>,
+    launches: Launches,
     multiplicity: Vec<u64>,
     boundaries: u64,
-    decode_rows: u64,
     routed: BTreeMap<RoutedKind, Vec<usize>>,
 }
 
 impl Census {
-    /// The census of a launch making `calls`, each where it is a streamed
-    /// layer's call its gates price that layer's ([`LayerCall`]), and
-    /// ending `boundaries` submissions beyond its own, counting launches at
-    /// `decode_rows` decode row classes: equal calls are one kind.
-    ///
-    /// # Panics
-    /// Where a call counts its launches at other decode row classes or two
-    /// layers of one routed kind make other routed calls.
-    pub fn new(calls: impl IntoIterator<Item = (Kind, Option<LayerCall>)>, boundaries: u64, decode_rows: u64) -> Self {
-        let (mut kinds, mut multiplicity) = (Vec::<Kind>::new(), Vec::<u64>::new());
+    /// A composed execution plan owns launch counts independently of the
+    /// work census. No dispatch is attributed to an arbitrary source call.
+    pub fn new(
+        calls: impl IntoIterator<Item = (Work, Option<LayerCall>)>,
+        boundaries: u64,
+        launches: Launches,
+    ) -> Self {
+        let (mut kinds, mut multiplicity) = (Vec::<Work>::new(), Vec::<u64>::new());
         let mut layers = BTreeMap::<usize, (RoutedKind, Vec<usize>)>::new();
         for (call, of) in calls {
-            assert_eq!(call.launches.decode_rows(), decode_rows, "invariant violated: a launch's calls count their launches at one set of decode rows");
             let kind = match kinds.iter().position(|kind| *kind == call) {
                 Some(kind) => kind,
                 None => {
@@ -129,7 +267,10 @@ impl Census {
             match of {
                 Some(LayerCall::Routed(RoutedCall { kind: routed, layer })) => {
                     let (of, calls) = layers.entry(layer).or_insert_with(|| (routed, Vec::new()));
-                    assert_eq!(*of, routed, "invariant violated: streamed layer {layer}'s routed calls are of one kind");
+                    assert_eq!(
+                        *of, routed,
+                        "invariant violated: streamed layer {layer}'s routed calls are of one kind"
+                    );
                     calls.push(kind);
                 }
                 None => {}
@@ -138,9 +279,18 @@ impl Census {
         let mut routed = BTreeMap::<RoutedKind, Vec<usize>>::new();
         for (layer, (kind, calls)) in layers {
             let known = routed.entry(kind).or_insert_with(|| calls.clone());
-            assert_eq!(*known, calls, "invariant violated: streamed layer {layer} of {kind:?} makes other routed calls than its kind's");
+            assert_eq!(
+                *known, calls,
+                "invariant violated: streamed layer {layer} of {kind:?} makes other routed calls than its kind's"
+            );
         }
-        Self { kinds, multiplicity, boundaries, decode_rows, routed }
+        Self {
+            kinds,
+            multiplicity,
+            boundaries,
+            launches,
+            routed,
+        }
     }
 
     /// The kinds of the routed calls of a streamed layer of `kind`, in call
@@ -149,7 +299,9 @@ impl Census {
     /// # Panics
     /// Where `kind` is none of the census's streamed layers'.
     pub(crate) fn routed(&self, kind: RoutedKind) -> &[usize] {
-        self.routed.get(&kind).unwrap_or_else(|| panic!("invariant violated: {kind:?} is none of the census's routed kinds"))
+        self.routed
+            .get(&kind)
+            .unwrap_or_else(|| panic!("invariant violated: {kind:?} is none of the census's routed kinds"))
     }
 
     /// Whether this launch contains any streamed/banked routed layers.
@@ -157,21 +309,43 @@ impl Census {
         !self.routed.is_empty()
     }
 
-    /// The launch's distinct kinds.
-    pub fn kinds(&self) -> &[Kind] {
+    /// The class quote without an observed history, for isolated inquiries.
+    pub fn launches(&self, rows: u64) -> Result<Arc<ClassQuote>, PriceError> {
+        self.launches.at(rows)
+    }
+
+    pub(crate) fn price_quote(&self, rows: u64, depth: u32) -> Result<Arc<ClassQuote>, PriceError> {
+        self.launches.lookup(rows, HistoryDepth::At(depth), true)
+    }
+
+    pub(crate) fn quote(&self, rows: u64, depth: u32) -> Result<Arc<ClassQuote>, PriceError> {
+        self.launches.at_depth(rows, HistoryDepth::At(depth))
+    }
+
+    pub fn kinds(&self) -> &[Work] {
         &self.kinds
     }
 
     /// The most rows a decode launch of the census has: beyond, its prefill
     /// forms run.
     pub fn decode_rows(&self) -> u64 {
-        self.decode_rows
+        self.launches.decode_rows
     }
 
     /// Whether `rows` rows run the decode forms: one to the decode rows. The
     /// one comparison against them.
     pub(crate) fn decodes(&self, rows: u64) -> bool {
-        (1..=self.decode_rows).contains(&rows)
+        (1..=self.decode_rows()).contains(&rows)
+    }
+
+    /// The selected class represents one row per sequence for decode,
+    /// or a single prompt in the prefill regime.
+    pub(crate) fn class_sequences(&self, rows: u64) -> Result<u64, PriceError> {
+        if rows > self.decode_rows() {
+            return Ok(1);
+        }
+        self.decode_step(rows)?;
+        Ok(rows)
     }
 
     /// Whether `sequences` sequences, a row each, make one decode step: only
@@ -179,7 +353,10 @@ impl Census {
     pub(crate) fn decode_step(&self, sequences: u64) -> Result<(), PriceError> {
         match self.decodes(sequences) {
             true => Ok(()),
-            false => Err(PriceError::DecodeRows { rows: sequences, decode_rows: self.decode_rows }),
+            false => Err(PriceError::DecodeRows {
+                rows: sequences,
+                decode_rows: self.decode_rows(),
+            }),
         }
     }
 
@@ -196,12 +373,12 @@ impl Census {
     /// The weight formats its kinds read and compute in: the formats its
     /// rates price beside the activation format.
     pub fn formats(&self) -> Vec<Format> {
-        distinct(self.kinds.iter().flat_map(|kind| kind.work.formats()))
+        distinct(self.kinds.iter().flat_map(|kind| kind.formats()))
     }
 
     /// The history layouts its kinds' attention entries read.
     pub fn layouts(&self) -> Vec<Layout> {
-        distinct(self.kinds.iter().filter_map(|kind| kind.work.layout()))
+        distinct(self.kinds.iter().filter_map(|kind| kind.layout()))
     }
 }
 

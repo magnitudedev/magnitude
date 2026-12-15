@@ -326,21 +326,20 @@ pub enum GuessKind {
 impl GuessKind {
     pub const ALL: [Self; 2] = [Self::Chained, Self::Head];
 
-    /// Its word in the device's guesses and step words (guess.seismic's
-    /// GUESS_CHAINED, GUESS_HEAD).
+    /// The generated discriminant is shared with the device and packed step records.
     pub const fn word(self) -> i32 {
-        use magnitude_kernels::constants::{GUESS_CHAINED, GUESS_HEAD};
-        (match self {
-            Self::Chained => GUESS_CHAINED,
-            Self::Head => GUESS_HEAD,
-        }) as i32
+        use magnitude_kernels::entries::guess_chain::GuessKind as Tag;
+        match self {
+            Self::Chained => Tag::Chained as i32,
+            Self::Head => Tag::Head as i32,
+        }
     }
 
     /// The kind a device word names; none of 0, a row that made no guess.
     /// Panics on any other word: the device writes no other.
     pub fn of_word(word: i32) -> Option<Self> {
         match word {
-            0 => None,
+            w if w == magnitude_kernels::entries::guess_chain::GuessKind::None as i32 => None,
             word => Some(
                 Self::ALL
                     .into_iter()

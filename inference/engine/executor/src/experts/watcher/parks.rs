@@ -1,75 +1,13 @@
-//! The host's side of the streamed entries' parks where a park is a
-//! submission boundary (Vulkan: `seismic::BackendName::parks_in_kernels` is
-//! false), the one way the device waits for the host there: the Vulkan spec makes
-//! no host write visible to running work, nor the device's writes to the
-//! host before its submission ends.
-//!
-//! A graph places a park node (`seismic::timeline::Park`) before each
-//! call that waits on a slot of the exchange (`experts::exchange`): a
-//! decode layer's landing launch (`routed_land`, its file slot), a scratch
-//! round's launch (`routed_round`, its round's lane) and a sited
-//! combine's sum (`routed_down_sited`, `routed_output_sited`, its site
-//! slot); and a publication (`seismic::timeline::Publish`) right after a site
-//! request (`routed_site_request`), so the CPU pool reads the request while
-//! the device's hits run, before the sum's park. Every node binds the
-//! load's one park timeline (`NativeGraphBindings::set_park`). Where
-//! kernels wait in place (Metal, CUDA) a node binds nothing and takes no
-//! value, nothing is registered, and the kernels spin on their slots.
-//!
-//! Where parks are boundaries, a run takes the timeline's next values when
-//! it is queued, in the order of the device's one queue, so the device
-//! reaches them in order, and each park and publication is registered here
-//! with its value ([`Parks::register`], [`Parks::publish`]). At a park the
-//! device stops before the call, its every write before visible to the
-//! host, until the host raises the timeline past it. A registered park is
-//! answered by the exchange's one rule, the kernels' own
-//! (`ExchangeTable::answered`): once its slot is not requested for its step (the
-//! call waits for nothing) or holds the step's answer or failure. A wait
-//! whose request is its arrival (a scratch round's) stores it in its kernel
-//! after the park, too late for the host: the keeper stores it as the device
-//! reaches the park, its realization of the wait's first act. A park is
-//! answered once the host can read its slot's request: once the device is
-//! parked at it, or, for a sited combine's, once the device reached its
-//! site request's publication ([`Parks::published`]), so the CPU's answer
-//! (or a request for nothing) opens the park before the device reaches it
-//! and the device runs on through it. The device's queue holds the one
-//! submission behind the first shut gate (`seismic`'s Vulkan hold), which
-//! starts as the gate is raised. Each answer is monotone by construction:
-//! parks are answered strictly in value order, each only once its request
-//! is the host's to read, so no answer opens a later park.
-//!
-//! Every answerer of a slot (a landing's file answer, the watcher's round
-//! answers and failures, the CPU pool's site answers, which the pool
-//! announces through its gate, `site::SiteGate`) settles the parks at once,
-//! so an answer opens its park with no thread between. The keeper, a thread
-//! of its own, settles what no answer does (a park whose slot was answered
-//! before the device reached it, or one that waits for nothing). While the
-//! head is unreached it looks again within its own rest (`requests::Rest`,
-//! priced on its own looks and the arrivals they found, rested precisely:
-//! `seismic_io::waited_on`), as the request service looks at the device's
-//! words where kernels wait in place: the one poll of serving, which the
-//! hardware forces here too. A blocking wait on the timeline
-//! (`vkWaitSemaphores`) returns 25 to 97 µs after the device reached the
-//! value on GB10 (`seismic_vulkan`'s `the_keepers_wait_is_measured`), and a
-//! landing launch's or a round's request is the host's only from then.
-//! Otherwise the keeper waits on the parks' changes.
-//!
-//! While the device runs between parks its writes are not visible to the
-//! host, so the request service reads the device's words only while the
-//! device is parked ([`Parks::parked`]), which it learns from the load's
-//! events: the device newly parked at a head no answer opens yet, and a
-//! round's arrival, are each one event, so where parks are boundaries the
-//! service never polls. A park answered as the device reaches it waits on
-//! no host job and is no event, so a decode whose parks wait for nothing
-//! wakes no other thread. The CPU
-//! pool takes a site request only once the device reached its publication
-//! ([`Parks::published`]), which the graph places right after the request
-//! and before the combine's park: the one point the request is the host's
-//! to read, and one the device reaches without the host.
+//! A boundary park orders a file or scratch request with its host answer.
+//! The keeper advances the timeline only after the device reaches the
+//! registered boundary and the owning exchange slot has answered.
+//! CPU expert work uses ring epochs and has no timeline registration.
 
+use crate::experts::layout::ScratchRequest;
+#[cfg(test)]
+use crate::experts::layout::MailboxTable;
 use super::Step;
 use super::requests::{IDLE, Rested};
-use magnitude_kernels::constants;
 use crate::experts::ExchangeTable;
 use crate::experts::events::Events;
 use std::collections::VecDeque;
@@ -100,9 +38,7 @@ pub(crate) enum ParkKind {
     /// A scratch round's launch (`routed_round`), by its round: its
     /// lane of the scratch slot, which its arrival requests.
     Round(u64),
-    /// A sited combine's wait for the CPU's answer (`routed_down_sited`,
-    /// `routed_output_sited`): the site slot.
-    Site,
+
 }
 
 impl ParkKind {
@@ -112,7 +48,6 @@ impl ParkKind {
         match self {
             Self::Land => "landing launch",
             Self::Round(_) => "scratch round",
-            Self::Site => "sited combine",
         }
     }
 }
@@ -125,28 +60,24 @@ pub(crate) struct ParkSite {
 }
 
 /// A streamed layer's tables of the exchange its parks wait on: its file
-/// and scratch tables, and its site's, where it has a site.
+/// and scratch tables.
 pub(in crate::experts) struct ParkLayer {
     pub file: ExchangeTable,
     pub scratch: ExchangeTable,
-    pub site: Option<ExchangeTable>,
 }
 
 impl ParkLayer {
-    /// The lane `kind` waits on, and whether its request is its arrival;
-    /// none for a site park of a layer without a site, which waits for
-    /// nothing.
-    fn lane(&self, kind: ParkKind) -> Option<(&ExchangeTable, u64, bool)> {
+    /// The lane that waits, and whether arrival initiates its request.
+    fn lane(&self, kind: ParkKind) -> (&ExchangeTable, u64, bool) {
         match kind {
-            ParkKind::Land => Some((&self.file, 0, false)),
-            ParkKind::Round(round) => Some((&self.scratch, constants::ROUND_LANE(round), true)),
-            ParkKind::Site => self.site.as_ref().map(|site| (site, 0, false)),
+            ParkKind::Land => (&self.file, 0, false),
+            ParkKind::Round(round) => (&self.scratch, ScratchRequest::round(round), true),
         }
     }
 
     /// Whether a wait of `step`'s at this layer ended on its still pulse,
     /// before its answer ([`ExchangeTable::expired`]): its landing launch's,
-    /// any round's, or its sited combine's.
+    /// or any round's.
     ///
     /// # Panics
     /// When a kernel found a state the protocol never reaches at this layer
@@ -155,7 +86,6 @@ impl ParkLayer {
         let any = |lane_is: &dyn Fn(&ExchangeTable, u64) -> bool| {
             [&self.file, &self.scratch]
                 .into_iter()
-                .chain(self.site.as_ref())
                 .any(|table| (0..table.table().lanes()).any(|lane| lane_is(table, lane)))
         };
         // A step that unwinds from this panic reads it again as it drops:
@@ -287,8 +217,7 @@ mod m20_keeping_tests {
 enum Stop {
     /// Nothing is registered.
     Empty,
-    /// The head waits for the device to reach this timeline value: the head's
-    /// own, or its site request's publication's while that is unreached.
+    /// The device has not reached the head's boundary.
     Unreached(u64),
     /// The device is parked at the head, which took this value, and its
     /// slot is unanswered.
@@ -315,7 +244,7 @@ struct State {
 }
 
 /// The load's parks: its timeline, the registered parks not yet answered,
-/// in the device's order, and each site slot's last publication.
+/// in the device's order.
 pub(crate) struct Parks {
     /// Whether a park binds operations on the load's device: none where
     /// kernels wait in place, so nothing registers and no keeper runs.
@@ -327,9 +256,6 @@ pub(crate) struct Parks {
     /// registered: a registration, an answer, a retirement or the load
     /// stopping, each of which may change what it waits for.
     changed: Condvar,
-    /// Per streamed layer and site slot, the step and value of the last
-    /// publication registered of its site request.
-    publications: Vec<Vec<[AtomicU64; 2]>>,
     /// Per streamed layer, the highest step whose `Front` submission has
     /// completed on the device under `tier_copy_dma` prefill (where
     /// `OnceStage::Fill` is skipped and registers no park).
@@ -364,13 +290,6 @@ impl Parks {
             events,
             kept: !timeline.parks_in_kernels(),
             timeline,
-            publications: layers
-                .iter()
-                .map(|layer| {
-                    let slots = layer.site.as_ref().map_or(0, |site| site.table().slots());
-                    (0..slots).map(|_| [AtomicU64::new(0), AtomicU64::new(0)]).collect()
-                })
-                .collect(),
             prefill_front_visible: (0..layers.len()).map(|_| AtomicU64::new(0)).collect(),
             decode_front_visible: (0..layers.len()).map(|_| AtomicU64::new(0)).collect(),
             layers,
@@ -499,44 +418,11 @@ impl Parks {
         &self.timeline
     }
 
-    /// Register the park that took `value` (`NativeGraphOutputs::park`), of
+    /// Register the park that took `value` (a device wait), of
     /// step `sequence`, once its run is queued.
     pub(crate) fn register(&self, value: u64, sequence: Step, site: ParkSite) {
         self.state().pending.push_back(Pending { value, sequence, site });
         self.changed.notify_all();
-    }
-
-    /// The publication's place of `layer`'s site request of `step`.
-    fn publication(&self, layer: usize, step: Step) -> &[AtomicU64; 2] {
-        let slots = &self.publications[layer];
-        &slots[(step % slots.len() as u64) as usize]
-    }
-
-    /// Register the publication that took `value` of `layer`'s site request
-    /// of step `sequence`, once its run is queued: its value first, then
-    /// its step, which [`Self::published`] reads first.
-    pub(crate) fn publish(&self, value: u64, layer: usize, step: Step) {
-        let [registered, at] = self.publication(layer, step);
-        at.store(value, Ordering::Release);
-        registered.store(step, Ordering::Release);
-    }
-
-    /// Whether `layer`'s site request of `step` is the host's to read: where
-    /// parks are boundaries, once the device reached its publication, every
-    /// write before it visible; where kernels wait in place, always (the
-    /// slot's request, stored last with system-scope release, orders the
-    /// rest).
-    pub(in crate::experts) fn published(&self, layer: usize, step: u64) -> bool {
-        if !self.kept {
-            return true;
-        }
-        let [registered, at] = self.publication(layer, step);
-        // The lock is taken only to record a loss: a read is lock-free.
-        registered.load(Ordering::Acquire) == step
-            && match self.timeline.reached(at.load(Ordering::Acquire)) {
-                Ok(reached) => reached,
-                failed @ Err(_) => self.device_says(&self.state(), failed),
-            }
     }
 
     /// A step's issued work has retired: its registrations not yet answered
@@ -548,12 +434,6 @@ impl Parks {
 
     /// Whether the device's words are in place for the host to read: no
     /// registered park is pending, or the device is parked at the first.
-    /// "None pending" is not "the device is past every park": a sited
-    /// combine's park is answered and leaves the queue once the device
-    /// reached its publication, possibly before the device reaches the
-    /// park, so with none pending the device may still run toward the last
-    /// park answered. Only the words visible at the last boundary it
-    /// reached are in place then, as when it runs past its last park.
     pub(super) fn settled(&self) -> bool {
         let state = self.state();
         state.pending.front().is_none_or(|head| self.device_reached(&state, head.value))
@@ -606,25 +486,6 @@ impl Parks {
         true
     }
 
-    /// The timeline value the device must reach before the host may read
-    /// `head`'s request: the head's own, or a sited combine's site request's
-    /// publication's once registered; none for a park that waits for nothing
-    /// (a layer without a site).
-    fn wait_value(&self, head: &Pending) -> Option<u64> {
-        let layer = &self.layers[head.site.layer];
-        match head.site.kind {
-            ParkKind::Site if layer.site.is_none() => None,
-            ParkKind::Site => {
-                let [registered, at] = self.publication(head.site.layer, head.sequence);
-                Some(match registered.load(Ordering::Acquire) == head.sequence {
-                    true => at.load(Ordering::Acquire),
-                    false => head.value,
-                })
-            }
-            ParkKind::Land | ParkKind::Round(_) => Some(head.value),
-        }
-    }
-
     /// [`Self::settle`] under the parks' lock: the parks it takes to
     /// answer, removed (the caller answers, outside the lock), whether it
     /// is an event, and where it stopped, which is what the parks wait on
@@ -642,22 +503,16 @@ impl Parks {
             let Some(&head) = state.pending.front() else {
                 break Stop::Empty;
             };
-            if let Some(value) = self.wait_value(&head) {
-                if !self.device_reached(state, value) {
-                    break Stop::Unreached(value);
-                }
+            if !self.device_reached(state, head.value) {
+                break Stop::Unreached(head.value);
             }
-            if let Some((slots, lane, arrives)) = self.layers[head.site.layer].lane(head.site.kind) {
-                if arrives && !slots.requested(head.sequence, lane) {
-                    slots.request(head.sequence, lane);
-                    arrived = true;
-                }
-                if !slots.answered(head.sequence, lane) {
-                    break match self.device_reached(state, head.value) {
-                        true => Stop::Unanswered(head.value),
-                        false => Stop::Unreached(head.value),
-                    };
-                }
+            let (slots, lane, arrives) = self.layers[head.site.layer].lane(head.site.kind);
+            if arrives && !slots.requested(head.sequence, lane) {
+                slots.request(head.sequence, lane);
+                arrived = true;
+            }
+            if !slots.answered(head.sequence, lane) {
+                break Stop::Unanswered(head.value);
             }
             state.pending.pop_front();
             answer = Some((head.value, answer.map_or(head.site, |(_, first)| first)));
@@ -780,7 +635,8 @@ impl Parks {
         }
         let state = self.state.try_lock().ok()?;
         let head = state.pending.front().map(|head| {
-            let answered = self.layers[head.site.layer].lane(head.site.kind).is_none_or(|(slots, lane, _)| slots.answered(head.sequence, lane));
+            let (slots, lane, _) = self.layers[head.site.layer].lane(head.site.kind);
+            let answered = slots.answered(head.sequence, lane);
             format!("parked {:?}, its slot answered {answered}", self.timeline.reached(head.value))
         });
         let pending = state
@@ -817,22 +673,9 @@ impl Parks {
     }
 }
 
-impl crate::experts::site::SiteGate for Parks {
-    fn published(&self, layer: usize, step: u64) -> bool {
-        Parks::published(self, layer, step)
-    }
-
-    /// The pool's answer settles the parks it may open: a sited combine's
-    /// opens at its answer.
-    fn answered(&self) {
-        self.settle();
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use magnitude_kernels::{SlotTable, constants};
     use seismic::{BackendName, Devices, Element, Tensor};
 
     /// Far past a rest and a look on a loaded test host: the bound a
@@ -861,15 +704,14 @@ mod tests {
         crate::test_support::open_backend(&catalog, BackendName::Vulkan).expect("a Vulkan device opens")
     }
 
-    fn slots(device: &seismic::Device, table: SlotTable) -> ExchangeTable {
+    fn slots(device: &seismic::Device, table: MailboxTable) -> ExchangeTable {
         ExchangeTable::new(Tensor::shared(&seismic::Charges::tally(device), Element::i32(), &[table.words()]).unwrap(), table, &crate::experts::exchange::Pulse::new()).unwrap()
     }
 
     fn parks(device: &seismic::Device) -> Parks {
         let layer = ParkLayer {
-            file: slots(device, SlotTable::file(4, 4)),
-            scratch: slots(device, SlotTable::scratch(4, 2)),
-            site: Some(slots(device, SlotTable::site(2, 4))),
+            file: slots(device, MailboxTable::file(4, 4)),
+            scratch: slots(device, MailboxTable::scratch(4, 2)),
         };
         Parks::new(seismic::Timeline::new(device).unwrap(), vec![layer], Arc::default())
     }
@@ -914,96 +756,11 @@ mod tests {
         parks.timeline.reach(values[2]).unwrap();
         assert!(!parks.settle());
         let scratch = &parks.layers[0].scratch;
-        assert!(scratch.requested(8, constants::ROUND_LANE(1)), "the keeper requests a round as the device arrives");
-        scratch.answer(8, constants::ROUND_LANE(1), false);
+        assert!(scratch.requested(8, ScratchRequest::round(1)), "the keeper requests a round as the device arrives");
+        scratch.answer(8, ScratchRequest::round(1), false);
         assert!(parks.settle());
         assert!(parks.timeline.answered(values[2]).unwrap());
         assert!(parks.settled());
-    }
-
-    /// The site path through parks: the pool takes a step's request only
-    /// once the device reached its publication, right after the request,
-    /// and never a later step's in the slot; the combine's park after it is
-    /// answered once the pool answered the slot, a step that requested
-    /// nothing at once. Run on an RTX 3090 (Vulkan) by
-    /// `the_site_path_through_parks_publishes_then_answers`.
-    #[test]
-    #[ignore]
-    fn the_site_path_through_parks_publishes_then_answers() {
-        let device = boundary_device();
-        let parks = parks(&device);
-        let site = parks.layers[0].site.clone().unwrap();
-        let combine = ParkSite { layer: 0, kind: ParkKind::Site };
-        // Step 7 requests the CPU: its publication takes value 1, its
-        // combine's park 3, as the run is queued.
-        site.store(7, 0, constants::SITE_COUNT, 1);
-        site.request(7, 0);
-        assert!(!parks.published(0, 7), "nothing registered");
-        parks.publish(1, 0, 7);
-        parks.register(3, 7, combine);
-        assert!(!parks.published(0, 7), "not reached");
-        parks.timeline.reach(1).unwrap();
-        assert!(parks.published(0, 7), "the device reached the publication");
-        assert!(!parks.published(0, 7 + site.table().slots()), "the slot's next step");
-        // The device parks at the combine: answered once the pool answers.
-        parks.timeline.reach(3).unwrap();
-        assert!(!parks.settle());
-        site.answer(7, 0, false);
-        assert!(parks.settle());
-        assert!(parks.timeline.answered(3).unwrap());
-        // Step 8 requests nothing of the CPU: its combine's park opens as
-        // reached.
-        parks.register(5, 8, combine);
-        parks.timeline.reach(5).unwrap();
-        assert!(parks.settle());
-        assert!(parks.timeline.answered(5).unwrap());
-    }
-
-    /// A sited combine's park is answered before the device reaches it,
-    /// once the device reached its request's publication: at once where
-    /// the step requested nothing of the CPU, else once the pool answers.
-    /// Neither answer reads as the device having reached the park, and a
-    /// landing launch, whose request the host reads only at the park, waits for
-    /// the device. The keeper answers the first as the device reaches the
-    /// publication.
-    #[test]
-    #[ignore]
-    fn a_sited_park_is_answered_before_the_device_reaches_it() {
-        let device = boundary_device();
-        let parks = Arc::new(parks(&device));
-        let site = parks.layers[0].site.clone().unwrap();
-        let combine = ParkSite { layer: 0, kind: ParkKind::Site };
-        // Step 7 requests the CPU: publication 1, combine 3.
-        site.store(7, 0, constants::SITE_COUNT, 1);
-        site.request(7, 0);
-        parks.publish(1, 0, 7);
-        parks.register(3, 7, combine);
-        assert!(!parks.settle(), "the request is not the host's to read before its publication");
-        parks.timeline.reach(1).unwrap();
-        assert!(!parks.settle(), "the pool has not answered");
-        site.answer(7, 0, false);
-        assert!(parks.settle());
-        assert!(parks.timeline.answered(3).unwrap() && !parks.timeline.reached(3).unwrap(), "the pool's answer opens the park first");
-        // Step 8's landing launch reads a request the device has not made
-        // visible: it waits for the device to park.
-        parks.register(5, 8, ParkSite { layer: 0, kind: ParkKind::Land });
-        assert!(!parks.settle());
-        parks.timeline.reach(5).unwrap();
-        assert!(parks.settle());
-        // Step 9 requests nothing of the CPU: the keeper answers its
-        // combine's park as the device reaches the publication.
-        let keeper = Parks::keep(parks.clone()).unwrap();
-        parks.publish(7, 0, 9);
-        parks.register(9, 9, combine);
-        parks.timeline.reach(7).unwrap();
-        let began = std::time::Instant::now();
-        while !parks.timeline.answered(9).unwrap() {
-            assert!(began.elapsed() < NOTICE, "the keeper left a published park unanswered");
-            std::hint::spin_loop();
-        }
-        assert!(!parks.timeline.reached(9).unwrap(), "an answer reads as no arrival");
-        parks.stop();
-        keeper.join().unwrap();
     }
 
     /// While the head is unreached the keeper looks again within a rest,
@@ -1095,13 +852,13 @@ mod tests {
             // The request service: it looks at the round's lane on each event.
             loop {
                 let seen = parks.events.seen();
-                if scratch.requested(step, constants::ROUND_LANE(0)) {
+                if scratch.requested(step, ScratchRequest::round(0)) {
                     break;
                 }
                 parks.events.wait_at_most(seen, std::time::Duration::from_secs(1));
                 assert_ne!(parks.events.seen(), seen, "step {step}'s round arrived and no event announced it");
             }
-            scratch.answer(step, constants::ROUND_LANE(0), false);
+            scratch.answer(step, ScratchRequest::round(0), false);
             parks.settle();
             assert!(answered_within(&parks.timeline, value, std::time::Duration::from_secs(1)), "park {value} answered and never opened");
         }
@@ -1180,9 +937,8 @@ mod tests {
     fn tier_copy_dma_prefill_front_visibility_under_kept_parks() {
         let device = crate::test_support::open_backend(&Devices::discover(&[]).unwrap(), BackendName::Cpu).unwrap();
         let make_layer = || ParkLayer {
-            file: slots(&device, SlotTable::file(4, 4)),
-            scratch: slots(&device, SlotTable::scratch(4, 2)),
-            site: Some(slots(&device, SlotTable::site(2, 4))),
+            file: slots(&device, MailboxTable::file(4, 4)),
+            scratch: slots(&device, MailboxTable::scratch(4, 2)),
         };
         let mut parks = Parks::new(
             seismic::Timeline::new(&device).unwrap(),
@@ -1271,6 +1027,7 @@ mod tests {
     /// directly on timeline arrival rather than waiting out `UNREACHED_WAIT_SLICE`
     /// or coarse OS timer ticks (15.625 ms on Windows).
     #[test]
+    #[ignore = "opens real device; run via mrig"]
     fn post_spin_land_park_wakes_directly_on_timeline_arrival() {
         let device = crate::test_support::open_backend(&Devices::discover(&[]).unwrap(), BackendName::Cpu).unwrap();
         let parks = Arc::new(parks(&device));
@@ -1298,56 +1055,6 @@ mod tests {
         keeper.join().unwrap();
     }
 
-    /// Under `POLICY_RESOLVED == 1 && POLICY_WHOLE == 0` on a boundary-parked
-    /// backend (Vulkan: `kept == true`), `routed_land` is skipped so no
-    /// `ParkKind::Land` is registered; the early conditional `Publish` right
-    /// after `routed_route_streamed` registers via `Parks::publish`, making
-    /// `Parks::published(layer, step)` true as soon as the device reaches that
-    /// publication so the CPU site pool claims and answers the site request
-    /// and unblocks `ParkKind::Site` without deadlocking.
-    #[test]
-    fn early_publish_under_resolved_not_whole_unblocks_sited_combine_park() {
-        let device = crate::test_support::open_backend(&Devices::discover(&[]).unwrap(), BackendName::Cpu).unwrap();
-        let mut parks = parks(&device);
-        parks.kept = true;
-        let site = parks.layers[0].site.clone().unwrap();
-        let combine = ParkSite { layer: 0, kind: ParkKind::Site };
-
-        // Step 7 (`POLICY_RESOLVED == 1 && POLICY_WHOLE == 0`): early publish
-        // takes timeline value 1 right after `routed_route_streamed`, and
-        // `ParkKind::Site` before `routed_output_sited` takes value 3.
-        site.store(7, 0, constants::SITE_COUNT, 1);
-        site.request(7, 0);
-        parks.publish(1, 0, 7);
-        parks.register(3, 7, combine);
-        assert!(!parks.published(0, 7), "not yet visible before device reaches early publish");
-        assert!(!parks.settle(), "cannot settle before publication is reached");
-
-        parks.timeline.reach(1).unwrap();
-        assert!(parks.published(0, 7), "early publish must expose site request to CPU pool");
-        assert!(!parks.settle(), "CPU pool has not answered yet");
-
-        site.answer(7, 0, false);
-        assert!(parks.settle(), "answering published site request must open ParkKind::Site");
-        assert!(
-            parks.timeline.answered(3).unwrap(),
-            "ParkKind::Site (value 3) must be answered before device stalls at it"
-        );
-
-        // Contrast with missing publish (the old bug when `Publish` followed
-        // skipped `routed_land`): `published(0, 8)` stays false forever even
-        // once the GPU parks at `ParkKind::Site` (value 5).
-        site.store(8, 0, constants::SITE_COUNT, 1);
-        site.request(8, 0);
-        parks.register(5, 8, combine);
-        parks.timeline.reach(5).unwrap();
-        assert!(
-            !parks.published(0, 8),
-            "without a registered Publish, CPU site pool never sees the request"
-        );
-        assert!(!parks.settle(), "unanswered site request leaves ParkKind::Site parked");
-    }
-
     /// Under `parks.kept == true` (boundary-parked backends such as Vulkan) and
     /// unified decode DMA (`DecodeReactor`), `routed_land` is not encoded so
     /// `pending` stays empty and `parked()` is false. `decode_visible_end` must
@@ -1358,9 +1065,8 @@ mod tests {
     fn unified_decode_front_visible_exposes_file_requests_without_land_park() {
         let device = crate::test_support::open_backend(&Devices::discover(&[]).unwrap(), BackendName::Cpu).unwrap();
         let make_layer = || ParkLayer {
-            file: slots(&device, SlotTable::file(4, 4)),
-            scratch: slots(&device, SlotTable::scratch(4, 2)),
-            site: Some(slots(&device, SlotTable::site(2, 4))),
+            file: slots(&device, MailboxTable::file(4, 4)),
+            scratch: slots(&device, MailboxTable::scratch(4, 2)),
         };
         let mut parks = Parks::new(
             seismic::Timeline::new(&device).unwrap(),

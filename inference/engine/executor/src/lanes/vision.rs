@@ -1,21 +1,21 @@
 //! Sole join of prepared vision controls and their planned device resources.
 
 use crate::{
-    InvariantError, NativeGraphOutputLease, NativeGraphWorkspaceLease, PoolClass, ResourceDomainId,
+    InvariantError, OutputLease, WorkspaceLease, PoolClass, ResourceDomainId,
 };
 use magnitude_batching::ValidatedVisionBatch;
 
 pub struct VisionLaunchInputs {
     batch: ValidatedVisionBatch,
-    workspace: NativeGraphWorkspaceLease,
-    output: NativeGraphOutputLease,
+    workspace: WorkspaceLease,
+    output: OutputLease,
 }
 
 impl VisionLaunchInputs {
     pub fn new(
         batch: ValidatedVisionBatch,
-        workspace: NativeGraphWorkspaceLease,
-        output: NativeGraphOutputLease,
+        workspace: WorkspaceLease,
+        output: OutputLease,
     ) -> Self {
         Self {
             batch,
@@ -27,8 +27,8 @@ impl VisionLaunchInputs {
 
 pub struct ValidatedVisionLaunch {
     core: VisionLaunchCore,
-    workspace: NativeGraphWorkspaceLease,
-    output: NativeGraphOutputLease,
+    workspace: WorkspaceLease,
+    output: OutputLease,
 }
 
 impl ValidatedVisionLaunch {
@@ -72,8 +72,8 @@ impl ValidatedVisionLaunch {
         &mut self,
     ) -> (
         &VisionLaunchCore,
-        &mut NativeGraphWorkspaceLease,
-        &mut NativeGraphOutputLease,
+        &mut WorkspaceLease,
+        &mut OutputLease,
     ) {
         (&self.core, &mut self.workspace, &mut self.output)
     }
@@ -81,8 +81,8 @@ impl ValidatedVisionLaunch {
         self,
     ) -> (
         VisionLaunchCore,
-        NativeGraphWorkspaceLease,
-        NativeGraphOutputLease,
+        WorkspaceLease,
+        OutputLease,
     ) {
         (self.core, self.workspace, self.output)
     }

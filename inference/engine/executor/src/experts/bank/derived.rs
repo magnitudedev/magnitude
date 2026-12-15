@@ -6,11 +6,9 @@
 //! The ledger's estimate gives that room (`Estimate::target`), and
 //! [`shared_targets`] divides it among a store's holdings, recomputed at
 //! every reading; nothing of it is stored, so a reading after memory frees
-//! derives the larger bank whatever came before. The block is the one
-//! threshold, both ways ([`held_target`]): the bank grows once the room
-//! holds a block more than it holds, and shrinks once it holds a block more
-//! than the room, so a move of the room within a block (others' jitter)
-//! resizes nothing. [`bank_move`] turns a target and the slots held into
+//! derives the larger bank whatever came before. The smallest pool block
+//! bounds positive changes. Within a charge plateau the bank can join
+//! already paid granules. Shrinks search the exact pooled charge curve. [`bank_move`] turns a target and the slots held into
 //! the one resize a store may run.
 
 use crate::domain::BankHolding;
@@ -22,8 +20,7 @@ use crate::planning::BankTier;
 /// them is chosen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BankShape {
-    /// The granule pool's block: the least resize either way, and the unit
-    /// for shedding `owed` bytes.
+    /// Smallest block charge among the pools of this holding.
     block_bytes: u64,
     /// The slots one decode step holds at once, held as committed memory
     /// (`CommittedKind::BankFloor`), never cache.
@@ -47,11 +44,15 @@ impl BankShape {
         Self { block_bytes, floor_slots: floor, saturation_slots: ceiling.min(bound).max(floor) }
     }
 
-    /// The granule pool's block: the least resize either way, so a target
-    /// moves what the holding holds only once it lies a block from it
-    /// ([`held_target`]).
+    /// Minimum positive charge increment, also the pressure threshold.
     pub fn block_bytes(&self) -> u64 {
         self.block_bytes
+    }
+
+    /// An advance can join spare granules without opening a block. A
+    /// positive increase must cover at least the smallest pool block.
+    pub(crate) fn admits_increment(&self, bytes: u64) -> bool {
+        bytes == 0 || bytes >= self.block_bytes
     }
 
     /// The shape of a host tier of at most `ceiling` host slots, growing by
@@ -238,20 +239,21 @@ pub fn clamped_host_slots(
     host_estimate: &Estimate,
     plan: &crate::planning::ExpertBankPlan,
 ) -> u64 {
-    clamped_host_slots_for_share(host_estimate, plan, 1, 0)
+    clamped_host_slots_for_share(
+        host_estimate, plan, 1, host_estimate.unallocated_prefill_reserve(plan.prefill_idle_host_bytes),
+    )
 }
 
 /// Single-owner host-slot sizing within live `HostRam` pinned import room up to
 /// `ceiling` host slots, partitioning evenly across `shared_host_ranks`
-/// concurrent ranks in one process while withholding `extra_host_reserve`
-/// (e.g. unbound lazy drafter/vision host upload staging) and one host-slot
-/// margin per concurrent peer.
+/// concurrent ranks in one process while withholding unallocated `reserve`
+/// demand across the ranks plus one host-slot margin per concurrent peer.
 fn host_slots_for_share_up_to(
     host_estimate: &Estimate,
     plan: &crate::planning::ExpertBankPlan,
     ceiling: u64,
     shared_host_ranks: usize,
-    extra_host_reserve: u64,
+    reserve: u64,
 ) -> u64 {
     if ceiling == 0 || !plan.tiered() {
         return 0;
@@ -263,31 +265,30 @@ fn host_slots_for_share_up_to(
     };
     let share = shared_host_import_room(
         host_estimate,
-        plan.prefill_idle_host_bytes,
-        plan.host_charge(1).unwrap_or(0),
+        plan.host_charge(1).expect("a planned host slot fits its tier"),
         shared_host_ranks,
-        extra_host_reserve,
+        reserve,
     );
     target_slots(share, &shape, &charge)
 }
 
 /// Like [`clamped_host_slots`], partitioning live `HostRam` pinned import room
 /// evenly across `shared_host_ranks` concurrent ranks in one process while
-/// withholding `extra_host_reserve` (e.g. unbound lazy drafter/vision host
-/// upload staging) and one host-slot margin per concurrent peer so `P >= 2`
+/// withholding unallocated demand across the ranks, plus one host-slot
+/// margin per concurrent peer so `P >= 2`
 /// parallel host-backing threads never oversubscribe cgroup / physical RAM.
 pub fn clamped_host_slots_for_share(
     host_estimate: &Estimate,
     plan: &crate::planning::ExpertBankPlan,
     shared_host_ranks: usize,
-    extra_host_reserve: u64,
+    reserve: u64,
 ) -> u64 {
     host_slots_for_share_up_to(
         host_estimate,
         plan,
         plan.host_slots,
         shared_host_ranks,
-        extra_host_reserve,
+        reserve,
     )
 }
 
@@ -300,27 +301,23 @@ pub fn overflow_host_slots_for_share(
     host_estimate: &Estimate,
     plan: &crate::planning::ExpertBankPlan,
     shared_host_ranks: usize,
-    extra_host_reserve: u64,
+    reserve: u64,
 ) -> u64 {
     host_slots_for_share_up_to(
         host_estimate,
         plan,
         plan.host_ceiling().unwrap_or(0),
         shared_host_ranks,
-        extra_host_reserve,
+        reserve,
     )
 }
 
 pub(crate) fn shared_host_import_room(
     host_estimate: &Estimate,
-    prefill_idle_host_bytes: u64,
     slot_bytes: u64,
     shared_host_ranks: usize,
-    extra_host_reserve: u64,
+    reserve: u64,
 ) -> u64 {
-    let reserve = host_estimate
-        .unallocated_prefill_reserve(prefill_idle_host_bytes)
-        .saturating_add(extra_host_reserve);
     let room = host_estimate.pinned_import_room().saturating_sub(reserve);
     if shared_host_ranks > 1 {
         let concurrent_margin = slot_bytes.saturating_mul((shared_host_ranks - 1) as u64);
@@ -351,7 +348,7 @@ pub fn import_target(estimate: &Estimate, beside: u64, shape: &BankShape, charge
 ///   below `held`), physical relief fires toward `fits_hold` once the deficit
 ///   reaches `block_bytes`;
 /// - when `owed > 0` (in-process claims or persistent shortage relief),
-///   shedding fires immediately at exact `block_bytes` granularity, and any
+///   shedding releases the smallest sufficient whole-block cut, and any
 ///   overlap with `external_over` is spent once (`held.min(sheds)`), never
 ///   double-released;
 /// - growth is judged against `grow_room`, leaving `guarantee` headroom free
@@ -387,7 +384,7 @@ fn held_target_with_pressure_gated(
     let pressure_shrink = external_over > 0 && fits_hold < at && above_floor.saturating_sub(hold_room) >= block;
     let should_shrink = at > shape.saturation_slots || pressure_shrink;
     let gain = charge(fits_grow).saturating_sub(charge(at));
-    let should_grow = allow_grow && owed == 0 && external_over == 0 && !should_shrink && fits_grow > at && gain >= block;
+    let should_grow = allow_grow && owed == 0 && external_over == 0 && !should_shrink && fits_grow > at && shape.admits_increment(gain);
     let held = if at > shape.saturation_slots {
         shape.saturation_slots.min(if pressure_shrink { fits_hold } else { shape.saturation_slots })
     } else if pressure_shrink {
@@ -400,7 +397,10 @@ fn held_target_with_pressure_gated(
     if owed == 0 {
         return held;
     }
-    let left = above_floor.saturating_sub(owed.div_ceil(block).saturating_mul(block));
+    // A 12-byte cut can repay 10 bytes even if the smallest block is 8.
+    // Search the actual charge staircase instead of rounding to multiples
+    // of an unrelated pool's block.
+    let left = above_floor.saturating_sub(owed.max(block));
     let sheds = slots_within(left, (shape.floor_slots, at), &|slots| Ok::<_, std::convert::Infallible>(charge(slots)))
         .unwrap_or_else(|never| match never {});
     held.min(sheds)
@@ -509,6 +509,32 @@ pub fn derive_with_device_reserve<'t>(
     targets: &'t [HoldingTarget<'t>],
     device_growth_reserve: u64,
 ) -> Vec<(&'t HoldingTarget<'t>, u64)> {
+    derive_with_rank_reserve(ledgers, targets, RankReserve { workspace: (0, 0), deferred: (device_growth_reserve, 0) })
+}
+
+/// Physical placement of a sharded rank's workspace and outstanding
+/// imports/state, each (device store, separate host store).
+#[derive(Clone, Copy)]
+pub(crate) struct RankReserve {
+    pub workspace: (u64, u64),
+    pub deferred: (u64, u64),
+}
+
+impl RankReserve {
+    pub(crate) fn device(self, estimate: &Estimate) -> u64 {
+        estimate.rank_workspace_gap(self.workspace.0).saturating_add(self.deferred.0)
+    }
+
+    pub(crate) fn host(self, estimate: &Estimate) -> u64 {
+        estimate.rank_workspace_gap(self.workspace.1).saturating_add(self.deferred.1)
+    }
+}
+
+pub(crate) fn derive_with_rank_reserve<'t>(
+    ledgers: &DeviceLedgers,
+    targets: &'t [HoldingTarget<'t>],
+    rank: RankReserve,
+) -> Vec<(&'t HoldingTarget<'t>, u64)> {
     let mut stores: Vec<seismic::StoreIdentity> = Vec::new();
     for target in targets {
         let store = ledgers.of(target.tier).store();
@@ -533,7 +559,7 @@ pub fn derive_with_device_reserve<'t>(
                 let budget = estimate.pinned_budget();
                 let limit = estimate.cap().map_or(budget, |cap| budget.min(cap));
                 let planned = members.iter().map(|target| target.prefill_reserve).max().unwrap_or(0);
-                let unallocated_prefill = estimate.unallocated_prefill_reserve(planned);
+                let unallocated_prefill = estimate.unallocated_prefill_reserve(planned).saturating_add(rank.host(&estimate));
                 let mut hold_room = estimate.pinned_hold_room();
                 let mut grow_room = estimate.pinned_grow_room().saturating_sub(unallocated_prefill);
                 let mut external_over = estimate.held_non_yielding().saturating_sub(limit);
@@ -557,7 +583,7 @@ pub fn derive_with_device_reserve<'t>(
                 } else {
                     estimate.grow_room()
                 }
-                .saturating_sub(device_growth_reserve);
+                .saturating_sub(rank.device(&estimate));
                 let external_over = estimate.held_non_yielding().saturating_sub(limit);
                 (estimate.hold_room(), grow_room, external_over)
             };

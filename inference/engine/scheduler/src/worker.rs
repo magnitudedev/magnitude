@@ -243,6 +243,7 @@ impl<C> Reply<C> {
 struct Envelope<C> {
     command: WorkerCommand,
     reply: Arc<Reply<C>>,
+    counted: bool,
 }
 enum Item<C> {
     Control(Envelope<C>),
@@ -298,10 +299,12 @@ impl<C: Clone> Inbox<C> {
         match &mut self.phase {
             InboxPhase::Stopped(cause) => Err(DispatchError::Stopped(cause.clone())),
             InboxPhase::Open { items, .. } => {
-                if self.outstanding >= capacity {
-                    return Err(DispatchError::Full);
+                if envelope.counted {
+                    if self.outstanding >= capacity {
+                        return Err(DispatchError::Full);
+                    }
+                    self.outstanding += 1;
                 }
-                self.outstanding += 1;
                 items.push_back(Item::Control(envelope));
                 Ok(())
             }
@@ -351,12 +354,33 @@ impl<C: Clone> Mailbox<C> {
             Envelope {
                 command,
                 reply: reply.clone(),
+                counted: true,
             },
             self.capacity,
         )?;
         drop(state);
         self.changed.notify_one();
         Ok(reply)
+    }
+    fn dispatch_lifecycle(&self, command: WorkerCommand) -> Result<Arc<Reply<C>>, C> {
+        let reply = Arc::new(Reply::new());
+        let mut state = self.state.lock().unwrap();
+        match state.push_control(
+            Envelope {
+                command,
+                reply: reply.clone(),
+                counted: false,
+            },
+            self.capacity,
+        ) {
+            Ok(()) => {
+                drop(state);
+                self.changed.notify_one();
+                Ok(reply)
+            }
+            Err(DispatchError::Stopped(cause)) => Err(cause),
+            Err(DispatchError::Full) => unreachable!("uncounted lifecycle control never fails Full"),
+        }
     }
     fn release(&self) {
         self.state.lock().unwrap().outstanding -= 1;
@@ -402,11 +426,13 @@ impl<C: Clone> Mailbox<C> {
     }
     /// Deliver one reply. Returns the request to cancel when the caller had
     /// abandoned an admission that the owner accepted.
-    fn deliver(&self, reply: &Reply<C>, result: Result<WorkerReply, CallError<C>>) -> Option<RequestId> {
+    fn deliver(&self, reply: &Reply<C>, counted: bool, result: Result<WorkerReply, CallError<C>>) -> Option<RequestId> {
         match reply.deliver(result) {
             Ok(()) => None,
             Err(abandoned) => {
-                self.release();
+                if counted {
+                    self.release();
+                }
                 match abandoned {
                     Ok(WorkerReply::Admitted { request, .. }) => Some(request),
                     _ => None,
@@ -423,7 +449,7 @@ impl<C: Clone> Mailbox<C> {
         }
         for item in pending {
             if let Item::Control(envelope) = item {
-                self.deliver(&envelope.reply, Err(CallError::Stopped(cause.clone())));
+                self.deliver(&envelope.reply, envelope.counted, Err(CallError::Stopped(cause.clone())));
             }
         }
     }
@@ -479,6 +505,7 @@ impl<C: Clone + Send + 'static> WorkerWakeHandle<C> {
 struct PendingCall<C> {
     reply: Arc<Reply<C>>,
     mailbox: Arc<Mailbox<C>>,
+    counted: bool,
 }
 
 /// One response to one closed worker command.
@@ -492,7 +519,9 @@ impl<C: Clone> Call<C> {
             .take()
             .expect("worker reply waited after consumption");
         let result = pending.reply.wait();
-        pending.mailbox.release();
+        if pending.counted {
+            pending.mailbox.release();
+        }
         result
     }
 }
@@ -507,7 +536,9 @@ impl<C: Clone> Future for Call<C> {
         let Poll::Ready(result) = pending.reply.poll(cx.waker()) else {
             return Poll::Pending;
         };
-        pending.mailbox.release();
+        if pending.counted {
+            pending.mailbox.release();
+        }
         this.pending = None;
         Poll::Ready(result)
     }
@@ -521,7 +552,9 @@ impl<C: Clone> Drop for Call<C> {
             if let Ok(WorkerReply::Admitted { request, .. }) = result {
                 pending.mailbox.push(Event::Cancel(request));
             }
-            pending.mailbox.release();
+            if pending.counted {
+                pending.mailbox.release();
+            }
         }
     }
 }
@@ -671,6 +704,29 @@ impl<C: Clone + Send + 'static> Client<C> {
             pending: Some(PendingCall {
                 reply,
                 mailbox: self.mailbox.clone(),
+                counted: true,
+            }),
+        })
+    }
+    /// Dispatch a non-admitting lifecycle command (`Stop`,
+    /// `AttachMeasurementProcess`, `Reprice`). Bypasses the bounded admitting
+    /// control capacity so it can only fail when execution has already stopped.
+    pub fn dispatch_lifecycle(&self, command: WorkerCommand) -> Result<Call<C>, C> {
+        assert!(
+            matches!(
+                command,
+                WorkerCommand::Stop { .. }
+                    | WorkerCommand::AttachMeasurementProcess { .. }
+                    | WorkerCommand::Reprice
+            ),
+            "dispatch_lifecycle only accepts non-admitting lifecycle signals"
+        );
+        let reply = self.mailbox.dispatch_lifecycle(command)?;
+        Ok(Call {
+            pending: Some(PendingCall {
+                reply,
+                mailbox: self.mailbox.clone(),
+                counted: false,
             }),
         })
     }
@@ -699,7 +755,7 @@ fn run<C: Clone>(owner: &mut dyn Driven<Stopped = C>, mailbox: &Mailbox<C>) -> C
                     let result = owner
                         .command(envelope.command, now())
                         .map_err(CallError::Refused);
-                    if let Some(request) = mailbox.deliver(&envelope.reply, result) {
+                    if let Some(request) = mailbox.deliver(&envelope.reply, envelope.counted, result) {
                         owner.event(Event::Cancel(request), now());
                     }
                 }
@@ -1119,6 +1175,31 @@ mod tests {
         let ordered: Vec<_> = seen.into_iter().filter(|event| *event != "run").collect();
         assert_eq!(ordered, ["command", "command", "command", "command", "release room", "cancel"]);
         drop(held);
+        worker.close();
+    }
+
+    #[test]
+    fn lifecycle_dispatch_bypasses_a_saturated_control_queue() {
+        let (mut worker, observed, _wakes) = recorder();
+        assert_eq!(observed.recv_timeout(TIMEOUT).unwrap(), "run");
+        let client = worker.client();
+        let _c1 = client.dispatch(WorkerCommand::Observe).unwrap();
+        let _c2 = client.dispatch(WorkerCommand::Observe).unwrap();
+        let _c3 = client.dispatch(WorkerCommand::Observe).unwrap();
+        let _c4 = client.dispatch(WorkerCommand::Observe).unwrap();
+        assert!(matches!(
+            client.dispatch(WorkerCommand::Observe),
+            Err(DispatchError::Full)
+        ));
+        // Non-admitting lifecycle signals must never be rejected with Full.
+        let stop = client
+            .dispatch_lifecycle(WorkerCommand::Stop { request: RequestId(7) })
+            .expect("lifecycle Stop bypasses full control queue");
+        let reprice = client
+            .dispatch_lifecycle(WorkerCommand::Reprice)
+            .expect("lifecycle Reprice bypasses full control queue");
+        assert!(matches!(stop.wait(), Ok(WorkerReply::Acknowledged)));
+        assert!(matches!(reprice.wait(), Ok(WorkerReply::Acknowledged)));
         worker.close();
     }
 }

@@ -1,3 +1,4 @@
+use crate::experts::layout::PlacementRow;
 use crate::experts::watcher::low_word;
 use super::stack::{RoutedRead, Stack};
 
@@ -40,7 +41,7 @@ impl Directory {
     /// Carry `promotion` through its copy to its completion: its expert.
     fn complete(&mut self, promotion: &Promotion) -> (usize, usize) {
         let tier = self.hold_tier(promotion.layer, promotion.expert).expect("a promoted expert is kept in the tier");
-        self.copy(promotion.group, promotion.record, tier, 0);
+        self.copy(promotion.group, promotion.record, tier, CopyTicket::fixture(0));
         self.promoted(vec![(promotion.group, promotion.record)], Point::START, &steps());
         (promotion.layer, promotion.expert)
     }
@@ -271,7 +272,7 @@ fn lent_vram_promotion_retains_host_copy_so_prefill_lease_has_zero_writebacks_or
     let mut completed = Vec::new();
     for p in &asked.promotions {
         let tier = directory.hold_tier(p.layer, p.expert).expect("in host tier");
-        directory.copy(p.group, p.record, tier, p.record.0 as u64);
+        directory.copy(p.group, p.record, tier, CopyTicket::fixture(p.record.0 as u64));
         completed.push((p.group, p.record));
         if p.record.index() < 2 {
             lent_experts.push(p.expert);
@@ -294,7 +295,7 @@ fn lent_vram_promotion_retains_host_copy_so_prefill_lease_has_zero_writebacks_or
     let backs = directory.backs_queued();
     assert_eq!(backs.len(), lent_experts.len(), "hot 0..lent experts must queue D2H WriteBacks on lease");
     for (i, (group, bank_rec, _, _)) in backs.into_iter().enumerate() {
-        directory.back_copy(group, bank_rec, i as u64 + 1);
+        directory.back_copy(group, bank_rec, CopyTicket::fixture(i as u64 + 1));
         directory.written_back(group, bank_rec, true);
     }
     directory.drain(Point::whole(4, 1, 4), &steps);
@@ -465,7 +466,7 @@ fn cpu_words(shape: &[u64], fill: i32) -> crate::experts::Words {
 /// `experts` experts has its bank map and its tier map, and group 0's
 /// lender lends its bottom `lent` bank records.
 fn tiered(records: &[u32], layers: usize, experts: u64, lent: usize) -> HostTier {
-    let map_words = magnitude_kernels::constants::MAP_WORDS;
+    let map_words = PlacementRow::WORDS;
     HostTier {
         records: records.to_vec(),
         lent: vec![0; records.len()],
@@ -971,7 +972,7 @@ fn the_one_stores_ranking_prices_its_records() {
             reserve: 0,
             placement: Placement::Bank {
                 landing_maps: vec![LandingMap::Bank {
-                    map: std::sync::Arc::new(StampedMap::new(cpu_words(&[128, magnitude_kernels::constants::MAP_WORDS], 0))),
+                    map: std::sync::Arc::new(StampedMap::new(cpu_words(&[128, PlacementRow::WORDS], 0))),
                     steps: std::sync::Arc::new(steps()),
                 }],
             },
@@ -1113,8 +1114,8 @@ fn a_released_victim_is_written_back_where_it_pays() {
         };
         assert_eq!(record, BankRecord(0));
         assert_eq!(directory.located(0, 1), Located::Lacked, "a write-back stays lacked so no parked step waits on the transfer queue");
-        directory.back_copy(0, record, 7);
-        assert_eq!(directory.backing(), [(0, record, 7)]);
+        directory.back_copy(0, record, CopyTicket::fixture(7));
+        assert_eq!(directory.backing(), [(0, record, CopyTicket::fixture(7))]);
         assert!(!directory.drain(past(64), &played()), "the release holds its bytes until the copy ends");
         directory.written_back(0, record, true);
         assert!(directory.in_tier(0, 1) && directory.host(0).holds_alone((0, 1)));
@@ -1151,7 +1152,7 @@ fn a_demand_for_an_expert_with_a_pending_write_back_reads_from_file_and_supersed
     directory.landed(0, demand_tier, 1, Some(164));
     assert_eq!(directory.located(0, 1), Located::Kept(demand_tier.0));
     // Superseded write-back finishes later: returns `back_tier` to ready and drains cleanly.
-    directory.back_copy(0, record, 7);
+    directory.back_copy(0, record, CopyTicket::fixture(7));
     directory.written_back(0, record, true);
     assert_eq!(directory.located(0, 1), Located::Kept(demand_tier.0), "demand landing stays kept");
     assert!(directory.drain(past(164), &steps), "superseded write-back's release drains cleanly");
@@ -1180,7 +1181,7 @@ fn every_exit_of_a_banked_expert_is_priced() {
         };
         assert_eq!(directory.held(0, 1), None, "it left the bank");
         assert!(!shrink(&mut directory), "and waits while the write-back runs");
-        directory.back_copy(0, record, 7);
+        directory.back_copy(0, record, CopyTicket::fixture(7));
         directory.written_back(0, record, true);
         assert!(directory.in_tier(0, 1));
         assert!(shrink(&mut directory), "its released record is evicted once the copy ended");
@@ -1243,7 +1244,7 @@ fn misses_evict_the_least_recently_read_records_but_the_requests_own() {
 /// keeping a reserve of `reserve` records.
 fn one_store_reserving(records: u32, layers: usize, experts: u64, reserve: usize) -> Directory {
     let map = || LandingMap::Bank {
-        map: std::sync::Arc::new(StampedMap::new(cpu_words(&[experts, magnitude_kernels::constants::MAP_WORDS], 0))),
+        map: std::sync::Arc::new(StampedMap::new(cpu_words(&[experts, PlacementRow::WORDS], 0))),
         steps: std::sync::Arc::new(steps()),
     };
     Directory::new(&[0], &vec![0; layers], &vec![experts as usize; layers], HostTier {
@@ -1264,7 +1265,7 @@ fn one_store_on(steps: &std::sync::Arc<Steps>, records: u32, layers: usize, expe
 /// reserve kept, `(lent, reserve)`.
 fn lending_store_on(steps: &std::sync::Arc<Steps>, records: u32, (lent, reserve): (u32, usize), layers: usize, experts: u64) -> (Directory, Vec<crate::experts::map::MapView>) {
     let maps = (0..layers)
-        .map(|_| std::sync::Arc::new(StampedMap::new(cpu_words(&[experts, magnitude_kernels::constants::MAP_WORDS], 0))))
+        .map(|_| std::sync::Arc::new(StampedMap::new(cpu_words(&[experts, PlacementRow::WORDS], 0))))
         .collect::<Vec<_>>();
     let views = maps.iter().map(|map| map.view().clone()).collect();
     let directory = Directory::new(&[0], &vec![0; layers], &vec![experts as usize; layers], HostTier {
@@ -1760,7 +1761,7 @@ fn seed_skips_lent_and_stage_ring_and_keeps_seeded_from_at_lent() {
     let stage_slots = 4usize;
     let total_records = 10usize; // 0..2 lent, 2..6 staging ring, 6..10 permanent bank
     let experts = 8u64;
-    let map_words = magnitude_kernels::constants::MAP_WORDS;
+    let map_words = PlacementRow::WORDS;
     let host = HostTier {
         records: vec![8],
         lent: vec![0],
@@ -1812,7 +1813,7 @@ fn claim_carryover_prices_eviction_on_full_two_tier_bank() {
 
     // 2-tier unified bank (`Placement::Bank`): 4 total records (2 kept + 2 reserve).
     let experts = 8usize;
-    let map_words = magnitude_kernels::constants::MAP_WORDS;
+    let map_words = PlacementRow::WORDS;
     let steps = steps();
     let host = HostTier {
         records: vec![4],
@@ -1856,7 +1857,7 @@ fn alone_excludes_lent_slot_dual_resident_experts() {
 
     let experts = 4usize;
     let lent = 2usize;
-    let map_words = magnitude_kernels::constants::MAP_WORDS;
+    let map_words = PlacementRow::WORDS;
     let host = HostTier {
         records: vec![experts as u32],
         lent: vec![0],
@@ -1901,7 +1902,7 @@ fn promotions_and_stage_slots_skip_transport_pinned_slots() {
     let lent = 1usize;
     let stage_slots = 4usize; // 2 even + 2 odd slots at 1..5
     let bank_slots = 7usize;  // 0 (lent), 1..5 (stage ring), 5..7 (permanent)
-    let map_words = magnitude_kernels::constants::MAP_WORDS;
+    let map_words = PlacementRow::WORDS;
     let host = HostTier {
         records: vec![experts as u32],
         lent: vec![0],
@@ -2010,7 +2011,7 @@ fn drain_lent_staging_detaches_hint_owner_so_next_prefill_lease_never_deadlocks(
     let key = ExpertKey { group: 0, layer: 0, expert: 3 };
     let source = SourceRef { tier_record: host_rec.0 as usize, generation: 1 };
     let hint_id = transport.register_in_flight_hint(key, source, lent_slot, None);
-    directory.stage(0, 1, (0, 3), 99, host_rec, 7, 1);
+    directory.stage(0, 1, (0, 3), 99, host_rec, CopyTicket::fixture(7), 1);
     let joined = transport
         .join_by_key(key, source)
         .expect("consumer joins in-flight hint transfer");
@@ -2178,7 +2179,7 @@ fn replenish_demand_free_writes_back_victims_without_leaking_host_records() {
     let backs = directory.backs_queued();
     assert_eq!(backs.len(), 1, "evicted hot victim must have its WriteBack queued");
     let (group, bank_rec, (_, victim), _tier_rec) = backs[0];
-    directory.back_copy(group, bank_rec, 1);
+    directory.back_copy(group, bank_rec, CopyTicket::fixture(1));
     directory.written_back(group, bank_rec, true);
     directory.drain(at(4, 1), &steps);
 
@@ -2277,7 +2278,7 @@ fn decode_transient_budget_eliminates_dma_overflow_for_m6_k8_by_construction() {
     let stage_slots = 20usize;
     let m_max = 6usize;
     let k = 8usize;
-    let map_words = magnitude_kernels::constants::MAP_WORDS;
+    let map_words = PlacementRow::WORDS;
     let bank_maps = (0..layers)
         .map(|_| StampedMap::new(cpu_words(&[experts as u64, map_words], 0)))
         .collect();
@@ -2345,7 +2346,7 @@ fn decode_transient_budget_eliminates_dma_overflow_for_m6_k8_by_construction() {
     assert!(!wants.promotions.is_empty());
     for p in &wants.promotions {
         let tier = directory.hold_tier(p.layer, p.expert).expect("promoted expert is in host tier");
-        directory.copy(p.group, p.record, tier, 0);
+        directory.copy(p.group, p.record, tier, CopyTicket::fixture(0));
     }
     let completed: Vec<(usize, BankRecord)> = wants.promotions.iter().map(|p| (p.group, p.record)).collect();
     directory.promoted(completed, at(step1, 0), &steps);
@@ -2391,7 +2392,7 @@ fn tiny_vram_borrows_stage_idle_without_promotion_and_returns_to_stage_idle() {
 
     // Tiny-VRAM group: 4 total records = 2 permanent + 2 stage_rings slots.
     let experts = 8usize;
-    let map_words = magnitude_kernels::constants::MAP_WORDS;
+    let map_words = PlacementRow::WORDS;
     let host = HostTier {
         records: vec![experts as u32],
         lent: vec![0],
@@ -2654,9 +2655,11 @@ fn deepseek_v41_rtx5090_8_group_all_five_invariants() {
     use crate::experts::bank::group_tier_reserve;
     use crate::experts::transport::ExpertTransport;
     use magnitude_cost_model::{
-        CpuLines, ExpertLines, GpuLines, HostLines, Moves, Nanoseconds, Pass, PassLine,
-        PathAdmission, ReadLine, RowCost, RowLine, Site, Terms,
+        CpuLines, CpuOffload, DemandStall, DiscreteHost, ExpertLines, GpuLines, HostLines,
+        HostMemoryDomain, Nanoseconds, NonNegativeF64, Pass, PassLine, PathAdmission, PositiveF64,
+        ReadLine, RowCost, RowLine, Site, Terms,
     };
+    use magnitude_cost_model::expert_lines::ZERO_FILE_LINE;
     use seismic_io::Want;
 
     // 40 layers across 8 mixed-quant groups, totaling 1,258 usable VRAM slots
@@ -2700,24 +2703,27 @@ fn deepseek_v41_rtx5090_8_group_all_five_invariants() {
     let ns = |v: u32| Nanoseconds::try_from(v).unwrap();
     let ns_of_gbs = |gbs: f64| Nanoseconds::of(record_bytes as f64 / (gbs * 1e9)).unwrap();
     let resident_ns = 12_000u32;
-    let make_lines = |b_dma_gbs: f64, b_mem_gbs: f64, b_joint_gbs: f64| ExpertLines {
-        host: HostLines {
-            cpu: Some(CpuLines {
-                expert: RowLine { one: ns(180_000), row: RowCost::Measured(ns(2_000)) },
-                handshake: ns(4_000),
-            }),
-            memory: Some(ns_of_gbs(b_mem_gbs)),
-            joint_memory: Some(ns_of_gbs(b_joint_gbs)),
-            landing: None,
-            record_bytes,
-        },
-        gpu: GpuLines {
-            link: PassLine { weights: ns(ns_of_gbs(b_dma_gbs).get() as u32 + resident_ns), row: ns(100) },
-            resident: PassLine { weights: ns(resident_ns), row: ns(100) },
-            moves: Moves::NONE,
-            baseline_dma: None,
-            contended_link: None,
-        },
+    let make_lines = |b_dma_gbs: f64, b_mem_gbs: f64, b_joint_gbs: f64| {
+        let link = PassLine { weights: ns(ns_of_gbs(b_dma_gbs).get() as u32 + resident_ns), row: ns(100) };
+        let resident = PassLine { weights: ns(resident_ns), row: ns(100) };
+        let cpu = CpuLines {
+            expert: RowLine { one: ns(180_000), row: RowCost::Measured(ns(2_000)) },
+            handshake: ns(4_000),
+        };
+        ExpertLines {
+            host: HostLines::discrete(
+                DiscreteHost::new(
+                    CpuOffload::Enabled(cpu),
+                    ns_of_gbs(b_mem_gbs),
+                    ns_of_gbs(b_joint_gbs),
+                    link.weights,
+                    ZERO_FILE_LINE,
+                )
+                .unwrap(),
+                std::num::NonZeroU64::new(record_bytes).unwrap(),
+            ),
+            gpu: GpuLines::new(link, resident),
+        }
     };
     let gen5 = make_lines(43.57, 47.80, 43.0);
     assert_eq!(gen5.effective_cpu(), None, "Gen5 2-ch DDR5 must suppress CPU-site");
@@ -2770,9 +2776,9 @@ fn deepseek_v41_rtx5090_8_group_all_five_invariants() {
     let drive_line = ReadLine::new(0.14e-3, 1.0 / 4.6e9).unwrap();
     let drive_mem_bound = PathAdmission::drive(
         Terms { compute: 0.050, drive: 0.025, link: 0.035, cpu: 0.010, memory: 0.060 },
-        Some(drive_line),
-        Some(80e-6),
-        None,
+        drive_line,
+        DemandStall::LiveObserved(NonNegativeF64::new(80e-6).unwrap()),
+        HostMemoryDomain::DiscreteDdr { secs_per_byte: PositiveF64::new(1.0 / 47.80e9).unwrap() },
     );
     assert!(drive_mem_bound.host_memory_binds());
     let transport = ExpertTransport::new_registry_only();
@@ -2800,7 +2806,7 @@ fn seed_with_free_only_never_evicts_held_slots_even_when_bank_is_full() {
     let experts = 8usize;
     let lent = 1usize;
     let total_records = 5usize; // 0 = lent, 1..5 = 4 permanent slots shared by layers 0 and 1
-    let map_words = magnitude_kernels::constants::MAP_WORDS;
+    let map_words = PlacementRow::WORDS;
     let host = HostTier {
         records: vec![16],
         lent: vec![0],
@@ -2910,7 +2916,7 @@ fn seed_with_allow_evict_never_evicts_transport_pinned_held_slot() {
     let experts = 6usize;
     let lent = 1usize;
     let total_records = 2usize; // 0 = lent, 1 = sole permanent slot
-    let map_words = magnitude_kernels::constants::MAP_WORDS;
+    let map_words = PlacementRow::WORDS;
     let host = HostTier {
         records: vec![8],
         lent: vec![0],
@@ -3138,7 +3144,7 @@ fn reclaim_served_demand_landings_evicts_only_served_unpinned_victims() {
     let layers = 2usize;
     let experts = 16usize;
     let present = 6usize; // 6 total VRAM slots, 0 free once filled
-    let map_words = magnitude_kernels::constants::MAP_WORDS;
+    let map_words = PlacementRow::WORDS;
     let bank_maps = (0..layers)
         .map(|_| StampedMap::new(cpu_words(&[experts as u64, map_words], 0)))
         .collect::<Vec<_>>();
@@ -3174,7 +3180,7 @@ fn reclaim_served_demand_landings_evicts_only_served_unpinned_victims() {
     assert_eq!(wants.promotions.len(), present, "all 6 VRAM slots should be promoted");
     for p in &wants.promotions {
         let tier = directory.hold_tier(p.layer, p.expert).expect("promoted expert is in host tier");
-        directory.copy(p.group, p.record, tier, 0);
+        directory.copy(p.group, p.record, tier, CopyTicket::fixture(0));
     }
     let completed: Vec<(usize, BankRecord)> = wants.promotions.iter().map(|p| (p.group, p.record)).collect();
     directory.promoted(completed, at(step0, 0), &steps);
@@ -3229,7 +3235,7 @@ fn reclaim_served_demand_landings_reclaims_later_layers_at_layer_zero_and_unmaps
     let layers = 3usize;
     let experts = 16usize;
     let present = 9usize; // 3 held per layer, 0 free once filled
-    let map_words = magnitude_kernels::constants::MAP_WORDS;
+    let map_words = PlacementRow::WORDS;
     let bank_maps = (0..layers)
         .map(|_| StampedMap::new(cpu_words(&[experts as u64, map_words], 0)))
         .collect::<Vec<_>>();
@@ -3264,7 +3270,7 @@ fn reclaim_served_demand_landings_reclaims_later_layers_at_layer_zero_and_unmaps
     assert_eq!(wants.promotions.len(), present);
     for p in &wants.promotions {
         let tier = directory.hold_tier(p.layer, p.expert).expect("promoted expert is in host tier");
-        directory.copy(p.group, p.record, tier, 0);
+        directory.copy(p.group, p.record, tier, CopyTicket::fixture(0));
     }
     let completed: Vec<(usize, BankRecord)> = wants.promotions.iter().map(|p| (p.group, p.record)).collect();
     directory.promoted(completed, at(step0, 0), &steps);
@@ -3323,7 +3329,7 @@ fn reclaim_served_demand_landings_never_drops_vram_only_victims_on_three_tier_ba
     let layers = 2usize;
     let experts = 16usize;
     let present = 4usize; // 2 held per layer, 0 free once filled
-    let map_words = magnitude_kernels::constants::MAP_WORDS;
+    let map_words = PlacementRow::WORDS;
     let bank_maps = (0..layers)
         .map(|_| StampedMap::new(cpu_words(&[experts as u64, map_words], 0)))
         .collect::<Vec<_>>();
@@ -3357,7 +3363,7 @@ fn reclaim_served_demand_landings_never_drops_vram_only_victims_on_three_tier_ba
     assert_eq!(wants.promotions.len(), present);
     for p in &wants.promotions {
         let tier = directory.hold_tier(p.layer, p.expert).expect("promoted expert is in host tier");
-        directory.copy(p.group, p.record, tier, 0);
+        directory.copy(p.group, p.record, tier, CopyTicket::fixture(0));
     }
     let completed: Vec<(usize, BankRecord)> = wants.promotions.iter().map(|p| (p.group, p.record)).collect();
     directory.promoted(completed, at(step0, 0), &steps);
@@ -3409,7 +3415,7 @@ fn three_tier_demand_finish_and_replenish_never_drop_resident_experts_to_nvme() 
     let layers = 2usize;
     let experts = 16usize;
     let present = 6usize; // 4 held + 2 free
-    let map_words = magnitude_kernels::constants::MAP_WORDS;
+    let map_words = PlacementRow::WORDS;
     let bank_maps = (0..layers)
         .map(|_| StampedMap::new(cpu_words(&[experts as u64, map_words], 0)))
         .collect::<Vec<_>>();
@@ -3456,7 +3462,7 @@ fn three_tier_demand_finish_and_replenish_never_drop_resident_experts_to_nvme() 
     let wants = steps.unbegun(|at| directory.promotions(at, 4));
     for p in &wants.promotions {
         let tier = directory.hold_tier(p.layer, p.expert).expect("in host tier");
-        directory.copy(p.group, p.record, tier, 0);
+        directory.copy(p.group, p.record, tier, CopyTicket::fixture(0));
     }
     let completed: Vec<(usize, BankRecord)> = wants.promotions.iter().map(|p| (p.group, p.record)).collect();
     directory.promoted(completed, at(step0, 0), &steps);
@@ -3504,7 +3510,7 @@ fn replenish_demand_free_counts_in_flight_demand_landings_without_over_evicting(
     let experts = 32usize;
     let present = 32usize;
     let k = 6usize;
-    let map_words = magnitude_kernels::constants::MAP_WORDS;
+    let map_words = PlacementRow::WORDS;
     let bank_maps = (0..layers)
         .map(|_| StampedMap::new(cpu_words(&[experts as u64, map_words], 0)))
         .collect::<Vec<_>>();
@@ -3548,7 +3554,7 @@ fn replenish_demand_free_counts_in_flight_demand_landings_without_over_evicting(
     assert_eq!(wants.promotions.len(), 20);
     for p in &wants.promotions {
         let tier = directory.hold_tier(p.layer, p.expert).expect("promoted expert is in host tier");
-        directory.copy(p.group, p.record, tier, 0);
+        directory.copy(p.group, p.record, tier, CopyTicket::fixture(0));
     }
     let completed: Vec<(usize, BankRecord)> = wants.promotions.iter().map(|p| (p.group, p.record)).collect();
     directory.promoted(completed, at(step1, 0), &steps);
@@ -3661,7 +3667,7 @@ fn finish_demand_landings_batch_swaps_hot_miss_with_cold_held_at_and_below_free_
     let experts = 64usize;
     let present = 24usize;
     let k = 4usize;
-    let map_words = magnitude_kernels::constants::MAP_WORDS;
+    let map_words = PlacementRow::WORDS;
     let bank_maps = (0..layers)
         .map(|_| crate::experts::map::StampedMap::new(cpu_words(&[experts as u64, map_words], 0)))
         .collect::<Vec<_>>();
@@ -3701,7 +3707,7 @@ fn finish_demand_landings_batch_swaps_hot_miss_with_cold_held_at_and_below_free_
     assert_eq!(wants.promotions.len(), 19);
     for p in &wants.promotions {
         let tier = directory.hold_tier(p.layer, p.expert).expect("promoted expert is in host tier");
-        directory.copy(p.group, p.record, tier, 0);
+        directory.copy(p.group, p.record, tier, CopyTicket::fixture(0));
     }
     let completed: Vec<(usize, BankRecord)> = wants.promotions.iter().map(|p| (p.group, p.record)).collect();
     directory.promoted(completed, at(step1, 0), &steps);
@@ -3785,7 +3791,7 @@ fn finish_demand_landings_batch_swaps_hot_miss_with_cold_held_at_and_below_free_
 fn shared_physical_stack_preserves_unmap_safety_until_last_visit() {
     let steps = std::sync::Arc::new(self::steps());
     let map = |experts: u64| {
-        let m = StampedMap::new(cpu_words(&[experts, magnitude_kernels::constants::MAP_WORDS], 0));
+        let m = StampedMap::new(cpu_words(&[experts, PlacementRow::WORDS], 0));
         let v = m.view().clone();
         (m, v)
     };
@@ -3845,7 +3851,7 @@ fn shared_physical_stack_preserves_unmap_safety_until_last_visit() {
 fn shared_physical_stack_promotion_and_recycle_respect_last_visit() {
     let steps = std::sync::Arc::new(self::steps());
     let map = |experts: u64| {
-        let m = StampedMap::new(cpu_words(&[experts, magnitude_kernels::constants::MAP_WORDS], 0));
+        let m = StampedMap::new(cpu_words(&[experts, PlacementRow::WORDS], 0));
         let v = m.view().clone();
         (m, v)
     };
@@ -3885,7 +3891,7 @@ fn shared_physical_stack_promotion_and_recycle_respect_last_visit() {
     assert_eq!(wants.promotions.len(), 1, "expert 5 promoted into bank");
     let promo = wants.promotions[0];
     let held_tier = directory.hold_tier(0, 5).expect("tier holds expert 5");
-    directory.copy(promo.group, promo.record, held_tier, 1);
+    directory.copy(promo.group, promo.record, held_tier, CopyTicket::fixture(1));
 
     // 1. Promotion completes between visit 0 and visit 2 of step 1 (`progress = (1, visit=1)`):
     //    must map from step 1 (`unresolved.from(last_visit = 2) == 1`) so visit 2 hits!
@@ -3984,7 +3990,7 @@ fn claim_carryover_never_evicts_hotter_resident_for_colder_candidate() {
     use crate::experts::host_records::{Claim, Taking};
 
     let experts = 8usize;
-    let map_words = magnitude_kernels::constants::MAP_WORDS;
+    let map_words = PlacementRow::WORDS;
     let steps = std::sync::Arc::new(steps());
     let host = HostTier {
         records: vec![4],
@@ -4065,7 +4071,7 @@ fn claim_ahead_charges_replacement_path_cost_and_preserves_token_protection() {
     use crate::experts::horizon::{Advance, Reader, Tokens};
 
     let experts = 8usize;
-    let map_words = magnitude_kernels::constants::MAP_WORDS;
+    let map_words = PlacementRow::WORDS;
     let steps = std::sync::Arc::new(steps());
     let host = HostTier {
         records: vec![3],
@@ -4131,7 +4137,7 @@ fn equal_rank_candidates_cannot_form_eviction_cycle_in_claim_carryover_or_claim_
     use crate::experts::horizon::{Advance, Tokens};
 
     let experts = 8usize;
-    let map_words = magnitude_kernels::constants::MAP_WORDS;
+    let map_words = PlacementRow::WORDS;
     let steps = std::sync::Arc::new(steps());
     let host = HostTier {
         records: vec![3],
@@ -4269,7 +4275,7 @@ fn token_reads_protect_high_confidence_predicted_residents_from_demand_eviction(
     use crate::experts::host_records::{Claim, Demand, Located, Taking};
 
     let experts = 8usize;
-    let map_words = magnitude_kernels::constants::MAP_WORDS;
+    let map_words = PlacementRow::WORDS;
     let steps = std::sync::Arc::new(steps());
     let host = HostTier {
         records: vec![2],
@@ -4357,7 +4363,7 @@ fn token_reads_price_predicted_probability_continuously_against_victim_reuse() {
     use crate::experts::host_records::{Claim, Demand, Located, Taking};
 
     let experts = 8usize;
-    let map_words = magnitude_kernels::constants::MAP_WORDS;
+    let map_words = PlacementRow::WORDS;
     let steps = std::sync::Arc::new(steps());
     let host = HostTier {
         records: vec![2],
@@ -4422,7 +4428,7 @@ fn finish_demand_landings_batch_swaps_disjoint_vram_only_victim_into_vacated_hos
     let experts = 16usize;
     let present = 8usize; // 4 held + 4 free (demand_floor = 2, promote_headroom = 2, replenish_target = 4)
     let host_slots = 4u32; // strictly non-covering: 4 host slots < 32 total experts
-    let map_words = magnitude_kernels::constants::MAP_WORDS;
+    let map_words = PlacementRow::WORDS;
     let bank_maps = (0..layers)
         .map(|_| StampedMap::new(cpu_words(&[experts as u64, map_words], 0)))
         .collect::<Vec<_>>();
@@ -4466,7 +4472,7 @@ fn finish_demand_landings_batch_swaps_disjoint_vram_only_victim_into_vacated_hos
     assert_eq!(wants.promotions.len(), 4);
     for p in &wants.promotions {
         let tier = directory.hold_tier(p.layer, p.expert).expect("in host tier");
-        directory.copy(p.group, p.record, tier, 0);
+        directory.copy(p.group, p.record, tier, CopyTicket::fixture(0));
     }
     let completed: Vec<(usize, BankRecord)> = wants.promotions.iter().map(|p| (p.group, p.record)).collect();
     directory.promoted(completed, at(step0, 0), &steps);
@@ -4539,7 +4545,7 @@ fn finish_demand_landings_batch_swaps_disjoint_vram_only_victim_into_vacated_hos
     assert_eq!(directory.located(0, 0), Located::Lacked, "victim stays Lacked until D2H completes");
 
     // 6. Complete D2H WriteBack and drain: victim lands in Host slot A, VRAM slot C returns to Free!
-    directory.back_copy(wb_group, wb_bank_rec, 1);
+    directory.back_copy(wb_group, wb_bank_rec, CopyTicket::fixture(1));
     directory.written_back(wb_group, wb_bank_rec, true);
     steps.end_played(step_cur);
     assert!(directory.drain(past(step_cur), &steps), "slot C must drain to Free after WriteBack completes");
@@ -4565,7 +4571,7 @@ fn lent_slot_experts_marked_banked_during_decode_and_written_back_on_lease() {
     let experts = 8usize;
     let lent = 2usize;
     let present = 4usize; // 0..2 lent, 2..4 non-lent
-    let map_words = magnitude_kernels::constants::MAP_WORDS;
+    let map_words = PlacementRow::WORDS;
     let host = HostTier {
         records: vec![4], // non-covering: 4 host slots < 8 experts
         lent: vec![0],
@@ -4631,7 +4637,7 @@ fn lent_slot_experts_marked_banked_during_decode_and_written_back_on_lease() {
     assert_eq!(wb_rec.index(), slot);
 
     // Complete WriteBack + drain, then re-call `lease_bank_records` -> slot transitions to `Record::Lent`!
-    directory.back_copy(wb_group, wb_rec, 1);
+    directory.back_copy(wb_group, wb_rec, CopyTicket::fixture(1));
     directory.written_back(wb_group, wb_rec, true);
     assert!(directory.drain(past(10), &steps));
     directory.lease_bank_records(0, scratch, &[true; 2]);
@@ -4661,7 +4667,7 @@ fn swap_on_promote_respects_active_zero_copy_reader_and_prompt_lease_on_releasin
     let lent = 2usize; // slots 0..2 are lent (victim C will sit in 0..lent!)
     let present = 6usize; // 2 held (0..2) + 4 free (demand_floor = 2, replenish_target = 4)
     let host_slots = 2u32; // strictly full once 2 unique Host experts land
-    let map_words = magnitude_kernels::constants::MAP_WORDS;
+    let map_words = PlacementRow::WORDS;
     let bank_maps = (0..layers)
         .map(|_| StampedMap::new(cpu_words(&[experts as u64, map_words], 0)))
         .collect::<Vec<_>>();
@@ -4805,7 +4811,7 @@ fn swap_on_promote_respects_active_zero_copy_reader_and_prompt_lease_on_releasin
     assert_eq!(vram_bytes[slot_c], 0xCC, "C's bytes remain intact until D2H completes");
 
     // 4. Delayed D2H WriteBack now executes (`C -> A`), completes, and drains:
-    directory.back_copy(wb_group, wb_rec, 42);
+    directory.back_copy(wb_group, wb_rec, CopyTicket::fixture(42));
     host_bytes[wb_tier.0 as usize] = vram_bytes[slot_c]; // D2H copies `0xCC` into A
     directory.written_back(wb_group, wb_rec, true);
     steps.end_played(reader_step);
@@ -4824,7 +4830,7 @@ fn decode_transient_budget_drops_to_zero_when_group_fits_all_experts() {
     let experts = 32usize;
     let total = layers * experts;
     let k = 8usize;
-    let map_words = magnitude_kernels::constants::MAP_WORDS;
+    let map_words = PlacementRow::WORDS;
     let bank_maps = (0..layers)
         .map(|_| StampedMap::new(cpu_words(&[experts as u64, map_words], 0)))
         .collect();
@@ -4858,7 +4864,7 @@ fn decode_transient_budget_drops_to_zero_when_group_fits_all_experts() {
 fn landed_prompt_does_not_collapse_host_tier_turnover() {
     let experts = 32usize;
     let host_slots = 4u32;
-    let map_words = magnitude_kernels::constants::MAP_WORDS;
+    let map_words = PlacementRow::WORDS;
     let bank_maps = vec![StampedMap::new(cpu_words(&[experts as u64, map_words], 0))];
     let tier_maps = vec![LandingMap::Tier(cpu_words(&[experts as u64], -1))];
     let host = HostTier {
@@ -4907,7 +4913,7 @@ fn landed_prompt_does_not_collapse_host_tier_turnover() {
 fn prompt_routing_counts_rank_host_tier_victims_by_frequency() {
     let experts = 16usize;
     let host_slots = 4u32;
-    let map_words = magnitude_kernels::constants::MAP_WORDS;
+    let map_words = PlacementRow::WORDS;
     let bank_maps = vec![StampedMap::new(cpu_words(&[experts as u64, map_words], 0))];
     let tier_maps = vec![LandingMap::Tier(cpu_words(&[experts as u64], -1))];
     let host = HostTier {
@@ -4945,7 +4951,7 @@ fn prompt_routing_counts_rank_host_tier_victims_by_frequency() {
 fn claim_landing_unconditional_does_not_poison_refill_cache() {
     let experts = 16usize;
     let host_slots = 4u32;
-    let map_words = magnitude_kernels::constants::MAP_WORDS;
+    let map_words = PlacementRow::WORDS;
     let bank_maps = vec![StampedMap::new(cpu_words(&[experts as u64, map_words], 0))];
     let tier_maps = vec![LandingMap::Tier(cpu_words(&[experts as u64], -1))];
     let host = HostTier {
@@ -5058,7 +5064,6 @@ fn reclaim_served_demand_landings_never_reclaims_later_layers_when_map_is_mirror
     use crate::experts::Words;
     use crate::experts::host_records::{Claim, Taking};
     use crate::experts::mirror::{DeviceTableMirror, MapMirror};
-    use magnitude_kernels::constants::{MAP_WORDS, POLICY_WORDS};
     use seismic::{Charges, Element, Tensor};
 
     let layers = 3usize;
@@ -5079,14 +5084,14 @@ fn reclaim_served_demand_landings_never_reclaims_later_layers_when_map_is_mirror
     let mut slot_map_dev = Vec::with_capacity(layers);
     let mut map_words_vec = Vec::with_capacity(layers);
     for _ in 0..layers {
-        let ph = Words::aligned_cpu_tensor(&device, POLICY_WORDS);
+        let ph = Words::aligned_cpu_tensor(&device, magnitude_kernels::entries::constants::POLICY_WORDS);
         let pd = Tensor::mirrored(&charges, &ph).unwrap();
-        let mh = Words::aligned_cpu_tensor(&device, experts as u64 * MAP_WORDS)
-            .reshape(&[experts as u64, MAP_WORDS])
+        let mh = Words::aligned_cpu_tensor(&device, experts as u64 * PlacementRow::WORDS)
+            .reshape(&[experts as u64, PlacementRow::WORDS])
             .unwrap();
-        let md = Tensor::zeros(&charges, Element::i32(), &[experts as u64, MAP_WORDS]).unwrap();
+        let md = Tensor::zeros(&charges, Element::i32(), &[experts as u64, PlacementRow::WORDS]).unwrap();
         let smd = md.slice_leading(0, experts as u64).unwrap();
-        let mw = Words::new(mh.clone(), experts as u64 * MAP_WORDS, 0).unwrap();
+        let mw = Words::new(mh.clone(), experts as u64 * PlacementRow::WORDS, 0).unwrap();
         policy_host.push(ph);
         policy_dev.push(pd);
         policy_dirty.push(AtomicBool::new(false));
@@ -5141,7 +5146,7 @@ fn reclaim_served_demand_landings_never_reclaims_later_layers_when_map_is_mirror
     assert_eq!(wants.promotions.len(), present);
     for p in &wants.promotions {
         let tier = directory.hold_tier(p.layer, p.expert).expect("promoted expert is in host tier");
-        directory.copy(p.group, p.record, tier, 0);
+        directory.copy(p.group, p.record, tier, CopyTicket::fixture(0));
     }
     let completed: Vec<(usize, BankRecord)> = wants.promotions.iter().map(|p| (p.group, p.record)).collect();
     directory.promoted(completed, at(step0, 0), &steps);
@@ -5212,7 +5217,7 @@ fn unpriced_write_backs_never_emit_link_move() {
     let layers = 2usize;
     let experts = 16usize;
     let present = 6usize; // 4 held + 2 free
-    let map_words = magnitude_kernels::constants::MAP_WORDS;
+    let map_words = PlacementRow::WORDS;
     let bank_maps = (0..layers)
         .map(|_| StampedMap::new(cpu_words(&[experts as u64, map_words], 0)))
         .collect::<Vec<_>>();
@@ -5261,7 +5266,7 @@ fn unpriced_write_backs_never_emit_link_move() {
     assert!(!wants.promotions.is_empty(), "expected at least one promoted expert");
     for p in &wants.promotions {
         let tier = directory.hold_tier(p.layer, p.expert).expect("in host tier");
-        directory.copy(p.group, p.record, tier, 0);
+        directory.copy(p.group, p.record, tier, CopyTicket::fixture(0));
     }
     let completed: Vec<(usize, BankRecord)> = wants.promotions.iter().map(|p| (p.group, p.record)).collect();
     directory.promoted(completed, at(step0, 0), &steps);
@@ -5403,7 +5408,7 @@ fn disjoint_vram_plus_ram_cover_fills_all_non_vram_experts_without_thrash() {
 
     // 1 group, 1 layer, 8 experts: VRAM = 4 slots, Host = 6 slots (reserve = 1).
     // `host.covers()` is false (6 < 8), while `4 + 6 = 10 >= 8` covers disjointly.
-    let map_words = magnitude_kernels::constants::MAP_WORDS;
+    let map_words = PlacementRow::WORDS;
     let bank_maps = vec![StampedMap::new(cpu_words(&[8, map_words], 0))];
     let tier_maps = vec![crate::experts::map::LandingMap::Tier(cpu_words(&[8], -1))];
     let mut dir = Directory::new(
@@ -5457,4 +5462,1154 @@ fn disjoint_vram_plus_ram_cover_fills_all_non_vram_experts_without_thrash() {
             "expert {e} must be resident in either VRAM or RAM"
         );
     }
+}
+
+#[test]
+fn routed_land_directory_a_b_a_eviction_concurrent_ab_and_exact_extent_read() {
+    use std::io::Write;
+    use crate::experts::watcher::MapFrom;
+    use magnitude_kernels::entries;
+    use seismic::{BackendName, Charges, Devices, Element, PrecisionContract, Tensor};
+    use seismic::kernel::{DispatchEncoder, RowRegime};
+
+    let device = Devices::discover(&[])
+        .expect("discover devices")
+        .open_backend(BackendName::Cpu)
+        .expect("open cpu device");
+    let charges = Charges::tally(&device);
+    let f = 16u64;
+    let h = 16u64;
+    let fh = (f * h) as usize;
+    let rec_bytes = (fh * 4) as u64;
+    let e = 4usize;
+    let s_bank = 2u64;
+
+    let to_bytes = |vals: &[f32]| -> Vec<u8> {
+        vals.iter().flat_map(|v| v.to_le_bytes()).collect()
+    };
+    let to_i32_bytes = |vals: &[i32]| -> Vec<u8> {
+        vals.iter().flat_map(|v| v.to_le_bytes()).collect()
+    };
+    let read_f32 = |t: &Tensor| -> Vec<f32> {
+        t.read_to_host()
+            .expect("read_to_host")
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect()
+    };
+
+    // Write 4 distinct experts (A=0 -> 10.0, B=1 -> 20.0, C=2 -> 30.0, D=3 -> 40.0) to a real disk file.
+    let tmp_path = std::env::temp_dir().join(format!(
+        "magnitude_aba_eviction_{}.bin",
+        std::process::id()
+    ));
+    {
+        let mut f_out = std::fs::File::create(&tmp_path).expect("create temp aba file");
+        for ex in 0..e {
+            let val = ((ex + 1) * 10) as f32;
+            let buf = to_bytes(&vec![val; fh]);
+            f_out.write_all(&buf).unwrap();
+        }
+        f_out.sync_all().unwrap();
+    }
+    let stack = crate::planning::StoredStack {
+        experts: e as u64,
+        parts: vec![crate::planning::StoredPart {
+            path: tmp_path.clone(),
+            offset: 0,
+            pitch: rec_bytes,
+            first: 0,
+            bytes: rec_bytes,
+        }],
+    };
+
+    // Real production Directory: 1 group with 2 bank slots, 1 layer with 4 experts.
+    let mut dir = Directory::new(&[s_bank as usize], &[0], &[e], HostTier::replay(vec![0]));
+    let step_seq = std::cell::Cell::new(1u64);
+    let next_unmap = || {
+        let s = UnmapStep::at(step_seq.get());
+        step_seq.set(step_seq.get() + 1);
+        s
+    };
+    let next_map_from = || {
+        let s = MapFrom::at(step_seq.get());
+        step_seq.set(step_seq.get() + 1);
+        s
+    };
+
+    // Initial residency: land A (0) and C (2) into slots 0 and 1 and commit.
+    let init = dir
+        .claim_file_landing_slots(0, 0, &[0, 2], &[], next_unmap(), false, |_| true)
+        .expect("claim initial A, C");
+    assert!(init.held_hits.is_empty());
+    assert_eq!(init.new_claims.len(), 2);
+    let slot_a = init.new_claims[0].1;
+    let slot_c = init.new_claims[1].1;
+    assert_ne!(slot_a, slot_c);
+    let mf0 = next_map_from();
+    dir.commit_file_landing_slots(&init.new_claims, |_| mf0);
+    assert_eq!(dir.bank_slot_of(0, 0), Some(slot_a));
+    assert_eq!(dir.bank_slot_of(0, 2), Some(slot_c));
+
+    // Step 1 (A -> B): route hits C (live_hit_slots = [slot_c]) and misses B (1).
+    // B MUST NOT evict live-hit slot_c; it must evict slot_a AND immediately unmap A!
+    let plan_b = dir
+        .claim_file_landing_slots(0, 0, &[1], &[slot_c], next_unmap(), false, |_| true)
+        .expect("claim B evicting A");
+    assert!(plan_b.held_hits.is_empty());
+    assert_eq!(plan_b.new_claims.len(), 1);
+    assert_eq!(plan_b.new_claims[0].1, slot_a, "B must evict A's slot, never live-hit C");
+    assert_eq!(
+        dir.bank_slot_of(0, 0),
+        None,
+        "A must be invalidated immediately upon eviction so no stale hit can read B"
+    );
+    assert_eq!(dir.bank_slot_of(0, 2), Some(slot_c), "live-hit C must stay mapped");
+
+    // Concurrent A/B isolation: while B's slot is still in `Record::DemandLanding` (uncommitted),
+    // concurrent step B-slot misses D (3) -> MUST NOT touch B's DemandLanding slot (`slot_a`)!
+    let plan_d = dir
+        .claim_file_landing_slots(0, 0, &[3], &[], next_unmap(), false, |_| true)
+        .expect("claim D concurrently");
+    assert!(plan_d.held_hits.is_empty());
+    assert_eq!(plan_d.new_claims.len(), 1);
+    assert_eq!(
+        plan_d.new_claims[0].1, slot_c,
+        "concurrent B-slot must never steal A-slot's in-flight DemandLanding record"
+    );
+    assert_eq!(dir.bank_slot_of(0, 2), None, "C unmapped on eviction by D");
+
+    // Commit Step 1 (B -> slot_a) and abort Step 2 (D -> returns slot_c to Free).
+    let mf1 = next_map_from();
+    dir.commit_file_landing_slots(&plan_b.new_claims, |_| mf1);
+    dir.abort_file_landing_slots(&plan_d.new_claims);
+    assert_eq!(dir.bank_slot_of(0, 1), Some(slot_a), "B committed to slot_a");
+    assert_eq!(dir.bank_slot_of(0, 3), None, "aborted D must not be mapped");
+    assert_eq!(dir.bank_slot_of(0, 0), None, "evicted A remains unmapped until re-landed");
+
+    // Land B's weights into bank_eg[slot_a] and then re-miss A (A -> B -> A) into free slot_c!
+    let land_k = device
+        .prepare_kernel_with_regime::<entries::routed_land::Entry>(
+            &entries::routed_land::Spec {
+                sg: Element::f32(),
+                su: Element::f32(),
+                sd: Element::f32(),
+                ug: Element::f32(),
+                uu: Element::f32(),
+                ud: Element::f32(),
+                has_file_ticket: true,
+                has_gate_dst: true,
+                precision: PrecisionContract::default(),
+            },
+            RowRegime::Decode,
+        )
+        .expect("prepare routed_land f32");
+    let transport = crate::experts::transport::ExpertTransport::new_registry_only();
+    let file_ring = transport
+        .stream_rings()
+        .ring(crate::experts::stream_ring::RingKind::FileLanding);
+    let bank_eg = Tensor::zeros(&charges, Element::f32(), &[s_bank, f, h]).unwrap();
+    let bank_eu = Tensor::zeros(&charges, Element::f32(), &[s_bank, f, h]).unwrap();
+    let bank_ed = Tensor::zeros(&charges, Element::f32(), &[s_bank, h, f]).unwrap();
+
+    let shared_planes = |dst_slot: usize| {
+        crate::experts::transport::FileLandingPlanes {
+            staging_gate: Some(Tensor::shared(&charges, Element::f32(), &[1, f, h]).unwrap()),
+            staging_up: Tensor::shared(&charges, Element::f32(), &[1, f, h]).unwrap(),
+            staging_down: Tensor::shared(&charges, Element::f32(), &[1, h, f]).unwrap(),
+            landing_meta: Tensor::from_host(
+                &charges,
+                Element::i32(),
+                &[1, 2],
+                &to_i32_bytes(&[0, dst_slot as i32]),
+            )
+            .unwrap(),
+            landed_slots: Tensor::from_host(
+                &charges,
+                Element::i32(),
+                &[1, 1],
+                &to_i32_bytes(&[dst_slot as i32]),
+            )
+            .unwrap(),
+        }
+    };
+    let land_one = |expert: usize, dst_slot: usize| {
+        let planes = shared_planes(dst_slot);
+        planes.stage_from_stacks(&[&stack, &stack, &stack], &[expert])
+            .expect("read exact expert bytes into the leased planes");
+        let (lease, owner) = planes.signal_and_bind(&file_ring).unwrap();
+        let key = lease.key();
+        file_ring
+            .instance()
+            .publish_prefix(key, 1, false, true)
+            .unwrap();
+
+        let src = Tensor::from_host(&charges, Element::i32(), &[1, 1], &to_i32_bytes(&[-1])).unwrap();
+        let mut enc = DispatchEncoder::with_capacity(8, 0);
+        enc.push_dim("L", 1);
+        enc.push_dim("V", 1);
+        enc.push_dim("TR", 0);
+        enc.push_lease("file_ticket", &lease);
+        enc.push_opt_tensor("gate_dst", Some(&bank_eg), true);
+        enc.push_tensor("up_dst", &bank_eu, true);
+        enc.push_tensor("down_dst", &bank_ed, true);
+        enc.push_tensor("sources", &src, true);
+        seismic::step::enqueue(&device, &land_k.bind_encoded(&enc).unwrap(), enc)
+        .unwrap()
+        .wait()
+        .unwrap();
+        assert_eq!(file_ring.instance().complete_device_signal(lease), 1);
+        drop(owner);
+    };
+
+    // Land B into slot_a.
+    land_one(1, slot_a);
+
+    // Step 3 (A -> B -> A): route hits B (live_hit_slots = [slot_a]) and re-misses A (0).
+    let plan_a2 = dir
+        .claim_file_landing_slots(0, 0, &[0], &[slot_a], next_unmap(), false, |_| true)
+        .expect("re-claim A without corrupting live B");
+    assert!(plan_a2.held_hits.is_empty());
+    assert_eq!(plan_a2.new_claims.len(), 1);
+    assert_eq!(
+        plan_a2.new_claims[0].1, slot_c,
+        "A must land in free slot_c, preserving live B in slot_a"
+    );
+    land_one(0, plan_a2.new_claims[0].1);
+    let mf2 = next_map_from();
+    dir.commit_file_landing_slots(&plan_a2.new_claims, |_| mf2);
+    assert_eq!(dir.bank_slot_of(0, 1), Some(slot_a));
+    assert_eq!(dir.bank_slot_of(0, 0), Some(slot_c));
+
+    let eg_vals = read_f32(&bank_eg);
+    assert!(
+        (eg_vals[slot_a * fh] - 20.0).abs() < 1e-5,
+        "slot_a must still hold B (20.0)"
+    );
+    assert!(
+        (eg_vals[slot_c * fh] - 10.0).abs() < 1e-5,
+        "slot_c must hold re-landed A (10.0)"
+    );
+
+    // Read out-of-order, split records into the occupied prefix only. The
+    // third row is unused capacity and must retain its sentinel bytes.
+    let mut batch = shared_planes(0);
+    batch.staging_gate = None;
+    batch.staging_up = Tensor::shared(&charges, Element::f32(), &[3, f, h]).unwrap();
+    batch.staging_down = Tensor::shared(&charges, Element::f32(), &[3, h, f]).unwrap();
+    batch.staging_up.write_from_host(&to_bytes(&vec![-7.0; 3 * fh])).unwrap();
+    let mut split = stack.clone();
+    split.parts[0].bytes = rec_bytes / 2;
+    let mut tail = split.parts[0].clone();
+    tail.first = rec_bytes / 2;
+    split.parts.push(tail);
+    batch.stage_from_stacks(&[&split, &stack], &[3, 1]).unwrap();
+    let staged = read_f32(&batch.staging_up);
+    assert!(staged[..fh].iter().all(|&x| x == 40.0));
+    assert!(staged[fh..2 * fh].iter().all(|&x| x == 20.0));
+    assert!(staged[2 * fh..].iter().all(|&x| x == -7.0));
+    assert_eq!(read_f32(&batch.staging_down)[..2 * fh], staged[..2 * fh]);
+
+    // Exact-extent fail-closed check: requesting more bytes than the StoredPart provides MUST fail!
+    let mut oversized = shared_planes(0);
+    oversized.staging_up = Tensor::shared(&charges, Element::f32(), &[1, f + 1, h]).unwrap();
+    let short_err = oversized.stage_from_stacks(&[&stack, &stack, &stack], &[0])
+        .expect_err("short extent must fail closed");
+    assert!(short_err.contains("exact record extent mismatch"), "unexpected err: {short_err}");
+
+    // An unavailable file must prevent opening the bank's read table.
+    std::fs::remove_file(&tmp_path).unwrap();
+    let enoent_err = shared_planes(0).stage_from_stacks(&[&stack, &stack, &stack], &[0])
+        .expect_err("missing file must fail closed");
+    assert!(enoent_err.contains("expert source"), "unexpected err: {enoent_err}");
+}
+
+/// Regression for Astra `mm8vbd` (cap=1, both route orders `[A, B]` and `[B, A]`):
+/// - When `A` is already `Record::Held` in slot 0 and GPU reports stale `sources = [-1, -1]`,
+///   neither `[A, B]` nor `[B, A]` may evict `Held A` or assign duplicate destination slot 0
+///   to `B` (both fail closed with `Held A` untouched in slot 0).
+/// - When `[A]` alone is resolved from `Held`, `plan.held_hits == [(A, 0)]` and
+///   `plan.new_claims` is empty (0 file reads, 0 `landing_meta`, `ready_count = 0`); running
+///   `routed_land` with `ready_count = 0` patches `sources = [0]` WITHOUT rewriting `bank[0]`.
+#[test]
+fn routed_land_held_hit_never_evicted_or_rewritten_both_orders_cap1() {
+    use crate::experts::watcher::MapFrom;
+    use magnitude_kernels::entries;
+    use seismic::kernel::{DispatchEncoder, RowRegime};
+    use seismic::{BackendName, Charges, Devices, Element, PrecisionContract, Tensor};
+
+    let mut dir = Directory::new(&[1], &[0], &[2], HostTier::replay(vec![0]));
+    let step_seq = std::cell::Cell::new(1u64);
+    let next_unmap = || {
+        let s = UnmapStep::at(step_seq.get());
+        step_seq.set(step_seq.get() + 1);
+        s
+    };
+    let next_map_from = || {
+        let s = MapFrom::at(step_seq.get());
+        step_seq.set(step_seq.get() + 1);
+        s
+    };
+
+    // Seed Held A (0) in slot 0.
+    let seed = dir
+        .claim_file_landing_slots(0, 0, &[0], &[], next_unmap(), false, |_| true)
+        .expect("seed Held A in cap=1 bank");
+    assert_eq!(seed.new_claims, vec![(0, 0, (0, 0))]);
+    let mf0 = next_map_from();
+    dir.commit_file_landing_slots(&seed.new_claims, |_| mf0);
+    assert_eq!(dir.bank_slot_of(0, 0), Some(0));
+
+    // Order 1: `[A, B]` with stale GPU sources `[-1, -1]` -> MUST fail closed, NEVER evict A or duplicate slot 0!
+    let err_ab = dir
+        .claim_file_landing_slots(0, 0, &[0, 1], &[], next_unmap(), false, |_| true)
+        .expect_err("[A, B] at cap=1 with Held A must fail closed");
+    assert!(
+        err_ab.contains("no evictable unpinned bank slot"),
+        "unexpected err_ab: {err_ab}"
+    );
+    assert_eq!(dir.bank_slot_of(0, 0), Some(0), "Held A must remain intact after [A, B]");
+    assert_eq!(dir.bank_slot_of(0, 1), None, "B must not be mapped");
+
+    // Order 2: `[B, A]` with stale GPU sources `[-1, -1]` -> Pass 1 resolves Held A first,
+    // protecting slot 0 BEFORE B attempts eviction -> MUST also fail closed with Held A intact!
+    let err_ba = dir
+        .claim_file_landing_slots(0, 0, &[1, 0], &[], next_unmap(), false, |_| true)
+        .expect_err("[B, A] at cap=1 with Held A must fail closed");
+    assert!(
+        err_ba.contains("no evictable unpinned bank slot"),
+        "unexpected err_ba: {err_ba}"
+    );
+    assert_eq!(dir.bank_slot_of(0, 0), Some(0), "Held A must remain intact after [B, A]");
+    assert_eq!(dir.bank_slot_of(0, 1), None, "B must not be mapped");
+
+    // `[A]` alone with stale GPU source `[-1]` -> resolves strictly into `held_hits` with ZERO `new_claims`!
+    let plan_a = dir
+        .claim_file_landing_slots(0, 0, &[0], &[], next_unmap(), false, |_| true)
+        .expect("[A] alone resolves from Held");
+    assert_eq!(plan_a.held_hits, vec![(0, 0)]);
+    assert!(
+        plan_a.new_claims.is_empty(),
+        "Held A must NEVER generate a DemandLanding claim or rewrite"
+    );
+
+    // Execute real `routed_land` with `ready_count = 0`, poisoned staging (`-777.0`),
+    // `landing_meta = [-1, -1]`, and `landed_slots = [0]` -> bank[0] stays `10.0` (never rewritten!)
+    // and `sources` patches `[-1] -> [0]`!
+    let device = Devices::discover(&[])
+        .expect("discover")
+        .open_backend(BackendName::Cpu)
+        .expect("open cpu");
+    let charges = Charges::tally(&device);
+    let f = 16u64;
+    let h = 16u64;
+    let fh = (f * h) as usize;
+    let to_f32_bytes = |v: f32| -> Vec<u8> { vec![v; fh].iter().flat_map(|x| x.to_le_bytes()).collect() };
+    let to_i32_bytes = |vals: &[i32]| -> Vec<u8> { vals.iter().flat_map(|v| v.to_le_bytes()).collect() };
+
+    let land_k = device
+        .prepare_kernel_with_regime::<entries::routed_land::Entry>(
+            &entries::routed_land::Spec {
+                sg: Element::f32(),
+                su: Element::f32(),
+                sd: Element::f32(),
+                ug: Element::f32(),
+                uu: Element::f32(),
+                ud: Element::f32(),
+                has_file_ticket: true,
+                has_gate_dst: true,
+                precision: PrecisionContract::default(),
+            },
+            RowRegime::Decode,
+        )
+        .expect("prepare routed_land");
+    let transport = crate::experts::transport::ExpertTransport::new_registry_only();
+    let file_ring = transport
+        .stream_rings()
+        .ring(crate::experts::stream_ring::RingKind::FileLanding);
+    let bank_eg = Tensor::from_host(&charges, Element::f32(), &[1, f, h], &to_f32_bytes(10.0)).unwrap();
+    let bank_eu = Tensor::from_host(&charges, Element::f32(), &[1, f, h], &to_f32_bytes(10.0)).unwrap();
+    let bank_ed = Tensor::from_host(&charges, Element::f32(), &[1, h, f], &to_f32_bytes(10.0)).unwrap();
+    let planes = crate::experts::transport::FileLandingPlanes {
+        staging_gate: Some(Tensor::from_host(&charges, Element::f32(), &[1, f, h], &to_f32_bytes(-777.0)).unwrap()),
+        staging_up: Tensor::from_host(&charges, Element::f32(), &[1, f, h], &to_f32_bytes(-777.0)).unwrap(),
+        staging_down: Tensor::from_host(&charges, Element::f32(), &[1, h, f], &to_f32_bytes(-777.0)).unwrap(),
+        landing_meta: Tensor::from_host(&charges, Element::i32(), &[1, 2], &to_i32_bytes(&[-1, -1])).unwrap(),
+        landed_slots: Tensor::from_host(&charges, Element::i32(), &[1, 1], &to_i32_bytes(&[0])).unwrap(),
+    };
+    let (lease, owner) = planes.signal_and_bind(&file_ring).unwrap();
+    let key = lease.key();
+    // Publish Ready with ready_items = 0 (since new_claims.is_empty()!).
+    file_ring
+        .instance()
+        .publish_prefix(key, 0, false, true)
+        .unwrap();
+
+    let src = Tensor::from_host(&charges, Element::i32(), &[1, 1], &to_i32_bytes(&[-1])).unwrap();
+    let mut enc = DispatchEncoder::with_capacity(8, 0);
+    enc.push_dim("L", 1);
+    enc.push_dim("V", 1);
+    enc.push_dim("TR", 0);
+    enc.push_lease("file_ticket", &lease);
+    enc.push_opt_tensor("gate_dst", Some(&bank_eg), true);
+    enc.push_tensor("up_dst", &bank_eu, true);
+    enc.push_tensor("down_dst", &bank_ed, true);
+    enc.push_tensor("sources", &src, true);
+    seismic::step::enqueue(&device, &land_k.bind_encoded(&enc).unwrap(), enc)
+    .unwrap()
+    .wait()
+    .unwrap();
+    assert_eq!(file_ring.instance().complete_device_signal(lease), 1);
+    drop(owner);
+
+    let eg_vals: Vec<f32> = bank_eg
+        .read_to_host()
+        .unwrap()
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    assert!(
+        (eg_vals[0] - 10.0).abs() < 1e-5,
+        "Held A slot 0 must NEVER be rewritten (got {})",
+        eg_vals[0]
+    );
+    let src_vals: Vec<i32> = src
+        .read_to_host()
+        .unwrap()
+        .chunks_exact(4)
+        .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    assert_eq!(src_vals, vec![0], "sources must be patched from landed_slots to Held slot 0");
+}
+
+/// Regression for Astra `mm8vbd` (cap=2 with delayed GPU reader lease on `Held A`):
+/// - `HitRecordLease` pinned on `Held A` protects slot `slot_a` even when a subsequent step's
+///   `live_hit_slots` is empty: `B` must evict unpinned `C` instead of `A`.
+/// - While `A` is pinned by the delayed GPU reader lease and `B` is in `Record::DemandLanding`,
+///   a concurrent miss for `D` must fail closed rather than evicting pinned `A`.
+/// - Once the delayed GPU reader completes and drops its `HitRecordLease`, `D` can evict `A`.
+#[test]
+fn routed_land_delayed_reader_lease_protects_held_a_while_b_lands_cap2() {
+    use crate::experts::transport::{DestSlot, ExpertTransport};
+    use crate::experts::watcher::MapFrom;
+
+    let transport = ExpertTransport::new_registry_only();
+    let mut dir = Directory::new(&[2], &[0], &[4], HostTier::replay(vec![0]));
+    let step_seq = std::cell::Cell::new(1u64);
+    let next_unmap = || {
+        let s = UnmapStep::at(step_seq.get());
+        step_seq.set(step_seq.get() + 1);
+        s
+    };
+    let next_map_from = || {
+        let s = MapFrom::at(step_seq.get());
+        step_seq.set(step_seq.get() + 1);
+        s
+    };
+
+    // Seed Held A (0) and Held C (2) in slots 0 and 1.
+    let init = dir
+        .claim_file_landing_slots(0, 0, &[0, 2], &[], next_unmap(), false, |_| true)
+        .expect("seed A, C");
+    let slot_a = init.new_claims[0].1;
+    let slot_c = init.new_claims[1].1;
+    let mf0 = next_map_from();
+    dir.commit_file_landing_slots(&init.new_claims, |_| mf0);
+
+    // Delayed GPU reader acquires `HitRecordLease` on `Held A` (simulating in-flight GPU step).
+    let reader_lease_a = transport.pin_hit_record(DestSlot { group: 0, slot: slot_a });
+
+    // Step 1 misses B (1) with empty `live_hit_slots`: `can_reuse` via `transport.with_slot_reuse`
+    // MUST protect `slot_a` (held by `reader_lease_a`), forcing B to evict unpinned `slot_c`!
+    let mut plan_b = Err("unreachable".to_owned());
+    transport.with_slot_reuse(|can_reuse| {
+        plan_b = dir.claim_file_landing_slots(
+            0,
+            0,
+            &[1],
+            &[],
+            next_unmap(),
+            false,
+            |slot| can_reuse(DestSlot { group: 0, slot }),
+        );
+    });
+    let plan_b = plan_b.expect("B must evict unpinned C while A is reader-leased");
+    assert_eq!(plan_b.new_claims, vec![(0, slot_c, (0, 1))]);
+    assert_eq!(dir.bank_slot_of(0, 0), Some(slot_a), "reader-leased A must remain Held");
+    assert_eq!(dir.bank_slot_of(0, 2), None, "unpinned C evicted for B");
+
+    // While delayed GPU reader still holds `reader_lease_a` AND B is in `DemandLanding` (`slot_c`),
+    // a concurrent miss for D (3) MUST fail closed (neither slot is evictable)!
+    let mut plan_d_blocked = Ok(FileLandingPlan {
+        held_hits: Vec::new(),
+        new_claims: Vec::new(),
+    });
+    transport.with_slot_reuse(|can_reuse| {
+        plan_d_blocked = dir.claim_file_landing_slots(
+            0,
+            0,
+            &[3],
+            &[],
+            next_unmap(),
+            false,
+            |slot| can_reuse(DestSlot { group: 0, slot }),
+        );
+    });
+    assert!(
+        plan_d_blocked.is_err(),
+        "D must fail closed while A is reader-leased and B is DemandLanding"
+    );
+    assert_eq!(dir.bank_slot_of(0, 0), Some(slot_a));
+
+    // Delayed GPU reader completes and explicitly releases `reader_lease_a` -> now D can evict A cleanly!
+    reader_lease_a.release();
+    let mut plan_d_ok = Err("unreachable".to_owned());
+    transport.with_slot_reuse(|can_reuse| {
+        plan_d_ok = dir.claim_file_landing_slots(
+            0,
+            0,
+            &[3],
+            &[],
+            next_unmap(),
+            false,
+            |slot| can_reuse(DestSlot { group: 0, slot }),
+        );
+    });
+    let plan_d_ok = plan_d_ok.expect("D may evict A once reader lease is released");
+    assert_eq!(plan_d_ok.new_claims, vec![(0, slot_a, (0, 3))]);
+    assert_eq!(dir.bank_slot_of(0, 0), None, "A unmapped once evicted after reader lease drop");
+
+    // Cleanly commit B and D.
+    let mf1 = next_map_from();
+    dir.commit_file_landing_slots(&plan_b.new_claims, |_| mf1);
+    dir.commit_file_landing_slots(&plan_d_ok.new_claims, |_| mf1);
+    assert_eq!(dir.bank_slot_of(0, 1), Some(slot_c));
+    assert_eq!(dir.bank_slot_of(0, 3), Some(slot_a));
+}
+
+/// Regression for Astra `mq46rd` (#2):
+/// - Lagging all-hit step A (which NEVER signals the host file service!) holds
+///   a snapshot-time `StepSnapshotPin` covering `Held A` in slot 0.
+/// - Concurrent miss step B (`step_b_id != step_a_id`) MUST NOT evict `Held A`
+///   while step A is in flight.
+/// - Once lagging all-hit step A completes (`step_a_pin.finish(true)`), step B's
+///   own `step_b_pin` does NOT self-block step B from evicting `Held A`.
+#[test]
+fn routed_land_lagging_all_hit_step_a_blocks_miss_step_b_eviction_via_snapshot_pin() {
+    use crate::experts::transport::{DestSlot, ExpertTransport};
+    use crate::experts::watcher::MapFrom;
+
+    let transport = ExpertTransport::new_registry_only();
+    let mut dir = Directory::new(&[1], &[0], &[2], HostTier::replay(vec![0]));
+    let step_seq = std::cell::Cell::new(1u64);
+    let next_unmap = || {
+        let s = UnmapStep::at(step_seq.get());
+        step_seq.set(step_seq.get() + 1);
+        s
+    };
+    let next_map_from = || {
+        let s = MapFrom::at(step_seq.get());
+        step_seq.set(step_seq.get() + 1);
+        s
+    };
+
+    // Seed Held A (0) in slot 0.
+    let init = dir
+        .claim_file_landing_slots(0, 0, &[0], &[], next_unmap(), false, |_| true)
+        .expect("seed Held A");
+    let mf0 = next_map_from();
+    dir.commit_file_landing_slots(&init.new_claims, |_| mf0);
+    assert_eq!(dir.all_held_slots(), vec![(0, 0)]);
+
+    // Lagging all-hit step A snapshots and pins all Held slots before GPU submission.
+    let step_a_pin = transport.pin_step_snapshot(
+        dir.all_held_slots()
+            .into_iter()
+            .map(|(group, slot)| DestSlot { group, slot })
+            .collect(),
+    );
+
+    // Step B reserves a cold landing, so it cannot advertise A's sole slot.
+    let step_b_pin = transport.pin_step_snapshot(
+        dir.snapshot_for_routes(&[(0, 1)], false).1
+            .into_iter()
+            .map(|(group, slot)| DestSlot { group, slot })
+            .collect(),
+    );
+    let step_b_id = step_b_pin.step_id();
+    assert_ne!(step_a_pin.step_id(), step_b_id);
+
+    // While lagging all-hit step A is still in flight, step B misses B (1) ->
+    // MUST fail closed and NEVER evict A's slot 0!
+    let mut plan_b_blocked = Ok(FileLandingPlan {
+        held_hits: Vec::new(),
+        new_claims: Vec::new(),
+    });
+    transport.with_slot_reuse(|can_reuse| {
+        plan_b_blocked = dir.claim_file_landing_slots(
+            0,
+            0,
+            &[1],
+            &[],
+            next_unmap(),
+            false,
+            |slot| can_reuse(DestSlot { group: 0, slot }),
+        );
+    });
+    assert!(
+        plan_b_blocked.is_err(),
+        "lagging all-hit step A snapshot pin must prevent miss step B from evicting Held A"
+    );
+    assert_eq!(dir.bank_slot_of(0, 0), Some(0), "Held A remains intact");
+
+    // Once lagging all-hit step A finishes cleanly, step B can evict slot 0
+    // (proving step B's own snapshot pin does NOT self-block step B).
+    step_a_pin.finish(true);
+    let mut plan_b_ok = Err("unreachable".to_owned());
+    transport.with_slot_reuse(|can_reuse| {
+        plan_b_ok = dir.claim_file_landing_slots(
+            0,
+            0,
+            &[1],
+            &[],
+            next_unmap(),
+            false,
+            |slot| can_reuse(DestSlot { group: 0, slot }),
+        );
+    });
+    let plan_b_ok = plan_b_ok.expect("step B may evict A once all-hit step A completes");
+    assert_eq!(plan_b_ok.new_claims, vec![(0, 0, (0, 1))]);
+    assert_eq!(dir.bank_slot_of(0, 0), None);
+    step_b_pin.finish(true);
+}
+
+/// Regression for Astra `mq46rd` (#1):
+/// - After `Ready` is published to GPU, an uncertain/failed GPU completion (`!gpu_ok`)
+///   MUST quarantine the claimed destination slots (both in `ExpertTransport` and via
+///   `defer_file_landing_slots` keeping them in `Record::DemandLanding`) — NEVER
+///   promoting them to `Held` and NEVER returning them to `Record::Free`!
+#[test]
+fn routed_land_post_ready_uncertain_gpu_quarantines_destinations_not_free() {
+    use crate::experts::transport::{DestSlot, ExpertTransport};
+
+    let transport = ExpertTransport::new_registry_only();
+    let mut dir = Directory::new(&[1], &[0], &[2], HostTier::replay(vec![0]));
+
+    // Claim slot 0 for expert 0 (`DemandLanding`).
+    let plan = dir
+        .claim_file_landing_slots(0, 0, &[0], &[], UnmapStep::at(1), false, |_| true)
+        .expect("claim slot 0");
+    assert_eq!(plan.new_claims, vec![(0, 0, (0, 0))]);
+
+    // Simulate post-`Ready` uncertain GPU completion (`!gpu_ok` / `Drop`):
+    // quarantine destination slot 0 and defer release (never `abort_file_landing_slots`!).
+    transport.quarantine_slots(&[DestSlot { group: 0, slot: 0 }]);
+    dir.defer_file_landing_slots(&plan.new_claims);
+
+    // Slot 0 must NEVER be promoted to Held AND must NEVER return to Free!
+    assert_eq!(dir.bank_slot_of(0, 0), None, "faulted landing must not be published Held");
+    assert_eq!(dir.bank_free_count(0), 0, "quarantined destination must not return to Free");
+
+    // Subsequent step trying to land expert 1 MUST NOT reuse quarantined slot 0!
+    let mut reuse_blocked = Ok(FileLandingPlan {
+        held_hits: Vec::new(),
+        new_claims: Vec::new(),
+    });
+    transport.with_slot_reuse(|can_reuse| {
+        assert!(
+            !can_reuse(DestSlot { group: 0, slot: 0 }),
+            "quarantined destination slot 0 must report can_reuse == false"
+        );
+        reuse_blocked = dir.claim_file_landing_slots(
+            0,
+            0,
+            &[1],
+            &[],
+            UnmapStep::at(2),
+            false,
+            |slot| can_reuse(DestSlot { group: 0, slot }),
+        );
+    });
+    assert!(
+        reuse_blocked.is_err(),
+        "subsequent step must not reuse post-Ready quarantined destination slot 0"
+    );
+}
+
+/// Regression for Astra `mzpjem`:
+/// Deterministic interleave at the `snapshot -> upload -> evict` boundary proving
+/// that capturing `BankPlacementSnapshot` AND acquiring `StepSnapshotPin`
+/// atomically under one residency lock hold eliminates the refresh->pin TOCTOU:
+/// - Step A captures `snapshot.held_slots[0][0] == Some(0)` AND pins slot 0
+///   before releasing the residency lock.
+/// - Step B interleaves immediately after the lock release (before Step A even
+///   uploads its placement tensor!) and attempts to evict X for Y -> MUST fail
+///   closed while Step A's pin is live, keeping X intact in slot 0.
+/// - Releasing Step A's pin on pre-issue `Pending` lets Step B evict cleanly;
+///   quarantining on post-issue `execute_async` error permanently blocks reuse.
+#[test]
+fn routed_land_atomic_snapshot_and_pin_closes_refresh_to_pin_toctou() {
+    use crate::experts::transport::{DestSlot, ExpertTransport};
+    use crate::experts::watcher::MapFrom;
+    use std::sync::{Arc, Barrier, Mutex};
+
+    let transport = ExpertTransport::new_registry_only();
+    let dir = Arc::new(Mutex::new(Directory::new(
+        &[1],
+        &[0],
+        &[2],
+        HostTier::replay(vec![0]),
+    )));
+    {
+        let mut d = dir.lock().unwrap();
+        let init = d
+            .claim_file_landing_slots(0, 0, &[0], &[], UnmapStep::at(1), false, |_| true)
+            .expect("seed Held X (0) in slot 0");
+        d.commit_file_landing_slots(&init.new_claims, |_| MapFrom::at(2));
+        assert_eq!(d.bank_slot_of(0, 0), Some(0));
+    }
+
+    let after_a_snapshot = Arc::new(Barrier::new(2));
+    let after_b_blocked = Arc::new(Barrier::new(2));
+    let after_a_release = Arc::new(Barrier::new(2));
+
+    let dir_b = Arc::clone(&dir);
+    let tr_b = Arc::clone(&transport);
+    let b_wait_a = Arc::clone(&after_a_snapshot);
+    let b_done_blocked = Arc::clone(&after_b_blocked);
+    let b_wait_release = Arc::clone(&after_a_release);
+
+    let thread_b = std::thread::spawn(move || {
+        // Interleave immediately after Step A releases the residency lock (before Step A uploads!).
+        b_wait_a.wait();
+        let (_snap_b, pin_b) = {
+            let d = dir_b.lock().unwrap();
+            let (snap, slots, _) = d.snapshot_for_routes(&[(0, 1)], false);
+            let dests = slots
+                .into_iter()
+                .map(|(group, slot)| DestSlot { group, slot })
+                .collect();
+            let pin = tr_b.pin_step_snapshot(dests);
+            (snap, pin)
+        };
+        assert!(_snap_b.held_slots[0][0].is_none());
+
+        // Step B attempts to evict X (0) for Y (1) while Step A's atomic pin is active -> MUST fail!
+        {
+            let mut d = dir_b.lock().unwrap();
+            let mut res = Ok(FileLandingPlan {
+                held_hits: Vec::new(),
+                new_claims: Vec::new(),
+            });
+            tr_b.with_slot_reuse(|can_reuse| {
+                res = d.claim_file_landing_slots(
+                    0,
+                    0,
+                    &[1],
+                    &[],
+                    UnmapStep::at(3),
+                    false,
+                    |slot| can_reuse(DestSlot { group: 0, slot }),
+                );
+            });
+            assert!(
+                res.is_err(),
+                "Step B must NOT evict X in slot 0 after Step A's atomic snapshot+pin"
+            );
+            assert_eq!(d.bank_slot_of(0, 0), Some(0));
+        }
+        b_done_blocked.wait();
+
+        // Wait for Step A to release its pre-issue pin (simulating Pending retry drop).
+        b_wait_release.wait();
+        {
+            let mut d = dir_b.lock().unwrap();
+            let mut res = Err("unreachable".to_owned());
+            tr_b.with_slot_reuse(|can_reuse| {
+                res = d.claim_file_landing_slots(
+                    0,
+                    0,
+                    &[1],
+                    &[],
+                    UnmapStep::at(4),
+                    false,
+                    |slot| can_reuse(DestSlot { group: 0, slot }),
+                );
+            });
+            let plan = res.expect("Step B may evict X once Step A releases its pre-issue pin");
+            assert_eq!(plan.new_claims, vec![(0, 0, (0, 1))]);
+            // Post-issue failure quarantines the new destination, which
+            // is deliberately absent from the step's reader snapshot.
+            tr_b.quarantine_slots(&[DestSlot { group: 0, slot: 0 }]);
+            d.defer_file_landing_slots(&plan.new_claims);
+        }
+        // Simulate post-issue uncertain `execute_async` Err on Step B -> quarantine!
+        pin_b.quarantine();
+    });
+
+    // Step A: atomic snapshot + pin under one residency lock hold.
+    let (snap_a, pin_a) = {
+        let d = dir.lock().unwrap();
+        let (snap, slots) = d.snapshot_held_placements();
+        let dests = slots
+            .into_iter()
+            .map(|(group, slot)| DestSlot { group, slot })
+            .collect();
+        let pin = transport.pin_step_snapshot(dests);
+        (snap, pin)
+    };
+    assert_eq!(snap_a.held_slots[0][0], Some(0));
+    after_a_snapshot.wait();
+    // Step B runs right here before Step A even finishes uploading its placement tensor!
+    after_b_blocked.wait();
+    // Step A's snapshotted slot 0 is STILL Held(X)!
+    assert_eq!(dir.lock().unwrap().bank_slot_of(0, 0), Some(0));
+    // Step A drops pre-issue (e.g. Pending retry) -> clean release!
+    pin_a.release();
+    after_a_release.wait();
+    thread_b.join().expect("thread B finished cleanly");
+
+    // After Step B's post-issue quarantine, slot 0 is permanently non-reusable.
+    transport.with_slot_reuse(|can_reuse| {
+        assert!(
+            !can_reuse(DestSlot { group: 0, slot: 0 }),
+            "post-issue quarantine must permanently block slot 0 reuse"
+        );
+    });
+}
+
+/// Regression for Astra `mwajfv` (#2):
+/// - Overlapping full-capacity misses (cap=1, Step 1 ahead of Step 2) produce
+///   clean bounded backpressure via `wait_for_pin_epoch_change` rather than
+///   a spurious `Faulted`: Step 2 waits until older Step 1 finishes and
+///   releases `step_1_pin`, then succeeds cleanly.
+/// - Conversely, Step 1 (`id=1`) NEVER waits on newer Step 2 (`id=2`),
+///   preventing FIFO-stream deadlocks.
+/// - Also verifies `BankPlacementSnapshot::tier_slots` captures host-tier
+///   placements atomically under the same directory lock hold.
+#[test]
+fn routed_land_overlapping_full_capacity_miss_waits_for_older_step_without_spurious_fault() {
+    use crate::experts::transport::{DestSlot, ExpertTransport};
+    use crate::experts::watcher::MapFrom;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    let transport = ExpertTransport::new_registry_only();
+    let dir = Arc::new(Mutex::new(Directory::new(
+        &[1],
+        &[0],
+        &[3],
+        HostTier::replay(vec![2]),
+    )));
+    {
+        let mut d = dir.lock().unwrap();
+        let init = d
+            .claim_file_landing_slots(0, 0, &[0], &[], UnmapStep::at(1), false, |_| true)
+            .expect("seed Held 0");
+        d.commit_file_landing_slots(&init.new_claims, |_| MapFrom::at(2));
+        // Land expert 2 into host tier so snapshot_held_placements captures tier_slots too!
+        let Claim::Taken(grant) = d.claim_cover(0, 2, 0, Taking::Ahead) else {
+            panic!("expected host tier slot for expert 2");
+        };
+        grant.map();
+        d.landed(0, HostRecord(grant.record()), 2, None);
+    }
+
+    // Step 1 (older) snapshots + pins Held 0 and captures tier_slots[0][2] == Some(0) atomically.
+    let (snap1, pin1) = {
+        let d = dir.lock().unwrap();
+        let (snap, slots) = d.snapshot_held_placements();
+        let dests = slots
+            .into_iter()
+            .map(|(group, slot)| DestSlot { group, slot })
+            .collect();
+        (snap, transport.pin_step_snapshot(dests))
+    };
+    assert_eq!(snap1.held_slots[0][0], Some(0));
+    assert!(
+        snap1.tier_slots[0][2].is_some(),
+        "atomic snapshot must capture host-tier placement for expert 2"
+    );
+
+    // Step 2 reserves a landing slot while Step 1 still pins it.
+    let (_snap2, pin2) = {
+        let d = dir.lock().unwrap();
+        let (snap, slots, _) = d.snapshot_for_routes(&[(0, 1)], true);
+        let dests = slots
+            .into_iter()
+            .map(|(group, slot)| DestSlot { group, slot })
+            .collect();
+        (snap, transport.pin_step_snapshot(dests))
+    };
+    let step1_id = pin1.step_id();
+    let step2_id = pin2.step_id();
+    assert!(step1_id < step2_id);
+
+    // Older Step 1 MUST NOT wait on newer Step 2 (returns false immediately -> zero deadlock!).
+    assert!(
+        !transport.wait_for_pin_epoch_change(0, step1_id, transport.pin_epoch(), Duration::from_secs(1)),
+        "older step must never wait on newer step"
+    );
+
+    // Spawn Step 1 completion after 25ms, releasing `pin1` and notifying Step 2.
+    let t1 = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(25));
+        pin1.finish(true);
+    });
+
+    // Step 2 attempts eviction: first attempt fails because Step 1 holds pin1, then
+    // `wait_for_pin_epoch_change` blocks cleanly until Step 1 finishes, then retry succeeds!
+    let mut succeeded = false;
+    for _ in 0..2 {
+        let epoch = transport.pin_epoch();
+        let attempt = {
+            let mut d = dir.lock().unwrap();
+            let mut res = Err("unreachable".to_owned());
+            transport.with_slot_reuse(|can_reuse| {
+                res = d.claim_file_landing_slots(
+                    0,
+                    0,
+                    &[1],
+                    &[],
+                    UnmapStep::at(3),
+                    false,
+                    |slot| can_reuse(DestSlot { group: 0, slot }),
+                );
+            });
+            res
+        };
+        if let Ok(plan) = attempt {
+            assert_eq!(plan.new_claims, vec![(0, 0, (0, 1))]);
+            dir.lock()
+                .unwrap()
+                .commit_file_landing_slots(&plan.new_claims, |_| MapFrom::at(4));
+            succeeded = true;
+            break;
+        }
+        assert!(
+            transport.wait_for_pin_epoch_change(0, step2_id, epoch, Duration::from_secs(2)),
+            "Step 2 must wake cleanly when older Step 1 releases pin1"
+        );
+    }
+    t1.join().expect("Step 1 thread finished");
+    pin2.finish(true);
+    assert!(succeeded, "Step 2 must succeed after bounded backpressure without spurious Faulted");
+    assert_eq!(dir.lock().unwrap().bank_slot_of(0, 1), Some(0));
+}
+
+/// Regression for Astra `mqpr2a`:
+/// - Capacity-1 bank with Held A (0). Step N reserves a cold landing with no advertised hits.
+/// - Step N+1 attempts to snapshot concurrently via `wait_for_landing`:
+///   it waits cleanly for Step N's pins to drain BEFORE pinning A, so Step N's
+///   subsequent miss on B (1) is NEVER blocked or faulted by younger Step N+1,
+///   AND Step N+1 immediately sees Step N's newly landed B in its snapshot!
+/// - Also verifies `wait_for_pin_epoch_change` immediately returns `true` when
+///   a concurrent unpin occurs between claim failure and wait.
+#[test]
+fn routed_land_cap1_overlapping_step_n_and_n_plus_1_zero_spurious_fault() {
+    use crate::experts::transport::{DestSlot, ExpertTransport};
+    use crate::experts::watcher::MapFrom;
+    use std::sync::{Arc, Barrier, Mutex};
+    use std::time::Duration;
+
+    let transport = ExpertTransport::new_registry_only();
+    let dir = Arc::new(Mutex::new(Directory::new(
+        &[1],
+        &[0],
+        &[2],
+        HostTier::replay(vec![0]),
+    )));
+    {
+        let mut d = dir.lock().unwrap();
+        let init = d
+            .claim_file_landing_slots(0, 0, &[0], &[], UnmapStep::at(1), false, |_| true)
+            .expect("seed Held A");
+        d.commit_file_landing_slots(&init.new_claims, |_| MapFrom::at(2));
+    }
+
+    // Step N reserves its cold route rather than pinning A.
+    let (_snap_n, pin_n) = {
+        let d = dir.lock().unwrap();
+        let (snap, slots, needs_landing) = d.snapshot_for_routes(&[(0, 1)], false);
+        let dests = slots
+            .into_iter()
+            .map(|(group, slot)| DestSlot { group, slot })
+            .collect();
+        (snap, transport.pin_step_placements(dests, None, needs_landing))
+    };
+    assert!(_snap_n.held_slots[0][0].is_none());
+
+    let n1_started = Arc::new(Barrier::new(2));
+    let dir_n1 = Arc::clone(&dir);
+    let tr_n1 = Arc::clone(&transport);
+    let b_n1 = Arc::clone(&n1_started);
+
+    // Step N+1 starts concurrently and waits for active step pins before snapshotting!
+    let t_n1 = std::thread::spawn(move || {
+        b_n1.wait();
+        assert!(
+            tr_n1.wait_for_landing(Duration::from_secs(2)),
+            "Step N+1 must wake once Step N completes"
+        );
+        let d = dir_n1.lock().unwrap();
+        let (snap, slots) = d.snapshot_held_placements();
+        let dests = slots
+            .into_iter()
+            .map(|(group, slot)| DestSlot { group, slot })
+            .collect();
+        let pin = tr_n1.pin_step_snapshot(dests);
+        // Step N+1 MUST immediately see Step N's newly landed B (1) in slot 0!
+        assert_eq!(snap.held_slots[0][1], Some(0));
+        assert_eq!(snap.held_slots[0][0], None);
+        pin.finish(true);
+    });
+
+    n1_started.wait();
+    std::thread::sleep(Duration::from_millis(20));
+
+    // Step N misses on B (1) -> NEVER blocked by younger Step N+1!
+    {
+        let mut d = dir.lock().unwrap();
+        let mut res = Err("unreachable".to_owned());
+        transport.with_slot_reuse(|can_reuse| {
+            res = d.claim_file_landing_slots(
+                0,
+                0,
+                &[1],
+                &[],
+                UnmapStep::at(3),
+                false,
+                |slot| can_reuse(DestSlot { group: 0, slot }),
+            );
+        });
+        let plan = res.expect("Step N must evict A for B with zero spurious fault from Step N+1");
+        assert_eq!(plan.new_claims, vec![(0, 0, (0, 1))]);
+        d.commit_file_landing_slots(&plan.new_claims, |_| MapFrom::at(4));
+    }
+    pin_n.finish(true);
+    t_n1.join().expect("Step N+1 finished cleanly");
+
+    // Verify `wait_for_pin_epoch_change` immediately returns `true` if a concurrent
+    // unpin occurred between observing `epoch` and entering wait (zero missed wakeups!).
+    let hit = transport.pin_hit_record(DestSlot { group: 0, slot: 0 });
+    let observed_epoch = transport.pin_epoch();
+    hit.release();
+    assert!(
+        transport.wait_for_pin_epoch_change(0, u64::MAX, observed_epoch, Duration::from_millis(50)),
+        "concurrent unpin before wait must trigger immediate re-check"
+    );
+}
+
+#[test]
+fn a_pooled_cold_step_reserves_landings_without_evicting_advertised_hits() {
+    use crate::experts::watcher::MapFrom;
+    let mut directory = Directory::new(&[2], &[0, 0], &[2, 2], HostTier::replay(vec![0]));
+    let seed = directory
+        .claim_file_landing_slots(0, 1, &[0, 1], &[], UnmapStep::at(1), false, |_| true)
+        .expect("seed later layer");
+    directory.commit_file_landing_slots(&seed.new_claims, |_| MapFrom::at(2));
+
+    let (warm, pins, cold) = directory.snapshot_for_routes(&[(1, 2)], false);
+    assert!(!cold);
+    assert!(warm.held_slots[1].iter().all(Option::is_some));
+    assert_eq!(pins.len(), 2);
+
+    let (partial, pins, cold) = directory.snapshot_for_routes(&[(0, 1), (1, 1)], false);
+    assert!(cold);
+    assert_eq!(pins.len(), 1);
+    let visible = partial.held_slots[1].iter().position(Option::is_some).unwrap();
+    let slot = partial.held_slots[1][visible].unwrap();
+    assert_eq!(pins, vec![(0, slot)]);
+    let pending = directory
+        .claim_file_landing_slots(0, 0, &[1], &[], UnmapStep::at(3), false, |s| s != slot)
+        .expect("a cold route has a destination despite the later hit");
+    assert_ne!(pending.new_claims[0].1, slot);
+    assert_eq!(directory.bank_slot_of(1, visible), Some(slot));
+    directory.commit_file_landing_slots(&pending.new_claims, |_| MapFrom::at(4));
+
+    // The second, wider layer can itself become cold once its slots are
+    // reserved for the preceding layer. Plan for its complete launch.
+    let (_, pins, cold) = directory.snapshot_for_routes(&[(0, 1), (1, 2)], false);
+    assert!(cold);
+    assert!(pins.is_empty());
+}
+
+
+#[test]
+fn unified_file_landing_publishes_only_after_completion_and_reuses_the_same_store() {
+    use crate::experts::watcher::MapFrom;
+    let steps = std::sync::Arc::new(steps());
+    let (mut directory, views) = one_store_on(&steps, 2, 1, 2);
+    assert!(directory.bank.records(0).is_empty());
+
+    let initial = directory.claim_file_landing_slots(
+        0, 0, &[1, 1], &[], UnmapStep::at(1), false, |_| true,
+    ).unwrap();
+    assert_eq!(initial.new_claims, [(0, 1, (0, 1))]);
+    assert_eq!(directory.located(0, 1), Located::Landing);
+    assert_eq!(views[0].held(1), None);
+    assert!(directory.snapshot_held_placements().1.is_empty());
+    directory.abort_file_landing_slots(&initial.new_claims);
+    assert_eq!(directory.located(0, 1), Located::Lacked);
+
+    let pending = directory.claim_file_landing_slots(
+        0, 0, &[0, 1], &[], UnmapStep::at(1), false, |_| true,
+    ).unwrap();
+    assert_eq!(pending.new_claims, [(0, 0, (0, 0)), (0, 1, (0, 1))]);
+    directory.commit_file_landing_slots(&pending.new_claims, |_| MapFrom::at(2));
+    let (snapshot, pins, cold) = directory.snapshot_for_routes(&[(0, 2)], false);
+    assert!(!cold);
+    assert_eq!(snapshot.held_slots[0], [Some(0), Some(1)]);
+    assert_eq!(snapshot.tier_slots[0], [None, None]);
+    assert_eq!(pins, [(0, 0), (0, 1)]);
+    for expert in 0..2 {
+        assert_eq!(views[0].resolve(expert, 1), None);
+        assert_eq!(views[0].resolve(expert, 2), Some(expert));
+    }
+    let retry = directory.claim_file_landing_slots(
+        0, 0, &[1, 0], &[], UnmapStep::at(3), false, |_| false,
+    ).unwrap();
+    assert!(retry.new_claims.is_empty());
+    assert_eq!(retry.held_hits, [(1, 1), (0, 0)]);
+}
+
+#[test]
+fn unified_cold_routes_preserve_older_hits_and_quarantine_late_writes() {
+    let steps = std::sync::Arc::new(steps());
+    let (mut directory, views) = one_store_on(&steps, 1, 1, 3);
+    landed_before(&mut directory, &[0]);
+    let older = directory.hold_tier(0, 0).unwrap();
+    let (snapshot, pins, cold) = directory.snapshot_for_routes(&[(0, 1)], false);
+    assert!(cold);
+    assert!(pins.is_empty(), "do not repin the only prospective destination");
+    assert_eq!(snapshot.held_slots[0][0], None);
+    let claim = |directory: &mut Directory, experts: &[usize], reuse: bool| {
+        directory.claim_file_landing_slots(0, 0, experts, &[], UnmapStep::at(2), false, |_| reuse)
+    };
+    assert!(claim(&mut directory, &[1], true).is_err());
+    directory.unhold_tier(0, older);
+    assert!(claim(&mut directory, &[1], false).is_err());
+    assert!(claim(&mut directory, &[1, 0], true).is_err());
+    assert!(claim(&mut directory, &[1, 2], true).is_err());
+    assert_eq!(views[0].held(0), Some(0), "failed batches do not evict hits");
+
+    let pending = claim(&mut directory, &[1], true).unwrap();
+    assert_eq!(views[0].held(0), None);
+    directory.defer_file_landing_slots(&pending.new_claims);
+    assert_eq!(directory.located(0, 1), Located::Landing);
+    assert!(claim(&mut directory, &[2], true).is_err());
+    assert!(directory.snapshot_held_placements().1.is_empty());
+}
+
+#[test]
+fn unified_claim_rolls_back_source_ownership_if_another_reader_wins() {
+    let mut directory = one_store_reserving(2, 1, 3, 0);
+    let sources = directory.inbound();
+    assert!(sources.claim((0, 1)));
+    assert!(directory.claim_file_landing_slots(
+        0, 0, &[0, 1], &[], UnmapStep::at(1), false, |_| true,
+    ).is_err());
+    assert!(!sources.claimed((0, 0)));
+    assert_eq!(directory.host(0).ready(), 2);
+    assert!(sources.claimed((0, 1)));
 }

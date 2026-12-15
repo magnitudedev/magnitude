@@ -39,19 +39,31 @@ impl BitSet {
 
     #[inline]
     pub(crate) fn get(&self, index: usize) -> bool {
-        assert!(index < self.len, "bitset index {index} out of bounds for len {}", self.len);
+        assert!(
+            index < self.len,
+            "bitset index {index} out of bounds for len {}",
+            self.len
+        );
         (self.words[index >> 6] & (1u64 << (index & 63))) != 0
     }
 
     #[inline]
     pub(crate) fn set(&mut self, index: usize) {
-        assert!(index < self.len, "bitset index {index} out of bounds for len {}", self.len);
+        assert!(
+            index < self.len,
+            "bitset index {index} out of bounds for len {}",
+            self.len
+        );
         self.words[index >> 6] |= 1u64 << (index & 63);
     }
 
     #[inline]
     pub(crate) fn clear(&mut self, index: usize) {
-        assert!(index < self.len, "bitset index {index} out of bounds for len {}", self.len);
+        assert!(
+            index < self.len,
+            "bitset index {index} out of bounds for len {}",
+            self.len
+        );
         self.words[index >> 6] &= !(1u64 << (index & 63));
     }
 
@@ -73,7 +85,11 @@ impl BitSet {
 
     #[inline]
     pub(crate) fn take(&mut self, index: usize) -> bool {
-        assert!(index < self.len, "bitset index {index} out of bounds for len {}", self.len);
+        assert!(
+            index < self.len,
+            "bitset index {index} out of bounds for len {}",
+            self.len
+        );
         let word = &mut self.words[index >> 6];
         let mask = 1u64 << (index & 63);
         let was = (*word & mask) != 0;
@@ -142,13 +158,15 @@ impl Entries {
         None
     }
 
-    fn set(&mut self, row: u64, held: i32) {
+    fn set<const MIRRORED: bool>(&mut self, row: u64, held: i32) {
         match self {
             Self::Dense { slot, changed } => {
                 slot[row as usize] = held;
-                *changed = Some(changed.map_or((row, row + 1), |(low, high)| {
-                    (low.min(row), high.max(row + 1))
-                }));
+                if MIRRORED {
+                    *changed = Some(changed.map_or((row, row + 1), |(low, high)| {
+                        (low.min(row), high.max(row + 1))
+                    }));
+                }
             }
             Self::Hashed {
                 buckets,
@@ -164,7 +182,9 @@ impl Entries {
                         buckets[at] = [TOMBSTONE, EMPTY];
                         *count -= 1;
                         *tombstones += 1;
-                        changed.push(at);
+                        if MIRRORED {
+                            changed.push(at);
+                        }
                     }
                     (None, false) => {}
                     (None, true) => {
@@ -180,7 +200,9 @@ impl Entries {
                         }
                         buckets[probe] = [key, held];
                         *count += 1;
-                        changed.push(probe);
+                        if MIRRORED {
+                            changed.push(probe);
+                        }
                     }
                 }
             }
@@ -188,7 +210,12 @@ impl Entries {
     }
 }
 
-pub(crate) struct SlotDirectory {
+/// Only tables read through a device directory need a change log.
+/// Imported tables bind physical row indices and never publish the map.
+pub(crate) type SlotDirectory = RowSlots<true>;
+pub(crate) type HostDirectory = RowSlots<false>;
+
+pub(crate) struct RowSlots<const MIRRORED: bool> {
     /// Rows of the table.
     rows: u64,
     /// Rows of one tile.
@@ -208,7 +235,7 @@ pub(crate) struct SlotDirectory {
     active: usize,
 }
 
-impl SlotDirectory {
+impl<const MIRRORED: bool> RowSlots<MIRRORED> {
     /// A directory of `rows` table rows over `slots` slots, both whole tiles
     /// of `tile_rows` rows, in `form`. A hashed directory's rows are I32.
     pub fn new(rows: u64, slots: u64, tile_rows: u64, form: DirectoryForm) -> Self {
@@ -277,7 +304,9 @@ impl SlotDirectory {
         let first = self.tile[slot_tile];
         (first != NO_TILE).then_some(u64::from(first))
     }
+}
 
+impl RowSlots<true> {
     /// Every entry of the directory as the device holds it, little-endian
     /// I32, and the entries that changed since are none.
     pub fn entry_bytes(&mut self) -> Vec<u8> {
@@ -290,7 +319,11 @@ impl SlotDirectory {
                 buckets, changed, ..
             } => {
                 changed.clear();
-                buckets.iter().flatten().flat_map(|field| field.to_le_bytes()).collect()
+                buckets
+                    .iter()
+                    .flatten()
+                    .flat_map(|field| field.to_le_bytes())
+                    .collect()
             }
         }
     }
@@ -340,7 +373,9 @@ impl SlotDirectory {
             }
         }
     }
+}
 
+impl<const MIRRORED: bool> RowSlots<MIRRORED> {
     /// Whether a hashed directory's tombstones lengthen its probes enough
     /// that it should be rebuilt (`rebuild`): fewer than a quarter of its
     /// buckets are empty.
@@ -379,13 +414,15 @@ impl SlotDirectory {
             }
         };
         for [row, slot] in rows {
-            self.entries.set(row as u64, slot);
+            self.entries.set::<MIRRORED>(row as u64, slot);
         }
         if let Entries::Hashed {
             buckets, changed, ..
         } = &mut self.entries
         {
-            *changed = (0..buckets.len()).collect();
+            if MIRRORED {
+                *changed = (0..buckets.len()).collect();
+            }
         }
     }
 
@@ -399,7 +436,7 @@ impl SlotDirectory {
         }
         let first = u64::from(first);
         for row in first..first + self.tile_rows {
-            self.entries.set(row, EMPTY);
+            self.entries.set::<MIRRORED>(row, EMPTY);
         }
         Some(first)
     }
@@ -409,10 +446,14 @@ impl SlotDirectory {
     /// once before it takes it.
     pub fn hold(&mut self, first: u64, slot_tile: usize, used: bool) {
         let first_u32 = u32::try_from(first).expect("held row fits u32");
-        assert_ne!(first_u32, NO_TILE, "held row collides with NO_TILE sentinel");
+        assert_ne!(
+            first_u32, NO_TILE,
+            "held row collides with NO_TILE sentinel"
+        );
         let first_slot = slot_tile as u64 * self.tile_rows;
         for row in 0..self.tile_rows {
-            self.entries.set(first + row, (first_slot + row) as i32);
+            self.entries
+                .set::<MIRRORED>(first + row, (first_slot + row) as i32);
         }
         self.tile[slot_tile] = first_u32;
         self.used.set_to(slot_tile, used);
@@ -433,7 +474,10 @@ impl SlotDirectory {
 
     /// [`Self::free`] by a predicate that may fail to say whether a tile is
     /// kept: its first error ends the search, nothing released.
-    pub fn try_free<E>(&mut self, kept: impl Fn(usize) -> Result<bool, E>) -> Result<Option<(usize, Option<u64>)>, E> {
+    pub fn try_free<E>(
+        &mut self,
+        kept: impl Fn(usize) -> Result<bool, E>,
+    ) -> Result<Option<(usize, Option<u64>)>, E> {
         self.try_free_skipping(|_| 0, kept)
     }
 
@@ -446,7 +490,9 @@ impl SlotDirectory {
         skip: impl FnMut(usize) -> usize,
         mut kept: impl FnMut(usize) -> bool,
     ) -> Option<(usize, Option<u64>)> {
-        match self.try_free_skipping(skip, |slot_tile| Ok::<_, std::convert::Infallible>(kept(slot_tile))) {
+        match self.try_free_skipping(skip, |slot_tile| {
+            Ok::<_, std::convert::Infallible>(kept(slot_tile))
+        }) {
             Ok(free) => free,
             Err(never) => match never {},
         }
@@ -614,7 +660,9 @@ mod tests {
         // holds.
         let mut state = 7u64;
         for step in 0..4000 {
-            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             let row = (state >> 33) % 64 * 7919 % rows;
             if directory.slot(row).is_none() {
                 let (slot, left) = directory.free(|_| false).unwrap();
@@ -631,8 +679,15 @@ mod tests {
             if step % 97 == 0 {
                 for probe in 0..64u64 {
                     let row = probe * 7919 % rows;
-                    assert_eq!(directory.slot(row).map(|slot| slot as i32), held.get(&row).copied());
-                    assert_eq!(probed(&device, row as i32), held.get(&row).copied(), "row {row}");
+                    assert_eq!(
+                        directory.slot(row).map(|slot| slot as i32),
+                        held.get(&row).copied()
+                    );
+                    assert_eq!(
+                        probed(&device, row as i32),
+                        held.get(&row).copied(),
+                        "row {row}"
+                    );
                 }
             }
         }
@@ -707,8 +762,8 @@ mod tests {
         let record_rows = 32usize;
         let slots = (records * record_rows) as u64;
         let backed = [
-            false, true, false, false, false, false, true, false,
-            false, false, false, false, false, true, false, false,
+            false, true, false, false, false, false, true, false, false, false, false, false,
+            false, true, false, false,
         ];
         let mut baseline = SlotDirectory::new(1024, slots, 1, DirectoryForm::Hashed);
         let mut fast = SlotDirectory::new(1024, slots, 1, DirectoryForm::Hashed);
@@ -729,7 +784,11 @@ mod tests {
 
         let skip = |slot: usize| {
             let record = slot / record_rows;
-            if backed[record] { 0 } else { (slot % record_rows) + 1 }
+            if backed[record] {
+                0
+            } else {
+                (slot % record_rows) + 1
+            }
         };
 
         // When all backed slots are kept, `free_skipping` visits each backed
@@ -737,16 +796,16 @@ mod tests {
         let mut fast_calls = 0usize;
         assert_eq!(
             fast.free_skipping(skip, |slot| {
-                assert!(backed[slot / record_rows], "kept called on skipped unbacked slot {slot}");
+                assert!(
+                    backed[slot / record_rows],
+                    "kept called on skipped unbacked slot {slot}"
+                );
                 fast_calls += 1;
                 true
             }),
             None
         );
-        assert_eq!(
-            baseline.free(|_| true),
-            None
-        );
+        assert_eq!(baseline.free(|_| true), None);
         assert_eq!(fast.hand, baseline.hand);
         assert_eq!(fast_calls, 2 * 3 * record_rows);
 

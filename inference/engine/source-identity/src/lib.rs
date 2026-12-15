@@ -33,21 +33,8 @@ use std::process::Command;
 /// package's. Prints a `cargo:rerun-if-changed` for every input; the compiler
 /// and the target are already part of every build script's run.
 pub fn of_closure(package: &str) -> String {
-    of_closure_excluding_paths(package, &[])
-}
-
-/// Like [`of_closure`], but omits directories matching `excluded_subpaths`
-/// (paths relative to the workspace root, using `/` separators) from both the
-/// digest and `cargo:rerun-if-changed` watches. Used by `magnitude-executor`
-/// and `magnitude-engine` to exclude GPU shader directories whose content is
-/// folded into the build identity at runtime via `magnitude_kernels_bundle::identity()`.
-pub fn of_closure_excluding_paths(package: &str, excluded_subpaths: &[&str]) -> String {
     let target = Target::of_build();
     let workspace = Workspace::read(&target);
-    let excluded_dirs: BTreeSet<PathBuf> = excluded_subpaths
-        .iter()
-        .map(|subpath| workspace.root.join(subpath))
-        .collect();
     let mut digest = Sha256::new();
     let mut files = Vec::new();
     for locked in workspace.closure(package) {
@@ -55,7 +42,7 @@ pub fn of_closure_excluding_paths(package: &str, excluded_subpaths: &[&str]) -> 
             None => {
                 let directory = &workspace.members[&locked.name].directory;
                 let mut watches = Vec::new();
-                walk(directory, &excluded_dirs, &mut files, &mut watches);
+                walk(directory, &mut files, &mut watches);
                 for path in watches {
                     println!("cargo:rerun-if-changed={}", path.display());
                 }
@@ -424,16 +411,10 @@ fn entries(directory: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
 /// Cargo sees files added to it too; otherwise its build sources one by one
 /// and its subdirectories in turn, so no nested package, development target or
 /// build output reruns the script.
-fn walk(
-    package: &Path,
-    excluded_dirs: &BTreeSet<PathBuf>,
-    files: &mut Vec<PathBuf>,
-    watches: &mut Vec<PathBuf>,
-) {
+fn walk(package: &Path, files: &mut Vec<PathBuf>, watches: &mut Vec<PathBuf>) {
     fn visit(
         package: &Path,
         directory: &Path,
-        excluded_dirs: &BTreeSet<PathBuf>,
         files: &mut Vec<PathBuf>,
         watches: &mut Vec<PathBuf>,
     ) -> bool {
@@ -447,9 +428,7 @@ fn walk(
         let mut clean = true;
         let mut child_watches = Vec::new();
         for path in directories {
-            if excluded(package, &path) || excluded_dirs.contains(&path) {
-                clean = false;
-            } else if !visit(package, &path, excluded_dirs, files, &mut child_watches) {
+            if excluded(package, &path) || !visit(package, &path, files, &mut child_watches) {
                 clean = false;
             }
         }
@@ -461,7 +440,7 @@ fn walk(
         }
         clean
     }
-    visit(package, package, excluded_dirs, files, watches);
+    visit(package, package, files, watches);
 }
 
 fn text(value: &Value) -> &str {
@@ -535,6 +514,7 @@ mod tests {
         for relative in [
             "Cargo.toml",
             "src/lib.rs",
+            "computations/recurrent.seismic",
             "native-library/cpu/producers.decl",
             "fixtures/data.bin",
             "src/.DS_Store",
@@ -549,7 +529,7 @@ mod tests {
         }
         let mut files = Vec::new();
         let mut watches = Vec::new();
-        walk(&package, &BTreeSet::new(), &mut files, &mut watches);
+        walk(&package, &mut files, &mut watches);
         let found = files
             .iter()
             .map(|path| path.strip_prefix(&package).expect("under the package").to_owned())
@@ -559,11 +539,17 @@ mod tests {
             .map(|path| path.strip_prefix(&package).expect("under the package").to_owned())
             .collect::<BTreeSet<_>>();
         std::fs::remove_dir_all(&package).expect("removing the package");
-        let expected = ["Cargo.toml", "fixtures/data.bin", "native-library/cpu/producers.decl", "src/lib.rs"]
-            .map(PathBuf::from)
-            .into_iter()
-            .collect::<BTreeSet<_>>();
-        let expected_watches = ["Cargo.toml", "fixtures", "native-library", "src"]
+        let expected = [
+            "Cargo.toml",
+            "computations/recurrent.seismic",
+            "fixtures/data.bin",
+            "native-library/cpu/producers.decl",
+            "src/lib.rs",
+        ]
+        .map(PathBuf::from)
+        .into_iter()
+        .collect::<BTreeSet<_>>();
+        let expected_watches = ["Cargo.toml", "computations", "fixtures", "native-library", "src"]
             .map(PathBuf::from)
             .into_iter()
             .collect::<BTreeSet<_>>();
@@ -582,6 +568,13 @@ mod tests {
             "magnitude-executor",
             "magnitude-kernels",
             "seismic",
+            "seismic-build",
+            "seismic-lang",
+            "seismic-loop-ir",
+            "seismic-operand",
+            "seismic-schedule",
+            "seismic-codegen",
+            "seismic-runtime",
             "seismic-std",
             "seismic-vulkan",
             "seismic-native-library",
@@ -596,6 +589,8 @@ mod tests {
         // Seismic discovery opens Vulkan off macOS only.
         assert!(names(&linux(), "seismic-discovery").contains("seismic-vulkan"));
         assert!(!names(&macos(), "seismic-discovery").contains("seismic-vulkan"));
-        assert!(names(&linux(), "magnitude-engine").contains("magnitude-chat"));
+        let engine = names(&linux(), "magnitude-engine");
+        assert!(engine.contains("magnitude-chat"));
+        assert!(engine.is_superset(&executor), "the worker must fingerprint the executor's complete source closure");
     }
 }

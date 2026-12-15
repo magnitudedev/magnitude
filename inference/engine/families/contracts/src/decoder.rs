@@ -1491,8 +1491,7 @@ impl GluLimit {
         })
     }
 
-    /// The static `LB` of the kernels' clamped gated expansions
-    /// (`functions.seismic`'s `glu`): the bits of `L` at F32 for
+    /// The hard clamp's F32 bit pattern for
     /// [`Self::Clamp`], or `0` for none or [`Self::Softcap`].
     pub fn word(limit: Option<Self>) -> u64 {
         match limit {
@@ -3138,7 +3137,7 @@ fn validate_rounding(rounding: RowRounding, width: u64, role: &str) -> Result<()
         RowRounding::None => Ok(()),
         RowRounding::Block(block) => {
             let floor = block.amax_floor as f32;
-            // The element's largest code (`rounding.seismic`).
+            // The element's largest code (`attention.seismic`).
             let m = match block.element {
                 BlockElement::E4M3 => 448.0f32,
                 BlockElement::E2M1 => 6.0f32,

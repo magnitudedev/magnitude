@@ -14,7 +14,7 @@
 //! of each other.
 
 use magnitude_family_contracts::{ProgressiveCodeDepth, ProgressivePlane};
-use magnitude_kernels::constants::{PROGRESSIVE_GROUP, PROGRESSIVE_LANES};
+use magnitude_kernels::entries::constants::{PROGRESSIVE_GROUP, PROGRESSIVE_LANES};
 use seismic::{DType, Element, IntegerCodes, ScaledCodeRows};
 use std::num::NonZeroU32;
 
@@ -30,8 +30,7 @@ const _: () = assert!(GROUP == WORD_BITS as usize);
 /// Where a bit plane (`Next`, each of `Rest`'s) holds its bit of code
 /// `column`: in the word of its group, `column / GROUP`, at bit
 /// `GROUP / LANES (i mod LANES) + i / LANES` for code `i` of the group, as
-/// `readout.seismic`'s `progressive_view` reads it (held to it by
-/// `the_placement_is_the_references_bit_order`).
+/// the packed dot products in `readout.seismic` read it.
 fn bit_of(column: u32) -> (u32, u32) {
     let (group, lanes) = (GROUP as u32, PROGRESSIVE_LANES as u32);
     let within = column % group;
@@ -205,20 +204,21 @@ pub(crate) fn plane(plane: ProgressivePlane, placement: &Placement, bytes: &[u8]
     }
 }
 
-/// The stored values of one matrix row from that row of its planes (`plane`'s
-/// inverse): `scale · (u − 2^(bits−1))` for each of its `columns` codes.
+/// Read one row from its packed planes. Bits beyond the requested view
+/// contribute the midpoint of their possible values.
 #[cfg(test)]
-pub(crate) fn row_values(
+fn view_values(
     top: &[u8],
     next: &[u8],
     rest: &[u8],
     scales: &[u8],
     columns: usize,
     depth: ProgressiveCodeDepth,
+    view_bits: usize,
 ) -> Vec<f32> {
     let bits = depth.bits();
     let coarse = usize::from(depth.coarse_bits());
-    let remaining = usize::from(bits) - coarse;
+    assert!((coarse..=usize::from(bits)).contains(&view_bits));
     let rest_planes = usize::from(depth.rest_planes());
     let per_word = WORD_BITS as usize / coarse;
     let word = |plane: &[u8], index: usize| {
@@ -231,13 +231,18 @@ pub(crate) fn row_values(
             let group = group as usize;
             let high = (word(top, column / per_word) >> (coarse * (column % per_word)))
                 & ((1 << coarse) - 1);
-            let middle = (word(next, group) >> shift) & 1;
-            let low = (0..rest_planes).fold(0, |low, plane| {
-                (low << 1) | ((word(rest, group * rest_planes + plane) >> shift) & 1)
-            });
-            let code = (high << remaining) | (middle << rest_planes) | low;
+            let mut prefix = high;
+            if view_bits > coarse {
+                prefix = (prefix << 1) | ((word(next, group) >> shift) & 1);
+                for plane in 0..view_bits - coarse - 1 {
+                    prefix = (prefix << 1)
+                        | ((word(rest, group * rest_planes + plane) >> shift) & 1);
+                }
+            }
+            let width = 1u32 << (usize::from(bits) - view_bits);
+            let code = (prefix * width) as f32 + (width - 1) as f32 * 0.5;
             let scale = scale_value(&scales[group * SCALE.bytes() as usize..]) as f32;
-            scale * (code as f32 - sign)
+            scale * (code - sign)
         })
         .collect()
 }
@@ -275,25 +280,45 @@ impl Views {
     }
 
     /// The coarse and refined views' radii of one row of offset-binary
-    /// `codes` and its groups' stored `scales`: `|w − ŵ|₂ + 4 K u |w|₂`,
-    /// rounded up to F32.
+    /// `codes` and its groups' stored `scales`, rounded up to F32.
+    ///
+    /// Accounts for:
+    /// - truncation error `|w_exact - w_view|_2`,
+    /// - F32 dot-product rounding of `w_exact`, `w_coarse`, and `w_delta = w_refined - w_coarse`
+    ///   (non-zero even when `|w_exact|_2 == 0`, e.g. all zero signed codes with nonzero scales),
+    /// - final addition rounding of `coarse + delta` in `readout_refine_rows`,
+    /// - interval multiplication rounding `fl(radius * length)`.
     fn radii(&self, codes: &[u8], scales: &[u8]) -> (f32, f32) {
-        let rounding = 4.0 * codes.len() as f64 * 2f64.powi(-24);
-        let (mut error4, mut error5, mut length) = (0f64, 0f64, 0f64);
+        let u = 2f64.powi(-24);
+        let gamma = 4.0 * (codes.len() as f64 + 4.0) * u;
+        let (mut error4, mut error5) = (0f64, 0f64);
+        let (mut norm_exact, mut norm_coarse, mut norm_delta) = (0f64, 0f64, 0f64);
         let scales = scales.chunks_exact(SCALE.bytes() as usize);
         for (codes, scale) in codes.chunks_exact(GROUP).zip(scales) {
             let scale = scale_value(scale);
-            for &u in codes {
-                let u = usize::from(u);
-                error4 += (scale * self.coarse[u]).powi(2);
-                error5 += (scale * self.refined[u]).powi(2);
-                length += (scale * self.exact[u]).powi(2);
+            for &u_code in codes {
+                let idx = usize::from(u_code);
+                let exact = scale * self.exact[idx];
+                let err4 = scale * self.coarse[idx];
+                let err5 = scale * self.refined[idx];
+                let coarse = exact - err4;
+                let delta = err4 - err5; // w_refined - w_coarse
+                error4 += err4 * err4;
+                error5 += err5 * err5;
+                norm_exact += exact * exact;
+                norm_coarse += coarse * coarse;
+                norm_delta += delta * delta;
             }
         }
-        let slack = rounding * length.sqrt();
+        let ne = norm_exact.sqrt();
+        let nc = norm_coarse.sqrt();
+        let nd = norm_delta.sqrt();
+        let slack4 = gamma * (ne + nc);
+        let slack5 = gamma * (ne + nc + nd) + 4.0 * u * (nc + nd);
+        let mul_guard = 1.0 + 8.0 * u;
         (
-            round_up(error4.sqrt() + slack),
-            round_up(error5.sqrt() + slack),
+            round_up((error4.sqrt() + slack4) * mul_guard),
+            round_up((error5.sqrt() + slack5) * mul_guard),
         )
     }
 }
@@ -458,24 +483,10 @@ mod tests {
         }
     }
 
-    /// The placement is the bit order the reference reads: at each depth,
-    /// every view `readout.seismic`'s `progressive_view` (run by the
-    /// interpreter) takes of the placed planes is that view of the stored
-    /// codes ([`Views`]): the exact view the stored values, the coarse and
-    /// refined views their high bits with the missing bits at their midpoint.
+    /// Check every view against the source codes used to derive the error radii.
+    /// The independent read includes negative scales and multiple groups per row.
     #[test]
-    fn the_placement_is_the_references_bit_order() {
-        use seismic_lang::{
-            entry::ElementBindings,
-            failure::SourceTermination,
-            interp::{Arg, Interpreter, TensorData},
-            reference_math::ReferenceScalar,
-            types::DType as Scalar,
-        };
-        let module = crate::test_support::check_kernels();
-        let entry = module
-            .entry(module.entry_named("progressive_view").unwrap(), &ElementBindings::new())
-            .unwrap();
+    fn packed_views_match_the_values_used_for_error_bounds() {
         let (rows, columns) = (3usize, 96usize);
         let groups = columns / GROUP;
         for (bits, depth) in [(4u8, ProgressiveCodeDepth::Four), (8, ProgressiveCodeDepth::Eight)] {
@@ -516,31 +527,12 @@ mod tests {
             let p = usize::from(depth.rest_planes());
             let views = Views::of(depth);
             for view_bits in [p + 1, p + 2, 2 * (p + 1)] {
-                let mut interpreter = Interpreter::new(&entry);
-                let mut tensor = |dtype, shape: Vec<usize>, values: Vec<f64>| {
-                    Arg::Tensor(interpreter.add_tensor(TensorData::dense(dtype, shape, values)))
-                };
-                let plane_words = |plane: &[u8]| -> Vec<f64> { words(plane).into_iter().map(f64::from).collect() };
-                let scales: Vec<f64> = planes[3]
-                    .chunks_exact(2)
-                    .map(|scale| f64::from(seismic::f16_to_f32(u16::from_le_bytes([scale[0], scale[1]]))))
-                    .collect();
-                let arguments = [
-                    tensor(Scalar::U32, vec![rows, groups, p + 1], plane_words(&planes[0])),
-                    tensor(Scalar::U32, vec![rows, groups], plane_words(&planes[1])),
-                    tensor(Scalar::U32, vec![rows, groups, p], plane_words(&planes[2])),
-                    tensor(Scalar::F16, vec![rows, groups], scales),
-                    Arg::Scalar(ReferenceScalar::I32(view_bits as i32)),
-                    tensor(Scalar::F32, vec![rows, columns], vec![0.0; rows * columns]),
-                ];
-                let outcome = interpreter.run(&arguments).unwrap();
-                assert!(
-                    !matches!(outcome.termination(), SourceTermination::Failed(_)),
-                    "progressive_view failed"
-                );
-                let input = outcome.inputs().find(|input| input.ordinal() == 5).unwrap();
-                let view = input.tensor();
                 for r in 0..rows {
+                    let [top, next, rest, scales] = std::array::from_fn(|i| {
+                        let stride = planes[i].len() / rows;
+                        &planes[i][r * stride..(r + 1) * stride]
+                    });
+                    let view = view_values(top, next, rest, scales, columns, depth, view_bits);
                     for k in 0..columns {
                         let (u, scale) = code(r, k);
                         let missing = if view_bits == p + 1 {
@@ -551,7 +543,7 @@ mod tests {
                             0.0
                         };
                         let expected = (scale * (views.exact[u] - missing)) as f32;
-                        let read = view.read(r * columns + k).unwrap() as f32;
+                        let read = view[k];
                         assert_eq!(read, expected, "depth {bits}, {view_bits}-bit view, row {r} column {k}");
                     }
                 }
@@ -603,7 +595,7 @@ mod tests {
             for r in 0..rows {
                 let [top, next, rest, scales] =
                     std::array::from_fn(|i| &planes[i][r * planes[i].len() / rows..][..planes[i].len() / rows]);
-                let values = row_values(top, next, rest, scales, columns, depth);
+                let values = view_values(top, next, rest, scales, columns, depth, usize::from(bits));
                 for (k, value) in values.iter().enumerate() {
                     assert_eq!(
                         *value,
@@ -733,5 +725,67 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Astra's counterexample: when exact weight norm is zero (all signed codes 0,
+    /// offset 128, scale 1.0), coarse and refined views are still nonzero (+7.5 and +3.5),
+    /// so their radii must cover both view rounding and `coarse + delta` addition rounding!
+    #[test]
+    fn radii_cover_zero_exact_norm_and_delta_estimator() {
+        let columns = 64usize;
+        let groups = columns / GROUP;
+        let scale_one = seismic::f16_bits(1.0).to_le_bytes();
+        // Token 0: all signed codes 0 (raw byte 0x00 -> offset-binary 128), scale = 1.0.
+        let mut bytes = Vec::with_capacity(groups * BLOCK_BYTES);
+        for _ in 0..groups {
+            bytes.extend_from_slice(&scale_one);
+            bytes.extend_from_slice(&[0u8; GROUP]);
+        }
+        let radius = plane_of(ProgressivePlane::Radius, &bytes, columns, 8)
+            .chunks_exact(4)
+            .map(|w| f32::from_le_bytes(w.try_into().unwrap()))
+            .collect::<Vec<_>>();
+        // Exact radii without slack would be 60.0 and 28.0; sound radii must strictly exceed
+        // 60.0 and 28.0 to cover view dot-product rounding and `coarse + delta` rounding.
+        assert!(
+            radius[0] > 60.0,
+            "coarse radius must exceed exact 60.0 when ||w_exact||==0 but ||w_coarse||==60, got {}",
+            radius[0]
+        );
+        assert!(
+            radius[1] > 28.0,
+            "refined radius must exceed exact 28.0 when ||w_exact||==0 but ||w_coarse||==60, got {}",
+            radius[1]
+        );
+        // Check with Astra's exact feature vector x_k = -1.0009765625 (exact F16).
+        let x = -1.0009765625f32;
+        let mut sq = 0.0f32;
+        for _ in 0..columns {
+            sq += x * x;
+        }
+        let len_ub = sq.sqrt() * (1.0 + (columns + 16) as f32 * (1.0 / 16777216.0));
+        let mut coarse = 0.0f32;
+        let mut delta = 0.0f32;
+        for _ in 0..columns {
+            coarse += x * 7.5f32;
+            delta += x * (-4.0f32);
+        }
+        let finer = coarse + delta;
+        assert!(
+            coarse + radius[0] * len_ub >= 0.0,
+            "Token 0 must survive coarse pruning against 0.0 floor: {} + {} * {} = {}",
+            coarse,
+            radius[0],
+            len_ub,
+            coarse + radius[0] * len_ub
+        );
+        assert!(
+            finer + radius[1] * len_ub >= 0.0,
+            "Token 0 must survive refined pruning against 0.0 floor: {} + {} * {} = {}",
+            finer,
+            radius[1],
+            len_ub,
+            finer + radius[1] * len_ub
+        );
     }
 }

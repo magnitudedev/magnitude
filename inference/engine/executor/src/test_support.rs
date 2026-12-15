@@ -71,25 +71,6 @@ pub(crate) fn available(devices: &seismic::Devices, backend: seismic::BackendNam
     seismic::testing::selected(&devices.topology(), backend).is_some()
 }
 
-/// The engine's kernel tree as production checks it: every `.seismic` file
-/// under `kernels/` beside the standard library, each native implementation's
-/// source read where its declaration names it. A test that needs a few of
-/// its entries takes this one module (checked once), never a list of files of
-/// its own, which would lack whatever one of them comes to read of another.
-#[cfg(test)]
-pub(crate) fn check_kernels() -> seismic_lang::checked::CheckedModule {
-    static MODULE: std::sync::OnceLock<seismic_lang::checked::CheckedModule> = std::sync::OnceLock::new();
-    MODULE
-        .get_or_init(|| {
-            let manifest = std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR");
-            let kernels = std::path::Path::new(&manifest).join("../kernels/kernels");
-            seismic_native_library::load(&[kernels], seismic_std::sources())
-                .expect("the kernel sources check")
-                .module
-        })
-        .clone()
-}
-
 #[cfg(test)]
 /// The device the host has, selected as if the host had exactly `host_bytes`
 /// of memory free and no driver grant: the room a plan fits into is this

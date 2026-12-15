@@ -561,11 +561,11 @@ impl Pricing {
         let experts = self.planned.load().expert_bank().map(|bank| crate::ExpertMeasures {
             lines,
             read: pending(),
-            pass: Priced::Measured(crate::assessment::expert_pass(bank, &self.costs).expect("the synthetic costs price the bank's pass")),
+            pass: crate::assessment::expert_pass(bank, &self.costs).expect("the synthetic costs price the bank's pass"),
             tier_copy: pending(),
             convert,
         });
-        let costs = crate::LoadCosts::of(&self.definition, &self.resident, &self.planned, &self.costs).map_err(|error| error.to_string());
+        let costs = crate::LoadCosts::of(&self.definition, &self.resident, &self.planned, &self.costs, &self.planned.device().executor().into()).map_err(|error| error.to_string());
         crate::LoadMeasures { costs, experts }
     }
 }
@@ -736,21 +736,20 @@ pub(crate) fn load_read(request: &LoadRequest<'_>) -> (Box<ExecutorDomain>, crat
     // A hung step reports every owner and every thread's stack on SIGUSR1,
     // as the rig asks a job past its estimate.
     crate::diagnostics::install();
-    let (selected, device, release) = open_device(request.catalog, request.backend);
+    let (selected, device) = open_device(request.catalog, request.backend);
     let (resident, draft) = plan(request, &selected);
     let Compiled { planned, execution, programs, charges, pass_rows } = compile(request, &selected, &device, draft);
-    let (mut domain, mut bindings) = bind_domain(request, device, release, execution, programs, &charges);
+    let (mut domain, mut bindings) = bind_domain(request, device, execution, programs, &charges);
     let pricing = price(&mut domain, &mut bindings, request, resident, planned);
     domain.observe_memory();
     (domain, bindings, pass_rows, pricing)
 }
 
-/// `backend`'s device, selected and opened as the engine's load selects it,
-/// and the release rate it was selected by.
+/// `backend`'s device, selected and opened as the engine's load selects it.
 fn open_device(
     catalog: &seismic::Devices,
     backend: seismic::BackendName,
-) -> (platform::SelectedDevice, Rc<seismic::Device>, platform::ReleaseRate) {
+) -> (platform::SelectedDevice, Rc<seismic::Device>) {
     let release = platform::ReleaseRate::of_machine(None);
     let selected = platform::select_device(
         catalog,
@@ -763,7 +762,7 @@ fn open_device(
         crate::test_support::open(catalog, catalog.resolve(selected.info.selector()).unwrap())
             .unwrap_or_else(|error| panic!("{backend:?}: the selected device opens: {error}")),
     );
-    (selected, device, release)
+    (selected, device)
 }
 
 /// `request`'s plan on `selected`: the plan before any bank, and the plan
@@ -870,26 +869,23 @@ fn compile(
     )
     .unwrap();
     let charges = seismic::Charges::tally(device);
-    let mut programs = AttestedPrograms::prepare_draft(
-        &draft,
+    let tuning = crate::TuningContext {
+        definition,
+        weights: &crate::ZeroTuningWeights,
+        observer: &crate::UnreportedTuning,
+        cache: None,
+        numerical_profile: crate::ResolvedNumericalProfile::standard(),
+    };
+    let choices = draft.load().readout_choices().to_vec();
+    let draft = draft
+        .finalize_readout(definition, &choices, &crate::MemoryBudget::of_selected_stable(selected).unwrap())
+        .unwrap();
+    let (draft, mut programs) = AttestedPrograms::prepare_draft(
+        draft,
         &charges,
-        crate::TuningContext {
-            definition,
-            weights: &crate::ZeroTuningWeights,
-            observer: &crate::UnreportedTuning,
-            cache: None,
-            numerical_profile: crate::ResolvedNumericalProfile::standard(),
-            settings: crate::TuningSettings::STANDARD,
-        },
-        crate::UnpreparedUnits::ServeDefaults,
+        tuning,
     )
     .unwrap_or_else(|error| panic!("{backend:?}: {error}"));
-    // As a load finalizes it (`execution`): its readout, and the CPU sites
-    // its qualification admitted, which its graphs encode.
-    let draft = draft
-        .finalize_readout(definition, programs.readout_choices(), &crate::MemoryBudget::of_selected_stable(selected).unwrap())
-        .and_then(|draft| draft.finalize_sites(|bank| programs.sited_layers(bank)))
-        .unwrap();
     let (resources_plan, pass_rows) = prepare_graphs(request, device, &draft, &mut programs, state);
     let planned = draft.clone();
     let execution = Rc::new(draft.admit(resources_plan).unwrap());
@@ -907,21 +903,7 @@ fn prepare_graphs(
     state: crate::StateResourcePlan,
 ) -> (crate::ResourcePlan, u64) {
     let LoadRequest { definition, backend, limits, method, pass, .. } = *request;
-    let target_graphs = programs
-        .prepare_target_graphs(
-            device,
-            draft.load(),
-            &definition.decoder,
-            &state,
-            draft.programs().target(),
-            limits,
-            pass.unwrap_or_else(|| draft.load().pass(limits)),
-            &seismic::Workers::new(1),
-        )
-        .unwrap_or_else(|error| panic!("{backend:?}: {error}"));
-    let target_readout_graphs = programs
-        .prepare_target_readout_graphs(device, draft.load(), &definition.decoder, limits)
-        .unwrap();
+    let pass_launches = pass.unwrap_or_else(|| draft.load().pass(limits));
     programs
         .prepare_auxiliary_graphs(
             device,
@@ -935,16 +917,14 @@ fn prepare_graphs(
         .unwrap_or_else(|error| panic!("{backend:?}: {error}"));
     let resources_plan = ResourcePlanner::plan_with_state(
         state,
-        &target_graphs,
-        &target_readout_graphs,
+        draft.programs().target(),
         programs.drafter_graphs(),
-        programs.vision_graphs().map(Rc::as_ref),
-        programs.state_graphs().unwrap(),
+        programs.vision_graphs().map(std::sync::Arc::as_ref),
+        programs.state_copies().unwrap(),
     )
     .unwrap();
-    let pass_rows = target_graphs.pass_rows();
-    programs.install_target_graphs(target_graphs);
-    programs.install_target_readout_graphs(target_readout_graphs);
+    let pass_rows = (limits.max_prefill_rows as u64)
+        * (pass_launches.get().min(limits.chain_capacity.get()) as u64);
     (resources_plan, pass_rows)
 }
 
@@ -978,7 +958,6 @@ fn open_memory(
 fn bind_domain(
     request: &LoadRequest<'_>,
     device: Rc<seismic::Device>,
-    release: platform::ReleaseRate,
     execution: Rc<crate::ExecutionPlan>,
     programs: Rc<AttestedPrograms>,
     charges: &seismic::Charges,
@@ -1001,11 +980,9 @@ fn bind_domain(
                 &execution,
                 charges,
                 identity.clone(),
-                programs.target_graphs().unwrap(),
-                programs.target_readout_graphs().unwrap(),
                 programs.drafter_graphs(),
-                programs.vision_graphs().map(Rc::as_ref),
-                programs.state_graphs().unwrap(),
+                programs.vision_graphs().map(std::sync::Arc::as_ref),
+                programs.state_copies().unwrap(),
                 &ledgers,
             )
         },
@@ -1070,17 +1047,14 @@ fn bind_domain(
     let target_state = plan.allocate_target_state(charges, pools.state_pools()).unwrap();
     let head_state = plan.head_state().map(|state| state.allocate(charges, pools.state.clone()).unwrap());
     // The constants its domain binds, as the engine's load claims them.
-    let constants = crate::memory::ClaimDemand {
-        device: programs.target_graphs().unwrap().binding_constant_bytes().unwrap(),
-        ..Default::default()
-    };
+    let constants = crate::memory::ClaimDemand::default();
     let constants = resources
         .ledgers()
         .changes()
         .change(|keeping| resources.ledgers().claim(&keeping.claims(), &device, crate::memory::ledger::CommittedKind::Load, constants))
         .unwrap();
     let request_slot = crate::domain::fixtures::request_slot(resources.ledgers(), &device, &execution, 0);
-    let reader = crate::DeviceReader::open(reading.clone(), release, device.clone()).unwrap();
+    let reader = crate::DeviceReader::open(reading.clone(), device.clone()).unwrap();
     let vision_loader = definition.vision.as_ref().map(|_| {
         let store = ResidencyStore::for_component(
             device.clone(),

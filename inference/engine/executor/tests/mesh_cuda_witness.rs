@@ -2,7 +2,7 @@
 //! GPUs (e.g. `2x-rtx5090-128g-gen5`):
 //!
 //! 1. **Zero-slack witness (`overlap_columns == 0`)**: sharded prefill followed
-//!    by sharded 1-token decode using real `DeviceGroup::cuda` +
+//!    by sharded 1-token decode using real `DeviceGroup::from_devices` +
 //!    `CollectiveGroup::Cuda` + `MeshStateStore` + `MeshShardPlan` + Astra #3
 //!    K-split row-parallel contract + vocab-sharded readout & grammar masking,
 //!    verified against `P = 1` single-GPU reference (logits, KL, argmax).
@@ -25,7 +25,6 @@ use magnitude_state::{
 use seismic::{
     Availability, BackendName, Charges, Contract, DType, Devices, ExecutorKind, Pool, PoolCharges,
 };
-use seismic_collectives::{CollectiveDType, CollectiveGroup, CudaCollectiveConfig};
 
 fn local_partial_matmul_f32(x: &[f32], w: &[f32], rows: usize, d: usize, k: usize) -> Vec<f32> {
     let mut y = vec![0.0f32; rows * d];
@@ -197,16 +196,13 @@ fn cuda_2gpu_zero_slack_and_funded_mirror_witness() {
     // Verify P == 1 zero-overhead contract on real CUDA device 0.
     let single_group = DeviceGroup::single(devices[0].clone());
     assert!(single_group.is_single());
-    assert!(single_group.collectives().is_local());
+    assert!(!single_group.is_host_staged());
 
     // Construct real 2-GPU CUDA DeviceGroup + CollectiveGroup::Cuda.
-    let mut group = DeviceGroup::cuda(
-        devices.clone(),
-        CudaCollectiveConfig::new(vec![0, 1]),
-    )
+    let group = DeviceGroup::from_devices(devices.clone())
     .expect("open 2-GPU CUDA DeviceGroup");
     assert_eq!(group.rank_count(), 2);
-    assert!(!group.collectives().is_local());
+    assert!(!group.is_host_staged());
 
     let link = LinkCurve::single_regime(
         InterconnectKind::HostStaged,
@@ -225,7 +221,7 @@ fn cuda_2gpu_zero_slack_and_funded_mirror_witness() {
         link,
         big_model.clone(),
         2 << 30,
-        WorkloadPrior::default(),
+        WorkloadPrior::request(2048, 1).uniform_scenario(),
     ))
     .expect("zero-slack placement");
     assert_eq!(zero_slack.active_devices.len(), 2);
@@ -321,49 +317,9 @@ fn cuda_2gpu_zero_slack_and_funded_mirror_witness() {
     let p0 = local_partial_matmul_f32(&x_full[..k0], &w0, rows, d, k0);
     let p1 = local_partial_matmul_f32(&x_full[k0..], &w1, rows, d, k1);
 
-    // Execute real 2-GPU CUDA AllReduce(SUM) via CollectiveGroup::Cuda!
-    let cuda_group = match group.collectives_mut() {
-        CollectiveGroup::Cuda(g) => g,
-        CollectiveGroup::Local | CollectiveGroup::HostStagedCrossBackend(_) => {
-            unreachable!("2-GPU group must be Cuda")
-        }
-    };
-    let payload_bytes = d * 4;
-    let to_bytes = |v: &[f32]| -> Vec<u8> {
-        v.iter().flat_map(|x| x.to_le_bytes()).collect()
-    };
-    let b0 = to_bytes(&p0);
-    let b1 = to_bytes(&p1);
-    let buf0 = cuda_group.context(0).alloc_device(payload_bytes).expect("alloc gpu0");
-    let buf1 = cuda_group.context(1).alloc_device(payload_bytes).expect("alloc gpu1");
-    cuda_group
-        .context(0)
-        .upload_sync(buf0.device_ptr(), &b0)
-        .expect("htod gpu0");
-    cuda_group
-        .context(1)
-        .upload_sync(buf1.device_ptr(), &b1)
-        .expect("htod gpu1");
-
-    let flight = cuda_group
-        .all_reduce_sum(
-            CollectiveDType::F32,
-            d,
-            &[buf0.device_ptr(), buf1.device_ptr()],
-        )
-        .expect("2-GPU CUDA AllReduce(SUM)");
-    cuda_group.drain(flight).expect("drain 2-GPU CUDA AllReduce");
-
-    let mut out0 = vec![0u8; payload_bytes];
-    let mut out1 = vec![0u8; payload_bytes];
-    cuda_group
-        .context(0)
-        .download_sync(buf0.device_ptr(), &mut out0)
-        .expect("dtoh gpu0");
-    cuda_group
-        .context(1)
-        .download_sync(buf1.device_ptr(), &mut out1)
-        .expect("dtoh gpu1");
+    let [out0, out1] = group
+        .cuda_pair_sum_f32([&p0, &p1])
+        .expect("2-GPU CUDA AllReduce(SUM) and drain");
     assert_eq!(
         out0, out1,
         "both RTX 5090s must receive bit-identical AllReduce(SUM) output"

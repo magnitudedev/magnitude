@@ -3,7 +3,7 @@ use super::conveyor;
 use super::records::{record_tensor, routed_layers};
 use super::table::stored_table_heads;
 use crate::error::{PlanError, UnstreamedExperts};
-use crate::operators::routed::is_fused;
+use crate::operators::routed::{GeneralRoutedShape, is_fused};
 use crate::planning::ModelLoadPlan;
 use crate::planning::resources::FlightDepth;
 use crate::planning::weights::Holding;
@@ -115,10 +115,11 @@ impl ModelLoadPlan {
                     self.target_weight(role)
                 }
             };
+            let fused = is_fused(routed);
             if !is_draft {
                 let router = &routed.router;
                 let selection = (
-                    is_fused(routed),
+                    fused,
                     router.score,
                     matches!(router.selection, ExpertSelection::TopK { bias: Some(_) }),
                     matches!(router.input, RouterInput::Residual(_)),
@@ -169,7 +170,7 @@ impl ModelLoadPlan {
                     (stack, group)
                 }
             };
-            let shared_down = is_fused(routed)
+            let shared_down = fused
                 .then(|| planned(WeightKind::SharedDown).map(|plan| (plan.resident, plan.resident_bytes, plan.shape.clone())))
                 .flatten();
             max_selected = max_selected.max(routed.selected);
@@ -181,6 +182,9 @@ impl ModelLoadPlan {
                 selected: routed.selected,
                 resident,
                 shared_down,
+                accepts_cpu_sum: fused
+                    || GeneralRoutedShape::of(definition.decoder.hidden, routed)
+                        .is_ok_and(|shape| shape.supports_cpu_site()),
                 expert_output_norm: routed.expert_output_norm.is_some(),
                 input_basis: routed.input_basis.map(|basis| match basis {
                     magnitude_family_contracts::RoutedInputBasis::Rht256 { seed, layer } => {
@@ -227,15 +231,7 @@ impl ModelLoadPlan {
                 tables.push(table);
             }
         }
-        let tier_copy_dma = host == super::HostTier::Linked && backend.fills_beside_compute() && has_side_queue;
-        let residency = super::ResidencyOrder::default_for(
-            structured.groups(),
-            structured.layers(),
-            self.decode_rows,
-            head_steps,
-            host.placer(),
-            tier_copy_dma,
-        );
+        let residency = super::ResidencyOrder::default_for(structured.groups(), structured.layers());
         let bank = ExpertBankPlan {
             structured,
             backend,
@@ -248,7 +244,6 @@ impl ModelLoadPlan {
             resident: false,
             host_slots: 0,
             host_cap: None,
-            decode_stage_cap: None,
             places,
             head_steps,
             pass: crate::PassLaunches::new(
@@ -258,8 +253,6 @@ impl ModelLoadPlan {
                     .ok_or(PlanError::Arithmetic("a bank's places are one to usize::MAX"))?,
             ),
             direct_prefill_once: false,
-            pass_chunk_div: 1,
-            pass_experts_shared: false,
             prefill_idle_class_bytes: 0,
             prefill_idle_host_bytes: 0,
             flights,
@@ -273,7 +266,7 @@ impl ModelLoadPlan {
             residency,
         };
         for layer in bank.layers() {
-            let records = bank.slab_records(layer.group);
+            let records = bank.records(layer.group);
             for (kind, _) in layer.resident.iter() {
                 let role = WeightRole { scope: layer.scope, kind: kind.kind() };
                 if let Some(weight) = self.bank_weight_mut(role) {
@@ -349,14 +342,6 @@ impl ModelLoadPlan {
         Ok(load)
     }
 
-    /// Return a clone of this load plan with its expert bank's physically
-    /// backed tail decode-stage scratch capped to at most `cap` slots/group.
-    pub fn with_decode_stage_cap(mut self, cap: u64) -> Result<Self, PlanError> {
-        let bank = self.bank.as_mut().ok_or(PlanError::Topology("a plan without a bank has no decode stage"))?;
-        bank.decode_stage_cap = Some(cap);
-        Ok(self)
-    }
-
     /// The plan with its expert bank's path `paths` (`ExpertBankPlan::paths`):
     /// its staging, its tier's reserve, and each banked stack's shape and
     /// committed records (clamped to at least the bank's floor) with them.
@@ -364,7 +349,7 @@ impl ModelLoadPlan {
         let mut bank = self.bank.take().ok_or(PlanError::Topology("a plan without a bank has no path"))?;
         bank.paths = paths;
         for layer in bank.layers() {
-            let records = bank.slab_records(layer.group);
+            let records = bank.records(layer.group);
             for (kind, _) in layer.resident.iter() {
                 let role = WeightRole { scope: layer.scope, kind: kind.kind() };
                 if let Some(weight) = self.bank_weight_mut(role) {
@@ -383,6 +368,7 @@ impl ModelLoadPlan {
     /// `ceiling_of` / `settle_bank` / `open`, resetting `(slots, ceiling)` to
     /// the new schedule's `max_slots` so the repriced candidate remains whole
     /// in the updated coordinate space.
+    #[cfg(test)]
     pub(crate) fn with_bank_residency(mut self, miss_s_per_byte: &[f64]) -> Result<Self, PlanError> {
         let Some(mut bank) = self.bank.take() else {
             return Ok(self);
@@ -412,23 +398,15 @@ impl ModelLoadPlan {
             .with_bank_slots(bank.slots, bank.ceiling)?
             .with_bank_paths(bank.paths)?;
         let built = load.bank.as_mut().expect("the load was just banked");
-        (
-            built.host_slots,
-            built.pass,
-            built.direct_prefill_once,
-            built.pass_chunk_div,
-            built.pass_experts_shared,
-            built.resident,
-            built.head_steps,
-        ) = (
-            bank.host_slots,
-            bank.pass,
-            bank.direct_prefill_once,
-            bank.pass_chunk_div,
-            bank.pass_experts_shared,
-            bank.resident,
-            bank.head_steps,
-        );
+        built.host_slots = bank.host_slots;
+        built.host_cap = bank.host_cap;
+        built.pass = bank.pass;
+        built.direct_prefill_once = bank.direct_prefill_once;
+        built.resident = bank.resident;
+        built.head_steps = bank.head_steps;
+        built.prefill_stage = bank.prefill_stage;
+        built.prefill_idle_class_bytes = bank.prefill_idle_class_bytes;
+        built.prefill_idle_host_bytes = bank.prefill_idle_host_bytes;
         Ok(load)
     }
 

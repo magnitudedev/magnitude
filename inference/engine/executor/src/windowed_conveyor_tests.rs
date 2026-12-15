@@ -161,8 +161,12 @@ fn open_domain(
         capacity,
     )
     .unwrap();
-    let mut programs = AttestedPrograms::prepare_draft(
-        &draft,
+    let choices = draft.load().readout_choices().to_vec();
+    let draft = draft
+        .finalize_readout(definition, &choices, &crate::MemoryBudget::of_selected_stable(&selected).unwrap())
+        .unwrap();
+    let (draft, mut programs) = AttestedPrograms::prepare_draft(
+        draft,
         &seismic::Charges::tally(&device),
         crate::TuningContext {
             definition,
@@ -170,30 +174,9 @@ fn open_domain(
             observer: &crate::UnreportedTuning,
             cache: None,
             numerical_profile: crate::ResolvedNumericalProfile::standard(),
-            settings: crate::TuningSettings::STANDARD,
         },
-        crate::UnpreparedUnits::ServeDefaults,
     )
     .unwrap_or_else(|error| panic!("{backend:?}: {error}"));
-    let draft = draft
-        .finalize_readout(definition, programs.readout_choices(), &crate::MemoryBudget::of_selected_stable(&selected).unwrap())
-        .and_then(|draft| draft.finalize_sites(|bank| programs.sited_layers(bank)))
-        .unwrap();
-    let target_graphs = programs
-        .prepare_target_graphs(
-            &device,
-            draft.load(),
-            &definition.decoder,
-            &state,
-            draft.programs().target(),
-            limits,
-            draft.load().pass(limits),
-            &seismic::Workers::new(1),
-        )
-        .unwrap_or_else(|error| panic!("{backend:?}: {error}"));
-    let target_readout_graphs = programs
-        .prepare_target_readout_graphs(&device, draft.load(), &definition.decoder, limits)
-        .unwrap();
     programs
         .prepare_auxiliary_graphs(
             &device,
@@ -207,15 +190,12 @@ fn open_domain(
         .unwrap_or_else(|error| panic!("{backend:?}: {error}"));
     let resources_plan = ResourcePlanner::plan_with_state(
         state,
-        &target_graphs,
-        &target_readout_graphs,
+        draft.programs().target(),
         programs.drafter_graphs(),
         None,
-        programs.state_graphs().unwrap(),
+        programs.state_copies().unwrap(),
     )
     .unwrap();
-    programs.install_target_graphs(target_graphs);
-    programs.install_target_readout_graphs(target_readout_graphs);
     let planned = draft.clone();
     let execution = Rc::new(draft.admit(resources_plan).unwrap());
     let identity = ResourceDomainId::new("windowed-conveyor").unwrap();
@@ -234,11 +214,9 @@ fn open_domain(
                 &execution,
                 charges,
                 identity.clone(),
-                programs.target_graphs().unwrap(),
-                programs.target_readout_graphs().unwrap(),
                 programs.drafter_graphs(),
                 None,
-                programs.state_graphs().unwrap(),
+                programs.state_copies().unwrap(),
                 &ledgers,
             )
         },
@@ -274,15 +252,11 @@ fn open_domain(
     recorded.record(host_tables);
     let plan = execution.resources().clone();
     let target_state = plan.allocate_target_state(&seismic::Charges::tally(&device), pools.state_pools()).unwrap();
-    let constants = crate::memory::ClaimDemand {
-        device: programs.target_graphs().unwrap().binding_constant_bytes().unwrap(),
-        ..Default::default()
-    };
+    let constants = crate::memory::ClaimDemand::default();
     let constants = resources.ledgers().changes().change(|keeping| resources.ledgers().claim(&keeping.claims(), &device, crate::memory::ledger::CommittedKind::Load, constants)).unwrap();
     let request_slot = crate::domain::fixtures::request_slot(resources.ledgers(), &device, &execution, 0);
     let reader = crate::DeviceReader::open(
         Rc::new(seismic::Devices::discover(&[]).unwrap()),
-        release,
         device,
     )
     .unwrap();
@@ -313,13 +287,11 @@ fn open_domain(
     let experts = planned.load().expert_bank().map(|bank| crate::ExpertMeasures {
         lines: pending(),
         read: pending(),
-        pass: crate::assessment::Priced::Measured(
-            crate::assessment::expert_pass(bank, &costs).expect("synthetic costs price pass"),
-        ),
+        pass: crate::assessment::expert_pass(bank, &costs).expect("synthetic costs price pass"),
         tier_copy: pending(),
         convert: pending(),
     });
-    let load_costs = crate::LoadCosts::of(definition, &resident, &planned, &costs).map_err(|error| error.to_string());
+    let load_costs = crate::LoadCosts::of(definition, &resident, &planned, &costs, &planned.device().executor().into()).map_err(|error| error.to_string());
     domain
         .measure_load(crate::LoadMeasures { costs: load_costs, experts }, &mut bindings)
         .unwrap_or_else(|error| panic!("{backend:?}: {error}"));

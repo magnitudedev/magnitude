@@ -1,6 +1,6 @@
 //! State maintenance owns physical state until a completed submission is reconciled.
 
-use crate::{InvariantError, NativeGraphWorkspaceLease, ResourceDomainId};
+use crate::{InvariantError, WorkspaceLease, ResourceDomainId};
 use magnitude_batching::{StateBatchKind, ValidatedStateBatch};
 use magnitude_state::{OwnedCodecAdvance, StateStore, StoreCopy};
 use std::rc::Rc;
@@ -13,14 +13,14 @@ pub enum StateWork {
 pub struct StateLaunchInputs {
     batch: ValidatedStateBatch,
     work: StateWork,
-    graph_workspace: NativeGraphWorkspaceLease,
+    graph_workspace: WorkspaceLease,
 }
 
 impl StateLaunchInputs {
     pub fn new(
         batch: ValidatedStateBatch,
         work: StateWork,
-        graph_workspace: NativeGraphWorkspaceLease,
+        graph_workspace: WorkspaceLease,
     ) -> Self {
         Self {
             batch,
@@ -87,7 +87,7 @@ impl StateLaunchInputs {
 
 pub struct ValidatedStateLaunch {
     core: StateLaunchCore,
-    graph_workspace: NativeGraphWorkspaceLease,
+    graph_workspace: WorkspaceLease,
 }
 
 impl ValidatedStateLaunch {
@@ -123,7 +123,7 @@ impl ValidatedStateLaunch {
     ) -> (
         &ValidatedStateBatch,
         &mut StateWork,
-        &mut NativeGraphWorkspaceLease,
+        &mut WorkspaceLease,
     ) {
         (
             &self.core.batch,
@@ -131,7 +131,7 @@ impl ValidatedStateLaunch {
             &mut self.graph_workspace,
         )
     }
-    pub(crate) fn into_submission_parts(self) -> (StateLaunchCore, NativeGraphWorkspaceLease) {
+    pub(crate) fn into_submission_parts(self) -> (StateLaunchCore, WorkspaceLease) {
         (self.core, self.graph_workspace)
     }
 }

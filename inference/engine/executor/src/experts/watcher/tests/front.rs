@@ -444,9 +444,11 @@ fn derive_retains_unbegun_read_and_refuses_second_speculative_issue_when_window_
     let line = ReadLine::new(2.0e-3, 1.0 / 4.9e9).expect("valid drive line");
     let admission = PathAdmission::drive(
         Terms { compute: 3.6e-3, drive: 0.5e-3, link: 0.0, cpu: 0.0, memory: 0.0 },
-        Some(line),
-        Some(0.5e-3),
-        None,
+        line,
+        magnitude_cost_model::DemandStall::LiveObserved(
+            magnitude_cost_model::NonNegativeF64::new(0.5e-3).unwrap(),
+        ),
+        magnitude_cost_model::HostMemoryDomain::Unified,
     );
     harness.watcher.shared.telemetry.set_test_admission(Some(admission));
 

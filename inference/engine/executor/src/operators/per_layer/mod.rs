@@ -1,9 +1,7 @@
 //! Per-layer input sublayers (`Operator::PerLayerInput`, Gemma PLE,
 //! model-family plan §3.7): the form the per-layer entries implement, its
 //! weight roles and program binding. The per-layer rows they read come from
-//! the decoder's per-layer entry ([`graph::per_layer_entry`]).
-
-pub(crate) mod graph;
+//! the decoder's per-layer entry.
 
 use super::{PlanError, WeightPush, post_norm_epsilon, tail};
 use crate::PerLayerBinding;

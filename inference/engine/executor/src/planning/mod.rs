@@ -24,7 +24,7 @@ pub use assessment::{
     AssessmentFit, AssessmentFitVerdict, AssessmentGraphResourceBounds, AssessmentHeaderBounds,
     AssessmentMemoryBounds, AssessmentMemoryCharge, AssessmentMemoryTerms, CONVERSATION_CHECKPOINTS,
     VisionGraphRuntimeBounds,
-    ComponentDemands, DeviceProcessBytes, HostProcessBytes, SealedGraphHostBytes, StoreDemands, TargetGraphBounds, UndraftedBounds, VisionGraphBounds, bank_growth_device_claim_bytes, device_claim_bytes_for_allocations, measurement_process_bytes,
+    ComponentDemands, DeviceProcessBytes, ProcessReservationBasis, HostProcessBytes, SealedGraphHostBytes, StoreDemands, TargetGraphBounds, UndraftedBounds, VisionGraphBounds, bank_growth_device_claim_bytes, device_claim_bytes_for_allocations, measurement_process_bytes,
 };
 pub(crate) use assessment::{deferred_bank_bytes, deferred_bank_bytes_of_bank, fit_depth};
 pub(crate) use resources::{DomainRows, HeadHistoryGeometry};
@@ -35,7 +35,8 @@ pub use bank::{
     Lender,
     PlacedAllocations, RegionWords,
     ExpertBankPlan, RecordTensor, RecordTensors, RoutedTensor, StagingPool, StoredPart, StoredStack,
-    growth_target, BankSubstrate, BankTier, HostTier, LayerSite, Parking, Placer, PoolSlab, PREFILL_STAGE_SLOTS, PrefillStageRates,
+    growth_target, BankSubstrate, BankTier, HostTier, LayerSite, Parking, Placer,
+    PoolSlab, PREFILL_STAGE_SLOTS, PrefillStageRates,
 };
 pub(crate) use bank::{layer_homes, releasing};
 #[cfg(test)]
@@ -54,21 +55,23 @@ pub use execution_plan::{
 };
 pub use programs::{
     BankedFeedForward, ConvolutionBinding, ConvolvedLayerBinding, CorrectorBinding, CorrectorLayerBinding,
-    DraftBlockBinding, DraftProgramPlan, DrafterProgramPlan, FeedForwardProgramSlot, HeadProgramPlan,
+    DraftBlockBinding, DraftProgramPlan, DrafterProgramPlan, EntryNormBinding, FeedForwardProgramSlot, HeadProgramPlan,
     ImportProgramSlot, MarkovBinding, MixerProgramSlot, ProgramPlan, SelectorBinding,
     SharedHeadProgramPlan, StateProgramPlan, TapProgramPlan, TargetBlockProgramSlot,
     TargetProgramPlan, VisionProgramPlan,
 };
 pub use resources::{
-    ByPass, CPU_IMAGE_CELLS, EVALUATION_PREFILL_ROWS, FlightDepth, StepAllowances, GraphSlots, MAX_IMAGE_CELLS, NativeGraphCharge, PrefillAllowance, ResourceBytes,
+    CPU_IMAGE_CELLS, EVALUATION_PREFILL_ROWS, FlightDepth, StepAllowances, GraphSlots, MAX_IMAGE_CELLS, SlotCharge, PrefillAllowance, ResourceBytes,
     PassLaunches, ResourceCapacity, ResourceLimits, ResourcePlan, ResourcePlanner, StartupSlots,
     StateCapacityPlan, StateResourcePlan, StateStorePlan, TensorOperations, image_cell_limit,
-    max_image_cells, reads_decoded_history,
+    max_image_cells, price_table_allocations,
+    startup_state_bytes_with_priced_tables,
 };
-pub(crate) use resources::{class_bytes, graph_demand, serial_upload_regions, state_granule, state_pool_granule};
+#[cfg(test)]
+pub(crate) use resources::{target_charge, target_classes};
+pub(crate) use resources::{class_bytes, graph_demand, state_pool_granule};
 pub(crate) use weights::{
-    AttentionForm, AttentionWidths, GateSpec, KeyValueSpec, RoundingArguments, RoundingWords,
-    SeparateGate, ValueSpec, axis,
+    AttentionForm, AttentionWidths, GateSpec, KeyValueSpec, SeparateGate, ValueSpec,
 };
 pub use weights::{
     AttentionBinding, AttentionShape, CandidatePool, CandidatesBinding,
@@ -85,7 +88,7 @@ pub use weights::{
 };
 
 pub(crate) use weights::{
-    activation_dtype, elements, leading_bytes, packing_run, resident_storage, stored_row_ranges, value_packets,
+    activation_dtype, elements, leading_bytes, resident_storage, stored_row_ranges, value_packets,
 };
 use weights::{
     planned_element, planned_readout, planned_scalable,
@@ -165,7 +168,7 @@ pub(crate) mod tests {
         stored.holding = Holding::Streamed(super::weights::StreamedRows {
             table_rows: 1024,
             staging_rows: 1,
-            landing_rows: 0,
+
             directory: DirectoryForm::Dense,
             fill: super::weights::TableFill::Stored,
         });
@@ -180,7 +183,7 @@ pub(crate) mod tests {
         imported.holding = Holding::Streamed(super::weights::StreamedRows {
             table_rows: 1024,
             staging_rows: 1,
-            landing_rows: 0,
+
             directory: DirectoryForm::Dense,
             fill: super::weights::TableFill::Imported(flights),
         });
@@ -206,7 +209,7 @@ pub(crate) mod tests {
             Holding::Streamed(super::weights::StreamedRows {
                 table_rows: 1_000_000,
                 staging_rows: 1,
-                landing_rows: 0,
+
                 directory: DirectoryForm::Dense,
                 fill,
             })
@@ -301,311 +304,78 @@ pub(crate) mod tests {
         assert_eq!(fallback, plain);
     }
 
-    /// The kernel inventory, derived without a device, names exactly the
-    /// kernels a load prepares on the selected device.
+    /// Quotes come from the same partition as serving. Warming the cache
+    /// must reuse the exact artifacts in the same dispatch order.
     #[test]
-    fn kernel_inventory_names_every_kernel_a_load_prepares() {
-        let catalog = seismic::Devices::discover(&[]).expect("devices are discovered");
+    fn header_inventory_matches_prepared_catalog() {
+        let devices = seismic::Devices::discover(&[]).unwrap();
         let selected = crate::platform::select_device(
-            &catalog,
-            crate::ExecutionPath::Native,
-            crate::platform::DeviceRequest::Automatic,
+            &devices, crate::ExecutionPath::Native, crate::platform::DeviceRequest::Automatic,
             &crate::platform::ReleaseRate::of_machine(None),
-        )
-        .unwrap_or_else(|error| panic!("the host's device is selected: {error}"));
-        let device = crate::test_support::open(&catalog, catalog.resolve(selected.info.selector()).unwrap())
-            .unwrap_or_else(|error| panic!("the selected device opens: {error}"));
+        ).unwrap();
+        let device = crate::test_support::open(&devices, devices.resolve(selected.info.selector()).unwrap()).unwrap();
         let definition = fixture_definition();
-        let manifest = fixture_manifest(&definition);
-        let limits = ResourceLimits {
-            max_launch_rows: 2,
-            max_prefill_rows: 2,
-            max_launch_slots: 2,
-            max_selected_rows: 2,
-            max_drafting_slots: 2,
-            exported_logits_rows: 0,
-            max_images_per_request: magnitude_artifacts::MAX_IMAGES_PER_REQUEST,
-            max_image_cells: 0,
-            lookahead: false,
-            chain_capacity: std::num::NonZeroUsize::MIN,
-            conversations: std::num::NonZeroUsize::MIN,
-        };
-        let selection = ComponentSelection {
-            head: false,
-            vision: false,
-        };
-        let draft = ExecutionPlanner::prepare(
-            &selected,
-            &manifest,
-            &definition,
-            selection,
-            crate::ExecutionPath::Native,
-            PlannedMethod::Plain,
-            KvCodec::Dense,
-            limits,
-        )
-        .unwrap();
-        let (_, recorded) = seismic::record_kernel_requests(|| {
-            crate::AttestedPrograms::prepare_draft(
-                &draft,
-                &seismic::Charges::tally(&device),
-                crate::TuningContext {
-                    definition: &definition,
-                    weights: &crate::ZeroTuningWeights,
-                    observer: &crate::UnreportedTuning,
-                    cache: None,
-                    numerical_profile: crate::ResolvedNumericalProfile::standard(),
-                    settings: crate::TuningSettings::STANDARD,
-                },
-                crate::UnpreparedUnits::ServeDefaults,
-            )
-            .unwrap()
-        });
         let plan = ExecutionPlanner::backend_plan(
-            device.backend(),
-            &manifest,
-            &definition,
-            selection,
-            crate::ExecutionPath::Native,
-            PlannedMethod::Plain,
-            KvCodec::Dense,
-            limits,
-        )
-        .unwrap();
-        let inventory = crate::kernel_inventory(&definition, &plan)
-            .unwrap()
-            .into_iter()
-            .collect::<std::collections::HashSet<_>>();
-        let prepared = recorded
-            .into_iter()
-            .collect::<std::collections::HashSet<_>>();
-        assert!(!prepared.is_empty());
-        let named = |requests: std::collections::hash_set::Difference<'_, _, _>| {
-            requests
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
-        assert!(
-            inventory == prepared,
-            "prepared kernels the inventory omits:\n{}\nlisted kernels the load does not prepare:\n{}",
-            named(prepared.difference(&inventory)),
-            named(inventory.difference(&prepared)),
-        );
-    }
-
-    /// A search is held to the room it is given, what the platform lets the
-    /// engine claim, and not to what the load is planned to hold.
-    #[test]
-    fn a_search_is_held_to_the_room_it_is_given() {
-        struct Ceiling(std::cell::Cell<Option<(Option<u64>, u64)>>);
-        impl crate::TuningObserver for Ceiling {
-            fn event(&self, event: &crate::TuningEvent) {
-                if let crate::TuningEvent::Budget(budget) = event {
-                    self.0.set(Some((budget.memory.ceiling_bytes, budget.memory.began_bytes)));
-                }
-            }
-        }
-        /// A room of `.0` bytes in all on the device, whatever it charges.
-        struct Total(u64);
-        impl crate::TuningRoom for Total {
-            fn now(&self, device: &seismic::Device) -> crate::RoomNow {
-                crate::RoomNow {
-                    device_bytes: self.0.saturating_sub(device.allocated()),
-                    host_bytes: u64::MAX,
-                    host_shared: true,
-                }
-            }
-            fn release(&self) -> crate::platform::ReleaseRate {
-                crate::platform::ReleaseRate::new(1e9)
-            }
-        }
-        let catalog = seismic::Devices::discover(&[]).expect("devices are discovered");
-        let selected = crate::platform::select_device(
-            &catalog,
-            crate::ExecutionPath::Native,
-            crate::platform::DeviceRequest::Automatic,
-            &crate::platform::ReleaseRate::of_machine(None),
-        )
-        .unwrap_or_else(|error| panic!("the host's device is selected: {error}"));
-        let device = crate::test_support::open(&catalog, catalog.resolve(selected.info.selector()).unwrap())
-            .unwrap_or_else(|error| panic!("the selected device opens: {error}"));
-        let definition = fixture_definition();
-        let manifest = fixture_manifest(&definition);
-        let draft = ExecutionPlanner::prepare(
-            &selected,
-            &manifest,
-            &definition,
-            ComponentSelection {
-                head: false,
-                vision: false,
-            },
-            crate::ExecutionPath::Native,
-            PlannedMethod::Plain,
-            KvCodec::Dense,
-            ResourceLimits {
-                max_launch_rows: 2,
-                max_prefill_rows: 2,
-                max_launch_slots: 2,
-                max_selected_rows: 2,
-                max_drafting_slots: 2,
-                exported_logits_rows: 0,
-                max_images_per_request: magnitude_artifacts::MAX_IMAGES_PER_REQUEST,
-                max_image_cells: 0,
-                lookahead: false,
-                chain_capacity: std::num::NonZeroUsize::MIN,
-                conversations: std::num::NonZeroUsize::MIN,
-            },
-        )
-        .unwrap();
-        let observer = Ceiling(std::cell::Cell::new(None));
-        let room = Total(1 << 40);
-        crate::AttestedPrograms::search_draft(
-            &draft,
-            &seismic::Charges::tally(&device),
-            crate::TuningContext {
-                definition: &definition,
-                weights: &crate::ZeroTuningWeights,
-                observer: &observer,
-                cache: None,
-                numerical_profile: crate::ResolvedNumericalProfile::standard(),
-                // The ceiling is set with the mandatory phase: no optional
-                // work is needed to read it.
-                settings: crate::TuningSettings {
-                    budget: std::time::Duration::ZERO,
-                    fresh: false,
-                },
-            },
-            Some(&room),
-        )
-        .unwrap();
-        let (ceiling, began) = observer
-            .0
-            .get()
-            .expect("a search reports what became of its budget");
-        assert_eq!(ceiling, Some(room.0 - began), "held to the room, less what was charged before it began");
-    }
-
-    /// A search's room is read live: a neighbour that takes the room once
-    /// the units' mandatory work is done takes it from the search's next
-    /// admission, and the optional work it would have started is refused
-    /// for its bytes, as the room stood then. A room fixed when the search
-    /// began admitted it into memory that was gone (a Prepare worker,
-    /// ended by the system with the host's memory wired by its neighbours).
-    #[test]
-    fn a_search_admits_against_the_room_as_it_shrinks() {
-        use std::cell::{Cell, RefCell};
-        /// Whether a unit's mandatory work is done, and the domains of the
-        /// search's refusal for bytes as its budget report states them
-        /// (domain, ceiling, held), none where nothing was refused.
-        #[derive(Default)]
-        struct Search {
-            mandatory: Cell<bool>,
-            budget: RefCell<Option<Option<Vec<(&'static str, u64, u64)>>>>,
-        }
-        impl crate::TuningObserver for Search {
-            fn event(&self, event: &crate::TuningEvent) {
-                match event {
-                    crate::TuningEvent::Mandatory { .. } => self.mandatory.set(true),
-                    crate::TuningEvent::Budget(budget) => {
-                        let refused = budget.memory.no_room.as_ref().map(|refused| {
-                            refused.domains.iter().map(|room| (room.domain, room.ceiling_bytes, room.held_bytes)).collect()
-                        });
-                        *self.budget.borrow_mut() = Some(refused);
-                    }
-                    _ => {}
-                }
-            }
-        }
-        /// All the room the platform has until the mandatory work is done,
-        /// and none after: a neighbour took it, bounding the device's store
-        /// at what the mandatory work allocated.
-        struct Taken<'a>(&'a Search, &'a seismic::memory::Tally, std::cell::OnceCell<()>);
-        impl crate::TuningRoom for Taken<'_> {
-            fn now(&self, device: &seismic::Device) -> crate::RoomNow {
-                let left = if self.0.mandatory.get() {
-                    self.2.get_or_init(|| self.1.bound(device.allocated()));
-                    0
-                } else {
-                    1 << 40
-                };
-                crate::RoomNow { device_bytes: left, host_bytes: left, host_shared: crate::memory::ledger::shares_host(device) }
-            }
-            fn release(&self) -> crate::platform::ReleaseRate {
-                crate::platform::ReleaseRate::new(1e9)
-            }
-        }
-        let catalog = seismic::Devices::discover(&[]).expect("devices are discovered");
-        let selected = crate::platform::select_device(
-            &catalog,
-            crate::ExecutionPath::Native,
-            crate::platform::DeviceRequest::Automatic,
-            &crate::platform::ReleaseRate::of_machine(None),
-        )
-        .unwrap_or_else(|error| panic!("the host's device is selected: {error}"));
-        let (device, tally) = crate::test_support::open_tallied(&catalog, catalog.resolve(selected.info.selector()).unwrap())
-            .unwrap_or_else(|error| panic!("the selected device opens: {error}"));
-        let mut definition = crate::planning::fixtures::fixture_definition_of(1024);
-        if let magnitude_family_contracts::Operator::DenseFfn(dense) =
-            &mut definition.decoder.blocks[0].sublayers[1].op
-        {
-            const WIDE: u64 = 16_448;
-            dense.intermediate = WIDE;
-            dense.up = magnitude_family_contracts::FeedForwardUp::Gated {
-                activation: magnitude_family_contracts::ActivationFunction::Silu,
-                limit: None,
-                gate: crate::planning::fixtures::descriptor("gate", &[WIDE, 1024]),
-                up: crate::planning::fixtures::descriptor("up", &[WIDE, 1024]),
-            };
-            dense.down = crate::planning::fixtures::descriptor("down", &[1024, WIDE]);
-        }
-        let manifest = fixture_manifest(&definition);
-        let draft = ExecutionPlanner::prepare(
-            &selected,
-            &manifest,
-            &definition,
+            device.backend(), &fixture_manifest(&definition), &definition,
             ComponentSelection { head: false, vision: false },
-            crate::ExecutionPath::Native,
-            PlannedMethod::Plain,
-            KvCodec::Dense,
-            ResourceLimits {
-                max_launch_rows: 2,
-                max_prefill_rows: 2,
-                max_launch_slots: 2,
-                max_selected_rows: 2,
-                max_drafting_slots: 2,
-                exported_logits_rows: 0,
-                max_images_per_request: magnitude_artifacts::MAX_IMAGES_PER_REQUEST,
-                max_image_cells: 0,
-                lookahead: false,
-                chain_capacity: std::num::NonZeroUsize::MIN,
-                conversations: std::num::NonZeroUsize::MIN,
-            },
-        )
-        .unwrap();
-        let search = Search::default();
-        let room = Taken(&search, &tally, std::cell::OnceCell::new());
-        crate::AttestedPrograms::search_draft(
-            &draft,
-            &seismic::Charges::tally(&device),
-            crate::TuningContext {
-                definition: &definition,
-                weights: &crate::ZeroTuningWeights,
-                observer: &search,
-                cache: None,
-                numerical_profile: crate::ResolvedNumericalProfile::standard(),
-                settings: crate::TuningSettings { budget: std::time::Duration::from_secs(600), fresh: true },
-            },
-            Some(&room),
-        )
-        .unwrap();
-        assert!(search.mandatory.get(), "the units' mandatory work is done");
-        let refused = search.budget.borrow().clone().expect("a search reports what became of its budget");
-        let refused = refused.expect("the optional work is refused for the room that is gone");
-        assert!(
-            refused.iter().any(|&(domain, ceiling, held)| domain == "device" && ceiling == held),
-            "refused in the device's room as it stood then, nothing left beside what tuning held: {refused:?}"
+            crate::ExecutionPath::Native, PlannedMethod::Plain, KvCodec::Dense, crate::planning::fixtures::LIMITS,
+        ).unwrap();
+        let target = plan.programs().target();
+        let specs = crate::native::target_specializations(
+            &definition.decoder, plan.load(), target, seismic::PrecisionContract::default(),
+        ).unwrap();
+        assert!(!specs.is_empty());
+        use crate::programs::decoder::{
+            CompiledPlanKey, RowClass, StepPlanKey, TargetStepInputs, TargetStepSource,
+            bind::RegionWeights,
+        };
+        use seismic::step::assessment::quote_region_entries;
+        let precision = seismic::PrecisionContract::default();
+        let key = CompiledPlanKey::unmasked(
+            target,
+            StepPlanKey::new(RowClass::Decode { segments: 1 }, crate::Demand::SELECT),
+            &precision,
         );
+        let charges = seismic::Charges::tally(&device);
+        let source = TargetStepSource {
+            device: &device,
+            charges: &charges,
+            device_id: seismic::DeviceId(0),
+            geometry: &definition.decoder,
+            plan: target,
+            weights: RegionWeights::Planned(plan.load()),
+            state_plan: None,
+            graph_captured: TargetStepInputs::DEFAULT_CAPTURE,
+            source_overrides: None,
+            search: Default::default(),
+            rank_exchanges: None,
+        };
+        let inputs = source.inputs(&key, None).unwrap();
+        let regime = key.row_class().regime();
+        let quote = quote_region_entries(
+            &inputs.regions.entry_specs, regime, 1, device.device_physics(), &precision,
+            &Default::default(),
+            Some(&inputs.graph),
+        ).unwrap();
+        for entry in inputs.regions.entry_specs {
+            let spec = crate::KernelSpecialization::from_region(entry, regime);
+            assert!(specs.contains(&spec));
+        }
+        let launches = quote.kernel_launch_count();
+        assert_ne!(launches, 0);
+        let mut cache = seismic::kernel::FormedRegionCompileCache::default();
+        let cold = source.form(&key, &mut cache).unwrap().fused_plan;
+        let warm = source.form(&key, &mut cache).unwrap().fused_plan;
+        assert_eq!(cold.region_plan().kernel_launch_count(), launches);
+        assert_eq!(warm.region_plan().kernel_launch_count(), launches);
+        assert_eq!(cold.region_step_nodes(), warm.region_step_nodes());
+        assert_eq!(cold.region_plan().regions.len(), warm.region_plan().regions.len());
+        for (a, b) in cold.region_plan().regions.iter().zip(&warm.region_plan().regions) {
+            assert!(b.cache_hit);
+            assert!(std::sync::Arc::ptr_eq(&a.formed, &b.formed));
+        }
+        let inventory = crate::kernel_inventory(&definition, plan).unwrap();
+        assert!(specs.is_subset(inventory.specializations()));
     }
 
     /// Build actual checked Seismic graph families. The engine may choose how
@@ -664,8 +434,8 @@ pub(crate) mod tests {
             capacity_bytes,
         )
         .unwrap();
-        let mut programs = crate::AttestedPrograms::prepare_draft(
-            &draft,
+        let (draft, mut programs) = crate::AttestedPrograms::prepare_draft(
+            draft,
             &seismic::Charges::tally(&device),
             crate::TuningContext {
                 definition: &definition,
@@ -673,60 +443,9 @@ pub(crate) mod tests {
                 observer: &crate::UnreportedTuning,
                 cache: None,
                 numerical_profile: crate::ResolvedNumericalProfile::standard(),
-                settings: crate::TuningSettings::STANDARD,
             },
-            crate::UnpreparedUnits::ServeDefaults,
         )
         .unwrap();
-        let target = programs
-            .prepare_target_graphs(
-                &device,
-                draft.load(),
-                &definition.decoder,
-                &state,
-                draft.programs().target(),
-                limits,
-                draft.load().pass(limits),
-                &seismic::Workers::new(1),
-            )
-            .unwrap();
-        let readout = programs
-            .prepare_target_readout_graphs(&device, draft.load(), &definition.decoder, limits)
-            .unwrap();
-        let assessed_target = crate::programs::native_target_graph::checked_target_family_storage(
-            device.backend(),
-            draft.load(),
-            &definition.decoder,
-            &state,
-            draft.programs().target(),
-            limits,
-        )
-        .unwrap();
-        assert_eq!(
-            target.workspace_bytes(),
-            assessed_target.storage.workspace
-        );
-        assert_eq!(
-            target.family().output_bytes(),
-            assessed_target.storage.output
-        );
-        assert_eq!(
-            target.family().upload_bytes(),
-            assessed_target.storage.upload
-        );
-        let assessed_readout = crate::programs::graph::readout::checked_readout_family_storage(
-            device.backend(),
-            draft.load(),
-            &definition.decoder,
-            limits,
-        )
-        .unwrap();
-        assert_eq!(
-            readout.family().workspace_bytes(),
-            assessed_readout.workspace
-        );
-        assert_eq!(readout.family().output_bytes(), assessed_readout.output);
-        assert_eq!(readout.family().upload_bytes(), assessed_readout.upload);
         programs
             .prepare_auxiliary_graphs(
                 &device,
@@ -738,34 +457,14 @@ pub(crate) mod tests {
                 PlannedMethod::Plain,
             )
             .unwrap();
-        let copy = programs.state_graphs().unwrap();
-        let plan = ResourcePlanner::plan_with_state(
-            state,
-            &target,
-            &readout,
-            None,
-            None,
-            copy,
-        )
-        .unwrap();
+        let copy = programs.state_copies().unwrap();
+        let plan = ResourcePlanner::plan_with_state(state, draft.programs().target(), None, None, copy).unwrap();
         assert_eq!(
-            plan.target_graph().workspace_bytes,
-            target.workspace_bytes()
+            plan.state_graph().activation.device,
+            copy.storage().workspace
         );
-        assert_eq!(plan.target_graph().output_bytes, target.output_bytes());
-        assert_eq!(
-            plan.target_readout_graph().workspace_bytes,
-            readout.workspace_bytes()
-        );
-        assert_eq!(
-            plan.target_readout_graph().output_bytes,
-            readout.output_bytes()
-        );
-        assert_eq!(
-            plan.state_graph().workspace_bytes,
-            copy.workspace_bytes_max()
-        );
-        assert_eq!(plan.state_graph().output_bytes, copy.output_bytes_max());
+        assert_eq!(plan.state_graph().output.device, copy.storage().output);
+        assert_eq!(plan.state_graph().activation.upload, copy.storage().upload);
         plan
     }
 
@@ -773,27 +472,17 @@ pub(crate) mod tests {
     fn sealed_graph_footprints_charge_one_request_at_startup() {
         let plan = prepared_resource_plan();
         let target = plan.target_graph();
-        let readout = plan.target_readout_graph();
         let state = plan.state_graph();
-        // One launch per lane in flight, whatever the request count; the
-        // target's rotation of a chain of one (its output and the spare);
-        // one request's retained readout beside it.
-        // More outputs are elastic.
+        // A launch and the result retained by the preceding request.
         assert_eq!((target.activations, target.output_slots), (1, 2));
-        assert_eq!((readout.activations, readout.output_slots), (1, 2));
         assert_eq!((state.activations, state.output_slots), (1, 1));
-        assert!(target.workspace_bytes > 0);
-        assert!(target.output_bytes > 0);
-        assert!(readout.output_bytes > 0);
-        // Workspace is the one arena, charged once at the largest family's.
-        let arena = target
-            .workspace_bytes
-            .max(readout.workspace_bytes)
-            .max(state.workspace_bytes);
-        assert_eq!(plan.arena_bytes(), arena);
+        assert!(target.activation.device > 0);
+        // The readout is already included in the decoder projection.
+        assert!(target.committed_bytes >= target.activation.device);
+        assert_eq!(plan.scratch_demand().unwrap().checked_bytes(), Some(plan.bytes().scratch));
         assert_eq!(
             plan.bytes().scratch,
-            arena + target.committed_bytes + readout.committed_bytes + state.committed_bytes,
+            target.committed_bytes + state.committed_bytes,
         );
     }
 
@@ -902,13 +591,8 @@ pub(crate) mod tests {
         assert_eq!(first.exit, None);
     }
 
-    /// Decoders over hyper-connection streams prepare on the device: their
-    /// entries (attention, gated delta, routed, the streams' and the n-gram
-    /// input's) qualify in the forms their block graphs read and join, their
-    /// target graphs seal, and their readout graphs, which read no norm, seal
-    /// at the storage their certification charges; a prompt group's class
-    /// of three places holds the target buffers and chunk slots the plan
-    /// prices for it.
+    /// Hyper-connection streams must prepare and have a finite projection
+    /// for the largest supported concurrent group, including readout.
     #[test]
     fn a_streams_decoder_prepares_and_certifies_on_the_device() {
         let catalog = seismic::Devices::discover(&[]).expect("devices are discovered");
@@ -981,8 +665,8 @@ pub(crate) mod tests {
                 },
             )
             .unwrap();
-            let programs = crate::AttestedPrograms::prepare_draft(
-                &draft,
+            let (draft, _programs) = crate::AttestedPrograms::prepare_draft(
+                draft,
                 &seismic::Charges::tally(&device),
                 crate::TuningContext {
                     definition,
@@ -990,61 +674,21 @@ pub(crate) mod tests {
                     observer: &crate::UnreportedTuning,
                     cache: None,
                     numerical_profile: crate::ResolvedNumericalProfile::standard(),
-                    settings: crate::TuningSettings::STANDARD,
                 },
-                crate::UnpreparedUnits::ServeDefaults,
             )
             .unwrap_or_else(|error| panic!("{backend:?}: {error}"));
-            let target = programs
-                .prepare_target_graphs(
-                    &device,
-                    draft.load(),
-                    &definition.decoder,
-                    &state,
-                    draft.programs().target(),
-                    limits,
-                    draft.load().pass(limits),
-                    &seismic::Workers::new(1),
-                )
-                .unwrap_or_else(|error| panic!("{backend:?}: {error}"));
-            let readout = programs
-                .prepare_target_readout_graphs(&device, draft.load(), &definition.decoder, limits)
-                .unwrap_or_else(|error| panic!("{backend:?}: {error}"));
-            // The plan's held pass, the most places a group's class claims,
-            // is the one the load's target family holds.
-            let checked = crate::programs::native_target_graph::checked_target_family(
-                backend,
-                draft.load(),
-                &definition.decoder,
-                &state,
-                draft.programs().target(),
-                limits,
-                draft.load().pass(limits),
-            )
-            .unwrap();
-            assert_eq!(target.held_pass(), checked.group_demand.most(), "{backend:?}");
-            // The readout the plan commits is the one the load prepares.
-            let (assessed, _) = crate::programs::graph::readout::checked_readout_storage(
-                backend,
-                draft.load(),
-                &definition.decoder,
-                limits,
-            )
-            .unwrap();
+            crate::programs::decoder::supports_target_plan(&definition.decoder, draft.programs().target())
+                .expect("admit the prepared target");
+            let charge = target_charge(
+                definition, draft.load(), draft.programs().target(), &state, limits,
+            ).unwrap();
+            let floor = limits.startup_slots(draft.load().chains_front()).target;
+            let group = limits.class_slots(3, draft.load().chains_front()).target;
+            let (extra, _) = charge.growth_demand(floor, group).unwrap();
+            assert!(extra.device > 0 && extra.upload > 0 && extra.shared > 0);
             assert_eq!(
-                readout.family().workspace_bytes(),
-                assessed.workspace,
-                "{backend:?}"
-            );
-            assert_eq!(
-                readout.family().output_bytes(),
-                assessed.output,
-                "{backend:?}"
-            );
-            assert_eq!(
-                readout.family().upload_bytes(),
-                assessed.upload,
-                "{backend:?}"
+                charge.startup_demand().unwrap().checked_plus(extra),
+                Some(group.added_demand(GraphSlots::default(), charge.activation, charge.output).unwrap()),
             );
         }
     }

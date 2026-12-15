@@ -15,31 +15,9 @@
     )
 )]
 
-/// Combine a compile-time Rust closure build identity (`<version>+src.<hash>`)
-/// with the runtime kernel bundle identity into a single build identity string.
-pub fn combine_build_identity(rust_build: &str, kernel_identity: &str) -> String {
-    use sha2::{Digest, Sha256};
-    let version = rust_build.split_once('+').map_or(rust_build, |(v, _)| v);
-    let mut hasher = Sha256::new();
-    hasher.update(rust_build.as_bytes());
-    hasher.update([0]);
-    hasher.update(kernel_identity.as_bytes());
-    let digest = hasher.finalize();
-    let hash: String = digest.iter().take(12).map(|b| format!("{b:02x}")).collect();
-    format!("{version}+src.{hash}")
-}
-
-/// The executor build identity: the package version and a digest of the
-/// executor's Rust dependency closure combined at runtime with the checked
-/// kernel bundle identity (`magnitude_kernels::identity()`). What the executor
-/// alone decides is stored under it.
-pub static EXECUTOR_BUILD: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
-    combine_build_identity(env!("MAGNITUDE_EXECUTOR_RUST_BUILD"), magnitude_kernels::identity())
-});
-
-/// Convenience accessor for [`EXECUTOR_BUILD`].
-pub fn executor_build() -> &'static str {
-    EXECUTOR_BUILD.as_str()
+/// The executor's build identity for persisted decisions.
+pub const fn executor_build() -> &'static str {
+    env!("MAGNITUDE_EXECUTOR_BUILD")
 }
 
 pub mod assessment;
@@ -68,9 +46,10 @@ mod kernel_cache;
 mod lanes;
 pub mod memory;
 pub mod mesh;
+pub mod offline_verify;
 pub use mesh::{
     definition_for_readout_prepare, definition_for_readout_prepare_with_owned,
-    resolve_readout_vocab, AxisSlice, ConditioningOverlay, CopyEnginePrefillSchedule,
+    resolve_readout_vocab, AxisSlice, ConditioningOverlay, CopyEnginePrefillSchedule, PrefillDecision,
     DeviceGroup, LayerRouterCapture, MeshShardPlan, MeshStepOutput, MeshStepTiming,
     MeshVerifyOutput, PipelinedPrefillFault, RankReadoutVocab, RankRouterCapture, RankShardPlan,
     RouterForceMask, RouterProbeConfig, ShardedDrafterRuntime, ShardedMeshExecutor,
@@ -97,10 +76,10 @@ mod stored_table;
 mod streamed_table;
 pub use programs::{
     Chain, CommitSpan, CompletedHeadWork, CompletedImportWork, CompletedStateWork, CompletedTargetWork,
-    CompletedVisionWork, GraphError, HeadProgram, ImportProgram, PlannedSealedGraphs,
-    PreparedDraftGraphs, PreparedDrafterGraphs, PreparedHeadGraphs, PreparedStateCopyGraphs,
-    PreparedTargetGraphs, PreparedTargetReadoutGraphs, PreparedVisionGraphs, SealReport,
-    SealedGraphsHeap, StateProgram, TargetOutput, TargetProgram, VisionProgram,
+    CompletedVisionWork, GraphError, HeadProgram, ImportProgram,
+    PreparedDraftGraphs, PreparedDrafterGraphs, PreparedHeadGraphs, PreparedStateCopies,
+    PreparedVisionGraphs,
+    StateProgram, TargetOutput, TargetProgram, VisionProgram,
 };
 pub mod platform;
 mod process;
@@ -114,13 +93,20 @@ pub use completion::{Completed, Completion, CompletionWake};
 pub use experts::derived::{import_host_slots, import_slots, import_slots_with_demand};
 /// A process whose footprint a grant is credited by (`memory::ledger::Grant`).
 pub use seismic::ProcessId;
+#[doc(hidden)]
+pub use planning::DirectoryForm;
 pub use stored_table::{Prefetched, TableWaits};
+#[doc(hidden)]
+pub use stored_table::{RowRange, StoredSlots, StoredTable};
 pub use device_resources::{
     ConditioningRange, ConditioningRef, FeatureRef, ImageRef, LogitsRef, ResourceDomain,
     ResourceError, WeakFeatureRef,
 };
 pub use domain::{
-    MEMORY_TRACE, BankHolding, BankResize, BankResized, BankStep, DrafterYieldSignal, Followed, FrontRegime, MemoryStanding, StreamedVerifyPrior, TwoRowPricing, Yielded, TableResidency, DeviceReader, LoadRoom, MachineReading, DomainError, DomainRequirements, DomainReservation, ExecutorDomain, Unchained,
+    MEMORY_TRACE, BankHolding, BankResize, BankResized, BankStep, DrafterYieldSignal, Followed,
+    FrontPending, FrontRegime, MemoryStanding, StreamedVerifyPrior,
+    TwoRowPricing, Yielded, TableResidency, DeviceReader, LoadRoom, MachineReading, DomainError,
+    DomainRequirements, DomainReservation, ExecutorDomain, Unchained,
     ExpertMeasures, LoadCosts, LoadMeasures, ExpertCover, ExpertResidency, ExpertResizes, HeldBy, HostResidency, ThreadHeld, OptionalComponent,
     ExpertTargets, HeadFlight, LaunchDuration, LoadCharge, MemoryRead, MemoryReading, MemoryResponse, NativeFamily, OpenRequirements,
     PendingOperationOutcome, PhysicalDecision, PrimingCompletionFlight, ProgramFamily,
@@ -134,34 +120,26 @@ pub use error::{
     SubmitError, UnstreamedExperts, WeightReadError,
 };
 pub use execution_path::ExecutionPath;
-pub use inventory::kernel_inventory;
+pub use inventory::{KernelSpecialization, PlannedKernels, kernel_inventory};
 pub use kernel_cache::{
-    DEFAULT_KERNEL_CACHE_BYTES, KernelCache, KernelCacheError, StoredEvidence, TuningCacheKey,
+    DEFAULT_KERNEL_CACHE_BYTES, KernelCache, KernelCacheError, PreparationKey,
 };
 pub use lanes::ConditioningSlice;
 pub use lanes::{
-    FrontFeatures, FrontReads, HeadConditioning, HeadLaunchCore, HeadLaunchInputs, HeadState, ImportLaunchCore,
+    DeviceFeatures, FrontFeatures, FrontReads, HeadConditioning, HeadLaunchCore, HeadLaunchInputs,
+    HeadState, ImportLaunchCore,
     ImportLaunchInputs, ResidentWeightSlot, SlotGuess, StateLaunchCore, StateLaunchInputs, StateWork,
     TargetHistoryRead, TargetHostSlot, TargetLaunchCore, TargetLaunchInputs, TargetLaunchWorkspace, TargetReads,
     TargetSlot, TargetSlotsIter, TargetTokens, ValidatedHeadLaunch, ValidatedImportLaunch, ValidatedStateLaunch,
     ValidatedTargetLaunch, ValidatedVisionLaunch, VisionLaunchCore, VisionLaunchInputs,
 };
 pub use magnitude_batching::{self as batching, Demand, LaunchClass};
-/// Development-only tuning pin for bit-exact measurement runs
-/// (`magnitude-harness --tuning-record`); see the module documentation.
-pub use native::pinned_tuning;
-/// Development-only tuning survey for replaying the search
-/// (`magnitude-harness --tuning-survey`); see the module documentation.
-#[cfg(feature = "tuning-survey")]
-pub use native::tuning_survey;
 pub use native::{
-    AttestedPrograms, CatalogError, CatalogFailure, MIN_SAMPLE_SECONDS, NumericalProfile,
-    PinnedChoice, PointShape, QualificationCase, QualificationReport, ROTATION_LAYERS, Receipt,
-    ReloadableComponents, ResolvedNumericalProfile, SEARCH_SETTINGS, SEARCH_VERSION,
-    STANDARD_TUNING_BUDGET, SearchProgress, TRACE_SCHEMA, TUNING_CONTEXTS, TUNING_ROWS,
-    TracedWork, TunedEntry, TuningContext, TuningEvent, TuningLimits, TuningObserver,
-    TuningOrigin, TuningRoom, RoomNow, TuningSettings, TuningTrace, TuningWeightSource,
-    UnpreparedUnits, UnreportedTuning, ZeroTuningWeights, attention_points, row_points,
+    AttestedPrograms, CatalogError, CatalogFailure, NumericalProfile, ResolvedNumericalProfile,
+    QualificationCase, QualificationReport, ReloadableComponents,
+    FormationReport, MEASUREMENT_ERROR_RATE, MIN_SAMPLE_SECONDS,
+    STANDARD_TUNING_BUDGET, TuningContext, TuningEvent, TuningObserver, TuningRoom, RoomNow,
+    TuningSettings, TuningWeightSource, UnpreparedUnits, UnreportedTuning, ZeroTuningWeights,
 };
 pub use operation::{
     AheadVerdict, ChainEntry, CommittedClass, DraftForm, DraftShape, ExecutableKind, FeatureReader, FeatureRows, FeatureSpan, FrontKind, FrontRow, FrontRows, Guess, GuessKind, HeadFeatures,
@@ -174,6 +152,7 @@ pub use operators::routed::{
 };
 pub use operators::short_conv::{ShortConvBinding, ShortConvShape};
 pub use operators::state_space::{StateSpaceBinding, StateSpaceScales, StateSpaceShape};
+pub use operators::streams::{BlockStreams, InjectingSite, LowRankGeometry, MixSite, StreamsBinding};
 pub use operators::vision::{VisionEntry, VisionKernel};
 pub use planning::{
     growth_target,
@@ -184,16 +163,17 @@ pub use planning::{
     BackendPlan,
     BankAllocation, BankBinding, BankSubstrate, BankTier, ConveyorCarrier, ExpertBankPlan, Holding, HostTier, StoredPart, StoredStack,
     CONVERSATION_CHECKPOINTS, CPU_IMAGE_CELLS, CapabilityPlan, ComponentPlan, ComponentSelection,
+    price_table_allocations, startup_state_bytes_with_priced_tables,
     ConvolutionBinding, ConvolvedLayerBinding, CorrectorBinding, CorrectorLayerBinding,
-    DenseBinding, DenseBranchBinding, DenseScales, DeviceProcessBytes, DraftBlockBinding,
+    DenseBinding, DenseBranchBinding, DenseScales, DeviceProcessBytes, ProcessReservationBasis, DraftBlockBinding,
     bank_growth_device_claim_bytes, device_claim_bytes_for_allocations,
     DraftProgramPlan, DrafterProgramPlan, DraftWidths,
-    BankForm, ChargedDraft, EmbeddingBinding, ExecutionPlan, ExecutionPlanDraft, ExecutionPlanner, FeaturesBinding, FloorForms, HeldForm, HeldBound, HeldCharge, Placed, Unplaced, WeightBound,
+    BankForm, ChargedDraft, EmbeddingBinding, EntryNormBinding, ExecutionPlan, ExecutionPlanDraft, ExecutionPlanner, FeaturesBinding, FloorForms, HeldForm, HeldBound, HeldCharge, Placed, Unplaced, WeightBound,
     FeedForwardProgramSlot, FlightDepth, GraphSlots, HeadBinding, HeadProgramPlan, HostProcessBytes,
     CandidatePool, CandidatesBinding, HostTablePlan, ImportProgramSlot, IndexerBinding,
     LowRankQueryBinding, PickedBinding,
     PooledBinding, MAX_DRAFT_PROPOSALS, MAX_IMAGE_CELLS, MarkovBinding,
-    MixerProgramSlot, ModelLoadPlan, NGramBinding, NGramGateForm, NGramTaps, NoBank, MemoryBudget, MeshBudget, PlanForm, StoreBudget, WholeFit, NativeGraphCharge, ParallelBinding,
+    MixerProgramSlot, ModelLoadPlan, NGramBinding, NGramGateForm, NGramTaps, NoBank, MemoryBudget, MeshBudget, PlanForm, StoreBudget, WholeFit, SlotCharge, ParallelBinding,
     PassLaunches, PlanForms, PlanPrices, PlanSteps, PerLayerBinding, PerLayerEntryBinding, PlannedDevice, PlannedMethod, ProgramPlan, StreamedPrefillCosts,
     ReadoutBinding, ReadoutClassChoice, ReadoutHead, RecurrentBinding, RecurrentForm, ResolvedPolicy,
     ResourceBytes, ResourceCapacity, ResourceLimits, StepAllowances, EVALUATION_PREFILL_ROWS, PrefillAllowance, ResourcePlan, ResourcePlanner, RoutedBinding,
@@ -221,8 +201,8 @@ pub use resident_weights::{
     ResidentVision,
 };
 pub use resources::{
-    AllocatedResources, AllocationError, GraphOutputOwner, GraphOutputTensor, ImportWorkspaceLease,
-    NativeGraphOutputLease, NativeGraphPool, NativeGraphWorkspaceLease, PoolClass,
-    ResourceAllocator, SlotsReleased, TargetGraphOutputLease, TargetGraphPool, TargetGraphWorkspaceLease,
-    VisionGraphPool,
+    AllocatedResources, AllocationError, GraphOutputTensor, ImportWorkspaceLease,
+    OutputLease, SlotPool, WorkspaceLease, PoolClass,
+    ResourceAllocator, SlotsReleased, ProgramStorage,
+    VisionPool,
 };

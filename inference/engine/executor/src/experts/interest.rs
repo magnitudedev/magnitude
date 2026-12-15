@@ -113,6 +113,7 @@
 //! front rows' record (`watcher::telemetry::FrontSkips`), and prices
 //! nothing: a stand rate is keyed by depth and form alone ([`Stands`]).
 
+use crate::experts::layout::StepRecord;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::num::NonZeroU8;
 use std::ops::AddAssign;
@@ -129,7 +130,7 @@ use crate::operation::{GuessKind, RequestId, TokenId};
 /// reach and which runs on its pass's pending token (`crate::Rows::Front`):
 /// its pass's front rows of a guess lead its idle ones.
 fn ran_on(guesses: u32, row: usize) -> Option<GuessKind> {
-    GuessKind::of_word(magnitude_kernels::guess_kind(guesses as i32, row))
+    GuessKind::of_word(StepRecord::guess(guesses as i32, row))
 }
 
 /// The kinds of a pass's front rows' guesses by depth ([`GuessKind`]):
@@ -144,7 +145,7 @@ impl Kinds {
     /// `guesses` word (STEP_GUESSES): none past the first that ran on no
     /// guess ([`ran_on`]).
     fn of(guesses: u32, first: usize) -> Self {
-        let rows = magnitude_kernels::constants::VERIFY_ROWS as usize;
+        let rows = magnitude_kernels::entries::constants::VERIFY_ROWS as usize;
         let kinds = (first..rows).map_while(|row| ran_on(guesses, row));
         Self(kinds.enumerate().fold(0, |word, (depth, kind)| word | (kind.word() as u32) << (STEP_GUESS_BITS * depth)))
     }
@@ -158,7 +159,7 @@ impl Kinds {
 }
 
 /// A kind's field width (streaming_words.seismic's STEP_GUESS_BITS).
-const STEP_GUESS_BITS: usize = magnitude_kernels::constants::STEP_GUESS_BITS as usize;
+const STEP_GUESS_BITS: usize = magnitude_kernels::entries::constants::STEP_GUESS_BITS as usize;
 
 /// An ahead row of a pass: its index among the pass's ahead rows (0 the
 /// first after its exact rows), and, of a row that only runs ahead (a front
@@ -923,7 +924,7 @@ fn stand_stale_base(times: &horizon::Times) -> f64 {
 /// measurement, with its age, while its row is not run within the same
 /// physical [`RegimeEpoch`]. Any physical tier/residency regime transition
 /// makes prior-regime judgements inapplicable by construction, while within a
-/// regime [`Stands::live_rate`] expires silent rows past `stale_after` tokens
+/// regime [`Stands::live_rates`] expires silent rows past `stale_after` tokens
 /// so a transient hard passage cannot permanently trap decode at a narrow width.
 pub(in crate::experts) enum Judgement {
     Unjudged,
@@ -1062,32 +1063,34 @@ impl Stands {
         }
     }
 
-    /// r_row for `preferred`, falling back to the other form's live rate when
-    /// `preferred` is stale relative to it (strictly older on the token clock
-    /// and the other form is still fresh), and expiring to `None` once silent
-    /// for at least `stale_after` tokens so `Regime::verify_emitted` carries
-    /// forward the shallower live stand rate instead of staying permanently
-    /// trapped by a frozen warmup or hard-passage sample. An unjudged
-    /// `preferred` row (or one from a prior physical regime) stays `None` (its
-    /// optimistic bound 1).
-    pub fn live_rate(&self, row: usize, preferred: Form) -> Option<f64> {
+    /// Read both forms under one judgement lock and token clock. Never
+    /// combine verdicts with pass sums from an earlier turnover or regime.
+    pub(super) fn live_rates(
+        &self,
+        expected: (RegimeEpoch, u64),
+    ) -> Option<(Option<f64>, [Option<f64>; ROWS])> {
         let (mut rows, regime, epoch, now, _) = self.lock_with_now();
-        let (rate, age, stale_after) = Self::read_with_stale(&mut rows, row, preferred, regime, epoch, now)?;
-        let other = match preferred {
-            Form::Front => Form::Verify,
-            Form::Verify => Form::Front,
-        };
-        if let Some((other_rate, other_age, other_stale_after)) =
-            Self::read_with_stale(&mut rows, row, other, regime, epoch, now)
-        {
-            if other_age.get() < other_stale_after && other_age < age {
-                return Some(other_rate);
-            }
-        }
-        if age.get() >= stale_after {
+        if expected != (regime, epoch) {
             return None;
         }
-        Some(rate)
+        let mut live = |row, form| {
+            let (rate, age, stale_after) = Self::read_with_stale(&mut rows, row, form, regime, epoch, now)?;
+            (age.get() < stale_after).then_some(rate)
+        };
+        Some((live(1, Form::Front), std::array::from_fn(|d| live(d + 1, Form::Verify))))
+    }
+
+    #[cfg(test)]
+    pub(super) fn live_rate(&self, row: usize, form: Form) -> Option<f64> {
+        let expected = {
+            let time = self.time.lock();
+            (time.regime_epoch(), time.bank_epoch())
+        };
+        let (front, verify) = self.live_rates(expected)?;
+        match form {
+            Form::Front => { assert_eq!(row, 1); front }
+            Form::Verify => verify[row - 1],
+        }
     }
 
     /// Conditional front-row stand rates `r_1..r_{DEPTHS-1}`, unjudged rows at
@@ -3246,7 +3249,7 @@ mod tests {
     /// A step's guess kinds word of batch row `row`'s front row's guess of
     /// `kind` (RING_GUESSES).
     fn kinds(row: usize, kind: GuessKind) -> u32 {
-        magnitude_kernels::step_guesses([(row, kind.word())]) as u32
+        StepRecord::guesses([(row, kind.word())]) as u32
     }
 
     /// A ledger of `layers` layers, one group, its rates its own.
@@ -4013,7 +4016,7 @@ mod tests {
     fn an_idle_front_row_names_nothing_and_is_never_judged() {
         let mut ledger = ledger(1);
         three_deep(&mut ledger, 4, 10);
-        let guesses = magnitude_kernels::step_guesses([(1, GuessKind::Chained.word()), (2, GuessKind::Head.word())]) as u32;
+        let guesses = StepRecord::guesses([(1, GuessKind::Chained.word()), (2, GuessKind::Head.word())]) as u32;
         assert_eq!(ledger.row(4, 3, guesses), None, "an idle row names nothing");
         assert!(ledger.row(4, 2, guesses).is_some(), "a guessed row names its experts");
         ledger.tell(Told::Completed { step: 4, chose: vec![Vec::new()], guesses: Some(guesses), row_experts: Vec::new(), physical_rows: 1, layer_misses: Vec::new() });
@@ -4026,7 +4029,7 @@ mod tests {
     /// The step guess word of three front rows on two chained guesses and
     /// the head's one past them.
     fn three_kinds() -> u32 {
-        magnitude_kernels::step_guesses([(1, GuessKind::Chained.word()), (2, GuessKind::Chained.word()), (3, GuessKind::Head.word())]) as u32
+        StepRecord::guesses([(1, GuessKind::Chained.word()), (2, GuessKind::Chained.word()), (3, GuessKind::Head.word())]) as u32
     }
 
     /// Each front row of a pass names for the pass its token is exact in:

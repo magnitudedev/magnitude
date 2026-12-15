@@ -1,3 +1,4 @@
+use crate::experts::layout::{FileRequest, HintRecord, LandingEntry, MailboxTable, PlacementRow, RouteHeader, ScratchRequest, StepRecord, TransferList, TransferPair};
 pub(super) use super::super::*;
 pub(super) use super::super::steps::{FailedRows, StepFailure};
 pub(super) use super::super::telemetry::{GroupFacts, LayerFacts};
@@ -10,18 +11,17 @@ pub(super) use crate::experts::map::{LandingMap, MapView, StampedMap};
 pub(super) use crate::experts::source::{ExpertSource, Outcome, Read, Records, Ticket};
 pub(super) use crate::operation::LaunchWork;
 pub(super) use crate::planning::{Placer, RegionWords};
-pub(super) use magnitude_kernels::constants;
 pub(super) use seismic::{BackendName, Element, Tensor};
 pub(super) use std::time::{Duration, Instant};
 
 /// A file request's choice `choice`'s word: the route's request.
 pub(super) fn choice_word(choice: u64) -> u64 {
-    magnitude_kernels::constants::FILE_ENTRY(choice) + constants::FILE_CHOICE
+    FileRequest::entry(choice) + FileRequest::CHOICE
 }
 
 /// A file request's choice `choice`'s record word: the host's answer.
 pub(super) fn record_word(choice: u64) -> u64 {
-    magnitude_kernels::constants::FILE_ENTRY(choice) + constants::FILE_RECORD
+    FileRequest::entry(choice) + FileRequest::RECORD
 }
 
 pub(super) const EXPERTS: usize = 8;
@@ -56,7 +56,7 @@ pub(super) const ROUND_RECORDS: u64 = 2;
 /// The lane of scratch round `index` of [`WORDS`].
 pub(super) fn round(index: u64) -> u64 {
     assert!(index < WORDS.rounds, "a round of the table");
-    constants::ROUND_LANE(index)
+    ScratchRequest::round(index)
 }
 
 /// The last round's lane, whose answer is the request's verdict.
@@ -66,7 +66,7 @@ fn last_round() -> u64 {
 
 /// `slots`' table of the exchange on the CPU device, beating with `steps`'
 /// pulse.
-fn cpu_slots(table: magnitude_kernels::SlotTable, steps: &Steps) -> ExchangeTable {
+fn cpu_slots(table: MailboxTable, steps: &Steps) -> ExchangeTable {
     ExchangeTable::new(Words::aligned_cpu_tensor(&cpu(), table.words()), table, steps.pulse()).unwrap()
 }
 
@@ -611,7 +611,7 @@ fn lending_windowed_passes_with_stacks_and_transport_and_mirror(
     // layers after it, a ring row a lead (`ExpertBankPlan::ahead`).
     // Each layer's map's one writer: the bank's records beside a host tier,
     // the one store's landing map where the host places.
-    let mut maps = (0..stacks).map(|_| StampedMap::new(words(EXPERTS as u64 * constants::MAP_WORDS, 0))).collect::<Vec<_>>();
+    let mut maps = (0..stacks).map(|_| StampedMap::new(words(EXPERTS as u64 * PlacementRow::WORDS, 0))).collect::<Vec<_>>();
     let all = (0..layers)
         .map(|index| {
             (
@@ -620,7 +620,7 @@ fn lending_windowed_passes_with_stacks_and_transport_and_mirror(
                 cpu_slots(WORDS.scratch(), &steps),
                 (),
                 words(WORDS.flight * WORDS.routing_words(), 0),
-                words(constants::POLICY_WORDS, 0),
+                words(magnitude_kernels::entries::constants::POLICY_WORDS, 0),
                 words(WORDS.ring_words(), 0),
             )
         })
@@ -679,9 +679,9 @@ fn lending_windowed_passes_with_stacks_and_transport_and_mirror(
         lent: if addressed { layer_window as u64 } else { 0 },
     };
     let round_words = (0..layers)
-        .map(|_| (0..WORDS.rounds).map(|_| words(magnitude_kernels::constants::LANDING_ENTRY(ROUND_RECORDS), 0)).collect::<Vec<_>>())
+        .map(|_| (0..WORDS.rounds).map(|_| words(LandingEntry::entry(ROUND_RECORDS), 0)).collect::<Vec<_>>())
         .collect::<Vec<_>>();
-    let lists = || (0..layers).map(|_| words(magnitude_kernels::constants::LIST_ENTRY(window_slots as u64), 0)).collect::<Vec<_>>();
+    let lists = || (0..layers).map(|_| words(TransferList::entry(window_slots as u64), 0)).collect::<Vec<_>>();
     let (tiered, seeds) = (lists(), lists());
     let layer_windows = (0..layers)
         .map(|_| {
@@ -749,7 +749,7 @@ fn lending_windowed_passes_with_stacks_and_transport_and_mirror(
         .map(|_| {
             (placer == Placer::Bank).then(|| {
                 let bounds = ListBounds { from: u64::from(staging_records), to: bank_records, lent: 0 };
-                Arc::new(LandingList::new(words(magnitude_kernels::constants::LANDING_ENTRY(WORDS.choices), 0), bounds))
+                Arc::new(LandingList::new(words(LandingEntry::entry(WORDS.choices), 0), bounds))
             })
         })
         .collect::<Vec<_>>();
@@ -759,7 +759,7 @@ fn lending_windowed_passes_with_stacks_and_transport_and_mirror(
     // process: the test that expects it takes it, and any other fails.
     let trip = Arc::new(Mutex::new(None));
     let tripped = trip.clone();
-    let layer_keys = (0..layers).map(|_| words(WORDS.flight * constants::VERIFY_ROWS * EXPERTS as u64, 0)).collect::<Vec<_>>();
+    let layer_keys = (0..layers).map(|_| words(WORDS.flight * magnitude_kernels::entries::constants::VERIFY_ROWS * EXPERTS as u64, 0)).collect::<Vec<_>>();
     let watcher = Watcher::start_with_bounds(
         WatcherParts {
         footprints: Vec::new(),
@@ -771,7 +771,6 @@ fn lending_windowed_passes_with_stacks_and_transport_and_mirror(
                 stack: index % stacks,
                 next_visit: (index + stacks < layers).then_some(index + stacks),
                 draft: false,
-                direct_tier: false,
                 experts: EXPERTS,
                 layer_window,
                 map: layer.0.clone(),
@@ -781,7 +780,7 @@ fn lending_windowed_passes_with_stacks_and_transport_and_mirror(
                 keys: layer_keys[index].clone(),
                 policy: layer.5.clone(),
                 front: layer.6.clone(),
-                site: None,
+                cpu_site: false,
                 stored: (0..3).map(stored_tensor).collect(),
                 slots: addressed.then(|| scratch.iter().map(|slots| Records::rows(slots, RECORD, layer_window as u64).unwrap()).collect()),
                 scratch_tensors: None,
@@ -803,6 +802,7 @@ fn lending_windowed_passes_with_stacks_and_transport_and_mirror(
             .collect(),
         group_reads: reads.iter().map(|reads| PlacedLayerWords { group_reads: reads.clone(), stride: EXPERTS }).collect(),
         groups: vec![Group {
+            landing_capacity: 1,
             commits: commits.clone(),
             tier: Some(tier_tensors),
             bank: match placer {
@@ -1263,22 +1263,22 @@ impl Harness {
         let ring = WORDS.routing_words() as usize;
         let record = &self.layers[layer].4;
         let base = (step.sequence() % WORDS.flight) as usize * ring;
-        let key_base = (step.sequence() % WORDS.flight) as usize * constants::VERIFY_ROWS as usize * EXPERTS;
+        let key_base = (step.sequence() % WORDS.flight) as usize * magnitude_kernels::entries::constants::VERIFY_ROWS as usize * EXPERTS;
         let key_words = &self.keys[layer];
         for expert in 0..EXPERTS {
             key_words.store(key_base + expert, 0);
         }
         for (choice, (&word, &source)) in choices.iter().zip(sources).enumerate() {
             let expert = if word < 0 { -1 - word } else { word };
-            record.store(base + constants::ROUTING_EXPERT(choice as u64) as usize, expert);
+            record.store(base + RouteHeader::expert(choice as u64) as usize, expert);
             record.store(base + WORDS.routing_source(choice as u64) as usize, source);
             if (expert as usize) < EXPERTS {
                 key_words.store(key_base + expert as usize, 1.0f32.to_bits() as i32);
             }
         }
-        record.store(base + constants::RING_COUNT as usize, choices.len() as i32);
-        record.store(base + constants::RING_GUESSES as usize, guesses(step));
-        record.store(base + constants::RING_SEQUENCE as usize, low_word(step.sequence()));
+        record.store(base + RouteHeader::COUNT as usize, choices.len() as i32);
+        record.store(base + RouteHeader::GUESSES as usize, guesses(step));
+        record.store(base + RouteHeader::SEQUENCE as usize, low_word(step.sequence()));
     }
 
     /// Play the route of `experts` at layer `layer` in `step`
@@ -1301,7 +1301,7 @@ impl Harness {
         for (choice, &word) in choices.iter().enumerate() {
             file.store(sequence, 0, choice_word(choice as u64), word);
         }
-        file.store(sequence, 0, constants::FILE_COUNT, choices.len() as i32);
+        file.store(sequence, 0, FileRequest::COUNT, choices.len() as i32);
         file.request(sequence, 0);
     }
 
@@ -1448,7 +1448,7 @@ impl Harness {
     /// step's.
     pub(super) fn seed_pairs(&self, step: &ExpertStep, layer: usize) -> Vec<(i32, i32)> {
         let seeds = &self.seeds[layer];
-        if seeds.load(constants::LIST_SEQUENCE as usize) != low_word(step.sequence()) {
+        if seeds.load(TransferList::SEQUENCE as usize) != low_word(step.sequence()) {
             return Vec::new();
         }
         let first = self.seeded_from as i32;
@@ -1516,7 +1516,7 @@ impl Harness {
         for expert in 0..EXPERTS {
             flags.store(expert, i32::from(flagged.contains(&expert)));
         }
-        self.layers[layer].2.request(step.sequence(), constants::SCRATCH_ASK);
+        self.layers[layer].2.request(step.sequence(), ScratchRequest::ASK);
     }
 
     /// Play the device arriving at each round of `step`'s published request
@@ -1591,7 +1591,7 @@ impl Harness {
             assert_eq!(until_answered(scratch, sequence, round(index)), Answer::Answered);
             if index == 0 {
                 self.tier_copy(sequence, layer);
-                converting = (scratch.load(sequence, round(0), constants::SCRATCH_STAGED) as u64)
+                converting = (scratch.load(sequence, round(0), ScratchRequest::STAGED) as u64)
                     .div_ceil(ROUND_RECORDS);
                 if converting == 0 {
                     break;
@@ -1620,7 +1620,7 @@ impl Harness {
             assert_eq!(until_answered(scratch, sequence, lane), Answer::Answered);
             if index == 0 {
                 self.tier_copy(sequence, layer);
-                converting = (scratch.load(sequence, round(base), constants::SCRATCH_STAGED) as u64)
+                converting = (scratch.load(sequence, round(base), ScratchRequest::STAGED) as u64)
                     .div_ceil(ROUND_RECORDS);
                 if converting == 0 {
                     break;
@@ -1669,7 +1669,7 @@ impl Harness {
             assert_eq!(until_answered(scratch, sequence, lane), Answer::Answered);
             if index == 0 {
                 self.tier_copy(sequence, layer);
-                converting = (scratch.load(sequence, round(base), constants::SCRATCH_STAGED) as u64)
+                converting = (scratch.load(sequence, round(base), ScratchRequest::STAGED) as u64)
                     .div_ceil(ROUND_RECORDS);
                 if converting == 0 {
                     break;
@@ -1722,7 +1722,7 @@ impl Harness {
     /// tier record's bytes of every routed tensor into the expert's slot.
     fn tier_copy(&self, sequence: u64, layer: usize) {
         let tiered = &self.tiered[layer];
-        if tiered.load(constants::LIST_SEQUENCE as usize) != low_word(sequence) {
+        if tiered.load(TransferList::SEQUENCE as usize) != low_word(sequence) {
             return;
         }
         let records = u32::try_from(self.host.tier[0].extents()[0]).unwrap();
@@ -1854,15 +1854,15 @@ impl Harness {
     pub(super) fn front_at(&self, step: &ExpertStep, layer: usize, experts: &[i32]) {
         let ring = &self.layers[layer].6;
         for (index, &expert) in experts.iter().enumerate() {
-            let entry = constants::HINT_ENTRY(index as u64) as usize;
-            ring.store(entry + constants::HINT_EXPERT as usize, expert);
-            ring.store(entry + constants::HINT_RANK as usize, 0);
-            ring.store(entry + constants::HINT_ROW as usize, 1);
-            ring.store(entry + constants::HINT_WEIGHT as usize, 0);
+            let entry = HintRecord::entry(index as u64) as usize;
+            ring.store(entry + HintRecord::EXPERT as usize, expert);
+            ring.store(entry + HintRecord::RANK as usize, 0);
+            ring.store(entry + HintRecord::ROW as usize, 1);
+            ring.store(entry + HintRecord::WEIGHT as usize, 0);
         }
-        ring.store(constants::RING_COUNT as usize, experts.len() as i32);
-        ring.store(constants::RING_GUESSES as usize, guesses(step));
-        ring.store(constants::RING_SEQUENCE as usize, low_word(step.sequence()));
+        ring.store(RouteHeader::COUNT as usize, experts.len() as i32);
+        ring.store(RouteHeader::GUESSES as usize, guesses(step));
+        ring.store(RouteHeader::SEQUENCE as usize, low_word(step.sequence()));
     }
 
     pub(super) fn staged(&self, kind: u64, record: i32) -> u8 {
@@ -1875,12 +1875,12 @@ impl Harness {
 
 /// A list's (from, to) entries, up to its count.
 pub(super) fn listed(list: &Words) -> Vec<(i32, i32)> {
-    (0..list.load(constants::LIST_COUNT as usize) as usize)
+    (0..list.load(TransferList::COUNT as usize) as usize)
         .map(|index| {
-            let entry = magnitude_kernels::constants::LIST_ENTRY(index as u64) as usize;
+            let entry = TransferList::entry(index as u64) as usize;
             (
-                list.load(entry + constants::LIST_FROM as usize),
-                list.load(entry + constants::LIST_TO as usize),
+                list.load(entry + TransferPair::FROM as usize),
+                list.load(entry + TransferPair::TO as usize),
             )
         })
         .collect()
@@ -1907,7 +1907,7 @@ fn a_line_holds_back_a_read_ahead_however_late_its_reads_resubmit() {
 /// each of its front rows (STEP_FRONT's bits) running on a chained guess.
 pub(super) fn guesses(step: &ExpertStep) -> i32 {
     let chained = crate::GuessKind::Chained.word();
-    magnitude_kernels::step_guesses((0..u32::BITS as usize).filter(|&row| step.front() >> row & 1 == 1).map(|row| (row, chained)))
+    StepRecord::guesses((0..u32::BITS as usize).filter(|&row| step.front() >> row & 1 == 1).map(|row| (row, chained)))
 }
 
 pub(super) fn row(position: u64, ahead: Option<AheadOf>) -> DecodeRow {

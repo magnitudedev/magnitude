@@ -14,19 +14,26 @@ impl DeviceError {
     /// Classify a seismic call failure, preserving terminal device loss as
     /// [`Self::Lost`].
     pub fn from_call(error: seismic::CallError) -> Self {
-        fn is_lost(error: &seismic::CallError) -> bool {
-            match error {
-                seismic::CallError::Execution(seismic::ExecutionError::DeviceLost(_)) => true,
-                seismic::CallError::Unfenced { issue, fence } => {
-                    matches!(fence, seismic::ExecutionError::DeviceLost(_)) || is_lost(issue)
-                }
-                _ => false,
-            }
-        }
-        if is_lost(&error) {
+        if error.is_device_lost() || error.unfenced_error().is_some() {
             Self::Lost(error.to_string())
         } else {
             Self::Execution(error.to_string())
+        }
+    }
+
+    pub fn from_dispatch(error: seismic::kernel::DispatchError) -> Self {
+        match error {
+            seismic::kernel::DispatchError::Execution(seismic::ExecutionError::DeviceLost(reason))
+            | seismic::kernel::DispatchError::ResultAllocation {
+                error: seismic::TensorError::Execution(seismic::ExecutionError::DeviceLost(reason)),
+                ..
+            } => Self::Lost(reason),
+            seismic::kernel::DispatchError::Execution(error)
+            | seismic::kernel::DispatchError::ResultAllocation {
+                error: seismic::TensorError::Execution(error),
+                ..
+            } if error.is_unfenced() || error.is_device_lost() => Self::Lost(error.to_string()),
+            other => Self::Execution(other.to_string()),
         }
     }
 }
@@ -78,10 +85,6 @@ pub enum PlanError {
     Topology(&'static str),
     Arithmetic(&'static str),
     ResourcePlanning(String),
-    /// A kernel call of the load's programs at statics outside its kernel's
-    /// domain on the backend, found while charging the load's memory: the
-    /// model's shapes are beyond what the engine's kernels execute.
-    KernelDomain(Box<seismic::KernelDomainViolation>),
     Resource(CapacityError),
     /// The load's weight bound (a cap or a device room) is below the
     /// weights a load holds with its expert bank at its minimum: each group's least records, what its steps need
@@ -91,6 +94,8 @@ pub enum PlanError {
     Unstreamed(UnstreamedExperts),
     /// The plan's settle is waiting on unmeasured standing figures.
     Pending(crate::assessment::PendingPrices),
+    /// A specific step lacks a quote. Preserve whether its graph was inspected.
+    Price(seismic::measure::pricing::PriceError),
     /// The plan's settle has no prices for its holdings and they cannot be
     /// measured, with why.
     Unavailable(String),
@@ -99,9 +104,7 @@ pub enum PlanError {
 /// Why a load's routed experts cannot be streamed through an expert bank.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UnstreamedExperts {
-    /// The backend lacks an entry of the bank of one of the model's routed
-    /// forms, or the shared-route decode form a fused bank-served decode
-    /// takes.
+    /// The backend does not stream experts through device storage.
     Backend(seismic::BackendName),
     /// The device holds no host tier, which every miss lands in
     /// (`platform::host_tier`), for `reason`.
@@ -132,7 +135,7 @@ impl fmt::Display for UnstreamedExperts {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Backend(backend) => {
-                write!(formatter, "{} has no expert-streaming entries", backend.as_str())
+                write!(formatter, "{} does not stream experts through a device bank", backend.as_str())
             }
             Self::Untiered { backend, reason } => write!(
                 formatter,
@@ -186,7 +189,6 @@ impl fmt::Display for PlanError {
             Self::ResourcePlanning(detail) => {
                 write!(formatter, "resource planning failed: {detail}")
             }
-            Self::KernelDomain(violation) => violation.fmt(formatter),
             Self::Resource(source) => source.fmt(formatter),
             Self::WeightBound { bound, needed } => write!(
                 formatter,
@@ -194,6 +196,7 @@ impl fmt::Display for PlanError {
                  at its minimum, the records its steps need at once"
             ),
             Self::Unstreamed(reason) => write!(formatter, "experts cannot stream: {reason}"),
+            Self::Price(error) => error.fmt(formatter),
             Self::Pending(pending) => write!(formatter, "the plan's prices are pending: {pending}"),
             Self::Unavailable(reason) => write!(formatter, "the plan has no prices: {reason}"),
         }
@@ -343,7 +346,7 @@ impl SubmitError {
     /// Non-Seismic execution error string (e.g. thread spawn, kernel preparation,
     /// or host-side resource error). Takes `String` (never `impl Display`) so
     /// typed Seismic errors cannot bypass [`Self::from_call`] / [`Self::from_tensor`]
-    /// / [`Self::from_workflow`] / [`Self::from_execution`].
+    /// / [`Self::from_dispatch`] / [`Self::from_execution`].
     pub fn execution(detail: String) -> Self {
         Self::Device(DeviceError::Execution(detail))
     }
@@ -352,6 +355,9 @@ impl SubmitError {
     /// refusals (`AllocationCapacity`, `DeviceRefused`, `AllocationFailed`) as
     /// [`Self::Capacity`] and terminal device loss as [`DeviceError::Lost`].
     pub fn from_execution(error: seismic::ExecutionError) -> Self {
+        if error.is_unfenced() {
+            return Self::Device(DeviceError::Lost(error.to_string()));
+        }
         if let Some((required, available)) = error.capacity_refusal() {
             let resource = match &error {
                 seismic::ExecutionError::DeviceRefused {
@@ -381,34 +387,21 @@ impl SubmitError {
         }
     }
 
-    /// Classify a Seismic [`seismic::WorkflowError`], preserving capacity
-    /// refusals and device loss instead of erasing them to an execution string.
-    pub fn from_workflow(error: seismic::WorkflowError) -> Self {
+    /// Apply the same capacity and device-loss policy to both a dispatch
+    /// failure and a failure allocating a dispatch result.
+    pub fn from_dispatch(error: seismic::kernel::DispatchError) -> Self {
         match error {
-            seismic::WorkflowError::TensorView(tensor) => Self::from_tensor(tensor),
-            other => Self::Device(DeviceError::Execution(other.to_string())),
+            seismic::kernel::DispatchError::Execution(error) => Self::from_execution(error),
+            seismic::kernel::DispatchError::ResultAllocation { error, .. } => Self::from_tensor(error),
+            other => Self::Device(DeviceError::from_dispatch(other)),
         }
     }
 
     /// Classify a Seismic [`seismic::CallError`], preserving capacity refusals
     /// and device loss instead of erasing them to an execution string.
     pub fn from_call(error: seismic::CallError) -> Self {
-        match error {
-            seismic::CallError::Execution(execution) => Self::from_execution(execution),
-            seismic::CallError::Workflow(workflow) => Self::from_workflow(workflow),
-            seismic::CallError::Invocation(seismic::InvocationError::AllocationCapacity {
-                required,
-                available,
-            }) => {
-                let required = u64::try_from(&required).unwrap_or(u64::MAX);
-                Self::Capacity(CapacityError::new(
-                    ResourceKind::DeviceMemory,
-                    required,
-                    available,
-                ))
-            }
-            other => Self::Device(DeviceError::from_call(other)),
-        }
+        let seismic::CallError::Execution(execution) = error;
+        Self::from_execution(execution)
     }
 }
 
@@ -424,9 +417,9 @@ impl From<seismic::TensorError> for SubmitError {
     }
 }
 
-impl From<seismic::WorkflowError> for SubmitError {
-    fn from(error: seismic::WorkflowError) -> Self {
-        Self::from_workflow(error)
+impl From<seismic::kernel::DispatchError> for SubmitError {
+    fn from(error: seismic::kernel::DispatchError) -> Self {
+        Self::from_dispatch(error)
     }
 }
 
@@ -535,6 +528,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn failed_observation_precludes_retry_even_after_capacity_refusal() {
+        let failure = seismic::ExecutionError::IssueAndCompletionFailed {
+            issue: Box::new(seismic::ExecutionError::AllocationCapacity {
+                required: 4096u64.into(),
+                available: 0,
+            }),
+            completion: Box::new(
+                seismic::ExecutionError::SynchronizationFailed("lost event".into()).unfenced(),
+            ),
+        };
+        assert!(failure.capacity_refusal().is_none());
+        let call = seismic::CallError::Execution(failure.clone());
+        assert!(call.unfenced_error().is_some());
+        assert!(SubmitError::from_call(call).is_device_lost());
+        assert!(SubmitError::from_dispatch(
+            seismic::kernel::DispatchError::Execution(failure.clone())
+        ).is_device_lost());
+        assert!(SubmitError::from_tensor(seismic::TensorError::Execution(failure)).is_device_lost());
+    }
+
+    #[test]
     fn submit_error_preserves_allocation_capacity_distinct_from_device_lost() {
         let cap = SubmitError::from_tensor(seismic::TensorError::Execution(
             seismic::ExecutionError::AllocationCapacity {
@@ -552,15 +566,15 @@ mod tests {
             ))
         );
 
-        let inv_cap = SubmitError::from_call(seismic::CallError::Invocation(
-            seismic::InvocationError::AllocationCapacity {
+        let dispatch_cap = SubmitError::from_dispatch(seismic::kernel::DispatchError::Execution(
+            seismic::ExecutionError::AllocationCapacity {
                 required: 1_048_576u64.into(),
                 available: 512_000,
             },
         ));
-        assert!(!inv_cap.is_device_lost());
+        assert!(!dispatch_cap.is_device_lost());
         assert_eq!(
-            inv_cap,
+            dispatch_cap,
             SubmitError::Capacity(CapacityError::new(
                 ResourceKind::DeviceMemory,
                 1_048_576,
@@ -612,14 +626,15 @@ mod tests {
             SubmitError::Capacity(ref c) if c.resource == ResourceKind::DeviceMemory
         ));
 
-        let wf_cap = SubmitError::from(seismic::WorkflowError::TensorView(
-            seismic::TensorError::Execution(seismic::ExecutionError::AllocationCapacity {
+        let result_cap = SubmitError::from(seismic::kernel::DispatchError::ResultAllocation {
+            param: "result".into(),
+            error: seismic::TensorError::Execution(seismic::ExecutionError::AllocationCapacity {
                 required: 65_536u64.into(),
                 available: 4_096,
             }),
-        ));
+        });
         assert_eq!(
-            wf_cap,
+            result_cap,
             SubmitError::Capacity(CapacityError::new(
                 ResourceKind::DeviceMemory,
                 65_536,

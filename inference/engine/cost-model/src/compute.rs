@@ -1,40 +1,49 @@
-//! A census's launches priced call kind by call kind (Seismic's per-call
-//! formula, [`seismic_measure::pricing`]), and what a routed pass over a
-//! streamed layer's experts costs ([`ExpertPass`]).
-//!
-//! A launch of up to the census's decode row classes is a decode step of
-//! its sequences' rows, each kind's calls in their decode forms at its
-//! launches at those rows, their arithmetic at the decode row line and its
-//! routed calls reading the experts their caller states ([`read_terms`]);
-//! beyond them, a prefill launch, its calls each one
-//! launch of their prefill form over the same work. What the prefill
-//! forms' kernels achieve beyond that work is not priced.
+//! Device time comes from the selected graph for its workload. Uncomposed
+//! calls, different sequence layouts and route hypotheses use forecasts.
 
-use crate::census::{Census, RoutedKind};
-use crate::expert_lines::{GpuLines, LineError, Moves, PassLine};
-use seismic_measure::pricing::{self, Bytes, CallSeconds, CallTerm, ExpertRead, Experts, Flops, HistoryFigure, LaunchSeconds, PriceError, Pricing, Rates, Storage};
+use crate::census::{Census, ClassQuote, RoutedKind};
+use crate::expert_lines::{GpuLines, LineError, PassLine};
+use seismic_measure::pricing::{self, Bytes, CallSeconds, CallTerm, DevicePrice, ExpertRead, Flops, LaunchSeconds, PriceError, Pricing, Rates, RoutedSlabs, Storage};
 use std::collections::BTreeMap;
 
-/// A launch of `census`'s calls over `rows` rows of `sequences` sequences
-/// at `depth` tokens of context, priced at `pricing`: each kind once, at
-/// its multiplicity, a routed call's rows routing independently.
-pub(crate) fn launch_terms(census: &Census, pricing: &Pricing<'_>, sequences: u64, rows: u64, depth: u32) -> Result<LaunchSeconds, PriceError> {
-    read_terms(census, pricing, sequences, rows, depth, &|experts| ExpertRead::independent(experts, rows))
+/// Static distinction between routed MoE calls and non-routed calls inside `call`.
+enum CallExperts {
+    NonRouted,
+    Routed(ExpertRead),
 }
 
-/// [`launch_terms`], a routed call's rows reading and computing what
-/// `read` says of its experts. Within the decode row classes each call is
-/// priced in its decode form ([`pricing::decode_call_seconds`]); beyond
-/// them, in its prefill form, its rows route independently.
-pub(crate) fn read_terms(census: &Census, pricing: &Pricing<'_>, sequences: u64, rows: u64, depth: u32, read: &dyn Fn(&Experts) -> ExpertRead) -> Result<LaunchSeconds, PriceError> {
+/// A class quote covers ordinary decode and single-sequence prefill.
+/// A verify pass sharing a history across rows is a different workload.
+pub(crate) fn launch_terms(census: &Census, pricing: &Pricing<'_>, sequences: u64, rows: u64, depth: u32) -> Result<LaunchSeconds, PriceError> {
+    let canonical = sequences == census.class_sequences(rows)?;
+    let quote = if canonical { census.price_quote(rows, depth)? } else { census.quote(rows, depth)? };
+    if canonical {
+        match quote.as_ref() {
+            ClassQuote::Selected { estimate, .. } => {
+                return Ok(LaunchSeconds::new(DevicePrice::Selected(estimate.clone()), census.boundaries(), pricing));
+            }
+            ClassQuote::Unpriced { missing, .. } => return Err(PriceError::MissingRates(*missing)),
+            ClassQuote::Forecast(_) => {}
+        }
+    }
+    forecast_terms(census, pricing, sequences, rows, depth, quote.launches(), &|experts| ExpertRead::independent(experts, rows))
+}
+
+/// A conditional workload outside the selected offer's scope. Only the
+/// dispatch inventory is reused. Its device price is never charged here.
+pub(crate) fn forecast_terms(census: &Census, pricing: &Pricing<'_>, sequences: u64, rows: u64, depth: u32, launches: u64, read: &dyn Fn(&RoutedSlabs) -> ExpertRead) -> Result<LaunchSeconds, PriceError> {
     let rates = &pricing.figures.rates;
     let calls = (0..census.kinds().len())
         .map(|kind| {
-            let seconds = call(census, kind, rates, sequences, rows, depth, census.kinds()[kind].work.experts.as_ref().map(read))?;
+            let experts = match census.kinds()[kind].experts.as_ref() {
+                Some(slabs) => CallExperts::Routed(read(slabs)),
+                None => CallExperts::NonRouted,
+            };
+            let seconds = call(census, kind, rates, sequences, rows, depth, experts)?;
             Ok(CallTerm { seconds, multiplicity: census.multiplicity(kind) })
         })
         .collect::<Result<Vec<_>, PriceError>>()?;
-    pricing::compose(calls, census.boundaries(), pricing)
+    pricing::compose(calls, launches, census.boundaries(), pricing)
 }
 
 /// The routed calls of a streamed layer of `kind` in a launch of `rows`
@@ -48,12 +57,19 @@ pub(crate) fn read_terms(census: &Census, pricing: &Pricing<'_>, sequences: u64,
 pub(crate) fn routed_seconds(census: &Census, kind: RoutedKind, pricing: &Pricing<'_>, sequences: u64, rows: u64, picks: u64) -> Result<f64, PriceError> {
     let rates = &pricing.figures.rates;
     let calls = census.routed(kind).iter().try_fold(0.0, |seconds, &at| {
-        let work = &census.kinds()[at].work;
+        let work = &census.kinds()[at];
         assert!(work.history.is_none(), "invariant violated: a routed call of {kind:?} reads history");
-        let read = work.experts.as_ref().map(|experts| ExpertRead::picked(experts, picks));
+        let read = match work.experts.as_ref() {
+            Some(experts) => CallExperts::Routed(ExpertRead::picked(experts, picks)),
+            None => CallExperts::NonRouted,
+        };
         Ok::<_, PriceError>(seconds + call(census, at, rates, sequences, rows, 0, read)?.total())
     })?;
-    Ok(pricing.figures.composition.clone()? * calls)
+    let quote = census.launches(rows)?;
+    let count = quote.routed().get(&kind).ok_or_else(|| {
+        PriceError::Launches(format!("no isolated launch count for {kind:?} at {rows} rows"))
+    })?;
+    Ok(pricing.figures.composition.clone()? * (calls + *count as f64 * rates.launch))
 }
 
 /// A call of `census`'s kind `kind` in a launch of `rows` rows of
@@ -61,27 +77,17 @@ pub(crate) fn routed_seconds(census: &Census, kind: RoutedKind, pricing: &Pricin
 /// row classes in its decode form, its routed experts read as `read` says
 /// ([`pricing::decode_call_seconds`]); beyond them in its prefill form, its
 /// rows routing independently ([`pricing::call_seconds`]).
-fn call(census: &Census, kind: usize, rates: &Rates, sequences: u64, rows: u64, depth: u32, read: Option<ExpertRead>) -> Result<CallSeconds, PriceError> {
-    let (launches, history) = call_at(census, kind, rates, sequences, rows)?;
-    let work = &census.kinds()[kind].work;
-    Ok(match census.decodes(rows) {
-        true => pricing::decode_call_seconds(work, history, rates, rows, sequences, depth, launches, read),
-        false => pricing::call_seconds(work, history, rates, rows, sequences, depth, launches),
-    })
-}
-
-/// What a call of `census`'s kind `kind` in a launch of `rows` rows of
-/// `sequences` sequences is priced with: its launches (at the rows within
-/// the decode row classes; beyond them one, its prefill form) and its
-/// history's figure at `rates`.
-fn call_at<'r>(census: &Census, kind: usize, rates: &'r Rates, sequences: u64, rows: u64) -> Result<(u64, Option<&'r HistoryFigure>), PriceError> {
+fn call(census: &Census, kind: usize, rates: &Rates, sequences: u64, rows: u64, depth: u32, read: CallExperts) -> Result<CallSeconds, PriceError> {
     assert!(sequences >= 1 && sequences <= rows, "invariant violated: {sequences} sequences over {rows} rows");
-    let call = &census.kinds()[kind];
-    let launches = match census.decodes(rows) {
-        true => call.launches.at(rows)?,
-        false => 1,
+    let work = &census.kinds()[kind];
+    let read = match read {
+        CallExperts::NonRouted => None,
+        CallExperts::Routed(r) => Some(r),
     };
-    Ok((launches, rates.history_of(&call.work)?))
+    match census.decodes(rows) {
+        true => pricing::decode_call_seconds(work, rates, rows, sequences, depth, read),
+        false => pricing::call_seconds(work, rates, rows, sequences, depth),
+    }
 }
 
 /// One decode step's time at `depth` over `sequences` sequences, a row
@@ -92,14 +98,39 @@ pub fn step_seconds(census: &Census, pricing: &Pricing<'_>, sequences: u64, dept
     launch_terms(census, pricing, sequences, sequences, depth)
 }
 
-/// Whether the rates read host storage's routes, which a streamed layer's
-/// link line takes and no other figure stands in for: read; not yet read;
-/// or never to be read, and why.
+/// Calibrated host-storage route status for a streamed layer's link line.
+/// Eliminates the uncalibrated `Unread` state by construction: callers must
+/// supply calibrated host rates (`Read`), declare unified memory (`Unified`),
+/// or record an explicit unobtainable reason (`Unobtainable`).
 #[derive(Clone, Debug, PartialEq)]
 pub enum HostReads {
+    /// Host-storage routes are calibrated and verified in `Rates`.
     Read,
-    Unread,
+    /// Unified memory: no discrete host-storage route is needed.
+    Unified,
+    /// Host-storage route cannot be measured on this target, with exact reason.
     Unobtainable(String),
+}
+
+/// Result of resolving a streamed layer's GPU lines from calibrated [`ExpertPass`] rates.
+#[derive(Clone, Debug, PartialEq)]
+pub enum HostStorageAccess {
+    /// Unified memory: device resident line applies in place (`link == resident`, `baseline_dma == 0`).
+    Unified(GpuLines),
+    /// Discrete GPU with calibrated host-storage link line and device resident line.
+    Discrete(GpuLines),
+    /// Host-storage route cannot be obtained on this device, with reason.
+    Unobtainable(String),
+}
+
+impl HostStorageAccess {
+    /// Extract the calibrated [`GpuLines`] when host storage is accessible (`Unified` or `Discrete`).
+    pub const fn gpu_lines(&self) -> Option<GpuLines> {
+        match self {
+            Self::Unified(lines) | Self::Discrete(lines) => Some(*lines),
+            Self::Unobtainable(_) => None,
+        }
+    }
 }
 
 /// What a routed pass over a streamed layer's experts costs on this
@@ -126,7 +157,7 @@ impl ExpertPass {
     ///
     /// # Panics
     /// Where two layers of one kind have other experts.
-    pub fn new(rates: Rates, layers: Vec<(RoutedKind, Vec<Bytes>, Vec<Flops>)>, host: HostReads) -> Self {
+    pub fn new(rates: Rates, layers: Vec<(RoutedKind, Vec<Bytes>, Vec<Flops>)>, host: HostReads) -> Result<Self, PriceError> {
         let mut kinds = BTreeMap::<RoutedKind, (Vec<Bytes>, Vec<Flops>)>::new();
         let layers = layers
             .into_iter()
@@ -136,7 +167,13 @@ impl ExpertPass {
                 kind
             })
             .collect();
-        Self { rates, kinds, layers, host }
+        for (bytes, flops) in kinds.values() {
+            rates.require_operations(Storage::Device, bytes, flops)?;
+            if matches!(host, HostReads::Read) {
+                rates.require_operations(Storage::Host, bytes, &[])?;
+            }
+        }
+        Ok(Self { rates, kinds, layers, host })
     }
 
     /// Streamed layer `layer`'s kind.
@@ -156,53 +193,6 @@ impl ExpertPass {
         self.rates.weights(bytes, experts).max(self.rates.compute(flops, choices))
     }
 
-    /// Device-memory weight-read seconds for `experts` experts of kind `kind`.
-    pub(crate) fn kind_weight_seconds(&self, kind: RoutedKind, experts: f64) -> f64 {
-        let (bytes, _) = self.of(kind);
-        self.rates.weights(bytes, experts)
-    }
-
-    /// Measured per-kernel launch overhead in seconds (non-negative).
-    pub(crate) fn launch_seconds(&self) -> f64 {
-        if self.rates.launch.is_finite() && self.rates.launch > 0.0 {
-            self.rates.launch
-        } else {
-            0.0
-        }
-    }
-
-    /// Measured activation-element bandwidth in `storage` (`bytes/s`), if
-    /// present and positive.
-    pub(crate) fn activation_rate(&self, storage: Storage) -> Option<f64> {
-        self.rates
-            .weights
-            .iter()
-            .find(|(at, format, _)| *at == storage && *format == self.rates.activation)
-            .map(|&(_, _, bps)| bps)
-            .filter(|bps| bps.is_finite() && *bps > 0.0)
-    }
-
-    /// Net extra seconds per byte of accessing activation rows in host-mapped
-    /// shared memory (`Storage::Host`) instead of device memory
-    /// (`Storage::Device`), optionally overriding the host-mapped read rate
-    /// with a dedicated bulk SM-pull measurement (`shared_s_per_byte`).
-    ///
-    /// Zero on unified memory (`host == device`) or when host-mapped access is
-    /// not slower than device memory.
-    pub(crate) fn shared_activation_penalty_s_per_byte(&self, shared_s_per_byte: Option<f64>) -> f64 {
-        let device_spb = match self.activation_rate(Storage::Device) {
-            Some(bps) => 1.0 / bps,
-            None => return 0.0,
-        };
-        let host_spb = shared_s_per_byte
-            .filter(|spb| spb.is_finite() && *spb > 0.0)
-            .or_else(|| self.activation_rate(Storage::Host).map(|bps| 1.0 / bps));
-        match host_spb {
-            Some(host_spb) => (host_spb - device_spb).max(0.0),
-            None => 0.0,
-        }
-    }
-
     /// The seconds of a pass at streamed layer `layer` reading `experts`
     /// experts for `choices` choices.
     pub fn seconds(&self, layer: usize, experts: f64, choices: f64) -> f64 {
@@ -216,23 +206,31 @@ impl ExpertPass {
         (bytes.iter().map(|bytes| bytes.bytes).sum(), flops.iter().map(|flops| flops.flops).sum())
     }
 
-    /// Why [`Self::lines`] has none for good: the host route's rate is one
-    /// no job will measure.
+    /// Why host storage routes are unobtainable for good, if applicable.
     pub fn host_unobtainable(&self) -> Option<&str> {
         match &self.host {
             HostReads::Unobtainable(reason) => Some(reason),
-            HostReads::Read | HostReads::Unread => None,
+            HostReads::Read | HostReads::Unified => None,
         }
     }
 
-    /// Streamed layer `layer`'s expert on the GPU ([`GpuLines`]): its record
-    /// read in place where the host tier lies (host storage: across a
-    /// discrete GPU's link) and from the GPU's memory, each against its
-    /// arithmetic a row; none until the rates read host storage's routes.
-    pub fn lines(&self, layer: usize) -> Option<Result<GpuLines, LineError>> {
+    /// Streamed layer `layer`'s GPU lines ([`HostStorageAccess`]) from calibrated rates:
+    /// - [`HostStorageAccess::Discrete`]: calibrated host-storage link line + resident device line.
+    /// - [`HostStorageAccess::Unified`]: resident device line in place.
+    /// - [`HostStorageAccess::Unobtainable`]: explicit reason why host storage is unobtainable.
+    pub fn lines(&self, layer: usize) -> Result<HostStorageAccess, LineError> {
         let (bytes, flops) = self.of(self.kind(layer));
         let row = self.rates.compute(flops, 1.);
         let line = |storage| PassLine::of(self.rates.weights_in(storage, bytes, 1.), row);
-        matches!(self.host, HostReads::Read).then(|| Ok(GpuLines { link: line(Storage::Host)?, resident: line(Storage::Device)?, moves: Moves::NONE, baseline_dma: None, contended_link: None }))
+        match &self.host {
+            HostReads::Read => Ok(HostStorageAccess::Discrete(GpuLines::new(
+                line(Storage::Host)?,
+                line(Storage::Device)?,
+            ))),
+            HostReads::Unified => Ok(HostStorageAccess::Unified(GpuLines::unified(
+                line(Storage::Device)?,
+            ))),
+            HostReads::Unobtainable(reason) => Ok(HostStorageAccess::Unobtainable(reason.clone())),
+        }
     }
 }

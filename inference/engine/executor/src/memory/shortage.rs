@@ -72,14 +72,7 @@ pub struct Response {
 /// short, none while it is not.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Persistence {
-    since: Option<Sampled>,
-}
-
-impl Persistence {
-    /// Fold in the reading at `at`, short by `cause` or not.
-    pub(crate) fn observe(&mut self, at: Sampled, cause: Option<Cause>) {
-        self.since = cause.map(|_| self.since.unwrap_or(at));
-    }
+    pub(crate) since: Option<Sampled>,
 }
 
 /// The cause of a shortage on `estimate`, its boundary's harm and pressure

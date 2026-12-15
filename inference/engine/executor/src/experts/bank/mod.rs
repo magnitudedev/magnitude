@@ -4,25 +4,20 @@
 //! storage, all allocated at load and empty (no warming), and the watcher
 //! that serves its steps.
 
-mod flight;
 mod open;
 #[cfg(test)]
 pub(in crate::experts) use open::group_tier_reserve;
-mod reactor;
-pub(crate) use flight::UnifiedDecodeFlight;
-pub(crate) use reactor::DecodeReactor;
 mod resize;
 mod served;
 pub(crate) mod derived;
 pub(crate) mod cache;
 
 pub use super::watcher::{GroupLend, ExpertCosts, GroupCost, GroupLayer, LayerTimeline, Span, StepTimeline, LayerCost, LayerExperts, RecordedRoutes, RoutedStep, StepCost, STEP_TRACE};
-pub(crate) use super::watcher::{ExpertStep, PromptRoutes, Recording, StepFailure, StepRoute, StepTiming};
+pub(crate) use super::watcher::{ExpertStep, Recording, StepFailure, StepRoute, StepTiming};
 use super::watcher::{PlacedLayerWords, PlacedWords, Watcher};
 use super::Words;
 use crate::planning::{BankLayout, BankPart, BankTier, ExpertBankPlan, PlacedAllocations, RecordTensors, RoutedTensor};
 use crate::domain::{BankResize, DomainError, ExpertResidency, HostResidency};
-use crate::programs::Chain;
 use magnitude_family_contracts::{WeightRole, WeightScope};
 use seismic::{Device, Tensor};
 use std::sync::atomic::Ordering;
@@ -119,49 +114,6 @@ fn write_blocks(grid: &seismic::Tensor, blocks: u32) -> Result<(), seismic::Tens
     grid.clone().write_from_host(&words)
 }
 
-/// How a chain [`ExpertBank::begin`] began is served, by each streamed layer's
-/// `POLICY_WHOLE` word (`ExpertBank::resident`) and whether it has a grouped
-/// step.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ChainServing {
-    /// Per streamed layer, whether `POLICY_WHOLE` is set for this chain.
-    /// Whole layers skip `routed_scratch_request` and `run_fill` in prompt
-    /// groups, and run their resident decode form (`RunStage::Resident`) when
-    /// `has_homes` holds.
-    pub whole: Arc<[bool]>,
-    /// Whether the bank holds home record views (`ExpertBank::homes`), so
-    /// resident decode forms (`RunStage::Resident`) were sealed.
-    pub has_homes: bool,
-    grouped: bool,
-}
-
-impl ChainServing {
-    /// Whether every streamed layer is whole.
-    pub(crate) fn all_whole(&self) -> bool {
-        self.whole.iter().all(|&w| w)
-    }
-
-    /// Whether streamed layer `layer` is whole for this chain.
-    pub(crate) fn layer_whole(&self, layer: usize) -> bool {
-        self.whole.get(layer).copied().unwrap_or(false)
-    }
-
-    /// Whether streamed layer `layer` runs its resident decode form
-    /// (`RunStage::Resident`). When any later layer is non-whole, the layer
-    /// that sets `BankPart::Step` (`sets_step`) stays on `RunStage::Whole`
-    /// (with `POLICY_WHOLE = 1, POLICY_RESOLVED = 1`) so `routed_step` writes
-    /// `BankPart::Step` for the non-whole layers.
-    pub(crate) fn decode_resident(&self, layer: usize, sets_step: bool) -> bool {
-        self.has_homes && self.layer_whole(layer) && (!sets_step || self.all_whole())
-    }
-
-    /// Whether its grouped steps are scratch-served: a group with at least one
-    /// non-whole layer.
-    pub(crate) fn scratch(&self) -> bool {
-        self.grouped && !self.all_whole()
-    }
-}
-
 /// A staging pool's conveyor, a view of the lender's lent records, which
 /// reads land in, the converts read in place, and the scratch rounds' waits
 /// bind as the host's (`BankPart::Conveyor`).
@@ -179,19 +131,6 @@ pub(crate) struct ExpertBank {
     held: Mutex<Option<PlacedAllocations<Tensor>>>,
     /// The device the bank's words are held on.
     device: Device,
-    /// Each layer's staging pool of each routed tensor
-    /// (`ExpertBankPlan::staging_pools`).
-    pool_of: Vec<RecordTensors<usize>>,
-    /// Per-pool typed strided views (`Tensor::carried_records`) over the
-    /// unified byte-typed staging buffers (`layout.staging`), populated on
-    /// `Placer::Bank` where device kernels bind `BankPart::Staging`.
-    staging_views: Vec<Tensor>,
-    /// Each staging pool's conveyor views.
-    conveyors: Vec<PoolConveyor>,
-    /// Each layer's scratch tier view of each routed tensor: its form's view
-    /// of the scratch in the lender's lent records, its leading experts
-    /// (`BankPart::Scratch`).
-    scratch: Vec<RecordTensors<Tensor>>,
     /// Each layer's home records of each routed tensor, of a bank planned
     /// whole (`ExpertBankPlan::resident`): the leading view of its
     /// experts from its home record in its group's records, where a whole
@@ -217,17 +156,7 @@ pub(crate) struct ExpertBank {
     /// has already been started; makes `begin_host_backing` idempotent across
     /// both `P = 1` (`ServedBank`) and `P >= 2` (`ShardedMeshExecutor`).
     host_backing_started: std::sync::atomic::AtomicBool,
-    /// Each layer's slot map: its view of its group's map
-    /// (`BankPart::SlotMap`).
-    slot_maps: Vec<Tensor>,
-    /// Per-layer 1-word view of `policy[POLICY_WHOLE]` (`BankPart::Resident`),
-    /// which `routed_scratch_request` (`unless (resident)`) reads so whole
-    /// layers skip scratch requests independently of partial siblings.
-    layer_residents: Vec<Tensor>,
     watcher: Watcher,
-    /// Each streamed layer's scratch table as the host addresses it, which
-    /// a step's fill is marked followed in ([`Self::fill_followed`]).
-    scratch_tables: Vec<super::exchange::ExchangeTable>,
     /// Each streamed layer's lines as the load measured them
     /// (`assessment::BankLines::of_bank`), each sited layer's CPU lines and
     /// each layer's landing line among them where the bank measured them.
@@ -255,11 +184,8 @@ pub(crate) struct ExpertBank {
     /// thread ([`resize::grow_by_slots`]).
     pub(super) cache: Arc<cache::BankCache>,
     /// Unified copy-engine-first `ExpertTransport` owning `LinkMover` hint
-    /// tracking, M7 on-demand decode DMA, and producer-enqueued prefill DMA.
+    /// tracking and streamed layer leases.
     transport: Arc<super::transport::ExpertTransport>,
-    /// Dedicated async decode DMA reactor (present when M7 decode DMA is active),
-    /// eliminating per-layer synchronous host barriers from `StepSubmitter`.
-    decode_reactor: Option<DecodeReactor>,
     /// Single-owner device-VRAM mirror of `policy`, `tier`, and `map` words
     /// `0..5` on discrete CUDA (`None` on unified-memory / non-CUDA backends).
     mirror: Option<Arc<super::mirror::DeviceTableMirror>>,
@@ -566,6 +492,236 @@ impl ExpertBank {
         &self.transport
     }
 
+    /// Seismic runtime `DeviceReaper` + `RingHandle` transport surface
+    /// shared with [`Self::transport`].
+    pub(crate) fn stream_rings(&self) -> &Arc<super::stream_ring::ExpertTransportRings> {
+        self.transport.stream_rings()
+    }
+
+    /// Resolve rank-local absent routes from the signalled selector.
+    /// The watcher pins held hits and claims destinations before the read
+    /// engine fills their payloads. An unpublished claim aborts on failure.
+    pub(crate) fn stage_file_landing(
+        self: &Arc<Self>,
+        step_id: u64,
+        scope: WeightScope,
+        routes: &Tensor,
+        sources: &Tensor,
+        planes: &super::transport::FileLandingPlanes,
+        tier_demand: Option<&super::transport::TierDemand>,
+    ) -> Result<(u16, Option<super::transport::ClaimedLandingCommit>), String> {
+        let layer_idx = self.streamed_layer(scope)?;
+        let bank_layer = &self.plan.layers()[layer_idx];
+        let group = bank_layer.group;
+        // The compute queue may already be waiting on this exact ticket.
+        // Every host plane is mapped at binding, so no access queues a copy.
+        let read_tensor_nonblocking = |t: &Tensor, label: &str| -> Result<Vec<u8>, String> {
+            let len = usize::try_from(t.byte_len())
+                .map_err(|_| format!("FileLanding {label} byte_len overflow"))?;
+            let mut buf = vec![0u8; len];
+            // SAFETY: routes and sources are shared. The selector's release
+            // signal precedes this read and landing cannot start until Ready.
+            unsafe {
+                t.read_shared(0, &mut buf)
+                    .map_err(|e| format!("FileLanding read_shared {label}: {e}"))?;
+            }
+            Ok(buf)
+        };
+        let write_tensor_nonblocking = |t: &Tensor, bytes: &[u8], label: &str| -> Result<(), String> {
+            // SAFETY: metadata and patched slots are shared. Prior consumers
+            // retired before this signal, and the next reader waits on Ready.
+            unsafe {
+                t.write_shared(0, bytes)
+                    .map_err(|e| format!("FileLanding write_shared {label}: {e}"))
+            }
+        };
+
+        let route_bytes = read_tensor_nonblocking(routes, "routes")?;
+        let source_bytes = read_tensor_nonblocking(sources, "sources")?;
+        let route_vals: Vec<u32> = route_bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        let source_vals: Vec<i32> = source_bytes
+            .chunks_exact(4)
+            .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        if route_vals.len() != source_vals.len() {
+            return Err(format!(
+                "FileLanding routes/sources length mismatch ({} != {})",
+                route_vals.len(),
+                source_vals.len()
+            ));
+        }
+
+        let mut live_hit_slots: Vec<usize> = Vec::new();
+        let mut unique_misses: Vec<usize> = Vec::new();
+        for (&exp, &src_slot) in route_vals.iter().zip(source_vals.iter()) {
+            if src_slot >= 0 {
+                let s = src_slot as usize;
+                if !live_hit_slots.contains(&s) {
+                    live_hit_slots.push(s);
+                }
+            } else if src_slot == -1 {
+                let e = exp as usize;
+                if !unique_misses.contains(&e) {
+                    unique_misses.push(e);
+                }
+            }
+        }
+        if unique_misses.is_empty() {
+            return Ok((0, None));
+        }
+
+        if let Some(original) = tier_demand {
+            let commit = self.watcher.copy_tier_demand(self.clone(), layer_idx, &unique_misses, original)?;
+            let copied = commit.as_ref().map_or(&[][..], |claim| claim.destinations());
+            let mut slots = Vec::with_capacity(source_bytes.len());
+            for (&expert, &src) in route_vals.iter().zip(&source_vals) {
+                let expert = expert as usize;
+                let slot = if src == -1 {
+                    original.landed(expert, copied)
+                } else {
+                    src
+                };
+                slots.extend_from_slice(&slot.to_le_bytes());
+            }
+            write_tensor_nonblocking(&planes.landed_slots, &slots, "tier demand slots")?;
+            // No file-conversion items. The copy watch fenced every byte
+            // before this Ready, and the step still owns all destinations.
+            return Ok((0, commit));
+        }
+
+        // Protect time-critical file reads against speculative promotions.
+        let _demand = self.transport.enter_demand_flight();
+        let (plan, hit_leases, host_hits) = self.watcher.claim_file_landing_slots(
+            step_id,
+            group,
+            layer_idx,
+            unique_misses,
+            &live_hit_slots,
+        )?;
+        let held_hits = plan.held_hits;
+        let commit = super::transport::ClaimedLandingCommit::unpublished(
+            Arc::clone(self),
+            plan.new_claims,
+            hit_leases,
+            host_hits,
+        );
+        let new_claims = commit.destinations();
+
+        let land_l = planes.landing_meta.extents().first().copied().unwrap_or(0) as usize;
+        let land_v = planes.staging_up.extents().first().copied().unwrap_or(0) as usize;
+        if land_v == 0 || land_l == 0 {
+            return Err("FileLanding staging capacity is zero".to_owned());
+        }
+        let header_capacity = usize::from(seismic::kernel::ChannelHeaderWord::MAX_READY_ITEMS);
+        if new_claims.len() > land_v.min(land_l).min(header_capacity) {
+            return Err(format!(
+                "FileLanding staging capacity exceeded (new_claims={}, V={land_v}, L={land_l}, header={header_capacity})",
+                new_claims.len()
+            ));
+        }
+
+        let mut meta_buf = vec![-1i32; land_l * 2];
+        let mut landed_slots_buf = vec![-1i32; source_vals.len()];
+
+        let mut slot_by_exp: std::collections::HashMap<usize, usize> =
+            std::collections::HashMap::with_capacity(held_hits.len() + new_claims.len());
+        for &(exp, slot) in &held_hits {
+            slot_by_exp.insert(exp, slot);
+        }
+
+        // A late hit needs a slot patch, never a file read or a rewrite.
+        if !new_claims.is_empty() {
+            self.watcher.read_file_landing(step_id, layer_idx, new_claims, planes)?;
+            for (row, &(_, slot, (_, expert))) in new_claims.iter().enumerate() {
+                slot_by_exp.insert(expert, slot);
+                meta_buf[row * 2] = row as i32;
+                meta_buf[row * 2 + 1] = slot as i32;
+            }
+        }
+
+        for (idx, (&exp, &src_slot)) in route_vals.iter().zip(source_vals.iter()).enumerate() {
+            if src_slot == -1 {
+                if let Some(&dst_slot) = slot_by_exp.get(&(exp as usize)) {
+                    landed_slots_buf[idx] = dst_slot as i32;
+                }
+            }
+        }
+
+        let meta_bytes: Vec<u8> = meta_buf.iter().flat_map(|v| v.to_le_bytes()).collect();
+        write_tensor_nonblocking(&planes.landing_meta, &meta_bytes, "landing_meta")?;
+        let slots_bytes: Vec<u8> = landed_slots_buf
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        write_tensor_nonblocking(&planes.landed_slots, &slots_bytes, "landed_slots")?;
+        let staged_count = new_claims.len() as u16;
+        Ok((staged_count, Some(commit)))
+    }
+
+    /// Promote completed `FileLanding` slots `DemandLanding -> Held` and
+    /// publish them in `SlotMap` once the GPU step has finished cleanly.
+    pub(crate) fn commit_file_landing(
+        &self,
+        claimed: &[(usize, usize, super::staging::Staged)],
+    ) {
+        self.watcher.commit_file_landing_slots(claimed);
+    }
+
+    /// Abort pre-publication (or post-proven-GPU-completion) failed
+    /// `FileLanding` slots `DemandLanding -> Free`.
+    pub(crate) fn abort_file_landing(&self, claimed: &[(usize, usize, super::staging::Staged)]) {
+        self.watcher.abort_file_landing_slots(claimed);
+    }
+
+    /// Quarantine post-publication uncertain/faulted `FileLanding`
+    /// destination slots: marks every destination permanently quarantined in
+    /// `ExpertTransport` AND keeps them in `Record::DemandLanding` (never
+    /// `Free` or `Held`) so no subsequent step can reuse them while a delayed
+    /// GPU writer may still be running.
+    pub(crate) fn quarantine_file_landing(
+        &self,
+        claimed: &[(usize, usize, super::staging::Staged)],
+    ) {
+        if claimed.is_empty() {
+            return;
+        }
+        let dests: Vec<super::transport::DestSlot> = claimed
+            .iter()
+            .map(|&(group, slot, _)| super::transport::DestSlot { group, slot })
+            .collect();
+        self.transport.quarantine_slots(&dests);
+        self.watcher.defer_file_landing_slots(claimed);
+    }
+
+    /// Atomically capture a coherent `Record::Held` placement snapshot AND its
+    /// [`StepSnapshotPin`] under a single residency lock hold.
+    pub(crate) fn snapshot_and_pin_for_step(
+        &self,
+        requests: &[(usize, usize)],
+        candidates: impl Iterator<Item = (usize, WeightScope, usize)>,
+    ) -> Result<(
+        super::directory::BankPlacementSnapshot,
+        super::transport::StepSnapshotPin,
+        Vec<usize>,
+    ), String> {
+        let independent = self.plan.backend() == seismic::BackendName::Cuda && self.plan.tier_copy_dma();
+        let candidates = independent.then_some(candidates).into_iter().flatten()
+            .map(|(signal, scope, choices)| {
+                (signal, self.streamed_layer(scope).expect("a registered tier placement"), choices)
+            });
+        let (snapshot, pin, demand) = self.watcher.snapshot_and_pin_for_step(self.plan.tiered(), requests, candidates)?;
+        if let Some(mirror) = &self.mirror {
+            if let Err(error) = mirror.sync() {
+                pin.release();
+                return Err(error);
+            }
+        }
+        Ok((snapshot, pin, demand))
+    }
+
     /// Configure static Expert-Parallelism ownership `[start, end)` on every
     /// target streamed layer (`!layer.draft`) so `streaming_resolve` serves only
     /// `[start, end)` on this rank, or clear masking (`None`) for unsharded `P = 1`.
@@ -579,163 +735,6 @@ impl ExpertBank {
         &self,
     ) -> Option<std::sync::Arc<[magnitude_cost_model::ExpertLines]>> {
         self.watcher.shared().priced()
-    }
-
-    /// Prepare one unified zero-switch 3-tier streamed decode flight for
-    /// streamed layer `layer` over `rows` rows.
-    pub(crate) fn prepare_unified_decode_flight(
-        &self,
-        layer: usize,
-        sequence: u64,
-        rows: u64,
-        mask_hits_back: bool,
-        direct_tier: bool,
-    ) -> Result<UnifiedDecodeFlight, String> {
-        let group = self.plan.layers()[layer].group;
-        let layer_resolved = self.watcher.shared().layer_resolved(layer);
-        let reactor = self
-            .decode_reactor
-            .as_ref()
-            .ok_or_else(|| "prepare_unified_decode_flight called without async DecodeReactor".to_string())?;
-        reactor.prepare_flight(group, layer, sequence, rows, mask_hits_back, direct_tier, layer_resolved)
-    }
-
-    /// Commit a reserved unified decode flight after its GPU submission
-    /// succeeded, publishing `submitted_gen` to `DecodeReactor`.
-    pub(crate) fn commit_unified_decode_flight(&self, gen: u64) {
-        if let Some(reactor) = &self.decode_reactor {
-            reactor.commit_flight(gen);
-        }
-    }
-
-    /// Cancel a reserved unified decode flight that was never submitted to the
-    /// GPU (bind/attach/flush failure) so refusal drain never hangs.
-    pub(crate) fn cancel_unified_decode_flight(&self, gen: u64) {
-        if let Some(reactor) = &self.decode_reactor {
-            reactor.cancel_flight(gen);
-        }
-    }
-
-    /// Fail and unblock a batch of pending unified decode flights after a
-    /// partial `NativeGraphSequence::submit` issue failure so any issued GPU
-    /// `WAIT_VALUE_32` prefix cannot hang while unissued trailing flights never
-    /// wedge `drain_decode_reactor`.
-    pub(crate) fn fail_unified_decode_flights(&self, max_gen: u64, err: &str) {
-        if let Some(reactor) = &self.decode_reactor {
-            reactor.fail_flights(max_gen, err);
-        }
-    }
-
-    /// Drain all unified decode flights through `target_gen` in the async
-    /// [`DecodeReactor`], retiring `pending_landings` with `gen <= target_gen`,
-    /// and return any reactor error.
-    pub(crate) fn drain_decode_reactor_through(&self, target_gen: u64) -> Result<(), String> {
-        match &self.decode_reactor {
-            Some(reactor) => reactor.drain_through(target_gen),
-            None => Ok(()),
-        }
-    }
-
-    /// Highest unified decode flight generation reserved/issued on this bank's
-    /// [`DecodeReactor`] (`0` when no reactor is active or no flight was issued).
-    pub(crate) fn decode_last_issued_gen(&self) -> u64 {
-        match &self.decode_reactor {
-            Some(reactor) => reactor.last_issued_gen(),
-            None => 0,
-        }
-    }
-
-    /// Highest unified decode flight generation settled on this bank's
-    /// [`DecodeReactor`] (`0` when no reactor is active or no flight has settled).
-    pub(crate) fn decode_settled_gen(&self) -> u64 {
-        match &self.decode_reactor {
-            Some(reactor) => reactor.settled_gen(),
-            None => 0,
-        }
-    }
-
-    /// Drain all unified decode flights in the async [`DecodeReactor`], retire
-    /// all pending landings, and return any reactor error.
-    pub(crate) fn drain_decode_reactor(&self) -> Result<(), String> {
-        match &self.decode_reactor {
-            Some(reactor) => reactor.drain(),
-            None => Ok(()),
-        }
-    }
-
-    /// Wake the CPU site noticer when `DecodeReactor` takes the zero-DMA fast
-    /// path on a layer with inline CPU-sited experts (`READY_FLAG_CPU_SITED`).
-    pub(crate) fn wake_site_noticer(&self) {
-        self.watcher.shared().wake_site_noticer();
-    }
-
-    /// Service residual `HOST_WORK` (`FILE_PENDING`, `CPU_SITED`, or `CE_DMA`
-    /// overflow) for one unified streamed decode flight after `routed_stage_host`
-    /// published `ready_ring[slot]`, preserving any SM-staged `back_sources`
-    /// entries (`>= stage_base`).
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn land_decode_misses_unified(
-        &self,
-        layer: usize,
-        sequence: u64,
-        rows: u64,
-        prev_landings: reactor::CompletedLandings<'_>,
-        mask_hits_back: bool,
-        direct_tier: bool,
-        slot_idx: usize,
-        signal_host_gate: impl FnMut(bool, &[seismic::TransferSync]) -> Result<(), String>,
-        wait_host_done: impl FnMut() -> Result<(), String>,
-        signal_file_gate: impl FnOnce(bool, &[seismic::TransferSync]) -> Result<(), String>,
-    ) -> Result<super::transport::DecodeLanding, String> {
-        land_decode_misses_unified_with(
-            self.plan.layers()[layer].group,
-            layer,
-            sequence,
-            rows,
-            &self.watcher,
-            &self.transport,
-            prev_landings,
-            mask_hits_back,
-            direct_tier,
-            slot_idx,
-            signal_host_gate,
-            wait_host_done,
-            signal_file_gate,
-        )
-    }
-
-    /// Complete a decode DMA landing once `DecodeBack` has finished on the GPU:
-    /// releases transport leases + drains deferred syncs outside `Residency`,
-    /// then performs zero-recopy O(1) promotion (`DemandLanding -> Held`) or
-    /// releases unpromoted slots back to `Free`. Publishes layer-held telemetry
-    /// once (used at step completion / teardown).
-    pub(crate) fn complete_decode_landing(&self, landing: super::transport::DecodeLanding) {
-        let (layer, sequence, demand_slots) = landing.release_transport(&self.transport);
-        self.watcher.finish_demand_landings(layer, sequence, &demand_slots, true);
-    }
-
-    /// Same as [`Self::complete_decode_landing`], deferring `publish_held`
-    /// telemetry publication (used mid-step).
-    pub(crate) fn complete_decode_landing_deferred(&self, landing: super::transport::DecodeLanding) {
-        let (layer, sequence, demand_slots) = landing.release_transport(&self.transport);
-        self.watcher.finish_demand_landings(layer, sequence, &demand_slots, false);
-    }
-
-    /// Whether prefill fills copy host-tier experts into VRAM scratch via
-    /// producer-enqueued hardware DMA instead of SM zero-copy `routed_copy`.
-    pub fn tier_copy_dma(&self) -> bool {
-        self.plan.tier_copy_dma()
-    }
-
-    /// Register an in-flight prefill `Pass` GPU reader on `key.generation`
-    /// without closing reader admission (for non-final pass sets sharing a
-    /// `windows == 1` generation).
-    pub(crate) fn register_pass_reader(
-        &self,
-        key: super::transport::PassKey,
-        completion: seismic::NativeGraphCompletion,
-    ) {
-        self.transport.register_pass_reader(key, completion);
     }
 
     /// Retire per-request token history and pass counters in this bank's
@@ -754,50 +753,6 @@ impl ExpertBank {
         self.watcher.shared().merge_request(from, into);
     }
 
-    /// Track an in-flight prefill `Pass` completion emitted immediately after
-    /// `run_pass(L)` so `Requests::serve` releases its `ScratchRing` slots
-    /// before `Combine(L)` and `Front(L+1)` finish.
-    pub(crate) fn track_pass_completion(
-        &self,
-        key: super::transport::PassKey,
-        completion: seismic::NativeGraphCompletion,
-    ) {
-        self.transport.track_pass_completion(key, completion);
-    }
-
-    /// Coalesce and enqueue hardware DMA copies on `NativeQueue::Fill` for
-    /// all host-tier prefill plans published for `layer` across a merge set.
-    /// Returns `Ok(None)` with zero device calls when no host-tier copies are
-    /// needed.
-    pub(crate) fn submit_prefill_dma(
-        &self,
-        layer: usize,
-        plans: &[super::transport::PrefillPlan],
-    ) -> Result<Option<seismic::NativeGraphCompletion>, String> {
-        self.transport.submit_prefill_dma(
-            &self.device,
-            &self.plan,
-            &self.scratch[layer],
-            self.host_stores.as_ref(),
-            &self.stores,
-            layer,
-            plans,
-        )
-    }
-
-    /// Record wall time spent waiting on `DecodeFront` + submitting M7 decode DMA.
-    pub(crate) fn record_dma_host_wait(&self, elapsed: std::time::Duration) {
-        self.watcher.shared().record_dma_host_wait(elapsed);
-    }
-
-    pub(crate) fn add_decode_timeline(&self, idx: usize, delta: u64) {
-        self.watcher.shared().add_decode_timeline(idx, delta);
-    }
-
-    pub(crate) fn decode_timeline_epoch(&self) -> u64 {
-        self.watcher.shared().decode_timeline_epoch()
-    }
-
     /// Each bank group's device convert takes its `lines` from now on
     /// (`assessment::ConvertCosts`, which the job measured): where the bank
     /// places, what a request's landing adds past its last read.
@@ -805,25 +760,12 @@ impl ExpertBank {
         self.watcher.shared().device_convert(lines);
     }
 
-    /// Install measured tier-copy launch blocks and copy costs (`TierCopyCosts`)
-    /// into this bank, updating both GPU copy-grid block counts and
-    /// `ExpertTransport`'s tier-service prices. Single owner shared by
-    /// `ServedBank` (`P = 1`) and `ShardedMeshExecutor` (`P >= 2`).
+    /// Install the measured launch grid and prices for tier copies together.
     pub(crate) fn apply_tier_copy(&self, costs: &crate::assessment::TierCopyCosts) -> Result<(), seismic::TensorError> {
         // The grid first: a copy is priced only by the blocks the device
         // launches it with.
         self.tier_copy_blocks(costs.blocks)?;
         let shared = self.watcher.shared();
-        if let Some(priced) = shared.priced() {
-            let launch = shared.launch_prices();
-            self.transport.update_tier_service_prices(
-                costs,
-                &priced,
-                launch.as_ref(),
-                self.slots(),
-                self.plan.selected(),
-            );
-        }
         shared.price_copy(costs);
         Ok(())
     }
@@ -838,16 +780,6 @@ impl ExpertBank {
         prices: Option<magnitude_cost_model::LaunchPrices>,
     ) {
         let shared = self.watcher.shared();
-        if let (Some(copy), Some(priced)) = (shared.copy(), lines.as_deref()) {
-            let launch = prices.clone().or_else(|| shared.launch_prices());
-            self.transport.update_tier_service_prices(
-                &copy,
-                priced,
-                launch.as_ref(),
-                self.slots(),
-                self.plan.selected(),
-            );
-        }
         shared.price(lines, pass, prices);
     }
 
@@ -1028,49 +960,13 @@ impl ExpertBank {
             .map_err(DomainError::invariant)
     }
 
-    /// Begin the steps of a chain of `launches`, each routed as `route`
-    /// says, a group the device runs layer-major (a lone step a group of
-    /// one), served as the bank's whole words say as they hold for the group
-    /// (`Self::resident`, read where `Shared::begin` reads them): from now
-    /// until each ends, the watcher serves it. Each launch comes with its
-    /// step, and with them each streamed layer's scope and merge set, the
-    /// steps the group ends with whose backs run in one pass, and how the
-    /// chain is served; why the group cannot begin comes with the launches.
-    pub fn begin<L>(
-        &self,
-        launches: Chain<L>,
-        route: impl Fn(&L) -> StepRoute,
-        work: impl Fn(&L) -> crate::operation::LaunchWork,
-    ) -> Result<(Chain<(L, ExpertStep)>, Vec<(WeightScope, usize)>, ChainServing), (String, Chain<L>)> {
-        let grouped = launches.iter().any(|launch| route(launch) == StepRoute::Grouped);
-        #[cfg(test)]
-        let decodes = launches.iter().filter(|launch| route(launch) == StepRoute::Decode).count() as u64;
-        let has_homes = self.homes.is_some();
-        let mut whole: Arc<[bool]> = Arc::from([]);
-        let (steps, merges) = self.watcher.shared().begin(launches, &route, work, || {
-            whole = self.resident()?;
-            let serving = ChainServing { whole: Arc::clone(&whole), has_homes, grouped };
-            Ok(super::watcher::GroupServing { scratch: serving.scratch(), all_whole: serving.all_whole() })
-        })?;
-        if let Some(mirror) = &self.mirror {
-            if let Err(err) = mirror.sync() {
-                let launches = steps.map(|(launch, step)| {
-                    let _ = step.refuse();
-                    launch
-                });
-                return Err((err, launches));
-            }
-        }
-        let serving = ChainServing { whole, has_homes, grouped };
-        #[cfg(test)]
-        if serving.has_homes && serving.all_whole() {
-            self.resident_decodes.fetch_add(decodes, Ordering::Relaxed);
-        }
-        let merges = self.plan.layers().iter().map(|layer| layer.scope).zip(merges).collect();
-        Ok((steps, merges, serving))
+    /// Count a direct-bank decode from its actual pinned projection.
+    #[cfg(test)]
+    pub(crate) fn note_direct_decode(&self) {
+        self.resident_decodes.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// The decode steps begun resident, which ran the resident forms.
+    /// Decode steps for which every target expert was directly addressable.
     #[cfg(test)]
     pub(crate) fn resident_decodes(&self) -> u64 {
         self.resident_decodes.load(Ordering::Relaxed)
@@ -1080,77 +976,6 @@ impl ExpertBank {
     /// (`Shared::group_size`).
     pub fn group_size(&self, capacity: usize) -> usize {
         self.watcher.shared().group_size(capacity)
-    }
-
-    /// Whether the group `begin` is beginning is resident, which its
-    /// resident word then holds for its fronts (`BankPart::Resident`): every
-    /// streamed layer's group is whole, each expert at its home record,
-    /// which its resident forms read through their store's regions
-    /// (`Self::homes`), and the bank holds resident forms
-    /// (`ExpertBankPlan::resident`): one planned banked has none, and
-    /// grown whole it is served streamed. Residency publishes the policy
-    /// words only while no step runs (`Residency::publish_policy`), under the lock `begin` reads
-    /// them in, and a shrink clears one before it evicts a record: what this
-    /// reads holds until the group ends, so no record a resident group's
-    /// runs read is evicted or released before they end.
-    /// Per streamed layer, whether `POLICY_WHOLE` is set as `begin` begins
-    /// this group: residency publishes policy words only while no step runs
-    /// (`Residency::publish_policy`), under the lock `begin` reads them in,
-    /// and a shrink clears one before evicting a record, so what this reads
-    /// holds until the group ends.
-    fn resident(&self) -> Result<Arc<[bool]>, String> {
-        let word = |tensor: &Tensor| {
-            tensor
-                .load_acquire(4 * magnitude_kernels::constants::POLICY_WHOLE)
-                .map_err(|error| format!("a policy's whole word: {error}"))
-        };
-        let mut whole = Vec::with_capacity(self.layout.layers.len());
-        for words in &self.layout.layers {
-            whole.push(word(&words.policy)? != 0);
-        }
-        let all_whole = whole.iter().all(|&w| w);
-        self.layout
-            .load
-            .resident
-            .store_release(0, u32::from(all_whole))
-            .map_err(|error| format!("the resident word: {error}"))?;
-        Ok(Arc::from(whole))
-    }
-
-    /// Step `sequence`'s runs serve the blocks from `block` on over a window
-    /// of its rows starting at batch row `first`: the streamed layers there
-    /// name their requests' rows within it.
-    pub(crate) fn window(&self, sequence: u64, block: usize, first: u64) -> Result<(), String> {
-        let from = self
-            .plan
-            .layers()
-            .iter()
-            .position(|layer| !layer.is_draft() && layer.sublayer().block as usize >= block);
-        if let Some(layer) = from {
-            let first = usize::try_from(first).map_err(|_| "a window's first row exceeds the host")?;
-            self.watcher.shared().window(sequence, layer, first);
-        }
-        Ok(())
-    }
-
-    /// Record each streamed layer's first active chain place for prompt group
-    /// `group` given per-place executed block counts (`windowed_tail`).
-    pub(crate) fn set_group_first_places(&self, group: u64, executed_blocks: &[usize]) {
-        let count = executed_blocks.len();
-        let first_places: Vec<usize> = self
-            .plan
-            .layers()
-            .iter()
-            .map(|layer| {
-                if layer.is_draft() {
-                    0
-                } else {
-                    let block = layer.sublayer().block as usize;
-                    executed_blocks.iter().position(|&exec| exec > block).unwrap_or(count)
-                }
-            })
-            .collect();
-        self.watcher.shared().set_group_first_places(group, first_places);
     }
 
     /// The streamed layer of `scope`: its index and its group.
@@ -1186,6 +1011,57 @@ impl ExpertBank {
             .ok_or_else(|| format!("{role:?} is no routed tensor of its layer's record"))
     }
 
+    /// Only permanent home records may be held in the compiled weights.
+    pub(crate) fn is_resident_whole(&self) -> bool {
+        self.plan.fixed_homes() && self.homes.is_some()
+    }
+
+    /// Return `(role, values, optional_expert_scale)` for every target-layer
+    /// routed expert tensor held in this bank's home records.
+    ///
+    /// Streamed steps bind records and their pinned placement together
+    /// at dispatch. Only fully resident weights can be held statically.
+    pub(crate) fn resident_target_weights(
+        &self,
+    ) -> Result<Vec<(WeightRole, Tensor, Option<Tensor>)>, String> {
+        if self.is_resident_whole() {
+            let mut out = Vec::new();
+            for layer in self.plan.layers() {
+                if layer.is_draft() {
+                    continue;
+                }
+                for (kind, _) in layer.resident.iter() {
+                    let role = WeightRole {
+                        scope: layer.scope,
+                        kind: kind.kind(),
+                    };
+                    let values = self.home(role)?.clone();
+                    let scale = self.expert_scale(role).ok().cloned();
+                    out.push((role, values, scale));
+                }
+            }
+            return Ok(out);
+        }
+        if self.plan.fixed_homes() {
+            return Err(
+                "resident expert bank is missing home records for TargetProgram".into(),
+            );
+        }
+        for layer in self.plan.layers() {
+            if layer.is_draft() {
+                continue;
+            }
+            for (kind, _) in layer.resident.iter() {
+                let role = WeightRole {
+                    scope: layer.scope,
+                    kind: kind.kind(),
+                };
+                let _ = self.records(role)?;
+            }
+        }
+        Ok(Vec::new())
+    }
+
     /// The per-expert second-level scale of a banked expert stack of
     /// `role`.
     pub fn expert_scale(&self, role: WeightRole) -> Result<&Tensor, String> {
@@ -1199,102 +1075,11 @@ impl ExpertBank {
             .ok_or_else(|| format!("{role:?} has no second-level scale"))
     }
 
-    /// The instance of the group reads (`BankPart::GroupReads`) of record
-    /// `record` at chain place `place`, of the places the bank holds now.
-    pub fn group_reads_at(&self, record: usize, place: usize) -> usize {
-        record * self.placed_now(|placed| placed.places) as usize + place
-    }
-
-    /// What `read` reads of the placed parts' words every step binds now: a
-    /// group's places' while one holds them, the floor's otherwise.
-    fn placed_now<R>(&self, read: impl FnOnce(&PlacedAllocations<Tensor>) -> R) -> R {
-        read(self.held.lock().expect("held places").as_ref().unwrap_or(&self.floor))
-    }
-
-    /// The tensor a run at instance `place` binds as placed `part`
-    /// (`BankPart::placed`) of the streamed layer of `scope`: a chain
-    /// place's, or a record's place's (`Self::group_reads_at`), words of the
-    /// part's allocation of the places held now.
-    pub fn placed(&self, scope: WeightScope, part: BankPart, place: usize) -> Result<Tensor, String> {
-        let index = self.layer(scope)?.0;
-        self.placed_now(|placed| {
-            // A place's step words are their own allocation, its first
-            // instance; the other parts' places lie end to end.
-            let (tensor, instance) = match part {
-                BankPart::Step => (
-                    placed.step.get(place).ok_or_else(|| format!("chain place {place} of {} held", placed.step.len()))?,
-                    0,
-                ),
-                BankPart::ScratchFlags => (&placed.flags, place),
-                BankPart::GroupReads => (&placed.layers[index].group_reads, place),
-                _ => return Err(format!("bank part {part:?} is bound whole")),
-            };
-            place_words(&self.plan, index, part, tensor, instance as u64)
-        })
-    }
-
-    /// Step `sequence`'s fill of `window` of streamed layer `layer` is
-    /// directly followed on the device's queue by a sibling fill (`followed`),
-    /// which waits on nothing queued after it: that fill's arrival proves this
-    /// one's converts done as soon as an arrival after its last round would,
-    /// so its round after the last parks only where it is not
-    /// (`routed_scratch_grids`). Stored before the fill is queued, while the
-    /// step owns its slot (a slot's last step ended before this one began);
-    /// the device reads it after the window's round 0 answer.
-    pub(crate) fn fill_followed(&self, sequence: u64, layer: usize, window: u64, followed: bool) {
-        let lane = magnitude_kernels::constants::ROUND_LANE(window * self.plan.window_rounds());
-        self.scratch_tables[layer].store(sequence, lane, magnitude_kernels::constants::SCRATCH_FOLLOWED, i32::from(followed));
-    }
-
-    /// The tensor a run of `window` binds as windowed `part`
-    /// (`BankPart::windowed`) of the streamed layer of `scope`.
-    pub fn windowed(&self, scope: WeightScope, part: BankPart, window: u64) -> Result<Tensor, String> {
-        let index = self.layer(scope)?.0;
-        let w = usize::try_from(window).map_err(|_| "window index exceeds usize")?;
-        match part {
-            BankPart::Window => self
-                .layout
-                .load
-                .window
-                .get(w)
-                .cloned()
-                .ok_or_else(|| format!("window {window} out of range {}", self.layout.load.window.len())),
-            BankPart::WindowTable => self.layout.layers[index]
-                .windows
-                .get(w)
-                .cloned()
-                .ok_or_else(|| format!("window {window} out of range {}", self.layout.layers[index].windows.len())),
-            BankPart::RoundList { round } => {
-                let window_rounds = self.plan.window_rounds();
-                if u64::from(round) >= window_rounds {
-                    return Err(format!("round {round} out of window_rounds {window_rounds}"));
-                }
-                let lane = window
-                    .checked_mul(window_rounds)
-                    .and_then(|base| base.checked_add(u64::from(round)))
-                    .and_then(|lane| usize::try_from(lane).ok())
-                    .ok_or_else(|| "round lane overflows usize".to_owned())?;
-                self.layout.layers[index]
-                    .rounds
-                    .get(lane)
-                    .cloned()
-                    .ok_or_else(|| format!("round lane {lane} out of range {}", self.layout.layers[index].rounds.len()))
-            }
-            _ => Err(format!("bank part {part:?} is not bound per window")),
-        }
-    }
-
-    /// The streamed entries' parks, which each run binds and registers with
-    /// (`super::Parks`).
-    pub(crate) fn parks(&self) -> &super::Parks {
-        &self.watcher.shared().parks
-    }
-
     /// Step `sequence`'s run of streamed layer `layer`'s block was sampled
     /// (`spans`, `marks` at its ends), whose device time its completion
     /// observes into the layer's block line.
-    pub(crate) fn block_sampled(&self, sequence: u64, layer: usize, spans: seismic::NativeSpans, marks: (usize, usize)) {
-        self.watcher.shared().block_sampled(sequence, layer, spans, marks);
+    pub(crate) fn block_sampled(&self, sequence: u64, layer: usize, submission: &seismic::TracedSubmission) {
+        self.watcher.shared().block_sampled(sequence, layer, submission);
     }
 
     /// The bank's index of the streamed routed layer of `scope`.
@@ -1302,70 +1087,27 @@ impl ExpertBank {
         self.layer(scope).map(|(index, _)| index)
     }
 
-    /// The tensor `part` of the streamed layer of `scope` binds, of a part
-    /// bound whole; a placed part is bound at its place (`Self::placed`).
-    pub fn part(&self, scope: WeightScope, part: BankPart) -> Result<&Tensor, String> {
-        let (index, group_index) = self.layer(scope)?;
-        let (layer, group, load) = (&self.layout.layers[index], &self.layout.groups[group_index], &self.layout.load);
-        Ok(match part {
-            BankPart::Step | BankPart::GroupReads | BankPart::ScratchFlags => {
-                return Err(format!("bank part {part:?} is bound at a chain place"));
-            }
-            BankPart::Window | BankPart::WindowTable | BankPart::RoundList { .. } => {
-                return Err(format!("bank part {part:?} is bound at a window"));
-            }
-            BankPart::Resident => &self.layer_residents[index],
-            BankPart::SlotMap => self.mirror.as_ref().map_or(&self.slot_maps[index], |mirror| mirror.slot_map_dev(index)),
-            BankPart::Map => self.mirror.as_ref().map_or(&group.map, |mirror| mirror.map_dev(group_index)),
-            BankPart::TierMap => {
-                let rep = self.plan.stack_representative(self.plan.stack_of(index));
-                self.layout.layers[rep]
-                    .tier
-                    .as_ref()
-                    .ok_or_else(|| format!("bank part {part:?} of a bank without a host tier"))?
-            }
-            BankPart::Tier { kind } => self
-                .layout
-                .host
-                .as_ref()
-                .and_then(|tiers| tiers[group_index].get(kind))
-                .ok_or_else(|| format!("bank part {part:?} of a bank without a host tier holding it"))?,
-            BankPart::FileTable => &layer.file,
-            BankPart::ScratchTable => &layer.scratch,
-            BankPart::Routing => &layer.routing,
-            BankPart::Keys => &layer.keys,
-            BankPart::Front => &layer.front,
-            BankPart::Policy => self.mirror.as_ref().map_or(&layer.policy, |mirror| mirror.policy_dev(index)),
-            BankPart::SiteTable | BankPart::SiteRows | BankPart::SiteOutput => {
-                let sited = layer.sited.as_ref().ok_or_else(|| format!("bank part {part:?} of a layer without a CPU site"))?;
-                match part {
-                    BankPart::SiteTable => &sited.table,
-                    BankPart::SiteRows => &sited.rows,
-                    _ => &sited.output,
-                }
-            }
-            BankPart::Commits => &group.commits,
-            BankPart::Conveyor { kind } => {
-                let pool = self.pool_of[index].get(kind).ok_or_else(|| format!("bank part {part:?} of a record without it"))?;
-                &self.conveyors[*pool].conveyor
-            }
-            BankPart::Scratch { kind } => self.scratch[index].get(kind).ok_or_else(|| format!("bank part {part:?} of a record without it"))?,
-            BankPart::Staging { kind } => {
-                let pool = self.pool_of[index].get(kind).ok_or_else(|| format!("bank part {part:?} of a record without it"))?;
-                self.staging_views
-                    .get(*pool)
-                    .ok_or_else(|| format!("bank part {part:?} of a bank without device staging views"))?
-            }
-            BankPart::LandingList => &layer.landing,
-            BankPart::LandGrid => &layer.land_grid,
-            BankPart::TierList => &layer.tiered,
-            BankPart::TierGrid => &load.tier_grid,
-            BankPart::TierStaged => &load.tier_staged,
-            BankPart::SeedList => &layer.seeds,
-            BankPart::SeedGrid => &load.seed_grid,
-            BankPart::SeedStaged => &load.seed_staged,
-            BankPart::ScratchGrids => &load.grids,
-        })
+    /// Recurrent visits can share one physical stack. Placements are indexed
+    /// by that stack, while CPU site policy and reported routes are per visit.
+    pub(crate) fn streamed_stack(&self, scope: WeightScope) -> Result<usize, String> {
+        self.streamed_layer(scope).map(|visit| self.plan.stack_of(visit))
+    }
+
+    /// The physical records of a host tier for a single weight plane.
+    pub(crate) fn tier_tensor(&self, scope: WeightScope, kind: RoutedTensor) -> Result<&Tensor, String> {
+        let (_, group) = self.layer(scope)?;
+        self.layout.host.as_ref()
+            .and_then(|tiers| tiers[group].get(kind))
+            .ok_or_else(|| format!("bank has no host tier for {kind:?} in {scope:?}"))
+    }
+
+    pub(crate) fn site_policy(&self, scope: WeightScope) -> Result<&Tensor, String> {
+        let layer = self.streamed_layer(scope)?;
+        Ok(self.mirror.as_ref().map_or(&self.layout.layers[layer].policy, |mirror| mirror.policy_dev(layer)))
+    }
+
+    pub(crate) fn site_compute(&self) -> &crate::experts::Compute {
+        &self.watcher.shared().compute
     }
 
     /// Visit every allocation the bank holds: its layout's but its records,
@@ -1477,138 +1219,6 @@ impl ExpertBank {
     /// a load that records none (`Shared::take_routes`).
     pub fn take_routes(&self) -> Option<RecordedRoutes> {
         self.watcher.shared().take_routes()
-    }
-}
-
-/// Inner unified decode-miss landing helper taking explicit `watcher` and
-/// `transport` so `DecodeReactor` unit tests can exercise real `CompletedLandings`
-/// / `IoPlane` lifecycle without standing up a full `ExpertBank`.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn land_decode_misses_unified_with(
-    group: usize,
-    layer: usize,
-    sequence: u64,
-    rows: u64,
-    watcher: &Watcher,
-    transport: &Arc<super::transport::ExpertTransport>,
-    prev_landings: reactor::CompletedLandings<'_>,
-    mask_hits_back: bool,
-    direct_tier: bool,
-    slot_idx: usize,
-    mut signal_host_gate: impl FnMut(bool, &[seismic::TransferSync]) -> Result<(), String>,
-    mut wait_host_done: impl FnMut() -> Result<(), String>,
-    signal_file_gate: impl FnOnce(bool, &[seismic::TransferSync]) -> Result<(), String>,
-) -> Result<super::transport::DecodeLanding, String> {
-    let shared = watcher.shared();
-    if shared.parks.kept() {
-        // On boundary-parked backends (Vulkan), unified decode gates on
-        // `DecodeReactor`'s timeline rather than `ParkKind::Land`. Reaching
-        // `land_decode_misses_unified_with` proves `DecodeFront` for
-        // `(layer, sequence)` has completed on the GPU and its `file` table
-        // writes are host-visible: expose them to `Look::look` immediately.
-        shared.parks.mark_decode_front_visible(layer, sequence);
-    }
-    let park_guard = transport.io_plane().enter_demand_claim(copies::LINK_H2D);
-    let pending_prev = std::cell::RefCell::new(Some(prev_landings));
-    let retire_prev = || {
-        if let Some(mut prev) = pending_prev.borrow_mut().take() {
-            let prev_to_finish = prev.release_into_finishes(transport);
-            if !prev_to_finish.is_empty() {
-                watcher.finish_demand_landings_batch(&prev_to_finish, false);
-            }
-            drop(prev);
-        }
-    };
-    let result = transport.land_decode_misses_slot(
-        group,
-        layer,
-        sequence,
-        rows,
-        mask_hits_back,
-        slot_idx,
-        None,
-        true,
-        false,
-        direct_tier,
-        |g, tier_records, replenish_target, nonblocking| {
-            // Fold completed `prev_landings` into the first blocking
-            // `claim_demand_slots` call so layer `L-1`'s completed slots
-            // are immediately returned to `Free` (or promoted in place)
-            // in the SAME `Residency` lock hold before layer `L` claims,
-            // eliminating cross-layer slot starvation and saving a lock.
-            // Drop `taken_prev` immediately once `claim_demand_slots`
-            // finishes retiring those prior slots so `drain_through` does
-            // not stay blocked while this layer waits on `FILE_ANSWER` or host work.
-            let mut taken_prev = if !nonblocking {
-                pending_prev.borrow_mut().take()
-            } else {
-                None
-            };
-            let prev_to_finish = taken_prev
-                .as_mut()
-                .map(|prev| prev.release_into_finishes(transport))
-                .unwrap_or_default();
-            let claims = watcher.claim_demand_slots(
-                g,
-                layer,
-                sequence,
-                rows,
-                tier_records,
-                &prev_to_finish,
-                replenish_target,
-                None,
-                nonblocking,
-            );
-            drop(taken_prev);
-            claims
-        },
-        |aborted| watcher.abort_demand_slots(aborted),
-        || shared.wake_site_noticer(),
-        || {
-            retire_prev();
-            shared.events().notify();
-        },
-        || shared.is_ended(),
-        |fast_path, experts, bytes, overflow| {
-            shared.record_dma_call(fast_path, experts, bytes, overflow);
-        },
-        |has_own_dma, joined_syncs| {
-            let res = signal_host_gate(has_own_dma, joined_syncs);
-            retire_prev();
-            res
-        },
-        || {
-            retire_prev();
-            wait_host_done()
-        },
-    );
-    match result {
-        Ok(landing) => {
-            let sig_t0 = std::time::Instant::now();
-            let gate_res = if mask_hits_back {
-                signal_file_gate(landing.has_own_dma(), landing.joined_syncs())
-            } else {
-                signal_host_gate(landing.has_own_dma(), landing.joined_syncs())
-            };
-            let sig_ns = sig_t0.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-            drop(park_guard);
-            // Wake `Requests::serve` / `LinkMover` ONCE after `land_gate`
-            // opens so background staging/prefetch overlaps with
-            // `DecodeBack(L) + DecodeFront(L+1)` without contending on
-            // `Residency` while `DecodeReactor` is parked.
-            shared.events().notify();
-            let p = landing.phases_ns;
-            shared.record_dma_wait_phases([p[0], p[1], p[2], p[3], sig_ns]);
-            retire_prev();
-            gate_res?;
-            Ok(landing)
-        }
-        Err(err) => {
-            drop(park_guard);
-            shared.events().notify();
-            retire_prev();
-            Err(err)
-        }
     }
 }
 

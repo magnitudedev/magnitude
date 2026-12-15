@@ -21,6 +21,7 @@
 //! words are the host's only at a park, and the parks' keeper announces each
 //! change it sees: there the service never polls.
 
+use crate::experts::layout::ScratchRequest;
 use super::decode::{Began, Decode, Look, Posted};
 use super::liveness;
 use super::residency::{Residency, lock, lock_counted};
@@ -28,7 +29,6 @@ use super::scratch::Pending;
 use super::Shared;
 use crate::experts::ExchangeTable;
 use crate::experts::yielding::Yielding;
-use magnitude_kernels::constants;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -171,12 +171,6 @@ impl Requests {
             if self.shared.life.stopping() {
                 return;
             }
-            // Poll completed prefill `Pass` signals outside `residency`'s lock
-            // and `NoBlockingAllocationGuard` so CUDA event teardown never runs
-            // under a mutex. Do NOT call `end_serving` yet: apply drained
-            // lifecycle events (including `Quarantined`) under `residency`
-            // first so `ScratchRing` never drops a quarantine.
-            let (completed_passes, pass_error) = self.shared.transport.poll_completed_passes();
             // The look runs once the service is counted waiting for
             // residency, so the keeper starts no job before its pass.
             let began = Began { ended, looked: Instant::now() };
@@ -188,31 +182,15 @@ impl Requests {
                     posted = p;
                     scratch_arrived = s;
                 });
-                let released_passes = apply_polled_passes(
-                    &mut *held,
-                    &self.shared,
-                    &completed_passes,
-                    pass_error,
-                );
                 // When the pass holds residency, for the read timeline: the
                 // look's requests wait for it, their reads already running.
                 for request in &posted {
                     seismic_io::timeline::note(seismic_io::timeline::Kind::Noted("held"), request.sequence, (request.layer as i64, 0, 0));
                 }
                 let mut service = self.service.lock().expect("the request service is never left by a panic");
-                let mut progressed = released_passes
-                    | match self.shared.life.ended() {
-                        // Serving ended: each request the look posted is given
-                        // up, its reads' staging freed as they end, and refused.
-                        Some(_) => {
-                            let held = &mut *held;
-                            let gave_up = posted.into_iter().fold(false, |gave_up, request| request.give_up(&mut held.core, &held.prefetch, &self.shared) | gave_up);
-                            liveness::refuse(&held.core, &self.shared) | gave_up
-                        }
-                        None => self.pass(&mut service, &mut held, posted, &mut scratch_arrived, released_passes),
-                    };
+                let mut progressed = self.pass(&mut service, &mut held, posted, &mut scratch_arrived);
                 if self.shared.life.ended().is_none()
-                    && !held.rehoming
+                    && !self.shared.is_rehoming()
                     && self.shared.parks.settled()
                     && !self.shared.steps.scratch_running()
                     && !residency.has_waiters()
@@ -222,7 +200,7 @@ impl Requests {
                     // as a foreground holder so `Residency::keep` can never
                     // starve `expert-requests`.
                     held = held.yield_to_waiters(&residency);
-                    if self.shared.life.ended().is_none() && !held.rehoming {
+                    if self.shared.life.ended().is_none() && !self.shared.is_rehoming() {
                         progressed |= held.rings(&self.shared, service.look.served(), progressed, self.copier.as_ref());
                     }
                 }
@@ -266,7 +244,7 @@ impl Requests {
     /// lock: none once serving ended.
     fn look(&self, began: Began) -> (Vec<Posted>, Vec<Option<Instant>>) {
         let _no_alloc = seismic::memory::enter_no_blocking_allocation();
-        if self.shared.life.ended().is_some() {
+        if self.shared.life.ended().is_some() || self.shared.is_rehoming() {
             return (Vec::new(), Vec::new());
         }
         let mut service = self.service.lock().expect("the request service is never left by a panic");
@@ -277,7 +255,7 @@ impl Requests {
             .enumerate()
             .map(|(layer, pending)| match pending {
                 Some(Pending::Arriving { at, window, .. }) => {
-                    let lane = constants::ROUND_LANE(*window * service.window_rounds);
+                    let lane = ScratchRequest::round(*window * service.window_rounds);
                     service.scratch_tables[layer].requested(at.point.sequence, lane).then(Instant::now)
                 }
                 _ => None,
@@ -327,23 +305,34 @@ impl Requests {
         residency: &mut Residency,
         posted: Vec<Posted>,
         scratch_arrived: &mut [Option<Instant>],
-        released_passes: bool,
     ) -> bool {
-        // A panic of the executor's work, or the device lost under the
-        // parks, ends serving, as the service's own panic does.
+        // A queue fault may arrive before this turn or during settlement.
+        // Give up every posted request before any further residency work.
+        let refuse = |residency: &mut Residency, posted: Vec<Posted>| {
+            let gave_up = posted.into_iter().fold(false, |gave_up, request| {
+                request.give_up(&mut residency.core, &residency.prefetch, &self.shared) | gave_up
+            });
+            liveness::refuse(&residency.core, &self.shared) | gave_up
+        };
+        if self.shared.life.ended().is_some() {
+            return refuse(residency, posted);
+        }
         if let Some(reason) = self.shared.fault() {
             self.shared.end_serving(reason);
+            return refuse(residency, posted);
         }
-        if residency.rehoming {
+        if self.shared.is_rehoming() {
+            for request in posted {
+                service.look.rewind(request.layer, request.sequence);
+                request.give_up(&mut residency.core, &residency.prefetch, &self.shared);
+            }
             return false;
         }
-        // A growth's slots joined since are landed into and hinted into
-        // from this pass on.
         let joined = residency.join();
-        // Settle `PrefillFill` DMA batches on `Copies` (prefill `Pass` GPU
-        // reader lifecycle events were already applied in `apply_polled_passes`).
-        let released = released_passes
-            | residency.scratch.settle_prefill_copies(&mut residency.core, &self.shared);
+        let released = residency.scratch.settle_prefill_copies(&mut residency.core, &self.shared);
+        if self.shared.transport.is_ended() {
+            return refuse(residency, posted) | joined | released;
+        }
         let mut refilled = if residency.core.extents.tier_copy_dma && residency.core.directory.refill_short() {
             residency.refill_tier()
         } else {
@@ -459,7 +448,7 @@ impl Requests {
                         };
                         serve
                     } else {
-                        let lane = constants::ROUND_LANE(window * service.window_rounds);
+                        let lane = ScratchRequest::round(window * service.window_rounds);
                         let arrived = match pre_arrived.take() {
                             Some(arrived) => arrived,
                             None => {
@@ -499,95 +488,5 @@ impl Requests {
                 return moved;
             }
         }
-    }
-}
-
-/// Apply drained prefill `Pass` reader lifecycle events under `residency`
-/// BEFORE ending serving on any `pass_error`.
-///
-/// Ordering matters: a failed GPU `Pass` poll emits `PassReaderEvent::Quarantined`
-/// alongside `Some(error)`. Applying the events first guarantees `ScratchRing`
-/// always quarantines the generation (even if `Registered` + `Closed` +
-/// `Quarantined` arrived together in the same poll) before `end_serving`
-/// switches the request loop to the ended-serving branch.
-fn apply_polled_passes(
-    residency: &mut Residency,
-    shared: &Shared,
-    completed_passes: &[crate::experts::transport::PassReaderEvent],
-    pass_error: Option<String>,
-) -> bool {
-    let Residency { scratch, core, .. } = residency;
-    apply_polled_passes_with(
-        || scratch.release_passes(completed_passes, core),
-        pass_error,
-        |reason| shared.end_serving(reason),
-    )
-}
-
-fn apply_polled_passes_with(
-    apply_events: impl FnOnce() -> bool,
-    pass_error: Option<String>,
-    end_serving: impl FnOnce(String),
-) -> bool {
-    let released = apply_events();
-    if let Some(error) = pass_error {
-        end_serving(format!("a prefill pass failed: {error}"));
-    }
-    released
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Regression test (`m8ked4`): a failed GPU `Pass` poll emits
-    /// `PassReaderEvent::Quarantined` alongside `Some(error)`. Drained pass
-    /// lifecycle events MUST be applied before `end_serving` runs so
-    /// `Quarantined` is never skipped by the ended-serving branch.
-    #[test]
-    fn failed_gpu_pass_poll_applies_quarantined_before_end_serving() {
-        use crate::experts::transport::{PassKey, PassReaderEvent, ReaderId, ScratchGenId};
-
-        let key = PassKey {
-            generation: ScratchGenId(1),
-            group: 1,
-            layer: 0,
-            set_start: 0,
-            window: 0,
-        };
-        let events = vec![
-            PassReaderEvent::Registered { key, reader: ReaderId(1) },
-            PassReaderEvent::Closed { key },
-            PassReaderEvent::Quarantined { key },
-        ];
-        let order = std::cell::RefCell::new(Vec::<&'static str>::new());
-        let saw_quarantined = std::cell::Cell::new(false);
-        let ended_reason = std::cell::RefCell::new(None::<String>);
-
-        let released = apply_polled_passes_with(
-            || {
-                assert!(ended_reason.borrow().is_none(), "lifecycle events must run before end_serving");
-                for &event in &events {
-                    if matches!(event, PassReaderEvent::Quarantined { .. }) {
-                        saw_quarantined.set(true);
-                    }
-                }
-                order.borrow_mut().push("apply_events");
-                false
-            },
-            Some("cuEventSynchronize failed".into()),
-            |reason| {
-                assert!(saw_quarantined.get(), "Quarantined must be applied before end_serving");
-                order.borrow_mut().push("end_serving");
-                *ended_reason.borrow_mut() = Some(reason);
-            },
-        );
-
-        assert!(!released);
-        assert_eq!(*order.borrow(), vec!["apply_events", "end_serving"]);
-        assert_eq!(
-            ended_reason.borrow().as_deref(),
-            Some("a prefill pass failed: cuEventSynchronize failed")
-        );
     }
 }

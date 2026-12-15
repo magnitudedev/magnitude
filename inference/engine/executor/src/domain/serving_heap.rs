@@ -9,23 +9,21 @@
 
 use super::{BankHolding, BankStep, ComponentLoader, DomainError, ExecutorDomain, OptionalComponent, ProgramFamily, StateBindings};
 use crate::experts::derived::BankMove;
-use crate::memory::ledger::{CacheKind, Cached, Claim, CommittedKind, Keeping, Value};
+use crate::memory::ledger::{CacheKind, Cached, Claim, CommittedKind, Keeping, Value, ValueExt};
 use magnitude_cost_model::WorkloadRates;
 use std::time::Instant;
 
-/// What the form and depth of a decode launch's guessed rows are decided
-/// on ([`ExecutorDomain::two_row_pricing`]): the decode's passes as the
-/// bank's watcher measured them (none before one is timed), the load's
-/// launch prices as they stand, the counted decode's context, the rows a
-/// launch of chained decode passes holds
-/// (`crate::ResourceLimits::chained_rows`), the acceptable rows a pass of
-/// the load's method may verify (its draft rows), whether the bank holds
-/// every streamed layer's experts (`whole`), and the host's turn after a
-/// verify pass (`overhead`, none before one is timed).
+/// Project the observed marginal rows per lookup onto the bytes the
+/// ledger can actually reclaim. A miss is measured zero work.
+fn observed_prefix_value(tokens: f64, rate: f64, bytes: std::num::NonZeroU64) -> Value {
+    Value::per_byte(tokens / rate, bytes)
+}
+
+/// Evidence for a single decode chain. A launch price for a different
+/// shape or form cannot complete an unobserved alternative.
+#[derive(Clone, Debug)]
 pub struct TwoRowPricing {
     measured: Option<crate::experts::Measured>,
-    prices: magnitude_cost_model::LaunchPrices,
-    depth: u32,
     rows: usize,
     verifies: usize,
     whole: bool,
@@ -33,22 +31,24 @@ pub struct TwoRowPricing {
     pub(super) overhead: Option<magnitude_cost_model::VerifyOverhead>,
 }
 
-/// A decode launch's pass as the regime decides it
-/// ([`TwoRowPricing::regime`]): what it is decided on, the depth the latest
-/// pass ran (within the launch's), the front depth chosen (a queued pass's,
-/// [`magnitude_cost_model::Regime::depth`]), and the form and depth a pass
-/// the host builds wants ([`magnitude_cost_model::Regime::pass`]).
+/// What still prevents a measured comparison. The plain service path
+/// remains executable while the ranking is pending.
+#[derive(Clone, Debug, PartialEq)]
+pub enum FrontPending {
+    NoMeasurements,
+    JointDemand,
+    Missing(Vec<magnitude_cost_model::Form>),
+    Regime(Vec<magnitude_cost_model::RegimeObligation>),
+}
+
+/// The outcome of comparing all feasible measured forms.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FrontRegime {
     pub regime: magnitude_cost_model::Regime,
     pub running: usize,
     pub depth: usize,
     pub pass: magnitude_cost_model::Form,
-    /// Observational shadow coverage depth count (`0..observational_coverage_depths`
-    /// observed by `Shadows`). Strictly distinct from launch feasibility
-    /// (`regime.resident.len()`): legal widths beyond `observational_coverage_depths`
-    /// remain feasible and receive explicit unmeasured priors instead of being
-    /// suppressed.
+    /// Number of covered front depths including plain.
     pub observational_coverage_depths: usize,
 }
 
@@ -112,216 +112,205 @@ pub struct StreamedVerifyPrior {
 }
 
 impl TwoRowPricing {
-    /// Of a pass the host builds of `requests`, each decoding a row,
-    /// `fronted` of them able to run guessed rows (`crate::TwoRowDecode`)
-    /// in the order they take them, the form and the most guessed rows each
-    /// runs ([`crate::FrontPass::Built`]; none of one absent): the regime's pass
-    /// ([`Self::regime`]), deeper than the latest pass ran by one at most
-    /// after a front pass (the head lengthens a chain by one a pass; after
-    /// a verify pass the head transaction drafts the chain to the pass's
-    /// depth), run by as many of `fronted`, first first, as the launch's
-    /// rows hold beside every exact row at it
-    /// ([`crate::two_row::fronted_requests`]); front passes of no guessed
-    /// row before the regime is measured.
     pub fn built(
         &self,
         requests: &[crate::RequestId],
         fronted: &[crate::RequestId],
     ) -> Result<crate::FrontPass, DomainError> {
-        let Some(FrontRegime { running, pass, .. }) = self.regime(requests.len(), fronted.len())? else {
-            return Ok(crate::FrontPass::Built { form: crate::BuiltForm::Front, depths: std::collections::BTreeMap::new() });
-        };
-        let measured = self.measured.as_ref();
-        let verifying = measured.is_some_and(|measured| measured.verifying);
-        let plain_reprobe = self.verifies > 0
-            && measured.is_some_and(crate::experts::Measured::plain_reprobe_due);
-        let verify_reprobe = measured
-            .is_some_and(|measured| measured.verify_reprobe_due() || measured.verify_reprobe_active);
-        let reach = |depth: usize| if verifying { depth } else { depth.min(running + 1) };
-        let (form, depth) = match pass {
-            magnitude_cost_model::Form::Front(0) if plain_reprobe => (crate::BuiltForm::Verify, 1),
-            magnitude_cost_model::Form::Front(0) => (crate::BuiltForm::Plain, 0),
-            magnitude_cost_model::Form::Front(_) if verify_reprobe => (crate::BuiltForm::Plain, 0),
-            magnitude_cost_model::Form::Front(depth) => (crate::BuiltForm::Front, reach(depth)),
-            magnitude_cost_model::Form::Verify(_) if verify_reprobe => (crate::BuiltForm::Plain, 0),
-            magnitude_cost_model::Form::Verify(depth) => (crate::BuiltForm::Verify, reach(depth)),
-        };
-        let count = crate::two_row::fronted_requests(self.rows, requests.len(), depth).min(fronted.len());
-        Ok(crate::FrontPass::Built { form, depths: fronted[..count].iter().map(|&request| (request, depth)).collect() })
-    }
-
-    /// Whether a plain pipelined decode continuation (`Behind::Continuation`
-    /// without a head chain) should stop queuing so the next launch returns to
-    /// [`ExecutorDomain::front_pass`]: true once the regime prefers a non-plain
-    /// pass (`Form::Verify(_)` or `Form::Front(depth > 0)`) or a backed-off
-    /// [`crate::experts::Measured::plain_reprobe_due`] probe is ready. Returns
-    /// `false` when plain decode is optimal and no re-probe is due, before any
-    /// pass is timed, or on Pass 1 of a `verify_reprobe_due()` burst so Pass 2
-    /// pipelines right behind Pass 1 and measures true steady-state `T(0)`.
-    pub fn breaks_plain_continuation(&self, requests: usize) -> Result<bool, DomainError> {
-        if self.yielded || (self.verifies == 0 && self.whole) {
-            return Ok(false);
-        }
-        let Some(measured) = self.measured.as_ref() else {
-            return Ok(false);
-        };
-        if measured.verify_reprobe_due() {
-            // Pass 1 of a verify->plain re-probe: pipeline Pass 2 behind Pass 1
-            // so Pass 2 measures steady-state pipelined `T(0)` without unpipelined
-            // transition overhead.
-            return Ok(false);
-        }
-        let Some(regime) = self.regime(requests, requests)? else {
-            return Ok(false);
-        };
-        let reprobe = self.verifies > 0 && measured.plain_reprobe_due();
-        Ok(!matches!(regime.pass, magnitude_cost_model::Form::Front(0)) || reprobe)
-    }
-
-    /// The regime a launch of `requests` requests, `fronted` of them able
-    /// to run guessed rows, is decided by
-    /// (`magnitude_cost_model::Regime::pass`, the one owner of it); none
-    /// where no request can, before a decode pass is timed, or on a partial
-    /// bank with measured misses before the ranking's shadows read a decode
-    /// step.
-    ///
-    /// At a whole bank (or a partial bank whose measured window missed
-    /// nothing), every path term and stall is zero, so no front row pays
-    /// and the regime prices verify passes against plain decode on resident
-    /// compute, verify stand rates, and the host's turn after a verify pass.
-    /// Otherwise the regime is the measured passes': their resident compute
-    /// at each depth the launch may run, measured where the window holds
-    /// passes of it, else the measured depth's nearest below it (or above)
-    /// scaled by the launch prices' compute at the two (the prior a
-    /// measurement refines); the ranking's misses at each depth of foresight
-    /// (`Reuse::shadows`); the first front row's stand rate; the stall a
-    /// miss held a plain pass; and every term besides the GPU's
-    /// (`magnitude_cost_model::Terms::each_path`), each its seconds a miss
-    /// and, on the drive, the reads ahead nothing used each depth led; and
-    /// a verify pass's rows' stand rates at each depth the load verifies,
-    /// and the host's turn after one.
-    pub fn regime(&self, requests: usize, fronted: usize) -> Result<Option<FrontRegime>, DomainError> {
-        let Some(measured) = self.measured.as_ref().filter(|_| fronted > 0) else {
-            return Ok(None);
-        };
-        let deepest = (1..crate::experts::DEPTHS)
-            .rev()
-            .find(|&depth| crate::two_row::fronted_requests(self.rows, requests, depth).min(fronted) > 0)
-            .unwrap_or(0);
-        let active_depths = deepest + 1;
-        let (paths, needed, stall, front_stall, verify_stall, observational_coverage_depths) = match (!self.whole).then(|| measured.paths.clone()).flatten() {
-            Some(mut paths) => {
-                // `Shadows` depth is observational coverage, NEVER launch
-                // feasibility: depths `0..shadow_depths` carry their observed
-                // `Needed`, while legal widths beyond learned shadow depth
-                // (`shadow_depths..active_depths`) receive an explicit
-                // unmeasured prior (`Needed::Shadow(last_observed)` with
-                // `wasted = None` and `stall = None`) instead of suppressing
-                // the entire regime with `Ok(None)`.
-                let shadow_depths = measured.needed[0]
-                    .iter()
-                    .zip(measured.needed[1].iter())
-                    .take(active_depths)
-                    .take_while(|(f, v)| f.is_some() && v.is_some())
-                    .count();
-                if shadow_depths == 0 {
-                    return Ok(None);
-                }
-                let mut front: Vec<_> = measured.needed[0][..shadow_depths]
-                    .iter()
-                    .map(|n| n.expect("contiguous populated front shadow prefix"))
-                    .collect();
-                let mut verify: Vec<_> = measured.needed[1][..shadow_depths]
-                    .iter()
-                    .map(|n| n.expect("contiguous populated verify shadow prefix"))
-                    .collect();
-                if shadow_depths < active_depths {
-                    let prior_front = magnitude_cost_model::Needed::Shadow(front[shadow_depths - 1].misses());
-                    let prior_verify = magnitude_cost_model::Needed::Shadow(verify[shadow_depths - 1].misses());
-                    front.resize(active_depths, prior_front);
-                    verify.resize(active_depths, prior_verify);
-                }
-                for path in &mut paths {
-                    path.wasted.front.resize(active_depths, None);
-                    path.wasted.verify.resize(active_depths, None);
-                    for d in shadow_depths..active_depths {
-                        path.wasted.front[d] = None;
-                        path.wasted.verify[d] = None;
-                    }
-                }
-                let mut f_stall = measured.front_stall[..deepest.min(measured.front_stall.len())].to_vec();
-                f_stall.resize(deepest, None);
-                let mut v_stall = measured.verify_stall[..deepest.min(measured.verify_stall.len())].to_vec();
-                v_stall.resize(deepest, None);
-                (
-                    paths,
-                    magnitude_cost_model::NeededByForm { front, verify },
-                    measured.stall,
-                    f_stall,
-                    v_stall,
-                    shadow_depths,
-                )
+        if let ([request], [candidate]) = (requests, fronted) {
+            if request != candidate {
+                return Err(DomainError::Input("front candidate is outside this launch".into()));
             }
-            None => (
-                Vec::new(),
-                magnitude_cost_model::NeededByForm::both(vec![magnitude_cost_model::Needed::Executed(0.); active_depths]),
-                None,
-                Vec::new(),
-                Vec::new(),
-                active_depths,
-            ),
-        };
-        let rows = |rows: usize| u32::try_from(rows).map_err(|_| DomainError::invariant("a decode launch's rows exceed u32"));
-        // A launch at `depth` holds its requests' exact rows and the front
-        // rows of those that front at it, which read their experts as the
-        // decode's routes measured them.
-        let routes = measured.routes();
-        let price = |depth: usize| {
-            let fronting = crate::two_row::fronted_requests(self.rows, requests, depth).min(fronted);
-            self.prices
-                .front(rows(requests)?, rows(fronting)?, rows(depth)?, self.depth, &routes)
-                .map(|form| if self.whole { form.resident } else { form.streamed })
-                .map_err(|error| DomainError::invariant(format!("the decode launch: {error}")))
-        };
-        let build_resident = |verify: bool| -> Result<Vec<f64>, DomainError> {
-            let measured_at = |depth: usize| measured.terms_for(verify && depth > 0, depth).map(|terms| terms.compute);
-            (0..=deepest)
-                .map(|depth| match measured_at(depth) {
-                    Some(resident) => Ok(resident),
-                    None => {
-                        let nearest = (0..=depth).rev().chain(depth + 1..crate::experts::DEPTHS).find(|&at| measured_at(at).is_some());
-                        let at = nearest.expect("a timed pass has a depth");
-                        let resident = measured_at(at).expect("the nearest measured depth");
-                        Ok(resident * price(depth)? / price(at.min(deepest))?)
+            if !self.yielded {
+                match self.selection(1, 1) {
+                    Ok(selected) => return Ok(Self::single(*request, selected.pass)),
+                    Err(pending) => {
+                        tracing::debug!(?pending, "two-row pricing has pending obligations; serving plain pass");
                     }
-                })
-                .collect()
+                }
+            }
+        }
+        Ok(crate::FrontPass::Built {
+            form: crate::BuiltForm::Plain,
+            depths: Default::default(),
+        })
+    }
+
+    fn single(request: crate::RequestId, pass: magnitude_cost_model::Form) -> crate::FrontPass {
+        use magnitude_cost_model::Form;
+        let form = match pass {
+            Form::Front(0) => crate::BuiltForm::Plain,
+            Form::Front(_) => crate::BuiltForm::Front,
+            Form::Verify(_) => crate::BuiltForm::Verify,
         };
-        let resident = build_resident(false)?;
-        let verify_resident = build_resident(true)?;
-        let accepts = measured.accepts[..self.verifies.min(deepest).min(measured.accepts.len())].to_vec();
-        let verify_routes = magnitude_cost_model::VerifyRoutes { layers: measured.layers, fresh: routes.fresh };
+        let depths = (pass.depth() > 0).then_some((request, pass.depth())).into_iter().collect();
+        crate::FrontPass::Built { form, depths }
+    }
+
+    /// A measurement owner can request a particular feasible single-chain
+    /// trial before ranking is possible. Only the observed launch contributes
+    /// evidence. Serving never selects this path in response to missing data.
+    pub fn trial(
+        &self,
+        request: crate::RequestId,
+        available_guesses: usize,
+        pass: magnitude_cost_model::Form,
+    ) -> Result<crate::FrontPass, DomainError> {
+        let depth = pass.depth();
+        if depth >= self.rows || depth >= crate::experts::DEPTHS || depth > available_guesses
+            || (self.yielded && depth > 0)
+            || matches!(pass, magnitude_cost_model::Form::Verify(d) if d == 0 || d > self.verifies)
+        {
+            return Err(DomainError::Input(format!("infeasible single-chain trial {pass:?}")));
+        }
+        Ok(Self::single(request, pass))
+    }
+
+    /// Inspect the typed pending obligations (if any) preventing a final
+    /// `Regime::selection` ranking, so producers able to discharge missing
+    /// evidence or equal-cost ties see the exact [`FrontPending`] reason.
+    pub fn pending_obligations(&self, requests: usize, fronted: usize) -> Option<FrontPending> {
+        self.selection(requests, fronted).err()
+    }
+
+    /// A pending comparison never schedules a speculative re-probe.
+    pub fn breaks_plain_continuation(&self, requests: usize) -> Result<bool, DomainError> {
+        if self.yielded {
+            return Ok(false);
+        }
+        match self.selection(requests, requests) {
+            Ok(selected) => Ok(selected.pass != magnitude_cost_model::Form::Front(0)),
+            Err(pending) => {
+                tracing::debug!(?pending, requests, "two-row pricing pending; keeping plain continuation");
+                Ok(false)
+            }
+        }
+    }
+
+    /// Callers consuming only resolved prices from a completed [`Regime::selection`].
+    pub fn regime(&self, requests: usize, fronted: usize) -> Result<Option<FrontRegime>, DomainError> {
+        match self.selection(requests, fronted) {
+            Ok(selected) => Ok(Some(selected)),
+            Err(pending) => {
+                tracing::debug!(?pending, requests, fronted, "two-row pricing pending; no resolved regime");
+                Ok(None)
+            }
+        }
+    }
+
+    /// Build the live measured [`magnitude_cost_model::Regime`] for one
+    /// single-request world, failing closed with [`FrontPending`] if required
+    /// per-depth observations are missing.
+    pub fn build_regime(
+        &self,
+        requests: usize,
+        fronted: usize,
+    ) -> Result<(magnitude_cost_model::Regime, usize, usize), FrontPending> {
+        use magnitude_cost_model::{
+            Form, FreshLagModel, LiveObservation, Needed, NeededByForm, NonNegativeF64,
+            StallObservation, StandObservation, UnitRate, VerifyOverhead,
+        };
+        if requests != 1 || fronted > 1 {
+            return Err(FrontPending::JointDemand);
+        }
+        let m = self.measured.as_ref().filter(|_| fronted == 1)
+            .ok_or(FrontPending::NoMeasurements)?;
+        let deepest = self.rows.saturating_sub(1).min(crate::experts::DEPTHS - 1);
+        let verifies = self.verifies.min(deepest);
+        let mut missing = Vec::new();
+        let mut observations = |verify: bool, limit: usize| {
+            let mut compute = Vec::with_capacity(limit + 1);
+            let mut needed = Vec::with_capacity(limit + 1);
+            for d in 0..=limit {
+                // Depth zero is the one shared plain pass.
+                let verifying = verify && d > 0;
+                let terms = m.terms_for(verifying, d);
+                let uses = if self.whole {
+                    Some(Needed::Executed(0.))
+                } else {
+                    m.needed[usize::from(verifying)][d]
+                };
+                if let (Some(t), Some(n)) = (terms, uses) {
+                    compute.push(t.compute);
+                    needed.push(n);
+                } else if !verify || d > 0 {
+                    missing.push(if verifying { Form::Verify(d) } else { Form::Front(d) });
+                }
+            }
+            (compute, needed)
+        };
+        let (resident, front) = observations(false, deepest);
+        let (mut verify_resident, verify) = observations(true, verifies);
+        if !missing.is_empty() {
+            return Err(FrontPending::Missing(missing));
+        }
+        // `Regime::priced` requires `verify_resident.len() == resident.len()`.
+        // Depths past `verifies` are never queried as `Form::Verify` (`accepts.len() == verifies`).
+        if verify_resident.len() < resident.len() {
+            verify_resident.extend_from_slice(&resident[verify_resident.len()..]);
+        }
+        let mut paths = if self.whole {
+            Vec::new()
+        } else {
+            m.paths.clone().ok_or(FrontPending::NoMeasurements)?
+        };
+        let unobserved_waste = LiveObservation::unobserved(NonNegativeF64::ZERO);
+        for path in &mut paths {
+            path.wasted.front.resize(deepest + 1, unobserved_waste);
+            path.wasted.verify.resize(verifies + 1, unobserved_waste);
+        }
+        let stand = match m.stand.and_then(UnitRate::new) {
+            Some(rate) => LiveObservation::observed(rate),
+            None => LiveObservation::unobserved(UnitRate::ONE),
+        };
+        let accepts = m.accepts[..verifies]
+            .iter()
+            .map(|&a| match a.and_then(UnitRate::new) {
+                Some(rate) => StandObservation::Observed(rate),
+                None => StandObservation::UnobservedCarryPrior,
+            })
+            .collect();
+        let to_stall = |s: Option<f64>| match s.and_then(NonNegativeF64::new) {
+            Some(v) => StallObservation::Observed(v),
+            None => StallObservation::Unobserved,
+        };
+        let overhead = match self.overhead {
+            Some(o) => LiveObservation::observed(o),
+            None => LiveObservation::unobserved(VerifyOverhead::ZERO),
+        };
+        let fresh = match m.routes().fresh {
+            FreshLagModel::ObservedWithIndependentTail(v) => v,
+            FreshLagModel::IndependentUniform => Vec::new(),
+        };
         let regime = magnitude_cost_model::Regime {
             resident,
             verify_resident,
-            needed,
-            stand: measured.stand,
+            needed: NeededByForm { front, verify },
+            stand,
             accepts,
-            stall,
-            front_stall,
-            verify_stall,
-            overhead: self.overhead,
+            stall: to_stall(m.stall),
+            front_stall: m.front_stall[..deepest].iter().copied().map(to_stall).collect(),
+            verify_stall: m.verify_stall[..verifies].iter().copied().map(to_stall).collect(),
+            overhead,
             paths,
-            routes: verify_routes,
+            routes: magnitude_cost_model::VerifyRoutes { layers: m.layers, fresh },
         };
-        let (depth, pass) = (regime.depth(), regime.pass());
-        Ok(Some(FrontRegime {
+        Ok((regime, m.depth.min(deepest), deepest))
+    }
+
+    /// Single-request telemetry cannot distinguish assignments of the
+    /// remaining rows between different requests. Keep that question open
+    /// until the joint demand and acceptance observations exist.
+    pub fn selection(&self, requests: usize, fronted: usize) -> Result<FrontRegime, FrontPending> {
+        let (regime, running, deepest) = self.build_regime(requests, fronted)?;
+        let (depth, pass) = regime.selection().map_err(FrontPending::Regime)?;
+        Ok(FrontRegime {
             regime,
-            running: measured.depth.min(deepest),
+            running,
             depth,
             pass,
-            observational_coverage_depths,
-        }))
+            observational_coverage_depths: deepest + 1,
+        })
     }
 }
 
@@ -565,7 +554,7 @@ pub(super) struct OptionalSlot<T: Clone> {
 /// uses each cache holding's value counts since it was retained
 /// (`memory::ledger::Value::recompute`). A component's count starts again
 /// as it loads again.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(super) struct Served {
     /// Decode steps: the bank's slots above its floor serve each.
     decode_steps: u64,
@@ -1047,7 +1036,7 @@ impl<T: Clone> OptionalSlot<T> {
             unreachable!()
         };
         let split = weights.len();
-        match keeping.keep(weights.into_iter().chain(binding).collect(), CommittedKind::Component) {
+        match crate::memory::ledger::keep_cached(keeping, weights.into_iter().chain(binding).collect(), CommittedKind::Component) {
             Ok(mut weights) => {
                 let binding = weights.split_off(split);
                 inner.state = OptionalSlotState::Kept { weights, binding, binding_floors };
@@ -1177,7 +1166,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 Ok(Followed::Holds)
             }
             Some((holding, BankMove::Shrink { to })) => self.shrink_expert_bank_to(bindings, holding, to, wake).map(Followed::Shrank),
-            Some((holding, BankMove::Grow { to })) => self.grow_expert_bank(holding, to, super::GrowthMode::Serving, wake, slot_wake).map(Followed::Grew),
+            Some((holding, BankMove::Grow { to })) => self.grow_expert_bank(holding, to, wake, slot_wake).map(Followed::Grew),
         }
     }
 
@@ -1251,12 +1240,83 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         }
     }
 
+    /// Compare retaining the bank's current holding against growing `holding`
+    /// to `to`, amortizing `grow_pause_seconds` over the observed decode horizon.
+    ///
+    /// Returns `Ok(None)` when measured `DecodePrice` evidence is not yet
+    /// available (cold startup), or `Ok(Some(admit))` when measured step times
+    /// settle whether growing beats retaining current slots.
+    pub(crate) fn admit_bank_growth(
+        &self,
+        bank: &dyn super::ElasticBank,
+        holding: BankHolding,
+        to: u64,
+        sat: u64,
+        grow_pause_seconds: f64,
+    ) -> Result<Option<bool>, DomainError> {
+        let cur_vram = bank.slots();
+        let cur_host = bank.host_slots();
+        let (tgt_vram, tgt_host) = match holding {
+            BankHolding::Experts => (to, cur_host),
+            BankHolding::Host => (cur_vram, to),
+            BankHolding::Table { .. } => return Ok(None),
+        };
+        let (held_current, held_target) = match self.expert_bank_plan() {
+            Some(plan) => {
+                let host_c = if plan.tiered() { cur_host } else { 0 };
+                let host_t = if plan.tiered() { tgt_host } else { 0 };
+                (
+                    plan.held_slots_runtime(cur_vram, host_c),
+                    plan.held_slots_runtime(tgt_vram, host_t),
+                )
+            }
+            None => {
+                let to_usize = |v: u64| {
+                    usize::try_from(v).expect("invariant violated: a bank's slots exceed usize")
+                };
+                (
+                    magnitude_cost_model::HeldSlots::tiered(to_usize(cur_vram), to_usize(cur_host)),
+                    magnitude_cost_model::HeldSlots::tiered(to_usize(tgt_vram), to_usize(tgt_host)),
+                )
+            }
+        };
+        if held_current == held_target {
+            return Ok(None);
+        }
+        let Some(price) = self.decode_price_for_demand(None)? else {
+            return Ok(None);
+        };
+        let current_s = price.step(&held_current).total_seconds;
+        let target_s = price.step(&held_target).total_seconds;
+        if !current_s.is_finite() || !target_s.is_finite() {
+            return Err(DomainError::invariant(format!(
+                "non-finite decode step price when comparing bank growth: current={current_s}, target={target_s}"
+            )));
+        }
+        let decode_steps = self.served.borrow().decode_steps;
+        let prior_steps = self.prior()?.decode_steps();
+        let horizon_steps = if decode_steps > 0 { decode_steps } else { prior_steps }.max(1);
+        let pause_per_step = if to < sat
+            && grow_pause_seconds.is_finite()
+            && grow_pause_seconds > 0.0
+        {
+            grow_pause_seconds / horizon_steps as f64
+        } else {
+            0.0
+        };
+        let admit = if pause_per_step > 0.0 {
+            target_s + pause_per_step < current_s
+        } else {
+            target_s <= current_s
+        };
+        Ok(Some(admit))
+    }
+
     /// The one resize toward `bank`'s derived targets, at the decode's price
     /// now: a shrink before any growth, filtering out sub-noise partial grows
-    /// on small-slot banks so a suppressed growth never starves another
-    /// holding (such as the host tier or a table) while deciding every shrink
-    /// and growth from the ledger's valuation alone with zero cooldown
-    /// hysteresis.
+    /// directly via measured `DecodePrice` (falling back to ledger valuation
+    /// before `DecodePrice` is measured) so a suppressed growth never starves
+    /// another holding.
     fn next_bank_move(&self, bank: &dyn super::ElasticBank) -> Result<Option<(BankHolding, BankMove)>, DomainError> {
         let serving = !self.requests.is_empty();
         let now = Instant::now();
@@ -1264,7 +1324,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             .last_grow_pause
             .map(|pause| super::effective_grow_pause_seconds(pause, now));
         self.derive_bank(bank, |derived| {
-            select_bank_move(
+            select_bank_move_with_policy(
                 derived,
                 |tier| self.resources.ledgers().of(tier),
                 &self.growth_refused,
@@ -1272,8 +1332,11 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 self.idle_class.bytes(),
                 serving,
                 now,
+                |holding, to, sat, pause| {
+                    self.admit_bank_growth(bank, holding, to, sat, pause)
+                },
             )
-        })
+        })?
     }
 
     /// Begin one growth of `holding` to `to`, its derived target
@@ -1284,7 +1347,6 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         &mut self,
         holding: BankHolding,
         to: u64,
-        mode: super::GrowthMode,
         wake: crate::CompletionWake,
         _slot_wake: crate::CompletionWake,
     ) -> Result<BankStep, DomainError> {
@@ -1346,7 +1408,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 }
             })
         };
-        let mut step = bank.grow(self.resources.ledgers(), holding, to, mode, make_wake())?;
+        let mut step = bank.grow(self.resources.ledgers(), holding, to, make_wake())?;
         if matches!(step, BankStep::Deferred)
             && !self.wants_idle_class_gap.get()
             && !self.resources.releasing_slots()
@@ -1371,8 +1433,8 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                     )
                     .unwrap_or_else(|never| match never {});
                     let clamped_bytes = (t.charge)(clamped).saturating_sub((t.charge)(t.at));
-                    if clamped > t.at && clamped < to && clamped_bytes >= t.shape.block_bytes() {
-                        step = bank.grow(self.resources.ledgers(), holding, clamped, mode, make_wake())?;
+                    if clamped > t.at && clamped < to && t.shape.admits_increment(clamped_bytes) {
+                        step = bank.grow(self.resources.ledgers(), holding, clamped, make_wake())?;
                     }
                 }
             }
@@ -1390,7 +1452,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     /// boundaries ([`Self::advance_expert_bank`]), `wake` completed as it
     /// progresses. Where decode graphs are recorded ahead (CUDA's), the
     /// shrink's step records no graph: the decode launch's were recorded as
-    /// its slots were made (`NativeGraphPool::grow`); elsewhere it records
+    /// its slots were made (`SlotPool::grow`); elsewhere it records
     /// its graphs at first use, as any new shape's. A
     /// load without an elastic bank is at its limit. While a chain is under
     /// way ([`Self::chain_holder`]) nothing begins: its queued chunks are its
@@ -1479,12 +1541,12 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     /// - the retained prefixes: the prefill of the tokens the entry worth
     ///   least saves, at the prefill rate the load's step prices, over its
     ///   hits (at least 1, since a freshly retained prefix has already paid
-    ///   its prefill), `prefix` (its holder's figures: saved tokens and hits);
+    ///   its prefill), `prefix` (saved tokens per observed lookup);
     /// - an idle drafter or projector: the read of its weights a use would
     ///   pay again, along the model store's read line, over its uses.
     /// A kind whose figures are not priced yet keeps the ledger's value of a
     /// new entry.
-    pub fn value_cache(&mut self, prefix: Option<(u64, u64)>) -> Result<(), DomainError> {
+    pub fn value_cache(&mut self, prefix: Option<f64>) -> Result<(), DomainError> {
         let mut held_step_seconds = None;
         if let Some(bank) = self.family.expert_bank() {
             let device_ledger = self.resources.ledgers().device().clone();
@@ -1496,25 +1558,28 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             // start before the first decode step (`decode_steps == 0` with
             // `prompt_groups > 0`) fall back to a bounded single-turn prior so
             // `Bank` is not priced at `Value::NONE`.
-            let served_snapshot = *self.served.borrow();
+            let (served_decode_steps, served_prompt_groups) = {
+                let s = self.served.borrow();
+                (s.decode_steps, s.prompt_groups)
+            };
             let prior = self.prior()?;
-            let prior_turn_steps = prior.decode_steps().min(prior.region_rows).max(1);
-            let bank_uses = if served_snapshot.decode_steps > 0 {
-                served_snapshot.decode_steps
-            } else if served_snapshot.prompt_groups > 0 {
+            let prior_turn_steps = prior.decode_steps();
+            let bank_uses = if served_decode_steps > 0 {
+                served_decode_steps
+            } else if served_prompt_groups > 0 {
                 prior_turn_steps
             } else {
                 0
             };
-            // `CacheKind::Prefix` is valued per retained entry (`hits.max(1)`),
+            // `CacheKind::Prefix` is valued per observed lookup,
             // not cumulatively across all prompt groups, so its marginal bank
             // counterfactual must be priced over a commensurate per-request
             // decode horizon (`bank_uses / prompt_groups`) rather than lifetime
             // cumulative `bank_uses`.
-            let prefix_bank_uses = if served_snapshot.prompt_groups == 0 {
+            let prefix_bank_uses = if served_prompt_groups == 0 {
                 bank_uses
             } else {
-                bank_uses.div_ceil(served_snapshot.prompt_groups).max(1)
+                bank_uses.div_ceil(served_prompt_groups).max(1)
             };
             let mut bank_whole_saved: Option<(f64, std::num::NonZeroU64)> = None;
             if let Some(bytes) = std::num::NonZeroU64::new(device_ledger.estimate().cache_of(CacheKind::Bank)) {
@@ -1854,7 +1919,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             }
         }
         self.value_idle_class();
-        if let (Some((tokens, hits)), Some(bytes)) = (prefix, std::num::NonZeroU64::new(self.retained_entry_bytes())) {
+        if let (Some(tokens), Some(bytes)) = (prefix, std::num::NonZeroU64::new(self.retained_entry_bytes())) {
             let prefix_held = self.resources.ledgers().device().estimate().cache_of(CacheKind::Prefix);
             let entry_bytes = if prefix_held > 0 {
                 std::num::NonZeroU64::new(bytes.get().min(prefix_held)).unwrap_or(bytes)
@@ -1866,24 +1931,28 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 None => self.serving_prior()?,
             };
             if let Some(rates) = rates {
-                let seconds = tokens as f64 / rates.prefill_tokens_per_s;
-                self.state_slabs.value_prefix(Value::recompute(seconds, hits.max(1), entry_bytes));
+                self.state_slabs.value_prefix(observed_prefix_value(
+                    tokens, rates.prefill_tokens_per_s, entry_bytes,
+                ));
             }
         }
         let read = self.expert_measures().and_then(|measures| measures.read.measured().copied());
-        let served = *self.served.borrow();
+        let (drafter_import_seconds, served_drafter, vision_import_seconds, served_vision) = {
+            let s = self.served.borrow();
+            (s.drafter_import_seconds, s.drafter, s.vision_import_seconds, s.vision)
+        };
         if let Some(bytes) = self.head_component.idle_bytes().and_then(std::num::NonZeroU64::new) {
             let read_seconds = read.map_or(0.0, |line| line.seconds(bytes.get()));
-            let reload_seconds = served.drafter_import_seconds.max(read_seconds);
+            let reload_seconds = drafter_import_seconds.max(read_seconds);
             if reload_seconds > 0.0 {
-                self.head_component.value_idle(Value::recompute(reload_seconds, served.drafter.max(1), bytes));
+                self.head_component.value_idle(Value::recompute(reload_seconds, served_drafter.max(1), bytes));
             }
         }
         if let Some(bytes) = self.vision_component.idle_bytes().and_then(std::num::NonZeroU64::new) {
             let read_seconds = read.map_or(0.0, |line| line.seconds(bytes.get()));
-            let reload_seconds = served.vision_import_seconds.max(read_seconds);
+            let reload_seconds = vision_import_seconds.max(read_seconds);
             if reload_seconds > 0.0 {
-                self.vision_component.value_idle(Value::recompute(reload_seconds, served.vision.max(1), bytes));
+                self.vision_component.value_idle(Value::recompute(reload_seconds, served_vision.max(1), bytes));
             }
         }
         Ok(())
@@ -1902,7 +1971,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         let device_store = ledgers.device().store();
         let host_store = ledgers.host().store();
         let device_bytes = self.idle_class.bytes_in(&device_store);
-        let served = *self.served.borrow();
+        let served = self.served.borrow();
         let rebuild_s = self
             .idle_class
             .measured_rebuild_seconds()
@@ -1919,10 +1988,11 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             + served
                 .graph_slots_surrender_seconds_for(device_bytes, scale_by_bytes)
                 .unwrap_or(0.0);
+        let uses = served.prompt_groups.max(1);
+        drop(served);
         if total_cost <= 0.0 {
             return;
         }
-        let uses = served.prompt_groups.max(1);
         if let Some(bytes) = std::num::NonZeroU64::new(device_bytes) {
             self.idle_class.value_in(&device_store, Value::recompute(total_cost, uses, bytes));
         }
@@ -2082,7 +2152,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                     self.conclude_chain()?;
                 }
                 let Some(quiet) = self.quiet() else {
-                    if self.resources.vision_graph().is_some_and(crate::VisionGraphPool::has_taken_idle_slots) {
+                    if self.resources.vision_graph().is_some_and(crate::VisionPool::has_taken_idle_slots) {
                         self.resources.release_idle_vision_slots_now();
                         return Ok(Yielded::Released { released: 0, returned: 0 });
                     }
@@ -2106,7 +2176,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 false => Yielded::Released { released: 0, returned: 0 },
             });
         }
-        if self.resources.vision_graph().is_some_and(crate::VisionGraphPool::has_taken_idle_slots) {
+        if self.resources.vision_graph().is_some_and(crate::VisionPool::has_taken_idle_slots) {
             self.resources.release_idle_vision_slots_now();
             return Ok(Yielded::Released { released: 0, returned: 0 });
         }
@@ -2132,7 +2202,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     /// Their weights' and binding's claims turn in place so the ledger may
     /// take them, worth least first, until a request that needs them opens
     /// again ([`Self::activate_components`]).
-    /// Transition any free (unlent) `VisionGraphPool` activation/output slots
+    /// Transition any free (unlent) `VisionPool` activation/output slots
     /// into evictable `CacheKind::GraphSlots` backed by the `IdleClass`
     /// synchronous reclaimers so ledger admission and relief can reclaim them
     /// even when no prompt-group `IdleClass` is held.
@@ -2326,7 +2396,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         };
         let step_seconds = match priced {
             Some(seconds) => seconds,
-            None => resident(1, prior.decode_depth)?,
+            None => resident(1, prior.decode_depth())?,
         };
         prior.rates(step_seconds, resident).map(Some)
     }
@@ -2339,7 +2409,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     /// `StorageCosts`), its watcher's measured passes, and the host's turns
     /// after verify passes.
     pub fn two_row_pricing(&self) -> Result<Option<TwoRowPricing>, DomainError> {
-        let (Some(prices), Some(bank)) = (self.launch_prices(), self.family.expert_bank()) else {
+        let (Some(_), Some(bank)) = (self.launch_prices(), self.family.expert_bank()) else {
             return Ok(None);
         };
         let whole = match self.expert_bank_plan() {
@@ -2349,23 +2419,20 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 _ => return Ok(None),
             },
         };
-        let depth = if whole {
-            bank.live().map_or(0, |live| live.depth)
-        } else {
-            let Some(depth) = self.decode_price_depth()? else {
-                return Ok(None);
-            };
-            depth
-        };
+        if !whole && self.decode_price_depth()?.is_none() {
+            return Ok(None);
+        }
+        let rows = self.chained_rows();
+        let verifies = self.execution.policy().method().draft_rows();
+        let regime_epoch = bank.regime_epoch();
+        let bank_epoch = bank.bank_epoch();
         Ok(Some(TwoRowPricing {
             measured: bank.measured(),
-            prices: prices.clone(),
-            depth,
-            rows: self.chained_rows(),
-            verifies: self.execution.policy().method().draft_rows(),
+            rows,
+            verifies,
             whole,
             yielded: self.drafter_yield.is_yielded(),
-            overhead: self.verify_turns.overhead(bank.regime_epoch(), bank.bank_epoch()),
+            overhead: self.verify_turns.overhead(regime_epoch, bank_epoch),
         }))
     }
 
@@ -2416,20 +2483,25 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 selected: selected_sum as f64 / count as f64,
             })
         });
+        let bank_vram = match vram {
+            Some(v) => magnitude_cost_model::BankVram::Bounded(v),
+            None => magnitude_cost_model::BankVram::WholeResident,
+        };
         let vram_knee_rows = vram.and_then(|v| regime.vram_knee_rows(verifies, v));
         let front_stall_saved_by_row = regime.front_stall_saved_by_row(max_front);
         let front_stall_saved_per_row = front_stall_saved_by_row.first().copied().unwrap_or(0.0);
+        let overhead = regime.overhead.copied();
         Ok(Some(StreamedVerifyPrior {
             regime_epoch: bank.regime_epoch(),
             structural_epoch: bank.structural_regime_epoch(),
-            verify_seconds: regime.verify_prior_in_vram(verifies, vram),
+            verify_seconds: regime.verify_prior_in_vram(verifies, bank_vram),
             compute_seconds: if regime.verify_resident.is_empty() {
                 regime.resident.clone()
             } else {
                 regime.verify_resident.clone()
             },
             io_seconds: (0..=verifies)
-                .map(|k| regime.verify_io_seconds_in_vram(k, vram))
+                .map(|k| regime.verify_io_seconds_in_vram(k, bank_vram))
                 .collect(),
             front_stall_saved_per_row,
             front_stall_saved_by_row,
@@ -2437,10 +2509,14 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             front_waste_per_row: (1..=max_front)
                 .map(|depth| regime.front_waste_per_row(depth))
                 .collect(),
-            verify_host_overhead_seconds: regime.overhead.map_or(0.0, |o| o.fixed).max(0.0),
-            verify_host_overhead_per_step_seconds: regime.overhead.map_or(0.0, |o| o.per_step).max(0.0),
-            accepts: regime.accepts,
-            stand: regime.stand,
+            verify_host_overhead_seconds: overhead.fixed.max(0.0),
+            verify_host_overhead_per_step_seconds: overhead.per_step.max(0.0),
+            accepts: regime
+                .accepts
+                .iter()
+                .map(|obs| obs.as_observed().map(magnitude_cost_model::UnitRate::get))
+                .collect(),
+            stand: regime.stand.as_observed().map(|r| r.get()),
             vram_knee_rows,
         }))
     }
@@ -2473,13 +2549,13 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 depths: std::collections::BTreeMap::new(),
             });
         }
-        Ok(match self.two_row_pricing()? {
-            Some(_) if fronted.is_empty() => {
-                crate::FrontPass::Built { form: crate::BuiltForm::Front, depths: std::collections::BTreeMap::new() }
-            }
-            Some(pricing) => pricing.built(requests, fronted)?,
-            None => crate::FrontPass::Built { form: crate::BuiltForm::Plain, depths: std::collections::BTreeMap::new() },
-        })
+        match self.two_row_pricing()? {
+            Some(pricing) => pricing.built(requests, fronted),
+            None => Ok(crate::FrontPass::Built {
+                form: crate::BuiltForm::Plain,
+                depths: std::collections::BTreeMap::new(),
+            }),
+        }
     }
 
     /// Whether runtime adaptive control has yielded the drafter's VRAM/UMA back
@@ -2602,7 +2678,10 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 };
                 let mut draft_tps = None;
                 let mut plain_seconds = None;
-                if let Some(front_regime) = pricing.regime(1, 1)? {
+                let Some(front_regime) = pricing.regime(1, 1)? else {
+                    return Ok(false);
+                };
+                {
                     let t0 = front_regime.regime.time(0);
                     if t0.is_finite() && t0 > 0.0 {
                         plain_seconds = Some(t0);
@@ -2816,7 +2895,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                     let room = est.startup_bank_room(t.prefill_reserve, parked);
                     let to = crate::experts::derived::target_slots(room, &t.shape, &*t.charge);
                     let gained = (t.charge)(to).saturating_sub((t.charge)(t.at));
-                    (to > t.at && gained >= t.shape.block_bytes()).then_some(to)
+                    (to > t.at && t.shape.admits_increment(gained)).then_some(to)
                 })
         };
         if let Some(to) = target_to {
@@ -2825,7 +2904,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 let _ = tx.send(());
             });
             if let BankStep::Begun(_) =
-                self.grow_expert_bank(BankHolding::Experts, to, super::GrowthMode::Startup, wake, crate::CompletionWake::new(|| {}))?
+                self.grow_expert_bank(BankHolding::Experts, to, wake, crate::CompletionWake::new(|| {}))?
             {
                 let mut current_rx = rx;
                 let finished = loop {
@@ -2858,7 +2937,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         let bank = self.family.expert_bank().expect("a test grows a banked load");
         match self.next_bank_move(bank)? {
             Some((holding, BankMove::Grow { to })) => {
-                self.grow_expert_bank(holding, to, super::GrowthMode::Serving, wake, crate::CompletionWake::new(|| {}))
+                self.grow_expert_bank(holding, to, wake, crate::CompletionWake::new(|| {}))
             }
             _ => Ok(BankStep::AtLimit),
         }
@@ -2912,7 +2991,9 @@ fn growth_releases_idle_class(
 }
 
 /// Choose the next eligible resize toward `derived` targets: the first shrink
-/// unconditionally, else the first growth passing [`allow_bank_grow`].
+/// unconditionally, else the first growth passing [`allow_bank_grow`] and the
+/// `S7` streamed-holding policy gate.
+#[cfg(test)]
 fn select_bank_move<'a>(
     derived: &[(&crate::experts::derived::HoldingTarget<'_>, u64)],
     ledger_of: impl Fn(crate::planning::BankTier) -> &'a crate::memory::ledger::Ledger,
@@ -2922,37 +3003,76 @@ fn select_bank_move<'a>(
     serving: bool,
     now: Instant,
 ) -> Option<(BankHolding, BankMove)> {
+    select_bank_move_with_policy(
+        derived,
+        ledger_of,
+        growth_refused,
+        last_grow_seconds,
+        idle_class_bytes,
+        serving,
+        now,
+        |_, _, _, _| Ok(None),
+    )
+    .expect("infallible unmeasured policy gate")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn select_bank_move_with_policy<'a>(
+    derived: &[(&crate::experts::derived::HoldingTarget<'_>, u64)],
+    ledger_of: impl Fn(crate::planning::BankTier) -> &'a crate::memory::ledger::Ledger,
+    growth_refused: &[Option<super::GrowthRefusal>; crate::planning::BankTier::COUNT],
+    last_grow_seconds: &[f64; crate::planning::BankTier::COUNT],
+    idle_class_bytes: u64,
+    serving: bool,
+    now: Instant,
+    mut holding_policy_admits: impl FnMut(BankHolding, u64, u64, f64) -> Result<Option<bool>, DomainError>,
+) -> Result<Option<(BankHolding, BankMove)>, DomainError> {
     let mut first_grow = None;
     for &(target, slots) in derived {
         match crate::experts::derived::bank_move(slots, target.at) {
             None => continue,
-            Some(mv @ BankMove::Shrink { .. }) => return Some((target.holding, mv)),
+            Some(mv @ BankMove::Shrink { .. }) => return Ok(Some((target.holding, mv))),
             Some(mv @ BankMove::Grow { to }) => {
-                if first_grow.is_none()
-                    && allow_bank_grow(
-                        target,
+                if first_grow.is_none() {
+                    let pause = last_grow_seconds[target.tier.index()];
+                    let policy_verdict = holding_policy_admits(
+                        target.holding,
                         to,
-                        ledger_of(target.tier),
-                        growth_refused[target.tier.index()].as_ref(),
-                        last_grow_seconds[target.tier.index()],
-                        idle_class_bytes,
-                        serving,
-                        now,
-                    )
-                {
-                    first_grow = Some((target.holding, mv));
+                        target.shape.saturation_slots(),
+                        pause,
+                    )?;
+                    let (policy_admits, effective_pause) = match policy_verdict {
+                        Some(true) => (true, 0.0),
+                        Some(false) => (false, 0.0),
+                        None => (true, pause),
+                    };
+                    if policy_admits
+                        && allow_bank_grow(
+                            target,
+                            to,
+                            ledger_of(target.tier),
+                            growth_refused[target.tier.index()].as_ref(),
+                            effective_pause,
+                            idle_class_bytes,
+                            serving,
+                            now,
+                        )
+                    {
+                        first_grow = Some((target.holding, mv));
+                    }
                 }
             }
         }
     }
-    first_grow
+    Ok(first_grow)
 }
 
 /// Whether a derived growth of `target` to `to` is worth taking:
 /// - Defers `BankHolding::Table` growth while requests are active (`serving`),
 ///   because `resize_table` runs synchronously on the serving thread (stalling
 ///   active decode) and regrows cleanly at idle (`!serving`) instead.
-/// - Requires at least one pool block (`gained >= block_bytes`), and for
+/// - Allows a free record join within existing pooled capacity. Positive
+///   charge requires at least one pool block, and for
 ///   partial `BankHolding::Table` growth (`to < sat`), at least the store's
 ///   `block_unit` so small wired jitter never fires tiny partial table resizes.
 /// - For partial growth (`to < sat`), when both a live ledger `CacheKind::Bank`
@@ -2982,14 +3102,15 @@ fn allow_bank_grow(
     let sat = target.shape.saturation_slots();
     let gained = (target.charge)(to).saturating_sub((target.charge)(target.at));
     let est = ledger.estimate();
-    let min_gain = match target.holding {
-        BankHolding::Table { .. } if to < sat => target.shape.block_bytes().max(est.block_unit()),
-        _ => target.shape.block_bytes(),
-    };
-    if gained < min_gain {
+    if !target.shape.admits_increment(gained) {
         return false;
     }
-    if to < sat {
+    if matches!(target.holding, BankHolding::Table { .. })
+        && (gained == 0 || (to < sat && gained < est.block_unit()))
+    {
+        return false;
+    }
+    if to < sat && gained > 0 {
         let saved_per_byte = est.bank_value().seconds_per_byte();
         if saved_per_byte > 0.0 && grow_pause_seconds > 0.0 {
             let expected_saved = gained as f64 * saved_per_byte;

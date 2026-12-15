@@ -176,7 +176,7 @@ impl Structured {
     ) -> Result<Self, String> {
         let widest = layers.widest().get();
         let window_slots = window_slots.unwrap_or(widest);
-        let decode_rows = decode_rows.clamp(1, magnitude_kernels::constants::VERIFY_ROWS);
+        let decode_rows = decode_rows.clamp(1, magnitude_kernels::entries::constants::VERIFY_ROWS);
         let structure = BankStructure { groups: &groups, layers: &layers, selected, host, window_slots, decode_rows };
         let round = structure.round_records();
         if window_slots < round || window_slots > widest {

@@ -23,7 +23,7 @@ use crate::census::Census;
 use crate::compute::launch_terms;
 use crate::launch::TargetCensus;
 use crate::lines::ReadLine;
-use crate::streamed::{FormSeconds, HeldSlots, StreamedLayers};
+use crate::streamed::{FormSeconds, HeldSlots, RoutingModel, StreamedLayers};
 use seismic_measure::pricing::{Figures, PriceError, Pricing};
 
 /// Structural class of a speculative drafter, governing both its execution
@@ -284,13 +284,24 @@ impl SpeculativePrice {
                 Ok(match draft.method {
                     DraftMethod::Block => {
                         let form = FormSeconds { resident: compute, streamed: compute };
-                        draft_layers.step_seconds(None, read, draft_held, rows, form).total_seconds
+                        draft_layers
+                            .step_seconds(RoutingModel::GenericPrior, read, draft_held, rows, form)
+                            .total_seconds
                     }
                     DraftMethod::Mtp => {
                         let steps = f64::from(width.proposals);
                         let per_step = compute / steps;
                         let form = FormSeconds { resident: per_step, streamed: per_step };
-                        steps * draft_layers.step_seconds(None, read, draft_held, rows, form).total_seconds
+                        steps
+                            * draft_layers
+                                .step_seconds(
+                                    RoutingModel::GenericPrior,
+                                    read,
+                                    draft_held,
+                                    rows,
+                                    form,
+                                )
+                                .total_seconds
                     }
                 })
             },
@@ -298,7 +309,9 @@ impl SpeculativePrice {
                 let p = Pricing { figures: pricing.figures, lookahead };
                 let compute = target.each(|census| launch_terms(census, &p, sequences, rows, depth))?;
                 Ok(match target_layers {
-                    Some(tl) => tl.step_seconds(None, read, target_held, rows as f64, compute).total_seconds,
+                    Some(tl) => tl
+                        .step_seconds(RoutingModel::GenericPrior, read, target_held, rows as f64, compute)
+                        .total_seconds,
                     None => compute.resident,
                 })
             },
@@ -309,9 +322,9 @@ impl SpeculativePrice {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::census::{Kind, LaunchCounts};
+    use crate::census::{Launches, StepLaunches};
     use crate::launch::LaunchPrices;
-    use seismic_measure::pricing::{Bytes, Flops, Format, HistoryFigure, HistoryLadder, Layout, Rates, Storage, Work};
+    use seismic_measure::pricing::{Bytes, DepthLadder, Flops, Format, HistoryFigure, Layout, Rates, Storage, Work};
 
     const BF16: Format = Format("bf16");
     const Q4K: Format = Format("q4k");
@@ -328,13 +341,12 @@ mod tests {
             history: vec![(
                 DENSE,
                 Ok(HistoryFigure {
-                    ladder: HistoryLadder::new(1024, [(1024, 10e-6), (4096, 30e-6)]),
-                    along: 300e9,
+                    ladder: DepthLadder::new(1024, [(1024, 10e-6), (4096, 30e-6)]).unwrap(),
                     slowdown: 1.0,
                 }),
             )],
             launch: 5e-6,
-            decode: None,
+            decode: Some(seismic_measure::pricing::RowSlopeLine { fixed: 0., row: 1. / 60e12 }),
         };
         Figures {
             rates,
@@ -345,13 +357,13 @@ mod tests {
     }
 
     fn single_weight_census(bytes: u64, flops: u64) -> Census {
-        let launches = LaunchCounts::new((1..=8).map(|_| Ok(1)).collect());
+        let launches = Launches::for_classes(8, [u64::MAX], |_| Ok(StepLaunches { total: 1, routed: Default::default() }));
         let work = Work {
             weights: vec![Bytes { format: Q4K, bytes }],
             row_flops: vec![Flops { format: Q4K, flops }],
             ..Work::default()
         };
-        Census::new(vec![(Kind { work, launches }, None)], 0, 8)
+        Census::new([(work, None)], 0, launches)
     }
 
     /// A fast block drafter (e.g. DFlash) paired with a large target beats
@@ -422,9 +434,9 @@ mod tests {
         };
         let pricing = Pricing { figures: &figures, lookahead: true };
         let spec = SpeculativePrice::resident(&target, &draft, &pricing, 1, 1024).unwrap();
-        let prices = LaunchPrices::with_draft(TargetCensus::Resident(target), Some(draft), figures, true);
+        let prices = LaunchPrices::with_draft(TargetCensus::Resident(target), draft, figures, true);
 
-        let d7 = prices.draft_seconds(1, 7, 1024).unwrap().unwrap();
+        let d7 = prices.draft_seconds(1, 7, 1024).unwrap().seconds().unwrap();
         let v8 = prices.verify_seconds(1, 8, 1024).unwrap().resident;
         let plain = prices.plain_seconds(1, 1024).unwrap().resident;
 
@@ -437,21 +449,12 @@ mod tests {
     }
 
     fn unified_expert_line(record_bytes: u64) -> crate::expert_lines::ExpertLines {
-        use crate::expert_lines::{ExpertLines, GpuLines, HostLines, Moves, PassLine};
-        let gpu = GpuLines {
-            link: PassLine::of(1e-4, 0.0).unwrap(),
-            resident: PassLine::of(1e-5, 0.0).unwrap(),
-            moves: Moves::NONE,
-            baseline_dma: None,
-            contended_link: None,
-        };
-        let host = HostLines {
-            cpu: None,
-            memory: None,
-            joint_memory: None,
-            landing: None,
-            record_bytes,
-        };
+        use crate::expert_lines::{ExpertLines, GpuLines, HostLines, PassLine, ZERO_RECORD_LINE};
+        let gpu = GpuLines::new(
+            PassLine::of(1e-4, 0.0).unwrap(),
+            PassLine::of(1e-5, 0.0).unwrap(),
+        );
+        let host = HostLines::unified(ZERO_RECORD_LINE, std::num::NonZeroU64::new(record_bytes).unwrap());
         ExpertLines { host, gpu }
     }
 
@@ -499,10 +502,10 @@ mod tests {
         ));
         let mut lines = vec![target_line; 40];
         lines.extend(std::iter::repeat_n(draft_line, 3));
-        let combined = StreamedLayers::of_layers(specs, std::sync::Arc::from(lines));
+        let combined = StreamedLayers::of_layers(crate::RoutingScenario::IndependentUniformTopK, specs, std::sync::Arc::from(lines));
 
-        let target_only = StreamedLayers::new(vec![384; 40], 6, std::sync::Arc::from(vec![target_line; 40]));
-        let draft_only = StreamedLayers::new(vec![128; 3], 6, std::sync::Arc::from(vec![draft_line; 3]));
+        let target_only = StreamedLayers::uniform_top_k(vec![384; 40], 6, std::sync::Arc::from(vec![target_line; 40]));
+        let draft_only = StreamedLayers::uniform_top_k(vec![128; 3], 6, std::sync::Arc::from(vec![draft_line; 3]));
 
         // Case 1: partial target (300/384) + partial draft (32/128).
         let mut per_layer = vec![(300usize, 0usize); 40];
@@ -517,8 +520,15 @@ mod tests {
         let plain_compute = target
             .each(|c| launch_terms(c, &pricing, 1, 1, 1024))
             .unwrap();
-        let expected_plain =
-            target_only.step_seconds(None, read, &HeldSlots::bank(300), 1.0, plain_compute).total_seconds;
+        let expected_plain = target_only
+            .step_seconds(
+                RoutingModel::GenericPrior,
+                read,
+                &HeldSlots::bank(300),
+                1.0,
+                plain_compute,
+            )
+            .total_seconds;
         assert!(
             (rate_partial.plain_tokens_per_second - 1.0 / expected_plain).abs() < 1e-12,
             "plain decode {:.4} tok/s must match target-only {:.4} tok/s without draft misses",
@@ -535,7 +545,7 @@ mod tests {
             let d_comp = SpeculativePrice::draft_launch(w, &figures, 1, 1024).unwrap();
             let d_streamed = draft_only
                 .step_seconds(
-                    None,
+                    RoutingModel::GenericPrior,
                     read,
                     &HeldSlots::bank(32),
                     w.rows_per_sequence as f64,
@@ -555,7 +565,13 @@ mod tests {
                     .each(|c| launch_terms(c, &unpipelined, 1, v_rows, 1024))
                     .unwrap();
                 let v_streamed = target_only
-                    .step_seconds(None, read, &HeldSlots::bank(300), v_rows as f64, v_comp)
+                    .step_seconds(
+                        RoutingModel::GenericPrior,
+                        read,
+                        &HeldSlots::bank(300),
+                        v_rows as f64,
+                        v_comp,
+                    )
                     .total_seconds;
                 let tok_s = prior_expected_tokens(DraftMethod::Block, usize::from(v))
                     / (d_streamed + v_streamed);
@@ -646,8 +662,8 @@ mod tests {
         // 8 target layers (whole in VRAM: 64/64) + 1 banked MTP head layer (partial: 16/64).
         let mut specs = vec![StreamedLayer { experts: 64, choices: 4, draft: false }; 8];
         specs.push(StreamedLayer { experts: 64, choices: 4, draft: true });
-        let combined = StreamedLayers::of_layers(specs, std::sync::Arc::from(vec![line; 9]));
-        let draft_only = StreamedLayers::new(vec![64], 4, std::sync::Arc::from(vec![line]));
+        let combined = StreamedLayers::of_layers(crate::RoutingScenario::IndependentUniformTopK, specs, std::sync::Arc::from(vec![line; 9]));
+        let draft_only = StreamedLayers::uniform_top_k(vec![64], 4, std::sync::Arc::from(vec![line]));
 
         let mut per_layer = vec![(64usize, 0usize); 8];
         per_layer.push((16usize, 0usize));
@@ -660,7 +676,7 @@ mod tests {
         let d_streamed = 3.0
             * draft_only
                 .step_seconds(
-                    None,
+                    RoutingModel::GenericPrior,
                     read,
                     &HeldSlots::bank(16),
                     1.0,

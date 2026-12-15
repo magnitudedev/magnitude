@@ -26,41 +26,26 @@
 //! the regime's depth weighs the GPU's term against every other one
 //! ([`Terms::each_path`], `crate::Regime`).
 
-use serde::{Deserialize, Serialize};
+/// Physical GPU-to-GPU interconnect reported by topology discovery.
+pub use seismic_topology::InterconnectKind;
 
-/// Physical GPU-to-GPU interconnect kind governing which contention domains
-/// inter-device collectives share with host/storage streaming:
-/// - `NvLink`: dedicated GPU↔GPU fabric, isolated from each device's PCIe
-///   `link[g]` and from shared `host_memory` (DDR5).
-/// - `PcieP2p`: direct peer-to-peer over PCIe, sharing each device's `link[g]`
-///   but bypassing `host_memory`.
-/// - `HostStaged`: staged through pinned host RAM (`PORTABLE | DEVICEMAP` or
-///   DMA bounce), sharing BOTH each device's `link[g]` and shared `host_memory`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum InterconnectKind {
-    NvLink,
-    PcieP2p,
-    #[default]
-    HostStaged,
+/// Whether collectives on this interconnect share each device's PCIe / host
+/// `link[g]` contention domain.
+#[inline]
+const fn interconnect_shares_device_link(kind: InterconnectKind) -> bool {
+    match kind {
+        InterconnectKind::NvLink => false,
+        InterconnectKind::PcieP2p | InterconnectKind::HostStaged => true,
+    }
 }
 
-impl InterconnectKind {
-    /// Whether collectives on this interconnect share each device's PCIe / host
-    /// `link[g]` contention domain.
-    pub const fn shares_device_link(self) -> bool {
-        match self {
-            Self::NvLink => false,
-            Self::PcieP2p | Self::HostStaged => true,
-        }
-    }
-
-    /// Whether collectives on this interconnect share the host RAM (`host_memory`
-    /// / DDR5) contention domain.
-    pub const fn shares_host_memory(self) -> bool {
-        match self {
-            Self::NvLink | Self::PcieP2p => false,
-            Self::HostStaged => true,
-        }
+/// Whether collectives on this interconnect share the host RAM (`host_memory`
+/// / DDR5) contention domain.
+#[inline]
+const fn interconnect_shares_host_memory(kind: InterconnectKind) -> bool {
+    match kind {
+        InterconnectKind::NvLink | InterconnectKind::PcieP2p => false,
+        InterconnectKind::HostStaged => true,
     }
 }
 
@@ -97,7 +82,7 @@ pub enum MeshContentionDomain {
 /// Which physical streaming path an admission or scheduling decision governs:
 /// - `Drive`: storage -> host RAM (or unified memory bank);
 /// - `Link`: host RAM / peer -> device VRAM.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum PathKind {
     #[default]
     Drive,
@@ -292,10 +277,10 @@ impl MeshTerms {
     }
 
     /// Effective PCIe / host-link busy seconds on device `device`, charging
-    /// `collective` when `interconnect.shares_device_link()`.
+    /// `collective` when `interconnect_shares_device_link(self.interconnect)`.
     pub fn effective_link(&self, device: usize) -> f64 {
         let base = self.link[device];
-        if self.interconnect.shares_device_link() {
+        if interconnect_shares_device_link(self.interconnect) {
             base + self.collective
         } else {
             base
@@ -303,9 +288,9 @@ impl MeshTerms {
     }
 
     /// Effective shared host memory (DDR5) busy seconds, charging `collective`
-    /// when `interconnect.shares_host_memory()` (`HostStaged`).
+    /// when `interconnect_shares_host_memory(self.interconnect)` (`HostStaged`).
     pub fn effective_host_memory(&self) -> f64 {
-        if self.interconnect.shares_host_memory() {
+        if interconnect_shares_host_memory(self.interconnect) {
             self.host_memory + self.collective
         } else {
             self.host_memory
@@ -419,8 +404,30 @@ mod tests {
         // whose pass the busiest other term outweighs.
         const CODE: [f64; 8] = [0.0334, 0.0356, 0.0375, 0.0396, 0.0419, 0.0445, 0.0475, 0.0508];
         let depth = |terms: Terms| {
-            let paths = terms.each_path().map(|seconds| crate::PathTerm { seconds, wasted: crate::Waste { front: vec![None; 8], verify: vec![None; 8] } }).to_vec();
-            crate::Regime { resident: CODE.to_vec(), verify_resident: Vec::new(), needed: crate::NeededByForm::both((0..8).map(|k| crate::Needed::Executed(1. - k as f64 / 40.)).collect()), stand: None, accepts: vec![None; 7], stall: None, front_stall: Vec::new(), verify_stall: Vec::new(), overhead: None, paths, routes: crate::VerifyRoutes::default() }.depth()
+            let paths = terms
+                .each_path()
+                .map(|seconds| crate::PathTerm {
+                    seconds,
+                    wasted: crate::Waste {
+                        front: vec![crate::LiveObservation::unobserved(crate::NonNegativeF64::ZERO); 8],
+                        verify: vec![crate::LiveObservation::unobserved(crate::NonNegativeF64::ZERO); 8],
+                    },
+                })
+                .to_vec();
+            crate::Regime {
+                resident: CODE.to_vec(),
+                verify_resident: CODE.to_vec(),
+                needed: crate::NeededByForm::both((0..8).map(|k| crate::Needed::Executed(1. - k as f64 / 40.)).collect()),
+                stand: crate::LiveObservation::unobserved(crate::UnitRate::ONE),
+                accepts: vec![crate::StandObservation::UnobservedCarryPrior; 7],
+                stall: crate::StallObservation::Unobserved,
+                front_stall: Vec::new(),
+                verify_stall: Vec::new(),
+                overhead: crate::LiveObservation::unobserved(crate::VerifyOverhead::ZERO),
+                paths,
+                routes: crate::VerifyRoutes::default(),
+            }
+            .depth()
         };
         assert_eq!((depth(unified), depth(resident)), (7, 0), "unified: the drive, else the GPU");
         assert_eq!((depth(fits), depth(short)), (3, 7), "discrete: the link, else the drive");

@@ -49,7 +49,6 @@ pub struct StageTimings {
 
     // plan_resident (ExecutionPlanner::backend_plan) deep breakdown:
     pub pr_load_derive_ns: u64,
-    pub pr_record_ports_ns: u64,
     pub pr_readout_candidates_ns: u64,
     pub pr_program_plan_ns: u64,
 

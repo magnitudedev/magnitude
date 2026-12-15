@@ -970,6 +970,100 @@ impl HostRecords {
         self.graced.len()
     }
 
+    /// A unified-memory bank has no separate device records. Only persistent
+    /// whole records can be advertised to a new decode step.
+    pub fn file_hit(&self, staged: Staged) -> Option<usize> {
+        let record = self.kept_record(staged)? as usize;
+        (!self.records[record].whole()?.transient).then_some(record)
+    }
+
+    /// Reclaim a still-whole, unmapped record without starting a second read.
+    pub fn resolve_file_hit(&mut self, staged: Staged) -> Option<usize> {
+        if let Some(record) = self.file_hit(staged) {
+            return Some(record);
+        }
+        self.graced_record(staged)?;
+        let record = self.hold_or_revive(staged)?;
+        self.unhold(record);
+        Some(record as usize)
+    }
+
+    pub fn file_ready(&self) -> usize {
+        self.ready_past_lent
+    }
+
+    /// Only unheld, non-answering residents can make room for a cold route.
+    fn file_victim(&self, record: u32) -> bool {
+        matches!(self.records[record as usize], Host::Kept(Whole { holds: 0, transient: false, .. }))
+            && !self.layer_protected(record)
+    }
+
+    /// Select a whole route before changing any mapping. If an independent
+    /// reader wins a source claim, the entire selection can be abandoned
+    /// without evicting a single resident. Only set() mutates record indexes.
+    pub fn claim_file_landings(
+        &mut self,
+        layer: usize,
+        experts: &[usize],
+        until: UnmapStep,
+        lending: bool,
+        mut can_reuse: impl FnMut(usize) -> bool,
+    ) -> Result<Vec<u32>, String> {
+        let mut slots = Vec::with_capacity(experts.len());
+        let first = if lending { self.lent } else { 0 };
+        // Scan the store at most once per route, even for a full cold batch.
+        let mut candidates = self.ready.range(self.lent..)
+            .chain(self.ready.range(first..self.lent))
+            .copied()
+            .chain((first..self.extent()).filter(|&r| self.file_victim(r)));
+        for &expert in experts {
+            let mut available = |r: u32| !slots.contains(&r) && can_reuse(r as usize);
+            let home = self.homes.get(layer).and_then(|base| base.checked_add(expert as u32));
+            let record = home
+                .filter(|&r| r >= self.lent && self.ready.contains(&r) && available(r))
+                .or_else(|| candidates.find(|&r| available(r)))
+                .ok_or_else(|| format!("no unpinned unified bank slot for layer {layer} expert {expert}"))?;
+            slots.push(record);
+        }
+
+        for (index, &expert) in experts.iter().enumerate() {
+            if !self.inbound.claim((layer, expert)) {
+                for &claimed in &experts[..index] {
+                    self.inbound.release((layer, claimed));
+                }
+                return Err(format!("unified bank expert ({layer}, {expert}) already in flight"));
+            }
+        }
+        for (&expert, &record) in experts.iter().zip(&slots) {
+            if let Host::Kept(whole) = self.records[record as usize] {
+                self.unmap_from(whole.staged, record, Some(until));
+            }
+            self.set(record, Host::Landing {
+                staged: (layer, expert),
+                answer: None,
+                from: MapStep::EVERY,
+                taking: Taking::Out,
+                transient: false,
+            });
+        }
+        Ok(slots)
+    }
+
+    /// The caller holds Steps::unresolved. Publish directly into its stamped
+    /// map, since LandingMap::map_covering would take that same lock again.
+    pub fn publish_file_landing(&self, record: u32, staged: Staged, from: MapStep) {
+        assert_eq!(self.landing.get(&staged), Some(&record));
+        let Some(LandingMap::Bank { map, .. }) = &self.maps[staged.0] else {
+            unreachable!("a unified bank has a stamped map")
+        };
+        map.map_covering(staged.1, record as usize, from);
+    }
+
+    pub fn abort_file_landing(&mut self, record: u32, staged: Staged) {
+        assert_eq!(self.landing.get(&staged), Some(&record));
+        self.unlanded(record);
+    }
+
     /// The record keeping `staged` whole, if one does.
     pub fn kept_record(&self, staged: Staged) -> Option<u32> {
         self.kept.get(&staged).copied()
@@ -2947,6 +3041,7 @@ impl HostRecords {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::experts::layout::PlacementRow;
 
     /// A test's rank of an expert: the step that last read it, none never.
     type Score = Option<Step>;
@@ -2985,7 +3080,6 @@ mod tests {
     use crate::experts::Words;
     use crate::experts::map::{MapView, StampedMap};
     use crate::experts::watcher::Steps;
-    use magnitude_kernels::constants::MAP_WORDS;
 
     /// The experts of a tier's group where more than its records: every
     /// landing below may be demanded.
@@ -3062,8 +3156,8 @@ mod tests {
                     maps[layer] = Some(LandingMap::Tier(words));
                 }
                 Resolution::BeforeStamp => {
-                    let tensor = seismic::Tensor::shared(&charges, seismic::Element::i32(), &[EXPERTS as u64, MAP_WORDS]).unwrap();
-                    let map = StampedMap::new(Words::new(tensor, EXPERTS as u64 * MAP_WORDS, 0).unwrap());
+                    let tensor = seismic::Tensor::shared(&charges, seismic::Element::i32(), &[EXPERTS as u64, PlacementRow::WORDS]).unwrap();
+                    let map = StampedMap::new(Words::new(tensor, EXPERTS as u64 * PlacementRow::WORDS, 0).unwrap());
                     stamped.push(map.view().clone());
                     maps[layer] = Some(LandingMap::Bank { map: std::sync::Arc::new(map), steps: steps.clone() });
                 }
@@ -3182,6 +3276,57 @@ mod tests {
         let Claim::Taken(grant) = stale.claim_demand((0, 4), Demand::Lacked, reads(&ranked), |_| false, &park(at(6), 1)) else { panic!("a kept record frees") };
         assert_eq!(grant.record(), two, "the scan takes the prepared victim first");
         assert_eq!(taken(stale.claim_prepared((0, 5), Demand::Lacked, |_| false, |_| false, &park(at(6), 1))), None, "a victim taken since is passed over");
+    }
+
+    #[test]
+    fn prepared_demand_excludes_every_combination_of_intervening_readers() {
+        // The choice was prepared before the actual park. A copy can take a
+        // hold, this step can resolve an expert, or its owner can protect it
+        // in between. A rejected landing must leave those rights untouched.
+        let ranked = [((0, 1), 5), ((0, 2), 1), ((0, 3), 3)];
+        let parked = park(at(6), 1);
+        for mask in 0..512usize {
+            let held = mask & 7;
+            let resolved = (mask >> 3) & 7;
+            let protected = mask >> 6;
+            let blocked = held | resolved | protected;
+            let mut records = tier(3, 1, ONE, Resolution::BeforeStamp);
+            let ids = [1, 2, 3].map(|expert| records.land((0, expert)));
+            records.prepare_demand(reads(&ranked), 3, 5);
+            for (i, &id) in ids.iter().enumerate() {
+                if held & (1 << i) != 0 {
+                    assert_eq!(records.hold((0, i + 1)), Some(id));
+                }
+            }
+            let expected = (0..3usize)
+                .filter(|&i| blocked & (1 << i) == 0)
+                .min_by_key(|&i| ranked[i].1);
+            let claim = records.claim_prepared(
+                (0, 4),
+                Demand::Lacked,
+                |record| resolved & (1 << ids.iter().position(|&id| id == record).unwrap()) != 0,
+                |(_, expert)| protected & (1 << (expert - 1)) != 0,
+                &parked,
+            );
+            match (claim, expected) {
+                (None, None) => {}
+                (Some(Claim::Taken(grant)), Some(i)) => {
+                    assert_eq!(grant.record(), ids[i]);
+                    assert_eq!(records.located((0, 4)), Located::Landing);
+                    records.unlanded(grant.record());
+                }
+                _ => panic!("unexpected prepared claim with mask {mask}"),
+            }
+            assert_eq!(records.located((0, 4)), Located::Lacked);
+            for (i, id) in ids.into_iter().enumerate() {
+                if Some(i) != expected {
+                    assert_eq!(records.located((0, i + 1)), Located::Kept(id));
+                }
+                if held & (1 << i) != 0 {
+                    records.unhold(id);
+                }
+            }
+        }
     }
 
     /// A shrink leaves no prepared victim behind: a claim in the same step

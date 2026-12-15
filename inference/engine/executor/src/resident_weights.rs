@@ -56,6 +56,11 @@ fn invalid(message: impl Into<String>) -> ResidencyError {
 pub struct ResidentRoles(HashMap<WeightRole, ResidentWeight>);
 
 impl ResidentRoles {
+    #[doc(hidden)]
+    pub fn from_map(roles: HashMap<WeightRole, ResidentWeight>) -> Self {
+        Self(roles)
+    }
+
     pub fn get(&self, role: WeightRole) -> Result<&ResidentWeight, String> {
         self.0
             .get(&role)
@@ -236,7 +241,7 @@ impl ResidentPlanes {
 pub struct ResidentPerLayer {
     pub projection: ResidentWeight,
     pub norm: ResidentWeight,
-    pub table: std::rc::Rc<crate::streamed_table::StreamedTable>,
+    pub table: std::sync::Arc<crate::streamed_table::StreamedTable>,
 }
 
 /// The draft's fusion projection of the concatenated taps, and the norm the
@@ -248,6 +253,29 @@ pub struct ResidentFusion {
 }
 
 impl ResidentTarget {
+    /// Construct a [`ResidentTarget`] directly from materialized resident
+    /// weights (without a GGUF artifact or residency cache).
+    #[doc(hidden)]
+    pub fn from_resident_parts(
+        embedding: ResidentWeight,
+        blocks: usize,
+        sublayers: ResidentRoles,
+        output_norm: Option<ResidentWeight>,
+        output: ResidentOutput,
+    ) -> Self {
+        Self {
+            embedding,
+            blocks,
+            sublayers,
+            output_norm,
+            output,
+            fusion: None,
+            per_layer: None,
+            bank: None,
+            ledgers: None,
+            imports: crate::residency::Imports::default(),
+        }
+    }
     /// Visit the materialized target weights, including tied roles. Callers
     /// that count physical storage must deduplicate shared allocations.
     pub(crate) fn visit_weights<'a>(&'a self, mut visit: impl FnMut(&'a ResidentWeight)) {
@@ -292,33 +320,7 @@ impl ResidentTarget {
         bank.checked_add(imported).ok_or("resident target charge overflows")
     }
 
-    /// The tensor a graph's bank port binds (`BankPort`): the bank's.
-    pub(crate) fn bank_part(
-        &self,
-        port: crate::programs::native_target_graph::BankPort,
-    ) -> Result<&seismic::Tensor, String> {
-        self.bank
-            .as_ref()
-            .ok_or_else(|| format!("bank port {port:?} of a load whose experts are held whole"))?
-            .part(port.scope, port.part)
-    }
 
-    /// The tensor a graph's weight port of `role`'s `part` binds: a banked
-    /// expert stack's values, home records and scale from the bank, any
-    /// other from its resident weight.
-    pub(crate) fn bound(
-        &self,
-        role: WeightRole,
-        part: crate::programs::native_target_graph::WeightPart,
-    ) -> Result<&seismic::Tensor, String> {
-        use crate::programs::native_target_graph::WeightPart;
-        match (&self.bank, part) {
-            (Some(bank), WeightPart::Values) if bank.holds(role) => bank.records(role),
-            (Some(bank), WeightPart::Home) if bank.holds(role) => bank.home(role),
-            (Some(bank), WeightPart::Scale) if bank.holds(role) => bank.expert_scale(role),
-            (_, part) => part.of(self.sublayers.get(role)?),
-        }
-    }
 }
 
 /// The target `definition` names, imported through `residency`; its host
@@ -448,7 +450,7 @@ pub(crate) fn import_target(
                     &entry.projection_norm.weight,
                     operators::resident_dtype(WeightKind::PerLayerProjectionNorm, activation),
                 )?,
-                table: std::rc::Rc::new(row_cached(&stored, residency.host_table(&entry.table), host_tables)?),
+                table: std::sync::Arc::new(row_cached(&stored, residency.host_table(&entry.table), host_tables)?),
             })
         })
         .transpose()?;
@@ -843,8 +845,8 @@ mod tests {
 
         use magnitude_artifacts::gguf::Encoding;
         use magnitude_cost_model::{
-            solve_placement, DeviceCapability, ExpertPlacement, IndexRange, InterconnectKind,
-            LinkCurve, ModelGeometry, PlacementInput, WorkloadPrior,
+            solve_placement, DeviceCapability, ExpertOwnership, ExpertPlacement, IndexRange,
+            InterconnectKind, LinkCurve, ModelGeometry, PlacementInput, WorkloadPrior,
         };
         use magnitude_state::KvCodec;
         use seismic::{BackendName, Charges, Devices, Grid};
@@ -859,8 +861,8 @@ mod tests {
         use crate::platform::{DeviceRequest, ReleaseRate};
         use crate::{
             AttestedPrograms, DeviceReader, ExecutionPath, LoadPools, MachineReading,
-            ResolvedNumericalProfile, ResourceDomainId, TuningContext, TuningSettings,
-            UnpreparedUnits, UnreportedTuning,
+            ResolvedNumericalProfile, ResourceDomainId, TuningContext,
+            UnreportedTuning,
         };
 
         let (dir, definition, package) = crate::domain::fixtures::loaded::fixture_with(
@@ -901,13 +903,13 @@ mod tests {
             0.5625,
             32,
         );
-        geom.head_dim = Some(128);
+        geom.head_dim = std::num::NonZeroU64::new(128).unwrap();
         let input = PlacementInput::two_device(
             [gpu.clone(), gpu],
             link,
             geom,
             256 << 20,
-            WorkloadPrior::default(),
+            WorkloadPrior::request(2048, 1).uniform_scenario(),
         );
         let mut placement = solve_placement(&input).expect("solve 2-rank placement");
         placement.active_devices = vec![0, 1];
@@ -932,10 +934,10 @@ mod tests {
             IndexRange::new(0, vocab),
             IndexRange::new(0, vocab),
         ];
-        placement.expert_placement = ExpertPlacement::ExpertOwned {
+        placement.expert_ownership = ExpertOwnership::Resident(ExpertPlacement::ExpertOwned {
             expert_ranges: vec![IndexRange::new(0, 2), IndexRange::new(2, 4)],
-            shared_owner: None,
-        };
+            shared_owner: magnitude_cost_model::SharedExpertOwner::NoneInModel,
+        });
 
         let shard_plan =
             MeshShardPlan::from_definition(&definition, &placement).expect("ExpertOwned plan");
@@ -977,8 +979,8 @@ mod tests {
             .expect("with_sharded_load");
         let charges = Charges::tally(&device);
         let numerical_profile = ResolvedNumericalProfile::standard();
-        let attested = AttestedPrograms::prepare_draft(
-            &draft,
+        let (draft, attested) = AttestedPrograms::prepare_draft(
+            draft,
             &charges,
             TuningContext {
                 definition: &sharded_def,
@@ -986,9 +988,7 @@ mod tests {
                 observer: &UnreportedTuning,
                 cache: None,
                 numerical_profile: &numerical_profile,
-                settings: TuningSettings::STANDARD,
             },
-            UnpreparedUnits::ServeDefaults,
         )
         .expect("prepare_draft");
         let resources = ResourcePlanner::plan_sharded(state_plan).expect("plan_sharded");
@@ -998,7 +998,6 @@ mod tests {
             Rc::new(MachineReading::new(Rc::new(
                 Devices::discover(&[]).expect("discover"),
             ))),
-            ReleaseRate::of_machine(None),
             Rc::new(device.clone()),
         )
         .expect("DeviceReader");

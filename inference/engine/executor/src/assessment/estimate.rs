@@ -1,57 +1,11 @@
-//! Analytical decode-speed estimation (spec §2.14): what a model's decode
-//! achieves on this machine, from its census and what the engine's kernels
-//! measurably achieve on its executor ([`ExecutorCosts`]'s figures), priced
-//! by the cost model (`magnitude_cost_model::step_seconds`, over
-//! Seismic's per-call formula, `seismic::measure::pricing`).
+//! Decode estimates are conditional on the proposed placement, precision,
+//! visible history and class. A composed graph pays the winning schedule's
+//! wall time, including its traffic, launches, overlap and exchanges. Only
+//! submission boundaries and the host step remain outside that quote.
 //!
-//! A step decodes one token per conversation: plain decode; speculation is
-//! not priced. At N sequences it runs N rows and costs its calls, scaled by
-//! the measured composition ratio, plus the step cost of the model's
-//! resolved lookahead policy. A call costs the slower of its bytes and its
-//! arithmetic, plus its attention's fixed cost and its launches:
-//!
-//! - bytes: weights (a routed call's union of the rows' chosen experts,
-//!   E · (1 − (1 − k/E)^N) slabs, as every row chooses its own), each
-//!   format's at its own weight rate, the slowest of its storage's
-//!   placement paths (the engine's projection over that format streaming
-//!   from there, which prices the kernel and the path at once); other
-//!   depth-independent bytes (N rows, N sequences' state, uploaded rows) at
-//!   the activation dtype's (bf16) rate; history (N sequences' reads at
-//!   depth d, in device storage) at its layout's attention rate, measured
-//!   along device storage's first route and scaled down where another of
-//!   the placement's routes is slower (an indexer's block keys, which no
-//!   attention entry reads, at the activation dtype's rate);
-//! - arithmetic: N rows' matmul FLOPs over their weight format's
-//!   throughput, and attention's over the bf16 matrix throughput (its score
-//!   and value products are bf16 matrix products);
-//! - an attention call's layout's fixed cost per call;
-//! - launches: the backend's declared launches at N rows times the launch
-//!   cost.
-//!
-//! A step also pays each submission boundary its calls end beyond its own
-//! (a streamed layer's parks and publications where the backend's parks
-//! are boundaries, `DecodeDemand::boundaries`) at the executor's round trip
-//! beyond device time (`ExecutorCosts::step_round_trip_seconds`): one
-//! submit and wait. What a streamed layer's waits add beside it has no
-//! figure yet: a spinning wait's device time (a landing launch's or sited
-//! combine's kernel past its launch), the parks' keeper's latency in
-//! answering a park, and the submitting thread's work beginning each
-//! submission.
-//!
-//! Where it can be off, and in which direction: about ±15% typically, the
-//! spread of the composition ratio across models once format, layout,
-//! launch and composition are measured (spec §2.14, Expected error). The
-//! remaining sources: a matrix's shape at one row (the launch-plus-bytes
-//! rule's median 7–18%, worst for weights under 2 MB), MoE expert
-//! projections at few rows, recurrent and state-space kernels (priced by
-//! their bytes only, their arithmetic is not derived), attention's
-//! arithmetic at many rows (priced at the bf16 matrix throughput, not
-//! measured on the attention entry), contention between devices, compute
-//! overlapping transfers, and sustained throttling. A figure the
-//! executor's costs have not read yet is priced from those they have, by
-//! the costs' own accessors (`ExecutorCosts::route_rate`,
-//! `ExecutorCosts::matrix_flops`, `ExecutorCosts::rates`), until a
-//! job reads it.
+//! Independently prepared drafter calls have no composed graph. Their
+//! workload forecast uses measured format and history rates, composition
+//! and dispatch costs. Neither price is a guarantee of realized latency.
 
 use super::demand::format_of;
 use super::executor_costs::ExecutorCosts;
@@ -86,7 +40,12 @@ pub fn performance_depths(context_limit: u32, requested: &[u32]) -> Vec<u32> {
 /// ([`ExpertPass`]): each streamed layer's routed kind
 /// (`ExpertBankPlan::routed_kinds`) and expert, one record of its bank
 /// group's tensors as resident, its bytes and its FLOPs a choice.
-pub fn expert_pass(bank: &crate::planning::ExpertBankPlan, costs: &ExecutorCosts) -> Result<ExpertPass, AssessmentError> {
+pub fn expert_pass(bank: &crate::planning::ExpertBankPlan, costs: &ExecutorCosts) -> Result<super::Priced<ExpertPass>, AssessmentError> {
+    let host = match costs.host_reads() {
+        super::Priced::Measured(host) => host,
+        super::Priced::Pending(pending) => return Ok(super::Priced::Pending(pending)),
+        super::Priced::Unavailable(reason) => return Ok(super::Priced::Unavailable(reason)),
+    };
     let layers = bank
         .layers()
         .iter()
@@ -108,7 +67,10 @@ pub fn expert_pass(bank: &crate::planning::ExpertBankPlan, costs: &ExecutorCosts
         })
         .collect::<Result<Vec<(RoutedKind, Vec<Bytes>, Vec<Flops>)>, AssessmentError>>()?;
     let formats = layers.iter().flat_map(|(_, bytes, _)| bytes.iter().map(|bytes| bytes.format)).collect::<Vec<_>>();
-    Ok(ExpertPass::new(costs.rates(&formats, &[]), layers, costs.host_reads()))
+    let rates = costs.rates(&formats, &[]);
+    ExpertPass::new(rates, layers, host)
+        .map(super::Priced::Measured)
+        .map_err(AssessmentError::from)
 }
 
 /// One estimate per depth: tokens per second per conversation, of
@@ -147,13 +109,13 @@ mod tests {
     use super::*;
     use crate::assessment::demand::{layout_of, Call};
     use crate::assessment::executor_costs::{
-        HistoryCosts, MeasuredCost, Placement, RouteCosts, WeightRate,
+        MeasuredCost, Placement, RouteCosts, WeightRate,
     };
-    use crate::assessment::launches::{Declarations, Kernel};
+    use crate::assessment::launches::{Kernel, Launches};
     use magnitude_state::KvCodec;
     use crate::assessment::fixtures::kind;
     use crate::assessment::DecodeDemand;
-    use seismic::measure::pricing::{CallSeconds, Experts, HistoryRead, LaunchSeconds, PriceError, Work};
+    use seismic::measure::pricing::{CallSeconds, HistoryRead, LaunchSeconds, PriceError, RoutedSlabs, Work};
     use seismic::Element;
 
     /// `demand`'s decode step of `sequences` sequences at `depth` on
@@ -170,7 +132,7 @@ mod tests {
     fn launch(demand: &DecodeDemand, costs: &ExecutorCosts, rows: u32, depth: u32) -> Result<f64, PriceError> {
         let census = demand.census();
         let figures = costs.figures(&[&census]);
-        let prices = magnitude_cost_model::LaunchPrices::new(magnitude_cost_model::TargetCensus::of(census, None), figures, true);
+        let prices = magnitude_cost_model::LaunchPrices::new(magnitude_cost_model::TargetCensus::resident(census), figures, true);
         prices.launch(rows, depth).map(|forms| forms.resident)
     }
 
@@ -183,46 +145,20 @@ mod tests {
         let [kind] = census.kinds() else {
             panic!("one call");
         };
-        let call = seismic::measure::pricing::call_seconds(&kind.work, figures.rates.history_of(&kind.work).unwrap(), &figures.rates, rows, 1, depth, 1);
-        let composed = figures.composition.clone().unwrap() * call.total() + figures.step_seconds(true) + census.boundaries() as f64 * figures.step_round_trip;
+        let call = seismic::measure::pricing::call_seconds(kind, &figures.rates, rows, 1, depth).unwrap();
+        let composed = figures.composition.clone().unwrap() * (call.total() + figures.rates.launch) + figures.step_seconds(true) + census.boundaries() as f64 * figures.step_round_trip;
         close(launch(demand, costs, rows.try_into().unwrap(), depth).unwrap(), composed);
         call
     }
 
-    /// One call of the CPU backend's dense expansion doing `work`.
+    /// A work-only pricing fixture with one selected dispatch per step.
     fn call(work: Work) -> DecodeDemand {
-        let definition = crate::planning::fixtures::fixture_definition();
-        let manifest = crate::planning::fixtures::fixture_manifest(&definition);
-        let load = crate::ModelLoadPlan::derive(
-            &manifest,
-            &definition,
-            crate::ComponentSelection {
-                head: false,
-                vision: false,
-            },
-            seismic::Layout::Rows8,
-            crate::PlannedMethod::Plain,
-            crate::planning::fixtures::LIMITS,
-        )
-        .unwrap();
-        let declarations: Declarations = crate::assessment::demand::tests::declarations(
-            &definition,
-            &load,
-            KvCodec::Dense,
-            seismic::BackendName::Cpu,
-        )
-        .unwrap();
-        let launches = declarations
-            .launches(
-                Kernel::of::<magnitude_kernels::dense_expand::Entry>(),
-                seismic::OperandRecipe::Rounded,
-                &[],
-                &[],
-                &[],
-            )
-            .unwrap();
+        let launches = Launches::for_classes(magnitude_kernels::entries::constants::VERIFY_ROWS, [u64::MAX], |_| {
+            Ok(magnitude_cost_model::census::StepLaunches { total: 1, routed: Default::default() })
+        });
         DecodeDemand {
-            calls: vec![Call { launches, work, layer: None }],
+            calls: vec![Call { kernel: Kernel::named("dense_expand"), work, layer: None }],
+            launches,
             boundaries: 0,
         }
     }
@@ -248,7 +184,10 @@ mod tests {
     }
 
     fn only(step: LaunchSeconds) -> CallSeconds {
-        let [call] = step.calls[..] else {
+        let seismic::measure::pricing::DevicePrice::Forecast { calls, .. } = step.device else {
+            panic!("uncomposed call fixture");
+        };
+        let [call] = calls[..] else {
             panic!("one call");
         };
         assert_eq!(call.multiplicity, 1);
@@ -284,7 +223,7 @@ mod tests {
         assert_eq!(call.compute, 8e9 / 20e12);
         assert_eq!(
             step.total(),
-            1.2 * (4e9 / 300e9 + call.launches as f64 * 5e-6) + 50e-6
+            1.2 * (4e9 / 300e9 + demand.launches.at(1).unwrap().launches() as f64 * 5e-6) + 50e-6
         );
     }
 
@@ -300,8 +239,8 @@ mod tests {
         let call = only(step(&demand, &costs, true, 8, 1_000).unwrap());
         assert!(call.compute_bound());
         assert_eq!(call.compute, 8.0 * 8e9 / 2e12);
-        assert_eq!(call.total(), call.compute + call.launch);
-        assert!(step(&demand, &costs, true, magnitude_kernels::constants::VERIFY_ROWS + 1, 1_000).is_err());
+        assert_eq!(call.total(), call.compute);
+        assert!(step(&demand, &costs, true, magnitude_kernels::entries::constants::VERIFY_ROWS + 1, 1_000).is_err());
         assert!(step(&demand, &costs, true, 0, 1_000).is_err());
     }
 
@@ -316,15 +255,15 @@ mod tests {
         let projected = prefill(&projection, &costs, 512, 1_000);
         assert_eq!(projected.bytes, 4e9 / 300e9);
         assert_eq!(projected.compute, 512.0 * 8e9 / 20e12);
-        assert_eq!(projected.launches, 1);
+        assert_eq!(projection.launches.at(512).unwrap().launches(), 1);
         assert_eq!(launch(&projection, &costs, 8, 1_000).unwrap(), step(&projection, &costs, true, 8, 1_000).unwrap().total());
         let attention = call(Work {
-            history: Some(HistoryRead { layout: Some(layout_of(KvCodec::Dense)), bytes_per_token: 1024, flops_per_token: 4096, window: None }),
+            history: Some(HistoryRead::dense(layout_of(KvCodec::Dense), 1024, 4096, None)),
             ..Work::default()
         });
         let attended = prefill(&attention, &costs, 512, 1_000);
         close(attended.bytes, 1_000.0 * 1024.0 / 200e9);
-        assert_eq!(attended.compute, 512.0 * 1_000.0 * 4096.0 / 20e12);
+        assert_eq!(attended.compute, (489.0 + 1_000.0) * 256.0 * 4096.0 / 20e12);
     }
 
     /// Each byte class is priced at its own rate: weights and rows at the
@@ -347,12 +286,7 @@ mod tests {
                 bytes: 3_000_000,
             }],
             upload_row_bytes: 2_000_000,
-            history: Some(HistoryRead {
-                layout: Some(layout_of(KvCodec::Dense)),
-                bytes_per_token: 1_000_000,
-                flops_per_token: 0,
-                window: None,
-            }),
+            history: Some(HistoryRead::dense(layout_of(KvCodec::Dense), 1_000_000, 0, None)),
             ..Work::default()
         };
         let demand = call(work);
@@ -401,7 +335,7 @@ mod tests {
     fn routed_calls_read_the_union_of_their_rows_choices() {
         let costs = crate::assessment::fixtures::costs();
         let demand = call(Work {
-            experts: Some(Experts {
+            experts: Some(RoutedSlabs {
                 experts: 256,
                 selected: 8,
                 slab_bytes: vec![Bytes {
@@ -434,12 +368,7 @@ mod tests {
     fn windowed_history_stops_growing_at_its_window() {
         let costs = crate::assessment::fixtures::costs();
         let demand = call(Work {
-            history: Some(HistoryRead {
-                layout: Some(layout_of(KvCodec::Dense)),
-                bytes_per_token: 1024,
-                flops_per_token: 4096,
-                window: Some(4_096),
-            }),
+            history: Some(HistoryRead::dense(layout_of(KvCodec::Dense), 1024, 4096, Some(4_096))),
             ..Work::default()
         });
                 let at =
@@ -504,126 +433,39 @@ mod tests {
         assert_eq!(bytes(1), 3e6 / 300e9);
     }
 
-    /// A format whose pilot could not be read is priced at the activation
-    /// dtype's rate along the same route and its throughput: the estimate
-    /// is made, from the figures that are.
     #[test]
-    fn a_format_without_a_pilot_is_priced_at_the_activation_dtypes_figures() {
+    fn a_pilot_cannot_replace_a_sustained_read_or_matrix_measurement() {
         let mut costs = crate::assessment::fixtures::costs();
-        costs.first.activation.bytes_per_second.value = 150e9;
-        // Slower than the fixture's decode_line at one row (~1.79 TFLOP/s) so the decode
-        // step prices arithmetic at the activation dtype's matrix throughput.
-        costs.activation_matrix.as_mut().unwrap().flops.value = 1e12;
-        costs.first
-            .formats
-            .retain(|(format, _)| *format != Element::f32());
-        costs
-            .matrices
-            .retain(|(format, _)| *format != Element::f32());
+        let format = format_of(Element::f32());
         let demand = call(Work {
-            weights: vec![Bytes {
-                format: format_of(Element::f32()),
-                bytes: 3_000_000,
-            }],
-            row_flops: vec![Flops {
-                format: format_of(Element::f32()),
-                flops: 4_000_000,
-            }],
+            weights: vec![Bytes { format, bytes: 3_000_000 }],
+            row_flops: vec![Flops { format, flops: 4_000_000 }],
             ..Work::default()
         });
-        let call = only(step(&demand, &costs, true, 1, 1).unwrap());
-        assert_eq!(call.bytes, 3e6 / 150e9);
-        assert_eq!(call.compute, 4e6 / 1e12);
+        let measured = step(&demand, &costs, true, 1, 1).unwrap();
+        let index = costs.first.formats.iter().position(|(read, _)| *read == Element::f32()).unwrap();
+        let stream = costs.first.formats[index].1.streamed.take().unwrap();
+        assert!(matches!(step(&demand, &costs, true, 1, 1),
+            Err(PriceError::WeightRate { format: missing, .. }) if missing == format));
+        costs.first.formats[index].1.streamed = Some(stream);
+        let matrix = costs.matrices.iter().position(|(read, _)| *read == Element::f32()).unwrap();
+        let rate = costs.matrices.remove(matrix);
+        assert!(matches!(step(&demand, &costs, true, 1, 1),
+            Err(PriceError::MatrixRate(missing)) if missing == format));
+        costs.matrices.push(rate);
+        assert_eq!(step(&demand, &costs, true, 1, 1).unwrap(), measured);
     }
 
-    /// Until a job reads a format's streaming rate and throughput, its
-    /// pilot prices them: its bytes at the slower of its pilot's rate and
-    /// the activation dtype's streaming one, and its arithmetic at its pilot's
-    /// one-row rate scaled by `activation_matrix / one_row_flops(bf16)`
-    /// (capped at `activation_matrix`), or unscaled when `activation_matrix`
-    /// is absent.
     #[test]
-    fn a_format_read_only_by_its_pilot_is_priced_from_it() {
+    fn missing_decode_slope_affects_only_multirow_arithmetic() {
         let mut costs = crate::assessment::fixtures::costs();
-        costs.first.activation.bytes_per_second.value = 150e9;
         costs.decode_line = None;
-        costs
-            .matrices
-            .retain(|(format, _)| *format != Element::f32());
         let demand = call(Work {
-            weights: vec![Bytes {
-                format: format_of(Element::f32()),
-                bytes: 3_000_000,
-            }],
-            row_flops: vec![Flops {
-                format: format_of(Element::f32()),
-                flops: 4_000_000,
-            }],
+            row_flops: vec![Flops { format: format(), flops: 1_000_000 }],
             ..Work::default()
         });
-        let priced = |pilot: f64, costs: &mut ExecutorCosts| {
-            let (_, rates) = costs.first
-                .formats
-                .iter_mut()
-                .find(|(format, _)| *format == Element::f32())
-                .unwrap();
-            rates.streamed = None;
-            rates.pilot.bytes_per_second.value = pilot;
-            only(step(&demand, costs, true, 1, 1).unwrap())
-        };
-        // A pilot faster than memory streams: memory bounds the rate.
-        assert_eq!(priced(400e9, &mut costs).bytes, 3e6 / 150e9);
-        // With activation_matrix measured (GPU ratio), pilot FLOPs scale by
-        // activation_matrix / one_row_flops(bf16), capped at activation_matrix.
-        let activation_matrix = costs.activation_matrix.as_ref().unwrap().flops.value;
-        let expected_scaled_flops = (50e9 * (activation_matrix / 150e9)).min(activation_matrix);
-        let slow_scaled = priced(100e9, &mut costs);
-        assert_eq!(slow_scaled.bytes, 3e6 / 100e9);
-        assert_eq!(slow_scaled.compute, 4e6 / expected_scaled_flops);
-        // Without activation_matrix (or CPU ratio = 1): its arithmetic bounds
-        // it at its pilot's one-row rate (f32's 4-byte weights = 0.5 FLOP/byte).
-        costs.activation_matrix = None;
-        let slow = priced(100e9, &mut costs);
-        assert_eq!(slow.bytes, 3e6 / 100e9);
-        assert_eq!(slow.compute, 4e6 / 50e9);
-    }
-
-    /// Costs holding the probe alone of the figures others price from price
-    /// every demand from it: weights and rows at its rate, arithmetic at its
-    /// one-row FLOP rate, and history at its rate with no fixed cost.
-    #[test]
-    fn the_probe_alone_prices_every_demand() {
-        let mut costs = crate::assessment::fixtures::costs();
-        costs.first.activation.bytes_per_second.value = 150e9;
-        costs.first.formats.clear();
-        costs.matrices.clear();
-        costs.activation_matrix = None;
-        costs.decode_line = None;
-        costs.dense = HistoryCosts::new(KvCodec::Dense, Vec::new()).unwrap();
-        let demand = call(Work {
-            weights: vec![Bytes {
-                format: format_of(Element::f32()),
-                bytes: 3_000_000,
-            }],
-            row_flops: vec![Flops {
-                format: format_of(Element::f32()),
-                flops: 4_000_000,
-            }],
-            history: Some(HistoryRead {
-                layout: Some(layout_of(KvCodec::Dense)),
-                bytes_per_token: 1_000,
-                flops_per_token: 0,
-                window: None,
-            }),
-            ..Work::default()
-        });
-        let step = step(&demand, &costs, true, 1, 1_000).unwrap();
-        let call = only(step);
-        assert_eq!(call.fixed, 0.);
-        close(call.bytes, (3e6 + 1e6) / 150e9);
-        // bf16's 2-byte weights: a FLOP per byte at one row, two per
-        // weight.
-        close(call.compute, 4e6 / 150e9);
+        assert!(step(&demand, &costs, true, 1, 1).is_ok());
+        assert_eq!(step(&demand, &costs, true, 2, 1), Err(PriceError::DecodeLine));
     }
 
     /// History no native attention entry reads is no load's: its demand
@@ -632,12 +474,7 @@ mod tests {
     fn history_no_entry_reads_is_a_demand_failure() {
         let costs = crate::assessment::fixtures::costs();
         let rotated = Work {
-            history: Some(HistoryRead {
-                layout: Some(layout_of(KvCodec::RotatedK4V4)),
-                bytes_per_token: 1,
-                flops_per_token: 0,
-                window: None,
-            }),
+            history: Some(HistoryRead::dense(layout_of(KvCodec::RotatedK4V4), 1, 0, None)),
             ..Work::default()
         };
         assert!(matches!(

@@ -477,6 +477,19 @@ impl PublicationSender {
             && !self.receiver_open()
     }
 
+    /// Serialize a prepared physical state advance with receiver withdrawal.
+    /// Return the untouched advance for rollback if withdrawal won. The
+    /// callback must only install the prepared prefix, with no device wait,
+    /// publication, or wake on this queue. Later output still needs credit.
+    pub fn commit_if_open<T, R>(&mut self, advance: T, commit: impl FnOnce(T) -> R) -> Result<R, T> {
+        let state = self.shared.state.lock().unwrap();
+        if matches!(state.channel, ChannelState::Open(_)) {
+            Ok(commit(advance))
+        } else {
+            Err(advance)
+        }
+    }
+
     pub fn receiver_open(&self) -> bool {
         !matches!(
             self.shared.state.lock().unwrap().channel,
@@ -839,6 +852,24 @@ mod tests {
         let wakes = wakes.lock().unwrap();
         assert_eq!(wakes.len(), 1);
         assert_eq!(wakes[0].kind(), PublicationWakeKind::Cancelled);
+    }
+
+    #[test]
+    fn withdrawal_serializes_with_prefix_commit_and_prevents_late_output() {
+        let (mut sender, receiver) = PublicationQueue::bounded(1, |_| {}).unwrap();
+        let queue = Arc::clone(&sender.shared);
+        // Both receiver withdrawal and prefix commit must hold this lock.
+        // A check followed by an unlocked commit fails deterministically.
+        assert_eq!(sender.commit_if_open(1, |prefix| {
+            assert!(matches!(queue.state.try_lock(), Err(std::sync::TryLockError::WouldBlock)));
+            prefix
+        }), Ok(1));
+        drop(receiver);
+        assert_eq!(sender.commit_if_open(2, |_| -> () { panic!("committed after close") }), Err(2));
+        assert_eq!(
+            sender.try_output(vec![token(0)]),
+            Err((PublishError::ReceiverClosed, vec![token(0)])),
+        );
     }
 
     #[test]

@@ -1,60 +1,32 @@
-//! Decode demand derived directly from `SizingDraft`'s recorded decode-regime
-//! launch census (`TargetFamilySizingCensus` and `ReadoutSizingCensus`), with
-//! zero `.seismicbundle` decoding and zero hand-written per-operator mirrors.
-//!
-//! Each recorded `SizedCall` carries its entry name, compiled `EntryContract`
-//! sizing evaluator (for `Launches::at(rows)`), and tagged weight ports
-//! (`SizedBoundPort::is_weight`). This module maps the ordered decode calls of
-//! entry, per-layer entry, target blocks, and readout into the `DecodeDemand`
-//! consumed by `estimate.rs` and `magnitude_cost_model::Census`.
+//! Logical work of the serving graph. A region may execute several entries or
+//! split one entry over multiple launches. Launch pricing follows the selected
+//! region plan independently of this census.
 
-use super::launches::{Launches, Words};
 use super::AssessmentError;
+use super::launches::{
+    Kernel, Launches, QuoteTarget, routed_nodes, target_inputs, target_launches,
+};
+use crate::operators::compiled::ReadoutHeadStageNodes;
 use crate::operators::streams::{BlockStreams, SinkhornBinding};
-use crate::programs::graph::sizing::{
-    DraftFamilySizingCensus, ReadoutSizingCensus, SizedCall, TargetFamilySizingCensus,
+use crate::programs::decoder::{
+    BlockRecurrentSlots, BlockStageNodes, FfnStageNodes, MixerStageNodes, StepGraphLayout,
+    block_ngram_slots, block_recurrent_slots,
 };
 use crate::{
-    AssessmentGraphResourceBounds, CandidatesBinding, MixerProgramSlot,
-    ModelLoadPlan, PlannedMethod, ResourceCapacity, ResourceLimits, ResourcePlanner,
-    TargetBlockProgramSlot,
+    AssessmentGraphResourceBounds, CandidatesBinding, GraphError, MixerProgramSlot, ModelLoadPlan,
+    PlannedMethod, ResourceCapacity, ResourceLimits, ResourcePlanner, TargetProgramPlan,
+    WeightPlan,
 };
-use magnitude_cost_model::{
-    Census, DraftCensus, DraftMethod, DraftWidthCensus, Kind, LaunchCounts, LayerCall, RoutedCall,
-};
-use magnitude_family_contracts::ModelDefinition;
-use magnitude_kernels as kernels;
+use magnitude_cost_model::{Census, LayerCall, RoutedCall};
+use magnitude_family_contracts::{ModelDefinition, ProgressivePlane, WeightKind, WeightScope};
 use magnitude_state::{HistoryDomainLayout, KvCodec, LayerRef, ModelStateLayout};
-use seismic::measure::pricing::{Bytes, Experts, Flops, Format, HistoryRead, Layout, Work};
-use seismic::{BackendName, Element};
+use seismic::kernel::StepNodeId;
+use seismic::measure::pricing::{Bytes, Flops, Format, HistoryRead, Layout, RoutedSlabs, Work};
+use seismic::{BackendName, Element, PrecisionContract};
 
-/// The words a banked plan's decode is encoded under, its streamed form:
-/// neither whole-resident nor pre-resolved.
-const STREAMED: &Words = &[
-    ("policy", magnitude_kernels::constants::POLICY_WHOLE, false),
-    ("policy", magnitude_kernels::constants::POLICY_RESOLVED, false),
-    ("next_policy", magnitude_kernels::constants::POLICY_WHOLE, false),
-];
-
-/// The words a banked plan's decode is encoded under when held whole-resident:
-/// every layer is whole and resolved, so streaming-only launches are skipped.
-const WHOLE: &Words = &[
-    ("policy", magnitude_kernels::constants::POLICY_WHOLE, true),
-    ("policy", magnitude_kernels::constants::POLICY_RESOLVED, true),
-    ("next_policy", magnitude_kernels::constants::POLICY_WHOLE, true),
-];
-
-/// The launch-condition policy words under which a load's decode or drafter
-/// census is evaluated. Any load backed by an expert bank encodes routed
-/// streaming launch conditions (`policy[POLICY_WHOLE]`,
-/// `policy[POLICY_RESOLVED]`, `next_policy[POLICY_WHOLE]`).
-fn policy_words(load: &ModelLoadPlan, resident: bool) -> &'static Words {
-    if load.expert_bank().is_some() {
-        if resident { WHOLE } else { STREAMED }
-    } else {
-        &[]
-    }
-}
+mod draft;
+pub(crate) use draft::draft_demand_direct;
+pub use draft::{DraftDemand, DraftWidthDemand};
 
 /// An amount of one weight format's, summed per format.
 trait PerFormat {
@@ -107,7 +79,7 @@ fn add<T: PerFormat>(into: &mut Vec<T>, mut item: T) -> Result<(), AssessmentErr
 /// that layer's ([`LayerCall`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Call {
-    pub launches: Launches,
+    pub kernel: Kernel,
     pub work: Work,
     pub layer: Option<LayerCall>,
 }
@@ -116,6 +88,7 @@ pub struct Call {
 #[derive(Clone, Debug, PartialEq)]
 pub struct DecodeDemand {
     pub calls: Vec<Call>,
+    pub launches: Launches,
     /// The submissions the step's calls end beyond its own: its streamed
     /// layers' parks and publications where the backend's parks are
     /// submission boundaries, each a submit and a wait beside device time.
@@ -123,43 +96,17 @@ pub struct DecodeDemand {
 }
 
 impl DecodeDemand {
-    /// The step's census ([`Census`]): each call's work, and its launches at
-    /// each decode row count as its entry's declaration counts them, each
-    /// entry's counted once; at a count its declaration gives no one count
-    /// of, why, which prices only a launch of those rows. A streamed layer's
-    /// routed calls carry its routed kind (`ExpertBankPlan::routed_kinds`),
-    /// the numbering its routed passes are priced by.
+    /// Clone the shared, class-lazy dispatch quotes with the work census.
     pub fn census(&self) -> Census {
-        let mut counted = Vec::<(&Launches, LaunchCounts)>::new();
-        let mut calls = Vec::with_capacity(self.calls.len());
-        for call in &self.calls {
-            let launches = match counted.iter().find(|(launches, _)| **launches == call.launches) {
-                Some((_, counts)) => counts.clone(),
-                None => {
-                    let counts = LaunchCounts::new(
-                        (1..=DECODE_ROWS)
-                            .map(|rows| call.launches.at(rows).map_err(demand_reason))
-                            .collect(),
-                    );
-                    counted.push((&call.launches, counts.clone()));
-                    counts
-                }
-            };
-            calls.push((
-                Kind {
-                    work: call.work.clone(),
-                    launches,
-                },
-                call.layer,
-            ));
-        }
-        Census::new(calls, self.boundaries, DECODE_ROWS)
+        Census::new(
+            self.calls
+                .iter()
+                .map(|call| (call.work.clone(), call.layer)),
+            self.boundaries,
+            self.launches.clone(),
+        )
     }
 }
-
-/// The rows of a decode step's row classes, beyond which a launch runs its
-/// prefill forms (`VERIFY_ROWS`).
-const DECODE_ROWS: u64 = kernels::constants::VERIFY_ROWS;
 
 /// A weight format as the cost model keys it: its element's storage name.
 pub fn format_of(element: Element) -> Format {
@@ -184,14 +131,6 @@ pub(crate) fn element_of(format: Format) -> Element {
 /// A history layout as the cost model keys it: its codec's identity.
 pub fn layout_of(codec: KvCodec) -> Layout {
     Layout(codec.identity())
-}
-
-/// What a demand failure says, as the cost model names it.
-fn demand_reason(error: AssessmentError) -> String {
-    match error {
-        AssessmentError::Demand(reason) => reason,
-        other => other.to_string(),
-    }
 }
 
 fn demand_error(message: impl Into<String>) -> AssessmentError {
@@ -258,6 +197,11 @@ fn block_component(
     layer: LayerRef,
 ) -> Result<(u64, u64), AssessmentError> {
     for domain in domains {
+        if let HistoryDomainLayout::Shared { source, layers } = domain {
+            if layers.contains(&layer) {
+                return block_component(domains, *source);
+            }
+        }
         if let HistoryDomainLayout::Block { rate, .. } = domain {
             if let Some(row_bytes) = component_row_bytes(domain, layer)? {
                 let rate = u64::try_from(*rate)
@@ -287,782 +231,1031 @@ fn bank_bytes(
         })
 }
 
-/// Per-block metadata needed to attach attention history, routed expert counts,
-/// streamed layer identity, and recurrent state bytes to `SizingDraft`'s
-/// recorded `SizedCall`s.
-struct BlockContext<'a> {
-    index: usize,
-    slot: &'a TargetBlockProgramSlot,
-    routed: Option<(u64, u64)>,
-    streamed_layer: Option<(usize, magnitude_cost_model::RoutedKind)>,
-    recurrent_first: usize,
-    ngram_first: usize,
-    layout: &'a ModelStateLayout,
+fn accumulate(value: &mut u64, increment: u64, what: &str) -> Result<(), AssessmentError> {
+    *value = value
+        .checked_add(increment)
+        .ok_or_else(|| demand_error(format!("{what} overflow")))?;
+    Ok(())
 }
 
-fn block_routed_counts(definition: &ModelDefinition, index: usize) -> Option<(u64, u64)> {
-    let block = definition.decoder.blocks.get(index)?;
-    let sublayer = block.sublayers.get(1)?;
-    let routed = crate::operators::routed::routed_ffn(&sublayer.op)?;
-    Some((routed.experts, routed.selected))
-}
-
-#[derive(Default)]
-struct SeenTwoPass {
-    gate_up_part: bool,
-    down_project: bool,
-}
-
-fn call_from_sized(
-    sized: &SizedCall,
-    words: &'static Words,
-    vocabulary: u64,
-    block: Option<&BlockContext<'_>>,
-    seen: &mut SeenTwoPass,
-) -> Result<Call, AssessmentError> {
-    let launches = Launches::from_sized_call(sized, words);
-
-    // A streamed layer runs `routed_gate_up_part` / `routed_up_part` and
-    // `routed_down_project` twice around `routed_land`: the early pass owns
-    // the expert slab work and routed layer tag; the late pass carries only
-    // its launch count.
-    if matches!(sized.entry, "routed_gate_up_part" | "routed_up_part") {
-        if seen.gate_up_part {
-            return Ok(Call {
-                launches,
-                work: Work::default(),
-                layer: None,
-            });
-        }
-        seen.gate_up_part = true;
-    }
-    if sized.entry == "routed_down_project" {
-        if seen.down_project {
-            return Ok(Call {
-                launches,
-                work: Work::default(),
-                layer: None,
-            });
-        }
-        seen.down_project = true;
-    }
-
-    let layer = block
-        .and_then(|ctx| ctx.streamed_layer)
-        .and_then(|(layer, kind)| match sized.entry {
-            "routed_gate_up"
-            | "routed_gate_up_part"
-            | "routed_up"
-            | "routed_up_part"
-            | "routed_output"
-            | "routed_output_project"
-            | "routed_down"
-            | "routed_down_project" => Some(LayerCall::Routed(RoutedCall { kind, layer })),
-            _ => None,
-        });
-
-    let mut work = Work::default();
-    let dim = |name: &str| -> Result<u64, AssessmentError> {
-        sized
-            .dimensions
-            .iter()
-            .find(|(n, _)| n == name)
-            .map(|(_, v)| *v)
-            .ok_or_else(|| demand_error(format!("`{}` missing dimension `{name}`", sized.entry)))
+/// A table access pays for the gathered rows. A host-fed import additionally
+/// transfers those rows in the upload representation.
+fn add_table_rows(work: &mut Work, weight: &WeightPlan, rows: u64) -> Result<(), AssessmentError> {
+    let row = |element: Element| {
+        element
+            .canonical_byte_len(&[1, weight.table_width()])
+            .map_err(|error| demand_error(format!("{:?} row: {error}", weight.role)))
     };
-
-    // 1. Weights, expert slabs, and row lookups from tagged weight ports.
-    let is_routed_block = block.and_then(|ctx| ctx.routed).is_some();
-    let mut expert_slab_bytes = Vec::new();
-    let mut expert_slab_flops = Vec::new();
-    for port in sized.bound_ports.iter().filter(|port| port.is_weight) {
-        if sized.entry == "embedding_rows" {
-            if let Some(&rows) = port.extents.first().filter(|&&r| r > 0) {
-                work.row_bytes = work
-                    .row_bytes
-                    .checked_add(port.bytes / rows)
-                    .ok_or_else(|| demand_error("embedding row bytes overflow"))?;
-            }
-            continue;
-        }
-        if sized.entry == "stored_rows" {
-            let width = *port.extents.last().unwrap_or(&0);
-            let row = port
-                .element
-                .canonical_byte_len(&[1, width])
-                .map_err(|error| demand_error(format!("stored_rows table: {error}")))?;
-            let heads = block
-                .and_then(|ctx| ctx.slot.ngram())
-                .map_or(1, |binding| binding.heads());
-            work.row_bytes = work
-                .row_bytes
-                .checked_add(product(row, heads, "stored row bytes")?)
-                .ok_or_else(|| demand_error("stored row bytes overflow"))?;
-            continue;
-        }
-        if sized.entry == "per_layer_inputs" {
-            continue;
-        }
-        if port.extents.len() == 3 && is_routed_block {
-            let [_, n, k] = port.extents[..] else {
-                unreachable!()
-            };
-            let slab_bytes = port
-                .element
-                .canonical_byte_len(&[1, n, k])
-                .map_err(|error| demand_error(format!("expert slab: {error}")))?;
-            add(
-                &mut expert_slab_bytes,
-                Bytes {
-                    format: format_of(port.element),
-                    bytes: slab_bytes,
-                },
-            )?;
-            add(
-                &mut expert_slab_flops,
-                Flops {
-                    format: format_of(port.element),
-                    flops: product(
-                        2,
-                        product(n, k, "expert slab elements")?,
-                        "expert slab FLOPs",
-                    )?,
-                },
-            )?;
-        } else if port.extents.len() == 2
-            && is_routed_block
-            && matches!(sized.entry, "routed_expert_norm" | "routed_down_norm_combine")
-        {
-            let [_, h] = port.extents[..] else {
-                unreachable!()
-            };
-            let slab_bytes = port
-                .element
-                .canonical_byte_len(&[1, h])
-                .map_err(|error| demand_error(format!("expert norm slab: {error}")))?;
-            add(
-                &mut expert_slab_bytes,
-                Bytes {
-                    format: format_of(port.element),
-                    bytes: slab_bytes,
-                },
-            )?;
-        } else {
-            add(
-                &mut work.weights,
-                Bytes {
-                    format: format_of(port.element),
-                    bytes: port.bytes,
-                },
-            )?;
-            if port.extents.len() >= 2 {
-                let elems = crate::planning::elements(&port.extents)
-                    .ok_or_else(|| demand_error("weight matrix elements overflow"))?;
-                add(
-                    &mut work.row_flops,
-                    Flops {
-                        format: format_of(port.element),
-                        flops: product(elems, 2, "matmul FLOPs")?,
-                    },
-                )?;
-            }
-        }
+    accumulate(
+        &mut work.row_bytes,
+        product(row(weight.resident)?, rows, "table rows")?,
+        "table bytes",
+    )?;
+    if weight.streamed().is_some() && !weight.stored_in_slots() {
+        accumulate(
+            &mut work.upload_row_bytes,
+            product(row(weight.upload)?, rows, "uploaded rows")?,
+            "upload bytes",
+        )?;
     }
+    Ok(())
+}
 
-    if !expert_slab_bytes.is_empty() {
-        let (experts, selected) = block
-            .and_then(|ctx| ctx.routed)
-            .ok_or_else(|| {
-                demand_error(format!(
-                    "routed call `{}` has no routed block geometry",
-                    sized.entry
-                ))
-            })?;
-        work.experts = Some(Experts {
-            experts,
-            selected,
-            slab_bytes: expert_slab_bytes,
-            slab_flops: expert_slab_flops,
-        });
+/// The leading axis of every routed port indexes an expert. The backing
+/// store may hold only a subset, so charge a record in the selected format
+/// independently of the number of physical slots.
+fn add_expert(
+    work: &mut Work,
+    element: Element,
+    shape: &[u64],
+    matmul: bool,
+    scale: Option<&crate::WeightScalePlan>,
+    (experts, selected): (u64, u64),
+) -> Result<(), AssessmentError> {
+    let (_, record) = shape
+        .split_first()
+        .ok_or_else(|| demand_error("expert weight has no record axis"))?;
+    let mut slab = vec![1];
+    slab.extend_from_slice(record);
+    let bytes = element
+        .canonical_byte_len(&slab)
+        .map_err(|error| demand_error(format!("expert record: {error}")))?;
+    let slabs = work.experts.get_or_insert_with(|| RoutedSlabs {
+        experts,
+        selected,
+        slab_bytes: vec![],
+        slab_flops: vec![],
+    });
+    if (slabs.experts, slabs.selected) != (experts, selected) {
+        return Err(demand_error("one call mixes two routed domains"));
     }
+    let format = format_of(element);
+    add(&mut slabs.slab_bytes, Bytes { format, bytes })?;
+    if let Some(scale) = scale {
+        let bytes = scale
+            .resident_bytes
+            .checked_div(scale.extent)
+            .ok_or_else(|| demand_error("empty expert scale"))?;
+        add(
+            &mut slabs.slab_bytes,
+            Bytes {
+                format: format_of(Element::f32()),
+                bytes,
+            },
+        )?;
+    }
+    if matmul {
+        let elements = crate::planning::elements(record)
+            .ok_or_else(|| demand_error("expert matrix overflow"))?;
+        add(
+            &mut slabs.slab_flops,
+            Flops {
+                format,
+                flops: product(2, elements, "expert FLOPs")?,
+            },
+        )?;
+    }
+    Ok(())
+}
 
-    // 2. Host-uploaded table conversions, per-layer entry, sampling, and stream row traffic.
-    match sized.entry {
-        "import_dense" | "repack_weight" => {
-            if let Some(port) = sized.bound_ports.iter().find(|port| port.is_upload) {
-                let k = dim("K")?;
-                let n = dim("N")?;
-                if n == 0 {
-                    return Err(demand_error(format!(
-                        "`{}` uploaded table port has zero rows",
-                        sized.entry
-                    )));
-                }
-                let row = port
-                    .element
-                    .canonical_byte_len(&[1, k])
-                    .map_err(|error| demand_error(format!("uploaded table row: {error}")))?;
-                work.row_bytes = work
-                    .row_bytes
-                    .checked_add(row)
-                    .ok_or_else(|| demand_error("uploaded table row bytes overflow"))?;
-                work.upload_row_bytes = work
-                    .upload_row_bytes
-                    .checked_add(port.bytes / n)
-                    .ok_or_else(|| demand_error("upload row bytes overflow"))?;
-            } else if sized.entry == "import_dense" && block.is_none() {
-                let k = dim("K")?;
-                work.row_bytes = work
-                    .row_bytes
-                    .checked_add(product(k, 4, "import dense row bytes")?)
-                    .ok_or_else(|| demand_error("import dense row bytes overflow"))?;
-            }
-        }
-        "per_layer_inputs" => {
-            let channels = product(dim("L")?, dim("P")?, "per-layer channels")?;
-            work.row_bytes = work
-                .row_bytes
-                .checked_add(product(channels, 4, "per-layer inputs row bytes")?)
-                .ok_or_else(|| demand_error("per-layer inputs row bytes overflow"))?;
-        }
-        "conditioning_overlay" => {
-            let d = dim("D")?;
-            work.row_bytes = work
-                .row_bytes
-                .checked_add(product(d, 4, "conditioning overlay row bytes")?)
-                .ok_or_else(|| demand_error("conditioning overlay row bytes overflow"))?;
-        }
-        "sample_rows" => {
-            work.row_bytes = work
-                .row_bytes
-                .checked_add(product(vocabulary, 4, "logits bytes")?)
-                .ok_or_else(|| demand_error("logits bytes overflow"))?;
-        }
-        "stream_collapse" => {
-            let s = dim("S")?;
-            let h = dim("H")?;
-            let sh = product(s, h, "stream collapse elements")?;
-            let elems = sh
-                .checked_add(h)
-                .ok_or_else(|| demand_error("stream collapse elements overflow"))?;
-            work.row_bytes = work
-                .row_bytes
-                .checked_add(product(elems, 4, "stream collapse bytes")?)
-                .ok_or_else(|| demand_error("stream collapse bytes overflow"))?;
-        }
-        "stream_join" => {
-            let s = dim("SN")?;
-            let h = dim("H")?;
-            let sh = product(s, h, "stream join elements")?;
-            let two_sh = product(2, sh, "stream join elements")?;
-            let elems = two_sh
-                .checked_add(h)
-                .ok_or_else(|| demand_error("stream join elements overflow"))?;
-            work.row_bytes = work
-                .row_bytes
-                .checked_add(product(elems, 4, "stream join bytes")?)
-                .ok_or_else(|| demand_error("stream join bytes overflow"))?;
+/// Charge only contracting roles as matrix work. Tables, normalization,
+/// biases and per-expert scales can also have rank two.
+fn contracts(kind: WeightKind) -> bool {
+    use WeightKind::*;
+    matches!(
+        kind,
+        Query
+            | QueryGate
+            | QueryDown
+            | QueryKeys
+            | AttentionGate
+            | Key
+            | Value
+            | RelativeQuery
+            | MessageController { .. }
+            | KeyShortConvDynamic
+            | ValueShortConvDynamic
+            | AttentionOutput
+            | AttentionOutputGrouped
+            | PooledProjection
+            | PooledGate
+            | IndexerQuery
+            | IndexerKey
+            | IndexerKeyGate
+            | IndexerHeadWeights
+            | RecurrentQueryKeyValue
+            | RecurrentGate
+            | RecurrentGateUp
+            | RecurrentAlpha
+            | RecurrentAlphaUp
+            | RecurrentBeta
+            | RecurrentOutput
+            | ShortConvInputGate
+            | ShortConvValue
+            | ShortConvOutputGate
+            | StateSpaceProjection
+            | DenseGate
+            | DenseUp
+            | DenseDown
+            | Router
+            | SharedRouter
+            | ExpertGate
+            | ExpertUp
+            | ExpertDown
+            | LatentDown
+            | LatentUp
+            | SharedGate
+            | SharedUp
+            | SharedDown
+            | PerLayerGate
+            | PerLayerModelProjection
+            | PerLayerProjection
+            | NGramKey
+            | NGramValue
+            | NGramGate
+            | Output
+            | OutputCentroids
+            | DraftOutput
+            | HyperConnectionDown
+            | HyperConnectionUp
+            | HyperConnectionInject
+            | HyperConnectionFunction
+            | HeadCombine
+            | HeadInputProjection
+            | HeadChainProjection
+            | DraftFusion
+            | DraftContextKey
+            | DraftContextValue
+            | MarkovProjection
+            | MarkovRnnWeight
+            | MarkovHiddenOutWeight
+            | ConfidenceWeight
+            | ConvolutionProjection
+            | SelectorHidden
+    )
+}
+
+pub(super) fn add_weight(
+    work: &mut Work,
+    weight: &WeightPlan,
+    routed: Option<(u64, u64)>,
+) -> Result<(), AssessmentError> {
+    use WeightKind::*;
+    let kind = weight.role.kind;
+    match kind {
+        Embedding | PerLayerTable | MarkovEmbedding | DraftMaskEmbedding | SelectorPredecessor
+        | SelectorSuccessor => return add_table_rows(work, weight, 1),
+        ExpertGate | ExpertUp | ExpertDown | ExpertOutputNorm | ExpertScale => {
+            let domain =
+                routed.ok_or_else(|| demand_error(format!("{kind:?} without routed geometry")))?;
+            return add_expert(
+                work,
+                weight.resident,
+                &weight.shape,
+                contracts(kind),
+                weight.scale.as_ref(),
+                domain,
+            );
         }
         _ => {}
     }
+    add_weight_read(work, weight, &weight.shape, weight.resident_bytes)
+}
 
-    // 3. Per-block history reads and recurrent state advances.
-    if let Some(ctx) = block {
-        match sized.entry {
-            "attention_decode"
-            | "attention_prefill"
-            | "attention_decode_k8v4"
-            | "attention_rel_bias" => {
-                if let MixerProgramSlot::Attention(binding) = ctx.slot.mixer() {
-                    let layer = u32::try_from(ctx.index)
-                        .map_err(|_| demand_error("block index exceeds u32"))?;
-                    let (row_bytes, window) =
-                        history_read(&ctx.layout.target_history, LayerRef::Target(layer))?;
-                    let widths = binding.shape.widths;
-                    let flops_per_token = 2 * widths.kv_heads * widths.group * (2 * widths.width);
-                    let history_layout = if sized.entry == "attention_decode_k8v4" {
-                        KvCodec::AffineK8V4
-                    } else {
-                        KvCodec::Dense
-                    };
-                    let window = match binding.selection {
-                        None => window,
-                        Some(sel) => {
-                            let selected = product(
-                                sel.indexer.top + 1,
-                                sel.shape.block,
-                                "selected tokens",
-                            )?;
-                            Some(window.map_or(selected, |w| w.min(selected)))
-                        }
-                    };
-                    work.history = Some(HistoryRead {
-                        layout: Some(layout_of(history_layout)),
-                        bytes_per_token: row_bytes,
-                        flops_per_token,
-                        window,
-                    });
-                }
+/// Charge the projected view, including any accumulator-scale buffer.
+fn add_weight_read(
+    work: &mut Work,
+    weight: &WeightPlan,
+    shape: &[u64],
+    bytes: u64,
+) -> Result<(), AssessmentError> {
+    let format = format_of(weight.resident);
+    add(&mut work.weights, Bytes { format, bytes })?;
+    if let Some(scale) = &weight.scale {
+        add(
+            &mut work.weights,
+            Bytes {
+                format: format_of(Element::f32()),
+                bytes: scale.resident_bytes,
+            },
+        )?;
+    }
+    if contracts(weight.role.kind) || weight.role.kind == WeightKind::AttentionSinks && shape.len() == 2 {
+        add_projection(work, format, shape)?;
+    }
+    Ok(())
+}
+
+fn add_projection(work: &mut Work, format: Format, shape: &[u64]) -> Result<(), AssessmentError> {
+    let elements =
+        crate::planning::elements(shape).ok_or_else(|| demand_error("matrix size overflow"))?;
+    add(
+        &mut work.row_flops,
+        Flops {
+            format,
+            flops: product(2, elements, "matmul FLOPs")?,
+        },
+    )
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DecodeGraph {
+    layout: StepGraphLayout,
+    entries: Vec<Kernel>,
+}
+
+/// Both execution forms are built from the same logical step as serving.
+/// A bank placement may switch from streamed to resident after assessment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TargetCensus {
+    limits: ResourceLimits,
+    backend: BackendName,
+    pub(crate) precision: PrecisionContract,
+    graph: DecodeGraph,
+    resident: Option<DecodeGraph>,
+}
+
+impl TargetCensus {
+    pub(crate) fn derive(
+        definition: &ModelDefinition,
+        load: &ModelLoadPlan,
+        plan: &TargetProgramPlan,
+        limits: ResourceLimits,
+        backend: BackendName,
+        precision: PrecisionContract,
+    ) -> Result<Self, GraphError> {
+        // The alternative placement affects demand estimates only. It has no
+        // authority to add unselected programs to the load's inventory.
+        let build = |resident| -> Result<DecodeGraph, GraphError> {
+            let plan = plan.clone().with_expert_residency(resident);
+            let inputs = target_inputs(
+                &definition.decoder,
+                &plan,
+                load,
+                limits,
+                1,
+                &precision,
+            )
+            .map_err(GraphError::Invalid)?;
+            let entries = inputs
+                .regions
+                .entry_specs
+                .iter()
+                .map(|region| Kernel::named(&region.entry_name))
+                .collect();
+            Ok(DecodeGraph {
+                layout: inputs.layout,
+                entries,
+            })
+        };
+        let graph = build(false)?;
+        let resident = plan
+            .blocks()
+            .iter()
+            .any(|block| block.bank().is_some())
+            .then(|| build(true))
+            .transpose()?;
+        Ok(Self {
+            limits,
+            backend,
+            precision,
+            graph,
+            resident,
+        })
+    }
+}
+
+fn mixer_projection(nodes: MixerStageNodes) -> StepNodeId {
+    match nodes {
+        MixerStageNodes::BlockAttention(n) => n.query,
+        MixerStageNodes::Attention(n) => n.project,
+        MixerStageNodes::Recurrent(n) => n.project,
+        MixerStageNodes::StateSpace(n) => n.project,
+        MixerStageNodes::ShortConv(n) => n.project,
+    }
+}
+
+/// Resolve an input's consumer by its model role and typed stage handles.
+/// In particular a rank-three nonexpert projection stays a whole weight.
+fn block_consumer(
+    block: &BlockStageNodes,
+    kind: WeightKind,
+    sublayer: u32,
+    branch: Option<u32>,
+) -> Option<StepNodeId> {
+    use WeightKind::*;
+    let mixer = block.mixer;
+    if let MixerStageNodes::BlockAttention(n) = mixer {
+        use magnitude_family_contracts::{BlockAttentionStream, MessageControllerPart};
+        let streams = if sublayer == 0 { n.input } else { n.ffn_input };
+        let stream = |s| streams[match s {
+            BlockAttentionStream::Shared | BlockAttentionStream::Query => 0,
+            BlockAttentionStream::Key => 1,
+            BlockAttentionStream::Value => 2,
+        }];
+        match kind {
+            BlockAttentionQuery(s) => return stream(s)?.mix,
+            BlockAttentionInputNorm(s) => return stream(s)?.norm,
+            CrossPassQuery(s) => return Some(stream(s)?.controller?.message),
+            MessageController { stream: s, part } => {
+                let c = stream(s)?.controller?;
+                return Some(match part {
+                    MessageControllerPart::Down => c.down,
+                    MessageControllerPart::Gain => c.gain,
+                    MessageControllerPart::Forget => c.forget,
+                });
             }
-            "indexer_score" | "rows_topk" | "candidate_blocks" => {
-                if let MixerProgramSlot::Attention(binding) = ctx.slot.mixer() {
-                    if let Some(sel) = binding.selection {
-                        let layer = u32::try_from(ctx.index)
-                            .map_err(|_| demand_error("block index exceeds u32"))?;
-                        let keys = LayerRef::IndexKeys {
-                            block: layer,
-                            part: 0,
-                        };
-                        let (key_row, rate) =
-                            block_component(&ctx.layout.target_history, keys)?;
-                        let window = match sel.indexer.candidates {
-                            CandidatesBinding::All | CandidatesBinding::Produce(_) => None,
-                            CandidatesBinding::Restrict(pool) => {
-                                Some(product(pool.units(), rate, "candidate pool tokens")?)
-                            }
-                        };
-                        work.history = match sized.entry {
-                            "indexer_score" => {
-                                let score = product(
-                                    2 * sel.indexer.heads,
-                                    sel.indexer.width,
-                                    "indexer score FLOPs",
-                                )?;
-                                Some(HistoryRead {
-                                    layout: None,
-                                    bytes_per_token: (key_row + 4).div_ceil(rate),
-                                    flops_per_token: score.div_ceil(rate),
-                                    window,
-                                })
-                            }
-                            "rows_topk" => Some(HistoryRead {
-                                layout: None,
-                                bytes_per_token: 4u64.div_ceil(rate),
-                                flops_per_token: 0,
-                                window,
-                            }),
-                            "candidate_blocks" => {
-                                if let CandidatesBinding::Produce(pool) = sel.indexer.candidates {
-                                    let block_tokens =
-                                        product(pool.block_units, rate, "candidate block tokens")?;
-                                    let block_bytes =
-                                        product(4, pool.block_units, "candidate block bytes")?
-                                            + 4
-                                            + 8;
-                                    Some(HistoryRead {
-                                        layout: None,
-                                        bytes_per_token: block_bytes.div_ceil(block_tokens),
-                                        flops_per_token: 0,
-                                        window: None,
-                                    })
-                                } else {
-                                    None
-                                }
-                            }
-                            _ => None,
-                        };
-                    }
-                }
-            }
-            "state_space_step"
-            | "gated_delta_step"
-            | "gated_delta_step_convolved"
-            | "kimi_delta_step" => {
-                work.sequence_bytes = work
-                    .sequence_bytes
-                    .checked_add(bank_bytes(ctx.layout, ctx.recurrent_first, 3, ctx.index)?)
-                    .ok_or_else(|| demand_error("sequence state bytes overflow"))?;
-            }
-            "short_conv_rows" => {
-                work.sequence_bytes = work
-                    .sequence_bytes
-                    .checked_add(bank_bytes(ctx.layout, ctx.recurrent_first, 1, ctx.index)?)
-                    .ok_or_else(|| demand_error("sequence state bytes overflow"))?;
-            }
-            "ngram_rows" => {
-                if let Some(binding) = ctx.slot.ngram() {
-                    let token_window = ctx.ngram_first + binding.bank_components() - 1;
-                    work.sequence_bytes = work
-                        .sequence_bytes
-                        .checked_add(bank_bytes(ctx.layout, token_window, 1, ctx.index)?)
-                        .ok_or_else(|| demand_error("sequence state bytes overflow"))?;
-                }
-            }
-            "stream_mix_sinkhorn" => {
-                if let Some(BlockStreams::Sinkhorn(binding)) = ctx.slot.block_streams() {
-                    let SinkhornBinding {
-                        hidden,
-                        streams,
-                        mixing,
-                        ..
-                    } = binding;
-                    let sh = product(streams, hidden, "sinkhorn stream elements")?;
-                    let ss = product(streams, streams, "sinkhorn comb elements")?;
-                    let pre = product(binding.carried(), streams, "sinkhorn pre elements")?;
-                    let elems = [sh, hidden, pre, streams, ss]
-                        .into_iter()
-                        .try_fold(0u64, |acc, v| {
-                            acc.checked_add(v)
-                                .ok_or_else(|| demand_error("sinkhorn row elements overflow"))
-                        })?;
-                    work.row_bytes = work
-                        .row_bytes
-                        .checked_add(product(elems, 4, "sinkhorn row bytes")?)
-                        .ok_or_else(|| demand_error("sinkhorn row bytes overflow"))?;
-                    let normalizations = if mixing.iterations == 0 {
-                        0
-                    } else {
-                        product(2, u64::from(mixing.iterations), "sinkhorn normalizations")? - 1
-                    };
-                    let flops = product(
-                        product(normalizations, 2, "sinkhorn flops")?,
-                        ss,
-                        "sinkhorn flops",
-                    )?;
-                    add(
-                        &mut work.row_flops,
-                        Flops {
-                            format: format_of(Element::f32()),
-                            flops,
-                        },
-                    )?;
-                }
-            }
+            PostShortConv if sublayer == 1 => return block.ffn_post,
+            _ if sublayer == 0 => return Some(match kind {
+                InputNorm => n.input[0]?.norm?,
+                Query => n.query,
+                Key => n.key,
+                Value => n.value,
+                KeyShortConv => n.key_conv,
+                ValueShortConv => n.value_conv,
+                KeyShortConvDynamic => n.key_taps?,
+                ValueShortConvDynamic => n.value_taps?,
+                AttentionGate => n.gate,
+                AttentionSinks => n.sinks,
+                RelativeQuery => n.relative,
+                QueryNorm | RelativeQueryNorm => n.prep,
+                RelativeBiasProjection => n.kv,
+                AttentionOutput => n.output,
+                PostShortConv => n.post,
+                _ => return None,
+            }),
             _ => {}
         }
     }
-
-    Ok(Call {
-        launches,
-        work,
-        layer,
+    if matches!(
+        kind,
+        HyperConnectionNorm
+            | HyperConnectionDown
+            | HyperConnectionUp
+            | HyperConnectionInject
+            | HyperConnectionFunction
+            | HyperConnectionBase
+            | HyperConnectionScale
+    ) {
+        let nodes = if sublayer == 0 {
+            block.mixer_stream_mix
+        } else {
+            block.ffn_stream_mix
+        }?;
+        return Some(if kind == HyperConnectionUp {
+            nodes.tail()
+        } else {
+            nodes.primary
+        });
+    }
+    if sublayer == 0 {
+        if matches!(kind, PostNorm | ResidualScale | LayerScale) {
+            return Some(block.mixer_tail.unwrap_or_else(|| mixer.tail_node()));
+        }
+        return Some(match (mixer, kind) {
+            (MixerStageNodes::Attention(n), AttentionOutput) => n.output,
+            (MixerStageNodes::Attention(n), AttentionOutputGrouped) => n.grouped_output?,
+            (MixerStageNodes::Attention(n), QueryDown) => n.rank?.down,
+            (MixerStageNodes::Attention(n), QueryDownNorm) => n.rank?.up,
+            (MixerStageNodes::Attention(n), Query | QueryGate) => n.rank.map_or(n.project, |rank| rank.up),
+            (MixerStageNodes::Attention(n), QueryKeys) => n.absorb?,
+            (MixerStageNodes::Attention(n), KeyNorm) => n.append.unwrap_or(n.kv),
+            (MixerStageNodes::Attention(n), AttentionSinks | QueryNorm) => n.kv,
+            (MixerStageNodes::Attention(n), PooledProjection | PooledGate) => n.picked?.own?.project,
+            (MixerStageNodes::Attention(n), PooledNorm) => n.picked?.own?.pool,
+            (MixerStageNodes::Attention(n), IndexerQuery) => match n.picked {
+                Some(picked) => picked.query,
+                None => n.selection?.project.unwrap_or(n.project),
+            },
+            (MixerStageNodes::Attention(n), IndexerKey) => match n.picked {
+                Some(picked) => picked.own?.key_project,
+                None => n.selection?.project.unwrap_or(n.project),
+            },
+            (MixerStageNodes::Attention(n), IndexerQueryNorm) => match n.picked {
+                Some(picked) => picked.score,
+                None => n.selection?.score,
+            },
+            (MixerStageNodes::Attention(n), IndexerHeadWeights) => match n.picked {
+                Some(picked) => picked.heads?,
+                None => n.selection?.auxiliary?,
+            },
+            (MixerStageNodes::Attention(n), IndexerKeyNorm | IndexerKeyNormBias) => match n.picked {
+                Some(picked) => picked.own?.keys,
+                None => n.selection?.pool,
+            },
+            (MixerStageNodes::Attention(n), IndexerKeyGate) => n.selection?.auxiliary?,
+            (MixerStageNodes::Attention(n), IndexerKeyGatePosition) => n.selection?.pool,
+            (MixerStageNodes::ShortConv(n), RecurrentConvolution | RecurrentConvolutionBias) => {
+                n.conv
+            }
+            (MixerStageNodes::ShortConv(n), RecurrentOutput) => n.output,
+            (MixerStageNodes::Recurrent(n), RecurrentGateUp) => n.expand?.gate,
+            (MixerStageNodes::Recurrent(n), RecurrentAlphaUp) => n.expand?.decay,
+            (MixerStageNodes::Recurrent(n), RecurrentOutput) => n.output,
+            (
+                MixerStageNodes::Recurrent(n),
+                RecurrentConvolution
+                | RecurrentConvolutionBias
+                | RecurrentDecay
+                | RecurrentTimeBias
+                | RecurrentNorm,
+            ) => n.step,
+            (MixerStageNodes::StateSpace(n), RecurrentOutput) => n.output,
+            (MixerStageNodes::StateSpace(n), StateSpaceNorm) => n.gate,
+            (
+                MixerStageNodes::StateSpace(n),
+                RecurrentConvolution
+                | RecurrentConvolutionBias
+                | RecurrentDecay
+                | RecurrentTimeBias
+                | StateSpaceSkip,
+            ) => n.step,
+            _ => mixer_projection(mixer),
+        });
+    }
+    match kind {
+        NGramTable => return Some(block.ngram?.lookup),
+        NGramKey => return Some(block.ngram?.project_key),
+        NGramValue => return Some(block.ngram?.project_value),
+        NGramGate | NGramKeyNorm | NGramQueryNorm => return Some(block.ngram?.gate),
+        NGramConvolutionNorm | NGramConvolution => return Some(block.ngram?.apply),
+        PerLayerGate => return Some(block.per_layer?.gate),
+        PerLayerProjection => return Some(block.per_layer?.project),
+        PostNorm if sublayer > 1 => return Some(block.per_layer?.post_norm),
+        _ => {}
+    }
+    let ffn = block.ffn?;
+    if matches!(kind, PostNorm | ResidualScale | LayerScale) {
+        return Some(block.ffn_tail.unwrap_or_else(|| ffn.tail_node()));
+    }
+    let general = match ffn {
+        FfnStageNodes::Dense(n) => {
+            return Some(if kind == DenseDown {
+                n.output
+            } else {
+                n.expand
+            });
+        }
+        FfnStageNodes::Parallel(n)
+            if branch == Some(0) || matches!(kind, DenseGate | DenseUp | DenseDown) =>
+        {
+            return Some(if kind == DenseDown {
+                n.dense_down
+            } else {
+                n.dense_expand
+            });
+        }
+        FfnStageNodes::Routed(n) => {
+            return Some(match kind {
+                ExpertUp | ExpertGate => n.experts,
+                ExpertDown | ExpertScale | ExpertOutputNorm | SharedDown | SharedOutputNorm => {
+                    n.output
+                }
+                SharedGate | SharedUp => n.shared_expand.unwrap_or(n.experts),
+                _ => n.route,
+            });
+        }
+        FfnStageNodes::GeneralRouted(n) => n,
+        FfnStageNodes::Parallel(n) => n.routed,
+    };
+    Some(match kind {
+        ExpertUp | ExpertGate => general.experts,
+        ExpertDown => general.down_projection(),
+        ExpertOutputNorm => general.group_norm.unwrap_or(general.combine),
+        LatentDown => general.latent_down?,
+        LatentUp => general.latent_up?,
+        SharedUp | SharedGate => general.shared_expand?,
+        SharedDown => general.shared_output?,
+        SharedOutputNorm => general.shared_norm?,
+        InputNorm => general.shared_expand.unwrap_or(general.select),
+        _ => general.select,
     })
 }
 
-impl DecodeDemand {
-    /// Derive one plain decode step's demand directly from `SizingDraft`'s
-    /// recorded decode-regime census in `graph`.
-    ///
-    /// When `resident` is `true`, blocks that stream routed experts use their
-    /// resident-form decode calls (`RunStage::Resident`) instead of their
-    /// streamed-form calls (`RunStage::Whole`).
-    pub(crate) fn from_census(
+fn entry_consumer(layout: &StepGraphLayout, kind: WeightKind) -> Option<StepNodeId> {
+    use WeightKind::*;
+    match kind {
+        Embedding => Some(layout.entry.embedding),
+        EntryNorm => layout.entry.norm,
+        BlockAttentionQuery(_) => layout.block_attention.as_ref()?.exit,
+        PerLayerTable | PerLayerProjectionNorm => layout.entry_per_layer_inputs,
+        PerLayerModelProjection => layout.entry_per_layer_proj,
+        HyperConnectionUp => layout.exit_stream_mix.map(|n| n.tail()),
+        HyperConnectionNorm
+        | HyperConnectionDown
+        | HyperConnectionInject
+        | HyperConnectionFunction
+        | HyperConnectionBase
+        | HyperConnectionScale => layout.exit_stream_mix.map(|n| n.primary),
+        OutputNorm => layout.readout_sample?.features.or(layout.readout_node),
+        Output | OutputCentroids => layout.readout_node,
+        OutputPlane(plane) => Some(match layout.readout_sample?.head? {
+            ReadoutHeadStageNodes::Single(node) => node,
+            ReadoutHeadStageNodes::Certified { top, refine, exact } => match plane {
+                ProgressivePlane::Top | ProgressivePlane::Scales | ProgressivePlane::Radius => top,
+                ProgressivePlane::Next => refine,
+                ProgressivePlane::Rest => exact,
+            },
+        }),
+        RotaryDivisors => layout.blocks.first().map(|b| mixer_projection(b.mixer)),
+        _ => None,
+    }
+}
+fn add_f32_rows(work: &mut Work, count: u64) -> Result<(), AssessmentError> {
+    accumulate(
+        &mut work.row_bytes,
+        product(4, count, "F32 row bytes")?,
+        "row bytes",
+    )
+}
+
+fn add_stream_rows(
+    work: &mut Work,
+    streams: u64,
+    hidden: u64,
+    join: bool,
+) -> Result<(), AssessmentError> {
+    let copies = if join { 2 } else { 1 };
+    let mut channels = product(copies, streams, "stream copies")?;
+    accumulate(&mut channels, 1, "residual row")?;
+    add_f32_rows(work, product(channels, hidden, "stream elements")?)
+}
+
+fn sinkhorn(work: &mut Work, binding: SinkhornBinding) -> Result<(), AssessmentError> {
+    let SinkhornBinding {
+        hidden,
+        streams,
+        mixing,
+        ..
+    } = binding;
+    let ss = product(streams, streams, "sinkhorn combinations")?;
+    for elements in [
+        product(streams, hidden, "sinkhorn stream elements")?,
+        hidden,
+        product(binding.carried(), streams, "sinkhorn pre elements")?,
+        streams,
+        ss,
+    ] {
+        add_f32_rows(work, elements)?;
+    }
+    let normalizations =
+        product(2, u64::from(mixing.iterations), "sinkhorn normalizations")?.saturating_sub(1);
+    let flops = product(
+        product(2, normalizations, "sinkhorn FLOPs")?,
+        ss,
+        "sinkhorn FLOPs",
+    )?;
+    add(
+        &mut work.row_flops,
+        Flops {
+            format: format_of(Element::f32()),
+            flops,
+        },
+    )
+}
+
+fn attention(
+    calls: &mut [Call],
+    nodes: crate::programs::decoder::AttentionFullStageNodes,
+    binding: crate::AttentionBinding,
+    layer: u32,
+    layout: &ModelStateLayout,
+    codec: KvCodec,
+) -> Result<(), AssessmentError> {
+    let (bytes_per_token, window) =
+        history_read(&layout.target_history, LayerRef::Target(layer))?;
+    let widths = binding.shape.widths;
+    let heads = product(widths.kv_heads, widths.group, "attention heads")?;
+    let flops_per_token = product(
+        product(4, heads, "QK and PV")?,
+        widths.width,
+        "attention FLOPs",
+    )?;
+    // Model-rounded history remains dense even under a compressed store policy.
+    let codec = if binding.history.encoding() == magnitude_state::HistoryEncoding::Dense {
+        KvCodec::Dense
+    } else {
+        codec
+    };
+    let mut read = HistoryRead::dense(layout_of(codec), bytes_per_token, flops_per_token, window);
+    let mut indexer = |idx: crate::IndexerBinding, keys, score: StepNodeId, topk: StepNodeId| {
+        let (key_row, rate) = block_component(&layout.target_history, keys)?;
+        let limit = match idx.candidates {
+            CandidatesBinding::All | CandidatesBinding::Produce(_) => None,
+            CandidatesBinding::Restrict(pool) => Some(pool.units()),
+        };
+        let ops = product(product(2, idx.heads, "indexer heads")?, idx.width, "indexer score FLOPs")?;
+        let bytes = key_row.checked_add(4).ok_or_else(|| demand_error("indexer bytes overflow"))?;
+        calls[score.0 as usize].work.history = Some(HistoryRead::units(bytes, ops, rate, limit));
+        calls[topk.0 as usize].work.history = Some(HistoryRead::units(4, 0, rate, limit));
+        Ok::<_, AssessmentError>(rate)
+    };
+    if let Some(sel) = binding.selection {
+        read = read.selected(sel.shape.block, sel.indexer.top);
+        let index = nodes.selection.ok_or_else(|| demand_error("missing attention indexer stage"))?;
+        let keys = LayerRef::IndexKeys { block: layer, part: 0 };
+        indexer(sel.indexer, keys, index.score, index.topk)?;
+    }
+    if let Some(source) = binding.picked {
+        let (bytes, rate) = block_component(
+            &layout.target_history, LayerRef::Pooled { block: layer, part: source.part() },
+        )?;
+        read = read.with_picks(rate, widths.picks, bytes);
+        if let Some(idx) = source.indexer() {
+            let index = nodes.picked.ok_or_else(|| demand_error("missing picked indexer stage"))?;
+            let keys = match source {
+                crate::PickedBinding::Own(pool) => LayerRef::IndexKeys { block: layer, part: pool.part },
+                crate::PickedBinding::Reindex { source, part, .. } => LayerRef::IndexKeys { block: source, part },
+                crate::PickedBinding::Reused => unreachable!(),
+            };
+            let key_rate = indexer(idx, keys, index.score, index.topk)?;
+            if key_rate != rate {
+                return Err(demand_error("pooled index keys and rows disagree on rate"));
+            }
+            if let CandidatesBinding::Produce(pool) = idx.candidates {
+                let stages = index.candidates.ok_or_else(|| demand_error("missing candidate producer"))?;
+                calls[stages.blocks.0 as usize].work.history = Some(HistoryRead::units(4, 0, rate, None));
+                calls[stages.topk.0 as usize].work.history =
+                    Some(HistoryRead::candidate_blocks(rate, pool.block_units));
+                add_f32_rows(&mut calls[stages.rows.0 as usize].work, pool.blocks)?;
+            }
+        }
+    }
+    calls[nodes.kv.0 as usize].work.history = Some(read);
+    Ok(())
+}
+
+impl DecodeGraph {
+    fn calls(
+        &self,
         definition: &ModelDefinition,
         load: &ModelLoadPlan,
+        plan: &TargetProgramPlan,
         codec: KvCodec,
+        resident: bool,
+    ) -> Result<Vec<Call>, AssessmentError> {
+        let layout = &self.layout;
+        let routed = routed_nodes(layout, load, resident);
+        let mut calls = self
+            .entries
+            .iter()
+            .enumerate()
+            .map(|(index, kernel)| Call {
+                kernel: kernel.clone(),
+                work: Work::default(),
+                layer: routed
+                    .get(&index)
+                    .map(|&(kind, layer)| LayerCall::Routed(RoutedCall { kind, layer })),
+            })
+            .collect::<Vec<_>>();
+        let decoder = &definition.decoder;
+        for &node in &layout.entry.conditioning {
+            add_f32_rows(&mut calls[node.0 as usize].work, decoder.hidden)?;
+        }
+        if let Some(node) = layout.sample_node {
+            add_f32_rows(
+                &mut calls[node.0 as usize].work,
+                load.target_readout_vocabulary(decoder),
+            )?;
+        }
+
+        // Materialized weight plans are indexed by physical block. Repeated
+        // logical visits each read their own inputs, even when storage aliases.
+        let mut weights = vec![Vec::new(); decoder.blocks.len()];
+        for weight in load.target() {
+            let role = weight.role;
+            let (sublayer, branch) = match role.scope {
+                WeightScope::Target => {
+                    // The packed head is retained as the reference of a
+                    // qualified head. Its planes supply the physical bytes.
+                    if role.kind == WeightKind::Output
+                        && matches!(
+                            plan.readout().head,
+                            crate::planning::ReadoutHead::Qualified { .. }
+                        )
+                    {
+                        continue;
+                    }
+                    if role.kind == WeightKind::OutputPlane(ProgressivePlane::Radius)
+                        && matches!(
+                            layout.readout_sample.and_then(|n| n.head),
+                            Some(ReadoutHeadStageNodes::Single(_))
+                        )
+                    {
+                        continue;
+                    }
+                    let node = entry_consumer(layout, role.kind)
+                        .ok_or_else(|| demand_error(format!("no target stage for {role:?}")))?;
+                    let work = &mut calls[node.0 as usize].work;
+                    add_weight(work, weight, None)?;
+                    // A progressive head still projects one logical matrix.
+                    // The first pass covers every row. Subsequent refinements
+                    // are data-dependent and have no static candidate count.
+                    if role.kind == WeightKind::OutputPlane(ProgressivePlane::Top) {
+                        let output = load
+                            .planned_output(WeightScope::Target)
+                            .ok_or_else(|| demand_error("missing progressive output descriptor"))?;
+                        add_projection(work, format_of(output.resident), &output.shape)?;
+                    }
+                    continue;
+                }
+                WeightScope::TargetSublayer(index) => (index, None),
+                WeightScope::TargetBranch { sublayer, branch } => (sublayer, Some(branch)),
+                _ => continue,
+            };
+            weights
+                .get_mut(sublayer.block as usize)
+                .ok_or_else(|| demand_error(format!("weight outside decoder: {role:?}")))?
+                .push((weight, sublayer.sublayer, branch));
+        }
+
+        let state = ModelStateLayout::derive(decoder, &[], codec, 0).map_err(demand_error)?;
+        let recurrent = block_recurrent_slots(decoder);
+        let ngrams = block_ngram_slots(decoder);
+        for block in &layout.blocks {
+            let index = block.block_index;
+            let slot = &plan.blocks()[index];
+            let routed = decoder.blocks[index]
+                .sublayers
+                .get(1)
+                .and_then(|sublayer| crate::operators::routed::routed_ffn(&sublayer.op))
+                .map(|ffn| (ffn.experts, ffn.selected));
+            for &(weight, sublayer, branch) in &weights[index] {
+                // A single descriptor can be consumed by multiple real
+                // projection calls. Charge each read, including hidden-input
+                // auxiliary projections and the picked query's rank norm.
+                if sublayer == 0 {
+                    if let (MixerStageNodes::Attention(n), MixerProgramSlot::Attention(binding)) =
+                        (block.mixer, slot.mixer())
+                    {
+                        let mut charge = |node: StepNodeId| {
+                            add_weight(&mut calls[node.0 as usize].work, weight, routed)
+                        };
+                        match weight.role.kind {
+                            WeightKind::InputNorm => {
+                                if let Some(sel) = n.selection {
+                                    for node in sel.project.into_iter().chain(sel.auxiliary) { charge(node)?; }
+                                }
+                                if let Some(picked) = n.picked {
+                                    for node in picked.heads.into_iter().chain(picked.own.map(|o| o.project)) {
+                                        charge(node)?;
+                                    }
+                                }
+                            }
+                            WeightKind::QueryDownNorm => {
+                                if let Some(picked) = n.picked { charge(picked.query)?; }
+                            }
+                            WeightKind::IndexerQuery if crate::operators::compiled::rank_indexer_query(&binding).is_some() => {
+                                charge(n.rank.expect("query rank indexer").up)?;
+                                continue;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                let node = block_consumer(block, weight.role.kind, sublayer, branch)
+                    .ok_or_else(|| demand_error(format!("no block stage for {:?}", weight.role)))?;
+                if let MixerStageNodes::BlockAttention(n) = block.mixer {
+                    match weight.role.kind {
+                        // The inline relative projection reads only the visible prefix.
+                        // Its bytes and dot products follow history depth below.
+                        WeightKind::RelativeBiasProjection => continue,
+                        WeightKind::InputNorm if sublayer == 0 => {
+                            for stream in n.input.into_iter().flatten() {
+                                let norm = stream.norm.expect("attention stream norm");
+                                add_weight(&mut calls[norm.0 as usize].work, weight, routed)?;
+                            }
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
+                let work = &mut calls[node.0 as usize].work;
+                if weight.role.kind == WeightKind::NGramTable {
+                    let binding = slot
+                        .ngram()
+                        .ok_or_else(|| demand_error("no n-gram table geometry"))?;
+                    add_table_rows(work, weight, binding.heads())?;
+                } else {
+                    add_weight(work, weight, routed)?;
+                }
+            }
+
+            let mut state_at = |node: StepNodeId, start, count| {
+                let bytes = bank_bytes(&state, start, count, index)?;
+                accumulate(
+                    &mut calls[node.0 as usize].work.sequence_bytes,
+                    bytes,
+                    "recurrent state bytes",
+                )
+            };
+            if let (Some(nodes), Some(slots)) = (block.ngram, ngrams[index]) {
+                state_at(nodes.rows, slots.token_window, 1)?;
+                if let Some(conv_window) = slots.conv_window {
+                    state_at(nodes.apply, conv_window, 1)?;
+                }
+            }
+            match (block.mixer, slot.mixer(), recurrent[index]) {
+                (
+                    MixerStageNodes::BlockAttention(n),
+                    MixerProgramSlot::Attention(_),
+                    BlockRecurrentSlots::BlockAttention { key, value, attention_post, ffn_post },
+                ) => {
+                    state_at(n.key_conv, key, 1)?;
+                    state_at(n.value_conv, value, 1)?;
+                    state_at(n.post, attention_post, 1)?;
+                    state_at(block.ffn_post.expect("routed post-convolution"), ffn_post, 1)?;
+                    let layer = u32::try_from(index).map_err(|_| demand_error("block index exceeds u32"))?;
+                    let (bytes, window) = history_read(&state.target_history, LayerRef::Target(layer))?;
+                    let magnitude_family_contracts::Operator::Attention(attn) =
+                        &decoder.blocks[index].sublayers[0].op else { unreachable!() };
+                    let flops = product(4, product(attn.heads, attn.width, "QK and PV")?, "attention FLOPs")?;
+                    let rel = attn.relative_bias.as_ref().expect("admitted relative attention");
+                    let rel_bytes = product(rel.d_rel, decoder.activation_dtype.bytes() as u64, "relative table row")?;
+                    let rel_flops = product(2, product(attn.heads, rel.d_rel, "relative width")?, "relative projection")?;
+                    calls[n.kv.0 as usize].work.history = Some(
+                        HistoryRead::dense(layout_of(codec), bytes, flops, window)
+                            .with_relative(rel.extent, rel_bytes, rel_flops),
+                    );
+                }
+                (
+                    MixerStageNodes::Attention(nodes),
+                    MixerProgramSlot::Attention(binding),
+                    BlockRecurrentSlots::None,
+                ) => {
+                    let layer = u32::try_from(index)
+                        .map_err(|_| demand_error("block index exceeds u32"))?;
+                    attention(&mut calls, nodes, binding, layer, &state, codec)?;
+                }
+                (
+                    MixerStageNodes::Recurrent(n),
+                    MixerProgramSlot::Recurrent(_),
+                    BlockRecurrentSlots::GatedDelta { window, .. },
+                ) => state_at(n.step, window, 3)?,
+                (
+                    MixerStageNodes::StateSpace(n),
+                    MixerProgramSlot::StateSpace(_),
+                    BlockRecurrentSlots::StateSpace { window, .. },
+                ) => state_at(n.step, window, 3)?,
+                (
+                    MixerStageNodes::ShortConv(n),
+                    MixerProgramSlot::ShortConv(_),
+                    BlockRecurrentSlots::ShortConv { window },
+                ) => state_at(n.conv, window, 1)?,
+                _ => {
+                    return Err(demand_error(format!(
+                        "mixer and state disagree for block {index}"
+                    )));
+                }
+            }
+            if let Some(streams) = slot.block_streams() {
+                let count = match streams {
+                    BlockStreams::LowRank(binding) => binding.geometry.streams,
+                    BlockStreams::Sinkhorn(binding) => {
+                        for mix in [block.mixer_stream_mix, block.ffn_stream_mix]
+                            .into_iter()
+                            .flatten()
+                        {
+                            sinkhorn(&mut calls[mix.primary.0 as usize].work, binding)?;
+                        }
+                        binding.streams
+                    }
+                };
+                for join in [block.mixer_stream_join, block.ffn_stream_join]
+                    .into_iter()
+                    .flatten()
+                {
+                    add_stream_rows(
+                        &mut calls[join.0 as usize].work,
+                        count,
+                        decoder.hidden,
+                        true,
+                    )?;
+                }
+            }
+        }
+        if let Some(collapse) = layout.exit_stream_collapse {
+            let binding = plan
+                .blocks()
+                .last()
+                .and_then(|slot| slot.block_streams())
+                .ok_or_else(|| demand_error("exit collapse without stream geometry"))?;
+            let streams = match binding {
+                BlockStreams::LowRank(binding) => binding.geometry.streams,
+                BlockStreams::Sinkhorn(binding) => binding.streams,
+            };
+            add_stream_rows(
+                &mut calls[collapse.0 as usize].work,
+                streams,
+                decoder.hidden,
+                false,
+            )?;
+        }
+        Ok(calls)
+    }
+}
+
+impl DecodeDemand {
+    pub(crate) fn from_census(
+        definition: &ModelDefinition,
+        draft: &crate::ExecutionPlanDraft,
         graph: &AssessmentGraphResourceBounds,
+        target: QuoteTarget,
         resident: bool,
     ) -> Result<Self, AssessmentError> {
-        Self::from_family_censuses(
+        Self::from_target(
             definition,
-            load,
-            codec,
+            draft.load(),
+            draft.programs().target(),
+            draft.policy().codec(),
             &graph.target.census,
-            &graph.readout_census,
+            target,
             resident,
         )
     }
 
-    pub(crate) fn from_family_censuses(
+    fn from_target(
         definition: &ModelDefinition,
         load: &ModelLoadPlan,
+        plan: &TargetProgramPlan,
         codec: KvCodec,
-        target_census: &TargetFamilySizingCensus,
-        readout_census: &ReadoutSizingCensus,
+        census: &TargetCensus,
+        target: QuoteTarget,
         resident: bool,
     ) -> Result<Self, AssessmentError> {
-        let program = load
-            .program_plan(definition, codec)
-            .map_err(|error| demand_error(error.to_string()))?;
-        let layout =
-            ModelStateLayout::derive(&definition.decoder, &[], codec, 0).map_err(demand_error)?;
-        let words = policy_words(load, resident);
-        let vocabulary = definition.decoder.vocabulary;
-        let backend = target_census
-            .entry_calls
-            .first()
-            .or_else(|| readout_census.decode_calls.first())
-            .map(|c| c.backend)
-            .or_else(|| target_census.kernels.iter().next().map(|k| k.backend))
-            .or_else(|| readout_census.kernels.iter().next().map(|k| k.backend))
-            .ok_or_else(|| demand_error("sizing census recorded no decode calls"))?;
-
-        let mut calls = Vec::new();
-        let mut timelines = target_census.entry_timelines;
-        let mut unused_two_pass = SeenTwoPass::default();
-
-        for sized in &target_census.entry_calls {
-            calls.push(call_from_sized(
-                sized,
-                words,
-                vocabulary,
-                None,
-                &mut unused_two_pass,
-            )?);
+        if target.backend() != census.backend {
+            return Err(demand_error(
+                "decode work and target use different backends",
+            ));
         }
-
-        let target_blocks = program.target().blocks();
-        let mut recurrent_component = 0usize;
-        for (index, slot) in target_blocks.iter().enumerate() {
-            let mixer_components = match slot.mixer() {
-                MixerProgramSlot::Attention(_) => 0,
-                MixerProgramSlot::StateSpace(_) | MixerProgramSlot::Recurrent(_) => 3,
-                MixerProgramSlot::ShortConv(_) => 1,
-            };
-            let ngram_first = recurrent_component + mixer_components;
-            let ngram_components = slot.ngram().map_or(0, |b| b.bank_components());
-            let streamed_layer = if resident {
-                None
-            } else {
-                load.expert_bank().and_then(|bank| {
-                    bank.block_layer(index).map(|layer| (layer, bank.routed_kinds()[layer]))
-                })
-            };
-            let ctx = BlockContext {
-                index,
-                slot,
-                routed: block_routed_counts(definition, index),
-                streamed_layer,
-                recurrent_first: recurrent_component,
-                ngram_first,
-                layout: &layout,
-            };
-            let shape_idx = *target_census
-                .block_map
-                .get(index)
-                .ok_or_else(|| demand_error(format!("block {index} absent from sizing census")))?;
-            let shape = &target_census.block_shapes[shape_idx];
-            let (block_calls, block_timelines) = if resident {
-                shape
-                    .resident
-                    .as_ref()
-                    .map_or((shape.calls.as_slice(), shape.timelines), |(c, t)| {
-                        (c.as_slice(), *t)
-                    })
-            } else {
-                (shape.calls.as_slice(), shape.timelines)
-            };
-            timelines += block_timelines;
-            let mut seen_two_pass = SeenTwoPass::default();
-            for sized in block_calls {
-                calls.push(call_from_sized(
-                    sized,
-                    words,
-                    vocabulary,
-                    Some(&ctx),
-                    &mut seen_two_pass,
-                )?);
-            }
-            recurrent_component = ngram_first + ngram_components;
-        }
-
-        for sized in &readout_census.decode_calls {
-            calls.push(call_from_sized(
-                sized,
-                words,
-                vocabulary,
-                None,
-                &mut unused_two_pass,
-            )?);
-        }
-
-        let boundaries = if !backend.parks_in_kernels() {
-            timelines as u64
+        let graph = if resident {
+            census.resident.as_ref().unwrap_or(&census.graph)
         } else {
+            &census.graph
+        };
+        let calls = graph.calls(definition, load, plan, codec, resident)?;
+        let histories = graph.layout.blocks.iter().filter_map(|block| {
+            let kv = block.mixer.history_node()?;
+            let read = calls[kv.0 as usize].work.history.expect("attention stage has a history demand");
+            Some((block.block_index, read))
+        }).collect();
+        let launches = target_launches(&definition.decoder, plan, load, census.limits, target, resident, histories);
+        let boundaries = if census.backend.parks_in_kernels() {
             0
-        };
-
-        Ok(Self { calls, boundaries })
-    }
-}
-
-/// One candidate draft width's decode demand.
-#[derive(Clone, Debug, PartialEq)]
-pub struct DraftWidthDemand {
-    pub proposals: u8,
-    pub rows_per_sequence: u64,
-    pub demand: DecodeDemand,
-}
-
-/// Demand of a load's drafter across its certified proposal widths.
-#[derive(Clone, Debug, PartialEq)]
-pub struct DraftDemand {
-    pub method: DraftMethod,
-    pub widths: Vec<DraftWidthDemand>,
-    pub max_proposals: u8,
-    pub banked: bool,
-}
-
-impl DraftDemand {
-    /// Convert this drafter's demand into a cost-model [`DraftCensus`].
-    pub fn census(&self) -> DraftCensus {
-        DraftCensus {
-            method: self.method,
-            widths: self
-                .widths
+        } else {
+            // Every streamed route publishes a file request. An optional
+            // CPU expert site publishes a second, dependent request.
+            graph
+                .layout
+                .blocks
                 .iter()
-                .map(|w| DraftWidthCensus {
-                    proposals: w.proposals,
-                    rows_per_sequence: w.rows_per_sequence,
-                    census: w.demand.census(),
+                .map(|block| {
+                    use crate::operators::compiled::RouteDispatch;
+                    let dispatch = match block.ffn {
+                        Some(FfnStageNodes::Routed(n)) => n.dispatch,
+                        Some(FfnStageNodes::GeneralRouted(n)) => n.dispatch,
+                        Some(FfnStageNodes::Parallel(n)) => n.routed.dispatch,
+                        _ => return 0,
+                    };
+                    match dispatch {
+                        RouteDispatch::Streamed { .. } => 1 + u64::from(dispatch.site().is_some()),
+                        RouteDispatch::Direct | RouteDispatch::Owned(_) => 0,
+                    }
                 })
-                .collect(),
-            max_proposals: self.max_proposals,
-            banked: self.banked,
-        }
-    }
-
-    /// Derive drafter demand directly from the `DraftFamilySizingCensus`
-    /// already retained in `graph` during `StructuralCharge::of` (zero extra
-    /// outlining cost). Returns `Ok(None)` when `method` does not draft or no
-    /// proposing widths were recorded.
-    pub(crate) fn from_census(
-        definition: &ModelDefinition,
-        load: &ModelLoadPlan,
-        method: PlannedMethod,
-        graph: &AssessmentGraphResourceBounds,
-    ) -> Result<Option<Self>, AssessmentError> {
-        let Some(draft_census) = &graph.draft_census else {
-            return Ok(None);
+                .sum()
         };
-        Self::from_family_census(definition, load, method, draft_census)
-    }
-
-    pub(crate) fn from_family_census(
-        definition: &ModelDefinition,
-        load: &ModelLoadPlan,
-        method: PlannedMethod,
-        draft_census: &DraftFamilySizingCensus,
-    ) -> Result<Option<Self>, AssessmentError> {
-        let draft_method = match method {
-            PlannedMethod::Plain => return Ok(None),
-            PlannedMethod::Mtp { .. } => DraftMethod::Mtp,
-            PlannedMethod::DFlash { .. } => DraftMethod::Block,
-        };
-        if draft_census.widths.is_empty() {
-            return Ok(None);
-        }
-        let words = policy_words(load, false);
-        let vocabulary = definition.decoder.vocabulary;
-        let mut widths = Vec::with_capacity(draft_census.widths.len());
-        for width in &draft_census.widths {
-            if width.calls.is_empty() {
-                continue;
-            }
-            let backend = width.calls[0].backend;
-            let mut calls = Vec::with_capacity(width.calls.len());
-            let mut unused_two_pass = SeenTwoPass::default();
-            for sized in &width.calls {
-                calls.push(call_from_sized(
-                    sized,
-                    words,
-                    vocabulary,
-                    None,
-                    &mut unused_two_pass,
-                )?);
-            }
-            let boundaries = if !backend.parks_in_kernels() {
-                width.timelines as u64
-            } else {
-                0
-            };
-            widths.push(DraftWidthDemand {
-                proposals: width.proposals,
-                rows_per_sequence: width.rows_per_sequence,
-                demand: DecodeDemand { calls, boundaries },
-            });
-        }
-        if widths.is_empty() {
-            return Ok(None);
-        }
-        let banked = load
-            .expert_bank()
-            .is_some_and(|bank| bank.layers().iter().any(|layer| layer.is_draft()));
-        Ok(Some(Self {
-            method: draft_method,
-            widths,
-            max_proposals: method.widest(),
-            banked,
-        }))
+        Ok(Self {
+            calls,
+            launches,
+            boundaries,
+        })
     }
 }
 
-/// Outline only the drafter family via `SizingDraft` and build `DraftDemand`
-/// for load-time `LaunchPrices` (returns `Ok(None)` when `method` does not
-/// draft).
-pub(crate) fn draft_demand_direct(
-    definition: &ModelDefinition,
-    load: &ModelLoadPlan,
-    codec: KvCodec,
-    method: PlannedMethod,
-    limits: ResourceLimits,
-    capacity: ResourceCapacity,
-    backend: BackendName,
-) -> Result<Option<DraftDemand>, AssessmentError> {
-    if !method.drafts() {
-        return Ok(None);
-    }
-    let plan = AssessmentGraphResourceBounds::program_plan(definition, load, method, codec)
-        .map_err(AssessmentError::Graph)?;
-    let state = ResourcePlanner::state_plan(definition, load, method, codec, limits, capacity)
-        .map_err(AssessmentError::Plan)?;
-    let Some(draft_census) = AssessmentGraphResourceBounds::drafter_census_direct(
-        definition, load, &plan, &state, method, limits, backend,
-    )
-    .map_err(AssessmentError::Graph)?
-    else {
-        return Ok(None);
-    };
-    DraftDemand::from_family_census(definition, load, method, &draft_census)
-}
-
-/// Outline only the target and readout families via `SizingDraft` and build
-/// `DecodeDemand` without constructing a full `StructuralCharge` or calling
-/// `Declarations::of_load`.
+/// Header-only demand uses the same one-row decoder as the retained census.
+/// Neither prefill capacity nor the size of a proposed bank changes these calls.
 pub(crate) fn decode_demand_direct(
     definition: &ModelDefinition,
     load: &ModelLoadPlan,
     codec: KvCodec,
     method: PlannedMethod,
     limits: ResourceLimits,
-    capacity: ResourceCapacity,
-    backend: BackendName,
+    _capacity: ResourceCapacity,
+    device: impl Into<QuoteTarget>,
     resident: bool,
 ) -> Result<DecodeDemand, AssessmentError> {
+    let target = device.into();
     let plan = AssessmentGraphResourceBounds::program_plan(definition, load, method, codec)
         .map_err(AssessmentError::Graph)?;
-    let state = ResourcePlanner::state_plan(definition, load, method, codec, limits, capacity)
-        .map_err(AssessmentError::Plan)?;
-    // Decode demand reads only `target.census` (`entry_calls` and the `M = 1`
-    // decode-regime `RunStage::Whole`/`Resident` calls, which never read pass
-    // capacity or build `Stage::Once` graphs). Pinning certification to
-    // `PassLaunches::FLOOR` avoids certifying up to `prompt_places` (2048 at 1M
-    // context) throwaway `OnceStage::Pass` graphs on unsettled whole-bank
-    // templates passed from `bank_ceiling` / `PlanPrices::of_bank`.
-    let target = crate::programs::native_target_graph::checked_target_family(
-        backend,
-        load,
-        &definition.decoder,
-        &state,
-        plan.target(),
-        limits,
-        crate::PassLaunches::FLOOR,
-    )
-    .map_err(AssessmentError::Graph)?;
-    let (_, _, readout_census) =
-        crate::programs::graph::readout::checked_readout_storage_with_census(
-            backend,
-            load,
-            &definition.decoder,
-            limits,
-        )
+    let census = TargetCensus::derive(definition, load, plan.target(), limits, target.backend(), target.precision().clone())
         .map_err(AssessmentError::Graph)?;
-    DecodeDemand::from_family_censuses(
+    DecodeDemand::from_target(
         definition,
         load,
+        plan.target(),
         codec,
-        &target.census,
-        &readout_census,
+        &census,
+        target,
         resident,
     )
 }
@@ -1070,31 +1263,9 @@ pub(crate) fn decode_demand_direct(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::assessment::launches::Declarations;
-
-    /// The declarations of a load of `definition` under `codec` on
-    /// `backend`, from its kernel inventory (kept for synthetic unit tests in
-    /// `estimate::tests`).
-    pub(crate) fn declarations(
-        definition: &ModelDefinition,
-        load: &ModelLoadPlan,
-        codec: KvCodec,
-        backend: BackendName,
-    ) -> Result<Declarations, AssessmentError> {
-        let program = load
-            .program_plan(definition, codec)
-            .map_err(|error| demand_error(error.to_string()))?;
-        Declarations::of_load(
-            backend,
-            &program,
-            definition,
-            load,
-            crate::native::TuningLimits::of(crate::assessment::assess::tests::LIMITS, load, definition),
-        )
-    }
 
     /// The decode demand of `definition` under `codec` on `backend`, derived
-    /// directly via `SizingDraft`.
+    /// from the same graph as serving.
     pub(crate) fn demand_on(
         definition: &ModelDefinition,
         load: &ModelLoadPlan,
@@ -1149,6 +1320,160 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn kimi_delta_charges_each_low_rank_projection() {
+        use crate::planning::fixtures::{LIMITS, fixture_manifest, glm_slice_fixture_definition};
+        let definition = glm_slice_fixture_definition();
+        let load = ModelLoadPlan::derive(
+            &fixture_manifest(&definition),
+            &definition,
+            crate::ComponentSelection { head: false, vision: false },
+            crate::resident_layout(crate::ExecutionPath::Native, BackendName::Cuda),
+            PlannedMethod::Plain,
+            LIMITS,
+        ).unwrap();
+        let plan = load.program_plan(&definition, KvCodec::Dense).unwrap();
+        let target = QuoteTarget::from(BackendName::Cuda);
+        let census = TargetCensus::derive(
+            &definition, &load, plan.target(), LIMITS, target.backend(), target.precision().clone(),
+        ).unwrap();
+        let MixerStageNodes::Recurrent(nodes) = census.graph.layout.blocks[0].mixer else {
+            panic!("GLM slice A requires KimiDelta");
+        };
+        let calls = census.graph.calls(&definition, &load, plan.target(), KvCodec::Dense, false).unwrap();
+        let expand = nodes.expand.unwrap();
+        // Slice A has two independent 64 -> 4 * 128 expansions. Their
+        // weight traffic and products belong to the expanding calls.
+        for id in [expand.gate, expand.decay] {
+            let call = &calls[id.0 as usize];
+            assert_eq!(call.kernel.name(), "project_rows");
+            assert_eq!(call.work.weights.iter().map(|b| b.bytes).sum::<u64>(), 2 * 64 * 512);
+            assert_eq!(call.work.row_flops.iter().map(|f| f.flops).sum::<u64>(), 2 * 64 * 512);
+        }
+        let step = &calls[nodes.step.0 as usize];
+        assert_eq!(step.kernel.name(), "kimi_delta");
+        assert!(step.work.sequence_bytes > 0);
+    }
+
+    #[test]
+    fn picked_history_reads_follow_owner_and_indexer() {
+        use crate::operators::attention::tests::selected::{compressed, CompressedForm, SMALL_POOL};
+        for (form, pickers, rate) in [(CompressedForm::FullAndReuse, 1, 2), (SMALL_POOL, 2, 1)] {
+            let (definition, manifest) = compressed(form);
+            let load = ModelLoadPlan::derive(
+                &manifest, &definition, crate::ComponentSelection { head: false, vision: false },
+                crate::resident_layout(crate::ExecutionPath::Native, BackendName::Cpu),
+                PlannedMethod::Plain, crate::planning::fixtures::LIMITS,
+            ).unwrap();
+            let census = demand(&definition, &load, KvCodec::Dense).unwrap();
+            let reads: Vec<_> = census.calls.iter().filter_map(|call| call.work.history)
+                .filter(|read| read.layout.is_some()).collect();
+            assert_eq!(reads.len(), 2);
+            for read in reads {
+                assert!(read.observation(1, 128, false).is_none());
+            }
+            let scores: Vec<_> = census.calls.iter().filter(|call| call.kernel.name() == "indexer_score")
+                .map(|call| call.work.history.expect("each local picker reads keys")).collect();
+            assert_eq!(scores.len(), pickers);
+            for score in scores {
+                assert_eq!(score.tokens_at(rate - 1), 0);
+                assert_eq!(score.tokens_at(rate), 1);
+                assert!(score.flops_per_token > 0);
+            }
+            assert_eq!(census.calls.iter().filter(|call| call.kernel.name() == "indexer_keys").count(), 1);
+        }
+    }
+
+    #[test]
+    fn routed_stage_projects_real_weight_consumers_before_the_residual() {
+        use crate::planning::fixtures::{RoutedShape, descriptor, fixture_manifest, routed_fixture_definition};
+        use crate::programs::decoder::{RowClass, build_target_step_graph};
+        use magnitude_batching::Demand;
+        use magnitude_family_contracts::{
+            ActivationFunction, FeedForwardUp, LatentExperts, Operator, OutputForm, RmsNorm,
+            RoutedInputBasis, SharedExpert, SharedExpertGate,
+        };
+        let norm = |name, shape: &[u64]| RmsNorm {
+            weight: descriptor(name, shape),
+            epsilon: 1e-6,
+        };
+        let up = |name, shape: &[u64]| FeedForwardUp::Plain {
+            up: descriptor(name, shape),
+            activation: ActivationFunction::ReluSquared,
+        };
+        for (latent, rotate) in [(true, false), (false, false), (false, true)] {
+            let mut def = routed_fixture_definition(RoutedShape {
+                layers: 1, experts: 4, selected: 2, hidden: 256, intermediate: 256,
+            });
+            let ff = &mut def.decoder.blocks[0].sublayers[1];
+            let Operator::RoutedFfn(routed) = &mut ff.op else { unreachable!() };
+            let width = if latent { 128 } else { 256 };
+            routed.expert_up = up("expert_up", &[4, 256, width]);
+            routed.expert_down = descriptor("expert_down", &[4, width, 256]);
+            routed.shared = Some(SharedExpert {
+                intermediate: 256,
+                up: up("shared_up", &[256, 256]),
+                down: descriptor("shared_down", &[256, 256]),
+                gate: SharedExpertGate::None,
+                output_norm: (!latent).then(|| norm("shared_norm", &[256])),
+            });
+            if latent {
+                routed.latent = Some(LatentExperts {
+                    width,
+                    down: descriptor("latent_down", &[width, 256]),
+                    up: descriptor("latent_up", &[256, width]),
+                });
+            } else {
+                routed.expert_output_norm = Some(norm("expert_norm", &[4, 256]));
+                routed.input_basis = rotate.then_some(RoutedInputBasis::Rht256 { seed: 42, layer: 9 });
+                ff.output = OutputForm::GatedPostNorm {
+                    norm: norm("post", &[256]),
+                    residual_scale: descriptor("residual_scale", &[256]),
+                };
+            }
+            let load = ModelLoadPlan::derive(
+                &fixture_manifest(&def), &def,
+                crate::ComponentSelection { head: false, vision: false },
+                crate::resident_layout(crate::ExecutionPath::Native, BackendName::Cuda),
+                PlannedMethod::Plain, crate::assessment::assess::tests::LIMITS,
+            ).unwrap();
+            let plan = AssessmentGraphResourceBounds::program_plan(
+                &def, &load, PlannedMethod::Plain, KvCodec::Dense,
+            ).unwrap();
+            for rows in [1, 4, magnitude_kernels::entries::constants::VERIFY_ROWS as usize + 1] {
+                let class = RowClass::from_shape(rows, 1);
+                let (graph, layout) = build_target_step_graph(
+                    seismic::DeviceId(0), &def.decoder, plan.target(), None, class, Demand::ALL, true,
+                ).unwrap();
+                let block = &layout.blocks[0];
+                let Some(FfnStageNodes::GeneralRouted(n)) = block.ffn else { panic!("missing routed FFN") };
+                let consumer = |kind| block_consumer(block, kind, 1, None);
+                let follows = |a, b| assert_eq!(graph.node(b).unwrap().predecessors, [a]);
+                assert_eq!(n.group.is_some(), class.is_prefill());
+                assert_eq!(n.rotate_input.is_some(), rotate);
+                assert_eq!(n.rotate_product.is_some(), rotate && !class.is_prefill());
+                assert_eq!(n.project.is_some(), !latent && !class.is_prefill());
+                assert_eq!(n.group_norm.is_some(), !latent && class.is_prefill());
+                assert_eq!(consumer(WeightKind::ExpertDown),
+                    Some(if class.is_prefill() { n.experts } else { n.project.unwrap_or(n.combine) }));
+                if latent {
+                    follows(n.select, n.latent_down.unwrap());
+                    follows(n.combine, n.latent_up.unwrap());
+                    assert_eq!(consumer(WeightKind::LatentDown), n.latent_down);
+                    assert_eq!(consumer(WeightKind::LatentUp), n.latent_up);
+                    assert!(block.ffn_tail.is_none());
+                } else {
+                    follows(n.shared_output.unwrap(), n.shared_norm.unwrap());
+                    follows(n.project.or(n.group_norm).unwrap(), n.combine);
+                    follows(n.combine, block.ffn_tail.unwrap());
+                    assert_eq!(consumer(WeightKind::SharedOutputNorm), n.shared_norm);
+                    assert_eq!(consumer(WeightKind::ExpertOutputNorm), Some(n.group_norm.unwrap_or(n.combine)));
+                    assert_eq!(consumer(WeightKind::ResidualScale), block.ffn_tail);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn census_decode_demand_runs_on_every_backend() {
         let definition = crate::planning::fixtures::fixture_definition();
         let manifest = crate::planning::fixtures::fixture_manifest(&definition);
@@ -1168,25 +1493,21 @@ pub(crate) mod tests {
             let demand = demand_on(&definition, &load, KvCodec::Dense, backend).unwrap();
             assert!(!demand.calls.is_empty(), "{backend:?}");
             assert!(streamed(&demand) > 0, "{backend:?}");
-            for call in &demand.calls {
-                for rows in [1, magnitude_kernels::constants::VERIFY_ROWS] {
-                    call.launches.at(rows).unwrap_or_else(|error| {
-                        panic!(
-                            "{backend:?} `{}` at {rows} rows: {error}",
-                            call.launches.kernel().name()
-                        )
-                    });
-                }
+            for rows in [1, magnitude_kernels::entries::constants::VERIFY_ROWS] {
+                assert!(
+                    demand
+                        .launches
+                        .at(rows)
+                        .unwrap_or_else(|error| { panic!("{backend:?} at {rows} rows: {error}") })
+                        .launches()
+                        > 0
+                );
             }
         }
     }
 
-    /// A banked MoE model with a routed MTP drafter emits `routed_land` in its
-    /// drafter census; `DraftDemand` must supply the bank's launch-condition
-    /// policy words (`POLICY_WHOLE`, `POLICY_RESOLVED`, `next_policy[POLICY_WHOLE]`)
-    /// so launch-count evaluation succeeds on every GPU backend.
     #[test]
-    fn banked_mtp_drafter_demand_supplies_policy_words() {
+    fn banked_mtp_drafter_quotes_its_physical_launches() {
         let (definition, manifest) = crate::planning::fixtures::glm_slice_b_mtp_fixture();
         let selection = crate::ComponentSelection {
             head: true,
@@ -1245,69 +1566,112 @@ pub(crate) mod tests {
             )
             .unwrap()
             .expect("MTP plan produces a draft demand");
-            let mut saw_routed_land = false;
+            assert!(!draft.widths.is_empty());
             for width in &draft.widths {
-                for call in &width.demand.calls {
-                    if call.launches.kernel().name() == "routed_land" {
-                        saw_routed_land = true;
-                    }
-                    for rows in [1, 2] {
-                        call.launches.at(rows).unwrap_or_else(|error| {
-                            panic!(
-                                "{backend:?} drafter `{}` at {rows} rows: {error}",
-                                call.launches.kernel().name()
-                            )
-                        });
-                    }
+                assert!(!width.demand.calls.is_empty());
+                for rows in [1, 2] {
+                    assert!(
+                        width
+                            .demand
+                            .launches
+                            .at(rows)
+                            .unwrap_or_else(|error| {
+                                panic!("{backend:?} drafter at {rows} rows: {error}")
+                            })
+                            .launches()
+                            > 0
+                    );
                 }
             }
-            assert!(
-                saw_routed_land,
-                "{backend:?} banked MTP drafter census should include `routed_land`"
-            );
         }
     }
 
-    /// Build a minimal synthetic Inkling 2 `ModelDefinition` + `PackageManifest`.
-    /// - Non-looped: 2 blocks (0 = SWA window=128, 1 = global full attention).
-    /// - Looped: 4 logical visits over 3 physical layers (0 = prelude SWA, 1 = core pass 0
-    ///   global [SnapshotPrelude], 2 = core pass 1 global [ResetToPreludeAndBank + CrossPass]
-    ///   reusing physical layer 1's WeightDescriptors, 3 = coda SWA).
-    fn synthetic_inkling2_fixture(looped: bool) -> (ModelDefinition, magnitude_artifacts::PackageManifest) {
-        let decoder = crate::operators::block_attn_res::tests::make_test_inkling2_decoder(looped);
-        let definition = ModelDefinition {
-            family: magnitude_family_contracts::FamilyId("inkling2".into()),
-            artifact_identity: magnitude_artifacts::PackageIdentity {
-                target: magnitude_artifacts::ArtifactIdentity([9; 32]),
-                projector: None,
-            },
-            inputs: magnitude_family_contracts::InputSemantics { coordinate_axes: 1 },
-            decoder,
-            head: None,
-            draft: None,
-            vision: None,
+    fn routed_windows_fixture(
+        layers: u64,
+    ) -> (ModelDefinition, magnitude_artifacts::PackageManifest) {
+        use crate::planning::fixtures::{
+            RoutedShape, gemma_moe_fixture_manifest, routed_fixture_definition,
         };
-        let mut manifest = crate::planning::fixtures::fixture_manifest(&definition);
-        if let Some(magnitude_family_contracts::EntryNorm::Rms { norm, .. }) =
-            &definition.decoder.entry.norm
-        {
-            let nbytes = norm.weight.shape.iter().product::<u64>() * 2;
-            let offset = manifest.target.files[0].size;
-            manifest.target.tensors.push(magnitude_artifacts::gguf::TensorDescriptor {
-                name: norm.weight.name.clone(),
-                shape: norm.weight.shape.clone(),
-                encoding: magnitude_artifacts::gguf::Encoding::F16,
-                offset,
-                nbytes,
-            });
-            manifest.target.files[0].size += nbytes;
+        use magnitude_family_contracts::{HistoryRows, Operator, RowProducer, TokenDomain};
+        let mut definition = routed_fixture_definition(RoutedShape {
+            layers,
+            experts: 16,
+            selected: 2,
+            hidden: 256,
+            intermediate: 128,
+        });
+        for (i, block) in definition.decoder.blocks.iter_mut().enumerate() {
+            if i != 0 && (layers <= 2 || i + 1 != layers as usize) {
+                continue;
+            }
+            let Operator::Attention(attention) = &mut block.sublayers[0].op else {
+                panic!("expected an attention fixture");
+            };
+            let HistoryRows::Own(RowProducer::Projected(rows)) = &mut attention.history[0].rows
+            else {
+                panic!("expected projected attention history");
+            };
+            rows.domain = TokenDomain::Window { tokens: 128 };
         }
+        let manifest = gemma_moe_fixture_manifest(&definition);
         (definition, manifest)
     }
 
     #[test]
-    fn inkling2_decode_demand_emits_attention_history_and_window_bounds() {
-        let (definition, manifest) = synthetic_inkling2_fixture(false);
+    fn inkling2_residual_schedule_binds_real_visit_nodes_and_state() {
+        use crate::operators::block_attn_res::tests::make_test_inkling2_decoder;
+        use crate::planning::fixtures::{fixture_definition, fixture_manifest};
+        use crate::programs::decoder::{RowClass, build_target_step_graph};
+        use magnitude_batching::Demand;
+        for looped in [false, true] {
+            let mut def = fixture_definition();
+            def.decoder = make_test_inkling2_decoder(looped);
+            let load = ModelLoadPlan::derive(
+                &fixture_manifest(&def), &def,
+                crate::ComponentSelection { head: false, vision: false },
+                crate::resident_layout(crate::ExecutionPath::Native, BackendName::Cuda),
+                PlannedMethod::Plain, crate::assessment::assess::tests::LIMITS,
+            ).unwrap();
+            let plan = AssessmentGraphResourceBounds::program_plan(
+                &def, &load, PlannedMethod::Plain, KvCodec::Dense,
+            ).unwrap();
+            let specs = crate::native::target_specializations(
+                &def.decoder, &load, plan.target(), seismic::PrecisionContract::default(),
+            ).unwrap();
+            let has = |entry: &str| specs.iter().any(|s| s.entry() == entry);
+            assert!(has("attention_rel_bias") && has("inkling_head_prep") && has("causal_short_conv"));
+            assert_eq!(has("message_gate_mix"), looped);
+            for rows in [1, magnitude_kernels::entries::constants::VERIFY_ROWS as usize + 1] {
+                let (graph, layout) = build_target_step_graph(
+                    seismic::DeviceId(0), &def.decoder, plan.target(), None,
+                    RowClass::from_shape(rows, 1), Demand::ALL, true,
+                ).unwrap();
+                let stack = layout.block_attention.as_ref().unwrap();
+                assert_eq!(stack.plan.max_bank, usize::from(looped));
+                assert_eq!(stack.plan.final_sources, if looped { 4 } else { 3 });
+                let mut previous = stack.enter;
+                for b in &layout.blocks {
+                    let MixerStageNodes::BlockAttention(n) = b.mixer else { panic!("missing stack") };
+                    let Some(FfnStageNodes::GeneralRouted(r)) = b.ffn else { panic!("missing routed FFN") };
+                    assert_eq!(graph.node(r.select).unwrap().predecessors, [n.tail()]);
+                    assert_eq!(n.input[0].unwrap().controller.is_some(), b.block_index == 2);
+                    assert_eq!(block_consumer(b, WeightKind::PostShortConv, 1, None), b.ffn_post);
+                    assert!(n.kv.0 > previous.0 && n.post.0 > n.kv.0);
+                    previous = b.ffn_post.unwrap();
+                    assert_eq!(graph.node(previous).unwrap().predecessors, [r.tail()]);
+                }
+                assert_eq!(graph.node(stack.exit.unwrap()).unwrap().predecessors, [previous]);
+            }
+            let census = demand_on(&def, &load, KvCodec::Dense, BackendName::Cuda).unwrap();
+            let visits = def.decoder.blocks.len();
+            assert_eq!(census.calls.iter().filter(|c| c.work.history.is_some()).count(), visits);
+            assert_eq!(census.calls.iter().filter(|c| c.work.sequence_bytes != 0).count(), 4 * visits);
+        }
+    }
+
+    #[test]
+    fn routed_decode_demand_emits_attention_history_and_window_bounds() {
+        let (definition, manifest) = routed_windows_fixture(2);
         let load = ModelLoadPlan::derive(
             &manifest,
             &definition,
@@ -1322,15 +1686,12 @@ pub(crate) mod tests {
         .unwrap();
         let demand = demand(&definition, &load, KvCodec::Dense).unwrap();
 
-        let histories: Vec<HistoryRead> = demand
-            .calls
-            .iter()
-            .filter_map(|c| c.work.history)
-            .collect();
+        let histories: Vec<HistoryRead> =
+            demand.calls.iter().filter_map(|c| c.work.history).collect();
         assert_eq!(
             histories.len(),
             2,
-            "every Inkling 2 attention layer must report HistoryRead"
+            "every attention layer must report HistoryRead"
         );
         // Layer 0 is SWA (window = 128); layer 1 is full attention (window = None -> scales with depth).
         assert_eq!(histories[0].window, Some(128));
@@ -1340,15 +1701,14 @@ pub(crate) mod tests {
         assert!(histories[1].bytes_per_token > 0);
         assert!(histories[1].flops_per_token > 0);
 
-        for call in &demand.calls {
-            for rows in [1, magnitude_kernels::constants::VERIFY_ROWS] {
-                call.launches.at(rows).unwrap_or_else(|error| {
-                    panic!("`{}` at {rows} rows: {error}", call.launches.kernel().name())
-                });
-            }
+        for rows in [1, magnitude_kernels::entries::constants::VERIFY_ROWS] {
+            let quote = demand.launches.at(rows).unwrap_or_else(|error| {
+                panic!("requires a composed launch quote at {rows} rows: {error}")
+            });
+            assert!(quote.launches() > 0);
         }
 
-        // Verify banked streamed vs resident census (`BlockDecodeCensus::calls` vs `resident`).
+        // Verify the two bank placements produce distinct serving steps.
         let substrate = crate::planning::BankSubstrate::new(
             BackendName::Metal,
             seismic::NativeAllocations::EXACT,
@@ -1410,31 +1770,34 @@ pub(crate) mod tests {
                 .calls
                 .iter()
                 .any(|c| matches!(c.layer, Some(LayerCall::Routed(_)))),
-            "banked streamed Inkling 2 demand must tag routed layer calls"
+            "banked streamed demand must tag routed layer calls"
         );
         assert!(
             streamed_demand
                 .calls
                 .iter()
-                .any(|c| c.launches.kernel().name() == "routed_land"),
-            "banked streamed Inkling 2 demand must include `routed_land`"
+                .any(|c| c.kernel.name() == "routed_land"),
+            "banked streamed demand must include `routed_land`"
         );
         assert!(
             resident_demand
                 .calls
                 .iter()
-                .all(|c| c.launches.kernel().name() != "routed_land"),
-            "banked resident Inkling 2 demand must use resident census without `routed_land`"
+                .all(|c| c.kernel.name() != "routed_land"),
+            "banked resident demand must use resident census without `routed_land`"
         );
         assert!(
-            resident_demand.calls.iter().any(|c| c.work.experts.is_some()),
-            "banked resident Inkling 2 demand must still account for expert slab work"
+            resident_demand
+                .calls
+                .iter()
+                .any(|c| c.work.experts.is_some()),
+            "banked resident demand must still account for expert slab work"
         );
     }
 
     #[test]
-    fn inkling2_looped_decode_demand_counts_all_logical_visits() {
-        let (definition, manifest) = synthetic_inkling2_fixture(true);
+    fn decode_demand_charges_each_routed_block() {
+        let (definition, manifest) = routed_windows_fixture(4);
         let load = ModelLoadPlan::derive(
             &manifest,
             &definition,
@@ -1449,17 +1812,12 @@ pub(crate) mod tests {
         .unwrap();
         let demand = demand(&definition, &load, KvCodec::Dense).unwrap();
 
-        // 4 logical visits over 3 physical layers: visit 0 (SWA), visit 1 (global pass 0),
-        // visit 2 (global pass 1, sharing physical weights with visit 1), visit 3 (SWA).
-        let histories: Vec<HistoryRead> = demand
-            .calls
-            .iter()
-            .filter_map(|c| c.work.history)
-            .collect();
+        let histories: Vec<HistoryRead> =
+            demand.calls.iter().filter_map(|c| c.work.history).collect();
         assert_eq!(
             histories.len(),
             4,
-            "looped-core must emit HistoryRead for every logical visit, not just physical blocks"
+            "every attention block reads its own history"
         );
         assert_eq!(histories[0].window, Some(128));
         assert_eq!(histories[1].window, None);
@@ -1474,93 +1832,67 @@ pub(crate) mod tests {
             .count();
         assert_eq!(
             expert_calls, 8,
-            "looped-core must count expert slab reads across all 4 logical visits"
-        );
-        assert!(
-            demand
-                .calls
-                .iter()
-                .any(|c| c.launches.kernel().name() == "message_gate_mix_norm"),
-            "looped-core pass 1 must emit cross-pass message_gate_mix_norm"
+            "each of the four blocks reads its selected up and down projections"
         );
     }
 
     #[test]
-    fn routed_expert_norm_and_down_norm_combine_price_as_selected_expert_slabs_without_matmul_flops() {
-        use crate::programs::graph::sizing::SizedBoundPort;
-
-        fn one_launch(
-            _: BackendName,
-            _: &[(&str, Element)],
-            _: &[(&str, u64)],
-            _: &[(&str, u64, bool)],
-        ) -> Result<u64, seismic::ContractError> {
-            Ok(1)
-        }
-
-        let (definition, manifest) = synthetic_inkling2_fixture(false);
-        let load = ModelLoadPlan::derive(
-            &manifest,
-            &definition,
-            crate::ComponentSelection {
-                head: false,
-                vision: false,
-            },
-            crate::resident_layout(crate::ExecutionPath::Native, BackendName::Cpu),
-            PlannedMethod::Plain,
-            crate::assessment::assess::tests::LIMITS,
+    fn selected_expert_projection_charges_one_record_and_one_scale() {
+        let scale = crate::WeightScalePlan {
+            tensor: "test.accumulator".to_owned(),
+            stored: 1,
+            extent: 8,
+            resident_bytes: 32,
+        };
+        let mut work = Work::default();
+        add_expert(
+            &mut work,
+            Element::bf16(),
+            &[8, 128, 256],
+            true,
+            Some(&scale),
+            (64, 2),
         )
         .unwrap();
-        let programs = load.program_plan(&definition, KvCodec::Dense).unwrap();
-        let layout = ModelStateLayout::derive(&definition.decoder, &[], KvCodec::Dense, 0).unwrap();
-        let slot = &programs.target().blocks()[0];
+        let slabs = work.experts.unwrap();
+        assert_eq!((slabs.experts, slabs.selected), (64, 2));
+        assert_eq!(
+            slabs
+                .slab_bytes
+                .iter()
+                .map(|charge| charge.bytes)
+                .sum::<u64>(),
+            128 * 256 * 2 + 4
+        );
+        assert_eq!(slabs.slab_flops[0].flops, 128 * 256 * 2);
+    }
 
+    #[test]
+    fn selected_expert_norm_and_scale_read_one_record_without_matmul() {
         let (experts, selected, hidden) = (64u64, 6u64, 256u64);
         let elem = Element::bf16();
-        let full_bytes = elem.canonical_byte_len(&[experts, hidden]).unwrap();
         let one_row_bytes = elem.canonical_byte_len(&[1, hidden]).unwrap();
-
-        let ctx = BlockContext {
-            index: 0,
-            slot,
-            routed: Some((experts, selected)),
-            streamed_layer: None,
-            recurrent_first: 0,
-            ngram_first: 0,
-            layout: &layout,
-        };
-
-        for entry in ["routed_expert_norm", "routed_down_norm_combine"] {
-            let sized = SizedCall {
-                entry,
-                backend: BackendName::Cpu,
-                elements: vec![("N".into(), elem)],
-                dimensions: vec![("E".into(), experts), ("H".into(), hidden)],
-                bound_ports: vec![SizedBoundPort {
-                    parameter_ordinal: 0,
-                    element: elem,
-                    extents: vec![experts, hidden],
-                    bytes: full_bytes,
-                    is_weight: true,
-                    is_upload: false,
-                }],
-                timeline_before: 0,
-                eval_launches: one_launch,
-            };
-            let mut seen = SeenTwoPass::default();
-            let call = call_from_sized(&sized, &[], definition.decoder.vocabulary, Some(&ctx), &mut seen)
-                .unwrap();
-
+        for kind in [WeightKind::ExpertOutputNorm, WeightKind::ExpertScale] {
+            let entry = format!("{kind:?}");
+            let mut work = Work::default();
+            add_expert(
+                &mut work,
+                elem,
+                &[experts, hidden],
+                contracts(kind),
+                None,
+                (experts, selected),
+            )
+            .unwrap();
             assert!(
-                call.work.weights.is_empty(),
+                work.weights.is_empty(),
                 "{entry}: [E, H] norm weight must not be priced as reading all E rows"
             );
             assert!(
-                call.work.row_flops.is_empty(),
+                work.row_flops.is_empty(),
                 "{entry}: [E, H] norm weight must not be priced as a dense matmul"
             );
-            let exp = call
-                .work
+            let exp = work
                 .experts
                 .as_ref()
                 .unwrap_or_else(|| panic!("{entry}: expected per-selected-expert slab work"));
@@ -1607,7 +1939,10 @@ pub(crate) mod tests {
         }
         let manifest = gemma_moe_fixture_manifest(&definition);
         let backend = BackendName::Cuda;
-        let selection = crate::ComponentSelection { head: false, vision: false };
+        let selection = crate::ComponentSelection {
+            head: false,
+            vision: false,
+        };
         let places = 2048u64;
         let wide_limits = ResourceLimits {
             max_launch_rows: 512,

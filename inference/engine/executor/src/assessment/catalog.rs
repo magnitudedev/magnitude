@@ -15,8 +15,7 @@
 use super::AssessmentError;
 use crate::{
     resident_layout, AssessmentGraphResourceBounds, AssessmentMemoryTerms, ComponentSelection,
-    ExecutionPath, ModelLoadPlan, PlanError, PlannedMethod, ResourceCapacity, ResourceLimits,
-    ResourcePlanner, UnstreamedExperts,
+    ExecutionPath, ModelLoadPlan, PlanError, PlannedMethod, ResourceLimits, UnstreamedExperts,
 };
 use magnitude_artifacts::catalog_headers::{CatalogComponent, ComponentRole};
 use magnitude_artifacts::{
@@ -32,6 +31,22 @@ use magnitude_state::KvCodec;
 use seismic::BackendName;
 use std::collections::BTreeMap;
 use std::path::Path;
+
+pub(super) fn catalog_method(
+    definition: &magnitude_family_contracts::ModelDefinition,
+    head: bool,
+) -> PlannedMethod {
+    if !head {
+        PlannedMethod::Plain
+    } else if let Some(draft) = &definition.draft {
+        PlannedMethod::DFlash {
+            proposals: crate::draft_proposals(draft),
+            widths: crate::DraftWidths::Adaptive,
+        }
+    } else {
+        HEAD_METHOD
+    }
+}
 
 /// Catalog models whose target's load must derive whatever their catalog
 /// support level. Only the derivation test reads it: what the catalog serves
@@ -353,7 +368,6 @@ pub(super) fn recorded_substrate(
         recorded_wddm(backend),
         definition,
     )?;
-    crate::planning::routed_experts(definition)?;
     Ok(substrate)
 }
 
@@ -453,7 +467,9 @@ fn every_streamed_record_converts_on_the_host_as_its_reference() {
         let expected = resident
             .repack_reference(source, &[n as u64, k as u64], &stored)
             .unwrap_or_else(|| panic!("{context}: no reference"));
-        let largest = ((128 << 10) / conversion.source_bytes(tile, k)).max(1);
+        let tile_bytes = conversion.source_bytes(tile, k);
+        let largest =
+            (crate::experts::conversion_piece_bytes(record, 1, tile_bytes) / tile_bytes).max(1);
         for tiles in [1, largest] {
             let mut converted = vec![0xa5; expected.len()];
             let pieces = std::num::NonZeroUsize::new(tiles).unwrap();
@@ -521,17 +537,13 @@ fn derive_terms(
 ) -> Result<String, Underived> {
     load.program_plan(definition, KvCodec::AffineK8V4)
         .map_err(|error| Underived::failed(error.to_string()))?;
-    // Each call's launches are its entry's declaration's at the statics the
-    // load prepares it with.
+    // Check dispatch quotes at both ends of the decoder row ladder.
     let demands = [KvCodec::Dense, KvCodec::AffineK8V4]
         .into_iter()
         .map(|codec| {
             let demand = crate::assessment::demand::tests::demand_on(definition, load, codec, backend)?;
-            // Every call's launches at one and at the decode rows' most.
-            for call in &demand.calls {
-                for rows in [1, magnitude_kernels::constants::VERIFY_ROWS] {
-                    call.launches.at(rows)?;
-                }
+            for rows in [1, magnitude_kernels::entries::constants::VERIFY_ROWS] {
+                demand.launches.at(rows)?;
             }
             Ok(demand)
         })
@@ -544,20 +556,7 @@ fn derive_terms(
         PlannedMethod::Plain,
         LIMITS,
     );
-    // Building every graph the load prepares proves no call lies outside
-    // its kernel's domain on the backend.
-    let graphs = ResourcePlanner::state_plan(
-        definition,
-        load,
-        PlannedMethod::Plain,
-        KvCodec::AffineK8V4,
-        LIMITS,
-        ResourceCapacity {
-            domain_bytes: 64 << 30,
-            tensor_operations: crate::TensorOperations::Absent,
-            allocations: seismic::NativeAllocations::EXACT,
-        },
-    )
+    let graphs = state_at_limits(definition, load, PlannedMethod::Plain, backend)
     .and_then(|state| {
         AssessmentGraphResourceBounds::derive(
             definition,
@@ -843,18 +842,7 @@ fn plan_and_charge_separate_draft(
                 terms.head_weights > 0,
                 "{context}: the draft's weights are charged"
             );
-            let state = ResourcePlanner::state_plan(
-                &definition,
-                &load,
-                method,
-                KvCodec::AffineK8V4,
-                LIMITS,
-                ResourceCapacity {
-                    domain_bytes: 64 << 30,
-                    tensor_operations: crate::TensorOperations::Absent,
-                    allocations: seismic::NativeAllocations::EXACT,
-                },
-            )
+            let state = state_at_limits(&definition, &load, method, backend)
             .unwrap_or_else(|error| panic!("{context}: {error}"));
             let graph = AssessmentGraphResourceBounds::derive(
                 &definition,
@@ -867,7 +855,7 @@ fn plan_and_charge_separate_draft(
             )
             .unwrap_or_else(|error| panic!("{context}: {error}"));
             assert!(graph.total_bytes > 0, "{context}");
-            // Every draft class's exact graph seals into its certified layout.
+            // Combined storage must cover each actual class's typed entry calls.
             let programs = load
                 .program_plan(&definition, KvCodec::AffineK8V4)
                 .unwrap_or_else(|error| panic!("{context}: {error}"));
@@ -884,14 +872,11 @@ fn plan_and_charge_separate_draft(
                 programs.draft().unwrap().has_bank(),
             )
             .unwrap_or_else(|error| panic!("{context}: {error}"));
-            crate::programs::native_draft::verify_draft_family_certificates(
-                backend,
-                &load,
-                programs.draft().unwrap(),
-                &geometry,
-                &classes,
-            )
-            .unwrap_or_else(|error| panic!("{context}: {error}"));
+            super::draft_census::check_classes(backend, &classes, |catalog, classes| {
+                crate::programs::native_draft::PreparedDraftGraphs::census(
+                    catalog, &load, programs.draft().unwrap(), &geometry, classes.iter().copied(),
+                )
+            }).unwrap_or_else(|error| panic!("{context}: {error}"));
         }
     }
 }
@@ -1052,6 +1037,7 @@ fn every_catalog_variant_lists_kernels_over_every_finalized_readout() {
                 }
             }
             for (method, head, definition, draft_component) in loads {
+                let planned = catalog_method(&definition, head);
                 let manifest = PackageManifest {
                     identity,
                     target: component(&target_file, &target, identity.target),
@@ -1066,14 +1052,16 @@ fn every_catalog_variant_lists_kernels_over_every_finalized_readout() {
                 };
                 for backend in BackendName::ALL {
                     let context = format!("{context} {method} {}", backend.as_str());
-                    let progressive =
-                        crate::programs::graph::readout::reads_progressive_heads(backend).unwrap();
                     let listed = |load: ModelLoadPlan, choices: &[crate::ReadoutClassChoice]| {
                         let load = load.finalize_readout(choices)?;
                         let plan = load
                             .program_plan(&definition, KvCodec::AffineK8V4)
                             .map_err(|error| error.to_string())?;
-                        crate::HostProcessBytes::derive(&definition, &load, &plan, LIMITS, backend)
+                        let state = state_at_limits(&definition, &load, planned, backend)?;
+                        let graph = AssessmentGraphResourceBounds::derive(
+                            &definition, &load, &state, planned, KvCodec::AffineK8V4, LIMITS, backend,
+                        ).map_err(|error| error.to_string())?;
+                        crate::HostProcessBytes::from_graph_bounds(&definition, &plan, &graph, backend)
                     };
                     let load = match crate::operators::admit(&definition, head)
                         .map_err(|error| error.to_string())
@@ -1083,17 +1071,11 @@ fn every_catalog_variant_lists_kernels_over_every_finalized_readout() {
                                 &definition,
                                 selection,
                                 resident_layout(ExecutionPath::Native, backend),
-                                PlannedMethod::Plain,
+                                planned,
                                 LIMITS,
                             )
                         })
-                        .and_then(|load| {
-                            if progressive {
-                                load.with_readout_candidates(&definition)
-                            } else {
-                                Ok(load)
-                            }
-                        }) {
+                        .and_then(|load| load.with_readout_candidates(&definition)) {
                         Ok(load) => load,
                         Err(error) => {
                             outside.push(format!("{context}: {error}"));
@@ -1136,63 +1118,23 @@ fn every_catalog_variant_lists_kernels_over_every_finalized_readout() {
     assert!(!finalized.is_empty(), "no catalog load offers views");
 }
 
-/// How the outlines of a test of graph traces were answered, and how long
-/// each took: from a trace recorded before, or by recording one.
-#[derive(Default)]
-struct TraceTally {
-    answered: (u32, std::time::Duration),
-    recorded: (u32, std::time::Duration),
-}
-
-impl TraceTally {
-    /// `outline`'s result, tallied as answered where the family's count of
-    /// traces recorded (`traces`) did not move, else as recorded.
-    fn outline<T>(&mut self, traces: impl Fn() -> usize, outline: impl FnOnce() -> T) -> T {
-        let before = traces();
-        let began = std::time::Instant::now();
-        let outlined = outline();
-        let elapsed = began.elapsed();
-        let tally = if traces() == before { &mut self.answered } else { &mut self.recorded };
-        *tally = (tally.0 + 1, tally.1 + elapsed);
-        outlined
-    }
-
-    /// Print the tally over `rows` rows, `traces` traces recorded in all.
-    fn report(&self, rows: usize, traces: usize) {
-        let mean = |(count, total): (u32, std::time::Duration)| total.checked_div(count.max(1)).unwrap_or_default();
-        println!(
-            "{rows} rows; {traces} traces recorded for {} outlines ({:?} each), {} outlines answered by a trace ({:?} each)",
-            self.recorded.0,
-            mean(self.recorded),
-            self.answered.0,
-            mean(self.answered)
-        );
-    }
-}
-
 /// The state `load` of `definition` plans for `method` at the standard
 /// service's limits, its domain unbounded for the purpose.
 fn state_at_limits(
     definition: &magnitude_family_contracts::ModelDefinition,
     load: &ModelLoadPlan,
     method: PlannedMethod,
+    backend: BackendName,
 ) -> Result<crate::StateResourcePlan, String> {
-    ResourcePlanner::state_plan(
+    let device_spec = crate::offline_verify::default_device_spec_for_backend(backend);
+    crate::offline_verify::offline_state_plan(
         definition,
         load,
         method,
         KvCodec::AffineK8V4,
         LIMITS,
-        ResourceCapacity { domain_bytes: 64 << 30, tensor_operations: crate::TensorOperations::Absent, allocations: seismic::NativeAllocations::EXACT },
+        &device_spec,
     )
-}
-
-/// What a test of graph traces compares of each graph class: its storage,
-/// plan heap and bound heap.
-fn class_terms<'a, C: crate::programs::graph::draft::Certified + 'a>(
-    certified: impl IntoIterator<Item = &'a C>,
-) -> Vec<(seismic::NativeGraphStorageBytes, seismic::HostHeap, seismic::HostHeap)> {
-    certified.into_iter().map(|class| (class.storage_bytes(), class.plan_heap(), class.bound_heap())).collect()
 }
 
 /// A served draft head's load at the standard service's limits on
@@ -1208,7 +1150,7 @@ fn head_plans(
     let layout = resident_layout(ExecutionPath::Native, backend);
     let load = ModelLoadPlan::derive(manifest, definition, HEAD_SELECTION, layout, method, LIMITS).ok()?;
     let line = format!("{name} {}", backend.as_str());
-    let state = state_at_limits(definition, &load, method).unwrap_or_else(|error| panic!("{line}: its state plans: {error}"));
+    let state = state_at_limits(definition, &load, method, backend).unwrap_or_else(|error| panic!("{line}: its state plans: {error}"));
     let program = load
         .program_plan(definition, KvCodec::AffineK8V4)
         .unwrap_or_else(|error| panic!("{line}: its program plan: {error}"));
@@ -1230,85 +1172,81 @@ const HEAD_METHOD: PlannedMethod = PlannedMethod::Mtp {
     widths: crate::DraftWidths::Adaptive,
 };
 
-/// Every served target's state copy graphs, outlined from the family's graph
-/// traces (`seismic::trace`: recorded once per topology, answering every
-/// later model its guards and shapes admit), hold exactly what the load's
-/// layouts of the same classes hold, layout by layout, on `backend` at
-/// the standard service's limits: storage, census and both host heaps. How
-/// many traces were recorded for how many outlines, and the time of an
-/// outline a trace answered against one it recorded, are printed.
-fn every_served_target_outlines_its_state_copies_from_traces(backend: BackendName) {
-    use crate::programs::native_state::{certify_copy_family, copy_traces_recorded, state_copy_classes};
+/// The largest legal store move must fit one row-map upload. Count kernel
+/// handles separately so adding a width or batch class incurs no extra code.
+fn every_served_target_fits_its_state_copy_maps(backend: BackendName) {
+    use crate::programs::native_state::{
+        copy_elements, state_copy_classes, state_copy_heap, state_copy_spec, state_copy_storage,
+    };
     let row_classes = magnitude_batching::row_classes(LIMITS.max_launch_rows)
         .into_iter()
         .map(|rows| rows as u64)
         .collect::<Vec<_>>();
-    let (mut rows, mut failures, mut tally) = (0, Vec::new(), TraceTally::default());
+    let mut checked = 0;
     for (name, definition, manifest) in served_targets() {
-        // A target need not have a resident form on every backend.
         let Ok(load) = plain_load(&manifest, &definition, backend) else {
             continue;
         };
-        let line = format!("{name} {}", backend.as_str());
-        let state = state_at_limits(&definition, &load, PlannedMethod::Plain)
-            .unwrap_or_else(|error| panic!("{line}: its state plans: {error}"));
+        let state = state_at_limits(&definition, &load, PlannedMethod::Plain, backend)
+            .unwrap_or_else(|error| panic!("{name} {backend:?} state plan failed with {error}"));
         let classes = state_copy_classes(state.target_state(), state.head_state(), &row_classes)
-            .unwrap_or_else(|error| panic!("{line}: its copy classes: {error}"));
-        let outlined = tally.outline(copy_traces_recorded, || certify_copy_family::<crate::programs::graph::sizing::SizingOutline>(backend, &classes));
-        let certified = certify_copy_family::<seismic::NativeGraphLayout>(backend, &classes);
-        rows += 1;
-        match (outlined, certified) {
-            (Ok((storage, graphs, outlines)), Ok((held, recorded_graphs, layouts))) => {
-                let (outlined, laid) = (class_terms(&outlines), class_terms(&layouts));
-                if storage != held || graphs != recorded_graphs || outlined != laid {
-                    failures.push(format!("{line}: outlined {storage:?} {outlined:?}, laid out {held:?} {laid:?}"));
+            .unwrap_or_else(|error| panic!("{name} {backend:?} copy classes failed with {error}"));
+        let mut largest = 0;
+        for store in std::iter::once(state.target_state()).chain(state.head_state()) {
+            for domain in &store.domains {
+                if domain.components.iter().any(|component| !component.planes().is_empty()) {
+                    largest = largest.max(domain.rows);
                 }
             }
-            (outlined, certified) => failures.push(format!(
-                "{line}: outlined {:?}, laid out {:?}",
-                outlined.err(),
-                certified.err()
-            )),
+            if !store.recurrent_components.is_empty() {
+                largest = largest.max(store.bank_capacity.storage_total().unwrap());
+            }
         }
+        let rows = magnitude_batching::row_class(largest.min(LIMITS.max_launch_rows)).unwrap();
+        let storage = state_copy_storage(&classes).unwrap();
+        assert_eq!(storage.upload, rows as u64 * 8, "{name} {backend:?}");
+        assert_eq!((storage.workspace, storage.output), (0, 0));
+        let mut representatives: Vec<crate::programs::native_state::StateCopyClass> = Vec::new();
+        for class in &classes {
+            let spec = state_copy_spec(class.element);
+            assert_eq!(spec.precision, seismic::PrecisionContract::Exact);
+            if !representatives.iter().any(|previous| previous.element == class.element) {
+                representatives.push(*class);
+            }
+        }
+        assert_eq!(state_copy_heap(copy_elements(&classes)), state_copy_heap(copy_elements(&representatives)));
+        checked += 1;
     }
-    tally.report(rows, copy_traces_recorded());
-    assert!(rows > 0);
-    assert!(failures.is_empty(), "{} of {rows} rows differ:\n{}", failures.len(), failures.join("\n"));
+    assert!(checked > 0);
 }
 
 #[test]
 #[ignore = "the served catalog's headers: run on a rig host"]
-fn every_served_target_outlines_its_state_copies_from_traces_on_cpu() {
-    every_served_target_outlines_its_state_copies_from_traces(BackendName::Cpu);
+fn every_served_target_fits_its_state_copy_maps_on_cpu() {
+    every_served_target_fits_its_state_copy_maps(BackendName::Cpu);
 }
 
 #[test]
 #[ignore = "the served catalog's headers: run on a rig host"]
-fn every_served_target_outlines_its_state_copies_from_traces_on_metal() {
-    every_served_target_outlines_its_state_copies_from_traces(BackendName::Metal);
+fn every_served_target_fits_its_state_copy_maps_on_metal() {
+    every_served_target_fits_its_state_copy_maps(BackendName::Metal);
 }
 
 #[test]
 #[ignore = "the served catalog's headers: run on a rig host"]
-fn every_served_target_outlines_its_state_copies_from_traces_on_cuda() {
-    every_served_target_outlines_its_state_copies_from_traces(BackendName::Cuda);
+fn every_served_target_fits_its_state_copy_maps_on_cuda() {
+    every_served_target_fits_its_state_copy_maps(BackendName::Cuda);
 }
 
 #[test]
 #[ignore = "the served catalog's headers: run on a rig host"]
-fn every_served_target_outlines_its_state_copies_from_traces_on_vulkan() {
-    every_served_target_outlines_its_state_copies_from_traces(BackendName::Vulkan);
+fn every_served_target_fits_its_state_copy_maps_on_vulkan() {
+    every_served_target_fits_its_state_copy_maps(BackendName::Vulkan);
 }
 
-/// Every causal draft head of a served target ([`served_heads`]: its own
-/// or its catalog draft's) outlines its head graphs
-/// from the head's traces exactly as its own recording lays them out, on
-/// `backend` where it loads: per row, the family's storage and each class's
-/// storage, plan heap and bound heap. The counts of traces recorded, and the
-/// time of an outline a trace answered against one it recorded, are printed.
-fn every_served_head_outlines_its_graphs_from_traces(backend: BackendName) {
-    use crate::programs::native_head::{certify_head_family, head_graph_classes, head_traces_recorded};
-    let (mut rows, mut failures, mut tally) = (0, Vec::new(), TraceTally::default());
+fn every_served_head_matches_individual_shape_censuses(backend: BackendName) {
+    use crate::programs::native_head::{PreparedHeadGraphs, head_graph_classes};
+    let (mut rows, mut failures) = (0, Vec::new());
     for (component, (name, definition, manifest)) in served_heads() {
         let Some(head) = definition.head.as_ref() else {
             continue;
@@ -1329,59 +1267,46 @@ fn every_served_head_outlines_its_graphs_from_traces(backend: BackendName) {
         let geometry = head_state.head_geometry().unwrap_or_else(|error| panic!("{line}: {error}"));
         let classes = head_graph_classes(LIMITS, geometry, HEAD_METHOD.draft_rows(), load.chains_front(), head_program.has_bank())
         .unwrap_or_else(|error| panic!("{line}: its head classes: {error}"));
-        let binding = head_program.blocks()[0];
-        let outlined = tally.outline(head_traces_recorded, || {
-            certify_head_family::<crate::programs::graph::sizing::SizingOutline>(backend, &load, &definition.decoder, head_block, binding, &classes)
-                .map(|(storage, outlines)| (storage, class_terms(outlines.values())))
-        });
-        let laid = certify_head_family::<seismic::NativeGraphLayout>(backend, &load, &definition.decoder, head_block, binding, &classes)
-            .map(|(storage, layouts)| (storage, class_terms(layouts.values())));
         rows += 1;
-        match (outlined, laid) {
-            (Ok(outlined), Ok(laid)) if outlined == laid => {}
-            (outlined, laid) => failures.push(format!("{line}: outlined {outlined:?}, laid out {laid:?}")),
+        if let Err(error) = super::draft_census::check_classes(backend, &classes, |catalog, classes| {
+            PreparedHeadGraphs::census(catalog, head_program, &load, &definition.decoder, head_block, classes.iter().copied())
+        }) {
+            failures.push(format!("{line}: {error}"));
         }
     }
-    tally.report(rows, head_traces_recorded());
     assert!(rows > 0);
     assert!(failures.is_empty(), "{} of {rows} rows differ:\n{}", failures.len(), failures.join("\n"));
 }
 
 #[test]
 #[ignore = "the served catalog's headers: run on a rig host"]
-fn every_served_head_outlines_its_graphs_from_traces_on_cpu() {
-    every_served_head_outlines_its_graphs_from_traces(BackendName::Cpu);
+fn every_served_head_matches_individual_shape_censuses_on_cpu() {
+    every_served_head_matches_individual_shape_censuses(BackendName::Cpu);
 }
 
 #[test]
 #[ignore = "the served catalog's headers: run on a rig host"]
-fn every_served_head_outlines_its_graphs_from_traces_on_metal() {
-    every_served_head_outlines_its_graphs_from_traces(BackendName::Metal);
+fn every_served_head_matches_individual_shape_censuses_on_metal() {
+    every_served_head_matches_individual_shape_censuses(BackendName::Metal);
 }
 
 #[test]
 #[ignore = "the served catalog's headers: run on a rig host"]
-fn every_served_head_outlines_its_graphs_from_traces_on_cuda() {
-    every_served_head_outlines_its_graphs_from_traces(BackendName::Cuda);
+fn every_served_head_matches_individual_shape_censuses_on_cuda() {
+    every_served_head_matches_individual_shape_censuses(BackendName::Cuda);
 }
 
 #[test]
 #[ignore = "the served catalog's headers: run on a rig host"]
-fn every_served_head_outlines_its_graphs_from_traces_on_vulkan() {
-    every_served_head_outlines_its_graphs_from_traces(BackendName::Vulkan);
+fn every_served_head_matches_individual_shape_censuses_on_vulkan() {
+    every_served_head_matches_individual_shape_censuses(BackendName::Vulkan);
 }
 
-/// Every shared draft head of a served target ([`served_heads`]: a shared
-/// head is a draft component's, so it comes from a catalog draft)
-/// outlines its head graphs
-/// from the shared head's traces exactly as its own recording lays them
-/// out, on `backend` where it loads (as
-/// `every_served_head_outlines_its_graphs_from_traces`).
-fn every_served_shared_head_outlines_its_graphs_from_traces(backend: BackendName) {
+fn every_served_shared_head_matches_individual_shape_censuses(backend: BackendName) {
     use crate::programs::native_shared_head::{
-        SharedHeadGeometry, certify_shared_head_family, shared_head_graph_classes, shared_head_traces_recorded,
+        SharedHeadGeometry, PreparedSharedHeadGraphs, shared_head_graph_classes,
     };
-    let (mut rows, mut failures, mut tally) = (0, Vec::new(), TraceTally::default());
+    let (mut rows, mut failures) = (0, Vec::new());
     for (component, (name, definition, manifest)) in served_heads() {
         let Some(head) = definition.head.as_ref() else {
             continue;
@@ -1401,43 +1326,37 @@ fn every_served_shared_head_outlines_its_graphs_from_traces(backend: BackendName
             .unwrap_or_else(|error| panic!("{line}: its shared head geometry: {error}"));
         let classes = shared_head_graph_classes(LIMITS, HEAD_METHOD.draft_rows())
             .unwrap_or_else(|error| panic!("{line}: its shared head classes: {error}"));
-        let outlined = tally.outline(shared_head_traces_recorded, || {
-            certify_shared_head_family::<crate::programs::graph::sizing::SizingOutline>(backend, &load, &geometry, classes.iter().copied())
-                .map(|(storage, outlines)| (storage, class_terms(outlines.values())))
-        });
-        let laid = certify_shared_head_family::<seismic::NativeGraphLayout>(backend, &load, &geometry, classes.iter().copied())
-            .map(|(storage, layouts)| (storage, class_terms(layouts.values())));
         rows += 1;
-        match (outlined, laid) {
-            (Ok(outlined), Ok(laid)) if outlined == laid => {}
-            (outlined, laid) => failures.push(format!("{line}: outlined {outlined:?}, laid out {laid:?}")),
+        if let Err(error) = super::draft_census::check_classes(backend, &classes, |catalog, classes| {
+            PreparedSharedHeadGraphs::census(catalog, &load, &geometry, classes.iter().copied())
+        }) {
+            failures.push(format!("{line}: {error}"));
         }
     }
-    tally.report(rows, shared_head_traces_recorded());
     assert!(rows > 0);
     assert!(failures.is_empty(), "{} of {rows} rows differ:\n{}", failures.len(), failures.join("\n"));
 }
 
 #[test]
 #[ignore = "the served catalog's headers: run on a rig host"]
-fn every_served_shared_head_outlines_its_graphs_from_traces_on_cpu() {
-    every_served_shared_head_outlines_its_graphs_from_traces(BackendName::Cpu);
+fn every_served_shared_head_matches_individual_shape_censuses_on_cpu() {
+    every_served_shared_head_matches_individual_shape_censuses(BackendName::Cpu);
 }
 
 #[test]
 #[ignore = "the served catalog's headers: run on a rig host"]
-fn every_served_shared_head_outlines_its_graphs_from_traces_on_metal() {
-    every_served_shared_head_outlines_its_graphs_from_traces(BackendName::Metal);
+fn every_served_shared_head_matches_individual_shape_censuses_on_metal() {
+    every_served_shared_head_matches_individual_shape_censuses(BackendName::Metal);
 }
 
 #[test]
 #[ignore = "the served catalog's headers: run on a rig host"]
-fn every_served_shared_head_outlines_its_graphs_from_traces_on_cuda() {
-    every_served_shared_head_outlines_its_graphs_from_traces(BackendName::Cuda);
+fn every_served_shared_head_matches_individual_shape_censuses_on_cuda() {
+    every_served_shared_head_matches_individual_shape_censuses(BackendName::Cuda);
 }
 
 #[test]
 #[ignore = "the served catalog's headers: run on a rig host"]
-fn every_served_shared_head_outlines_its_graphs_from_traces_on_vulkan() {
-    every_served_shared_head_outlines_its_graphs_from_traces(BackendName::Vulkan);
+fn every_served_shared_head_matches_individual_shape_censuses_on_vulkan() {
+    every_served_shared_head_matches_individual_shape_censuses(BackendName::Vulkan);
 }

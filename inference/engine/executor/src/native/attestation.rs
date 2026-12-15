@@ -1,131 +1,63 @@
-//! Ordered callable native slots constructed from the one ProgramPlan.
-//! Preparation is the only place a checked binding lookup is permitted.
+//! Prepare a single typed catalog for each admitted device. Mesh ranks take
+//! the same catalog as an ordinary decoder. Auxiliary programs keep their
+//! handles across target import and component reload.
 
-use super::preparation::PreparationInputs;
-use super::tuning::{TunedEntry, TuningContext, TuningLimits};
-use super::*;
-use crate::SublayerTail;
-use crate::programs::native_target_graph::TARGET_TABLE;
+use super::{
+    AttestedImport, CatalogError, CatalogFailure, FormationReport, ImportKernels,
+    QualificationCase, QualificationReport, TargetCatalog, TuningContext, TuningEvent, TuningRoom,
+    preparation::warm_target, qualification::qualify_target,
+};
 use crate::{
-    DrafterProgramPlan, ExecutionPlanDraft, FeedForwardProgramSlot, HeadBinding, ImportProgramSlot,
-    MixerProgramSlot, PlanError, PlannedDevice, ProgramPlan, ReadoutHead,
+    ExecutionPath, ExecutionPlanDraft, ImportProgramSlot,
+    ProgramPlan, TargetProgramPlan,
+    experts::{BankSite, assess_sites},
+    programs::{
+        decoder::DecoderProgram,
+        native_state::StateKernels,
+    },
 };
-use magnitude_family_contracts::{ProgressivePlane, SublayerIndex, WeightScope};
-use magnitude_kernels::{
-    feature_rows, import_dense, packing_bound, project_rows, repack_weight, selection_notice,
-    tap_rows, token_confidence, widen_rows,
-};
-use std::rc::Rc;
+use seismic::{BackendName, Device, Element, Tensor};
+use std::{cell::RefCell, fmt, sync::Arc, time::Instant};
+
+struct PreparedDecoder {
+    catalog: TargetCatalog,
+    plan: TargetProgramPlan,
+    state: Option<crate::StateResourcePlan>,
+}
 
 pub struct AttestedPrograms {
     backend: BackendName,
-    tuned: Vec<TunedEntry>,
-    unprepared: usize,
-    readout_choices: Vec<crate::ReadoutClassChoice>,
-    pub(super) owner: Tensor,
+    owner: Tensor,
     report: QualificationReport,
-    pub(super) target: AttestedTarget,
-    pub(super) drafter: Option<AttestedDrafter>,
-    pub(super) vision: Option<AttestedVision>,
-    pub(super) state: AttestedState,
-    pub(super) imports: std::cell::RefCell<Vec<(ImportProgramSlot, AttestedImport)>>,
-    /// The copy of a step's token rows
-    /// (`ProgramPlan::copies_token_rows`).
-    pub(super) notice: Option<NativeKernel<selection_notice::Entry>>,
-    target_graphs: Option<std::sync::Arc<crate::PreparedTargetGraphs>>,
-    target_readout_graphs: Option<std::sync::Arc<crate::PreparedTargetReadoutGraphs>>,
+    imports: RefCell<Vec<(ImportProgramSlot, AttestedImport)>>,
     drafter_graphs: Option<crate::PreparedDrafterGraphs>,
-    vision_graphs: Option<Rc<crate::programs::native_vision::PreparedVisionGraphs>>,
-    state_graphs: Option<Rc<crate::programs::native_state::PreparedStateCopyGraphs>>,
+    vision_graphs: Option<Arc<crate::PreparedVisionGraphs>>,
+    // Rank-zero vision can bind after the decoder has taken its catalog.
+    precision: seismic::PrecisionContract,
+    state: StatePreparation,
+    decoder: RefCell<Option<PreparedDecoder>>,
+    bank_sites: Vec<Option<BankSite>>,
 }
 
-#[derive(Clone)]
-pub(crate) struct AttestedTarget {
-    pub residual_features: Option<NativeKernel<feature_rows::Entry>>,
-    pub embedding: NativeKernel<embedding_rows::Entry>,
-    pub entry_norm: Option<NativeKernel<post_norm_residual::Entry>>,
-    pub blocks: Vec<AttestedTargetBlock>,
-    pub readout: ReadoutKernels,
-    pub features: Option<NativeKernel<readout_features_rows::Entry>>,
-    pub shape: NativeKernel<shape_rows::Entry>,
-    pub sample: NativeKernel<sample_rows::Entry>,
-    /// The copy of a step's token rows (`selection_notice`), of a load that
-    /// copies them (`ModelLoadPlan::copies_token_rows`): a fronting load's
-    /// selecting readout exports its token rows through it
-    /// (`TokenRowPorts`).
-    pub token_copy: Option<NativeKernel<selection_notice::Entry>>,
-    /// A separate draft's taps, when one drafts.
-    pub taps: Option<TapKernels>,
-    /// The per-layer entry, when the model has per-layer inputs.
-    pub per_layer: Option<PerLayerEntryKernels>,
-    /// The tuned `attention_rel_bias` kernel for `ResidualForm::BlockAttention`
-    /// decoders (`PreparedBlockAttnRes`).
-    pub attention_rel_bias: Option<NativeKernel<magnitude_kernels::attention_rel_bias::Entry>>,
-    /// The tuned ranged `project_rows` kernels for `ResidualForm::BlockAttention`
-    /// decoders (`PreparedBlockAttnRes`).
-    pub block_attn_res_projects: HashMap<ProjectRowsKey, RangedKernels<project_rows::Entry>>,
-    /// The tuned ranged `project_segments` kernels for `ResidualForm::BlockAttention`
-    /// decoders (`PreparedBlockAttnRes`).
-    pub block_attn_res_segments:
-        HashMap<ProjectSegmentsKey, RangedKernels<magnitude_kernels::project_segments::Entry>>,
+enum StatePreparation {
+    Qualified(StateKernels),
+    Ready(Arc<crate::PreparedStateCopies>),
 }
 
-#[derive(Clone)]
-pub(crate) struct AttestedTargetBlock {
-    pub mixer: AttestedMixer,
-    /// Absent for a lone mixer block.
-    pub feed_forward: Option<AttestedFeedForward>,
-    /// The post-norm output scales of the block's sublayers.
-    pub output_scales: OutputScales,
-    /// The per-layer input sublayer's entries, when the block has one.
-    pub per_layer: Option<PerLayerKernels>,
-    /// The decoder's hyper-connection streams' entries, when it has them.
-    pub streams: Option<StreamsKernels>,
-    /// The n-gram input's entries, when the block has one.
-    pub ngram: Option<NGramKernels>,
-    /// The bank entries of a routed feed-forward whose experts stream.
-    pub bank: Option<super::ExpertBankKernels>,
-    /// Why its bank's entries' CPU site was refused at qualification, where
-    /// it was (the site is then gone).
-    pub site_refused: Option<String>,
+fn preparation(entry: &'static str, error: impl fmt::Display) -> CatalogFailure {
+    CatalogFailure::Preparation {
+        entry,
+        bindings: "compiled program".to_owned(),
+        outcome: error.to_string(),
+    }
 }
 
-/// The factor a sublayer's post-norm row op scales its result by: 1, or the
-/// layer's output scale (`OutputForm::ScaledPostNorm`), read from the
-/// artifact because it is a value of the sealed graph.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct OutputScales {
-    pub mixer: f32,
-    pub feed_forward: f32,
-    pub per_layer: f32,
-}
-
-/// The tails of a block's mixer, feed-forward and per-layer sublayers that
-/// decide their output scales (`OutputScales`); `None` for a sublayer whose
-/// scale is 1 whatever the artifact holds.
-pub(crate) fn output_tails(block: crate::TargetBlockProgramSlot) -> [Option<SublayerTail>; 3] {
-    [
-        match block.mixer() {
-            MixerProgramSlot::Attention(binding) => Some(binding.tail),
-            _ => None,
-        },
-        match block.feed_forward() {
-            Some(FeedForwardProgramSlot::Dense(binding)) => Some(binding.tail),
-            Some(FeedForwardProgramSlot::GeneralRouted(binding)) => Some(binding.tail),
-            Some(FeedForwardProgramSlot::Parallel(binding)) => Some(SublayerTail::PostNorm {
-                norm: binding.norm,
-                scaled: binding.scaled,
-            }),
-            _ => None,
-        },
-        block.per_layer().map(|binding| binding.tail),
-    ]
-}
-
-/// Whether a sublayer of `tail` scales its result by its layer's output
-/// scale, a value of the artifact (`output_scale`); otherwise by 1.
-pub(crate) fn reads_layer_scale(tail: Option<SublayerTail>) -> bool {
-    matches!(tail, Some(SublayerTail::PostNorm { scaled: true, .. }))
+fn missing(entry: &'static str, binding: impl fmt::Debug) -> CatalogFailure {
+    CatalogFailure::Qualification {
+        entry,
+        bindings: format!("{binding:?}"),
+        outcome: "ordered program slot was not prepared".into(),
+    }
 }
 
 /// The source values of a planned role stored as F32 or BF16, as F32 (a
@@ -188,305 +120,190 @@ fn check_rotary_divisors(
     Ok(())
 }
 
-/// The output scale of the sublayer whose weights `scope` names, with
-/// `tail`.
-fn output_scale(
-    load: &crate::ModelLoadPlan,
-    tuning: TuningContext<'_>,
-    scope: WeightScope,
-    tail: Option<SublayerTail>,
-) -> Result<f32, CatalogFailure> {
-    let failure = |outcome: String| CatalogFailure::Preparation {
-        entry: "post_norm_residual",
-        bindings: format!("layer scale of {scope:?}"),
-        outcome,
-    };
-    if !reads_layer_scale(tail) {
-        return Ok(1.0);
-    }
-    let role = magnitude_family_contracts::WeightRole {
-        scope,
-        kind: magnitude_family_contracts::WeightKind::LayerScale,
-    };
-    match source_f32s(load, tuning, role).map_err(failure)?[..] {
-        [scale] => Ok(scale),
-        ref values => Err(failure(format!(
-            "the layer scale holds {} values",
-            values.len()
-        ))),
-    }
-}
-
-#[derive(Clone)]
-pub(crate) enum AttestedMixer {
-    Attention(AttentionKernels),
-    BlockAttention,
-    Recurrent(RecurrentKernels),
-    StateSpace(StateSpaceKernels),
-    ShortConv(ShortConvKernels),
-}
-
-#[derive(Clone, Debug)]
-pub(crate) enum AttestedFeedForward {
-    Dense(DenseKernels),
-    Routed(RoutedKernels),
-    GeneralRouted(GeneralRoutedKernels),
-    Parallel(ParallelKernels),
-}
-
-/// The active drafter's attested entries, mutually exclusive by construction.
-#[derive(Clone)]
-pub(crate) enum AttestedDrafter {
-    Head(Box<AttestedHead>),
-    SharedHead(Box<AttestedSharedHead>),
-    Draft(Box<AttestedDraft>),
-}
-
-#[derive(Clone)]
-pub(crate) struct AttestedHead {
-    pub blocks: Vec<AttestedHeadBlock>,
-    /// Token selection over the draft vocabulary.
-    pub shape: NativeKernel<shape_rows::Entry>,
-    pub sample: NativeKernel<sample_rows::Entry>,
-    /// Each proposal's probability under the readout logits it was
-    /// selected from: a drafting transaction's.
-    pub confidence: NativeKernel<token_confidence::Entry>,
-    /// Two-row decode's chain at a front launch's tail, of a load that
-    /// fronts (`ProgramPlan::fronts`), whose head also drafts the proposals
-    /// a verify pass runs on.
-    pub chain: Option<NativeKernel<magnitude_kernels::guess_chain::Entry>>,
-}
-
-#[derive(Clone)]
-pub(crate) struct AttestedHeadBlock {
-    pub streams: Option<super::StreamsKernels>,
-    pub copy: NativeKernel<feature_copy::Entry>,
-    pub gather: NativeKernel<feature_rows::Entry>,
-    pub binding: HeadBinding,
-    pub input: super::RangedKernels<draft_rows::Entry>,
-    pub attention: AttentionKernels,
-    pub priming_project: super::RangedKernels<attention_project::Entry>,
-    pub feed_forward: AttestedFeedForward,
-    pub bank: Option<Box<super::ExpertBankKernels>>,
-    pub features: NativeKernel<readout_features_rows::Entry>,
-    pub logits: ProjectionKernels,
-    pub shortlist: Option<super::ShortlistReadoutKernels>,
-}
-
-/// The entries of a draft head reading target history, in pass order: the
-/// target's embedding rows, the join of the embedding and hidden halves, the
-/// projection into the head's width, its decoder blocks, its normalized
-/// output, its own vocabulary table, token selection (the target's, over the
-/// whole vocabulary) and the projection back to the target's width.
-#[derive(Clone)]
-pub(crate) struct AttestedSharedHead {
-    pub embedding: NativeKernel<embedding_rows::Entry>,
-    pub join: NativeKernel<tap_rows::Entry>,
-    pub input: super::RangedKernels<project_rows::Entry>,
-    pub blocks: Vec<AttestedTargetBlock>,
-    pub features: NativeKernel<readout_features_rows::Entry>,
-    pub projection: ProjectionKernels,
-    pub clustered: Option<ClusteredReadoutKernels>,
-    pub chain: super::RangedKernels<project_rows::Entry>,
-    pub shape: NativeKernel<shape_rows::Entry>,
-    pub sample: NativeKernel<sample_rows::Entry>,
-    /// Each proposal's probability under the readout logits it was selected
-    /// from.
-    pub confidence: NativeKernel<token_confidence::Entry>,
-}
-
-/// A separate draft's entries: per layer in draft order, then the block
-/// embedding, the proposing rows' norm and projection, and DSpark's chain.
-/// Selection is the target's.
-#[derive(Clone)]
-pub(crate) struct AttestedDraft {
-    pub blocks: Vec<DraftBlockKernels>,
-    pub streams: Option<super::draft::AttestedDraftStreams>,
-    pub embedding: NativeKernel<embedding_rows::Entry>,
-    pub entry_norm: Option<NativeKernel<post_norm_residual::Entry>>,
-    pub head: ProjectionKernels,
-    /// Output-norm feature extraction and 2-bit shortlist readout kernels when
-    /// shortlist drafting is planned for this separate draft.
-    pub shortlist_features: Option<NativeKernel<readout_features_rows::Entry>>,
-    pub shortlist: Option<super::ShortlistReadoutKernels>,
-    /// Token selection over the readout vocabulary.
-    pub shape: NativeKernel<shape_rows::Entry>,
-    pub sample: NativeKernel<sample_rows::Entry>,
-    /// Each proposal's probability under the readout logits it was selected
-    /// from.
-    pub confidence: NativeKernel<token_confidence::Entry>,
-    /// Widens a device-conditioned entry's target features to F32.
-    pub widen: NativeKernel<widen_rows::Entry>,
-    pub markov: Option<MarkovKernels>,
-    pub convolved: Option<super::AttestedConvolved>,
-    pub selector: Option<super::AttestedSelector>,
-    pub corrector: Option<super::AttestedCorrector>,
-}
-
-/// Every kernel of the projector's vision program.
-#[derive(Clone)]
-pub(crate) struct AttestedVision {
-    pub kernels: super::VisionKernels,
-}
-
-#[derive(Clone)]
-pub(crate) struct AttestedState {
-    pub feature_copy: NativeKernel<feature_copy::Entry>,
-    pub copies: Vec<(Element, NativeKernel<copy_rows::Entry>)>,
-    pub conditioning: Option<NativeKernel<conditioning_overlay::Entry>>,
-}
-
-/// The entries a read of rows the device selects from an imported streamed
-/// table runs around its reader (`GatheredTable::read_selected`): the copy
-/// of its selection for the host, and the table weight's own import, which
-/// converts the rows the host landed into the table's landing slots.
-#[derive(Clone)]
-pub(crate) struct AttestedLanding {
-    pub notice: NativeKernel<selection_notice::Entry>,
-    pub import: AttestedImport,
-}
-
-/// The entries that make a weight resident: its import, and for a repacked
-/// weight with a packing bound (`WeightPlan::bound`) the entry that makes
-/// the bound from the imported weight.
-#[derive(Clone)]
-pub(crate) enum AttestedImport {
-    Dense(NativeKernel<import_dense::Entry>),
-    Repack {
-        repack: NativeKernel<repack_weight::Entry>,
-        bound: Option<NativeKernel<packing_bound::Entry>>,
-    },
-}
-
-impl AttestedImport {
-    /// Whether this import writes its resident destination through a record
-    /// table (`records (result 0)`).
-    pub(crate) fn writes_records(&self) -> bool {
-        match self {
-            Self::Dense(handle) => handle.records_result(0),
-            Self::Repack { repack, .. } => repack.records_result(0),
-        }
-    }
-}
-
-fn missing(entry: &'static str, binding: impl fmt::Debug) -> CatalogFailure {
-    CatalogFailure::Qualification {
-        entry,
-        bindings: format!("{binding:?}"),
-        outcome: "ordered program slot was not prepared".into(),
-    }
-}
-
-fn slot<K, V>(handles: &HashMap<K, V>, binding: K, entry: &'static str) -> Result<V, CatalogFailure>
-where
-    K: Copy + Eq + std::hash::Hash + fmt::Debug,
-    V: Clone,
-{
-    handles
-        .get(&binding)
-        .cloned()
-        .ok_or_else(|| missing(entry, binding))
-}
-
 impl AttestedPrograms {
-    /// What the graphs of the programs' graph families cost serving so far
-    /// (`seismic::NativeGraphFamily::graph_replays`), by family: this load's
-    /// of what its device counts, each plan's once. The chunk readout
-    /// family's plans are the readout family's
-    /// (`PreparedTargetReadoutGraphs`), so the readout family counts them.
-    pub(crate) fn graph_replays(&self) -> Vec<(&'static str, seismic::GraphReplays)> {
-        let named = |name: &'static str, family: &seismic::NativeGraphFamily| (name, family.graph_replays());
-        self.target_graphs
-            .iter()
-            .map(|graphs| named("target", graphs.family()))
-            .chain(self.target_readout_graphs.iter().map(|graphs| named("readout", graphs.family())))
-            .chain(self.drafter_graphs.iter().map(|graphs| named("drafter", graphs.family())))
-            .chain(self.vision_graphs.iter().map(|graphs| named("vision", graphs.family())))
-            .chain(self.state_graphs.iter().map(|graphs| named("state", graphs.family())))
-            .collect()
+    pub const DEVICE_BYTES: u64 = std::mem::size_of::<u32>() as u64;
+
+    /// The prepared programs' device identity owner, retained with every
+    /// prepared group: the one word [`Self::DEVICE_BYTES`] charges.
+    pub(super) fn owner(charges: &seismic::Charges) -> Result<Tensor, CatalogFailure> {
+        Tensor::zeros(charges, Element::u32(), &[1]).map_err(|error| CatalogFailure::Preparation {
+            entry: "catalog_owner",
+            bindings: "A=u32".into(),
+            outcome: error.to_string(),
+        })
     }
 
-    /// Whether the target's decode graphs are recorded ahead of their first
-    /// use (`seismic::NativeGraphFamily::records_decode_ahead`), so that a
-    /// bank shrink's step records none: CUDA's only.
-    pub(crate) fn records_decode_ahead(&self) -> bool {
-        self.target_graphs.iter().any(|graphs| graphs.family().records_decode_ahead())
-    }
-
-    pub fn readout_choices(&self) -> &[crate::ReadoutClassChoice] {
-        &self.readout_choices
-    }
-
-    /// Remove optional physical recipes before graph formation when ordinary
-    /// resource admission admits only the canonical packed model.
-    pub fn discard_readout_choices(&mut self) -> Result<(), PlanError> {
-        if self.target_graphs.is_some()
-            || self.target_readout_graphs.is_some()
-            || self.drafter_graphs.is_some()
-        {
-            return Err(PlanError::Topology(
-                "readout physical choices are sealed by prepared graphs",
-            ));
+    pub fn warm_draft(
+        plan: ExecutionPlanDraft,
+        programs_charges: &seismic::Charges,
+        qualification_charges: &seismic::Charges,
+        tuning: TuningContext<'_>,
+        room: Option<&dyn TuningRoom>,
+        cutoff: Option<Instant>,
+    ) -> Result<FormationReport, CatalogError> {
+        let started = Instant::now();
+        let device = programs_charges.device();
+        let expired = || cutoff.is_some_and(|deadline| Instant::now() >= deadline);
+        if expired() {
+            return Ok(FormationReport::Deferred);
         }
-        if let ReadoutHeadKernels::Qualified { packed, .. } = &self.target.readout.head {
-            self.target.readout.head = packed.as_ref().clone();
-        }
-        if let Some(drafter) = &mut self.drafter {
-            match drafter {
-                AttestedDrafter::Head(head) => {
-                    for block in &mut head.blocks {
-                        if let ProjectionKernels::Qualified { packed, .. } = &block.logits {
-                            block.logits = packed.as_ref().clone();
-                            let weight = block.binding.projection.packed();
-                            block.binding.projection = ReadoutHead::Packed {
-                                weight: weight.element,
-                                weight_scale: weight.scale,
-                            };
-                        }
-                    }
-                }
-                AttestedDrafter::SharedHead(head) => {
-                    if let ProjectionKernels::Qualified { packed, .. } = &head.projection {
-                        head.projection = packed.as_ref().clone();
-                    }
-                }
-                AttestedDrafter::Draft(draft) => {
-                    if let ProjectionKernels::Qualified { packed, .. } = &draft.head {
-                        draft.head = packed.as_ref().clone();
-                    }
-                }
+        if let Some(room) = room {
+            let now = room.now(&device);
+            let demand = Self::qualification_demand_for_programs(
+                plan.load(),
+                plan.programs(),
+                device.info(),
+            )
+            .map_err(|e| CatalogError::native(device.backend(), preparation("qualification", e)))?;
+            if demand.device.saturating_add(Self::DEVICE_BYTES) > now.device_bytes
+                || demand.host > now.host_bytes
+            {
+                return Ok(FormationReport::Deferred);
             }
         }
-        self.readout_choices.clear();
-        Ok(())
+        let (_, formed) = Self::prepare_draft_with_qualification(
+            plan,
+            programs_charges,
+            qualification_charges,
+            tuning,
+        )?;
+        if expired() {
+            return Ok(FormationReport::Deferred);
+        }
+        let decoder = formed
+            .decoder
+            .into_inner()
+            .expect("fresh catalog was not consumed");
+        Ok(FormationReport::Formed {
+            programs: decoder.catalog.regions.len(),
+            elapsed: started.elapsed(),
+        })
     }
 
-    pub fn install_target_readout_graphs(&mut self, graphs: crate::PreparedTargetReadoutGraphs) {
-        self.target_readout_graphs = Some(std::sync::Arc::new(graphs));
+    pub fn prepare_draft(
+        plan: ExecutionPlanDraft,
+        charges: &seismic::Charges,
+        tuning: TuningContext<'_>,
+    ) -> Result<(ExecutionPlanDraft, Self), CatalogError> {
+        Self::prepare_draft_with_qualification(plan, charges, charges, tuning)
     }
 
-    pub fn target_readout_graphs(&self) -> Option<&crate::PreparedTargetReadoutGraphs> {
-        self.target_readout_graphs.as_deref()
+    pub fn prepare_draft_with_qualification(
+        plan: ExecutionPlanDraft,
+        programs_charges: &seismic::Charges,
+        qualification_charges: &seismic::Charges,
+        tuning: TuningContext<'_>,
+    ) -> Result<(ExecutionPlanDraft, Self), CatalogError> {
+        let device = programs_charges.device();
+        let backend = device.backend();
+        let prepare = || -> Result<_, CatalogFailure> {
+            let owner = Self::owner(programs_charges)?;
+            if plan.device().selector() != device.info().selector()
+                || !owner.belongs_to(&qualification_charges.device())
+            {
+                return Err(preparation("programs", "planned and opened devices differ"));
+            }
+            check_rotary_divisors(plan.load(), tuning)?;
+            // Site decisions change the target ports. Bind them before deriving
+            // any specialization and return this same draft for admission.
+            let (sites, bank_sites) = assess_sites(&plan, tuning.numerical_profile, tuning.cache)
+                .map_err(|e| preparation("expert sites", e))?;
+            let plan = plan.finalize_sites(sites).map_err(|e| preparation("expert sites", e))?;
+            let programs = plan.programs();
+            let precision = tuning.numerical_profile.contract();
+            let imports = ImportKernels::prepare(&device, programs)?;
+            let state = StateKernels::prepare(&device, programs.state().copies().iter().copied())
+                .map_err(|e| preparation("state", e))?;
+            let mut catalog = TargetCatalog::with_precision(device.clone(), precision)
+                .map_err(|e| preparation("decoder", e))?;
+            let specs = warm_target(programs_charges, &tuning.definition.decoder, &plan, &mut catalog)
+                .map_err(|e| preparation("decoder", e))?;
+            let count = catalog.regions.len();
+            if count != 0 {
+                tuning.observer.event(&TuningEvent::Compiling {
+                    completed: count,
+                    total: count,
+                });
+            }
+            let mut report = qualify_target(qualification_charges, programs, &catalog, &specs)?;
+            for (slot, import) in &imports {
+                report.storage_probes.push(import.qualify(qualification_charges, *slot)?);
+            }
+            if !imports.is_empty() {
+                report.cases.push(QualificationCase::Import);
+            }
+            if !programs.state().copies().is_empty() {
+                report.storage_probes.extend(state.qualify(qualification_charges).map_err(|e| {
+                    CatalogFailure::Qualification {
+                        entry: "copy_rows",
+                        bindings: "state planes".into(),
+                        outcome: e.to_string(),
+                    }
+                })?);
+                report.cases.push(QualificationCase::State);
+            }
+            if let Some(vision) = tuning
+                .definition
+                .vision
+                .as_deref()
+                .filter(|_| programs.vision().is_some())
+            {
+                report.vision_probes = crate::programs::native_vision::qualify_vision(
+                    qualification_charges,
+                    plan.load(),
+                    vision,
+                    catalog.precision(),
+                )
+                .map_err(|outcome| CatalogFailure::Qualification {
+                    entry: "vision",
+                    bindings: "projection".into(),
+                    outcome,
+                })?;
+                report.cases.push(QualificationCase::Vision);
+            }
+            let prepared = Self {
+                backend,
+                owner,
+                report,
+                imports: RefCell::new(imports),
+                state: StatePreparation::Qualified(state),
+                precision: catalog.precision().clone(),
+                decoder: RefCell::new(Some(PreparedDecoder {
+                    catalog,
+                    plan: programs.target().clone(),
+                    state: None,
+                })),
+                drafter_graphs: None,
+                vision_graphs: None,
+                bank_sites,
+            };
+            Ok((plan, prepared))
+        };
+        prepare().map_err(|failure| CatalogError::native(backend, failure))
     }
 
-    pub fn prepare_target_readout_graphs(
+    pub(crate) fn expert_bank_sites(
         &self,
-        device: &Device,
-        load: &crate::ModelLoadPlan,
-        geometry: &magnitude_family_contracts::Decoder,
-        limits: crate::ResourceLimits,
-    ) -> Result<crate::PreparedTargetReadoutGraphs, String> {
-        crate::programs::graph::readout::PreparedTargetReadoutGraphs::prepare(
-            device,
-            &self.target,
-            load,
-            geometry,
-            limits,
-        )
+        plan: &crate::ExpertBankPlan,
+    ) -> Result<Vec<Option<BankSite>>, String> {
+        if self.bank_sites.len() != plan.layers().len() {
+            return Err("site admission and bank layers disagree".into());
+        }
+        Ok(self
+            .bank_sites
+            .iter()
+            .enumerate()
+            .map(|(layer, site)| if plan.sited(layer) { *site } else { None })
+            .collect())
     }
 
-    /// Seals head, vision and state-copy graphs for the planned method cap
-    /// and exact separate-draft physical widths.
+    pub fn state_copies(&self) -> Option<&Arc<crate::PreparedStateCopies>> {
+        match &self.state {
+            StatePreparation::Qualified(_) => None,
+            StatePreparation::Ready(copies) => Some(copies),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn prepare_auxiliary_graphs(
         &mut self,
@@ -510,9 +327,7 @@ impl AttestedPrograms {
                 limits.max_launch_rows
             ));
         }
-        if self.vision.is_some() != vision_plan.is_some()
-            || self.vision.is_some() != definition.vision.is_some()
-        {
+        if vision_plan.is_some() != definition.vision.is_some() {
             return Err("attested vision, program plan and model definition disagree".into());
         }
         self.prepare_drafter_graphs(device, load, definition, programs, state, limits, method)?;
@@ -524,20 +339,18 @@ impl AttestedPrograms {
             head_state,
             &row_classes,
         )?;
-        self.state_graphs = Some(Rc::new(
-            crate::programs::native_state::PreparedStateCopyGraphs::prepare(
-                device,
-                &self.state,
-                state_classes,
-            )
-            .map_err(|error| error.to_string())?,
-        ));
+        let StatePreparation::Qualified(kernels) = &mut self.state else {
+            return Err("state copies already bound".into());
+        };
+        let copies = kernels
+            .bind(&state_classes)
+            .map_err(|error| error.to_string())?;
+        // The very same state geometry defines the decoder and its copy operations.
+        self.decoder.get_mut().as_mut().expect("prepared target before sealing").state = Some(state.clone());
+        self.state = StatePreparation::Ready(Arc::new(copies));
         Ok(())
     }
 
-    /// Prepare the sealed native drafter graph family (`Head`, `SharedHead`, or
-    /// `Draft`) for `definition` and `method`. Used by both single-device
-    /// [`Self::prepare_graphs`] and sharded rank-0 drafter loading.
     #[allow(clippy::too_many_arguments)]
     pub fn prepare_drafter_graphs(
         &mut self,
@@ -549,127 +362,60 @@ impl AttestedPrograms {
         limits: crate::ResourceLimits,
         method: crate::PlannedMethod,
     ) -> Result<(), String> {
-        let proposals = method.draft_rows();
-        let head_state = state.head_state();
-        self.drafter_graphs = match (&self.drafter, programs.drafter()) {
-            (None, None) => None,
-            (
-                Some(AttestedDrafter::SharedHead(handles)),
-                Some(DrafterProgramPlan::SharedHead(plan)),
-            ) => {
-                let geometry = crate::programs::native_shared_head::SharedHeadGeometry::new(
-                    definition, state, plan,
-                )?;
-                let classes = crate::programs::native_shared_head::shared_head_graph_classes(
-                    limits, proposals,
-                )?;
-                let landing = self.landing(load, TARGET_TABLE)?;
-                Some(crate::PreparedDrafterGraphs::SharedHead(Rc::new(
-                    crate::programs::native_shared_head::PreparedSharedHeadGraphs::prepare(
-                        device,
-                        handles,
-                        landing.as_ref(),
-                        load,
-                        &geometry,
-                        classes,
-                    )
-                    .map_err(|error| error.to_string())?,
-                )))
-            }
-            (Some(AttestedDrafter::Head(handles)), Some(DrafterProgramPlan::Head(head_plan))) => {
-                match head_state {
-                    Some(state) => {
-                        let head = definition
-                            .head
-                            .as_ref()
-                            .ok_or("head graph requires a draft head")?;
-                        let head = crate::operators::CausalHeadBlock::of(
-                            head,
-                            head.blocks
-                                .first()
-                                .ok_or("head graph requires a draft head block")?,
-                        )
-                        .map_err(|error| error.to_string())?;
-                        let classes = crate::programs::native_head::head_graph_classes(
-                            limits,
-                            state.head_geometry()?,
-                            proposals,
-                            load.chains_front(),
-                            head_plan.has_bank(),
-                        )?;
-                        let landing = self.landing(load, TARGET_TABLE)?;
-                        Some(crate::PreparedDrafterGraphs::Head(Rc::new(
-                            crate::programs::native_head::PreparedHeadGraphs::prepare(
-                                device,
-                                handles,
-                                landing.as_ref(),
-                                load,
-                                &definition.decoder,
-                                head,
-                                classes,
-                            )
-                            .map_err(|error| error.to_string())?,
-                        )))
-                    }
-                    None => None,
-                }
-            }
-            (
-                Some(AttestedDrafter::Draft(handles)),
-                Some(DrafterProgramPlan::Draft(draft_plan)),
-            ) => match head_state {
-                Some(state) => {
-                    let draft = definition
-                        .draft
-                        .as_ref()
-                        .ok_or("draft graphs require a draft")?;
-                    let geometry =
-                        crate::programs::native_draft::DraftGeometry::new(definition, state)?;
-                    let classes = crate::programs::native_draft::draft_graph_classes(
-                        limits,
-                        proposals,
-                        &method.block_widths(),
-                        draft,
-                        draft_plan.has_bank(),
-                    )?;
-                    let landing =
-                        self.landing(load, crate::programs::native_draft::token_table(draft))?;
-                    Some(crate::PreparedDrafterGraphs::Draft(Rc::new(
-                        crate::programs::native_draft::PreparedDraftGraphs::prepare(
-                            device,
-                            handles,
-                            landing.as_ref(),
-                            load,
-                            draft_plan,
-                            &geometry,
-                            classes,
-                        )
-                        .map_err(|error| error.to_string())?,
-                    )))
-                }
-                None => None,
-            },
-            _ => {
-                return Err("attested and planned drafters disagree".into());
-            }
-        };
+        if !self.belongs_to(device) {
+            return Err("drafter and catalog devices differ".into());
+        }
+        let decoder = self
+            .decoder
+            .get_mut()
+            .as_mut()
+            .ok_or("catalog already bound")?;
+        self.drafter_graphs = crate::PreparedDrafterGraphs::prepare(
+            &mut decoder.catalog,
+            load,
+            definition,
+            programs,
+            state,
+            limits,
+            method,
+        )?;
         Ok(())
     }
 
-    /// The drafter's graphs: the draft head's or the separate draft's.
+    /// Backing for the classes prepared on this rank. Vision executes
+    /// uncaptured. The decoder forms lazily, and a collective makes its
+    /// step uncapturable. Optional kernel-only recordings own a GraphHold
+    /// when built and can fall back to direct submission before issue.
+    pub fn sharded_recorded_graph_demand(&self, device: &Device) -> Result<crate::memory::ClaimDemand, String> {
+        if !self.belongs_to(device) {
+            return Err("rank graph census belongs to a different device".into());
+        }
+        let recordings = match self.drafter_graphs() {
+            None => return Ok(Default::default()),
+            Some(crate::PreparedDrafterGraphs::Head(head)) => head.recordings()?,
+            Some(crate::PreparedDrafterGraphs::Draft(draft)) => draft.recordings()?,
+            Some(crate::PreparedDrafterGraphs::SharedHead(_)) => {
+                return Err("a shared head requires unsharded target KV".into());
+            }
+        };
+        let demand = crate::planning::graph_demand(device.graph_cost(), Default::default(), recordings)?;
+        demand.checked_bytes().ok_or("rank graph backing overflows")?;
+        Ok(demand)
+    }
+
     pub fn drafter_graphs(&self) -> Option<&crate::PreparedDrafterGraphs> {
         self.drafter_graphs.as_ref()
     }
 
     pub fn vision_graphs(
         &self,
-    ) -> Option<&Rc<crate::programs::native_vision::PreparedVisionGraphs>> {
+    ) -> Option<&Arc<crate::programs::native_vision::PreparedVisionGraphs>> {
         self.vision_graphs.as_ref()
     }
 
-    /// Prepare the sealed native vision graph family for `definition.vision`
+    /// Prepare the vision step plans for `definition.vision`
     /// across the cell-class ladder up to `max_image_cells`. Used by both
-    /// single-device [`Self::prepare_graphs`] and sharded rank-0 vision loading.
+    /// single-device [`Self::prepare_auxiliary_graphs`] and sharded rank-0 vision loading.
     pub fn prepare_vision_graphs(
         &mut self,
         device: &Device,
@@ -677,12 +423,12 @@ impl AttestedPrograms {
         definition: &magnitude_family_contracts::ModelDefinition,
         max_image_cells: usize,
     ) -> Result<(), String> {
-        if let (Some(handles), Some(vision)) = (&self.vision, definition.vision.as_deref()) {
+        if let Some(vision) = definition.vision.as_deref() {
             let patch_rows =
                 crate::programs::native_vision::image_patch_classes(max_image_cells, vision)?;
-            self.vision_graphs = Some(Rc::new(
+            self.vision_graphs = Some(Arc::new(
                 crate::programs::native_vision::PreparedVisionGraphs::prepare_classes(
-                    device, handles, load, vision, patch_rows,
+                    device, load, vision, patch_rows, &self.precision,
                 )
                 .map_err(|error| error.to_string())?,
             ));
@@ -690,1308 +436,45 @@ impl AttestedPrograms {
         Ok(())
     }
 
-    pub(crate) fn conditioning_kernel(
-        &self,
-    ) -> Option<&NativeKernel<magnitude_kernels::conditioning_overlay::Entry>> {
-        self.state.conditioning.as_ref()
+    fn take_decoder(&self) -> Result<PreparedDecoder, String> {
+        self.decoder.borrow_mut().take().ok_or_else(|| "target catalog already consumed".into())
     }
 
-    pub fn state_graphs(
-        &self,
-    ) -> Option<&Rc<crate::programs::native_state::PreparedStateCopyGraphs>> {
-        self.state_graphs.as_ref()
+    pub(crate) fn take_target(&self) -> Result<(TargetCatalog, TargetProgramPlan), String> {
+        let pending = self.take_decoder()?;
+        Ok((pending.catalog, pending.plan))
     }
 
-    /// Hold the load's sealed target graphs: its one copy, which the bound
-    /// graphs of the target program share.
-    pub fn install_target_graphs(&mut self, graphs: crate::PreparedTargetGraphs) {
-        self.target_graphs = Some(std::sync::Arc::new(graphs));
-    }
-
-    pub fn target_graphs(&self) -> Option<&crate::PreparedTargetGraphs> {
-        self.target_graphs.as_deref()
-    }
-
-    pub(crate) fn attested_target(&self) -> &AttestedTarget {
-        &self.target
-    }
-
-    /// Each streamed layer's CPU site as its qualification left it
-    /// ([`Self::expert_bank_sites`], and the refusals it kept): the layers
-    /// the plan charges a site's words and buffers for, and those whose
-    /// arithmetic was refused (`ExecutionPlanDraft::finalize_sites`).
-    pub fn sited_layers(&self, plan: &crate::ExpertBankPlan) -> Result<Vec<crate::planning::LayerSite>, String> {
-        use crate::planning::LayerSite;
-        let sites = self.expert_bank_sites(plan)?;
-        plan.layers()
-            .iter()
-            .zip(sites)
-            .map(|(layer, site)| {
-                Ok(match (site, &self.target.blocks[layer.sublayer().block as usize].site_refused) {
-                    (Some(site), _) => match site.admitted {
-                        Some(_) => LayerSite::Served,
-                        None => LayerSite::Pending,
-                    },
-                    (None, Some(reason)) => LayerSite::Refused(reason.clone()),
-                    (None, None) => LayerSite::Unserved,
-                })
-            })
-            .collect()
-    }
-
-    /// Each streamed layer's CPU site, where its bank entries serve one
-    /// (`ExpertBankKernels::site`: its form and its admission),
-    /// else none.
-    pub(crate) fn expert_bank_sites(&self, plan: &crate::ExpertBankPlan) -> Result<Vec<Option<super::BankSite>>, String> {
-        plan.layers()
-            .iter()
-            .enumerate()
-            .map(|(layer_index, layer)| {
-                if !plan.sited(layer_index) {
-                    return Ok(None);
-                }
-                let (scope, index) = (layer.scope, layer.sublayer());
-                match scope {
-                    WeightScope::DraftSublayer(_) => match &self.drafter {
-                        Some(AttestedDrafter::Draft(draft)) => draft
-                            .blocks
-                            .get(index.block as usize)
-                            .and_then(|block| block.bank.as_ref())
-                            .map(|bank| bank.site.clone())
-                            .ok_or_else(|| format!("{scope:?} has no bank entries")),
-                        _ => Err(format!("{scope:?} has no draft program")),
-                    },
-                    WeightScope::HeadSublayer(_) => match &self.drafter {
-                        Some(AttestedDrafter::Head(head)) => head
-                            .blocks
-                            .get(index.block as usize)
-                            .and_then(|block| block.bank.as_ref())
-                            .map(|bank| bank.site.clone())
-                            .ok_or_else(|| format!("{scope:?} has no bank entries")),
-                        _ => Err(format!("{scope:?} has no head program")),
-                    },
-                    _ => self
-                        .target
-                        .blocks
-                        .get(index.block as usize)
-                        .and_then(|block| block.bank.as_ref())
-                        .map(|bank| bank.site.clone())
-                        .ok_or_else(|| format!("{scope:?} has no bank entries")),
-                }
-            })
-            .collect()
-    }
-
-    /// Each streamed layer's attested `routed_round` kernel, used for
-    /// non-spinning GPU-side prefill conversion on discrete CUDA (`Placer::Tier`).
-    pub(crate) fn expert_bank_rounds(
-        &self,
-        plan: &crate::ExpertBankPlan,
-    ) -> Result<Vec<seismic::NativeKernel<magnitude_kernels::routed_round::Entry>>, String> {
-        plan.layers()
-            .iter()
-            .map(|layer| {
-                let (scope, index) = (layer.scope, layer.sublayer());
-                match scope {
-                    WeightScope::DraftSublayer(_) => match &self.drafter {
-                        Some(AttestedDrafter::Draft(draft)) => draft
-                            .blocks
-                            .get(index.block as usize)
-                            .and_then(|block| block.bank.as_ref())
-                            .map(|bank| bank.round.clone())
-                            .ok_or_else(|| format!("{scope:?} has no bank entries")),
-                        _ => Err(format!("{scope:?} has no draft program")),
-                    },
-                    WeightScope::HeadSublayer(_) => match &self.drafter {
-                        Some(AttestedDrafter::Head(head)) => head
-                            .blocks
-                            .get(index.block as usize)
-                            .and_then(|block| block.bank.as_ref())
-                            .map(|bank| bank.round.clone())
-                            .ok_or_else(|| format!("{scope:?} has no bank entries")),
-                        _ => Err(format!("{scope:?} has no head program")),
-                    },
-                    _ => self
-                        .target
-                        .blocks
-                        .get(index.block as usize)
-                        .and_then(|block| block.bank.as_ref())
-                        .map(|bank| bank.round.clone())
-                        .ok_or_else(|| format!("{scope:?} has no bank entries")),
-                }
-            })
-            .collect()
-    }
-
-    /// The target's graphs, prepared for `pass`: the pass the load's plan
-    /// holds, which its in-process figure is priced at.
-    pub fn prepare_target_graphs(
-        &self,
-        device: &Device,
-        load: &crate::ModelLoadPlan,
-        geometry: &magnitude_family_contracts::Decoder,
-        state: &crate::StateResourcePlan,
-        plan: &crate::TargetProgramPlan,
-        limits: crate::ResourceLimits,
-        pass: crate::PassLaunches,
-        workers: &seismic::Workers,
-    ) -> Result<crate::PreparedTargetGraphs, String> {
-        let landing = self.landing(load, TARGET_TABLE)?;
-        crate::programs::native_target_graph::PreparedTargetGraphs::prepare(
-            device,
-            &self.target,
-            self.notice.as_ref(),
-            landing.as_ref(),
-            load,
-            geometry,
-            state,
-            plan,
-            limits,
-            pass,
-            workers,
-        )
-    }
-
-    /// The device storage the prepared programs hold: their owner
-    /// ([`Self::owner`]), one `u32` word. No program entry holds storage of
-    /// its own (`Specializer::form`).
-    pub const DEVICE_BYTES: u64 = std::mem::size_of::<u32>() as u64;
-
-    /// The prepared programs' device identity owner, retained with every
-    /// prepared group: the one word [`Self::DEVICE_BYTES`] charges.
-    pub(super) fn owner(charges: &seismic::Charges) -> Result<Tensor, CatalogFailure> {
-        Tensor::zeros(charges, Element::u32(), &[1]).map_err(|error| {
-            CatalogFailure::Preparation {
-                entry: "catalog_owner",
-                bindings: "A=u32".into(),
-                outcome: error.to_string(),
-            }
-        })
-    }
-
-    /// Search every tuning unit of the draft's program plan that has no
-    /// stored record, on the opened device within the tuning budget, and
-    /// publish each unit's record to `tuning.cache`. Nothing is prepared
-    /// for serving: [`Self::prepare_draft`] reads the records. This is the
-    /// only search; it runs in a process that ends before the model is
-    /// loaded, and holds no more than `room`. Returns every unit's outcome.
-    pub fn search_draft(
-        plan: &ExecutionPlanDraft,
-        charges: &seismic::Charges,
-        tuning: TuningContext<'_>,
-        room: Option<&'_ dyn super::tuning::TuningRoom>,
-    ) -> Result<Vec<TunedEntry>, CatalogError> {
-        Self::search_draft_with_cutoff(plan, charges, tuning, room, None)
-    }
-
-    /// Like [`Self::search_draft`], with an optional absolute wall-clock `cutoff`
-    /// independent of `tuning.settings.budget` (which remains part of cache-key
-    /// identity) so multi-rank search enforces one shared allowance across ranks.
-    pub fn search_draft_with_cutoff(
-        plan: &ExecutionPlanDraft,
-        charges: &seismic::Charges,
-        tuning: TuningContext<'_>,
-        room: Option<&'_ dyn super::tuning::TuningRoom>,
-        cutoff: Option<std::time::Instant>,
-    ) -> Result<Vec<TunedEntry>, CatalogError> {
-        let limits = TuningLimits::of(plan.policy().limits(), plan.load(), tuning.definition);
-        Self::preparation_inputs(
-            plan.policy().path(),
-            plan.device(),
-            plan.programs(),
-            plan.load(),
-            limits,
-            plan.policy().limits(),
-            plan.policy().method(),
-            charges,
-            tuning,
-            room,
-        )
-        .map(|mut inputs| {
-            inputs.cutoff = cutoff;
-            inputs
-        })
-        .and_then(NativePreparationCache::search_programs)
-        .map_err(|failure| CatalogError::native(charges.device().backend(), failure))
-    }
-
-    /// What a walk of `topology` on `device` reads, once the plan and the
-    /// opened device are known to agree.
-    #[allow(clippy::too_many_arguments)]
-    fn preparation_inputs<'a>(
-        path: ExecutionPath,
-        planned_device: &PlannedDevice,
-        topology: &'a ProgramPlan,
-        load: &'a crate::ModelLoadPlan,
-        limits: TuningLimits,
-        selection_limits: crate::ResourceLimits,
-        method: crate::PlannedMethod,
-        charges: &'a seismic::Charges,
-        tuning: TuningContext<'a>,
-        room: Option<&'a dyn super::tuning::TuningRoom>,
-    ) -> Result<PreparationInputs<'a>, CatalogFailure> {
-        if path != ExecutionPath::Native {
-            return Err(CatalogFailure::Preparation {
-                entry: "program_factory",
-                bindings: "execution path".into(),
-                outcome: format!("the native program factory cannot serve the {path} path"),
-            });
-        }
-        if planned_device.selector() != charges.device().info().selector() {
-            return Err(CatalogFailure::Preparation {
-                entry: "program_factory",
-                bindings: "selected device".into(),
-                outcome: "program plan and opened device differ".into(),
-            });
-        }
-        Ok(PreparationInputs {
-            charges,
-            plan: topology,
-            load,
-            limits,
-            tuning,
-            room,
-            selection_limits,
-            method,
-            graph_demand: crate::programs::invocation_demand::GraphInvocationDemand::new(
-                method,
-                super::tuning::workload::terms(
-                    limits,
-                    &method.draft_widths(),
-                    topology.vision().is_some(),
-                ),
-                tuning.definition.draft.as_ref(),
-                limits.max_rows,
-                limits.max_pass_rows,
-            ),
-            cutoff: None,
-        })
-    }
-
-    /// Prepare every native entry the draft's program plan needs on the
-    /// opened device, as a load does: static values from the model, each
-    /// tuned entry at the choice its stored tuning record names; then
-    /// qualification. At a unit without a record it does what `unprepared`
-    /// says: stops with [`CatalogFailure::Unprepared`], or prepares the
-    /// unit at its canonical default. Nothing is searched, measured or
-    /// published. Errors name the native
-    /// path and the device's backend; entries without an implementation for
-    /// that backend are reported together.
-    pub fn prepare_draft(
-        plan: &ExecutionPlanDraft,
-        charges: &seismic::Charges,
-        tuning: TuningContext<'_>,
-        unprepared: super::tuning::UnpreparedUnits,
-    ) -> Result<Self, CatalogError> {
-        Self::prepare_for(
-            plan.policy().path(),
-            plan.device(),
-            plan.programs(),
-            plan.load(),
-            TuningLimits::of(plan.policy().limits(), plan.load(), tuning.definition),
-            plan.policy().limits(),
-            plan.policy().method(),
-            charges,
-            tuning,
-            unprepared,
-        )
-        .map_err(|failure| CatalogError::native(charges.device().backend(), failure))
-    }
-
-    #[inline(never)]
-    fn qualification_report(topology: &ProgramPlan, is_block_attn_res: bool) -> QualificationReport {
-        let mut cases = Vec::new();
-        let mut include = |case| {
-            if !cases.contains(&case) {
-                cases.push(case);
-            }
-        };
-        if !topology.imports().is_empty() {
-            include(QualificationCase::Import);
-        }
-        if !topology.state().copies().is_empty() {
-            include(QualificationCase::State);
-        }
-        include(QualificationCase::TargetEmbedding);
-        for block in topology.target().blocks() {
-            match block.mixer() {
-                MixerProgramSlot::Attention(_) if is_block_attn_res => {}
-                MixerProgramSlot::Attention(_) => include(QualificationCase::TargetAttention),
-                MixerProgramSlot::Recurrent(_) => include(QualificationCase::TargetRecurrent),
-                MixerProgramSlot::StateSpace(_) => include(QualificationCase::TargetStateSpace),
-                MixerProgramSlot::ShortConv(_) => include(QualificationCase::TargetShortConv),
-            }
-            match block.feed_forward() {
-                Some(FeedForwardProgramSlot::Dense(_)) => include(QualificationCase::TargetDense),
-                Some(FeedForwardProgramSlot::Routed(_)) => include(QualificationCase::TargetRouted),
-                Some(FeedForwardProgramSlot::GeneralRouted(_)) => {
-                    include(QualificationCase::TargetGeneralRouted)
-                }
-                Some(FeedForwardProgramSlot::Parallel(_)) => {
-                    include(QualificationCase::TargetDense);
-                    include(QualificationCase::TargetGeneralRouted)
-                }
-                None => {}
-            }
-        }
-        include(QualificationCase::Readout);
-        include(QualificationCase::Sampling);
-        if topology.head().is_some() {
-            include(QualificationCase::Head);
-        }
-        if topology.vision().is_some() {
-            include(QualificationCase::Vision);
-        }
-        QualificationReport { cases }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    #[inline(never)]
-    fn prepare_programs_boxed(
-        path: ExecutionPath,
-        planned_device: &PlannedDevice,
-        topology: &ProgramPlan,
-        load: &crate::ModelLoadPlan,
-        limits: TuningLimits,
-        selection_limits: crate::ResourceLimits,
-        method: crate::PlannedMethod,
-        charges: &seismic::Charges,
-        tuning: TuningContext<'_>,
-        unprepared: super::tuning::UnpreparedUnits,
-    ) -> Result<Box<NativePreparationCache>, CatalogFailure> {
-        let inputs = Self::preparation_inputs(
-            path,
-            planned_device,
-            topology,
-            load,
-            limits,
-            selection_limits,
-            method,
-            charges,
-            tuning,
-            None,
-        )?;
-        Ok(Box::new(NativePreparationCache::prepare_programs(inputs, unprepared)?))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn prepare_for(
-        path: ExecutionPath,
-        planned_device: &PlannedDevice,
-        topology: &ProgramPlan,
-        load: &crate::ModelLoadPlan,
-        limits: TuningLimits,
-        selection_limits: crate::ResourceLimits,
-        method: crate::PlannedMethod,
-        charges: &seismic::Charges,
-        tuning: TuningContext<'_>,
-        unprepared: super::tuning::UnpreparedUnits,
-    ) -> Result<Self, CatalogFailure> {
-        let definition = tuning.definition;
-        let mut prepared = Self::prepare_programs_boxed(
-            path,
-            planned_device,
-            topology,
-            load,
-            limits,
-            selection_limits,
-            method,
-            charges,
-            tuning,
-            unprepared,
-        )?;
-        let tuned = std::mem::take(&mut prepared.tuned);
-        let is_block_attn_res = matches!(
-            definition.decoder.residual,
-            magnitude_family_contracts::ResidualForm::BlockAttention { .. }
-        );
-        let report = Self::qualification_report(topology, is_block_attn_res);
-        let target_plan = topology.target();
-        check_rotary_divisors(load, tuning)?;
-        // The decoder blocks of `slots`, whose sublayers' weights `scope`
-        // names: the target's, or those of a draft head reading its history.
-        let attest_blocks = |slots: &[crate::TargetBlockProgramSlot],
-                             scope: fn(SublayerIndex) -> WeightScope|
-         -> Result<Vec<AttestedTargetBlock>, CatalogFailure> {
-            let mut blocks = Vec::with_capacity(slots.len());
-            for (index, block) in slots.iter().enumerate() {
-                let sublayer = |sublayer| {
-                    u32::try_from(index)
-                        .map(|block| scope(SublayerIndex { block, sublayer }))
-                        .map_err(|_| CatalogFailure::Preparation {
-                            entry: "program_factory",
-                            bindings: "target block index".into(),
-                            outcome: "the block index exceeds u32".into(),
-                        })
-                };
-                let [mixer_tail, feed_forward_tail, per_layer_tail] = output_tails(*block);
-                let output_scales = OutputScales {
-                    mixer: output_scale(load, tuning, sublayer(0)?, mixer_tail)?,
-                    feed_forward: output_scale(load, tuning, sublayer(1)?, feed_forward_tail)?,
-                    per_layer: output_scale(load, tuning, sublayer(2)?, per_layer_tail)?,
-                };
-                let per_layer = block
-                    .per_layer()
-                    .map(|binding| {
-                        prepared
-                            .target
-                            .per_layer
-                            .get(&binding)
-                            .cloned()
-                            .ok_or_else(|| missing("per_layer_stages", binding))
-                    })
-                    .transpose()?;
-                let mixer = match block.mixer() {
-                    MixerProgramSlot::Attention(_) if is_block_attn_res => {
-                        AttestedMixer::BlockAttention
-                    }
-                    MixerProgramSlot::Attention(binding) => AttestedMixer::Attention(
-                        prepared
-                            .target
-                            .attention
-                            .get(&binding)
-                            .cloned()
-                            .ok_or_else(|| missing("attention_stages", binding))?,
-                    ),
-                    MixerProgramSlot::Recurrent(binding) => AttestedMixer::Recurrent(
-                        prepared
-                            .target
-                            .recurrent
-                            .get(&binding)
-                            .cloned()
-                            .ok_or_else(|| missing("gated_delta_stages", binding))?,
-                    ),
-                    MixerProgramSlot::StateSpace(binding) => AttestedMixer::StateSpace(
-                        prepared
-                            .target
-                            .state_space
-                            .get(&binding)
-                            .cloned()
-                            .ok_or_else(|| missing("state_space_stages", binding))?,
-                    ),
-                    MixerProgramSlot::ShortConv(binding) => AttestedMixer::ShortConv(
-                        prepared
-                            .target
-                            .short_conv
-                            .get(&binding)
-                            .cloned()
-                            .ok_or_else(|| missing("short_conv_stages", binding))?,
-                    ),
-                };
-                let feed_forward = block
-                    .feed_forward()
-                    .map(|slot| match slot {
-                        FeedForwardProgramSlot::Dense(binding) => prepared
-                            .target
-                            .dense
-                            .get(&binding)
-                            .cloned()
-                            .map(AttestedFeedForward::Dense)
-                            .ok_or_else(|| missing("dense_stages", binding)),
-                        FeedForwardProgramSlot::Routed(binding) => prepared
-                            .target
-                            .routed
-                            .get(&binding)
-                            .cloned()
-                            .map(AttestedFeedForward::Routed)
-                            .ok_or_else(|| missing("routed_stages", binding)),
-                        FeedForwardProgramSlot::GeneralRouted(binding) => prepared
-                            .target
-                            .general_routed
-                            .get(&binding)
-                            .cloned()
-                            .map(AttestedFeedForward::GeneralRouted)
-                            .ok_or_else(|| missing("general_routed_stages", binding)),
-                        FeedForwardProgramSlot::Parallel(binding) => prepared
-                            .target
-                            .parallel
-                            .get(&binding)
-                            .cloned()
-                            .map(AttestedFeedForward::Parallel)
-                            .ok_or_else(|| missing("parallel_stages", binding)),
-                    })
-                    .transpose()?;
-                let streams = block
-                    .block_streams()
-                    .map(|binding| {
-                        prepared
-                            .target
-                            .streams
-                            .kernels(binding)
-                            .ok_or_else(|| missing("stream_mix", binding))
-                    })
-                    .transpose()?;
-                let ngram = block
-                    .ngram()
-                    .map(|binding| {
-                        prepared
-                            .target
-                            .ngram
-                            .get(&binding)
-                            .cloned()
-                            .ok_or_else(|| missing("ngram_gate", binding))
-                    })
-                    .transpose()?;
-                // Only the target's routed layers stream: a draft head reading
-                // the target's history runs blocks of its own, held whole.
-                let bank = block
-                    .bank()
-                    .map(|(slot, bank)| {
-                        prepared
-                            .target
-                            .banks
-                            .get(&(slot, bank))
-                            .cloned()
-                            .ok_or_else(|| missing("routed_bank", bank))
-                    })
-                    .transpose()?;
-                blocks.push(AttestedTargetBlock {
-                    mixer,
-                    feed_forward,
-                    output_scales,
-                    per_layer,
-                    streams,
-                    ngram,
-                    bank,
-                    site_refused: None,
-                });
-            }
-            Ok(blocks)
-        };
-        let blocks = attest_blocks(target_plan.blocks(), WeightScope::TargetSublayer)?;
-        let entry_norm = target_plan
-            .entry_norm()
-            .map(|nw| slot(&prepared.target.entry_norm, nw, "post_norm_residual"))
-            .transpose()?;
-        let target = AttestedTarget {
-            residual_features: prepared.target.residual_features.clone(),
-            embedding: slot(
-                &prepared.target.embedding,
-                target_plan.embedding(),
-                "embedding_rows",
-            )?,
-            entry_norm,
-            blocks,
-            readout: prepared
-                .target
-                .readout
-                .get(&target_plan.readout())
-                .cloned()
-                .ok_or_else(|| missing("qwen_readout_stages", target_plan.readout()))?,
-            features: target_plan
-                .features()
-                .map(|binding| slot(&prepared.target.features, binding, "readout_features_rows"))
-                .transpose()?,
-            shape: prepared
-                .glue
-                .shape_rows
-                .clone()
-                .ok_or_else(|| missing("shape_rows", "fixed"))?,
-            sample: prepared
-                .glue
-                .sample_rows
-                .clone()
-                .ok_or_else(|| missing("sample_rows", "fixed"))?,
-            token_copy: prepared.glue.selection_notice.clone(),
-            taps: target_plan
-                .taps()
-                .filter(|t| t.linear_fusion)
-                .map(|taps| {
-                    prepared
-                        .target
-                        .taps
-                        .clone()
-                        .ok_or_else(|| missing("tap_stages", taps))
-                })
-                .transpose()?,
-            per_layer: target_plan
-                .per_layer()
-                .map(|binding| {
-                    prepared
-                        .target
-                        .per_layer_entry
-                        .get(&binding)
-                        .cloned()
-                        .ok_or_else(|| missing("per_layer_entry_stages", binding))
-                })
-                .transpose()?,
-            attention_rel_bias: if is_block_attn_res
-                && target_plan
-                    .blocks()
-                    .iter()
-                    .any(|b| matches!(b.mixer(), MixerProgramSlot::Attention(_)))
-            {
-                Some(
-                    prepared
-                        .attention_rel_bias
-                        .clone()
-                        .ok_or_else(|| missing("attention_rel_bias", "block_attn_res"))?,
-                )
-            } else {
-                None
-            },
-            block_attn_res_projects: if is_block_attn_res {
-                prepared.block_attn_res_projects.clone()
-            } else {
-                HashMap::new()
-            },
-            block_attn_res_segments: if is_block_attn_res {
-                prepared.block_attn_res_segments.clone()
-            } else {
-                HashMap::new()
-            },
-        };
-        let drafter = match (topology.drafter(), prepared.drafter.as_ref()) {
-            (None, None) => None,
-            (
-                Some(DrafterProgramPlan::SharedHead(plan)),
-                Some(PreparedDrafter::SharedHead(handles)),
-            ) => Some(AttestedDrafter::SharedHead(Box::new(AttestedSharedHead {
-                embedding: slot(&prepared.target.embedding, plan.embedding, "embedding_rows")?,
-                join: handles
-                    .join
-                    .clone()
-                    .ok_or_else(|| missing("tap_rows", "head"))?,
-                input: handles
-                    .input
-                    .clone()
-                    .ok_or_else(|| missing("project_rows", "head input"))?,
-                blocks: attest_blocks(&plan.blocks, WeightScope::HeadSublayer)?,
-                features: handles
-                    .features
-                    .clone()
-                    .ok_or_else(|| missing("readout_features_rows", "head"))?,
-                projection: handles
-                    .projection
-                    .clone()
-                    .ok_or_else(|| missing("readout_project_rows", "head"))?,
-                clustered: plan
-                    .clustered
-                    .as_ref()
-                    .map(|_| {
-                        handles
-                            .clustered
-                            .clone()
-                            .ok_or_else(|| missing("clustered_readout", "shared head"))
-                    })
-                    .transpose()?,
-                chain: handles
-                    .chain
-                    .clone()
-                    .ok_or_else(|| missing("project_rows", "head chain"))?,
-                shape: prepared
-                    .glue
-                    .shape_rows
-                    .clone()
-                    .ok_or_else(|| missing("shape_rows", "fixed"))?,
-                sample: prepared
-                    .glue
-                    .sample_rows
-                    .clone()
-                    .ok_or_else(|| missing("sample_rows", "fixed"))?,
-                confidence: prepared
-                    .glue
-                    .token_confidence
-                    .clone()
-                    .ok_or_else(|| missing("token_confidence", "shared head"))?,
-            }))),
-            (
-                Some(DrafterProgramPlan::Head(head_plan)),
-                Some(PreparedDrafter::Head(handles)),
-            ) => {
-                let mut blocks = Vec::with_capacity(head_plan.blocks().len());
-                for (head_index, &binding) in head_plan.blocks().iter().enumerate() {
-                    let logits = handles
-                        .logits
-                        .get(&binding)
-                        .cloned()
-                        .ok_or_else(|| missing("head_logits", binding))?;
-                    let mut attested_binding = binding;
-                    if matches!(&logits, ProjectionKernels::Qualified { .. }) {
-                        let weight = binding.projection.packed();
-                        attested_binding.projection = ReadoutHead::Qualified {
-                            weight: weight.element,
-                            weight_scale: weight.scale,
-                        };
-                    }
-                    blocks.push(AttestedHeadBlock {
-                        streams: binding
-                            .streams
-                            .map(|_| {
-                                handles
-                                    .streams
-                                    .get(&binding)
-                                    .cloned()
-                                    .ok_or_else(|| missing("head streams", binding))
-                            })
-                            .transpose()?,
-                        copy: slot(&handles.copy, binding, "feature_copy")?,
-                        gather: slot(&handles.gather, binding, "feature_rows")?,
-                        binding: attested_binding,
-                        input: slot(&handles.input, binding, "draft_rows")?,
-                        priming_project: slot(
-                            &handles.priming_project,
-                            binding,
-                            "attention_project",
-                        )?,
-                        attention: handles
-                            .attention
-                            .get(&binding)
-                            .cloned()
-                            .ok_or_else(|| missing("attention_stages", binding))?,
-                        feed_forward: match binding.feed_forward {
-                            FeedForwardProgramSlot::Dense(_) => AttestedFeedForward::Dense(
-                                handles
-                                    .dense
-                                    .get(&binding)
-                                    .cloned()
-                                    .ok_or_else(|| missing("dense_stages", binding))?,
-                            ),
-                            FeedForwardProgramSlot::Routed(_) => AttestedFeedForward::Routed(
-                                handles
-                                    .routed
-                                    .get(&binding)
-                                    .cloned()
-                                    .ok_or_else(|| missing("routed_stages", binding))?,
-                            ),
-                            FeedForwardProgramSlot::GeneralRouted(_) => {
-                                AttestedFeedForward::GeneralRouted(
-                                    handles
-                                        .general_routed
-                                        .get(&binding)
-                                        .cloned()
-                                        .ok_or_else(|| missing("general_routed_stages", binding))?,
-                                )
-                            }
-                            // `operators::admit` refuses a draft head's
-                            // parallel feed-forward form.
-                            FeedForwardProgramSlot::Parallel(_) => {
-                                return Err(CatalogFailure::Preparation {
-                                    entry: "routed_select",
-                                    bindings: format!("{binding:?}"),
-                                    outcome: "draft heads run no parallel feed-forward form".into(),
-                                });
-                            }
-                        },
-                        bank: head_plan
-                            .bank(head_index)
-                            .map(|key| {
-                                handles
-                                    .banks
-                                    .get(&key)
-                                    .cloned()
-                                    .map(Box::new)
-                                    .ok_or_else(|| missing("head_bank", key))
-                            })
-                            .transpose()?,
-                        features: slot(&handles.features, binding, "readout_features_rows")?,
-                        logits,
-                        shortlist: binding
-                            .shortlist
-                            .map(|_| {
-                                handles
-                                    .shortlist
-                                    .get(&binding)
-                                    .cloned()
-                                    .ok_or_else(|| missing("shortlist_readout", binding))
-                            })
-                            .transpose()?,
-                    });
-                }
-                Some(AttestedDrafter::Head(Box::new(AttestedHead {
-                    blocks,
-                    shape: handles
-                        .shape
-                        .clone()
-                        .ok_or_else(|| missing("shape_rows", "draft"))?,
-                    sample: handles
-                        .sample
-                        .clone()
-                        .ok_or_else(|| missing("sample_rows", "draft"))?,
-                    confidence: prepared
-                        .glue
-                        .token_confidence
-                        .clone()
-                        .ok_or_else(|| missing("token_confidence", "head"))?,
-                    chain: match load.chains_front() {
-                        true => Some(
-                            handles
-                                .chain
-                                .clone()
-                                .ok_or_else(|| missing("guess_chain", "head"))?,
-                        ),
-                        false => None,
-                    },
-                })))
-            }
-            (
-                Some(DrafterProgramPlan::Draft(draft_plan)),
-                Some(PreparedDrafter::Draft(handles)),
-            ) => {
-                let attention = |binding| {
-                    handles
-                        .attention
-                        .get(&binding)
-                        .cloned()
-                        .ok_or_else(|| missing("draft_attention_stages", binding))
-                };
-                let blocks = draft_plan
-                    .blocks()
-                    .iter()
-                    .map(|block| {
-                        let feed_forward = match block.feed_forward {
-                            FeedForwardProgramSlot::Dense(binding) => AttestedFeedForward::Dense(
-                                handles.dense.get(&binding).cloned().ok_or_else(|| {
-                                    missing("draft_dense_stages", binding)
-                                })?,
-                            ),
-                            FeedForwardProgramSlot::Routed(binding) => AttestedFeedForward::Routed(
-                                handles.routed.get(&binding).cloned().ok_or_else(|| {
-                                    missing("draft_routed_stages", binding)
-                                })?,
-                            ),
-                            FeedForwardProgramSlot::GeneralRouted(binding) => {
-                                AttestedFeedForward::GeneralRouted(
-                                    handles
-                                        .general_routed
-                                        .get(&binding)
-                                        .cloned()
-                                        .ok_or_else(|| {
-                                            missing("draft_general_routed_stages", binding)
-                                        })?,
-                                )
-                            }
-                            FeedForwardProgramSlot::Parallel(binding) => {
-                                return Err(CatalogFailure::Preparation {
-                                    entry: "draft_feed_forward",
-                                    bindings: format!("{binding:?}"),
-                                    outcome: "draft layers run no parallel feed-forward form"
-                                        .into(),
-                                });
-                            }
-                        };
-                        let bank = block
-                            .bank()
-                            .map(|key| {
-                                handles
-                                    .banks
-                                    .get(&key)
-                                    .cloned()
-                                    .ok_or_else(|| missing("draft_routed_bank_stages", key))
-                            })
-                            .transpose()?;
-                        Ok(DraftBlockKernels {
-                            attention: attention(block.attention)?,
-                            injection: attention(block.injection)?,
-                            feed_forward,
-                            bank,
-                        })
-                    })
-                    .collect::<Result<Vec<_>, CatalogFailure>>()?;
-                let streams = draft_plan
-                    .streams()
-                    .map(|binding| {
-                        Ok::<_, CatalogFailure>(super::draft::AttestedDraftStreams {
-                            repeat: handles
-                                .streams
-                                .repeat
-                                .clone()
-                                .ok_or_else(|| missing("repeat_rows", binding))?,
-                            sinkhorn: handles
-                                .streams
-                                .sinkhorn
-                                .get(&binding)
-                                .cloned()
-                                .ok_or_else(|| missing("draft_sinkhorn_stages", binding))?,
-                        })
-                    })
-                    .transpose()?;
-                Some(AttestedDrafter::Draft(Box::new(AttestedDraft {
-                    blocks,
-                    streams,
-                    embedding: handles
-                        .embedding
-                        .clone()
-                        .ok_or_else(|| missing("embedding_rows", draft_plan.embedding()))?,
-                    entry_norm: draft_plan
-                        .entry_norm()
-                        .map(|nw| {
-                            handles
-                                .entry_norm
-                                .clone()
-                                .ok_or_else(|| missing("post_norm_residual", nw))
-                        })
-                        .transpose()?,
-                    head: handles
-                        .head
-                        .clone()
-                        .ok_or_else(|| missing("readout_head_rows", "draft"))?,
-                    shortlist_features: draft_plan
-                        .shortlist()
-                        .map(|weight| {
-                            handles
-                                .shortlist_features
-                                .clone()
-                                .ok_or_else(|| missing("readout_features_rows", weight))
-                        })
-                        .transpose()?,
-                    shortlist: draft_plan
-                        .shortlist()
-                        .map(|weight| {
-                            handles
-                                .shortlist
-                                .clone()
-                                .ok_or_else(|| missing("draft_shortlist_readout", weight))
-                        })
-                        .transpose()?,
-                    shape: handles
-                        .shape
-                        .clone()
-                        .ok_or_else(|| missing("shape_rows", "draft"))?,
-                    sample: handles
-                        .sample
-                        .clone()
-                        .ok_or_else(|| missing("sample_rows", "draft"))?,
-                    confidence: prepared
-                        .glue
-                        .token_confidence
-                        .clone()
-                        .ok_or_else(|| missing("token_confidence", "draft"))?,
-                    widen: handles
-                        .widen
-                        .clone()
-                        .ok_or_else(|| missing("widen_rows", "draft"))?,
-                    markov: draft_plan
-                        .markov()
-                        .map(|binding| {
-                            handles
-                                .markov
-                                .clone()
-                                .ok_or_else(|| missing("draft_markov_stages", binding))
-                        })
-                        .transpose()?,
-                    convolved: draft_plan
-                        .convolutions()
-                        .map(|binding| {
-                            handles
-                                .attest_convolved(draft_plan, binding)
-                                .map_err(|entry| missing("draft_convolved_stages", entry))
-                        })
-                        .transpose()?,
-                    selector: draft_plan
-                        .selector()
-                        .map(|binding| {
-                            handles
-                                .attest_selector(draft_plan, binding)
-                                .map_err(|entry| missing("draft_selector_stages", entry))
-                        })
-                        .transpose()?,
-                    corrector: draft_plan
-                        .corrector()
-                        .map(|binding| {
-                            handles
-                                .attest_corrector(draft_plan, binding)
-                                .map_err(|entry| missing("draft_corrector_stages", entry))
-                        })
-                        .transpose()?,
-                })))
-            }
-            (Some(DrafterProgramPlan::SharedHead(_)), _) => {
-                return Err(missing("shared_head", "enabled"));
-            }
-            (Some(DrafterProgramPlan::Head(_)), _) => {
-                return Err(missing("head", "enabled"));
-            }
-            (Some(DrafterProgramPlan::Draft(_)), _) => {
-                return Err(missing("draft", "enabled"));
-            }
-            (None, Some(_)) => {
-                return Err(missing("drafter", "unexpected"));
-            }
-        };
-        let vision = topology
-            .vision()
-            .map(|vision_plan| {
-                let handles = prepared
-                    .vision
-                    .as_ref()
-                    .ok_or_else(|| missing("vision", "enabled"))?;
-                if let Some(kernel) = vision_plan
-                    .kernels()
-                    .iter()
-                    .find(|kernel| !handles.contains(kernel))
-                {
-                    return Err(missing("vision", format!("{kernel:?}")));
-                }
-                Ok::<_, CatalogFailure>(AttestedVision {
-                    kernels: handles.clone(),
-                })
-            })
-            .transpose()?;
-        let mut copies = Vec::with_capacity(topology.state().copies().len());
-        for &element in topology.state().copies() {
-            let handle = match element.dtype() {
-                Some(DType::F32) => &prepared.glue.copy_rows_f32,
-                Some(DType::F16) => &prepared.glue.copy_rows_f16,
-                Some(DType::BF16) => &prepared.glue.copy_rows_bf16,
-                Some(DType::U32) => &prepared.glue.copy_rows_u32,
-                Some(DType::I32) => &prepared.glue.copy_rows_i32,
-                _ => return Err(missing("copy_rows", element)),
-            };
-            copies.push((
-                element,
-                handle
-                    .clone()
-                    .ok_or_else(|| missing("copy_rows", element))?,
-            ));
-        }
-        let state = AttestedState {
-            feature_copy: prepared
-                .glue
-                .feature_copy
-                .clone()
-                .ok_or_else(|| missing("feature_copy", "activation"))?,
-            copies,
-            conditioning: Some(
-                prepared
-                    .glue
-                    .conditioning_overlay
-                    .clone()
-                    .ok_or_else(|| missing("conditioning_overlay", "target conditioning"))?,
-            ),
-        };
-        let mut imports = Vec::with_capacity(topology.imports().len());
-        for &binding in topology.imports() {
-            let handle = prepared
-                .import
-                .attested(binding)
-                .ok_or_else(|| missing("weight_import", binding))?;
-            imports.push((binding, handle));
-        }
-        let mut attested = Self {
-            backend: charges.device().backend(),
-            readout_choices: prepared.readout_choices.clone(),
-            tuned,
-            unprepared: prepared.unprepared,
-            owner: prepared.owner.clone(),
-            report,
-            target,
-            drafter,
-            vision,
-            state,
-            imports: std::cell::RefCell::new(imports),
-            notice: prepared.glue.selection_notice.clone(),
-            target_graphs: None,
-            target_readout_graphs: None,
-            drafter_graphs: None,
-            vision_graphs: None,
-            state_graphs: None,
-        };
-        let admitted = QualificationView::new(
-            &attested,
-            topology,
-            &definition.decoder,
-            definition.vision.as_deref(),
-            load,
-            tuning.numerical_profile,
-            tuning.cache,
-        )
-        .qualify(charges)?;
-        // A layer whose site's arithmetic the precision system refuses, or
-        // whose profile approves no CPU site, has no CPU site: nothing of it
-        // is served, encoded or charged, and its refusal is kept
-        // (`LayerSite::Refused`). One whose verdict the job has not stored
-        // keeps its site unadmitted.
-        for (block, admission) in admitted {
-            let block = &mut attested.target.blocks[block];
-            if let Some(bank) = block.bank.as_mut() {
-                match admission {
-                    crate::assessment::Priced::Measured(()) => {
-                        let admitted = Some(super::SiteAdmission);
-                        bank.site = bank.site.take().map(|site| super::BankSite { admitted, ..site });
-                    }
-                    crate::assessment::Priced::Pending(_) => {}
-                    crate::assessment::Priced::Unavailable(reason) => {
-                        bank.site = None;
-                        block.site_refused = Some(reason);
-                    }
-                }
-            }
-        }
-        Ok(attested)
-    }
-
-    /// Startup-only allowance for qualification. Entries are specialized to
-    /// the model's geometry, so fixtures run at it: the weight fixtures of one
-    /// qualification hold at most one weight scope's tensors at their
-    /// resident representation (one block, or the target's norm and output),
-    /// and fixture locals drop before the next binding. Two fixtures differ
-    /// from a scope's planned weights: the embedding table is qualified on a
-    /// single row, and each head block also holds its draft projection, the
-    /// complete target output. Sixteen MiB more
-    /// covers one-row activations and tables, logits rows, checked results
-    /// and allocator alignment. The programs' own storage
-    /// ([`Self::DEVICE_BYTES`]) is charged separately.
-    pub fn qualification_peak_bytes(load: &crate::ModelLoadPlan) -> Result<u64, String> {
-        let model = Self::qualification_peak_model(load)?;
-        match load.expert_bank() {
-            Some(bank) => model.peak_bytes(bank),
-            None => model.peak_bytes_unbanked(),
-        }
-    }
-
-    /// Precomputed O(routed_layers) qualification peak evaluator for a load
-    /// plan: separates slot-invariant scope bytes (including any head draft
-    /// projection fixture) from banked layer scopes so any bank slot count is
-    /// evaluated without cloning `ModelLoadPlan` or scanning all weights.
-    pub(crate) fn qualification_peak_model(
-        load: &crate::ModelLoadPlan,
-    ) -> Result<QualificationPeakModel, String> {
-        use magnitude_family_contracts::{WeightKind, WeightScope};
-        #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-        enum FixtureScope {
-            Block(u32),
-            Head(u32),
-            Other(WeightScope),
-        }
-        let fixture_scope = |scope| match scope {
-            WeightScope::TargetSublayer(index)
-            | WeightScope::TargetBranch {
-                sublayer: index, ..
-            } => FixtureScope::Block(index.block),
-            WeightScope::HeadBlock(block) => FixtureScope::Head(block),
-            WeightScope::HeadSublayer(index)
-            | WeightScope::HeadBranch {
-                sublayer: index, ..
-            } => FixtureScope::Head(index.block),
-            other => FixtureScope::Other(other),
-        };
-        let mut scopes = HashMap::<FixtureScope, u64>::new();
-        for weight in load.weights() {
-            if weight.role.kind == WeightKind::Embedding || weight.banked().is_some() {
-                continue;
-            }
-            let scope = scopes.entry(fixture_scope(weight.role.scope)).or_default();
-            *scope = scope
-                .checked_add(weight.resident_bytes)
-                .ok_or("qualification scope byte count overflows")?;
-        }
-        if load.head().is_some() {
-            // The draft projection fixture: the complete output projection
-            // or its complete progressive planes.
-            let target = |kind| {
-                load.target().iter().find(|weight| {
-                    weight.role.scope == WeightScope::Target && weight.role.kind == kind
-                })
-            };
-            let fixture = |element: Element, shape: &[u64]| {
-                element
-                    .canonical_byte_len(shape)
-                    .map_err(|error| format!("draft projection fixture: {error}"))
-            };
-            let projection = match target(WeightKind::Output) {
-                Some(output) => {
-                    let [vocabulary, hidden] = output.shape[..] else {
-                        return Err("target output is not a matrix".into());
-                    };
-                    fixture(output.resident, &[vocabulary, hidden])?
-                }
-                None => {
-                    let top = target(WeightKind::OutputPlane(ProgressivePlane::Top))
-                        .ok_or("head qualification requires the target output")?;
-                    let [vocabulary, groups, _] = top.shape[..] else {
-                        return Err("target top plane is not a matrix".into());
-                    };
-                    let depth = top
-                        .progressive_depth()
-                        .ok_or("target top plane has no code depth")?;
-                    let hidden = groups * 32;
-                    ProgressivePlane::ALL
-                        .into_iter()
-                        .try_fold(0u64, |bytes, plane| {
-                            let element = crate::progressive::element(plane);
-                            let plane_bytes =
-                                fixture(element, &plane.shape(vocabulary, hidden, depth))?;
-                            bytes
-                                .checked_add(plane_bytes)
-                                .ok_or_else(|| "draft projection fixture overflows".to_owned())
-                        })?
-                }
-            };
-            for (scope, bytes) in &mut scopes {
-                if matches!(scope, FixtureScope::Head(_)) {
-                    *bytes = bytes
-                        .checked_add(projection)
-                        .ok_or("qualification scope byte count overflows")?;
-                }
-            }
-        }
-        let mut banked_by_scope = HashMap::<FixtureScope, Vec<usize>>::new();
-        if let Some(bank) = load.expert_bank() {
-            for (index, layer) in bank.layers().iter().enumerate() {
-                banked_by_scope
-                    .entry(fixture_scope(layer.scope))
-                    .or_default()
-                    .push(index);
-            }
-        }
-        let mut banked_scopes = Vec::with_capacity(banked_by_scope.len());
-        for (scope, layers) in banked_by_scope {
-            let base = scopes.remove(&scope).unwrap_or(0);
-            banked_scopes.push((base, layers));
-        }
-        let non_banked_peak = scopes.into_values().max().unwrap_or(0);
-        Ok(QualificationPeakModel {
-            non_banked_peak,
-            banked_scopes,
-        })
-    }
     pub(crate) fn bind_target(
         &self,
         charges: &seismic::Charges,
-        model: crate::ResidentTarget,
+        ledgers: &crate::memory::ledger::DeviceLedgers,
+        model: &crate::ResidentTarget,
         geometry: magnitude_family_contracts::Decoder,
-        shared_arena_bytes: u64,
-    ) -> Result<crate::programs::native_target::NativeTargetProgram, CatalogError> {
-        (|| -> Result<crate::programs::native_target::NativeTargetProgram, CatalogFailure> {
-            if model.blocks != self.target.blocks.len() || model.blocks != geometry.blocks.len() {
-                return Err(missing("target", "resident topology"));
+    ) -> Result<Box<crate::programs::decoder::DecoderProgram>, CatalogError> {
+        let bind = || -> Result<_, CatalogFailure> {
+            if !self.belongs_to(&charges.device()) || model.blocks != geometry.blocks.len() {
+                return Err(missing("target", "resident device or topology"));
             }
-            let graphs = self
-                .target_graphs
-                .as_ref()
-                .ok_or_else(|| missing("target", "prepared graphs"))?
-                .bind_weights(charges, &model, shared_arena_bytes)
-                .map_err(|error| CatalogFailure::Preparation {
-                    entry: "target_graph",
-                    bindings: "resident decoder weights".into(),
-                    outcome: error,
-                })?;
-            let readout_graphs = self
-                .target_readout_graphs
-                .as_ref()
-                .ok_or_else(|| missing("target", "prepared readout graphs"))?
-                .bind_weights(charges, &model)
-                .map_err(|error| CatalogFailure::Preparation {
-                    entry: "target_readout_graph",
-                    bindings: "resident readout weights".into(),
-                    outcome: error,
-                })?;
-            crate::programs::native_target::NativeTargetProgram::new(
-                model.embedding.tensor().device(),
-                self.state.clone(),
+            let PreparedDecoder { catalog, plan, state } =
+                self.take_decoder().map_err(|e| preparation("target", e))?;
+            let state = state.ok_or_else(|| missing("target", "state plan"))?;
+            let program = DecoderProgram::new(
+                charges,
+                ledgers,
+                catalog,
+                model,
                 geometry,
-                graphs,
-                readout_graphs,
+                plan,
+                state,
+                seismic::DeviceId(0),
             )
-            .map_err(|error| CatalogFailure::Preparation {
-                entry: "target_graph_controls",
-                bindings: "sealed attention rotary controls".into(),
-                outcome: error.to_string(),
-            })
-        })()
-        .map_err(|failure| CatalogError::native(self.backend, failure))
+            .map_err(|e| preparation("target", e))?;
+            Ok(Box::new(program))
+        };
+        bind().map_err(|failure| CatalogError::native(self.backend, failure))
     }
+
     pub(crate) fn bind_head(
         &self,
         charges: &seismic::Charges,
@@ -1999,88 +482,15 @@ impl AttestedPrograms {
         bank: Option<std::sync::Arc<crate::experts::ExpertBank>>,
         definition: &magnitude_family_contracts::ModelDefinition,
     ) -> Result<crate::programs::native_drafter::NativeDrafterProgram, CatalogError> {
-        use crate::programs::native_drafter::NativeDrafterProgram;
-        (|| -> Result<NativeDrafterProgram, CatalogFailure> {
-            match (
-                self.drafter_graphs
-                    .as_ref()
-                    .ok_or_else(|| missing("head", "prepared native graphs"))?,
-                self.drafter.as_ref(),
-            ) {
-                (
-                    crate::PreparedDrafterGraphs::Head(graphs),
-                    Some(AttestedDrafter::Head(head)),
-                ) => {
-                    if head.blocks.len() != 1
-                        || resident.depth != 1
-                        || definition
-                            .head
-                            .as_ref()
-                            .is_none_or(|description| description.depth() != 1)
-                    {
-                        return Err(missing("head", "native single-block topology"));
-                    }
-                    let graphs = graphs
-                        .bind_weights(charges, &resident, bank.as_deref())
-                        .map_err(|error| missing("head", error))?;
-                    crate::programs::native_head::NativeHeadProgram::new(
-                        definition.decoder.clone(),
-                        graphs,
-                        bank,
-                        seismic::Charges::none(&charges.device()),
-                    )
-                    .map(|program| NativeDrafterProgram::Head(Box::new(program)))
-                    .map_err(|error| missing("head", error))
-                }
-                (
-                    crate::PreparedDrafterGraphs::SharedHead(graphs),
-                    Some(AttestedDrafter::SharedHead(_)),
-                ) => {
-                    if resident.depth != 1 {
-                        return Err(missing("head", "native single-head topology"));
-                    }
-                    let graphs = graphs
-                        .bind_weights(charges, &resident)
-                        .map_err(|error| missing("head", error))?;
-                    crate::programs::native_shared_head::NativeSharedHeadProgram::new(
-                        definition.decoder.clone(),
-                        graphs,
-                        seismic::Charges::none(&charges.device()),
-                    )
-                    .map(|program| NativeDrafterProgram::SharedHead(Box::new(program)))
-                    .map_err(|error| missing("head", error))
-                }
-                (
-                    crate::PreparedDrafterGraphs::Draft(graphs),
-                    Some(AttestedDrafter::Draft(_)),
-                ) => {
-                    let blocks = definition
-                        .draft
-                        .as_ref()
-                        .ok_or_else(|| missing("draft", "definition"))?
-                        .blocks
-                        .len();
-                    if resident.depth != blocks {
-                        return Err(missing("draft", "resident layers"));
-                    }
-                    let graphs = graphs
-                        .bind_weights(charges, &resident, bank.as_deref())
-                        .map_err(|error| missing("draft", error))?;
-                    crate::programs::native_draft::NativeDraftProgram::new(
-                        definition.clone(),
-                        graphs,
-                        bank,
-                        seismic::Charges::none(&charges.device()),
-                    )
-                    .map(|program| NativeDrafterProgram::Draft(Box::new(program)))
-                    .map_err(|error| missing("draft", error))
-                }
-                (crate::PreparedDrafterGraphs::Draft(_), _) => Err(missing("draft", "disabled")),
-                _ => Err(missing("head", "disabled")),
-            }
-        })()
-        .map_err(|failure| CatalogError::native(self.backend, failure))
+        let graphs = self
+            .drafter_graphs
+            .as_ref()
+            .ok_or_else(|| CatalogError::native(self.backend, missing("head", "drafter graphs")))?;
+        graphs
+            .bind(charges, definition, resident, bank)
+            .map_err(|e| CatalogError::native(self.backend, preparation("head", e)))
     }
+
     pub(crate) fn bind_vision(
         &self,
         charges: &seismic::Charges,
@@ -2088,9 +498,6 @@ impl AttestedPrograms {
         definition: &magnitude_family_contracts::ModelDefinition,
     ) -> Result<crate::programs::native_vision::NativeVisionProgram, CatalogError> {
         (|| -> Result<crate::programs::native_vision::NativeVisionProgram, CatalogFailure> {
-            self.vision
-                .as_ref()
-                .ok_or_else(|| missing("vision", "disabled"))?;
             let description = definition
                 .vision
                 .as_ref()
@@ -2115,10 +522,12 @@ impl AttestedPrograms {
         })()
         .map_err(|failure| CatalogError::native(self.backend, failure))
     }
-    pub(crate) fn bind_state(&self, device: &Device) -> crate::programs::native_state::NativeStateProgram {
+    pub(crate) fn bind_state(
+        &self,
+        device: &Device,
+    ) -> crate::programs::native_state::NativeStateProgram {
         crate::programs::native_state::NativeStateProgram::new(
-            self.state_graphs
-                .as_ref()
+            self.state_copies()
                 .expect("state graphs prepared before binding")
                 .clone(),
             device,
@@ -2142,7 +551,6 @@ impl AttestedPrograms {
     /// Release load-time tuning receipts and qualification metadata once graph
     /// sealing completes and nothing further reads them.
     pub fn release_preparation_metadata(&mut self) {
-        self.tuned = Vec::new();
         self.report.clear();
     }
 
@@ -2161,8 +569,16 @@ impl AttestedPrograms {
             *imports = Vec::new();
             return;
         }
-        let head_weights = if reloadable.drafter { load.head().unwrap_or(&[]) } else { &[] };
-        let vision_weights = if reloadable.vision { load.vision().unwrap_or(&[]) } else { &[] };
+        let head_weights = if reloadable.drafter {
+            load.head().unwrap_or(&[])
+        } else {
+            &[]
+        };
+        let vision_weights = if reloadable.vision {
+            load.vision().unwrap_or(&[])
+        } else {
+            &[]
+        };
         let needed: std::collections::HashSet<ImportProgramSlot> = head_weights
             .iter()
             .chain(vision_weights.iter())
@@ -2176,38 +592,16 @@ impl AttestedPrograms {
         }
     }
 
-    /// The landing entries of the gathered table `role` of `load`; `None`
-    /// of a table without landing slots (`WeightPlan::lands_selected_rows`).
-    pub(crate) fn landing(
-        &self,
-        load: &crate::ModelLoadPlan,
-        role: magnitude_family_contracts::WeightRole,
-    ) -> Result<Option<AttestedLanding>, String> {
-        let plan = load
-            .weights()
-            .find(|weight| weight.role == role)
-            .ok_or_else(|| format!("gathered table {role:?} is not planned"))?;
-        if !plan.lands_selected_rows() {
-            return Ok(None);
-        }
-        Ok(Some(AttestedLanding {
-            notice: self
-                .notice
-                .clone()
-                .ok_or("a table with landing slots without the selection notice")?,
-            import: self
-                .import_entry(plan)
-                .map_err(|error| error.to_string())?,
-        }))
-    }
-
     /// Bind one already planned semantic weight to its exact import entry.
     /// This happens during loader construction, never during a numerical call.
     pub(crate) fn bind_import(
         &self,
         weight: &crate::WeightPlan,
     ) -> Result<crate::programs::native_import::NativeImportProgram, CatalogError> {
-        Ok(crate::programs::native_import::NativeImportProgram::new(weight.storage_identity(), self.import_entry(weight)?))
+        Ok(crate::programs::native_import::NativeImportProgram::new(
+            weight.storage_identity(),
+            self.import_entry(weight)?,
+        ))
     }
     /// The device storage the prepared programs hold, as charged: their
     /// owner's ([`Self::DEVICE_BYTES`]).
@@ -2227,16 +621,27 @@ impl AttestedPrograms {
     pub const fn backend(&self) -> BackendName {
         self.backend
     }
-    /// Every tuned entry these programs were prepared from a stored record
-    /// of.
-    pub fn tuned(&self) -> &[TunedEntry] {
-        &self.tuned
-    }
-
-    /// Tuning units these programs serve at their canonical defaults
-    /// because no record was stored for them.
-    pub fn unprepared(&self) -> usize {
-        self.unprepared
+    /// The startup claim covers one qualification at a time. Target witnesses
+    /// use fixed packet-width rows, import tests exercise at most two packets
+    /// per row, and state copies use two slabs. They share one bounded fixture
+    /// allowance for allocations, temporary buffers and slab granularity.
+    ///
+    /// Vision uses actual projector shapes, so price one cell with the same
+    /// tensor bindings as the numerical check. No witness imports the model
+    /// weights or allocates a host expert bank.
+    pub fn qualification_demand_for_programs(
+        load: &crate::ModelLoadPlan,
+        programs: &ProgramPlan,
+        executor: &seismic::Executor,
+    ) -> Result<crate::memory::ClaimDemand, String> {
+        let vision = match programs.vision() {
+            Some(ops) => crate::programs::native_vision::qualification_bytes(load, ops, executor)?,
+            None => 0,
+        };
+        Ok(crate::memory::ClaimDemand {
+            device: super::qualification::fixture_bytes(programs, executor.limits().allocations())?.max(vision),
+            ..Default::default()
+        })
     }
 }
 
@@ -2256,59 +661,13 @@ pub struct ReloadableComponents {
 
 impl ReloadableComponents {
     /// No reloadable components: all import program slots may be released.
-    pub const NONE: Self = Self { drafter: false, vision: false };
+    pub const NONE: Self = Self {
+        drafter: false,
+        vision: false,
+    };
 
     /// Whether any reloadable component requires retaining its import slots.
     pub const fn any(self) -> bool {
         self.drafter || self.vision
-    }
-}
-
-/// Precomputed qualification peak evaluator for a load plan
-/// ([`AttestedPrograms::qualification_peak_model`]).
-#[derive(Clone, Debug)]
-pub(crate) struct QualificationPeakModel {
-    non_banked_peak: u64,
-    banked_scopes: Vec<(u64, Vec<usize>)>,
-}
-
-impl QualificationPeakModel {
-    const FIXTURES: u64 = 16 * 1024 * 1024;
-
-    pub(crate) fn peak_bytes_unbanked(&self) -> Result<u64, String> {
-        Self::FIXTURES
-            .checked_add(self.non_banked_peak)
-            .ok_or_else(|| "qualification peak byte count overflows".into())
-    }
-
-    pub(crate) fn peak_bytes(&self, bank: &crate::planning::ExpertBankPlan) -> Result<u64, String> {
-        let mut layer_bytes = Vec::with_capacity(bank.layers().len());
-        for index in 0..bank.layers().len() {
-            let banked = bank.banked_bytes(index)?;
-            let sum = banked
-                .iter()
-                .try_fold(0u64, |acc, (_, &bytes)| acc.checked_add(bytes))
-                .ok_or("qualification scope byte count overflows")?;
-            layer_bytes.push(sum);
-        }
-        self.peak_bytes_from_layers(&layer_bytes)
-    }
-
-    pub(crate) fn peak_bytes_from_layers(&self, layer_bytes: &[u64]) -> Result<u64, String> {
-        let mut peak = self.non_banked_peak;
-        for (base, layers) in &self.banked_scopes {
-            let mut scope_bytes = *base;
-            for &index in layers {
-                scope_bytes = scope_bytes
-                    .checked_add(layer_bytes[index])
-                    .ok_or("qualification scope byte count overflows")?;
-            }
-            if scope_bytes > peak {
-                peak = scope_bytes;
-            }
-        }
-        Self::FIXTURES
-            .checked_add(peak)
-            .ok_or_else(|| "qualification peak byte count overflows".into())
     }
 }

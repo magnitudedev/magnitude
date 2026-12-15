@@ -17,8 +17,7 @@ use magnitude_family_contracts::{
     VisionNormSite, VisionOperator, VisionStem, VisionUp, VisionWeight, WeightKind, WeightRole,
     WeightScope,
 };
-use crate::programs::graph::facts::Numbers;
-use seismic::Element;
+use seismic::{Element, kernel::F32Bits};
 
 /// The entries a vision program invokes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -33,7 +32,7 @@ pub enum VisionEntry {
     Position,
     /// The decoder's sandwich-norm tail (`post_norm_residual`).
     PostNormResidual,
-    /// F32 residual add (`stream_join` with `SN = 1, IN = 0`), used after
+    /// F32 residual add (`stream_join` in single-stream mode), used after
     /// LayerScale (`ls1` / `ls2`).
     ResidualAdd,
     /// Assemble framed F32 feature rows from projected cells and learned
@@ -68,34 +67,6 @@ pub enum VisionRows {
     Cells,
 }
 
-/// The tower's rows of one image: its register rows and patches, and its
-/// merged cells.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct VisionGeometry {
-    /// Patch rows per merged cell.
-    pub cell_rows: u64,
-    /// Register rows the tower holds ahead of each image's patch rows.
-    pub registers: u64,
-}
-
-impl VisionGeometry {
-    /// The rows of `rows` an image of `cells` merged cells has.
-    pub fn rows(&self, rows: VisionRows, cells: u64) -> u64 {
-        match rows {
-            VisionRows::Patches => cells * self.cell_rows + self.registers,
-            VisionRows::Cells => cells,
-        }
-    }
-}
-
-/// One invocation of a projecting vision entry: the rows it projects and
-/// the matrices it projects them through, in operand order.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct VisionProjection {
-    pub rows: VisionRows,
-    pub weights: Vec<WeightRole>,
-}
-
 /// A value of the tower: a graph input, or the result of an earlier
 /// invocation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -113,7 +84,10 @@ pub enum VisionValue {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum LinearBounds {
     /// Stored `[1]` F32 weights (a clippable linear's).
-    Stored { minimum: WeightRole, maximum: WeightRole },
+    Stored {
+        minimum: WeightRole,
+        maximum: WeightRole,
+    },
     /// Constants of the description, F32 bits (a gated feed-forward's limit).
     Fixed { minimum: u32, maximum: u32 },
 }
@@ -122,32 +96,12 @@ pub enum LinearBounds {
 /// stores it directly, adds a residual row, multiplies by a gate row, or
 /// applies an activation.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum LinearTail<V = VisionValue> {
+pub enum LinearTail {
     #[default]
     Plain,
-    Residual(V),
-    Gate(V),
+    Residual(VisionValue),
+    Gate(VisionValue),
     Activated(VisionActivation),
-}
-
-impl<V> LinearTail<V> {
-    pub fn map<U>(self, f: impl FnOnce(V) -> U) -> LinearTail<U> {
-        match self {
-            Self::Plain => LinearTail::Plain,
-            Self::Residual(v) => LinearTail::Residual(f(v)),
-            Self::Gate(v) => LinearTail::Gate(f(v)),
-            Self::Activated(act) => LinearTail::Activated(act),
-        }
-    }
-
-    pub fn try_map<U>(self, f: impl FnOnce(V) -> Option<U>) -> Option<LinearTail<U>> {
-        Some(match self {
-            Self::Plain => LinearTail::Plain,
-            Self::Residual(v) => LinearTail::Residual(f(v)?),
-            Self::Gate(v) => LinearTail::Gate(f(v)?),
-            Self::Activated(act) => LinearTail::Activated(act),
-        })
-    }
 }
 
 /// The kind of normalization a vision norm performs and the weights it reads.
@@ -159,9 +113,7 @@ pub enum VisionNormKind {
         bias: WeightRole,
     },
     /// Root-mean-square norm: optionally weighted, never biased.
-    Rms {
-        weight: Option<WeightRole>,
-    },
+    Rms { weight: Option<WeightRole> },
     /// Identity pass-through: gathers/concatenates and casts F32 rows to `Y`
     /// without normalization (used when a vision merger concatenates cells with
     /// neither a tower post-norm nor a projection norm, e.g. Inkling 2).
@@ -183,28 +135,11 @@ impl VisionNormKind {
             Self::Rms { .. } | Self::Identity => None,
         }
     }
-
-    pub fn centered(self) -> bool {
-        matches!(self, Self::Layer { .. })
-    }
-
-    /// `vision_norm`'s `centered` scalar argument: `1` for LayerNorm, `0` for
-    /// RMSNorm, `-1` for identity cast/concatenation pass-through.
-    pub fn centered_code(self) -> i32 {
-        match self {
-            Self::Layer { .. } => 1,
-            Self::Rms { .. } => 0,
-            Self::Identity => -1,
-        }
-    }
 }
 
-/// The operands of one invocation. Absent optional weights bind an empty
-/// F32 constant of the argument's shape. Its real scalar arguments are `R`s
-/// ([`Numbers`] over them): the model's floats in a program, their indexes
-/// in a graph's trace key, recorded arguments in its builder.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub enum VisionOperands<R = f32> {
+/// The data, scalar values and optional ports of each invocation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VisionOperands {
     PatchStem {
         frame: WeightRole,
         next_frame: Option<WeightRole>,
@@ -218,7 +153,7 @@ pub enum VisionOperands<R = f32> {
         kind: VisionNormKind,
         /// The result gathers the source rows through the merge order input.
         gathered: bool,
-        epsilon: R,
+        epsilon: F32Bits,
         interleave: bool,
         /// The activation applied to the normalized row.
         activation: Option<VisionActivation>,
@@ -246,8 +181,8 @@ pub enum VisionOperands<R = f32> {
         key_norm: Option<WeightRole>,
         value_norm: bool,
         span: VisionAttentionSpan,
-        log_base: R,
-        epsilon: R,
+        log_base: F32Bits,
+        epsilon: F32Bits,
         unit_scale: bool,
     },
     /// `A(A(conv(value)) * gate)` over the image's patch grid.
@@ -260,8 +195,8 @@ pub enum VisionOperands<R = f32> {
         source: VisionValue,
         rows: VisionRows,
         standard: Option<(Option<WeightRole>, WeightRole)>,
-        weight: R,
-        scale: R,
+        weight: F32Bits,
+        scale: F32Bits,
     },
     Position {
         source: VisionValue,
@@ -278,7 +213,7 @@ pub enum VisionOperands<R = f32> {
         residual: VisionValue,
         projected: VisionValue,
         norm: WeightRole,
-        epsilon: R,
+        epsilon: F32Bits,
     },
     ResidualAdd {
         residual: VisionValue,
@@ -294,126 +229,7 @@ pub enum VisionOperands<R = f32> {
     },
 }
 
-impl<R> Numbers<R> for VisionOperands<R> {
-    type Of<E> = VisionOperands<E>;
-    fn map<E>(self, f: &mut impl FnMut(R) -> E) -> VisionOperands<E> {
-        match self {
-            Self::PatchStem { frame, next_frame, bias, table } => {
-                VisionOperands::PatchStem { frame, next_frame, bias, table }
-            }
-            Self::Norm { source, rows, kind, gathered, epsilon, interleave, activation } => {
-                VisionOperands::Norm {
-                    source,
-                    rows,
-                    kind,
-                    gathered,
-                    epsilon: f(epsilon),
-                    interleave,
-                    activation,
-                }
-            }
-            Self::Linear { x, rows, weight, bias, tail, bounds } => {
-                VisionOperands::Linear { x, rows, weight, bias, tail, bounds }
-            }
-            Self::Clamp { x, rows, minimum, maximum } => VisionOperands::Clamp { x, rows, minimum, maximum },
-            Self::Attention {
-                query,
-                key,
-                value,
-                query_norm,
-                key_norm,
-                value_norm,
-                span,
-                log_base,
-                epsilon,
-                unit_scale,
-            } => {
-                let log_base = f(log_base);
-                VisionOperands::Attention {
-                    query,
-                    key,
-                    value,
-                    query_norm,
-                    key_norm,
-                    value_norm,
-                    span,
-                    log_base,
-                    epsilon: f(epsilon),
-                    unit_scale,
-                }
-            }
-            Self::GatedConvolution { value, gate, kernel } => VisionOperands::GatedConvolution { value, gate, kernel },
-            Self::Pool { source, rows, standard, weight, scale } => {
-                let weight = f(weight);
-                VisionOperands::Pool { source, rows, standard, weight, scale: f(scale) }
-            }
-            Self::Position { source, table } => VisionOperands::Position { source, table },
-            Self::Registers { source, table } => VisionOperands::Registers { source, table },
-            Self::PostNormResidual { residual, projected, norm, epsilon } => {
-                VisionOperands::PostNormResidual { residual, projected, norm, epsilon: f(epsilon) }
-            }
-            Self::ResidualAdd { residual, branch } => {
-                VisionOperands::ResidualAdd { residual, branch }
-            }
-            Self::Frame { cells, start, row_end, end } => {
-                VisionOperands::Frame { cells, start, row_end, end }
-            }
-        }
-    }
-}
-
-impl<R> VisionOperands<R> {
-    /// The weights the invocation reads, in operand order.
-    pub fn weights(&self) -> Vec<WeightRole> {
-        match self {
-            Self::PatchStem { frame, next_frame, bias, table } => {
-                std::iter::once(*frame).chain(*next_frame).chain(*bias).chain(*table).collect()
-            }
-            Self::Norm { kind, .. } => kind.weight().into_iter().chain(kind.bias()).collect(),
-            Self::Linear { weight, bias, bounds, .. } => std::iter::once(*weight)
-                .chain(*bias)
-                .chain(bounds.iter().flat_map(|bounds| match *bounds {
-                    LinearBounds::Stored { minimum, maximum } => vec![minimum, maximum],
-                    LinearBounds::Fixed { .. } => Vec::new(),
-                }))
-                .collect(),
-            Self::Clamp { minimum, maximum, .. } => vec![*minimum, *maximum],
-            Self::Attention { query_norm, key_norm, .. } => {
-                query_norm.iter().chain(key_norm).copied().collect()
-            }
-            Self::GatedConvolution { kernel, .. } => vec![*kernel],
-            Self::Pool { standard, .. } => standard
-                .iter()
-                .flat_map(|&(bias, scale)| bias.into_iter().chain(std::iter::once(scale)))
-                .collect(),
-            Self::Position { table, .. } | Self::Registers { table, .. } => vec![*table],
-            Self::PostNormResidual { norm, .. } => vec![*norm],
-            Self::ResidualAdd { .. } => Vec::new(),
-            Self::Frame { start, row_end, end, .. } => {
-                start.iter().chain(row_end).chain(end).copied().collect()
-            }
-        }
-    }
-
-    /// What the invocation projects: the patch stem's patch rows through
-    /// its frames, a linear's rows through its weight; none for another
-    /// entry.
-    pub fn projection(&self) -> Option<VisionProjection> {
-        match self {
-            Self::PatchStem { frame, next_frame, .. } => Some(VisionProjection {
-                rows: VisionRows::Patches,
-                weights: std::iter::once(*frame).chain(*next_frame).collect(),
-            }),
-            Self::Linear { rows, weight, .. } => Some(VisionProjection {
-                rows: *rows,
-                weights: vec![*weight],
-            }),
-            _ => None,
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VisionOp {
     pub kernel: VisionKernel,
     /// Width of the result's rows (per patch or per cell).
@@ -423,7 +239,7 @@ pub struct VisionOp {
 
 /// A projector's tower in operator order. The last invocation's result is
 /// the image features.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VisionProgram {
     pub ops: Vec<VisionOp>,
     /// Patch rows per merged cell.
@@ -441,19 +257,6 @@ pub struct VisionProgram {
     /// The kernel side of the tower's gated convolutions, whose neighbour
     /// table the graph reads.
     pub convolution: Option<u64>,
-}
-
-impl VisionProgram {
-    /// The distinct kernels of the program, in first-use order.
-    pub fn kernels(&self) -> Vec<&VisionKernel> {
-        let mut kernels: Vec<&VisionKernel> = Vec::new();
-        for op in &self.ops {
-            if !kernels.contains(&&op.kernel) {
-                kernels.push(&op.kernel);
-            }
-        }
-        kernels
-    }
 }
 
 fn unsupported(what: &'static str) -> PlanError {
@@ -544,13 +347,7 @@ impl Builder<'_> {
             ("NBE", self.element(kind.bias())?),
             ("Y", output),
         ];
-        let statics = vec![
-            ("G", members),
-            ("H", width),
-            ("NW", u64::from(kind.weight().is_some())),
-            ("NB", u64::from(kind.bias().is_some())),
-            ("NO", u64::from(gathered)),
-        ];
+        let statics = vec![("G", members), ("H", width)];
         Ok(self.push(
             VisionEntry::Norm,
             elements,
@@ -561,7 +358,7 @@ impl Builder<'_> {
                 rows,
                 kind,
                 gathered,
-                epsilon: norm.epsilon() as f32,
+                epsilon: F32Bits::from_f32(norm.epsilon() as f32),
                 interleave,
                 activation,
             },
@@ -586,13 +383,7 @@ impl Builder<'_> {
             ("NBE", self.element(None)?),
             ("Y", output),
         ];
-        let statics = vec![
-            ("G", members),
-            ("H", width),
-            ("NW", 0),
-            ("NB", 0),
-            ("NO", u64::from(gathered)),
-        ];
+        let statics = vec![("G", members), ("H", width)];
         Ok(self.push(
             VisionEntry::Norm,
             elements,
@@ -603,7 +394,7 @@ impl Builder<'_> {
                 rows,
                 kind: VisionNormKind::Identity,
                 gathered,
-                epsilon: 0.0,
+                epsilon: F32Bits::from_f32(0.0),
                 interleave,
                 activation: None,
             },
@@ -657,7 +448,9 @@ impl Builder<'_> {
                 maximum: part(LinearPart::OutputMaximum),
             }),
             (Some(_), Some(_)) => {
-                return Err(unsupported("a clippable vision linear under a feed-forward limit"));
+                return Err(unsupported(
+                    "a clippable vision linear under a feed-forward limit",
+                ));
             }
         };
         let outputs = linear.outputs();
@@ -667,14 +460,7 @@ impl Builder<'_> {
             ("B", self.element(bias)?),
             ("Y", output),
         ];
-        let statics = vec![
-            ("N", outputs),
-            ("K", inputs),
-            ("NB", u64::from(bias.is_some())),
-            ("NR", u64::from(matches!(tail, LinearTail::Residual(_)))),
-            ("NG", u64::from(matches!(tail, LinearTail::Gate(_)))),
-            ("NC", u64::from(bounds.is_some())),
-        ];
+        let statics = vec![("N", outputs), ("K", inputs)];
         Ok(self.push(
             VisionEntry::Linear,
             elements,
@@ -725,7 +511,7 @@ impl Builder<'_> {
                 residual,
                 projected,
                 norm: norm_role,
-                epsilon: *epsilon as f32,
+                epsilon: F32Bits::from_f32(*epsilon as f32),
             },
         ))
     }
@@ -739,7 +525,7 @@ impl Builder<'_> {
         gamma: WeightRole,
     ) -> Result<VisionValue, PlanError> {
         let elements = vec![("SB", Element::f32()), ("SS", self.element(Some(gamma))?)];
-        let statics = vec![("G", 1), ("H", width), ("NS", 1)];
+        let statics = vec![("G", 1), ("H", width)];
         let scaled = self.push(
             VisionEntry::Pool,
             elements,
@@ -749,14 +535,14 @@ impl Builder<'_> {
                 source: projected,
                 rows: VisionRows::Patches,
                 standard: Some((None, gamma)),
-                weight: 1.0,
-                scale: 1.0,
+                weight: F32Bits::from_f32(1.0),
+                scale: F32Bits::from_f32(1.0),
             },
         );
         Ok(self.push(
             VisionEntry::ResidualAdd,
             Vec::new(),
-            vec![("H", width), ("SN", 1), ("IN", 0)],
+            vec![("H", width), ("SN", 1)],
             width,
             VisionOperands::ResidualAdd {
                 residual,
@@ -794,7 +580,10 @@ impl Builder<'_> {
             scope,
             VisionLinearSite::ConvolutionValue,
             a,
-            Epilogue { tail: LinearTail::Gate(input_gate), limit: None },
+            Epilogue {
+                tail: LinearTail::Gate(input_gate),
+                limit: None,
+            },
         )?;
         let gate = self.linear(
             normalized,
@@ -966,9 +755,6 @@ impl Builder<'_> {
                     ("KV", attention.kv_heads),
                     ("G", attention.heads / attention.kv_heads),
                     ("P", attention.width / 4),
-                    ("NQ", u64::from(query_norm.is_some())),
-                    ("NV", u64::from(attention.value_norm.is_some())),
-                    ("WS", 1),
                 ];
                 let attended = self.push(
                     VisionEntry::Attention,
@@ -983,9 +769,11 @@ impl Builder<'_> {
                         key_norm,
                         value_norm: attention.value_norm.is_some(),
                         span: attention.span,
-                        log_base: attention.rotary_base.map_or(0.0, f64::ln) as f32,
+                        log_base: F32Bits::from_f32(
+                            attention.rotary_base.map_or(0.0, f64::ln) as f32
+                        ),
                         // Unread without head norms.
-                        epsilon: epsilon.unwrap_or(0.0) as f32,
+                        epsilon: F32Bits::from_f32(epsilon.unwrap_or(0.0) as f32),
                         unit_scale: attention.scale == VisionAttentionScale::Unit,
                     },
                 );
@@ -1012,7 +800,10 @@ impl Builder<'_> {
                 scope,
                 site,
                 f32e,
-                Epilogue { tail: LinearTail::Residual(h), limit: None },
+                Epilogue {
+                    tail: LinearTail::Residual(h),
+                    limit: None,
+                },
             )?,
             (None, Some(_)) => {
                 let projected = self.linear(
@@ -1083,7 +874,10 @@ impl Builder<'_> {
                 scope,
                 VisionLinearSite::Down,
                 f32e,
-                Epilogue { tail: LinearTail::Residual(h), limit: None },
+                Epilogue {
+                    tail: LinearTail::Residual(h),
+                    limit: None,
+                },
             )?,
             (None, Some(_)) => {
                 let projected = self.linear(
@@ -1189,8 +983,6 @@ pub(crate) fn vision_program(
                 ("S", u64::from(next_frame.is_some())),
                 ("P", preprocessing.patch),
                 ("H", hidden),
-                ("NB", u64::from(bias.is_some())),
-                ("NT", u64::from(table.is_some())),
             ];
             let mut h = b.push(
                 VisionEntry::PatchStem,
@@ -1469,11 +1261,7 @@ pub(crate) fn vision_program(
                 ("SB", b.element(standard.map(|(bias, _)| bias))?),
                 ("SS", b.element(standard.map(|(_, scale)| scale))?),
             ];
-            let statics = vec![
-                ("G", cell_rows),
-                ("H", hidden),
-                ("NS", u64::from(standard.is_some())),
-            ];
+            let statics = vec![("G", cell_rows), ("H", hidden)];
             let pooled = b.push(
                 VisionEntry::Pool,
                 elements,
@@ -1483,8 +1271,8 @@ pub(crate) fn vision_program(
                     source: patch_rows(h),
                     rows: VisionRows::Cells,
                     standard: standard.map(|(bias, scale)| (Some(bias), scale)),
-                    weight: (1.0 / cell_rows as f64) as f32,
-                    scale: scale as f32,
+                    weight: F32Bits::from_f32((1.0 / cell_rows as f64) as f32),
+                    scale: F32Bits::from_f32(scale as f32),
                 },
             );
             b.norm(

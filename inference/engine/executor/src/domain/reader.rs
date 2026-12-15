@@ -7,7 +7,7 @@
 //! ([`DeviceReader::watch_pressure`]) wake the owner where the OS gives them.
 
 use crate::memory::ledger::{Changes, DeviceLedgers, DeviceReading, Sample, UnreadLedgers};
-use crate::platform::{DomainReading, MemoryPolicyError, ReleaseRate};
+use crate::platform::{DomainReading, MemoryPolicyError};
 use seismic::{Device, Devices};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -87,12 +87,9 @@ enum Watch {
     Unwatchable,
 }
 
-/// The memory reading of one opened device together with the machine's
-/// release rate: it exists from the device's opening to the load's end.
+/// Memory readings for one opened device throughout a load.
 pub struct DeviceReader {
     reading: Rc<dyn StatusReading>,
-    /// The machine's release rate the reader opened with.
-    release: ReleaseRate,
     device: Rc<Device>,
     /// An OS pressure event came since the last reading asked
     /// ([`Self::pressured`]).
@@ -115,20 +112,18 @@ pub struct DeviceReader {
 pub struct LoadRoom<'a> {
     reading: &'a DeviceReading,
     ledgers: &'a DeviceLedgers,
-    /// The machine's release rate (`platform::ReleaseRate::of_machine`).
-    release: crate::platform::ReleaseRate,
     grant: crate::memory::ledger::Grant,
 }
 
 impl<'a> LoadRoom<'a> {
     /// The room at `reading` of `ledgers`, its search's heap held from now.
-    pub fn new(reading: &'a DeviceReading, ledgers: &'a DeviceLedgers, release: crate::platform::ReleaseRate) -> Self {
+    pub fn new(reading: &'a DeviceReading, ledgers: &'a DeviceLedgers) -> Self {
         let host = ledgers.host();
         let grant = host
             .change(|keeping| host.grant(&keeping.claims(), crate::memory::ledger::GrantRole::Tuning, 0))
             .expect("invariant violated: a grant of no bytes is refused");
         grant.attach(seismic::ProcessId::current());
-        Self { reading, ledgers, release, grant }
+        Self { reading, ledgers, grant }
     }
 }
 
@@ -146,33 +141,22 @@ impl crate::TuningRoom for LoadRoom<'_> {
             host_shared: crate::memory::ledger::shares_host(device),
         }
     }
-
-    fn release(&self) -> crate::platform::ReleaseRate {
-        self.release
-    }
 }
 
 impl DeviceReader {
     /// The reading of `device`, observed once, for a load.
     pub fn open(
         reading: Rc<dyn StatusReading>,
-        release: ReleaseRate,
         device: Rc<Device>,
     ) -> Result<Self, MemoryPolicyError> {
         let status = reading.status(&device);
-        let reader = Self { reading, release, device, pressured: Arc::new(AtomicBool::new(false)), watch: Watch::Unasked };
+        let reader = Self { reading, device, pressured: Arc::new(AtomicBool::new(false)), watch: Watch::Unasked };
         reader.observe(&status)?;
         Ok(reader)
     }
 
     pub fn device(&self) -> &Rc<Device> {
         &self.device
-    }
-
-    /// The machine's release rate, which a load's search prices giving its
-    /// inputs up by ([`LoadRoom::release`]).
-    pub fn release_rate(&self) -> crate::platform::ReleaseRate {
-        self.release
     }
 
     /// Observe every domain the device uses from a sample read now.
@@ -259,7 +243,7 @@ impl DeviceReader {
     /// scope's, taken with none of them under way
     /// (`memory::ledger::Sample::settled`).
     fn settled_sample(&self, changes: &Changes) -> Sample {
-        Sample::settled(changes, &self.device, || self.reading.now(), || self.reading.status(&self.device))
+        Sample::settled_with(changes, || self.reading.reconcile(&self.device), || self.reading.now(), || self.reading.status(&self.device))
     }
 
     /// The readings of every domain the device uses in the status sample
@@ -350,8 +334,8 @@ mod tests {
     fn a_second_reader_on_a_shared_device_reads_the_one_ledger() {
         let (catalog, device) = cpu();
         let reading = Rc::new(Room::new(&catalog, &device, 64 * MIB, 0));
-        let first = DeviceReader::open(reading.clone(), ReleaseRate::of_machine(None), device.clone()).unwrap();
-        let second = DeviceReader::open(reading, ReleaseRate::of_machine(None), device.clone()).unwrap();
+        let first = DeviceReader::open(reading.clone(), device.clone()).unwrap();
+        let second = DeviceReader::open(reading, device.clone()).unwrap();
         let scope = Ledgers::new();
         let (ours, _) = first.read_opened(DeviceLedgers::open_in(&scope, &device, stateless()));
         let _held = ours.changes().change(|keeping| ours.claim(&keeping.claims(), &device, CommittedKind::Load, ClaimDemand { device: 16 * MIB, ..Default::default() })).expect("the ledger admits it");
@@ -370,7 +354,7 @@ mod tests {
     #[test]
     fn seismic_allocates_what_the_ledger_admits() {
         let (catalog, device) = cpu();
-        let reader = DeviceReader::open(Rc::new(Room::new(&catalog, &device, 64 * MIB, 0)), ReleaseRate::of_machine(None), device.clone()).unwrap();
+        let reader = DeviceReader::open(Rc::new(Room::new(&catalog, &device, 64 * MIB, 0)), device.clone()).unwrap();
         let (ledgers, _) = reader.read_opened(DeviceLedgers::open_in(&Ledgers::new(), &device, stateless()));
         let bytes = 48 * MIB;
         let mut held = ledgers.changes().change(|keeping| ledgers.claim(&keeping.claims(), &device, CommittedKind::Load, ClaimDemand { device: bytes, ..Default::default() })).expect("the ledger admits it");
@@ -394,7 +378,7 @@ mod tests {
     #[test]
     fn seismic_allocates_what_a_claim_holds_across_a_reading() {
         let (catalog, device) = cpu();
-        let reader = DeviceReader::open(Rc::new(Room::new(&catalog, &device, 64 * MIB, 0)), ReleaseRate::of_machine(None), device.clone()).unwrap();
+        let reader = DeviceReader::open(Rc::new(Room::new(&catalog, &device, 64 * MIB, 0)), device.clone()).unwrap();
         let (ledgers, _) = reader.read_opened(DeviceLedgers::open_in(&Ledgers::new(), &device, stateless()));
         let bytes = 48 * MIB;
         let mut held = ledgers.changes().change(|keeping| ledgers.claim(&keeping.claims(), &device, CommittedKind::Load, ClaimDemand { device: bytes, ..Default::default() })).expect("the ledger admits it");
@@ -416,7 +400,7 @@ mod tests {
     #[test]
     fn seismic_allocates_what_a_claim_takes_with_no_reading_between() {
         let (catalog, device) = cpu();
-        let reader = DeviceReader::open(Rc::new(Room::new(&catalog, &device, 16 * MIB, 48 * MIB)), ReleaseRate::of_machine(None), device.clone()).unwrap();
+        let reader = DeviceReader::open(Rc::new(Room::new(&catalog, &device, 16 * MIB, 48 * MIB)), device.clone()).unwrap();
         let (ledgers, _) = reader.read_opened(DeviceLedgers::open_in(&Ledgers::new(), &device, stateless()));
         let bytes = 48 * MIB;
         let mut held = ledgers.changes().change(|keeping| ledgers.claim(&keeping.claims(), &device, CommittedKind::Load, ClaimDemand { device: bytes, ..Default::default() })).expect("the clean file cache is supply");
@@ -442,7 +426,7 @@ mod tests {
         let (catalog, device) = cpu();
         // The room holds the weights, the rows and the rounding.
         let room = page + weights + rounding;
-        let reader = DeviceReader::open(Rc::new(Room::new(&catalog, &device, room, 0)), ReleaseRate::of_machine(None), device.clone()).unwrap();
+        let reader = DeviceReader::open(Rc::new(Room::new(&catalog, &device, room, 0)), device.clone()).unwrap();
         let (ledgers, _) = reader.read_opened(DeviceLedgers::open_in(&Ledgers::new(), &device, shape));
 
         let mut import = ledgers.changes().change(|keeping| ledgers.claim(&keeping.claims(), &device, CommittedKind::Load, ClaimDemand { device: weights, ..Default::default() })).expect("the weights are admitted");
@@ -491,7 +475,7 @@ mod tests {
         // clean file cache holds that page.
         let reading = Room::new(&catalog, &device, floor_bytes + weights - page, page);
         let (free, clean) = (reading.free.clone(), reading.clean.clone());
-        let reader = DeviceReader::open(Rc::new(reading), ReleaseRate::of_machine(None), device.clone()).unwrap();
+        let reader = DeviceReader::open(Rc::new(reading), device.clone()).unwrap();
         let (ledgers, _) = reader.read_opened(DeviceLedgers::open_in(&Ledgers::new(), &device, shape));
         let ledger = ledgers.device();
         let pool = ledger.pool_block(crate::memory::ledger::PoolClass::HistoryState, std::num::NonZeroU64::new(page).unwrap()).blocks;
@@ -549,9 +533,9 @@ mod tests {
     #[test]
     fn a_search_reads_the_ledgers_room() {
         let (catalog, device) = cpu();
-        let reader = DeviceReader::open(Rc::new(Room::new(&catalog, &device, 64 * MIB, 0)), ReleaseRate::of_machine(None), device.clone()).unwrap();
+        let reader = DeviceReader::open(Rc::new(Room::new(&catalog, &device, 64 * MIB, 0)), device.clone()).unwrap();
         let (ledgers, reading) = reader.read_opened(DeviceLedgers::open_in(&Ledgers::new(), &device, stateless()));
-        let load = LoadRoom::new(&reading, &ledgers, reader.release_rate());
+        let load = LoadRoom::new(&reading, &ledgers);
         let room: &dyn crate::TuningRoom = &load;
         assert_eq!(room.now(&device), crate::RoomNow { device_bytes: 64 * MIB, host_bytes: 64 * MIB, host_shared: true });
         let _held = ledgers.changes().change(|keeping| ledgers.claim_at(&keeping.claims(), &reading, &device, CommittedKind::Load, ClaimDemand { device: 16 * MIB, ..Default::default() })).expect("the ledger admits it");
@@ -568,7 +552,7 @@ mod tests {
         let (catalog, device) = cpu();
         let room = Room::new(&catalog, &device, 64 * MIB, 32 * MIB);
         let free = room.free.clone();
-        let reader = DeviceReader::open(Rc::new(room), ReleaseRate::of_machine(None), device.clone()).unwrap();
+        let reader = DeviceReader::open(Rc::new(room), device.clone()).unwrap();
         let (ledgers, reading) = reader.read_opened(DeviceLedgers::open_in(&Ledgers::new(), &device, stateless()));
         let plan = reading.room_after(&ledgers);
         assert_eq!(plan.device.room(), 96 * MIB, "the supply");
@@ -594,7 +578,7 @@ mod tests {
         // Room holds two pools' absent granules (2 × 16 MiB = 32 MiB) plus
         // 3 bank slots (30 MiB) and 2 MiB spare (< 1 slot).
         let room = 2 * granule + 3 * slot + 2 * MIB;
-        let reader = DeviceReader::open(Rc::new(Room::new(&catalog, &device, room, 0)), ReleaseRate::of_machine(None), device.clone()).unwrap();
+        let reader = DeviceReader::open(Rc::new(Room::new(&catalog, &device, room, 0)), device.clone()).unwrap();
         let (ledgers, reading) = reader.read_opened(DeviceLedgers::open_in(&Ledgers::new(), &device, stateless()));
 
         let state_pool = ledgers
@@ -624,7 +608,7 @@ mod tests {
         drop((admitted, records_pool, state_pool));
 
         // Genuine shortage returns OpenPoolError::Short (not Internal).
-        let tight = DeviceReader::open(Rc::new(Room::new(&catalog, &device, granule / 2, 0)), ReleaseRate::of_machine(None), device.clone()).unwrap();
+        let tight = DeviceReader::open(Rc::new(Room::new(&catalog, &device, granule / 2, 0)), device.clone()).unwrap();
         let (tight_ledgers, tight_reading) = tight.read_opened(DeviceLedgers::open_in(&Ledgers::new(), &device, stateless()));
         let Err(err) = tight_ledgers
             .open_pool_at(Some(&tight_reading), &device, seismic::Contract::DeviceOnly, crate::memory::ledger::PoolClass::HistoryState, granule)
@@ -643,7 +627,7 @@ mod tests {
     fn upload_window_preserves_reservation_across_batches() {
         let (catalog, device) = cpu();
         let window = 32 * MIB;
-        let reader = DeviceReader::open(Rc::new(Room::new(&catalog, &device, window, 0)), ReleaseRate::of_machine(None), device.clone()).unwrap();
+        let reader = DeviceReader::open(Rc::new(Room::new(&catalog, &device, window, 0)), device.clone()).unwrap();
         let (ledgers, reading) = reader.read_opened(DeviceLedgers::open_in(&Ledgers::new(), &device, stateless()));
         let mut upload = ledgers
             .changes()

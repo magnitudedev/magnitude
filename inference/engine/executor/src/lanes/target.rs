@@ -3,8 +3,7 @@
 
 use crate::{
     ConditioningRef, FeatureRef, FeatureSpan, GraphOutputTensor, InvariantError,
-    NativeGraphOutputLease, NativeGraphWorkspaceLease, PoolClass, ResourceDomainId,
-    TargetGraphOutputLease, TargetGraphWorkspaceLease,
+    OutputLease, WorkspaceLease, PoolClass, ResourceDomainId,
 };
 use crate::operation::{FrontKind, Guess, LaunchWork, Operation, RequestId};
 use magnitude_batching::ValidatedTargetBatch;
@@ -151,12 +150,8 @@ pub struct TargetLaunchInputs {
     work: LaunchWork,
     tokens: TargetTokens,
     boundary: Option<FeatureRef>,
-    graph_workspace: TargetGraphWorkspaceLease,
-    /// The launch's place in its chain's output rotation
-    /// (`TargetProgram::submit`).
-    graph_output: TargetGraphOutputLease,
-    readout_workspace: NativeGraphWorkspaceLease,
-    readout_output: NativeGraphOutputLease,
+    graph_workspace: WorkspaceLease,
+    graph_output: OutputLease,
 }
 
 /// A retained feature slice placed at a request-local decoder row offset.
@@ -172,10 +167,8 @@ impl TargetLaunchInputs {
         batch: ValidatedTargetBatch,
         work: LaunchWork,
         tokens: TargetTokens,
-        graph_workspace: TargetGraphWorkspaceLease,
-        graph_output: TargetGraphOutputLease,
-        readout_workspace: NativeGraphWorkspaceLease,
-        readout_output: NativeGraphOutputLease,
+        graph_workspace: WorkspaceLease,
+        graph_output: OutputLease,
     ) -> Self {
         Self {
             batch,
@@ -184,8 +177,6 @@ impl TargetLaunchInputs {
             boundary: None,
             graph_workspace,
             graph_output,
-            readout_workspace,
-            readout_output,
         }
     }
 
@@ -262,8 +253,8 @@ impl TargetLaunchInputs {
             } => {
                 let rows = self.batch.class().rows() as u64;
                 let valid_pairs = |tensor: &GraphOutputTensor| {
-                    tensor.tensor().element() == seismic::Element::i32()
-                        && tensor.tensor().extents() == [rows, 2]
+                    tensor.element() == seismic::Element::i32()
+                        && tensor.extents() == [rows, 2]
                 };
                 let has_front = self.batch.slots().any(|slot| fronts(&slot) > 0);
                 if !valid_pairs(selected)
@@ -283,8 +274,6 @@ impl TargetLaunchInputs {
         }
         if self.graph_workspace.domain() != domain
             || self.graph_output.domain() != domain
-            || self.readout_workspace.domain() != domain
-            || self.readout_output.domain() != domain
         {
             return Err(invalid(
                 "workspace or output lease differs from batch domain/class".into(),
@@ -494,10 +483,8 @@ impl TargetLaunchInputs {
 /// ownership or batch invariants fail.
 pub struct ValidatedTargetLaunch {
     core: TargetLaunchCore,
-    graph_workspace: TargetGraphWorkspaceLease,
-    graph_output: TargetGraphOutputLease,
-    readout_workspace: NativeGraphWorkspaceLease,
-    readout_output: NativeGraphOutputLease,
+    graph_workspace: WorkspaceLease,
+    graph_output: OutputLease,
 }
 
 impl ValidatedTargetLaunch {
@@ -518,8 +505,6 @@ impl ValidatedTargetLaunch {
             boundary,
             graph_workspace,
             graph_output,
-            readout_workspace,
-            readout_output,
         } = inputs;
         Ok(Self {
             core: TargetLaunchCore {
@@ -532,8 +517,6 @@ impl ValidatedTargetLaunch {
             },
             graph_workspace,
             graph_output,
-            readout_workspace,
-            readout_output,
         })
     }
 
@@ -543,22 +526,6 @@ impl ValidatedTargetLaunch {
 
     pub(crate) fn batch(&self) -> &ValidatedTargetBatch {
         self.core.batch()
-    }
-
-    pub(crate) fn work(&self) -> LaunchWork {
-        self.core.work
-    }
-
-    pub(crate) fn slots(&self) -> TargetSlotsIter<'_> {
-        self.core.slots()
-    }
-
-    pub(crate) fn slot(&self, index: usize) -> Option<&TargetSlot> {
-        self.core.slot(index)
-    }
-
-    pub(crate) fn tokens(&self) -> &TargetTokens {
-        self.core.tokens()
     }
 
     pub fn domain(&self) -> &ResourceDomainId {
@@ -571,29 +538,10 @@ impl ValidatedTargetLaunch {
         self.core.advances()
     }
 
-    pub(crate) fn submission_parts_mut(
-        &mut self,
-    ) -> (
-        &TargetLaunchCore,
-        &mut TargetGraphWorkspaceLease,
-        &mut TargetGraphOutputLease,
-        &mut NativeGraphWorkspaceLease,
-        &mut NativeGraphOutputLease,
-    ) {
-        (
-            &self.core,
-            &mut self.graph_workspace,
-            &mut self.graph_output,
-            &mut self.readout_workspace,
-            &mut self.readout_output,
-        )
+    pub(crate) fn core(&self) -> &TargetLaunchCore {
+        &self.core
     }
 
-    /// The reconciliation payload and the device leases the submitted work
-    /// uses; the leases stay held until the submission is finished. The
-    /// launch's output returns to its pool now: every reader of it was
-    /// queued by this submission, and the device runs the next launch that
-    /// takes it after this one.
     pub fn boundary(&self) -> Option<&FeatureRef> {
         self.core.boundary()
     }
@@ -603,8 +551,7 @@ impl ValidatedTargetLaunch {
             self.core,
             TargetLaunchWorkspace {
                 _graph_workspace: self.graph_workspace,
-                _readout_workspace: self.readout_workspace,
-                _readout_output: self.readout_output,
+                _graph_output: self.graph_output,
             },
         )
     }
@@ -613,9 +560,8 @@ impl ValidatedTargetLaunch {
 /// Device leases of a submitted target launch. Dropping it returns them to
 /// their pools, so it is dropped only after the launch's work completed.
 pub struct TargetLaunchWorkspace {
-    _graph_workspace: TargetGraphWorkspaceLease,
-    _readout_workspace: NativeGraphWorkspaceLease,
-    _readout_output: NativeGraphOutputLease,
+    _graph_workspace: WorkspaceLease,
+    _graph_output: OutputLease,
 }
 
 /// Reconciliation payload retained by a submission. It is unavailable before
@@ -713,45 +659,21 @@ impl TargetLaunchCore {
 mod tests {
     use super::*;
     use crate::operation::{FrontRow, GuessKind, Sampling, SelectSpec, Shaping, TokenId, WorkKind};
-    use crate::{NativeGraphCharge, NativeGraphPool};
+    use crate::{GraphSlots, ProgramStorage, SlotPool};
     use magnitude_batching::{ClassLimits, Demand, Row, RowHistory, Slot};
-    use magnitude_kernels::{selection_notice, shape_rows};
     use magnitude_state::{
         BankCapacity, ComponentDescriptor, HistoryDomainLayout, HistoryDomainPlan, KvCodec,
         LayerRef, OwnedStateAdvance, RowDemand, StoreBindings,
     };
-    use seismic::{
-        BackendName, Charges, Device, Element, NativeExecutionArena, NativeGraphFamily,
-        NativeSpecialization,
-    };
+    use seismic::{BackendName, Charges, Device, Element};
 
-    fn test_pool(
-        charges: &Charges,
-        domain: &ResourceDomainId,
-        family: &NativeGraphFamily,
-        activations: usize,
-        output_slots: usize,
-    ) -> NativeGraphPool {
-        let arena = NativeExecutionArena::new(charges, family.workspace_bytes().max(64)).unwrap();
-        let charge = NativeGraphCharge {
-            workspace_bytes: family.workspace_bytes(),
-            sync_bytes: family.sync_bytes(),
-            output_bytes: family.output_bytes(),
-            upload_regions: crate::planning::serial_upload_regions(family.upload_bytes()),
-            mirrors_upload: family.mirrors_upload(),
-            activations,
-            output_slots,
-            committed_bytes: 0,
-            graphs: family.graphs(),
-        };
-        NativeGraphPool::new(
+    fn test_pool(charges: &Charges, domain: &ResourceDomainId) -> SlotPool {
+        SlotPool::new(
             domain.clone(),
-            family,
-            &charge,
-            &arena,
+            ProgramStorage::default(),
+            GraphSlots { activations: 2, output: 2 },
             charges,
             crate::resources::Outputs::Host,
-            1,
         )
         .unwrap()
     }
@@ -881,7 +803,7 @@ mod tests {
     fn make_launch_inputs(
         store: &Rc<StateStore>,
         bindings: &mut StoreBindings,
-        leases: &NativeGraphPool,
+        leases: &SlotPool,
         rows: usize,
         front: usize,
         tokens: TestTokens,
@@ -943,8 +865,6 @@ mod tests {
             tokens,
             leases.acquire_workspace().unwrap(),
             leases.acquire_output().unwrap(),
-            leases.acquire_workspace().unwrap(),
-            leases.acquire_output().unwrap(),
         )
     }
 
@@ -956,33 +876,7 @@ mod tests {
         let domain = ResourceDomainId::new("target-selected-test").unwrap();
         let (store, mut bindings) = test_store(&device, &charges);
 
-        // Lease pool backed by a minimal graph family.
-        let implementation = selection_notice::native_implementation(&device)
-            .unwrap()
-            .unwrap();
-        let copy = selection_notice::native_for_device(
-            &device,
-            &implementation
-                .default_specialization(&NativeSpecialization::new())
-                .unwrap(),
-        )
-        .unwrap();
-        let mut graph = device.native_graph();
-        let selection = graph.port(Element::i32(), &[2, 2]).unwrap();
-        let mut notice = graph.local_for(&copy, "notice", &[("M", 2)]).unwrap();
-        graph
-            .enqueue(
-                &copy,
-                selection_notice::WorkflowArgs {
-                    selection: selection.tensor().into(),
-                    notice: notice.tensor_mut().into(),
-                },
-            )
-            .unwrap();
-        graph.export(notice.tensor()).unwrap();
-        let plan = graph.seal().unwrap();
-        let family = NativeGraphFamily::new(&[plan], 0).unwrap();
-        let leases = test_pool(&charges, &domain, &family, 2, 2);
+        let leases = test_pool(&charges, &domain);
 
         // Determine the class row count for a 2-row (1 exact + 1 front) decode batch.
         let (probe_slot, _) = build_slot_and_advance(&store, &mut bindings, 2, 1);
@@ -1161,32 +1055,7 @@ mod tests {
         );
 
         // Verify `host_guesses()` packs front row `r = 1 + K + f` at index `r - 1`.
-        let implementation = selection_notice::native_implementation(&device)
-            .unwrap()
-            .unwrap();
-        let copy = selection_notice::native_for_device(
-            &device,
-            &implementation
-                .default_specialization(&NativeSpecialization::new())
-                .unwrap(),
-        )
-        .unwrap();
-        let mut graph = device.native_graph();
-        let selection = graph.port(Element::i32(), &[2, 2]).unwrap();
-        let mut notice = graph.local_for(&copy, "notice", &[("M", 2)]).unwrap();
-        graph
-            .enqueue(
-                &copy,
-                selection_notice::WorkflowArgs {
-                    selection: selection.tensor().into(),
-                    notice: notice.tensor_mut().into(),
-                },
-            )
-            .unwrap();
-        graph.export(notice.tensor()).unwrap();
-        let plan = graph.seal().unwrap();
-        let family = NativeGraphFamily::new(&[plan], 0).unwrap();
-        let leases = test_pool(&charges, &domain, &family, 2, 2);
+        let leases = test_pool(&charges, &domain);
 
         let total_rows = 1 + k + 2; // 1 exact + 2 acceptable + 2 front = 5
         let (slot, advance) = build_slot_and_advance(&store, &mut bindings, total_rows, 2);
@@ -1231,8 +1100,6 @@ mod tests {
                 conditioning_slices: Vec::new(),
                 guesses: SlotGuess::of(&operation),
             }]),
-            leases.acquire_workspace().unwrap(),
-            leases.acquire_output().unwrap(),
             leases.acquire_workspace().unwrap(),
             leases.acquire_output().unwrap(),
         );

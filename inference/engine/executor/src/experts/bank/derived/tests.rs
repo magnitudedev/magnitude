@@ -59,6 +59,21 @@ fn the_bank_moves_by_a_block_either_way() {
     assert_eq!(bank_move(136, 132), Some(BankMove::Grow { to: 136 }));
 }
 
+/// Opening one 8-byte block joins two coordinates. The next two require
+/// one 12-byte block. Neither pool's block rounds the other's obligation.
+#[test]
+fn mixed_pool_charge_advances_across_plateaus_and_sheds_exactly() {
+    let shape = BankShape::new(8, 0, 4, 4);
+    let charge = |slot: u64| [0, 8, 8, 20, 20][slot as usize];
+    assert_eq!(held_target(7, 0, 0, &shape, &charge), 0);
+    assert_eq!(held_target(8, 0, 0, &shape, &charge), 2);
+    assert_eq!(held_target(8, 1, 0, &shape, &charge), 2, "resume after a partial join");
+    assert_eq!(held_target(19, 2, 0, &shape, &charge), 2);
+    assert_eq!(held_target(20, 2, 0, &shape, &charge), 4);
+    assert_eq!(held_target(20, 4, 10, &shape, &charge), 2);
+    assert_eq!(held_target(20, 4, 13, &shape, &charge), 0);
+}
+
 /// The laptop's bank in blocks of one slot: others' jitter of a third of a
 /// slot for a reading lowers the room by less than a block, so the bank
 /// holds; under real external pressure of a full block, it sheds one slot.
@@ -291,7 +306,6 @@ fn pinned_host_budget_clamping_and_per_slot_guard_agree_on_64g_linux_container()
         wired: None,
         harm: Some(seismic::Harm { machine: 0, own: 0 }),
         pressure: Some(seismic::PressureLevel::Normal),
-        psi_stall_us: None,
         lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
         user_reserve: 0,
         user_cap: None,
@@ -385,7 +399,6 @@ fn head_upload_reserve_prevents_host_tier_from_starving_drafter_upload() {
         wired: None,
         harm: Some(seismic::Harm { machine: 0, own: 0 }),
         pressure: Some(seismic::PressureLevel::Normal),
-        psi_stall_us: None,
         lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
         user_reserve: 0,
         user_cap: None,
@@ -481,7 +494,6 @@ fn tight_ram_swapless_cma_host_clamps_and_guards_host_tier_below_oom() {
         wired: None,
         harm: None,
         pressure: Some(seismic::PressureLevel::Normal),
-        psi_stall_us: None,
         lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
         user_reserve: 0,
         user_cap: None,
@@ -573,7 +585,6 @@ fn other_cache_jitter_never_shrinks_while_falling_grant_relieves_without_double_
         wired: None,
         harm: None,
         pressure: Some(seismic::PressureLevel::Normal),
-        psi_stall_us: None,
         lag: now,
         user_reserve: 0,
         user_cap: None,
@@ -742,7 +753,6 @@ fn uma_guarantee_pulse_never_oscillates_bank_slots() {
         }),
         harm: None,
         pressure: Some(seismic::PressureLevel::Normal),
-        psi_stall_us: None,
         lag,
         user_reserve: 0,
         user_cap: None,
@@ -923,7 +933,6 @@ fn multi_slot_uma_pulse_never_oscillates_and_decays_after_sustained_calm() {
         wired: None,
         harm: None,
         pressure: Some(seismic::PressureLevel::Normal),
-        psi_stall_us: None,
         lag,
         user_reserve: 0,
         user_cap: None,
@@ -1074,7 +1083,6 @@ fn linux_uma_bank_reserves_compaction_floor_and_excludes_cold_reclaimable() {
         wired: None,
         harm: Some(seismic::Harm { machine: 0, own: 0 }),
         pressure: None,
-        psi_stall_us: None,
         lag,
         user_reserve: 0,
         user_cap: None,
@@ -1222,7 +1230,6 @@ fn linux_uma_bank_guard_reserves_unallocated_prefill_without_double_counting() {
         wired: None,
         harm: Some(seismic::Harm { machine: 0, own: 0 }),
         pressure: None,
-        psi_stall_us: None,
         lag,
         user_reserve: 0,
         user_cap: None,
@@ -1388,7 +1395,6 @@ fn unwired_uma_single_owner_admission_420_to_421_with_shortlist_graph_yield_and_
         wired: None,
         harm: Some(seismic::Harm { machine: 0, own: 0 }),
         pressure,
-        psi_stall_us: None,
         lag,
         user_reserve: 0,
         user_cap: None,
@@ -1517,10 +1523,10 @@ fn unwired_uma_single_owner_admission_420_to_421_with_shortlist_graph_yield_and_
     assert_eq!(derive(&ledgers, &targets)[0].1, BANK_AT, "yielding GraphSlots must prevent 420 -> 421");
 
     // 5. Instantaneous `PressureLevel::Critical` with abundant free RAM does NOT
-    //    collapse unwired UMA admissible capacity to 0 (sustained stalls are
-    //    confirmed in `experts::bank::resize`), whereas live anonymous swap growth
-    //    (`evicted_anon`) deducts byte-for-byte so swap-out never fabricates
-    //    phantom free headroom.
+    //    collapse unwired UMA admissible capacity to 0 (pressure and growth
+    //    admission are owned solely by `Boundary`), whereas live anonymous swap
+    //    growth (`evicted_anon`) deducts byte-for-byte so swap-out never
+    //    fabricates phantom free headroom.
     drop(graph_slots);
     let abundant_free = base_floor + PREFILL_IDLE + 4 * SLOT_BYTES;
     let s_crit_host = mk_sample(start + Duration::from_secs(6), abundant_free as i64, Some(seismic::PressureLevel::Critical));
@@ -1595,7 +1601,6 @@ fn unwired_uma_guard_credits_own_claim_without_hiding_competing_unbacked() {
         wired: None,
         harm: Some(seismic::Harm { machine: 0, own: 0 }),
         pressure: Some(seismic::PressureLevel::Normal),
-        psi_stall_us: None,
         lag,
         user_reserve: 0,
         user_cap: None,
@@ -1723,7 +1728,6 @@ fn unwired_uma_binding_cap_reserves_unallocated_prefill_under_abundant_supply() 
         wired: None,
         harm: Some(seismic::Harm { machine: 0, own: 0 }),
         pressure,
-        psi_stall_us: None,
         lag,
         user_reserve: 0,
         user_cap: None,
@@ -1865,8 +1869,8 @@ fn unwired_uma_binding_cap_reserves_unallocated_prefill_under_abundant_supply() 
 ///   is counted ONCE (already in `self.cache()` via `State::count(Holding::Pool(_))`,
 ///   never double-counted with `bank_spare`);
 /// - a transient `PressureLevel::Critical` tick with abundant `immediate_supply`
-///   does not zero out admissible capacity (neither settlement room nor live
-///   headroom); sustained stalls are confirmed separately in `resize.rs`.
+///   does not zero out mandatory settlement room (while optional growth entry
+///   points still veto).
 #[test]
 fn unwired_uma_settlement_room_counts_records_spare_once_and_survives_critical_tick() {
     use crate::memory::ledger::{
@@ -1896,7 +1900,6 @@ fn unwired_uma_settlement_room_counts_records_spare_once_and_survives_critical_t
         wired: None,
         harm: Some(seismic::Harm { machine: 0, own: 0 }),
         pressure,
-        psi_stall_us: None,
         lag,
         user_reserve: 0,
         user_cap: None,
@@ -1938,7 +1941,7 @@ fn unwired_uma_settlement_room_counts_records_spare_once_and_survives_critical_t
 
     // Transient `PressureLevel::Critical` tick with abundant free RAM (`base_floor + 1024 MiB`):
     // admissible capacity stays intact across both settlement room and live headroom
-    // (sustained stalls are confirmed in the resize guard with zero allocation in flight).
+    // (pressure and growth admission are owned solely by `Boundary`).
     let abundant_extra = 1024 * MIB;
     let s_crit = mk_sample(
         start + Duration::from_secs(2),
@@ -1996,7 +1999,6 @@ fn unwired_uma_import_slots_with_demand_prices_tables_and_layout_for_deferred_an
         wired: None,
         harm: Some(seismic::Harm { machine: 0, own: 0 }),
         pressure: Some(seismic::PressureLevel::Normal),
-        psi_stall_us: None,
         lag,
         user_reserve: 0,
         user_cap: None,
@@ -2208,7 +2210,6 @@ fn discrete_and_wired_stores_do_not_withhold_prefill_idle_class_and_match_bank_g
         wired,
         harm: Some(seismic::Harm { machine: 0, own: 0 }),
         pressure: None,
-        psi_stall_us: None,
         lag,
         user_reserve: 0,
         user_cap: None,
@@ -2388,7 +2389,6 @@ fn discrete_pressure_bank_shrinks_against_bank_budget_without_oscillation() {
         wired: None,
         harm: None,
         pressure: Some(seismic::PressureLevel::Normal),
-        psi_stall_us: None,
         lag,
         user_reserve: 0,
         user_cap: None,
@@ -2559,7 +2559,6 @@ fn parked_drafter_device_reserve_blocks_blind_bank_growth_without_shrinking_held
         wired: None,
         harm: Some(seismic::Harm { machine: 0, own: 0 }),
         pressure: None,
-        psi_stall_us: None,
         lag,
         user_reserve: 0,
         user_cap: None,
@@ -2615,10 +2614,27 @@ fn parked_drafter_device_reserve_blocks_blind_bank_growth_without_shrinking_held
         "genuine surplus above parked-drafter reserve must still allow bank growth"
     );
 
+    // The rank reserve uses the same physical room before and after
+    // one workspace block moves from projected to committed on this owner.
+    let reserve = super::RankReserve { workspace: (PARKED_DRAFTER, 0), deferred: (0, 0) };
+    assert_eq!(super::derive_with_rank_reserve(&ledgers, &targets_at_floor, reserve)[0].1, FLOOR_SLOTS + 2);
+    let ledger = ledgers.device();
+    let scratch = ledger.change(|keeping| {
+        ledger.claim_at(&keeping.claims(), None, crate::memory::ledger::CommittedKind::Scratch, SLOT_BYTES)
+    }).unwrap();
+    assert_eq!(reserve.device(&ledger.estimate()), PARKED_DRAFTER - SLOT_BYTES);
+    assert_eq!(super::derive_with_rank_reserve(&ledgers, &targets_at_floor, reserve)[0].1, FLOOR_SLOTS + 2);
+    drop(scratch);
+
     // 3. Existing slots above floor (`at = 4`, holding 2048 MiB of `CacheKind::Bank`)
     //    with `free = 500 MiB` must NOT spuriously shrink when reserve is set
     //    because `hold_room` is unaffected.
-    let bank_cache = ledgers.device().cached(CacheKind::Bank, 2 * SLOT_BYTES).expect("bank cache fits");
+    // A cache claim alone is unbacked. The driver reading below includes
+    // the bank, so record its blocks on the pool before folding that sample.
+    let bank_cache = ledger.cached(CacheKind::Bank, 2 * SLOT_BYTES).expect("bank cache fits");
+    let blocks = &_pool.blocks;
+    let wiring = seismic::memory::Wiring::Pageable;
+    ledger.change(|_| blocks.take(&blocks.change(), 2 * SLOT_BYTES, wiring)).expect("back both bank slots");
     let at3 = start + Duration::from_secs(3);
     ledgers.read_granted(&Sample::scripted(scope.changes(), host_sample(at3)), own_grant(500 * MIB));
     let targets_above_floor = [HoldingTarget {
@@ -2631,11 +2647,13 @@ fn parked_drafter_device_reserve_blocks_blind_bank_growth_without_shrinking_held
         shape: bank_shape,
         charge: Box::new(charge),
     }];
+    assert_eq!(derive(&ledgers, &targets_above_floor)[0].1, FLOOR_SLOTS + 2);
     assert_eq!(
         derive_with_device_reserve(&ledgers, &targets_above_floor, PARKED_DRAFTER)[0].1,
         FLOOR_SLOTS + 2,
         "parked-drafter growth reserve must leave hold_room untouched and never spuriously shrink held slots"
     );
+    ledger.change(|_| blocks.freed(&blocks.change(), 2 * SLOT_BYTES, wiring));
     drop(bank_cache);
 }
 
@@ -2679,7 +2697,6 @@ fn linked_host_tier_derive_reserves_prefill_host_headroom_and_shrinks_on_heap_ex
         wired: None,
         harm: Some(seismic::Harm { machine: 0, own: 0 }),
         pressure: None,
-        psi_stall_us: None,
         lag,
         user_reserve: 0,
         user_cap: None,
@@ -2881,7 +2898,6 @@ fn shared_host_import_room_partitions_pinned_room_across_sharded_ranks() {
         wired: None,
         harm: Some(seismic::Harm { machine: 0, own: 0 }),
         pressure: Some(seismic::PressureLevel::Normal),
-        psi_stall_us: None,
         lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
         user_reserve: 0,
         user_cap: None,
@@ -2897,12 +2913,14 @@ fn shared_host_import_room_partitions_pinned_room_across_sharded_ranks() {
     let host_charge = |slots: u64| slots * HOST_SLOT;
 
     // Single rank gets the full pinned room (uncapped at ceiling 52).
-    let single_room = shared_host_import_room(&est, 0, HOST_SLOT, 1, 0);
+    let single_room = shared_host_import_room(&est, HOST_SLOT, 1, 0);
     assert_eq!(single_room, est.pinned_import_room());
     assert_eq!(target_slots(single_room, &host_shape, &host_charge), 52);
 
     // 4 sharded ranks share pinned_import_room() minus DSpark upload peak and 3 concurrent peer slots.
-    let per_rank_room = shared_host_import_room(&est, 0, HOST_SLOT, 4, EXTRA_DRAFTER_RESERVE);
+    let per_rank_room = shared_host_import_room(&est, HOST_SLOT, 4, EXTRA_DRAFTER_RESERVE);
+    let with_workspace = shared_host_import_room(&est, HOST_SLOT, 4, EXTRA_DRAFTER_RESERVE + 4 * MIB);
+    assert_eq!(per_rank_room - with_workspace, MIB);
     let per_rank_slots = target_slots(per_rank_room, &host_shape, &host_charge);
     assert!(
         per_rank_slots > 0 && per_rank_slots < 52,
@@ -2966,7 +2984,6 @@ fn gated_growth_never_lets_experts_steal_table_cache() {
         }),
         harm: Some(seismic::Harm { machine: 0, own: 0 }),
         pressure: Some(seismic::PressureLevel::Normal),
-        psi_stall_us: None,
         lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
         user_reserve: 0,
         user_cap: None,
@@ -3089,7 +3106,6 @@ fn wired_unified_hold_ceiling_absorbs_wired_jitter_for_small_tables_and_startup_
         }),
         harm: Some(seismic::Harm { machine: 0, own: 0 }),
         pressure: Some(seismic::PressureLevel::Normal),
-        psi_stall_us: None,
         lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
         user_reserve: 0,
         user_cap: None,
@@ -3281,7 +3297,6 @@ fn overflow_host_slots_exceeds_aperture_capped_plan_host_slots_up_to_host_ceilin
             wired: None,
             harm: Some(seismic::Harm { machine: 0, own: 0 }),
             pressure: Some(seismic::PressureLevel::Normal),
-            psi_stall_us: None,
             lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
             user_reserve: 0,
             user_cap: None,

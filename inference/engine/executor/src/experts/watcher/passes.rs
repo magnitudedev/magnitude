@@ -21,8 +21,8 @@
 //!   priced beside ([`Passes::beside`]).
 //! - **The regime** ([`Measured`]): what the pass is decided on
 //!   (`magnitude_cost_model::Regime`, the domain's `TwoRowPricing`): the
-//!   resident compute at each depth, of front and verify passes alike (the
-//!   same rows compute alike); each term's seconds a miss of the memory the
+//!   resident compute for each observed single-chain form and depth,
+//!   each term's seconds a miss of the memory the
 //!   GPU computes from holds it ([`Pass::missed`]); the reads ahead nothing
 //!   used, by the depth of the row whose name led them, at the drive's
 //!   seconds a read, over the front passes that ran that depth; the stall a
@@ -32,8 +32,7 @@
 //! - **The routes** ([`Routed`], [`Measured::routes`]): how a sequence's
 //!   consecutive tokens share experts (the experts each lag's token adds to
 //!   those of the tokens between) and the share of its picks the bank
-//!   held, which price a depth the window holds no pass of
-//!   (`magnitude_cost_model::FrontRoutes`).
+//!   held. Route observations do not establish unmeasured pass times.
 //!
 //! Every figure is a mean over the decode passes of the bank-wide turnover's
 //! window (`horizon::Window` on `horizon::Times::bank_epoch`): a pass's
@@ -42,8 +41,13 @@
 
 use super::telemetry::FRONT_DEPTHS;
 use crate::experts::horizon::{self, RegimeEpoch, RegimeWindow, Time};
-use crate::experts::interest::{Form, Stands};
-use magnitude_cost_model::{PathAdmission, ReadLine, Terms};
+use crate::experts::interest::Stands;
+#[cfg(test)]
+use crate::experts::interest::Form;
+use magnitude_cost_model::{
+    DemandStall, FreshLagModel, HeldFraction, HostMemoryDomain, LiveObservation, NonNegativeF64,
+    PathAdmission, ReadLine, StandObservation, StallObservation, Terms, UnitRate,
+};
 use std::ops::AddAssign;
 
 /// One decode pass as timed: its launch's rows, its depth (the guessed rows
@@ -206,37 +210,7 @@ impl horizon::Tally for Sums {
 
 /// The depths a pass runs at: none to the most front rows the decode form
 /// holds past an exact row.
-pub(crate) const DEPTHS: usize = magnitude_kernels::constants::VERIFY_ROWS as usize;
-
-/// Minimum number of verify pass samples at a depth before empirical verify
-/// compute overrides the `LaunchPrices`-scaled front/plain prior. Prevents a
-/// single cold first-ever `Verify(1)` pass from permanently poisoning verify
-/// pricing across all depths.
-pub(crate) const MIN_VERIFY_SAMPLES: u64 = 2;
-
-/// Initial number of consecutive plain decode passes (`depth == 0, !verifies`)
-/// before `TwoRowPricing` re-probes `Verify(1)`. Confirmed-slow re-probes keep
-/// the proven verify window intact and back off exponentially up to
-/// [`MAX_REPROBE_INTERVAL`].
-pub(crate) const PLAIN_REPROBE_INTERVAL: u64 = 16;
-
-/// Initial number of consecutive verify passes before `TwoRowPricing`
-/// re-measures plain decode (`BuiltForm::Plain`) to refresh a stale or
-/// noisy `T(0)` baseline (especially on whole banks where `bank_epoch` never
-/// advances). Confirmed-accurate baselines back off exponentially up to
-/// [`MAX_REPROBE_INTERVAL`].
-pub(crate) const VERIFY_REPROBE_INTERVAL: u64 = 32;
-
-/// Maximum exponential backoff shift (`<< 4`, capped by [`MAX_REPROBE_INTERVAL`]).
-const MAX_REPROBE_BACKOFF: u32 = 4;
-
-/// Maximum backed-off re-probe interval in consecutive passes.
-pub(crate) const MAX_REPROBE_INTERVAL: u64 = 256;
-
-/// Minimum relative compute improvement (`< 0.90 × old`) required for a
-/// re-probe to discard stale samples as a cleared cold/transient spike rather
-/// than steady-state noise.
-const REPROBE_IMPROVE_RATIO: f64 = 0.90;
+pub(crate) const DEPTHS: usize = magnitude_kernels::entries::constants::VERIFY_ROWS as usize;
 
 impl AddAssign for Sums {
     fn add_assign(&mut self, other: Self) {
@@ -252,14 +226,9 @@ pub(super) struct Passes {
     time: Time,
     latest: Option<(RegimeEpoch, Pass)>,
     plain_streak: u64,
-    plain_reprobe_backoff: u32,
     verify_streak: u64,
-    verify_reprobe_backoff: u32,
-    /// True after Pass 1 (unpipelined transition) of a 2-pass plain re-probe
-    /// from a sustained verify streak: Pass 2 runs pipelined behind Pass 1 and
-    /// measures true steady-state pipelined `T(0)`.
-    verify_reprobe_active: bool,
     all: RegimeWindow<Sums>,
+    single: RegimeWindow<Sums>,
     sums: [Box<[RegimeWindow<Sums>]>; 2],
 }
 
@@ -285,10 +254,10 @@ impl std::fmt::Debug for Passes {
 /// its verify rows' lookahead hints' over the verify passes that ran it
 /// (none where none did; their routes are the pass's own reads, counted in
 /// `needed`); the seconds a miss held a plain pass past its compute, parked or
-/// served (`stall`, none where no plain pass missed); the ranking's misses
-/// a token emitted at each depth of foresight (`needed`, `Reuse::shadows`);
-/// a front pass's first row's stand rate (`stand`, none unjudged, which
-/// the regime prices at its bound 1); a verify pass's rows' stand rates, at
+/// served (`stall`, none where no plain pass missed); the timed passes' misses
+/// per expected emitted token at each observed depth (`needed`);
+/// a front pass's first row's stand rate (`stand`, none unjudged),
+/// a verify pass's rows' stand rates, at
 /// index `i − 1` row `i`'s given the rows before it stood (`accepts`, none
 /// at a depth unjudged), each read from their one owner
 /// (`interest::Stands`); and its routes: each lag's fresh experts, a layer's
@@ -301,12 +270,8 @@ pub struct Measured {
     pub verifying: bool,
     pub terms: [Option<Terms>; DEPTHS],
     pub verify_terms: [Option<Terms>; DEPTHS],
-    pub verify_samples: [u64; DEPTHS],
     pub plain_streak: u64,
-    pub plain_reprobe_interval: u64,
     pub verify_streak: u64,
-    pub verify_reprobe_interval: u64,
-    pub verify_reprobe_active: bool,
     pub paths: Option<Vec<magnitude_cost_model::PathTerm>>,
     pub stall: Option<f64>,
     pub front_stall: [Option<f64>; FRONT_DEPTHS],
@@ -319,37 +284,9 @@ pub struct Measured {
 }
 
 impl Measured {
-    /// Whether a sustained plain streak has reached its current backed-off
-    /// interval and should re-probe `Verify(1)`.
-    pub fn plain_reprobe_due(&self) -> bool {
-        self.plain_reprobe_interval > 0 && self.plain_streak >= self.plain_reprobe_interval
-    }
-
-    /// Whether a sustained verify streak has reached its current backed-off
-    /// interval and should re-measure plain decode (`T(0)`).
-    pub fn verify_reprobe_due(&self) -> bool {
-        self.verify_reprobe_interval > 0 && self.verify_streak >= self.verify_reprobe_interval
-    }
-
-    /// Mean terms for `(verify, depth)`: verify passes use their own form's
-    /// measurements once proven (`>= MIN_VERIFY_SAMPLES`) and otherwise
-    /// extrapolate from front/plain passes so a single cold first-ever
-    /// `Verify(1)` pass cannot permanently poison verify pricing.
+    /// Return observations for the requested form and depth only.
     pub fn terms_for(&self, verify: bool, depth: usize) -> Option<Terms> {
-        match verify {
-            false => self.terms[depth],
-            true => {
-                if self.verify_samples[depth] >= MIN_VERIFY_SAMPLES {
-                    self.verify_terms[depth].or(self.terms[depth])
-                } else {
-                    self.terms[depth].or_else(|| {
-                        (!self.terms.iter().any(Option::is_some))
-                            .then_some(self.verify_terms[depth])
-                            .flatten()
-                    })
-                }
-            }
-        }
+        if verify { self.verify_terms[depth] } else { self.terms[depth] }
     }
 
     /// The routes a front pass reads its experts by
@@ -357,7 +294,17 @@ impl Measured {
     /// up to the first unmeasured one, beyond which routing is taken as
     /// independent, and the held share.
     pub fn routes(&self) -> magnitude_cost_model::FrontRoutes {
-        magnitude_cost_model::FrontRoutes { fresh: self.fresh.iter().map_while(|fresh| *fresh).collect(), held: self.held }
+        let fresh_vec: Vec<f64> = self.fresh.iter().map_while(|fresh| *fresh).collect();
+        let fresh = if fresh_vec.is_empty() {
+            FreshLagModel::IndependentUniform
+        } else {
+            FreshLagModel::ObservedWithIndependentTail(fresh_vec)
+        };
+        let held = match self.held.and_then(UnitRate::new) {
+            Some(rate) => HeldFraction::Observed(rate),
+            None => HeldFraction::UnobservedPriorOne,
+        };
+        magnitude_cost_model::FrontRoutes { fresh, held }
     }
 }
 
@@ -372,23 +319,11 @@ impl Passes {
             time,
             latest: None,
             plain_streak: 0,
-            plain_reprobe_backoff: 0,
             verify_streak: 0,
-            verify_reprobe_backoff: 0,
-            verify_reprobe_active: false,
             all: RegimeWindow::new(regime, epoch),
+            single: RegimeWindow::new(regime, epoch),
             sums: std::array::from_fn(|_| (0..DEPTHS).map(|_| RegimeWindow::new(regime, epoch)).collect()),
         }
-    }
-
-    fn plain_reprobe_interval(&self) -> u64 {
-        (PLAIN_REPROBE_INTERVAL << self.plain_reprobe_backoff.min(MAX_REPROBE_BACKOFF))
-            .min(MAX_REPROBE_INTERVAL)
-    }
-
-    fn verify_reprobe_interval(&self) -> u64 {
-        (VERIFY_REPROBE_INTERVAL << self.verify_reprobe_backoff.min(MAX_REPROBE_BACKOFF))
-            .min(MAX_REPROBE_INTERVAL)
     }
 
     fn regime_and_epoch(&self) -> (RegimeEpoch, u64) {
@@ -401,99 +336,29 @@ impl Passes {
     pub fn timed(&mut self, pass: Pass) {
         assert!(pass.depth < DEPTHS, "a pass of depth {} past the decode form's rows", pass.depth);
         let (regime, epoch) = self.regime_and_epoch();
-        if self.latest.is_some_and(|(prev_regime, _)| prev_regime != regime) {
+        if self.latest.is_some_and(|(last, _)| last != regime) || pass.rows as usize != pass.depth + 1 {
             self.plain_streak = 0;
-            self.plain_reprobe_backoff = 0;
             self.verify_streak = 0;
-            self.verify_reprobe_backoff = 0;
-            self.verify_reprobe_active = false;
         }
         let one = Sums::of(&pass);
-        let new_compute = one.terms().map(|terms| terms.compute);
-        let mut record_depth = true;
-        if pass.verifies {
-            self.verify_reprobe_active = false;
-            let plain_interval = self.plain_reprobe_interval();
-            if self.plain_streak >= plain_interval {
-                // Verify re-probe after a plain streak: only clear stale verify
-                // windows when compute genuinely improved beyond noise;
-                // otherwise preserve the proven verify window and back off
-                // exponentially so slower verify never thrashes every 16 passes.
-                let old_compute = self.depth(true, pass.depth, regime, epoch).terms().map(|terms| terms.compute);
-                let improved = match (new_compute, old_compute) {
-                    (Some(new), Some(old)) => new < old * REPROBE_IMPROVE_RATIO,
-                    (_, None) => true,
-                    (None, Some(_)) => false,
-                };
-                if improved {
-                    for window in self.sums[1].iter_mut() {
-                        *window = RegimeWindow::new(regime, epoch);
-                    }
-                    self.plain_reprobe_backoff = 0;
-                } else {
-                    self.plain_reprobe_backoff = self.plain_reprobe_backoff.saturating_add(1).min(MAX_REPROBE_BACKOFF);
-                }
-            } else if self.plain_streak == 0 {
-                // Sustained verify (not a re-probe from plain): reset plain-side backoff.
-                self.plain_reprobe_backoff = 0;
-            }
-            self.plain_streak = 0;
-            self.verify_streak = self.verify_streak.saturating_add(1);
-        } else if pass.depth == 0 {
-            let verify_interval = self.verify_reprobe_interval();
-            if self.verify_streak >= verify_interval {
-                // Pass 1 of a 2-pass plain re-probe after a sustained verify
-                // streak: this transition pass runs unpipelined out of Verify,
-                // so skip recording its inflated unpipelined duration into
-                // `sums[0][0]` and wait for Pass 2 (pipelined behind Pass 1) to
-                // measure steady-state `T(0)`.
-                self.verify_reprobe_active = true;
-                record_depth = false;
-            } else if self.verify_reprobe_active {
-                // Pass 2 (pipelined) of the plain re-probe: replace a
-                // stale/poisoned `T(0)` baseline when plain compute or
-                // per-pass misses genuinely improved beyond noise; otherwise
-                // accumulate and back off exponentially so genuinely fast
-                // verify / front passes pay near-zero overhead.
-                self.verify_reprobe_active = false;
-                let old_sums = self.depth(false, 0, regime, epoch);
-                let old_compute = old_sums.terms().map(|terms| terms.compute);
-                let compute_improved = match (new_compute, old_compute) {
-                    (Some(new), Some(old)) => new < old * REPROBE_IMPROVE_RATIO,
-                    (_, None) => true,
-                    (None, Some(_)) => false,
-                };
-                let old_missed = (old_sums.passes > 0.0).then(|| old_sums.pass.missed / old_sums.passes);
-                let new_missed = (one.passes > 0.0).then(|| one.pass.missed / one.passes);
-                let missed_improved = match (new_missed, old_missed) {
-                    (Some(new), Some(old)) if old > 0.0 => new < old * REPROBE_IMPROVE_RATIO,
-                    _ => false,
-                };
-                if compute_improved || missed_improved {
-                    self.sums[0][0] = RegimeWindow::new(regime, epoch);
-                    self.verify_reprobe_backoff = 0;
-                } else {
-                    self.verify_reprobe_backoff = self.verify_reprobe_backoff.saturating_add(1).min(MAX_REPROBE_BACKOFF);
-                }
-            } else if self.verify_streak == 0 {
-                // Sustained plain (not a re-probe from verify): reset verify-side backoff.
-                self.verify_reprobe_backoff = 0;
-            }
-            self.verify_streak = 0;
-            self.plain_streak = self.plain_streak.saturating_add(1);
-        } else {
-            // Sustained `Form::Front(k >= 1)` passes also advance `verify_streak`
-            // so a poisoned cold-start `Plain(0)` baseline cannot permanently
-            // trap decode in multi-row front passes.
-            self.plain_streak = 0;
-            self.verify_reprobe_active = false;
-            self.verify_streak = self.verify_streak.saturating_add(1);
-        }
         *self.all.count(regime, epoch) += one;
-        if record_depth {
-            *self.sums[usize::from(pass.verifies)][pass.depth].count(regime, epoch) += one;
-        }
         self.latest = Some((regime, pass));
+        // Depth is the longest chain. Every additional request contributes
+        // another exact row, so a joint pass cannot price a single chain.
+        if pass.rows as usize != pass.depth + 1 {
+            return;
+        }
+        *self.single.count(regime, epoch) += one;
+        // The turnover window admits each eligible timed pass once.
+        // A switch of form is neither evidence of cold work nor a regime change.
+        *self.sums[usize::from(pass.verifies)][pass.depth].count(regime, epoch) += one;
+        if pass.depth == 0 {
+            self.plain_streak = self.plain_streak.saturating_add(1);
+            self.verify_streak = 0;
+        } else {
+            self.verify_streak = self.verify_streak.saturating_add(1);
+            self.plain_streak = 0;
+        }
     }
 
     /// One `(form, depth)`'s sums over its window within `regime` (keeping its
@@ -532,28 +397,43 @@ impl Passes {
     }
 
     /// What a Drive-path read ahead is admitted by over the window
-    /// ([`PathAdmission`]), given the drive's measured read line (`drive_line`).
-    pub fn read_admission(&mut self, drive_line: Option<ReadLine>) -> PathAdmission {
+    /// ([`PathAdmission`]), given the drive's calibrated read line (`drive_line`)
+    /// and static [`HostMemoryDomain`].
+    pub fn read_admission(&mut self, drive_line: ReadLine, host_memory: HostMemoryDomain) -> PathAdmission {
         let (regime, epoch) = self.regime_and_epoch();
         let all = self.all.read(regime, epoch).map(Sums::over).unwrap_or_default();
         let plain = self.depth(false, 0, regime, epoch).pass;
         let terms = all.terms().unwrap_or_default();
-        let demand_stall = (all.pass.misses > 0.).then(|| all.pass.parked / all.pass.misses);
-        let plain_stall = (plain.missed > 0.).then(|| plain.parked / plain.missed);
-        PathAdmission::drive(terms, drive_line, demand_stall, plain_stall)
+        let stall = if all.pass.misses > 0. {
+            NonNegativeF64::new(all.pass.parked / all.pass.misses)
+                .map_or(DemandStall::Unobserved, DemandStall::LiveObserved)
+        } else if plain.missed > 0. {
+            NonNegativeF64::new(plain.parked / plain.missed)
+                .map_or(DemandStall::Unobserved, DemandStall::PlainObserved)
+        } else {
+            DemandStall::Unobserved
+        };
+        PathAdmission::drive(terms, drive_line, stall, host_memory)
     }
 
     /// What a Link-path opportunistic staging move is admitted by over the
-    /// window ([`PathAdmission`]), given the copy engine's measured transfer
-    /// line (`link_line`).
-    pub fn link_admission(&mut self, link_line: Option<ReadLine>) -> PathAdmission {
+    /// window ([`PathAdmission`]), given the copy engine's calibrated transfer
+    /// line (`link_line`) and static [`HostMemoryDomain`].
+    pub fn link_admission(&mut self, link_line: ReadLine, host_memory: HostMemoryDomain) -> PathAdmission {
         let (regime, epoch) = self.regime_and_epoch();
         let all = self.all.read(regime, epoch).map(Sums::over).unwrap_or_default();
         let plain = self.depth(false, 0, regime, epoch).pass;
         let terms = all.terms().unwrap_or_default();
-        let demand_stall = (all.pass.missed > 0.).then(|| all.pass.served / all.pass.missed);
-        let plain_stall = (plain.missed > 0.).then(|| plain.served / plain.missed);
-        PathAdmission::link(terms, link_line, demand_stall, plain_stall)
+        let stall = if all.pass.missed > 0. {
+            NonNegativeF64::new(all.pass.served / all.pass.missed)
+                .map_or(DemandStall::Unobserved, DemandStall::LiveObserved)
+        } else if plain.missed > 0. {
+            NonNegativeF64::new(plain.served / plain.missed)
+                .map_or(DemandStall::Unobserved, DemandStall::PlainObserved)
+        } else {
+            DemandStall::Unobserved
+        };
+        PathAdmission::link(terms, link_line, stall, host_memory)
     }
 
     /// The latest pass's rows, and a pass's mean time over the window: what
@@ -591,14 +471,19 @@ impl Passes {
     }
 
     /// What the regime is decided on ([`Measured`]), beside the streamed layer
-    /// count (`layers`), the ranking's misses at each depth of foresight
+    /// count (`layers`), the timed passes' misses at each depth
     /// (`needed`), and the guesses' stand rates as their one owner (`stands`)
     /// holds them: the first front row's and a verify pass's rows'; none before
     /// a pass is timed.
-    pub fn measured(&mut self, layers: usize, needed: [[Option<magnitude_cost_model::Needed>; DEPTHS]; 2], stands: &Stands) -> Option<Measured> {
+    pub fn measured(&mut self, layers: usize, stands: &Stands) -> Option<Measured> {
         let (regime, epoch) = self.regime_and_epoch();
         let latest = self.latest.filter(|(r, _)| *r == regime).map(|(_, pass)| pass)?;
-        let all = self.all.read(regime, epoch).map(Sums::over)?;
+        if latest.rows as usize != latest.depth + 1 {
+            return None;
+        }
+        let window = self.single.read(regime, epoch)?;
+        let plain_in_previous = window.0.by_depth[0][0] > 0.;
+        let all = Sums::over(window);
         let routed = all.pass.routed;
         // Each depth's unused reads ahead per pass of each form that ran that
         // depth: exact-row lookahead hints (`depth == 0`, `Basis::Hint`,
@@ -626,7 +511,15 @@ impl Passes {
         let unused_verify = unused_per_pass(true);
         let paths = (all.pass.missed > 0.).then(|| {
             let terms = Terms { compute: 0., drive: all.pass.drive, link: all.pass.link, cpu: all.pass.cpu, memory: all.pass.memory };
-            let scale = |unused: &[Option<f64>], per_read: f64| unused.iter().map(|count| count.map(|n| n * per_read)).collect();
+            let scale = |unused: &[Option<f64>], per_read: f64| {
+                unused
+                    .iter()
+                    .map(|count| match count.filter(|n| n.is_finite()).and_then(|n| NonNegativeF64::new((n * per_read).max(0.0))) {
+                        Some(v) => LiveObservation::observed(v),
+                        None => LiveObservation::unobserved(NonNegativeF64::ZERO),
+                    })
+                    .collect()
+            };
             let path = |seconds: f64| {
                 let per_read = if all.pass.reads > 0. { seconds / all.pass.reads } else { 0. };
                 magnitude_cost_model::PathTerm {
@@ -639,48 +532,58 @@ impl Passes {
             };
             terms.each_path().into_iter().map(path).collect()
         });
-        let plain = self.depth(false, 0, regime, epoch).pass;
-        let front_terms: [Option<Terms>; DEPTHS] =
-            std::array::from_fn(|depth| self.depth(false, depth, regime, epoch).terms());
-        let verify_sums: [Sums; DEPTHS] =
-            std::array::from_fn(|depth| self.depth(true, depth, regime, epoch));
-        let verify_terms: [Option<Terms>; DEPTHS] =
-            std::array::from_fn(|depth| verify_sums[depth].terms());
-        let verify_samples: [u64; DEPTHS] =
-            std::array::from_fn(|depth| verify_sums[depth].passes as u64);
-        let has_front = front_terms.iter().any(Option::is_some);
-        let terms = std::array::from_fn(|depth| {
-            front_terms[depth].or_else(|| {
-                (!has_front || verify_samples[depth] >= MIN_VERIFY_SAMPLES)
-                    .then_some(verify_terms[depth])
-                    .flatten()
-            })
+        // An idle form retains its last nonempty epoch for historical
+        // consumers such as read admission. For the executable baseline,
+        // compare only plain passes from the same bank turnover window
+        // as the path prices above. Without one the queued and host
+        // selectors both run plain, observing it on the real request.
+        // A new plain sample must not resurrect an older cold epoch.
+        let front: [Sums; DEPTHS] = std::array::from_fn(|d| {
+            if d == 0 && !plain_in_previous {
+                self.sums[0][0].read(regime, epoch)
+                    .map(|(_, current)| *current)
+                    .unwrap_or_default()
+            } else {
+                self.depth(false, d, regime, epoch)
+            }
         });
+        let verify: [Sums; DEPTHS] = std::array::from_fn(|d| self.depth(true, d, regime, epoch));
+        let (stand, accepts) = stands.live_rates((regime, epoch))?;
+        // Pass::missed already counts all rows, including rejected guesses.
+        // Regime consumes misses per expected emitted token for this form.
+        let accepts_obs: Vec<StandObservation> = accepts
+            .iter()
+            .map(|&a| match a.and_then(UnitRate::new) {
+                Some(rate) => StandObservation::Observed(rate),
+                None => StandObservation::UnobservedCarryPrior,
+            })
+            .collect();
+        let demand = |sums: &Sums, depth| {
+            let emitted = magnitude_cost_model::Regime::emitted_for(depth, &accepts_obs)?;
+            (sums.passes > 0.).then(|| magnitude_cost_model::Needed::Executed(
+                sums.pass.missed / sums.passes / emitted
+            ))
+        };
+        let needed = [
+            std::array::from_fn(|d| demand(&front[d], 0)),
+            std::array::from_fn(|d| demand(&verify[d], d)),
+        ];
+        let stall = |sum: &Sums| (sum.pass.missed > 0.).then(|| sum.pass.parked / sum.pass.missed);
         Some(Measured {
             layers,
             depth: latest.depth,
             verifying: latest.verifies,
-            terms,
-            verify_terms,
-            verify_samples,
+            terms: std::array::from_fn(|d| front[d].terms()),
+            verify_terms: std::array::from_fn(|d| verify[d].terms()),
             plain_streak: self.plain_streak,
-            plain_reprobe_interval: self.plain_reprobe_interval(),
             verify_streak: self.verify_streak,
-            verify_reprobe_interval: self.verify_reprobe_interval(),
-            verify_reprobe_active: self.verify_reprobe_active,
             paths,
-            stall: (plain.missed > 0.).then(|| plain.parked / plain.missed),
-            front_stall: std::array::from_fn(|idx| {
-                let pass = self.depth(false, idx + 1, regime, epoch).pass;
-                (pass.missed > 0.).then(|| pass.parked / pass.missed)
-            }),
-            verify_stall: std::array::from_fn(|idx| {
-                let pass = self.depth(true, idx + 1, regime, epoch).pass;
-                (pass.missed > 0.).then(|| pass.parked / pass.missed)
-            }),
+            stall: stall(&front[0]),
+            front_stall: std::array::from_fn(|d| stall(&front[d + 1])),
+            verify_stall: std::array::from_fn(|d| stall(&verify[d + 1])),
             needed,
-            stand: stands.live_rate(1, Form::Front),
-            accepts: std::array::from_fn(|depth| stands.live_rate(depth + 1, Form::Verify)),
+            stand,
+            accepts,
             fresh: std::array::from_fn(|lag| (routed.layers[lag] > 0.).then(|| routed.fresh[lag] / routed.layers[lag])),
             held: (routed.picks > 0.).then(|| (routed.held / routed.picks).clamp(0., 1.)),
         })
@@ -734,17 +637,17 @@ mod tests {
         let bytes = 3_090_000_u64;
         // M4 Pro drive line: lambda = 0.14 ms, t_bw = 0.67 ms for 3.09 MB.
         let m4_line = ReadLine::new(0.14e-3, 0.67e-3 / bytes as f64).unwrap();
-        let admission = |seconds: f64, parked: f64, misses: f64, drive: f64, line: Option<ReadLine>| {
+        let admission = |seconds: f64, parked: f64, misses: f64, drive: f64, line: ReadLine| {
             let (mut passes, _) = passes();
             passes.timed(Pass { rows: 1, depth: 0, seconds, parked, misses, missed: misses, drive, ..Pass::default() });
-            passes.read_admission(line)
+            passes.read_admission(line, HostMemoryDomain::Unified)
         };
 
         let bytes = magnitude_cost_model::Bytes(bytes);
         let s = magnitude_cost_model::Seconds::non_negative;
 
         // 1. M4 Pro (bandwidth-saturated): t_bw = 0.67 ms, s_demand = 0.81 ms -> p* = 0.67 / 0.81 ≈ 0.83.
-        let m4 = admission(0.20, 0.081, 100., 0.160, Some(m4_line));
+        let m4 = admission(0.20, 0.081, 100., 0.160, m4_line);
         assert!((m4.break_even(bytes, s(0.)).unwrap() - 0.67 / 0.81).abs() < 1e-9, "{:?}", m4.break_even(bytes, s(0.)));
         // Partial idle overlap: idle = 0.27 ms -> w_net = 0.40 ms -> p* = 0.40 / 0.81.
         assert!((m4.break_even(bytes, s(0.27e-3)).unwrap() - 0.40 / 0.81).abs() < 1e-9);
@@ -755,38 +658,40 @@ mod tests {
 
         // 2. GB10 (latency-bound): t_bw = 0.08 ms, lambda = 0.32 ms, s_demand = 0.40 ms -> p* = 0.20.
         let gb10_line = ReadLine::new(0.32e-3, 0.08e-3 / bytes.0 as f64).unwrap();
-        let gb10 = admission(0.07, 0.040, 100., 0.100, Some(gb10_line));
+        let gb10 = admission(0.07, 0.040, 100., 0.100, gb10_line);
         assert!((gb10.break_even(bytes, s(0.)).unwrap() - 0.20).abs() < 1e-9, "{:?}", gb10.break_even(bytes, s(0.)));
 
-        // 3. GPU-bound: drive does not bind -> p* = Some(0.0).
-        let resident_bound = admission(0.05, 0.018, 21., 0.021, Some(m4_line));
-        assert_eq!(resident_bound.break_even(bytes, s(0.)), Some(0.), "non-binding drive");
-        assert_eq!(resident_bound.break_even(bytes, s(0.4e-3)), Some(0.), "non-binding drive with idle");
+        // 3. Non-binding drive with exhausted and unspent queue slack.
+        let resident_bound = admission(0.05, 0.018, 21., 0.021, m4_line);
+        assert!(resident_bound.break_even(bytes, s(0.)).is_some_and(|p| p > 0.));
+        assert_eq!(resident_bound.break_even(bytes, s(resident_bound.slack_seconds())), Some(0.));
 
-        // 4. Nothing timed -> p* = Some(0.0).
-        assert_eq!(passes().0.read_admission(Some(m4_line)).break_even(bytes, s(0.)), Some(0.), "nothing timed");
+        // 4. An isolated transfer cannot price overlapped demand.
+        assert_eq!(passes().0.read_admission(m4_line, HostMemoryDomain::Unified).break_even(bytes, s(0.)), None);
 
         // 5. 100% prefetch hit rate in later epochs: plain pass had stall = 0.81 ms,
-        //    then two epochs of front passes have misses == 0 (demand_stall == None)
-        //    while drive still binds. `plain_stall` keeps p* = 0.67 / 0.81 (never 1.0!).
+        //    then two epochs of front passes have misses == 0 (no live misses)
+        //    while drive still binds. `PlainObserved` keeps p* = 0.67 / 0.81 (never 1.0!).
         let (mut p, time) = passes();
         p.timed(Pass { rows: 1, depth: 0, seconds: 0.20, parked: 0.081, misses: 100., missed: 100., drive: 0.160, ..Pass::default() });
         turn_epoch(&time, 1, 2);
         p.timed(Pass { rows: 2, depth: 1, seconds: 0.16, parked: 0.0, misses: 0., missed: 100., drive: 0.160, ..Pass::default() });
         turn_epoch(&time, 2, 2);
         p.timed(Pass { rows: 2, depth: 1, seconds: 0.16, parked: 0.0, misses: 0., missed: 100., drive: 0.160, ..Pass::default() });
-        let full_hit = p.read_admission(Some(m4_line));
-        assert_eq!(full_hit.demand_stall, None);
-        assert!((full_hit.plain_stall.unwrap() - 0.81e-3).abs() < 1e-12);
+        let full_hit = p.read_admission(m4_line, HostMemoryDomain::Unified);
+        assert!(matches!(full_hit.stall, DemandStall::PlainObserved(v) if (v.get() - 0.81e-3).abs() < 1e-12));
         assert!((full_hit.break_even(bytes, s(0.)).unwrap() - 0.67 / 0.81).abs() < 1e-9, "100% prefetch hit must not collapse to 1.0");
 
-        // 6. layer_stall prices queued demand reads as reads * demand_stall.or(plain_stall).
+        // 6. layer_stall prices queued demand reads as reads * observed stall,
+        //    or applies explicit `UnobservedStallPolicy` when unobserved.
         let (mut p, _) = passes();
         p.timed(plain(0.1, 0.05, 50.));
-        let cost = p.read_admission(None);
-        assert!((cost.layer_stall(3.0) - 3.0 * 1e-3).abs() < 1e-12);
-        assert_eq!(cost.layer_stall(0.0), 0.0);
-        assert_eq!(PathAdmission::default().layer_stall(4.0), 0.0);
+        let cost = p.read_admission(m4_line, HostMemoryDomain::Unified);
+        let policy = magnitude_cost_model::UnobservedStallPolicy::WireTime(bytes);
+        assert!((cost.layer_stall(3.0, policy).as_f64() - 3.0 * 1e-3).abs() < 1e-12);
+        assert_eq!(cost.layer_stall(0.0, policy).as_f64(), 0.0);
+        let unobs = PathAdmission::drive(Terms::default(), m4_line, DemandStall::Unobserved, HostMemoryDomain::Unified);
+        assert!((unobs.layer_stall(4.0, policy).as_f64() - 4.0 * m4_line.seconds(bytes.0)).abs() < 1e-12);
     }
 
     /// The regime's figures are the window's: each kind's terms apart; each
@@ -806,21 +711,21 @@ mod tests {
     fn the_regime_is_measured_over_the_window_by_kind() {
         let (mut passes, time) = passes();
         let stands = unjudged(time.clone());
-        assert_eq!(passes.measured(48, [[None; DEPTHS]; 2], &stands), None);
+        assert_eq!(passes.measured(48, &stands), None);
         passes.timed(Pass { missed: 100., reads: 100., unused: [depths(&[2.]), [0.; DEPTHS]], ..plain(0.13, 0.1, 100.) });
         let deep = Pass { rows: 3, depth: 2, seconds: 0.1, parked: 0.06, misses: 60., missed: 80., reads: 80., drive: 0.08, ..Pass::default() };
         passes.timed(Pass { unused: [depths(&[2., 6., 4.]), [0.; DEPTHS]], ..deep });
-        let measured = passes.measured(48, [[Some(magnitude_cost_model::Needed::Executed(90.)); DEPTHS]; 2], &stands).expect("passes timed");
+        let measured = passes.measured(48, &stands).expect("passes timed");
         let compute = |depth: usize| measured.terms[depth].map(|terms| terms.compute);
-        assert_eq!((measured.layers, measured.depth, measured.needed[0][0], measured.stand, measured.accepts), (48, 2, Some(magnitude_cost_model::Needed::Executed(90.)), None, [None; FRONT_DEPTHS]));
+        assert_eq!((measured.layers, measured.depth, measured.needed[0][0], measured.stand, measured.accepts), (48, 2, Some(magnitude_cost_model::Needed::Executed(100.)), None, [None; FRONT_DEPTHS]));
         assert!((compute(0).unwrap() - 0.03).abs() < 1e-12 && (compute(2).unwrap() - 0.04).abs() < 1e-12, "{measured:?}");
         assert_eq!(measured.terms[1], None, "no pass of depth 1: {measured:?}");
         let paths = measured.paths.as_ref().expect("a miss counted");
         assert_eq!(paths.len(), 4, "the drive, the link, the CPU, host memory");
         assert!((paths[0].seconds - 0.18 / 180.).abs() < 1e-15 && paths[1..].iter().all(|path| path.seconds == 0.), "{paths:?}");
-        let wasted = paths[0].wasted.front.iter().map(|wasted| wasted.map(|seconds| (seconds * 1e6).round())).collect::<Vec<_>>();
+        let wasted = paths[0].wasted.front.iter().map(|wasted| wasted.as_observed().map(|seconds| (seconds.get() * 1e6).round())).collect::<Vec<_>>();
         assert_eq!(wasted[..4], [Some(2000.), Some(6000.), Some(4000.), None], "depth 0 over both passes, 1 and 2 over the deep one, 3 none");
-        assert!(paths[1].wasted.front.iter().all(|w| w.unwrap_or(0.) == 0.), "link has zero busy seconds so zero waste");
+        assert!(paths[1].wasted.front.iter().all(|w| w.as_observed().map(|v| v.get()).unwrap_or(0.) == 0.), "link has zero busy seconds so zero waste");
         assert!((measured.stall.unwrap() - 0.1 / 100.).abs() < 1e-15, "the plain pass's parking a miss: {measured:?}");
         // Two bank-wide epochs of plain passes replace `all` and `by_depth[0]`,
         // while unrun depth 2 keeps its last measured compute.
@@ -828,7 +733,7 @@ mod tests {
         passes.timed(plain(0.05, 0.01, 1.));
         turn_epoch(&time, 2, 2);
         passes.timed(plain(0.05, 0.01, 1.));
-        let measured = passes.measured(48, [[None; DEPTHS]; 2], &stands).expect("passes timed");
+        let measured = passes.measured(48, &stands).expect("passes timed");
         assert_eq!(measured.depth, 0);
         assert!((measured.terms[2].unwrap().compute - 0.04).abs() < 1e-12, "unrun depth keeps its last measured compute");
         assert!(measured.paths.is_none() && measured.stall.is_none(), "no miss of the memory the GPU computes from counted: {measured:?}");
@@ -836,9 +741,23 @@ mod tests {
         assert!((measured.terms[0].unwrap().compute - 0.04).abs() < 1e-9, "{measured:?}");
     }
 
+    #[test]
+    fn joint_rows_do_not_price_a_single_chain() {
+        let (mut passes, time) = passes();
+        let stands = unjudged(time);
+        let joint = Pass { rows: 3, depth: 1, seconds: 0.12, missed: 1., drive: 0.09, ..Pass::default() };
+        passes.timed(joint);
+        assert_eq!(passes.latest(), Some((3, 0.12)));
+        assert!(passes.measured(1, &stands).is_none());
+        passes.timed(Pass { rows: 2, seconds: 0.04, drive: 0.01, ..joint });
+        let measured = passes.measured(1, &stands).unwrap();
+        assert_eq!(measured.terms[1].unwrap().compute, 0.04);
+        assert_eq!(measured.paths.unwrap()[0].seconds, 0.01);
+    }
+
     /// Front and verify passes keep separate compute sums by `(form, depth)`
     /// rather than conflating them; when verify has no samples yet at a depth,
-    /// `terms_for(true, depth)` extrapolates from the front pass at that depth.
+    /// `terms_for(true, depth)` leaves that evidence missing.
     /// The reads ahead nothing used are tracked per form apart, and the latest
     /// pass says whether it verified.
     #[test]
@@ -846,20 +765,23 @@ mod tests {
         let (mut passes, time) = passes();
         let front = Pass { rows: 2, depth: 1, seconds: 0.05, parked: 0.01, misses: 10., missed: 10., reads: 10., drive: 0.01, unused: [depths(&[0., 4.]), [0.; DEPTHS]], ..Pass::default() };
         passes.timed(front);
-        // Depth 2 only has a front pass: verify extrapolates from front.
+        // Depth 2 only has a front pass.
         passes.timed(Pass { rows: 3, depth: 2, seconds: 0.06, parked: 0.01, ..front });
         // Depth 1 has both front (compute = 0.04) and verify (compute = 0.06).
         passes.timed(Pass { verifies: true, seconds: 0.07, unused: [[0.; DEPTHS], depths(&[0., 2.])], ..front });
-        let measured = passes.measured(48, [[Some(magnitude_cost_model::Needed::Executed(10.)); DEPTHS]; 2], &unjudged(time)).expect("passes timed");
+        let measured = passes.measured(48, &unjudged(time)).expect("passes timed");
         assert!(measured.verifying, "{measured:?}");
         assert!((measured.terms[1].unwrap().compute - 0.04).abs() < 1e-12, "front depth 1 compute alone: {measured:?}");
         assert!((measured.verify_terms[1].unwrap().compute - 0.06).abs() < 1e-12, "verify depth 1 compute alone: {measured:?}");
         assert_eq!(measured.verify_terms[2], None, "no verify pass at depth 2");
-        assert!((measured.terms_for(true, 2).unwrap().compute - 0.05).abs() < 1e-12, "verify extrapolates from front at unmeasured depth 2");
+        assert_eq!(measured.terms_for(true, 2), None);
         assert!((measured.verify_stall[0].expect("verify depth 1 parked 0.01 over 10 missed") - 1e-3).abs() < 1e-12, "{measured:?}");
         assert_eq!(measured.verify_stall[1], None, "no verify pass at depth 2 -> verify_stall[1] is None");
         let wasted = &measured.paths.as_ref().expect("a miss counted")[0].wasted;
-        let (front_w, verify_w) = (wasted.front[1].expect("a front pass ran depth 1"), wasted.verify[1].expect("a verify pass ran depth 1"));
+        let (front_w, verify_w) = (
+            wasted.front[1].as_observed().expect("a front pass ran depth 1").get(),
+            wasted.verify[1].as_observed().expect("a verify pass ran depth 1").get(),
+        );
         assert!((front_w - 4. * 1e-3).abs() < 1e-15, "the front pass's four unused reads over its two passes (depth 1 and 2): {front_w}");
         assert!((verify_w - 2. * 1e-3).abs() < 1e-15, "the verify pass's two unused reads, over it alone: {verify_w}");
     }
@@ -886,17 +808,17 @@ mod tests {
             ..Pass::default()
         });
         let measured = passes
-            .measured(48, [[Some(magnitude_cost_model::Needed::Executed(20.)); DEPTHS]; 2], &unjudged(time))
+            .measured(48, &unjudged(time))
             .expect("passes timed");
         let paths = measured.paths.as_ref().expect("misses counted");
         assert_eq!(paths.len(), 4);
         let expected_per_read = [2.0e-3, 1.5e-3, 0.5e-3, 1.0e-3];
         for (idx, per_read) in expected_per_read.into_iter().enumerate() {
-            let w0 = paths[idx].wasted.front[0].expect("depth 0 waste");
-            let w1 = paths[idx].wasted.front[1].expect("depth 1 waste");
+            let w0 = paths[idx].wasted.front[0].as_observed().expect("depth 0 waste").get();
+            let w1 = paths[idx].wasted.front[1].as_observed().expect("depth 1 waste").get();
             assert!((w0 - 2. * per_read).abs() < 1e-15, "resource {idx} depth 0: {w0}");
             assert!((w1 - 4. * per_read).abs() < 1e-15, "resource {idx} depth 1: {w1}");
-            assert_eq!(paths[idx].wasted.front[2], None, "unmeasured depth 2 stays None");
+            assert!(!paths[idx].wasted.front[2].is_observed(), "unmeasured depth 2 stays unobserved");
         }
     }
 
@@ -912,10 +834,10 @@ mod tests {
         for _ in 0..9 {
             passes.timed(Pass { verifies: true, unused: [depths(&[2.]), [0.; DEPTHS]], ..base });
         }
-        let measured = passes.measured(48, [[Some(magnitude_cost_model::Needed::Executed(10.)); DEPTHS]; 2], &unjudged(time)).expect("passes timed");
+        let measured = passes.measured(48, &unjudged(time)).expect("passes timed");
         let wasted = &measured.paths.as_ref().expect("a miss counted")[0].wasted;
-        let front_0 = wasted.front[0].expect("depth 0 waste");
-        let verify_0 = wasted.verify[0].expect("depth 0 waste");
+        let front_0 = wasted.front[0].as_observed().expect("depth 0 waste").get();
+        let verify_0 = wasted.verify[0].as_observed().expect("depth 0 waste").get();
         // 20 unused reads / 10 total passes * 1 ms = 2 ms (NOT 20 / 1 front pass = 20 ms!).
         assert!((front_0 - 2. * 1e-3).abs() < 1e-15, "front[0] must divide by all passes, got {front_0}");
         assert!((verify_0 - 2. * 1e-3).abs() < 1e-15, "verify[0] must share exact-row hint waste, got {verify_0}");
@@ -979,19 +901,24 @@ mod tests {
         };
         passes.timed(fits);
         let measured = passes
-            .measured(48, [[Some(magnitude_cost_model::Needed::Executed(40.)); DEPTHS]; 2], &stands)
+            .measured(48, &stands)
             .expect("passes timed");
         assert_eq!(measured.stall, Some(0.), "no file-miss park stall when Host RAM holds every expert");
+        let resident: Vec<f64> = (0..DEPTHS).map(|k| 0.034 + 0.002 * k as f64).collect();
+        let to_stall = |s: Option<f64>| match s.and_then(NonNegativeF64::new) {
+            Some(v) => StallObservation::Observed(v),
+            None => StallObservation::Unobserved,
+        };
         let regime = magnitude_cost_model::Regime {
-            resident: (0..DEPTHS).map(|k| 0.034 + 0.002 * k as f64).collect(),
-            verify_resident: Vec::new(),
+            verify_resident: resident.clone(),
+            resident,
             needed: magnitude_cost_model::NeededByForm::both(vec![magnitude_cost_model::Needed::Executed(40.); DEPTHS]),
-            stand: Some(0.9),
-            accepts: vec![None; FRONT_DEPTHS],
-            stall: measured.stall,
-            front_stall: measured.front_stall.to_vec(),
-            verify_stall: measured.verify_stall.to_vec(),
-            overhead: None,
+            stand: LiveObservation::observed(UnitRate::new(0.9).unwrap()),
+            accepts: vec![StandObservation::UnobservedCarryPrior; FRONT_DEPTHS],
+            stall: to_stall(measured.stall),
+            front_stall: measured.front_stall.iter().copied().map(to_stall).collect(),
+            verify_stall: measured.verify_stall.iter().copied().map(to_stall).collect(),
+            overhead: LiveObservation::unobserved(magnitude_cost_model::VerifyOverhead::ZERO),
             paths: measured.paths.expect("VRAM misses accounted in paths"),
             routes: magnitude_cost_model::VerifyRoutes::default(),
         };
@@ -1013,133 +940,83 @@ mod tests {
         };
         passes.timed(Pass { routed: routed(8., 480., 120.), ..plain(0.1, 0.05, 50.) });
         passes.timed(Pass { routed: routed(6., 480., 200.), ..plain(0.1, 0.05, 50.) });
-        let measured = passes.measured(48, [[None; DEPTHS]; 2], &stands).expect("passes timed");
+        let measured = passes.measured(48, &stands).expect("passes timed");
         assert_eq!(measured.fresh[..3], [Some(7.), Some(7.), None]);
         assert!((measured.held.unwrap() - 320. / 960.).abs() < 1e-12, "{measured:?}");
-        assert_eq!(measured.routes(), magnitude_cost_model::FrontRoutes { fresh: vec![7., 7.], held: measured.held });
+        assert_eq!(
+            measured.routes(),
+            magnitude_cost_model::FrontRoutes::observed(vec![7., 7.], measured.held.unwrap()).unwrap(),
+        );
         turn_epoch(&time, 1, 2);
         passes.timed(plain(0.05, 0.01, 1.));
         turn_epoch(&time, 2, 2);
         passes.timed(plain(0.05, 0.01, 1.));
-        let measured = passes.measured(48, [[None; DEPTHS]; 2], &stands).expect("passes timed");
+        let measured = passes.measured(48, &stands).expect("passes timed");
         assert_eq!((measured.fresh, measured.held), ([None; LAGS], None), "the routed passes left the window");
     }
 
-    /// A stale low `Form::Verify` warmup stand rate does not permanently lock
-    /// out `Verify` while `Form::Front` is actively measuring a higher live
-    /// stand rate on the same MTP drafter.
     #[test]
-    fn stale_verify_stand_rate_uses_live_front_rate_in_measured() {
+    fn verified_misses_use_only_timed_chain_and_accepted_prefix() {
+        use magnitude_cost_model::Needed;
+        let (mut passes, time) = passes();
+        let stands = unjudged(time);
+        passes.timed(Pass { rows: 2, depth: 1, verifies: true, seconds: 0.03, missed: 15., ..Pass::default() });
+        assert_eq!(passes.measured(1, &stands).unwrap().needed[1][1], None);
+        stands.count(1, Form::Verify, true);
+        stands.count(1, Form::Verify, false);
+        let measured = passes.measured(1, &stands).unwrap();
+        assert_eq!(measured.needed[1][1], Some(Needed::Executed(10.)));
+        assert_eq!(measured.needed[1][2], None);
+        assert_eq!(measured.needed[0][1], None);
+    }
+
+    #[test]
+    fn front_verdict_does_not_change_verify_rate() {
         let (mut passes, time) = passes();
         let stands = unjudged(time.clone());
         passes.timed(plain(0.05, 0.01, 10.));
 
+        let before = passes.regime_and_epoch();
         // Warmup: Verify runs 7 steps at 5/7 = 0.714 on step 1.
         time.lock().register(1, Advance::Known(Tokens::new(1.0)));
         for stood in [true, true, true, true, true, false, false] {
             stands.count(1, Form::Verify, stood);
         }
-        let during_verify = passes.measured(48, [[None; DEPTHS]; 2], &stands).expect("passes timed");
+        let during_verify = passes.measured(48, &stands).expect("passes timed");
         assert!((during_verify.accepts[0].unwrap() - 5.0 / 7.0).abs() < 1e-12);
         assert_eq!(during_verify.stand, None, "unjudged front stays None");
 
-        // Bank resizes and Front runs subsequent steps with 100% acceptance:
-        // Front is strictly fresher than stale Verify, so `accepts[0]` reflects
-        // the live MTP drafter rate instead of staying locked at 5/7.
         turn_epoch(&time, 2, 2);
         stands.count(1, Form::Front, true);
-        let during_front = passes.measured(48, [[None; DEPTHS]; 2], &stands).expect("passes timed");
+        assert!(stands.live_rates(before).is_none(), "turnover invalidates an earlier snapshot");
+        let during_front = passes.measured(48, &stands).expect("passes timed");
         assert_eq!(during_front.stand, Some(1.0));
-        assert_eq!(during_front.accepts[0], Some(1.0), "stale verify falls back to fresher live front rate");
+        assert_eq!(during_front.accepts[0], during_verify.accepts[0]);
 
         // Once Verify runs again, Verify is freshest and uses its own rate.
         turn_epoch(&time, 3, 2);
         stands.count(1, Form::Verify, true);
-        let reentered = passes.measured(48, [[None; DEPTHS]; 2], &stands).expect("passes timed");
+        let reentered = passes.measured(48, &stands).expect("passes timed");
         assert!((reentered.accepts[0].unwrap() - 6.0 / 8.0).abs() < 1e-12);
     }
 
-    /// Reproduces the 3-tier NVMe-streamed width-1 trap (`20261122T025920Z-bench-3db631`):
-    /// warmup rejections on rows `2..=5` narrow `Regime::pass()` to `Verify(1)`,
-    /// after which 100% acceptance at row 1 leaves deeper rows silent. Once the
-    /// silent rows age past `STAND_STALE_BASE` tokens, `Passes::measured` expires
-    /// them to `None` so `Regime::verify_emitted` carries forward row 1's live
-    /// `1.0` and `Regime::pass()` widens beyond width 1 instead of staying trapped.
     #[test]
-    fn three_tier_streamed_verify_escapes_width_one_trap_after_stale_rows_expire() {
+    fn silent_verify_rows_do_not_adopt_shallower_rates() {
         use crate::experts::interest::STAND_STALE_BASE;
-        use magnitude_cost_model::{Form as PassForm, Needed, NeededByForm, Regime, VerifyRoutes};
-
         let (mut passes, time) = passes();
         let stands = unjudged(time.clone());
-        passes.timed(Pass {
-            rows: 2,
-            depth: 1,
-            verifies: true,
-            seconds: 0.420,
-            drive: 0.400,
-            missed: 200.,
-            reads: 200.,
-            ..Pass::default()
-        });
-
-        // Warmup at step 1: row 1 stands, deeper rows 2..=5 saw rejections (~0.5).
+        passes.timed(Pass { rows: 3, depth: 2, verifies: true, seconds: 0.03, missed: 15., ..Pass::default() });
         time.lock().register(1, Advance::Known(Tokens::new(1.0)));
         stands.count(1, Form::Verify, true);
-        for row in 2..=5 {
-            stands.count(row, Form::Verify, true);
-            stands.count(row, Form::Verify, false);
-        }
-
-        let mut needed_verify = [None; DEPTHS];
-        needed_verify[0] = Some(Needed::Shadow(100.0));
-        needed_verify[1] = Some(Needed::Executed(95.0));
-        for k in 2..DEPTHS {
-            needed_verify[k] = Some(Needed::Shadow(98.0));
-        }
-        let needed_front = [Some(Needed::Shadow(100.0)); DEPTHS];
-
-        let build_regime = |passes: &mut Passes, stands: &Stands| {
-            let measured = passes.measured(42, [needed_front, needed_verify], stands).expect("passes timed");
-            Regime {
-                resident: (0..DEPTHS).map(|k| 0.020 + 0.002 * k as f64).collect(),
-                verify_resident: Vec::new(),
-                needed: NeededByForm {
-                    front: needed_front.into_iter().map(Option::unwrap).collect(),
-                    verify: needed_verify.into_iter().map(Option::unwrap).collect(),
-                },
-                stand: Some(0.85),
-                accepts: measured.accepts[..5].to_vec(),
-                stall: Some(2e-3),
-                front_stall: measured.front_stall.to_vec(),
-                verify_stall: measured.verify_stall.to_vec(),
-                overhead: Some(magnitude_cost_model::VerifyOverhead::fixed(0.005)),
-                paths: measured.paths.expect("NVMe drive path"),
-                routes: VerifyRoutes { layers: 42, fresh: vec![5.0, 4.2, 3.7, 3.3, 3.0] },
-            }
-        };
-
-        // Immediately after warmup rejections, Verify(1) wins over Verify(2..=5).
-        assert_eq!(
-            build_regime(&mut passes, &stands).pass(),
-            PassForm::Verify(1),
-            "warmup rejections narrow to width 1",
-        );
-
-        // Simulate 16 rounds of Verify(1) (32 tokens) with 100% acceptance at row 1.
-        let rounds = (STAND_STALE_BASE / 2.0) as u64;
-        for r in 0..rounds {
-            time.lock().register(2 + r, Advance::Known(Tokens::new(2.0)));
+        stands.count(2, Form::Verify, false);
+        assert!(passes.measured(1, &stands).unwrap().needed[1][2].is_some());
+        for step in 0..STAND_STALE_BASE as u64 {
+            time.lock().register(2 + step, Advance::Known(Tokens::new(1.0)));
             stands.count(1, Form::Verify, true);
         }
-
-        // Silent deeper rows have expired: `Regime::pass()` escapes width 1
-        // and widens to amortize NVMe misses across the burst.
-        let recovered = build_regime(&mut passes, &stands).pass();
-        assert!(
-            matches!(recovered, PassForm::Verify(d) if d >= 2),
-            "must escape width-1 trap once silent rows expire, got {recovered:?}",
-        );
+        let measured = passes.measured(1, &stands).unwrap();
+        assert_eq!(measured.accepts[..2], [Some(1.), None]);
+        assert_eq!(measured.needed[1][2], None);
     }
 
     /// Opportunistic link staging (`staged_link`, `staged_records`) is tracked
@@ -1168,7 +1045,8 @@ mod tests {
         let beside = passes.beside();
         assert!((beside.link - 0.010 / 0.100).abs() < 1e-12, "beside.link excludes both moved and staged_link: {beside:?}");
         assert!((beside.cpu - 0.020 / 0.100).abs() < 1e-12);
-        let link_adm = passes.link_admission(None);
+        let pcie = ReadLine::new(5e-6, 1.0 / 50e9).unwrap();
+        let link_adm = passes.link_admission(pcie, HostMemoryDomain::Unified);
         assert_eq!(link_adm.path, magnitude_cost_model::PathKind::Link);
         assert!((link_adm.terms.link - 0.050).abs() < 1e-12, "Terms::link still reflects total link load");
     }
@@ -1203,8 +1081,7 @@ mod tests {
             stands.count(row, Form::Verify, false);
         }
 
-        let needed_all = [[Some(magnitude_cost_model::Needed::Shadow(80.0)); DEPTHS]; 2];
-        let before = passes.measured(48, needed_all, &stands).expect("measured in regime 0");
+        let before = passes.measured(48, &stands).expect("measured in regime 0");
         assert!(before.stall.is_some(), "NVMe plain stall present in regime 0");
         assert!(before.paths.as_ref().unwrap()[0].seconds > 0.0, "NVMe drive term present in regime 0");
         assert_eq!(before.accepts[1], Some(0.0), "warmup rejection present in regime 0");
@@ -1213,7 +1090,7 @@ mod tests {
         // RegimeEpoch advances; ALL regime-0 passes and stand rates become
         // inapplicable by construction with zero imperative resets.
         assert!(time.lock().update_residency(|s| s.tier_complete = true));
-        assert!(passes.measured(48, needed_all, &stands).is_none(), "old-regime passes must not leak after tier_complete");
+        assert!(passes.measured(48, &stands).is_none(), "old-regime passes must not leak after tier_complete");
         assert!(passes.latest().is_none(), "old-regime latest pass must not leak");
         for row in 1..=7 {
             assert_eq!(stands.live_rate(row, Form::Verify), None, "old-regime stand row {row} must return None");
@@ -1237,22 +1114,33 @@ mod tests {
             served: 0.004,
             ..Pass::default()
         });
-        let after = passes.measured(48, needed_all, &stands).expect("measured in regime 1");
+        let after = passes.measured(48, &stands).expect("measured in regime 1");
         assert_eq!(after.stall, Some(0.0), "no NVMe parked stall in tier_complete regime");
         assert_eq!(after.paths.as_ref().unwrap()[0].seconds, 0.0, "drive term is 0 after tier_complete");
         assert!(after.accepts.iter().all(Option::is_none), "fresh stands in new regime");
 
         let resident: Vec<f64> = (0..DEPTHS).map(|k| 0.031 + 0.002 * k as f64).collect();
+        let to_stall = |s: Option<f64>| match s.and_then(NonNegativeF64::new) {
+            Some(v) => StallObservation::Observed(v),
+            None => StallObservation::Unobserved,
+        };
+        let to_stand = |s: Option<f64>| match s.and_then(UnitRate::new) {
+            Some(r) => StandObservation::Observed(r),
+            None => StandObservation::UnobservedCarryPrior,
+        };
         let regime = magnitude_cost_model::Regime {
+            verify_resident: resident.clone(),
             resident,
-            verify_resident: Vec::new(),
             needed: magnitude_cost_model::NeededByForm::both(vec![magnitude_cost_model::Needed::Shadow(80.0); DEPTHS]),
-            stand: after.stand,
-            accepts: after.accepts.to_vec(),
-            stall: after.stall,
-            front_stall: after.front_stall.to_vec(),
-            verify_stall: after.verify_stall.to_vec(),
-            overhead: Some(magnitude_cost_model::VerifyOverhead::fixed(0.003)),
+            stand: match after.stand.and_then(UnitRate::new) {
+                Some(r) => LiveObservation::observed(r),
+                None => LiveObservation::unobserved(UnitRate::ONE),
+            },
+            accepts: after.accepts.iter().copied().map(to_stand).collect(),
+            stall: to_stall(after.stall),
+            front_stall: after.front_stall.iter().copied().map(to_stall).collect(),
+            verify_stall: after.verify_stall.iter().copied().map(to_stall).collect(),
+            overhead: LiveObservation::observed(magnitude_cost_model::VerifyOverhead::fixed(0.003)),
             paths: after.paths.unwrap(),
             routes: magnitude_cost_model::VerifyRoutes { layers: 48, fresh: vec![3.5; DEPTHS - 1] },
         };
@@ -1312,21 +1200,31 @@ mod tests {
         }
 
         let u_single = 240.0 / (1.0 + per_token_fresh[..5].iter().map(|&f| f / per_token_fresh[0]).sum::<f64>());
-        let needed_all = [[Some(magnitude_cost_model::Needed::Shadow(u_single)); DEPTHS]; 2];
-        let measured = passes.measured(48, needed_all, &stands).expect("measured in tier_complete regime");
+        let measured = passes.measured(48, &stands).expect("measured in tier_complete regime");
 
         // Resident compute for M=8 row class (depths 5, 6, 7 share the 8-row launch class).
         let resident = vec![0.032, 0.040, 0.048, 0.056, 0.062, 0.065, 0.067, 0.069];
+        let to_stall = |s: Option<f64>| match s.and_then(NonNegativeF64::new) {
+            Some(v) => StallObservation::Observed(v),
+            None => StallObservation::Unobserved,
+        };
+        let to_stand = |s: Option<f64>| match s.and_then(UnitRate::new) {
+            Some(r) => StandObservation::Observed(r),
+            None => StandObservation::UnobservedCarryPrior,
+        };
         let regime = magnitude_cost_model::Regime {
+            verify_resident: resident.clone(),
             resident,
-            verify_resident: Vec::new(),
             needed: magnitude_cost_model::NeededByForm::both(vec![magnitude_cost_model::Needed::Shadow(u_single); DEPTHS]),
-            stand: measured.stand,
-            accepts: measured.accepts.to_vec(),
-            stall: measured.stall,
-            front_stall: measured.front_stall.to_vec(),
-            verify_stall: measured.verify_stall.to_vec(),
-            overhead: Some(magnitude_cost_model::VerifyOverhead::fixed(0.003)),
+            stand: match measured.stand.and_then(UnitRate::new) {
+                Some(r) => LiveObservation::observed(r),
+                None => LiveObservation::unobserved(UnitRate::ONE),
+            },
+            accepts: measured.accepts.iter().copied().map(to_stand).collect(),
+            stall: to_stall(measured.stall),
+            front_stall: measured.front_stall.iter().copied().map(to_stall).collect(),
+            verify_stall: measured.verify_stall.iter().copied().map(to_stall).collect(),
+            overhead: LiveObservation::observed(magnitude_cost_model::VerifyOverhead::fixed(0.003)),
             paths: measured.paths.unwrap(),
             routes: magnitude_cost_model::VerifyRoutes {
                 layers: 48,
@@ -1342,206 +1240,86 @@ mod tests {
         );
     }
 
-    /// A single cold `Verify(1)` pass does not leak into `terms[1]` or
-    /// `terms_for(true, 1)` when a plain pass exists, and a verify re-probe
-    /// after `PLAIN_REPROBE_INTERVAL` consecutive plain passes clears stale
-    /// verify compute samples so recovery is immediate.
     #[test]
-    fn single_cold_verify_sample_is_unproven_and_reprobe_clears_stale_verify_window() {
-        let (mut passes, time) = passes();
-        let needed = [[None; DEPTHS]; 2];
-        let stands = unjudged(time);
+    fn turnover_refreshes_the_plain_baseline_after_front_or_verify() {
+        use crate::{BuiltForm, FrontPass, RequestId, TwoRowPricing};
+        use magnitude_cost_model::Form as Choice;
 
-        // Plain pass at 30 ms, then 1 cold Verify(1) pass at 200 ms.
-        passes.timed(Pass { rows: 1, depth: 0, verifies: false, seconds: 0.030, ..Pass::default() });
-        passes.timed(Pass { rows: 2, depth: 1, verifies: true, seconds: 0.200, ..Pass::default() });
-        let measured = passes.measured(48, needed, &stands).expect("passes timed");
-        assert_eq!(measured.verify_samples[1], 1);
-        assert_eq!(measured.plain_streak, 0);
-        assert_eq!(measured.terms[1], None, "unproven verify sample must not leak into terms[1]");
-        assert_eq!(measured.terms_for(true, 1), None, "unproven verify sample must not override plain prior");
-
-        // Second slow Verify(1) pass proves depth 1 at 200 ms.
-        passes.timed(Pass { rows: 2, depth: 1, verifies: true, seconds: 0.200, ..Pass::default() });
-        let measured = passes.measured(48, needed, &stands).expect("passes timed");
-        assert_eq!(measured.verify_samples[1], 2);
-        assert!((measured.terms_for(true, 1).unwrap().compute - 0.200).abs() < 1e-12);
-
-        // `PLAIN_REPROBE_INTERVAL` consecutive plain passes increment `plain_streak`.
-        for _ in 0..PLAIN_REPROBE_INTERVAL {
-            passes.timed(Pass { rows: 1, depth: 0, verifies: false, seconds: 0.030, ..Pass::default() });
-        }
-        let measured = passes.measured(48, needed, &stands).expect("passes timed");
-        assert_eq!(measured.plain_streak, PLAIN_REPROBE_INTERVAL);
-
-        // Re-probe Verify(1) at warm 35 ms clears stale 200 ms samples and resets `plain_streak`.
-        passes.timed(Pass { rows: 2, depth: 1, verifies: true, seconds: 0.035, ..Pass::default() });
-        let measured = passes.measured(48, needed, &stands).expect("passes timed");
-        assert_eq!(measured.plain_streak, 0);
-        assert_eq!(measured.verify_samples[1], 1);
-        assert!((measured.verify_terms[1].unwrap().compute - 0.035).abs() < 1e-12);
-    }
-
-    /// When a verify re-probe confirms verify is still slow (no meaningful
-    /// speedup over the proven window), `Passes` must NOT wipe `sums[1]` back
-    /// to unproven `verify_samples == 1`, and must back off the re-probe
-    /// interval exponentially (`16 -> 32 -> 64 -> 128 -> 256`). Once a re-probe
-    /// genuinely speeds up (`< 0.90 × old`), stale samples are cleared and
-    /// backoff resets.
-    #[test]
-    fn confirmed_slow_verify_reprobe_preserves_proven_window() {
-        let (mut passes, time) = passes();
-        let needed = [[None; DEPTHS]; 2];
-        let stands = unjudged(time);
-
-        passes.timed(Pass { rows: 1, depth: 0, verifies: false, seconds: 0.045, ..Pass::default() });
-        passes.timed(Pass { rows: 2, depth: 1, verifies: true, seconds: 0.055, ..Pass::default() });
-        passes.timed(Pass { rows: 2, depth: 1, verifies: true, seconds: 0.055, ..Pass::default() });
-
-        let expected_intervals = [16u64, 32, 64, 128, 256, 256];
-        for window in expected_intervals.windows(2) {
-            let (cur, next) = (window[0], window[1]);
-            for step in 0..cur {
-                passes.timed(Pass { rows: 1, depth: 0, verifies: false, seconds: 0.045, ..Pass::default() });
-                let m = passes.measured(48, needed, &stands).expect("passes timed");
-                assert_eq!(m.plain_reprobe_interval, cur);
-                assert_eq!(m.plain_reprobe_due(), step + 1 >= cur);
+        for verifying in [false, true] {
+            let (mut passes, time) = passes();
+            let stands = unjudged(time.clone());
+            let pricing = |passes: &mut Passes| {
+                TwoRowPricing::one_guess(passes.measured(1, &stands).unwrap(), verifying)
+            };
+            let requests = [RequestId(1)];
+            let baseline = Pass { rows: 1, seconds: 0.080, missed: 1., ..Pass::default() };
+            let front = Pass { rows: 2, depth: 1, seconds: 0.040, ..baseline };
+            let active = if verifying {
+                stands.count(1, Form::Verify, true);
+                Pass { verifies: true, ..front }
+            } else {
+                front
+            };
+            passes.timed(baseline);
+            passes.timed(front);
+            passes.timed(active);
+            let winner = if verifying { Choice::Verify(1) } else { Choice::Front(1) };
+            assert_eq!(pricing(&mut passes).selection(1, 1).unwrap().pass, winner);
+            turn_epoch(&time, 1, 2);
+            if verifying {
+                // Both offered nonplain forms still have measured waste.
+                passes.timed(front);
+                stands.count(1, Form::Verify, true);
             }
-            // Re-probe confirms Verify(1) is still 55 ms (no speedup): must stay proven (>= 2)
-            // and back off to `next`.
-            passes.timed(Pass { rows: 2, depth: 1, verifies: true, seconds: 0.055, ..Pass::default() });
-            let m = passes.measured(48, needed, &stands).expect("passes timed");
-            assert!(
-                m.verify_samples[1] >= MIN_VERIFY_SAMPLES,
-                "confirmed-slow re-probe must not wipe proven verify window, got verify_samples={}",
-                m.verify_samples[1]
-            );
-            assert_eq!(m.plain_reprobe_interval, next, "reprobe interval must back off {cur} -> {next}");
-        }
+            passes.timed(active);
+            assert_eq!(pricing(&mut passes).selection(1, 1).unwrap().pass, winner);
 
-        // Finally, a re-probe at genuinely warm 35 ms (< 0.90 * 55 ms) clears
-        // stale samples and resets backoff back to PLAIN_REPROBE_INTERVAL.
-        for _ in 0..MAX_REPROBE_INTERVAL {
-            passes.timed(Pass { rows: 1, depth: 0, verifies: false, seconds: 0.045, ..Pass::default() });
-        }
-        passes.timed(Pass { rows: 2, depth: 1, verifies: true, seconds: 0.035, ..Pass::default() });
-        let recovered = passes.measured(48, needed, &stands).expect("passes timed");
-        assert_eq!(recovered.verify_samples[1], 1);
-        assert!((recovered.verify_terms[1].unwrap().compute - 0.035).abs() < 1e-12);
-        assert_eq!(recovered.plain_reprobe_interval, PLAIN_REPROBE_INTERVAL);
-    }
-
-    /// Reproduces permanent `T(0)` baseline poisoning on `WholeForm::Bank`
-    /// where `bank_epoch` never advances: after `VERIFY_REPROBE_INTERVAL`
-    /// verify passes, a plain re-probe that measures genuinely faster plain
-    /// decode (`< 0.90 × old`) replaces the poisoned `T(0)` immediately; while
-    /// a confirmed-accurate `T(0)` backs off exponentially (`32 -> 64 -> 128 -> 256`).
-    #[test]
-    fn verify_streak_plain_reprobe_replaces_poisoned_t0_and_backs_off_when_confirmed() {
-        let (mut passes, time) = passes();
-        let needed = [[None; DEPTHS]; 2];
-        let stands = unjudged(time);
-
-        // Pass 1 records a noisy/poisoned 60 ms T(0) baseline.
-        passes.timed(Pass { rows: 1, depth: 0, verifies: false, seconds: 0.060, ..Pass::default() });
-        for step in 0..VERIFY_REPROBE_INTERVAL {
-            passes.timed(Pass { rows: 2, depth: 1, verifies: true, seconds: 0.049, ..Pass::default() });
-            let m = passes.measured(48, needed, &stands).expect("passes timed");
-            assert_eq!(m.verify_reprobe_due(), step + 1 >= VERIFY_REPROBE_INTERVAL);
-        }
-        // Pass 1 of the 2-pass plain re-probe (unpipelined 58 ms transition out of
-        // Verify) sets `verify_reprobe_active` without polluting `sums[0][0]`.
-        passes.timed(Pass { rows: 1, depth: 0, verifies: false, seconds: 0.058, ..Pass::default() });
-        let mid = passes.measured(48, needed, &stands).expect("passes timed");
-        assert!(mid.verify_reprobe_active, "Pass 1 must arm Pass 2 pipelined measurement");
-        assert!((mid.terms[0].unwrap().compute - 0.060).abs() < 1e-12, "unpipelined Pass 1 must not pollute T(0)");
-        // Pass 2 (pipelined) measures true 45 ms (< 0.90 * 60 ms): replaces 60 ms immediately.
-        passes.timed(Pass { rows: 1, depth: 0, verifies: false, seconds: 0.045, ..Pass::default() });
-        let refreshed = passes.measured(48, needed, &stands).expect("passes timed");
-        assert!(!refreshed.verify_reprobe_active);
-        assert!(
-            (refreshed.terms[0].unwrap().compute - 0.045).abs() < 1e-12,
-            "faster pipelined plain re-probe must replace poisoned T(0), got {:?}",
-            refreshed.terms[0]
-        );
-        assert_eq!(refreshed.verify_reprobe_interval, VERIFY_REPROBE_INTERVAL);
-
-        // Now Verify is genuinely faster (25 ms/tok) and T(0) = 45 ms is accurate:
-        // confirmed 2-pass plain re-probes back off 32 -> 64 -> 128 -> 256.
-        for &(cur, next) in &[(32u64, 64u64), (64, 128), (128, 256), (256, 256)] {
-            for _ in 0..cur {
-                passes.timed(Pass { rows: 2, depth: 1, verifies: true, seconds: 0.025, ..Pass::default() });
+            turn_epoch(&time, 2, 2);
+            if verifying {
+                stands.count(1, Form::Verify, true);
             }
-            let due = passes.measured(48, needed, &stands).expect("passes timed");
-            assert!(due.verify_reprobe_due(), "verify_reprobe_due at {cur}");
-            // Pass 1 (unpipelined transition, ignored for T(0)), then Pass 2 (pipelined 45 ms).
-            passes.timed(Pass { rows: 1, depth: 0, verifies: false, seconds: 0.055, ..Pass::default() });
-            passes.timed(Pass { rows: 1, depth: 0, verifies: false, seconds: 0.045, ..Pass::default() });
-            let backed = passes.measured(48, needed, &stands).expect("passes timed");
-            assert!(!backed.verify_reprobe_active);
-            assert_eq!(backed.verify_reprobe_interval, next, "verify reprobe backs off {cur} -> {next}");
-            assert!((backed.terms[0].unwrap().compute - 0.045).abs() < 1e-12);
+            passes.timed(active);
+            let refresh = pricing(&mut passes);
+            assert!(matches!(refresh.selection(1, 1), Err(crate::FrontPending::Missing(forms))
+                if forms == [Choice::Front(0)]));
+            assert!(refresh.regime(1, 1).unwrap().is_none(), "queued continuation must run plain");
+            assert_eq!(refresh.built(&requests, &requests).unwrap(),
+                FrontPass::Built { form: BuiltForm::Plain, depths: Default::default() });
+            let (regime, epoch) = passes.regime_and_epoch();
+            assert_eq!(passes.depth(false, 0, regime, epoch).pass.seconds, baseline.seconds);
+
+            passes.timed(Pass { seconds: 0.010, ..baseline });
+            let updated = pricing(&mut passes);
+            assert_eq!(updated.selection(1, 1).unwrap().pass, Choice::Front(0));
+            assert!(!updated.breaks_plain_continuation(1).unwrap());
         }
     }
 
-    /// Regression for issue #382: sustained `Form::Front(k >= 1)` passes must
-    /// also advance `verify_streak` so a stale cold-start `Plain(0)` baseline
-    /// (with high cold-VRAM misses) is reprobed and replaced once misses drop.
     #[test]
-    fn front_streak_reprobes_plain_and_replaces_stale_missed_baseline() {
+    fn timed_trials_survive_form_switches_without_discarding_observations() {
         let (mut passes, time) = passes();
-        let needed = [[None; DEPTHS]; 2];
         let stands = unjudged(time);
-
-        // Cold-start Plain(0) with high misses (111) and 15 ms compute.
-        passes.timed(Pass {
-            rows: 1,
-            depth: 0,
-            verifies: false,
-            seconds: 0.015,
-            missed: 111.0,
-            ..Pass::default()
-        });
-        for step in 0..VERIFY_REPROBE_INTERVAL {
-            passes.timed(Pass {
-                rows: 4,
-                depth: 3,
-                verifies: false,
-                seconds: 0.018,
-                missed: 56.0,
-                ..Pass::default()
-            });
-            let m = passes.measured(40, needed, &stands).expect("passes timed");
-            assert_eq!(
-                m.verify_reprobe_due(),
-                step + 1 >= VERIFY_REPROBE_INTERVAL,
-                "Front(3) streak must trigger plain reprobe at VERIFY_REPROBE_INTERVAL"
-            );
+        let verify = Pass { rows: 2, depth: 1, verifies: true, seconds: 0.200, ..Pass::default() };
+        let baseline = Pass { rows: 1, seconds: 0.030, missed: 56., ..Pass::default() };
+        passes.timed(verify);
+        for _ in 0..64 {
+            passes.timed(baseline);
         }
-        // Pass 1 (transition) + Pass 2 (steady-state Plain(0) with same 15 ms compute
-        // but warmed misses = 56 < 0.90 * 111) replaces the stale Plain(0) window.
-        passes.timed(Pass {
-            rows: 1,
-            depth: 0,
-            verifies: false,
-            seconds: 0.016,
-            missed: 56.0,
-            ..Pass::default()
-        });
-        assert!(passes.measured(40, needed, &stands).expect("mid").verify_reprobe_active);
-        passes.timed(Pass {
-            rows: 1,
-            depth: 0,
-            verifies: false,
-            seconds: 0.015,
-            missed: 56.0,
-            ..Pass::default()
-        });
-        let refreshed = passes.measured(40, needed, &stands).expect("refreshed");
-        assert!(!refreshed.verify_reprobe_active);
-        assert_eq!(
-            refreshed.verify_reprobe_interval, VERIFY_REPROBE_INTERVAL,
-            "improved missed count must reset reprobe backoff instead of backing off"
-        );
+        let measured = passes.measured(1, &stands).unwrap();
+        assert_eq!(measured.plain_streak, 64);
+        assert_eq!(measured.terms[1], None);
+        assert_eq!(measured.verify_terms[1].unwrap().compute, 0.200);
+        passes.timed(Pass { seconds: 0.040, ..verify });
+        let measured = passes.measured(1, &stands).unwrap();
+        assert!((measured.verify_terms[1].unwrap().compute - 0.120).abs() < 1e-12);
+        for _ in 0..64 {
+            passes.timed(verify);
+        }
+        passes.timed(Pass { seconds: 0.010, missed: 0., ..baseline });
+        let measured = passes.measured(1, &stands).unwrap();
+        assert_eq!(measured.plain_streak, 1);
+        assert_eq!(measured.verify_streak, 0);
+        assert!((measured.terms[0].unwrap().compute - (64. * 0.030 + 0.010) / 65.).abs() < 1e-12);
+        assert_eq!(measured.needed[0][0], Some(magnitude_cost_model::Needed::Executed(64. * 56. / 65.)));
     }
 }

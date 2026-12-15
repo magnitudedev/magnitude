@@ -243,6 +243,23 @@ impl BankCache {
         }
     }
 
+    /// Reserve the precise increase in whole-block charge before waking
+    /// the resize worker. Joining free granules in an already owned block
+    /// does not need a new ledger entry or a reclaim attempt.
+    pub(super) fn admit_growth(&self, ledger: &Ledger, tier: BankTier, holding: BankHolding, bytes: u64) -> bool {
+        if bytes == 0 {
+            return true;
+        }
+        let Ok(claim) = ledger.change(|keeping| match tier {
+            BankTier::Host => ledger.backing_pinned(&keeping.claims(), bytes),
+            BankTier::Bank => ledger.backing(&keeping.claims(), ledger.records_class(), bytes),
+        }) else {
+            return false;
+        };
+        self.grow(holding, claim);
+        true
+    }
+
     /// Turn a growth backing `claim` (`Ledger::backing` / `backing_pinned`)
     /// into [`CacheKind::Bank`] / [`CacheKind::Table`] with its installed
     /// [`Reclaim::Backed`] reclaimer and merge it straight into `holding`'s
@@ -405,8 +422,11 @@ mod tests {
         let backing = ledgers.host().change(|keeping| ledgers.host().backing(&keeping.claims(), crate::memory::ledger::PoolClass::PRIMARY_RECORDS, 8 * GB)).expect("room");
         let cache = cache_with_reclaimers(scope.changes().clone());
         cache.open_host(4, Some(backing));
-        let claim = ledgers.of(crate::planning::BankTier::Bank).change(|keeping| ledgers.of(crate::planning::BankTier::Bank).backing(&keeping.claims(), crate::memory::ledger::PoolClass::PRIMARY_RECORDS, GB)).expect("room");
-        cache.grow(BankHolding::Experts, claim);
+        let ledger = ledgers.of(BankTier::Bank);
+        assert!(cache.admit_growth(ledger, BankTier::Bank, BankHolding::Experts, 0));
+        assert!(!cache.held.lock().unwrap().contains_key(&BankHolding::Experts));
+        assert!(cache.admit_growth(ledger, BankTier::Bank, BankHolding::Experts, GB));
+        assert!(cache.admit_growth(ledger, BankTier::Bank, BankHolding::Experts, 0));
         assert_eq!(cache.bytes(BankHolding::Experts), GB);
         cache.fit(BankHolding::Experts, 0);
         assert_eq!(cache.bytes(BankHolding::Experts), 0);

@@ -16,7 +16,8 @@
 use super::{AssessmentFit, AssessmentFitVerdict, AssessmentMemoryCharge, ExecutionPlanDraft, PlannedDevice, StoreDemands};
 use crate::assessment::DomainFit;
 use crate::memory::headroom::{
-    discrete_host_aperture, discrete_host_aperture_static, StoreHeadroomInput, StoreReservePolicy,
+    discrete_host_aperture, discrete_host_aperture_access_path, discrete_host_aperture_static,
+    ProjectionMode, StoreHeadroomInput, StoreReservePolicy,
 };
 use crate::memory::ledger::{DeviceLedgers, DeviceReading};
 use crate::platform::{DomainRole, Fit, FitMode, SelectedDevice, is_unified_host};
@@ -612,7 +613,14 @@ impl MemoryBudget {
             None
         } else {
             let host_fit = host_fit_opt.expect("invariant violated: split topology has host_fit");
-            let host_aperture = discrete_host_aperture(topology, executor, status, mode);
+            let projection = match mode {
+                FitMode::Stable => ProjectionMode::Static,
+                FitMode::Live => ProjectionMode::Live,
+            };
+            let live_grant_left = discrete_host_aperture_access_path(topology, executor)
+                .and_then(|path| status.grant_left(path).and_then(Result::ok).map(|r| r.value));
+            let host_aperture =
+                discrete_host_aperture(topology, executor, live_grant_left, projection);
             let host_capacity = match host_aperture {
                 Some(aperture) => host_fit.capacity_bytes.min(aperture.static_usable),
                 None => host_fit.capacity_bytes,
@@ -1457,7 +1465,6 @@ mod elastic_bank_budget_tests {
             wired: None,
             harm: None,
             pressure: None,
-            psi_stall_us: None,
             lag: seismic::Lag {
                 release: std::time::Duration::ZERO,
                 growth: std::time::Duration::ZERO,
@@ -1574,7 +1581,6 @@ mod elastic_bank_budget_tests {
             wired: None,
             harm: Some(seismic::Harm { machine: 0, own: 0 }),
             pressure: Some(seismic::PressureLevel::Normal),
-            psi_stall_us: None,
             lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
             user_reserve: 0,
             user_cap: None,
@@ -1643,25 +1649,19 @@ mod elastic_bank_budget_tests {
             "Unwired UMA live_status.for_elastic_bank and Estimate::bank_budget must agree byte-for-byte"
         );
 
-        // An instantaneous Critical PSI tick with abundant free RAM does NOT
-        // collapse unwired UMA admissible capacity to 0 (sustained stalls are
-        // confirmed separately in `experts::bank::resize`, while scarcity/cap
-        // remain owned by `Boundary`).
+        // Critical pressure vetoes optional unwired UMA elastic growth while
+        // keeping mandatory settlement room intact.
         let mut crit_host = gb10_host;
         crit_host.pressure = Some(seismic::PressureLevel::Critical);
         let crit_sample = Sample::scripted(scope.changes(), crit_host);
         let (crit_ledgers, _) = DeviceLedgers::unified_in(&scope, shape())
             .read_granted(&crit_sample, DeviceGrant::HostLimit { limit: 120 * GIB, dedicated: 0 });
         let crit_est = crit_ledgers.device().estimate();
-        assert_eq!(
-            crit_est.unwired_uma_import_room(0, 0),
-            30 * GIB - expected_uma_reserve,
-            "instantaneous Critical tick does not zero unwired UMA import capacity"
-        );
+        assert_eq!(crit_est.unwired_uma_import_room(0, 0), 0, "Critical pressure vetoes optional UMA growth");
         assert_eq!(
             crit_est.unwired_uma_settlement_room(),
             30 * GIB - expected_uma_reserve,
-            "instantaneous Critical tick does not zero settlement room"
+            "Critical pressure does not zero mandatory settlement room"
         );
 
         // 2. Wired Unified (Apple Silicon M4 Pro Metal): live_status, live_ledger,
@@ -1836,6 +1836,7 @@ mod elastic_bank_budget_tests {
             bounds: AssessmentMemoryBounds {
                 graph_bytes: 0,
                 graph_upload_bytes: 0,
+                graph_shared_bytes: 0,
                 recorded_graph_bytes: 0,
                 recorded_graph_upload_bytes: 0,
                 qualification_peak_bytes: 0,
@@ -1850,6 +1851,7 @@ mod elastic_bank_budget_tests {
                 bound_graph_host_bytes: 0,
                 drafter_graph_host_bytes: 0,
                 host_process: HostProcessBytes {
+                    basis: crate::ProcessReservationBasis::UnmeasuredPolicy,
                     runtime: 100 * MIB,
                     vocabulary: 100 * MIB,
                     programs: 300 * MIB,
@@ -1857,6 +1859,7 @@ mod elastic_bank_budget_tests {
                     kernels: 0,
                 },
                 device_process: DeviceProcessBytes {
+                    basis: crate::ProcessReservationBasis::UnmeasuredPolicy,
                     context: 0,
                     programs: 0,
                     slack: 0,
@@ -1917,7 +1920,6 @@ mod elastic_bank_budget_tests {
                     wired: None,
                     harm: None,
                     pressure: None,
-                    psi_stall_us: None,
                     lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
                     user_reserve: 0,
                     user_cap: None,
@@ -2061,7 +2063,6 @@ mod elastic_bank_budget_tests {
             wired: None,
             harm: None,
             pressure: None,
-            psi_stall_us: None,
             lag: seismic::Lag {
                 release: std::time::Duration::ZERO,
                 growth: std::time::Duration::ZERO,
@@ -2079,7 +2080,7 @@ mod elastic_bank_budget_tests {
             cuda.total = vram;
             cuda.max_allocation = vram;
             cuda.memory = seismic::fixtures::CudaMemory::Own {
-                usable: Ok(vram),
+                capacity: Ok(seismic::fixtures::CudaCapacity::ContextAdjusted(vram)),
             };
             reports.cuda.push(cuda);
             reports.vulkan.push(seismic::fixtures::vulkan(
@@ -2190,7 +2191,7 @@ mod elastic_bank_budget_tests {
         linux_cuda_rep.luid = None;
         linux_cuda_rep.total = 8 * GIB;
         linux_cuda_rep.max_allocation = 8 * GIB;
-        linux_cuda_rep.memory = seismic::fixtures::CudaMemory::Own { usable: Ok(8 * GIB) };
+        linux_cuda_rep.memory = seismic::fixtures::CudaMemory::Own { capacity: Ok(seismic::fixtures::CudaCapacity::ContextAdjusted(8 * GIB)) };
         linux_reports.cuda.push(linux_cuda_rep);
         let linux_topo = seismic::fixtures::topology(&linux_reports);
         let linux_exec = linux_topo.executors().iter().find(|e| e.backend() == BackendName::Cuda).unwrap();
@@ -2255,7 +2256,6 @@ mod elastic_bank_budget_tests {
             wired: None,
             harm: None,
             pressure: None,
-            psi_stall_us: None,
             lag: seismic::Lag {
                 release: std::time::Duration::ZERO,
                 growth: std::time::Duration::ZERO,
@@ -2354,9 +2354,8 @@ mod elastic_bank_budget_tests {
 
         // 1. Apple Silicon unified memory: host.max_bytes caps budget below OS wired limit,
         //    never overrides a tighter OS wired limit, and leaves topology physical RAM untouched.
-        let mac_reports = seismic::fixtures::m4_pro();
-        let mac_phys_ram = mac_reports.host.value;
-        let mac_topo = seismic::fixtures::topology(&mac_reports);
+        let mac_topo = seismic::fixtures::recorded::m4_pro();
+        let mac_phys_ram = mac_topo.host_ram().capacity().value;
         let mac_exec = mac_topo
             .executors()
             .iter()
@@ -2435,12 +2434,16 @@ mod elastic_bank_budget_tests {
         cuda_a.luid = None;
         cuda_a.total = 24 * GIB;
         cuda_a.max_allocation = 24 * GIB;
-        cuda_a.memory = seismic::fixtures::CudaMemory::Own { usable: Ok(24 * GIB) };
+        cuda_a.memory = seismic::fixtures::CudaMemory::Own {
+            capacity: Ok(seismic::fixtures::CudaCapacity::ContextAdjusted(24 * GIB)),
+        };
         let mut cuda_b = seismic::fixtures::rtx3090_cuda(uuid_b);
         cuda_b.luid = None;
         cuda_b.total = 24 * GIB;
         cuda_b.max_allocation = 24 * GIB;
-        cuda_b.memory = seismic::fixtures::CudaMemory::Own { usable: Ok(24 * GIB) };
+        cuda_b.memory = seismic::fixtures::CudaMemory::Own {
+            capacity: Ok(seismic::fixtures::CudaCapacity::ContextAdjusted(24 * GIB)),
+        };
         gpu_reports.cuda.push(cuda_a);
         gpu_reports.cuda.push(cuda_b);
         let gpu_topo = seismic::fixtures::topology(&gpu_reports);

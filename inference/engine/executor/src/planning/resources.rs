@@ -1,7 +1,7 @@
 use super::{assessment, weight_bytes_by_component, ModelLoadPlan, PlannedMethod};
 use crate::{
-    PreparedDrafterGraphs, PreparedStateCopyGraphs, PreparedTargetGraphs,
-    PreparedTargetReadoutGraphs, PreparedVisionGraphs,
+    PreparedDrafterGraphs, PreparedStateCopies,
+    PreparedVisionGraphs,
 };
 use magnitude_family_contracts::ModelDefinition;
 use magnitude_state::{
@@ -167,37 +167,6 @@ impl PassLaunches {
     /// group, the most a pass can cover.
     pub const fn whole_chain(limits: ResourceLimits) -> Self {
         Self(limits.chain_capacity)
-    }
-}
-
-/// A value at each pass size a load may hold (`planning::pass_ladder` of
-/// its chain's places): what a prompt group of the places a pass of that
-/// size merges holds, priced at that count and no other.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ByPass<T>(std::sync::Arc<[(PassLaunches, T)]>);
-
-impl<T> ByPass<T> {
-    /// `value` at each pass size of the ladder up to `most`.
-    pub fn of<E>(most: PassLaunches, mut value: impl FnMut(PassLaunches) -> Result<T, E>) -> Result<Self, E> {
-        super::pass_ladder(most)
-            .into_iter()
-            .map(|pass| value(pass).map(|value| (pass, value)))
-            .collect::<Result<Vec<_>, E>>()
-            .map(|values| Self(values.into()))
-    }
-
-    /// The ladder's last pass size: the pass the load holds.
-    pub fn most(&self) -> PassLaunches {
-        self.0.last().expect("a ladder holds one launch's pass").0
-    }
-
-    /// The value at `pass`, a size of the ladder.
-    pub fn at(&self, pass: PassLaunches) -> &T {
-        self.0
-            .iter()
-            .find(|(of, _)| *of == pass)
-            .map(|(_, value)| value)
-            .unwrap_or_else(|| panic!("invariant violated: {pass:?} is no pass size of the load's ladder"))
     }
 }
 
@@ -374,15 +343,8 @@ impl ResourceLimits {
         self.class_slots(1, fronts)
     }
 
-    /// The graph slots prompt groups of `places` launches hold: what one
-    /// request needs to run them. Activations cover the launches in flight
-    /// at once, whatever the request count; each holds its own upload
-    /// regions, and every one binds the device's one workspace arena. The
-    /// target's outputs are a chain's rotation (`TargetProgram::submit`):
-    /// each graph reads its launch's latest output and writes the free slot,
-    /// so a chain of `n` launches holds `n + 1`. A chain's slots return at
-    /// its submission and the device's submission order runs the next chain
-    /// after it, so the longest chain's rotation serves every launch.
+    /// One activation and an output per concurrent launch, plus the
+    /// retained output that can still be held by its request.
     /// Outputs a request retains after its launch completes (readout
     /// features, head drafts, encoded images) start at one request's need
     /// and grow one slot at a time under a heap claim. A load that `fronts`
@@ -401,10 +363,6 @@ impl ResourceLimits {
         StartupSlots {
             target: GraphSlots {
                 activations: launches,
-                output: places + 1,
-            },
-            readout: GraphSlots {
-                activations: launches,
                 output: 1 + launches,
             },
             head: GraphSlots {
@@ -413,7 +371,7 @@ impl ResourceLimits {
             },
             // Vision holds nothing until an image arrives: a text-only
             // session never uses it. An encode claims storage of its image's
-            // class (`VisionGraphPool`), outside the shared arena.
+            // class (`VisionPool`).
             vision: GraphSlots {
                 activations: 0,
                 output: 0,
@@ -428,7 +386,7 @@ impl ResourceLimits {
 
 /// One graph family's slot counts: concurrent activations, each with its
 /// upload regions, and output arenas.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct GraphSlots {
     pub activations: usize,
     pub output: usize,
@@ -438,97 +396,9 @@ pub struct GraphSlots {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StartupSlots {
     pub target: GraphSlots,
-    pub readout: GraphSlots,
     pub head: GraphSlots,
     pub vision: GraphSlots,
     pub state: GraphSlots,
-}
-
-/// Whether a device of `backend` has a form of the affine K8/V4 prefill
-/// entry that reads history decoded for the call, for heads of `head_width`
-/// columns: on Metal the direct form on tensor operations (any head) and
-/// the co-issue form on simdgroup matrices (128-, 256- and 512-column heads,
-/// a 512-column head as two 256-column windows); on CUDA the request-local
-/// F16 operand-staging form for the affine entry's32..512-column head bands.
-/// Such forms take the history row tiles their launch's rows see; every
-/// other form reads the history in place.
-pub fn reads_decoded_history(
-    backend: BackendName,
-    tensor_operations: bool,
-    head_width: u64,
-    selected: bool,
-) -> bool {
-    DecodedHistoryForm::of(backend, tensor_operations, head_width, selected).is_some()
-}
-
-/// How a form of the affine K8/V4 prefill entry that reads history decoded
-/// for the call takes the history row tiles its launch lists. The form
-/// declares what its work follows, and with it the smallest listing class
-/// worth sealing a graph for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DecodedHistoryForm {
-    /// Metal's direct and co-issue forms decode the listed tiles into a
-    /// window of the call's partial-output scratch, a round per window. A
-    /// listing that fits the window is one round whatever its class, and a
-    /// tile the launch does not see reads no rows, so classes below the
-    /// floor would change nothing of what a launch does.
-    Windowed,
-    /// CUDA's operand-staging form stages the listed tiles into scratch
-    /// sized by the class (`history_keys`, `history_values`). An entry of
-    /// the list that names no tile stages nothing and is never looked up,
-    /// so the form's work follows the tiles a launch sees whatever its
-    /// class: one class of one request's worth serves every listing.
-    Staged,
-}
-
-impl DecodedHistoryForm {
-    /// The form a device of `backend` has for heads of `head_width`
-    /// columns, if any ([`reads_decoded_history`]). Selected (`B > 0`)
-    /// WorkList prefills list decoded history tiles only where the backend's
-    /// selected entry admits `L = 1` (Metal 4 tensor operations).
-    pub fn of(
-        backend: BackendName,
-        tensor_operations: bool,
-        head_width: u64,
-        selected: bool,
-    ) -> Option<Self> {
-        match backend {
-            BackendName::Metal
-                if tensor_operations || (!selected && matches!(head_width, 128 | 256 | 512)) =>
-            {
-                Some(Self::Windowed)
-            }
-            BackendName::Cuda
-                if !selected && matches!(head_width, 32 | 64 | 128 | 256 | 512) =>
-            {
-                Some(Self::Staged)
-            }
-            _ => None,
-        }
-    }
-
-    /// The tile count of the form's smallest listing class below one
-    /// request's worth, if it has classes there.
-    pub fn smallest_listing_tiles(self) -> Option<u64> {
-        match self {
-            Self::Windowed => Some(16),
-            Self::Staged => None,
-        }
-    }
-
-    /// Whether the form's listing classes are sealed for every history
-    /// segment count, as the classes that list none are. Metal's forms
-    /// reserve threadgroup memory per segment, so theirs are. CUDA's reads
-    /// its rows' spans from a table of a few bytes a segment beside the
-    /// operand stages, and does nothing for a span that is empty: its
-    /// listing class is sealed for the most segments alone, and a launch
-    /// of fewer pads each row's spans with empty ones.
-    pub fn lists_every_segment_count(self) -> bool {
-        match self {
-            Self::Windowed => true,
-            Self::Staged => false,
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -562,6 +432,25 @@ impl TensorOperations {
             Self::Absent
         }
     }
+
+    /// Derive Metal tensor-operations availability directly from an
+    /// authoritative [`seismic::DeviceSpec`]: formed iff the target is Metal
+    /// MSL 4.0+ (Apple10+) advertising opaque cooperative matrix atoms.
+    pub fn from_device_spec(spec: &seismic::DeviceSpec) -> Self {
+        let forms = matches!(
+            spec.dialect_floor(),
+            seismic::DialectVersionFloor::MetalMsl {
+                gpu_family,
+                msl_major,
+                ..
+            } if gpu_family >= 10 && msl_major >= 4
+        ) && spec
+            .capabilities()
+            .matrix_atoms
+            .iter()
+            .any(|atom| atom.layout == seismic::MatrixLayoutTransparency::OpaqueCooperative);
+        Self::of(forms)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -588,234 +477,132 @@ pub struct ResourceBytes {
     pub scratch: u64,
 }
 
-/// A Seismic-derived physical family charge at startup. The engine chooses
-/// the slot counts; Seismic supplies every byte and every tensor layout
-/// within each slot. Each activation holds its own sync region of
-/// `sync_bytes` and the upload regions of `upload_regions` bytes each,
-/// allocated with it: one per graph run its lease keeps in flight at once,
-/// holding what that run writes. Output
-/// slots beyond `output_slots` are elastic run-time claims of
-/// `output_bytes` each. `workspace_bytes` is not part of `committed_bytes`:
-/// every family binds the device's one workspace arena, which the plan
-/// charges once at the largest family's workspace. Its activations, each a
-/// launch in flight, hold what `graphs` holds at their count of the
-/// device's graph budget (`seismic::LaunchGraphs::held`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct NativeGraphCharge {
-    pub workspace_bytes: u64,
-    pub sync_bytes: u64,
-    pub output_bytes: u64,
-    pub upload_regions: Vec<u64>,
-    pub mirrors_upload: bool,
+impl GraphSlots {
+    /// Each slot kind scales independently, including on split-memory devices.
+    pub(crate) fn added_demand(
+        self,
+        from: Self,
+        activation: crate::memory::ClaimDemand,
+        output: crate::memory::ClaimDemand,
+    ) -> Result<crate::memory::ClaimDemand, &'static str> {
+        let activations = self.activations.saturating_sub(from.activations);
+        let outputs = self.output.saturating_sub(from.output);
+        let bytes = |a, o| class_bytes(a, activations, o, outputs);
+        Ok(crate::memory::ClaimDemand {
+            device: bytes(activation.device, output.device)?,
+            upload: bytes(activation.upload, output.upload)?,
+            shared: bytes(activation.shared, output.shared)?,
+            staged: bytes(activation.staged, output.staged)?,
+            host: bytes(activation.host, output.host)?,
+        })
+    }
+}
+
+/// Independent storage lifetimes of a program. A decoder activation can
+/// have many backings, so the per-allocation limit applies to the largest
+/// individual tensor, never to their sum.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SlotCharge {
+    pub activation: crate::memory::ClaimDemand,
+    pub output: crate::memory::ClaimDemand,
+    largest_allocation: u64,
     pub activations: usize,
     pub output_slots: usize,
     pub committed_bytes: u64,
     pub graphs: seismic::LaunchGraphs,
 }
 
-/// A family's per-slot storage: scratch, sync region and output arena
-/// bytes, the bytes of each upload region of an activation, whether upload
-/// regions mirror to device-local VRAM, and what its launches' graphs hold.
-#[derive(Clone, Debug)]
-struct FamilyFootprint {
-    workspace_bytes: u64,
-    sync_bytes: u64,
-    output_bytes: u64,
-    upload_regions: Vec<u64>,
-    mirrors_upload: bool,
-    graphs: seismic::LaunchGraphs,
-}
-
-/// The upload regions of a family whose lease runs one graph at a time to
-/// completion: one that holds any of its runs' input.
-pub(crate) fn serial_upload_regions(upload_bytes: u64) -> Vec<u64> {
-    vec![upload_bytes]
-}
-
-impl FamilyFootprint {
-    /// A family whose lease runs one graph at a time to completion.
-    fn serial(family: &seismic::NativeGraphFamily) -> Self {
-        Self {
-            workspace_bytes: family.workspace_bytes(),
-            sync_bytes: family.sync_bytes(),
-            output_bytes: family.output_bytes(),
-            upload_regions: serial_upload_regions(family.upload_bytes()),
-            mirrors_upload: family.mirrors_upload(),
-            graphs: family.graphs(),
-        }
-    }
-}
-
-impl NativeGraphCharge {
-    /// The charge of a family whose lease runs one graph at a time to
-    /// completion: a launch is one run, in a submission of its own
-    /// (`seismic::NativeGraphFamily::new`), of one of its graphs, which hold
-    /// `graphs` (`seismic::LaunchGraphs::of`, as its sealed family's).
-    pub(crate) fn serial(
-        storage: seismic::NativeGraphStorageBytes,
+impl SlotCharge {
+    fn new(
+        activation: crate::memory::ClaimDemand,
+        output: crate::memory::ClaimDemand,
+        largest_allocation: u64,
         graphs: seismic::LaunchGraphs,
         slots: GraphSlots,
     ) -> Result<Self, String> {
-        Self::from_checked(storage, serial_upload_regions(storage.upload), slots, graphs)
-    }
-
-    /// The charge of a checked family whose launches' graphs hold `graphs`.
-    pub(crate) fn from_checked(
-        storage: seismic::NativeGraphStorageBytes,
-        upload_regions: Vec<u64>,
-        slots: GraphSlots,
-        graphs: seismic::LaunchGraphs,
-    ) -> Result<Self, String> {
-        Self::from_footprint(
-            FamilyFootprint {
-                workspace_bytes: storage.workspace,
-                sync_bytes: storage.sync,
-                output_bytes: storage.output,
-                upload_regions,
-                mirrors_upload: false,
-                graphs,
-            },
-            slots,
-        )
-    }
-
-    fn from_prepared(graphs: &PreparedTargetGraphs, slots: GraphSlots) -> Result<Self, String> {
-        Self::from_footprint(
-            FamilyFootprint {
-                workspace_bytes: graphs.workspace_bytes(),
-                sync_bytes: graphs.family().sync_bytes(),
-                output_bytes: graphs.output_bytes(),
-                upload_regions: graphs.upload_regions().to_vec(),
-                mirrors_upload: graphs.family().mirrors_upload(),
-                graphs: graphs.family().graphs(),
-            },
-            slots,
-        )
-    }
-
-    /// Runtime footprint of one activation's upload regions under
-    /// `self.mirrors_upload` (`seismic::UploadRegionFootprint`).
-    pub fn upload_footprint(&self) -> Result<seismic::UploadRegionFootprint, String> {
-        seismic::UploadRegionFootprint::of(&self.upload_regions, self.mirrors_upload)
-            .ok_or_else(|| "graph upload footprint overflows".to_owned())
-    }
-
-    /// Per-contract claim demand of one activation's sync region and upload
-    /// regions, matching runtime `UploadRegion` allocation.
-    pub fn activation_demand(&self) -> Result<crate::memory::ClaimDemand, String> {
-        let footprint = self.upload_footprint()?;
-        let device = self
-            .sync_bytes
-            .checked_add(footprint.device)
-            .ok_or("graph activation byte count overflows")?;
-        Ok(crate::memory::ClaimDemand {
-            device,
-            upload: footprint.upload,
-            ..Default::default()
-        })
-    }
-
-    /// Bytes of one activation's sync region and upload regions (including
-    /// mirrored VRAM copies when `self.mirrors_upload` is true).
-    pub fn activation_bytes(&self) -> u64 {
-        self.activation_demand()
-            .and_then(|demand| {
-                demand
-                    .checked_bytes()
-                    .ok_or_else(|| "graph activation byte count overflows".to_owned())
-            })
-            .expect("checked graph activation demand fits u64")
-    }
-
-    fn from_footprint(footprint: FamilyFootprint, slots: GraphSlots) -> Result<Self, String> {
-        let GraphSlots {
-            activations,
-            output: output_slots,
-        } = slots;
-        let count = |value: usize| u64::try_from(value).map_err(|_| "slot count exceeds u64");
-        let upload = seismic::UploadRegionFootprint::of(&footprint.upload_regions, footprint.mirrors_upload)
-            .and_then(seismic::UploadRegionFootprint::checked_total)
-            .ok_or("graph activation byte count overflows")?;
-        let per_activation = footprint
-            .sync_bytes
-            .checked_add(upload)
-            .ok_or("graph activation byte count overflows")?;
-        let committed_bytes = per_activation
-            .checked_mul(count(activations)?)
-            .and_then(|bytes| {
-                footprint
-                    .output_bytes
-                    .checked_mul(u64::try_from(output_slots).ok()?)
-                    .and_then(|outputs| bytes.checked_add(outputs))
-            })
-            .ok_or("graph charge overflows")?;
+        let committed_bytes = slots
+            .added_demand(GraphSlots::default(), activation, output)?
+            .checked_bytes()
+            .ok_or("program storage byte count overflows")?;
         Ok(Self {
-            workspace_bytes: footprint.workspace_bytes,
-            sync_bytes: footprint.sync_bytes,
-            output_bytes: footprint.output_bytes,
-            upload_regions: footprint.upload_regions,
-            mirrors_upload: footprint.mirrors_upload,
-            activations,
-            output_slots,
+            activation,
+            output,
+            largest_allocation,
+            activations: slots.activations,
+            output_slots: slots.output,
             committed_bytes,
-            graphs: footprint.graphs,
+            graphs,
         })
     }
-}
 
-impl NativeGraphCharge {
-    /// Largest single device/upload allocation owned by one activation or
-    /// output slot of this graph family (excluding the shared workspace arena):
-    /// sync buffer, output slot buffer, or any individual upload region.
-    pub fn largest_slot_allocation(&self) -> u64 {
-        let upload = self.upload_regions.iter().copied().max().unwrap_or(0);
-        self.sync_bytes.max(self.output_bytes).max(upload)
-    }
-
-    /// Return a copy of this charge evaluated under `mirrors_upload` from the
-    /// single runtime footprint authority.
-    pub(crate) fn with_mirrors_upload(&self, mirrors_upload: bool) -> Result<Self, String> {
-        Self::from_footprint(
-            FamilyFootprint {
-                workspace_bytes: self.workspace_bytes,
-                sync_bytes: self.sync_bytes,
-                output_bytes: self.output_bytes,
-                upload_regions: self.upload_regions.clone(),
-                mirrors_upload,
-                graphs: self.graphs.clone(),
-            },
-            GraphSlots {
-                activations: self.activations,
-                output: self.output_slots,
-            },
+    fn program(
+        storage: crate::ProgramStorage,
+        graphs: seismic::LaunchGraphs,
+        slots: GraphSlots,
+        outputs: crate::resources::Outputs,
+    ) -> Result<Self, String> {
+        Self::new(
+            storage.activation_demand(),
+            storage.output_demand(outputs),
+            storage.workspace.max(storage.upload).max(storage.output),
+            graphs,
+            slots,
         )
     }
 
-    /// Per-contract claim demand of growing the family's slots from `from` to
-    /// `to`, paired with the added graphs in the device's graph budget.
+    pub(crate) fn serial(
+        storage: crate::ProgramStorage,
+        graphs: seismic::LaunchGraphs,
+        slots: GraphSlots,
+    ) -> Result<Self, String> {
+        Self::program(storage, graphs, slots, crate::resources::Outputs::Device)
+    }
+
+    pub(crate) fn head(
+        storage: crate::ProgramStorage,
+        graphs: seismic::LaunchGraphs,
+        slots: GraphSlots,
+    ) -> Result<Self, String> {
+        Self::program(storage, graphs, slots, crate::resources::Outputs::Host)
+    }
+
+    pub(crate) fn slots(&self) -> GraphSlots {
+        GraphSlots { activations: self.activations, output: self.output_slots }
+    }
+
+    pub(crate) fn admits(
+        &self,
+        storage: crate::ProgramStorage,
+        outputs: crate::resources::Outputs,
+    ) -> bool {
+        self.activation == storage.activation_demand() && self.output == storage.output_demand(outputs)
+    }
+
+    pub fn largest_slot_allocation(&self) -> u64 {
+        self.largest_allocation
+    }
+
+    fn rank_demand(&self, max_allocation: u64) -> Result<crate::memory::ClaimDemand, String> {
+        let largest = self.largest_slot_allocation();
+        if largest > max_allocation {
+            return Err(format!(
+                "decoder backing requires {largest} bytes, exceeding the rank allocation limit of {max_allocation} bytes"
+            ));
+        }
+        self.startup_demand()
+    }
+
+    pub(crate) fn startup_demand(&self) -> Result<crate::memory::ClaimDemand, String> {
+        Ok(self.slots().added_demand(GraphSlots::default(), self.activation, self.output)?)
+    }
+
+    /// Storage and recorded graphs added by a concurrency increase.
     pub(crate) fn growth_demand(
         &self,
         from: GraphSlots,
         to: GraphSlots,
     ) -> Result<(crate::memory::ClaimDemand, seismic::GraphCensus), String> {
-        let count = |value: usize| u64::try_from(value).map_err(|_| "a graph pool's bytes overflow");
-        let added_activations = count(to.activations.saturating_sub(from.activations))?;
-        let added_outputs = count(to.output.saturating_sub(from.output))?;
-        let per_activation = self.activation_demand()?;
-        let device = per_activation
-            .device
-            .checked_mul(added_activations)
-            .and_then(|acts| self.output_bytes.checked_mul(added_outputs)?.checked_add(acts))
-            .ok_or("a graph pool's bytes overflow")?;
-        let upload = per_activation
-            .upload
-            .checked_mul(added_activations)
-            .ok_or("a graph pool's bytes overflow")?;
-        let demand = crate::memory::ClaimDemand {
-            device,
-            upload,
-            ..Default::default()
-        };
+        let demand = to.added_demand(from, self.activation, self.output)?;
         let decode = u64::try_from(self.activations).ok();
         let held = |activations: usize| {
             u64::try_from(activations)
@@ -830,19 +617,7 @@ impl NativeGraphCharge {
         Ok((demand, graphs))
     }
 
-    /// What growing the family's slots from `from` to `to` allocates
-    /// ([`class_bytes`] of the slots beyond `from`) and adds to the device's
-    /// graph budget: its hold at `to`'s activations beyond its hold at
-    /// `from`'s, each a launch in flight (`seismic::LaunchGraphs::held`).
-    /// What a pool of it allocates and records as it grows
-    /// (`NativeGraphPool::hold_bytes`, `hold_graphs`).
-    pub(crate) fn growth(&self, from: GraphSlots, to: GraphSlots) -> Result<(u64, seismic::GraphCensus), String> {
-        let (demand, graphs) = self.growth_demand(from, to)?;
-        let bytes = demand
-            .checked_bytes()
-            .ok_or("a graph pool's bytes overflow")?;
-        Ok((bytes, graphs))
-    }
+
 }
 
 /// The bytes of `activations` activations of `activation_bytes` and
@@ -865,7 +640,7 @@ pub(crate) fn graph_demand(
     budget: seismic::GraphCensus,
     more: seismic::GraphCensus,
 ) -> Result<crate::memory::ClaimDemand, String> {
-    let priced = |census| cost.bytes(census).ok_or_else(|| "a graph budget's memory overflows".to_owned());
+    let priced = |census| cost.reservation(census).ok_or_else(|| "a graph budget's memory overflows".to_owned());
     let grown = budget.plus(more).ok_or("a graph budget overflows")?;
     let bytes = priced(grown)?.beyond(priced(budget)?);
     Ok(crate::memory::ClaimDemand { device: bytes.device, upload: bytes.upload, ..Default::default() })
@@ -873,9 +648,9 @@ pub(crate) fn graph_demand(
 
 /// What the startup activations of `charges` hold of their device's graph
 /// budget: each family's graphs at its activations, each a launch in
-/// flight (`NativeGraphCharge::graphs`), whatever places or classes they
+/// flight (`SlotCharge::graphs`), whatever places or classes they
 /// run.
-pub(crate) fn startup_graphs(charges: &[&NativeGraphCharge]) -> Result<seismic::GraphCensus, String> {
+pub(crate) fn startup_graphs(charges: &[&SlotCharge]) -> Result<seismic::GraphCensus, String> {
     charges.iter().try_fold(seismic::GraphCensus::default(), |census, charge| {
         u64::try_from(charge.activations)
             .ok()
@@ -885,25 +660,23 @@ pub(crate) fn startup_graphs(charges: &[&NativeGraphCharge]) -> Result<seismic::
     })
 }
 
-/// The device's one workspace arena: the largest workspace of the `charges`
-/// that hold activations from startup. A family that holds none (vision)
-/// claims its own workspace with its first activation, so an image's
-/// workspace never enlarges what every load holds.
-pub(crate) fn arena_bytes(charges: &[&NativeGraphCharge]) -> u64 {
-    charges
-        .iter()
-        .filter(|charge| charge.activations != 0)
-        .map(|charge| charge.workspace_bytes)
-        .max()
-        .unwrap_or(0)
+pub(crate) fn startup_demand<'a>(
+    charges: impl IntoIterator<Item = &'a SlotCharge>,
+) -> Result<crate::memory::ClaimDemand, String> {
+    charges.into_iter().try_fold(
+        crate::memory::ClaimDemand::default(),
+        |total, charge| {
+            total.checked_plus(charge.startup_demand()?)
+                .ok_or_else(|| "program storage byte count overflows".to_owned())
+        },
+    )
 }
 
-/// Every graph byte a load commits: the workspace arena, and each family's
-/// activations and outputs.
-pub(crate) fn graph_scratch_bytes(charges: &[&NativeGraphCharge]) -> Result<u64, String> {
+/// All storage committed at startup for program activations and outputs.
+pub(crate) fn graph_scratch_bytes(charges: &[&SlotCharge]) -> Result<u64, String> {
     charges
         .iter()
-        .try_fold(arena_bytes(charges), |bytes, charge| {
+        .try_fold(0u64, |bytes, charge| {
             bytes.checked_add(charge.committed_bytes)
         })
         .ok_or_else(|| "graph scratch byte count overflows".into())
@@ -958,7 +731,7 @@ pub struct StateStorePlan {
     pub recurrent_bank_bytes: u64,
     pub zero_seed_bytes: u64,
     pub recurrent_pool_bytes: u64,
-    /// The bytes of a granule of the state's history pool ([`state_granule`]):
+    /// The bytes of a granule of the state's history pool ([`history_granule_parts`]):
     /// each history slab takes one, and holds as many whole pages as fit it.
     pub granule: u64,
     /// The state history pool's block of those granules (`seismic::block_bytes`),
@@ -1018,37 +791,6 @@ pub struct LayerHistory<'a> {
 }
 
 impl HistoryStorePlan {
-    /// The most history row tiles (`SLAB_ROW_TILE` rows) the rows of one
-    /// launch of `slots` requests see: each request's history lies in at most
-    /// `span_limit` pages. The bound a launch's per-call storage of history
-    /// rows is sized by, whatever the reservation `rows`.
-    pub fn launch_tiles(&self, slots: u64) -> Result<u64, String> {
-        let page_tiles = u64::from(self.page_rows) / magnitude_state::SLAB_ROW_TILE as u64;
-        u64::try_from(self.span_limit)
-            .ok()
-            .and_then(|spans| spans.checked_mul(page_tiles))
-            .and_then(|tiles| tiles.checked_mul(slots))
-            .ok_or_else(|| "launch history tile count overflows".into())
-    }
-
-    /// The tile counts of the graph classes that list a launch's history
-    /// row tiles for `form`, ascending: powers of two from the form's
-    /// smallest class ([`DecodedHistoryForm::smallest_listing_tiles`]),
-    /// then one request's worth (`launch_tiles(1)`). A launch takes the
-    /// smallest that holds the tiles its rows see, so a form that attends
-    /// the listed rows a part at a time dispatches at most twice the parts
-    /// the launch needs.
-    pub fn listed_tile_classes(&self, form: DecodedHistoryForm) -> Result<Vec<u64>, String> {
-        let most = self.launch_tiles(1)?;
-        let mut classes = std::iter::successors(form.smallest_listing_tiles(), |tiles| {
-            tiles.checked_mul(2)
-        })
-            .take_while(|tiles| *tiles < most)
-            .collect::<Vec<_>>();
-        classes.push(most);
-        Ok(classes)
-    }
-
     fn trace(&self) -> HistoryDomainTrace {
         HistoryDomainTrace {
             kind: self.kind,
@@ -1332,14 +1074,34 @@ impl StateStorePlan {
             .ok_or_else(|| "initial state charge overflows".into())
     }
 
+    /// Each individual address-table allocation `StateStore::new` makes:
+    /// the recurrent banks' table (if any) and every stored history domain's
+    /// table. Callers claiming device memory must round each allocation
+    /// independently (e.g. Metal's 16 KiB `mapped_buffer` granularity) rather
+    /// than rounding only their sum.
+    pub fn table_allocations(&self) -> Result<Vec<u64>, String> {
+        let mut allocs = Vec::with_capacity(self.domains.len() + 1);
+        if let Some(layout) = self.bank_slab_layout()? {
+            if layout.address_table_bytes > 0 {
+                allocs.push(layout.address_table_bytes);
+            }
+        }
+        for domain in &self.domains {
+            let bytes = domain.slab_layout()?.address_table_bytes;
+            if bytes > 0 {
+                allocs.push(bytes);
+            }
+        }
+        Ok(allocs)
+    }
+
     /// The address tables `StateStore::new` allocates: every stored
     /// domain's and the banks'. They lie outside the pool
     /// (`memory::ledger::CommittedKind::StateTables`).
     pub fn table_bytes(&self) -> Result<u64, String> {
-        let banks = self.bank_slab_layout()?.map_or(0, |layout| layout.address_table_bytes);
-        self.domains.iter().try_fold(banks, |total, domain| {
+        self.table_allocations()?.into_iter().try_fold(0u64, |total, bytes| {
             total
-                .checked_add(domain.slab_layout()?.address_table_bytes)
+                .checked_add(bytes)
                 .ok_or_else(|| "state table charge overflows".into())
         })
     }
@@ -1485,17 +1247,10 @@ pub struct ResourcePlan {
     retained_entry_bytes: u64,
     request_slot_bytes: u64,
     bytes: ResourceBytes,
-    target_graph: NativeGraphCharge,
-    /// Target elastic prefill workspace arena required at this plan's pass
-    /// (`0` when covered by the shared startup workspace arena). Included in
-    /// [`Self::largest_single_allocation`] so `ExecutionPlanDraft::admit`
-    /// enforces the exact same single-allocation invariant as `MemoryBudget::fit`.
-    target_prefill_arena_bytes: u64,
-    target_readout_graph: NativeGraphCharge,
-    target_readout_chunk_graph: NativeGraphCharge,
-    head_graph: Option<NativeGraphCharge>,
-    vision_graph: Option<NativeGraphCharge>,
-    state_graph: NativeGraphCharge,
+    target_graph: SlotCharge,
+    head_graph: Option<SlotCharge>,
+    vision_graph: Option<SlotCharge>,
+    state_graph: SlotCharge,
 }
 
 impl ResourcePlan {
@@ -1512,6 +1267,18 @@ impl ResourcePlan {
     pub fn head_state(&self) -> Option<&StateStorePlan> {
         self.head_state.as_ref()
     }
+    /// Every individual address-table allocation across target and optional
+    /// head state stores.
+    pub fn table_allocations(&self) -> Result<Vec<u64>, String> {
+        enumerate_table_allocations(&self.target_state, self.head_state.as_ref())
+    }
+    /// Physical device bytes required to claim all target + optional head
+    /// state address tables on `device` (pricing each allocation independently).
+    pub fn table_claim_bytes_for_device(&self, device: &seismic::Device) -> Result<u64, String> {
+        price_table_allocations(device.info(), &self.table_allocations()?, |bytes| {
+            device.backing_bytes_for_allocation(bytes)
+        })
+    }
     pub fn retained_entry_bytes(&self) -> u64 {
         self.retained_entry_bytes
     }
@@ -1525,11 +1292,9 @@ impl ResourcePlan {
     }
 
     /// Every family's charge.
-    fn graph_charges(&self) -> Vec<&NativeGraphCharge> {
+    fn graph_charges(&self) -> Vec<&SlotCharge> {
         [
             Some(&self.target_graph),
-            Some(&self.target_readout_graph),
-            Some(&self.target_readout_chunk_graph),
             self.head_graph.as_ref(),
             self.vision_graph.as_ref(),
             Some(&self.state_graph),
@@ -1539,19 +1304,9 @@ impl ResourcePlan {
         .collect()
     }
 
-    /// The device's one workspace arena, which every family binds.
-    pub fn arena_bytes(&self) -> u64 {
-        arena_bytes(&self.graph_charges())
-    }
-
-    /// Largest single device/upload allocation required by this resource plan's
-    /// workspace arenas (shared startup arena, elastic target prefill arena,
-    /// and standalone vision arena), graph slots/regions, and state stores.
+    /// Largest individual backing of any program or state store.
     pub fn largest_single_allocation(&self) -> Result<u64, String> {
-        let mut largest = self.arena_bytes().max(self.target_prefill_arena_bytes);
-        if let Some(vision) = &self.vision_graph {
-            largest = largest.max(vision.workspace_bytes);
-        }
+        let mut largest = 0u64;
         for charge in self.graph_charges() {
             largest = largest.max(charge.largest_slot_allocation());
         }
@@ -1562,31 +1317,9 @@ impl ResourcePlan {
         Ok(largest)
     }
 
-    /// Per-contract claim demand for every startup graph scratch allocation
-    /// (`self.bytes().scratch`), separating pinned `Contract::Upload` regions
-    /// (`upload`) from `Contract::DeviceOnly` storage (`device`, including
-    /// mirrored upload VRAM copies on discrete CUDA).
+    /// Storage by physical contract, including host-readable outputs.
     pub fn scratch_demand(&self) -> Result<crate::memory::ClaimDemand, String> {
-        let mut total = crate::memory::ClaimDemand {
-            device: self.arena_bytes(),
-            ..Default::default()
-        };
-        for charge in self.graph_charges() {
-            let (growth, _) = charge.growth_demand(
-                GraphSlots {
-                    activations: 0,
-                    output: 0,
-                },
-                GraphSlots {
-                    activations: charge.activations,
-                    output: charge.output_slots,
-                },
-            )?;
-            total = total
-                .checked_plus(growth)
-                .ok_or_else(|| "graph scratch byte count overflows".to_owned())?;
-        }
-        Ok(total)
+        startup_demand(self.graph_charges())
     }
 
     /// Startup recorded-graph demand on a device of `graph_cost`: the device
@@ -1598,97 +1331,7 @@ impl ResourcePlan {
         graph_cost: seismic::GraphCost,
     ) -> Result<crate::memory::ClaimDemand, String> {
         let census = startup_graphs(&self.graph_charges())?;
-        let bytes = graph_cost
-            .bytes(census)
-            .ok_or_else(|| "the startup graphs' memory overflows".to_owned())?;
-        Ok(crate::memory::ClaimDemand {
-            device: bytes.device,
-            upload: bytes.upload,
-            ..crate::memory::ClaimDemand::default()
-        })
-    }
-
-    /// Recorded-graph [`seismic::GraphCensus`] budget for one rank of a sharded
-    /// multi-GPU load across all layers of `decoder`: concurrent row-class
-    /// `SlotGraphs`, whole-step decode `WholeStepGraphHold`s, and one
-    /// `CachedWholePrefill` multi-lane DAG (`1×M` or `2×M/2`).
-    pub fn sharded_recorded_graph_census(
-        decoder: &magnitude_family_contracts::Decoder,
-    ) -> Result<seismic::GraphCensus, String> {
-        const ROW_CLASSES: u64 = 3;
-        const DECODE_WHOLE_STEP_CLASSES: u64 = 2;
-        const DECODE_WHOLE_STEP_VARIANTS: u64 = 2;
-        const ARGUMENT_BYTES_PER_LAUNCH: u64 = 128;
-        const LARGEST_ARGUMENT_BYTES: u64 = 256;
-
-        let sublayers: u64 = decoder
-            .blocks
-            .iter()
-            .map(|b| u64::try_from(b.sublayers.len().max(1)).unwrap_or(u64::MAX))
-            .try_fold(0u64, u64::checked_add)
-            .ok_or_else(|| "sharded sublayer count overflows".to_owned())?
-            .max(1);
-
-        let slot_graphs = sublayers
-            .checked_mul(2)
-            .and_then(|n| n.checked_add(8))
-            .and_then(|per_class| per_class.checked_mul(ROW_CLASSES))
-            .ok_or_else(|| "sharded slot graph count overflows".to_owned())?;
-        let slot_launches = sublayers
-            .checked_mul(20)
-            .and_then(|n| n.checked_add(16))
-            .and_then(|per_class| per_class.checked_mul(ROW_CLASSES))
-            .ok_or_else(|| "sharded slot launch count overflows".to_owned())?;
-
-        let decode_ws_graphs = DECODE_WHOLE_STEP_CLASSES * DECODE_WHOLE_STEP_VARIANTS;
-        let decode_ws_launches = sublayers
-            .checked_mul(24)
-            .and_then(|n| n.checked_add(16))
-            .and_then(|per_graph| per_graph.checked_mul(decode_ws_graphs))
-            .ok_or_else(|| "sharded whole-step decode launch count overflows".to_owned())?;
-
-        let prefill_dag_graphs = 1u64;
-        let prefill_dag_launches = sublayers
-            .checked_mul(68)
-            .and_then(|n| n.checked_add(64))
-            .ok_or_else(|| "sharded whole-step prefill launch count overflows".to_owned())?;
-
-        let graphs = slot_graphs
-            .checked_add(decode_ws_graphs)
-            .and_then(|n| n.checked_add(prefill_dag_graphs))
-            .ok_or_else(|| "sharded total graph count overflows".to_owned())?;
-        let launches = slot_launches
-            .checked_add(decode_ws_launches)
-            .and_then(|n| n.checked_add(prefill_dag_launches))
-            .ok_or_else(|| "sharded total launch count overflows".to_owned())?;
-        let arguments = launches
-            .checked_mul(ARGUMENT_BYTES_PER_LAUNCH)
-            .ok_or_else(|| "sharded graph argument bytes overflow".to_owned())?;
-
-        Ok(seismic::GraphCensus {
-            graphs,
-            launches,
-            arguments,
-            largest: LARGEST_ARGUMENT_BYTES,
-        })
-    }
-
-    /// Recorded-graph VRAM/upload demand on a sharded rank of `graph_cost`
-    /// (`0` for [`seismic::GraphCost::None`]), reserved before elastic
-    /// `ExpertBank` sizing so bank slots never starve CUDA/Vulkan graphs.
-    pub fn sharded_recorded_graph_demand(
-        decoder: &magnitude_family_contracts::Decoder,
-        graph_cost: seismic::GraphCost,
-    ) -> Result<crate::memory::ClaimDemand, String> {
-        let census = Self::sharded_recorded_graph_census(decoder)?;
-        let bytes = graph_cost
-            .bytes(census)
-            .ok_or_else(|| "the sharded rank graphs' memory overflows".to_owned())?;
-        Ok(crate::memory::ClaimDemand {
-            device: bytes.device,
-            upload: bytes.upload,
-            ..crate::memory::ClaimDemand::default()
-        })
+        graph_demand(graph_cost, seismic::GraphCensus::default(), census)
     }
 
     /// The plan, its pooled charge checked against Seismic's footprints. Whether the load fits
@@ -1706,39 +1349,22 @@ impl ResourcePlan {
         Ok(self)
     }
 
-    pub fn target_graph(&self) -> &NativeGraphCharge {
+    pub fn target_graph(&self) -> &SlotCharge {
         &self.target_graph
     }
-    pub fn target_readout_graph(&self) -> &NativeGraphCharge {
-        &self.target_readout_graph
-    }
-    /// The chunk readout family's charge (`PreparedTargetReadoutGraphs::chunk_family`).
-    pub fn target_readout_chunk_graph(&self) -> &NativeGraphCharge {
-        &self.target_readout_chunk_graph
-    }
-    pub fn head_graph(&self) -> Option<&NativeGraphCharge> {
+    pub fn head_graph(&self) -> Option<&SlotCharge> {
         self.head_graph.as_ref()
     }
-    pub fn vision_graph(&self) -> Option<&NativeGraphCharge> {
+    pub fn vision_graph(&self) -> Option<&SlotCharge> {
         self.vision_graph.as_ref()
     }
-    pub fn state_graph(&self) -> &NativeGraphCharge {
+    pub fn state_graph(&self) -> &SlotCharge {
         &self.state_graph
     }
 
     #[cfg(any(test, feature = "fixtures"))]
     pub fn with_vision_weights_for_test(state: StateResourcePlan, vision_weights: u64) -> Self {
-        let empty_graph = NativeGraphCharge {
-            workspace_bytes: 0,
-            sync_bytes: 0,
-            output_bytes: 0,
-            upload_regions: Vec::new(),
-            mirrors_upload: false,
-            activations: 1,
-            output_slots: 1,
-            committed_bytes: 0,
-            graphs: seismic::LaunchGraphs::default(),
-        };
+        let empty_graph = SlotCharge { activations: 1, output_slots: 1, ..Default::default() };
         Self {
             domain_capacity_bytes: state.capacity_bytes.domain_bytes,
             capacity: state.capacity,
@@ -1756,9 +1382,6 @@ impl ResourcePlan {
                 scratch: 0,
             },
             target_graph: empty_graph.clone(),
-            target_prefill_arena_bytes: 0,
-            target_readout_graph: empty_graph.clone(),
-            target_readout_chunk_graph: empty_graph.clone(),
             head_graph: None,
             vision_graph: None,
             state_graph: empty_graph,
@@ -1768,7 +1391,11 @@ impl ResourcePlan {
     #[cfg(test)]
     pub(crate) fn for_test_arena(state: StateResourcePlan, arena_bytes: u64) -> Self {
         let mut plan = Self::with_vision_weights_for_test(state, 0);
-        plan.target_graph.workspace_bytes = arena_bytes;
+        plan.target_graph = SlotCharge::serial(
+            crate::ProgramStorage { workspace: arena_bytes, ..Default::default() },
+            Default::default(),
+            GraphSlots { activations: 1, output: 0 },
+        ).unwrap();
         plan.bytes.scratch = arena_bytes;
         plan
     }
@@ -1787,7 +1414,6 @@ pub struct ResourcePlanner;
 pub struct StateResourcePlan {
     definition: ModelDefinition,
     load: ModelLoadPlan,
-    codec: KvCodec,
     limits: ResourceLimits,
     capacity_bytes: ResourceCapacity,
     capacity: StateCapacityPlan,
@@ -1800,6 +1426,49 @@ pub struct StateResourcePlan {
 }
 
 impl StateResourcePlan {
+    pub(crate) fn target_graph_capture(&self, rows: usize) -> bool {
+        self.load.target_graph_capture(rows, self.limits)
+    }
+
+    /// A rank's declared decoder slots, with its own readout geometry.
+    /// The live allocator can elide intermediates once regions are fused.
+    pub(crate) fn rank_workspace(
+        &self,
+        decoder: &magnitude_family_contracts::Decoder,
+        target: &super::TargetProgramPlan,
+        device: &seismic::Device,
+    ) -> Result<crate::memory::ClaimDemand, String> {
+        decoder_charge(decoder, &self.load, target, self, self.limits, Some(device))?
+            .rank_demand(device.info().limits().max_allocation.bytes())
+    }
+
+    /// Peak `(activation, output, largest_allocation)` storage for each sealed
+    /// row count up to `self.limits.max_launch_rows` at `max_segments` across
+    /// every admitted [`crate::Demand`], backed by
+    /// [`crate::programs::decoder::bind::target_plan_storage`].
+    pub(crate) fn decoder_row_storage_projection(
+        &self,
+        decoder: &magnitude_family_contracts::Decoder,
+        plan: &super::TargetProgramPlan,
+        streamed_embedding: bool,
+        device: Option<&seismic::Device>,
+    ) -> Result<
+        std::collections::BTreeMap<
+            usize,
+            (crate::memory::ClaimDemand, crate::memory::ClaimDemand, u64),
+        >,
+        String,
+    > {
+        decoder_row_storage_projection(
+            decoder,
+            plan,
+            self,
+            self.limits,
+            streamed_embedding,
+            device,
+        )
+    }
+
     pub fn limits(&self) -> ResourceLimits {
         self.limits
     }
@@ -1816,37 +1485,6 @@ impl StateResourcePlan {
         Ok(target.max(head))
     }
 
-    /// Whether the planned device forms Metal tensor operations
-    /// (`ResourceCapacity::tensor_operations`, which its opened device must
-    /// confirm).
-    pub fn tensor_operations(&self) -> bool {
-        self.capacity_bytes.tensor_operations == TensorOperations::Formed
-    }
-
-    /// Whether prefill attention graphs of `head_width`-column heads over
-    /// this plan's history come in classes that list the history row tiles
-    /// their launch's rows see, beside the class that lists none: where the
-    /// planned device has a form of the affine prefill entry that reads
-    /// history decoded for the call ([`reads_decoded_history`]).
-    pub fn lists_history_tiles(&self, backend: BackendName, head_width: u64, selected: bool) -> bool {
-        self.decoded_history_form(backend, head_width, selected).is_some()
-    }
-
-    /// The form of the affine prefill entry that reads this plan's history
-    /// decoded for `head_width`-column heads on the planned device of
-    /// `backend`: what the listing classes of such a block's graphs follow
-    /// ([`HistoryStorePlan::listed_tile_classes`]). None where the graphs
-    /// list no tiles.
-    pub fn decoded_history_form(
-        &self,
-        backend: BackendName,
-        head_width: u64,
-        selected: bool,
-    ) -> Option<DecodedHistoryForm> {
-        DecodedHistoryForm::of(backend, self.tensor_operations(), head_width, selected)
-            .filter(|_| self.codec == KvCodec::AffineK8V4)
-    }
-
     pub fn capacity(&self) -> StateCapacityPlan {
         self.capacity
     }
@@ -1857,6 +1495,56 @@ impl StateResourcePlan {
     /// fixed address tables.
     pub fn startup_state_bytes(&self) -> Result<u64, String> {
         startup_state_bytes(self.history_bytes, self.recurrent_banks_bytes)
+    }
+
+    /// Every individual address-table allocation across target and optional
+    /// head state stores.
+    pub fn table_allocations(&self) -> Result<Vec<u64>, String> {
+        enumerate_table_allocations(&self.target_state, self.head_state.as_ref())
+    }
+
+    /// Physical device bytes required to claim all target + optional head
+    /// state address tables, pricing each individual allocation independently
+    /// with `backing_bytes` (e.g. Metal's 16 KiB `mapped_buffer` granularity)
+    /// and checking against `device_claim_bytes_for_allocations`.
+    pub fn table_claim_bytes_for(
+        &self,
+        executor: &seismic::Executor,
+        backing_bytes: impl Fn(u64) -> u64,
+    ) -> Result<u64, String> {
+        price_table_allocations(executor, &self.table_allocations()?, backing_bytes)
+    }
+
+    /// Physical device bytes required to claim all target + optional head
+    /// state address tables on `device`.
+    pub fn table_claim_bytes_for_device(&self, device: &seismic::Device) -> Result<u64, String> {
+        self.table_claim_bytes_for(device.info(), |bytes| {
+            device.backing_bytes_for_allocation(bytes)
+        })
+    }
+
+    /// Startup state bytes with logical address tables replaced by their
+    /// device-priced per-allocation claim exactly once (delta over
+    /// [`Self::startup_state_bytes`] is strictly the per-table rounding
+    /// overhead, never double-counting tables).
+    pub fn startup_state_bytes_for(
+        &self,
+        executor: &seismic::Executor,
+        backing_bytes: impl Fn(u64) -> u64,
+    ) -> Result<u64, String> {
+        startup_state_bytes_with_priced_tables(
+            self.startup_state_bytes()?,
+            executor,
+            &self.table_allocations()?,
+            backing_bytes,
+        )
+    }
+
+    /// Startup state bytes priced for `device` (see [`Self::startup_state_bytes_for`]).
+    pub fn startup_state_bytes_for_device(&self, device: &seismic::Device) -> Result<u64, String> {
+        self.startup_state_bytes_for(device.info(), |bytes| {
+            device.backing_bytes_for_allocation(bytes)
+        })
     }
 
     /// The load's opening request-slot reservation (`CommittedKind::RequestSlot`),
@@ -2204,8 +1892,9 @@ impl ResourcePlanner {
         //   at runtime by `workload_state_bytes` and `CacheKind::Prefix`
         //   eviction), so dividing by `full_context_kv` would truncate to 0
         //   when admitted under tight live RAM and silently disable prefix
-        //   caching. Size the entry bound from the minimum prefix hit (64 rows
-        //   plus window rows) and always admit at least `CONVERSATION_CHECKPOINTS`.
+        //   caching. One new terminal row plus its window is the minimum
+        //   physical state of an additional checkpoint. Reserve indices
+        //   for at least `CONVERSATION_CHECKPOINTS`.
         let retention_entries = if retained_entry_bytes == 0 {
             0
         } else if recurrent_bank_bytes != 0 {
@@ -2221,10 +1910,8 @@ impl ResourcePlanner {
                 .unwrap_or(usize::MAX)
                 .max(1)
         } else {
-            let min_prefix_rows = context_limit.clamp(1, 64);
             let min_prefix_bytes = checkpoint_history_row_bytes
-                .checked_mul(min_prefix_rows)
-                .and_then(|bytes| bytes.checked_add(checkpoint_window_bytes))
+                .checked_add(checkpoint_window_bytes)
                 .ok_or("minimum prefix state byte count overflow")?
                 .max(1);
             usize::try_from(capacity_bytes.domain_bytes / min_prefix_bytes)
@@ -2401,7 +2088,6 @@ impl ResourcePlanner {
         Ok(StateResourcePlan {
             definition: definition.clone(),
             load: load.clone(),
-            codec,
             limits,
             capacity_bytes,
             capacity: planned.capacity,
@@ -2486,12 +2172,10 @@ impl ResourcePlanner {
             seeded_banks,
         )?;
         let target_largest = planned.target_state.largest_single_allocation()?;
-        let head_largest = planned
-            .head_state
-            .as_ref()
-            .map(StateStorePlan::largest_single_allocation)
-            .transpose()?
-            .unwrap_or(0);
+        let head_largest = match &planned.head_state {
+            Some(head) => head.largest_single_allocation()?,
+            None => 0,
+        };
         Ok((
             (
                 planned.capacity.workload_state_bytes,
@@ -2591,53 +2275,23 @@ impl ResourcePlanner {
 
     pub fn plan_with_state(
         state: StateResourcePlan,
-        target_graphs: &PreparedTargetGraphs,
-        target_readout_graphs: &PreparedTargetReadoutGraphs,
+        target: &super::TargetProgramPlan,
         head_graphs: Option<&PreparedDrafterGraphs>,
         vision_graphs: Option<&PreparedVisionGraphs>,
-        state_graphs: &PreparedStateCopyGraphs,
+        state_copies: &PreparedStateCopies,
     ) -> Result<ResourcePlan, String> {
         let load = &state.load;
         let limits = state.limits;
         let slots = limits.startup_slots(load.chains_front());
-        let target_graph = NativeGraphCharge::from_prepared(target_graphs, slots.target)?;
-        let target_readout_graph = NativeGraphCharge::from_footprint(
-            FamilyFootprint::serial(target_readout_graphs.family()),
-            slots.readout,
-        )?;
-        // A prompt chunk's readout slots beyond the floor's: none until a
-        // group's class is held (`ExecutorDomain::open_group`).
-        let target_readout_chunk_graph = NativeGraphCharge::from_footprint(
-            FamilyFootprint::serial(target_readout_graphs.chunk_family()),
-            GraphSlots {
-                activations: 0,
-                output: 0,
-            },
-        )?;
-        let head_graph = head_graphs
-            .map(|graphs| {
-                NativeGraphCharge::from_footprint(
-                    FamilyFootprint::serial(graphs.family()),
-                    slots.head,
-                )
-            })
-            .transpose()?;
-        let vision_graph = vision_graphs
-            .map(|graphs| {
-                NativeGraphCharge::from_footprint(
-                    FamilyFootprint::serial(graphs.family()),
-                    slots.vision,
-                )
-            })
-            .transpose()?;
-        let state_graph = NativeGraphCharge::from_footprint(
-            FamilyFootprint::serial(state_graphs.family()),
-            slots.state,
-        )?;
+        // The decoder owns typed storage under each pinned generation.
+        // Target and readout reserve concurrency only.
+        let target_graph = target_charge(&state.definition, load, target, &state, limits)?;
+        let program = |storage, slots| SlotCharge::serial(storage, seismic::LaunchGraphs::default(), slots);
+        let head_graph = head_graphs.map(|head| SlotCharge::head(head.storage(), Default::default(), slots.head)).transpose()?;
+        let vision_graph = vision_graphs.map(|vision| program(vision.storage(), slots.vision)).transpose()?;
+        let state_graph = program(state_copies.storage(), slots.state)?;
         let charges = [
             Some(&target_graph),
-            Some(&target_readout_graph),
-            Some(&target_readout_chunk_graph),
             head_graph.as_ref(),
             vision_graph.as_ref(),
             Some(&state_graph),
@@ -2659,12 +2313,10 @@ impl ResourcePlanner {
         if std::env::var_os("MAGNITUDE_TRACE_RESOURCES").is_some() {
             let capacity_bytes = state.capacity_bytes;
             let required = bytes.total()?;
-            let qualification_peak_bytes = crate::AttestedPrograms::qualification_peak_bytes(load)?;
             eprintln!(
-                "resource plan domain_capacity={} required={} qualification_peak={} weights=[{},{},{}] history={} recurrent_banks={} prepared_programs={} scratch={} graph=[target:{},readout:{},head:{},vision:{},state:{}]",
+                "resource plan domain_capacity={} required={} weights=[{},{},{}] history={} recurrent_banks={} prepared_programs={} scratch={} programs=[target:{},head:{},vision:{},state:{}]",
                 capacity_bytes.domain_bytes,
                 required,
-                qualification_peak_bytes,
                 bytes.target_weights,
                 bytes.head_weights,
                 bytes.vision_weights,
@@ -2673,38 +2325,18 @@ impl ResourcePlanner {
                 bytes.prepared_programs,
                 bytes.scratch,
                 target_graph.committed_bytes,
-                target_readout_graph.committed_bytes,
                 head_graph.as_ref().map_or(0, |graph| graph.committed_bytes),
                 vision_graph.as_ref().map_or(0, |graph| graph.committed_bytes),
                 state_graph.committed_bytes,
             );
-            // Each family's placed workspace against its liveness floor: a
-            // placement regression shows as placed above floor.
-            let workspace = |family: &seismic::NativeGraphFamily| {
-                format!(
-                    "{}/{}",
-                    family.workspace_bytes(),
-                    family.workspace_floor_bytes()
-                )
-            };
             eprintln!(
-                "resource plan arena={} workspace placed/floor=[target:{},readout:{},head:{},vision:{},state:{}]",
-                arena_bytes(&charges),
-                workspace(target_graphs.family()),
-                workspace(target_readout_graphs.family()),
-                head_graphs.map_or_else(|| "-".into(), |graphs| workspace(graphs.family())),
-                vision_graphs.map_or_else(|| "-".into(), |graphs| workspace(graphs.family())),
-                workspace(state_graphs.family()),
+                "resource plan decoder workspace={} per-flight workspace=[head:{},vision:{},state:{}]",
+                target_graph.activation.device,
+                head_graph.as_ref().map_or(0, |charge| charge.activation.device),
+                vision_graph.as_ref().map_or(0, |charge| charge.activation.device),
+                state_graph.activation.device,
             );
         }
-        let covered_workspace = if target_graph.workspace_bytes > 0 {
-            arena_bytes(&charges).max(target_graph.workspace_bytes)
-        } else {
-            0
-        };
-        let target_places = load.expert_bank().map_or(1, |bank| bank.pass.get());
-        let target_prefill_arena_bytes =
-            target_graphs.prefill_arena_bytes_beyond(target_places, covered_workspace);
         ResourcePlan {
             domain_capacity_bytes: state.capacity_bytes.domain_bytes,
             capacity: state.capacity,
@@ -2714,9 +2346,6 @@ impl ResourcePlanner {
             request_slot_bytes: state.request_slot_bytes,
             bytes,
             target_graph,
-            target_prefill_arena_bytes,
-            target_readout_graph,
-            target_readout_chunk_graph,
             head_graph,
             vision_graph,
             state_graph,
@@ -2729,17 +2358,7 @@ impl ResourcePlanner {
     pub fn plan_sharded(state: StateResourcePlan) -> Result<ResourcePlan, String> {
         let [target_weights, head_weights, vision_weights] =
             weight_bytes_by_component(&state.load)?;
-        let empty = NativeGraphCharge {
-            workspace_bytes: 0,
-            sync_bytes: 0,
-            output_bytes: 0,
-            upload_regions: Vec::new(),
-            mirrors_upload: false,
-            activations: 0,
-            output_slots: 0,
-            committed_bytes: 0,
-            graphs: seismic::LaunchGraphs::default(),
-        };
+        let empty = SlotCharge::default();
         let bytes = ResourceBytes {
             target_weights,
             head_weights,
@@ -2758,14 +2377,166 @@ impl ResourcePlanner {
             request_slot_bytes: state.request_slot_bytes,
             bytes,
             target_graph: empty.clone(),
-            target_prefill_arena_bytes: 0,
-            target_readout_graph: empty.clone(),
-            target_readout_chunk_graph: empty.clone(),
             head_graph: None,
             vision_graph: None,
             state_graph: empty,
         })
     }
+}
+
+/// All padded shapes used to verify the admission bound. Rounding the
+/// segment ceiling before generating the ladder includes an odd upper limit.
+#[cfg(test)]
+pub(crate) fn target_classes(
+    plan: &super::TargetProgramPlan,
+    state: &StateResourcePlan,
+    limits: ResourceLimits,
+) -> impl Iterator<Item = (crate::programs::decoder::RowClass, crate::Demand)> {
+    let last = magnitude_batching::power_of_two_class(state.target_state().span_limit())
+        .expect("a state span limit has a covering launch class");
+    decoder_classes(plan, limits, magnitude_batching::power_of_two_classes(last))
+}
+
+fn decoder_classes(
+    plan: &super::TargetProgramPlan,
+    limits: ResourceLimits,
+    segments: impl IntoIterator<Item = usize>,
+) -> impl Iterator<Item = (crate::programs::decoder::RowClass, crate::Demand)> {
+    use crate::Demand;
+    let rows = magnitude_batching::row_classes(limits.max_launch_rows);
+    let mut demands = vec![Demand::NONE];
+    for (available, bit) in [
+        (limits.max_selected_rows != 0, Demand::SELECT),
+        (limits.exported_logits_rows != 0, Demand::LOGITS),
+        (plan.taps().is_some(), Demand::TAPS),
+    ] {
+        if available {
+            for i in 0..demands.len() {
+                demands.push(demands[i] | bit);
+            }
+        }
+    }
+    if plan.features().is_some() {
+        for i in 0..demands.len() {
+            let demand = demands[i];
+            demands.push(demand | Demand::FEATURES);
+            demands.push(demand | Demand::DEVICE_FEATURES);
+        }
+    }
+    segments.into_iter().flat_map(move |segments| {
+        let demands = demands.clone();
+        rows.clone().into_iter().flat_map(move |rows| {
+            let class = crate::programs::decoder::RowClass::from_shape(rows, segments);
+            demands.clone().into_iter().map(move |demand| (class, demand))
+        })
+    })
+}
+
+/// Size the live flights with the decoder's actual allocation projection.
+/// The decoder charges retained generations and additional cached buffers
+/// as they grow. The admission slots never allocate duplicate tensors.
+pub(crate) fn target_charge(
+    definition: &ModelDefinition,
+    load: &ModelLoadPlan,
+    plan: &super::TargetProgramPlan,
+    state: &StateResourcePlan,
+    limits: ResourceLimits,
+) -> Result<SlotCharge, String> {
+    decoder_charge(&definition.decoder, load, plan, state, limits, None)
+}
+
+/// Peak `(activation, output, largest_allocation)` storage for each sealed row
+/// count up to `limits.max_launch_rows` at `max_segments` across every admitted
+/// [`crate::Demand`], derived from [`crate::programs::decoder::bind::target_plan_storage`].
+/// Single authority shared by [`decoder_charge`] (assessment / `ResourcePlan`)
+/// and [`crate::programs::decoder::DecoderProgram`] prefill row-bucket deltas.
+pub(crate) fn decoder_row_storage_projection(
+    decoder: &magnitude_family_contracts::Decoder,
+    plan: &super::TargetProgramPlan,
+    state: &StateResourcePlan,
+    limits: ResourceLimits,
+    streamed_embedding: bool,
+    device: Option<&seismic::Device>,
+) -> Result<
+    std::collections::BTreeMap<
+        usize,
+        (crate::memory::ClaimDemand, crate::memory::ClaimDemand, u64),
+    >,
+    String,
+> {
+    use crate::memory::ClaimDemand;
+    let most = |a: ClaimDemand, b: ClaimDemand| ClaimDemand {
+        device: a.device.max(b.device),
+        upload: a.upload.max(b.upload),
+        shared: a.shared.max(b.shared),
+        staged: a.staged.max(b.staged),
+        host: a.host.max(b.host),
+    };
+    // Only the visible-range tables depend on segment count. Their
+    // lengths are linear in it. Keep every row regime and demand because
+    // selection without logits can require extra certification scratch.
+    let max_segments = magnitude_batching::power_of_two_class(state.target_state().span_limit())
+        .ok_or("no covering history-segment class")?;
+    let mut by_rows = std::collections::BTreeMap::new();
+    for (class, demand) in decoder_classes(plan, limits, [max_segments]) {
+        let storage = crate::programs::decoder::bind::target_plan_storage(
+            decoder, plan, state, class, demand, streamed_embedding, device,
+        )?;
+        let entry = by_rows
+            .entry(class.rows())
+            .or_insert_with(|| (ClaimDemand::default(), ClaimDemand::default(), 0u64));
+        entry.0 = most(entry.0, storage.activation);
+        entry.1 = most(entry.1, storage.output);
+        entry.2 = entry.2.max(storage.largest_allocation);
+    }
+    Ok(by_rows)
+}
+
+fn decoder_charge(
+    decoder: &magnitude_family_contracts::Decoder,
+    load: &ModelLoadPlan,
+    plan: &super::TargetProgramPlan,
+    state: &StateResourcePlan,
+    limits: ResourceLimits,
+    device: Option<&seismic::Device>,
+) -> Result<SlotCharge, String> {
+    use crate::memory::ClaimDemand;
+    use magnitude_family_contracts::WeightKind;
+    let streamed_embedding = load.target().iter().any(|weight| {
+        weight.role.kind == WeightKind::Embedding && weight.streamed().is_some()
+    });
+    let most = |a: ClaimDemand, b: ClaimDemand| ClaimDemand {
+        device: a.device.max(b.device),
+        upload: a.upload.max(b.upload),
+        shared: a.shared.max(b.shared),
+        staged: a.staged.max(b.staged),
+        host: a.host.max(b.host),
+    };
+    let by_rows = decoder_row_storage_projection(
+        decoder,
+        plan,
+        state,
+        limits,
+        streamed_embedding,
+        device,
+    )?;
+    let mut peak = None;
+    for (_, (act, out, largest)) in by_rows {
+        let (activation, output, max_alloc) = peak.unwrap_or_default();
+        peak = Some((
+            most(activation, act),
+            most(output, out),
+            largest.max(max_alloc),
+        ));
+    }
+    let (activation, output, largest) = peak.ok_or("no decoder launch class fits the configured row bound")?;
+    SlotCharge::new(
+        activation,
+        output,
+        largest,
+        seismic::LaunchGraphs::default(),
+        limits.startup_slots(load.chains_front()).target,
+    )
 }
 
 /// The row reservations of a store's history domains.
@@ -2826,10 +2597,6 @@ fn state_context(context_limit: u64) -> Result<usize, String> {
 /// histories at `context` advanced at most `max_advance` rows at a time:
 /// sized from history domains alone so large recurrent-state banks on hybrid
 /// models never inflate KV history granules ([`state_pool_granule`]).
-pub(crate) fn state_granule(layout: &ModelStateLayout, context: usize, max_advance: usize) -> Result<u64, String> {
-    history_granule_parts(&layout.target_history, &layout.head_history, context, max_advance)
-}
-
 fn history_granule_parts(
     target_history: &[HistoryDomainLayout],
     head_history: &[HistoryDomainLayout],
@@ -2954,39 +2721,6 @@ mod slab_plan_tests {
     use magnitude_state::LayerRef;
     use seismic::{BackendName, DType};
 
-    #[test]
-    fn listed_history_classes_bound_capacity_for_small_and_large_extents() {
-        for most in [1, 3, 5, 16, 17, 257, 1024] {
-            let plan = HistoryStorePlan {
-                kind: HistoryDomainKind::Token,
-                components: Vec::new(),
-                rows: most * magnitude_state::SLAB_ROW_TILE,
-                row_bytes: 1,
-                slab_rows: magnitude_state::SLAB_ROW_TILE as u32,
-                page_rows: magnitude_state::SLAB_ROW_TILE as u32,
-                span_limit: most,
-            };
-            // A form whose work follows the tiles a launch sees has one
-            // class: one request's worth.
-            assert_eq!(
-                plan.listed_tile_classes(DecodedHistoryForm::Staged).unwrap(),
-                [most as u64]
-            );
-            // A form that decodes into a window seals no class below its
-            // floor: powers of two from it, then one request's worth.
-            let windowed = plan
-                .listed_tile_classes(DecodedHistoryForm::Windowed)
-                .unwrap();
-            assert_eq!(windowed.last(), Some(&(most as u64)));
-            assert!(windowed.windows(2).all(|pair| pair[0] < pair[1]));
-            assert!(
-                windowed[..windowed.len() - 1]
-                    .iter()
-                    .all(|tiles| *tiles >= 16 && tiles.is_power_of_two())
-            );
-        }
-    }
-
     /// A class's launches are in flight at once and rotate one output slot
     /// each and a spare; a class of one leaves a step and its lookahead
     /// successor sharing those two. A load starts at the floor of one,
@@ -3008,7 +2742,7 @@ mod slab_plan_tests {
         };
         let slots = |lookahead, places| {
             let slots = limits(lookahead, 128).class_slots(places, false);
-            (slots.target, slots.readout.activations)
+            slots.target
         };
         assert_eq!(limits(true, 128).startup_slots(false), limits(true, 128).class_slots(1, false));
         // A load that fronts holds one head launch more: the closing chunk's
@@ -3020,40 +2754,21 @@ mod slab_plan_tests {
             let floor = limits(lookahead, 128).class_slots(1, false);
             assert_eq!(plain.head, floor.head);
             assert_eq!((fronting.head.activations, fronting.head.output), (plain.head.activations + 1, plain.head.output + 1));
-            assert_eq!((fronting.target, fronting.readout), (plain.target, plain.readout));
+            assert_eq!(fronting.target, plain.target);
         }
         let target = |activations, output| GraphSlots {
             activations,
             output,
         };
-        assert_eq!(slots(false, 1), (target(1, 2), 1));
-        assert_eq!(slots(true, 1), (target(2, 2), 2));
-        assert_eq!(slots(true, 4), (target(4, 5), 4));
+        assert_eq!(slots(false, 1), target(1, 2));
+        assert_eq!(slots(true, 1), target(2, 3));
+        assert_eq!(slots(true, 4), target(4, 5));
         // A chain's launches alternate two successor banks.
         let banks = |lookahead, capacity| limits(lookahead, capacity).target_successor_banks();
         assert_eq!(
             (banks(false, 1), banks(true, 1), banks(false, 4), banks(true, 116)),
             (1, 2, 2, 2)
         );
-    }
-
-    /// The form a backend's device has declares its listing classes: no
-    /// graph is sealed for a class its form does nothing different at.
-    #[test]
-    fn the_decoded_history_form_declares_its_smallest_listing_class() {
-        let form = |backend, tensor_operations, width, selected| {
-            DecodedHistoryForm::of(backend, tensor_operations, width, selected)
-        };
-        assert_eq!(form(BackendName::Metal, true, 64, false), Some(DecodedHistoryForm::Windowed));
-        assert_eq!(form(BackendName::Metal, true, 256, true), Some(DecodedHistoryForm::Windowed));
-        assert_eq!(form(BackendName::Metal, false, 256, false), Some(DecodedHistoryForm::Windowed));
-        assert_eq!(form(BackendName::Metal, false, 256, true), None);
-        assert_eq!(form(BackendName::Metal, false, 64, false), None);
-        assert_eq!(form(BackendName::Cuda, false, 64, false), Some(DecodedHistoryForm::Staged));
-        assert_eq!(form(BackendName::Cuda, true, 256, true), None);
-        assert_eq!(form(BackendName::Cpu, false, 256, false), None);
-        assert_eq!(DecodedHistoryForm::Windowed.smallest_listing_tiles(), Some(16));
-        assert_eq!(DecodedHistoryForm::Staged.smallest_listing_tiles(), None);
     }
 
     /// The state granule the slab storage test plans at.
@@ -3513,18 +3228,8 @@ mod slab_plan_tests {
             None,
         )
         .unwrap();
-        let empty_graph = NativeGraphCharge {
-            workspace_bytes: 0,
-            sync_bytes: 0,
-            output_bytes: 0,
-            upload_regions: Vec::new(),
-            mirrors_upload: false,
-            activations: 1,
-            output_slots: 1,
-            committed_bytes: 0,
-            graphs: seismic::LaunchGraphs::default(),
-        };
-        let target_graph = NativeGraphCharge {
+        let empty_graph = SlotCharge { activations: 1, output_slots: 1, ..Default::default() };
+        let target_graph = SlotCharge {
             graphs: seismic::LaunchGraphs {
                 pinned: seismic::GraphCensus {
                     graphs: 682,
@@ -3559,9 +3264,6 @@ mod slab_plan_tests {
                 scratch: 0,
             },
             target_graph,
-            target_prefill_arena_bytes: 0,
-            target_readout_graph: empty_graph.clone(),
-            target_readout_chunk_graph: empty_graph.clone(),
             head_graph: None,
             vision_graph: None,
             state_graph: empty_graph,
@@ -3591,36 +3293,21 @@ mod slab_plan_tests {
     }
 
     #[test]
-    fn sharded_recorded_graph_demand_scales_through_96_layers_for_cuda_and_vulkan() {
-        let mut decoder_48 = crate::fixtures::tiny_definition().decoder;
-        let sample_block = decoder_48.blocks[0].clone();
-        decoder_48.blocks = vec![sample_block.clone(); 48];
-
-        let mut decoder_96 = decoder_48.clone();
-        decoder_96.blocks = vec![sample_block; 96];
-
-        assert_eq!(
-            ResourcePlan::sharded_recorded_graph_demand(&decoder_96, seismic::GraphCost::None)
-                .unwrap(),
-            crate::memory::ClaimDemand::default()
-        );
-
-        let cuda_cost = seismic::GraphCost::Pooled {
-            graph: 114_200,
-            launch: 2_514,
-            granule: 2 << 20,
-        };
-        let d48 = ResourcePlan::sharded_recorded_graph_demand(&decoder_48, cuda_cost).unwrap();
-        let d96 = ResourcePlan::sharded_recorded_graph_demand(&decoder_96, cuda_cost).unwrap();
-        assert!(d48.device > 100_000_000 && d48.upload == 0, "48L reserve={d48:?}");
-        assert!(d96.device > d48.device && d96.upload == 0, "96L={d96:?} <= 48L={d48:?}");
-
-        let vulkan_cost = seismic::GraphCost::Chunked {
-            launch: 64,
-            chunk: 256 << 10,
-        };
-        let v48 = ResourcePlan::sharded_recorded_graph_demand(&decoder_48, vulkan_cost).unwrap();
-        assert!(v48.device > 0 && v48.upload > 0, "Vulkan reserve={v48:?}");
+    fn rank_recording_charges_follow_submissions_and_refuse_overflow() {
+        use seismic::{GraphCensus, GraphCost};
+        let empty = GraphCensus::default();
+        let first = GraphCensus::graph(GraphCensus::launch(32)).unwrap();
+        let split = first.plus(GraphCensus::graph(GraphCensus::launch(48)).unwrap()).unwrap();
+        let cuda = GraphCost::Pooled { graph: 64, launch: 128, granule: 256 };
+        let vulkan = GraphCost::Chunked { launch: 64, chunk: 256 << 10 };
+        assert_eq!(graph_demand(cuda, empty, empty).unwrap(), Default::default());
+        assert_eq!(graph_demand(cuda, empty, first).unwrap().device, 256);
+        assert_eq!(graph_demand(cuda, empty, split).unwrap().device, 512);
+        let demand = graph_demand(vulkan, empty, split).unwrap();
+        assert_eq!((demand.device, demand.upload), (128, 2 * (256 << 10)));
+        let large = GraphCensus { launches: u64::MAX, ..split };
+        assert!(graph_demand(cuda, empty, large).is_err());
+        assert!(graph_demand(cuda, first, large).is_err());
     }
 
     #[test]
@@ -3665,12 +3352,12 @@ mod slab_plan_tests {
         assert_eq!(planned.recurrent_banks_bytes, 0);
         assert_eq!(
             planned.capacity.retention_entries,
-            usize::try_from(tight_domain / (64 * row_bytes)).unwrap(),
-            "pure-attention prefix retention must size against minimum prefix hit, not full_context_kv"
+            usize::try_from(tight_domain / row_bytes).unwrap(),
+            "one terminal row is the minimum additional state for a retained prefix"
         );
         assert!(planned.capacity.retention_entries >= assessment::CONVERSATION_CHECKPOINTS);
 
-        // Even an extremely tight domain below 64 rows still admits CONVERSATION_CHECKPOINTS.
+        // A one-row domain still reserves indices for CONVERSATION_CHECKPOINTS.
         let tiny = ResourcePlanner::plan_state_from_layout(
             vec![domain],
             Vec::new(),
@@ -3730,21 +3417,11 @@ mod slab_plan_tests {
             vec![chained_extra; 7],
         )
         .unwrap();
-        let charge = NativeGraphCharge {
-            workspace_bytes: 0,
-            sync_bytes: 0,
-            committed_bytes: 0,
-            upload_regions: vec![],
-            mirrors_upload: false,
-            output_bytes: 0,
-            activations: 1,
-            output_slots: 1,
-            graphs,
-        };
+        let charge = SlotCharge { activations: 1, output_slots: 1, graphs, ..Default::default() };
         let floor = GraphSlots { activations: 1, output: 1 };
         let grown = GraphSlots { activations: 8, output: 9 };
-        let (bytes, added_graphs) = charge.growth(floor, grown).unwrap();
-        assert_eq!(bytes, 0);
+        let (demand, added_graphs) = charge.growth_demand(floor, grown).unwrap();
+        assert_eq!(demand.checked_bytes(), Some(0));
         // Growing from 1 floor decode flight to 8 total places adds only the
         // chained once-stage graphs, never 7 phantom copies of pinned decode graphs.
         assert_eq!(added_graphs, chained_extra);
@@ -3880,117 +3557,134 @@ mod slab_plan_tests {
     }
 
     #[test]
-    fn native_graph_charge_and_scratch_demand_track_upload_mirroring() {
-        let regions = vec![512 * 1024, 256 * 1024];
-        let sync_bytes = 64 * 1024;
-        let workspace_bytes = 128 * 1024;
-        let output_bytes = 32 * 1024;
+    fn startup_and_growth_preserve_split_storage_contracts() {
+        use crate::memory::ClaimDemand;
+        let activation = ClaimDemand { device: 64, upload: 48, shared: 16, ..Default::default() };
+        let output = ClaimDemand { device: 16, shared: 32, ..Default::default() };
+        let floor = GraphSlots { activations: 1, output: 2 };
+        let charge = SlotCharge::new(activation, output, 48, Default::default(), floor).unwrap();
+        assert_eq!(charge.largest_slot_allocation(), 48);
+        assert_eq!(charge.committed_bytes, 224);
+        let expected = ClaimDemand { device: 96, upload: 48, shared: 80, ..Default::default() };
+        assert_eq!(charge.startup_demand().unwrap(), expected);
+        // A 224-byte program whose largest independent backing is 48 bytes
+        // fits a 48-byte allocation limit, even with two output leases.
+        assert_eq!(charge.rank_demand(48).unwrap(), expected);
+        assert!(charge.rank_demand(47).is_err());
+        let grown = GraphSlots { activations: 3, output: 3 };
+        assert_eq!(
+            charge.growth_demand(floor, grown).unwrap().0,
+            ClaimDemand { device: 144, upload: 96, shared: 64, ..Default::default() }
+        );
+        let impossible = ClaimDemand { device: u64::MAX, ..Default::default() };
+        assert!(SlotCharge::new(impossible, output, u64::MAX, Default::default(), floor).is_err());
+    }
 
-        let base_charge = NativeGraphCharge::from_footprint(
-            FamilyFootprint {
-                workspace_bytes,
-                sync_bytes,
-                output_bytes,
-                upload_regions: regions.clone(),
-                mirrors_upload: false,
-                graphs: seismic::LaunchGraphs::default(),
-            },
-            GraphSlots {
-                activations: 1,
-                output: 1,
-            },
+    #[test]
+    fn metal_state_table_pricing_rounds_each_table_and_never_double_counts_sharded_startup() {
+        // Two non-16KiB-aligned tables whose logical sum is an exact multiple
+        // of 16 KiB (4_096 + 4_091_904 = 4_096_000 = 250 * 16_384).
+        // Old code rounded the sum [4_096_000] -> 4_096_000, causing Metal to
+        // fail on the second table with "requires 4112384 bytes; 4096000 available".
+        let metal_page = 16_384u64;
+        let metal_round = |bytes: u64| {
+            if bytes == 0 {
+                0
+            } else {
+                bytes.div_ceil(metal_page) * metal_page
+            }
+        };
+
+        let topology = seismic::fixtures::recorded::m4_pro();
+        let metal = topology.executors().iter()
+            .find(|executor| executor.backend() == seismic::BackendName::Metal)
+            .unwrap();
+        let target_allocs = [4_096u64, 4_091_904u64];
+        let target_logical_sum: u64 = target_allocs.iter().sum();
+        assert_eq!(target_logical_sum, 4_096_000);
+        // Old single-sum rounding under-priced by one 16 KiB Metal page:
+        assert_eq!(
+            price_table_allocations(metal, &[target_logical_sum], metal_round)
+                .unwrap(),
+            4_096_000
+        );
+        // Per-allocation pricing rounds each SlabStore table independently:
+        let target_priced =
+            price_table_allocations(metal, &target_allocs, metal_round)
+                .unwrap();
+        assert_eq!(target_priced, 4_112_384);
+
+        // Optional head table (8_192 -> 16_384) + absent granule (65_536) + request_slot (2 MiB):
+        let head_table = 8_192u64;
+        let absent_bytes = 65_536u64;
+        let request_slot = 2 << 20;
+        let all_allocs = [4_096u64, 4_091_904u64, head_table];
+        let all_logical_tables: u64 = all_allocs.iter().sum();
+        let all_priced_tables =
+            price_table_allocations(metal, &all_allocs, metal_round).unwrap();
+        assert_eq!(all_priced_tables, 4_112_384 + 16_384);
+
+        // Startup state already includes logical tables + absent + request_slot.
+        // Replacing logical tables with priced tables adds ONLY the rounding delta.
+        let logical_startup = request_slot + all_logical_tables + absent_bytes;
+        let priced_startup = startup_state_bytes_with_priced_tables(
+            logical_startup,
+            metal,
+            &all_allocs,
+            metal_round,
         )
         .unwrap();
-
-        for mirrors in [false, true] {
-            let footprint = seismic::UploadRegionFootprint::of(&regions, mirrors).unwrap();
-            let charge = base_charge.with_mirrors_upload(mirrors).unwrap();
-            assert_eq!(charge.upload_footprint().unwrap(), footprint);
-            assert_eq!(
-                charge.activation_demand().unwrap(),
-                crate::memory::ClaimDemand {
-                    device: sync_bytes + footprint.device,
-                    upload: footprint.upload,
-                    ..Default::default()
-                }
-            );
-            assert_eq!(
-                charge.activation_bytes(),
-                sync_bytes + footprint.checked_total().unwrap()
-            );
-
-            let floor = GraphSlots { activations: 1, output: 1 };
-            let grown = GraphSlots { activations: 3, output: 3 };
-            let (growth, _) = charge.growth_demand(floor, grown).unwrap();
-            assert_eq!(
-                growth,
-                crate::memory::ClaimDemand {
-                    device: 2 * (sync_bytes + footprint.device) + 2 * output_bytes,
-                    upload: 2 * footprint.upload,
-                    ..Default::default()
-                }
-            );
-
-            let planned_state = ResourcePlanner::plan_state_from_layout(
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-                1024,
-                PlannedMethod::Plain,
-                crate::planning::fixtures::LIMITS,
-                ResourceCapacity {
-                    domain_bytes: 1 << 30,
-                    tensor_operations: TensorOperations::Absent,
-                    allocations: seismic::NativeAllocations::EXACT,
-                },
-                None,
-            )
-            .unwrap();
-            let empty = NativeGraphCharge {
-                workspace_bytes: 0,
-                sync_bytes: 0,
-                output_bytes: 0,
-                upload_regions: Vec::new(),
-                mirrors_upload: mirrors,
-                activations: 0,
-                output_slots: 0,
-                committed_bytes: 0,
-                graphs: seismic::LaunchGraphs::default(),
-            };
-            let plan = ResourcePlan {
-                domain_capacity_bytes: 1 << 30,
-                capacity: planned_state.capacity,
-                target_state: planned_state.target_state,
-                head_state: None,
-                retained_entry_bytes: 0,
-                request_slot_bytes: 0,
-                bytes: ResourceBytes {
-                    target_weights: 0,
-                    head_weights: 0,
-                    vision_weights: 0,
-                    history: 0,
-                    recurrent_banks: 0,
-                    prepared_programs: 0,
-                    scratch: workspace_bytes + charge.committed_bytes,
-                },
-                target_graph: charge.clone(),
-                target_prefill_arena_bytes: 0,
-                target_readout_graph: empty.clone(),
-                target_readout_chunk_graph: empty.clone(),
-                head_graph: None,
-                vision_graph: None,
-                state_graph: empty,
-            };
-            assert_eq!(
-                plan.scratch_demand().unwrap(),
-                crate::memory::ClaimDemand {
-                    device: workspace_bytes + sync_bytes + output_bytes + footprint.device,
-                    upload: footprint.upload,
-                    ..Default::default()
-                }
-            );
-        }
+        let rounding_delta = all_priced_tables - all_logical_tables;
+        assert_eq!(priced_startup - logical_startup, rounding_delta);
+        assert_eq!(
+            rounding_delta,
+            (16_384 - 4_096) + (4_096_000 - 4_091_904) + (16_384 - 8_192)
+        );
     }
+}
+
+pub(crate) fn enumerate_table_allocations(
+    target_state: &StateStorePlan,
+    head_state: Option<&StateStorePlan>,
+) -> Result<Vec<u64>, String> {
+    let mut allocs = target_state.table_allocations()?;
+    if let Some(head) = head_state {
+        allocs.extend(head.table_allocations()?);
+    }
+    Ok(allocs)
+}
+
+pub fn price_table_allocations(
+    executor: &seismic::Executor,
+    allocs: &[u64],
+    backing_bytes: impl Fn(u64) -> u64,
+) -> Result<u64, String> {
+    let backed = allocs.iter().try_fold(0u64, |total, &bytes| {
+        total
+            .checked_add(backing_bytes(bytes))
+            .ok_or_else(|| "state table charge overflows".to_owned())
+    })?;
+    let claimed = crate::device_claim_bytes_for_allocations(executor, allocs.iter().copied(), None)?;
+    Ok(backed.max(claimed))
+}
+
+pub fn startup_state_bytes_with_priced_tables(
+    logical_startup: u64,
+    executor: &seismic::Executor,
+    allocs: &[u64],
+    backing_bytes: impl Fn(u64) -> u64,
+) -> Result<u64, String> {
+    let logical_tables = allocs.iter().try_fold(0u64, |total, &bytes| {
+        total
+            .checked_add(bytes)
+            .ok_or_else(|| "state table charge overflows".to_owned())
+    })?;
+    let priced_tables = price_table_allocations(executor, allocs, backing_bytes)?;
+    logical_startup
+        .checked_sub(logical_tables)
+        .ok_or_else(|| "startup state bytes smaller than logical address tables".to_owned())?
+        .checked_add(priced_tables)
+        .ok_or_else(|| "startup state bytes overflow with device-priced tables".to_owned())
 }
 
 /// History bytes per token of context: the rows of every Token domain, and

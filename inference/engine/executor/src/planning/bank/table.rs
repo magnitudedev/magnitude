@@ -126,8 +126,7 @@ impl BankTable {
     }
 
     /// The table's plan as the bank holds it, every record held in a pool
-    /// of `granule` bytes ([`Self::held_bytes`]), beside the table of them
-    /// every stored table's slots hold (`WeightPlan::record_table_entries`).
+    /// of `granule` bytes ([`Self::held_bytes`]), alongside its slot address table.
     pub(super) fn plan(&self, granule: u64) -> Result<WeightPlan, String> {
         let mut plan = self.fixed.clone();
         plan.shape = vec![self.records.get(), self.record_rows.get(), self.fixed.table_width()];

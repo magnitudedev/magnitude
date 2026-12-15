@@ -1,18 +1,29 @@
-//! Engine-level memory: the store ledgers ([`ledger`]), the one record of
-//! what the process holds in each store, with their journal of the
-//! process's own changes ([`journal`]), what each store can give and where
-//! others' working set lies ([`supply`]), the one decision that a shortage
-//! is real ([`shortage`]); state taking its bytes from the page rule
-//! ([`magnitude_state::state_bytes`]); and the demand vocabulary an
-//! allocation's bytes are stated in by the storage they lie in
-//! ([`ClaimDemand`]).
+//! Engine-level memory: thin ML policy and device facade ([`ledger`],
+//! [`policy`], [`shortage`], [`scratch`]) over the single process-wide
+//! [`seismic::memory::ledger`] authority (`headroom`, `supply`, `Ledgers`),
+//! state sizing from the page rule ([`magnitude_state::state_bytes`]), and the
+//! demand vocabulary ([`ClaimDemand`]).
 
-pub mod headroom;
-pub(crate) mod journal;
+pub use policy::{next_serving_request_id, WARMUP_REQUEST_ID};
+/// Store capacity and reserve policy for model sizing.
+pub mod headroom {
+    pub use seismic::memory::ledger::{
+        discrete_host_aperture, discrete_host_aperture_access_path, discrete_host_aperture_static,
+        unwired_uma_os_reserve, DiscreteCacheReservePolicy, ProjectionMode, StoreHeadroomInput,
+        StoreReservePolicy,
+    };
+}
+/// Inputs to the store ledger and its reserve calculation.
+pub mod supply {
+    pub use seismic::memory::ledger::{
+        discrete_cuda_elastic_headroom, discrete_device_cache_reserve, discrete_device_safe_occupancy,
+        unified_gpu_bank_reserve, wddm_local_cache_reserve, DiscreteCacheReservePolicy, Reading,
+    };
+}
 pub mod ledger;
+pub(crate) mod policy;
 pub mod scratch;
 pub mod shortage;
-pub mod supply;
 
 /// The contracts a claim's bytes are placed under: a claim's words are its
 /// `Shared` bytes.

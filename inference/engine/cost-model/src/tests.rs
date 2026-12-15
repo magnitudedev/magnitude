@@ -4,7 +4,7 @@
 use crate::bank::{routed_padded_choices, routed_prompt_seconds};
 use crate::compute::launch_terms;
 use crate::*;
-use seismic_measure::pricing::{self, Bytes, Experts, Figures, Flops, Format, HistoryFigure, HistoryLadder, HistoryRead, Layout, PriceError, Pricing, Rates, Storage, Work};
+use seismic_measure::pricing::{self, Bytes, DepthLadder, Figures, Flops, Format, HistoryFigure, HistoryRead, Layout, PriceError, Pricing, Rates, RoutedSlabs, Storage, Work};
 
 const BF16: Format = Format("bf16");
 const Q4K: Format = Format("q4k");
@@ -36,28 +36,24 @@ fn figures() -> Figures {
             .collect(),
         flops: vec![(BF16, 20e12), (Q4K, 10e12)],
         history: vec![
-            (DENSE, Ok(HistoryFigure { ladder: HistoryLadder::new(1024, [(1024, 10e-6), (4096, 30e-6), (16384, 90e-6)]), along: 300e9, slowdown: 1.5 })),
+            (DENSE, Ok(HistoryFigure { ladder: DepthLadder::new(1024, [(1024, 10e-6), (4096, 30e-6), (16384, 90e-6)]).unwrap(), slowdown: 1.5 })),
             (ROTATED, Err(PriceError::History("no native attention entry reads rotated history".into()))),
         ],
         launch: 5e-6,
-        decode: None,
+        decode: Some(pricing::RowSlopeLine { fixed: 0., row: 1. / 20e12 }),
     };
     Figures { rates, composition: Ok(1.2), step_pipelined: 50e-6, step_round_trip: 150e-6 }
 }
 
 /// Launch counts of one launch below 4 rows and two from 4, of 8 decode
 /// rows.
-fn counts() -> LaunchCounts {
-    LaunchCounts::new((1..=8).map(|rows| Ok(if rows < 4 { 1 } else { 2 })).collect())
-}
-
 fn projection() -> Work {
     Work { weights: vec![Bytes { format: Q4K, bytes: 30_000_000 }], row_flops: vec![Flops { format: Q4K, flops: 60_000_000 }], row_bytes: 8192, ..Work::default() }
 }
 
 fn attention() -> Work {
     Work {
-        history: Some(HistoryRead { layout: Some(DENSE), bytes_per_token: 2048, flops_per_token: 8192, window: None }),
+        history: Some(HistoryRead::dense(DENSE, 2048, 8192, None)),
         sequence_bytes: 4096,
         ..Work::default()
     }
@@ -65,7 +61,7 @@ fn attention() -> Work {
 
 fn routed() -> Work {
     Work {
-        experts: Some(Experts {
+        experts: Some(RoutedSlabs {
             experts: 128,
             selected: 8,
             slab_bytes: vec![Bytes { format: Q4K, bytes: 3_000_000 }],
@@ -89,7 +85,11 @@ fn calls() -> Vec<Work> {
 
 /// `calls`' census.
 fn census(calls: &[Work]) -> Census {
-    Census::new(calls.iter().map(|work| (Kind { work: work.clone(), launches: counts() }, None)), 3, 8)
+    let n = calls.len() as u64;
+    let launches = Launches::for_classes(8, [3, 8, u64::MAX], move |class| {
+        Ok(StepLaunches { total: if class == 8 { 2 * n } else { n }, routed: Default::default() })
+    });
+    Census::new(calls.iter().cloned().map(|work| (work, None)), 3, launches)
 }
 
 /// Main's launch price: every call in order, its own launches, summed and
@@ -100,7 +100,7 @@ fn main_launch(calls: &[Work], figures: &Figures, lookahead: bool, sequences: u6
         .iter()
         .map(|work| {
             let launches = if rows <= 8 { if rows < 4 { 1 } else { 2 } } else { 1 };
-            pricing::call_seconds(work, rates.history_of(work).unwrap(), rates, rows, sequences, depth, launches).total()
+            pricing::call_seconds(work, rates, rows, sequences, depth).unwrap().total() + launches as f64 * rates.launch
         })
         .sum::<f64>();
     figures.composition.clone().unwrap() * sum + figures.step_seconds(lookahead) + 3. * figures.step_round_trip
@@ -133,7 +133,7 @@ fn a_loads_launches_are_mains_in_each_form() {
     let calls = calls();
     let streamed_calls = [calls.clone(), vec![projection(); 4]].concat();
     let figures = figures();
-    let target = TargetCensus::of(census(&calls), Some(census(&streamed_calls)));
+    let target = TargetCensus::banked(census(&calls), census(&streamed_calls));
     assert_eq!(target.censuses().len(), 2);
     let banked = LaunchPrices::new(target, figures.clone(), true);
     let main = |calls: &[Work], sequences, rows, depth| main_launch(calls, &figures, true, sequences, rows, depth);
@@ -144,7 +144,7 @@ fn a_loads_launches_are_mains_in_each_form() {
         assert_eq!(banked.launch(rows, depth), Ok(launch), "a launch priced again is what it priced");
     }
     assert_eq!(banked.launch(0, 100), Err(PriceError::DecodeRows { rows: 0, decode_rows: 8 }));
-    let resident = LaunchPrices::new(TargetCensus::of(census(&calls), None), figures.clone(), true).launch(3, 700).unwrap();
+    let resident = LaunchPrices::new(TargetCensus::resident(census(&calls)), figures.clone(), true).launch(3, 700).unwrap();
     assert_eq!(resident.resident, resident.streamed);
     close(resident.resident, main(&calls, 3, 3, 700));
 }
@@ -160,7 +160,7 @@ fn a_prompts_routed_seconds_are_main_per_layer_sum() {
         let (bytes, flops) = expert(if kind == RoutedKind(0) { 3_000_000 } else { 2_000_000 });
         (kind, bytes, flops)
     });
-    let pass = ExpertPass::new(rates, layers.collect(), HostReads::Read);
+    let pass = ExpertPass::new(rates, layers.collect(), HostReads::Read).unwrap();
     let routed = PassLayers::of(&pass, experts, 8);
     assert_eq!(routed.len(), 2);
     let reads = |rows: u64| rows as f64 * 1e-6;
@@ -171,7 +171,7 @@ fn a_prompts_routed_seconds_are_main_per_layer_sum() {
                 .enumerate()
                 .map(|(layer, &experts)| {
                     let active = pricing::expert_union(experts, 8, rows) / 2.;
-                    2. * pass.seconds(layer, active, routed_padded_choices(active, (rows * 8) as f64 / 2.))
+                    2. * pass.seconds(layer, active, routed_padded_choices(experts, 8, rows) / 2.)
                 })
                 .sum::<f64>()
                 + reads(rows)
@@ -183,6 +183,25 @@ fn a_prompts_routed_seconds_are_main_per_layer_sum() {
     }
 }
 
+#[test]
+fn routed_tile_padding_follows_expert_counts() {
+    // Deterministic occupancy covers both sides of a tile boundary.
+    for rows in [0, 1, 15, 16, 17, 31, 32, 33, 1024] {
+        let tile = crate::ROUTED_TILE_ROWS;
+        assert_eq!(routed_padded_choices(4, 4, rows), (4 * rows.div_ceil(tile) * tile) as f64);
+    }
+    // Two experts, one pick. Exhaust every route string just over a tile,
+    // and compare with the actual sum of per-expert rounded counts.
+    let rows = crate::ROUTED_TILE_ROWS + 1;
+    let routes = 1u64 << rows;
+    let total = (0..routes).map(|choices| {
+        let a = u64::from(choices.count_ones());
+        let tile = crate::ROUTED_TILE_ROWS;
+        (a.div_ceil(tile) + (rows - a).div_ceil(tile)) * tile
+    }).sum::<u64>();
+    close(routed_padded_choices(2, 1, rows), total as f64 / routes as f64);
+}
+
 /// The step model's run-length evaluation is its positional one over the
 /// same layers, the queued case among them: host-tier layers whose hits
 /// outlast their compute share, so each layer's file reads queue behind
@@ -191,7 +210,13 @@ fn a_prompts_routed_seconds_are_main_per_layer_sum() {
 fn a_run_by_run_step_is_the_layer_by_layer_step() {
     let read = ReadLine::new(4e-4, 1. / 2e9).unwrap();
     let tiered = ExpertLines::reference(ExpertLines::REFERENCE_RECORD);
-    let unified = ExpertLines { host: HostLines { cpu: None, memory: None, joint_memory: None, landing: None, record_bytes: 2_000_000 }, ..tiered };
+    let unified = ExpertLines {
+        host: HostLines::unified(
+            expert_lines::ZERO_RECORD_LINE,
+            std::num::NonZeroU64::new(2_000_000).unwrap(),
+        ),
+        ..tiered
+    };
     let load = |tier, file| LayerLoad { routed: 64., rows: 1., tier, file, recall: 0. };
     let laid = [(&tiered, load(1, 2), 7), (&unified, load(0, 0), 3), (&unified, load(0, 3), 5), (&tiered, load(2, 0), 4), (&tiered, load(0, 1), 6)];
     let runs = laid.map(|(_, load, layers)| LayerRun { load, layers });
@@ -234,7 +259,7 @@ mod front_pass {
             flops: formats.map(|(format, _)| (format, 20e12)).to_vec(),
             history: Vec::new(),
             launch: 12.3e-6,
-            decode: Some(pricing::DecodeLine { fixed: 0.25e-12, row: 0.31e-12 }),
+            decode: Some(pricing::RowSlopeLine { fixed: 0.25e-12, row: 0.31e-12 }),
         };
         Figures { rates, composition: Ok(1.), step_pipelined: 0., step_round_trip: 0. }
     }
@@ -249,7 +274,7 @@ mod front_pass {
     fn census() -> Census {
         let dense = [(36, 43.), (48, 15.8), (97, 3.35), (24, 17.), (97, 3.4)];
         let routed = Work {
-            experts: Some(Experts {
+            experts: Some(RoutedSlabs {
                 experts: 512,
                 selected: 10,
                 slab_bytes: vec![Bytes { format: EXPERT, bytes: 3_090_000 }],
@@ -258,17 +283,21 @@ mod front_pass {
             ..Work::default()
         };
         let rest = Work { weights: vec![Bytes { format: BF16, bytes: 1_881_150_000 }], ..Work::default() };
-        let one = |work: Work| (Kind { work, launches: LaunchCounts::new(vec![Ok(1); 8]) }, None);
         let calls = dense
             .into_iter()
             .flat_map(|(calls, millions)| std::iter::repeat_n(projection(Q8, millions, 1.0625), calls))
             .chain([projection(Q4, 636., 0.5625), rest])
-            .chain(std::iter::repeat_n(routed, 48));
-        Census::new(calls.map(one), 0, 8)
+            .chain(std::iter::repeat_n(routed, 48))
+            .collect::<Vec<_>>();
+        let total = calls.len() as u64;
+        let launches = Launches::for_classes(8, [u64::MAX], move |_| {
+            Ok(StepLaunches { total, routed: Default::default() })
+        });
+        Census::new(calls.into_iter().map(|work| (work, None)), 0, launches)
     }
 
     fn prices() -> LaunchPrices {
-        LaunchPrices::new(TargetCensus::of(census(), Some(census())), figures(), true)
+        LaunchPrices::new(TargetCensus::banked(census(), census()), figures(), true)
     }
 
     /// Each pass of one request's exact row and 0..=7 front rows, in ms,
@@ -287,7 +316,7 @@ mod front_pass {
     /// of seven front rows about 15 ms over one of none.
     #[test]
     fn code_prices_its_derived_pass_at_every_depth() {
-        let code = FrontRoutes { fresh: vec![8.18, 7.16, 6.56, 6.09, 5.71, 5.37, 5.10, 4.85], held: Some(0.33) };
+        let code = FrontRoutes::observed(vec![8.18, 7.16, 6.56, 6.09, 5.71, 5.37, 5.10, 4.85], 0.33).unwrap();
         within(&code, [33.4, 35.6, 37.5, 39.6, 41.9, 44.5, 47.5, 50.8]);
     }
 
@@ -296,7 +325,7 @@ mod front_pass {
     /// held), price the derived table's two ends.
     #[test]
     fn prose_and_unmeasured_routes_price_the_derived_ends() {
-        let prose = FrontRoutes { fresh: vec![3.10, 1.73, 1.33, 1.07, 0.91, 0.80, 0.71, 0.65], held: Some(1.) };
+        let prose = FrontRoutes::observed(vec![3.10, 1.73, 1.33, 1.07, 0.91, 0.80, 0.71, 0.65], 1.).unwrap();
         within(&prose, [33.4, 35.5, 37.0, 38.5, 40.3, 42.5, 45.0, 47.9]);
         within(&FrontRoutes::default(), [33.4, 39.5, 45.7, 52.0, 58.6, 65.6, 73.0, 80.6]);
     }
@@ -305,8 +334,8 @@ mod front_pass {
     /// prices code's pass as the unheld bank does.
     #[test]
     fn a_whole_bank_reads_every_fresh_expert() {
-        let code = FrontRoutes { fresh: vec![8.18, 7.16], held: Some(0.33) };
-        let whole = FrontRoutes { held: Some(1.), ..code.clone() };
+        let code = FrontRoutes::observed(vec![8.18, 7.16], 0.33).unwrap();
+        let whole = FrontRoutes::observed(vec![8.18, 7.16], 1.).unwrap();
         let prices = prices();
         let (held, all) = (prices.front(1, 1, 2, 0, &code).unwrap(), prices.front(1, 1, 2, 0, &whole).unwrap());
         close(held.resident, all.streamed);
@@ -323,12 +352,37 @@ mod front_pass {
     fn the_regime_prices_code_and_prose_at_their_operating_points() {
         let prices = prices();
         let passes = |routes: &FrontRoutes| (0..8).map(|ahead| prices.front(1, u32::from(ahead > 0), ahead, 0, routes).unwrap().streamed).collect::<Vec<_>>();
-        let code = FrontRoutes { fresh: vec![8.18, 7.16, 6.56, 6.09, 5.71, 5.37, 5.10, 4.85], held: Some(0.33) };
-        let prose = FrontRoutes { fresh: vec![3.10, 1.73, 1.33, 1.07, 0.91, 0.80, 0.71, 0.65], held: Some(1.) };
+        let code = FrontRoutes::observed(vec![8.18, 7.16, 6.56, 6.09, 5.71, 5.37, 5.10, 4.85], 0.33).unwrap();
+        let prose = FrontRoutes::observed(vec![3.10, 1.73, 1.33, 1.07, 0.91, 0.80, 0.71, 0.65], 1.).unwrap();
         let regime = |routes: &FrontRoutes, plain: f64, deepest: f64, unused: f64| {
-            let wasted = (0..8).map(|depth| Some(if depth == 0 { 0. } else { unused * 1e-3 })).collect();
+            let resident = passes(routes);
+            let wasted = (0..8)
+                .map(|depth| {
+                    LiveObservation::Observed(
+                        NonNegativeF64::try_new(if depth == 0 { 0. } else { unused * 1e-3 }).unwrap(),
+                    )
+                })
+                .collect();
             let needed = crate::NeededByForm::both((0..8).map(|k| crate::Needed::Executed(plain - (plain - deepest) * k as f64 / 7.)).collect());
-            Regime { resident: passes(routes), verify_resident: Vec::new(), needed, stand: Some(0.997), accepts: vec![None; 7], stall: None, front_stall: Vec::new(), verify_stall: Vec::new(), overhead: None, paths: vec![PathTerm { seconds: 1e-3, wasted: crate::Waste { front: wasted, verify: vec![None; 8] } }], routes: crate::VerifyRoutes::default() }
+            Regime {
+                resident: resident.clone(),
+                verify_resident: resident,
+                needed,
+                stand: LiveObservation::Observed(UnitRate::try_new(0.997).unwrap()),
+                accepts: vec![StandObservation::UnobservedCarryPrior; 7],
+                stall: StallObservation::Unobserved,
+                front_stall: vec![StallObservation::Unobserved; 7],
+                verify_stall: vec![StallObservation::Unobserved; 7],
+                overhead: LiveObservation::unobserved(VerifyOverhead::ZERO),
+                paths: vec![PathTerm {
+                    seconds: 1e-3,
+                    wasted: crate::Waste {
+                        front: wasted,
+                        verify: vec![LiveObservation::unobserved(NonNegativeF64::ZERO); 8],
+                    },
+                }],
+                routes: crate::VerifyRoutes::default(),
+            }
         };
         assert_eq!(regime(&code, 245.3, 214.6, 16.).depth(), 0);
         assert_eq!(regime(&code, 245.3, 214.6, 1.6).depth(), 7);
@@ -376,7 +430,7 @@ fn bank_prices_step_accounts_for_host_tier_and_prompt_uses_group_stage() {
     let read = ReadLine::new(4e-4, 1. / 2e9).unwrap();
     let lines = ExpertLines::reference(ExpertLines::REFERENCE_RECORD);
     let experts = vec![32u64, 32];
-    let layers = StreamedLayers::new(experts.clone(), 4, std::sync::Arc::from([lines, lines]));
+    let layers = StreamedLayers::uniform_top_k(experts.clone(), 4, std::sync::Arc::from([lines, lines]));
     let pass = ExpertPass::new(
         figures().rates,
         vec![
@@ -384,7 +438,7 @@ fn bank_prices_step_accounts_for_host_tier_and_prompt_uses_group_stage() {
             (RoutedKind(0), vec![Bytes { format: Q4K, bytes: ExpertLines::REFERENCE_RECORD }], vec![Flops { format: Q4K, flops: 2 * ExpertLines::REFERENCE_RECORD }]),
         ],
         HostReads::Read,
-    );
+    ).unwrap();
     let routed = PassLayers::of(&pass, experts, 4);
     let compute = FormSeconds { resident: 0.010, streamed: 0.012 };
     let rates = WorkloadRates::prior(0.012, 100., 512., 0.1);
@@ -419,7 +473,7 @@ fn resident_routed_prompt_seconds_ignores_streamed_bank_windows() {
     let read = ReadLine::new(4e-4, 1. / 2e9).unwrap();
     let lines = ExpertLines::reference(ExpertLines::REFERENCE_RECORD);
     let experts = vec![32u64, 32];
-    let layers = StreamedLayers::new(experts.clone(), 4, std::sync::Arc::from([lines, lines]));
+    let layers = StreamedLayers::uniform_top_k(experts.clone(), 4, std::sync::Arc::from([lines, lines]));
     let pass_spec = || {
         let mut rates = figures().rates;
         rates.launch = 1e-5;
@@ -430,7 +484,7 @@ fn resident_routed_prompt_seconds_ignores_streamed_bank_windows() {
                 (RoutedKind(0), vec![Bytes { format: Q4K, bytes: ExpertLines::REFERENCE_RECORD }], vec![Flops { format: Q4K, flops: 2 * ExpertLines::REFERENCE_RECORD }]),
             ],
             HostReads::Read,
-        )
+        ).unwrap()
     };
     let pass = pass_spec();
     let routed = PassLayers::of(&pass, experts, 4);
@@ -442,11 +496,11 @@ fn resident_routed_prompt_seconds_ignores_streamed_bank_windows() {
     // of 256 rows across 2 layers (E=32, k=4, windows=1, zero misses).
     let ref_pass = pass_spec();
     let union = seismic_measure::pricing::expert_union(32, 4, 256);
-    let padded = crate::bank::routed_padded_choices(union, (256 * 4) as f64);
+    let padded = routed_padded_choices(32, 4, 256);
     let independent_resident = 2.0 * 2.0 * ref_pass.kind_seconds(RoutedKind(0), union, padded);
 
     let unwindowed = BankPrices::new(
-        StreamedLayers::new(vec![32u64, 32], 4, std::sync::Arc::from([lines, lines])),
+        StreamedLayers::uniform_top_k(vec![32u64, 32], 4, std::sync::Arc::from([lines, lines])),
         pass_spec(),
         PassLayers::of(&pass_spec(), vec![32u64, 32], 4),
         1,
@@ -472,7 +526,7 @@ fn path_records_scales_ahead_for_multi_row_verify_without_inflating_reserve() {
     let record_bytes = 1_800_000u64;
     let lines = ExpertLines::reference(record_bytes);
     let num_layers = 48usize;
-    let layers = StreamedLayers::new(
+    let layers = StreamedLayers::uniform_top_k(
         vec![512u64; num_layers],
         10,
         std::sync::Arc::from(vec![lines; num_layers]),
@@ -528,7 +582,7 @@ fn release_load_bounds_reserve_by_actual_step_misses() {
     let record_bytes = 3_400_000u64;
     let lines = ExpertLines::reference(record_bytes);
     let num_layers = 40usize;
-    let layers = StreamedLayers::new(
+    let layers = StreamedLayers::uniform_top_k(
         vec![384u64; num_layers],
         8,
         std::sync::Arc::from(vec![lines; num_layers]),
@@ -550,21 +604,10 @@ fn release_load_bounds_reserve_by_actual_step_misses() {
     );
 }
 
-/// On discrete PCIe hardware (RTX 3050 6 GB geometry: 40 layers, 256 experts,
-/// K=8, H=2048 BF16 `merged_row_bytes=4096`, ~1.77 MB NVFP4 expert, 168 GB/s
-/// VRAM vs 10 GB/s PCIe zero-copy host link, 33 VRAM slots + 256 HostTier
-/// slots), `BankPrices::prompt_seconds_for` must price `experts_shared=true`
-/// PCIe traffic and `chunk_div=4` overhead so VRAM-resident `pass=8` strictly
-/// beats PCIe-spilled `pass=16`.
-///
-/// Conversely, on a giant-expert NVMe-bound model (40 layers, 384 experts,
-/// H=4096, 10.6 MB expert, 5 GB/s NVMe), jumping from `pass=4` to `pass=8`
-/// with `experts_shared=true` still strictly wins because eliminating an extra
-/// pass of 140+ GB NVMe reads dwarfs ~2.5 s of PCIe `merged.experts` traffic.
+/// Widening a fitting pass reduces expert reads on both tiered and disk-backed banks.
 #[test]
-fn prompt_seconds_for_prices_pcie_experts_shared_and_chunk_div_physics() {
-    use crate::expert_lines::{GpuLines, HostLines, Moves, PassLine};
-    use crate::PassForm;
+fn prompt_seconds_price_the_executable_device_pass() {
+    use crate::expert_lines::{GpuLines, HostLines, PassLine};
 
     let device_bps = 168e9;
     let pcie_bps = 10e9;
@@ -598,59 +641,45 @@ fn prompt_seconds_for_prices_pcie_experts_shared_and_chunk_div_physics() {
             num_layers
         ],
         HostReads::Read,
+    ).unwrap();
+    let link_pass = PassLine::of(expert_bytes as f64 / pcie_bps, expert_flops as f64 / 30e12).unwrap();
+    let res_pass = PassLine::of(expert_bytes as f64 / device_bps, expert_flops as f64 / 30e12).unwrap();
+    let gpu = GpuLines::new(link_pass, res_pass);
+    let mem = Nanoseconds::try_from((expert_bytes as f64 / 40e9 * 1e9) as u32).unwrap();
+    let host = HostLines::discrete(
+        DiscreteHost::uncontended(
+            CpuOffload::Disabled,
+            mem,
+            link_pass.weights,
+            expert_lines::ZERO_FILE_LINE,
+        ),
+        std::num::NonZeroU64::new(expert_bytes).unwrap(),
     );
-    let gpu = GpuLines {
-        link: PassLine::of(expert_bytes as f64 / pcie_bps, expert_flops as f64 / 30e12).unwrap(),
-        resident: PassLine::of(expert_bytes as f64 / device_bps, expert_flops as f64 / 30e12).unwrap(),
-        moves: Moves::NONE,
-        baseline_dma: None,
-        contended_link: None,
-    };
-    let host = HostLines {
-        cpu: None,
-        memory: Some(Nanoseconds::try_from((expert_bytes as f64 / 40e9 * 1e9) as u32).unwrap()),
-        joint_memory: None,
-        landing: None,
-        record_bytes: expert_bytes,
-    };
     let line = ExpertLines { gpu, host };
-    let layers = StreamedLayers::new(
+    let layers = StreamedLayers::uniform_top_k(
         vec![256u64; num_layers],
         8,
         std::sync::Arc::from(vec![line; num_layers]),
     );
-    let routed = PassLayers::of_with_rows(&pass, vec![(256, 2048 * 2); num_layers], 8);
+    let routed = PassLayers::of(&pass, vec![256; num_layers], 8);
     let read = ReadLine::new(2e-4, 1.0 / 5e9).unwrap();
     let compute = FormSeconds { resident: 0.010, streamed: 0.012 };
     let workload = WorkloadRates::prior(0.012, 16_384.0, 16_384.0, 20.0);
     let prices = BankPrices::new(layers, pass, routed, 1, read, compute, workload, 512, 32_768, 1);
 
     let held = HeldSlots::tiered(33, 256);
-    let pass8_device = prices.prompt_seconds_for(8, &held, PassForm::DEVICE);
-    let pass8_chunk4 = prices.prompt_seconds_for(8, &held, PassForm { chunk_div: 4, experts_shared: false });
-    let pass16_device = prices.prompt_seconds_for(16, &held, PassForm::DEVICE);
-    let pass16_shared = prices.prompt_seconds_for(16, &held, PassForm { chunk_div: 4, experts_shared: true });
+    let pass8_device = prices.prompt_seconds(8, &held);
+    let pass16_device = prices.prompt_seconds(16, &held);
+    assert!(pass16_device < pass8_device, "{pass16_device} vs {pass8_device}");
 
-    assert!(
-        pass8_chunk4 > pass8_device,
-        "chunk_div=4 must strictly cost more than chunk_div=1 at same pass width ({pass8_chunk4} vs {pass8_device})"
-    );
-    assert!(
-        pass16_device < pass8_device,
-        "sanity: if pass=16 fit in VRAM it would beat pass=8 ({pass16_device} vs {pass8_device})"
-    );
-    assert!(
-        pass8_device < pass16_shared,
-        "VRAM-resident pass=8 ({pass8_device:.3}s) must strictly beat PCIe-spilled pass=16 ({pass16_shared:.3}s) on discrete PCIe hardware"
-    );
-
-    // 2) Unified memory (`host_bps == device_bps`): zero `experts_shared` penalty.
+    // A grouped pass stores its merged activations on device. Changing
+    // the host activation bandwidth cannot change that work.
     let mut uma_rates = discrete_rates.clone();
     uma_rates.weights = vec![
         (Storage::Device, BF16, device_bps),
         (Storage::Host, BF16, device_bps),
         (Storage::Device, nvfp4, device_bps),
-        (Storage::Host, nvfp4, device_bps),
+        (Storage::Host, nvfp4, pcie_bps),
     ];
     let uma_pass = ExpertPass::new(
         uma_rates,
@@ -663,23 +692,17 @@ fn prompt_seconds_for_prices_pcie_experts_shared_and_chunk_div_physics() {
             num_layers
         ],
         HostReads::Read,
-    );
-    let uma_routed = PassLayers::of_with_rows(&uma_pass, vec![(256, 2048 * 2); num_layers], 8);
-    let uma_layers = StreamedLayers::new(
+    ).unwrap();
+    let uma_routed = PassLayers::of(&uma_pass, vec![256; num_layers], 8);
+    let uma_layers = StreamedLayers::uniform_top_k(
         vec![256u64; num_layers],
         8,
         std::sync::Arc::from(vec![line; num_layers]),
     );
     let uma_prices = BankPrices::new(uma_layers, uma_pass, uma_routed, 1, read, compute, workload, 512, 32_768, 1);
-    close(
-        uma_prices.prompt_seconds_for(8, &held, PassForm { chunk_div: 1, experts_shared: true }),
-        uma_prices.prompt_seconds_for(8, &held, PassForm::DEVICE),
-    );
+    close(uma_prices.prompt_seconds(8, &held), pass8_device);
 
-    // 3) Giant-expert NVMe-bound model (DS4.1-Flash shape: 384 experts, H=4096,
-    //    10.6 MB expert, 5 GB/s NVMe, prompt=5120): jumping from pass=4 (3 passes)
-    //    to pass=8 (2 passes) saves ~30s of NVMe reads vs ~2.5s of PCIe merged.experts,
-    //    so pass=8 (`experts_shared=true, chunk_div=4`) still decisively beats pass=4.
+    // 384 experts, 10.6 MB each, 5 GB/s NVMe, 5,120 prompt rows.
     let big_bytes = 10_600_000u64;
     let big_flops = 2 * 3 * 4096 * 1536u64;
     let big_pass = ExpertPass::new(
@@ -693,34 +716,356 @@ fn prompt_seconds_for_prices_pcie_experts_shared_and_chunk_div_physics() {
             num_layers
         ],
         HostReads::Read,
+    ).unwrap();
+    let big_link = PassLine::of(big_bytes as f64 / pcie_bps, big_flops as f64 / 30e12).unwrap();
+    let big_res = PassLine::of(big_bytes as f64 / device_bps, big_flops as f64 / 30e12).unwrap();
+    let big_gpu = GpuLines::new(big_link, big_res);
+    let big_mem = Nanoseconds::try_from((big_bytes as f64 / 40e9 * 1e9) as u32).unwrap();
+    let big_host = HostLines::discrete(
+        DiscreteHost::uncontended(
+            CpuOffload::Disabled,
+            big_mem,
+            big_link.weights,
+            expert_lines::ZERO_FILE_LINE,
+        ),
+        std::num::NonZeroU64::new(big_bytes).unwrap(),
     );
-    let big_gpu = GpuLines {
-        link: PassLine::of(big_bytes as f64 / pcie_bps, big_flops as f64 / 30e12).unwrap(),
-        resident: PassLine::of(big_bytes as f64 / device_bps, big_flops as f64 / 30e12).unwrap(),
-        moves: Moves::NONE,
-        baseline_dma: None,
-        contended_link: None,
-    };
-    let big_host = HostLines {
-        cpu: None,
-        memory: Some(Nanoseconds::try_from((big_bytes as f64 / 40e9 * 1e9) as u32).unwrap()),
-        joint_memory: None,
-        landing: None,
-        record_bytes: big_bytes,
-    };
     let big_line = ExpertLines { gpu: big_gpu, host: big_host };
-    let big_layers = StreamedLayers::new(
+    let big_layers = StreamedLayers::uniform_top_k(
         vec![384u64; num_layers],
         8,
         std::sync::Arc::from(vec![big_line; num_layers]),
     );
-    let big_routed = PassLayers::of_with_rows(&big_pass, vec![(384, 4096 * 2); num_layers], 8);
+    let big_routed = PassLayers::of(&big_pass, vec![384; num_layers], 8);
     let big_prices = BankPrices::new(big_layers, big_pass, big_routed, 1, read, compute, workload, 512, 5_120, 1);
     let big_held = HeldSlots::bank(32);
-    let big_pass4_dev = big_prices.prompt_seconds_for(4, &big_held, PassForm::DEVICE);
-    let big_pass8_shared = big_prices.prompt_seconds_for(8, &big_held, PassForm { chunk_div: 4, experts_shared: true });
-    assert!(
-        big_pass8_shared < big_pass4_dev,
-        "NVMe-bound giant-expert pass=8 shared ({big_pass8_shared:.3}s) must still beat pass=4 device ({big_pass4_dev:.3}s)"
+    let pass4 = big_prices.prompt_seconds(4, &big_held);
+    let pass8 = big_prices.prompt_seconds(8, &big_held);
+    assert!(pass8 < pass4, "NVMe-backed pass 8 ({pass8:.3}s) vs pass 4 ({pass4:.3}s)");
+}
+
+#[test]
+fn depth_quotes_share_only_the_same_visible_history_in_one_row_class() {
+    use std::sync::{Arc, Mutex};
+
+    let lookups = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&lookups);
+    let launches = Launches::for_workloads(
+        4,
+        [1, 4],
+        HistoryDomain::ContextWindow { max_history: 128 },
+        move |rows, depth| {
+            seen.lock().unwrap().push((rows, depth));
+            Ok(ClassQuote::Forecast(StepLaunches { total: 1, routed: Default::default() }))
+        },
     );
+    let unknown = launches.at(1).unwrap();
+    let empty = launches.at_depth(1, HistoryDepth::At(0)).unwrap();
+    assert!(!Arc::ptr_eq(&unknown, &empty));
+    assert!(Arc::ptr_eq(&empty, &launches.at_depth(1, HistoryDepth::At(0)).unwrap()));
+    let census = Census::new([(attention(), None)], 0, launches);
+    let figures = figures();
+    let pricing = Pricing { figures: &figures, lookahead: true };
+    for (rows, depth) in [(1, 0), (1, 64), (2, 64), (3, 64), (4, 128), (2, 1_024)] {
+        step_seconds(&census, &pricing, rows, depth).unwrap();
+    }
+    assert_eq!(
+        *lookups.lock().unwrap(),
+        vec![
+            (1, HistoryDepth::Isolated),
+            (1, HistoryDepth::At(0)),
+            (1, HistoryDepth::At(64)),
+            (4, HistoryDepth::At(64)),
+            (4, HistoryDepth::At(128)),
+        ]
+    );
+
+    let zero_window = Launches::for_workloads(
+        1,
+        [1],
+        HistoryDomain::ContextWindow { max_history: 0 },
+        |_, depth| {
+            assert_eq!(depth, HistoryDepth::At(0));
+            Ok(ClassQuote::Forecast(StepLaunches { total: 1, routed: Default::default() }))
+        },
+    );
+    let empty = zero_window.at_depth(1, HistoryDepth::At(0)).unwrap();
+    assert!(Arc::ptr_eq(&empty, &zero_window.at_depth(1, HistoryDepth::At(512)).unwrap()));
+}
+
+#[test]
+fn selected_device_estimate_is_scoped_to_canonical_sequences_and_not_front_routes() {
+    let offers = Launches::for_workloads(
+        8,
+        [4, 8, 16],
+        HistoryDomain::ContextWindow { max_history: u32::MAX },
+        |class, depth| {
+            Ok(ClassQuote::Selected {
+                estimate: std::sync::Arc::new(pricing::SelectedEstimate {
+                    plan_id: "ordinary".into(),
+                    target: seismic_topology::PhysicalIdentity::Host { machine: "fixture".into() },
+                    precision_digest: [42; 32],
+                    class_rows: class as u32,
+                    history_tokens: depth
+                        .tokens()
+                        .into_iter()
+                        .map(|tokens| (0, pricing::ObservedHistory::from(tokens)))
+                        .collect(),
+                    scan_visits: Default::default(),
+                    launches: 1,
+                    dram_bytes: 1_000_000,
+                    l2_bytes: 0,
+                    working_set_bytes: 0,
+                    extrapolated_working_set: false,
+                    critical_path_us: 200.,
+                    capacity_us: 100.,
+                    exchange_service_us: 0.,
+                    wall_us: 200.,
+                    unresolved: Vec::new(),
+                }),
+                routed: Default::default(),
+            })
+        },
+    );
+    let make_census = |launches| Census::new([(attention(), None), (routed(), None)], 0, launches);
+    let selected = make_census(offers);
+    let inventory = make_census(Launches::for_classes(8, [4, 8, 16], |_| {
+        Ok(StepLaunches { total: 1, routed: Default::default() })
+    }));
+    let figures = figures();
+    let pricing = Pricing { figures: &figures, lookahead: true };
+    let price = |census: &Census, sequences, rows| launch_terms(census, &pricing, sequences, rows, 4096).unwrap();
+
+    for (sequences, rows) in [(4, 4), (1, 16)] {
+        let terms = price(&selected, sequences, rows);
+        let quote = selected.quote(rows, 4096).unwrap();
+        let ClassQuote::Selected { estimate, .. } = quote.as_ref() else { unreachable!() };
+        let pricing::DevicePrice::Selected(actual) = &terms.device else { panic!("missing selected estimate") };
+        assert!(std::sync::Arc::ptr_eq(estimate, actual));
+        close(terms.total(), 200e-6 + figures.step_seconds(true));
+        let mut no_forecast = figures.clone();
+        no_forecast.composition = Err(PriceError::Composition("no call forecast".into()));
+        no_forecast.rates.launch = 1.;
+        let no_forecast = Pricing { figures: &no_forecast, lookahead: true };
+        assert_eq!(launch_terms(&selected, &no_forecast, sequences, rows, 4096).unwrap(), terms);
+    }
+    for (sequences, rows) in [(1, 4), (2, 4), (2, 16)] {
+        let terms = price(&selected, sequences, rows);
+        assert!(matches!(terms.device, pricing::DevicePrice::Forecast { .. }));
+        close(terms.total(), price(&inventory, sequences, rows).total());
+    }
+    assert!(price(&selected, 2, 4).total() > price(&selected, 1, 4).total());
+
+    let missing = pricing::MissingServiceRates::DRAM;
+    let unpriced = make_census(Launches::for_workloads(
+        8,
+        [4, 8, 16],
+        HistoryDomain::Stateless,
+        move |_, _| {
+            Ok(ClassQuote::Unpriced {
+                counts: StepLaunches { total: 1, routed: Default::default() },
+                missing,
+            })
+        },
+    ));
+    assert_eq!(unpriced.launches(4).unwrap().launches(), 1);
+    assert_eq!(launch_terms(&unpriced, &pricing, 4, 4, 4096), Err(PriceError::MissingRates(missing)));
+    assert_eq!(price(&unpriced, 2, 4), price(&inventory, 2, 4));
+
+    let prices = LaunchPrices::new(TargetCensus::banked(selected.clone(), selected), figures, true);
+    let front = |fresh, held| {
+        prices
+            .front(
+                1,
+                1,
+                3,
+                4096,
+                &FrontRoutes::observed(vec![fresh; 3], held).unwrap(),
+            )
+            .unwrap()
+    };
+    let absent = front(5., 0.);
+    let held = front(5., 1.);
+    assert!(absent.streamed < held.streamed);
+    assert!(front(2., 1.).streamed < held.streamed);
+    close(absent.resident, held.resident);
+    close(held.resident, held.streamed);
+}
+
+#[test]
+fn launch_price_prerequisite_preserves_explicit_inspection_failures() {
+    use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = calls.clone();
+    let offers = Launches::for_workloads(4, [1, 4], HistoryDomain::Stateless, move |_, _| {
+        seen.fetch_add(1, Ordering::Relaxed);
+        Err("no admissible provider".into())
+    }).with_missing_launch_observation();
+    let census = Census::new([(projection(), None)], 0, offers);
+    let figures = figures();
+    let pricing = Pricing { figures: &figures, lookahead: true };
+    let price = || launch_terms(&census, &pricing, 1, 1, 100);
+    assert_eq!(price(), Err(PriceError::Uninspected { missing: pricing::MissingServiceRates::LAUNCH }));
+    assert!(matches!(launch_terms(&census, &pricing, 1, 8, 100), Err(PriceError::Launches(_))));
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+    let failure = PriceError::Launches("no admissible provider".into());
+    assert_eq!(census.launches(1).unwrap_err(), failure);
+    assert_eq!(price(), Err(failure.clone()));
+    // Off-class forecasts require actual launch inventory.
+    assert_eq!(launch_terms(&census, &pricing, 2, 4, 100), Err(failure));
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+}
+
+#[test]
+fn composed_step_charges_selected_dispatches_once_and_shares_row_quotes() {
+    use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+
+    let lookups = Arc::new(AtomicUsize::new(0));
+    let seen = lookups.clone();
+    let launches = Launches::for_classes(4, [1, 2, 4, 8], move |class| {
+        seen.fetch_add(1, Ordering::Relaxed);
+        match class {
+            1 => Ok(StepLaunches { total: 1, routed: Default::default() }),
+            2 => Err("unavailable for two rows".to_owned()),
+            4 => Ok(StepLaunches { total: 3, routed: Default::default() }),
+            8 => Ok(StepLaunches { total: 5, routed: Default::default() }),
+            _ => unreachable!(),
+        }
+    });
+    let census = Census::new([(projection(), None), (projection(), None)], 0, launches);
+    let figures = figures();
+    let pricing = Pricing { figures: &figures, lookahead: true };
+    assert_eq!(lookups.load(Ordering::Relaxed), 0);
+    for (rows, count) in [(1, 1), (3, 3), (4, 3)] {
+        let step = launch_terms(&census, &pricing, rows, rows, 1).unwrap();
+        let seismic_measure::pricing::DevicePrice::Forecast { calls, launches, dispatch_seconds, composition } = &step.device else {
+            panic!("uncomposed calls must remain a forecast");
+        };
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].multiplicity, 2);
+        assert_eq!(*launches, count);
+        close(*dispatch_seconds, count as f64 * figures.rates.launch);
+        let per_call = calls[0].seconds;
+        let work = per_call.bytes.max(per_call.compute) + per_call.fixed;
+        close(step.total(), composition * (2.0 * work + *dispatch_seconds) + step.step);
+    }
+    assert_eq!(lookups.load(Ordering::Relaxed), 2);
+    let clone = census.clone();
+    assert!(matches!(clone.launches(2), Err(PriceError::Launches(_))));
+    assert!(matches!(census.launches(2), Err(PriceError::Launches(_))));
+    assert_eq!(lookups.load(Ordering::Relaxed), 3);
+    assert!(matches!(clone.launches(0), Err(PriceError::DecodeRows { .. })));
+    let prefill = launch_terms(&clone, &pricing, 1, 5, 1).unwrap();
+    let seismic_measure::pricing::DevicePrice::Forecast { launches, dispatch_seconds, .. } = prefill.device else {
+        panic!("prefill must remain a forecast");
+    };
+    assert_eq!(launches, 5);
+    close(dispatch_seconds, 5.0 * figures.rates.launch);
+    assert!(matches!(clone.launches(9), Err(PriceError::Launches(_))));
+}
+
+/// Every point in a holding box is a rival, including exact ties. Use
+/// ordinary <= so a bound even one representable value too high fails.
+#[test]
+fn grouped_residency_bounds_cover_every_smaller_holding() {
+    let bytes = ExpertLines::REFERENCE_RECORD;
+    let read = ReadLine::new(4e-4, 1. / 2e8).unwrap();
+    let line = ExpertLines::reference(bytes);
+    let pass = |kind| (
+        RoutedKind(kind),
+        vec![Bytes { format: Q4K, bytes }],
+        vec![Flops { format: Q4K, flops: 2 * bytes }],
+    );
+    for e in [4, 5] {
+        let experts = vec![4, e];
+        let mut other = line;
+        if e == 5 {
+            other.host = HostLines::unified(expert_lines::ZERO_RECORD_LINE, other.host.record_bytes);
+        }
+        let layers = StreamedLayers::uniform_top_k(experts.clone(), 2, std::sync::Arc::from([line, other]));
+        let pass = ExpertPass::new(figures().rates, vec![pass(0), pass(1)], HostReads::Read).unwrap();
+        let routed = PassLayers::of(&pass, experts, 2);
+        let compute = FormSeconds { resident: 0.010, streamed: 0.012 };
+        let rates = WorkloadRates::prior(0.012, 100., 512., 0.1);
+        let prices = BankPrices::new(layers, pass, routed, 1, read, compute, rates, 3, 11, 2);
+        let bounds = prices.residency_bounds(2);
+        let mut checked = 0;
+        let pairs = |n: usize| (0..=n).flat_map(move |v| (0..=n-v).map(move |h| (v,h)));
+        for (a, b) in pairs(4) {
+            for (c, d) in pairs(e as usize) {
+                let held = HeldSlots::per_layer(vec![(a,b), (c,d)]);
+                let step = prices.step_seconds(&held);
+                let prompt = prices.prompt_seconds(2, &held);
+                assert_eq!(bounds.step_quote(&held).to_bits(), step.to_bits());
+                assert_eq!(bounds.prompt_quote(&held).to_bits(), prompt.to_bits());
+                let covered = a+b == 4 && c+d == e as usize;
+                if a < 4 || c < e as usize {
+                    assert!(prices.streamed_lower_bound() <= step);
+                }
+                for v in a..=4 {
+                    for w in c..=e as usize {
+                        for host in [[b,d], [4,e as usize]] {
+                            let upper = HeldSlots::per_layer(vec![(v,host[0]), (w,host[1])]);
+                            assert!(bounds.step_seconds(&upper, false) <= step, "{upper:?} vs {held:?}");
+                            assert!(bounds.prompt_seconds(&upper) <= prompt, "{upper:?} vs {held:?}");
+                            if covered {
+                                assert!(bounds.step_seconds(&upper, true) <= step);
+                            }
+                            checked += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(checked, 2 * 55 * if e == 4 { 55 } else { 91 });
+        let whole = HeldSlots::per_layer(vec![(4,0), (e as usize,0)]);
+        assert_eq!(bounds.step_seconds(&whole, true), compute.resident);
+        let empty = HeldSlots::per_layer(vec![(0,0), (0,0)]);
+        assert!(bounds.prompt_seconds(&empty) > prices.prompt_seconds(2, &whole));
+        assert!(bounds.step_seconds(&empty, false) > compute.streamed);
+    }
+}
+
+/// Nine target groups of four layers apiece and a four-layer draft.
+/// Unequal group capacities, variable coalescing and a partial final pass.
+#[test]
+fn grouped_residency_bounds_match_mixed_target_and_draft() {
+    let mut layers = Vec::new();
+    let mut lines = Vec::new();
+    let mut kinds = Vec::new();
+    for group in 0..10 {
+        let draft = group == 9;
+        let experts = if draft { 128 } else { 384 };
+        let bytes = ExpertLines::REFERENCE_RECORD + 4096 * (group / 2);
+        for _ in 0..4 {
+            layers.push(StreamedLayer { experts, choices: 6, draft });
+            lines.push(ExpertLines::reference(bytes));
+            kinds.push((
+                RoutedKind(group as u32),
+                vec![Bytes { format: Q4K, bytes }],
+                vec![Flops { format: Q4K, flops: 2 * bytes }],
+            ));
+        }
+    }
+    let pass = ExpertPass::new(figures().rates, kinds, HostReads::Read).unwrap();
+    let routed = PassLayers::of(&pass, layers.iter().map(|l| l.experts), 6);
+    let streamed = StreamedLayers::of_layers(crate::RoutingScenario::IndependentUniformTopK, layers.clone(), lines.into());
+    let prices = BankPrices::new(
+        streamed, pass, routed, 3, ReadLine::new(4e-4, 1. / 2e9).unwrap(),
+        FormSeconds { resident: 0.010, streamed: 0.012 },
+        WorkloadRates::prior(0.012, 100., 512., 0.1), 64, 513, 8,
+    ).with_tier_transfer(TierTransfer::DiscreteDma(ReadLine::new(1e-5, 1. / 25e9).unwrap()));
+    let bounds = prices.residency_bounds(4);
+    for host in [0usize, 53, 384] {
+        let held = HeldSlots::per_layer(layers.iter().enumerate().map(|(i, layer)| {
+            let v = [49, 49, 23, 31, 0, 384, 128, 383, 150, 47][i / 4];
+            (v, host.min(layer.experts as usize - v))
+        }).collect());
+        let step = prices.step_seconds(&held);
+        let prompt = prices.prompt_seconds(4, &held);
+        assert_eq!(step.to_bits(), bounds.step_quote(&held).to_bits());
+        assert_eq!(prompt.to_bits(), bounds.prompt_quote(&held).to_bits());
+        assert!(bounds.step_seconds(&held, host == 384) <= step);
+        assert!(bounds.prompt_seconds(&held) <= prompt);
+    }
 }

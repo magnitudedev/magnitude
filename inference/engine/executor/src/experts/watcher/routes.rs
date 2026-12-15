@@ -11,7 +11,6 @@ use crate::experts::Words;
 use crate::experts::interest::Judged;
 use crate::experts::reuse::StepKeys;
 use crate::planning::RegionWords;
-use magnitude_kernels::constants::VERIFY_ROWS;
 use std::sync::Mutex;
 
 /// One decode-form step's routes (a decode step's, or a prompt chunk's of
@@ -72,7 +71,7 @@ impl KeyRecords {
     /// copied while it holds them.
     pub(super) fn read(&self, steps: &Steps, sequence: Step, launch: DecodeLaunch) -> StepKeys {
         let rows = launch.rows;
-        let slot = (sequence % self.words.flight) as usize * VERIFY_ROWS as usize;
+        let slot = (sequence % self.words.flight) as usize * magnitude_kernels::entries::constants::VERIFY_ROWS as usize;
         let layers = steps
             .while_owned(sequence, |_| {
                 std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);

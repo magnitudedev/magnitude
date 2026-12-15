@@ -109,19 +109,14 @@ fn workloads(backend: BackendName, definition: &ModelDefinition) -> Vec<Workload
     workloads
 }
 
-/// What the RTX 3090's graphs hold as each backend measured them, as the
-/// engine's recorded setups price them (`tests/recorded`); every other
-/// recorded device is priced at its backend's bound, as an unmeasured load
-/// is (`platform::graph_pricing`). A macOS host builds no Vulkan backend, so
-/// it knows no Vulkan bound.
-fn pricing(machine: &str, backend: BackendName) -> Option<GraphPricing> {
-    Some(match (machine, backend) {
-        ("rtx3090", BackendName::Cuda) => {
-            GraphPricing::Measured(seismic::GraphCost::Pooled { graph: 92_663, launch: 8_102, granule: 2 << 20 })
-        }
-        ("rtx3090", BackendName::Vulkan) => GraphPricing::Measured(seismic::GraphCost::Chunked { launch: 0, chunk: 256 << 10 }),
-        (_, BackendName::Vulkan) if cfg!(target_os = "macos") => return None,
-        _ => GraphPricing::Bound(seismic::unmeasured_graph_cost(backend)),
+/// Hold the recording terms fixed across the synthetic capacity comparisons.
+/// The RTX 3090 fixture supplies these terms for both planners. This test
+/// varies topology and workload without asserting a price on other hardware.
+fn pricing(backend: BackendName) -> GraphPricing {
+    GraphPricing::Measured(match backend {
+        BackendName::Cuda => seismic::GraphCost::Pooled { graph: 92_663, launch: 8_102, granule: 2 << 20 },
+        BackendName::Vulkan => seismic::GraphCost::Chunked { launch: 0, chunk: 256 << 10 },
+        BackendName::Cpu | BackendName::Metal => seismic::GraphCost::None,
     })
 }
 
@@ -280,9 +275,7 @@ fn row(
     let failed = |stage: &str, error: String| Row { line: format!("{head} | {stage} fails: {error}"), regression: false, diverged: false, panicked: false };
     let mut definition = definition.clone();
     definition.decoder.context_limit = workload.context;
-    let Some(pricing) = pricing(machine, backend) else {
-        return failed("pricing", "this host knows no Vulkan graph bound".to_owned());
-    };
+    let pricing = pricing(backend);
     let device = crate::platform::selected(topology, status, &release, executor.clone(), pricing);
     let budget = match MemoryBudget::stable(topology, executor, status) {
         Ok(budget) => budget,
@@ -372,7 +365,11 @@ fn assessed(
             super::StructuralCharge::of(definition, draft).map(|charge| (charge, ())).map_err(|error| crate::PlanError::ResourcePlanning(format!("{error:?}")))
         })
         .map_err(|error| error.to_string())?;
-    let prepared = super::prepare_execution_assessment(definition.clone(), forms).map_err(|error| format!("{error:?}"))?;
+    let target = super::launches::QuoteTarget::for_legality_only(
+        forms.primary().draft.device().executor(),
+        forms.primary().structure.graph().target.census.precision.clone(),
+    );
+    let prepared = super::prepare_execution_assessment(definition.clone(), forms, target).map_err(|error| format!("{error:?}"))?;
     Ok(match super::assess_execution_fit(definition, &prepared, pricing, topology, status).map_err(|error| format!("{error:?}"))? {
         super::ExecutionAssessment::Fits(fit) => match fit.bank.as_ref().is_none_or(|bank| bank.whole()) {
             true => ("whole, fits".to_owned(), true),
@@ -385,11 +382,11 @@ fn assessed(
 /// The chain a served target's load is placed whole on, of `context` on
 /// `machine`'s `backend` at the service's limits; none where it is not
 /// placed whole.
-fn placed_chain(target: &(String, ModelDefinition, magnitude_artifacts::PackageManifest), machine: &str, topology: &DeviceTopology, backend: BackendName, context: u64) -> Option<usize> {
+fn placed_chain(target: &(String, ModelDefinition, magnitude_artifacts::PackageManifest), _machine: &str, topology: &DeviceTopology, backend: BackendName, context: u64) -> Option<usize> {
     let executor = topology.executors().iter().find(|executor| executor.backend() == backend).unwrap();
     let status = unopened(topology);
     let release = ReleaseRate::of_machine(None);
-    let device = crate::platform::selected(topology, &status, &release, executor.clone(), pricing(machine, backend).unwrap());
+    let device = crate::platform::selected(topology, &status, &release, executor.clone(), pricing(backend));
     let mut definition = target.1.clone();
     definition.decoder.context_limit = context;
     match plan(&definition, &target.2, &device, service(backend, &definition)).unwrap().placed::<AssessmentMemoryCharge>(&definition, None, &crate::assessment::Priced::Unavailable("parity places from memory alone".into()), &MemoryBudget::of_selected_stable(&device).unwrap()).unwrap() {
@@ -590,7 +587,7 @@ fn qwen3_6_with_its_draft_is_placed_on_an_m4_pro_and_an_rtx3090() {
         let status = unopened(&topology);
         let executor = topology.executors().iter().find(|executor| executor.backend() == backend).unwrap();
         let release = ReleaseRate::of_machine(None);
-        let device = crate::platform::selected(&topology, &status, &release, executor.clone(), pricing(machine, backend).unwrap());
+        let device = crate::platform::selected(&topology, &status, &release, executor.clone(), pricing(backend));
         let draft = ExecutionPlanner::prepare(
             &device,
             &manifest,
@@ -638,7 +635,7 @@ fn glm_5_3_flash_at_32k_fits_on_an_rtx3090_by_windowing_its_scratch_and_not_on_a
             .iter()
             .find(|executor| executor.backend() == BackendName::Cuda)
             .unwrap();
-        let card_pricing = pricing("rtx3090", BackendName::Cuda).unwrap();
+        let card_pricing = pricing(BackendName::Cuda);
         let device = crate::platform::selected(topology, &status, &release, executor.clone(), card_pricing);
         let draft = plan(&definition, manifest, &device, limits).unwrap();
         let budget = MemoryBudget::stable(topology, executor, &status).unwrap();
@@ -712,7 +709,11 @@ fn glm_5_3_flash_at_32k_fits_on_an_rtx3090_by_windowing_its_scratch_and_not_on_a
                 .unwrap()
                 .ceiling
         };
-        let prepared = super::prepare_execution_assessment(definition.clone(), forms).unwrap();
+        let target = super::launches::QuoteTarget::for_legality_only(
+            forms.primary().draft.device().executor(),
+            forms.primary().structure.graph().target.census.precision.clone(),
+        );
+        let prepared = super::prepare_execution_assessment(definition.clone(), forms, target).unwrap();
         match super::assess_execution_fit(&definition, &prepared, card_pricing, topology, &status).unwrap() {
             super::ExecutionAssessment::Fits(assessed) => {
                 let alloc = assessed
@@ -902,7 +903,7 @@ fn glm_5_3_flash_at_32k_fits_on_an_rtx3090_by_windowing_its_scratch_and_not_on_a
             .iter()
             .find(|executor| executor.backend() == BackendName::Cuda)
             .unwrap();
-        let pricing_16g = pricing("rtx3090", BackendName::Cuda).unwrap();
+        let pricing_16g = pricing(BackendName::Cuda);
         let device_16g = crate::platform::selected(&topology_16g, &status_16g, &release, executor_16g.clone(), pricing_16g);
         let draft_16g = plan(&definition, manifest, &device_16g, limits).unwrap();
         assert!(
@@ -917,7 +918,11 @@ fn glm_5_3_flash_at_32k_fits_on_an_rtx3090_by_windowing_its_scratch_and_not_on_a
                     .map_err(|error| crate::PlanError::ResourcePlanning(format!("{error:?}")))
             })
             .unwrap();
-        let prepared_16g = super::prepare_execution_assessment(definition.clone(), forms_16g).unwrap();
+        let target_16g = super::launches::QuoteTarget::for_legality_only(
+            forms_16g.primary().draft.device().executor(),
+            forms_16g.primary().structure.graph().target.census.precision.clone(),
+        );
+        let prepared_16g = super::prepare_execution_assessment(definition.clone(), forms_16g, target_16g).unwrap();
         assert!(
             matches!(
                 super::assess_execution_fit(&definition, &prepared_16g, pricing_16g, &topology_16g, &status_16g).unwrap(),
@@ -929,147 +934,46 @@ fn glm_5_3_flash_at_32k_fits_on_an_rtx3090_by_windowing_its_scratch_and_not_on_a
     }
 }
 
-/// Device-dependent `.seismic` contracts (`device.shared_bytes_per_group`,
-/// `device.units`, `device.max_group_threads`, `device.subgroup_width`) must
-/// evaluate cleanly with zero `ContractError::DeviceDependent` failures during
-/// both direct `EntryContract` evaluation (with `Some(&device)`) and full
-/// assessment graph construction (`StructuralCharge::of`) across CUDA and Metal.
+/// The device is an explicit input to every target specialization. Exercise
+/// the typed entries selected by the same preparation walk as serving.
 #[test]
-fn device_dependent_contracts_build_assessment_graphs_without_device_dependent_errors() {
-    use seismic::{ContractError, Element, EntryContract};
-
-    struct StubDevice {
-        units: u64,
-        shared_bytes_per_group: u64,
-        max_group_threads: u64,
-        subgroup_width: u64,
-    }
-    impl seismic::device::DeviceValues for StubDevice {
-        fn value(&self, name: &str) -> u64 {
-            match name {
-                "units" => self.units,
-                "shared_bytes_per_group" | "shared_bytes_per_unit" => self.shared_bytes_per_group,
-                "max_group_threads" => self.max_group_threads,
-                "subgroup_width" => self.subgroup_width,
-                "tensor_ops" => 1,
-                "fp4_mma" => 0,
-                other => panic!("unexpected device property {other:?}"),
+fn cuda_and_metal_assess_and_compile_discovered_targets() {
+    use super::catalog::{LIMITS, SELECTION};
+    use crate::planning::fixtures::{fixture_definition, fixture_manifest, RoutedShape, routed_fixture_definition, gemma_moe_fixture_manifest, sinkhorn_fixture_definition};
+    use seismic::kernel::RowRegime;
+    let dense = fixture_definition();
+    let routed = routed_fixture_definition(RoutedShape { layers: 1, experts: 16, selected: 2, hidden: 256, intermediate: 128 });
+    let streams = sinkhorn_fixture_definition(1);
+    let cases = [
+        (&dense, fixture_manifest(&dense), &["attention_kv", "dense_output", "sample_rows"][..]),
+        (&routed, gemma_moe_fixture_manifest(&routed), &["routed_gate_up"][..]),
+        (&streams, fixture_manifest(&streams), &["stream_mix_sinkhorn"][..]),
+    ];
+    for (topology, backend) in [(recorded::rtx3090(), BackendName::Cuda), (recorded::m4_pro(), BackendName::Metal)] {
+        let executor = topology.executors().iter().find(|e| e.backend() == backend).unwrap();
+        let device = seismic::step::assessment::device_spec_from_topology(executor);
+        for (definition, manifest, entries) in &cases {
+            let load = crate::ModelLoadPlan::derive(
+                manifest, definition, SELECTION, crate::resident_layout(ExecutionPath::Native, backend),
+                PlannedMethod::Plain, LIMITS,
+            ).unwrap();
+            let program = load.program_plan(definition, KvCodec::Dense).unwrap();
+            let target = crate::native::target_specializations(&definition.decoder, &load, program.target(), seismic::PrecisionContract::default()).unwrap();
+            for &entry in *entries {
+                let mut bindings = target.iter()
+                    .filter(|k| k.entry() == entry && k.regime() == RowRegime::Decode)
+                    .peekable();
+                assert!(bindings.peek().is_some(), "{entry} absent on {backend:?}");
+                for kernel in bindings {
+                    assert!(kernel.launch_count(&device).unwrap_or_else(|e| panic!("{entry} on {backend:?}: {e}")) > 0);
+                }
             }
         }
-
-        fn measured(&self, name: &str) -> Option<u64> {
-            Some(self.value(name))
-        }
     }
+}
 
-    let rtx3090_dev = StubDevice {
-        units: 82,
-        shared_bytes_per_group: 98_304,
-        max_group_threads: 1024,
-        subgroup_width: 32,
-    };
-    let m4_pro_dev = StubDevice {
-        units: 20,
-        shared_bytes_per_group: 32_768,
-        max_group_threads: 1024,
-        subgroup_width: 32,
-    };
-
-    let bf16 = Element::bf16();
-
-    // 1. Direct `EntryContract` checks across attention_prefill, dense, routed,
-    //    streams, and sampling: `Some(&dev)` succeeds with zero DeviceDependent
-    //    errors; `None` still reports `DeviceDependent` when a property is read.
-    let prefill_dims = [
-        ("M", 128),
-        ("T", 4096),
-        ("KV", 8),
-        ("G", 4),
-        ("P", 64),
-        ("S", 0),
-        ("I", 0),
-        ("U", 0),
-        ("F", 1),
-        ("NQ", 1),
-        ("N", 1),
-        ("NV", 0),
-        ("R", 1),
-        ("B", 0),
-        ("BR", 1),
-        ("SK", 0),
-        ("RA", 0),
-        ("RT", 0),
-        ("RO", 0),
-        ("VK", 0),
-        ("KR", 0),
-        ("AB", 0),
-        ("KS", 0),
-        ("TS", 0),
-    ];
-    assert!(
-        matches!(
-            magnitude_kernels::attention_prefill::Entry::contract_default_params(
-                BackendName::Cuda,
-                None,
-                &[("A", bf16)],
-                &prefill_dims,
-            ),
-            Err(ContractError::DeviceDependent(_))
-        ),
-        "attention_prefill on CUDA without a device must report DeviceDependent"
-    );
-    for (backend, dev) in [(BackendName::Cuda, &rtx3090_dev), (BackendName::Metal, &m4_pro_dev)] {
-        magnitude_kernels::attention_prefill::Entry::contract_default_params(
-            backend,
-            Some(dev),
-            &[("A", bf16)],
-            &prefill_dims,
-        )
-        .unwrap_or_else(|e| panic!("attention_prefill default_params on {backend:?}: {e:?}"));
-        magnitude_kernels::attention_prefill::Entry::contract_scratch_configs(
-            backend,
-            Some(dev),
-            &[("A", bf16)],
-            &prefill_dims,
-        )
-        .unwrap_or_else(|e| panic!("attention_prefill scratch_configs on {backend:?}: {e:?}"));
-
-        magnitude_kernels::dense_output::Entry::contract_default_params(
-            backend,
-            Some(dev),
-            &[("A", bf16), ("DW", bf16)],
-            &[("M", 32), ("O", 32), ("H", 2048), ("F", 5632), ("DS", 0), ("DB", 0)],
-        )
-        .unwrap_or_else(|e| panic!("dense_output default_params on {backend:?}: {e:?}"));
-
-        magnitude_kernels::routed_expand::Entry::contract_default_params(
-            backend,
-            Some(dev),
-            &[("A", bf16), ("EGW", bf16), ("EUW", bf16), ("SGW", bf16), ("SUW", bf16)],
-            &[("M", 16), ("H", 2048), ("E", 64), ("K", 8), ("F", 1536), ("S", 0), ("GS", 0), ("US", 0)],
-        )
-        .unwrap_or_else(|e| panic!("routed_expand default_params on {backend:?}: {e:?}"));
-
-        magnitude_kernels::stream_mix_sinkhorn::Entry::contract_default_params(
-            backend,
-            Some(dev),
-            &[],
-            &[("M", 16), ("H", 2048), ("S", 4), ("P", 4)],
-        )
-        .unwrap_or_else(|e| panic!("stream_mix_sinkhorn default_params on {backend:?}: {e:?}"));
-
-        magnitude_kernels::sample_rows::Entry::contract_default_params(
-            backend,
-            Some(dev),
-            &[],
-            &[("M", 1), ("V", 151_936)],
-        )
-        .unwrap_or_else(|e| panic!("sample_rows default_params on {backend:?}: {e:?}"));
-    }
-
-    // 2. Full assessment graph construction (`StructuralCharge::of`) for
-    //    `glm-5.3-flash-fp8` and a served Qwen3.8/Qwen3.6 MoE model on both
-    //    RTX 3090 (CUDA) and M4 Pro (Metal).
+#[test]
+fn recorded_cuda_and_metal_targets_build_structural_charges() {
     let mut models = vec![super::catalog::artifact_target("glm-5.3-flash-fp8")];
     let served = served_targets();
     if let Some(qwen) = served
@@ -1095,7 +999,7 @@ fn device_dependent_contracts_build_assessment_graphs_without_device_dependent_e
                 .iter()
                 .find(|executor| executor.backend() == backend)
                 .unwrap();
-            let pricing = pricing(machine, backend).unwrap();
+            let pricing = pricing(backend);
             let device = crate::platform::selected(&topology, &status, &release, executor.clone(), pricing);
             let limits = service(backend, &definition);
             let draft = plan(&definition, manifest, &device, limits)
@@ -1113,186 +1017,110 @@ fn device_dependent_contracts_build_assessment_graphs_without_device_dependent_e
     }
 }
 
-/// Regression test for the `v710-sc` (AMD RDNA3 Vulkan, 64 KiB shared memory)
-/// load failure where certifying a graph without binding the device's
-/// `DeviceProperties` fell back to `BackendFloor(Vulkan)` (32 KiB shared
-/// memory). At `qwen3.6-35b-a3b` head geometry (`2*P+S = 256, KV = 2, G = 8,
-/// M = 16`), `attention_prefill_k8v4` admits `ROWS = 128` on 64 KiB shared
-/// memory (`queries` scratch = 196608 bytes) but rejects it at the 32 KiB
-/// floor (`queries` scratch = 163840 bytes). Certifying inside
-/// `SizingScope::enter_with_device(Some(props))` covers the full 196608-byte
-/// scratch across both `NativeGraphLayout` and `SizingOutline` and records
-/// `props` on the resulting `NativeGraphLayout`.
+/// The V710 exposes twice the Vulkan minimum workgroup memory. Both
+/// K8/V4 prefill and state movement must retain the discovered device
+/// throughout scheduling and emission, including in offline assessment.
 #[test]
-fn device_certified_layout_covers_above_floor_shared_memory_scratch() {
-    use crate::programs::graph::draft::Certified;
-    use crate::programs::graph::sizing::{SizingOutline, SizingScope};
-    use seismic::device::{vulkan, DeviceProperties};
-    use seismic::{Element, NativeGraphLayout, NativeSpecialization};
+fn rdna3_prefill_and_state_copy_keep_the_discovered_workgroup_limit() {
+    use magnitude_kernels::entries::{attention_kv, copy_rows};
+    use seismic::kernel::{KernelEntry, RowRegime, compile_for_device_with_regime};
+    use seismic::{DeviceSpec, Element, PrecisionContract};
 
-    struct Rdna3Vulkan;
-    impl vulkan::Queries for Rdna3Vulkan {
-        fn amd_compute_units(&self) -> Option<u64> { Some(54) }
-        fn nv_shader_sm_count(&self) -> Option<u64> { None }
-        fn fallback_units(&self) -> Option<u64> { Some(54) }
-        fn required_subgroup_32(&self) -> Option<u64> { Some(32) }
-        fn fixed_subgroup_size(&self) -> Option<u64> { Some(32) }
-        fn max_compute_work_group_invocations(&self) -> Option<u64> { Some(1024) }
-        fn max_compute_shared_memory_size(&self) -> Option<u64> { Some(65_536) }
-        fn max_compute_work_group_count_x(&self) -> Option<u64> { Some(65_535) }
-        fn max_compute_work_group_count_y(&self) -> Option<u64> { Some(65_535) }
-        fn max_compute_work_group_count_z(&self) -> Option<u64> { Some(65_535) }
-        fn shader_float16(&self) -> Option<bool> { Some(true) }
-        fn shader_rounding_mode_rte_float16(&self) -> Option<bool> { Some(true) }
-        fn shader_signed_zero_inf_nan_preserve_float16(&self) -> Option<bool> { Some(true) }
-        fn cooperative_matrix(&self) -> Option<bool> { Some(true) }
-        fn cooperative_matrix_f16_16x16x16(&self) -> Option<bool> { Some(true) }
-        fn integer_dot_product_4x8_mixed_signedness_accelerated(&self) -> Option<bool> { Some(true) }
-        fn shader_buffer_float32_atomic_add(&self) -> Option<bool> { Some(true) }
-        fn shader_shared_int64_atomics(&self) -> Option<bool> { Some(true) }
-        fn shader_denorm_preserve_float32(&self) -> Option<bool> { Some(true) }
-        fn shader_fma_float32(&self) -> Option<bool> { Some(true) }
-        fn shader_rounding_mode_rte_float32(&self) -> Option<bool> { Some(true) }
-        fn shader_subgroup_uniform_control_flow(&self) -> Option<bool> { Some(true) }
-        fn shader_maximal_reconvergence(&self) -> Option<bool> { Some(true) }
-    }
-
-    let rdna3 = DeviceProperties::Vulkan(
-        vulkan::describe(&Rdna3Vulkan, &vulkan::Probed::default()).unwrap(),
-    );
-
-    // `qwen3.6-35b-a3b` K8/V4 attention block geometry at row class 16.
-    let dims: [(&str, u64); 25] = [
-        ("M", 16),
-        ("T", 4096),
-        ("KV", 2),
-        ("G", 8),
-        ("P", 32),
-        ("S", 192),
-        ("I", 0),
-        ("U", 0),
-        ("F", 1),
-        ("NQ", 1),
-        ("N", 1),
-        ("NV", 0),
-        ("R", 1),
-        ("B", 0),
-        ("BR", 1),
-        ("KC", 64),
-        ("KP", 16),
-        ("VC", 32),
-        ("VP", 16),
-        ("SK", 0),
-        ("RA", 0),
-        ("RT", 0),
-        ("RO", 0),
-        ("VK", 0),
-        ("HT", 0),
-    ];
-    let dim_lookup = |name: &str| dims.iter().find(|(n, _)| *n == name).map(|(_, v)| *v);
-    let implementation = seismic::generated::native_implementation_at::<
-        magnitude_kernels::attention_prefill_k8v4::Entry,
-    >(BackendName::Vulkan, &[("A", Element::bf16())])
-    .unwrap()
-    .expect("attention_prefill_k8v4 exists on Vulkan");
-
-    // 1. Verify the exact scratch_bound difference: 163840 at 32 KiB floor vs
-    //    196608 on 64 KiB RDNA3 where `ROWS = 128` is admitted.
-    let floor_bound = implementation
-        .at_device(&seismic::device::BackendFloor(BackendName::Vulkan))
-        .scratch_bound(&dim_lookup)
-        .unwrap();
-    let rdna3_bound = implementation
-        .at_device(&rdna3)
-        .scratch_bound(&dim_lookup)
-        .unwrap();
-    assert_eq!(floor_bound[0], 163_840, "32 KiB floor admits only ROWS=64");
-    assert_eq!(rdna3_bound[0], 196_608, "64 KiB RDNA3 admits ROWS=128");
-
-    // Verify ROWS=128 is rejected at the floor and admitted on RDNA3.
-    let mut spec = NativeSpecialization::new()
-        .with_param("ROWS", 128)
-        .with_param("SPLIT_GROUPS", 256);
-    for &(name, value) in &dims {
-        if implementation.statics.iter().any(|s| s == name) {
-            spec = spec.with_static(name, value);
+    fn check<E: KernelEntry>(device: &DeviceSpec, spec: &E::Spec, regime: RowRegime) {
+        let compiled = compile_for_device_with_regime(
+            E::SOURCE_MODULE, E::ENTRY_NAME, &E::encode_spec(spec),
+            E::spec_precision(spec).clone(), device, regime,
+        ).unwrap_or_else(|err| panic!("{} failed on V710 with {err}", E::ENTRY_NAME));
+        assert!(compiled.launches().len() > 0);
+        for kernel in compiled.launches() {
+            let bound = kernel.target();
+            assert_eq!(bound.legality_key(), device.legality_key());
+            assert_eq!(bound.limits().max_smem_bytes_per_cta, 65_536);
+            assert!(kernel.spirv_words().is_some_and(|words| !words.is_empty()));
+            assert!(kernel.plan().dynamic_smem_bytes <= bound.limits().max_smem_bytes_per_cta);
         }
     }
-    assert!(
-        implementation
-            .at_device(&seismic::device::BackendFloor(BackendName::Vulkan))
-            .admits(&spec)
-            .is_err(),
-        "ROWS=128 must be rejected at 32 KiB Vulkan floor"
+
+    let device = crate::offline_verify::vulkan_rdna3_target().device_spec;
+    let floor = seismic::step::assessment::InspectionTarget::Vulkan(None).spec();
+    assert_eq!(floor.limits().max_smem_bytes_per_cta, 32_768);
+    assert_ne!(device.legality_key(), floor.legality_key());
+    let attention = crate::operators::compiled::attention_kv_spec(
+        Element::bf16(), Element::named("AffineK8").unwrap(), Element::named("AffineV4").unwrap(),
+        attention_kv::RotaryLayout::HalfSplit, attention_kv::RotaryPlacement::Leading,
+        false, false, false, PrecisionContract::Exact,
     );
-    assert!(
-        implementation.at_device(&rdna3).admits(&spec).is_ok(),
-        "ROWS=128 must be admitted on 64 KiB RDNA3"
-    );
-
-    // 2. Certifying via `Certified::certify_group` with `SizingScope::enter_with_device`
-    //    records `Some(rdna3)` on `NativeGraphLayout`, while omitting the scope
-    //    records `None` (floor), which `Device::native_graph_with_layout` rejects.
-    fn build_copy<G: crate::programs::graph::draft::ElementBoundDraft>(
-        mut graph: G,
-        rows: u64,
-    ) -> Result<(G, ()), crate::GraphError> {
-        use crate::programs::graph::draft::GraphDraft;
-        use magnitude_kernels::copy_rows;
-        let elements = [("A", Element::f32())];
-        let entry = G::bind::<copy_rows::Entry>(&elements[..]);
-        let n = seismic::Dim::from(rows);
-        let t = seismic::Dim::from(32u64);
-        let kv = seismic::Dim::from(2u64);
-        let w = seismic::Dim::from(16u64);
-        let dimensions = [("N", &n), ("T", &t), ("KV", &kv), ("W", &w)];
-        let data = graph.port(Element::f32(), &[&t, &kv, &w])?;
-        let from = graph.input_for(entry, "from", &dimensions)?;
-        let to = graph.input_for(entry, "to", &dimensions)?;
-        let mut data_tensor = data.tensor().clone();
-        graph.enqueue::<copy_rows::Entry>(
-            entry,
-            &dimensions,
-            copy_rows::WorkflowArgs {
-                rows: (&mut data_tensor).into(),
-                from: from.tensor().into(),
-                to: to.tensor().into(),
-                slab_rows: seismic::Argument::from(32u32),
-            },
-        )?;
-        Ok((graph, ()))
-    }
-    let (floor_layout, _) =
-        NativeGraphLayout::certify_group(BackendName::Vulkan, &[16u64], build_copy).unwrap();
-    assert_eq!(floor_layout.device(), None);
-
-    let (device_layout, _) = {
-        let _scope = SizingScope::enter_with_device(Some(rdna3));
-        NativeGraphLayout::certify_group(BackendName::Vulkan, &[16u64], build_copy).unwrap()
-    };
-    assert_eq!(device_layout.device(), Some(rdna3));
-
-    // Verify SizingOutline and NativeGraphLayout agree on storage under RDNA3.
-    let (outline, _) = {
-        let _scope = SizingScope::enter_with_device(Some(rdna3));
-        SizingOutline::certify_group(BackendName::Vulkan, &[16u64], build_copy).unwrap()
-    };
-    assert_eq!(outline.storage_bytes(), device_layout.storage_bytes());
+    check::<attention_kv::Entry>(&device, &attention, RowRegime::Prefill);
+    let copy = crate::programs::native_state::state_copy_spec(Element::f32());
+    check::<copy_rows::Entry>(&device, &copy, RowRegime::General);
 }
 
-/// Regression test for `#314` / `#310` / `#308` / `#303`: Vulkan and Metal
-/// kernels with `repeat (ROUNDS)` (`attention_prefill`, `attention_prefill_k8v4`)
-/// expand launches by `ROUNDS` at seal time (`NativeGraphDraft::seal`) and in
-/// assessment (`SizingOutline`). Load-time certification (`NativeGraphLayout` via
-/// `NativeGraphMetadata`) must charge the exact same repeat-expanded launch
-/// census—even when `ROUNDS` exceeds 64 (e.g. Intel Arc iGPUs with `units = 1`,
-/// where `ROUNDS = 516` at 256K context).
-#[test]
-fn vulkan_and_metal_repeat_prefill_parity_between_sizing_outline_and_native_graph_layout() {
+fn assessed_prefill(
+    label: &str,
+    definition: &ModelDefinition,
+    manifest: &magnitude_artifacts::PackageManifest,
+    codec: KvCodec,
+    backend: BackendName,
+    device: &seismic::DeviceSpec,
+) -> u64 {
     use super::catalog::{LIMITS, SELECTION};
-    use crate::programs::graph::sizing::SizingScope;
-    use crate::{ModelLoadPlan, ResourceCapacity, ResourcePlanner, TensorOperations, resident_layout};
-    use seismic::device::{DeviceProperties, Probes, vulkan};
+    use crate::programs::decoder::{RowClass, bind::target_plan_storage};
+    use crate::{AssessmentGraphResourceBounds, Demand, ModelLoadPlan, resident_layout};
+    use seismic::kernel::RowRegime;
+
+    let method = PlannedMethod::Plain;
+    let load = ModelLoadPlan::derive(
+        manifest, definition, SELECTION, resident_layout(ExecutionPath::Native, backend), method, LIMITS,
+    ).unwrap_or_else(|e| panic!("{codec:?} on {label}: load: {e}"));
+    let program = load.program_plan(definition, codec).unwrap();
+    let state = crate::offline_verify::offline_state_plan(
+        definition, &load, method, codec, LIMITS, device,
+    )
+        .unwrap_or_else(|e| panic!("{codec:?} on {label}: state: {e}"));
+    let bounds = AssessmentGraphResourceBounds::derive(
+        definition, &load, &state, method, codec, LIMITS, backend,
+    ).unwrap_or_else(|e| panic!("{codec:?} on {label}: assessment: {e}"));
+    let inventory = bounds.specializations(&program);
+    let prepared = crate::native::target_specializations(&definition.decoder, &load, program.target(), seismic::PrecisionContract::default()).unwrap();
+    assert!(prepared.is_subset(&inventory), "missing target bindings on {label}");
+    let mut count = 0;
+    for kernel in prepared.iter().filter(|k| k.entry() == "attention_kv" && k.regime() == RowRegime::Prefill) {
+        let dispatches = kernel.launch_count(device)
+            .unwrap_or_else(|e| panic!("{codec:?} on {label}: prefill launches: {e}"));
+        assert!(dispatches > 0);
+        count += 1;
+    }
+    assert!(count > 0, "missing prefill attention for {codec:?} on {label}");
+
+    let charge = &bounds.target.charge;
+    let max_segments = magnitude_batching::power_of_two_class(state.target_state().span_limit()).unwrap();
+    let mut largest = 0;
+    for segments in [1, max_segments] {
+        let class = RowClass::from_shape(LIMITS.max_prefill_rows, segments);
+        assert!(class.is_prefill());
+        for demand in [Demand::NONE, Demand::SELECT] {
+            let allocation = target_plan_storage(
+                &definition.decoder, program.target(), &state, class, demand, false, None,
+            ).unwrap();
+            for (live, bound) in [(allocation.activation, charge.activation), (allocation.output, charge.output)] {
+                assert!(live.device <= bound.device && live.upload <= bound.upload
+                    && live.shared <= bound.shared && live.staged <= bound.staged && live.host <= bound.host,
+                    "{label} {codec:?}: {live:?} exceeds {bound:?}");
+            }
+            largest = largest.max(allocation.largest_allocation);
+        }
+    }
+    assert!(largest > 0 && largest <= charge.largest_slot_allocation());
+    largest
+}
+
+fn vulkan_prefill_device(
+    amd_units: Option<u64>,
+    nv_units: Option<u64>,
+    fallback_units: u64,
+    shared_bytes: u64,
+) -> seismic::DeviceSpec {
+    use seismic::device::{Probes, vulkan};
 
     struct SyntheticVulkan {
         amd_units: Option<u64>,
@@ -1304,8 +1132,22 @@ fn vulkan_and_metal_repeat_prefill_parity_between_sizing_outline_and_native_grap
         fn amd_compute_units(&self) -> Option<u64> { self.amd_units }
         fn nv_shader_sm_count(&self) -> Option<u64> { self.nv_units }
         fn fallback_units(&self) -> Option<u64> { Some(self.fallback_units) }
-        fn required_subgroup_32(&self) -> Option<u64> { Some(32) }
-        fn fixed_subgroup_size(&self) -> Option<u64> { Some(32) }
+        fn subgroups(&self) -> Option<seismic::device::VulkanSubgroupCapabilities> {
+            Some(seismic::device::VulkanSubgroupCapabilities {
+                default_subgroup_size: 32,
+                min_subgroup_size: 32,
+                max_subgroup_size: 32,
+                compute_full_subgroups: true,
+                basic: true,
+                vote: true,
+                ballot: true,
+                shuffle: true,
+                arithmetic: true,
+                uniform_control_flow: true,
+                maximal_reconvergence: true,
+                ..Default::default()
+            })
+        }
         fn max_compute_work_group_invocations(&self) -> Option<u64> { Some(1024) }
         fn max_compute_shared_memory_size(&self) -> Option<u64> { Some(self.shared_bytes) }
         fn max_compute_work_group_count_x(&self) -> Option<u64> { Some(65_535) }
@@ -1322,113 +1164,43 @@ fn vulkan_and_metal_repeat_prefill_parity_between_sizing_outline_and_native_grap
         fn shader_denorm_preserve_float32(&self) -> Option<bool> { Some(true) }
         fn shader_fma_float32(&self) -> Option<bool> { Some(true) }
         fn shader_rounding_mode_rte_float32(&self) -> Option<bool> { Some(true) }
-        fn shader_subgroup_uniform_control_flow(&self) -> Option<bool> { Some(true) }
-        fn shader_maximal_reconvergence(&self) -> Option<bool> { Some(true) }
     }
 
-    let make_vulkan = |amd_units, nv_units, fallback_units, shared_bytes| {
-        let mut probed = vulkan::Probed::default();
-        let _ = probed.record("cooperative_matrix_f16", seismic::device::ProbeResult::Answer(1));
-        DeviceProperties::Vulkan(
-            vulkan::describe(
-                &SyntheticVulkan { amd_units, nv_units, fallback_units, shared_bytes },
-                &probed,
-            )
-            .unwrap(),
-        )
-    };
-    let intel_arc = make_vulkan(None, None, 1, 32_768);
-    let strix_halo = make_vulkan(Some(40), None, 40, 65_536);
-    let rtx_a4000 = make_vulkan(None, Some(48), 48, 49_152);
-    let m4_pro_metal = recorded::m4_pro()
-        .executors()
-        .iter()
-        .find(|executor| executor.backend() == BackendName::Metal)
-        .and_then(Executor::properties);
+    let mut probed = vulkan::Probed::default();
+    probed.record("cooperative_matrix_f16", seismic::device::ProbeResult::Answer(1)).unwrap();
+    let props = vulkan::describe(
+        &SyntheticVulkan { amd_units, nv_units, fallback_units, shared_bytes },
+        &probed,
+    ).unwrap();
+    seismic::step::assessment::InspectionTarget::Vulkan(Some(props)).spec()
+}
 
+/// A long history exercises device-specific prefill scheduling and both ends
+/// of the segment range covered by the decoder's activation reservation.
+#[test]
+fn long_context_prefill_fits_assessed_storage_on_vulkan_and_metal() {
+    let topology = recorded::m4_pro();
+    let metal = topology.executors().iter().find(|e| e.backend() == BackendName::Metal).unwrap();
+    let devices = [
+        ("intel-arc", BackendName::Vulkan, vulkan_prefill_device(None, None, 1, 32_768)),
+        ("strix-halo", BackendName::Vulkan, vulkan_prefill_device(Some(40), None, 40, 65_536)),
+        ("rtx-a4000", BackendName::Vulkan, vulkan_prefill_device(None, Some(48), 48, 49_152)),
+        ("m4-pro", BackendName::Metal, seismic::step::assessment::device_spec_from_topology(metal)),
+    ];
     let mut definition = crate::planning::fixtures::fixture_definition();
     definition.decoder.context_limit = 262_144;
     let manifest = crate::planning::fixtures::fixture_manifest(&definition);
-    let devices = [
-        ("intel-arc-vulkan", BackendName::Vulkan, Some(intel_arc)),
-        ("strix-halo-vulkan", BackendName::Vulkan, Some(strix_halo)),
-        ("rtx-a4000-vulkan", BackendName::Vulkan, Some(rtx_a4000)),
-        ("m4-pro-metal", BackendName::Metal, m4_pro_metal),
-    ];
-
     for codec in [KvCodec::Dense, KvCodec::AffineK8V4] {
-        for (label, backend, properties) in devices {
-            let layout = resident_layout(ExecutionPath::Native, backend);
-            let load = ModelLoadPlan::derive(
-                &manifest,
-                &definition,
-                SELECTION,
-                layout,
-                PlannedMethod::Plain,
-                LIMITS,
-            )
-            .unwrap_or_else(|e| panic!("{codec:?} on {label}: derive failed: {e}"));
-            let program = load
-                .program_plan(&definition, codec)
-                .unwrap_or_else(|e| panic!("{codec:?} on {label}: program_plan failed: {e}"));
-            let state = ResourcePlanner::state_plan(
-                &definition,
-                &load,
-                PlannedMethod::Plain,
-                codec,
-                LIMITS,
-                ResourceCapacity {
-                    domain_bytes: 64 << 30,
-                    tensor_operations: TensorOperations::Absent,
-                    allocations: seismic::NativeAllocations::EXACT,
-                },
-            )
-            .unwrap_or_else(|e| panic!("{codec:?} on {label}: state_plan failed: {e}"));
-
-            let _scope = SizingScope::enter_with_device(properties);
-            let (differences, _, _) = crate::programs::native_target_graph::target_outline_differences(
-                backend,
-                &load,
-                &definition.decoder,
-                &state,
-                program.target(),
-                LIMITS,
-                load.pass(LIMITS),
-            );
-            assert!(
-                differences.is_empty(),
-                "{codec:?} on {label}: SizingOutline and NativeGraphLayout must match:\n{}",
-                differences.join("\n"),
-            );
-            if label == "intel-arc-vulkan" {
-                let checked = crate::programs::native_target_graph::checked_target_family(
-                    backend,
-                    &load,
-                    &definition.decoder,
-                    &state,
-                    program.target(),
-                    LIMITS,
-                    load.pass(LIMITS),
-                )
-                .unwrap();
-                assert!(
-                    checked.graphs.union.launches > 64 * checked.graphs.union.graphs,
-                    "{codec:?} on {label}: expected repeat expansion well above 64 launches/graph, got {:?}",
-                    checked.graphs.union,
-                );
-            }
+        for (label, backend, device) in &devices {
+            assessed_prefill(label, &definition, &manifest, codec, *backend, device);
         }
     }
 }
 
-/// Real-device Vulkan regression test for `#314` / `#310` / `#308` / `#303`:
-/// seals the full target graph family via `AttestedPrograms::prepare_target_graphs`
-/// at long context (`context_limit = 262_144`) on a live Vulkan GPU (skipped when
-/// no Vulkan device is present on the host). Verifies `prepared.rs`'s
-/// `sealed.within(&bound)` invariant holds for both `Dense` (`attention_prefill`)
-/// and `AffineK8V4` (`attention_prefill_k8v4`) multi-round repeat graphs.
+/// On a host exposing Vulkan, both codecs must prepare a usable target
+/// catalog under the same long-context policy as offline assessment.
 #[test]
-fn vulkan_long_context_repeat_prefill_prepares_target_graphs_on_device() {
+fn vulkan_long_context_prefill_prepares_target_on_device() {
     use super::catalog::LIMITS;
     use crate::{ResourceCapacity, ResourcePlanner, TensorOperations};
 
@@ -1477,8 +1249,8 @@ fn vulkan_long_context_repeat_prefill_prepares_target_graphs_on_device() {
             },
         )
         .unwrap_or_else(|e| panic!("Vulkan {codec:?}: state_plan failed: {e}"));
-        let programs = AttestedPrograms::prepare_draft(
-            &draft,
+        let (draft, programs) = AttestedPrograms::prepare_draft(
+            draft,
             &seismic::Charges::tally(&device),
             crate::TuningContext {
                 definition: &definition,
@@ -1486,69 +1258,68 @@ fn vulkan_long_context_repeat_prefill_prepares_target_graphs_on_device() {
                 observer: &crate::UnreportedTuning,
                 cache: None,
                 numerical_profile: crate::ResolvedNumericalProfile::standard(),
-                settings: crate::TuningSettings::STANDARD,
             },
-            crate::UnpreparedUnits::ServeDefaults,
         )
         .unwrap_or_else(|e| panic!("Vulkan {codec:?}: prepare_draft failed: {e}"));
-        programs
-            .prepare_target_graphs(
-                &device,
-                draft.load(),
-                &definition.decoder,
-                &state,
-                draft.programs().target(),
-                limits,
-                draft.load().pass(limits),
-                &seismic::Workers::new(seismic::threads::quota().get().min(8)),
-            )
-            .unwrap_or_else(|e| panic!("Vulkan {codec:?}: prepare_target_graphs failed: {e}"));
+        crate::programs::decoder::supports_target_plan(&definition.decoder, draft.programs().target())
+            .expect("admit the prepared target");
+        let probes = programs.qualification().decoder_probes();
+        assert!(!probes.is_empty());
+        assert!(probes.iter().all(|(_, digest)| *digest != [0; 32]));
+        let (catalog, selected) = programs.take_target().unwrap();
+        assert_eq!(&selected, draft.programs().target());
+        assert!(!catalog.regions.is_empty());
     }
 }
 
-/// Regression test for Issue #425: `deepseek41` and `glm5-next` on AMD Radeon
-/// Pro W7800 32 GB Vulkan RADV (`units = 70`, `max_allocation_bytes = 4 GiB - 4`)
-/// must scale `attention_prefill` vector partitions (`VECTOR_PARTS`) by `M * SLICES`
-/// so `prefill_arena` fits well under both RADV's `4 GiB - 4` and Windows AMD's
-/// `2 GiB` single-allocation ceilings instead of demanding ~8.7 GiB.
+/// A rank-fed indexer may score as soon as the normalized query projection
+/// and pooled keys are ready. Attention needs both the absorbed query and picks.
 #[test]
-fn vulkan_w7800_radv_deepseek41_and_glm5_next_prefill_arena_fits_allocation_limits() {
+fn glm_ranked_query_has_two_consumers_before_attention() {
     use super::catalog::{LIMITS, SELECTION};
-    use crate::programs::graph::sizing::SizingScope;
-    use crate::{ModelLoadPlan, ResourceCapacity, ResourcePlanner, TensorOperations, resident_layout};
-    use seismic::device::{DeviceProperties, Probes, vulkan};
+    use crate::programs::decoder::{RowClass, builder::{MixerStageNodes, build_target_step_graph}};
+    use crate::{Demand, ModelLoadPlan, resident_layout};
 
-    struct W7800Radv;
-    impl vulkan::Queries for W7800Radv {
-        fn amd_compute_units(&self) -> Option<u64> { Some(70) }
-        fn nv_shader_sm_count(&self) -> Option<u64> { None }
-        fn fallback_units(&self) -> Option<u64> { Some(70) }
-        fn required_subgroup_32(&self) -> Option<u64> { Some(32) }
-        fn fixed_subgroup_size(&self) -> Option<u64> { Some(32) }
-        fn max_compute_work_group_invocations(&self) -> Option<u64> { Some(1024) }
-        fn max_compute_shared_memory_size(&self) -> Option<u64> { Some(65_536) }
-        fn max_compute_work_group_count_x(&self) -> Option<u64> { Some(65_535) }
-        fn max_compute_work_group_count_y(&self) -> Option<u64> { Some(65_535) }
-        fn max_compute_work_group_count_z(&self) -> Option<u64> { Some(65_535) }
-        fn shader_float16(&self) -> Option<bool> { Some(true) }
-        fn shader_rounding_mode_rte_float16(&self) -> Option<bool> { Some(true) }
-        fn shader_signed_zero_inf_nan_preserve_float16(&self) -> Option<bool> { Some(true) }
-        fn cooperative_matrix(&self) -> Option<bool> { Some(true) }
-        fn cooperative_matrix_f16_16x16x16(&self) -> Option<bool> { Some(true) }
-        fn integer_dot_product_4x8_mixed_signedness_accelerated(&self) -> Option<bool> { Some(true) }
-        fn shader_buffer_float32_atomic_add(&self) -> Option<bool> { Some(true) }
-        fn shader_shared_int64_atomics(&self) -> Option<bool> { Some(true) }
-        fn shader_denorm_preserve_float32(&self) -> Option<bool> { Some(true) }
-        fn shader_fma_float32(&self) -> Option<bool> { Some(true) }
-        fn shader_rounding_mode_rte_float32(&self) -> Option<bool> { Some(true) }
-        fn shader_subgroup_uniform_control_flow(&self) -> Option<bool> { Some(true) }
-        fn shader_maximal_reconvergence(&self) -> Option<bool> { Some(true) }
+    let (definition, manifest) = crate::planning::fixtures::glm_slice_b_fixture();
+    let load = ModelLoadPlan::derive(
+        &manifest, &definition, SELECTION,
+        resident_layout(ExecutionPath::Native, BackendName::Cuda), PlannedMethod::Plain, LIMITS,
+    ).unwrap();
+    let program = load.program_plan(&definition, KvCodec::Dense).unwrap();
+    let (graph, layout) = build_target_step_graph(
+        seismic::DeviceId(0), &definition.decoder, program.target(), None,
+        RowClass::Decode { segments: 1 }, Demand::NONE, false,
+    ).unwrap();
+    let MixerStageNodes::Recurrent(recurrent) = layout.blocks[0].mixer else {
+        panic!("GLM slice A requires Kimi Delta");
+    };
+    let expand = recurrent.expand.expect("low-rank gate and decay");
+    let MixerStageNodes::Attention(nodes) = layout.blocks[1].mixer else {
+        panic!("GLM slice B requires attention");
+    };
+    let rank = nodes.rank.unwrap();
+    let selection = nodes.selection.unwrap();
+    let absorb = nodes.absorb.unwrap();
+    let grouped = nodes.grouped_output.unwrap();
+    for (producer, consumer) in [
+        (recurrent.project, expand.gate), (recurrent.project, expand.decay),
+        (recurrent.project, recurrent.step), (expand.gate, recurrent.step),
+        (expand.decay, recurrent.step), (recurrent.step, recurrent.output),
+        (nodes.project, rank.wide), (rank.wide, rank.up),
+        (rank.up, absorb), (rank.up, selection.score), (selection.pool, selection.score),
+        (absorb, nodes.kv), (selection.reads, nodes.kv),
+        (nodes.kv, grouped), (grouped, nodes.output),
+    ] {
+        let node = graph.nodes().iter().find(|node| node.id == consumer).unwrap();
+        assert!(node.predecessors.contains(&producer), "{producer:?} missing from {node:?}");
     }
+}
 
-    let mut probed = vulkan::Probed::default();
-    let _ = probed.record("cooperative_matrix_f16", seismic::device::ProbeResult::Answer(1));
-    let w7800 = DeviceProperties::Vulkan(vulkan::describe(&W7800Radv, &probed).unwrap());
-
+/// #425. The 64 × 512 MLA prefill must avoid the previous multi-GiB
+/// allocation on a W7800. Check each allocation against both driver limits.
+#[test]
+fn vulkan_w7800_mla_prefill_fits_allocation_limits() {
+    let w7800 = vulkan_prefill_device(Some(70), None, 70, 65_536);
     const RADV_MAX_ALLOCATION_BYTES: u64 = (4u64 << 30) - 4;
     const WINDOWS_AMD_MAX_ALLOCATION_BYTES: u64 = 2u64 << 30;
     const EXPECTED_PREFILL_ARENA_CEILING: u64 = 512u64 << 20;
@@ -1622,78 +1393,16 @@ fn vulkan_w7800_radv_deepseek41_and_glm5_next_prefill_arena_fits_allocation_limi
         (label.to_owned(), definition, manifest)
     };
 
-    let targets = [
-        make_mla_target("deepseek41-mla (VK=1, AB=0, G=64, W=512)", false),
-        make_mla_target("glm5-next-mla (VK=1, AB=1, G=64, W=512)", true),
-    ];
-
-    for (name, definition, manifest) in targets {
-        let layout = resident_layout(ExecutionPath::Native, BackendName::Vulkan);
-        let load = ModelLoadPlan::derive(
-            &manifest,
-            &definition,
-            SELECTION,
-            layout,
-            PlannedMethod::Plain,
-            LIMITS,
-        )
-        .unwrap_or_else(|e| panic!("{name} on W7800 Vulkan: derive failed: {e}"));
-        let program = load
-            .program_plan(&definition, KvCodec::Dense)
-            .unwrap_or_else(|e| panic!("{name} on W7800 Vulkan: program_plan failed: {e}"));
-        let state = ResourcePlanner::state_plan(
-            &definition,
-            &load,
-            PlannedMethod::Plain,
-            KvCodec::Dense,
-            LIMITS,
-            ResourceCapacity {
-                domain_bytes: 32u64 << 30,
-                tensor_operations: TensorOperations::Absent,
-                allocations: seismic::NativeAllocations::EXACT,
-            },
-        )
-        .unwrap_or_else(|e| panic!("{name} on W7800 Vulkan: state_plan failed: {e}"));
-
-        let _scope = SizingScope::enter_with_device(Some(w7800));
-        let checked = crate::programs::native_target_graph::checked_target_family(
-            BackendName::Vulkan,
-            &load,
-            &definition.decoder,
-            &state,
-            program.target(),
-            LIMITS,
-            load.pass(LIMITS),
-        )
-        .unwrap_or_else(|e| panic!("{name} on W7800 Vulkan: checked_target_family failed: {e}"));
-        let prefill_arena = *checked.prefill_arena.at(crate::PassLaunches::FLOOR);
-        eprintln!(
-            "{name} on W7800 RADV Vulkan: prefill_arena = {} bytes ({:.2} MiB)",
-            prefill_arena,
-            prefill_arena as f64 / (1024.0 * 1024.0)
+    for (name, definition, manifest) in [
+        make_mla_target("deepseek41-mla", false),
+        make_mla_target("glm5-next-mla", true),
+    ] {
+        let prefill = assessed_prefill(
+            &name, &definition, &manifest, KvCodec::Dense, BackendName::Vulkan, &w7800,
         );
-        assert!(
-            prefill_arena < EXPECTED_PREFILL_ARENA_CEILING,
-            "{name} on W7800 Vulkan: prefill_arena {prefill_arena} B exceeds 512 MiB ceiling \
-             (RADV max={RADV_MAX_ALLOCATION_BYTES}, Windows AMD max={WINDOWS_AMD_MAX_ALLOCATION_BYTES})"
-        );
-        assert!(prefill_arena <= WINDOWS_AMD_MAX_ALLOCATION_BYTES);
-        assert!(prefill_arena <= RADV_MAX_ALLOCATION_BYTES);
-
-        let (differences, _, _) = crate::programs::native_target_graph::target_outline_differences(
-            BackendName::Vulkan,
-            &load,
-            &definition.decoder,
-            &state,
-            program.target(),
-            LIMITS,
-            load.pass(LIMITS),
-        );
-        assert!(
-            differences.is_empty(),
-            "{name} on W7800 Vulkan: SizingOutline and NativeGraphLayout must match:\n{}",
-            differences.join("\n"),
-        );
+        assert!(prefill < EXPECTED_PREFILL_ARENA_CEILING, "{name}: {prefill} bytes");
+        assert!(prefill <= WINDOWS_AMD_MAX_ALLOCATION_BYTES);
+        assert!(prefill <= RADV_MAX_ALLOCATION_BYTES);
     }
 }
 
@@ -1748,7 +1457,7 @@ fn wddm_non_local_ceiling_accurately_sizes_host_tier_disk_spill_and_decode_speed
         cuda.max_allocation = vram_gib * GIB;
         // Realistic usable VRAM after CUDA driver/context reservation.
         cuda.memory = seismic::fixtures::CudaMemory::Own {
-            usable: Ok(vram_gib * GIB - 256 * MIB),
+            capacity: Ok(seismic::fixtures::CudaCapacity::ContextAdjusted(vram_gib * GIB - 256 * MIB)),
         };
         if let Some(shared_gib) = wddm_shared_gib {
             let luid = [0x40, 0x60, vram_gib as u8, ram_gib as u8, 0, 0, 0, 0];
@@ -1766,7 +1475,7 @@ fn wddm_non_local_ceiling_accurately_sizes_host_tier_disk_spill_and_decode_speed
     };
 
     let release = ReleaseRate::of_machine(None);
-    let card_pricing = pricing("rtx3090", BackendName::Cuda).unwrap();
+    let card_pricing = pricing(BackendName::Cuda);
     let costs = super::synthetic::costs();
     let figures = super::synthetic::streamed_figures();
 
@@ -1810,7 +1519,11 @@ fn wddm_non_local_ceiling_accurately_sizes_host_tier_disk_spill_and_decode_speed
                     .map_err(|e| crate::PlanError::ResourcePlanning(format!("{e:?}")))
             })
             .unwrap();
-        let prepared = super::prepare_execution_assessment(definition.clone(), forms).unwrap();
+        let target = super::launches::QuoteTarget::for_legality_only(
+            forms.primary().draft.device().executor(),
+            forms.primary().structure.graph().target.census.precision.clone(),
+        );
+        let prepared = super::prepare_execution_assessment(definition.clone(), forms, target).unwrap();
         let super::ExecutionAssessment::Fits(assessed) =
             super::assess_execution_fit(&definition, &prepared, card_pricing, topology, &status)
                 .unwrap()
@@ -1818,7 +1531,7 @@ fn wddm_non_local_ceiling_accurately_sizes_host_tier_disk_spill_and_decode_speed
             panic!("{label}: expected fit");
         };
         let bank = assessed.streamed_bank().expect("expected streamed MoE bank");
-        let super::Priced::Measured(layers) = super::streamed_layers(bank, &costs, &figures) else {
+        let super::Priced::Measured(layers) = super::streamed_layers(prepared.draft(), bank, &costs, &figures) else {
             panic!("{label}: synthetic figures must produce measured streamed layers");
         };
         let priced_figures = costs.figures(&prepared.all_censuses());
@@ -1832,7 +1545,7 @@ fn wddm_non_local_ceiling_accurately_sizes_host_tier_disk_spill_and_decode_speed
                 .each(|census| magnitude_cost_model::step_seconds(census, &step_pricing, 1, depth))
                 .unwrap();
             1.0 / layers
-                .step_seconds(None, figures.read, held, 1.0, compute)
+                .step_seconds(magnitude_cost_model::RoutingModel::GenericPrior, figures.read, held, 1.0, compute)
                 .total_seconds
         };
         let depth_4k = 4_096u32.min(assessed.fit_context_tokens);

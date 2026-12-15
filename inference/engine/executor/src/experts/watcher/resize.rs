@@ -665,7 +665,7 @@ impl Residency {
                     }
                 }
                 if !plans.is_empty() {
-                    self.rehoming = true;
+                    self.shared.set_rehoming(true);
                 }
                 Answer::RehomePlans(plans)
             }
@@ -678,7 +678,7 @@ impl Residency {
                         self.core.directory.commit_group_home_experts(group_commit.group, &group_commit.loaded);
                     }
                 }
-                self.rehoming = false;
+                self.shared.set_rehoming(false);
                 Answer::Done(trip())
             }
         };
@@ -693,7 +693,7 @@ impl Residency {
     /// words, the whole words learning which groups it left whole. The one
     /// way to the proof an answer takes.
     fn publish_resized(&mut self) -> Published {
-        if !self.rehoming {
+        if !self.shared.is_rehoming() {
             self.refill_tier();
         }
         self.publish_policy();
@@ -728,7 +728,12 @@ impl Residency {
     /// writes it back (`Directory::evict`), whose record the next boundary
     /// evicts once the copy ends.
     fn serve_evict(&mut self, evicting: Evicting, candidates: &Candidates, chain: Option<ScratchGroup>, trip: impl Fn() -> Trip) -> Result<ShrinkOutcome, String> {
-        let running = !self.shared.steps.idle();
+        // A cold step may need the entire landing window even before
+        // its first route signals. Shrink after its reader pin retires.
+        if self.shared.transport.landing_active() {
+            return Ok(ShrinkOutcome::Unavailable);
+        }
+        let running = !self.shared.steps_idle();
         if chain.is_some_and(|chain| !self.shared.steps.latest(chain.last())) {
             return Ok(ShrinkOutcome::Unavailable);
         }

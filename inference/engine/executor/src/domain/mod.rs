@@ -12,7 +12,7 @@ use crate::programs::graph::readout;
 use crate::{
     AllocatedResources, AttestedPrograms, CapacityError, Completion, ComponentLoader, ExecutionPlan,
     FeatureReader, FeatureRef, FeatureRows, FeatureSpan, Guess, HeadConditioning,
-    HeadLaunchInputs, HeadState, ImageRef, NativeGraphOutputLease, NativeGraphWorkspaceLease, Operation,
+    HeadLaunchInputs, HeadState, ImageRef, OutputLease, WorkspaceLease, Operation,
     Outcome, PoolClass, Priming, RequestId, ResidentHead, ResidentVision,
     ResourceDomain, ResourceDomainId, ResourceKind, RowResult, SelectSpec, Selected, SlotGuess,
     StateLaunchInputs, StateWork, TargetHostSlot, TargetLaunchInputs, TargetSlot, TargetTokens,
@@ -32,7 +32,10 @@ mod features;
 pub(crate) mod head;
 mod reader;
 mod serving_heap;
-pub use serving_heap::{DrafterYieldSignal, Followed, FrontRegime, StreamedVerifyPrior, TwoRowPricing, Yielded};
+pub use serving_heap::{
+    DrafterYieldSignal, Followed, FrontPending, FrontRegime, StreamedVerifyPrior, TwoRowPricing,
+    Yielded,
+};
 pub(crate) mod in_flight;
 mod input;
 mod ownership;
@@ -51,7 +54,7 @@ pub mod fixtures;
 mod domain_tests;
 
 pub use family::{
-    BankHolding, BankResize, BankResized, BankStep, ElasticBank, ExpertResidency, GrowthMode,
+    BankHolding, BankResize, BankResized, BankStep, ElasticBank, ExpertResidency,
     HostResidency, NativeFamily, ProgramFamily, ResizeTimes, RunningBegun, RunningPressure,
     TableResidency, OptionalComponent, TrafficHold, Trip,
 };
@@ -68,8 +71,13 @@ pub use state::{LoadCharge, StateBytes, StoreAllocation, StoreStateBytes};
 #[cfg(any(test, feature = "fixtures"))]
 pub use state::{SlotRelease, StateShrink, StateYield};
 pub use target::TargetHostTiming;
+#[cfg(test)]
+pub(crate) use target::reserved_segments;
+#[cfg(test)]
+pub(crate) use target::HistoryAdvance;
 pub(crate) use target::{
-    AppendedRuns, accepted_history, advance_blocks, cached_causal_domain, indexer_history,
+    AppendedRuns, SlotAppends, accepted_history, bidirectional_reads, cached_causal_domain,
+    indexer_history, row_histories,
 };
 
 use std::{
@@ -198,6 +206,9 @@ impl DomainError {
     ) -> Self {
         match error {
             seismic::TensorError::Execution(execution) => {
+                if execution.is_unfenced() {
+                    return Self::Device(crate::DeviceError::Lost(execution.to_string()));
+                }
                 if let Some(capacity) = Self::execution_capacity_refusal(&execution, split_host, 0, 0) {
                     return Self::Capacity(capacity);
                 }
@@ -575,9 +586,6 @@ pub struct DomainRequirements {
     /// drafter entry where its chunk primes one).
     head_demand: Vec<RowDemand>,
     head_banks: usize,
-    /// The logits rows a target launch projects (`projected_rows`): the
-    /// readout slot class it takes.
-    projected: usize,
     /// The operations claim the front queued step: nothing is reserved.
     claim: bool,
 }
@@ -603,9 +611,7 @@ pub struct DomainReservation {
 
 /// The logits rows a target launch of `operations` projects: a forward's
 /// rows that demand logits (decode and verification rows carry the demand,
-/// a prompt chunk's only its final row), else the rows it selects. Its
-/// readout slot is of the class that holds them
-/// (`AllocatedResources::target_readout_graph`).
+/// a prompt chunk's only its final row), else the rows it selects.
 pub(super) fn projected_rows(operations: &[Operation]) -> usize {
     operations
         .iter()
@@ -650,11 +656,11 @@ fn image_patch_rows(pool: PoolClass) -> Result<u64, CapacityError> {
 pub enum ReservedResources {
     Target(TargetGraphReservation),
     Head(
-        NativeGraphWorkspaceLease,
-        NativeGraphOutputLease,
+        WorkspaceLease,
+        OutputLease,
         HeadReservation,
     ),
-    Vision(NativeGraphWorkspaceLease, NativeGraphOutputLease),
+    Vision(WorkspaceLease, OutputLease),
 }
 
 /// The numerical state a head reservation moves into its flight, one entry
@@ -681,13 +687,8 @@ pub enum TargetGraphReservation {
 pub struct TargetLaunchReservation {
     boundary: Option<FeatureRef>,
     advances: Vec<OwnedStateAdvance>,
-    graph_workspace: NativeGraphWorkspaceLease,
-    graph_output: NativeGraphOutputLease,
-    /// The spare output slot of the chain the launch heads
-    /// (`TargetProgram::submit`).
-    spare_output: NativeGraphOutputLease,
-    readout_workspace: NativeGraphWorkspaceLease,
-    readout_output: NativeGraphOutputLease,
+    graph_workspace: WorkspaceLease,
+    graph_output: OutputLease,
     priming: Option<PrimingReservation>,
     /// The front head launch behind the group's chained forwards.
     front: Option<HeldFront>,
@@ -697,8 +698,8 @@ pub struct TargetLaunchReservation {
 /// leases.
 pub struct PrimingReservation {
     advance: OwnedStateAdvance,
-    graph_workspace: NativeGraphWorkspaceLease,
-    graph_output: NativeGraphOutputLease,
+    graph_workspace: WorkspaceLease,
+    graph_output: OutputLease,
 }
 
 impl DomainReservation {
@@ -1406,8 +1407,9 @@ impl LoadCosts {
         resident: &crate::ExecutionPlanDraft,
         planned: &crate::ExecutionPlanDraft,
         costs: &crate::assessment::ExecutorCosts,
+        target: &crate::assessment::launches::QuoteTarget,
     ) -> Result<Self, crate::assessment::AssessmentError> {
-        Ok(Self { prices: crate::assessment::launch_prices(definition, resident, planned, costs)? })
+        Ok(Self { prices: crate::assessment::launch_prices(definition, resident, planned, costs, target)? })
     }
 }
 
@@ -1453,10 +1455,8 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         self.family.expert_bank().map(ElasticBank::lines)
     }
 
-    /// What the load's graphs cost serving so far: graphs recorded and
-    /// replays that updated a graph's parameters to the storage they ran on,
-    /// of its own plans beside other loads on the device
-    /// (`seismic::NativeGraphFamily::graph_replays`).
+    /// Replay and capture totals for the device. Other programs using
+    /// the same device contribute to these counters.
     pub fn graph_replays(&self) -> seismic::GraphReplays {
         self.family.graph_replays()
     }
@@ -1757,6 +1757,17 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     }
 
     pub(crate) fn decode_price(&self) -> Result<Option<magnitude_cost_model::DecodePrice>, DomainError> {
+        self.decode_price_for_demand(None)
+    }
+
+    /// Build a live [`magnitude_cost_model::DecodePrice`] against this domain's
+    /// real measured `StreamedLayers`, `ReadLine`, and `FormSeconds`, using
+    /// either an explicit counterfactual future demand history (`Some(live)`)
+    /// or the live bank's current observed demand (`None`).
+    pub(crate) fn decode_price_for_demand(
+        &self,
+        demand: Option<magnitude_cost_model::LiveDecode>,
+    ) -> Result<Option<magnitude_cost_model::DecodePrice>, DomainError> {
         let (Some(measures), Some(bank)) = (self.measures.as_ref(), self.family.expert_bank()) else {
             return Ok(None);
         };
@@ -1774,34 +1785,20 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             Some(cached) => cached.clone(),
             None => bank.streamed_layers(lines.clone()),
         };
-        Ok(Some(match bank.live() {
+        let live_demand = match demand {
+            Some(explicit) => Some(explicit),
+            None => bank.live(),
+        };
+        Ok(Some(match live_demand {
             Some(live) => {
-                let live_rows = live.rows.round().max(1.0) as u32;
-                let mut compute = step(live_rows, live.depth)?;
-                if let Some(plan) = self.expert_bank_plan() {
-                    if !plan.whole_at(bank.slots()) {
-                        if let Some(measured) = bank.measured() {
-                            if let Some(terms) = measured.terms_for(measured.verifying, measured.depth) {
-                                let measured_rows = (1 + measured.depth) as u32;
-                                // Calibrate `compute.streamed` with the actual measured streamed
-                                // compute wall time (excluding miss I/O), scaled by the analytical
-                                // ratio when mixed verify/plain passes shift `live_rows` relative
-                                // to `measured_rows`, capturing real streamed/self-gated overhead
-                                // without double-counting misses or altering `compute.resident`.
-                                if terms.compute.is_finite() {
-                                    let measured_prior = if measured_rows == live_rows {
-                                        compute.streamed
-                                    } else {
-                                        step(measured_rows, live.depth)?.streamed
-                                    };
-                                    if measured_prior > 0.0 && terms.compute > measured_prior {
-                                        compute.streamed *= terms.compute / measured_prior;
-                                    }
-                                }
-                            }
-                        }
-                    }
+                // LiveDecode holds the mean exact rows, with no label for the
+                // form or number of guessed rows. A different pass cannot
+                // calibrate that forecast. A fractional mean has no launch.
+                let live_rows = live.rows as u32;
+                if live_rows == 0 || live.rows != f64::from(live_rows) {
+                    return Ok(None);
                 }
+                let compute = step(live_rows, live.depth)?;
                 magnitude_cost_model::DecodePrice::new(layers, live, read, compute)
             }
             None => magnitude_cost_model::DecodePrice::prior(layers, 1., read, step(1, 0)?),
@@ -2508,16 +2505,11 @@ impl ExecutorDomain<NativeFamily> {
                 programs,
                 resident,
                 definition.decoder.clone(),
-                resources.arena_bytes(),
                 resources.ledgers(),
                 &mut recorded,
             )
         })?;
-        let runtime_scratch = family
-            .target_runtime_scratch_bytes()
-            .map_err(DomainError::Input)?;
-        let device_store = resources.ledgers().device().store();
-        recorded.record_with_reserve(constants, &device_store, runtime_scratch);
+        recorded.record(constants);
         Self::with_family(
             execution,
             definition,
@@ -2775,7 +2767,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             matches!(
                 ledger.standing(),
                 Some(
-                    crate::memory::ledger::Standing::Shortage(_)
+                    crate::memory::ledger::Standing::Shortage
                         | crate::memory::ledger::Standing::Wait
                         | crate::memory::ledger::Standing::Step
                 )
@@ -2876,7 +2868,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         self.memory.borrow_mut().watch_pressure(self.resources.ledgers().host(), wake);
     }
 
-    /// Submit a chain of target launches and its spare output slot
+    /// Submit a chain of target launches
     /// (`ProgramFamily::submit_target`). Its encoding reads memory between
     /// its submissions ([`MemoryProbe::running_pressure`]), so memory
     /// another program takes while a long chain runs is answered by a cut
@@ -2886,11 +2878,10 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     fn submit_chain(
         &mut self,
         chain: Chain<crate::ValidatedTargetLaunch>,
-        spare: crate::TargetGraphOutputLease,
-    ) -> Result<Chain<F::TargetSubmission>, crate::programs::ChainRefusal> {
+    ) -> Result<Chain<F::TargetSubmission>, crate::programs::ChainRefusal<F::TargetSubmission>> {
         // The family is lent to the chain, so the probe borrows the rest.
         let probe = MemoryProbe::of(&self.memory, self.resources.ledgers(), &self.answered, &self.resize_held);
-        let submitted = self.family.submit_target(chain, spare, &|bank| probe.running_pressure(bank));
+        let submitted = self.family.submit_target(chain, &|bank| probe.running_pressure(bank));
         self.note_running_cut();
         submitted
     }
@@ -3013,7 +3004,6 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 head_launches: 0,
                 head_demand: Vec::new(),
                 head_banks: 0,
-                projected: projected_rows(operations),
                 claim: true,
             });
         }
@@ -3294,7 +3284,6 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             head_launches,
             head_demand,
             head_banks,
-            projected: projected_rows(operations),
             claim: false,
         })
     }
@@ -3315,26 +3304,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         match requirements.lane {
             ReservationLane::Target => {
                 let graph = self.resources.target_graph();
-                if graph.available_workspace() == 0 || graph.available_output() < 2 {
-                    return Err(CapacityError::new(
-                        if graph.available_workspace() == 0 {
-                            ResourceKind::Workspace
-                        } else {
-                            ResourceKind::Output
-                        },
-                        if graph.available_workspace() == 0 { 1 } else { 2 },
-                        if graph.available_workspace() == 0 {
-                            0
-                        } else {
-                            graph.available_output() as u64
-                        },
-                    ));
-                }
-                let readout = self.resources.target_readout_graph(requirements.projected);
-                available(
-                    Some(readout.available_workspace()),
-                    Some(readout.available_output()),
-                )?;
+                available(Some(graph.available_workspace()), Some(graph.available_output()))?;
             }
             ReservationLane::Head => {
                 let graph = self
@@ -3663,7 +3633,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                             .saturating_sub(bytes),
                     );
                     let constants = crate::planning::device_claim_bytes_for_allocations(
-                        device.backend(),
+                        device.info(),
                         self.head_component
                             .loader()
                             .ok_or_else(|| DomainError::Input("head component is disabled".into()))?
@@ -3743,16 +3713,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                     let bound = (|| -> Result<(), DomainError> {
                         binding.allocate(&device, |charges| self.family.bind_head(charges, resident, &self.definition))?;
                         let mut binding_claims = binding.into_claims();
-                        let head_scratch = self.family.head_runtime_scratch_bytes();
-                        let device_store = self.resources.ledgers().device().store();
-                        for claim in &mut binding_claims {
-                            let reserve = if claim.store() == device_store {
-                                head_scratch
-                            } else {
-                                0
-                            };
-                            claim.fit_allocated_with_reserve(reserve);
-                        }
+                        binding_claims.iter_mut().for_each(crate::memory::ledger::Claim::fit_allocated);
                         self.head_component.mark_bound(binding_claims);
                         self.hold_bound_head(claiming)
                     })();
@@ -3781,7 +3742,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                         .saturating_sub(self.execution.resources().bytes().head_weights),
                 );
                 let constants = crate::planning::device_claim_bytes_for_allocations(
-                    device.backend(),
+                    device.info(),
                     loader.binding_constant_allocations().map_err(DomainError::Input)?,
                     available_room,
                 )
@@ -3801,16 +3762,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                     )?;
                     binding.allocate(&device, |charges| self.family.bind_head(charges, resident, &self.definition))?;
                     let mut binding_claims = binding.into_claims();
-                    let head_scratch = self.family.head_runtime_scratch_bytes();
-                    let device_store = self.resources.ledgers().device().store();
-                    for claim in &mut binding_claims {
-                        let reserve = if claim.store() == device_store {
-                            head_scratch
-                        } else {
-                            0
-                        };
-                        claim.fit_allocated_with_reserve(reserve);
-                    }
+                    binding_claims.iter_mut().for_each(crate::memory::ledger::Claim::fit_allocated);
                     self.head_component.mark_bound(binding_claims);
                     self.hold_bound_head(claiming)
                 })();
@@ -3835,7 +3787,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                             .saturating_sub(bytes),
                     );
                     let constants = crate::planning::device_claim_bytes_for_allocations(
-                        device.backend(),
+                        device.info(),
                         self.vision_component
                             .loader()
                             .ok_or_else(|| DomainError::Input("vision component is disabled".into()))?
@@ -3943,7 +3895,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                         .saturating_sub(self.execution.resources().bytes().vision_weights),
                 );
                 let constants = crate::planning::device_claim_bytes_for_allocations(
-                    device.backend(),
+                    device.info(),
                     loader.binding_constant_allocations().map_err(DomainError::Input)?,
                     available_room,
                 )
@@ -3997,7 +3949,16 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             None => {
                 use crate::memory::{ClaimDemand, ledger::CommittedKind};
                 let weights = self.claim_growth(claiming, CommittedKind::Component, ClaimDemand { device: resident, ..Default::default() })?;
-                let upload = self.claim_growth(claiming, CommittedKind::Upload, ClaimDemand { device: peak, staged: peak, ..Default::default() })?;
+                let upload_device = self.domain.device().backing_bytes_for_allocation(peak);
+                let upload = self.claim_growth(
+                    claiming,
+                    CommittedKind::Upload,
+                    ClaimDemand {
+                        device: upload_device,
+                        staged: peak.max(upload_device),
+                        ..Default::default()
+                    },
+                )?;
                 loader
                     .import(weights, upload)
                     .map(|imported| (imported, true))
@@ -4026,8 +3987,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 ))
             }
             ResidencyError::Import(WeightImportError::Allocation(
-                AllocationError::Tensor(error)
-                | AllocationError::Workflow(seismic::WorkflowError::TensorView(error)),
+                AllocationError::Tensor(error),
             )) => match error {
                 seismic::TensorError::Execution(execution) => {
                     if let Some(capacity) = DomainError::execution_capacity_refusal(
@@ -4105,26 +4065,13 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 let graph_workspace = graph
                     .acquire_workspace()
                     .unwrap_or_else(|error| invariant("target graph workspace", error));
-                let output = || {
-                    graph
-                        .acquire_output()
-                        .unwrap_or_else(|error| invariant("target graph output", error))
-                };
-                let (graph_output, spare_output) = (output(), output());
-                let readout = self.resources.target_readout_graph(requirements.projected);
-                let readout_workspace = readout
-                    .acquire_workspace()
-                    .unwrap_or_else(|error| invariant("target readout workspace", error));
-                let readout_output = readout
+                let graph_output = graph
                     .acquire_output()
-                    .unwrap_or_else(|error| invariant("target readout output", error));
+                    .unwrap_or_else(|error| invariant("target output", error));
                 ReservedResources::Target(TargetGraphReservation::Launch(TargetLaunchReservation {
                     advances: Vec::with_capacity(operations.len()),
                     graph_workspace,
                     graph_output,
-                    spare_output,
-                    readout_workspace,
-                    readout_output,
                     priming: None,
                     front: None,
                     boundary,
@@ -4312,7 +4259,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         head_loader: Option<ComponentLoader<ResidentHead>>,
         vision_loader: Option<ComponentLoader<ResidentVision>>,
         family: F,
-        mut recorded: crate::memory::ledger::Recorded,
+        recorded: crate::memory::ledger::Recorded,
         request_slot: crate::memory::ledger::Claim,
     ) -> Result<(Box<Self>, StateBindings), DomainError> {
         assert_eq!(
@@ -4349,7 +4296,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         // them) as their allocations charged them, with groups of one
         // place; a group's class beyond it is claimed as the group opens
         // (`Self::open_group`).
-        let arena = recorded.claim_arena(resources.ledgers().device());
+        let (arena, retained) = recorded.into_domain(resources.ledgers().device());
         let id = resources.domain().clone();
         let resources = Rc::new(resources);
         let family = Rc::new(family);
@@ -4364,7 +4311,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             definition,
             resources,
             arena,
-            _recorded: recorded.into_claims(),
+            _recorded: retained,
             requests: BTreeMap::new(),
             boundary: None,
             request_slot,
@@ -4453,7 +4400,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 };
                 let vision_has_idle = res
                     .vision_graph()
-                    .is_some_and(crate::VisionGraphPool::has_idle_slots);
+                    .is_some_and(crate::VisionPool::has_idle_slots);
                 let vision_freed = res
                     .vision_graph()
                     .map_or(0, |pool| pool.idle_bytes_in(&store));
@@ -4471,7 +4418,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 gap.set(false);
                 let retired = if has_places {
                     ExecutorDomain::detach_idle_class_group(&*fam, &res, &ic.borrow(), &srv, Quiet(()))
-                        .map_err(|error| crate::memory::ledger::ReclaimError::Invariant(error.to_string()))?
+                        .map_err(|error| crate::memory::ledger::ReclaimError(error.to_string()))?
                 } else {
                     None
                 };
@@ -4580,11 +4527,11 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             let returned = changes.change(|_| -> Result<u64, crate::memory::ledger::ReclaimError> {
                 let mut rel = target
                     .shrink_by_pool(&target_next)
-                    .map_err(|error| crate::memory::ledger::ReclaimError::Invariant(error.to_string()))?;
+                    .map_err(|error| crate::memory::ledger::ReclaimError(error.to_string()))?;
                 if let Some(head) = head {
                     let h = head
                         .shrink_by_pool(&head_next)
-                        .map_err(|error| crate::memory::ledger::ReclaimError::Invariant(error.to_string()))?;
+                        .map_err(|error| crate::memory::ledger::ReclaimError(error.to_string()))?;
                     rel.history += h.history;
                     rel.recurrent += h.recurrent;
                 }
@@ -4603,7 +4550,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                     total = total.saturating_add(
                         history_pool
                             .return_freed_sync(h_need)
-                            .map_err(|error| crate::memory::ledger::ReclaimError::Invariant(error.to_string()))?,
+                            .map_err(|error| crate::memory::ledger::ReclaimError(error.to_string()))?,
                     );
                 }
                 if let Some(r_pool) = &recurrent_pool {
@@ -4616,7 +4563,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                         total = total.saturating_add(
                             r_pool
                                 .return_freed_sync(r_need)
-                                .map_err(|error| crate::memory::ledger::ReclaimError::Invariant(error.to_string()))?,
+                                .map_err(|error| crate::memory::ledger::ReclaimError(error.to_string()))?,
                         );
                     }
                 }
@@ -4800,8 +4747,29 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     pub fn execution_backend(&self) -> seismic::BackendName {
         self.execution.device().backend()
     }
+    /// Empirically measured [`seismic::HardwareProfile`] of this domain's opened device.
+    pub fn hardware_profile(&self) -> seismic::HardwareProfile {
+        self.domain.device().hardware_profile().clone()
+    }
     pub fn resources(&self) -> &ResourceDomain {
         &self.domain
+    }
+
+    /// Hot-reload `(row_class, demand)` in place on the live target program's
+    /// single-owner `GenerationRegistry`, preserving resident state and
+    /// keeping any in-flight `PinnedStepCompletion` generations alive until
+    /// drained. Returns `None` for program families without a target program.
+    pub fn hot_reload_row_class(
+        &self,
+        row_class: crate::programs::RowClass,
+        demand: crate::Demand,
+    ) -> Option<
+        Result<
+            crate::programs::decoder::PublishReceipt,
+            crate::programs::decoder::TargetReloadError,
+        >,
+    > {
+        self.family.hot_reload_row_class(row_class, demand)
     }
 
     /// Pre-claimed [`crate::memory::ledger::CommittedKind::Measurement`] room

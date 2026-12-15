@@ -1668,7 +1668,7 @@ fn streamed_verify_prior_avoids_blind_widest_first_probing_and_larger_clamp() {
 #[test]
 fn observe_streamed_invalidates_target_costs_on_regime_epoch_change_preserving_draft() {
     use magnitude_cost_model::{
-        Census, DraftCensus, DraftMethod, DraftWidthCensus, Kind, LaunchCounts, LaunchPrices,
+        Census, DraftCensus, DraftMethod, DraftWidthCensus, Launches, StepLaunches, LaunchPrices,
         LayerCall, RoutedCall, RoutedKind, TargetCensus,
     };
     use seismic_measure::pricing::{Bytes, Figures, Flops, Format, Rates, Storage, Work};
@@ -1755,7 +1755,7 @@ fn observe_streamed_invalidates_target_costs_on_regime_epoch_change_preserving_d
         flops: vec![(BF16, 60e12)],
         history: Vec::new(),
         launch: 5e-6,
-        decode: None,
+        decode: Some(seismic_measure::pricing::RowSlopeLine { fixed: 0., row: 1. / 60e12 }),
     };
     let figures = Figures {
         rates,
@@ -1768,25 +1768,17 @@ fn observe_streamed_invalidates_target_costs_on_regime_epoch_change_preserving_d
         row_flops: vec![Flops { format: BF16, flops: 2_000_000 }],
         ..Work::default()
     };
-    let kind = Kind {
-        work,
-        launches: LaunchCounts::new(vec![Ok(1); 8]),
-    };
-    let target_census = Census::new(vec![(kind.clone(), None)], 0, 8);
+    let target = Launches::for_classes(8, [u64::MAX], |_| Ok(StepLaunches { total: 1, routed: Default::default() }));
+    let draft = Launches::for_classes(8, [u64::MAX], |_| Ok(StepLaunches { total: 1, routed: [(RoutedKind(0), 1)].into() }));
+    let target_census = Census::new([(work.clone(), None)], 0, target);
     let banked_draft_census = Census::new(
-        vec![(
-            kind,
-            Some(LayerCall::Routed(RoutedCall {
-                kind: RoutedKind(0),
-                layer: 0,
-            })),
-        )],
+        [(work, Some(LayerCall::Routed(RoutedCall { kind: RoutedKind(0), layer: 0 })))],
         0,
-        8,
+        draft,
     );
     let banked_draft_prices = LaunchPrices::with_draft(
         TargetCensus::Resident(target_census),
-        Some(DraftCensus {
+        DraftCensus {
             method: DraftMethod::Block,
             widths: vec![DraftWidthCensus {
                 proposals: 4,
@@ -1795,7 +1787,7 @@ fn observe_streamed_invalidates_target_costs_on_regime_epoch_change_preserving_d
             }],
             max_proposals: 4,
             banked: false,
-        }),
+        },
         figures,
         false,
     );
@@ -2107,7 +2099,7 @@ fn smooth_kv_driven_bank_shrink_rescales_target_costs_conservatively_without_col
 #[test]
 fn launch_prices_supplies_draft_and_verify_priors_replaced_on_first_observation() {
     use magnitude_cost_model::{
-        Census, DraftCensus, DraftMethod, DraftWidthCensus, Kind, LaunchCounts,
+        Census, DraftCensus, DraftMethod, DraftWidthCensus, Launches, StepLaunches,
         LaunchPrices, TargetCensus,
     };
     use seismic_measure::pricing::{Bytes, Figures, Flops, Format, Rates, Storage, Work};
@@ -2125,7 +2117,7 @@ fn launch_prices_supplies_draft_and_verify_priors_replaced_on_first_observation(
             flops: vec![(BF16, 60e12), (Q4K, 60e12)],
             history: Vec::new(),
             launch: 5e-6,
-            decode: None,
+            decode: Some(seismic_measure::pricing::RowSlopeLine { fixed: 0., row: 1. / 60e12 }),
         };
         let figures = Figures {
             rates,
@@ -2134,13 +2126,13 @@ fn launch_prices_supplies_draft_and_verify_priors_replaced_on_first_observation(
             step_round_trip: 200e-6,
         };
         let census_of = |bytes: u64| {
-            let launches = LaunchCounts::new((1..=8).map(|_| Ok(1)).collect());
+            let launches = Launches::for_classes(8, [u64::MAX], move |_| Ok(StepLaunches { total: 1, routed: Default::default() }));
             let work = Work {
                 weights: vec![Bytes { format: Q4K, bytes }],
                 row_flops: vec![Flops { format: Q4K, flops: bytes * 2 }],
                 ..Work::default()
             };
-            Census::new(vec![(Kind { work, launches }, None)], 0, 8)
+            Census::new([(work, None)], 0, launches)
         };
         let target = TargetCensus::Resident(census_of(target_bytes));
         let draft_c = census_of(draft_bytes);
@@ -2154,7 +2146,7 @@ fn launch_prices_supplies_draft_and_verify_priors_replaced_on_first_observation(
             max_proposals: 7,
             banked: false,
         };
-        LaunchPrices::with_draft(target, Some(draft), figures, true)
+        LaunchPrices::with_draft(target, draft, figures, true)
     };
 
     // 1. Expensive drafter vs small target: LaunchPrices prior avoids drafting immediately.
@@ -2174,7 +2166,7 @@ fn launch_prices_supplies_draft_and_verify_priors_replaced_on_first_observation(
     // 2. Fast drafter vs large target: LaunchPrices supplies D(g), V(v+1), and sigma_prior;
     //    live measurements replace each prior on first observation.
     let fast_prices = make_prices(9_000_000_000, 900_000_000, DraftMethod::Block);
-    let expected_d7 = fast_prices.draft_seconds(1, 7, 1024).unwrap().unwrap();
+    let expected_d7 = fast_prices.draft_seconds(1, 7, 1024).unwrap().seconds().unwrap();
     let expected_v8 = fast_prices.verify_seconds(1, 8, 1024).unwrap().resident;
     let expected_plain = fast_prices.plain_seconds(1, 1024).unwrap().resident;
 
@@ -2182,11 +2174,13 @@ fn launch_prices_supplies_draft_and_verify_priors_replaced_on_first_observation(
     fast_load.observe_launch_prices(Some(fast_prices));
     let mut ctrl = DraftController::new(7, fast_load.clone());
 
-    // Unscored depths stay optimistic (1.0) so high-acceptance workloads explore deeper widths
-    // rather than getting trapped at shallow widths by a pessimistic offline prior.
+    // Unscored depths use the structural `sigma_prior` cumulative survival curve
+    // when `LaunchPrices` supplies a `DraftMethod`.
     let prior_right = ctrl.right();
-    assert!((prior_right[0] - 1.0).abs() < 1e-12);
-    assert!((prior_right[1] - 1.0).abs() < 1e-12);
+    let expected_s1 = magnitude_cost_model::sigma_prior(DraftMethod::Block, 1);
+    let expected_s2 = expected_s1 * magnitude_cost_model::sigma_prior(DraftMethod::Block, 2);
+    assert!((prior_right[0] - expected_s1).abs() < 1e-12);
+    assert!((prior_right[1] - expected_s2).abs() < 1e-12);
 
     // Unmeasured launches return LaunchPrices priors directly.
     {
@@ -2235,6 +2229,106 @@ fn launch_prices_supplies_draft_and_verify_priors_replaced_on_first_observation(
     assert!((live_right[1] - 0.0).abs() < 1e-12);
 }
 
+/// Under `LaunchPrices` with `DraftMethod::Mtp`, unscored depths follow
+/// `sigma_prior(Mtp, depth)` so Round 1 picks a cost-optimal moderate width
+/// (e.g. `G = 3`) instead of over-drafting `G = 15`, and a single plain sample
+/// does not trigger `plain_unsettled` `M = 1` hijacks when `LaunchPrices`
+/// already prices plain decode.
+#[test]
+fn mtp_sigma_prior_avoids_cold_start_max_width_overdraft_and_plain_hijack() {
+    use magnitude_cost_model::{
+        Census, DraftCensus, DraftMethod, DraftWidthCensus, Launches, StepLaunches,
+        LaunchPrices, TargetCensus,
+    };
+    use seismic_measure::pricing::{Bytes, Figures, Flops, Format, Rates, Storage, Work};
+
+    const BF16: Format = Format("bf16");
+    const Q4K: Format = Format("q4k");
+
+    let rates = Rates {
+        activation: BF16,
+        weights: Storage::ALL
+            .iter()
+            .flat_map(|&storage| [(storage, BF16, 1_200e9), (storage, Q4K, 1_200e9)])
+            .collect(),
+        flops: vec![(BF16, 200e12), (Q4K, 200e12)],
+        history: Vec::new(),
+        launch: 5e-6,
+        decode: Some(seismic_measure::pricing::RowSlopeLine { fixed: 0., row: 1. / 200e12 }),
+    };
+    let figures = Figures {
+        rates,
+        composition: Ok(1.0),
+        step_pipelined: 50e-6,
+        step_round_trip: 200e-6,
+    };
+    let census_of = |bytes: u64, launches_per_step: u64| {
+        let launches = Launches::for_classes(16, [u64::MAX], move |_| Ok(StepLaunches { total: launches_per_step, routed: Default::default() }));
+        let work = Work {
+            weights: vec![Bytes { format: Q4K, bytes }],
+            row_flops: vec![Flops { format: Q4K, flops: bytes * 2 }],
+            ..Work::default()
+        };
+        Census::new([(work, None)], 0, launches)
+    };
+    let target = TargetCensus::Resident(census_of(2_500_000_000, 40));
+    // Autoregressive MTP: draft work scales linearly with `proposals`.
+    let head_pass_bytes = 180_000_000u64;
+    let draft = DraftCensus {
+        method: DraftMethod::Mtp,
+        widths: [1u8, 3, 7, 15]
+            .into_iter()
+            .map(|g| DraftWidthCensus {
+                proposals: g,
+                rows_per_sequence: 1,
+                census: census_of(head_pass_bytes * g as u64, 6 * g as u64),
+            })
+            .collect(),
+        max_proposals: 15,
+        banked: false,
+    };
+    let prices = LaunchPrices::with_draft(target, draft, figures, true);
+    let load = Arc::new(DraftLoad::default());
+    load.observe_launch_prices(Some(prices));
+    let mut ctrl = DraftController::new(15, load);
+
+    // Cold survival curve matches `sigma_prior(DraftMethod::Mtp, depth)`.
+    let right = ctrl.right();
+    let mut expected_surv = 1.0;
+    for (idx, &r) in right.iter().enumerate() {
+        expected_surv *= magnitude_cost_model::sigma_prior(DraftMethod::Mtp, idx + 1);
+        assert!(
+            (r - expected_surv).abs() < 1e-12,
+            "depth {} survival {} != sigma_prior {}",
+            idx + 1,
+            r,
+            expected_surv
+        );
+    }
+
+    // Round 1 must NOT over-draft G = 15.
+    let round1 = ctrl.generate(15, 1024, true);
+    assert!(
+        round1 > 0 && round1 < 15,
+        "expected moderate cold-start MTP width (< 15), got {round1}"
+    );
+
+    // Observing a single plain M = 1 sample (!plain.proven()) must not hijack
+    // active drafting rounds into back-to-back M = 1 bursts when LaunchPrices
+    // already prices plain decode.
+    ctrl.timed(
+        TimedLaunch::Target,
+        Some(LaunchDuration::settled(std::time::Duration::from_micros(2500))),
+        1,
+        1,
+    );
+    let after_one_plain = ctrl.generate(15, 1024, true);
+    assert!(
+        after_one_plain > 0,
+        "expected drafting to continue without plain_unsettled hijack, got {after_one_plain}"
+    );
+}
+
 /// On cold start for a banked MoE target without a `StreamedVerifyPrior`
 /// (`verify_prior == None`), `RoundCosts::verify(1)` filters out `is_banked()`
 /// `LaunchPrices` and falls back to `0.0`. `RoundCosts::draft(g)` must match
@@ -2244,7 +2338,7 @@ fn launch_prices_supplies_draft_and_verify_priors_replaced_on_first_observation(
 #[test]
 fn cold_start_banked_moe_without_verify_prior_does_not_pit_draft_prior_against_zero_verify() {
     use magnitude_cost_model::{
-        Census, DraftCensus, DraftMethod, DraftWidthCensus, Kind, LaunchCounts,
+        Census, DraftCensus, DraftMethod, DraftWidthCensus, Launches, StepLaunches,
         LaunchPrices, TargetCensus,
     };
     use seismic_measure::pricing::{Bytes, Figures, Flops, Format, Rates, Storage, Work};
@@ -2261,7 +2355,7 @@ fn cold_start_banked_moe_without_verify_prior_does_not_pit_draft_prior_against_z
         flops: vec![(BF16, 60e12), (Q4K, 60e12)],
         history: Vec::new(),
         launch: 5e-6,
-        decode: None,
+        decode: Some(seismic_measure::pricing::RowSlopeLine { fixed: 0., row: 1. / 60e12 }),
     };
     let figures = Figures {
         rates,
@@ -2270,13 +2364,13 @@ fn cold_start_banked_moe_without_verify_prior_does_not_pit_draft_prior_against_z
         step_round_trip: 200e-6,
     };
     let census_of = |bytes: u64| {
-        let launches = LaunchCounts::new((1..=8).map(|_| Ok(1)).collect());
+        let launches = Launches::for_classes(8, [u64::MAX], move |_| Ok(StepLaunches { total: 1, routed: Default::default() }));
         let work = Work {
             weights: vec![Bytes { format: Q4K, bytes }],
             row_flops: vec![Flops { format: Q4K, flops: bytes * 2 }],
             ..Work::default()
         };
-        Census::new(vec![(Kind { work, launches }, None)], 0, 8)
+        Census::new([(work, None)], 0, launches)
     };
     let target = TargetCensus::Banked {
         resident: census_of(9_000_000_000),
@@ -2293,7 +2387,7 @@ fn cold_start_banked_moe_without_verify_prior_does_not_pit_draft_prior_against_z
         max_proposals: 7,
         banked: false,
     };
-    let banked_prices = LaunchPrices::with_draft(target, Some(draft), figures, true);
+    let banked_prices = LaunchPrices::with_draft(target, draft, figures, true);
     assert!(banked_prices.is_banked());
 
     let load = Arc::new(DraftLoad::default());
@@ -2849,7 +2943,7 @@ fn front_rows_cost_function_zero_in_gpu_bound_and_positive_in_high_acceptance_pa
         front_stall_saved_per_row: 0.001,
         front_waste_per_row: vec![0.002; 6],
         ..Default::default()
-    });
+    }).unwrap();
     assert_eq!(
         score_f(&gpu_bound, &high_acc),
         0,
@@ -2866,7 +2960,7 @@ fn front_rows_cost_function_zero_in_gpu_bound_and_positive_in_high_acceptance_pa
         front_stall_saved_per_row: 0.020,
         front_waste_per_row: vec![0.002; 6],
         ..Default::default()
-    });
+    }).unwrap();
     let f_high = score_f(&slack_exposed, &high_acc);
     assert!(
         f_high > 0,
@@ -2890,7 +2984,7 @@ fn front_rows_cost_function_zero_in_gpu_bound_and_positive_in_high_acceptance_pa
         front_stall_saved_per_row: 0.018,
         front_waste_per_row: vec![0.004; 6],
         ..Default::default()
-    });
+    }).unwrap();
     assert_eq!(
         score_f(&saturated_path, &high_acc),
         0,
@@ -2912,7 +3006,11 @@ fn front_rows_cost_function_zero_in_gpu_bound_and_positive_in_high_acceptance_pa
 ///   no thrashing penalty or narrow probe occurs and wide `K = 15` is preserved.
 #[test]
 fn ds4_vram_thrashing_prefers_and_probes_rows4_over_thrashing_rows6() {
-    use magnitude_cost_model::{Needed, NeededByForm, PathTerm, Regime, VerifyOverhead, VerifyRoutes, VramWorkingSet, Waste};
+    use magnitude_cost_model::{
+        BankVram, LiveObservation, Needed, NeededByForm, NonNegativeF64, PathTerm, Regime,
+        StallObservation, StandObservation, UnitRate, VerifyOverhead, VerifyRoutes, VramWorkingSet,
+        Waste,
+    };
 
     // --- Part A: VRAM-aware prior alone flips unmeasured rows=4 over measured rows=6 ---
     let ds4_vram = VramWorkingSet {
@@ -2920,21 +3018,22 @@ fn ds4_vram_thrashing_prefers_and_probes_rows4_over_thrashing_rows6() {
         total_experts: 256.0,
         selected: 8.0,
     };
+    let obs_zero = LiveObservation::observed(NonNegativeF64::ZERO);
     let ds4_regime = Regime {
         resident: vec![0.020; 6],
-        verify_resident: Vec::new(),
+        verify_resident: vec![0.020; 6],
         needed: NeededByForm::both(vec![Needed::Shadow(40.0 * 3.0); 6]),
-        stand: Some(0.82),
-        accepts: vec![Some(0.82); 5],
-        stall: Some(2.5e-4),
+        stand: LiveObservation::observed(UnitRate::new(0.82).unwrap()),
+        accepts: vec![StandObservation::Observed(UnitRate::new(0.82).unwrap()); 5],
+        stall: StallObservation::Observed(NonNegativeF64::new(2.5e-4).unwrap()),
         front_stall: Vec::new(),
         verify_stall: Vec::new(),
-        overhead: Some(VerifyOverhead::fixed(0.0)),
+        overhead: LiveObservation::observed(VerifyOverhead::fixed(0.0)),
         paths: vec![PathTerm {
             seconds: 2.5e-4,
             wasted: Waste {
-                front: vec![Some(0.0); 6],
-                verify: vec![Some(0.0); 6],
+                front: vec![obs_zero; 6],
+                verify: vec![obs_zero; 6],
             },
         }],
         routes: VerifyRoutes {
@@ -2942,7 +3041,7 @@ fn ds4_vram_thrashing_prefers_and_probes_rows4_over_thrashing_rows6() {
             fresh: vec![6.0, 5.5, 5.0, 7.0, 6.5],
         },
     };
-    let vram_prior = ds4_regime.verify_prior_in_vram(5, Some(ds4_vram));
+    let vram_prior = ds4_regime.verify_prior_in_vram(5, BankVram::Bounded(ds4_vram));
     let vram_knee = ds4_regime.vram_knee_rows(5, ds4_vram);
     assert_eq!(vram_knee, Some(4));
 
@@ -3094,21 +3193,22 @@ fn dspark_block_drafter_probes_verified_rows4_below_two_step_vram_knee() {
         total_experts: 256.0,
         selected: 8.0,
     };
+    let obs_zero = magnitude_cost_model::LiveObservation::observed(magnitude_cost_model::NonNegativeF64::ZERO);
     let ds4_regime = Regime {
         resident: vec![0.020; 6],
-        verify_resident: Vec::new(),
+        verify_resident: vec![0.020; 6],
         needed: NeededByForm::both(vec![Needed::Shadow(40.0 * 3.0); 6]),
-        stand: Some(0.85),
-        accepts: vec![Some(0.85); 5],
-        stall: Some(2.5e-4),
+        stand: magnitude_cost_model::LiveObservation::observed(magnitude_cost_model::UnitRate::new(0.85).unwrap()),
+        accepts: vec![magnitude_cost_model::StandObservation::Observed(magnitude_cost_model::UnitRate::new(0.85).unwrap()); 5],
+        stall: magnitude_cost_model::StallObservation::Observed(magnitude_cost_model::NonNegativeF64::new(2.5e-4).unwrap()),
         front_stall: Vec::new(),
         verify_stall: Vec::new(),
-        overhead: None,
+        overhead: magnitude_cost_model::LiveObservation::unobserved(magnitude_cost_model::VerifyOverhead::ZERO),
         paths: vec![PathTerm {
             seconds: 2.5e-4,
             wasted: Waste {
-                front: vec![Some(0.0); 6],
-                verify: vec![Some(0.0); 6],
+                front: vec![obs_zero; 6],
+                verify: vec![obs_zero; 6],
             },
         }],
         routes: VerifyRoutes {
@@ -3208,7 +3308,10 @@ fn dspark_block_drafter_probes_verified_rows4_below_two_step_vram_knee() {
 /// and switching to `v = 3` (`28.5+ tok/s`).
 #[test]
 fn b97f26_inflated_p0_knee_below_4_still_probes_rows4_to_proven() {
-    use magnitude_cost_model::{Needed, NeededByForm, PathTerm, Regime, VerifyRoutes, VramWorkingSet, Waste};
+    use magnitude_cost_model::{
+        LiveObservation, Needed, NeededByForm, NonNegativeF64, PathTerm, Regime, StallObservation,
+        StandObservation, UnitRate, VerifyOverhead, VerifyRoutes, VramWorkingSet, Waste,
+    };
 
     // Unequal draft/target bank: draft layers hold 129 slots, target layers hold 38 slots of 384 experts.
     let target_vram = VramWorkingSet {
@@ -3216,22 +3319,23 @@ fn b97f26_inflated_p0_knee_below_4_still_probes_rows4_to_proven() {
         total_experts: 384.0,
         selected: 8.0,
     };
+    let obs_zero = LiveObservation::observed(NonNegativeF64::ZERO);
     let regime = Regime {
         resident: vec![0.020; 6],
-        verify_resident: Vec::new(),
+        verify_resident: vec![0.020; 6],
         // Inflated single-token misses u_l = 4.8 (p_0 = 4.8 / 6.0 = 0.80) from rows=6 thrashing.
         needed: NeededByForm::both(vec![Needed::Shadow(40.0 * 4.8); 6]),
-        stand: Some(0.85),
-        accepts: vec![Some(0.85); 5],
-        stall: Some(2.5e-4),
+        stand: LiveObservation::observed(UnitRate::new(0.85).unwrap()),
+        accepts: vec![StandObservation::Observed(UnitRate::new(0.85).unwrap()); 5],
+        stall: StallObservation::Observed(NonNegativeF64::new(2.5e-4).unwrap()),
         front_stall: Vec::new(),
         verify_stall: Vec::new(),
-        overhead: None,
+        overhead: LiveObservation::unobserved(VerifyOverhead::ZERO),
         paths: vec![PathTerm {
             seconds: 2.5e-4,
             wasted: Waste {
-                front: vec![Some(0.0); 6],
-                verify: vec![Some(0.0); 6],
+                front: vec![obs_zero; 6],
+                verify: vec![obs_zero; 6],
             },
         }],
         routes: VerifyRoutes {
@@ -3461,9 +3565,8 @@ fn separate_drafter_emits_front_rows_when_exposed_stall_pays_and_zero_otherwise(
     resident_ctrl.ladder = vec![1, 5];
     let rg = resident_ctrl.generate(5, 64, true);
     resident_ctrl.drafted(rg, &block5[..rg], None);
-    let _ = resident_ctrl.verify(5);
-    let resident_plan = resident_ctrl.sealed_plan().unwrap();
-    assert_eq!(resident_plan.front, 0, "resident load must stay at F == 0: {resident_plan:?}");
+    assert_eq!(resident_ctrl.verify(5), rg, "cold resident grant is all verification");
+    assert!(resident_ctrl.sealed_plan().is_none(), "no quote before a target observation");
 
     // 3. Banked load where F does not pay (`front_stall_saved_per_row == 0.0`) must stay at F == 0.
     let zero_stall_load = Arc::new(DraftLoad::default());
@@ -4066,7 +4169,7 @@ fn cold_first_draft_spike_evicted_immediately_on_warm_cliff() {
 #[test]
 fn cold_banked_draft_costs_do_not_permanently_lock_out_drafting() {
     use magnitude_cost_model::{
-        Census, DraftCensus, DraftMethod, DraftWidthCensus, Kind, LaunchCounts,
+        Census, DraftCensus, DraftMethod, DraftWidthCensus, Launches, StepLaunches,
         LaunchPrices, TargetCensus,
     };
     use seismic_measure::pricing::{Bytes, Figures, Flops, Format, Rates, Storage, Work};
@@ -4083,7 +4186,7 @@ fn cold_banked_draft_costs_do_not_permanently_lock_out_drafting() {
         flops: vec![(BF16, 60e12)],
         history: Vec::new(),
         launch: 5e-6,
-        decode: None,
+        decode: Some(seismic_measure::pricing::RowSlopeLine { fixed: 0., row: 1. / 60e12 }),
     };
     let figures = Figures {
         rates,
@@ -4097,14 +4200,15 @@ fn cold_banked_draft_costs_do_not_permanently_lock_out_drafting() {
             row_flops: vec![Flops { format: BF16, flops: bytes * 2 }],
             ..Work::default()
         };
-        Census::new(vec![(Kind { work, launches: LaunchCounts::new(vec![Ok(1); 8]) }, None)], 0, 8)
+        let launches = Launches::for_classes(8, [u64::MAX], |_| Ok(StepLaunches { total: 1, routed: Default::default() }));
+        Census::new([(work, None)], 0, launches)
     };
     let banked_prices = LaunchPrices::with_draft(
         TargetCensus::Banked {
             resident: census_of(9_000_000_000),
             streamed: census_of(2_000_000_000),
         },
-        Some(DraftCensus {
+        DraftCensus {
             method: DraftMethod::Block,
             widths: vec![
                 DraftWidthCensus { proposals: 1, rows_per_sequence: 2, census: census_of(900_000_000) },
@@ -4112,7 +4216,7 @@ fn cold_banked_draft_costs_do_not_permanently_lock_out_drafting() {
             ],
             max_proposals: 3,
             banked: true,
-        }),
+        },
         figures,
         false,
     );
@@ -4397,7 +4501,7 @@ fn stale_unscored_deeper_depths_decay_toward_live_prefix_geometric_continuation(
 #[test]
 fn whole_bank_resident_moe_without_verify_prior_settles_plain_and_adapts_on_any_hardware() {
     use magnitude_cost_model::{
-        Census, DraftCensus, DraftMethod, DraftWidthCensus, Kind, LaunchCounts, LaunchPrices,
+        Census, DraftCensus, DraftMethod, DraftWidthCensus, Launches, StepLaunches, LaunchPrices,
         TargetCensus,
     };
     use seismic_measure::pricing::{Bytes, Figures, Flops, Format, Rates, Storage, Work};
@@ -4415,7 +4519,7 @@ fn whole_bank_resident_moe_without_verify_prior_settles_plain_and_adapts_on_any_
             flops: vec![(BF16, 60e12), (Q4K, 60e12)],
             history: Vec::new(),
             launch: 5e-6,
-            decode: None,
+            decode: Some(seismic_measure::pricing::RowSlopeLine { fixed: 0., row: 1. / 60e12 }),
         };
         let figures = Figures {
             rates,
@@ -4424,13 +4528,13 @@ fn whole_bank_resident_moe_without_verify_prior_settles_plain_and_adapts_on_any_
             step_round_trip: 200e-6,
         };
         let census_of = |bytes: u64| {
-            let launches = LaunchCounts::new((1..=16).map(|_| Ok(1)).collect());
+            let launches = Launches::for_classes(16, [u64::MAX], move |_| Ok(StepLaunches { total: 1, routed: Default::default() }));
             let work = Work {
                 weights: vec![Bytes { format: Q4K, bytes }],
                 row_flops: vec![Flops { format: Q4K, flops: bytes * 2 }],
                 ..Work::default()
             };
-            Census::new(vec![(Kind { work, launches }, None)], 0, 16)
+            Census::new([(work, None)], 0, launches)
         };
         let target = TargetCensus::Banked {
             resident: census_of(2_000_000_000),
@@ -4447,7 +4551,7 @@ fn whole_bank_resident_moe_without_verify_prior_settles_plain_and_adapts_on_any_
             max_proposals: 15,
             banked: false,
         };
-        let prices = LaunchPrices::with_draft(target, Some(draft), figures, true);
+        let prices = LaunchPrices::with_draft(target, draft, figures, true);
         assert!(prices.is_banked());
         prices
     };

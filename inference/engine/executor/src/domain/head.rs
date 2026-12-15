@@ -3,7 +3,7 @@
 use super::*;
 use crate::DraftForm;
 use crate::batching::{FrontContinuation, FrontSlot, HeadPasses, HeadSlot, ValidatedHeadBatch};
-use crate::programs::{HeadOutput, HeadSelected};
+use crate::programs::HeadOutput;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 static HEAD_LAUNCH_TRACED: AtomicBool = AtomicBool::new(false);
@@ -99,8 +99,8 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         &mut self,
         bindings: StateBindings,
         operations: &[Operation],
-        graph_workspace: NativeGraphWorkspaceLease,
-        graph_output: NativeGraphOutputLease,
+        graph_workspace: WorkspaceLease,
+        graph_output: OutputLease,
         reservation: HeadReservation,
     ) -> Result<HeadFlight<F>, SubmitFailure> {
         let entered_submit = Instant::now();
@@ -238,7 +238,18 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                         features.allocation().graph_conditioning(batch.class().rows())
                     {
                         HeadConditioning::Features {
-                            current,
+                            current: crate::DeviceFeatures::graph(current),
+                            previous: None,
+                        }
+                    } else if features.allocation().tensor().is_ok_and(|tensor| {
+                        tensor
+                            .extents()
+                            .first()
+                            .is_some_and(|&r| r >= batch.class().rows() as u64)
+                    }) {
+                        HeadConditioning::Features {
+                            current: crate::DeviceFeatures::owned(features.clone())
+                                .expect("invariant violated: tensor presence verified above"),
                             previous: None,
                         }
                     } else {
@@ -312,8 +323,8 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         &mut self,
         bindings: StateBindings,
         operations: &[Operation],
-        graph_workspace: NativeGraphWorkspaceLease,
-        graph_output: NativeGraphOutputLease,
+        graph_workspace: WorkspaceLease,
+        graph_output: OutputLease,
         states: Vec<SequenceState>,
         entered_submit: Instant,
     ) -> Result<HeadFlight<F>, SubmitFailure> {
@@ -927,26 +938,18 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 requests
             );
         }
-        let (core, mut output) = completed.into_parts();
-        // The rows the step's landed reads landed take slots of their own:
-        // later rounds find them there.
-        output.complete_landed_reads().map_err(DomainError::Submit)?;
-        let HeadOutput {
-            selected,
-            landed_reads: _,
-            expert_steps: _,
-        } = output;
-        let selections = match selected {
-            HeadSelected::Causal => None,
-            HeadSelected::Proposals(selections) => Some(selections),
-            HeadSelected::Chain(_) => {
+        let (core, output) = completed.into_parts();
+        let selections = match output {
+            HeadOutput::Causal => None,
+            HeadOutput::Proposals(selections) => Some(selections),
+            HeadOutput::Chain(_) => {
                 return Err(DomainError::invariant("a front head launch finished as a transaction"));
             }
         };
         let slots = core.batch().actual_slots();
         assert_eq!(slots, requests.len(), "invariant violated: a head flight's slots differ from its requests");
         let read = |tensor: &crate::GraphOutputTensor| {
-            tensor.tensor().read_to_host().map_err(|error| {
+            tensor.read_selected_to_host().map_err(|error| {
                 DomainError::Device(crate::DeviceError::Transfer(error.to_string()))
             })
         };

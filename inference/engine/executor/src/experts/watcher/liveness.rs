@@ -2,6 +2,7 @@
 //! that stopped refuses, and the exchange's watchdog over the load
 //! ([`watch`]): its tables, its bound and what each owner reports.
 
+use crate::experts::layout::ScratchRequest;
 use super::core::Core;
 use super::requests::Service;
 use super::residency::Residency;
@@ -11,7 +12,6 @@ use magnitude_cost_model::FileLine;
 use crate::experts::ExchangeTable;
 use crate::experts::exchange::{Bound, Bounds, Kind, Probe, Progress, Trip, Watchdog, Watched, Witness};
 use crate::experts::yielding::Yielding;
-use magnitude_kernels::constants;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -57,7 +57,7 @@ impl Answers {
             .sites
             .iter()
             .filter_map(|&(layer, rows, distinct)| {
-                let lines = priced?[layer].host.cpu?;
+                let lines = priced?[layer].host.as_discrete()?.cpu.lines()?;
                 Some((distinct * lines.expert.nanoseconds(rows) + lines.handshake.get()) * 1e-9)
             })
             .fold(0.0, f64::max);
@@ -96,9 +96,6 @@ pub(super) fn watch(
     for (layer, served) in core.layers.iter().enumerate() {
         tables.push(Watched { kind: Kind::File, layer, slots: served.file.clone() });
         tables.push(Watched { kind: Kind::Scratch, layer, slots: served.scratch.clone() });
-        if let Some(site) = &served.site {
-            tables.push(Watched { kind: Kind::Site, layer, slots: site.clone() });
-        }
     }
     // The request service's rest and the parks' keeper's, as each sets it.
     let rests = [service.lock().expect("the request service is never left by a panic").rested(), shared.parks.rested()];
@@ -143,13 +140,6 @@ pub(super) fn watch(
             }),
         },
         Witness {
-            name: "decode reactor",
-            report: Arc::new({
-                let shared = shared.clone();
-                move || shared.transport.describe_decode_reactor()
-            }),
-        },
-        Witness {
             name: "serving",
             report: Arc::new({
                 let shared = shared.clone();
@@ -166,7 +156,6 @@ pub(super) fn watch(
         Box::new(move || {
             shared.steps.in_flight() > 0
                 || shared.resizing.waiting().is_some()
-                || shared.transport.decode_reactor_active()
         })
     };
     let probes: Vec<Probe> = vec![
@@ -180,33 +169,6 @@ pub(super) fn watch(
                 Some(Progress {
                     token: seq,
                     summary: format!("resize ask ({kind}) waiting for {:?}", at.elapsed()),
-                })
-            }
-        }),
-        Box::new({
-            let shared = shared.clone();
-            move || {
-                if shared.life.ended().is_some() {
-                    return None;
-                }
-                let p = shared.transport.decode_reactor_progress()?;
-                if !p.is_active() {
-                    return None;
-                }
-                // Mix settled, completed, and cursor into one progress token:
-                // any advance on GPU completion or host reactor progress resets
-                // the stall timer.
-                let token = p
-                    .completed
-                    .wrapping_mul(0x9e37_79b9_7f4a_7c15)
-                    ^ p.settled.wrapping_mul(0xbf58_476d_1ce4_e5b9)
-                    ^ p.cursor.wrapping_mul(0x94d0_49bb_1331_11eb);
-                Some(Progress {
-                    token,
-                    summary: format!(
-                        "decode reactor (submitted={}, settled={}, completed={}, cursor={}, phase={})",
-                        p.submitted, p.settled, p.completed, p.cursor, p.phase
-                    ),
                 })
             }
         }),
@@ -303,7 +265,7 @@ pub(super) fn refuse(core: &Core, shared: &Shared) -> bool {
             refused = true;
         }
         let last = served.scratch.table().lanes() - 1;
-        for sequence in open(&served.scratch, constants::SCRATCH_ASK, last) {
+        for sequence in open(&served.scratch, ScratchRequest::ASK, last) {
             scratch::fail(core, shared, sequence, reason());
             refused = true;
         }
@@ -348,10 +310,10 @@ impl Shared {
         self.telemetry.landed(layer, sequence, read, timed, queued);
     }
 
-    /// Why serving ends that no serving thread met itself: the device lost
-    /// under the parks.
+    /// Asynchronous faults observed outside the request and residency
+    /// threads, including copy failures before their owners poll a ticket.
     pub(super) fn fault(&self) -> Option<String> {
-        self.parks.lost()
+        self.transport.terminal_reason().map(str::to_owned).or_else(|| self.parks.lost())
     }
 
     /// A completed step's costs could not be recorded (`error`): serving

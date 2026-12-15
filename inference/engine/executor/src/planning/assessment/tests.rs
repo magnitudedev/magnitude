@@ -1,268 +1,146 @@
 use super::*;
 use crate::platform::Fit;
-use magnitude_kernels::dense_output;
 use seismic::fixtures::recorded;
-use seismic::{BackendName, Element, Layout, NativeGraphMetadata};
+use seismic::{BackendName, Element, Layout};
 
-#[test]
-fn checked_native_declarations_are_inspectable_without_a_device() {
-    let implementation = seismic::generated::native_implementation_for_backend::<
-        magnitude_kernels::dense_output::Entry,
-    >(BackendName::Cpu)
-    .unwrap();
-    assert!(implementation.is_some());
-    let invalid = seismic::generated::checked_native_binding::<dense_output::Entry>(
-        BackendName::Cpu,
-        &[
-            ("DW", Element::f32()),
-            ("A", Element::f32()),
-            ("BOGUS", Element::f32()),
-        ],
-    )
-    .unwrap();
-    assert!(matches!(
-        invalid,
-        seismic::NativeBindingCheck::Unsupported(_)
-    ));
-
-    let weight = seismic::generated::checked_native_tensor_parameter::<dense_output::Entry>(
-        BackendName::Cpu,
-        &[("DW", Element::f32()), ("A", Element::f32())],
-        "down_weight",
-        &[
-            ("M", 4),
-            ("O", 2),
-            ("H", 16),
-            ("F", 32),
-            ("DS", 0),
-            ("DB", 0),
-        ],
-    )
-    .unwrap();
-    assert_eq!(
-        weight,
-        seismic::NativeTensorParameterCheck::Checked(seismic::NativeTensorMetadata {
-            element: Element::f32(),
-            extents: vec![16, 32],
-            canonical_bytes: 16 * 32 * 4,
-        })
-    );
-    let results = seismic::generated::checked_native_tensor_results::<dense_output::Entry>(
-        BackendName::Cpu,
-        &[("DW", Element::f32()), ("A", Element::f32())],
-        &[
-            ("M", 4),
-            ("O", 2),
-            ("H", 16),
-            ("F", 32),
-            ("DS", 0),
-            ("DB", 0),
-        ],
-    )
-    .unwrap();
-    assert_eq!(
-        results,
-        seismic::NativeTensorResultsCheck::Checked(vec![Some(seismic::NativeTensorMetadata {
-            element: Element::f32(),
-            extents: vec![2, 16],
-            canonical_bytes: 2 * 16 * 4,
-        })])
-    );
-    let call = seismic::generated::checked_native_graph_call::<dense_output::Entry>(
-        BackendName::Cpu,
-        &[("DW", Element::f32()), ("A", Element::f32())],
-        &[
-            ("M", 4),
-            ("O", 2),
-            ("H", 16),
-            ("F", 32),
-            ("DS", 0),
-            ("DB", 0),
-        ],
-    )
-    .unwrap();
-    let seismic::generated::CheckedNativeGraphCall::Checked {
-        parameters,
-        results: call_results,
-        ..
-    } = call
-    else {
-        panic!("checked dense output call is supported on CPU");
-    };
-    let seismic::NativeTensorParameterCheck::Checked(weight) = weight else {
-        unreachable!()
-    };
-    assert!(parameters.contains(&Some(weight)));
-    assert_eq!(
-        seismic::NativeTensorResultsCheck::Checked(call_results),
-        results
-    );
+fn plain_fixture(backend: BackendName) -> (ModelDefinition, ModelLoadPlan, crate::ProgramPlan, AssessmentGraphResourceBounds) {
+    let definition = crate::planning::fixtures::fixture_definition();
+    let limits = fixture_limits(false);
+    let load = ModelLoadPlan::derive(
+        &crate::planning::fixtures::fixture_manifest(&definition), &definition,
+        ComponentSelection { head: false, vision: false },
+        crate::resident_layout(crate::ExecutionPath::Native, backend),
+        PlannedMethod::Plain, limits,
+    ).unwrap();
+    let program = load.program_plan(&definition, KvCodec::Dense).unwrap();
+    let device_spec = crate::offline_verify::default_device_spec_for_backend(backend);
+    let state = crate::offline_verify::offline_state_plan(
+        &definition, &load, PlannedMethod::Plain, KvCodec::Dense, limits, &device_spec,
+    ).unwrap();
+    let bounds = AssessmentGraphResourceBounds::derive(
+        &definition, &load, &state, PlannedMethod::Plain, KvCodec::Dense, limits, backend,
+    ).unwrap();
+    (definition, load, program, bounds)
 }
 
 #[test]
-fn checked_embedding_graph_distinguishes_upload_from_selected_input() {
-    let definition = crate::planning::fixtures::fixture_definition();
-    let manifest = crate::planning::fixtures::fixture_manifest(&definition);
-    let load = ModelLoadPlan::derive(
-        &manifest,
-        &definition,
-        ComponentSelection {
-            head: false,
-            vision: false,
-        },
-        Layout::Rows16,
-        crate::PlannedMethod::Plain,
-        crate::planning::fixtures::LIMITS,
-    )
-    .unwrap();
-    let uploaded = crate::programs::native_target_graph::checked_entry_graph_storage(
-        BackendName::Cpu,
-        &load,
-        &definition.decoder,
-        2,
-        true,
-    )
-    .unwrap();
-    let selected = crate::programs::native_target_graph::checked_entry_graph_storage(
-        BackendName::Cpu,
-        &load,
-        &definition.decoder,
-        2,
-        false,
-    )
-    .unwrap();
-    assert_eq!(uploaded.workspace, selected.workspace);
-    assert_eq!(uploaded.output, selected.output);
-    assert_eq!(uploaded.upload, 2 * 2 * 4);
-    assert_eq!(selected.upload, 0);
-    assert!(uploaded.workspace > 0);
-    assert!(uploaded.output > 0);
-
-    let elements = [("EW", Element::f32()), ("A", Element::f32())];
-    let dimensions = [
-        ("M", 2),
-        ("V", definition.decoder.vocabulary),
-        ("D", definition.decoder.hidden),
-        ("R", 0),
-        ("F", 1),
-    ];
-    let mut invalid = NativeGraphMetadata::new(BackendName::Cpu);
-    let wrong_table = invalid.port(Element::f32(), &[1, 1]).unwrap();
-    let tokens = invalid
-        .input_for::<magnitude_kernels::embedding_rows::Entry>(&elements, "tokens", &dimensions)
-        .unwrap();
-    let direct = invalid.port(Element::i32(), &[0, 1]).unwrap();
-    let mismatch = invalid.enqueue::<magnitude_kernels::embedding_rows::Entry>(
-        &elements,
-        &dimensions,
-        magnitude_kernels::embedding_rows::WorkflowArgs {
-            table: wrong_table.tensor().into(),
-            tokens: tokens.tensor().into(),
-            directory: direct.tensor().into(),
-            scale: 1.0.into(),
-            normalize: 0.into(),
-            epsilon: 0.0.into(),
-        },
-    );
-    assert!(matches!(
-        mismatch,
-        Err(seismic::NativeGraphMetadataError::Call(
-            seismic::CallError::Workflow(seismic::WorkflowError::NativeGraphArgumentMismatch {
-                entry: "embedding_rows",
-                parameter: 0,
-                ..
-            })
-        ))
-    ));
+fn decoder_charge_covers_all_declared_classes_and_constants() {
+    use crate::programs::decoder::{DecoderProgram, bind};
+    let (definition, load, program, bounds) = plain_fixture(BackendName::Cpu);
+    let limits = fixture_limits(false);
+    let device_spec = crate::offline_verify::default_device_spec_for_backend(BackendName::Cpu);
+    let state = crate::offline_verify::offline_state_plan(
+        &definition, &load, PlannedMethod::Plain, KvCodec::Dense, limits, &device_spec,
+    ).unwrap();
+    let charge = &bounds.target.charge;
+    let mut seen = std::collections::HashSet::new();
+    for (class, demand) in crate::planning::resources::target_classes(program.target(), &state, limits) {
+        let storage = bind::target_plan_storage(
+            &definition.decoder, program.target(), &state, class, demand, false, None,
+        ).unwrap();
+        assert!(charge.activation.device >= storage.activation.device);
+        assert!(charge.activation.upload >= storage.activation.upload);
+        assert!(charge.output.device >= storage.output.device);
+        assert!(charge.output.shared >= storage.output.shared);
+        assert!(charge.largest_slot_allocation() >= storage.largest_allocation);
+        seen.insert((class, demand.bits()));
+    }
+    assert!(seen.len() > 1);
+    assert_eq!(bounds.target.binding_constant_allocations,
+        DecoderProgram::binding_constants_allocations(&definition.decoder).unwrap());
+    assert!(bounds.total_bytes >= charge.committed_bytes);
 }
 
 #[test]
-fn checked_decoder_family_bounds_every_prepared_class_axis() {
-    let definition = crate::planning::fixtures::fixture_definition();
-    let manifest = crate::planning::fixtures::fixture_manifest(&definition);
-    let load = ModelLoadPlan::derive(
-        &manifest,
-        &definition,
-        ComponentSelection {
-            head: false,
-            vision: false,
-        },
-        Layout::Rows16,
-        crate::PlannedMethod::Plain,
-        crate::planning::fixtures::LIMITS,
-    )
-    .unwrap();
-    let limits = crate::ResourceLimits {
-        max_launch_rows: 2,
-        max_prefill_rows: 2,
-        max_launch_slots: 2,
-        max_selected_rows: 2,
-        max_drafting_slots: 2,
-        exported_logits_rows: 0,
-        max_images_per_request: 1,
-        max_image_cells: 0,
-        lookahead: false,
-        chain_capacity: std::num::NonZeroUsize::MIN,
-        conversations: std::num::NonZeroUsize::MIN,
+fn short_conv_scale_ports_follow_the_planned_companions() {
+    use crate::operators::compiled;
+    use crate::planning::fixtures::{LIMITS, descriptor, fixture_definition, fixture_manifest};
+    use magnitude_family_contracts::{Operator, ShortConv, WeightKind};
+    use magnitude_kernels::entries;
+    use seismic::{Layout, PrecisionContract};
+    use seismic::kernel::RowRegime;
+
+    let mut definition = fixture_definition();
+    let width = definition.decoder.hidden;
+    let matrix = |name: &str| descriptor(name, &[width, width]);
+    definition.decoder.blocks[0].sublayers[0].op = Operator::ShortConv(Box::new(ShortConv {
+        channels: width,
+        width: 3,
+        input_gate: matrix("conv_input"),
+        value: matrix("conv_value"),
+        output_gate: matrix("conv_output"),
+        convolution: descriptor("conv_window", &[width, 3]),
+        output: matrix("conv_result"),
+    }));
+    let mut load = ModelLoadPlan::derive(
+        &fixture_manifest(&definition), &definition,
+        ComponentSelection { head: false, vision: false },
+        Layout::Rows16, PlannedMethod::Plain, LIMITS,
+    ).unwrap();
+    let program = load.program_plan(&definition, KvCodec::Dense).unwrap();
+    let target = program.target();
+    let crate::MixerProgramSlot::ShortConv(binding) = target.blocks()[0].mixer() else {
+        panic!("expected fixture short convolution");
     };
-    let state = crate::ResourcePlanner::state_plan(
-        &definition,
-        &load,
-        PlannedMethod::Plain,
-        KvCodec::Dense,
-        limits,
-        crate::ResourceCapacity {
-            domain_bytes: 512 * 1024 * 1024,
-            tensor_operations: crate::TensorOperations::Absent,
-            allocations: seismic::NativeAllocations::EXACT,
-        },
-    )
-    .unwrap();
-    let plan = load.program_plan(&definition, KvCodec::Dense).unwrap();
-    let family = crate::programs::native_target_graph::checked_target_family_storage(
-        BackendName::Cpu,
-        &load,
-        &definition.decoder,
-        &state,
-        plan.target(),
-        limits,
-    )
-    .unwrap();
-    let (block, _) = crate::programs::native_target_graph::checked_block_graph_resources(
-        BackendName::Cpu,
-        &load,
-        &definition.decoder,
-        &state,
-        plan.target(),
-        limits,
-        0,
-        (2, 4, 2, 0, 0),
-    )
-    .unwrap();
-    assert!(family.storage.workspace >= block.workspace);
-    assert!(family.storage.output >= block.output);
-    assert!(family.storage.upload >= block.upload);
-    assert!(family.storage.workspace > 0);
-    assert!(family.storage.output > 0);
-    let pools = AssessmentGraphResourceBounds::derive(
-        &definition,
-        &load,
-        &state,
-        PlannedMethod::Plain,
-        KvCodec::Dense,
-        limits,
-        BackendName::Cpu,
-    )
-    .unwrap();
-    assert_eq!(pools.target.charge.workspace_bytes, family.storage.workspace);
-    assert_eq!(pools.target.charge.output_bytes, family.storage.output);
-    assert_eq!(pools.binding_constant_bytes, family.binding_constant_bytes);
-    assert!(pools.binding_constant_bytes > 0);
-    // The entry's tokens and the launch's controls, which its blocks
-    // bind: a block of a plain load writes no input of its own.
-    assert_eq!(pools.target.charge.upload_regions.len(), 2);
-    assert_eq!(pools.target.charge.upload_regions[0], family.storage.upload);
-    assert!(pools.total_bytes >= pools.target.charge.committed_bytes);
+    let before = crate::inventory::TargetKernelCache::for_plan(
+        &definition.decoder, &load, target, PrecisionContract::Exact, None,
+    ).unwrap();
+    // Changing only the physical companions must invalidate a candidate
+    // census even when the logical target is retained.
+    for kind in [WeightKind::ShortConvOutputGate, WeightKind::RecurrentOutput] {
+        let role = load.target().iter().find(|w| w.role.kind == kind).unwrap().role;
+        load.target_weight_mut(role).unwrap().scale = Some(crate::planning::WeightScalePlan {
+            tensor: format!("scale_{kind:?}"), stored: 1, extent: 1, resident_bytes: 4,
+        });
+    }
+    let after = crate::inventory::TargetKernelCache::for_plan(
+        &definition.decoder, &load, target, PrecisionContract::Exact, Some(&before),
+    ).unwrap();
+    assert!(!std::sync::Arc::ptr_eq(&before, &after));
+    let project = compiled::short_conv_project_spec(
+        &binding, false, true, false, PrecisionContract::Exact,
+    );
+    let output = compiled::short_conv_output_spec(&binding, false, true, PrecisionContract::Exact);
+    for regime in [RowRegime::Decode, RowRegime::Verify, RowRegime::Prefill] {
+        assert!(after.kernels.contains(&crate::KernelSpecialization::of::<
+            entries::short_conv_project::Entry,
+        >(&project, regime)));
+        assert!(after.kernels.contains(&crate::KernelSpecialization::of::<
+            entries::attention_output::Entry,
+        >(&output, regime)));
+    }
+    assert_eq!(after.kernels.iter().filter(|k| k.entry() == "short_conv_project").count(), 3);
+}
+
+#[test]
+fn assessment_specializes_exact_state_copies_and_prepared_target() {
+    let (definition, load, program, bounds) = plain_fixture(BackendName::Cpu);
+    let all = bounds.specializations(&program);
+    let state = &bounds.state_kernels;
+    assert_eq!(state.len(), program.state().copies().len());
+    assert!(!state.is_empty());
+    assert!(state.iter().all(|kernel| kernel.entry() == "copy_rows"
+        && kernel.regime() == seismic::kernel::RowRegime::General));
+    assert!(state.is_subset(&all));
+    assert!(crate::native::ImportKernels::specializations(&program).is_subset(&all));
+    assert!(crate::native::target_specializations(&definition.decoder, &load, program.target(), seismic::PrecisionContract::default()).unwrap().is_subset(&all));
+}
+
+fn head_family_storage(
+    backend: BackendName,
+    definition: &ModelDefinition,
+    load: &ModelLoadPlan,
+    plan: &crate::HeadProgramPlan,
+    classes: &[crate::programs::native_head::HeadGraphClass],
+) -> crate::ProgramStorage {
+    let head = definition.head.as_ref().unwrap();
+    let block = crate::operators::CausalHeadBlock::of(head, &head.blocks[0]).unwrap();
+    crate::assessment::draft_census::check_classes(backend, classes, |catalog, classes| {
+        crate::programs::native_head::PreparedHeadGraphs::census(
+            catalog, plan, load, &definition.decoder, block, classes.iter().copied(),
+        )
+    })
+    .unwrap_or_else(|error| panic!("{backend:?}: {error}"))
 }
 
 #[test]
@@ -276,23 +154,11 @@ fn checked_head_family_includes_chained_and_shaped_classes() {
 
     // At the width every backend's mix sites admit: the test later puts
     // the hyper-connection fixture's decoder under the same head.
-    let hidden = crate::planning::fixtures::mix_site_hidden();
+    let hidden = crate::planning::fixtures::HIDDEN;
     let mut definition =
         crate::planning::fixtures::with_mtp_head(crate::planning::fixtures::fixture_definition_of(hidden));
     let mut manifest = crate::planning::fixtures::fixture_manifest(&definition);
     let mut offset = manifest.target.files[0].size;
-    let load = ModelLoadPlan::derive(
-        &manifest,
-        &definition,
-        ComponentSelection {
-            head: true,
-            vision: false,
-        },
-        Layout::Rows16,
-        crate::PlannedMethod::Plain,
-        crate::planning::fixtures::LIMITS,
-    )
-    .unwrap();
     let method = PlannedMethod::Mtp {
         greedy_proposals: 1,
         sampled_proposals: 1,
@@ -311,6 +177,18 @@ fn checked_head_family_includes_chained_and_shaped_classes() {
         chain_capacity: std::num::NonZeroUsize::MIN,
         conversations: std::num::NonZeroUsize::MIN,
     };
+    let load = ModelLoadPlan::derive(
+        &manifest,
+        &definition,
+        ComponentSelection {
+            head: true,
+            vision: false,
+        },
+        Layout::Rows16,
+        method,
+        limits,
+    )
+    .unwrap();
     let state = crate::ResourcePlanner::state_plan(
         &definition,
         &load,
@@ -325,8 +203,6 @@ fn checked_head_family_includes_chained_and_shaped_classes() {
     )
     .unwrap();
     let plan = load.program_plan(&definition, KvCodec::Dense).unwrap();
-    let head = definition.head.clone().unwrap();
-    let head_block = crate::operators::CausalHeadBlock::of(&head, &head.blocks[0]).unwrap();
     let head_state = state.head_state().unwrap();
     let geometry = head_state.head_geometry().unwrap();
     let classes = crate::programs::native_head::head_graph_classes(
@@ -346,28 +222,12 @@ fn checked_head_family_includes_chained_and_shaped_classes() {
     assert!(
         classes
             .iter()
-            .any(|class| class.entry_rows > magnitude_kernels::constants::VERIFY_ROWS)
+            .any(|class| class.entry_rows > magnitude_kernels::entries::constants::VERIFY_ROWS)
     );
-    let family = crate::programs::native_head::checked_head_family_storage(
-        BackendName::Cpu,
-        &load,
-        &definition.decoder,
-        head_block,
-        plan.head().unwrap().blocks()[0],
-        classes.clone(),
-    )
-    .unwrap();
-    crate::programs::native_head::verify_head_family_certificates(
-        BackendName::Cpu,
-        &load,
-        &definition.decoder,
-        head_block,
-        plan.head().unwrap().blocks()[0],
-        &classes,
-    )
-    .unwrap();
-    assert!(family.storage.workspace > 0);
-    assert!(family.storage.output > 0);
+    let storage = head_family_storage(
+        BackendName::Cpu, &definition, &load, plan.head().unwrap(), &classes,
+    );
+    assert!(storage.workspace > 0 && storage.output > 0);
     let pools = AssessmentGraphResourceBounds::derive(
         &definition,
         &load,
@@ -378,23 +238,9 @@ fn checked_head_family_includes_chained_and_shaped_classes() {
         BackendName::Cpu,
     )
     .unwrap();
-    assert_eq!(
-        pools.head.unwrap().workspace_bytes,
-        family.storage.workspace
-    );
-    let target = crate::programs::native_target_graph::checked_target_family_storage(
-        BackendName::Cpu,
-        &load,
-        &definition.decoder,
-        &state,
-        plan.target(),
-        limits,
-    )
-    .unwrap();
-    assert_eq!(
-        pools.binding_constant_bytes,
-        target.binding_constant_bytes + family.binding_constant_bytes
-    );
+    assert!(pools.head.unwrap().admits(storage, crate::resources::Outputs::Host));
+    // All causal head constants are part of the activation upload lease.
+    assert_eq!(pools.binding_constant_bytes, pools.target.binding_constant_bytes);
 
     // Candidate views do not change resource metadata. This fixture
     // explicitly finalizes a selected-row class before forming both recipes.
@@ -416,8 +262,8 @@ fn checked_head_family_includes_chained_and_shaped_classes() {
                 vision: false,
             },
             crate::planning::resident_layout(crate::ExecutionPath::Native, backend),
-            crate::PlannedMethod::Plain,
-            crate::planning::fixtures::LIMITS,
+            method,
+            limits,
         )
         .unwrap()
         .with_readout_candidates(&definition)
@@ -441,9 +287,10 @@ fn checked_head_family_includes_chained_and_shaped_classes() {
             binding.projection,
             crate::ReadoutHead::Qualified { .. }
         ));
-        // The head's packed readers bind the unplaced target
-        // projection, and the assessment lists their kernels over it.
-        HostProcessBytes::derive(&definition, &load, &plan, limits, backend).unwrap();
+        let pools = AssessmentGraphResourceBounds::derive(
+            &definition, &load, &state, method, KvCodec::Dense, limits, backend,
+        ).unwrap();
+        HostProcessBytes::from_graph_bounds(&definition, &plan, &pools, backend).unwrap();
         let classes = crate::programs::native_head::head_graph_classes(
             limits,
             geometry,
@@ -452,25 +299,10 @@ fn checked_head_family_includes_chained_and_shaped_classes() {
             plan.head().unwrap().has_bank(),
         )
         .unwrap();
-        let family = crate::programs::native_head::checked_head_family_storage(
-            backend,
-            &load,
-            &definition.decoder,
-            head_block,
-            binding,
-            classes.clone(),
-        )
-        .unwrap();
-        assert!(family.storage.workspace > 0, "{backend:?}");
-        crate::programs::native_head::verify_head_family_certificates(
-            backend,
-            &load,
-            &definition.decoder,
-            head_block,
-            binding,
-            &classes,
-        )
-        .unwrap();
+        let storage = head_family_storage(
+            backend, &definition, &load, plan.head().unwrap(), &classes,
+        );
+        assert!(storage.workspace > 0 && pools.head.unwrap().admits(storage, crate::resources::Outputs::Host), "{backend:?}");
     }
     let output = manifest
         .target
@@ -548,8 +380,6 @@ fn checked_head_family_includes_chained_and_shaped_classes() {
     manifest.target.files[0].size = offset;
     definition.head.as_mut().unwrap().blocks[0].blocks[0].sublayers[1].op =
         Operator::RoutedFfn(Box::new(routed));
-    let head = definition.head.clone().unwrap();
-    let head_block = crate::operators::CausalHeadBlock::of(&head, &head.blocks[0]).unwrap();
     let load = ModelLoadPlan::derive(
         &manifest,
         &definition,
@@ -558,8 +388,8 @@ fn checked_head_family_includes_chained_and_shaped_classes() {
             vision: false,
         },
         Layout::Rows16,
-        crate::PlannedMethod::Plain,
-        crate::planning::fixtures::LIMITS,
+        method,
+        limits,
     )
     .unwrap();
     let plan = load.program_plan(&definition, KvCodec::Dense).unwrap();
@@ -567,23 +397,13 @@ fn checked_head_family_includes_chained_and_shaped_classes() {
         plan.head().unwrap().blocks()[0].feed_forward,
         crate::FeedForwardProgramSlot::Routed(_)
     ));
-    let routed_family = crate::programs::native_head::checked_head_family_storage(
-        BackendName::Cpu,
-        &load,
-        &definition.decoder,
-        head_block,
-        plan.head().unwrap().blocks()[0],
-        crate::programs::native_head::head_graph_classes(
-            limits,
-            geometry,
-            method.draft_rows(),
-            load.chains_front(),
-            plan.head().unwrap().has_bank(),
-        )
-        .unwrap(),
-    )
-    .unwrap();
-    assert!(routed_family.storage.workspace > 0);
+    let classes = crate::programs::native_head::head_graph_classes(
+        limits, geometry, method.draft_rows(), load.chains_front(), plan.head().unwrap().has_bank(),
+    ).unwrap();
+    let routed_storage = head_family_storage(
+        BackendName::Cpu, &definition, &load, plan.head().unwrap(), &classes,
+    );
+    assert!(routed_storage.workspace > 0);
     let routed_pools = AssessmentGraphResourceBounds::derive(
         &definition,
         &load,
@@ -594,10 +414,7 @@ fn checked_head_family_includes_chained_and_shaped_classes() {
         BackendName::Cpu,
     )
     .unwrap();
-    assert_eq!(
-        routed_pools.head.unwrap().workspace_bytes,
-        routed_family.storage.workspace
-    );
+    assert!(routed_pools.head.unwrap().admits(routed_storage, crate::resources::Outputs::Host));
     // Raw stream conditioning has independent target and head readout
     // features. Certify priming, prefix, chained and shaped classes with
     // the same topology that execution uses.
@@ -642,6 +459,11 @@ fn checked_head_family_includes_chained_and_shaped_classes() {
     routed.expert_down.shape[0] = 32;
     definition.validate().unwrap();
     let manifest = crate::planning::fixtures::fixture_manifest(&definition);
+    let method = PlannedMethod::Mtp {
+        greedy_proposals: 3,
+        sampled_proposals: 3,
+        widths: crate::DraftWidths::Adaptive,
+    };
     let load = ModelLoadPlan::derive(
         &manifest,
         &definition,
@@ -650,16 +472,11 @@ fn checked_head_family_includes_chained_and_shaped_classes() {
             vision: false,
         },
         Layout::Rows16,
-        crate::PlannedMethod::Plain,
-        crate::planning::fixtures::LIMITS,
+        method,
+        limits,
     )
     .unwrap();
     assert_eq!(load.residual_conditioning(), Some(4 * hidden));
-    let method = PlannedMethod::Mtp {
-        greedy_proposals: 3,
-        sampled_proposals: 3,
-        widths: crate::DraftWidths::Adaptive,
-    };
     let state = crate::ResourcePlanner::state_plan(
         &definition,
         &load,
@@ -677,8 +494,6 @@ fn checked_head_family_includes_chained_and_shaped_classes() {
     let binding = plan.head().unwrap().blocks()[0];
     assert_eq!(binding.conditioning, Element::f32());
     assert_eq!(binding.streams.unwrap().geometry.streams, 4);
-    let head = definition.head.as_ref().unwrap();
-    let block = crate::operators::CausalHeadBlock::of(head, &head.blocks[0]).unwrap();
     let head_state = state.head_state().unwrap();
     let geometry = head_state.head_geometry().unwrap();
     let classes = crate::programs::native_head::head_graph_classes(
@@ -690,15 +505,9 @@ fn checked_head_family_includes_chained_and_shaped_classes() {
     )
     .unwrap();
     for backend in [BackendName::Cpu, BackendName::Cuda] {
-        crate::programs::native_head::verify_head_family_certificates(
-            backend,
-            &load,
-            &definition.decoder,
-            block,
-            binding,
-            &classes,
-        )
-        .unwrap();
+        let storage = head_family_storage(
+            backend, &definition, &load, plan.head().unwrap(), &classes,
+        );
         let pools = AssessmentGraphResourceBounds::derive(
             &definition,
             &load,
@@ -709,7 +518,7 @@ fn checked_head_family_includes_chained_and_shaped_classes() {
             backend,
         )
         .unwrap();
-        assert!(pools.head.unwrap().workspace_bytes > 0);
+        assert!(storage.workspace > 0 && pools.head.unwrap().admits(storage, crate::resources::Outputs::Host));
         // The target exports its exit residual to the head.
         assert_undrafted_is_the_target_alone(&definition, &manifest, (&load, &state, method), limits, backend);
     }
@@ -747,9 +556,12 @@ fn assert_undrafted_is_the_target_alone(
     let alone =
         AssessmentGraphResourceBounds::derive(definition, &plain, &plain_state, PlannedMethod::Plain, KvCodec::Dense, limits, backend)
             .unwrap();
-    assert_ne!(bounds.target, alone.target, "the fixture's drafter writes from its target's graphs");
-    assert_eq!(undrafted.target, alone.target);
-    assert_eq!(undrafted.vision.map(|vision| vision.charge), alone.vision);
+    assert!(bounds.draft_census.is_some());
+    let plain_programs = plain.program_plan(definition, KvCodec::Dense).unwrap();
+    let (reused, _) = AssessmentGraphResourceBounds::without_drafter(
+        definition, &plain, &plain_programs, &plain_state, limits, backend, undrafted,
+    ).unwrap();
+    assert_eq!(reused, alone);
 }
 
 /// A draft head of its own width that reads the target's history and is
@@ -873,6 +685,12 @@ fn target_reading_head_fixture() -> (ModelDefinition, magnitude_artifacts::Packa
 #[test]
 fn target_reading_head_plans_its_program_weights_and_charge() {
     let (definition, manifest) = target_reading_head_fixture();
+    let method = PlannedMethod::Mtp {
+        greedy_proposals: 3,
+        sampled_proposals: 3,
+        widths: crate::DraftWidths::Adaptive,
+    };
+    let limits = fixture_limits(false);
     let load = ModelLoadPlan::derive(
         &manifest,
         &definition,
@@ -881,8 +699,8 @@ fn target_reading_head_plans_its_program_weights_and_charge() {
             vision: false,
         },
         Layout::Rows16,
-        crate::PlannedMethod::Plain,
-        crate::planning::fixtures::LIMITS,
+        method,
+        limits,
     )
     .unwrap();
     // Every head weight, its own vocabulary table and both projections
@@ -899,12 +717,6 @@ fn target_reading_head_plans_its_program_weights_and_charge() {
             .iter()
             .all(|weight| weight.component.kind == crate::ArtifactComponentKind::Draft)
     );
-    let method = PlannedMethod::Mtp {
-        greedy_proposals: 3,
-        sampled_proposals: 3,
-        widths: crate::DraftWidths::Adaptive,
-    };
-    let limits = fixture_limits(false);
     let state = crate::ResourcePlanner::state_plan(
         &definition,
         &load,
@@ -933,15 +745,14 @@ fn target_reading_head_plans_its_program_weights_and_charge() {
     let classes =
         crate::programs::native_shared_head::shared_head_graph_classes(limits, 3).unwrap();
     assert!(classes.iter().any(|class| class.steps == 3 && class.shaped));
-    let family = crate::programs::native_shared_head::checked_shared_head_family_storage(
-        BackendName::Cpu,
-        &load,
-        &geometry,
-        classes,
-    )
-    .unwrap();
-    assert!(family.storage.workspace > 0);
-    assert!(family.storage.output > 0);
+    let storage = crate::assessment::draft_census::check_classes(
+        BackendName::Cpu, &classes, |catalog, classes| {
+            crate::programs::native_shared_head::PreparedSharedHeadGraphs::census(
+                catalog, &load, &geometry, classes.iter().copied(),
+            )
+        },
+    ).unwrap();
+    assert!(storage.workspace > 0 && storage.output > 0);
     let pools = AssessmentGraphResourceBounds::derive(
         &definition,
         &load,
@@ -952,10 +763,29 @@ fn target_reading_head_plans_its_program_weights_and_charge() {
         BackendName::Cpu,
     )
     .unwrap();
-    assert_eq!(
-        pools.head.unwrap().workspace_bytes,
-        family.storage.workspace
-    );
+    assert!(pools.head.unwrap().admits(storage, crate::resources::Outputs::Host));
+    let census = pools.draft_census.unwrap();
+    let proposals = classes
+        .iter()
+        .filter(|c| !c.shaped)
+        .map(|c| (c.steps, c.slots))
+        .collect::<Vec<_>>();
+    let measured = census
+        .proposals
+        .iter()
+        .map(|(steps, width, slots, range)| {
+            assert_eq!(*width, 1);
+            let calls = &census.calls[range.clone()];
+            let steps = usize::from(*steps);
+            for entry in ["joined_rows", "sample_rows", "token_confidence"] {
+                let count = calls.iter().filter(|(kernel, _)| kernel.entry() == entry).count();
+                assert_eq!(count, steps, "one {entry} per proposal");
+            }
+            assert!(calls.iter().all(|(kernel, _)| kernel.entry() != "shape_rows"));
+            (steps as u64, *slots)
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(measured, proposals);
 }
 
 /// A separate draft reads the projection as it is stored: its own is
@@ -1136,15 +966,12 @@ fn a_separate_draft_reads_the_projection_as_it_is_stored() {
             windowed: true,
             device: false,
         };
-        let family = crate::programs::native_draft::checked_draft_family_storage(
-            BackendName::Metal,
-            &load,
-            draft_plan,
-            &geometry,
-            [class],
-        )
-        .unwrap();
-        assert!(family.storage.workspace > 0 && family.storage.output > 0);
+        let mut census = DraftCensus::for_backend(seismic::PrecisionContract::Exact, BackendName::Metal);
+        let (storage, _) = crate::programs::native_draft::PreparedDraftGraphs::census(
+            &mut census, &load, draft_plan, &geometry, [class],
+        ).unwrap();
+        assert!(storage.workspace > 0 && storage.output > 0);
+        assert!(!census.calls.is_empty());
         // The target's exit block taps its output to the draft.
         let method = PlannedMethod::DFlash { proposals: 1, widths: crate::DraftWidths::Adaptive };
         assert_undrafted_is_the_target_alone(&definition, &manifest, (&load, &state, method), limits, BackendName::Metal);
@@ -1178,194 +1005,20 @@ fn target_reading_head_must_scale_the_embedding_as_its_target() {
 }
 
 #[test]
-fn checked_feature_readout_charges_only_its_export_and_upload() {
-    use magnitude_family_contracts::{WeightKind, WeightRole, WeightScope};
-
-    let definition = crate::planning::fixtures::fixture_definition();
-    let manifest = crate::planning::fixtures::fixture_manifest(&definition);
-    let load = ModelLoadPlan::derive(
-        &manifest,
-        &definition,
-        ComponentSelection {
-            head: false,
-            vision: false,
-        },
-        Layout::Rows16,
-        crate::PlannedMethod::Plain,
-        crate::planning::fixtures::LIMITS,
-    )
-    .unwrap();
-    let norm = load
-        .weights()
-        .find(|weight| {
-            weight.role
-                == WeightRole {
-                    scope: WeightScope::Target,
-                    kind: WeightKind::OutputNorm,
-                }
-        })
-        .unwrap();
-    let storage = crate::programs::graph::readout::checked_features_graph_storage(
-        BackendName::Cpu,
-        &definition.decoder,
-        Some(norm),
-        2,
-        1,
-    )
-    .unwrap();
-    assert_eq!(storage.workspace, 0);
-    assert_eq!(storage.upload, 4);
-    assert!(storage.output > 0);
-}
-
-#[test]
-fn checked_projected_readout_includes_native_scratch() {
-    use magnitude_family_contracts::{WeightKind, WeightRole, WeightScope};
-
-    let definition = crate::planning::fixtures::fixture_definition();
-    let manifest = crate::planning::fixtures::fixture_manifest(&definition);
-    let load = ModelLoadPlan::derive(
-        &manifest,
-        &definition,
-        ComponentSelection {
-            head: false,
-            vision: false,
-        },
-        Layout::Rows16,
-        crate::PlannedMethod::Plain,
-        crate::planning::fixtures::LIMITS,
-    )
-    .unwrap();
-    let weight = |kind| {
-        load.weights()
-            .find(|weight| {
-                weight.role
-                    == WeightRole {
-                        scope: WeightScope::Target,
-                        kind,
-                    }
-            })
-            .unwrap()
-    };
-    let features = crate::programs::graph::readout::checked_features_graph_storage(
-        BackendName::Cpu,
-        &definition.decoder,
-        Some(weight(WeightKind::OutputNorm)),
-        2,
-        1,
-    )
-    .unwrap();
-    let projected = crate::programs::graph::readout::checked_projected_graph_storage(
-        BackendName::Cpu,
-        &definition.decoder,
-        Some(weight(WeightKind::OutputNorm)),
-        &load,
-        2,
-        1,
-        1,
-    )
-    .unwrap();
-    assert!(projected.workspace > features.workspace);
-    assert!(projected.output > features.output);
-    assert!(projected.upload > features.upload);
-}
-
-#[test]
-fn checked_selection_readout_charges_shaping_controls() {
-    use magnitude_family_contracts::{WeightKind, WeightRole, WeightScope};
-
-    let definition = crate::planning::fixtures::fixture_definition();
-    let manifest = crate::planning::fixtures::fixture_manifest(&definition);
-    let load = ModelLoadPlan::derive(
-        &manifest,
-        &definition,
-        ComponentSelection {
-            head: false,
-            vision: false,
-        },
-        Layout::Rows16,
-        crate::PlannedMethod::Plain,
-        crate::planning::fixtures::LIMITS,
-    )
-    .unwrap();
-    let weight = |kind| {
-        load.weights()
-            .find(|weight| {
-                weight.role
-                    == WeightRole {
-                        scope: WeightScope::Target,
-                        kind,
-                    }
-            })
-            .unwrap()
-    };
-    let selection = |shaped| {
-        crate::programs::graph::readout::checked_selection_graph_storage(
-            BackendName::Cpu,
-            &definition.decoder,
-            Some(weight(WeightKind::OutputNorm)),
-            &load,
-            2,
-            1,
-            1,
-            shaped,
-        )
-        .unwrap()
-    };
-    let plain = selection(false);
-    let shaped = selection(true);
-    // Shaping's scratch is placed over the lifetimes of the buffers around it
-    // and can fit under the arena's peak, so the workspace need not grow.
-    assert!(shaped.workspace >= plain.workspace);
-    assert_eq!(shaped.output, plain.output);
-    assert!(shaped.upload > plain.upload);
-    assert!(shaped.recorded.launches > plain.recorded.launches);
-}
-
-#[test]
-fn checked_readout_family_bounds_its_selection_classes() {
-    let definition = crate::planning::fixtures::fixture_definition();
-    let manifest = crate::planning::fixtures::fixture_manifest(&definition);
-    let load = ModelLoadPlan::derive(
-        &manifest,
-        &definition,
-        ComponentSelection {
-            head: false,
-            vision: false,
-        },
-        Layout::Rows16,
-        crate::PlannedMethod::Plain,
-        crate::planning::fixtures::LIMITS,
-    )
-    .unwrap();
-    let limits = crate::ResourceLimits {
-        max_launch_rows: 2,
-        max_prefill_rows: 2,
-        max_launch_slots: 2,
-        max_selected_rows: 2,
-        max_drafting_slots: 2,
-        exported_logits_rows: 0,
-        max_images_per_request: 0,
-        max_image_cells: 0,
-        lookahead: false,
-        chain_capacity: std::num::NonZeroUsize::MIN,
-        conversations: std::num::NonZeroUsize::MIN,
-    };
-    let family = crate::programs::graph::readout::checked_readout_family_storage(
-        BackendName::Cpu,
-        &load,
-        &definition.decoder,
-        limits,
-    )
-    .unwrap();
-    assert!(family.workspace > 0);
-    assert!(family.output > 0);
-    assert!(family.upload > 0);
+fn decoder_owns_readout_storage_and_masked_selection() {
+    let (_, _, plan, graph) = plain_fixture(BackendName::Cpu);
+    let specs = graph.specializations(&plan);
+    let masks = specs.iter().filter(|spec| spec.entry() == "sample_rows")
+        .map(|spec| spec.bindings().optional_ports.clone()).collect::<std::collections::HashSet<_>>();
+    assert_eq!(masks.len(), 2);
+    assert!(specs.iter().any(|spec| spec.entry() == "readout_features_rows"));
+    assert!(graph.target.charge.output.checked_bytes().unwrap() > 0);
+    assert!(graph.target.charge.activation.checked_bytes().unwrap() > 0);
 }
 
 #[test]
 fn checked_vision_family_bounds_exact_patch_classes() {
-    use crate::{ArtifactComponent, ArtifactComponentKind, VisionProgramPlan, WeightPlan};
+    use crate::{ArtifactComponent, ArtifactComponentKind, WeightPlan};
     use magnitude_artifacts::ArtifactIdentity;
     use magnitude_family_contracts::{
         ActivationDType, CellReduction, MergerStage, PositionSampling, VisionActivation,
@@ -1553,9 +1206,9 @@ fn checked_vision_family_bounds_exact_patch_classes() {
         let program =
             crate::operators::vision::vision_program(&description, &|_| Ok(f32)).unwrap();
         assert_eq!(program.registers, description.stem.registers());
-        let plan = VisionProgramPlan::new(&program);
+        let plan = program;
         let resources = |classes: &[u64]| {
-            crate::programs::native_vision::checked_vision_family_resources(
+            crate::programs::native_vision::checked_vision_family_with_kernels(
                 BackendName::Cpu,
                 &load,
                 &description,
@@ -1563,16 +1216,15 @@ fn checked_vision_family_bounds_exact_patch_classes() {
                 classes.iter().copied(),
             )
             .unwrap()
+            .0
             .storage
         };
         let single = resources(&[4]);
         let double = resources(&[8]);
         let family = resources(&[4, 8]);
-        crate::programs::native_vision::verify_vision_family_certificates(
-            BackendName::Cpu,
+        crate::programs::native_vision::verify_vision_classes(
             &load,
             &description,
-            &plan,
             &[4, 8],
         )
         .unwrap();
@@ -1629,8 +1281,8 @@ fn kernels_of_a_finalized_target_readout_resolve_the_unplaced_projection() {
         "the selected scope's packed projection is not placed"
     );
     let plan = load.program_plan(&definition, KvCodec::Dense).unwrap();
-    HostProcessBytes::derive(&definition, &load, &plan, fixture_limits(false), backend)
-        .unwrap();
+    let entries = crate::native::target_specializations(&definition.decoder, &load, plan.target(), seismic::PrecisionContract::default()).unwrap();
+    assert!(entries.iter().any(|entry| entry.entry().starts_with("readout_")));
 }
 
 fn fixture_limits(lookahead: bool) -> crate::ResourceLimits {
@@ -1709,11 +1361,27 @@ fn header_terms_include_exact_selected_weights_history_and_bounds() {
         .is_err()
     );
 
-    let header = AssessmentHeaderBounds::derive(&load).unwrap();
+    let programs = load.program_plan(&definition, KvCodec::Dense).unwrap();
+    let mut reports = seismic::fixtures::rtx3090();
+    reports.cuda[0].allocation_granularity = 1;
+    let exact = seismic::fixtures::topology(&reports);
+    let cuda = executor(&exact, BackendName::Cuda);
+    let header = AssessmentHeaderBounds::derive(&load, &programs, cuda).unwrap();
     assert_eq!(
         header.qualification_peak_bytes,
-        AttestedPrograms::qualification_peak_bytes(&load).unwrap()
+        AttestedPrograms::qualification_demand_for_programs(&load, &programs, cuda)
+            .unwrap()
+            .device
     );
+    // Dense key and value use independent pools. Their absent and live
+    // blocks each incur native granularity, even on this one-row witness.
+    let rounded = AttestedPrograms::qualification_demand_for_programs(
+        &load,
+        &programs,
+        &packing_executor(BackendName::Cuda),
+    ).unwrap();
+    assert_eq!(rounded.device - header.qualification_peak_bytes, 4 * ((2 << 20) - 1));
+    assert_eq!(rounded.bytes(), rounded.device);
     assert_eq!(
         header.target_upload_peak_bytes,
         load.target_upload_peak_bytes()
@@ -1749,23 +1417,22 @@ fn header_terms_include_exact_selected_weights_history_and_bounds() {
         BackendName::Cpu,
     )
     .unwrap();
-    let host_process = HostProcessBytes::derive(
+    let host_process = HostProcessBytes::from_graph_bounds(
         &definition,
-        &load,
         &load.program_plan(&definition, KvCodec::Dense).unwrap(),
-        limits,
+        &graph,
         BackendName::Cpu,
     )
     .unwrap();
     let device_process =
-        DeviceProcessBytes::derive(BackendName::Cpu, host_process.kernels, load.device_allocations().unwrap(), None).unwrap();
+        DeviceProcessBytes::derive(&packing_executor(BackendName::Cpu), host_process.kernels, load.device_allocations().unwrap(), None).unwrap();
     // The CPU records no graphs: its startup graphs hold nothing.
     let bounds = header
         .with_graph_resource_bound(&graph, seismic::GraphCost::None, host_process, device_process)
         .unwrap();
     assert_eq!(bounds.host_process, host_process);
     assert_eq!(bounds.device_process, device_process);
-    assert!(graph.recorded_graphs.launches > 0);
+    assert!(graph.target.charge.committed_bytes > 0);
     assert_eq!(bounds.recorded_graph_bytes, 0);
     assert_eq!(
         bounds.prepared_resource_bytes().unwrap(),
@@ -1823,6 +1490,7 @@ fn header_terms_include_exact_selected_weights_history_and_bounds() {
 }
 
 const NO_HOST_PROCESS: HostProcessBytes = HostProcessBytes {
+    basis: crate::ProcessReservationBasis::UnmeasuredPolicy,
     runtime: 0,
     vocabulary: 0,
     programs: 0,
@@ -1831,6 +1499,7 @@ const NO_HOST_PROCESS: HostProcessBytes = HostProcessBytes {
 };
 
 const NO_DEVICE_PROCESS: DeviceProcessBytes = DeviceProcessBytes {
+    basis: crate::ProcessReservationBasis::UnmeasuredPolicy,
     context: 0,
     programs: 0,
     slack: 0,
@@ -1844,6 +1513,7 @@ fn fixture_charge(allocation_bytes: u64, staging_bytes: u64) -> AssessmentMemory
         bounds: AssessmentMemoryBounds {
             graph_bytes: 0,
             graph_upload_bytes: 0,
+            graph_shared_bytes: 0,
             recorded_graph_bytes: 0,
             recorded_graph_upload_bytes: 0,
             qualification_peak_bytes: 0,
@@ -1896,6 +1566,7 @@ fn workload_charge_composes_exact_terms_and_upper_bounds() {
         // 40 prepared resource bytes, the programs' owner among them.
         graph_bytes: 40 - AttestedPrograms::DEVICE_BYTES,
         graph_upload_bytes: 0,
+        graph_shared_bytes: 0,
         recorded_graph_bytes: 0,
         recorded_graph_upload_bytes: 0,
         // Disjoint Phase A qualification peak (does not stack on Phase B).
@@ -1975,6 +1646,7 @@ fn qualification_phase_is_disjoint_from_weights_and_prepared_on_unified_and_spli
     let bounds = AssessmentMemoryBounds {
         graph_bytes: 2 * GIB - AttestedPrograms::DEVICE_BYTES,
         graph_upload_bytes: 0,
+        graph_shared_bytes: 0,
         recorded_graph_bytes: 0,
         recorded_graph_upload_bytes: 0,
         // 4 GiB qualification peak: smaller than Phase B (18 GiB total, 12 GiB
@@ -2080,7 +1752,8 @@ fn target_startup_upload_excludes_lazy_head_upload_peak() {
         head_peak > target_peak,
         "test setup requires head_upload_peak_bytes ({head_peak}) > target_upload_peak_bytes ({target_peak})"
     );
-    let header = AssessmentHeaderBounds::derive(&load).unwrap();
+    let programs = load.program_plan(&definition, KvCodec::Dense).unwrap();
+    let header = AssessmentHeaderBounds::derive(&load, &programs, &packing_executor(BackendName::Cuda)).unwrap();
     assert_eq!(header.target_upload_peak_bytes, target_peak);
     assert_eq!(header.head_upload_peak_bytes, head_peak);
     assert_eq!(header.component_upload_bytes, 0);
@@ -2097,6 +1770,7 @@ fn transient_target_upload_does_not_steal_streamed_bank_slots_past_floor() {
     let bounds = AssessmentMemoryBounds {
         graph_bytes: 1 * GIB - AttestedPrograms::DEVICE_BYTES,
         graph_upload_bytes: 0,
+        graph_shared_bytes: 0,
         recorded_graph_bytes: 0,
         recorded_graph_upload_bytes: 0,
         qualification_peak_bytes: 2 * GIB,
@@ -2182,6 +1856,14 @@ fn unopened(topology: &DeviceTopology) -> Status {
         },
         runtime: Default::default(),
     }
+}
+
+fn packing_executor(backend: BackendName) -> Executor {
+    let topology = match backend {
+        BackendName::Metal | BackendName::Cpu => recorded::m4_pro(),
+        BackendName::Cuda | BackendName::Vulkan => recorded::rtx3090(),
+    };
+    executor(&topology, backend).clone()
 }
 
 fn executor(topology: &DeviceTopology, backend: BackendName) -> &Executor {
@@ -2334,6 +2016,7 @@ fn worker_host_bytes_are_charged_to_host_ram() {
     worker.bounds.bound_graph_host_bytes = 3;
     worker.bounds.drafter_graph_host_bytes = 1;
     worker.bounds.host_process = HostProcessBytes {
+        basis: crate::ProcessReservationBasis::UnmeasuredPolicy,
         runtime: 4,
         vocabulary: 5,
         programs: 6,
@@ -2370,30 +2053,23 @@ fn worker_host_bytes_are_charged_to_host_ram() {
 fn block_free_space_is_the_allowance_or_the_stranded_tails_whichever_is_more() {
     let mib = 1u64 << 20;
     let stacks = std::iter::repeat_n((0, 343 * mib + mib / 2), 46);
-    let stranded = replayed_stranded_bytes(BackendName::Cuda, stacks, None).unwrap();
+    let stranded = replayed_stranded_bytes(&packing_executor(BackendName::Cuda), stacks, None).unwrap();
     assert_eq!(stranded, 46 * (mib / 2));
     let granules = std::iter::repeat_n((0, 33 * mib + 1), 2_000);
-    let stranded = replayed_stranded_bytes(BackendName::Cuda, granules, None).unwrap();
+    let stranded = replayed_stranded_bytes(&packing_executor(BackendName::Cuda), granules, None).unwrap();
     assert_eq!(stranded, 2_000 * (mib - 1));
-    // 1.2 GB of 14 MiB matrices for one owner fill 64, 128, 256 and 512 MiB
-    // blocks and leave most of a fifth, 1 GiB, block free, with 0 unavoidable
-    // granularity tail because 80 * 14 MiB is a whole multiple of 2 MiB.
+    // A whole multiple of the CUDA granule leaves no unavoidable tail.
     let small = std::iter::repeat_n((0, 14 * mib), 80);
-    let mut packing = seismic::device_block_packing(BackendName::Cuda).unwrap();
-    for (owner, bytes) in small.clone() {
-        packing.allocate_for_owner(owner, bytes, 1).unwrap();
-    }
-    assert!(packing.free_bytes() > 800 * mib);
-    assert_eq!(replayed_stranded_bytes(BackendName::Cuda, small, None).unwrap(), 0);
+    assert_eq!(replayed_stranded_bytes(&packing_executor(BackendName::Cuda), small, None).unwrap(), 0);
     // Distinct owners on 2 MiB CUDA granules each pay their unavoidable
     // shared-block granularity tail (2 * 1 MiB = 2 MiB), whereas the same
     // two 1 MiB allocations under one owner pack into one 2 MiB granule (0).
     assert_eq!(
-        replayed_stranded_bytes(BackendName::Cuda, [(0, mib), (1, mib)], None).unwrap(),
+        replayed_stranded_bytes(&packing_executor(BackendName::Cuda), [(0, mib), (1, mib)], None).unwrap(),
         2 * mib
     );
     assert_eq!(
-        replayed_stranded_bytes(BackendName::Cuda, [(0, mib), (0, mib)], None).unwrap(),
+        replayed_stranded_bytes(&packing_executor(BackendName::Cuda), [(0, mib), (0, mib)], None).unwrap(),
         0
     );
     // Production `DeviceProcessBytes::derive` with real store spare budget:
@@ -2403,28 +2079,28 @@ fn block_free_space_is_the_allowance_or_the_stranded_tails_whichever_is_more() {
     // - Tight store (1 MiB spare) + 1 MiB then 33 MiB (34 MiB claim):
     //   2 MiB shared + 34 MiB dedicated -> 2 MiB stranded; roomy -> 0.
     assert_eq!(
-        DeviceProcessBytes::derive(BackendName::Cuda, 0, [(0, mib + mib / 2); 4], Some(mib / 2))
+        DeviceProcessBytes::derive(&packing_executor(BackendName::Cuda), 0, [(0, mib + mib / 2); 4], Some(mib / 2))
             .unwrap()
             .bytes()
             .unwrap(),
         2 * mib
     );
     assert_eq!(
-        DeviceProcessBytes::derive(BackendName::Cuda, 0, [(0, mib + mib / 2); 4], Some(64 * mib))
+        DeviceProcessBytes::derive(&packing_executor(BackendName::Cuda), 0, [(0, mib + mib / 2); 4], Some(64 * mib))
             .unwrap()
             .bytes()
             .unwrap(),
         0
     );
     assert_eq!(
-        DeviceProcessBytes::derive(BackendName::Cuda, 0, [(0, mib), (0, 33 * mib)], Some(mib))
+        DeviceProcessBytes::derive(&packing_executor(BackendName::Cuda), 0, [(0, mib), (0, 33 * mib)], Some(mib))
             .unwrap()
             .bytes()
             .unwrap(),
         2 * mib
     );
     assert_eq!(
-        DeviceProcessBytes::derive(BackendName::Cuda, 0, [(0, mib), (0, 33 * mib)], Some(64 * mib))
+        DeviceProcessBytes::derive(&packing_executor(BackendName::Cuda), 0, [(0, mib), (0, 33 * mib)], Some(64 * mib))
             .unwrap()
             .bytes()
             .unwrap(),
@@ -2453,7 +2129,7 @@ fn block_free_space_is_the_allowance_or_the_stranded_tails_whichever_is_more() {
     assert!(cap.device_spare_budget(6 * mib) >= 64 * mib);
     assert_eq!(
         DeviceProcessBytes::derive(
-            BackendName::Cuda,
+            &packing_executor(BackendName::Cuda),
             0,
             [(0, mib + mib / 2); 4],
             Some(tight_live.device_spare_budget(6 * mib)),
@@ -2465,7 +2141,7 @@ fn block_free_space_is_the_allowance_or_the_stranded_tails_whichever_is_more() {
     );
     assert_eq!(
         DeviceProcessBytes::derive(
-            BackendName::Cuda,
+            &packing_executor(BackendName::Cuda),
             0,
             [(0, mib + mib / 2); 4],
             Some(roomy_live.device_spare_budget(6 * mib)),
@@ -2477,7 +2153,7 @@ fn block_free_space_is_the_allowance_or_the_stranded_tails_whichever_is_more() {
     );
     assert_eq!(
         DeviceProcessBytes::derive(
-            BackendName::Cuda,
+            &packing_executor(BackendName::Cuda),
             0,
             [(0, mib + mib / 2); 4],
             Some(cap.device_spare_budget(6 * mib)),
@@ -2487,11 +2163,11 @@ fn block_free_space_is_the_allowance_or_the_stranded_tails_whichever_is_more() {
         .unwrap(),
         0
     );
-    let weights = DeviceProcessBytes::derive(BackendName::Cuda, 40, [], None).unwrap();
+    let weights = DeviceProcessBytes::derive(&packing_executor(BackendName::Cuda), 40, [], None).unwrap();
     assert_eq!(weights.bytes().unwrap(), 0);
     for unified in [BackendName::Cpu, BackendName::Metal] {
         assert_eq!(
-            replayed_stranded_bytes(unified, std::iter::repeat_n((0, 33 * mib + 1), 2_000), None).unwrap(),
+            replayed_stranded_bytes(&packing_executor(unified), std::iter::repeat_n((0, 33 * mib + 1), 2_000), None).unwrap(),
             0
         );
     }
@@ -2508,14 +2184,15 @@ fn worker_device_bytes_price_the_context_and_kernels() {
         BackendName::Vulkan,
         BackendName::Cuda,
     ] {
-        let costs = DeviceProcessCosts::of(backend, None);
-        let device = DeviceProcessBytes::derive(backend, 40, [], None).unwrap();
+        let costs = DeviceProcessCosts::of(backend, Some(packing_executor(backend).driver()));
+        let device = DeviceProcessBytes::derive(&packing_executor(backend), 40, [], None).unwrap();
         assert_eq!(
             device,
             DeviceProcessBytes {
+                basis: costs.basis,
                 context: costs.context,
                 programs: 40 * costs.per_kernel,
-                slack: costs.slack,
+                slack: 0,
             }
         );
         assert_eq!(
@@ -2524,18 +2201,26 @@ fn worker_device_bytes_price_the_context_and_kernels() {
         );
     }
     for unified in [BackendName::Cpu, BackendName::Metal] {
-        let device = DeviceProcessBytes::derive(unified, 40, [], None).unwrap();
+        let device = DeviceProcessBytes::derive(&packing_executor(unified), 40, [], None).unwrap();
         assert_eq!(device.bytes().unwrap(), 0);
     }
     // A CUDA context is outside the usable capacity, and both CUDA and Vulkan
     // bound shared blocks to unused room via `charge_block_for` + replay so
     // empty allocations carry zero flat slack.
-    let cuda = DeviceProcessBytes::derive(BackendName::Cuda, 40, [], None).unwrap();
+    let cuda = DeviceProcessBytes::derive(&packing_executor(BackendName::Cuda), 40, [], None).unwrap();
     assert_eq!(cuda.bytes().unwrap(), 0);
-    let vulkan_default = DeviceProcessBytes::derive(BackendName::Vulkan, 40, [], None).unwrap();
+    let vulkan_default = DeviceProcessBytes::derive_for_driver(
+        &packing_executor(BackendName::Vulkan), None, 40, [], None
+    ).unwrap();
+    assert_eq!(vulkan_default.basis, ProcessReservationBasis::UnmeasuredPolicy);
+    let amd = DeviceProcessBytes::derive_for_driver(
+        &packing_executor(BackendName::Vulkan), Some("vulkan driver 1 version 1"), 40, [], None
+    ).unwrap();
+    assert_eq!(amd.basis, ProcessReservationBasis::BackendFit);
+    assert_eq!(vulkan_default.bytes().unwrap(), amd.bytes().unwrap());
     assert!(vulkan_default.context > 0 && vulkan_default.programs > 0 && vulkan_default.slack == 0);
     let vulkan_radv = DeviceProcessBytes::derive_for_driver(
-        BackendName::Vulkan,
+        &packing_executor(BackendName::Vulkan),
         Some("vulkan driver 3 version 25.0.7"),
         40,
         [],
@@ -2544,7 +2229,7 @@ fn worker_device_bytes_price_the_context_and_kernels() {
     .unwrap();
     assert!(vulkan_radv.programs < vulkan_default.programs && vulkan_radv.slack == 0);
     let vulkan_nvidia = DeviceProcessBytes::derive_for_driver(
-        BackendName::Vulkan,
+        &packing_executor(BackendName::Vulkan),
         Some("vulkan driver 4 version 580.178"),
         40,
         [],
@@ -2556,7 +2241,7 @@ fn worker_device_bytes_price_the_context_and_kernels() {
             && vulkan_nvidia.programs < vulkan_radv.programs
             && vulkan_nvidia.slack == 0
     );
-    assert!(DeviceProcessBytes::derive(BackendName::Vulkan, u64::MAX, [], None).is_err());
+    assert!(DeviceProcessBytes::derive(&packing_executor(BackendName::Vulkan), u64::MAX, [], None).is_err());
 }
 
 /// On a non-ReBAR discrete Vulkan GPU whose `Contract::Upload` lands in host RAM
@@ -2646,8 +2331,8 @@ fn device_claim_bytes_for_allocations_prices_tight_store_backing_and_propagates_
 
     // Zero / empty stays 0 on every backend.
     for backend in [BackendName::Cuda, BackendName::Vulkan, BackendName::Metal, BackendName::Cpu] {
-        assert_eq!(device_claim_bytes_for_allocations(backend, [], Some(6 * mib + mib / 2)).unwrap(), 0);
-        assert_eq!(device_claim_bytes_for_allocations(backend, [0, 0], Some(6 * mib + mib / 2)).unwrap(), 0);
+        assert_eq!(device_claim_bytes_for_allocations(&packing_executor(backend), [], Some(6 * mib + mib / 2)).unwrap(), 0);
+        assert_eq!(device_claim_bytes_for_allocations(&packing_executor(backend), [0, 0], Some(6 * mib + mib / 2)).unwrap(), 0);
     }
 
     // Tight-store counterexample with pre-claim `available_room = 6.5 MiB`:
@@ -2656,7 +2341,7 @@ fn device_claim_bytes_for_allocations_prices_tight_store_backing_and_propagates_
     // own 2 MiB CUDA block -> 8 MiB backing (NOT 6 MiB)!
     let tight_room = 6 * mib + mib / 2;
     let tight_backing =
-        device_claim_bytes_for_allocations(BackendName::Cuda, four_1p5, Some(tight_room)).unwrap();
+        device_claim_bytes_for_allocations(&packing_executor(BackendName::Cuda), four_1p5, Some(tight_room)).unwrap();
     assert_eq!(
         tight_backing,
         8 * mib,
@@ -2665,31 +2350,31 @@ fn device_claim_bytes_for_allocations_prices_tight_store_backing_and_propagates_
 
     // Roomy store (64 MiB available room -> 58 MiB post-commit spare): all 4 share one block -> 6 MiB backing.
     let roomy_backing =
-        device_claim_bytes_for_allocations(BackendName::Cuda, four_1p5, Some(64 * mib)).unwrap();
+        device_claim_bytes_for_allocations(&packing_executor(BackendName::Cuda), four_1p5, Some(64 * mib)).unwrap();
     assert_eq!(roomy_backing, 6 * mib);
 
     // Unified (Metal/CPU) and byte-granular Vulkan add 0 B.
     for backend in [BackendName::Metal, BackendName::Cpu, BackendName::Vulkan] {
         assert_eq!(
-            device_claim_bytes_for_allocations(backend, four_1p5, Some(tight_room)).unwrap(),
+            device_claim_bytes_for_allocations(&packing_executor(backend), four_1p5, Some(tight_room)).unwrap(),
             6 * mib
         );
     }
 
     // Overflow propagates cleanly (never silently returning an unroundable logical size).
     assert!(
-        device_claim_bytes_for_allocations(BackendName::Cuda, [u64::MAX - 10], None).is_err(),
+        device_claim_bytes_for_allocations(&packing_executor(BackendName::Cuda), [u64::MAX - 10], None).is_err(),
         "unroundable u64::MAX - 10 must return Err on CUDA"
     );
     assert!(
-        device_claim_bytes_for_allocations(BackendName::Cuda, [u64::MAX - 10, 20], None).is_err(),
+        device_claim_bytes_for_allocations(&packing_executor(BackendName::Cuda), [u64::MAX - 10, 20], None).is_err(),
         "logical sum overflow must return Err"
     );
 
     // Assessment `DeviceProcessBytes::derive` with binding-constant owner (owner 3)
     // alongside weight owner (owner 0) prices the exact same tight-store backing.
     let process = DeviceProcessBytes::derive(
-        BackendName::Cuda,
+        &packing_executor(BackendName::Cuda),
         0,
         [(0, 4 * mib), (3, mib + mib / 2), (3, mib + mib / 2), (3, mib + mib / 2), (3, mib + mib / 2)],
         Some(mib / 2),
@@ -2697,78 +2382,14 @@ fn device_claim_bytes_for_allocations_prices_tight_store_backing_and_propagates_
     .unwrap();
     assert_eq!(process.slack, 2 * mib, "assessment must include owner 3's 2 MiB tight-store slack");
 
-    // Production extent producer check (`block_attn_res_runtime_scratch_allocations` /
-    // `block_attn_res_runtime_scratch_bytes`):
-    // - Shares `BarStepBuffers::extents` and `bar_step_ctrl_upload_bytes` (used by
-    //   `BarStepScratch::allocate`) with admitted `max_spans`, including fragmented
-    //   `spans > 1` crossing an upload alignment boundary.
-    // - Propagates overflow cleanly as `Err` (never `Ok(0)` or `u64::MAX`).
-    let bar_allocs_1 = crate::programs::native_target_graph::block_attn_res_graph::block_attn_res_runtime_scratch_allocations(
-        16, 1, 40,
-    )
-    .unwrap();
-    let bar_allocs_frag = crate::programs::native_target_graph::block_attn_res_graph::block_attn_res_runtime_scratch_allocations(
-        16, 16, 40,
-    )
-    .unwrap();
-    let ctrl_1 = crate::programs::native_target_graph::block_attn_res_graph::bar_step_ctrl_upload_bytes(
-        16, 16, 1, 40,
-    )
-    .unwrap();
-    let ctrl_frag = crate::programs::native_target_graph::block_attn_res_graph::bar_step_ctrl_upload_bytes(
-        16, 16, 16, 40,
-    )
-    .unwrap();
-    assert!(
-        ctrl_frag > ctrl_1,
-        "fragmented spans=16 control upload ({ctrl_frag} B) must exceed spans=1 ({ctrl_1} B)"
-    );
-    assert!(
-        bar_allocs_frag.contains(&ctrl_frag),
-        "BlockAttnRes runtime scratch extents must include exact BarStepScratch::allocate control upload region ({ctrl_frag} B)"
-    );
-    assert!(bar_allocs_frag.len() >= 2, "BlockAttnRes runtime scratch must emit individual buffer extents");
-    let bar_sum: u64 = bar_allocs_frag.iter().sum();
-    assert_eq!(
-        bar_sum,
-        crate::programs::native_target_graph::block_attn_res_graph::block_attn_res_runtime_scratch_bytes(
-            16, 16, 40,
-        )
-        .unwrap()
-    );
-    assert!(
-        bar_sum > bar_allocs_1.iter().sum::<u64>(),
-        "fragmented spans=16 runtime scratch total must strictly exceed spans=1"
-    );
-    // Overflowing geometry through `bar_workspace_arena_bytes` / `block_attn_res_runtime_scratch_bytes`
-    // must return `Err`, never `Ok(0)` or `u64::MAX`.
-    let overflow_decoder = target_reading_head_fixture().0.decoder;
-    assert!(
-        crate::programs::native_target_graph::block_attn_res_graph::bar_workspace_arena_bytes(
-            BackendName::Cuda,
-            &overflow_decoder,
-            u64::MAX / 4,
-            &|_| None,
-        )
-        .is_err(),
-        "overflowing BlockAttnRes workspace arena geometry must propagate Err"
-    );
-    assert!(
-        crate::programs::native_target_graph::block_attn_res_graph::block_attn_res_runtime_scratch_bytes(
-            u64::MAX / 4, 16, 40,
-        )
-        .is_err(),
-        "overflowing BlockAttnRes scratch geometry must propagate Err"
-    );
-    let bar_per_extent =
-        device_claim_bytes_for_allocations(BackendName::Cuda, bar_allocs_frag.iter().copied(), Some(bar_sum))
-            .unwrap();
-    let bar_single_sum =
-        device_claim_bytes_for_allocations(BackendName::Cuda, [bar_sum], Some(bar_sum)).unwrap();
-    assert!(
-        bar_per_extent >= bar_single_sum,
-        "per-extent tight-store backing ({bar_per_extent}) must cover individual block rounding (>= {bar_single_sum})"
-    );
+    // The decoder sizes and binds the same individual rotary and hash tables.
+    let (definition, _, _, graph) = plain_fixture(BackendName::Cuda);
+    let allocations = crate::programs::decoder::DecoderProgram::binding_constants_allocations(&definition.decoder).unwrap();
+    assert_eq!(graph.target.binding_constant_allocations, allocations);
+    let total = graph.target.binding_constant_bytes;
+    assert!(device_claim_bytes_for_allocations(&packing_executor(BackendName::Cuda), allocations, Some(total)).unwrap()
+        >= device_claim_bytes_for_allocations(&packing_executor(BackendName::Cuda), [total], Some(total)).unwrap());
+    assert!(allocation_total(&[u64::MAX, 1]).is_err());
 
     // Real Ledger admission check:
     // - In a 6.5 MiB store, pricing `four_1p5` at `available_room = 6.5 MiB`
@@ -2817,7 +2438,7 @@ fn device_claim_bytes_for_allocations_prices_tight_store_backing_and_propagates_
         Arc::new(LoadShape { stores: Vec::new() }),
     );
     let head_claim_bytes =
-        device_claim_bytes_for_allocations(BackendName::Cuda, [1_355_554], Some(0)).unwrap();
+        device_claim_bytes_for_allocations(&packing_executor(BackendName::Cuda), [1_355_554], Some(0)).unwrap();
     assert_eq!(head_claim_bytes, cuda_granule);
     ledger.read(
         ledger.sampled(Instant::now()),
@@ -2842,47 +2463,28 @@ fn device_claim_bytes_for_allocations_prices_tight_store_backing_and_propagates_
     );
 }
 
-/// The worker's host bytes are counts the plan fixes times the costs
-/// measured on the backend: its runtime, a cost per vocabulary entry and
-/// one per native kernel the load prepares, the kernels being the
-/// load's own inventory (`kernel_requests`, which a load's preparation
-/// is tested to prepare exactly).
+/// Host program costs follow the exact preparation input set on each backend.
 #[test]
 fn worker_host_bytes_price_the_plans_vocabulary_and_kernels() {
-    let definition = crate::planning::fixtures::fixture_definition();
-    let manifest = crate::planning::fixtures::fixture_manifest(&definition);
-    let selection = ComponentSelection {
-        head: false,
-        vision: false,
-    };
-    let load =
-        ModelLoadPlan::derive(&manifest, &definition, selection, Layout::Rows16, crate::PlannedMethod::Plain, crate::planning::fixtures::LIMITS).unwrap();
-    let programs = load.program_plan(&definition, KvCodec::Dense).unwrap();
-    let limits = fixture_limits(false);
-    for backend in [
-        BackendName::Cpu,
-        BackendName::Metal,
-        BackendName::Vulkan,
-        BackendName::Cuda,
-    ] {
-        let costs = HostProcessCosts::of(backend);
-        let kernels = crate::native::kernel_requests(
-            backend,
-            &programs,
-            &definition,
-            &load,
-            crate::TuningLimits::of(limits, &load, &definition),
-        )
-        .unwrap()
-        .len() as u64;
+    use ProcessReservationBasis::{BackendFit, UnmeasuredPolicy};
+    assert_eq!(HostProcessCosts::of(BackendName::Cpu, false).basis, BackendFit);
+    assert_eq!(HostProcessCosts::of(BackendName::Cpu, true).basis, UnmeasuredPolicy);
+    assert_eq!(HostProcessCosts::of(BackendName::Metal, true).basis, BackendFit);
+    for backend in [BackendName::Cuda, BackendName::Vulkan] {
+        assert_eq!(HostProcessCosts::of(backend, false).basis, UnmeasuredPolicy);
+    }
+    for backend in BackendName::ALL {
+        let (definition, _, programs, graph) = plain_fixture(backend);
+        let costs = HostProcessCosts::of(backend, false);
+        let kernels = graph.specializations(&programs).len() as u64;
         assert!(kernels > 0);
-        let host =
-            HostProcessBytes::derive(&definition, &load, &programs, limits, backend).unwrap();
+        let host = HostProcessBytes::from_graph_bounds(&definition, &programs, &graph, backend).unwrap();
         // The fixture reads no images: no vision term.
         assert!(programs.vision().is_none());
         assert_eq!(
             host,
             HostProcessBytes {
+                basis: costs.basis,
                 runtime: costs.runtime,
                 vocabulary: costs.per_token * definition.decoder.vocabulary,
                 programs: costs.per_kernel * kernels,
@@ -3135,8 +2737,8 @@ fn glm_mtp_heads_general_routed_graphs_certify_on_every_backend() {
             &definition,
             ComponentSelection { head: true, vision: false },
             layout,
-            crate::PlannedMethod::Plain,
-            crate::planning::fixtures::LIMITS,
+            method,
+            limits,
         )
         .unwrap();
         let state = crate::ResourcePlanner::state_plan(
@@ -3149,8 +2751,6 @@ fn glm_mtp_heads_general_routed_graphs_certify_on_every_backend() {
         )
         .unwrap();
         let plan = load.program_plan(&definition, KvCodec::Dense).unwrap();
-        let head = definition.head.clone().unwrap();
-        let head_block = crate::operators::CausalHeadBlock::of(&head, &head.blocks[0]).unwrap();
         let head_state = state.head_state().unwrap();
         let geometry = head_state.head_geometry().unwrap();
         let classes = crate::programs::native_head::head_graph_classes(
@@ -3161,25 +2761,10 @@ fn glm_mtp_heads_general_routed_graphs_certify_on_every_backend() {
             plan.head().unwrap().has_bank(),
         )
         .unwrap();
-        let family = crate::programs::native_head::checked_head_family_storage(
-            backend,
-            &load,
-            &definition.decoder,
-            head_block,
-            plan.head().unwrap().blocks()[0],
-            classes.clone(),
-        )
-        .unwrap_or_else(|error| panic!("{backend:?}: {error}"));
-        crate::programs::native_head::verify_head_family_certificates(
-            backend,
-            &load,
-            &definition.decoder,
-            head_block,
-            plan.head().unwrap().blocks()[0],
-            &classes,
-        )
-        .unwrap_or_else(|error| panic!("{backend:?}: {error}"));
-        assert!(family.storage.workspace > 0, "{backend:?}");
+        let storage = head_family_storage(
+            backend, &definition, &load, plan.head().unwrap(), &classes,
+        );
+        assert!(storage.workspace > 0 && storage.output > 0, "{backend:?}");
     }
 }
 
@@ -3223,7 +2808,7 @@ fn glm_mtp_head_qualifies_on_the_selected_device() {
     )
     .unwrap();
     crate::AttestedPrograms::prepare_draft(
-        &draft,
+        draft,
         &seismic::Charges::tally(&device),
         crate::TuningContext {
             definition: &definition,
@@ -3231,16 +2816,14 @@ fn glm_mtp_head_qualifies_on_the_selected_device() {
             observer: &crate::UnreportedTuning,
             cache: None,
             numerical_profile: crate::ResolvedNumericalProfile::standard(),
-            settings: crate::TuningSettings::STANDARD,
         },
-        crate::UnpreparedUnits::ServeDefaults,
     )
     .unwrap_or_else(|error| panic!("{:?}: {error}", device.backend()));
 }
 
 #[test]
-fn head_family_certificates_cover_non_monotonic_prefill_scratch_across_backends() {
-    let hidden = crate::planning::fixtures::mix_site_hidden();
+fn head_family_bounds_cover_non_monotonic_prefill_scratch_across_backends() {
+    let hidden = crate::planning::fixtures::HIDDEN;
     let definition = crate::planning::fixtures::with_mtp_head(
         crate::planning::fixtures::fixture_definition_of(hidden),
     );
@@ -3294,8 +2877,6 @@ fn head_family_certificates_cover_non_monotonic_prefill_scratch_across_backends(
         )
         .unwrap();
         let plan = load.program_plan(&definition, KvCodec::Dense).unwrap();
-        let head = definition.head.as_ref().unwrap();
-        let head_block = crate::operators::CausalHeadBlock::of(head, &head.blocks[0]).unwrap();
         let geometry = state.head_state().unwrap().head_geometry().unwrap();
         let classes = crate::programs::native_head::head_graph_classes(
             limits,
@@ -3310,24 +2891,9 @@ fn head_family_certificates_cover_non_monotonic_prefill_scratch_across_backends(
                 && classes.iter().any(|c| c.entry_rows == 512 && c.steps() == 0),
             "{backend:?}: expected both 32 and 512 prefill entry_rows classes"
         );
-        crate::programs::native_head::verify_head_family_certificates(
-            backend,
-            &load,
-            &definition.decoder,
-            head_block,
-            plan.head().unwrap().blocks()[0],
-            &classes,
-        )
-        .unwrap_or_else(|error| panic!("{backend:?}: {error}"));
-        let family = crate::programs::native_head::checked_head_family_storage(
-            backend,
-            &load,
-            &definition.decoder,
-            head_block,
-            plan.head().unwrap().blocks()[0],
-            classes,
-        )
-        .unwrap();
+        let storage = head_family_storage(
+            backend, &definition, &load, plan.head().unwrap(), &classes,
+        );
         let pools = AssessmentGraphResourceBounds::derive(
             &definition,
             &load,
@@ -3338,11 +2904,7 @@ fn head_family_certificates_cover_non_monotonic_prefill_scratch_across_backends(
             backend,
         )
         .unwrap();
-        assert_eq!(
-            pools.head.unwrap().workspace_bytes,
-            family.storage.workspace,
-            "{backend:?}: assessment head workspace must match certified layout"
-        );
+        assert!(pools.head.unwrap().admits(storage, crate::resources::Outputs::Host), "{backend:?}: head allocation differs from typed classes");
     }
 }
 
@@ -3538,7 +3100,7 @@ fn stable_live_status_and_live_ledger_agree_on_store_demands() {
     // On a split GPU, `MemoryBudget` sizes host RAM through the single pinned
     // headroom owner (`Reading::pinned_headroom`), reserving `pinned_reserve`
     // (`reclaim_band + unit`) and never counting swap-backed `cold_reclaimable`.
-    let rtx_reserve = crate::memory::supply::Reading::host(&rtx_status.sample.host).pinned_reserve(0);
+    let rtx_reserve = rtx_status.sample.host.reclaim_band;
     rtx_status.sample.host.supply = seismic::Supply {
         free_beyond_target: i64::try_from(2 * GIB + rtx_reserve).unwrap(),
         clean_cache: 0,
@@ -3646,6 +3208,7 @@ fn head_upload_peak_runs_in_startup_phase_b1b_not_serving_phase_b2() {
     let bounds = AssessmentMemoryBounds {
         graph_bytes: 775_000_000 - AttestedPrograms::DEVICE_BYTES,
         graph_upload_bytes: 0,
+        graph_shared_bytes: 0,
         recorded_graph_bytes: 0,
         recorded_graph_upload_bytes: 0,
         qualification_peak_bytes: 1_000_000_000,
@@ -3745,6 +3308,7 @@ fn unified_metal_wired_ceiling_separates_device_from_unwired_host_bytes() {
     let bounds = AssessmentMemoryBounds {
         graph_bytes: 775_000_000 - AttestedPrograms::DEVICE_BYTES,
         graph_upload_bytes: 0,
+        graph_shared_bytes: 0,
         recorded_graph_bytes: 0,
         recorded_graph_upload_bytes: 0,
         qualification_peak_bytes: 1_000_000_000,
@@ -3759,6 +3323,7 @@ fn unified_metal_wired_ceiling_separates_device_from_unwired_host_bytes() {
         bound_graph_host_bytes: 100_000_000,
         drafter_graph_host_bytes: 30_000_000,
         host_process: HostProcessBytes {
+            basis: crate::ProcessReservationBasis::UnmeasuredPolicy,
             runtime: 80_000_000,
             vocabulary: 150_000_000,
             programs: 970_000_000,
@@ -3835,10 +3400,8 @@ fn unified_metal_wired_ceiling_separates_device_from_unwired_host_bytes() {
     );
 }
 
-/// Near-cap discrete CUDA (`mirrors_upload = true`) and UMA (`mirrors_upload = false`)
-/// planner admission matches the single runtime footprint authority
-/// (`seismic::UploadRegionFootprint`) for recorded upload regions and
-/// activation growth across VRAM and Host RAM.
+/// Charge a direct upload buffer once to the store selected by its contract.
+/// Check both near-cap placement and the exact one-byte admission boundary.
 #[test]
 fn near_cap_discrete_and_uma_graph_upload_admission_matches_runtime_footprint() {
     use crate::MemoryBudget;
@@ -3852,10 +3415,6 @@ fn near_cap_discrete_and_uma_graph_upload_admission_matches_runtime_footprint() 
     let m4_pro = recorded::m4_pro();
     let m4_metal = executor(&m4_pro, BackendName::Metal);
 
-    assert!(seismic::mirrors_upload_to_device(&rtx3090, rtx_cuda));
-    assert!(!seismic::mirrors_upload_to_device(&rtx3090, rtx_vulkan));
-    assert!(!seismic::mirrors_upload_to_device(&gb10, gb10_cuda));
-    assert!(!seismic::mirrors_upload_to_device(&m4_pro, m4_metal));
 
     let regions = vec![512 * 1024, 256 * 1024];
     let upload_per_act: u64 = regions.iter().sum();
@@ -3879,11 +3438,10 @@ fn near_cap_discrete_and_uma_graph_upload_admission_matches_runtime_footprint() 
     charge.bounds.graph_upload_bytes = upload_per_act;
     charge.host_table_bytes = host_tables;
 
-    // 1. Discrete CUDA (`rtx3090`, `mirrors_upload = true`):
-    //    `upload_per_act` is charged in BOTH VRAM (device mirror) AND Host RAM (pinned upload).
+    // CUDA charges mapped upload storage to host RAM.
     let gpu = device_memory(&rtx3090);
     let host_ram = rtx3090.host_ram().id();
-    let expected_rtx_device = device_weights + AttestedPrograms::DEVICE_BYTES + graph_non_upload + upload_per_act;
+    let expected_rtx_device = device_weights + AttestedPrograms::DEVICE_BYTES + graph_non_upload;
     let expected_rtx_host = host_tables + upload_per_act;
     assert_eq!(
         charge.store_demands(&rtx3090, rtx_cuda).unwrap(),
@@ -3934,18 +3492,16 @@ fn near_cap_discrete_and_uma_graph_upload_admission_matches_runtime_footprint() 
         }
     );
 
-    // 2. Discrete ReBAR Vulkan control (`rtx3090`, `mirrors_upload = false`):
-    //    Upload lands once in VRAM, 0 added to Host RAM.
+    // ReBAR Vulkan places uploads in device memory.
     assert_eq!(
         charge.store_demands(&rtx3090, rtx_vulkan).unwrap(),
         crate::StoreDemands::Split {
-            device: expected_rtx_device,
+            device: expected_rtx_device + upload_per_act,
             host: host_tables,
         }
     );
 
-    // 3. UMA controls (`gb10` CUDA & `m4_pro` Metal, `mirrors_upload = false`):
-    //    `upload_per_act` is counted strictly once in unified memory.
+    // Both UMA devices have one memory pool.
     let expected_uma_device = device_weights + AttestedPrograms::DEVICE_BYTES + graph_non_upload + upload_per_act;
     for (topo, exec) in [(&gb10, gb10_cuda), (&m4_pro, m4_metal)] {
         assert_eq!(
@@ -4189,6 +3745,7 @@ fn disjoint_decode_and_vision_phases_fit_tight_6gb_vram_and_recover_bank_slots()
     let bounds = AssessmentMemoryBounds {
         graph_bytes: prepared_all - AttestedPrograms::DEVICE_BYTES,
         graph_upload_bytes: 0,
+        graph_shared_bytes: 0,
         recorded_graph_bytes: 0,
         recorded_graph_upload_bytes: 0,
         qualification_peak_bytes: 1_000_000_000,
@@ -4340,9 +3897,9 @@ fn device_process_bytes_replays_decode_and_vision_streams_disjointly() {
     let decode_only = [(0usize, mib), (1, mib), (3, mib), (4, mib)];
     let six_coexisting = [(0usize, mib), (1, mib), (3, mib), (4, mib), (6, mib), (7, mib)];
 
-    let disjoint = replayed_stranded_bytes(BackendName::Cuda, combined, None).unwrap();
-    let single_phase = replayed_stranded_bytes(BackendName::Cuda, decode_only, None).unwrap();
-    let stacked_six = replayed_stranded_bytes(BackendName::Cuda, six_coexisting, None).unwrap();
+    let disjoint = replayed_stranded_bytes(&packing_executor(BackendName::Cuda), combined, None).unwrap();
+    let single_phase = replayed_stranded_bytes(&packing_executor(BackendName::Cuda), decode_only, None).unwrap();
+    let stacked_six = replayed_stranded_bytes(&packing_executor(BackendName::Cuda), six_coexisting, None).unwrap();
     assert_eq!(disjoint, 4 * mib);
     assert_eq!(
         disjoint, single_phase,
@@ -4363,9 +3920,9 @@ fn device_process_bytes_replays_decode_and_vision_streams_disjointly() {
     let many_stacked: Vec<(usize, u64)> = (0..1000)
         .flat_map(|_| [(0usize, granule_alloc), (0, granule_alloc), (0, granule_alloc)])
         .collect();
-    let proc_disjoint = DeviceProcessBytes::derive(BackendName::Cuda, 0, many_disjoint, None).unwrap();
-    let proc_decode = DeviceProcessBytes::derive(BackendName::Cuda, 0, many_decode, None).unwrap();
-    let proc_stacked = DeviceProcessBytes::derive(BackendName::Cuda, 0, many_stacked, None).unwrap();
+    let proc_disjoint = DeviceProcessBytes::derive(&packing_executor(BackendName::Cuda), 0, many_disjoint, None).unwrap();
+    let proc_decode = DeviceProcessBytes::derive(&packing_executor(BackendName::Cuda), 0, many_decode, None).unwrap();
+    let proc_stacked = DeviceProcessBytes::derive(&packing_executor(BackendName::Cuda), 0, many_stacked, None).unwrap();
     assert_eq!(proc_disjoint.slack, proc_decode.slack);
     assert!(
         proc_disjoint.slack < proc_stacked.slack,
@@ -4375,132 +3932,15 @@ fn device_process_bytes_replays_decode_and_vision_streams_disjointly() {
     );
 }
 
-/// When the shared startup execution workspace arena (e.g., 494 MB for large
-/// vocab readout) already covers the target family's elastic prefill workspace
-/// (e.g., 383 MB), `AssessmentGraphResourceBounds::idle_class_demand` must not
-/// charge a redundant second prefill arena. When the prefill arena exceeds the
-/// shared startup arena, it must be charged in full.
+/// The startup slots already cover one prompt place, including the decoder readout.
 #[test]
-fn idle_class_demand_deducts_prefill_arena_covered_by_shared_startup_arena() {
-    let target_floor_ws = 16 << 20;
-    let prefill_ws = 383_313_408u64;
-    let readout_ws_covering = 494_592_000u64;
-    let readout_ws_smaller = 64 << 20;
-    let pass = crate::PassLaunches::FLOOR;
-
-    let make_charge = |workspace_bytes: u64, activations: usize| NativeGraphCharge {
-        workspace_bytes,
-        sync_bytes: 0,
-        output_bytes: 0,
-        upload_regions: Vec::new(),
-        mirrors_upload: false,
-        activations,
-        output_slots: 0,
-        committed_bytes: 0,
-        graphs: seismic::LaunchGraphs::default(),
-    };
-    let make_bounds = |readout_ws: u64| AssessmentGraphResourceBounds {
-        target: TargetGraphBounds {
-            charge: make_charge(target_floor_ws, 1),
-            sealed: crate::PlannedSealedGraphs::default(),
-            binding_constant_bytes: 0,
-            binding_constant_allocations: Vec::new(),
-            group_demand: crate::planning::ByPass::of(pass, |_| {
-                Ok::<_, String>(ClaimDemand {
-                    device: prefill_ws,
-                    ..Default::default()
-                })
-            })
-            .unwrap(),
-            group_largest_allocation: crate::planning::ByPass::of(pass, |_| Ok::<_, String>(0u64))
-                .unwrap(),
-            prefill_arena: crate::planning::ByPass::of(pass, |_| Ok::<_, String>(prefill_ws))
-                .unwrap(),
-            census: Default::default(),
-        },
-        readout: make_charge(readout_ws, 1),
-        head: None,
-        vision: None,
-        vision_single_class_recorded: seismic::GraphCensus::default(),
-        state: make_charge(4 << 20, 1),
-        binding_constant_bytes: 0,
-        binding_constant_allocations: Vec::new(),
-        total_bytes: readout_ws.max(target_floor_ws),
-        recorded_graphs: seismic::GraphCensus::default(),
-        sealed_state_graphs: seismic::HostHeap::default(),
-        drafter_graph_host_bytes: 0,
-        readout_census: Default::default(),
-        draft_census: None,
-        other_kernels: Default::default(),
-        state_kernels: Default::default(),
-        state_bank_capacity: None,
-    };
-
-    let limits = crate::planning::fixtures::LIMITS;
-    let load = ModelLoadPlan::from_vision(Vec::new());
-
-    // Shared startup arena (494 MB) >= prefill workspace (383 MB) => 0 extra.
-    let covered = make_bounds(readout_ws_covering);
-    let demand_covered = covered
-        .idle_class_demand(pass, limits, &load, true, seismic::GraphCost::None)
-        .unwrap();
-    assert_eq!(
-        demand_covered.device, 0,
-        "prefill_arena ({prefill_ws}) <= shared arena ({readout_ws_covering}) must demand 0 extra device bytes"
-    );
-
-    // Shared startup arena (64 MB) < prefill workspace (383 MB) => full 383 MB.
-    let uncovered = make_bounds(readout_ws_smaller);
-    let demand_uncovered = uncovered
-        .idle_class_demand(pass, limits, &load, true, seismic::GraphCost::None)
-        .unwrap();
-    assert_eq!(
-        demand_uncovered.device, prefill_ws,
-        "prefill_arena ({prefill_ws}) > shared arena ({readout_ws_smaller}) must demand full prefill_arena"
-    );
-
-    // Context-resolved bounds: a native 262K prefill arena (1.23 GB) exceeds
-    // the 494 MB shared startup arena, while a 64K context bound (383 MB <=
-    // 494 MB) reduces demand to 0 and a 128K context bound (664 MB > 494 MB)
-    // charges exactly 664 MB.
-    let native_262k_ws = 1_227_442_688u64;
-    let ctx_128k_ws = 664_000_000u64;
-    let make_ctx_bounds = |arena: u64| {
-        let mut bounds = make_bounds(readout_ws_covering);
-        bounds.target.prefill_arena =
-            crate::planning::ByPass::of(pass, |_| Ok::<_, String>(arena)).unwrap();
-        bounds.target.group_demand = crate::planning::ByPass::of(pass, |_| {
-            Ok::<_, String>(ClaimDemand {
-                device: arena,
-                ..Default::default()
-            })
-        })
-        .unwrap();
-        bounds
-    };
-    assert_eq!(
-        make_ctx_bounds(native_262k_ws)
-            .idle_class_demand(pass, limits, &load, true, seismic::GraphCost::None)
-            .unwrap()
-            .device,
-        native_262k_ws
-    );
-    assert_eq!(
-        make_ctx_bounds(prefill_ws)
-            .idle_class_demand(pass, limits, &load, true, seismic::GraphCost::None)
-            .unwrap()
-            .device,
-        0,
-        "64K prefill_arena ({prefill_ws}) <= shared arena ({readout_ws_covering}) must demand 0"
-    );
-    assert_eq!(
-        make_ctx_bounds(ctx_128k_ws)
-            .idle_class_demand(pass, limits, &load, true, seismic::GraphCost::None)
-            .unwrap()
-            .device,
-        ctx_128k_ws,
-        "128K prefill_arena ({ctx_128k_ws}) > shared arena ({readout_ws_covering}) must demand exact arena"
-    );
+fn decoder_flight_storage_is_charged_once_at_the_floor() {
+    let (_, load, _, bounds) = plain_fixture(BackendName::Cpu);
+    let charge = bounds.idle_class_demand(
+        crate::PassLaunches::FLOOR, fixture_limits(false), &load, seismic::GraphCost::None,
+    ).unwrap();
+    assert_eq!(charge.checked_bytes(), Some(0));
+    assert!(bounds.target.charge.committed_bytes > 0);
 }
 
 /// Whole-resident admission (`MemoryBudget::fit_resident`) must price non-zero
@@ -4603,6 +4043,7 @@ fn bug057_unified_metal_streamable_whole_charges_host_bytes_against_budget_and_p
     let bounds = AssessmentMemoryBounds {
         graph_bytes: GRAPH_POOLS,
         graph_upload_bytes: 0,
+        graph_shared_bytes: 0,
         recorded_graph_bytes: 0,
         recorded_graph_upload_bytes: 0,
         qualification_peak_bytes: 512 << 20,
@@ -4617,6 +4058,7 @@ fn bug057_unified_metal_streamable_whole_charges_host_bytes_against_budget_and_p
         bound_graph_host_bytes: 15_000_000,
         drafter_graph_host_bytes: 0,
         host_process: HostProcessBytes {
+            basis: crate::ProcessReservationBasis::UnmeasuredPolicy,
             runtime: 80_992_000,
             vocabulary: 151_971_840,
             programs: HOST_BYTES - 30_000_000 - 15_000_000 - 80_992_000 - 151_971_840,
@@ -4751,6 +4193,7 @@ fn credit_own_host_footprint_bounds_credit_to_already_resident_process_baseline(
     };
     charge.bounds.bound_graph_host_bytes = bound;
     charge.bounds.host_process = HostProcessBytes {
+        basis: crate::ProcessReservationBasis::UnmeasuredPolicy,
         runtime,
         vocabulary,
         programs,
@@ -4857,6 +4300,7 @@ fn phase_b2_vision_prices_max_of_upload_and_runtime_graph_storage() {
     let bounds = AssessmentMemoryBounds {
         graph_bytes: prepared_target - AttestedPrograms::DEVICE_BYTES,
         graph_upload_bytes: 0,
+        graph_shared_bytes: 0,
         recorded_graph_bytes: 0,
         recorded_graph_upload_bytes: 0,
         qualification_peak_bytes: 1_000_000_000,
@@ -4892,11 +4336,10 @@ fn phase_b2_vision_prices_max_of_upload_and_runtime_graph_storage() {
         "unified Phase B2-Vision must price vision runtime graph storage when it exceeds component_upload_bytes"
     );
 
-    // Split CUDA: device takes workspace+sync+output+upload_regions (550 MB > 120 MB);
-    // host staging takes max(component_upload=120 MB, mirrored upload_regions+recorded_upload=180 MB)
-    // plus parked head_bytes.
+    // CUDA charges workspace and outputs to the device. Host staging holds
+    // the larger of the component upload and graph uploads, plus the parked head.
     let (split_runtime_dev, split_runtime_host) = vision_runtime.placed(&cuda_topo, cuda_exec).unwrap();
-    assert_eq!(split_runtime_dev, runtime_device + runtime_upload);
+    assert_eq!(split_runtime_dev, runtime_device);
     assert_eq!(split_runtime_host, runtime_upload + runtime_recorded_upload);
     let expected_split_vision_dev =
         target_floor + vision_bytes + prepared_target + state_slab + split_runtime_dev;
@@ -4907,7 +4350,7 @@ fn phase_b2_vision_prices_max_of_upload_and_runtime_graph_storage() {
             device: expected_split_vision_dev,
             host: expected_split_host,
         },
-        "split Phase B2-Vision must price device runtime graph storage and mirrored host upload regions"
+        "split Phase B2-Vision must price device runtime graph storage and direct host uploads"
     );
 
     // When component_upload_bytes exceeds runtime graph storage, upload still dominates (disjoint phases).
@@ -4932,57 +4375,14 @@ fn phase_b2_vision_prices_max_of_upload_and_runtime_graph_storage() {
     );
 
     // Also verify AssessmentHeaderBounds::with_graph_resource_bound wires vision_runtime_graph.
-    let pass = crate::PassLaunches::FLOOR;
-    let empty_charge = NativeGraphCharge {
-        workspace_bytes: 0,
-        sync_bytes: 0,
-        output_bytes: 0,
-        upload_regions: Vec::new(),
-        mirrors_upload: false,
-        activations: 1,
-        output_slots: 0,
-        committed_bytes: 0,
-        graphs: seismic::LaunchGraphs::default(),
-    };
-    let vision_charge = NativeGraphCharge {
-        workspace_bytes: 300_000_000,
-        sync_bytes: 16_000,
-        output_bytes: 24_000_000,
-        upload_regions: vec![8_000_000, 4_000_000],
-        mirrors_upload: true,
-        activations: 0,
-        output_slots: 0,
-        committed_bytes: 0,
-        graphs: seismic::LaunchGraphs::default(),
-    };
-    let graph_bounds = AssessmentGraphResourceBounds {
-        target: TargetGraphBounds {
-            charge: empty_charge.clone(),
-            sealed: crate::PlannedSealedGraphs::default(),
-            binding_constant_bytes: 0,
-            binding_constant_allocations: Vec::new(),
-            group_demand: crate::planning::ByPass::of(pass, |_| Ok::<_, String>(ClaimDemand::default())).unwrap(),
-            group_largest_allocation: crate::planning::ByPass::of(pass, |_| Ok::<_, String>(0u64)).unwrap(),
-            prefill_arena: crate::planning::ByPass::of(pass, |_| Ok::<_, String>(0u64)).unwrap(),
-            census: Default::default(),
+    let (_, _, _, mut graph_bounds) = plain_fixture(BackendName::Cpu);
+    graph_bounds.vision = Some(SlotCharge::serial(
+        crate::ProgramStorage {
+            workspace: 300_016_000, output: 24_000_000, upload: 12_000_000,
         },
-        readout: empty_charge.clone(),
-        head: None,
-        vision: Some(vision_charge),
-        vision_single_class_recorded: seismic::GraphCensus::default(),
-        state: empty_charge,
-        binding_constant_bytes: 0,
-        binding_constant_allocations: Vec::new(),
-        total_bytes: 0,
-        recorded_graphs: seismic::GraphCensus::default(),
-        sealed_state_graphs: seismic::HostHeap::default(),
-        drafter_graph_host_bytes: 0,
-        readout_census: Default::default(),
-        draft_census: None,
-        other_kernels: Default::default(),
-        state_kernels: Default::default(),
-        state_bank_capacity: None,
-    };
+        seismic::LaunchGraphs::default(),
+        crate::GraphSlots { activations: 0, output: 0 },
+    ).unwrap());
     let header = AssessmentHeaderBounds {
         qualification_peak_bytes: 0,
         target_upload_peak_bytes: 0,
@@ -5012,6 +4412,7 @@ fn short_context_decode_steady_bytes_strips_unallocated_kv_and_adds_extra_bank_b
     let bounds = AssessmentMemoryBounds {
         graph_bytes: 2 * GIB - AttestedPrograms::DEVICE_BYTES,
         graph_upload_bytes: 0,
+        graph_shared_bytes: 0,
         recorded_graph_bytes: 0,
         recorded_graph_upload_bytes: 0,
         qualification_peak_bytes: 4 * GIB,
