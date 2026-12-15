@@ -113,8 +113,9 @@ weights, which Magnitude doesn't support yet", and hidden models marked `Hidden`
 of a model that can't run shows where it is and why. `models unhide` shows a hidden model again.
 
 `models folders list` shows the automatic locations and your own folders, each directory with its
-status: Found, Off, Not found, or Can't read. A directory Magnitude can't read is followed by what
-to do, such as giving your account read access to a system Ollama service's folder or setting
+status: Found, Off, Not found, or Can't read. A configured automatic location that matches its
+default is listed once, even with a trailing slash. A directory Magnitude can't read is followed by
+what to do, such as giving your account read access to a system Ollama service's folder or setting
 `OLLAMA_MODELS` to a folder you can read. `models folders add <path>` watches a folder: GGUFs added
 later appear and deleted ones disappear. `models folders remove <path>` stops watching it.
 `models folders disable <location>` stops scanning an automatic location and `models folders enable

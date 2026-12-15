@@ -63,7 +63,13 @@ const distinctCandidates = (
   configuredPaths: readonly Option.Option<string>[],
   defaults: Candidates,
 ): Candidates => {
-  const expanded = [...Array.getSomes(configuredPaths), ...defaults].map((value) => expandPath(environment, value))
+  const path = pathFor(environment.platform)
+  const expanded = [...Array.getSomes(configuredPaths), ...defaults].map((value) => {
+    const directory = expandPath(environment, value)
+    return directory.endsWith(path.sep) && directory !== path.parse(directory).root
+      ? directory.slice(0, -1)
+      : directory
+  })
   const distinct = expanded.filter((value, index) => expanded.indexOf(value) === index)
   return [distinct[0]!, ...distinct.slice(1)]
 }
