@@ -182,7 +182,7 @@ pub use schedule::{
 };
 pub use store::{Durability, Eviction, Examining, Exclusive, Held, Layout, Lease, OwnedRecord, Privacy, published_name, Record, Replacement, Shared, remove_published, Staged, Store, StoreError, Temporary, ABANDONED};
 pub use scheduler::{engine_work, io_uring_active, read_buffers, read_workers, AlignedRange, Deadline, Ended, Ending, EngineWork, Flight, Handle, Outstanding, Panic, Range, Want};
-pub use volume::{volume_space, VolumeSpace};
+pub use volume::{largest_file, volume_space, VolumeSpace};
 pub use waited::waited_on;
 
 #[cfg(test)]

@@ -1734,7 +1734,7 @@ impl Held {
 /// it, or briefly absent while one replaces another, never part written. Its
 /// writer fills it at [`Staged::path`], over as many steps as it needs.
 /// Dropped unpublished, it is removed. Nothing of it is synced: a crash may
-/// lose it.
+/// lose it, so its writer syncs what must survive before publishing it.
 #[derive(Debug)]
 pub struct Staged {
     root: PathBuf,
@@ -1756,7 +1756,21 @@ impl Staged {
     /// first renamed aside under a temporary name and removed once this stage
     /// is in place. If renaming the stage fails and restoring the previous
     /// target also fails, [`StoreError::RestoreFailed`] is returned.
-    pub fn publish(mut self) -> Result<(), StoreError> {
+    pub fn publish(self) -> Result<(), StoreError> {
+        self.try_publish().map_err(|(_staged, error)| error)
+    }
+
+    /// Rename the stage into place as [`Staged::publish`] does, returning the
+    /// unpublished stage on failure so its writer may first take back what it
+    /// moved into it before the stage is dropped and removed.
+    pub fn try_publish(mut self) -> Result<(), (Self, StoreError)> {
+        match self.publish_inner() {
+            Ok(()) => Ok(()),
+            Err(error) => Err((self, error)),
+        }
+    }
+
+    fn publish_inner(&mut self) -> Result<(), StoreError> {
         let _held = lock_record(&self.root, self.privacy, &self.relative, Holding::Exclusive)?;
         let directory = parent(&self.target);
         let name = self.target.file_name().expect("a staged path has a name");

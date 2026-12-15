@@ -127,27 +127,48 @@ impl RepositoryGarbage {
             ))),
             _ => Ok(()),
         };
-        for entry in &self.entries {
-            gone(&root.join(entry))?;
-        }
+        let repo_root = root.join(repository);
+        // On a volume without hard links every entry holds bytes of its own, its blob's moved or
+        // copied into it, which a relocation record names (`snapshot_blobs::relocate`): deleting
+        // the entry frees them, whether or not another snapshot keeps the blob, and the record
+        // then names it no more. Removed after the entries, so a crash between the two leaves a
+        // line naming nothing, which the record's next edit drops, never an entry it names not.
+        let entries = self.entries.iter().map(|entry| root.join(entry)).collect::<Vec<_>>();
+        let records = crate::snapshot_blobs::relocation_records(&repo_root);
         let mut freed = 0_u64;
+        for entry in &entries {
+            if records.values().any(|named| named.contains(entry)) {
+                freed = freed.saturating_add(entry.symlink_metadata().map_or(0, |metadata| metadata.len()));
+            }
+        }
+        for entry in &entries {
+            gone(entry)?;
+        }
+        crate::snapshot_blobs::crash_point("garbage:after_entries");
+        for (blob, named) in &records {
+            let removed = entries.iter().filter(|entry| named.contains(entry)).map(PathBuf::as_path).collect::<Vec<_>>();
+            if !removed.is_empty() {
+                crate::snapshot_blobs::edit_record(&repo_root, blob, &[], &removed).map_err(|error| {
+                    InventoryError::Io(format!("removed model garbage {} is not deleted: {error}", blob.display()))
+                })?;
+            }
+        }
         for blob in &self.blobs {
             let blob = root.join(blob);
             let size = blob.symlink_metadata().map_or(0, |metadata| metadata.len());
             gone(&blob)?;
             freed = freed.saturating_add(size);
-            let mut checkpoint = blob.into_os_string();
-            checkpoint.push(".integrity");
             // The checkpoint is published through the store: removed through it, so no version
             // a replacement set aside of it stays behind ([`seismic_io::remove_published`]).
-            seismic_io::remove_published(Path::new(&checkpoint)).map_err(|error| {
-                InventoryError::Io(format!(
-                    "removed model garbage {} is not deleted: {error}",
-                    Path::new(&checkpoint).display()
-                ))
-            })?;
+            for suffix in [".integrity", ".relocated"] {
+                let mut companion = blob.clone().into_os_string();
+                companion.push(suffix);
+                let companion = Path::new(&companion);
+                seismic_io::remove_published(companion).map_err(|error| {
+                    InventoryError::Io(format!("removed model garbage {} is not deleted: {error}", companion.display()))
+                })?;
+            }
         }
-        let repo_root = root.join(repository);
         for entry in &self.entries {
             if let Some(parent) = root.join(entry).parent() {
                 crate::service::remove_empty_parents(parent, &repo_root.join("snapshots"));
@@ -626,7 +647,8 @@ fn io_error(error: impl std::fmt::Display) -> InventoryError {
 
 /// Removes a repository folder of Magnitude's own store that no longer holds a model: once no
 /// snapshot remains, its empty `snapshots`, `.incomplete` and `refs` folders, and a `blobs` folder
-/// left with only integrity checkpoints of blobs that are gone, then the folder itself. A partial
+/// left with only integrity checkpoints and relocation records of blobs that are gone, then the
+/// folder itself. A partial
 /// download, a blob, or anything else unexpected keeps the folder. Callers hold the repository
 /// lock.
 pub(crate) fn prune_empty_repository(repo_root: &Path) {
@@ -646,16 +668,18 @@ pub(crate) fn prune_empty_repository(repo_root: &Path) {
     let blobs = repo_root.join("blobs");
     if let Some(blob_entries) = entries(&blobs) {
         for entry in &blob_entries {
-            // A checkpoint is a file of the store, named as the store lists it: one found only as
-            // the version a replacement set aside of it is a checkpoint too.
-            let Some(checkpoint) = entry.file_name().and_then(seismic_io::published_name) else {
+            // A checkpoint or a relocation record is a file of the store, named as the store lists
+            // it: one found only as the version a replacement set aside of it is one too. Without
+            // a snapshot no entry holds a relocated blob's bytes.
+            let Some(companion) = entry.file_name().and_then(seismic_io::published_name) else {
                 continue;
             };
-            let orphaned = checkpoint.strip_suffix(".integrity").is_some_and(|blob| {
-                !blobs.join(blob).exists() && !blobs.join(format!("{blob}.incomplete")).exists()
-            });
+            let orphaned = [".integrity", ".relocated"]
+                .iter()
+                .find_map(|suffix| companion.strip_suffix(suffix))
+                .is_some_and(|blob| !blobs.join(blob).exists() && !blobs.join(format!("{blob}.incomplete")).exists());
             if orphaned {
-                let _ = seismic_io::remove_published(&blobs.join(checkpoint));
+                let _ = seismic_io::remove_published(&blobs.join(companion));
             }
         }
     }
@@ -795,6 +819,17 @@ mod tests {
         fs::write(cut_off.join("blobs").join(".abc.integrity.aside.tmp"), b"{}").unwrap();
         prune_empty_repository(&cut_off);
         assert!(!cut_off.exists(), "the repository goes with the checkpoint the crash cut off");
+
+        // Without links a relocated blob's bytes are in the snapshots' entries, gone with them:
+        // its relocation record, or the version a crash left set aside of it, goes too.
+        for (folder, record) in [("relocated", "abc.relocated"), ("relocated-cut-off", ".abc.relocated.aside.tmp")] {
+            let relocated = temporary.path().join(format!("models--owner--{folder}"));
+            fs::create_dir_all(relocated.join("snapshots")).unwrap();
+            fs::create_dir_all(relocated.join("blobs")).unwrap();
+            fs::write(relocated.join("blobs").join(record), b"snapshots/commit/model.gguf\n").unwrap();
+            prune_empty_repository(&relocated);
+            assert!(!relocated.exists(), "the repository goes with its relocation record {record}");
+        }
     }
 
     /// On a volume that sets a replaced file aside (exFAT, FAT32, SMB), a removal's record that

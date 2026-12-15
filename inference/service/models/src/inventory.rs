@@ -1924,22 +1924,22 @@ pub(crate) fn catalog_components_present(
         let blob = repository_root
             .join("blobs")
             .join(blob_key(&component.content));
-        let Ok(canonical_blob) = blob.canonicalize() else {
-            return false;
-        };
-        if !canonical_blob.starts_with(&canonical_blobs)
-            || !blob
-                .metadata()
-                .is_ok_and(|metadata| metadata.is_file() && metadata.len() == component.size_bytes)
+        let destination = snapshot.join(&component.path);
+        if !destination
+            .metadata()
+            .is_ok_and(|metadata| metadata.is_file() && metadata.len() == component.size_bytes)
         {
             return false;
         }
-        let destination = snapshot.join(&component.path);
-        destination.metadata().is_ok_and(|metadata| {
-            metadata.is_file()
-                && metadata.len() == component.size_bytes
+        let linked = blob.canonicalize().is_ok_and(|canonical_blob| {
+            canonical_blob.starts_with(&canonical_blobs)
+                && blob
+                    .metadata()
+                    .is_ok_and(|metadata| metadata.is_file() && metadata.len() == component.size_bytes)
                 && same_file::is_same_file(&destination, &canonical_blob).unwrap_or(false)
-        })
+        });
+        // On a volume without hard links the blob's bytes were moved into the entry.
+        linked || crate::snapshot_blobs::publishes(repository_root, &blob, &destination)
     })
 }
 
