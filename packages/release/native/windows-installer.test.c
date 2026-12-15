@@ -124,8 +124,8 @@ static void require_stage_accepts_renames(LPCWSTR payload, const char *message) 
   memcpy(&variable, &pointer, sizeof(variable)); \
 } while (0)
 static void check_replacement(HMODULE library) {
-  DWORD (WINAPI *hold)(void), (WINAPI *rollback)(void), (WINAPI *retire_previous)(void), (WINAPI *cleanup)(void);
-  DWORD (WINAPI *create_stage)(LPWSTR, DWORD);
+  DWORD (WINAPI *hold)(void), (WINAPI *rollback)(void), (WINAPI *retire_previous)(LPCWSTR), (WINAPI *cleanup)(void);
+  DWORD (WINAPI *create_stage)(LPCWSTR, LPWSTR, DWORD);
   DWORD (WINAPI *begin)(LPCWSTR, LPCWSTR, LPCWSTR);
   DWORD (WINAPI *finish)(LPCWSTR);
   DWORD (WINAPI *validate)(LPCWSTR, LPCWSTR);
@@ -135,7 +135,7 @@ static void check_replacement(HMODULE library) {
   RESOLVE_FUNCTION(library, rollback, "RollbackReplacement");
   RESOLVE_FUNCTION(library, cleanup, "CleanupStage");
   RESOLVE_FUNCTION(library, retire_previous, "RetirePreviousForRemoval");
-  require(retire_previous() == ERROR_INVALID_HANDLE, "previous removal requires the exact installed uninstaller");
+  require(retire_previous(L"C:\\unused") == ERROR_INVALID_HANDLE, "previous removal requires the exact installed uninstaller");
   RESOLVE_FUNCTION(library, finish, "FinishReplacement");
   RESOLVE_FUNCTION(library, validate, "ValidateOwnedInstallation");
   WCHAR originalState[32768];
@@ -146,10 +146,13 @@ static void check_replacement(HMODULE library) {
   require(SetEnvironmentVariableW(L"MAGNITUDE_DESKTOP_STATE_DIR", originalState), "restore isolated test state");
   require(hold() == ERROR_SUCCESS, "hold actual application lease");
   WCHAR payload[32768], root[32768], file[32768];
-  require(create_stage(payload, 32768) == ERROR_SUCCESS, "prepare actual private installation stage");
-  require_stage_accepts_renames(payload, "the retained stage accepts renames into it on Windows 10");
   require(GetCurrentDirectoryW(32768, root) > 0 && wcslen(root) < 32000, "replacement fixture working directory");
   wcscat(root, L"\\replacement installation");
+  require_success(create_stage(root, payload, 32768), "prepare private stage beside the custom installation");
+  WCHAR expected[32768];
+  swprintf(expected, 32768, L"%ls-installation-stage\\payload", root);
+  require(!wcscmp(payload, expected), "stage uses the custom destination's parent and volume");
+  require_stage_accepts_renames(payload, "the retained stage accepts renames into it on Windows 10");
   PSECURITY_DESCRIPTOR descriptor = NULL;
   require(magnitude_private_descriptor(TRUE, &descriptor) == ERROR_SUCCESS, "replacement fixture descriptor");
   SECURITY_ATTRIBUTES attributes = {sizeof(attributes), descriptor, FALSE};
@@ -177,7 +180,7 @@ static void check_replacement(HMODULE library) {
    installer interruption without a test-only production failure switch. */
 static void check_interrupted_replacement(HMODULE library, LPCWSTR mode) {
   DWORD (WINAPI *hold)(void), (WINAPI *cleanup)(void);
-  DWORD (WINAPI *create_stage)(LPWSTR, DWORD);
+  DWORD (WINAPI *create_stage)(LPCWSTR, LPWSTR, DWORD);
   DWORD (WINAPI *begin)(LPCWSTR, LPCWSTR, LPCWSTR);
   DWORD (WINAPI *recover)(LPCWSTR, LPCWSTR);
   DWORD (WINAPI *validate)(LPCWSTR, LPCWSTR);
@@ -196,7 +199,7 @@ static void check_interrupted_replacement(HMODULE library, LPCWSTR mode) {
   LPCWSTR scenario = setup ? mode + 6 : mode + 8;
   require(!wcscmp(scenario, L"old-moved") || !wcscmp(scenario, L"uncommitted") || !wcscmp(scenario, L"committed"), "recognized interruption scenario");
   if (setup) {
-    require_success(create_stage(payload, 32768), "create interrupted extraction stage");
+    require_success(create_stage(root, payload, 32768), "create interrupted extraction stage");
     PSECURITY_DESCRIPTOR descriptor = NULL;
     require_success(magnitude_private_descriptor(TRUE, &descriptor), "private interrupted fixture descriptor");
     SECURITY_ATTRIBUTES attributes = {sizeof(attributes), descriptor, FALSE};
@@ -214,7 +217,7 @@ static void check_interrupted_replacement(HMODULE library, LPCWSTR mode) {
   require_success(validate(root, registered), "recovery publishes the registered complete version");
   require_success(recover(root, registered), "recovery is repeatable");
   remove_installation_fixture(root);
-  require_success(create_stage(payload, 32768), "previous installation is no longer treated as scratch");
+  require_success(create_stage(root, payload, 32768), "previous installation is no longer treated as scratch");
   require_success(cleanup(), "clean remaining extraction scratch");
   require_stage_removed(payload, "cleanup leaves no empty stage container");
   puts("PASS interrupted installation recovery");
