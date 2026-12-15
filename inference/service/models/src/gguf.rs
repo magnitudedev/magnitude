@@ -19,7 +19,7 @@ const SUPPORTED_VERSIONS: std::ops::RangeInclusive<u32> = 2..=3;
 /// The version of the rules that derive an inspection's facts and labels from a header. Every
 /// cache of something they derive carries it in its key, so changing it re-derives all of them;
 /// bump it with any change to what an inspection reports.
-pub const RULES: &str = "gguf-rules-v4";
+pub const RULES: &str = "gguf-rules-v5";
 
 /// Body-matrix byte counts (`blk.<n>.*` with rank > 1) and declared `general.file_type`
 /// from one GGUF header, so single-file and multi-shard models evaluate quantization through
@@ -861,13 +861,19 @@ enum FileTypeKind {
 /// What a file's weights are stored as: its declared `general.file_type`, unless its body
 /// matrices contradict it, as a file declaring a type none of its tensors is stored in does (a
 /// writer's slip: an MXFP4 file declaring `Q2_0`) or a dynamic quantization declaring one type
-/// across every file; then the type most of its body weight bytes are stored in. A guessed type
-/// declares nothing, and a shard without body matrices has none to weigh, so those stand as
-/// declared.
+/// across every file; then the type most of its body weight bytes are stored in. A mixed file
+/// whose body still stores the declared type names both (`IQ4_NL (declared IQ3_S)`), since its
+/// header is the only place the nominal type is written down. A guessed type declares nothing,
+/// and a shard without body matrices has none to weigh, so those stand as declared.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Quantization {
     Declared(FileType),
     Weights(Encoding),
+    /// The body's main weight type with the declared file type beside it.
+    Mixed {
+        declared: FileType,
+        mostly: Encoding,
+    },
 }
 
 impl Quantization {
@@ -886,7 +892,9 @@ impl Quantization {
         // The declared type names the file while it holds a good share of the body: llama.cpp's
         // mixes keep some layers a step higher (a Q3_K_M's in Q4_K), but writers of other mixed
         // quantizations (Unsloth's dynamic ones) declare one type for every file, which a few of
-        // its tensors use whatever the file mostly is. Otherwise the body's main type names it.
+        // its tensors use whatever the file mostly is. Otherwise the body's main type names it,
+        // with the declaration beside it while the body stores that type at all: a mixed file's
+        // header is the only place its nominal type is written down.
         let total = bytes_by_type
             .values()
             .copied()
@@ -895,30 +903,45 @@ impl Quantization {
         if declared_bytes.saturating_mul(3) >= total {
             return Some(Self::Declared(file_type));
         }
-        Some(
-            bytes_by_type
-                .iter()
-                .filter_map(|(&type_id, &bytes)| {
-                    Encoding::from_id(type_id).map(|encoding| (encoding, bytes))
-                })
-                .max_by_key(|(_, bytes)| *bytes)
-                .map_or(Self::Declared(file_type), |(encoding, _)| {
-                    Self::Weights(encoding)
-                }),
-        )
+        let dominant = bytes_by_type
+            .iter()
+            .filter_map(|(&type_id, &bytes)| {
+                Encoding::from_id(type_id).map(|encoding| (encoding, bytes))
+            })
+            .max_by_key(|(_, bytes)| *bytes);
+        let Some((mostly, _)) = dominant else {
+            return Some(Self::Declared(file_type));
+        };
+        if declared_bytes > 0 && file_type_label(file_type) != mostly.ggml_name() {
+            return Some(Self::Mixed {
+                declared: file_type,
+                mostly,
+            });
+        }
+        Some(Self::Weights(mostly))
     }
 
     fn name(self) -> String {
         match self {
             Self::Declared(file_type) => file_type.name(),
             Self::Weights(encoding) => encoding.ggml_name().to_owned(),
+            Self::Mixed { declared, mostly } => {
+                format!(
+                    "{} (declared {})",
+                    mostly.ggml_name(),
+                    file_type_label(declared)
+                )
+            }
         }
     }
 
     fn bit_width(self) -> &'static str {
         match self {
             Self::Declared(file_type) => file_type.bit_width(),
-            Self::Weights(encoding) => match encoding {
+            Self::Weights(encoding)
+            | Self::Mixed {
+                mostly: encoding, ..
+            } => match encoding {
                 Encoding::F64 | Encoding::I64 => "64-bit",
                 Encoding::F32 | Encoding::I32 => "32-bit",
                 Encoding::F16 | Encoding::BF16 | Encoding::I16 => "16-bit",
@@ -980,6 +1003,12 @@ impl FileType {
         }
         self.kind.bit_width()
     }
+}
+
+/// The conventional short label of a declared file type (`IQ3_S` for `IQ3_S - 3.4375 bpw`).
+fn file_type_label(file_type: FileType) -> String {
+    let name = file_type.name();
+    quantization_label(&name).unwrap_or(&name).to_owned()
 }
 
 impl FileTypeKind {
@@ -1182,6 +1211,8 @@ pub fn quantization_for_shards<'a>(
 /// is `IQ3_M`.
 #[must_use]
 pub fn quantization_label(quantization: &str) -> Option<&'static str> {
+    // An annotated quantization names its main type first: `IQ4_NL (declared IQ3_S)`.
+    let quantization = quantization.split(" (").next().unwrap_or(quantization);
     Some(match quantization {
         "all F32" => "F32",
         "F16" => "F16",
@@ -1709,7 +1740,7 @@ mod tests {
                 ("blk.3.ffn_down_exps.weight", &[256, 4096], 18, 4096 * 98),
             ],
         );
-        assert_eq!(ud_iq3_xxs_split, pair("IQ3_XXS", "3-bit"));
+        assert_eq!(ud_iq3_xxs_split, pair("IQ3_XXS (declared Q8_0)", "3-bit"));
         assert_eq!(
             quantization_label(ud_iq3_xxs_split.0.as_deref().unwrap()),
             Some("IQ3_XXS")
@@ -1789,6 +1820,36 @@ mod tests {
             (Some("IQ3_S - 3.4375 bpw".to_owned()), Some("3-bit".to_owned()))
         );
         assert_eq!(quantization_label(iq3_s.0.as_deref().unwrap()), Some("IQ3_S"));
+    }
+
+    #[test]
+    fn a_mixed_file_type_stored_in_the_body_is_named_beside_the_weights_type() {
+        // Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S declares file_type = 26 (IQ3_S) and stores most of
+        // its decoder body in IQ4_NL (ggml type 20) with a smaller share in IQ3_S (type 21).
+        // The weights type names the file, and the header's declaration is kept beside it
+        // rather than dropped.
+        let iq4_nl = 256 * 1024 / 32 * 18;
+        let iq3_s = 256 * 1024 / 256 * 110;
+        let mixed = quantization_of(
+            26,
+            true,
+            &[
+                ("blk.0.ffn_up.weight", &[256, 1024], 20, iq4_nl),
+                ("blk.0.ffn_down.weight", &[256, 1024], 20, iq4_nl),
+                ("blk.0.attn_v.weight", &[256, 1024], 21, iq3_s),
+            ],
+        );
+        assert_eq!(
+            mixed,
+            (
+                Some("IQ4_NL (declared IQ3_S)".to_owned()),
+                Some("4-bit".to_owned())
+            )
+        );
+        assert_eq!(
+            quantization_label(mixed.0.as_deref().unwrap()),
+            Some("IQ4_NL")
+        );
     }
 
     #[test]
