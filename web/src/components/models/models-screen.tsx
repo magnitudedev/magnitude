@@ -1,12 +1,15 @@
 import { useState, type ReactNode } from "react"
 import { Option } from "effect"
-import { Result } from "@effect-atom/atom-react"
+import { Result, useAtomSet } from "@effect-atom/atom-react"
 import { ArrowRightIcon, CircleNotchIcon, FolderOpenIcon, InfoIcon, PlayIcon, StopIcon } from "@phosphor-icons/react"
 import type { LocalModel } from "@magnitudedev/sdk"
 import { deriveHardwareRoles, modelDownloadFailureMessage, modelFailureLabel, useLocalInferenceHardware, useLocalModelCommandStatuses, useLocalModelMutations, useLocalModels } from "@magnitudedev/client-common"
 import { Button } from "../ui/button"
 import { ActionTooltip, TooltipProvider } from "../ui/tooltip"
 import { ErrorNotice } from "../error-notice"
+import { chatSettingsTarget } from "../chat/model-settings"
+import { useChatModels } from "../chat/served-models"
+import { useNavigate } from "../../session"
 import { ModelsSkeleton } from "./skeletons"
 import { cn } from "@/lib/utils"
 import { Badge, cardClass, fitLabel } from "./parts"
@@ -143,6 +146,11 @@ export function ModelsScreen({ onExplore, onOpenFolders, empty }: {
   const [removed, setRemoved] = useState<ReadonlySet<string>>(new Set())
   const [picking, setPicking] = useState<OwnedModel | null>(null)
   const [pickingContext, setPickingContext] = useState<OwnedModel | null>(null)
+  const navigate = useNavigate()
+  const setChatSettingsTarget = useAtomSet(chatSettingsTarget)
+  // The models chat can use, the same list Settings → Chat offers, by local model id: only these get a settings shortcut.
+  const chat = useChatModels()
+  const chatModels = new Set(chat.models.flatMap(model => { const found = chat.localFor(model.id); return found ? [String(found.modelId)] : [] }))
   if (Result.isFailure(models)) return <ErrorNotice title="Couldn’t load your models" description="Model information is unavailable. Check the service in Settings." />
   if (!Result.isSuccess(models) || !Result.isSuccess(hardware)) return <ModelsSkeleton />
   const memory = deriveHardwareRoles(hardware.value).servingMemory
@@ -202,6 +210,8 @@ export function ModelsScreen({ onExplore, onOpenFolders, empty }: {
   return <div>
     <OwnedModels list={owned.length === 0 ? null : <YourModels models={owned} action={action}
         onExploreQuants={view => onExplore(quantSearch(view))} onRemove={remove} onDrafter={setPicking}
+        onChatSettings={view => { setChatSettingsTarget(view.modelId); navigate("settings") }}
+        hasChatSettings={view => chatModels.has(view.modelId)}
         onContext={setPickingContext}
         onOpenFolders={onOpenFolders}
         onQuickContext={(view, tokens) => {
