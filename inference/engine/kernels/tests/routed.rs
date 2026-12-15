@@ -20850,3 +20850,17 @@ fn routed_route_streamed_plain_input_zero_shared_matches_interpreter() {
     assert_eq!(read_i32(&routing), ref_routing, "S=0 plain-input GPU routing matches interpreter");
     assert_eq!(read_i32(&land_grid), ref_grid, "S=0 plain-input GPU land_grid matches interpreter");
 }
+
+/// Multi-row gathered Metal routed projections chunk by four and never
+/// instantiate the MAXM = 8 GEMV body, which corrupts MXFP4 and NVFP4 on
+/// applegpu_g17s / msl-4.1.
+#[test]
+fn metal_gathered_routed_views_chunk_by_four_without_maxm_eight() {
+    let up = include_str!("../kernels/metal/lib/routed/up.h");
+    assert!(up.contains("PROJECTION_FOR_ROWS_24(chunk,"));
+    assert!(!up.contains("PROJECTION_FOR_ROWS_248"));
+    let expand = include_str!("../kernels/metal/routed_expand.metal");
+    assert!(expand.contains("ROUTED_EXPAND_SHARED_ROW(R, L, PROJECTION_FOR_ROWS_24)"));
+    assert!(!expand.contains("PROJECTION_FOR_ROWS_248"));
+    assert!(expand.contains("base += 4u"), "shared expert rows chunk by four");
+}

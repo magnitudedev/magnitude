@@ -62,8 +62,8 @@ constant constexpr int SHARED_RECIPE =
         SEISMIC_DIM_H);                                                                                 \
     const uint rows = uint(SEISMIC_DIM_M);                                                              \
     PROJECTION_OPERANDS_SHARED(globals, SHARED_RECIPE);                                                  \
-    for (uint base = 0u; base < rows; base += 8u) {                                                     \
-        const uint chunk = min(8u, rows - base);                                                        \
+    for (uint base = 0u; base < rows; base += 4u) {                                                     \
+        const uint chunk = min(4u, rows - base);                                                        \
         if (base > 0u)                                                                                  \
             threadgroup_barrier(mem_flags::mem_threadgroup);                                            \
         const auto in = routed::activation(normalized + ulong(base) * SEISMIC_NORMALIZED_STRIDE_0 * A::bytes, \
@@ -241,7 +241,7 @@ kernel void routed_expand_gathered_one(
         projection::gemv_batch_paired_runtime<packets::W2, packets::W3, 1u>(x, out, gate, up, rows, SEISMIC_DIM_S,     \
             SEISMIC_DIM_H, tile, shared, simdgroups, sg, lane);                                                        \
     } else {                                                                                                           \
-        ROUTED_EXPAND_SHARED_ROW(R, L, PROJECTION_FOR_ROWS_248)                                                        \
+        ROUTED_EXPAND_SHARED_ROW(R, L, PROJECTION_FOR_ROWS_24)                                                       \
     }
 
 #ifdef SEISMIC_FORMING_ROUTED_EXPAND_GATHERED

@@ -98,7 +98,10 @@ typedef projection::operands<OPERAND_RECIPE> Operands;
 
 // Multi-row gathered body (`r >= 2`): reads `worklist->entries[capacity - 1 - group.y]`
 // and projects all `r` rows in one weight pass using `simdgroup_matrix` (`SEISMIC_TUNE_MATRIX`),
-// or in chunks of <= 8 with `MAXM in {2, 4, 8}` and 16 KB staging when `SEISMIC_TUNE_MATRIX == 0`.
+// or in chunks of <= 4 with `MAXM in {2, 4}` and 16 KB staging when `SEISMIC_TUNE_MATRIX == 0`.
+// Chunking by 4 avoids the MAXM = 8 instantiation, which suffers non-deterministic
+// MXFP4 corruption on applegpu_g17s / msl-4.1 (the same defect worked around in
+// `routed_gate_up` and `routed_expand`).
 #define ROUTED_UP_GATHERED_BODY(IS_MATRIX)                                                                             \
     typedef routed::Act A;                                                                                             \
     const element::Out<A> product(product_cells);                                                                      \
@@ -140,8 +143,8 @@ typedef projection::operands<OPERAND_RECIPE> Operands;
         projection::gemv_batch_runtime<packets::W0, 1u>(x, out, up, rows, SEISMIC_DIM_F, SEISMIC_DIM_H, tile, shared,  \
             simdgroups, sg, lane);                                                                                     \
     } else {                                                                                                           \
-        for (uint base = 0u; base < rows; base += 8u) {                                                                \
-            const uint chunk = min(8u, rows - base);                                                                   \
+        for (uint base = 0u; base < rows; base += 4u) {                                                                \
+            const uint chunk = min(4u, rows - base);                                                                   \
             if (base > 0u)                                                                                             \
                 threadgroup_barrier(mem_flags::mem_threadgroup);                                                       \
             const projection::Plain<A, routed::Listed> in{normalized, SEISMIC_NORMALIZED_STRIDE_0,                     \
@@ -152,7 +155,7 @@ typedef projection::operands<OPERAND_RECIPE> Operands;
                     chosen.products + base},                                                                           \
                 up_sc, 1.0f);                                                                                          \
             const auto x = Operands::rows(in, chunk, uint(SEISMIC_DIM_H), globals, simdgroups, sg, lane);              \
-            PROJECTION_FOR_ROWS_248(chunk,                                                                             \
+            PROJECTION_FOR_ROWS_24(chunk,                                                                              \
                 (projection::gemv_runtime<packets::W0, ROWS, MAXM, LANES, false, 256u>(x, out, up, chunk,              \
                     SEISMIC_DIM_F, SEISMIC_DIM_H, tile, shared, simdgroups, sg, lane)));                               \
         }                                                                                                              \
