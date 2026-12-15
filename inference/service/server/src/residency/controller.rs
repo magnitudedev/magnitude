@@ -61,11 +61,15 @@ use crate::hardware::execution_backend;
 use crate::memory_domains::instance_allocation;
 use crate::worker_process::WorkerLauncher;
 
-/// How long a released worker has to answer its shutdown — and, once answered, to finish exiting
-/// — before it is killed.
+/// How long a released worker has to answer its shutdown (`Unloaded`) before it is killed.
 pub(crate) const GRACEFUL_EXIT: std::time::Duration = std::time::Duration::from_secs(2);
-/// The same bound for an explicit stop, which must end active execution promptly.
+/// The same pre-answer bound for an explicit stop, which must end active execution promptly.
 const INTERRUPTED_ANSWER: std::time::Duration = std::time::Duration::from_millis(500);
+/// How long a worker that has already answered `Unloaded` (so every durable effect is settled and
+/// only OS process exit / kernel GPU BO teardown remains) has to exit before being force-killed.
+/// Independent of `interrupted`, because a `SIGKILL` cannot accelerate kernel `exit_group` /
+/// `amdgpu` BO release across large VRAM/GTT allocations.
+const POST_ANSWER_EXIT: std::time::Duration = std::time::Duration::from_secs(15);
 /// How long a load retries `InsufficientMemory` after a previous worker exited, giving the OS
 /// (e.g. macOS's 1s `host_statistics64` cache window and IOGPU teardown) time to surface the
 /// reclaimed memory before concluding the machine lacks room.
@@ -1217,21 +1221,23 @@ async fn release_worker_process(
     interrupt_immediately: bool,
     interruption: &mut tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), ModelOperationFailure> {
-    // Shutdown first in every case: the worker ends its open requests with
-    // `ModelUnloaded { Shutdown }` (`model_instance_stopped`), then its process ends. An
-    // interrupted release bounds its answer and post-answer exit by the short bound instead of
-    // the graceful one.
-    worker.shutdown();
-    let mut interrupted = interrupt_immediately;
-    let bound = |interrupted: bool| {
-        if interrupted {
+    // If the worker already answered `Unloaded` (e.g. a self-unload on memory pressure or device
+    // loss), skip sending a redundant `Shutdown` over the already-closed session and enter the
+    // post-answer exit phase directly. Otherwise ask it to shut down first so it ends its open
+    // requests with `ModelUnloaded { Shutdown }` (`model_instance_stopped`).
+    let mut answered = worker.answered_shutdown();
+    if !answered {
+        worker.shutdown();
+    }
+    let mut watch_interruption = !answered && !interrupt_immediately;
+    let mut deadline = tokio::time::Instant::now()
+        + if answered {
+            POST_ANSWER_EXIT
+        } else if interrupt_immediately {
             INTERRUPTED_ANSWER
         } else {
             GRACEFUL_EXIT
-        }
-    };
-    let mut deadline = tokio::time::Instant::now() + bound(interrupted);
-    let mut answered = false;
+        };
     let mut killed = false;
     loop {
         match worker.try_wait() {
@@ -1239,20 +1245,26 @@ async fn release_worker_process(
             Ok(None) => {
                 if !answered && worker.answered_shutdown() {
                     answered = true;
-                    // Once the worker answers `Unloaded`, bound how long it may linger in
-                    // post-answer teardown before force-killing it so a wedged cleanup cannot
-                    // hold residency in `Stopping` forever.
-                    deadline = tokio::time::Instant::now() + bound(interrupted);
+                    watch_interruption = false;
+                    // Once the worker answers `Unloaded`, all durable effects are settled and only
+                    // OS process exit / driver BO release remains. Bound it by `POST_ANSWER_EXIT`
+                    // regardless of `interrupted` so a genuinely wedged worker still gets
+                    // force-killed without falsely killing slow kernel VRAM/GTT teardown.
+                    deadline = tokio::time::Instant::now() + POST_ANSWER_EXIT;
                 }
                 if killed || tokio::time::Instant::now() < deadline {
                     tokio::select! {
                         biased;
-                        changed = interruption.changed() => {
-                            if changed.is_ok() && *interruption.borrow() {
-                                interrupted = true;
-                                deadline = deadline.min(
-                                    tokio::time::Instant::now() + INTERRUPTED_ANSWER,
-                                );
+                        changed = interruption.changed(), if watch_interruption => {
+                            match changed {
+                                Ok(()) if *interruption.borrow() => {
+                                    watch_interruption = false;
+                                    deadline = deadline.min(
+                                        tokio::time::Instant::now() + INTERRUPTED_ANSWER,
+                                    );
+                                }
+                                Ok(()) => {}
+                                Err(_) => watch_interruption = false,
                             }
                         }
                         () = tokio::time::sleep(std::time::Duration::from_millis(10)) => {}
@@ -2929,27 +2941,93 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn release_worker_process_force_kills_worker_that_hangs_after_answering_shutdown() {
+    async fn release_worker_process_skips_shutdown_on_self_unload_and_force_kills_at_post_answer_bound() {
+        // Self-unload: already answered `Unloaded` on entry -> skips redundant `shutdown()` and
+        // waits the full `POST_ANSWER_EXIT` bound before force-killing.
         let worker = HangingShutdownWorker::new(true);
         let (_tx, mut rx) = tokio::sync::watch::channel(false);
         let start = tokio::time::Instant::now();
         release_worker_process(&worker, false, &mut rx)
             .await
             .expect("worker force-killed and retired");
-        assert_eq!(worker.shutdown_calls.load(Ordering::Acquire), 1);
+        assert_eq!(worker.shutdown_calls.load(Ordering::Acquire), 0);
         assert_eq!(worker.terminate_calls.load(Ordering::Acquire), 1);
-        assert!(start.elapsed() >= GRACEFUL_EXIT);
+        assert!(start.elapsed() >= POST_ANSWER_EXIT);
 
-        // Escalated/interrupted release uses the shorter bound after answering shutdown.
+        // Even with `interrupt_immediately = true`, a self-unloaded worker still gets the full
+        // `POST_ANSWER_EXIT` bound for OS process / kernel BO teardown.
         let fast_worker = HangingShutdownWorker::new(true);
         let (_tx2, mut rx2) = tokio::sync::watch::channel(true);
         let start = tokio::time::Instant::now();
         release_worker_process(&fast_worker, true, &mut rx2)
             .await
-            .expect("interrupted worker force-killed promptly");
+            .expect("interrupted self-unloaded worker force-killed at post-answer bound");
+        assert_eq!(fast_worker.shutdown_calls.load(Ordering::Acquire), 0);
         assert_eq!(fast_worker.terminate_calls.load(Ordering::Acquire), 1);
+        assert!(start.elapsed() >= POST_ANSWER_EXIT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn release_worker_process_interrupted_shortens_only_pre_answer_wait() {
+        // Worker never answers shutdown: `interrupt_immediately` shortens pre-answer kill to
+        // `INTERRUPTED_ANSWER`, whereas a non-interrupted release waits `GRACEFUL_EXIT`.
+        let unresponsive_fast = HangingShutdownWorker::new(false);
+        let (_tx, mut rx) = tokio::sync::watch::channel(true);
+        let start = tokio::time::Instant::now();
+        release_worker_process(&unresponsive_fast, true, &mut rx)
+            .await
+            .expect("unresponsive worker killed promptly");
+        assert_eq!(unresponsive_fast.shutdown_calls.load(Ordering::Acquire), 1);
+        assert_eq!(unresponsive_fast.terminate_calls.load(Ordering::Acquire), 1);
         assert!(start.elapsed() >= INTERRUPTED_ANSWER);
         assert!(start.elapsed() < GRACEFUL_EXIT);
+
+        let unresponsive_graceful = HangingShutdownWorker::new(false);
+        let (_tx2, mut rx2) = tokio::sync::watch::channel(false);
+        let start = tokio::time::Instant::now();
+        release_worker_process(&unresponsive_graceful, false, &mut rx2)
+            .await
+            .expect("unresponsive worker killed at graceful bound");
+        assert_eq!(unresponsive_graceful.shutdown_calls.load(Ordering::Acquire), 1);
+        assert_eq!(unresponsive_graceful.terminate_calls.load(Ordering::Acquire), 1);
+        assert!(start.elapsed() >= GRACEFUL_EXIT);
+        assert!(start.elapsed() < POST_ANSWER_EXIT);
+
+        // Interruption arriving mid-wait before `Unloaded` shortens the pre-answer deadline to
+        // `INTERRUPTED_ANSWER` from the interruption point.
+        let escalated_unresponsive = HangingShutdownWorker::new(false);
+        let (tx_esc, mut rx_esc) = tokio::sync::watch::channel(false);
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            let _ = tx_esc.send(true);
+        });
+        let start = tokio::time::Instant::now();
+        release_worker_process(&escalated_unresponsive, false, &mut rx_esc)
+            .await
+            .expect("escalated unresponsive worker killed promptly");
+        assert_eq!(escalated_unresponsive.shutdown_calls.load(Ordering::Acquire), 1);
+        assert_eq!(escalated_unresponsive.terminate_calls.load(Ordering::Acquire), 1);
+        assert!(start.elapsed() >= std::time::Duration::from_millis(50) + INTERRUPTED_ANSWER);
+        assert!(start.elapsed() < GRACEFUL_EXIT);
+
+        // Worker answers shutdown quickly, then takes longer than `GRACEFUL_EXIT` (3s) in OS
+        // exit_group / GPU BO teardown while `interrupted` is asserted both before and after the
+        // answer: must NOT be killed before `POST_ANSWER_EXIT`.
+        let slow_os_exit = Arc::new(HangingShutdownWorker::new(false));
+        let (tx3, mut rx3) = tokio::sync::watch::channel(false);
+        let worker_bg = Arc::clone(&slow_os_exit);
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            worker_bg.answered.store(true, Ordering::Release);
+            let _ = tx3.send(true);
+            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            worker_bg.exited.store(true, Ordering::Release);
+        });
+        release_worker_process(slow_os_exit.as_ref(), true, &mut rx3)
+            .await
+            .expect("clean exit within POST_ANSWER_EXIT");
+        assert_eq!(slow_os_exit.shutdown_calls.load(Ordering::Acquire), 1);
+        assert_eq!(slow_os_exit.terminate_calls.load(Ordering::Acquire), 0);
     }
 
     #[tokio::test(start_paused = true)]
@@ -2966,6 +3044,7 @@ mod tests {
         release_worker_process(worker.as_ref(), false, &mut rx)
             .await
             .expect("clean exit");
+        assert_eq!(worker.shutdown_calls.load(Ordering::Acquire), 1);
         assert_eq!(worker.terminate_calls.load(Ordering::Acquire), 0);
     }
 

@@ -442,6 +442,9 @@ pub fn report_measurement(
             lost = sender.send(message).err().map(|error| error.to_string());
         }
     });
+    // Flush compiled program cache writes before reporting `MeasureFinished`
+    // so once the host sees the outcome only `_exit` remains.
+    seismic::ProgramStore::user().settle();
     let exit = match lost {
         Some(error) => WorkerExit::TransportFailed(error),
         None => match sender.send(WorkerMessage::MeasureFinished { failures }) {
@@ -463,8 +466,12 @@ pub fn report_measurement(
 /// normally.
 pub fn end_measured(held: Option<magnitude_executor::assessment::Held>, code: i32) -> ! {
     match held {
-        // Held, not dropped, until the process ends.
-        Some(_points) => super::end_at_once(code),
+        // Held, not dropped, until the process ends; ensure program store
+        // writes are settled for direct callers outside `report_measurement`.
+        Some(_points) => {
+            seismic::ProgramStore::user().settle();
+            super::end_at_once(code)
+        }
         None => std::process::exit(code),
     }
 }

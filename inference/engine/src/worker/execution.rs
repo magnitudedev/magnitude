@@ -41,6 +41,15 @@ use std::time::{Duration, Instant};
 /// `worker_unresponsive` and getting `SIGKILL`ed.
 const DRAIN_TIMEOUT: Duration = Duration::from_millis(1500);
 
+/// Flush every durable effect of the load before `WorkerMessage::Unloaded` is
+/// announced: both thread-local executor durability (`magnitude_executor::settle`)
+/// and compiled program cache writes (`seismic::ProgramStore::user().settle()`).
+/// Once `Unloaded` hits IPC, only `_exit` remains.
+fn settle_durable_effects() {
+    magnitude_executor::settle::settle();
+    seismic::ProgramStore::user().settle();
+}
+
 #[derive(Default)]
 enum WatchState {
     #[default]
@@ -287,7 +296,7 @@ impl<F: ProgramFamily> Driven for ExecutionOwner<F> {
                         Err(reason) => {
                             self.execution = Execution::Stopped {
                                 cause: UnloadCause::Internal { reason },
-                                ended: None,
+                                ended: Some(owner),
                             }
                         }
                     },
@@ -330,8 +339,9 @@ impl<F: ProgramFamily> Driven for ExecutionOwner<F> {
                 },
                 Execution::Stopped { cause, ended } => {
                     // Before the stop is announced, every durable effect of
-                    // the load is made (`magnitude_executor::settle`).
-                    magnitude_executor::settle::settle();
+                    // the load is made (`magnitude_executor::settle` and
+                    // `seismic::ProgramStore::user().settle()`).
+                    settle_durable_effects();
                     self.execution = Execution::Stopped { cause: cause.clone(), ended };
                     return Err(cause);
                 }
@@ -1723,7 +1733,7 @@ impl<E: ShardedExecutorOps> ShardedExecutionOwner<E> {
         drop(self.executor.take());
         self.stopped = Some(cause.clone());
         self.wakes.completion().complete();
-        magnitude_executor::settle::settle();
+        settle_durable_effects();
         cause
     }
 
@@ -2486,7 +2496,7 @@ impl<E: ShardedExecutorOps> Driven for ShardedExecutionOwner<E> {
 
     fn run(&mut self, _now: u64) -> Result<Reread, UnloadCause> {
         if let Some(cause) = &self.stopped {
-            magnitude_executor::settle::settle();
+            settle_durable_effects();
             return Err(cause.clone());
         }
         if self.is_executor_quarantined() {

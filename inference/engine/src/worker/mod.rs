@@ -193,12 +193,10 @@ impl Served {
 }
 
 /// End this process with `code` at once, without dropping the device it
-/// held: once the programs the device compiled are stored (in the
-/// process's one store, `seismic::ProgramStore::user`), what it holds is
-/// released by the process's end, as by a kill, with no teardown of its
-/// own, which on CUDA takes longer than the kernel's.
+/// held: every durable effect (including `seismic::ProgramStore::user().settle()`)
+/// is settled before `Unloaded` is announced, so what the process still holds
+/// is released by the OS on exit with no userspace device teardown.
 pub(crate) fn end_at_once(code: i32) -> ! {
-    seismic::ProgramStore::user().settle();
     magnitude_service_utils::process::end(code)
 }
 

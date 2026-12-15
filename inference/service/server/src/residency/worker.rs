@@ -95,6 +95,8 @@ enum ProcessState {
         process: BlockingProcess,
         /// Dropping it with the owner releases the device.
         device: DeviceHold,
+        /// Whether a kill signal has already been sent to `process`.
+        killed: bool,
     },
     /// Its one retirer ([`EngineWorker::retire`]) holds the process and its device while it
     /// stops it, outside this state's lock, so nothing that reads or ends the worker waits on a
@@ -176,6 +178,7 @@ impl EngineWorker {
             process: Mutex::new(Some(ProcessState::Owned {
                 process,
                 device,
+                killed: false,
             })),
             client: OnceLock::new(),
             diagnostics: Arc::new(Mutex::new(DiagnosticTail::default())),
@@ -232,7 +235,7 @@ impl EngineWorker {
     /// blocks this retirer alone. An error puts the exact owner back. Only proof of retirement
     /// replaces it.
     fn retire(&self) -> std::io::Result<ExitStatus> {
-        let (pid, mut process, device) = {
+        let (pid, mut process, device, killed) = {
             let mut state = self.process.lock().expect("worker process lock");
             let state = state.as_mut().expect(STANDS);
             let pid = match &*state {
@@ -240,10 +243,15 @@ impl EngineWorker {
                 ProcessState::Retiring { .. } => unreachable!("{ONE_RETIRER}"),
                 ProcessState::Owned { process, .. } => process_id(process),
             };
-            let ProcessState::Owned { process, device } = std::mem::replace(state, ProcessState::Retiring { pid }) else {
+            let ProcessState::Owned {
+                process,
+                device,
+                killed,
+            } = std::mem::replace(state, ProcessState::Retiring { pid })
+            else {
                 unreachable!("the state was read as owned under the same lock")
             };
-            (pid, process, device)
+            (pid, process, device, killed)
         };
         let stopped = stop(&mut process);
         let mut state = self.process.lock().expect("worker process lock");
@@ -257,7 +265,11 @@ impl EngineWorker {
                 Ok(status)
             }
             Err(error) => {
-                *state = ProcessState::Owned { process, device };
+                *state = ProcessState::Owned {
+                    process,
+                    device,
+                    killed,
+                };
                 Err(error)
             }
         }
@@ -432,7 +444,9 @@ impl ResidencyWorker for EngineWorker {
         let state = state.as_mut().expect(STANDS);
         match &mut *state {
             ProcessState::Retired(_) | ProcessState::Retiring { .. } => Ok(()),
-            ProcessState::Owned { process, .. } => {
+            ProcessState::Owned {
+                process, killed, ..
+            } => {
                 let pid = process_id(process);
                 match observe_exit(process)? {
                     Some(status) => {
@@ -440,7 +454,11 @@ impl ResidencyWorker for EngineWorker {
                         *state = ProcessState::Retired(status);
                         Ok(())
                     }
-                    None => start_kill(process),
+                    None => {
+                        start_kill(process)?;
+                        *killed = true;
+                        Ok(())
+                    }
                 }
             }
         }
@@ -461,9 +479,17 @@ impl ResidencyWorker for EngineWorker {
 
     /// The worker's `Unloaded` answer arrived. A connection that merely closed is no answer: a
     /// process still running behind it is killed at the deadline. A worker that never became
-    /// ready has no session to answer, and is killed by its shutdown.
+    /// ready has no session to answer; it reports `false` until its kill has been sent (via
+    /// [`Self::shutdown`] or [`Self::terminate`]) so `release_worker_process` still triggers
+    /// shutdown for unready workers rather than skipping it.
     fn answered_shutdown(&self) -> bool {
-        self.client.get().is_none_or(|client| client.unloaded())
+        match self.client.get() {
+            Some(client) => client.unloaded(),
+            None => match self.process.lock().expect("worker process lock").as_ref().expect(STANDS) {
+                ProcessState::Owned { killed, .. } => *killed,
+                ProcessState::Retiring { .. } | ProcessState::Retired(_) => true,
+            },
+        }
     }
 }
 
@@ -477,7 +503,9 @@ impl Drop for EngineWorker {
         // The dropped worker's state is read no more: what it held moves to its reaper.
         let state = self.process.get_mut().expect("worker process lock").take().expect(STANDS);
         let (process, device) = match state {
-            ProcessState::Owned { process, device } => (process, device),
+            ProcessState::Owned {
+                process, device, ..
+            } => (process, device),
             ProcessState::Retired(_) => return,
             ProcessState::Retiring { .. } => unreachable!("{ONE_RETIRER}"),
         };
@@ -767,16 +795,20 @@ mod tests {
             process: Mutex::new(Some(ProcessState::Owned {
                 process,
                 device: DeviceHold::Share(Arc::new(device.try_share().unwrap())),
+                killed: false,
             })),
             client: OnceLock::new(),
             diagnostics: Arc::new(Mutex::new(DiagnosticTail::default())),
         };
         assert_eq!(worker.pid(), Some(pid));
         assert!(worker.try_wait().unwrap().is_none());
+        // An unready worker has not answered shutdown until its shutdown sends the kill.
+        assert!(!worker.answered_shutdown());
         // The device is shared while the worker runs and released once it is proven retired.
         assert!(device.try_job().is_none());
         // An unready worker's shutdown sends the kill; its retirement is shown once reaped.
         worker.shutdown();
+        assert!(worker.answered_shutdown());
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         let status = loop {
             if let Some(status) = worker.try_wait().unwrap() {
