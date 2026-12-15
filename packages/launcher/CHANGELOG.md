@@ -1,5 +1,41 @@
 # @magnitudedev/cli
 
+## 0.3.33
+
+### Patch Changes
+
+- [#594](https://github.com/magnitudedev/magnitude/pull/594) [`3711504`](https://github.com/magnitudedev/magnitude/commit/37115040760cab34c5e02a0ec7468d60248d17e9) Thanks [@MSedgeMC](https://github.com/MSedgeMC)! - Add `magnitude completion <bash|zsh|fish|powershell>` to generate shell completion scripts from the command tree.
+
+- [#250](https://github.com/magnitudedev/magnitude/pull/250) [`ebea931`](https://github.com/magnitudedev/magnitude/commit/ebea931a08d302d6d80a568c9abb410763e13a77) Thanks [@Abhishek-B-R](https://github.com/Abhishek-B-R)! - Connecting Codex no longer writes its settings into a multi-line value (such as developer_instructions) when a line inside it starts with a bracket.
+
+- [`c5f55ba`](https://github.com/magnitudedev/magnitude/commit/c5f55babc1d09dbc75b668de55e9b79fa1b10f17) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Allow `SEISMIC_NVRTC_DIRECTORY` on Linux and Windows x64 to load CUDA 13 NVRTC (`libnvrtc.so.13` / `nvrtc64_130_0.dll` and matching builtins) in addition to CUDA 12 while preserving the strict bundled NVRTC contract for official installations ([#605](https://github.com/magnitudedev/magnitude/issues/605)).
+
+- [#567](https://github.com/magnitudedev/magnitude/pull/567) [`02f23d0`](https://github.com/magnitudedev/magnitude/commit/02f23d02cf63f2086f1d1c91bcdf087b382ce16d) Thanks [@quentinwolf](https://github.com/quentinwolf)! - The chat model picker and Settings → Chat share a model search; Settings → Chat lists models loaded first and A–Z in a wider picker marking custom settings, and each model's ⋯ menu on the Models page opens its chat settings.
+
+- [#526](https://github.com/magnitudedev/magnitude/pull/526) [`56f1d31`](https://github.com/magnitudedev/magnitude/commit/56f1d316cb333f7121e78ce8ad20ac34168c35a2) Thanks [@zozo123](https://github.com/zozo123)! - Bound concurrent inference protocol requests to 16 across the Chat Completions, Responses, and Anthropic routes, shedding excess load before its body is read with retryable overload refusals (`503 overloaded` for OpenAI routes, `529 overloaded_error` for Anthropic routes, with `Retry-After: 1`) instead of buffering up to 32 MiB per unbounded request ([#434](https://github.com/magnitudedev/magnitude/issues/434)).
+
+- [`ef82ddc`](https://github.com/magnitudedev/magnitude/commit/ef82ddc831a2e0992412403c42b1fe80e53c65cf) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix `expert-requests` panic (`AdoptFence::wait called inside a no-blocking-allocation scope`) on streamed MoE models right after host-tier memory release (`holding=Host`) ([#527](https://github.com/magnitudedev/magnitude/issues/527)):
+
+  - Replace blocking `HostOverflow::copy_from_tier` and `HostOverflow::copy_to_tier` (which called `Records::hold` -> `Tensor::wait_adopted` inside `residency::lock` / `NoBlockingAllocationGuard`) with non-blocking `try_copy_from_tier` and `try_copy_to_tier` backed by `Records::try_hold`.
+  - Update `Residency::capture_to_overflow` to skip unsettled slabs cleanly, `Prefetch::read_ahead` to release unsettled claims without removing the overflow entry, and `Decode::resume` to fall through to the asynchronous landing path whose worker thread safely awaits `AdoptFence` outside `NoBlockingAllocationGuard`.
+  - Eliminate remaining `Records::hold` calls inside `NoBlockingAllocationGuard` in `Prefetch::demand` (`t.staging.tensor(...)`) and `ExpertSource::request` / `request_per_tensor` (`try_hold` returning `Err` if unsettled).
+
+- [`4c76fd8`](https://github.com/magnitudedev/magnitude/commit/4c76fd835e85db5ecdd9d7c87bf9c431bafe70c8) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix non-finite outputs on Metal 4 NAX (M5) for quantized `INT8` projections (`mxfp4g32`, K-quants, etc.) when activations overflow FP16 scales (such as Ergo `ReluSquared` routed experts) by enabling the exact F32 exceptional-group fallback across all INT8-admitted weight formats and guarding biased `block_sums` overflow, and fix multi-window streamed `routed_expert_norm` dimensioning and active-window gating across all backends ([#606](https://github.com/magnitudedev/magnitude/issues/606)).
+
+- [`1ef4ab1`](https://github.com/magnitudedev/magnitude/commit/1ef4ab12942ee7bcbb8ed1e8cc27d97ee317472f) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Include sparse-indexer row-tiling chunk tags in `HeadGroupKey` so built-in MTP heads with selected reads (e.g., Qwen3.8-Flash-Next at 262K context) certify cleanly across the 128 MiB row-tile boundary.
+
+- [#550](https://github.com/magnitudedev/magnitude/pull/550) [`d17ee20`](https://github.com/magnitudedev/magnitude/commit/d17ee20a29c59adc6d4433c5010ab8717d1c4b32) Thanks [@RafaelK-F](https://github.com/RafaelK-F)! - Fix model downloads into a folder on an exFAT or FAT32 drive, which cannot link a snapshot entry to its blob: the verified blob is moved into the entry, inside the snapshot's stage so the snapshot is published whole, and recorded in `blobs/<key>.relocated`, a file of the model store, so a download is stored once and a failed or interrupted publication never discards a downloaded blob. Snapshot resolution, package presence, retries and removals honour the record, and deleting a snapshot frees its entries' bytes even while another snapshot keeps the same content. Only a second snapshot keeping the same content copies it, locally, through the same space, cancellation and integrity checks as a download. On FAT32 a model with a file over 4 GiB is refused before it downloads, saying why.
+
+- [#537](https://github.com/magnitudedev/magnitude/pull/537) [`2fa4678`](https://github.com/magnitudedev/magnitude/commit/2fa46789207c6a34c6d7e92cc748fa4a0e0dc29c) Thanks [@RafaelK-F](https://github.com/RafaelK-F)! - Fix the model folder failing with `inventory I/O failed: Could not open model storage … failed to initialize model inventory` on Windows exFAT/FAT32 drives and SMB network shares: the shared on-disk store (`seismic_io::Store`) no longer requires NTFS POSIX rename/delete semantics. The volume's own `FILE_SUPPORTS_POSIX_UNLINK_RENAME` flag decides how a file readers hold open is replaced: atomically (NTFS, POSIX, unchanged) or by setting the old version aside first, which lockless readers read while the new one moves into place, and which a crash between the two renames leaves to be put back instead of lost: every writer, listing, hold and sweep of a record finds or restores that version first, and nothing a reader may hold open is deleted under its own name.
+
+- [`bf06f8e`](https://github.com/magnitudedev/magnitude/commit/bf06f8e37dc516b333047be1ac39088441fc4f33) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix Windows `magnitude update` and `install.ps1` `EPERM` failures when renaming `.staging-<version>` by waiting for the staged `--version` check process to exit cleanly, retrying transient Windows file-lock errors (`EPERM`/`EBUSY`/`EACCES`/`ENOTEMPTY`) with bounded backoff across staging/target/current swaps, and reporting an actionable error if a running Magnitude process or antivirus scanner keeps locking the folder.
+
+- [#249](https://github.com/magnitudedev/magnitude/pull/249) [`226db9d`](https://github.com/magnitudedev/magnitude/commit/226db9d343b32756e0ac1ba933494cac4e876bb8) Thanks [@Abhishek-B-R](https://github.com/Abhishek-B-R)! - Keep a symlinked harness configuration file (from a dotfiles checkout, for example) linked when Magnitude connects or disconnects that harness, instead of replacing the link with a standalone copy.
+
+- [#597](https://github.com/magnitudedev/magnitude/pull/597) [`f33b9e4`](https://github.com/magnitudedev/magnitude/commit/f33b9e411fdf045861f66615945db3a3934cc07c) Thanks [@MSedgeMC](https://github.com/MSedgeMC)! - Omit build identity fields from unauthenticated /health responses when authorization is enabled.
+
+- [#577](https://github.com/magnitudedev/magnitude/pull/577) [`7a8d497`](https://github.com/magnitudedev/magnitude/commit/7a8d497aa0f88c7cb132e622e9145e6cb3261481) Thanks [@zihaomu](https://github.com/zihaomu)! - Reuse host conversion ranges so streamed experts can start uploading sooner after a file read.
+
 ## 0.3.32
 
 ### Patch Changes
