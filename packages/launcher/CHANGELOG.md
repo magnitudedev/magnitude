@@ -1,5 +1,26 @@
 # @magnitudedev/cli
 
+## 0.3.34
+
+### Patch Changes
+
+- [`37f29d7`](https://github.com/magnitudedev/magnitude/commit/37f29d776e535d741a9c83b373305e47c1652ba0) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Switch DeepSeek V4.1 Flash 1214 catalog variants (`IQ2_XXS`, `IQ3_XXS`, `MXFP4`), multimodal projector, and `DSpark` drafter to official Magnitude GGUF quants (`magnitudedev/DeepSeek-V4.1-Flash-1214-GGUF`).
+
+- [`e4a32a3`](https://github.com/magnitudedev/magnitude/commit/e4a32a3606df0c810a27e24704331a4ff252f86a) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Prevent inference workers from running blocking Vulkan/GPU userspace teardown or disk cache flushes after answering `Unloaded`, and separate the residency controller's pre-answer shutdown timeout from its post-answer OS process exit bound so large model unloads do not trip false `worker_unresponsive` force-kills ([#421](https://github.com/magnitudedev/magnitude/issues/421)).
+
+- [`497d40e`](https://github.com/magnitudedev/magnitude/commit/497d40e233ab0317a8fe2d7fb0ceecd4a908bbbe) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Enable multi-GPU sharding for multi-stream HyperConnections models with sublayer-tapping separate drafters (such as Qwen4 + DFlash2) by exporting rank 0's mixed sublayer inputs into draft taps, and fix double-counted pooled-VRAM multi-GPU streamed speed estimates and floor-speed scaling in assessment.
+
+- [`dbbb5c1`](https://github.com/magnitudedev/magnitude/commit/dbbb5c1c518a291bf73125db779bcb5e400cb6b5) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix macOS/Metal memory reconciliation errors (`magnitude_memory_reading` / `"Allocation and resident usage could not be reconciled."`), ~40–49% expert bank capping, and N-gram table collapse under desktop memory load ([#614](https://github.com/magnitudedev/magnitude/issues/614)):
+
+  - Resolve `HostGrant::Wired` unwired shortfalls (`unwired = wired_own - ceiling.wired`) before computing `pageable`, `nonresident`, and `cold_supply` in `memory::ledger::State::read`, so compressed unwired Metal pages (`task_vm_info.compressed`) credit `nonresident` accurately instead of clamping to `0`.
+  - Default `others_wired` to `0` (not `ceiling.wired`) when `ceiling.wired < wired_own` before any prior `wired_others` reading, preventing our own GPU-wired allocations from halving `wired_grant`.
+  - Bound `cold_reclaimable` by physical RAM conservation (`immediate_used - resident`) whenever the process holds unwired/pageable resident pages and the OS cannot isolate `own_cold` (macOS), sharing that single-owner reconciliation across `State::cold_supply`, `live_wired_bank_headroom`, and `magnitude hardware` (`merge_resident`).
+  - Separate disk swap (`HostSample::swap_used`, macOS `vm.swapusage.xsu_used`) from in-RAM compression (`evicted_anon`) so normal macOS in-RAM compression of idle desktop apps under `Normal` pressure does not false-fire `step_compression_harm`, admit reconciled swap-free in-RAM `cold_reclaimable` for elastic Metal caches under `Normal` pressure (while preserving `Warn`/`Critical` vetoes, swap-growth guards, active-decompression thrash protection, and Linux/Windows swap exclusion), trim only the unbacked overshoot on multi-GB growth bursts without double-subtracting (`!step.harmed`), and exclude returning `bank_spare` from `held_non_yielding` so `Experts` shrinks never cascade-crush `CacheKind::Table`.
+
+- [`b1d24e4`](https://github.com/magnitudedev/magnitude/commit/b1d24e404803410231a68f9afcb9cac169e2e550) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Add runtime Vulkan `float16_arithmetic` and `logical_subgroup_ops` capability probes (automatically falling back to software FP16 when hardware FP16 arithmetic fails bit-exact IEEE-754 verification, and re-running probes automatically when upgrading to a new probe revision on already-measured hosts) and reserve bounded submission/driver headroom on `DEVICE_LOCAL` heaps of multi-heap integrated APUs to prevent `amdgpu_cs_ioctl` OOM (`VK_ERROR_DEVICE_LOST`, [#615](https://github.com/magnitudedev/magnitude/issues/615)).
+
+- [#611](https://github.com/magnitudedev/magnitude/pull/611) [`118d6a9`](https://github.com/magnitudedev/magnitude/commit/118d6a93c1e1d311fdfba02331ad3ab3315e7489) Thanks [@yezhengli-Mr9](https://github.com/yezhengli-Mr9)! - Deduplicate equivalent automatic model location paths with trailing directory separators during model discovery.
+
 ## 0.3.33
 
 ### Patch Changes
