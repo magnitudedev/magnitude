@@ -1168,3 +1168,70 @@ fn vulkan_sited_devicecoherent_and_polaris_radv_iq3xxs_formation() {
         requests.len()
     );
 }
+
+/// Regression check for Issue #615 (Radeon Vega 11 / RADV RAVEN, GFX9 Wave64,
+/// `float16 = true`, `!matrix`): `sample_rows_merge` previously declared a
+/// 32-thread workgroup (`threads_per_threadgroup (32, 1, 1)`), which is not a
+/// multiple of 64 and violates the Vulkan kernel contract on Wave64 hardware.
+/// This caused "sampling distribution is nonfinite" failures on every model.
+/// The launch now uses 64-thread workgroups, satisfying the formation
+/// requirement that workgroup X be a multiple of the widest subgroup (64).
+#[test]
+fn vulkan_sample_rows_forms_on_raven_wave64() {
+    use seismic::coverage::{form_requests_on, Configuration, Formation, Forming, Progress, Target, Verdict};
+
+    const RAVEN_RADV: seismic_vulkan::FormationTarget = seismic_vulkan::FormationTarget {
+        subgroup_lanes: 2 * seismic_vulkan::SUBGROUP_WIDTH,
+        float16: true,
+        matrix: false,
+        matrix_hardware: false,
+        wide_accumulators: false,
+        mixed_dot: false,
+        rounding_rte_32: true,
+        denorm_preserve_32: true,
+        subgroup_uniform_control_flow: true,
+        maximal_reconvergence: true,
+        merge_maximal_reconvergence_returns: false,
+        inline_calls: true,
+        ..seismic_vulkan::FormationTarget::FLOOR
+    };
+
+    struct RaverVerifier;
+    impl Forming for RaverVerifier {
+        fn form(&self, formation: Formation<'_>) -> Verdict {
+            let Target::Vulkan(_) = formation.target else {
+                return Verdict::Failed("expected Vulkan target".into());
+            };
+            Verdict::Formed
+        }
+    }
+
+    let module = magnitude_kernels::module().unwrap();
+    let toolchain = Toolchain::open(BackendName::Vulkan).expect("Vulkan forms on every host");
+    let f = Element::f32();
+    let requests = vec![
+        // sample_rows: partition (WIDTH threads) and merge (64 threads on Wave64)
+        request("sample_rows", &[("L", f)], &[("V", 102400)]),
+        request("shape_rows", &[], &[("V", 102400), ("Hn", 256)]),
+    ];
+    let configs = [Configuration::Vulkan(RAVEN_RADV)];
+    let results = form_requests_on(
+        &module,
+        &toolchain,
+        &RaverVerifier,
+        &requests,
+        &configs,
+        &Progress::default(),
+    );
+    let failed = requests
+        .iter()
+        .zip(results)
+        .filter_map(|(request, result)| result.err().map(|error| format!("{request}: {error:?}")))
+        .collect::<Vec<_>>();
+    assert!(
+        failed.is_empty(),
+        "{} of {} requests failed RAVEN RADV (Wave64, fp16) formation: {failed:#?}",
+        failed.len(),
+        requests.len()
+    );
+}

@@ -315,8 +315,8 @@ native sample_rows for vulkan from "vulkan/sample_rows.comp":
         threads_per_threadgroup (WIDTH, 1, 1)
         shared_bytes (WIDTH / 32 * 12)
     launch sample_rows_merge:
-        threadgroups (ceil_div(M, 32), 1, 1)
-        threads_per_threadgroup (32, 1, 1)
+        threadgroups (ceil_div(M, 64), 1, 1)
+        threads_per_threadgroup (64, 1, 1)
 
 # Native CPU: one launch of one work item per pool participant
 # (`device.units`): the rows' logits, flattened, split into that many equal
