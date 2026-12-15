@@ -6399,11 +6399,7 @@
         "type": "object",
         "required": [
           "status",
-          "ready",
-          "version",
-          "apiVersion",
-          "instanceId",
-          "nativeBuild"
+          "ready"
         ],
         "properties": {
           "status": {
