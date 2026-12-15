@@ -56,6 +56,9 @@ export const buildLocalInference = async ({
       await mkdir(resolve(staging, directory), { recursive: true, mode: 0o700 })
     }
     await copyFile(build.binary, resolve(staging, inferenceExecutablePath(host)))
+    for (const source of build.executableLibraries) {
+      await copyFile(source, resolve(staging, "bin", basename(source)))
+    }
     for (const source of [...build.runtimeLibraries, ...build.runtimeNotices]) {
       await copyFile(source, resolve(staging, "runtime", basename(source)))
     }

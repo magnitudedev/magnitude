@@ -91,6 +91,16 @@ try {
   $engine = Join-Path $scratch 'bin\magnitude-inference.exe'
   if (!(Test-Path -LiteralPath $engine -PathType Leaf)) { throw 'Missing accepted inference executable.' }
   AssertSignature $engine
+  # MSVC CRT DLLs must be app-local beside magnitude-inference.exe in bin\ so the Windows PE loader
+  # binds them ahead of any older copy in System32 (PATH is searched after System32).
+  foreach ($requiredCrt in @('msvcp140.dll', 'vcruntime140.dll')) {
+    if (!(Test-Path -LiteralPath (Join-Path $scratch "bin\$requiredCrt") -PathType Leaf)) {
+      throw "Missing app-local MSVC runtime library beside magnitude-inference.exe: bin\$requiredCrt"
+    }
+  }
+  foreach ($library in Get-ChildItem -LiteralPath (Join-Path $scratch 'bin') -Filter '*.dll' -File) {
+    AssertSignature $library.FullName -AllowMicrosoftRuntime
+  }
   foreach ($library in Get-ChildItem -LiteralPath (Join-Path $scratch 'runtime') -Filter '*.dll' -File) {
     # NVIDIA publishes the NVRTC redistributable without Authenticode signatures; the build
     # verifies its pinned archive digest and ships the libraries unmodified.

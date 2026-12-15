@@ -214,7 +214,7 @@ export const smokeHostArchives = async (
   }
 }
 
-/** The one inference artifact of a host: the service, its runtime directory and the planner inputs. */
+/** The one inference artifact of a host: the service, its app-local/runtime libraries and the planner inputs. */
 export const inferenceArchiveSources = (
   host: ReleaseHost,
   inference: InferenceBuild,
@@ -222,6 +222,7 @@ export const inferenceArchiveSources = (
 ): readonly ArchiveSource[] => {
   const sources: readonly ArchiveSource[] = [
     { path: inferenceExecutablePath(host), source: inference.binary, mode: 0o755 },
+    ...inference.executableLibraries.map((source) => ({ path: `bin/${basename(source)}`, source, mode: 0o755 })),
     { path: INFERENCE_PLANNER_BUNDLE, source: plannerBundle, mode: 0o644 },
     ...inference.runtimeLibraries.map((source) => ({ path: `runtime/${basename(source)}`, source, mode: 0o755 })),
     ...inference.runtimeNotices.map((source) => ({ path: `runtime/${basename(source)}`, source, mode: 0o644 })),

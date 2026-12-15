@@ -29,11 +29,17 @@ export interface BuildInferenceInput {
   readonly diagnostics: "all" | "errors"
 }
 
-/** The service binary and the files of its installation's `runtime/` directory. */
+/** The service binary and the files of its installation's `bin/` and `runtime/` directories. */
 export interface InferenceBuild {
   readonly binary: string
   readonly identity: IcnBinaryIdentity
-  /** NVRTC on CUDA hosts; the MSVC CRT closure on Windows. */
+  /**
+   * Libraries placed beside the service executable in `bin/`: the app-local MSVC CRT closure on
+   * Windows, which must live in the executable's directory so the Windows PE loader binds it
+   * ahead of any older copy in `C:\Windows\System32` (`PATH` is searched after `System32`).
+   */
+  readonly executableLibraries: readonly string[]
+  /** Libraries placed in `runtime/`: NVRTC on CUDA hosts. */
   readonly runtimeLibraries: readonly string[]
   /** License notices of redistributed runtime libraries (NVRTC). */
   readonly runtimeNotices: readonly string[]
@@ -361,7 +367,13 @@ export const buildInference = ({
     const crt = host.id.startsWith("windows-")
       ? yield* windowsRuntime(host, [binary, ...nvrtc.libraries])
       : []
-    return { binary, identity, runtimeLibraries: [...nvrtc.libraries, ...crt], runtimeNotices: nvrtc.notices }
+    return {
+      binary,
+      identity,
+      executableLibraries: crt,
+      runtimeLibraries: nvrtc.libraries,
+      runtimeNotices: nvrtc.notices,
+    }
   })
 
 /** Promise entry point for the release build scripts. */
