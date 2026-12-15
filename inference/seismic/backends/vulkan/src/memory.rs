@@ -2473,7 +2473,9 @@ impl Range {
         );
     }
 
-    /// Host write of mapped storage: a plain memory write.
+    /// Host write of mapped storage: a plain memory write followed by a full
+    /// fence to drain per-core x86 write-combining buffers (`Contract::Upload`)
+    /// before another thread submits device work reading this range.
     pub(crate) fn write_mapped(&self, offset: u64, bytes: &[u8]) {
         let base = self
             .mapped()
@@ -2483,6 +2485,7 @@ impl Range {
         unsafe {
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), base.add(offset as usize), bytes.len())
         };
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
     }
 
     pub(crate) fn read_mapped(&self, offset: u64, into: &mut [u8]) {

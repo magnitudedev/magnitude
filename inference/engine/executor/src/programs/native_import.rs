@@ -132,7 +132,9 @@ pub(crate) fn fill_staged_source(
         // until it is filled (`ResourceAllocator::import_workspace`), and its
         // `length` bytes from its first byte are its own (its byte length).
         let bytes = unsafe { std::slice::from_raw_parts_mut(base.as_ptr(), length) };
-        return source.read_into_for(offset, bytes, Want::undated(0.)).map_err(|error| transfer(error.to_string()));
+        let result = source.read_into_for(offset, bytes, Want::undated(0.)).map_err(|error| transfer(error.to_string()));
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        return result;
     }
     upload.write_chunks(|write| stream_stored(stored, write)).map_err(|error| transfer(error.to_string()))
 }
@@ -433,9 +435,11 @@ pub(crate) fn import_expert_ranges_bounded(
                 .map_err(|_| "chunked expert upload exceeds host address range".to_owned())?;
             // SAFETY: `upload` is owned exclusively here and not bound to any device work yet.
             let bytes = unsafe { std::slice::from_raw_parts_mut(base.as_ptr(), len) };
-            file_source
+            let result = file_source
                 .read_into_for(chunk_offset, bytes, Want::undated(0.))
-                .map_err(|error| error.to_string())
+                .map_err(|error| error.to_string());
+            std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+            result
         } else {
             upload
                 .write_chunks(|write| {

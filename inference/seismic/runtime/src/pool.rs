@@ -1565,6 +1565,10 @@ impl Slots {
                 for &slot in &dirty {
                     write_slot(slot, self.absent);
                 }
+                // Drain per-core x86 write-combining buffers when `self.table`
+                // lies in uncached `Contract::Upload` memory before returning
+                // to callers that submit device work from another thread.
+                std::sync::atomic::fence(Ordering::SeqCst);
             }
             None => {
                 let mut words = Vec::with_capacity((updates.len() + dirty.len()) * self.offsets.len());

@@ -735,11 +735,11 @@ pub(super) fn grow_by_slots<S>(
     stop: &AtomicBool,
     begin: impl Fn() -> Option<S>,
 ) -> Grown {
-    grow_by_slots_gated(stores, (from, to), records, joining, changes, post, (slots, rises, None), stop, begin, None, || 0)
+    grow_by_slots_gated(stores, (from, to), records, joining, changes, post, (slots, rises, None), stop, begin, None, false, || 0)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn grow_by_slots_gated<S>(
+pub(super) fn grow_by_slots_gated<S>(
     stores: &Arc<Stores>,
     (from, to): (u64, u64),
     records: &RecordsAt,
@@ -750,6 +750,7 @@ fn grow_by_slots_gated<S>(
     stop: &AtomicBool,
     begin: impl Fn() -> Option<S>,
     can_allocate: Option<&dyn Fn(u64) -> bool>,
+    fence_host_repoints: bool,
     next_unbegun: impl Fn() -> crate::experts::watcher::Step,
 ) -> Grown {
     let groups = stores.groups.len();
@@ -826,10 +827,14 @@ fn grow_by_slots_gated<S>(
             Err(refusal) => return Grown { at: reached, joined, cut: Cut::Refused(refusal), spent },
         };
         // If any group repointed its slab table via `moves::submit` on the
-        // device compute queue, already-submitted steps (`< ready_at`) run
-        // ahead of that repoint and still see `pool.absent`; hold the new
-        // records `Pending { ready_at }` until `Steps::frontier() >= ready_at`.
-        let ready_at = if deferred { next_unbegun() } else { 0 };
+        // device compute queue, or on boundary-parked backends
+        // (`fence_host_repoints`, i.e. `!parks_in_kernels` Vulkan) where even
+        // a host-written `Slots::point_many` update to a mapped `Contract::Upload`
+        // / `Contract::Shared` slab table is invisible to already-submitted
+        // batches (`< ready_at`) whose leading `HOST_WRITE -> COMPUTE_SHADER`
+        // barrier already executed, hold the new `SlabFill::Unwritten` records
+        // `Pending { ready_at }` until `Steps::frontier() >= ready_at`.
+        let ready_at = if deferred || fence_host_repoints { next_unbegun() } else { 0 };
         let joining_at = Instant::now();
         spent.claim += joining_at - claiming;
         let join = match &views {
@@ -1800,6 +1805,7 @@ impl ExpertBank {
                 BankTier::Host => Some(&host_guard),
                 BankTier::Bank => Some(&device_bank_guard),
             };
+            let fence_host_repoints = !device.backend().parks_in_kernels();
             grow_by_slots_gated(
                 &stores,
                 (from, to),
@@ -1811,6 +1817,7 @@ impl ExpertBank {
                 &stopping,
                 slot,
                 guard,
+                fence_host_repoints,
                 || shared.next_unbegun(),
             )
         });

@@ -877,6 +877,14 @@ impl Steps {
         &self.pulse
     }
 
+    /// Whether these steps execute on a boundary-parked backend
+    /// (`!parks_in_kernels`, Vulkan), where host writes to non-protocol
+    /// device-read storage (such as `Contract::Upload` bank slabs and slab
+    /// address tables) are only visible to GPU batches opened after the write.
+    pub(in crate::experts) fn boundary_parked(&self) -> bool {
+        self.pulse.is_boundary_parked()
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
         self.state.lock().expect("watcher steps")
     }
