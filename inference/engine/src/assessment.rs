@@ -1274,6 +1274,8 @@ fn finish_tiers(
                 &mut residency,
                 structure,
                 &setup.measurements,
+                &request,
+                priced_bank,
             )
         } else {
             let (summary, speedup) =
@@ -1303,15 +1305,43 @@ fn scale_performance_speed(perf: &mut Performance, factor: f64) {
 fn scale_residency_speed(residency: &mut ModelResidency, factor: f64) {
     match residency {
         ModelResidency::Resident { performance } => scale_performance_speed(performance, factor),
-        ModelResidency::Streamed {
-            performance,
-            floor_performance,
-            ..
-        } => {
+        ModelResidency::Streamed { performance, .. } => {
+            // Never scale `floor_performance` by a steady-state multi-GPU factor.
             scale_performance_speed(performance, factor);
-            scale_performance_speed(floor_performance, factor);
         }
     }
+}
+
+/// Single-owner decode speed pricing for pooled multi-GPU streamed MoE fits
+/// (shared by [`upgrade_streamed_fit_to_mesh`] and [`build_pooled_streamed_mesh_fit`]).
+///
+/// Prices `performance` directly from `pooled_bank` (`pooled_slots` across all
+/// active GPUs + `host_slots`) and `floor_performance` at `floor` + `host_slots`
+/// via [`streamed_performance_pair`], without multiplying again by
+/// `break_even.single_gpu_decode_seconds / multi_gpu_decode_seconds` (which
+/// already includes the pooled-VRAM hit-rate speedup and would double-count it
+/// and corrupt `floor_performance`).
+#[allow(clippy::too_many_arguments)]
+fn price_pooled_streamed_mesh_performance(
+    measurements: &Measurements,
+    execution: &PreparedExecutionAssessment,
+    pooled_bank: &ExpertBankPlan,
+    request: &AssessmentRequest,
+    pooled_slots: u64,
+    floor: u64,
+    host_slots: u64,
+    priced_bank: Option<&PricedBankContext>,
+) -> Result<(Performance, Performance), AssessmentError> {
+    let held_steady = pooled_bank.held_slots_runtime(pooled_slots, host_slots);
+    let held_floor = pooled_bank.held_slots_runtime(floor, host_slots);
+    streamed_performance_pair(
+        measurements,
+        execution,
+        pooled_bank,
+        request,
+        |_depth| Ok(Some([held_steady.clone(), held_floor.clone()])),
+        priced_bank,
+    )
 }
 
 struct SliceRecords<'a>(&'a [(seismic::PointKey, seismic::measure::Record)]);
@@ -1793,12 +1823,15 @@ fn evaluate_mesh_summary_for_fit(
 /// Updates `fit.domains`, `fit.breakdown`, `fit.placement`, and `residency`
 /// while preserving `weights_bytes + context_bytes + overhead_bytes == sum(domains.required_bytes)`
 /// and `device_bytes + host_bytes + disk_bytes + lookup_disk_bytes == total_stored`.
+#[allow(clippy::too_many_arguments)]
 fn upgrade_streamed_fit_to_mesh(
     execution: &PreparedExecutionAssessment,
     fit: &mut ExecutionFit,
     residency: &mut ModelResidency,
     structure: &AssessmentStructure,
     measurements: &Measurements,
+    request: &AssessmentRequest,
+    priced_bank: Option<&PricedBankContext>,
 ) -> Option<MeshAssessmentSummary> {
     if crate::planning::sharded_mesh_unsupported_output_form(execution.definition()).is_some() {
         return None;
@@ -1914,6 +1947,45 @@ fn upgrade_streamed_fit_to_mesh(
     let placed_host_bytes = remaining_cold.min(fit.placement.host_bytes);
     let placed_disk_bytes = remaining_cold.saturating_sub(placed_host_bytes);
 
+    let experts = pooled.experts;
+    let floor = bank.floor().min(experts.saturating_sub(1));
+    let pooled_slots = if experts > 1 {
+        let current_slots = match &*residency {
+            ModelResidency::Streamed { shares, .. } => shares.slots(),
+            ModelResidency::Resident { .. } => bank.slots,
+        };
+        pooled
+            .sum_pooled_slots
+            .max(current_slots)
+            .clamp(floor, experts - 1)
+    } else {
+        0
+    };
+    let host_slots = bank.host_slots;
+    let mut pooled_bank = bank.clone();
+    pooled_bank.slots = pooled_slots;
+    pooled_bank.host_slots = host_slots;
+
+    // Price pooled steady-state & floor speeds through the single-owner helper
+    // BEFORE mutating `fit` or `residency` so upgrade remains atomic.
+    let priced_residency = if matches!(residency, ModelResidency::Streamed { .. }) {
+        Some(
+            price_pooled_streamed_mesh_performance(
+                measurements,
+                execution,
+                &pooled_bank,
+                request,
+                pooled_slots,
+                floor,
+                host_slots,
+                priced_bank,
+            )
+            .ok()?,
+        )
+    } else {
+        None
+    };
+
     fit.domains = domains;
     fit.breakdown = breakdown;
     fit.placement = magnitude_executor::assessment::ModelPlacement {
@@ -1922,32 +1994,24 @@ fn upgrade_streamed_fit_to_mesh(
         disk_bytes: placed_disk_bytes,
         lookup_disk_bytes: fit.placement.lookup_disk_bytes,
     };
+    fit.bank = Some(pooled_bank);
 
-    if let ModelResidency::Streamed {
-        performance,
-        floor_performance,
-        shares,
-    } = residency
+    if let (
+        ModelResidency::Streamed {
+            performance,
+            floor_performance,
+            shares,
+        },
+        Some((pooled_perf, pooled_floor_perf)),
+    ) = (residency, priced_residency)
     {
-        if pooled.experts > 1 {
-            let floor = shares.floor().min(pooled.experts - 1);
-            let pooled_slots = pooled
-                .sum_pooled_slots
-                .max(shares.slots())
-                .clamp(floor, pooled.experts - 1);
-            if let Some(nz_experts) = std::num::NonZeroU64::new(pooled.experts) {
+        if experts > 1 {
+            if let Some(nz_experts) = std::num::NonZeroU64::new(experts) {
                 *shares = ExpertShares::new(floor, pooled_slots, nz_experts, shares.cold().clone());
             }
         }
-        if placement.break_even.multi_gpu_decode_seconds > 0.0
-            && placement.break_even.single_gpu_decode_seconds > 0.0
-        {
-            let factor = (placement.break_even.single_gpu_decode_seconds
-                / placement.break_even.multi_gpu_decode_seconds)
-                .clamp(1.0, structure.devices.len() as f64);
-            scale_performance_speed(performance, factor);
-            scale_performance_speed(floor_performance, factor);
-        }
+        *performance = pooled_perf;
+        *floor_performance = pooled_floor_perf;
     }
 
     Some(build_mesh_summary_with_weights(
@@ -2304,26 +2368,17 @@ fn build_pooled_streamed_mesh_fit(
         release: structure.release,
         sequences,
     };
-    let held_steady = pooled_bank.held_slots_runtime(pooled_slots, host_slots);
-    let held_floor = pooled_bank.held_slots_runtime(floor, host_slots);
-    let (mut performance, mut floor_performance) = streamed_performance_pair(
+    let (performance, floor_performance) = price_pooled_streamed_mesh_performance(
         measurements,
         execution,
         &pooled_bank,
         &request,
-        |_depth| Ok(Some([held_steady.clone(), held_floor.clone()])),
+        pooled_slots,
+        floor,
+        host_slots,
         priced_bank,
     )
     .ok()?;
-    if placement.break_even.multi_gpu_decode_seconds > 0.0
-        && placement.break_even.single_gpu_decode_seconds > 0.0
-    {
-        let factor = (placement.break_even.single_gpu_decode_seconds
-            / placement.break_even.multi_gpu_decode_seconds)
-            .clamp(1.0, structure.devices.len() as f64);
-        scale_performance_speed(&mut performance, factor);
-        scale_performance_speed(&mut floor_performance, factor);
-    }
 
     let fit = ExecutionFit {
         fit_context_tokens: tier,
@@ -5403,8 +5458,7 @@ mod tests {
             ReleaseRate::of_machine(None),
         )
         .unwrap();
-        let resident =
-            crate::planning::plan_resident(&manifest, &setup.structure.selected).unwrap();
+        let resident = crate::planning::plan_resident(&manifest, &structure.selected).unwrap();
         let forms = resident
             .floor_forms(&def, manifest.model.weight_bound, |draft| {
                 StructuralCharge::of(&def, draft)
@@ -5771,8 +5825,7 @@ mod tests {
             ReleaseRate::of_machine(None),
         )
         .unwrap();
-        let resident =
-            crate::planning::plan_resident(&manifest, &setup.structure.selected).unwrap();
+        let resident = crate::planning::plan_resident(&manifest, &structure.selected).unwrap();
         let forms = resident
             .floor_forms(&def, manifest.model.weight_bound, |draft| {
                 StructuralCharge::of(&def, draft)
@@ -5912,5 +5965,415 @@ mod tests {
             input.devices[1].vram_available_bytes,
             budget.devices[1].available - (128 << 20)
         );
+    }
+
+    #[test]
+    fn pooled_streamed_mesh_pricing_does_not_double_count_hit_rate_or_scale_floor() {
+        use magnitude_cost_model::ReadLine;
+
+        // 1. 2x 24 GB homogeneous CUDA GPUs with synthetic measured executor costs AND
+        //    measured streamed figures so `streamed_performance_pair` produces real numeric
+        //    estimates without requiring host NVRTC.
+        let cache = tempfile::tempdir().unwrap();
+        let (structure, gpu0, _gpu1) = two_gpu_structure(false);
+        let costs = Arc::new(magnitude_executor::assessment::synthetic::costs());
+        let records = Arc::new(Vec::new());
+        let streamed_figures = StreamedFigures {
+            read: ReadLine::new(50e-6, 1.0 / 3e9).expect("read line"),
+            memory: Some(1.0 / 24e9),
+            site: None,
+            convert: Some(1.0 / 100e9),
+            transfer: Some(ReadLine::new(10e-6, 1.0 / 12e9).expect("transfer line")),
+            routed_zerocopy: None,
+            sm_pull_bulk: None,
+            transfer_stall_share: None,
+            tier_copy: None,
+        };
+        let measurements = Measurements::Measured {
+            costs,
+            records,
+            pending: false,
+            streamed: Priced::Measured(streamed_figures),
+        };
+
+        // 2. Build a 16-layer 64-expert MoE (~1.7 GB non-bank weights, ~49 GB routed experts)
+        //    so 1x 24 GB GPU streams (~22/64 experts) and 2x 24 GB GPUs pool (~45/64 experts)
+        //    with `floor < 1-GPU slots < pooled_slots < 64`.
+        use magnitude_family_contracts::{
+            ActivationDType, ActivationFunction, Attention, AttentionGate, AttentionSinks, Block,
+            Decoder, EmbeddingScale, EntryForm, ExitForm, ExitNorm, ExpertSelection, FamilyId,
+            FeedForwardUp, HeadNorm, HistoryRows, HistorySource, InputNorm, InputSemantics,
+            MediaRowAttention, ModelDefinition, Operator, OutputForm, OutputProjection,
+            ProjectedRows, QueryKeys, QueryProjection, ResidualForm, RmsNorm, Rotary,
+            RouteNormalization, RoutedFfn, Router, RouterInput, RowProducer, RowRounding,
+            ScoreFunction, Sublayer, TokenDomain, ValueNorm, ValueSource, WeightDescriptor,
+        };
+        let hidden = 4096u64;
+        let heads = 32u64;
+        let kv_heads = 4u64;
+        let head_dim = 128u64;
+        let vocab = 32_768u64;
+        let experts = 64u64;
+        let selected_experts = 8u64;
+        let exp_inter = 2048u64;
+        let rms = |name: String, width: u64| RmsNorm {
+            weight: WeightDescriptor::stored(name, vec![width]),
+            epsilon: 1e-6,
+        };
+        let mut blocks = Vec::with_capacity(16);
+        for l in 0..16u64 {
+            let p = format!("blk.{l}.");
+            blocks.push(Block {
+                sublayers: vec![
+                    Sublayer {
+                        input: InputNorm::Rms(rms(format!("{p}attn_norm.weight"), hidden)),
+                        op: Operator::Attention(Box::new(Attention {
+                            heads,
+                            kv_heads,
+                            width: head_dim,
+                            query: QueryProjection::Full(WeightDescriptor::stored(
+                                format!("{p}attn_q.weight"),
+                                vec![heads * head_dim, hidden],
+                            )),
+                            query_keys: QueryKeys::Direct,
+                            gate: AttentionGate::None,
+                            query_norm: HeadNorm::None,
+                            history: vec![HistorySource::visible(HistoryRows::Own(
+                                RowProducer::Projected(ProjectedRows {
+                                    key: WeightDescriptor::stored(
+                                        format!("{p}attn_k.weight"),
+                                        vec![kv_heads * head_dim, hidden],
+                                    ),
+                                    value: ValueSource::Projected(WeightDescriptor::stored(
+                                        format!("{p}attn_v.weight"),
+                                        vec![kv_heads * head_dim, hidden],
+                                    )),
+                                    key_conv: None,
+                                    value_conv: None,
+                                    key_norm: HeadNorm::None,
+                                    value_norm: ValueNorm::None,
+                                    domain: TokenDomain::Token,
+                                    rounding: RowRounding::None,
+                                }),
+                            ))],
+                            rotary: Rotary::None,
+                            relative_bias: None,
+                            log_scale: None,
+                            scale: 1.0 / (head_dim as f64).sqrt(),
+                            media_rows: MediaRowAttention::Causal,
+                            sinks: AttentionSinks::None,
+                            output: OutputProjection::Full(WeightDescriptor::stored(
+                                format!("{p}attn_output.weight"),
+                                vec![hidden, heads * head_dim],
+                            )),
+                        })),
+                        post_conv: None,
+                        output: OutputForm::Residual,
+                    },
+                    Sublayer {
+                        input: InputNorm::Rms(rms(format!("{p}ffn_norm.weight"), hidden)),
+                        op: Operator::RoutedFfn(Box::new(RoutedFfn {
+                            experts,
+                            selected: selected_experts,
+                            intermediate: exp_inter,
+                            router: Router {
+                                weight: WeightDescriptor::stored(
+                                    format!("{p}ffn_gate_inp.weight"),
+                                    vec![experts, hidden],
+                                ),
+                                input: RouterInput::Operator,
+                                score: ScoreFunction::Softmax,
+                                selection: ExpertSelection::TopK { bias: None },
+                                media_bias: None,
+                                normalization: RouteNormalization::Sum,
+                                scale: 1.0,
+                            },
+                            expert_up: FeedForwardUp::Gated {
+                                activation: ActivationFunction::Silu,
+                                limit: None,
+                                gate: WeightDescriptor::stored(
+                                    format!("{p}ffn_gate_exps.weight"),
+                                    vec![experts, exp_inter, hidden],
+                                ),
+                                up: WeightDescriptor::stored(
+                                    format!("{p}ffn_up_exps.weight"),
+                                    vec![experts, exp_inter, hidden],
+                                ),
+                            },
+                            expert_down: WeightDescriptor::stored(
+                                format!("{p}ffn_down_exps.weight"),
+                                vec![experts, hidden, exp_inter],
+                            ),
+                            expert_scale: None,
+                            expert_output_norm: None,
+                            input_basis: None,
+                            latent: None,
+                            shared: None,
+                        })),
+                        post_conv: None,
+                        output: OutputForm::Residual,
+                    },
+                ],
+                transition: None,
+            });
+        }
+        let def = ModelDefinition {
+            family: FamilyId("pooled-streamed-test".into()),
+            artifact_identity: magnitude_executor::fixtures::tiny_definition().artifact_identity,
+            inputs: InputSemantics { coordinate_axes: 1 },
+            decoder: Decoder {
+                activation_dtype: ActivationDType::BF16,
+                hidden,
+                vocabulary: vocab,
+                context_limit: 8192,
+                residual: ResidualForm::Single,
+                entry: EntryForm {
+                    embedding: WeightDescriptor::stored(
+                        "token_embd.weight",
+                        vec![vocab, hidden],
+                    ),
+                    scale: EmbeddingScale::Unit,
+                    norm: None,
+                    per_layer: None,
+                },
+                blocks,
+                exit: ExitForm {
+                    norm: ExitNorm::Rms(rms("output_norm.weight".into(), hidden)),
+                    output: WeightDescriptor::stored("output.weight", vec![vocab, hidden]),
+                    softcap: None,
+                    unpadded_vocabulary: None,
+                },
+            },
+            head: None,
+            vision: None,
+            draft: None,
+        };
+        let pkg = magnitude_executor::fixtures::tiny_manifest(&def);
+        let policy = ModelPolicy::default().resolve(&def).unwrap();
+        let manifest = ExecutionManifest::new(
+            pkg,
+            def.clone(),
+            policy,
+            crate::options::standard_service_limits(),
+            ExecutionPath::Native,
+            DeviceRequest::Selector(gpu0.selector()),
+            Some(cache.path().to_owned()),
+            Some(cache.path().to_owned()),
+            ReleaseRate::of_machine(None),
+        )
+        .unwrap();
+        let resident = crate::planning::plan_resident(&manifest, &structure.selected).unwrap();
+        let forms = resident
+            .floor_forms(&def, manifest.model.weight_bound, |draft| {
+                StructuralCharge::of(&def, draft)
+                    .map(|charge| (charge, ()))
+                    .map_err(|error| {
+                        magnitude_executor::PlanError::ResourcePlanning(format!("{error:?}"))
+                    })
+            })
+            .unwrap();
+        let prepared =
+            magnitude_executor::assessment::prepare_execution_assessment(def, forms).unwrap();
+        let primary = prepared.primary();
+        let bank = primary
+            .draft
+            .load()
+            .expert_bank()
+            .expect("streamed_experts_definition plans with an ExpertBank");
+        let tier = 2048u32;
+        let pricing = structure.selected.graph_cost;
+        let charge = primary
+            .structure
+            .charge_at_context_with_pricing(prepared.definition(), u64::from(tier), &primary.draft, pricing)
+            .unwrap();
+        let total_weights = primary
+            .draft
+            .load()
+            .weight_placement()
+            .unwrap();
+        let total_stored = total_weights
+            .held
+            .saturating_add(total_weights.host)
+            .saturating_add(total_weights.streamed)
+            .saturating_add(total_weights.tables);
+
+        let (budget, per_rank_costs, links, interconnect) =
+            mesh_placement_context(&structure, &measurements).expect("mesh context");
+        let cost_refs: Vec<Option<&ExecutorCosts>> =
+            per_rank_costs.iter().map(|c| c.as_deref()).collect();
+        let mut model =
+            crate::planning::model_geometry_from_load(prepared.definition(), primary.draft.load());
+        if let Some(moe) = model.moe.as_mut() {
+            moe.streamed_experts = true;
+            moe.allow_streamed_experts = true;
+            moe.streamed_transfer_bytes_per_sec = 12e9;
+        }
+        let per_rank_overhead = charge
+            .device_overhead_bytes(&structure.topology, &structure.selected.info)
+            .unwrap_or(0);
+        let min_bank_floor = bank
+            .floor_allocation_bytes(&structure.topology, &structure.selected.info)
+            .unwrap_or(0);
+        let input = crate::planning::build_placement_input(crate::planning::PlacementInputParams {
+            selected: &structure.devices,
+            budget: &budget,
+            per_rank_overhead: &[per_rank_overhead; 2],
+            per_rank_costs: &cost_refs,
+            group_links: links,
+            model: model.clone(),
+            target_kv_budget_bytes: charge.state_bytes,
+            prefill_tokens: structure.service.prefill_tokens() as u64,
+            min_streamed_bank_bytes: Some(min_bank_floor),
+        });
+        let mut placement =
+            magnitude_cost_model::solve_placement(&input).expect("2-GPU streamed placement");
+        assert_eq!(placement.active_devices.len(), 2);
+        // Set a pronounced steady-state single/multi ratio (1.8x) so any double-counting
+        // or steady-state scaling of `floor_performance` is unmistakably exposed.
+        placement.break_even.single_gpu_decode_seconds = 0.090;
+        placement.break_even.multi_gpu_decode_seconds = 0.050;
+
+        let (fit, residency, summary) = build_pooled_streamed_mesh_fit(
+            &prepared,
+            tier,
+            &charge,
+            per_rank_overhead,
+            min_bank_floor,
+            total_stored,
+            bank,
+            &model,
+            &placement,
+            &budget,
+            &structure,
+            &measurements,
+            interconnect,
+            &[0, 1024],
+            1,
+            None,
+        )
+        .expect("build_pooled_streamed_mesh_fit");
+        assert_eq!(summary.gpu_count, 2);
+        let pooled_bank = fit.bank.clone().expect("pooled bank populated");
+        let (perf, floor_perf, shares) = match residency {
+            ModelResidency::Streamed {
+                performance,
+                floor_performance,
+                shares,
+            } => (performance, floor_performance, shares),
+            other => panic!("expected Streamed residency, got {other:?}"),
+        };
+
+        // Ground-truth single evaluation on `pooled_bank` with ZERO extra `factor` multiplier.
+        let request = AssessmentRequest {
+            context_limit: tier,
+            performance_depths: vec![0, 1024],
+            release: structure.release,
+            sequences: 1,
+        };
+        let held_steady = pooled_bank.held_slots_runtime(shares.slots(), pooled_bank.host_slots);
+        let held_floor = pooled_bank.held_slots_runtime(shares.floor(), pooled_bank.host_slots);
+        let (expected_perf, expected_floor) = streamed_performance_pair(
+            &measurements,
+            &prepared,
+            &pooled_bank,
+            &request,
+            |_depth| Ok(Some([held_steady.clone(), held_floor.clone()])),
+            None,
+        )
+        .expect("ground truth streamed_performance_pair");
+
+        let extract_tps = |p: &Performance| -> Vec<f64> {
+            match p {
+                Performance::Estimated(samples) => {
+                    assert!(!samples.is_empty(), "expected non-empty estimated samples");
+                    samples.iter().map(|s| s.tokens_per_second).collect()
+                }
+                other => panic!("expected Performance::Estimated, got {other:?}"),
+            }
+        };
+        let got_tps = extract_tps(&perf);
+        let exp_tps = extract_tps(&expected_perf);
+        let got_floor_tps = extract_tps(&floor_perf);
+        let exp_floor_tps = extract_tps(&expected_floor);
+
+        for (got, exp) in got_tps.iter().zip(&exp_tps) {
+            assert!(
+                (*got - *exp).abs() < 1e-9,
+                "build_pooled_streamed_mesh_fit double-counted steady speed: got={got}, expected={exp}"
+            );
+        }
+        for (got, exp) in got_floor_tps.iter().zip(&exp_floor_tps) {
+            assert!(
+                (*got - *exp).abs() < 1e-9,
+                "build_pooled_streamed_mesh_fit wrongly scaled floor_performance: got={got}, expected={exp}"
+            );
+        }
+
+        // 3. Verify `upgrade_streamed_fit_to_mesh` shares the exact same single-owner pricing
+        //    (no double-counting and unscaled `floor_performance`).
+        let mut upgraded_fit = ExecutionFit {
+            fit_context_tokens: tier,
+            domains: fit.domains.clone(),
+            breakdown: fit.breakdown,
+            placement: fit.placement,
+            bank: Some(bank.clone()),
+            short_context_resident: false,
+        };
+        let mut upgraded_residency = ModelResidency::Streamed {
+            performance: Performance::Pending,
+            floor_performance: Performance::Pending,
+            shares: ExpertShares::of(bank),
+        };
+        let upgrade_summary = upgrade_streamed_fit_to_mesh(
+            &prepared,
+            &mut upgraded_fit,
+            &mut upgraded_residency,
+            &structure,
+            &measurements,
+            &request,
+            None,
+        )
+        .expect("upgrade_streamed_fit_to_mesh");
+        assert_eq!(upgrade_summary.gpu_count, 2);
+        let upgraded_bank = upgraded_fit.bank.as_ref().expect("upgraded fit bank");
+        let (up_perf, up_floor_perf, up_shares) = match &upgraded_residency {
+            ModelResidency::Streamed {
+                performance,
+                floor_performance,
+                shares,
+            } => (performance, floor_performance, shares),
+            other => panic!("expected Streamed residency after upgrade, got {other:?}"),
+        };
+        let up_held_steady =
+            upgraded_bank.held_slots_runtime(up_shares.slots(), upgraded_bank.host_slots);
+        let up_held_floor =
+            upgraded_bank.held_slots_runtime(up_shares.floor(), upgraded_bank.host_slots);
+        let (exp_up_perf, exp_up_floor) = streamed_performance_pair(
+            &measurements,
+            &prepared,
+            upgraded_bank,
+            &request,
+            |_depth| Ok(Some([up_held_steady.clone(), up_held_floor.clone()])),
+            None,
+        )
+        .expect("ground truth upgrade streamed_performance_pair");
+        assert_eq!(extract_tps(up_perf), extract_tps(&exp_up_perf));
+        assert_eq!(extract_tps(up_floor_perf), extract_tps(&exp_up_floor));
+
+        // 4. Verify `scale_residency_speed` never scales `floor_performance`.
+        let before_floor = extract_tps(up_floor_perf);
+        let before_steady = extract_tps(up_perf);
+        scale_residency_speed(&mut upgraded_residency, 2.0);
+        if let ModelResidency::Streamed {
+            performance,
+            floor_performance,
+            ..
+        } = &upgraded_residency
+        {
+            assert_eq!(extract_tps(floor_performance), before_floor);
+            for (after, before) in extract_tps(performance).iter().zip(&before_steady) {
+                assert!((*after - 2.0 * *before).abs() < 1e-9);
+            }
+        }
     }
 }
