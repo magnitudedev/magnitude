@@ -1141,14 +1141,22 @@ fn classify_domain_error(error: DomainError) -> RequestError {
     }
 }
 
-/// A request's refusal where nothing of ours is left to free for it: its
-/// state short (as it opens, or grows ahead of a step), it alone needs
-/// more than the load can ever give it
-/// ([`RequestError::ContextExceedsMemory`]).
+/// A request's refusal where nothing of ours is left to free for it: if its
+/// state exceeded the store's structural capacity (`min(capacity, user_cap)`)
+/// even alone with all reclaimable cache freed, it fails with permanent
+/// [`RequestError::ContextExceedsMemory`] (HTTP 400); if it fits structurally
+/// and was only pinched by transient live OS memory pressure, it falls through
+/// to [`classify_domain_error`] -> retryable `InsufficientMemory` (HTTP 503)
+/// (#620).
 fn refused_alone(error: DomainError) -> RequestError {
     match error {
-        DomainError::Capacity(magnitude_executor::CapacityError { resource: ResourceKind::RequestState, required, available, .. }) => {
-            RequestError::ContextExceedsMemory { required, available }
+        DomainError::Capacity(ref cap)
+            if cap.resource == ResourceKind::RequestState && cap.is_structural() =>
+        {
+            RequestError::ContextExceedsMemory {
+                required: cap.required,
+                available: cap.available,
+            }
         }
         error => classify_domain_error(error),
     }
@@ -2916,6 +2924,7 @@ trait MemoryStep: MemoryHost + Sized {
         mut excluded: impl FnMut(&Self) -> &'static [CacheKind],
         exhausted: &mut BTreeSet<magnitude_executor::memory::ledger::EntryId>,
     ) -> Result<ReliefStep, RequestError> {
+        let mut any_pending = false;
         loop {
             match self.follow_yields(bindings)? {
                 Yielded::Released { .. } => return Ok(ReliefStep::Retry),
@@ -2950,28 +2959,31 @@ trait MemoryStep: MemoryHost + Sized {
                 false => Relief::CacheOnly,
             };
             let Some(plan) = self.domain().plan_relief_excluding(capacity.resource, lacks, allow, exhausted) else {
-                return Ok(ReliefStep::Exhausted);
+                return Ok(if any_pending { ReliefStep::Pending } else { ReliefStep::Exhausted });
             };
             self.sync_pinned_prefixes();
             let owed = self.domain().execute_relief(plan);
+            any_pending |= owed.pending;
             let newly_exhausted = owed.exhausted.iter().fold(false, |any, &id| exhausted.insert(id) || any);
             if !owed.preempt.is_empty() {
                 self.preempt(&owed.preempt)?;
             }
             // Retry when physical memory was freed synchronously
             // (reclaimed cache or preempted requests) or by
-            // `follow_yields`. If only logical/deferred cache
-            // was drained from the ledger without freeing
-            // physical memory, or a reclaimer reported
-            // `AtFloor`, loop to plan relief from the
-            // remaining cache tiers (e.g. `CacheKind::Bank`)
-            // before giving up.
+            // `follow_yields`. If a backed reclaimer reported `Pending`
+            // (busy with a flight/gap), wait via `ReliefStep::Pending`
+            // rather than falsely exhausting relief (#620). If only
+            // logical/deferred cache was drained from the ledger without
+            // freeing physical memory, or a reclaimer reported `AtFloor`,
+            // loop to plan relief from the remaining cache tiers (e.g.
+            // `CacheKind::Bank`) before giving up.
             match self.follow_yields(bindings)? {
                 Yielded::Released { .. } => return Ok(ReliefStep::Retry),
                 Yielded::Pending => return Ok(ReliefStep::Pending),
                 Yielded::Nothing => match owed.reclaimed > 0 || !owed.preempt.is_empty() {
                     true => return Ok(ReliefStep::Retry),
                     false if owed.yielded > 0 || newly_exhausted => continue,
+                    false if any_pending => return Ok(ReliefStep::Pending),
                     false => return Ok(ReliefStep::Exhausted),
                 },
             }
@@ -5975,11 +5987,11 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
         assert!(one_req_need > tiny_required, "test requires over > required");
 
         // Case A: `over` exceeds `required` and is coverable by evicting `ids[2]`.
-        let coverable = magnitude_executor::memory::ledger::Short {
-            store: store.clone(),
-            required: tiny_required,
-            over: one_req_need,
-        };
+        let coverable = magnitude_executor::memory::ledger::Short::new(
+            store.clone(),
+            tiny_required,
+            one_req_need,
+        );
         let cap_a = magnitude_executor::CapacityError::from_short(resource, &coverable);
         assert_eq!(cap_a.available, 0);
         assert_eq!(cap_a.lacks(), one_req_need);
@@ -5997,11 +6009,11 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
         // alone would be covered by evicting `ids[1]`. Relief must NOT partially
         // evict `ids[1]` for nothing.
         let huge_over = 4_511_149_824u64;
-        let uncoverable = magnitude_executor::memory::ledger::Short {
+        let uncoverable = magnitude_executor::memory::ledger::Short::new(
             store,
-            required: tiny_required,
-            over: huge_over,
-        };
+            tiny_required,
+            huge_over,
+        );
         let cap_b = magnitude_executor::CapacityError::from_short(resource, &uncoverable);
         assert_eq!(cap_b.available, 0);
         assert_eq!(cap_b.lacks(), huge_over);
@@ -6047,6 +6059,59 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
             assert!(!result.pending);
             assert!(matches!(result.current, Err(DomainError::Capacity(err)) if err.resource == resource));
         }
+    }
+
+    #[test]
+    fn issue_620_refused_alone_distinguishes_structural_context_exceeds_from_live_shortage() {
+        let (domain, bindings) = fixtures::fixture(None);
+        let owner = Owner::new(domain, bindings, limits(), Arc::new(NoWakes)).unwrap();
+        let store = owner
+            .service
+            .domain
+            .plan_relief(ResourceKind::RequestState, 0, Relief::CacheOnly)
+            .expect("0-byte relief plan carries the device store identity")
+            .store();
+
+        let structural_short = magnitude_executor::memory::ledger::Short {
+            store: store.clone(),
+            required: 600_000_000,
+            over: 300_000_000,
+            scope: Some(magnitude_executor::memory::ledger::RefusalScope::Structural {
+                available: 400_000_000,
+            }),
+        };
+        let structural_err = DomainError::Capacity(magnitude_executor::CapacityError::from_short(
+            ResourceKind::RequestState,
+            &structural_short,
+        ));
+        assert_eq!(
+            refused_alone(structural_err),
+            RequestError::ContextExceedsMemory {
+                required: 600_000_000,
+                available: 400_000_000,
+            }
+        );
+
+        let live_short = magnitude_executor::memory::ledger::Short {
+            store,
+            required: 600_000_000,
+            over: 40_000_000,
+            scope: Some(magnitude_executor::memory::ledger::RefusalScope::Live {
+                available: 560_000_000,
+            }),
+        };
+        let live_err = DomainError::Capacity(magnitude_executor::CapacityError::from_short(
+            ResourceKind::RequestState,
+            &live_short,
+        ));
+        assert_eq!(
+            refused_alone(live_err),
+            RequestError::Capacity(ServiceCapacityError {
+                resource: CapacityResource::Execution(ResourceKind::RequestState),
+                required: 600_000_000,
+                available: 560_000_000,
+            })
+        );
     }
 
     /// A drafting load whose drafter was released with nothing resident

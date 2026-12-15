@@ -2289,9 +2289,23 @@ impl ExpertBank {
                 // Compiler Invariant #1 & #2: synchronous bank reclaim calls
                 // `hold_traffic()` + `wait_traffic_quiet()`, which requires
                 // `steps_idle()`. If a flight is active on the owner thread,
-                // waiting would self-deadlock: refuse synchronously (`AtFloor`).
+                // report `Pending` when slots above floor exist so callers wait
+                // for the flight boundary instead of falsely treating busy
+                // reclaimable cache as `AtFloor` (#620).
                 if !self.watcher.shared().steps_idle() {
-                    return Ok(ShrinkOutcome::Reclaimed(ReclaimOutcome::AtFloor));
+                    let has_reclaimable = match tier {
+                        BankTier::Bank => {
+                            self.commitment().slots.load(Ordering::Acquire) > self.counts.floor()
+                        }
+                        BankTier::Host => self
+                            .host()
+                            .is_some_and(|h| h.commitment.slots.load(Ordering::Acquire) > 0),
+                    };
+                    return Ok(ShrinkOutcome::Reclaimed(if has_reclaimable {
+                        ReclaimOutcome::Pending
+                    } else {
+                        ReclaimOutcome::AtFloor
+                    }));
                 }
 
                 let _reclaim_lock = reclaim_lock.lock().expect("bank reclaim");

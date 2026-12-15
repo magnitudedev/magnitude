@@ -533,6 +533,14 @@ impl Estimate {
         self.read.capacity
     }
 
+    /// Structural ceiling for this process beside nothing else:
+    /// `min(capacity, user_cap)`.
+    pub fn structural_budget(&self) -> u64 {
+        self.read
+            .user_cap
+            .map_or(self.read.capacity, |cap| self.read.capacity.min(cap))
+    }
+
     /// Total physical bytes of the store (`Reading::total`), without applying
     /// a GPU wired ceiling, bounded by any configured `user_cap`. On unified
     /// Metal (`HostGrant::Wired`), this bounds wired allocations plus unwired

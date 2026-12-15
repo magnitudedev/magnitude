@@ -795,7 +795,7 @@ fn a_claim_takes_cache_and_is_refused_only_past_the_budget() {
     // The free 4 GB lie in the guarantee: 10 GB of the bank's.
     assert!(snapshot.guarantee() >= 4 * GB, "others' rise holds the free room: {}", snapshot.guarantee());
     assert_eq!(snapshot.cache(), 10 * GB);
-    let short = Short { store: ledger.store(), required: 15 * GB, over: GB };
+    let short = Short::new(ledger.store(), 15 * GB, GB);
     assert_eq!(ledger.covers(None, 15 * GB), Err(short.clone()));
     assert!(matches!(held(&ledger, 15 * GB), Err(refused) if refused == short));
 }
@@ -1129,7 +1129,7 @@ fn a_loads_allocation_is_admitted_or_short_by_its_figures() {
     let claim = |demand| ledgers.changes().change(|keeping| ledgers.claim(&keeping.claims(), &device, CommittedKind::Load, demand));
     assert!(claim(demand).is_ok());
     let more = crate::memory::ClaimDemand { device: 5 * GB, ..demand };
-    assert_eq!(claim(more).err(), Some(Short { store, required: 5 * GB, over: GB }));
+    assert_eq!(claim(more).err(), Some(Short::new(store, 5 * GB, GB)));
 }
 
 /// A claim in a store never read is an invariant violation: a load's
@@ -1867,7 +1867,7 @@ fn the_m4_pros_recorded_sample_prices_the_wired_grant() {
     let past = 1;
     assert_eq!(
         ledger.change(|keeping| ledger.claim_at(&keeping.claims(), Some(held), CommittedKind::Load, past)).err(),
-        Some(Short { store: ledger.store(), required: past, over: 1 }),
+        Some(Short::new(ledger.store(), past, 1)),
         "one byte past it is refused"
     );
 }
@@ -6413,4 +6413,123 @@ fn releasable_state_spare_and_prefix_unlocked_spare_conserve_state_pool_blocks()
         drop(backed_prefix);
         drop(bank);
     });
+}
+
+/// Regression for #620 (Symptom B):
+/// 1. Mandatory request-state reservation (`reserve` / `extend` via `reclaim_and_draw`)
+///    must NOT be blocked by transient `others` jitter (`guarantee`) or an elastic-cache
+///    `Boundary::cap`.
+/// 2. When a request-state reservation genuinely exceeds `min(capacity, user_cap)` even
+///    with all reclaimable valued cache freed, `Short::scope` reports
+///    `RefusalScope::Structural { available }` including reclaimable cache, and
+///    `CapacityError::from_short` marks `is_structural() == true`.
+/// 3. When a request-state reservation fits structurally under `min(capacity, user_cap)`
+///    but is pinched by live OS supply (`others`), `Short::scope` reports
+///    `RefusalScope::Live { available }` (`is_structural() == false`).
+#[test]
+fn issue_620_reserve_bypasses_guarantee_and_cap_and_classifies_structural_vs_live() {
+    let (_scope, ledger, _pool) = host();
+    let mut clock = Clock::new();
+    let page = page_rows();
+    let page_bytes = shape().state_bytes(page);
+
+    // 64 GB host with 8 GB user_cap (`structural_budget = 8 GB`):
+    let total = 64 * GB;
+    let user_cap = 8 * GB;
+    let mut sample_at = |supply: u64, harm_machine: u64, cap_user: Option<u64>| {
+        let at = clock.next();
+        let r = Reading::host(&seismic::HostSample {
+            at,
+            page_bytes: 4096,
+            total,
+            supply: seismic::Supply {
+                free_beyond_target: i64::try_from(supply).unwrap(),
+                clean_cache: 0,
+                cold_reclaimable: 0,
+            },
+            reclaim_band: 0,
+            counted: seismic::Counted { at, lag: Duration::ZERO },
+            cold: seismic::ColdPages { machine: 4 * GB, own: Some(0) },
+            evicted_anon: 0,
+            swap_used: 0,
+            own_reclaimed: None,
+            wired: None,
+            harm: Some(seismic::Harm { machine: harm_machine, own: 0 }),
+            pressure: None,
+            psi_stall_us: None,
+            lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
+            user_reserve: 0,
+            user_cap: cap_user,
+        });
+        ledger.read(ledger.sampled(at), r);
+    };
+
+    // Baseline: 20 GB free -> live_budget = min(20 GB, 8 GB) = 8 GB.
+    sample_at(20 * GB, 0, Some(user_cap));
+    let _weights = commit(&ledger, 5 * GB);
+    let request_slot = slot(&ledger, 1); // 1 page in RequestSlot
+    // Hold 2 GB of valued Bank cache -> held = 5 GB + 1 page + 2 GB (~7 GB).
+    let _bank = ledger.cached(CacheKind::Bank, 2 * GB).expect("bank cache fits");
+    // Establish a clean post-allocation shown reading so the next external drop
+    // is judged as a competing `others` rise (`guarantee > 0`).
+    sample_at(15 * GB, 0, Some(user_cap));
+
+    // 1. Trigger a transient `others` rise (`guarantee = 1.5 GB` > free room ~1 GB).
+    sample_at(13 * GB + 500_000_000, 0, Some(user_cap));
+    let est = ledger.estimate();
+    assert!(est.guarantee() >= GB, "transient others rise produced non-zero guarantee: {}", est.guarantee());
+    assert!(est.budget() == user_cap, "live budget is still 8 GB");
+
+    // Request needing 2 pages (~1 page past RequestSlot) fits inside free room (~1 GB)
+    // and MUST succeed despite `guarantee > free`.
+    let req_ok = ledger
+        .change(|keeping| ledger.reserve(&keeping.claims(), &request_slot, RequestId(1), 2 * page))
+        .expect("mandatory request state must not be refused by transient guarantee");
+    drop(req_ok);
+
+    // 2. Structural overflow: ask for 4 GB of state (exceeds 8 GB user_cap - 5 GB committed = 3 GB,
+    //    even if the 2 GB Bank cache were completely freed).
+    let structural_pages = (4 * GB).div_ceil(page_bytes);
+    let structural_err = match ledger.change(|keeping| {
+        ledger.reserve(&keeping.claims(), &request_slot, RequestId(2), structural_pages * page)
+    }) {
+        Ok(_) => panic!("4 GB state past 8 GB cap with 5 GB committed is structurally impossible"),
+        Err(err) => err,
+    };
+    let expected_structural_avail = user_cap - 5 * GB;
+    match structural_err.scope {
+        Some(super::RefusalScope::Structural { available }) => {
+            assert_eq!(
+                available, expected_structural_avail,
+                "structural available must include the 2 GB reclaimable Bank cache"
+            );
+        }
+        other => panic!("expected RefusalScope::Structural, got {other:?}"),
+    }
+    let cap_structural = crate::CapacityError::from_short(crate::ResourceKind::RequestState, &structural_err);
+    assert!(cap_structural.is_structural());
+    assert_eq!(cap_structural.available, expected_structural_avail);
+
+    // 3. Transient live OS pinch: live supply drops to 500 MB free (`in_use + supply = 5.5 GB < 8 GB user_cap`),
+    //    request asks for 1 GB (fits structurally inside 3 GB, fails live supply 5.5 - 5 = 0.5 GB).
+    drop(_bank);
+    sample_at(500_000_000, 0, Some(user_cap));
+    let live_pages = GB.div_ceil(page_bytes);
+    let live_err = match ledger.change(|keeping| {
+        ledger.reserve(&keeping.claims(), &request_slot, RequestId(3), live_pages * page)
+    }) {
+        Ok(_) => panic!("1 GB state fails when live supply only leaves 500 MB above 5 GB committed"),
+        Err(err) => err,
+    };
+    match live_err.scope {
+        Some(super::RefusalScope::Live { available }) => {
+            assert!(
+                available >= 490_000_000 && available <= 510_000_000,
+                "live available should reflect ~500 MB live room, got {available}"
+            );
+        }
+        other => panic!("expected RefusalScope::Live, got {other:?}"),
+    }
+    let cap_live = crate::CapacityError::from_short(crate::ResourceKind::RequestState, &live_err);
+    assert!(!cap_live.is_structural(), "transient live pinch must NOT be marked structural");
 }

@@ -5102,7 +5102,7 @@ fn domain_refused(error: magnitude_executor::DomainError, ledgers: &DeviceLedger
         DomainError::Capacity(error) => match store(error.resource) {
             Some(store) => refused(
                 "the executor domain",
-                Short { store, required: error.required, over: error.lacks() },
+                Short::new(store, error.required, error.lacks()),
                 ledgers,
             ),
             None => internal(format!("the executor domain: {error}")),

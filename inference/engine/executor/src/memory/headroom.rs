@@ -282,6 +282,26 @@ pub(crate) fn unwired_uma_os_reserve(os_ram: u64) -> u64 {
     (os_ram / 8).clamp(2 * GIB, 8 * GIB).min(os_ram / 4)
 }
 
+/// Static usable ceiling of OS-managed host RAM (`os_ram`) after preserving
+/// baseline OS working-set headroom ([`unwired_uma_os_reserve`]), avoiding
+/// double-reserving when `host_user_reserve > 0` and clamping by `user_cap`.
+///
+/// Shared by unwired UMA (`UnwiredUnified`) and macOS wired unified Metal
+/// (`WiredUnified` `unified_host_ram`) under `FitMode::Stable` so static
+/// assessment never budgets combined `device + host` footprint into RAM the OS
+/// itself requires (#620).
+pub(crate) fn static_os_ram_usable(
+    os_ram: u64,
+    host_user_reserve: u64,
+    user_cap: Option<u64>,
+) -> u64 {
+    let raw_os_ram = os_ram.saturating_add(host_user_reserve);
+    let remaining_os_reserve =
+        unwired_uma_os_reserve(raw_os_ram).saturating_sub(host_user_reserve);
+    let os_usable = os_ram.saturating_sub(remaining_os_reserve);
+    user_cap.map_or(os_usable, |cap| os_usable.min(cap))
+}
+
 /// Driver/compaction headroom reserved below `budget()` on unified GPU host
 /// stores without a wired ceiling (`HostGrant::Limit` / `HostGrant::Budget` on
 /// Linux/Windows UMA), derived directly from OS watermark state:
@@ -810,10 +830,7 @@ impl StoreReservePolicy {
                 }
             }
             StoreReserveKind::UnwiredUnified { .. } => {
-                let raw_os_ram = os_ram.saturating_add(host_user_reserve);
-                let remaining_os_reserve =
-                    unwired_uma_os_reserve(raw_os_ram).saturating_sub(host_user_reserve);
-                let os_usable = os_ram.saturating_sub(remaining_os_reserve);
+                let os_usable = static_os_ram_usable(os_ram, host_user_reserve, None);
                 let host_ceiling = dedicated.saturating_add(os_usable);
                 stable_bytes.min(host_ceiling)
             }

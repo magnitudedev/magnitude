@@ -16,7 +16,8 @@
 use super::{AssessmentFit, AssessmentFitVerdict, AssessmentMemoryCharge, ExecutionPlanDraft, PlannedDevice, StoreDemands};
 use crate::assessment::DomainFit;
 use crate::memory::headroom::{
-    discrete_host_aperture, discrete_host_aperture_static, StoreHeadroomInput, StoreReservePolicy,
+    discrete_host_aperture, discrete_host_aperture_static, static_os_ram_usable,
+    StoreHeadroomInput, StoreReservePolicy,
 };
 use crate::memory::ledger::{DeviceLedgers, DeviceReading};
 use crate::platform::{DomainRole, Fit, FitMode, SelectedDevice, is_unified_host};
@@ -665,14 +666,27 @@ impl MemoryBudget {
         };
         let unified_host_ram = if device_policy.is_wired_unified() {
             let host_fit = host_fit_opt.expect("invariant violated: wired unified has host_fit");
-            let host_available = match mode {
-                FitMode::Stable => host_fit.capacity_bytes,
-                FitMode::Live => host_fit.headroom_bytes,
+            // Reserve baseline OS working-set headroom in static sizing so
+            // Auto (`user_cap = None`) never budgets `device + host` up to
+            // 100% of physical RAM on macOS (#620), while preserving the
+            // `available == capacity` invariant for `MemoryBudget::stable`.
+            let stable_usable = static_os_ram_usable(
+                status.sample.host.total,
+                status.sample.host.user_reserve,
+                status.sample.host.user_cap,
+            )
+            .min(host_fit.capacity_bytes);
+            let (host_capacity, host_available) = match mode {
+                FitMode::Stable => (stable_usable, stable_usable),
+                FitMode::Live => (
+                    stable_usable.max(host_fit.headroom_bytes),
+                    host_fit.headroom_bytes,
+                ),
             };
             Some(StoreBudget {
                 store: Some(host_ram),
                 role: DomainRole::Allocation,
-                capacity: host_fit.capacity_bytes,
+                capacity: host_capacity,
                 available: host_available,
             })
         } else {
@@ -2525,5 +2539,84 @@ mod elastic_bank_budget_tests {
         assert_eq!(limited_r.total(), 20 * GIB);
         assert_eq!(limited_r.capacity(), 12 * GIB);
         assert_eq!(limited_r.supply().total(), 14 * GIB);
+    }
+
+    /// Regression for #620 (Symptom A): on wired unified Metal (`HostGrant::Wired`),
+    /// `MemoryBudget::stable` reserves baseline OS working-set headroom from
+    /// `unified_host_ram` when `user_cap = None` (Auto) instead of crediting 100% of
+    /// physical RAM, while preserving `available == capacity` (`!live_below_capacity()`)
+    /// and respecting explicit `user_cap` without double-reserving.
+    #[test]
+    fn wired_unified_stable_budget_reserves_os_working_set_headroom_and_clamps_user_cap() {
+        const GIB: u64 = 1 << 30;
+        let now = std::time::Instant::now();
+        let m4 = seismic::fixtures::recorded::m4_pro();
+        let exec = m4
+            .executors()
+            .iter()
+            .find(|e| e.backend() == BackendName::Metal)
+            .expect("M4 Pro Metal");
+        let make_status = |ram: u64, user_cap: Option<u64>| seismic::Status {
+            sample: seismic::Sample {
+                taken: std::time::SystemTime::UNIX_EPOCH,
+                host: seismic::HostSample {
+                    at: now,
+                    page_bytes: 16_384,
+                    total: ram,
+                    supply: seismic::Supply {
+                        free_beyond_target: i64::try_from(ram / 2).unwrap(),
+                        clean_cache: 0,
+                        cold_reclaimable: 0,
+                    },
+                    reclaim_band: 256 << 20,
+                    counted: seismic::Counted {
+                        at: now,
+                        lag: std::time::Duration::ZERO,
+                    },
+                    cold: seismic::ColdPages::default(),
+                    evicted_anon: 0,
+                    swap_used: 0,
+                    own_reclaimed: None,
+                    wired: Some(seismic::WiredFigures {
+                        limit: seismic::WiredLimit::OsDefault,
+                        wire_count: 0,
+                        at: now,
+                    }),
+                    harm: None,
+                    pressure: None,
+                    psi_stall_us: None,
+                    lag: seismic::Lag {
+                        release: std::time::Duration::ZERO,
+                        growth: std::time::Duration::ZERO,
+                    },
+                    user_reserve: 0,
+                    user_cap,
+                },
+                volumes: Vec::new(),
+                executors: vec![exec.id()],
+                grants: Vec::new(),
+                memory_limits: seismic::MemoryLimits::default(),
+            },
+            runtime: seismic::RuntimeStatus::default(),
+        };
+
+        for (ram_gb, expected_reserve_gb) in [(16u64, 2u64), (32, 4), (48, 6)] {
+            let ram = ram_gb * GIB;
+            let auto_budget = MemoryBudget::stable(&m4, exec, &make_status(ram, None)).unwrap();
+            let ram_budget = auto_budget.unified_host_ram.expect("wired unified host ram");
+            assert_eq!(ram_budget.available, (ram_gb - expected_reserve_gb) * GIB);
+            assert_eq!(ram_budget.capacity, ram_budget.available);
+            assert!(
+                !auto_budget.live_below_capacity(),
+                "FitMode::Stable must keep available == capacity"
+            );
+
+            let capped =
+                MemoryBudget::stable(&m4, exec, &make_status(ram, Some(8 * GIB))).unwrap();
+            let capped_ram = capped.unified_host_ram.expect("wired unified host ram");
+            assert_eq!(capped_ram.available, 8 * GIB);
+            assert_eq!(capped_ram.capacity, 8 * GIB);
+            assert!(!capped.live_below_capacity());
+        }
     }
 }

@@ -215,6 +215,10 @@ pub struct CapacityError {
     /// buffer OOM), this is `1` so ledger relief always reclaims at least one
     /// cache entry or request instead of planning a vacuous 0-byte no-op.
     shortfall: u64,
+    /// True iff a request-state refusal exceeded the store's structural ceiling
+    /// (`min(capacity, user_cap)`) even alone with all reclaimable cache freed,
+    /// rather than a transient live OS supply shortfall (#620).
+    structural: bool,
 }
 
 impl CapacityError {
@@ -230,6 +234,7 @@ impl CapacityError {
             required: 0,
             available: 0,
             shortfall: 1,
+            structural: false,
         }
     }
 
@@ -249,21 +254,40 @@ impl CapacityError {
             required,
             available,
             shortfall: required.saturating_sub(available),
+            structural: false,
         }
     }
 
     /// A capacity deficit from a ledger [`Short`](crate::memory::ledger::Short):
     /// preserves the full `short.over` shortfall (which may exceed
     /// `short.required` when the store is already over budget or boundary cap)
-    /// while reporting `available = short.available()` without underflow.
+    /// while reporting accurate available room (including reclaimable cache
+    /// when `short.scope` is populated) and preserving whether the refusal is
+    /// structural or transient live OS pressure (#620).
     pub fn from_short(resource: ResourceKind, short: &crate::memory::ledger::Short) -> Self {
-        let available = short.available();
+        let (raw_available, structural) = match short.scope {
+            Some(crate::memory::ledger::RefusalScope::Structural { available }) => (available, true),
+            Some(crate::memory::ledger::RefusalScope::Live { available }) => (available, false),
+            None => (short.available(), false),
+        };
+        let available = if short.required > 0 && raw_available >= short.required {
+            short.available().min(short.required.saturating_sub(1))
+        } else {
+            raw_available
+        };
         Self {
             resource,
             required: short.required,
             available,
-            shortfall: short.over.max(short.required.saturating_sub(available)).max(1),
+            shortfall: short.over.max(short.required.saturating_sub(short.available())).max(1),
+            structural,
         }
+    }
+
+    /// Whether this capacity refusal exceeded the store's structural ceiling
+    /// (`min(capacity, user_cap)`) even alone with all reclaimable cache freed.
+    pub fn is_structural(&self) -> bool {
+        self.structural
     }
 
     /// Whether the refusal carried no exact byte/unit count from the driver.
