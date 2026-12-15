@@ -226,6 +226,7 @@ fn contract_progress(progress: EngineMeasurementProgress) -> MeasurementProgress
 /// What a job's reader passes on, in order: its opening of the device, then each point it
 /// attempts and each record it stores, then the outcome.
 pub enum JobFrame {
+    Probed,
     Opened,
     Progress(EngineMeasurementProgress),
     Attempting(PointKey),
@@ -358,6 +359,7 @@ impl MeasuredMachine for ServiceMachine {
             let outcome = measure_worker(transport, request, |event| {
                 let _ = frames.blocking_send(match event {
                     MeasureEvent::Attempting(key) => JobFrame::Attempting(key),
+                    MeasureEvent::Probed => JobFrame::Probed,
                     MeasureEvent::Opened => JobFrame::Opened,
                     MeasureEvent::Progress(progress) => JobFrame::Progress(progress),
                     MeasureEvent::Recorded(key, record) => JobFrame::Recorded(key, record),
@@ -627,7 +629,7 @@ async fn run<M: MeasuredMachine>(
             }
             // The room was the model's again as the hold ended, and what the job stored prices its
             // experts, read from what is stored, measuring nothing.
-            let JobEnd { outcome, recorded, opened } = end;
+            let JobEnd { outcome, recorded, probed, opened } = end;
             if let (Some(resident), true) = (&beside, recorded > 0) {
                 resident.reprice();
             }
@@ -704,7 +706,7 @@ async fn run<M: MeasuredMachine>(
                     true
                 }
             };
-            let progressed = recorded > 0 && !failed;
+            let progressed = (recorded > 0 || probed > 0) && !failed;
             let prev_stage = stage;
             let stored = read_stored(&machine).await;
             stage = stored.stage();
@@ -788,6 +790,7 @@ fn retrying<S: StoredRecords>(status: &watch::Sender<MeasurementStatus<S>>, dela
 struct JobEnd {
     outcome: JobOutcome,
     recorded: usize,
+    probed: usize,
     opened: bool,
 }
 
@@ -921,6 +924,7 @@ async fn run_job<M: MeasuredMachine>(
             JobEnd {
                 outcome: JobOutcome::Shutdown,
                 recorded: 0,
+                probed: 0,
                 opened: false,
             },
             None,
@@ -940,7 +944,7 @@ async fn run_job<M: MeasuredMachine>(
         Ok(started) => started,
         Err(error) => {
             let outcome = JobOutcome::Unstarted(format!("{error:#}"));
-            return (JobEnd { outcome, recorded: 0, opened: false }, None, None);
+            return (JobEnd { outcome, recorded: 0, probed: 0, opened: false }, None, None);
         }
     };
     // Beside an idle resident model, the room it made is credited by the job's footprint.
@@ -956,6 +960,8 @@ async fn run_job<M: MeasuredMachine>(
     let mut opened = false;
     // The records the job reported storing.
     let mut recorded = 0;
+    // Device-property probe completions reported by the job.
+    let mut probed = 0;
     let outcome = loop {
         tokio::select! {
             frame = frames.recv() => {
@@ -970,6 +976,9 @@ async fn run_job<M: MeasuredMachine>(
                         );
                         active_point = Some(key.clone());
                         attempted.push(key);
+                    }
+                    Some(JobFrame::Probed) => {
+                        probed += 1;
                     }
                     Some(JobFrame::Opened) => {
                         tracing::info!(
@@ -1031,7 +1040,7 @@ async fn run_job<M: MeasuredMachine>(
         Ok(Err(_)) | Err(Killed::Hung | Killed::Shutdown) => true,
         Err(Killed::Preempted) => false,
     };
-    if recorded > 0 && !job_failed {
+    if (recorded > 0 || probed > 0) && !job_failed {
         exclusive.progressed();
     }
     let mut retiring = (process, exclusive);
@@ -1081,6 +1090,7 @@ async fn run_job<M: MeasuredMachine>(
                 JobEnd {
                     outcome: JobOutcome::Ended(outcome),
                     recorded,
+                    probed,
                     opened,
                 },
                 None,
@@ -1097,6 +1107,7 @@ async fn run_job<M: MeasuredMachine>(
                 active_point = Some(key.clone());
                 attempted.push(key);
             }
+            JobFrame::Probed => probed += 1,
             JobFrame::Opened => opened = true,
             JobFrame::Recorded(key, record) => {
                 recorded += 1;
@@ -1142,6 +1153,7 @@ async fn run_job<M: MeasuredMachine>(
         JobEnd {
             outcome,
             recorded,
+            probed,
             opened,
         },
         released.then_some((job, attempted)),
@@ -2501,5 +2513,50 @@ mod tests {
         );
         assert!(gc_rx.has_changed().unwrap());
         assert_eq!(gc_rx.borrow_and_update().measurements.version, 3);
+    }
+
+    /// On a probe-revision upgrade (`records/` already cached, only backend probes
+    /// unrun), a job that emits `JobFrame::Probed` with zero `Recorded` points
+    /// counts as progress: a partial probe job advances to the next job immediately
+    /// without retry backoff, and once all probes are stored the loop settles cleanly.
+    #[tokio::test(start_paused = true)]
+    async fn probe_only_upgrade_job_progresses_without_backoff() {
+        let (partial, _, _p1) = job(vec![
+            JobFrame::Probed,
+            JobFrame::Finished(Ok(vec![MeasureFailure::Probe {
+                reason: "probe `wide_accumulators` was not started before the job's deadline".into(),
+            }])),
+        ]);
+        let (final_probe, _, _p2) = job(vec![
+            JobFrame::Probed,
+            JobFrame::Finished(Ok(Vec::new())),
+        ]);
+        // Start in `Refining` (cached costs + unrun probes), stay `Refining` after
+        // the partial probe job, then become `COMPLETE` (`Settled`) after the second job.
+        let machine = ScriptedMachine::new(
+            vec![partial, final_probe],
+            vec![REFINING, COMPLETE],
+        );
+        let (shutdown_tx, shutdown) = watch::channel(false);
+        let (mut status, owner) = start(
+            machine.clone(),
+            REFINING,
+            DeviceLock::default(),
+            settled(),
+            shutdown,
+        );
+        let began = tokio::time::Instant::now();
+        status
+            .wait_for(|status| status.measurements.stage() == Stage::Settled)
+            .await
+            .unwrap();
+        assert_eq!(machine.started.load(Ordering::SeqCst), 2);
+        assert!(
+            began.elapsed() < FIRST_RETRY,
+            "partial probe-only job must progress without retry backoff, elapsed={:?}",
+            began.elapsed()
+        );
+        shutdown_tx.send_replace(true);
+        owner.ended().await;
     }
 }

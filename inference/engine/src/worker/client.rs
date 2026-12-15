@@ -495,6 +495,7 @@ impl State {
             | WorkerMessage::Unprepared
             | WorkerMessage::LoadFailed { .. } => return Err("load message after readiness".into()),
             WorkerMessage::Attempting { .. }
+            | WorkerMessage::Probed
             | WorkerMessage::Opened
             | WorkerMessage::MeasureProgress { .. }
             | WorkerMessage::Recorded { .. }

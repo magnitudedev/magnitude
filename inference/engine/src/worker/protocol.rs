@@ -262,6 +262,8 @@ pub enum WorkerMessage {
     Attempting {
         key: PointKey,
     },
+    /// A `Measure` stored one or more device-property probe results.
+    Probed,
     /// A `Measure` opened its device.
     Opened,
     /// Standing benchmark progress updated.

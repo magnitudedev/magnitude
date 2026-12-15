@@ -339,6 +339,7 @@ fn bounded_job(time: Duration, executor: ExecutorSelector, scope: Job) -> Result
     let mut recorded = false;
     let hung = loop {
         match heard.recv_timeout(hang_silence(opened)) {
+            Ok(MeasureEvent::Probed) => recorded = true,
             Ok(MeasureEvent::Opened) => opened = true,
             Ok(MeasureEvent::Recorded(key, record)) => {
                 recorded = true;

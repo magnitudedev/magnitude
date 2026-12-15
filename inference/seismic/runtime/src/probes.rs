@@ -137,6 +137,32 @@ pub(crate) fn stored<P: Probes>(store: &dyn ArtifactStore, identity: &Identity, 
     }
 }
 
+/// Whether `store` lacks any device-property probe result declared by `info`'s
+/// backend at its current probe revision (`Probes::unrun`). Opens no device
+/// and runs no probes; backends without declared probes return `false`.
+pub fn has_unrun(
+    topology: &seismic_topology::DeviceTopology,
+    info: &seismic_topology::Executor,
+    store: &dyn ArtifactStore,
+) -> bool {
+    match info.selector() {
+        #[cfg(not(target_os = "macos"))]
+        seismic_topology::ExecutorSelector::Vulkan { .. } => {
+            let Some(identity) = topology.executor_identity(info.id()) else {
+                return false;
+            };
+            !stored::<seismic_vulkan::Probed>(store, &identity, seismic_vulkan::probe::REVISION)
+                .unrun()
+                .is_empty()
+        }
+        #[cfg(target_os = "macos")]
+        seismic_topology::ExecutorSelector::Vulkan { .. } => false,
+        seismic_topology::ExecutorSelector::HostCpu
+        | seismic_topology::ExecutorSelector::Metal { .. }
+        | seismic_topology::ExecutorSelector::Cuda { .. } => false,
+    }
+}
+
 /// One probe's run that kept nothing, which the next job runs again.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProbeFailure {
@@ -529,5 +555,51 @@ mod report_truncation_tests {
         // Edge case: max_bytes smaller than the final character.
         assert_eq!(truncate_report_tail("🦀", 2), "");
         assert_eq!(truncate_report_tail("🦀", 0), "");
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn has_unrun_detects_missing_and_stale_vulkan_probe_revisions() {
+        use crate::artifacts::MemoryStore;
+        use seismic_lang::device::{ProbeResult, Probes};
+
+        let store = MemoryStore::default();
+        let topology = seismic_topology::fixtures::recorded::ryzen_7530u_windows();
+        let gpu = topology
+            .executors()
+            .iter()
+            .find(|e| e.backend() == seismic_topology::BackendName::Vulkan)
+            .expect("fixture Vulkan GPU");
+        let cpu = topology
+            .executors()
+            .iter()
+            .find(|e| e.backend() == seismic_topology::BackendName::Cpu)
+            .expect("fixture CPU");
+        let identity = topology.executor_identity(gpu.id()).unwrap();
+
+        // CPU has no probes; Vulkan GPU with an empty store has unrun probes.
+        assert!(!has_unrun(&topology, cpu, &store));
+        assert!(has_unrun(&topology, gpu, &store));
+
+        // Storing all probes under an older revision still leaves the current revision unrun.
+        let mut complete = seismic_vulkan::Probed::default();
+        for (name, _) in <seismic_vulkan::Probed as Probes>::PROBES {
+            complete.record(name, ProbeResult::Answer(1)).unwrap();
+        }
+        let encoded = postcard::to_allocvec(&complete).unwrap();
+        let stale_rev = seismic_vulkan::probe::REVISION.saturating_sub(1);
+        store.put(NAMESPACE, &key::<seismic_vulkan::Probed>(&identity, stale_rev), &encoded);
+        assert!(
+            has_unrun(&topology, gpu, &store),
+            "stale probe revision must still report unrun probes for the current revision"
+        );
+
+        // Once all probes are stored at the current revision, has_unrun becomes false.
+        store.put(
+            NAMESPACE,
+            &key::<seismic_vulkan::Probed>(&identity, seismic_vulkan::probe::REVISION),
+            &encoded,
+        );
+        assert!(!has_unrun(&topology, gpu, &store));
     }
 }

@@ -393,9 +393,21 @@ pub(crate) fn stored_executor_costs_or_peer<'a>(
 
 /// What the stored records give `info` of `topology` now
 /// ([`AssessmentStructure::stored_measurements`]): its costs from the
-/// kernel cache at `kernels` and the streamed figures of the model store at
-/// `storage`, opening no device and measuring nothing.
+/// kernel cache at `kernels`, the streamed figures of the model store at
+/// `storage`, and whether any backend device-property probes remain unrun in
+/// the user's program store, opening no device and measuring nothing.
 pub fn stored_measurements(topology: &DeviceTopology, info: &seismic::Executor, kernels: &Path, storage: &Path) -> Measurements {
+    stored_measurements_in(topology, info, kernels, storage, &*seismic::ProgramStore::user())
+}
+
+/// [`stored_measurements`] reading stored probe results from `probes`.
+pub fn stored_measurements_in(
+    topology: &DeviceTopology,
+    info: &seismic::Executor,
+    kernels: &Path,
+    storage: &Path,
+    probes: &dyn seismic::ArtifactStore,
+) -> Measurements {
     let records = KernelCache::measurement_records(kernels);
     let (source_info, walked) = stored_executor_costs_or_peer(topology, info, &records);
     let costs_outstanding = StoredCosts::outstanding_of(&walked);
@@ -407,6 +419,7 @@ pub fn stored_measurements(topology: &DeviceTopology, info: &seismic::Executor, 
             };
         }
     };
+    let probes_pending = seismic::has_unrun_probes(topology, info, probes);
     match walked {
         Ok(StoredCosts::Complete {
             costs,
@@ -420,10 +433,10 @@ pub fn stored_measurements(topology: &DeviceTopology, info: &seismic::Executor, 
                     StreamedFigures::stored(topology, source_info, storage, &records);
             }
             cost_records.extend(streamed_records);
-            // The job has points left to measure: a later point of the
-            // standing requests, or a load's runtime request. Neither
-            // enters an estimate.
-            let pending = pending || !outstanding.is_empty();
+            // The job has work left: a later point of the standing requests,
+            // a load's runtime request, or an unrun device-property probe
+            // (e.g. after a probe-revision upgrade on an already-measured host).
+            let pending = pending || !outstanding.is_empty() || probes_pending;
             Measurements::Measured {
                 costs: Arc::new(costs),
                 records: Arc::new(cost_records),
@@ -5370,6 +5383,26 @@ mod tests {
                 launch: 7_500,
                 granule: 2 << 20,
             })
+        );
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn vulkan_with_cached_records_and_unrun_probes_stays_pending() {
+        let cache = tempfile::tempdir().unwrap();
+        let topology = seismic::fixtures::recorded::ryzen_7530u_windows();
+        let gpu = topology
+            .executors()
+            .iter()
+            .find(|e| e.backend() == seismic::BackendName::Vulkan)
+            .expect("fixture Vulkan GPU")
+            .clone();
+        crate::execution::store_fixed_costs(&topology, &gpu, cache.path());
+        let empty_probes = seismic::MemoryStore::default();
+        let meas = stored_measurements_in(&topology, &gpu, cache.path(), cache.path(), &empty_probes);
+        assert!(
+            matches!(meas, Measurements::Measured { pending: true, .. }),
+            "upgraded Vulkan host with cached records but unrun current-revision probes must remain pending so measure_job runs catalog.probe"
         );
     }
 
