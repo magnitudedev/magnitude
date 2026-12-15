@@ -2029,7 +2029,7 @@ describe("HarnessConnection model-set behavior", () => {
       const fs = yield* FileSystem.FileSystem
       const root = yield* fs.makeTempDirectoryScoped({ prefix: "magnitude-harness-symlink-" })
       const paths = fixturePaths(root)
-      const dotfile = `${root}/dotfiles/opencode.json`
+      const dotfile = resolve(root, "dotfiles", "opencode.json")
       yield* writeFixtures({ [dotfile]: initialFiles(paths)[paths.opencode]! })
       yield* fs.makeDirectory(dirname(paths.opencode), { recursive: true })
       yield* fs.symlink(dotfile, paths.opencode)
