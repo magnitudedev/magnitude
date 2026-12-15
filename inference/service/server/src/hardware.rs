@@ -110,16 +110,29 @@ impl HardwareInventory {
         };
         let mut snapshot = snapshot(&topology, &status, volumes, serving, extra_diagnostics)?;
         if let Some(resident) = resident {
-            merge_resident(&mut snapshot.device_memory, resident);
+            merge_resident(&mut snapshot.host_ram, &mut snapshot.device_memory, resident);
         }
         Ok(snapshot)
     }
 }
 
-/// A resident worker's readings of device memory, which only an opened
-/// executor knows; the OS reports host RAM and volumes to the sample.
-fn merge_resident(device_memory: &mut [HardwareDeviceMemory], resident: &MemoryObservation) {
+/// A resident worker's readings of device memory and reconciled host RAM:
+/// opened executors own device memory free bytes, and the worker's host ledger
+/// reconciles host RAM `physical_free_bytes` against its own unwired/lapsed
+/// resident pages so `magnitude hardware` never double-counts process pages
+/// inside OS inactive queues (#614).
+fn merge_resident(
+    host_ram: &mut HardwareHostRam,
+    device_memory: &mut [HardwareDeviceMemory],
+    resident: &MemoryObservation,
+) {
     for reading in &resident.stores {
+        if reading.store == seismic::StoreIdentity::HostRam {
+            if let Some(free) = reading.physical_free_bytes {
+                host_ram.current_free_bytes = free.min(host_ram.store.total_capacity_bytes);
+            }
+            continue;
+        }
         let id = store_identity_id(&reading.store);
         if let Some(memory) = device_memory
             .iter_mut()
@@ -495,6 +508,18 @@ mod tests {
             },
             current_free_bytes: None,
         };
+        let mut host_ram = HardwareHostRam {
+            store: HardwareStore {
+                id: store_identity_id(&StoreIdentity::HostRam),
+                total_capacity_bytes: 1024,
+                capacity_basis: HardwareReportedBy::MacOsMemsize,
+                allocation_capacity_bytes: 1024,
+                os_limited: false,
+                os_capacity_bytes: None,
+                configured_limit: None,
+            },
+            current_free_bytes: 99,
+        };
         let mut device_memory = vec![memory(&gpu), memory(&other)];
         let observation = MemoryObservation {
             census: AllocationCensus {
@@ -518,7 +543,8 @@ mod tests {
                 },
             ],
         };
-        merge_resident(&mut device_memory, &observation);
+        merge_resident(&mut host_ram, &mut device_memory, &observation);
+        assert_eq!(host_ram.current_free_bytes, 3);
         assert_eq!(device_memory[0].current_free_bytes, Some(7));
         assert_eq!(device_memory[1].current_free_bytes, None);
     }

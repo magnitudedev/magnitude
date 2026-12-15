@@ -749,10 +749,36 @@ pub fn observe_domains(devices: &seismic::Devices, device: &seismic::Device) -> 
     domain_readings(device, &status)
 }
 
+/// Like [`observe_domains`], reconciling `HostRam`'s `physical_free_bytes`
+/// against `host_estimate` so unwired/lapsed process pages in OS inactive
+/// queues are never double-counted as free RAM (#614).
+pub fn observe_domains_reconciled(
+    devices: &seismic::Devices,
+    device: &seismic::Device,
+    host_estimate: &crate::memory::ledger::Estimate,
+) -> Result<Vec<DomainReading>, MemoryPolicyError> {
+    let status = devices.device_status(device);
+    domain_readings_reconciled(device, &status, Some(host_estimate))
+}
+
 /// The readings of every store `device` places storage on, and host RAM.
 pub(crate) fn domain_readings(device: &seismic::Device, status: &Status) -> Result<Vec<DomainReading>, MemoryPolicyError> {
+    domain_readings_reconciled(device, status, None)
+}
+
+/// The readings of every store `device` places storage on and host RAM,
+/// optionally reconciling `HostRam`'s `physical_free_bytes` against the host
+/// ledger's resident memory (#614).
+pub(crate) fn domain_readings_reconciled(
+    device: &seismic::Device,
+    status: &Status,
+    host_estimate: Option<&crate::memory::ledger::Estimate>,
+) -> Result<Vec<DomainReading>, MemoryPolicyError> {
     let topology = device.topology();
     let fit = Fit::new(topology, status);
+    let reconciled_host_free = host_estimate.map(|est| {
+        est.reconcile_host_physical_free(&status.sample.host, topology.host_ram().capacity().value)
+    });
     let stores: std::collections::BTreeSet<_> = crate::memory::CLAIMED
         .iter()
         .flat_map(|kind| device.info().paths(*kind))
@@ -768,14 +794,19 @@ pub(crate) fn domain_readings(device: &seismic::Device, status: &Status) -> Resu
         .into_iter()
         .map(|store| {
             let reading = fit.store(store)?;
+            let identity = topology
+                .store_identity(store)
+                .expect("observed store belongs to topology");
+            let physical_free_bytes = match (&identity, reconciled_host_free) {
+                (seismic::StoreIdentity::HostRam, Some(free)) => free,
+                _ => reading.physical_free_bytes,
+            };
             Ok(DomainReading {
                 role: DomainRole::of(topology, device.info(), store),
                 domain: store,
                 headroom_bytes: reading.headroom_bytes,
-                physical_free_bytes: reading.physical_free_bytes,
-                identity: topology
-                    .store_identity(store)
-                    .expect("observed store belongs to topology"),
+                physical_free_bytes,
+                identity,
                 constraint: reading.constraint,
             })
         })

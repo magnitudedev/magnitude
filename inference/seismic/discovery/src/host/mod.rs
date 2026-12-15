@@ -242,6 +242,13 @@ pub struct HostSample {
     /// pages manufactured by OS compression/swap-out are never mistaken for an
     /// exogenous app exit freeing RAM.
     pub evicted_anon: u64,
+    /// Bytes currently written out to disk swap:
+    /// - macOS: `vm.swapusage.xsu_used` (strictly APFS SSD swap, excluding
+    ///   in-RAM compressed segments so normal macOS in-RAM compression of idle
+    ///   desktop apps under `Normal` pressure is distinguished from disk swap).
+    /// - Linux: `SwapTotal - SwapFree` (same as `evicted_anon`).
+    /// - Windows: `0`.
+    pub swap_used: u64,
     /// This process's own anonymous memory the OS holds outside RAM at the
     /// sample, compressed or swapped ([`OwnReclaimed`]): what of the
     /// process's allocations `total − supply` no longer shows. Read live

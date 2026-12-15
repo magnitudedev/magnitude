@@ -210,6 +210,7 @@ pub(crate) fn sample_with_limits(sys: &impl Sys, limit: &StoreMemoryLimit) -> Ho
             own: cold_own,
         },
         evicted_anon,
+        swap_used: evicted_anon,
         own_reclaimed,
         wired: None,
         harm,

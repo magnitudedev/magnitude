@@ -14502,9 +14502,17 @@ impl ShardedMeshExecutor {
         let Some(catalog) = self.cached_catalog() else {
             return Vec::new();
         };
+        let host_estimate = self
+            .ranks
+            .first()
+            .and_then(|r| r.resident.ledgers.as_ref().map(|ledgers| ledgers.host().estimate()));
         let mut readings = Vec::new();
         for r in self.ranks.iter() {
-            if let Ok(rank_readings) = crate::platform::observe_domains(catalog, &r.device) {
+            let result = match host_estimate.as_ref() {
+                Some(est) => crate::platform::observe_domains_reconciled(catalog, &r.device, est),
+                None => crate::platform::observe_domains(catalog, &r.device),
+            };
+            if let Ok(rank_readings) = result {
                 readings.extend(rank_readings);
             }
         }

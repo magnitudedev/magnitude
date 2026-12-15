@@ -1720,6 +1720,7 @@ mod tests {
             counted: seismic::Counted { at, lag: Duration::ZERO },
             cold: seismic::ColdPages::default(),
             evicted_anon: 0,
+            swap_used: 0,
             own_reclaimed: None,
             wired: None,
             harm: None,

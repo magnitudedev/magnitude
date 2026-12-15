@@ -181,6 +181,17 @@ impl DeviceReader {
         self.observe(&status)
     }
 
+    /// Observe every domain the device uses from a sample read now, reconciling
+    /// `HostRam`'s `physical_free_bytes` against `host`'s resident ledger (#614).
+    pub fn refresh_reconciled(
+        &mut self,
+        host: &crate::memory::ledger::Ledger,
+    ) -> Result<Vec<DomainReading>, MemoryPolicyError> {
+        let status = self.reading.status(&self.device);
+        let estimate = host.estimate();
+        crate::platform::domain_readings_reconciled(&self.device, &status, Some(&estimate))
+    }
+
     /// Watch the OS's memory pressure events from now on, where it gives
     /// any, through `host`, host RAM's ledger, whose store has the one
     /// watch every load in the process shares, each event counted there

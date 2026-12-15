@@ -2771,6 +2771,7 @@ mod rise_gate_tests {
                 counted: seismic::Counted { at, lag: Duration::ZERO },
                 cold: seismic::ColdPages { machine: cold_reclaimable, own: None },
                 evicted_anon: 0,
+                swap_used: 0,
                 own_reclaimed: None,
                 wired: None,
                 harm: monitored.then_some(seismic::Harm { machine: 0, own: 0 }),
@@ -2868,6 +2869,7 @@ mod rise_gate_tests {
         let t0 = Instant::now();
         let sample_at = |at: Instant,
                          free: i64,
+                         cold: u64,
                          evicted_anon: u64,
                          wire_count: u64,
                          pressure: seismic::PressureLevel| seismic::HostSample {
@@ -2877,12 +2879,13 @@ mod rise_gate_tests {
             supply: seismic::Supply {
                 free_beyond_target: free,
                 clean_cache: 0,
-                cold_reclaimable: 16 * GIB,
+                cold_reclaimable: cold,
             },
             reclaim_band: RECLAIM_BAND,
             counted: seismic::Counted { at, lag: Duration::from_secs(1) },
-            cold: seismic::ColdPages { machine: 16 * GIB, own: None },
+            cold: seismic::ColdPages { machine: cold, own: None },
             evicted_anon,
+            swap_used: evicted_anon,
             own_reclaimed: Some(seismic::OwnReclaimed::NONE),
             wired: Some(seismic::WiredFigures {
                 limit: seismic::WiredLimit::OsDefault,
@@ -2906,25 +2909,28 @@ mod rise_gate_tests {
             Arc::new(LoadShape { stores: Vec::new() }),
         );
         let pool = ledger.pool_block(PoolClass::PRIMARY_RECORDS, NonZeroU64::new(SLOT).unwrap());
-        let s0 = sample_at(t0, (20 * GIB) as i64, 0, 20 * GIB, seismic::PressureLevel::Normal);
+        let s0 = sample_at(t0, (20 * GIB) as i64, 0, 0, 20 * GIB, seismic::PressureLevel::Normal);
         ledger.read(ledger.sampled(t0), Reading::unified(&s0, WORKING_SET));
         let t1 = t0 + Duration::from_secs(1);
-        let s1 = sample_at(t1, (20 * GIB) as i64, 0, 20 * GIB, seismic::PressureLevel::Normal);
+        let s1 = sample_at(t1, (20 * GIB) as i64, 0, 0, 20 * GIB, seismic::PressureLevel::Normal);
         ledger.read(ledger.sampled(t1), Reading::unified(&s1, WORKING_SET));
         let est = ledger.estimate();
 
-        // 1. Clean unpressured Mac: full immediate headroom (20 GiB - RESERVE) admitted.
+        // 1. Clean unpressured Mac: full immediate headroom (20 GiB - RESERVE) admitted,
+        //    and reconciled in-RAM `cold_reclaimable` is also admitted up to the live wired ceiling (#614).
         assert_eq!(est.live_wired_bank_headroom(&s1, 0), 20 * GIB - RESERVE);
+        let with_cold = sample_at(t1, (10 * GIB) as i64, 12 * GIB, 0, 20 * GIB, seismic::PressureLevel::Normal);
+        assert_eq!(est.live_wired_bank_headroom(&with_cold, 0), 22 * GIB - RESERVE);
 
-        // 2. macOS Warn or Critical pressure immediately vetoes optional wired growth.
-        let warn = sample_at(t1, (10 * GIB) as i64, 0, 20 * GIB, seismic::PressureLevel::Warn);
+        // 2. macOS Warn or Critical pressure immediately vetoes optional wired growth (even with cold pages).
+        let warn = sample_at(t1, (10 * GIB) as i64, 12 * GIB, 0, 20 * GIB, seismic::PressureLevel::Warn);
         assert_eq!(est.live_wired_bank_headroom(&warn, 0), 0);
-        let crit = sample_at(t1, (10 * GIB) as i64, 0, 20 * GIB, seismic::PressureLevel::Critical);
+        let crit = sample_at(t1, (10 * GIB) as i64, 12 * GIB, 0, 20 * GIB, seismic::PressureLevel::Critical);
         assert_eq!(est.live_wired_bank_headroom(&crit, 0), 0);
 
-        // 3. Mid-growth XNU compression refill (`free` sits at 2 GiB, but `evicted_anon`
-        //    grew by +2 GiB since the reading): newly_evicted cancels the phantom refill -> 0.
-        let compressed = sample_at(t1, (2 * GIB) as i64, 2 * GIB, 22 * GIB, seismic::PressureLevel::Normal);
+        // 3. Mid-growth unbacked XNU compression/swap refill (`free` sits at 2 GiB, `cold == 0`,
+        //    `evicted_anon` grew +2 GiB since reading): newly_evicted cancels the phantom refill -> 0.
+        let compressed = sample_at(t1, (2 * GIB) as i64, 0, 2 * GIB, 22 * GIB, seismic::PressureLevel::Normal);
         assert_eq!(est.live_wired_bank_headroom(&compressed, 0), 0);
 
         // 4. Approaching live wired ceiling (`wire_count` within RESERVE + SLOT of WORKING_SET):
@@ -2932,6 +2938,7 @@ mod rise_gate_tests {
         let near_wired = sample_at(
             t1,
             (20 * GIB) as i64,
+            0,
             0,
             WORKING_SET - RECLAIM_BAND - 2 * SLOT,
             seismic::PressureLevel::Normal,
@@ -2949,6 +2956,7 @@ mod rise_gate_tests {
         let mut s_mid = sample_at(
             t_mid,
             (20 * GIB - SLOT) as i64,
+            0,
             0,
             20 * GIB + SLOT,
             seismic::PressureLevel::Normal,
@@ -3438,6 +3446,7 @@ mod rise_gate_tests {
             counted: seismic::Counted { at, lag: Duration::ZERO },
             cold: seismic::ColdPages { machine: 8 * GIB, own: Some(0) },
             evicted_anon,
+            swap_used: evicted_anon,
             own_reclaimed: None,
             wired: None,
             harm: Some(seismic::Harm { machine: 0, own: 0 }),

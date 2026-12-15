@@ -456,6 +456,10 @@ pub struct StoreHeadroomInput {
     pub capacity: u64,
     /// Process total budget (`min(grant, in_use + supply)` or live ceiling).
     pub budget: u64,
+    /// Unclamped host/store supply budget `(in_use + supply).max(0)` (including
+    /// reconciled in-RAM `cold_reclaimable` on macOS Metal), before clamping to
+    /// `grant`, so `reclaim_band` is never double-subtracted from `grant` (#614).
+    pub supply_budget: u64,
     /// Immediate non-swapping budget `(in_use + immediate_supply).max(0)`
     /// (excluding `cold_reclaimable`), before clamping to `grant`.
     pub immediate_budget: u64,
@@ -886,6 +890,14 @@ impl StoreReservePolicy {
             } => {
                 let pinned_reserve = scarcity_threshold(reclaim_band, input.unit, 0);
                 let pinned_supply = input.immediate_budget.saturating_sub(pinned_reserve);
+                // On macOS Metal (`WiredUnified`), `HostSample::supply.cold_reclaimable`
+                // strictly excludes APFS swap (`vm.swapusage.xsu_avail`) and counts only
+                // reconciled in-RAM compressor savings of idle `inactive_count` pages.
+                // Permanent non-shrinkable `pinned_budget` (and `for_streamable_whole`)
+                // stays within `immediate_budget`, while instantly-reclaimable elastic
+                // bank/table holdings use `input.budget` under `Normal` pressure so
+                // normal macOS desktop idle apps do not cap experts at ~40–49% (#614).
+                let elastic_supply = input.supply_budget.saturating_sub(pinned_reserve);
                 let wired_cap = input
                     .grant
                     .unwrap_or_else(|| wired_limit.saturating_sub(reclaim_band.min(wired_limit)));
@@ -898,14 +910,14 @@ impl StoreReservePolicy {
                 let elastic_bank_budget = if vetoed {
                     0
                 } else {
-                    clamp_cap(pinned_supply.min(wired_cap.saturating_sub(input.unit)))
+                    clamp_cap(elastic_supply.min(wired_cap.saturating_sub(input.unit)))
                 };
                 let elastic_bank_hold_ceiling = if vetoed {
                     0
                 } else {
                     clamp_cap(
                         input
-                            .immediate_budget
+                            .supply_budget
                             .saturating_sub(reclaim_band)
                             .min(wired_cap),
                     )
@@ -1067,6 +1079,7 @@ mod tests {
             total,
             capacity: total,
             budget,
+            supply_budget: budget,
             immediate_budget,
             others: total.saturating_sub(budget),
             grant: None,
@@ -1104,7 +1117,14 @@ mod tests {
         let normal = policy.compute(input);
         assert_eq!(normal.resident_budget, 46 * GIB);
         assert_eq!(normal.pinned_budget, 40 * GIB - (2 * GIB + 64 * MIB));
-        assert_eq!(normal.elastic_bank_budget, 40 * GIB - (2 * GIB + 64 * MIB));
+        assert_eq!(
+            normal.elastic_bank_budget,
+            (46 * GIB - (2 * GIB + 64 * MIB)).min(44 * GIB - 64 * MIB)
+        );
+        assert_eq!(
+            normal.elastic_bank_hold_ceiling,
+            (46 * GIB - 2 * GIB).min(44 * GIB)
+        );
 
         input.pressure = Some(PressureLevel::Warn);
         assert_eq!(policy.compute(input).elastic_bank_budget, 0);
@@ -1254,6 +1274,7 @@ mod tests {
             total,
             capacity: total,
             budget,
+            supply_budget: budget,
             immediate_budget: budget,
             others,
             grant: None,

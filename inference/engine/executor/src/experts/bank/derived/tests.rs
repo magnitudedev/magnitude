@@ -287,6 +287,7 @@ fn pinned_host_budget_clamping_and_per_slot_guard_agree_on_64g_linux_container()
         counted: seismic::Counted { at: t0, lag: Duration::ZERO },
         cold: seismic::ColdPages { machine: 12 * GIB, own: None },
         evicted_anon: 0,
+        swap_used: 0,
         own_reclaimed: None,
         wired: None,
         harm: Some(seismic::Harm { machine: 0, own: 0 }),
@@ -381,6 +382,7 @@ fn head_upload_reserve_prevents_host_tier_from_starving_drafter_upload() {
         counted: seismic::Counted { at: t0, lag: Duration::ZERO },
         cold: seismic::ColdPages::default(),
         evicted_anon: 0,
+        swap_used: 0,
         own_reclaimed: None,
         wired: None,
         harm: Some(seismic::Harm { machine: 0, own: 0 }),
@@ -477,6 +479,7 @@ fn tight_ram_swapless_cma_host_clamps_and_guards_host_tier_below_oom() {
         counted: seismic::Counted { at: t0, lag: Duration::ZERO },
         cold: seismic::ColdPages { machine: 0, own: None },
         evicted_anon: 0,
+        swap_used: 0,
         own_reclaimed: None,
         wired: None,
         harm: None,
@@ -569,6 +572,7 @@ fn other_cache_jitter_never_shrinks_while_falling_grant_relieves_without_double_
         counted: seismic::Counted { at: start, lag: Duration::ZERO },
         cold: seismic::ColdPages { machine: 0, own: None },
         evicted_anon: 0,
+        swap_used: 0,
         own_reclaimed: None,
         wired: None,
         harm: None,
@@ -734,6 +738,7 @@ fn uma_guarantee_pulse_never_oscillates_bank_slots() {
         counted: seismic::Counted { at, lag: Duration::ZERO },
         cold: seismic::ColdPages { machine: 0, own: None },
         evicted_anon: 0,
+        swap_used: 0,
         own_reclaimed: None,
         wired: Some(seismic::WiredFigures {
             limit: seismic::WiredLimit::OsDefault,
@@ -919,6 +924,7 @@ fn multi_slot_uma_pulse_never_oscillates_and_decays_after_sustained_calm() {
         counted: seismic::Counted { at, lag: Duration::ZERO },
         cold: seismic::ColdPages { machine: 0, own: None },
         evicted_anon: 0,
+        swap_used: 0,
         own_reclaimed: None,
         wired: None,
         harm: None,
@@ -1070,6 +1076,7 @@ fn linux_uma_bank_reserves_compaction_floor_and_excludes_cold_reclaimable() {
         counted: seismic::Counted { at, lag: Duration::ZERO },
         cold: seismic::ColdPages { machine: cold_reclaimable, own: Some(0) },
         evicted_anon: 0,
+        swap_used: 0,
         own_reclaimed: None,
         wired: None,
         harm: Some(seismic::Harm { machine: 0, own: 0 }),
@@ -1218,6 +1225,7 @@ fn linux_uma_bank_guard_reserves_unallocated_prefill_without_double_counting() {
         counted: seismic::Counted { at, lag: Duration::ZERO },
         cold: seismic::ColdPages { machine: cold_reclaimable, own: Some(0) },
         evicted_anon: 0,
+        swap_used: 0,
         own_reclaimed: None,
         wired: None,
         harm: Some(seismic::Harm { machine: 0, own: 0 }),
@@ -1384,6 +1392,7 @@ fn unwired_uma_single_owner_admission_420_to_421_with_shortlist_graph_yield_and_
         counted: seismic::Counted { at, lag: Duration::ZERO },
         cold: seismic::ColdPages { machine: 0, own: Some(0) },
         evicted_anon: 0,
+        swap_used: 0,
         own_reclaimed: None,
         wired: None,
         harm: Some(seismic::Harm { machine: 0, own: 0 }),
@@ -1591,6 +1600,7 @@ fn unwired_uma_guard_credits_own_claim_without_hiding_competing_unbacked() {
         counted: seismic::Counted { at, lag: Duration::ZERO },
         cold: seismic::ColdPages { machine: 0, own: Some(0) },
         evicted_anon: 0,
+        swap_used: 0,
         own_reclaimed: None,
         wired: None,
         harm: Some(seismic::Harm { machine: 0, own: 0 }),
@@ -1719,6 +1729,7 @@ fn unwired_uma_binding_cap_reserves_unallocated_prefill_under_abundant_supply() 
         counted: seismic::Counted { at, lag: Duration::ZERO },
         cold: seismic::ColdPages { machine: 0, own: Some(0) },
         evicted_anon: 0,
+        swap_used: 0,
         own_reclaimed: None,
         wired: None,
         harm: Some(seismic::Harm { machine: 0, own: 0 }),
@@ -1892,6 +1903,7 @@ fn unwired_uma_settlement_room_counts_records_spare_once_and_survives_critical_t
         counted: seismic::Counted { at, lag: Duration::ZERO },
         cold: seismic::ColdPages { machine: 0, own: Some(0) },
         evicted_anon: 0,
+        swap_used: 0,
         own_reclaimed: None,
         wired: None,
         harm: Some(seismic::Harm { machine: 0, own: 0 }),
@@ -1992,6 +2004,7 @@ fn unwired_uma_import_slots_with_demand_prices_tables_and_layout_for_deferred_an
         counted: seismic::Counted { at, lag: Duration::ZERO },
         cold: seismic::ColdPages { machine: 0, own: Some(0) },
         evicted_anon: 0,
+        swap_used: 0,
         own_reclaimed: None,
         wired: None,
         harm: Some(seismic::Harm { machine: 0, own: 0 }),
@@ -2204,6 +2217,7 @@ fn discrete_and_wired_stores_do_not_withhold_prefill_idle_class_and_match_bank_g
         counted: seismic::Counted { at, lag: Duration::ZERO },
         cold: seismic::ColdPages { machine: 0, own: Some(0) },
         evicted_anon: 0,
+        swap_used: 0,
         own_reclaimed: None,
         wired,
         harm: Some(seismic::Harm { machine: 0, own: 0 }),
@@ -2384,6 +2398,7 @@ fn discrete_pressure_bank_shrinks_against_bank_budget_without_oscillation() {
         counted: seismic::Counted { at, lag: Duration::ZERO },
         cold: seismic::ColdPages { machine: 0, own: Some(0) },
         evicted_anon: 0,
+        swap_used: 0,
         own_reclaimed: None,
         wired: None,
         harm: None,
@@ -2555,6 +2570,7 @@ fn parked_drafter_device_reserve_blocks_blind_bank_growth_without_shrinking_held
         counted: seismic::Counted { at, lag: Duration::ZERO },
         cold: seismic::ColdPages { machine: 0, own: Some(0) },
         evicted_anon: 0,
+        swap_used: 0,
         own_reclaimed: None,
         wired: None,
         harm: Some(seismic::Harm { machine: 0, own: 0 }),
@@ -2675,6 +2691,7 @@ fn linked_host_tier_derive_reserves_prefill_host_headroom_and_shrinks_on_heap_ex
         counted: seismic::Counted { at, lag: Duration::ZERO },
         cold: seismic::ColdPages { machine: 0, own: Some(0) },
         evicted_anon: 0,
+        swap_used: 0,
         own_reclaimed: None,
         wired: None,
         harm: Some(seismic::Harm { machine: 0, own: 0 }),
@@ -2877,6 +2894,7 @@ fn shared_host_import_room_partitions_pinned_room_across_sharded_ranks() {
         counted: seismic::Counted { at: t0, lag: Duration::ZERO },
         cold: seismic::ColdPages { machine: 0, own: None },
         evicted_anon: 0,
+        swap_used: 0,
         own_reclaimed: None,
         wired: None,
         harm: Some(seismic::Harm { machine: 0, own: 0 }),
@@ -2958,6 +2976,7 @@ fn gated_growth_never_lets_experts_steal_table_cache() {
         counted: seismic::Counted { at: counted_at, lag: mac_lag },
         cold: seismic::ColdPages { machine: 0, own: None },
         evicted_anon: 0,
+        swap_used: 0,
         own_reclaimed: None,
         wired: Some(seismic::WiredFigures {
             limit: seismic::WiredLimit::Set(WIRED_LIMIT),
@@ -3081,6 +3100,7 @@ fn wired_unified_hold_ceiling_absorbs_wired_jitter_for_small_tables_and_startup_
         counted: seismic::Counted { at, lag: Duration::ZERO },
         cold: seismic::ColdPages { machine: 0, own: None },
         evicted_anon: 0,
+        swap_used: 0,
         own_reclaimed: None,
         wired: Some(seismic::WiredFigures {
             limit: seismic::WiredLimit::Set(WIRED_LIMIT),
@@ -3277,6 +3297,7 @@ fn overflow_host_slots_exceeds_aperture_capped_plan_host_slots_up_to_host_ceilin
             counted: seismic::Counted { at: t0, lag: Duration::ZERO },
             cold: seismic::ColdPages { machine: 0, own: None },
             evicted_anon: 0,
+            swap_used: 0,
             own_reclaimed: None,
             wired: None,
             harm: Some(seismic::Harm { machine: 0, own: 0 }),
@@ -3325,4 +3346,159 @@ fn overflow_host_slots_exceeds_aperture_capped_plan_host_slots_up_to_host_ceilin
         EXPERTS,
         "zero pinned host_slots must still admit full HostOverflow up to host_ceiling()"
     );
+}
+
+/// Issue #614 regression: when `Experts` shrinks and its freed granules sit
+/// transiently in `bank_spare` awaiting async pool block return, `Table` must
+/// NOT suffer a cascading shrink just because `held() = non_spare + bank_spare`
+/// temporarily exceeds `bank_hold_ceiling()` / `cap()`.
+#[test]
+fn issue_614_returning_bank_spare_does_not_cascade_shrink_table() {
+    use crate::memory::ledger::{CacheKind, CommittedKind, DeviceGrant, DeviceLedgers, Ledgers, LoadShape, PoolClass, Sample};
+    use std::num::NonZeroU64;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    const MIB: u64 = 1 << 20;
+    const GIB: u64 = 1 << 30;
+    const TOTAL: u64 = 48 * GIB;
+    const WIRED_LIMIT: u64 = 38 * GIB;
+    const RECLAIM_BAND: u64 = 512 * MIB;
+    const SLOT_BYTES: u64 = 128 * MIB;
+    const TABLE_BLOCK: u64 = 4 * MIB;
+    const COMMITTED_BYTES: u64 = 7 * GIB;
+
+    let scope = Ledgers::new();
+    let shape = Arc::new(LoadShape { stores: Vec::new() });
+    let t0 = Instant::now();
+    let mk_host = |at: Instant, free: u64, wire_count: u64| seismic::HostSample {
+        at,
+        page_bytes: 16_384,
+        total: TOTAL,
+        supply: seismic::Supply {
+            free_beyond_target: free as i64,
+            clean_cache: 0,
+            cold_reclaimable: 0,
+        },
+        reclaim_band: RECLAIM_BAND,
+        counted: seismic::Counted { at, lag: Duration::ZERO },
+        cold: seismic::ColdPages { machine: 0, own: None },
+        evicted_anon: 0,
+        swap_used: 0,
+        own_reclaimed: Some(seismic::OwnReclaimed::NONE),
+        wired: Some(seismic::WiredFigures {
+            limit: seismic::WiredLimit::Set(WIRED_LIMIT),
+            wire_count,
+            at,
+        }),
+        harm: Some(seismic::Harm { machine: 0, own: 0 }),
+        pressure: Some(seismic::PressureLevel::Normal),
+        psi_stall_us: None,
+        lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
+        user_reserve: 0,
+        user_cap: None,
+    };
+
+    let s0 = Sample::scripted(scope.changes(), mk_host(t0, 26 * GIB, 2 * GIB));
+    let (ledgers, _) = DeviceLedgers::unified_in(&scope, shape).read_granted(
+        &s0,
+        DeviceGrant::Wired { working_set: WIRED_LIMIT, left: None },
+    );
+    let ledger = ledgers.device().clone();
+    let records_pool = ledger
+        .pool_block(PoolClass::PRIMARY_RECORDS, NonZeroU64::new(SLOT_BYTES).unwrap())
+        .blocks;
+
+    let committed = ledger
+        .change(|keeping| ledger.claim_at(&keeping.claims(), None, CommittedKind::Load, COMMITTED_BYTES))
+        .expect("committed fits");
+    ledger
+        .change(|_| committed.entry().take(&committed.entry().change(), COMMITTED_BYTES, seismic::memory::Wiring::Wired))
+        .expect("committed wired");
+
+    // Experts shrunk from 132 -> 100 slots: 100 slots live in Bank, 32 slots (4 GiB)
+    // sit transiently in `bank_spare` awaiting pool return, and Table holds 100 records (400 MiB).
+    let experts_floor = 8u64;
+    let experts_at = 100u64;
+    let experts_above = (experts_at - experts_floor) * SLOT_BYTES;
+    let returning_spare = 32 * SLOT_BYTES;
+    let table_floor = 3u64;
+    let table_at = 100u64;
+    let table_above = (table_at - table_floor) * TABLE_BLOCK;
+
+    let bank_claim = ledger
+        .change(|keeping| ledger.backing(&keeping.claims(), PoolClass::PRIMARY_RECORDS, experts_above))
+        .expect("bank fits");
+    ledger
+        .change(|_| {
+            records_pool.take(
+                &records_pool.change(),
+                experts_above + returning_spare,
+                seismic::memory::Wiring::Wired,
+            )
+        })
+        .expect("records pool allocated");
+    let bank_entry = bank_claim.into_backed_cache(CacheKind::Bank, crate::memory::ledger::Reclaim::Unbacked);
+    let table_entry = ledger.cached(CacheKind::Table, table_above).expect("table fits");
+
+    // Available budget matches live holdings (COMMITTED + experts_above + table_above + RECLAIM_BAND),
+    // so `held()` (which includes 4 GiB `bank_spare`) sits above `bank_hold_ceiling()`,
+    // while `held_non_yielding()` stays cleanly within `bank_hold_ceiling()`.
+    let live_held = COMMITTED_BYTES + experts_above + table_above;
+    let t1 = t0 + Duration::from_secs(1);
+    let free_after = 128 * MIB;
+    let s1 = Sample::scripted(
+        scope.changes(),
+        mk_host(t1, free_after, COMMITTED_BYTES + experts_above + returning_spare),
+    );
+    ledgers.read_granted(&s1, DeviceGrant::Wired { working_set: WIRED_LIMIT, left: None });
+
+    let est = ledger.estimate();
+    assert_eq!(est.bank_spare(), returning_spare);
+    assert!(
+        est.held() > est.bank_hold_ceiling(),
+        "precondition: raw held ({}) exceeds bank_hold_ceiling ({}) due to returning bank_spare",
+        est.held(),
+        est.bank_hold_ceiling()
+    );
+    assert!(
+        est.held_non_yielding() <= est.bank_hold_ceiling(),
+        "held_non_yielding ({}) must exclude returning bank_spare so Table is not crushed (ceiling={})",
+        est.held_non_yielding(),
+        est.bank_hold_ceiling()
+    );
+    let _ = live_held;
+
+    let targets = [
+        HoldingTarget {
+            holding: BankHolding::Experts,
+            tier: BankTier::Bank,
+            at: experts_at,
+            owed: 0,
+            prefill_reserve: 0,
+            device_headroom: None,
+            shape: BankShape::new(SLOT_BYTES, experts_floor, 256, 256),
+            charge: Box::new(|s| s * SLOT_BYTES),
+        },
+        HoldingTarget {
+            holding: BankHolding::Table { table: 0 },
+            tier: BankTier::Bank,
+            at: table_at,
+            owed: 0,
+            prefill_reserve: 0,
+            device_headroom: None,
+            shape: BankShape::new(TABLE_BLOCK, table_floor, 121, 121),
+            charge: Box::new(|s| s * TABLE_BLOCK),
+        },
+    ];
+    let derived = derive(&ledgers, &targets);
+    assert_eq!(derived[0].1, experts_at, "Experts stays at post-shrink target");
+    assert_eq!(
+        derived[1].1, table_at,
+        "Table must NOT cascade-shrink while Experts' returning blocks sit in bank_spare"
+    );
+
+    drop(table_entry);
+    drop(bank_entry);
+    drop(committed);
 }

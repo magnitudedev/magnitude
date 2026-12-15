@@ -640,6 +640,7 @@ pub(crate) fn sample_with_limits(sys: &impl Sys, limit: &StoreMemoryLimit) -> Ho
             own: None,
         },
         evicted_anon,
+        swap_used,
         own_reclaimed: Some(OwnReclaimed {
             bytes: task.compressed,
             stored: compressed_stored(task.compressed, stored, logical),

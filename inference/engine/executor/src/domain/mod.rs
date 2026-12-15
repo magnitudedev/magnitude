@@ -2097,7 +2097,7 @@ impl<'d> MemoryProbe<'d> {
         let _rises = bank.map(|bank| bank.hold_rises());
         self.memory
             .borrow_mut()
-            .refresh()
+            .refresh_reconciled(self.ledgers.host())
             .unwrap_or_else(|error| panic!("invariant violated: the device's memory reading failed: {error}"))
     }
 

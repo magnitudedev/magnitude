@@ -511,6 +511,7 @@ pub(crate) fn sample_with_limits(sys: &impl Sys, limit: &StoreMemoryLimit) -> Ho
             own: None,
         },
         evicted_anon: 0,
+        swap_used: 0,
         // Windows has no per-process counter that separates trimmed host RAM
         // pages from WDDM's system-memory backing commit for `cuMemAlloc` VRAM
         // or unfaulted private commit (`PagefileUsage - PrivateWorkingSetSize`

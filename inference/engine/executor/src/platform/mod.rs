@@ -10,10 +10,10 @@ mod qualification;
 mod selection;
 mod volume;
 
-pub(crate) use policy::domain_readings;
+pub(crate) use policy::{domain_readings, domain_readings_reconciled};
 pub use policy::{
     DemandFit, DomainReading, DomainRole, Fit, FitMode, FitRefusal, MemoryConstraint, MemoryPolicyError,
-    PlacementFit, ReleaseRate, StorageDemand, StoreFit, is_unified_host, observe_domains,
+    PlacementFit, ReleaseRate, StorageDemand, StoreFit, is_unified_host, observe_domains, observe_domains_reconciled,
 };
 pub use volume::{VolumeReserve, VolumeReserves};
 pub use qualification::{
