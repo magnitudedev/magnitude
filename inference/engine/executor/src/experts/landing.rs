@@ -10,8 +10,8 @@
 //! - **Into a host tier** (`Placer::Tier`, a discrete device), and every
 //!   read ahead's landing (a hint's, the tier fill's, which no launch waits
 //!   on as it lands): the host converts it piece by piece into a ready tier
-//!   record (`RowConversion::piece`, pieces of whole stored tiles of at most
-//!   [`CONVERSION_PIECE`] source bytes, byte-equal to every device's
+//!   record (`RowConversion::piece`, whole stored tiles partitioned once
+//!   per tier tensor, byte-equal to every device's
 //!   repack), then maps it: the layer's tier map names it (`tier[e] = t`, a
 //!   release store, only now that its bytes are whole), then answers. It
 //!   runs on the host compute executor (`compute`), submitted where its
@@ -377,12 +377,29 @@ impl Conversion {
     }
 }
 
+/// Source rows (bytes for a direct copy) and the disjoint destination
+/// bytes one worker writes, relative to the start of each record.
+type ConversionPiece = (std::ops::Range<usize>, std::ops::Range<usize>);
+
+/// A decode miss can be the only job ready. Split it across workers.
+/// The prompt conveyor submits whole experts in bulk. Give each piece
+/// a full L2 working set there so the workers spend less time taking
+/// pieces under the shared compute queue lock.
+struct ConversionPieces {
+    pipelined: Box<[ConversionPiece]>,
+    conveyor: Box<[ConversionPiece]>,
+}
+
 /// One routed tensor of a group's host tier: its records, and how a stored
 /// record of it converts into one.
 #[derive(Clone)]
 pub(in crate::experts) struct TierTensor {
     pub records: Records,
     pub conversion: Conversion,
+    // Every expert in this group has the same layout. Share just the
+    // ranges so a read completion can post work without querying CPU
+    // availability or allocating a piece list on the way to FILE_ANSWER.
+    pieces: std::sync::Arc<ConversionPieces>,
 }
 
 impl TierTensor {
@@ -394,7 +411,12 @@ impl TierTensor {
         let form = format!("{} -> {} [{}, {}]", source.name(), resident.name(), matrix[0], matrix[1]);
         if source == resident {
             return match stored <= records.bytes() {
-                true => Ok(Self { records, conversion: Conversion::Stored }),
+                true => {
+                    let bytes = usize::try_from(stored).expect("a stored record the host addresses");
+                    let copy = || Box::new([(0..bytes, 0..bytes)]);
+                    let pieces = ConversionPieces { pipelined: copy(), conveyor: copy() };
+                    Ok(Self { records, conversion: Conversion::Stored, pieces: pieces.into() })
+                }
                 false => Err(format!("{form}: a stored record exceeds its tier record")),
             };
         }
@@ -408,7 +430,15 @@ impl TierTensor {
         if conversion.source_bytes(rows, k) as u64 != stored || converted as u64 > records.bytes() {
             return Err(format!("{form}: a stored record does not convert into one tier record"));
         }
-        Ok(Self { records, conversion: Conversion::Rows { conversion, rows, k } })
+        let row = conversion.source_bytes(conversion.tile(), k);
+        let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let split = |parallelism| {
+            let piece_bytes = conversion_piece_bytes(stored as usize, parallelism, row);
+            let tiles = std::num::NonZeroUsize::new((piece_bytes / row).max(1)).expect("at least one tile a piece");
+            conversion.pieces(k, rows, tiles).expect("a tier tensor's rows convert").collect()
+        };
+        let pieces = ConversionPieces { pipelined: split(workers), conveyor: split(1) };
+        Ok(Self { records, conversion: Conversion::Rows { conversion, rows, k }, pieces: pieces.into() })
     }
 
     /// Its record `record` alone, which a landing into it writes: held
@@ -416,7 +446,7 @@ impl TierTensor {
     /// (`HostRecords::evictable`).
     pub fn landed(&self, record: u32) -> LandedRecord {
         let records = Records::new(vec![Some(self.records.tensor(u64::from(record)).clone())], self.records.bytes()).expect("a held tier record is a record of its own");
-        LandedRecord(Self { records, conversion: self.conversion })
+        LandedRecord(Self { records, conversion: self.conversion, pieces: self.pieces.clone() })
     }
 }
 
@@ -424,28 +454,8 @@ impl TierTensor {
 pub(in crate::experts) struct LandedRecord(TierTensor);
 
 impl LandedRecord {
-    /// The pieces converting a stored record into a tier record: (what of
-    /// the stored record each reads, tier record bytes), the tier bytes of
-    /// every one disjoint from the others', together covering the record.
-    /// As stored, one piece, its stored bytes; by a row conversion, pieces
-    /// of whole stored tiles of at most [`CONVERSION_PIECE`] source bytes,
-    /// each its rows of the record (`RowConversion::pieces`).
-    fn pieces(&self, stored: u64) -> Vec<(std::ops::Range<usize>, std::ops::Range<usize>)> {
-        match self.0.conversion {
-            Conversion::Stored => {
-                let bytes = usize::try_from(stored).expect("a stored record the host addresses");
-                vec![(0..bytes, 0..bytes)]
-            }
-            Conversion::Rows { conversion, rows, k } => {
-                let row = conversion.source_bytes(conversion.tile(), k);
-                let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
-                let record_bytes = usize::try_from(stored).unwrap_or(usize::MAX);
-                let piece_bytes = conversion_piece_bytes(record_bytes, workers, row);
-                let tiles = std::num::NonZeroUsize::new((piece_bytes / row).max(1))
-                    .expect("at least one tile a piece");
-                conversion.pieces(k, rows, tiles).expect("a tier tensor's rows convert").collect()
-            }
-        }
+    fn pieces(&self) -> &ConversionPieces {
+        &self.0.pieces
     }
 
     /// Convert piece `(from, to)` of stored record `stored` (the whole
@@ -456,8 +466,8 @@ impl LandedRecord {
     ///
     /// No read lands in `stored` and no device work reads or writes the
     /// record until its landing ends, and no other piece of it writes `to`.
-    unsafe fn convert(&self, stored: &[u8], (from, to): (std::ops::Range<usize>, std::ops::Range<usize>)) {
-        let LandedRecord(TierTensor { records, conversion }) = self;
+    unsafe fn convert(&self, stored: &[u8], (from, to): ConversionPiece) {
+        let LandedRecord(TierTensor { records, conversion, .. }) = self;
         // SAFETY: the caller's; the pieces' ranges are disjoint, so this one
         // alone writes `to`.
         assert!(to.end as u64 <= records.bytes(), "a piece past its tier record");
@@ -557,7 +567,7 @@ pub(in crate::experts) struct Converting {
     landing: Landing,
     ended: Ended,
     /// Each piece: its tensor, and its (stored, tier) byte ranges.
-    pieces: Vec<(usize, (std::ops::Range<usize>, std::ops::Range<usize>))>,
+    pieces: Vec<(usize, ConversionPiece)>,
     then: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// How urgently its pieces run (`compute::Job::want`): a step's
     /// miss's, or a hint's until a request names its expert.
@@ -673,7 +683,7 @@ impl Converting {
             .tensors
             .iter()
             .enumerate()
-            .flat_map(|(index, tensor)| tensor.tier.pieces(tensor.bytes).into_iter().map(move |piece| (index, piece)))
+            .flat_map(|(index, tensor)| tensor.tier.pieces().conveyor.iter().cloned().map(move |piece| (index, piece)))
             .collect();
         Self {
             landing,
@@ -709,7 +719,7 @@ impl Drop for Converting {
 
 // SAFETY: the workers that run its pieces share it: each piece reads its
 // stored record and writes its own range of the tier record, disjoint from
-// every other piece's (`TierTensor::pieces`), and the end runs alone, after
+// every other piece's (`LandedRecord::pieces`), and the end runs alone, after
 // every piece.
 unsafe impl Sync for Converting {}
 
@@ -1156,11 +1166,9 @@ impl PipelinedLanding {
             return;
         }
         self.state.submitted.get_or_init(std::time::Instant::now);
-        let pieces = tensor.tier.pieces(tensor.bytes);
         let job = std::sync::Arc::new(TensorConverting {
             state: self.state.clone(),
             tensor,
-            pieces,
             ended: std::sync::atomic::AtomicBool::new(false),
         });
         compute.submit(job);
@@ -1179,7 +1187,6 @@ impl PipelinedLanding {
 struct TensorConverting {
     state: std::sync::Arc<PipelinedState>,
     tensor: LandingTensor,
-    pieces: Vec<(std::ops::Range<usize>, std::ops::Range<usize>)>,
     ended: std::sync::atomic::AtomicBool,
 }
 
@@ -1198,7 +1205,7 @@ impl Drop for TensorConverting {
 
 impl super::compute::Job for TensorConverting {
     fn pieces(&self) -> usize {
-        self.pieces.len()
+        self.tensor.tier.pieces().pipelined.len()
     }
 
     fn piece(&self, index: usize) {
@@ -1209,7 +1216,7 @@ impl super::compute::Job for TensorConverting {
         self.state.began.get_or_init(|| started);
         let held = self.tensor.staging.hold(self.tensor.staged);
         // SAFETY: `PipelinedLanding::submit_tensor`'s contract.
-        unsafe { self.tensor.tier.convert(held.as_slice_at(self.tensor.lead, self.tensor.bytes), self.pieces[index].clone()) };
+        unsafe { self.tensor.tier.convert(held.as_slice_at(self.tensor.lead, self.tensor.bytes), self.tensor.tier.pieces().pipelined[index].clone()) };
         LandingAccount::add(&self.state.worked, started.elapsed());
     }
 
@@ -1329,6 +1336,43 @@ mod tests {
     use seismic::{BackendName, Element, Tensor};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
+
+    #[test]
+    fn quantized_landings_share_ranges_but_write_separate_records() {
+        let device = crate::test_support::open_backend(&seismic::Devices::discover(&[]).unwrap(), BackendName::Cpu).unwrap();
+        let charges = seismic::Charges::tally(&device);
+        let source = Element::named("gguf_iq3_xxs").unwrap();
+        let resident = Element::named("iq3xxs@rows16").unwrap();
+        let conversion = seismic::cpu::repack::resolve(source.name(), resident.name()).unwrap();
+        // A partial final tile, with enough input for multiple pieces even on one CPU.
+        let (rows, k) = (641usize, 2560usize);
+        let stored = conversion.source_bytes(rows, k);
+        let bytes = rows.next_multiple_of(conversion.tile()) * conversion.stored_row_bytes(k).unwrap();
+        let tensor = Tensor::shared(&charges, Element::i32(), &[2, bytes as u64 / 4]).unwrap();
+        let records = Records::rows(&tensor, bytes as u64, 2).unwrap();
+        let tier = TierTensor::new(records, source, resident, [rows as u64, k as u64], stored as u64).unwrap();
+        let first = tier.landed(0);
+        let second = tier.landed(1);
+        assert!(std::ptr::eq(first.pieces(), second.pieces()));
+        assert!(first.pieces().conveyor.len() > 1);
+        assert!(first.pieces().pipelined.len() >= first.pieces().conveyor.len());
+
+        let mut expected = vec![0; 2 * bytes];
+        for (i, record) in [first, second].iter().enumerate() {
+            let input = (0..stored).map(|j| ((j + i) % 251) as u8).collect::<Vec<_>>();
+            conversion.piece(k, rows, 0..rows, &input, &mut expected[i * bytes..][..bytes]).unwrap();
+            // SAFETY: the input is complete and only this thread touches the records.
+            let pieces = record.pieces();
+            let ranges = if i == 0 { &pieces.pipelined } else { &pieces.conveyor };
+            for piece in ranges.iter().rev() {
+                unsafe { record.convert(&input, piece.clone()) };
+            }
+        }
+        let mut actual = vec![0; expected.len()];
+        // SAFETY: both conversions have finished.
+        unsafe { tensor.read_shared(0, &mut actual).unwrap() };
+        assert!(actual == expected, "the two whole records must match, including tail padding");
+    }
 
     fn test_converting(cancel_before_piece: bool) -> (Ended, bool, i32) {
         let device = crate::test_support::open_backend(&seismic::Devices::discover(&[]).unwrap(), BackendName::Cpu).unwrap();
