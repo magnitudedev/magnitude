@@ -194,15 +194,16 @@ impl NvmlDevice {
         }
     }
 
-    pub fn sample(&self) -> Option<MemorySample> {
+    pub fn sample(&self) -> Result<MemorySample, ProcessMemoryError> {
         let mut memory = MemoryV2 {
             version: MEMORY_V2_VERSION,
             ..MemoryV2::default()
         };
-        if unsafe { (self.nvml.memory_info)(self.handle, &mut memory) } != 0 {
-            return None;
+        let status = unsafe { (self.nvml.memory_info)(self.handle, &mut memory) };
+        if status != 0 {
+            return Err(ProcessMemoryError::Query(status));
         }
-        Some(MemorySample {
+        Ok(MemorySample {
             total: memory.total,
             reserved: memory.reserved,
             free: memory.free,

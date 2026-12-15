@@ -22,7 +22,7 @@
 //! its allocation names, and freed from it as the buffer's last handle
 //! drops.
 
-use seismic_compiler::errors::ExecutionError;
+use seismic_native_target::errors::ExecutionError;
 use seismic_memory::entry::{Backed, Entry, Wiring};
 use seismic_memory::{AllocationFailure, HostBlock, PageSize};
 use std::collections::HashMap;
@@ -208,6 +208,26 @@ impl Carver {
         drop(to_drop);
     }
 
+    /// Release `entry`'s idle filling block, if any, outside the carver's lock.
+    /// Returns `true` when an idle block was evicted and its charge freed.
+    fn evict_idle(&self, entry: &Arc<dyn Entry>) -> bool {
+        let key = Self::key(entry);
+        let idle = {
+            let mut filling = self
+                .filling
+                .lock()
+                .expect("the carver's lock is never held across a panic");
+            filling
+                .get(&key)
+                .is_some_and(Filling::idle)
+                .then(|| filling.remove(&key))
+                .flatten()
+        };
+        let evicted = idle.is_some();
+        drop(idle);
+        evicted
+    }
+
     /// `bytes` (at most [`CARVED_LIMIT`], at least one byte's room) at
     /// `alignment` from `entry`'s filling block, a new one (of the larger of
     /// the request's whole pages and [`CARVED_BLOCK_PAGES`]) when it has no
@@ -216,11 +236,12 @@ impl Carver {
     /// buffer fills alone never retires the room of one whose buffers keep
     /// it (the weights' 64 KiB blocks held 1.28 MB idle behind 128 and 160
     /// KiB buffers that each took a block of their own); an idle one, which
-    /// returns whole as it is replaced, is replaced, so a buffer made and
-    /// dropped with nothing beside it reuses its block.
+    /// returns whole as it is replaced, is evicted before allocating its
+    /// replacement so its idle charge never causes a tight entry to refuse
+    /// the replacement.
     fn carve(&self, bytes: u64, alignment: u64, page: u64, entry: &Arc<dyn Entry>) -> Result<PageRange, ExecutionError> {
         let key = Self::key(entry);
-        {
+        let evicted_idle = {
             let mut filling = self.filling.lock().expect("the carver's lock is never held across a panic");
             if let Some(current) = filling.get_mut(&key) {
                 if current.idle() && current.used != 0 {
@@ -234,8 +255,13 @@ impl Carver {
                     current.used = offset + bytes;
                     return Ok(PageRange { block: Some(current.block.clone()), offset, bytes });
                 }
+                current.idle().then(|| filling.remove(&key)).flatten()
+            } else {
+                None
             }
-        }
+        };
+        let had_idle = evicted_idle.is_some();
+        drop(evicted_idle);
         let pages = bytes.max(1).div_ceil(page).max(CARVED_BLOCK_PAGES);
         let block = PageBlock::allocate(pages * page, entry)?;
         let room = |held: &Filling| held.block.bytes() - held.used;
@@ -245,7 +271,7 @@ impl Carver {
             match filling.get(&key) {
                 Some(current) if !current.idle() && room(current) >= room(&fresh) => (false, Some(fresh)),
                 current => {
-                    let first = current.is_none();
+                    let first = current.is_none() && !had_idle;
                     let replaced = filling.insert(key, fresh);
                     (first, replaced)
                 }
@@ -325,8 +351,22 @@ impl WritableBuffer {
             .max(1)
             .checked_next_multiple_of(page)
             .ok_or_else(|| allocation_error(AllocationFailure::Unrepresentable))?;
-        let block = PageBlock::allocate(whole, entry)?;
+        let block = match PageBlock::allocate(whole, entry) {
+            Ok(block) => block,
+            Err(error) => {
+                if Carver::process().evict_idle(entry) {
+                    PageBlock::allocate(whole, entry)?
+                } else {
+                    return Err(error);
+                }
+            }
+        };
         Ok(Self(Buffer { inner: Arc::new(Allocation::Whole { block, bytes }) }))
+    }
+
+    /// The host address of byte 0 for writing. Valid while any handle is alive.
+    pub fn data_pointer_mut(&self) -> *mut u8 {
+        self.0.data_pointer().cast_mut()
     }
 
     /// Copies `bytes` into the buffer at `offset`. The range lies inside the
@@ -337,7 +377,7 @@ impl WritableBuffer {
         let range = self.range(offset, bytes.len());
         // In-range by `range`; the source is a separate host slice.
         unsafe {
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.data_pointer().add(range), bytes.len())
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.data_pointer_mut().add(range), bytes.len())
         };
     }
 }
@@ -382,13 +422,14 @@ impl Buffer {
         self.len() == 0
     }
 
-    /// The host address of byte 0. Valid while any handle is alive.
-    pub fn data_pointer(&self) -> *mut u8 {
+    /// The host address of byte 0 (read-only). Valid while any handle is alive.
+    /// Mutable host pointers are exposed exclusively via [`WritableBuffer::data_pointer_mut`].
+    pub fn data_pointer(&self) -> *const u8 {
         match &*self.inner {
-            Allocation::Whole { block, .. } => block.base().as_ptr(),
+            Allocation::Whole { block, .. } => block.base().as_ptr().cast_const(),
             // In the block by construction.
-            Allocation::Carved(range) => unsafe { range.block().base().as_ptr().add(range.offset as usize) },
-            Allocation::Borrowed(region) => region.pointer.as_ptr(),
+            Allocation::Carved(range) => unsafe { range.block().base().as_ptr().add(range.offset as usize).cast_const() },
+            Allocation::Borrowed(region) => region.pointer.as_ptr().cast_const(),
         }
     }
 
@@ -434,6 +475,11 @@ mod tests {
     impl Held {
         fn new() -> (Arc<Self>, Tally) {
             let tally = Tally::unbounded(StoreIdentity::HostRam);
+            (Arc::new(Self { tally: tally.clone(), closing: Mutex::new(Some(Vec::new())) }), tally)
+        }
+
+        fn limited(limit: u64) -> (Arc<Self>, Tally) {
+            let tally = Tally::limited(StoreIdentity::HostRam, limit);
             (Arc::new(Self { tally: tally.clone(), closing: Mutex::new(Some(Vec::new())) }), tally)
         }
 
@@ -647,7 +693,7 @@ mod tests {
         let pointer = std::ptr::NonNull::new(owner.as_ptr().cast_mut()).unwrap();
         let buffer = unsafe { Buffer::borrowed(pointer, 16, owner.clone()) };
         assert_eq!(buffer.len(), 16);
-        assert_eq!(buffer.data_pointer().cast_const(), owner.as_ptr());
+        assert_eq!(buffer.data_pointer(), owner.as_ptr());
         let mut bytes = [0; 4];
         buffer.read(12, &mut bytes);
         assert_eq!(bytes, [12, 13, 14, 15]);
@@ -730,6 +776,60 @@ mod tests {
         });
         let buffer = WritableBuffer::new(64, 64, &reentrant).expect("buffer");
         drop(buffer);
+    }
+
+    /// An idle carved block kept on an open entry never causes a tight
+    /// large-buffer allocation (`> CARVED_LIMIT`) on the same entry to fail:
+    /// the carver evicts its idle cache block to free the entry's full budget.
+    #[test]
+    fn an_idle_carved_block_is_evicted_when_a_large_buffer_needs_its_room() {
+        let page = seismic_memory::host_page().unwrap();
+        let limit = CARVED_LIMIT + page;
+        let (held, tally) = Held::limited(limit);
+        let entry: Arc<dyn Entry> = held.clone();
+        drop(WritableBuffer::new(64, 64, &entry).expect("small carved buffer"));
+        assert_eq!(tally.held(), CARVED_BLOCK_PAGES * page, "idle block cached while entry stays open");
+        let large = WritableBuffer::new(limit, 64, &entry).expect("large buffer evicts idle carved block");
+        assert_eq!(tally.held(), limit);
+        drop(large);
+        assert_eq!(tally.held(), 0);
+        held.close();
+    }
+
+    /// An idle carved block that is too small for the next carved request is
+    /// evicted before allocating its replacement, so a tight entry never
+    /// momentarily needs `old_idle + new_block`.
+    #[test]
+    fn an_idle_carved_block_is_evicted_before_growing_to_a_larger_carved_buffer() {
+        let page = seismic_memory::host_page().unwrap();
+        let grown = (2 * CARVED_BLOCK_PAGES * page).min(CARVED_LIMIT);
+        let (held, tally) = Held::limited(grown);
+        let entry: Arc<dyn Entry> = held.clone();
+        drop(WritableBuffer::new(64, 64, &entry).expect("small carved buffer"));
+        assert_eq!(tally.held(), CARVED_BLOCK_PAGES * page);
+        let larger = WritableBuffer::new(grown, 64, &entry).expect("larger carved buffer evicts idle block first");
+        assert_eq!(tally.held(), grown);
+        drop(larger);
+        held.close();
+        assert_eq!(tally.held(), 0);
+    }
+
+    #[test]
+    fn data_pointer_is_const_and_writable_buffer_exposes_mut() {
+        let writable = WritableBuffer::new(64, 64, &entry()).expect("buffer");
+        let const_ptr: *const u8 = writable.data_pointer();
+        let mut_ptr: *mut u8 = writable.data_pointer_mut();
+        assert_eq!(const_ptr, mut_ptr.cast_const());
+        let owner = std::sync::Arc::new(vec![1u8, 2, 3, 4]);
+        let borrowed = unsafe {
+            Buffer::borrowed(
+                std::ptr::NonNull::new(owner.as_ptr().cast_mut()).unwrap(),
+                4,
+                owner.clone(),
+            )
+        };
+        let borrowed_ptr: *const u8 = borrowed.data_pointer();
+        assert_eq!(borrowed_ptr, owner.as_ptr());
     }
 }
 

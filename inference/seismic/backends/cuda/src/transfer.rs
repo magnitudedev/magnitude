@@ -21,7 +21,7 @@ use crate::buffer::Buffer;
 use crate::direct::HostWord;
 use crate::driver::Stream;
 use crate::executor::{Device, PooledEvent};
-use seismic_compiler::errors::ExecutionError;
+use seismic_native_target::errors::ExecutionError;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -90,6 +90,10 @@ struct QueueState {
     fault: Option<String>,
     /// Latest batch value queued on `stream`.
     queued: u32,
+    /// Retained graph/module owners from `launch_on_stream` batches, released
+    /// once `done` reaches each entry's queued completion value (or quarantined
+    /// if the queue faults or fails to synchronize on drop).
+    retained: VecDeque<(u32, Vec<Arc<dyn std::any::Any + Send + Sync>>)>,
     /// Cross-stream `PooledEvent`s waited on via `cuStreamWaitEvent` on this
     /// transfer stream, retained until the waiting batch or event completes so
     /// `EventPool` cannot recycle and re-record them while `cuStreamWaitEvent`
@@ -158,6 +162,7 @@ impl TransferQueue {
             state: std::sync::Mutex::new(QueueState {
                 fault: None,
                 queued: 0,
+                retained: VecDeque::new(),
                 pending_waits: VecDeque::new(),
             }),
         })
@@ -347,6 +352,7 @@ impl TransferQueue {
     /// `cuEventDestroy_v2` take the driver context write-lock and deadlock
     /// against host-gated `WAIT_VALUE_32` graphs on WDDM).
     pub fn synchronize(&self) -> Result<(), ExecutionError> {
+        self.stream.synchronize_direct().map_err(|e| submission(e).unfenced())?;
         if self.faulted() {
             let state = self.state.lock().expect("transfer queue lock is never poisoned");
             if let Some(reason) = state.fault.as_deref() {
@@ -355,7 +361,7 @@ impl TransferQueue {
                 )));
             }
         }
-        self.stream.synchronize_direct().map_err(submission)
+        Ok(())
     }
 
     /// Run `f` with a [`crate::direct::DirectBatch`] targeting this transfer
@@ -428,7 +434,7 @@ impl TransferQueue {
                 let res = f(&mut batch);
                 match res {
                     Ok(out) => {
-                        batch.disarm();
+                        let retained = batch.disarm();
                         let signaled = self
                             .queue(&[], value)
                             .and_then(|()| {
@@ -441,10 +447,22 @@ impl TransferQueue {
                             .map_err(submission);
                         match signaled {
                             Ok(()) => {
+                                let reached = self.done.load();
+                                while state
+                                    .retained
+                                    .front()
+                                    .is_some_and(|(v, _)| (reached.wrapping_sub(*v) as i32) >= 0)
+                                {
+                                    state.retained.pop_front();
+                                }
+                                if !retained.is_empty() {
+                                    state.retained.push_back((value, retained));
+                                }
                                 state.queued = value;
                                 Ok((out, event))
                             }
                             Err(err) => {
+                                crate::direct::quarantine_owners(retained);
                                 state.fault = Some(err.to_string());
                                 self.faulted.store(true, Ordering::Release);
                                 faulted_now = true;
@@ -639,14 +657,14 @@ impl TransferQueue {
     /// complete, or why it never will be: the queue faulted (a driver call
     /// failed while a batch was queued, or a copy faulted, its error the
     /// stream's). A fault is reported once the stream has drained, or once
-    /// the context is lost (the stream's query fails): either way no copy of
-    /// any batch still writes.
+    /// the stream query fails. The latter cannot establish retirement and
+    /// leaves the batch's resources quarantined.
     pub fn completed(&self, value: u32) -> Result<bool, ExecutionError> {
         let reached = || (self.done.load().wrapping_sub(value) as i32) >= 0;
         if !self.faulted() && reached() {
             return Ok(true);
         }
-        if !self.stream.query().map_err(submission)? {
+        if !self.stream.query().map_err(|error| submission(error).unfenced())? {
             return Ok(false);
         }
         if !self.faulted() && reached() {
@@ -670,7 +688,14 @@ impl Drop for TransferQueue {
         if self.stream.synchronize().is_ok() {
             // SAFETY: dropped once, here; the stream writes it no more.
             unsafe { std::mem::ManuallyDrop::drop(&mut self.done) };
-        } else if let Ok(mut state) = self.state.lock() {
+        } else {
+            let state = self
+                .state
+                .get_mut()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for (_, owners) in state.retained.drain(..) {
+                crate::direct::quarantine_owners(owners);
+            }
             // Stream could not be synchronized: quarantine waited events so
             // they are never recycled while a pending `cuStreamWaitEvent` may
             // still reference them.
@@ -774,7 +799,7 @@ extern "C" __global__ void spin(unsigned int* out, Words words, unsigned int* sc
     /// a transfer alone.
     #[test]
     fn a_transfer_runs_beside_a_running_kernel() {
-        let Some((_exclusive, crate::OpenedCuda { service: device, device: description })) = crate::test_device() else { return };
+        let Some((_exclusive, crate::OpenedCuda { service: device, info: description })) = crate::test_device() else { return };
         let (source, destination) = buffers(&device, |at| at as u8);
         let queue = TransferQueue::new(&device).unwrap();
         // The rate alone, over a warm batch and a timed one.
@@ -792,7 +817,7 @@ extern "C" __global__ void spin(unsigned int* out, Words words, unsigned int* sc
         eprintln!("transfer rate: {rate:.2} GB/s over {} MiB", BYTES >> 20);
 
         // A kernel spinning about 0.5 s, then a transfer queued behind it.
-        let capability = description.device_info().compute_capability;
+        let capability = description.compute_capability;
         let architecture = u32::from(capability.major) * 10 + u32::from(capability.minor);
         let cubin = crate::nvrtc::compile_cubin_named(SPIN, "spin.cu", architecture, &["spin"]).unwrap();
         let module = DirectModule::load(&device, &cubin.image, &[cubin.lowered_names[0].as_str()]).unwrap();
@@ -854,7 +879,7 @@ extern "C" __global__ void sum(const unsigned long long* data, unsigned long lon
             return;
         }
         let device = opened.service;
-        let capability = opened.device.device_info().compute_capability;
+        let capability = opened.info.compute_capability;
         let architecture = u32::from(capability.major) * 10 + u32::from(capability.minor);
         let cubin = crate::nvrtc::compile_cubin_named(SUM, "sum.cu", architecture, &["sum"]).unwrap();
         let module = DirectModule::load(&device, &cubin.image, &[cubin.lowered_names[0].as_str()]).unwrap();
@@ -928,7 +953,7 @@ extern "C" __global__ void sum(const unsigned long long* data, unsigned long lon
         // (`HostWord::wake_after`) while a host-gated flight guard is active.
         let mut seen_raw = std::collections::HashSet::new();
         {
-            let _gated = device.begin_host_gated_flight();
+            let _gated = device.begin_host_gated_flight().unwrap();
             for step in 1u32..=80 {
                 let ev = queue.copy_event(&items, step * 2 - 1).unwrap();
                 seen_raw.insert(ev.raw() as usize);

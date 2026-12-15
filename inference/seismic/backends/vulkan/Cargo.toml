@@ -6,17 +6,20 @@ license.workspace = true
 
 # The Vulkan backend of Seismic's direct native route. It is built on Linux
 # and Windows only; dependents gate it with `cfg(not(target_os = "macos"))`.
+[features]
+# Embedded C++ spirv-tools validator (optional so discovery/runtime/CUDA/Metal
+# builds do not compile spirv-tools-sys).
+spirv-val = ["dep:spirv-tools"]
+
 [dependencies]
 seismic-topology.workspace = true
-seismic-compiler.workspace = true
 seismic-memory.workspace = true
 seismic-lang.workspace = true
 seismic-native-library.workspace = true
 seismic-native-target.workspace = true
 tracing.workspace = true
 ash = "=0.38.0"
-glslang = "=0.8.1"
-spirv-tools = "=0.13.3"
+spirv-tools = { version = "=0.13.3", optional = true }
 
 [dev-dependencies]
 # The recorded devices, whose heaps and memory types the backend is held to.

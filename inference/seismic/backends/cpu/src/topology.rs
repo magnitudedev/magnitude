@@ -13,6 +13,30 @@ pub fn kind() -> KindReport {
     }
 }
 
+/// The pre-open CPU report uses the same permissions and worker limit as opening.
+pub fn report(
+    mut identity: String,
+    cache: seismic_topology::CacheSize,
+    processors: &seismic_topology::Processors,
+) -> seismic_topology::CpuReport {
+    let (availability, properties) = match crate::open::capabilities(processors) {
+        Ok(host) => {
+            identity.push_str(&format!(";isa={}", host.tier.tier().name()));
+            (seismic_topology::Availability::Available, Some(seismic_lang::device::DeviceProperties::Cpu(host.properties)))
+        }
+        Err(reason) => (seismic_topology::Availability::Unavailable { reason }, None),
+    };
+    if cache.bytes > 0 {
+        identity.push_str(&format!(";cache={}", cache.bytes));
+    }
+    seismic_topology::CpuReport {
+        name: format!("Host CPU ({})", std::env::consts::ARCH),
+        identity, cache, availability, properties,
+        max_allocation: crate::MAX_ALLOCATION_BYTES,
+        kind: kind(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use seismic_topology::fixtures::{gb10, m4_pro, rtx3090};
@@ -26,4 +50,13 @@ mod tests {
             assert_eq!(reports.cpu.max_allocation, crate::MAX_ALLOCATION_BYTES);
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn cpu_report_does_not_invent_a_worker_when_no_core_is_allowed() {
+    let empty = seismic_topology::Processors::flat(Default::default(), std::num::NonZeroUsize::MIN);
+    let report = report("test".into(), seismic_topology::CacheSize::UNREPORTED, &empty);
+    assert!(matches!(report.availability, seismic_topology::Availability::Unavailable { .. }));
+    assert!(report.properties.is_none());
 }

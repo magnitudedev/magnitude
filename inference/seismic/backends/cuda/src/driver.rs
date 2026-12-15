@@ -15,14 +15,13 @@
 //! threads, which is why the handles below are `Send + Sync`.
 
 use libloading::Library;
-use std::collections::VecDeque;
 use std::ffi::{c_char, c_int, c_uchar, c_uint, c_void, CStr};
 use std::fmt;
 use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
-type DeferredFlightDone = Box<dyn Fn() -> bool + Send>;
+type DeferredFlightDone = Box<dyn Fn() -> Result<bool, DriverError> + Send>;
 
 #[derive(Default)]
 struct MemoryGateState {
@@ -30,10 +29,10 @@ struct MemoryGateState {
     /// `WAIT_VALUE_32` (`DecodeReactor` unified decode flights).
     active_host_gated: u32,
     /// Event-backed completion predicates for launched host-gated flights,
-    /// drained lock-free via `cuEventQuery` instead of `cuLaunchHostFunc`
+    /// observed via `cuEventQuery` instead of `cuLaunchHostFunc`
     /// (which takes the CUDA driver's context write-lock and can deadlock
     /// against parked `WAIT_VALUE_32` graphs on WDDM).
-    deferred_flights: VecDeque<DeferredFlightDone>,
+    deferred_flights: Vec<DeferredFlightDone>,
     /// Threads waiting to enter `Context::changing_memory()`.
     changing_memory_waiting: u32,
     /// True while a thread holds `Context::changing_memory()`.
@@ -43,6 +42,9 @@ struct MemoryGateState {
 #[derive(Default)]
 struct MemoryGate {
     state: Mutex<MemoryGateState>,
+    /// Published under state, also checked on context entry without locking.
+    /// A lost gate fence persists across all opens of this primary context.
+    failure: OnceLock<DriverError>,
     changed: Condvar,
     /// Lock-free mirror of `state.active_host_gated` so hot-path callers
     /// (such as `EventPool` drop/release and `moves::try_prepare`) can check
@@ -56,6 +58,22 @@ struct MemoryGate {
 }
 
 impl MemoryGate {
+    fn check(&self) -> Result<(), DriverError> {
+        match self.failure.get() {
+            Some(error) => Err(error.clone()),
+            None => Ok(()),
+        }
+    }
+
+    fn quarantine_locked(&self, _state: &mut MemoryGateState, cause: impl fmt::Display) {
+        self.failure.get_or_init(|| DriverError {
+            operation: "host-gated flight",
+            code: 0,
+            description: format!("primary context quarantined, completion unknown: {cause}"),
+        });
+        self.changed.notify_all();
+    }
+
     fn sync_pending_locked(&self, state: &MemoryGateState) {
         let pending = state
             .changing_memory_waiting
@@ -68,21 +86,25 @@ impl MemoryGate {
     /// returning the completed closures so callers drop them OUTSIDE
     /// `self.state` (avoiding re-entering `MemoryGate` from `PooledEvent::drop`).
     fn prune_deferred_locked(&self, state: &mut MemoryGateState) -> Vec<DeferredFlightDone> {
-        if state.deferred_flights.is_empty() {
-            return Vec::new();
-        }
         let mut done = Vec::new();
-        let mut remaining = VecDeque::with_capacity(state.deferred_flights.len());
-        while let Some(pred) = state.deferred_flights.pop_front() {
-            if pred() {
-                done.push(pred);
-            } else {
-                remaining.push_back(pred);
+        if self.failure.get().is_some() {
+            return done;
+        }
+        let mut index = 0;
+        while index < state.deferred_flights.len() {
+            match state.deferred_flights[index]() {
+                Ok(true) => done.push(state.deferred_flights.swap_remove(index)),
+                Ok(false) => index += 1,
+                Err(error) => {
+                    // Keep the event, stream and permit. Retrying a permanent
+                    // failure as NOT_READY would block every memory writer.
+                    self.quarantine_locked(state, error);
+                    break;
+                }
             }
         }
-        state.deferred_flights = remaining;
         if !done.is_empty() {
-            state.active_host_gated = state.active_host_gated.saturating_sub(done.len() as u32);
+            state.active_host_gated -= done.len() as u32;
             self.active_host_gated
                 .store(state.active_host_gated, AtomicOrdering::Release);
             if state.active_host_gated == 0 && state.changing_memory_waiting > 0 {
@@ -117,22 +139,37 @@ impl Drop for ChangingMemoryGuard<'_> {
 /// signaled or self-gated, preventing `libcuda.so` context-lock deadlocks.
 pub struct HostGatedFlightGuard {
     stack: Arc<StackGrowth>,
-    released: bool,
+    state: FlightState,
+}
+
+enum FlightState {
+    Reserved,
+    Issued,
+    Deferred,
 }
 
 impl HostGatedFlightGuard {
+    /// From the first successful wait onward, dropping the permit without
+    /// handing off a fence must fail all waiters, never release the context.
+    pub(crate) fn issued(&mut self) {
+        self.state = FlightState::Issued;
+    }
+
     /// Transfer this flight permit to `MemoryGate` to be retired automatically
-    /// once `done()` returns `true` (e.g. a recorded `PooledEvent::query()`),
+    /// once `done()` returns `Ok(true)` (e.g. a recorded `PooledEvent::query()`),
     /// eliminating `cuLaunchHostFunc` from the decode hot path.
-    pub(crate) fn release_when(mut self, done: impl Fn() -> bool + Send + 'static) {
-        self.released = true;
+    pub(crate) fn release_when(
+        mut self,
+        done: impl Fn() -> Result<bool, DriverError> + Send + 'static,
+    ) -> Result<(), DriverError> {
+        self.state = FlightState::Deferred;
         let gate = &self.stack.memory_gate;
         let retired = {
             let mut state = gate
                 .state
                 .lock()
                 .expect("a device's driver memory gate lock is never poisoned");
-            state.deferred_flights.push_back(Box::new(done));
+            state.deferred_flights.push(Box::new(done));
             let retired = gate.prune_deferred_locked(&mut state);
             // Wake any `changing_memory()` waiter that entered indefinite
             // `wait()` while `deferred_flights` was empty so it transitions to
@@ -143,12 +180,13 @@ impl HostGatedFlightGuard {
             retired
         };
         drop(retired);
+        gate.check()
     }
 }
 
 impl Drop for HostGatedFlightGuard {
     fn drop(&mut self) {
-        if self.released {
+        if matches!(self.state, FlightState::Deferred) {
             return;
         }
         let gate = &self.stack.memory_gate;
@@ -156,7 +194,11 @@ impl Drop for HostGatedFlightGuard {
             .state
             .lock()
             .expect("a device's driver memory gate lock is never poisoned");
-        state.active_host_gated = state.active_host_gated.saturating_sub(1);
+        if matches!(self.state, FlightState::Issued) {
+            gate.quarantine_locked(&mut state, "issued wait lost its completion fence");
+            return;
+        }
+        state.active_host_gated -= 1;
         gate.active_host_gated
             .store(state.active_host_gated, AtomicOrdering::Release);
         if state.changing_memory_waiting > 0
@@ -444,6 +486,15 @@ pub struct DriverError {
 }
 
 impl DriverError {
+    // CUDA result codes are nonnegative. A local refusal happens before CUDA
+    // sees the request and must remain distinguishable from a driver OOM.
+    pub(crate) const LEDGER_REFUSED: i32 = i32::MIN;
+
+    /// The allocation did not fit, either in the ledger or on the device.
+    pub fn is_capacity_refusal(&self) -> bool {
+        matches!(self.code, Self::LEDGER_REFUSED | 2)
+    }
+
     /// CUDA result codes that mean the device or its context is gone
     /// (`CUDA_ERROR_DEINITIALIZED`, `_ILLEGAL_ADDRESS`, `_LAUNCH_TIMEOUT`,
     /// `_LAUNCH_FAILED`, `_ASSERT`, `_HARDWARE_STACK_ERROR`,
@@ -461,7 +512,7 @@ impl DriverError {
     /// another process holds the device (`CUDA_ERROR_DEVICE_UNAVAILABLE`,
     /// as an exclusive-process device is).
     pub fn is_busy(&self) -> bool {
-        matches!(self.code, 2 | 46)
+        self.is_capacity_refusal() || self.code == 46
     }
 }
 
@@ -571,8 +622,15 @@ unsafe impl Send for Context {}
 unsafe impl Sync for Context {}
 
 impl Context {
+    pub(crate) fn supports_graph_batch_mem_op(&self) -> bool {
+        self.driver.graph_add_batch_mem_op_node.is_some()
+            && self.driver.graph_exec_batch_mem_op_node_set_params.is_some()
+    }
+
     /// Ordinal `ordinal`'s primary context.
     pub fn retain(driver: Arc<Driver>, ordinal: c_int) -> Result<Arc<Self>, DriverError> {
+        let stack = stack_growth(ordinal);
+        stack.memory_gate.check()?;
         let mut raw = std::ptr::null_mut();
         unsafe {
             driver.check(
@@ -589,7 +647,7 @@ impl Context {
             small_transfer_staging: std::sync::Mutex::new(None),
             driver_memory: OnceLock::new(),
             own_entry: OnceLock::new(),
-            stack: stack_growth(ordinal),
+            stack,
             stack_limit: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             limit_calls: std::sync::atomic::AtomicUsize::new(0),
@@ -778,7 +836,7 @@ impl Context {
     /// another's free reads as less taken, at least nothing (the work only
     /// takes).
     fn taken_by<T>(&self, work: impl FnOnce() -> Result<T, DriverError>) -> Result<(T, u64), DriverError> {
-        let _measuring = self.changing_memory();
+        let _measuring = self.changing_memory()?;
         let _current = self.enter()?;
         let driver = &self.driver;
         let free = || {
@@ -801,7 +859,7 @@ impl Context {
     /// device in the process, and never while a compute stream has an
     /// unresolved host-signaled `WAIT_VALUE_32` gate in flight (which would
     /// deadlock inside `libcuda.so`'s context lock).
-    pub(crate) fn changing_memory(&self) -> ChangingMemoryGuard<'_> {
+    pub(crate) fn changing_memory(&self) -> Result<ChangingMemoryGuard<'_>, DriverError> {
         self.stack.changing_memory()
     }
 
@@ -809,7 +867,7 @@ impl Context {
     /// exclusive memory-change permit iff no host-gated `WAIT_VALUE_32` flight
     /// and no other memory change is active, otherwise returns `None`
     /// immediately.
-    pub(crate) fn try_changing_memory(&self) -> Option<ChangingMemoryGuard<'_>> {
+    pub(crate) fn try_changing_memory(&self) -> Result<Option<ChangingMemoryGuard<'_>>, DriverError> {
         self.stack.try_changing_memory()
     }
 
@@ -822,8 +880,14 @@ impl Context {
     /// host-gated flight is still active (`active_host_gated > 0`), so a
     /// submitter holding `device.native.order` can never block a
     /// `NativeQueue::Fill` answerer needed to retire the active flight.
-    pub(crate) fn begin_host_gated_flight(&self) -> HostGatedFlightGuard {
+    pub(crate) fn begin_host_gated_flight(&self) -> Result<HostGatedFlightGuard, DriverError> {
         StackGrowth::begin_host_gated_flight(&self.stack)
+    }
+
+    /// A cross-rank coordinator could not release this stream's start gate.
+    /// Even a successfully recorded completion event may now stay pending.
+    pub(crate) fn quarantine_host_gate(&self, cause: &str) {
+        self.stack.quarantine_host_gate(cause);
     }
 
     /// Lock-free check for whether any `Context::changing_memory()` call is
@@ -979,9 +1043,16 @@ impl Context {
 }
 
 impl ContextInner {
+    /// Rejects new work once this primary context's memory gate has been
+    /// quarantined by an incomplete host-gated flight.
+    pub(crate) fn check_memory_gate(&self) -> Result<(), DriverError> {
+        self.stack.memory_gate.check()
+    }
+
     /// Makes this context current on the calling thread until the guard
     /// drops, restoring the previous binding afterwards.
     pub fn enter(&self) -> Result<Current<'_>, DriverError> {
+        self.check_memory_gate()?;
         let mut previous = std::ptr::null_mut();
         unsafe {
             self.driver.check(
@@ -996,6 +1067,7 @@ impl ContextInner {
             Ok(Current {
                 driver: &self.driver,
                 previous,
+                active: self.raw,
                 switched,
             })
         }
@@ -1010,6 +1082,13 @@ impl DropInChange for ContextInner {
     /// The context's release, which returns the stack and retained graph pool
     /// memory it holds, runs before the fields' charges drop inside one change.
     fn before_drop(&mut self) {
+        if self.stack.memory_gate.failure.get().is_some() {
+            // A parked wait may still reference context-owned storage.
+            // Do not destroy streams, release the primary context or its charges.
+            std::mem::forget(std::mem::take(self.stack_charges.get_mut().unwrap()));
+            std::mem::forget(std::mem::take(self.graph_charge.get_mut().unwrap()));
+            return;
+        }
         let blocking_events = std::mem::take(
             &mut *self
                 .blocking_events
@@ -1088,6 +1167,9 @@ pub(crate) const RESERVED_STACK_BYTES: usize = 1024;
 #[derive(Default)]
 pub(crate) struct StackGrowth {
     bytes: std::sync::atomic::AtomicU64,
+    // Shared across all opens of this CUDA primary context. Fill, memory
+    // changes and ordinary queue submission never need the cohort lock.
+    collective_issue: Mutex<()>,
     /// Coordinates exclusive driver memory calls (`Context::changing_memory`,
     /// `Context::taken_by`) with active host-gated `WAIT_VALUE_32` flights
     /// (`Context::begin_host_gated_flight`): one memory change at a time on
@@ -1106,7 +1188,7 @@ impl StackGrowth {
         self.bytes.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    fn changing_memory(&self) -> ChangingMemoryGuard<'_> {
+    fn changing_memory(&self) -> Result<ChangingMemoryGuard<'_>, DriverError> {
         let gate = &self.memory_gate;
         let mut state = gate
             .state
@@ -1124,6 +1206,12 @@ impl StackGrowth {
                     .lock()
                     .expect("a device's driver memory gate lock is never poisoned");
                 continue;
+            }
+            if let Err(error) = gate.check() {
+                state.changing_memory_waiting -= 1;
+                gate.sync_pending_locked(&state);
+                gate.changed.notify_all();
+                return Err(error);
             }
             if !state.changing_memory_active && state.active_host_gated == 0 {
                 break;
@@ -1145,10 +1233,10 @@ impl StackGrowth {
         state.changing_memory_active = true;
         gate.sync_pending_locked(&state);
         drop(state);
-        ChangingMemoryGuard { gate }
+        Ok(ChangingMemoryGuard { gate })
     }
 
-    fn try_changing_memory(&self) -> Option<ChangingMemoryGuard<'_>> {
+    fn try_changing_memory(&self) -> Result<Option<ChangingMemoryGuard<'_>>, DriverError> {
         let gate = &self.memory_gate;
         let mut state = gate
             .state
@@ -1163,13 +1251,21 @@ impl StackGrowth {
                 .lock()
                 .expect("a device's driver memory gate lock is never poisoned");
         }
+        gate.check()?;
         if state.changing_memory_active || state.active_host_gated > 0 {
-            return None;
+            return Ok(None);
         }
         state.changing_memory_active = true;
         gate.sync_pending_locked(&state);
         drop(state);
-        Some(ChangingMemoryGuard { gate })
+        Ok(Some(ChangingMemoryGuard { gate }))
+    }
+
+    fn quarantine_host_gate(&self, cause: &str) {
+        let gate = &self.memory_gate;
+        let mut state = gate.state.lock()
+            .expect("a device's driver memory gate lock is never poisoned");
+        gate.quarantine_locked(&mut state, cause);
     }
 
     fn has_changing_memory_pending(&self) -> bool {
@@ -1189,6 +1285,11 @@ impl StackGrowth {
             .lock()
             .expect("a device's driver memory gate lock is never poisoned");
         while state.changing_memory_active || state.changing_memory_waiting > 0 {
+            // Context entry will report the original error. No pending
+            // writer may recover a permit by waiting on a quarantined gate.
+            if gate.failure.get().is_some() {
+                return;
+            }
             let pruned = gate.prune_deferred_locked(&mut state);
             if !pruned.is_empty() {
                 drop(state);
@@ -1206,7 +1307,7 @@ impl StackGrowth {
         }
     }
 
-    fn begin_host_gated_flight(self: &Arc<Self>) -> HostGatedFlightGuard {
+    fn begin_host_gated_flight(self: &Arc<Self>) -> Result<HostGatedFlightGuard, DriverError> {
         let gate = &self.memory_gate;
         let mut state = gate
             .state
@@ -1223,6 +1324,7 @@ impl StackGrowth {
                     .expect("a device's driver memory gate lock is never poisoned");
                 continue;
             }
+            gate.check()?;
             // Block on `changing_memory_active` (guaranteed `active_host_gated == 0`,
             // bounded driver call that never acquires `device.native.order`), or on
             // `changing_memory_waiting > 0` once `active_host_gated == 0` (the waiter
@@ -1245,9 +1347,42 @@ impl StackGrowth {
         gate.active_host_gated
             .store(state.active_host_gated, AtomicOrdering::Release);
         drop(state);
-        HostGatedFlightGuard {
+        Ok(HostGatedFlightGuard {
             stack: Arc::clone(self),
-            released: false,
+            state: FlightState::Reserved,
+        })
+    }
+}
+
+/// A communicator can overlap another communicator on any subset of devices.
+/// Serialize only their host-gated launch decisions, in physical device order
+/// independent of logical rank order. No queue lock may precede acquisition.
+#[derive(Clone)]
+pub struct CollectiveIssueOrder(Arc<[Arc<StackGrowth>]>);
+
+pub struct CollectiveIssue<'a> {
+    order: &'a CollectiveIssueOrder,
+    _held: Vec<std::sync::MutexGuard<'a, ()>>,
+}
+
+impl CollectiveIssueOrder {
+    pub fn new(ordinals: std::collections::BTreeSet<c_int>) -> Self {
+        Self(ordinals.into_iter().map(stack_growth).collect())
+    }
+
+    pub fn acquire(&self) -> CollectiveIssue<'_> {
+        let held = self.0.iter().map(|stack| {
+            stack.collective_issue.lock().expect("collective issue owner panicked")
+        }).collect();
+        CollectiveIssue { order: self, _held: held }
+    }
+}
+
+impl CollectiveIssue<'_> {
+    /// Publish a lost gate before letting another communicator enroll.
+    pub fn quarantine(&self, cause: &str) {
+        for stack in self.order.0.iter() {
+            stack.quarantine_host_gate(cause);
         }
     }
 }
@@ -1396,7 +1531,7 @@ impl Stream {
 /// Classify a `cuStreamQuery` / `cuEventQuery` status code: `Ok(true)` on
 /// `CUDA_SUCCESS` (0), `Ok(false)` on `CUDA_ERROR_NOT_READY`, and `Err(code)`
 /// on any real driver or device error.
-fn classify_query_status(status: ResultCode) -> Result<bool, ResultCode> {
+pub(crate) fn classify_query_status(status: ResultCode) -> Result<bool, ResultCode> {
     if status == 0 {
         Ok(true)
     } else if status == NOT_READY {
@@ -1547,7 +1682,28 @@ impl Drop for Event {
 pub(crate) struct Current<'a> {
     driver: &'a Driver,
     previous: Handle,
+    active: Handle,
     switched: bool,
+}
+
+impl Current<'_> {
+    /// Switch the calling thread's current CUDA context directly to `next`
+    /// without re-querying `cuCtxGetCurrent` or restoring the caller's
+    /// original context in between. On drop, the original `previous` binding
+    /// captured by `enter()` is restored once if needed.
+    pub(crate) fn switch_to(&mut self, next: &Context) -> Result<(), DriverError> {
+        next.check_memory_gate()?;
+        let target = next.raw();
+        if self.active != target {
+            unsafe {
+                self.driver
+                    .check((self.driver.context_set)(target), "set current context")?;
+            }
+            self.active = target;
+            self.switched = self.active != self.previous;
+        }
+        Ok(())
+    }
 }
 
 impl Drop for Current<'_> {
@@ -1575,7 +1731,7 @@ impl Allocation {
         let _current = context.enter()?;
         let mut pointer = 0;
         unsafe {
-            let _changing = context.changing_memory();
+            let _changing = context.changing_memory()?;
             context.driver.check(
                 (context.driver.allocate)(&mut pointer, bytes.max(1)),
                 "allocation",
@@ -1780,8 +1936,8 @@ impl ManagedBlock {
         context: &Arc<Context>,
         entry: &Arc<dyn Entry>,
         bytes: u64,
-    ) -> Result<Self, seismic_compiler::errors::ExecutionError> {
-        use seismic_compiler::errors::{ExecutionError, RefusalReading};
+    ) -> Result<Self, seismic_native_target::errors::ExecutionError> {
+        use seismic_native_target::errors::{ExecutionError, RefusalReading};
         let failed = |error: DriverError| crate::executor::allocation_error(bytes, || RefusalReading::Host)(error);
         let whole = bytes
             .max(1)
@@ -1794,7 +1950,7 @@ impl ManagedBlock {
             let driver = &context.driver;
             let managed = {
                 let _current = context.enter().map_err(failed)?;
-                let _changing = context.changing_memory();
+                let _changing = context.changing_memory().map_err(failed)?;
                 let mut base = 0u64;
                 unsafe {
                     driver.check(
@@ -1847,7 +2003,7 @@ impl Drop for Managed {
             tracing::warn!("CUDA managed block drop: failed to enter context; skipping teardown");
             return;
         };
-        let _changing = self.context.changing_memory();
+        let Ok(_changing) = self.context.changing_memory() else { return };
         unsafe {
             if let Err(error) = self.context.driver.check((self.context.driver.free)(self.base), "managed free") {
                 tracing::warn!("CUDA managed block drop: {error}");
@@ -1910,8 +2066,8 @@ impl HostNodeBlock {
         context: &Arc<Context>,
         entry: &Arc<dyn Entry>,
         bytes: u64,
-    ) -> Result<Self, seismic_compiler::errors::ExecutionError> {
-        use seismic_compiler::errors::{ExecutionError, RefusalReading};
+    ) -> Result<Self, seismic_native_target::errors::ExecutionError> {
+        use seismic_native_target::errors::{ExecutionError, RefusalReading};
         let failed = |error: DriverError| crate::executor::allocation_error(bytes, || RefusalReading::Host)(error);
         let location = MemoryLocation::host_for_device(&context.driver, context.ordinal()).map_err(failed)?;
         let granule = granularity(&context.driver, location).map_err(failed)?;
@@ -1936,7 +2092,7 @@ impl HostNodeBlock {
             let set_access = memory_management_symbol(driver.set_access).map_err(failed)?;
             let node = {
                 let _current = context.enter().map_err(failed)?;
-                let _changing = context.changing_memory();
+                let _changing = context.changing_memory().map_err(failed)?;
                 let mut base = 0u64;
                 unsafe {
                     driver.check(reserve(&mut base, whole_usize, gran_usize, 0, 0), "address reservation")
@@ -2019,7 +2175,7 @@ impl Drop for HostNode {
             tracing::warn!("CUDA host-node block drop: failed to enter context; skipping teardown");
             return;
         };
-        let _changing = self.context.changing_memory();
+        let Ok(_changing) = self.context.changing_memory() else { return };
         unsafe {
             if let Err(error) = driver.check(unmap(self.base, self.bytes), "unmap") {
                 tracing::warn!("CUDA host-node block drop: {error}");
@@ -2496,11 +2652,27 @@ impl GraphFrontier {
 
     /// Compute `(programmatic, predecessors)` for a kernel node without
     /// mutating state so driver failures leave the DAG unchanged.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn kernel_plan(&self, edge: Edge, after: &[Handle]) -> (bool, Vec<Handle>) {
+        self.kernel_plan_with_pred_check(edge, after, |_| true)
+    }
+
+    /// Compute `(programmatic, predecessors)` for a kernel node, requiring the
+    /// single predecessor to ALSO be PDL-eligible (`pred_is_programmatic`) before
+    /// admitting `CU_GRAPH_DEPENDENCY_TYPE_PROGRAMMATIC` (`md6q9t #6`).
+    fn kernel_plan_with_pred_check(
+        &self,
+        edge: Edge,
+        after: &[Handle],
+        pred_is_programmatic: impl Fn(Handle) -> bool,
+    ) -> (bool, Vec<Handle>) {
         if self.seen_wait {
             let predecessors = self.frontier.clone();
-            let programmatic =
-                edge == Edge::Programmatic && predecessors.len() == 1 && !self.gated && self.since.is_none();
+            let programmatic = edge == Edge::Programmatic
+                && predecessors.len() == 1
+                && !self.gated
+                && self.since.is_none()
+                && pred_is_programmatic(predecessors[0]);
             return (programmatic, predecessors);
         }
         let mut predecessors = Vec::with_capacity(
@@ -2516,10 +2688,13 @@ impl GraphFrontier {
                 predecessors.push(root);
             }
         }
-        // Programmatic dependent launch is only safe on a single direct kernel
-        // predecessor; multi-predecessor fan-in joins wait to completion so
-        // every incoming branch finishes before the join starts.
-        let programmatic = edge == Edge::Programmatic && predecessors.len() == 1 && !self.gated;
+        // Programmatic dependent launch is only safe on a single direct
+        // PDL-eligible (single-wave) kernel predecessor; multi-predecessor
+        // fan-in joins or multi-wave producers wait to completion.
+        let programmatic = edge == Edge::Programmatic
+            && predecessors.len() == 1
+            && !self.gated
+            && pred_is_programmatic(predecessors[0]);
         if !programmatic {
             if let Some(since) = self.since {
                 if !predecessors.contains(&since) {
@@ -2551,6 +2726,15 @@ impl GraphFrontier {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct DagNodeId(pub(crate) u32);
 
+#[derive(Clone, Copy)]
+struct DagNodeEntry {
+    raw: Handle,
+    is_kernel: bool,
+    /// True only for kernel nodes whose module declared PDL eligibility
+    /// (`Edge::Programmatic`, single-wave safe).
+    is_programmatic_kernel: bool,
+}
+
 /// A kernel graph under construction: kernel nodes, each depending on the
 /// earlier nodes it names, and event-record and word-operation nodes among
 /// them, each after every current sink of the DAG (or explicit DAG edges via
@@ -2561,6 +2745,9 @@ pub(crate) struct Graph {
     uploads: Vec<Handle>,
     /// Every kernel node, in order of addition.
     nodes: Vec<Handle>,
+    /// Parallel to `nodes`: whether each kernel node is PDL-eligible
+    /// (`Edge::Programmatic`, single-wave safe).
+    node_programmatic: Vec<bool>,
     /// Every event-record node of a mark ([`Self::push_mark`]), in order of
     /// addition.
     marks: Vec<Handle>,
@@ -2570,7 +2757,7 @@ pub(crate) struct Graph {
     /// order of addition.
     external_ops: Vec<Handle>,
     /// All nodes recorded in this graph, indexed by [`DagNodeId`].
-    dag_nodes: Vec<Handle>,
+    dag_nodes: Vec<DagNodeEntry>,
     dag: GraphFrontier,
     context: Arc<Context>,
 }
@@ -2589,6 +2776,7 @@ impl Graph {
             raw,
             uploads: Vec::new(),
             nodes: Vec::new(),
+            node_programmatic: Vec::new(),
             marks: Vec::new(),
             operations: Vec::new(),
             external_ops: Vec::new(),
@@ -2607,25 +2795,43 @@ impl Graph {
         Ok(DagNodeId(idx))
     }
 
-    fn push_dag_node(&mut self, raw: Handle) -> Result<DagNodeId, DriverError> {
+    fn push_dag_node(&mut self, raw: Handle, is_kernel: bool) -> Result<DagNodeId, DriverError> {
         let id = self.next_dag_node_id()?;
-        self.dag_nodes.push(raw);
+        self.dag_nodes.push(DagNodeEntry {
+            raw,
+            is_kernel,
+            is_programmatic_kernel: false,
+        });
         Ok(id)
     }
 
-    fn resolve_dag_deps(&self, deps: &[DagNodeId]) -> Result<Vec<Handle>, DriverError> {
-        let mut handles = Vec::with_capacity(deps.len());
+    fn is_programmatic_handle(&self, handle: Handle) -> bool {
+        self.dag_nodes
+            .iter()
+            .any(|entry| entry.raw == handle && entry.is_programmatic_kernel)
+    }
+
+    fn resolve_dag_entries(&self, deps: &[DagNodeId]) -> Result<Vec<DagNodeEntry>, DriverError> {
+        let mut entries: Vec<DagNodeEntry> = Vec::with_capacity(deps.len());
         for &DagNodeId(idx) in deps {
-            let &raw = self.dag_nodes.get(idx as usize).ok_or(DriverError {
+            let &entry = self.dag_nodes.get(idx as usize).ok_or(DriverError {
                 operation: "kernel graph dag dependency",
                 code: 0,
                 description: "DAG dependency node id out of range".into(),
             })?;
-            if !handles.contains(&raw) {
-                handles.push(raw);
+            if !entries.iter().any(|e| e.raw == entry.raw) {
+                entries.push(entry);
             }
         }
-        Ok(handles)
+        Ok(entries)
+    }
+
+    fn resolve_dag_deps(&self, deps: &[DagNodeId]) -> Result<Vec<Handle>, DriverError> {
+        Ok(self
+            .resolve_dag_entries(deps)?
+            .into_iter()
+            .map(|e| e.raw)
+            .collect())
     }
 
     fn add_memcpy_node_raw(
@@ -2657,7 +2863,11 @@ impl Graph {
                 "kernel graph memcpy node",
             )?;
         }
-        self.dag_nodes.push(raw);
+        self.dag_nodes.push(DagNodeEntry {
+            raw,
+            is_kernel: false,
+            is_programmatic_kernel: false,
+        });
         Ok((raw, id))
     }
 
@@ -2695,7 +2905,11 @@ impl Graph {
                 "kernel graph batch mem op node",
             )?;
         }
-        self.dag_nodes.push(raw);
+        self.dag_nodes.push(DagNodeEntry {
+            raw,
+            is_kernel: false,
+            is_programmatic_kernel: false,
+        });
         Ok((raw, id))
     }
 
@@ -2704,6 +2918,7 @@ impl Graph {
         node: &KernelNodeParams,
         dependencies: &[Handle],
         programmatic_from: Option<&[Handle]>,
+        is_programmatic_kernel: bool,
     ) -> Result<(Handle, DagNodeId), DriverError> {
         let add = graph_symbol(self.context.driver.graph_add_kernel_node)?;
         let connect = if programmatic_from.is_some() {
@@ -2747,7 +2962,11 @@ impl Graph {
                 }
             }
         }
-        self.dag_nodes.push(raw);
+        self.dag_nodes.push(DagNodeEntry {
+            raw,
+            is_kernel: true,
+            is_programmatic_kernel,
+        });
         Ok((raw, id))
     }
 
@@ -2814,6 +3033,20 @@ impl Graph {
         Ok(id)
     }
 
+    /// Index an explicit DAG operation for later executable rebinding. Only
+    /// the builder can supply the just-created handle from this graph.
+    pub(crate) fn register_external(&mut self, id: DagNodeId) {
+        self.external_ops.push(self.dag_nodes[id.0 as usize].raw);
+    }
+
+    pub(crate) fn push_word_deps(
+        &mut self, op: WordOperation, address: u64, value: u32, deps: &[DagNodeId],
+    ) -> Result<DagNodeId, DriverError> {
+        let id = self.push_batch_mem_ops_deps(&[op.of(address, value)], deps)?;
+        self.operations.push(self.dag_nodes[id.0 as usize].raw);
+        Ok(id)
+    }
+
     /// Add an external kernel node (`cuGraphAddKernelNode_v2`) with explicit
     /// DAG predecessors `deps` (without mutating global `GraphFrontier`
     /// barriers).
@@ -2823,11 +3056,11 @@ impl Graph {
         deps: &[DagNodeId],
     ) -> Result<DagNodeId, DriverError> {
         let dependencies = self.resolve_dag_deps(deps)?;
-        let (_raw, id) = self.add_kernel_node_raw(node, &dependencies, None)?;
+        let (_raw, id) = self.add_kernel_node_raw(node, &dependencies, None, false)?;
         Ok(id)
     }
 
-    /// Add a `NativeGraphPlan` kernel node after intra-kernel predecessors
+    /// Add a kernel node after intra-kernel predecessors
     /// `after` (indexing `self.nodes`) and explicit DAG predecessors
     /// `external_deps`, preserving caller-declared cross-lane DAG edges without
     /// consulting or mutating global `GraphFrontier` barriers.
@@ -2839,30 +3072,35 @@ impl Graph {
         external_deps: &[DagNodeId],
         allow_programmatic: bool,
     ) -> Result<DagNodeId, DriverError> {
-        let ext_handles = self.resolve_dag_deps(external_deps)?;
-        let mut predecessors = Vec::with_capacity(after.len() + ext_handles.len());
+        let ext_entries = self.resolve_dag_entries(external_deps)?;
+        let mut predecessors = Vec::with_capacity(after.len() + ext_entries.len());
+        let mut all_pdl_preds = true;
         for &node_idx in after {
             let handle = self.nodes[node_idx];
             if !predecessors.contains(&handle) {
                 predecessors.push(handle);
+                all_pdl_preds &= self.node_programmatic[node_idx];
             }
         }
+        for entry in ext_entries {
+            if !predecessors.contains(&entry.raw) {
+                predecessors.push(entry.raw);
+                all_pdl_preds &= entry.is_kernel && entry.is_programmatic_kernel;
+            }
+        }
+        let is_pdl_node = edge == Edge::Programmatic;
         let programmatic = allow_programmatic
-            && ext_handles.is_empty()
-            && edge == Edge::Programmatic
+            && all_pdl_preds
+            && is_pdl_node
             && predecessors.len() == 1
             && !self.dag.gated;
-        for handle in ext_handles {
-            if !predecessors.contains(&handle) {
-                predecessors.push(handle);
-            }
-        }
         let (raw, id) = if programmatic {
-            self.add_kernel_node_raw(node, &[], Some(&predecessors))?
+            self.add_kernel_node_raw(node, &[], Some(&predecessors), is_pdl_node)?
         } else {
-            self.add_kernel_node_raw(node, &predecessors, None)?
+            self.add_kernel_node_raw(node, &predecessors, None, is_pdl_node)?
         };
         self.nodes.push(raw);
+        self.node_programmatic.push(is_pdl_node);
         Ok(id)
     }
 
@@ -2883,14 +3121,15 @@ impl Graph {
             description: "the CUDA driver predates driver API 12.3 typed graph edges".into(),
         })?;
         let from_handles = self.resolve_dag_deps(from)?;
-        let to_handle = *self
+        let to_handle = self
             .dag_nodes
             .get(to.0 as usize)
             .ok_or(DriverError {
                 operation: "kernel graph dag dependency",
                 code: 0,
                 description: "DAG target node id out of range".into(),
-            })?;
+            })?
+            .raw;
         let to_handles = vec![to_handle; from_handles.len()];
         let edge_data = vec![
             EdgeData {
@@ -2957,7 +3196,7 @@ impl Graph {
                 )?;
             }
         }
-        let _ = self.push_dag_node(raw)?;
+        let _ = self.push_dag_node(raw, false)?;
         self.dag.commit_barrier(raw, false);
         Ok(raw)
     }
@@ -2991,13 +3230,17 @@ impl Graph {
     /// parameter values the node's `parameters` point to.
     pub fn push_kernel(&mut self, node: &KernelNodeParams, edge: Edge, after: &[usize]) -> Result<(), DriverError> {
         let after = after.iter().map(|&node| self.nodes[node]).collect::<Vec<_>>();
-        let (programmatic, predecessors) = self.dag.kernel_plan(edge, &after);
+        let (programmatic, predecessors) =
+            self.dag
+                .kernel_plan_with_pred_check(edge, &after, |h| self.is_programmatic_handle(h));
+        let is_pdl_node = edge == Edge::Programmatic;
         let (raw, _id) = if programmatic {
-            self.add_kernel_node_raw(node, &[], Some(&predecessors))?
+            self.add_kernel_node_raw(node, &[], Some(&predecessors), is_pdl_node)?
         } else {
-            self.add_kernel_node_raw(node, &predecessors, None)?
+            self.add_kernel_node_raw(node, &predecessors, None, is_pdl_node)?
         };
         self.nodes.push(raw);
+        self.node_programmatic.push(is_pdl_node);
         self.dag.commit_kernel(raw, &predecessors);
         Ok(())
     }
@@ -3020,7 +3263,7 @@ impl Graph {
     /// after every current sink.
     pub fn push_raw_kernel(&mut self, node: &KernelNodeParams, host_gated: bool) -> Result<Handle, DriverError> {
         let dependencies = self.dag.barrier_dependencies().to_vec();
-        let (raw, _id) = self.add_kernel_node_raw(node, &dependencies, None)?;
+        let (raw, _id) = self.add_kernel_node_raw(node, &dependencies, None, false)?;
         self.external_ops.push(raw);
         self.dag.commit_barrier(raw, host_gated);
         Ok(raw)
@@ -3069,7 +3312,7 @@ impl Graph {
         let _current = self.context.enter()?;
         let mut raw = std::ptr::null_mut();
         unsafe {
-            let _changing = self.context.changing_memory();
+            let _changing = self.context.changing_memory()?;
             self.context.driver.check(
                 instantiate(&mut raw, self.raw, 0),
                 "kernel graph instantiation",
@@ -3225,12 +3468,19 @@ impl GraphExec {
         }
     }
 
-    pub fn launch(&self, stream: &Stream) -> Result<(), DriverError> {
+    /// An outer error proves that cuGraphLaunch was never called. Once it
+    /// runs, an error can refer to earlier asynchronous work and cannot
+    /// certify absence of this graph from the stream.
+    pub(crate) fn launch_attempt(&self, stream: &Stream) -> Result<Result<(), DriverError>, DriverError> {
         let _current = self.context.enter()?;
         let Some(status) = (unsafe { self.context.enqueue().graph_launch(self.raw, stream.raw()) }) else {
-            return graph_symbol::<()>(None);
+            return graph_symbol::<()>(None).map(Ok);
         };
-        self.context.driver.check(status, "kernel graph launch")
+        Ok(self.context.driver.check(status, "kernel graph launch"))
+    }
+
+    pub fn launch(&self, stream: &Stream) -> Result<(), DriverError> {
+        self.launch_attempt(stream)?
     }
 }
 
@@ -3239,7 +3489,7 @@ impl Drop for GraphExec {
         if let (Some(destroy), Ok(_current)) =
             (self.context.driver.graph_exec_destroy, self.context.enter())
         {
-            let _changing = self.context.changing_memory();
+            let Ok(_changing) = self.context.changing_memory() else { return };
             unsafe {
                 destroy(self.raw);
             }
@@ -3267,7 +3517,7 @@ impl HostMapped {
         context: &Arc<Context>,
         entry: &Arc<dyn Entry>,
         bytes: usize,
-    ) -> Result<Self, seismic_compiler::errors::ExecutionError> {
+    ) -> Result<Self, seismic_native_target::errors::ExecutionError> {
         Backed::take(entry, host_pages_of(bytes)?, Wiring::Wired, |_| Mapped::allocate(context, bytes)).map(Self)
     }
 }
@@ -3292,13 +3542,13 @@ impl Mapped {
     fn allocate(
         context: &Arc<Context>,
         bytes: usize,
-    ) -> Result<Self, seismic_compiler::errors::ExecutionError> {
+    ) -> Result<Self, seismic_native_target::errors::ExecutionError> {
         // CU_MEMHOSTALLOC_DEVICEMAP
         const DEVICE_MAP: c_uint = 2;
-        let failed = || crate::executor::allocation_error(bytes as u64, || seismic_compiler::errors::RefusalReading::Host);
+        let failed = || crate::executor::allocation_error(bytes as u64, || seismic_native_target::errors::RefusalReading::Host);
         let _current = context.enter().map_err(failed())?;
         let mut host = std::ptr::null_mut();
-        let changing = context.changing_memory();
+        let changing = context.changing_memory().map_err(failed())?;
         unsafe {
             context
                 .driver
@@ -3365,7 +3615,7 @@ impl Mapped {
 impl Drop for Mapped {
     fn drop(&mut self) {
         if let Ok(_current) = self.context.enter() {
-            let _changing = self.context.changing_memory();
+            let Ok(_changing) = self.context.changing_memory() else { return };
             unsafe {
                 (self.context.driver.free_host)(self.host.cast());
             }
@@ -3375,12 +3625,12 @@ impl Drop for Mapped {
 
 /// The bytes a pinned host allocation of `bytes` takes: whole host pages,
 /// which the driver pins.
-fn host_pages_of(bytes: usize) -> Result<u64, seismic_compiler::errors::ExecutionError> {
+pub(crate) fn host_pages_of(bytes: usize) -> Result<u64, seismic_native_target::errors::ExecutionError> {
     let page = seismic_memory::host_page()
-        .map_err(|error| seismic_compiler::errors::ExecutionError::AllocationFailed(format!("the host page: {error}")))?;
+        .map_err(|error| seismic_native_target::errors::ExecutionError::AllocationFailed(format!("the host page: {error}")))?;
     (bytes.max(1) as u64)
         .checked_next_multiple_of(page)
-        .ok_or_else(|| seismic_compiler::errors::ExecutionError::AllocationFailed("a pinned host allocation overflows".into()))
+        .ok_or_else(|| seismic_native_target::errors::ExecutionError::AllocationFailed("a pinned host allocation overflows".into()))
 }
 
 /// Pinned host staging retained until every asynchronous upload that reads
@@ -3409,7 +3659,7 @@ impl PinnedUpload {
         context: &Arc<Context>,
         entry: &Arc<dyn Entry>,
         bytes: usize,
-    ) -> Result<Self, seismic_compiler::errors::ExecutionError> {
+    ) -> Result<Self, seismic_native_target::errors::ExecutionError> {
         Backed::take(entry, host_pages_of(bytes)?, Wiring::Wired, |_| Pinned::allocate(context, bytes)).map(Self)
     }
 }
@@ -3429,12 +3679,12 @@ impl Pinned {
     fn allocate(
         context: &Arc<Context>,
         bytes: usize,
-    ) -> Result<Self, seismic_compiler::errors::ExecutionError> {
-        let failed = || crate::executor::allocation_error(bytes as u64, || seismic_compiler::errors::RefusalReading::Host);
+    ) -> Result<Self, seismic_native_target::errors::ExecutionError> {
+        let failed = || crate::executor::allocation_error(bytes as u64, || seismic_native_target::errors::RefusalReading::Host);
         let _current = context.enter().map_err(failed())?;
         let mut pointer = std::ptr::null_mut();
         unsafe {
-            let _changing = context.changing_memory();
+            let _changing = context.changing_memory().map_err(failed())?;
             context
                 .driver
                 .check(
@@ -3490,7 +3740,7 @@ impl Drop for Pinned {
         // staging allocation. Driver teardown/device loss is the only path
         // where entering the context may fail; free is then best-effort.
         if let Ok(_current) = self.context.enter() {
-            let _changing = self.context.changing_memory();
+            let Ok(_changing) = self.context.changing_memory() else { return };
             unsafe {
                 (self.context.driver.free_host)(self.pointer.cast());
             }
@@ -3502,7 +3752,7 @@ impl Drop for Allocation {
     fn drop(&mut self) {
         if let Ok(_current) = self.context.enter() {
             unsafe {
-                let _changing = self.context.changing_memory();
+                let Ok(_changing) = self.context.changing_memory() else { return };
                 (self.context.driver.free)(self.pointer);
             }
             self.context.driver_freed(self.bytes.max(1) as u64);
@@ -3531,7 +3781,7 @@ impl DropInChange for ModuleInner {
     fn before_drop(&mut self) {
         if let Ok(_current) = self.context.enter() {
             unsafe {
-                let _changing = self.context.changing_memory();
+                let Ok(_changing) = self.context.changing_memory() else { return };
                 (self.context.driver.module_unload)(self.raw);
             }
             self.context.driver_freed(self.taken);
@@ -3587,13 +3837,31 @@ fn log_text(buffer: &[u8]) -> String {
 }
 
 /// PTX -> cubin through the driver JIT.
+///
+/// Omits `CU_JIT_LOG_VERBOSE` on the normal production link path to avoid
+/// driver info-log formatting overhead, retrying once with `LOG_VERBOSE = 1`
+/// on link or image error so failure diagnostics remain identical.
 pub(crate) fn compile_image(context: &Arc<Context>, source: &str) -> Result<Vec<u8>, JitError> {
+    match compile_image_with_verbosity(context, source, false) {
+        Ok(image) => Ok(image),
+        Err(JitError::Toolchain { .. } | JitError::MalformedImage(_)) => {
+            compile_image_with_verbosity(context, source, true)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn compile_image_with_verbosity(
+    context: &Arc<Context>,
+    source: &str,
+    verbose: bool,
+) -> Result<Vec<u8>, JitError> {
     let _current = context.enter().map_err(JitError::Driver)?;
     let driver = &context.driver;
     let mut info = vec![0u8; 16384];
     let mut error = vec![0u8; 16384];
     // CUDA driver JIT options: INFO_LOG_BUFFER(3)/SIZE(4), ERROR_LOG_BUFFER(5)/SIZE(6),
-    // TARGET_FROM_CUCONTEXT(8), LOG_VERBOSE(12).
+    // TARGET_FROM_CUCONTEXT(8), and optionally LOG_VERBOSE(12) on diagnostic retry.
     let mut options = [3, 4, 5, 6, 8, 12];
     let mut values = [
         info.as_mut_ptr().cast(),
@@ -3603,12 +3871,13 @@ pub(crate) fn compile_image(context: &Arc<Context>, source: &str) -> Result<Vec<
         std::ptr::null_mut(),
         std::ptr::without_provenance_mut::<c_void>(1),
     ];
+    let option_count = if verbose { options.len() } else { options.len() - 1 };
     let mut raw = std::ptr::null_mut();
     unsafe {
         driver
             .check(
                 (driver.link_create)(
-                    options.len() as u32,
+                    option_count as u32,
                     options.as_mut_ptr(),
                     values.as_mut_ptr(),
                     &mut raw,
@@ -4147,6 +4416,37 @@ mod tests {
     }
 
     #[test]
+    fn pdl_requires_programmatic_predecessor_kernel() {
+        let handle = |n: usize| n as Handle;
+        let (k_multiwave, k_pdl_producer, k_pdl_consumer) = (handle(1), handle(2), handle(3));
+        let mut dag = GraphFrontier::new();
+        let (_, preds) = dag.kernel_plan_with_pred_check(Edge::Complete, &[], |_| false);
+        dag.commit_kernel(k_multiwave, &preds);
+
+        // A multi-wave (non-PDL) producer feeding a single-wave PDL consumer
+        // MUST NOT receive a programmatic dependency edge (`md6q9t #6`).
+        let (prog, preds) = dag.kernel_plan_with_pred_check(
+            Edge::Programmatic,
+            &[k_multiwave],
+            |h| h == k_pdl_producer,
+        );
+        assert!(!prog, "non-PDL predecessor must not emit programmatic edge");
+        assert_eq!(preds, vec![k_multiwave]);
+        dag.commit_kernel(k_pdl_producer, &preds);
+
+        // Once the predecessor itself is PDL-eligible, the single-predecessor
+        // consumer may use a programmatic dependency edge.
+        let (prog, preds) = dag.kernel_plan_with_pred_check(
+            Edge::Programmatic,
+            &[k_pdl_producer],
+            |h| h == k_pdl_producer,
+        );
+        assert!(prog, "PDL-eligible predecessor should admit programmatic edge");
+        assert_eq!(preds, vec![k_pdl_producer]);
+        dag.commit_kernel(k_pdl_consumer, &preds);
+    }
+
+    #[test]
     fn transfer_and_sync_creates_event_first_and_drains_stream_on_record_failure() {
         let log = std::cell::RefCell::new(Vec::<&'static str>::new());
         let push = |step: &'static str| log.borrow_mut().push(step);
@@ -4286,7 +4586,8 @@ mod tests {
 
         let stack = Arc::new(StackGrowth::default());
         let flight0_done = Arc::new(AtomicBool::new(false));
-        let guard0 = StackGrowth::begin_host_gated_flight(&stack);
+        let mut guard0 = stack.begin_host_gated_flight().unwrap();
+        guard0.issued();
 
         // Background thread enters `changing_memory()` while `deferred_flights`
         // is empty and blocks with `changing_memory_waiting == 1`.
@@ -4295,7 +4596,7 @@ mod tests {
         let mem_stack = Arc::clone(&stack);
         let mem_thread = std::thread::spawn(move || {
             let _ = mem_entered_tx.send(());
-            let _changing = mem_stack.changing_memory();
+            let _changing = mem_stack.changing_memory().unwrap();
             let _ = mem_done_tx.send(());
         });
         mem_entered_rx.recv().unwrap();
@@ -4312,7 +4613,7 @@ mod tests {
         // then simulate flight 0 completing shortly after the submitting thread
         // calls `begin_host_gated_flight()` for flight 1.
         let pred_flag = Arc::clone(&flight0_done);
-        guard0.release_when(move || pred_flag.load(AtomicOrdering::Acquire));
+        guard0.release_when(move || Ok(pred_flag.load(AtomicOrdering::Acquire))).unwrap();
 
         let completer_flag = Arc::clone(&flight0_done);
         let completer = std::thread::spawn(move || {
@@ -4323,7 +4624,7 @@ mod tests {
         let (flight1_tx, flight1_rx) = mpsc::channel();
         let f1_stack = Arc::clone(&stack);
         let f1_thread = std::thread::spawn(move || {
-            let guard1 = StackGrowth::begin_host_gated_flight(&f1_stack);
+            let guard1 = StackGrowth::begin_host_gated_flight(&f1_stack).unwrap();
             drop(guard1);
             let _ = flight1_tx.send(());
         });
@@ -4346,7 +4647,7 @@ mod tests {
 
     /// Regression for re-entrant `begin_host_gated_flight()` AB-BA deadlock:
     /// if a thread already holds an un-deferred `HostGatedFlightGuard` (such as
-    /// `DirectBatch::mark_host_gated`) while a background thread queues in
+    /// `DirectBatch::reserve_host_gate`) while a background thread queues in
     /// `changing_memory()` (`changing_memory_waiting == 1`), a nested
     /// `begin_host_gated_flight()` on that same thread must proceed rather than
     /// blocking behind the waiting `changing_memory()`.
@@ -4362,12 +4663,12 @@ mod tests {
         let (done_tx, done_rx) = mpsc::channel();
         let worker_stack = Arc::clone(&stack);
         let worker = std::thread::spawn(move || {
-            let guard1 = StackGrowth::begin_host_gated_flight(&worker_stack);
+            let guard1 = StackGrowth::begin_host_gated_flight(&worker_stack).unwrap();
 
             let (mem_done_tx, mem_done_rx) = mpsc::channel();
             let mem_stack = Arc::clone(&worker_stack);
             let mem_thread = std::thread::spawn(move || {
-                let _changing = mem_stack.changing_memory();
+                let _changing = mem_stack.changing_memory().unwrap();
                 let _ = mem_done_tx.send(());
             });
             let deadline = std::time::Instant::now() + Duration::from_secs(2);
@@ -4381,7 +4682,7 @@ mod tests {
 
             // Re-entrant acquisition on the same thread must not block behind
             // the waiting `changing_memory()` call.
-            let guard2 = StackGrowth::begin_host_gated_flight(&worker_stack);
+            let guard2 = StackGrowth::begin_host_gated_flight(&worker_stack).unwrap();
             drop(guard2);
             drop(guard1);
 
@@ -4403,41 +4704,131 @@ mod tests {
     }
 
     #[test]
-    fn memory_gate_forgetting_host_gated_guard_keeps_flight_count_positive() {
+    fn memory_gate_first_peer_query_error_is_returned_without_permit_reuse() {
         let stack = Arc::new(StackGrowth::default());
-        let g1 = StackGrowth::begin_host_gated_flight(&stack);
-        let g2 = StackGrowth::begin_host_gated_flight(&stack);
-        assert_eq!(
-            stack.memory_gate.active_host_gated.load(AtomicOrdering::Acquire),
-            2
-        );
-        std::mem::forget(g1);
-        assert_eq!(
-            stack.memory_gate.active_host_gated.load(AtomicOrdering::Acquire),
-            2
-        );
-        drop(g2);
-        assert_eq!(
-            stack.memory_gate.active_host_gated.load(AtomicOrdering::Acquire),
-            1
-        );
+        let mut flight = stack.begin_host_gated_flight().unwrap();
+        flight.issued();
+        let error = flight.release_when(|| {
+            Err(DriverError { operation: "stream query", code: 719, description: "fault".into() })
+        }).unwrap_err();
+        assert!(error.description.contains("stream query"));
+        assert_eq!(stack.try_changing_memory().err(), Some(error));
+        assert_eq!(stack.memory_gate.active_host_gated.load(AtomicOrdering::Acquire), 1);
+        let independent = StackGrowth::default();
+        assert!(independent.try_changing_memory().unwrap().is_some());
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods, reason = "a test starts its own waiter")]
+    fn memory_gate_query_failure_and_lost_flush_wake_writers_without_releasing() {
+        use std::sync::mpsc;
+        for lost_flush in [false, true] {
+            let stack = Arc::new(StackGrowth::default());
+            let mut flight = stack.begin_host_gated_flight().unwrap();
+            flight.issued();
+            let sibling = stack.begin_host_gated_flight().unwrap();
+            let (tx, rx) = mpsc::channel();
+            let writer = stack.clone();
+            let thread = std::thread::spawn(move || {
+                tx.send(writer.changing_memory().err()).unwrap();
+            });
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while !stack.has_changing_memory_pending() {
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::yield_now();
+            }
+            let queries = Arc::new(AtomicU32::new(0));
+            if lost_flush {
+                // No recorded event can be handed off on failed flush or unwind.
+                drop(flight);
+            } else {
+                let calls = queries.clone();
+                // The writer can observe the permanent fault between
+                // handoff and return, or after the handoff has returned.
+                let _ = flight.release_when(move || {
+                    if calls.fetch_add(1, AtomicOrdering::Relaxed) == 0 {
+                        Ok(false)
+                    } else {
+                        Err(DriverError { operation: "event query", code: 700, description: "fault".into() })
+                    }
+                });
+            }
+            let error = rx.recv_timeout(Duration::from_secs(2)).unwrap().expect("no mutation permit");
+            thread.join().unwrap();
+            drop(sibling);
+            assert!(!stack.has_changing_memory_pending());
+            assert_eq!(stack.try_changing_memory().err(), Some(error.clone()));
+            assert_eq!(stack.begin_host_gated_flight().err(), Some(error));
+            assert_eq!(stack.memory_gate.active_host_gated.load(AtomicOrdering::Acquire), 1);
+            assert_eq!(queries.load(AtomicOrdering::Relaxed), if lost_flush { 0 } else { 2 });
+            assert_eq!(Arc::strong_count(&queries), if lost_flush { 1 } else { 2 });
+        }
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods, reason = "reproduce a pending memory writer")]
+    fn memory_gate_unreleased_collective_quarantines_deferred_event_and_wakes_writer() {
+        use std::sync::mpsc;
+        let stack = Arc::new(StackGrowth::default());
+        let mut flight = stack.begin_host_gated_flight().unwrap();
+        flight.issued();
+        let event = Arc::new(());
+        let retained = Arc::clone(&event);
+        flight.release_when(move || {
+            let _keep_alive = &retained;
+            Ok(false)
+        }).unwrap();
+
+        let (tx, rx) = mpsc::channel();
+        let writer = Arc::clone(&stack);
+        let thread = std::thread::spawn(move || tx.send(writer.changing_memory().err()).unwrap());
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !stack.has_changing_memory_pending() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        stack.quarantine_host_gate("rank launch unresolved");
+        stack.quarantine_host_gate("later teardown");
+        let error = rx.recv_timeout(Duration::from_secs(2)).unwrap().expect("no writer permit");
+        thread.join().unwrap();
+        assert!(error.description.contains("rank launch unresolved"));
+        assert_eq!(stack.try_changing_memory().err(), Some(error.clone()));
+        assert_eq!(stack.begin_host_gated_flight().err(), Some(error));
+        assert_eq!(Arc::strong_count(&event), 2);
+        assert_eq!(stack.memory_gate.active_host_gated.load(AtomicOrdering::Acquire), 1);
+    }
+
+    #[test]
+    fn overlapping_collective_issues_share_only_common_primary_contexts() {
+        let first = CollectiveIssueOrder::new([0, 1].into());
+        let reversed = CollectiveIssueOrder::new([1, 0].into());
+        let second = CollectiveIssueOrder::new([2, 1].into());
+        for (a, b) in first.0.iter().zip(reversed.0.iter()) {
+            assert!(Arc::ptr_eq(a, b));
+        }
+        let issue = first.acquire();
+        assert!(second.0[0].collective_issue.try_lock().is_err());
+        assert!(second.0[1].collective_issue.try_lock().is_ok());
+        drop(issue);
+        assert!(second.0[0].collective_issue.try_lock().is_ok());
     }
 
     #[test]
     fn try_changing_memory_defers_while_host_gated_and_succeeds_once_released() {
         let stack = Arc::new(StackGrowth::default());
-        let flight = StackGrowth::begin_host_gated_flight(&stack);
+        let flight = StackGrowth::begin_host_gated_flight(&stack).unwrap();
         assert!(
-            stack.try_changing_memory().is_none(),
+            stack.try_changing_memory().unwrap().is_none(),
             "try_changing_memory must return None immediately while a host-gated flight is active"
         );
         drop(flight);
 
         let guard = stack
             .try_changing_memory()
+            .unwrap()
             .expect("try_changing_memory succeeds once no host-gated flight is active");
         assert!(
-            stack.try_changing_memory().is_none(),
+            stack.try_changing_memory().unwrap().is_none(),
             "a second concurrent try_changing_memory returns None while active"
         );
         drop(guard);
@@ -4445,12 +4836,13 @@ mod tests {
         // Deferred flight completion predicate pruned before returning Some.
         let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let done_flag = Arc::clone(&done);
-        let deferred = StackGrowth::begin_host_gated_flight(&stack);
-        deferred.release_when(move || done_flag.load(AtomicOrdering::Acquire));
-        assert!(stack.try_changing_memory().is_none());
+        let mut deferred = stack.begin_host_gated_flight().unwrap();
+        deferred.issued();
+        deferred.release_when(move || Ok(done_flag.load(AtomicOrdering::Acquire))).unwrap();
+        assert!(stack.try_changing_memory().unwrap().is_none());
         done.store(true, AtomicOrdering::Release);
         assert!(
-            stack.try_changing_memory().is_some(),
+            stack.try_changing_memory().unwrap().is_some(),
             "try_changing_memory prunes completed deferred flights and succeeds"
         );
     }
@@ -4476,13 +4868,13 @@ mod tests {
         let stack = Arc::new(StackGrowth::default());
         assert!(!stack.has_changing_memory_pending());
 
-        let flight0 = StackGrowth::begin_host_gated_flight(&stack);
+        let flight0 = StackGrowth::begin_host_gated_flight(&stack).unwrap();
 
         // Background thread enters `changing_memory()` and waits on `flight0`.
         let (mem_done_tx, mem_done_rx) = mpsc::channel();
         let mem_stack = Arc::clone(&stack);
         let mem_thread = std::thread::spawn(move || {
-            let _changing = mem_stack.changing_memory();
+            let _changing = mem_stack.changing_memory().unwrap();
             let _ = mem_done_tx.send(());
         });
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
@@ -4500,7 +4892,7 @@ mod tests {
         let (f1_done_tx, f1_done_rx) = mpsc::channel();
         let f1_stack = Arc::clone(&stack);
         let f1_thread = std::thread::spawn(move || {
-            let flight1 = StackGrowth::begin_host_gated_flight(&f1_stack);
+            let flight1 = StackGrowth::begin_host_gated_flight(&f1_stack).unwrap();
             drop(flight1);
             let _ = f1_done_tx.send(());
         });

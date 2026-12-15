@@ -10,7 +10,7 @@
 //! destroyed graph held for the graphs instantiated after it, so a
 //! measurement is of fresh memory only before any graph is destroyed.
 //!
-//! Each term is a slope, measured over enough of its unit that the granule
+//! Each term bounds a slope, measured over enough of its unit that the granule
 //! resolves it to [`SPAN`]ths: one-node graphs (a graph and a node each)
 //! and chains of [`CHAIN`] nodes (a graph and that many nodes), each
 //! instantiated in batches until what the process holds on the device grew
@@ -26,15 +26,16 @@
 //! what the device holds of everyone's, and says so. Either reading can
 //! still move under the measurement (another thread of the process, a
 //! graph the process destroyed whose memory the driver hands on), so each
-//! slope is measured twice, interleaved, and a measurement whose repeats
-//! differ by more than its resolution is refused rather than kept.
+//! slope is measured twice, interleaved. An unresolved slope supports
+//! context-local attempts only. Each such attempt has to demonstrate
+//! actual reuse before it can issue.
 
 use crate::driver::{self, Edge, KernelNodeParams};
 use crate::executor::Device;
 use crate::CudaPtxPrograms;
-use seismic_compiler::errors::ExecutionError;
+use seismic_native_target::errors::ExecutionError;
 use seismic_native_target::{ProgramEntry, ProgramSource};
-use seismic_compiler::graph_cost::{GraphCensus, GraphCost};
+use seismic_native_target::graph_cost::{GraphCensus, GraphCost};
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::{c_int, c_void};
 use std::sync::{Mutex, OnceLock};
@@ -51,22 +52,15 @@ const MOST_UNITS: u64 = 1 << 16;
 
 /// The empty kernel a calibration node launches, taking one word, as PTX
 /// (NUL-terminated, as the driver's loader reads it), and its entry.
-/// Targets `PtxTarget::BASELINE` (`sm_80` / PTX 7.1), matching the backend's
-/// admission floor (`ComputeCapability::SM80`) rather than deprecated Maxwell
-/// (`sm_50`) PTX targets.
+/// Targets `sm_80` / PTX 7.1 rather than deprecated Maxwell (`sm_50`) PTX
+/// targets that CUDA 13+ drivers (such as GB10) reject during JIT compilation.
 const KERNEL: (&str, &str) = (
     ".version 7.1\n.target sm_80\n.address_size 64\n.visible .entry seismic_graph(.param .u64 seismic_word)\n{\n\tret;\n}\n\0",
     "seismic_graph",
 );
 
-/// What a device's instantiated graphs are charged at before [`graph_cost`]
-/// measured it there: a bound above every device measured so far (an RTX
-/// 3090 took 100,146 bytes a graph and 8,094 a node, in 2 MiB granules),
-/// so what is planned at it still fits once the device's own cost is read.
-pub const UNMEASURED: GraphCost = GraphCost::Pooled { graph: 256 << 10, launch: 16 << 10, granule: 2 << 20 };
-
-/// Each device's measured cost ([`graph_cost`]), by ordinal.
-static COSTS: Mutex<BTreeMap<u32, GraphCost>> = Mutex::new(BTreeMap::new());
+/// Share resolved prices across openings of a physical device only.
+static COSTS: Mutex<BTreeMap<[u8; 16], GraphCost>> = Mutex::new(BTreeMap::new());
 
 /// `CUDA_ERROR_NOT_SUPPORTED`.
 const CUDA_ERROR_NOT_SUPPORTED: i32 = 801;
@@ -215,51 +209,38 @@ fn probe_graph_support_cached(
 }
 
 /// What graphs instantiated on `device` hold, measured on its first call
-/// in the process and kept for the device's ordinal after.
+/// in the process and kept for the physical device after.
 /// Its kernel forms through `programs`, the device's.
 pub fn graph_cost(device: &Device, programs: &CudaPtxPrograms) -> Result<GraphCost, ExecutionError> {
+    if let Some(cost) = device.resolved_graph_cost() {
+        return Ok(cost);
+    }
+    let uuid = device.graphs().uuid;
     let cost = {
         let mut costs = COSTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(cost) = costs.get(&device.ordinal()) {
+        if let Some(cost) = device.resolved_graph_cost() {
+            return Ok(cost);
+        }
+        let cost = if let Some(cost) = costs.get(&uuid) {
             *cost
         } else {
             let cost = measure(device, programs)?;
-            costs.insert(device.ordinal(), cost);
+            if matches!(cost, GraphCost::Pooled { .. }) {
+                costs.insert(uuid, cost);
+            }
             cost
-        }
+        };
+        device.graphs().install(cost);
+        cost
     };
-    device.set_graph_cost(cost);
     Ok(cost)
-}
-
-/// Pure graph-cost resolution used by [`census_bytes`] and [`GraphPool`]:
-/// prefers the opened device's resolved cost (`Some(cost)` supplied on opening
-/// or freshly measured), then the process-wide `COSTS` table for `ordinal`,
-/// and only falls back to [`UNMEASURED`] when neither is present.
-fn resolve_census_bytes(
-    device_cost: Option<GraphCost>,
-    ordinal: u32,
-    census: seismic_compiler::graph_cost::GraphCensus,
-) -> u64 {
-    let cost = device_cost.unwrap_or_else(|| {
-        let costs = COSTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        costs.get(&ordinal).copied().unwrap_or(UNMEASURED)
-    });
-    cost.bytes(census).map_or(u64::MAX, |bytes| bytes.device)
-}
-
-/// The driver memory graphs of `census` take on `device`, at its resolved cost
-/// (supplied on opening or measured in this process), else at [`UNMEASURED`]'s
-/// bound. Measures nothing.
-pub(crate) fn census_bytes(device: &Device, census: seismic_compiler::graph_cost::GraphCensus) -> u64 {
-    resolve_census_bytes(device.resolved_graph_cost(), device.ordinal(), census)
 }
 
 /// The driver memory a device's instantiated graphs hold: the graphs and
 /// launches of every live graph priced at the device's cost
-/// ([`census_bytes`]), rounded to the granule once over them all, as the
-/// driver takes it. Never read from the device's memory, which other work
-/// moves. Because CUDA retains destroyed graph memory for subsequent graphs
+/// (`GraphPoolState::price_of`), rounded to the granule once over them all, as the
+/// driver takes it. A context-only witness rechecks incremental holdings
+/// on upload. Because CUDA retains destroyed graph memory for subsequent graphs
 /// until the context is released, the pool's ledger charge and driver memory
 /// track the context-lifetime high-water mark: instantiating a graph raises
 /// the charge on [`driver::Context`] only when the live price exceeds the
@@ -267,7 +248,7 @@ pub(crate) fn census_bytes(device: &Device, census: seismic_compiler::graph_cost
 /// reuse the pool without double-charging, and the retained peak is released
 /// in [`driver::Context::drop`].
 pub(crate) struct GraphPool {
-    ordinal: u32,
+    uuid: [u8; 16],
     own: std::sync::Arc<dyn seismic_memory::entry::Entry>,
     context: std::sync::Arc<driver::Context>,
     state: Mutex<GraphPoolState>,
@@ -276,59 +257,48 @@ pub(crate) struct GraphPool {
 /// Pure high-water-mark accounting for a device's graph pool: the device's
 /// graph cost, live graph census, and the monotonic context-lifetime peak
 /// bytes already charged.
+#[derive(Default)]
 struct GraphPoolState {
     cost: Option<GraphCost>,
     live: GraphCensus,
     peak_bytes: u64,
 }
 
-impl Default for GraphPoolState {
-    fn default() -> Self {
-        Self {
-            cost: None,
-            live: GraphCensus::default(),
-            peak_bytes: 0,
-        }
-    }
-}
-
 impl GraphPoolState {
-    fn new(cost: GraphCost) -> Self {
-        Self {
-            cost: Some(cost),
-            live: GraphCensus::default(),
-            peak_bytes: 0,
-        }
-    }
-
-    #[cfg(test)]
-    fn price_of(&self, census: GraphCensus) -> u64 {
-        self.cost
-            .unwrap_or(UNMEASURED)
+    fn price_of(&self, census: GraphCensus) -> Result<u64, ExecutionError> {
+        self.cost.ok_or_else(|| failure("CUDA graph memory has not been measured"))?
             .bytes(census)
-            .map_or(u64::MAX, |bytes| bytes.device)
+            .map(|bytes| bytes.device)
+            .ok_or_else(|| match self.cost {
+                Some(GraphCost::CudaObserved { .. }) => failure("graph census exceeds the observed CUDA context"),
+                _ => failure("the live graphs' census prices past the address range"),
+            })
     }
 
-    fn instantiated(
-        &mut self,
-        census: GraphCensus,
-        price_of: impl FnOnce(GraphCensus) -> u64,
-    ) -> Result<Option<u64>, ExecutionError> {
-        let live = self
-            .live
-            .plus(census)
+    fn growth(&self, census: GraphCensus) -> Result<(GraphCensus, u64), ExecutionError> {
+        let live = self.live.plus(census)
             .ok_or_else(|| failure("the live graphs' census overflows"))?;
-        let price = price_of(live);
-        if price == u64::MAX {
-            return Err(failure("the live graphs' census prices past the address range"));
-        }
+        Ok((live, self.price_of(live)?))
+    }
+
+    fn instantiated(&mut self, census: GraphCensus) -> Result<Option<u64>, ExecutionError> {
+        let (live, price) = self.growth(census)?;
         self.live = live;
-        if price > self.peak_bytes {
-            self.peak_bytes = price;
-            Ok(Some(price))
-        } else {
-            Ok(None)
+        Ok(self.grow_to(price))
+    }
+
+    fn retain(&mut self, bytes: u64) -> Result<Option<u64>, ExecutionError> {
+        let peak = self.peak_bytes.checked_add(bytes)
+            .ok_or_else(|| failure("retained CUDA graph storage exceeds u64"))?;
+        Ok(self.grow_to(peak))
+    }
+
+    fn grow_to(&mut self, price: u64) -> Option<u64> {
+        if price <= self.peak_bytes {
+            return None;
         }
+        self.peak_bytes = price;
+        Some(price)
     }
 
     fn dropped(&mut self, census: GraphCensus) {
@@ -346,20 +316,11 @@ impl GraphPoolState {
 
 impl GraphPool {
     pub(crate) fn new(
-        ordinal: u32,
+        uuid: [u8; 16],
         own: std::sync::Arc<dyn seismic_memory::entry::Entry>,
         context: std::sync::Arc<driver::Context>,
     ) -> Self {
-        let cost = COSTS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&ordinal)
-            .copied();
-        let state = match cost {
-            Some(cost) => GraphPoolState::new(cost),
-            None => GraphPoolState::default(),
-        };
-        Self { ordinal, own, context, state: Mutex::new(state) }
+        Self { uuid, own, context, state: Mutex::default() }
     }
 
     /// Install the device's resolved [`GraphCost`] (either freshly measured by
@@ -367,8 +328,15 @@ impl GraphPool {
     /// open) so every subsequent graph instantiation prices at the exact same
     /// cost as planning and `Device::graph_cost()`.
     pub(crate) fn set_cost(&self, cost: GraphCost) {
+        assert!(cost.applies_to(seismic_lang::registry::BackendName::Cuda));
+        self.install(cost);
+    }
+
+    fn install(&self, cost: GraphCost) {
         let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.cost = Some(cost);
+        assert!(cost.applies_to(seismic_lang::registry::BackendName::Cuda)
+            || matches!(cost, GraphCost::CudaObserved { graphs, launches } if graphs > 0 && launches >= graphs));
+        assert_eq!(*state.cost.get_or_insert(cost), cost, "a live pool cannot change its price");
     }
 
     /// The resolved [`GraphCost`] recorded on this graph pool, if any.
@@ -390,31 +358,70 @@ impl GraphPool {
         &self.own
     }
 
-    /// A graph of `census` instantiated on this device.
-    pub(crate) fn instantiated(
+    /// Prepare before publishing a graph or issuing any kernel. For a
+    /// context-only observation the combined live census must fit *and*
+    /// the actual upload must still reuse backing. Serialize this trial
+    /// with graph acquisition and release, including driver destruction.
+    pub(crate) fn prepare<T>(
         &self,
-        change: &seismic_memory::entry::Change,
+        device: &Device,
         census: GraphCensus,
-    ) -> Result<(), ExecutionError> {
+        prepare: impl FnOnce(u64) -> Result<T, ExecutionError>,
+    ) -> Result<T, ExecutionError> {
+        let change = self.entry().change();
         let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let cost = state.cost;
-        let ordinal = self.ordinal;
-        if let Some(new_peak) =
-            state.instantiated(census, |live| resolve_census_bytes(cost, ordinal, live))?
-        {
-            self.context.grow_graph_charge(change, &self.own, new_peak);
+        let required = state.price_of(census)?;
+        if matches!(state.cost, Some(GraphCost::CudaObserved { .. })) {
+            let (live, _) = state.growth(census)?;
+            let holdings = Holdings::of(device)?;
+            let trial = reuse(|| holdings.read(device), || prepare(required), |retained| {
+                if let Some(peak) = state.retain(retained)? {
+                    self.context.grow_graph_charge(&change, &self.own, peak);
+                }
+                Ok(())
+            })?;
+            state.live = live;
+            return Ok(trial);
         }
-        Ok(())
+        // A resolved slope needs no per-upload telemetry or exclusion.
+        drop(state);
+        let trial = prepare(required)?;
+        let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(peak) = state.instantiated(census)? {
+            self.context.grow_graph_charge(&change, &self.own, peak);
+        }
+        Ok(trial)
     }
 
     /// A graph of `census` dropped on `device`: reduces the live census so
     /// subsequent graphs reuse the retained pool up to the high-water mark,
     /// without freeing the ledger charge or driver memory (CUDA retains the
     /// backing memory until the context drops).
-    pub(crate) fn dropped(&self, census: GraphCensus) {
+    pub(crate) fn dropped(&self, census: GraphCensus, exec: Option<driver::GraphExec>) {
         let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        drop(exec);
         state.dropped(census);
     }
+}
+
+/// An upload that exceeded a zero-increment attempt is destroyed before
+/// observing its retained bytes. A failed upload can retain storage too.
+fn reuse<T>(
+    mut held: impl FnMut() -> Result<u64, ExecutionError>,
+    prepare: impl FnOnce() -> Result<T, ExecutionError>,
+    retain: impl FnOnce(u64) -> Result<(), ExecutionError>,
+) -> Result<T, ExecutionError> {
+    let before = held()?;
+    let error = match prepare() {
+        Ok(trial) => match held() {
+            Ok(after) if after <= before => return Ok(trial),
+            Ok(after) => failure(format!("CUDA graph needed {} additional bytes before issue", after - before)),
+            Err(error) => error,
+        },
+        Err(error) => error,
+    };
+    retain(held()?.saturating_sub(before))?;
+    Err(error)
 }
 
 fn failure(error: impl std::fmt::Debug) -> ExecutionError {
@@ -477,7 +484,7 @@ impl Holdings {
 
     #[cfg(not(target_os = "windows"))]
     fn of(device: &Device) -> Result<Self, ExecutionError> {
-        let uuid = crate::profile::describe(device.ordinal()).map_err(failure)?.uuid;
+        let uuid = device.graphs().uuid;
         let pid = std::process::id();
         Ok(match crate::nvml::NvmlDevice::open(uuid) {
             Some(nvml) if nvml.process_bytes(pid).is_ok() => Self::Process(nvml, pid),
@@ -489,7 +496,11 @@ impl Holdings {
         match self {
             #[cfg(not(target_os = "windows"))]
             Self::Process(nvml, pid) => nvml.process_bytes(*pid).map_err(failure),
-            Self::Device => device.memory_info().map(|info| info.total_bytes - info.free_bytes),
+            Self::Device => {
+                let info = device.memory_info()?;
+                info.total_bytes.checked_sub(info.free_bytes)
+                    .ok_or_else(|| failure("device free bytes exceed total bytes"))
+            }
         }
     }
 }
@@ -511,85 +522,266 @@ fn measure(device: &Device, programs: &CudaPtxPrograms) -> Result<GraphCost, Exe
     let launch = node(function, &mut parameters);
     let holdings = Holdings::of(device)?;
     let held = || holdings.read(device);
+    // Calibration creates driver graphs outside the production builder.
+    // Its retained memory belongs to this context only, even when the
+    // slopes are cached for later openings of the same device.
+    let pool = device.graphs();
+    let change = pool.entry().change();
+    let baseline = held()?;
+    let span = granule.checked_mul(SPAN).filter(|&bytes| bytes > 0)
+        .ok_or_else(|| failure("invalid driver allocation granularity"))?;
     let mut kept = Vec::new();
-    // What each graph of `count` nodes takes, a slope over as many as span
-    // `SPAN` granules: what the holdings grew by over them, per graph.
-    let mut slope = |count: u64| -> Result<f64, ExecutionError> {
-        let before = held()?;
-        let mut graphs = 0u64;
-        while held()?.saturating_sub(before) < SPAN * granule && graphs * count < MOST_UNITS {
-            kept.push(prepared(device, chain(context, &launch, count)?)?);
-            graphs += 1;
+    let mut samples = [Batch::default(); 4];
+    // Do not propagate a failed formation, upload, sync or reading until
+    // all executables are gone and the retained delta has been charged.
+    let result = (|| -> Result<(), ExecutionError> {
+        for (sample, nodes) in samples.iter_mut().zip([1, CHAIN, 1, CHAIN]) {
+            sample.before = held()?;
+            sample.nodes = nodes;
+            // Even a large concurrent rise cannot skip the first graph.
+            // Bound executable count as well as nodes when a pool is hot.
+            loop {
+                kept.push(prepared(device, chain(context, &launch, nodes)?)?);
+                sample.graphs += 1;
+                sample.after = held()?;
+                if sample.growth() >= span || sample.graphs >= CHAIN || sample.graphs * nodes >= MOST_UNITS {
+                    break;
+                }
+            }
         }
-        // Holdings that grew by a span before any graph was taken by other
-        // work: nothing here measures a graph.
-        if graphs == 0 {
-            return Err(failure("the device's holdings grew before any graph was instantiated"));
-        }
-        Ok(held()?.saturating_sub(before) as f64 / graphs as f64)
-    };
-    let first = (slope(1)?, slope(CHAIN)?);
-    let second = (slope(1)?, slope(CHAIN)?);
+        Ok(())
+    })();
     drop(kept);
+    let delta = held()?.saturating_sub(baseline);
+    // On interruption the last upload may have retained memory without
+    // returning a handle or a final reading. Include its post-drop delta.
+    let retained = if result.is_ok() {
+        delta.min(samples.iter().fold(0u64, |sum, s| sum.saturating_add(s.growth())))
+    } else {
+        delta
+    };
     drop(formed);
-    let (single, chained) = agreed(first, second, granule)?;
-    let (graph, launch) = terms(single, chained)?;
-    Ok(GraphCost::Pooled { graph, launch, granule })
+    let mut state = pool.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(peak) = state.retain(retained)? {
+        context.grow_graph_charge(&change, pool.entry(), peak);
+    }
+    result?;
+    let cost = observed_cost(samples, granule)?;
+    tracing::info!(?samples, ?cost, retained, device_wide = matches!(holdings, Holdings::Device),
+        "CUDA graph calibration");
+    Ok(cost)
 }
 
-/// The slopes of two interleaved measurements, `(one-node graph, chain)`
-/// each, as one: their means, where each pair agrees within what a span
-/// resolves (a [`SPAN`]th of the larger, and at least a granule over the
-/// units the larger of a pair's slopes took a span in). Repeats that differ
-/// by more read memory something else moved: refused.
-fn agreed(first: (f64, f64), second: (f64, f64), granule: u64) -> Result<(f64, f64), ExecutionError> {
-    let agree = |a: f64, b: f64| (a - b).abs() <= a.max(b) / SPAN as f64 + granule as f64 / SPAN as f64;
-    if !(agree(first.0, second.0) && agree(first.1, second.1)) {
-        return Err(failure(format!(
-            "the device's memory moved under the measurement: a one-node graph read {} then {} bytes, a chain {} then {}",
-            first.0, second.0, first.1, second.1
-        )));
-    }
-    Ok(((first.0 + second.0) / 2., (first.1 + second.1) / 2.))
+#[derive(Clone, Copy, Default, Debug)]
+struct Batch {
+    nodes: u64,
+    graphs: u64,
+    before: u64,
+    after: u64,
 }
 
-/// The bytes of a graph and of a node, from what a one-node graph and a
-/// chain of [`CHAIN`] nodes each took: a one-node graph is a graph and a
-/// node; a chain a graph and `CHAIN` nodes. A negative term is no cost:
-/// other work moved the device's free memory across the measurement.
-fn terms(single: f64, chained: f64) -> Result<(u64, u64), ExecutionError> {
-    let node = (chained - single) / (CHAIN - 1) as f64;
-    let graph = single - node;
-    if graph < 0.0 || node < 0.0 {
-        return Err(failure(format!("{single} bytes a graph and {chained} a chain leave a negative term")));
+impl Batch {
+    fn growth(&self) -> u64 {
+        self.after.saturating_sub(self.before)
     }
-    Ok((graph.round() as u64, node.round() as u64))
+
+}
+
+/// Every contiguous span bills G * graph + L * launch. The unknown
+/// position within the current allocation granule is shared by consecutive
+/// readings. Its change between any two endpoints is less than a granule,
+/// regardless of span length. Add the raw byte uncertainty before dividing
+/// by the *actual* counts. Intersect spans, including across batch boundaries,
+/// so that one initial position must explain the whole retained pool.
+#[derive(Clone, Copy)]
+struct Span {
+    graphs: i128,
+    launches: i128,
+    low: i128,
+    high: i128,
+}
+
+fn pooled_terms(samples: &[Batch; 4], granule: u64) -> Option<(u64, u64)> {
+    let minimum = granule.checked_mul(SPAN)?;
+    let mut spans = Vec::with_capacity(10);
+    for (start, first) in samples.iter().enumerate() {
+        let mut graphs = 0;
+        let mut launches = 0;
+        let mut previous = first.before;
+        for s in &samples[start..] {
+            if previous != s.before || s.growth() < minimum {
+                return None;
+            }
+            previous = s.after;
+            graphs += i128::from(s.graphs);
+            launches += i128::from(s.graphs * s.nodes);
+            let growth = i128::from(s.after) - i128::from(first.before);
+            // Integer holdings have residual positions 0..granule-1.
+            let error = i128::from(granule - 1);
+            spans.push(Span { graphs, launches, low: growth - error, high: growth + error });
+        }
+    }
+    let graph = upper_term(&spans, |s| (s.graphs, s.launches))?;
+    let launch = upper_term(&spans, |s| (s.launches, s.graphs))?;
+    Some((graph, launch))
+}
+
+/// Project the common feasible region onto one coefficient x. For each
+/// pair of spans require (low_i - a_i*x)/b_i <= (high_j - a_j*x)/b_j.
+/// Cross products are exact: observations use at most 65 bits and counts
+/// at most 18 bits (four batches each bounded by MOST_UNITS). Both terms
+/// must be provably positive. Round each supremum up independently so
+/// every nonnegative graph census is covered, even if the two maxima
+/// occur at different feasible points.
+fn upper_term(spans: &[Span], counts: impl Fn(&Span) -> (i128, i128)) -> Option<u64> {
+    let mut lower = (0, 1);
+    let mut upper = (i128::from(u64::MAX) + 1, 1);
+    for i in spans {
+        let (a, b) = counts(i);
+        for j in spans {
+            let (c, d) = counts(j);
+            let coefficient = c * b - a * d;
+            let limit = j.high * b - i.low * d;
+            if coefficient > 0 {
+                if limit * upper.1 < upper.0 * coefficient {
+                    upper = (limit, coefficient);
+                }
+            } else if coefficient < 0 {
+                if -limit * lower.1 > lower.0 * -coefficient {
+                    lower = (-limit, -coefficient);
+                }
+            } else if limit < 0 {
+                return None;
+            }
+        }
+    }
+    if lower.0 == 0 || lower.0 * upper.1 > upper.0 * lower.1 {
+        return None;
+    }
+    u64::try_from((upper.0 + upper.1 - 1) / upper.1).ok()
+}
+
+/// Only reproducible, positive, resolved growth provides a transferable
+/// price. A censored or noisy reading witnesses the simultaneous census
+/// instead. Its next use must recheck the actual upload before publication.
+fn observed_cost(samples: [Batch; 4], granule: u64) -> Result<GraphCost, ExecutionError> {
+    granule.checked_mul(SPAN).filter(|&bytes| bytes > 0)
+        .ok_or_else(|| failure("invalid driver allocation granularity"))?;
+    let mut graphs = 0;
+    let mut launches = 0;
+    for (s, nodes) in samples.iter().zip([1, CHAIN, 1, CHAIN]) {
+        if s.nodes != nodes || !(1..=CHAIN.min(MOST_UNITS / nodes)).contains(&s.graphs) {
+            return Err(failure("incomplete CUDA graph calibration"));
+        }
+        graphs += s.graphs;
+        launches += s.graphs * nodes;
+    }
+    Ok(match pooled_terms(&samples, granule) {
+        Some((graph, launch)) => GraphCost::Pooled { graph, launch, granule },
+        None => GraphCost::CudaObserved { graphs, launches },
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// The terms of a graph and a node are what the slopes imply, and slopes
-    /// that imply a negative term are refused.
-    #[test]
-    fn a_negative_term_is_refused() {
-        let chain = 90_000.0 + CHAIN as f64 * 8_000.0;
-        assert_eq!(terms(98_000.0, chain).unwrap(), (90_000, 8_000));
-        assert!(terms(chain, 98_000.0).is_err());
-        assert!(terms(1_000.0, chain).is_err());
+    fn batches(readings: [(u64, u64); 4]) -> [Batch; 4] {
+        let mut held = 0;
+        let mut sequence = [1, CHAIN, 1, CHAIN].into_iter();
+        readings.map(|(graphs, delta)| {
+            let nodes = sequence.next().unwrap();
+            let before = held;
+            held += delta;
+            Batch { nodes, graphs, before, after: held }
+        })
     }
 
-    /// Repeats that agree within a span's resolution are one measurement;
-    /// repeats that differ by more are refused, as the reading a39d0c took
-    /// beside another program's work (3.96 MB a one-node graph).
     #[test]
-    fn repeats_that_disagree_are_refused() {
+    fn observed_graph_census_distinguishes_censoring_noise_and_missing_work() {
+        let single = (1, 128);
+        let chain = (1, 128 + (CHAIN - 1) * 4);
+        let priced = batches([single, chain, single, chain]);
+        assert_eq!(observed_cost(priced, 1).unwrap(),
+            GraphCost::Pooled { graph: 124, launch: 4, granule: 1 });
+        for trial in [
+            priced.map(|s| Batch { before: s.after, ..s }),
+            batches([single, chain, (1, 8000), chain]),
+            batches([single, chain, (1, 0), chain]),
+            batches([chain, single, chain, single]),
+            batches([single, (1, 128 * CHAIN + 1), single, (1, 128 * CHAIN + 1)]),
+        ] {
+            assert_eq!(observed_cost(trial, 8).unwrap(),
+                GraphCost::CudaObserved { graphs: 4, launches: 2 * CHAIN + 2 });
+        }
+        assert!(observed_cost(priced, 0).is_err());
+        assert!(observed_cost([Batch::default(); 4], 8).is_err());
+    }
+
+    #[test]
+    fn observed_graph_resolution_uses_batch_counts_and_shared_rounding() {
         let granule = 2 << 20;
-        let chain = 100_000.0 + CHAIN as f64 * 8_000.0;
-        assert_eq!(agreed((100_000.0, chain), (104_000.0, chain), granule).unwrap(), (102_000.0, chain));
-        assert!(agreed((3_964_118.9, 0.0), (100_000.0, chain), granule).is_err());
-        assert!(agreed((100_000.0, chain), (100_000.0, chain / 2.0), granule).is_err());
+        let span = SPAN * granule;
+        let disagree = batches([(512, span), (4, span), (171, span), (4, span)]);
+        assert!(matches!(observed_cost(disagree, granule).unwrap(), GraphCost::CudaObserved { .. }));
+        // Both repeat pairs overlap separately. The two adjacent sums
+        // differ by two granules, impossible for one common pair of slopes.
+        let incompatible = batches([(1, 128), (1, 4096), (1, 136), (1, 4104)]);
+        assert!(matches!(observed_cost(incompatible, 8).unwrap(), GraphCost::CudaObserved { .. }));
+    }
+
+    #[test]
+    fn observed_graph_price_bounds_all_rounding_phases_and_mixed_censuses() {
+        let granule = 256u64;
+        for offset in 0..granule {
+            let mut actual = offset;
+            let samples = [(1, 43), (CHAIN, 2), (1, 47), (CHAIN, 3)].map(|(nodes, graphs)| {
+                let before = actual.next_multiple_of(granule);
+                actual += graphs * (113 + nodes * 7);
+                Batch { nodes, graphs, before, after: actual.next_multiple_of(granule) }
+            });
+            let cost = observed_cost(samples, granule).unwrap();
+            let GraphCost::Pooled { graph, launch, .. } = cost else { panic!("{cost:?}") };
+            assert!(graph >= 113 && launch >= 7);
+            for (graphs, launches) in [(1, 1), (32, 32), (8, 8192), (128, 129)] {
+                let census = GraphCensus { graphs, launches, ..Default::default() };
+                let rounded = (graphs * 113 + launches * 7).next_multiple_of(granule);
+                assert!(cost.bytes(census).unwrap().device >= rounded);
+            }
+        }
+    }
+
+    #[test]
+    fn observed_graph_rollback_preserves_retained_growth_and_prior_peak() {
+        use std::cell::Cell;
+        let mut pool = GraphPoolState {
+            cost: Some(GraphCost::CudaObserved { graphs: 1, launches: 2 }),
+            peak_bytes: 128,
+            ..Default::default()
+        };
+        let census = GraphCensus::graph(GraphCensus::launch(0)).unwrap();
+        let held = Cell::new(128);
+        struct Trial<'a>(&'a Cell<u64>);
+        impl Drop for Trial<'_> {
+            fn drop(&mut self) { self.0.set(144); }
+        }
+        let trial = reuse(|| Ok(held.get()), || {
+            held.set(192);
+            Ok(Trial(&held))
+        }, |bytes| pool.retain(bytes).map(|_| ()));
+        assert!(trial.is_err());
+        assert_eq!(pool.peak_bytes, 144);
+        assert_eq!(pool.live, GraphCensus::default());
+        let failed: Result<(), _> = reuse(|| Ok(held.get()), || {
+            held.set(152);
+            Err(failure("failed upload"))
+        }, |bytes| pool.retain(bytes).map(|_| ()));
+        assert!(failed.is_err());
+        assert_eq!(pool.peak_bytes, 152);
+        reuse(|| Ok(held.get()), || Ok(()), |_| panic!("no increment")).unwrap();
+        assert_eq!(pool.instantiated(census).unwrap(), None);
+        assert!(pool.instantiated(census).is_err());
+        assert_eq!(pool.live, census);
     }
 
     /// A measurement after other work on the same device (graphs
@@ -601,9 +793,14 @@ mod tests {
         let Some((_exclusive, opened)) = crate::test_device() else {
             return;
         };
+        let record = seismic_lang::registry::TestDevice::opened(seismic_lang::registry::BackendName::Cuda);
         let programs = crate::test_ptx_programs(&opened);
         let device = opened.service;
         let first = measure(&device, &programs).unwrap();
+        // Calibration has uploaded and synchronized every measured graph.
+        if let Some(record) = record {
+            record.ran();
+        }
         let context = device.context();
         let (source, entry) = KERNEL;
         let (_module, functions) = driver::load_module(context, source.as_bytes(), &[entry]).unwrap();
@@ -615,8 +812,10 @@ mod tests {
         drop(other);
         let buffers = (0..8).map(|_| device.allocate_device(64 << 20, 256, &crate::test_entry()).unwrap()).collect::<Vec<_>>();
         drop(buffers);
-        let (GraphCost::Pooled { graph, launch, granule }, Ok(GraphCost::Pooled { graph: again, launch: launched, .. })) = (first, measure(&device, &programs)) else {
-            eprintln!("the measurement after other work was refused");
+        let second = measure(&device, &programs).unwrap();
+        let (GraphCost::Pooled { graph, launch, granule }, GraphCost::Pooled { graph: again, launch: launched, .. }) = (first, second) else {
+            assert!(matches!(first, GraphCost::CudaObserved { .. }) || matches!(second, GraphCost::CudaObserved { .. }));
+            eprintln!("driver pool not resolved to slopes: {first:?} then {second:?}");
             return;
         };
         let close = |a: u64, b: u64| a.abs_diff(b) as f64 <= a.max(b) as f64 / SPAN as f64 + granule as f64 / SPAN as f64;
@@ -635,6 +834,7 @@ mod tests {
         let Some((_exclusive, opened)) = crate::test_device() else {
             return;
         };
+        let record = seismic_lang::registry::TestDevice::opened(seismic_lang::registry::BackendName::Cuda);
         let programs = crate::test_ptx_programs(&opened);
         let device = opened.service;
         let context = device.context();
@@ -665,6 +865,9 @@ mod tests {
         let before = holdings.read(&device).unwrap();
         let _instantiated = graphs.into_iter().map(|graph| prepared(&device, graph).unwrap()).collect::<Vec<_>>();
         let taken = holdings.read(&device).unwrap() - before;
+        if let Some(record) = record {
+            record.ran();
+        }
         let cost = measure(&device, &programs).unwrap();
         let GraphCost::Pooled { granule, .. } = cost else {
             panic!("CUDA prices graphs pooled: {cost:?}");
@@ -1019,7 +1222,6 @@ mod tests {
     #[test]
     fn graph_pool_high_water_mark_never_shrinks_on_drop() {
         let cost = GraphCost::Pooled { graph: 128 << 10, launch: 8 << 10, granule: 2 << 20 };
-        let price_of = |census: GraphCensus| cost.bytes(census).unwrap().device;
         let graph_with = |launches: u64| {
             let mut acc = GraphCensus::default();
             for _ in 0..launches {
@@ -1028,16 +1230,16 @@ mod tests {
             GraphCensus::graph(acc).unwrap()
         };
 
-        let mut pool = GraphPoolState::default();
+        let mut pool = GraphPoolState { cost: Some(cost), ..Default::default() };
         let small = graph_with(10); // 128 KiB + 80 KiB -> 2 MiB granule
         let medium = graph_with(300); // 128 KiB + 2.4 MiB -> 4 MiB granule
 
         // First graph raises peak to 2 MiB.
-        assert_eq!(pool.instantiated(small, price_of).unwrap(), Some(2 << 20));
+        assert_eq!(pool.instantiated(small).unwrap(), Some(2 << 20));
         assert_eq!(pool.peak_bytes, 2 << 20);
 
         // Second graph raises live total to ~2.7 MiB -> 4 MiB peak.
-        assert_eq!(pool.instantiated(medium, price_of).unwrap(), Some(4 << 20));
+        assert_eq!(pool.instantiated(medium).unwrap(), Some(4 << 20));
         assert_eq!(pool.peak_bytes, 4 << 20);
 
         // Dropping both lowers live census to 0, but peak stays at 4 MiB.
@@ -1047,80 +1249,34 @@ mod tests {
         assert_eq!(pool.peak_bytes, 4 << 20);
 
         // Re-instantiating within the retained 4 MiB pool incurs no new charge.
-        assert_eq!(pool.instantiated(small, price_of).unwrap(), None);
-        assert_eq!(pool.instantiated(medium, price_of).unwrap(), None);
+        assert_eq!(pool.instantiated(small).unwrap(), None);
+        assert_eq!(pool.instantiated(medium).unwrap(), None);
         assert_eq!(pool.peak_bytes, 4 << 20);
 
         // Exceeding 4 MiB grows peak only to the new granule (6 MiB).
-        assert_eq!(pool.instantiated(medium, price_of).unwrap(), Some(6 << 20));
+        assert_eq!(pool.instantiated(medium).unwrap(), Some(6 << 20));
         assert_eq!(pool.peak_bytes, 6 << 20);
     }
 
-    /// Installing a cached measured `GraphCost` on `GraphPoolState` prices
-    /// recorded graphs at that exact cost instead of falling back to the ~2.3x
-    /// `UNMEASURED` bound (regression for BUG-018 where worker processes opened
-    /// CUDA with a cached `options.graph_cost`, left `COSTS` empty, and
-    /// phantom-overcharged `record_decode()` by >160 MiB on 8 GB GPUs).
     #[test]
-    fn graph_pool_seeded_measured_cost_avoids_unmeasured_overcharge() {
-        let measured = GraphCost::Pooled {
-            graph: 98_687,
-            launch: 8_352,
-            granule: 2 << 20,
-        };
-        let mut seeded = GraphPoolState::new(measured);
-        let unseeded = GraphPoolState::default();
-        // Gemma-4-12B decode flights census: 484 graphs, 6246 launches.
-        let census = GraphCensus {
-            graphs: 484,
-            launches: 6_246,
-            ..GraphCensus::default()
-        };
-        let measured_bytes = seeded.price_of(census);
-        let unmeasured_bytes = unseeded.price_of(census);
-        assert_eq!(measured_bytes, measured.bytes(census).unwrap().device);
-        assert_eq!(unmeasured_bytes, UNMEASURED.bytes(census).unwrap().device);
-        assert!(
-            unmeasured_bytes > measured_bytes * 2,
-            "UNMEASURED ({unmeasured_bytes}) should exceed 2x measured ({measured_bytes})"
-        );
-        let cost = seeded.cost.expect("seeded graph cost");
-        assert_eq!(
-            seeded
-                .instantiated(census, |live| cost.bytes(live).unwrap().device)
-                .unwrap(),
-            Some(measured_bytes)
-        );
-        assert_eq!(seeded.peak_bytes, measured_bytes);
-    }
+    fn graph_pool_requires_a_measurement_and_preserves_worker_pricing() {
+        let mut pool = GraphPoolState::default();
+        let census = GraphCensus { graphs: 484, launches: 6_246, ..Default::default() };
+        assert!(pool.instantiated(census).is_err());
+        assert_eq!(pool.live, GraphCensus::default());
+        assert_eq!(pool.peak_bytes, 0);
+        let measured = GraphCost::Pooled { graph: 98_687, launch: 8_352, granule: 2 << 20 };
+        pool.cost = Some(measured);
+        let price = measured.bytes(census).unwrap().device;
+        assert_eq!(pool.instantiated(census).unwrap(), Some(price));
+        assert_eq!(pool.peak_bytes, price);
 
-    /// Worker processes receive a cached measured `GraphCost` via
-    /// `OpenOptions::graph_cost` without calling `measure()` in-process (leaving
-    /// `COSTS` empty for that ordinal). `resolve_census_bytes` must charge using
-    /// the device's supplied measured cost rather than falling back to
-    /// `UNMEASURED` (~2x inflation).
-    #[test]
-    fn supplied_device_graph_cost_avoids_unmeasured_fallback() {
-        let measured = GraphCost::Pooled {
-            graph: 96_551,
-            launch: 10_487,
-            granule: 2 << 20,
-        };
-        let census = GraphCensus {
-            graphs: 1_000,
-            launches: 17_000,
-            ..GraphCensus::default()
-        };
-        // Use an unmeasured synthetic ordinal so `COSTS` has no entry for it.
-        let synthetic_ordinal = u32::MAX - 17;
-        let with_measured = resolve_census_bytes(Some(measured), synthetic_ordinal, census);
-        let with_fallback = resolve_census_bytes(None, synthetic_ordinal, census);
-        assert_eq!(with_measured, measured.bytes(census).unwrap().device);
-        assert_eq!(with_fallback, UNMEASURED.bytes(census).unwrap().device);
-        assert!(
-            with_measured * 3 < with_fallback * 2,
-            "measured cost ({with_measured}) must stay far below UNMEASURED fallback ({with_fallback})"
-        );
+        let mut calibrated = GraphPoolState { cost: Some(measured), ..Default::default() };
+        assert_eq!(calibrated.grow_to(price), Some(price));
+        assert_eq!(calibrated.live, GraphCensus::default());
+        assert_eq!(calibrated.instantiated(census).unwrap(), None);
+        calibrated.dropped(census);
+        assert_eq!(calibrated.peak_bytes, price);
     }
 
     #[test]
@@ -1185,8 +1341,8 @@ mod tests {
     #[test]
     fn graph_support_probe_targets_baseline_sm80_and_preserves_jit_log() {
         assert!(
-            KERNEL.0.starts_with(&crate::PtxTarget::BASELINE.header()),
-            "graph probe kernel must target PtxTarget::BASELINE (sm_80), got:\n{}",
+            KERNEL.0.starts_with(".version 7.1\n.target sm_80\n.address_size 64\n"),
+            "graph probe kernel must target sm_80 (PTX 7.1), got:\n{}",
             KERNEL.0
         );
         let jit_error = driver::JitError::Toolchain {

@@ -28,7 +28,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread::Thread;
 
 use crate::buffer::WritableBuffer;
-use seismic_compiler::errors::ExecutionError;
+use seismic_native_target::errors::ExecutionError;
 use seismic_memory::entry::Entry;
 use crate::profile::SCRATCH_ALIGNMENT;
 
@@ -71,6 +71,13 @@ impl StrictFloatEnvironment {
         unsafe { core::arch::asm!("msr fpcr, {strict}", strict = in(reg) strict) };
         Self { saved }
     }
+}
+
+/// Enter the same language arithmetic environment as pool participants
+/// when a caller already owns the worker executing a compiled grid.
+pub fn on_caller_thread<T>(execute: impl FnOnce() -> T) -> T {
+    let _strict = StrictFloatEnvironment::enter();
+    execute()
 }
 
 impl Drop for StrictFloatEnvironment {
@@ -117,6 +124,7 @@ pub type LaunchEntry = unsafe extern "C-unwind" fn(
 struct BarrierState {
     arrived: usize,
     generation: u64,
+    cancelled: bool,
 }
 
 /// A reusable barrier over the members of one team.
@@ -125,6 +133,8 @@ pub struct TeamBarrier {
     released: Condvar,
     /// Members of the current workgroup; `1` short-circuits every wait.
     size: AtomicUsize,
+    /// Fast-path mirror of `BarrierState::cancelled`, always mutated under
+    /// `self.state` so `cancel` can never lose a wakeup against `wait`.
     cancelled: AtomicBool,
 }
 
@@ -134,6 +144,7 @@ impl TeamBarrier {
             state: Mutex::new(BarrierState {
                 arrived: 0,
                 generation: 0,
+                cancelled: false,
             }),
             released: Condvar::new(),
             size: AtomicUsize::new(1),
@@ -152,13 +163,16 @@ impl TeamBarrier {
     }
 
     fn reset(&self, members: usize) {
-        self.cancelled.store(false, Ordering::Release);
-        self.size.store(members, Ordering::Release);
         let mut state = self.lock();
         state.arrived = 0;
+        state.cancelled = false;
+        self.cancelled.store(false, Ordering::Release);
+        self.size.store(members, Ordering::Release);
     }
 
     fn cancel(&self) {
+        let mut state = self.lock();
+        state.cancelled = true;
         self.cancelled.store(true, Ordering::Release);
         self.released.notify_all();
     }
@@ -172,7 +186,7 @@ impl TeamBarrier {
             return true;
         }
         let mut state = self.lock();
-        if self.cancelled.load(Ordering::Acquire) {
+        if state.cancelled {
             return false;
         }
         state.arrived += 1;
@@ -183,7 +197,7 @@ impl TeamBarrier {
             return true;
         }
         let generation = state.generation;
-        while state.generation == generation && !self.cancelled.load(Ordering::Acquire) {
+        while state.generation == generation && !state.cancelled {
             // Cancellation retains the original panic payload on `Shared`.
             // Recovering a poisoned bookkeeping guard lets every peer
             // observe cancellation and leave instead of manufacturing a
@@ -193,7 +207,7 @@ impl TeamBarrier {
                 .wait(state)
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
-        !self.cancelled.load(Ordering::Acquire)
+        !state.cancelled
     }
 }
 
@@ -437,7 +451,7 @@ fn grow(scratch: &mut Option<WritableBuffer>, bytes: u64, entry: &Arc<dyn Entry>
 fn scratch_pointer(scratch: &Option<WritableBuffer>) -> *mut u8 {
     scratch
         .as_ref()
-        .map(|scratch| scratch.data_pointer())
+        .map(|scratch| scratch.data_pointer_mut())
         .unwrap_or(std::ptr::NonNull::<u8>::dangling().as_ptr())
 }
 
@@ -564,16 +578,23 @@ impl Job for NativeJob<'_> {
                 // `active` are claimed. A step with no more chunks than
                 // participants touches no shared counter.
                 let items = self.steps.items(index);
-                let chunk = (items / (active as u64 * CLAIMS_PER_PARTICIPANT)).max(1);
-                let chunks = items.div_ceil(chunk);
-                let mut claim = ordinal as u64;
-                while claim < chunks && !shared.cancelled() {
-                    let first = claim * chunk;
-                    for item in first..(first + chunk).min(items) {
-                        self.steps.run(index, item, bytes);
+                // One preassigned range per participant needs no shared claims.
+                if items == active as u64 {
+                    if !shared.cancelled() {
+                        self.steps.run(index, ordinal as u64, bytes);
                     }
-                    claim =
-                        active as u64 + self.state[index].claimed.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    let chunk = (items / (active as u64 * CLAIMS_PER_PARTICIPANT)).max(1);
+                    let chunks = items.div_ceil(chunk);
+                    let mut claim = ordinal as u64;
+                    while claim < chunks && !shared.cancelled() {
+                        let first = claim * chunk;
+                        for item in first..(first + chunk).min(items) {
+                            self.steps.run(index, item, bytes);
+                        }
+                        claim =
+                            active as u64 + self.state[index].claimed.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
             }
             if index + 1 < count && !self.boundary(shared, ordinal, index, active) {
@@ -676,6 +697,7 @@ pub struct Workers {
     shared: Arc<Shared>,
     /// Physical-core participant count reported as the CPU device's `units`.
     physical: usize,
+    pub(crate) sibling_owners: Arc<[u32]>,
     threads: Vec<std::thread::JoinHandle<()>>,
     team_scratch: Vec<Scratch>,
     worker_scratch: Vec<Scratch>,
@@ -728,26 +750,26 @@ impl Workers {
         let pinned = distinct_physical_cpus(count);
         #[cfg(not(target_os = "linux"))]
         let pinned: Option<Vec<usize>> = None;
-        Self::build(count, count, pinned)
+        Self::build(count, Vec::new(), pinned)
     }
 
     /// A host pool of `physical` physical-core participants plus any available
-    /// SMT sibling participants (pinned after the physical cores) for
-    /// bandwidth-bound single-row decode launches.
-    pub(crate) fn new_host(physical: usize) -> Result<Self, std::io::Error> {
-        let max_units = seismic_lang::cpu::CPU_MAX_UNITS as usize;
-        let physical = physical.clamp(1, max_units);
+    /// SMT sibling participants, ordered by their physical core.
+    pub(crate) fn new_host(physical: usize, max_units: usize) -> Result<Self, std::io::Error> {
+        assert!(max_units <= seismic_lang::cpu::CPU_MAX_UNITS as usize);
+        assert!((1..=max_units).contains(&physical));
         #[cfg(target_os = "linux")]
-        let (total, pinned) = match seismic_threads::affinity::physical_then_smt_cpus(physical, max_units) {
-            Some(cpus) => (cpus.len(), Some(cpus)),
-            None => (physical, distinct_physical_cpus(physical)),
+        let (owners, pinned) = match seismic_threads::affinity::physical_then_smt_placement(physical, max_units) {
+            Some((cpus, owners)) => (owners, Some(cpus)),
+            None => (Vec::new(), distinct_physical_cpus(physical)),
         };
         #[cfg(not(target_os = "linux"))]
-        let (total, pinned): (usize, Option<Vec<usize>>) = (physical, None);
-        Self::build(physical, total, pinned)
+        let (owners, pinned) = (Vec::new(), None);
+        Self::build(physical, owners, pinned)
     }
 
-    fn build(physical: usize, count: usize, pinned: Option<Vec<usize>>) -> Result<Self, std::io::Error> {
+    fn build(physical: usize, owners: Vec<u32>, pinned: Option<Vec<usize>>) -> Result<Self, std::io::Error> {
+        let count = physical + owners.len();
         const _: () = assert!(seismic_lang::cpu::CPU_MAX_UNITS < 1 << PARTICIPANT_BITS);
         #[cfg(not(target_os = "linux"))]
         let _ = pinned;
@@ -772,26 +794,14 @@ impl Workers {
                 })
                 .collect(),
         });
-        let mut threads = Vec::with_capacity(count - 1);
-        for ordinal in 1..count {
-            let shared = shared.clone();
-            let thread = seismic_threads::spawn(format!("seismic-cpu-{ordinal}"), move || work(&shared, ordinal))?;
-            threads.push(thread);
-        }
-        shared
-            .threads
-            .set(
-                threads
-                    .iter()
-                    .map(|thread| thread.thread().clone())
-                    .collect(),
-            )
-            .unwrap_or_else(|_| unreachable!("registered once, here"));
+        // Own each started worker before the next spawn can fail. Drop
+        // can shut down a partial pool even before publication is ready.
         let dangling = || vec![std::ptr::NonNull::<u8>::dangling().as_ptr(); count];
-        Ok(Workers {
+        let mut pool = Workers {
             shared,
             physical,
-            threads,
+            sibling_owners: owners.into(),
+            threads: Vec::with_capacity(count - 1),
             team_scratch: (0..count).map(|_| Scratch::new()).collect(),
             worker_scratch: (0..count).map(|_| Scratch::new()).collect(),
             register_scratch: (0..count).map(|_| Scratch::new()).collect(),
@@ -799,7 +809,23 @@ impl Workers {
             worker_bases: dangling(),
             register_bases: dangling(),
             steps: Vec::new(),
-        })
+        };
+
+        for ordinal in 1..count {
+            let shared = pool.shared.clone();
+            let thread = seismic_threads::spawn(format!("seismic-cpu-{ordinal}"), move || work(&shared, ordinal))?;
+            pool.threads.push(thread);
+        }
+        pool.shared
+            .threads
+            .set(
+                pool.threads
+                    .iter()
+                    .map(|thread| thread.thread().clone())
+                    .collect(),
+            )
+            .unwrap_or_else(|_| unreachable!("registered once, here"));
+        Ok(pool)
     }
 
     /// Physical-core participants, the submitting thread included.
@@ -1005,7 +1031,9 @@ impl Workers {
 impl Drop for Workers {
     fn drop(&mut self) {
         self.shared.shutdown.store(true, Ordering::SeqCst);
-        self.shared.wake();
+        for thread in &self.threads {
+            thread.thread().unpark();
+        }
         for thread in self.threads.drain(..) {
             thread.join().expect("a pool worker's panic ends the process");
         }
@@ -1042,6 +1070,8 @@ fn distinct_physical_cpus(count: usize) -> Option<Vec<usize>> {
 /// performance/physical core for the duration of a multi-participant job,
 /// restoring its class/affinity in strict LIFO order afterwards.
 fn with_submitter_class<R>(shared: &Shared, pool: bool, f: impl FnOnce() -> R) -> R {
+    #[cfg(not(target_os = "linux"))]
+    let _ = shared;
     if !pool {
         return f();
     }
@@ -1577,5 +1607,51 @@ mod tests {
 
         workers.run_native(&entry, &MixedCohort).expect("mixed cohort fits 700 KiB cap");
         assert_eq!(tally.held(), 2 * 256 * 1024 + 2 * 64 * 1024);
+    }
+
+    #[test]
+    fn team_barrier_cancel_never_loses_wakeup() {
+        let barrier = Arc::new(TeamBarrier::new());
+        for _ in 0..2000 {
+            barrier.reset(2);
+            let b = Arc::clone(&barrier);
+            let waiter = std::thread::spawn(move || b.wait());
+            // Race `cancel()` directly against `wait()` entering `Condvar::wait`.
+            barrier.cancel();
+            assert!(!waiter.join().expect("waiter must not panic"));
+        }
+    }
+
+    #[test]
+    fn native_job_runs_distinct_items_in_parallel_across_workers() {
+        const NUM_WORKERS: usize = 4;
+        struct ParallelBarrier {
+            barrier: std::sync::Barrier,
+            ran: AtomicUsize,
+        }
+        impl NativeSteps for ParallelBarrier {
+            fn count(&self) -> usize {
+                1
+            }
+            fn step(&self, _: usize) -> NativeStep {
+                NativeStep {
+                    items: NUM_WORKERS as u64,
+                    shared_bytes: 0,
+                    workers: NUM_WORKERS,
+                }
+            }
+            fn run(&self, _: usize, _: u64, _: &mut [u8]) {
+                self.ran.fetch_add(1, Ordering::Relaxed);
+                // Can only unblock when all `NUM_WORKERS` participants run concurrently.
+                self.barrier.wait();
+            }
+        }
+        let mut workers = Workers::new(NUM_WORKERS).expect("pool");
+        let job = ParallelBarrier {
+            barrier: std::sync::Barrier::new(NUM_WORKERS),
+            ran: AtomicUsize::new(0),
+        };
+        workers.run_native(&charged(), &job).expect("parallel native run");
+        assert_eq!(job.ran.load(Ordering::Relaxed), NUM_WORKERS);
     }
 }

@@ -10,7 +10,6 @@
 //! written.
 #![cfg(target_os = "macos")]
 
-use seismic_compiler::executable::DeviceService;
 use seismic_metal::toolchain::MetalToolchain;
 use seismic_metal::{DeviceHandle, DirectBatch, DirectLaunch, MetalBuffer, MetalDevice};
 use seismic_native_target::{ProgramEntry, ProgramSource, Toolchain};
@@ -34,7 +33,7 @@ fn indirect_launches_after_encoders_of_the_other_type_run_their_written_grids() 
     )
     .unwrap();
     let description = seismic_metal::profile::open_device(&device, &seismic_native_target::MemoryStore::default()).unwrap();
-    let toolchain = MetalToolchain::new(device.clone(), description.device_info());
+    let toolchain = MetalToolchain::new(device.clone(), &description);
     let source = ProgramSource {
         text: SOURCE.into(),
         entries: vec![ProgramEntry::named("grid"), ProgramEntry::named("count")],
@@ -123,7 +122,7 @@ fn indirect_thread_position_in_grid_only_kernel_runs_gpu_written_grid() {
     .unwrap();
     let description =
         seismic_metal::profile::open_device(&device, &seismic_native_target::MemoryStore::default()).unwrap();
-    let toolchain = MetalToolchain::new(device.clone(), description.device_info());
+    let toolchain = MetalToolchain::new(device.clone(), &description);
     let source = ProgramSource {
         text: TPG_SOURCE.into(),
         entries: vec![ProgramEntry::named("write_grid"), ProgramEntry::named("mark")],

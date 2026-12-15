@@ -7,9 +7,9 @@ use crate::driver::{self, DriverError, Event, Handle, JitError, Module};
 use crate::executor::{Device, PooledEvent};
 use crate::nvrtc::NvrtcError;
 use crate::peer::{BatchOpKind, PeerFunction};
-use seismic_compiler::direct_launch::{DirectLaunchRequest, LaunchGrid, ValidatedLaunch};
-use seismic_compiler::errors::ExecutionError;
-use seismic_compiler::graph_cost::GraphCensus;
+use seismic_native_target::direct_launch::{DirectLaunchRequest, LaunchGrid, ValidatedLaunch};
+use seismic_native_target::errors::ExecutionError;
+use seismic_native_target::graph_cost::GraphCensus;
 use seismic_native_target::{NativeCompilationError, ProgramStatistic, StatisticValue};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -39,10 +39,19 @@ pub struct DirectModule {
 /// The global a source defines through `SEISMIC_PROGRAMMATIC_DEPENDENCY`.
 const PROGRAMMATIC_DECLARATION: &str = "seismic_programmatic_dependency";
 
+/// Immutable attributes of one loaded function. The dynamic shared request
+/// belongs to each invocation, separately from this static allocation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FunctionResources {
+    pub registers_per_thread: u32,
+    pub local_bytes_per_thread: u64,
+    pub max_threads_per_block: u64,
+    pub static_shared_bytes: u64,
+}
+
 struct DirectFunction {
     raw: Handle,
-    max_threads: u64,
-    static_shared: u64,
+    resources: FunctionResources,
     /// What the driver reports the function uses: its registers, local
     /// (spill and stack) and static shared bytes, and the block size those
     /// admit.
@@ -134,37 +143,42 @@ impl DirectModule {
                         u64::try_from(value).expect("the driver reports a non-negative function attribute")
                     })
             };
-            let max_threads = attribute(MAX_THREADS_PER_BLOCK)?;
-            let static_shared = attribute(SHARED_SIZE_BYTES)?;
+            let resources = FunctionResources {
+                registers_per_thread: u32::try_from(attribute(NUM_REGS)?)
+                    .expect("the driver returns a non-negative signed int"),
+                local_bytes_per_thread: attribute(LOCAL_SIZE_BYTES)?,
+                max_threads_per_block: attribute(MAX_THREADS_PER_BLOCK)?,
+                static_shared_bytes: attribute(SHARED_SIZE_BYTES)?,
+            };
             let statistic = |name: &str, description: &str, value| ProgramStatistic {
                 name: name.into(),
                 description: description.into(),
                 value: StatisticValue::Uint(value),
             };
             let statistics = vec![
-                statistic("registers", "CU_FUNC_ATTRIBUTE_NUM_REGS: registers of one thread", attribute(NUM_REGS)?),
+                statistic("registers", "CU_FUNC_ATTRIBUTE_NUM_REGS: registers of one thread", u64::from(resources.registers_per_thread)),
                 statistic(
                     "local bytes",
                     "CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES: local memory of one thread (spills and stack)",
-                    attribute(LOCAL_SIZE_BYTES)?,
+                    resources.local_bytes_per_thread,
                 ),
-                statistic("static shared bytes", "CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES: static shared memory of one block", static_shared),
+                statistic("static shared bytes", "CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES: static shared memory of one block", resources.static_shared_bytes),
                 statistic(
                     "max threads per block",
                     "CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK: the most threads a block may have, given its registers",
-                    max_threads,
+                    resources.max_threads_per_block,
                 ),
             ];
             functions.push(DirectFunction {
                 raw,
-                max_threads,
-                static_shared,
+                resources,
                 statistics,
                 dynamic_shared_limit: AtomicU64::new(attribute(MAX_DYNAMIC_SHARED_SIZE_BYTES)?),
                 dynamic_shared_raise: Mutex::new(()),
             });
         }
-        let edge = if context.driver.graph_add_dependencies.is_some()
+        let edge = if device.compute_capability().major >= 9
+            && context.driver.graph_add_dependencies.is_some()
             && driver::module_defines(&module, PROGRAMMATIC_DECLARATION).map_err(driver_failure)?
         {
             driver::Edge::Programmatic
@@ -194,12 +208,16 @@ impl DirectModule {
         self.image_bytes
     }
 
+    pub fn resources(&self, function: usize) -> FunctionResources {
+        self.functions[function].resources
+    }
+
     pub fn max_threads_per_block(&self, function: usize) -> u64 {
-        self.functions[function].max_threads
+        self.resources(function).max_threads_per_block
     }
 
     pub fn static_shared_bytes(&self, function: usize) -> u64 {
-        self.functions[function].static_shared
+        self.resources(function).static_shared_bytes
     }
 
     /// What the driver reports `function` uses.
@@ -287,19 +305,32 @@ pub struct DagToken {
     id: driver::DagNodeId,
 }
 
-/// Quarantine for CUDA `GraphExec` executables whose submission ended without
-/// a completion fence or synchronization, ensuring `cuGraphExecDestroy` never
-/// tears down an executable still in flight on the GPU.
-static QUARANTINED_EXECS: Mutex<Vec<Arc<GraphExecOwner>>> = Mutex::new(Vec::new());
+/// Quarantine for CUDA `GraphExec` executables and loaded module owners whose
+/// submission ended without a completion fence or synchronization, ensuring
+/// `cuGraphExecDestroy` and `cuModuleUnload` never tear down resources still
+/// in flight on the GPU.
+static QUARANTINED_OWNERS: Mutex<Vec<Arc<dyn std::any::Any + Send + Sync>>> =
+    Mutex::new(Vec::new());
 
-fn quarantine_execs(execs: Vec<Arc<GraphExecOwner>>) {
-    if execs.is_empty() {
+pub(crate) fn quarantine_owners(
+    owners: impl IntoIterator<Item = Arc<dyn std::any::Any + Send + Sync>>,
+) {
+    let mut iter = owners.into_iter().peekable();
+    if iter.peek().is_none() {
         return;
     }
-    let mut q = QUARANTINED_EXECS
+    let mut q = QUARANTINED_OWNERS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    q.extend(execs);
+    q.extend(iter);
+}
+
+fn quarantine_execs(execs: Vec<Arc<GraphExecOwner>>) {
+    quarantine_owners(
+        execs
+            .into_iter()
+            .map(|exec| exec as Arc<dyn std::any::Any + Send + Sync>),
+    );
 }
 
 /// A non-empty launch checked against its function and in driver form.
@@ -360,12 +391,12 @@ impl FormedLaunch {
             grid: Some(grid),
             group: Some(block),
         } = device
-            .launch_contract(function.max_threads)
+            .launch_contract(function.resources.max_threads_per_block)
             .validate(&DirectLaunchRequest {
                 buffer_slots: 0,
                 grid: LaunchGrid::Direct(grid),
                 group: Some(block),
-                static_shared_bytes: function.static_shared,
+                static_shared_bytes: function.resources.static_shared_bytes,
                 dynamic_shared_bytes: launch.shared_bytes,
                 param_bytes,
             })?
@@ -413,6 +444,47 @@ impl FormedLaunch {
         })
     }
 
+    /// Zero-allocation exact equality check between an already-formed launch
+    /// and a candidate enabled [`DirectLaunch`]. Returns `true` iff
+    /// `FormedLaunch::form(device, launch, true)` would succeed and produce a
+    /// value equal to `self` on every field.
+    fn matches_launch(&self, launch: &DirectLaunch<'_>) -> bool {
+        const EMPTY_WORDS: [u8; 8] = [0; 8];
+        let function = &launch.module.functions[launch.function];
+        if self.function != function.raw
+            || self.edge != launch.module.edge
+            || self.grid.map(u64::from) != launch.grid
+            || self.block.map(u64::from) != launch.block
+            || u64::from(self.shared_bytes) != launch.shared_bytes
+        {
+            return false;
+        }
+        let (scalar_result_id, scalar_results) = launch
+            .scalar_results
+            .map_or((0, 0), |(buffer, offset)| (buffer.identity(), buffer.pointer() + offset));
+        if self.scalar_result_id != scalar_result_id || self.scalar_results != scalar_results {
+            return false;
+        }
+        let expected_words = if launch.words.is_empty() {
+            &EMPTY_WORDS[..]
+        } else {
+            launch.words
+        };
+        if self.words.as_slice() != expected_words {
+            return false;
+        }
+        if self.buffers.len() != launch.buffers.len() || self.buffer_ids.len() != launch.buffers.len() {
+            return false;
+        }
+        self.buffer_ids
+            .iter()
+            .zip(&self.buffers)
+            .zip(launch.buffers)
+            .all(|((&id, &ptr), &(buffer, offset))| {
+                id == buffer.identity() && ptr == buffer.pointer() + offset
+            })
+    }
+
     /// The launch as a graph's kernel node, its arguments `parameters`
     /// ([`Self::parameters`]).
     fn node(&self, parameters: &mut [*mut c_void]) -> driver::KernelNodeParams {
@@ -449,7 +521,9 @@ impl FormedLaunch {
 /// retired dynamic allocation never remains referenced inside `CUgraphExec`.
 struct GraphNode {
     placeholder: FormedLaunch,
+    placeholder_module: Arc<Module>,
     launch: FormedLaunch,
+    module: Arc<Module>,
     enabled: bool,
 }
 
@@ -773,12 +847,13 @@ impl DirectExternalOp {
         ctx: &crate::peer::PeerContext,
         stream: &crate::peer::PeerStream,
     ) -> Result<(), crate::peer::DriverError> {
-        match &self.inner {
+        stream.submit(self.is_host_gated(), |mut guard| match &self.inner {
             DirectExternalOpInner::BatchMemOp(ops) => {
-                if ops.is_empty() {
-                    return Ok(());
-                }
-                ctx.stream_batch_mem_op(stream, ops)
+                stream.enqueue_memory_ops(ops, |kind| {
+                    if kind.is_wait() {
+                        guard.as_mut().expect("wait permit").issued();
+                    }
+                })
             }
             DirectExternalOpInner::Kernel {
                 function,
@@ -816,7 +891,7 @@ impl DirectExternalOp {
                 src_host,
                 bytes,
             } => unsafe { ctx.memcpy_htod_async(*dst_dev, *src_host as *const u8, *bytes, stream) },
-        }
+        })
     }
 
     /// Append this external op as a node to a [`crate::peer::PeerGraph`].
@@ -833,7 +908,6 @@ impl DirectExternalOp {
                 if !ops.is_empty() {
                     graph.add_batch_mem_op_node(ops)?;
                 }
-                Ok(())
             }
             DirectExternalOpInner::Kernel {
                 function,
@@ -851,7 +925,6 @@ impl DirectExternalOp {
                 unsafe {
                     graph.add_kernel_node(function, *grid, *block, *shared_bytes, &mut params)?;
                 }
-                Ok(())
             }
             DirectExternalOpInner::MemcpyDtoH {
                 dst_host,
@@ -863,7 +936,6 @@ impl DirectExternalOp {
                         graph.add_memcpy_dtoh_node(*dst_host as *mut u8, *src_dev, *bytes)?;
                     }
                 }
-                Ok(())
             }
             DirectExternalOpInner::MemcpyHtoD {
                 dst_dev,
@@ -875,19 +947,30 @@ impl DirectExternalOp {
                         graph.add_memcpy_htod_node(*dst_dev, *src_host as *const u8, *bytes)?;
                     }
                 }
-                Ok(())
             }
         }
+        graph.host_gated |= self.is_host_gated();
+        Ok(())
     }
 
     /// Structural tag `(kind_tag, subcount)` included in a graph's layout key
     /// so graphs with different external-op structures never collide.
-    pub fn structure_key(&self) -> (u64, u64) {
+    /// Structural key for `Replays` graph-caching: `(kind_tag, subcount, fn_identity)`.
+    ///
+    /// For `Kernel` nodes, `fn_identity` carries the exact `CUfunction` handle so
+    /// two submissions with different kernels (even with the same parameter count)
+    /// NEVER share a `CUgraphExec` or mutate `CUfunction` in place via
+    /// `cuGraphExecKernelNodeSetParams`.
+    pub fn structure_key(&self) -> (u64, u64, u64) {
         match &self.inner {
-            DirectExternalOpInner::BatchMemOp(ops) => (1, ops.len() as u64),
-            DirectExternalOpInner::Kernel { param_offsets, .. } => (2, param_offsets.len() as u64),
-            DirectExternalOpInner::MemcpyDtoH { .. } => (3, 1),
-            DirectExternalOpInner::MemcpyHtoD { .. } => (4, 1),
+            DirectExternalOpInner::BatchMemOp(ops) => (1, ops.len() as u64, 0),
+            DirectExternalOpInner::Kernel {
+                function,
+                param_offsets,
+                ..
+            } => (2, param_offsets.len() as u64, function.raw() as usize as u64),
+            DirectExternalOpInner::MemcpyDtoH { .. } => (3, 1, 0),
+            DirectExternalOpInner::MemcpyHtoD { .. } => (4, 1, 0),
         }
     }
 
@@ -1035,6 +1118,198 @@ pub struct DirectGraphBuilder {
     launches: GraphCensus,
 }
 
+/// Direction of a dynamic timeline word node inside a [`DirectGraph`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DirectTimelineAction {
+    /// Device waits (`WAIT_VALUE_32` GEQ) until the host-signaled word reaches `value`.
+    Wait,
+    /// Device writes (`WRITE_VALUE_32`) `value` to the host-visible word upon completion.
+    Signal,
+}
+
+impl DirectTimelineAction {
+    fn operation(self) -> driver::WordOperation {
+        match self {
+            Self::Wait => driver::WordOperation::Wait,
+            Self::Signal => driver::WordOperation::Write,
+        }
+    }
+}
+
+/// Structural identity and direction of one dynamic timeline word node recorded
+/// in a [`DirectGraph`], in exact graph order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct DirectTimelineSlot {
+    pub word_id: u64,
+    pub action: DirectTimelineAction,
+}
+
+/// Low-level validated parameter update for one dynamic timeline word node.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct DirectTimelineUpdate {
+    pub word_id: u64,
+    pub action: DirectTimelineAction,
+    pub device_address: u64,
+    pub value: u32,
+}
+
+/// Dynamic [`HostWord`] binding passed to [`DirectGraph::bind_timelines`] or
+/// [`DirectBatch::launch_whole_step_with_timelines_no_sync`].
+#[derive(Clone, Copy)]
+pub enum DirectTimelineBinding<'a> {
+    Wait { word: &'a HostWord, value: u32 },
+    Signal { word: &'a HostWord, value: u32 },
+}
+
+impl<'a> DirectTimelineBinding<'a> {
+    fn to_update(self) -> DirectTimelineUpdate {
+        match self {
+            Self::Wait { word, value } => DirectTimelineUpdate {
+                word_id: word.identity(),
+                action: DirectTimelineAction::Wait,
+                device_address: word.device_address(),
+                value,
+            },
+            Self::Signal { word, value } => DirectTimelineUpdate {
+                word_id: word.identity(),
+                action: DirectTimelineAction::Signal,
+                device_address: word.device_address(),
+                value,
+            },
+        }
+    }
+
+    fn parts(self) -> (&'a HostWord, DirectTimelineAction, u32) {
+        match self {
+            Self::Wait { word, value } => (word, DirectTimelineAction::Wait, value),
+            Self::Signal { word, value } => (word, DirectTimelineAction::Signal, value),
+        }
+    }
+}
+
+/// Typed fail-closed errors returned when dynamic timeline bindings cannot be
+/// compiled into or rebound on a CUDA [`DirectGraph`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DirectTimelineBindError {
+    /// The CUDA driver lacks `cuGraphAddBatchMemOpNode` or
+    /// `cuGraphExecBatchMemOpNodeSetParams`.
+    UnsupportedBatchMemOp,
+    /// Caller supplied a different number of timeline bindings than the
+    /// compiled graph's Wait/Signal slots.
+    CountMismatch { expected: usize, actual: usize },
+    /// Binding at `index` has the wrong Wait vs Signal direction.
+    ActionMismatch {
+        index: usize,
+        expected: DirectTimelineAction,
+        actual: DirectTimelineAction,
+    },
+    /// Binding at `index` references a different or out-of-order word handle
+    /// than the one recorded into the graph.
+    HandleMismatch {
+        index: usize,
+        expected_word_id: u64,
+        actual_word_id: u64,
+    },
+    /// Binding at `index` has a null (0) device address.
+    MissingDeviceAddress {
+        index: usize,
+        action: DirectTimelineAction,
+    },
+    /// Word node index is out of bounds for this graph.
+    IndexOutOfBounds { index: usize, count: usize },
+}
+
+impl std::fmt::Display for DirectTimelineBindError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnsupportedBatchMemOp => write!(
+                f,
+                "CUDA driver lacks graph BatchMemOp support (cuGraphAddBatchMemOpNode / cuGraphExecBatchMemOpNodeSetParams)"
+            ),
+            Self::CountMismatch { expected, actual } => write!(
+                f,
+                "compiled CUDA graph expected {expected} dynamic timeline bindings, got {actual}"
+            ),
+            Self::ActionMismatch {
+                index,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "dynamic timeline binding {index} action mismatch: expected {expected:?}, got {actual:?}"
+            ),
+            Self::HandleMismatch {
+                index,
+                expected_word_id,
+                actual_word_id,
+            } => write!(
+                f,
+                "dynamic timeline binding {index} handle mismatch: expected word {expected_word_id}, got {actual_word_id}"
+            ),
+            Self::MissingDeviceAddress { index, action } => write!(
+                f,
+                "dynamic timeline binding {index} ({action:?}) has null device address (0)"
+            ),
+            Self::IndexOutOfBounds { index, count } => write!(
+                f,
+                "dynamic timeline word index {index} out of bounds for graph with {count} word nodes"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for DirectTimelineBindError {}
+
+impl From<DirectTimelineBindError> for ExecutionError {
+    fn from(err: DirectTimelineBindError) -> Self {
+        ExecutionError::SubmissionFailed(err.to_string())
+    }
+}
+
+/// Validate a complete slice of dynamic timeline updates against a graph's
+/// recorded slots BEFORE issuing any `cuGraphExecBatchMemOpNodeSetParams`
+/// driver call. Guarantees all-or-nothing validation: any count, action,
+/// handle-order, null-address, or missing-`BatchMemOp` mismatch fails closed
+/// without mutating any graph node.
+pub fn validate_direct_timeline_updates(
+    slots: &[DirectTimelineSlot],
+    updates: &[DirectTimelineUpdate],
+    supports_batch_mem_op: bool,
+) -> Result<(), DirectTimelineBindError> {
+    if (!slots.is_empty() || !updates.is_empty()) && !supports_batch_mem_op {
+        return Err(DirectTimelineBindError::UnsupportedBatchMemOp);
+    }
+    if slots.len() != updates.len() {
+        return Err(DirectTimelineBindError::CountMismatch {
+            expected: slots.len(),
+            actual: updates.len(),
+        });
+    }
+    for (index, (expected, actual)) in slots.iter().zip(updates.iter()).enumerate() {
+        if expected.action != actual.action {
+            return Err(DirectTimelineBindError::ActionMismatch {
+                index,
+                expected: expected.action,
+                actual: actual.action,
+            });
+        }
+        if expected.word_id != actual.word_id {
+            return Err(DirectTimelineBindError::HandleMismatch {
+                index,
+                expected_word_id: expected.word_id,
+                actual_word_id: actual.word_id,
+            });
+        }
+        if actual.device_address == 0 {
+            return Err(DirectTimelineBindError::MissingDeviceAddress {
+                index,
+                action: actual.action,
+            });
+        }
+    }
+    Ok(())
+}
+
 /// A word-operation node of a [`DirectGraph`]: a host gate's wait, or a
 /// write the word's host waiters wake behind.
 struct WordNode {
@@ -1043,20 +1318,13 @@ struct WordNode {
     /// The device address of the word it binds, and the value.
     address: u64,
     value: u32,
-    kind: WordKind,
+    kind: DirectTimelineAction,
 }
 
-enum WordKind {
-    Wait,
-    Write,
-}
-
-impl WordKind {
-    fn operation(&self) -> driver::WordOperation {
-        match self {
-            Self::Wait => driver::WordOperation::Wait,
-            Self::Write => driver::WordOperation::Write,
-        }
+impl Device {
+    /// Both capture and rebinding must support a batch of word operations.
+    pub fn supports_graph_batch_mem_op(&self) -> bool {
+        self.context().supports_graph_batch_mem_op()
     }
 }
 
@@ -1197,6 +1465,21 @@ impl DirectGraphBuilder {
         ops: &[(BatchOpKind, u64, u32)],
         deps: &[DagToken],
     ) -> Result<DagToken, ExecutionError> {
+        if !self.device.supports_graph_batch_mem_op() {
+            return Err(DirectTimelineBindError::UnsupportedBatchMemOp.into());
+        }
+        if ops.is_empty() {
+            return Err(ExecutionError::SubmissionFailed(
+                "BatchMemOp node requires at least one memory operation".into(),
+            ));
+        }
+        for (idx, &(kind, addr, _)) in ops.iter().enumerate() {
+            if addr == 0 {
+                return Err(ExecutionError::SubmissionFailed(format!(
+                    "BatchMemOp op {idx} ({kind:?}) has null device address (0)"
+                )));
+            }
+        }
         let dep_ids = self.resolve_deps(deps)?;
         let raw_ops: Vec<driver::StreamMemOp> = ops
             .iter()
@@ -1254,11 +1537,83 @@ impl DirectGraphBuilder {
         Ok(DagToken { builder_id: self.builder_id, id })
     }
 
+    /// A replayable external operation on the explicit predecessor DAG.
+    /// The mutable parameter index is separate from the DAG and kernel IDs.
+    pub fn external_op_deps(
+        &mut self, op: DirectExternalOp, deps: &[DagToken],
+    ) -> Result<DagToken, ExecutionError> {
+        let token = match &op.inner {
+            DirectExternalOpInner::BatchMemOp(ops) => self.push_batch_mem_op_deps(ops, deps)?,
+            DirectExternalOpInner::Kernel { .. } => self.push_kernel_deps(&op, deps)?,
+            DirectExternalOpInner::MemcpyDtoH { dst_host, src_dev, bytes } =>
+                self.push_memcpy_dtoh(*dst_host as *mut u8, *src_dev, *bytes, deps)?,
+            DirectExternalOpInner::MemcpyHtoD { dst_dev, src_host, bytes } =>
+                self.push_memcpy_htod(*dst_dev, *src_host as *const u8, *bytes, deps)?,
+        };
+        self.graph.register_external(token.id);
+        self.external_ops.push(op);
+        Ok(token)
+    }
+
+    /// Install an owned wait on the explicit DAG. The mapped allocation
+    /// stays alive even when an in-flight executable leaves the graph cache.
+    pub fn wait_word_deps(
+        &mut self, word: Arc<HostWord>, value: u32, deps: &[DagToken],
+    ) -> Result<DagToken, ExecutionError> {
+        self.host_gated = true;
+        self.word_deps(word, value, DirectTimelineAction::Wait, deps)
+    }
+
+    /// Publish the completion of all explicit predecessors to the host.
+    pub fn write_word_deps(
+        &mut self, word: Arc<HostWord>, value: u32, deps: &[DagToken],
+    ) -> Result<DagToken, ExecutionError> {
+        self.word_deps(word, value, DirectTimelineAction::Signal, deps)
+    }
+
+    fn word_deps(
+        &mut self, word: Arc<HostWord>, value: u32, kind: DirectTimelineAction, deps: &[DagToken],
+    ) -> Result<DagToken, ExecutionError> {
+        if !self.device.supports_graph_batch_mem_op() {
+            return Err(DirectTimelineBindError::UnsupportedBatchMemOp.into());
+        }
+        let address = word.device_address();
+        if address == 0 {
+            return Err(DirectTimelineBindError::MissingDeviceAddress {
+                index: self.words.len(),
+                action: kind,
+            }
+            .into());
+        }
+        let dependencies = self.resolve_deps(deps)?;
+        let id = self.graph.push_word_deps(kind.operation(), address, value, &dependencies)
+            .map_err(|error| self.driver_error(0, error))?;
+        self.count_launch()?;
+        self.words.push(WordNode { id: word.identity(), address, value, kind });
+        self.retain_owner(&(word as Arc<dyn std::any::Any + Send + Sync>));
+        Ok(DagToken { builder_id: self.builder_id, id })
+    }
+
     /// Add an external CUDA operation (`BatchMemOp`, raw `Kernel`, or `Memcpy`)
     /// as a DAG barrier after every current sink in the graph.
     pub fn external_op(&mut self, op: DirectExternalOp) -> Result<(), ExecutionError> {
         match &op.inner {
             DirectExternalOpInner::BatchMemOp(ops) => {
+                if !self.device.supports_graph_batch_mem_op() {
+                    return Err(DirectTimelineBindError::UnsupportedBatchMemOp.into());
+                }
+                if ops.is_empty() {
+                    return Err(ExecutionError::SubmissionFailed(
+                        "BatchMemOp node requires at least one memory operation".into(),
+                    ));
+                }
+                for (idx, &(kind, addr, _)) in ops.iter().enumerate() {
+                    if addr == 0 {
+                        return Err(ExecutionError::SubmissionFailed(format!(
+                            "BatchMemOp op {idx} ({kind:?}) has null device address (0)"
+                        )));
+                    }
+                }
                 let raw_ops: Vec<driver::StreamMemOp> = ops
                     .iter()
                     .map(|&(kind, addr, val)| kind.to_raw(addr, val))
@@ -1345,7 +1700,7 @@ impl DirectGraphBuilder {
     /// It counts as a launch of the graph's memory.
     pub fn wait_word(&mut self, word: &HostWord, value: u32) -> Result<(), ExecutionError> {
         self.host_gated = true;
-        self.push_word(word, value, WordKind::Wait)
+        self.push_word(word, value, DirectTimelineAction::Wait)
     }
 
     fn driver_error(&self, required: u64, error: driver::DriverError) -> ExecutionError {
@@ -1358,12 +1713,22 @@ impl DirectGraphBuilder {
     /// ([`DirectGraph::bind_word`]). It counts as one launch of the graph's
     /// memory.
     pub fn write_word(&mut self, word: &HostWord, value: u32) -> Result<(), ExecutionError> {
-        self.push_word(word, value, WordKind::Write)
+        self.push_word(word, value, DirectTimelineAction::Signal)
     }
 
-    fn push_word(&mut self, word: &HostWord, value: u32, kind: WordKind) -> Result<(), ExecutionError> {
+    fn push_word(&mut self, word: &HostWord, value: u32, kind: DirectTimelineAction) -> Result<(), ExecutionError> {
+        if !self.device.supports_graph_batch_mem_op() {
+            return Err(DirectTimelineBindError::UnsupportedBatchMemOp.into());
+        }
         let id = word.identity();
         let address = word.device_address();
+        if address == 0 {
+            return Err(DirectTimelineBindError::MissingDeviceAddress {
+                index: self.words.len(),
+                action: kind,
+            }
+            .into());
+        }
         self.graph
             .push_word(kind.operation(), address, value)
             .map_err(|error| self.driver_error(0, error))?;
@@ -1394,13 +1759,36 @@ impl DirectGraphBuilder {
     /// device work ([`DirectLaunch::is_empty`]). The argument values are
     /// copied into the graph.
     pub fn launch(&mut self, launch: &DirectLaunch<'_>, after: &[usize], enabled: bool) -> Result<(), ExecutionError> {
+        self.launch_with_pdl(launch, after, true, enabled)
+    }
+
+    pub fn launch_with_pdl(
+        &mut self,
+        launch: &DirectLaunch<'_>,
+        after: &[usize],
+        allow_programmatic: bool,
+        enabled: bool,
+    ) -> Result<(), ExecutionError> {
         let mut formed = FormedLaunch::form(&self.device, launch, enabled)?;
         let mut parameters = formed.parameters();
         let node = formed.node(&mut parameters);
-        self.graph.push_kernel(&node, formed.edge, after).map_err(|error| self.driver_error(0, error))?;
-        self.nodes.push(GraphNode { placeholder: formed.clone(), launch: formed, enabled });
+        let edge = if allow_programmatic {
+            formed.edge
+        } else {
+            driver::Edge::Complete
+        };
+        self.graph.push_kernel(&node, edge, after).map_err(|error| self.driver_error(0, error))?;
+        let module_owner = Arc::clone(&launch.module.module) as Arc<dyn std::any::Any + Send + Sync>;
+        self.retain_owner(&module_owner);
+        self.nodes.push(GraphNode {
+            placeholder: formed.clone(),
+            placeholder_module: Arc::clone(&launch.module.module),
+            launch: formed,
+            module: Arc::clone(&launch.module.module),
+            enabled,
+        });
         // Its memory follows no parameter byte
-        // (`seismic_compiler::graph_cost::argument_bytes`).
+        // (`seismic_native_target::graph_cost::argument_bytes`).
         self.count_launch()
     }
 
@@ -1422,10 +1810,14 @@ impl DirectGraphBuilder {
             .graph
             .push_kernel_deps(&node, formed.edge, after, &dep_ids, allow_programmatic)
             .map_err(|error| self.driver_error(0, error))?;
+        let module_owner = Arc::clone(&launch.module.module) as Arc<dyn std::any::Any + Send + Sync>;
+        self.retain_owner(&module_owner);
         let index = self.nodes.len();
         self.nodes.push(GraphNode {
             placeholder: formed.clone(),
+            placeholder_module: Arc::clone(&launch.module.module),
             launch: formed,
+            module: Arc::clone(&launch.module.module),
             enabled,
         });
         self.count_launch()?;
@@ -1445,26 +1837,24 @@ impl DirectGraphBuilder {
         })?;
         // The driver refusing memory for the graph is a capacity refusal of
         // what its census takes; any other failure the submission's.
-        let required = crate::graph_cost::census_bytes(&self.device, census);
-        let refused = |error: driver::DriverError| self.driver_error(required, error);
-        // The driver's instantiation and the record of what it took are one
-        // change.
-        let change = self.device.graphs().entry().change();
-        let exec = self.graph.instantiate().map_err(refused)?;
-        for (index, node) in self.nodes.iter().enumerate() {
-            if !node.enabled {
-                exec.set_enabled(self.graph.node(index), false).map_err(refused)?;
+        let (exec, launched) = self.device.graphs().prepare(&self.device, census, |required| {
+            let refused = |error: driver::DriverError| self.driver_error(required, error);
+            let exec = self.graph.instantiate().map_err(refused)?;
+            for (index, node) in self.nodes.iter().enumerate() {
+                if !node.enabled {
+                    exec.set_enabled(self.graph.node(index), false).map_err(refused)?;
+                }
             }
-        }
-        exec.upload(self.device.stream()).map_err(refused)?;
-        // `cuGraphUpload` enqueues asynchronous work on the device stream;
-        // finish it with `cuStreamSynchronize` after blocking wait so
-        // back-to-back graph recordings (`cuda::record_run`) observe
-        // `cuStreamQuery == CUDA_SUCCESS` on WDDM.
-        self.device.stream().synchronize().map_err(refused)?;
-        self.device.stream().synchronize_direct().map_err(refused)?;
-        let launched = Event::new(self.device.context()).map_err(refused)?;
-        self.device.graphs().instantiated(&change, census)?;
+            exec.upload(self.device.stream()).map_err(refused)?;
+            // `cuGraphUpload` enqueues asynchronous work on the device stream;
+            // finish it with `cuStreamSynchronize` after blocking wait so
+            // back-to-back graph recordings (`cuda::record_run`) observe
+            // `cuStreamQuery == CUDA_SUCCESS` on WDDM.
+            self.device.stream().synchronize().map_err(refused)?;
+            self.device.stream().synchronize_direct().map_err(refused)?;
+            let launched = Event::new(self.device.context()).map_err(refused)?;
+            Ok((exec, launched))
+        })?;
         let exec = Arc::new(GraphExecOwner {
             exec: Some(exec),
             census,
@@ -1477,9 +1867,11 @@ impl DirectGraphBuilder {
             marks: self.rest.map(GraphMarks::new),
             graph: self.graph,
             uploads: self.uploads,
+            enabled_launches: self.nodes.iter().filter(|node| node.enabled).count(),
             nodes: self.nodes,
             words: self.words,
             external_ops: self.external_ops,
+            rebound_owners: std::sync::OnceLock::from(None),
             host_gated: self.host_gated,
             census,
         })
@@ -1509,8 +1901,7 @@ impl GraphExecOwner {
 impl Drop for GraphExecOwner {
     fn drop(&mut self) {
         // Destroy the driver executable before releasing its graph-pool census.
-        drop(self.exec.take());
-        self.device.graphs().dropped(self.census);
+        self.device.graphs().dropped(self.census, self.exec.take());
     }
 }
 
@@ -1530,12 +1921,21 @@ pub struct DirectGraph {
     graph: driver::Graph,
     /// Host-to-device upload-mirror memcpy nodes as the executable binds them now.
     uploads: Vec<UploadNode>,
+    /// Kept with successful enable transitions so tracing replay stays O(1).
+    enabled_launches: usize,
     /// Each kernel node as the executable binds it now.
     nodes: Vec<GraphNode>,
     /// Each word-operation node as the executable binds it now.
     words: Vec<WordNode>,
     /// Each external op node as the executable binds it now.
     external_ops: Vec<DirectExternalOp>,
+    /// Lazily materialized snapshot of currently bound module / external-kernel
+    /// owners whenever `bind`, `bind_external_op`, or `set_enabled` changes a
+    /// node's owner after instantiation. Invalidated in O(1) on owner change
+    /// and computed at most once in O(N) on the next replay, then cloned (O(1)
+    /// Arc bump) onto replaying submissions so newly bound modules outlive
+    /// every replay even if `DirectGraph` is later rebound or dropped.
+    rebound_owners: std::sync::OnceLock<Option<Arc<Vec<Arc<dyn std::any::Any + Send + Sync>>>>>,
     /// Whether this graph waits on a host signal (via `WordKind::Wait` or an
     /// in-kernel spinning `TimelineNode::Park`).
     host_gated: bool,
@@ -1554,6 +1954,11 @@ impl DirectGraph {
         self.census
     }
 
+    /// Physical kernel dispatches in the next replay, excluding disabled slots.
+    pub fn enabled_launches(&self) -> usize {
+        self.enabled_launches
+    }
+
     /// The graph's launches, enabled or not.
     pub fn nodes(&self) -> usize {
         self.nodes.len()
@@ -1565,20 +1970,70 @@ impl DirectGraph {
         self.words.len()
     }
 
+    /// Structural Wait/Signal timeline slots recorded into this graph, in exact
+    /// node order.
+    pub fn timeline_slots(&self) -> Vec<DirectTimelineSlot> {
+        self.words
+            .iter()
+            .map(|node| DirectTimelineSlot {
+                word_id: node.id,
+                action: node.kind,
+            })
+            .collect()
+    }
+
     /// Bind word-operation node `index` (by order of addition) to `word` at
     /// `value` for every launch of the graph after this call: a write's
     /// waiters are then `word`'s. Launches already queued keep what they
     /// were queued with; its owner binds only an idle graph ([`Self::bind`]).
     pub fn bind_word(&mut self, index: usize, word: &HostWord, value: u32) -> Result<(), ExecutionError> {
-        let node = &mut self.words[index];
+        let count = self.words.len();
+        let node = self
+            .words
+            .get_mut(index)
+            .ok_or(DirectTimelineBindError::IndexOutOfBounds { index, count })?;
         let id = word.identity();
         let address = word.device_address();
+        if address == 0 {
+            return Err(DirectTimelineBindError::MissingDeviceAddress {
+                index,
+                action: node.kind,
+            }
+            .into());
+        }
         if (node.id, node.address, node.value) != (id, address, value) {
+            if !self.exec.device.supports_graph_batch_mem_op() {
+                return Err(DirectTimelineBindError::UnsupportedBatchMemOp.into());
+            }
             self.exec
                 .raw()
                 .set_word(self.graph.word(index), node.kind.operation(), address, value)
                 .map_err(submission)?;
             (node.id, node.address, node.value) = (id, address, value);
+        }
+        Ok(())
+    }
+
+    /// Atomically validate and update every dynamic Wait/Signal timeline node
+    /// in this graph via `cuGraphExecBatchMemOpNodeSetParams`. Fails closed
+    /// before mutating any node if the binding count, Wait/Signal direction,
+    /// handle order, device address, or driver `BatchMemOp` capability does
+    /// not match.
+    pub fn bind_timelines(
+        &mut self,
+        bindings: &[DirectTimelineBinding<'_>],
+    ) -> Result<(), ExecutionError> {
+        let slots = self.timeline_slots();
+        let updates: Vec<DirectTimelineUpdate> =
+            bindings.iter().map(|b| b.to_update()).collect();
+        validate_direct_timeline_updates(
+            &slots,
+            &updates,
+            self.exec.device.supports_graph_batch_mem_op(),
+        )?;
+        for (index, binding) in bindings.iter().enumerate() {
+            let (word, _, value) = binding.parts();
+            self.bind_word(index, word, value)?;
         }
         Ok(())
     }
@@ -1637,20 +2092,56 @@ impl DirectGraph {
     /// [`driver::GraphExec::set_kernel`], [`driver::GraphExec::set_enabled`]).
     pub fn bind(&mut self, device: &Device, node: usize, launch: &DirectLaunch<'_>, enabled: bool) -> Result<(), ExecutionError> {
         if enabled {
-            let mut formed = FormedLaunch::form(device, launch, true)?;
             let current = &mut self.nodes[node];
-            assert!(
-                formed.edge == current.launch.edge,
-                "a graph's launch binds only parameters: its shape fixes its edges"
-            );
-            if formed != current.launch {
+            if !current.launch.matches_launch(launch) {
+                let mut formed = FormedLaunch::form(device, launch, true)?;
+                assert!(
+                    formed.edge == current.launch.edge,
+                    "a graph's launch binds only parameters: its shape fixes its edges"
+                );
+                debug_assert!(formed != current.launch);
                 let mut parameters = formed.parameters();
                 let params = formed.node(&mut parameters);
                 self.exec.raw().set_kernel(self.graph.node(node), &params).map_err(submission)?;
+                let module_changed = !Arc::ptr_eq(&current.module, &launch.module.module);
                 current.launch = formed;
+                if module_changed {
+                    current.module = Arc::clone(&launch.module.module);
+                    self.rebound_owners.take();
+                }
             }
         }
         self.set_enabled(node, enabled)
+    }
+
+    fn rebound_owners(&self) -> Option<&Arc<Vec<Arc<dyn std::any::Any + Send + Sync>>>> {
+        self.rebound_owners
+            .get_or_init(|| {
+                let mut seen = std::collections::HashSet::with_capacity(
+                    self.nodes.len().min(64) + self.external_ops.len(),
+                );
+                let mut owners: Vec<Arc<dyn std::any::Any + Send + Sync>> = Vec::new();
+                let mut push_unique = |owner: Arc<dyn std::any::Any + Send + Sync>| {
+                    let ptr = Arc::as_ptr(&owner) as *const () as usize;
+                    if seen.insert(ptr) {
+                        owners.push(owner);
+                    }
+                };
+                for node in &self.nodes {
+                    push_unique(Arc::clone(&node.module) as Arc<dyn std::any::Any + Send + Sync>);
+                }
+                for op in &self.external_ops {
+                    if let DirectExternalOpInner::Kernel { _owner, .. } = &op.inner {
+                        push_unique(Arc::clone(_owner));
+                    }
+                }
+                if owners.is_empty() {
+                    None
+                } else {
+                    Some(Arc::new(owners))
+                }
+            })
+            .as_ref()
     }
 
     /// The graph's external-op nodes ([`DirectGraphBuilder::external_op`]).
@@ -1662,13 +2153,50 @@ impl DirectGraph {
     /// parameters differ from the currently bound op (zero CUDA driver calls
     /// on steady-state decode with fixed buffer addresses).
     pub fn bind_external_op(&mut self, index: usize, op: &DirectExternalOp) -> Result<(), ExecutionError> {
-        let current = &mut self.external_ops[index];
+        let count = self.external_ops.len();
+        let current = self.external_ops.get_mut(index).ok_or_else(|| {
+            ExecutionError::SubmissionFailed(format!(
+                "external-op index {index} out of bounds for graph with {count} external ops"
+            ))
+        })?;
         if current == op {
             return Ok(());
         }
         let handle = self.graph.external_op(index);
         match &op.inner {
             DirectExternalOpInner::BatchMemOp(ops) => {
+                if !self.exec.device.supports_graph_batch_mem_op() {
+                    return Err(DirectTimelineBindError::UnsupportedBatchMemOp.into());
+                }
+                let DirectExternalOpInner::BatchMemOp(prev_ops) = &current.inner else {
+                    return Err(ExecutionError::SubmissionFailed(format!(
+                        "external-op node {index} is not a BatchMemOp node"
+                    )));
+                };
+                if prev_ops.len() != ops.len()
+                    || !prev_ops
+                        .iter()
+                        .zip(ops.iter())
+                        .all(|((prev_kind, _, _), (kind, _, _))| prev_kind == kind)
+                {
+                    return Err(ExecutionError::SubmissionFailed(format!(
+                        "external-op BatchMemOp node {index} structure mismatch: expected {} ops, got {}",
+                        prev_ops.len(),
+                        ops.len()
+                    )));
+                }
+                if ops.is_empty() {
+                    return Err(ExecutionError::SubmissionFailed(
+                        "BatchMemOp node requires at least one memory operation".into(),
+                    ));
+                }
+                for (op_idx, &(kind, addr, _)) in ops.iter().enumerate() {
+                    if addr == 0 {
+                        return Err(ExecutionError::SubmissionFailed(format!(
+                            "BatchMemOp node {index} op {op_idx} ({kind:?}) has null device address (0)"
+                        )));
+                    }
+                }
                 let raw_ops: Vec<driver::StreamMemOp> = ops
                     .iter()
                     .map(|&(kind, addr, val)| kind.to_raw(addr, val))
@@ -1687,6 +2215,13 @@ impl DirectGraph {
                 param_offsets,
                 ..
             } => {
+                assert!(
+                    matches!(
+                        &current.inner,
+                        DirectExternalOpInner::Kernel { function: prev, .. } if prev == function
+                    ),
+                    "external CUDA Kernel node rebinding must never mutate CUfunction in place on an instantiated CUgraphExec"
+                );
                 DirectExternalOp::with_kernel_params(
                     *function,
                     *grid,
@@ -1721,7 +2256,18 @@ impl DirectGraph {
                     .map_err(submission)?;
             }
         }
+        let owner_changed = match (&current.inner, &op.inner) {
+            (
+                DirectExternalOpInner::Kernel { _owner: prev, .. },
+                DirectExternalOpInner::Kernel { _owner: next, .. },
+            ) => !Arc::ptr_eq(prev, next),
+            (_, DirectExternalOpInner::Kernel { .. }) => true,
+            _ => false,
+        };
         *current = op.clone();
+        if owner_changed {
+            self.rebound_owners.take();
+        }
         Ok(())
     }
 
@@ -1842,10 +2388,21 @@ impl DirectGraph {
                 .raw()
                 .set_kernel(self.graph.node(node), &params)
                 .map_err(submission)?;
+            let module_changed = !Arc::ptr_eq(&current.module, &current.placeholder_module);
             current.launch = restored;
+            if module_changed {
+                current.module = Arc::clone(&current.placeholder_module);
+                self.rebound_owners.take();
+            }
         }
+        let current = &mut self.nodes[node];
         if enabled != current.enabled {
             self.exec.raw().set_enabled(self.graph.node(node), enabled).map_err(submission)?;
+            if enabled {
+                self.enabled_launches += 1;
+            } else {
+                self.enabled_launches -= 1;
+            }
             current.enabled = enabled;
         }
         Ok(())
@@ -2025,42 +2582,12 @@ impl Stamps {
     }
 }
 
-/// Synchronizes its stream on drop when device work was enqueued on it and
-/// not handed off to a [`DirectSubmission`].
-struct BatchFence {
-    stream: Option<Arc<driver::Stream>>,
-}
-
-impl BatchFence {
-    fn idle() -> Self {
-        Self { stream: None }
-    }
-
-    fn arm(&mut self, stream: &Arc<driver::Stream>) {
-        if self.stream.is_none() {
-            self.stream = Some(Arc::clone(stream));
-        }
-    }
-
-    fn disarm(mut self) {
-        self.stream = None;
-    }
-}
-
-impl Drop for BatchFence {
-    fn drop(&mut self) {
-        if let Some(stream) = &self.stream {
-            let _ = stream.synchronize();
-        }
-    }
-}
-
 /// Launches issued in order on one of the device's native streams. The
 /// stream orders each launch after the previous one's writes.
 pub struct DirectBatch {
-    /// Declared first so an uncommitted drop synchronizes `stream` before
-    /// `start`, `marks`, `stream`, or `device` drop.
-    fence: BatchFence,
+    /// True once device work has been enqueued on `stream` and not yet handed
+    /// off to a [`DirectSubmission`] or disarmed via [`Self::disarm`].
+    fence_armed: bool,
     device: Device,
     stream: Arc<driver::Stream>,
     /// Start event recorded before the batch's work when timing is observed;
@@ -2078,6 +2605,10 @@ pub struct DirectBatch {
     /// [`DirectSubmission`] so every `CUgraphExec` outlives its in-flight
     /// execution (or is quarantined on an unfenced failure).
     replayed: Vec<Arc<GraphExecOwner>>,
+    /// Loaded module and external-kernel owners referenced by direct launches,
+    /// external ops, or rebound graph replays in this batch, transferred to
+    /// [`DirectSubmission`] (or quarantined on an unfenced failure).
+    retained_owners: Vec<Arc<dyn std::any::Any + Send + Sync>>,
     /// Cross-stream `PooledEvent`s waited on via `cuStreamWaitEvent` by this
     /// batch; transferred to [`DirectSubmission`] so no waited `CUevent` can
     /// return to `EventPool` and be re-recorded by another stream while this
@@ -2088,14 +2619,114 @@ pub struct DirectBatch {
     /// batch's end event on [`Self::end`].
     host_gated: Option<driver::HostGatedFlightGuard>,
     /// True once this batch has issued or been marked for any host-gated work
-    /// (direct `wait_word`, `mark_host_gated`, or replayed `graph.is_host_gated()`),
+    /// (direct `wait_word`, external wait, or replayed `graph.is_host_gated()`),
     /// persisting even after per-op/per-replay `self.host_gated` guards are
-    /// deferred onto stream events so commit/abandon never calls
+    /// deferred onto stream events so commit/abandon/drop never calls
     /// `stream.synchronize()` behind a parked graph.
     has_host_gated_work: bool,
 }
 
+/// Only a completed stream can independently prove a failed event's
+/// prefix drained. A parked stream must never be synchronized here.
+fn gate_completion(
+    event: Result<bool, DriverError>,
+    stream: impl FnOnce() -> Result<bool, DriverError>,
+) -> Result<bool, DriverError> {
+    event.or_else(|error| {
+        if matches!(stream(), Ok(true)) {
+            tracing::warn!("CUDA host gate event failed after stream drained: {error}");
+            Ok(true)
+        } else {
+            Err(error)
+        }
+    })
+}
+
+fn track_gate(
+    guard: driver::HostGatedFlightGuard,
+    stream: &Arc<driver::Stream>,
+    event: impl Fn() -> Result<bool, DriverError> + Send + 'static,
+) -> Result<(), DriverError> {
+    let stream = Arc::clone(stream);
+    guard.release_when(move || gate_completion(event(), || stream.query()))
+}
+
+fn quarantine_timing(start: Option<Event>, marks: Option<Vec<Option<Event>>>) {
+    if start.is_some() || marks.is_some() {
+        quarantine_owners([Arc::new((start, marks)) as Arc<dyn std::any::Any + Send + Sync>]);
+    }
+}
+
+/// A batch without waits may be behind another caller's gated work.
+/// A completed stream needs no exclusion. Otherwise take a nonblocking
+/// memory permit before synchronizing so a new gate cannot race the wait.
+fn drain_failed_prefix<G>(
+    complete: impl FnOnce() -> bool,
+    exclude: impl FnOnce() -> Result<Option<G>, ExecutionError>,
+    synchronize: impl FnOnce() -> Result<(), ExecutionError>,
+) -> Result<(), ExecutionError> {
+    if complete() {
+        return Ok(());
+    }
+    let _guard = exclude()?.ok_or_else(|| ExecutionError::SynchronizationFailed(
+        "CUDA prefix cannot drain behind a gate or memory change".into(),
+    ))?;
+    synchronize()
+}
+
+impl Drop for DirectBatch {
+    fn drop(&mut self) {
+        // A lost retirement proof retains every owner even on unwind.
+        let _ = self.retire_prefix();
+    }
+}
+
 impl DirectBatch {
+    fn drain_failed_stream(&self) -> Result<(), ExecutionError> {
+        drain_failed_prefix(
+            || matches!(self.stream.query(), Ok(true)),
+            || self.device.try_drain_host_gated_flights(),
+            || self.stream.synchronize().map_err(submission),
+        )
+    }
+
+    /// The collective coordinator cannot safely release the start gate.
+    /// Wake memory writers and reject future work on this primary context.
+    /// Device execution can still reference every owner held by the batch,
+    /// so neither ordinary Drop nor an attempted stream drain is safe.
+    pub fn quarantine_host_gate(self, cause: &str) {
+        self.device.context().quarantine_host_gate(cause);
+        std::mem::forget(self);
+    }
+
+    /// Discard a failed encoding and prove its issued prefix retired.
+    /// If no proof is available, retain the batch's in-flight owners.
+    pub fn retire_abandoned(mut self) -> Result<(), ExecutionError> {
+        self.retire_prefix()
+    }
+
+    fn retire_prefix(&mut self) -> Result<(), ExecutionError> {
+        if !std::mem::take(&mut self.fence_armed) {
+            return Ok(());
+        }
+        let result = if self.has_host_gated_work {
+            Err(ExecutionError::SynchronizationFailed("host-gated CUDA batch abandoned".into()))
+        } else {
+            self.drain_failed_stream()
+        };
+        if let Err(error) = result {
+            quarantine_timing(self.start.take(), self.marks.take());
+            quarantine_execs(std::mem::take(&mut self.replayed));
+            quarantine_owners(std::mem::take(&mut self.retained_owners));
+            drop(self.host_gated.take());
+            if !self.waited.is_empty() {
+                std::mem::forget(std::mem::take(&mut self.waited));
+            }
+            return Err(error.unfenced());
+        }
+        Ok(())
+    }
+
     /// An observed batch on native stream `stream`: records timed `start` and
     /// `end` events so `device_seconds` and `device_interval` can be read.
     pub fn new(device: &Device, stream: crate::NativeStream) -> Result<Self, ExecutionError> {
@@ -2105,13 +2736,14 @@ impl DirectBatch {
             .acquire_timed(device.context())
             .map_err(submission)?;
         Ok(Self {
-            fence: BatchFence::idle(),
+            fence_armed: false,
             device: device.clone(),
             stream,
             start: Some(start),
             started: false,
             marks: None,
             replayed: Vec::new(),
+            retained_owners: Vec::new(),
             waited: Vec::new(),
             host_gated: None,
             has_host_gated_work: false,
@@ -2123,13 +2755,14 @@ impl DirectBatch {
     pub fn unobserved(device: &Device, stream: crate::NativeStream) -> Result<Self, ExecutionError> {
         let stream = device.native_stream(stream).clone();
         Ok(Self {
-            fence: BatchFence::idle(),
+            fence_armed: false,
             device: device.clone(),
             stream,
             start: None,
             started: true,
             marks: None,
             replayed: Vec::new(),
+            retained_owners: Vec::new(),
             waited: Vec::new(),
             host_gated: None,
             has_host_gated_work: false,
@@ -2141,13 +2774,14 @@ impl DirectBatch {
     /// tracked by the caller's own stream fence/signal.
     pub(crate) fn on_stream(device: &Device, stream: Arc<driver::Stream>) -> Self {
         Self {
-            fence: BatchFence::idle(),
+            fence_armed: false,
             device: device.clone(),
             stream,
             start: None,
             started: true,
             marks: None,
             replayed: Vec::new(),
+            retained_owners: Vec::new(),
             waited: Vec::new(),
             host_gated: None,
             has_host_gated_work: false,
@@ -2156,27 +2790,83 @@ impl DirectBatch {
 
     /// Disarm the drop fence once all launches have been enqueued onto a
     /// caller-owned stream whose lifetime and completion fence are managed
-    /// externally (e.g. `TransferQueue`).
-    pub fn disarm(self) {
+    /// externally (e.g. `TransferQueue`), returning all retained graph and
+    /// module owners for the caller to hold until stream completion.
+    pub fn disarm(mut self) -> Vec<Arc<dyn std::any::Any + Send + Sync>> {
+        assert!(
+            !self.has_host_gated_work && self.host_gated.is_none(),
+            "DirectBatch::disarm precondition: stream-owned batches cannot contain host-gated work"
+        );
         assert!(
             self.waited.is_empty(),
             "DirectBatch::disarm cannot discard retained cross-stream waits"
         );
-        self.fence.disarm();
+        self.fence_armed = false;
+        let mut owners = std::mem::take(&mut self.retained_owners);
+        owners.extend(
+            std::mem::take(&mut self.replayed)
+                .into_iter()
+                .map(|exec| exec as Arc<dyn std::any::Any + Send + Sync>),
+        );
+        owners
+    }
+
+    fn retain_owner(&mut self, owner: Arc<dyn std::any::Any + Send + Sync>) {
+        if !self
+            .retained_owners
+            .iter()
+            .any(|existing| Arc::ptr_eq(existing, &owner))
+        {
+            self.retained_owners.push(owner);
+        }
     }
 
     /// Acquire a host-gated flight permit for this batch before issuing direct
     /// stream-ordered work that waits on a host signal (such as an in-kernel
     /// spinning park).
-    pub fn mark_host_gated(&mut self) {
-        self.has_host_gated_work = true;
+    fn reserve_host_gate(&mut self) -> Result<(), ExecutionError> {
         if self.host_gated.is_none() {
-            self.host_gated = Some(self.device.begin_host_gated_flight());
+            self.host_gated = Some(self.device.begin_host_gated_flight().map_err(submission)?);
         }
+        Ok(())
     }
 
-    /// Whether this batch has issued or been marked for any host-gated work
-    /// (direct `wait_word`, `mark_host_gated`, or replayed `DirectGraph` with
+    fn issued_host_gate(&mut self) {
+        self.host_gated.as_mut().expect("a wait reserves its permit before issue").issued();
+        self.has_host_gated_work = true;
+        self.fence_armed = true;
+    }
+
+    // Obtain the per-wait event before parking the stream. A preceding
+    // external wait already holds a permit through the batch end.
+    fn prepare_gate(&mut self) -> Result<Option<PooledEvent>, ExecutionError> {
+        if self.host_gated.is_some() {
+            return Ok(None);
+        }
+        let done = self.device.event_pool().acquire_stream_sync(self.stream.context()).map_err(submission)?;
+        self.reserve_host_gate()?;
+        Ok(Some(done))
+    }
+
+    fn flush_gate(&mut self, done: Option<PooledEvent>) -> Result<(), ExecutionError> {
+        // WDDM must see the wait before any caller spins on a later signal.
+        let result = done.as_ref().map_or(Ok(()), |event| event.record(&self.stream))
+            .and_then(|()| self.stream.flush_submission());
+        if let Err(error) = result {
+            // Do not leave a memory writer waiting for a batch whose caller
+            // may itself need to unwind allocations before dropping it.
+            drop(self.host_gated.take());
+            return Err(submission(error).unfenced());
+        }
+        if let Some(done) = done {
+            let guard = self.host_gated.take().expect("issued wait owns its gate");
+            track_gate(guard, &self.stream, move || done.query()).map_err(|error| submission(error).unfenced())?;
+        }
+        Ok(())
+    }
+
+    /// Whether this batch has issued any host-gated work
+    /// (direct `wait_word`, external wait, or replayed `DirectGraph` with
     /// `is_host_gated() == true`). Callers MUST use `commit_no_sync` /
     /// `abandon_no_sync` when this returns `true`.
     pub fn is_host_gated(&self) -> bool {
@@ -2189,7 +2879,7 @@ impl DirectBatch {
         if !self.started {
             if let Some(ref start) = self.start {
                 start.record(&self.stream).map_err(submission)?;
-                self.fence.arm(&self.stream);
+                self.fence_armed = true;
             }
             self.started = true;
         }
@@ -2227,7 +2917,7 @@ impl DirectBatch {
         let status = unsafe { context.enqueue().stream_wait_event(self.stream.raw(), event.raw()) };
         context.driver.check(status, "cross-stream wait").map_err(submission)?;
         self.waited.push(Arc::clone(event));
-        self.fence.arm(&self.stream);
+        self.fence_armed = true;
         Ok(())
     }
 
@@ -2276,7 +2966,9 @@ impl DirectBatch {
         driver
             .check(status, "native kernel launch")
             .map_err(submission)?;
-        self.fence.arm(&self.stream);
+        drop(_current);
+        self.retain_owner(Arc::clone(&launch.module.module) as Arc<dyn std::any::Any + Send + Sync>);
+        self.fence_armed = true;
         Ok(())
     }
 
@@ -2297,7 +2989,7 @@ impl DirectBatch {
         // context, which the caller keeps until the batch completes.
         let status = unsafe { context.enqueue().memcpy_device_async(destination, source, count, self.stream.raw()) };
         context.driver.check(status, "device copy").map_err(submission)?;
-        self.fence.arm(&self.stream);
+        self.fence_armed = true;
         Ok(())
     }
 
@@ -2324,7 +3016,7 @@ impl DirectBatch {
         // `destination` for `count` bytes until the batch completes.
         let status = unsafe { context.enqueue().upload_async(destination, source.cast(), count, self.stream.raw()) };
         context.driver.check(status, "host-to-device copy").map_err(submission)?;
-        self.fence.arm(&self.stream);
+        self.fence_armed = true;
         Ok(())
     }
 
@@ -2344,7 +3036,7 @@ impl DirectBatch {
             // SAFETY: a word of a live device allocation of this context.
             let status = unsafe { context.enqueue().memset_d32_async(destination + offset, half, 1, self.stream.raw()) };
             context.driver.check(status, "device word write").map_err(submission)?;
-            self.fence.arm(&self.stream);
+            self.fence_armed = true;
         }
         Ok(())
     }
@@ -2354,7 +3046,7 @@ impl DirectBatch {
     pub fn stamp(&mut self, stamps: &Stamps, mark: usize) -> Result<(), ExecutionError> {
         self.ensure_started()?;
         stamps.events[mark].record(&self.stream).map_err(submission)?;
-        self.fence.arm(&self.stream);
+        self.fence_armed = true;
         Ok(())
     }
 
@@ -2371,20 +3063,10 @@ impl DirectBatch {
         // `cuGraphInstantiate`) from deadlocking against `DecodeReactor` while
         // the compute stream is parked on `word`.
         //
-        // If `self.host_gated` is already held (via `mark_host_gated()`), it
+        // If `self.host_gated` is already held (via an external wait), it
         // already guards the entire batch through `DirectBatch::end()`, so we
         // skip acquiring a redundant permit and deferred event.
-        let acquired_host_gated = if self.host_gated.is_none() {
-            let unblocked = self
-                .device
-                .event_pool()
-                .acquire_stream_sync(self.stream.context())
-                .map_err(submission)?;
-            self.host_gated = Some(self.device.begin_host_gated_flight());
-            Some(unblocked)
-        } else {
-            None
-        };
+        let done = self.prepare_gate()?;
         if let Err(err) = self.word_operation(
             word,
             value,
@@ -2393,22 +3075,13 @@ impl DirectBatch {
                 issue.wait_value_32(stream, address, value, flags)
             },
         ) {
-            if acquired_host_gated.is_some() {
+            if done.is_some() {
                 self.host_gated = None;
             }
             return Err(err);
         }
-        self.has_host_gated_work = true;
-        if let Some(unblocked) = acquired_host_gated {
-            unblocked.record(&self.stream).map_err(submission)?;
-            self.stream.flush_submission().map_err(submission)?;
-            if let Some(guard) = self.host_gated.take() {
-                guard.release_when(move || unblocked.query().unwrap_or(true));
-            }
-        } else {
-            self.stream.flush_submission().map_err(submission)?;
-        }
-        Ok(())
+        self.issued_host_gate();
+        self.flush_gate(done)
     }
 
     /// `word` becomes `value` once the stream's preceding work completes,
@@ -2441,64 +3114,37 @@ impl DirectBatch {
             .driver
             .check(status, "stream memory operation")
             .map_err(submission)?;
-        self.fence.arm(&self.stream);
+        self.fence_armed = true;
         Ok(())
     }
 
     /// Issue an external CUDA operation (`BatchMemOp` or raw `Kernel`) directly
     /// onto this batch's stream (used by the direct-launch fallback path).
     pub fn external_op(&mut self, op: &DirectExternalOp) -> Result<(), ExecutionError> {
-        if op.is_host_gated() {
-            self.mark_host_gated();
+        let host_gated = op.is_host_gated();
+        if host_gated {
+            self.reserve_host_gate()?;
         }
         self.ensure_started()?;
         let context = self.device.context();
         let _current = context.enter().map_err(submission)?;
+        let mut kernel_owner: Option<Arc<dyn std::any::Any + Send + Sync>> = None;
         match &op.inner {
             DirectExternalOpInner::BatchMemOp(ops) => {
                 if ops.is_empty() {
                     return Ok(());
                 }
-                if let Some(batch_fn) = context.driver.stream_batch_mem_op {
-                    let mut raw_ops: Vec<driver::StreamMemOp> = ops
-                        .iter()
-                        .map(|&(kind, addr, val)| kind.to_raw(addr, val))
-                        .collect();
-                    let count = std::ffi::c_uint::try_from(raw_ops.len()).map_err(|_| {
-                        ExecutionError::SubmissionFailed("batch mem op count exceeds u32".into())
-                    })?;
-                    let status = unsafe { batch_fn(self.stream.raw(), count, raw_ops.as_mut_ptr(), 0) };
-                    context
-                        .driver
-                        .check(status, "stream batch mem op")
-                        .map_err(submission)?;
-                } else {
-                    for &(kind, addr, val) in ops {
-                        let status = match kind {
-                            BatchOpKind::WaitGeq => unsafe {
-                                context.enqueue().wait_value_32(self.stream.raw(), addr, val, 0)
-                            },
-                            BatchOpKind::WaitEq => unsafe {
-                                context.enqueue().wait_value_32(self.stream.raw(), addr, val, 1)
-                            },
-                            BatchOpKind::Write => unsafe {
-                                context.enqueue().write_value_32(self.stream.raw(), addr, val, 0)
-                            },
-                        }
-                        .ok_or_else(|| {
-                            ExecutionError::SubmissionFailed(
-                                "CUDA driver lacks stream memory operations".into(),
-                            )
-                        })?;
-                        context
-                            .driver
-                            .check(status, "stream mem op")
-                            .map_err(submission)?;
+                crate::peer::enqueue_memory_ops(context, self.stream.raw(), ops, |kind| {
+                    self.fence_armed = true;
+                    if kind.is_wait() {
+                        self.host_gated.as_mut().expect("wait permit").issued();
+                        self.has_host_gated_work = true;
                     }
-                }
+                }).map_err(submission)?;
             }
             DirectExternalOpInner::Kernel {
                 function,
+                _owner,
                 grid,
                 block,
                 shared_bytes,
@@ -2523,6 +3169,7 @@ impl DirectBatch {
                     .driver
                     .check(status, "external kernel launch")
                     .map_err(submission)?;
+                kernel_owner = Some(Arc::clone(_owner));
             }
             DirectExternalOpInner::MemcpyDtoH {
                 dst_host,
@@ -2562,7 +3209,14 @@ impl DirectBatch {
                 }
             }
         }
-        self.fence.arm(&self.stream);
+        drop(_current);
+        if host_gated {
+            self.issued_host_gate();
+        }
+        if let Some(owner) = kernel_owner {
+            self.retain_owner(owner);
+        }
+        self.fence_armed = true;
         Ok(())
     }
 
@@ -2584,18 +3238,18 @@ impl DirectBatch {
         // held for this batch, it covers this replay through `end()`, so skip
         // acquiring a redundant permit while still flushing immediately.
         let is_host_gated = graph.is_host_gated();
-        let acquired_host_gated = is_host_gated && self.host_gated.is_none();
-        if acquired_host_gated {
-            self.host_gated = Some(self.device.begin_host_gated_flight());
-        }
-        if let Err(err) = graph.exec.raw().launch(&self.stream) {
-            if acquired_host_gated {
-                self.host_gated = None;
+        let done = if is_host_gated { self.prepare_gate()? } else { None };
+        let launch = graph_launch_attempt(graph.exec.raw().launch_attempt(&self.stream));
+        if let Err(error) = launch.as_ref() {
+            if !error.is_unfenced() {
+                if done.is_some() {
+                    self.host_gated = None;
+                }
+                return launch;
             }
-            return Err(submission(err));
         }
         if is_host_gated {
-            self.has_host_gated_work = true;
+            self.issued_host_gate();
         }
         if !self
             .replayed
@@ -2604,30 +3258,24 @@ impl DirectBatch {
         {
             self.replayed.push(graph.exec.clone());
         }
-        self.fence.arm(&self.stream);
-        graph.launched.record(&self.stream).map_err(submission)?;
-        if acquired_host_gated {
-            // Track flight completion with a pooled `CU_EVENT_DISABLE_TIMING`
-            // event (`cuEventQuery`) instead of `cuLaunchHostFunc` (which
-            // takes the driver context write-lock and can deadlock on WDDM).
-            let done = self
-                .device
-                .event_pool()
-                .acquire_stream_sync(self.stream.context())
-                .map_err(submission)?;
-            done.record(&self.stream).map_err(submission)?;
-            // On Windows WDDM, flush the compute stream immediately so a
-            // host-gated graph (`BatchMemOp(WAIT_VALUE_32)`) reaches the GPU
-            // before later layers in the same batch spin on `completed_gen`
-            // ahead of `DirectBatch::commit()`.
-            self.stream.flush_submission().map_err(submission)?;
-            if let Some(guard) = self.host_gated.take() {
-                guard.release_when(move || done.query().unwrap_or(true));
-            }
-        } else if is_host_gated {
-            self.stream.flush_submission().map_err(submission)?;
+        if let Some(owners) = graph.rebound_owners() {
+            self.retain_owner(Arc::clone(owners) as Arc<dyn std::any::Any + Send + Sync>);
         }
-        Ok(())
+        self.fence_armed = true;
+        if let Err(error) = launch {
+            // The graph may be parked. Retain its permit and executable
+            // before reporting uncertainty to a rank coordinator.
+            if is_host_gated {
+                self.device.context().quarantine_host_gate(&error.to_string());
+            }
+            return Err(error);
+        }
+        let launched = graph.launched.record(&self.stream).map_err(submission);
+        if is_host_gated {
+            // Even if graph bookkeeping failed, the wait was enqueued.
+            self.flush_gate(done)?;
+        }
+        launched.map_err(ExecutionError::unfenced)
     }
 
     /// Record completion without waiting.
@@ -2650,10 +3298,12 @@ impl DirectBatch {
     /// instead of hiding it behind a deferred completion.
     pub fn abandon(mut self) -> Result<Option<DirectSubmission>, ExecutionError> {
         if !self.started {
-            if self.waited.is_empty() || self.stream.synchronize().is_ok() {
-                self.fence.disarm();
+            if self.waited.is_empty()
+                || (!self.has_host_gated_work && self.drain_failed_stream().is_ok())
+            {
+                self.fence_armed = false;
             } else {
-                self.fence.disarm();
+                self.fence_armed = false;
                 std::mem::forget(std::mem::take(&mut self.waited));
             }
             return Ok(None);
@@ -2667,7 +3317,7 @@ impl DirectBatch {
     /// sequence never deadlocks waiting on a parked `start_gate`).
     pub fn abandon_no_sync(mut self) -> Result<Option<DirectSubmission>, ExecutionError> {
         if !self.started {
-            self.fence.disarm();
+            self.fence_armed = false;
             if !self.waited.is_empty() {
                 std::mem::forget(std::mem::take(&mut self.waited));
             }
@@ -2692,93 +3342,51 @@ impl DirectBatch {
         stream_kind: crate::NativeStream,
         graph: &DirectGraph,
         after: &[&DirectSubmission],
-        inject_post_launch_event_fail: bool,
     ) -> Result<DirectSubmission, WholeStepLaunchError> {
-        let stream = device.native_stream(stream_kind).clone();
-        let pool = device.event_pool().clone();
-        let context = device.context();
-        let _current = context
-            .enter()
-            .map_err(|e| WholeStepLaunchError::NotSubmitted(submission(e)))?;
-        let end = pool
-            .acquire_sync_pooled(context)
-            .map_err(|e| WholeStepLaunchError::NotSubmitted(submission(e)))?;
-        let mut waited = Vec::with_capacity(after.len());
-        if !after.is_empty() {
-            for other in after {
-                // SAFETY: `stream` and `other.end()` belong to `context`, and
-                // `other.end()` was recorded on its producing stream before this call.
-                let status = unsafe {
-                    context
-                        .enqueue()
-                        .stream_wait_event(stream.raw(), other.end().raw())
-                };
-                if let Err(e) = context.driver.check(status, "whole-step cross-stream wait") {
-                    if !waited.is_empty() {
-                        std::mem::forget(waited);
-                    }
-                    return Err(WholeStepLaunchError::NotSubmitted(submission(e)));
-                }
-                waited.push(Arc::clone(&other.end));
-            }
+        use WholeStepLaunchError::{IssuedUnfenced, NotSubmitted};
+        let mut batch = Self::unobserved(device, stream_kind).map_err(NotSubmitted)?;
+        let end = device.event_pool().acquire_sync_pooled(device.context())
+            .map_err(|e| NotSubmitted(submission(e)))?;
+        for previous in after {
+            batch.follow(previous).map_err(NotSubmitted)?;
         }
-        let host_gated = graph.host_gated.then(|| device.begin_host_gated_flight());
-        let done_event = if host_gated.is_some() {
-            match pool.acquire_stream_sync(device.context()) {
-                Ok(ev) => Some(ev),
-                Err(e) => {
-                    if !waited.is_empty() {
-                        std::mem::forget(waited);
-                    }
-                    return Err(WholeStepLaunchError::NotSubmitted(submission(e)));
-                }
-            }
-        } else {
-            None
-        };
-        if let Err(e) = graph.exec.raw().launch(&stream) {
-            if !waited.is_empty() {
-                std::mem::forget(waited);
-            }
-            return Err(WholeStepLaunchError::NotSubmitted(submission(e)));
+        // The whole step has exactly one replay. Its reserved completion
+        // event can retire the permit without an extra per-wait event.
+        if graph.is_host_gated() {
+            batch.reserve_host_gate().map_err(NotSubmitted)?;
         }
-        // --- GPU graph is now in flight (may be parked at start_gate). ---
-        // NEVER synchronize the stream from this point on.
-        let replayed = vec![Arc::clone(&graph.exec)];
-        let post_launch: Result<(), ExecutionError> = (|| {
-            if inject_post_launch_event_fail {
-                return Err(ExecutionError::SubmissionFailed(
-                    "injected post-launch event record failure on whole-step graph".into(),
-                ));
-            }
-            if let Some(done) = &done_event {
-                done.record(&stream).map_err(submission)?;
-            }
-            end.record(&stream).map_err(submission)?;
-            stream.flush_submission().map_err(submission)?;
-            Ok(())
-        })();
-        if let Err(e) = post_launch {
-            end.disable_recycle();
-            quarantine_execs(replayed);
-            std::mem::forget(host_gated);
-            if !waited.is_empty() {
-                std::mem::forget(waited);
-            }
-            return Err(WholeStepLaunchError::IssuedUnfenced(e));
+        if let Err(error) = batch.replay(graph) {
+            return Err(if error.is_unfenced() {
+                IssuedUnfenced(error)
+            } else {
+                NotSubmitted(error)
+            });
         }
-        if let (Some(guard), Some(done)) = (host_gated, done_event) {
-            guard.release_when(move || matches!(done.query(), Ok(true)));
-        }
-        Ok(DirectSubmission {
-            pool,
-            start: None,
-            end: Arc::new(end),
-            marks: None,
-            complete: std::sync::atomic::AtomicBool::new(false),
-            replayed,
-            waited: (!waited.is_empty()).then(|| Box::new(Mutex::new(waited))),
-        })
+        batch.end_with_event(false, Some(end)).map_err(IssuedUnfenced)
+    }
+
+    /// Rebind dynamic Wait/Signal timeline word nodes on `graph` via
+    /// `cuGraphExecBatchMemOpNodeSetParams` and then launch the whole-step
+    /// graph without synchronizing on post-launch failure.
+    ///
+    /// Any timeline validation or driver rebind failure returns
+    /// [`WholeStepLaunchError::NotSubmitted`] before touching the stream.
+    pub fn launch_whole_step_with_timelines_no_sync(
+        device: &Device,
+        stream_kind: crate::NativeStream,
+        graph: &mut DirectGraph,
+        bindings: &[DirectTimelineBinding<'_>],
+        after: &[&DirectSubmission],
+    ) -> Result<DirectSubmission, WholeStepLaunchError> {
+        graph
+            .bind_timelines(bindings)
+            .map_err(WholeStepLaunchError::NotSubmitted)?;
+        Self::launch_whole_step_no_sync(
+            device,
+            stream_kind,
+            graph,
+            after,
+        )
     }
 
     /// The submission an end event recorded behind every issued launch
@@ -2787,75 +3395,75 @@ impl DirectBatch {
     /// returned immediately without synchronizing (for host-gated multi-GPU
     /// sequences where synchronizing would deadlock on a parked `start_gate`).
     fn end(self, sync_on_error: bool) -> Result<DirectSubmission, ExecutionError> {
-        let Self {
-            fence,
-            device,
-            stream,
-            start,
-            started,
-            marks,
-            replayed,
-            waited,
-            host_gated,
-            has_host_gated_work: _,
-        } = self;
+        self.end_with_event(sync_on_error, None)
+    }
+
+    fn end_with_event(
+        mut self,
+        sync_on_error: bool,
+        reserved: Option<PooledEvent>,
+    ) -> Result<DirectSubmission, ExecutionError> {
+        self.fence_armed = false;
+        let start = self.start.take();
+        let started = self.started;
+        let marks = self.marks.take();
+        let replayed = std::mem::take(&mut self.replayed);
+        let retained_owners = std::mem::take(&mut self.retained_owners);
+        let waited = std::mem::take(&mut self.waited);
+        let mut host_gated = self.host_gated.take();
+        let has_host_gated_work = self.has_host_gated_work;
         let end_timed = start.is_some();
-        let pool = device.event_pool().clone();
-        let host_done = if host_gated.is_some() {
-            Some(pool.acquire_stream_sync(device.context()))
+        let pool = self.device.event_pool().clone();
+        let end = if let Some(end) = reserved {
+            Ok(end)
+        } else if end_timed {
+            pool.acquire_timed_pooled(self.device.context())
         } else {
-            None
-        };
-        let end = if end_timed {
-            pool.acquire_timed_pooled(device.context())
-        } else {
-            pool.acquire_sync_pooled(device.context())
+            pool.acquire_sync_pooled(self.device.context())
         }
         .and_then(|end| {
             if !started {
                 if let Some(ref start) = start {
-                    start.record(&stream)?;
+                    start.record(&self.stream)?;
                 }
             }
-            let done = match host_done {
-                Some(Ok(done)) => {
-                    done.record(&stream)?;
-                    Some(done)
-                }
-                Some(Err(error)) => return Err(error),
-                None => None,
-            };
-            end.record(&stream)?;
-            stream.flush_submission()?;
-            Ok((end, done))
+            end.record(&self.stream)
+                .and_then(|()| self.stream.flush_submission())
+                .inspect_err(|_| end.disable_recycle())?;
+            let end = Arc::new(end);
+            if let Some(guard) = host_gated.take() {
+                let done = Arc::clone(&end);
+                track_gate(guard, &self.stream, move || done.query())
+                    .inspect_err(|_| end.disable_recycle())?;
+            }
+            Ok(end)
         });
         match end {
-            Ok((end, done)) => {
-                fence.disarm();
-                if let (Some(guard), Some(done)) = (host_gated, done) {
-                    guard.release_when(move || done.query().unwrap_or(true));
-                }
+            Ok(end) => {
                 Ok(DirectSubmission {
                     pool,
                     start,
-                    end: Arc::new(end),
+                    end,
                     marks,
                     complete: std::sync::atomic::AtomicBool::new(false),
                     replayed,
+                    retained_owners,
                     waited: (!waited.is_empty()).then(|| Box::new(Mutex::new(waited))),
                 })
             }
             Err(error) => {
-                fence.disarm();
-                if !sync_on_error {
-                    std::mem::forget(host_gated);
+                if !sync_on_error || has_host_gated_work {
+                    drop(host_gated);
                     if !waited.is_empty() {
                         std::mem::forget(waited);
                     }
+                    quarantine_timing(start, marks);
                     quarantine_execs(replayed);
-                    return Err(submission(error));
+                    quarantine_owners(retained_owners);
+                    let error = submission(error);
+                    return Err(if started { error.unfenced() } else { error });
                 }
-                let sync = stream.synchronize();
+                let sync = self.drain_failed_stream();
                 Err(match sync {
                     Ok(()) => {
                         drop(host_gated);
@@ -2864,17 +3472,19 @@ impl DirectBatch {
                     }
                     Err(waited_err) => {
                         // Stream could not be fenced or synchronized: quarantine
-                        // replayed graph executables, waited events, and host-gated
-                        // flight permit so none are released while unfenced work
-                        // may still execute.
-                        std::mem::forget(host_gated);
+                        // replayed graph executables, module owners, waited events,
+                        // and any issued gate so none are released while
+                        // unfenced work may still execute.
+                        drop(host_gated);
                         if !waited.is_empty() {
                             std::mem::forget(waited);
                         }
+                        quarantine_timing(start, marks);
                         quarantine_execs(replayed);
+                        quarantine_owners(retained_owners);
                         ExecutionError::IssueAndCompletionFailed {
                             issue: Box::new(submission(error)),
-                            completion: Box::new(submission(waited_err)),
+                            completion: Box::new(waited_err.unfenced()),
                         }
                     }
                 })
@@ -2883,13 +3493,18 @@ impl DirectBatch {
     }
 }
 
+fn graph_launch_attempt(
+    result: Result<Result<(), DriverError>, DriverError>,
+) -> Result<(), ExecutionError> {
+    result.map_err(submission)?.map_err(|error| submission(error).unfenced())
+}
+
 /// Outcome of [`DirectBatch::launch_whole_step_no_sync`].
 #[derive(Debug)]
 pub enum WholeStepLaunchError {
-    /// Failed before `cuGraphLaunch` succeeded (nothing submitted on stream).
+    /// Failed before calling `cuGraphLaunch`. The graph was not submitted.
     NotSubmitted(ExecutionError),
-    /// `cuGraphLaunch` succeeded, but post-launch event recording or flush
-    /// failed. The stream was NOT synchronized; the caller must treat the
+    /// Launch or a later completion operation failed. The caller must treat the
     /// launch as `Uncertain` and retain all graph/backing resources across `Drop`.
     IssuedUnfenced(ExecutionError),
 }
@@ -2943,6 +3558,9 @@ pub struct DirectSubmission {
     /// Replayed CUDA graph executables retained until `end` completes (or
     /// quarantined if `end.synchronize()` fails on drop).
     replayed: Vec<Arc<GraphExecOwner>>,
+    /// Loaded module and external-kernel owners retained until `end` completes
+    /// (declared after `replayed` so `GraphExecOwner` drops before its modules).
+    retained_owners: Vec<Arc<dyn std::any::Any + Send + Sync>>,
     /// Cross-stream `PooledEvent`s waited on via `cuStreamWaitEvent`; cleared
     /// as soon as this submission completes (or quarantined on drop failure).
     waited: Option<Box<Mutex<Vec<Arc<PooledEvent>>>>>,
@@ -2978,15 +3596,14 @@ impl DirectSubmission {
         Arc::clone(&self.end)
     }
 
-    /// Whether the work completed, without waiting: `Ok(false)` while it
-    /// runs, and its fault where it ended without completing (the context
-    /// faulted, which runs none of it any more).
+    /// Only a successful event observation proves that the work ended.
+    /// Even entering the context can fail before a query or wait runs.
     pub fn completed(&self) -> Result<bool, ExecutionError> {
         use std::sync::atomic::Ordering::Relaxed;
         if self.complete.load(Relaxed) {
             return Ok(true);
         }
-        let complete = self.end().query().map_err(submission)?;
+        let complete = self.end().query().map_err(|error| submission(error).unfenced())?;
         if complete {
             if !self.complete.swap(true, Ordering::AcqRel) {
                 self.release_waited();
@@ -2995,11 +3612,10 @@ impl DirectSubmission {
         Ok(complete)
     }
 
-    /// Wait for the work to end and report its outcome: its fault where it
-    /// ended without completing.
+    /// Wait for the same event as the nonblocking observer.
     pub fn finish(&self) -> Result<(), ExecutionError> {
         if !self.complete.load(std::sync::atomic::Ordering::Relaxed) {
-            self.end().synchronize().map_err(submission)?;
+            self.end().synchronize().map_err(|error| submission(error).unfenced())?;
             if !self.complete.swap(true, Ordering::AcqRel) {
                 self.release_waited();
             }
@@ -3063,6 +3679,7 @@ impl Drop for DirectSubmission {
         if !completed {
             self.end.disable_recycle();
             quarantine_execs(std::mem::take(&mut self.replayed));
+            quarantine_owners(std::mem::take(&mut self.retained_owners));
             if let Some(waited) = self.waited.take() {
                 std::mem::forget(waited);
             }
@@ -3082,7 +3699,7 @@ impl Drop for DirectSubmission {
 
 fn graph_driver_error(
     required: u64,
-    reading: impl FnOnce() -> seismic_compiler::errors::RefusalReading,
+    reading: impl FnOnce() -> seismic_native_target::errors::RefusalReading,
     error: driver::DriverError,
 ) -> ExecutionError {
     if error.is_device_loss() {
@@ -3098,6 +3715,44 @@ fn graph_driver_error(
 mod tests {
     use super::*;
 
+    #[test]
+    fn graph_lifecycle_launch_refusal_ends_at_driver_call() {
+        let fault = || DriverError { operation: "launch", code: 700, description: "fault".into() };
+        assert!(!graph_launch_attempt(Err(fault())).unwrap_err().is_unfenced());
+        assert!(graph_launch_attempt(Ok(Err(fault()))).unwrap_err().is_unfenced());
+        graph_launch_attempt(Ok(Ok(()))).unwrap();
+    }
+
+    #[test]
+    fn graph_lifecycle_failed_prefix_never_waits_behind_a_gate() {
+        let gate = Mutex::new(());
+        let active = gate.lock().unwrap();
+        let refused = drain_failed_prefix(
+            || false, || Ok(gate.try_lock().ok()), || panic!("waiting would exclude Fill"),
+        );
+        assert!(refused.is_err());
+        drain_failed_prefix(
+            || true, || Ok(gate.try_lock().ok()), || panic!("already complete"),
+        ).unwrap();
+        drop(active);
+        drain_failed_prefix(|| false, || Ok(gate.try_lock().ok()), || {
+            assert!(gate.try_lock().is_err(), "a gate could race synchronization");
+            Ok(())
+        }).unwrap();
+        assert!(gate.try_lock().is_ok());
+    }
+
+    #[test]
+    fn memory_gate_query_requires_an_independent_completion_on_error() {
+        let error = DriverError { operation: "event query", code: 400, description: "invalid event".into() };
+        for complete in [false, true] {
+            assert_eq!(gate_completion(Ok(complete), || panic!("unexpected stream query")), Ok(complete));
+        }
+        assert_eq!(gate_completion(Err(error.clone()), || Ok(true)), Ok(true));
+        assert_eq!(gate_completion(Err(error.clone()), || Ok(false)), Err(error.clone()));
+        assert_eq!(gate_completion(Err(error.clone()), || Err(error.clone())), Err(error));
+    }
+
     /// Each launch spins (about 0.1 s) before writing `slot + 1` to
     /// `out[slot]`, so a completion not behind it is seen as an unwritten
     /// slot.
@@ -3110,6 +3765,12 @@ extern "C" __global__ void mark(unsigned int* out, Words words, unsigned int* sc
 }
 "#;
 
+    fn graph_device() -> Option<(std::sync::MutexGuard<'static, ()>, crate::OpenedCuda)> {
+        let (guard, opened) = crate::test_device()?;
+        crate::graph_cost(&opened.service, &crate::test_ptx_programs(&opened)).unwrap();
+        Some((guard, opened))
+    }
+
     /// A batch whose third launch fails to form after two were issued is
     /// abandoned into a submission that completes behind both, so the
     /// storage they write is fenced until they finish.
@@ -3119,13 +3780,13 @@ extern "C" __global__ void mark(unsigned int* out, Words words, unsigned int* sc
             _exclusive,
             crate::OpenedCuda {
                 service: device,
-                device: description,
+                info: description,
             },
         )) = crate::test_device()
         else {
             return;
         };
-        let capability = description.device_info().compute_capability;
+        let capability = description.compute_capability;
         let architecture = u32::from(capability.major) * 10 + u32::from(capability.minor);
         let cubin =
             crate::nvrtc::compile_cubin_named(SOURCE, "abandon.cu", architecture, &["mark"])
@@ -3226,7 +3887,7 @@ extern "C" __global__ void mark(unsigned int* out, Words words, unsigned int* sc
 
     #[test]
     fn graph_driver_error_classifies_oom_device_loss_and_other() {
-        use seismic_compiler::errors::{ExecutionError, RefusalReading};
+        use seismic_native_target::errors::{ExecutionError, RefusalReading};
 
         let oom = super::graph_driver_error(
             128,
@@ -3284,7 +3945,7 @@ extern "C" __global__ void mark(unsigned int* out, Words words, unsigned int* sc
                 dst_out[1] = src_vram[1] + 200u;
             }
         "#;
-        let Ok(device) = Device::open(0, crate::test_stores()) else {
+        let Some((_exclusive, crate::OpenedCuda { service: device, .. })) = graph_device() else {
             return;
         };
         let capability = crate::describe(0).unwrap().compute_capability;
@@ -3469,8 +4130,23 @@ extern "C" __global__ void mark(unsigned int* out, Words words, unsigned int* sc
         assert!(!dtoh.is_host_gated());
         assert!(!htod.is_host_gated());
         assert_ne!(dtoh, htod);
-        assert_eq!(dtoh.structure_key(), (3, 1));
-        assert_eq!(htod.structure_key(), (4, 1));
+        assert_eq!(dtoh.structure_key(), (3, 1, 0));
+        assert_eq!(htod.structure_key(), (4, 1, 0));
+
+        // External CUDA Kernel ops with identical param counts but distinct CUfunction
+        // handles MUST produce distinct structure_key() tuples.
+        let owner: Arc<dyn std::any::Any + Send + Sync> = Arc::new(());
+        let fn_a: PeerFunction = unsafe { std::mem::transmute(0x1000usize as *mut std::ffi::c_void) };
+        let fn_b: PeerFunction = unsafe { std::mem::transmute(0x2000usize as *mut std::ffi::c_void) };
+        let k_a = unsafe {
+            DirectExternalOp::kernel(fn_a, owner.clone(), [1, 1, 1], [32, 1, 1], 0, vec![0u8; 8], vec![0])
+        };
+        let k_b = unsafe {
+            DirectExternalOp::kernel(fn_b, owner, [1, 1, 1], [32, 1, 1], 0, vec![0u8; 8], vec![0])
+        };
+        assert_eq!(k_a.structure_key(), (2, 1, 0x1000));
+        assert_eq!(k_b.structure_key(), (2, 1, 0x2000));
+        assert_ne!(k_a.structure_key(), k_b.structure_key());
         let mut words = Vec::new();
         dtoh.encode_binding_words(&mut words);
         htod.encode_binding_words(&mut words);
@@ -3512,7 +4188,7 @@ extern "C" __global__ void mark(unsigned int* out, Words words, unsigned int* sc
                 dst_out[1] = src_vram[1] + 200u;
             }
         "#;
-        let Ok(device) = Device::open(0, crate::test_stores()) else {
+        let Some((_exclusive, crate::OpenedCuda { service: device, .. })) = graph_device() else {
             return;
         };
         let capability = crate::describe(0).unwrap().compute_capability;
@@ -3663,9 +4339,9 @@ extern "C" __global__ void mark(unsigned int* out, Words words, unsigned int* sc
             _exclusive,
             crate::OpenedCuda {
                 service: device,
-                device: description,
+                info: description,
             },
-        )) = crate::test_device()
+        )) = graph_device()
         else {
             return;
         };
@@ -3675,7 +4351,7 @@ extern "C" __global__ void touch(unsigned int* out, Words words, unsigned int* s
     out[words.tag] = (unsigned int)(words.tag + 1);
 }
 "#;
-        let capability = description.device_info().compute_capability;
+        let capability = description.compute_capability;
         let architecture = u32::from(capability.major) * 10 + u32::from(capability.minor);
         let cubin =
             crate::nvrtc::compile_cubin_named(NOOP_SOURCE, "post_wait_dag.cu", architecture, &["touch"])
@@ -3780,13 +4456,13 @@ extern "C" __global__ void touch(unsigned int* out, Words words, unsigned int* s
     /// (BUG-062 regression).
     #[test]
     fn small_upload_record_table_is_immediately_visible_to_non_blocking_compute_stream() {
-        use seismic_compiler::executable::DeviceService;
+        // DeviceService trait removed; Device has inherent allocate/write/read methods.
 
         let Some((
             _exclusive,
             crate::OpenedCuda {
                 service: device,
-                device: description,
+                info: description,
             },
         )) = crate::test_device()
         else {
@@ -3804,7 +4480,7 @@ extern "C" __global__ void write_through_table(
     dst[0] = (unsigned int)words.tag;
 }
 "#;
-        let capability = description.device_info().compute_capability;
+        let capability = description.compute_capability;
         let architecture = u32::from(capability.major) * 10 + u32::from(capability.minor);
         let cubin = crate::nvrtc::compile_cubin_named(
             DEREF_SOURCE,
@@ -3891,9 +4567,9 @@ extern "C" __global__ void write_through_table(
             _exclusive,
             crate::OpenedCuda {
                 service: device,
-                device: description,
+                info: description,
             },
-        )) = crate::test_device()
+        )) = graph_device()
         else {
             return;
         };
@@ -3903,7 +4579,7 @@ extern "C" __global__ void touch(unsigned int* out, Words words, unsigned int* s
     out[words.tag] = (unsigned int)(words.tag + 1);
 }
 "#;
-        let capability = description.device_info().compute_capability;
+        let capability = description.compute_capability;
         let architecture = u32::from(capability.major) * 10 + u32::from(capability.minor);
         let cubin =
             crate::nvrtc::compile_cubin_named(NOOP_SOURCE, "stress_64_dag.cu", architecture, &["touch"])
@@ -4097,7 +4773,7 @@ extern "C" __global__ void touch(unsigned int* out, Words words, unsigned int* s
                 service: device,
                 ..
             },
-        )) = crate::test_device()
+        )) = graph_device()
         else {
             return;
         };
@@ -4133,6 +4809,44 @@ extern "C" __global__ void touch(unsigned int* out, Words words, unsigned int* s
         assert_eq!(done.load(), 1);
     }
 
+    #[test]
+    fn explicit_dag_timeline_words_rebind_before_each_replay() {
+        let Some((_exclusive, crate::OpenedCuda { service: device, .. })) = graph_device() else {
+            return;
+        };
+        let record = seismic_lang::registry::TestDevice::opened(seismic_lang::registry::BackendName::Cuda);
+        let gate = Arc::new(HostWord::new(&device).unwrap());
+        let done = Arc::new(HostWord::new(&device).unwrap());
+        let mut builder = DirectGraphBuilder::new(&device).unwrap();
+        let wait = builder.wait_word_deps(Arc::clone(&gate), 1, &[]).unwrap();
+        builder.write_word_deps(Arc::clone(&done), 1, &[wait]).unwrap();
+        let mut graph = builder.instantiate().unwrap();
+        assert_eq!(graph.words(), 2);
+        assert_eq!(graph.nodes(), 0);
+        assert!(graph.is_host_gated());
+        for epoch in [1, 2, 11] {
+            graph.bind_word(0, &gate, epoch).unwrap();
+            graph.bind_word(1, &done, epoch).unwrap();
+            let mut batch = DirectBatch::unobserved(&device, crate::NativeStream::Compute).unwrap();
+            // Even a failed launch may have issued its wait.
+            struct Open<'a>(&'a HostWord, u32);
+            impl Drop for Open<'_> {
+                fn drop(&mut self) { self.0.store(self.1); }
+            }
+            let open = Open(&gate, epoch);
+            batch.replay(&graph).unwrap();
+            let flight = batch.commit_no_sync().unwrap();
+            let before = done.load();
+            drop(open);
+            flight.finish().unwrap();
+            assert!(before < epoch);
+            assert_eq!(done.load(), epoch);
+        }
+        if let Some(record) = record {
+            record.ran();
+        }
+    }
+
     /// Regression test: in explicit-DAG mode (`push_batch_mem_op_deps`), a
     /// `WaitEq` start gate followed by sibling `WAIT(flag)` and `WRITE(flag=1)`
     /// nodes (each depending only on the start gate) must preserve caller-declared
@@ -4145,7 +4859,7 @@ extern "C" __global__ void touch(unsigned int* out, Words words, unsigned int* s
                 service: device,
                 ..
             },
-        )) = crate::test_device()
+        )) = graph_device()
         else {
             return;
         };
@@ -4228,7 +4942,7 @@ extern "C" __global__ void touch(unsigned int* out, Words words, unsigned int* s
                 service: device,
                 ..
             },
-        )) = crate::test_device()
+        )) = graph_device()
         else {
             return;
         };
@@ -4262,5 +4976,122 @@ extern "C" __global__ void touch(unsigned int* out, Words words, unsigned int* s
             graphs.push(graph);
         }
         drop(graphs);
+    }
+
+    #[test]
+    fn dynamic_timeline_validation_accepts_valid_wait_and_signal_rebind() {
+        let slots = [
+            DirectTimelineSlot {
+                word_id: 11,
+                action: DirectTimelineAction::Wait,
+            },
+            DirectTimelineSlot {
+                word_id: 22,
+                action: DirectTimelineAction::Signal,
+            },
+        ];
+        let updates = [
+            DirectTimelineUpdate {
+                word_id: 11,
+                action: DirectTimelineAction::Wait,
+                device_address: 0x1000,
+                value: 1,
+            },
+            DirectTimelineUpdate {
+                word_id: 22,
+                action: DirectTimelineAction::Signal,
+                device_address: 0x2000,
+                value: 1,
+            },
+        ];
+        assert_eq!(validate_direct_timeline_updates(&slots, &updates, true), Ok(()));
+        // Empty graphs with zero timeline slots are valid even without BatchMemOp.
+        assert_eq!(validate_direct_timeline_updates(&[], &[], false), Ok(()));
+    }
+
+    #[test]
+    fn dynamic_timeline_validation_negative_controls_fail_closed() {
+        let slots = [
+            DirectTimelineSlot {
+                word_id: 11,
+                action: DirectTimelineAction::Wait,
+            },
+            DirectTimelineSlot {
+                word_id: 22,
+                action: DirectTimelineAction::Signal,
+            },
+        ];
+        let valid = [
+            DirectTimelineUpdate {
+                word_id: 11,
+                action: DirectTimelineAction::Wait,
+                device_address: 0x1000,
+                value: 7,
+            },
+            DirectTimelineUpdate {
+                word_id: 22,
+                action: DirectTimelineAction::Signal,
+                device_address: 0x2000,
+                value: 7,
+            },
+        ];
+
+        // 1. Driver lacks BatchMemOp support.
+        assert_eq!(
+            validate_direct_timeline_updates(&slots, &valid, false),
+            Err(DirectTimelineBindError::UnsupportedBatchMemOp)
+        );
+
+        // 2. Mismatched timeline count (too few / too many).
+        assert_eq!(
+            validate_direct_timeline_updates(&slots, &valid[..1], true),
+            Err(DirectTimelineBindError::CountMismatch {
+                expected: 2,
+                actual: 1,
+            })
+        );
+        assert_eq!(
+            validate_direct_timeline_updates(&slots, &[], true),
+            Err(DirectTimelineBindError::CountMismatch {
+                expected: 2,
+                actual: 0,
+            })
+        );
+
+        // 3. Missing (null) signal address.
+        let mut null_signal = valid;
+        null_signal[1].device_address = 0;
+        assert_eq!(
+            validate_direct_timeline_updates(&slots, &null_signal, true),
+            Err(DirectTimelineBindError::MissingDeviceAddress {
+                index: 1,
+                action: DirectTimelineAction::Signal,
+            })
+        );
+
+        // 4. Out-of-order / swapped handle IDs.
+        let mut swapped_handles = valid;
+        swapped_handles[0].word_id = 22;
+        swapped_handles[1].word_id = 11;
+        assert_eq!(
+            validate_direct_timeline_updates(&slots, &swapped_handles, true),
+            Err(DirectTimelineBindError::HandleMismatch {
+                index: 0,
+                expected_word_id: 11,
+                actual_word_id: 22,
+            })
+        );
+
+        // 5. Swapped Wait vs Signal action.
+        let mut swapped_actions = valid;
+        swapped_actions[0].action = DirectTimelineAction::Signal;
+        assert_eq!(
+            validate_direct_timeline_updates(&slots, &swapped_actions, true),
+            Err(DirectTimelineBindError::ActionMismatch {
+                index: 0,
+                expected: DirectTimelineAction::Wait,
+                actual: DirectTimelineAction::Signal,
+            })
+        );
     }
 }

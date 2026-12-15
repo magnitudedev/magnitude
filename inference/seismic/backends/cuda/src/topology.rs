@@ -3,7 +3,7 @@
 
 use seismic_lang::registry::BackendName;
 use seismic_topology::{
-    CudaMemory, CudaPeerReport, CudaReport, Diagnostic, DiagnosticSource, HostNode, HostReads,
+    CudaCapacity, CudaMemory, CudaPeerReport, CudaReport, Diagnostic, DiagnosticSource, HostNode, HostReads,
     KindMemory, KindReport, PciLocation, Reach,
 };
 
@@ -102,11 +102,9 @@ pub fn describe(diagnostics: &mut Vec<Diagnostic>) -> Vec<(CudaReport, Option<Pc
             descriptor.memory_is_host(),
             &admission,
             uuid,
-            || {
-                crate::open::usable_memory_report(ordinal, uuid)
-                    .map_err(|error| error.to_string())
-            },
-            |message| diagnostics.push(diagnostic(format!("device ordinal {ordinal}: {message}"))),
+            || crate::open::memory_capacity(ordinal, uuid, |message| {
+                diagnostics.push(diagnostic(format!("device ordinal {ordinal}: {message}")));
+            }).map_err(|error| error.to_string()),
         );
         let peers = driver
             .as_deref()
@@ -117,13 +115,17 @@ pub fn describe(diagnostics: &mut Vec<Diagnostic>) -> Vec<(CudaReport, Option<Pc
                 uuid,
                 luid: descriptor.luid,
                 name: descriptor.name.clone(),
+                compute_capability: (
+                    descriptor.compute_capability.major as u16,
+                    descriptor.compute_capability.minor as u16,
+                ),
                 driver: format!("cuda driver {}", descriptor.driver_api),
                 admission,
                 total: descriptor.total_memory_bytes,
                 max_allocation: crate::max_allocation_bytes(descriptor.total_memory_bytes),
                 allocation_granularity: descriptor.allocation_granularity,
                 integrated: descriptor.integrated,
-                prefers_direct_prefill: descriptor.prefers_direct_prefill(),
+                graph_replay_policy: descriptor.graph_replay_policy(),
                 l2: (descriptor.l2_cache_bytes > 0).then_some(descriptor.l2_cache_bytes),
                 host_node: HostNode::Any,
                 memory,
@@ -212,119 +214,59 @@ fn cuda_memory(
     memory_is_host: bool,
     admission: &Result<(), String>,
     uuid: [u8; 16],
-    read_usable: impl FnOnce() -> Result<(u64, Option<String>), String>,
-    mut on_warning: impl FnMut(String),
+    read: impl FnOnce() -> Result<CudaCapacity, String>,
 ) -> CudaMemory {
     if memory_is_host {
         return CudaMemory::Host;
     }
-    let usable = match admission {
-        Ok(()) => usable_at_first_read(uuid, read_usable).map(|(bytes, warning)| {
-            if let Some(message) = warning {
-                on_warning(message);
-            }
-            bytes
-        }),
-        Err(reason) => Err(reason.clone()),
-    };
-    CudaMemory::Own { usable }
+    let capacity = admission.clone().and_then(|()| first_context_capacity(uuid, read));
+    CudaMemory::Own { capacity }
 }
 
-/// The memory a discrete CUDA device lets this process use, as the driver
-/// reports it once this process first creates the device's context
-/// (`crate::usable_memory_bytes`), read once per process and
-/// device: the first read precedes any allocation of this process, so a
-/// later discovery (a refresh, or another inventory) keeps it rather than
-/// reading the process's own holdings. A failed read is not kept.
-fn usable_at_first_read(
+/// Reuse only an actual isolated first-context observation. Physical
+/// ceilings remain useful live, but a transient query failure must never
+/// freeze a missing context charge for the rest of the process.
+fn first_context_capacity(
     uuid: [u8; 16],
-    read: impl FnOnce() -> Result<(u64, Option<String>), String>,
-) -> Result<(u64, Option<String>), String> {
-    static USABLE: OnceLock<Mutex<HashMap<[u8; 16], (u64, Option<String>)>>> = OnceLock::new();
+    read: impl FnOnce() -> Result<CudaCapacity, String>,
+) -> Result<CudaCapacity, String> {
+    static USABLE: OnceLock<Mutex<HashMap<[u8; 16], u64>>> = OnceLock::new();
     let mut usable = USABLE
         .get_or_init(Mutex::default)
         .lock()
         .expect("the usable-memory registry lock is never poisoned");
-    if let Some(entry) = usable.get(&uuid) {
-        return Ok(entry.clone());
+    if let Some(&bytes) = usable.get(&uuid) {
+        return Ok(CudaCapacity::ContextAdjusted(bytes));
     }
-    let entry = read()?;
-    usable.insert(uuid, entry.clone());
-    Ok(entry)
+    let capacity = read()?;
+    if let CudaCapacity::ContextAdjusted(bytes) = capacity {
+        usable.insert(uuid, bytes);
+    }
+    Ok(capacity)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{cuda_memory, usable_at_first_read};
-    use seismic_topology::CudaMemory;
+    use super::{cuda_memory, first_context_capacity, CudaCapacity, CudaMemory};
 
-    /// An unadmitted device (for example pre-sm_80) never creates a CUDA
-    /// context during discovery.
     #[test]
     fn unadmitted_device_skips_usable_memory_read() {
-        let mut probed = false;
-        let reason = "compute capability 6.1 is below 8.0".to_owned();
-        let memory = cuda_memory(
-            false,
-            &Err(reason.clone()),
-            [0x5a; 16],
-            || {
-                probed = true;
-                Ok((8 << 30, None))
-            },
-            |_| panic!("unexpected warning"),
-        );
-        assert!(!probed, "unadmitted device must not create a CUDA context");
-        assert!(matches!(memory, CudaMemory::Own { usable: Err(ref err) } if err == &reason));
+        let reason = "not admitted".to_owned();
+        let memory = cuda_memory(false, &Err(reason.clone()), [0x5a; 16], || panic!());
+        assert!(matches!(memory, CudaMemory::Own { capacity: Err(err) } if err == reason));
+        assert!(matches!(cuda_memory(true, &Ok(()), [0x5b; 16], || panic!()), CudaMemory::Host));
     }
 
-    /// An admitted discrete device reads usable memory once and forwards
-    /// warnings; a host-memory device does not read usable memory.
-    #[test]
-    fn admitted_discrete_device_reads_usable_memory_and_host_memory_skips_it() {
-        let mut probed = false;
-        assert!(matches!(
-            cuda_memory(
-                true,
-                &Ok(()),
-                [0x5b; 16],
-                || {
-                    probed = true;
-                    Ok((8 << 30, None))
-                },
-                |_| {},
-            ),
-            CudaMemory::Host
-        ));
-        assert!(!probed);
-
-        let mut warnings = Vec::new();
-        let memory = cuda_memory(
-            false,
-            &Ok(()),
-            [0x5c; 16],
-            || Ok((12 << 30, Some("clamped".to_owned()))),
-            |warning| warnings.push(warning),
-        );
-        assert!(matches!(memory, CudaMemory::Own { usable: Ok(bytes) } if bytes == 12 << 30));
-        assert_eq!(warnings, ["clamped"]);
-    }
-
-    /// The first successful read stands for the process; after a failure it
-    /// is read again.
     #[test]
     fn usable_memory_is_kept_for_the_process_and_a_failure_is_not() {
         let uuid = [0xa5; 16];
-        let busy = || Err("busy".to_owned());
-        assert_eq!(usable_at_first_read(uuid, busy), Err("busy".to_owned()));
-        assert_eq!(
-            usable_at_first_read(uuid, || Ok((6 << 30, None))),
-            Ok((6 << 30, None))
-        );
-        assert_eq!(
-            usable_at_first_read(uuid, || Ok((1 << 30, None))),
-            Ok((6 << 30, None))
-        );
+        assert_eq!(first_context_capacity(uuid, || Err("busy".into())), Err("busy".into()));
+        for capacity in [CudaCapacity::DriverTotal(8 << 30), CudaCapacity::NvmlPhysical(7 << 30),
+                         CudaCapacity::ContextAdjusted(6 << 30)] {
+            let memory = cuda_memory(false, &Ok(()), uuid, || Ok(capacity));
+            assert!(matches!(memory, CudaMemory::Own { capacity: Ok(observed) } if observed == capacity));
+        }
+        assert_eq!(first_context_capacity(uuid, || panic!()), Ok(CudaCapacity::ContextAdjusted(6 << 30)));
     }
 
     /// The recorded fixtures' CUDA kinds are the ones this backend declares.

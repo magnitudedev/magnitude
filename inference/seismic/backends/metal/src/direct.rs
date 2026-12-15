@@ -13,10 +13,10 @@ use objc2_metal::{
     MTLCounterDontSample, MTLCounterSampleBuffer, MTLCounterSampleBufferDescriptor, MTLDevice,
     MTLDispatchType, MTLEvent, MTLResourceUsage, MTLSharedEvent, MTLSize, MTLStorageMode,
 };
-use seismic_compiler::direct_launch::{
+use seismic_native_target::direct_launch::{
     DirectLaunchContract, DirectLaunchRequest, LaunchGrid, ValidatedLaunch, WorkgroupContract,
 };
-use seismic_compiler::errors::ExecutionError;
+use seismic_native_target::errors::ExecutionError;
 
 /// Metal's `setBytes` limit, which bounds a direct entry's argument words.
 pub const DIRECT_WORD_BYTES_LIMIT: usize = 4096;
@@ -48,6 +48,51 @@ impl DirectPipeline {
     /// Threadgroup memory the compiled function declares statically.
     pub fn static_threadgroup_bytes(&self) -> u64 {
         self.state.staticThreadgroupMemoryLength() as u64
+    }
+}
+
+/// Concrete Metal `[[buffer(N)]]` slot assignment for a [`DirectLaunch`].
+///
+/// Derived once from the launch's actual bindings and shared between
+/// validation (`DirectBatch::encode`) and encoding (`encode_launch`):
+/// - `buffers[0..n]` occupy slots `0..n`.
+/// - `words` occupies slot `n` iff `!words.is_empty()` or `scalar_results.is_some()`
+///   (native Metal fixes `SEISMIC_BUFFER_SCALAR_RESULTS` at `n + 1`).
+/// - `scalar_results` occupies slot `n + 1` iff `scalar_results.is_some()`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DirectBufferLayout {
+    words_slot: Option<usize>,
+    scalar_results_slot: Option<usize>,
+    occupied_slots: usize,
+}
+
+impl DirectBufferLayout {
+    fn from_launch(
+        buffer_count: usize,
+        has_words: bool,
+        has_scalar_results: bool,
+    ) -> Result<Self, ExecutionError> {
+        let (words_slot, scalar_results_slot, occupied_slots) = if has_scalar_results {
+            let scalar_slot = buffer_count.checked_add(1).ok_or_else(|| {
+                ExecutionError::SubmissionFailed("native buffer slot count overflowed".into())
+            })?;
+            let occupied = scalar_slot.checked_add(1).ok_or_else(|| {
+                ExecutionError::SubmissionFailed("native buffer slot count overflowed".into())
+            })?;
+            (Some(buffer_count), Some(scalar_slot), occupied)
+        } else if has_words {
+            let occupied = buffer_count.checked_add(1).ok_or_else(|| {
+                ExecutionError::SubmissionFailed("native buffer slot count overflowed".into())
+            })?;
+            (Some(buffer_count), None, occupied)
+        } else {
+            (None, None, buffer_count)
+        };
+        Ok(Self {
+            words_slot,
+            scalar_results_slot,
+            occupied_slots,
+        })
     }
 }
 
@@ -541,38 +586,50 @@ impl LaunchTimestamps {
     }
 }
 
-/// Encoder state shared by grouped production batches (observed or not): a
-/// command buffer keeps one [`MTLDispatchType::Concurrent`] compute encoder
-/// open across consecutive launch groups ([`DirectBatch::group`]), separating
-/// groups with an in-encoder `memoryBarrierWithScope(MTLBarrierScope::Buffers)`
-/// instead of ending and reopening a compute encoder at every group boundary.
-/// Keeping one concurrent encoder eliminates per-group compute-pass teardown
-/// and kickoff bubbles (especially costly on Apple7/M1 GPUs where ~500
-/// encoders/step add ~7 ms/step) while still letting launches inside a group
-/// overlap concurrently and keeping every encoder in a command buffer on one
-/// dispatch type: on AGX (`AGXMetalG16X`, macOS 15.7), mixing `Serial` and
-/// `Concurrent` encoders in one command buffer around indirect dispatches
-/// writes or reads address 0 inside the driver and kills the process
-/// (2026-11-17). `open` is ended only at event boundaries (`wait_event`,
-/// `signal_event`) or batch completion.
+/// Encoder state shared by grouped production batches (observed or not): all
+/// consecutive groups of launches ([`DirectBatch::group`]) stay inside ONE
+/// [`MTLDispatchType::Concurrent`] compute encoder, separated by an in-encoder
+/// `memoryBarrierWithScope(MTLBarrierScope::Buffers)` instead of ending and
+/// reopening a fresh encoder on every sequential dependency level. Keeping
+/// every compute encoder in a command buffer [`MTLDispatchType::Concurrent`]
+/// also avoids mixing `Serial` and `Concurrent` encoders in one command buffer:
+/// on AGX (`AGXMetalG16X`, macOS 15.7), an indirect dispatch in an encoder of
+/// one dispatch type after an encoder of the other writes or reads address 0
+/// inside the driver and kills the process, whereas encoders of one type
+/// throughout a command buffer run any order of direct and indirect dispatches
+/// without cutting command buffers (2026-11-17). `open` is `None` initially and
+/// after an encoder-breaking boundary (event wait/signal, command-buffer cut,
+/// commit, abandon, drop), until the next launch opens a concurrent encoder.
 struct GroupedState {
     open: Option<Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>>,
     /// Whether at least one launch has been encoded into `open` since it
     /// opened or since the last buffer memory barrier.
     dirty: bool,
-    /// Whether the next launch in `open` must be preceded by a buffer memory
-    /// barrier (set at `group()` boundaries after `dirty` launches).
-    barrier: bool,
-    /// Whether a buffer memory barrier has already been issued in the current
-    /// group before an indirect dispatch (for AGX indirect-buffer visibility
-    /// when a newly opened encoder starts with an indirect dispatch after a
-    /// prior encoder).
+    /// Whether a [`Self::group`] boundary occurred after `dirty` launches
+    /// while `open` is active, so the next launch in `open` must be preceded
+    /// by a buffer memory barrier.
+    pending_barrier: bool,
+    /// Whether the current group inside `open` has already issued a buffer
+    /// memory barrier before an indirect dispatch.
     indirect_barrier: bool,
+    /// Dynamic threadgroup memory length currently bound at index 0 on `open`
+    /// (`0` when unbound or closed).
+    bound_tg_bytes: u64,
+    #[cfg(test)]
+    encoder_opens: usize,
 }
 
 impl GroupedState {
     fn new() -> Self {
-        Self { open: None, dirty: false, barrier: false, indirect_barrier: false }
+        Self {
+            open: None,
+            dirty: false,
+            pending_barrier: false,
+            indirect_barrier: false,
+            bound_tg_bytes: 0,
+            #[cfg(test)]
+            encoder_opens: 0,
+        }
     }
 
     fn end_open(&mut self) {
@@ -580,13 +637,14 @@ impl GroupedState {
             crate::pooled(|| encoder.endEncoding());
         }
         self.dirty = false;
-        self.barrier = false;
+        self.pending_barrier = false;
         self.indirect_barrier = false;
+        self.bound_tg_bytes = 0;
     }
 
     fn group(&mut self, _launches: usize) {
         if self.dirty {
-            self.barrier = true;
+            self.pending_barrier = true;
             self.indirect_barrier = false;
         }
     }
@@ -594,6 +652,7 @@ impl GroupedState {
     fn encoder(
         &mut self,
         indirect: bool,
+        threadgroup_bytes: u64,
         open: impl FnOnce(
             MTLDispatchType,
         ) -> Result<
@@ -601,29 +660,46 @@ impl GroupedState {
             ExecutionError,
         >,
     ) -> Result<&ProtocolObject<dyn MTLComputeCommandEncoder>, ExecutionError> {
+        // When a reused encoder already has a nonzero dynamic threadgroup
+        // memory binding at index 0 and the next dispatch requires `0` bytes,
+        // `set_threadgroup_memory_length` skips binding `0` so the stale
+        // length would stay active on the encoder. End and reopen a fresh
+        // concurrent encoder ONLY on this rare `nonzero -> zero` transition.
+        if self.open.is_some() && self.bound_tg_bytes > 0 && threadgroup_bytes == 0 {
+            self.end_open();
+        }
         if self.open.is_none() {
             let encoder = open(MTLDispatchType::Concurrent)?;
             self.open = Some(encoder);
             self.dirty = false;
-            self.barrier = false;
+            self.pending_barrier = false;
             self.indirect_barrier = false;
+            self.bound_tg_bytes = 0;
+            #[cfg(test)]
+            {
+                self.encoder_opens += 1;
+            }
         }
         let encoder = self.open.as_ref().expect("grouped encoder is open");
-        if self.barrier || (indirect && !self.indirect_barrier) {
-            // Between groups, a buffer barrier orders all prior buffer writes
-            // (including GPU-address-table and indirect-grid writes) before the
-            // new group starts, without closing and reopening the compute pass.
+        if self.pending_barrier || (indirect && !self.indirect_barrier) {
+            // A group boundary requires a buffer barrier before the next
+            // group's first launch (direct or indirect), which also makes all
+            // prior writes (including indirect dispatch argument buffers)
+            // visible to every launch in the new group without serializing
+            // launches inside the group against each other.
+            //
             // On AGX (observed on M2 Pro and M4 Max), `useResource` on the
             // ordering buffer alone does not make prior-encoder buffer writes
-            // visible to `dispatchThreadgroupsWithIndirectBuffer` in a newly
-            // opened concurrent encoder when the kernel only uses
+            // visible to `dispatchThreadgroupsWithIndirectBuffer` in a fresh
+            // concurrent encoder when the kernel only uses
             // `[[thread_position_in_grid]]` (the dispatch silently runs zero
-            // threads), so a fresh encoder whose first group contains an
-            // indirect dispatch also issues one buffer barrier before it.
+            // threads), so a fresh encoder's first indirect launch also needs
+            // one buffer barrier.
             crate::pooled(|| encoder.memoryBarrierWithScope(MTLBarrierScope::Buffers));
-            self.barrier = false;
+            self.pending_barrier = false;
             self.indirect_barrier = true;
         }
+        self.bound_tg_bytes = threadgroup_bytes;
         self.dirty = true;
         Ok(&**encoder)
     }
@@ -1070,11 +1146,11 @@ impl DirectBatch {
 
     /// The next `launches` launches (those that do device work) form a
     /// group: none depends on another, and every launch encoded before them
-    /// completes before any of them starts. Each group runs in a concurrent
-    /// compute encoder of its own, ordered after the previous one by
-    /// [`ordered`], so every encoder in a command buffer shares one dispatch
-    /// type and indirect dispatches never cut command buffers. A timed
-    /// batch's launches each have an encoder of their own already.
+    /// completes before any of them starts. Consecutive groups stay inside one
+    /// concurrent compute encoder separated by an in-encoder buffer memory
+    /// barrier, so every encoder in a command buffer shares one dispatch type
+    /// and indirect dispatches never cut command buffers. A timed batch's
+    /// launches each have an encoder of their own already.
     pub fn group(&mut self, launches: usize) {
         if let Some(grouped) = self.mode.grouped_mut() {
             grouped.group(launches);
@@ -1142,11 +1218,13 @@ impl DirectBatch {
             },
             max_param_bytes: Some(DIRECT_WORD_BYTES_LIMIT as u64),
         };
-        let buffer_slots = launch.buffers.len().checked_add(2).ok_or_else(|| {
-            ExecutionError::SubmissionFailed("native buffer slot count overflowed".into())
-        })?;
+        let layout = DirectBufferLayout::from_launch(
+            launch.buffers.len(),
+            !launch.words.is_empty(),
+            launch.scalar_results.is_some(),
+        )?;
         let request = DirectLaunchRequest {
-            buffer_slots,
+            buffer_slots: layout.occupied_slots,
             grid: match launch.grid {
                 Some(_) => LaunchGrid::Indirect,
                 None => LaunchGrid::Direct(launch.threadgroups),
@@ -1170,25 +1248,33 @@ impl DirectBatch {
         let device = &self.device;
         match &mut self.mode {
             BatchMode::Grouped(grouped) => {
-                let encoder = grouped.encoder(launch.grid.is_some(), |dispatch| {
-                    open_compute_encoder(
-                        device,
-                        command,
-                        crate::device::EncoderKind::Dispatch(dispatch),
-                    )
-                })?;
-                crate::pooled(|| encode_launch(encoder, launch));
+                let encoder = grouped.encoder(
+                    launch.grid.is_some(),
+                    launch.threadgroup_bytes,
+                    |dispatch| {
+                        open_compute_encoder(
+                            device,
+                            command,
+                            crate::device::EncoderKind::Dispatch(dispatch),
+                        )
+                    },
+                )?;
+                crate::pooled(|| encode_launch(encoder, launch, layout));
             }
             BatchMode::Observed { grouped, timestamps, span, recording } => {
-                let encoder = grouped.encoder(launch.grid.is_some(), |dispatch| {
-                    let held_spans = recording
-                        .committed
-                        .iter()
-                        .filter(|record| record.samples.is_some())
-                        .count();
-                    observed_encoder(device, command, dispatch, *timestamps, span, held_spans)
-                })?;
-                crate::pooled(|| encode_launch(encoder, launch));
+                let encoder = grouped.encoder(
+                    launch.grid.is_some(),
+                    launch.threadgroup_bytes,
+                    |dispatch| {
+                        let held_spans = recording
+                            .committed
+                            .iter()
+                            .filter(|record| record.samples.is_some())
+                            .count();
+                        observed_encoder(device, command, dispatch, *timestamps, span, held_spans)
+                    },
+                )?;
+                crate::pooled(|| encode_launch(encoder, launch, layout));
             }
             BatchMode::Timed { timing, lease, gates, encoded, .. } => {
                 let LaunchTiming { timestamps, parts, launches, .. } = &mut **timing;
@@ -1219,7 +1305,7 @@ impl DirectBatch {
                             )
                         })?;
                     ordered(device, &encoder);
-                    encode_launch(&encoder, launch);
+                    encode_launch(&encoder, launch, layout);
                     encoder.endEncoding();
                     Ok::<_, ExecutionError>(())
                 })?;
@@ -1274,28 +1360,37 @@ impl DirectBatch {
 fn encode_launch(
     encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>,
     launch: &DirectLaunch<'_>,
+    layout: DirectBufferLayout,
 ) {
     encoder.setComputePipelineState(&launch.pipeline.state);
     for (index, (buffer, offset)) in launch.buffers.iter().enumerate() {
         unsafe { encoder.setBuffer_offset_atIndex(Some(buffer.raw()), *offset as usize, index) }
     }
-    let zero = 0u8;
-    let words = if launch.words.is_empty() {
-        std::slice::from_ref(&zero)
-    } else {
-        launch.words
-    };
-    unsafe {
-        encoder.setBytes_length_atIndex(
-            std::ptr::NonNull::from(&words[0]).cast(),
-            words.len(),
-            launch.buffers.len(),
-        );
-        encoder.setBuffer_offset_atIndex(
-            launch.scalar_results.map(|(buffer, _)| buffer.raw()),
-            launch.scalar_results.map_or(0, |(_, offset)| offset as usize),
-            launch.buffers.len() + 1,
-        );
+    if let Some(words_slot) = layout.words_slot {
+        let zero = 0u8;
+        let words = if launch.words.is_empty() {
+            std::slice::from_ref(&zero)
+        } else {
+            launch.words
+        };
+        unsafe {
+            encoder.setBytes_length_atIndex(
+                std::ptr::NonNull::from(&words[0]).cast(),
+                words.len(),
+                words_slot,
+            );
+        }
+    }
+    if let (Some(scalar_slot), Some((buffer, offset))) =
+        (layout.scalar_results_slot, launch.scalar_results)
+    {
+        unsafe {
+            encoder.setBuffer_offset_atIndex(
+                Some(buffer.raw()),
+                offset as usize,
+                scalar_slot,
+            );
+        }
     }
     unsafe { crate::set_threadgroup_memory_length(encoder, launch.threadgroup_bytes, 0) };
     let threads = MTLSize {
@@ -1719,7 +1814,7 @@ mod tests {
     /// subsequent direct and indirect dispatches.
     #[test]
     fn mixed_groups_with_indirect_dispatches_never_cut_command_buffers() {
-        use seismic_compiler::executable::DeviceService;
+        // DeviceService trait removed; MetalDevice has inherent allocate/write/read methods.
         use seismic_native_target::{ProgramEntry, ProgramSource, Toolchain};
         let Ok(handle) = crate::DeviceHandle::system_default() else {
             return;
@@ -1728,7 +1823,7 @@ mod tests {
         let description =
             crate::profile::open_device(&device, &seismic_native_target::MemoryStore::default())
                 .unwrap();
-        let toolchain = crate::toolchain::MetalToolchain::new(device.clone(), description.device_info());
+        let toolchain = crate::toolchain::MetalToolchain::new(device.clone(), &description);
         let source = ProgramSource {
             text: "#include <metal_stdlib>\nusing namespace metal;\n\
                    kernel void grid(device uint* g [[buffer(0)]], uint i [[thread_position_in_grid]]) \
@@ -1841,7 +1936,6 @@ mod tests {
     /// still resolve a valid GPU timestamp span.
     #[test]
     fn observed_single_encoder_resolves_gpu_span() {
-        use seismic_compiler::executable::DeviceService;
         use seismic_native_target::{ProgramEntry, ProgramSource, Toolchain};
         let Ok(handle) = crate::DeviceHandle::system_default() else {
             return;
@@ -1850,7 +1944,7 @@ mod tests {
         let description =
             crate::profile::open_device(&device, &seismic_native_target::MemoryStore::default())
                 .unwrap();
-        let toolchain = crate::toolchain::MetalToolchain::new(device.clone(), description.device_info());
+        let toolchain = crate::toolchain::MetalToolchain::new(device.clone(), &description);
         let source = ProgramSource {
             text: "#include <metal_stdlib>\nusing namespace metal;\n\
                    kernel void add1(device uint* x [[buffer(0)]], uint i [[thread_position_in_grid]]) \
@@ -1894,5 +1988,491 @@ mod tests {
             let v = u32::from_le_bytes(raw[i * 4..(i + 1) * 4].try_into().unwrap());
             assert_eq!(v, 4, "expected 4 chained increments at index {i}, got {v}");
         }
+    }
+
+    /// Consecutive `group()` calls reuse a single concurrent compute encoder
+    /// with in-encoder buffer barriers instead of ending/reopening an encoder
+    /// per sequential dependency level, while preserving cross-group buffer
+    /// ordering across both direct and indirect dispatches.
+    #[test]
+    fn grouped_batch_reuses_single_encoder_across_groups_and_orders_buffer_writes() {
+        use seismic_native_target::{ProgramEntry, ProgramSource, Toolchain};
+        let Ok(handle) = crate::DeviceHandle::system_default() else {
+            return;
+        };
+        let device = MetalDevice::open(handle, crate::test_support::store()).unwrap();
+        let description =
+            crate::profile::open_device(&device, &seismic_native_target::MemoryStore::default())
+                .unwrap();
+        let toolchain = crate::toolchain::MetalToolchain::new(device.clone(), &description);
+        let source = ProgramSource {
+            text: "#include <metal_stdlib>\nusing namespace metal;\n\
+                   kernel void stage0(device uint* a [[buffer(0)]], device uint* g [[buffer(1)]], uint i [[thread_position_in_grid]]) {\n\
+                       if (i == 0) { a[0] = 41; g[0] = 1; g[1] = 1; g[2] = 1; }\n\
+                   }\n\
+                   kernel void stage1(device const uint* a [[buffer(0)]], device uint* b [[buffer(1)]], uint i [[thread_position_in_grid]]) {\n\
+                       if (i == 0) { b[0] = a[0] + 1; }\n\
+                   }\n\
+                   kernel void stage2(device const uint* b [[buffer(0)]], device uint* c [[buffer(1)]], uint i [[thread_position_in_grid]]) {\n\
+                       if (i == 0) { c[0] = b[0] * 2; }\n\
+                   }\n"
+                .into(),
+            entries: vec![
+                ProgramEntry::named("stage0"),
+                ProgramEntry::named("stage1"),
+                ProgramEntry::named("stage2"),
+            ],
+        };
+        let pipelines = toolchain.compile(&source).unwrap().1;
+        let entry: std::sync::Arc<dyn seismic_memory::entry::Entry> = std::sync::Arc::new(
+            seismic_memory::entry::Tally::unbounded(seismic_topology::StoreIdentity::HostRam),
+        );
+        let buf_a = device.allocate(crate::topology::SHARED_KIND, 16, 16, &entry).unwrap();
+        let buf_b = device.allocate(crate::topology::SHARED_KIND, 16, 16, &entry).unwrap();
+        let buf_c = device.allocate(crate::topology::SHARED_KIND, 16, 16, &entry).unwrap();
+        let grid_buf = device.allocate(crate::topology::SHARED_KIND, 16, 16, &entry).unwrap();
+
+        let encoder_ptr = |batch: &DirectBatch| -> usize {
+            match &batch.mode {
+                BatchMode::Grouped(g) => g
+                    .open
+                    .as_ref()
+                    .map_or(0, |enc| (&**enc as *const ProtocolObject<dyn MTLComputeCommandEncoder>) as *const () as usize),
+                _ => 0,
+            }
+        };
+
+        let mut batch = DirectBatch::new(&device).unwrap();
+        // Group 0: write buf_a = 41 and indirect grid = [1, 1, 1].
+        batch.group(1);
+        batch
+            .encode(&DirectLaunch {
+                pipeline: &pipelines[0],
+                buffers: &[(&buf_a, 0), (&grid_buf, 0)],
+                words: &[],
+                scalar_results: None,
+                threadgroups: [1, 1, 1],
+                grid: None,
+                threads_per_threadgroup: [32, 1, 1],
+                threadgroup_bytes: 0,
+            })
+            .unwrap();
+        let enc0 = encoder_ptr(&batch);
+        assert_ne!(enc0, 0, "group 0 must open a compute encoder");
+
+        // Group 1 (indirect): read buf_a, write buf_b = 42.
+        batch.group(1);
+        batch
+            .encode(&DirectLaunch {
+                pipeline: &pipelines[1],
+                buffers: &[(&buf_a, 0), (&buf_b, 0), (&grid_buf, 0)],
+                words: &[],
+                scalar_results: None,
+                threadgroups: [1, 1, 1],
+                grid: Some((&grid_buf, 0)),
+                threads_per_threadgroup: [32, 1, 1],
+                threadgroup_bytes: 0,
+            })
+            .unwrap();
+        assert_eq!(
+            encoder_ptr(&batch),
+            enc0,
+            "group 1 must reuse the same concurrent compute encoder"
+        );
+
+        // Group 2 (direct): read buf_b, write buf_c = 84.
+        batch.group(1);
+        batch
+            .encode(&DirectLaunch {
+                pipeline: &pipelines[2],
+                buffers: &[(&buf_b, 0), (&buf_c, 0)],
+                words: &[],
+                scalar_results: None,
+                threadgroups: [1, 1, 1],
+                grid: None,
+                threads_per_threadgroup: [32, 1, 1],
+                threadgroup_bytes: 0,
+            })
+            .unwrap();
+        assert_eq!(
+            encoder_ptr(&batch),
+            enc0,
+            "group 2 must reuse the same concurrent compute encoder"
+        );
+
+        let submission = batch.commit();
+        assert_eq!(submission.commands.len(), 1);
+        submission.finish().unwrap();
+
+        let mut out = [0u8; 4];
+        device.read(&buf_c, 0, &mut out).unwrap();
+        assert_eq!(
+            u32::from_le_bytes(out),
+            84,
+            "in-encoder buffer barriers across groups must order direct -> indirect -> direct writes"
+        );
+    }
+
+    #[test]
+    fn grouped_encoder_reopens_on_nonzero_to_zero_threadgroup_memory_transition() {
+        use seismic_native_target::{ProgramEntry, ProgramSource, Toolchain};
+        let Ok(handle) = crate::DeviceHandle::system_default() else {
+            return;
+        };
+        let device = MetalDevice::open(handle, crate::test_support::store()).unwrap();
+        let description =
+            crate::profile::open_device(&device, &seismic_native_target::MemoryStore::default())
+                .unwrap();
+        let toolchain = crate::toolchain::MetalToolchain::new(device.clone(), &description);
+        let source = ProgramSource {
+            text: "#include <metal_stdlib>\nusing namespace metal;\n\
+                   kernel void k_tg(\n\
+                       device uint* out [[buffer(0)]],\n\
+                       threadgroup uint* scratch [[threadgroup(0)]],\n\
+                       uint tid [[thread_position_in_threadgroup]]\n\
+                   ) {\n\
+                       scratch[tid] = tid + 1;\n\
+                       threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+                       if (tid == 0) out[0] = scratch[0] + scratch[1];\n\
+                   }\n\
+                   kernel void k_notg(\n\
+                       device const uint* src [[buffer(0)]],\n\
+                       device uint* dst [[buffer(1)]],\n\
+                       uint tid [[thread_position_in_grid]]\n\
+                   ) {\n\
+                       if (tid == 0) dst[0] = src[0] * 10;\n\
+                   }\n"
+                .into(),
+            entries: vec![ProgramEntry::named("k_tg"), ProgramEntry::named("k_notg")],
+        };
+        let pipelines = toolchain.compile(&source).unwrap().1;
+        let entry: std::sync::Arc<dyn seismic_memory::entry::Entry> = std::sync::Arc::new(
+            seismic_memory::entry::Tally::unbounded(seismic_topology::StoreIdentity::HostRam),
+        );
+        let buf_a = device.allocate(crate::topology::SHARED_KIND, 16, 16, &entry).unwrap();
+        let buf_b = device.allocate(crate::topology::SHARED_KIND, 16, 16, &entry).unwrap();
+        let buf_c = device.allocate(crate::topology::SHARED_KIND, 16, 16, &entry).unwrap();
+
+        let encoder_opens = |batch: &DirectBatch| -> usize {
+            match &batch.mode {
+                BatchMode::Grouped(g) => g.encoder_opens,
+                _ => 0,
+            }
+        };
+
+        let mut batch = DirectBatch::new(&device).unwrap();
+        // 1. Nonzero dynamic TG memory (128 bytes).
+        batch
+            .encode(&DirectLaunch {
+                pipeline: &pipelines[0],
+                buffers: &[(&buf_a, 0)],
+                words: &[],
+                scalar_results: None,
+                threadgroups: [1, 1, 1],
+                grid: None,
+                threads_per_threadgroup: [32, 1, 1],
+                threadgroup_bytes: 128,
+            })
+            .unwrap();
+        assert_eq!(encoder_opens(&batch), 1);
+
+        // 2. Nonzero -> nonzero (256 bytes) reuses the same encoder.
+        batch.group(1);
+        batch
+            .encode(&DirectLaunch {
+                pipeline: &pipelines[0],
+                buffers: &[(&buf_a, 0)],
+                words: &[],
+                scalar_results: None,
+                threadgroups: [1, 1, 1],
+                grid: None,
+                threads_per_threadgroup: [32, 1, 1],
+                threadgroup_bytes: 256,
+            })
+            .unwrap();
+        assert_eq!(
+            encoder_opens(&batch),
+            1,
+            "nonzero -> nonzero TG memory must reuse the encoder"
+        );
+
+        // 3. Nonzero -> zero MUST reopen a fresh encoder so stale TG binding is cleared.
+        batch.group(1);
+        batch
+            .encode(&DirectLaunch {
+                pipeline: &pipelines[1],
+                buffers: &[(&buf_a, 0), (&buf_b, 0)],
+                words: &[],
+                scalar_results: None,
+                threadgroups: [1, 1, 1],
+                grid: None,
+                threads_per_threadgroup: [32, 1, 1],
+                threadgroup_bytes: 0,
+            })
+            .unwrap();
+        assert_eq!(
+            encoder_opens(&batch),
+            2,
+            "nonzero -> zero TG memory transition must reopen a fresh encoder"
+        );
+
+        // 4. Zero -> zero reuses the fresh encoder.
+        batch.group(1);
+        batch
+            .encode(&DirectLaunch {
+                pipeline: &pipelines[1],
+                buffers: &[(&buf_b, 0), (&buf_c, 0)],
+                words: &[],
+                scalar_results: None,
+                threadgroups: [1, 1, 1],
+                grid: None,
+                threads_per_threadgroup: [32, 1, 1],
+                threadgroup_bytes: 0,
+            })
+            .unwrap();
+        assert_eq!(
+            encoder_opens(&batch),
+            2,
+            "zero -> zero must reuse the encoder"
+        );
+
+        let submission = batch.commit();
+        submission.finish().unwrap();
+
+        let mut out = [0u8; 4];
+        device.read(&buf_c, 0, &mut out).unwrap();
+        assert_eq!(
+            u32::from_le_bytes(out),
+            300,
+            "k_tg (1+2=3) -> k_notg (30) -> k_notg (300) must execute cleanly across encoder reopen"
+        );
+    }
+
+    #[test]
+    fn buffer_slot_layout_matches_actual_abi_bindings() {
+        assert_eq!(
+            DirectBufferLayout::from_launch(30, true, false).unwrap(),
+            DirectBufferLayout {
+                words_slot: Some(30),
+                scalar_results_slot: None,
+                occupied_slots: 31,
+            }
+        );
+        assert_eq!(
+            DirectBufferLayout::from_launch(31, false, false).unwrap(),
+            DirectBufferLayout {
+                words_slot: None,
+                scalar_results_slot: None,
+                occupied_slots: 31,
+            }
+        );
+        assert_eq!(
+            DirectBufferLayout::from_launch(31, true, false).unwrap(),
+            DirectBufferLayout {
+                words_slot: Some(31),
+                scalar_results_slot: None,
+                occupied_slots: 32,
+            }
+        );
+        assert_eq!(
+            DirectBufferLayout::from_launch(29, false, true).unwrap(),
+            DirectBufferLayout {
+                words_slot: Some(29),
+                scalar_results_slot: Some(30),
+                occupied_slots: 31,
+            }
+        );
+        assert_eq!(
+            DirectBufferLayout::from_launch(29, true, true).unwrap(),
+            DirectBufferLayout {
+                words_slot: Some(29),
+                scalar_results_slot: Some(30),
+                occupied_slots: 31,
+            }
+        );
+        assert_eq!(
+            DirectBufferLayout::from_launch(30, false, true).unwrap(),
+            DirectBufferLayout {
+                words_slot: Some(30),
+                scalar_results_slot: Some(31),
+                occupied_slots: 32,
+            }
+        );
+    }
+
+    #[test]
+    fn direct_launch_enforces_exact_31_slot_and_4096_byte_word_limits() {
+        use seismic_native_target::{ProgramEntry, ProgramSource, Toolchain};
+        let Ok(handle) = crate::DeviceHandle::system_default() else {
+            return;
+        };
+        let device = MetalDevice::open(handle, crate::test_support::store()).unwrap();
+        let description =
+            crate::profile::open_device(&device, &seismic_native_target::MemoryStore::default())
+                .unwrap();
+        let toolchain = crate::toolchain::MetalToolchain::new(device.clone(), &description);
+
+        let params_30: String = (0..30)
+            .map(|i| format!("device uint* b{i} [[buffer({i})]]"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let params_31: String = (0..31)
+            .map(|i| format!("device uint* b{i} [[buffer({i})]]"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let params_29: String = (0..29)
+            .map(|i| format!("device uint* b{i} [[buffer({i})]]"))
+            .collect::<Vec<_>>()
+            .join(", ");
+
+        let source = ProgramSource {
+            text: format!(
+                "#include <metal_stdlib>\nusing namespace metal;\n\
+                 kernel void k_30_plus_words({params_30}, constant ulong* words [[buffer(30)]], uint tid [[thread_position_in_grid]]) {{\n\
+                     if (tid == 0) b29[0] = uint(words[0]) + 7;\n\
+                 }}\n\
+                 kernel void k_31_no_words({params_31}, uint tid [[thread_position_in_grid]]) {{\n\
+                     if (tid == 0) b30[0] = 1234;\n\
+                 }}\n\
+                 kernel void k_29_plus_scalars({params_29}, constant ulong* words [[buffer(29)]], device ulong* scalars [[buffer(30)]], uint tid [[thread_position_in_grid]]) {{\n\
+                     if (tid == 0) scalars[0] = words[0] + 99;\n\
+                 }}\n"
+            ),
+            entries: vec![
+                ProgramEntry::named("k_30_plus_words"),
+                ProgramEntry::named("k_31_no_words"),
+                ProgramEntry::named("k_29_plus_scalars"),
+            ],
+        };
+        let pipelines = toolchain.compile(&source).unwrap().1;
+        let entry: std::sync::Arc<dyn seismic_memory::entry::Entry> = std::sync::Arc::new(
+            seismic_memory::entry::Tally::unbounded(seismic_topology::StoreIdentity::HostRam),
+        );
+        let dummy = device.allocate(crate::topology::SHARED_KIND, 16, 16, &entry).unwrap();
+        let out_30 = device.allocate(crate::topology::SHARED_KIND, 16, 16, &entry).unwrap();
+        let out_31 = device.allocate(crate::topology::SHARED_KIND, 16, 16, &entry).unwrap();
+        let scalars = device.allocate(crate::topology::SHARED_KIND, 16, 16, &entry).unwrap();
+
+        // 1. 30 buffers + words (31 <= 31) succeeds, including at exact 4096 B words.
+        let mut bufs_30: Vec<(&MetalBuffer, u64)> = vec![(&dummy, 0); 29];
+        bufs_30.push((&out_30, 0));
+        let mut words_4096 = vec![0u8; DIRECT_WORD_BYTES_LIMIT];
+        words_4096[0..8].copy_from_slice(&42u64.to_le_bytes());
+
+        // 2. 31 buffers + 0 words + no scalar_results (31 <= 31) succeeds.
+        let mut bufs_31: Vec<(&MetalBuffer, u64)> = vec![(&dummy, 0); 30];
+        bufs_31.push((&out_31, 0));
+
+        // 3. 29 buffers + words + scalar_results (31 <= 31) succeeds.
+        let bufs_29: Vec<(&MetalBuffer, u64)> = vec![(&dummy, 0); 29];
+        let words_8 = 100u64.to_le_bytes();
+
+        let mut batch = DirectBatch::new(&device).unwrap();
+        batch
+            .encode(&DirectLaunch {
+                pipeline: &pipelines[0],
+                buffers: &bufs_30,
+                words: &words_4096,
+                scalar_results: None,
+                threadgroups: [1, 1, 1],
+                grid: None,
+                threads_per_threadgroup: [32, 1, 1],
+                threadgroup_bytes: 0,
+            })
+            .expect("30 buffers + 4096B words (31 slots) must succeed");
+        batch
+            .encode(&DirectLaunch {
+                pipeline: &pipelines[1],
+                buffers: &bufs_31,
+                words: &[],
+                scalar_results: None,
+                threadgroups: [1, 1, 1],
+                grid: None,
+                threads_per_threadgroup: [32, 1, 1],
+                threadgroup_bytes: 0,
+            })
+            .expect("31 buffers + 0 words + no scalar_results (31 slots) must succeed");
+        batch
+            .encode(&DirectLaunch {
+                pipeline: &pipelines[2],
+                buffers: &bufs_29,
+                words: &words_8,
+                scalar_results: Some((&scalars, 0)),
+                threadgroups: [1, 1, 1],
+                grid: None,
+                threads_per_threadgroup: [32, 1, 1],
+                threadgroup_bytes: 0,
+            })
+            .expect("29 buffers + words + scalar_results (31 slots) must succeed");
+
+        // 4. 31 buffers + words (32 > 31) fails closed.
+        let err_slots = batch
+            .encode(&DirectLaunch {
+                pipeline: &pipelines[1],
+                buffers: &bufs_31,
+                words: &words_8,
+                scalar_results: None,
+                threadgroups: [1, 1, 1],
+                grid: None,
+                threads_per_threadgroup: [32, 1, 1],
+                threadgroup_bytes: 0,
+            })
+            .expect_err("31 buffers + words (32 slots) must fail closed");
+        assert!(
+            matches!(err_slots, ExecutionError::SubmissionFailed(ref m) if m.contains("32") && m.contains("31")),
+            "unexpected error for 32 buffer slots: {err_slots:?}"
+        );
+
+        // 5. 30 buffers + scalar_results (32 > 31) fails closed.
+        let err_scalar_slots = batch
+            .encode(&DirectLaunch {
+                pipeline: &pipelines[0],
+                buffers: &bufs_30,
+                words: &[],
+                scalar_results: Some((&scalars, 0)),
+                threadgroups: [1, 1, 1],
+                grid: None,
+                threads_per_threadgroup: [32, 1, 1],
+                threadgroup_bytes: 0,
+            })
+            .expect_err("30 buffers + scalar_results (32 slots) must fail closed");
+        assert!(
+            matches!(err_scalar_slots, ExecutionError::SubmissionFailed(ref m) if m.contains("32") && m.contains("31")),
+            "unexpected error for 30 buffers + scalar_results: {err_scalar_slots:?}"
+        );
+
+        // 6. > 4096 B words fails closed.
+        let words_over = vec![0u8; DIRECT_WORD_BYTES_LIMIT + 8];
+        let err_words = batch
+            .encode(&DirectLaunch {
+                pipeline: &pipelines[0],
+                buffers: &bufs_30,
+                words: &words_over,
+                scalar_results: None,
+                threadgroups: [1, 1, 1],
+                grid: None,
+                threads_per_threadgroup: [32, 1, 1],
+                threadgroup_bytes: 0,
+            })
+            .expect_err("> 4096 B words must fail closed");
+        assert!(
+            matches!(err_words, ExecutionError::SubmissionFailed(ref m) if m.contains("4104") && m.contains("4096")),
+            "unexpected error for > 4096 B words: {err_words:?}"
+        );
+
+        let submission = batch.commit();
+        submission.finish().unwrap();
+
+        let mut v30 = [0u8; 4];
+        device.read(&out_30, 0, &mut v30).unwrap();
+        assert_eq!(u32::from_le_bytes(v30), 49);
+
+        let mut v31 = [0u8; 4];
+        device.read(&out_31, 0, &mut v31).unwrap();
+        assert_eq!(u32::from_le_bytes(v31), 1234);
+
+        let mut vs = [0u8; 8];
+        device.read(&scalars, 0, &mut vs).unwrap();
+        assert_eq!(u64::from_le_bytes(vs), 199);
     }
 }

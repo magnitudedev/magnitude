@@ -5,16 +5,16 @@
 //! Reuses `seismic-cuda`'s single loaded [`Driver`], primary [`Context`]
 //! retention, and `changing_memory` deadlock-avoidance gate.
 
-pub use crate::driver::DriverError;
+pub use crate::driver::{CollectiveIssue, CollectiveIssueOrder, DriverError};
 use crate::driver::{
     BatchMemOpNodeParams, Context, Driver, Handle, KernelNodeParams, Memcpy3DParams, StreamMemOp,
     WordOperation,
 };
+use seismic_memory::entry::{Change, Charge, Entry, Wiring};
+use std::borrow::Borrow;
 use std::ffi::{c_int, c_uint, c_void, CString};
 use std::sync::{Arc, Mutex};
 
-/// `CU_STREAM_NON_BLOCKING`.
-const CU_STREAM_NON_BLOCKING: c_uint = 1;
 /// `CU_EVENT_BLOCKING_SYNC`.
 const CU_EVENT_BLOCKING_SYNC: c_uint = 1;
 /// `CU_EVENT_DISABLE_TIMING`.
@@ -60,6 +60,7 @@ enum PortableMappedBacking {
 /// registration over the same physical pages keeps every stream/graph memory
 /// operation context-local by construction.
 struct PeerMappedView {
+    charge: Arc<Charge>,
     raw_ctx: usize,
     dev_ptr: u64,
     view: Option<seismic_memory::SharedHostView>,
@@ -80,7 +81,7 @@ impl Drop for PeerMappedView {
                 let Ok(_current) = context.enter() else {
                     return false;
                 };
-                let _changing = context.changing_memory();
+                let Ok(_changing) = context.changing_memory() else { return false };
                 unsafe {
                     driver
                         .check((driver.host_unregister)(host.cast()), "peer host unregister")
@@ -93,6 +94,7 @@ impl Drop for PeerMappedView {
         );
         if !unmapped {
             if let Some(retained) = view.take() {
+                std::mem::forget(self.charge.clone());
                 retained.quarantine();
             }
         }
@@ -158,21 +160,185 @@ impl BatchOpKind {
     }
 }
 
-/// Retained primary CUDA context for one device ordinal, suitable for
-/// cross-device collective coordination.
 /// RAII guard keeping a [`PeerContext`] current on the calling thread until
-/// dropped, eliminating redundant `cuCtxSetCurrent` round-trips across batched
-/// calls on one rank.
-pub struct PeerContextGuard<'a>(#[allow(dead_code)] crate::driver::Current<'a>);
+/// dropped, eliminating redundant `cuCtxGetCurrent` / `cuCtxSetCurrent`
+/// round-trips across batched calls and multi-rank visits.
+///
+/// The guard is `!Send` and `!Sync` (via [`crate::driver::Current`]), and
+/// restores the caller's original context on every exit, including errors.
+pub struct PeerContextGuard<'a> {
+    context: &'a Context,
+    current: crate::driver::Current<'a>,
+}
+
+impl<'a> PeerContextGuard<'a> {
+    /// Switch the calling thread's current CUDA context directly to `next`
+    /// without re-querying `cuCtxGetCurrent` or restoring the caller's
+    /// original context in between.
+    pub fn switch_to(&mut self, next: &'a PeerContext) -> Result<(), DriverError> {
+        self.current.switch_to(&next.context)?;
+        self.context = &next.context;
+        Ok(())
+    }
+
+    /// Enqueue a batch of 32-bit stream memory operations on `stream` using
+    /// the already-current context held by this guard.
+    pub fn stream_batch_mem_op(
+        &self,
+        stream: impl Into<PeerStreamRef>,
+        ops: impl IntoIterator<Item = impl Borrow<(BatchOpKind, u64, u32)>>,
+    ) -> Result<(), DriverError> {
+        self.context.check_memory_gate()?;
+        let stream = stream.into();
+        // cuStreamBatchMemOp requires count < 256. A combined publisher
+        // and all of its waits can cross that boundary by one command.
+        // As on the sequential fallback an error may leave a queued prefix.
+        let mut ops = ops.into_iter();
+        while let Some(first) = ops.next() {
+            let batch = std::iter::once(first).chain(ops.by_ref().take(254));
+            enqueue_memory_ops(self.context, stream.raw, batch, |_| {})?;
+        }
+        Ok(())
+    }
+
+    /// Record `event` on `stream` using the already-current context held by
+    /// this guard.
+    pub fn event_record(
+        &self,
+        event: &PeerEvent,
+        stream: impl Into<PeerStreamRef>,
+    ) -> Result<(), DriverError> {
+        debug_assert!(
+            std::ptr::eq(self.context, event.context.as_ref()),
+            "PeerContextGuard::event_record precondition: event belongs to active context"
+        );
+        self.context.check_memory_gate()?;
+        let stream = stream.into();
+        let status = unsafe { self.context.enqueue().event_record(event.raw, stream.raw) };
+        self.context.driver.check(status, "event record")
+    }
+
+    /// Make `stream` wait for `event` (which may belong to a peer context)
+    /// using the already-current context held by this guard.
+    pub fn stream_wait_event(
+        &self,
+        stream: impl Into<PeerStreamRef>,
+        event: &PeerEvent,
+    ) -> Result<(), DriverError> {
+        self.context.check_memory_gate()?;
+        let stream = stream.into();
+        let status = unsafe { self.context.enqueue().stream_wait_event(stream.raw, event.raw) };
+        self.context.driver.check(status, "stream wait event")
+    }
+
+    /// Non-blocking `cuEventQuery` using the already-current context held by
+    /// this guard: `Ok(true)` on `CUDA_SUCCESS`, `Ok(false)` ONLY on
+    /// `CUDA_ERROR_NOT_READY`, and `Err` on any real driver/device error.
+    pub fn event_query(&self, event: &PeerEvent) -> Result<bool, DriverError> {
+        debug_assert!(
+            std::ptr::eq(self.context, event.context.as_ref()),
+            "PeerContextGuard::event_query precondition: event belongs to active context"
+        );
+        self.context.check_memory_gate()?;
+        let status = unsafe { (self.context.driver.event_query)(event.raw) };
+        match crate::driver::classify_query_status(status) {
+            Ok(done) => Ok(done),
+            Err(code) => self.context.driver.check(code, "event query").map(|()| true),
+        }
+    }
+
+    /// Block the host thread until `event` completes using the already-current
+    /// context held by this guard.
+    pub fn event_synchronize(&self, event: &PeerEvent) -> Result<(), DriverError> {
+        debug_assert!(
+            std::ptr::eq(self.context, event.context.as_ref()),
+            "PeerContextGuard::event_synchronize precondition: event belongs to active context"
+        );
+        self.context.check_memory_gate()?;
+        let status = unsafe { (self.context.driver.event_synchronize)(event.raw) };
+        self.context.driver.check(status, "event synchronize")
+    }
+
+    /// Launch a CUDA kernel directly on `stream` using the already-current
+    /// context held by this guard.
+    ///
+    /// # Safety
+    /// `params` must match the ABI of `func` and all referenced device pointers
+    /// must remain valid until `stream` completes.
+    pub unsafe fn launch_kernel(
+        &self,
+        func: &PeerFunction,
+        grid: [u32; 3],
+        block: [u32; 3],
+        shared_bytes: u32,
+        stream: impl Into<PeerStreamRef>,
+        params: &mut [*mut c_void],
+    ) -> Result<(), DriverError> {
+        self.context.check_memory_gate()?;
+        let stream = stream.into();
+        let status = unsafe {
+            self.context.enqueue().launch(
+                false,
+                func.raw,
+                grid,
+                block,
+                shared_bytes,
+                stream.raw,
+                params.as_mut_ptr(),
+                std::ptr::null_mut(),
+            )
+        };
+        self.context.driver.check(status, "peer kernel launch")
+    }
+}
+
+/// The participating rank's stores. Peer operations bypass the device pool
+/// but consume the same physical capacity as ordinary runtime allocations.
+#[derive(Clone)]
+pub struct PeerEntries {
+    pub device: Arc<dyn Entry>,
+    pub host: Arc<dyn Entry>,
+}
+
+/// One charge per physical allocation. Aliases pin the same charge. A
+/// failed unregister or free must leave capacity unavailable permanently.
+struct PeerCharge(Option<Arc<Charge>>);
+
+impl PeerCharge {
+    fn take(entry: &Arc<dyn Entry>, bytes: u64, wiring: Wiring) -> Result<(Change, Self), DriverError> {
+        let change = entry.change();
+        let charge = Charge::take(&change, entry, bytes, wiring).map_err(|error| DriverError {
+            operation: "peer allocation admission",
+            code: DriverError::LEDGER_REFUSED,
+            description: error.to_string(),
+        })?;
+        Ok((change, Self(Some(Arc::new(charge)))))
+    }
+
+    fn pin(&self) -> Arc<Charge> {
+        self.0.as_ref().expect("live peer backing").clone()
+    }
+
+    fn retire(&mut self, release: impl FnOnce() -> bool) {
+        let charge = self.0.take().expect("retire a peer backing once");
+        let _change = charge.entry().change();
+        if release() {
+            drop(charge);
+        } else {
+            std::mem::forget(charge);
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct PeerContext {
+    entries: PeerEntries,
     context: Arc<Context>,
 }
 
 impl PeerContext {
     /// Retain the primary CUDA context for `ordinal`.
-    pub fn retain(ordinal: u32) -> Result<Self, DriverError> {
+    pub fn retain(ordinal: u32, entries: PeerEntries) -> Result<Self, DriverError> {
         let driver = Driver::load().map_err(|description| DriverError {
             operation: "driver load",
             code: 0,
@@ -184,7 +350,14 @@ impl PeerContext {
             description: "CUDA device ordinal exceeds driver ABI".into(),
         })?;
         let context = Context::retain(driver, ordinal)?;
-        Ok(Self { context })
+        if matches!(entries.device.store(), seismic_topology::StoreIdentity::HostRam) {
+            crate::executor::count_context_memory(&context).map_err(|error| DriverError {
+                operation: "peer driver memory accounting",
+                code: 0,
+                description: error.to_string(),
+            })?;
+        }
+        Ok(Self { context, entries })
     }
 
     /// The CUDA device ordinal of this context.
@@ -193,10 +366,14 @@ impl PeerContext {
     }
 
     /// Make this context current on the calling thread until the returned guard
-    /// drops (allowing callers to batch multiple driver calls on one rank
-    /// without redundant `cuCtxSetCurrent` round-trips).
+    /// drops (allowing callers to batch multiple driver calls on one rank or
+    /// switch between peer ranks without redundant `cuCtxGetCurrent` /
+    /// `cuCtxSetCurrent` round-trips).
     pub fn enter(&self) -> Result<PeerContextGuard<'_>, DriverError> {
-        self.context.enter().map(PeerContextGuard)
+        Ok(PeerContextGuard {
+            context: &self.context,
+            current: self.context.enter()?,
+        })
     }
 
     /// The loaded CUDA driver API version (`cuDriverGetVersion`).
@@ -230,12 +407,7 @@ impl PeerContext {
     /// `CU_DEVICE_ATTRIBUTE_CAN_USE_STREAM_MEM_OPS_V1` attribute, which
     /// returns `0` on CUDA 12.8+ even though `BatchMemOp` is fully supported.
     pub fn supports_graph_batch_mem_op(&self) -> bool {
-        self.context.driver.graph_add_batch_mem_op_node.is_some()
-            && self
-                .context
-                .driver
-                .graph_exec_batch_mem_op_node_set_params
-                .is_some()
+        self.context.supports_graph_batch_mem_op()
     }
 
     /// Whether the loaded driver exposes stream memory operations.
@@ -246,29 +418,30 @@ impl PeerContext {
 
     /// Create a non-blocking CUDA stream on this context.
     pub fn create_stream(&self) -> Result<PeerStream, DriverError> {
-        let _current = self.context.enter()?;
-        let mut raw = std::ptr::null_mut();
-        unsafe {
-            self.context.driver.check(
-                (self.context.driver.stream_create)(&mut raw, CU_STREAM_NON_BLOCKING),
-                "peer stream creation",
-            )?;
-        }
-        Ok(PeerStream {
-            raw,
-            context: self.context.clone(),
-        })
+        crate::driver::Stream::new(&self.context).map(PeerStream)
     }
 
-    /// Create a CUDA event on this context.
+    /// Create a host-synchronizable CUDA event on this context
+    /// (`CU_EVENT_BLOCKING_SYNC`, with `CU_EVENT_DISABLE_TIMING` when `!timed`).
     pub fn create_event(&self, timed: bool) -> Result<PeerEvent, DriverError> {
-        let _current = self.context.enter()?;
-        let mut raw = std::ptr::null_mut();
         let flags = if timed {
             CU_EVENT_BLOCKING_SYNC
         } else {
             CU_EVENT_BLOCKING_SYNC | CU_EVENT_DISABLE_TIMING
         };
+        self.create_event_with_flags(flags)
+    }
+
+    /// Create a GPU-only cross-stream ordering event (`CU_EVENT_DISABLE_TIMING`
+    /// without `CU_EVENT_BLOCKING_SYNC`) for `event_record` / `stream_wait_event`
+    /// handoffs that no host thread blocks on.
+    pub fn create_stream_event(&self) -> Result<PeerEvent, DriverError> {
+        self.create_event_with_flags(CU_EVENT_DISABLE_TIMING)
+    }
+
+    fn create_event_with_flags(&self, flags: c_uint) -> Result<PeerEvent, DriverError> {
+        let _current = self.context.enter()?;
+        let mut raw = std::ptr::null_mut();
         unsafe {
             self.context.driver.check(
                 (self.context.driver.event_create)(&mut raw, flags),
@@ -298,8 +471,10 @@ impl PeerContext {
 
     /// Allocate `bytes` of device memory (`cuMemAlloc_v2`) on this context.
     pub fn alloc_device(&self, bytes: usize) -> Result<PeerDeviceBuffer, DriverError> {
+        let physical = bytes.max(1) as u64;
+        let (_change, charge) = PeerCharge::take(&self.entries.device, physical, Wiring::Pageable)?;
         let _current = self.context.enter()?;
-        let _changing = self.context.changing_memory();
+        let _changing = self.context.changing_memory()?;
         let mut ptr = 0u64;
         unsafe {
             self.context.driver.check(
@@ -307,7 +482,9 @@ impl PeerContext {
                 "peer device allocation",
             )?;
         }
+        self.context.driver_allocated(physical);
         Ok(PeerDeviceBuffer {
+            charge,
             ptr,
             bytes,
             context: self.context.clone(),
@@ -366,8 +543,14 @@ impl PeerContext {
         bytes: usize,
         flags: c_uint,
     ) -> Result<PortableMapped, DriverError> {
+        let physical = crate::driver::host_pages_of(bytes).map_err(|error| DriverError {
+            operation: "peer pinned host size",
+            code: 0,
+            description: error.to_string(),
+        })?;
+        let (_change, charge) = PeerCharge::take(&self.entries.host, physical, Wiring::Wired)?;
         let _current = self.context.enter()?;
-        let _changing = self.context.changing_memory();
+        let _changing = self.context.changing_memory()?;
         let alloc_bytes = bytes.max(1);
         if flags == CU_MEMHOSTALLOC_PORTABLE_DEVICEMAP {
             if let Some(mapping) =
@@ -375,6 +558,7 @@ impl PeerContext {
             {
                 let ptr = mapping.as_ptr();
                 let map_len = mapping.mapped_len();
+                assert_eq!(map_len as u64, physical, "shared host mapping page charge");
                 let reg = unsafe {
                     self.context.driver.check(
                         (self.context.driver.host_register)(
@@ -388,6 +572,7 @@ impl PeerContext {
                 match reg {
                     Ok(()) => {
                         return Ok(PortableMapped {
+                            charge,
                             host: ptr,
                             bytes: alloc_bytes,
                             peer_views: Mutex::new(Vec::new()),
@@ -414,6 +599,7 @@ impl PeerContext {
             std::ptr::write_bytes(host.cast::<u8>(), 0, alloc_bytes);
         }
         Ok(PortableMapped {
+            charge,
             host: host.cast(),
             bytes: alloc_bytes,
             peer_views: Mutex::new(Vec::new()),
@@ -430,7 +616,7 @@ impl PeerContext {
             description: "PTX source contains interior NUL byte".into(),
         })?;
         let _current = self.context.enter()?;
-        let _changing = self.context.changing_memory();
+        let _changing = self.context.changing_memory()?;
         let mut raw = std::ptr::null_mut();
         unsafe {
             self.context.driver.check(
@@ -565,61 +751,9 @@ impl PeerContext {
     pub fn stream_batch_mem_op(
         &self,
         stream: impl Into<PeerStreamRef>,
-        ops: &[(BatchOpKind, u64, u32)],
+        ops: impl IntoIterator<Item = impl Borrow<(BatchOpKind, u64, u32)>>,
     ) -> Result<(), DriverError> {
-        if ops.is_empty() {
-            return Ok(());
-        }
-        let stream = stream.into();
-        let _current = self.context.enter()?;
-        if let Some(batch_fn) = self.context.driver.stream_batch_mem_op {
-            let mut raw_ops: Vec<StreamMemOp> = ops
-                .iter()
-                .map(|&(kind, addr, val)| kind.to_raw(addr, val))
-                .collect();
-            let count = c_uint::try_from(raw_ops.len()).map_err(|_| DriverError {
-                operation: "stream batch mem op",
-                code: 0,
-                description: "batch mem op count exceeds u32".into(),
-            })?;
-            let status = unsafe { batch_fn(stream.raw, count, raw_ops.as_mut_ptr(), 0) };
-            return self.context.driver.check(status, "stream batch mem op");
-        }
-        if !self.context.driver.enqueue.stream_values() {
-            return Err(DriverError {
-                operation: "stream mem op",
-                code: 0,
-                description: "CUDA driver lacks stream memory operations".into(),
-            });
-        }
-        for &(kind, addr, val) in ops {
-            let status = match kind {
-                BatchOpKind::WaitGeq => unsafe {
-                    self.context
-                        .enqueue()
-                        .wait_value_32(stream.raw, addr, val, 0)
-                },
-                BatchOpKind::WaitEq => unsafe {
-                    self.context
-                        .enqueue()
-                        .wait_value_32(stream.raw, addr, val, 1)
-                },
-                BatchOpKind::Write => unsafe {
-                    self.context
-                        .enqueue()
-                        .write_value_32(stream.raw, addr, val, 0)
-                },
-            };
-            let Some(code) = status else {
-                return Err(DriverError {
-                    operation: "stream mem op",
-                    code: 0,
-                    description: "CUDA driver lacks stream memory operations".into(),
-                });
-            };
-            self.context.driver.check(code, "stream mem op")?;
-        }
-        Ok(())
+        self.enter()?.stream_batch_mem_op(stream, ops)
     }
 
     /// Record `event` on `stream`.
@@ -628,10 +762,7 @@ impl PeerContext {
         event: &PeerEvent,
         stream: impl Into<PeerStreamRef>,
     ) -> Result<(), DriverError> {
-        let stream = stream.into();
-        let _current = self.context.enter()?;
-        let status = unsafe { self.context.enqueue().event_record(event.raw, stream.raw) };
-        self.context.driver.check(status, "event record")
+        self.enter()?.event_record(event, stream)
     }
 
     /// Make `stream` wait for `event` (may belong to a different device context).
@@ -640,17 +771,18 @@ impl PeerContext {
         stream: impl Into<PeerStreamRef>,
         event: &PeerEvent,
     ) -> Result<(), DriverError> {
-        let stream = stream.into();
-        let _current = self.context.enter()?;
-        let status = unsafe { self.context.enqueue().stream_wait_event(stream.raw, event.raw) };
-        self.context.driver.check(status, "stream wait event")
+        self.enter()?.stream_wait_event(stream, event)
+    }
+
+    /// Non-blocking `cuEventQuery`: `Ok(true)` on completion, `Ok(false)` ONLY
+    /// on `CUDA_ERROR_NOT_READY`, and `Err` on any real driver/device error.
+    pub fn event_query(&self, event: &PeerEvent) -> Result<bool, DriverError> {
+        self.enter()?.event_query(event)
     }
 
     /// Block the host thread until `event` completes.
     pub fn event_synchronize(&self, event: &PeerEvent) -> Result<(), DriverError> {
-        let _current = self.context.enter()?;
-        let status = unsafe { (self.context.driver.event_synchronize)(event.raw) };
-        self.context.driver.check(status, "event synchronize")
+        self.enter()?.event_synchronize(event)
     }
 
     /// Elapsed seconds between two completed timed events.
@@ -686,26 +818,95 @@ impl PeerContext {
         stream: impl Into<PeerStreamRef>,
         params: &mut [*mut c_void],
     ) -> Result<(), DriverError> {
-        let stream = stream.into();
-        let _current = self.context.enter()?;
-        let status = unsafe {
-            self.context.enqueue().launch(
-                false,
-                func.raw,
-                grid,
-                block,
-                shared_bytes,
-                stream.raw,
-                params.as_mut_ptr(),
-                std::ptr::null_mut(),
-            )
-        };
-        self.context.driver.check(status, "peer kernel launch")
+        unsafe {
+            self.enter()?
+                .launch_kernel(func, grid, block, shared_bytes, stream, params)
+        }
     }
+}
+
+/// Report every individually accepted operation on drivers without
+/// batched issue. A failure can leave a live prefix, including waits.
+pub(crate) fn enqueue_memory_ops(
+    context: &Context,
+    stream: Handle,
+    ops: impl IntoIterator<Item = impl Borrow<(BatchOpKind, u64, u32)>>,
+    mut accepted: impl FnMut(BatchOpKind),
+) -> Result<(), DriverError> {
+    let mut ops = ops.into_iter().map(|op| *op.borrow());
+    let Some(first) = ops.next() else { return Ok(()) };
+    if let Some(batch_fn) = context.driver.stream_batch_mem_op {
+        // A two-rank handoff submits the last signal with its wait.
+        // Keep both that pair and single operations on the stack.
+        let encode = |(kind, addr, value): (BatchOpKind, u64, u32)| kind.to_raw(addr, value);
+        let mut one;
+        let mut pair;
+        let mut many;
+        let raw_ops = match ops.next() {
+            None => {
+                one = encode(first);
+                std::slice::from_mut(&mut one)
+            }
+            Some(second) => match ops.next() {
+                None => {
+                    pair = [encode(first), encode(second)];
+                    pair.as_mut_slice()
+                }
+                Some(third) => {
+                    many = [first, second, third].into_iter().chain(ops).map(encode).collect::<Vec<_>>();
+                    many.as_mut_slice()
+                }
+            },
+        };
+        let count = c_uint::try_from(raw_ops.len()).map_err(|_| DriverError {
+            operation: "stream batch mem op",
+            code: 0,
+            description: "batch mem op count exceeds u32".into(),
+        })?;
+        let status = unsafe { batch_fn(stream, count, raw_ops.as_mut_ptr(), 0) };
+        return context.driver.check(status, "stream batch mem op");
+    }
+    if !context.driver.enqueue.stream_values() {
+        return Err(DriverError {
+            operation: "stream mem op",
+            code: 0,
+            description: "CUDA driver lacks stream memory operations".into(),
+        });
+    }
+    for (kind, addr, val) in std::iter::once(first).chain(ops) {
+        let status = match kind {
+            BatchOpKind::WaitGeq => unsafe {
+                context
+                    .enqueue()
+                    .wait_value_32(stream, addr, val, 0)
+            },
+            BatchOpKind::WaitEq => unsafe {
+                context
+                    .enqueue()
+                    .wait_value_32(stream, addr, val, 1)
+            },
+            BatchOpKind::Write => unsafe {
+                context
+                    .enqueue()
+                    .write_value_32(stream, addr, val, 0)
+            },
+        };
+        let Some(code) = status else {
+            return Err(DriverError {
+                operation: "stream mem op",
+                code: 0,
+                description: "CUDA driver lacks stream memory operations".into(),
+            });
+        };
+        context.driver.check(code, "stream mem op")?;
+        accepted(kind);
+    }
+    Ok(())
 }
 
 /// Non-owning handle to a CUDA `CUstream` (from [`PeerStream`] or a device's
 /// native compute stream).
+#[repr(transparent)]
 #[derive(Clone, Copy, Debug)]
 pub struct PeerStreamRef {
     raw: Handle,
@@ -724,6 +925,16 @@ impl PeerStreamRef {
         Self { raw }
     }
 
+    /// Borrow a native stream array in place for a rank-ordered submission.
+    ///
+    /// # Safety
+    /// Every handle must satisfy [`Self::from_raw`] for the issued work.
+    pub unsafe fn from_raw_slice(raw: &[*mut c_void]) -> &[Self] {
+        // SAFETY: this transparent wrapper has the handle's layout. The
+        // immutable borrow is bounded by the lifetime of the input slice.
+        unsafe { std::slice::from_raw_parts(raw.as_ptr().cast(), raw.len()) }
+    }
+
     /// Raw `CUstream` handle.
     pub fn raw(self) -> *mut c_void {
         self.raw
@@ -732,26 +943,39 @@ impl PeerStreamRef {
 
 impl From<&PeerStream> for PeerStreamRef {
     fn from(stream: &PeerStream) -> Self {
-        Self { raw: stream.raw }
+        Self { raw: stream.0.raw() }
     }
 }
 
 /// Non-blocking CUDA stream owned by a [`PeerContext`].
-pub struct PeerStream {
-    raw: Handle,
-    context: Arc<Context>,
-}
+pub struct PeerStream(Arc<crate::driver::Stream>);
 
-unsafe impl Send for PeerStream {}
-unsafe impl Sync for PeerStream {}
+impl PeerStream {
+    pub(crate) fn enqueue_memory_ops(
+        &self,
+        ops: &[(BatchOpKind, u64, u32)],
+        accepted: impl FnMut(BatchOpKind),
+    ) -> Result<(), DriverError> {
+        let _current = self.0.context().enter()?;
+        enqueue_memory_ops(self.0.context(), self.0.raw(), ops, accepted)
+    }
 
-impl Drop for PeerStream {
-    fn drop(&mut self) {
-        if let Ok(_current) = self.context.enter() {
-            unsafe {
-                (self.context.driver.stream_destroy)(self.raw);
-            }
+    /// Standalone collective verification has no batch fence. Hold the
+    /// stream itself until its query proves drain. The first query during
+    /// handoff also flushes a WDDM submission before the coordinator returns.
+    pub(crate) fn submit(
+        &self,
+        host_gated: bool,
+        issue: impl FnOnce(Option<&mut crate::driver::HostGatedFlightGuard>) -> Result<(), DriverError>,
+    ) -> Result<(), DriverError> {
+        if !host_gated {
+            return issue(None);
         }
+        let mut guard = self.0.context().begin_host_gated_flight()?;
+        issue(Some(&mut guard))?;
+        guard.issued();
+        let stream = Arc::clone(&self.0);
+        guard.release_when(move || stream.query())
     }
 }
 
@@ -776,6 +1000,7 @@ impl Drop for PeerEvent {
 
 /// Owned device memory buffer (`cuMemAlloc_v2`).
 pub struct PeerDeviceBuffer {
+    charge: PeerCharge,
     ptr: u64,
     bytes: usize,
     context: Arc<Context>,
@@ -798,17 +1023,21 @@ impl PeerDeviceBuffer {
 
 impl Drop for PeerDeviceBuffer {
     fn drop(&mut self) {
-        if let Ok(_current) = self.context.enter() {
-            let _changing = self.context.changing_memory();
-            unsafe {
-                (self.context.driver.free)(self.ptr);
+        self.charge.retire(|| {
+            let Ok(_current) = self.context.enter() else { return false };
+            let Ok(_changing) = self.context.changing_memory() else { return false };
+            if unsafe { (self.context.driver.free)(self.ptr) } != 0 {
+                return false;
             }
-        }
+            self.context.driver_freed(self.bytes.max(1) as u64);
+            true
+        });
     }
 }
 
 /// Portable, device-mapped pinned host memory (`CU_MEMHOSTALLOC_PORTABLE | CU_MEMHOSTALLOC_DEVICEMAP`).
 pub struct PortableMapped {
+    charge: PeerCharge,
     host: *mut u8,
     bytes: usize,
     peer_views: Mutex<Vec<PeerMappedView>>,
@@ -863,7 +1092,7 @@ impl PortableMapped {
                         .into(),
                 })?;
                 let _current = ctx.context.enter()?;
-                let _changing = ctx.context.changing_memory();
+                let _changing = ctx.context.changing_memory()?;
                 let view_ptr = view.as_ptr();
                 let view_len = view.mapped_len();
                 unsafe {
@@ -901,12 +1130,14 @@ impl PortableMapped {
                     );
                     if !unmapped {
                         if let Some(retained) = view.take() {
+                            std::mem::forget(self.charge.pin());
                             retained.quarantine();
                         }
                     }
                     return Err(err);
                 }
                 views.push(PeerMappedView {
+                    charge: self.charge.pin(),
                     raw_ctx: target_raw,
                     dev_ptr,
                     view: Some(view),
@@ -935,14 +1166,12 @@ impl Drop for PortableMapped {
             .get_mut()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
-        match std::mem::replace(&mut self.backing, PortableMappedBacking::Quarantined) {
+        let backing = std::mem::replace(&mut self.backing, PortableMappedBacking::Quarantined);
+        self.charge.retire(|| match backing {
             PortableMappedBacking::CudaHostAlloc => {
-                if let Ok(_current) = self.context.enter() {
-                    let _changing = self.context.changing_memory();
-                    unsafe {
-                        (self.context.driver.free_host)(self.host.cast());
-                    }
-                }
+                let Ok(_current) = self.context.enter() else { return false };
+                let Ok(_changing) = self.context.changing_memory() else { return false };
+                unsafe { (self.context.driver.free_host)(self.host.cast()) == 0 }
             }
             PortableMappedBacking::SharedRegistered(mapping) => {
                 let host = self.host;
@@ -954,7 +1183,7 @@ impl Drop for PortableMapped {
                         let Ok(_current) = context.enter() else {
                             return false;
                         };
-                        let _changing = context.changing_memory();
+                        let Ok(_changing) = context.changing_memory() else { return false };
                         unsafe {
                             driver
                                 .check((driver.host_unregister)(host.cast()), "host unregister")
@@ -970,9 +1199,10 @@ impl Drop for PortableMapped {
                         retained.quarantine();
                     }
                 }
+                unmapped
             }
-            PortableMappedBacking::Quarantined => {}
-        }
+            PortableMappedBacking::Quarantined => unreachable!("primary backing retired twice"),
+        });
     }
 }
 
@@ -1008,7 +1238,7 @@ impl PeerModule {
 impl Drop for PeerModule {
     fn drop(&mut self) {
         if let Ok(_current) = self.context.enter() {
-            let _changing = self.context.changing_memory();
+            let Ok(_changing) = self.context.changing_memory() else { return };
             unsafe {
                 (self.context.driver.module_unload)(self.raw);
             }
@@ -1044,6 +1274,7 @@ unsafe impl Sync for PeerGraphNode {}
 /// (kernel nodes, batched stream memory-op nodes, event record/wait nodes).
 pub struct PeerGraph {
     raw: Handle,
+    pub(crate) host_gated: bool,
     tail: Option<Handle>,
     context: Arc<Context>,
 }
@@ -1069,6 +1300,7 @@ impl PeerGraph {
         Ok(Self {
             raw,
             tail: None,
+            host_gated: false,
             context: ctx.context.clone(),
         })
     }
@@ -1292,7 +1524,7 @@ impl PeerGraph {
                 description: "CUDA driver lacks cuGraphInstantiateWithFlags".into(),
             })?;
         let _current = self.context.enter()?;
-        let _changing = self.context.changing_memory();
+        let _changing = self.context.changing_memory()?;
         let mut raw = std::ptr::null_mut();
         unsafe {
             self.context.driver.check(
@@ -1302,6 +1534,7 @@ impl PeerGraph {
         }
         Ok(PeerGraphExec {
             raw,
+            host_gated: self.host_gated,
             context: self.context.clone(),
         })
     }
@@ -1322,6 +1555,7 @@ impl Drop for PeerGraph {
 /// Instantiated CUDA graph executable for collective replay.
 pub struct PeerGraphExec {
     raw: Handle,
+    host_gated: bool,
     context: Arc<Context>,
 }
 
@@ -1338,7 +1572,7 @@ impl PeerGraphExec {
         unsafe {
             self.context
                 .driver
-                .check(upload(self.raw, stream.raw), "peer graph upload")
+                .check(upload(self.raw, stream.0.raw()), "peer graph upload")
         }
     }
 
@@ -1424,16 +1658,25 @@ impl PeerGraphExec {
 
     /// Launch this graph executable on `stream` (`cuGraphLaunch`).
     pub fn launch(&self, stream: &PeerStream) -> Result<(), DriverError> {
-        let _current = self.context.enter()?;
-        let Some(status) = (unsafe { self.context.enqueue().graph_launch(self.raw, stream.raw) })
-        else {
-            return Err(DriverError {
-                operation: "peer graph launch",
-                code: 0,
-                description: "CUDA driver lacks cuGraphLaunch".into(),
-            });
-        };
-        self.context.driver.check(status, "peer graph launch")
+        self.launch_tracked(stream).map_err(|(err, _)| err)
+    }
+
+    /// An error from the post-enqueue completion fence still leaves the
+    /// graph queued. A multi-rank owner must not impersonate that rank.
+    pub fn launch_tracked(&self, stream: &PeerStream) -> Result<(), (DriverError, bool)> {
+        let _current = self.context.enter().map_err(|err| (err, false))?;
+        let mut submitted = false;
+        stream.submit(self.host_gated, |_| {
+            let status = unsafe { self.context.enqueue().graph_launch(self.raw, stream.0.raw()) }
+                .ok_or_else(|| DriverError {
+                    operation: "peer graph launch",
+                    code: 0,
+                    description: "CUDA driver lacks cuGraphLaunch".into(),
+                })?;
+            self.context.driver.check(status, "peer graph launch")?;
+            submitted = true;
+            Ok(())
+        }).map_err(|err| (err, submitted))
     }
 }
 
@@ -1442,7 +1685,7 @@ impl Drop for PeerGraphExec {
         if let (Some(destroy), Ok(_current)) =
             (self.context.driver.graph_exec_destroy, self.context.enter())
         {
-            let _changing = self.context.changing_memory();
+            let Ok(_changing) = self.context.changing_memory() else { return };
             unsafe {
                 destroy(self.raw);
             }
@@ -1452,7 +1695,52 @@ impl Drop for PeerGraphExec {
 
 #[cfg(test)]
 mod tests {
-    use super::teardown_mmap_registered;
+    use super::{teardown_mmap_registered, PeerCharge};
+    use seismic_memory::entry::{Entry, Tally, Wiring};
+    use seismic_topology::StoreIdentity;
+    use std::sync::Arc;
+
+    #[test]
+    fn peer_charge_admits_one_backing_until_all_aliases_retire() {
+        let page = seismic_memory::host_page().unwrap();
+        let bytes = crate::driver::host_pages_of(page as usize + 1).unwrap();
+        assert_eq!(bytes, 2 * page);
+        assert_eq!(crate::driver::host_pages_of(0).unwrap(), page);
+        let tally = Tally::limited(StoreIdentity::HostRam, bytes);
+        let entry: Arc<dyn Entry> = Arc::new(tally.clone());
+        let (change, mut charge) = PeerCharge::take(&entry, bytes, Wiring::Wired).unwrap();
+        drop(change);
+        let alias = charge.pin();
+        assert_eq!(alias.wiring(), Wiring::Wired);
+        assert_eq!(tally.held(), bytes);
+        let Err(error) = PeerCharge::take(&entry, 1, Wiring::Wired) else {
+            panic!("a live backing must prevent oversubscription");
+        };
+        assert!(error.is_capacity_refusal() && error.is_busy());
+        charge.retire(|| {
+            assert_eq!(tally.held(), bytes);
+            true
+        });
+        assert_eq!(tally.held(), bytes);
+        drop(alias);
+        assert_eq!(tally.held(), 0);
+    }
+
+    #[test]
+    fn peer_charge_rolls_back_unissued_and_retains_unknown_frees() {
+        let tally = Tally::limited(StoreIdentity::HostRam, 1);
+        let entry: Arc<dyn Entry> = Arc::new(tally.clone());
+        {
+            let (_change, _unissued) = PeerCharge::take(&entry, 1, Wiring::Pageable).unwrap();
+            assert_eq!(tally.held(), 1);
+        }
+        assert_eq!(tally.held(), 0);
+        let (change, mut charge) = PeerCharge::take(&entry, 1, Wiring::Pageable).unwrap();
+        drop(change);
+        charge.retire(|| false);
+        drop(charge);
+        assert_eq!(tally.held(), 1);
+    }
 
     #[test]
     fn mmap_registered_teardown_quarantines_mapping_on_unregister_failure() {

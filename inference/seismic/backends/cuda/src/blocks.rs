@@ -1,4 +1,4 @@
-//! Device storage as ranges of blocks (`seismic_compiler::blocks`): each
+//! Device storage as ranges of blocks (`seismic_native_target::blocks`): each
 //! block is one `cuMemAlloc` of whole allocation granules, so a model's many
 //! tensors cost no per-allocation driver rounding (under WDDM every
 //! `cuMemAlloc` takes whole 2 MiB pages). A block is freed once it holds no
@@ -7,16 +7,13 @@
 //! block's free space is the device's own bytes.
 
 use crate::driver::{self, Allocation, Context, DriverError};
-use seismic_compiler::blocks::{
+use seismic_native_target::blocks::{
     charge_block_for, first_fit_where, halve_block_candidate, largest_shared_where,
-    takes_own_block, FreeRanges, PackedBlock, BLOCK_CAP_BYTES,
+    takes_own_block, FreeRanges, PackedBlock, BLOCK_CAP_BYTES, CUDA_MINIMUM_ALIGNMENT,
 };
-use seismic_compiler::errors::ExecutionError;
+use seismic_native_target::errors::ExecutionError;
 use seismic_memory::entry::{Backed, CarvableCharge, Carved, Entry, Wiring};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
-
-/// Every range starts at least this aligned.
-const MINIMUM_ALIGNMENT: u64 = 256;
 
 struct Block {
     /// The driver's allocation with its bytes, on the device store's own
@@ -91,7 +88,7 @@ impl Blocks {
         entry: &Arc<dyn Entry>,
     ) -> Result<Range, ExecutionError> {
         let bytes = bytes.max(1);
-        let alignment = alignment.max(MINIMUM_ALIGNMENT);
+        let alignment = alignment.max(CUDA_MINIMUM_ALIGNMENT);
         let mut blocks = self.blocks();
         let found = first_fit_where(&blocks, bytes, alignment, |block| block.belongs_to(entry))
             .map(|(index, offset)| (blocks[index].clone(), offset));

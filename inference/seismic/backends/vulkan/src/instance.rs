@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, Weak};
 pub enum LoaderError {
     /// `libvulkan.so.1` / `vulkan-1.dll` could not be loaded.
     Missing(String),
-    /// The loader supports only Vulkan 1.0.
+    /// The loader supports only Vulkan 1.0 or 1.1.
     Version(u32),
     Call {
         call: &'static str,
@@ -23,7 +23,7 @@ impl fmt::Display for LoaderError {
             Self::Missing(reason) => write!(f, "the Vulkan loader is unavailable: {reason}"),
             Self::Version(version) => write!(
                 f,
-                "the Vulkan loader supports only {}.{}; 1.3 is required",
+                "the Vulkan loader supports only {}.{}; 1.2 is required",
                 vk::api_version_major(*version),
                 vk::api_version_minor(*version)
             ),
@@ -163,9 +163,16 @@ impl Instance {
                 result,
             })?
             .unwrap_or(vk::API_VERSION_1_0);
-        if vk::api_version_major(version) == 1 && vk::api_version_minor(version) == 0 {
+        if vk::api_version_major(version) == 1 && vk::api_version_minor(version) < 2 {
             return Err(LoaderError::Version(version));
         }
+        let requested_api = if vk::api_version_major(version) > 1
+            || vk::api_version_minor(version) >= 3
+        {
+            vk::API_VERSION_1_3
+        } else {
+            vk::API_VERSION_1_2
+        };
         tracing::debug!(
             loader_version = format_args!(
                 "{}.{}.{}",
@@ -173,12 +180,17 @@ impl Instance {
                 vk::api_version_minor(version),
                 vk::api_version_patch(version)
             ),
-            "creating Vulkan 1.3 instance"
+            requested_api = format_args!(
+                "{}.{}",
+                vk::api_version_major(requested_api),
+                vk::api_version_minor(requested_api),
+            ),
+            "creating Vulkan instance"
         );
         let application = vk::ApplicationInfo::default()
             .application_name(c"seismic")
             .engine_name(c"seismic")
-            .api_version(vk::API_VERSION_1_3);
+            .api_version(requested_api);
         let info = vk::InstanceCreateInfo::default().application_info(&application);
         let instance =
             unsafe { entry.create_instance(&info, None) }.map_err(|result| LoaderError::Call {

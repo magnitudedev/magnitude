@@ -2,6 +2,7 @@
 //! (`seismic_topology::MetalReport`).
 
 use crate::DeviceHandle;
+use objc2_metal::{MTLDevice, MTLGPUFamily};
 use seismic_lang::registry::BackendName;
 use seismic_native_target::ArtifactStore;
 use seismic_topology::{Diagnostic, HostReads, KindMemory, KindReport, MetalReport, Reach};
@@ -109,13 +110,18 @@ fn describe_device(
         });
     }
     let answers = crate::profile::probe_answers(handle, store);
-    let properties = answers
-        .properties(handle)
-        .map(seismic_lang::device::DeviceProperties::Metal);
+    let properties = answers.properties(handle);
     let admission = answers
         .language()
-        .map(|_| ())
+        .and_then(|language| {
+            let supports_apple7 =
+                crate::pooled(|| handle.raw().supportsFamily(MTLGPUFamily::Apple7));
+            crate::profile::admit_device_floor(&handle.name(), supports_apple7, language)
+        })
         .map_err(|error| error.to_string())
+        .and_then(|()| properties.as_ref().map(|_| ()).ok_or_else(|| {
+            format!("{} lacks required Metal device properties", handle.name())
+        }))
         .and_then(|()| {
             handle
                 .supports_stage_boundary_timestamps()
@@ -123,15 +129,27 @@ fn describe_device(
                 .ok_or_else(|| crate::device::no_stage_boundary_timestamps(handle))
         });
     let unified = handle.has_unified_memory();
+    let apple_gpu_family = crate::pooled(|| {
+        [
+            (MTLGPUFamily::Apple10, 10u8),
+            (MTLGPUFamily::Apple9, 9),
+            (MTLGPUFamily::Apple8, 8),
+            (MTLGPUFamily::Apple7, 7),
+        ]
+        .into_iter()
+        .find_map(|(family, generation)| handle.raw().supportsFamily(family).then_some(generation))
+        .unwrap_or(0)
+    });
     MetalReport {
         registry_id: handle.registry_id(),
         name: handle.name(),
         unified,
-        tensor_operations: answers.forms_tensor_operations(handle),
+        tensor_operations: properties.is_some_and(|p| p.tensor_ops.holds()),
+        apple_gpu_family,
         admission,
         working_set: handle.recommended_working_set_bytes(),
         max_allocation: handle.max_allocation_bytes(),
         kinds: kinds(unified),
-        properties,
+        properties: properties.map(seismic_lang::device::DeviceProperties::Metal),
     }
 }

@@ -1,5 +1,5 @@
 //! The owned block allocator (§8.2, §15.4) over the shared block core
-//! (`seismic_compiler::blocks`).
+//! (`seismic_native_target::blocks`).
 //!
 //! Device memory is allocated in blocks, each one `VkBuffer` with a device
 //! address; an allocation is a range of a block, and its address is the
@@ -14,7 +14,7 @@
 //! Every block is charged whole to its store's own ledger entry before its
 //! memory is allocated, and each allocation's range is carved from it for
 //! the entry the allocation names, so a block's free space is the device's
-//! own bytes ([`seismic_compiler::blocks::charge_block`]); a pool block of
+//! own bytes ([`seismic_native_target::blocks::charge_block`]); a pool block of
 //! a passable type is no larger than its heap's budget leaves.
 //! Host-visible blocks are persistently mapped.
 //! Every block holds at least the heaps' bytes over
@@ -24,16 +24,16 @@
 use crate::device::Inner;
 use crate::instance::Instance;
 use ash::vk;
-use seismic_compiler::blocks::{
+use seismic_native_target::blocks::{
     charge_block, charge_block_for, first_fit_where, largest_shared_where, takes_own_block,
-    FreeRanges, PackedBlock, BLOCK_CAP_BYTES, FIRST_BLOCK_BYTES,
+    FreeRanges, PackedBlock, FIRST_BLOCK_BYTES, VULKAN_MINIMUM_ALIGNMENT, vulkan_block_cap,
 };
-use seismic_compiler::errors::{ExecutionError, RefusalReading};
+#[cfg(test)]
+use seismic_native_target::blocks::BLOCK_CAP_BYTES;
+use seismic_native_target::errors::{ExecutionError, RefusalReading};
 use seismic_memory::entry::{CarvableCharge, Carved, Change, Charge, Entry, Store, Wiring};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
-/// Every allocation starts at least this aligned.
-const MINIMUM_ALIGNMENT: u64 = 16;
 /// Practical simultaneous `VkDeviceMemory` object budget used to floor
 /// `least_object` when a driver advertises a huge `maxMemoryAllocationCount`
 /// (such as `u32::MAX` on AMDVLK, RADV, and Mesa ANV). Matches Vulkan's
@@ -640,7 +640,7 @@ pub(crate) fn least_object(info: &crate::DeviceInfo) -> Result<u64, String> {
         return Err("the device allows no memory object".to_owned());
     }
     let heaps = heap_bytes(&info.memory)?;
-    let block_cap = info.limits.max_allocation_bytes.min(BLOCK_CAP_BYTES);
+    let block_cap = vulkan_block_cap(info.limits.max_allocation_bytes);
     Ok(least_object_bytes(heaps, object_limit, block_cap))
 }
 
@@ -648,11 +648,17 @@ pub(crate) fn least_object(info: &crate::DeviceInfo) -> Result<u64, String> {
 /// `object_limit` (`heaps / object_limit`) and the practical
 /// [`TARGET_MEMORY_OBJECTS`] budget (`(heaps / 4096).min(64 MiB).min(block_cap)`).
 fn least_object_bytes(heaps: u64, object_limit: u64, block_cap: u64) -> u64 {
-    let hard_least = heaps.div_ceil(object_limit);
-    let target_least = heaps
-        .div_ceil(TARGET_MEMORY_OBJECTS)
+    const LEAST_OBJECT_ALIGN: u64 = 4096;
+    let align = |v: u64| v.next_multiple_of(LEAST_OBJECT_ALIGN);
+    let cap_aligned = if block_cap >= LEAST_OBJECT_ALIGN {
+        block_cap & !(LEAST_OBJECT_ALIGN - 1)
+    } else {
+        block_cap
+    };
+    let hard_least = align(heaps.div_ceil(object_limit));
+    let target_least = align(heaps.div_ceil(TARGET_MEMORY_OBJECTS))
         .min(FIRST_BLOCK_BYTES)
-        .min(block_cap);
+        .min(cap_aligned);
     hard_least.max(target_least)
 }
 
@@ -723,9 +729,9 @@ impl Memory {
         });
         let _ = new_pool(layout, &[staging_kind], Charged::Staging, staging_memory_type_bits)?;
         let (heaps, object_limit) = (heap_bytes(layout)?, info.limits.max_memory_allocations);
-        let hard_least_object = heaps.div_ceil(object_limit);
+        let hard_least_object = heaps.div_ceil(object_limit).next_multiple_of(4096);
         let least_object = least_object(info)?;
-        let block_cap = info.limits.max_allocation_bytes.min(BLOCK_CAP_BYTES);
+        let block_cap = vulkan_block_cap(info.limits.max_allocation_bytes);
         if least_object > block_cap {
             return Err(format!(
                 "the device's {heaps} heap bytes over its {object_limit} memory objects need objects of {least_object} bytes, beyond its {block_cap}-byte blocks"
@@ -1133,7 +1139,7 @@ impl Memory {
             });
         }
         let bytes = bytes.max(1);
-        let alignment = alignment.max(MINIMUM_ALIGNMENT);
+        let alignment = alignment.max(VULKAN_MINIMUM_ALIGNMENT);
         let mut blocks = pool.blocks.lock().expect("pool lock is never poisoned");
         let found = first_fit_where(&blocks, bytes, alignment, |block| block.belongs_to(entry))
             .map(|(index, offset)| (blocks[index].clone(), offset));
@@ -1167,10 +1173,10 @@ impl Memory {
     /// A new block of `pool` for an allocation of `bytes`, sized by its heaps'
     /// budgets as the driver reports them now. When `entry` is `Some`, the
     /// first allocation's `bytes` are charged directly to `entry`
-    /// ([`seismic_compiler::blocks::charge_block_for`]) and only the uncarved
+    /// ([`seismic_native_target::blocks::charge_block_for`]) and only the uncarved
     /// remainder is charged to the store's own entry; otherwise the whole block
     /// is charged to the store's own entry
-    /// ([`seismic_compiler::blocks::charge_block`]). A passable type is passed
+    /// ([`seismic_native_target::blocks::charge_block`]). A passable type is passed
     /// over when its heap's budget cannot hold the allocation or its heap
     /// refuses the block, and a non-dedicated block holds only the allocation
     /// where its heap's budget cannot hold the grown slab (including on
@@ -2160,7 +2166,7 @@ fn create_block(
     // by construction. Growing further to the soft packing target
     // (`Memory::least_object`) is best-effort: when the store's uncommitted
     // room is tight, never refuse an already-admitted allocation solely for
-    // soft slack (matching `device_block_packing(Vulkan)`'s 1-byte granularity).
+    // soft slack (matching Vulkan's 1-byte replay granularity).
     if let Some(hard_short) = memory_owner
         .hard_least_object
         .checked_sub(holding.bytes())
@@ -2168,38 +2174,64 @@ fn create_block(
     {
         holding.grow(hard_short)?;
     }
-    if let Some(soft_short) = memory_owner
-        .least_object
-        .checked_sub(holding.bytes())
-        .filter(|&short| short > 0)
-    {
-        let _ = holding.grow(soft_short);
-    }
-    let bytes = holding.bytes();
-    let info = block_buffer_create_info(bytes, shader_addressable, memory_owner.families.as_slice());
-    let buffer = crate::device::memory_call_on_heap(
-        unsafe { device.create_buffer(&info, None) },
-        "vkCreateBuffer",
-        bytes,
-        pool.heap,
-        memory_owner,
-        ExecutionError::AllocationFailed,
-    )?;
-    let requirements = unsafe { device.get_buffer_memory_requirements(buffer) };
-    let refuse = |error: ExecutionError| -> Result<(Arc<Block>, Option<Carved>), ExecutionError> {
-        unsafe { device.destroy_buffer(buffer, None) };
-        Err(error)
+    // Optional soft expansion to `least_object`: probe the candidate buffer's
+    // driver `VkMemoryRequirements::size` BEFORE charging, and commit the total
+    // (expansion + driver padding) atomically so soft growth can NEVER exhaust
+    // a bounded claim and cause mandatory padding to fail.
+    let soft_choice = if memory_owner.least_object > holding.bytes() {
+        let soft_bytes = memory_owner.least_object;
+        let soft_info =
+            block_buffer_create_info(soft_bytes, shader_addressable, memory_owner.families.as_slice());
+        if let Ok(soft_buffer) = unsafe { device.create_buffer(&soft_info, None) } {
+            let soft_req = unsafe { device.get_buffer_memory_requirements(soft_buffer) };
+            let soft_alloc = soft_req.size.max(soft_bytes);
+            let total_delta = soft_alloc.saturating_sub(holding.bytes());
+            if (soft_req.memory_type_bits & (1 << pool.memory_type) != 0)
+                && holding.grow(total_delta).is_ok()
+            {
+                Some((soft_buffer, soft_bytes, soft_alloc))
+            } else {
+                unsafe { device.destroy_buffer(soft_buffer, None) };
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
     };
-    if requirements.memory_type_bits & (1 << pool.memory_type) == 0 {
-        return refuse(ExecutionError::AllocationFailed(format!(
-            "memory type {} cannot back a storage buffer",
-            pool.memory_type
-        )));
-    }
-    let allocated_bytes = requirements.size.max(bytes);
-    if let Err(refused) = holding.grow_padding(allocated_bytes - bytes) {
-        return refuse(refused);
-    }
+    let (buffer, bytes, allocated_bytes) =
+        if let Some((soft_buffer, soft_bytes, soft_alloc)) = soft_choice {
+            (soft_buffer, soft_bytes, soft_alloc)
+        } else {
+            let bytes = holding.bytes();
+            let info =
+                block_buffer_create_info(bytes, shader_addressable, memory_owner.families.as_slice());
+            let buffer = crate::device::memory_call_on_heap(
+                unsafe { device.create_buffer(&info, None) },
+                "vkCreateBuffer",
+                bytes,
+                pool.heap,
+                memory_owner,
+                ExecutionError::AllocationFailed,
+            )?;
+            let requirements = unsafe { device.get_buffer_memory_requirements(buffer) };
+            let refuse = |error: ExecutionError| -> Result<(Arc<Block>, Option<Carved>), ExecutionError> {
+                unsafe { device.destroy_buffer(buffer, None) };
+                Err(error)
+            };
+            if requirements.memory_type_bits & (1 << pool.memory_type) == 0 {
+                return refuse(ExecutionError::AllocationFailed(format!(
+                    "memory type {} cannot back a storage buffer",
+                    pool.memory_type
+                )));
+            }
+            let allocated_bytes = requirements.size.max(bytes);
+            if let Err(refused) = holding.grow_padding(allocated_bytes - bytes) {
+                return refuse(refused);
+            }
+            (buffer, bytes, allocated_bytes)
+        };
     // The charge taken, the block's memory joins the heap within one
     // transition, until it is counted.
     let _transition = memory_owner.transition();
@@ -2371,11 +2403,18 @@ pub struct Buffer {
     /// before the release that frees a block it empties with its charge.
     carved: Option<Carved>,
     range: Range,
+    // A host staging transfer borrows this buffer. If it loses its fence,
+    // dropping the caller's handle cannot release or recycle the bytes.
+    quarantined: std::sync::atomic::AtomicBool,
 }
 
 impl Buffer {
     pub(crate) fn new(device: Arc<Inner>, range: Range, carved: Option<Carved>) -> Self {
-        Self { device, carved, range }
+        Self { device, carved, range, quarantined: Default::default() }
+    }
+
+    pub(crate) fn quarantine(&self) {
+        self.quarantined.store(true, Ordering::Release);
     }
 
     /// Device address of the allocation's first byte.
@@ -2411,6 +2450,10 @@ impl Drop for Buffer {
     /// frees would otherwise free its whole charge while the range's bytes
     /// still lay outside it, and the carve's return would free them twice.
     fn drop(&mut self) {
+        if *self.quarantined.get_mut() {
+            std::mem::forget((self.carved.take(), self.device.clone(), self.range.block.clone()));
+            return;
+        }
         drop(self.carved.take());
         self.device.memory.release(&self.device.device, &self.range);
     }
@@ -2494,7 +2537,7 @@ mod tests {
             pool: None,
             block: block.clone(),
             offset: block
-                .take(bytes, MINIMUM_ALIGNMENT)
+                .take(bytes, VULKAN_MINIMUM_ALIGNMENT)
                 .expect("the block has room"),
             bytes,
         }
@@ -2873,7 +2916,8 @@ mod tests {
         // Previously collapsed to 13 bytes -> 24,576 individual VkDeviceMemory objects.
         let radeon_780m_heaps = 52 * GB;
         let least = least_object_bytes(radeon_780m_heaps, u64::from(u32::MAX), BLOCK_CAP_BYTES);
-        assert_eq!(least, radeon_780m_heaps.div_ceil(TARGET_MEMORY_OBJECTS));
+        assert_eq!(least, radeon_780m_heaps.div_ceil(TARGET_MEMORY_OBJECTS).next_multiple_of(4096));
+        assert_eq!(least % 4096, 0, "least_object must be 4 KiB aligned to absorb Vulkan buffer requirements");
         assert!(least > 12 * MIB && least < 14 * MIB, "least={least}");
 
         // Pairing with seismic_memory::pool::block_bytes for Qwen3.8 Flash Next
@@ -2897,7 +2941,7 @@ mod tests {
         // including on >256 GiB hosts where hard_least > FIRST_BLOCK_BYTES.
         assert_eq!(
             least_object_bytes(118 * GIB, 4096, BLOCK_CAP_BYTES),
-            (118 * GIB).div_ceil(4096)
+            (118 * GIB).div_ceil(4096).next_multiple_of(4096)
         );
         assert_eq!(
             least_object_bytes(512 * GIB, 4096, BLOCK_CAP_BYTES),

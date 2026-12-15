@@ -407,7 +407,7 @@ mod tests {
         let Some((_exclusive, opened)) = crate::test_device() else {
             return;
         };
-        let info = opened.device.device_info();
+        let info = &opened.info;
         let device_arch = info.compute_capability.architecture();
         let source = r#"
 template <int SCALE>

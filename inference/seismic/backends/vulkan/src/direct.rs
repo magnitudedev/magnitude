@@ -9,19 +9,21 @@
 //! tables buffer's.
 
 use crate::device::{
-    barrier, cmd_update_buffer, memory_call, Device, Handed, QuerySlice, Recording, Retired,
-    RetiredCommand, ARGUMENT_CHUNK_BYTES,
+    cmd_update_buffer, emit_barrier, memory_call, BarrierScope, Device, Handed, QuerySlice,
+    Recording, Retired, RetiredCommand, ARGUMENT_CHUNK_BYTES,
 };
 use crate::formation::DirectModule;
 use crate::memory::{Buffer, Range};
-use ash::vk::{self, Handle};
-use seismic_compiler::direct_launch::{
+use ash::vk;
+use seismic_native_target::direct_launch::{
     DirectLaunchContract, DirectLaunchRequest, LaunchGrid, ValidatedLaunch, WorkgroupContract,
 };
-use seismic_compiler::errors::ExecutionError;
+use seismic_native_target::errors::ExecutionError;
 use seismic_native_target::{GateOpening, ParkAnswer};
-use seismic_compiler::graph_cost::GraphCensus;
+use seismic_native_target::graph_cost::GraphCensus;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 /// One launch as issued. Its workgroup size and group memory are the
 /// pipeline's; only the group counts vary per launch.
@@ -42,22 +44,7 @@ pub struct DirectLaunch<'a> {
     pub grid: Option<(&'a Buffer, u64)>,
 }
 
-/// What fixes a launch's device work apart from the values it reads: its
-/// pipeline and group counts.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct LaunchKind {
-    pipeline: u64,
-    groups: [u64; 3],
-}
-
 impl DirectLaunch<'_> {
-    pub fn kind(&self) -> LaunchKind {
-        LaunchKind {
-            pipeline: self.module.pipeline_handle(self.function).as_raw(),
-            groups: self.groups,
-        }
-    }
-
     /// Whether the launch does no device work (an empty direct grid): it is
     /// recorded as nothing. An indirect launch's grid comes from its GPU
     /// buffer, so it is never empty on the host.
@@ -109,7 +96,7 @@ struct Block {
     bytes: Vec<u8>,
 }
 
-/// Argument blocks written into upload chunks for one command buffer.
+/// Argument blocks packed into coherent upload chunks in recording order.
 struct Arguments {
     chunks: Vec<Range>,
     /// Bytes used in the last chunk.
@@ -133,6 +120,77 @@ impl Arguments {
     ) -> Result<u64, ExecutionError> {
         write_block_into(&mut self.chunks, &mut self.used, device, recording, launch)
             .map(|(address, _)| address)
+    }
+}
+
+/// A watchdog split creates more command buffers, not more argument chunks.
+/// Promote a private allocation to a shared one only at the first split.
+/// Each batch that commits records its own use, so an abandoned suffix can
+/// never retire the arguments of an already submitted prefix.
+enum BatchArguments {
+    Private(Arguments),
+    Shared(Arc<SharedArguments>),
+}
+
+struct SharedArguments {
+    device: Device,
+    blocks: Mutex<Arguments>,
+    last_use: AtomicU64,
+}
+
+impl Drop for SharedArguments {
+    fn drop(&mut self) {
+        let blocks = self.blocks.get_mut().expect("argument recording lock is never poisoned");
+        self.device.retire(Retired {
+            value: self.last_use.load(Ordering::Acquire),
+            command: None,
+            queries: None,
+            arguments: std::mem::take(&mut blocks.chunks),
+            _wait_owners: Vec::new(),
+        });
+    }
+}
+
+impl BatchArguments {
+    fn share(&mut self, device: &Device) -> Self {
+        match self {
+            Self::Shared(shared) => Self::Shared(Arc::clone(shared)),
+            Self::Private(blocks) => {
+                let shared = Arc::new(SharedArguments {
+                    device: device.clone(),
+                    blocks: Mutex::new(std::mem::replace(blocks, Arguments::new())),
+                    last_use: AtomicU64::new(0),
+                });
+                *self = Self::Shared(Arc::clone(&shared));
+                Self::Shared(shared)
+            }
+        }
+    }
+
+    fn write(
+        &mut self,
+        device: &Device,
+        recording: &mut Recording,
+        launch: &DirectLaunch<'_>,
+    ) -> Result<u64, ExecutionError> {
+        match self {
+            Self::Private(blocks) => blocks.write(device, recording, launch),
+            Self::Shared(shared) => shared
+                .blocks
+                .lock()
+                .expect("argument recording lock is never poisoned")
+                .write(device, recording, launch),
+        }
+    }
+
+    fn retire_at(&mut self, value: u64) -> Vec<Range> {
+        match self {
+            Self::Private(blocks) => std::mem::take(&mut blocks.chunks),
+            Self::Shared(shared) => {
+                shared.last_use.fetch_max(value, Ordering::AcqRel);
+                Vec::new()
+            }
+        }
     }
 }
 
@@ -180,9 +238,9 @@ fn write_block_into(
 }
 
 /// The bytes `launch`'s argument block takes in its chunk, as Vulkan's
-/// layout counts them ([`seismic_compiler::graph_cost::argument_bytes`]).
+/// layout counts them ([`seismic_native_target::graph_cost::argument_bytes`]).
 pub(crate) const fn argument_block_bytes(buffers: u64, words: u64) -> u64 {
-    seismic_compiler::graph_cost::argument_bytes(seismic_lang::registry::BackendName::Vulkan, buffers, words)
+    seismic_native_target::graph_cost::argument_bytes(seismic_lang::registry::BackendName::Vulkan, buffers, words)
 }
 
 /// A launch's push constants: its argument block's address, then the
@@ -196,8 +254,14 @@ fn push_constants(arguments: u64, tables: u64) -> [u8; 16] {
 
 /// How a validated Vulkan direct launch dispatches.
 enum Dispatch<'a> {
-    Direct([u32; 3]),
+    Direct { base: [u32; 3], groups: [u32; 3] },
     Indirect(&'a Buffer, u64),
+}
+
+impl Dispatch<'_> {
+    fn is_indirect(&self) -> bool {
+        matches!(self, Self::Indirect(_, _))
+    }
 }
 
 /// Record one launch: an optional barrier after prior launches' writes, the
@@ -212,7 +276,10 @@ unsafe fn record_launch(
 ) {
     let raw = &device.inner.device;
     if barrier_before {
-        compute_barrier(raw, command);
+        match dispatch {
+            Dispatch::Direct { .. } => compute_to_compute_barrier(raw, command),
+            Dispatch::Indirect(_, _) => compute_to_indirect_barrier(raw, command),
+        }
     }
     raw.cmd_bind_pipeline(
         command,
@@ -231,51 +298,209 @@ unsafe fn record_launch(
             let range = buffer.range();
             raw.cmd_dispatch_indirect(command, range.raw(), range.offset() + offset);
         }
-        Dispatch::Direct(groups) => raw.cmd_dispatch(command, groups[0], groups[1], groups[2]),
+        Dispatch::Direct { base: [0, 0, 0], groups: [x, y, z] } => {
+            raw.cmd_dispatch(command, x, y, z);
+        }
+        Dispatch::Direct { base: [bx, by, bz], groups: [x, y, z] } => {
+            raw.cmd_dispatch_base(command, bx, by, bz, x, y, z);
+        }
     }
 }
 
-/// Each launch follows the previous launch's writes, as on a CUDA stream,
-/// its indirect dispatch's read of a grid among them.
-unsafe fn compute_barrier(raw: &ash::Device, command: vk::CommandBuffer) {
-    barrier(
-        raw,
-        command,
-        vk::PipelineStageFlags2::COMPUTE_SHADER,
-        vk::AccessFlags2::SHADER_WRITE,
-        vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::DRAW_INDIRECT,
-        vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE | vk::AccessFlags2::INDIRECT_COMMAND_READ,
-    );
+/// Compute-to-compute barrier for BDA (`PhysicalStorageBuffer`) launches.
+///
+/// Uses `MEMORY_WRITE -> MEMORY_READ | MEMORY_WRITE` rather than narrow
+/// `SHADER_WRITE -> SHADER_READ | SHADER_WRITE`: on AMD RDNA3 (GFX11 / Mesa
+/// RADV), narrow `SHADER_WRITE`/`SHADER_READ` skips GL2 writeback/invalidation
+/// (`WB_L2` / `INV_L2`), allowing dependent BDA dispatches to observe stale
+/// cache lines and fault asynchronously (`VK_ERROR_DEVICE_LOST`) without
+/// `RADV_DEBUG=syncshaders`. Still omits `DRAW_INDIRECT` /
+/// `INDIRECT_COMMAND_READ` so direct-only dispatches avoid RADV `PFP_SYNC_ME`
+/// command-processor stalls.
+fn compute_to_compute_barrier_scope() -> BarrierScope {
+    BarrierScope {
+        src_stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
+        src_access: vk::AccessFlags2::MEMORY_WRITE,
+        dst_stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
+        dst_access: vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
+    }
 }
 
-/// Validate a launch against the device's limits and return its dispatch mode
-/// (`None` when an empty direct launch should be skipped).
-fn validate_launch<'a>(
-    device: &Device,
-    launch: &DirectLaunch<'a>,
-) -> Result<Option<Dispatch<'a>>, ExecutionError> {
-    let contract = DirectLaunchContract {
+/// Compute-to-indirect barrier: extends [`compute_to_compute_barrier_scope`]
+/// with `DRAW_INDIRECT` / `INDIRECT_COMMAND_READ` so the command processor
+/// observes indirect dispatch grids written by prior compute dispatches.
+fn compute_to_indirect_barrier_scope() -> BarrierScope {
+    BarrierScope {
+        src_stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
+        src_access: vk::AccessFlags2::MEMORY_WRITE,
+        dst_stage: vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::DRAW_INDIRECT,
+        dst_access: vk::AccessFlags2::MEMORY_READ
+            | vk::AccessFlags2::MEMORY_WRITE
+            | vk::AccessFlags2::INDIRECT_COMMAND_READ,
+    }
+}
+
+/// Leading barrier at the start of a [`DirectBatch`]: orders all prior
+/// submission and host writes before this batch's compute and transfer stages.
+fn batch_leading_barrier_scope() -> BarrierScope {
+    BarrierScope {
+        src_stage: vk::PipelineStageFlags2::ALL_COMMANDS | vk::PipelineStageFlags2::HOST,
+        src_access: vk::AccessFlags2::MEMORY_WRITE | vk::AccessFlags2::HOST_WRITE,
+        dst_stage: vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::TRANSFER,
+        dst_access: vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
+    }
+}
+
+/// Deferred `DRAW_INDIRECT` barrier emitted before the first indirect dispatch
+/// or indirect graph replay in a [`DirectBatch`], covering both prior device
+/// submissions and host writes to mapped indirect command buffers.
+fn prior_to_indirect_barrier_scope() -> BarrierScope {
+    BarrierScope {
+        src_stage: vk::PipelineStageFlags2::ALL_COMMANDS | vk::PipelineStageFlags2::HOST,
+        src_access: vk::AccessFlags2::MEMORY_WRITE | vk::AccessFlags2::HOST_WRITE,
+        dst_stage: vk::PipelineStageFlags2::DRAW_INDIRECT,
+        dst_access: vk::AccessFlags2::INDIRECT_COMMAND_READ,
+    }
+}
+
+/// Pre-transfer barrier inside a [`DirectBatch`] after earlier launches or
+/// transfers.
+fn transfer_pre_barrier_scope() -> BarrierScope {
+    BarrierScope {
+        src_stage: vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::TRANSFER,
+        src_access: vk::AccessFlags2::MEMORY_WRITE,
+        dst_stage: vk::PipelineStageFlags2::TRANSFER,
+        dst_access: vk::AccessFlags2::TRANSFER_READ | vk::AccessFlags2::TRANSFER_WRITE,
+    }
+}
+
+/// Post-transfer barrier inside a [`DirectBatch`]: makes `vkCmdCopyBuffer` and
+/// `vkCmdUpdateBuffer` writes visible to compute BDA reads/writes, indirect
+/// dispatch reads, subsequent transfers, and the host.
+fn transfer_post_barrier_scope() -> BarrierScope {
+    BarrierScope {
+        src_stage: vk::PipelineStageFlags2::TRANSFER,
+        src_access: vk::AccessFlags2::TRANSFER_WRITE,
+        dst_stage: vk::PipelineStageFlags2::COMPUTE_SHADER
+            | vk::PipelineStageFlags2::TRANSFER
+            | vk::PipelineStageFlags2::DRAW_INDIRECT
+            | vk::PipelineStageFlags2::HOST,
+        dst_access: vk::AccessFlags2::MEMORY_READ
+            | vk::AccessFlags2::MEMORY_WRITE
+            | vk::AccessFlags2::HOST_READ,
+    }
+}
+
+/// Pre-rebind barrier inside [`DirectBatch::rebind`]: orders prior compute
+/// reads (WAR) and any prior transfer/rebind writes (WAW) before
+/// `vkCmdUpdateBuffer` overwrites argument blocks.
+fn rebind_pre_barrier_scope() -> BarrierScope {
+    BarrierScope {
+        src_stage: vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::TRANSFER,
+        src_access: vk::AccessFlags2::MEMORY_WRITE,
+        dst_stage: vk::PipelineStageFlags2::TRANSFER,
+        dst_access: vk::AccessFlags2::TRANSFER_WRITE,
+    }
+}
+
+/// Post-rebind barrier inside [`DirectBatch::rebind`]: makes
+/// `vkCmdUpdateBuffer` argument-block writes visible to subsequent compute
+/// shaders reading them via `PhysicalStorageBuffer` BDA and orders any
+/// subsequent transfer writes to the same argument blocks (WAW).
+fn rebind_post_barrier_scope() -> BarrierScope {
+    BarrierScope {
+        src_stage: vk::PipelineStageFlags2::TRANSFER,
+        src_access: vk::AccessFlags2::TRANSFER_WRITE,
+        dst_stage: vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::TRANSFER,
+        dst_access: vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::TRANSFER_WRITE,
+    }
+}
+
+/// Synchronization state of a command buffer (`DirectGraphBuilder` or `DirectBatch`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BarrierState {
+    /// Nothing has been recorded yet (leading barrier already covers prior work).
+    Idle,
+    /// Compute work has been recorded without a subsequent full barrier.
+    ComputePending,
+    /// Work has been recorded and already followed by a barrier covering its writes.
+    PostBarrier,
+}
+
+/// Trailing barrier at the end of a [`DirectBatch`]: makes all compute BDA and
+/// transfer writes visible to the host once the submission completes.
+fn batch_trailing_barrier_scope() -> BarrierScope {
+    BarrierScope {
+        src_stage: vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::TRANSFER,
+        src_access: vk::AccessFlags2::MEMORY_WRITE,
+        dst_stage: vk::PipelineStageFlags2::HOST,
+        dst_access: vk::AccessFlags2::HOST_READ,
+    }
+}
+
+/// Each direct launch follows the previous launch's writes, as on a CUDA
+/// stream, without `DRAW_INDIRECT` / `INDIRECT_COMMAND_READ` so drivers such
+/// as RADV do not emit an unnecessary `PFP_SYNC_ME` stall.
+unsafe fn compute_to_compute_barrier(raw: &ash::Device, command: vk::CommandBuffer) {
+    emit_barrier(raw, command, compute_to_compute_barrier_scope());
+}
+
+/// Each indirect launch follows the previous launch's writes, including its
+/// `DRAW_INDIRECT` read of the indirect dispatch grid.
+unsafe fn compute_to_indirect_barrier(raw: &ash::Device, command: vk::CommandBuffer) {
+    emit_barrier(raw, command, compute_to_indirect_barrier_scope());
+}
+
+/// Vulkan requires base + count to fit on every axis. Validate the
+/// count against the remaining extent without adding potentially large
+/// counts. An exhausted axis permits only an empty (skipped) launch.
+fn validate_dispatch(
+    limits: [u64; 3],
+    grid: LaunchGrid,
+    base: [u32; 3],
+    param_bytes: u64,
+) -> Result<ValidatedLaunch, ExecutionError> {
+    if grid == LaunchGrid::Indirect && base != [0; 3] {
+        return Err(ExecutionError::SubmissionFailed(
+            "Vulkan indirect dispatch cannot specify a workgroup base".into(),
+        ));
+    }
+    DirectLaunchContract {
         max_buffer_slots: None,
-        max_grid: device.info().limits.max_group_count,
+        max_grid: std::array::from_fn(|i| limits[i].saturating_sub(u64::from(base[i]))),
         workgroup: WorkgroupContract::FixedInPipeline,
         max_param_bytes: Some(ARGUMENT_CHUNK_BYTES),
-    };
-    let request = DirectLaunchRequest {
+    }
+    .validate(&DirectLaunchRequest {
         buffer_slots: 0,
-        grid: match launch.grid {
-            Some(_) => LaunchGrid::Indirect,
-            None => LaunchGrid::Direct(launch.groups),
-        },
+        grid,
         group: None,
         static_shared_bytes: 0,
         dynamic_shared_bytes: 0,
-        param_bytes: argument_block_bytes(launch.buffers.len() as u64, launch.words.len() as u64),
+        param_bytes,
+    })
+}
+
+/// Validate before opening commands, allocating arguments or recording timings.
+fn validate_launch<'a>(
+    device: &Device,
+    launch: &DirectLaunch<'a>,
+    base: [u32; 3],
+) -> Result<Option<Dispatch<'a>>, ExecutionError> {
+    let grid = match launch.grid {
+        Some(_) => LaunchGrid::Indirect,
+        None => LaunchGrid::Direct(launch.groups),
     };
-    match contract.validate(&request)? {
+    match validate_dispatch(
+        device.info().limits.max_group_count,
+        grid,
+        base,
+        argument_block_bytes(launch.buffers.len() as u64, launch.words.len() as u64),
+    )? {
         ValidatedLaunch::Empty => Ok(None),
         ValidatedLaunch::Active { grid, .. } => Ok(Some(match (launch.grid, grid) {
             (Some((buffer, offset)), None) => Dispatch::Indirect(buffer, offset),
-            (None, Some(groups)) => Dispatch::Direct(groups),
+            (None, Some(groups)) => Dispatch::Direct { base, groups },
             _ => unreachable!("DirectLaunchContract matches LaunchGrid variant"),
         })),
     }
@@ -311,6 +536,15 @@ fn open_segment(device: &Device) -> Result<vk::CommandBuffer, ExecutionError> {
         vk::CommandBufferUsageFlags::SIMULTANEOUS_USE,
         Some(&inheritance),
     );
+    if begun.is_ok() {
+        // Make every secondary segment self-contained for prior device and
+        // host writes (including `graph.arguments`) on entry, without relying
+        // on the driver propagating primary CB lazy flush bits across
+        // `vkCmdExecuteCommands` into nested IB2 streams (e.g. Mesa RADV GFX11).
+        unsafe {
+            emit_barrier(&device.inner.device, command, batch_leading_barrier_scope());
+        }
+    }
     // Released before an error retires the command buffer under this lock.
     drop(recording);
     if let Err(error) = begun {
@@ -344,7 +578,7 @@ pub struct DirectGraphBuilder {
     arguments_used: u64,
     /// Each launch's argument block, in launch order.
     blocks: Vec<Block>,
-    launched: bool,
+    barrier_state: BarrierState,
     /// Compute barriers recorded between launches in this graph.
     barriers: usize,
     /// The launches recorded so far ([`DirectGraph::census`]).
@@ -361,19 +595,35 @@ impl DirectGraphBuilder {
                 device: device.clone(),
                 commands: vec![None],
                 arguments: Vec::new(),
+                blocks: Mutex::new(Vec::new()),
+                pipelines: Vec::new(),
+                pipeline_handles: Vec::new(),
                 last_use: AtomicU64::new(0),
             },
             current: None,
             arguments_used: ARGUMENT_CHUNK_BYTES,
             blocks: Vec::new(),
-            launched: false,
+            barrier_state: BarrierState::Idle,
             barriers: 0,
             launches: GraphCensus::default(),
         })
     }
 
-    fn end_segment(&self, command: vk::CommandBuffer) -> Result<(), ExecutionError> {
+    fn end_segment(&mut self, command: vk::CommandBuffer) -> Result<(), ExecutionError> {
         let recording = self.device.locked();
+        // Flush compute BDA writes before exiting the secondary CB so the
+        // primary CB's trailing barrier or next segment never observes stale
+        // L2 lines across IB2 boundaries on RADV GFX11.
+        if self.barrier_state == BarrierState::ComputePending {
+            unsafe {
+                emit_barrier(
+                    &self.device.inner.device,
+                    command,
+                    compute_to_compute_barrier_scope(),
+                );
+            }
+            self.barrier_state = BarrierState::PostBarrier;
+        }
         let ended = memory_call(
             unsafe { self.device.inner.device.end_command_buffer(command) },
             "vkEndCommandBuffer",
@@ -400,7 +650,17 @@ impl DirectGraphBuilder {
     /// Append a launch after a compute barrier (serialized after every launch
     /// added before it); an empty direct grid adds nothing.
     pub fn launch(&mut self, launch: &DirectLaunch<'_>) -> Result<(), ExecutionError> {
-        self.launch_with_barrier(launch, true)
+        self.launch_at(launch, [0; 3])
+    }
+
+    /// Dispatch a direct grid starting at the specified workgroup IDs.
+    /// Shader workgroup counts describe this dispatch's extent.
+    pub fn launch_at(
+        &mut self,
+        launch: &DirectLaunch<'_>,
+        base: [u32; 3],
+    ) -> Result<(), ExecutionError> {
+        self.launch_at_with_barrier(launch, base, true)
     }
 
     /// Append a launch, emitting a compute barrier before it when
@@ -411,9 +671,21 @@ impl DirectGraphBuilder {
         launch: &DirectLaunch<'_>,
         barrier_before: bool,
     ) -> Result<(), ExecutionError> {
-        let Some(dispatch) = validate_launch(&self.device, launch)? else {
+        self.launch_at_with_barrier(launch, [0; 3], barrier_before)
+    }
+
+    /// Apply the same synchronization policy as [`Self::launch_with_barrier`]
+    /// to a dispatch with an explicit workgroup origin.
+    pub fn launch_at_with_barrier(
+        &mut self,
+        launch: &DirectLaunch<'_>,
+        base: [u32; 3],
+        barrier_before: bool,
+    ) -> Result<(), ExecutionError> {
+        let Some(dispatch) = validate_launch(&self.device, launch, base)? else {
             return Ok(());
         };
+        let is_indirect = dispatch.is_indirect();
         let current = match self.current {
             Some(command) => command,
             None => {
@@ -422,12 +694,26 @@ impl DirectGraphBuilder {
                     .graph
                     .commands
                     .last_mut()
-                    .expect("a graph builder always has a current segment") = Some(command);
+                    .expect("a graph builder always has a current segment") = Some(Segment {
+                    command,
+                    has_indirect: false,
+                });
                 self.current = Some(command);
+                // `open_segment` emits `batch_leading_barrier_scope()` at entry.
+                self.barrier_state = BarrierState::PostBarrier;
                 command
             }
         };
-        let mut recording = self.device.recording()?;
+        if is_indirect {
+            self.graph
+                .commands
+                .last_mut()
+                .expect("a graph builder always has a current segment")
+                .as_mut()
+                .expect("current segment is open")
+                .has_indirect = true;
+        }
+        let mut recording = self.device.locked();
         let (address, block) = write_block_into(
             &mut self.graph.arguments,
             &mut self.arguments_used,
@@ -436,9 +722,22 @@ impl DirectGraphBuilder {
             launch,
         )?;
         self.blocks.push(block);
-        let emit_barrier = self.launched && barrier_before;
+        let emit_barrier = self.barrier_state == BarrierState::ComputePending && barrier_before;
         if emit_barrier {
             self.barriers += 1;
+        }
+        let owner = launch.module.owner();
+        if !self
+            .graph
+            .pipelines
+            .iter()
+            .any(|existing| std::sync::Arc::ptr_eq(existing, &owner))
+        {
+            self.graph.pipelines.push(owner);
+        }
+        let pipeline_handle = launch.module.pipeline_handle(launch.function);
+        if !self.graph.pipeline_handles.contains(&pipeline_handle) {
+            self.graph.pipeline_handles.push(pipeline_handle);
         }
         unsafe {
             record_launch(
@@ -450,7 +749,7 @@ impl DirectGraphBuilder {
                 emit_barrier,
             )
         };
-        self.launched = true;
+        self.barrier_state = BarrierState::ComputePending;
         let census = GraphCensus::launch(argument_block_bytes(launch.buffers.len() as u64, launch.words.len() as u64));
         self.launches = self
             .launches
@@ -475,9 +774,11 @@ impl DirectGraphBuilder {
         let command = inner.unheld_since(self.mark);
         inner.graphs.fetch_add(command, Ordering::Relaxed);
         let arguments = self.graph.arguments.iter().map(Range::bytes).sum::<u64>();
+        let launch_count = self.blocks.len();
+        *self.graph.blocks.get_mut().expect("fresh graph blocks lock") = self.blocks;
         Ok(DirectGraph {
             inner: std::sync::Arc::new(self.graph),
-            blocks: self.blocks,
+            launch_count,
             barriers: self.barriers,
             device_bytes: command + arguments,
             census,
@@ -490,9 +791,7 @@ impl DirectGraphBuilder {
 /// individual recording.
 pub struct DirectGraph {
     inner: std::sync::Arc<GraphInner>,
-    /// Each launch's argument block as the device holds it once the work
-    /// queued so far ran ([`DirectBatch::rebind`]).
-    blocks: Vec<Block>,
+    launch_count: usize,
     /// Compute barriers recorded between launches in this graph.
     barriers: usize,
     device_bytes: u64,
@@ -507,7 +806,7 @@ impl DirectGraph {
 
     /// Its launches (each not [`DirectLaunch::is_empty`]).
     pub fn launches(&self) -> usize {
-        self.blocks.len()
+        self.launch_count
     }
 
     /// Compute barriers recorded between launches in this graph.
@@ -519,7 +818,8 @@ impl DirectGraph {
     /// batch that never committed ([`DirectBatch::rebind`]): the next
     /// rebind rewrites every block.
     pub fn unbind(&mut self) {
-        for block in &mut self.blocks {
+        let mut blocks = self.inner.blocks.lock().expect("graph blocks lock is never poisoned");
+        for block in blocks.iter_mut() {
             block.bytes.clear();
         }
     }
@@ -538,12 +838,33 @@ impl DirectGraph {
 }
 
 
-/// Shared by the graph and the submissions replaying it, so its buffers and
-/// argument blocks outlive every replay.
+/// One recorded graph segment: its secondary command buffer and whether any
+/// launch in it dispatches indirectly (so a barrier before replaying it must
+/// cover `DRAW_INDIRECT` / `INDIRECT_COMMAND_READ`).
+struct Segment {
+    command: vk::CommandBuffer,
+    has_indirect: bool,
+}
+
+/// Shared by the graph and the submissions replaying it, so its buffers,
+/// argument blocks, and referenced pipelines outlive every replay.
 struct GraphInner {
     device: Device,
-    commands: Vec<Option<vk::CommandBuffer>>,
+    commands: Vec<Option<Segment>>,
     arguments: Vec<Range>,
+    /// Each launch's argument block as committed on the device once all
+    /// submitted batches up to this point run ([`DirectBatch::rebind`]).
+    /// Updated only after `vkQueueSubmit` succeeds.
+    blocks: Mutex<Vec<Block>>,
+    /// Pipeline owners referenced by recorded secondary command buffers,
+    /// retired with the graph's last submission on drop.
+    pipelines: Vec<std::sync::Arc<crate::formation::PipelineOwner>>,
+    /// Deduplicated `vk::Pipeline` handles referenced by recorded secondary
+    /// command buffers; bound on the primary command buffer before
+    /// `vkCmdExecuteCommands` so drivers (e.g. Mesa RADV) aggregate
+    /// `compute_scratch_size_per_wave_needed` / `compute_scratch_waves_wanted`
+    /// and emit the compute scratch preamble on the primary queue.
+    pipeline_handles: Vec<vk::Pipeline>,
     /// Timeline value of the latest submission that replays it.
     last_use: AtomicU64,
 }
@@ -552,22 +873,27 @@ impl Drop for GraphInner {
     fn drop(&mut self) {
         let value = self.last_use.load(Ordering::Acquire);
         let mut arguments = std::mem::take(&mut self.arguments);
-        for command in self.commands.drain(..).flatten() {
+        let mut owners: Vec<std::sync::Arc<dyn std::any::Any + Send + Sync>> = self
+            .pipelines
+            .drain(..)
+            .map(|owner| owner as std::sync::Arc<dyn std::any::Any + Send + Sync>)
+            .collect();
+        for segment in self.commands.drain(..).flatten() {
             self.device.retire(Retired {
                 value,
-                command: Some(RetiredCommand::Secondary(command)),
+                command: Some(RetiredCommand::Secondary(segment.command)),
                 queries: None,
                 arguments: std::mem::take(&mut arguments),
-                _wait_owners: Vec::new(),
+                _wait_owners: std::mem::take(&mut owners),
             });
         }
-        if !arguments.is_empty() {
+        if !arguments.is_empty() || !owners.is_empty() {
             self.device.retire(Retired {
                 value,
                 command: None,
                 queries: None,
                 arguments,
-                _wait_owners: Vec::new(),
+                _wait_owners: owners,
             });
         }
     }
@@ -585,13 +911,20 @@ pub struct DirectBatch<T: Timing = Measured> {
     device: Device,
     command: vk::CommandBuffer,
     timing: T,
-    arguments: Arguments,
-    /// Whether a dispatch or replay has been recorded (the next one needs a
-    /// barrier).
-    launched: bool,
+    arguments: BatchArguments,
+    /// Current synchronization state of commands recorded into this batch.
+    barrier_state: BarrierState,
+    /// Whether earlier submissions' writes have been made visible to
+    /// `DRAW_INDIRECT` (`INDIRECT_COMMAND_READ`) in this batch. Deferred out of
+    /// `DirectBatch::create`'s leading barrier so direct-only batches avoid
+    /// RADV `PFP_SYNC_ME` stalls at batch start.
+    indirect_synced: bool,
     /// Graphs replayed by this batch; the submission keeps them alive and
     /// records itself as their last use.
     replayed: Vec<std::sync::Arc<GraphInner>>,
+    /// Staged argument-block updates recorded via [`Self::rebind`]; committed
+    /// into each graph's `blocks` only after `vkQueueSubmit` succeeds.
+    pending_rebinds: Vec<(std::sync::Arc<GraphInner>, Vec<Vec<u8>>)>,
     /// Host timelines the batch's queue submission waits on before it runs,
     /// device-signalled timeline semaphores it waits on (e.g. `TransferQueue`
     /// on `side_family`) together with their retained owners, and the ones it
@@ -638,7 +971,13 @@ pub trait Timing: sealed::Sealed + Sized {
     /// launch's writes where one was recorded, and keep its mark: whether
     /// it did (the launch then needs no barrier of its own).
     #[doc(hidden)]
-    fn mark(&mut self, raw: &ash::Device, command: vk::CommandBuffer, launched: bool) -> bool;
+    fn mark(
+        &mut self,
+        raw: &ash::Device,
+        command: vk::CommandBuffer,
+        launched: bool,
+        indirect: bool,
+    ) -> bool;
 
     /// For a timed batch, keep an empty launch's place.
     #[doc(hidden)]
@@ -672,6 +1011,8 @@ pub struct Stamps {
     device: Device,
     pool: vk::QueryPool,
     marks: u32,
+    created_at: Instant,
+    recorded_at: Mutex<Vec<Option<Instant>>>,
 }
 
 impl Stamps {
@@ -682,7 +1023,13 @@ impl Stamps {
         let pool = device.inner.vk("vkCreateQueryPool", |raw| unsafe {
             raw.create_query_pool(&info, None)
         })?;
-        Ok(Self { device: device.clone(), pool, marks })
+        Ok(Self {
+            device: device.clone(),
+            pool,
+            marks,
+            created_at: Instant::now(),
+            recorded_at: Mutex::new(vec![None; marks as usize]),
+        })
     }
 
     /// The device seconds from mark `from` to mark `to`, once the queue has
@@ -692,9 +1039,20 @@ impl Stamps {
             .device
             .inner
             .query_timestamps_after_completion(self.pool, 0, self.marks)?;
+        let observed_at = Instant::now();
+        let started_at = self
+            .recorded_at
+            .lock()
+            .expect("stamp recording lock is never poisoned")[from]
+            .unwrap_or(self.created_at);
         let limits = self.device.info().limits;
-        let ticks = values[to].wrapping_sub(values[from]) & mask(limits.timestamp_valid_bits);
-        Ok(ticks as f64 * limits.timestamp_period / 1e9)
+        let domain =
+            TimestampDomain::from_limits(limits.timestamp_valid_bits, limits.timestamp_period)?;
+        domain.unsigned_seconds(
+            values[from],
+            values[to],
+            observed_at.saturating_duration_since(started_at),
+        )
     }
 }
 
@@ -862,7 +1220,7 @@ impl Timing for Measured {
         }
     }
 
-    fn mark(&mut self, _: &ash::Device, _: vk::CommandBuffer, _: bool) -> bool {
+    fn mark(&mut self, _: &ash::Device, _: vk::CommandBuffer, _: bool, _: bool) -> bool {
         false
     }
 
@@ -896,9 +1254,21 @@ impl Timing for Timed {
         }
     }
 
-    fn mark(&mut self, raw: &ash::Device, command: vk::CommandBuffer, launched: bool) -> bool {
+    fn mark(
+        &mut self,
+        raw: &ash::Device,
+        command: vk::CommandBuffer,
+        launched: bool,
+        indirect: bool,
+    ) -> bool {
         if launched {
-            unsafe { compute_barrier(raw, command) };
+            unsafe {
+                if indirect {
+                    compute_to_indirect_barrier(raw, command);
+                } else {
+                    compute_to_compute_barrier(raw, command);
+                }
+            }
         }
         let mark = self.queries.stamp(raw, command);
         self.marks.push(Some(mark));
@@ -927,7 +1297,7 @@ impl Timing for Unmeasured {
 
     fn end(&mut self, _: &ash::Device, _: vk::CommandBuffer) {}
 
-    fn mark(&mut self, _: &ash::Device, _: vk::CommandBuffer, _: bool) -> bool {
+    fn mark(&mut self, _: &ash::Device, _: vk::CommandBuffer, _: bool, _: bool) -> bool {
         false
     }
 
@@ -1102,6 +1472,17 @@ impl DirectBatch<Unmeasured> {
 }
 
 impl<T: Timing> DirectBatch<T> {
+    /// Pack the next slice into the same argument storage as `previous`.
+    /// A single batch keeps its allocation local and pays no sharing cost.
+    pub fn continue_arguments_from<U: Timing>(&mut self, previous: &mut DirectBatch<U>) {
+        assert!(Arc::ptr_eq(&self.device.inner, &previous.device.inner), "a split stays on one Vulkan device");
+        assert!(
+            self.barrier_state == BarrierState::Idle && matches!(&self.arguments, BatchArguments::Private(a) if a.chunks.is_empty()),
+            "only an empty primary can join another batch's argument storage"
+        );
+        self.arguments = previous.arguments.share(&previous.device);
+    }
+
     fn create(
         device: &Device,
         open: impl FnOnce(&Device, &mut Recording) -> Result<T, ExecutionError>,
@@ -1132,9 +1513,11 @@ impl<T: Timing> DirectBatch<T> {
             device: device.clone(),
             command,
             timing,
-            arguments: Arguments::new(),
-            launched: false,
+            arguments: BatchArguments::Private(Arguments::new()),
+            barrier_state: BarrierState::Idle,
+            indirect_synced: false,
             replayed: Vec::new(),
+            pending_rebinds: Vec::new(),
             waits: Vec::new(),
             device_waits: Vec::new(),
             device_wait_owners: Vec::new(),
@@ -1154,19 +1537,12 @@ impl<T: Timing> DirectBatch<T> {
             // trailing barrier reaches only the host; host writes to mapped
             // `Contract::Shared` / `Upload` / `Words` pool ranges need explicit
             // `HOST | HOST_WRITE` visibility so GPU L0/L1/L2 caches do not
-            // serve stale lines), for every read and write of this batch, an
-            // indirect grid's included.
+            // serve stale lines), for compute and transfer reads and writes of
+            // this batch. `DRAW_INDIRECT` visibility is deferred until the
+            // first indirect dispatch or replay (`indirect_synced`) so
+            // direct-only batches avoid RADV `PFP_SYNC_ME` stalls.
             unsafe {
-                barrier(
-                    raw,
-                    command,
-                    vk::PipelineStageFlags2::ALL_COMMANDS | vk::PipelineStageFlags2::HOST,
-                    vk::AccessFlags2::MEMORY_WRITE | vk::AccessFlags2::HOST_WRITE,
-                    vk::PipelineStageFlags2::COMPUTE_SHADER
-                        | vk::PipelineStageFlags2::TRANSFER
-                        | vk::PipelineStageFlags2::DRAW_INDIRECT,
-                    vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
-                );
+                emit_barrier(raw, command, batch_leading_barrier_scope());
             }
             batch.timing.start(raw, command);
         }
@@ -1183,7 +1559,7 @@ impl<T: Timing> DirectBatch<T> {
     /// nothing is recorded in the batch yet.
     pub fn wait_timeline(&mut self, timeline: &HostTimeline<Gate>, value: u64) {
         assert!(
-            !self.launched,
+            self.barrier_state == BarrierState::Idle,
             "DirectBatch::wait_timeline precondition: the batch records nothing yet"
         );
         self.waits.push((timeline.semaphore, value));
@@ -1197,7 +1573,7 @@ impl<T: Timing> DirectBatch<T> {
     /// the host-gate hold. Precondition: nothing is recorded in the batch yet.
     pub fn wait_device_semaphore(&mut self, semaphore: vk::Semaphore, value: u64) {
         assert!(
-            !self.launched,
+            self.barrier_state == BarrierState::Idle,
             "DirectBatch::wait_device_semaphore precondition: the batch records nothing yet"
         );
         if let Some((_, existing)) = self.device_waits.iter_mut().find(|(sem, _)| *sem == semaphore) {
@@ -1241,7 +1617,17 @@ impl<T: Timing> DirectBatch<T> {
     }
 
     pub fn launch(&mut self, launch: &DirectLaunch<'_>) -> Result<(), ExecutionError> {
-        self.launch_with_barrier(launch, true)
+        self.launch_at(launch, [0; 3])
+    }
+
+    /// Dispatch a direct grid starting at the specified workgroup IDs.
+    /// Shader workgroup counts describe this dispatch's extent.
+    pub fn launch_at(
+        &mut self,
+        launch: &DirectLaunch<'_>,
+        base: [u32; 3],
+    ) -> Result<(), ExecutionError> {
+        self.launch_at_with_barrier(launch, base, true)
     }
 
     /// Record a launch, emitting a compute barrier before it when
@@ -1252,28 +1638,62 @@ impl<T: Timing> DirectBatch<T> {
         launch: &DirectLaunch<'_>,
         barrier_before: bool,
     ) -> Result<(), ExecutionError> {
-        let Some(dispatch) = validate_launch(&self.device, launch)? else {
+        self.launch_at_with_barrier(launch, [0; 3], barrier_before)
+    }
+
+    /// Apply the same synchronization policy as [`Self::launch_with_barrier`]
+    /// to a dispatch with an explicit workgroup origin.
+    pub fn launch_at_with_barrier(
+        &mut self,
+        launch: &DirectLaunch<'_>,
+        base: [u32; 3],
+        barrier_before: bool,
+    ) -> Result<(), ExecutionError> {
+        let Some(dispatch) = validate_launch(&self.device, launch, base)? else {
             self.skip();
             return Ok(());
         };
-        let device = self.device.clone();
-        let mut recording = device.recording()?;
-        let address = self.arguments.write(&device, &mut recording, launch)?;
-        if self.timing.mark(&device.inner.device, self.command, self.launched) {
-            unsafe { record_launch(&device, self.command, launch, address, dispatch, false) };
+        let mut recording = self.device.locked();
+        let address = self.arguments.write(&self.device, &mut recording, launch)?;
+        let owner: std::sync::Arc<dyn std::any::Any + Send + Sync> = launch.module.owner();
+        if !self
+            .device_wait_owners
+            .iter()
+            .any(|existing| std::sync::Arc::ptr_eq(existing, &owner))
+        {
+            self.device_wait_owners.push(owner);
+        }
+        if dispatch.is_indirect() && !self.indirect_synced {
+            unsafe {
+                emit_barrier(
+                    &self.device.inner.device,
+                    self.command,
+                    prior_to_indirect_barrier_scope(),
+                );
+            }
+            self.indirect_synced = true;
+        }
+        let need_barrier = self.barrier_state == BarrierState::ComputePending;
+        if self.timing.mark(
+            &self.device.inner.device,
+            self.command,
+            need_barrier,
+            dispatch.is_indirect(),
+        ) {
+            unsafe { record_launch(&self.device, self.command, launch, address, dispatch, false) };
         } else {
             unsafe {
                 record_launch(
-                    &device,
+                    &self.device,
                     self.command,
                     launch,
                     address,
                     dispatch,
-                    self.launched && barrier_before,
+                    need_barrier && barrier_before,
                 )
             };
         }
-        self.launched = true;
+        self.barrier_state = BarrierState::ComputePending;
         Ok(())
     }
 
@@ -1312,15 +1732,8 @@ impl<T: Timing> DirectBatch<T> {
         let _recording = self.device.locked();
         let raw = &self.device.inner.device;
         unsafe {
-            if self.launched {
-                barrier(
-                    raw,
-                    self.command,
-                    vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::TRANSFER,
-                    vk::AccessFlags2::MEMORY_WRITE,
-                    vk::PipelineStageFlags2::TRANSFER,
-                    vk::AccessFlags2::TRANSFER_READ | vk::AccessFlags2::TRANSFER_WRITE,
-                );
+            if self.barrier_state == BarrierState::ComputePending {
+                emit_barrier(raw, self.command, transfer_pre_barrier_scope());
             }
             let mut tracker = crate::transfer::TransferBarrierTracker::new();
             for (source, destination, region) in &copies {
@@ -1335,21 +1748,11 @@ impl<T: Timing> DirectBatch<T> {
             // launches (indirect dispatch grids included), and the host once
             // the submission completes (a later submission's own leading
             // barrier orders its reads).
-            barrier(
-                raw,
-                self.command,
-                vk::PipelineStageFlags2::TRANSFER,
-                vk::AccessFlags2::TRANSFER_WRITE,
-                vk::PipelineStageFlags2::COMPUTE_SHADER
-                    | vk::PipelineStageFlags2::TRANSFER
-                    | vk::PipelineStageFlags2::DRAW_INDIRECT
-                    | vk::PipelineStageFlags2::HOST,
-                vk::AccessFlags2::MEMORY_READ
-                    | vk::AccessFlags2::MEMORY_WRITE
-                    | vk::AccessFlags2::HOST_READ,
-            );
+            emit_barrier(raw, self.command, transfer_post_barrier_scope());
         }
-        self.launched = true;
+        if self.barrier_state == BarrierState::Idle {
+            self.barrier_state = BarrierState::PostBarrier;
+        }
         Ok(())
     }
 
@@ -1359,6 +1762,10 @@ impl<T: Timing> DirectBatch<T> {
         let _recording = self.device.locked();
         let raw = &self.device.inner.device;
         let query = u32::try_from(mark).expect("a mark of its stamps");
+        stamps
+            .recorded_at
+            .lock()
+            .expect("stamp recording lock is never poisoned")[mark] = Some(Instant::now());
         unsafe {
             raw.cmd_reset_query_pool(self.command, stamps.pool, query, 1);
             raw.cmd_write_timestamp2(self.command, vk::PipelineStageFlags2::ALL_COMMANDS, stamps.pool, query);
@@ -1367,30 +1774,19 @@ impl<T: Timing> DirectBatch<T> {
 
     /// Submit without waiting.
     pub fn commit(self) -> Result<DirectSubmission<T>, ExecutionError> {
-        self.commit_by(Device::submit_with)
+        self.commit_by(|device, command, waits, device_waits, signals, handed| {
+            device.submit_with(command, waits, device_waits, signals, handed).map(Some)
+        }).map(|submission| submission.expect("unconditional submission"))
     }
 
     /// Submit without waiting iff no host-gated submission is currently parked
     /// in `queue.waiting` or holding entries in `queue.held`. When a host gate
     /// is parked, returns `Ok(None)` and immediately recycles the primary
     /// command buffer on drop without enqueueing anything behind the gate.
-    pub fn commit_if_unheld(mut self) -> Result<Option<DirectSubmission<T>>, ExecutionError> {
-        let stamps = self.end_command()?;
-        let handed = Handed::default();
-        let Some(value) = self.device.submit_with_if_unheld(
-            self.command,
-            &self.waits,
-            &self.device_waits,
-            &self.signals,
-            handed.clone(),
-        )? else {
-            return Ok(None);
-        };
-        Ok(Some(self.finalize_committed(value, stamps, handed)))
+    pub fn commit_if_unheld(self) -> Result<Option<DirectSubmission<T>>, ExecutionError> {
+        self.commit_by(Device::submit_with_if_unheld)
     }
 
-    /// [`Self::commit`] through `submit`, which hands the recorded batch to
-    /// the queue (`Device::submit_with`, or a probe's own).
     fn commit_by(
         mut self,
         submit: impl FnOnce(
@@ -1400,32 +1796,42 @@ impl<T: Timing> DirectBatch<T> {
             &[(vk::Semaphore, u64)],
             &[(vk::Semaphore, u64)],
             Handed,
-        ) -> Result<u64, ExecutionError>,
-    ) -> Result<DirectSubmission<T>, ExecutionError> {
+        ) -> Result<Option<u64>, ExecutionError>,
+    ) -> Result<Option<DirectSubmission<T>>, ExecutionError> {
         let stamps = self.end_command()?;
         let handed = Handed::default();
-        let value = submit(&self.device, self.command, &self.waits, &self.device_waits, &self.signals, handed.clone())?;
-        Ok(self.finalize_committed(value, stamps, handed))
+        match submit(&self.device, self.command, &self.waits, &self.device_waits, &self.signals, handed.clone()) {
+            Ok(Some(value)) => Ok(Some(self.finalize_committed(value, stamps, handed))),
+            Ok(None) => Ok(None),
+            Err(error) => {
+                if error.is_unfenced() {
+                    // GPU state of any staged argument-block rebinds is unknown;
+                    // clear committed snapshots so future rebinds rewrite them.
+                    for (inner, _) in &self.pending_rebinds {
+                        let mut blocks = inner.blocks.lock().expect("graph blocks lock is never poisoned");
+                        for block in blocks.iter_mut() {
+                            block.bytes.clear();
+                        }
+                    }
+                    // No timeline point is safe for recycling the primary,
+                    // argument buffers, graphs or foreign wait semaphores.
+                    std::mem::forget(self);
+                }
+                Err(error)
+            }
+        }
     }
 
     fn end_command(&mut self) -> Result<T::Stamps, ExecutionError> {
-        let device = self.device.clone();
-        let recording = device.recording()?;
-        let raw = &device.inner.device;
+        let recording = self.device.locked();
+        let raw = &self.device.inner.device;
         // The batch's writes to the host. A later submission's reads follow
         // them by its own leading barrier.
         unsafe {
-            barrier(
-                raw,
-                self.command,
-                vk::PipelineStageFlags2::COMPUTE_SHADER,
-                vk::AccessFlags2::SHADER_WRITE,
-                vk::PipelineStageFlags2::HOST,
-                vk::AccessFlags2::HOST_READ,
-            );
+            emit_barrier(raw, self.command, batch_trailing_barrier_scope());
         }
         let stamps = self.timing.end(raw, self.command);
-        let ended = device.inner.vk("vkEndCommandBuffer", |raw| unsafe {
+        let ended = self.device.inner.vk("vkEndCommandBuffer", |raw| unsafe {
             raw.end_command_buffer(self.command)
         });
         drop(recording);
@@ -1434,6 +1840,12 @@ impl<T: Timing> DirectBatch<T> {
     }
 
     fn finalize_committed(&mut self, value: u64, stamps: T::Stamps, handed: Handed) -> DirectSubmission<T> {
+        for (inner, staged) in self.pending_rebinds.drain(..) {
+            let mut blocks = inner.blocks.lock().expect("graph blocks lock is never poisoned");
+            for (held, bytes) in blocks.iter_mut().zip(staged) {
+                held.bytes = bytes;
+            }
+        }
         for graph in &self.replayed {
             graph.last_use.fetch_max(value, Ordering::AcqRel);
         }
@@ -1446,7 +1858,7 @@ impl<T: Timing> DirectBatch<T> {
             value,
             command: Some(RetiredCommand::Primary(self.command)),
             queries: None,
-            arguments: std::mem::take(&mut self.arguments.chunks),
+            arguments: self.arguments.retire_at(value),
             _wait_owners: std::mem::take(&mut self.device_wait_owners),
         });
         DirectSubmission {
@@ -1455,6 +1867,7 @@ impl<T: Timing> DirectBatch<T> {
             _graphs: std::mem::take(&mut self.replayed),
             stamps,
             handed,
+            completed_at: OnceLock::new(),
         }
     }
 }
@@ -1471,8 +1884,9 @@ impl<T: Replayable> DirectBatch<T> {
     /// carried in the command buffer (`vkCmdUpdateBuffer`): nothing is
     /// written through the mapping, which work in flight may still read.
     pub fn rebind(&mut self, graph: &mut DirectGraph, blocks: Vec<Vec<u8>>) -> Result<(), ExecutionError> {
-        assert_eq!(blocks.len(), graph.blocks.len(), "a shape's launches are its graph's");
-        for (held, block) in graph.blocks.iter().zip(&blocks) {
+        let graph_blocks = graph.inner.blocks.lock().expect("graph blocks lock is never poisoned");
+        assert_eq!(blocks.len(), graph_blocks.len(), "a shape's launches are its graph's");
+        for (held, block) in graph_blocks.iter().zip(&blocks) {
             assert!(
                 block.len() as u64 <= held.slot_bytes,
                 "DirectBatch::rebind precondition: argument block ({} bytes) exceeds its recorded slot ({} bytes)",
@@ -1486,39 +1900,51 @@ impl<T: Replayable> DirectBatch<T> {
                 block.len(),
             );
         }
-        if graph.blocks.iter().zip(&blocks).all(|(held, block)| held.bytes == *block) {
+        let staged_pos = self
+            .pending_rebinds
+            .iter()
+            .position(|(inner, _)| std::sync::Arc::ptr_eq(inner, &graph.inner));
+        let unchanged = match staged_pos {
+            Some(pos) => self.pending_rebinds[pos]
+                .1
+                .iter()
+                .zip(&blocks)
+                .all(|(staged, block)| staged == block),
+            None => graph_blocks
+                .iter()
+                .zip(&blocks)
+                .all(|(held, block)| held.bytes == *block),
+        };
+        if unchanged {
             return Ok(());
         }
         let _recording = self.device.locked();
         let raw = &self.device.inner.device;
         unsafe {
-            if self.launched {
-                barrier(
-                    raw,
-                    self.command,
-                    vk::PipelineStageFlags2::COMPUTE_SHADER,
-                    vk::AccessFlags2::SHADER_READ,
-                    vk::PipelineStageFlags2::TRANSFER,
-                    vk::AccessFlags2::TRANSFER_WRITE,
-                );
+            if self.barrier_state == BarrierState::ComputePending {
+                emit_barrier(raw, self.command, rebind_pre_barrier_scope());
             }
-            for (held, block) in graph.blocks.iter_mut().zip(blocks) {
-                if held.bytes != block {
+            for (idx, (held, block)) in graph_blocks.iter().zip(&blocks).enumerate() {
+                let current = match staged_pos {
+                    Some(pos) => self.pending_rebinds[pos].1[idx].as_slice(),
+                    None => held.bytes.as_slice(),
+                };
+                if current != block.as_slice() {
                     let chunk = &graph.inner.arguments[held.chunk];
-                    cmd_update_buffer(raw, self.command, chunk.raw(), chunk.offset() + held.offset, &block);
-                    held.bytes = block;
+                    cmd_update_buffer(raw, self.command, chunk.raw(), chunk.offset() + held.offset, block);
                 }
             }
-            barrier(
-                raw,
-                self.command,
-                vk::PipelineStageFlags2::TRANSFER,
-                vk::AccessFlags2::TRANSFER_WRITE,
-                vk::PipelineStageFlags2::COMPUTE_SHADER,
-                vk::AccessFlags2::SHADER_READ,
-            );
+            emit_barrier(raw, self.command, rebind_post_barrier_scope());
         }
-        self.launched = true;
+        drop(graph_blocks);
+        if let Some(pos) = staged_pos {
+            self.pending_rebinds[pos].1 = blocks;
+        } else {
+            self.pending_rebinds.push((graph.inner.clone(), blocks));
+        }
+        if self.barrier_state == BarrierState::Idle {
+            self.barrier_state = BarrierState::PostBarrier;
+        }
         if !self
             .replayed
             .iter()
@@ -1546,21 +1972,37 @@ impl<T: Replayable> DirectBatch<T> {
     fn execute(
         &mut self,
         graph: &DirectGraph,
-        commands: &[Option<vk::CommandBuffer>],
+        commands: &[Option<Segment>],
     ) -> Result<(), ExecutionError> {
-        let active: Vec<vk::CommandBuffer> = commands.iter().flatten().copied().collect();
+        let mut active = Vec::new();
+        let mut has_indirect = false;
+        for segment in commands.iter().flatten() {
+            active.push(segment.command);
+            has_indirect |= segment.has_indirect;
+        }
         if active.is_empty() {
             return Ok(());
         }
         let _recording = self.device.locked();
         let raw = &self.device.inner.device;
         unsafe {
-            if self.launched {
-                compute_barrier(raw, self.command);
+            for &pipeline in &graph.inner.pipeline_handles {
+                raw.cmd_bind_pipeline(self.command, vk::PipelineBindPoint::COMPUTE, pipeline);
+            }
+            if has_indirect && !self.indirect_synced {
+                emit_barrier(raw, self.command, prior_to_indirect_barrier_scope());
+                self.indirect_synced = true;
+            }
+            if self.barrier_state == BarrierState::ComputePending {
+                if has_indirect {
+                    compute_to_indirect_barrier(raw, self.command);
+                } else {
+                    compute_to_compute_barrier(raw, self.command);
+                }
             }
             raw.cmd_execute_commands(self.command, &active);
         }
-        self.launched = true;
+        self.barrier_state = BarrierState::ComputePending;
         if !self
             .replayed
             .iter()
@@ -1580,11 +2022,106 @@ impl<T: Timing> Drop for DirectBatch<T> {
                 value: 0,
                 command: Some(RetiredCommand::Primary(self.command)),
                 queries: self.timing.queries(),
-                arguments: std::mem::take(&mut self.arguments.chunks),
+                arguments: self.arguments.retire_at(0),
                 _wait_owners: Vec::new(),
             });
         }
     }
+}
+
+/// Vulkan queue timestamp counter domain derived from `timestampValidBits`
+/// and `timestampPeriod`.
+///
+/// Post-hoc bit masking (`(end - start) & mask`) resolves a single counter
+/// wrap but cannot detect multiple wraps or a signed delta crossing half the
+/// counter modulus. Every timestamp interpretation therefore requires an
+/// independent enclosing host duration:
+/// - Unsigned forward intervals (`end - start`) require `host_elapsed < 2^validBits * period`.
+/// - Signed relative mapping against a [`TimelineAnchor`] requires `max_separation < 0.5 * 2^validBits * period`.
+#[derive(Clone, Copy, Debug)]
+struct TimestampDomain {
+    valid_bits: u32,
+    period_ns: f64,
+    mask: u64,
+    wrap_seconds: f64,
+}
+
+impl TimestampDomain {
+    fn from_limits(valid_bits: u32, period_ns: f64) -> Result<Self, ExecutionError> {
+        if valid_bits == 0 {
+            return Err(ExecutionError::SubmissionFailed(
+                "Vulkan queue does not support timestamps (timestampValidBits == 0)".into(),
+            ));
+        }
+        if !period_ns.is_finite() || period_ns <= 0.0 {
+            return Err(ExecutionError::SubmissionFailed(format!(
+                "invalid Vulkan timestampPeriod ({period_ns} ns)"
+            )));
+        }
+        let bits = valid_bits.min(64);
+        let wrap_seconds = 2.0_f64.powi(bits as i32) * (period_ns / 1e9);
+        if !wrap_seconds.is_finite() || wrap_seconds <= 0.0 {
+            return Err(ExecutionError::SubmissionFailed(format!(
+                "invalid Vulkan timestamp wrap period ({wrap_seconds}s for {valid_bits}-bit, {period_ns} ns)"
+            )));
+        }
+        Ok(Self {
+            valid_bits: bits,
+            period_ns,
+            mask: mask(bits),
+            wrap_seconds,
+        })
+    }
+
+    fn half_range_seconds(self) -> f64 {
+        0.5 * self.wrap_seconds
+    }
+
+    fn unsigned_seconds(
+        self,
+        start: u64,
+        end: u64,
+        host_elapsed: Duration,
+    ) -> Result<f64, ExecutionError> {
+        let host_seconds = host_elapsed.as_secs_f64();
+        if host_seconds >= self.wrap_seconds {
+            return Err(ExecutionError::SubmissionFailed(format!(
+                "Vulkan {}-bit timestamp interval may have wrapped: enclosing host duration {:.6}s >= wrap period {:.6}s (timestampPeriod = {} ns)",
+                self.valid_bits, host_seconds, self.wrap_seconds, self.period_ns,
+            )));
+        }
+        let ticks = end.wrapping_sub(start) & self.mask;
+        Ok(ticks as f64 * self.period_ns / 1e9)
+    }
+
+    fn check_signed_separation(self, max_host_separation: Duration) -> Result<(), ExecutionError> {
+        let sep_seconds = max_host_separation.as_secs_f64();
+        let half_range = self.half_range_seconds();
+        if sep_seconds >= half_range {
+            return Err(ExecutionError::SubmissionFailed(format!(
+                "Vulkan {}-bit timestamp anchor mapping may have wrapped: enclosing host separation {:.6}s >= half-range {:.6}s (timestampPeriod = {} ns)",
+                self.valid_bits, sep_seconds, half_range, self.period_ns,
+            )));
+        }
+        Ok(())
+    }
+
+    fn signed_offset_seconds(self, anchor_ticks: u64, ticks: u64) -> f64 {
+        let elapsed = ticks.wrapping_sub(anchor_ticks) & self.mask;
+        // A tick before the anchor wraps to a huge value: take it negative.
+        let signed = if elapsed > self.mask / 2 {
+            -(((anchor_ticks.wrapping_sub(ticks)) & self.mask) as f64)
+        } else {
+            elapsed as f64
+        };
+        signed * self.period_ns / 1e9
+    }
+}
+
+/// Exact upper bound on `|t_b - t_a|` for `t_a in [a.0, a.1]` and `t_b in [b.0, b.1]`.
+fn enclosing_separation(a: (Instant, Instant), b: (Instant, Instant)) -> Duration {
+    b.1.saturating_duration_since(a.0)
+        .max(a.1.saturating_duration_since(b.0))
 }
 
 /// The samples of a [`TimelineAnchor`].
@@ -1599,14 +2136,25 @@ const ANCHOR_SAMPLES: usize = 16;
 pub struct TimelineAnchor {
     ticks: u64,
     host_seconds: f64,
-    period: f64,
-    mask: u64,
+    host_window: (Instant, Instant),
+    domain: TimestampDomain,
+}
+
+/// Witness that a submission's enclosing host window lies strictly within
+/// [`TimelineAnchor`]'s unambiguous signed half-range (`0.5 * 2^validBits * period`).
+struct CheckedAnchor<'a>(&'a TimelineAnchor);
+
+impl CheckedAnchor<'_> {
+    fn place(&self, ticks: u64) -> f64 {
+        self.0.host_seconds + self.0.domain.signed_offset_seconds(self.0.ticks, ticks)
+    }
 }
 
 impl TimelineAnchor {
     pub fn record(device: &Device, host_clock: impl Fn() -> f64) -> Result<Self, ExecutionError> {
         let limits = device.info().limits;
-        let (period, mask) = (limits.timestamp_period, mask(limits.timestamp_valid_bits));
+        let domain =
+            TimestampDomain::from_limits(limits.timestamp_valid_bits, limits.timestamp_period)?;
         let mut anchor: Option<Self> = None;
         for _ in 0..ANCHOR_SAMPLES {
             let submission = DirectBatch::new(device)?.commit()?;
@@ -1614,25 +2162,31 @@ impl TimelineAnchor {
                 std::hint::spin_loop();
             }
             let host_seconds = host_clock();
-            let sample = Self { ticks: submission.timestamps(2)?[1], host_seconds, period, mask };
+            let ticks = submission.timestamps(2)?[1];
+            let host_window = submission.enclosing_host_window();
+            let sample = Self {
+                ticks,
+                host_seconds,
+                host_window,
+                domain,
+            };
             // Read before the anchor so far places its end: read sooner
             // after it.
-            if anchor.as_ref().is_none_or(|anchor| sample.host_seconds < anchor.place(sample.ticks)) {
+            let sooner = match &anchor {
+                None => true,
+                Some(anchor) => sample.host_seconds < anchor.verify(sample.host_window)?.place(sample.ticks),
+            };
+            if sooner {
                 anchor = Some(sample);
             }
         }
         Ok(anchor.expect("an anchor takes samples"))
     }
 
-    fn place(&self, ticks: u64) -> f64 {
-        let elapsed = ticks.wrapping_sub(self.ticks) & self.mask;
-        // A tick before the anchor wraps to a huge value: take it negative.
-        let signed = if elapsed > self.mask / 2 {
-            -(((self.ticks.wrapping_sub(ticks)) & self.mask) as f64)
-        } else {
-            elapsed as f64
-        };
-        self.host_seconds + signed * self.period / 1e9
+    fn verify(&self, window: (Instant, Instant)) -> Result<CheckedAnchor<'_>, ExecutionError> {
+        self.domain
+            .check_signed_separation(enclosing_separation(self.host_window, window))?;
+        Ok(CheckedAnchor(self))
     }
 }
 
@@ -1653,6 +2207,8 @@ pub struct DirectSubmission<T: Timing = Measured> {
     _graphs: Vec<std::sync::Arc<GraphInner>>,
     stamps: T::Stamps,
     handed: Handed,
+    /// First host instant at which completion was observed (`completed() == true` or `finish()`).
+    completed_at: OnceLock<Instant>,
 }
 
 impl<T: Timing> DirectSubmission<T> {
@@ -1660,14 +2216,14 @@ impl<T: Timing> DirectSubmission<T> {
     /// that took it: at its commit, or, where it was held behind a host
     /// gate, when the gate's raising released it (`None` while it is held,
     /// or where the queue refused it).
-    pub fn handed(&self) -> Option<(std::time::Instant, std::time::Instant)> {
+    pub fn handed(&self) -> Option<(Instant, Instant)> {
         self.handed.handed.get().copied()
     }
 
     /// When the host raised the last gate the batch was handed to the queue
     /// waiting on, and why; `None` where it was handed over with its gates
     /// raised (or none), or the queue refused it.
-    pub fn opened(&self) -> Option<(std::time::Instant, GateOpening)> {
+    pub fn opened(&self) -> Option<(Instant, GateOpening)> {
         self.handed.opened.get().copied()
     }
 
@@ -1675,18 +2231,35 @@ impl<T: Timing> DirectSubmission<T> {
     /// runs, and its error where the queue refused it or the device is
     /// lost.
     pub fn completed(&self) -> Result<bool, ExecutionError> {
-        self.device.reached(self.value)
+        let done = self.device.reached(self.value)?;
+        if done {
+            let _ = self.completed_at.set(Instant::now());
+        }
+        Ok(done)
     }
 
     /// Wait for the batch to end and report its outcome.
     pub fn finish(&self) -> Result<(), ExecutionError> {
-        self.device.wait(self.value)
+        self.device.wait(self.value)?;
+        let _ = self.completed_at.set(Instant::now());
+        Ok(())
     }
 
     /// The `(semaphore, value)` timeline pair this submission signals on
     /// completion, for cross-queue device waits (`TransferQueue::copy_after`).
     pub fn timeline_wait(&self) -> (vk::Semaphore, u64) {
         (self.device.timeline_semaphore(), self.value)
+    }
+
+    /// Host monotonic window `[handed_before, completed_at]` that strictly
+    /// encloses the submission's GPU execution after `finish()` succeeds.
+    fn enclosing_host_window(&self) -> (Instant, Instant) {
+        let completed = *self.completed_at.get_or_init(Instant::now);
+        let started = self
+            .handed()
+            .map(|(before, _)| before)
+            .expect("completed Vulkan submission has a handover timestamp");
+        (started, completed)
     }
 }
 
@@ -1705,17 +2278,23 @@ impl<T: HasTimestamps> DirectSubmission<T> {
     pub fn device_seconds(&self) -> Result<f64, ExecutionError> {
         let end = T::end_query(&self.stamps);
         let values = self.timestamps(end + 1)?;
+        let (started, completed) = self.enclosing_host_window();
         let limits = self.device.info().limits;
-        let ticks =
-            values[end as usize].wrapping_sub(values[0]) & mask(limits.timestamp_valid_bits);
-        Ok(ticks as f64 * limits.timestamp_period / 1e9)
+        let domain =
+            TimestampDomain::from_limits(limits.timestamp_valid_bits, limits.timestamp_period)?;
+        domain.unsigned_seconds(
+            values[0],
+            values[end as usize],
+            completed.saturating_duration_since(started),
+        )
     }
 
     /// The completed batch's device interval on the anchor's host clock.
     pub fn device_interval(&self, anchor: &TimelineAnchor) -> Result<(f64, f64), ExecutionError> {
         let end = T::end_query(&self.stamps);
         let values = self.timestamps(end + 1)?;
-        Ok((anchor.place(values[0]), anchor.place(values[end as usize])))
+        let placed = anchor.verify(self.enclosing_host_window())?;
+        Ok((placed.place(values[0]), placed.place(values[end as usize])))
     }
 }
 
@@ -1729,6 +2308,7 @@ impl DirectSubmission<Timed> {
     ) -> Result<Vec<Option<(f64, f64)>>, ExecutionError> {
         let marks = &self.stamps.marks;
         let values = self.timestamps(self.stamps.end + 1)?;
+        let placed = anchor.verify(self.enclosing_host_window())?;
         let mut intervals = Vec::with_capacity(marks.len());
         for (index, mark) in marks.iter().enumerate() {
             let Some(mark) = mark else {
@@ -1742,8 +2322,8 @@ impl DirectSubmission<Timed> {
                 .copied()
                 .unwrap_or(self.stamps.end);
             intervals.push(Some((
-                anchor.place(values[*mark as usize]),
-                anchor.place(values[end as usize]),
+                placed.place(values[*mark as usize]),
+                placed.place(values[end as usize]),
             )));
         }
         Ok(intervals)
@@ -2157,6 +2737,42 @@ mod argument_block_tests {
     }
 
     #[test]
+    fn split_primaries_hold_one_argument_arena_through_the_last_committed_slice() {
+        for description in crate::test_devices() {
+            let device = Device::open(
+                description.info.uuid,
+                crate::unbounded_stores(&description.info),
+                &Default::default(),
+            ).expect("a device meeting the floor opens");
+            let mut first = DirectBatch::new(&device).unwrap();
+            let mut middle = DirectBatch::unmeasured(&device).unwrap();
+            let mut abandoned = DirectBatch::timed(&device, 1).unwrap();
+            let BatchArguments::Private(arguments) = &mut first.arguments else {
+                panic!("a single primary starts with private storage");
+            };
+            let mut recording = device.recording().unwrap();
+            arguments.chunks.push(device.argument_chunk(&mut recording).unwrap());
+            drop(recording);
+            middle.continue_arguments_from(&mut first);
+            abandoned.continue_arguments_from(&mut middle);
+            let BatchArguments::Shared(shared) = &abandoned.arguments else {
+                panic!("mixed timing modes share an arena");
+            };
+            let shared = Arc::clone(shared);
+            assert_eq!(Arc::strong_count(&shared), 4);
+            assert_eq!(shared.blocks.lock().unwrap().chunks.len(), 1);
+            let first = first.commit().unwrap();
+            let middle = middle.commit().unwrap();
+            drop(abandoned);
+            assert!(first.timeline_wait().1 < middle.timeline_wait().1);
+            assert_eq!(shared.last_use.load(Ordering::Acquire), middle.timeline_wait().1);
+            assert_eq!(Arc::strong_count(&shared), 1);
+            drop(shared);
+            middle.finish().unwrap();
+        }
+    }
+
+    #[test]
     fn empty_graph_segments_allocate_and_execute_no_secondary_command_buffers() {
         let Ok(devices) = crate::discover() else {
             return;
@@ -2181,8 +2797,213 @@ mod argument_block_tests {
             batch.replay(&graph).unwrap();
             batch.replay_segments(&graph, 0..0).unwrap();
             batch.replay_segments(&graph, 1..2).unwrap();
-            assert!(!batch.launched, "replaying empty segments must not execute commands");
+            assert_eq!(
+                batch.barrier_state,
+                BarrierState::Idle,
+                "replaying empty segments must not execute commands"
+            );
             batch.commit().unwrap().finish().unwrap();
         }
+    }
+}
+
+#[test]
+fn dispatch_base_bounds_preserve_counts_and_indirect_semantics() {
+    let limits = [11, 13, 17];
+    let base = [9, 10, 13];
+    let counts = [2, 3, 4];
+    let validate = |grid, base| validate_dispatch(limits, grid, base, 16);
+    assert_eq!(
+        validate(LaunchGrid::Direct(counts), base).unwrap(),
+        ValidatedLaunch::Active { grid: Some([2, 3, 4]), group: None },
+    );
+    for axis in 0..3 {
+        let mut overflow = counts;
+        overflow[axis] += 1;
+        assert!(validate(LaunchGrid::Direct(overflow), base).is_err());
+        let mut distant = [0; 3];
+        distant[axis] = u32::MAX;
+        assert!(validate(LaunchGrid::Direct([1; 3]), distant).is_err());
+    }
+    assert!(validate(LaunchGrid::Direct([u64::MAX, 1, 1]), base).is_err());
+    assert_eq!(
+        validate(LaunchGrid::Direct([0, 1, 1]), base).unwrap(),
+        ValidatedLaunch::Empty,
+    );
+    assert!(validate(LaunchGrid::Indirect, base).is_err());
+    assert_eq!(
+        validate(LaunchGrid::Indirect, [0; 3]).unwrap(),
+        ValidatedLaunch::Active { grid: None, group: None },
+    );
+}
+
+#[cfg(test)]
+mod barrier_tests {
+    use super::*;
+
+    #[test]
+    fn compute_to_compute_barrier_uses_memory_visibility_and_omits_draw_indirect() {
+        let direct = compute_to_compute_barrier_scope();
+        assert_eq!(direct.src_stage, vk::PipelineStageFlags2::COMPUTE_SHADER);
+        assert_eq!(direct.src_access, vk::AccessFlags2::MEMORY_WRITE);
+        assert_eq!(direct.dst_stage, vk::PipelineStageFlags2::COMPUTE_SHADER);
+        assert_eq!(
+            direct.dst_access,
+            vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE
+        );
+        assert!(!direct.dst_stage.contains(vk::PipelineStageFlags2::DRAW_INDIRECT));
+        assert!(!direct.dst_access.contains(vk::AccessFlags2::INDIRECT_COMMAND_READ));
+
+        let indirect = compute_to_indirect_barrier_scope();
+        assert_eq!(indirect.src_stage, vk::PipelineStageFlags2::COMPUTE_SHADER);
+        assert_eq!(indirect.src_access, vk::AccessFlags2::MEMORY_WRITE);
+        assert!(indirect.dst_stage.contains(vk::PipelineStageFlags2::COMPUTE_SHADER));
+        assert!(indirect.dst_stage.contains(vk::PipelineStageFlags2::DRAW_INDIRECT));
+        assert!(indirect.dst_access.contains(vk::AccessFlags2::MEMORY_READ));
+        assert!(indirect.dst_access.contains(vk::AccessFlags2::MEMORY_WRITE));
+        assert!(indirect.dst_access.contains(vk::AccessFlags2::INDIRECT_COMMAND_READ));
+    }
+
+    #[test]
+    fn transfer_rebind_and_batch_barriers_cover_bda_and_host_visibility() {
+        let leading = batch_leading_barrier_scope();
+        assert!(leading.src_stage.contains(vk::PipelineStageFlags2::ALL_COMMANDS));
+        assert!(leading.src_stage.contains(vk::PipelineStageFlags2::HOST));
+        assert!(leading.src_access.contains(vk::AccessFlags2::MEMORY_WRITE));
+        assert!(leading.src_access.contains(vk::AccessFlags2::HOST_WRITE));
+        assert!(leading.dst_stage.contains(vk::PipelineStageFlags2::COMPUTE_SHADER));
+        assert!(leading.dst_stage.contains(vk::PipelineStageFlags2::TRANSFER));
+        assert!(leading.dst_access.contains(vk::AccessFlags2::MEMORY_READ));
+        assert!(leading.dst_access.contains(vk::AccessFlags2::MEMORY_WRITE));
+
+        let prior_indirect = prior_to_indirect_barrier_scope();
+        assert!(prior_indirect.src_stage.contains(vk::PipelineStageFlags2::ALL_COMMANDS));
+        assert!(prior_indirect.src_stage.contains(vk::PipelineStageFlags2::HOST));
+        assert!(prior_indirect.src_access.contains(vk::AccessFlags2::MEMORY_WRITE));
+        assert!(prior_indirect.src_access.contains(vk::AccessFlags2::HOST_WRITE));
+        assert_eq!(prior_indirect.dst_stage, vk::PipelineStageFlags2::DRAW_INDIRECT);
+        assert_eq!(prior_indirect.dst_access, vk::AccessFlags2::INDIRECT_COMMAND_READ);
+
+        let transfer_pre = transfer_pre_barrier_scope();
+        assert!(transfer_pre.src_stage.contains(vk::PipelineStageFlags2::COMPUTE_SHADER));
+        assert!(transfer_pre.src_stage.contains(vk::PipelineStageFlags2::TRANSFER));
+        assert_eq!(transfer_pre.src_access, vk::AccessFlags2::MEMORY_WRITE);
+        assert_eq!(transfer_pre.dst_stage, vk::PipelineStageFlags2::TRANSFER);
+        assert_eq!(
+            transfer_pre.dst_access,
+            vk::AccessFlags2::TRANSFER_READ | vk::AccessFlags2::TRANSFER_WRITE
+        );
+
+        let transfer_post = transfer_post_barrier_scope();
+        assert_eq!(transfer_post.src_stage, vk::PipelineStageFlags2::TRANSFER);
+        assert_eq!(transfer_post.src_access, vk::AccessFlags2::TRANSFER_WRITE);
+        assert!(transfer_post.dst_stage.contains(vk::PipelineStageFlags2::COMPUTE_SHADER));
+        assert!(transfer_post.dst_stage.contains(vk::PipelineStageFlags2::DRAW_INDIRECT));
+        assert!(transfer_post.dst_stage.contains(vk::PipelineStageFlags2::HOST));
+        assert!(transfer_post.dst_access.contains(vk::AccessFlags2::MEMORY_READ));
+        assert!(transfer_post.dst_access.contains(vk::AccessFlags2::MEMORY_WRITE));
+        assert!(transfer_post.dst_access.contains(vk::AccessFlags2::HOST_READ));
+
+        let rebind_pre = rebind_pre_barrier_scope();
+        assert!(rebind_pre.src_stage.contains(vk::PipelineStageFlags2::COMPUTE_SHADER));
+        assert!(rebind_pre.src_stage.contains(vk::PipelineStageFlags2::TRANSFER));
+        assert_eq!(rebind_pre.src_access, vk::AccessFlags2::MEMORY_WRITE);
+        assert_eq!(rebind_pre.dst_stage, vk::PipelineStageFlags2::TRANSFER);
+        assert_eq!(rebind_pre.dst_access, vk::AccessFlags2::TRANSFER_WRITE);
+
+        let rebind_post = rebind_post_barrier_scope();
+        assert_eq!(rebind_post.src_stage, vk::PipelineStageFlags2::TRANSFER);
+        assert_eq!(rebind_post.src_access, vk::AccessFlags2::TRANSFER_WRITE);
+        assert_eq!(rebind_post.dst_stage, vk::PipelineStageFlags2::COMPUTE_SHADER);
+        assert_eq!(rebind_post.dst_access, vk::AccessFlags2::MEMORY_READ);
+
+        let trailing = batch_trailing_barrier_scope();
+        assert!(trailing.src_stage.contains(vk::PipelineStageFlags2::COMPUTE_SHADER));
+        assert!(trailing.src_stage.contains(vk::PipelineStageFlags2::TRANSFER));
+        assert_eq!(trailing.src_access, vk::AccessFlags2::MEMORY_WRITE);
+        assert_eq!(trailing.dst_stage, vk::PipelineStageFlags2::HOST);
+        assert_eq!(trailing.dst_access, vk::AccessFlags2::HOST_READ);
+    }
+
+    #[test]
+    fn timestamp_domain_enforces_enclosing_host_duration_wrap_guards() {
+        // 32-bit counter at 1 ns/tick: wrap = 4.294967296 s, half-range = 2.147483648 s.
+        let d32 = TimestampDomain::from_limits(32, 1.0).expect("valid 32-bit domain");
+        assert!((d32.wrap_seconds - 4.294967296).abs() < 1e-12);
+        assert!((d32.half_range_seconds() - 2.147483648).abs() < 1e-12);
+
+        // Single counter wrap across 0xFFFF_FF00 -> 0x0000_0100 is unambiguous when
+        // enclosing host duration < 2^32 * period.
+        let secs = d32
+            .unsigned_seconds(0xFFFF_FF00, 0x0000_0100, Duration::from_millis(10))
+            .expect("below full wrap period succeeds");
+        assert!((secs - 512e-9).abs() < 1e-15);
+
+        // Just below full wrap period succeeds; at/above wrap period rejects even
+        // when masked tick delta looks tiny (cannot distinguish 0 vs >=1 wraps).
+        assert!(d32
+            .unsigned_seconds(100, 200, Duration::from_nanos(4_294_967_295))
+            .is_ok());
+        let err = d32
+            .unsigned_seconds(100, 200, Duration::from_nanos(4_294_967_296))
+            .expect_err("enclosing duration >= wrap period must reject");
+        assert!(matches!(err, ExecutionError::SubmissionFailed(ref m) if m.contains("may have wrapped")));
+        assert!(d32
+            .unsigned_seconds(100, 200, Duration::from_secs(5))
+            .is_err());
+
+        // Signed relative mapping (`TimelineAnchor`) requires enclosing separation < half-range.
+        let base = Instant::now();
+        let anchor = TimelineAnchor {
+            ticks: 0xFFFF_FF00,
+            host_seconds: 10.0,
+            host_window: (base, base + Duration::from_micros(50)),
+            domain: d32,
+        };
+        // Forward within half-range (wrap across 2^32 -> +512 ns).
+        let fwd_window = (
+            base + Duration::from_millis(100),
+            base + Duration::from_millis(101),
+        );
+        let placed = anchor.verify(fwd_window).expect("within half-range");
+        assert!((placed.place(0x0000_0100) - (10.0 + 512e-9)).abs() < 1e-15);
+
+        // Backward within half-range (tick before anchor -> negative offset).
+        let placed_back = anchor
+            .verify((base, base + Duration::from_millis(1)))
+            .expect("overlapping window within half-range");
+        assert!((placed_back.place(0xFFFF_FE00) - (10.0 - 256e-9)).abs() < 1e-15);
+
+        // Enclosing separation at or above half-range (2.147483648 s) rejects.
+        let exact_half = (
+            base + Duration::from_nanos(2_147_483_000),
+            base + Duration::from_nanos(2_147_483_648),
+        );
+        assert!(anchor.verify(exact_half).is_err());
+
+        // Pre-anchor window whose earliest bound is >= half-range before anchor end rejects.
+        let early_base = base + Duration::from_secs(3);
+        let late_anchor = TimelineAnchor {
+            ticks: 1000,
+            host_seconds: 13.0,
+            host_window: (early_base, early_base + Duration::from_micros(50)),
+            domain: d32,
+        };
+        assert!(late_anchor
+            .verify((base, base + Duration::from_millis(1)))
+            .is_err());
+
+        // 64-bit counter at 1 ns/tick allows long host durations without false rejection.
+        let d64 = TimestampDomain::from_limits(64, 1.0).expect("valid 64-bit domain");
+        let secs64 = d64
+            .unsigned_seconds(u64::MAX - 99, 100, Duration::from_secs(3600))
+            .expect("64-bit counter does not wrap in 1 hour");
+        assert!((secs64 - 200e-9).abs() < 1e-15);
+
+        // Unsupported / invalid limits fail explicitly.
+        assert!(TimestampDomain::from_limits(0, 1.0).is_err());
+        assert!(TimestampDomain::from_limits(32, 0.0).is_err());
+        assert!(TimestampDomain::from_limits(32, -1.0).is_err());
+        assert!(TimestampDomain::from_limits(32, f64::NAN).is_err());
     }
 }

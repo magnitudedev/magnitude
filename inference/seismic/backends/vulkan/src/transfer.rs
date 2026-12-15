@@ -24,10 +24,10 @@
 //!   signal or submission → the waiting submission is one happens-before
 //!   chain. No kernel waits on the transfer queue itself.
 
-use crate::device::{barrier, Device, Inner};
+use crate::device::{barrier, emit_barrier, BarrierScope, Device, Inner};
 use crate::Buffer;
 use ash::vk;
-use seismic_compiler::errors::ExecutionError;
+use seismic_native_target::errors::ExecutionError;
 use std::any::Any;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -199,6 +199,8 @@ type WaitOwner = Arc<dyn Any + Send + Sync>;
 
 struct State {
     pool: vk::CommandPool,
+    /// Highest timeline value handed to the side queue (for bounded wait upper-bound checks).
+    submitted: u64,
     /// Command buffers and foreign wait-semaphore owners of batches submitted,
     /// retained until `self.semaphore` reaches `value`, and free command buffers.
     flying: Vec<(u64, vk::CommandBuffer, Vec<WaitOwner>)>,
@@ -244,12 +246,20 @@ pub struct TransferQueue {
     device: Device,
     semaphore: Arc<TimelineSemaphore>,
     state: Mutex<State>,
+    #[cfg(test)]
+    activity: Option<seismic_lang::registry::TestDevice>,
 }
 
 impl TransferQueue {
     /// A queue on `device`'s second queue, whose timeline holds 0; why the
     /// device has none (a family of one queue).
     pub fn new(device: &Device) -> Result<Self, ExecutionError> {
+        // Backend tests open the device directly, bypassing the runtime
+        // recorder. An open without a usable side queue earns no work.
+        #[cfg(test)]
+        let activity = seismic_lang::registry::TestDevice::opened(
+            seismic_lang::registry::BackendName::Vulkan,
+        );
         if !device.has_side_queue() {
             return Err(ExecutionError::SubmissionFailed(
                 "the device has no second queue: no transfer runs beside its work".into(),
@@ -280,7 +290,9 @@ impl TransferQueue {
                 inner: Arc::clone(&device.inner),
                 raw: semaphore,
             }),
-            state: Mutex::new(State { pool, flying: Vec::new(), free: Vec::new() }),
+            state: Mutex::new(State { pool, submitted: 0, flying: Vec::new(), free: Vec::new() }),
+            #[cfg(test)]
+            activity,
         })
     }
 
@@ -300,10 +312,9 @@ impl TransferQueue {
 
     /// Queue `items` as one batch, which raises the timeline to `value`
     /// once every run has landed and every signal is written: the caller
-    /// numbers batches, each above the last. A batch that is invalid or
-    /// fails is refused before it is submitted. The caller copies only into
-    /// bytes no queued work reaches, and keeps the sources' bytes until
-    /// then.
+    /// numbers batches, each above the last. Only an unfenced error may have
+    /// issued copies. The caller retains their backing until retirement and
+    /// permanently quarantines it if the queue loses completion evidence.
     pub fn copy(&self, items: &[TransferItem<'_>], value: u64) -> Result<(), ExecutionError> {
         self.copy_after(items, value, &[], Vec::new())
     }
@@ -402,14 +413,7 @@ impl TransferQueue {
                     // The batch's writes are made available to later work and
                     // to the host, which reads a copy into host storage once
                     // its wait on the batch's value returns.
-                    barrier(
-                        raw,
-                        command,
-                        vk::PipelineStageFlags2::TRANSFER,
-                        vk::AccessFlags2::TRANSFER_WRITE,
-                        vk::PipelineStageFlags2::ALL_COMMANDS | vk::PipelineStageFlags2::HOST,
-                        vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE | vk::AccessFlags2::HOST_READ,
-                    );
+                    emit_barrier(raw, command, BarrierScope::transfer_write_to_all());
                 }
                 self.device
                     .inner
@@ -437,12 +441,14 @@ impl TransferQueue {
             .wait_semaphore_infos(&wait_infos)
             .command_buffer_infos(&commands)
             .signal_semaphore_infos(&signals);
-        if let Err(error) = self.device.submit_side(&[submit]) {
+        let outcome = self.device.submit_side(&[submit]);
+        if outcome.as_ref().is_err_and(|error| !error.is_unfenced()) {
             state.free.push(command);
-            return Err(error);
+        } else {
+            state.submitted = state.submitted.max(value);
+            state.flying.push((value, command, wait_owners));
         }
-        state.flying.push((value, command, wait_owners));
-        Ok(())
+        outcome
     }
 
     /// The command buffers of completed batches, free again, and their
@@ -470,7 +476,28 @@ impl TransferQueue {
     /// Wait at most `timeout` for batch `value`; whether it completed, or
     /// why the device can make no progress.
     pub fn wait(&self, value: u64, timeout: Duration) -> Result<bool, ExecutionError> {
-        self.device.inner.wait_semaphore(self.semaphore.raw(), value, timeout)
+        self.device
+            .inner
+            .wait_semaphore(self.semaphore.raw(), value, timeout)
+            .map_err(ExecutionError::unfenced)
+    }
+
+    /// Wait for batch `value` to complete in bounded chunks, detecting device
+    /// loss, timeline counter regression, out-of-bounds counter garbage, or
+    /// silent driver TDR stalls instead of spinning forever.
+    pub fn finish(&self, value: u64) -> Result<(), ExecutionError> {
+        if value == 0 {
+            return Ok(());
+        }
+        self.device
+            .inner
+            .wait_timeline_bounded(self.semaphore.raw(), value, true, || {
+                self.state
+                    .lock()
+                    .expect("transfer lock is never poisoned")
+                    .submitted
+            })
+            .map_err(ExecutionError::unfenced)
     }
 }
 
@@ -482,26 +509,31 @@ impl Drop for TransferQueue {
     /// dropped. Where the wait fails (the device is lost) they are never
     /// freed: a batch may still use them.
     fn drop(&mut self) {
-        if self.device.inner.is_lost() {
-            return;
-        }
         let state = self.state.get_mut().expect("transfer lock is never poisoned");
         let last = state.flying.iter().map(|(value, _, _)| *value).max().unwrap_or(0);
+        let submitted = state.submitted.max(last);
         let raw = &self.device.inner.device;
         let drained = last == 0
             || self
                 .device
                 .inner
-                .wait_timeline_bounded(self.semaphore.raw(), last, false, || last)
+                .wait_timeline_bounded(self.semaphore.raw(), last, false, || submitted)
                 .is_ok();
-        if drained {
-            unsafe {
-                raw.destroy_command_pool(state.pool, None);
+        // A nonzero signal observed here proves a real submission retired,
+        // even in tests that intentionally drop the queue without waiting.
+        #[cfg(test)]
+        if drained && last != 0 {
+            if let Some(activity) = &self.activity {
+                activity.ran();
             }
-        } else {
-            // Keep the semaphore alive if waiting failed or stalled so a
-            // still-running batch cannot signal a destroyed handle.
+        }
+        if !drained {
+            // Both sides of the wait must stay alive, including the command
+            // pool and device that the timeline owner holds open.
+            std::mem::forget(std::mem::take(&mut state.flying));
             std::mem::forget(Arc::clone(&self.semaphore));
+        } else if !self.device.inner.is_lost() {
+            unsafe { raw.destroy_command_pool(state.pool, None) };
         }
     }
 }

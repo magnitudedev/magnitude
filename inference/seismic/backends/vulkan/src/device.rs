@@ -9,7 +9,7 @@ use crate::device_info::{self, Description, DeviceInfo, FormationTarget, Probed,
 use crate::instance::{Instance, LoaderError};
 use crate::memory::{Buffer, DevicePools, Memory, MemoryStores, Pool, Range};
 use ash::vk;
-use seismic_compiler::errors::ExecutionError;
+use seismic_native_target::errors::ExecutionError;
 use seismic_memory::entry::{Charge, Entry};
 use seismic_native_target::GateOpening;
 use std::ffi::CStr;
@@ -42,7 +42,7 @@ pub(crate) fn memory_call<T>(
         memory,
         || {
             let budget = memory.memory_budget();
-            seismic_compiler::errors::RefusalReading::HeapBudget {
+            seismic_native_target::errors::RefusalReading::HeapBudget {
                 budget: budget.heap_budget_bytes,
                 usage: budget.heap_usage_bytes,
             }
@@ -77,7 +77,7 @@ fn memory_call_with_reading<T>(
     what: &str,
     required: u64,
     memory: &Memory,
-    device_oom_reading: impl FnOnce() -> seismic_compiler::errors::RefusalReading,
+    device_oom_reading: impl FnOnce() -> seismic_native_target::errors::RefusalReading,
     fallback: fn(String) -> ExecutionError,
 ) -> Result<T, ExecutionError> {
     result.map_err(|error| {
@@ -104,7 +104,7 @@ fn classify_vk_error(
     error: vk::Result,
     what: &str,
     required: u64,
-    device_oom_reading: impl FnOnce() -> seismic_compiler::errors::RefusalReading,
+    device_oom_reading: impl FnOnce() -> seismic_native_target::errors::RefusalReading,
     objects: impl FnOnce() -> (u64, u64),
     fallback: fn(String) -> ExecutionError,
 ) -> ExecutionError {
@@ -117,14 +117,14 @@ fn classify_vk_error(
         vk::Result::ERROR_OUT_OF_HOST_MEMORY | vk::Result::ERROR_MEMORY_MAP_FAILED => {
             ExecutionError::DeviceRefused {
                 required,
-                reading: seismic_compiler::errors::RefusalReading::Host,
+                reading: seismic_native_target::errors::RefusalReading::Host,
             }
         }
         vk::Result::ERROR_TOO_MANY_OBJECTS => {
             let (limit, held) = objects();
             ExecutionError::DeviceRefused {
                 required,
-                reading: seismic_compiler::errors::RefusalReading::MemoryObjects { limit, held },
+                reading: seismic_native_target::errors::RefusalReading::MemoryObjects { limit, held },
             }
         }
         other => fallback(format!("{what} failed: {other}")),
@@ -136,6 +136,21 @@ fn classify_vk_error(
 /// ~8 KiB GPU memory), eliminating per-submission `vkCreateQueryPool` /
 /// `vkDestroyQueryPool` driver BO churn.
 pub(crate) const TIMESTAMP_SLAB_QUERIES: u32 = 1024;
+
+/// vkQueueSubmit2 guarantees unaffected resources for these two errors.
+/// After any other failure the opening cannot safely accept more work.
+/// https://docs.vulkan.org/refpages/latest/refpages/source/vkQueueSubmit2.html
+fn submission_failure(
+    code: vk::Result,
+    capacity: impl FnOnce(vk::Result) -> ExecutionError,
+) -> ExecutionError {
+    match code {
+        vk::Result::ERROR_OUT_OF_HOST_MEMORY | vk::Result::ERROR_OUT_OF_DEVICE_MEMORY => capacity(code),
+        other => ExecutionError::DeviceLost(format!(
+            "vkQueueSubmit2: cannot establish retirement after {other}"
+        )).unfenced(),
+    }
+}
 
 /// Minimum pooled primary command buffers retained across queue drains so
 /// bursty multi-submission steps never churn `vkAllocateCommandBuffers` /
@@ -203,7 +218,7 @@ impl OpenError {
     /// [`Self::DeviceLost`]; for want of memory, [`Self::Busy`].
     fn of(error: ExecutionError) -> Self {
         match error {
-            ExecutionError::DeviceLost(_) => Self::DeviceLost(error.to_string()),
+            cause if cause.is_device_lost() => Self::DeviceLost(cause.to_string()),
             other if other.capacity_refusal().is_some() => Self::Busy(other.to_string()),
             other => Self::Creation(other.to_string()),
         }
@@ -243,9 +258,6 @@ struct Staging {
     pool: vk::CommandPool,
     command: vk::CommandBuffer,
     range: Range,
-    /// Timeline value of the last submitted transfer using this staging
-    /// command buffer and range; 0 when no submission is in flight.
-    last_value: u64,
 }
 
 /// One step of unmapped device storage staged on the first queue
@@ -528,7 +540,7 @@ impl Drop for Primary<'_> {
 }
 
 /// Bytes of one argument chunk.
-pub(crate) const ARGUMENT_CHUNK_BYTES: u64 = 256 << 10;
+pub(crate) use seismic_native_target::graph_cost::VULKAN_ARGUMENT_CHUNK_BYTES as ARGUMENT_CHUNK_BYTES;
 
 /// Maximum submissions held on the host behind a shut gate before new batches
 /// wait on `handover` for room. Large enough for an entire multi-layer model
@@ -784,23 +796,6 @@ fn release_queue(
     }
 }
 
-/// Whether a staging command pool and buffer range are safe to destroy when an
-/// [`Opened`] drops: either no transfer is in flight (`last_value == 0`), the
-/// timeline wait confirmed completion, or the device is lost (Vulkan permits
-/// destroying objects after `VK_ERROR_DEVICE_LOST`). On a non-`DeviceLost`
-/// wait failure, the submission may still be in flight, so destruction is
-/// skipped to prevent Vulkan UB/UAF.
-fn staging_safe_to_destroy(
-    last_value: u64,
-    wait: impl FnOnce(u64) -> Result<(), ExecutionError>,
-) -> bool {
-    last_value == 0
-        || match wait(last_value) {
-            Ok(()) | Err(ExecutionError::DeviceLost(_)) => true,
-            Err(_) => false,
-        }
-}
-
 /// Wait for and reset a side-queue fence if dirty, clearing `fence_dirty` only
 /// once both wait and reset succeed. If `wait` fails, `reset` is skipped so a
 /// fence with a pending signal operation is never reset.
@@ -952,8 +947,8 @@ fn poll_bounded_wait(
 }
 
 impl Inner {
-    /// Whether any Vulkan call on this logical device has observed
-    /// `VK_ERROR_DEVICE_LOST`.
+    /// Whether this logical device was lost or quarantined after an
+    /// uncertain queue submission.
     pub(crate) fn is_lost(&self) -> bool {
         self.lost.get().is_some()
     }
@@ -998,7 +993,7 @@ impl Inner {
             0,
             || {
                 let budget = self.memory.memory_budget();
-                seismic_compiler::errors::RefusalReading::HeapBudget {
+                seismic_native_target::errors::RefusalReading::HeapBudget {
                     budget: budget.heap_budget_bytes,
                     usage: budget.heap_usage_bytes,
                 }
@@ -1251,6 +1246,41 @@ impl Inner {
         })
     }
 
+    /// Every driver submission passes this boundary. A prior loss refuses
+    /// the new work. An ambiguous driver result belongs only to the work
+    /// actually handed over. Callers publish the loss under the queue lock.
+    fn submit_raw(
+        self: &Arc<Self>,
+        queue: vk::Queue,
+        submits: &[vk::SubmitInfo2<'_>],
+        fence: vk::Fence,
+    ) -> Result<(), ExecutionError> {
+        self.check_lost()?;
+        unsafe { self.device.queue_submit2(queue, submits, fence) }
+            .map_err(|code| {
+                let error = submission_failure(code, |c| self.classify(c, "vkQueueSubmit2"));
+                if error.is_unfenced() {
+                    // A gate may have handed over a batch long after its
+                    // caller dropped it. Keep the queue, timeline and the
+                    // entire pending retirement list alive in that case too.
+                    std::mem::forget(Arc::clone(self));
+                }
+                error
+            })
+    }
+
+    fn submit_side_locked(
+        self: &Arc<Self>,
+        queue: vk::Queue,
+        submits: &[vk::SubmitInfo2<'_>],
+        fence: vk::Fence,
+    ) -> Result<(), ExecutionError> {
+        self.submit_raw(queue, submits, fence).map_err(|error| match error {
+            ExecutionError::Unfenced(loss) => self.lose(*loss).unfenced(),
+            refusal => refusal,
+        })
+    }
+
     /// Give the queue every held submission, in order, up to and including
     /// the first whose gates are not all raised, unless one handed to it
     /// still waits on the host. That one waits on the host inside the
@@ -1266,10 +1296,12 @@ impl Inner {
     /// A gate query the device fails refuses the first submission held and
     /// every one behind it (or, with none held, the next taken): the device
     /// cannot make progress, and no gate is read as raised.
-    fn release(&self, queue: &mut Queue, opening: GateOpening) {
+    /// Returns the one submission whose handover became uncertain, if any.
+    fn release(self: &Arc<Self>, queue: &mut Queue, opening: GateOpening) -> Option<u64> {
         if self.is_lost() {
-            return;
+            return None;
         }
+        let mut uncertain = None;
         let raw = queue.raw;
         release_queue(
             queue,
@@ -1287,11 +1319,18 @@ impl Inner {
             },
             |held| self.submit_now(raw, held),
             || self.handover.notify_all(),
-            |queue, value, error| self.refuse(queue, value, error),
+            |queue, value, error| match error {
+                ExecutionError::Unfenced(loss) => {
+                    uncertain = Some(value);
+                    self.lose_locked(queue, *loss);
+                }
+                refusal => self.refuse(queue, value, refusal),
+            },
         );
+        uncertain
     }
 
-    fn submit_now(&self, raw: vk::Queue, held: &Held) -> Result<(), ExecutionError> {
+    fn submit_now(self: &Arc<Self>, raw: vk::Queue, held: &Held) -> Result<(), ExecutionError> {
         let semaphore = |stages: vk::PipelineStageFlags2| {
             move |&(semaphore, value): &(vk::Semaphore, u64)| {
                 vk::SemaphoreSubmitInfo::default().semaphore(semaphore).value(value).stage_mask(stages)
@@ -1324,9 +1363,7 @@ impl Inner {
             .wait_semaphore_infos(&wait)
             .signal_semaphore_infos(&signal);
         let handing = Instant::now();
-        self.vk_locked("vkQueueSubmit2", |device| unsafe {
-            device.queue_submit2(raw, &[submit], vk::Fence::null())
-        })?;
+        self.submit_raw(raw, &[submit], vk::Fence::null())?;
         held.handed
             .handed
             .set((handing, Instant::now()))
@@ -1345,7 +1382,7 @@ impl Inner {
     /// value, with nothing held, records the refusal alone: every value
     /// taken belongs to a submission handed over, which signals it itself,
     /// and a timeline signal must exceed the value it raises from.
-    fn refuse(&self, queue: &mut Queue, value: u64, refused: ExecutionError) {
+    fn refuse(self: &Arc<Self>, queue: &mut Queue, value: u64, refused: ExecutionError) {
         if matches!(refused, ExecutionError::DeviceLost(_)) {
             self.lose_locked(queue, refused);
             return;
@@ -1372,10 +1409,7 @@ impl Inner {
             .value(last)
             .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
         let submit = vk::SubmitInfo2::default().signal_semaphore_infos(&signal);
-        match call(
-            unsafe { self.device.queue_submit2(queue.raw, &[submit], vk::Fence::null()) },
-            "vkQueueSubmit2",
-        ) {
+        match self.submit_raw(queue.raw, &[submit], vk::Fence::null()) {
             Ok(()) => {
                 queue.refused = Some((value, Refusal::Raised(refused)));
                 self.handover.notify_all();
@@ -1432,6 +1466,7 @@ pub(crate) struct Inner {
     /// `VK_KHR_pipeline_executable_properties`' functions, where formed
     /// pipelines report their statistics (`DeviceInfo::pipeline_statistics`).
     pub(crate) executables: Option<ash::khr::pipeline_executable_properties::Device>,
+    pub(crate) pipeline_options: crate::direct_module::PipelineOptions,
     recording: Mutex<Recording>,
     /// Device memory recorded graphs took (their command memory), measured
     /// while each is recorded: what each recording's own measure leaves to
@@ -1479,10 +1514,9 @@ impl Drop for Opened {
             .expect("staging lock is never poisoned")
             .take()
         {
-            if staging_safe_to_destroy(staging.last_value, |value| self.inner.ended(value)) {
-                unsafe { self.inner.device.destroy_command_pool(staging.pool, None) };
-                self.inner.memory.release(&self.inner.device, &staging.range);
-            }
+            // A transfer leaves staging here only with no work outstanding.
+            unsafe { self.inner.device.destroy_command_pool(staging.pool, None) };
+            self.inner.memory.release(&self.inner.device, &staging.range);
         }
         for chunk in self
             .free_chunks
@@ -1705,7 +1739,13 @@ impl Device {
         // The logical device's tables are written once, before it is
         // registered: no other open finds it until they are.
         let device = Self::opening(inner, stores)?;
-        device.write_tables().map_err(OpenError::of)?;
+        if let Err(error) = device.write_tables() {
+            if error.is_unfenced() {
+                // The device owns the immutable tables and the command pool.
+                std::mem::forget(device);
+            }
+            return Err(OpenError::of(error));
+        }
         Ok(device)
     }
 
@@ -1775,8 +1815,8 @@ impl Device {
         &self.inner.info
     }
 
-    /// Whether any Vulkan call on this logical device has observed
-    /// `VK_ERROR_DEVICE_LOST`.
+    /// Whether this logical device was lost or quarantined after an
+    /// uncertain queue submission.
     pub fn is_lost(&self) -> bool {
         self.inner.is_lost()
     }
@@ -1866,15 +1906,22 @@ impl Device {
         fill: seismic_memory::SlabFill,
     ) -> Result<Buffer, ExecutionError> {
         let range = self.inner.memory.block_kinds(&self.inner.device, kinds, bytes, entry)?;
-        // Freed by its drop where zeroing fails.
+        // Retain the whole block and its charge if zeroing lost its fence.
         let buffer = Buffer::new(self.inner.clone(), range, None);
         if fill == seismic_memory::SlabFill::Zeroed {
             let range = buffer.range();
             match range.mapped() {
                 // SAFETY: the block's own mapping, which nothing else reaches yet.
                 Some(base) => unsafe { std::ptr::write_bytes(base, 0, range.bytes() as usize) },
-                None if self.inner.side.is_some() => self.inner.zero(&[(range, 0, range.bytes())])?,
-                None => drop(self.transfer(range, |_| Staged::Zero)?),
+                None if self.inner.side.is_some() => {
+                    if let Err(error) = self.inner.zero(&[(range, 0, range.bytes())]) {
+                        if error.is_unfenced() {
+                            std::mem::forget(buffer);
+                        }
+                        return Err(error);
+                    }
+                }
+                None => drop(self.transfer(&buffer, |_| Staged::Zero)?),
             }
         }
         Ok(buffer)
@@ -1891,11 +1938,7 @@ impl Device {
     /// else through staging and a transfer on the queue, waited on. The
     /// caller orders it after device work using the storage.
     pub fn write(&self, buffer: &Buffer, offset: u64, bytes: &[u8]) -> Result<(), ExecutionError> {
-        self.write_range(buffer.range(), offset, bytes)
-    }
-
-    /// [`Device::write`] of a range of a block.
-    pub(crate) fn write_range(&self, range: &Range, offset: u64, bytes: &[u8]) -> Result<(), ExecutionError> {
+        let range = buffer.range();
         range.check_span(offset, bytes.len() as u64);
         if range.mapped().is_some() {
             range.write_mapped(offset, bytes);
@@ -1905,7 +1948,7 @@ impl Device {
         let mut done = 0usize;
         while done < bytes.len() {
             let length = (bytes.len() - done).min(staging_chunk);
-            let _staging = self.transfer(range, |staging| {
+            let _staging = self.transfer(buffer, |staging| {
                 staging.write_mapped(0, &bytes[done..done + length]);
                 Staged::Upload(vk::BufferCopy {
                     src_offset: staging.offset(),
@@ -1925,11 +1968,7 @@ impl Device {
         offset: u64,
         into: &mut [u8],
     ) -> Result<(), ExecutionError> {
-        self.read_range(buffer.range(), offset, into)
-    }
-
-    /// [`Device::read`] of a range of a block.
-    pub(crate) fn read_range(&self, range: &Range, offset: u64, into: &mut [u8]) -> Result<(), ExecutionError> {
+        let range = buffer.range();
         range.check_span(offset, into.len() as u64);
         if range.mapped().is_some() {
             range.read_mapped(offset, into);
@@ -1939,7 +1978,7 @@ impl Device {
         let mut done = 0usize;
         while done < into.len() {
             let length = (into.len() - done).min(staging_chunk);
-            let staging = self.transfer(range, |staging| {
+            let staging = self.transfer(buffer, |staging| {
                 Staged::Download(vk::BufferCopy {
                     src_offset: range.offset() + offset + done as u64,
                     dst_offset: staging.offset(),
@@ -1961,9 +2000,10 @@ impl Device {
     /// so a read can copy out.
     fn transfer(
         &self,
-        range: &Range,
+        buffer: &Buffer,
         step: impl FnOnce(&Range) -> Staged,
     ) -> Result<MutexGuard<'_, Option<Staging>>, ExecutionError> {
+        let range = buffer.range();
         let inner = &self.inner;
         let device = &inner.device;
         let mut guard = self
@@ -1975,10 +2015,6 @@ impl Device {
             *guard = Some(inner.create_staging(&self.opened.pools, &self.opened.stores)?);
         }
         let staging = guard.as_mut().expect("staging was created above");
-        if staging.last_value != 0 {
-            self.ended(staging.last_value)?;
-            staging.last_value = 0;
-        }
         let step = step(&staging.range);
         let command = staging.command;
         inner.vk("vkResetCommandBuffer", |device| unsafe {
@@ -2005,25 +2041,25 @@ impl Device {
                 Staged::Download(copy) => device.cmd_copy_buffer(command, range.raw(), staging.range.raw(), &[copy]),
                 Staged::Zero => device.cmd_fill_buffer(command, range.raw(), range.offset(), range.bytes(), 0),
             }
-            barrier(
-                device,
-                command,
-                vk::PipelineStageFlags2::TRANSFER,
-                vk::AccessFlags2::TRANSFER_WRITE,
-                vk::PipelineStageFlags2::HOST | vk::PipelineStageFlags2::ALL_COMMANDS,
-                vk::AccessFlags2::HOST_READ
-                    | vk::AccessFlags2::MEMORY_READ
-                    | vk::AccessFlags2::MEMORY_WRITE,
-            );
+            emit_barrier(device, command, BarrierScope::transfer_write_to_all());
         }
         inner.vk("vkEndCommandBuffer", |device| unsafe {
             device.end_command_buffer(command)
         })?;
-        let value = self.submit(command)?;
-        staging.last_value = value;
-        self.ended(value)?;
-        staging.last_value = 0;
-        self.queue().refused(value)?;
+        let outcome = self.submit(command).and_then(|value| self.wait(value));
+        if let Err(error) = outcome {
+            if error.is_unfenced() {
+                // No later transfer can reuse either side of this copy.
+                if !inner.is_lost() {
+                    inner.lose(ExecutionError::DeviceLost(format!(
+                        "cannot retire Vulkan staging transfer: {error}"
+                    )));
+                }
+                buffer.quarantine();
+                std::mem::forget(guard.take());
+            }
+            return Err(error);
+        }
         Ok(guard)
     }
 
@@ -2119,8 +2155,11 @@ impl Device {
         });
         // Taking a submission raises no gate: one found raised here was
         // raised by a signal whose own release saw it first.
-        self.inner.release(queue, GateOpening::Signalled);
+        let uncertain = self.inner.release(queue, GateOpening::Signalled);
         if let Err(err) = queue.refused(value) {
+            if uncertain == Some(value) {
+                return Err(err.unfenced());
+            }
             if matches!(err, ExecutionError::DeviceRefused { .. })
                 && queue
                     .transient_refusals
@@ -2154,7 +2193,7 @@ impl Device {
     /// order: after a host signal raised one, for `opening`.
     pub(crate) fn release(&self, opening: GateOpening) {
         let mut queue = self.queue();
-        self.inner.release(&mut queue, opening);
+        let _ = self.inner.release(&mut queue, opening);
     }
 
     /// The device timeline value of the latest submission.
@@ -2176,10 +2215,10 @@ impl Device {
     pub(crate) fn reached(&self, value: u64) -> Result<bool, ExecutionError> {
         let target = {
             let queue = self.queue();
-            queue.lost(value)?;
+            queue.lost(value).map_err(ExecutionError::unfenced)?;
             queue.wait_target(value)
         };
-        if target > 0 && self.completed()? < target {
+        if target > 0 && self.completed().map_err(ExecutionError::unfenced)? < target {
             return Ok(false);
         }
         self.queue().refused(value).map(|()| true)
@@ -2201,7 +2240,7 @@ impl Device {
     /// anywhere on the logical device ends the wait with its loss
     /// ([`Inner::refuse`], [`Inner::lose`]).
     pub(crate) fn ended(&self, value: u64) -> Result<(), ExecutionError> {
-        self.inner.ended(value)
+        self.inner.ended(value).map_err(ExecutionError::unfenced)
     }
 
     fn queue(&self) -> MutexGuard<'_, Queue> {
@@ -2232,8 +2271,8 @@ impl Device {
     /// The recording lock, with what completed submissions used retired
     /// for reuse; the device's loss where it cannot say which completed.
     pub(crate) fn recording(&self) -> Result<MutexGuard<'_, Recording>, ExecutionError> {
-        let mut recording = self.locked();
         let completed = self.completed()?;
+        let mut recording = self.locked();
         let deferred = self.inner.retire_up_to(&mut recording, completed);
         if !deferred.is_empty() {
             // Release `self.recording` before dropping retired wait owners or
@@ -2532,6 +2571,48 @@ pub(crate) unsafe fn cmd_update_buffer(
     }
 }
 
+/// Stage and access masks for one global Vulkan 1.3 `MemoryBarrier2`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct BarrierScope {
+    pub(crate) src_stage: vk::PipelineStageFlags2,
+    pub(crate) src_access: vk::AccessFlags2,
+    pub(crate) dst_stage: vk::PipelineStageFlags2,
+    pub(crate) dst_access: vk::AccessFlags2,
+}
+
+impl BarrierScope {
+    /// Post-transfer visibility barrier for staged fills/copies (`Inner::zero`,
+    /// `Device::transfer`, `TransferQueue::copy_after`): makes `TRANSFER_WRITE`
+    /// visible to all subsequent device stages (including compute BDA reads)
+    /// and to the host.
+    pub(crate) fn transfer_write_to_all() -> Self {
+        Self {
+            src_stage: vk::PipelineStageFlags2::TRANSFER,
+            src_access: vk::AccessFlags2::TRANSFER_WRITE,
+            dst_stage: vk::PipelineStageFlags2::ALL_COMMANDS | vk::PipelineStageFlags2::HOST,
+            dst_access: vk::AccessFlags2::MEMORY_READ
+                | vk::AccessFlags2::MEMORY_WRITE
+                | vk::AccessFlags2::HOST_READ,
+        }
+    }
+}
+
+/// Emit one global memory barrier for `scope`.
+pub(crate) unsafe fn emit_barrier(
+    device: &ash::Device,
+    command: vk::CommandBuffer,
+    scope: BarrierScope,
+) {
+    barrier(
+        device,
+        command,
+        scope.src_stage,
+        scope.src_access,
+        scope.dst_stage,
+        scope.dst_access,
+    );
+}
+
 /// One global memory barrier.
 pub(crate) unsafe fn barrier(
     device: &ash::Device,
@@ -2622,6 +2703,7 @@ impl Inner {
         info: DeviceInfo,
         properties: Properties,
     ) -> Result<Self, OpenError> {
+        crate::errata::log_matched(&info.name, &info.errata());
         let target = info.formation(&properties);
         let usage_before = memory_budget(
             &instance,
@@ -2631,17 +2713,27 @@ impl Inner {
         .heap_usage_bytes;
         let raw = instance.raw();
         let mut extensions: Vec<&CStr> = device_info::FLOOR_EXTENSIONS.to_vec();
-        // Enabled wherever the device supports it, whether or not formation
-        // takes the path, so the measurement job's probes reach it.
-        let matrix = properties.matrix.holds();
+        // The correctness probe itself needs this feature. Its result controls
+        // admission of one operation, never extension creation.
+        let matrix = !info.cooperative_matrix_tuples().is_empty();
+        let subgroup_ext = !info.is_vulkan_1_3()
+            && (info.subgroups().subgroup_size_control || info.subgroups().compute_full_subgroups);
+        if subgroup_ext {
+            extensions.push(ash::ext::subgroup_size_control::NAME);
+        }
         if matrix {
             extensions.push(ash::khr::cooperative_matrix::NAME);
         }
         if target.f32_atomic_add {
             extensions.push(ash::ext::shader_atomic_float::NAME);
         }
-        if properties.fma_32.holds() {
+        let fma = info.shader_fma();
+        if fma.float32 {
             extensions.push(device_info::SHADER_FMA_EXTENSION);
+        }
+        let bfloat16 = info.shader_bfloat16();
+        if bfloat16.bfloat16_type {
+            extensions.push(device_info::SHADER_BFLOAT16_EXTENSION);
         }
         if target.subgroup_uniform_control_flow {
             extensions.push(ash::khr::shader_subgroup_uniform_control_flow::NAME);
@@ -2660,9 +2752,13 @@ impl Inner {
             .map(|name| name.as_ptr())
             .collect::<Vec<_>>();
         let mut shader_fma = device_info::ShaderFmaFeatures::default();
-        shader_fma.float16 = info.shader_fma().float16.into();
-        shader_fma.float32 = properties.fma_32.holds().into();
-        shader_fma.float64 = info.shader_fma().float64.into();
+        shader_fma.float16 = fma.float16.into();
+        shader_fma.float32 = fma.float32.into();
+        shader_fma.float64 = fma.float64.into();
+        let mut shader_bfloat16 = device_info::ShaderBfloat16Features::default();
+        shader_bfloat16.shader_bfloat16_type = bfloat16.bfloat16_type.into();
+        shader_bfloat16.shader_bfloat16_dot_product = bfloat16.dot_product.into();
+        shader_bfloat16.shader_bfloat16_cooperative_matrix = bfloat16.cooperative_matrix.into();
 
         let mut explicit = vk::PhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR::default()
             .workgroup_memory_explicit_layout(true)
@@ -2677,12 +2773,13 @@ impl Inner {
             .shader_subgroup_uniform_control_flow(true);
         let mut maximal_reconvergence =
             vk::PhysicalDeviceShaderMaximalReconvergenceFeaturesKHR::default().shader_maximal_reconvergence(true);
-        let mut f11 =
-            vk::PhysicalDeviceVulkan11Features::default().storage_buffer16_bit_access(true);
+        let mut f11 = vk::PhysicalDeviceVulkan11Features::default()
+            .storage_buffer16_bit_access(true)
+            .storage_push_constant16(info.storage.storage_push_constant_16);
         let mut f12 = vk::PhysicalDeviceVulkan12Features::default()
             .buffer_device_address(true)
             .shader_int8(true)
-            .shader_float16(target.float16)
+            .shader_float16(info.storage.shader_float16)
             .storage_buffer8_bit_access(true)
             .scalar_block_layout(true)
             .timeline_semaphore(true)
@@ -2691,13 +2788,16 @@ impl Inner {
             .shader_subgroup_extended_types(true)
             .shader_buffer_int64_atomics(true)
             .shader_shared_int64_atomics(target.shared_int64_atomics);
+        let mut subgroup = vk::PhysicalDeviceSubgroupSizeControlFeatures::default()
+            .subgroup_size_control(info.subgroups().subgroup_size_control)
+            .compute_full_subgroups(info.subgroups().compute_full_subgroups);
         let mut f13 = vk::PhysicalDeviceVulkan13Features::default()
-            .synchronization2(true)
-            .maintenance4(true)
-            .pipeline_creation_cache_control(true)
-            .subgroup_size_control(true)
-            .compute_full_subgroups(true)
-            .shader_integer_dot_product(true);
+            .synchronization2(info.vulkan13.synchronization2)
+            .maintenance4(info.vulkan13.maintenance4)
+            .pipeline_creation_cache_control(info.vulkan13.pipeline_creation_cache_control)
+            .subgroup_size_control(info.subgroups().subgroup_size_control)
+            .compute_full_subgroups(info.subgroups().compute_full_subgroups)
+            .shader_integer_dot_product(info.integer_dot.supported);
         let mut features = vk::PhysicalDeviceFeatures2::default()
             .features(
                 vk::PhysicalDeviceFeatures::default()
@@ -2706,16 +2806,23 @@ impl Inner {
             )
             .push_next(&mut f11)
             .push_next(&mut f12)
-            .push_next(&mut f13)
             .push_next(&mut explicit);
+        if info.is_vulkan_1_3() {
+            features = features.push_next(&mut f13);
+        } else if subgroup_ext {
+            features = features.push_next(&mut subgroup);
+        }
         if matrix {
             features = features.push_next(&mut cooperative);
         }
         if target.f32_atomic_add {
             features = features.push_next(&mut atomic_float);
         }
-        if properties.fma_32.holds() {
+        if fma.float32 {
             features = features.push_next(&mut shader_fma);
+        }
+        if bfloat16.bfloat16_type {
+            features = features.push_next(&mut shader_bfloat16);
         }
         if target.subgroup_uniform_control_flow {
             features = features.push_next(&mut uniform_control_flow);
@@ -2804,6 +2911,7 @@ impl Inner {
             #[cfg(test)]
             on_handover_wait: Mutex::new(None),
             side,
+            pipeline_options: crate::direct_module::PipelineOptions::opened(executables.is_some()),
             executables,
             recording: Mutex::new(Recording {
                 pool: vk::CommandPool::null(),
@@ -2982,7 +3090,6 @@ impl Inner {
             pool,
             command,
             range,
-            last_value: 0,
         })
     }
 
@@ -3029,9 +3136,7 @@ impl Device {
             .expect("a transfer queue exists only beside a second queue")
             .lock()
             .expect("side queue lock is never poisoned");
-        self.inner.vk("vkQueueSubmit2", |device| unsafe {
-            device.queue_submit2(side.raw, submits, vk::Fence::null())
-        })
+        self.inner.submit_side_locked(side.raw, submits, vk::Fence::null())
     }
 }
 
@@ -3046,7 +3151,7 @@ impl Inner {
     /// # Panics
     /// On a device without a second queue, which zeroes on its first
     /// (`Device::allocate_block`).
-    pub(crate) fn zero(&self, regions: &[(&Range, u64, u64)]) -> Result<(), ExecutionError> {
+    pub(crate) fn zero(self: &Arc<Self>, regions: &[(&Range, u64, u64)]) -> Result<(), ExecutionError> {
         self.check_lost()?;
         let device = &self.device;
         let mut side = self
@@ -3112,22 +3217,21 @@ impl Inner {
             for &(range, offset, bytes) in regions {
                 device.cmd_fill_buffer(command, range.raw(), range.offset() + offset, bytes, 0);
             }
+            emit_barrier(device, command, BarrierScope::transfer_write_to_all());
         }
         self.vk("vkEndCommandBuffer", |device| unsafe {
             device.end_command_buffer(command)
         })?;
         let commands = [vk::CommandBufferSubmitInfo::default().command_buffer(command)];
-        self.vk("vkQueueSubmit2", |device| unsafe {
-            device.queue_submit2(
-                side.raw,
-                &[vk::SubmitInfo2::default().command_buffer_infos(&commands)],
-                fence,
-            )
-        })?;
+        self.submit_side_locked(
+            side.raw,
+            &[vk::SubmitInfo2::default().command_buffer_infos(&commands)],
+            fence,
+        )?;
         side.fence_dirty = true;
         clean_dirty_fence(
             &mut side.fence_dirty,
-            || self.wait_fence_bounded(fence),
+            || self.wait_fence_bounded(fence).map_err(ExecutionError::unfenced),
             || self.vk("vkResetFences", |device| unsafe { device.reset_fences(&[fence]) }),
         )
     }
@@ -3281,8 +3385,23 @@ mod reconcile_tests {
     }
 
     #[test]
+    fn queue_submit_only_oom_proves_refusal_after_driver_error() {
+        for code in [vk::Result::ERROR_OUT_OF_HOST_MEMORY, vk::Result::ERROR_OUT_OF_DEVICE_MEMORY] {
+            let error = submission_failure(code, |status| {
+                assert_eq!(status, code);
+                ExecutionError::SubmissionFailed(status.to_string())
+            });
+            assert!(!error.is_unfenced());
+        }
+        for code in [vk::Result::ERROR_DEVICE_LOST, vk::Result::ERROR_UNKNOWN] {
+            let error = submission_failure(code, |_| unreachable!());
+            assert!(error.is_device_lost() && error.is_unfenced());
+        }
+    }
+
+    #[test]
     fn classify_vk_error_maps_all_oom_and_device_loss_codes() {
-        use seismic_compiler::errors::RefusalReading;
+        use seismic_native_target::errors::RefusalReading;
 
         let device_reading = || RefusalReading::HeapBudget {
             budget: 1000,
@@ -3694,16 +3813,6 @@ mod reconcile_tests {
         waiter.join().unwrap();
     }
 
-    #[test]
-    fn staging_safe_to_destroy_skips_destruction_on_non_device_lost_wait_failure() {
-        assert!(staging_safe_to_destroy(0, |_| panic!("zero last_value must not wait")));
-        assert!(staging_safe_to_destroy(5, |v| {
-            assert_eq!(v, 5);
-            Ok(())
-        }));
-        assert!(staging_safe_to_destroy(5, |_| Err(ExecutionError::DeviceLost("lost".into()))));
-        assert!(!staging_safe_to_destroy(5, |_| Err(ExecutionError::SubmissionFailed("wait failed".into()))));
-    }
 
     #[test]
     fn clean_dirty_fence_clears_flag_only_when_both_wait_and_reset_succeed() {
@@ -3800,7 +3909,7 @@ mod reconcile_tests {
 
     #[test]
     fn vk_submit_oom_classifies_as_device_refused() {
-        let reading = || seismic_compiler::errors::RefusalReading::HeapBudget {
+        let reading = || seismic_native_target::errors::RefusalReading::HeapBudget {
             budget: 4 << 30,
             usage: (4 << 30) - (16 << 20),
         };
@@ -3816,7 +3925,7 @@ mod reconcile_tests {
             dev_oom,
             ExecutionError::DeviceRefused {
                 required: 0,
-                reading: seismic_compiler::errors::RefusalReading::HeapBudget { .. }
+                reading: seismic_native_target::errors::RefusalReading::HeapBudget { .. }
             }
         ));
         let host_oom = classify_vk_error(
@@ -3831,7 +3940,7 @@ mod reconcile_tests {
             host_oom,
             ExecutionError::DeviceRefused {
                 required: 0,
-                reading: seismic_compiler::errors::RefusalReading::Host
+                reading: seismic_native_target::errors::RefusalReading::Host
             }
         ));
         let too_many = classify_vk_error(
@@ -3846,7 +3955,7 @@ mod reconcile_tests {
             too_many,
             ExecutionError::DeviceRefused {
                 required: 0,
-                reading: seismic_compiler::errors::RefusalReading::MemoryObjects {
+                reading: seismic_native_target::errors::RefusalReading::MemoryObjects {
                     limit: 4096,
                     held: 4096
                 }
@@ -3869,7 +3978,7 @@ mod reconcile_tests {
         queue.next = 7;
         let err = ExecutionError::DeviceRefused {
             required: 0,
-            reading: seismic_compiler::errors::RefusalReading::Host,
+            reading: seismic_native_target::errors::RefusalReading::Host,
         };
         queue.record_transient_refusal(5, err.clone());
         assert!(queue.held.is_empty());
@@ -4233,7 +4342,7 @@ mod reconcile_tests {
         assert!(matches!(err, ExecutionError::DeviceLost(_)), "{err:?}");
 
         // 5. Real-clock bounded timing check: persistent VK_NOT_READY trips
-        //    DeviceLost in < 100 ms (never blocks 120s).
+        //    DeviceLost in < 250 ms (never blocks 120s).
         let started = Instant::now();
         let err = poll_query_timestamps_after_completion(
             QUERY_RESULT_GRACE_LIMIT,
@@ -4251,5 +4360,17 @@ mod reconcile_tests {
             wall >= QUERY_RESULT_GRACE_LIMIT && wall < Duration::from_millis(250),
             "bounded grace poll took {wall:?}"
         );
+    }
+
+    #[test]
+    fn transfer_write_to_all_barrier_makes_fills_visible_to_compute_and_host() {
+        let scope = BarrierScope::transfer_write_to_all();
+        assert_eq!(scope.src_stage, vk::PipelineStageFlags2::TRANSFER);
+        assert_eq!(scope.src_access, vk::AccessFlags2::TRANSFER_WRITE);
+        assert!(scope.dst_stage.contains(vk::PipelineStageFlags2::ALL_COMMANDS));
+        assert!(scope.dst_stage.contains(vk::PipelineStageFlags2::HOST));
+        assert!(scope.dst_access.contains(vk::AccessFlags2::MEMORY_READ));
+        assert!(scope.dst_access.contains(vk::AccessFlags2::MEMORY_WRITE));
+        assert!(scope.dst_access.contains(vk::AccessFlags2::HOST_READ));
     }
 }
