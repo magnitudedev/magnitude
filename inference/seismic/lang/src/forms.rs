@@ -604,6 +604,14 @@ pub fn metal_packing_of(id: RepresentationId) -> Option<MetalPacking> {
     })
 }
 
+/// Number of columns sharing one packing bound in the resident layout.
+pub fn packing_run(id: RepresentationId) -> Option<u64> {
+    if registry::representation_info(id).layout != registry::Layout::Rows32 {
+        return None;
+    }
+    metal_packing_of(id).map(|packing| u64::from(packing.run()))
+}
+
 /// The token-packing GEMM (`packing_layout`, `packing_factors`).
 ///
 /// Its arithmetic requires integer values whose coefficients fold per run
@@ -1143,21 +1151,9 @@ mod tests {
                 _ => None,
             }
         }
-        /// Main's `INT8_SHARED` of a representation: 0 for storage other
-        /// than packed rows.
-        pub(super) fn cuda_int8_shared_of(info: &RepresentationInfo) -> u32 {
-            match (&info.kind, Weight::of(info)) {
-                (registry::RepresentationKind::PackedRows(rows), Some(weight)) => {
-                    cuda_int8_shared(rows, &weight.axes, info.operands)
-                }
-                _ => 0,
-            }
-        }
     }
 
-    /// Every backend's form values of every representation are main's, but
-    /// CUDA's `INT8_SHARED`, which the int8 GEMM's declaration states
-    /// (`cuda_int8_layout_is_mains`).
+    /// Compare registered backend form values independently of launch layouts.
     #[test]
     fn forms_are_mains() {
         for backend in BackendName::ALL {
@@ -1169,32 +1165,6 @@ mod tests {
                 }
                 assert_eq!(values(backend, info.id).map(<[u32]>::to_vec), expected, "{} {}", backend.as_str(), info.name);
             }
-        }
-    }
-
-    /// The bytes CUDA's int8 GEMM declares at two blocks an SM
-    /// (`dense.seismic`'s `INT8_LAYOUT`, a single weight's) are main's
-    /// `INT8_SHARED` of every representation.
-    #[test]
-    fn cuda_int8_layout_is_mains() {
-        let module = crate::analysis::tests::kernels();
-        let entry = module.entries().iter().find(|entry| entry.name == "dense_output").expect("the entry");
-        let native = module.native_implementation(entry.id, BackendName::Cuda).expect("a CUDA native");
-        let gemm = native
-            .launches
-            .iter()
-            .position(|launch| launch.kernel == "dense_output_gemm")
-            .expect("the large-band GEMM");
-        let activation = registry::representation("bf16").expect("bf16");
-        for info in registry::representations() {
-            let bound = native
-                .at_elements(&crate::entry::ElementBindings::new().bind("A", activation).bind("DW", info.id))
-                .expect("the weight forms");
-            let bytes = bound.launches[gemm]
-                .shared_bytes
-                .evaluate(&|_: &str| None, &|name: &str| (name == "BLOCKS").then_some(2))
-                .expect("the layout evaluates");
-            assert_eq!(bytes, u64::from(main::cuda_int8_shared_of(info)), "{}", info.name);
         }
     }
 

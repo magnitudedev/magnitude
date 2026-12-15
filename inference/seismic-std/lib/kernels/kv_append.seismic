@@ -1,9 +1,12 @@
-# Persist one prepared decode row after its fresh-value attention consumption.
-# Destination admission and logical sequence advancement belong to the engine.
-# Only the destination row of each history is written, so both histories are exclusive borrows.
-fn kv_append[T, KV, W](key: &tensor[1, KV, W] A, value: &tensor[1, KV, W] A,
-                             history_key: &mut tensor[T, KV, W] A, history_value: &mut tensor[T, KV, W] A,
-                             destination: index[T]):
-    parallel for heads in 0..KV:
-        history_key[destination, heads] = key[0, heads]
-        history_value[destination, heads] = value[0, heads]
+// The caller selects the destination after consuming the fresh row.
+// All other history rows survive the update.
+fn kv_append<dim T, dim KV, dim W, A: Float>(
+    key: &[1, KV, W] A, value: &[1, KV, W] A,
+    history_key: &mut [T, KV, W] A, history_value: &mut [T, KV, W] A,
+    destination: Index<T>,
+) {
+    par for (head, col) in (0..KV, 0..W) {
+        history_key[destination, head, col] = key[0, head, col];
+        history_value[destination, head, col] = value[0, head, col];
+    }
+}

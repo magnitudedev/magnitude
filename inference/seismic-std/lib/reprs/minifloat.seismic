@@ -1,0 +1,67 @@
+// Block minifloat representations (5 resident formats, 5 GGUF wires).
+
+// NVFP4 E2M1 block-16: E2M1 codes, one UE4M3 block scale per 16 values (packet of 16).
+repr nvfp4_e2m1_block16: Numeric {
+    group = 16;
+    lut fp4_codebook = MXFP4;
+    plane words: e2m1 @elem;
+    plane block_scale: ue4m3 @sub;
+    layouts = [packet];
+    operands = [rounded, nvfp4_rows, nvfp4_four_over_six_mae];
+}
+
+// GGUF NVFP4: E2M1 codes, one UE4M3 block scale per 16 values, packets of 64 values.
+repr nvfp4g16: Numeric {
+    super_block = 64;
+    sub_block = 16;
+    lut fp4_codebook = MXFP4;
+    plane words: e2m1 @elem;
+    plane block_scale: ue4m3 @sub;
+    layouts = [packet, rows16, rows8, mma16, rows32];
+    operands = [rounded, nvfp4_rows, nvfp4_four_over_six_mae];
+
+    wire gguf_nvfp4(packet_bytes = 36) {
+        route words = e2m1_pos_zero(split(4 * 8, 4, 16));
+        route block_scale = run(0, 8);
+    }
+}
+
+// GGUF MXFP4 (OCP MX): E2M1 codes, one E8M0 power-of-two scale per 32 values.
+repr mxfp4g32: Numeric {
+    group = 32;
+    lut fp4_codebook = MXFP4;
+    plane words: e2m1 @elem;
+    plane block_scale: e8m0 @sub;
+    layouts = [packet, rows16, rows8, mma16, rows32];
+    operands = [rounded];
+
+    wire gguf_mxfp4(packet_bytes = 17) {
+        route words = e2m1_pos_zero(split(8, 4, 32));
+        route block_scale = run(0, 8);
+    }
+}
+
+// OCP MXFP8: E4M3 codes, one E8M0 power-of-two scale per 32 values,
+// imported from companion E8M0 scale grids (1x32 or 32x32).
+repr mxfp8g32: Numeric {
+    group = 32;
+    plane words: e4m3 @elem;
+    plane block_scale: e8m0 @sub;
+    layouts = [packet, rows16, rows8, mma16, rows32];
+    operands = [rounded, mxfp8_rows];
+
+    wire gguf_f8_e4m3_e8m0_1x32(packet_bytes = 33, grid_planes = e8m0 @ 1x32);
+    wire gguf_f8_e4m3_e8m0_32x32(packet_bytes = 33, grid_planes = e8m0 @ 32x32);
+}
+
+// FP8 block-128: E4M3 codes, one stored f32 scale per 128 values,
+// imported from a companion 128x128 f32 scale grid (`weight_scale_inv`).
+repr fp8g128: Numeric {
+    group = 128;
+    plane words: e4m3 @elem;
+    plane scale: f32 @sub;
+    layouts = [packet, rows16, rows8, mma16, rows32];
+    operands = [rounded];
+
+    wire gguf_f8_e4m3_f32_128x128(packet_bytes = 132, grid_planes = f32 @ 128x128);
+}

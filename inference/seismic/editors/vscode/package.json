@@ -1,11 +1,11 @@
 {
   "name": "seismic-language",
   "displayName": "Seismic",
-  "description": "Local syntax highlighting for Seismic source files.",
-  "version": "0.0.5",
+  "description": "Syntax highlighting, editing and snippets for Seismic kernels.",
+  "version": "0.1.0",
   "publisher": "seismic-local",
   "engines": { "vscode": "^1.85.0" },
-  "categories": ["Programming Languages"],
+  "categories": ["Programming Languages", "Snippets"],
   "contributes": {
     "languages": [{
       "id": "seismic",
@@ -18,8 +18,14 @@
       "scopeName": "source.seismic",
       "path": "./syntaxes/seismic.tmLanguage.json"
     }],
+    "snippets": [{ "language": "seismic", "path": "./snippets/seismic.json" }],
     "configurationDefaults": {
-      "[seismic]": { "editor.insertSpaces": true, "editor.tabSize": 2 }
+      "[seismic]": { "editor.insertSpaces": true, "editor.tabSize": 4 }
     }
+  },
+  "scripts": { "test": "node --test tests/*.test.cjs" },
+  "devDependencies": {
+    "vscode-oniguruma": "2.0.1",
+    "vscode-textmate": "9.2.0"
   }
 }

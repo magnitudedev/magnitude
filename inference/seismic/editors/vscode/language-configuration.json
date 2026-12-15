@@ -1,10 +1,19 @@
 {
-  "comments": { "lineComment": "#" },
-  "brackets": [["(", ")"], ["[", "]"]],
-  "autoClosingPairs": [["(", ")"], ["[", "]"]],
-  "surroundingPairs": [["(", ")"], ["[", "]"]],
-  "indentationRules": {
-    "increaseIndentPattern": "^\\s*[^#\\n].*:\\s*(?:#.*)?$"
+  "comments": {
+    "lineComment": "//",
+    "blockComment": ["/*", "*/"]
   },
-  "folding": { "offSide": true }
+  "brackets": [["{", "}"], ["[", "]"], ["(", ")"]],
+  "autoClosingPairs": [
+    { "open": "{", "close": "}", "notIn": ["string", "comment"] },
+    { "open": "[", "close": "]", "notIn": ["string", "comment"] },
+    { "open": "(", "close": ")", "notIn": ["string", "comment"] },
+    { "open": "\"", "close": "\"", "notIn": ["string", "comment"] }
+  ],
+  "surroundingPairs": [["{", "}"], ["[", "]"], ["(", ")"], ["\"", "\""]],
+  "wordPattern": "[A-Za-z_][A-Za-z_0-9]*|[0-9][0-9_]*(?:\\.[0-9][0-9_]*)?(?:[eE][-+]?[0-9][0-9_]*)?[A-Za-z_0-9]*",
+  "indentationRules": {
+    "increaseIndentPattern": "^(?!\\s*//)(?:(?!//).)*(?:\\{[^}]*|\\([^)]*|\\[[^\\]]*)$",
+    "decreaseIndentPattern": "^\\s*[}\\])]"
+  }
 }

@@ -159,7 +159,7 @@ impl BiasKind {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub enum PlaneEncoding {
     Dense(DType),
     Packed {
@@ -183,7 +183,7 @@ pub enum PlaneEncoding {
     },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize)]
 pub enum FloatCodeFormat {
     E2M1,
     E4M3,
@@ -444,7 +444,7 @@ impl Plane {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize)]
 pub enum CodeInterpretation {
     Unsigned,
     TwosComplement,
@@ -518,7 +518,7 @@ impl CodeInterpretation {
 /// `entry_bits` wide; bits past the delta are zero, or carry coefficient
 /// codes (`carried_bit`). A row layout keeps an entry's whole bytes in its
 /// `grids` plane and the rest in its `grid_high` plane.
-#[derive(Debug, PartialEq, Eq, Hash)]
+#[derive(Debug, PartialEq, Eq, Hash, serde::Serialize)]
 pub struct GridCodes {
     pub entry_bits: u32,
     /// The ggml grid: byte `j` of point `i` is its lane `j`.
@@ -530,7 +530,7 @@ pub struct GridCodes {
 /// How a grid entry signs its eight values: sign `j` negates lane `j`, whose
 /// point bytes are magnitudes; or no sign bits, the point bytes being two's
 /// complement values (ggml's `iq1s_grid`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize)]
 pub enum GridSigns {
     /// Seven sign bits and an eighth that makes the count of set signs even
     /// (ggml's `ksigns_iq2xs`).
@@ -1621,578 +1621,6 @@ impl RecipeBuilder<'_> {
     }
 }
 
-pub(crate) const REPRS: &[Repr] = &[
-    // MLX affine 4-bit, group 64: bf16 scale and bias per group.
-    Repr {
-        name: "q4g64",
-        packing_axis: PackingAxisRule::Last,
-        group: 64,
-        coding: Coding::Direct {
-            codes: CodeStorage::Fields {
-                bits: 4,
-                interpretation: CodeInterpretation::Unsigned,
-            },
-            scales: Scales::Stored {
-                dtype: DType::BF16,
-                bias: true,
-                packet_group: 64,
-            },
-        },
-        operands: &[OperandRecipe::Rounded],
-    },
-    // GGUF Q4_1: unsigned 4-bit codes, one f16 scale and one f16 minimum
-    // per 32: ggml's `d q + m` exactly, 20 bytes per 32 values as in GGUF.
-    Repr {
-        name: "q4g32",
-        packing_axis: PackingAxisRule::Last,
-        group: 32,
-        coding: Coding::Direct {
-            codes: CodeStorage::Fields {
-                bits: 4,
-                interpretation: CodeInterpretation::Unsigned,
-            },
-            scales: Scales::Stored {
-                dtype: DType::F16,
-                bias: true,
-                packet_group: 32,
-            },
-        },
-        operands: &[OperandRecipe::Rounded],
-    },
-    Repr {
-        name: "q4k",
-        packing_axis: PackingAxisRule::Last,
-        group: 32,
-        coding: Coding::Hierarchical {
-            factor_group: 256,
-            factor_dtype: DType::F16,
-            factor_exponent: 0,
-            bits: 6,
-            interpretation: CodeInterpretation::Unsigned,
-            locals: LocalCodes::Plane {
-                codes: CodeStorage::Fields {
-                    bits: 4,
-                    interpretation: CodeInterpretation::Unsigned,
-                },
-                minimum: Some(MinimumSign::Subtract),
-            },
-        },
-        operands: &[OperandRecipe::Rounded],
-    },
-    Repr {
-        name: "q5k",
-        packing_axis: PackingAxisRule::Last,
-        group: 32,
-        coding: Coding::Hierarchical {
-            factor_group: 256,
-            factor_dtype: DType::F16,
-            factor_exponent: 0,
-            bits: 6,
-            interpretation: CodeInterpretation::Unsigned,
-            locals: LocalCodes::Plane {
-                codes: CodeStorage::Fields {
-                    bits: 5,
-                    interpretation: CodeInterpretation::Unsigned,
-                },
-                minimum: Some(MinimumSign::Subtract),
-            },
-        },
-        operands: &[OperandRecipe::Rounded],
-    },
-    Repr {
-        name: "q6k",
-        packing_axis: PackingAxisRule::Last,
-        group: 16,
-        coding: Coding::Hierarchical {
-            factor_group: 256,
-            factor_dtype: DType::F16,
-            factor_exponent: 0,
-            bits: 8,
-            interpretation: CodeInterpretation::TwosComplement,
-            locals: LocalCodes::Plane {
-                codes: CodeStorage::Fields {
-                    bits: 6,
-                    interpretation: CodeInterpretation::Offset(32),
-                },
-                minimum: None,
-            },
-        },
-        operands: &[OperandRecipe::Rounded],
-    },
-    Repr {
-        name: "q8g32s",
-        packing_axis: PackingAxisRule::Last,
-        group: 32,
-        coding: Coding::Direct {
-            codes: CodeStorage::Fields {
-                bits: 8,
-                interpretation: CodeInterpretation::TwosComplement,
-            },
-            scales: Scales::Stored {
-                dtype: DType::F16,
-                bias: false,
-                packet_group: 32,
-            },
-        },
-        operands: &[OperandRecipe::Rounded],
-    },
-    Repr {
-        name: "q8g32",
-        packing_axis: PackingAxisRule::Last,
-        group: 32,
-        coding: Coding::Direct {
-            codes: CodeStorage::Fields {
-                bits: 8,
-                interpretation: CodeInterpretation::Unsigned,
-            },
-            scales: Scales::Stored {
-                dtype: DType::F32,
-                bias: false,
-                packet_group: 32,
-            },
-        },
-        operands: &[OperandRecipe::Rounded],
-    },
-    Repr {
-        name: "nvfp4_e2m1_block16",
-        packing_axis: PackingAxisRule::Last,
-        group: 16,
-        coding: Coding::Direct {
-            codes: CodeStorage::Float(FloatCodeFormat::E2M1),
-            scales: Scales::BlockFloat {
-                format: FloatCodeFormat::UE4M3,
-                packet_group: 16,
-            },
-        },
-        operands: &[
-            OperandRecipe::Rounded,
-            OperandRecipe::Nvfp4Rows,
-            OperandRecipe::Nvfp4FourOverSixMae,
-        ],
-    },
-    // GGUF Q4_0: codes offset by 8, one f16 scale per 32.
-    Repr {
-        name: "q4g32s",
-        packing_axis: PackingAxisRule::Last,
-        group: 32,
-        coding: Coding::Direct {
-            codes: CodeStorage::Fields {
-                bits: 4,
-                interpretation: CodeInterpretation::Offset(8),
-            },
-            scales: Scales::Stored {
-                dtype: DType::F16,
-                bias: false,
-                packet_group: 32,
-            },
-        },
-        operands: &[OperandRecipe::Rounded],
-    },
-    // GGUF IQ4_NL: the IQ4 codebook, one f16 scale per 32: ggml's `d v`
-    // exactly, 18 bytes per 32 values as in GGUF.
-    Repr {
-        name: "iq4g32s",
-        packing_axis: PackingAxisRule::Last,
-        group: 32,
-        coding: Coding::Direct {
-            codes: CodeStorage::Fields {
-                bits: 4,
-                interpretation: CodeInterpretation::Table(&tables::IQ4NL),
-            },
-            scales: Scales::Stored {
-                dtype: DType::F16,
-                bias: false,
-                packet_group: 32,
-            },
-        },
-        operands: &[OperandRecipe::Rounded],
-    },
-    // GGUF MXFP4 (OCP MX): E2M1 codes, one E8M0 power-of-two scale per 32.
-    Repr {
-        name: "mxfp4g32",
-        packing_axis: PackingAxisRule::Last,
-        group: 32,
-        coding: Coding::Direct {
-            codes: CodeStorage::Float(FloatCodeFormat::E2M1),
-            scales: Scales::BlockFloat {
-                format: FloatCodeFormat::E8M0,
-                packet_group: 32,
-            },
-        },
-        operands: &[OperandRecipe::Rounded],
-    },
-    // OCP MXFP8: E4M3 codes, one E8M0 power-of-two scale per 32. A GGUF
-    // F8_E4M3 weight imports as it under its companion grid of E8M0 block
-    // scales, each tile's scale on every 32 values of its rows.
-    Repr {
-        name: "mxfp8g32",
-        packing_axis: PackingAxisRule::Last,
-        group: 32,
-        coding: Coding::Direct {
-            codes: CodeStorage::Float(FloatCodeFormat::E4M3),
-            scales: Scales::BlockFloat {
-                format: FloatCodeFormat::E8M0,
-                packet_group: 32,
-            },
-        },
-        operands: &[OperandRecipe::Rounded, OperandRecipe::Mxfp8Rows],
-    },
-    // E4M3 codes under one stored F32 scale per 128: a GGUF F8_E4M3
-    // weight imports as it under its companion grid of F32 tile scales (an
-    // FP8 checkpoint's `weight_scale_inv`, 128 columns a tile), each tile's
-    // scale on every 128 values of its rows. A value is the code times its
-    // scale, one F32 product.
-    Repr {
-        name: "fp8g128",
-        packing_axis: PackingAxisRule::Last,
-        group: 128,
-        coding: Coding::Direct {
-            codes: CodeStorage::Float(FloatCodeFormat::E4M3),
-            scales: Scales::Stored {
-                dtype: DType::F32,
-                bias: false,
-                packet_group: 128,
-            },
-        },
-        operands: &[OperandRecipe::Rounded],
-    },
-    // GGUF NVFP4: E2M1 codes, one UE4M3 scale per 16, packets of 64 values
-    // (the GGUF block).
-    Repr {
-        name: "nvfp4g16",
-        packing_axis: PackingAxisRule::Last,
-        group: 16,
-        coding: Coding::Direct {
-            codes: CodeStorage::Float(FloatCodeFormat::E2M1),
-            scales: Scales::BlockFloat {
-                format: FloatCodeFormat::UE4M3,
-                packet_group: 64,
-            },
-        },
-        operands: &[
-            OperandRecipe::Rounded,
-            OperandRecipe::Nvfp4Rows,
-            OperandRecipe::Nvfp4FourOverSixMae,
-        ],
-    },
-    // GGUF Q5_0: 5-bit codes offset by 16, one f16 scale per 32.
-    Repr {
-        name: "q5g32s",
-        packing_axis: PackingAxisRule::Last,
-        group: 32,
-        coding: Coding::Direct {
-            codes: CodeStorage::Fields {
-                bits: 5,
-                interpretation: CodeInterpretation::Offset(16),
-            },
-            scales: Scales::Stored {
-                dtype: DType::F16,
-                bias: false,
-                packet_group: 32,
-            },
-        },
-        operands: &[OperandRecipe::Rounded],
-    },
-    // GGUF Q5_1: unsigned 5-bit codes, one f16 scale and one f16 min per 32.
-    Repr {
-        name: "q5g32",
-        packing_axis: PackingAxisRule::Last,
-        group: 32,
-        coding: Coding::Direct {
-            codes: CodeStorage::Fields {
-                bits: 5,
-                interpretation: CodeInterpretation::Unsigned,
-            },
-            scales: Scales::Stored {
-                dtype: DType::F16,
-                bias: true,
-                packet_group: 32,
-            },
-        },
-        operands: &[OperandRecipe::Rounded],
-    },
-    // GGUF IQ2_XS: vector codes of eight values (a 9-bit grid index and 7
-    // sign bits, ggml's `qs` word), an odd 4-bit scale `2 s + 1` per 16 and
-    // one f32 factor `d / 8` per 256: ggml's `d (0.5 + s) / 4` exactly.
-    Repr {
-        name: "iq2xs",
-        packing_axis: PackingAxisRule::Last,
-        group: 16,
-        coding: Coding::Hierarchical {
-            factor_group: 256,
-            factor_dtype: DType::F32,
-            factor_exponent: 0,
-            bits: 4,
-            interpretation: CodeInterpretation::Odd(0),
-            locals: LocalCodes::Plane {
-                codes: CodeStorage::Grid(&IQ2XS_CODES),
-                minimum: None,
-            },
-        },
-        operands: &[OperandRecipe::Rounded],
-    },
-    // GGUF IQ3_XXS: vector codes of eight values (two 8-bit grid indices of
-    // four values and 7 sign bits, in a 24-bit entry), an odd 4-bit scale `2 s + 1` per 32 and
-    // one f32 factor `d / 4` per 256: ggml's `d (0.5 + s) / 2` exactly.
-    Repr {
-        name: "iq3xxs",
-        packing_axis: PackingAxisRule::Last,
-        group: 32,
-        coding: Coding::Hierarchical {
-            factor_group: 256,
-            factor_dtype: DType::F32,
-            factor_exponent: 0,
-            bits: 4,
-            interpretation: CodeInterpretation::Odd(0),
-            locals: LocalCodes::Plane {
-                codes: CodeStorage::Grid(&IQ3XXS_CODES),
-                minimum: None,
-            },
-        },
-        operands: &[OperandRecipe::Rounded],
-    },
-    // GGUF IQ2_XXS: vector codes of eight values (an 8-bit grid index and 7
-    // sign bits, in a 16-bit entry), an odd 4-bit scale `2 s + 1` per 32 and
-    // one f16 factor `d` per 256 scaled by 2^-3: ggml's `d (0.5 + s) / 4`
-    // exactly. Row layouts carry the scale codes in the entries' sixteenth
-    // bits, 66 bytes per 256 values as in GGUF.
-    Repr {
-        name: "iq2xxs",
-        packing_axis: PackingAxisRule::Last,
-        group: 32,
-        coding: Coding::Hierarchical {
-            factor_group: 256,
-            factor_dtype: DType::F16,
-            factor_exponent: -3,
-            bits: 4,
-            interpretation: CodeInterpretation::Odd(0),
-            locals: LocalCodes::Carried {
-                grid: &IQ2XXS_CODES,
-                signed_bias: None,
-            },
-        },
-        operands: &[OperandRecipe::Rounded],
-    },
-    // GGUF Q2_K: unsigned 2-bit codes, a 4-bit scale and a 4-bit minimum
-    // per 16 values under one f16 factor `d` and one f16 minimum factor
-    // `dmin` per 256: ggml's `d s q - dmin m` exactly, 84 bytes per 256
-    // values as in GGUF.
-    Repr {
-        name: "q2k",
-        packing_axis: PackingAxisRule::Last,
-        group: 16,
-        coding: Coding::Hierarchical {
-            factor_group: 256,
-            factor_dtype: DType::F16,
-            factor_exponent: 0,
-            bits: 4,
-            interpretation: CodeInterpretation::Unsigned,
-            locals: LocalCodes::Plane {
-                codes: CodeStorage::Fields {
-                    bits: 2,
-                    interpretation: CodeInterpretation::Unsigned,
-                },
-                minimum: Some(MinimumSign::Subtract),
-            },
-        },
-        operands: &[OperandRecipe::Rounded],
-    },
-    // GGUF TQ2_0: ternary codes stored as 2-bit codes offset by 1, one f16
-    // scale per 256: ggml's `(q - 1) d` exactly, 66 bytes per 256 values as
-    // in GGUF.
-    Repr {
-        name: "q2g256",
-        packing_axis: PackingAxisRule::Last,
-        group: 256,
-        coding: Coding::Direct {
-            codes: CodeStorage::Fields {
-                bits: 2,
-                interpretation: CodeInterpretation::Offset(1),
-            },
-            scales: Scales::Stored {
-                dtype: DType::F16,
-                bias: false,
-                packet_group: 256,
-            },
-        },
-        operands: &[OperandRecipe::Rounded],
-    },
-    // GGUF Q2_0: 2-bit codes offset by 1 (-1, 0, +1 or +2), one f16 scale
-    // per 64: ggml's `(q - 1) d` exactly, 18 bytes per 64 values as in GGUF.
-    Repr {
-        name: "q2g64",
-        packing_axis: PackingAxisRule::Last,
-        group: 64,
-        coding: Coding::Direct {
-            codes: CodeStorage::Fields {
-                bits: 2,
-                interpretation: CodeInterpretation::Offset(1),
-            },
-            scales: Scales::Stored {
-                dtype: DType::F16,
-                bias: false,
-                packet_group: 64,
-            },
-        },
-        operands: &[OperandRecipe::Rounded],
-    },
-    // GGUF Q1_0: one-bit codes `2 c - 1`, -1 or +1, one f16 scale per 128:
-    // ggml's `±d` exactly, 18 bytes per 128 values as in GGUF.
-    Repr {
-        name: "q1g128",
-        packing_axis: PackingAxisRule::Last,
-        group: 128,
-        coding: Coding::Direct {
-            codes: CodeStorage::Fields {
-                bits: 1,
-                interpretation: CodeInterpretation::Odd(1),
-            },
-            scales: Scales::Stored {
-                dtype: DType::F16,
-                bias: false,
-                packet_group: 128,
-            },
-        },
-        operands: &[OperandRecipe::Rounded],
-    },
-    // GGUF IQ2_S: vector codes of eight values (a 10-bit index of the
-    // 1024-point iq2s grid and 8 explicit sign bits, an 18-bit entry), an
-    // odd 4-bit scale `2 s + 1` per 16 and one f16 factor `d` per 256
-    // scaled by 2^-3: ggml's `d (0.5 + s) / 4` exactly, 82 bytes per 256
-    // values as in GGUF.
-    Repr {
-        name: "iq2s",
-        packing_axis: PackingAxisRule::Last,
-        group: 16,
-        coding: Coding::Hierarchical {
-            factor_group: 256,
-            factor_dtype: DType::F16,
-            factor_exponent: -3,
-            bits: 4,
-            interpretation: CodeInterpretation::Odd(0),
-            locals: LocalCodes::Plane {
-                codes: CodeStorage::Grid(&IQ2S_CODES),
-                minimum: None,
-            },
-        },
-        operands: &[OperandRecipe::Rounded],
-    },
-    // GGUF IQ1_S: vector codes of eight signed values -1, 0 or 1 (an 11-bit
-    // index of the iq1s grid), per 32 an odd 3-bit scale `2 s + 1` whose
-    // sign bit signs the bias `±2^-3` times the scale, one f16 factor `d`
-    // per 256: ggml's `d (2 s + 1) (g ± 1/8)` exactly. Row layouts carry
-    // each group's scale and sign in its entries' twelfth bits, 50 bytes per
-    // 256 values as in GGUF.
-    Repr {
-        name: "iq1s",
-        packing_axis: PackingAxisRule::Last,
-        group: 32,
-        coding: Coding::Hierarchical {
-            factor_group: 256,
-            factor_dtype: DType::F16,
-            factor_exponent: 0,
-            bits: 4,
-            interpretation: CodeInterpretation::Odd(0),
-            locals: LocalCodes::Carried {
-                grid: &IQ1S_CODES,
-                signed_bias: Some(-3),
-            },
-        },
-        operands: &[OperandRecipe::Rounded],
-    },
-    // GGUF IQ1_M: vector codes of eight values (an 11-bit index of the iq1s
-    // grid and a delta bit) coding `8 g ± 1`, an odd 3-bit scale `2 s + 1`
-    // per 16 and one f16 factor `d` (gathered from the block's scale
-    // nibbles) per 256 scaled by 2^-3: ggml's `d (2 s + 1) (g ± 1/8)`
-    // exactly, 56 bytes per 256 values as in GGUF.
-    Repr {
-        name: "iq1m",
-        packing_axis: PackingAxisRule::Last,
-        group: 16,
-        coding: Coding::Hierarchical {
-            factor_group: 256,
-            factor_dtype: DType::F16,
-            factor_exponent: -3,
-            bits: 3,
-            interpretation: CodeInterpretation::Odd(0),
-            locals: LocalCodes::Plane {
-                codes: CodeStorage::Grid(&IQ1M_CODES),
-                minimum: None,
-            },
-        },
-        operands: &[OperandRecipe::Rounded],
-    },
-    // GGUF Q3_K: 3-bit codes offset by 4 (a 2-bit low part and a 1-bit high
-    // part), a 6-bit scale code offset by 32 per 16 values and one f16
-    // factor `d` per 256: ggml's `d (s - 32) q` exactly, 110 bytes per 256
-    // values as in GGUF.
-    Repr {
-        name: "q3k",
-        packing_axis: PackingAxisRule::Last,
-        group: 16,
-        coding: Coding::Hierarchical {
-            factor_group: 256,
-            factor_dtype: DType::F16,
-            factor_exponent: 0,
-            bits: 6,
-            interpretation: CodeInterpretation::Offset(32),
-            locals: LocalCodes::Plane {
-                codes: CodeStorage::Fields {
-                    bits: 3,
-                    interpretation: CodeInterpretation::Offset(4),
-                },
-                minimum: None,
-            },
-        },
-        operands: &[OperandRecipe::Rounded],
-    },
-    // GGUF IQ4_XS: the IQ4 codebook, a 6-bit scale code offset by 32 per 32
-    // values and one f16 factor `d` per 256: ggml's `d (s - 32) v` exactly,
-    // 136 bytes per 256 values as in GGUF.
-    Repr {
-        name: "iq4xs",
-        packing_axis: PackingAxisRule::Last,
-        group: 32,
-        coding: Coding::Hierarchical {
-            factor_group: 256,
-            factor_dtype: DType::F16,
-            factor_exponent: 0,
-            bits: 6,
-            interpretation: CodeInterpretation::Offset(32),
-            locals: LocalCodes::Plane {
-                codes: CodeStorage::Fields {
-                    bits: 4,
-                    interpretation: CodeInterpretation::Table(&tables::IQ4NL),
-                },
-                minimum: None,
-            },
-        },
-        operands: &[OperandRecipe::Rounded],
-    },
-    // GGUF IQ3_S: vector codes of eight values (two 9-bit indices of the
-    // 512-point iq3s grid of four values and 8 explicit sign bits, a 26-bit
-    // entry), an odd 4-bit scale `2 s + 1` per 32 and one f16 factor `d`
-    // per 256: ggml's `d (1 + 2 s) g` exactly, 110 bytes per 256 values as
-    // in GGUF.
-    Repr {
-        name: "iq3s",
-        packing_axis: PackingAxisRule::Last,
-        group: 32,
-        coding: Coding::Hierarchical {
-            factor_group: 256,
-            factor_dtype: DType::F16,
-            factor_exponent: 0,
-            bits: 4,
-            interpretation: CodeInterpretation::Odd(0),
-            locals: LocalCodes::Plane {
-                codes: CodeStorage::Grid(&IQ3S_CODES),
-                minimum: None,
-            },
-        },
-        operands: &[OperandRecipe::Rounded],
-    },
-];
-
 pub(crate) static IQ2XS_CODES: GridCodes = GridCodes {
     entry_bits: 16,
     grid: &tables::IQ2XS,
@@ -2245,8 +1673,9 @@ pub(crate) static IQ3S_CODES: GridCodes = GridCodes {
     delta: None,
 };
 
-pub(crate) fn lookup(name: &str) -> Option<&'static Repr> {
-    REPRS.iter().find(|r| r.name == name)
+/// All lowered logical packed representations from `seismic_std::REPR_SOURCES`.
+pub(crate) fn all() -> &'static [Repr] {
+    &crate::registry::internals::std_catalog().reprs
 }
 
 impl CodeInterpretation {
@@ -2850,12 +2279,6 @@ impl Repr {
         }
     }
 
-    /// The operand recipes of this representation's elements, named on its
-    /// [`REPRS`] entry.
-    pub(crate) fn operand_recipes(&self) -> &'static [OperandRecipe] {
-        self.operands
-    }
-
     /// The power of two the decoding scales the values of plane `field` by:
     /// a hierarchical representation's factors' `factor_exponent`, else none.
     pub(crate) fn plane_exponent(&self, field: PlaneField) -> i32 {
@@ -3295,7 +2718,7 @@ mod tests {
     /// scaled_bytes`), holds points that stay signed bytes once scaled.
     #[test]
     fn scaled_grid_points_fit_their_bytes() {
-        for repr in REPRS {
+        for repr in all() {
             let CodeStorage::Grid(codes) = repr.coding.codes() else {
                 continue;
             };
@@ -3495,7 +2918,7 @@ mod tests {
 
     #[test]
     fn decode_recipes_match_reference_coefficient_semantics() {
-        for repr in REPRS {
+        for repr in all() {
             let recipe = repr.decode_recipe_to(DType::F32);
             let plane_entry = synthetic_plane_entry(repr);
             let planes = repr.planes();
@@ -3595,7 +3018,7 @@ mod tests {
 
     #[test]
     fn decode_recipes_are_well_typed_and_single_assignment() {
-        for repr in REPRS {
+        for repr in all() {
             for output in [DType::F32, DType::BF16] {
                 let recipe = repr.decode_recipe_to(output);
                 let mut defined = vec![false; recipe.temporary_count()];
@@ -3737,7 +3160,7 @@ mod tests {
 
     #[test]
     fn hierarchical_recipes_apply_the_minimum_sign_and_direct_recipes_do_not_negate() {
-        for repr in REPRS {
+        for repr in all() {
             let recipe = repr.decode_recipe_to(DType::F32);
             let negations = recipe
                 .steps
@@ -3769,7 +3192,7 @@ mod tests {
             ("q2g64", 18 * 4),
             ("iq2s", 82),
         ] {
-            let r = lookup(name).unwrap();
+            let r = all().iter().find(|r| r.name == name).unwrap();
             assert_eq!(
                 r.planes()
                     .iter()

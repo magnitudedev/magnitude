@@ -1,0 +1,190 @@
+// IQ codebook & vector-grid representations (9 resident formats, 9 GGUF wires).
+
+// GGUF IQ4_NL: IQ4 non-linear codebook, one f16 scale per 32 values.
+repr iq4g32s: Numeric {
+    group = 32;
+    lut codebook = IQ4NL;
+    plane words: u4 @elem;
+    plane scale: f16 @sub;
+    layouts = [packet, rows16, rows8, mma16, rows32];
+    operands = [rounded];
+
+    wire gguf_iq4_nl(packet_bytes = 18) {
+        route words = split(2 * 8, 4, 32);
+        route scale = f16(run(0, 16));
+    }
+
+    fn decode(self) -> [32] f32 {
+        let s = f32(self.scale);
+        par for i in 0..32 {
+            s * codebook[self.words[i]]
+        }
+    }
+}
+
+// GGUF IQ4_XS: IQ4 codebook, 6-bit scale code offset by 32 per 32 values,
+// under one f16 factor `d` per 256.
+repr iq4xs: Numeric {
+    super_block = 256;
+    sub_block = 32;
+    lut codebook = IQ4NL;
+    plane words: u4 @elem;
+    plane coefficients: u6 @sub;
+    plane scale_factor: f16 @super;
+    layouts = [packet, rows16, rows8, mma16, rows32];
+    operands = [rounded];
+
+    wire gguf_iq4_xs(packet_bytes = 136) {
+        route words = split(8 * 8, 4, 32);
+        route coefficients = run(4 * 8, 4) | run(2 * 8, 2);
+        route scale_factor = f16(run(0, 16));
+    }
+
+    fn decode(self) -> [256] f32 {
+        let d = f32(self.scale_factor);
+        par for i in 0..256 {
+            let s = f32(self.coefficients[i / 32]) - 32.0;
+            d * s * codebook[self.words[i]]
+        }
+    }
+}
+
+// GGUF IQ1_S: vector codes of 8 signed values (11-bit index of IQ1S grid, 12-bit entry),
+// carried 4-bit signed-bias odd scale per 32, one f16 factor per 256.
+repr iq1s: Numeric {
+    super_block = 256;
+    sub_block = 32;
+    grid entries = IQ1S(lanes = 8, signs = none, entry_bits = 12);
+    plane words: u16 @elem;
+    plane coefficients: u4 @carried;
+    plane scale_factor: f16 @super;
+    layouts = [packet, rows16, rows8, mma16, rows32];
+    operands = [rounded];
+
+    wire gguf_iq1_s(packet_bytes = 50) {
+        route words = run(2 * 8, 8) | grouped(34 * 8, 3, 4, 3, 16);
+        route coefficients = strided(35 * 8 + 4, 4, 16);
+        route scale_factor = f16(run(0, 16));
+    }
+}
+
+// GGUF IQ1_M: vector codes of 8 values (11-bit index of IQ1S grid + delta bit, 12-bit entry),
+// odd 3-bit scale per 16, one f16 factor per 256 scaled by 2^-3.
+repr iq1m: Numeric {
+    super_block = 256;
+    sub_block = 16;
+    grid entries = IQ1S(lanes = 8, signs = none, delta = 3, entry_bits = 12);
+    plane words: u16 @elem;
+    plane coefficients: u3 @sub;
+    plane scale_factor: f16 @super;
+    layouts = [packet, rows16, rows8, mma16, rows32];
+    operands = [rounded];
+
+    wire gguf_iq1_m(packet_bytes = 56) {
+        route words = run(0, 8) | run(32 * 8, 4);
+        route coefficients = grouped(48 * 8, 3, 4, 3, 16);
+        route scale_factor = f16(
+            run(49 * 8 + 4, 4) | run(51 * 8 + 4, 4) | run(53 * 8 + 4, 4) | run(55 * 8 + 4, 4),
+            exp = -3
+        );
+    }
+}
+
+// GGUF IQ2_XXS: vector codes of 8 values (8-bit index + 7 parity signs, 16-bit entry),
+// carried odd 4-bit scale per 32, one f16 factor per 256 scaled by 2^-3.
+repr iq2xxs: Numeric {
+    super_block = 256;
+    sub_block = 32;
+    grid entries = IQ2XXS(lanes = 8, signs = parity7, entry_bits = 16);
+    plane words: u16 @elem;
+    plane coefficients: u4 @carried;
+    plane scale_factor: f16 @super;
+    layouts = [packet, rows16, rows8, mma16, rows32];
+    operands = [rounded];
+
+    wire gguf_iq2_xxs(packet_bytes = 66) {
+        route words = grouped(2 * 8, 8, 4, 8, 64) | grouped(6 * 8, 7, 4, 7, 64);
+        route coefficients = strided(9 * 8 + 4, 4, 64);
+        route scale_factor = f16(run(0, 16), exp = -3);
+    }
+}
+
+// GGUF IQ2_XS: vector codes of 8 values (9-bit index + 7 parity signs, 16-bit entry),
+// odd 4-bit scale per 16, one f32 factor `d / 8` per 256.
+repr iq2xs: Numeric {
+    super_block = 256;
+    sub_block = 16;
+    grid entries = IQ2XS(lanes = 8, signs = parity7, entry_bits = 16);
+    plane words: u16 @elem;
+    plane coefficients: u4 @sub;
+    plane scale_factor: f32 @super;
+    layouts = [packet, rows16, rows8, mma16, rows32];
+    operands = [rounded];
+
+    wire gguf_iq2_xs(packet_bytes = 74) {
+        route words = run(2 * 8, 16);
+        route coefficients = run(66 * 8, 4);
+        route scale_factor = f16(run(0, 16), exp = -3);
+    }
+}
+
+// GGUF IQ2_S: vector codes of 8 values (10-bit index + 8 explicit signs, 18-bit entry),
+// odd 4-bit scale per 16, one f16 factor per 256 scaled by 2^-3.
+repr iq2s: Numeric {
+    super_block = 256;
+    sub_block = 16;
+    grid entries = IQ2S(lanes = 8, signs = explicit8, entry_bits = 18);
+    plane words: u32 @elem;
+    plane coefficients: u4 @sub;
+    plane scale_factor: f16 @super;
+    layouts = [packet, rows16, rows8, mma16, rows32];
+    operands = [rounded];
+
+    wire gguf_iq2_s(packet_bytes = 82) {
+        route words = run(2 * 8, 8) | run(66 * 8, 2) | run(34 * 8, 8);
+        route coefficients = run(74 * 8, 4);
+        route scale_factor = f16(run(0, 16), exp = -3);
+    }
+}
+
+// GGUF IQ3_XXS: vector codes of 8 values (two 8-bit 4-lane indices + 7 parity signs, 24-bit entry),
+// odd 4-bit scale per 32, one f32 factor `d / 4` per 256.
+repr iq3xxs: Numeric {
+    super_block = 256;
+    sub_block = 32;
+    grid entries = IQ3XXS(lanes = 4, signs = parity7, entry_bits = 24);
+    plane words: u32 @elem;
+    plane coefficients: u4 @sub;
+    plane scale_factor: f32 @super;
+    layouts = [packet, rows16, rows8, mma16, rows32];
+    operands = [rounded];
+
+    wire gguf_iq3_xxs(packet_bytes = 98) {
+        route words = run(2 * 8, 16) | grouped(66 * 8, 7, 4, 7, 32);
+        route coefficients = strided(69 * 8 + 4, 4, 32);
+        route scale_factor = f16(run(0, 16), exp = -2);
+    }
+}
+
+// GGUF IQ3_S: vector codes of 8 values (two 9-bit 4-lane indices + 8 explicit signs, 26-bit entry),
+// odd 4-bit scale per 32, one f16 factor per 256.
+repr iq3s: Numeric {
+    super_block = 256;
+    sub_block = 32;
+    grid entries = IQ3S(lanes = 4, signs = explicit8, entry_bits = 26);
+    plane words: u32 @elem;
+    plane coefficients: u4 @sub;
+    plane scale_factor: f16 @super;
+    layouts = [packet, rows16, rows8, mma16, rows32];
+    operands = [rounded];
+
+    wire gguf_iq3_s(packet_bytes = 110) {
+        route words = strided(2 * 8, 8, 16)
+            | grouped(66 * 8, 1, 4, 2, 8)
+            | strided(3 * 8, 8, 16)
+            | grouped(66 * 8 + 1, 1, 4, 2, 8)
+            | run(74 * 8, 8);
+        route coefficients = run(106 * 8, 4);
+        route scale_factor = f16(run(0, 16));
+    }
+}

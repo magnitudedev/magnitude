@@ -1,93 +1,108 @@
-# Online softmax update over one logical history span: the carried maximum `m`,
-# normalization sum `l` and weighted-value accumulator `acc` absorb the span's scores in
-# one step. The score tensor is local to the call; the caller authors which span it covers.
-fn attention_update[M, K, W](qt: &tensor[M, W] A, kt: &tensor[K, W] A, vt: &tensor[K, W] A,
-                             m: &mut tensor[M] f32, l: &mut tensor[M] f32, acc: &mut tensor[M, W] f32, scale: f32):
-    let mut seed = tensor[M, K] f32
-    for i in 0..M:
-        for j in 0..K:
-            seed[i, j] = 0.0
-    let mut s = matmul(qt, kt, seed)
-    let rowmax = reduce(s, 1, max)
-    let mut m2 = tensor[M] f32
-    for i in 0..M:
-        m2[i] = max(m[i], rowmax[i] * scale)
-    for i in 0..M:
-        for j in 0..K:
-            s[i, j] = exp(s[i, j] * scale - m2[i])
-    let mut a = tensor[M] f32
-    for i in 0..M:
-        a[i] = exp(m[i] - m2[i])
-    let rowsum = reduce(s, 1, sum)
-    for i in 0..M:
-        l[i] = fma(l[i], a[i], rowsum[i])
-    for i in 0..M:
-        for j in 0..W:
-            acc[i, j] = acc[i, j] * a[i]
-    # The value product is the `matmul` chain of every output (F32 FMA over ascending
-    # history), visited history-major: each history row of `vt` is read once, in storage
-    # order, by all outputs, instead of each output striding down a column of the borrow.
-    for k in 0..K:
-        for i in 0..M:
-            for j in 0..W:
-                acc[i, j] = fma(s[i, k], f32(vt[k, j]), acc[i, j])
-    for i in 0..M:
-        m[i] = m2[i]
+// Absorb one history span into an existing softmax summary. Keep the value
+// product in ascending history order with the rescaled accumulator as seed.
+fn attention_update<dim M, dim K, dim W, A: Float>(
+    qt:    &[M, W] A,
+    kt:    &[K, W] A,
+    vt:    &[K, W] A,
+    m:     &mut [M] f32,
+    l:     &mut [M] f32,
+    acc:   &mut [M, W] f32,
+    scale: f32,
+) {
+    par for i in 0..M {
+        let scores: [K] f32 = par for j in 0..K {
+            let dot: f32 = contract for c in 0..W { (qt[i, c], kt[j, c]) };
+            dot
+        };
+        let row_max: f32 = reduce(Max) for j in 0..K { scores[j] };
+        let pivot = max(m[i], row_max * scale);
+        if pivot != -inf {
+            let weights: [K] f32 = par for j in 0..K { exp(scores[j] * scale - pivot) };
+            let alpha = if m[i] == -inf { 0.0 } else { exp(m[i] - pivot) };
+            let row_sum: f32 = reduce(Sum) for j in 0..K { weights[j] };
+            l[i] = fma(l[i], alpha, row_sum);
+            par for c in 0..W {
+                let weighted = acc[i, c] * alpha;
+                for j in 0..K {
+                    weighted = fma(weights[j], f32(vt[j, c]), weighted);
+                }
+                acc[i, c] = weighted;
+            }
+            m[i] = pivot;
+        }
+    }
+}
 
-# Attention over grouped query heads against a resident history. Each row sees one
-# logical window `visible[row] = [lo, hi)` of the history, independent of compiler
-# partitioning. An empty window has no update effect.
-fn attention[Q, T, H, KV, W](q: &tensor[Q, H, W] A, k: &tensor[T, KV, W] A, v: &tensor[T, KV, W] A,
-                             visible: &tensor[Q, 2] i32, result: &mut tensor[Q, H, W] A, scale: f32) where H >= KV:
-    parallel for rows in 0..Q:
-        parallel for kv_heads in 0..KV:
-            let qt = q[rows, kv_heads * (H / KV) : (kv_heads + 1) * (H / KV)]
-            let mut m = tensor[H / KV] f32
-            let mut l = tensor[H / KV] f32
-            let mut acc = tensor[H / KV, W] f32
-            for i in 0..H / KV:
-                m[i] = -inf
-            for i in 0..H / KV:
-                l[i] = 0.0
-            for i in 0..H / KV:
-                for j in 0..W:
-                    acc[i, j] = 0.0
-            let lo = visible[rows, 0]
-            let hi = visible[rows, 1]
-            if hi > lo:
-                attention_update(qt, k[lo : hi, kv_heads], v[lo : hi, kv_heads], m, l, acc, scale)
-            let mut y = tensor[H / KV, W] f32
-            for i in 0..H / KV:
-                for j in 0..W:
-                    y[i, j] = acc[i, j] / l[i]
-            result[rows, kv_heads * (H / KV) : (kv_heads + 1) * (H / KV)] = y
+// Each grouped query head sees a single [lo, hi) window in the resident history.
+fn attention<dim Q, dim T, dim H, dim KV, dim W, A: Float>(
+    q:       &[Q, H, W] A,
+    k:       &[T, KV, W] A,
+    v:       &[T, KV, W] A,
+    visible: &[Q, 2] i32,
+    result:  &mut [Q, H, W] A,
+    scale:   f32,
+) where H >= KV, KV >= 1 {
+    par for (row, head) in (0..Q, 0..(KV * (H / KV))) {
+        let kv = head / (H / KV);
+        let lo = visible[row, 0];
+        let hi = max(lo, visible[row, 1]);
+        let (m, l, acc, ok): (f32, f32, [W] f32, bool) = reduce(OnlineSoftmax) for src in lo..hi {
+            let dot: f32 = contract for c in 0..W { (q[row, head, c], k[src, kv, c]) };
+            online_softmax_term(dot * scale, v[src, kv, ..])
+        };
+        par for c in 0..W {
+            result[row, head, c] = if ok && m != -inf { A(acc[c] / l) } else { A(0.0) };
+        }
+    }
+}
 
-# Attention for M fresh rows appended after a resident history: each row attends to
-# its R visible history windows and causally to the fresh keys and values up to and
-# including itself. Fresh inputs do not acquire history-codec rounding before their
-# first consumption; a single decode row is the M = 1, R = 1 case.
-fn attention_append[M, T, G, KV, W, R](q: &tensor[M, KV * G, W] A, k: &tensor[T, KV, W] A, v: &tensor[T, KV, W] A,
-    fresh_key: &tensor[M, KV, W] A, fresh_value: &tensor[M, KV, W] A,
-    visible: &tensor[M, R, 2] i32, result: &mut tensor[M, KV * G, W] A, scale: f32):
-    parallel for rows in 0..M:
-        parallel for kv_heads in 0..KV:
-            let qt = q[rows, kv_heads * G : (kv_heads + 1) * G]
-            let mut m = tensor[G] f32
-            let mut l = tensor[G] f32
-            let mut acc = tensor[G, W] f32
-            for i in 0..G:
-                m[i] = -inf
-                l[i] = 0.0
-                for j in 0..W:
-                    acc[i, j] = 0.0
-            for span in 0..R:
-                let lo = visible[rows, span, 0]
-                let hi = visible[rows, span, 1]
-                if hi > lo:
-                    attention_update(qt, k[lo : hi, kv_heads], v[lo : hi, kv_heads], m, l, acc, scale)
-            attention_update(qt, fresh_key[0 : rows + 1, kv_heads], fresh_value[0 : rows + 1, kv_heads], m, l, acc, scale)
-            let mut y = tensor[G, W] f32
-            for i in 0..G:
-                for j in 0..W:
-                    y[i, j] = acc[i, j] / l[i]
-            result[rows, kv_heads * G : (kv_heads + 1) * G] = y
+// Process the R resident windows in order, then the causal prefix of fresh
+// rows. Fresh keys and values are consumed before history-codec rounding.
+fn attention_append<dim M, dim T, dim G, dim KV, dim W, dim R, A: Float>(
+    q:           &[M, KV * G, W] A,
+    k:           &[T, KV, W] A,
+    v:           &[T, KV, W] A,
+    fresh_key:   &[M, KV, W] A,
+    fresh_value: &[M, KV, W] A,
+    visible:     &[M, R, 2] i32,
+    result:      &mut [M, KV * G, W] A,
+    scale:       f32,
+) {
+    par for (row, head) in (0..M, 0..(KV * G)) {
+        let kv = head / G;
+        let m = -inf;
+        let l = 0.0;
+        let acc: [W] f32 = par for c in 0..W { 0.0 };
+        for span in 0..(R + 1) {
+            let lo = if span < R { visible[row, span, 0] } else { 0 };
+            let hi = if span < R { visible[row, span, 1] } else { i32(row + 1) };
+            if hi > lo {
+                let (pivot, mass, weighted, ok): (f32, f32, [W] f32, bool) = reduce(OnlineSoftmax)
+                    for src in lo..hi
+                {
+                    let key: [W] A = par for c in 0..W {
+                        if span < R { k[src, kv, c] } else { fresh_key[src, kv, c] }
+                    };
+                    let value: [W] A = par for c in 0..W {
+                        if span < R { v[src, kv, c] } else { fresh_value[src, kv, c] }
+                    };
+                    let dot: f32 = contract for c in 0..W { (q[row, head, c], key[c]) };
+                    online_softmax_term(dot * scale, value)
+                };
+                if ok && (m != -inf || pivot != -inf) {
+                    let combined = max(m, pivot);
+                    let alpha = if m == -inf { 0.0 } else { exp(m - combined) };
+                    let beta = if pivot == -inf { 0.0 } else { exp(pivot - combined) };
+                    par for c in 0..W {
+                        acc[c] = fma(acc[c], alpha, weighted[c] * beta);
+                    }
+                    l = fma(l, alpha, mass * beta);
+                    m = combined;
+                }
+            }
+        }
+        par for c in 0..W {
+            result[row, head, c] = if m == -inf { A(0.0) } else { A(acc[c] / l) };
+        }
+    }
+}

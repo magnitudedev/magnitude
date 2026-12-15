@@ -1,0 +1,61 @@
+// Multi-plane KV cache affine packed representations (2 resident KV formats).
+
+// 8-bit affine per-32-element group KV key representation (unsigned 8-bit codes, f16 scale & zero/bias).
+repr AffineK8: Numeric {
+    group = 32;
+    plane words: u8 @elem;
+    plane scale: f16 @sub;
+    plane bias: f16 @sub;
+    layouts = [packet];
+    operands = [rounded];
+
+    fn decode(self) -> [32] f32 {
+        let s = f32(self.scale);
+        let b = f32(self.bias);
+        par for i in 0..32 {
+            f32(self.words[i]) * s + b
+        }
+    }
+
+    fn encode(x: [32] f32) -> Self {
+        let lo: f32 = reduce(Min) for i in 0..32 { x[i] };
+        let hi: f32 = reduce(Max) for i in 0..32 { x[i] };
+        let scale = f16((hi - lo) / 255.0);
+        let bias  = f16(lo);
+        let inv   = if f32(scale) > 0.0 { 1.0 / f32(scale) } else { 0.0 };
+        let words: [32] u32 = par for i in 0..32 {
+            u32(clamp(round((x[i] - f32(bias)) * inv), 0.0, 255.0))
+        };
+        Self { words, scale, bias }
+    }
+}
+
+// 4-bit affine per-32-element group KV value representation (unsigned 4-bit codes, f16 scale & zero/bias).
+repr AffineV4: Numeric {
+    group = 32;
+    plane words: u4 @elem;
+    plane scale: f16 @sub;
+    plane bias: f16 @sub;
+    layouts = [packet];
+    operands = [rounded];
+
+    fn decode(self) -> [32] f32 {
+        let s = f32(self.scale);
+        let b = f32(self.bias);
+        par for i in 0..32 {
+            f32(self.words[i]) * s + b
+        }
+    }
+
+    fn encode(x: [32] f32) -> Self {
+        let lo: f32 = reduce(Min) for i in 0..32 { x[i] };
+        let hi: f32 = reduce(Max) for i in 0..32 { x[i] };
+        let scale = f16((hi - lo) / 15.0);
+        let bias  = f16(lo);
+        let inv   = if f32(scale) > 0.0 { 1.0 / f32(scale) } else { 0.0 };
+        let words: [32] u32 = par for i in 0..32 {
+            u32(clamp(round((x[i] - f32(bias)) * inv), 0.0, 15.0))
+        };
+        Self { words, scale, bias }
+    }
+}

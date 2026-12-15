@@ -1,58 +1,67 @@
-# Native versions of representative elementwise operations from seismic-std.
-# The portable bodies remain the operation contracts and remain available via
-# `for_device`; callers opt into these implementations with
-# `native_for_device`.
+// The checked entry defines the contract for both implementations.
+// The caller can explicitly select the authored Metal source.
 
-fn add_f32[M, N](x: &tensor[M, N] f32, y: &tensor[M, N] f32, result: &mut tensor[M, N] f32):
-    parallel for row in 0..M:
-        parallel for column in 0..N:
-            result[row, column] = x[row, column] + y[row, column]
+fn add_f32<dim M, dim N>(x: &[M, N] f32, y: &[M, N] f32, result: &mut [M, N] f32) {
+    par for (row, column) in (0..M, 0..N) {
+        result[row, column] = x[row, column] + y[row, column];
+    }
+}
 
-native add_f32 for metal from "metal/add_f32.metal":
-    launch add_f32:
-        threadgroups (ceil_div(M * N, 256), 1, 1)
-        threads_per_threadgroup (256, 1, 1)
+native add_f32 for metal from "metal/add_f32.metal" {
+    launch add_f32 {
+        threadgroups(ceil_div(M * N, 256), 1, 1);
+        threads_per_threadgroup(256, 1, 1);
+    }
+}
 
-fn add_owned_f32[M, N](x: &tensor[M, N] f32, y: &tensor[M, N] f32) -> tensor[M, N] f32:
-    let mut result = zeros_like(x)
-    parallel for row in 0..M:
-        parallel for column in 0..N:
-            result[row, column] = x[row, column] + y[row, column]
-    return result
+fn add_owned_f32<dim M, dim N>(x: &[M, N] f32, y: &[M, N] f32) -> [M, N] f32 {
+    par for (row, column) in (0..M, 0..N) {
+        x[row, column] + y[row, column]
+    }
+}
 
-native add_owned_f32 for metal from "metal/add_owned_f32.metal":
-    launch add_owned_f32:
-        threadgroups (ceil_div(M * N, 256), 1, 1)
-        threads_per_threadgroup (256, 1, 1)
+native add_owned_f32 for metal from "metal/add_owned_f32.metal" {
+    launch add_owned_f32 {
+        threadgroups(ceil_div(M * N, 256), 1, 1);
+        threads_per_threadgroup(256, 1, 1);
+    }
+}
 
-fn scale_f32[M, N](x: &tensor[M, N] f32, factor: f32, result: &mut tensor[M, N] f32):
-    parallel for row in 0..M:
-        parallel for column in 0..N:
-            result[row, column] = x[row, column] * factor
+fn scale_f32<dim M, dim N>(x: &[M, N] f32, factor: f32, result: &mut [M, N] f32) {
+    par for (row, column) in (0..M, 0..N) {
+        result[row, column] = x[row, column] * factor;
+    }
+}
 
-native scale_f32 for metal from "metal/scale_f32.metal":
-    launch scale_f32:
-        threadgroups (ceil_div(M * N, 256), 1, 1)
-        threads_per_threadgroup (256, 1, 1)
+native scale_f32 for metal from "metal/scale_f32.metal" {
+    launch scale_f32 {
+        threadgroups(ceil_div(M * N, 256), 1, 1);
+        threads_per_threadgroup(256, 1, 1);
+    }
+}
 
-fn silu_f32[M, N](x: &tensor[M, N] f32, result: &mut tensor[M, N] f32):
-    parallel for row in 0..M:
-        parallel for column in 0..N:
-            let value = x[row, column]
-            result[row, column] = value / (1.0 + exp(-value))
+fn silu_f32<dim M, dim N>(x: &[M, N] f32, result: &mut [M, N] f32) {
+    par for (row, column) in (0..M, 0..N) {
+        let value = x[row, column];
+        result[row, column] = value / (1.0 + exp(-value));
+    }
+}
 
-native silu_f32 for metal from "metal/silu_f32.metal":
-    launch silu_f32:
-        threadgroups (ceil_div(M * N, 256), 1, 1)
-        threads_per_threadgroup (256, 1, 1)
+native silu_f32 for metal from "metal/silu_f32.metal" {
+    launch silu_f32 {
+        threadgroups(ceil_div(M * N, 256), 1, 1);
+        threads_per_threadgroup(256, 1, 1);
+    }
+}
 
-# One checked operation prepared under different concrete element bindings.
-# Its native implementation reads the bound element through the library's
-# element surface rather than assuming a storage type from the logical shape.
-fn read_first[N](x: &tensor[N] E, result: &mut tensor[1] f32):
-    result[0] = f32(x[0])
+// One authored source specialized by the concrete representation of E.
+fn read_first<dim N, E: Float>(x: &[N] E, result: &mut [1] f32) where N >= 1 {
+    result[0] = f32(x[0]);
+}
 
-native read_first for metal from "metal/read_first.metal":
-    launch read_first:
-        threadgroups (1, 1, 1)
-        threads_per_threadgroup (1, 1, 1)
+native read_first for metal from "metal/read_first.metal" {
+    launch read_first {
+        threadgroups(1, 1, 1);
+        threads_per_threadgroup(1, 1, 1);
+    }
+}

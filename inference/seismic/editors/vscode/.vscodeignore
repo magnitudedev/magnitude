@@ -1,3 +1,6 @@
 *.vsix
 .vscode/**
 .gitignore
+
+tests/**
+node_modules/**

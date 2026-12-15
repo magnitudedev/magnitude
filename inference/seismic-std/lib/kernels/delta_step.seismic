@@ -1,31 +1,50 @@
-# The gated delta rule over M ordered steps for every value head, one state row per
-# work item: row *= decay; remembered = row . key; row += (value - remembered) * beta * key;
-# result = row . query. The row carried across steps is a private copy of the accepted
-# state; the successor state is published once after the last step. Grouped value heads
-# use key head h / GV; tiled heads use h % NK. The engine binds this semantic mapping
-# from the artifact description.
-fn delta_steps[M, NK, GV, W](qkv: &tensor[M, 2 * NK + NK * GV, W] A, beta: &tensor[M, NK * GV] A, decay: &tensor[M, NK * GV] f32,
-                             state: &tensor[NK * GV, W, W] f32, next_state: &mut tensor[NK * GV, W, W] f32,
-                             result: &mut tensor[M, NK * GV, W] A, grouped: bool):
-    parallel for heads in 0..(NK * GV):
-        parallel for rows in 0..W:
-            let mut key_head = heads % NK
-            if grouped:
-                key_head = heads / GV
-            let mut row = to_owned(state[heads, rows])
-            for t in 0..M:
-                let key = qkv[t, NK + key_head]
-                let query = qkv[t, key_head]
-                let remembered = sum_any_order(row * decay[t, heads] * f32(key))
-                let residual = (f32(qkv[t, 2 * NK + heads, rows]) - remembered) * f32(beta[t, heads])
-                for j in 0..W:
-                    row[j] = fma(residual, f32(key[j]), row[j] * decay[t, heads])
-                result[t, heads, rows] = sum_any_order(row * f32(query))
-            next_state[heads, rows] = row
+// Carry the accepted state privately across the ordered rows. Grouped and
+// tiled layouts select different key heads for the same value head.
+fn delta_steps<dim M, dim NK, dim GV, dim W, A: Float>(
+    qkv:        &[M, 2 * NK + NK * GV, W] A,
+    beta:       &[M, NK * GV] A,
+    decay:      &[M, NK * GV] f32,
+    state:      &[NK * GV, W, W] f32,
+    next_state: &mut [NK * GV, W, W] f32,
+    result:     &mut [M, NK * GV, W] A,
+    grouped:    bool,
+) {
+    par for vh in 0..(NK * GV) {
+        let kh = if grouped { vh / GV } else { vh % NK };
+        let (successor, output) = scan(HouseholderDelta, init = state[vh, .., ..])
+            for row in 0..M
+        {
+            let q = qkv[row, kh, ..];
+            let k = qkv[row, NK + kh, ..];
+            let v = qkv[row, 2 * NK + vh, ..];
+            let b = f32(beta[row, vh]);
+            let d = decay[row, vh];
+            householder_step(d, b, q, k, v)
+        };
+        next_state[vh, .., ..] = successor;
+        par for (row, i) in (0..M, 0..W) {
+            result[row, vh, i] = A(output[row, i]);
+        }
+    }
+}
 
-# One step: the M = 1 case of `delta_steps`.
-fn delta_step[NK, GV, W](qkv: &tensor[2 * NK + NK * GV, W] A, beta: &tensor[NK * GV] A, decay: &tensor[NK * GV] f32,
-                         state: &tensor[NK * GV, W, W] f32, next_state: &mut tensor[NK * GV, W, W] f32,
-                         result: &mut tensor[NK * GV, W] A, grouped: bool):
-    delta_steps[NK = NK, GV = GV](reshape(qkv, (1, 2 * NK + NK * GV, W)), reshape(beta, (1, NK * GV)), reshape(decay, (1, NK * GV)),
-                                  state, next_state, reshape(result, (1, NK * GV, W)), grouped)
+fn delta_step<dim NK, dim GV, dim W, A: Float>(
+    qkv:        &[2 * NK + NK * GV, W] A,
+    beta:       &[NK * GV] A,
+    decay:      &[NK * GV] f32,
+    state:      &[NK * GV, W, W] f32,
+    next_state: &mut [NK * GV, W, W] f32,
+    result:     &mut [NK * GV, W] A,
+    grouped:    bool,
+) {
+    let qkv_row: [1, 2 * NK + NK * GV, W] A = par for (r, h, i) in (0..1, 0..(2 * NK + NK * GV), 0..W) {
+        qkv[h, i]
+    };
+    let beta_row: [1, NK * GV] A = par for (r, h) in (0..1, 0..(NK * GV)) { beta[h] };
+    let decay_row: [1, NK * GV] f32 = par for (r, h) in (0..1, 0..(NK * GV)) { decay[h] };
+    let output: [1, NK * GV, W] A = par for (r, h, i) in (0..1, 0..(NK * GV), 0..W) { A(0.0) };
+    delta_steps<A>(qkv_row, beta_row, decay_row, state, next_state, output, grouped);
+    par for (h, i) in (0..(NK * GV), 0..W) {
+        result[h, i] = output[0, h, i];
+    }
+}

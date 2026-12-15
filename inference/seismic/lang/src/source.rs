@@ -5,7 +5,7 @@
 //! resolved relative to the file containing the directive, whose canonical
 //! target must lie inside one of the load's source roots. Capture inlines each
 //! included file once, at its first directive, so the captured asset (and with
-//! it the checked bundle and every identity derived from it) contains exactly
+//! it the source bundle and every identity derived from it) contains exactly
 //! the text that is compiled. Vendor and system headers, absolute paths and
 //! files outside the source roots are rejected.
 //!
@@ -13,33 +13,326 @@
 //! asset's backend (`seismic_native_library::NATIVE_LIBRARY`): dense element
 //! types, packed weight decoders, weight slot bindings and slab address
 //! helpers, owned by Seismic because Seismic owns representation and storage
-//! binding semantics. Library files are supplied via [`NativeAssets::All`],
-//! inlined once like any include, and may include only other library files.
-use crate::checked::{
-    CheckFailure, CheckedModule, NativeImplementation, SourceError, SourceFile, SourceSet,
-    check_source_cpu_only, check_source_with,
-};
-use std::borrow::Cow;
-use crate::ids::EntryId;
+//! binding semantics. Library files are inlined once like any include and
+//! may include only other library files.
+use crate::span::Span;
 use crate::registry::BackendName;
 use std::path::{Path, PathBuf};
+
+/// One source file. Paths are diagnostic labels; they grant nothing.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct SourceFile {
+    pub path: String,
+    pub text: String,
+}
+
+/// The closed set of sources checked as one module.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct SourceSet {
+    files: Vec<SourceFile>,
+}
+
+impl SourceSet {
+    pub fn new(files: Vec<SourceFile>) -> Self {
+        Self { files }
+    }
+
+    pub fn std_kernels() -> Self {
+        Self::new(
+            seismic_std::KERNEL_SOURCES
+                .iter()
+                .map(|(path, text)| SourceFile {
+                    path: (*path).to_owned(),
+                    text: (*text).to_owned(),
+                })
+                .collect(),
+        )
+    }
+
+    pub fn push(&mut self, file: SourceFile) {
+        self.files.push(file);
+    }
+
+    pub fn extend(&mut self, files: impl IntoIterator<Item = SourceFile>) {
+        self.files.extend(files);
+    }
+
+    pub fn files(&self) -> &[SourceFile] {
+        &self.files
+    }
+
+    pub(crate) fn canonicalized(mut self) -> Result<Self, Diagnostics> {
+        for file in &mut self.files {
+            file.path = canonical_path(&file.path);
+        }
+        self.files.sort_by(|a, b| a.path.cmp(&b.path));
+        let diagnostics = self
+            .files
+            .windows(2)
+            .filter(|pair| pair[0].path == pair[1].path)
+            .map(|pair| {
+                SourceDiagnostic::new(
+                    &pair[1],
+                    Span::default(),
+                    DiagnosticRule::Resolution,
+                    "duplicate source path in one module",
+                )
+            })
+            .collect();
+        match Diagnostics::new(diagnostics) {
+            Some(diagnostics) => Err(diagnostics),
+            None => Ok(self),
+        }
+    }
+}
+
+fn canonical_path(path: &str) -> String {
+    let normalized = path.replace('\\', "/");
+    let absolute = normalized.starts_with('/');
+    let mut components: Vec<&str> = Vec::new();
+    for component in normalized.split('/') {
+        match component {
+            "" | "." => {}
+            ".." => {
+                if components.last().is_some_and(|last| *last != "..") {
+                    components.pop();
+                } else if !absolute {
+                    components.push("..");
+                }
+            }
+            value => components.push(value),
+        }
+    }
+    let body = components.join("/");
+    if absolute { format!("/{body}") } else { body }
+}
+
+/// The language rule a diagnostic reports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum DiagnosticRule {
+    Syntax,
+    Resolution,
+    Type,
+    Ownership,
+    Initialization,
+    Independence,
+    CallContract,
+    Dimension,
+    Capability,
+    Placement,
+    Atomic,
+    Recursion,
+    /// A body nested deeper than a checked program may be, which bounds the
+    /// stack its decode needs.
+    Nesting,
+    NativeDeclaration,
+}
+
+impl DiagnosticRule {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Syntax => "Syntax",
+            Self::Resolution => "Resolution",
+            Self::Type => "Type",
+            Self::Ownership => "Ownership",
+            Self::Initialization => "Initialization",
+            Self::Independence => "Independence",
+            Self::CallContract => "CallContract",
+            Self::Dimension => "Dimension",
+            Self::Capability => "Capability",
+            Self::Placement => "Placement",
+            Self::Atomic => "Atomic",
+            Self::Recursion => "Recursion",
+            Self::Nesting => "Nesting",
+            Self::NativeDeclaration => "NativeDeclaration",
+        }
+    }
+}
+
+impl std::fmt::Display for DiagnosticRule {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+/// One-based line and column (in characters) of a span's start in `text`.
+pub(crate) fn line_column(text: &str, span: Span) -> (u32, u32) {
+    let offset = (span.start as usize).min(text.len());
+    let before = &text[..offset];
+    let line_start = before.rfind('\n').map_or(0, |newline| newline + 1);
+    let line = before.matches('\n').count() + 1;
+    let column = before[line_start..].chars().count() + 1;
+    (
+        u32::try_from(line).expect("source has more than u32::MAX lines"),
+        u32::try_from(column).expect("source line has more than u32::MAX characters"),
+    )
+}
+
+/// Where a diagnostic is anchored: a span of one source file, with its
+/// one-based line and column and the text of that line.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct SourceLocation {
+    pub path: String,
+    pub span: Span,
+    pub line: u32,
+    pub column: u32,
+    source_line: String,
+}
+
+impl SourceLocation {
+    fn new(file: &SourceFile, span: Span) -> Self {
+        let (line, column) = line_column(&file.text, span);
+        let source_line = file
+            .text
+            .lines()
+            .nth(line as usize - 1)
+            .unwrap_or("")
+            .to_owned();
+        Self {
+            path: file.path.clone(),
+            span,
+            line,
+            column,
+            source_line,
+        }
+    }
+
+    /// The source line containing the span's start.
+    pub fn source_line(&self) -> &str {
+        &self.source_line
+    }
+}
+
+/// One diagnostic anchored in source.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct SourceDiagnostic {
+    pub location: SourceLocation,
+    pub rule: DiagnosticRule,
+    pub message: String,
+}
+
+impl SourceDiagnostic {
+    pub(crate) fn new(
+        file: &SourceFile,
+        span: Span,
+        rule: DiagnosticRule,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            location: SourceLocation::new(file, span),
+            rule,
+            message: message.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for SourceDiagnostic {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let location = &self.location;
+        write!(
+            f,
+            "{}:{}:{}: {}: {}",
+            location.path, location.line, location.column, self.rule, self.message
+        )?;
+        let line = location.source_line();
+        let before = location.column as usize - 1;
+        let span_bytes = location.span.end.saturating_sub(location.span.start) as usize;
+        let start = line
+            .char_indices()
+            .nth(before)
+            .map_or(line.len(), |(offset, _)| offset);
+        let width = line[start..]
+            .char_indices()
+            .take_while(|(offset, _)| *offset < span_bytes)
+            .count()
+            .max(1);
+        write!(
+            f,
+            "\n  {line}\n  {}{}",
+            " ".repeat(before),
+            "^".repeat(width)
+        )
+    }
+}
+
+/// A non-empty, ordered, deduplicated set of diagnostics.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Diagnostics {
+    items: Vec<SourceDiagnostic>,
+}
+
+impl Diagnostics {
+    /// Orders the items by path, span, rule and message, and drops repeated
+    /// items. Sorting on the whole key makes equal items adjacent.
+    pub(crate) fn new(mut items: Vec<SourceDiagnostic>) -> Option<Self> {
+        items.sort_by(|left, right| {
+            (
+                &left.location.path,
+                left.location.span.start,
+                left.location.span.end,
+                left.rule,
+                &left.message,
+            )
+                .cmp(&(
+                    &right.location.path,
+                    right.location.span.start,
+                    right.location.span.end,
+                    right.rule,
+                    &right.message,
+                ))
+        });
+        items.dedup();
+        (!items.is_empty()).then_some(Self { items })
+    }
+
+    pub fn items(&self) -> &[SourceDiagnostic] {
+        &self.items
+    }
+
+    pub(crate) fn single(item: SourceDiagnostic) -> Self {
+        Self { items: vec![item] }
+    }
+}
+
+/// A rejected source set: every diagnostic the checker produced.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourceError {
+    diagnostics: Diagnostics,
+}
+
+impl SourceError {
+    pub(crate) fn new(diagnostics: Diagnostics) -> Self {
+        Self { diagnostics }
+    }
+
+    /// Preserve each module's logical paths and report diagnostics in source order.
+    pub fn combine(errors: impl IntoIterator<Item = Self>) -> Option<Self> {
+        Diagnostics::new(errors.into_iter().flat_map(|e| e.diagnostics.items).collect()).map(Self::new)
+    }
+
+    pub fn diagnostics(&self) -> &Diagnostics {
+        &self.diagnostics
+    }
+}
+
+impl std::fmt::Display for SourceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for (ordinal, item) in self.diagnostics.items().iter().enumerate() {
+            if ordinal > 0 {
+                f.write_str("\n")?;
+            }
+            write!(f, "{item}")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for SourceError {}
 
 /// The extension of a relative include that every GPU backend's assets admit:
 /// a header written in the language MSL, CUDA C++ and GLSL have in common,
 /// over definitions each backend's including files provide.
 const SHARED_EXTENSION: &str = "hpp";
-
-/// How source loading handles native implementation assets.
-#[derive(Clone, Copy, Debug)]
-pub enum NativeAssets<'a> {
-    /// Capture and expand every backend's native assets, resolving
-    /// `#include <seismic/…>` against the given embedded GPU native library
-    /// (`seismic_native_library::NATIVE_LIBRARY`).
-    All(&'a [(&'static str, &'static str)]),
-    /// Capture only CPU native assets; skip reading and expanding GPU shader
-    /// assets (for contract, CPU-only, and facade codegen).
-    CpuOnly,
-}
 
 #[derive(Debug)]
 pub enum LoadError {
@@ -137,45 +430,6 @@ pub struct NativeAssetFile {
     pub text: String,
 }
 
-/// The files behind one captured native asset: the asset, the authored files
-/// it includes, and the Seismic library files it includes (each transitively,
-/// in first-inclusion order).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CapturedAsset {
-    pub entry: EntryId,
-    pub backend: BackendName,
-    pub asset: NativeAssetFile,
-    pub includes: Vec<NativeAssetFile>,
-    /// Names in [`NATIVE_LIBRARY`]; embedded, so not filesystem dependencies.
-    pub library: Vec<&'static str>,
-}
-
-impl CapturedAsset {
-    /// Every file the captured asset was built from.
-    pub fn paths(&self) -> impl Iterator<Item = &Path> {
-        std::iter::once(self.asset.path.as_path())
-            .chain(self.includes.iter().map(|file| file.path.as_path()))
-    }
-}
-
-/// A checked module loaded from the filesystem.
-pub struct Loaded {
-    pub module: CheckedModule,
-    /// The `.seismic` files, canonical and sorted.
-    pub sources: Vec<PathBuf>,
-    pub assets: Vec<CapturedAsset>,
-}
-
-impl Loaded {
-    /// Every file the module depends on: sources, assets and includes.
-    pub fn dependencies(&self) -> impl Iterator<Item = &Path> {
-        self.sources
-            .iter()
-            .map(PathBuf::as_path)
-            .chain(self.assets.iter().flat_map(CapturedAsset::paths))
-    }
-}
-
 pub fn collect(path: &Path, files: &mut Vec<PathBuf>) -> Result<(), LoadError> {
     let meta = std::fs::metadata(path)?;
     if meta.is_file() {
@@ -206,53 +460,155 @@ pub fn collect(path: &Path, files: &mut Vec<PathBuf>) -> Result<(), LoadError> {
     Ok(())
 }
 
-pub fn load(
-    paths: &[PathBuf],
-    mut prelude: SourceSet,
-    native_assets: NativeAssets<'_>,
-) -> Result<Loaded, LoadError> {
-    if paths.is_empty() && prelude.files().is_empty() {
-        return Err(LoadError::Invalid("no source paths provided".into()));
+/// A closed program and its source map. Diagnostics and native declarations
+/// resolve through the same offsets in the exact text supplied to the compiler.
+pub struct ProgramSources {
+    pub program: crate::program::CheckedProgram,
+    files: SourceSet,
+    starts: Vec<u32>,
+}
+
+impl ProgramSources {
+    pub fn files(&self) -> &SourceSet {
+        &self.files
     }
+
+    pub fn file_at(&self, offset: u32) -> &SourceFile {
+        &self.files.files()[self.starts.partition_point(|start| *start <= offset) - 1]
+    }
+}
+
+/// Parse and check the complete module once, including its selected prelude.
+pub fn check_program(files: SourceSet) -> Result<ProgramSources, LoadError> {
+    let files = files
+        .canonicalized()
+        .map_err(|e| LoadError::Source(SourceError::new(e)))?;
+    if files.files().is_empty() {
+        return Err(LoadError::Invalid("empty program".into()));
+    }
+    let mut source = String::new();
+    let mut starts = Vec::with_capacity(files.files().len());
+    for file in files.files() {
+        if !starts.is_empty() {
+            source.push('\n');
+        }
+        if source.len().saturating_add(file.text.len()) >= u32::MAX as usize {
+            return Err(LoadError::Invalid("program exceeds source span limit".into()));
+        }
+        starts.push(source.len() as u32);
+        source.push_str(&file.text);
+    }
+    let diagnostic = |span: Span, rule, message: String| {
+        let idx = starts.partition_point(|start| *start <= span.start) - 1;
+        let file = &files.files()[idx];
+        let local = Span {
+            start: span.start - starts[idx],
+            end: (span.end - starts[idx]).min(file.text.len() as u32),
+        };
+        LoadError::Source(SourceError::new(Diagnostics::single(
+            SourceDiagnostic::new(file, local, rule, message),
+        )))
+    };
+    let ast = crate::program::parse_module(&source)
+        .map_err(|e| diagnostic(e.span, DiagnosticRule::Syntax, e.message))?;
+    let program = crate::program::check_module(&source, &ast).map_err(|e| {
+        let (span, rule) = e.diagnostic_site();
+        diagnostic(span, rule, e.to_string())
+    })?;
+    Ok(ProgramSources {
+        program,
+        files,
+        starts,
+    })
+}
+
+/// File-local identity, checked declarations and the native assets they reference.
+pub struct SourceModule {
+    pub path: PathBuf,
+    pub name: String,
+    pub checked: crate::program::CheckedProgram,
+    pub assets: crate::bundle::ProgramAssets,
+}
+
+/// Check each file as a closed module. Report every source and transitive
+/// asset to dependency trackers, and combine independent source diagnostics.
+pub fn checked_modules(
+    sources: &[PathBuf],
+    native_library: &[(&'static str, &'static str)],
+    mut on_file: impl FnMut(&Path),
+) -> Result<Vec<SourceModule>, LoadError> {
+    let files = source_paths(sources)?;
+    if files.is_empty() {
+        return Ok(Vec::new());
+    }
+    let roots = source_roots(sources)?;
+    let mut modules = Vec::with_capacity(files.len());
+    let mut rejected = Vec::new();
+    for path in files {
+        on_file(&path);
+        let name = logical_source_path(&path, &roots);
+        let sources = SourceSet::new(vec![SourceFile {
+            path: name.clone(),
+            text: std::fs::read_to_string(&path)?,
+        }]);
+        let (checked, assets) = match load_program(
+            sources,
+            &roots,
+            |_| path.parent(),
+            native_library,
+            &mut on_file,
+        ) {
+            Ok(module) => module,
+            Err(LoadError::Source(error)) => {
+                rejected.push(error);
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        modules.push(SourceModule {
+            path,
+            name,
+            checked: checked.program,
+            assets,
+        });
+    }
+    if let Some(error) = SourceError::combine(rejected) {
+        return Err(LoadError::Source(error));
+    }
+    // Keep generated module indices independent of checkout location.
+    modules.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(modules)
+}
+
+/// Resolve a file/directory selection once, independent of traversal order.
+pub fn source_paths(paths: &[PathBuf]) -> Result<Vec<PathBuf>, LoadError> {
     let mut files = Vec::new();
     for path in paths {
         collect(path, &mut files)?;
     }
     files.sort();
     files.dedup();
-    if files.is_empty() && prelude.files().is_empty() {
-        return Err(LoadError::Invalid("no .seismic files found".into()));
-    }
-    let roots = source_roots(paths)?;
-    for path in &files {
-        // Store checkout-independent logical relative paths so identical trees
-        // in different directories produce byte-identical checked bundles and
-        // identical bundle/build identities. When multiple roots are given,
-        // prefix with the root index so paths across roots never collide.
-        let logical = roots
-            .iter()
-            .enumerate()
-            .find_map(|(idx, root)| {
-                let rel = path.strip_prefix(root).ok()?;
-                let rel = dunce::simplified(rel).to_string_lossy().replace('\\', "/");
-                Some(if roots.len() > 1 {
-                    format!("root{idx}/{rel}")
-                } else {
-                    rel
-                })
+    Ok(files)
+}
+
+pub fn logical_source_path(path: &Path, roots: &[PathBuf]) -> String {
+    // Store checkout-independent logical relative paths so identical trees
+    // in different directories produce byte-identical checked bundles and
+    // identical bundle/build identities. When multiple roots are given,
+    // prefix with the root index so paths across roots never collide.
+    roots
+        .iter()
+        .enumerate()
+        .find_map(|(idx, root)| {
+            let rel = path.strip_prefix(root).ok()?;
+            let rel = dunce::simplified(rel).to_string_lossy().replace('\\', "/");
+            Some(if roots.len() > 1 {
+                format!("root{idx}/{rel}")
+            } else {
+                rel
             })
-            .unwrap_or_else(|| dunce::simplified(path).to_string_lossy().replace('\\', "/"));
-        prelude.push(SourceFile {
-            path: logical,
-            text: std::fs::read_to_string(path)?,
-        });
-    }
-    let (module, assets) = check_with_assets(prelude, None, &roots, native_assets)?;
-    Ok(Loaded {
-        module,
-        sources: files,
-        assets,
-    })
+        })
+        .unwrap_or_else(|| dunce::simplified(path).to_string_lossy().replace('\\', "/"))
 }
 
 /// The directories native includes may resolve into: each source directory,
@@ -275,106 +631,53 @@ pub fn source_roots(paths: &[PathBuf]) -> Result<Vec<PathBuf>, LoadError> {
     Ok(roots)
 }
 
-/// Check `sources`, reading each native implementation's asset from the
-/// file it declares, includes inlined: the module, and the files each asset
-/// was built from. `base` is required for native assets in an inline source
-/// snapshot. `roots` bound where native includes may resolve (see
-/// [`source_roots`]).
-pub fn check_with_assets(
-    sources: SourceSet,
-    base: Option<&Path>,
+/// Check one closed program and snapshot its native dependencies. Declarations
+/// are resolved relative to the source that owns their span. An inline label
+/// only identifies diagnostics, so callers must explicitly supply its base.
+/// `on_file` observes each asset and its transitive filesystem includes.
+pub fn load_program<'a>(
+    files: SourceSet,
     roots: &[PathBuf],
-    native_assets: NativeAssets<'_>,
-) -> Result<(CheckedModule, Vec<CapturedAsset>), LoadError> {
-    let mut captured = Vec::new();
-    let result = match native_assets {
-        NativeAssets::All(library) => check_source_with(
-            sources,
-            &mut |_entry: &str, native: &NativeImplementation| -> Result<_, LoadError> {
-                let ReadAsset { source, files } = read_asset(native, base, roots, library)?;
-                captured.push(files);
-                Ok(Some(Cow::Owned(source)))
-            },
-        ),
-        NativeAssets::CpuOnly => check_source_cpu_only(
-            sources,
-            &mut |_entry: &str, native: &NativeImplementation| -> Result<_, LoadError> {
-                let ReadAsset { source, files } = read_asset(native, base, roots, &[])?;
-                captured.push(files);
-                Ok(Some(Cow::Owned(source)))
-            },
-        ),
-    };
-    let module = result.map_err(|failure| match failure {
-        CheckFailure::Source(error) => LoadError::Source(error),
-        CheckFailure::Read(error) => error,
-    })?;
-    Ok((module, captured))
+    directory: impl Fn(&SourceFile) -> Option<&'a Path>,
+    native_library: &[(&'static str, &'static str)],
+    mut on_file: impl FnMut(&Path),
+) -> Result<(ProgramSources, crate::bundle::ProgramAssets), LoadError> {
+    let checked = check_program(files)?;
+    let mut assets = crate::bundle::ProgramAssets::new();
+    for (key, declaration) in &checked.program.native {
+        let file = checked.file_at(declaration.span.start);
+        let base = directory(file)
+            .ok_or_else(|| LoadError::Invalid("inline native assets require base_dir".into()))?;
+        let (asset, expanded) =
+            read_asset_file(base, &declaration.source_path, key.1, roots, native_library)?;
+        on_file(&asset.path);
+        for include in &expanded.includes {
+            on_file(&include.path);
+        }
+        assets.insert(key.clone(), expanded.source);
+    }
+    Ok((checked, assets))
 }
 
-/// `sources` checked with each native implementation's source read from
-/// `directory`, where the declarations' relative paths name them and their
-/// includes resolve: what a test of sources it holds in memory checks.
-pub fn check_beside(
-    sources: SourceSet,
-    directory: &Path,
-    native_assets: NativeAssets<'_>,
-) -> Result<CheckedModule, LoadError> {
-    let directory = directory.canonicalize()?;
-    check_with_assets(
-        sources,
-        Some(&directory),
-        std::slice::from_ref(&directory),
-        native_assets,
-    )
-    .map(|(module, _)| module)
-}
-
-/// A native asset read from its file: its source with every include
-/// inlined, and the files it was built from.
-struct ReadAsset {
-    source: String,
-    files: CapturedAsset,
-}
-
-/// Read `native`'s asset: its declaring file's directory (or `base`, for an
-/// inline source snapshot) joined with its source path.
-fn read_asset(
-    native: &NativeImplementation,
-    base: Option<&Path>,
+fn read_asset_file(
+    root: &Path,
+    source_path: &str,
+    backend: BackendName,
     roots: &[PathBuf],
     native_library: &[(&'static str, &'static str)],
-) -> Result<ReadAsset, LoadError> {
-    let declaring = Path::new(&native.declared_in);
-    let resolved_parent: PathBuf;
-    let root = match base {
-        Some(base) => base,
-        None if declaring.is_absolute() => declaring.parent().expect("absolute source parent"),
-        None => {
-            let resolved = if roots.len() > 1 {
-                native
-                    .declared_in
-                    .strip_prefix("root")
-                    .and_then(|rest| rest.split_once('/'))
-                    .and_then(|(idx, rel)| idx.parse::<usize>().ok().map(|i| (i, rel)))
-                    .and_then(|(i, rel)| roots.get(i).map(|r| r.join(rel)))
-                    .filter(|p| p.is_file())
-            } else {
-                roots.first().map(|r| r.join(declaring)).filter(|p| p.is_file())
-            };
-            resolved_parent = resolved
-                .and_then(|p| p.parent().map(Path::to_path_buf))
-                .ok_or_else(|| LoadError::Invalid("inline native assets require base_dir".into()))?;
-            &resolved_parent
-        }
-    };
-    let path = root.join(&native.source_path).canonicalize()?;
+) -> Result<(NativeAssetFile, Expanded), LoadError> {
+    let path = root.join(source_path).canonicalize()?;
+    if !roots.iter().any(|allowed| path.starts_with(allowed)) {
+        return Err(LoadError::Invalid(format!(
+            "native asset {} lies outside the source roots", path.display()
+        )));
+    }
     let asset = NativeAssetFile {
         text: std::fs::read_to_string(&path)?,
         path,
     };
     // CPU assets are Rust and have no include set.
-    let expansion = match native.backend {
+    let expansion = match backend {
         BackendName::Cpu => Expanded {
             source: asset.text.clone(),
             includes: Vec::new(),
@@ -384,16 +687,7 @@ fn read_asset(
         BackendName::Cuda => expand_includes(&asset, "cuh", roots, native_library)?,
         BackendName::Vulkan => expand_includes(&asset, "glsl", roots, native_library)?,
     };
-    Ok(ReadAsset {
-        source: expansion.source,
-        files: CapturedAsset {
-            entry: native.entry,
-            backend: native.backend,
-            asset,
-            includes: expansion.includes,
-            library: expansion.library,
-        },
-    })
+    Ok((asset, expansion))
 }
 
 /// Expand every include of `asset` against `roots` and `native_library`,
@@ -652,6 +946,55 @@ fn include_directive(line: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diagnostics_drop_every_repeated_item() {
+        let file = SourceFile {
+            path: "probe.seismic".into(),
+            text: "fn f() -> i32 { return 0; }\n".into(),
+        };
+        let item = |end: usize, message: &str| {
+            SourceDiagnostic::new(&file, Span::new(3, end), DiagnosticRule::Type, message)
+        };
+        let diagnostics =
+            Diagnostics::new(vec![item(4, "first"), item(5, "other"), item(4, "first")])
+                .expect("the items are not empty");
+        assert_eq!(diagnostics.items(), &[item(4, "first"), item(5, "other")]);
+    }
+
+    #[test]
+    fn line_column_counts_characters_from_one() {
+        let text = "ab\n→cd\n";
+        assert_eq!(line_column(text, Span::new(0, 1)), (1, 1));
+        assert_eq!(line_column(text, Span::new(3, 4)), (2, 1));
+        assert_eq!(line_column(text, Span::new(6, 7)), (2, 2));
+    }
+
+
+
+    #[test]
+    fn program_sources_map_diagnostics_to_canonical_files() {
+        let a = SourceFile {
+            path: "a.seismic".into(),
+            text: "fn first(x: f32) -> f32 { x }".into(),
+        };
+        let mut b = SourceFile {
+            path: "./nested/b.seismic".into(),
+            text: "fn second(x: f32) -> f32 { x }".into(),
+        };
+        let checked = check_program(SourceSet::new(vec![b.clone(), a.clone()])).unwrap();
+        let offset = checked.program.source.find("fn second").unwrap() as u32;
+        assert_eq!(checked.file_at(0).path, a.path);
+        assert_eq!(checked.file_at(offset).path, "nested/b.seismic");
+        b.text = "\nfn second(x: f32) -> f32 { unknown }".into();
+        let Err(LoadError::Source(error)) = check_program(SourceSet::new(vec![b, a])) else {
+            panic!("unresolved symbol must fail checking");
+        };
+        let location = &error.diagnostics().items()[0].location;
+        assert_eq!(location.path, "nested/b.seismic");
+        assert_eq!(location.line, 2);
+        assert!(location.source_line().contains("unknown"));
+    }
 
     fn fixture(name: &str) -> PathBuf {
         let unique = std::time::SystemTime::now()

@@ -1,5 +1,17 @@
-# Index of the largest value of a row. Ties go to the smaller index. Reduction
-# decomposition and scratch storage are compiler-owned physical decisions.
-fn argmax_row[V](x: &tensor[1, V] f32, result: &mut tensor[1] i32):
-    parallel for ones in 0..1:
-        result[ones] = reduce(x[0], 0, argmax)
+// Strict comparison against the initial value keeps index zero when it
+// is NaN. A later NaN never wins. Equal values keep the lower coordinate.
+exact fn argmax_row<dim V>(x: &[1, V] f32, result: &mut [1] i32) where V >= 1 {
+    par for row in 0..1 {
+        let first = x[row, 0];
+        let best = reduce(ArgMaxTieLowest) for token in 0..V {
+            let value = x[row, token];
+            let candidate = if value == value { Some((value, token)) } else { None };
+            candidate
+        };
+        if let Some((_, winner)) = best {
+            result[row] = if first != first { 0 } else { i32(winner) };
+        } else {
+            result[row] = 0;
+        }
+    }
+}

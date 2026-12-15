@@ -1,25 +1,229 @@
-# Batched row-major linear projection: y = x . transpose(weight), accumulated in F32 for
-# every output; publication rounds to the output type. x enters as the weight's operand rows
-# (`operand_rows`). The first body is the reference ordered F32 FMA chain over K (`matmul`'s
-# reference body); the second contracts the whole K extent under `matmul`'s reassociating
-# body and requires a derived whole-entry numerical relation that satisfies the compilation
-# policy.
-fn linear[M, N, K](x: &tensor[M, K] T, weight: &tensor[N, K] U, y: &mut tensor[M, N] V):
-    let mut rows = tensor[M, K] f32
-    operand_rows(x, operands(weight), rows)
-    parallel for row in 0..M:
-        parallel for cols in 0..N:
-            let mut acc = f32(0.0)
-            for k in 0..K:
-                acc = fma(rows[row, k], f32(weight[cols, k]), acc)
-            y[row, cols] = acc
+// Activation operands for matrix products. Recipe 1 selects NVFP4, 2 selects
+// NVFP4 four-over-six MAE, 3 selects MXFP8. Other rows keep their values.
 
-fn linear[M, N, K](x: &tensor[M, K] T, weight: &tensor[N, K] U, y: &mut tensor[M, N] V):
-    let mut rows = tensor[M, K] f32
-    operand_rows(x, operands(weight), rows)
-    parallel for row in 0..M:
-        parallel for cols in 0..N:
-            let mut acc = f32(0.0)
-            for k in 0..K:
-                acc = acc + rows[row, k] * f32(weight[cols, k])
-            y[row, cols] = acc
+// Round amax / max_range up to a power of two within normal f32 binades.
+// A non-finite magnitude propagates NaN to every value sharing the scale.
+exact fn nvfp4_global_for(amax: f32, max_range: f32) -> f32 {
+    let bits = bitcast_u32(amax / max_range);
+    let bump = if (bits & 8388607u32) != 0u32 { 1u32 } else { 0u32 };
+    let exponent = (bits >> 23u32) + bump;
+    if bitcast_u32(amax) >= 2139095040u32 {
+        bitcast_f32(2143289344u32)
+    } else {
+        bitcast_f32(min(max(exponent, 1u32), 254u32) << 23u32)
+    }
+}
+
+exact fn nvfp4_global(amax: f32) -> f32 {
+    nvfp4_global_for(amax, 2688.0)
+}
+
+exact fn mxfp8_scale(amax_bits: u32) -> f32 {
+    if amax_bits == 0u32 { 0.0 } else { nvfp4_global_for(bitcast_f32(amax_bits), 448.0) }
+}
+
+// Round a nonnegative magnitude onto UE4M3, ties to even. The smallest
+// normal exponent is -6 and the subnormal quantum is 2^-9.
+exact fn ue4m3(v: f32) -> f32 {
+    let exponent = max((bitcast_u32(v) >> 23u32) & 255u32, 121u32);
+    let quantum = bitcast_f32((exponent - 3u32) << 23u32);
+    min(rint(v / quantum) * quantum, 448.0)
+}
+
+exact fn e4m3(v: f32) -> f32 {
+    let a = abs(v);
+    let m = if a >= 448.0 { 448.0 } else { ue4m3(a) };
+    if v != v { v } else if v < 0.0 { -m } else { m }
+}
+
+// Alternate open and closed midpoint tests for ties to even. NaN passes
+// through every comparison, including the saturation test.
+exact fn e2m1(v: f32) -> f32 {
+    let a = abs(v);
+    let m = if a <= 0.25 { 0.0 }
+        else if a < 0.75 { 0.5 }
+        else if a <= 1.25 { 1.0 }
+        else if a < 1.75 { 1.5 }
+        else if a <= 2.5 { 2.0 }
+        else if a < 3.5 { 3.0 }
+        else if a <= 5.0 { 4.0 }
+        else if a > 5.0 { 6.0 }
+        else { a };
+    if v < 0.0 { -m } else { m }
+}
+
+// Magnitude bits order every NaN above infinity. NVFP4 shares a global
+// scale across the row. Four-over-six reserves room for a divisor of four
+// by using 6 * 256 instead of 6 * 448.
+exact fn operand_global<dim K, T: Numeric>(x: &[K] T, recipe: i32) -> f32 {
+    if recipe == 1 || recipe == 2 {
+        let peak: u32 = reduce(Max) for i in 0..K {
+            bitcast_u32(f32(x[i])) & 2147483647u32
+        };
+        let amax = bitcast_f32(peak);
+        if recipe == 1 { nvfp4_global(amax) } else { nvfp4_global_for(amax, 1536.0) }
+    } else {
+        0.0
+    }
+}
+
+exact fn nvfp4_at_scale(v: f32, d: f32) -> f32 {
+    if d == 0.0 { 0.0 } else { e2m1(v / d) * d }
+}
+
+exact fn nvfp4_mae<dim K, T: Numeric>(x: &[K] T, first: i32, d: f32) -> f32 {
+    reduce(Sum) for i in 0..16 {
+        if first + i < K {
+            let v = f32(x[first + i]);
+            abs(nvfp4_at_scale(v, d) - v)
+        } else {
+            0.0
+        }
+    }
+}
+
+exact fn operand_value<dim K, T: Numeric>(x: &[K] T, k: i32, recipe: i32, g: f32) -> f32 {
+    let v = f32(x[k]);
+    if recipe == 1 || recipe == 2 {
+        let first = k - (k % 16);
+        let peak: f32 = reduce(Max) for i in 0..16 {
+            if first + i < K { abs(f32(x[first + i])) } else { 0.0 }
+        };
+        let d6 = g * ue4m3(peak / (6.0 * g));
+        let d = if recipe == 2 {
+            let d4 = g * ue4m3(peak / (4.0 * g));
+            // Keep the six-based scale on ties.
+            if nvfp4_mae(x, first, d4) < nvfp4_mae(x, first, d6) { d4 } else { d6 }
+        } else {
+            d6
+        };
+        nvfp4_at_scale(v, d)
+    } else if recipe == 3 {
+        let first = k - (k % 32);
+        let peak: u32 = reduce(Max) for i in 0..32 {
+            if first + i < K { bitcast_u32(f32(x[first + i])) & 2147483647u32 } else { 0u32 }
+        };
+        let s = mxfp8_scale(peak);
+        if s == 0.0 { 0.0 } else { e4m3(v / s) * s }
+    } else {
+        v
+    }
+}
+
+exact fn operand_rows<dim M, dim K, T: Numeric, V: Float>(
+    x: &[M, K] T,
+    recipe: i32,
+    y: &mut [M, K] V,
+) {
+    par for row in 0..M {
+        let g = operand_global(x[row, ..], recipe);
+        par for k in 0..K {
+            y[row, k] = V(operand_value(x[row, ..], k, recipe, g));
+        }
+    }
+}
+
+exact fn operand_row<dim K, T: Numeric, V: Float>(x: &[K] T, recipe: i32, y: &mut [K] V) {
+    let g = operand_global(x, recipe);
+    par for k in 0..K {
+        y[k] = V(operand_value(x, k, recipe, g));
+    }
+}
+
+exact fn nvfp4_row<dim K, T: Numeric, V: Float>(x: &[K] T, y: &mut [K] V) {
+    operand_row(x, 1, y);
+}
+
+exact fn nvfp4_fouroversix_mae_row<dim K, T: Numeric, V: Float>(x: &[K] T, y: &mut [K] V) {
+    operand_row(x, 2, y);
+}
+
+exact fn mxfp8_row<dim K, T: Numeric, V: Float>(x: &[K] T, y: &mut [K] V) {
+    operand_row(x, 3, y);
+}
+
+// Weight scaling precedes bias, both in F32. An absent scale leaves the
+// accumulator untouched, including its sign and exceptional values.
+fn linear_scaled_product<dim M, dim N, dim K, T: Float, U: Numeric, B: Numeric, V: Float>(
+    x: &[M, K] T, weight: &[N, K] U, scale: Option<&[1] f32>,
+    bias: Option<&[N] B>, result: &mut [M, N] V,
+) {
+    par for (row, col) in (0..M, 0..N) {
+        let acc: f32 = contract for k in 0..K { (x[row, k], weight[col, k]) };
+        let scaled = if let Some(s) = scale { acc * s[0] } else { acc };
+        let value = if let Some(b) = bias { scaled + f32(b[col]) } else { scaled };
+        result[row, col] = V(value);
+    }
+}
+
+fn linear_product<dim M, dim N, dim K, T: Float, U: Numeric, B: Numeric, V: Float>(
+    x: &[M, K] T, weight: &[N, K] U, bias: Option<&[N] B>, result: &mut [M, N] V,
+) {
+    linear_scaled_product<T, U, B, V>(x, weight, None, bias, result);
+}
+
+// Use only when the selected recipe requires an activation conversion.
+// Keep the intermediate in F32 until the projection publishes its result.
+exact fn prepared_rows<dim M, dim K, T: Float>(
+    x: &[M, K] T, recipe: i32,
+) -> [M, K] f32 {
+    par for row in 0..M {
+        let g = operand_global(x[row, ..], recipe);
+        par for k in 0..K { operand_value(x[row, ..], k, recipe, g) }
+    }
+}
+
+// Grouped and routed activations each have an independent K-vector at
+// every outer coordinate. A peak from another group must not set its scale.
+exact fn prepared_tiles<dim M, dim G, dim K, T: Float>(
+    x: &[M, G, K] T, recipe: i32,
+) -> [M, G, K] f32 {
+    par for (row, group) in (0..M, 0..G) {
+        let g = operand_global(x[row, group, ..], recipe);
+        par for k in 0..K { operand_value(x[row, group, ..], k, recipe, g) }
+    }
+}
+
+// A tensor result lets callers combine projections before publication.
+// Specialize the input before allocating scratch for any row conversion.
+fn linear_values<dim M, dim N, dim K, T: Float, U: Numeric>(
+    x: &[M, K] T, weight: &[N, K] U, scale: Option<&[1] f32>,
+) -> [M, N] f32 {
+    let rows = if operands(weight) == 0 { x } else { prepared_rows<T>(x, operands(weight)) };
+    par for (row, col) in (0..M, 0..N) {
+        let acc: f32 = contract for k in 0..K { (rows[row, k], weight[col, k]) };
+        if let Some(s) = scale { acc * s[0] } else { acc }
+    }
+}
+
+// The weight representation fixes the activation recipe. Plain weights
+// consume the incoming rows directly, avoiding any temporary or conversion.
+fn linear_scaled_rows<dim M, dim N, dim K, T: Float, U: Numeric, B: Numeric, V: Float>(
+    x: &[M, K] T, weight: &[N, K] U, scale: Option<&[1] f32>,
+    bias: Option<&[N] B>, result: &mut [M, N] V,
+) {
+    if operands(weight) == 0 {
+        linear_scaled_product<T, U, B, V>(x, weight, scale, bias, result);
+    } else {
+        let rows: [M, K] f32 = prepared_rows<T>(x, operands(weight));
+        linear_scaled_product<f32, U, B, V>(rows, weight, scale, bias, result);
+    }
+}
+
+fn linear_rows<dim M, dim N, dim K, T: Float, U: Numeric, B: Numeric, V: Float>(
+    x: &[M, K] T, weight: &[N, K] U, bias: Option<&[N] B>, result: &mut [M, N] V,
+) {
+    linear_scaled_rows<T, U, B, V>(x, weight, None, bias, result);
+}
+
+fn linear<dim M, dim N, dim K, T: Float, U: Numeric, V: Float>(
+    x: &[M, K] T, weight: &[N, K] U, y: &mut [M, N] V,
+) {
+    linear_rows<T, U, f32, V>(x, weight, None, y);
+}
+
+fn linear_bias<dim M, dim N, dim K, T: Float, U: Numeric, B: Numeric, V: Float>(
+    x: &[M, K] T, weight: &[N, K] U, bias: &[N] B, result: &mut [M, N] V,
+) {
+    linear_rows<T, U, B, V>(x, weight, bias, result);
+}

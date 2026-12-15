@@ -44,20 +44,6 @@ pub enum ScalarOp {
     IntegerToFloat(DType),
 }
 
-/// The scalar meaning of an ordinary checked primitive. Structural primitives
-/// have no scalar recipe; their owning source constructor handles them.
-pub fn scalar_operation(primitive: &crate::intrinsics::PrimitiveId) -> Option<ScalarOp> {
-    use crate::intrinsics::PrimitiveId;
-    Some(match primitive {
-        PrimitiveId::Unary(op) => ScalarOp::Unary(*op),
-        PrimitiveId::Binary(op) => ScalarOp::Binary(*op),
-        PrimitiveId::Math(op) => ScalarOp::Math(*op),
-        PrimitiveId::Cast(dtype) => ScalarOp::Cast(*dtype),
-        PrimitiveId::Bitcast(dtype) => ScalarOp::Bitcast(*dtype),
-        _ => return None,
-    })
-}
-
 /// Payload bits are authoritative, including NaN payloads and signed zero.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum ReferenceScalar {
@@ -153,6 +139,8 @@ enum BitOp {
 pub enum WordOp {
     Add,
     Sub,
+    /// Unsigned product modulo the word width.
+    Mul,
     And,
     Or,
     Xor,
@@ -220,13 +208,72 @@ impl ScalarFailure {
         }
     }
 }
+/// A replacement is legal only for a nearest-even operation with preserved
+/// subnormals, signed zero and infinities. The emitter must canonicalize NaNs.
+/// These are witnesses on the authoritative bit graph, never new terminals.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RoundedF32 {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Fma,
+    Sqrt,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RecipeStep<'a> {
+    Terminal(&'a ReferenceNode),
+    Rounded(RoundedF32, &'a [ReferenceValue]),
+}
+
+type RoundedSites = HashMap<usize, (RoundedF32, Vec<ReferenceValue>)>;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReferenceRecipe {
+    rounded: RoundedSites,
     nodes: Box<[ReferenceNode]>,
     output: V,
     failures: Box<[(V, ScalarFailure)]>,
 }
 impl ReferenceRecipe {
+    /// Visit exactly the live dependencies of the chosen implementation.
+    /// A site without a native witness expands into its original word graph.
+    pub fn steps(&self, supports: impl Fn(RoundedF32) -> bool)
+        -> impl Iterator<Item = (usize, RecipeStep<'_>)>
+    {
+        // Nodes and their witnessed replacements both refer only to earlier
+        // values. One backward pass finds the live graph in reverse use order.
+        let mut live = vec![false; self.nodes.len()];
+        live[self.output.ordinal()] = true;
+        for &(value, _) in &self.failures {
+            live[value.ordinal()] = true;
+        }
+        let mut steps = Vec::new();
+        for id in (0..self.nodes.len()).rev() {
+            if !live[id] {
+                continue;
+            }
+            let step = match self.rounded.get(&id) {
+                Some((op, inputs)) if supports(*op) => {
+                    for value in inputs {
+                        live[value.ordinal()] = true;
+                    }
+                    RecipeStep::Rounded(*op, inputs)
+                }
+                _ => {
+                    let node = &self.nodes[id];
+                    for value in node.operands() {
+                        live[value.ordinal()] = true;
+                    }
+                    RecipeStep::Terminal(node)
+                }
+            };
+            steps.push((id, step));
+        }
+        steps.into_iter().rev()
+    }
+
     pub fn nodes(&self) -> &[ReferenceNode] {
         &self.nodes
     }
@@ -295,7 +342,13 @@ impl ReferenceRecipe {
             });
             nodes.push(node);
         }
+        let rounded = self.rounded.iter().filter_map(|(&id, (op, inputs))| {
+            let output = renumbered[id]?;
+            let inputs = inputs.iter().map(|v| renumbered[v.ordinal()]).collect::<Option<Vec<_>>>()?;
+            Some((output.ordinal(), (*op, inputs)))
+        }).collect();
         Self {
+            rounded,
             nodes: nodes.into_boxed_slice(),
             output: renumbered[self.output.ordinal()].unwrap(),
             failures: Box::new([]),
@@ -353,6 +406,7 @@ fn terminal(node: &ReferenceNode, get: impl Fn(V) -> ReferenceScalar) -> Referen
             let value = match op {
                 WordOp::Add => a.wrapping_add(b),
                 WordOp::Sub => a.wrapping_sub(b),
+                WordOp::Mul => a.wrapping_mul(b),
                 WordOp::And => a & b,
                 WordOp::Or => a | b,
                 WordOp::Xor => a ^ b,
@@ -426,6 +480,7 @@ const U64_TY: DType = DType::U64;
 const I32_TY: DType = DType::I32;
 #[derive(Default)]
 struct RecipeBuilder {
+    rounded: RoundedSites,
     nodes: Vec<ReferenceNode>,
     interned: HashMap<ReferenceNode, V>,
     failures: Vec<(V, ScalarFailure)>,
@@ -557,9 +612,19 @@ impl Recipe {
     fn fail_if(&self, p: V, f: ScalarFailure) {
         self.builder.borrow_mut().failures.push((p, f));
     }
+    fn rounded(&self, result: V, op: RoundedF32, operands: &[V]) -> V {
+        if result.ty == DType::F32 && operands.iter().all(|v| v.ordinal() < result.ordinal()) {
+            let mut builder = self.builder.borrow_mut();
+            if builder.constant(result).is_none() {
+                builder.rounded.entry(result.ordinal()).or_insert_with(|| (op, operands.to_vec()));
+            }
+        }
+        result
+    }
     fn finish(self, output: V) -> ReferenceRecipe {
         let b = self.builder.into_inner();
         ReferenceRecipe {
+            rounded: b.rounded,
             nodes: b.nodes.into_boxed_slice(),
             output,
             failures: b.failures.into_boxed_slice(),
@@ -609,6 +674,7 @@ impl Recipe {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum RecipeKey {
     Scalar(ScalarOp, Vec<DType>),
+    Tanh(DType),
     Code(crate::registry::CodeInterpretation, u32),
     FloatCode(crate::registry::FloatCodeFormat),
     GridCode(&'static crate::registry::GridCodes),
@@ -633,6 +699,25 @@ pub fn scalar_recipe(op: ScalarOp, operands: &[DType]) -> Arc<ReferenceRecipe> {
             .map(|(i, &d)| b.input(i as u32, d))
             .collect();
         let output = primitive::operation(&b, op, &inputs);
+        b.finish(output)
+    })
+}
+
+/// The checked IR exposes tanh as a derived operation. Compute the
+/// overflow-safe signed ratio in F32 and round once to the source dtype.
+pub fn tanh_recipe(dtype: DType) -> Arc<ReferenceRecipe> {
+    cached_recipe(RecipeKey::Tanh(dtype), || {
+        let b = Recipe::default();
+        let x = b.cast(b.input(0, dtype), F32_TY);
+        let sign = b.bit(BitOp::And, b.bits(x), b.u(0x8000_0000));
+        let abs = b.from_bits(b.bit(BitOp::And, b.bits(x), b.u(0x7fff_ffff)));
+        let e = exp(&b, b.bin(BinaryOp::Mul, b.f((-2.0_f32).to_bits()), abs));
+        let one = b.f(1.0_f32.to_bits());
+        let magnitude = b.bin(BinaryOp::Div, b.bin(BinaryOp::Sub, one, e), b.bin(BinaryOp::Add, one, e));
+        let bits = b.bits(magnitude);
+        let nan = b.word_cmp(CmpOp::Gt, b.bit(BitOp::And, bits, b.u(0x7fff_ffff)), b.u(0x7f80_0000));
+        let signed = b.select(nan, bits, b.word(WordOp::Or, bits, sign));
+        let output = b.cast(b.from_bits(signed), dtype);
         b.finish(output)
     })
 }
@@ -1402,6 +1487,21 @@ mod tests {
         assert_eq!(apply(ScalarOp::Cast(DType::U64), &[Bool(true)]), Ok(U64(1)));
         assert_eq!(integer_literal(DType::U64, i128::from(u64::MAX)), U64(u64::MAX));
     }
+    #[test]
+    fn shift_count_is_checked_at_its_original_width() {
+        use ReferenceScalar::{I32, U32, U64};
+        for op in [B::Shl, B::Shr] {
+            for left in [U32(7), I32(-8)] {
+                for count in [U64(32), U64(1 << 32), U64((1 << 32) + 1), I32(-1)] {
+                    assert_eq!(apply(ScalarOp::Binary(op), &[left, count]), Err(ScalarFailure::ShiftCount));
+                }
+            }
+        }
+        assert_eq!(apply(ScalarOp::Binary(B::Shl), &[U32(1), U64(31)]), Ok(U32(1 << 31)));
+        assert_eq!(apply(ScalarOp::Binary(B::Shr), &[I32(-8), U64(2)]), Ok(I32(-2)));
+        assert_eq!(apply(ScalarOp::Binary(B::Shl), &[U64(1), U32(63)]), Ok(U64(1 << 63)));
+    }
+
     #[test]
     fn source_integer_failures_are_outputs_of_total_recipes() {
         use ReferenceScalar::{I32, U32};

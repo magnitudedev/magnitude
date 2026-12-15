@@ -28,7 +28,11 @@ Backend availability and preparation errors are surfaced without fallback.
 import numpy as np
 import seismic as sm
 
-module = sm.load("kernels.seismic", std=False)
+module = sm.load_source("""
+fn affine<dim N>(x: &[N] f32, scale: f32) -> [N] f32 {
+    par for i in 0..N { x[i] * scale + 1.0 }
+}
+""", std=False)
 device = sm.device("cpu")
 kernel = module.affine.prepare(
     device=device,
@@ -39,10 +43,14 @@ y = kernel(x, scale=2.0)
 print(y.numpy())
 ```
 
-`prepare` defaults to analytical evaluation and exact precision. Explicit
-zero-budget feedback is useful when a backend has no analytical profile; it
-publishes the existing core's initial legal implementation. It does not imply
-that a meaningful timing search was performed.
+`prepare` defaults to analytical evaluation and exact precision. A feedback
+session currently publishes one compiler-scheduled candidate. Both
+`session.report` and `kernel.preparation_report["feedback"]` record elapsed
+preparation time, the requested budget, seed, experiment memory and reference
+work limit. The report identifies analytical evaluation with zero trials and
+`search_controls_used=False`. These controls do not limit ordinary compilation
+or execution. The compiler runs no timing search and `continue_for` raises
+`PreparationError`.
 
 ## Surface
 
@@ -73,15 +81,18 @@ its access gate; unrelated allocations have separate gates. A moved tensor's
 Python aliases all become invalid. A failed admission leaves moves uncommitted.
 Once admitted, consumed tensors stay consumed even if execution later fails.
 
-Feedback sessions publish immutable kernel snapshots; closing a session does
-not invalidate them. A scope guides search without narrowing the callable
-shape domain. `inspect.signature(kernel)` describes source argument binding.
+Closing a feedback session leaves its prepared kernel callable. A scope
+describes inputs of interest without narrowing the callable shape domain.
+`inspect.signature(kernel)` describes source argument binding.
 Use `module[name]` when an entry collides with a Python attribute.
 
-Workflow drafts are single-use and native kernels cannot be enqueued. Pending
-leading slices currently require explicit nonnegative start/stop, step one,
-and one slice operation. Final outputs must be complete pending leaves, not
-slices. The runtime reports scalar edges that require a host boundary.
+Workflow drafts are single-use and native kernels cannot be enqueued. A tuple
+parameter takes one Python tuple with the declared nesting. A tuple result
+follows its declared return type in a direct call and in a workflow, where each leaf
+is a pending value. Pass these leaves to another `enqueue` in the same workflow
+or select them as outputs of `run`. A pending tensor supports one leading
+slice with nonnegative bounds, an explicit stop and step one. Select complete
+leaves as final outputs.
 
 The bounded observer currently supports ordinary kernels with independent,
 dense input allocations. Aliased inputs, encoded inputs, direct-native kernels,
@@ -104,12 +115,9 @@ Mutable/owned arguments require `setup()` returning `(args, kwargs)` every time.
   a resident-weight 784 → 128 → 10 model, partial final minibatches, intermediate
   and logits comparisons, and reported test accuracy with weight SHA256.
 - Add `--epochs 1` for explicit Seismic SGD and a reported mean-loss curve.
-- `--route composed` explicitly selects the source-composed forward/step. The
-  current compiler fails preparation when publishing nested-call tensor results.
-  The default `--route workflow` does not attempt or fall back from composition.
-
-Known core regressions, including CPU top-level sequential checked access, are
-recorded in `bugs/26-09-22/seismic-python-workload-blockers.md` at the repository root.
+- `--route workflow` (default) enqueues each layer and update explicitly.
+  `--route composed` prepares `mnist_forward` and `mnist_step` with nested
+  calls and tensor results. Preparation errors propagate to the caller.
 
 `prepare_mnist.py` converts locally acquired MNIST IDX/IDX.gz files and optionally
 creates reference-pretrained weights. It requires all four dataset paths:
@@ -167,10 +175,8 @@ inside the timing loop. Execution order alternates by epoch. Output includes eac
 epoch's seconds and examples/second, medians, test accuracy, dataset/source hashes,
 and software/device metadata.
 
-This compares the available implementations: Seismic's exact, explicitly authored
-scalar reductions and gradients against PyTorch's optimized dense operations and
-autograd. It is not a comparison of equally optimized matrix kernels, nor of
-`torch.compile`. The Seismic path uses the explicit workflow because source-composed
-result publication currently has the compiler limitation described above. Always
-build the native extension with `--release` before publishing timings; the script
-does not infer the build profile of an installed extension.
+The benchmark compares the explicit Seismic workflow with eager PyTorch.
+Seismic uses exact precision, authored contractions, reductions and gradients.
+PyTorch uses its dense operations and autograd. Build the native extension
+with `--release` before publishing timings. The script does not infer the build
+profile of an installed extension.

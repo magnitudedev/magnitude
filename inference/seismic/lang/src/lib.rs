@@ -1,12 +1,7 @@
-//! The Seismic language: parser, type/effect checker, the opaque
-//! `CheckedModule`, the checked-bundle boundary, `LogicalEntry`/`CallSchema`,
-//! typed registry identities, and the one symbolic expression arena.
+//! Seismic source, program semantics and physical representation registry.
 //!
-//! Public checked semantics are the opaque `checked`/`bundle` boundary and
-//! the read-only `entry` graph. Primitive enums remain in `intrinsics`; the
-//! string-keyed intrinsic and representation tables are private registry
-//! construction details. The semantic oracle is a validation consumer of the
-//! same entry graph, never a production execution path.
+//! The program checker owns entry contracts. Source sets and bundles feed
+//! the same parser and checker, including native kernel declarations.
 
 #![cfg_attr(
     test,
@@ -23,42 +18,38 @@
     )
 )]
 
-pub mod analysis;
+pub mod backend;
 pub mod bundle;
 pub mod cancellation;
-pub mod checked;
+pub mod capabilities;
 pub mod cpu;
 pub mod device;
 pub mod entry;
 pub mod expr;
-pub mod failure;
+pub mod external_tables;
 pub mod forms;
 pub mod ids;
-pub mod registry;
-pub mod repack;
-pub mod size;
-
-mod check;
-pub mod external_tables;
-pub mod initialization;
+pub mod interp;
 pub mod intrinsics;
 pub mod lattice;
+pub mod narrow_float;
 pub mod native_name;
-pub mod native_parameter;
-pub mod producers;
-pub mod producer_decl;
 pub mod native_source;
 pub mod precision;
-mod projection;
+pub mod producer_decl;
+pub mod producers;
+pub mod program;
+pub mod record_table;
 pub mod reference_math;
+pub mod registry;
+pub mod repack;
 pub(crate) mod repr;
+pub mod rht;
+pub mod size;
+pub mod source;
 pub mod span;
 pub mod syntax;
+pub mod test_device;
 pub mod types;
-mod wire;
-
-pub mod interp;
 
 pub use span::Span;
-
-pub mod source;

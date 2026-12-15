@@ -1,33 +1,40 @@
-# Explicit publication operations. Compositions retain separate calls wherever the
-# model equations require intermediate rounding. Owners span rows and columns: the work is
-# pointwise, so a single row still divides into independent column slices.
-fn silu[M, N](x: &tensor[M, N] T, result: &mut tensor[M, N] U):
-    parallel for rows in 0..M:
-        parallel for cols in 0..N:
-            let a = f32(x[rows, cols])
-            result[rows, cols] = a / (1.0 + exp(-a))
+// A store rounds once to the requested result type. Compositions can
+// therefore express a required intermediate rounding with a separate call.
+fn silu<dim M, dim N, T: Float, U: Float>(x: &[M, N] T, result: &mut [M, N] U) {
+    par for (row, col) in (0..M, 0..N) {
+        let value = f32(x[row, col]);
+        result[row, col] = U(value / (1.0 + exp(-value)));
+    }
+}
 
-fn multiply[M, N](x: &tensor[M, N] T, y: &tensor[M, N] U, result: &mut tensor[M, N] V):
-    parallel for rows in 0..M:
-        parallel for cols in 0..N:
-            result[rows, cols] = f32(x[rows, cols]) * f32(y[rows, cols])
+fn multiply<dim M, dim N, T: Float, U: Float, V: Float>(
+    x: &[M, N] T, y: &[M, N] U, result: &mut [M, N] V,
+) {
+    par for (row, col) in (0..M, 0..N) {
+        result[row, col] = V(f32(x[row, col]) * f32(y[row, col]));
+    }
+}
 
-fn add[M, N](x: &tensor[M, N] T, y: &tensor[M, N] U, result: &mut tensor[M, N] V):
-    parallel for rows in 0..M:
-        parallel for cols in 0..N:
-            result[rows, cols] = f32(x[rows, cols]) + f32(y[rows, cols])
+fn add<dim M, dim N, T: Float, U: Float, V: Float>(
+    x: &[M, N] T, y: &[M, N] U, result: &mut [M, N] V,
+) {
+    par for (row, col) in (0..M, 0..N) {
+        result[row, col] = V(f32(x[row, col]) + f32(y[row, col]));
+    }
+}
 
-fn sigmoid[M, N](x: &tensor[M, N] T, result: &mut tensor[M, N] U):
-    parallel for rows in 0..M:
-        parallel for cols in 0..N:
-            result[rows, cols] = 1.0 / (1.0 + exp(-f32(x[rows, cols])))
+fn sigmoid<dim M, dim N, T: Float, U: Float>(x: &[M, N] T, result: &mut [M, N] U) {
+    par for (row, col) in (0..M, 0..N) {
+        result[row, col] = U(1.0 / (1.0 + exp(-f32(x[row, col]))));
+    }
+}
 
-# Tanh-form GELU used by Qwen vision blocks. The sigmoid identity avoids a
-# separate tanh helper: tanh(z) = 2 / (1 + exp(-2*z)) - 1. Merger erf-GELU is a
-# different operation and must not use this entry.
-fn gelu_tanh[M, N](x: &tensor[M, N] T, result: &mut tensor[M, N] U):
-    parallel for rows in 0..M:
-        let value = f32(x[rows])
-        let argument = 0.7978845608028654 * (value + 0.044715 * value * value * value)
-        let hyperbolic = 2.0 / (1.0 + exp(-2.0 * argument)) - 1.0
-        result[rows] = 0.5 * value * (1.0 + hyperbolic)
+// The Qwen vision blocks use the tanh approximation. The merger uses erf.
+fn gelu_tanh<dim M, dim N, T: Float, U: Float>(x: &[M, N] T, result: &mut [M, N] U) {
+    par for (row, col) in (0..M, 0..N) {
+        let value = f32(x[row, col]);
+        let argument = 0.7978845608028654 * (value + 0.044715 * value * value * value);
+        let hyperbolic = 2.0 / (1.0 + exp(-2.0 * argument)) - 1.0;
+        result[row, col] = U(0.5 * value * (1.0 + hyperbolic));
+    }
+}

@@ -1,0 +1,46 @@
+// Scalar / dense representations (the 7 built-in DTypes).
+//
+// Dense representations store one element per logical value in `packet` layout
+// and use `rounded` activation operands.
+
+repr f32: Float {
+    plane value: f32 @elem;
+    layouts = [packet];
+    operands = [rounded];
+}
+
+repr bf16: Float {
+    plane value: bf16 @elem;
+    layouts = [packet];
+    operands = [rounded];
+}
+
+repr f16: Float {
+    plane value: f16 @elem;
+    layouts = [packet];
+    operands = [rounded];
+}
+
+repr i32: Numeric {
+    plane value: i32 @elem;
+    layouts = [packet];
+    operands = [rounded];
+}
+
+repr u32: Numeric {
+    plane value: u32 @elem;
+    layouts = [packet];
+    operands = [rounded];
+}
+
+repr bool: Repr {
+    plane value: bool @elem;
+    layouts = [packet];
+    operands = [rounded];
+}
+
+repr u64: Numeric {
+    plane value: u64 @elem;
+    layouts = [packet];
+    operands = [rounded];
+}

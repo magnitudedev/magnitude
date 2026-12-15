@@ -3399,7 +3399,7 @@ pub const KVALUES_MXFP4: [i8; 16] = [
 ];
 /// A grid's points: four one-byte lanes to a `u32` point, or eight to a
 /// `u64` one, lane `j` in byte `j`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize)]
 pub enum GridPoints {
     Lanes4(&'static [u32]),
     Lanes8(&'static [u64]),
@@ -3419,6 +3419,10 @@ impl GridPoints {
             Self::Lanes4(points) => points.len(),
             Self::Lanes8(points) => points.len(),
         }
+    }
+
+    pub const fn is_empty(self) -> bool {
+        self.len() == 0
     }
 
     /// Point `index`, its lanes in bytes 0.. of the value.
@@ -3442,7 +3446,7 @@ impl GridPoints {
 
 /// A ggml grid: its name (ggml's without `_grid`) and its points. The name is
 /// its identity in every backend's native library.
-#[derive(Debug, PartialEq, Eq, Hash)]
+#[derive(Debug, PartialEq, Eq, Hash, serde::Serialize)]
 pub struct Grid {
     pub name: &'static str,
     pub points: GridPoints,
@@ -3478,7 +3482,7 @@ pub const GRIDS: [&Grid; 6] = [&IQ2XXS, &IQ2XS, &IQ3XXS, &IQ3S, &IQ2S, &IQ1S];
 
 /// A ggml codebook: code `c` names `values[c]`. The name is its identity in
 /// every backend's native library.
-#[derive(Debug, PartialEq, Eq, Hash)]
+#[derive(Debug, PartialEq, Eq, Hash, serde::Serialize)]
 pub struct Codebook {
     pub name: &'static str,
     pub values: &'static [i8],

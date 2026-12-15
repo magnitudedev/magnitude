@@ -1,14 +1,9 @@
 //! Scope-correct semantic identities.
 //!
-//! An ordinal is never an identity on its own. Every module-, program-,
-//! schema-, function-, or region-local handle carries the runtime owner that
-//! allocated it. Owners are deliberately not serialized: a checked bundle
-//! carries ordinals, and one decode rebinds them to owners allocated fresh
-//! for it (`crate::wire`). Stable content identities serialize as they are.
+//! Program, schema and function handles are local to one check. Only stable
+//! content digests and registry keys can be serialized.
 
-use crate::wire;
 use serde::de::Error as _;
-use serde::ser::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
 use std::marker::PhantomData;
@@ -38,22 +33,6 @@ impl fmt::Debug for Owner {
     }
 }
 
-/// Runtime identity of one decoded or source-checked module.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct ModuleId(Owner);
-
-impl ModuleId {
-    pub(crate) fn fresh() -> Self {
-        Self(Owner::fresh())
-    }
-}
-
-impl fmt::Debug for ModuleId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "ModuleId({:?})", self.0)
-    }
-}
-
 /// Runtime identity of one monomorphized semantic program.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct ProgramId(Owner);
@@ -74,140 +53,41 @@ impl SchemaId {
     }
 }
 
-macro_rules! module_id {
-    ($(#[$doc:meta])* $name:ident) => {
+/// An ordinal identified by its owner, never an index into another check.
+macro_rules! scoped_id {
+    ($(#[$doc:meta])* $name:ident, $owner:ident) => {
         $(#[$doc])*
-        #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-        pub struct $name { module: ModuleId, ordinal: u32 }
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        pub struct $name {
+            owner: $owner,
+            ordinal: u32,
+        }
         impl $name {
-            pub(crate) const fn new(module: ModuleId, ordinal: u32) -> Self { Self { module, ordinal } }
-            pub(crate) const fn module(self) -> ModuleId { self.module }
-            pub(crate) const fn index(self) -> usize { self.ordinal as usize }
-        }
-        impl fmt::Debug for $name {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                write!(f, "{}({:?}, #{})", stringify!($name), self.module, self.ordinal)
+            pub(crate) const fn new(owner: $owner, ordinal: u32) -> Self {
+                Self { owner, ordinal }
             }
-        }
-        impl Serialize for $name {
-            fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-                wire::encode_module(self.module).map_err(S::Error::custom)?;
-                self.ordinal.serialize(serializer)
-            }
-        }
-        impl<'de> Deserialize<'de> for $name {
-            fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-                let ordinal = u32::deserialize(deserializer)?;
-                let module = wire::decode_module(ordinal).map_err(D::Error::custom)?;
-                Ok(Self::new(module, ordinal))
+            pub(crate) const fn index(self) -> usize {
+                self.ordinal as usize
             }
         }
     };
 }
 
-module_id!(/// One exported entry in a checked module.
-    EntryId);
+scoped_id!(/// One monomorphized function body.
+    FunctionId, ProgramId);
+scoped_id!(/// One symbolic call-schema dimension.
+    DimensionId, SchemaId);
+scoped_id!(/// One call-schema parameter.
+    ParameterId, SchemaId);
 
-macro_rules! program_id {
-    ($(#[$doc:meta])* $name:ident, $kind:ident) => {
-        $(#[$doc])*
-        #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-        pub struct $name { program: ProgramId, ordinal: u32 }
-        impl $name {
-            pub(crate) const fn new(program: ProgramId, ordinal: u32) -> Self { Self { program, ordinal } }
-            pub(crate) const fn program(self) -> ProgramId { self.program }
-            pub(crate) const fn index(self) -> usize { self.ordinal as usize }
-        }
-        impl fmt::Debug for $name {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                write!(f, "{}({:?}, #{})", stringify!($name), self.program.0, self.ordinal)
-            }
-        }
-        impl Serialize for $name {
-            fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-                wire::encode_program(self.program).map_err(S::Error::custom)?;
-                self.ordinal.serialize(serializer)
-            }
-        }
-        impl<'de> Deserialize<'de> for $name {
-            fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-                let ordinal = u32::deserialize(deserializer)?;
-                let program = wire::decode_program(wire::ProgramHandle::$kind, ordinal)
-                    .map_err(D::Error::custom)?;
-                Ok(Self::new(program, ordinal))
-            }
-        }
-    };
-}
-
-program_id!(/// One monomorphized function family.
-    FamilyId, Family);
-program_id!(/// One monomorphized function body.
-    FunctionId, Function);
-
-macro_rules! schema_id {
-    ($(#[$doc:meta])* $name:ident) => {
-        $(#[$doc])*
-        #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-        pub struct $name { schema: SchemaId, ordinal: u32 }
-        impl $name {
-            pub(crate) const fn new(schema: SchemaId, ordinal: u32) -> Self { Self { schema, ordinal } }
-            pub(crate) const fn schema(self) -> SchemaId { self.schema }
-            pub(crate) const fn index(self) -> usize { self.ordinal as usize }
-        }
-        impl fmt::Debug for $name {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                write!(f, "{}({:?}, #{})", stringify!($name), self.schema.0, self.ordinal)
-            }
-        }
-        impl Serialize for $name {
-            fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-                let slot = wire::encode_schema(self.schema).map_err(S::Error::custom)?;
-                (slot, self.ordinal).serialize(serializer)
-            }
-        }
-        impl<'de> Deserialize<'de> for $name {
-            fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-                let (slot, ordinal) = <(u32, u32)>::deserialize(deserializer)?;
-                let schema = wire::decode_schema(slot).map_err(D::Error::custom)?;
-                Ok(Self::new(schema, ordinal))
-            }
-        }
-    };
-}
-
-schema_id!(/// One symbolic call-schema dimension.
-    DimensionId);
-schema_id!(/// One call-schema parameter.
-    ParameterId);
-
-/// One structured region owned by a function.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct RegionId {
-    function: FunctionId,
-    ordinal: u32,
-}
-
-impl RegionId {
-    pub(crate) const fn new(function: FunctionId, ordinal: u32) -> Self {
-        Self { function, ordinal }
-    }
-    pub const fn function(self) -> FunctionId {
-        self.function
-    }
-    pub const fn index(self) -> usize {
-        self.ordinal as usize
-    }
-}
-
-impl fmt::Debug for RegionId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "RegionId({:?}, #{})", self.function, self.ordinal)
+impl ParameterId {
+    pub(crate) const fn schema(self) -> SchemaId {
+        self.owner
     }
 }
 
 /// One function-global SSA value.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SemanticValueId {
     function: FunctionId,
     ordinal: u32,
@@ -228,53 +108,6 @@ impl SemanticValueId {
 impl fmt::Debug for SemanticValueId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "SemanticValueId({:?}, #{})", self.function, self.ordinal)
-    }
-}
-
-/// A node within a region.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct NodeId {
-    region: RegionId,
-    ordinal: u32,
-}
-
-impl NodeId {
-    pub(crate) const fn new(region: RegionId, ordinal: u32) -> Self {
-        Self { region, ordinal }
-    }
-    pub const fn region(self) -> RegionId {
-        self.region
-    }
-    pub(crate) const fn ordinal(self) -> usize {
-        self.ordinal as usize
-    }
-}
-
-impl fmt::Debug for NodeId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "NodeId({:?}, #{})", self.region, self.ordinal)
-    }
-}
-
-/// One lexical loop binder owned by its loop-body region.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct BinderId {
-    region: RegionId,
-    ordinal: u32,
-}
-
-impl BinderId {
-    pub(crate) const fn new(region: RegionId, ordinal: u32) -> Self {
-        Self { region, ordinal }
-    }
-    pub(crate) const fn region(self) -> RegionId {
-        self.region
-    }
-}
-
-impl fmt::Debug for BinderId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "BinderId({:?}, #{})", self.region, self.ordinal)
     }
 }
 
@@ -405,16 +238,21 @@ pub mod stable {
     #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
     pub enum Module {}
     #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-    pub enum Function {}
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
     pub enum Entry {}
     #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
     pub enum Content {}
 }
 
 pub type ModuleHash = StableId<stable::Module>;
-pub type StableFunctionId = StableId<stable::Function>;
 pub type StableEntryId = StableId<stable::Entry>;
+
+impl StableEntryId {
+    /// Producer identity of a compiled step containing multiple source entries.
+    pub const fn from_step_digest(digest: [u8; 32]) -> Self {
+        Self::new(digest)
+    }
+}
+
 /// What an entry's meaning depends on: its family's declarations and the
 /// transitive closure of what they may call, with module constants as
 /// their values, under this compiler and registry. Unlike its

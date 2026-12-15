@@ -1,41 +1,42 @@
-# Direct native implementations
+# Authored Metal entries
 
-`elementwise.seismic` keeps an ordinary Seismic definition for each
-operation and attaches one top-level Metal implementation. Generated callers
-choose the path explicitly:
+Each function in `elementwise.seismic` defines one checked interface and a
+portable body. A `native` declaration associates a Metal asset and launch
+geometry with that entry. The runner's build script uses
+`seismic_build::bindings::BindingBuild` to check the module, resolve the
+authored assets and their library includes, and generate typed Rust bindings.
+
+Both preparations return a `CompiledKernel<add_f32::Entry>` and take the same
+generated arguments.
 
 ```rust
-let portable = kernels::add_f32::for_device(&device, precision)?;
-let native = kernels::add_f32::native_for_device(&device)?;
+let spec = add_f32::Spec { precision: Default::default() };
+let portable = device.prepare_kernel::<add_f32::Entry>(&spec)?;
+let authored = device.prepare_native_kernel::<add_f32::Entry>(&spec)?;
 
-// The same generated Args type and call shape are used by both.
-native.call(kernels::add_f32::Args {
+authored.call(&charges, add_f32::Args {
     x: &x,
     y: &y,
     result: &mut result,
 })?;
 ```
 
-The Metal source receives generated `SEISMIC_*` ABI macros. Tensor buffer
-macros use the source parameter name (`SEISMIC_BUFFER_X`) and mutable tensor
-parameters are passed in place. Runtime dimensions and tensor metadata are
-available through `seismic_words`; dimensions have named accessors such as
-`SEISMIC_DIM_M`. Owned tensor results use `SEISMIC_RESULT_<ordinal>_BUFFER`,
-and scalar results use `SEISMIC_RESULT_<ordinal>_WORD` in
-`SEISMIC_BUFFER_SCALAR_RESULTS`.
+The caller explicitly chooses an authored implementation. Its shader body is
+opaque to the optimizer. It accepts the default precision policy and cannot
+establish an exactness guarantee.
 
-The `NativeKernel` handle supports direct `.call(...)` only. It cannot be
-enqueued into a Seismic workflow and never enters lowering, tuning, solving,
-schedule construction, or portfolio selection.
+The runtime generates the Metal buffer and parameter macros from the physical
+launch bindings. `SEISMIC_BUFFER_X` names an input, `SEISMIC_BUFFER_RESULT` a
+mutable parameter, and `SEISMIC_RESULT_0_BUFFER` the first owned result.
+`SEISMIC_DIM_M` and `SEISMIC_PARAM_FACTOR` read the dimensions and scalar bits
+for that invocation. In `read_first.metal`, the element library selects
+`ELEMENT_OF(SEISMIC_ELEMENT_E)` using the checked representation of `E`.
+The runner exercises F16, BF16 and F32 with that single source.
 
-For polymorphic entries, the generated Metal prefix describes each bound
-element and tensor representation with `SEISMIC_ELEMENT_*`,
-`SEISMIC_PARAM_*`, named-parameter, and `SEISMIC_RESULT_*` macros. These
-include the canonical representation, dense/packed/external kind, decoded
-dtype, packet geometry, and packed-plane layout/encoding. A native source
-reads its elements through the library's surface (`ELEMENT_OF`,
-`ELEMENT_KIND`), never the layout macros: `read_first` shows one native
-source compiled under both F16 and BF16 bindings.
-
-`runner` is an executable end-to-end example. On macOS, run it with
-`cargo run --manifest-path seismic/examples/native/runner/Cargo.toml`.
+The runner checks the two addition implementations against the same expected
+result, verifies shape errors and owned returns, and binds preallocated
+outputs and reshaped or sliced tensors. Its replay example builds a
+`CompiledStepPlan` from two launches of a single prepared scale kernel.
+Both launches share an intermediate allocation, each receives a different
+scalar argument, and the second execution changes both scalars while reusing
+the plan and scratch arena.

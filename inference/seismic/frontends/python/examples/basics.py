@@ -12,11 +12,9 @@ args = parser.parse_args()
 device = sm.device(args.device)
 module = sm.load_source(
     """
-fn affine[N](x: &tensor[N] f32, scale: f32) -> tensor[N] f32:
-    let mut y = zeros_like(x)
-    parallel for i in 0..N:
-        y[i] = x[i] * scale + 1.0
-    return y
+fn affine<dim N>(x: &[N] f32, scale: f32) -> [N] f32 where N >= 0 {
+    par for i in 0..N { x[i] * scale + 1.0 }
+}
 """,
     std=False,
 )

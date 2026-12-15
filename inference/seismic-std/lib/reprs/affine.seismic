@@ -1,0 +1,214 @@
+// Direct integer-affine packed representations (10 resident formats, 9 GGUF wires).
+
+// MLX affine 4-bit, group 64: bf16 scale and bias per group.
+repr q4g64: Numeric {
+    group = 64;
+    plane words: u4 @elem;
+    plane scale: bf16 @sub;
+    plane bias: bf16 @sub;
+    layouts = [packet];
+    operands = [rounded];
+
+    fn decode(self) -> [64] f32 {
+        let s = f32(self.scale);
+        let b = f32(self.bias);
+        par for i in 0..64 {
+            f32(self.words[i]) * s + b
+        }
+    }
+}
+
+// GGUF Q4_1: unsigned 4-bit codes, one f16 scale and one f16 minimum per 32.
+repr q4g32: Numeric {
+    group = 32;
+    plane words: u4 @elem;
+    plane scale: f16 @sub;
+    plane bias: f16 @sub;
+    layouts = [packet, rows16, rows8, mma16, rows32];
+    operands = [rounded];
+
+    wire gguf_q4_1(packet_bytes = 20) {
+        route words = split(4 * 8, 4, 32);
+        route scale = f16(run(0, 16));
+        route bias = f16(run(2 * 8, 16));
+    }
+
+    fn decode(self) -> [32] f32 {
+        let s = f32(self.scale);
+        let b = f32(self.bias);
+        par for i in 0..32 {
+            f32(self.words[i]) * s + b
+        }
+    }
+}
+
+// GGUF Q4_0: 4-bit codes offset by 8, one f16 scale per 32.
+repr q4g32s: Numeric {
+    group = 32;
+    plane words: u4 @elem;
+    plane scale: f16 @sub;
+    layouts = [packet, rows16, rows8, mma16, rows32];
+    operands = [rounded];
+
+    wire gguf_q4_0(packet_bytes = 18) {
+        route words = split(2 * 8, 4, 32);
+        route scale = f16(run(0, 16));
+    }
+
+    fn decode(self) -> [32] f32 {
+        let s = f32(self.scale);
+        par for i in 0..32 {
+            (f32(self.words[i]) - 8.0) * s
+        }
+    }
+}
+
+// GGUF Q5_1: unsigned 5-bit codes, one f16 scale and one f16 min per 32.
+repr q5g32: Numeric {
+    group = 32;
+    plane words: u5 @elem;
+    plane scale: f16 @sub;
+    plane bias: f16 @sub;
+    layouts = [packet, rows16, rows8, mma16, rows32];
+    operands = [rounded];
+
+    wire gguf_q5_1(packet_bytes = 24) {
+        route words = split(8 * 8, 4, 32) | run(4 * 8, 1);
+        route scale = f16(run(0, 16));
+        route bias = f16(run(2 * 8, 16));
+    }
+
+    fn decode(self) -> [32] f32 {
+        let s = f32(self.scale);
+        let b = f32(self.bias);
+        par for i in 0..32 {
+            f32(self.words[i]) * s + b
+        }
+    }
+}
+
+// GGUF Q5_0: 5-bit codes offset by 16, one f16 scale per 32.
+repr q5g32s: Numeric {
+    group = 32;
+    plane words: u5 @elem;
+    plane scale: f16 @sub;
+    layouts = [packet, rows16, rows8, mma16, rows32];
+    operands = [rounded];
+
+    wire gguf_q5_0(packet_bytes = 22) {
+        route words = split(6 * 8, 4, 32) | run(2 * 8, 1);
+        route scale = f16(run(0, 16));
+    }
+
+    fn decode(self) -> [32] f32 {
+        let s = f32(self.scale);
+        par for i in 0..32 {
+            (f32(self.words[i]) - 16.0) * s
+        }
+    }
+}
+
+// GGUF Q8_0: signed two's-complement 8-bit codes, one f16 scale per 32.
+repr q8g32s: Numeric {
+    group = 32;
+    plane words: i8 @elem;
+    plane scale: f16 @sub;
+    layouts = [packet, rows16, rows8, mma16, rows32];
+    operands = [rounded];
+
+    wire gguf_q8_0(packet_bytes = 34) {
+        route words = run(2 * 8, 8);
+        route scale = f16(run(0, 16));
+    }
+
+    fn decode(self) -> [32] f32 {
+        let s = f32(self.scale);
+        par for i in 0..32 {
+            f32(self.words[i]) * s
+        }
+    }
+}
+
+// Unsigned 8-bit codes, one f32 scale per 32.
+repr q8g32: Numeric {
+    group = 32;
+    plane words: u8 @elem;
+    plane scale: f32 @sub;
+    layouts = [packet];
+    operands = [rounded];
+
+    fn decode(self) -> [32] f32 {
+        let s = self.scale;
+        par for i in 0..32 {
+            f32(self.words[i]) * s
+        }
+    }
+}
+
+// GGUF TQ2_0 & TQ1_0: ternary codes stored as 2-bit codes offset by 1, one f16 scale per 256.
+repr q2g256: Numeric {
+    group = 256;
+    plane words: u2 @elem;
+    plane scale: f16 @sub;
+    layouts = [packet, rows16, rows8, mma16, rows32];
+    operands = [rounded];
+
+    wire gguf_tq2_0(packet_bytes = 66) {
+        route words = split(0, 2, 128);
+        route scale = f16(run(64 * 8, 16));
+    }
+
+    wire gguf_tq1_0(packet_bytes = 54) {
+        route words = tq1_digits(0);
+        route scale = f16(run(52 * 8, 16));
+    }
+
+    fn decode(self) -> [256] f32 {
+        let s = f32(self.scale);
+        par for i in 0..256 {
+            (f32(self.words[i]) - 1.0) * s
+        }
+    }
+}
+
+// GGUF Q2_0: 2-bit codes offset by 1 (-1, 0, +1, +2), one f16 scale per 64.
+repr q2g64: Numeric {
+    group = 64;
+    plane words: u2 @elem;
+    plane scale: f16 @sub;
+    layouts = [packet, rows16, rows8, mma16, rows32];
+    operands = [rounded];
+
+    wire gguf_q2_0(packet_bytes = 18) {
+        route words = run(2 * 8, 2);
+        route scale = f16(run(0, 16));
+    }
+
+    fn decode(self) -> [64] f32 {
+        let s = f32(self.scale);
+        par for i in 0..64 {
+            (f32(self.words[i]) - 1.0) * s
+        }
+    }
+}
+
+// GGUF Q1_0: 1-bit codes `2 c - 1` (-1 or +1), one f16 scale per 128.
+repr q1g128: Numeric {
+    group = 128;
+    plane words: u1 @elem;
+    plane scale: f16 @sub;
+    layouts = [packet, rows16, rows8, mma16, rows32];
+    operands = [rounded];
+
+    wire gguf_q1_0(packet_bytes = 18) {
+        route words = run(2 * 8, 1);
+        route scale = f16(run(0, 16));
+    }
+
+    fn decode(self) -> [128] f32 {
+        let s = f32(self.scale);
+        par for i in 0..128 {
+            (2.0 * f32(self.words[i]) - 1.0) * s
+        }
+    }
+}

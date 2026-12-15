@@ -1,0 +1,81 @@
+{
+  "Pointwise kernel": {
+    "prefix": "fn",
+    "description": "Map an input view into a mutable output view",
+    "body": [
+      "fn ${1:copy}<dim ${2:N}, ${3:A}: Float>(${4:x}: &[$2] $3, ${5:out}: &mut [$2] $3) {",
+      "\tpar for ${6:i} in 0..$2 {",
+      "\t\t$5[$6] = $4[$6];$0",
+      "\t}",
+      "}"
+    ]
+  },
+  "Exact function": {
+    "prefix": "exact",
+    "body": ["exact fn ${1:identity}(${2:x}: ${3:u32}) -> $3 {", "\t$2$0", "}"]
+  },
+  "Parallel loop": {
+    "prefix": "par",
+    "body": ["par for ${1:i} in 0..${2:N} {", "\t$0", "}"]
+  },
+  "Ordered loop": {
+    "prefix": "for",
+    "body": ["for ${1:i} in 0..${2:N} {", "\t$0", "}"]
+  },
+  "Reduction": {
+    "prefix": "reduce",
+    "body": ["let ${1:total}: ${2:f32} = reduce(${3:Sum}) for ${4:i} in 0..${5:N} {", "\t${6:x}[$4]$0", "};"]
+  },
+  "Indexed reduction": {
+    "prefix": "reduce_by_index",
+    "body": ["reduce_by_index(${1:Sum}) for ${2:i} in 0..${3:N} {", "\t${4:1u32} into ${5:counts}[${6:keys}[$2]];$0", "};"]
+  },
+  "Contraction": {
+    "prefix": "contract",
+    "body": ["let ${1:dot}: f32 = contract for ${2:k} in 0..${3:K} {", "\t(${4:a}[$2], ${5:b}[$2])$0", "};"]
+  },
+  "Scan": {
+    "prefix": "scan",
+    "body": ["let ${1:next} = scan(${2:HouseholderDelta}, init = ${3:state}) for ${4:i} in 0..${5:N} {", "\t${6:delta_replay_step(d, u, k)}$0", "};"]
+  },
+  "Stream a lease": {
+    "prefix": "stream",
+    "body": [
+      "let ${1:outcome} = stream for ${2:item} in ${3:ticket} {",
+      "\t$0",
+      "};",
+      "match $1 {",
+      "\tReady(r) => { r.retire(); }",
+      "\tTimedOut(d) => { d.drain_and_retire(); }",
+      "\tCancelled(d) => { d.drain_and_retire(); }",
+      "}"
+    ]
+  },
+  "Collective reduction": {
+    "prefix": "collective",
+    "body": "collective all_reduce(${1:sum}, ${2:partial}, ${3:out}, scope = ${4:multi_gpu});$0"
+  },
+  "Packed representation": {
+    "prefix": "repr",
+    "body": [
+      "repr ${1:Packed}: Numeric {",
+      "\tgroup = ${2:32};",
+      "\tplane words: ${3:u4} @elem;",
+      "\tplane scale: ${4:f16} @sub;",
+      "\tlayouts = [packet];",
+      "\toperands = [rounded];$0",
+      "}"
+    ]
+  },
+  "Native implementation": {
+    "prefix": "native",
+    "body": [
+      "native ${1:add_f32} for ${2:metal} from \"${3:metal/add_f32.metal}\" {",
+      "\tlaunch $1 {",
+      "\t\tthreadgroups(${4:ceil_div(M * N, 256)}, 1, 1);",
+      "\t\tthreads_per_threadgroup(${5:256}, 1, 1);$0",
+      "\t}",
+      "}"
+    ]
+  }
+}

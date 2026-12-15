@@ -1,12 +1,18 @@
-# Two-pass centered FP32 statistics; affine output publishes exactly once at V.
-# The caller supplies finite positive epsilon.
-fn layer_norm[R, W](x: &tensor[R, W] T, weight: &tensor[W] U, bias: &tensor[W] B,
-    result: &mut tensor[R, W] V, epsilon: f32):
-    parallel for rows in 0..R:
-        let scale = f32(weight)
-        let shift = f32(bias)
-        let source = f32(x[rows])
-        let mean = reduce(source, 0, sum) / f32(W)
-        let centered = source - mean
-        let inverse = rsqrt(reduce(centered * centered, 0, sum) / f32(W) + epsilon)
-        result[rows] = centered * inverse * scale + shift
+// Center before the second pass so the variance survives cancellation.
+fn layer_norm<dim R, dim W, T: Float, U: Numeric, B: Numeric, V: Float>(
+    x: &[R, W] T, weight: &[W] U, bias: &[W] B, result: &mut [R, W] V, epsilon: f32,
+) {
+    par for row in 0..R {
+        let total: f32 = reduce(Sum) for k in 0..W { f32(x[row, k]) };
+        let mean = total / f32(W);
+        let ss: f32 = reduce(Sum) for k in 0..W {
+            let centered = f32(x[row, k]) - mean;
+            centered * centered
+        };
+        let inv = rsqrt(ss / f32(W) + epsilon);
+        par for col in 0..W {
+            let centered = f32(x[row, col]) - mean;
+            result[row, col] = V(centered * inv * f32(weight[col]) + f32(bias[col]));
+        }
+    }
+}

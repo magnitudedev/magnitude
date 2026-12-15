@@ -44,6 +44,11 @@
 
 use crate::registry::BackendName;
 
+mod subgroup;
+pub use subgroup::{
+    SubgroupContract, SubgroupStageMode, UnsupportedSubgroupWidth, VulkanSubgroupCapabilities, VULKAN_MATRIX_PROBE_WIDTH,
+};
+
 /// A capability of the device, established by its declared sources.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize)]
 pub struct Support(bool);
@@ -366,6 +371,76 @@ trait Established: Sized {
     const KIND: PropertyKind;
     fn established(answer: Self::Answer) -> Self;
     fn reading(self) -> Reading;
+    fn identity(self) -> String {
+        self.reading().to_string()
+    }
+}
+
+/// A Vulkan scheduling domain count. Without vendor core queries the
+/// measured resource is the entire device. Keep that distinct from a device
+/// reporting one core, including in formation and calibration identities.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct VulkanUnits(VulkanUnitSource);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum VulkanUnitSource {
+    Reported(u64),
+    Preset(u64),
+    WholeDevice,
+}
+
+impl VulkanUnits {
+    pub fn get(self) -> u64 {
+        match self.0 {
+            VulkanUnitSource::Reported(n) | VulkanUnitSource::Preset(n) => n,
+            VulkanUnitSource::WholeDevice => 1,
+        }
+    }
+
+    pub fn reported(self) -> Option<u64> {
+        match self.0 {
+            VulkanUnitSource::Reported(n) => Some(n),
+            _ => None,
+        }
+    }
+}
+
+impl serde::Serialize for VulkanUnits {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_u64(self.get())
+    }
+}
+
+impl Established for VulkanUnits {
+    type Answer = VulkanUnitSource;
+    const KIND: PropertyKind = PropertyKind::Count;
+    fn established(answer: Self::Answer) -> Self {
+        Self(answer)
+    }
+    fn reading(self) -> Reading {
+        Reading::Value(self.get())
+    }
+    fn identity(self) -> String {
+        match self.0 {
+            VulkanUnitSource::Reported(n) => format!("reported/{n}"),
+            VulkanUnitSource::Preset(n) => format!("preset/{n}"),
+            VulkanUnitSource::WholeDevice => "whole-device".to_owned(),
+        }
+    }
+}
+
+impl Established for VulkanSubgroupCapabilities {
+    type Answer = Self;
+    const KIND: PropertyKind = PropertyKind::Count;
+    fn established(answer: Self) -> Self {
+        answer
+    }
+    fn reading(self) -> Reading {
+        Reading::Value(self.get())
+    }
+    fn identity(self) -> String {
+        VulkanSubgroupCapabilities::identity(&self)
+    }
 }
 
 impl Established for Support {
@@ -406,6 +481,12 @@ impl Established for Measured {
 /// A source as a property's declaration combines it: asked only when the
 /// combination needs its answer.
 struct Answer<'s, T>(Box<dyn FnOnce() -> Option<T> + 's>);
+
+impl<'s, T: 's> Answer<'s, T> {
+    fn map<U>(self, f: impl FnOnce(T) -> U + 's) -> Answer<'s, U> {
+        Answer(Box::new(move || (self.0)().map(f)))
+    }
+}
 
 /// A declared query, as `query(NAME)` reads it.
 struct Query<'s, T>(&'s dyn Fn() -> Option<T>);
@@ -470,7 +551,8 @@ macro_rules! properties {
             #[allow(unused_imports)]
             use super::{
                 probe, query, Answer, Count, DeviceValues, Established, Measured, Probe, ProbeAnswer,
-                ProbeResult, Probes, PropertyKind, Query, Reading, Support, Unanswered,
+                ProbeResult, Probes, PropertyKind, Query, Reading, Support, Unanswered, VulkanSubgroupCapabilities,
+                VulkanUnitSource, VulkanUnits,
             };
 
             /// Every property the backend provides, each established by
@@ -562,7 +644,7 @@ macro_rules! properties {
                 /// Every property as `name=value`, in declaration order:
                 /// the part of an identity the properties decide.
                 pub fn identity(&self) -> String {
-                    [$(format!("{}={}", stringify!($name), Established::reading(self.$name))),*].join(";")
+                    [$(format!("{}={}", stringify!($name), Established::identity(self.$name))),*].join(";")
                 }
             }
 
@@ -584,6 +666,7 @@ macro_rules! properties {
     };
     (@answer Support) => { bool };
     (@answer Count) => { u64 };
+    (@answer VulkanSubgroupCapabilities) => { VulkanSubgroupCapabilities };
 }
 
 properties! {
@@ -635,8 +718,7 @@ properties! {
         amd_compute_units: Count,
         nv_shader_sm_count: Count,
         fallback_units: Count,
-        required_subgroup_32: Count,
-        fixed_subgroup_size: Count,
+        subgroups: VulkanSubgroupCapabilities,
         max_compute_work_group_invocations: Count,
         max_compute_shared_memory_size: Count,
         max_compute_work_group_count_x: Count,
@@ -653,8 +735,7 @@ properties! {
         shader_denorm_preserve_float32: Support,
         shader_fma_float32: Support,
         shader_rounding_mode_rte_float32: Support,
-        shader_subgroup_uniform_control_flow: Support,
-        shader_maximal_reconvergence: Support,
+
     }
     probes {
         // `seismic_vulkan::probe`: each probe's kernel and its expected result.
@@ -666,8 +747,13 @@ properties! {
     }
     properties {
         // Universal GPU properties.
-        units: Count = query(amd_compute_units) | query(nv_shader_sm_count) | query(fallback_units);
-        subgroup_width: Count = query(required_subgroup_32) | query(fixed_subgroup_size);
+        units: VulkanUnits = (query(amd_compute_units) | query(nv_shader_sm_count))
+            .map(VulkanUnitSource::Reported)
+            | query(fallback_units).map(VulkanUnitSource::Preset)
+            | Answer(Box::new(|| Some(VulkanUnitSource::WholeDevice)));
+        // A fixed implementation uses the first guaranteed or requestable
+        // width. The scalar projection preserves the actual bounds for pricing.
+        subgroup_width: VulkanSubgroupCapabilities = query(subgroups);
         max_group_threads: Count = query(max_compute_work_group_invocations);
         shared_bytes_per_group: Count = query(max_compute_shared_memory_size);
         shared_bytes_per_unit: Count = query(max_compute_shared_memory_size);
@@ -709,10 +795,10 @@ properties! {
         // `VK_KHR_shader_subgroup_uniform_control_flow`: a selection entered
         // with subgroup-uniform control flow is guaranteed to rejoin at its
         // merge (`SubgroupUniformControlFlowKHR`).
-        subgroup_uniform_control_flow: Support = query(shader_subgroup_uniform_control_flow);
+        subgroup_uniform_control_flow: Support = query(subgroups).map(|s| s.uniform_control_flow);
         // `VK_KHR_shader_maximal_reconvergence`: invocations that leave a
         // loop apart rejoin after it (`MaximallyReconvergesKHR`).
-        maximal_reconvergence: Support = query(shader_maximal_reconvergence);
+        maximal_reconvergence: Support = query(subgroups).map(|s| s.maximal_reconvergence);
     }
 }
 
@@ -720,9 +806,7 @@ properties! {
     metal;
     queries {
         max_threadgroup_memory_length: Count,
-        // The GPU's cores, as the device's IORegistry entry states them
-        // (`gpu-core-count`), or one where it states none (an Intel, AMD or
-        // paravirtualized GPU, which has no AGX entry).
+        // Only the device's IORegistry entry can supply `gpu-core-count`.
         gpu_cores: Count,
         // The SIMD-group width of a compute pipeline on this device
         // (`MTLComputePipelineState.threadExecutionWidth`).
@@ -836,11 +920,15 @@ mod tests {
         fn fallback_units(&self) -> Option<u64> {
             Some(1)
         }
-        fn required_subgroup_32(&self) -> Option<u64> {
-            None
-        }
-        fn fixed_subgroup_size(&self) -> Option<u64> {
-            Some(64)
+        fn subgroups(&self) -> Option<VulkanSubgroupCapabilities> {
+            Some(VulkanSubgroupCapabilities {
+                default_subgroup_size: 64,
+                min_subgroup_size: 64,
+                max_subgroup_size: 64,
+                uniform_control_flow: true,
+                maximal_reconvergence: true,
+                ..Default::default()
+            })
         }
         fn max_compute_work_group_invocations(&self) -> Option<u64> {
             Some(1024)
@@ -889,12 +977,6 @@ mod tests {
             Some(false)
         }
         fn shader_rounding_mode_rte_float32(&self) -> Option<bool> {
-            Some(true)
-        }
-        fn shader_subgroup_uniform_control_flow(&self) -> Option<bool> {
-            Some(true)
-        }
-        fn shader_maximal_reconvergence(&self) -> Option<bool> {
             Some(true)
         }
     }

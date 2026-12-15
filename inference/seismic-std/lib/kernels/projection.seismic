@@ -1,7 +1,9 @@
-# One activation row against a packed weight matrix.
-fn projection[N, K](x: &tensor[1, K] bf16, w: &tensor[N, K] q4g64, result: &mut tensor[1, N] bf16):
-    parallel for cols in 0..N:
-        let mut acc = f32(0.0)
-        for k in 0..K:
-            acc = fma(f32(x[0, k]), f32(w[cols, k]), acc)
-        result[0, cols] = acc
+fn projection<dim N, dim K>(
+    x: &[1, K] bf16, w: &[N, K] q4g64,
+    result: &mut [1, N] bf16,
+) {
+    par for col in 0..N {
+        let acc: f32 = contract for k in 0..K { (x[0, k], w[col, k]) };
+        result[0, col] = bf16(acc);
+    }
+}

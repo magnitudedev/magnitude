@@ -13,6 +13,16 @@ fn element(name: &str) -> PyResult<seismic::Element> {
     seismic::Element::named(name)
         .ok_or_else(|| pyo3::exceptions::PyValueError::new_err(format!("unknown element {name}")))
 }
+
+fn element_bindings(
+    elements: BTreeMap<String, String>,
+) -> PyResult<BTreeMap<String, seismic::Element>> {
+    elements
+        .into_iter()
+        .map(|(name, ty)| Ok((name, element(&ty)?)))
+        .collect()
+}
+
 /// The process's devices, over the inventory discovered on first use.
 fn with_discovered<R>(f: impl FnOnce(&seismic::Devices) -> PyResult<R>) -> PyResult<R> {
     static DISCOVERED: Mutex<Option<seismic::Devices>> = Mutex::new(None);
@@ -284,6 +294,7 @@ impl Scalar {
             "u64" => d::Scalar::U64(word),
             "bool" if word <= 1 => d::Scalar::Bool(word != 0),
             "index" => d::Scalar::Index(word.into()),
+            "opt_index" if end <= 1 => d::Scalar::OptIndex((end == 1).then_some(word)),
             "range" => d::Scalar::Range(word.into(), end.into()),
             _ => {
                 return Err(pyo3::exceptions::PyValueError::new_err(
@@ -337,6 +348,7 @@ fn result(py: Python<'_>, v: d::Value) -> PyResult<Py<PyAny>> {
                 d::Scalar::U32(v) => ("u32", v as u64, 0),
                 d::Scalar::U64(v) => ("u64", v, 0),
                 d::Scalar::Bool(v) => ("bool", v as u64, 0),
+                d::Scalar::OptIndex(v) => ("opt_index", v.unwrap_or_default(), u64::from(v.is_some())),
                 d::Scalar::Index(v) => (
                     "index",
                     u64::try_from(v).map_err(|_| {
@@ -371,18 +383,46 @@ fn signature_type(t: &d::SignatureType) -> serde_json::Value {
         }
         S::Scalar(d) => json!({"kind":"scalar","dtype":d.name()}),
         S::Index => json!({"kind":"index"}),
+        S::OptIndex => json!({"kind":"opt_index"}),
         S::Range => json!({"kind":"range"}),
         S::Tensor {
             access,
             rank,
             element,
         } => {
-            json!({"kind":"tensor","access":format!("{access:?}").to_lowercase(),"rank":rank,"element":match element {d::ElementSummary::Fixed(n)=>json!({"fixed":n}),d::ElementSummary::Parameter(n)=>json!({"parameter":n})}})
+            let access = match access {
+                d::TensorAccess::Owned => "owned",
+                d::TensorAccess::Shared => "shared",
+                d::TensorAccess::Mutable => "mutable",
+                d::TensorAccess::Host { write: false } => "host_read",
+                d::TensorAccess::Host { write: true } => "host_write",
+            };
+            let element = match element {
+                d::ElementSummary::Fixed(n) => json!({"fixed": n}),
+                d::ElementSummary::Parameter(n) => json!({"parameter": n}),
+            };
+            json!({"kind": "tensor", "access": access, "rank": rank, "element": element})
         }
     }
 }
 fn signature(f: &d::Function) -> String {
-    serde_json::json!({"name":f.name(),"parameters":f.parameters().iter().map(|(n,t)|serde_json::json!({"name":n,"type":signature_type(t)})).collect::<Vec<_>>(),"result":signature_type(f.result_type()),"elements":f.elements(),"dimensions":f.dimensions(),"numerical_subjects":f.numerical_subjects(),"scope_parameters":f.scope_parameters().iter().map(|(n,t)|serde_json::json!({"name":n,"type":signature_type(t)})).collect::<Vec<_>>()}).to_string()
+    use serde_json::json;
+    let parameters = |types: &[(String, d::SignatureType)]| {
+        types
+            .iter()
+            .map(|(name, ty)| json!({"name": name, "type": signature_type(ty)}))
+            .collect::<Vec<_>>()
+    };
+    json!({
+        "name": f.name(),
+        "parameters": parameters(f.parameters()),
+        "result": signature_type(f.result_type()),
+        "elements": f.elements(),
+        "dimensions": f.dimensions(),
+        "numerical_subjects": f.numerical_subjects(),
+        "scope_parameters": parameters(&f.scope_parameters()),
+    })
+    .to_string()
 }
 
 #[pyclass(name = "Module", frozen)]
@@ -440,15 +480,106 @@ struct Scope {
 struct Function {
     inner: d::Function,
 }
-fn options(text: &str) -> PyResult<seismic::PreparationOptions> {
+/// The compiler accepts a preparation budget and currently performs no
+/// experiments. Keep the complete request beside its actual report so both
+/// preparation paths expose precisely which controls went unused.
+#[derive(Clone, Copy)]
+struct FeedbackRequest {
+    duration: std::time::Duration,
+    seed: u64,
+    experiment_memory_bytes: u64,
+    reference_work_limit: u64,
+}
+
+impl FeedbackRequest {
+    fn parse(evaluation: &mut serde_json::Value) -> PyResult<Option<Self>> {
+        use pyo3::exceptions::PyValueError;
+        let fields = evaluation
+            .as_object_mut()
+            .ok_or_else(|| PyValueError::new_err("expected an evaluation mode"))?;
+        match fields
+            .remove("kind")
+            .as_ref()
+            .and_then(serde_json::Value::as_str)
+        {
+            Some("analytical") if fields.is_empty() => return Ok(None),
+            Some("feedback") => {}
+            _ => return Err(PyValueError::new_err("invalid evaluation mode")),
+        }
+        let duration = fields
+            .remove("search_seconds")
+            .and_then(|value| value.as_f64())
+            .and_then(|seconds| std::time::Duration::try_from_secs_f64(seconds).ok())
+            .ok_or_else(|| PyValueError::new_err("invalid search duration"))?;
+        let mut natural = |name: &str| {
+            fields
+                .remove(name)
+                .and_then(|value| value.as_u64())
+                .ok_or_else(|| {
+                    PyValueError::new_err(format!(
+                        "feedback {name} requires an unsigned 64-bit integer"
+                    ))
+                })
+        };
+        let request = Self {
+            duration,
+            seed: natural("seed")?,
+            experiment_memory_bytes: natural("experiment_memory_bytes")?,
+            reference_work_limit: natural("reference_work_limit")?,
+        };
+        if !fields.is_empty() {
+            return Err(PyValueError::new_err("unknown feedback option"));
+        }
+        Ok(Some(request))
+    }
+
+    fn start(
+        self,
+        function: &d::Function,
+        charges: &seismic::Charges,
+        elements: BTreeMap<String, seismic::Element>,
+        policy: seismic::precision::PrecisionPolicy,
+        scope: Option<&d::Scope>,
+    ) -> Result<(FeedbackSession, Kernel), d::Error> {
+        let (session, kernel) =
+            function.start_feedback(charges, elements, policy, scope, self.duration)?;
+        let report = FeedbackReport {
+            request: self,
+            actual: session.report(),
+        };
+        Ok((
+            FeedbackSession {
+                inner: Some(session),
+                last_report: report,
+            },
+            Kernel {
+                inner: Arc::new(kernel),
+                feedback: Some(report),
+            },
+        ))
+    }
+}
+
+fn config_value(text: &str) -> PyResult<serde_json::Value> {
+    serde_json::from_str(text).map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))
+}
+
+fn parse_config(
+    text: &str,
+) -> PyResult<(seismic::precision::PrecisionPolicy, Option<FeedbackRequest>)> {
+    let mut v = config_value(text)?;
+    let request = v
+        .get_mut("evaluation")
+        .ok_or_else(|| pyo3::exceptions::PyValueError::new_err("missing evaluation mode"))?;
+    let request = FeedbackRequest::parse(request)?;
+    Ok((precision_policy(&v["precision"])?, request))
+}
+fn precision_policy(p: &serde_json::Value) -> PyResult<seismic::precision::PrecisionPolicy> {
     use seismic::precision::*;
-    let v: serde_json::Value = serde_json::from_str(text)
-        .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
-    let precision = match v["precision"]["kind"].as_str().unwrap_or("exact") {
-        "exact" => PrecisionPolicy::Exact,
-        "unconstrained" => PrecisionPolicy::Unconstrained,
+    match p["kind"].as_str().unwrap_or("exact") {
+        "exact" => Ok(PrecisionPolicy::Exact),
+        "unconstrained" => Ok(PrecisionPolicy::Unconstrained),
         "bounded" => {
-            let p = &v["precision"];
             let tolerance = |p: &serde_json::Value| -> PyResult<Tolerance> {
                 let limit = |name: &str| {
                     Limit::new(p[name].as_f64().unwrap_or(0.0))
@@ -470,7 +601,7 @@ fn options(text: &str) -> PyResult<seismic::PreparationOptions> {
                 })
                 .transpose()?
                 .unwrap_or_default();
-            PrecisionPolicy::Bounded {
+            Ok(PrecisionPolicy::Bounded {
                 default: tolerance(p)?,
                 outputs,
                 inputs: BTreeMap::new(),
@@ -480,30 +611,10 @@ fn options(text: &str) -> PyResult<seismic::PreparationOptions> {
                     signed_zero: p["preserve_signed_zero"].as_bool().unwrap_or(true),
                     subnormal: p["preserve_subnormal"].as_bool().unwrap_or(true),
                 },
-            }
+            })
         }
-        _ => return Err(pyo3::exceptions::PyValueError::new_err("unknown precision")),
-    };
-    let evaluation = if v["evaluation"]["kind"] == "feedback" {
-        let e = &v["evaluation"];
-        let secs = e["search_seconds"].as_f64().unwrap_or(0.0);
-        let search_time = std::time::Duration::try_from_secs_f64(secs)
-            .map_err(|_| pyo3::exceptions::PyValueError::new_err("invalid search duration"))?;
-        seismic::EvaluationMethod::Feedback(seismic::FeedbackOptions {
-            search_time,
-            seed: e["seed"].as_u64().unwrap_or(0),
-            experiment_memory_bytes: e["experiment_memory_bytes"].as_u64().unwrap_or(268435456),
-            reference_work_limit: e["reference_work_limit"].as_u64().unwrap_or(1000000),
-            ..Default::default()
-        })
-    } else {
-        seismic::EvaluationMethod::Analytical
-    };
-    Ok(seismic::PreparationOptions {
-        precision,
-        evaluation,
-        deadline: None,
-    })
+        _ => Err(pyo3::exceptions::PyValueError::new_err("unknown precision")),
+    }
 }
 #[pymethods]
 impl Function {
@@ -550,30 +661,15 @@ impl Function {
         config: &str,
         scope: Option<&Scope>,
     ) -> PyResult<(FeedbackSession, Kernel)> {
-        let elements = elements
-            .into_iter()
-            .map(|(n, e)| Ok((n, element(&e)?)))
-            .collect::<PyResult<_>>()?;
-        let mut options = options(config)?;
-        if let Some(scope) = scope {
-            self.inner
-                .apply_scope(&mut options, &scope.inner)
-                .map_err(error)?;
-        }
+        let elements = element_bindings(elements)?;
+        let (policy, request) = parse_config(config)?;
+        let request = request.ok_or_else(|| {
+            pyo3::exceptions::PyValueError::new_err("start_feedback requires feedback options")
+        })?;
+        let scope = scope.map(|s| s.inner.clone());
         let charges = device.charges();
-        let (session, kernel) = py
-            .detach(|| self.inner.start_feedback(&charges, elements, options))
-            .map_err(error)?;
-        let last_report = report_json(session.report());
-        Ok((
-            FeedbackSession {
-                inner: Some(session),
-                last_report,
-            },
-            Kernel {
-                inner: Arc::new(kernel),
-            },
-        ))
+        py.detach(|| request.start(&self.inner, &charges, elements, policy, scope.as_ref()))
+            .map_err(error)
     }
     fn prepare(
         &self,
@@ -581,52 +677,73 @@ impl Function {
         device: &Device,
         elements: BTreeMap<String, String>,
         config: &str,
-        native: bool,
         scope: Option<&Scope>,
-        statics: BTreeMap<String, u64>,
-        params: BTreeMap<String, u64>,
     ) -> PyResult<Kernel> {
-        let elements = elements
-            .into_iter()
-            .map(|(n, e)| Ok((n, element(&e)?)))
-            .collect::<PyResult<_>>()?;
-        let mut options = options(config)?;
-        if let Some(scope) = scope {
-            self.inner
-                .apply_scope(&mut options, &scope.inner)
-                .map_err(error)?;
-        }
+        let elements = element_bindings(elements)?;
+        let (policy, request) = parse_config(config)?;
+        let scope = scope.map(|s| s.inner.clone());
+        let charges = device.charges();
+        py.detach(|| match request {
+            Some(request) => request
+                .start(&self.inner, &charges, elements, policy, scope.as_ref())
+                .map(|(_, kernel)| kernel),
+            None => self
+                .inner
+                .prepare(&charges, elements, policy, scope.as_ref())
+                .map(|kernel| Kernel {
+                    inner: Arc::new(kernel),
+                    feedback: None,
+                }),
+        })
+        .map_err(error)
+    }
+    fn prepare_native(
+        &self,
+        py: Python<'_>,
+        device: &Device,
+        elements: BTreeMap<String, String>,
+    ) -> PyResult<Kernel> {
+        let elements = element_bindings(elements)?;
         let charges = device.charges();
         let inner = py
-            .detach(|| {
-                if native {
-                    let specialization = statics.into_iter().fold(
-                        seismic::NativeSpecialization::new(),
-                        |specialization, (name, value)| specialization.with_static(name, value),
-                    );
-                    let specialization = params
-                        .into_iter()
-                        .fold(specialization, |specialization, (name, value)| {
-                            specialization.with_param(name, value)
-                        });
-                    self.inner.prepare_native(&charges, elements, specialization)
-                } else {
-                    self.inner.prepare(&charges, elements, options)
-                }
-            })
+            .detach(|| self.inner.prepare_native(&charges, elements))
             .map_err(error)?;
         Ok(Kernel {
             inner: Arc::new(inner),
+            feedback: None,
         })
     }
 }
 #[pyclass(name = "FeedbackSession")]
 struct FeedbackSession {
     inner: Option<d::FeedbackSession>,
-    last_report: String,
+    last_report: FeedbackReport,
 }
-fn report_json(r: seismic::FeedbackReport) -> String {
-    serde_json::json!({"elapsed":r.elapsed.as_secs_f64(),"attempted_points":r.attempted_points,"measured_points":r.measured_points,"prepared_candidates":r.prepared_candidates,"confirmed_points":r.confirmed_points,"native_budget_exhausted":r.native_budget_exhausted,"navigation_resource_limited":r.navigation_resource_limited,"numerical_pending_attempts":r.numerical_pending_attempts,"timing_endpoint":r.timing_endpoint()}).to_string()
+
+#[derive(Clone, Copy)]
+struct FeedbackReport {
+    request: FeedbackRequest,
+    actual: d::FeedbackReport,
+}
+
+impl FeedbackReport {
+    fn json(self) -> String {
+        let r = self.actual;
+        serde_json::json!({
+            "elapsed": r.elapsed.as_secs_f64(),
+            "budget_seconds": r.budget.as_secs_f64(),
+            "prepared_candidates": r.prepared_candidates,
+            "continuations": r.continuations,
+            "timing_endpoint": r.timing_endpoint(),
+            "seed": self.request.seed,
+            "experiment_memory_bytes": self.request.experiment_memory_bytes,
+            "reference_work_limit": self.request.reference_work_limit,
+            "evaluation": "analytical",
+            "trials": 0,
+            "search_controls_used": false,
+        })
+        .to_string()
+    }
 }
 #[pymethods]
 impl FeedbackSession {
@@ -638,14 +755,15 @@ impl FeedbackSession {
             .as_mut()
             .ok_or_else(|| pyo3::exceptions::PyValueError::new_err("feedback session is closed"))?;
         let kernel = py.detach(|| inner.continue_for(duration)).map_err(error)?;
-        self.last_report = report_json(inner.report());
+        self.last_report.actual = inner.report();
         Ok(Kernel {
             inner: Arc::new(kernel),
+            feedback: Some(self.last_report),
         })
     }
     #[getter]
     fn report(&self) -> String {
-        self.last_report.clone()
+        self.last_report.json()
     }
     fn close(&mut self) {
         self.inner.take();
@@ -654,9 +772,14 @@ impl FeedbackSession {
 #[pyclass(name = "Kernel", frozen)]
 struct Kernel {
     inner: Arc<d::Kernel>,
+    feedback: Option<FeedbackReport>,
 }
 #[pymethods]
 impl Kernel {
+    #[getter]
+    fn feedback_report(&self) -> Option<String> {
+        self.feedback.map(FeedbackReport::json)
+    }
     fn check(
         &self,
         py: Python<'_>,
@@ -669,7 +792,7 @@ impl Kernel {
             .iter()
             .map(|a| value(&a))
             .collect::<PyResult<Vec<_>>>()?;
-        let policy = options(config)?.precision;
+        let policy = precision_policy(&config_value(config)?["precision"])?;
         let report = py
             .detach(|| self.inner.check(&args, policy, memory_bytes, work_limit))
             .map_err(error)?;
@@ -816,7 +939,7 @@ fn compare(
             "comparison length mismatch",
         ));
     }
-    let mut policy = options(config)?.precision;
+    let mut policy = precision_policy(&config_value(config)?["precision"])?;
     if let seismic::precision::PrecisionPolicy::Bounded { specials, .. } = &mut policy {
         specials.signed_zero = signed_zero;
         specials.subnormal = false;
@@ -845,17 +968,17 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m.py().get_type::<pyo3::panic::PanicException>(),
     )?;
     m.add_function(wrap_pyfunction!(compare, m)?)?;
-    m.add_class::<Scope>()?;
-    m.add_class::<Workflow>()?;
-    m.add_class::<Pending>()?;
-    m.add_class::<FeedbackSession>()?;
     m.add_class::<Device>()?;
     m.add_class::<Tensor>()?;
     m.add_class::<Scalar>()?;
     m.add_class::<Move>()?;
     m.add_class::<Module>()?;
+    m.add_class::<Scope>()?;
     m.add_class::<Function>()?;
+    m.add_class::<FeedbackSession>()?;
     m.add_class::<Kernel>()?;
+    m.add_class::<Pending>()?;
+    m.add_class::<Workflow>()?;
     m.add_function(wrap_pyfunction!(devices, m)?)?;
     m.add_function(wrap_pyfunction!(device, m)?)?;
     m.add_function(wrap_pyfunction!(load, m)?)?;

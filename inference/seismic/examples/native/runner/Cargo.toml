@@ -8,6 +8,7 @@ publish = false
 
 [dependencies]
 seismic = { path = "../../../api" }
+seismic-lang = { path = "../../../lang" }
 
 [build-dependencies]
 seismic-build = { path = "../../../build" }

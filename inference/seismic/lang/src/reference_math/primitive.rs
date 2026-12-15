@@ -215,29 +215,52 @@ fn wide_divide(b: &Recipe, n: &[V], d: &[V]) -> (Wide, Wide) {
 fn multiply_words(b: &Recipe, a: V, c: V, bits: u32) -> Wide {
     wide_multiply(b, &[a], &[c], bits as usize)
 }
-/// Exact product of limb vectors, where only the low `bits` of `c` may be set.
-/// A constant multiplier contributes only its set bits.
+/// Full product of little-endian limbs, using only the low `bits` of `c`.
+/// Each radix-2^16 column accumulates one digit product, one old digit and
+/// one carry. Their maximum is (B-1)^2 + 2(B-1) = B^2-1, exactly u32::MAX.
+/// The high half therefore carries the entire overflow to the next column.
 fn wide_multiply(b: &Recipe, a: &[V], c: &[V], bits: usize) -> Wide {
     assert!(bits <= c.len() * 32);
-    let width = a.len() + c.len();
-    let mut left = a.to_vec();
-    left.resize(width, b.u(0));
-    let mut result = vec![b.u(0); width];
-    for bit in 0..bits {
-        let set = b.nonzero(b.mask(c[bit / 32], 1 << (bit % 32)));
-        let known = b.builder.borrow().constant(set);
-        if known == Some(ReferenceScalar::Bool(false)) {
+    let zero = b.u(0);
+    let left: Vec<_> = a
+        .iter()
+        .flat_map(|&x| [b.mask(x, 0xffff), b.shr(x, 16)])
+        .collect();
+    let mut digits = vec![zero; 2 * (a.len() + c.len())];
+    for j in 0..bits.div_ceil(16) {
+        let count = (bits - j * 16).min(16);
+        let word = c[j / 2];
+        let half = if j % 2 == 0 { word } else { b.shr(word, 16) };
+        let y = if j % 2 == 1 && count == 16 {
+            half
+        } else {
+            b.mask(half, (1u32 << count) - 1)
+        };
+        if y == zero {
             continue;
         }
-        let sum = wide_add(b, &result, &wide_shl_const(b, &left, bit));
-        result = if known == Some(ReferenceScalar::Bool(true)) {
-            sum
-        } else {
-            wide_select(b, set, &sum, &result)
-        };
+        let mut carry = zero;
+        for (i, &x) in left.iter().enumerate() {
+            let digit = &mut digits[i + j];
+            let mut sum = b.word(WordOp::Mul, x, y);
+            if *digit != zero {
+                sum = b.add(sum, *digit);
+            }
+            if carry != zero {
+                sum = b.add(sum, carry);
+            }
+            *digit = b.mask(sum, 0xffff);
+            carry = b.shr(sum, 16);
+        }
+        // Previous rows end strictly before this digit.
+        digits[j + left.len()] = carry;
     }
-    result
+    digits
+        .chunks_exact(2)
+        .map(|pair| b.union(pair[0], b.shl(pair[1], 16)))
+        .collect()
 }
+
 fn signed_add(b: &Recipe, a: &[V], sa: V, c: &[V], sc: V) -> (Wide, V) {
     let same = b.not(b.or(b.and(sa, b.not(sc)), b.and(b.not(sa), sc)));
     let less = wide_lt(b, a, c);
@@ -648,13 +671,13 @@ fn square_root(b: &Recipe, a: V) -> V {
     );
     let result = b.select(b.or(x.zero, x.infinity), x.bits, rounded);
     let invalid = b.or(x.nan, b.and(x.sign, b.not(x.zero)));
-    b.typed(canonical(b, invalid, result, f), dtype)
+    b.rounded(b.typed(canonical(b, invalid, result, f), dtype), RoundedF32::Sqrt, &[a])
 }
 /// `rsqrt(x)` is `1 / sqrt(x)` in the operand dtype: two roundings.
 fn reciprocal_square_root(b: &Recipe, a: V) -> V {
     let f = Format::of(a.ty);
     let one = b.typed(b.u((f.bias() as u32) << f.fraction), a.ty);
-    float_divide(b, one, square_root(b, a), false)
+    binary(b, SourceBinary::Div, one, square_root(b, a))
 }
 
 // floor((2/pi) * 2^256), little-endian 32-bit limbs.
@@ -913,9 +936,8 @@ fn integer_binary(b: &Recipe, op: SourceBinary, a: V, c: V) -> V {
     let x = b.bits(a);
     let word = x.ty;
     let width = word_bits(word);
-    // A shift count of another integer dtype keeps its value; a negative I32
-    // count is a huge word and fails like any other count out of range.
-    let y = b.resize(b.bits(c), word);
+    let rhs = b.bits(c);
+    let y = b.resize(rhs, word);
     // Products and quotients run on 32-bit limbs; a U64 word has two.
     let limbs = |v: V| if word == DType::U64 { b.limbs(v).to_vec() } else { vec![v] };
     let joined = |v: &[V]| if word == DType::U64 { b.joined([v[0], v[1]]) } else { v[0] };
@@ -963,7 +985,9 @@ fn integer_binary(b: &Recipe, op: SourceBinary, a: V, c: V) -> V {
             }
         }
         SourceBinary::Shl | SourceBinary::Shr => {
-            let valid = b.lt(y, b.k(word, u64::from(width)));
+            // Test the full original count before resizing to the shifted word.
+            // Negative signed counts have their high bit set and also fail.
+            let valid = b.lt(rhs, b.k(rhs.ty, u64::from(width)));
             b.fail_if(b.not(valid), ScalarFailure::ShiftCount);
             let count = b.select(valid, y, b.k(word, 0));
             if op == SourceBinary::Shl {
@@ -1016,10 +1040,10 @@ pub(super) fn binary(b: &Recipe, op: SourceBinary, a: V, c: V) -> V {
         return integer_binary(b, op, a, c);
     }
     match op {
-        SourceBinary::Add => float_add(b, a, c, false),
-        SourceBinary::Sub => float_add(b, a, c, true),
-        SourceBinary::Mul => float_multiply(b, a, c, None),
-        SourceBinary::Div => float_divide(b, a, c, false),
+        SourceBinary::Add => b.rounded(float_add(b, a, c, false), RoundedF32::Add, &[a, c]),
+        SourceBinary::Sub => b.rounded(float_add(b, a, c, true), RoundedF32::Sub, &[a, c]),
+        SourceBinary::Mul => b.rounded(float_multiply(b, a, c, None), RoundedF32::Mul, &[a, c]),
+        SourceBinary::Div => b.rounded(float_divide(b, a, c, false), RoundedF32::Div, &[a, c]),
         SourceBinary::Rem => float_divide(b, a, c, true),
         _ => panic!("non-floating operation"),
     }
@@ -1207,7 +1231,7 @@ pub(super) fn operation(b: &Recipe, op: ScalarOp, args: &[V]) -> V {
                 MathOp::Rint => round_integral(b, args[0]),
                 MathOp::Min => minmax(b, args[0], args[1], false),
                 MathOp::Max => minmax(b, args[0], args[1], true),
-                MathOp::Fma => float_multiply(b, args[0], args[1], Some(args[2])),
+                MathOp::Fma => b.rounded(float_multiply(b, args[0], args[1], Some(args[2])), RoundedF32::Fma, args),
                 MathOp::Sqrt => square_root(b, args[0]),
                 MathOp::Rsqrt => reciprocal_square_root(b, args[0]),
                 _ => transcendental(b, op, args[0]),
@@ -1269,4 +1293,67 @@ pub(super) fn integer_to_float(dtype: DType, value: &BigInt) -> ReferenceScalar 
     let bits = pack(&b, &words, b.u(0), b.boolean(negative), f);
     let output = b.typed(bits, dtype);
     evaluate(&b.finish(output), &[]).unwrap()
+}
+
+#[test]
+fn wide_multiply_matches_biguint_across_carries_and_partial_digits() {
+    for (m, n, bits) in [
+        (1usize, 1usize, 0usize),
+        (1, 1, 1),
+        (1, 1, 8),  // BF16 significand
+        (1, 1, 11), // F16 significand
+        (1, 1, 16),
+        (1, 1, 24), // F32 significand
+        (1, 1, 32),
+        (2, 1, 31),
+        (1, 2, 33),
+        (2, 2, 48),
+        (2, 2, 53),
+        (2, 2, 63),
+        (2, 2, 64), // fixed-point polynomial
+        (8, 1, 24), // Payne-Hanek argument reduction
+        (3, 4, 113),
+    ] {
+        let b = Recipe::default();
+        let inputs: Vec<_> = (0..m + n).map(|i| b.input(i as u32, U32_TY)).collect();
+        let outputs = wide_multiply(&b, &inputs[..m], &inputs[m..], bits);
+        let mut recipe = b.finish(outputs[0]);
+        // Size must scale with digit pairs, even for arbitrary dynamic inputs.
+        let products = recipe.nodes().iter().filter(|node| {
+            matches!(node, ReferenceNode::Word { op: WordOp::Mul, .. })
+        }).count();
+        assert_eq!(products, 2 * m * bits.div_ceil(16));
+
+        let mask = (BigUint::from(1u32) << bits) - 1u32;
+        let mut check = |limbs: Vec<u32>| {
+            let a = BigUint::new(limbs[..m].to_vec());
+            let c = BigUint::new(limbs[m..].to_vec());
+            let mut expected = (a * (c & &mask)).to_u32_digits();
+            expected.resize(m + n, 0);
+            let args: Vec<_> = limbs.iter().copied().map(ReferenceScalar::U32).collect();
+            for (i, &output) in outputs.iter().enumerate() {
+                recipe.output = output;
+                assert_eq!(
+                    evaluate(&recipe, &args).unwrap(),
+                    ReferenceScalar::U32(expected[i]),
+                    "word {i}, low {bits} multiplier bits, operands {limbs:x?}"
+                );
+            }
+        };
+        check(vec![0; m + n]);
+        check(vec![u32::MAX; m + n]);
+        for shift in [0, 1, 15, 16, 17, 31] {
+            check(vec![1 << shift; m + n]);
+            check(vec![u32::MAX >> shift; m + n]);
+        }
+        let mut x = 0x7a91_59f3u32;
+        for _ in 0..16 {
+            check((0..m + n).map(|_| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                x
+            }).collect());
+        }
+    }
 }

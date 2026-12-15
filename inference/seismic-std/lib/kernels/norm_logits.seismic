@@ -1,11 +1,16 @@
-# The final norm folded into the readout: one activation row, RMS-normalized on the fly,
-# against the packed readout matrix, kept in f32 for sampling.
-fn norm_logits[N, K](x: &tensor[1, K] bf16, nw: &tensor[1, K] bf16, w: &tensor[N, K] q4g64, eps: f32, result: &mut tensor[1, N] f32):
-    parallel for cols in 0..N:
-        let mut acc = f32(0.0)
-        let xf = f32(x[0])
-        let ss = reduce(xf * xf, 0, sum)
-        for k in 0..K:
-            let a = f32(x[0, k]) * f32(nw[0, k])
-            acc = fma(a, f32(w[cols, k]), acc)
-        result[0, cols] = acc * rsqrt(ss / f32(K) + eps)
+fn norm_logits<dim N, dim K>(
+    x: &[1, K] bf16, nw: &[1, K] bf16, w: &[N, K] q4g64, eps: f32,
+    result: &mut [1, N] f32,
+) {
+    // Fold the norm weights into the input but apply inverse RMS after the dot.
+    let ss: f32 = reduce(Sum) for k in 0..K {
+        let value = f32(x[0, k]);
+        value * value
+    };
+    let inv = rsqrt(ss / f32(K) + eps);
+    let scaled: [K] f32 = par for k in 0..K { f32(x[0, k]) * f32(nw[0, k]) };
+    par for col in 0..N {
+        let acc: f32 = contract for k in 0..K { (scaled[k], w[col, k]) };
+        result[0, col] = acc * inv;
+    }
+}

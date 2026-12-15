@@ -4,14 +4,28 @@
 //! typed ids, never strings. The registry is static and sealed: every id is
 //! valid for the lifetime of the process, and lookups by name exist only at
 //! the source-checking and target-profiling boundaries.
-//!
-//! W1 owns the interning over the existing `intrinsics` and `repr` tables.
 
+pub use crate::backend::BackendName;
+pub use crate::capabilities::{
+    CapabilityInfo, IntrinsicArgument, IntrinsicDenotation, IntrinsicEffects, IntrinsicExecution,
+    IntrinsicNumerics, IntrinsicParticipation, IntrinsicResultAxis, IntrinsicResultType,
+    IntrinsicSignature, IntrinsicUniformity, OperandCategory, OperandElement, capabilities,
+    capability, capability_info, intrinsic_denotation, intrinsic_overloads, intrinsic_signature,
+    intrinsics, resolve_intrinsic,
+};
 pub use crate::external_tables::RepackTable;
-use crate::external_tables::{DigitCodes, TQ1_DIGITS};
-use crate::ids::{CapabilityId, IntrinsicId, RepresentationConversionId, RepresentationId};
+use crate::ids::{RepresentationConversionId, RepresentationId};
+pub use crate::narrow_float::{bf16_round, f16_bits, f16_round, f16_to_f32};
+pub use crate::record_table::{
+    RECORD_TABLE_ENTRY_BYTES, RESIDENT_BARRIER_BYTES, RESIDENT_GIVE_UP_BYTE, chunk_entries,
+    record_table, record_table_bytes, record_table_entry,
+};
+pub use crate::test_device::{
+    TEST_SETUP_CHECKED, TEST_SETUP_UNCHECKED, TestDevice, record_test_asked,
+    record_test_selected_none, requested_test_backend, test_device_reached, test_setup_only,
+};
 use crate::types::DType;
-use magnitude_ggml::Encoding;
+pub use magnitude_ggml::Encoding;
 
 pub use crate::repr::{
     BiasKind, CodeInterpretation, CodeKind, CodingAxes, CoefficientKind, DecodeAxes,
@@ -27,492 +41,12 @@ pub mod profile {
     pub use crate::repr::{Bias, Domain, Local, LocalScale, Profile, Upper, ValueMap};
 }
 
-/// Backends are a closed set.
-#[derive(
-    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
-)]
-pub enum BackendName {
-    Cpu,
-    Metal,
-    Cuda,
-    /// Native-only: authored `native … for vulkan` implementations run on it;
-    /// it has no compiler target, capabilities or intrinsics.
-    Vulkan,
-}
-
-impl BackendName {
-    pub const ALL: [BackendName; 4] = [
-        BackendName::Cpu,
-        BackendName::Metal,
-        BackendName::Cuda,
-        BackendName::Vulkan,
-    ];
-
-    pub fn parse(name: &str) -> Option<BackendName> {
-        match name {
-            "cpu" => Some(BackendName::Cpu),
-            "metal" => Some(BackendName::Metal),
-            "cuda" => Some(BackendName::Cuda),
-            "vulkan" => Some(BackendName::Vulkan),
-            _ => None,
-        }
-    }
-
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            BackendName::Cpu => "cpu",
-            BackendName::Metal => "metal",
-            BackendName::Cuda => "cuda",
-            BackendName::Vulkan => "vulkan",
-        }
-    }
-
-    /// The row layout this backend's native kernels read resident packed
-    /// weights in: Metal `rows32`, CUDA `mma16`, Vulkan `rows16`, the CPU
-    /// `rows8`.
-    pub const fn resident_layout(self) -> Layout {
-        match self {
-            BackendName::Cpu => Layout::Rows8,
-            BackendName::Metal => Layout::Rows32,
-            BackendName::Cuda => Layout::Mma16,
-            BackendName::Vulkan => Layout::Rows16,
-        }
-    }
-
-    /// The dialect of the backend's native sources; `None` for the CPU,
-    /// whose native implementations are Rust.
-    pub const fn source_dialect(self) -> Option<SourceDialect> {
-        match self {
-            BackendName::Cpu => None,
-            BackendName::Metal => Some(SourceDialect::Metal),
-            BackendName::Cuda => Some(SourceDialect::Cuda),
-            BackendName::Vulkan => Some(SourceDialect::Vulkan),
-        }
-    }
-
-    /// Whether preparing a specialization of a native implementation forms
-    /// a program on the device: the backend's toolchain compiles the source
-    /// rendered at the specialization ([`Self::source_dialect`]) into a
-    /// pipeline or module, which the load waits for and the device holds.
-    /// The CPU's implementations are Rust compiled into the embedding crate,
-    /// so preparing a further specialization of one compiles nothing: a
-    /// load waits for nothing more and the device holds nothing more.
-    pub const fn specializations_form_programs(self) -> bool {
-        self.source_dialect().is_some()
-    }
-
-    /// Whether the backend is a compiler target for planned code (portable
-    /// bodies and `lower … for` bodies). A native-only backend runs only
-    /// authored `native` implementations.
-    pub const fn compiles_planned_code(self) -> bool {
-        match self {
-            BackendName::Cpu | BackendName::Metal | BackendName::Cuda => true,
-            BackendName::Vulkan => false,
-        }
-    }
-
-    /// Whether its runtime encodes each run's launches on the host, so a
-    /// launch can be left out by a word the host reads then (`launch …
-    /// if (w)`, `unless (w)`). CUDA and Vulkan replay the graph of the
-    /// launches a submission encodes, keyed by them.
-    pub const fn encodes_runs(self) -> bool {
-        match self {
-            BackendName::Metal | BackendName::Cuda | BackendName::Vulkan => true,
-            BackendName::Cpu => false,
-        }
-    }
-
-    /// Whether the backend's devices see the host's writes while work runs,
-    /// so a call that parks (an awaited port, `&await`) waits inside its
-    /// kernel, which spins on the awaited words. Where they do not, the
-    /// runtime parks the call at a submission boundary: the work before it
-    /// ends its submission and signals the host, and the call's submission
-    /// waits for the host's answer (`NativeGraphDraft::enqueue`). A Vulkan
-    /// device's running work neither sees a host write nor makes its own
-    /// visible to the host before it ends (the Vulkan spec has no host domain
-    /// operation within a submission; measured on GB10, and on an RTX 3090
-    /// outside its BAR).
-    pub const fn parks_in_kernels(self) -> bool {
-        match self {
-            BackendName::Cpu | BackendName::Metal | BackendName::Cuda => true,
-            BackendName::Vulkan => false,
-        }
-    }
-
-    /// Whether the backend's plain device loads read what the host last
-    /// wrote of the records a record parameter binds (`records`), which the
-    /// host lands while work that reads them runs (a bank's records, a
-    /// tier's, a conveyor's). Where they do not, the generated prefix marks
-    /// each record parameter host-written (`<PORT>_HOST_WRITTEN`), and the
-    /// backend's native library reads a host-written port's records with
-    /// loads that do. Metal's plain loads return stale bytes of a record the
-    /// host rewrites and the device reads again within one command buffer,
-    /// which neither a system-scope fence nor a kernel boundary prevents;
-    /// `volatile coherent(system)` loads are exact, at 8% of a whole
-    /// `routed_down` launch on an M4 Pro, which a launch that runs while
-    /// nothing lands in its records avoids. A CUDA device whose
-    /// memory is the host's (GB10) is coherent with the host's writes, as
-    /// measured on that device, and a Vulkan device reads a host write only
-    /// across a submission boundary, where a call that waits for one parks
-    /// (`parks_in_kernels`), so their plain loads do. The CPU's loads are the
-    /// host's.
-    pub const fn plain_loads_read_host_writes(self) -> bool {
-        match self {
-            BackendName::Cpu | BackendName::Cuda | BackendName::Vulkan => true,
-            BackendName::Metal => false,
-        }
-    }
-
-    /// Whether a recorded graph is updated to another run's storage in
-    /// queue order beside its launches in flight, so one graph serves every
-    /// run of its shape: Vulkan rewrites argument blocks on the queue, and a
-    /// Metal schedule binds nothing. CUDA sets a graph's parameters on the
-    /// host, which waits behind its launches in flight, so a CUDA graph is
-    /// updated only once idle and every run in flight keeps its own.
-    pub const fn graphs_update_in_flight(self) -> bool {
-        match self {
-            BackendName::Cuda => false,
-            BackendName::Cpu | BackendName::Metal | BackendName::Vulkan => true,
-        }
-    }
-
-    /// Whether the backend can run fill/transfer work beside compute on a
-    /// distinct device queue (`NativeQueue::Fill` / `TransferQueue`), so fill
-    /// DMA overlaps compute. CUDA always runs fills on a second native stream.
-    /// Vulkan runs fill/transfer DMA on its second queue (`side_family`) when
-    /// the device exposes one (`Executor::has_side_queue`); single-queue Vulkan
-    /// devices have none. Metal has none yet, and the CPU completes on submit.
-    pub const fn fills_beside_compute(self) -> bool {
-        match self {
-            BackendName::Cuda | BackendName::Vulkan => true,
-            BackendName::Cpu | BackendName::Metal => false,
-        }
-    }
-
-    /// Whether the backend supports asynchronous Copy-Engine tier DMA landing
-    /// (`DecodeFront -> DMA -> DecodeBack` via `routed_stage_host` +
-    /// `DecodeReactor` + `TransferQueue`) and protocol-ordered concurrent
-    /// transfer/compute access on lent bank allocations.
-    pub const fn supports_async_tier_dma(self) -> bool {
-        match self {
-            BackendName::Cuda | BackendName::Vulkan => true,
-            BackendName::Cpu | BackendName::Metal => false,
-        }
-    }
-
-    /// Whether the backend supports chunked routed-experts prefill (`pass_chunk_div`)
-    /// to bound per-pass activation and staging VRAM on tight devices.
-    pub const fn supports_prefill_chunk_div(self) -> bool {
-        match self {
-            BackendName::Cuda => true,
-            BackendName::Cpu | BackendName::Metal | BackendName::Vulkan => false,
-        }
-    }
-
-    /// Whether a sampled graph run stamps the device's time at its plan's
-    /// marks (`NativeSpans`): CUDA with events and Vulkan with timestamps.
-    /// Metal and the CPU have no span timing.
-    pub const fn times_spans(self) -> bool {
-        match self {
-            BackendName::Cuda | BackendName::Vulkan => true,
-            BackendName::Cpu | BackendName::Metal => false,
-        }
-    }
-
-    /// Whether the backend runs a resident launch (`launch K resident
-    /// (BARRIER)`): every threadgroup of its grid on the device at once, so
-    /// they may wait for one another at grid barriers. Metal sizes the grid
-    /// from the formed pipeline and the device's cores (`RESIDENT`), and
-    /// every barrier wait is bounded: nothing guarantees co-residency, so a
-    /// give-up fails the submission instead of hanging it. CUDA would take a
-    /// cooperative launch, which no runtime path issues yet; Vulkan has
-    /// neither an occupancy query nor a cooperative launch; the CPU runs
-    /// groups as tasks a worker finishes one at a time.
-    pub const fn resident_launches(self) -> bool {
-        matches!(self, BackendName::Metal)
-    }
-
-    /// Whether a native implementation dispatches a block of its launches
-    /// more than once (`repeat`): its runtime's encoder replays the block.
-    pub const fn repeats_launches(self) -> bool {
-        match self {
-            BackendName::Metal | BackendName::Vulkan => true,
-            BackendName::Cpu | BackendName::Cuda => false,
-        }
-    }
-
-    /// Whether a launch with a written grid (`grid (w)`) is authored as the
-    /// body of one block ([`written_grid_block`]), which the runtime's
-    /// generated kernel runs over the grid's blocks: CUDA has no indirect
-    /// launch. Elsewhere the launch is the kernel, dispatched indirectly.
-    pub const fn authors_written_grid_blocks(self) -> bool {
-        match self {
-            BackendName::Cuda => true,
-            BackendName::Cpu | BackendName::Metal | BackendName::Vulkan => false,
-        }
-    }
-}
-
-/// The bytes of a resident launch's barrier, at the start of its `sync`
-/// scratch buffer: four words, arrivals, departures, the give-up word and
-/// a pad (`seismic_grid` in the runtime's `native/metal_resident.h`).
-pub const RESIDENT_BARRIER_BYTES: u64 = 16;
-
-/// The byte of a resident barrier's give-up word, which the runtime reads
-/// once the work completes (`NativeSubmission::wait`).
-pub const RESIDENT_GIVE_UP_BYTE: u64 = 8;
-
-/// The bytes of one entry of a record table: the 8-byte device address of
-/// its record. A native implementation reaches a record port's tensor
-/// (`records`) a record at a time through such a table, on every backend:
-/// its runtime binds the port as the table, entry `i` the little-endian
-/// address of record `i`'s first byte (the slab table's format, a U32
-/// `[records, 2]` of address pairs, low word first), and the record's
-/// values are rows 0.. from there. No kernel reads a record port's records
-/// as one contiguous range, so each record may lie anywhere.
-pub const RECORD_TABLE_ENTRY_BYTES: u64 = 8;
-
-/// The bytes of a record table of `records` entries, one device address a
-/// record; `None` past the bytes a `u64` counts.
-pub const fn record_table_bytes(records: u64) -> Option<u64> {
-    records.checked_mul(RECORD_TABLE_ENTRY_BYTES)
-}
-
-/// Where entry `index` of a formed record table lies, in bytes from its
-/// first: an entry of a table whose bytes [`record_table_bytes`] counted,
-/// so it lies within them.
-pub const fn record_table_entry(index: u64) -> u64 {
-    index * RECORD_TABLE_ENTRY_BYTES
-}
-
-/// The bytes of a record table whose entries are `addresses` in turn, each
-/// a record's device address, little-endian.
-pub fn record_table(addresses: impl IntoIterator<Item = u64>) -> Vec<u8> {
-    addresses
-        .into_iter()
-        .flat_map(u64::to_le_bytes)
-        .collect()
-}
-
-/// The table entries of chunk `index` of `granule` bytes, at device address
-/// `address`, in a reservation of `records` records of `record` bytes: its
-/// first record, and the table bytes of its records' addresses, each
-/// record's within the chunk (the last chunk may hold fewer).
-pub fn chunk_entries(index: u64, granule: u64, record: u64, records: u64, address: u64) -> (u64, Vec<u8>) {
-    let per = granule / record;
-    let start = (index * per).min(records);
-    let end = ((index + 1) * per).min(records);
-    (start, record_table((start..end).map(|entry| address + (entry - index * per) * record)))
-}
-
-/// The function a written-grid launch `kernel` is authored as where its
-/// backend authors written grids as blocks
-/// ([`BackendName::authors_written_grid_blocks`]): the body of one block.
-pub fn written_grid_block(kernel: &str) -> String {
-    format!("{kernel}_block")
-}
-
-/// The source dialect of a backend's native implementations: the sources a
-/// build validates against their ABI and the runtime renders a prefix for
-/// (MSL, CUDA C++, GLSL). A CPU native implementation is Rust compiled into
-/// the embedding crate, so it has none ([`BackendName::source_dialect`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum SourceDialect {
-    Metal,
-    Cuda,
-    Vulkan,
-}
-
 /// Revision of the whole registry. Any semantic change to a primitive,
 /// capability, intrinsic, or representation changes this string, and with it
 /// every cache identity. Registering a new entry changes no other entry's
 /// meaning nor its identity (`ids::registry_id`, keyed by what names it), so
 /// it changes no revision.
 pub const REGISTRY_REVISION: &str = "seismic-registry-v17";
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CapabilityInfo {
-    pub id: CapabilityId,
-    pub backend: BackendName,
-    /// Namespace name within the backend (`matrix`, `subgroup`).
-    pub name: &'static str,
-}
-
-/// Exact typed signature of one intrinsic, as the kernel builder accepts it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct IntrinsicSignature {
-    pub id: IntrinsicId,
-    pub capability: CapabilityId,
-    pub name: &'static str,
-    pub arguments: Vec<IntrinsicArgument>,
-    pub result: IntrinsicResultType,
-    pub execution: IntrinsicExecution,
-    pub effects: IntrinsicEffects,
-    pub numerical: IntrinsicNumerics,
-}
-
-/// The logical iteration domain in which an intrinsic executes. Physical
-/// workgroup/tile geometry remains a compiler decision.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum IntrinsicExecution {
-    /// Executes inside a source-authored `parallel for` domain. Lane and
-    /// subgroup identities have meaning only in that enclosing domain.
-    WithinEnclosingParallel,
-    /// Defines a whole-tensor collective. `result` selects the tensor result
-    /// whose axes are the logical iteration domain.
-    WholeTensor { result: u8 },
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct IntrinsicArgument {
-    pub name: &'static str,
-    pub category: OperandCategory,
-}
-
-/// Operand categories the kernel builder distinguishes (§7.1).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum OperandCategory {
-    Scalar(DType),
-    /// A readable tensor place of a given representation and rank.
-    Readable {
-        representation: RepresentationId,
-        rank: u32,
-    },
-    /// A writable tensor place.
-    Writable {
-        representation: RepresentationId,
-        rank: u32,
-    },
-    /// A backend-opaque value produced by another intrinsic of the same
-    /// capability.
-    Opaque {
-        capability: CapabilityId,
-        name: &'static str,
-    },
-    /// A compile-time constant.
-    Constant(DType),
-}
-
-impl OperandCategory {
-    fn admits(&self, operand: &OperandElement) -> bool {
-        match (self, operand) {
-            (OperandCategory::Scalar(dtype), OperandElement::Scalar(actual)) => dtype == actual,
-            (
-                OperandCategory::Readable {
-                    representation,
-                    rank,
-                },
-                OperandElement::Tensor {
-                    representation: actual,
-                    rank: actual_rank,
-                },
-            ) => representation == actual && rank == actual_rank,
-            (OperandCategory::Scalar(_), OperandElement::Tensor { .. })
-            | (OperandCategory::Readable { .. }, OperandElement::Scalar(_)) => false,
-            (
-                OperandCategory::Writable { .. }
-                | OperandCategory::Opaque { .. }
-                | OperandCategory::Constant(_),
-                _,
-            ) => unreachable!("intrinsic rows declare only scalar and readable operands"),
-        }
-    }
-}
-
-/// One result axis projected from an actual tensor argument. The ordered
-/// projections define result rank as well as geometry.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct IntrinsicResultAxis {
-    pub argument: u32,
-    pub axis: u32,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum IntrinsicResultType {
-    Void,
-    Scalar(DType),
-    Owned {
-        representation: RepresentationId,
-        axes: &'static [IntrinsicResultAxis],
-    },
-    Opaque {
-        capability: CapabilityId,
-        name: &'static str,
-    },
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Default)]
-pub struct IntrinsicEffects {
-    /// Indices of `Writable` arguments the intrinsic writes.
-    pub writes: Vec<u32>,
-    /// Which execution cohort must participate together. This owns tail
-    /// legality; backends may not infer masked-lane semantics for a full
-    /// subgroup/workgroup intrinsic.
-    pub participation: IntrinsicParticipation,
-    /// Strongest execution scope at which every result is guaranteed equal.
-    /// This is a semantic property of the intrinsic, not an emitter guess.
-    pub result_uniformity: IntrinsicUniformity,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum IntrinsicParticipation {
-    #[default]
-    Independent,
-    FullSubgroup,
-    FullWorkgroup,
-    /// A full workgroup of exactly this many participants. A placement fact
-    /// like `FullWorkgroup`; the size is consumed by physical construction.
-    FixedWorkgroup(u32),
-}
-
-/// Language meaning of one intrinsic row.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum IntrinsicDenotation {
-    /// Lane index within the cohort of the enclosing parallel loop.
-    ParticipantIndex,
-    /// Value of the named cohort member.
-    Exchange,
-    /// Fold over the cohort; association unspecified for `Sum`, exact for
-    /// `Max`/`Min`.
-    CohortFold { op: crate::intrinsics::ReduceOp },
-    /// `out[i, j] = (acc[i, j] +) sum_k a[i, k] * b[k, j]`, association
-    /// unspecified.
-    MatrixProduct { accumulate: bool },
-}
-
-/// The element category of one actual intrinsic operand, as overload
-/// resolution compares it against a row's `OperandCategory`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum OperandElement {
-    Scalar(DType),
-    Tensor {
-        representation: RepresentationId,
-        rank: u32,
-    },
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum IntrinsicUniformity {
-    Workgroup,
-    Subgroup,
-    #[default]
-    Varying,
-}
-
-/// Exact numerical contract of one intrinsic (§9.2). `Unknown` intrinsics
-/// are selectable only under an unconstrained policy.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum IntrinsicNumerics {
-    Exact,
-    /// Association topology of a reduction or matrix accumulation.
-    Reassociated {
-        accumulator: DType,
-    },
-    Approximate {
-        ulps: u32,
-    },
-    Unknown,
-}
 
 /// The byte arrangement of a packed representation (spec S1). A packed
 /// tensor's storage type is the pair (representation, layout): the
@@ -544,7 +78,7 @@ pub enum IntrinsicNumerics {
 ///   one after another, each row's bytes contiguous as in `Rows16`, because
 ///   every consumer reads coefficients a row at a time.
 ///   The Metal resident layout (`inference/docs/kernels/lane-order.md`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize)]
 pub enum Layout {
     Packet,
     Rows16,
@@ -726,6 +260,399 @@ impl RepresentationInfo {
             PlaneEncoding::SignedLocal { .. } => None,
         }
     }
+
+    /// Derive the physical two-plane SoA layout and scalar encode/decode
+    /// projection for a writable packed multi-plane representation (such as KV
+    /// cache representations declared in `seismic-std/lib/reprs/kv_affine.seismic`).
+    ///
+    /// Derived purely from the representation's declared `access`, `group`,
+    /// `planes` (regardless of declaration order), element bit-widths, and
+    /// coefficient dtypes — never by representation name.
+    /// Returns `None` for dense, external, row-tiled, or read-only single-buffer
+    /// weight packet representations.
+    pub fn multi_plane_projection(&self) -> Option<MultiPlaneReprProjection> {
+        if self.access != RepresentationAccess::ReadWrite {
+            return None;
+        }
+        let RepresentationKind::Packed(packet) = &self.kind else {
+            return None;
+        };
+        MultiPlaneReprProjection::from_packet(packet, self.decoded, true)
+    }
+}
+
+/// Rounding mode used when quantizing floating-point values into packed codes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum QuantRoundingMode {
+    /// IEEE 754 round-to-nearest-even (`rint`), clamped to `[0, max_code]`.
+    NearestEven,
+}
+
+/// Single-owner physical layout and scalar encode/decode projection derived
+/// directly from a packed multi-plane representation's declared `group` and
+/// `plane` schema (zero representation-name matching and zero assumed plane
+/// order).
+///
+/// Projects one logical tensor `[prefix..., N]` (where `N % group == 0`) into
+/// two dense physical SoA views:
+/// - **codes plane**: `[prefix..., N / elems_per_word]` of `word_dtype` (`u32`),
+///   packing `elems_per_word = 32 / code_bits` unsigned `code_bits`-bit codes
+///   in little-endian lane order per word.
+/// - **coeffs plane**: `[prefix..., (N / group) * coeffs_per_group]` of
+///   `coeff_dtype`, storing per-group coefficients at their declared slot
+///   offsets (`scale_slot`, optional `bias_slot`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct MultiPlaneReprProjection {
+    /// Logical elements per quantization group (positive power of two, divisible by `elems_per_word`).
+    pub group: u32,
+    /// Bit width of each unsigned quantized code (power of two dividing 32, e.g. 4 or 8).
+    pub code_bits: u32,
+    /// Maximum representable unsigned code (`(1 << code_bits) - 1`).
+    pub max_code: u32,
+    /// Storage word dtype for the packed codes plane (`DType::U32`).
+    pub word_dtype: DType,
+    /// Logical elements packed into each `word_dtype` word (`32 / code_bits`).
+    pub elems_per_word: u32,
+    /// Packed code words per quantization group (`group / elems_per_word`).
+    pub words_per_group: u32,
+    /// Dense floating-point scalar dtype of the grouped coefficient plane.
+    pub coeff_dtype: DType,
+    /// Number of dense coefficient scalars stored per group (e.g. 2 for scale + bias).
+    pub coeffs_per_group: u32,
+    /// Slot index of the group scale within each group's coefficient record (`0..coeffs_per_group`).
+    pub scale_slot: u32,
+    /// Optional slot index of the group bias/zero-point within each group's coefficient record.
+    pub bias_slot: Option<u32>,
+    /// Decoded scalar dtype produced by `decode` (e.g. `DType::F32`).
+    pub decoded_dtype: DType,
+    /// Rounding mode for quantization encode.
+    pub rounding: QuantRoundingMode,
+    /// Whether the representation admits canonical logical writes (`encode`).
+    pub writable: bool,
+}
+
+impl MultiPlaneReprProjection {
+    /// Derive a typed multi-plane projection from a [`PackedPacketLayout`]
+    /// without assuming plane declaration order.
+    pub fn from_packet(
+        packet: &PackedPacketLayout,
+        decoded_dtype: DType,
+        writable: bool,
+    ) -> Option<Self> {
+        if packet.group == 0 || !packet.group.is_power_of_two() {
+            return None;
+        }
+        let mut code_bits: Option<u32> = None;
+        let mut coeff_dtype: Option<DType> = None;
+        let mut scale_slot: Option<u32> = None;
+        let mut bias_slot: Option<u32> = None;
+        let mut coeff_count: u32 = 0;
+
+        for plane in &packet.planes {
+            match &plane.encoding {
+                PlaneEncoding::Packed {
+                    bits,
+                    interpretation: CodeInterpretation::Unsigned,
+                } => {
+                    let entries_per_packet = (plane.group > 0 && packet.group % plane.group == 0)
+                        .then(|| plane.fields.checked_mul(packet.group / plane.group))
+                        .flatten();
+                    if code_bits.is_some() || entries_per_packet != Some(packet.group) {
+                        return None;
+                    }
+                    code_bits = Some(*bits);
+                }
+                PlaneEncoding::Dense(dt) => {
+                    if !dt.is_float() || plane.group != packet.group || plane.fields != 1 {
+                        return None;
+                    }
+                    match coeff_dtype {
+                        None => coeff_dtype = Some(*dt),
+                        Some(prev) if prev == *dt => {}
+                        Some(_) => return None,
+                    }
+                    let slot = coeff_count;
+                    match plane.name {
+                        "scale" => {
+                            if scale_slot.replace(slot).is_some() {
+                                return None;
+                            }
+                        }
+                        "bias" | "zero" => {
+                            if bias_slot.replace(slot).is_some() {
+                                return None;
+                            }
+                        }
+                        _ => return None,
+                    }
+                    coeff_count += 1;
+                }
+                _ => return None,
+            }
+        }
+
+        let code_bits = code_bits?;
+        if code_bits == 0 || code_bits > 32 || !code_bits.is_power_of_two() {
+            return None;
+        }
+        let elems_per_word = 32 / code_bits;
+        if packet.group % elems_per_word != 0 {
+            return None;
+        }
+        let words_per_group = packet.group / elems_per_word;
+        let max_code = if code_bits == 32 {
+            u32::MAX
+        } else {
+            (1u32 << code_bits) - 1
+        };
+        let coeff_dtype = coeff_dtype?;
+        let scale_slot = scale_slot?;
+
+        Some(Self {
+            group: packet.group,
+            code_bits,
+            max_code,
+            word_dtype: DType::U32,
+            elems_per_word,
+            words_per_group,
+            coeff_dtype,
+            coeffs_per_group: coeff_count,
+            scale_slot,
+            bias_slot,
+            decoded_dtype,
+            rounding: QuantRoundingMode::NearestEven,
+            writable,
+        })
+    }
+
+    /// Bytes per packed code word in the codes plane.
+    pub const fn word_bytes(&self) -> u32 {
+        self.word_dtype.bytes()
+    }
+
+    /// Bytes per scalar coefficient in the coeffs plane.
+    pub const fn coeff_bytes(&self) -> u32 {
+        self.coeff_dtype.bytes()
+    }
+
+    /// Validate that a logical trailing axis extent is divisible by `group`.
+    pub fn validate_logical_last_extent(&self, logical_last: u64) -> Result<(), String> {
+        let g = u64::from(self.group);
+        if logical_last % g != 0 {
+            return Err(format!(
+                "multi-plane logical last extent {logical_last} is not divisible by group size {g}"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Trailing axis extent of the physical `codes` plane for a logical trailing extent.
+    pub fn codes_last_extent(&self, logical_last: u64) -> Result<u64, String> {
+        self.validate_logical_last_extent(logical_last)?;
+        Ok(logical_last / u64::from(self.elems_per_word))
+    }
+
+    /// Trailing axis extent of the physical `coeffs` plane for a logical trailing extent.
+    pub fn coeffs_last_extent(&self, logical_last: u64) -> Result<u64, String> {
+        self.validate_logical_last_extent(logical_last)?;
+        Ok((logical_last / u64::from(self.group)) * u64::from(self.coeffs_per_group))
+    }
+
+    fn write_coeff(&self, value: f32, dst: &mut [u8]) -> f32 {
+        match self.coeff_dtype {
+            DType::F16 => {
+                let bits = f16_bits(value);
+                dst.copy_from_slice(&bits.to_le_bytes());
+                f16_to_f32(bits)
+            }
+            DType::BF16 => {
+                let rounded = bf16_round(value);
+                let bits = (rounded.to_bits() >> 16) as u16;
+                dst.copy_from_slice(&bits.to_le_bytes());
+                f32::from_bits(u32::from(bits) << 16)
+            }
+            DType::F32 => {
+                dst.copy_from_slice(&value.to_bits().to_le_bytes());
+                value
+            }
+            other => panic!("unsupported multi-plane coeff dtype {other:?}"),
+        }
+    }
+
+    fn read_coeff(&self, src: &[u8]) -> f32 {
+        match self.coeff_dtype {
+            DType::F16 => {
+                let bits = u16::from_le_bytes([src[0], src[1]]);
+                f16_to_f32(bits)
+            }
+            DType::BF16 => {
+                let bits = u16::from_le_bytes([src[0], src[1]]);
+                f32::from_bits(u32::from(bits) << 16)
+            }
+            DType::F32 => {
+                let bits = u32::from_le_bytes([src[0], src[1], src[2], src[3]]);
+                f32::from_bits(bits)
+            }
+            other => panic!("unsupported multi-plane coeff dtype {other:?}"),
+        }
+    }
+
+    /// Canonical scalar reference encode of one quantization group (`values.len() == group`).
+    /// Returns `(code_words, coeff_bytes)` in exact physical plane byte layout.
+    pub fn encode_group(&self, values: &[f32]) -> (Vec<u32>, Vec<u8>) {
+        assert_eq!(
+            values.len(),
+            self.group as usize,
+            "encode_group expects exactly {} values, got {}",
+            self.group,
+            values.len()
+        );
+        assert!(self.writable, "cannot encode into read-only multi-plane projection");
+
+        let mut lo = f32::INFINITY;
+        let mut hi = f32::NEG_INFINITY;
+        for &v in values {
+            if v.is_nan() || lo.is_nan() {
+                lo = f32::NAN;
+            } else if v < lo {
+                lo = v;
+            }
+            if v.is_nan() || hi.is_nan() {
+                hi = f32::NAN;
+            } else if v > hi {
+                hi = v;
+            }
+        }
+
+        let max_code_f = self.max_code as f32;
+        let inv_max_code_f = 1.0f32 / max_code_f;
+        let scale_raw = if self.bias_slot.is_some() {
+            (hi - lo) * inv_max_code_f
+        } else {
+            hi * inv_max_code_f
+        };
+
+        let cbytes = self.coeff_bytes() as usize;
+        let mut coeff_bytes = vec![0u8; self.coeffs_per_group as usize * cbytes];
+        let s_off = self.scale_slot as usize * cbytes;
+        let scale_f32 = self.write_coeff(scale_raw, &mut coeff_bytes[s_off..s_off + cbytes]);
+        let bias_f32 = if let Some(b_slot) = self.bias_slot {
+            let b_off = b_slot as usize * cbytes;
+            self.write_coeff(lo, &mut coeff_bytes[b_off..b_off + cbytes])
+        } else {
+            0.0f32
+        };
+
+        let inv = if scale_f32 > 0.0 {
+            1.0f32 / scale_f32
+        } else {
+            0.0f32
+        };
+
+        let mut words = Vec::with_capacity(self.words_per_group as usize);
+        for w in 0..self.words_per_group {
+            let mut packed = 0u32;
+            for b in 0..self.elems_per_word {
+                let x = values[(w * self.elems_per_word + b) as usize];
+                let scaled = (x - bias_f32) * inv;
+                let rounded = match self.rounding {
+                    QuantRoundingMode::NearestEven => scaled.round_ties_even(),
+                };
+                let clamped = rounded.max(0.0).min(max_code_f);
+                let q = clamped as u32;
+                packed |= q << (b * self.code_bits);
+            }
+            words.push(packed);
+        }
+        (words, coeff_bytes)
+    }
+
+    /// Canonical scalar reference decode of one quantization group from its
+    /// physical `(code_words, coeff_bytes)` planes.
+    pub fn decode_group(&self, code_words: &[u32], coeff_bytes: &[u8]) -> Vec<f32> {
+        let cbytes = self.coeff_bytes() as usize;
+        assert_eq!(
+            code_words.len(),
+            self.words_per_group as usize,
+            "decode_group expects {} code words, got {}",
+            self.words_per_group,
+            code_words.len()
+        );
+        assert_eq!(
+            coeff_bytes.len(),
+            self.coeffs_per_group as usize * cbytes,
+            "decode_group expects {} coeff bytes, got {}",
+            self.coeffs_per_group as usize * cbytes,
+            coeff_bytes.len()
+        );
+
+        let s_off = self.scale_slot as usize * cbytes;
+        let scale_f32 = self.read_coeff(&coeff_bytes[s_off..s_off + cbytes]);
+        let bias_f32 = self.bias_slot.map(|b_slot| {
+            let b_off = b_slot as usize * cbytes;
+            self.read_coeff(&coeff_bytes[b_off..b_off + cbytes])
+        });
+
+        let mut out = Vec::with_capacity(self.group as usize);
+        for i in 0..self.group {
+            let word = code_words[(i / self.elems_per_word) as usize];
+            let lane = i % self.elems_per_word;
+            let code = (word >> (lane * self.code_bits)) & self.max_code;
+            let decoded = match bias_f32 {
+                Some(bias) => (code as f32).mul_add(scale_f32, bias),
+                None => (code as f32) * scale_f32,
+            };
+            out.push(decoded);
+        }
+        out
+    }
+
+    /// Encode a contiguous logical slice whose length is a multiple of `group`.
+    pub fn encode_slice(&self, values: &[f32]) -> Result<(Vec<u32>, Vec<u8>), String> {
+        self.validate_logical_last_extent(values.len() as u64)?;
+        let num_groups = values.len() / self.group as usize;
+        let mut all_words = Vec::with_capacity(num_groups * self.words_per_group as usize);
+        let mut all_coeffs = Vec::with_capacity(
+            num_groups * self.coeffs_per_group as usize * self.coeff_bytes() as usize,
+        );
+        for chunk in values.chunks_exact(self.group as usize) {
+            let (w, c) = self.encode_group(chunk);
+            all_words.extend_from_slice(&w);
+            all_coeffs.extend_from_slice(&c);
+        }
+        Ok((all_words, all_coeffs))
+    }
+
+    /// Decode a contiguous multi-group `(code_words, coeff_bytes)` slice.
+    pub fn decode_slice(&self, code_words: &[u32], coeff_bytes: &[u8]) -> Result<Vec<f32>, String> {
+        let wpg = self.words_per_group as usize;
+        let cpg_bytes = self.coeffs_per_group as usize * self.coeff_bytes() as usize;
+        if code_words.len() % wpg != 0 {
+            return Err(format!(
+                "code_words length {} is not divisible by words_per_group {}",
+                code_words.len(),
+                wpg
+            ));
+        }
+        let num_groups = code_words.len() / wpg;
+        if coeff_bytes.len() != num_groups * cpg_bytes {
+            return Err(format!(
+                "coeff_bytes length {} does not match {} groups * {} bytes/group",
+                coeff_bytes.len(),
+                num_groups,
+                cpg_bytes
+            ));
+        }
+        let mut out = Vec::with_capacity(num_groups * self.group as usize);
+        for g in 0..num_groups {
+            let decoded = self.decode_group(
+                &code_words[g * wpg..(g + 1) * wpg],
+                &coeff_bytes[g * cpg_bytes..(g + 1) * cpg_bytes],
+            );
+            out.extend_from_slice(&decoded);
+        }
+        Ok(out)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -735,7 +662,7 @@ pub enum RepresentationAccess {
     ConversionSource,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub enum RepresentationKind {
     Dense(DType),
     /// A packed representation in the `packet` layout.
@@ -781,7 +708,7 @@ impl RepresentationForm {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct ExternalPacketLayout {
     pub packet_size: u32,
     /// The alignment every packet of a stored tensor has, which a tensor of
@@ -802,7 +729,7 @@ pub struct ExternalPacketLayout {
 /// after the one before. A packet (its scale's `scale_bytes`, then its
 /// group's codes) gathers its scale from the grid and its codes from the
 /// codes plane, which [`ExternalPacketLayout::packet_byte`] addresses.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct GridPlanes {
     pub scale_bytes: u32,
     /// `[rows, columns]` of values each scale scales: a whole number of
@@ -1221,7 +1148,7 @@ pub enum RepackExpr {
 /// places (`PackedRowLayout::packet`). Every backend, planner and runtime
 /// consumes this descriptor; none reconstructs packed geometry from
 /// representation names or decoder implementation details.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct PackedPacketLayout {
     /// Physical planes in ABI order, with offsets within one packet.
     pub planes: Vec<PlaneInfo>,
@@ -1233,12 +1160,12 @@ pub struct PackedPacketLayout {
     pub packet_alignment: u32,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize)]
 pub enum PackingAxis {
     Last,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct PlaneInfo {
     pub name: &'static str,
     pub offset: u32,
@@ -1440,7 +1367,7 @@ macro_rules! placement_rule {
 /// within each 16-row tile (`code_bit`).
 /// Scale and super planes, the row stride and every plane offset are exactly
 /// those of `rows16`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct PackedRowLayout {
     /// `Rows16`, `Rows8` or `Mma16`.
     pub layout: Layout,
@@ -1481,7 +1408,7 @@ pub struct RowGeometry {
 
 
 /// One plane of a row layout.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct RowPlaneInfo {
     /// `codes_lo`, `codes_hi`, `codes`, `scales` or `supers`.
     pub name: &'static str,
@@ -1491,7 +1418,7 @@ pub struct RowPlaneInfo {
 }
 
 /// What a row plane holds, in terms of the representation's packet form.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub enum RowPlaneContent {
     /// Bits `[shift, shift + bits)` of every code of the packet `words`
     /// plane (packet plane 0). In `rows16`, the code of column `c` sits at bit
@@ -1569,7 +1496,7 @@ impl RowPart {
 
 /// The coefficients a `Groups` row plane holds: the local coefficient codes
 /// (`scales`) or the super coefficients (`supers`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 pub enum CoefficientLevel {
     Local,
     Super,
@@ -2482,46 +2409,6 @@ fn interleaved(
     byte * 8 + column % chunk * bits
 }
 
-pub fn capability(backend: BackendName, name: &str) -> Option<CapabilityId> {
-    internals::capability(backend, name)
-}
-pub fn capability_info(id: CapabilityId) -> &'static CapabilityInfo {
-    internals::capability_info(id)
-}
-pub fn capabilities(backend: BackendName) -> &'static [CapabilityInfo] {
-    internals::capabilities(backend)
-}
-/// Every row of `capability` named `name`, in declaration order. Empty when
-/// the capability has no intrinsic of that name.
-pub fn intrinsic_overloads(capability: CapabilityId, name: &str) -> &'static [IntrinsicId] {
-    internals::intrinsic_overloads(capability, name)
-}
-/// The row of `overload` whose declared arguments are exactly `operands`.
-/// Rows of one overload have pairwise distinct argument lists (the table is
-/// built that way), so at most one row matches.
-pub fn resolve_intrinsic(
-    overload: &[IntrinsicId],
-    operands: &[OperandElement],
-) -> Option<IntrinsicId> {
-    overload.iter().copied().find(|id| {
-        let arguments = &intrinsic_signature(*id).arguments;
-        arguments.len() == operands.len()
-            && arguments
-                .iter()
-                .zip(operands)
-                .all(|(argument, operand)| argument.category.admits(operand))
-    })
-}
-/// The language meaning of one intrinsic row.
-pub fn intrinsic_denotation(id: IntrinsicId) -> IntrinsicDenotation {
-    internals::intrinsic_denotation(id)
-}
-pub fn intrinsic_signature(id: IntrinsicId) -> &'static IntrinsicSignature {
-    internals::intrinsic_signature(id)
-}
-pub fn intrinsics(capability: CapabilityId) -> &'static [IntrinsicSignature] {
-    internals::intrinsics(capability)
-}
 pub fn representation(name: &str) -> Option<RepresentationId> {
     internals::representation(name)
 }
@@ -2600,6 +2487,12 @@ pub fn record_writable(id: RepresentationId) -> bool {
 
 pub fn representations() -> &'static [RepresentationInfo] {
     internals::representations()
+}
+
+/// Derive the physical two-plane SoA layout and scalar encode/decode projection
+/// for a writable packed multi-plane representation (`RepresentationInfo::multi_plane_projection`).
+pub fn multi_plane_projection(id: RepresentationId) -> Option<MultiPlaneReprProjection> {
+    representation_info(id).multi_plane_projection()
 }
 /// The destination dtype of `repack` between two dense float representations:
 /// an element conversion, each element decoded to F32 and rounded into the
@@ -2693,14 +2586,6 @@ impl GridScale {
         }
     }
 
-    /// The encoding of the resident plane a scale moves to.
-    fn encoding(self) -> PlaneEncoding {
-        match self {
-            Self::E8m0 => PlaneEncoding::FloatCode { format: FloatCodeFormat::E8M0 },
-            Self::F32 => PlaneEncoding::Dense(DType::F32),
-        }
-    }
-
     /// Its short name, as a source's name carries it
     /// (`gguf_f8_e4m3_e8m0_32x32`).
     pub const fn name(self) -> &'static str {
@@ -2711,615 +2596,36 @@ impl GridScale {
     }
 }
 
-/// A GGUF source the registry converts from: its ggml type, its block, its
-/// storage name, and the resident representation its conversion writes. A
-/// source packet is one block of the type (`magnitude_ggml` geometry), or
-/// under a grid (`GgufScales::Grid`) a scale and the codes it scales, which
-/// lie in two planes ([`GridPlanes`]).
-#[derive(Clone, Copy)]
-struct GgufSource {
-    encoding: Encoding,
-    block: GgufBlock,
-    name: &'static str,
-    resident: &'static str,
-}
 
-/// What a GGUF source's packet holds: a block of its type, scales included,
-/// as its fields; or a companion grid's scale and the single-value blocks it
-/// scales.
-#[derive(Clone, Copy)]
-enum GgufBlock {
-    /// The fields of one block (`GgufScales::Own`): one for every plane of
-    /// the resident representation's packet.
-    Own { fields: &'static [GgufField<'static>] },
-    /// Under a companion grid (`GgufScales::Grid`).
-    Grid(Grid),
-}
-
-/// One field of a GGUF source packet: the entries of `plane` of its
-/// resident representation's packet, where they lie in the source packet and
-/// how they read. A conversion's recipe is derived from its source's fields
-/// (`internals::repack_recipe`).
-#[derive(Clone, Copy)]
-struct GgufField<'a> {
-    plane: PlaneField,
-    value: FieldValue<'a>,
-}
-
-/// How a field's entries read from the source packet.
-#[derive(Clone, Copy)]
-enum FieldValue<'a> {
-    /// Each entry its parts' bits, the first part lowest, as the plane stores
-    /// it; a grid entry's bits past its parts (its carried bits,
-    /// `GridCodes::carried_bit`) are zero. Entry `e`'s parts are those of the
-    /// last segment from at most `e`, its entry `e - from`.
-    Bits { segments: &'a [Segment<'a>] },
-    /// A binary16, ggml's value times `2^exponent`, its bits from `parts`,
-    /// the first lowest.
-    F16 { exponent: i32, parts: &'a [Part] },
-    /// Each entry `table` at its part's bits.
-    Lookup { table: RepackTable, part: Part },
-    /// Base-3 digits in the bytes from `byte` on: entry `p` is the digit of
-    /// `codes.place(p)`.
-    Digits { byte: u32, codes: &'a DigitCodes },
-}
-
-/// The parts of the entries of a field from entry `from` on.
-#[derive(Clone, Copy, Debug)]
-struct Segment<'a> {
-    from: u32,
-    parts: &'a [Part],
-}
-
-/// Where one part of each entry of a field lies in a source packet: entry
-/// `e`'s part is the `bits` bits from bit `base + Σ d_i stride_i`, `d_i` the
-/// digits of `e` in the mixed radix of `dims` (`(extent, stride)`, innermost
-/// first; an extent `u32::MAX` takes the rest).
-#[derive(Clone, Copy, Debug)]
-struct Part {
-    bits: u32,
-    base: u32,
-    dims: [(u32, u32); 3],
-}
-
-impl Part {
-    const ONE: (u32, u32) = (1, 0);
-
-    /// Entries end to end from bit `base`.
-    const fn run(base: u32, bits: u32) -> Self {
-        Self::strided(base, bits, bits)
-    }
-
-    /// One entry every `stride` bits from bit `base`.
-    const fn strided(base: u32, bits: u32, stride: u32) -> Self {
-        Self {
-            bits,
-            base,
-            dims: [(u32::MAX, stride), Self::ONE, Self::ONE],
-        }
-    }
-
-    /// Groups of `per` entries `step` bits apart, a group every `stride`
-    /// bits from bit `base`.
-    const fn grouped(base: u32, bits: u32, per: u32, step: u32, stride: u32) -> Self {
-        Self {
-            bits,
-            base,
-            dims: [(per, step), (u32::MAX, stride), Self::ONE],
-        }
-    }
-
-    /// ggml's split codes from bit `base`: every `span` values in
-    /// `span bits / 8` bytes, value `v` of a span in byte `v % bytes` at bit
-    /// `bits (v / bytes)` of it.
-    const fn split(base: u32, bits: u32, span: u32) -> Self {
-        let bytes = span * bits / 8;
-        assert!(bytes * 8 == span * bits && 8 % bits == 0, "a split span is whole bytes of whole codes");
-        Self {
-            bits,
-            base,
-            dims: [(bytes, 8), (8 / bits, bits), (u32::MAX, span * bits)],
-        }
-    }
-
-    /// Entries tiled by `dims`, which hold them all, from bit `base`.
-    const fn tiled(base: u32, bits: u32, dims: [(u32, u32); 2]) -> Self {
-        Self {
-            bits,
-            base,
-            dims: [dims[0], dims[1], Self::ONE],
-        }
-    }
-
-    /// The first bit of entry `entry`'s part.
-    fn at(&self, entry: u32) -> u32 {
-        let (mut rest, mut bit) = (entry, self.base);
-        for (extent, stride) in self.dims {
-            bit += rest % extent * stride;
-            rest /= extent;
-        }
-        assert_eq!(rest, 0, "entry {entry} lies past its part's layout");
-        bit
-    }
-}
-
-/// A field of `plane` whose entries are their parts' bits, moved bit for
-/// bit (`FieldValue::Bits`, one segment).
-macro_rules! bits {
-    ($plane:ident: $($part:expr),+ $(,)?) => {
-        GgufField {
-            plane: PlaneField::$plane,
-            value: FieldValue::Bits {
-                segments: &[Segment {
-                    from: 0,
-                    parts: &[$($part),+],
-                }],
-            },
-        }
-    };
-}
-
-/// A binary16 field of `plane`, ggml's value times `2^exponent`
-/// (`FieldValue::F16`).
-macro_rules! f16 {
-    ($plane:ident, $exponent:literal; $($part:expr),+ $(,)?) => {
-        GgufField {
-            plane: PlaneField::$plane,
-            value: FieldValue::F16 {
-                exponent: $exponent,
-                parts: &[$($part),+],
-            },
-        }
-    };
-}
-
-/// ggml's eight 6-bit scales and minimums of a Q4_K or Q5_K block, in its 12
-/// bytes from byte 4 (`get_scale_min_k4`), entry `2 j + m` the scale (`m`
-/// 0) or the minimum (`m` 1) of sub-block `j`: for `j < 4` the low 6 bits of
-/// byte `4 + 4 m + j`; past it the nibble `m` of byte `12 + j - 4` under the
-/// top 2 bits of byte `4 + 4 m + j - 4`.
-const K_SCALES: GgufField<'static> = GgufField {
-    plane: PlaneField::Coefficients,
-    value: FieldValue::Bits {
-        segments: &[
-            Segment {
-                from: 0,
-                parts: &[Part::tiled(4 * 8, 6, [(2, 32), (4, 8)])],
-            },
-            Segment {
-                from: 8,
-                parts: &[
-                    Part::tiled(12 * 8, 4, [(2, 4), (4, 8)]),
-                    Part::tiled(4 * 8 + 6, 2, [(2, 32), (4, 8)]),
-                ],
-            },
-        ],
-    },
-};
-
-/// Every GGUF source, its block's fields stated in ggml's block layout
-/// (offsets in bits; d, dmin, m are binary16 unless stated).
-const GGUF_SOURCES: [GgufSource; 28] = [
-    // block_q3_K: hmask[32] | qs[64] | scales[12] | d. A code: two
-    // bits of qs, one of hmask; a scale code: four bits of scales[0..8],
-    // two of scales[8..12].
-    GgufSource {
-        encoding: Encoding::Q3K,
-        name: "gguf_q3_k",
-        resident: "q3k",
-        block: GgufBlock::Own {
-            fields: &[
-                bits!(Words: Part::split(32 * 8, 2, 128), Part::split(0, 1, 256)),
-                bits!(Coefficients: Part::split(96 * 8, 4, 16), Part::split(104 * 8, 2, 16)),
-                f16!(ScaleFactor, 0; Part::run(108 * 8, 16)),
-            ],
-        },
-    },
-    // block_iq3_s: d | qs[64] | qh[8] | signs[32] | scales[4]. An entry:
-    // its two 9-bit indices (qs, a bit of qh each), its sign byte.
-    GgufSource {
-        encoding: Encoding::Iq3S,
-        name: "gguf_iq3_s",
-        resident: "iq3s",
-        block: GgufBlock::Own {
-            fields: &[
-                bits!(Words:
-                    Part::strided(2 * 8, 8, 16),
-                    Part::grouped(66 * 8, 1, 4, 2, 8),
-                    Part::strided(3 * 8, 8, 16),
-                    Part::grouped(66 * 8 + 1, 1, 4, 2, 8),
-                    Part::run(74 * 8, 8),
-                ),
-                bits!(Coefficients: Part::run(106 * 8, 4)),
-                f16!(ScaleFactor, 0; Part::run(0, 16)),
-            ],
-        },
-    },
-    // block_q4_K: d | dmin | scales[12] | qs[128].
-    GgufSource {
-        encoding: Encoding::Q4K,
-        name: "gguf_q4_k",
-        resident: "q4k",
-        block: GgufBlock::Own {
-            fields: &[
-                bits!(Words: Part::split(16 * 8, 4, 64)),
-                K_SCALES,
-                f16!(ScaleFactor, 0; Part::run(0, 16)),
-                f16!(BiasFactor, 0; Part::run(2 * 8, 16)),
-            ],
-        },
-    },
-    // block_q5_K: d | dmin | scales[12] | qh[32] | qs[128].
-    GgufSource {
-        encoding: Encoding::Q5K,
-        name: "gguf_q5_k",
-        resident: "q5k",
-        block: GgufBlock::Own {
-            fields: &[
-                bits!(Words: Part::split(48 * 8, 4, 64), Part::split(16 * 8, 1, 256)),
-                K_SCALES,
-                f16!(ScaleFactor, 0; Part::run(0, 16)),
-                f16!(BiasFactor, 0; Part::run(2 * 8, 16)),
-            ],
-        },
-    },
-    // block_q6_K: ql[128] | qh[64] | scales[16] | d.
-    GgufSource {
-        encoding: Encoding::Q6K,
-        name: "gguf_q6_k",
-        resident: "q6k",
-        block: GgufBlock::Own {
-            fields: &[
-                bits!(Words: Part::split(0, 4, 128), Part::split(128 * 8, 2, 128)),
-                bits!(Coefficients: Part::run(192 * 8, 8)),
-                f16!(ScaleFactor, 0; Part::run(208 * 8, 16)),
-            ],
-        },
-    },
-    // block_q8_0: d | qs[32].
-    GgufSource {
-        encoding: Encoding::Q8_0,
-        name: "gguf_q8_0",
-        resident: "q8g32s",
-        block: GgufBlock::Own {
-            fields: &[
-                bits!(Words: Part::run(2 * 8, 8)),
-                f16!(Scale, 0; Part::run(0, 16)),
-            ],
-        },
-    },
-    // block_iq4_nl: d | qs[16].
-    GgufSource {
-        encoding: Encoding::Iq4Nl,
-        name: "gguf_iq4_nl",
-        resident: "iq4g32s",
-        block: GgufBlock::Own {
-            fields: &[
-                bits!(Words: Part::split(2 * 8, 4, 32)),
-                f16!(Scale, 0; Part::run(0, 16)),
-            ],
-        },
-    },
-    // block_iq4_xs: d | scales_h | scales_l[4] | qs[128]. A scale code:
-    // a nibble of scales_l under two bits of scales_h.
-    GgufSource {
-        encoding: Encoding::Iq4Xs,
-        name: "gguf_iq4_xs",
-        resident: "iq4xs",
-        block: GgufBlock::Own {
-            fields: &[
-                bits!(Words: Part::split(8 * 8, 4, 32)),
-                bits!(Coefficients: Part::run(4 * 8, 4), Part::run(2 * 8, 2)),
-                f16!(ScaleFactor, 0; Part::run(0, 16)),
-            ],
-        },
-    },
-    // block_q4_0: d | qs[16].
-    GgufSource {
-        encoding: Encoding::Q4_0,
-        name: "gguf_q4_0",
-        resident: "q4g32s",
-        block: GgufBlock::Own {
-            fields: &[
-                bits!(Words: Part::split(2 * 8, 4, 32)),
-                f16!(Scale, 0; Part::run(0, 16)),
-            ],
-        },
-    },
-    // block_q5_0: d | qh[4] | qs[16]: a code's fifth bit in qh.
-    GgufSource {
-        encoding: Encoding::Q5_0,
-        name: "gguf_q5_0",
-        resident: "q5g32s",
-        block: GgufBlock::Own {
-            fields: &[
-                bits!(Words: Part::split(6 * 8, 4, 32), Part::run(2 * 8, 1)),
-                f16!(Scale, 0; Part::run(0, 16)),
-            ],
-        },
-    },
-    // block_q5_1: d | m | qh[4] | qs[16].
-    GgufSource {
-        encoding: Encoding::Q5_1,
-        name: "gguf_q5_1",
-        resident: "q5g32",
-        block: GgufBlock::Own {
-            fields: &[
-                bits!(Words: Part::split(8 * 8, 4, 32), Part::run(4 * 8, 1)),
-                f16!(Scale, 0; Part::run(0, 16)),
-                f16!(Bias, 0; Part::run(2 * 8, 16)),
-            ],
-        },
-    },
-    // block_mxfp4: e (E8M0) | qs[16], codes of ggml's E2M1 (-0 as +0).
-    GgufSource {
-        encoding: Encoding::Mxfp4,
-        name: "gguf_mxfp4",
-        resident: "mxfp4g32",
-        block: GgufBlock::Own {
-            fields: &[
-                GgufField {
-                    plane: PlaneField::Words,
-                    value: FieldValue::Lookup {
-                        table: RepackTable::E2m1PositiveZero,
-                        part: Part::split(8, 4, 32),
-                    },
-                },
-                bits!(BlockScale: Part::run(0, 8)),
-            ],
-        },
-    },
-    // block_nvfp4: d[4] (UE4M3) | qs[32], codes of ggml's E2M1.
-    GgufSource {
-        encoding: Encoding::Nvfp4,
-        name: "gguf_nvfp4",
-        resident: "nvfp4g16",
-        block: GgufBlock::Own {
-            fields: &[
-                GgufField {
-                    plane: PlaneField::Words,
-                    value: FieldValue::Lookup {
-                        table: RepackTable::E2m1PositiveZero,
-                        part: Part::split(4 * 8, 4, 16),
-                    },
-                },
-                bits!(BlockScale: Part::run(0, 8)),
-            ],
-        },
-    },
-    // block_iq2_xs: d | qs[32] (u16: grid index, signs) | scales[8];
-    // ggml's factor is d / 8.
-    GgufSource {
-        encoding: Encoding::Iq2Xs,
-        name: "gguf_iq2_xs",
-        resident: "iq2xs",
-        block: GgufBlock::Own {
-            fields: &[
-                bits!(Words: Part::run(2 * 8, 16)),
-                bits!(Coefficients: Part::run(66 * 8, 4)),
-                f16!(ScaleFactor, -3; Part::run(0, 16)),
-            ],
-        },
-    },
-    // block_iq3_xxs: d | qs[64] | a u32 per 32 values: four 7-bit sign
-    // groups, then the 4-bit scale; ggml's factor is d / 4.
-    GgufSource {
-        encoding: Encoding::Iq3Xxs,
-        name: "gguf_iq3_xxs",
-        resident: "iq3xxs",
-        block: GgufBlock::Own {
-            fields: &[
-                bits!(Words: Part::run(2 * 8, 16), Part::grouped(66 * 8, 7, 4, 7, 32)),
-                bits!(Coefficients: Part::strided(69 * 8 + 4, 4, 32)),
-                f16!(ScaleFactor, -2; Part::run(0, 16)),
-            ],
-        },
-    },
-    // block_iq2_xxs: d | a u32 pair per 32 values: four 8-bit grid
-    // indices; four 7-bit sign groups, then the 4-bit scale; ggml's factor
-    // is d / 8.
-    GgufSource {
-        encoding: Encoding::Iq2Xxs,
-        name: "gguf_iq2_xxs",
-        resident: "iq2xxs",
-        block: GgufBlock::Own {
-            fields: &[
-                bits!(Words:
-                    Part::grouped(2 * 8, 8, 4, 8, 64),
-                    Part::grouped(6 * 8, 7, 4, 7, 64),
-                ),
-                bits!(Coefficients: Part::strided(9 * 8 + 4, 4, 64)),
-                f16!(ScaleFactor, -3; Part::run(0, 16)),
-            ],
-        },
-    },
-    // block_q4_1: d | m | qs[16].
-    GgufSource {
-        encoding: Encoding::Q4_1,
-        name: "gguf_q4_1",
-        resident: "q4g32",
-        block: GgufBlock::Own {
-            fields: &[
-                bits!(Words: Part::split(4 * 8, 4, 32)),
-                f16!(Scale, 0; Part::run(0, 16)),
-                f16!(Bias, 0; Part::run(2 * 8, 16)),
-            ],
-        },
-    },
-    // block_q2_K: scales[16] (a scale, then a minimum) | qs[64] | d | dmin.
-    GgufSource {
-        encoding: Encoding::Q2K,
-        name: "gguf_q2_k",
-        resident: "q2k",
-        block: GgufBlock::Own {
-            fields: &[
-                bits!(Words: Part::split(16 * 8, 2, 128)),
-                bits!(Coefficients: Part::run(0, 4)),
-                f16!(ScaleFactor, 0; Part::run(80 * 8, 16)),
-                f16!(BiasFactor, 0; Part::run(82 * 8, 16)),
-            ],
-        },
-    },
-    // block_tq2_0: qs[64] | d.
-    GgufSource {
-        encoding: Encoding::Tq2_0,
-        name: "gguf_tq2_0",
-        resident: "q2g256",
-        block: GgufBlock::Own {
-            fields: &[
-                bits!(Words: Part::split(0, 2, 128)),
-                f16!(Scale, 0; Part::run(64 * 8, 16)),
-            ],
-        },
-    },
-    // block_q1_0: d | qs[16].
-    GgufSource {
-        encoding: Encoding::Q1_0,
-        name: "gguf_q1_0",
-        resident: "q1g128",
-        block: GgufBlock::Own {
-            fields: &[
-                bits!(Words: Part::run(2 * 8, 1)),
-                f16!(Scale, 0; Part::run(0, 16)),
-            ],
-        },
-    },
-    // block_q2_0: d | qs[16].
-    GgufSource {
-        encoding: Encoding::Q2_0,
-        name: "gguf_q2_0",
-        resident: "q2g64",
-        block: GgufBlock::Own {
-            fields: &[
-                bits!(Words: Part::run(2 * 8, 2)),
-                f16!(Scale, 0; Part::run(0, 16)),
-            ],
-        },
-    },
-    // block_iq2_s: d | qs[32] | signs[32] | qh[8] | scales[8]. An entry:
-    // its 10-bit index (qs, two bits of qh), its sign byte; ggml's factor is
-    // d / 8.
-    GgufSource {
-        encoding: Encoding::Iq2S,
-        name: "gguf_iq2_s",
-        resident: "iq2s",
-        block: GgufBlock::Own {
-            fields: &[
-                bits!(Words:
-                    Part::run(2 * 8, 8),
-                    Part::run(66 * 8, 2),
-                    Part::run(34 * 8, 8),
-                ),
-                bits!(Coefficients: Part::run(74 * 8, 4)),
-                f16!(ScaleFactor, -3; Part::run(0, 16)),
-            ],
-        },
-    },
-    // block_iq1_s: d | qs[32] | qh[8] (u16: three index bits an entry,
-    // then the scale and the bias sign of 32 values).
-    GgufSource {
-        encoding: Encoding::Iq1S,
-        name: "gguf_iq1_s",
-        resident: "iq1s",
-        block: GgufBlock::Own {
-            fields: &[
-                bits!(Words: Part::run(2 * 8, 8), Part::grouped(34 * 8, 3, 4, 3, 16)),
-                bits!(Coefficients: Part::strided(35 * 8 + 4, 4, 16)),
-                f16!(ScaleFactor, 0; Part::run(0, 16)),
-            ],
-        },
-    },
-    // block_iq1_m: qs[32] | qh[16] (an entry's three index bits and
-    // delta) | scales[8] (u16: four 3-bit scales, then a nibble of d); ggml's
-    // factor is d / 8.
-    GgufSource {
-        encoding: Encoding::Iq1M,
-        name: "gguf_iq1_m",
-        resident: "iq1m",
-        block: GgufBlock::Own {
-            fields: &[
-                bits!(Words: Part::run(0, 8), Part::run(32 * 8, 4)),
-                bits!(Coefficients: Part::grouped(48 * 8, 3, 4, 3, 16)),
-                f16!(ScaleFactor, -3;
-                    Part::run(49 * 8 + 4, 4),
-                    Part::run(51 * 8 + 4, 4),
-                    Part::run(53 * 8 + 4, 4),
-                    Part::run(55 * 8 + 4, 4),
-                ),
-            ],
-        },
-    },
-    // block_tq1_0: qs[48] | qh[4] (base-3 digits) | d. Base-3 digits reside
-    // as the 2-bit codes of their radix: no representation stores digits,
-    // since a value's digit costs a product more to decode than a bit field,
-    // and no backend's product is bound by the 18% of bytes they save (spec
-    // 26-10-30 §13).
-    GgufSource {
-        encoding: Encoding::Tq1_0,
-        name: "gguf_tq1_0",
-        resident: "q2g256",
-        block: GgufBlock::Own {
-            fields: &[
-                GgufField {
-                    plane: PlaneField::Words,
-                    value: FieldValue::Digits { byte: 0, codes: &TQ1_DIGITS },
-                },
-                f16!(Scale, 0; Part::run(52 * 8, 16)),
-            ],
-        },
-    },
-    // E4M3 codes under their companion grid (a packet: the scale, then a
-    // group of codes), moved bit for bit: under E8M0 scales OCP MXFP8's
-    // block; under F32 scales (an FP8 checkpoint's `weight_scale_inv`) a
-    // stored F32 scale per 128, every scale of a 128-column tile. A
-    // source's name states its grid's scale and tile.
-    GgufSource {
-        encoding: Encoding::F8E4M3,
-        name: "gguf_f8_e4m3_e8m0_1x32",
-        resident: "mxfp8g32",
-        block: GgufBlock::Grid(Grid::REGISTERED[0]),
-    },
-    GgufSource {
-        encoding: Encoding::F8E4M3,
-        name: "gguf_f8_e4m3_e8m0_32x32",
-        resident: "mxfp8g32",
-        block: GgufBlock::Grid(Grid::REGISTERED[1]),
-    },
-    GgufSource {
-        encoding: Encoding::F8E4M3,
-        name: "gguf_f8_e4m3_f32_128x128",
-        resident: "fp8g128",
-        block: GgufBlock::Grid(Grid::REGISTERED[2]),
-    },
-];
-
-impl GgufSource {
-    /// Where its scales are.
-    fn scales(&self) -> GgufScales {
-        match self.block {
-            GgufBlock::Own { .. } => GgufScales::Own,
-            GgufBlock::Grid(grid) => GgufScales::Grid(grid),
-        }
-    }
-
-    /// The bytes and the values of one source packet: a block of the type,
-    /// or under a grid its scale code then the codes of one group of the
-    /// resident representation (the values a scale of it scales), which
-    /// lie in two planes ([`GridPlanes`]).
-    fn packet(&self) -> (u64, u64) {
-        match self.block {
-            GgufBlock::Own { .. } => (self.encoding.block_bytes(), self.encoding.block_elements()),
-            GgufBlock::Grid(Grid { scale, .. }) => {
-                assert_eq!(self.encoding.block_elements(), 1, "a scale grid scales single values");
-                let group = crate::repr::REPRS
-                    .iter()
-                    .find(|repr| repr.name == self.resident)
-                    .expect("a GGUF source names a registered resident representation")
-                    .group;
-                let group = u64::from(group);
-                (scale.bytes() + group * self.encoding.block_bytes(), group)
-            }
-        }
+fn gguf_encoding_wire_stem(encoding: Encoding) -> Option<&'static str> {
+    match encoding {
+        Encoding::Q3K => Some("q3_k"),
+        Encoding::Iq3S => Some("iq3_s"),
+        Encoding::Q4K => Some("q4_k"),
+        Encoding::Q5K => Some("q5_k"),
+        Encoding::Q6K => Some("q6_k"),
+        Encoding::Q8_0 => Some("q8_0"),
+        Encoding::Iq4Nl => Some("iq4_nl"),
+        Encoding::Iq4Xs => Some("iq4_xs"),
+        Encoding::Q4_0 => Some("q4_0"),
+        Encoding::Q5_0 => Some("q5_0"),
+        Encoding::Q5_1 => Some("q5_1"),
+        Encoding::Mxfp4 => Some("mxfp4"),
+        Encoding::Nvfp4 => Some("nvfp4"),
+        Encoding::Iq2Xs => Some("iq2_xs"),
+        Encoding::Iq3Xxs => Some("iq3_xxs"),
+        Encoding::Iq2Xxs => Some("iq2_xxs"),
+        Encoding::Q4_1 => Some("q4_1"),
+        Encoding::Q2K => Some("q2_k"),
+        Encoding::Tq2_0 => Some("tq2_0"),
+        Encoding::Q1_0 => Some("q1_0"),
+        Encoding::Q2_0 => Some("q2_0"),
+        Encoding::Iq2S => Some("iq2_s"),
+        Encoding::Iq1S => Some("iq1_s"),
+        Encoding::Iq1M => Some("iq1_m"),
+        Encoding::Tq1_0 => Some("tq1_0"),
+        Encoding::F8E4M3 => Some("f8_e4m3"),
+        _ => None,
     }
 }
 
@@ -3327,10 +2633,31 @@ impl GgufSource {
 /// `scales` says, whatever its rows' width; `None` when the registry
 /// converts from none.
 pub fn gguf_packet_source(encoding: Encoding, scales: GgufScales) -> Option<RepresentationId> {
-    GGUF_SOURCES
-        .iter()
-        .find(|source| source.encoding == encoding && source.scales() == scales)
-        .and_then(|source| representation(source.name))
+    let stem = gguf_encoding_wire_stem(encoding)?;
+    let name = match scales {
+        GgufScales::Own => format!("gguf_{stem}"),
+        GgufScales::Grid(Grid {
+            scale,
+            tile: [rows, cols],
+        }) => format!("gguf_{stem}_{}_{rows}x{cols}", scale.name()),
+    };
+    let id = representation(&name)?;
+    let packet = external_packet(id)?;
+    let matches_scales = match (scales, packet.planes) {
+        (GgufScales::Own, None) => true,
+        (
+            GgufScales::Grid(Grid { scale, tile }),
+            Some(GridPlanes {
+                scale_bytes,
+                tile: plane_tile,
+            }),
+        ) => {
+            u64::from(scale_bytes) == scale.bytes()
+                && [u64::from(plane_tile[0]), u64::from(plane_tile[1])] == tile
+        }
+        _ => false,
+    };
+    matches_scales.then_some(id)
 }
 
 /// The external storage rows of `width` stored values of `encoding`,
@@ -3399,32 +2726,6 @@ impl Table {
 pub(crate) fn position(table: Table, key: u32) -> Option<u32> {
     internals::position(table, key)
 }
-/// The registry's own `'static` copy of an intrinsic or opaque-value name it
-/// declares, or `None` when the registry declares no such name.
-pub(crate) fn declared_name(name: &str) -> Option<&'static str> {
-    internals::declared_name(name)
-}
-/// A name the registry declares. Fields of this type serialize through
-/// [`serialize_declared_name`] and deserialize through
-/// [`deserialize_declared_name`]; naming the type keeps serde from treating
-/// the field as borrowed from the input.
-pub(crate) type DeclaredName = &'static str;
-/// Serializes a registry-declared name as the string it is, exactly as the
-/// derive writes a `&str`.
-pub(crate) fn serialize_declared_name<S: serde::Serializer>(
-    name: &DeclaredName,
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
-    serializer.serialize_str(name)
-}
-/// Deserializes a registry-declared name back to the registry's own copy.
-pub(crate) fn deserialize_declared_name<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<&'static str, D::Error> {
-    use serde::de::Error as _;
-    let name = <&'de str as serde::Deserialize>::deserialize(deserializer)?;
-    declared_name(name).ok_or_else(|| D::Error::custom("name the registry does not declare"))
-}
 /// The element `storage` (a storage name such as `q4k`, or `nvfp4g16a4` for
 /// NVFP4's W4A4 element) in `layout`. Dense storage exists only in `packet`.
 pub fn storage(storage: &str, layout: Layout) -> Option<RepresentationId> {
@@ -3450,13 +2751,6 @@ fn stored_name(storage: &str, layout: Layout) -> String {
     }
 }
 
-/// The unique name of representation `representation`'s element of
-/// `operands` in `layout`: its storage name is the representation's with
-/// the recipe's suffix ([`storage`] finds it).
-fn element_name(representation: &str, operands: OperandRecipe, layout: Layout) -> &'static str {
-    let storage = format!("{representation}{}", operands.suffix());
-    Box::leak(stored_name(&storage, layout).into_boxed_str())
-}
 /// Minimum alignment in bytes of one storage unit of `representation`.
 pub fn representation_alignment(representation: RepresentationId) -> u64 {
     match &representation_info(representation).kind {
@@ -3505,6 +2799,55 @@ pub fn storage_units(id: RepresentationId, extents: &[u64]) -> Option<(Vec<u64>,
             Some((layout.storage_units(extents)?, layout.row_stride_bytes(*extents.last()?)?))
         }
     }
+}
+
+/// Concrete per-axis storage units and the byte width of one unit
+/// ([`storage_units`]), `None` for a unit of no bytes.
+pub fn concrete_storage_units(
+    representation: RepresentationId,
+    extents: &[u64],
+) -> Option<(Vec<u64>, u64)> {
+    storage_units(representation, extents).filter(|(_, width)| *width != 0)
+}
+
+/// Exact byte span and unit width for one concrete affine tensor descriptor.
+/// An empty view addresses no storage, regardless of its strides.
+pub fn addressed_span_u64(
+    representation: RepresentationId,
+    extents: &[u64],
+    strides: &[u64],
+) -> Option<(u64, u64)> {
+    if extents.len() != strides.len() {
+        return None;
+    }
+    let (units, width) = concrete_storage_units(representation, extents)?;
+    if units.contains(&0) {
+        return Some((0, width));
+    }
+    let last = units
+        .iter()
+        .zip(strides)
+        .try_fold(0u64, |offset, (extent, stride)| {
+            offset.checked_add((extent - 1).checked_mul(*stride)?)
+        })?;
+    Some((last.checked_add(1)?.checked_mul(width)?, width))
+}
+
+/// A public concrete view must describe exactly its addressed byte range.
+/// The backing allocation's actual length is checked by its binding owner.
+pub fn valid_concrete_view(
+    representation: RepresentationId,
+    extents: &[u64],
+    strides: &[u64],
+    byte_offset: u64,
+    byte_len: u64,
+) -> bool {
+    let alignment = representation_alignment(representation);
+    alignment != 0
+        && byte_offset % alignment == 0
+        && byte_offset.checked_add(byte_len).is_some()
+        && addressed_span_u64(representation, extents, strides)
+            .is_some_and(|(span, _)| span == byte_len)
 }
 
 /// The bytes of contiguous storage `units` of `width` bytes each, `None`
@@ -3622,6 +2965,17 @@ pub fn decode_axes(id: RepresentationId) -> Option<DecodeAxes> {
     }
 }
 
+/// Coding axes (`factor_exponent`, `LocalBias::Signed`, etc.) for any packed
+/// or row-layout representation `id`; `None` for dense or external storage.
+pub fn coding_axes(id: RepresentationId) -> Option<DecodeAxes> {
+    match representation_info(id).kind {
+        RepresentationKind::Packed(_) | RepresentationKind::PackedRows(_) => {
+            internals::packed(id).map(|representation| representation.decode_axes())
+        }
+        RepresentationKind::Dense(_) | RepresentationKind::External(_) => None,
+    }
+}
+
 /// The packet of external (artifact-format) storage `id`; `None` for any
 /// other storage.
 pub fn external_packet(id: RepresentationId) -> Option<&'static ExternalPacketLayout> {
@@ -3631,126 +2985,98 @@ pub fn external_packet(id: RepresentationId) -> Option<&'static ExternalPacketLa
     }
 }
 
-/// Canonical round-to-nearest-even bfloat16 value used by the representation
-/// registry and native ABI implementations.
-pub fn bf16_round(value: f32) -> f32 {
-    if value.is_nan() {
-        return f32::from_bits((value.to_bits() | 0x0040_0000) & 0xffff_0000);
-    }
-    let bits = value.to_bits();
-    let lsb = (bits >> 16) & 1;
-    f32::from_bits(bits.wrapping_add(0x7fff + lsb) & 0xffff_0000)
-}
-
-/// Canonical round-to-nearest-even binary16 value.
-pub fn f16_round(value: f32) -> f32 {
-    if value.is_nan() || value.is_infinite() || value == 0.0 {
-        return value;
-    }
-    let magnitude = value.abs();
-    if magnitude >= 65_520.0 {
-        return f32::INFINITY.copysign(value);
-    }
-    let bits = magnitude.to_bits();
-    let exponent = ((bits >> 23) & 0xff) as i32 - 127;
-    if exponent < -14 {
-        let quantum = 2f32.powi(-24);
-        return ((magnitude / quantum).round_ties_even() * quantum).copysign(value);
-    }
-    let lsb = (bits >> 13) & 1;
-    let rounded = bits.wrapping_add((1 << 12) - 1 + lsb) & !((1 << 13) - 1);
-    f32::from_bits(rounded).copysign(value)
-}
-
-/// Canonical binary16 payload.
-pub fn f16_bits(value: f32) -> u16 {
-    let value = f16_round(value);
-    let bits = value.to_bits();
-    let sign = ((bits >> 16) & 0x8000) as u16;
-    let exponent = ((bits >> 23) & 0xff) as i32;
-    let mantissa = bits & 0x7f_ffff;
-    if exponent == 0xff {
-        return sign | 0x7c00 | if mantissa != 0 { 0x0200 } else { 0 };
-    }
-    let exponent = exponent - 127 + 15;
-    if exponent >= 0x1f {
-        return sign | 0x7c00;
-    }
-    if exponent <= 0 {
-        if exponent < -10 {
-            return sign;
-        }
-        return sign | (((mantissa | 0x80_0000) >> (1 - exponent + 13)) as u16);
-    }
-    sign | ((exponent as u16) << 10) | ((mantissa >> 13) as u16)
-}
-
-/// Exact widening of a binary16 payload to binary32.
-pub fn f16_to_f32(value: u16) -> f32 {
-    let sign = (u32::from(value & 0x8000)) << 16;
-    let exponent = u32::from((value >> 10) & 0x1f);
-    let mantissa = u32::from(value & 0x03ff);
-    let bits = if exponent == 0 {
-        if mantissa == 0 {
-            sign
-        } else {
-            let mut normalized = mantissa;
-            let mut adjustment = 0i32;
-            while normalized & 0x0400 == 0 {
-                normalized <<= 1;
-                adjustment -= 1;
-            }
-            let mantissa = (normalized & 0x03ff) << 13;
-            let exponent = (adjustment + 1 + 127 - 15) as u32;
-            sign | (exponent << 23) | mantissa
-        }
-    } else if exponent == 0x1f {
-        sign | 0x7f80_0000 | (mantissa << 13)
-    } else {
-        sign | ((exponent + 127 - 15) << 23) | (mantissa << 13)
-    };
-    f32::from_bits(bits)
-}
-
 pub(crate) mod internals {
-    //! The interned tables. Built once from the crate-private
-    //! `intrinsics::capability_rows` and `repr::REPRS` tables; every id is
-    //! its entry's key (`Table::key`) and its position in these vectors, and
-    //! is valid for the process lifetime.
-    //! Capabilities are contiguous per backend and intrinsics contiguous per
-    //! capability so backend/capability slices are direct sub-slices.
+    //! The interned representation tables. Built once from `seismic_std::REPR_SOURCES`;
+    //! every id is its entry's key (`Table::key`) and its position in these
+    //! vectors, and is valid for the process lifetime.
 
     use super::*;
-    use crate::intrinsics::{capability_rows, RowOperand, RowResult};
-    use crate::repr::{Coding, PlaneEncoding, Repr, REPRS};
+    use crate::repr::Repr;
     use std::sync::OnceLock;
 
+    /// The lowered standard-library representation catalog, parsed and lowered
+    /// once from `seismic_std::REPR_SOURCES`. Initialized independently of
+    /// `Tables` so `intrinsics::capability_rows` can inspect packed reprs
+    /// during capability table construction without re-entering the `TABLES` lock.
+    pub(crate) fn std_catalog() -> &'static crate::program::repr_lower::LoweredReprCatalog {
+        static CATALOG: OnceLock<crate::program::repr_lower::LoweredReprCatalog> = OnceLock::new();
+        CATALOG.get_or_init(|| {
+            let mut decls = Vec::new();
+            for &(path, src) in seismic_std::REPR_SOURCES {
+                let module = crate::program::parser::parse_module(src)
+                    .unwrap_or_else(|err| panic!("failed to parse std repr `{path}`: {err}"));
+                for item in module.items {
+                    if let crate::program::ast::Item::Repr(repr) = item {
+                        decls.push(repr);
+                    }
+                }
+            }
+            crate::program::repr_lower::lower_repr_decls(&decls)
+                .unwrap_or_else(|err| panic!("failed to lower std reprs: {err}"))
+        })
+    }
+
+    /// Lowered multi-plane KV-cache representation catalog (`AffineK8`, `AffineV4`)
+    /// from `seismic_std::KV_REPR_SOURCES`, with table positions shifted past
+    /// `std_catalog().representations` so `registry::representations()` stays
+    /// bit-identical to the locked weight/GGUF snapshot while `representation(...)`
+    /// and `representation_info(...)` resolve KV representations as first-class IDs.
+    pub(crate) fn kv_catalog() -> &'static crate::program::repr_lower::LoweredReprCatalog {
+        static KV_CATALOG: OnceLock<crate::program::repr_lower::LoweredReprCatalog> = OnceLock::new();
+        KV_CATALOG.get_or_init(|| {
+            let mut decls = Vec::new();
+            for &(path, src) in seismic_std::KV_REPR_SOURCES {
+                let module = crate::program::parser::parse_module(src)
+                    .unwrap_or_else(|err| panic!("failed to parse KV repr `{path}`: {err}"));
+                for item in module.items {
+                    if let crate::program::ast::Item::Repr(repr) = item {
+                        decls.push(repr);
+                    }
+                }
+            }
+            let mut catalog = crate::program::repr_lower::lower_repr_decls(&decls)
+                .unwrap_or_else(|err| panic!("failed to lower KV reprs: {err}"));
+            let declared_name = |lower: &str| -> &'static str {
+                match lower {
+                    "affinek8" => "AffineK8",
+                    "affinev4" => "AffineV4",
+                    other => panic!("unexpected KV repr `{other}` in KV_REPR_SOURCES"),
+                }
+            };
+            for repr in &mut catalog.reprs {
+                repr.name = declared_name(repr.name);
+            }
+            let base = std_catalog().representations.len();
+            for (offset, info) in catalog.representations.iter_mut().enumerate() {
+                let name = declared_name(info.representation);
+                info.name = name;
+                info.representation = name;
+                info.access = RepresentationAccess::ReadWrite;
+                info.id = identify(
+                    Table::Representation,
+                    info.name,
+                    base + offset,
+                    RepresentationId::new,
+                );
+            }
+            catalog
+        })
+    }
+
     pub(crate) struct Tables {
-        capabilities: Vec<CapabilityInfo>,
-        /// `[start, end)` into `capabilities` per backend, in `BackendName::ALL` order.
-        capability_ranges: Vec<(usize, usize)>,
-        intrinsics: Vec<IntrinsicSignature>,
-        denotations: Vec<IntrinsicDenotation>,
-        /// `[start, end)` into `intrinsics` per capability.
-        intrinsic_ranges: Vec<(usize, usize)>,
-        /// Every row of one capability sharing one name, in declaration order.
-        overloads: Vec<(CapabilityId, &'static str, Vec<IntrinsicId>)>,
-        representations: Vec<RepresentationInfo>,
         /// Built from the representations once they are static
         /// ([`conversions`]): a conversion holds its endpoints' layouts.
         conversions: OnceLock<(Vec<RepresentationConversion>, Positions)>,
-        capability_positions: Positions,
-        intrinsic_positions: Positions,
         representation_positions: Positions,
     }
 
     /// The position of each entry of one table by its key, built with the
     /// table: two entries of one key, or a zero key (a native source's
     /// absent tensor), are an invariant violation of the registry.
-    pub(super) struct Positions(std::collections::HashMap<u32, u32>);
+    pub(crate) struct Positions(std::collections::HashMap<u32, u32>);
 
     impl Positions {
-        fn of(table: Table, keys: impl IntoIterator<Item = (u32, usize)>) -> Self {
+        pub(crate) fn of(table: Table, keys: impl IntoIterator<Item = (u32, usize)>) -> Self {
             let mut positions = std::collections::HashMap::new();
             for (key, position) in keys {
                 assert_ne!(key, 0, "a {table:?} entry is keyed zero");
@@ -3761,296 +3087,37 @@ pub(crate) mod internals {
             }
             Self(positions)
         }
+
+        pub(crate) fn get(&self, key: u32) -> Option<u32> {
+            self.0.get(&key).copied()
+        }
     }
 
     /// The id of the entry named `name` (`Table::key`) at `position` of
     /// `table`.
-    fn identify<Id>(table: Table, name: &str, position: usize, id: fn(u32, u32) -> Id) -> Id {
+    pub(crate) fn identify<Id>(
+        table: Table,
+        name: &str,
+        position: usize,
+        id: fn(u32, u32) -> Id,
+    ) -> Id {
         id(
             table.key(name),
             u32::try_from(position).expect("a registry table fits u32 positions"),
         )
     }
 
-    fn representation_id(name: &str, position: usize) -> RepresentationId {
-        identify(Table::Representation, name, position, RepresentationId::new)
-    }
-
     fn build() -> Tables {
-        // Representations: every dense dtype first (ordinal = dtype ordinal),
-        // then the packed representations in `REPRS` order.
-        let mut representations = Vec::new();
-        for dtype in DType::ALL {
-            representations.push(RepresentationInfo {
-                id: representation_id(dtype.name(), representations.len()),
-                name: dtype.name(),
-                representation: dtype.name(),
-                layout: Layout::Packet,
-                kind: RepresentationKind::Dense(dtype),
-                decoded: dtype,
-                access: RepresentationAccess::ReadWrite,
-                operands: OperandRecipe::Rounded,
-            });
-        }
-        for repr in REPRS {
-            for &operands in repr.operand_recipes() {
-                let name = element_name(repr.name, operands, Layout::Packet);
-                representations.push(RepresentationInfo {
-                    id: representation_id(name, representations.len()),
-                    name,
-                    representation: repr.name,
-                    layout: Layout::Packet,
-                    kind: RepresentationKind::Packed(packed_layout(repr)),
-                    decoded: DType::F32,
-                    access: RepresentationAccess::ReadOnly,
-                    operands,
-                });
-            }
-        }
-        // (external source, packet bytes, packet values, resident
-        // representation). Every source converts into a representation of
-        // its own block, its fields read as the resident packet's planes
-        // (`repack_recipe`).
-        let external_specs = GGUF_SOURCES.map(|source| {
-            let (bytes, values) = source.packet();
-            let packet_size = u32::try_from(bytes).expect("a GGUF source packet fits u32 bytes");
-            let logical_group =
-                u32::try_from(values).expect("a GGUF source packet fits u32 values");
-            let planes = match source.scales() {
-                GgufScales::Own => None,
-                GgufScales::Grid(Grid { scale, tile }) => {
-                    let tile = tile.map(|extent| u32::try_from(extent).expect("a grid tile fits u32"));
-                    assert!(tile[1].is_multiple_of(logical_group), "a grid tile is whole packets of a row");
-                    // Every window groups a tile's rows by 16-row tiles.
-                    assert!(tile[0] == 1 || tile[0].is_multiple_of(16), "a grid tile's rows are one or whole 16-row tiles");
-                    Some(GridPlanes {
-                        scale_bytes: u32::try_from(scale.bytes()).expect("a scale fits u32 bytes"),
-                        tile,
-                    })
-                }
-            };
-            (source.name, packet_size, logical_group, source.resident, planes)
-        });
-        // A GGUF packet is declared aligned to the largest power of two, to
-        // 4 (the widest unit a kernel reads a source packet in), dividing
-        // its size. Device allocations are aligned further; a tensor's data
-        // in its file starts at a multiple of `general.alignment`, any power
-        // of two, so a view of the file's pages that falls short is not
-        // made, and the importer uploads the tensor instead (the engine's
-        // `ImportSource::acquire`).
-        for (name, packet_size, logical_group, _, planes) in external_specs {
-            representations.push(RepresentationInfo {
-                id: representation_id(name, representations.len()),
-                name,
-                representation: name,
-                layout: Layout::Packet,
-                kind: RepresentationKind::External(ExternalPacketLayout {
-                    packet_size,
-                    packet_alignment: crate::repack::alignment(packet_size).min(4),
-                    logical_group,
-                    packing_axis: PackingAxis::Last,
-                    planes,
-                }),
-                decoded: DType::F32,
-                access: RepresentationAccess::ConversionSource,
-                // Never element-readable, so never a product's operand.
-                operands: OperandRecipe::Rounded,
-            });
-        }
-        // Row layouts exist for every resident representation of an external
-        // source: the resident forms the engine imports.
-        let mut residents: Vec<&str> = Vec::new();
-        for (_, _, _, resident, _) in external_specs {
-            if !residents.contains(&resident) {
-                residents.push(resident);
-            }
-        }
-        for resident in residents {
-            let repr = REPRS
-                .iter()
-                .find(|repr| repr.name == resident)
-                .expect("external conversion names a registered packed representation");
-            for layout in [Layout::Rows16, Layout::Rows8, Layout::Mma16, Layout::Rows32] {
-                for &operands in repr.operand_recipes() {
-                    let name = element_name(resident, operands, layout);
-                    representations.push(RepresentationInfo {
-                        id: representation_id(name, representations.len()),
-                        name,
-                        representation: repr.name,
-                        layout,
-                        kind: RepresentationKind::PackedRows(row_layout(repr, layout, operands)),
-                        decoded: DType::F32,
-                        access: RepresentationAccess::ReadOnly,
-                        operands,
-                    });
-                }
-            }
-        }
         let representation_positions = Positions::of(
             Table::Representation,
-            representations.iter().map(|info| (info.id.key(), info.id.position())),
-        );
-        let dense_id = |dtype: DType| representations[usize::from(dtype.ordinal())].id;
-
-        let rows = capability_rows();
-        let mut capabilities: Vec<CapabilityInfo> = Vec::new();
-        let mut capability_ranges = Vec::new();
-        let mut intrinsics = Vec::new();
-        let mut denotations = Vec::new();
-        let mut intrinsic_ranges = Vec::new();
-        let mut overloads: Vec<(CapabilityId, &'static str, Vec<IntrinsicId>)> = Vec::new();
-        for backend in BackendName::ALL {
-            let start = capabilities.len();
-            for row in rows.iter().filter(|row| row.backend == backend) {
-                let capability = match capabilities
-                    .iter()
-                    .position(|c| c.backend == backend && c.name == row.capability)
-                {
-                    Some(index) => capabilities[index].id,
-                    None => {
-                        let id = identify(
-                            Table::Capability,
-                            &format!("{}/{}", backend.as_str(), row.capability),
-                            capabilities.len(),
-                            CapabilityId::new,
-                        );
-                        capabilities.push(CapabilityInfo {
-                            id,
-                            backend,
-                            name: row.capability,
-                        });
-                        intrinsic_ranges.push((intrinsics.len(), intrinsics.len()));
-                        id
-                    }
-                };
-                // An overload is named by its place among the earlier rows
-                // of its capability and name.
-                let overload = overloads
-                    .iter()
-                    .find(|(owner, name, _)| *owner == capability && *name == row.name)
-                    .map_or(0, |(_, _, rows)| rows.len());
-                let id = identify(
-                    Table::Intrinsic,
-                    &format!("{}/{}/{}#{overload}", backend.as_str(), row.capability, row.name),
-                    intrinsics.len(),
-                    IntrinsicId::new,
-                );
-                let result = match row.result {
-                    RowResult::Scalar(dtype) => IntrinsicResultType::Scalar(dtype),
-                    RowResult::Owned(dtype, axes) => IntrinsicResultType::Owned {
-                        representation: dense_id(dtype),
-                        axes,
-                    },
-                };
-                if let IntrinsicResultType::Owned { axes, .. } = &result {
-                    for projection in *axes {
-                        let (_, operand) = row
-                            .arguments
-                            .get(projection.argument as usize)
-                            .expect("result axis selects an actual intrinsic argument");
-                        let rank = match operand {
-                            RowOperand::Readable(_, rank)
-                            | RowOperand::ReadableRepresentation(_, rank) => *rank,
-                            RowOperand::Scalar(_) => {
-                                panic!("result axis cannot select a scalar argument")
-                            }
-                        };
-                        assert!(
-                            projection.axis < rank,
-                            "result axis lies within its argument rank"
-                        );
-                    }
-                }
-                if let IntrinsicExecution::WholeTensor {
-                    result: result_index,
-                } = row.execution
-                {
-                    assert_eq!(result_index, 0, "intrinsic has exactly one result");
-                    assert!(matches!(result, IntrinsicResultType::Owned { .. }));
-                }
-                intrinsics.push(IntrinsicSignature {
-                    id,
-                    capability,
-                    name: row.name,
-                    arguments: row
-                        .arguments
-                        .iter()
-                        .map(|(name, operand)| IntrinsicArgument {
-                            name,
-                            category: match *operand {
-                                RowOperand::Scalar(dtype) => OperandCategory::Scalar(dtype),
-                                RowOperand::Readable(dtype, rank) => OperandCategory::Readable {
-                                    representation: dense_id(dtype),
-                                    rank,
-                                },
-                                RowOperand::ReadableRepresentation(name, rank) => {
-                                    let representation = representations
-                                        .iter()
-                                        .find(|representation| representation.name == name)
-                                        .unwrap_or_else(|| panic!("intrinsic row names unknown representation `{name}`"))
-                                        .id;
-                                    OperandCategory::Readable {
-                                        representation,
-                                        rank,
-                                    }
-                                }
-                            },
-                        })
-                        .collect(),
-                    result,
-                    execution: row.execution,
-                    effects: IntrinsicEffects {
-                        writes: Vec::new(),
-                        participation: row.participation,
-                        result_uniformity: row.result_uniformity,
-                    },
-                    numerical: row.numerics.clone(),
-                });
-                denotations.push(row.denotation);
-                intrinsic_ranges[capability.position()].1 = intrinsics.len();
-                match overloads
-                    .iter_mut()
-                    .find(|(owner, name, _)| *owner == capability && *name == row.name)
-                {
-                    Some((_, _, rows)) => {
-                        let categories = |row: IntrinsicId| {
-                            intrinsics[row.position()]
-                                .arguments
-                                .iter()
-                                .map(|argument| &argument.category)
-                                .collect::<Vec<_>>()
-                        };
-                        assert!(
-                            rows.iter()
-                                .all(|other| categories(*other) != categories(id)),
-                            "two rows of one intrinsic overload declare the same operands"
-                        );
-                        rows.push(id);
-                    }
-                    None => overloads.push((capability, row.name, vec![id])),
-                }
-            }
-            capability_ranges.push((start, capabilities.len()));
-        }
-        let capability_positions = Positions::of(
-            Table::Capability,
-            capabilities.iter().map(|info| (info.id.key(), info.id.position())),
-        );
-        let intrinsic_positions = Positions::of(
-            Table::Intrinsic,
-            intrinsics.iter().map(|signature| (signature.id.key(), signature.id.position())),
+            std_catalog()
+                .representations
+                .iter()
+                .chain(&kv_catalog().representations)
+                .map(|info| (info.id.key(), info.id.position())),
         );
         Tables {
-            capabilities,
-            capability_ranges,
-            intrinsics,
-            denotations,
-            intrinsic_ranges,
-            overloads,
-            representations,
             conversions: OnceLock::new(),
-            capability_positions,
-            intrinsic_positions,
             representation_positions,
         }
     }
@@ -4058,53 +3125,11 @@ pub(crate) mod internals {
     /// The registered conversions between `representations`: of each
     /// external source into every element of its resident representation.
     fn conversions(
-        representations: &'static [RepresentationInfo],
+        catalog: &'static crate::program::repr_lower::LoweredReprCatalog,
     ) -> (Vec<RepresentationConversion>, Positions) {
-        let mut conversions: Vec<RepresentationConversion> = Vec::new();
-        for gguf in GGUF_SOURCES {
-            let source = representations
-                .iter()
-                .find(|representation| representation.name == gguf.name)
-                .expect("registered external representation is present");
-            let RepresentationKind::External(source_layout) = &source.kind else {
-                panic!("representation conversion source is not external storage")
-            };
-            let resident = REPRS
-                .iter()
-                .find(|repr| repr.name == gguf.resident)
-                .expect("a GGUF source names a registered resident representation");
-            for destination in representations
-                .iter()
-                .filter(|representation| representation.representation == gguf.resident)
-            {
-                let destination_layout = ConversionLayout::of(&destination.kind)
-                    .expect("external conversion destination is packed");
-                let packet = destination_layout.packet();
-                let recipe = repack_recipe(&gguf, resident, packet);
-                validate_repack_recipe(source_layout, packet, &recipe);
-                assert!(
-                    conversions.iter().all(|conversion| {
-                        conversion.source != source.id || conversion.destination != destination.id
-                    }),
-                    "external representation `{}` has more than one conversion into `{}`",
-                    gguf.name,
-                    destination.name
-                );
-                conversions.push(RepresentationConversion {
-                    id: identify(
-                        Table::RepresentationConversion,
-                        &format!("{}->{}", source.name, destination.name),
-                        conversions.len(),
-                        RepresentationConversionId::new,
-                    ),
-                    source: source.id,
-                    destination: destination.id,
-                    source_layout,
-                    destination_layout,
-                    recipe,
-                });
-            }
-        }
+        let conversions = catalog
+            .to_representation_conversions(&catalog.representations)
+            .unwrap_or_else(|err| panic!("failed to bind lowered conversions: {err}"));
         let positions = Positions::of(
             Table::RepresentationConversion,
             conversions.iter().map(|conversion| (conversion.id.key(), conversion.id.position())),
@@ -4112,801 +3137,31 @@ pub(crate) mod internals {
         (conversions, positions)
     }
 
-    /// The physical planes of one packed representation, per storage group.
-    fn packed_layout(repr: &Repr) -> PackedPacketLayout {
-        let group = u64::from(repr.storage_group());
-        let mut offset = 0u64;
-        let mut packet_alignment = 1u32;
-        let mut planes = Vec::new();
-        for plane in repr.planes() {
-            let plane_group = u64::from(plane.group);
-            assert!(
-                group.is_multiple_of(plane_group),
-                "packed plane group must divide the representation packet group"
-            );
-            let bits = u64::from(plane.entry_bits())
-                .checked_mul(u64::from(plane.fields))
-                .and_then(|value| value.checked_mul(group / plane_group))
-                .unwrap_or_else(|| panic!("packed representation plane size overflow"));
-            let alignment = match plane.encoding {
-                PlaneEncoding::Dense(dtype) => dtype.bytes(),
-                PlaneEncoding::Packed { .. }
-                | PlaneEncoding::Grid(_)
-                | PlaneEncoding::SignedLocal { .. } => 4,
-                PlaneEncoding::FloatCode { .. } => 1,
-            };
-            let alignment64 = u64::from(alignment);
-            offset = offset
-                .checked_add(alignment64 - 1)
-                .and_then(|value| value.checked_div(alignment64))
-                .and_then(|value| value.checked_mul(alignment64))
-                .unwrap_or_else(|| panic!("packed representation packet layout overflow"));
-            let bytes_per_group = bits.div_ceil(8);
-            planes.push(PlaneInfo {
-                name: plane.name,
-                offset: u32::try_from(offset).expect("packed plane offset exceeds u32::MAX"),
-                bytes_per_group: u32::try_from(bytes_per_group)
-                    .expect("packed plane exceeds u32::MAX bytes per group"),
-                alignment,
-                encoding: plane.encoding.clone(),
-                group: plane.group,
-                fields: plane.fields,
-                entry_bits: plane.entry_bits(),
-                storage_dtype: plane.dtype(),
-            });
-            offset = offset
-                .checked_add(bytes_per_group)
-                .unwrap_or_else(|| panic!("packed representation packet layout overflow"));
-            packet_alignment = packet_alignment.max(alignment);
-        }
-        let alignment = u64::from(packet_alignment);
-        let packet_size = offset
-            .checked_add(alignment - 1)
-            .and_then(|value| value.checked_div(alignment))
-            .and_then(|value| value.checked_mul(alignment))
-            .unwrap_or_else(|| panic!("packed representation packet layout overflow"));
-        PackedPacketLayout {
-            planes,
-            group: repr.storage_group(),
-            packing_axis: PackingAxis::Last,
-            packet_size: u32::try_from(packet_size).expect("packed packet exceeds u32::MAX bytes"),
-            packet_alignment,
-        }
-    }
-
-    /// The row layout of one packed representation. Planes, in order:
-    /// 1. code planes from the packet `words` plane (`code_planes`): a low
-    ///    plane of the largest power of two of bits that fits (`codes_lo`, or
-    ///    `codes` when it holds the whole 8-bit code) and a high plane of the
-    ///    rest, at most 2 bits (`codes_hi`); vector-code entries -> `grids`,
-    ///    their whole bytes, and `grid_high`, the rest of each entry, carrying
-    ///    the `coefficients` plane when the representation's coefficients are
-    ///    carried;
-    /// 2. `scales`: the hierarchical local coefficients exactly as the packet
-    ///    `coefficients` plane packs them (never widened), unless carried;
-    /// 3. `supers`: every remaining coefficient plane of one packet
-    ///    concatenated per group (k-quant super factors `d, dmin`; a direct
-    ///    per-group scale).
-    ///
-    /// `mma16` of a carried representation of whole-byte entries is one
-    /// `records` plane holding the entries, their carried codes and the
-    /// supers.
-    fn row_layout(repr: &Repr, layout: Layout, operands: OperandRecipe) -> PackedRowLayout {
-        let packet = packed_layout(repr);
-        let words = &packet.planes[0];
-        assert_eq!(words.name, "words", "packet plane 0 holds the codes");
-        let group = packet.group;
-        let coefficients = |names: &[&str]| -> Vec<u32> {
-            packet
-                .planes
-                .iter()
-                .enumerate()
-                .filter(|(_, plane)| names.contains(&plane.name))
-                .map(|(index, _)| index as u32)
-                .collect()
-        };
-        let group_bytes = |members: &[u32]| {
-            members
-                .iter()
-                .map(|member| packet.planes[*member as usize].bytes_per_group)
-                .sum::<u32>()
-        };
-        let scales = coefficients(&["coefficients"]);
-        let supers = coefficients(&[
-            "scale_factor",
-            "bias_factor",
-            "scale",
-            "bias",
-            "block_scale",
-        ]);
-        assert!(
-            !supers.is_empty(),
-            "`{}` has no super coefficients",
-            repr.name
-        );
-        let carried = match &repr.coding {
-            Coding::Hierarchical {
-                locals: LocalCodes::Carried { grid, .. },
-                ..
-            } => {
-                let [plane] = scales[..] else {
-                    panic!("`{}` carries one coefficient plane", repr.name)
-                };
-                let codes = &packet.planes[plane as usize];
-                assert!(
-                    codes.entry_bits == codes.group / GRID_VALUES
-                        && grid.carried_bit() < grid.entry_bits(),
-                    "`{}` carries one coefficient bit an entry, a group's code in its entries",
-                    repr.name
-                );
-                Some(plane)
-            }
-            _ => None,
-        };
-        let code_plane = |name, shift, bits: u32| RowPlaneInfo {
-            name,
-            bytes_per_group: group * bits / 8,
-            content: RowPlaneContent::Codes { shift, bits },
-        };
-        let mut planes = match (&words.encoding, words.entry_bits) {
-            // `mma16` of a grid representation packed as superblock records:
-            // carried 16-bit entries (`iq2xxs`), or group-16 12/16-bit entries
-            // (`iq1m`, `iq2xs`) with `scales` and `supers` packed in `factors`.
-            (PlaneEncoding::Grid(grid), bits)
-                if layout == Layout::Mma16
-                    && ((carried.is_some() && bits == 16)
-                        || (carried.is_none() && repr.group == 16 && matches!(bits, 12 | 16))) =>
-            {
-                assert!(
-                    group == 256
-                        && ((carried.is_some() && repr.group == 32)
-                            || (carried.is_none() && repr.group == 16)),
-                    "`{}` records hold 256 values of 12- or 16-bit entries",
-                    repr.name
-                );
-                let mut factors = Vec::new();
-                if carried.is_none() {
-                    factors.extend_from_slice(&scales);
-                }
-                factors.extend_from_slice(&supers);
-                vec![RowPlaneInfo {
-                    name: "records",
-                    bytes_per_group: words.bytes_per_group + group_bytes(&factors),
-                    content: RowPlaneContent::Records {
-                        grid,
-                        carried,
-                        group: repr.group,
-                        entry_bits: bits,
-                        factors,
-                    },
-                }]
-            }
-            // Vector codes stay whole entries, one entry several values'
-            // codes: their whole bytes, then the rest.
-            (PlaneEncoding::Grid(grid), bits) => {
-                let (low, high) = (bits / 8 * 8, bits % 8);
-                let entries = group / GRID_VALUES;
-                assert!(
-                    low > 0 && (entries * high).is_multiple_of(8),
-                    "`{}` grid entries hold whole bytes, and their rest whole bytes a group",
-                    repr.name
-                );
-                let mut planes = vec![RowPlaneInfo {
-                    name: "grids",
-                    bytes_per_group: entries * low / 8,
-                    content: RowPlaneContent::Grids {
-                        bits: low / GRID_VALUES,
-                        grid,
-                        carried,
-                    },
-                }];
-                if high > 0 {
-                    planes.push(RowPlaneInfo {
-                        name: "grid_high",
-                        bytes_per_group: entries * high / 8,
-                        content: RowPlaneContent::GridHigh {
-                            shift: low,
-                            bits: high,
-                        },
-                    });
-                }
-                planes
-            }
-            // A low plane of whole bytes is `codes`.
-            (_, bits) => {
-                let (low, high) = code_planes(bits)
-                    .unwrap_or_else(|| panic!("`{}` has no row layout for {bits}-bit codes", repr.name));
-                match (low, high) {
-                    (8, 0) => vec![code_plane("codes", 0, 8)],
-                    (_, 0) => vec![code_plane("codes_lo", 0, low)],
-                    _ => vec![
-                        code_plane("codes_lo", 0, low),
-                        code_plane("codes_hi", low, high),
-                    ],
-                }
-            }
-        };
-        if !matches!(planes[0].content, RowPlaneContent::Records { .. }) {
-            if layout == Layout::Mma16 {
-                assert!(
-                    256u32.is_multiple_of(group),
-                    "`{}` storage group {group} does not divide 256",
-                    repr.name
-                );
-                let scales_planes = if carried.is_none() { scales } else { Vec::new() };
-                planes.push(RowPlaneInfo {
-                    name: "factors",
-                    bytes_per_group: group_bytes(&scales_planes) + group_bytes(&supers),
-                    content: RowPlaneContent::TileFactors {
-                        scales: scales_planes,
-                        supers,
-                    },
-                });
-            } else {
-                if !scales.is_empty() && carried.is_none() {
-                    planes.push(RowPlaneInfo {
-                        name: CoefficientLevel::Local.plane(),
-                        bytes_per_group: group_bytes(&scales),
-                        content: RowPlaneContent::Groups {
-                            level: CoefficientLevel::Local,
-                            planes: scales,
-                        },
-                    });
-                }
-                planes.push(RowPlaneInfo {
-                    name: CoefficientLevel::Super.plane(),
-                    bytes_per_group: group_bytes(&supers),
-                    content: RowPlaneContent::Groups {
-                        level: CoefficientLevel::Super,
-                        planes: supers,
-                    },
-                });
-            }
-        }
-        // The row planes together cover every packet plane once.
-        let mut covered: Vec<u32> = planes
-            .iter()
-            .flat_map(|plane| match &plane.content {
-                RowPlaneContent::Groups { planes, .. } => planes.clone(),
-                RowPlaneContent::TileFactors { scales, supers } => {
-                    scales.iter().chain(supers.iter()).copied().collect()
-                }
-                RowPlaneContent::Codes { .. }
-                | RowPlaneContent::Grids { carried: None, .. }
-                | RowPlaneContent::GridHigh { .. } => Vec::new(),
-                RowPlaneContent::Grids {
-                    carried: Some(carried),
-                    ..
-                } => vec![*carried],
-                RowPlaneContent::Records {
-                    carried, factors, ..
-                } => carried.into_iter().copied().chain(factors.iter().copied()).collect(),
-            })
-            .collect();
-        if planes.iter().any(|plane| {
-            matches!(
-                plane.content,
-                RowPlaneContent::Codes { .. }
-                    | RowPlaneContent::Grids { .. }
-                    | RowPlaneContent::Records { .. }
-            )
-        }) {
-            covered.push(0);
-        }
-        covered.sort_unstable();
-        assert!(
-            covered.iter().copied().eq(0..packet.planes.len() as u32),
-            "row layout of `{}` covers every packet plane exactly once",
-            repr.name
-        );
-        if layout == Layout::Rows8 {
-            for plane in &planes {
-                if let RowPlaneContent::Codes { bits, .. } = plane.content {
-                    assert!(
-                        matches!(bits, 1 | 2 | 4 | 8) && plane.bytes_per_group % 4 == 0,
-                        "`{}` rows8 code planes hold whole panel units",
-                        repr.name
-                    );
-                }
-            }
-        }
-        let group_multiple = match layout {
-            Layout::Rows16 | Layout::Rows8 => 1,
-            Layout::Rows32 => {
-                assert!(
-                    group.is_multiple_of(ROWS32_CHUNK as u32),
-                    "`{}` groups do not hold whole 32-column code chunks",
-                    repr.name
-                );
-                1
-            }
-            Layout::Mma16 => {
-                let block = MMA_KBLOCK as u32;
-                assert!(
-                    block.is_multiple_of(group) || group.is_multiple_of(block),
-                    "`{}` groups do not tile 64-column k-blocks",
-                    repr.name
-                );
-                // Whole 64-column k-blocks, and a whole number of 16-byte
-                // chunks in every code plane of a row: the GEMM stages a
-                // tile's code planes in 16-byte pieces, which must not
-                // straddle two rows (a 32-value group's one-bit high plane
-                // is 4 bytes, so its rows hold groups in fours).
-                let gcd = |mut a: u32, mut b: u32| {
-                    while b != 0 {
-                        (a, b) = (b, a % b);
-                    }
-                    a
-                };
-                planes
-                    .iter()
-                    .fold((block / group).max(1), |multiple, plane| {
-                        let chunk = 16 / gcd(16, plane.bytes_per_group);
-                        match plane.content {
-                            RowPlaneContent::Codes { .. } => {
-                                multiple / gcd(multiple, chunk) * chunk
-                            }
-                            // A tile's k-block of a grids plane is its 16
-                            // rows' k-block bytes, whole chunks; records
-                            // run over the tile's rows whole.
-                            RowPlaneContent::Grids { .. }
-                            | RowPlaneContent::GridHigh { .. }
-                            | RowPlaneContent::Groups { .. }
-                            | RowPlaneContent::TileFactors { .. }
-                            | RowPlaneContent::Records { .. } => multiple,
-                        }
-                    })
-            }
-            Layout::Packet => unreachable!("a row layout is never `packet`"),
-        };
-        let fp4_mma = layout == Layout::Mma16
-            && matches!(
-                operands,
-                OperandRecipe::Nvfp4Rows | OperandRecipe::Nvfp4FourOverSixMae
-            );
-        PackedRowLayout {
-            layout,
-            packet,
-            planes,
-            group_multiple,
-            fp4_mma,
-        }
-    }
-
-    /// The recipe of the conversion of GGUF source `source` into the packet
-    /// form `destination` of its resident representation `resident`: each
-    /// plane's entries from the source's field of that plane
-    /// ([`GgufField`]).
-    fn repack_recipe(
-        source: &GgufSource,
-        resident: &Repr,
-        destination: &PackedPacketLayout,
-    ) -> PacketRepackRecipe {
-        let schemas = resident.plane_schemas();
-        assert_eq!(
-            schemas.len(),
-            destination.planes.len(),
-            "a packet form holds its representation's planes"
-        );
-        let recipe = |fields: &[GgufField<'_>]| {
-            assert_eq!(
-                fields.len(),
-                schemas.len(),
-                "`{}` has a field for every plane of `{}`",
-                source.name,
-                resident.name
-            );
-            PacketRepackRecipe {
-                planes: schemas
-                    .iter()
-                    .zip(&destination.planes)
-                    .map(|(schema, plane)| {
-                        let mut feeding = fields.iter().filter(|field| field.plane == schema.field);
-                        let (Some(field), None) = (feeding.next(), feeding.next()) else {
-                            panic!("`{}` has not one field of plane `{}`", source.name, plane.name)
-                        };
-                        let entries = plane.fields * (destination.group / plane.group);
-                        field.value.recipe(plane, entries, resident.plane_exponent(schema.field))
-                    })
-                    .collect(),
-            }
-        };
-        match source.block {
-            GgufBlock::Own { fields } => recipe(fields),
-            // The packet: the scale, then the codes, one block each.
-            GgufBlock::Grid(Grid { scale, .. }) => {
-                let bits = |bytes: u64| u32::try_from(bytes * 8).expect("a GGUF block fits u32 bits");
-                let (scale_bits, code_bits) = (bits(scale.bytes()), bits(source.encoding.block_bytes()));
-                let [codes, scales] = &schemas[..] else {
-                    panic!("`{}` is not codes and a scale", resident.name)
-                };
-                assert!(
-                    codes.field == PlaneField::Words && scales.encoding == scale.encoding(),
-                    "`{}` is not codes and a scale of its grid's",
-                    resident.name
-                );
-                let (codes_at, scale_at) = ([Part::run(scale_bits, code_bits)], [Part::run(0, scale_bits)]);
-                let segments = [
-                    [Segment { from: 0, parts: &codes_at }],
-                    [Segment { from: 0, parts: &scale_at }],
-                ];
-                let fields = [
-                    GgufField {
-                        plane: PlaneField::Words,
-                        value: FieldValue::Bits { segments: &segments[0] },
-                    },
-                    GgufField {
-                        plane: scales.field,
-                        value: FieldValue::Bits { segments: &segments[1] },
-                    },
-                ];
-                recipe(&fields)
-            }
-        }
-    }
-
-    impl FieldValue<'_> {
-        /// The recipe of plane `plane` of a destination packet, `entries`
-        /// entries, whose values its decoding scales by `2^exponent`
-        /// (`Repr::plane_exponent`), from this field.
-        fn recipe(&self, plane: &PlaneInfo, entries: u32, exponent: i32) -> PlaneRepackRecipe {
-            match *self {
-                Self::Bits { segments } => {
-                    if let PlaneEncoding::Dense(dtype) = plane.encoding {
-                        assert!(
-                            dtype != DType::F16 && exponent == 0,
-                            "plane `{}` reads as numbers bits its field does not state as numbers",
-                            plane.name
-                        );
-                    }
-                    assert!(
-                        segments.first().is_some_and(|segment| segment.from == 0)
-                            && segments.windows(2).all(|pair| pair[0].from < pair[1].from)
-                            && segments.iter().all(|segment| segment.from < entries),
-                        "plane `{}`'s segments do not partition its entries",
-                        plane.name
-                    );
-                    let carried = match plane.encoding {
-                        PlaneEncoding::Grid(grid) => Some(grid.carried_bit()),
-                        _ => None,
-                    };
-                    for segment in segments {
-                        let width = segment.parts.iter().map(|part| part.bits).sum::<u32>();
-                        assert!(
-                            width == plane.entry_bits || Some(width) == carried,
-                            "plane `{}`'s entries are {} bits, not {width}",
-                            plane.name,
-                            plane.entry_bits
-                        );
-                    }
-                    routes(plane, entries, |entry, bit| {
-                        let segment = segments
-                            .iter()
-                            .rev()
-                            .find(|segment| segment.from <= entry)
-                            .expect("a field's first segment is from its first entry");
-                        part_bit(segment.parts, entry - segment.from, bit)
-                    })
-                }
-                Self::F16 { exponent: own, parts } => {
-                    let scale = own - exponent;
-                    match plane.encoding {
-                        PlaneEncoding::Dense(DType::F16) => {
-                            assert!(
-                                scale == 0 && parts.iter().map(|part| part.bits).sum::<u32>() == 16,
-                                "plane `{}` moves a binary16 of 2^{own} as one of 2^{exponent}",
-                                plane.name
-                            );
-                            routes(plane, entries, |entry, bit| part_bit(parts, entry, bit))
-                        }
-                        PlaneEncoding::Dense(DType::F32) => {
-                            let [part] = parts else {
-                                panic!("plane `{}` widens a binary16 of parts", plane.name)
-                            };
-                            assert_eq!(part.bits, 16, "plane `{}` widens a binary16", plane.name);
-                            let scale = i8::try_from(scale).expect("a binary16's exponent fits i8");
-                            PlaneRepackRecipe::DenseValues(
-                                (0..entries)
-                                    .map(|entry| {
-                                        let value = RepackExpr::F16ToF32(Box::new(RepackExpr::SourceBits {
-                                            bit: part.at(entry),
-                                            width: 16,
-                                        }));
-                                        match scale {
-                                            0 => value,
-                                            exponent => RepackExpr::ScaleF32 {
-                                                value: Box::new(value),
-                                                exponent,
-                                            },
-                                        }
-                                    })
-                                    .collect(),
-                            )
-                        }
-                        _ => panic!("plane `{}` holds no binary16 field's numbers", plane.name),
-                    }
-                }
-                Self::Lookup { table, part } => PlaneRepackRecipe::PackedEntries(
-                    (0..entries)
-                        .map(|entry| RepackExpr::Lookup {
-                            index: Box::new(RepackExpr::SourceBits {
-                                bit: part.at(entry),
-                                width: u8::try_from(part.bits).expect("a lookup index fits u8 bits"),
-                            }),
-                            table,
-                        })
-                        .collect(),
-                ),
-                Self::Digits { byte, codes } => PlaneRepackRecipe::PackedEntries(
-                    (0..entries)
-                        .map(|entry| {
-                            let (at, place) = codes.place(entry);
-                            RepackExpr::Lookup {
-                                index: Box::new(RepackExpr::SourceBits {
-                                    bit: (byte + at) * 8,
-                                    width: 8,
-                                }),
-                                table: RepackTable::Digit(place),
-                            }
-                        })
-                        .collect(),
-                ),
-            }
-        }
-    }
-
-    /// The routes of every bit of plane `plane` of a destination packet:
-    /// bit `b` of entry `e` from `entry_bit(e, b)`, none past its `entries`
-    /// entries.
-    fn routes(
-        plane: &PlaneInfo,
-        entries: u32,
-        entry_bit: impl Fn(u32, u32) -> Option<u32>,
-    ) -> PlaneRepackRecipe {
-        let bits = plane.entry_bits;
-        PlaneRepackRecipe::BitRoutes(
-            (0..plane.bytes_per_group * 8)
-                .map(|bit| match (bit / bits, bit % bits) {
-                    (entry, bit) if entry < entries => entry_bit(entry, bit),
-                    _ => None,
-                })
-                .collect(),
-        )
-    }
-
-    /// The source bit of bit `bit` of entry `entry` of a field of `parts`,
-    /// the first lowest; none past them.
-    fn part_bit(parts: &[Part], entry: u32, bit: u32) -> Option<u32> {
-        let mut first = 0;
-        for part in parts {
-            if bit < first + part.bits {
-                return Some(part.at(entry) + bit - first);
-            }
-            first += part.bits;
-        }
-        None
-    }
-
-    fn validate_repack_recipe(
-        source: &ExternalPacketLayout,
-        destination: &PackedPacketLayout,
-        recipe: &PacketRepackRecipe,
-    ) {
-        assert!(source.packet_size > 0, "external packet size is zero");
-        assert_eq!(
-            source.logical_group, destination.group,
-            "representation conversion is not one logical packet to one resident packet"
-        );
-        assert_eq!(
-            source.packing_axis, destination.packing_axis,
-            "representation conversion changes its packing axis"
-        );
-        assert_eq!(
-            recipe.planes.len(),
-            destination.planes.len(),
-            "representation conversion does not initialize every destination plane"
-        );
-        let source_bits = source
-            .packet_size
-            .checked_mul(8)
-            .expect("external packet bit count exceeds u32");
-        fn validate_expr(expression: &RepackExpr, source_bits: u32) {
-            match expression {
-                RepackExpr::SourceBits { bit, width } => {
-                    let width = u32::from(*width);
-                    assert!(
-                        (1..=32).contains(&width),
-                        "representation conversion source word is not representable as u32"
-                    );
-                    assert!(
-                        bit.checked_add(width).is_some_and(|end| end <= source_bits),
-                        "representation conversion reads beyond its source packet"
-                    );
-                }
-                RepackExpr::F16ToF32(value) => {
-                    assert!(
-                        matches!(**value, RepackExpr::SourceBits { width: 16, .. }),
-                        "representation conversion widens something other than a binary16 source field"
-                    );
-                    validate_expr(value, source_bits);
-                }
-                RepackExpr::ScaleF32 { value, exponent } => {
-                    // Every widened binary16 times 2^±8 is a normal f32.
-                    assert!(
-                        matches!(**value, RepackExpr::F16ToF32(_)) && exponent.unsigned_abs() <= 8,
-                        "representation conversion scales something other than a widened binary16 field exactly"
-                    );
-                    validate_expr(value, source_bits);
-                }
-                RepackExpr::Lookup { index, table } => {
-                    validate_expr(index, source_bits);
-                    let (min, max) = integer_range(index);
-                    assert!(
-                        min >= 0 && max < table.values().len() as i64,
-                        "representation conversion indexes outside its lookup table"
-                    );
-                }
-            }
-        }
-        for (plane, recipe) in destination.planes.iter().zip(&recipe.planes) {
-            let plane_bits = plane
-                .bytes_per_group
-                .checked_mul(8)
-                .expect("destination plane bit count exceeds u32");
-            match recipe {
-                PlaneRepackRecipe::BitRoutes(routes) => {
-                    assert_eq!(
-                        u32::try_from(routes.len()).expect("plane bit count exceeds u32"),
-                        plane_bits,
-                        "bit-route conversion does not initialize its entire plane"
-                    );
-                    assert!(
-                        routes.iter().flatten().all(|source| *source < source_bits),
-                        "bit-route conversion reads beyond its source packet"
-                    );
-                }
-                PlaneRepackRecipe::DenseValues(values) => {
-                    let PlaneEncoding::Dense(dtype) = &plane.encoding else {
-                        panic!("dense conversion recipe targets a non-dense plane")
-                    };
-                    let elements = plane.bytes_per_group / dtype.bytes();
-                    assert_eq!(
-                        u32::try_from(values.len()).expect("plane element count exceeds u32"),
-                        elements,
-                        "dense conversion does not initialize its entire plane"
-                    );
-                    for expression in values {
-                        validate_expr(expression, source_bits);
-                    }
-                }
-                PlaneRepackRecipe::PackedEntries(values) => {
-                    assert_eq!(
-                        u32::try_from(values.len())
-                            .ok()
-                            .and_then(|entries| entries.checked_mul(plane.entry_bits)),
-                        Some(plane_bits),
-                        "packed-entry conversion does not initialize its entire plane"
-                    );
-                    // Integer codes, or the raw payloads of a floating code.
-                    let (bits, low, high) = match &plane.encoding {
-                        PlaneEncoding::Packed {
-                            bits,
-                            interpretation: CodeInterpretation::TwosComplement,
-                        } => (*bits, -(1i64 << (bits - 1)), (1i64 << (bits - 1)) - 1),
-                        PlaneEncoding::Packed { .. } | PlaneEncoding::SignedLocal { .. } => {
-                            let bits = plane.encoding.entry_bits();
-                            (bits, 0, (1i64 << bits) - 1)
-                        }
-                        PlaneEncoding::Grid(grid) => {
-                            (grid.entry_bits(), 0, (1i64 << grid.entry_bits()) - 1)
-                        }
-                        PlaneEncoding::FloatCode { format } => {
-                            (format.bits(), 0, (1i64 << format.bits()) - 1)
-                        }
-                        PlaneEncoding::Dense(_) => {
-                            panic!("packed-entry conversion recipe targets a dense plane")
-                        }
-                    };
-                    for expression in values {
-                        validate_expr(expression, source_bits);
-                        let (min, max) = integer_range(expression);
-                        assert!(
-                            low <= min && max <= high,
-                            "packed-entry conversion value range [{min}, {max}] exceeds its {bits}-bit entry"
-                        );
-                    }
-                }
-            }
-        }
-    }
-
-    /// A bound on the values of an integer repack expression.
-    fn integer_range(expression: &RepackExpr) -> (i64, i64) {
-        match expression {
-            RepackExpr::SourceBits { width, .. } => (0, (1i64 << width) - 1),
-            RepackExpr::Lookup { table, .. } => (
-                i64::from(
-                    *table
-                        .values()
-                        .iter()
-                        .min()
-                        .expect("a lookup table has entries"),
-                ),
-                i64::from(
-                    *table
-                        .values()
-                        .iter()
-                        .max()
-                        .expect("a lookup table has entries"),
-                ),
-            ),
-            RepackExpr::F16ToF32(_) | RepackExpr::ScaleF32 { .. } => {
-                panic!("a packed-entry conversion value is floating")
-            }
-        }
-    }
-
     pub(crate) fn tables() -> &'static Tables {
         static TABLES: OnceLock<Tables> = OnceLock::new();
         TABLES.get_or_init(build)
     }
 
-    pub(super) fn capability(backend: BackendName, name: &str) -> Option<CapabilityId> {
-        capabilities(backend)
-            .iter()
-            .find(|c| c.name == name)
-            .map(|c| c.id)
-    }
-    pub(super) fn capability_info(id: CapabilityId) -> &'static CapabilityInfo {
-        tables().capabilities.get(id.position()).unwrap_or_else(|| {
-            panic!("StaticRegistry produced a CapabilityId outside its capability table (§13.3.1)")
-        })
-    }
-    pub(super) fn capabilities(backend: BackendName) -> &'static [CapabilityInfo] {
-        let t = tables();
-        let (start, end) = t.capability_ranges[backend as usize];
-        &t.capabilities[start..end]
-    }
-    pub(super) fn intrinsic_overloads(
-        capability: CapabilityId,
-        name: &str,
-    ) -> &'static [IntrinsicId] {
-        tables()
-            .overloads
-            .iter()
-            .find(|(owner, member, _)| *owner == capability && *member == name)
-            .map_or(&[], |(_, _, rows)| rows.as_slice())
-    }
-    pub(super) fn intrinsic_signature(id: IntrinsicId) -> &'static IntrinsicSignature {
-        tables().intrinsics.get(id.position()).unwrap_or_else(|| {
-            panic!("StaticRegistry produced an IntrinsicId outside its intrinsic table (§13.3.1)")
-        })
-    }
-    pub(super) fn intrinsics(capability: CapabilityId) -> &'static [IntrinsicSignature] {
-        let t = tables();
-        let (start, end) = *t
-            .intrinsic_ranges
-            .get(capability.position())
-            .unwrap_or_else(|| {
-                panic!(
-                    "StaticRegistry produced a CapabilityId outside its intrinsic ranges (§13.3.1)"
-                )
-            });
-        &t.intrinsics[start..end]
-    }
     pub(super) fn representation(name: &str) -> Option<RepresentationId> {
-        representations()
+        std_catalog()
+            .representations
             .iter()
+            .chain(&kv_catalog().representations)
             .find(|r| r.name == name)
             .map(|r| r.id)
     }
     pub(super) fn representation_info(id: RepresentationId) -> &'static RepresentationInfo {
-        tables().representations.get(id.position()).unwrap_or_else(|| {
-            panic!("StaticRegistry produced a RepresentationId outside its representation table (§13.3.1)")
-        })
+        let std_reprs = &std_catalog().representations;
+        let pos = id.position();
+        std_reprs
+            .get(pos)
+            .or_else(|| pos.checked_sub(std_reprs.len()).and_then(|i| kv_catalog().representations.get(i)))
+            .unwrap_or_else(|| {
+                panic!("StaticRegistry produced a RepresentationId outside its representation table (§13.3.1)")
+            })
     }
     pub(super) fn representations() -> &'static [RepresentationInfo] {
-        &tables().representations
+        &std_catalog().representations
     }
     pub(super) fn representation_conversion(
         source: RepresentationId,
@@ -4920,10 +3175,9 @@ pub(crate) mod internals {
         &conversion_table().0
     }
     fn conversion_table() -> &'static (Vec<RepresentationConversion>, Positions) {
-        let tables = tables();
-        tables
+        tables()
             .conversions
-            .get_or_init(|| conversions(&tables.representations))
+            .get_or_init(|| conversions(std_catalog()))
     }
     pub(super) fn representation_conversion_info(
         id: RepresentationConversionId,
@@ -4933,44 +3187,15 @@ pub(crate) mod internals {
         })
     }
     pub(super) fn dense(dtype: DType) -> RepresentationId {
-        tables().representations[usize::from(dtype.ordinal())].id
+        std_catalog().representations[usize::from(dtype.ordinal())].id
     }
     pub(super) fn position(table: Table, key: u32) -> Option<u32> {
-        let t = tables();
-        let Positions(positions) = match table {
-            Table::Capability => &t.capability_positions,
-            Table::Intrinsic => &t.intrinsic_positions,
-            Table::Representation => &t.representation_positions,
-            Table::RepresentationConversion => &conversion_table().1,
-        };
-        positions.get(&key).copied()
-    }
-    pub(super) fn declared_name(name: &str) -> Option<&'static str> {
-        static NAMES: OnceLock<std::collections::HashSet<&'static str>> = OnceLock::new();
-        NAMES
-            .get_or_init(|| {
-                let mut names = std::collections::HashSet::new();
-                for signature in &tables().intrinsics {
-                    names.insert(signature.name);
-                    if let IntrinsicResultType::Opaque { name, .. } = signature.result {
-                        names.insert(name);
-                    }
-                    for argument in &signature.arguments {
-                        if let OperandCategory::Opaque { name, .. } = argument.category {
-                            names.insert(name);
-                        }
-                    }
-                }
-                names
-            })
-            .get(name)
-            .copied()
-    }
-
-    pub(super) fn intrinsic_denotation(id: IntrinsicId) -> IntrinsicDenotation {
-        *tables().denotations.get(id.position()).unwrap_or_else(|| {
-            panic!("StaticRegistry produced an IntrinsicId outside its denotation table (§13.3.1)")
-        })
+        match table {
+            Table::Capability => crate::capabilities::capability_position(key),
+            Table::Intrinsic => crate::capabilities::intrinsic_position(key),
+            Table::Representation => tables().representation_positions.get(key),
+            Table::RepresentationConversion => conversion_table().1.get(key),
+        }
     }
 
     // ----- crate-private views -------------------------------------------
@@ -4979,9 +3204,11 @@ pub(crate) mod internals {
     pub(crate) fn packed(id: RepresentationId) -> Option<&'static Repr> {
         let info = representation_info(id);
         match info.kind {
-            RepresentationKind::Packed(_) | RepresentationKind::PackedRows(_) => {
-                crate::repr::lookup(info.representation)
-            }
+            RepresentationKind::Packed(_) | RepresentationKind::PackedRows(_) => std_catalog()
+                .reprs
+                .iter()
+                .chain(&kv_catalog().reprs)
+                .find(|r| r.name == info.representation),
             RepresentationKind::Dense(_) | RepresentationKind::External(_) => None,
         }
     }
@@ -4989,6 +3216,221 @@ pub(crate) mod internals {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn kv_affine_representations_resolve_and_roundtrip() {
+        for (name, expected_bits, expected_packet_size) in [("AffineK8", 8u32, 36u32), ("AffineV4", 4u32, 20u32)] {
+            let id = super::representation(name)
+                .unwrap_or_else(|| panic!("expected KV representation `{name}` to be registered"));
+            let info = super::representation_info(id);
+            assert_eq!(info.name, name);
+            assert_eq!(info.representation, name);
+            assert_eq!(info.layout, super::Layout::Packet);
+            assert_eq!(info.decoded, DType::F32);
+            let super::RepresentationKind::Packed(packet) = &info.kind else {
+                panic!("{name} should be RepresentationKind::Packed");
+            };
+            assert_eq!(packet.group, 32);
+            assert_eq!(packet.packet_size, expected_packet_size);
+            assert_eq!(packet.planes.len(), 3);
+            assert_eq!(packet.planes[0].entry_bits, expected_bits);
+            assert!(info.relative_rounding_noise().is_some_and(|n| n > 0.0 && n < 1.0));
+            assert!(super::decode_recipe(id, DType::F32).is_some());
+            assert_eq!(super::storage(name, super::Layout::Packet), Some(id));
+            assert_eq!(super::storage_of(id), id);
+            // Key/position lookup for serde round-trip.
+            let pos = super::position(super::Table::Representation, id.key());
+            assert_eq!(pos, Some(id.position() as u32));
+        }
+    }
+
+    #[test]
+    fn multi_plane_projection_derives_geometry_without_name_or_plane_order_assumptions() {
+        let k8_id = super::representation("AffineK8").expect("AffineK8");
+        let v4_id = super::representation("AffineV4").expect("AffineV4");
+        let k8_proj = super::multi_plane_projection(k8_id).expect("AffineK8 projection");
+        assert_eq!(k8_proj.group, 32);
+        assert_eq!(k8_proj.code_bits, 8);
+        assert_eq!(k8_proj.max_code, 255);
+        assert_eq!(k8_proj.word_dtype, super::DType::U32);
+        assert_eq!(k8_proj.elems_per_word, 4);
+        assert_eq!(k8_proj.words_per_group, 8);
+        assert_eq!(k8_proj.coeff_dtype, super::DType::F16);
+        assert_eq!(k8_proj.coeffs_per_group, 2);
+        assert_eq!(k8_proj.scale_slot, 0);
+        assert_eq!(k8_proj.bias_slot, Some(1));
+        assert_eq!(k8_proj.decoded_dtype, super::DType::F32);
+        assert_eq!(k8_proj.rounding, super::QuantRoundingMode::NearestEven);
+        assert!(k8_proj.writable);
+
+        let v4_proj = super::multi_plane_projection(v4_id).expect("AffineV4 projection");
+        assert_eq!(v4_proj.group, 32);
+        assert_eq!(v4_proj.code_bits, 4);
+        assert_eq!(v4_proj.max_code, 15);
+        assert_eq!(v4_proj.elems_per_word, 8);
+        assert_eq!(v4_proj.words_per_group, 4);
+        assert_eq!(v4_proj.coeff_dtype, super::DType::F16);
+        assert_eq!(v4_proj.coeffs_per_group, 2);
+        assert_eq!(v4_proj.scale_slot, 0);
+        assert_eq!(v4_proj.bias_slot, Some(1));
+
+        // Read-only single-buffer weight packets and dense formats must not project as KV SoA.
+        for name in ["q4g32", "q4g64", "q4k", "q8g32", "f16", "f32"] {
+            let id = super::representation(name).unwrap_or_else(|| panic!("unknown repr {name}"));
+            assert!(
+                super::multi_plane_projection(id).is_none(),
+                "read-only/dense repr `{name}` must not expose a writable multi-plane projection"
+            );
+        }
+
+        // Plane-order independence: reorder `AffineK8`'s packet planes into
+        // `[bias, words, scale]` and verify slot assignment & round-trip parity.
+        let super::RepresentationKind::Packed(k8_packet) = &super::representation_info(k8_id).kind
+        else {
+            panic!("AffineK8 must be Packed");
+        };
+        let mut reordered = k8_packet.clone();
+        reordered.planes = vec![
+            k8_packet.planes[2].clone(), // bias
+            k8_packet.planes[0].clone(), // words
+            k8_packet.planes[1].clone(), // scale
+        ];
+        let reordered_proj =
+            super::MultiPlaneReprProjection::from_packet(&reordered, super::DType::F32, true)
+                .expect("reordered planes must project cleanly");
+        assert_eq!(reordered_proj.code_bits, 8);
+        assert_eq!(reordered_proj.bias_slot, Some(0));
+        assert_eq!(reordered_proj.scale_slot, 1);
+
+        let sample: Vec<f32> = (0..32).map(|i| (i as f32) * 0.25 - 3.0).collect();
+        let (w_canon, c_canon) = k8_proj.encode_group(&sample);
+        let (w_reord, c_reord) = reordered_proj.encode_group(&sample);
+        assert_eq!(w_canon, w_reord, "code words must be identical regardless of plane order");
+        assert_eq!(&c_canon[0..2], &c_reord[2..4], "scale bytes must sit at scale_slot");
+        assert_eq!(&c_canon[2..4], &c_reord[0..2], "bias bytes must sit at bias_slot");
+        assert_eq!(
+            k8_proj.decode_group(&w_canon, &c_canon),
+            reordered_proj.decode_group(&w_reord, &c_reord),
+            "decoded values must be bit-identical regardless of plane order"
+        );
+
+        // Divisibility validation at the projection boundary.
+        for bad in [1u64, 15, 16, 31, 33, 48] {
+            assert!(k8_proj.validate_logical_last_extent(bad).is_err());
+            assert!(k8_proj.codes_last_extent(bad).is_err());
+            assert!(k8_proj.coeffs_last_extent(bad).is_err());
+        }
+        assert_eq!(k8_proj.codes_last_extent(64).unwrap(), 16);
+        assert_eq!(k8_proj.coeffs_last_extent(64).unwrap(), 4);
+        assert_eq!(v4_proj.codes_last_extent(64).unwrap(), 8);
+        assert_eq!(v4_proj.coeffs_last_extent(64).unwrap(), 4);
+    }
+
+    #[test]
+    fn multi_plane_projection_constant_groups_rounding_ties_extremes_and_golden_bytes() {
+        let k8_id = super::representation("AffineK8").expect("AffineK8");
+        let v4_id = super::representation("AffineV4").expect("AffineV4");
+        let k8 = super::multi_plane_projection(k8_id).expect("AffineK8 projection");
+        let v4 = super::multi_plane_projection(v4_id).expect("AffineV4 projection");
+
+        // 1. Constant groups (zero, positive, negative, tiny subnormal):
+        // scale = 0, inv = 0, all codes = 0, decode recovers exact f16(c).
+        for c in [0.0f32, 3.25, -7.5, 1e-7] {
+            let group = [c; 32];
+            for proj in [k8, v4] {
+                let (words, coeffs) = proj.encode_group(&group);
+                assert!(
+                    words.iter().all(|&w| w == 0),
+                    "constant group {c} must produce zero codes"
+                );
+                let scale_bits = u16::from_le_bytes([coeffs[0], coeffs[1]]);
+                let bias_bits = u16::from_le_bytes([coeffs[2], coeffs[3]]);
+                assert_eq!(scale_bits, 0x0000, "constant group {c} must have zero f16 scale");
+                assert_eq!(bias_bits, super::f16_bits(c));
+                let decoded = proj.decode_group(&words, &coeffs);
+                let expected = super::f16_to_f32(bias_bits);
+                for &d in &decoded {
+                    assert_eq!(d.to_bits(), expected.to_bits());
+                }
+            }
+        }
+
+        // 2. Rounding ties (IEEE round-to-nearest-even):
+        // AffineV4 with [0.0, 15.0] => scale = 1.0 (0x3C00), bias = 0.0 (0x0000).
+        let mut v4_ties = [0.0f32; 32];
+        for i in 0..15 {
+            v4_ties[i] = i as f32 + 0.5;
+        }
+        v4_ties[15] = 15.0;
+        let (v4_words, v4_coeffs) = v4.encode_group(&v4_ties);
+        assert_eq!(
+            v4_coeffs,
+            [0x00, 0x3C, 0x00, 0x00],
+            "AffineV4 ties golden coeffs (scale=1.0, bias=0.0)"
+        );
+        // Lanes 0..8:  [0, 2, 2, 4, 4, 6, 6, 8] -> 0x86644220
+        // Lanes 8..16: [8, 10, 10, 12, 12, 14, 14, 15] -> 0xFEECCAA8
+        // Lanes 16..32: all 0
+        assert_eq!(
+            v4_words,
+            vec![0x8664_4220u32, 0xFEEC_CAA8u32, 0x0000_0000u32, 0x0000_0000u32],
+            "AffineV4 ties golden code words"
+        );
+        let v4_dec = v4.decode_group(&v4_words, &v4_coeffs);
+        let expected_v4_ties: [f32; 16] = [
+            0.0, 2.0, 2.0, 4.0, 4.0, 6.0, 6.0, 8.0, 8.0, 10.0, 10.0, 12.0, 12.0, 14.0, 14.0, 15.0,
+        ];
+        assert_eq!(&v4_dec[..16], &expected_v4_ties);
+        assert!(v4_dec[16..].iter().all(|&x| x == 0.0));
+
+        // AffineK8 with [0.0, 255.0] => scale = 1.0 (0x3C00), bias = 0.0 (0x0000).
+        let mut k8_ties = [0.0f32; 32];
+        k8_ties[0] = 0.5;   // -> 0
+        k8_ties[1] = 1.5;   // -> 2
+        k8_ties[2] = 2.5;   // -> 2
+        k8_ties[3] = 3.5;   // -> 4
+        k8_ties[4] = 253.5; // -> 254
+        k8_ties[5] = 254.5; // -> 254
+        k8_ties[6] = 255.0; // -> 255
+        k8_ties[7] = 0.0;   // -> 0
+        let (k8_words, k8_coeffs) = k8.encode_group(&k8_ties);
+        assert_eq!(
+            k8_coeffs,
+            [0x00, 0x3C, 0x00, 0x00],
+            "AffineK8 ties golden coeffs (scale=1.0, bias=0.0)"
+        );
+        assert_eq!(k8_words[0], 0x0402_0200u32, "AffineK8 ties word 0");
+        assert_eq!(k8_words[1], 0x00FF_FEFEu32, "AffineK8 ties word 1");
+        assert!(k8_words[2..].iter().all(|&w| w == 0));
+
+        // 3. Extremes & independent packet-layout decode parity via `interp::decode_values`:
+        let mut extreme = [0.0f32; 32];
+        for i in 0..32 {
+            extreme[i] = -1024.0 + (i as f32) * (2048.0 / 31.0);
+        }
+        for (repr_id, proj) in [(k8_id, k8), (v4_id, v4)] {
+            let (words, coeffs) = proj.encode_group(&extreme);
+            let decoded = proj.decode_group(&words, &coeffs);
+            assert!(decoded.iter().all(|v| v.is_finite()));
+
+            // Assemble interleaved packet bytes `[words_bytes, scale_bytes, bias_bytes]`
+            // and verify exact parity against `seismic_lang::interp::decode_values`.
+            let mut pkt = Vec::new();
+            for &w in &words {
+                pkt.extend_from_slice(&w.to_le_bytes());
+            }
+            pkt.extend_from_slice(&coeffs);
+            let ref_decoded = crate::interp::decode_values(repr_id, &[1, 32], &pkt)
+                .expect("interp::decode_values must succeed on packet bytes");
+            for (i, (&got, &want)) in decoded.iter().zip(ref_decoded.iter()).enumerate() {
+                assert_eq!(
+                    got.to_bits(),
+                    (want as f32).to_bits(),
+                    "decode mismatch at elem {i}: got {got}, want {want}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn relative_rounding_noise_covers_every_resident_representation() {
         let noise = |name: &str| {
@@ -5046,23 +3488,6 @@ mod tests {
         assert_eq!(super::units_bytes(&[3, 4, 5], u64::MAX), None);
     }
 
-    /// A chunk's entries are its records' addresses within it, from its
-    /// first record; the last chunk's stop at the reservation's last.
-    #[test]
-    fn a_chunk_enters_its_records_from_its_first() {
-        let address = |entries: &[u8]| {
-            entries
-                .chunks_exact(super::RECORD_TABLE_ENTRY_BYTES as usize)
-                .map(|entry| u64::from_le_bytes(entry.try_into().unwrap()))
-                .collect::<Vec<_>>()
-        };
-        // 4 records of 512 bytes a 2 KiB chunk, 10 records in all.
-        let (start, entries) = super::chunk_entries(1, 2048, 512, 10, 0x10_0000);
-        assert_eq!((start, address(&entries)), (4, vec![0x10_0000, 0x10_0200, 0x10_0400, 0x10_0600]));
-        let (start, entries) = super::chunk_entries(2, 2048, 512, 10, 0x20_0000);
-        assert_eq!((start, address(&entries)), (8, vec![0x20_0000, 0x20_0200]));
-    }
-
     /// The fragment slots a kernel places from are the inverse of `code_bit`:
     /// every (row, column) of a tile's k16 step, by the lane and slot that
     /// hold it.
@@ -5114,6 +3539,7 @@ mod tests {
     }
 
     use super::*;
+    use crate::external_tables::TQ1_DIGITS;
 
     /// Code planes split a width into a power-of-two low plane and a high
     /// plane of at most 2 bits; 7 and 11 bits have no split.
@@ -5201,79 +3627,6 @@ mod tests {
     }
 
     #[test]
-    fn overloads_resolve_each_row_by_its_operands() {
-        for backend in BackendName::ALL {
-            for info in capabilities(backend) {
-                for signature in intrinsics(info.id) {
-                    let overload = intrinsic_overloads(info.id, signature.name);
-                    assert!(overload.contains(&signature.id));
-                    assert!(overload.windows(2).all(|pair| pair[0].position() < pair[1].position()));
-                    let operands = signature
-                        .arguments
-                        .iter()
-                        .map(|argument| match argument.category {
-                            OperandCategory::Scalar(dtype) => OperandElement::Scalar(dtype),
-                            OperandCategory::Readable {
-                                representation,
-                                rank,
-                            } => OperandElement::Tensor {
-                                representation,
-                                rank,
-                            },
-                            _ => panic!("row declares a non-readable operand"),
-                        })
-                        .collect::<Vec<_>>();
-                    assert_eq!(resolve_intrinsic(overload, &operands), Some(signature.id));
-                }
-                assert!(intrinsic_overloads(info.id, "no_such_intrinsic").is_empty());
-            }
-        }
-        let matrix = capability(BackendName::Metal, "matrix").unwrap();
-        let matmul = intrinsic_overloads(matrix, "matmul");
-        assert!(matmul.len() > 1);
-        let f16 = OperandElement::Tensor {
-            representation: dense(DType::F16),
-            rank: 2,
-        };
-        let resolved = resolve_intrinsic(matmul, &[f16, f16]).unwrap();
-        assert_eq!(
-            intrinsic_denotation(resolved),
-            IntrinsicDenotation::MatrixProduct { accumulate: false }
-        );
-        assert_eq!(resolve_intrinsic(matmul, &[f16]), None);
-        assert_eq!(
-            resolve_intrinsic(matmul, &[OperandElement::Scalar(DType::F16), f16]),
-            None
-        );
-    }
-
-    #[test]
-    fn denotations_and_participation_follow_the_rows() {
-        let subgroup = capability(BackendName::Metal, "subgroup").unwrap();
-        let sum = intrinsic_overloads(subgroup, "simd_sum")[0];
-        assert_eq!(
-            intrinsic_denotation(sum),
-            IntrinsicDenotation::CohortFold {
-                op: crate::intrinsics::ReduceOp::Sum
-            }
-        );
-        let lane = intrinsic_overloads(subgroup, "lane_index")[0];
-        assert_eq!(
-            intrinsic_denotation(lane),
-            IntrinsicDenotation::ParticipantIndex
-        );
-        let cuda_matrix = capability(BackendName::Cuda, "matrix").unwrap();
-        for name in ["nvfp4_matmul", "nvfp4_matmul_add"] {
-            for id in intrinsic_overloads(cuda_matrix, name) {
-                assert_eq!(
-                    intrinsic_signature(*id).effects.participation,
-                    IntrinsicParticipation::FixedWorkgroup(128)
-                );
-            }
-        }
-    }
-
-    #[test]
     fn plane_element_dtype_is_the_plane_storage_dtype() {
         for info in representations() {
             if let RepresentationKind::Packed(layout) = &info.kind {
@@ -5284,69 +3637,6 @@ mod tests {
                     );
                 }
             }
-        }
-    }
-
-    #[test]
-    fn narrow_float_encodings_cover_subnormals_and_finite_roundtrips() {
-        assert_eq!(f16_to_f32(1), 2.0f32.powi(-24));
-        assert_eq!(f16_to_f32(0x03ff), 1023.0 * 2.0f32.powi(-24));
-        for bits in 0..=u16::MAX {
-            let sign = u32::from(bits & 0x8000) << 16;
-            let exponent = i32::from((bits >> 10) & 0x1f);
-            let mantissa = u32::from(bits & 0x03ff);
-            let exact = match exponent {
-                0x1f => 0x7f80_0000 | mantissa << 13 | sign,
-                0 => (mantissa as f32 * 2f32.powi(-24)).to_bits() | sign,
-                _ => ((1024 + mantissa) as f32 * 2f32.powi(exponent - 25)).to_bits() | sign,
-            };
-            let value = f16_to_f32(bits);
-            assert_eq!(value.to_bits(), exact, "half widening {bits:04x}");
-            if value.is_nan() {
-                let encoded = f16_bits(value);
-                assert!(f16_to_f32(encoded).is_nan(), "half NaN {bits:04x}");
-                assert_eq!(encoded & 0x8000, bits & 0x8000, "half NaN sign {bits:04x}");
-            } else {
-                assert_eq!(f16_bits(value), bits, "half encoding {bits:04x}");
-            }
-        }
-    }
-
-    #[test]
-    fn half_encoding_rounds_to_nearest_even() {
-        let cases: [(f32, u16); 14] = [
-            // Ties between 1 and its successor go to the even payload.
-            (1.0 + 2f32.powi(-11), 0x3c00),
-            (1.0 + 3.0 * 2f32.powi(-11), 0x3c02),
-            (1.0 + 2f32.powi(-11) + 2f32.powi(-20), 0x3c01),
-            // A mantissa carry adds into the exponent, including from an odd one.
-            (2.0 - 2f32.powi(-12), 0x4000),
-            (-(2.0 - 2f32.powi(-12)), 0xc000),
-            (4.0 - 2f32.powi(-11), 0x4400),
-            // Largest finite, the overflow tie, and past it.
-            (65_504.0, 0x7bff),
-            (65_519.0, 0x7bff),
-            (65_520.0, 0x7c00),
-            // Subnormal ties and the boundary into the normal range.
-            (2f32.powi(-25), 0x0000),
-            (1.5 * 2f32.powi(-25), 0x0001),
-            (3.0 * 2f32.powi(-25), 0x0002),
-            (2f32.powi(-14) - 2f32.powi(-25), 0x0400),
-            (-2f32.powi(-26), 0x8000),
-        ];
-        for (value, bits) in cases {
-            assert_eq!(f16_bits(value), bits, "{value:e}");
-        }
-    }
-
-    #[test]
-    fn narrow_nan_never_encodes_as_infinity() {
-        for bits in [0x7f80_0001, 0xff80_0001, 0x7fc0_0000, 0x7fff_ffff] {
-            let value = f32::from_bits(bits);
-            let rounded = bf16_round(value);
-            assert!(rounded.is_nan());
-            assert_eq!(rounded.to_bits() & 0xffff, 0);
-            assert!(f16_to_f32(f16_bits(value)).is_nan());
         }
     }
 
@@ -6834,172 +5124,4 @@ mod tests {
         let bytes = pseudo_random_bytes(0, tensor.tensor_bytes() as usize);
         assert!(matches!(tensor.packets(&bytes), std::borrow::Cow::Borrowed(packets) if packets == &bytes[..]));
     }
-}
-
-/// How a setup run (`SEISMIC_TEST_SETUP`, [`test_setup_only`]) ends a test
-/// that formed its setup without a device: the test stops there, its
-/// device work unrun, with this message and what it checked.
-pub const TEST_SETUP_CHECKED: &str = "seismic test setup: checked";
-/// How a setup run ends a test that reached a device ([`test_device_reached`]):
-/// nothing was checked of what it does there.
-pub const TEST_SETUP_UNCHECKED: &str = "seismic test setup: unchecked";
-
-/// Whether the test runner runs each test's setup alone
-/// (`SEISMIC_TEST_SETUP` set), the one owner of that variable: a test then
-/// forms what it would prepare and checks it without a device
-/// (`seismic_native_tests::setup`), and no test reaches one
-/// ([`test_device_reached`]).
-pub fn test_setup_only() -> bool {
-    std::env::var_os("SEISMIC_TEST_SETUP").is_some()
-}
-
-/// Where a test reaches a device (discovery, or a backend's own test
-/// device): in a setup run ([`test_setup_only`]) the test stops here,
-/// unchecked ([`TEST_SETUP_UNCHECKED`]), before any device is touched.
-pub fn test_device_reached(what: &str) {
-    if test_setup_only() {
-        panic!("{TEST_SETUP_UNCHECKED}: it {what} outside a setup, which a setup run never does");
-    }
-}
-
-/// The file the test runner asks each test's executions to be recorded in
-/// (`SEISMIC_TEST_RECORD`), the one owner of that variable; None when it
-/// asks none.
-fn test_record() -> Option<&'static std::path::Path> {
-    static RECORD: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
-    RECORD.get_or_init(|| std::env::var_os("SEISMIC_TEST_RECORD").map(Into::into)).as_deref()
-}
-
-/// Append `<event> <backend> <test>` to the runner's record, in one write,
-/// so the tests of a process record side by side. The test is the name
-/// libtest gives each test's thread; a thread it did not name (one a test
-/// or a worker pool spawned) records an empty name, which the runner reports
-/// as device use outside any test.
-fn append_test_record(path: &std::path::Path, event: &str, backend: &str) {
-    append_line(path, &format!("{event} {backend} {}\n", std::thread::current().name().unwrap_or("")));
-}
-
-fn append_line(path: &std::path::Path, line: &str) {
-    use std::io::Write;
-    std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .and_then(|mut file| file.write_all(line.as_bytes()))
-        .unwrap_or_else(|error| panic!("the test record {path:?} cannot be written: {error}"));
-}
-
-/// A device's record of the tests that used it ([`TestDevice::ran`]): every
-/// test that opened it, the first its opener, and whether each has been
-/// credited with work on its backend. A test is credited with a backend only
-/// where it worked there, never for opening a device and skipping.
-pub struct TestDevice {
-    path: &'static std::path::Path,
-    backend: BackendName,
-    /// The tests that opened the device, in order, each with whether its
-    /// work there is recorded.
-    tests: std::sync::Mutex<Vec<(Option<String>, bool)>>,
-}
-
-impl TestDevice {
-    /// Record that the current thread's test opened a device of `backend`
-    /// (every open of the process, `seismic-runtime`'s), and the device's
-    /// recorder; None when the runner records nothing.
-    pub fn opened(backend: BackendName) -> Option<TestDevice> {
-        let path = test_record()?;
-        append_test_record(path, "open", backend.as_str());
-        let test = std::thread::current().name().map(str::to_owned);
-        Some(TestDevice { path, backend, tests: std::sync::Mutex::new(vec![(test, false)]) })
-    }
-
-    /// Record that the current thread's test opened the device again: it
-    /// shares the open device another test opened.
-    pub fn reopened(&self) {
-        append_test_record(self.path, "open", self.backend.as_str());
-        let test = std::thread::current().name().map(str::to_owned);
-        let mut tests = self.tests.lock().expect("test record lock is never poisoned");
-        if !tests.iter().any(|(known, _)| *known == test) {
-            tests.push((test, false));
-        }
-    }
-
-    /// The device did work (a submission, or memory allocated on it):
-    /// recorded once per test, for the test of the thread that did it where
-    /// that test opened the device, else for the test that opened it first
-    /// (the work of a thread a test spawned).
-    pub fn ran(&self) {
-        let mut tests = self.tests.lock().expect("test record lock is never poisoned");
-        if let Some(test) = credited(&mut tests, std::thread::current().name()) {
-            append_line(self.path, &format!("run {} {}\n", self.backend.as_str(), test.as_deref().unwrap_or("")));
-        }
-    }
-}
-
-/// The test of `tests` (a device's openers, the first its opener, each with
-/// whether it is credited) that work the thread named `current` did is
-/// credited to: that thread's test where it opened the device, else the
-/// opener. None where that test is credited already.
-fn credited<'a>(tests: &'a mut [(Option<String>, bool)], current: Option<&str>) -> Option<&'a Option<String>> {
-    let index = current
-        .and_then(|name| tests.iter().position(|(known, _)| known.as_deref() == Some(name)))
-        .unwrap_or(0);
-    let (test, done) = &mut tests[index];
-    (!std::mem::replace(done, true)).then_some(&*test)
-}
-
-#[cfg(test)]
-mod test_device_tests {
-    use super::credited;
-
-    /// Work on a shared device is its submitting thread's test's, once
-    /// each; a thread no opener names (a worker a test spawned) works for
-    /// the device's opener.
-    #[test]
-    fn a_shared_devices_work_is_credited_to_the_test_whose_thread_did_it() {
-        let name = |test: &str| Some(test.to_owned());
-        let mut tests = vec![(name("opener"), false), (name("sharer"), false)];
-        assert_eq!(credited(&mut tests, Some("sharer")), Some(&name("sharer")));
-        assert_eq!(credited(&mut tests, Some("sharer")), None);
-        assert_eq!(credited(&mut tests, Some("worker")), Some(&name("opener")));
-        assert_eq!(credited(&mut tests, None), None);
-        assert_eq!(credited(&mut tests, Some("opener")), None);
-    }
-}
-
-/// Record that the current thread's test selected no device of `backend`,
-/// the backend the runner requests, to run on: it lies outside the test's
-/// domain, or the host has none.
-pub fn record_test_selected_none(backend: BackendName) {
-    if let Some(path) = test_record() {
-        append_test_record(path, "none", backend.as_str());
-    }
-}
-
-/// Record that the current thread's test asked which backend the runner
-/// requests (`requested`, None for none): it chooses its devices, so it is
-/// never a host test, and where it neither works on the requested backend
-/// nor selects none of it, it was skipped there.
-pub fn record_test_asked(requested: Option<BackendName>) {
-    if let Some(path) = test_record() {
-        append_test_record(path, "ask", requested.map_or("any", BackendName::as_str));
-    }
-}
-
-/// The backend the test runner requests (`SEISMIC_TEST_BACKEND`), the one
-/// owner of that variable: a test then runs on it alone, and is skipped
-/// where it lies outside the test's backends. None when the variable is
-/// unset; a value that names no backend panics.
-pub fn requested_test_backend() -> Option<BackendName> {
-    let name = match std::env::var("SEISMIC_TEST_BACKEND") {
-        Ok(name) => name,
-        Err(std::env::VarError::NotPresent) => return None,
-        Err(error) => panic!("invalid SEISMIC_TEST_BACKEND: {error}"),
-    };
-    Some(match name.as_str() {
-        "cpu" => BackendName::Cpu,
-        "metal" => BackendName::Metal,
-        "cuda" => BackendName::Cuda,
-        "vulkan" => BackendName::Vulkan,
-        _ => panic!("unknown SEISMIC_TEST_BACKEND {name:?}"),
-    })
 }

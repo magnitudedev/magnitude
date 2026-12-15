@@ -2,6 +2,7 @@ import gc
 import inspect
 import os
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 import ml_dtypes
 import numpy as np
@@ -10,24 +11,26 @@ import pytest
 import seismic as sm
 
 SOURCE = """\
-fn affine[N](x: &tensor[N] f32, scale: f32) -> tensor[N] f32 where N >= 0:
-    let mut y = zeros_like(x)
-    parallel for i in 0..N:
-        y[i] = x[i] * scale + 1.0
-    return y
+fn affine<dim N>(x: &[N] f32, scale: f32) -> [N] f32 where N >= 0 {
+    par for i in 0..N { x[i] * scale + 1.0 }
+}
 
-fn write[N](x: &tensor[N] f32, y: &mut tensor[N] f32):
-    parallel for i in 0..N:
-        y[i] = x[i] + 1.0
+fn write<dim N>(x: &[N] f32, y: &mut [N] f32) {
+    par for i in 0..N {
+        y[i] = x[i] + 1.0;
+    }
+}
 
-fn consume[N](x: tensor[N] f32) -> tensor[N] f32:
-    let mut y = x
-    parallel for i in 0..N:
-        y[i] = y[i] + 1.0
-    return y
+fn consume<dim N>(x: [N] f32) -> [N] f32 {
+    par for i in 0..N {
+        x[i] = x[i] + 1.0;
+    }
+    x
+}
 
-fn scalars(a: f32, b: i32, c: u32, flag: bool) -> (f32, i32, u32, bool):
-    return a, b, c, flag
+fn scalars(a: f32, b: i32, c: u32, flag: bool) -> (f32, i32, u32, bool) {
+    return (a, b, c, flag);
+}
 """
 
 
@@ -66,7 +69,20 @@ def test_source_and_bundle(tmp_path, module):
     bundle.write_bytes(data)
     with pytest.raises(sm.BundleError):
         sm.load(bundle)
-    assert list(inspect.signature(module.affine).parameters) == ["x", "scale"]
+    affine = inspect.signature(module.affine)
+    assert list(affine.parameters) == ["x", "scale"]
+    assert affine.parameters["x"].annotation["access"] == "shared"
+    assert affine.return_annotation == {
+        "kind": "tensor",
+        "access": "owned",
+        "rank": 1,
+        "element": {"fixed": "f32"},
+    }
+    assert module.write.signature.parameters["y"].annotation["access"] == "mutable"
+    assert module.consume.signature.parameters["x"].annotation["access"] == "owned"
+    assert module.affine.numerical_subjects == ("value",)
+    assert module.write.numerical_subjects == ("i1",)
+    assert module.consume.numerical_subjects == ("i0", "value")
     with pytest.raises(sm.SourceError):
         sm.load_source("fn invalid(:\n", std=False)
 
@@ -166,6 +182,8 @@ def test_workflow(kernels, dev):
     x = sm.asarray([1.0, 2.0], device=dev)
     w = sm.Workflow(device=dev)
     a = w.enqueue(kernels["affine"], x, 2)
+    with pytest.raises(TypeError):
+        kernels["consume"](sm.move(a))
     b = w.enqueue(kernels["consume"], sm.move(a))
     with pytest.raises(sm.WorkflowError):
         w.enqueue(kernels["affine"], a, 2)
@@ -181,6 +199,45 @@ def test_workflow(kernels, dev):
     np.testing.assert_array_equal(target.numpy(), [2, 3])
 
 
+def test_feedback_controls_are_visible_without_claiming_trials(module, dev):
+    request = sm.Feedback(
+        1.25, seed=2**64 - 1, experiment_memory_bytes=0, reference_work_limit=17
+    )
+    kernel = module.affine.prepare(device=dev, evaluation=request)
+    with module.affine.start_feedback(device=dev, options=request) as session:
+        report = session.report
+        assert report == session.kernel.preparation_report["feedback"]
+        with pytest.raises(sm.PreparationError):
+            session.continue_for(1)
+        assert session.report == report
+    assert session.report == report
+    for status in (report, kernel.preparation_report["feedback"]):
+        assert status["budget_seconds"] == request.search_seconds
+        assert status["seed"] == request.seed
+        assert status["experiment_memory_bytes"] == request.experiment_memory_bytes
+        assert status["reference_work_limit"] == request.reference_work_limit
+        assert status["evaluation"] == "analytical"
+        assert status["prepared_candidates"] == 1
+        assert status["trials"] == 0
+        assert status["search_controls_used"] is False
+
+
+def test_feedback_rejects_malformed_controls(module, dev):
+    for name in ("seed", "experiment_memory_bytes", "reference_work_limit"):
+        for bad, error in ((-1, ValueError), (2**64, OverflowError), (True, TypeError)):
+            with pytest.raises(error):
+                sm.Feedback(0, **{name: bad})
+
+    class Malformed(sm.Feedback):
+        def _config(self):
+            return {**super()._config(), "reference_work_limit": 1.5}
+
+    with pytest.raises(ValueError, match="reference_work_limit"):
+        module.affine.prepare(device=dev, evaluation=Malformed(0))
+    with pytest.raises(ValueError, match="reference_work_limit"):
+        module.affine.start_feedback(device=dev, options=Malformed(0))
+
+
 def test_feedback_session(module, dev):
     scope = module.affine.scope(
         dimensions={"N": sm.Interval(1, 8)}, scalars={"scale": 2.0}
@@ -189,13 +246,14 @@ def test_feedback_session(module, dev):
         device=dev, options=sm.Feedback(0, scope=scope)
     ) as session:
         first = session.kernel
-        second = session.continue_for(0)
-        assert session.kernel is second
+        with pytest.raises(sm.PreparationError):
+            session.continue_for(0)
         assert "elapsed" in session.report
+        assert session.report["budget_seconds"] == 0
     with pytest.raises(ValueError):
         session.continue_for(0)
     x = sm.asarray([2.0], device=dev)
-    np.testing.assert_array_equal(first(x, 3).numpy(), second(x, 3).numpy())
+    np.testing.assert_array_equal(first(x, 3).numpy(), [7.0])
     with pytest.raises(ValueError):
         module.affine.scope(dimensions={"bad": 1})
     with pytest.raises(ValueError):
@@ -298,18 +356,18 @@ def test_failed_workflow_retains_external_owner(kernels, dev):
     np.testing.assert_array_equal(second.run(b).numpy(), [4, 7])
 
 
-def test_native_snapshot_and_route(tmp_path):
-    if not any(d.selector.startswith("metal:") for d in sm.devices()):
-        pytest.skip("Metal device is unavailable")
-    source = """fn native_add[N](x: &tensor[N] f32) -> tensor[N] f32:
-    let mut y = zeros_like(x)
-    parallel for i in 0..N:
-        y[i] = x[i] + 1.0
-    return y
-native native_add for metal from "add.metal":
-    launch native_add:
-        threadgroups (ceil_div(N, 32), 1, 1)
-        threads_per_threadgroup (32, 1, 1)
+@pytest.fixture(scope="module")
+def native_sources(tmp_path_factory):
+    tmp_path = tmp_path_factory.mktemp("native")
+    source = """fn native_add<dim N>(x: &[N] f32) -> [N] f32 {
+    par for i in 0..N { x[i] + 1.0 }
+}
+native native_add for metal from "add.metal" {
+    launch native_add {
+        threadgroups(ceil_div(N, 32), 1, 1);
+        threads_per_threadgroup(32, 1, 1);
+    }
+}
 """
     metal = """kernel void native_add(
  device const float *x [[buffer(SEISMIC_BUFFER_X)]],
@@ -328,25 +386,59 @@ native native_add for metal from "add.metal":
     old.save(bundle)
     asset.write_text(metal.replace("+ 1.0", "+ 2.0"))
     fresh = sm.load(src, std=False)
-    assert old.identity != fresh.identity
     restored = sm.load(bundle)
+    return source, old, restored, fresh
+
+
+def test_native_snapshot(native_sources):
+    source, old, restored, fresh = native_sources
+    assert old.identity != fresh.identity
     assert restored.identity == old.identity
+    with pytest.raises(ValueError):
+        sm.load_source(source, std=False)
+
+
+def test_native_snapshot_and_route(native_sources):
+    if not any(d.selector.startswith("metal:") for d in sm.devices()):
+        pytest.skip("Metal device is unavailable")
+    _, _, restored, fresh = native_sources
     dev = sm.device("metal")
     x = sm.asarray([1.0, 2.0], device=dev)
     old_kernel = restored.native_add.prepare_native(device=dev)
     new_kernel = fresh.native_add.prepare_native(device=dev)
+    assert new_kernel.precision == sm.Precision.unconstrained()
     np.testing.assert_array_equal(old_kernel(x).numpy(), [2, 3])
     np.testing.assert_array_equal(new_kernel(x).numpy(), [3, 4])
     with pytest.raises(sm.WorkflowError):
         sm.Workflow(device=dev).enqueue(old_kernel, x)
     assert sm.testing.check(old_kernel, args=(x,)).status == "unsupported"
-    with pytest.raises(ValueError):
-        sm.load_source(source, std=False)
 
 
-def test_standard_library_and_empty_arrays(dev):
-    module = sm.load_source("fn scalar(x: f32) -> f32:\n    return x\n")
+def test_standard_library():
+    module = sm.load_source("fn scalar(x: f32) -> f32 { x }")
     assert "linear" in module.functions and "scalar" in module.functions
+    assert list(inspect.signature(module.linear).parameters) == ["x", "weight", "y"]
+    assert module.linear.dimensions == ("M", "N", "K")
+    assert module.linear.elements == ("T", "U", "V")
+
+
+def test_mnist_example_signatures():
+    module = sm.load(Path(__file__).parents[1] / "examples/mnist.seismic", std=False)
+    assert module.mnist_step.dimensions == ("B", "I", "H", "O")
+    assert module.mnist_step.signature.return_annotation["rank"] == 1
+    assert module.mnist_sgd.signature.return_annotation == {"kind": "unit"}
+    for function, ranks in (
+        (module.mnist_forward, [2, 2]),
+        (module.mnist_loss, [1, 2]),
+        (module.mnist_dense_backward, [2, 1, 2]),
+    ):
+        result = function.signature.return_annotation
+        assert result["kind"] == "tuple"
+        assert [item["rank"] for item in result["items"]] == ranks
+        assert all(item["access"] == "owned" for item in result["items"])
+
+
+def test_empty_arrays(dev):
     empty = sm.asarray(np.empty((0, 3), dtype=np.float32), device=dev)
     assert empty.numpy().shape == (0, 3)
     assert empty.reshape((0, 1, 3)).nbytes == 0
@@ -355,13 +447,18 @@ def test_standard_library_and_empty_arrays(dev):
 
 
 def test_narrow_scalars_tuple_input_and_ranges(dev):
-    source = """fn narrow(a: f16, b: bf16) -> (f16, bf16):
-    return a, b
-fn tuple_arg(pair: (f32, i32)) -> (i32, f32):
-    let (a, b) = pair
-    return b, a
-fn range_arg[N](x: &tensor[N] f32, span: range[N]) -> range[N]:
-    return span
+    source = """fn narrow(a: f16, b: bf16) -> (f16, bf16) {
+    (a, b)
+}
+
+fn tuple_arg(pair: (f32, i32)) -> (i32, f32) {
+    let (a, b) = pair;
+    return (b, a);
+}
+
+fn range_arg<dim N>(x: &[N] f32, span: Range<N>) -> Range<N> {
+    return span;
+}
 """
     module = sm.load_source(source, std=False)
     prepare = lambda f: f.prepare(device=dev, evaluation=sm.Feedback(0))
@@ -378,3 +475,66 @@ fn range_arg[N](x: &tensor[N] f32, span: range[N]) -> range[N]:
     assert kernel(tensor, range(1, 3)) == range(1, 3)
     with pytest.raises(TypeError):
         kernel(tensor, range(0, 3, 2))
+
+
+@pytest.fixture(scope="module")
+def reorder():
+    source = """\
+fn reorder(input: (f32, (i32, bool))) -> ((bool, f32), i32) {
+    let (scale, (index, flag)) = input;
+    ((flag, scale), index)
+}
+"""
+    return sm.load_source(source, std=False).reorder
+
+
+def test_optional_index_is_a_scalar_even_when_absent(dev):
+    source = """
+fn reverse(pair: (Index<4>, Option<Index<4>>)) -> (Option<Index<4>>, Index<4>) {
+    let (i, j) = pair;
+    (j, i)
+}
+"""
+    fun = sm.load_source(source, std=False).reverse
+    assert inspect.signature(fun).return_annotation["items"][0] == {"kind": "opt_index"}
+    kernel = fun.prepare(device=dev, evaluation=sm.Feedback(0))
+    for index in (None, 0, 3):
+        assert kernel((2, index)) == (index, 2)
+    workflow = sm.Workflow(device=dev)
+    first = workflow.enqueue(kernel, (2, None))
+    index, present = first
+    second = workflow.enqueue(kernel, (present, index))
+    assert workflow.run((first, second)) == ((None, 2), (None, 2))
+    for index in (4, 2**32 - 1, 2**32):
+        with pytest.raises(sm.InvocationError):
+            kernel((2, index))
+
+
+def test_nested_tuple_signature_and_scope(reorder):
+    signature = inspect.signature(reorder)
+    assert list(signature.parameters) == ["input"]
+    scale, pair = signature.parameters["input"].annotation["items"]
+    index, flag = pair["items"]
+    assert [scale["dtype"], index["dtype"], flag["dtype"]] == ["f32", "i32", "bool"]
+    assert signature.return_annotation["items"] == [
+        {"kind": "tuple", "items": [flag, scale]},
+        index,
+    ]
+    assert reorder.numerical_subjects == ("r0_0", "r0_1", "r1")
+    reorder.scope(scalars={"input[0]": 1.5, "input[1][0]": -7, "input[1][1]": True})
+    with pytest.raises(ValueError):
+        reorder.scope(scalars={"input[1]": 0})
+
+
+def test_nested_tuple_binding_and_results(reorder, dev):
+    kernel = reorder.prepare(device=dev, evaluation=sm.Feedback(0))
+    data = (np.float32(1.5), (np.int32(-7), np.bool_(True)))
+    expected = ((data[1][1], data[0]), data[1][0])
+    assert kernel(input=data) == expected
+    with pytest.raises(TypeError):
+        kernel((1.5, -7, True))
+    workflow = sm.Workflow(device=dev)
+    pending = workflow.enqueue(kernel, data)
+    (flag, scale), index = pending
+    again = workflow.enqueue(kernel, input=(scale, (index, flag)))
+    assert workflow.run((pending, again)) == (expected, expected)

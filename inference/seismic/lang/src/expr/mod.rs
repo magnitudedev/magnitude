@@ -1,21 +1,10 @@
-//! The one symbolic expression and constraint system (spec §5).
+//! Interned symbolic expressions for source dimensions and entry constraints.
 //!
-//! One hash-consed typed DAG per entry. The same interned node drives solver
-//! constraints, partial evaluation, applicability guards, runtime layout and
-//! geometry, allocation sizes, numerical bounds, and duration comparison. There is
-//! no second AST: consumers compile nodes into evaluators (`compiled`) but
-//! never translate them into an independently editable representation.
-//!
-//! Handles are `Copy` indices into one [`ExprArena`]; a handle is valid only
-//! for the arena that produced it. Mixing arenas is a panic (§13.3.2).
-//!
-//! Semantics: `NatExpr` and `IntExpr` denote mathematical integers. Runtime
-//! representability is a domain restriction (§5.2), never wrapping. Typed source
-//! word recipes execute their declared modular semantics before injecting their
-//! result into mathematical Int.
-//!
-//! Ownership: W3 owns the internals of this module; the public surface below
-//! is frozen by W0.
+//! A handle belongs to the arena that produced it. Keep handles local to
+//! their entry and persist the source when rebuilding the expressions.
+//! Natural and signed integers here are mathematical integers. A typed
+//! source word operation applies its declared modular arithmetic before
+//! converting its result to a mathematical integer.
 
 use crate::ids::{DimensionId, ParameterId};
 use crate::types::DType;
@@ -54,30 +43,6 @@ impl fmt::Debug for ArenaId {
     }
 }
 
-/// Arena-owned handles serialize as (owner slot, ordinal) inside a
-/// checked-bundle encode, and decode onto the owner allocated for that slot
-/// (`crate::wire`).
-macro_rules! arena_handle_wire {
-    ($kind:ident, $name:ident $(<$parameter:ident>)?, $construct:expr) => {
-        impl$(<$parameter>)? serde::Serialize for $name$(<$parameter>)? {
-            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-                use serde::ser::Error as _;
-                let slot = crate::wire::encode_arena(self.owner).map_err(S::Error::custom)?;
-                (slot, self.index).serialize(serializer)
-            }
-        }
-        impl<'de $(, $parameter)?> serde::Deserialize<'de> for $name$(<$parameter>)? {
-            fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-                use serde::de::Error as _;
-                let (slot, index) = <(u32, u32)>::deserialize(deserializer)?;
-                let owner = crate::wire::decode_arena(slot, crate::wire::ArenaHandle::$kind, index)
-                    .map_err(D::Error::custom)?;
-                Ok(($construct)(owner, index))
-            }
-        }
-    };
-}
-
 pub mod compiled;
 pub(crate) mod poly;
 
@@ -94,12 +59,6 @@ impl<Sort> fmt::Debug for Expr<Sort> {
         write!(f, "{:?}.expr#{}", self.owner, self.index)
     }
 }
-
-arena_handle_wire!(Node, Expr<Sort>, |owner, index| Expr {
-    owner,
-    index,
-    sort: PhantomData
-});
 
 /// Sort markers.
 pub mod sort {
@@ -139,11 +98,9 @@ impl fmt::Debug for SymbolId {
     }
 }
 
-arena_handle_wire!(Symbol, SymbolId, |owner, index| SymbolId { owner, index });
-
 /// What a symbol stands for. Construction is available only through the
 /// typed allocator corresponding to each semantic category.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SymbolKind {
     /// A source declaration's symbolic shape parameter before entry
     /// monomorphization. Checker-private and forbidden from every public
@@ -178,7 +135,7 @@ pub enum SymbolKind {
 
 /// One scalar component of a call-schema parameter: the value of a scalar or
 /// `index` parameter, or one endpoint of a `range` parameter.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ScalarArgument {
     pub parameter: ParameterId,
     pub component: ScalarComponent,
@@ -229,18 +186,6 @@ pub struct LoopBinderId {
     owner: ArenaId,
     index: u32,
 }
-
-arena_handle_wire!(TargetConstant, TargetConstantId, |owner, index| {
-    TargetConstantId { owner, index }
-});
-arena_handle_wire!(Decision, DecisionId, |owner, index| DecisionId {
-    owner,
-    index
-});
-arena_handle_wire!(LoopBinder, LoopBinderId, |owner, index| LoopBinderId {
-    owner,
-    index
-});
 
 /// The sort of a symbol's value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -299,15 +244,13 @@ pub enum FoldOp {
     Max,
 }
 
-/// The arena: one per `LogicalEntry`, moved (not copied) through
-/// `PlanSpace`, shared read-only by `FrozenPlan` and evaluators afterwards.
+/// A checked entry's shared expression arena.
 ///
 /// Every constructor interns: structurally equal nodes are one handle.
 /// Divisions record their nonzero-divisor side condition, which is exposed
 /// through [`ExprArena::side_conditions`] and must be conjoined into any
 /// predicate that claims totality.
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(transparent)]
+#[derive(Debug)]
 pub struct ExprArena {
     inner: internals::Arena,
 }
@@ -731,26 +674,6 @@ impl ExprArena {
             .duration_sum_range(binder, start, extent, duration)
     }
 
-    // ----- named roots -----------------------------------------------------
-
-    /// Registers a named derived root (layout stride, launch geometry, byte
-    /// size) so downstream artifacts reference it by handle and consumers can
-    /// enumerate what a plan evaluates.
-    pub fn root(&mut self, name: RootName, node: AnyExpr) -> RootId {
-        self.inner.root(name, node)
-    }
-    pub fn roots(&self) -> impl Iterator<Item = (RootId, &RootName, AnyExpr)> + '_ {
-        self.inner.roots()
-    }
-
-    /// Deterministic content identity for an ordered set of named roots.
-    /// Arena-owner nonces and raw interning indices are excluded; operation
-    /// structure, constants, semantic symbol kinds, symbol ordinals, decision
-    /// domains and root names are included.
-    pub fn canonical_digest(&self, roots: &[RootId]) -> ExprDigest {
-        self.inner.canonical_digest(roots)
-    }
-
     // ----- analysis --------------------------------------------------------
 
     /// The conjunction of every side condition (nonzero divisors, exact
@@ -977,7 +900,7 @@ scalar_sort!(U32, u32, DType::U32, u64::from);
 scalar_sort!(U64, u64, DType::U64, |value: u64| value);
 
 /// One additive contribution to a physical duration interval, in nanoseconds.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct DurationTerm {
     /// Exact structural multiplicity derived from executable semantics.
     pub demand: NatExpr,
@@ -1098,7 +1021,7 @@ impl DurationEstimate {
 }
 
 /// A sort-erased handle, for analysis entry points.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum AnyExpr {
     Nat(NatExpr),
     Int(IntExpr),
@@ -1108,7 +1031,7 @@ pub enum AnyExpr {
 }
 
 /// An actual typed input to the shared word-result scalar recipe.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ScalarOperand {
     Word { dtype: DType, value: IntExpr },
     Scalar(ErasedScalarExpr),
@@ -1140,11 +1063,6 @@ pub struct ErasedScalarExpr {
     owner: ArenaId,
     index: u32,
 }
-
-arena_handle_wire!(Node, ErasedScalarExpr, |owner, index| ErasedScalarExpr {
-    owner,
-    index
-});
 
 impl From<NatExpr> for AnyExpr {
     fn from(e: NatExpr) -> Self {
@@ -1181,188 +1099,6 @@ impl<T: ScalarSort> Expr<sort::Scalar<T>> {
             owner: self.owner,
             index: self.index,
         }
-    }
-}
-
-/// Name of a derived root.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum RootName {
-    /// An actual scalar/quantity operand of a structured region result.
-    RegionOperand {
-        operand: u32,
-    },
-    /// Byte size of one global allocation.
-    AllocationBytes {
-        allocation: u32,
-    },
-    /// Byte offset of a buffer view within its allocation.
-    ViewOffset {
-        view: u32,
-    },
-    /// Element stride of one axis of a buffer view.
-    ViewStride {
-        view: u32,
-        axis: u32,
-    },
-    /// Extent of one axis of a buffer view.
-    ViewExtent {
-        view: u32,
-        axis: u32,
-    },
-    /// Launch grid of one kernel, one axis.
-    LaunchGrid {
-        launch: u32,
-        axis: u8,
-    },
-    /// Workgroup size of one kernel, one axis.
-    Workgroup {
-        launch: u32,
-        axis: u8,
-    },
-    /// Whether a launch is empty and therefore skipped.
-    LaunchEmpty {
-        launch: u32,
-    },
-    /// The complete hard-constraint conjunction of an implementation.
-    HardConstraints,
-    /// Predicate of one structured schedule branch.
-    ScheduleCondition {
-        control: u32,
-    },
-    /// Inclusive start of one structured schedule repeat.
-    RepeatStart {
-        repeat: u32,
-    },
-    /// Exclusive end of one structured schedule repeat.
-    RepeatEnd {
-        repeat: u32,
-    },
-    /// The finite choice symbol controlling one schedule `Choose`.
-    ScheduleChoice {
-        control: u32,
-    },
-    /// One arena-valued natural argument of a kernel.
-    KernelNatArgument {
-        kernel: u32,
-        argument: u32,
-    },
-    /// One arena-valued scalar argument of a kernel.
-    KernelScalarArgument {
-        kernel: u32,
-        argument: u32,
-    },
-    /// One axis of a schedule scalar-read index.
-    ScalarReadIndex {
-        step: u32,
-        axis: u32,
-    },
-    /// Actual value expression of one reached host schedule operation.
-    HostEvaluation {
-        step: u32,
-    },
-    /// Declared public extent checked by one reached result publication.
-    PublishedExtent {
-        step: u32,
-        axis: u32,
-    },
-    /// One extent of a kernel-local allocation.
-    LocalExtent {
-        kernel: u32,
-        local: u32,
-        axis: u32,
-    },
-    LocalOffset {
-        launch: u32,
-        local: u32,
-    },
-    LocalStride {
-        launch: u32,
-        local: u32,
-        axis: u32,
-    },
-    LocalClassBytes {
-        launch: u32,
-        class: u8,
-    },
-    /// Canonical native-unit offset of one addressable intrinsic lease.
-    AddressableResourceOffset {
-        kernel: u32,
-        lease: u32,
-    },
-    /// Native-unit extent of one addressable intrinsic lease.
-    AddressableResourceUnits {
-        kernel: u32,
-        lease: u32,
-    },
-    /// Exact physical invocation-scratch bytes used to realize one local
-    /// address-space class for a launch.
-    LaunchScratchBytes {
-        launch: u32,
-        class: u8,
-    },
-    /// One compiler-owned backend ABI allocation of a launch.
-    LaunchAbiBytes {
-        launch: u32,
-        allocation: u32,
-    },
-    /// One intrinsic-declared resource expression.
-    IntrinsicWorkgroupBytes {
-        kernel: u32,
-        resource: u32,
-    },
-    IntrinsicParticipantBytes {
-        kernel: u32,
-        resource: u32,
-    },
-    IntrinsicRegisterBytes {
-        kernel: u32,
-        resource: u32,
-    },
-    /// An implementation's applicability guard.
-    Guard,
-    /// An implementation's modeled physical duration.
-    Duration,
-    /// A numerical error bound of one output.
-    ErrorBound {
-        output: u32,
-    },
-    /// Exact finite-choice predicate guarding one composed child numerical
-    /// transfer. This is part of implementation identity; the arena-local
-    /// decision handle itself is never persisted.
-    NumericalCondition {
-        child: u32,
-    },
-    /// Dynamic multiplicity of one operation in the recursively composed
-    /// numerical transfer.
-    NumericalOperationMultiplicity {
-        operation: u32,
-    },
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct RootId {
-    owner: ArenaId,
-    index: u32,
-}
-
-arena_handle_wire!(Root, RootId, |owner, index| RootId { owner, index });
-
-/// Stable SHA-256 content identity of canonical expression roots.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct ExprDigest([u8; 32]);
-
-impl ExprDigest {
-    pub fn bytes(self) -> [u8; 32] {
-        self.0
-    }
-}
-
-impl fmt::Debug for ExprDigest {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for byte in self.0 {
-            write!(f, "{byte:02x}")?;
-        }
-        Ok(())
     }
 }
 
@@ -1761,12 +1497,11 @@ mod invocation_tests {
         let axis0 = arena.call_stride_symbol(parameter, 0);
         let first = arena.nat_symbol(stride);
         let second = arena.nat_symbol(axis0);
-        let first_root = arena.root(RootName::ViewStride { view: 0, axis: 0 }, first.into());
-        let second_root = arena.root(RootName::ViewStride { view: 0, axis: 0 }, second.into());
-        assert_ne!(
-            arena.canonical_digest(&[first_root]),
-            arena.canonical_digest(&[second_root])
-        );
+        let mut strides = Assignment::new();
+        strides.bind(stride, SymbolValue::Nat(1u32.into()));
+        strides.bind(axis0, SymbolValue::Nat(128u32.into()));
+        assert_eq!(arena.eval_nat_u64(first, &strides).unwrap(), 1);
+        assert_eq!(arena.eval_nat_u64(second, &strides).unwrap(), 128);
     }
 
     #[test]

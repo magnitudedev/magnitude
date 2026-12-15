@@ -1,10 +1,18 @@
-# Per-head RMS norm of the recurrence output, gated: y[h] = norm(result[h]) * w * silu(z[h]).
-# `result` is this kernel's read-only input name; the written result is `y`.
-fn gated_norm[NV, W](result: &tensor[NV, W] bf16, w: &tensor[W] bf16, z: &tensor[1, NV * W] bf16, eps: f32, y: &mut tensor[1, NV * W] bf16):
-    parallel for heads in 0..NV:
-        let wt = f32(w)
-        let x = f32(result[heads])
-        let g = f32(z[0, heads * W : (heads + 1) * W])
-        let ss = sum_any_order(x * x)
-        let inv = rsqrt(ss / f32(W) + eps)
-        y[0, heads * W : (heads + 1) * W] = x * inv * wt * (g / (1.0 + exp(-g)))
+fn gated_norm<dim NV, dim W>(
+    result: &[NV, W] bf16, w: &[W] bf16, z: &[1, NV * W] bf16, eps: f32,
+    y: &mut [1, NV * W] bf16,
+) {
+    par for head in 0..NV {
+        let ss: f32 = reduce(Sum) for k in 0..W {
+            let v = f32(result[head, k]);
+            v * v
+        };
+        let inv = rsqrt(ss / f32(W) + eps);
+        par for col in 0..W {
+            let i = head * W + col;
+            let g = f32(z[0, i]);
+            let normed = f32(result[head, col]) * inv * f32(w[col]);
+            y[0, i] = bf16(normed * (g / (1.0 + exp(-g))));
+        }
+    }
+}

@@ -1,0 +1,146 @@
+// Hierarchical K-quant representations (5 resident formats, 5 GGUF wires).
+
+// GGUF Q2_K: unsigned 2-bit codes, 4-bit scale and 4-bit min per 16 values,
+// under one f16 scale factor `d` and one f16 min factor `dmin` per 256.
+repr q2k: Numeric {
+    super_block = 256;
+    sub_block = 16;
+    plane words: u2 @elem;
+    plane coefficients: [2] u4 @sub;
+    plane scale_factor: f16 @super;
+    plane bias_factor: f16 @super;
+    layouts = [packet, rows16, rows8, mma16, rows32];
+    operands = [rounded];
+
+    wire gguf_q2_k(packet_bytes = 84) {
+        route words = split(16 * 8, 2, 128);
+        route coefficients = run(0, 4);
+        route scale_factor = f16(run(80 * 8, 16));
+        route bias_factor = f16(run(82 * 8, 16));
+    }
+
+    fn decode(self) -> [256] f32 {
+        let d = f32(self.scale_factor);
+        let dmin = f32(self.bias_factor);
+        par for i in 0..256 {
+            let sb = i / 16;
+            let sc = f32(self.coefficients[sb, 0]);
+            let mn = f32(self.coefficients[sb, 1]);
+            d * sc * f32(self.words[i]) - dmin * mn
+        }
+    }
+}
+
+// GGUF Q3_K: 3-bit codes offset by 4, 6-bit scale code offset by 32 per 16 values,
+// under one f16 factor `d` per 256.
+repr q3k: Numeric {
+    super_block = 256;
+    sub_block = 16;
+    plane words: u3 @elem;
+    plane coefficients: u6 @sub;
+    plane scale_factor: f16 @super;
+    layouts = [packet, rows16, rows8, mma16, rows32];
+    operands = [rounded];
+
+    wire gguf_q3_k(packet_bytes = 110) {
+        route words = split(32 * 8, 2, 128) | split(0, 1, 256);
+        route coefficients = split(96 * 8, 4, 16) | split(104 * 8, 2, 16);
+        route scale_factor = f16(run(108 * 8, 16));
+    }
+
+    fn decode(self) -> [256] f32 {
+        let d = f32(self.scale_factor);
+        par for i in 0..256 {
+            let sc = f32(self.coefficients[i / 16]) - 32.0;
+            d * sc * (f32(self.words[i]) - 4.0)
+        }
+    }
+}
+
+// GGUF Q4_K: unsigned 4-bit codes, 6-bit scale and 6-bit min per 32 values,
+// under one f16 scale factor `d` and one f16 min factor `dmin` per 256.
+repr q4k: Numeric {
+    super_block = 256;
+    sub_block = 32;
+    plane words: u4 @elem;
+    plane coefficients: [2] u6 @sub;
+    plane scale_factor: f16 @super;
+    plane bias_factor: f16 @super;
+    layouts = [packet, rows16, rows8, mma16, rows32];
+    operands = [rounded];
+
+    wire gguf_q4_k(packet_bytes = 144) {
+        route words = split(16 * 8, 4, 64);
+        route coefficients = k_scales;
+        route scale_factor = f16(run(0, 16));
+        route bias_factor = f16(run(2 * 8, 16));
+    }
+
+    fn decode(self) -> [256] f32 {
+        let d = f32(self.scale_factor);
+        let dmin = f32(self.bias_factor);
+        par for i in 0..256 {
+            let sb = i / 32;
+            let sc = f32(self.coefficients[sb, 0]);
+            let mn = f32(self.coefficients[sb, 1]);
+            d * sc * f32(self.words[i]) - dmin * mn
+        }
+    }
+}
+
+// GGUF Q5_K: unsigned 5-bit codes, 6-bit scale and 6-bit min per 32 values,
+// under one f16 scale factor `d` and one f16 min factor `dmin` per 256.
+repr q5k: Numeric {
+    super_block = 256;
+    sub_block = 32;
+    plane words: u5 @elem;
+    plane coefficients: [2] u6 @sub;
+    plane scale_factor: f16 @super;
+    plane bias_factor: f16 @super;
+    layouts = [packet, rows16, rows8, mma16, rows32];
+    operands = [rounded];
+
+    wire gguf_q5_k(packet_bytes = 176) {
+        route words = split(48 * 8, 4, 64) | split(16 * 8, 1, 256);
+        route coefficients = k_scales;
+        route scale_factor = f16(run(0, 16));
+        route bias_factor = f16(run(2 * 8, 16));
+    }
+
+    fn decode(self) -> [256] f32 {
+        let d = f32(self.scale_factor);
+        let dmin = f32(self.bias_factor);
+        par for i in 0..256 {
+            let sb = i / 32;
+            let sc = f32(self.coefficients[sb, 0]);
+            let mn = f32(self.coefficients[sb, 1]);
+            d * sc * f32(self.words[i]) - dmin * mn
+        }
+    }
+}
+
+// GGUF Q6_K: 6-bit codes offset by 32, signed 8-bit scale per 16 values,
+// under one f16 factor `d` per 256.
+repr q6k: Numeric {
+    super_block = 256;
+    sub_block = 16;
+    plane words: u6 @elem;
+    plane coefficients: i8 @sub;
+    plane scale_factor: f16 @super;
+    layouts = [packet, rows16, rows8, mma16, rows32];
+    operands = [rounded];
+
+    wire gguf_q6_k(packet_bytes = 210) {
+        route words = split(0, 4, 128) | split(128 * 8, 2, 128);
+        route coefficients = run(192 * 8, 8);
+        route scale_factor = f16(run(208 * 8, 16));
+    }
+
+    fn decode(self) -> [256] f32 {
+        let d = f32(self.scale_factor);
+        par for i in 0..256 {
+            let sc = f32(self.coefficients[i / 16]);
+            d * sc * (f32(self.words[i]) - 32.0)
+        }
+    }
+}

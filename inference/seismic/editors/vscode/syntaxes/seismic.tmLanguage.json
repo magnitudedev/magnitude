@@ -4,82 +4,25 @@
   "scopeName": "source.seismic",
   "patterns": [
     {
-      "name": "comment.line.number-sign.seismic",
-      "match": "#.*$"
+      "name": "comment.line.double-slash.seismic",
+      "match": "//.*$"
     },
     {
-      "name": "meta.native.seismic",
-      "begin": "^(native)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s+(for)\\s+(cpu|cuda|metal)\\s+(from)\\b",
-      "beginCaptures": {
-        "1": {
-          "name": "storage.type.native.seismic"
-        },
-        "2": {
-          "name": "entity.name.function.seismic"
-        },
-        "3": {
-          "name": "keyword.control.seismic"
-        },
-        "4": {
-          "name": "support.constant.backend.seismic"
-        },
-        "5": {
-          "name": "keyword.control.seismic"
-        }
-      },
-      "end": "^(?=\\S)",
-      "patterns": [
-        {
-          "match": "^\\s+(launch)\\s+([A-Za-z_][A-Za-z0-9_]*)",
-          "captures": {
-            "1": {
-              "name": "keyword.control.native.seismic"
-            },
-            "2": {
-              "name": "entity.name.function.kernel.seismic"
-            }
-          }
-        },
-        {
-          "match": "^\\s+(scratch)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s+(bytes)\\b",
-          "captures": {
-            "1": {
-              "name": "keyword.control.native.seismic"
-            },
-            "2": {
-              "name": "variable.other.scratch.seismic"
-            },
-            "3": {
-              "name": "keyword.control.native.seismic"
-            }
-          }
-        },
-        {
-          "name": "keyword.control.native.seismic",
-          "match": "^\\s+(?:static|params|threadgroups|threads_per_threadgroup|shared_bytes)\\b"
-        },
-        {
-          "name": "storage.modifier.arithmetic.seismic",
-          "match": "\\barithmetic\\b(?=\\s+[A-Za-z_])"
-        },
-        {
-          "include": "$self"
-        }
-      ]
+      "include": "#block-comment"
     },
     {
       "name": "string.quoted.double.seismic",
       "begin": "\"",
-      "end": "\"",
+      "end": "\"|$",
       "patterns": [
         {
-          "name": "constant.character.escape.seismic",
-          "match": "\\\\."
+          "name": "invalid.illegal.asset-path.seismic",
+          "match": "[\\\\\\x00-\\x1f]"
         }
       ]
     },
     {
-      "match": "\\b(fn|lower)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+      "match": "\\b(fn|native|launch)\\s+([A-Za-z_][A-Za-z0-9_]*)\\b",
       "captures": {
         "1": {
           "name": "storage.type.function.seismic"
@@ -90,76 +33,226 @@
       }
     },
     {
-      "name": "keyword.control.seismic",
-      "match": "\\b(?:fn|lower|native|requires|where|for|in|if|else|let|mut|parallel|return)\\b"
-    },
-    {
-      "match": "(&)(?=\\s*(?:mut\\s+)?tensor\\b)",
+      "match": "\\b(struct|enum|repr)\\s+([A-Za-z_][A-Za-z0-9_]*)\\b",
       "captures": {
         "1": {
-          "name": "storage.modifier.reference.seismic"
-        }
-      }
-    },
-    {
-      "name": "keyword.operator.word.seismic",
-      "match": "\\b(?:and|or|not)\\b"
-    },
-    {
-      "name": "constant.language.seismic",
-      "match": "\\b(?:true|false|inf)\\b"
-    },
-    {
-      "match": "\\b(cuda|metal)(\\.)([A-Za-z_][A-Za-z0-9_]*)(?:(\\.)([A-Za-z_][A-Za-z0-9_]*))?\\b",
-      "captures": {
-        "1": {
-          "name": "support.type.backend.seismic"
+          "name": "storage.type.seismic"
         },
         "2": {
-          "name": "punctuation.accessor.seismic"
-        },
-        "3": {
-          "name": "support.class.capability.seismic"
-        },
-        "4": {
-          "name": "punctuation.accessor.seismic"
-        },
-        "5": {
-          "name": "support.function.intrinsic.seismic"
+          "name": "entity.name.type.seismic"
         }
       }
     },
     {
-      "name": "support.constant.backend.seismic",
-      "match": "(?<=\\bfor\\s)(?:cpu|cuda|metal)\\b"
+      "match": "\\b(dim|const)\\s+([A-Za-z_][A-Za-z0-9_]*)\\b",
+      "captures": {
+        "1": {
+          "name": "storage.modifier.seismic"
+        },
+        "2": {
+          "name": "entity.name.type.parameter.seismic"
+        }
+      }
+    },
+    {
+      "match": "\\b(plane|lut|grid|wire|route)\\s+([A-Za-z_][A-Za-z0-9_]*)\\b",
+      "captures": {
+        "1": {
+          "name": "keyword.declaration.representation.seismic"
+        },
+        "2": {
+          "name": "variable.other.member.seismic"
+        }
+      }
+    },
+    {
+      "match": "\\b(for)\\s+(metal|cpu|cuda|vulkan)\\s+(from)\\b",
+      "captures": {
+        "1": {
+          "name": "keyword.control.seismic"
+        },
+        "2": {
+          "name": "support.constant.backend.seismic"
+        },
+        "3": {
+          "name": "keyword.control.seismic"
+        }
+      }
+    },
+    {
+      "match": "\\b(collective)\\s+(all_reduce|reduce_scatter|all_gather|send_recv)\\b",
+      "captures": {
+        "1": {
+          "name": "keyword.control.seismic"
+        },
+        "2": {
+          "name": "support.function.collective.seismic"
+        }
+      }
+    },
+    {
+      "match": "(@)\\s*(elem|sub|super|carried|Slab|Paged)\\b",
+      "captures": {
+        "1": {
+          "name": "punctuation.definition.annotation.seismic"
+        },
+        "2": {
+          "name": "entity.other.attribute-name.seismic"
+        }
+      }
+    },
+    {
+      "match": "(@)\\s*(\\d[\\d_]*)(x)(\\d[\\d_]*)\\b",
+      "captures": {
+        "1": {
+          "name": "punctuation.definition.annotation.seismic"
+        },
+        "2": {
+          "name": "constant.numeric.seismic"
+        },
+        "3": {
+          "name": "keyword.operator.seismic"
+        },
+        "4": {
+          "name": "constant.numeric.seismic"
+        }
+      }
     },
     {
       "name": "storage.type.seismic",
-      "match": "\\b(?:tensor|index|range|void|f32|tf32|bf16|f16|fp8_e4m3|fp8_e5m2|fp6_e2m3|fp6_e3m2|fp4_e2m1|i32|u32|bool)\\b"
+      "match": "\\b(?:fn|struct|enum|repr)\\b"
     },
     {
-      "name": "entity.name.type.parameter.seismic",
-      "match": "\\b[A-Z][A-Za-z0-9_]*\\b"
+      "name": "storage.modifier.seismic",
+      "match": "\\b(?:mut|witness|exact|dim|const)\\b"
+    },
+    {
+      "name": "keyword.control.seismic",
+      "match": "\\b(?:if|else|match|return|let|where|for|in|into)\\b"
+    },
+    {
+      "name": "keyword.control.parallel.seismic",
+      "match": "\\b(?:par|stream|reduce|reduce_by_index|scan|contract|publish|prune_when)\\b"
+    },
+    {
+      "name": "constant.language.seismic",
+      "match": "\\b(?:true|false|inf|None|zeros)\\b"
+    },
+    {
+      "name": "variable.language.seismic",
+      "match": "\\b(?:self)\\b"
+    },
+    {
+      "name": "variable.language.wildcard.seismic",
+      "match": "\\b_\\b"
+    },
+    {
+      "name": "storage.modifier.reference.seismic",
+      "match": "&(?=\\s*(?:mut\\b|\\[|Ring\\b))"
+    },
+    {
+      "name": "storage.type.seismic",
+      "match": "\\b(?:bool|f32|bf16|f16|i32|u32|u64|u1|u2|u3|u4|u5|u6|i4|i8|u8|u16|e2m1|e4m3|ue4m3|e8m0)\\b"
+    },
+    {
+      "name": "support.type.seismic",
+      "match": "\\b(?:Index|Range|Option|Ring|Lease|Self|Numeric|Float|MultiPlane|Repr|PeekStatus|TopKEntry)\\b"
+    },
+    {
+      "name": "constant.language.variant.seismic",
+      "match": "\\b(?:Some|InFlight|Streaming|Ready|Draining|Retired|Answered|TimedOut|Cancelled|Failed|Pending)\\b"
+    },
+    {
+      "name": "support.constant.law.seismic",
+      "match": "\\b(?:Sum|Prod|Min|Max|BitAnd|BitOr|BitXor|And|Or|ArgMax|ArgMin|ArgMaxTieHighest|ArgMaxTieLowest|ArgMinTieLowest|OnlineSoftmax|TopK|HouseholderDelta|KimiDelta|DiagonalSsm|DiagonalAffine|GumbelPhiloxUpperBound)\\b"
+    },
+    {
+      "name": "support.function.native.seismic",
+      "match": "\\b(?:threadgroups|threads_per_threadgroup|shared_bytes)\\b(?=\\s*\\()"
+    },
+    {
+      "name": "keyword.other.representation.seismic",
+      "match": "\\b(?:super_block|sub_block|group|layouts|operands|packet_bytes|grid_planes|lanes|signs|delta|entry_bits)\\b(?=\\s*=(?!=))"
+    },
+    {
+      "name": "variable.parameter.seismic",
+      "match": "\\b(?:init|scope|peer)\\b(?=\\s*=(?!=))"
+    },
+    {
+      "name": "support.constant.representation.seismic",
+      "match": "\\b(?:packet|rows8|rows16|rows32|mma16|rounded|nvfp4_rows|nvfp4_four_over_six_mae|mxfp8_rows|parity7|explicit8|none)\\b"
+    },
+    {
+      "name": "support.constant.scope.seismic",
+      "match": "\\b(?:cta|device|multi_gpu|system)\\b(?=\\s*[,)])"
+    },
+    {
+      "name": "support.constant.collective.seismic",
+      "match": "\\b(?:sum|argmax|min|max)\\b(?=\\s*,)"
+    },
+    {
+      "name": "support.function.route.seismic",
+      "match": "\\b(?:run|split|strided|grouped|tiled|k_scales|segments|lookup|e2m1_pos_zero|tq1_digits)\\b(?=\\s*(?:\\(|::\\s*<|<[^;{}<>]*>\\s*\\())"
+    },
+    {
+      "name": "support.function.builtin.seismic",
+      "match": "\\b(?:abs|alibi_slope|align_up|atan2|bitcast_f32|bitcast_u32|cap_logit|ceil|ceil_div|clamp|clz|conv_step|copysign|cos|ctz|delta_replay_step|erf|exp|exp2|floor|fma|gelu|gelu_f32|gelu_tanh|gelu_tanh_f32|gumbel|householder_step|householder_step_taped|householder_step_with_innov|is_finite|is_inf|is_nan|kimi_replay_step|kimi_step|kimi_step_taped|l2_norm|l2_norm_scaled|layer_norm|log|log2|logit_softcap|markov_gate_step|max|min|ngram_hash|norm_head|online_softmax_identity|online_softmax_term|pack_bits|philox|philox_gumbel|philox_u32|popcnt|pow|prepare_head|progressive_coarse_weight|progressive_exact_weight|progressive_mid_weight|publish_site|quantized_code|quantized_code_max|quantized_code_min|range|relu|relu_sq|rint|rms_norm|rope_cos|rope_sin|rotary_apply|rotary_pair|rotate_head|round|rsqrt|select_bit|short_conv_step|sigmoid|sigmoid_f32|silu|silu_f32|sin|situ|softmax_sink|softplus|softplus_f32|sqrt|sqrt_softplus|ssm_replay_step|ssm_step|ssm_step_taped|tanh|trunc|unpack_kimi_tape|unpack_ssm_tape|unpack_tape)\\b(?=\\s*(?:\\(|::\\s*<|<[^;{}<>]*>\\s*\\())"
+    },
+    {
+      "name": "support.function.builtin.seismic",
+      "match": "\\b(?:chain|encode|decode|operands|prepared_rows|prepared_tiles|linear_scaled_rows|linear_values|pack_tape_vh|pack_tape_kh|gumbel_candidate|exact_candidate|rht_sign|fwht_256|packing_bound_of|disjoint_values|selection_capacity|unique_present|disjoint_segments|disjoint_ranges)\\b(?=\\s*(?:\\(|::\\s*<|<[^;{}<>]*>\\s*\\())"
+    },
+    {
+      "name": "support.function.method.seismic",
+      "match": "(?<=\\.)(?:len|signal|peek|await|view|views|retire|drain|drain_and_retire|is_none|is_some|is_empty|unwrap|unwrap_or|split_at|enumerate|zip|flatten|meta|saturating_add|saturating_sub|wrapping_add|wrapping_sub)\\b(?=\\s*(?:\\(|::\\s*<|<[^;{}<>]*>\\s*\\())"
     },
     {
       "name": "constant.numeric.seismic",
-      "match": "\\b(?:0[xX][0-9a-fA-F_]+|[0-9][0-9_]*(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)\\b"
+      "match": "\\b(?:0[xX][a-fA-F0-9_]+(?:i32|u32|u64)?|[0-9][0-9_]*(?:(?:i32|u32|u64)|(?:\\.[0-9][0-9_]*)?(?:[eE][+-]?[0-9][0-9_]*)?(?:f16|bf16|f32)?))\\b"
     },
     {
       "name": "entity.name.function.call.seismic",
-      "match": "\\b[A-Za-z_][A-Za-z0-9_]*(?=\\s*\\()"
+      "match": "\\b[A-Za-z_][A-Za-z0-9_]*(?=\\s*(?:\\(|::\\s*<|<[^;{}<>]*>\\s*\\())"
+    },
+    {
+      "name": "entity.name.type.parameter.seismic",
+      "match": "\\b[A-Z][A-Z_0-9]*\\b"
+    },
+    {
+      "name": "entity.name.type.seismic",
+      "match": "\\b[A-Z][a-zA-Z0-9_]*\\b"
+    },
+    {
+      "name": "variable.other.seismic",
+      "match": "\\b[A-Za-z_][A-Za-z0-9_]*\\b"
     },
     {
       "name": "keyword.operator.seismic",
-      "match": "(?:->|\\.\\.|<<|>>|==|!=|<=|>=|\\+=|-=|\\*=|[+*/%&|^~<>=-])"
+      "match": "->|=>|\\.\\.|<<|>>|==|!=|<=|>=|&&|\\|\\||[+*/%&|^!<>=-]"
+    },
+    {
+      "name": "punctuation.accessor.seismic",
+      "match": "::|\\."
     },
     {
       "name": "punctuation.section.brackets.seismic",
-      "match": "[\\[\\]()]"
+      "match": "[{}\\[\\]()]"
     },
     {
       "name": "punctuation.separator.seismic",
-      "match": "[:,;.]"
+      "match": "[:,;@]"
     }
-  ]
+  ],
+  "repository": {
+    "block-comment": {
+      "name": "comment.block.seismic",
+      "begin": "/\\*",
+      "end": "\\*/",
+      "patterns": [
+        {
+          "include": "#block-comment"
+        }
+      ]
+    }
+  }
 }

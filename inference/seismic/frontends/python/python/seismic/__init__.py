@@ -400,10 +400,10 @@ def from_bytes(data, *, shape, element, device) -> Tensor:
 
 @dataclass(frozen=True)
 class _Move:
-    tensor: Tensor
+    tensor: Tensor | Pending
 
 
-def move(tensor: Tensor):
+def move(tensor: Tensor | Pending):
     if not isinstance(tensor, (Tensor, Pending)):
         raise TypeError("move requires a Seismic tensor or pending tensor")
     return _Move(tensor)
@@ -526,7 +526,15 @@ class Feedback:
         }
 
 
-def _argument(ty, value):
+def _argument(ty, value, *, workflow=False):
+    if isinstance(value, Pending):
+        if not workflow:
+            raise TypeError("pending values require workflow.enqueue")
+        return value._inner
+    if isinstance(value, _Move) and isinstance(value.tensor, Pending):
+        if not workflow:
+            raise TypeError("pending moves require workflow.enqueue")
+        return value.tensor._inner.moved()
     kind = ty["kind"]
     if kind == "unit":
         if value is not None:
@@ -535,7 +543,9 @@ def _argument(ty, value):
     if kind == "tuple":
         if not isinstance(value, tuple) or len(value) != len(ty["items"]):
             raise TypeError("tuple shape mismatch")
-        return tuple(_argument(t, v) for t, v in zip(ty["items"], value))
+        return tuple(
+            _argument(t, v, workflow=workflow) for t, v in zip(ty["items"], value)
+        )
     if kind == "tensor":
         if isinstance(value, _Move):
             return _native.move_tensor(value.tensor._inner)
@@ -548,6 +558,10 @@ def _argument(ty, value):
         return _native.Scalar("range", _natural(value.start), _natural(value.stop))
     if kind == "index":
         return _native.Scalar("index", _natural(value))
+    if kind == "opt_index":
+        return _native.Scalar(
+            "opt_index", 0 if value is None else _natural(value), int(value is not None)
+        )
     name = ty["dtype"]
     if name == "bool" and not isinstance(value, (bool, np.bool_)):
         raise TypeError("boolean parameter requires bool")
@@ -569,7 +583,7 @@ def _result(ty, value):
     if kind == "unit":
         return None
     if kind == "tuple":
-        return tuple(_result(t, v) for t, v in zip(ty["items"], value))
+        return tuple(_result(t, v) for t, v in zip(ty["items"], value, strict=True))
     if kind == "tensor":
         return Tensor(value)
     name, word, end = value
@@ -577,6 +591,8 @@ def _result(ty, value):
         return range(word, end)
     if name == "index":
         return word
+    if name == "opt_index":
+        return word if end else None
     dtype = _NUMPY_DTYPES[name]
     return np.frombuffer(word.to_bytes(dtype.itemsize, "little"), dtype=dtype)[0]
 
@@ -642,20 +658,36 @@ class Function:
                 constraints.append((kind, name, _argument(ty, a), _argument(ty, b)))
         return _invoke(self._inner.scope, constraints)
 
+    @staticmethod
+    def _bindings(elements):
+        return {
+            name: (v.name if isinstance(v, Element) else element(v).name)
+            for name, v in (elements or {}).items()
+        }
+
     def prepare(self, *, device, elements=None, precision=None, evaluation=None):
+        dev = globals()["device"](device)
         precision = precision or Precision.exact()
         evaluation = evaluation or Analytical()
-        return self._prepare(device, elements, precision, evaluation, False, {}, {})
+        config = json.dumps(
+            {"precision": precision._config(), "evaluation": evaluation._config()},
+            allow_nan=False,
+        )
+        inner = _invoke(
+            self._inner.prepare,
+            dev._inner,
+            self._bindings(elements),
+            config,
+            getattr(evaluation, "scope", None),
+        )
+        return Kernel(inner, self, dev, precision, False)
 
     def start_feedback(self, *, device, options, elements=None, precision=None):
         if not isinstance(options, Feedback):
             raise TypeError("options must be Feedback")
         dev = globals()["device"](device)
         precision = precision or Precision.exact()
-        elements = {
-            name: (v.name if isinstance(v, Element) else element(v).name)
-            for name, v in (elements or {}).items()
-        }
+        elements = self._bindings(elements)
         config = json.dumps(
             {"precision": precision._config(), "evaluation": options._config()},
             allow_nan=False,
@@ -665,38 +697,11 @@ class Function:
         )
         return FeedbackSession(session, Kernel(initial, self, dev, precision, False))
 
-    def prepare_native(self, *, device, elements=None, statics=None, params=None):
-        return self._prepare(
-            device,
-            elements,
-            Precision.exact(),
-            Analytical(),
-            True,
-            dict(statics or {}),
-            dict(params or {}),
-        )
-
-    def _prepare(self, dev, elements, precision, evaluation, native, statics, params):
-        dev = device(dev)
-        elements = {
-            name: (v.name if isinstance(v, Element) else element(v).name)
-            for name, v in (elements or {}).items()
-        }
-        config = json.dumps(
-            {"precision": precision._config(), "evaluation": evaluation._config()},
-            allow_nan=False,
-        )
-        inner = _invoke(
-            self._inner.prepare,
-            dev._inner,
-            elements,
-            config,
-            native,
-            getattr(evaluation, "scope", None),
-            statics,
-            params,
-        )
-        return Kernel(inner, self, dev, precision, native)
+    def prepare_native(self, *, device, elements=None):
+        """Form the declared shader. Its opaque body has no certified error bound."""
+        dev = globals()["device"](device)
+        inner = _invoke(self._inner.prepare_native, dev._inner, self._bindings(elements))
+        return Kernel(inner, self, dev, Precision.unconstrained(), True)
 
     def __call__(self, *args, **kwargs):
         raise TypeError("prepare this function for a device before calling it")
@@ -718,18 +723,19 @@ class Kernel:
 
     @property
     def preparation_report(self):
-        return MappingProxyType(
-            {
-                "seconds": self._inner.preparation_seconds,
-                "route": "native" if self.native else "compiled",
-                "build_profile": _native.build_profile,
-            }
-        )
+        report = {
+            "seconds": self._inner.preparation_seconds,
+            "route": "native" if self.native else "compiled",
+            "build_profile": _native.build_profile,
+        }
+        if (feedback := self._inner.feedback_report) is not None:
+            report["feedback"] = MappingProxyType(json.loads(feedback))
+        return MappingProxyType(report)
 
-    def _arguments(self, args, kwargs):
+    def _arguments(self, args, kwargs, *, workflow=False):
         bound = self.signature.bind(*args, **kwargs)
         return tuple(
-            _argument(p["type"], bound.arguments[p["name"]])
+            _argument(p["type"], bound.arguments[p["name"]], workflow=workflow)
             for p in self.function._schema["parameters"]
         )
 
@@ -798,23 +804,7 @@ class Workflow:
             raise WorkflowError("workflow is closed")
         if not isinstance(kernel, Kernel):
             raise TypeError("enqueue requires a prepared kernel")
-        bound = kernel.signature.bind(*args, **kwargs)
-
-        def argument(ty, v):
-            if isinstance(v, Pending):
-                return v._inner
-            if isinstance(v, _Move) and isinstance(v.tensor, Pending):
-                return v.tensor._inner.moved()
-            if ty["kind"] == "tuple":
-                if not isinstance(v, tuple) or len(v) != len(ty["items"]):
-                    raise TypeError("tuple mismatch")
-                return tuple(argument(t, x) for t, x in zip(ty["items"], v))
-            return _argument(ty, v)
-
-        encoded = tuple(
-            argument(p["type"], bound.arguments[p["name"]])
-            for p in kernel.function._schema["parameters"]
-        )
+        encoded = kernel._arguments(args, kwargs, workflow=True)
 
         def wrap(v):
             if isinstance(v, tuple):
@@ -849,7 +839,7 @@ class Workflow:
             if p is None:
                 return None
             if isinstance(p, tuple):
-                return tuple(decode(x, y) for x, y in zip(p, v))
+                return tuple(decode(x, y) for x, y in zip(p, v, strict=True))
             if id(p) not in cache:
                 cache[id(p)] = _result(p._schema, v)
             return cache[id(p)]

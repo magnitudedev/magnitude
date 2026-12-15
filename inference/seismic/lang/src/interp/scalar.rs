@@ -1,5 +1,5 @@
-//! Interpreter consumption of language-owned scalar recipes. Values retain their
-//! typed payload bits; this module only performs the checked source promotions.
+//! Scalar promotions for reference decoding and packet conversion.
+//! Keep typed payload bits throughout each registered recipe.
 use crate::intrinsics::MathOp;
 use crate::reference_math::{
     ReferenceScalar, ScalarFailure, ScalarOp, evaluate as evaluate_recipe, scalar_recipe,
