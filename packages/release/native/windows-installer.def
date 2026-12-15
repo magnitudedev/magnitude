@@ -21,4 +21,5 @@ EXPORTS
   RemoveCliLauncher=_RemoveCliLauncher@4
   InstallCliLauncher=_InstallCliLauncher@8
   ConfigureCliPath=_ConfigureCliPath@12
-  RemovePreviousCliCommands=_RemovePreviousCliCommands@16
+  ValidateCliDestination=_ValidateCliDestination@8
+  RemovePreviousCliCommands=_RemovePreviousCliCommands@20

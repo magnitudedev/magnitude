@@ -229,7 +229,14 @@ function Assert-Publisher([string]$Path) {
 # and the launcher on PATH in the slot the desktop installer also uses. It never needs administrator rights.
 $cliRoot = Join-Path ([Environment]::GetFolderPath('UserProfile')) '.magnitude\cli'
 $commandDirectory = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Programs\Magnitude CLI'
-$desktopExecutable = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Programs\Magnitude\Magnitude.exe'
+function Get-DesktopInstallDirectory {
+  $registration = Get-ItemProperty -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\MagnitudeDesktop' -ErrorAction SilentlyContinue
+  $location = $registration.InstallLocation
+  if ($location -is [string] -and $location -match '^[A-Za-z]:\\') {
+    return [IO.Path]::GetFullPath($location).TrimEnd('\', '/')
+  }
+  return Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Programs\Magnitude'
+}
 $cliFiles = @('magnitude.exe', 'magnitude-service.exe', 'desktop-host.node', 'magnitude-launcher.exe', 'update-configuration.json', 'update-trust.json')
 $cliSignedFiles = @('magnitude.exe', 'magnitude-service.exe', 'desktop-host.node', 'magnitude-launcher.exe')
 $script:Staging = $null
@@ -439,7 +446,7 @@ function Set-InstallPin([string]$Executable, [string]$ResolvedVersion) {
   }
 }
 function Install-MagnitudeCli {
-  if (Test-Path -LiteralPath $desktopExecutable -PathType Leaf) {
+  if (Test-Path -LiteralPath (Join-Path (Get-DesktopInstallDirectory) 'Magnitude.exe') -PathType Leaf) {
     Write-Output 'The Magnitude desktop app is installed and already includes the magnitude command. Nothing was changed.'
     return
   }
@@ -526,7 +533,7 @@ function Install-MagnitudeCli {
 }
 function Install-MagnitudeDesktop {
   # Setup refuses to replace a running app, and its own message is hidden by /S. Say so before downloading.
-  $installed = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Programs\Magnitude\'
+  $installed = (Get-DesktopInstallDirectory) + '\'
   if (Get-Process | Where-Object { $_.Path -and $_.Path.StartsWith($installed, [StringComparison]::OrdinalIgnoreCase) }) {
     throw 'Magnitude is running. Quit it using Quit from its tray menu, then run the installer again.'
   }

@@ -72,6 +72,11 @@ Function ValidateDestination
     Abort "Choose a valid installation directory."
   ${EndIf}
   StrCpy $INSTDIR $8
+  System::Call '$PLUGINSDIR\MagnitudeInstallGuard.dll::ValidateCliDestination(w "$INSTDIR", w "$LOCALAPPDATA\Programs\Magnitude CLI") i .r0'
+  ${If} $0 != 0
+    SetErrorLevel 1
+    Abort "Choose an installation folder outside the Magnitude CLI folder."
+  ${EndIf}
   StrCpy $PreviousVersion ""
   System::Call '$PLUGINSDIR\MagnitudeInstallGuard.dll::ReadInstallationVersion(w "$INSTDIR", w "${REGKEY}", w .r8, i 1024) i .r0'
   ${If} $0 == 0
@@ -249,7 +254,7 @@ installed:
     SetErrorLevel 1
     Abort "Magnitude is installed, but its command could not be added to PATH (code $0). Run setup again to repair command registration."
   ${EndIf}
-  System::Call '$PLUGINSDIR\MagnitudeInstallGuard.dll::RemovePreviousCliCommands(w "$LOCALAPPDATA\Programs\Magnitude CLI", w "$INSTDIR\resources", w .r8, i 1024) i .r0'
+  System::Call '$PLUGINSDIR\MagnitudeInstallGuard.dll::RemovePreviousCliCommands(w "$LOCALAPPDATA\Programs\Magnitude CLI", w "$INSTDIR", w "$INSTDIR\resources", w .r8, i 1024) i .r0'
   ${If} $0 != 0
     SetErrorLevel 1
     Abort "Magnitude is installed, but setup could not replace a previous command: $8 (code $0). Close programs using it and run setup again."

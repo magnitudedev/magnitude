@@ -1,5 +1,6 @@
 #include <windows.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
 #include "windows-security.h"
@@ -128,7 +129,9 @@ static void check_replacement(HMODULE library) {
   DWORD (WINAPI *create_stage)(LPCWSTR, LPWSTR, DWORD);
   DWORD (WINAPI *begin)(LPCWSTR, LPCWSTR, LPCWSTR);
   DWORD (WINAPI *finish)(LPCWSTR);
-  DWORD (WINAPI *validate)(LPCWSTR, LPCWSTR);
+  DWORD (WINAPI *validate)(LPCWSTR, LPCWSTR), (WINAPI *recover)(LPCWSTR, LPCWSTR);
+  DWORD (WINAPI *validate_destination)(LPCWSTR, LPCWSTR);
+  DWORD (WINAPI *remove_commands)(LPCWSTR, LPCWSTR, LPCWSTR, LPWSTR, DWORD);
   RESOLVE_FUNCTION(library, hold, "HoldOwnership");
   RESOLVE_FUNCTION(library, create_stage, "CreateStage");
   RESOLVE_FUNCTION(library, begin, "BeginReplacement");
@@ -138,19 +141,33 @@ static void check_replacement(HMODULE library) {
   require(retire_previous(L"C:\\unused") == ERROR_INVALID_HANDLE, "previous removal requires the exact installed uninstaller");
   RESOLVE_FUNCTION(library, finish, "FinishReplacement");
   RESOLVE_FUNCTION(library, validate, "ValidateOwnedInstallation");
-  WCHAR originalState[32768];
-  DWORD stateLength = GetEnvironmentVariableW(L"MAGNITUDE_DESKTOP_STATE_DIR", originalState, 32768);
-  require(stateLength > 0 && stateLength < 32768, "isolated test state directory");
+  RESOLVE_FUNCTION(library, recover, "RecoverReplacement");
+  RESOLVE_FUNCTION(library, validate_destination, "ValidateCliDestination");
+  RESOLVE_FUNCTION(library, remove_commands, "RemovePreviousCliCommands");
+  WCHAR originalState[4096];
+  DWORD stateLength = GetEnvironmentVariableW(L"MAGNITUDE_DESKTOP_STATE_DIR", originalState, 4096);
+  require(stateLength > 0 && stateLength < 4096, "isolated test state directory");
   require(SetEnvironmentVariableW(L"MAGNITUDE_DESKTOP_STATE_DIR", L"\\\\server\\profile\\.magnitude\\state"), "set network state fixture");
   require(hold() == ERROR_BAD_PATHNAME, "reject network coordination before opening a lock");
   require(SetEnvironmentVariableW(L"MAGNITUDE_DESKTOP_STATE_DIR", originalState), "restore isolated test state");
   require(hold() == ERROR_SUCCESS, "hold actual application lease");
-  WCHAR payload[32768], root[32768], file[32768];
-  require(GetCurrentDirectoryW(32768, root) > 0 && wcslen(root) < 32000, "replacement fixture working directory");
-  wcscat(root, L"\\replacement installation");
-  require_success(create_stage(root, payload, 32768), "prepare private stage beside the custom installation");
-  WCHAR expected[32768];
-  swprintf(expected, 32768, L"%ls-installation-stage\\payload", root);
+  WCHAR payload[4096], root[4096], file[4096];
+  require(GetCurrentDirectoryW(4096, root) > 0 && wcslen(root) < 32000, "replacement fixture working directory");
+  WCHAR parent[4096], grandparent[4096];
+  swprintf(grandparent, 4096, L"%ls\\missing install parent", root);
+  swprintf(parent, 4096, L"%ls\\nested", grandparent);
+  swprintf(root, 4096, L"%ls\\replacement installation", parent);
+  require(GetFileAttributesW(grandparent) == INVALID_FILE_ATTRIBUTES, "installation parents start absent");
+  require(validate_destination(L"C:\\Programs\\Magnitude CLI", L"C:\\Programs\\Magnitude CLI") == ERROR_ALREADY_EXISTS,
+    "the shared launcher directory cannot be the destination");
+  require(validate_destination(L"C:\\Programs\\Magnitude CLI\\Nested", L"C:\\Programs\\Magnitude CLI") == ERROR_ALREADY_EXISTS,
+    "a child of the launcher directory cannot be the destination");
+  require(validate_destination(L"C:\\Programs", L"C:\\Programs\\Magnitude CLI") == ERROR_ALREADY_EXISTS,
+    "a parent of the launcher directory cannot be the destination");
+  require_success(validate_destination(L"C:\\Programs\\Magnitude CLI sibling", L"C:\\Programs\\Magnitude CLI"), "similarly named sibling is allowed");
+  require_success(create_stage(root, payload, 4096), "prepare private stage beside the custom installation");
+  WCHAR expected[4096];
+  swprintf(expected, 4096, L"%ls-installation-stage\\payload", root);
   require(!wcscmp(payload, expected), "stage uses the custom destination's parent and volume");
   require_stage_accepts_renames(payload, "the retained stage accepts renames into it on Windows 10");
   PSECURITY_DESCRIPTOR descriptor = NULL;
@@ -158,6 +175,20 @@ static void check_replacement(HMODULE library) {
   SECURITY_ATTRIBUTES attributes = {sizeof(attributes), descriptor, FALSE};
   require(CreateDirectoryW(root, &attributes), "create old private installation"); LocalFree(descriptor);
   fill_installation(root, L"1.2.3"); fill_installation(payload, L"1.2.4");
+  WCHAR bundled[4096], obsolete[4096], conflict[4096];
+  swprintf(bundled, 4096, L"%ls\\resources", root);
+  swprintf(obsolete, 4096, L"%ls\\magnitude.cmd", parent);
+  write_fixture(obsolete, L"obsolete command");
+  WCHAR *oldPath = calloc(32768, sizeof(WCHAR));
+  require(oldPath != NULL && GetEnvironmentVariableW(L"PATH", oldPath, 32768) < 32768, "save fixture PATH");
+  WCHAR path[4096];
+  swprintf(path, 4096, L"%ls;\"%ls\";%ls", parent, root, bundled);
+  require(SetEnvironmentVariableW(L"PATH", path), "set isolated fixture PATH");
+  require_success(remove_commands(L"C:\\UnusedLauncherDirectory", root, bundled, conflict, 4096), "remove only obsolete commands");
+  require(SetEnvironmentVariableW(L"PATH", oldPath), "restore PATH");
+  free(oldPath);
+  require(GetFileAttributesW(obsolete) == INVALID_FILE_ATTRIBUTES, "legacy command was removed");
+  require_success(validate(root, L"1.2.3"), "PATH cleanup preserves desktop app on PATH");
   require(begin(root, L"1.2.2", L"1.2.4") != ERROR_SUCCESS, "wrong old version cannot replace installation");
   require(validate(root, L"1.2.3") == ERROR_SUCCESS, "rejected replacement preserves old payload");
   require_success(begin(root, L"1.2.3", L"1.2.4"), "publish replacement by native directory handles");
@@ -169,11 +200,29 @@ static void check_replacement(HMODULE library) {
   require(validate(root, L"1.2.4") == ERROR_SUCCESS, "committed replacement has complete new inventory");
   require_success(cleanup(), "remove the stage after a committed replacement");
   require_stage_removed(payload, "a committed replacement leaves no stage container");
-  swprintf(file, 32768, L"%ls\\Magnitude.exe", root); require(DeleteFileW(file), "remove new fixture executable");
-  swprintf(file, 32768, L"%ls\\Uninstall Magnitude.exe", root); require(DeleteFileW(file), "remove new fixture uninstaller");
-  swprintf(file, 32768, L"%ls\\resources\\installation-files.txt", root); require(DeleteFileW(file), "remove new fixture inventory");
-  swprintf(file, 32768, L"%ls\\resources", root); require(RemoveDirectoryW(file), "remove new fixture resources");
+  swprintf(file, 4096, L"%ls\\Magnitude.exe", root); require(DeleteFileW(file), "remove new fixture executable");
+  swprintf(file, 4096, L"%ls\\Uninstall Magnitude.exe", root); require(DeleteFileW(file), "remove new fixture uninstaller");
+  swprintf(file, 4096, L"%ls\\resources\\installation-files.txt", root); require(DeleteFileW(file), "remove new fixture inventory");
+  swprintf(file, 4096, L"%ls\\resources", root); require(RemoveDirectoryW(file), "remove new fixture resources");
   require(RemoveDirectoryW(root), "remove empty replacement fixture");
+
+  /* A crash before marker creation, or a failed final directory removal, leaves this state. */
+  WCHAR stage[4096], unrelated[4096];
+  swprintf(stage, 4096, L"%ls-installation-stage", root);
+  require(magnitude_private_descriptor(TRUE, &descriptor) == ERROR_SUCCESS, "markerless stage descriptor");
+  attributes.lpSecurityDescriptor = descriptor;
+  require(CreateDirectoryW(stage, &attributes), "create empty private markerless stage"); LocalFree(descriptor);
+  swprintf(unrelated, 4096, L"%ls\\unrelated.txt", stage);
+  write_fixture(unrelated, L"preserve this file");
+  require(recover(root, L"") == ERROR_INVALID_DATA, "populated markerless stage cannot be recovered");
+  require(create_stage(root, payload, 4096) == ERROR_INVALID_DATA, "populated markerless stage cannot be claimed");
+  require(DeleteFileW(unrelated), "unrelated markerless file was preserved");
+  require_success(recover(root, L""), "empty markerless stage does not block recovery");
+  require_success(create_stage(root, payload, 4096), "retry restores the marker");
+  require_success(cleanup(), "remove restored stage");
+  require_stage_removed(payload, "empty markerless stage was recovered and removed");
+  require(RemoveDirectoryW(parent) && RemoveDirectoryW(grandparent), "remove created fixture parents");
+  puts("PASS custom destination overlap, PATH protection, missing parents, and marker recovery");
 }
 
 /* Separate invocations exit with native handles still held, reproducing an

@@ -8,7 +8,7 @@ $addon = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..\..\daemon-manage
 & bun -e 'const native=require(process.argv[1]); for (const path of process.argv.slice(2)) native.preparePrivateDirectory(path)' $addon $data $state (Join-Path $data 'updates')
 if ($LASTEXITCODE -ne 0) { throw 'Native fixture profile initialization failed' }
 $defaultInstallation = Join-Path $env:LOCALAPPDATA 'Programs\Magnitude'
-$installation = Join-Path $Root 'Custom Magnitude installation'
+$installation = Join-Path $Root 'Missing parent\Custom Magnitude installation'
 $registration = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\MagnitudeDesktop'
 if ((Test-Path $installation) -or (Test-Path $defaultInstallation)) { throw 'Installer fixture requires an unused installation path' }
 if (Test-Path $registration) { throw 'Installer fixture requires an unused registration' }
@@ -44,7 +44,7 @@ New-Item -ItemType Directory $conflict | Out-Null
 [IO.File]::WriteAllText((Join-Path $conflict 'magnitude.cmd'), '@exit /b 0')
 $launchPath = $env:PATH
 try {
-  $env:PATH = "$conflict;$launchPath"
+  $env:PATH = "$installation;$conflict;$launchPath"
   Invoke-Installer $old 0 $installation
   if (Test-Path (Join-Path $conflict 'magnitude.cmd')) { throw 'Installer left the old command on PATH' }
 } finally { $env:PATH = $launchPath }

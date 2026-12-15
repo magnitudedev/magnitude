@@ -19,8 +19,8 @@ static WCHAR installationLeaf[256];
 
 /* Name resolution must reject every reparse point, not only the final component.
    Deletion then acts on the opened object rather than resolving its path again. */
-static DWORD open_file_object(HANDLE root, LPCWSTR path, ACCESS_MASK access,
-    ULONG share, ULONG options, ULONG objectFlags, HANDLE *output) {
+static DWORD resolve_file_object(HANDLE root, LPCWSTR path, ACCESS_MASK access,
+    ULONG share, ULONG options, ULONG objectFlags, ULONG disposition, HANDLE *output) {
   size_t length = wcslen(path);
   if (!length || length > 32766) return ERROR_BAD_PATHNAME;
   UNICODE_STRING name = {(USHORT)(length * sizeof(WCHAR)), (USHORT)(length * sizeof(WCHAR)), (PWSTR)path};
@@ -28,8 +28,15 @@ static DWORD open_file_object(HANDLE root, LPCWSTR path, ACCESS_MASK access,
   InitializeObjectAttributes(&attributes, &name, OBJ_CASE_INSENSITIVE | objectFlags, root, NULL);
   IO_STATUS_BLOCK status;
   NTSTATUS result = NtCreateFile(output, access | SYNCHRONIZE, &attributes, &status,
-    NULL, 0, share, FILE_OPEN, options | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0);
+    NULL, 0, share, disposition, options | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0);
   return result < 0 ? RtlNtStatusToDosError(result) : ERROR_SUCCESS;
+}
+static DWORD open_file_object(HANDLE root, LPCWSTR path, ACCESS_MASK access,
+    ULONG share, ULONG options, ULONG objectFlags, HANDLE *output) {
+  return resolve_file_object(root, path, access, share, options, objectFlags, FILE_OPEN, output);
+}
+static BOOL missing_path(DWORD error) {
+  return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND;
 }
 static DWORD open_without_reparse(HANDLE root, LPCWSTR path, ACCESS_MASK access,
     ULONG share, ULONG options, HANDLE *output) {
@@ -491,6 +498,35 @@ __declspec(dllexport) DWORD WINAPI RemoveRemovalExecutable(void) {
 /* This directory is installer-owned scratch, unlike the published installation.
    Single-component opens are relative to retained handles and never follow links. */
 #define STAGE_MARKER L".magnitude-installation-stage"
+static DWORD first_stage_entry(HANDLE directory, BYTE *buffer, BOOL ignoreMarker, WCHAR name[256], BOOL *present) {
+  BOOL found = FALSE;
+  DWORD error = ERROR_SUCCESS;
+  FILE_INFO_BY_HANDLE_CLASS query = FileIdBothDirectoryRestartInfo;
+  for (;;) {
+    if (!GetFileInformationByHandleEx(directory, query, buffer, 65536)) {
+      error = GetLastError();
+      if (error == ERROR_NO_MORE_FILES) error = ERROR_SUCCESS;
+      break;
+    }
+    FILE_ID_BOTH_DIR_INFO *entry = (FILE_ID_BOTH_DIR_INFO *)buffer;
+    for (;;) {
+      DWORD length = entry->FileNameLength / sizeof(WCHAR);
+      if (entry->FileNameLength % sizeof(WCHAR) || length >= 256) { error = ERROR_BAD_PATHNAME; break; }
+      if (!(length == 1 && entry->FileName[0] == L'.') &&
+          !(length == 2 && entry->FileName[0] == L'.' && entry->FileName[1] == L'.')) {
+        wmemcpy(name, entry->FileName, length); name[length] = 0;
+        if (!ignoreMarker || !same_name(name, STAGE_MARKER)) { found = TRUE; break; }
+      }
+      if (!entry->NextEntryOffset) break;
+      entry = (FILE_ID_BOTH_DIR_INFO *)((BYTE *)entry + entry->NextEntryOffset);
+    }
+    if (found || error) break;
+    query = FileIdBothDirectoryInfo;
+  }
+  *present = found;
+  return error;
+}
+
 static DWORD clear_scratch(HANDLE directory, unsigned depth) {
   if (depth > 128) return ERROR_DIRECTORY;
   BYTE *buffer = HeapAlloc(GetProcessHeap(), 0, 65536);
@@ -498,28 +534,7 @@ static DWORD clear_scratch(HANDLE directory, unsigned depth) {
   DWORD error = ERROR_SUCCESS;
   for (;;) {
     WCHAR name[256]; BOOL found = FALSE;
-    FILE_INFO_BY_HANDLE_CLASS query = FileIdBothDirectoryRestartInfo;
-    for (;;) {
-      if (!GetFileInformationByHandleEx(directory, query, buffer, 65536)) {
-        error = GetLastError();
-        if (error == ERROR_NO_MORE_FILES) error = ERROR_SUCCESS;
-        break;
-      }
-      FILE_ID_BOTH_DIR_INFO *entry = (FILE_ID_BOTH_DIR_INFO *)buffer;
-      for (;;) {
-        DWORD length = entry->FileNameLength / sizeof(WCHAR);
-        if (entry->FileNameLength % sizeof(WCHAR) || length >= 256) { error = ERROR_BAD_PATHNAME; break; }
-        if (!(length == 1 && entry->FileName[0] == L'.') &&
-            !(length == 2 && entry->FileName[0] == L'.' && entry->FileName[1] == L'.')) {
-          wmemcpy(name, entry->FileName, length); name[length] = 0;
-          if (depth || !same_name(name, STAGE_MARKER)) { found = TRUE; break; }
-        }
-        if (!entry->NextEntryOffset) break;
-        entry = (FILE_ID_BOTH_DIR_INFO *)((BYTE *)entry + entry->NextEntryOffset);
-      }
-      if (found || error) break;
-      query = FileIdBothDirectoryInfo;
-    }
+    error = first_stage_entry(directory, buffer, depth == 0, name, &found);
     if (!found || error) break;
     HANDLE child = INVALID_HANDLE_VALUE;
     error = open_file_object(directory, name, DELETE | FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY,
@@ -542,6 +557,42 @@ static DWORD clear_scratch(HANDLE directory, unsigned depth) {
   return error;
 }
 static WCHAR activeStagePath[32768];
+
+/* Start from a verified volume and create only missing components relative to retained
+   directories. Opening with OBJ_DONT_REPARSE prevents a junction redirect. */
+static DWORD ensure_stage_parent(LPWSTR path, HANDLE *parent) {
+  size_t length = wcslen(path);
+  if (length < 3 || (length > 3 && !safe_relative_path(path + 3))) return ERROR_BAD_PATHNAME;
+  HANDLE directory = INVALID_HANDLE_VALUE;
+  DWORD error = open_absolute_without_reparse(path, 3, FILE_TRAVERSE,
+    FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_DIRECTORY_FILE, &directory);
+  LPWSTR segment = path + 3;
+  while (!error && *segment) {
+    LPWSTR separator = wcschr(segment, L'\\');
+    if (separator) *separator = 0;
+    HANDLE child = INVALID_HANDLE_VALUE;
+    error = open_without_reparse(directory, segment, FILE_TRAVERSE | FILE_READ_ATTRIBUTES,
+      FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_DIRECTORY_FILE, &child);
+    if (missing_path(error)) {
+      error = resolve_file_object(directory, segment, FILE_TRAVERSE | FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_DIRECTORY_FILE, OBJ_DONT_REPARSE, FILE_OPEN_IF, &child);
+    }
+    if (!error) {
+      BY_HANDLE_FILE_INFORMATION info;
+      if (!GetFileInformationByHandle(child, &info)) error = GetLastError();
+      else if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) error = ERROR_ACCESS_DENIED;
+    }
+    CloseHandle(directory);
+    directory = child;
+    if (!separator) break;
+    *separator = L'\\';
+    segment = separator + 1;
+  }
+  if (error) {
+    if (directory != INVALID_HANDLE_VALUE) CloseHandle(directory);
+  } else *parent = directory;
+  return error;
+}
 
 static DWORD stage_paths(LPCWSTR path, WCHAR parent[32768], WCHAR container[32768], WCHAR payload[32768]) {
   if (!path || wcslen(path) < 5 || path[1] != L':' || path[2] != L'\\' ||
@@ -568,12 +619,24 @@ static BOOL legacy_stage(LPCWSTR container) {
   return count > 0 && same_name(expected, container);
 }
 
-static DWORD check_stage_marker(HANDLE directory, LPCWSTR container) {
+static DWORD check_stage_marker(HANDLE directory, LPCWSTR container, BOOL *needsMarker) {
+  if (needsMarker) *needsMarker = FALSE;
   if (legacy_stage(container)) return ERROR_SUCCESS;
   HANDLE file = INVALID_HANDLE_VALUE;
   DWORD error = open_without_reparse(directory, STAGE_MARKER, FILE_READ_ATTRIBUTES,
     FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_NON_DIRECTORY_FILE, &file);
-  if (error) return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND ? ERROR_INVALID_DATA : error;
+  if (missing_path(error)) {
+    BYTE *buffer = HeapAlloc(GetProcessHeap(), 0, 65536);
+    if (!buffer) return ERROR_NOT_ENOUGH_MEMORY;
+    WCHAR name[256]; BOOL populated = FALSE;
+    error = first_stage_entry(directory, buffer, FALSE, name, &populated);
+    HeapFree(GetProcessHeap(), 0, buffer);
+    if (error) return error;
+    if (populated) return ERROR_INVALID_DATA;
+    if (needsMarker) *needsMarker = TRUE;
+    return ERROR_SUCCESS;
+  }
+  if (error) return error;
   BY_HANDLE_FILE_INFORMATION info;
   if (!GetFileInformationByHandle(file, &info)) error = GetLastError();
   else if (info.nNumberOfLinks != 1 || info.nFileSizeHigh || info.nFileSizeLow ||
@@ -627,18 +690,14 @@ __declspec(dllexport) DWORD WINAPI CreateStage(LPCWSTR path, LPWSTR output, DWOR
   DWORD error = stage_paths(path, parent, container, payload);
   if (error) return error;
   if (wcslen(payload) >= capacity) return ERROR_BAD_PATHNAME;
-  if (legacy_stage(container) && !CreateDirectoryW(parent, NULL) && GetLastError() != ERROR_ALREADY_EXISTS)
-    return GetLastError();
   HANDLE parentHandle = INVALID_HANDLE_VALUE;
-  error = open_absolute_without_reparse(parent, wcslen(parent), FILE_LIST_DIRECTORY | FILE_ADD_SUBDIRECTORY,
-    FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_DIRECTORY_FILE, &parentHandle);
+  error = ensure_stage_parent(parent, &parentHandle);
   if (error) return error;
   PSECURITY_DESCRIPTOR descriptor = NULL;
   error = magnitude_private_descriptor(TRUE, &descriptor);
   if (error) { CloseHandle(parentHandle); return error; }
   SECURITY_ATTRIBUTES attributes = {sizeof(attributes), descriptor, FALSE};
-  BOOL created = CreateDirectoryW(container, &attributes);
-  if (!created && GetLastError() != ERROR_ALREADY_EXISTS) error = GetLastError();
+  if (!CreateDirectoryW(container, &attributes) && GetLastError() != ERROR_ALREADY_EXISTS) error = GetLastError();
   if (!error) {
     stageDirectory = CreateFileW(container, READ_CONTROL | FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY | FILE_ADD_SUBDIRECTORY,
       FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
@@ -646,7 +705,9 @@ __declspec(dllexport) DWORD WINAPI CreateStage(LPCWSTR path, LPWSTR output, DWOR
     if (stageDirectory == INVALID_HANDLE_VALUE) error = GetLastError();
     else error = magnitude_validate_private_directory(stageDirectory);
   }
-  if (!error && created && !legacy_stage(container)) {
+  BOOL needsMarker = FALSE;
+  if (!error) error = check_stage_marker(stageDirectory, container, &needsMarker);
+  if (!error && needsMarker) {
     WCHAR markerPath[32768];
     if (swprintf(markerPath, 32768, L"%ls\\%ls", container, STAGE_MARKER) < 0) error = ERROR_BAD_PATHNAME;
     else {
@@ -655,7 +716,6 @@ __declspec(dllexport) DWORD WINAPI CreateStage(LPCWSTR path, LPWSTR output, DWOR
       else CloseHandle(marker);
     }
   }
-  if (!error) error = check_stage_marker(stageDirectory, container);
   if (!error) error = require_absent_child(stageDirectory, L"previous");
   if (!error) error = clear_scratch(stageDirectory, 0);
   if (!error && !CreateDirectoryW(payload, &attributes)) error = GetLastError();
@@ -700,7 +760,7 @@ __declspec(dllexport) DWORD WINAPI RetirePreviousForRemoval(LPCWSTR path) {
   error = open_installation_directory(container, DELETE, &stage);
   if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) return ERROR_SUCCESS;
   if (error) return error;
-  error = check_stage_marker(stage, container);
+  error = check_stage_marker(stage, container, NULL);
   if (!error) error = open_without_reparse(stage, L"previous", READ_CONTROL | DELETE | FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES,
     FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_DIRECTORY_FILE, &previous);
   if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) error = ERROR_SUCCESS;
@@ -720,7 +780,7 @@ __declspec(dllexport) DWORD WINAPI RetirePreviousForRemoval(LPCWSTR path) {
       SetFileInformationByHandle(marker, FileDispositionInfo, &remove, sizeof(remove));
       CloseHandle(marker);
     }
-    if (!SetFileInformationByHandle(stage, FileDispositionInfo, &remove, sizeof(remove))) error = GetLastError();
+    SetFileInformationByHandle(stage, FileDispositionInfo, &remove, sizeof(remove));
   }
   CloseHandle(stage);
   return error;
@@ -737,7 +797,7 @@ __declspec(dllexport) DWORD WINAPI RecoverReplacement(LPCWSTR path, LPCWSTR regi
   error = open_installation_directory(container, 0, &stageDirectory);
   if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) return ERROR_SUCCESS;
   if (error) return error;
-  error = check_stage_marker(stageDirectory, container);
+  error = check_stage_marker(stageDirectory, container, NULL);
   if (error) { CloseHandle(stageDirectory); stageDirectory = INVALID_HANDLE_VALUE; return error; }
   error = open_without_reparse(stageDirectory, L"previous", READ_CONTROL | DELETE | FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES,
     FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_DIRECTORY_FILE, &previousDirectory);
