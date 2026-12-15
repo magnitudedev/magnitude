@@ -1769,7 +1769,7 @@ pub async fn chat_completions(
     headers: HeaderMap,
     payload: Result<Json<ChatCompletionRequest>, JsonRejection>,
 ) -> Result<Response, ApiError> {
-    let Json(request) = payload.map_err(|error| ApiError::invalid(error.body_text()))?;
+    let Json(request) = payload.map_err(ApiError::from_json_rejection)?;
     let adapted = adapt_request(request)?;
     let id = state.next_id("chatcmpl-icn-");
     let created = unix_timestamp();
@@ -2004,7 +2004,7 @@ pub async fn count_chat_tokens(
     State(state): State<Serving>,
     payload: Result<Json<ChatCompletionRequest>, JsonRejection>,
 ) -> Result<Json<CountResponse>, ApiError> {
-    let Json(request) = payload.map_err(|error| ApiError::invalid(error.body_text()))?;
+    let Json(request) = payload.map_err(ApiError::from_json_rejection)?;
     let adapted = adapt_request(request)?;
     let host = state
         .models
@@ -2039,7 +2039,7 @@ pub async fn apply_template(
     State(state): State<Serving>,
     payload: Result<Json<ApplyTemplateRequest>, JsonRejection>,
 ) -> Result<Json<ApplyTemplateResponse>, ApiError> {
-    let Json(request) = payload.map_err(|error| ApiError::invalid(error.body_text()))?;
+    let Json(request) = payload.map_err(ApiError::from_json_rejection)?;
     let model = request
         .model
         .clone()

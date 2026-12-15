@@ -1284,7 +1284,7 @@ pub async fn anthropic_count_tokens(
 ) -> Response {
     let request_id = state.next_id("req_icn_");
     let result = async {
-        let Json(request) = payload.map_err(|error| ApiError::invalid(error.body_text()))?;
+        let Json(request) = payload.map_err(ApiError::from_json_rejection)?;
         let adapted = adapt_input(request)?;
         let host = state
             .models
@@ -1333,7 +1333,7 @@ pub async fn anthropic_messages(
     let request = match payload {
         Ok(Json(request)) => request,
         Err(error) => {
-            return anthropic_error_response(request_id, ApiError::invalid(error.body_text()));
+            return anthropic_error_response(request_id, ApiError::from_json_rejection(error));
         }
     };
     match messages(state, headers, request, request_id.clone()).await {
