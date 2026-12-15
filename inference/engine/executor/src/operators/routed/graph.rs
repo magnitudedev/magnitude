@@ -509,8 +509,7 @@ struct Selection {
     router_norm: WorkflowTensor,
     router: WorkflowTensor,
     bias: Option<WorkflowTensor>,
-    media_bias: WorkflowTensor,
-    media_mask: WorkflowTensor,
+    media: Option<(WorkflowTensor, WorkflowTensor)>,
     media_bias_extent: Dim,
     expert_scale: WeightScale,
 }
@@ -561,16 +560,20 @@ impl Selection {
                 }
             })
         };
-        let (media_bias, media_mask, media_bias_extent) = if form.media_bias && !plain_input {
+        let (media, media_bias_extent) = if plain_input {
+            (None, Dim::from(0u64))
+        } else if form.media_bias {
             let media_bias = weight(graph, WeightKind::RouterMediaSelectionBias)?;
             let media_mask = media_mask
                 .cloned()
                 .ok_or("general routed media_bias requires a media_mask port")?;
-            (media_bias, media_mask, Dim::from(1u64))
+            (Some((media_bias, media_mask)), Dim::from(1u64))
         } else {
             (
-                GraphConstant::empty_of(graph, Element::f32(), &[0], constants)?,
-                GraphConstant::empty_of(graph, Element::i32(), &[0], constants)?,
+                Some((
+                    GraphConstant::empty_of(graph, Element::f32(), &[0], constants)?,
+                    GraphConstant::empty_of(graph, Element::i32(), &[0], constants)?,
+                )),
                 Dim::from(0u64),
             )
         };
@@ -585,8 +588,7 @@ impl Selection {
             router_norm,
             router,
             bias,
-            media_bias,
-            media_mask,
+            media,
             media_bias_extent,
             expert_scale: WeightScale {
                 extent: shape.expert_scale_extent(form, down.extent),
@@ -644,6 +646,10 @@ impl Selection {
                     .bias
                     .as_ref()
                     .ok_or("routed_select requires selection bias")?;
+                let (media_bias, media_mask) = self
+                    .media
+                    .as_ref()
+                    .ok_or("routed_select requires media bias/mask ports")?;
                 Ok(graph
                     .enqueue(
                         entry,
@@ -654,8 +660,8 @@ impl Selection {
                             router_norm: (&self.router_norm).into(),
                             router: (&self.router).into(),
                             bias: bias.into(),
-                            media_bias: (&self.media_bias).into(),
-                            media_mask: (&self.media_mask).into(),
+                            media_bias: media_bias.into(),
+                            media_mask: media_mask.into(),
                             expert_scale: (&self.expert_scale.tensor).into(),
                             routes: routes.tensor_mut().into(),
                             weights: weights.tensor_mut().into(),
@@ -1761,14 +1767,16 @@ fn unified_decode_general<'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized>(
             router_norm,
             router,
             bias,
-            media_bias,
-            media_mask,
+            media,
             expert_scale,
             ..
         } = &selection;
         let bias = bias
             .as_ref()
             .ok_or("streamed general routed select requires selection bias")?;
+        let (media_bias, media_mask) = media
+            .as_ref()
+            .ok_or("streamed general routed select requires media bias/mask ports")?;
         let BankRoute::General { select: route, .. } = layer.route() else {
             return Err("a general layer's bank holds another form's route".into());
         };
@@ -2986,14 +2994,16 @@ pub(crate) fn general_routed_with_probe<'a, G: GraphDraft + 'a>(
                             router_norm,
                             router,
                             bias,
-                            media_bias,
-                            media_mask,
+                            media,
                             expert_scale,
                             ..
                         } = &selection;
                         let bias = bias
                             .as_ref()
                             .ok_or("streamed general routed select requires selection bias")?;
+                        let (media_bias, media_mask) = media
+                            .as_ref()
+                            .ok_or("streamed general routed select requires media bias/mask ports")?;
                         let BankRoute::General { select: route, .. } = layer.route() else {
                             return Err("a general layer's bank holds another form's route".into());
                         };

@@ -146,13 +146,16 @@ fn open_domain(
             let floor = windowed_load.expert_bank().unwrap().floor();
             let floor_load = windowed_load.with_bank_slots(floor, floor).unwrap();
             let cap = floor_load.weight_bytes().unwrap();
+            let budget = crate::MemoryBudget::of_selected_stable(&selected).unwrap();
             match draft
                 .clone()
-                .with_bank::<crate::AssessmentMemoryCharge>(definition, Some(crate::WeightBound::Cap(cap)), &prices)
+                .streaming::<crate::AssessmentMemoryCharge>(definition, Some(crate::WeightBound::Cap(cap)), &budget)
+                .and_then(|unplaced| unplaced.streamed(definition, &prices, &budget))
             {
                 Ok(fit) => fit.into_draft(),
                 Err(crate::PlanError::WeightBound { needed, .. }) => draft
-                    .with_bank::<crate::AssessmentMemoryCharge>(definition, Some(crate::WeightBound::Cap(needed)), &prices)
+                    .streaming::<crate::AssessmentMemoryCharge>(definition, Some(crate::WeightBound::Cap(needed)), &budget)
+                    .and_then(|unplaced| unplaced.streamed(definition, &prices, &budget))
                     .unwrap_or_else(|error| panic!("{backend:?}: {error}"))
                     .into_draft(),
                 Err(error) => panic!("{backend:?}: {error}"),
