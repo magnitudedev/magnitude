@@ -7,8 +7,8 @@
 //! run: a cell never repeats a request):
 //! - `prefill`: C fresh sequences take their lanes' tokens in prefill
 //!   steps of at most `PREFILL_ROWS` rows packed across sequences, as the
-//!   service bounds them; one cold sample, then warm samples (median). With
-//!   `--prefill-attribution`, one further sample runs each launch in its own
+//!   service bounds them; one cold sample, then warm samples (median).
+//!   One further sample runs each launch in its own
 //!   timed unit and decomposes the prefill's device time by entry;
 //! - `decode`: C sequences hold their lanes' tokens as history, then
 //!   decode together, each step feeding back its greedy selections: warm
@@ -17,9 +17,9 @@
 //! Every measured step is traced per device submission: host time before
 //! the first encode, host encode time, device busy and idle within the step,
 //! device idle between steps, and host time after the device finished.
-//! With `--attribution-steps`, further decode steps run each launch in its
-//! own timed unit and decompose device time by entry; they are slower by
-//! construction and are not the cell's timing.
+//! After timing, attribution restores the post-prompt checkpoint and
+//! repeats the warmup. It profiles the requested prefix launch by launch
+//! and compares the resulting work and selections with the original.
 //!
 //! A streamed load's decode cell also records what its experts cost the
 //! window, per streamed layer and per step, and its `model`: the step the
@@ -37,7 +37,7 @@
 
 use crate::rest::{BankRest, Progress, decode_context_rows, steady_window};
 use crate::artifacts::Artifacts;
-use crate::engine::{self, Checkpoint, Engine, EngineOptions, Load, Sequence, Step};
+use crate::engine::{self, Checkpoint, Engine, EngineOptions, Load, Sequence, Step, Timing};
 use crate::template::TemplateFile;
 use crate::render::{Rendered, Renderer};
 use crate::steps::{self, attribution, device_end, median, medians, summary, window};
@@ -45,9 +45,14 @@ use magnitude_executor::{Demand, Operation, WorkKind};
 use seismic::{SubmissionTrace, TraceDetail, host_seconds};
 use serde_json::{Value, json};
 
+mod identity;
+mod replay;
+use identity::Sample;
+
 const MS: f64 = 1e3;
 
 pub struct TimeOptions {
+    pub timing: Timing,
     pub concurrency: Vec<usize>,
     pub warm: usize,
     pub steps: usize,
@@ -93,6 +98,7 @@ impl DecodeMode {
 }
 
 pub struct Timed {
+    pub experiment_plan: Option<Value>,
     pub rendered: Vec<Rendered>,
     pub speed: Vec<Value>,
     /// The target load's wall and processor time.
@@ -151,7 +157,7 @@ pub fn run(
     // A front pass runs as many front rows as the regime chooses, at most
     // the decode form's rows past its exact row.
     let front_rows = match two_row {
-        true => magnitude_kernels::constants::VERIFY_ROWS as usize - 1,
+        true => magnitude_kernels::entries::constants::VERIFY_ROWS as usize - 1,
         false => 0,
     };
     let assessment = assessment(artifacts, options);
@@ -163,8 +169,9 @@ pub fn run(
         &magnitude_artifacts::model_store(&artifacts.target)
             .map_err(|error| format!("{}: {error}", artifacts.target.display()))?,
     )?;
+    let load_trace = seismic::host_trace::start();
     let opening = (host_seconds(), process_cpu_seconds());
-    let mut engine = Engine::open(
+    let (mut engine, experiment_plan) = Engine::open_for_timing(
         artifacts,
         options,
         &Load {
@@ -175,7 +182,7 @@ pub fn run(
             proposals: None,
             // A front pass's front rows are tokens past its exact row, as
             // many as the decode form holds beside it.
-            context_tokens: longest + decode_context_rows(time.warm, time.steps, time.attribution_steps) + front_rows,
+            context_tokens: longest + decode_context_rows(time.warm, time.steps) + front_rows,
             // A cell's sequences are held together.
             sequences: std::num::NonZeroUsize::new(widest).expect("a concurrency is positive"),
             decode_rows: widest + front_rows,
@@ -183,6 +190,7 @@ pub fn run(
             lookahead: time.lookahead,
             record_routes: time.routes.is_some(),
         },
+        time.timing,
     )?;
     // The whole load as this process ran it: a load that finds tuning units
     // unprepared also waits for the worker process that prepares them, whose
@@ -190,6 +198,7 @@ pub fn run(
     let load = json!({
         "wall_ms": (host_seconds() - opening.0) * MS,
         "process_cpu_ms": (process_cpu_seconds() - opening.1) * MS,
+        "host": load_trace.finish(),
     });
     // A load that streams (a bank of fewer than every expert) reads its
     // misses and its prompt groups' cold experts from the storage device:
@@ -198,13 +207,16 @@ pub fn run(
     // which its decode cells measure their overlap efficiency under
     // ([`overlap`]).
     let streams = engine.domain.expert_bank_plan().is_some_and(|bank| !bank.resident);
+    if time.timing == Timing::FeasibleExperiment && streams {
+        return Err("a step experiment requires a resident load".into());
+    }
     let storage = engine
         .domain
         .expert_bank_lines()
         .filter(|_| streams)
         .and_then(|lines| lines.first().map(|lines| lines.record_bytes))
         .map(|bytes| crate::machine::StorageMachine::measure(&artifacts.target, bytes));
-    let peak = (!streams && !time.untimed).then(|| crate::machine::PeakStream::search(&artifacts.target));
+    let peak = (!streams && !time.untimed && time.timing == Timing::Standard).then(|| crate::machine::PeakStream::search(&artifacts.target));
     // A streamed bank's device ceilings, which its bars price moving its
     // experts by, before any step.
     let ceilings = match engine.domain.expert_bank_plan().filter(|_| streams) {
@@ -292,6 +304,7 @@ pub fn run(
         .flat_map(|(_, rendered)| rendered)
         .collect::<Vec<_>>();
     Ok(Timed {
+        experiment_plan,
         rendered,
         speed,
         load,
@@ -360,6 +373,90 @@ fn with_cell(
             .collect::<Vec<_>>()
     );
     cell
+}
+
+/// Snapshot outside the measured interval. The execution owner records
+/// submissions and their exact generations. A measurement without a matching
+/// experiment opening or any issued work cannot produce a timing record.
+fn baseline(engine: &Engine, timing: Timing) -> Result<Option<seismic::StepExperimentReceipt>, String> {
+    match timing {
+        Timing::Standard => Ok(None),
+        Timing::FeasibleExperiment => engine.device().step_experiment_receipt()
+            .map(Some)
+            .ok_or_else(|| "missing isolated step experiment opening".into()),
+    }
+}
+
+fn completed(
+    engine: &Engine,
+    before: Option<seismic::StepExperimentReceipt>,
+    expected_steps: usize,
+) -> Result<Option<seismic::StepExperimentReceipt>, String> {
+    let Some(before) = before else { return Ok(None) };
+    let receipt = engine.device().step_experiment_receipt()
+        .ok_or("step experiment opening disappeared")?.since(&before)?;
+    if receipt.dispatch_count() == 0 || expected_steps == 0 || receipt.decoder_step_count() != expected_steps {
+        return Err(format!(
+            "step experiment retired {} identified decoder steps for {expected_steps} measured steps",
+            receipt.decoder_step_count(),
+        ));
+    }
+    Ok(Some(receipt))
+}
+
+fn host_phases(step: &Step) -> steps::HostPhases {
+    steps::HostPhases {
+        start: step.start,
+        submitted: step.submitted,
+        finished: step.finished,
+        reconciled: step.reconciled,
+        end: step.end,
+        next: step.end,
+    }
+}
+
+/// The clock and origin are shared with the span journal. A phase can
+/// overlap a worker on another step, especially under lookahead.
+fn host_window(
+    trace: &seismic::host_trace::HostTrace,
+    phases: impl Iterator<Item = steps::HostPhases>,
+) -> Value {
+    let at = |seconds: f64| (seconds * 1e9).round() as u64 - trace.origin_ns;
+    let mut window = json!(trace);
+    window["steps"] = Value::Array(phases.map(|step| json!({
+        "start_ns": at(step.start),
+        "submitted_ns": at(step.submitted),
+        "finished_ns": at(step.finished),
+        "reconciled_ns": at(step.reconciled),
+        "end_ns": at(step.end),
+    })).collect());
+    window
+}
+
+fn selection(timing: Timing) -> &'static str {
+    match timing {
+        Timing::Standard => "optimized",
+        Timing::FeasibleExperiment => "feasible_experiment",
+    }
+}
+
+// Per-launch instrumentation changes submission boundaries and graph use.
+// Keep its identity under attribution, distinct from the synchronized run.
+fn diagnostic(
+    engine: &Engine,
+    before: Option<seismic::StepExperimentReceipt>,
+    steps: usize,
+    scope: &str,
+    mut report: Value,
+    primary: &[Sample],
+    diagnostic: Sample,
+) -> Result<Value, String> {
+    report["comparison"] = identity::compare(primary, diagnostic);
+    report["scope"] = json!(scope);
+    if let Some(receipt) = completed(engine, before, steps)? {
+        report["execution"] = json!(receipt);
+    }
+    Ok(report)
 }
 
 fn traced(engine: &Engine, detail: TraceDetail) -> Result<SubmissionTrace, String> {
@@ -579,11 +676,21 @@ fn prefill_cell(
     let mut warm_graphs = seismic::GraphReplays::default();
     let mut attempts = 0;
     let mut progress = Progress::default();
+    let mut before_warm = None;
+    let mut measured_chunks = 0;
+    let mut cold_host = None;
+    let mut host = Vec::with_capacity(wanted);
+    let mut primary = Vec::with_capacity(wanted);
     while samples_ms.len() < 1 + wanted {
         let cold = samples_ms.is_empty();
         let (graphs, before) = (engine.graph_replays(), BankRest::covered(engine)?);
+        let capture = seismic::host_trace::start();
         let (seconds, steps, sampled) = prefill_sample(engine, histories, &trace)?;
-        if !cold {
+        let sample = capture.finish();
+        if cold {
+            cold_host = Some(host_window(&sample, steps.iter().map(host_phases)));
+            before_warm = baseline(engine, time.timing)?;
+        } else {
             attempts += 1;
             if let Some(moved) = BankRest::moved(before, BankRest::of(engine)?) {
                 let verdict = progress.note(&moved, BankRest::targets(engine)?);
@@ -598,17 +705,23 @@ fn prefill_cell(
                 }
                 continue;
             }
+            host.push(host_window(&sample, steps.iter().map(host_phases)));
+            measured_chunks += steps.len();
             warm_graphs = warm_graphs.plus(engine.graph_replays().since(graphs));
             // A chunk claimed from a prompt group's chain submits nothing of
             // its own: the group's first step submitted the chain.
             for step in steps.iter().filter(|step| !step.submissions.is_empty()) {
                 summaries.push(summary(step, None)?);
             }
+            let chunks = steps.len();
+            let submissions = steps.into_iter().flat_map(|step| step.submissions).collect::<Vec<_>>();
+            primary.push(Sample::capture(&sample, &submissions, 1, chunks)?);
         }
         samples_ms.push(seconds * MS);
         groups = sampled;
     }
     drop(trace);
+    let receipt = completed(engine, before_warm, measured_chunks)?;
     let prefill_rows = engine.prefill_rows();
     let chunks = histories
         .iter()
@@ -621,15 +734,21 @@ fn prefill_cell(
     let median_ms = median(&mut warm);
     // Untimed: each launch runs in its own timed unit, and each step of the
     // sample collects its own launches.
+    let budget = graph_budget(engine);
     let (attributed, prefill) = if time.prefill_attribution {
+        let before = baseline(engine, time.timing)?;
         let trace = traced(engine, TraceDetail::Launches)?;
+        let capture = seismic::host_trace::start();
         let (_, steps, attributed_groups) = prefill_sample(engine, histories, &trace)?;
+        let chunks = steps.len();
         let mut submissions = steps
             .into_iter()
             .flat_map(|step| step.submissions)
             .collect::<Vec<_>>();
         submissions.extend(trace.collect().map_err(|error| error.to_string())?);
-        let attributed = attribution(&submissions, 1);
+        let sample = Sample::capture(&capture.finish(), &submissions, 1, chunks)?;
+        let attributed = diagnostic(engine, before, chunks, "separate_prefill",
+            attribution(&submissions, 1), &primary, sample)?;
         let prefill = match whole(&attributed_groups) {
             true => attributed_prefill(&attributed, &attributed_groups),
             false => Err("the attributed prefill did not run whole as prompt groups".to_owned()),
@@ -639,7 +758,7 @@ fn prefill_cell(
         (Value::Null, Err("no prefill was attributed by entry (--prefill-attribution)".to_owned()))
     };
     let group = whole(&groups).then_some(GroupSample { groups, measured_ms, attributed: prefill });
-    let cell = json!({
+    let mut cell = json!({
         "tokens_per_second": rows / (median_ms / MS),
         "samples": samples_ms[1..].iter().map(|ms| rows / (ms / MS)).collect::<Vec<_>>(),
         "detail": {
@@ -650,19 +769,31 @@ fn prefill_cell(
             "median_step": medians(&summaries),
             "attribution": attributed,
             "unsteady": unsteady,
-            "graphs": graph_counts(warm_graphs, wanted),
-            "graph_budget": graph_budget(engine),
+            "graphs": graph_counts(warm_graphs, wanted, &summaries),
+            "graph_budget": budget,
+            "selection": selection(time.timing),
+            "cold_host": cold_host,
+            "host": host,
         },
     });
+    if let Some(receipt) = receipt {
+        cell["detail"]["execution"] = json!(receipt);
+    }
     Ok((cell, group))
 }
 
 /// Graphs recorded and updated over `units` steps or prefills, in all and
 /// per unit.
-fn graph_counts(counts: seismic::GraphReplays, units: usize) -> Value {
+fn graph_counts(counts: seismic::GraphReplays, units: usize, submissions: &[Value]) -> Value {
+    let total = |field: &str| {
+        submissions.first()?;
+        submissions.iter().try_fold(0u64, |sum, row| sum.checked_add(row[field].as_u64()?))
+    };
     let per = |count: u64| (units > 0).then(|| count as f64 / units as f64);
     json!({
         "units": units,
+        "launches": total("launches"),
+        "replayed": total("graph_replays"),
         "recorded": counts.recorded,
         "updated": counts.updated,
         "recorded_per_unit": per(counts.recorded),
@@ -688,11 +819,13 @@ fn graph_budget(engine: &Engine) -> Value {
 /// (`attribution`, its one sample), and the records its prompt groups
 /// (`groups`, the whole prompt) pulled from the host tier.
 fn attributed_prefill(attribution: &Value, groups: &[magnitude_executor::PromptGroupCost]) -> Result<AttributedPrefill, String> {
-    let seconds = |entry: &str| entry_launches(attribution, &[entry]).map(|launches| launches.ms / MS);
-    Ok(AttributedPrefill {
-        copy_seconds: seconds(<magnitude_kernels::routed_copy::Entry as seismic::Entry>::NAME)?,
-        copied: groups.iter().flat_map(|group| &group.layers).map(|layer| layer.pulled).sum(),
-    })
+    let copied = groups.iter().flat_map(|group| &group.layers).map(|layer| layer.pulled).sum();
+    let entry = <magnitude_kernels::entries::routed_copy::Entry as seismic::kernel::KernelEntry>::NAME;
+    let copy = entry_launches(attribution, &[entry])?;
+    if copied > 0 && copy.timed == 0. {
+        return Err(format!("no timed {entry} launch for {copied} pulled records"));
+    }
+    Ok(AttributedPrefill { copy_seconds: copy.ms / MS, copied })
 }
 
 /// A streamed load's prompt groups (a prefill cell's last timed sample, the
@@ -833,7 +966,7 @@ fn decode_cell(
         sequences
             .iter()
             .map(|sequence| {
-                let token = sequence.selected.ok_or("a decode follows a selection")?;
+                let token = sequence.require_selected("a decode follows a selection")?;
                 Ok(Engine::forward(
                     sequence,
                     WorkKind::Decode,
@@ -854,7 +987,8 @@ fn decode_cell(
     if routes.is_some() {
         engine.domain.take_routes().expect("a recording load streams its experts, so records its routes");
     }
-    let (mut detail, selected) = measure(engine, &mut sequences, time, mode, &decode)?;
+    let (mut detail, selected, replay) = measure(engine, &mut sequences, time, mode, &decode)?;
+    let pages_after = streamed.then(|| engine.cached_expert_pages()).transpose()?;
     if let Some(directory) = routes {
         let recorded = engine.domain.take_routes().expect("a recording load records its routes");
         detail["routes"] = json!({
@@ -862,6 +996,8 @@ fn decode_cell(
             "steps": crate::routes::write(directory, recorded, &histories[0].tokens, &selected)?,
         });
     }
+    // Snapshot measured routes, bank and graphs before restoring the prompt.
+    detail["attribution"] = replay.attribute(engine, &mut sequences, time, mode, &decode, &selected)?;
     let step_ms = detail["median_ms"].as_f64().expect("a median");
     let tokens = window_tokens(&detail)?;
     let samples = window_steps(&detail)?
@@ -883,7 +1019,6 @@ fn decode_cell(
             Err(reason) => json!({ "unavailable": reason }),
         };
     }
-    let pages_after = streamed.then(|| engine.cached_expert_pages()).transpose()?;
     detail["expert_pages"] = json!(pages_before.zip(pages_after).map(|((before, pages), (after, _))| {
         json!({ "pages": pages, "cached_before": before, "cached_after": after })
     }));
@@ -1000,17 +1135,18 @@ struct Decoding<'a> {
     sequences: &'a mut Vec<Sequence>,
     checkpoints: Vec<Checkpoint>,
     warm_expert_steps: Vec<Value>,
+    warm_host: Vec<(seismic::host_trace::HostTrace, steps::HostPhases)>,
 }
 
 /// Measure `time.steps` steps made by `make` after `time.warm`, traced per
-/// submission, then attribute `time.attribution_steps` more by entry.
+/// submission. Publish the window before advancing any diagnostic rows.
 fn measure(
     engine: &mut Engine,
     sequences: &mut Vec<Sequence>,
     time: &TimeOptions,
     mode: DecodeMode,
     make: &MakeStep,
-) -> Result<(Value, Vec<u32>), String> {
+) -> Result<(Value, Vec<u32>, replay::Replay), String> {
     let passes_before = front_passes(engine);
     // Every step's selections, per sequence in order, its digest of the
     // first ones ([`selections_digest`]).
@@ -1041,7 +1177,10 @@ fn measure(
     // The decode as it begins, each sequence at its history: where a
     // discarded attempt's decode begins again.
     let checkpoints = sequences.iter().map(|sequence| engine.checkpoint(sequence)).collect::<Result<Vec<_>, _>>()?;
-    let mut decode = Decoding { engine, sequences, checkpoints, warm_expert_steps: Vec::new() };
+    let mut decode = Decoding {
+        engine, sequences, checkpoints, warm_expert_steps: Vec::new(),
+        warm_host: Vec::with_capacity(time.warm),
+    };
     // The window is one span the bank rests across (`BankRest`): warm
     // steps, then more until one runs at rest, then the window; an attempt
     // whose window any step the bank moved across is discarded, with what
@@ -1049,18 +1188,22 @@ fn measure(
     // ([`steady_window`]). So no resize or cover read is timed as decode,
     // every figure of the window is of one steady span, and no attempt runs
     // deeper than the load's context.
-    let ((summaries, mut submissions, phases, span, cpu, threads, throttling, experts, graphs), discarded) = steady_window(
+    let mut before_decode = None;
+    let ((summaries, mut submissions, phases, span, cpu, threads, throttling, experts, graphs, host), discarded) = steady_window(
         &mut decode,
         time.warm,
         |decode| {
             let before = BankRest::covered(decode.engine)?;
-            run(decode.engine, decode.sequences, &trace)?;
+            let capture = seismic::host_trace::start();
+            let step = run(decode.engine, decode.sequences, &trace)?;
+            decode.warm_host.push((capture.finish(), host_phases(&step)));
             decode.warm_expert_steps.extend(expert_step_of(decode.engine)?);
             Ok(BankRest::moved(before, BankRest::of(decode.engine)?))
         },
         |decode| BankRest::targets(decode.engine),
         |decode| {
             collect(&trace)?;
+            before_decode = baseline(decode.engine, time.timing)?;
             let mut summaries = Vec::with_capacity(time.steps);
             let mut previous = None;
             let mut submissions = Vec::new();
@@ -1074,20 +1217,23 @@ fn measure(
             // would cover one step more than the device ran.
             let mut span = (f64::NAN, f64::NAN);
             // The host's costs (process and per-thread processor time, the
-            // quota's throttling, graphs recorded and updated, a streamed
-            // load's expert costs) open together
-            // before the first measured step, with nothing queued, and close
-            // after the last: each is per step of `time.steps`. Opened after
-            // the first measured step, their reads (the thread table is a
-            // `/proc` read per thread) held the harness longer than the one
-            // step queued behind it, and the device idled inside the window.
-            let mut cpu = (process_cpu_seconds(), 0.0);
+            // Window-level counters aligned with the `[span.0, span.1]` timed
+            // window (`steps[1..N]`, length `N - 1`):
+            // - `/proc` counters (`threads`, `throttling`) open before step 0 so
+            //   no `/proc` read stalls lookahead inside the window, and are
+            //   divided by `time.steps` (`N`).
+            // - In-memory / cheap counters (`capture`, `cpu`, `graphs_start`,
+            //   `experts_start`) open at `index == 0` right at `span.0` so they
+            //   share the exact `[span.0, span.1]` bounds and `N - 1`
+            //   denominator with `T_step`, `intervals`, and `window_layer_steps`.
+            let mut capture = None;
+            let mut cpu = (0.0, 0.0);
             let threads = thread_cpu_seconds();
             let throttling = throttled();
-            let graphs_start = decode.engine.graph_replays();
+            let mut graphs_start = decode.engine.graph_replays();
             let (mut threads_end, mut throttling_end, mut graphs) = (None, None, None);
-            // A streamed load's per-layer expert costs at the window's start.
-            let experts = decode.engine.domain.expert_costs();
+            // A streamed load's per-layer expert costs at `span.0` (end of step 0).
+            let mut experts_start = None;
             let mut moved = None;
             // The bank after each step is the bank before the next: one reading
             // a step, and between a step's end and the next's launch nothing
@@ -1112,14 +1258,7 @@ fn measure(
                 if let Some(last) = phases.last_mut() {
                     last.next = step.start;
                 }
-                phases.push(steps::HostPhases {
-                    start: step.start,
-                    submitted: step.submitted,
-                    finished: step.finished,
-                    reconciled: step.reconciled,
-                    end: step.end,
-                    next: step.end,
-                });
+                phases.push(host_phases(&step));
                 let after = BankRest::of(decode.engine)?;
                 if let Some(moves) = BankRest::moved(rest, after) {
                     expert_costs.push((decode.engine.domain.expert_costs(), after.and_then(|after| after.host_slots())));
@@ -1129,6 +1268,10 @@ fn measure(
                 rest = after;
                 if index == 0 {
                     span.0 = step.end;
+                    capture = Some(seismic::host_trace::start());
+                    cpu.0 = process_cpu_seconds();
+                    graphs_start = decode.engine.graph_replays();
+                    experts_start = decode.engine.domain.expert_costs();
                 }
                 let mut summary = if decode.engine.lookahead {
                     json!({})
@@ -1181,6 +1324,9 @@ fn measure(
                 summaries.push(summary);
                 submissions.extend(step.submissions);
             }
+            let host = capture
+                .unwrap_or_else(seismic::host_trace::start)
+                .finish();
             let threads = threads.zip(threads_end);
             let throttling = throttling.zip(throttling_end);
             let expert_steps = expert_costs
@@ -1193,7 +1339,7 @@ fn measure(
                         summary["expert_step"] = expert_step;
                     }
                 }
-                return Ok(Ok((summaries, submissions, phases, span, cpu, threads, throttling, experts, graphs)));
+                return Ok(Ok((summaries, submissions, phases, span, cpu, threads, throttling, experts_start, graphs, host)));
             };
             // The discarded window's work is collected and dropped, but for
             // its steps' routing, which a replay of the decode runs through.
@@ -1202,17 +1348,16 @@ fn measure(
             Ok(Err(json!({ "step": step, "moved": moves })))
         },
         |decode| {
-            for sequence in std::mem::take(decode.sequences) {
-                decode.engine.close(sequence)?;
-            }
-            *decode.sequences = decode.checkpoints.iter().map(|checkpoint| decode.engine.open_from(checkpoint)).collect::<Result<_, _>>()?;
+            replay::restore(decode.engine, decode.sequences, &decode.checkpoints)?;
             selected.borrow_mut().clear();
+            decode.warm_host.clear();
             Ok(())
         },
     )?;
-    let Decoding { engine, sequences, warm_expert_steps, .. } = decode;
+    let Decoding { engine, sequences, warm_expert_steps, warm_host, checkpoints } = decode;
     submissions.extend(collect(&trace)?);
     drop(trace);
+    let receipt = completed(engine, before_decode, time.steps)?;
     let read_timeline = seismic_io::timeline::recording().then(|| {
         use std::fmt::Write;
         seismic_io::timeline::take().into_iter().fold(String::new(), |mut lines, event| {
@@ -1299,7 +1444,13 @@ fn measure(
                     let paths = regime
                         .paths
                         .iter()
-                        .map(|path| json!({ "miss_ms": ms(path.seconds), "wasted_ms": { "front": path.wasted.front.iter().map(|wasted| wasted.map(ms)).collect::<Vec<_>>(), "verify": path.wasted.verify.iter().map(|wasted| wasted.map(ms)).collect::<Vec<_>>() } }))
+                        .map(|path| json!({
+                            "miss_ms": ms(path.seconds),
+                            "wasted_ms": {
+                                "front": path.wasted.front.iter().map(|wasted| wasted.as_observed().map(|v| ms(v.get()))).collect::<Vec<_>>(),
+                                "verify": path.wasted.verify.iter().map(|wasted| wasted.as_observed().map(|v| ms(v.get()))).collect::<Vec<_>>(),
+                            }
+                        }))
                         .collect::<Vec<_>>();
                     let verifies = |k: usize| (1..=regime.accepts.len()).contains(&k);
                     let (form, depth) = match front.pass {
@@ -1315,11 +1466,11 @@ fn measure(
                         "resident_ms": regime.resident.iter().copied().map(ms).collect::<Vec<_>>(),
                         "needed": regime.needed.front.iter().copied().map(magnitude_cost_model::Needed::misses).collect::<Vec<_>>(),
                         "verify_needed": regime.needed.verify.iter().copied().map(magnitude_cost_model::Needed::misses).collect::<Vec<_>>(),
-                        "stand": regime.stand,
-                        "accepts": regime.accepts,
-                        "stall_ms": regime.stall.map(ms),
-                        "overhead_ms": regime.overhead.map(|o| ms(o.fixed)),
-                        "overhead_per_step_ms": regime.overhead.map(|o| ms(o.per_step)),
+                        "stand": regime.stand.as_observed().map(|r| r.get()),
+                        "accepts": regime.accepts.iter().map(|a| a.as_observed().map(magnitude_cost_model::UnitRate::get)).collect::<Vec<_>>(),
+                        "stall_ms": regime.stall.as_observed().map(|s| ms(s.get())),
+                        "overhead_ms": regime.overhead.as_observed().map(|o| ms(o.fixed)),
+                        "overhead_per_step_ms": regime.overhead.as_observed().map(|o| ms(o.per_step)),
                         "paths": paths,
                     })
                 });
@@ -1349,7 +1500,8 @@ fn measure(
             // the rest of the tier's the device read over the link, and each
             // term of its requests' path, per step and per request.
             let served = end.site.since(&start.site);
-            let steps = time.steps as f64;
+            let window_step_count = time.steps - 1;
+            let steps = window_step_count as f64;
             let missed = start.layers.iter().zip(&end.layers).map(|(start, end)| end.misses - start.misses).sum::<u64>();
             let sited = start.layers.iter().zip(&end.layers).map(|(start, end)| end.sited - start.sited).sum::<u64>();
             let per_request = |duration: std::time::Duration| {
@@ -1387,42 +1539,24 @@ fn measure(
     // Where the experts are as the timed window ends: what a growth begun
     // during it has joined by then.
     let residency = engine.domain.expert_residency().map_err(|error| format!("the expert residency: {error}"))?;
-    let attributed = if time.attribution_steps == 0 {
-        Value::Null
-    } else {
-        let trace = traced(engine, TraceDetail::Launches)?;
-        // A leading step drains whatever was queued before the trace opened
-        // (under lookahead, that step was queued before the trace opened and
-        // its collect drains the first traced step queued behind it; without
-        // lookahead, it drains the leading step itself). Each attributed step
-        // that follows then collects its own single step's launches, even
-        // under lookahead, so `attributed` owns the exact attributed steps'
-        // submissions without host-vs-device timestamp filtering.
-        let _ = decode_step(engine, mode, sequences, make, Some(&trace))?;
-        let mut attributed = Vec::new();
-        let mut completed_steps = 0usize;
-        for _ in 0..time.attribution_steps {
-            let step = decode_step(engine, mode, sequences, make, Some(&trace))?;
-            if !step.submissions.is_empty() {
-                completed_steps += 1;
-                attributed.extend(step.submissions);
-            }
-        }
-        attribution(&attributed, completed_steps)
-    };
+    let budget = graph_budget(engine);
     // The window's steps' times, each from the completion before it.
     let mut intervals = summaries[1..]
         .iter()
         .map(|summary| summary["interval_ms"].as_f64().expect("an interval of each step after the first"))
         .collect::<Vec<_>>();
-    let mut window = window(time.steps - 1, span, &submissions, &phases);
+    let window_step_count = time.steps - 1;
+    let mut window = window(window_step_count, span, &submissions, &phases);
     // The windows discarded before this one, each with the step the bank
     // moved across and what moved.
     window["unsteady"] = json!(discarded);
-    // What the window's steps cost in graphs, which serving pays none of in
-    // steady state: every shape it runs ran before the window.
-    window["graphs"] = graph_counts(graphs.expect("a steady window closes at its last step"), time.steps);
-    window["process_cpu_ms_per_step"] = json!((cpu.1 - cpu.0) * MS / time.steps as f64);
+    // What the window's `N - 1` steps cost in graphs, sharing exact bounds and
+    // denominator with `T_step`.
+    window["graphs"] = graph_counts(graphs.expect("a steady window closes at its last step"),
+        window_step_count, std::slice::from_ref(&window));
+    window["process_cpu_ms_per_step"] = json!((cpu.1 - cpu.0) * MS / window_step_count as f64);
+    // `/proc` thread and throttling counters open before step 0 to avoid stalling
+    // lookahead inside the window, so they normalize by all `N = time.steps` steps.
     window["thread_cpu"] = match threads {
         Some((before, after)) => thread_cpu_per_step(&before, &after, time.steps),
         None => Value::Null,
@@ -1436,8 +1570,7 @@ fn measure(
         }),
         None => Value::Null,
     };
-    // The passes with front rows the cell ran from its first step through
-    // its last attributed one.
+    // Diagnostic steps must never establish the two-row mode of a cell.
     let two_row_passes = front_passes(engine) - passes_before;
     if mode == DecodeMode::TwoRow
         && two_row_passes == 0
@@ -1449,8 +1582,13 @@ fn measure(
     // Every step's selection of each sequence, in order: a recording
     // cell's tokens.
     let selections = selected.borrow().chunks_exact(size_of::<u32>()).map(|token| u32::from_le_bytes(token.try_into().expect("a selection's word"))).collect();
-    Ok((json!({
+    let mut detail = json!({
         "warm_steps": time.warm,
+        "host": [host_window(&host, phases.iter().skip(1).copied())],
+        "warm_host": warm_host.into_iter()
+            .map(|(trace, step)| host_window(&trace, std::iter::once(step))).collect::<Vec<_>>(),
+        "selection": selection(time.timing),
+        "graph_budget": budget,
         "lookahead": engine.lookahead,
         "median_ms": median(&mut intervals),
         // The tokens a step of the window emits, on average.
@@ -1486,8 +1624,12 @@ fn measure(
         })),
         "warm_expert_steps": warm_expert_steps,
         "steps": summaries,
-        "attribution": attributed,
-    }), selections))
+    });
+    if let Some(receipt) = receipt {
+        detail["execution"] = json!(receipt);
+    }
+    let replay = replay::Replay::measured(checkpoints, time, &host, &submissions, &phases)?;
+    Ok((detail, selections, replay))
 }
 
 /// The digest of the first `steps` steps' selections of `sequences`
@@ -1787,7 +1929,14 @@ fn expert_lines(engine: &Engine) -> Result<std::sync::Arc<[magnitude_cost_model:
     match engine.domain.expert_lines() {
         Some(magnitude_executor::assessment::Priced::Measured(lines)) => {
             let costs = engine.domain.expert_costs().ok_or("a streamed cell's load streams no experts")?;
-            Ok(lines.iter().zip(costs.landings).map(|(lines, landing)| lines.landed_by(landing)).collect())
+            Ok(lines
+                .iter()
+                .zip(costs.landings)
+                .map(|(&lines, landing)| match landing {
+                    Some(landing) => lines.landed_by(landing),
+                    None => lines,
+                })
+                .collect())
         }
         Some(magnitude_executor::assessment::Priced::Pending(pending)) => {
             Err(unavailable(format!("no expert lines: {pending}")))
@@ -1833,6 +1982,17 @@ struct Launches<'a> {
     timed: f64,
 }
 
+// A partial sum is useful in the diagnostic but cannot price a complete
+// service. Historical traces predate the explicit coverage field.
+fn attributed_ms(row: &Value, entry: &str) -> Result<f64, String> {
+    match row["status"].as_str() {
+        Some("inactive") => Ok(0.),
+        Some("timed") | None => row["device_ms_per_step"].as_f64()
+            .ok_or_else(|| format!("no device time for {entry}")),
+        Some(status) => Err(format!("{status} device timing for {entry}")),
+    }
+}
+
 fn entry_launches<'a>(attribution: &'a Value, entries: &[&str]) -> Result<Launches<'a>, String> {
     let rows = attribution["entries"].as_array().ok_or("the attribution has no entries")?;
     let mut launches = Launches { named: Vec::new(), ms: 0., timed: 0. };
@@ -1841,7 +2001,7 @@ fn entry_launches<'a>(attribution: &'a Value, entries: &[&str]) -> Result<Launch
         if !entries.contains(&entry.split('#').next().expect("a split has a first part")) {
             continue;
         }
-        launches.ms += row["device_ms_per_step"].as_f64().ok_or("an entry's device time")?;
+        launches.ms += attributed_ms(row, entry)?;
         launches.timed += row["timed_per_step"].as_f64().ok_or("an entry's timed launches")?;
         launches.named.push(entry);
     }
@@ -1867,11 +2027,11 @@ fn router(attribution: &Value, entries: &[&str]) -> Result<Value, String> {
 /// every layer of a step. Absent, with why, where either cell's trace has
 /// no per-entry times.
 fn routers(cell: &Value, resident: &Value) -> Value {
-    use magnitude_kernels::{
+    use magnitude_kernels::entries::{
         routed_route, routed_route_shared,
         routed_route_streamed, routed_select, routed_select_streamed,
     };
-    use seismic::Entry;
+    use seismic::kernel::KernelEntry;
     const STREAMED: [&str; 2] = [
         routed_route_streamed::Entry::NAME,
         routed_select_streamed::Entry::NAME,
@@ -1951,12 +2111,18 @@ impl BarInputs {
     fn bar_lines(&self) -> Result<Vec<magnitude_cost_model::ExpertLines>, String> {
         let mut peak = Vec::with_capacity(self.lines.len());
         for (layer, lines) in self.lines.iter().enumerate() {
-            if lines.host.memory.is_none() {
-                peak.push(magnitude_cost_model::ExpertLines { host: magnitude_cost_model::HostLines { landing: None, ..lines.host }, ..*lines });
+            let Some(discrete) = lines.host.as_discrete() else {
+                peak.push(magnitude_cost_model::ExpertLines {
+                    host: magnitude_cost_model::HostLines::unified(
+                        magnitude_cost_model::expert_lines::ZERO_RECORD_LINE,
+                        lines.host.record_bytes,
+                    ),
+                    ..*lines
+                });
                 continue;
-            }
+            };
             let of = |reason: &str| format!("streamed layer {layer}: {reason}");
-            let handshake = lines.host.cpu.ok_or_else(|| of("no handshake: the layer has no CPU site, or its pool's lines are unmeasured"))?.handshake;
+            let handshake = discrete.cpu.lines().ok_or_else(|| of("no handshake: the layer has no CPU site, or its pool's lines are unmeasured"))?.handshake;
             let (bytes, flops) = self.experts.as_ref().ok_or_else(|| of("no expert's bytes and FLOPs: the executor's costs are unmeasured"))?[layer];
             let byte = self.link_ceiling().map_err(|reason| of(&reason))?;
             let link = magnitude_cost_model::Nanoseconds::of(bytes as f64 * byte).map_err(|error| of(&error.to_string()))?;
@@ -1994,15 +2160,20 @@ fn sustained(storage: &crate::machine::StorageMachine) -> f64 {
 /// `readout_*` and `sample_*` entries' device time a step, which run after
 /// the last streamed layer. Why it is unknown: the cell attributed no entry.
 fn readout_head(resident: &Value) -> Result<f64, String> {
+    let attribution = &resident["detail"]["attribution"];
+    if !attribution["scope"].is_null() && attribution["comparison"]["status"] != "matched" {
+        return Err(format!("resident diagnostic does not identify the timed readout: {}",
+            attribution["comparison"]["reasons"]));
+    }
     let entries = resident["detail"]["attribution"]["entries"].as_array().ok_or("the resident cell attributed no entry (--attribution-steps 0)")?;
-    let mut ms = 0.;
+    let mut ms = None;
     for row in entries {
         let entry = row["entry"].as_str().ok_or("an attributed entry without its name")?;
         if entry.starts_with("readout_") || entry.starts_with("sample_") {
-            ms += row["device_ms_per_step"].as_f64().ok_or("an entry's device time")?;
+            *ms.get_or_insert(0.) += attributed_ms(row, entry)?;
         }
     }
-    Ok(ms / MS)
+    ms.map(|ms| ms / MS).ok_or_else(|| "no attributed readout or sampling entry".into())
 }
 
 /// Each read of `reads`' compulsory misses: the experts it names that
@@ -2052,7 +2223,7 @@ fn streamed_bar(
     let bank = &detail["expert_bank"];
     let BankShape { records, layers, stacks, experts, held } = BankShape::of(bank)?;
     let read = served_line(detail)?;
-    let unified = inputs.lines.iter().all(|lines| lines.host.memory.is_none());
+    let unified = inputs.lines.iter().all(|lines| lines.host.as_discrete().is_none());
     // A unified bank's records are read raw at the storage device's peak; a
     // discrete bar reads no file.
     let raw = match unified {
@@ -2171,7 +2342,7 @@ fn streamed_bar(
     // The ceiling (`crate::bar`): Bélády at the most records the bound holds,
     // every read ahead, through what the misses cross.
     let group_bytes = (0..records.len())
-        .map(|group| layers.iter().position(|&of| of == group).map(|layer| inputs.lines[layer].host.record_bytes).ok_or("a bank group of no layer"))
+        .map(|group| layers.iter().position(|&of| of == group).map(|layer| inputs.lines[layer].host.record_bytes()).ok_or("a bank group of no layer"))
         .collect::<Result<Vec<_>, _>>()?;
     let owned = serde_json::from_value::<Vec<(String, u64)>>(json!(bank["cap_owners"].as_array().ok_or("the bank's cap owners")?.iter().map(|owner| (&owner["owner"], &owner["bytes"])).collect::<Vec<_>>()))
         .map_err(|error| format!("the bank's cap owners: {error}"))?;
@@ -2191,7 +2362,7 @@ fn streamed_bar(
     };
     let capacity = crate::bar::records_at_cap(&records, &group_bytes, device.saturating_sub(every_step));
     let at_cap = replay_routing(&capacity, &stack_groups, experts, &stack_held, &stack_reads, EvictionRecency::NextRead)?;
-    let record_bytes = inputs.lines.iter().map(|lines| lines.host.record_bytes).collect::<Vec<_>>();
+    let record_bytes = inputs.lines.iter().map(|lines| lines.host.record_bytes()).collect::<Vec<_>>();
     let moved_byte = match unified {
         true => sustained,
         false => inputs.link_ceiling().map_err(unavailable)?,
@@ -2235,7 +2406,7 @@ fn streamed_bar(
             let at_actual = priced(raw, &actual).total;
             // Each line by one record's time alone, so no latency fitted
             // under load is charged beside its bytes.
-            let record_bytes = inputs.lines[0].host.record_bytes as f64;
+            let record_bytes = inputs.lines[0].host.record_bytes() as f64;
             let per_record = |line: magnitude_cost_model::ReadLine| {
                 magnitude_cost_model::ReadLine::new(0., (line.latency_seconds() + line.transfer_seconds(record_bytes)) / record_bytes).map_err(|error| unavailable(error.to_string()))
             };
@@ -2324,11 +2495,11 @@ fn streamed_bar(
             "records": records,
             "served_line": { "latency_ms": read.latency_seconds() * MS, "bytes_per_second": 1. / read.seconds_per_byte() },
             "storage_raw": unified.then(|| json!({ "latency_ms": raw.latency_seconds() * MS, "bytes_per_second": 1. / raw.seconds_per_byte() })),
-            "memory_us_per_record": distinct(|lines| lines.host.memory.map(|line| line.get())),
+            "memory_us_per_record": distinct(|lines| lines.host.as_discrete().map(|d| d.memory.get())),
             "link_us_per_record": distinct(|lines| Some(lines.gpu.link.weights.get())),
-            "link_ceiling_us_per_record": distinct_of(&bar_lines, |lines| lines.host.memory.map(|_| lines.gpu.link.weights.get())),
-            "cpu_expert_us": distinct(|lines| lines.host.cpu.map(|cpu| cpu.expert.one.get())),
-            "handshake_us": distinct(|lines| lines.host.cpu.map(|cpu| cpu.handshake.get())),
+            "link_ceiling_us_per_record": distinct_of(&bar_lines, |lines| lines.host.as_discrete().map(|_| lines.gpu.link.weights.get())),
+            "cpu_expert_us": distinct(|lines| lines.host.as_discrete().and_then(|d| d.cpu.lines()).map(|cpu| cpu.expert.one.get())),
+            "handshake_us": distinct(|lines| lines.host.as_discrete().and_then(|d| d.cpu.lines()).map(|cpu| cpu.handshake.get())),
             "cores_allowed": inputs.machine.threads,
             "load": inputs,
         },
@@ -2559,6 +2730,49 @@ fn thread_cpu_per_step(before: &std::collections::BTreeMap<String, f64>, after: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn incomplete_attribution_cannot_price_a_service() {
+        let cell = |entries: Value| json!({"detail":{"attribution":{"entries":entries}}});
+        assert!(readout_head(&cell(json!([]))).is_err());
+        assert!(readout_head(&cell(json!([{
+            "entry":"readout_norm", "status":"partial", "device_ms_per_step":1.
+        }]))).is_err());
+        assert_eq!(readout_head(&cell(json!([
+            {"entry":"readout_norm", "status":"timed", "device_ms_per_step":1.},
+            {"entry":"sample_greedy", "status":"inactive", "device_ms_per_step":null}
+        ]))).unwrap(), 1e-3);
+    }
+
+    #[test]
+    fn host_boundaries_use_the_cache_event_clock() {
+        let trace = seismic::host_trace::HostTrace {
+            origin_ns: 2_000_000_000,
+            wall_ns: 500_000,
+            spans: Vec::new(),
+            events: Vec::new(),
+        };
+        let phase = steps::HostPhases {
+            start: 2.000001,
+            submitted: 2.000002,
+            finished: 2.000200,
+            reconciled: 2.000300,
+            end: 2.000400,
+            next: 2.000450,
+        };
+        let recorded = host_window(&trace, std::iter::once(phase));
+        assert_eq!(recorded["steps"][0], json!({
+            "start_ns": 1000, "submitted_ns": 2000, "finished_ns": 200000,
+            "reconciled_ns": 300000, "end_ns": 400000,
+        }));
+        let counts = seismic::GraphReplays::default();
+        assert!(graph_counts(counts, 1, &[])["replayed"].is_null());
+        let totals = graph_counts(counts, 1, &[
+            json!({"graph_replays":0,"launches":2}), json!({"graph_replays":0,"launches":3}),
+        ]);
+        assert_eq!(totals["replayed"], 0);
+        assert_eq!(totals["launches"], 5);
+    }
 
     /// A host running ahead of the device returns from each step's call
     /// 4.426 ms after it began while the device completes a step every

@@ -14,12 +14,13 @@ use magnitude_engine::options::{
 use magnitude_executor::platform::{DeviceRequest, ReleaseRate};
 use magnitude_executor::{
     ChainEntry, Demand, DomainError, DraftForm, ExecutionPath, ExecutorDomain, FeatureReader, FeatureRows, FeatureSpan, FrontGrant,
-    FrontPass, HeadPhase, NumericalProfile, Operation, Outcome, PhysicalDecision, Priming, ProgramFamily, RequestId,
+    FrontPass, HeadPhase, NumericalProfile, Operation, Outcome, PhysicalDecision, Priming, RequestId,
     ReservedResources, ResumeState, Sampling, SelectSpec, Selected, Shaping, StateBindings, TokenId, TuningSettings, WorkKind,
 };
 use magnitude_family_contracts::PreparedModelInput;
 use magnitude_generation::{RoundState, drafted_chain};
-use magnitude_scheduler::owner::{BetweenFlights, MemoryHost, between_flights, relieve};
+use magnitude_scheduler::owner::BetweenFlights;
+use magnitude_engine::qualification::{between_steps, open_request_state, with_relief};
 use magnitude_scheduler::ServiceLimits;
 use magnitude_state::KvCodec;
 use seismic::{SubmissionTrace, TracedSubmission, host_seconds};
@@ -45,9 +46,6 @@ pub struct EngineOptions {
     pub fresh: Cell<bool>,
     /// The run's tuning trace; every Prepare and every load appends to it.
     pub tuning_trace: PathBuf,
-    /// Arguments of this executable's worker role besides its subcommand:
-    /// the development tools that belong to a model's Prepare.
-    pub worker_arguments: Vec<std::ffi::OsString>,
 }
 
 impl EngineOptions {
@@ -85,6 +83,28 @@ pub fn configuration(
     options: &EngineOptions,
     load: &Load,
 ) -> Result<ResolvedEngineConfiguration, String> {
+    let mut resolved = resolve(artifacts, options, load, options.cache_dir.as_deref())?;
+    resolved.manifest.tuning = options.tuning();
+    resolved.manifest.tuning_trace = Some(options.tuning_trace.clone());
+    Ok(resolved)
+}
+
+/// Resolve without a machine cache, preparation request or tuning trace.
+pub fn qualification(
+    artifacts: &Artifacts,
+    options: &EngineOptions,
+    load: &Load,
+) -> Result<magnitude_engine::qualification::NumericalLogits, String> {
+    let resolved = resolve(artifacts, options, load, None)?;
+    magnitude_engine::qualification::NumericalLogits::open(&resolved.manifest)
+}
+
+fn resolve(
+    artifacts: &Artifacts,
+    options: &EngineOptions,
+    load: &Load,
+    cache: Option<&std::path::Path>,
+) -> Result<ResolvedEngineConfiguration, String> {
     let separate = |named: bool| match (artifacts.separate_drafter(), named) {
         (Some(path), _) => Ok(Some(path.to_path_buf())),
         (None, false) => Ok(None),
@@ -98,12 +118,12 @@ pub fn configuration(
         (_, None) => None,
     };
     // The machine's figures live in the kernel cache, keyed by its host.
-    let topology = match &options.cache_dir {
+    let topology = match cache {
         Some(_) => Some(seismic::Devices::discover(&[]).map_err(|error| error.to_string())?.topology()),
         None => None,
     };
-    let release = ReleaseRate::of_machine(options.cache_dir.as_deref().zip(topology.as_deref()));
-    let mut resolved = EngineConfiguration {
+    let release = ReleaseRate::of_machine(cache.zip(topology.as_deref()));
+    EngineConfiguration {
         package: PackageOptions {
             target_shards: artifacts.target_shards(),
             projector: ProjectorSelection::Disabled,
@@ -130,27 +150,22 @@ pub fn configuration(
         },
         path: ExecutionPath::Native,
         device: options.device,
-        kernel_cache: options.cache_dir.clone(),
+        kernel_cache: cache.map(std::path::Path::to_owned),
         release,
     }
     .resolve()
-    .map_err(|error| error.to_string())?;
-    resolved.manifest.tuning = options.tuning();
-    resolved.manifest.tuning_trace = Some(options.tuning_trace.clone());
-    Ok(resolved)
+    .map_err(|error| error.to_string())
 }
 
 /// The subcommand this executable runs the engine's worker under.
 pub const WORKER_COMMAND: &str = "worker";
 
-/// This executable in its worker role, with `arguments`: what a load starts
-/// for the model's Prepare when it finds tuning units without a stored
-/// record, and what `memory` loads in.
-pub fn worker(arguments: &[std::ffi::OsString]) -> Result<std::process::Command, String> {
+/// The harness's preparation and memory worker.
+pub fn worker() -> Result<std::process::Command, String> {
     let executable = std::env::current_exe()
         .map_err(|error| format!("locating the harness executable: {error}"))?;
     let mut worker = std::process::Command::new(executable);
-    worker.arg(WORKER_COMMAND).args(arguments);
+    worker.arg(WORKER_COMMAND);
     Ok(worker)
 }
 
@@ -204,17 +219,16 @@ pub fn probe(artifacts: &Artifacts, options: &EngineOptions, load: &Load) -> Res
     Ok(())
 }
 
-/// The model's Prepare alone, as a load that found tuning records missing
-/// runs it: its search, in a worker process of this executable, publishing
-/// records to the kernel cache, with nothing imported or loaded here.
+/// Prewarm the model in this executable's preparation worker.
 pub fn prepare(artifacts: &Artifacts, options: &EngineOptions, load: &Load) -> Result<(), String> {
     use magnitude_engine::worker::Preparation;
     let resolved = configuration(artifacts, options, load)?;
-    let command = worker(&options.worker_arguments)?;
+    let command = worker()?;
     match magnitude_engine::composition::prepare_in_process(&resolved.manifest, command, |_| {})
         .map_err(|error| error.to_string())?
     {
         Preparation::Prepared | Preparation::Unneeded => Ok(()),
+        Preparation::Deferred => Err("preparation time or memory budget exhausted".into()),
         Preparation::Unshared => Err("a Prepare needs a kernel cache (--cache-dir)".into()),
         Preparation::Incomplete(error) => Err(format!("the Prepare did not finish: {error}")),
     }
@@ -242,135 +256,16 @@ pub struct Engine {
     opened: std::time::Instant,
 }
 
-/// What the scheduler's memory step runs on below it: a domain, its memory
-/// between steps and the clock then, and no request the step would touch:
-/// no wait retries on an availability change, no prefix is retained, no
-/// request is preempted or refused, and an unload ends the run.
-struct Unrequested<'a, F: ProgramFamily> {
-    domain: &'a mut magnitude_executor::ExecutorDomain<F>,
-    memory: &'a mut BetweenFlights,
-    now: u64,
-}
-
-impl<F: ProgramFamily> MemoryHost for Unrequested<'_, F> {
-    type Family = F;
-
-    fn domain(&mut self) -> &mut magnitude_executor::ExecutorDomain<F> {
-        self.domain
-    }
-
-    fn memory(&mut self) -> &mut BetweenFlights {
-        self.memory
-    }
-
-    fn now(&self) -> u64 {
-        self.now
-    }
-
-    /// The harness drives each step to its end itself: a resize's wake
-    /// needs no waiter, as the next step's boundary advances it.
-    fn completion(&self) -> magnitude_executor::CompletionWake {
-        magnitude_executor::CompletionWake::new(|| {})
-    }
-
-    fn advance_epoch(&mut self) {}
-
-    fn unload(&mut self) {}
-
-    fn evict_owed_prefixes(&mut self) -> bool {
-        false
-    }
-
-    fn prefix_value(&self) -> Option<(u64, u64)> {
-        None
-    }
-
-    /// The run's sequences are its own: none is evicted, so no relief
-    /// names one.
-    fn evictable(&self) -> std::collections::BTreeSet<RequestId> {
-        std::collections::BTreeSet::new()
-    }
-
-    fn preempt(&mut self, sequences: &[RequestId]) -> Result<(), magnitude_scheduler::publication::RequestError> {
-        panic!("invariant violated: a relief names the harness's sequences {sequences:?}, none of which is evictable")
-    }
-}
-
-/// The boundary after a step, as the scheduler's owner runs it after
-/// reconciling a flight: its one memory step at `now` on the service clock
-/// (memory read, the expert bank's resize advanced and its derived target
-/// followed), on the bindings the step returned.
-fn between_steps<F: ProgramFamily>(
-    domain: &mut magnitude_executor::ExecutorDomain<F>,
-    memory: &mut BetweenFlights,
-    bindings: &mut StateBindings,
-    now: u64,
-) -> Result<(), String> {
-    let mut host = Unrequested { domain, memory, now };
-    match between_flights(&mut host, Some(bindings)).map_err(|error| error.to_string())? {
-        true => Err("the memory guarantee could not be kept: the model would unload".into()),
-        false => Ok(()),
-    }
-}
-
-/// Run a memory-claiming operation on `domain` through the scheduler's one
-/// relief path ([`relieve`]), taking cache alone (the run's sequences are
-/// never preempted), and advancing pending background releases at a step
-/// boundary until the claim succeeds or fails without relief.
-fn with_relief<F: ProgramFamily, T>(
-    domain: &mut magnitude_executor::ExecutorDomain<F>,
-    memory: &mut BetweenFlights,
-    bindings: &mut StateBindings,
-    now: impl Fn() -> Result<u64, String>,
-    mut attempt: impl FnMut(&mut magnitude_executor::ExecutorDomain<F>, &mut StateBindings) -> Result<T, DomainError>,
-) -> Result<T, String> {
-    loop {
-        let first = attempt(domain, bindings);
-        let at = now()?;
-        let mut host = Unrequested { domain, memory, now: at };
-        let relieved = relieve(&mut host, bindings, first, false, |host, bindings| {
-            Ok(attempt(host.domain(), bindings))
-        })
-        .map_err(|error| error.to_string())?;
-        match relieved.current {
-            Ok(value) => return Ok(value),
-            Err(DomainError::Capacity(_)) if relieved.pending => {
-                between_steps(domain, memory, bindings, at)?;
-                std::thread::yield_now();
-            }
-            Err(error) => return Err(text(error)),
-        }
-    }
-}
-
-/// Open `request`'s state (fresh, or resumed from `from`) through
-/// [`with_relief`], as the service's owner does (`Service::make_resident`):
-/// when valued cache such as the expert bank holds room above its floor,
-/// cache relief shrinks it to cover the opening reservation instead of
-/// failing with `DomainError::Capacity`.
-fn open_request_state<F: ProgramFamily>(
-    domain: &mut magnitude_executor::ExecutorDomain<F>,
-    memory: &mut BetweenFlights,
-    bindings: &mut StateBindings,
-    request: RequestId,
-    from: Option<&ResumeState>,
-    rows: u64,
-    now: impl Fn() -> Result<u64, String>,
-) -> Result<(), String> {
-    with_relief(domain, memory, bindings, now, |domain, bindings| {
-        let unchained = domain
-            .unchained(bindings)
-            .expect("no chain is under way between the harness's steps");
-        domain.open_state(unchained, request, from, rows).map(|_| ())
-    })
-}
-
 /// One open request and its accepted position.
 pub struct Sequence {
     pub request: RequestId,
     pub position: usize,
     /// The token the last step selected.
     pub selected: Option<TokenId>,
+    /// Diagnostic detail when the last forward step produced no selectable
+    /// token (e.g. `Selected::NonFinite`, `Selected::Empty`, `Selected::Declined`,
+    /// or a missing selection on the last row).
+    last_selection_issue: Option<String>,
     /// Its front-row decode: the chain its last step's outcome guessed, the
     /// next pass's front tokens ([`Engine::two_row_step`]).
     pub two_row: magnitude_executor::TwoRowDecode,
@@ -407,6 +302,15 @@ struct Trailing {
 }
 
 impl Sequence {
+    /// Return the last selected token, or fail closed with the exact
+    /// non-token selection variant and row position from the preceding step.
+    pub fn require_selected(&self, context: &str) -> Result<TokenId, String> {
+        self.selected.ok_or_else(|| match &self.last_selection_issue {
+            Some(detail) => format!("{context}: {detail}"),
+            None => context.to_owned(),
+        })
+    }
+
     /// Its next pass from its selection, in the form and as deep as its
     /// grant holds it, the round generation runs (`RoundState::pass`),
     /// which also accepts its rows; every row selects greedily. A chaining
@@ -414,7 +318,7 @@ impl Sequence {
     /// behind it from its position, and a verify pass's accepted pairs
     /// enter it after.
     pub fn two_row_round(&self) -> Result<RoundState, String> {
-        let pending = self.selected.ok_or("a two-row decode follows a selection")?;
+        let pending = self.require_selected("a two-row decode follows a selection")?;
         let rows = self.two_row.pass(self.grant);
         let (demand, chain) = match (self.chains, self.grant) {
             (true, FrontGrant::Plain) => (Demand::NONE, None),
@@ -456,6 +360,12 @@ pub fn text(error: DomainError) -> String {
     error.to_string()
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Timing {
+    Standard,
+    FeasibleExperiment,
+}
+
 impl Engine {
     /// What the device's graphs cost serving so far
     /// (`ExecutorDomain::graph_replays`).
@@ -468,7 +378,21 @@ impl Engine {
         options: &EngineOptions,
         load: &Load,
     ) -> Result<Self, String> {
-        let resolved = configuration(artifacts, options, load)?;
+        Self::open_for_timing(artifacts, options, load, Timing::Standard).map(|(engine, _)| engine)
+    }
+
+    /// Share the real executor, request state and completion handling. Only
+    /// the standard opening has a preparation worker or tuning authority.
+    pub fn open_for_timing(
+        artifacts: &Artifacts,
+        options: &EngineOptions,
+        load: &Load,
+        timing: Timing,
+    ) -> Result<(Self, Option<serde_json::Value>), String> {
+        let resolved = match timing {
+            Timing::Standard => configuration(artifacts, options, load)?,
+            Timing::FeasibleExperiment => resolve(artifacts, options, load, None)?,
+        };
         let vocabulary = usize::try_from(resolved.manifest.definition.decoder.active_vocabulary())
             .map_err(|_| "vocabulary exceeds the host domain")?;
         let method = resolved.manifest.model.method;
@@ -476,22 +400,23 @@ impl Engine {
             magnitude_artifacts::Package::open_manifest(&resolved.manifest.package)
                 .map_err(|error| error.to_string())?,
         );
-        let (domain, bindings, _) = load_in_process(
-            &resolved.manifest,
-            |unprepared| {
-                load_native_domain(
-                    &resolved.manifest,
-                    std::sync::Arc::clone(&package),
-                    unprepared,
-                )
-            },
-            worker(&options.worker_arguments)?,
-            |_| {},
-        )
+        let (domain, bindings, plan) = match timing {
+            Timing::Standard => load_in_process(
+                &resolved.manifest,
+                |unprepared| load_native_domain(&resolved.manifest, package.clone(), unprepared),
+                worker()?,
+                |_| {},
+            )
+            .map(|(domain, bindings, _)| (domain, bindings, None)),
+            Timing::FeasibleExperiment => {
+                magnitude_engine::load_step_experiment(&resolved.manifest, package.clone())
+                    .map(|(domain, bindings, plan)| (domain, bindings, Some(plan)))
+            }
+        }
         .map_err(|error| error.to_string())?;
         let device = domain.resources().device().clone();
         let expert_ranges = expert_ranges(domain.expert_bank_plan(), &package)?;
-        Ok(Self {
+        let engine = Self {
             domain,
             bindings: Some(bindings),
             device,
@@ -502,7 +427,8 @@ impl Engine {
             expert_ranges,
             memory: BetweenFlights::new(),
             opened: std::time::Instant::now(),
-        })
+        };
+        Ok((engine, plan))
     }
 
     /// How many pages of the load's expert stacks the file cache holds now,
@@ -520,6 +446,18 @@ impl Engine {
     /// above [`PREFILL_ROWS`] when VRAM headroom permits).
     pub fn prefill_rows(&self) -> usize {
         self.domain.execution_limits().max_prefill_rows
+    }
+
+    pub fn score_logits(
+        &mut self,
+        lanes: &[(RequestId, &[TokenId], &[std::ops::Range<usize>])],
+        width: usize,
+        write: impl FnMut(usize, usize, &[f32]) -> Result<(), String>,
+    ) -> Result<(), String> {
+        magnitude_engine::qualification::score_teacher_forced(
+            &mut self.domain, &mut self.memory, &mut self.bindings, self.opened,
+            lanes, width, self.vocabulary, write,
+        )
     }
 
     /// [`between_steps`] after a step, on the clock from the load's open.
@@ -540,6 +478,7 @@ impl Engine {
             request: self.open_request(None)?,
             position: 0,
             selected: None,
+            last_selection_issue: None,
             two_row: Default::default(),
             grant: FrontGrant::UpTo(0),
             chains: false,
@@ -623,6 +562,7 @@ impl Engine {
             request: self.open_request(Some(&checkpoint.state))?,
             position: checkpoint.state.position(),
             selected: checkpoint.selected,
+            last_selection_issue: None,
             two_row: checkpoint.two_row.clone(),
             grant: FrontGrant::UpTo(0),
             chains: checkpoint.chains,
@@ -862,17 +802,50 @@ impl Engine {
                     }
                     acceptance.advance(Some(&mut sequence.two_row), guesses.clone());
                     sequence.selected = Some(next);
+                    sequence.last_selection_issue = None;
                     acceptance.decision()
                 }
                 _ => {
                     if let Outcome::Forward { rows, guesses } = pending.outcome() {
-                        sequence.selected = rows
-                            .last()
-                            .and_then(|row| row.selected)
-                            .and_then(|selected| match selected {
-                                Selected::Token(token) => Some(token),
-                                _ => None,
-                            });
+                        if rows.is_empty() {
+                            sequence.selected = None;
+                            sequence.last_selection_issue = Some(format!(
+                                "forward outcome had 0 rows at position {}",
+                                sequence.position
+                            ));
+                        } else {
+                            let last_idx = rows.len() - 1;
+                            match rows[last_idx].selected {
+                                Some(Selected::Token(token)) => {
+                                    sequence.selected = Some(token);
+                                    sequence.last_selection_issue = None;
+                                }
+                                Some(other) => {
+                                    tracing::warn!(
+                                        request = ?sequence.request,
+                                        position = sequence.position,
+                                        row_index = last_idx,
+                                        rows = rows.len(),
+                                        selected = ?other,
+                                        "forward step produced non-token selection"
+                                    );
+                                    sequence.selected = None;
+                                    sequence.last_selection_issue = Some(format!(
+                                        "row {last_idx}/{} at position {} returned {other:?}",
+                                        rows.len(),
+                                        sequence.position
+                                    ));
+                                }
+                                None => {
+                                    sequence.selected = None;
+                                    sequence.last_selection_issue = Some(format!(
+                                        "row {last_idx}/{} at position {} had selected=None",
+                                        rows.len(),
+                                        sequence.position
+                                    ));
+                                }
+                            }
+                        }
                         sequence.two_row.guessed(guesses.clone());
                     }
                     PhysicalDecision::rows(pending.rows())

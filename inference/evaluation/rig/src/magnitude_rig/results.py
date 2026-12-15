@@ -260,8 +260,8 @@ def report_answer(arguments, answer: Answer, outcome: engine.Outcome) -> int:
     print(f"purpose: {arguments.purpose}")
     for line in answer.lines:
         print(line)
-    if getattr(arguments, "action", None) in ("step", "draft"):
-        summary = waterfall.render_run(outcome.results)
+    if getattr(arguments, "action", None) in ("step", "draft") or getattr(arguments, "instrument", None) == "step":
+        summary = waterfall.render_run(outcome.results, top=getattr(arguments, "top", waterfall.TOP))
         if summary:
             print()
             print(summary)

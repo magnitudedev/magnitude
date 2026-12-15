@@ -63,14 +63,19 @@ cache, each compared with the first.
 import argparse
 import dataclasses
 import json
+import math
 from pathlib import Path
 
 from .. import templates
 from ..engine import Step, Weights
+from ..host.identity import sha256
 from . import Answer, Instrument, JobResult, Pairing, Plan, environment, harness, held
 from .assess import priced
 
 REFERENCES = "{venv}/bin/magnitude-references"
+# Plain `mrig kl` without `--yardstick-perturbed` or `--report-only` fails on catastrophic
+# divergence (mean KL >= CATASTROPHIC_MEAN_KL, non-finite KL, zero positions, or top1_agreement == 0).
+CATASTROPHIC_MEAN_KL = 1.0
 BUILDS = (
     harness.BUILD,
     environment("references", "--package", "magnitude-references"),
@@ -96,9 +101,11 @@ REPEATS = (
     "vocabulary = json.load(open(run + '/logits.json'))['vocabulary']\n"
     "rows = lambda path: numpy.memmap(path, dtype='f4', mode='r').reshape(-1, vocabulary)\n"
     "a = rows(run + '/logits.f32')\n"
+    "assert len(a) > 0, 'repeats: empty logits'\n"
     "for index in range(1, passes):\n"
     "    path = f'{run}/logits-{index}.f32'\n"
     "    b = rows(path)\n"
+    "    assert a.shape == b.shape, f'repeats: pass {index} shape mismatch: {a.shape} vs {b.shape}'\n"
     "    differs = numpy.flatnonzero(numpy.any(a != b, axis=1))\n"
     "    moved = numpy.flatnonzero(numpy.argmax(a, axis=1) != numpy.argmax(b, axis=1))\n"
     "    margins = [float(numpy.diff(numpy.sort(a[row])[-2:])[0]) for row in moved]\n"
@@ -123,6 +130,7 @@ COMPARE = (
     "header = json.load(open(os.path.join(base, 'logits.json')))\n"
     "rows = lambda run: numpy.memmap(os.path.join(run, 'logits.f32'), dtype='<f4', mode='r').reshape(-1, header['vocabulary'])\n"
     "a, b = rows(base), rows(candidate)\n"
+    "assert len(a) == len(b) > 0, f'compare: row count mismatch or empty logits: base={len(a)}, candidate={len(b)}'\n"
     "differing, unfinished, largest, kl, agree = [], {'base': [], 'candidate': []}, 0.0, [], 0\n"
     "logsoftmax = lambda x: x - (numpy.log(numpy.exp(x - x.max(axis=1, keepdims=True)).sum(axis=1, keepdims=True)) + x.max(axis=1, keepdims=True))\n"
     "for start in range(0, len(a), 64):\n"
@@ -159,6 +167,9 @@ COMPARE = (
 
 def configure(parser: argparse.ArgumentParser) -> None:
     held.option(parser, " (with --yardstick-perturbed)")
+    parser.add_argument("--numerical-qualification", action="store_true",
+                        help="judge only the recorded uncached execution against the same reference bar, "
+                             "without a performance or tuning claim")
     parser.add_argument("--references-only", action="store_true",
                         help="build and cache the references (the reference and each --yardstick-perturbed draw) of the "
                         "template's rendered tokens and judge no build: the passes that depend only on the model's "
@@ -168,8 +179,8 @@ def configure(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--yardstick-perturbed", type=int, nargs="+", metavar="SEED",
                         help="judge by the storage-resolution bar of these seeds' draws (the references' `resolution`)")
     parser.add_argument("--selection", type=_trace, metavar="TRACE",
-                        help="a tuning trace (or its run directory): judge its chosen configurations against the defaults")
-    parser.add_argument("--load", type=int, default=1, help="which load of the selection's trace (default 1)")
+                        help="verify a trace's compiler artifact identities and compare repeated logits")
+    parser.add_argument("--load", type=int, default=1, help="which device formation record of the trace (default 1)")
     parser.add_argument("--unit", help="select only the units matching this (any part of `entry [bindings] {statics}`)")
     parser.add_argument("--weight-cap", type=int, action="append", metavar="BYTES",
                         help="whether streaming under this weight cap changes the logits (repeatable)")
@@ -182,6 +193,9 @@ def configure(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--repeat", type=int, metavar="PASSES",
                         help="under one --weight-cap: whether PASSES passes on one load, one row a step, give the "
                              "same logits, the file left in the page cache: where they part, and the margin there")
+    parser.add_argument("--report-only", action="store_true",
+                        help="report KL against the reference without failing on catastrophic divergence "
+                             "(plain kl without --yardstick-perturbed otherwise fails on top-1 agreement == 0 or huge KL)")
 
 
 def _selecting(arguments) -> tuple[str, ...]:
@@ -199,11 +213,13 @@ def template(arguments) -> Path:
 
 def logits(arguments, *, pinning: tuple[str, ...] = (), weight_cap: int | None = None,
            fresh: bool | None = None) -> Step:
+    cache = ("--numerical-qualification",) if getattr(arguments, "numerical_qualification", False) else (
+        "--cache-dir", "{engine_cache}/kernels")
     capped = ("--weight-cap", str(weight_cap)) if weight_cap is not None else ()
     return Step("logits", (
         harness.EXECUTABLE, "logits", "--artifacts", "{artifacts}",
         "--template", templates.argument(template(arguments)), "--output", "{run_dir}",
-        "--build-identity", "{build_file}", "--cache-dir", "{engine_cache}/kernels",
+        "--build-identity", "{build_file}", *cache,
         "--device", arguments.backend, *pinning, *capped,
     ), fresh=weight_cap is not None if fresh is None else fresh)  # fmt: skip
 
@@ -222,6 +238,7 @@ def judge(arguments, logits_run: str, *, base: str | None = None) -> Step:
          else ("--yardstick-perturbed", *map(str, arguments.yardstick_perturbed)))
     return Step("kl", (
         REFERENCES, "kl", "--logits", f"{{runs}}/{logits_run}", *extra,
+        *(("--numerical-qualification",) if arguments.numerical_qualification else ()),
         "--artifacts", "{artifacts}", "--build-identity", "{build_file}",
         "--cache", "{root}/references", "--output", "{run_dir}/kl.json",
     ))  # fmt: skip
@@ -294,6 +311,12 @@ def _subject(arguments) -> None:
     where a build is judged against the reference."""
     held.subject("kl", arguments)
     capped = bool(arguments.weight_cap) or arguments.repeat is not None  # loads compared with each other, not the reference
+    if arguments.numerical_qualification and (
+        arguments.references_only or arguments.selection is not None or arguments.unit or arguments.load != 1
+        or capped or arguments.between or arguments.without_site or arguments.profile_references or arguments.report_only
+    ):
+        raise SystemExit("kl: --numerical-qualification requires an uncapped, unpinned reference judgement "
+                         "with no timing, comparison or --report-only")
     if arguments.references_only:
         if arguments.selection is not None or capped or arguments.between or arguments.without_site:
             raise SystemExit("kl: --references-only judges no build: it takes no --selection, --weight-cap, --repeat, "
@@ -317,7 +340,7 @@ def plan(arguments, source, host) -> Plan:
     if arguments.checkpoint is not None:
         jobs = (*held.jobs(arguments), ("logits", logits(arguments)), ("kl", judge(arguments, "logits")))
         return priced(Plan(builds=BUILDS, jobs=jobs, device="device", acquires=None, files=(template(arguments),)),
-                      True, arguments.backend)
+                      not arguments.numerical_qualification, arguments.backend)
     if arguments.between and len(arguments.weight_cap or ()) != 2:
         raise SystemExit("kl: --between compares the loads under exactly two --weight-cap")
     if arguments.without_site and (arguments.between or not arguments.weight_cap):
@@ -378,24 +401,15 @@ def _selection(arguments, results: dict[str, JobResult]) -> Answer:
     selection = json.loads((results["selected"].directory / "selection.json").read_text())
     lines = [
         (f"{arguments.model} · {arguments.template.name} · "
-         f"{len(selection['units'])} selected units of load {arguments.load}"),
-        _line("defaults vs reference", summary["base"]),
-        _line("selection vs reference", summary["build"]),
-        _line("selection vs defaults", summary["between_builds"]),
+         f"{len(selection)} compiler artifacts verified from record {arguments.load}"),
+        _line("normal run vs reference", summary["base"]),
+        _line("verified repeat vs reference", summary["build"]),
+        _line("repeat vs normal run", summary["between_builds"]),
     ]
     changes, regressed = _changes(summary)
     lines += changes
-    predicted, bound = selection["predicted_contribution"], selection["bound_per_unit"]
-    lines.append(
-        "trace: contribution "
-        + ("unmeasured" if predicted is None else f"{predicted:.4f}")
-        + " squared error ratio" + ("" if bound is None else f" (α² {bound:.4f} per unit)")
-        + f", admission {selection['admission']}"
-    )
-    for unit in sorted(selection["units"], key=lambda unit: -(unit["contribution"] or 0))[:8]:
-        name = f"{unit['unit']['entry']} [{unit['unit']['bindings']}]"
-        shown = "—" if unit["contribution"] is None else f"{unit['contribution']:.4f}"
-        lines.append(f"  {name[:60]:<61}{shown:>8}")
+    for unit in selection[:8]:
+        lines.append(f"  rank {unit['rank']} {unit['entry']} · {unit['artifact']} · {unit['precision']}")
     return Answer(tuple(lines), not regressed)
 
 
@@ -477,6 +491,143 @@ def _streamed(arguments, results: dict[str, JobResult]) -> Answer:
     return Answer(tuple(lines), holds)
 
 
+SMOKE_WARNING = "warning: plain smoke KL without --yardstick-perturbed does not authorize performance claims"
+
+
+def _read_lineage_fields(record: dict) -> tuple[str | None, str | None, str | None]:
+    """Extract `(artifact_digest, ledger_digest, routing_mode)` from a summary or logits header."""
+    lineage = record.get("lineage") if isinstance(record.get("lineage"), dict) else {}
+
+    def first_str(sources: tuple[dict, ...], keys: tuple[str, ...]) -> str | None:
+        for src in sources:
+            for key in keys:
+                val = src.get(key)
+                if isinstance(val, str) and val:
+                    return val
+        return None
+
+    qualification = record.get("qualification") if isinstance(record.get("qualification"), dict) else {}
+    artifact_digest = first_str((lineage, record, qualification), ("artifact_digest", "code_digest"))
+    ledger_digest = first_str((lineage, record), ("ledger_digest",))
+    routing_mode = first_str((lineage, record), ("routing_mode",))
+    return artifact_digest, ledger_digest, routing_mode
+
+
+def _resolve_lineage(summary: dict, results: dict[str, JobResult]) -> tuple[str | None, str | None, str | None, bool]:
+    """Extract and cross-check `(artifact_digest, ledger_digest, routing_mode, mismatch)` across
+    the KL summary and the run's `logits.json` lineage receipt. Fails closed on disagreement."""
+    sum_artifact, sum_ledger, sum_routing = _read_lineage_fields(summary)
+    header_artifact = header_ledger = header_routing = None
+    for run_name in ("logits", "candidate-logits", "selected"):
+        job = results.get(run_name)
+        if job is None:
+            continue
+        header_path = job.directory / "logits.json"
+        if not header_path.is_file():
+            continue
+        try:
+            header = json.loads(header_path.read_text())
+        except (OSError, json.JSONDecodeError):
+            continue
+        if isinstance(header, dict):
+            header_artifact, header_ledger, header_routing = _read_lineage_fields(header)
+            break
+
+    mismatch = False
+    if sum_artifact and header_artifact and sum_artifact != header_artifact:
+        mismatch = True
+    if sum_ledger and header_ledger and sum_ledger != header_ledger:
+        mismatch = True
+    if sum_routing and header_routing and sum_routing != header_routing:
+        mismatch = True
+
+    artifact_digest = None if mismatch else (header_artifact or sum_artifact)
+    ledger_digest = None if mismatch else (header_ledger or sum_ledger)
+    routing_mode = None if mismatch else (header_routing or sum_routing)
+    return artifact_digest, ledger_digest, routing_mode, mismatch
+
+
+def build_numerical_verdict(
+    arguments,
+    summary: dict,
+    results: dict[str, JobResult],
+    *,
+    passed: bool,
+) -> dict:
+    """Build the minimal structured `numerical_verdict` for a reference-judged KL report.
+
+    `performance_authorized` is strictly `True` only when `--yardstick-perturbed`
+    succeeded with `resolution["within"] is True`, a verified non-null matching
+    `artifact_digest`, and verified `routing_mode == "natural"` (never on numerical
+    failure, uncalibrated smoke mode, `--report-only`, `--numerical-qualification`,
+    missing/mismatched lineage, or unverified routing).
+    """
+    raw_seeds = getattr(arguments, "yardstick_perturbed", None)
+    seeds = [int(seed) for seed in raw_seeds] if raw_seeds else []
+    yardstick_perturbed = bool(seeds)
+    qualification = bool(getattr(arguments, "numerical_qualification", False))
+    report_only = bool(getattr(arguments, "report_only", False))
+    uncalibrated_smoke = not yardstick_perturbed
+
+    artifact_digest, ledger_digest, routing_mode, lineage_mismatch = _resolve_lineage(summary, results)
+    natural_routing = routing_mode == "natural"
+    resolution = summary.get("resolution") if isinstance(summary.get("resolution"), dict) else None
+    resolution_within = resolution is not None and resolution.get("within") is True
+
+    performance_authorized = bool(
+        passed
+        and yardstick_perturbed
+        and resolution_within
+        and not qualification
+        and not report_only
+        and artifact_digest is not None
+        and not lineage_mismatch
+        and natural_routing
+    )
+    build = summary.get("build") if isinstance(summary.get("build"), dict) else {}
+    max_kl = build.get("max_kl")
+    ratio = resolution.get("ratio") if resolution else None
+    yardstick_ratio = ratio.get("max") if isinstance(ratio, dict) else None
+    if uncalibrated_smoke:
+        warning = SMOKE_WARNING
+    elif qualification:
+        warning = "warning: --numerical-qualification does not authorize performance claims"
+    elif report_only:
+        warning = "warning: --report-only does not authorize performance claims"
+    elif not passed or not resolution_within:
+        warning = "warning: numerical verification failed; performance claims are not authorized"
+    elif lineage_mismatch:
+        warning = "warning: mismatched lineage receipt between logits and summary; performance claims are not authorized"
+    elif artifact_digest is None:
+        warning = "warning: missing non-null artifact_digest in lineage receipt; performance claims are not authorized"
+    elif not natural_routing:
+        warning = (
+            f"warning: routing_mode={routing_mode!r} is not verified 'natural'; "
+            "performance claims are not authorized"
+        )
+    else:
+        warning = None
+    return {
+        "passed": bool(passed),
+        "performance_authorized": performance_authorized,
+        "yardstick_perturbed": yardstick_perturbed,
+        "perturbed_seeds": seeds,
+        "uncalibrated_smoke": uncalibrated_smoke,
+        "natural_routing": natural_routing,
+        "routing_mode": routing_mode,
+        "artifact_digest": artifact_digest,
+        "ledger_digest": ledger_digest,
+        "max_kl": max_kl,
+        "yardstick_ratio": yardstick_ratio,
+        "warning": warning,
+    }
+
+
+def _emit_verdict(kl_path: Path, summary: dict, verdict: dict) -> None:
+    summary["numerical_verdict"] = verdict
+    kl_path.write_text(json.dumps(summary, indent=2) + "\n")
+
+
 def answer(arguments, results: dict[str, JobResult]) -> Answer:
     if (failure := _failed(results)) is not None:
         return failure
@@ -489,29 +640,89 @@ def answer(arguments, results: dict[str, JobResult]) -> Answer:
                                             *((f"draw {seed}", draw) for seed, draw in
                                               zip(arguments.yardstick_perturbed or (), obtained["draws"]))))), True)
     if arguments.repeat:
-        return Answer(tuple(results["repeats"].output()), True)
+        lines = tuple(results["repeats"].output())
+        records = [json.loads(line) for line in lines if line.strip()]
+        ok = bool(records) and all(record.get("differing", 1) == 0 for record in records)
+        return Answer(lines, ok)
     if arguments.weight_cap:
         return _streamed(arguments, results)
     if arguments.selection is not None:
         return _selection(arguments, results)
-    summary = json.loads((results["kl"].directory / "kl.json").read_text())
+    kl_path = results["kl"].directory / "kl.json"
+    summary = json.loads(kl_path.read_text())
+    qualification = getattr(arguments, "numerical_qualification", False)
+    if (summary.get("objective") == "numerical_qualification") != qualification:
+        _emit_verdict(kl_path, summary, build_numerical_verdict(arguments, summary, results, passed=False))
+        return Answer(("KL objective differs from the requested execution",), False)
     reference = "cached" if summary["reference"]["cached"] else "built this run"
     lines = [
         f"{held.name(arguments)} · {arguments.template.name} · "
         f"reference {reference}",
         _line("vs reference", summary["build"]),
     ]
+    if qualification:
+        path = results["logits"].directory / "logits.json"
+        if not path.is_file() or summary.get("receipt_sha256") != sha256(path):
+            _emit_verdict(kl_path, summary, build_numerical_verdict(arguments, summary, results, passed=False))
+            return Answer(("missing or mismatched numerical execution receipt",), False)
+        header = json.loads(path.read_text())
+        if header.get("objective") != summary["objective"] or "scoring" in header:
+            _emit_verdict(kl_path, summary, build_numerical_verdict(arguments, summary, results, passed=False))
+            return Answer(("incompatible numerical execution receipt",), False)
+        lines.insert(0, f"Numerical qualification only · {header['qualification']['device']} · "
+                        f"receipt {summary['receipt_sha256']} · no performance claim")
     if arguments.yardstick_perturbed is None:
+        if getattr(arguments, "report_only", False):
+            verdict = build_numerical_verdict(arguments, summary, results, passed=True)
+            _emit_verdict(kl_path, summary, verdict)
+            lines.append(SMOKE_WARNING)
+            return Answer(tuple(lines), True)
+        build = summary["build"]
+        reasons = []
+        positions = build.get("positions", 0)
+        mean_kl = build.get("mean_kl")
+        top1 = build.get("top1_agreement")
+        if positions <= 0:
+            reasons.append(f"positions={positions}")
+        if mean_kl is None or not math.isfinite(mean_kl) or mean_kl >= CATASTROPHIC_MEAN_KL:
+            reasons.append(f"mean_kl={mean_kl}")
+        if top1 is None or not math.isfinite(top1) or top1 <= 0.0:
+            reasons.append(f"top1_agreement={top1}")
+        if reasons:
+            verdict = build_numerical_verdict(arguments, summary, results, passed=False)
+            _emit_verdict(kl_path, summary, verdict)
+            lines.append(
+                f"catastrophic divergence ({', '.join(reasons)})" + ("" if qualification else
+                ": pass --report-only to ignore, or --yardstick-perturbed to judge against the storage-resolution bar")
+            )
+            lines.append(SMOKE_WARNING)
+            return Answer(tuple(lines), False)
+        verdict = build_numerical_verdict(arguments, summary, results, passed=True)
+        _emit_verdict(kl_path, summary, verdict)
+        lines.append(SMOKE_WARNING)
         return Answer(tuple(lines), True)
-    resolution = summary["resolution"]
-    return Answer((*lines, *_resolution(resolution, arguments.yardstick_perturbed)), resolution["within"])
+    resolution = summary.get("resolution")
+    passed = isinstance(resolution, dict) and resolution.get("within") is True
+    verdict = build_numerical_verdict(arguments, summary, results, passed=passed)
+    _emit_verdict(kl_path, summary, verdict)
+    if not isinstance(resolution, dict):
+        return Answer((*lines, "missing storage-resolution yardstick judgement"), False)
+    return Answer((*lines, *_resolution(resolution, arguments.yardstick_perturbed)), passed)
 
 
 def _resolution(resolution: dict, seeds: list[int]) -> list[str]:
     """The references' storage-resolution judgement as they give it: the rows it could judge, the
     ratios of KL to each row's bar, the rows past it, and whether the build is within."""
     rows, ratio, over = resolution["rows"], resolution["ratio"], resolution["over"]
-    lines = [f"alpha {resolution['alpha']} · vocabulary {resolution['vocabulary']} · rows judgeable "
+    if isinstance(resolution.get("fidelity_margin"), dict):
+        margin = resolution["fidelity_margin"]
+        policy = (
+            f"margin {margin.get('observable', 'next_token_kl')} "
+            f"(scale {margin.get('kl_bar_scale', 1.0):g}, local {margin.get('local_margin_bits', 1.85):g}b)"
+        )
+    else:
+        policy = f"alpha {resolution.get('alpha', '—')}"
+    lines = [f"{policy} · vocabulary {resolution['vocabulary']} · rows judgeable "
              f"{rows['judgeable']}, unjudgeable {rows['unjudgeable']}"]
     if ratio is not None:
         lines.append("ratio KL / bar: " + ", ".join(f"{name} {value:.4g}" for name, value in ratio.items()))
@@ -529,6 +740,8 @@ def pair_jobs(arguments, base: str, candidate: str) -> tuple[tuple[str, str, Ste
     is judged against the base, which refuses builds that rendered other tokens. Both run the
     base's tuning, or both the selection."""
     _subject(arguments)
+    if arguments.numerical_qualification:
+        raise SystemExit("ab kl: --numerical-qualification judges only one execution against its reference")
     if arguments.weight_cap:
         raise SystemExit("ab kl: --weight-cap compares loads of one build; run kl with it on each")
     if arguments.checkpoint is not None:
@@ -547,7 +760,8 @@ def pair_jobs(arguments, base: str, candidate: str) -> tuple[tuple[str, str, Ste
 def pair_answer(arguments, results: dict[str, JobResult]) -> Answer:
     if (failure := _failed(results)) is not None:
         return failure
-    summary = json.loads((results["kl"].directory / "kl.json").read_text())
+    kl_path = results["kl"].directory / "kl.json"
+    summary = json.loads(kl_path.read_text())
     lines = [
         f"{arguments.model} · {arguments.template.name}",
         _line("base vs reference", summary["base"]),
@@ -557,7 +771,24 @@ def pair_answer(arguments, results: dict[str, JobResult]) -> Answer:
     ]
     changes, regressed = _changes(summary)
     lines += changes
-    return Answer(tuple(lines), not regressed)
+    yardstick_requested = bool(getattr(arguments, "yardstick_perturbed", None))
+    resolution = summary.get("resolution") if yardstick_requested else None
+    within = (
+        isinstance(resolution, dict) and resolution.get("within") is True
+        if yardstick_requested
+        else True
+    )
+    passed = (not regressed) and within
+    verdict = build_numerical_verdict(arguments, summary, results, passed=passed)
+    _emit_verdict(kl_path, summary, verdict)
+    if yardstick_requested:
+        if isinstance(resolution, dict):
+            lines += _resolution(resolution, arguments.yardstick_perturbed)
+        else:
+            lines.append("missing storage-resolution yardstick judgement")
+    else:
+        lines.append(SMOKE_WARNING)
+    return Answer(tuple(lines), passed)
 
 
 INSTRUMENT = Instrument(

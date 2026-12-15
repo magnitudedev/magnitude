@@ -497,7 +497,7 @@ def test_provenance_composes_with_sccache_and_falls_back_cleanly(tmp_path, monke
     record_path = deps / f"ws-abc{provenance.RECORD_SUFFIX}"
     assert record_path.exists()
     record = json.loads(record_path.read_text())
-    assert record["schema"] == provenance.UNIT_SCHEMA == "build-provenance-unit/5"
+    assert record["schema"] == provenance.UNIT_SCHEMA == "build-provenance-unit/6"
     assert record["crate"] == "ws"
 
     # 2. Registry/dependency unit (`real/rustc` shares basename `rustc` with `shim/rustc`!):
@@ -536,3 +536,60 @@ def test_provenance_composes_with_sccache_and_falls_back_cleanly(tmp_path, monke
     assert json.loads(clippy_log.read_text()) == args
     assert not log.exists()  # sccache was NOT invoked with clippy-driver
     assert record_path.exists()
+
+
+@pytest.mark.parametrize("flags", [["-C", "incremental=tmp"], ["-Cincremental=tmp"]])
+def test_incremental_compiles_directly_and_remaps_only_workspace_paths(tmp_path, monkeypatch, flags):
+    calls = []
+    monkeypatch.setenv("RUSTC_WRAPPER", "/shim")
+    monkeypatch.setenv("RUSTC_WORKSPACE_WRAPPER", "/shim")
+    monkeypatch.setenv("MAGNITUDE_SOURCE_ROOT", str(tmp_path))
+    monkeypatch.setenv("CARGO_TARGET_DIR", str(tmp_path / "target"))
+    monkeypatch.setenv("MAGNITUDE_SCCACHE", "/cache")
+    source = tmp_path / "lib.rs"
+    source.write_text("pub fn probe() {}")
+    dep = tmp_path / "probe.d"
+    args = ["/rustc", "--crate-name", "probe", "--emit=dep-info", "--out-dir", str(tmp_path)]
+
+    def compile_unit(argv, *, env, pass_fds):
+        calls.append((argv, env))
+        dep.write_text(f"{dep}: {source}\n")
+        return 0
+
+    monkeypatch.setattr(provenance.subprocess, "call", compile_unit)
+    assert provenance.wrap(["/shim", *args, *flags]) == 0
+    assert calls == [([*args, *flags, f"--remap-path-prefix={tmp_path.resolve()}=/src"], None)]
+    record = json.loads((tmp_path / f"probe{provenance.RECORD_SUFFIX}").read_text())
+    assert record["sources"] == {str(source): provenance.digest(str(source))}
+    assert provenance.wrap(args) == 0
+    registry, env = calls[-1]
+    assert registry == ["/cache", *args]
+    assert "CARGO_TARGET_DIR" not in env
+
+
+def test_projected_unit_keeps_physical_files_and_rejects_embedded_view_after_teardown(tmp_path, monkeypatch):
+    slot, view = tmp_path / "slot", tmp_path / "view"
+    src, deps = view / "src", view / "target/release/deps"
+    src.mkdir(parents=True)
+    deps.mkdir(parents=True)
+    app = deps / "app-abc"
+    app.write_bytes(b"exe")
+    (src / "main.rs").write_text("fn main() {}")
+    monkeypatch.chdir(src)
+    monkeypatch.setenv("MAGNITUDE_SOURCE_ROOT", str(src))
+    monkeypatch.setenv("MAGNITUDE_LOCAL_CHECKOUT", str(slot))
+    monkeypatch.delenv("OUT_DIR", raising=False)
+    unit = provenance.Unit("app", str(deps), "-abc", [])
+    Path(unit.dep_info).write_text(f"{app}: main.rs\n# env-dep:CARGO_MANIFEST_DIR={src}\n")
+    unit.write_record()
+    monkeypatch.chdir(tmp_path)
+    view.rename(slot)
+    physical_app = slot / "target/release/deps/app-abc"
+    proof = provenance.verify_executable(str(physical_app), [str(slot / "src")])
+    assert proof["status"] == "reads-source-tree"
+    assert "CARGO_MANIFEST_DIR" in proof["reasons"][0]
+    if os.name == "posix":
+        view.symlink_to(tmp_path / "unrelated")
+        assert provenance.verify_executable(str(physical_app), [str(slot / "src")])["status"] == "reads-source-tree"
+    (slot / "src/main.rs").write_text("fn main() { panic!() }")
+    assert provenance.verify_executable(str(physical_app), [str(slot / "src")])["status"] == "contradicted"

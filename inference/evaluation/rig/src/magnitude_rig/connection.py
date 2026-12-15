@@ -4,12 +4,16 @@ import base64
 import contextlib
 import io
 import json
+import os
+import secrets
+import select
 import shlex
 import subprocess
 import threading
+import time
 import zipfile
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from .host.agent import MODULE as AGENT
@@ -55,7 +59,8 @@ if not os.path.exists(package):
         stream.write(source)
     os.replace(temporary, package)
 sys.path.insert(0, package)
-from magnitude_rig.host.agent import capabilities
+from magnitude_rig.host.agent import build_environment, capabilities
+env.update(build_environment(env, {local!r}, root))
 print(json.dumps(dict({{"root": root, "models": models, "package": package, "env": env}},
                       **capabilities(root, env))))
 """
@@ -111,6 +116,7 @@ class Remote:
     ready: bool  # `mrig setup` verified the host, probed on connect (`host_status`: now)
     temperatures: bool = True  # the host exposes temperature sensors (`HostConfig.temperatures`)
     builds: bool = True  # the host may run local cargo builds (`HostConfig.builds`)
+    toolchain: str = ""  # the host's `rustc -vV` identity, probed on connect
 
     def command(self, argv: list[str], *, login: bool = False, cwd: str | None = None) -> list[str]:
         """The ssh argv running `argv` on the host (in a login shell when asked, on POSIX)."""
@@ -133,6 +139,69 @@ class Remote:
 
     def path(self, *parts: str) -> str:
         return "/".join((self.root, *parts))
+
+
+def _cache_ready(process: subprocess.Popen) -> bool:
+    """Bound even a slow login or partial banner. The agent probes through SSH."""
+    from .host.cache_link import READY
+
+    deadline = time.monotonic() + 10
+    output = bytearray()
+    while len(output) < 65536:
+        left = deadline - time.monotonic()
+        if left <= 0 or not select.select([process.stdout], [], [], left)[0]:
+            break
+        data = os.read(process.stdout.fileno(), 4096)
+        if not data:
+            break
+        output.extend(data)
+        if READY.encode() in output.split(b"\n")[:-1]:
+            return True
+    return False
+
+
+@contextlib.contextmanager
+def cache_connection(remote: Remote, note: Callable[[str], None]) -> Iterator[Remote]:
+    """One optional cache channel for this placement, independent of other runs."""
+    from .host.cache import BIND, LOOPBACK_ENDPOINT, PORT
+    from .host.cache_link import MODULE, socket_path
+
+    key = "SCCACHE_WEBDAV_ENDPOINT"
+    if (remote.local or remote.windows or remote.system != "Linux"
+            or remote.env.get(key) != LOOPBACK_ENDPOINT):
+        yield remote
+        return
+
+    token = secrets.token_hex(16)
+    # Multiplexing onto a persistent master would leave forwarding installed
+    # after this run exited. The channel belongs to this SSH process alone.
+    command = [
+        "ssh", *SSH_OPTIONS, "-T", "-S", "none", "-o", "ExitOnForwardFailure=yes",
+        "-R", f"{socket_path(token)}:{BIND}:{PORT}", remote.alias,
+        shlex.join(remote.host(MODULE, token)),
+    ]
+    process = None
+    try:
+        try:
+            process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                       stderr=subprocess.DEVNULL)
+            ready = _cache_ready(process)
+        except OSError:
+            ready = False
+        if ready:
+            note("compiler cache connected over SSH")
+            yield remote
+            return
+    finally:
+        if process is not None:
+            with process:
+                process.stdin.close()
+                try:
+                    process.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+    note("compiler cache unavailable over SSH, continuing locally")
+    yield replace(remote, env={k: v for k, v in remote.env.items() if k != key})
 
 
 def unreachable(host, returncode: int) -> bool:
@@ -189,7 +258,7 @@ def connect(config: HostConfig) -> Remote:
         windows, python = False, "python3"
     else:
         system, machine, windows, python = "Windows", "unknown", True, "python"
-    bootstrap = _BOOTSTRAP.format(source=base64.b64encode(HOST_PACKAGE).decode())
+    bootstrap = _BOOTSTRAP.format(local=config.local, source=base64.b64encode(HOST_PACKAGE).decode())
     argv = [python, "-", config.root, config.models, json.dumps(dict(config.env))]
     line = windows_command(argv) if windows else shlex.join(argv)
     probed = json.loads(_ssh(config, line, stdin=bootstrap.encode()).strip().splitlines()[-1])
@@ -201,52 +270,57 @@ def connect(config: HostConfig) -> Remote:
     )
 
 
-SETUP_TOOLS = ("cargo", "rustc", "uv", "rsync")
-
-
-def setup(config: HostConfig) -> str:
-    """Prepare and verify a host (POSIX): create the cache root and model store owned by the
-    ssh user, through passwordless sudo where their parent is not writable (for example a
-    root-owned scratch volume, recreated whenever ephemeral instance storage is), then check
-    every tool runs need on the job PATH and record the host as ready only when all are there.
-    Placement uses only ready hosts."""
+def setup(config: HostConfig) -> tuple[str, str | None]:
+    """Prepare POSIX scratch directories, then verify tools on the actual job PATH."""
+    from .host.setup import MODULE
 
     def shell_path(path: str) -> str:
         return '"$HOME"/' + shlex.quote(path[2:]) if path.startswith("~/") else shlex.quote(path)
 
-    root = shell_path(config.root)
     directories = " ".join(shell_path(p) for p in (config.root, config.models))
-    tools = " ".join(SETUP_TOOLS)
     script = (
-        'export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"; set -e; '
-        f"for d in {directories}; do "
+        f"set -e; for d in {directories}; do "
         'if mkdir -p "$d" 2>/dev/null && [ -w "$d" ]; then echo "$d: ready"; '
         'else sudo -n install -d -o "$(id -un)" -g "$(id -gn)" "$d"; echo "$d: created with sudo"; fi; '
-        "done; missing=; "
-        f"for t in {tools}; do "
-        'v=$("$t" --version 2>/dev/null | head -1); '
-        'if [ -n "$v" ]; then echo "$t: $v"; '
-        'else echo "$t: MISSING"; missing="$missing $t"; fi; done; '
-        f"mkdir -p {root}/rig; "
-        f'if [ -z "$missing" ]; then date -u +%FT%TZ > {root}/rig/ready.json; echo "ready"; '
-        f'else rm -f {root}/rig/ready.json; echo "not ready: missing$missing"; fi'
+        "done"
     )
-    return _ssh(config, f"sh -c {shlex.quote(script)}")
+    report = _ssh(config, f"sh -c {shlex.quote(script)}")
+    remote = connect(config)
+    argv = remote.host(MODULE, "provision", remote.root)
+    result = _ssh(remote, remote.command(argv)[-1], timeout=180)
+    return report + result.rstrip().rpartition("\n")[0], _json_line(result)["client"]
 
 
-def host_status(remote: Remote, sides: list[tuple[str, str, str]] = (), ahead_of: str | None = None) -> dict:
+def setup_cache(config: HostConfig, clients: set[str], *, replace: bool) -> str:
+    """Update one cache after all successfully prepared builders have reported their routes."""
+    from .host.setup import MODULE
+
+    remote = connect(config)
+    argv = remote.host(MODULE, "serve", *(["--replace"] if replace else []), "--", *sorted(clients))
+    return _ssh(remote, remote.command(argv)[-1], timeout=60)
+
+
+def host_status(remote: Remote, sides: list[tuple] = (),
+                ahead_of: str | None = None) -> dict:
     """The host agent's `status`: live holds and requests, queue estimates, free disk, and, for
-    a run whose sides are `sides` (each its source's key, its tree's, `engine.tree_key`, and its
-    build's, `engine.build_key`), the checkout each would claim or share now, what its build
+    a run whose sides are `sides` (each its source's key, its tree's, `engine.tree_key`, its
+    build's, `engine.build_key`, and optionally its output key, required executables and skip path), the
+    checkout each would claim or share now (or cached output it would reuse), what its build
     would need and the room it would find; `ahead_of`, a run queued there, as that run sees it
     (only what is ahead of it); and what the host can run now and whether it is set up
-    (`backends`, `ready`, as `connect` probes them). A reply that does not parse is the agent's
-    failure (`CommandFailed`)."""
+    (`backends`, `ready`, `toolchain`, as `connect` probes them). A reply that does not parse is
+    the agent's failure (`CommandFailed`)."""
     argv = remote.host(AGENT, "status", "--root", remote.root, "--env", json.dumps(remote.env))
     if ahead_of is not None:
         argv += ["--ahead-of", ahead_of]
-    for source, tree, build in sides:
+    if any(len(side) > 4 for side in sides):
+        argv += ["--reuse", json.dumps([side[4:] for side in sides])]
+    has_outputs = any(len(side) >= 4 for side in sides)
+    for side in sides:
+        source, tree, build = side[:3]
         argv += ["--source", source, "--tree", tree, "--build", build]
+        if has_outputs:
+            argv += ["--output", (side[3] if len(side) >= 4 else None) or ""]
     return _json_line(_ssh(remote, remote.command(argv)[-1]))
 
 

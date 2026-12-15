@@ -65,6 +65,8 @@ def parser() -> argparse.ArgumentParser:
 
     kl = commands.add_parser("kl", help="a build's logits against the cached reference")
     kl.add_argument("--logits", type=Path, required=True, help="the build's harness `logits` run directory")
+    kl.add_argument("--numerical-qualification", action="store_true",
+                    help="require a numerical-only execution receipt for a standalone reference judgement")
     kl.add_argument("--base", type=Path, help="the base build's `logits` run directory, on the same tokens")
     bar = kl.add_mutually_exclusive_group()
     bar.add_argument("--yardstick", type=Path,
@@ -145,7 +147,7 @@ def main(argv: list[str] | None = None) -> int:
         from magnitude_references import kl
         summary = kl.run(options.logits, options.artifacts, options.build_identity, options.cache,
                          options.output, options.base, options.own_rendering, options.yardstick, options.variant,
-                         tuple(options.yardstick_perturbed))
+                         tuple(options.yardstick_perturbed), numerical_qualification=options.numerical_qualification)
         print(json.dumps({key: value for key, value in summary.items() if key != "reference"}, indent=1))
         return 0
     if os.environ.get(profile.ENV):

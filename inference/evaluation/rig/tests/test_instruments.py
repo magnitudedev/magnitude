@@ -17,6 +17,7 @@ from magnitude_rig import ab, cli, engine, selectors, sources, store, templates
 from magnitude_rig.build import BuildIdentity
 from magnitude_rig.host import memory
 from magnitude_rig.instruments import REGISTRY, WORKSPACE, JobResult, Measure, device, harness
+from magnitude_rig.instruments import kernel as kernel_instrument
 from magnitude_rig.instruments import step as step_instrument
 from magnitude_rig.instruments.resolution import median_interval
 
@@ -298,32 +299,30 @@ def test_a_step_cell_whose_bank_resized_in_steady_decode_fails(tmp_path):
         assert ("  2 resizes begun in steady decode, which makes none · FAILED" in answer.lines) != ok
 
 
-def test_a_step_cell_whose_tuning_stopped_at_its_budget_is_void(tmp_path):
+def test_a_step_cell_with_a_deferred_rank_is_void(tmp_path):
     _timed_result(tmp_path / "step", 13.0, 12.5, "aa")
-    (tmp_path / "step" / "tuning.jsonl").write_text(json.dumps(
-        {"event": "budget", "budget_seconds": 60.0, "used_seconds": 57.4, "refused": [{"unit": "u", "class": "measure", "reason": "seconds"}, {"unit": "v", "class": "form", "reason": "bytes"}]}) + "\n")
-    arguments = argparse.Namespace(template=TEMPLATE, sequences=1, weight_cap=None, untimed=False, resident=None, streamed_only=False, tuning_defaults=False, tuning_record=None, tuning_replay=None, cold=False)
+    (tmp_path / "step" / "tuning.jsonl").write_text(json.dumps({"work": "deferred", "rank": 2}) + "\n")
+    arguments = argparse.Namespace(template=TEMPLATE, sequences=1, weight_cap=None, untimed=False, resident=None,
+                                   streamed_only=False, tuning_defaults=False, tuning_record=None, tuning_replay=None, cold=False)
     answer = REGISTRY["step"].answer(arguments, {"step": JobResult(tmp_path / "step", tmp_path / "log", 0)})
     assert not answer.ok
-    assert answer.lines[-1] == (
-        "  resident tuning incomplete: 2 pieces of work refused (57 of 60 s): "
-        "u (measure, seconds); v (form, bytes) · VOID"
-    )
+    assert answer.lines[-1] == "  resident preparation deferred for ranks 2 · VOID"
 
 
-def test_a_pinned_cell_is_never_void_and_reports_what_the_pin_lacked(tmp_path):
+def test_replay_reports_toolchain_work_for_each_phase(tmp_path):
     _timed_result(tmp_path / "step", 13.0, 12.5, "aa")
     (tmp_path / "step" / "tuning.jsonl").write_text("\n".join(json.dumps(event) for event in (
-        {"event": "budget", "budget_seconds": 60.0, "used_seconds": 57.4, "refused": [{"unit": "u", "class": "measure", "reason": "seconds"}]},
-        {"event": "pinned", "entry": "a", "choice": "replayed"},
-        {"event": "pinned", "entry": "b", "choice": "not_replayed"},
+        {"work": "prepare", "rank": 0, "programs": 7, "compiles": 6, "load_misses": 1},
+        {"work": "load", "rank": 0, "programs": 6, "compiles": 0, "load_misses": 0},
+        {"work": "load", "rank": 1, "programs": 4, "compiles": 1, "load_misses": 0},
     )) + "\n")
-    base = dict(template=TEMPLATE, sequences=1, weight_cap=None, untimed=False, resident=None, streamed_only=False,
-                tuning_defaults=False, tuning_record=None, cold=False)
-    answer = REGISTRY["step"].answer(argparse.Namespace(**base, tuning_replay=Path("metal.json")),
-                                     {"step": JobResult(tmp_path / "step", tmp_path / "log", 0)})
+    arguments = argparse.Namespace(template=TEMPLATE, sequences=1, weight_cap=None, untimed=False, resident=None,
+                                   streamed_only=False, tuning_defaults=False, tuning_record=None,
+                                   tuning_replay=Path("metal.json"), cold=False)
+    answer = REGISTRY["step"].answer(arguments, {"step": JobResult(tmp_path / "step", tmp_path / "log", 0)})
     assert answer.ok
-    assert answer.lines[-1] == "  resident tuning pinned: 1 units held, 1 not in the pin ran at default: b"
+    assert answer.lines[-1] == ("  resident formation · prepare 7 programs, 6 compiles, 1 reload misses"
+                                " · load 10 programs, 1 compiles, 0 reload misses · artifact reference verified")
 
 
 def test_a_recording_keeps_its_configurations_on_this_machine(tmp_path):
@@ -368,53 +367,164 @@ def test_step_answers_the_median_step_its_interval_launches_and_entries(tmp_path
     assert answer.measures["step_ms"].value == 15.02 and answer.measures["step_ms"].lower_is_better
 
 
-def test_kernel_shows_configurations_as_changes_from_the_default_and_the_search(tmp_path):
-    def configuration(**params):
-        return {"statics": {}, "params": params}
-
-    def measured(*times):
-        return {"Measured": {"points": [{"point": f"p{i}", "median_seconds": t, "deviation_seconds": 1e-7}
-                                        for i, t in enumerate(times)], "confirmed": []}}
-
-    def work(configuration, point, seconds):
-        return {"configuration": configuration,
-                "outcome": {"Measured": {"point": point, "median_seconds": seconds, "deviation_seconds": 1e-7}}}
-
-    default, fast = configuration(A=1, B=2), configuration(A=1, B=4)
-    surveyed = {"formed": 2, "points": [{"work": [work(default, "p0", 20e-6), work(fast, "p0", 10e-6)]},
-                                        {"work": [work(default, "p1", 30e-6), work(fast, "p1", 40e-6)]}]}
-    record = {"points": [{"label": "p0"}, {"label": "p1"}], "served": [default], "overall": fast,
-              "method": {"Survey": {"samples": 15, "record": surveyed}},
-              "configurations": [{"configuration": default, "outcome": measured(20e-6, 30e-6)},
-                                 {"configuration": fast, "outcome": measured(10e-6, 40e-6)}]}
-    (tmp_path / "survey").mkdir()
-    (tmp_path / "survey" / "e.json").write_text(json.dumps({"entry": "e", "bindings": "A=bf16", "result": record}))
-    (tmp_path / "survey" / "replay.md").write_text(
-        "### e [A=bf16] {}\n\n2 admissible, 2 measured, allowance 1.00 s (4 evaluations); true best [1]\n\n"
-        "| objective | evaluations | within 1% | within 2% | within 5% | median excess | p95 excess | evaluated | n95 (2%) |\n"
-        "|---|---:|---:|---:|---:|---:|---:|---:|---:|\n"
-        "| keyed (production) | 2 | 90.0% | 95.0% | 100.0% | 0.0% | 3.0% | 2.0 | 2 |\n"
-        "| separate (previous) | 2 | 80.0% | 85.0% | 100.0% | 0.0% | 4.0% | 2.0 | 2 |\n\n"
-        "Weighted per-point gap: 12.5%\n"
-    )
-    log = tmp_path / "log"
-    log.write_text("")
-    answer = REGISTRY["kernel"].answer(argparse.Namespace(entry="e"), {"kernel": JobResult(tmp_path, log, 0)})
-    assert answer.lines[0] == "e [A=bf16] · 2 configurations formed, 4 works measured"
-    assert answer.lines[2] == "  tuner's choice: B=4"
-    assert answer.lines[4].split()[-1] == "B=4" and answer.lines[5].split()[-1] == "default"
-    assert answer.lines[6] == "  search on e [A=bf16] {}"
-    assert answer.lines[7].split()[:7] == ["2", "evaluations:", "within", "1%", "90.0%,", "2%", "95.0%,"]
-    assert answer.lines[8] == "    one configuration for all points: per-point gap: 12.5%"
-    assert answer.measures["e A=bf16 p0"].value == pytest.approx(10.0)
+def test_kernel_reports_only_timed_launches_of_the_requested_entry(tmp_path):
+    rows = [
+        {"entry": "e", "mean_launch_us": 8.5, "launch_stddev_us": 1.2, "timed_per_step": 2, "device_ms_per_step": 0.017},
+        {"entry": "e#1", "mean_launch_us": 3.0, "timed_per_step": 1, "device_ms_per_step": 0.003},
+        {"entry": "e#2", "mean_launch_us": None, "timed_per_step": 0, "device_ms_per_step": 0.0},
+        {"entry": "extra", "mean_launch_us": 1.0, "timed_per_step": 3, "device_ms_per_step": 0.003},
+    ]
+    cell = {"phase": "decode", "detail": {"attribution": {"entries": rows}}}
+    (tmp_path / "result.json").write_text(json.dumps({"measurements": {"speed": [cell]}}))
+    jobs = {"kernel": JobResult(tmp_path, tmp_path / "log", 0)}
+    answer = REGISTRY["kernel"].answer(argparse.Namespace(entry="e"), jobs)
+    assert answer.ok and set(answer.measures) == {"decode e", "decode e#1"}
+    assert answer.measures["decode e"] == Measure(8.5, "µs", 1.2, lower_is_better=True)
+    assert not REGISTRY["kernel"].answer(argparse.Namespace(entry="absent"), jobs).ok
 
 
-def test_kernel_tunes_over_the_models_own_weights():
-    # Over the header export every weight is zero: every configuration's output is zero, and
-    # validation admits every configuration alike.
+def test_kernel_attributes_real_model_prefill_and_decode():
     arguments = parse("kernel", "--backend", "metal", "--model", MODEL, "--template", "repeat:4k",
                       "--entry", "e", "--purpose", "p", "--estimate", "5m")
-    assert REGISTRY["kernel"].plan(arguments, None, "alpha").acquires == engine.Weights(MODEL)
+    plan = REGISTRY["kernel"].plan(arguments, None, "alpha")
+    assert plan.acquires == engine.Weights(MODEL)
+    job = dict(plan.jobs)["kernel"]
+    assert "time" in job.argv and "--prefill-attribution" in job.argv
+    assert job.argv[job.argv.index("--attribution-steps") + 1] == "15"
+
+
+def test_kernel_challenge_pairs_on_one_device_without_a_model():
+    args = parse("kernel", *COMMON, "--entry", "project_rows", "--challenge", "64x1x256x512")
+    plan = REGISTRY["kernel"].plan(args, None, "alpha")
+    assert plan.builds == (harness.BUILD,) and plan.acquires is None
+    assert plan.device == "timed"
+    ((name, job),) = plan.jobs
+    assert name == "kernel" and job.argv[:2] == (harness.EXECUTABLE, "challenge")
+    assert job.argv[job.argv.index("--shape") + 1] == "64x1x256x512"
+    visits = json.loads(job.argv[job.argv.index("--order") + 1])
+    assert len(visits) == args.samples and all(v in ([[0, True]], [[0, False]]) for v in visits)
+    for change in ({"challenge": ["8x0x32x128"]}, {"challenge": ["8x1x32x128"] * 2},
+                   {"challenge": ["8x1x31x128"]}, {"entry": "unrelated"}, {"backend": "cpu"},
+                   {"template": "repeat:4k"}, {"base": "main"}):
+        with pytest.raises(SystemExit):
+            REGISTRY["kernel"].plan(argparse.Namespace(**{**vars(args), **change}), None, "alpha")
+
+
+def test_kernel_challenge_seed_pins_the_same_schedule_across_backends():
+    seed = "0123456789abcdef" * 2
+    options = ("--entry", "project_rows", "--challenge-seed", seed, "--purpose", "p", "--estimate", "2m")
+    orders = []
+    for backend in ("cuda", "vulkan", "metal"):
+        args = parse("kernel", *options, "--backend", backend, "--samples", "24",
+                     "--challenge", "128x2x512x256", "--challenge", "4x64x512x256")
+        ((_, job),) = REGISTRY["kernel"].plan(args, None, "alpha").jobs
+        assert job.argv[job.argv.index("--seed") + 1] == seed
+        orders.append(json.loads(job.argv[job.argv.index("--order") + 1]))
+    assert orders == [kernel_instrument._schedule(2, 24, seed)] * 3
+    for invalid in ("", seed[:-1], "g" * 32):
+        args.challenge_seed = invalid
+        with pytest.raises(SystemExit, match="--challenge-seed"):
+            REGISTRY["kernel"].plan(args, None, "alpha")
+    args = parse("kernel", *options, "--backend", "metal", "--model", MODEL, "--template", "repeat:4k")
+    with pytest.raises(SystemExit, match="requires --challenge"):
+        REGISTRY["kernel"].plan(args, None, "alpha")
+
+
+def _record_challenge(root, args, data):
+    ((_, job),) = REGISTRY["kernel"].plan(args, None, "alpha").jobs
+    seed = job.argv[job.argv.index("--seed") + 1]
+    visits = json.loads(job.argv[job.argv.index("--order") + 1])
+    shapes = [list(map(int, shape.split("x"))) for shape in args.challenge]
+    assert visits == kernel_instrument._schedule(len(shapes), args.samples, seed)
+    build = {"commit": "source", "dirty_digest": "source digest"}
+    (root / "build.json").write_text(json.dumps(build))
+    (root / "schedule.json").write_text(json.dumps({
+        "seed": seed, "rounds": visits, "shapes": shapes, "error_rate": 0.05,
+    }))
+    for i, shape in enumerate(args.challenge):
+        directory = root / shape if len(shapes) > 1 else root
+        directory.mkdir(exist_ok=True)
+        m, g, _, n = shapes[i]
+        first = [int(dict(v)[i]) for v in visits]
+        record = dict(data, shape_index=i, shape=shapes[i], verified_output_elements=m*g*n,
+                      error_rate=0.05 / len(shapes), reference_sha256="exact", build=build,
+                      order_bits="".join(map(str, first)), rounds=[{"first": bit} for bit in first])
+        for side in ("selected", "challenger"):
+            record[side] = dict(record[side], direct_sha256="exact", replay_sha256="exact", final_sha256="exact")
+        (directory / "challenge.json").write_text(json.dumps(record))
+    return visits
+
+
+def test_kernel_challenge_distinguishes_reversal_unknown_and_incomplete(tmp_path):
+    args = parse("kernel", *COMMON, "--entry", "project_rows", "--challenge", "8x1x32x64")
+    timing = {"median": 0.000010, "interval": [0.000008, 0.000011]}
+    summary = {"selected": timing, "challenger": {"median": 0.000008, "interval": [0.000007, 0.000009]},
+               "challenger_minus_selected": {"median": -2e-6, "interval": [-3e-6, -1e-6]},
+               "faster": "challenger", "selected_excess": 0.25}
+    data = {"entry": "project_rows", "backend": "cuda", "shape": [8, 1, 32, 64],
+            "selected": {"artifact": "A", "predicted_us": 2, "launches": ["a"]},
+            "challenger": {"artifact": "B", "predicted_us": 3, "launches": ["b", "c"]},
+            "rounds": [{}] * args.samples, "verified_output_elements": 512,
+            "device_s": summary, "host_s": summary}
+
+    _record_challenge(tmp_path, args, data)
+    data = json.loads((tmp_path / "challenge.json").read_text())
+
+    def answer():
+        (tmp_path / "challenge.json").write_text(json.dumps(data))
+        return REGISTRY["kernel"].answer(args, {"kernel": JobResult(tmp_path, tmp_path / "log", 0)})
+
+    reply = answer()
+    assert reply.ok and any("ranking reversed" in line for line in reply.lines)
+    assert reply.measures["device challenger_minus_selected"].value == -2
+    data["selected"]["predicted_us"] = None
+    assert any("prediction unranked" in line for line in answer().lines)
+    assert not any("ranking reversed" in line for line in answer().lines)
+    data["order_for_shared_rates"] = {"order": "NoSlower", "shared_rate": "dram_bw_gb_s"}
+    reply = answer()
+    assert any("selected ≤ challenger" in line and "absolute duration unknown" in line for line in reply.lines)
+    assert any("device" in line and "ranking reversed" in line for line in reply.lines)
+    assert not any("host" in line and "ranking" in line for line in reply.lines)
+    data["order_for_shared_rates"]["order"] = "NoFaster"
+    assert any("consistent with conditional order" in line for line in answer().lines)
+    data["order_for_shared_rates"]["order"] = "Equivalent"
+    assert any("tie contradicted" in line for line in answer().lines)
+    data["device_s"]["faster"] = "unresolved"
+    assert any("ranking unresolved" in line for line in answer().lines)
+    data["challenger"]["artifact"] = "A"
+    assert not answer().ok
+    data["selected"]["dispatch_digest"] = [1] * 32
+    assert not answer().ok
+    data["challenger"]["dispatch_digest"] = [True] * 32
+    assert not answer().ok
+    data["challenger"]["dispatch_digest"] = [1] * 32
+    data["challenger"]["plan"] = "a different label and price"
+    assert not answer().ok
+    data["challenger"]["dispatch_digest"] = [2] * 32
+    reply = answer()
+    assert reply.ok and sum(" · dispatch " in line for line in reply.lines) == 2
+    data["challenger"]["artifact"] = "B"
+    data["rounds"].pop()
+    assert not answer().ok
+
+    args.challenge.append("16x1x32x64")
+    args.samples = 16
+    args.challenge_seed = "a" * 32
+    visits = _record_challenge(tmp_path, args, data)
+    assert all([i for i, _ in a] == [i for i, _ in reversed(b)]
+               for a, b in zip(visits[::2], visits[1::2]))
+    reply = answer()
+    assert reply.ok and len(reply.measures) == 12
+    args.challenge_seed = "b" * 32
+    assert not answer().ok
+    args.challenge_seed = "a" * 32
+    for shape in args.challenge:
+        assert f"{shape} device challenger_minus_selected" in reply.measures
+    path = tmp_path / args.challenge[1] / "challenge.json"
+    second = json.loads(path.read_text())
+    second["challenger"]["replay_sha256"] = "wrong"
+    path.write_text(json.dumps(second))
+    assert not answer().ok
 
 
 def test_assess_breakdown_sums_each_entrys_launches_and_time(tmp_path):
@@ -533,9 +643,8 @@ def _timed_result(directory: Path, step_ms: float, mean_ms: float, selected: str
         decode["cache_served"] = before + after > 0
     (directory / "result.json").write_text(json.dumps({"measurements": {"speed": [
         {"phase": "prefill", "detail": {"rows": 4096, "cold_ms": 900.0, "samples_ms": [600.0] * 3}}, decode]}}))
-    # Its load's tuning, searched to completion.
     (directory / "tuning.jsonl").write_text(json.dumps(
-        {"event": "budget", "budget_seconds": 60.0, "used_seconds": 40.0, "refused": []}) + "\n")
+        {"work": "load", "rank": 0, "programs": 8, "compiles": 2, "load_misses": 0}) + "\n")
 
 
 def test_a_streamed_step_answers_against_resident_and_voids_a_cache_served_one(tmp_path):
@@ -1213,10 +1322,15 @@ def test_assess_takes_a_model_or_the_catalog():
     assert REGISTRY["assess"].plan(parse("assess", *COMMON, "--model", model), None, "alpha").acquires == engine.Headers(model)
 
 
-def test_device_adds_the_drivers_facts_on_vulkan():
-    jobs = lambda backend: [name for name, _ in REGISTRY["device"].plan(
-        parse("device", "--backend", backend, "--purpose", "p", "--estimate", "1m"), None, "alpha").jobs]
-    assert jobs("vulkan") == ["host", "topology", "vulkan"] and jobs("metal") == ["host", "topology"]
+@pytest.mark.parametrize("backend", ["vulkan", "metal"])
+def test_device_builds_only_the_served_topology_for_the_requested_backend(backend):
+    plan = REGISTRY["device"].plan(
+        parse("device", "--backend", backend, "--purpose", "p", "--estimate", "1m"), None, "alpha")
+    assert plan.builds == (device.SERVED_BUILD,)
+    assert [name for name, _ in plan.jobs] == ["host", "topology"]
+    argv = dict(plan.jobs)["topology"].argv
+    assert argv[0] == device.ASSESS and argv[argv.index("--device") + 1] == backend
+    assert "--topology" in argv
 
 
 def record_topology(results: Path, run: str, host: str, backend: str, memory: str, *, failed=None) -> None:
@@ -1565,3 +1679,109 @@ def test_a_header_export_preserves_multi_shard_and_engram_target_files(tmp_path)
         "DS-00001-of-00002.gguf",
         "DS-Engram-IQ4_NL.gguf",
     ]
+
+
+def test_kl_numerical_qualification_is_scoped_to_one_uncached_execution(tmp_path):
+    from magnitude_rig.instruments import kl
+
+    common = ("kl", *COMMON, "--template", "repeat:1k")
+    flag = "--numerical-qualification"
+    seeds = ("--yardstick-perturbed", "1", "2")
+    selected = (*common, "--model", MODEL, flag)
+    ordinary = dict(kl.plan(parse(*common, "--model", MODEL), None, "alpha").jobs)
+    assert "--cache-dir" in ordinary["logits"].argv and flag not in ordinary["kl"].argv
+    for subject in (("--checkpoint", "/data"), ("--model", MODEL)):
+        args = parse(*common, *subject, flag, *seeds)
+        jobs = dict(kl.plan(args, None, "alpha").jobs)
+        assert "measure" not in jobs and "--cache-dir" not in jobs["logits"].argv
+        assert flag in jobs["logits"].argv and flag in jobs["kl"].argv
+        assert jobs["kl"].argv[jobs["kl"].argv.index(seeds[0]):][:3] == seeds
+
+    trace = tmp_path / "tuning.jsonl"
+    trace.write_text("")
+    for args in (("--selection", str(trace)), ("--report-only",), ("--weight-cap", "1"),
+                 ("--references-only",), ("--profile-references",), ("--repeat", "2")):
+        with pytest.raises(SystemExit, match=flag):
+            kl.plan(parse(*selected, *args), None, "alpha")
+    with pytest.raises(SystemExit, match=flag):
+        kl.pair_jobs(parse(*selected), "base", "candidate")
+
+    header = tmp_path / "logits.json"
+    header.write_text(json.dumps({"objective": "numerical_qualification", "qualification": {"device": "test"}}))
+    summary = {"reference": {"cached": True}, "objective": "numerical_qualification",
+               "receipt_sha256": hashlib.sha256(header.read_bytes()).hexdigest(),
+               "build": {"positions": 1, "mean_kl": 0.01, "p99_kl": 0.01, "max_kl": 0.01, "top1_agreement": 1}}
+    results = {name: JobResult(tmp_path, tmp_path / "log", 0) for name in ("logits", "kl")}
+    for mean, passes in ((0.01, True), (kl.CATASTROPHIC_MEAN_KL, False)):
+        summary["build"]["mean_kl"] = mean
+        (tmp_path / "kl.json").write_text(json.dumps(summary))
+        answer = kl.answer(parse(*selected), results)
+        assert answer.ok is passes and "no performance claim" in answer.lines[0] and not answer.measures
+    assert not kl.answer(parse(*common, "--model", MODEL), results).ok
+    header.write_text("{}")
+    assert "mismatched" in kl.answer(parse(*selected), results).lines[0]
+
+
+def test_kl_residual_prefix_never_enters_model_scoring(tmp_path):
+    from magnitude_rig.instruments import kl
+
+    common = ("kl", *COMMON, "--template", "repeat:4k", "--model", MODEL, "--residual-prefix", "512")
+    with pytest.raises(SystemExit, match="--numerical-qualification"):
+        kl.plan(parse(*common), None, "alpha")
+    args = parse(*common, "--numerical-qualification")
+    jobs = dict(kl.plan(args, None, "alpha").jobs)
+    assert list(jobs) == ["logits", "residuals"]
+    assert "--residual-prefix" in jobs["logits"].argv and "--cache-dir" not in jobs["logits"].argv
+    assert "magnitude_references.residuals" in jobs["residuals"].argv
+    with pytest.raises(SystemExit, match="--residual-prefix"):
+        kl.plan(parse(*common, "--numerical-qualification", "--yardstick-perturbed", "1"), None, "alpha")
+    results = {name: JobResult(tmp_path, tmp_path / "log", 0) for name in jobs}
+    taps = tmp_path / "residuals.json"
+    taps.write_text("{}")
+    report = {"objective": "residual_diagnostic", "model": MODEL, "prefix": 512,
+              "taps_sha256": kl.sha256(taps), "logits_position": 512, "kl": 10.,
+              "platform": {"blas": "mkl", "rows_exact": False}, "reference_top": 1, "device_top": 2,
+              "first_difference": None}
+    (tmp_path / "comparison.json").write_text(json.dumps(report))
+    result = kl.answer(args, results)
+    assert result.ok and not result.measures and "no model verdict" in result.lines[0]
+    taps.write_text("changed")
+    assert not kl.answer(args, results).ok
+
+
+def test_feasible_step_experiment_isolated_and_requires_receipts(tmp_path):
+    def args(*extra):
+        return parse("step", *COMMON, "--model", MODEL, "--template", "repeat:4k",
+                     "--feasible-experiment", "--steps", "2", "--prefill-samples", "1", *extra)
+
+    arguments = args()
+    plan = step_instrument.plan(arguments, None, "alpha")
+    ((_, job),) = plan.jobs
+    assert plan.device == "timed" and "--feasible-experiment" in job.argv
+    assert "--cache-dir" not in job.argv and job.argv[job.argv.index("--lookahead") + 1] == "off"
+    assert "CUDA_CACHE_PATH" in dict(job.env)
+    with pytest.raises(SystemExit):
+        step_instrument.alternate(arguments, "base", 0)
+    for flags in [("--lookahead", "on"), ("--untimed",), ("--weight-cap", "7"), ("--tuning-defaults",)]:
+        with pytest.raises(SystemExit):
+            step_instrument.plan(args(*flags), None, "alpha")
+    objective = "feasible_step_experiment"
+    steps = [{"family": "plain", "calls": [{"program": 0}]} for _ in range(2)]
+    receipt = {"objective": objective, "programs": [{"submissions": 2}], "steps": steps}
+    cells = [
+        {"phase": "prefill", "concurrency": 1, "detail": {"rows": 10, "samples_ms": [20], "execution": receipt}},
+        {"phase": "decode", "mode": "plain", "concurrency": 1, "detail": {
+            "steps": [{}, {"interval_ms": 10}], "lookahead": False, "execution": receipt}},
+    ]
+    record = {"tool": "harness.time.step_experiment", "measurements": {
+        "experiment": {"plan": {"context_tokens": 16}, "objective": objective, "cells": cells}}}
+    with pytest.raises(engine.Refused):
+        step_instrument._identity(record)
+    def answer():
+        (tmp_path / "result.json").write_text(json.dumps(record))
+        return step_instrument.answer(arguments, {"step": JobResult(tmp_path, tmp_path / "log", 0)})
+    result = answer()
+    assert result.ok and not result.measures
+    assert "500.0 tok/s" in result.lines[1] and "100.0 tok/s" in result.lines[2]
+    receipt["steps"] = []
+    assert not answer().ok

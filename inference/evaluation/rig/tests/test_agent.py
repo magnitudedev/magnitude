@@ -177,9 +177,9 @@ def test_each_run_claims_a_checkout_of_its_own_last_built_from_its_source_if_fre
     other, again = session(tmp_path, "other"), session(tmp_path, "again")
     assert status(tmp_path, "b", "a")["checkouts"] == [
         {"name": "slot-1", "source": "a", "size": 0, "warmth": agent.OTHER, "commit": None, "built": False,
-         "shared": False},
+         "same_tree": False, "shared": False},
         {"name": "slot-0", "source": "a", "size": 0, "warmth": agent.SAME, "commit": None, "built": False,
-         "shared": False},
+         "same_tree": False, "shared": False},
     ]
     assert claim(other, "b") == "slot-1"  # the most recently used: no free one was built from b
     assert claim(again, "a") == "slot-0"  # the one built from a, though used less recently
@@ -198,6 +198,7 @@ def test_runs_of_one_tree_and_build_share_its_checkout_once_it_is_installed(tmp_
     first.installed("slot-0")
     assert (tmp_path / "checkouts" / "slot-0" / agent.TREE).read_text() == "a-tree"
     found = status(tmp_path, "a")["checkouts"][0]
+    assert found["same_tree"]
     assert found["name"] == "slot-0" and found["shared"] and found["owed"] == 60 and status(tmp_path, "a")["needs"] == [0]
     assert claim(same, "a", shares=True) == "slot-0"
     name, shared, _ = other_build.claim("a", "a-tree", "another build", 0, "c0", 60)
@@ -242,7 +243,7 @@ def test_a_free_checkout_is_chosen_by_what_it_keeps_then_its_tree(tmp_path):
 def test_a_build_keeps_the_units_its_kept_builds_reference_and_trims_the_rest(tmp_path):
     """After a build, the target keeps each unit a kept build references, removes every other
     hashed artifact of a unit directory, and leaves what it cannot tie to a unit (a profile's own
-    outputs) and every incremental directory, however long since a build compiled into it (a
+    outputs) and every warm incremental unit, however long since a build compiled into it (a
     fresh unit writes nothing there)."""
     checkout = tmp_path / "checkouts" / "slot-0"
     current = session(tmp_path, "run")
@@ -266,10 +267,103 @@ def test_a_build_keeps_the_units_its_kept_builds_reference_and_trims_the_rest(tm
     left = sorted(str(p.relative_to(target)) for p in target.rglob("*") if p.is_file())
     assert left == sorted(["release/.fingerprint/foo-%s/x" % stale, f"release/build/foo-{keep}/out/x",
                            f"release/deps/foo-{keep}.d", f"release/deps/foo-{keep}.provenance.json",
-                           f"release/deps/libfoo-{keep}.rlib", "release/magnitude-inference"])
-    assert built["trimmed"] == {"bytes": 50, "entries": 4}
+                           f"release/deps/libfoo-{keep}.rlib", "release/magnitude-inference",
+                           "debug/incremental/old-1/s", "debug/incremental/new-1/s"])
+    assert built["trimmed"] == {"bytes": 30, "entries": 3}
     assert BUILD in json.loads((checkout / agent.REFERENCES).read_text())
     end(current)
+
+
+@pytest.mark.parametrize("shared", [False, True])
+def test_incremental_trim_respects_checkout_budget_and_live_claims(tmp_path, monkeypatch, shared):
+    owner = session(tmp_path, "owner", max_builds_limit=1)
+    key = claim(owner, "a")
+    owner.installed(key)
+    checkout = tmp_path / "checkouts" / key
+    target = checkout / "target"
+    old = target / "triple/debug/incremental/old"
+    new = target / "debug/incremental/new"
+    for cache in (old, new):
+        cache.mkdir(parents=True)
+        (cache / "s").write_bytes(b"x" * 1024)
+    os.utime(old, (1000, 1000))
+    if shared:
+        other = session(tmp_path, "other")
+        assert claim(other, "a", shares=True) == key
+    # A 1,600-byte checkout budget leaves room for one complete unit.
+    monkeypatch.setattr(agent.shutil, "disk_usage", lambda _: shutil._ntuple_diskusage(8000, 0, 8000))
+    peak = checkout_bytes(checkout)
+    built = owner.built(key, 1.0, set())
+    assert new.exists() and old.exists() == shared
+    assert built["added_bytes"] == peak
+    assert built["bytes"] == peak - (0 if shared else 1024)
+    assert int((checkout / "size").read_text()) == built["bytes"]
+    if shared:
+        end(other)
+    late = session(tmp_path, "late")
+    assert claim(late, "a", shares=True) == key
+    end(late)
+    end(owner)
+
+
+def test_failed_build_reclaims_abandoned_sessions_before_retry(tmp_path, monkeypatch):
+    failed = session(tmp_path, "failed")
+    key = claim(failed, "a")
+    failed.installed(key)
+    checkout = tmp_path / "checkouts" / key
+    unit = checkout / "target/triple/debug/incremental/crate-abc"
+    for name in ("s-aaa-1-old", "s-bbb-2-latest", "s-ccc-3-working", "s-ddd-4-broken"):
+        path = unit / name
+        path.mkdir(parents=True)
+        (path / ("partial" if name.endswith("broken") else "dep-graph.bin")).write_bytes(b"x" * 1024)
+        (unit / (name.rsplit("-", 1)[0] + ".lock")).touch()
+    os.utime(unit / "s-aaa-1-old", (1000, 1000))
+    outside = tmp_path / "elsewhere"
+    outside.mkdir()
+    (outside / "data").write_bytes(b"must survive")
+    if os.name != "nt":
+        (unit / "s-eee-5-working").symlink_to(outside, target_is_directory=True)
+    (checkout / "size").write_text("100")
+    end(failed)  # no built() record
+    measured(tmp_path, size=800)
+    retry = session(tmp_path, "retry")
+    assert claim(retry, "a") == key
+    # An interrupted compilation takes the entire free margin. Its
+    # retained usable session is not progress on this incoming build.
+    monkeypatch.setattr(agent, "room_free", lambda _: 4096 - checkout_bytes(unit))
+    result = retry.evict(key)
+    assert result["needed_bytes"] == result["own_bytes"] == 800
+    assert result["free_bytes"] >= 800 and result["freed_bytes"] == 3072
+    assert {p.name for p in unit.iterdir() if not p.is_symlink()} == {"s-bbb-2-latest", "s-bbb-2.lock"}
+    assert (outside / "data").read_bytes() == b"must survive"
+    assert retry.evict(key)["needed_bytes"] == 800
+    end(retry)
+
+
+@pytest.mark.parametrize("shared", [False, True])
+def test_unknown_artifacts_preserve_live_incremental_sessions(tmp_path, shared):
+    owner = session(tmp_path, "owner")
+    key = claim(owner, "a")
+    owner.installed(key)
+    checkout = tmp_path / "checkouts" / key
+    target = checkout / "target"
+    artifact = target / "debug/deps/libx-0123456789abcdef.rlib"
+    artifact.parent.mkdir(parents=True)
+    artifact.write_bytes(b"x")
+    abandoned = target / "debug/incremental/crate-123/s-abc-1-working"
+    abandoned.mkdir(parents=True)
+    (abandoned / "work").write_bytes(b"z" * 400)
+    if shared:
+        other = session(tmp_path, "other")
+        assert claim(other, "a", shares=True) == key
+        other.evict(key)
+        assert abandoned.is_dir()
+    report = owner.built(key, 1, None)
+    assert artifact.exists() and abandoned.exists() == shared
+    assert report["trimmed"]["bytes"] == (0 if shared else 400)
+    if shared:
+        end(other)
+    end(owner)
 
 
 def test_a_build_keeps_the_units_of_the_executables_cargo_uplifted(tmp_path):
@@ -318,8 +412,8 @@ def test_a_checkout_that_recorded_no_build_keeps_what_it_held_as_one_more_build(
         (checkout / "target" / "release" / "deps" / name).write_text("x")
     (checkout / "target" / "debug" / "incremental" / "held-1").mkdir(parents=True)
     os.utime(checkout / "target" / "debug" / "incremental" / "held-1", (1000, 1000))
-    assert current.built("slot-0", 1.0, {f"release/deps/{mine}"})["trimmed"] == {"bytes": 0, "entries": 1}
-    assert not (checkout / "target" / "debug" / "incremental").exists()
+    assert current.built("slot-0", 1.0, {f"release/deps/{mine}"})["trimmed"] == {"bytes": 0, "entries": 0}
+    assert (checkout / "target" / "debug" / "incremental" / "held-1").exists()
     kept = json.loads((checkout / agent.REFERENCES).read_text())
     assert kept[agent.UNRECORDED]["units"] == [f"release/deps/{held}"] and kept[BUILD]["units"] == [f"release/deps/{mine}"]
     end(current)
@@ -665,6 +759,136 @@ def test_the_room_a_run_is_placed_by_is_what_its_eviction_can_free(tmp_path, mon
     assert found["room"]["available"] == 13 * gb + 5 * gb
 
 
+def test_cold_claim_frees_the_only_warm_slot_through_normal_eviction(tmp_path, monkeypatch):
+    # An unmeasured build uses another build's size, including when a peer
+    # supplies a different, more specific measurement after the host probe.
+    gb = 10**9
+    _stale(tmp_path, "slot-0", 17 * gb, 1000)
+    _volume(monkeypatch, tmp_path, others=31 * gb)
+    measured(tmp_path, size=16 * gb)
+    report = agent.report(str(tmp_path), [("source", "tree", "new")])
+    assert report["checkouts"] == [None] and report["needs"] == [None]
+    assert report["room"]["available"] == 31 * gb
+    assert engine.room_wait(report["room"], 16 * gb) == 0
+    agent.price_checkouts(report, {"new": 12 * gb})
+    assert report["checkouts"][0]["name"] == "slot-0"
+    assert report["room"]["available"] == 14 * gb
+    agent.price_checkouts(report, {"new": 18 * gb})
+    assert report["checkouts"] == [None] and report["room"]["available"] == 31 * gb
+    current = session(tmp_path, "cold")
+    name, shared, _ = current.claim("source", "tree", "new", 18 * gb, "c0", 60)
+    assert name == "slot-1" and not shared
+    assert (tmp_path / "checkouts/slot-0").is_dir()
+    evicted = current.evict(name)
+    assert evicted["removed"] == ["checkouts/slot-0"]
+    assert current.builds["checkout:slot-1"].need == 18 * gb
+    assert evicted["free_bytes"] == 31 * gb and evicted["free_bytes"] >= evicted["needed_bytes"]
+    end(current)
+
+
+def test_siblings_take_two_cold_slots_when_keeping_one_would_strand_the_other(tmp_path, monkeypatch):
+    gb = 10**9
+    _stale(tmp_path, "slot-0", 17 * gb, 1000)
+    keeps(tmp_path / "checkouts/slot-0", BUILD)
+    measured(tmp_path, size=16 * gb, growth=4 * gb)
+    _volume(monkeypatch, tmp_path, others=21 * gb)
+    report = agent.report(str(tmp_path), [("x", "x-tree", "first"), ("a", "a-tree", BUILD)])
+    # After the controller learns that the first side needs 1 GB, both cold
+    # fit (1 + 16), but neither can keep the slot (17 + 1 + 4 at best).
+    agent.price_checkouts(report, {"first": gb})
+    assert report["checkouts"] == [None, None] and report["needs"] == [None, 16 * gb]
+    assert report["room"]["available"] == 21 * gb
+    run = session(tmp_path, "both")
+    assert run.claim_group([
+        dict(source="x", tree="x-tree", build="first", fallback=gb, commit="c0", seconds=60),
+        dict(source="a", tree="a-tree", build=BUILD, fallback=0, commit="c0", seconds=60),
+    ]) == ([("slot-1", False), ("slot-2", False)], [])
+    evicted = run.evict("slot-1")
+    assert evicted["removed"] == ["checkouts/slot-0"]
+    assert evicted["free_bytes"] >= evicted["needed_bytes"]
+    end(run)
+
+
+def test_fitting_assignment_preserves_a_siblings_only_warm_build(tmp_path, monkeypatch):
+    _stale(tmp_path, "slot-0", 5_000, 1000)
+    keeps(tmp_path / "checkouts/slot-0", BUILD)
+    measured(tmp_path, size=16_000, growth=4_000)
+    _volume(monkeypatch, tmp_path, others=10_000)
+    report = agent.report(str(tmp_path), [("x", "x-tree", "first"), ("a", "a-tree", BUILD)])
+    agent.price_checkouts(report, {"first": 1_000})
+    assert report["checkouts"][0] is None and report["checkouts"][1]["name"] == "slot-0"
+    assert report["needs"] == [None, 4_000] and report["room"]["available"] == 5_000
+    run = session(tmp_path, "both")
+    assert run.claim_group([
+        dict(source="x", tree="x-tree", build="first", fallback=1_000, commit="c0", seconds=60),
+        dict(source="a", tree="a-tree", build=BUILD, fallback=0, commit="c0", seconds=60),
+    ]) == ([("slot-1", False), ("slot-0", False)], [])
+    assert run.evict("slot-1")["removed"] == []
+    end(run)
+
+
+def test_future_fit_uses_cold_when_a_live_build_ends(tmp_path, monkeypatch):
+    gb = 10**9
+    _stale(tmp_path, "slot-0", 17 * gb, 1000)
+    _stale(tmp_path, "slot-1", 4 * gb, 2000)
+    (tmp_path / "checkouts/slot-1" / agent.SOURCE).write_text("x")
+    _volume(monkeypatch, tmp_path, others=24 * gb)
+    measured(tmp_path, size=16 * gb)
+    first = session(tmp_path, "first")
+    assert first.claim("x", "x-tree", "first", 10 * gb, "c0", 60)[0] == "slot-1"
+    report = agent.report(str(tmp_path), [("a", "a-tree", BUILD)])
+    assert report["checkouts"] == [None]
+    assert engine.room_wait(report["room"], 16 * gb) > 0
+    second = session(tmp_path, "second")
+    assert claim(second, "a") == "slot-2"
+    end(first)
+    end(second)
+
+
+def test_shared_pin_cannot_free_room_for_a_sibling(tmp_path, monkeypatch):
+    gb = 10**9
+    _stale(tmp_path, "slot-0", 17 * gb, 1000)
+    _volume(monkeypatch, tmp_path, others=20 * gb)
+    first = session(tmp_path, "first")
+    assert claim(first, "a") == "slot-0"
+    first.installed("slot-0")
+    measured(tmp_path, size=16 * gb)
+    report = agent.report(str(tmp_path), [("a", "a-tree", BUILD), ("b", "b-tree", BUILD)])
+    assert report["checkouts"][0]["shared"]
+    assert engine.room_wait(report["room"], 16 * gb) is None
+    end(first)
+
+
+def test_room_prices_warm_growth_and_recomputes_cold_size_with_live_debt(tmp_path, monkeypatch):
+    gb = 10**9
+    _stale(tmp_path, "slot-0", 17 * gb, 1000)
+    keeps(tmp_path / "checkouts/slot-0", BUILD)
+    measured(tmp_path, size=16 * gb, growth=4 * gb)
+    _volume(monkeypatch, tmp_path, others=21 * gb)
+    sides = [("a", "a-tree", BUILD)]
+    report = agent.report(str(tmp_path), sides)
+    assert report["checkouts"][0]["name"] == "slot-0" and report["needs"] == [4 * gb]
+    # Earlier sides count against the same budget as live holders.
+    _stale(tmp_path, "slot-1", 0, 2000)
+    report = agent.report(str(tmp_path), [("x", "x-tree", "first"), *sides])
+    agent.price_checkouts(report, {"first": gb})
+    assert report["checkouts"][0]["name"] == "slot-1"
+    assert report["checkouts"][1] is None and report["needs"][1] == 16 * gb
+    # A live build claims the empty slot and leaves 3 GB for growth. It
+    # makes the previously fitting warm option too large at claim time.
+    first = session(tmp_path, "first")
+    assert first.claim("x", "x-tree", "first", gb, "c0", 60)[0] == "slot-1"
+    report = agent.report(str(tmp_path), sides)
+    assert report["checkouts"] == [None] and report["needs"] == [16 * gb]
+    assert report["room"]["owed"] == gb
+    second = session(tmp_path, "second")
+    assert claim(second, "a") == "slot-2"
+    assert second.builds["checkout:slot-2"].need == 16 * gb
+    assert second.evict("slot-2")["removed"] == ["checkouts/slot-0"]
+    end(first)
+    end(second)
+
+
 def test_a_build_is_refused_only_when_what_the_rig_does_not_own_leaves_no_room(tmp_path, monkeypatch):
     """Every stale checkout taken, a live run's held one kept: the build is refused when that
     room, and the held checkout once its run ends, still fall short of its need."""
@@ -910,7 +1134,7 @@ def test_a_run_short_of_room_that_live_runs_will_free_waits_for_them(tmp_path):
     """The volume holds one build's growth but not two: a run claiming beside a live run's
     building checkout waits for room, without its install hold and saying behind whom, and
     builds once that run ends; status puts a new run's wait at that run's remaining estimate."""
-    size = int(0.6 * shutil.disk_usage(tmp_path).free)
+    size = int(0.6 * agent.room_free(tmp_path))
     measured(tmp_path, size=size)
     other = session(tmp_path, "other", estimate=600)
     assert claim(other, "x") == "slot-0"
@@ -927,7 +1151,7 @@ def test_a_run_short_of_room_that_live_runs_will_free_waits_for_them(tmp_path):
 
 
 def test_a_run_whose_growth_even_live_runs_ending_could_not_cover_fails_before_it_builds(tmp_path):
-    size = int(1.5 * shutil.disk_usage(tmp_path).free)
+    size = int(1.5 * agent.room_free(tmp_path))
     measured(tmp_path, size=size)
     other = session(tmp_path, "other")
     claim(other, "x")
@@ -1401,19 +1625,20 @@ def _crate(directory: Path, version: str) -> Path:
     return directory
 
 
-def _build_plan(stage: Path, tree: str, *after: dict, kept: tuple = ()) -> list:
+def _start_build(root: Path, run: str, stage: Path, tree: str, *after: dict, kept: tuple = ()) -> None:
     """Claim, install `stage`, build the crate's tests and record the build, its provenance keeping
     the executables `kept`, then run the tests from the output: a run of tree `tree`."""
     src, env = "{checkout:s}/src", {"CARGO_TARGET_DIR": "{checkout:s}/target"}
     tests = run_op([sys.executable, "-m", "magnitude_rig.host", "tests", "--list", "{output:s}/tests.json",
-                    "--ran", "{output:s}/ran.json"],
+                    "--ran", str(root / "runs" / run / "ran.json")],
                    stage, job="tests")
     tests["env"] = {"PYTHONPATH": str(AGENT.parents[2])}
-    return [*_claim_and_install(stage, tree),
+    plan = [*_claim_and_install(stage, tree),
             {"op": "phase", "phase": "build-s"},
             {"op": "run", "argv": ["cargo", "test", "--message-format=short", "--no-run", "--release", "--offline",
                                    "-p", "my-lib"], "cwd": src, "env": env},
             *_built(stage, kept), tests, *after]
+    start(root, run, plan)
 
 
 def _claim_and_install(stage: Path, tree: str) -> list:
@@ -1448,7 +1673,7 @@ def test_a_build_runs_from_its_output_releases_its_checkout_and_trims_what_no_ke
     its own units; a later run of a tree a live run holds finds the checkout warm and the output
     its own."""
     target = tmp_path / "checkouts" / "slot-0" / "target"
-    start(tmp_path, "first", _build_plan(_crate(tmp_path / "v1", "0.1.0"), "t1"))
+    _start_build(tmp_path, "first", _crate(tmp_path / "v1", "0.1.0"), "t1")
     assert ended(tmp_path, "first")["failed"] is None
     log = (tmp_path / "runs" / "first" / "logs" / "build-s.log").read_text()
     assert re.search(r"lib/src/lib\.rs:1:\d+: warning: unused variable", log)  # as the step's short format shows it
@@ -1459,7 +1684,7 @@ def test_a_build_runs_from_its_output_releases_its_checkout_and_trims_what_no_ke
     assert ended(tmp_path, "first")["codes"] == {"tests": 0}  # its test ran from the output, and passed
     assert not (tmp_path / "outputs" / "t1-b").exists()  # and its output went with it
     stage = _crate(tmp_path / "v2", "0.2.0")
-    start(tmp_path, "second", _build_plan(stage, "t2", until_exists(tmp_path / "go")))
+    _start_build(tmp_path, "second", stage, "t2", until_exists(tmp_path / "go"))
     until(tmp_path, "second", "held", timeout=60)
     while not any("released checkout" in e.get("text", "") for e in events(tmp_path, "second")):
         assert "ended" not in {e["event"] for e in events(tmp_path, "second")}, events(tmp_path, "second")
@@ -1473,11 +1698,13 @@ def test_a_build_runs_from_its_output_releases_its_checkout_and_trims_what_no_ke
     assert all(test["executable"].startswith(str(output / "target" / "release" / "deps")) for test in listed)
     held = {e["kind"] for e in status(tmp_path)["entries"] if e["run"] == "second"}
     assert "output:t2-b" in held and not any(kind.startswith("checkout:") for kind in held)  # released at its build's end
-    start(tmp_path, "again", _build_plan(stage, "t2"))
+    _start_build(tmp_path, "again", stage, "t2")
     result = ended(tmp_path, "again")
     assert result["failed"] is None and result["codes"] == {"tests": 0}
     log = (tmp_path / "runs" / "again" / "logs" / "build-s.log").read_text()
     assert "Compiling" not in log  # the checkout the second run released, warm for this tree
+    assert all((tmp_path / "runs" / name / "ran.json").exists() for name in ("second", "again"))
+    assert not (output / "ran.json").exists()
     assert output.exists()  # the second run still holds it
     (tmp_path / "go").write_text("")
     assert ended(tmp_path, "second")["failed"] is None
@@ -1491,12 +1718,12 @@ def test_an_executable_the_build_trims_is_linked_into_its_output_first(tmp_path)
     what the trim removed (b9e76b: another build's executable)."""
     target = tmp_path / "checkouts" / "slot-0" / "target"
     stage = _crate(tmp_path / "v1", "0.1.0")
-    start(tmp_path, "first", _build_plan(stage, "t1"))
+    _start_build(tmp_path, "first", stage, "t1")
     assert ended(tmp_path, "first")["failed"] is None
     stale = target / "release" / "deps" / "dropped-0123456789abcdef"
     stale.write_text("#!/bin/sh\n")
     stale.chmod(0o755)
-    start(tmp_path, "second", _build_plan(stage, "t1", kept=(stale,)))
+    _start_build(tmp_path, "second", stage, "t1", kept=(stale,))
     result = ended(tmp_path, "second")
     assert result["failed"] is None and result["codes"] == {"tests": 0}, result
     assert not stale.exists()  # trimmed after its output was completed
@@ -1673,6 +1900,7 @@ def test_a_step_refuses_a_volume_it_writes_outside_the_rig_root_too_full_to_run_
     assert agent.short_volumes(str(root), {"TMPDIR": str(root)}) == []  # the rig root's: room's
     short = agent.short_volumes(str(root), {"TMPDIR": str(scratch)})
     assert short == [{"path": str(scratch), "free_bytes": 1 << 30}]
+    assert agent.short_volumes(str(root), {"TMPDIR": str(root), "CARGO_HOME": str(scratch)}) == short
     assert agent.short_reason(short).startswith(f"{scratch} has 1.1 GB free, under the 5.4 GB a run needs there")
     free[str(scratch)] = (2, agent.SYSTEM_FLOOR)
     assert agent.short_volumes(str(root), {"TMPDIR": str(scratch)}) == []
@@ -1758,3 +1986,512 @@ def test_uv_sync_frozen_tries_offline_first_and_falls_back_online_on_cache_miss(
         f"sync --offline --frozen --no-editable --project {tmp_path}",
         f"sync --frozen --no-editable --project {tmp_path}",
     ]
+
+
+def _make_verified_output(root: Path, key: str, *, payload_bytes: int = 100, mtime: float | None = None,
+                          executables: tuple[str, ...] = (), status_value: str = "verified") -> Path:
+    output = root / agent.OUTPUTS / key
+    (output / "src").mkdir(parents=True, exist_ok=True)
+    (output / "src" / "blob.bin").write_bytes(b"x" * payload_bytes)
+    kept = []
+    for rel in executables:
+        exe = output / "target" / rel
+        exe.parent.mkdir(parents=True, exist_ok=True)
+        exe.write_bytes(b"#!/bin/sh\n")
+        exe.chmod(0o755)
+        kept.append(str(exe))
+    (output / agent.TESTS).write_text("[]")
+    (output / agent.OUTPUT_PROVENANCE).write_text(json.dumps({
+        "schema": "build-provenance/4",
+        "status": status_value if executables else ("no-built-executable" if status_value == "verified" else status_value),
+        "kept": kept,
+        "executables": [{"path": p, "status": status_value} for p in kept],
+    }))
+    (output / agent.OUTPUT_USED).write_text("2026-01-01T00:00:00+00:00")
+    (output / agent.OUTPUT_DONE).write_text("2026-01-01T00:00:00+00:00")
+    (output / "size").write_text(str(payload_bytes))
+    if mtime is not None:
+        os.utime(output / agent.OUTPUT_USED, (mtime, mtime))
+        os.utime(output / agent.OUTPUT_DONE, (mtime, mtime))
+    return output
+
+
+def test_verified_outputs_persist_under_lru_eviction_and_incomplete_are_discarded(tmp_path, monkeypatch):
+    """Completed verified outputs survive `end_outputs()` and `reclaim()` within the LRU budget,
+    while incomplete/unverified outputs are discarded immediately and oldest unheld outputs are
+    evicted first once the budget is exceeded."""
+    monkeypatch.setattr(agent, "OUTPUT_CACHE_MAX_BYTES", 250)
+    monkeypatch.setattr(agent, "OUTPUT_CACHE_SHARE", 1.0)
+    monkeypatch.setattr(agent, "room_free", lambda root: 10 << 30)
+
+    old_ok = _make_verified_output(tmp_path, "old-ok", payload_bytes=100, mtime=1000.0)
+    new_ok = _make_verified_output(tmp_path, "new-ok", payload_bytes=100, mtime=2000.0)
+    refused = _make_verified_output(tmp_path, "refused", payload_bytes=50, mtime=3000.0, status_value="refused")
+    partial = tmp_path / agent.OUTPUTS / "partial"
+    (partial / "src").mkdir(parents=True)
+
+    s1 = session(tmp_path, "s1")
+    s1.hold_output("old-ok")
+    s1.hold_output("refused")
+    # Releasing s1 keeps verified `old-ok`, immediately discards `refused` and `partial`.
+    removed = s1.end_outputs()
+    assert old_ok.is_dir() and new_ok.is_dir()
+    assert not refused.exists() and not partial.exists()
+    assert "refused" in removed and "partial" in removed
+
+    # Adding a third 100-byte verified output pushes total to 300 > 250 -> oldest unheld (`old-ok`) evicted.
+    newest_ok = _make_verified_output(tmp_path, "newest-ok", payload_bytes=100, mtime=3000.0)
+    s2 = session(tmp_path, "s2")
+    reclaimed = s2.reclaim()
+    assert "outputs/old-ok" in reclaimed["removed"]
+    assert not old_ok.exists() and new_ok.is_dir() and newest_ok.is_dir()
+
+    # Holding `new-ok` prevents its eviction even when it is oldest.
+    assert s2.try_hold_cached_output("new-ok")
+    os.utime(new_ok / agent.OUTPUT_USED, (1500.0, 1500.0))  # still older than newest-ok
+    fourth = _make_verified_output(tmp_path, "fourth-ok", payload_bytes=100, mtime=4000.0)
+    reclaimed2 = s2.reclaim()
+    assert "outputs/newest-ok" in reclaimed2["removed"]
+    assert new_ok.is_dir() and not newest_ok.exists() and fourth.is_dir()
+    end(s1)
+    end(s2)
+
+
+def test_try_hold_cached_output_verifies_required_executables_and_runner_skips_build(tmp_path):
+    """`try_hold_cached_output` requires every named executable to exist and be verified in
+    `provenance.json`. On a hit, `Runner` skips checkout, install, and build (unless `keeps=True`)
+    and copies `provenance.json` into the run's provenance path."""
+    out = _make_verified_output(tmp_path, "cached-key", executables=("release/magnitude-harness",))
+    side = ("src", "t", BUILD, "cached-key", ["release/missing-bin"])
+    assert agent.report(str(tmp_path), [side])["checkouts"] == [None]
+    assert agent.report(str(tmp_path), [(*side, str(out))])["checkouts"][0]["cached"]
+    s = session(tmp_path, "probe")
+    assert not s.try_hold_cached_output("cached-key", required=("release/missing-bin",))
+    assert s.try_hold_cached_output("cached-key", required=("release/magnitude-harness",))
+    end(s)
+
+    # Runner with keeps=False hits cached output: zero checkouts created, build step skipped.
+    marker = tmp_path / "built-marker"
+    run_prov = tmp_path / "runs" / "hit-run" / "provenance-s.json"
+    start(tmp_path, "hit-run", [
+        {"op": "checkout", "side": "s", "source": "src", "tree": "t", "build": BUILD,
+         "output": "cached-key", "fallback": 0, "commit": "c0", "seconds": 60,
+         "keeps": False, "required": ["release/magnitude-harness"]},
+        {"op": "phase", "phase": "queue-install-s"},
+        {"op": "hold", "kind": "install", "side": "s"},
+        {"op": "phase", "phase": "install-s"},
+        {"op": "evict", "side": "s", "host": "h"},
+        run_op([sys.executable, "-c", f"open({str(marker)!r}, 'w').write('installed')"], tmp_path, install="s"),
+        {"op": "release", "kind": "install", "side": "s"},
+        {"op": "phase", "phase": "queue-build"},
+        {"op": "hold", "kind": "build", "for_sides": ["s"]},
+        {"op": "phase", "phase": "build-s"},
+        run_op([sys.executable, "-c", f"open({str(marker)!r}, 'w').write('built')"], tmp_path, build_side="s"),
+        {"op": "built", "side": "s", "release": True, "provenance": str(run_prov)},
+        {"op": "release", "kind": "build", "for_sides": ["s"]},
+        run_op([sys.executable, "-c", "import os; print(os.getcwd())"], "{output:s}/src", job="j"),
+    ])
+    res = ended(tmp_path, "hit-run")
+    assert res["failed"] is None and res["codes"] == {"j": 0}
+    assert not marker.exists()
+    assert not (tmp_path / "checkouts").exists()
+    assert run_prov.exists() and json.loads(run_prov.read_text())["status"] == "verified"
+    assert out.is_dir()  # persisted after run ended
+
+    # Runner with keeps=True MUST NOT skip checkout even though output is cached.
+    start(tmp_path, "keep-run", [
+        {"op": "checkout", "side": "s", "source": "src", "tree": "t", "build": BUILD,
+         "output": "cached-key", "fallback": 0, "commit": "c0", "seconds": 60,
+         "keeps": True, "required": ["release/magnitude-harness"]},
+    ])
+    assert ended(tmp_path, "keep-run")["failed"] is None
+    assert (tmp_path / "checkouts" / "slot-0").is_dir()
+
+
+def test_corrupt_output_missing_required_executable_rebuilds_repairs_and_next_run_hits_cache(tmp_path):
+    """Falsifier for stale `OUTPUT_DONE` recovery: retain a complete output -> delete one
+    required executable -> rerun the same key -> must retire the corrupt output, rebuild and
+    republish the repaired output -> third run hits the repaired cache cleanly without building."""
+    out = _make_verified_output(tmp_path, "repair-key", executables=("release/my-bin",))
+    exe_rel = "release/my-bin"
+    # Delete the required executable while leaving stale `OUTPUT_DONE` and `provenance.json` intact!
+    (out / "target" / exe_rel).unlink()
+    assert (out / agent.OUTPUT_DONE).exists()
+
+    stage = tmp_path / "stage"
+    (stage / "src").mkdir(parents=True)
+    (stage / "src" / "hello.txt").write_text("hi\n")
+    build_count = tmp_path / "build-count.txt"
+
+    def make_plan(run_name: str) -> list:
+        prov_path = str(tmp_path / "runs" / run_name / "provenance-s.json")
+        build_script = (
+            "import json, os, sys; "
+            f"p = {str(build_count)!r}; "
+            "n = int(open(p).read()) if os.path.exists(p) else 0; "
+            "open(p, 'w').write(str(n + 1)); "
+            "tgt = sys.argv[1]; exe = os.path.join(tgt, 'release', 'my-bin'); "
+            "os.makedirs(os.path.dirname(exe), exist_ok=True); "
+            "open(exe, 'w').write('#!/bin/sh\\necho repaired\\n'); os.chmod(exe, 0o755); "
+            "prov = {'schema': 'build-provenance/4', 'status': 'verified', 'kept': [os.path.realpath(exe)], "
+            "'executables': [{'path': os.path.realpath(exe), 'status': 'verified'}]}; "
+            "os.makedirs(os.path.dirname(sys.argv[2]), exist_ok=True); "
+            "json.dump(prov, open(sys.argv[2], 'w'))"
+        )
+        return [
+            {"op": "checkout", "side": "s", "source": "src", "tree": "t", "build": BUILD,
+             "output": "repair-key", "fallback": 0, "commit": "c0", "seconds": 60,
+             "keeps": False, "required": [exe_rel]},
+            {"op": "phase", "phase": "install-s"},
+            run_op([sys.executable, str(AGENT), "install", "--from", str(stage / "src"),
+                    "--to", "{checkout:s}/src"], tmp_path, install="s"),
+            {"op": "phase", "phase": "build-s"},
+            run_op([sys.executable, "-c", build_script, "{checkout:s}/target", prov_path],
+                   "{checkout:s}/src", build_side="s"),
+            {"op": "built", "side": "s", "release": True, "provenance": prov_path},
+            run_op(["{output:s}/target/release/my-bin"], "{output:s}/src", job="j"),
+        ]
+
+    # Run 2: detects missing executable, retires stale output, rebuilds, repairs output, runs job!
+    start(tmp_path, "repair-run", make_plan("repair-run"))
+    repaired = ended(tmp_path, "repair-run")
+    assert repaired["failed"] is None and repaired["codes"] == {"j": 0}
+    assert build_count.read_text() == "1"
+    assert (out / "target" / exe_rel).is_file()
+    assert (out / agent.OUTPUT_DONE).exists()
+
+    # Run 3: hits the repaired output cache cleanly without running build again!
+    start(tmp_path, "hit-after-repair", make_plan("hit-after-repair"))
+    hit = ended(tmp_path, "hit-after-repair")
+    assert hit["failed"] is None and hit["codes"] == {"j": 0}
+    assert build_count.read_text() == "1"
+
+
+def test_build_environment_matches_linker_and_cache_capabilities(monkeypatch):
+    from magnitude_rig.host import cache
+
+    monkeypatch.setattr(agent, "_WINDOWS", False)
+    monkeypatch.setattr(agent.sys, "platform", "linux")
+    monkeypatch.setattr(agent, "user_tool_path", lambda: None)
+    monkeypatch.setattr(agent.os, "environ", {"PATH": "/tools"})
+    monkeypatch.setattr(shutil, "which", lambda name, path: name)
+    replies = {
+        ("cc", "-fuse-ld=mold", "-Wl,--version"): "mold 3.0\n",
+        ("sccache", "--version"): "sccache 0.19.0\n",
+        ("sccache", "--help"): "WebDAV:    true\n",
+    }
+
+    def probe(argv, **kwargs):
+        return subprocess.CompletedProcess(argv, 0, replies[argv])
+
+    monkeypatch.setattr(subprocess, "run", probe)
+    monkeypatch.setattr(agent, "_cache_reachable", lambda: False)
+    linker = {"CARGO_BUILD_RUSTFLAGS": "-Clink-arg=-fuse-ld=mold", "MAGNITUDE_MOLD": "mold 3.0"}
+    endpoint = "SCCACHE_WEBDAV_ENDPOINT"
+    assert agent.build_environment({}, True) == linker
+    assert agent.build_environment({}, False) == {**linker, endpoint: cache.LOOPBACK_ENDPOINT}
+    assert agent.build_environment({"RUSTFLAGS": "-Copt-level=1", endpoint: "custom"}, False) == {}
+    replies[("cc", "-fuse-ld=mold", "-Wl,--version")] = "GNU ld"
+    replies[("sccache", "--help")] = "WebDAV: false"
+    assert agent.build_environment({}, False) == {}
+    monkeypatch.setattr(agent.sys, "platform", "darwin")
+    replies[("sccache", "--help")] = "WebDAV: true"
+    monkeypatch.setattr(agent, "_cache_reachable", lambda: True)
+    assert agent.build_environment({}, True) == {endpoint: cache.ENDPOINT}
+    replies[("sccache", "--version")] = "sccache 0.10.0"
+    assert agent.build_environment({}, True) == {}
+
+
+def test_build_daemon_isolated_by_route_and_shared_across_slots(monkeypatch):
+    monkeypatch.setattr(agent, "volume", lambda path: (1, agent.SYSTEM_FLOOR + 2 * agent.GiB))
+    monkeypatch.setenv("SCCACHE_SERVER_UDS", "/users/socket")
+    monkeypatch.setenv("SCCACHE_WEBDAV_TOKEN", "private")
+
+    def child(slot, endpoint):
+        env = {"CARGO_TARGET_DIR": slot, "SCCACHE_WEBDAV_ENDPOINT": endpoint}
+        return agent._child_env({"build_side": "source", "env": env})
+
+    first = child("/first", "http://cache")
+    assert first["SCCACHE_SERVER_UDS"] != "/users/socket"
+    assert first["SCCACHE_MULTILEVEL_CHAIN"] == "disk,webdav"
+    assert first["SCCACHE_CACHE_SIZE"] == "2G"
+    assert "SCCACHE_WEBDAV_TOKEN" not in first
+    for key in ("SCCACHE_SERVER_UDS", "SCCACHE_DIR"):
+        assert first[key] == child("/second", "http://cache")[key]
+        assert first[key] != child("/first", "http://other")[key]
+    assert agent._child_env({})["SCCACHE_SERVER_UDS"] == "/users/socket"
+    monkeypatch.setattr(agent, "volume", lambda path: (2, agent.SYSTEM_FLOOR))
+    low = child("/first", "http://cache")
+    assert "SCCACHE_DIR" not in low and "SCCACHE_MULTILEVEL_CHAIN" not in low
+    assert low["SCCACHE_SERVER_UDS"] != first["SCCACHE_SERVER_UDS"]
+
+
+def test_cache_route_rejects_transparent_proxy_and_wrong_service(monkeypatch):
+    import http.client
+    from unittest.mock import MagicMock
+
+    connection = MagicMock()
+    monkeypatch.setattr(http.client, "HTTPConnection", lambda *args, **kwargs: connection)
+    connection.sock.getsockname.return_value = ("172.17.0.2", 1234)
+    assert not agent._cache_reachable()
+    connection.request.assert_not_called()
+    connection.sock.getsockname.return_value = ("100.70.42.106", 1234)
+    reply = connection.getresponse.return_value.__enter__.return_value
+    reply.status = 200
+    reply.read.return_value = b"{}"
+    assert not agent._cache_reachable()
+    reply.read.return_value = b'{"entries":0,"hits":0,"puts":0}'
+    assert agent._cache_reachable()
+    connection.request.assert_called_with("GET", "/health")
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX daemon socket")
+def test_build_cache_serializes_first_start_across_concurrent_cargo_steps(monkeypatch):
+    import socket
+    import tempfile
+    from concurrent.futures import ThreadPoolExecutor
+
+    # Darwin limits a Unix socket's full path to 103 bytes.
+    with tempfile.TemporaryDirectory(dir="/tmp") as home, socket.socket(socket.AF_UNIX) as server:
+        monkeypatch.setenv("HOME", home)
+        monkeypatch.setenv("SCCACHE_SERVER_UDS", "/user.sock")
+        monkeypatch.delenv("MAGNITUDE_SCCACHE", raising=False)
+        requests, warnings = [], []
+        rendezvous = threading.Barrier(6)
+
+        def start(argv, *, env, **options):
+            assert argv == ["sccache", "--start-server"]
+            address = env["SCCACHE_SERVER_UDS"]
+            assert address.startswith(home + "/.mrig-")
+            requests.append(address)
+            server.bind(address)
+            server.listen(8)
+
+        def build(index):
+            request = {"argv": ["cargo", "build", "--release"],
+                       "env": {"CARGO_TARGET_DIR": f"/slot-{index}", "SCCACHE_WEBDAV_ENDPOINT": "http://cache"}}
+            env = agent._child_env(request)
+            rendezvous.wait(timeout=5)
+            agent._start_build_cache(request, env, lambda stream, message: warnings.append(message))
+            assert "MAGNITUDE_SCCACHE" not in env
+
+        monkeypatch.setattr(subprocess, "run", start)
+        with ThreadPoolExecutor(6) as pool:
+            list(pool.map(build, range(6)))
+        assert len(requests) == 1 and not warnings
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX daemon socket")
+def test_build_cache_never_starts_user_daemon_and_fails_open(monkeypatch):
+    import tempfile
+
+    def fail(argv, **options):
+        raise subprocess.CalledProcessError(2, argv)
+
+    monkeypatch.setattr(subprocess, "run", fail)
+    monkeypatch.delenv("MAGNITUDE_SCCACHE", raising=False)
+    warnings = []
+    with tempfile.TemporaryDirectory(dir="/tmp") as home:
+        monkeypatch.setenv("HOME", home)
+        for extra in ({}, {"SCCACHE_WEBDAV_ENDPOINT": "http://cache", "SCCACHE_SERVER_UDS": "/user.sock"},
+                      {"SCCACHE_WEBDAV_ENDPOINT": "http://cache", "MAGNITUDE_SCCACHE": "0"},
+                      {"SCCACHE_WEBDAV_ENDPOINT": "http://cache"}):
+            request = {"argv": ["cargo", "test"], "env": {"CARGO_TARGET_DIR": "/slot", **extra}}
+            env = agent._child_env(request)
+            agent._start_build_cache(request, env, lambda stream, message: warnings.append(message))
+        assert len(warnings) == 1 and "compiling directly" in warnings[0]
+        assert env["MAGNITUDE_SCCACHE"] == "0" and "MAGNITUDE_SCCACHE" not in os.environ
+
+
+def test_canonical_checkout_translates_cargo_artifacts_back_to_local_slot(tmp_path):
+    from magnitude_rig.host.build_namespace import CHECKOUT
+
+    slot = str(tmp_path / "slot-1")
+    original = {
+        "build_layout": "namespace",
+        "argv": ["cargo", "test", "--release", "--no-run", f"--manifest-path={slot}/src/Cargo.toml"],
+        "cwd": f"{slot}/src",
+        "env": {"CARGO_TARGET_DIR": f"{slot}/target", "RUSTC_WRAPPER": f"{slot}/provenance/rustc",
+                "MAGNITUDE_SOURCE_ROOT": f"{slot}/src", "OTHER": f"{slot}0/src"},
+    }
+    runner = object.__new__(agent.Runner)
+    runner.tests, runner.scripts, runner.build_scripts = [], {}, {}
+    with agent._cargo_view(original, runner._check_stop) as request:
+        assert request["argv"][-1] == f"--manifest-path={CHECKOUT}/src/Cargo.toml"
+        assert request["env"]["RUSTC_WRAPPER"] == f"{CHECKOUT}/provenance/rustc"
+        assert request["env"]["MAGNITUDE_LOCAL_CHECKOUT"] == slot
+        assert request["env"]["OTHER"] == f"{slot}0/src"
+        _, output, paths = runner._units(request)
+        artifact = {"reason": "compiler-artifact", "filenames": [f"{CHECKOUT}/target/script"],
+                    "target": {"kind": ["custom-build"]}, "package_id": "probe"}
+        output("stdout", json.dumps(artifact))
+        output("stdout", json.dumps({"reason": "build-script-executed", "package_id": "probe",
+                                     "out_dir": f"{CHECKOUT}/target/generated"}))
+        output("stdout", json.dumps(dict(artifact, filenames=[f"{CHECKOUT}/target/test"],
+                                         target={"name": "test", "kind": ["test"]},
+                                         manifest_path=f"{CHECKOUT}/src/Cargo.toml",
+                                         executable=f"{CHECKOUT}/target/test", profile={"test": True})))
+    assert original["env"]["CARGO_TARGET_DIR"] == f"{slot}/target"
+    assert paths == [f"{slot}/target/script", f"{slot}/target/generated", f"{slot}/target/test"]
+    assert runner.build_scripts == {f"{slot}/target/generated": f"{slot}/target/script"}
+    assert runner.tests[0][:2] == (f"{slot}/target/test", f"{slot}/src/Cargo.toml")
+
+
+def test_canonical_build_requires_compatible_home_and_private_mounts(monkeypatch, tmp_path):
+    from magnitude_rig.host import build_namespace, checkout_projection, setup
+
+    monkeypatch.setattr(agent, "_WINDOWS", False)
+    monkeypatch.setattr(agent, "user_tool_path", lambda: None)
+    monkeypatch.setattr(agent.sys, "platform", "linux")
+    monkeypatch.setattr(agent.platform, "machine", lambda: "x86_64")
+    monkeypatch.setattr(agent, "mold_version", lambda env: "")
+    monkeypatch.setattr(agent, "supports_webdav", lambda env: True)
+    monkeypatch.setattr(agent, "_cache_reachable", lambda: False)
+    monkeypatch.setattr(setup, "aligned_cargo_home", lambda env: "/cargo" if "CARGO_HOME" not in env else None)
+    monkeypatch.delenv("CARGO_HOME", raising=False)
+    monkeypatch.setattr(agent.os, "getuid", lambda: 1000)
+    monkeypatch.setattr(build_namespace, "available", lambda: False)
+    assert "MAGNITUDE_BUILD_LAYOUT" not in agent.build_environment({}, False)
+    monkeypatch.setattr(build_namespace, "available", lambda: True)
+    assert agent.build_environment({}, False)["MAGNITUDE_BUILD_LAYOUT"] == "namespace"
+    monkeypatch.setattr(agent.os, "getuid", lambda: 0)
+    monkeypatch.setattr(checkout_projection, "available", lambda: True)
+    assert agent.build_environment({}, False)["MAGNITUDE_BUILD_LAYOUT"] == "projection"
+    (tmp_path / ".cargo").mkdir()
+    (tmp_path / ".cargo/config.toml").write_text("[net]\noffline = true")
+    inherited = agent.build_environment({}, False, str(tmp_path / "rig"))
+    assert "MAGNITUDE_BUILD_LAYOUT" not in inherited and "CARGO_HOME" not in inherited
+    monkeypatch.setenv("CARGO_HOME", "/custom")
+    assert "MAGNITUDE_BUILD_LAYOUT" not in agent.build_environment({}, False)
+
+
+@pytest.mark.parametrize("layout", [None, "projection", "namespace"])
+def test_checkout_claims_survive_runner_exit_until_child_exits(tmp_path, monkeypatch, layout):
+    from magnitude_rig.host import build_namespace, checkout_projection, setup
+
+    owner = session(tmp_path, "owner")
+    rival = session(tmp_path, "rival")
+    names = {claim(owner, "a"), claim(owner, "b")}
+    hold(owner, "build")
+    slot = tmp_path / "checkouts/slot-0"
+    source = slot / "src"
+    source.mkdir()
+    if layout == "projection":
+        home = tmp_path / "cargo"
+        home.mkdir(mode=0o700)
+        monkeypatch.setattr(setup, "CARGO_HOME", home)
+        monkeypatch.setattr(checkout_projection, "_linux_checkout", lambda: None)
+        checkout_projection.prepare()
+    if layout == "namespace":
+        # Run the actual lease receiver without sudo, mounts, or a cache daemon.
+        receiver = f"""
+import sys, time
+sys.path.insert(0, {str(AGENT.parents[2])!r})
+from magnitude_rig.host import build_namespace as ns
+def supervise(argv, env):
+    assert env["MAGNITUDE_LOCAL_CHECKOUT"] == {str(slot)!r}
+    assert argv[1] == "-c"
+    print("ready", flush=True)
+    time.sleep(30)
+ns.supervise = supervise
+ns.receive(sys.stdin)
+"""
+        monkeypatch.setattr(build_namespace, "_command", lambda *_: [sys.executable, "-c", receiver])
+
+    ready = threading.Event()
+    step = {
+        "argv": [sys.executable, "-c", "import time; print('ready', flush=True); time.sleep(30)"],
+        "cwd": str(source),
+        "env": {"MAGNITUDE_SOURCE_ROOT": str(source)},
+        "build_layout": layout,
+    }
+    with agent._cargo_view(step, lambda: None) as request:
+        child = agent.Child(request, lambda _, text: ready.set() if text.strip() == "ready" else None,
+                            whole=True, check_stop=lambda: None, checkout_fds=owner.checkout_fds())
+        try:
+            # A hard runner death closes the descriptors without withdrawing the files.
+            for _, lock in owner.entries.values():
+                lock.close()
+            owner.run_lock.close()
+            live = rival.rig.guarded(rival.rig.live)
+            assert agent.held_checkouts(live) == names
+            assert {entry["kind"] for entry in live} == {"checkout:" + n for n in names}
+            assert ready.wait(5)
+            assert claim(rival, "replacement") not in names
+        finally:
+            child.kill()
+        assert child.finished.is_set()
+    assert agent.held_checkouts(rival.rig.guarded(rival.rig.live)).isdisjoint(names)
+    assert claim(rival, "a") == "slot-0"
+    end(rival)
+
+
+def test_forwarded_secrets_reach_only_marked_steps_and_never_hit_disk(tmp_path, monkeypatch):
+    """`start` strips top-level `secrets` before writing `plan.json`, pipes them over stdin to the
+    detached runner, and injects them only into steps naming `secret_env` (when unset on the host)."""
+    monkeypatch.delenv("HF_TOKEN", raising=False)
+    secret = "hf_test_secret_token_never_persist"
+    seen_file = tmp_path / "seen.jsonl"
+    record_env = (
+        "import json, os; "
+        f"open({str(seen_file)!r}, 'a').write(json.dumps({{'step': os.environ['STEP'], 'token': os.environ.get('HF_TOKEN')}}) + '\\n')"
+    )
+    payload = {
+        "info": {"who": "tester", "purpose": "secret forwarding", "estimate": 60},
+        "ops": [
+            {"op": "phase", "phase": "models"},
+            run_op([sys.executable, "-c", record_env], tmp_path, env={"STEP": "models"}, secret_env=["HF_TOKEN"]),
+            {"op": "phase", "phase": "job-plain"},
+            run_op([sys.executable, "-c", record_env], tmp_path, env={"STEP": "plain"}, job="plain"),
+        ],
+        "secrets": {"HF_TOKEN": secret},
+    }
+    started = command(tmp_path, "start", "sec-run", input=json.dumps(payload), check=True)
+    assert json.loads(started.stdout.splitlines()[0]) == {"staging": "sec-run"}
+    done = ended(tmp_path, "sec-run")
+    assert done["failed"] is None
+
+    observed = [json.loads(line) for line in seen_file.read_text().splitlines()]
+    assert observed == [
+        {"step": "models", "token": secret},
+        {"step": "plain", "token": None},
+    ]
+
+    # The secret must NEVER be written to plan.json, events.jsonl, runner.log, or any run artifact.
+    run_dir = tmp_path / "runs" / "sec-run"
+    assert "secrets" not in json.loads((run_dir / agent.PLAN).read_text())
+    for path in run_dir.rglob("*"):
+        if path.is_file():
+            assert secret not in path.read_text(errors="replace"), f"secret leaked into {path}"
+
+
+def test_local_hf_token_follows_huggingface_precedence(tmp_path, monkeypatch):
+    """`engine._local_hf_token` mirrors Hugging Face token precedence without touching real home."""
+    for key in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "HF_TOKEN_PATH", "HF_HOME", "XDG_CACHE_HOME",
+                "HF_HUB_DISABLE_IMPLICIT_TOKEN"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    cached = tmp_path / ".cache" / "huggingface" / "token"
+    cached.parent.mkdir(parents=True)
+    cached.write_text("hf_cached\n")
+    assert engine._local_hf_token() == "hf_cached"
+
+    hf_home = tmp_path / "custom-home"
+    hf_home.mkdir()
+    (hf_home / "token").write_text("hf_home\n")
+    monkeypatch.setenv("HF_HOME", str(hf_home))
+    assert engine._local_hf_token() == "hf_home"
+
+    token_file = tmp_path / "explicit"
+    token_file.write_text("hf_path\n")
+    monkeypatch.setenv("HF_TOKEN_PATH", str(token_file))
+    assert engine._local_hf_token() == "hf_path"
+
+    monkeypatch.setenv("HUGGING_FACE_HUB_TOKEN", "hf_legacy")
+    assert engine._local_hf_token() == "hf_legacy"
+
+    monkeypatch.setenv("HF_TOKEN", " hf_primary ")
+    assert engine._local_hf_token() == "hf_primary"
+
+    monkeypatch.setenv("HF_HUB_DISABLE_IMPLICIT_TOKEN", "1")
+    assert engine._local_hf_token() is None

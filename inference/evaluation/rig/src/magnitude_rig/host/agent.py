@@ -38,10 +38,11 @@ timed, and requests device or timed only while holding no build or models hold, 
 sessions ever wait on each other.
 
 Every request and hold is an entry `<root>/rig/entries/<sequence>-<pid>-<n>.json`, which its
-session keeps open under an exclusive OS lock for as long as it lives: an entry whose lock can
-be taken belongs to a dead session and is removed by whoever looks next, so nothing outlives
-its session. Entries are created, changed and judged only under `<root>/rig/guard.lock`. A
-device or timed hold also takes `<root>/lock`, the device lock other tools on the host take.
+session keeps open under an exclusive OS lock. POSIX children retain the checkout locks
+while they use those slots, even if the runner dies. An entry whose lock can be taken has
+no remaining owner and is removed by whoever looks next. Entries are created, changed
+and judged only under `<root>/rig/guard.lock`. A device or timed hold also takes
+`<root>/lock`, the device lock other tools on the host take.
 
 A run's life on the host does not depend on its caller. Everything the caller provides (each
 side's source, the request's files) is in the run's directory before `start`, and the runner's
@@ -135,13 +136,15 @@ shares the checkout live runs hold for that same tree and build once they have i
 its install is skipped (the bytes are those already there), and its build waits on cargo's
 lock for theirs and finds every unit fresh, so a tree is built once however many runs of it a
 host holds. No run shares a checkout with itself (its sides each claim their own) or with a
-run of another tree or build. Otherwise it claims the checkout no live run holds that is
-warmest for it: one that has built B and holds its tree, then one that has built B (its
+run of another tree or build. All sides reserve their checkouts together under the guard.
+For an exclusive build the run claims the checkout no live run holds that is
+warmest among those that fit: one that has built B and holds its tree, then one that has built B (its
 dependencies, profiles and features are there, so only the workspace units that differ
 rebuild), then one that holds its tree, then one last installed from its source (`source`),
-then the most recently claimed, else a new one; and holds it until its build ends (its run
-ends, for a side a job of which reads the checkout), so no other tree is installed or built
-there while it does. The run's install rewrites only the files whose
+then the most recently claimed. If retaining any of those would prevent a build that fits
+cold, it claims a new slot so normal eviction can reclaim the others. It holds its checkout
+until its build ends (its run ends, for a side a job of which reads the checkout), so no
+other tree is installed or built there while it does. The run's install rewrites only the files whose
 bytes differ, each with the time it is written, so cargo, whose freshness is by file time
 against its last build in that same directory, rebuilds exactly what differs from whatever
 source the checkout last held, and the build's provenance proves each workspace unit against
@@ -183,16 +186,19 @@ trimming never makes a build wrong. A checkout therefore holds the units of the 
 keeps, each once, and keeps check, test and release builds side by side. The units a checkout
 held before it first recorded a build's are kept as the oldest build's (`UNRECORDED`) until
 `BUILDS_KEPT` builds have been recorded, so recording begins without removing what earlier
-builds left warm, and what none of those builds references then goes. Incremental directories
-are never trimmed: rustc names each for a hash of the unit's metadata that no cargo message
-reports, so nothing the build records says which a kept build still uses, and a fresh unit
-writes nothing there, so its time says nothing either; rustc removes each one's superseded
-sessions itself, and eviction bounds the rest with the checkout. Only the build a checkout's
-holder carries out trims it or records anything of it (below): a run sharing the checkout
+builds left warm, and what none of those builds references then goes. Cargo does
+not report incremental unit identifiers, and fresh units write nothing there.
+Keep each unit's latest completed session across builds, including intervening
+release builds. Reclaim abandoned working sessions and superseded copies only
+while exclusively held, including before a retry of an interrupted build.
+An exclusive checkout exceeding its share of the checkout budget sheds whole
+incremental units, oldest writes first, before reclaim considers whole checkouts.
+Only the checkout owner trims and records a build. A run sharing the checkout
 built nothing of its own.
 
-`used` is touched whenever a checkout is claimed, and `built` records its bytes after every
-build (`size`) and, per build B (the build steps' targets and profiles), in
+`used` is touched whenever a checkout is claimed. Before installation the exclusive
+owner refreshes a reused target's size after session cleanup. `built` records its
+bytes after every build (`size`) and, per build B (the build steps' targets and profiles), in
 `<root>/rig/builds/<B>.json`, what a build of B measured on this host: `size`, what the latest
 build of B into a cold checkout (its target built from nothing) added, the build's whole size;
 and `growth`, the most a build of B into a checkout that keeps B's references added; each
@@ -204,7 +210,7 @@ bounds a build is what it adds (`need`): a checkout that keeps B may add B's `gr
 B's `size`; where this host has measured neither, the claim's `fallback`, the largest size of B
 (else of any build) measured on any host the caller placed among; a run sharing a checkout adds
 nothing. A claimed checkout's entry carries its need until its build ends, and every building
-checkout may still add its need less what it has grown since its last recorded build, so
+checkout may still add its need less what it has grown since its starting measurement, so
 several runs building at once on one host each count. Eviction (below) removes the least
 recently used checkout whenever a build needs the space, and, after every build, until its
 checkouts hold no more than its `SHARE` of the volume (or every one left is held): the rig
@@ -260,9 +266,12 @@ side's `need` as measured here), from which its caller estimates its wait for ro
 from __future__ import annotations
 
 import argparse
+import contextlib
 import errno
 import filecmp
 import glob
+import hashlib
+import itertools
 import json
 import os
 import platform
@@ -335,9 +344,16 @@ PROTOCOL = 8
 # The kinds a session claims rather than requests: a checkout, while it builds there (or its jobs
 # read it), and a build output, while its jobs read it.
 CLAIMED = ("checkout:", "output:")
-# In `<root>/outputs/<tree>-<build>/`: a build's output (`Runner.materialize`), complete once
-# `OUTPUT_DONE` is there, kept while a live run holds it.
-OUTPUTS, OUTPUT_DONE, OUTPUT_PROVENANCE, TESTS = "outputs", "complete", "provenance.json", "tests.json"
+# In `<root>/outputs/<key>/`: a build's output (`Runner.materialize`), complete once
+# `OUTPUT_DONE` is published last under the guard, retained under disk-aware LRU eviction.
+OUTPUTS, OUTPUT_DONE, OUTPUT_PROVENANCE, OUTPUT_USED, TESTS = (
+    "outputs", "complete", "provenance.json", "used", "tests.json"
+)
+# Bounded disk-aware LRU cache for completed, verified outputs (`Session._reclaim_outputs`):
+# at most `OUTPUT_CACHE_MAX_BYTES` and at most `OUTPUT_CACHE_SHARE` of the volume.
+OUTPUT_CACHE_MAX_BYTES = 10 * (1 << 30)
+OUTPUT_CACHE_SHARE = 0.1
+_TOOLCHAIN_CACHE: dict = {}
 # Cargo's target kinds whose test executable is named by `--<kind> NAME`; every other kind (lib,
 # rlib, proc-macro, cdylib...) is the package's library, `--lib`.
 NAMED_KINDS = ("bin", "test", "bench", "example")
@@ -700,6 +716,11 @@ class Session:
 
         self.run_lock = rig.guarded(own)  # released when the runner's process ends
 
+    def checkout_fds(self) -> tuple:
+        """A step can consume more than one side. Pin exactly the live checkout claims."""
+        return tuple(lock.file.fileno() for kind, (_, lock) in self.entries.items()
+                     if kind.startswith("checkout:"))
+
     def built(self, key: str, seconds: float, units) -> dict:
         """Record the build in checkout `key` that took `seconds` and whose cargo steps reference
         `units` (None for a build that ran none): those as its build's references, from when it
@@ -715,6 +736,7 @@ class Session:
         before = build in kept
         peak = checkout_bytes(directory)  # outside the guard: a large target takes seconds
         trimmed = {"bytes": 0, "entries": 0}
+        installed = self.claims[kind]["installed"]
         if units is not None:
             began = time.time() - seconds
             if not os.path.exists(os.path.join(directory, REFERENCES)):  # what its builds before recorded none of
@@ -729,10 +751,24 @@ class Session:
             kept[build] = {"at": began, "units": sorted(units)}
             kept = dict(sorted(kept.items(), key=lambda item: item[1]["at"])[-BUILDS_KEPT:])
             _write_json(os.path.join(directory, REFERENCES), kept)
-            trimmed = trim(os.path.join(directory, "target"), kept)  # outside the guard, as above
+
+        # A checkout may still be building the same tree in another run.
+        # Claim the trim under the guard, then walk and remove files outside it.
+        def exclusive():
+            if len(checkout_entries(self.rig.live())[key]) != 1:
+                return False
+            self.claims[kind]["installed"] = False
+            self._write(kind, "held")
+            return True
+
+        budget = int(SHARE * shutil.disk_usage(directory).total / (self.rig.max_builds + 1))
+        excess = max(0, peak - budget)
+        if self.rig.guarded(exclusive):
+            trimmed = trim(os.path.join(directory, "target"), kept if units is not None else None, excess)
         after = peak - trimmed["bytes"]  # `trim` counts what it removes as `checkout_bytes` does
 
         def record():
+            self.claims[kind]["installed"] = installed
             pending = self.builds.pop(kind)
             added = peak - _recorded(os.path.join(directory, "size"))
             _record(os.path.join(directory, "size"), after)
@@ -794,9 +830,9 @@ class Session:
         others = [e for e in live if e.get("protocol") != PROTOCOL]
         return others if not self.entries else []
 
-    def _enter(self, live: list, kind: str, state: str) -> None:
+    def _enter(self, live: list, kind: str, state: str, offset: int = 0) -> None:
         """A new entry for `kind`, after every live one. Call guarded."""
-        sequence = 1 + max((int(e["entry"].split("-")[0]) for e in live), default=0)
+        sequence = 1 + offset + max((int(e["entry"].split("-")[0]) for e in live), default=0)
         self._count += 1
         name = "%012d-%d-%d.json" % (sequence, os.getpid(), self._count)
         path = os.path.join(self.rig.entries, name)
@@ -822,12 +858,15 @@ class Session:
         return self.rig.guarded(enter)
 
     def claim(self, source: str, tree: str, build: str, fallback: int, commit: str, seconds: float):
-        """Hold a checkout for a run of `source` whose tree is `tree` and that builds `build`
-        from `commit` (see the module documentation; `fallback`, its need where this host has
-        measured none; `seconds`, what its caller priced the build at): its name, whether it
-        shares it with a live run of that tree and build, and nothing; or, for the session's
-        first entry while a run of another protocol is live, None, False and those runs'
-        entries, claiming none."""
+        """Claim one checkout: its name and shared flag or the runs of another protocol blocking it."""
+        claims, others = self.claim_group([dict(source=source, tree=tree, build=build, fallback=fallback,
+                                                commit=commit, seconds=seconds)])
+        return (*claims[0], []) if claims else (None, False, others)
+
+    def claim_group(self, ops):
+        """Reserve every uncached side together. Reprice under the guard: claims,
+        measurements and disk space can change between placement and reservation.
+        On a protocol conflict reserve nothing and return the blocking entries."""
         base = os.path.join(self.rig.root, "checkouts")
 
         def take():
@@ -835,77 +874,177 @@ class Session:
             others = self._others(live)
             if others:
                 self._account(blocked=True)
-                return None, False, others
-            name = shareable(live, {kind.split(":", 1)[1] for kind in self.held if kind.startswith("checkout:")},
-                             tree, build)
-            shared = name is not None
-            if not shared:
-                name = choose(base, source, tree, build, held_checkouts(live))
-                if name is None:
-                    names = set(_directories(base))
-                    name = next("slot-%d" % n for n in range(len(names) + 1) if "slot-%d" % n not in names)
-                    warmth = COLD
+                return [], others
+            own = {kind.split(":", 1)[1] for kind in self.held if kind.startswith("checkout:")}
+            sides = [(op["source"], op["tree"], op["build"]) for op in ops]
+            names = set(_directories(base))
+            free = names - held_checkouts(live)
+            shares, choices = checkout_choices(self.rig.root, live, own, free, sides)
+            fallbacks = {op["build"]: op["fallback"] for op in ops}
+            measured = {key: _measured(self.rig.directory, key) for key in fallbacks}
+            budget = room(self.rig.root, live, run_times(self.rig, live), free, own, self.info["run"])
+            selected = choose(choices, measured, fallbacks, budget)
+            claims = []
+            for op, share, (slot, growth) in zip(ops, shares, selected):
+                if share or slot:
+                    name = (share or slot)["name"]
                 else:
-                    warmth = warmth_of(base, name, source)
-            directory = os.path.join(base, name)
-            os.makedirs(directory, exist_ok=True)
-            kind = "checkout:" + name
-            self.claims[kind] = {"tree": tree, "key": build, "installed": shared}
-            if not shared:  # a sharer owes no build: its holders' records and trims the checkout
-                self.builds[kind] = Owed(warmth, build, fallback, need(self.rig.directory, directory, build, fallback),
-                                         commit, seconds)
-            self._enter(live, kind, "held")
-            self.held.add(kind)
+                    name = next("slot-%d" % n for n in range(len(names) + 1) if "slot-%d" % n not in names)
+                    names.add(name)
+                directory = os.path.join(base, name)
+                os.makedirs(directory, exist_ok=True)
+                kind = "checkout:" + name
+                self.claims[kind] = {"tree": op["tree"], "key": op["build"], "installed": share is not None}
+                if share is None:  # a sharer owes no build: its holder records and trims the checkout
+                    fallback = op["fallback"]
+                    self.builds[kind] = Owed(slot["warmth"] if slot else COLD, op["build"], fallback,
+                                             fallback if growth is None else growth, op["commit"], op["seconds"])
+                self._enter(live, kind, "held", offset=len(claims))
+                self.held.add(kind)
+                with open(os.path.join(directory, "used"), "w") as stream:
+                    stream.write(_now())
+                if share is None:  # its source is about to change: it holds no tree until installed
+                    with open(os.path.join(directory, SOURCE), "w") as stream:
+                        stream.write(op["source"])
+                    _clear(os.path.join(directory, TREE))
+                claims.append((name, share is not None))
             self._account()
-            with open(os.path.join(directory, "used"), "w") as stream:
-                stream.write(_now())
-            if not shared:  # its source is about to change: it holds no tree until installed
-                with open(os.path.join(directory, SOURCE), "w") as stream:
-                    stream.write(source)
-                _clear(os.path.join(directory, TREE))
-            return name, shared, []
+            return claims, []
 
         return self.rig.guarded(take)
 
-    def hold_output(self, key: str) -> None:
+    def try_hold_cached_output(self, key: str, required: list | tuple = ()) -> bool:
+        """Atomically verify that `<root>/outputs/<key>` is a complete, verified build output
+        satisfying `required` (relative paths under `target/` that must exist and be proven) and
+        acquire the `output:<key>` lease under the SAME `guard.lock` so concurrent reclaim/evict
+        cannot discard it between lookup and lease acquisition. Updates `OUTPUT_USED` on hit."""
+        kind = "output:" + key
+
+        def take():
+            output = os.path.join(self.rig.root, OUTPUTS, key)
+            if not _output_verified(output, required):
+                return False
+            if kind not in self.entries:
+                live = self.rig.live()
+                if self._others(live):
+                    return False
+                self._enter(live, kind, "held")
+                self.held.add(kind)
+            with open(os.path.join(output, OUTPUT_USED), "w") as stream:
+                stream.write(_now())
+            return True
+
+        return self.rig.guarded(take)
+
+    def hold_output(self, key: str, required: list | tuple = ()) -> None:
         """Hold the build output `key` (another live run of its tree and build may hold it too).
-        One no live run holds that is not complete, left by a run that died making it, is
-        discarded first: a run completes an output it finds only when a live run is making it."""
+        One no live run holds that is incomplete or fails `_output_verified(output, required)`
+        (e.g. left by a dead run or missing a required executable) is retired under `guard.lock`
+        before the lease is taken; live-held outputs are never discarded here."""
 
         kind = "output:" + key
         if kind in self.entries:  # its other side builds the same tree the same way
             return
+        trash = os.path.join(self.rig.directory, TRASH)
 
         def take():
             live, output = self.rig.live(), os.path.join(self.rig.root, OUTPUTS, key)
-            if (os.path.isdir(output) and kind not in {e["kind"] for e in live}
-                    and not os.path.exists(os.path.join(output, OUTPUT_DONE))):
-                _discard_output(self.rig.root, os.path.join(self.rig.directory, TRASH), key)
+            if os.path.isdir(output) and kind not in {e["kind"] for e in live}:
+                if required:
+                    valid = _output_verified(output, required)
+                else:
+                    done = os.path.exists(os.path.join(output, OUTPUT_DONE))
+                    prov = os.path.join(output, OUTPUT_PROVENANCE)
+                    valid = done and (not os.path.exists(prov) or _output_verified(output))
+                if not valid:
+                    _discard_output(self.rig.root, trash, key)
             self._enter(live, kind, "held")
             self.held.add(kind)
             os.makedirs(output, exist_ok=True)
 
         self.rig.guarded(take)
+        for name in _directories(trash):
+            _remove_tree(os.path.join(trash, name))
+
+    def _reclaim_outputs(self) -> tuple[list, int]:
+        """Discard any unheld incomplete/unverified outputs immediately, then evict the oldest
+        unheld verified outputs (by `OUTPUT_USED` / `OUTPUT_DONE` mtime) until retained outputs
+        fit within the disk-aware LRU budget (`min(OUTPUT_CACHE_MAX_BYTES, OUTPUT_CACHE_SHARE *
+        volume_total)`) and the volume keeps `SYSTEM_FLOOR` free. Returns `(removed_keys, freed_bytes)`."""
+        root = self.rig.root
+        trash = os.path.join(self.rig.directory, TRASH)
+        removed, freed = [], 0
+
+        def discard_incomplete():
+            live = self.rig.live()
+            dropped = []
+            for key in _unheld_outputs(root, live):
+                if not _output_verified(os.path.join(root, OUTPUTS, key)):
+                    if _discard_output(root, trash, key):
+                        dropped.append(key)
+            return dropped
+
+        removed.extend(self.rig.guarded(discard_incomplete))
+        for name in _directories(trash):
+            _remove_tree(os.path.join(trash, name))
+
+        budget = min(OUTPUT_CACHE_MAX_BYTES, int(OUTPUT_CACHE_SHARE * shutil.disk_usage(root).total))
+        outputs_root = os.path.join(root, OUTPUTS)
+        sizes = {key: _held_bytes(os.path.join(outputs_root, key)) for key in _directories(outputs_root)}
+
+        def evict_one_output():
+            live = self.rig.live()
+            unheld = _unheld_outputs(root, live)
+            if not unheld:
+                return None
+            all_outputs = _directories(outputs_root)
+            total_bytes = sum(
+                sizes[k] if k in sizes else _held_bytes(os.path.join(outputs_root, k))
+                for k in all_outputs
+            )
+            if total_bytes <= budget and room_free(root) >= 0:
+                return None
+            oldest = min(unheld, key=lambda k: (_output_used_mtime(os.path.join(outputs_root, k)), k))
+            if _discard_output(root, trash, oldest):
+                return oldest
+            return None
+
+        while True:
+            evicted = self.rig.guarded(evict_one_output)
+            if evicted is None:
+                break
+            freed += sizes.pop(evicted, 0)
+            removed.append(evicted)
+            for name in _directories(trash):
+                _remove_tree(os.path.join(trash, name))
+        return removed, freed
 
     def end_outputs(self) -> list:
-        """Release every output the session holds and remove each no other live run holds:
-        withdrawal and move-aside happen in one guarded transaction, removal outside the guard.
-        The outputs removed."""
+        """Release every output the session holds. Incomplete/unverified outputs with no other
+        live holder are discarded immediately; completed verified outputs are retained in the
+        bounded disk-aware LRU cache (`_reclaim_outputs`). Returns the output keys removed."""
         trash = os.path.join(self.rig.directory, TRASH)
         removed = []
         for kind in [kind for kind in self.entries if kind.startswith("output:")]:
             key = kind.split(":", 1)[1]
 
-            def release_and_discard():
+            def release_and_maybe_discard():
                 self._withdraw(kind)
                 if kind in {e["kind"] for e in self.rig.live()}:
                     return False
+                output = os.path.join(self.rig.root, OUTPUTS, key)
+                if _output_verified(output):
+                    return False
                 return _discard_output(self.rig.root, trash, key)
 
-            if self.rig.guarded(release_and_discard):
+            if self.rig.guarded(release_and_maybe_discard):
                 removed.append(key)
         for name in _directories(trash):
             _remove_tree(os.path.join(trash, name))
+        lru_removed, _ = self._reclaim_outputs()
+        for key in lru_removed:
+            if key not in removed:
+                removed.append(key)
         return removed
 
     def installed(self, name: str) -> None:
@@ -992,6 +1131,19 @@ class Session:
         removed = []
         before = room_free(self.rig.root)
 
+        # An uninstalled owner obtained an unheld slot and cannot acquire
+        # sharers until installed(). A failed build never reached built(),
+        # so reclaim its abandoned sessions before deciding what else must
+        # go. Count the remaining bytes as the starting size, not progress
+        # made by the incoming build. Reuse this walk in the room check.
+        kind = "checkout:" + keep
+        checkout = os.path.join(base, keep)
+        target = os.path.join(checkout, "target")
+        if kind in self.builds and not self.claims[kind]["installed"] and os.path.isdir(target):
+            _trim_incremental(target, 0)
+            sizes[keep] = checkout_bytes(checkout)
+            _record(os.path.join(checkout, "size"), sizes[keep])
+
         def step():
             live = self.rig.live()
             held = held_checkouts(live)
@@ -1055,13 +1207,9 @@ class Session:
         sizes = {name: _held_bytes(os.path.join(base, name)) for name in _directories(base)}
         removed, freed = [], 0
 
-        def outputs():  # no run reads them (their runs died): removed whatever the rig's share
-            found = _unheld_outputs(root, self.rig.live())
-            for key in found:
-                _discard_output(root, trash, key)
-            return found
-
-        removed += ["%s/%s" % (OUTPUTS, key) for key in self.rig.guarded(outputs)]
+        output_removed, output_freed = self._reclaim_outputs()
+        removed += ["%s/%s" % (OUTPUTS, key) for key in output_removed]
+        freed += output_freed
         max_checkouts = self.rig.max_builds + 1
 
         def evict_one():
@@ -1088,6 +1236,52 @@ class Session:
             freed += sizes.pop(name) if name in sizes else checkout_bytes(aside)
             removed.append("checkouts/" + name)
         return {"removed": removed, "freed_bytes": freed}
+
+
+def _output_used_mtime(output_dir: str) -> float:
+    used = _mtime(os.path.join(output_dir, OUTPUT_USED))
+    return used if used > 0 else _mtime(os.path.join(output_dir, OUTPUT_DONE))
+
+
+def _output_verified(output_dir: str, required: list | tuple = ()) -> bool:
+    """Whether `output_dir` is a complete, verified build output (`src/`, `OUTPUT_DONE`, `TESTS`,
+    and `OUTPUT_PROVENANCE` with verified status) containing every `required` relative executable
+    under `target/` (and having each required executable backed by provenance)."""
+    if not os.path.isdir(os.path.join(output_dir, "src")):
+        return False
+    if not os.path.exists(os.path.join(output_dir, OUTPUT_DONE)):
+        return False
+    if not os.path.exists(os.path.join(output_dir, TESTS)):
+        return False
+    prov_path = os.path.join(output_dir, OUTPUT_PROVENANCE)
+    try:
+        with open(prov_path) as stream:
+            proof = json.load(stream)
+    except (OSError, ValueError):
+        return False
+    if not isinstance(proof, dict):
+        return False
+    status = proof.get("status")
+    if required:
+        if status != "verified":
+            return False
+        kept = [p.replace("\\", "/") for p in proof.get("kept", []) if isinstance(p, str)]
+        verified_exes = [
+            e["path"].replace("\\", "/")
+            for e in proof.get("executables", [])
+            if isinstance(e, dict) and e.get("status") == "verified" and isinstance(e.get("path"), str)
+        ]
+        proven = kept + verified_exes
+        for rel in required:
+            norm = rel.replace("\\", "/").lstrip("/")
+            if not os.path.isfile(os.path.join(output_dir, "target", norm)):
+                return False
+            suffix = "/" + norm
+            if not any(p.endswith(suffix) or p == norm for p in proven):
+                return False
+    elif status not in ("verified", "no-built-executable"):
+        return False
+    return True
 
 
 def _discard_output(root: str, trash: str, key: str) -> bool:
@@ -1138,13 +1332,17 @@ def _remove_tree(path: str) -> None:
 def _least_recent(root: str, live: list, keep: set) -> list:
     """What a run whose checkouts are `keep` may evict, the one owner of it (its eviction,
     `_move_least_recent`, and the room placement counts it to find, `room`): the checkouts
-    no live run holds, but its own, and the directories of gone runs, never an ended one not
-    yet fetched, least recently used first: each as `(kind, name)`. Call guarded."""
-    base, runs = os.path.join(root, "checkouts"), os.path.join(root, "runs")
+    no live run holds, but its own, the unheld cached outputs, and the directories of gone runs,
+    never an ended one not yet fetched, least recently used first: each as `(kind, name)`. Call guarded."""
+    base, runs, outputs_dir = os.path.join(root, "checkouts"), os.path.join(root, "runs"), os.path.join(root, OUTPUTS)
     held, running = held_checkouts(live), {e["run"] for e in live}
+    unheld_outputs = _unheld_outputs(root, live)
     candidates = [
         (_mtime(os.path.join(base, key, "used")), "checkouts", key)
         for key in _directories(base) if key not in held and key not in keep
+    ] + [
+        (_output_used_mtime(os.path.join(outputs_dir, key)), OUTPUTS, key)
+        for key in unheld_outputs
     ] + [
         (_mtime(os.path.join(runs, run)), "runs", run)
         for run in _directories(runs) if run not in running
@@ -1237,27 +1435,130 @@ def _read(path: str):
         return None
 
 
-def choose(base: str, source: str, tree: str, build: str, held: set):
-    """The checkout, of those not in `held`, a run of `source` whose tree is `tree` and that
-    builds `build` takes: the warmest for it (see the module documentation), among equals the
-    most recently claimed, then used; None when every one is held."""
-    free = [name for name in _directories(base) if name not in held]
-    if not free:
+def checkout_info(base, name, source, tree, build, *, shared=False):
+    directory = os.path.join(base, name)
+    recorded = _read(os.path.join(directory, SOURCE))
+    return {
+        "name": name, "source": recorded, "size": _recorded(os.path.join(directory, "size")),
+        "warmth": SAME if shared or recorded == source else OTHER,
+        "same_tree": shared or _read(os.path.join(directory, TREE)) == tree,
+        "commit": _read(os.path.join(directory, COMMIT)),
+        "built": build in _references(directory), "shared": shared,
+    }
+
+
+def ranked(base, free, source, tree, build):
+    """Free checkouts in reuse order, before accounting for the cost of keeping one."""
+    def rank(slot):
+        directory = os.path.join(base, slot["name"])
+        return (slot["built"], slot["same_tree"], slot["warmth"] == SAME,
+                _mtime(os.path.join(directory, SOURCE)), _mtime(os.path.join(directory, "used")), slot["name"])
+
+    return sorted((checkout_info(base, name, source, tree, build) for name in free), key=rank, reverse=True)
+
+
+def checkout_choices(root, live, own, free, sides):
+    """Verified outputs and installed shares are fixed. All other sides
+    compete for the same free slots and the same growth budget."""
+    base = os.path.join(root, "checkouts")
+    checkouts, choices = [], []
+    for entry_side in sides:
+        source, tree, build = entry_side[:3]
+        output = entry_side[3] if len(entry_side) >= 4 else None
+        required = entry_side[4] if len(entry_side) >= 5 else ()
+        unless = entry_side[5] if len(entry_side) >= 6 else None
+        if ((unless and os.path.exists(unless)) or
+                (output and _output_verified(os.path.join(root, OUTPUTS, output), required))):
+            checkouts.append({
+                "name": None, "source": source, "size": 0, "warmth": SAME,
+                "same_tree": True, "commit": None, "built": True, "shared": False,
+                "cached": True, "output": output,
+            })
+            choices.append(None)
+            continue
+        shared = shareable(live, own, tree, build)
+        if shared is not None:
+            own.add(shared)
+            checkouts.append(checkout_info(base, shared, source, tree, build, shared=True))
+            choices.append(None)
+        else:
+            checkouts.append(None)
+            choices.append((build, ranked(base, free, source, tree, build)))
+    return checkouts, choices
+
+
+def choose(choices, measured, fallbacks, room):
+    """First feasible assignment in reuse order. Keeping a slot costs its
+    recorded bytes plus warm growth; a new slot costs the full cold size.
+    Never strand a sibling by reserving its space or its only fitting slot."""
+    options = []
+    for item in choices:
+        if item is None:
+            options.append([(None, 0, 0)])
+            continue
+        build, slots = item
+        record = measured[build]
+        cold = record.get("size")
+        row = []
+        for slot in [*slots, None]:
+            need = record.get("growth", cold) if slot and slot["built"] else cold
+            cost = (slot["size"] if slot else 0) + (fallbacks[build] if need is None else need)
+            row.append((slot, need, cost))
+        options.append(row)
+
+    # Bound the search by the cheapest possible remaining sides, even
+    # before excluding overlapping slots. The common single side is linear.
+    minimum = [0] * (len(options) + 1)
+    for i in reversed(range(len(options))):
+        minimum[i] = minimum[i + 1] + min(cost for _, _, cost in options[i])
+
+    def fit(index, taken, budget):
+        if budget < minimum[index]:
+            return None
+        if index == len(options):
+            return []
+        for slot, need, cost in options[index]:
+            if slot and slot["name"] in taken:
+                continue
+            rest = fit(index + 1, taken | {slot["name"]} if slot else taken, budget - cost)
+            if rest is not None:
+                return [(slot, need), *rest]
         return None
 
-    def rank(name):
-        directory = os.path.join(base, name)
-        kept, same = build in _references(directory), _read(os.path.join(directory, TREE)) == tree
-        recorded = os.path.join(directory, SOURCE)  # written at each claim
-        return (kept and same, kept, same, _read(recorded) == source, _mtime(recorded),
-                _mtime(os.path.join(directory, "used")))
+    for _, budget in room_budgets(room):
+        selected = fit(0, set(), budget)
+        if selected is not None:
+            return selected
+    # No assignment fits even after every other run ends. Preserve reuse
+    # order for the refusal diagnostic; the host rechecks actual space.
+    return fit(0, set(), float("inf"))
 
-    return max(free, key=rank)
+
+def room_budgets(room):
+    """Net space now and after each group of simultaneous lease expirations."""
+    budget = room["available"] - room["owed"]
+    yield 0.0, budget
+    ending = room["ending"]
+    for index, (ends, freed, debt) in enumerate(ending):
+        budget += freed + debt
+        if index + 1 == len(ending) or ending[index + 1][0] != ends:
+            yield ends, budget
 
 
-def warmth_of(base: str, name: str, source: str) -> int:
-    """How warm existing checkout `name` is for a run of `source` (`WARMTH`)."""
-    return SAME if _read(os.path.join(base, name, SOURCE)) == source else OTHER
+def price_checkouts(status, fallbacks):
+    """Replay a guarded snapshot when peer measurements replace local
+    estimates. A reported need stays None until measured on this host."""
+    if "choices" not in status:
+        return
+    available, choices = status["choices"]
+    room = status["room"]
+    room["available"] = available
+    selected = choose(choices, status["measured"], fallbacks, room)
+    for i, (slot, growth) in enumerate(selected):
+        if choices[i] is not None:
+            status["checkouts"][i], status["needs"][i] = slot, growth
+            if slot is not None:
+                room["available"] -= slot["size"]
 
 
 def _mtime(path: str) -> float:
@@ -1393,27 +1694,75 @@ def present_units(target: str) -> set:
             for name in os.listdir(os.path.join(target, *relative.split("/"))) if (found := HASHED.search(name))}
 
 
-def _incremental_directories(target: str) -> list:
-    """Each profile's `incremental` directory (`<profile>/incremental` and `<triple>/<profile>/incremental`)."""
-    found = []
-    for first in _directories(target):
-        for second in _directories(os.path.join(target, first)):
-            if second == "incremental":
-                found.append(os.path.join(target, first, second))
-                continue
-            inc = os.path.join(target, first, second, "incremental")
-            if os.path.isdir(inc):
-                found.append(inc)
-    return found
+def _incremental_directories(target: str):
+    """Rustc unit directories under a profile, optionally below a target triple.
+    Never traverse a symlink when reclaiming space."""
+    def directories(root):
+        if os.path.isdir(root) and not os.path.islink(root):
+            with os.scandir(root) as entries:
+                for entry in entries:
+                    if entry.is_dir(follow_symlinks=False):
+                        yield entry.path
+
+    for first in directories(target):
+        yield from directories(os.path.join(first, "incremental"))
+        for second in directories(first):
+            if os.path.basename(second) not in (*UNIT_DIRECTORIES, "incremental"):
+                yield from directories(os.path.join(second, "incremental"))
 
 
-def trim(target: str, kept: dict) -> dict:
-    """Remove from `target` every hashed entry of a unit directory that no build of `kept`
-    (`_references`) references, plus any stale `incremental/` directories (builds run with
-    `CARGO_INCREMENTAL=0`): the bytes and the entries removed."""
-    units = {unit for build in kept.values() for unit in build["units"]}
+# rustc renames s-<timestamp>-<nonce>-working to a content-hashed
+# directory on success. Unknown layouts remain entirely rustc's to manage.
+_SESSION = re.compile(r"(s-[a-z0-9]+-[a-z0-9]+)-([a-z0-9]+)")
+
+
+def _trim_incremental(target: str, excess: int) -> tuple[int, int]:
+    """Only on an exclusive checkout. Reclaim stale sessions before units."""
     freed = entries = 0
-    for relative in _unit_directories(target):
+    units = []
+    for unit in _incremental_directories(target):
+        # Save the last-write order before removing a stale child changes it.
+        if excess > 0:
+            units.append((_mtime(unit), unit))
+        sessions = []
+        with os.scandir(unit) as files:
+            for entry in files:
+                match = _SESSION.fullmatch(entry.name)
+                if match and entry.is_dir(follow_symlinks=False):
+                    sessions.append((entry.path, match[1], match[2] == "working"))
+        finished = [s for s in sessions if not s[2]]
+        if len(sessions) == len(finished) <= 1:
+            continue
+        # Prefer a usable dep graph to an incomplete newer directory.
+        latest = max(finished, key=lambda s: (os.path.isfile(os.path.join(s[0], "dep-graph.bin")),
+                                               _mtime(s[0]), s[0]), default=None)
+        for session in sessions:
+            if session == latest:
+                continue
+            path, stem, _ = session
+            freed += checkout_bytes(path)
+            entries += 1
+            _clear(path)
+            lock = os.path.join(unit, stem + ".lock")
+            if (latest is None or stem != latest[1]) and os.path.isfile(lock) and not os.path.islink(lock):
+                freed += os.lstat(lock).st_size
+                _clear(lock)
+    if freed < excess:
+        for _, path in sorted(units):
+            freed += checkout_bytes(path)
+            entries += 1
+            _clear(path)
+            if freed >= excess:
+                break
+    return freed, entries
+
+
+def trim(target: str, kept: dict | None, excess: int = 0) -> dict:
+    """Unknown cargo units protect all hashed artifacts. Only an exclusive
+    owner may reclaim incremental sessions or shed units over budget."""
+    units = {unit for build in (kept or {}).values() for unit in build["units"]}
+    freed = entries = 0
+    for relative in _unit_directories(target) if kept is not None else ():
         directory = os.path.join(target, *relative.split("/"))
         for name in os.listdir(directory):
             path = os.path.join(directory, name)
@@ -1423,21 +1772,8 @@ def trim(target: str, kept: dict) -> dict:
             freed += checkout_bytes(path) if os.path.isdir(path) and not os.path.islink(path) else os.lstat(path).st_size
             entries += 1
             _clear(path)
-    for directory in _incremental_directories(target):
-        freed += checkout_bytes(directory)
-        entries += 1
-        _clear(directory)
-    return {"bytes": freed, "entries": entries}
-
-
-def need(directory: str, checkout: str, build: str, fallback):
-    """The bytes a build of `build` may add to `checkout` (None for none there yet, a cold
-    one) on the host whose rig directory is `directory`: its `growth` where the checkout keeps
-    it and it was measured, else its `size`; `fallback` where neither was."""
-    measured = _measured(directory, build)
-    if checkout is not None and build in _references(checkout) and "growth" in measured:
-        return measured["growth"]
-    return measured.get("size", fallback)
+    stale_bytes, stale_entries = _trim_incremental(target, excess - freed)
+    return {"bytes": freed + stale_bytes, "entries": entries + stale_entries}
 
 
 def owed(entry: dict, fallback: int) -> int:
@@ -1596,28 +1932,247 @@ class Watch:
             self.emit(None, None, why)  # nothing of the job reports its stacks: said once
 
 
+def _cache_reachable() -> bool:
+    """A TCP accept alone can be a transparent proxy in an isolated builder."""
+    import http.client
+    import ipaddress
+
+    from .cache import BIND, PORT
+
+    connection = http.client.HTTPConnection(BIND, PORT, timeout=1.5)
+    try:
+        connection.connect()
+        address = ipaddress.ip_address(connection.sock.getsockname()[0])
+        if address not in ipaddress.ip_network("100.64.0.0/10"):
+            return False
+        connection.request("GET", "/health")
+        with connection.getresponse() as reply:
+            if reply.status != 200:
+                return False
+            health = json.loads(reply.read(4096))
+            return isinstance(health, dict) and {"entries", "hits", "puts"} <= health.keys()
+    except (OSError, http.client.HTTPException, ValueError):
+        return False
+    finally:
+        connection.close()
+
+
+def _probe_output(env: dict, *argv: str) -> str:
+    try:
+        result = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=3)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return result.stdout if result.returncode == 0 else ""
+
+
+def mold_version(env: dict) -> str:
+    """Only use mold if rustc's default link driver actually selects it."""
+    if shutil.which("mold", path=env["PATH"]):
+        version = _probe_output(env, "cc", "-fuse-ld=mold", "-Wl,--version")
+        if version.startswith("mold "):
+            return version.splitlines()[0]
+    return ""
+
+
+def supports_webdav(env: dict) -> bool:
+    """The multilevel disk/WebDAV configuration needs a recent, WebDAV-enabled binary."""
+    cache = env.get("MAGNITUDE_SCCACHE", "sccache")
+    if not cache or not shutil.which(cache, path=env["PATH"]):
+        return False
+    version = re.match(r"sccache (\d+)\.(\d+)", _probe_output(env, cache, "--version"))
+    return bool(version and tuple(map(int, version.groups())) >= (0, 19)
+                and re.search(r"WebDAV:\s+true", _probe_output(env, cache, "--help")))
+
+
+def compiler_variable(name: str) -> bool:
+    """Build inputs inherited from a login session. Never copy arbitrary Cargo
+    variables (notably registry credentials) into the controller's run plan."""
+    return (name in {
+        "RUSTFLAGS", "RUSTUP_TOOLCHAIN", "RUSTC", "CC", "CXX", "CFLAGS", "CXXFLAGS",
+        "SDKROOT", "MACOSX_DEPLOYMENT_TARGET", "CUDA_HOME", "CUDA_PATH", "RUSTC_BOOTSTRAP",
+        "CARGO_HOME", "CARGO_ENCODED_RUSTFLAGS", "CARGO_BUILD_RUSTFLAGS", "CARGO_BUILD_TARGET",
+        "CARGO_BUILD_RUSTC", "CARGO_BUILD_RUSTDOC", "CARGO_BUILD_RUSTDOCFLAGS",
+        "CARGO_ENCODED_RUSTDOCFLAGS", "RUSTDOCFLAGS",
+    } or name.startswith(("CARGO_PROFILE_", "CARGO_TARGET_")) and name != "CARGO_TARGET_DIR")
+
+
+def build_environment(env: dict, local: bool, root: str | None = None) -> dict:
+    """Probe build tools once on connect. Feed effective flags back to the controller
+    before it computes keys, including on the controller's own local rig."""
+    found = {name: value for name, value in os.environ.items()
+             if compiler_variable(name) and name not in env and not name.endswith("_INCREMENTAL")}
+    if _WINDOWS:
+        return found
+    from .cache import ENDPOINT, LOOPBACK_ENDPOINT
+
+    user_tool_path()
+    probe = dict(os.environ, **env)
+
+    linux = sys.platform == "linux"
+    home = None
+    if (linux and platform.machine() == "x86_64") or (sys.platform == "darwin" and platform.machine() == "arm64"):
+        from pathlib import Path
+
+        from .checkout_projection import inherits_config
+        from .setup import aligned_cargo_home
+
+        if root is None or not inherits_config(Path(root) / "checkouts"):
+            home = aligned_cargo_home(probe)
+            if home:
+                found["CARGO_HOME"] = home
+    if linux and not any(name.endswith(("_LINKER", "RUSTFLAGS")) for name in probe):
+        if version := mold_version(probe):
+            found["CARGO_BUILD_RUSTFLAGS"] = "-Clink-arg=-fuse-ld=mold"
+            found["MAGNITUDE_MOLD"] = version
+
+    if "SCCACHE_WEBDAV_ENDPOINT" not in env and supports_webdav(probe):
+        if _cache_reachable():
+            found["SCCACHE_WEBDAV_ENDPOINT"] = ENDPOINT
+        elif linux and not local:  # the controller can reverse-forward the cache over SSH
+            found["SCCACHE_WEBDAV_ENDPOINT"] = LOOPBACK_ENDPOINT
+    if home and found.get("SCCACHE_WEBDAV_ENDPOINT"):
+        if linux and os.getuid() != 0:
+            from . import build_namespace
+
+            if build_namespace.available():
+                found["MAGNITUDE_BUILD_LAYOUT"] = "namespace"
+        else:
+            from . import checkout_projection
+
+            if checkout_projection.available():
+                found["MAGNITUDE_BUILD_LAYOUT"] = "projection"
+    return found
+
+
+def _child_env(request: dict) -> dict:
+    """The controller owns Cargo's profile policy. Global overrides inherited
+    from a login shell would defeat it and escape the build key."""
+    env = dict(os.environ)
+    declared = request.get("env", {})
+    if "CARGO_TARGET_DIR" in declared:
+        for name in list(env):
+            if compiler_variable(name) or name in ("CARGO_INCREMENTAL", "CARGO_BUILD_INCREMENTAL"):
+                del env[name]
+        endpoint = declared.get("SCCACHE_WEBDAV_ENDPOINT")
+        if endpoint:
+            # The daemon reads backend configuration only at startup. Isolate it
+            # from user daemons and other routes, and never forward login credentials.
+            for name in list(env):
+                if name.startswith("SCCACHE_"):
+                    del env[name]
+            route = hashlib.sha256(endpoint.encode()).hexdigest()[:12]
+            disk = os.path.expanduser(f"~/.cache/mrig/sccache-{route}")
+            # The home volume may be different from the checkout volume.
+            # A WebDAV-only daemon cannot reuse a disk writer's socket.
+            if volume(disk)[1] >= SYSTEM_FLOOR + 2 * GiB:
+                env.update(SCCACHE_DIR=disk, SCCACHE_CACHE_SIZE="2G",
+                           SCCACHE_MULTILEVEL_CHAIN="disk,webdav")
+            else:
+                route += "-remote"
+            env.update(SCCACHE_SERVER_UDS=os.path.expanduser(f"~/.mrig-{route}.sock"),
+                       SCCACHE_WEBDAV_DISABLE_CREATE_DIR="true")
+    env.update(declared)
+    return env
+
+
+def _start_build_cache(request: dict, env: dict, on_output) -> None:
+    """Serialize cold startup across runners before Cargo fans out to rustc.
+    Only manage the per-route socket selected by _child_env. An explicit
+    server belongs to its caller, as does the user's default daemon."""
+    declared = request.get("env", {})
+    if (_WINDOWS or request["argv"][:1] != ["cargo"] or "CARGO_TARGET_DIR" not in declared
+            or not declared.get("SCCACHE_WEBDAV_ENDPOINT")
+            or "SCCACHE_SERVER_UDS" in declared or "SCCACHE_SERVER_PORT" in declared):
+        return
+    import fcntl
+
+    cache = env.get("MAGNITUDE_SCCACHE", "sccache")
+    if cache in ("", "0", "false", "False"):
+        return
+    address = env["SCCACHE_SERVER_UDS"]
+    try:
+        with open(address + ".lock", "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            with socket.socket(socket.AF_UNIX) as client:
+                client.settimeout(1)
+                if client.connect_ex(address) == 0:
+                    return
+            # sccache handles stale sockets and returns only when ready.
+            subprocess.run([cache, "--start-server"], env=env, check=True, timeout=10,
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError) as error:
+        env["MAGNITUDE_SCCACHE"] = "0"
+        on_output("stderr", f"agent: sccache unavailable ({error}), compiling directly\n")
+
+
+@contextlib.contextmanager
+def _cargo_view(request: dict, check_stop):
+    """Run one release compilation under the checkout path selected at probe.
+    Only Cargo and its descendants see this view. The slot remains the owner
+    of the source, target and wrapper for the full lifetime of the build."""
+    layout = request.get("build_layout")
+    if not layout:
+        yield request
+        return
+    from .provenance import relocate
+
+    checkout = os.path.dirname(request["cwd"])
+    if layout == "namespace":
+        from . import build_namespace
+
+        projection = contextlib.nullcontext((build_namespace.CHECKOUT, None))
+    elif layout == "projection":
+        from . import checkout_projection
+
+        projection = checkout_projection.projection(checkout, check_stop)
+    else:
+        raise ValueError(f"unknown build layout: {layout}")
+    with projection as (view, lock):
+        env = {key: relocate(value, checkout, view) for key, value in request["env"].items()}
+        env["MAGNITUDE_LOCAL_CHECKOUT"] = checkout
+        env["PWD"] = env["MAGNITUDE_SOURCE_ROOT"]
+        argv = []
+        for arg in request["argv"]:
+            option, sep, value = arg.partition("=") if arg.startswith("-") else ("", "", arg)
+            argv.append(option + sep + relocate(value, checkout, view))
+        # The Linux supervisor changes directory only after binding the slot.
+        cwd = request["cwd"] if layout == "namespace" else env["PWD"]
+        yield dict(request, argv=argv, cwd=cwd, env=env, projection_lock=lock)
+
+
 class Child:
     """One command in its own process group, its output passed on line by line and its
     standard output kept."""
 
-    def __init__(self, request: dict, on_output, *, whole: bool):
-        env = dict(os.environ)
-        env.update(request.get("env", {}))
-        data = request.get("input")
-        options = (
-            {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
-            if _WINDOWS
-            else {"start_new_session": True}
-        )
-        self.process = subprocess.Popen(
-            request["argv"],
-            cwd=request.get("cwd"),
-            env=env,
-            stdin=subprocess.DEVNULL if data is None else subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            **options,
-        )
+    def __init__(self, request: dict, on_output, *, whole: bool, check_stop, checkout_fds):
+        env = _child_env(request)
+        argv, data = request["argv"], request.get("input")
+        options = ({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if _WINDOWS
+                   else {"start_new_session": True})
+        channel = contextlib.nullcontext((None, None))
+        if request.get("build_layout") == "namespace":
+            from . import build_namespace
+
+            argv, env, data = build_namespace.launch(invocation()[0], env["MAGNITUDE_LOCAL_CHECKOUT"], argv, env)
+            channel = build_namespace.channel(checkout_fds)
+        else:
+            _start_build_cache(request, env, on_output)
+            if request.get("build_layout") == "projection":
+                checkout_fds += (request["projection_lock"].fileno(),)
+            if not _WINDOWS:
+                options["pass_fds"] = checkout_fds
+        check_stop()  # Cache startup may itself have waited on another runner.
+        with channel as (reader, writer):
+            self.process = subprocess.Popen(
+                argv,
+                cwd=request.get("cwd"),
+                env=env,
+                stdin=reader if reader else (subprocess.DEVNULL if data is None else subprocess.PIPE),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                **options,
+            )
+            sink = writer.makefile("wb") if writer else self.process.stdin
         self._on_output = on_output
         self._whole = whole  # its output is read: kept whole, never cut (`LINE_HEAD`)
         self.stdout = []
@@ -1629,15 +2184,15 @@ class Child:
         for pump in self._pumps:
             pump.start()
         if data is not None:
-            threading.Thread(target=self._feed, args=(data,), daemon=True).start()
+            threading.Thread(target=self._feed, args=(sink, data), daemon=True).start()
         self.finished = threading.Event()
         threading.Thread(target=self._wait, daemon=True).start()
 
-    def _feed(self, data: str) -> None:
+    def _feed(self, sink, data: str) -> None:
         try:
-            self.process.stdin.write(data.encode())
-            self.process.stdin.close()
-        except BrokenPipeError:
+            with sink:
+                sink.write(data.encode())
+        except (BrokenPipeError, ConnectionResetError):
             pass  # the child ended before reading its input; its exit says why
 
     def _pump(self, stream, name: str) -> None:
@@ -1712,9 +2267,10 @@ class Moved(Failed):
 class Runner:
     """Carries out one run's plan to its end; see the module documentation."""
 
-    def __init__(self, rig: Rig, run: str):
+    def __init__(self, rig: Rig, run: str, secrets: dict | None = None):
         self.rig = rig
         self.directory = rig.run(run)
+        self._secrets = dict(secrets or {})
         with open(os.path.join(self.directory, PLAN)) as stream:
             self.plan = json.load(stream)
         self.events = Events(self.directory)
@@ -1727,10 +2283,14 @@ class Runner:
         self.session.on_account = lambda waited, waiting: self.events.emit("queue", waited=waited, waiting=waiting)
         self.child = None
         self.codes = {}
+        self.skipped = {}  # job name -> skip reason (failed prerequisite or failed side)
+        self.failed_sides = {}  # side -> (job_name, exit_code, concise_reason)
         self.phases = []
         self.bound = {}  # `{NAME}` in later operations: `capture:C` and `checkout:SIDE`
         self.checkouts = {}  # side -> its checkout's name
         self.shared = set()  # the sides sharing a checkout their tree is installed in
+        self.cached = set()  # the sides satisfied by a verified cached output (checkout/install/build skipped)
+        self.required = {}  # side -> required relative executables under `target/`
         # What the current build's cargo steps reference (None before its first), and whether one
         # left it unknown (`_units`).
         self.units, self.unknown = None, False
@@ -1752,13 +2312,34 @@ class Runner:
             text = text.replace("{%s}" % name, value)
         return text
 
-    def claim(self, side: str, source: str, tree: str, build: str, fallback: int, commit: str,
-              seconds: float) -> None:
+    def claim(self, ops) -> None:
+        """Lease hits first, then reserve all checkouts against one snapshot."""
+        pending = []
+        for op in ops:
+            side = op["side"]
+            required = list(op.get("required") or ())
+            self.required[side] = required
+            unless = self._fill(op["unless"]) if "unless" in op else None
+            if unless is not None and os.path.exists(unless):
+                self.cached.add(side)
+                self.events.note("skipped checkout and build for %s: %s exists" % (side, unless))
+            elif (not op.get("keeps", False)
+                  and self.session.try_hold_cached_output(op["output"], required)):
+                self.cached.add(side)
+                self.outputs[side] = os.path.join(self.rig.root, OUTPUTS, op["output"])
+                self.bound["output:" + side] = self.outputs[side]
+                self.events.emit("held", kind="output:" + op["output"])
+                self.events.note("output cache hit for %s: reusing verified output %s "
+                                 "(skipping checkout, install, and build)" % (side, self.outputs[side]))
+            else:
+                pending.append(op)
+        if not pending:
+            return
         reported = None
         while True:
             self._check_stop()
-            name, shared, others = self.session.claim(source, tree, build, fallback, commit, seconds)
-            if name is not None:
+            claims, others = self.session.claim_group(pending)
+            if claims:
                 break
             if [e.get("run") for e in others] != reported:
                 reported = [e.get("run") for e in others]
@@ -1766,14 +2347,19 @@ class Runner:
                     "%s %s" % (e["kind"], e.get("run")) for e in others))
                 self.events.emit("waiting", kind="checkout", blocking=[_public(e) for e in others])
             time.sleep(POLL_SECONDS)
-        self.checkouts[side] = name
-        self.bound["checkout:" + side] = self.rig.checkout(name)
-        self.events.emit("held", kind="checkout:" + name)
-        if shared:
-            self.shared.add(side)
-            self.events.note("checkout %s for %s, shared with the live runs of this tree and build" % (name, side))
-        else:
-            self.events.note("checkout %s for %s" % (name, side))
+        for op, (name, shared) in zip(pending, claims):
+            side = op["side"]
+            self.checkouts[side] = name
+            self.bound["checkout:" + side] = self.rig.checkout(name)
+            self.events.emit("held", kind="checkout:" + name)
+            if shared:
+                self.shared.add(side)
+                self.events.note("checkout %s for %s, shared with the live runs of this tree and build" % (name, side))
+            else:
+                self.events.note("checkout %s for %s" % (name, side))
+            self.session.hold_output(op["output"], self.required[side])
+            self.outputs[side] = os.path.join(self.rig.root, OUTPUTS, op["output"])
+            self.bound["output:" + side] = self.outputs[side]
 
     def _move_in(self, staged: str, place: str, *rest) -> bool:
         """Move `staged` to `place` under the guard, with `rest` (path, value) written after as
@@ -1811,12 +2397,15 @@ class Runner:
         its path under the output's `target`, the list of the test executables with their
         packages' directories in the output's source (`TESTS`), and the build provenance
         (`OUTPUT_PROVENANCE`) matching those executables. When another build of the same tree and
-        build already completed the output, its `OUTPUT_PROVENANCE` replaces `proven` so the run's
-        provenance names the exact executables its jobs execute. The executables linked."""
+        build already completed a verified output satisfying `self.required[side]`, its
+        `OUTPUT_PROVENANCE` replaces `proven` so the run's provenance names the exact executables
+        its jobs execute. If an existing `target` fails `_output_verified`, it is retired under
+        `guard.lock` and replaced atomically, publishing `OUTPUT_DONE` last. The executables linked."""
         output, checkout = self.outputs[side], self.rig.checkout(self.checkouts[side])
         tests, self.tests, self.scripts, self.build_scripts = self.tests, [], {}, {}
         output_provenance = os.path.join(output, OUTPUT_PROVENANCE)
-        if os.path.exists(os.path.join(output, OUTPUT_DONE)):
+        required = self.required.get(side, ())
+        if _output_verified(output, required):
             if os.path.exists(output_provenance):
                 shutil.copyfile(output_provenance, proven)
             return 0
@@ -1837,11 +2426,34 @@ class Runner:
             listed.append({"executable": os.path.join(into, os.path.relpath(path, target)),
                            "directory": os.path.join(output, "src", package),
                            "binary": binary_key(package, kind, name)})
-        moved = self._move_in(staged, into, (os.path.join(output, TESTS), listed),
-                              (output_provenance, proof),
-                              (os.path.join(output, OUTPUT_DONE), _now()))
-        if not moved and os.path.exists(output_provenance):
-            shutil.copyfile(output_provenance, proven)
+        trash = os.path.join(self.rig.directory, TRASH)
+
+        def publish():
+            if _output_verified(output, required):
+                return False
+            if os.path.exists(into):
+                os.makedirs(trash, exist_ok=True)
+                os.rename(into, os.path.join(trash, "target-%s-%d-%d" % (side, os.getpid(), time.time_ns())))
+            _clear(os.path.join(output, OUTPUT_DONE))
+            os.rename(staged, into)
+            for path, value in (
+                (os.path.join(output, TESTS), listed),
+                (output_provenance, proof),
+                (os.path.join(output, OUTPUT_USED), _now()),
+                (os.path.join(output, OUTPUT_DONE), _now()),
+            ):
+                _write_json(path, value)
+            return True
+
+        moved = self.rig.guarded(publish)
+        if not moved:
+            shutil.rmtree(staged, ignore_errors=True)
+            if os.path.exists(output_provenance):
+                shutil.copyfile(output_provenance, proven)
+        else:
+            for name in _directories(trash):
+                _remove_tree(os.path.join(trash, name))
+            _record(os.path.join(output, "size"), checkout_bytes(output))
         return len(executables) if moved else 0
 
     def _units(self, request: dict):
@@ -1861,6 +2473,11 @@ class Runner:
         messages = "--message-format=json-diagnostic-short" if formats else "--message-format=json-render-diagnostics"
         argv = [argument for argument in argv if not argument.startswith("--message-format")]
         paths = []
+        local = os.fspath
+        if request.get("build_layout"):
+            from .provenance import local_paths
+
+            local = local_paths(request["env"])
 
         def output(stream: str, text: str) -> None:
             message = None
@@ -1874,19 +2491,19 @@ class Runner:
             elif message.get("reason") == "compiler-message":
                 self.events.output("stderr", message["message"]["rendered"])
             elif message.get("reason") == "compiler-artifact":
-                paths.extend(message["filenames"])
+                paths.extend(map(local, message["filenames"]))
                 if "custom-build" in message["target"]["kind"]:
-                    self.scripts[message["package_id"]] = message["filenames"][0]
+                    self.scripts[message["package_id"]] = local(message["filenames"][0])
                 if message.get("executable") and message["profile"]["test"]:
                     target = message["target"]
                     # Resolved here, on the host they belong to: the controller reads them as they are.
-                    self.tests.append((os.path.realpath(message["executable"]),
-                                       os.path.realpath(message["manifest_path"]), target["name"],
+                    self.tests.append((os.path.realpath(local(message["executable"])),
+                                       os.path.realpath(local(message["manifest_path"])), target["name"],
                                        target_kind(target["kind"])))
             elif message.get("reason") == "build-script-executed":
-                paths.append(message["out_dir"])
+                paths.append(local(message["out_dir"]))
                 # None where configuration overrides the script (`links`): nothing compiled it.
-                self.build_scripts[message["out_dir"]] = self.scripts.get(message["package_id"])
+                self.build_scripts[local(message["out_dir"])] = self.scripts.get(message["package_id"])
 
         return dict(request, argv=argv[:2] + [messages] + argv[2:]), output, paths
 
@@ -1968,7 +2585,34 @@ class Runner:
                 time.sleep(POLL_SECONDS)
             self.hold("install")
 
+    def _skip_reason(self, op: dict):
+        """Why this op's job should be skipped: a prerequisite job failed/skipped, or its side
+        already failed in an earlier round of the same comparison."""
+        for req in op.get("requires") or ():
+            if req in self.skipped:
+                return "prerequisite %s was skipped (%s)" % (req, self.skipped[req])
+            if req in self.codes and self.codes[req] != 0:
+                return "prerequisite %s exited %d" % (req, self.codes[req])
+        side = op.get("stop_side")
+        if side and side in self.failed_sides:
+            first_job, first_code, first_reason = self.failed_sides[side]
+            if first_reason:
+                return "side %s already failed in %s (exit %d: %s)" % (side, first_job, first_code, first_reason)
+            return "side %s already failed in %s (exit %d)" % (side, first_job, first_code)
+        return None
+
     def execute(self, op: dict) -> None:
+        if op.get("build_side") in self.cached or op.get("install") in self.cached:
+            return
+        reason = self._skip_reason(op)
+        if reason is not None:
+            if "job" in op:
+                self.skipped[op["job"]] = reason
+                self.events.note("skipped job %s: %s" % (op["job"], reason))
+                self.events.emit("skipped", job=op["job"], reason=reason)
+            else:
+                self.events.note("skipped step: %s" % reason)
+            return
         argv = [self._fill(argument) for argument in op["argv"]]
         unless = self._fill(op["unless"]) if "unless" in op else None
         if unless is not None and os.path.exists(unless):
@@ -1976,7 +2620,10 @@ class Runner:
             return
         request = dict(op, argv=argv, cwd=self._fill(op["cwd"]),
                        env={k: self._fill(v) for k, v in op.get("env", {}).items()})
-        request["env"].setdefault("CARGO_INCREMENTAL", "0")
+        for name in op.get("secret_env", ()):
+            value = self._secrets.get(name)
+            if value and name not in request["env"] and not os.environ.get(name):
+                request["env"][name] = value
         request["env"].setdefault(
             "CARGO_BUILD_JOBS",
             str(cargo_build_jobs(self.rig.cpu_cores_physical, self.rig.max_builds)),
@@ -1997,15 +2644,28 @@ class Runner:
             os.makedirs(stacks, exist_ok=True)
             request["env"] = dict(request["env"], **{STACKS: stacks})
         output, paths = self.events.output, None
+        tail = []
         if "job" in op:
-            output = lambda stream, text: (watch is not None and watch.saw(text), self.events.output(stream, text))
-        elif not {"install", "capture", "stdout_to"} & set(op) and (found := self._units(request)) is not None:
-            request, output, paths = found
+            def output(stream: str, text: str) -> None:
+                if watch is not None:
+                    watch.saw(text)
+                for line in text.splitlines():
+                    stripped = line.strip()
+                    if stripped:
+                        tail.append(stripped)
+                        if len(tail) > 32:
+                            del tail[:-32]
+                self.events.output(stream, text)
+
         def run_once(req: dict) -> tuple[int, str]:
-            nonlocal watch
+            nonlocal watch, paths
             watch = None
+            emit = output
+            if not {"job", "install", "capture", "stdout_to"} & set(op) and (found := self._units(req)) is not None:
+                req, emit, paths = found
             try:
-                self.child = Child(req, output, whole="capture" in op or "stdout_to" in op)
+                self.child = Child(req, emit, whole="capture" in op or "stdout_to" in op,
+                                   check_stop=self._check_stop, checkout_fds=self.session.checkout_fds())
             except (FileNotFoundError, PermissionError) as error:
                 # The command cannot run, as a shell reports it: 127 not found, 126 not executable.
                 self.events.output("stderr", "agent: %s\n" % error)
@@ -2030,10 +2690,18 @@ class Runner:
                 self.events.note("uv sync --offline missed cache (exited %d); retrying online" % code)
                 code, stdout = run_once(request)
         else:
-            code, stdout = run_once(request)
+            with _cargo_view(request, self._check_stop) as view:
+                try:
+                    code, stdout = run_once(view)
+                finally:
+                    # On a runner exception, stop the child before unlinking its cwd.
+                    if self.child is not None and not self.child.finished.is_set():
+                        self.child.kill()
         self.events.emit("exited", code=code)
         if "job" in op:
             self.codes[op["job"]] = code
+            if code != 0 and op.get("stop_side") and op["stop_side"] not in self.failed_sides:
+                self.failed_sides[op["stop_side"]] = (op["job"], code, _failure_summary(tail))
         elif op.get("check", True) and code != 0:
             # Each path by its name, so the command shows what it ran whatever root it lies in.
             named = " ".join(os.path.basename(argument) if os.path.isabs(argument) else argument for argument in argv)
@@ -2067,28 +2735,44 @@ class Runner:
         kind = op["op"]
         if kind == "phase":
             self.enter(op["phase"])
-        elif kind == "checkout":
-            self.claim(op["side"], op["source"], op["tree"], op["build"], op["fallback"], op["commit"], op["seconds"])
-            self.session.hold_output(op["output"])
-            self.outputs[op["side"]] = os.path.join(self.rig.root, OUTPUTS, op["output"])
-            self.bound["output:" + op["side"]] = self.outputs[op["side"]]
         elif kind == "hold":
+            if op.get("side") in self.cached:
+                return
+            for_sides = op.get("for_sides")
+            if for_sides and all(s in self.cached for s in for_sides):
+                return
             self.hold(op["kind"])
         elif kind == "release":
+            if op.get("side") in self.cached:
+                return
+            for_sides = op.get("for_sides")
+            if for_sides and all(s in self.cached for s in for_sides):
+                return
             self.session.release(op["kind"])
         elif kind == "evict":
+            if op["side"] in self.cached:
+                return
             self.make_room(op["side"], op["host"])
         elif kind == "run":
             self.execute(op)
         elif kind == "built":
+            side = op["side"]
+            if side in self.cached:
+                if side in self.outputs:
+                    output_provenance = os.path.join(self.outputs[side], OUTPUT_PROVENANCE)
+                    if os.path.exists(output_provenance) and op.get("provenance"):
+                        os.makedirs(os.path.dirname(op["provenance"]), exist_ok=True)
+                        shutil.copyfile(output_provenance, op["provenance"])
+                    self.events.note("reused cached output %s for %s (skipped build)" % (self.outputs[side], side))
+                return
             seconds = time.monotonic() - self._phase_started
-            name = self.checkouts[op["side"]]
+            name = self.checkouts[side]
             units = None if self.unknown else self.units
             self.units, self.unknown = None, False
             # Before the trim: what the provenance record kept is linked into the output while
             # the checkout still holds all of it.
-            linked = self.materialize(op["side"], op["provenance"])
-            shared = op["side"] in self.shared
+            linked = self.materialize(side, op["provenance"])
+            shared = side in self.shared
             if shared:
                 self.session.shared_built(name)
             else:
@@ -2096,9 +2780,9 @@ class Runner:
             if op["release"]:
                 self.session.release("checkout:" + name)
                 self.events.note("released checkout %s: this run's later steps read its build output %s (%d executables)"
-                                 % (name, self.outputs[op["side"]], linked))
+                                 % (name, self.outputs[side], linked))
             else:
-                self.events.note("kept checkout %s: a job of %s reads it" % (name, op["side"]))
+                self.events.note("kept checkout %s: a job of %s reads it" % (name, side))
             if shared:  # it built nothing of its own, so it adds nothing to reclaim
                 self.events.note("checkout %s is shared: its holders' build records and trims it" % name)
             else:
@@ -2124,9 +2808,14 @@ class Runner:
     def carry_out(self) -> dict:
         failed = None
         try:
-            for op in self.plan["ops"]:
-                self._check_stop()
-                self.operate(op)
+            for claiming, ops in itertools.groupby(self.plan["ops"], lambda op: op["op"] == "checkout"):
+                if claiming:
+                    self._check_stop()
+                    self.claim(ops)
+                else:
+                    for op in ops:
+                        self._check_stop()
+                        self.operate(op)
         except Failed as failure:
             failed = {"phase": self.events.phase, "detail": str(failure)}
             if isinstance(failure, Moved):
@@ -2145,12 +2834,26 @@ class Runner:
         self.phases.append({"phase": self.events.phase,
                             "seconds": round(time.monotonic() - self._phase_started, 3)})
         ended = {"codes": self.codes, "phases": self.phases, "failed": failed}
+        if self.skipped:
+            ended["skipped"] = self.skipped
         staged = os.path.join(self.directory, ".%s.%d" % (ENDED, os.getpid()))
         with open(staged, "w") as stream:
             json.dump(ended, stream)
         os.replace(staged, os.path.join(self.directory, ENDED))
         self.events.emit("ended", **ended)
         return ended
+
+
+def _failure_summary(lines: list) -> str:
+    """Concise single-line failure reason from a failing job's tail output."""
+    markers = ("internal load failure", "DispatchFailed", "panicked", "error:", "FAILED", "violated")
+    for line in reversed(lines):
+        if any(marker in line for marker in markers):
+            return line[:240]
+    for line in reversed(lines):
+        if not line.startswith("magnitude-harness: event "):
+            return line[:240]
+    return ""
 
 
 def _fault(error: Exception) -> str:
@@ -2172,7 +2875,12 @@ def invocation() -> list:
 def runner(arguments) -> int:
     """The detached runner `start` launches: owns the run until its plan ends."""
     user_tool_path()
-    current = Runner(Rig(arguments.root), arguments.run)
+    secrets = None
+    if getattr(arguments, "secrets_stdin", False):
+        raw = sys.stdin.read()
+        if raw:
+            secrets = json.loads(raw)
+    current = Runner(Rig(arguments.root), arguments.run, secrets=secrets)
     for name in ("SIGTERM", "SIGINT"):
         if hasattr(signal, name):
             signal.signal(getattr(signal, name), lambda signum, frame: current.stop(False))
@@ -2232,20 +2940,36 @@ def start(arguments) -> int:
     plan = sys.stdin.read()
     if not plan:
         return 0
+    payload = json.loads(plan)
+    secrets = payload.pop("secrets", None)
     # From here no later attempt supersedes this one: it starts the runner, or ends.
     rig.guarded(lambda: _write_json(state, {"pid": os.getpid(), "waiting": False}))
     with open(os.path.join(directory, PLAN), "w") as stream:
-        stream.write(plan)
+        json.dump(payload, stream)
     options = (
         {"creationflags": subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP}
         if _WINDOWS
         else {"start_new_session": True}
     )
+    runner_argv = [sys.executable, *invocation(), "runner", "--root", arguments.root, "--run", arguments.run]
+    has_secrets = isinstance(secrets, dict) and bool(secrets)
+    if has_secrets:
+        runner_argv.append("--secrets-stdin")
     with open(os.path.join(directory, RUNNER_LOG), "ab") as log:
         process = subprocess.Popen(
-            [sys.executable, *invocation(), "runner", "--root", arguments.root, "--run", arguments.run],
-            cwd=arguments.root, stdin=subprocess.DEVNULL, stdout=log, stderr=log, **options,
+            runner_argv,
+            cwd=arguments.root,
+            stdin=subprocess.PIPE if has_secrets else subprocess.DEVNULL,
+            stdout=log,
+            stderr=log,
+            **options,
         )
+    if has_secrets and process.stdin is not None:
+        try:
+            process.stdin.write(json.dumps(secrets).encode("utf-8"))
+            process.stdin.close()
+        except BrokenPipeError:
+            pass
     path = os.path.join(directory, RUNNER)
     while not os.path.exists(path):
         if process.poll() is not None:
@@ -2404,15 +3128,58 @@ def fetched(arguments) -> int:
 def status(arguments) -> int:
     if not len(arguments.build) == len(arguments.tree) == len(arguments.source):
         raise SystemExit("status: one --tree and one --build for each --source")
+    outputs = arguments.output
+    if outputs and len(outputs) != len(arguments.source):
+        raise SystemExit("status: one --output for each --source when given")
     env = json.loads(arguments.env)
-    found = report(arguments.root, list(zip(arguments.source, arguments.tree, arguments.build)), arguments.ahead_of, env)
+    sides = [
+        (src, tree, bld, out or None)
+        for src, tree, bld, out in zip(
+            arguments.source, arguments.tree, arguments.build,
+            outputs if outputs else [""] * len(arguments.source),
+        )
+    ]
+    if arguments.reuse:
+        reuse = json.loads(arguments.reuse)
+        if len(reuse) != len(sides):
+            raise SystemExit("status: one reuse condition for each --source")
+        sides = [(*side, *conditions) for side, conditions in zip(sides, reuse)]
+    found = report(arguments.root, sides, arguments.ahead_of, env)
     print(json.dumps(dict(found, **capabilities(arguments.root, env))))
     return 0
 
 
+def toolchain(env: dict | None = None) -> str:
+    """The host's rustc identity (`rustc -vV`: version, commit-hash, LLVM version, host target
+    triple), empty when rustc is absent."""
+    merged = dict(os.environ)
+    if env:
+        merged.update(env)
+    home = os.path.expanduser("~")
+    cargo_bin = os.path.join(home, ".cargo", "bin")
+    path_val = merged.get("PATH", "")
+    if cargo_bin not in path_val.split(os.pathsep):
+        merged["PATH"] = os.pathsep.join([cargo_bin, path_val]) if path_val else cargo_bin
+    cache_key = (merged.get("PATH", ""), merged.get("RUSTUP_TOOLCHAIN", ""), merged.get("RUSTC", ""))
+    if cache_key in _TOOLCHAIN_CACHE:
+        return _TOOLCHAIN_CACHE[cache_key]
+    rustc = merged.get("RUSTC") or shutil.which("rustc", path=merged["PATH"])
+    if not rustc:
+        _TOOLCHAIN_CACHE[cache_key] = ""
+        return ""
+    try:
+        result = subprocess.run([rustc, "-vV"], env=merged, capture_output=True, text=True, timeout=10)
+        value = result.stdout.strip() if result.returncode == 0 else ""
+    except (OSError, subprocess.SubprocessError):
+        value = ""
+    _TOOLCHAIN_CACHE[cache_key] = value
+    return value
+
+
 def capabilities(root: str, env: dict) -> dict:
     """What the host can run now (`backends`; its step environment `env`, `~` expanded, may name
-    a Vulkan driver of its own) and whether `mrig setup` verified it (`ready`)."""
+    a Vulkan driver of its own), whether `mrig setup` verified it (`ready`), and its rustc
+    toolchain identity (`toolchain`)."""
     backends = ["cpu"]
     if sys.platform == "darwin" and platform.machine() == "arm64":
         backends.append("metal")
@@ -2422,7 +3189,11 @@ def capabilities(root: str, env: dict) -> dict:
     icds += glob.glob("/usr/share/vulkan/icd.d/*.json") + glob.glob("/etc/vulkan/icd.d/*.json")
     if any(os.path.exists(p) for p in icds):
         backends.append("vulkan")
-    return {"backends": backends, "ready": os.path.exists(os.path.join(root, "rig", "ready.json"))}
+    return {
+        "backends": backends,
+        "ready": os.path.exists(os.path.join(root, "rig", "ready.json")),
+        "toolchain": toolchain(env),
+    }
 
 
 def waiting_request(live: list, run: str):
@@ -2441,9 +3212,10 @@ def report(root: str, sides: list, ahead_of: str | None = None, env: dict | None
     the build seconds each live run still owes (`building`); and, for a new run whose sides are
     `sides` (each a source, its tree and its build), the checkout each would claim now: one it
     would share (`shared`, with the seconds the build of its holders still owes, `owed`), or one
-    with its warmth for that source (None: none is free, a cold build), the commit it last built
+    with its warmth for that source (None: a cold build), the commit it last built
     and whether it keeps that build (`built`); and the bytes its build may add as measured here (`need`,
-    None when unmeasured), each build's measurements here (`measured`), the largest build of any
+    None when unmeasured), the ranked options to reprice when a peer supplies the fallback
+    (`choices`), each build's measurements here (`measured`), the largest build of any
     (`largest`), the slowest (`slowest`), the room its builds would find (`room`), and the
     volumes outside the rig root too full to run on, under the step environment `env`
     (`short_volumes`, which a step refuses on: `short`). Given
@@ -2451,7 +3223,6 @@ def report(root: str, sides: list, ahead_of: str | None = None, env: dict | None
     that come before its waiting request (`comes_before`), and, while it waits for none, every
     other run, as a request it entered now would come after all of them."""
     rig = Rig(root)
-    base = os.path.join(root, "checkouts")
 
     def read():
         everything = rig.live()
@@ -2465,36 +3236,14 @@ def report(root: str, sides: list, ahead_of: str | None = None, env: dict | None
             os.path.basename(d) for d in directories
             if not os.path.exists(os.path.join(d, ENDED)) and (_owned(d) or _owned(d, STAGE_LOCK))
         } - {ahead_of})
-        taken, own, checkouts, needs = held_checkouts(live), set(), [], []
-        for source, tree, build in sides:
-            shared = shareable(live, own, tree, build)
-            name = shared if shared is not None else choose(base, source, tree, build, taken)
-            taken.add(name)  # None among the names changes no later choice
-            own.add(name)  # as a claim, a later side never shares an earlier one's
-            checkouts.append(None if name is None else {
-                "name": name, "source": _read(os.path.join(base, name, SOURCE)),
-                "size": _recorded(os.path.join(base, name, "size")),
-                "warmth": SAME if shared is not None else warmth_of(base, name, source),
-                "same_tree": shared is not None or _read(os.path.join(base, name, TREE)) == tree,
-                "commit": _read(os.path.join(base, name, COMMIT)),
-                "built": build in _references(os.path.join(base, name)), "shared": shared is not None,
-            })
-            needs.append(0 if shared is not None else
-                         need(rig.directory, None if name is None else os.path.join(base, name), build, None))
-        # Only this protocol's runs record their waits.
-        waited = {run: _waited(rig, run) for run in {e["run"] for e in live if e.get("protocol") == PROTOCOL}}
-        # What its eviction could take: never the checkouts it would claim.
-        evictable = [name for kind, name in _least_recent(root, live, {c["name"] for c in checkouts if c})
-                     if kind == "checkouts"]
-        return live, live_runs, checkouts, needs, waited, evictable
+        free = [name for kind, name in _least_recent(root, live, set()) if kind == "checkouts"]
+        pinned = set()
+        checkouts, choices = checkout_choices(root, live, pinned, free, sides)
+        runs = run_times(rig, live)
+        return live, live_runs, checkouts, choices, runs, room(root, live, runs, free, pinned), free
 
-    entries, live_runs, checkouts, needs, waited, evictable = rig.guarded(read)
+    entries, live_runs, checkouts, choices, runs, budget, evictable = rig.guarded(read)
     now = time.time()
-    runs = {}  # run -> (remaining, over, queued, held), from any of its entries: each carries its run's info
-    for e in entries:
-        if e["run"] not in runs:
-            queued, held = account(e["started"], waited.get(e["run"], {}), now)
-            runs[e["run"]] = (remaining(e["estimate"], held), max(0.0, held - e["estimate"]), queued, held)
     seconds = slowest(rig.directory)
     holders = checkout_entries(entries)
     for found in checkouts:
@@ -2519,17 +3268,21 @@ def report(root: str, sides: list, ahead_of: str | None = None, env: dict | None
                     for e in entries],
         "waits": waits,
         "building": [owed for owed in (owing(entries, run, seconds, now) for run in live_runs) if owed > 0],
-        "room": room(root, entries, {run: left for run, (left, *_) in runs.items()}, evictable),
+        "room": budget,
         "device_lock_held_elsewhere": legacy,
         "free_bytes": room_free(root),
         "short": short_volumes(root, env or {}),
         "checkouts": checkouts,
-        "needs": needs,
-        "measured": {build: _measured(rig.directory, build) for _, _, build in sides},
+        "needs": [0] * len(sides),
+        "measured": {entry_side[2]: _measured(rig.directory, entry_side[2]) for entry_side in sides},
         "largest": largest(rig.directory),
         "slowest": seconds,
         "max_builds": rig.max_builds,
     }
+    found["choices"] = (found["room"]["available"], choices)
+    price_checkouts(found, dict.fromkeys(found["measured"], found["largest"]))
+    if None not in found["needs"] or not evictable:
+        del found["choices"]
     return found
 
 
@@ -2544,10 +3297,10 @@ DARWIN_USER_CACHE_DIR = 65538  # `confstr`'s `_CS_DARWIN_USER_CACHE_DIR`: where 
 def short_volumes(root: str, env: dict) -> list[dict]:
     """The volumes a run writes on outside the rig root `root` that hold less than `SYSTEM_FLOOR`
     free, each by the first of its directories a run writes (`path`) and its free bytes: the
-    temporary directory of the step environment `env` and, on macOS, the user's cache directory
+    temporary directory and Cargo home of `env` and, on macOS, the user's cache directory
     (where the system names one) and its crash reports. The rig root's own volume is never one:
     its floor is in its room (`room_free`), which its runs' builds and evictions keep."""
-    paths = [env.get("TMPDIR") or os.environ.get("TMPDIR") or tempfile.gettempdir()]
+    paths = [env.get("TMPDIR") or os.environ.get("TMPDIR") or tempfile.gettempdir(), env.get("CARGO_HOME")]
     if sys.platform == "darwin":
         paths += [os.confstr(DARWIN_USER_CACHE_DIR), os.path.expanduser("~/Library/Logs/DiagnosticReports")]
     paths = [os.path.abspath(path) for path in paths if path]
@@ -2577,28 +3330,49 @@ def room_free(root: str) -> int:
 
 def short_reason(short: list[dict]) -> str:
     """Why a host whose `short_volumes` are `short` runs nothing."""
-    return "; ".join("%s has %.1f GB free, under the %.1f GB a run needs there (Metal caches, temporary "
+    return "; ".join("%s has %.1f GB free, under the %.1f GB a run needs there (Cargo and Metal caches, temporary "
                      "files, crash reports)" % (found["path"], found["free_bytes"] / 1e9, SYSTEM_FLOOR / 1e9)
                      for found in short)
 
 
-def room(root: str, live: list, left: dict, evictable: list) -> dict:
+def run_times(rig, live):
+    """Remaining, overrun, queued and held seconds per live run. Call guarded."""
+    now = time.time()
+    runs = {}
+    for entry in live:
+        run = entry["run"]
+        if run not in runs:
+            waited = _waited(rig, run) if entry.get("protocol") == PROTOCOL else {}
+            queued, held = account(entry["started"], waited, now)
+            estimate = entry["estimate"]
+            runs[run] = (remaining(estimate, held), max(0.0, held - estimate), queued, held)
+    return runs
+
+
+def room(root: str, live: list, runs: dict, evictable, pinned, owner=None) -> dict:
     """The room a new run's builds would find (`evict`), by the time each live run is expected
-    to take still (`left`, by run): the bytes free and in the checkouts it may evict
-    (`available`: `evictable`, `_least_recent`'s for it, never its own), what
+    to take still (`runs`, by run): the bytes free and in the checkouts it may evict
+    (`available`: all free slots before `price_checkouts` reserves the ones it will claim), what
     the live checkouts' builds still owe (`owed`), and, the first ending first, each
     live checkout's run's end with the bytes that frees and the debt it ends (`ending`: each is
-    evictable and owes nothing then). From the recorded sizes and needs, measuring nothing."""
+    evictable unless pinned by this request). From the recorded sizes and needs, measuring nothing."""
     base = os.path.join(root, "checkouts")
-    fallback = largest(os.path.join(root, "rig"))
+    fallback = (largest(os.path.join(root, "rig"))
+                if any("build" in entry and "need" not in entry for entry in live) else 0)
     held = checkout_entries(live)
     size = lambda name: _recorded(os.path.join(base, name, "size"))
-    debt = lambda name: max(owed(entry, fallback) for entry in held[name])
-    ends = lambda name: max(left[entry["run"]] for entry in held[name])  # once every holder has ended
+    debts = {name: max(owed(entry, fallback) for entry in entries) for name, entries in held.items()}
+    ending = []
+    for name, entries in held.items():
+        # Our earlier sides still owe their builds. A shared checkout stays
+        # pinned when its original holders finish, but their build debt ends.
+        other = [e for e in entries if e["run"] != owner]
+        if other:
+            ending.append([max(runs[e["run"]][0] for e in other), 0 if name in pinned else size(name), debts[name]])
     return {
         "available": room_free(root) + sum(size(name) for name in evictable),
-        "owed": sum(debt(name) for name in held),
-        "ending": [[end, size(name), owes] for end, name, owes in sorted((ends(name), name, debt(name)) for name in held)],
+        "owed": sum(debts.values()),
+        "ending": sorted(ending),
     }
 
 
@@ -2703,6 +3477,9 @@ def main() -> int:
         command.add_argument("--root", required=True)
         command.add_argument("--run", required=True)
         command.set_defaults(handler=handler)
+        if name == "runner":
+            command.add_argument("--secrets-stdin", action="store_true",
+                                 help="read ephemeral step secrets as JSON from stdin (never persisted)")
         if name == "follow":
             command.add_argument("--after", type=int, default=0)
         if name == "fetched":
@@ -2715,6 +3492,8 @@ def main() -> int:
     command.add_argument("--source", action="append", default=[])
     command.add_argument("--tree", action="append", default=[], help="each --source's tree (`engine.tree_key`)")
     command.add_argument("--build", action="append", default=[], help="each --source's build (`engine.build_key`)")
+    command.add_argument("--reuse", help="JSON pairs of required executables and skip paths per side")
+    command.add_argument("--output", action="append", default=[], help="each --source's output cache key (`engine.output_key`)")
     command.add_argument("--ahead-of", help="a run queued here: report only what is ahead of it")
     command.add_argument("--env", default="{}", help="the host's step environment (JSON, `~` expanded)")
     command.set_defaults(handler=status)

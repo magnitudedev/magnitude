@@ -186,15 +186,10 @@ impl BankRest {
     }
 }
 
-/// The rows past its history a timed decode of `warm` warm steps, windows
-/// of `steps` and `attribution` attributed steps after its window advances
-/// at most, its discarded attempts too ([`steady_window`]): what its load's
-/// context holds beyond the history. Includes the leading attribution drain
-/// step (when `attribution > 0`) and one lookahead successor past the last
-/// step so lookahead attribution never hits the context ceiling on its final
-/// step.
-pub fn decode_context_rows(warm: usize, steps: usize, attribution: usize) -> usize {
-    warm + steps + attribution + 1 + usize::from(attribution > 0)
+/// Timed windows, retries and attribution all begin at the same prefix.
+/// Reserve one successor beyond the last requested step for lookahead.
+pub fn decode_context_rows(warm: usize, steps: usize) -> usize {
+    warm + steps + 1
 }
 
 /// A decode's one window the bank rests across, the decode never deeper
@@ -535,7 +530,7 @@ mod tests {
     #[test]
     fn a_decode_whose_bank_does_not_rest_stays_within_its_context() {
         for (warm, steps) in [(8, 48), (0, 2), (120, 200)] {
-            let context = 4096 + decode_context_rows(warm, steps, 0);
+            let context = 4096 + decode_context_rows(warm, steps);
             let fake = |unrested, never, motion| Fake {
                 history: 4096,
                 steps,
@@ -574,7 +569,7 @@ mod tests {
         let mut stuck = Fake {
             history: 4096,
             steps: 48,
-            context: 4096 + decode_context_rows(8, 48, 0),
+            context: 4096 + decode_context_rows(8, 48),
             position: 4096,
             deepest: 4096,
             ran: 0,

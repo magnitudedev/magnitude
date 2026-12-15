@@ -64,13 +64,16 @@ pub struct OracleLayer {
 /// over the link in `link`, the link's ceiling. Lines without a host tier
 /// are unchanged.
 pub fn peak_lines(lines: &ExpertLines, arithmetic: f64, handshake: Nanoseconds, link: Nanoseconds) -> Result<ExpertLines, LineError> {
-    let Some(memory) = lines.host.memory else {
+    let Some(discrete) = lines.host.as_discrete() else {
         return Ok(*lines);
     };
+    let memory = discrete.memory;
     let row = Nanoseconds::of(arithmetic)?;
     let expert = RowLine { one: Nanoseconds::of((memory.get() * 1e-9).max(arithmetic))?, row: RowCost::Measured(row) };
     let mut peak = *lines;
-    peak.host.cpu = Some(CpuLines { expert, handshake });
+    if let Some(d) = peak.host.as_discrete_mut() {
+        d.cpu = magnitude_cost_model::CpuOffload::Enabled(CpuLines { expert, handshake });
+    }
     peak.gpu.link.weights = link;
     Ok(peak)
 }
@@ -86,7 +89,7 @@ pub fn step(inputs: &StepInputs<'_>, steps: &[Vec<OracleLayer>]) -> StepTime {
                 .enumerate()
                 .map(|(layer, oracle)| {
                     let (routed, rows) = (oracle.routed as f64, oracle.choices as f64 / oracle.routed as f64);
-                    let load = match inputs.lines[layer].host.memory {
+                    let load = match inputs.lines[layer].host.as_discrete() {
                         Some(_) => LayerLoad { routed, rows, tier: oracle.misses, ..LayerLoad::default() },
                         None => LayerLoad { routed, rows, file: oracle.misses, recall: oracle.predictable, ..LayerLoad::default() },
                     };
@@ -263,7 +266,7 @@ mod tests {
     #[test]
     fn the_discrete_bar_exposes_only_what_the_hits_cannot_hide() {
         let lines = [discrete()];
-        let cpu = lines[0].host.cpu.unwrap();
+        let cpu = lines[0].host.as_discrete().unwrap().cpu.lines().unwrap();
         let (read, handshake, hit) = (cpu.expert.nanoseconds(1.) * 1e-9, cpu.handshake.get() * 1e-9, lines[0].gpu.resident.nanoseconds(1.) * 1e-9);
         let at = |one: OracleLayer| step(&inputs(0.008, &lines), &[vec![one]]).total;
         close(at(layer(8, 1, 0.)), 0.008 + read + handshake - 7. * hit);
@@ -278,7 +281,7 @@ mod tests {
         let mut slow = discrete();
         slow.gpu.link.weights = Nanoseconds::try_from(1_000).unwrap();
         let lines = [slow];
-        close(step(&inputs(0.008, &lines), &[vec![layer(30, 30, 0.)]]).served, 30. * lines[0].host.memory.unwrap().get() * 1e-9);
+        close(step(&inputs(0.008, &lines), &[vec![layer(30, 30, 0.)]]).served, 30. * lines[0].host.as_discrete().unwrap().memory.get() * 1e-9);
     }
 
     /// A unified ceiling: every read issued
@@ -288,8 +291,10 @@ mod tests {
     #[test]
     fn a_unified_ceiling_is_its_schedule_or_its_bytes_at_the_sustained_rate() {
         let mut record = ExpertLines::reference(1_900_544);
-        record.host.cpu = None;
-        record.host.memory = None;
+        record.host = magnitude_cost_model::HostLines::unified(
+            magnitude_cost_model::expert_lines::ZERO_RECORD_LINE,
+            record.host.record_bytes,
+        );
         let lines = vec![record; 40];
         let model = inputs(13.4e-3, &lines);
         let busy = vec![layer(8, 1, 1.); 38].into_iter().chain([layer(8, 0, 1.); 2]).collect::<Vec<_>>();

@@ -19,6 +19,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .step_profile import TOP, report
+
 EVENT_PREFIX = "magnitude-harness: event "
 U64_MAX = 18446744073709551615
 
@@ -952,7 +954,7 @@ def _format_tuning_and_fixes(
     return lines
 
 
-def render_job(label: str, job_dir: Path, log_path: Path | None) -> list[str]:
+def render_job(label: str, job_dir: Path, log_path: Path | None, top: int = TOP) -> list[str]:
     """Render the 100%-Additive Floor Waterfall for one `step` or `draft` job directory."""
     rpath = job_dir / "result.json"
     if not rpath.is_file():
@@ -963,28 +965,129 @@ def render_job(label: str, job_dir: Path, log_path: Path | None) -> list[str]:
     measurements = result_data.get("measurements") or {}
     if "drafting" in measurements:
         return _format_draft_waterfall(label, job_dir, result_data, tel, tuning)
-    if "speed" in measurements:
-        return _format_step_waterfall(label, job_dir, result_data, tel, tuning)
+    if "experiment" in measurements or "speed" in measurements:
+        try:
+            profile = report(label, measurements, top)
+        except (KeyError, ValueError, TypeError, AttributeError) as error:
+            return [f"{label} invalid step profile · {error}"]
+        if "experiment" in measurements or any("selection" in c["detail"] for c in measurements["speed"]):
+            return profile
+        # The historical breakdown normalizes attributed families to the measured busy interval.
+        return [*profile, *_format_step_waterfall(label, job_dir, result_data, tel, tuning)]
     return []
 
 
-def render_run(run_dir: Path) -> str:
-    """Render the 100%-Additive Floor Waterfall for every `step` or `draft` job in `run_dir`."""
+_FAILURE_MARKERS = ("internal load failure", "DispatchFailed", "panicked", "error:", "FAILED", "violated")
+_AB_JOB_RE = re.compile(r"^(base|candidate)-r(\d+)-")
+
+
+def _extract_failure_reason(log_path: Path) -> str:
+    """Extract the most specific failure line from a failed job's log."""
+    if not log_path.is_file():
+        return "no job log recorded"
+    lines = [
+        line.strip() for line in log_path.read_text(errors="replace").splitlines()
+        if line.strip() and not line.startswith("rig: ")
+    ]
+    for line in reversed(lines):
+        if any(marker in line for marker in _FAILURE_MARKERS):
+            return line.removeprefix("[stderr] ")
+    for line in reversed(lines):
+        if EVENT_PREFIX not in line:
+            return line.removeprefix("[stderr] ")
+    return "no failure detail in log"
+
+
+def _format_run_status(run_dir: Path, rig: dict[str, Any]) -> list[str]:
+    """Summarize partial/failed run status, per-side round outcomes, skipped jobs, and exact failure reasons."""
+    codes: dict[str, int] = rig.get("codes") or {}
+    skipped: dict[str, str] = rig.get("skipped") or {}
+    run_failed = rig.get("failed")
+
+    succeeded = [name for name, code in codes.items() if code == 0]
+    failed_jobs = [(name, code) for name, code in codes.items() if code != 0]
+    if not failed_jobs and not skipped and run_failed is None:
+        return []
+
+    status = "partial" if succeeded else "failed"
+    counts = [f"{len(succeeded)} succeeded", f"{len(failed_jobs)} failed"]
+    if skipped:
+        counts.append(f"{len(skipped)} skipped")
+    host = rig.get("host")
+    host_part = f" · {host}" if host else ""
+    lines = [f"=== RUN STATUS [{run_dir.name}] · {status} ({', '.join(counts)}){host_part} ==="]
+
+    # Per-side summary when this is an A/B run.
+    side_ok: dict[str, list[str]] = {"base": [], "candidate": []}
+    side_fail: dict[str, list[str]] = {"base": [], "candidate": []}
+    side_skip: dict[str, list[str]] = {"base": [], "candidate": []}
+    is_ab = False
+    for name, code in codes.items():
+        m = _AB_JOB_RE.match(name)
+        if m:
+            is_ab = True
+            side, rnd = m.group(1), f"r{m.group(2)}"
+            target_list = side_ok[side] if code == 0 else side_fail[side]
+            if rnd not in target_list:
+                target_list.append(rnd)
+    for name in skipped:
+        m = _AB_JOB_RE.match(name)
+        if m:
+            is_ab = True
+            side, rnd = m.group(1), f"r{m.group(2)}"
+            if rnd not in side_skip[side]:
+                side_skip[side].append(rnd)
+    if is_ab:
+        for side in ("base", "candidate"):
+            parts = [f"{len(side_ok[side])} succeeded" + (f" ({', '.join(side_ok[side])})" if side_ok[side] else "")]
+            if side_fail[side]:
+                parts.append(f"{len(side_fail[side])} failed ({', '.join(side_fail[side])})")
+            if side_skip[side]:
+                parts.append(f"{len(side_skip[side])} skipped ({', '.join(side_skip[side])})")
+            lines.append(f"  {side:<9}: {', '.join(parts)}")
+
+    if isinstance(run_failed, dict):
+        lines.append(f"  run failed in {run_failed.get('phase', '?')}: {run_failed.get('detail', '?')}")
+
+    # Group identical failures (code + exact reason) to keep repeated archived failures readable.
+    grouped_failures: list[tuple[list[str], int, str]] = []
+    for name, code in failed_jobs:
+        reason = _extract_failure_reason(run_dir / "logs" / f"job-{name}.log")
+        for names, gcode, greason in grouped_failures:
+            if gcode == code and greason == reason:
+                names.append(name)
+                break
+        else:
+            grouped_failures.append(([name], code, reason))
+    for names, code, reason in grouped_failures:
+        lines.append(f"  FAILED {', '.join(names)} (exit {code}): {reason}")
+
+    for name, reason in skipped.items():
+        lines.append(f"  SKIPPED {name}: {reason}")
+    return lines
+
+
+def render_run(run_dir: Path, *, top: int = TOP) -> str:
+    """Render the 100%-Additive Floor Waterfall for every `step` or `draft` job in `run_dir`,
+    preserving partial status and exact failure reasons when any job failed or was skipped."""
     run_dir = Path(run_dir)
     if (run_dir / "result.json").is_file():
         # Direct job directory passed.
         parent_log = run_dir.parent / "logs" / f"job-{run_dir.name}.log"
-        lines = render_job(run_dir.name, run_dir, parent_log if parent_log.is_file() else None)
+        lines = render_job(run_dir.name, run_dir, parent_log if parent_log.is_file() else None, top)
         return "\n".join(lines)
 
     # Discover job directories in canonical order (from rig.json codes if present, else sorted subdirs).
     job_names: list[str] = []
+    rig_data: dict[str, Any] | None = None
     rig_json = run_dir / "rig.json"
     if rig_json.is_file():
         try:
-            codes = json.loads(rig_json.read_text()).get("codes") or {}
+            rig_data = json.loads(rig_json.read_text())
+            codes = rig_data.get("codes") or {}
             job_names = [name for name, code in codes.items() if code == 0]
         except json.JSONDecodeError:
+            rig_data = None
             job_names = []
     if not job_names:
         job_names = sorted(
@@ -993,12 +1096,16 @@ def render_run(run_dir: Path) -> str:
         )
 
     blocks: list[str] = []
+    if rig_data is not None:
+        status_lines = _format_run_status(run_dir, rig_data)
+        if status_lines:
+            blocks.append("\n".join(status_lines))
     for name in job_names:
         job_dir = run_dir / name
         if not (job_dir / "result.json").is_file():
             continue
         log_path = run_dir / "logs" / f"job-{name}.log"
-        lines = render_job(name, job_dir, log_path if log_path.is_file() else None)
+        lines = render_job(name, job_dir, log_path if log_path.is_file() else None, top)
         if lines:
             blocks.append("\n".join(lines))
     return "\n\n".join(blocks)

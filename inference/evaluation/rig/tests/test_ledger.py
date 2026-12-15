@@ -248,7 +248,7 @@ def test_materialize_reusing_output_copies_matching_provenance(tmp_path):
 
     rig = agent.Rig(str(tmp_path))
     output = tmp_path / "outputs" / "tree-build"
-    output.mkdir(parents=True)
+    (output / "src").mkdir(parents=True)
 
     def make_checkout(name: str, exe_name: str, digest: str):
         checkout = tmp_path / "checkouts" / name
@@ -262,31 +262,27 @@ def test_materialize_reusing_output_copies_matching_provenance(tmp_path):
         manifest.write_text("[package]\nname = 'magnitude-service-server'\n")
         proven = tmp_path / f"provenance-{name}.json"
         proven.write_text(json.dumps({
+            "status": "verified",
             "kept": [],
-            "executables": [{"path": str(exe), "environment": {}, "sources_digest": digest}],
+            "executables": [{"path": str(exe), "status": "verified", "environment": {}, "sources_digest": digest}],
         }))
         return checkout, exe, manifest, proven
 
     _, exe_a, manifest_a, proven_a = make_checkout("slot-a", "magnitude_service_server-22a812f04e6a7244", "a" * 64)
     _, exe_b, manifest_b, proven_b = make_checkout("slot-b", "magnitude_service_server-8f04a62ff35448ef", "b" * 64)
 
-    runner_a = object.__new__(agent.Runner)
-    runner_a.rig = rig
-    runner_a.outputs = {"source": str(output)}
-    runner_a.checkouts = {"source": "slot-a"}
-    runner_a.tests = [(str(exe_a), str(manifest_a), "magnitude_service_server", "lib")]
-    runner_a.scripts = {}
-    runner_a.build_scripts = {}
-    assert runner_a.materialize("source", str(proven_a)) == 1
-    assert (output / agent.OUTPUT_PROVENANCE).exists()
+    def materialize(slot, exe, manifest, proof):
+        runner = object.__new__(agent.Runner)
+        runner.rig = rig
+        runner.outputs = {"source": str(output)}
+        runner.checkouts = {"source": slot}
+        runner.required = {"source": ()}  # Test binaries are discovered from Cargo messages.
+        runner.tests = [(str(exe), str(manifest), "magnitude_service_server", "lib")]
+        return runner.materialize("source", str(proof))
 
-    runner_b = object.__new__(agent.Runner)
-    runner_b.rig = rig
-    runner_b.outputs = {"source": str(output)}
-    runner_b.checkouts = {"source": "slot-b"}
-    runner_b.tests = [(str(exe_b), str(manifest_b), "magnitude_service_server", "lib")]
-    runner_b.scripts = {}
-    runner_b.build_scripts = {}
-    assert runner_b.materialize("source", str(proven_b)) == 0
+    assert materialize("slot-a", exe_a, manifest_a, proven_a) == 1
+    assert (output / agent.OUTPUT_PROVENANCE).exists()
+    assert materialize("slot-b", exe_b, manifest_b, proven_b) == 0
+    assert proven_b.read_bytes() == (output / agent.OUTPUT_PROVENANCE).read_bytes()
     adopted = json.loads(proven_b.read_text())
     assert [os.path.basename(e["path"]) for e in adopted["executables"]] == ["magnitude_service_server-22a812f04e6a7244"]

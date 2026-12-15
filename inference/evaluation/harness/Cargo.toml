@@ -21,11 +21,8 @@ path = "src/bin/magnitude_render.rs"
 
 [features]
 default = ["dev-tools"]
-# The engine's development tuning tools (pins, routing replay, machine-line
-# probes and the survey), which only `magnitude-harness` enables; a served
-# engine and `magnitude-render` build without them.
+# Harness-only routing and machine measurements.
 dev-tools = [
-    "magnitude-engine/tuning-survey",
     "magnitude-engine/expert-routing",
     "magnitude-engine/machine-line",
 ]

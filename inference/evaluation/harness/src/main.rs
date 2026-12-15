@@ -13,27 +13,16 @@
 //!   `logits.json`), judged by `magnitude-references kl` (`kl`).
 //! - `draft`: the catalog drafter's proposals at anchors in the scored spans
 //!   (`draft.jsonl`, `draft`).
-//! - `prepare`: the model's Prepare alone (its tuning search, publishing
-//!   records), imported nowhere: with `--tuning-survey`, the time of every
-//!   configuration of the surveyed entries at the model's points, from the
-//!   model's headers alone (a catalog header export opens as the model with
-//!   zero weights) (`kernel`).
-//! - `memory`: one load's host memory against its charge (`memory`).
+//! - `prepare`: form the executable set without loading weights for serving.
+//! - `memory`: one load's host memory against its charge.
 //!
-//! Every engine subcommand takes the development tuning tools
-//! ([`development`]): pins and the survey.
-//!
-//! Every request is rendered with `--request-options`, the request fields the
-//! serving benchmark sends (reasoning disabled by default), recorded in each
-//! rendered lane. Every load is the engine's sequence: the load, in this
-//! process, which never searches; and, when it finds tuning units without a
-//! stored record, first the model's Prepare in a worker process of this
-//! executable, which searches them and exits. Each appends its tuning trace
-//! to `tuning.jsonl`.
+//! Every optimized engine run writes per-rank compiler formation records to tuning.jsonl.
+//! A supplied artifact reference is compared before accepting a result.
 
 #![cfg_attr(test, allow(clippy::disallowed_methods, reason = "tests start threads of their own; the code they test starts its threads through seismic-threads"))]
 
 mod bar;
+mod challenge;
 mod development;
 mod draft;
 mod engine;
@@ -72,14 +61,11 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// The engine's worker over standard streams: what the harness starts
-    /// itself as for a model's Prepare, when a load finds tuning records
-    /// missing.
+    /// Compare two admitted realizations of the same stateless entry.
+    Challenge(challenge::Options),
+    /// Preparation worker over standard streams.
     #[command(hide = true, name = engine::WORKER_COMMAND)]
-    Worker {
-        #[command(flatten)]
-        survey: development::SurveyArgs,
-    },
+    Worker,
     /// Render every template's lanes, sized to its context, to the exact
     /// tokens the engine serves.
     Render {
@@ -92,9 +78,19 @@ enum Command {
         run: RunArgs,
         #[command(flatten)]
         engine: EngineArgs,
+        /// Time one plain resident shape on an explicit device with private
+        /// feasible programs. Synchronized steps only. No tuning, optimized
+        /// performance claim, serving authority or numerical qualification.
+        #[arg(long, conflicts_with_all = [
+            "cache_dir", "tuning_budget", "fresh_tuning", "tuning_record", "tuning_replay",
+            "tuning_defaults", "tuning_select", "weight_cap", "device_room",
+            "resident_decode", "untimed", "record_routes",
+        ])]
+        feasible_experiment: bool,
         /// Sequences prefilled or decoded together: lanes 0 … C − 1 of each
         /// template.
-        #[arg(long, value_delimiter = ',', default_value = "1,4", value_parser = positive)]
+        #[arg(long, value_delimiter = ',', default_value = "1,4",
+            default_value_if("feasible_experiment", "true", "1"), value_parser = positive)]
         concurrency: Vec<usize>,
         /// Decode steps before measuring.
         #[arg(long, default_value_t = 16)]
@@ -102,20 +98,22 @@ enum Command {
         /// Measured decode steps, at least two.
         #[arg(long, default_value_t = 32, value_parser = at_least_two)]
         steps: usize,
-        /// Decode steps whose device time is attributed by entry, each launch
-        /// timed alone (a diagnostic).
-        #[arg(long, default_value_t = 0)]
+        /// Decode prefix steps replayed launch by launch after timing.
+        /// Counts beyond the window repeat from the prompt. At least one is
+        /// required for timed cells. Zero is reserved for untimed counts.
+        #[arg(long, default_value_t = 3)]
         attribution_steps: usize,
-        /// One further prefill sample whose device time is attributed by
-        /// entry, each launch timed alone (a diagnostic).
+        /// Request a separate per-launch prefill sample. Always enabled
+        /// with decode attribution, including feasible experiments.
         #[arg(long)]
         prefill_attribution: bool,
         /// Prefill samples, the first of them cold and at least one warm.
         #[arg(long, default_value_t = 4, value_parser = at_least_two)]
         prefill_samples: usize,
         /// Queue each decode step's successor before it completes, as served.
-        #[arg(long, default_value = "on", value_parser = on_off, action = clap::ArgAction::Set)]
-        lookahead: bool,
+        /// Defaults to on for standard timing and off for feasible experiments.
+        #[arg(long, value_parser = on_off, action = clap::ArgAction::Set)]
+        lookahead: Option<bool>,
         /// A resident load's `time` result on this host, whose decode at each
         /// context and concurrency is the resident step a streamed load's
         /// decode is priced on (`assessment::cost`).
@@ -204,6 +202,12 @@ enum Command {
         run: RunArgs,
         #[command(flatten)]
         engine: EngineArgs,
+        /// Uncached numerical evidence only, without performance or tuning output.
+        #[arg(long, conflicts_with_all = [
+            "cache_dir", "tuning_budget", "fresh_tuning", "tuning_record", "tuning_replay",
+            "tuning_defaults", "tuning_select", "passes", "weight_cap", "device_room",
+        ])]
+        numerical_qualification: bool,
         /// Lanes decoded together.
         #[arg(long, default_value_t = 8, value_parser = positive)]
         batch: usize,
@@ -221,13 +225,13 @@ enum Command {
         #[arg(long, value_name = "WINDOWS,STEPS", value_parser = sample)]
         sample: Option<logits::Sample>,
     },
-    /// The model's Prepare alone: its tuning search, nothing imported.
+    /// Prewarm compiler-selected programs without serving requests.
     Prepare {
         #[command(flatten)]
         run: RunArgs,
         #[command(flatten)]
         engine: EngineArgs,
-        /// Fail when a unit's default configuration spills on this device,
+        /// Fail when a selected kernel shows register pressure on this device,
         /// listing each spilling launch.
         #[arg(long)]
         check_default_spills: bool,
@@ -277,10 +281,10 @@ struct EngineArgs {
     /// Explicitly approved complete numerical computations (JSON).
     #[arg(long, value_name = "FILE")]
     numerical_profile: Option<PathBuf>,
-    /// Seconds the first load of a model spends tuning.
+    /// Time budget for optional program preparation.
     #[arg(long, value_name = "SECONDS", default_value_t = Seconds(STANDARD_TUNING_BUDGET), value_parser = positive_seconds)]
     tuning_budget: Seconds,
-    /// Tune the run's first load afresh, ignoring stored tuning results.
+    /// Request preparation on the first load even if previously completed.
     #[arg(long)]
     fresh_tuning: bool,
     /// A ceiling on every weight byte a load holds, its host tier's among
@@ -294,8 +298,6 @@ struct EngineArgs {
     device_room: Option<u64>,
     #[command(flatten)]
     pin: development::PinArgs,
-    #[command(flatten)]
-    survey: development::SurveyArgs,
 }
 
 impl EngineArgs {
@@ -371,55 +373,31 @@ fn start() {
 }
 
 /// The engine options of a run whose tuning trace is in `inputs`' run
-/// directory, with the development tools installed.
+/// directory.
 fn engine_options(
     engine: &EngineArgs,
     inputs: &Inputs,
-) -> Result<(EngineOptions, Development), String> {
+) -> Result<EngineOptions, String> {
     let budget = engine.tuning_budget.0;
     let numerical_profile = engine.numerical_profile.as_deref().map(magnitude_executor::NumericalProfile::read).transpose()?;
-    // A survey measures: it is installed in the worker process that runs a
-    // model's Prepare, never here, where the model is loaded.
-    let worker_arguments = engine.survey.worker_arguments();
-    let development = Development {
-        pin: development::Pin::install(&engine.pin, &inputs.run.path("selection.json"))?,
-        survey: engine.survey.clone(),
-    };
-    Ok((
-        EngineOptions {
-            cache_dir: engine.cache_dir.clone(),
-            device: engine
-                .device
-                .parse()
-                .map_err(|error| format!("--device: {error}"))?,
-            kv_codec: engine
-                .kv_codec
-                .as_deref()
-                .map(str::parse)
-                .transpose()
-                .map_err(|error| format!("--kv-codec: {error}"))?,
-            numerical_profile,
-            weight_bound: engine.weight_bound(),
-            budget,
-            fresh: Cell::new(engine.fresh_tuning),
-            tuning_trace: inputs.run.path(tuning::TRACE),
-            worker_arguments,
-        },
-        development,
-    ))
-}
-
-/// The installed development tools, finished after the run.
-struct Development {
-    pin: development::Pin,
-    survey: development::SurveyArgs,
-}
-
-impl Development {
-    fn finish(self) -> Result<(), String> {
-        self.pin.finish()?;
-        self.survey.report()
-    }
+    Ok(EngineOptions {
+        cache_dir: engine.cache_dir.clone(),
+        device: engine
+            .device
+            .parse()
+            .map_err(|error| format!("--device: {error}"))?,
+        kv_codec: engine
+            .kv_codec
+            .as_deref()
+            .map(str::parse)
+            .transpose()
+            .map_err(|error| format!("--kv-codec: {error}"))?,
+        numerical_profile,
+        weight_bound: engine.weight_bound(),
+        budget,
+        fresh: Cell::new(engine.fresh_tuning),
+        tuning_trace: inputs.run.path(tuning::TRACE),
+    })
 }
 
 /// The measurements every engine run records: its tuning, and the trace
@@ -430,10 +408,20 @@ fn tuned(
 ) -> Result<(Map<String, Value>, Map<String, Value>, tuning::Trace), String> {
     let trace = tuning::Trace::read(&options.tuning_trace)?;
     let mut measurements = Map::new();
-    measurements.insert("tuning".into(), trace.measurement(options.budget.as_secs_f64(), engine.fresh_tuning)?);
+    engine.pin.check(&trace, &options.tuning_trace.with_file_name("selection.json"))?;
+    measurements.insert("tuning".into(), trace.measurement(options.budget.as_secs_f64(), engine.fresh_tuning));
     let mut traces = Map::new();
     traces.insert("tuning".into(), json!(tuning::TRACE));
     Ok((measurements, traces, trace))
+}
+
+// The untimed gate records routing counts only. Every timed result has
+// both phases, regardless of which CLI launched the harness.
+fn attribute_prefill(steps: usize, requested: bool, untimed: bool) -> Result<bool, String> {
+    if steps == 0 && !untimed {
+        return Err("timed cells require --attribution-steps greater than zero".into());
+    }
+    Ok(requested || steps > 0)
 }
 
 fn run(command: Command) -> Result<(), String> {
@@ -441,20 +429,19 @@ fn run(command: Command) -> Result<(), String> {
     // finished) print as a run takes them. The memory instrument reads each streamed
     // step's reads from the worker; elsewhere a step's reads are its result's.
     memory::print_events(match command {
-        Command::Worker { .. } => memory::Scope::Steps,
+        Command::Worker => memory::Scope::Steps,
         _ => memory::Scope::Decisions,
     })?;
     match command {
-        Command::Worker { survey } => {
+        Command::Worker => {
             use magnitude_engine::worker::{
                 WorkerExit, serve_worker, transport::worker_process_transport,
             };
-            survey.install()?;
             let transport = worker_process_transport()
                 .map_err(|error| format!("opening worker transport: {error}"))?;
             let served = serve_worker(transport);
             let code = match &served.exit {
-                WorkerExit::Prepared | WorkerExit::Shutdown => 0,
+                WorkerExit::Prepared | WorkerExit::Unprepared | WorkerExit::Shutdown => 0,
                 exit => {
                     eprintln!("magnitude-harness: worker ended: {exit:?}");
                     1
@@ -463,9 +450,11 @@ fn run(command: Command) -> Result<(), String> {
             served.end_process(code)
         }
         Command::Render { run } => run_render(&run),
+        Command::Challenge(options) => challenge::run(options),
         Command::Time {
             run,
             engine,
+            feasible_experiment,
             concurrency,
             warm,
             steps,
@@ -478,8 +467,18 @@ fn run(command: Command) -> Result<(), String> {
             decode_modes,
             record_routes,
         } => {
-            let inputs = Inputs::read(&run, "harness.time")?;
-            let (options, development) = engine_options(&engine, &inputs)?;
+            let prefill_attribution = attribute_prefill(attribution_steps, prefill_attribution, untimed)?;
+            let lookahead = lookahead.unwrap_or(!feasible_experiment);
+            let (tool, timing) = if feasible_experiment {
+                if engine.device == "auto" || concurrency.len() != 1 || decode_modes != [time::DecodeMode::Plain] || lookahead {
+                    return Err("--feasible-experiment requires an explicit device, one concurrency, plain decode and --lookahead off".into());
+                }
+                ("harness.time.step_experiment", engine::Timing::FeasibleExperiment)
+            } else {
+                ("harness.time", engine::Timing::Standard)
+            };
+            let inputs = Inputs::read(&run, tool)?;
+            let options = engine_options(&engine, &inputs)?;
             let host = host(&inputs.artifacts)?;
             let renderer = Renderer::new(
                 &host,
@@ -492,6 +491,7 @@ fn run(command: Command) -> Result<(), String> {
                 &renderer,
                 &options,
                 &time::TimeOptions {
+                    timing,
                     concurrency,
                     warm,
                     steps,
@@ -505,8 +505,19 @@ fn run(command: Command) -> Result<(), String> {
                     routes: record_routes.then(|| inputs.run.path("routes")),
                 },
             )?;
-            development.finish()?;
             let digest = inputs.write_rendered(&timed.rendered)?;
+            if let Some(plan) = timed.experiment_plan {
+                let experiment = json!({
+                    "objective": "feasible_step_experiment",
+                    "plan": plan,
+                    "load": timed.load,
+                    "cells": timed.speed,
+                });
+                return inputs.finish(
+                    digest, Some(timed.devices),
+                    Map::from_iter([("experiment".into(), experiment)]), Map::new(),
+                );
+            }
             let (mut measurements, traces, _) = tuned(&engine, &options)?;
             measurements.insert("speed".into(), Value::from(timed.speed));
             measurements.insert("load".into(), timed.load);
@@ -527,7 +538,7 @@ fn run(command: Command) -> Result<(), String> {
                 .max()
                 .expect("a run reads at least one template");
             let digest = inputs.write_rendered(&rendered)?;
-            let (options, development) = engine_options(&engine, &inputs)?;
+            let options = engine_options(&engine, &inputs)?;
             let load = engine::Load {
                 method: magnitude_engine::options::ModelMethod::Plain,
                 proposals: None,
@@ -544,13 +555,12 @@ fn run(command: Command) -> Result<(), String> {
                 engine::probe(&inputs.artifacts.artifacts, &options, &load)?;
             }
             engine::prepare(&inputs.artifacts.artifacts, &options, &load)?;
-            development.finish()?;
             let (measurements, traces, trace) = tuned(&engine, &options)?;
             inputs.finish(digest, None, measurements, traces)?;
             if check_default_spills {
                 let spills = trace.default_spills()?;
                 if !spills.is_empty() {
-                    return Err(format!("default configurations spill:\n{}", spills.join("\n")));
+                    return Err(format!("compiler-selected launches at risk of spilling:\n{}", spills.join("\n")));
                 }
             }
             Ok(())
@@ -562,15 +572,18 @@ fn run(command: Command) -> Result<(), String> {
             verify_width,
             passes,
             sample,
+            numerical_qualification,
         } => {
-            let inputs = Inputs::read(&run, "harness.logits")?;
+            let tool = if numerical_qualification { "harness.logits.numerical_qualification" } else { "harness.logits" };
+            let inputs = Inputs::read(&run, tool)?;
             let rendered = inputs.render()?;
             let digest = inputs.write_rendered(&rendered)?;
-            let (options, development) = engine_options(&engine, &inputs)?;
+            let options = engine_options(&engine, &inputs)?;
             let device = logits::run(
                 &inputs.artifacts.artifacts,
                 &options,
                 &logits::LogitsOptions {
+                    numerical_qualification,
                     batch,
                     verify_width,
                     passes,
@@ -580,7 +593,11 @@ fn run(command: Command) -> Result<(), String> {
                 &digest,
                 &inputs.run.path("logits"),
             )?;
-            development.finish()?;
+            if numerical_qualification {
+                let mut traces = Map::new();
+                traces.insert("numerical_qualification".into(), json!("logits.json"));
+                return inputs.finish(digest, Some(vec![device]), Map::new(), traces);
+            }
             let (measurements, traces, _) = tuned(&engine, &options)?;
             inputs.finish(digest, Some(vec![device]), measurements, traces)
         }
@@ -624,7 +641,7 @@ fn run(command: Command) -> Result<(), String> {
             let inputs = Inputs::read(&run, "harness.draft")?;
             let rendered = inputs.render()?;
             let digest = inputs.write_rendered(&rendered)?;
-            let (options, development) = engine_options(&engine, &inputs)?;
+            let options = engine_options(&engine, &inputs)?;
             let (drafting, device) = draft::run(
                 &inputs.artifacts.artifacts,
                 &options,
@@ -637,7 +654,6 @@ fn run(command: Command) -> Result<(), String> {
                 &rendered,
                 &inputs.run.path("draft.jsonl"),
             )?;
-            development.finish()?;
             let (mut measurements, traces, _) = tuned(&engine, &options)?;
             measurements.insert("drafting".into(), drafting);
             inputs.finish(digest, Some(vec![device]), measurements, traces)
@@ -649,12 +665,46 @@ fn run(command: Command) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn timed_cells_require_launch_attribution() {
+        for flags in [&[][..], &["--feasible-experiment", "--device", "cuda"]] {
+            let command = Cli::try_parse_from(["harness", "time", "--artifacts", "a",
+                "--template", "t", "--output", "o"].into_iter().chain(flags.iter().copied()))
+                .unwrap().command;
+            let Command::Time { attribution_steps, prefill_attribution, untimed, .. } = command else {
+                unreachable!()
+            };
+            assert_eq!(attribution_steps, 3);
+            assert!(attribute_prefill(attribution_steps, prefill_attribution, untimed).unwrap());
+            assert!(attribute_prefill(0, true, untimed).is_err());
+        }
+        assert!(!attribute_prefill(0, false, true).unwrap());
+    }
+
+    #[test]
+    fn feasible_experiment_is_disjoint_from_serving_and_qualification() {
+        let parse = |command, extra: &[&str]| {
+            Cli::try_parse_from(["harness", command, "--artifacts", "a", "--template", "t",
+                "--output", "o", "--feasible-experiment", "--device", "cuda",
+                "--concurrency", "1"].into_iter().chain(extra.iter().copied()))
+        };
+        parse("time", &["--lookahead", "off"]).unwrap();
+        for flags in [
+            &["--untimed"][..], &["--cache-dir", "d"], &["--resident-decode", "r"],
+            &["--weight-cap", "300"], &["--tuning-defaults"], &["--tuning-record", "f"],
+            &["--numerical-qualification"], &["--record-routes"],
+        ] {
+            assert!(parse("time", flags).is_err(), "{flags:?}");
+        }
+        assert!(parse("logits", &[]).is_err());
+    }
+
     /// One `time` invocation alternates its decode cells' modes in the
     /// order given, in one loaded process.
     #[test]
     fn a_time_run_takes_its_decode_modes_in_order() {
         let parsed = |modes: &[&str]| {
-            let arguments = ["magnitude-harness", "time", "--artifacts", "a.json", "--fixtures", "f.jsonl", "--output", "out"];
+            let arguments = ["magnitude-harness", "time", "--artifacts", "a.json", "--template", "f.json", "--output", "out"];
             match Cli::try_parse_from(arguments.iter().chain(modes)).expect("the arguments parse").command {
                 Command::Time { decode_modes, .. } => decode_modes,
                 _ => unreachable!("a time command"),
@@ -663,6 +713,31 @@ mod tests {
         use time::DecodeMode::{Plain, TwoRow};
         assert_eq!(parsed(&[]), [Plain]);
         assert_eq!(parsed(&["--decode-modes", "plain,two-row,two-row,plain"]), [Plain, TwoRow, TwoRow, Plain]);
-        assert!(Cli::try_parse_from(["magnitude-harness", "time", "--artifacts", "a", "--fixtures", "f", "--output", "o", "--decode-modes", "three-row"]).is_err());
+        assert!(Cli::try_parse_from(["magnitude-harness", "time", "--artifacts", "a", "--template", "f", "--output", "o", "--decode-modes", "three-row"]).is_err());
+    }
+}
+
+#[cfg(test)]
+mod qualification_tests {
+    use super::*;
+
+    #[test]
+    fn numerical_qualification_only_accepts_untuned_logits() {
+        let parse = |command, extra: &[&str]| {
+            Cli::try_parse_from(["harness", command, "--artifacts", "a", "--template", "t",
+                "--output", "o", "--numerical-qualification"].into_iter().chain(extra.iter().copied()))
+        };
+        parse("logits", &["--verify-width", "2", "--batch", "1"]).unwrap();
+        parse("logits", &["--residual-prefix", "1"]).unwrap();
+        assert!(parse("logits", &["--residual-prefix", "0"]).is_err());
+        assert!(parse("logits", &["--residual-prefix", "1", "--verify-width", "2"]).is_err());
+        for args in [
+            &["--cache-dir", "cache"][..], &["--tuning-budget", "1"], &["--fresh-tuning"],
+            &["--tuning-select", "trace"], &["--tuning-defaults"], &["--tuning-record", "out"],
+            &["--tuning-replay", "in"], &["--passes", "2"], &["--weight-cap", "128"],
+        ] {
+            assert!(parse("logits", args).is_err(), "{args:?}");
+        }
+        assert!(parse("time", &[]).is_err());
     }
 }

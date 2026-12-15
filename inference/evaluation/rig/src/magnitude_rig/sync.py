@@ -17,6 +17,7 @@ of KB/s), and both are rsync, so either resumes, file by file, what an earlier a
 
 import os
 import resource
+import stat
 import subprocess
 import tempfile
 from pathlib import Path
@@ -37,12 +38,18 @@ def manifest(tree: Path) -> list[str]:
         ["git", "-C", str(tree), "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
         capture_output=True,
         check=True,
-    ).stdout.decode()
+    ).stdout
     paths = []
-    for path in dict.fromkeys(listed.split("\0")):
+    for path in dict.fromkeys(os.fsdecode(listed).split("\0")):
         if not path or not mirrored(path):
             continue
-        if os.path.lexists(tree / path):  # unstaged deletions are still listed by git
+        # Git still lists an unstaged deletion, including a file replaced
+        # by a directory. A symlink, even to a directory, is itself an input.
+        try:
+            mode = (tree / path).lstat().st_mode
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        if not stat.S_ISDIR(mode):
             paths.append(path)
     return paths
 
@@ -101,8 +108,25 @@ def copy(paths: list[str], tree: Path, destination: str, *, alike: str | None = 
     if remote is not None and not (remote.local or remote.windows):
         options += (f"--rsync-path=ulimit -Sn {descriptors} 2>/dev/null; exec rsync",)
     target = destination if remote is None else remote.place(destination)
-    with tempfile.NamedTemporaryFile("w", suffix=".files") as listing:
-        listing.write("\n".join(paths) + "\n")
+    # Keep ordinary manifests on the default protocol. In particular, a GNU
+    # receiver rejects nested files sent without their parent entries.
+    separator = b"\n"
+    if any("\n" in path or "\r" in path for path in paths):
+        options += ("--from0",)
+        separator = b"\0"
+    if any(p.is_symlink() and not p.exists() for p in (tree / path for path in paths)):
+        # openrsync stats the target of dangling links when inferring parents.
+        # Supply all parent entries explicitly when disabling that inference.
+        options += ("--no-implied-dirs",)
+        parents = {p for path in paths for p in Path(path).parents if p.parts}
+        # A trailing slash would include unlisted children.
+        paths = [str(p) for p in sorted(parents)] + paths
+    with tempfile.NamedTemporaryFile(suffix=".files") as listing:
+        for path in paths:
+            # Even with --from0, openrsync treats leading # and ; as comments.
+            if path.startswith(("#", ";")):
+                path = "./" + path
+            listing.write(os.fsencode(path) + separator)
         listing.flush()
         _rsync(CONTENT + options, [f"--files-from={listing.name}", f"{tree}/", f"{target}/"], remote, descriptors)
 

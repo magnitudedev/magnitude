@@ -58,9 +58,10 @@ def test_a_run_builds_in_its_checkout_runs_recorded_and_fetches(rig):
     assert staged["tree"] == str(tmp_path / "test-worktree") and staged["commit"] == "c" * 40
     checkout = tmp_path / outcome.host / "checkouts" / "slot-0"
     assert (checkout / "target" / "built").exists() and (checkout / "src" / "data.txt").exists()
-    # The job read the build's output, not the checkout, and the output went with the run.
+    # The job read the build's output, not the checkout, and the verified output persists for reuse.
     output = Path((outcome.results / "job" / "result.txt").read_text()).parent
-    assert output.parent == tmp_path / outcome.host / "outputs" and not output.exists()
+    assert output.parent == tmp_path / outcome.host / "outputs" and output.exists()
+    assert (output / agent.OUTPUT_DONE).exists() and (output / agent.OUTPUT_PROVENANCE).exists()
     assert (outcome.results / "job" / "host.json").exists()  # recorded with the host's facts
     assert "the source" in (outcome.results / "logs" / "job-job.log").read_text()
     record = json.loads((outcome.results / "rig.json").read_text())
@@ -82,7 +83,7 @@ def test_a_run_builds_in_the_checkout_nearest_its_source(rig):
     for _ in range(2):
         engine.execute(request(source, jobs=[("job", show)], host="alpha"), engine.new_run_id("test"), hosts=hosts,
                        announce=lines.append)
-    assert "target: checkout slot-0, last built from this source · room " in lines[1]
+    assert "target: cached output " in lines[1] and "(reuses verified build) · room " in lines[1]
     (source.directory / "data.txt").write_text("another source\n")
     other = dataclasses.replace(source, key="other-checkout")
     outcome = engine.execute(request(other, jobs=[("job", show)], host="alpha"), engine.new_run_id("test"),
@@ -1269,7 +1270,7 @@ def test_a_run_whose_checkouts_cannot_grow_fails_before_it_builds(rig):
     assert not built.exists()
 
 
-def test_a_run_writes_its_report_when_asked(rig):
+def test_a_run_writes_its_report_when_asked(rig, monkeypatch):
     """Asked while its job runs, once the caller has seen the job's output, the run reports it;
     the job ends only once that report is written."""
     hosts, source, tmp_path = rig
@@ -1278,20 +1279,44 @@ def test_a_run_writes_its_report_when_asked(rig):
     run_id = engine.new_run_id("test")
     report = store.results() / run_id / engine.REPORT
 
+    probes = []
+    sampling = threading.Event()
+    release = threading.Event()
+
+    def device_facts(self):
+        probes.append(self.run_id)
+        sampling.set()
+        assert release.wait(timeout=10)
+        return "sampled"
+
+    monkeypatch.setattr(engine.Run, "device_facts", device_facts)
+
     def ask():
-        # Asked once the job runs (its log is the caller's: its SIGUSR1 handler is in place),
-        # and again until a report holds the job's output, which the caller sees on its own
-        # time; the job waits, so every report is written while it runs.
-        while not (store.results() / run_id / "logs" / "job-job.log").exists():
-            time.sleep(0.05)
-        while not (report.exists() and "'working'" in report.read_text()):
+        # The job flushes before waiting. Exercise overlapping requests while
+        # the single sample is outstanding, then let the job observe publication.
+        deadline = time.monotonic() + 15
+        log = store.results() / run_id / "logs" / "job-job.log"
+        try:
+            while not (log.exists() and "working" in log.read_text()):
+                if time.monotonic() >= deadline:
+                    return
+                time.sleep(0.05)
             os.kill(os.getpid(), signal.SIGUSR1)
-            time.sleep(0.1)
-        go.touch()
+            if sampling.wait(timeout=5):
+                for _ in range(5):
+                    os.kill(os.getpid(), signal.SIGUSR1)
+                    time.sleep(0.02)
+            release.set()
+            while not report.exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+        finally:
+            release.set()
+            go.touch()
 
     threading.Thread(target=ask, daemon=True).start()
     engine.execute(request(source, jobs=[("job", job)], estimate=2.0), run_id, hosts=hosts, announce=lambda line: None)
     text = report.read_text()
+    assert probes == [run_id] and "sampled" in text
     assert "estimate 2s" in text and "phases:" in text and "job-job" in text
     assert "'working'" in text and "mrig stop" in text
 
@@ -1331,6 +1356,12 @@ def _fake_run(tmp_path, seconds: float):
     directory.mkdir()
     with open(directory / engine.TRANSCRIPT, "w") as transcript:
         child = subprocess.Popen([PY, "-c", FAKE_RUN, str(directory), str(seconds)], stdout=transcript)
+    # The first follow can be an immediate overrun. The fake caller must
+    # install its report handler before that first signal.
+    deadline = time.monotonic() + 5
+    while not (directory / engine.TRANSCRIPT).stat().st_size:
+        assert child.poll() is None and time.monotonic() < deadline
+        time.sleep(0.01)
     return directory, child
 
 
@@ -1646,6 +1677,59 @@ def test_placement_prefers_idle_warm_and_closest_ancestor_over_cold(monkeypatch)
     assert rank([cold_slow, busy_warm, cold_fast]) == ["cold-fast", "busy-warm", "cold-slow"]
 
 
+@pytest.mark.parametrize(("arguments", "profile"), [
+    (("test", "--no-run"), "TEST"),
+    (("build",), "DEV"),
+    (("check", "--profile=dev"), "DEV"),
+    (("clippy", "--all-targets"), "DEV"),
+    (("test", "--profile", "dev"), "DEV"),
+    (("test", "--release"), None),
+    (("build", "-vr"), None),
+    (("test", "--profile=bench"), None),
+    (("check", "--profile", "custom"), None),
+    (("bench",), None),
+])
+def test_incremental_policy_and_provenance_for_checkout_builds(arguments, profile, monkeypatch):
+    monkeypatch.setenv("CARGO_INCREMENTAL", "1")
+    monkeypatch.setenv("CARGO_BUILD_INCREMENTAL", "1")
+    step = engine.Step("compile", ("cargo", *arguments))
+    remote = types.SimpleNamespace(root="/root", models="/models", env={})
+    plan = engine.Plan(None, engine.Work(()), remote, "run", {}, ())
+    tokens = {"target": "/target", "checkout": "/checkout", "venv": "/venv"}
+    declared = plan.environment(step, tokens, build=True)
+    env = agent._child_env({"build_side": "source", "env": declared})
+    assert env[engine.COMPILER] == env[engine.OUTER_COMPILER] == f"/checkout/{engine.WRAPPER}"
+    assert "CARGO_INCREMENTAL" not in agent._child_env({"env": plan.environment(step, tokens)})
+    assert declared["MAGNITUDE_SOURCE_ROOT"] == "/checkout/src"
+    if profile:
+        assert env[f"CARGO_PROFILE_{profile}_INCREMENTAL"] == "true"
+        assert "CARGO_INCREMENTAL" not in env and "CARGO_BUILD_INCREMENTAL" not in env
+    else:
+        assert "CARGO_INCREMENTAL" not in env
+        assert not any(name.startswith("CARGO_PROFILE_") and name.endswith("_INCREMENTAL") for name in env)
+
+
+def test_incremental_build_key_tracks_effective_profile_and_explicit_overrides():
+    step = engine.Step("compile", ("cargo", "test", "--no-run"))
+    key = "CARGO_PROFILE_TEST_INCREMENTAL"
+    remote = types.SimpleNamespace(root="/root", models="/models", env={})
+    plan = engine.Plan(None, engine.Work(()), remote, "run", {}, ())
+    tokens = {"target": "/target", "checkout": "/checkout", "venv": "/venv"}
+
+    def build_key(s):
+        return engine.build_key(plan.work, engine.Side("source", None, (s,)), remote.env)
+
+    default = build_key(step)
+    assert default == build_key(dataclasses.replace(step, env=((key, "true"),)))
+    disabled = dataclasses.replace(step, env=((key, "false"),))
+    assert plan.environment(disabled, tokens, build=True)[key] == "false"
+    assert default != build_key(disabled)
+    remote.env["CARGO_INCREMENTAL"] = "0"
+    assert default != build_key(step)
+    declared = plan.environment(step, tokens, build=True)
+    assert declared["CARGO_INCREMENTAL"] == "0" and key not in declared
+
+
 def test_hf_hub_cache_uses_host_models_hub(rig):
     """`mrig` unifies `HF_HUB_CACHE` with `<models>/hub` (`~/.magnitude/models/hub` by default)
     instead of a separate cache under `<root>/cache/huggingface/hub`."""
@@ -1695,3 +1779,178 @@ def test_runs_lists_orphans_and_stop_orphans_reaps_them(rig, monkeypatch, capsys
     assert cli._stop(argparse.Namespace(run=None, orphans=True)) == 0
     assert stopped == [run_id]
     assert "stopping" in capsys.readouterr().out
+
+
+def test_base_and_candidate_share_build_key_and_launch_line_shows_both_sides(rig):
+    """`CATALOG_BUILD` is decoupled from `work.sides[0]` so `base` and `candidate` share the
+    exact same `build_key` and `output_key`, which also depend on compiler/toolchain/target
+    identity; `launch_line` reports both sides' actual checkout slots or cached outputs."""
+    hosts, source, _ = rig
+    remote = connect(hosts.host("alpha"))
+    harness_step = engine.Step("harness", ("cargo", "build", "--release", "-p", "magnitude-harness"))
+    work = engine.Work(
+        sides=(engine.Side("base", source, (harness_step,)), engine.Side("candidate", source, (harness_step,))),
+        acquires=engine.Weights("m:v"),
+    )
+    assert engine.build_key(work, work.sides[0], remote.env) == engine.build_key(work, work.sides[1], remote.env)
+    base_out = engine.output_key(work, work.sides[0], remote)
+    cand_out = engine.output_key(work, work.sides[1], remote)
+    assert base_out == cand_out
+
+    # Changing target arch, toolchain, or compiler env changes `output_key`.
+    other_tc = dataclasses.replace(remote, toolchain=remote.toolchain + "-other")
+    other_arch = dataclasses.replace(remote, machine="x86_64" if remote.machine != "x86_64" else "arm64")
+    other_env = dataclasses.replace(remote, env={**remote.env, "RUSTFLAGS": "-C target-cpu=native"})
+    assert engine.output_key(work, work.sides[0], other_tc) != base_out
+    assert engine.output_key(work, work.sides[0], other_arch) != base_out
+    assert engine.output_key(work, work.sides[0], other_env) != base_out
+
+    # `launch_line` shows both sides' actual slots/cached outputs.
+    status = {
+        "checkouts": [
+            {"name": None, "cached": True, "output": base_out, "shared": False, "warmth": agent.SAME,
+             "source": source.key, "commit": None, "built": True},
+            {"name": "slot-1", "shared": False, "warmth": agent.SAME, "source": source.key,
+             "commit": source.identity.commit, "built": True},
+        ],
+        "building": [], "max_builds": 1, "waits": {"build": 0.0, "device": 0.0, "timed": 0.0},
+        "device_lock_held_elsewhere": None, "entries": [],
+        "free_bytes": 13e9, "room": {"available": 24e9, "owed": 0, "ending": []},
+    }
+    cand = engine.Candidate(remote, status, work, {}, 0.0, (0.0, 60.0))
+    req = engine.Request("ab-step", "p", 120.0, "cpu", lambda a: work, host="alpha")
+    line = engine.launch_line(req, cand, [])
+    assert f"target: base: cached output {base_out} (reuses verified build); candidate: checkout slot-1" in line
+
+
+def test_output_cache_hit_skips_build_and_promoted_candidate_reuses_cached_output(rig):
+    """A verified build output persists across runs and skips checkout/install/build on cache hit.
+    A commit built as `candidate` (without `CATALOG_BUILD`) hits the exact same output cache when
+    later promoted to `base` (acquiring side), while the catalog tool builds as its own artifact."""
+    hosts, source, tmp_path = rig
+    build_count_file = tmp_path / "build-count.txt"
+    build = engine.Step("build", (
+        PY, "-c",
+        f"p = {str(build_count_file)!r}; "
+        "n = int(open(p).read()) if __import__('os').path.exists(p) else 0; "
+        "open(p, 'w').write(str(n + 1))",
+    ))
+    job = engine.Step("job", (PY, "-c", "print(open('data.txt').read().strip())"))
+
+    # Run 1: cold build -> build step runs once, verified output persisted.
+    out1 = engine.execute(request(source, builds=[build], jobs=[("job", job)], host="alpha"),
+                          engine.new_run_id("test"), hosts=hosts, announce=lambda _: None)
+    assert out1.codes == {"job": 0}
+    assert build_count_file.read_text() == "1"
+
+    # Run 2: exact same source + build -> cache hit, build step does NOT run again!
+    out2 = engine.execute(request(source, builds=[build], jobs=[("job", job)], host="alpha"),
+                          engine.new_run_id("test"), hosts=hosts, announce=lambda _: None)
+    assert out2.codes == {"job": 0}
+    assert build_count_file.read_text() == "1"
+    assert (out2.results / "provenance-source.json").exists()
+
+    # Promoted candidate -> acquiring base: plan for acquiring `Headers` with pre-exported headers
+    # still reuses `source`'s cached output (same output key!) and skips catalog build via `unless`.
+    for path in engine.CATALOG_INPUTS:
+        (source.directory / path).parent.mkdir(parents=True, exist_ok=True)
+        (source.directory / path).write_text("catalog")
+    exported = Path(hosts.host("alpha").root) / "catalog-headers" / engine.catalog_key(source) / "headers" / "index.json"
+    exported.parent.mkdir(parents=True, exist_ok=True)
+    exported.write_text("{}")
+    acquiring_work = engine.Work(
+        sides=(engine.Side("base", source, (build,)),),
+        jobs=(engine.Job("base", "job", job),),
+        device="device",
+        acquires=engine.Headers(None),
+    )
+    acquiring_req = engine.Request("test", "promoted candidate", 120.0, "cpu",
+                                   lambda alias: acquiring_work, host="alpha")
+    out3 = engine.execute(acquiring_req, engine.new_run_id("test"), hosts=hosts, announce=lambda _: None)
+    assert out3.codes == {"job": 0}
+    assert build_count_file.read_text() == "1"  # base hit the cached output from non-acquiring run!
+
+
+def test_catalog_build_miss_cost_included_in_placement_estimates_and_plan(rig, monkeypatch):
+    """When `work.acquires` is set and the catalog tool is not cached, placement (`_start`),
+    derived estimates (`placed_estimate`), `fallbacks`, and `_catalog`'s checkout op include the
+    actual catalog build seconds and size fallback instead of defaulting to 0."""
+    hosts, source, tmp_path = rig
+    # The base fallback and catalog each require 1.5 GB. Keep the timing
+    # assertion independent of how full the machine running the test is.
+    available = 2_999_999_999
+
+    def catalog_host(*arguments):
+        status = host_status(*arguments)
+        status["room"]["available"] = available
+        return status
+
+    monkeypatch.setattr(engine, "host_status", catalog_host)
+    work = engine.Work(
+        sides=(engine.Side("base", source, (engine.Step("h", ("cargo", "build", "--release")),)),),
+        acquires=engine.Weights("m:v"),
+    )
+    cat_side = engine._catalog_side(work)
+    assert cat_side is not None
+    cat_key = engine.build_key(work, cat_side)
+    builds_dir = tmp_path / "alpha" / "rig" / "builds"
+    builds_dir.mkdir(parents=True, exist_ok=True)
+    (builds_dir / f"{cat_key}.json").write_text(json.dumps({
+        "size": 1_500_000_000,
+        "builds": [{"seconds": 180, "from": None, "to": source.identity.commit, "built": False}],
+    }))
+    req = engine.Request("step", "catalog cost", lambda alias, start: start + 60.0, "cpu",
+                         lambda alias: work, host="alpha")
+    assert engine.place(req, hosts, "run-cat-cost").room_wait is None
+    available += 1
+    placed = engine.place(req, hosts, "run-cat-cost")
+    assert placed.catalog_seconds == 180 and placed.room_wait == 0
+    assert placed.fallbacks[cat_key] == 1_500_000_000
+    assert engine._start(placed) >= placed.builds[0] + 180
+    assert engine.placed_estimate(req, placed) == engine._start(placed) + 60.0
+    plan = engine.plan_for(req, placed, "run-cat-cost")
+    (cat_checkout,) = [op for op in plan.ops if op["op"] == "checkout" and op["side"] == engine.CATALOG_SIDE]
+    assert plan.ops[1] == cat_checkout
+    assert cat_checkout["required"] == ["release/magnitude-service-catalog-tool"]
+    assert cat_checkout["seconds"] == 180 and cat_checkout["fallback"] == 1_500_000_000
+
+
+def test_checkout_uses_probed_compiler_environment_in_build_identity(monkeypatch):
+    monkeypatch.setattr(agent.os, "environ", {"PATH": "", "RUSTFLAGS": "-Copt-level=0",
+                                             "CARGO_REGISTRIES_TEST_TOKEN": "private"})
+    monkeypatch.setattr(agent, "user_tool_path", lambda: None)
+    monkeypatch.setattr(agent, "supports_webdav", lambda env: False)
+    original = agent.build_environment({}, True)
+    assert original == {"RUSTFLAGS": "-Copt-level=0"}
+    monkeypatch.setenv("RUSTFLAGS", "-Copt-level=2")
+    changed = agent.build_environment({}, True)
+    work = engine.Work(())
+    side = engine.Side("source", None, (engine.Step("build", ("cargo", "build")),))
+    key = engine.build_key(work, side, original)
+    assert key != engine.build_key(work, side, changed)
+    assert key != engine.build_key(work, side, dict(original, MAGNITUDE_MOLD="mold 3"))
+    assert key == engine.build_key(work, side, dict(original, SCCACHE_WEBDAV_ENDPOINT="cache"))
+    monkeypatch.setenv("CARGO_ENCODED_RUSTFLAGS", "-Copt-level=3")
+    monkeypatch.setenv("CC", "other")
+    actual = agent._child_env({"env": {**original, "CARGO_TARGET_DIR": "/target"}})
+    assert actual["RUSTFLAGS"] == "-Copt-level=0"
+    assert "CARGO_ENCODED_RUSTFLAGS" not in actual and "CC" not in actual
+
+
+@pytest.mark.parametrize(("arguments", "canonical"), [
+    (("build", "--release"), True),
+    (("build", "-vr"), True),
+    (("test", "--no-run", "--profile=release"), True),
+    (("test", "--release"), False),
+    (("test", "--release", "--", "--no-run"), False),
+    (("test", "--no-run"), False),
+    (("check", "--release"), False),
+    (("build", "--profile", "custom"), False),
+])
+def test_canonical_release_layout_keys_only_compilation(arguments, canonical):
+    step = engine.Step("compile", ("cargo", *arguments))
+    side = engine.Side("source", None, (step,))
+    work = engine.Work((side,))
+    env = {"MAGNITUDE_BUILD_LAYOUT": "namespace"}
+    assert engine._build_layout(step, env) == ({"build_layout": "namespace"} if canonical else {})
+    assert (engine.build_key(work, side, env) != engine.build_key(work, side)) == canonical

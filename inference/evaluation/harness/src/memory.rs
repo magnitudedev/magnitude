@@ -212,7 +212,7 @@ pub fn load(load: Load) -> Result<(), String> {
     // passed on to this process's standard error as they come, each
     // store's guarantee and bank block read from its memory readings.
     let (WorkerProcess { transport, retire }, diagnostics) =
-        observe_worker_process(crate::engine::worker(&[])?).map_err(|error| error.to_string())?;
+        observe_worker_process(crate::engine::worker()?).map_err(|error| error.to_string())?;
     let rooms = Arc::new(Mutex::new(HashMap::new()));
     let forwarding = {
         let rooms = Arc::clone(&rooms);

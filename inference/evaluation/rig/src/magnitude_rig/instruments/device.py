@@ -1,13 +1,10 @@
-"""`device`: what is this host's hardware, as the machine, the engine and the driver each state
-it? Three owners, each of its own facts:
+"""`device`: what is this host's hardware, as the machine and the engine report it?
 
 - the host record every run keeps (`host.facts`): CPU, memory, GPUs, OS;
 - the engine's topology (`magnitude-assess --topology`): the devices and links the engine
   discovers, its discovery diagnostics, and the executor's costs, each with its samples and
   interval (points the host's kernel cache has no record of are timed, under the timed
-  hold);
-- on Vulkan, the driver's own facts and behaviour probes (`seismic/hardware/vulkan-facts`):
-  identity, limits, features, memory heaps, and the FMA and specialization-constant probes.
+  hold).
 
 Each job's whole output is its log; the answer shows each one's head and names the log.
 """
@@ -20,7 +17,6 @@ from ..engine import Refused, Step
 from . import Answer, Instrument, JobResult, Plan
 from .binaries import ASSESS, SERVED_BUILD
 
-VULKAN_FACTS = "{target}/release/vulkan-facts"
 SHOWN = 30
 
 
@@ -34,10 +30,6 @@ def plan(arguments, source, host) -> Plan:
         ("host", Step("host", ("{python}", "-m", "magnitude_rig.host", "facts"))),
         ("topology", Step("topology", (ASSESS, "--device", arguments.backend, "--kernels", "{engine_cache}/kernels", "--topology"))),
     ]
-    if arguments.backend == "vulkan":
-        builds.append(Step("vulkan facts", ("cargo", "build", "--release", "--manifest-path",
-                                            "{src}/seismic/hardware/vulkan-facts/Cargo.toml")))
-        jobs.append(("vulkan", Step("vulkan", (VULKAN_FACTS,))))
     return Plan(builds=tuple(builds), jobs=tuple(jobs), device="timed")
 
 

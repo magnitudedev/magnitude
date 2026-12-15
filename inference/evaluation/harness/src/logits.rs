@@ -14,16 +14,119 @@
 //! from many depths of every lane at a fraction of the rows.
 
 use crate::artifacts::Artifacts;
+use crate::digest::sha256_hex;
 use crate::engine::{self, Engine, EngineOptions, Load, PREFILL_ROWS, Sequence};
 use crate::render::Rendered;
-use magnitude_executor::{Demand, Operation, Outcome, TokenId, WorkKind};
+use magnitude_executor::TokenId;
+use serde::Serialize;
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io::{Seek, SeekFrom, Write};
 use std::ops::Range;
 use std::path::Path;
 
+/// Typed execution lineage receipt emitted alongside scored logits so
+/// downstream fidelity gates (`mrig kl --yardstick-perturbed`) can verify
+/// matched artifact, physics/ledger, and natural-routing provenance without
+/// trusting unverified flags.
+#[derive(Serialize)]
+struct LineageReceipt {
+    artifact_digest: String,
+    ledger_digest: String,
+    routing_mode: &'static str,
+}
+
+fn sha256_update_len_prefixed(hasher: &mut Sha256, bytes: &[u8]) {
+    hasher.update((bytes.len() as u64).to_le_bytes());
+    hasher.update(bytes);
+}
+
+fn build_standard_lineage(
+    artifacts: &Artifacts,
+    options: &EngineOptions,
+    rendered_digest: &str,
+    engine: &Engine,
+    trace: &seismic::host_trace::HostTrace,
+) -> LineageReceipt {
+    let physics = engine.device().device_physics();
+    let legality = physics.spec().legality_digest_bytes();
+
+    let mut artifact = Sha256::new();
+    sha256_update_len_prefixed(&mut artifact, b"magnitude.lineage.artifact.v1");
+    sha256_update_len_prefixed(&mut artifact, seismic::SEISMIC_COMPILER_BUILD_ID.as_bytes());
+    sha256_update_len_prefixed(&mut artifact, artifacts.model.as_bytes());
+    sha256_update_len_prefixed(&mut artifact, rendered_digest.as_bytes());
+    sha256_update_len_prefixed(&mut artifact, &legality);
+    let mut seen_codes: Vec<[u8; 32]> = Vec::new();
+    for event in &trace.events {
+        if event.cache == "target_execution" && event.outcome == "submit" {
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(&event.reason) {
+                if let Some(arr) = value.get("code_digest").and_then(|v| v.as_array()) {
+                    if arr.len() == 32 {
+                        let mut bytes = [0u8; 32];
+                        if arr.iter().enumerate().all(|(i, v)| {
+                            v.as_u64()
+                                .and_then(|n| u8::try_from(n).ok())
+                                .map(|b| bytes[i] = b)
+                                .is_some()
+                        }) && !seen_codes.contains(&bytes)
+                        {
+                            seen_codes.push(bytes);
+                            artifact.update(bytes);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let artifact_digest = format!("{:x}", artifact.finalize());
+
+    let mut ledger = Sha256::new();
+    sha256_update_len_prefixed(&mut ledger, b"magnitude.lineage.ledger.v1");
+    sha256_update_len_prefixed(&mut ledger, &legality);
+    let observations_bytes =
+        serde_json::to_vec(&physics.observations()).expect("CalibrationRecord serializes");
+    sha256_update_len_prefixed(&mut ledger, &observations_bytes);
+    if let Some(codec) = options.kv_codec {
+        sha256_update_len_prefixed(&mut ledger, format!("{codec:?}").as_bytes());
+    }
+    if let Some(profile) = &options.numerical_profile {
+        sha256_update_len_prefixed(&mut ledger, format!("{profile:?}").as_bytes());
+    }
+    let ledger_digest = format!("{:x}", ledger.finalize());
+
+    LineageReceipt {
+        artifact_digest,
+        ledger_digest,
+        routing_mode: "natural",
+    }
+}
+
+fn build_qualification_lineage(
+    artifacts: &Artifacts,
+    rendered_digest: &str,
+    logits_sha256: &str,
+    qualification: &serde_json::Value,
+) -> LineageReceipt {
+    let qual_bytes = serde_json::to_vec(qualification).expect("qualification receipt serializes");
+    let mut artifact = Sha256::new();
+    sha256_update_len_prefixed(&mut artifact, b"magnitude.lineage.qualification.v1");
+    sha256_update_len_prefixed(&mut artifact, seismic::SEISMIC_COMPILER_BUILD_ID.as_bytes());
+    sha256_update_len_prefixed(&mut artifact, artifacts.model.as_bytes());
+    sha256_update_len_prefixed(&mut artifact, rendered_digest.as_bytes());
+    sha256_update_len_prefixed(&mut artifact, logits_sha256.as_bytes());
+    let artifact_digest = format!("{:x}", artifact.finalize());
+    let ledger_digest = sha256_hex(&qual_bytes);
+    LineageReceipt {
+        artifact_digest,
+        ledger_digest,
+        routing_mode: "qualification",
+    }
+}
+
 pub struct LogitsOptions {
+    pub numerical_qualification: bool,
     /// Lanes decoded together.
     pub batch: usize,
     /// Scored rows per teacher-forced forward; above one they run as one
@@ -98,15 +201,6 @@ fn scored_rows(spans: &[Range<usize>], sample: Option<Sample>) -> Vec<Range<usiz
 }
 
 impl Walk {
-    /// The scored positions holding the next position, or the next ones:
-    /// `None` when no row remains.
-    fn next_rows(&self) -> Option<Range<usize>> {
-        self.scored
-            .iter()
-            .find(|rows| rows.end > self.sequence.position)
-            .cloned()
-    }
-
     /// Output row of position `position`.
     fn row(&self, position: usize) -> usize {
         let mut row = self.base;
@@ -137,23 +231,18 @@ pub fn run(
         .expect("a run renders at least one lane");
     let batch = logits.batch.min(rendered.len());
     let rows_per_step = batch * logits.verify_width;
-    let mut engine = Engine::open(
-        artifacts,
-        options,
-        &Load {
-            method: magnitude_engine::options::ModelMethod::Plain,
-            proposals: None,
-            context_tokens: longest + logits.verify_width,
-            // Every lane of a batch holds its sequence until it is scored.
-            sequences: std::num::NonZeroUsize::new(batch)
-                .expect("a positive batch of a nonempty run"),
-            decode_rows: rows_per_step,
-            exported_logits_rows: rows_per_step.max(PREFILL_ROWS),
-            lookahead: false,
-            record_routes: false,
-        },
-    )?;
-    let vocabulary = engine.vocabulary;
+    let load = Load {
+        method: magnitude_engine::options::ModelMethod::Plain,
+        proposals: None,
+        context_tokens: longest + logits.verify_width,
+        // Every lane of a batch holds its sequence until it is scored.
+        sequences: std::num::NonZeroUsize::new(batch)
+            .expect("a positive batch of a nonempty run"),
+        decode_rows: rows_per_step,
+        exported_logits_rows: rows_per_step.max(PREFILL_ROWS),
+        lookahead: false,
+        record_routes: false,
+    };
     let mut rows = Vec::new();
     let mut scored = Vec::with_capacity(rendered.len());
     for lane in rendered {
@@ -178,7 +267,69 @@ pub fn run(
         }
         scored.push((base, runs));
     }
+    let mut metadata = json!({
+        "producer": "harness",
+        "model": artifacts.model,
+        "rendered_digest": rendered_digest,
+        "rows": rows,
+        "sample": logits.sample.map(|Sample { windows, steps }| json!({ "windows": windows, "steps": steps })),
+    });
+    if logits.numerical_qualification {
+        use sha2::{Digest, Sha256};
+        if rows.is_empty() {
+            return Err("numerical qualification requires scored rows".into());
+        }
+        let mut session = engine::qualification(artifacts, options, &load)?;
+        let device = session.device_name().to_owned();
+        let vocabulary = session.vocabulary();
+        let data = stem.with_extension("f32");
+        let mut file = File::options().create_new(true).read(true).write(true)
+            .open(&data).map_err(|e| format!("{}: {e}", data.display()))?;
+        for (group, chunk) in rendered.chunks(batch).enumerate() {
+            let scores = &scored[group * batch..][..chunk.len()];
+            let lanes = chunk.iter().zip(scores)
+                .map(|(lane, (_, runs))| (lane.tokens.as_slice(), runs.as_slice()))
+                .collect::<Vec<_>>();
+            // Each lane must emit precisely its requested positions, once and in order.
+            let mut expected = scores.iter().map(|(base, runs)| {
+                (*base..).zip(runs.iter().cloned().flatten())
+            }).collect::<Vec<_>>();
+            session.score(&lanes, logits.verify_width, |lane, position, values| {
+                let Some((row, predicted)) = expected.get_mut(lane).and_then(Iterator::next) else {
+                    return Err("unexpected numerical logits row".into());
+                };
+                if predicted != position || values.len() != vocabulary {
+                    return Err("numerical logits position or vocabulary mismatch".into());
+                }
+                let bytes = values.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>();
+                file.seek(SeekFrom::Start((row * vocabulary * 4) as u64))
+                    .and_then(|_| file.write_all(&bytes)).map_err(|e| e.to_string())
+            })?;
+            if expected.iter_mut().any(|rows| rows.next().is_some()) {
+                return Err("missing numerical logits row".into());
+            }
+        }
+        let qual_receipt = session.finish()?;
+        metadata["qualification"] = qual_receipt.clone();
+        metadata["vocabulary"] = json!(vocabulary);
+        metadata["objective"] = json!("numerical_qualification");
+        file.rewind().map_err(|e| e.to_string())?;
+        let mut hash = Sha256::new();
+        std::io::copy(&mut file, &mut hash).map_err(|e| e.to_string())?;
+        let logits_sha256 = format!("{:x}", hash.finalize());
+        metadata["logits_sha256"] = json!(&logits_sha256);
+        let lineage =
+            build_qualification_lineage(artifacts, rendered_digest, &logits_sha256, &qual_receipt);
+        metadata["lineage"] = serde_json::to_value(&lineage).expect("LineageReceipt serializes");
+        metadata["artifact_digest"] = json!(lineage.artifact_digest);
+        metadata["ledger_digest"] = json!(lineage.ledger_digest);
+        metadata["routing_mode"] = json!(lineage.routing_mode);
+        return write_header(stem, metadata, device);
+    }
+    let mut engine = Engine::open(artifacts, options, &load)?;
+    let vocabulary = engine.vocabulary;
     let indices = (0..rendered.len()).collect::<Vec<_>>();
+    let trace_capture = seismic::host_trace::start();
     let scoring = std::time::Instant::now();
     // Each pass over the lanes runs on the one load, in the state the last left its bank.
     for pass in 0..logits.passes {
@@ -257,25 +408,27 @@ pub fn run(
     if !tables.is_empty() {
         eprintln!("magnitude-harness: stored table reads after their steps were queued: {}", json!(tables));
     }
-    let metadata = json!({
-        "producer": "harness",
-        "model": artifacts.model,
-        "rendered_digest": rendered_digest,
-        "vocabulary": vocabulary,
-        "rows": rows,
-        // The sample that chose `rows`; none scores every predicting position.
-        "sample": logits.sample.map(|Sample { windows, steps }| json!({ "windows": windows, "steps": steps })),
-        "experts": experts,
-        "scoring": throughput,
-        "stored_tables": tables,
-    });
+    let trace = trace_capture.finish();
+    let lineage = build_standard_lineage(artifacts, options, rendered_digest, &engine, &trace);
+    metadata["lineage"] = serde_json::to_value(&lineage).expect("LineageReceipt serializes");
+    metadata["artifact_digest"] = json!(lineage.artifact_digest);
+    metadata["ledger_digest"] = json!(lineage.ledger_digest);
+    metadata["routing_mode"] = json!(lineage.routing_mode);
+    metadata["vocabulary"] = json!(vocabulary);
+    metadata["experts"] = json!(experts);
+    metadata["scoring"] = throughput;
+    metadata["stored_tables"] = json!(tables);
+    write_header(stem, metadata, engine.device().info().name().to_owned())
+}
+
+fn write_header(stem: &Path, metadata: serde_json::Value, device: String) -> Result<String, String> {
     let path = stem.with_extension("json");
     std::fs::write(
         &path,
         serde_json::to_vec(&metadata).expect("logits metadata serializes"),
     )
     .map_err(|error| format!("writing {}: {error}", path.display()))?;
-    Ok(engine.device().info().name().to_owned())
+    Ok(device)
 }
 
 /// The scoring walk's throughput: the rows it scored (every pass's), its seconds and their quotient.
@@ -293,118 +446,16 @@ fn score(
     vocabulary: usize,
     file: &mut File,
 ) -> Result<(), String> {
-    loop {
-        let prefilling = walks.iter().any(|walk| {
-            walk.next_rows()
-                .is_some_and(|scored| walk.sequence.position < scored.start)
-        });
-        let mut operations = Vec::new();
-        let mut advancing = Vec::new();
-        if prefilling {
-            let prefill_rows = engine.prefill_rows();
-            let mut budget = prefill_rows;
-            for walk in walks.iter_mut() {
-                let Some(scored) = walk.next_rows() else {
-                    continue;
-                };
-                let rows = (scored.start - walk.sequence.position).min(prefill_rows);
-                if rows == 0 || rows > budget || !engine.domain.claims(walk.sequence.request) {
-                    continue;
-                }
-                budget -= rows;
-                let position = walk.sequence.position;
-                let piece = walk.tokens[position..position + rows].to_vec();
-                operations.push(Engine::forward(
-                    &walk.sequence,
-                    WorkKind::Prefill,
-                    piece,
-                    Demand::NONE,
-                ));
-                advancing.push(walk);
-            }
-        } else {
-            for walk in walks.iter_mut() {
-                let Some(predicting) = walk.next_rows() else {
-                    continue;
-                };
-                let position = walk.sequence.position;
-                let rows = width.min(predicting.end - position);
-                operations.push(scored(
-                    &walk.sequence,
-                    walk.tokens[position..position + rows].to_vec(),
-                ));
-                advancing.push(walk);
-            }
-        }
-        if operations.is_empty() {
-            return Ok(());
-        }
-        // A lone prompt chunk runs with the chunks after it as one prompt
-        // group, as the service runs a prompt.
-        if let (true, [walk]) = (prefilling, &advancing[..]) {
-            let scored = walk.next_rows().expect("a prefilling walk scores rows next");
-            engine.plan_prompt(&walk.sequence, &walk.tokens[walk.sequence.position..scored.start], false)?;
-        }
-        let starts = advancing
-            .iter()
-            .map(|walk| walk.sequence.position)
-            .collect::<Vec<_>>();
-        let mut sequences = advancing
-            .iter_mut()
-            .map(|walk| &mut walk.sequence)
-            .collect::<Vec<_>>();
-        let (_, outcomes) = engine.step(operations, &mut sequences, None)?;
-        if prefilling {
-            continue;
-        }
-        for ((walk, start), outcome) in advancing.iter().zip(starts).zip(outcomes) {
-            let Outcome::Forward { rows, .. } = outcome else {
-                return Err("a scored step returned a non-forward outcome".into());
-            };
-            for (offset, result) in rows.iter().enumerate() {
-                let logits = result
-                    .logits
-                    .as_ref()
-                    .ok_or("a scored step returned no logits")?
-                    .read_to_host()
-                    .map_err(|error| error.to_string())?;
-                if logits.len() != vocabulary {
-                    return Err("a logits row's width differs from the vocabulary".into());
-                }
-                let bytes = logits
-                    .iter()
-                    .flat_map(|value| value.to_le_bytes())
-                    .collect::<Vec<_>>();
-                let row = walk.row(start + offset);
-                file.seek(SeekFrom::Start((row * vocabulary * 4) as u64))
-                    .and_then(|_| file.write_all(&bytes))
-                    .map_err(|error| error.to_string())?;
-            }
-        }
-    }
-}
-
-/// The teacher-forced step of `forced` rows: a single-row decode, or above
-/// one row a verification forward (the drafting verify shapes).
-fn scored(sequence: &Sequence, forced: Vec<TokenId>) -> Operation {
-    if forced.len() == 1 {
-        return Engine::forward(sequence, WorkKind::Decode, forced, Demand::LOGITS);
-    }
-    Operation::Forward {
-        request: sequence.request,
-        kind: WorkKind::Verify,
-        position: sequence.position,
-        conditioning: None,
-        demand: Demand::LOGITS | Demand::SELECT,
-        select: (0..forced.len())
-            .map(|offset| Engine::greedy(sequence.position + offset))
-            .collect(),
-        committed: forced.len(),
-        tokens: forced,
-        prime: None,
-        front: Vec::new(),
-        chain: None,
-    }
+    let lanes = walks.iter().map(|walk| (
+        walk.sequence.request, walk.tokens.as_slice(), walk.scored.as_slice(),
+    )).collect::<Vec<_>>();
+    engine.score_logits(&lanes, width, |lane, position, logits| {
+        let row = walks[lane].row(position);
+        let bytes = logits.iter().flat_map(|value| value.to_le_bytes()).collect::<Vec<_>>();
+        file.seek(SeekFrom::Start((row * vocabulary * 4) as u64))
+            .and_then(|_| file.write_all(&bytes))
+            .map_err(|error| error.to_string())
+    })
 }
 
 #[cfg(test)]

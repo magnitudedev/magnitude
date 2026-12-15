@@ -164,3 +164,30 @@ def test_a_posix_hosts_receiver_is_allowed_a_descriptor_per_file(monkeypatch, tm
     assert [descriptors for _, descriptors in calls] == [needed] * 3  # where a local receiver runs
     shells = [[o for o in mode if o.startswith("--rsync-path=")] for mode, _ in calls]
     assert shells == [[f"--rsync-path=ulimit -Sn {needed} 2>/dev/null; exec rsync"], [], []]
+
+
+def test_standard_manifest_keeps_implied_directories_for_mixed_rsync(tmp_path, monkeypatch):
+    """GNU receivers reject openrsync's nested paths without parent entries."""
+    tree = write_tree(tmp_path / "tree", {"catalog/README.md": "input", "other": "shared"})
+    (tree / "alias").symlink_to("other")
+    seen = []
+
+    def inspect(mode, arguments, remote, descriptors):
+        listing = Path(arguments[0].removeprefix("--files-from="))
+        seen.append((mode, listing.read_bytes()))
+
+    monkeypatch.setattr(sync, "_rsync", inspect)
+    sync.copy(["catalog/README.md", "alias"], tree, str(tmp_path / "stage"))
+    assert seen == [(sync.CONTENT, b"catalog/README.md\nalias\n")]
+
+
+def test_explicit_parents_do_not_include_unlisted_children(tmp_path):
+    tree = write_tree(tmp_path / "tree", {"a/b/skip": "private", "a/b/input": "included"})
+    (tree / "a/b/link").symlink_to("missing")
+    stage = tmp_path / "stage"
+    alike = write_tree(tmp_path / "alike", {"a/b/input": "included"})
+    (alike / "a/b/link").symlink_to("other-missing")
+    sync.copy(["a/b/link", "a/b/input"], tree, str(stage), alike=str(alike))
+    assert (stage / "a/b/link").readlink() == Path("missing")
+    assert (stage / "a/b/input").read_text() == "included"
+    assert not (stage / "a/b/skip").exists()

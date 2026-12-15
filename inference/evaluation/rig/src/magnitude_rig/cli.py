@@ -14,7 +14,6 @@ import contextlib
 import io
 import json
 import os
-import shlex
 import signal
 import subprocess
 import sys
@@ -22,8 +21,9 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from . import ab, dashboard, engine, gate, ledger, selectors, sources, state, store, waterfall
-from .connection import HostError, HostRun, HostUnavailable, connect, host_status, read, setup
+from . import ab, dashboard, engine, gate, ledger, offline, selectors, sources, state, step_profile, store, waterfall
+from .connection import HostError, HostRun, HostUnavailable, connect, host_status, read, setup, setup_cache
+from .host.cache import private_ip
 from .hosts import Hosts
 from .instruments import KINDS, REGISTRY, Instrument
 from .instruments import cargo as instruments_cargo
@@ -40,6 +40,8 @@ def _epilog() -> str:
     rows.append(f"  {'ab':<11}Is B better or worse than A, by any instrument that measures? "
                 "(mrig ab INSTRUMENT --base A --candidate B ...)")
     tools = [
+        "  verify-offline  Run local offline verification via magnitude-inspect (no host needed)",
+        "  replay CASE     Replay a saved case locally, or on --host via tiny shader bundle (no engine rebuild)",
         "  inspect    Who holds and waits on each host; a run's floor waterfall (inspect RUN); or a read-only command on one",
         "  dashboard  A live local web page of every host: holds, queue, utilization, memory, thermals",
         "  runs       This machine's runs in flight: phase, host, time against estimate",
@@ -48,7 +50,7 @@ def _epilog() -> str:
         "  wait RUN   Follow a run past its estimate, with a new --estimate and its --justification",
         "  stop RUN   Stop a run (its host work is killed and its holds released)",
         "  fetch      Answer the ended runs whose caller is gone (every command does this first) and fetch them whole",
-        "  setup HOST Prepare and verify a host or pool; runs go only to verified hosts",
+        "  setup HOST Install and verify build tools and enroll hosts in the shared cache",
     ]
     return "\n".join([
         "instruments (by the question each answers):", *rows, "",
@@ -103,12 +105,14 @@ def _inspect(arguments) -> int:
         print(stderr, end="", file=sys.stderr)
         return code
     if not arguments.host and (raw or arguments.waterfall):
-        tokens = [tok for tok in raw if tok != "--waterfall"]
-        if len(tokens) != 1:
-            raise SystemExit("inspect RUN [--waterfall] takes one run id or results directory")
-        target = Path(tokens[0])
-        run_dir = target if target.is_dir() else _results(tokens[0])
-        output = waterfall.render_run(run_dir)
+        parser = argparse.ArgumentParser(prog="mrig inspect")
+        parser.add_argument("run")
+        parser.add_argument("--waterfall", action="store_true")
+        parser.add_argument("--top", type=step_profile.positive, default=arguments.top)
+        options = parser.parse_args(raw)
+        target = Path(options.run)
+        run_dir = target if target.is_dir() else _results(options.run)
+        output = waterfall.render_run(run_dir, top=options.top)
         if not output:
             raise SystemExit(f"inspect: no step or draft results found in {run_dir}")
         print(output)
@@ -365,15 +369,45 @@ def _fetch(arguments) -> int:
 
 
 def _setup(arguments) -> int:
+    from .host.controller import controller
+    from .host.setup import route_ip
+
     hosts = Hosts.load()
-    failed = 0
-    for config in (c for name in arguments.names for c in hosts.resolve(name)):
+    configs = dict.fromkeys(c for name in arguments.names for c in hosts.resolve(name))
+    replace = bool(arguments.cache_client)
+    if replace and len(configs) != 1:
+        raise SystemExit("setup --cache-client requires one cache host")
+
+    failed = set()
+    clients = set()
+    with ThreadPoolExecutor() as pool:
+        pending = {config: pool.submit(setup, config) for config in configs}
+        for config, future in pending.items():
+            try:
+                report, client = future.result()
+                print(f"{config.alias}:\n{report.rstrip()}")
+                if client:
+                    clients.add(client)
+            except HostError as error:
+                print(f"mrig: {error}", file=sys.stderr)
+                failed.add(config.alias)
+
+    server = next(iter(configs)) if replace else hosts.host("sparky")
+    if server.alias in failed or len(failed) == len(configs):
+        return 1
+    if replace or server.alias in hosts.known() or server in configs:
         try:
-            print(f"{config.alias}:\n{setup(config).rstrip()}")
-        except HostError as error:
+            if replace:
+                clients = set(arguments.cache_client)
+            elif address := route_ip():
+                clients.add(address)
+            print(f"{server.alias} cache: {setup_cache(server, clients, replace=replace).strip()}")
+            if not replace and address and (message := controller()):
+                print(message)
+        except (HostError, RuntimeError, ValueError, OSError, subprocess.SubprocessError) as error:
             print(f"mrig: {error}", file=sys.stderr)
-            failed = 1
-    return failed
+            return 1
+    return int(bool(failed))
 
 
 def parser() -> argparse.ArgumentParser:
@@ -392,10 +426,18 @@ def parser() -> argparse.ArgumentParser:
         command.set_defaults(handler=lambda arguments, i=instrument: run_instrument(i, arguments))
     ab.configure(commands.add_parser("ab", help="compare two builds by any measuring instrument"))
     gate.configure(commands.add_parser("gate", help=gate.QUESTION))
+    offline.configure_verify_offline(
+        commands.add_parser("verify-offline", help="run local offline verification via magnitude-inspect")
+    )
+    offline.configure_replay(
+        commands.add_parser("replay", help="replay a saved case locally or on a remote host via shader bundle")
+    )
 
     command = commands.add_parser("inspect", help="host holds and queues, a run's floor waterfall, or a read-only command")
     command.add_argument("--host")
-    command.add_argument("--waterfall", action="store_true", help="print the 100%-additive floor waterfall for a run")
+    command.add_argument("--waterfall", action="store_true", help="inspect a run's timings and floor evidence")
+    command.add_argument("--top", type=step_profile.positive, default=step_profile.TOP,
+                         help="show the slowest N operations and kernels per phase in a saved run")
     command.add_argument("command", nargs=argparse.REMAINDER)
     command.set_defaults(handler=_inspect)
     dashboard.configure(commands.add_parser("dashboard", help="live web page of hosts and their queues"))
@@ -428,6 +470,8 @@ def parser() -> argparse.ArgumentParser:
     commands.add_parser("fetch", help="answer the ended runs whose caller is gone and fetch them whole").set_defaults(handler=_fetch)
     command = commands.add_parser("setup", help="prepare and verify hosts")
     command.add_argument("names", nargs="+", help="hosts or pools")
+    command.add_argument("--cache-client", type=private_ip, action="append", default=[], metavar="IP",
+                         help="replace the cache allowlist with these Tailscale IPs (admin, repeatable)")
     command.set_defaults(handler=_setup)
     return top
 
@@ -437,7 +481,12 @@ def main(argv: list[str] | None = None) -> int:
     arguments = parser().parse_args(argv)
     arguments.argv = argv  # a run's own process is this command again (`results.perform`)
     arguments.answering = None  # set only to answer a collected run (`_collect`)
-    if CHILD not in os.environ and arguments.handler is not _fetch:
+    local_offline = getattr(arguments, "offline_local", False) or (
+        arguments.handler is offline.run_replay and not arguments.host
+    )
+    if arguments.handler is _inspect and not arguments.host and arguments.command:
+        local_offline = True
+    if CHILD not in os.environ and arguments.handler is not _fetch and not local_offline:
         _collect(sys.stderr, rest=False)  # runs whose caller is gone, now ended
     try:
         return arguments.handler(arguments)

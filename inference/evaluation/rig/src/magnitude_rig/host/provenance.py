@@ -5,7 +5,7 @@ consults either. The rig sets `RUSTC_WORKSPACE_WRAPPER` to a shim that runs `rus
 `wrap`, so every compilation of a workspace crate leaves a record beside its outputs:
 
     <out-dir>/<crate><extra-filename>.provenance.json
-    {"schema": "build-provenance-unit/4", "crate": ..., "sources": {path: sha256},
+    {"schema": "build-provenance-unit/6", "crate": ..., "sources": {path: sha256},
      "outputs": {path: sha256}, "externs": {path: sha256}, "env": {name: value},
      "out_dir": OUT_DIR or null, "build_inputs": {path: digest}, "build_env": {name: value}}
 
@@ -67,7 +67,7 @@ import shutil
 import subprocess
 import sys
 
-UNIT_SCHEMA = "build-provenance-unit/5"
+UNIT_SCHEMA = "build-provenance-unit/6"
 WRAPPER = f"provenance/{UNIT_SCHEMA}/rustc"  # under a checkout; `.cmd` added on Windows
 SCHEMA = "build-provenance/4"
 RECORD_SUFFIX = ".provenance.json"
@@ -124,7 +124,30 @@ def source_tree_reads(env: dict, roots: list) -> list:
     """The variables of a unit's compile-time `env` whose values are paths in `roots`: what
     names its source tree in its outputs."""
     return [name for name, value in env.items()
-            if value is not None and os.path.isabs(value) and _within(os.path.realpath(value), roots)]
+            if value is not None and os.path.isabs(value) and _names_source(value, roots)]
+
+
+def _names_source(path: str, roots: list) -> bool:
+    # A released view may already point into a different slot. The literal
+    # path in the compiler input still identifies the original source root.
+    return _within(os.path.normpath(path), roots) or _within(os.path.realpath(path), roots)
+
+
+def relocate(path: str, before: str, after: str) -> str:
+    """Translate only a checkout path, never a sibling with a common prefix."""
+    if path == before or path.startswith(before + os.sep):
+        return after + path[len(before):]
+    return path
+
+
+def local_paths(env: dict):
+    """Cargo and rustc operate on the canonical view. Proof and artifact
+    consumers outlive that view, so record paths against the claimed slot."""
+    if "MAGNITUDE_LOCAL_CHECKOUT" not in env:
+        return os.fspath
+    view = os.path.dirname(env["MAGNITUDE_SOURCE_ROOT"])
+    local = env["MAGNITUDE_LOCAL_CHECKOUT"]
+    return lambda path: relocate(path, view, local)
 
 
 class Unit:
@@ -160,6 +183,7 @@ class Unit:
 
     def write_record(self) -> None:
         outputs, sources, env = dep_info(self.dep_info)
+        local = local_paths(os.environ)
         own = os.path.abspath(self.dep_info)
         out_dir = os.environ.get("OUT_DIR")
         manifest = os.environ.get("CARGO_MANIFEST_DIR")
@@ -172,12 +196,14 @@ class Unit:
             {
                 "schema": UNIT_SCHEMA,
                 "crate": self.crate,
-                "sources": {p: digest(p) for p in map(os.path.abspath, sources)},
-                "outputs": {p: digest(p) for p in map(os.path.abspath, outputs) if p != own},
-                "externs": {path: digest(path) for path in self.externs},
+                "sources": {local(p): digest(p) for p in map(os.path.abspath, sources)},
+                "outputs": {local(p): digest(p) for p in map(os.path.abspath, outputs) if p != own},
+                "externs": {local(path): digest(path) for path in self.externs},
                 "env": env,
-                "out_dir": out_dir,
-                "build_inputs": {path: path_digest(path) for path in inputs},
+                **({"build_source_root": os.environ["MAGNITUDE_SOURCE_ROOT"]}
+                   if "MAGNITUDE_LOCAL_CHECKOUT" in os.environ else {}),
+                "out_dir": local(out_dir) if out_dir else out_dir,
+                "build_inputs": {local(path): path_digest(path) for path in inputs},
                 "build_env": {name: value for name, value in sorted(read.items()) if value is not None},
             },
         )
@@ -307,7 +333,20 @@ def wrap(argv: list) -> int:
         except FileNotFoundError:
             pass
     fds = _jobserver_fds()
-    sccache = _sccache_command() if (unit is not None and can_sccache) else None
+    if workspace and (source := os.environ.get("MAGNITUDE_SOURCE_ROOT")):
+        # Remap embedded paths, keeping real local paths in rustc's dep-info.
+        argv = [*argv, f"--remap-path-prefix={os.path.realpath(source)}=/src"]
+    incremental = any(arg.startswith("-Cincremental=") or
+                      (prev == "-C" and arg.startswith("incremental="))
+                      for prev, arg in zip(argv, argv[1:]))
+    sccache = _sccache_command() if unit and can_sccache and not incremental else None
+    # Cargo runs registry rustc in the dependency directory and passes
+    # --out-dir explicitly. A checkout-specific Cargo driver setting
+    # would otherwise split every registry cache key across slots.
+    env = None
+    if unit and not workspace and "MAGNITUDE_SOURCE_ROOT" in os.environ:
+        env = dict(os.environ)
+        env.pop("CARGO_TARGET_DIR", None)
     if sccache is not None:
         # Remove any stale dep-info before invoking sccache so an exit-2 transport error
         # cannot be masked by a pre-existing `.d` file from an earlier build.
@@ -316,14 +355,14 @@ def wrap(argv: list) -> int:
         except FileNotFoundError:
             pass
         try:
-            code = subprocess.call([sccache, *argv], pass_fds=fds)
+            code = subprocess.call([sccache, *argv], pass_fds=fds, env=env)
         except OSError:
-            code = subprocess.call(argv, pass_fds=fds)
+            code = subprocess.call(argv, pass_fds=fds, env=env)
         else:
             if code == 2 and not os.path.exists(unit.dep_info):
-                code = subprocess.call(argv, pass_fds=fds)
+                code = subprocess.call(argv, pass_fds=fds, env=env)
     else:
-        code = subprocess.call(argv, pass_fds=fds)
+        code = subprocess.call(argv, pass_fds=fds, env=env)
     if workspace and code == 0 and os.path.exists(unit.dep_info):
         unit.write_record()
     return code
@@ -489,7 +528,10 @@ def verify_executable(path: str, roots: list, digest=digest, records=_records, u
             continue
         own = os.path.basename(record)[:-len(RECORD_SUFFIX)]
         linked.append(own)
-        for name in source_tree_reads(unit["env"], roots):
+        # Keep the original compile-time environment as evidence, including
+        # source reads through an alias no longer mounted on the host.
+        read_roots = [*roots, unit["build_source_root"]] if "build_source_root" in unit else roots
+        for name in source_tree_reads(unit["env"], read_roots):
             reads.append(f"{unit['crate']}: names its source tree through {name}: embed what it reads "
                          "(include_bytes!, include_str!) or take its path at run time")
         for output, recorded in unit["outputs"].items():
@@ -534,7 +576,7 @@ def verify_executable(path: str, roots: list, digest=digest, records=_records, u
             sources = dep_info(info)[1] if info is not None else None
             if sources is None:
                 unverified.append(f"{unit['crate']}: dependency {extern} has no record or dep-info")
-            elif all(os.path.isabs(s) and not _within(os.path.realpath(s), roots) for s in sources):
+            elif all(os.path.isabs(s) and not _names_source(s, read_roots) for s in sources):
                 if extern not in seen:
                     seen.add(extern)
                     result["external_units"] += 1

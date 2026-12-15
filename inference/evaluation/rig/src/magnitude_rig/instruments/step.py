@@ -37,29 +37,21 @@ busy and idle, its boundaries' held and queued time, the bank's reads, the estim
 no resident cell: no streamed cell is priced against one (no model, no bar, no tokens compared),
 and its answer holds no × resident ratio, by construction and as an invariant it checks.
 
-Each cell reports whether its loads tuned to completion: a load whose tuning refused work for
-want of budget voids its cell. `--tuning-budget` gives each load's first tuning that many seconds
-(a budget is part of every stored result's key, so the host tunes each kernel once per budget).
-
-A cell's numbers should depend on no search. `--tuning-record FILE` keeps the configurations a run
-chose in FILE on this machine: a reference, recorded once per hardware class (a run whose search
-stopped at its budget still records, and is not voided: the file is its point).
-`--tuning-replay FILE` runs them, and `--tuning-defaults` every kernel's declared default: neither
-walks, searches or measures anything for tuning, nothing voids its cell, and each cell reports the
-units the pin did not hold, which ran at their defaults: how good the reference is for this cell.
-
-Under `mrig ab step` every round runs the base's first tuning (`harness`), so the comparison is
-of the code, never of two tunings; `--tuning own` lets each side tune, when tuning is what
-changed.
+Every cell reports actual preparation and load work per device. A deferred rank
+invalidates the comparison. `--tuning-budget` limits optional preparation time.
+`--tuning-record FILE` writes the selected executable identities. `--tuning-replay FILE`
+requires exactly that set on a later run. `--tuning-defaults` runs normal compiler choices.
+Use `--tuning own` under `mrig ab step` to compare builds that change executable selection.
 """
 
 import argparse
 import hashlib
 import json
+import math
 import shutil
 from pathlib import Path
 
-from .. import store, sync, templates
+from .. import step_profile, store, sync, templates
 from ..engine import Refused, Step, Weights
 from . import Answer, Instrument, JobResult, Measure, Plan, harness, lacking, unrecorded
 from .assess import preceded, priced
@@ -70,6 +62,10 @@ UNMEASURED = "magnitude-assess: not measured: "
 
 
 def configure(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--feasible-experiment", action="store_true",
+                        help="time one plain resident shape with isolated feasible programs and synchronized "
+                             "steps. Reports experimental prefill and decode tok/s with dispatch receipts. "
+                             "No optimized performance claim, serving authorization, qualification or A/B reuse")
     parser.add_argument("--sequences", type=int, default=1,
                         help="sequences prefilled and decoded together, lanes 0 … n − 1 of the template, "
                              "each at its context (default 1)")
@@ -79,9 +75,11 @@ def configure(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--prefill-samples", type=int, default=6,
                         help="warm prefill samples of the context, after one cold (default 6)")
     parser.add_argument("--attribution", type=int, default=3,
-                        help="further steps attributed by entry, each launch timed alone (default 3; 0 skips)")
-    parser.add_argument("--lookahead", choices=("on", "off"), default="on",
-                        help="queue each step's successor before it completes, as served")
+                        help="further decode steps attributed by operation and kernel (default 3, minimum 1)")
+    parser.add_argument("--top", type=step_profile.positive, default=step_profile.TOP,
+                        help="show the slowest N operations and kernels in each phase (default 12)")
+    parser.add_argument("--lookahead", choices=("on", "off"),
+                        help="queue a successor before completion (default on, off for --feasible-experiment)")
     parser.add_argument("--weight-cap", type=int, action="append", metavar="BYTES",
                         help="also time the model streamed under this weight cap, its experts read from storage (repeatable)")
     parser.add_argument("--tuning", choices=("replay-base", "own"), default="replay-base",
@@ -106,17 +104,19 @@ def configure(parser: argparse.ArgumentParser) -> None:
                              "driver JIT cache; the first load is cold, the second warm, and each one's wall "
                              "time is reported. The OS Metal shader cache is the user's, which this does not reach")
     parser.add_argument("--tuning-budget", type=float, metavar="SECONDS",
-                        help="seconds each load's first tuning may spend (default the engine's served budget); "
-                             "each cell reports whether its tuning completed within it")
+                        help="seconds available for optional program preparation")
     pin = parser.add_mutually_exclusive_group()
     pin.add_argument("--tuning-defaults", action="store_true",
-                     help="run every kernel's declared default configuration and tune nothing, so a cell's "
-                          "numbers depend on no search: comparable across hosts' tunings and across builds")
+                     help="use normal compiler choices without an artifact reference")
     pin.add_argument("--tuning-record", type=Path, metavar="FILE",
-                     help="keep the configurations this run tuned to, in FILE on this machine; refused if it exists")
+                     help="record compiler-selected artifact identities in FILE")
     pin.add_argument("--tuning-replay", type=Path, metavar="FILE",
-                     help="run the configurations of a recorded FILE and tune nothing; a unit it lacks runs at "
-                          "its default and is reported")
+                     help="require this run to form exactly the artifacts recorded in FILE")
+
+
+def _experimental(arguments) -> bool:
+    """Recorded invocations from before this flag are standard timings."""
+    return getattr(arguments, "feasible_experiment", False)
 
 
 def kernels(arguments) -> str:
@@ -128,7 +128,7 @@ def caches(arguments) -> tuple[tuple[str, str], ...]:
     """The environment of the run's loads: under `--cold`, the user cache the program store and
     probe answers are kept in, and CUDA's driver JIT cache, are the run's own too, so its first
     load forms everything and its second nothing it formed."""
-    if not arguments.cold:
+    if not arguments.cold and not _experimental(arguments):
         return ()
     own = f"{{runs}}/{sync.RUN_CACHES}"
     return (("XDG_CACHE_HOME", f"{own}/user"), ("CUDA_CACHE_PATH", f"{own}/nv"))
@@ -144,13 +144,14 @@ def time(arguments, *extra: str) -> tuple[str, ...]:
         harness.EXECUTABLE, "time",
         "--artifacts", "{artifacts}", "--template", templates.argument(template(arguments)),
         "--output", "{run_dir}", "--build-identity", "{build_file}",
-        "--cache-dir", kernels(arguments), "--device", arguments.backend,
+        *(("--feasible-experiment",) if _experimental(arguments) else ("--cache-dir", kernels(arguments))),
+        "--device", arguments.backend,
         "--concurrency", str(arguments.sequences),
         "--warm", str(arguments.warm), "--steps", str(arguments.steps),
         "--attribution-steps", str(arguments.attribution),
         *(("--prefill-attribution",) if arguments.attribution else ()),
         "--prefill-samples", str(arguments.prefill_samples + 1),
-        "--lookahead", arguments.lookahead,
+        "--lookahead", arguments.lookahead or ("off" if _experimental(arguments) else "on"),
         *(("--untimed",) if arguments.untimed else ()),
         *(("--tuning-budget", str(arguments.tuning_budget)) if arguments.tuning_budget else ()),
         *_pin(arguments), *extra,
@@ -193,6 +194,16 @@ def jobs(arguments, prefix: str, *pinning: str) -> tuple[tuple[str, Step], ...]:
 
 
 def plan(arguments, source, host) -> Plan:
+    if arguments.attribution < 1:
+        raise SystemExit("step: --attribution must be positive for prefill and decode profiling")
+    if _experimental(arguments) and (
+        arguments.weight_cap or arguments.resident is not None or arguments.streamed_only or arguments.cold
+        or arguments.untimed or arguments.fresh_tuning or arguments.tuning_budget is not None
+        or arguments.tuning_defaults or arguments.tuning_record or arguments.tuning_replay
+        or arguments.lookahead == "on"
+    ):
+        raise SystemExit("step: --feasible-experiment requires a plain resident timed run without tuning, "
+                         "lookahead, cache comparisons, recorded loads or weight caps")
     if arguments.streamed_only and not arguments.weight_cap:
         raise SystemExit("step: --streamed-only times streamed cells; give --weight-cap")
     if arguments.streamed_only and arguments.resident is not None:
@@ -228,6 +239,8 @@ def _option(command: list, flag: str) -> str | None:
 
 def _identity(record: dict) -> dict:
     """What a harness `time` record's cells were measured as: where, of what and how."""
+    if record.get("tool") == "harness.time.step_experiment" or "experiment" in record.get("measurements", {}):
+        raise Refused("a feasible experiment cannot supply a resident benchmark")
     command = record["command"]
     replay = _option(command, "--tuning-replay")
     return {
@@ -246,7 +259,7 @@ def _wanted(arguments, source, host: str) -> dict:
     return {
         "host": host, "model": arguments.model, "build": source.identity.to_json(),
         "backend": arguments.backend, "sequences": str(arguments.sequences),
-        "lookahead": arguments.lookahead, "untimed": arguments.untimed,
+        "lookahead": arguments.lookahead or "on", "untimed": arguments.untimed,
         "tuning_budget": str(arguments.tuning_budget) if arguments.tuning_budget else None,  # as `time` passes it
         "tuning_defaults": arguments.tuning_defaults,
         "tuning_replay": arguments.tuning_replay and arguments.tuning_replay.name,
@@ -277,6 +290,8 @@ def _recorded_step(arguments) -> JobResult:
 
 
 def alternate(arguments, side: str, index: int) -> tuple[tuple[str, Step], ...]:
+    if _experimental(arguments):
+        raise SystemExit("ab step: --feasible-experiment timings are isolated from performance comparisons")
     if arguments.resident is not None:
         raise SystemExit("ab step: each side's resident step is timed in its own rounds; --resident is step's alone")
     if arguments.tuning_record:
@@ -344,7 +359,8 @@ def _entries(detail: dict) -> list[dict] | str:
     missing = sorted({path for row in entries for path in lacking(row, *ENTRY_FIELDS)})
     if missing:
         return unrecorded("attribution", missing)
-    return sorted(entries, key=lambda row: -row["device_ms_per_step"])
+    return sorted((row for row in entries if row["device_ms_per_step"] is not None),
+                  key=lambda row: -row["device_ms_per_step"])
 
 
 def _table(title: str, entries: list[dict] | str, unit: str) -> list[str]:
@@ -365,6 +381,10 @@ def _table(title: str, entries: list[dict] | str, unit: str) -> list[str]:
 def _timed(arguments, result: JobResult) -> tuple[dict, dict, float, float, float, float]:
     detail = cell(result, "decode")["detail"]
     prefill = cell(result, "prefill")["detail"]
+    return _intervals(detail, prefill)
+
+
+def _intervals(detail: dict, prefill: dict) -> tuple[dict, dict, float, float, float, float]:
     # Each step's time from the completion before it (the first has none; `_unmeasured` refuses
     # a record whose later steps lack one).
     step_ms, half = median_interval([step["interval_ms"] for step in detail["steps"][1:]])
@@ -611,36 +631,69 @@ def _bar(bar: dict | None, bank: dict | None) -> list[str]:
     return lines
 
 
+def _decision_warnings(phase: str, detail: dict) -> list[str]:
+    """Count and surface any fallback, unranked, or unresolved decisions recorded
+    on a step cell or its attribution runs."""
+    non_priced_statuses = {"fallback", "unranked", "unresolved", "unknown"}
+    counts: dict[str, int] = {}
+    receipts: list[dict] = []
+    if isinstance(detail.get("execution"), dict):
+        receipts.append(detail["execution"])
+    attribution = detail.get("attribution") or {}
+    for run in step_profile._runs(attribution):
+        if isinstance(run.get("execution"), dict):
+            receipts.append(run["execution"])
+    for receipt in receipts:
+        for decision in receipt.get("decisions") or ():
+            ranking = decision.get("ranking", "unknown")
+            if ranking in non_priced_statuses:
+                counts[ranking] = counts.get(ranking, 0) + 1
+    if not counts:
+        return []
+    summary = ", ".join(f"{n} {status}" for status, n in sorted(counts.items()))
+    return [f"  {phase} selection decisions · {summary}"]
+
+
+def _comparison_status(detail: dict) -> tuple[str | None, list[str]]:
+    comparison = (detail.get("attribution") or {}).get("comparison")
+    if comparison is None:
+        if "selection" in detail:
+            return "unverified", ["primary vs attribution comparison missing"]
+        return None, []
+    if not isinstance(comparison, dict):
+        return "unverified", ["invalid primary vs attribution comparison"]
+    status = comparison.get("status")
+    reasons = comparison.get("reasons") if isinstance(comparison.get("reasons"), list) else []
+    if status not in {"matched", "different", "unverified"}:
+        return "unverified", reasons or ["invalid primary vs attribution comparison status"]
+    return status, [str(r) for r in reasons]
 def _failed(label: str, result: JobResult) -> list[str]:
     """A harness that exited unmeasured: its exit and last lines."""
     return [f"{label}harness time exited {result.code}", *result.output()[-15:]]
 
 
 def _tuning(arguments, label: str, result: JobResult) -> tuple[str, bool]:
-    """Whether every load of a cell tuned to completion: each load's budget event (the harness's
-    `tuning.jsonl`, tuning-trace/3) refused no work for want of budget. A load that searched
-    nothing, every unit stored, has no budget event. Under a pin that tunes nothing there is no
-    search to be incomplete: the line says what the pin held. A recording's cell is not its
-    point, and stands whatever its search reached."""
+    """Report actual toolchain work and incomplete preparations."""
     path = result.directory / "tuning.jsonl"
     if not path.exists():
-        return f"  {label}tuning not recorded by this build's harness", True
-    events = [json.loads(line) for line in path.read_text().splitlines()]
-    if arguments.tuning_defaults or arguments.tuning_replay:
-        choices = [event for event in events if event.get("event") == "pinned"]
-        absent = [event["entry"] for event in choices if event["choice"] == "not_replayed"]
-        held = len(choices) - len(absent)
-        missing = f": {', '.join(sorted(set(absent)))}" if absent else ""
-        return f"  {label}tuning pinned: {held} units held, {len(absent)} not in the pin ran at default{missing}", True
-    budgets = [event for event in events if event.get("event") == "budget"]
-    refused = [offer for event in budgets for offer in event["refused"]]
-    if refused:
-        spent = ", ".join(f"{event['used_seconds']:.0f} of {event['budget_seconds']:.0f} s" for event in budgets)
-        units = "; ".join(f"{offer['unit']} ({offer['class']}, {offer['reason']})" for offer in refused)
-        verdict = "" if arguments.tuning_record else " · VOID"
-        line = f"  {label}tuning incomplete: {len(refused)} pieces of work refused ({spent}): {units}{verdict}"
-        return line, bool(arguments.tuning_record)
-    return f"  {label}tuning complete ({len(budgets)} searching loads)", True
+        return f"  {label}formation unrecorded", True
+    records = [json.loads(line) for line in path.read_text().splitlines()]
+    if not records or any(r.get("work") not in {"prepare", "load", "deferred"} for r in records):
+        return f"  {label}missing compiler formation records · VOID", False
+    deferred = [str(r["rank"]) for r in records if r["work"] == "deferred"]
+    if deferred:
+        return f"  {label}preparation deferred for ranks {', '.join(deferred)} · VOID", False
+    stats = []
+    for work in ("prepare", "load"):
+        rows = [r for r in records if r["work"] == work]
+        if rows:
+            formed = sum(row["programs"] for row in rows)
+            compiles = sum(row["compiles"] for row in rows)
+            misses = sum(row["load_misses"] for row in rows)
+            stats.append(f"{work} {formed} programs, {compiles} compiles, {misses} reload misses")
+    if arguments.tuning_replay:
+        stats.append("artifact reference verified")
+    return f"  {label}formation · {' · '.join(stats)}", True
 
 
 def _graphs(detail: dict, prefill: dict) -> str:
@@ -827,7 +880,62 @@ def _streamed_only(arguments, results: dict[str, JobResult]) -> Answer:
     return Answer(tuple(lines), ok, measures)
 
 
+def _experiment(arguments, result: JobResult) -> Answer:
+    """Report only synchronized observations. No Measure can enter an A/B result."""
+    if result.code != 0:
+        return Answer(tuple(_failed("experiment ", result)), False)
+    record = json.loads((result.directory / "result.json").read_text())
+    objective = "feasible_step_experiment"
+    measurement = record.get("measurements", {})
+    experiment = measurement.get("experiment", {})
+    if (record.get("tool") != "harness.time.step_experiment" or set(measurement) != {"experiment"}
+            or experiment.get("objective") != objective or not experiment.get("plan")):
+        return Answer(("missing isolated feasible step experiment record",), False)
+    cells = experiment.get("cells", [])
+    if [cell.get("phase") for cell in cells] != ["prefill", "decode"]:
+        return Answer(("expected one prefill and one decode experiment",), False)
+    evidence = []
+    for cell in cells:
+        receipt = cell.get("detail", {}).get("execution", {})
+        programs = receipt.get("programs", [])
+        steps = [s for s in receipt.get("steps", []) if s.get("family") and s.get("calls")]
+        if (cell.get("concurrency") != arguments.sequences or receipt.get("objective") != objective
+                or not programs or not steps or (cell["phase"] == "decode" and len(steps) != arguments.steps)
+                or any(program.get("submissions", 0) <= 0 for program in programs)):
+            return Answer((f"missing {cell['phase']} experiment execution evidence",), False)
+        evidence.append(f"{cell['phase']} {len(steps)} steps, {len(programs)} programs")
+    prefill, detail = (cell["detail"] for cell in cells)
+    steps = detail.get("steps", [])
+    samples = prefill.get("samples_ms", [])
+    intervals = [step.get("interval_ms") for step in steps[1:]]
+    if (cells[1].get("mode") != "plain" or detail.get("lookahead") is not False
+            or len(steps) != arguments.steps or len(samples) != arguments.prefill_samples
+            or not intervals or not samples or not all(
+                isinstance(ms, (float, int)) and math.isfinite(ms) and ms > 0
+                for ms in [*intervals, *samples, prefill.get("rows")])):
+        return Answer(("incomplete synchronized experiment timing",), False)
+    _, _, ms, half, pre_ms, pre_half = _intervals(detail, prefill)
+    unsteady, steady = _unsteady(detail, prefill)
+    return Answer((
+        f"Feasible step experiment · {arguments.template.name} × {arguments.sequences} · synchronized · no optimized performance claim",
+        f"  prefill {pre_ms:.3f} ± {pre_half:.3f} ms · {1000 * prefill['rows'] / pre_ms:.1f} tok/s",
+        f"  decode {ms:.3f} ± {half:.3f} ms/step · {1000 * arguments.sequences / ms:.1f} tok/s",
+        f"  execution receipts in step/result.json · {' · '.join(evidence)}",
+        *unsteady,
+    ), steady)
+
+
 def answer(arguments, results: dict[str, JobResult]) -> Answer:
+    for name, job in results.items():
+        if job.code != 0 or name == "measure":
+            continue
+        try:
+            measured = json.loads((job.directory / "result.json").read_text())["measurements"]
+            step_profile.validate(measured, getattr(arguments, "attribution", None))
+        except (KeyError, ValueError, TypeError, OSError, AttributeError) as error:
+            return Answer((f"{name} invalid step profile · {error}",), False)
+    if _experimental(arguments):
+        return _experiment(arguments, results["step"])
     if arguments.tuning_record:
         run = next(iter(results.values())).directory.parent
         shutil.copyfile(run / harness.PINS.removeprefix("{runs}/"), arguments.tuning_record)
@@ -842,7 +950,11 @@ def answer(arguments, results: dict[str, JobResult]) -> Answer:
     detail, prefill, step_ms, half, prefill_ms, prefill_half = _timed(arguments, result)
     entries = _entries(detail)
     prefill_entries = _entries(prefill)
-    launches = round(sum(row["launches_per_step"] for row in entries)) if isinstance(entries, list) and entries else None
+    launches = (
+        round(sum(row["launches_per_step"] for row in entries))
+        if isinstance(entries, list) and entries
+        else None
+    )
     together = f" × {arguments.sequences}" if arguments.sequences > 1 else ""
     tok_s = 1000 * arguments.sequences / step_ms
     cold = "" if lacking(prefill, "cold_ms") else f" · cold {prefill['cold_ms']:.1f} ms"
@@ -863,6 +975,17 @@ def answer(arguments, results: dict[str, JobResult]) -> Answer:
         lines.insert(0, "UNTIMED (no thermal gate): the times below are not judged")
     tuning, ok = _tuning(arguments, "resident ", result)
     ok = ok and steady
+    lines += _decision_warnings("decode", detail)
+    lines += _decision_warnings("prefill", prefill)
+    decode_cmp_status, decode_cmp_reasons = _comparison_status(detail)
+    prefill_cmp_status, prefill_cmp_reasons = _comparison_status(prefill)
+    for phase_label, status, reasons in (
+        ("decode", decode_cmp_status, decode_cmp_reasons),
+        ("prefill", prefill_cmp_status, prefill_cmp_reasons),
+    ):
+        if status in {"different", "unverified"}:
+            suffix = "".join(f" · {reason}" for reason in reasons)
+            lines.append(f"  {phase_label} attribution vs primary · {status}{suffix} · per-entry measures withheld")
     if entries:
         lines += _table("decode entry", entries, "ms/step")
     if prefill_entries:
@@ -871,8 +994,15 @@ def answer(arguments, results: dict[str, JobResult]) -> Answer:
         "step_ms": Measure(step_ms, "ms", half, lower_is_better=True),
         "prefill_ms": Measure(prefill_ms, "ms", prefill_half, lower_is_better=True),
     }
-    for prefix, rows in (("entry", entries), ("prefill entry", prefill_entries)):
+    for prefix, rows, cmp_status in (
+        ("entry", entries, decode_cmp_status),
+        ("prefill entry", prefill_entries, prefill_cmp_status),
+    ):
+        if cmp_status in {"different", "unverified"}:
+            continue
         for row in rows if isinstance(rows, list) else ():
+            if row.get("status", "timed") != "timed":
+                continue
             measures[f"{prefix} {row['entry']}"] = Measure(row["device_ms_per_step"], "ms", None, True)
     if arguments.weight_cap:
         measure = results["measure"]

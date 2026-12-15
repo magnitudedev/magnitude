@@ -132,5 +132,78 @@ class RemoteCommandTests(unittest.TestCase):
             self.assertIn(str(src_dir), store_file)
 
 
+@unittest.skipUnless(os.name == "posix", "POSIX controller")
+class CompilerCacheTests(unittest.TestCase):
+    def setUp(self):
+        from magnitude_rig.host.cache import LOOPBACK_ENDPOINT
+
+        self.key = "SCCACHE_WEBDAV_ENDPOINT"
+        self.remote = Remote("builder", False, False, "Linux", "x86_64", sys.executable,
+                             "/rig", "/models", "/agent.zip", {self.key: LOOPBACK_ENDPOINT, "OTHER": "ok"},
+                             ("cpu",), True)
+
+    def test_direct_local_and_non_linux_never_open_a_channel(self):
+        from dataclasses import replace
+        from unittest.mock import patch
+
+        from magnitude_rig.connection import cache_connection
+        from magnitude_rig.host.cache import ENDPOINT
+
+        with patch("subprocess.Popen") as ssh:
+            for fields in ({"local": True}, {"system": "Darwin"}, {"windows": True},
+                           {"env": {}}, {"env": {self.key: ENDPOINT}}):
+                remote = replace(self.remote, **fields)
+                with cache_connection(remote, self.fail) as configured:
+                    self.assertIs(configured, remote)
+            ssh.assert_not_called()
+
+    def test_cache_channels_overlap_and_close_on_error(self):
+        from unittest.mock import patch
+
+        from magnitude_rig.connection import cache_connection
+        from magnitude_rig.host.cache import BIND, PORT
+        from magnitude_rig.host.cache_link import READY
+
+        popen = subprocess.Popen
+        channels = []
+
+        def ssh(argv, **kwargs):
+            forward = argv[argv.index("-R") + 1]
+            self.assertTrue(forward.startswith("/tmp/mrig-cache-"))
+            self.assertTrue(forward.endswith(f".sock:{BIND}:{PORT}"))
+            self.assertEqual(argv[argv.index("-S") + 1], "none")
+            process = popen([sys.executable, "-c",
+                             f"import sys; print({READY!r}, flush=True); sys.stdin.read()"], **kwargs)
+            channels.append((forward, process))
+            return process
+
+        with patch("subprocess.Popen", side_effect=ssh), self.assertRaisesRegex(RuntimeError, "stopped"):
+            with cache_connection(self.remote, lambda _: None) as first:
+                with cache_connection(self.remote, lambda _: None) as second:
+                    self.assertIs(first, self.remote)
+                    self.assertIs(second, self.remote)
+                    self.assertNotEqual(channels[0][0], channels[1][0])
+                self.assertEqual(channels[1][1].poll(), 0)
+                self.assertIsNone(channels[0][1].poll())
+                raise RuntimeError("stopped")
+        self.assertEqual(channels[0][1].poll(), 0)
+
+    def test_unreachable_cache_falls_back_without_changing_the_host(self):
+        from unittest.mock import patch
+
+        from magnitude_rig.connection import cache_connection
+
+        popen = subprocess.Popen
+
+        def unavailable(argv, **kwargs):
+            return popen([sys.executable, "-c", "raise SystemExit(255)"], **kwargs)
+
+        for failure in (unavailable, FileNotFoundError("ssh")):
+            with patch("subprocess.Popen", side_effect=failure):
+                with cache_connection(self.remote, lambda _: None) as local:
+                    self.assertEqual(local.env, {"OTHER": "ok"})
+                    self.assertIn(self.key, self.remote.env)
+
+
 if __name__ == "__main__":
     unittest.main()

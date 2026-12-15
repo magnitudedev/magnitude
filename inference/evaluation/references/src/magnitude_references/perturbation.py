@@ -31,17 +31,20 @@ VARIANT = "perturbed:"
 CHANCES = 24  # a value moves down on draw 0, up on draw 1, of 24 equally likely
 MXFP4_BLOCK, MXFP4_BYTES = 32, 17  # values per block; one E8M0 byte, then 16 bytes of nibble pairs
 NVFP4_SUBS, NVFP4_SUB_BLOCK, NVFP4_BYTES = 4, 16, 36  # 4 sub-blocks of 16: 4 UE4M3 scales + 4*8 nibble-pair bytes
+Q6_K_BLOCK, Q6_K_SCALES, Q6_K_BYTES = 256, 16, 210  # 256 6-bit codes (ql[128] + qh[64]), 16 int8 scales, 1 F16 d
 
 
 @dataclass(frozen=True)
 class Format:
-    """A stored format's codes as integers ordered by value: sign-magnitude when `signed` (the top of `bits`
-    is the sign; +0 and -0 are one value), unsigned otherwise. `largest` is the largest finite magnitude code:
-    a code above it is not a finite value and never moves, and nothing moves past it."""
+    """A stored format's codes as integers ordered by value: two's-complement when `twos_complement`,
+    sign-magnitude when `signed` (the top of `bits` is the sign; +0 and -0 are one value), unsigned otherwise.
+    `largest` is the largest finite magnitude code: a code above it is not a finite value and never moves, and
+    nothing moves past it."""
     name: str
     bits: int
     signed: bool
     largest: int
+    twos_complement: bool = False
 
 
 F32 = Format("F32", 32, True, 0x7F7F_FFFF)
@@ -54,6 +57,8 @@ E8M0 = Format("E8M0", 8, False, 254)  # 2^(b - 127); 255 is NaN (OCP MX)
 # An FP8 weight's UE8M0 tile exponent, within the range where its products are exact in float32
 # (precision.md, "Block-scaled FP8 weights"): a file holds no byte above 246.
 UE8M0 = Format("UE8M0", 8, False, 246)
+U6 = Format("U6", 6, False, 63)  # unsigned 6-bit offset-binary Q6_K code (q - 32 in -32..+31)
+I8 = Format("I8", 8, True, 127, twos_complement=True)  # signed 8-bit two's-complement scale (-128..+127)
 
 ELEMENTS = {Q.F32: (F32, np.uint32), Q.F16: (F16, np.uint16), Q.BF16: (BF16, np.uint16), Q.F8_E4M3: (E4M3, np.uint8)}
 E2M1_VALUES = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0])
@@ -65,6 +70,14 @@ def move(codes: np.ndarray, steps: np.ndarray, format: Format) -> np.ndarray:
     # the narrowest signed integers that hold every ordinal and its move
     work = np.int16 if format.bits <= 8 else np.int32 if format.bits <= 16 else np.int64
     wide = codes.astype(work)
+    if format.twos_complement:
+        sign = work(1 << (format.bits - 1))
+        low = -sign
+        ordinal = np.where(wide >= sign, wide - (sign << 1), wide)
+        moved = ordinal + steps
+        stays = (steps == 0) | (moved < low) | (moved > format.largest)
+        encoded = np.where(moved < 0, moved + (sign << 1), moved)
+        return np.where(stays, wide, encoded).astype(codes.dtype)
     if format.signed:
         sign = work(1 << (format.bits - 1))
         magnitude = wide & (sign - 1)
@@ -155,6 +168,42 @@ def nvfp4_moved(blocks: np.ndarray, rows: np.ndarray, scale_key: np.uint64, valu
                     out[r, b, base + k] = low | (high << 4)
 
 
+@numba.njit(nogil=True, cache=True)
+def q6_k_moved(blocks: np.ndarray, rows: np.ndarray, d_key: np.uint64, scale_key: np.uint64, value_key: np.uint64,
+               d_moves: np.ndarray, scale_moves: np.ndarray, value_moves: np.ndarray, out: np.ndarray) -> None:
+    """Q6_K super-blocks [n, super-blocks a row, 210] of GGUF rows `rows` [n], moved into `out`:
+    ql[0..128] and qh[128..192] hold 256 6-bit offset-binary codes (q - 32 in -32..+31),
+    scales[192..208] hold 16 signed int8 sub-block scales (one per 16 elements), and
+    d[208..210] holds 1 little-endian F16 super-block scale."""
+    count = blocks.shape[1]
+    for r in range(blocks.shape[0]):
+        for b in range(count):
+            super_block = rows[r] * count + b
+            first = super_block * Q6_K_BLOCK
+            for part in range(2):
+                ql_base = 64 * part
+                qh_base = 128 + 32 * part
+                elem_base = first + 128 * part
+                for j in range(32):
+                    l0 = blocks[r, b, ql_base + j]
+                    l1 = blocks[r, b, ql_base + 32 + j]
+                    h = blocks[r, b, qh_base + j]
+                    q0 = value_moves[draw(value_key, elem_base + j), (l0 & 0x0F) | ((h & 0x03) << 4)]
+                    q1 = value_moves[draw(value_key, elem_base + 32 + j), (l1 & 0x0F) | (((h >> 2) & 0x03) << 4)]
+                    q2 = value_moves[draw(value_key, elem_base + 64 + j), (l0 >> 4) | (((h >> 4) & 0x03) << 4)]
+                    q3 = value_moves[draw(value_key, elem_base + 96 + j), (l1 >> 4) | (((h >> 6) & 0x03) << 4)]
+                    out[r, b, ql_base + j] = (q0 & 0x0F) | ((q2 & 0x0F) << 4)
+                    out[r, b, ql_base + 32 + j] = (q1 & 0x0F) | ((q3 & 0x0F) << 4)
+                    out[r, b, qh_base + j] = (q0 >> 4) | ((q1 >> 4) << 2) | ((q2 >> 4) << 4) | ((q3 >> 4) << 6)
+            scale_base = super_block * Q6_K_SCALES
+            for s in range(Q6_K_SCALES):
+                out[r, b, 192 + s] = scale_moves[draw(scale_key, scale_base + s), blocks[r, b, 192 + s]]
+            raw_d = np.uint16(blocks[r, b, 208]) | (np.uint16(blocks[r, b, 209]) << np.uint16(8))
+            moved_d = d_moves[draw(d_key, super_block), raw_d]
+            out[r, b, 208] = moved_d & np.uint16(0xFF)
+            out[r, b, 209] = moved_d >> np.uint16(8)
+
+
 @cache
 def moves(format: Format) -> np.ndarray:
     """`move` tabulated for a format of at most 16 bits: [draw (0 down, 1 stay, 2 up), code] -> moved code."""
@@ -210,6 +259,12 @@ class Perturbation:
             blocks = data.reshape(len(rows), -1, NVFP4_BYTES)
             moved = np.empty_like(blocks)
             nvfp4_moved(blocks, rows, self.key(name + "/scales"), self.key(name), moves(UE4M3), moves(E2M1), moved)
+            return moved.reshape(data.shape)
+        if kind == Q.Q6_K and encoding is None:
+            blocks = data.reshape(len(rows), -1, Q6_K_BYTES)
+            moved = np.empty_like(blocks)
+            q6_k_moved(blocks, rows, self.key(name + "/d"), self.key(name + "/scales"), self.key(name),
+                       moves(F16), moves(I8), moves(U6), moved)
             return moved.reshape(data.shape)
         if kind == Q.I8 and encoding is not None:
             format, dtype = encoding, np.uint8

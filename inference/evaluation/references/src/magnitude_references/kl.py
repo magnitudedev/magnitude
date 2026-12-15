@@ -14,15 +14,16 @@ same tokens (another engine, or the reference under another engine's storage): t
 against it as against a base, and is within the yardstick when no metric regressed.
 
 Or the precision system's own storage-resolution bar (`inference/docs/precision.md`, "Storage resolution
-supplies the yardstick"; DeepSeek V4.1's D11 as amended 2026-11-10): the reference built again over its stored
-values moved by one step of their formats, once per draw (the `perturbed:<seed>` variant, `perturbation.py`, each
-cached by its own identity beside the reference). Each row's bar is α² times the largest KL to the reference over
-the draws: α² because a local ratio r ≤ α costs r² at model level by the square law, and the largest because one
-draw's KL can fall far below the perturbation's own spread at a row. A row is judgeable while its bar is below
-ln V - H, the KL of a uniform guess from the reference's distribution there (entropy H): a bar at or past it would
-admit the guess. Unjudgeable rows are reported apart with their top-1 agreement. The build is within the bar when it
-has judgeable rows and every one is within its own bar; a zero bar admits no nonzero KL. Each row over is reported
-with its ratio KL / bar and whether its top-1 flipped.
+supplies the yardstick"): the reference built again over its stored values moved by one step of their formats,
+once per draw (the `perturbed:<seed>` variant, `perturbation.py`, each cached by its own identity beside the
+reference). Under `FidelityMargin` (M2b), local RMS allowance scales as `2^(-1.85) * sqrt(b_model)` while
+storage perturbation scales with `b`, so no universal fixed KL multiplier follows; the model-level KL
+observable uses its own explicit `FidelityMargin` policy (`kl_bar_scale = 1.0`, comparing each row's KL
+directly against the largest perturbed-storage draw KL at that row). A row is judgeable while its bar is below
+ln V - H, the KL of a uniform guess from the reference's distribution there (entropy H): a bar at or past it
+would admit the guess. Unjudgeable rows are reported apart with their top-1 agreement. The build is within the
+bar when it has judgeable rows and every one is within its own bar; a zero bar admits no nonzero KL. Each row
+over is reported with its ratio KL / bar and whether its top-1 flipped.
 
 The perturbation's KL at a row is heavy-tailed: on near-certain rows one draw's can sit three decades past the
 others', so a build that is itself pure perturbation noise can be over its bar at a few such rows, and fails: an
@@ -36,20 +37,51 @@ references stay in the host's cache, and the yardstick is the caller's.
 import json
 import math
 from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
 import numpy as np
-from magnitude_rig.host.identity import recorded_sha256
+from magnitude_rig.host.identity import recorded_sha256, sha256
 
 from magnitude_references import quality, rendering
 from magnitude_references.cache import Reference, check, obtain
 from magnitude_references.contract import LOGITS, read_artifacts, read_logits
 
 QUALITY_BAR = 0.02  # relative change a metric must exceed, beyond its paired 95% interval
-ALPHA = 8  # the engine's standard α (precision.md)
 QUANTILES = {"median": 0.5, "p90": 0.9, "p99": 0.99, "max": 1.0}  # of the ratios KL / bar reported
 Mode = Literal["model", "slice"]
+
+
+@dataclass(frozen=True)
+class FidelityMargin:
+    """Observable-specific fidelity policy aligned with `seismic_lang::precision::FidelityMargin` (M2b).
+
+    Local RMS allowance (`2^(-local_margin_bits) * sqrt(max(b_sto, floor_rms))`) and
+    model-level next-token KL are distinct observables; no universal fixed multiplier
+    maps one to the other. Under the empirical storage-resolution yardstick, each row's
+    KL bar is `kl_bar_scale` (1.0) times the largest perturbed-storage draw KL at that row.
+    """
+
+    observable: str = "next_token_kl"
+    kl_bar_scale: float = 1.0
+    local_margin_bits: float = 1.85
+
+    def __post_init__(self) -> None:
+        if not math.isfinite(self.kl_bar_scale) or self.kl_bar_scale <= 0.0:
+            raise ValueError(f"kl_bar_scale must be finite and positive, got {self.kl_bar_scale}")
+        if not math.isfinite(self.local_margin_bits):
+            raise ValueError(f"local_margin_bits must be finite, got {self.local_margin_bits}")
+
+    def to_json(self) -> dict:
+        return {
+            "observable": self.observable,
+            "kl_bar_scale": self.kl_bar_scale,
+            "local_margin_bits": self.local_margin_bits,
+        }
+
+
+DEFAULT_FIDELITY_MARGIN = FidelityMargin()
 
 
 def mode_of(artifacts: Path) -> Mode:
@@ -71,10 +103,52 @@ def obtain_all(rendered: Path, artifacts: Path, build_identity: Path, cache: Pat
     return reference, draws
 
 
+def _receipt(directory: Path, numerical: bool) -> dict:
+    """Bind a numerical judgement to this execution before consuming its logits."""
+    path = directory / f"{LOGITS}.json"
+    header = json.loads(path.read_text())
+    objective = "numerical_qualification"
+    if not numerical:
+        if "qualification" in header or header.get("objective") == objective:
+            raise ValueError("numerical logits require a standalone --numerical-qualification judgement")
+        return {}
+    if header.get("objective") != objective or "scoring" in header or not header.get("rows"):
+        raise ValueError("missing or mixed numerical qualification receipt")
+    check_execution(header.get("qualification", {}), len(header["rows"]))
+    if (header.get("logits_sha256") != sha256(directory / f"{LOGITS}.f32")
+            or header.get("rendered_digest") != sha256(directory / rendering.RENDERED)):
+        raise ValueError("numerical receipt differs from the scored logits or rendered tokens")
+    return {"objective": objective, "receipt_sha256": sha256(path)}
+
+
+def check_execution(witness: dict, rows: int) -> None:
+    """Validate a dispatch receipt independently of the caller's output format."""
+    objective = "numerical_qualification"
+    execution = witness.get("execution", {})
+    if (witness.get("objective") != objective or execution.get("objective") != objective
+            or not witness.get("device") or not witness.get("plan") or not execution.get("programs")
+            or witness.get("rows") != rows):
+        raise ValueError("missing or mixed numerical qualification receipt")
+    for program in execution["programs"]:
+        if (not all(program.get(key) for key in ("device", "entry", "precision", "artifact"))
+                or not isinstance(program.get("opening"), int) or program.get("submissions", 0) <= 0
+                or len(program.get("dispatch", ())) != 32 or "performance_uncertified" not in program.get("obligations", [])):
+            raise ValueError("incomplete numerical dispatch receipt")
+    prepared = witness.get("preparation_dispatches")
+    if not isinstance(prepared, int) or not 0 <= prepared < sum(p["submissions"] for p in execution["programs"]):
+        raise ValueError("numerical receipt has no submissions beyond preparation")
+
+
 def run(logits: Path, artifacts: Path, build_identity: Path, cache: Path, output: Path,
         base: Path | None, own_rendering: Path | None, yardstick: Path | None,
-        variant: str | None = None, perturbed: tuple[int, ...] = ()) -> dict:
+        variant: str | None = None, perturbed: tuple[int, ...] = (), *, numerical_qualification: bool = False) -> dict:
     """`perturbed`: the seeds of the storage-resolution bar's draws to judge the build by (module docstring)."""
+    if numerical_qualification and (base is not None or yardstick is not None or variant is not None):
+        raise ValueError("numerical qualification takes only the model reference and its storage-resolution draws")
+    receipt = _receipt(logits, numerical_qualification)
+    for other in (base, yardstick):
+        if other is not None:
+            _receipt(other, False)
     mode = mode_of(artifacts)
     if perturbed and variant is not None:
         raise ValueError(f"the storage-resolution bar perturbs the model's numerics, not the {variant!r} variant")
@@ -86,7 +160,7 @@ def run(logits: Path, artifacts: Path, build_identity: Path, cache: Path, output
     if mode == "model":
         for judging in (reference, *draws):
             check(judging)
-    summary: dict = {"reference": reference.to_json(), "gate": {"mode": mode}}
+    summary: dict = {**receipt, "reference": reference.to_json(), "gate": {"mode": mode}}
     try:
         positions = quality.compare_outputs(reference.directory, logits)
         summary["build"] = {**quality.summarize(positions.kl, positions.agree),
@@ -129,10 +203,16 @@ def resolution(reference: Reference, draws: list[Reference], build: quality.Posi
                                 build.kl, build.agree)}
 
 
-def bars(entropy: np.ndarray, vocabulary: int, perturbed_kl: np.ndarray) -> np.ndarray:
-    """Each row's storage-resolution bar, α² times the largest of the draws' KL there (`perturbed_kl`, [draws, rows]),
-    NaN where it is not below ln V - H, the row unjudgeable (module docstring)."""
-    bar = ALPHA ** 2 * perturbed_kl.max(axis=0)
+def bars(
+    entropy: np.ndarray,
+    vocabulary: int,
+    perturbed_kl: np.ndarray,
+    *,
+    margin: FidelityMargin = DEFAULT_FIDELITY_MARGIN,
+) -> np.ndarray:
+    """Each row's storage-resolution bar under `margin`: `margin.kl_bar_scale` times the largest
+    of the draws' KL there (`perturbed_kl`, [draws, rows]), NaN where it is not below ln V - H."""
+    bar = margin.kl_bar_scale * perturbed_kl.max(axis=0)
     return np.where(bar < math.log(vocabulary) - entropy, bar, np.nan)
 
 
@@ -142,20 +222,28 @@ def ratios(kl: np.ndarray, bar: np.ndarray) -> np.ndarray:
         return np.where(bar == 0, np.where(kl == 0, 0.0, np.inf), kl / bar)
 
 
-def within_resolution(rows: Sequence[dict], entropy: np.ndarray, vocabulary: int, perturbed_kl: np.ndarray,
-                      kl: np.ndarray, agree: np.ndarray) -> dict:
+def within_resolution(
+    rows: Sequence[dict],
+    entropy: np.ndarray,
+    vocabulary: int,
+    perturbed_kl: np.ndarray,
+    kl: np.ndarray,
+    agree: np.ndarray,
+    *,
+    margin: FidelityMargin = DEFAULT_FIDELITY_MARGIN,
+) -> dict:
     """A build's per-row KL and top-1 agreement against the storage-resolution bar of the draws' KL `perturbed_kl`
     [draws, rows], the other arrays aligned by row: within when it has judgeable rows and each is within its own bar
     (`bars`). `over` lists the judgeable rows past their bar, each by its identity among `rows`, with its ratio
     KL / bar and whether its top-1 flipped. The ratios' quantiles are order statistics (the upper one where a quantile
     falls between two), so an infinite ratio never interpolates. `worst` is the judgeable row of largest ratio."""
-    bar = bars(entropy, vocabulary, perturbed_kl)
+    bar = bars(entropy, vocabulary, perturbed_kl, margin=margin)
     judgeable = ~np.isnan(bar)
     judged = np.flatnonzero(judgeable)
     ratio = ratios(kl[judged], bar[judged])
     over = [{**rows[row], "ratio": float(r), "top1_flipped": not bool(agree[row])}
             for row, r in zip(judged, ratio) if r > 1]
-    return {"alpha": ALPHA, "vocabulary": vocabulary,
+    return {"fidelity_margin": margin.to_json(), "vocabulary": vocabulary,
             "rows": {"judgeable": len(judged), "unjudgeable": int((~judgeable).sum())},
             "ratio": {name: float(np.quantile(ratio, q, method="higher")) for name, q in QUANTILES.items()}
             if len(judged) else None,

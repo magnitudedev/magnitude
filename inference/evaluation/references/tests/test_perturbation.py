@@ -8,8 +8,8 @@ import torch
 from gguf.constants import GGMLQuantizationType as Q
 
 from magnitude_references import perturbation
-from magnitude_references.perturbation import (BF16, E2M1, E4M3, E8M0, F16, F32, UE8M0, Format, Perturbation, move,
-                                               to_codes)
+from magnitude_references.perturbation import (BF16, E2M1, E4M3, E8M0, F16, F32, I8, U6, UE8M0, Format, Perturbation,
+                                               move, to_codes)
 
 E2M1_MAGNITUDES = np.array([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0])
 
@@ -26,12 +26,16 @@ def values_of(format: Format) -> tuple[np.ndarray, np.ndarray]:
         values = np.where(codes <= format.largest, np.ldexp(1.0, codes.astype(np.int32) - 127), np.nan)
     elif format == BF16:
         values = torch.from_numpy(codes.view(np.int16)).view(torch.bfloat16).double().numpy()
+    elif format == U6:
+        values = codes.astype(np.float64) - 32.0
+    elif format == I8:
+        values = codes.view(np.int8).astype(np.float64)
     else:
         values = codes.view(np.float16).astype(np.float64)
     return codes, np.where(np.isfinite(values), values, np.nan)
 
 
-@pytest.mark.parametrize("format", [E2M1, E4M3, E8M0, UE8M0, BF16, F16], ids=lambda f: f.name)
+@pytest.mark.parametrize("format", [E2M1, E4M3, E8M0, UE8M0, U6, I8, BF16, F16], ids=lambda f: f.name)
 def test_a_move_is_to_the_adjacent_value_and_stays_at_the_range_edges(format: Format) -> None:
     codes, values = values_of(format)
     finite = np.unique(values[~np.isnan(values)])
@@ -129,7 +133,7 @@ def test_tabulated_moves_equal_the_definition() -> None:
     """`stored` evaluates moves through tables (`moves`, and MXFP4's compiled blocks); each equals `move` with
     `steps`, the definition: every code of every format of at most 16 bits under every draw, and MXFP4 blocks nibble
     by nibble."""
-    for format in (BF16, F16, E4M3, E2M1, E8M0, UE8M0):
+    for format in (BF16, F16, E4M3, E2M1, E8M0, UE8M0, U6, I8):
         codes = np.arange(1 << format.bits, dtype=np.uint8 if format.bits <= 8 else np.uint16)
         for draw, step in enumerate((-1, 0, 1)):
             assert np.array_equal(perturbation.moves(format)[draw], move(codes, np.int8(step), format)), format
@@ -144,3 +148,85 @@ def test_tabulated_moves_equal_the_definition() -> None:
                    E2M1)
     expected = np.concatenate((scales[..., None], nibbles[..., :16] | (nibbles[..., 16:] << np.uint8(4))), axis=-1)
     assert np.array_equal(moved, expected.reshape(data.shape))
+
+
+def test_q6_k_storage_resolution_perturbation_matches_definition_and_dequantizes() -> None:
+    """Q6_K perturbs its three stored planes independently — 256 6-bit codes (`U6`), 16 two's-complement
+    int8 sub-block scales (`I8`), and 1 F16 super-block scale (`F16`) — matching `move` with `steps`
+    bit-for-bit, preserving range edges, and matching gguf-py's exact Q6_K dequantization layout."""
+    from gguf.quants import dequantize
+
+    rng = np.random.default_rng(19)
+    rows, super_blocks = np.array([0, 5, 17, 1024]), 4
+    data = rng.integers(0, 256, (len(rows), super_blocks * 210), dtype=np.uint8)
+    # Place finite F16 scales (avoiding NaN/Inf in random bytes) plus explicit boundary cases on block 0.
+    raw = data.reshape(len(rows), super_blocks, 210).copy()
+    finite_d = np.array([0.0625, 0.125, -0.25, 1.0, 0.5, -0.03125, 2.0, 0.25], dtype=np.float16)
+    d_vals = rng.choice(finite_d, size=(len(rows), super_blocks))
+    raw[..., 208:210] = d_vals.view(np.uint8).reshape(len(rows), super_blocks, 2)
+    # Boundary codes on row 0, block 0: ql/qh extremes (0 and 63) and int8 scale extremes (-128 and +127).
+    raw[0, 0, :64] = 0xF0  # low nibble 0, high nibble 15
+    raw[0, 0, 128:160] = 0xF0  # high bits 0 for elements 0..63, 3 for elements 64..127 -> codes 0 and 63
+    raw[0, 0, 192:200] = np.uint8(0x80)  # -128
+    raw[0, 0, 200:208] = np.uint8(0x7F)  # +127
+    data = raw.reshape(len(rows), super_blocks * 210)
+
+    p = Perturbation(7)
+    name = "token_embd.weight"
+    moved = p.stored(name, Q.Q6_K, super_blocks * 256, data, rows)
+
+    # Independent reference implementation using `move` + `steps` and exact Q6_K layout.
+    sb = rows[:, None] * super_blocks + np.arange(super_blocks)
+    low, high = raw[..., :128], raw[..., 128:192]
+    parts = []
+    for part in range(2):
+        l = low[..., 64 * part:64 * part + 64]
+        h = high[..., 32 * part:32 * part + 32]
+        parts += [
+            (l[..., :32] & np.uint8(0x0F)) | ((h & np.uint8(0x03)) << np.uint8(4)),
+            (l[..., 32:] & np.uint8(0x0F)) | (((h >> np.uint8(2)) & np.uint8(0x03)) << np.uint8(4)),
+            (l[..., :32] >> np.uint8(4)) | (((h >> np.uint8(4)) & np.uint8(0x03)) << np.uint8(4)),
+            (l[..., 32:] >> np.uint8(4)) | (((h >> np.uint8(6)) & np.uint8(0x03)) << np.uint8(4)),
+        ]
+    q = np.concatenate(parts, axis=-1)
+    q_moved = move(q, p.steps(name, sb[..., None] * 256 + np.arange(256)), U6)
+    out_ql = np.empty_like(low)
+    out_qh = np.empty_like(high)
+    for part in range(2):
+        base = 128 * part
+        q0, q1, q2, q3 = (q_moved[..., base + 32 * k:base + 32 * (k + 1)] for k in range(4))
+        out_ql[..., 64 * part:64 * part + 32] = (q0 & np.uint8(0x0F)) | ((q2 & np.uint8(0x0F)) << np.uint8(4))
+        out_ql[..., 64 * part + 32:64 * part + 64] = (q1 & np.uint8(0x0F)) | ((q3 & np.uint8(0x0F)) << np.uint8(4))
+        out_qh[..., 32 * part:32 * part + 32] = (
+            (q0 >> np.uint8(4))
+            | ((q1 >> np.uint8(4)) << np.uint8(2))
+            | ((q2 >> np.uint8(4)) << np.uint8(4))
+            | ((q3 >> np.uint8(4)) << np.uint8(6))
+        )
+    scales_moved = move(raw[..., 192:208], p.steps(name + "/scales", sb[..., None] * 16 + np.arange(16)), I8)
+    d_u16 = np.ascontiguousarray(raw[..., 208:210]).view(np.uint16)[..., 0]
+    d_moved = move(d_u16, p.steps(name + "/d", sb), F16).view(np.uint8).reshape(len(rows), super_blocks, 2)
+    expected = np.concatenate((out_ql, out_qh, scales_moved, d_moved), axis=-1).reshape(data.shape)
+    assert np.array_equal(moved, expected)
+
+    # Row-order / subset invariance: perturbing a single row matches its slice of the full batch.
+    assert np.array_equal(p.stored(name, Q.Q6_K, super_blocks * 256, data[2:3], rows[2:3]), moved[2:3])
+
+    # Every perturbed dequantized value differs from baseline by an exact finite delta (no wrap-around
+    # across -128/+127 or 0/63, and when scales & d stay fixed, |delta| is 0 or |d * scale|).
+    base_f = dequantize(data, Q.Q6_K)
+    moved_f = dequantize(moved, Q.Q6_K)
+    assert np.isfinite(moved_f).all()
+    assert not np.array_equal(base_f, moved_f)
+    # Check elements where scale and d did not move: delta must be strictly in {-step, 0, +step}.
+    d_unchanged = (d_moved == raw[..., 208:210]).all(axis=-1)
+    scale_unchanged = (scales_moved == raw[..., 192:208])
+    fixed_step = np.repeat(d_unchanged[..., None] & scale_unchanged, 16, axis=-1).reshape(len(rows), -1)
+    step = np.repeat(
+        np.abs(d_vals.astype(np.float32)[..., None] * raw[..., 192:208].view(np.int8).astype(np.float32)),
+        16,
+        axis=-1,
+    ).reshape(len(rows), -1)
+    delta = np.abs(moved_f - base_f)[fixed_step]
+    expected_step = step[fixed_step]
+    assert np.all((delta == 0.0) | np.isclose(delta, expected_step, rtol=1e-5, atol=1e-6))

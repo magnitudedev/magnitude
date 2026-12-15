@@ -131,9 +131,9 @@ def test_a_build_is_judged_against_a_yardstick_on_the_same_tokens(tmp_path, rend
 
 
 def test_a_build_is_judged_against_the_storage_resolution_bar(tmp_path, rendered, references_cli):  # noqa: F811
-    """The perturbed references, each draw built and cached beside the reference, are the bar: a build at twice a
-    draw's logit noise (about 4 times its KL) is within 64 times the draws' largest KL at every row, one at 16 times
-    its noise (about 256 times) is not."""
+    """The perturbed references, each draw built and cached beside the reference, are the bar under
+    FidelityMargin (kl_bar_scale = 1.0): a build at half a draw's logit noise (about 0.25× its KL)
+    is within the draws' largest KL at every row; one at 2× its noise (about 4× its KL) is not."""
     calls, behaviour = references_cli
     noise = {seed: np.random.default_rng(seed).normal(0, 0.01, (2 * logits_fake.SCORED, logits_fake.VOCABULARY))
              for seed in (3, 4)}
@@ -145,15 +145,15 @@ def test_a_build_is_judged_against_the_storage_resolution_bar(tmp_path, rendered
         return kl.run(tmp_path / name, tmp_path / "artifacts.json", tmp_path / "build.json", tmp_path / "cache",
                       tmp_path / "out" / f"{name}.json", None, None, None, None, (3, 4))
 
-    near = judged(2, "near")
+    near = judged(0.5, "near")
     bar = near["resolution"]
     assert {draw["reference"]["implementation_digest"] for draw in bar["draws"]}.isdisjoint(
         {near["reference"]["implementation_digest"]}) and len(bar["draws"]) == 2
     assert all(draw["positions"] == near["build"]["positions"] and draw["median_kl"] > 0 for draw in bar["draws"])
     assert bar["rows"] == {"judgeable": near["build"]["positions"], "unjudgeable": 0}
-    assert bar["within"] is True and bar["over"] == [] and bar["ratio"]["max"] < 4 / 64 * 1.5
+    assert bar["within"] is True and bar["over"] == [] and bar["ratio"]["max"] < 0.25 * 1.5
     assert set(bar["worst"]) == {"template", "lane", "position"}
-    far = judged(16, "far")
+    far = judged(2, "far")
     assert far["resolution"]["within"] is False and far["resolution"]["over"]
     assert len(calls) == 3  # the reference and the two draws, each built once on the CPU
     with pytest.raises(ValueError, match="perturbs the model's numerics"):
@@ -185,23 +185,25 @@ def _within(exact, draws, build):
     return kl.within_resolution(rows, entropy, VOCABULARY, perturbed, kl_build, agree)
 
 
-def test_a_build_at_four_times_a_draw_s_kl_is_within_the_bar():
-    """A build at twice one draw's Gaussian logit noise, about four times its KL, is within 64 times the largest KL of
-    four draws at every judgeable row, from confident rows to flat ones."""
+def test_a_build_within_draw_spread_is_within_the_bar():
+    """Under FidelityMargin (kl_bar_scale = 1.0), a build within the perturbed draws' spread
+    passes while a build well past it fails."""
     exact = _exact(200)
     draws = _draws(exact, 4, 5, 0.05)
-    judged = _within(exact, draws, exact + 2 * (draws[0] - exact))
+    judged = _within(exact, draws, exact + 0.5 * (draws[0] - exact))
     assert judged["within"] is True and judged["over"] == [], judged["ratio"]
     assert judged["rows"]["judgeable"] > 150
+    assert judged["fidelity_margin"]["observable"] == "next_token_kl"
+    assert judged["fidelity_margin"]["kl_bar_scale"] == 1.0
 
 
 def test_one_row_over_its_bar_fails_the_build_and_is_listed():
-    """The bar is each row's 64 times the draws' largest KL. A build within it at every row passes; one row past it
-    fails the build, and each row over is listed by identity with its ratio and whether its top-1 flipped."""
+    """The bar is each row's kl_bar_scale (1.0) times the draws' largest KL. A build within it at every row passes;
+    one row past it fails the build, and each row over is listed by identity with its ratio and whether its top-1 flipped."""
     rows = [{"template": "t", "lane": 0, "position": position} for position in range(10)]
     perturbed, entropy = np.full((3, 10), 1e-4) * np.linspace(0.5, 1.0, 10), np.ones(10)
     perturbed[0, :2] = 1e-3
-    bar = 64 * perturbed.max(axis=0)
+    bar = perturbed.max(axis=0)
     assert np.array_equal(kl.bars(entropy, VOCABULARY, perturbed), bar)
     agree = np.ones(10, dtype=bool)
     agree[9] = False
@@ -224,7 +226,7 @@ def test_a_uniform_guess_is_over_every_judgeable_bar():
     a row is judgeable only while its bar is below ln V - H. Rows the draws move past it are unjudgeable, reported apart
     with the build's top-1 there."""
     exact = _exact(200)
-    draws = _draws(exact, 3, 5, 0.05) + [exact + _rows_of(exact, 6.0)]
+    draws = _draws(exact, 3, 5, 0.05) + [exact + _rows_of(exact, 24.0)]
     uniform = np.zeros_like(exact)
     room = np.log(VOCABULARY) - quality.entropy(exact)
     assert np.allclose(quality.compare_rows(exact, uniform)[0], room)
@@ -248,6 +250,141 @@ def test_a_zero_bar_admits_only_a_zero_kl_and_no_judgeable_row_is_no_pass():
     over = kl.within_resolution(rows, entropy, VOCABULARY, draws, np.array([0.0, 1e-12]), agree)
     assert over["within"] is False and over["ratio"] == {"median": np.inf, "p90": np.inf, "p99": np.inf, "max": np.inf}
     assert over["worst"] == rows[1]
-    past = np.full((3, 2), np.log(VOCABULARY) / 64)
+    past = np.full((3, 2), np.log(VOCABULARY))
     none = kl.within_resolution(rows, entropy, VOCABULARY, past, zero, agree)
     assert none["within"] is False and none["ratio"] is None and none["rows"] == {"judgeable": 0, "unjudgeable": 2}
+
+
+def test_qualification_requires_bound_logits_and_uses_the_same_bar(tmp_path, rendered, references_cli):  # noqa: F811
+    objective = "numerical_qualification"
+    program = {"opening": 7, "device": "GPU", "artifact": "program", "dispatch": [7] * 32,
+               "entry": "entry", "precision": "f32", "submissions": 1, "obligations": ["performance_uncertified", "memory"]}
+    witness = {"objective": objective, "plan": {"batch": 1}, "device": "GPU", "preparation_dispatches": 0,
+               "execution": {"objective": objective, "programs": [program]}}
+    _, behaviour = references_cli
+    behaviour["variants"]["perturbed:3"] = lambda r: logits_fake.truth(r) + _noise(0.01)
+    for scale, passes in ((0.005, True), (0.2, False)):
+        path = tmp_path / str(scale)
+        _logits(path, rendered, lambda r: logits_fake.truth(r) + _noise(scale))
+        args = (path, tmp_path / "artifacts.json", tmp_path / "build.json", tmp_path / "cache", tmp_path / "kl.json")
+        metadata = path / "logits.json"
+        header = json.loads(metadata.read_text())
+        with pytest.raises(ValueError, match="mixed"):
+            kl.run(*args, None, None, None, numerical_qualification=True)
+        header.update(objective=objective, qualification={**witness, "rows": len(header["rows"])}, logits_sha256="stale")
+        metadata.write_text(json.dumps(header))
+        with pytest.raises(ValueError, match="differs"):
+            kl.run(*args, None, None, None, numerical_qualification=True)
+        header["qualification"]["preparation_dispatches"] = 1
+        metadata.write_text(json.dumps(header))
+        with pytest.raises(ValueError, match="beyond preparation"):
+            kl.run(*args, None, None, None, numerical_qualification=True)
+        header["qualification"]["preparation_dispatches"] = 0
+        header["logits_sha256"] = sha256(path / "logits.f32")
+        metadata.write_text(json.dumps(header))
+        with pytest.raises(ValueError, match="standalone"):
+            kl.run(*args, None, None, None)
+        with pytest.raises(ValueError, match="only"):
+            kl.run(*args, path, None, None, numerical_qualification=True)
+        summary = kl.run(*args, None, None, None, perturbed=(3,), numerical_qualification=True)
+        assert summary["objective"] == objective and summary["receipt_sha256"] == sha256(metadata)
+        assert summary["resolution"]["within"] is passes
+
+
+def test_residual_diagnostic_matches_one_prefix(tmp_path, monkeypatch):
+    from magnitude_references import residuals
+    import torch
+    import hashlib
+
+    rendered, = logits_fake.rendered_lines(1, 128, False)
+    source = tmp_path / "rendered.jsonl"
+    source.write_text(json.dumps(rendered) + "\n")
+    artifacts = tmp_path / "artifacts.json"
+    artifacts.write_text(json.dumps({"model": rendered["model"], "target": "fixture",
+                                     "target_sha256": rendered["target_sha256"], "drafter": None, "projector": None}))
+    file = tmp_path / "logits.f32"
+    np.asarray([1, 3], dtype="<f4").tofile(file)
+    tokens = rendered["tokens"][:3]
+    objective = "numerical_qualification"
+    program = {"opening": 1, "device": "GPU", "artifact": "program", "dispatch": [7] * 32,
+               "entry": "entry", "precision": "f32", "submissions": 1, "obligations": ["performance_uncertified"]}
+    taps = {"objective": "residual_diagnostic", "tokens": tokens, "tokens_sha256": hashlib.sha256(np.asarray(tokens, dtype="<u4").tobytes()).hexdigest(),
+            "model": rendered["model"], "positions": [0, 1], "rendered_digest": sha256(source),
+            "logits_position": 2, "logits_sha256": sha256(file),
+            "stages": [{"name": "embedding", "rows": [[1, 0], [1, 2]]}],
+            "qualification": {"objective": objective, "plan": {"batch": 1}, "device": "GPU", "rows": 1,
+                              "preparation_dispatches": 0, "execution": {"objective": objective, "programs": [program]}}}
+    class Fake:
+        vocab_size = 2
+
+        def capture(self, consumed, positions):
+            assert consumed == tokens and positions == [0, 1]
+            return {"embedding": torch.tensor([[1., -0.], [1., 3.]])}, np.array([[3., 1.]])
+    monkeypatch.setattr(residuals.Package, "local", lambda *a, **kw: None)
+    monkeypatch.setattr(residuals, "reference_of", lambda _: residuals.Qwen35Reference)
+    monkeypatch.setattr(residuals.ObservedQwen, "open", lambda *a, **kw: Fake())
+    monkeypatch.setattr(residuals.digest, "platform", lambda _: {"rows_exact": False, "blas": "mkl"})
+    path = tmp_path / "residuals.json"
+    out = tmp_path / "comparison.json"
+    path.write_text(json.dumps(taps))
+    residuals.run(tmp_path, artifacts, 2, out)
+    result = json.loads(out.read_text())
+    assert result["first_difference"]["different_words"] == 1 and result["first_difference"]["rms"] == 0
+    assert result["stages"][1]["max_abs"] == 1. and result["kl"] > 0
+    taps["tokens"][1] += 1
+    path.write_text(json.dumps(taps))
+    with pytest.raises(ValueError, match="tokens"):
+        residuals.run(tmp_path, artifacts, 2, out)
+
+
+def test_attention_taps_bind_slabs_and_isolate_local_error(tmp_path):
+    from magnitude_references.residuals import compare_attention
+    import torch
+
+    class Probe:
+        block_count = head_count = 2
+        head_dim = rope_dim = 2
+        kv_heads = 1
+        eps = 1e-6
+        rope_base = 10000.
+
+        def is_attention(self, layer):
+            return layer == 1
+
+        def weights(self, name):
+            return {
+                "blk.1.attn_norm.weight": torch.ones(2),
+                "blk.1.attn_q.weight": torch.zeros((8, 2)),
+                "blk.1.attn_k.weight": torch.zeros((2, 2)),
+                "blk.1.attn_v.weight": torch.eye(2),
+                "blk.1.attn_q_norm.weight": torch.ones(2),
+                "blk.1.attn_k_norm.weight": torch.ones(2),
+                "blk.1.attn_output.weight": torch.zeros((2, 4)),
+            }[name]
+
+    # Zero query and gate imply uniform causal attention and a factor 1/2.
+    # GQA repeats a single value head. At row 1 the mean cancels.
+    values = [[1., -1.], [-1., 1.]]
+    path = tmp_path / "attention.bf16"
+    taps = {"positions": [0, 1], "attention": {"block": 1, "rows": 2, "widths": [8, 2, 2, 4]},
+            "stages": [{"name": name, "rows": values} for name in ("block_0_ffn", "block_1_mixer")]}
+    observed = [[.5, -.5, .5, -.5], [0., 0., 0., 0.]]
+
+    def write():
+        with path.open("wb") as stream:
+            for slab in (np.zeros((2, 8)), np.zeros((2, 2)), values, observed):
+                stream.write((np.asarray(slab, dtype="<f4").view("<u4") >> 16).astype("<u2").tobytes())
+    write()
+    taps["attention"]["sha256"] = sha256(path)
+    good = compare_attention(tmp_path, taps, Probe(), 2)["local"]
+    for name, rows in good.items():
+        assert all(r["rms"] == 0 for r in (rows if isinstance(rows, list) else [rows])), name
+    observed[1][2] = 3.
+    write()
+    with pytest.raises(ValueError, match="sidecar"):
+        compare_attention(tmp_path, taps, Probe(), 2)
+    taps["attention"]["sha256"] = sha256(path)
+    altered = compare_attention(tmp_path, taps, Probe(), 2)["local"]
+    assert altered["attended_bf16_qk"][1]["index"] == 2
+    assert altered["attended_bf16_qk"][1]["max_abs"] == 3.
+    assert altered["value"][1]["rms"] == altered["output_delta"][1]["rms"] == 0.

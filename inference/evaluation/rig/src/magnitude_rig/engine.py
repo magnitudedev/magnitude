@@ -85,17 +85,19 @@ import threading
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 
 from . import sources, state, store, sync
 from .connection import (
-    AGENT, CommandFailed, HostError, HostRun, HostUnavailable, Remote, _ssh, connect, host_status, run_state,
+    AGENT, CommandFailed, HostError, HostRun, HostUnavailable, Remote, _ssh, cache_connection,
+    connect, host_status, run_state,
 )
-from .host.agent import ENDED, NOTE, SAME, short_reason
+from .host.agent import ENDED, NOTE, SAME, compiler_variable, price_checkouts, room_budgets, short_reason
 from .host.gate import GateSettings
-from .host.provenance import WRAPPER
+from .host.provenance import SCHEMA as PROVENANCE_SCHEMA, WRAPPER
 from .hosts import HostConfig, Hosts
 from .sources import Source
 
@@ -131,6 +133,7 @@ class Step:
 
 
 CATALOG_BUILD = Step("catalog tool", ("cargo", "build", "--release", "-p", "magnitude-service-catalog-tool"))
+CATALOG_SIDE = "_catalog"
 # A header export's index, written last: the export is whole once it exists.
 EXPORTED = "{catalog}/headers/index.json"
 # What a header export is of (`magnitude_artifacts::catalog_headers`): the catalog's models, its lock and the
@@ -159,6 +162,8 @@ class Job:
     side: str  # the label of the side whose build it runs
     name: str  # its run directory under the run's
     step: Step
+    stop_side_on_failure: bool = False  # skip remaining jobs of this side once one fails
+    requires: tuple[str, ...] = ()  # prerequisite job names that must exit 0 for this job to run
 
 
 @dataclass(frozen=True)
@@ -223,6 +228,7 @@ class Outcome:
     codes: dict[str, int]  # job name -> exit code
     phases: list[dict] = field(default_factory=list)
     estimate: float | None = None  # the run's seconds as placed, when recorded
+    skipped: dict[str, str] = field(default_factory=dict)  # skipped job name -> reason
 
 
 class SourceChanged(Exception):
@@ -260,28 +266,149 @@ def duration(seconds: float) -> str:
 
 
 def build_steps(work: Work, side: Side) -> tuple[Step, ...]:
-    """The steps `side`'s build runs: its own, and the catalog tool for the side that acquires,
-    where it acquires anything but headers the host has exported already (the tool's release
-    build is minutes of a run whose tree changed the executor)."""
-    if side is not work.sides[0] or work.acquires is None:
-        return side.builds
-    headers = isinstance(work.acquires, Headers)
-    return (*side.builds, dataclasses.replace(CATALOG_BUILD, unless=EXPORTED) if headers else CATALOG_BUILD)
+    """The steps `side`'s build runs: its own alone. Model/header acquisition builds the catalog
+    tool as its own separate artifact (`CATALOG_SIDE`), so `base` and `candidate` always share
+    the exact same `build_key` and output cache."""
+    return side.builds
+
+
+def _cargo_profile(step: Step) -> str | None:
+    if step.argv[:2] not in (("cargo", "test"), ("cargo", "build"), ("cargo", "check"), ("cargo", "clippy")):
+        return None
+    profile = "test" if step.argv[1] == "test" else "dev"
+    for i, arg in enumerate(step.argv[2:], 2):
+        if arg == "--":
+            break
+        if arg == "--release" or (arg.startswith("-") and not arg.startswith("--")
+                                  and arg[1:].lstrip("vq").startswith("r")):
+            return "release"
+        if arg == "--profile":
+            profile = step.argv[i + 1] if i + 1 < len(step.argv) else ""
+        elif arg.startswith("--profile="):
+            profile = arg.partition("=")[2]
+    return profile
+
+
+def _build_layout(step: Step, remote_env: dict[str, str] | None) -> dict[str, str]:
+    """Canonicalize release compilation only. Jobs, including tests run directly
+    by Cargo, must see the real host and its devices."""
+    layout = (remote_env or {}).get("MAGNITUDE_BUILD_LAYOUT")
+    if not layout or _cargo_profile(step) != "release":
+        return {}
+    cargo = step.argv[:step.argv.index("--")] if "--" in step.argv else step.argv
+    if cargo[1] == "build" or (cargo[1] == "test" and "--no-run" in cargo):
+        return {"build_layout": layout}
+    return {}
+
+
+def _incremental_profile(step: Step, remote_env: dict[str, str] | None) -> dict[str, str]:
+    """Use rustc's workspace cache only for development builds in a checkout.
+    Profile settings leave registry dependencies cacheable. A global
+    CARGO_INCREMENTAL=1 makes older sccache reject even those dependencies.
+    """
+    profile = _cargo_profile(step)
+    if profile not in ("dev", "test"):
+        return {}
+    explicit = {**(remote_env or {}), **dict(step.env)}
+    if "CARGO_INCREMENTAL" in explicit:
+        return {}
+    key = f"CARGO_PROFILE_{profile.upper()}_INCREMENTAL"
+    return {key: explicit.get(key, explicit.get("CARGO_PROFILE_DEV_INCREMENTAL", "true"))}
 
 
 def tree_key(source: sources.Source) -> str:
-    """What `source` installs into a checkout: its key, commit and changes (`dirty_digest`), which
-    together fix every byte staged, so runs of one tree and build share a checkout and build it
-    once (`host/agent.py`)."""
+    """Checkout affinity and recorded build identity, bound to the actual mirrored inputs."""
     identity = source.identity
-    return hashlib.sha256(json.dumps([source.key, identity.commit, identity.dirty_digest]).encode()).hexdigest()[:16]
+    rust, tools = source.rust_tree_key, source.tools_key
+    if rust is None and source.directory is not None:
+        # Synthetic fixtures have mutable directories and a fixed dummy identity.
+        rust, tools = sources.manifest_keys(source.directory, source.paths, identity.commit)
+    inputs = [source.key, identity.commit, identity.dirty_digest, rust, tools]
+    return hashlib.sha256(json.dumps(inputs).encode()).hexdigest()[:16]
 
 
-def build_key(work: Work, side: Side) -> str:
-    """What `side`'s build is, as the hosts measure builds' sizes: its steps' commands, which
-    name their targets and profiles (tokens unfilled, so the key is every host's)."""
-    steps = [list(step.argv) for step in build_steps(work, side)]
-    return hashlib.sha256(json.dumps(steps).encode()).hexdigest()[:16]
+def _compiler_env(env: dict[str, str] | None) -> list[list[str]]:
+    """Compiler-affecting environment entries from a host's `remote.env`, canonicalized."""
+    if not env:
+        return []
+    return sorted(
+        [name, value]
+        for name, value in env.items()
+        if compiler_variable(name) or name.startswith(("CARGO_", "SEISMIC_"))
+        or name in ("MAGNITUDE_MOLD", "MAGNITUDE_SOURCE_ROOT")
+    )
+
+
+def build_key(work: Work, side: Side, remote_env: dict[str, str] | None = None) -> str:
+    """What `side`'s build is, as the hosts measure builds' sizes and reuse build outputs: its
+    steps' commands, canonicalized `step.env`, and `unless` condition (tokens unfilled), plus any
+    compiler-affecting `remote.env` (`RUSTFLAGS`, `CARGO_*`, `SEISMIC_*`, toolchain/SDK vars), so
+    a build-env change never silently reuses a stale binary."""
+    steps = [
+        {
+            "argv": list(step.argv),
+            **_build_layout(step, remote_env),
+            "env": sorted([name, value] for name, value in
+                          {**_incremental_profile(step, remote_env), **dict(step.env)}.items()),
+            **({"unless": step.unless} if step.unless is not None else {}),
+        }
+        for step in build_steps(work, side)
+    ]
+    payload = {"steps": steps, "remote_env": _compiler_env(remote_env), "wrapper": WRAPPER}
+    return hashlib.sha256(json.dumps(payload, separators=(",", ":")).encode()).hexdigest()[:16]
+
+
+def _is_rust_only_build(work: Work, side: Side) -> bool:
+    """Whether `side`'s build is pure-Cargo and none of its jobs use `{venv}`, so non-harness
+    pure-Python `evaluation/` overlay edits cannot affect its compiled binaries."""
+    steps = build_steps(work, side)
+    if not steps or not all(step.argv[:1] == ("cargo",) for step in steps):
+        return False
+    for job in work.jobs:
+        if job.side == side.label:
+            if any("{venv}" in text for text in (*job.step.argv, *(value for _, value in job.step.env))):
+                return False
+    return True
+
+
+def output_tree_key(work: Work, side: Side) -> str:
+    """Pure Cargo builds share identical workspace inputs across evaluation tool edits.
+    All other builds, including synthetic sources, use the entire mirrored manifest."""
+    if side.source.rust_tree_key is not None and _is_rust_only_build(work, side):
+        return side.source.rust_tree_key
+    return tree_key(side.source)
+
+
+def output_key(work: Work, side: Side, remote: Remote) -> str:
+    """Content-addressed cache key for `side`'s verified build output on `remote`: exact input
+    tree + build steps & compiler env + target OS/arch + rustc toolchain + provenance schema."""
+    in_key = output_tree_key(work, side)
+    b_key = build_key(work, side, getattr(remote, "env", None))
+    payload = {
+        "input": in_key,
+        "build": b_key,
+        "system": getattr(remote, "system", ""),
+        "machine": getattr(remote, "machine", ""),
+        "toolchain": getattr(remote, "toolchain", ""),
+        "provenance": PROVENANCE_SCHEMA,
+    }
+    digest = hashlib.sha256(json.dumps(payload, separators=(",", ":")).encode()).hexdigest()[:16]
+    return f"{in_key}-{digest}"
+
+
+def _catalog_side(work: Work) -> Side | None:
+    """The separate catalog-tool side for a run that acquires weights or headers; None when the
+    work acquires nothing."""
+    if work.acquires is None or not work.sides:
+        return None
+    headers = isinstance(work.acquires, Headers)
+    step = dataclasses.replace(CATALOG_BUILD, unless=EXPORTED) if headers else CATALOG_BUILD
+    return Side(CATALOG_SIDE, work.sides[0].source, (step,))
+
+
+def _all_sides(work: Work) -> tuple[Side, ...]:
+    catalog = _catalog_side(work)
+    return (*work.sides, catalog) if catalog is not None else work.sides
 
 
 @dataclass(frozen=True)
@@ -293,6 +420,7 @@ class Candidate:
     fallbacks: dict[str, int]
     room_wait: float | None  # seconds until its builds have room (`room_wait`); None: never
     builds: tuple[float, ...]  # each side's build's seconds here (`build_seconds`)
+    catalog_seconds: float = 0.0  # catalog tool build seconds on a cache miss (0 when cached/unused)
 
 
 def room_wait(room: dict, need: int) -> float | None:
@@ -300,14 +428,7 @@ def room_wait(room: dict, need: int) -> float | None:
     (`host/agent.py`, `room`): at once when what is available covers every owed build and them;
     else once enough live runs have ended, the first ending first, for their checkouts to; None
     when even all of them would not."""
-    available, owed = room["available"], room["owed"]
-    if available >= owed + need:
-        return 0.0
-    for ends, freed, debt in room["ending"]:
-        available, owed = available + freed, owed - debt
-        if available >= owed + need:
-            return ends
-    return None
+    return next((ends for ends, available in room_budgets(room) if available >= need), None)
 
 
 def platform(remote: Remote) -> tuple[str, str]:
@@ -316,13 +437,14 @@ def platform(remote: Remote) -> tuple[str, str]:
     return remote.system, remote.machine
 
 
-def fallbacks(statuses: list[tuple[Work, dict]]) -> dict[str, int]:
+def fallbacks(statuses: list[tuple[Work, dict]] | list[tuple[Work, dict, dict[str, str] | None]]) -> dict[str, int]:
     """Each build's bytes for a host that has measured none, from hosts of its platform
     (`platform`): the largest size of that build any of them measured, else the largest of any
     build, else nothing measured, 0."""
-    keys = {build_key(work, side) for work, _ in statuses for side in work.sides}
-    anything = max((status["largest"] for _, status in statuses), default=0)
-    measured = lambda key: [status["measured"][key]["size"] for _, status in statuses
+    entries = [(entry[0], entry[1], entry[2] if len(entry) == 3 else None) for entry in statuses]
+    keys = {build_key(work, side, remote_env) for work, _, remote_env in entries for side in _all_sides(work)}
+    anything = max((status["largest"] for _, status, _ in entries), default=0)
+    measured = lambda key: [status["measured"][key]["size"] for _, status, _ in entries
                             if "size" in status["measured"].get(key, {})]
     return {key: max(measured(key), default=anything) for key in keys}
 
@@ -331,7 +453,7 @@ def platform_fallbacks(probed: list[tuple[Remote, dict, Work]]) -> dict[tuple[st
     """`fallbacks` for each platform among the probed hosts (each its remote, status and work),
     from its own hosts alone: another platform builds other targets, so its sizes say nothing."""
     platforms = {platform(remote) for remote, _, _ in probed}
-    return {found: fallbacks([(work, status) for remote, status, work in probed if platform(remote) == found])
+    return {found: fallbacks([(work, status, getattr(remote, "env", None)) for remote, status, work in probed if platform(remote) == found])
             for found in platforms}
 
 
@@ -341,15 +463,9 @@ def _incremental(built: bool, start: str | None, commit: str) -> bool:
     return built and start is not None and sources.descends(commit, start)
 
 
-def build_seconds(status: dict, index: int, key: str, commit: str, others: list[dict]) -> float:
-    """The seconds side `index`'s build (`key`, of `commit`) should take on the host whose agent
-    reports `status`: what the build of the live runs whose checkout it would share still owes
-    (it finds every unit fresh after it); incremental when the checkout it would claim has built
-    it at an ancestor of `commit`, else cold; priced by the latest build of that class of it on this host, else the
-    slowest of that class on the other candidates of its platform (`others`, their statuses); an incremental one
-    unmeasured anywhere as a cold one; else the slowest build of any on this host (the agent's
-    prior while none is measured)."""
-    checkout = status["checkouts"][index]
+def _build_seconds_for(status: dict, checkout: dict | None, key: str, commit: str, others: list[dict]) -> float:
+    if checkout is not None and checkout.get("cached"):
+        return 0.0
     if checkout is not None and checkout["shared"]:
         return checkout["owed"]
     incremental = checkout is not None and _incremental(checkout["built"], checkout["commit"], commit)
@@ -364,6 +480,17 @@ def build_seconds(status: dict, index: int, key: str, commit: str, others: list[
         if elsewhere := [seconds for found in others for seconds in measured(found, wanted)]:
             return max(elsewhere)
     return status["slowest"]
+
+
+def build_seconds(status: dict, index: int, key: str, commit: str, others: list[dict]) -> float:
+    """The seconds side `index`'s build (`key`, of `commit`) should take on the host whose agent
+    reports `status`: what the build of the live runs whose checkout it would share still owes
+    (it finds every unit fresh after it); incremental when the checkout it would claim has built
+    it at an ancestor of `commit`, else cold; priced by the latest build of that class of it on this host, else the
+    slowest of that class on the other candidates of its platform (`others`, their statuses); an incremental one
+    unmeasured anywhere as a cold one; else the slowest build of any on this host (the agent's
+    prior while none is measured)."""
+    return _build_seconds_for(status, status["checkouts"][index], key, commit, others)
 
 
 # Each host this process has connected (`connect`: its platform probed, its host package
@@ -396,7 +523,13 @@ def _candidates(request: Request, names: tuple, run_id: str) -> tuple[list[Candi
         except Refused as refused:
             return None, f"{config.alias}: {refused}", False
         try:
-            sides = [(side.source.key, tree_key(side.source), build_key(work, side)) for side in work.sides]
+            remote_env = getattr(remote, "env", None)
+            plan = Plan(request, work, remote, run_id, {}, ())
+            sides = [
+                (side.source.key, tree_key(side.source), build_key(work, side, remote_env),
+                 None if plan.keeps(side) else output_key(work, side, remote), *_reuse(plan, side))
+                for side in _all_sides(work)
+            ]
             status = host_status(remote, sides, run_id)
         except HostError as error:
             _connected.pop(config, None)
@@ -419,15 +552,28 @@ def _candidates(request: Request, names: tuple, run_id: str) -> tuple[list[Candi
     alike = lambda remote: [(found, work) for other, found, work in probed if platform(other) == platform(remote)]
     known = platform_fallbacks(probed)
 
-
     def candidate(remote: Remote, status: dict, work: Work) -> Candidate:
         own = known[platform(remote)]
-        need = sum(own[build_key(work, side)] if measured is None else measured
+        price_checkouts(status, own)
+        catalog = _catalog_side(work)
+        if catalog is not None:
+            status["catalog_checkout"] = status["checkouts"].pop()
+            status["catalog_need"] = status["needs"].pop()
+        remote_env = getattr(remote, "env", None)
+        need = sum(own[build_key(work, side, remote_env)] if measured is None else measured
                    for side, measured in zip(work.sides, status["needs"], strict=True))
         others = [found for found, _ in alike(remote) if found is not status]
-        builds = tuple(build_seconds(status, index, build_key(work, side), side.source.identity.commit, others)
+        builds = tuple(build_seconds(status, index, build_key(work, side, remote_env), side.source.identity.commit, others)
                        for index, side in enumerate(work.sides))
-        return Candidate(remote, status, work, own, room_wait(status["room"], need), builds)
+        catalog_seconds = 0.0
+        if catalog is not None:
+            cat_key = build_key(work, catalog, remote_env)
+            cat_need = status.get("catalog_need")
+            need += own[cat_key] if cat_need is None else cat_need
+            catalog_seconds = _build_seconds_for(
+                status, status.get("catalog_checkout"), cat_key, catalog.source.identity.commit, others
+            )
+        return Candidate(remote, status, work, own, room_wait(status["room"], need), builds, catalog_seconds)
 
     return [candidate(*each) for each in probed], skipped, unreadable
 
@@ -450,7 +596,7 @@ def _start(candidate: Candidate) -> float:
     )
     own_unshared = sum(
         b for b, c in zip(candidate.builds, status["checkouts"], strict=True) if not (c is not None and c["shared"])
-    )
+    ) + candidate.catalog_seconds
     begins = max(candidate.room_wait, status["waits"]["build"])
     slots = status.get("max_builds", 1)
     if own_unshared > 0 and slots <= 0:
@@ -476,7 +622,9 @@ def _warmth_rank(candidate: Candidate) -> tuple[int, int]:
     - Tier 3: cold (no free checkout has built this build)."""
     worst, total_distance = 0, 0
     for side, checkout in zip(candidate.work.sides, candidate.status["checkouts"], strict=True):
-        if checkout is None or not (checkout["shared"] or checkout["built"]):
+        if checkout is not None and checkout.get("cached"):
+            tier, dist = 0, 0
+        elif checkout is None or not (checkout["shared"] or checkout["built"]):
             tier, dist = 3, 0
         elif checkout["shared"] or checkout.get("same_tree") or (
             checkout["commit"] == side.source.identity.commit and side.source.identity.dirty_digest is None
@@ -552,7 +700,10 @@ def placed_estimate(request: Request, candidate: Candidate) -> float:
     if not callable(request.estimate):
         return request.estimate
     start = _start(candidate)
-    return request.estimate(candidate.remote.alias, start if math.isfinite(start) else sum(candidate.builds))
+    return request.estimate(
+        candidate.remote.alias,
+        start if math.isfinite(start) else sum(candidate.builds) + candidate.catalog_seconds,
+    )
 
 
 def _idle(candidate: Candidate) -> bool:
@@ -607,18 +758,29 @@ def _room(status: dict) -> str:
             "of the rig's own to reclaim")
 
 
+def _describe_target(found: dict | None) -> str:
+    if found is None:
+        return "no free checkout (cold build)"
+    if found.get("cached"):
+        return f"cached output {found['output']} (reuses verified build)"
+    if found["shared"]:
+        return f"checkout {found['name']}, shared with the live runs of this tree and build (builds once)"
+    if found["warmth"] == SAME:
+        return f"checkout {found['name']}, last built from this source"
+    built = found["source"] or "a source it did not record"
+    return f"checkout {found['name']}, last built from {built} (rebuilds what differs)"
+
+
 def launch_line(request: Request, candidate: Candidate, idle: list[str]) -> str:
     """The run's start line; `idle`, the idle hosts its `--host` passed over (`idle_elsewhere`)."""
-    status, found = candidate.status, candidate.status["checkouts"][0]
-    if found is None:
-        target = "no free checkout (cold build)"
-    elif found["shared"]:
-        target = f"checkout {found['name']}, shared with the live runs of this tree and build (builds once)"
-    elif found["warmth"] == SAME:
-        target = f"checkout {found['name']}, last built from this source"
+    status, checkouts = candidate.status, candidate.status["checkouts"]
+    if len(checkouts) > 1 and len(checkouts) == len(candidate.work.sides):
+        target = "; ".join(
+            f"{side.label}: {_describe_target(found)}"
+            for side, found in zip(candidate.work.sides, checkouts, strict=True)
+        )
     else:
-        built = found["source"] or "a source it did not record"
-        target = f"checkout {found['name']}, last built from {built} (rebuilds what differs)"
+        target = _describe_target(checkouts[0])
     staged = ", ".join(f"{side.label} {side.source.described()} from {side.source.tree}" for side in candidate.work.sides)
     return (
         f"mrig {request.instrument} · {request.backend} → {candidate.remote.alias} · staging {staged} · "
@@ -635,10 +797,11 @@ class Plan:
     """The run's operations on its host, every token filled (`host/agent.py`)."""
 
     def __init__(self, request: Request, work: Work, remote: Remote, run_id: str, fallbacks: dict[str, int],
-                 builds: tuple[float, ...]):
+                 builds: tuple[float, ...], catalog_seconds: float = 0.0):
         self.request, self.work, self.remote, self.run_id = request, work, remote, run_id
         self.fallbacks = fallbacks  # `Candidate.fallbacks`
         self.builds = builds  # `Candidate.builds`
+        self.catalog_seconds = catalog_seconds  # `Candidate.catalog_seconds`
         # The header export the run acquires (`{catalog}`), of a run that acquires headers.
         exports = isinstance(work.acquires, Headers) or (isinstance(work.acquires, Weights) and work.acquires.headers)
         self.catalog = catalog_key(work.sides[0].source) if exports else None
@@ -693,14 +856,16 @@ class Plan:
             tokens["build_file"] = f"{run_root}/{job.name}/build.json"
         return tokens
 
-    def environment(self, step: Step, tokens: dict[str, str]) -> dict[str, str]:
+    def environment(self, step: Step, tokens: dict[str, str], *, build: bool = False) -> dict[str, str]:
         """The step's environment: cargo's target and the recording wrapper only while the side
         holds its checkout (an output is never built in)."""
+        profile = _incremental_profile(step, self.remote.env) if build else {}
         cargo = {
             "CARGO_TARGET_DIR": tokens["target"],
+            "MAGNITUDE_SOURCE_ROOT": f"{tokens['checkout']}/src",
             COMPILER: f"{tokens['checkout']}/{WRAPPER}",
             OUTER_COMPILER: f"{tokens['checkout']}/{WRAPPER}",
-            "CARGO_INCREMENTAL": "0",
+            **profile,
         } if "checkout" in tokens else {}
         return {
             **cargo,
@@ -774,42 +939,104 @@ def _texts(plan: Plan, side: Side) -> list[str]:
     return texts
 
 
-def _prepare(plan: Plan, side: Side) -> None:
-    """The side's checkout, eviction and the install of its staged source. The checkout is held
-    until the side's build ends (its jobs end, for a side that keeps it), the install hold only
-    for the install."""
+def _required_executables(plan: Plan, side: Side, extra_texts: tuple[str, ...] = ()) -> list[str]:
+    """Relative paths under `target/` of every cargo-built executable (`<profile>/<name>`,
+    `<profile>/examples/<name>`, or `<triple>/<profile>/<name>`) named by `side`'s jobs (or
+    `extra_texts`), verified against `<output>/target/` and `provenance.json` before a cache hit."""
+    prefixes = (f"{plan.checkout(side)}/target/", f"{plan.output(side)}/target/")
+    found: dict[str, None] = {}
+    for text in (*_texts(plan, side), *extra_texts):
+        try:
+            words = shlex.split(text)
+        except ValueError:
+            words = []
+        for part in (text, *words):
+            candidate = part.rsplit("=", 1)[-1]
+            for prefix in prefixes:
+                if candidate.startswith(prefix):
+                    rel = candidate[len(prefix):].strip("/")
+                    if "/" in rel:
+                        found[rel] = None
+    return list(found)
+
+
+def _reuse(plan: Plan, side: Side) -> tuple[list[str], str | None]:
+    """The same output and header checks for placement and actual reservation."""
+    if side.label == CATALOG_SIDE:
+        tokens = plan.tokens(side, None)
+        unless = _fill(EXPORTED, tokens) if isinstance(plan.work.acquires, Headers) else None
+        return _required_executables(plan, side, (_fill(CATALOG_TOOL, tokens),)), unless
+    return _required_executables(plan, side), None
+
+
+def _claim(plan: Plan, side: Side) -> None:
+    """Claim all siblings before eviction can reclaim a slot needed by a later side."""
     remote = plan.remote
-    build = build_key(plan.work, side)
-    plan.add("checkout", side=side.label, source=side.source.key, tree=tree_key(side.source), build=build,
-             output=f"{tree_key(side.source)}-{build}", fallback=plan.fallbacks[build],
-             commit=side.source.identity.commit, seconds=plan.builds[plan.work.sides.index(side)])
+    build = build_key(plan.work, side, getattr(remote, "env", None))
+    seconds = plan.catalog_seconds if side.label == CATALOG_SIDE else plan.builds[plan.work.sides.index(side)]
+    required, unless = _reuse(plan, side)
+    checkout_fields: dict = {
+        "side": side.label,
+        "source": side.source.key,
+        "tree": tree_key(side.source),
+        "build": build,
+        "output": output_key(plan.work, side, remote),
+        "fallback": plan.fallbacks.get(build, 0),
+        "commit": side.source.identity.commit,
+        "seconds": seconds,
+        "keeps": plan.keeps(side),
+        "required": required,
+    }
+    if unless is not None:
+        checkout_fields["unless"] = unless
+    plan.add("checkout", **checkout_fields)
+
+
+def _install(plan: Plan, side: Side, stage_side: Side | None = None) -> None:
+    remote = plan.remote
     plan.phase(f"queue-install-{side.label}")
-    plan.add("hold", kind="install")
+    plan.add("hold", kind="install", side=side.label)
     plan.phase(f"install-{side.label}")
     plan.add("evict", side=side.label, host=remote.alias)
-    plan.step(side, remote.host(AGENT, "install", "--from", f"{plan.stage(side)}/src",
+    plan.step(side, remote.host(AGENT, "install", "--from", f"{plan.stage(stage_side or side)}/src",
                                 "--to", f"{plan.checkout(side)}/src"), {}, housekeeping=True, install=side.label)
-    plan.add("release", kind="install")
+    plan.add("release", kind="install", side=side.label)
 
 
-def _build(plan: Plan, side: Side) -> None:
+def _build(plan: Plan, side: Side, *, extra_texts: tuple[str, ...] = ()) -> None:
     plan.phase(f"build-{side.label}")
     argv, env = host_module(plan.remote, "compiler", "--root", plan.checkout(side))
-    plan.step(side, argv, env)
+    plan.step(side, argv, env, build_side=side.label)
     for step in build_steps(plan.work, side):
         tokens = plan.tokens(side, None)
         unless = {} if step.unless is None else {"unless": _fill(step.unless, tokens)}
-        plan.step(side, _substitute(step.argv, tokens), plan.environment(step, tokens), **unless)
+        plan.step(side, _substitute(step.argv, tokens), plan.environment(step, tokens, build=True),
+                  build_side=side.label, **_build_layout(step, plan.remote.env), **unless)
     tokens = plan.tokens(side, None)
     output = plan.remote.path("runs", plan.run_id, PROVENANCE.format(side=side.label))
     tests = plan.remote.path("runs", plan.run_id, TESTS.format(side=side.label))  # the runner writes it
     argv, env = host_module(plan.remote, "provenance", "--output", output, "--source", tokens["src"],
-                                 "--target", tokens["target"], "--tests", tests, "--", *_texts(plan, side))
-    plan.step(side, argv, env, tests=tests)
+                                 "--target", tokens["target"], "--tests", tests, "--",
+                                 *_texts(plan, side), *extra_texts)
+    plan.step(side, argv, env, tests=tests, build_side=side.label)
     keeps = plan.keeps(side)
     plan.add("built", side=side.label, release=not keeps, provenance=output)
     if not keeps:
         plan.released.add(side.label)
+
+
+def _prepare_and_build_catalog(plan: Plan) -> Side:
+    """Build (or reuse from output cache) `CATALOG_BUILD` as its own separate artifact,
+    decoupled from `work.sides[0]`'s `build_key` so a candidate-only cache hit promoted to
+    acquiring side still hits its binary cache and only builds/reuses the catalog tool."""
+    catalog_side = _catalog_side(plan.work)
+    tool_path = _fill(CATALOG_TOOL, plan.tokens(catalog_side, None))
+    _install(plan, catalog_side, plan.work.sides[0])
+    plan.phase("queue-build-catalog")
+    plan.add("hold", kind="build", side=catalog_side.label)
+    _build(plan, catalog_side, extra_texts=(tool_path,))
+    plan.add("release", kind="build", side=catalog_side.label)
+    return catalog_side
 
 
 def _acquire(plan: Plan, side: Side) -> None:
@@ -820,21 +1047,22 @@ def _acquire(plan: Plan, side: Side) -> None:
     env = plan.environment(Step("models", ()), tokens)
     tool = _fill(CATALOG_TOOL, tokens)
     acquires, models = plan.work.acquires, plan.remote.models
+    secret_env = ["HF_TOKEN"]
     if isinstance(acquires, Headers):
         plan.step(side, [tool, "headers", "--output", tokens["catalog"], "--model-store", models], env,
-                  unless=_fill(EXPORTED, tokens))
+                  housekeeping=True, unless=_fill(EXPORTED, tokens), secret_env=secret_env)
         if acquires.model is not None:
             argv, module_env = host_module(
                 plan.remote, "header-artifacts", "--export", f"{tokens['catalog']}/headers", "--model", acquires.model,
                 "--output", tokens["artifacts"],
             )
-            plan.step(side, argv, module_env)
+            plan.step(side, argv, module_env, housekeeping=True)
     else:
         if acquires.headers:
             plan.step(side, [tool, "headers", "--output", tokens["catalog"], "--model-store", models], env,
-                      unless=_fill(EXPORTED, tokens))
+                      housekeeping=True, unless=_fill(EXPORTED, tokens), secret_env=secret_env)
         plan.step(side, [tool, "acquire", "--model", acquires.model, "--model-store", models], env,
-                  stdout_to=tokens["artifacts"])
+                  housekeeping=True, stdout_to=tokens["artifacts"], secret_env=secret_env)
     plan.add("release", kind="models")
 
 
@@ -863,8 +1091,13 @@ def _jobs(plan: Plan) -> None:
             _refuse_checkout(job.step)
         plan.phase(f"job-{job.name}")
         tokens = plan.tokens(side, job)
+        guards: dict = {}
+        if job.stop_side_on_failure:
+            guards["stop_side"] = job.side
+        if job.requires:
+            guards["requires"] = list(job.requires)
         plan.step(side, [plan.remote.python, "-c", WRITE, tokens["build_file"]], {}, housekeeping=True,
-                  input=json.dumps(side.source.identity.to_json(), indent=2))
+                  input=json.dumps(side.source.identity.to_json(), indent=2), **guards)
         if job.step.fresh:
             fresh = f"{tokens['run_dir']}/artifacts.json"
             argv, _ = host_module(
@@ -879,22 +1112,27 @@ def _jobs(plan: Plan) -> None:
         record, record_env = host_module(
             plan.remote, "record", "--run-dir", tokens["run_dir"], "--alias", plan.remote.alias, "--", *argv,
         )
-        plan.step(side, record, {**plan.environment(job.step, tokens), **record_env}, job=job.name)
+        plan.step(side, record, {**plan.environment(job.step, tokens), **record_env}, job=job.name, **guards)
 
 
 def plan_for(request: Request, candidate: Candidate, run_id: str) -> Plan:
     """Every operation the run's host carries out, in order."""
     work = candidate.work
-    plan = Plan(request, work, candidate.remote, run_id, candidate.fallbacks, candidate.builds)
+    plan = Plan(request, work, candidate.remote, run_id, candidate.fallbacks, candidate.builds,
+                candidate.catalog_seconds)
+    for side in _all_sides(work):
+        _claim(plan, side)
     for side in work.sides:
-        _prepare(plan, side)
+        _install(plan, side)
+    side_labels = [side.label for side in work.sides]
     plan.phase("queue-build")
-    plan.add("hold", kind="build")
+    plan.add("hold", kind="build", for_sides=side_labels)
     for side in work.sides:
         _build(plan, side)
-    plan.add("release", kind="build")
+    plan.add("release", kind="build", for_sides=side_labels)
     if work.acquires is not None:
-        _acquire(plan, work.sides[0])
+        catalog_side = _prepare_and_build_catalog(plan)
+        _acquire(plan, catalog_side)
     _jobs(plan)
     return plan
 
@@ -1036,7 +1274,12 @@ class Run:
             if stop.is_set():
                 return
             started = time.monotonic()
-            alike = None if found is None else self.remote.path("checkouts", found["name"], "src")
+            if found is None:
+                alike = None
+            elif found.get("cached"):
+                alike = self.remote.path("outputs", found["output"], "src")
+            else:
+                alike = self.remote.path("checkouts", found["name"], "src")
             _retrying(self, "stage", lambda side=side, alike=alike: sync.push(
                 self.remote, list(side.source.paths), side.source.directory, f"{plan.stage(side)}/src",
                 alike=alike), stop)
@@ -1055,14 +1298,14 @@ class Run:
     # the report
 
     def write_report(self) -> None:
-        """Write what the run knows now to `report.txt`, atomically: each request (a thread of
-        its own per SIGUSR1) stages its own file, so reports asked at once each land whole."""
+        """Publish the latest run status atomically after sampling the device."""
         path = self.results / REPORT
         staged = path.with_name(f".{REPORT}.{os.getpid()}.{threading.get_ident()}")
         staged.write_text(self.report() + "\n")
         staged.replace(path)
 
     def report(self) -> str:
+        device = self.device_facts()
         now = time.monotonic()
         phases = [*self.phases, {"phase": self.phase, "seconds": now - self.phase_started}]
         queued, held = state.account(self.state.value, time.time())
@@ -1079,7 +1322,7 @@ class Run:
             lines.append(f"  last output:  {duration(now - at)} ago, {text[:160]!r}")
         else:
             lines.append("  last output:  none yet")
-        lines.append(f"  device:       {self.device_facts()}")
+        lines.append(f"  device:       {device}")
         lines += [f"  stacks:       {where}" for where in self.stacks]
         lines.append(f"  log:          {self.logs.directory / (self.phase + '.log')}")
         lines.append(f"  stop:         mrig stop {self.run_id}")
@@ -1229,8 +1472,19 @@ def execute(request: Request, run_id: str, *, hosts: Hosts | None = None,
     results = store.results() / run_id
     current: list[Run] = []
 
+    # Repeated requests while probing share one report. A device sample takes at
+    # least a second, and each concurrent probe would otherwise fork another process.
+    reporting = threading.Lock()
+
+    def publish():
+        try:
+            _write_report(current, request, results)
+        finally:
+            reporting.release()
+
     def reported(signum, frame):
-        threading.Thread(target=_write_report, args=(current, request, results), daemon=True).start()
+        if reporting.acquire(blocking=False):
+            threading.Thread(target=publish, daemon=True).start()
 
     previous = signal.signal(signal.SIGUSR1, reported)
     try:
@@ -1250,6 +1504,36 @@ def _write_report(current: list[Run], request: Request, results: Path) -> None:
     staged.replace(path)
 
 
+def _read_token_file(path: Path) -> str | None:
+    try:
+        token = path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    return token or None
+
+
+def _local_hf_token() -> str | None:
+    """Resolve the caller's Hugging Face token using standard HF precedence, without logging it."""
+    if os.environ.get("HF_HUB_DISABLE_IMPLICIT_TOKEN"):
+        return None
+    for key in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN"):
+        token = os.environ.get(key, "").strip()
+        if token:
+            return token
+    token_path = os.environ.get("HF_TOKEN_PATH", "").strip()
+    if token_path:
+        token = _read_token_file(Path(token_path))
+        if token:
+            return token
+    hf_home = os.environ.get("HF_HOME", "").strip()
+    if hf_home:
+        base = Path(hf_home)
+    else:
+        xdg = os.environ.get("XDG_CACHE_HOME", "").strip()
+        base = Path(xdg) / "huggingface" if xdg else Path.home() / ".cache" / "huggingface"
+    return _read_token_file(base / "token")
+
+
 def _launch(run: Run, plan: Plan, stop: threading.Event) -> HostRun | None:
     """Stage the run under the host's hold on its directory, then start it; None when stopped
     first, which withdraws the hold, so nothing starts. A run an earlier attempt started (its
@@ -1263,8 +1547,13 @@ def _launch(run: Run, plan: Plan, stop: threading.Event) -> HostRun | None:
         run.stage(plan, stop)
         if stop.is_set():
             return None
+        payload = plan.to_json()
+        if plan.work.acquires is not None:
+            token = _local_hf_token()
+            if token is not None:
+                payload = {**payload, "secrets": {"HF_TOKEN": token}}
         run.plan_sent = True  # from here a runner may own the run, whatever the reply
-        return start(plan.to_json())
+        return start(payload)
 
 
 def _execute(request: Request, run_id: str, results: Path, hosts: Hosts,
@@ -1279,9 +1568,14 @@ def _execute(request: Request, run_id: str, results: Path, hosts: Hosts,
     run._stop = stop
     # Stopping the caller stops the run: the runner ends its command and releases its holds.
     previous = signal.signal(signal.SIGTERM, lambda signum, frame: stop.set())
+    cache = ExitStack()
     try:
         while True:
-            plan = plan_for(run.request, candidate, run_id)
+            selected = candidate
+            if any(step.argv[:1] == ("cargo",) for side in _all_sides(candidate.work) for step in side.builds):
+                remote = cache.enter_context(cache_connection(candidate.remote, run.note))
+                selected = replace(candidate, remote=remote)
+            plan = plan_for(run.request, selected, run_id)
             run.enter("stage")
             # A connection lost while staging loses the host's hold on the directory: stage again
             # under a new one; stopped meanwhile, before its plan was sent, nothing starts, nor
@@ -1306,6 +1600,7 @@ def _execute(request: Request, run_id: str, results: Path, hosts: Hosts,
             ended = _follow(run)
             followed.set()  # the runner has ended, its holds released: no stop goes to its pid after it
             replacing.join()  # it sends no stop and sets no destination from here on
+            cache.close()  # release the host before fetching results or moving
             if is_host_lost(ended):
                 state.Launched.remove(run_id)
                 break
@@ -1329,7 +1624,9 @@ def _execute(request: Request, run_id: str, results: Path, hosts: Hosts,
             run.relocate(candidate, moved)
     finally:
         signal.signal(signal.SIGTERM, previous)
-    outcome = Outcome(run_id, run.remote.alias, results, ended["codes"], estimate=run.request.estimate)
+        cache.close()
+    outcome = Outcome(run_id, run.remote.alias, results, ended["codes"], estimate=run.request.estimate,
+                      skipped=ended.get("skipped") or {})
     failed = ended["failed"]
     last = {"phase": run.phase, "seconds": round(time.monotonic() - run.phase_started, 3)}  # fetch, or stage
     outcome.phases = [*run.phases[:caller], *ended["phases"], last]
@@ -1358,6 +1655,7 @@ def record(placed: tuple[Request, Work] | None, run_id: str, host: str, outcome:
         "host": host,
         "codes": outcome.codes,
         "failed": failed,
+        **({"skipped": outcome.skipped} if outcome.skipped else {}),
         "waits": waits(outcome.results),
         "inputs": {path.name: {"sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
                                "bytes": path.stat().st_size}
@@ -1503,7 +1801,8 @@ def _answer(hosts: Hosts, launched: dict, answer: Callable[[dict], None]) -> boo
             sync.fetch_answer(remote, remote.path("runs", launched["run"]), results)
         ended = (json.loads((results / ENDED).read_text()) if (results / ENDED).exists()
                  else _vanished("runner", launched["host"]))
-        outcome = Outcome(launched["run"], launched["host"], results, ended["codes"], ended["phases"])
+        outcome = Outcome(launched["run"], launched["host"], results, ended["codes"], ended["phases"],
+                          skipped=ended.get("skipped") or {})
         record(None, launched["run"], launched["host"], outcome, ended["failed"])
     answer(launched)
     return True

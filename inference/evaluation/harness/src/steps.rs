@@ -2,6 +2,8 @@
 //! on the host before, during and after the device, and where device time
 //! went by entry.
 
+mod work;
+
 use crate::engine::Step;
 use seismic::TracedSubmission;
 use serde_json::{Value, json};
@@ -63,17 +65,8 @@ pub fn summary(step: &Step, previous_device_end: Option<f64>) -> Result<Value, S
         .sum();
     Ok(json!({
         "submissions": step.submissions.len(),
-        "launches": step
-            .submissions
-            .iter()
-            .map(|submission| {
-                submission
-                    .launches
-                    .iter()
-                    .filter(|launch| launch.geometry.is_some())
-                    .count()
-            })
-            .sum::<usize>(),
+        "launches": step.submissions.iter().map(|s| s.dispatches).sum::<usize>(),
+        "graph_replays": step.submissions.iter().map(|s| s.graph_replays).sum::<usize>(),
         "host_before_first_encode_ms": (first.encode_start - step.start) * MS,
         "host_encode_ms": encode * MS,
         "host_submit_span_ms": (last.committed - first.encode_start) * MS,
@@ -123,64 +116,142 @@ struct EntryLaunches {
     listed: usize,
     active: usize,
     timed: usize,
+    elapsed: f64,
+    work: work::Aggregate,
+    squared_deviations: f64,
     seconds: f64,
 }
 
-/// Launches and device time per entry of `steps` attributed steps, from
-/// their owned submissions. Every launch
-/// a submission lists is counted: inactive ones (their condition did not
-/// hold) and empty ones (active, no work, so untimed) as well as timed ones.
-/// The device runs launches one after another in submission order, and a
-/// launch's samples bracket its pass, which may open while the launch
-/// before is still running; so a timed launch is attributed from the later
-/// of its start and the previous launch's end to its own end: what it held
-/// the device alone (an empty dispatch, its encode).
-pub fn attribution(submissions: &[TracedSubmission], steps: usize) -> Value {
-    let mut entries: BTreeMap<String, EntryLaunches> = BTreeMap::new();
-    let mut timed = 0.0;
-    let mut previous = f64::NEG_INFINITY;
-    for submission in submissions {
-        for launch in &submission.launches {
-            let label = if launch.launch == 0 {
-                launch.entry.clone()
-            } else {
-                format!("{}#{}", launch.entry, launch.launch)
-            };
-            let entry = entries.entry(label).or_default();
-            entry.listed += 1;
-            entry.active += usize::from(launch.geometry.is_some());
-            let Some((sampled, end)) = launch.device else {
-                continue;
-            };
-            let start = sampled.max(previous).min(end);
-            previous = previous.max(end);
-            entry.timed += 1;
-            entry.seconds += end - start;
-            timed += end - start;
+impl EntryLaunches {
+    fn push(&mut self, launch: &seismic::TracedLaunch, duration: Option<f64>) {
+        self.listed += 1;
+        self.active += usize::from(launch.geometry.is_some());
+        let raw = duration.and(launch.device).map_or(0., |(start, end)| end - start);
+        self.work.push(launch, raw);
+        if let Some(duration) = duration {
+            let previous_mean = self.elapsed / self.timed.max(1) as f64;
+            self.elapsed += raw;
+            self.timed += 1;
+            self.seconds += duration;
+            let mean = self.elapsed / self.timed as f64;
+            self.squared_deviations += (raw - previous_mean) * (raw - mean);
         }
     }
+
+    fn status(&self) -> &'static str {
+        match (self.listed, self.active, self.timed) {
+            (0, _, _) => "unavailable",
+            (_, 0, _) => "inactive",
+            (_, _, 0) => "unavailable",
+            (_, active, timed) if active == timed => "timed",
+            _ => "partial",
+        }
+    }
+
+    fn row(&self, entry: &str, steps: f64, total: f64) -> Value {
+        let mut row = json!({
+            "entry": entry,
+            "status": self.status(),
+            "launches_per_step": self.listed as f64 / steps,
+            "active_per_step": self.active as f64 / steps,
+            "timed_per_step": self.timed as f64 / steps,
+            "device_ms_per_step": (self.timed > 0).then(|| self.seconds * MS / steps),
+            "elapsed_ms_per_step": (self.timed > 0).then(|| self.elapsed * MS / steps),
+            "launch_stddev_us": (self.timed > 1).then(|| {
+                (self.squared_deviations.max(0.0) / (self.timed - 1) as f64).sqrt() * 1e6
+            }),
+            "mean_launch_us": (self.timed > 0).then(|| self.elapsed / self.timed as f64 * 1e6),
+            "share": if total > 0.0 { self.seconds / total } else { 0.0 },
+        });
+        self.work.extend(&mut row);
+        row
+    }
+}
+
+/// Stable order within ties comes from the complete identity key. Tied
+/// durations receive the same rank, missing samples never receive a rank.
+fn ranked(mut rows: Vec<(f64, Value)>) -> Vec<Value> {
+    rows.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let mut prior = None;
+    let mut rank = 0;
+    rows.into_iter().enumerate().map(|(i, (seconds, mut row))| {
+        if prior != Some(seconds) {
+            rank = i + 1;
+            prior = Some(seconds);
+        }
+        row["rank"] = if row["device_ms_per_step"].is_null() { Value::Null } else { json!(rank) };
+        row
+    }).collect()
+}
+
+/// The same observed intervals projected by operation and by distinct
+/// physical kernel. Overlapping pass brackets are charged once in device
+/// start order, with submission order breaking ties. Rates and launch
+/// statistics use raw elapsed time, including any overlap. The timing pass
+/// decomposes graphs and never supplies primary latency.
+pub fn attribution(submissions: &[TracedSubmission], steps: usize) -> Value {
+    let mut entries = BTreeMap::<_, EntryLaunches>::new();
+    let mut kernels = BTreeMap::<_, EntryLaunches>::new();
+    let mut total = EntryLaunches::default();
+    let mut previous = f64::NEG_INFINITY;
+    let mut launches = submissions.iter().flat_map(|s| &s.launches).collect::<Vec<_>>();
+    let start = |launch: &seismic::TracedLaunch| launch.device.map_or(f64::INFINITY, |pair| pair.0);
+    launches.sort_by(|a, b| start(a).total_cmp(&start(b)));
+    for launch in launches {
+        let duration = launch.device.and_then(|(sampled, end)| {
+            if !sampled.is_finite() || !end.is_finite() || sampled > end {
+                return None;
+            }
+            let start = sampled.max(previous).min(end);
+            previous = previous.max(end);
+            Some(end - start)
+        });
+        let entry = launch.entry.as_str();
+        entries.entry(entry).or_default().push(launch, duration);
+        let key = (
+            entry, launch.launch, launch.artifact.as_deref(), launch.program,
+            launch.algorithm.as_deref(), launch.geometry, launch.indirect_envelope,
+        );
+        kernels.entry(key).or_default().push(launch, duration);
+        total.push(launch, duration);
+    }
     let count = steps.max(1) as f64;
-    let mut rows = entries
-        .into_iter()
-        .map(|(entry, launches)| {
-            json!({
-                "entry": entry,
-                "launches_per_step": launches.listed as f64 / count,
-                "active_per_step": launches.active as f64 / count,
-                "timed_per_step": launches.timed as f64 / count,
-                "device_ms_per_step": launches.seconds / count * MS,
-                "mean_launch_us": (launches.timed > 0).then(|| launches.seconds / launches.timed as f64 * 1e6),
-                "share": if timed > 0.0 { launches.seconds / timed } else { 0.0 },
-            })
-        })
-        .collect::<Vec<_>>();
-    let device_ms = |row: &Value| row["device_ms_per_step"].as_f64().expect("device time");
-    rows.sort_by(|a, b| device_ms(b).total_cmp(&device_ms(a)));
-    json!({
+    if total.timed > 0 && total.seconds.is_finite() && total.seconds > 0.0 {
+        let actual_step_us = (total.seconds / count) * 1e6;
+        total
+            .work
+            .evaluate_live_step_semantic_floor(steps, actual_step_us);
+    }
+    let entries = ranked(entries.into_iter().map(|(entry, launches)| {
+        (launches.seconds, launches.row(entry, count, total.seconds))
+    }).collect());
+    let kernels = ranked(kernels.into_iter().map(|((entry, index, artifact, program, algorithm, geometry, indirect), launches)| {
+        let mut row = launches.row(entry, count, total.seconds);
+        row["launch"] = json!(index);
+        row["artifact"] = json!(artifact);
+        row["program"] = json!(program);
+        row["algorithm"] = json!(algorithm);
+        row["indirect_envelope"] = json!(indirect);
+        row["grid"] = json!(geometry.map(|g| g.workgroups));
+        row["block"] = json!(geometry.map(|g| g.threads_per_workgroup));
+        row["dispatch_base"] = json!(geometry.map(|g| g.dispatch_base));
+        row["shared_bytes"] = json!(geometry.map(|g| g.shared_bytes));
+        (launches.seconds, row)
+    }).collect());
+    let mut report = json!({
         "steps": steps,
-        "timed_device_ms_per_step": timed / count * MS,
-        "entries": rows,
-    })
+        "status": total.status(),
+        "launches_per_step": total.listed as f64 / count,
+        "active_per_step": total.active as f64 / count,
+        "timed_per_step": total.timed as f64 / count,
+        "graph_replays_per_step": submissions.iter().map(|s| s.graph_replays).sum::<usize>() as f64 / count,
+        "elapsed_ms_per_step": (total.timed > 0).then(|| total.elapsed / count * MS),
+        "timed_device_ms_per_step": (total.timed > 0).then(|| total.seconds / count * MS),
+        "entries": entries,
+        "kernels": kernels,
+    });
+    total.work.extend_step_floor(&mut report, steps);
+    report
 }
 
 /// Device time over a window of consecutive steps: busy is the union of
@@ -258,7 +329,7 @@ pub fn window(steps: usize, (start, end): (f64, f64), submissions: &[TracedSubmi
             *by_phase.entry("other").or_default() += host - covered;
             let entry = submission.launches.first().map_or("", |launch| launch.entry.as_str());
             let kind = kinds
-                .entry((entry.to_owned(), submission.launches.len()))
+                .entry((entry.to_owned(), submission.dispatches))
                 .or_default();
             for (total, value) in kind.iter_mut().zip([
                 1.0,
@@ -299,6 +370,8 @@ pub fn window(steps: usize, (start, end): (f64, f64), submissions: &[TracedSubmi
         })
         .collect::<Vec<_>>();
     json!({
+        "launches": submissions.iter().map(|s| s.dispatches).sum::<usize>(),
+        "graph_replays": submissions.iter().map(|s| s.graph_replays).sum::<usize>(),
         "wall_ms_per_step": per_step(end - start),
         "device_busy_ms_per_step": per_step(busy),
         "device_idle_ms_per_step": per_step(end - start - busy),
@@ -425,10 +498,16 @@ mod tests {
     fn launch(entry: &str, index: usize, device: Option<(f64, f64)>) -> TracedLaunch {
         TracedLaunch {
             entry: entry.into(),
+            program: None,
+            artifact: None,
+            algorithm: None,
+            indirect_envelope: false,
+            work: seismic::TracedWork::default(),
             launch: index,
             occurrence: 0,
             geometry: Some(seismic::TracedLaunchGeometry {
                 workgroups: [1, 1, 1],
+                dispatch_base: [0; 3],
                 threads_per_workgroup: [32, 1, 1],
                 shared_bytes: 0,
             }),
@@ -446,6 +525,9 @@ mod tests {
 
     fn submission(encode_start: f64, committed: f64, device: (f64, f64), launches: Vec<TracedLaunch>) -> TracedSubmission {
         TracedSubmission {
+            sequence: Default::default(),
+            dispatches: launches.iter().filter(|l| l.geometry.is_some()).count(),
+            graph_replays: 0,
             encode_start,
             committed,
             device,
@@ -483,12 +565,58 @@ mod tests {
         let names = entries.iter().map(|entry| entry["entry"].as_str().unwrap()).collect::<Vec<_>>();
         assert_eq!(names[0], "a");
         let entry = |name: &str| entries.iter().find(|entry| entry["entry"] == name).unwrap();
-        close(&entry("a")["device_ms_per_step"], 1000.0);
-        close(&entry("a#1")["device_ms_per_step"], 500.0);
+        close(&entry("a")["device_ms_per_step"], 1500.0);
+        let kernels = attributed["kernels"].as_array().unwrap();
+        assert_eq!(kernels.len(), 4);
+        assert_eq!(kernels[0]["rank"], kernels[1]["rank"]);
+        let kernel = |launch: usize| kernels.iter().find(|k| k["entry"] == "a" && k["launch"] == launch).unwrap();
+        close(&kernel(0)["device_ms_per_step"], 1000.0);
+        close(&kernel(1)["device_ms_per_step"], 500.0);
         close(&entry("b")["device_ms_per_step"], 0.0);
+        close(&entry("b")["elapsed_ms_per_step"], 500.0);
+        close(&entry("b")["mean_launch_us"], 1e6);
         close(&entry("c")["device_ms_per_step"], 1000.0);
         close(&entry("c")["launches_per_step"], 1.0);
-        close(&entry("a")["share"], 0.4);
+        close(&entry("a")["share"], 0.6);
+    }
+
+    #[test]
+    fn graph_counts_do_not_require_timed_launch_labels() {
+        let mut replay = submission(0.0, 0.1, (0.2, 0.9), vec![]);
+        replay.graph_replays = 1;
+        replay.dispatches = 17;
+        let mut continuation = submission(0.9, 1.0, (1.1, 1.2), vec![]);
+        continuation.dispatches = 3;
+        let measured = window(1, (0.0, 1.3), &[replay, continuation], &[]);
+        assert_eq!(measured["launches"], 20);
+        assert_eq!(measured["graph_replays"], 1);
+    }
+
+    #[test]
+    fn a_hot_entry_retains_each_program_artifact_and_grid() {
+        let mut a = launch("project", 0, Some((0., 1.)));
+        a.artifact = Some("compiled".into());
+        a.algorithm = Some("mma".into());
+        a.program = Some(42);
+        let mut b = a.clone();
+        b.geometry.as_mut().unwrap().workgroups = [4, 1, 1];
+        b.device = Some((1., 3.));
+        let mut c = a.clone();
+        c.program = Some(43);
+        c.device = None;
+        let trace = submission(0., 0., (0., 3.), vec![a, b, c]);
+        let report = attribution(&[trace], 1);
+        assert_eq!(report["status"], "partial");
+        assert_eq!(report["entries"].as_array().unwrap().len(), 1);
+        let kernels = report["kernels"].as_array().unwrap();
+        assert_eq!(kernels.len(), 3);
+        assert_eq!(kernels[0]["grid"], json!([4, 1, 1]));
+        assert_eq!(kernels[0]["artifact"], "compiled");
+        assert_eq!(kernels[0]["algorithm"], "mma");
+        assert_eq!(kernels[0]["program"], 42);
+        assert_eq!(kernels[2]["program"], 43);
+        assert_eq!(kernels[2]["status"], "unavailable");
+        assert!(kernels[2]["rank"].is_null() && kernels[2]["device_ms_per_step"].is_null());
     }
 
     /// Eight attributed steps' submissions divide cleanly by eight at their
@@ -543,6 +671,8 @@ mod tests {
         close(&entry("fill")["active_per_step"], 1.5);
         close(&entry("fill")["timed_per_step"], 1.0);
         close(&entry("fill")["mean_launch_us"], 1e6);
+        close(&entry("fill")["launch_stddev_us"], 0.0);
+        assert!(entry("port")["launch_stddev_us"].is_null());
         close(&entry("port")["launches_per_step"], 1.5);
         close(&entry("port")["active_per_step"], 0.0);
         close(&entry("port")["timed_per_step"], 0.0);
@@ -653,5 +783,71 @@ mod tests {
         let clipped = window(1, (10.0, 16.0), &submissions, &[]);
         close(&clipped["idle"]["at_boundaries"]["held_ms_per_step"], 1000.0);
         close(&clipped["idle"]["at_boundaries"]["awaiting_data_ms_per_step"], 1000.0);
+    }
+
+    #[test]
+    fn attribution_emits_live_per_step_normalized_whole_step_semantic_floor() {
+        // Two attributed steps, each running 2 launches that share weight backing 10
+        // (4 MB, duplicated across launches & steps -> normalized to 4 MB once!)
+        // plus unique weight backing 11 (4 MB) + state read 20 (1 MB) + state write 21 (1 MB),
+        // and 1.7e9 compulsory matrix FLOPs per step.
+        // Observed device peaks: 1000 GB/s read, 100 TFLOP/s matrix, 20 TFLOP/s vector.
+        // Per-step L_step = max(10 MB / 1000 GB/s = 10 us, 1.7e9 / 100 TFLOP/s = 17 us) = 17.0 us.
+        let make_step = |base_s: f64, dur1_s: f64, dur2_s: f64| {
+            let mut l1 = launch("stage1", 0, Some((base_s, base_s + dur1_s)));
+            l1.work.observed_peak_read_gb_s = Some(1000.0);
+            l1.work.observed_peak_matrix_tflop_s = Some(100.0);
+            l1.work.observed_peak_vector_tflop_s = Some(20.0);
+            l1.work.record_step_external_boundary(
+                &[(10, 0, 4_000_000), (20, 0, 1_000_000)],
+                &[],
+                200_000_000,
+                0,
+            );
+            let mut l2 = launch("stage2", 0, Some((base_s + dur1_s, base_s + dur1_s + dur2_s)));
+            l2.work.observed_peak_read_gb_s = Some(1000.0);
+            l2.work.observed_peak_matrix_tflop_s = Some(100.0);
+            l2.work.observed_peak_vector_tflop_s = Some(20.0);
+            l2.work.record_step_external_boundary(
+                &[(10, 0, 4_000_000), (11, 0, 4_000_000)],
+                &[(21, 0, 1_000_000)],
+                1_500_000_000,
+                0,
+            );
+            submission(base_s, base_s, (base_s, base_s + dur1_s + dur2_s), vec![l1, l2])
+        };
+
+        // 1. Valid 2-step execution: 18.0 us/step (>= 17.0 us L_step).
+        let valid_subs = [make_step(0.0, 8e-6, 10e-6), make_step(1.0, 8e-6, 10e-6)];
+        let report = attribution(&valid_subs, 2);
+        close(&report["step_floor_us"], 17.0);
+        close(&report["step_floor_fraction"], 17.0 / 18.0);
+        assert_eq!(report["step_floor_falsified"], false);
+        assert_eq!(
+            report["step_floor_scope"],
+            "whole_step_conditional_empirical_floor"
+        );
+        assert_eq!(report["step_floor_dominant_axis"], "matrix_compute");
+        assert_eq!(report["step_compulsory_external_read_bytes"], 9_000_000);
+        assert_eq!(report["step_compulsory_external_write_bytes"], 1_000_000);
+        assert_eq!(report["step_compulsory_matrix_flops_per_step"], 1_700_000_000);
+        assert_eq!(report["step_external_read_slices"].as_array().unwrap().len(), 3);
+        assert_eq!(report["step_external_write_slices"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            report["step_hardware_peak_envelope"]["ceiling_kind"],
+            "empirical_probe"
+        );
+        close(
+            &report["step_hardware_peak_envelope"]["external_mem_peak_gb_s"],
+            1000.0,
+        );
+
+        // 2. Falsified 2-step execution: 15.0 us/step (< 17.0 us L_step):
+        //    NEVER clamps step_floor_fraction to 1.0!
+        let fast_subs = [make_step(0.0, 7e-6, 8e-6), make_step(1.0, 7e-6, 8e-6)];
+        let bad = attribution(&fast_subs, 2);
+        close(&bad["step_floor_us"], 17.0);
+        close(&bad["step_floor_fraction"], 17.0 / 15.0);
+        assert_eq!(bad["step_floor_falsified"], true);
     }
 }
