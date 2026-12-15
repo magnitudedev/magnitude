@@ -16,9 +16,13 @@ pub mod chat;
 pub mod composition;
 pub mod error;
 mod execution;
+#[cfg(feature = "machine-line")]
+pub use execution::load_step_experiment;
+pub use execution::formation::{FormationRecord, FormationWork};
 pub use execution::{
-    build_native_domain, load_mesh_domain, load_native_domain, load_sharded_mesh_executor,
-    request_load_points, search_sharded_mesh, LoadAttempt, MeshLoadedDomain, MeshRuntime,
+    build_native_domain, load_mesh_domain, load_native_domain,
+    load_sharded_mesh_executor, request_load_points,
+    warm_sharded_mesh, LoadAttempt, MeshLoadedDomain, MeshRuntime,
 };
 pub mod families;
 pub mod fingerprint;
@@ -29,5 +33,7 @@ pub mod invocation;
 pub mod options;
 pub mod planning;
 pub mod preview;
+#[cfg(feature = "machine-line")]
+pub mod qualification;
 pub mod telemetry;
 pub mod worker;

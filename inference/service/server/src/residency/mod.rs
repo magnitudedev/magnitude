@@ -467,6 +467,9 @@ enum ResidencyCommand<R> {
         result: Result<PreparedResidency<R>, ModelOperationFailure>,
     },
     Notification(ResidencyNotification),
+    /// Gracefully close admission, abort in-flight loads, stop and reap any
+    /// active worker, and exit the actor loop.
+    Shutdown,
 }
 
 /// Sends payload-free notifications to the actor, whatever its resident type.
@@ -631,6 +634,12 @@ impl<R: Send + 'static> ResidencyClient<R> {
             .send(ResidencyCommand::RefreshIdleTimeout { reply })
             .map_err(|_| owner_stopped())?;
         response.await.map_err(|_| owner_stopped())
+    }
+
+    /// Request graceful actor shutdown: closes admission, aborts in-flight
+    /// loads, stops and reaps any active worker, and exits the actor loop.
+    pub fn shutdown(&self) {
+        let _ = self.commands.send(ResidencyCommand::Shutdown);
     }
 
     pub async fn snapshot(&self) -> Result<ModelInstancesSnapshot, InventoryError> {
@@ -951,6 +960,9 @@ pub struct ModelResidency<D: ModelResidencyDriver> {
     demanded: bool,
     /// Circuit breaker tracking consecutive `device_lost` failures across loads and serving.
     device_lost: DeviceLostBreaker,
+    /// Sticky graceful-shutdown flag: once set, admission is closed and the
+    /// actor exits as soon as any active load/worker release settles.
+    closing: bool,
 }
 
 impl<D: ModelResidencyDriver> ModelResidency<D> {
@@ -969,6 +981,7 @@ impl<D: ModelResidencyDriver> ModelResidency<D> {
             idle: None,
             demanded: false,
             device_lost: DeviceLostBreaker::default(),
+            closing: false,
         }
     }
 
@@ -985,12 +998,20 @@ impl<D: ModelResidencyDriver> ModelResidency<D> {
         }
     }
 
-    /// Serve the actor until its client and every load completion are gone.
+    /// Serve the actor until its client and every load completion are gone, or
+    /// until [`ResidencyCommand::Shutdown`] drains and reaps all active work.
     pub async fn run(mut self, mut inbox: ResidencyInbox<D::Resident>) {
         loop {
-            let idle_deadline = match &self.state {
-                ResidencyState::Ready(ready) => ready.idle_deadline,
-                _ => None,
+            if self.closing && self.shutdown_settled() {
+                break;
+            }
+            let idle_deadline = if self.closing {
+                None
+            } else {
+                match &self.state {
+                    ResidencyState::Ready(ready) => ready.idle_deadline,
+                    _ => None,
+                }
             };
             let idle = async move {
                 match idle_deadline {
@@ -1006,13 +1027,83 @@ impl<D: ModelResidencyDriver> ModelResidency<D> {
                 },
                 () = idle => {}
             }
-            self.idle_expired();
+            if !self.closing {
+                self.idle_expired();
+            }
             self.publish_idle();
             self.publish_demand();
         }
         self.shutdown();
         self.publish_idle();
         self.publish_demand();
+    }
+
+    fn shutdown_settled(&self) -> bool {
+        matches!(
+            self.state,
+            ResidencyState::Vacant
+                | ResidencyState::Releasing(ReleasingResidency {
+                    operation: ReleaseOperation::RetirementFailed { .. },
+                    ..
+                })
+        )
+    }
+
+    fn begin_shutdown(&mut self) {
+        if self.closing {
+            return;
+        }
+        self.closing = true;
+        for waiter in self.queue.drain(..) {
+            let _ = waiter.reply.send(Err(owner_stopped()));
+        }
+        match &mut self.state {
+            ResidencyState::Vacant => {}
+            ResidencyState::Loading(_) => {
+                self.cancel_loading(ModelReleaseReason::UserStop, Vec::new());
+            }
+            ResidencyState::Ready(_) => {
+                let ResidencyState::Ready(ready) =
+                    std::mem::replace(&mut self.state, ResidencyState::Vacant)
+                else {
+                    unreachable!();
+                };
+                let stopping = ready.stopping(ModelReleaseReason::UserStop);
+                let control = self.controller.start_worker_release(
+                    stopping.id.clone(),
+                    Arc::clone(&ready.resources.worker),
+                    true,
+                );
+                self.state = ResidencyState::Releasing(ReleasingResidency {
+                    instance: stopping,
+                    reason: ModelReleaseReason::UserStop,
+                    terminal_failure: None,
+                    operation: ReleaseOperation::Stopping { control },
+                    stop_replies: Vec::new(),
+                });
+                self.publish_current();
+            }
+            ResidencyState::Releasing(releasing) => match &mut releasing.operation {
+                ReleaseOperation::StoppingLoad { .. } => {}
+                ReleaseOperation::Draining { resources } => {
+                    let control = self.controller.start_worker_release(
+                        releasing.instance.id.clone(),
+                        Arc::clone(&resources.worker),
+                        true,
+                    );
+                    releasing.operation = ReleaseOperation::Stopping { control };
+                }
+                ReleaseOperation::Stopping { control } => control.interrupt(),
+                ReleaseOperation::RetirementFailed { worker, .. } => {
+                    let control = self.controller.start_worker_release(
+                        releasing.instance.id.clone(),
+                        Arc::clone(worker),
+                        true,
+                    );
+                    releasing.operation = ReleaseOperation::Stopping { control };
+                }
+            },
+        }
     }
 
     /// Tell the driver once residency's demand for the device ends: a load takes the device as
@@ -1026,6 +1117,40 @@ impl<D: ModelResidencyDriver> ModelResidency<D> {
     }
 
     fn handle(&mut self, command: ResidencyCommand<D::Resident>) {
+        if self.closing {
+            match command {
+                ResidencyCommand::Acquire(waiter) => {
+                    let _ = waiter.reply.send(Err(owner_stopped()));
+                }
+                ResidencyCommand::Lease { reply, .. } => {
+                    let _ = reply.send(Err(owner_stopped()));
+                }
+                ResidencyCommand::Stop { reply, .. }
+                | ResidencyCommand::ReleaseIdleModel { reply, .. }
+                | ResidencyCommand::ReleasePackages { reply, .. } => {
+                    let _ = reply.send(Err(owner_stopped()));
+                }
+                ResidencyCommand::RefreshIdleTimeout { reply } => {
+                    let _ = reply.send(());
+                }
+                ResidencyCommand::Snapshot { reply } => {
+                    let _ = reply.send(self.snapshot());
+                }
+                ResidencyCommand::ActiveModel { reply } => {
+                    let _ = reply.send(None);
+                }
+                ResidencyCommand::LoadFinished { result, .. } => {
+                    if let Ok(prepared) = result {
+                        prepared
+                            .worker
+                            .end("service_shutdown", "the inference service stopped");
+                    }
+                }
+                ResidencyCommand::Notification(notification) => self.notify(notification),
+                ResidencyCommand::AcquisitionCancelled | ResidencyCommand::Shutdown => {}
+            }
+            return;
+        }
         match command {
             ResidencyCommand::Acquire(waiter) => self.acquire(waiter),
             ResidencyCommand::AcquisitionCancelled => {
@@ -1058,6 +1183,7 @@ impl<D: ModelResidencyDriver> ModelResidency<D> {
                 result,
             } => self.load_finished(instance_id, result),
             ResidencyCommand::Notification(notification) => self.notify(notification),
+            ResidencyCommand::Shutdown => self.begin_shutdown(),
         }
     }
 
@@ -4349,7 +4475,11 @@ mod tests {
         let (first_id, _) = loads.recv().await.expect("first worker spawned");
         client.load_completion().finish(
             first_id,
-            Err(ModelOperationFailure::new("device_lost", "vkGetQueryPoolResults: device lost", true)),
+            Err(ModelOperationFailure::new(
+                "device_lost",
+                "vkGetQueryPoolResults: device lost",
+                true,
+            )),
         );
         let err = first.await.unwrap().err().expect("first load fails");
         assert!(
@@ -4372,7 +4502,11 @@ mod tests {
         let (second_id, _) = loads.recv().await.expect("second recovery worker spawned");
         client.load_completion().finish(
             second_id,
-            Err(ModelOperationFailure::new("device_lost", "vkWaitSemaphores: device lost", true)),
+            Err(ModelOperationFailure::new(
+                "device_lost",
+                "vkWaitSemaphores: device lost",
+                true,
+            )),
         );
         let err = second.await.unwrap().err().expect("second load fails");
         assert!(
@@ -4428,7 +4562,9 @@ mod tests {
             async move { client.acquire(test_target("model-a"), inference()).await }
         });
         let (id1, _) = loads.recv().await.expect("worker 1 spawned");
-        client.load_completion().finish(id1.clone(), Ok(test_prepared("model-a")));
+        client
+            .load_completion()
+            .finish(id1.clone(), Ok(test_prepared("model-a")));
         let ResidencyGrant::Lease(lease1) = load1.await.unwrap().expect("worker 1 ready") else {
             panic!("expected lease");
         };
@@ -4437,7 +4573,11 @@ mod tests {
         // Resident worker fails with Unloaded(DeviceLost) -> consecutive = 1.
         client.notifier().send(ResidencyNotification::WorkerFailed {
             instance_id: id1,
-            failure: ModelOperationFailure::new("device_lost", "engine unloaded: device lost", true),
+            failure: ModelOperationFailure::new(
+                "device_lost",
+                "engine unloaded: device lost",
+                true,
+            ),
         });
 
         // Next inference request triggers automatic reload -> LoadFailed(DeviceLost) -> consecutive = 2 (tripped!).
@@ -4448,7 +4588,11 @@ mod tests {
         let (id2, _) = loads.recv().await.expect("recovery worker 2 spawned");
         client.load_completion().finish(
             id2,
-            Err(ModelOperationFailure::new("device_lost", "load failed: device lost", true)),
+            Err(ModelOperationFailure::new(
+                "device_lost",
+                "load failed: device lost",
+                true,
+            )),
         );
         let err = load2.await.unwrap().err().expect("load 2 fails");
         assert!(matches!(
@@ -4483,8 +4627,12 @@ mod tests {
             async move { client.acquire(test_target("model-a"), ResidencyAcquisition::Warm).await }
         });
         let (id3, _) = loads.recv().await.expect("explicit load spawns worker 3");
-        client.load_completion().finish(id3.clone(), Ok(test_prepared("model-a")));
-        let ResidencyGrant::Ready(ready) = explicit.await.unwrap().expect("explicit load recovers") else {
+        client
+            .load_completion()
+            .finish(id3.clone(), Ok(test_prepared("model-a")));
+        let ResidencyGrant::Ready(ready) =
+            explicit.await.unwrap().expect("explicit load recovers")
+        else {
             panic!("expected ready");
         };
         assert_eq!(ready.id, id3);
@@ -4530,7 +4678,9 @@ mod tests {
             async move { client.acquire(test_target("model-a"), inference()).await }
         });
         let (id2, _) = loads.recv().await.expect("worker 2 spawned");
-        client.load_completion().finish(id2.clone(), Ok(test_prepared("model-a")));
+        client
+            .load_completion()
+            .finish(id2.clone(), Ok(test_prepared("model-a")));
         let ResidencyGrant::Lease(lease2) = load2.await.unwrap().expect("worker 2 ready") else {
             panic!("expected lease");
         };
@@ -4567,7 +4717,9 @@ mod tests {
             async move { client.acquire(test_target("model-a"), ResidencyAcquisition::Warm).await }
         });
         let (id3, _) = loads.recv().await.expect("worker 3 spawned");
-        client.load_completion().finish(id3.clone(), Ok(test_prepared("model-a")));
+        client
+            .load_completion()
+            .finish(id3.clone(), Ok(test_prepared("model-a")));
         let _ = load3.await.unwrap().expect("worker 3 ready");
 
         // Advance past the healthy stability window, then hit a fresh transient device_lost.
@@ -4583,8 +4735,13 @@ mod tests {
             let client = client.clone();
             async move { client.acquire(test_target("model-a"), inference()).await }
         });
-        let (id4, _) = loads.recv().await.expect("recovery worker 4 allowed after healthy reset");
-        client.load_completion().finish(id4.clone(), Ok(test_prepared("model-a")));
+        let (id4, _) = loads
+            .recv()
+            .await
+            .expect("recovery worker 4 allowed after healthy reset");
+        client
+            .load_completion()
+            .finish(id4.clone(), Ok(test_prepared("model-a")));
         let ResidencyGrant::Lease(lease4) = load4.await.unwrap().expect("worker 4 ready") else {
             panic!("expected lease");
         };
@@ -4645,7 +4802,10 @@ mod tests {
             queued_err,
             InventoryError::ModelOperation { ref code, retryable: false, .. } if code == "device_lost"
         ));
-        assert!(loads.try_recv().is_err(), "queued model-b must NOT spawn a worker");
+        assert!(
+            loads.try_recv().is_err(),
+            "queued model-b must NOT spawn a worker"
+        );
         actor.abort();
     }
 }

@@ -124,7 +124,7 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// The contained engine worker: load one model and serve it over its dedicated IPC pipe.
+    /// The contained engine worker: load one model and serve it over standard streams.
     #[command(hide = true)]
     InferenceWorker {
         /// The threads the worker may run at once: its share of the machine.
@@ -160,9 +160,9 @@ fn uses_service_heap_policy(command: &Command) -> bool {
 
 fn serve(command: Command) -> anyhow::Result<()> {
     match command {
-        // The engine worker speaks framed IPC over stdin and its dedicated inherited write pipe
-        // (stdout is redirected to stderr at spawn time). It exports no telemetry and runs no
-        // async runtime of the service's; diagnostics go to stderr, which the service records.
+        // The engine worker owns standard output for its protocol: it exports no telemetry and
+        // runs no async runtime of the service's. Its events go to standard error, which the
+        // service records in its log, at the level the launcher sets (`RUST_LOG`).
         Command::InferenceWorker { threads } => {
             worker_process::install_parent_watchdog()?;
             telemetry::init_worker()?;
@@ -262,7 +262,7 @@ async fn run(command: Command) -> anyhow::Result<()> {
                 }
                 None => None,
             };
-            let initial_memory_limits = match memory_limits_config {
+            let configured_memory_limits = match memory_limits_config {
                 Some(path) => {
                     let raw = std::fs::read_to_string(&path).with_context(|| {
                         format!(
@@ -281,6 +281,11 @@ async fn run(command: Command) -> anyhow::Result<()> {
                 }
                 None => None,
             };
+            let (initial_memory_limits, env_limit_diagnostics) =
+                magnitude_service_server::store_runtime::apply_memory_limit_env_overrides(
+                    configured_memory_limits,
+                    |name| std::env::var(name).ok(),
+                );
             let runtime = SwappableRuntime::start_with_memory_limits(
                 StoreRuntimeConfig {
                     cache_root,
@@ -294,6 +299,7 @@ async fn run(command: Command) -> anyhow::Result<()> {
                 initial_local_models,
                 initial_devices,
                 initial_memory_limits,
+                env_limit_diagnostics,
             )
             .await?;
             let native_build = build_identity::native_build();

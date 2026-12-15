@@ -54,6 +54,12 @@ pub struct SampleRead {
     encoding: Encoding,
 }
 
+impl SampleRead {
+    fn length(&self) -> usize {
+        usize::try_from(self.end - self.start).expect("at most SAMPLE_VALUES binary32 values")
+    }
+}
+
 impl WeightSample {
     /// The byte ranges of the file `directory` describes (one file's own header, so its data
     /// offset addresses that file) that hold the sampled values: the leading values of each
@@ -85,13 +91,17 @@ impl WeightSample {
     /// The sample from the bytes of each read, or `None` when too few tensors carry values.
     #[must_use]
     pub fn from_reads(reads: impl IntoIterator<Item = (SampleRead, Vec<u8>)>) -> Option<Self> {
-        let tensors = reads
-            .into_iter()
-            .filter_map(|(read, bytes)| {
-                let values = decode(read.encoding, &bytes)?;
-                (!is_constant(&values)).then_some((read.tensor, values))
-            })
-            .collect::<BTreeMap<_, _>>();
+        let mut tensors = BTreeMap::new();
+        for (read, bytes) in reads {
+            if bytes.len() != read.length() {
+                return None;
+            }
+            let values = decode(read.encoding, &bytes)?;
+            if !is_constant(&values) && tensors.insert(read.tensor, values).is_some() {
+                // A tensor declared twice has no authoritative sampled value.
+                return None;
+            }
+        }
         (tensors.len() >= MIN_SHARED_TENSORS).then_some(Self(tensors))
     }
 
@@ -102,11 +112,11 @@ impl WeightSample {
     ) -> std::io::Result<Option<Self>> {
         let mut parts = Vec::new();
         for read in Self::reads(directory) {
-            let mut bytes = vec![0; usize::try_from(read.end - read.start).unwrap_or(0)];
+            let mut bytes = vec![0; read.length()];
             source.seek(SeekFrom::Start(read.start))?;
             match source.read_exact(&mut bytes) {
                 Ok(()) => parts.push((read, bytes)),
-                Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {}
+                Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
                 Err(error) => return Err(error),
             }
         }
@@ -140,8 +150,8 @@ impl WeightSample {
         Some(divergences[divergences.len() / 2])
     }
 
-    /// Whether these are weights of `reference`'s model: the same weights requantized, or
-    /// fine-tuned, abliterated or quantization-aware trained from them, never another generation.
+    /// Whether the available evidence meets the empirical catalog lineage criterion.
+    /// This compares sampled normalization values, never the identity of a whole model.
     #[must_use]
     pub fn shares_lineage_with(&self, reference: &Self) -> bool {
         self.divergence(reference)
@@ -230,9 +240,20 @@ impl ManagedModelStore {
         self.local_weight_sample_shards(&[path.to_path_buf()])
     }
 
-    /// The weight sample of a single or multi-shard GGUF on disk, scanning shards in order until
-    /// enough early normalization weights are sampled (for a metadata-only first shard, sampling
-    /// continues into shard 2+).
+    /// Bind cached samples to every shard revision, including shards holding the
+    /// normalization values when the first shard is metadata only.
+    pub fn local_weight_sample_key(shards: &[std::path::PathBuf]) -> Option<String> {
+        use sha2::{Digest, Sha256};
+        let mut key = Sha256::new();
+        for path in shards {
+            let metadata = path.metadata().ok()?;
+            metadata.modified().ok()?;
+            key.update(crate::inventory::file_identity(path, &metadata));
+        }
+        (!shards.is_empty()).then(|| format!("{:x}", key.finalize()))
+    }
+
+    /// Collect all sampled norms regardless of which shard crosses the minimum count.
     pub fn local_weight_sample_shards(
         &self,
         shards: &[std::path::PathBuf],
@@ -250,20 +271,17 @@ impl ManagedModelStore {
             let mut source = std::fs::File::open(path)
                 .map_err(|error| InventoryError::Io(format!("{}: {error}", path.display())))?;
             for read in reads {
-                let mut bytes = vec![0; usize::try_from(read.end - read.start).unwrap_or(0)];
+                let mut bytes = vec![0; read.length()];
                 source
                     .seek(SeekFrom::Start(read.start))
                     .map_err(|error| InventoryError::Io(format!("{}: {error}", path.display())))?;
                 match source.read_exact(&mut bytes) {
                     Ok(()) => parts.push((read, bytes)),
-                    Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
                     Err(error) => {
                         return Err(InventoryError::Io(format!("{}: {error}", path.display())));
                     }
                 }
-            }
-            if WeightSample::from_reads(parts.clone()).is_some() {
-                break;
             }
         }
         Ok(WeightSample::from_reads(parts))
@@ -288,18 +306,16 @@ impl ManagedModelStore {
         snapshot: &HuggingFaceRepositorySnapshot,
         shards: &[std::path::PathBuf],
     ) -> Result<Option<WeightSample>, InventoryError> {
-        let key = shards
-            .iter()
-            .map(|path| path.display().to_string())
-            .collect::<Vec<_>>()
-            .join("|");
-        let evidence = format!(
-            "{}@{}:{}{}",
-            snapshot.repository,
-            snapshot.commit,
-            key,
-            self.restricted_access_scope(snapshot.gated || snapshot.private)
-        );
+        // Path delimiters are legal filename bytes. Frame the complete ordered set,
+        // and invalidate records from the former first-enough-shards sampling rule.
+        let evidence = serde_json::to_string(&(
+            "weight-sample-v2",
+            &snapshot.repository,
+            &snapshot.commit,
+            shards,
+            self.restricted_access_scope(snapshot.gated || snapshot.private),
+        ))
+        .map_err(|error| InventoryError::InvalidRequest(error.to_string()))?;
         if let Some(cached) = self
             .cache
             .read_index::<CachedWeightSample>(ModelIndexKind::HuggingFaceWeightSample, &evidence)
@@ -339,20 +355,7 @@ impl ManagedModelStore {
                 path,
                 file.size_bytes,
             )?;
-            for read in reads {
-                let (Ok(start), Ok(end)) = (usize::try_from(read.start), usize::try_from(read.end))
-                else {
-                    continue;
-                };
-                if end > remote.logical_length() {
-                    continue;
-                }
-                let bytes = remote.read(start, end).await?;
-                parts.push((read, bytes));
-            }
-            if WeightSample::from_reads(parts.clone()).is_some() {
-                break;
-            }
+            read_remote_parts(&mut remote, reads, &mut parts).await?;
         }
         let sample = WeightSample::from_reads(parts);
         self.cache.write_index(
@@ -399,17 +402,26 @@ async fn remote_weight_sample(
     directory: &Directory,
 ) -> Result<Option<WeightSample>, InventoryError> {
     let mut parts = Vec::new();
-    for read in WeightSample::reads(directory) {
+    read_remote_parts(remote, WeightSample::reads(directory), &mut parts).await?;
+    Ok(WeightSample::from_reads(parts))
+}
+
+async fn read_remote_parts(
+    remote: &mut RemoteRanges<'_>,
+    reads: Vec<SampleRead>,
+    parts: &mut Vec<(SampleRead, Vec<u8>)>,
+) -> Result<(), InventoryError> {
+    for read in reads {
         let (Ok(start), Ok(end)) = (usize::try_from(read.start), usize::try_from(read.end)) else {
-            continue;
+            return Err(InventoryError::Integrity("weight sample offset exceeds host range".into()));
         };
         if end > remote.logical_length() {
-            continue;
+            return Err(InventoryError::Integrity(format!("truncated weight sample for {}", read.tensor)));
         }
         let bytes = remote.read(start, end).await?;
         parts.push((read, bytes));
     }
-    Ok(WeightSample::from_reads(parts))
+    Ok(())
 }
 
 #[cfg(test)]
@@ -535,6 +547,18 @@ mod tests {
             WeightSample::read_file(&directory, &path).expect("read"),
             Some(expected)
         );
+    }
+
+    #[test]
+    fn weight_sample_cache_key_changes_with_secondary_shard() {
+        let temp = tempfile::tempdir().unwrap();
+        let shards = [temp.path().join("metadata"), temp.path().join("weights")];
+        std::fs::write(&shards[0], b"header").unwrap();
+        assert_eq!(ManagedModelStore::local_weight_sample_key(&shards), None);
+        std::fs::write(&shards[1], b"one").unwrap();
+        let first = ManagedModelStore::local_weight_sample_key(&shards).unwrap();
+        std::fs::write(&shards[1], b"two!").unwrap();
+        assert_ne!(ManagedModelStore::local_weight_sample_key(&shards).unwrap(), first);
     }
 
     #[test]

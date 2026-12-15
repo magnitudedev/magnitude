@@ -40,7 +40,7 @@ use magnitude_executor::{
     platform::{DeviceRequest, ReleaseRate},
     KernelCache,
 };
-use seismic::measure::pricing::{CallSeconds, Pricing, Storage};
+use seismic::measure::pricing::{CallSeconds, DevicePrice, Pricing, Storage};
 use seismic::{Devices, DiagnosticSource, Element, ExecutorSelector, StoreId, StoreIdentity};
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -487,6 +487,7 @@ fn run() -> Result<bool, String> {
             Job::Line => measure_line,
         };
         let request = MeasureRequest {
+            reserved: None,
             paths: served,
             kernels: options.kernels.clone(),
             storage: options.storage.clone(),
@@ -854,35 +855,48 @@ fn print_breakdown(
         (0..census.kinds().len()).map(|kind| census.multiplicity(kind)).sum::<u64>(),
         census.kinds().len(),
         pricing.lookahead,
-        figures.rates.activations(Storage::Device) / 1e9,
-        figures.rates.activations(Storage::Upload) / 1e9,
+        figures.rates.require_weight_rate(Storage::Device, figures.rates.activation).map_err(|error| failed(error.into()))? / 1e9,
+        figures.rates.require_weight_rate(Storage::Upload, figures.rates.activation).map_err(|error| failed(error.into()))? / 1e9,
     );
     for &depth in &options.depths {
         let step = magnitude_cost_model::step_seconds(&census, &pricing, sequences, depth).map_err(|error| failed(error.into()))?;
-        let sum = |part: &dyn Fn(&CallSeconds) -> f64| step.calls.iter().map(|call| call.multiplicity as f64 * part(&call.seconds)).sum::<f64>();
+        let (calls, launches, dispatch_seconds, composition) = match &step.device {
+            DevicePrice::Selected(estimate) => {
+                eprintln!(
+                    "magnitude-assess:   at {depth}: {:.1} µs conditional on class {} and symbolic extents ({} visible history inputs, routes unbound), {} launches, {} DRAM bytes, {} L2 bytes, span {:.1} µs, capacity {:.1} µs, device {:.1} µs, host {:.1} µs, {} search gaps",
+                    step.total() * 1e6, estimate.class_rows, estimate.history_tokens.len(), estimate.launches, estimate.dram_bytes,
+                    estimate.l2_bytes, estimate.critical_path_us, estimate.capacity_us, estimate.wall_us,
+                    (step.step + step.boundaries) * 1e6, estimate.unresolved.len(),
+                );
+                continue;
+            }
+            DevicePrice::Forecast { calls, launches, dispatch_seconds, composition } => {
+                (calls, launches, dispatch_seconds, composition)
+            }
+        };
+        let sum = |part: &dyn Fn(&CallSeconds) -> f64| calls.iter().map(|call| call.multiplicity as f64 * part(&call.seconds)).sum::<f64>();
         let bound = |compute: bool| sum(&|call| if call.compute_bound() == compute { call.bytes.max(call.compute) } else { 0. });
         eprintln!(
-            "magnitude-assess:   at {depth}: {:.1} µs per step = {:.3} × (bytes-bound {:.1} + \
+            "magnitude-assess:   at {depth}: {:.1} µs workload forecast per step = {:.3} × (bytes-bound {:.1} + \
              compute-bound {:.1} + attention fixed {:.1} + {} launches {:.1}) + step {:.1} + boundaries {:.1}",
             step.total() * 1e6,
-            step.composition,
+            composition,
             bound(false) * 1e6,
             bound(true) * 1e6,
             sum(&|call| call.fixed) * 1e6,
-            step.calls.iter().map(|call| call.multiplicity * call.seconds.launches).sum::<u64>(),
-            sum(&|call| call.launch) * 1e6,
+            launches,
+            dispatch_seconds * 1e6,
             step.step * 1e6,
             step.boundaries * 1e6,
         );
-        for (kind, call) in step.calls.iter().enumerate() {
+        for (kind, call) in calls.iter().enumerate() {
             eprintln!(
                 "magnitude-assess:     kind {kind:<3} × {:<4} {:>9.2} µs bytes {:>9.2} µs compute \
-                 {:>7.2} µs fixed {} launches",
+                 {:>7.2} µs fixed",
                 call.multiplicity,
                 call.seconds.bytes * 1e6,
                 call.seconds.compute * 1e6,
                 call.seconds.fixed * 1e6,
-                call.seconds.launches,
             );
         }
     }
@@ -957,7 +971,6 @@ fn render(setup: &AssessmentSetup, assessment: &ModelAssessment) -> Value {
                     breakdown,
                     placement,
                     bank: planned,
-                    short_context_resident: _,
                 },
             residency,
         } => json!({

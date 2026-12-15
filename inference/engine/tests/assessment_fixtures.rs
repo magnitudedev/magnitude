@@ -993,7 +993,7 @@ fn a_q4_moe_on_24_gb_holds_its_bank_and_a_merged_pass() {
     let allocation = fit.domains.iter().find(|domain| domain.role == DomainRole::Allocation).unwrap();
     let bound = allocation.capacity_bytes;
     let budget = MemoryBudget::fixed(bound, None);
-    let prices = magnitude_engine::planning::plan_prices(&setup.measurements, draft);
+    let prices = magnitude_engine::planning::plan_prices(&setup.measurements, draft, None);
     let (planned, ()) = draft
         .with_held_experts(definition, HeldBound::room(bound), &prices, &budget, |_, _| {
             Ok::<_, AssessmentError>(Ok(()))
@@ -1047,7 +1047,7 @@ fn a_streamed_fit_is_priced_on_the_bank_it_was_held_in() {
     let whole_weights = whole.draft().load().clone().unbanked().weight_bytes().unwrap();
     let mut setup = room(whole_weights - 4_000_000_000);
     let figures = StreamedFigures { read: ReadLine::new(1e-4, 1. / 3e9).unwrap(), memory: None, site: None, convert: Some(1. / 100e9), transfer: None, routed_zerocopy: None, sm_pull_bulk: None, transfer_stall_share: None, tier_copy: None };
-    setup.measurements = Measurements::Measured { costs: Arc::new(synthetic::costs()), records: Arc::default(), pending: false, streamed: Priced::Measured(figures) };
+    setup.measurements = Measurements::Measured { costs: Arc::new(synthetic::costs()), records: Arc::default(), pending: false, streamed: Priced::Measured(figures), physics: None };
     let assessed = finish_model_assessment(&prepared, &setup, &[], PROFILE_SEQUENCES).unwrap_or_else(|error| panic!("operational failure: {error}"));
     let ModelAssessment::Assessed { execution: ModelExecution::Fits { residency: ModelResidency::Streamed { performance, floor_performance, .. }, .. }, .. } = assessed else {
         panic!("Qwen3.6 35B fits streamed with 4 GB less room: {assessed:?}");
@@ -1100,6 +1100,7 @@ fn synthetic_measurements() -> Measurements {
         records: Arc::default(),
         pending: false,
         streamed: Priced::Measured(synthetic::streamed_figures()),
+        physics: None,
     }
 }
 
@@ -1188,7 +1189,7 @@ fn a_model_fits_resident_streamed_or_not_at_all() {
     let structure = &setup.structure;
     let executor = structure.topology.resolve(draft.device().selector()).unwrap();
     let stable = MemoryBudget::stable(&structure.topology, executor, &structure.status).unwrap();
-    let prices = magnitude_engine::planning::plan_prices(&setup.measurements, draft);
+    let prices = magnitude_engine::planning::plan_prices(&setup.measurements, draft, None);
     let settled = |budget_bytes: u64| {
         let budget = MemoryBudget::fixed(budget_bytes, None);
         let (planned, ()) = draft
@@ -1204,7 +1205,7 @@ fn a_model_fits_resident_streamed_or_not_at_all() {
     };
     let full = settled(bound);
     assert!(full <= shares.slots());
-    let floor_bytes = execution_memory_charge(definition, &draft.clone().streaming::<AssessmentMemoryCharge>(definition, None, &stable).unwrap().streamed(definition, &prices, &MemoryBudget::fixed(bound, None)).unwrap().into_draft())
+    let floor_bytes = execution_memory_charge(definition, &draft.clone().streaming::<AssessmentMemoryCharge>(definition, None, &prices, &stable).unwrap().streamed(definition, &prices, &MemoryBudget::fixed(bound, None)).unwrap().into_draft())
         .unwrap()
         .store_demands(&structure.topology, executor)
         .unwrap()
@@ -1514,7 +1515,6 @@ fn assessment_stage_breakdown_m4_pro() {
         eprintln!("    admit_drafter:      {:8.3} ms", ms(stages.admit_drafter_ns));
         eprintln!("  [plan_resident deep]");
         eprintln!("    load_derive:        {:8.3} ms", ms(stages.pr_load_derive_ns));
-        eprintln!("    record_ports:       {:8.3} ms", ms(stages.pr_record_ports_ns));
         eprintln!("    readout_candidates: {:8.3} ms", ms(stages.pr_readout_candidates_ns));
         eprintln!("    program_plan:       {:8.3} ms", ms(stages.pr_program_plan_ns));
         eprintln!("  [floor_forms deep]");

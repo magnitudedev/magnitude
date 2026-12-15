@@ -304,29 +304,25 @@ fn detect_interconnect(
     if active.len() < 2 {
         return None;
     }
-    let active_ids: Vec<_> = topology
-        .executors()
-        .iter()
-        .filter(|ex| active.contains(&ex.selector()))
-        .map(|ex| ex.id())
-        .collect();
-    let mut best: Option<InterconnectKind> = None;
-    for path in topology.transfer_paths() {
-        if active_ids.contains(&path.by()) {
-            if let Some(kind) = path.interconnect() {
-                best = Some(match (best, kind) {
-                    (Some(InterconnectKind::NvLink), _) | (_, InterconnectKind::NvLink) => {
-                        InterconnectKind::NvLink
-                    }
-                    (Some(InterconnectKind::PcieP2p), _) | (_, InterconnectKind::PcieP2p) => {
-                        InterconnectKind::PcieP2p
-                    }
-                    _ => InterconnectKind::HostStaged,
-                });
+    // This optional display field can name only a homogeneous group. The
+    // hardware report retains every directed path on heterogeneous systems.
+    let ranks = active.iter().map(|selector| {
+        let executor = topology.executors().iter().find(|ex| ex.selector() == *selector)?;
+        Some((executor.id(), topology.first_store(executor, seismic::Contract::DeviceOnly)?))
+    }).collect::<Option<Vec<_>>>()?;
+    let mut common = None;
+    for &(source, from) in &ranks {
+        for &(target, to) in &ranks {
+            if source == target {
+                continue;
+            }
+            let kind = topology.directed_transfer_path(from, to, source)?.interconnect()?;
+            if common.replace(kind).is_some_and(|previous| previous != kind) {
+                return None;
             }
         }
     }
-    Some(hardware_interconnect(best.unwrap_or(InterconnectKind::HostStaged)))
+    common.map(hardware_interconnect)
 }
 
 /// The structure every model is assessed on: the [`ServingDevice`], its graphs priced as a load
@@ -403,11 +399,22 @@ impl AssessmentEnvironment {
         let measured = match &measurements {
             Measurements::Pending(_) => json!("pending"),
             Measurements::Unavailable { reason } => json!({ "unavailable": reason }),
-            Measurements::Measured { records, .. } => json!({ "records": records.as_ref() }),
+            Measurements::Measured {
+                records, physics, ..
+            } => json!({
+                "records": records.as_ref(),
+                "physics": physics.as_ref().map(|p| p.applicability()),
+            }),
         };
+        let device_graph_costs: Vec<_> = structure
+            .devices
+            .iter()
+            .map(|dev| dev.graph_cost)
+            .collect();
         let material = json!({
             "structure": &*structure_id,
             "graph_cost": structure.selected.graph_cost,
+            "device_graph_costs": device_graph_costs,
             "measurements": measured,
         });
         Self {
@@ -528,6 +535,36 @@ mod tests {
             reason: "no record".to_owned(),
         };
         assert_ne!(environment_id(cpu_structure(), unavailable), id);
+
+        // Adding a second mesh rank with a distinct `graph_cost` must change the
+        // environment identity (not just rank 0).
+        let make_two_rank = |rank1_cost| {
+            let mut s = cpu_structure();
+            let mut rank1 = s.selected.clone();
+            rank1.graph_cost = rank1_cost;
+            s.devices.push(rank1);
+            s
+        };
+        let id_two_rank_a = environment_id(
+            make_two_rank(magnitude_executor::platform::GraphPricing::Pending),
+            pending(),
+        );
+        assert_ne!(id_two_rank_a, id, "rank count changes environment identity");
+
+        let id_two_rank_b = environment_id(
+            make_two_rank(magnitude_executor::platform::GraphPricing::Measured(
+                seismic::GraphCost::Pooled {
+                    graph: 4096,
+                    launch: 256,
+                    granule: 4096,
+                },
+            )),
+            pending(),
+        );
+        assert_ne!(
+            id_two_rank_b, id_two_rank_a,
+            "non-zero rank graph_cost changes environment identity"
+        );
     }
 
     #[test]

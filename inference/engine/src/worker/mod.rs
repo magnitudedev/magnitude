@@ -6,11 +6,10 @@
 //! tests: a thread over a channel transport) and in a worker process (the
 //! service: framed messages over stdio).
 //!
-//! A load never searches kernels. A worker process given `Prepare` instead
-//! of `Load` runs the engine's only search and exits. Every host loads
-//! through [`load_prepared`], which has the Prepare run, to its end, only
-//! when a load finds tuning units without a stored record. Given `Measure`,
-//! it runs the measurement job ([`measure`]) and exits.
+//! A `Prepare` worker prewarms the same compiler and device placement as
+//! `Load`. The host waits for that process to exit before loading. A missing
+//! marker can defer a load once. Every serving load qualifies its programs.
+//! A `Measure` worker runs the measurement job ([`measure`]) and exits.
 
 mod binding;
 mod client;
@@ -68,8 +67,7 @@ pub enum WorkerExit {
     Prepared,
     /// A `Measure` finished; the host received `MeasureFinished`.
     Measured,
-    /// A `Load` asked to report tuning units without a stored record met
-    /// one and placed nothing; the host received `Unprepared`.
+    /// A load required a missing marker, or preparation was deferred.
     Unprepared,
     /// The model stopped serving (memory pressure or an execution failure).
     Unloaded(UnloadCause),
@@ -92,8 +90,8 @@ fn internal(reason: impl Into<String>) -> LoadError {
 }
 
 /// Load `manifest`'s model and serve the host at the other end of
-/// `transport` until shutdown, host loss or unload; or, asked to report
-/// tuning units without a stored record, end unprepared at the first.
+/// `transport` until shutdown, host loss or unload. A request requiring a
+/// preparation marker ends before opening a device if that marker is missing.
 pub fn run_worker(
     manifest: ExecutionManifest,
     unprepared: UnpreparedUnits,
@@ -202,12 +200,8 @@ pub(crate) fn end_at_once(code: i32) -> ! {
     magnitude_service_utils::process::end(code)
 }
 
-/// A Prepare: search the tuning units of `manifest`'s model the kernel cache
-/// has no record for, on the device its load selects, and report the
-/// outcome. Each record is published as it stands, so a Prepare that is
-/// stopped leaves what it reached. Nothing is prepared for serving: no
-/// serving kernels are formed and held, no graph is sealed, nothing is
-/// allocated or imported for the model. The process ends after the outcome.
+/// Prewarm and qualify the selected catalog. Report a deferred preparation
+/// if a rank cannot fit. The serving process opens only after this one exits.
 fn prepare_only(
     manifest: ExecutionManifest,
     sender: impl MessageSender<WorkerMessage>,
@@ -233,7 +227,7 @@ fn prepare_only(
                 manifest.memory_limits.clone(),
             )
             .map_err(|error| internal(error.to_string()))?;
-            crate::execution::search(
+            crate::execution::warm_programs(
                 Rc::new(catalog),
                 &manifest,
                 &package,
@@ -246,7 +240,12 @@ fn prepare_only(
             )
         });
     let (message, exit) = match prepared {
-        Ok(()) => (WorkerMessage::Prepared, WorkerExit::Prepared),
+        Ok(magnitude_executor::FormationReport::Formed { .. }) => {
+            (WorkerMessage::Prepared, WorkerExit::Prepared)
+        }
+        Ok(magnitude_executor::FormationReport::Deferred) => {
+            (WorkerMessage::Unprepared, WorkerExit::Unprepared)
+        }
         Err(error) => (
             WorkerMessage::LoadFailed {
                 error: error.clone(),
@@ -313,7 +312,7 @@ struct ExecutionReady {
     /// The model policy the load serves: the manifest's.
     model: ResolvedModelPolicy,
     /// The service limits the load serves, with `prefill` reflecting any
-    /// VRAM-gated promotion in the prepared domain while preserving explicit
+    /// measured promotion in the prepared domain while preserving explicit
     /// prefill budgets.
     service: magnitude_scheduler::ServiceLimits,
     resources: ResourcePlanSummary,

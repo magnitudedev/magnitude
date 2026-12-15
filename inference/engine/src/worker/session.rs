@@ -203,6 +203,7 @@ pub(crate) struct Session {
     room: Option<(RoomClaimId, RoomClaim)>,
     statuses: Vec<(HostRequestId, Call<UnloadCause>)>,
     observations: Vec<Call<UnloadCause>>,
+    hot_reloads: VecDeque<Call<UnloadCause>>,
     /// The model stopped serving; the session ends once every open request
     /// has delivered its terminal outcome.
     unloading: Option<UnloadCause>,
@@ -231,6 +232,7 @@ impl Session {
             room: None,
             statuses: Vec::new(),
             observations: Vec::new(),
+            hot_reloads: VecDeque::new(),
             unloading,
         }
     }
@@ -275,6 +277,7 @@ impl Session {
         self.room = None;
         self.statuses.clear();
         self.observations.clear();
+        self.hot_reloads.clear();
         self.loaded.execution.stop();
         let exit = match exit {
             WorkerExit::Shutdown => match self.send(WorkerMessage::Unloaded { cause: UnloadCause::Shutdown }) {
@@ -320,9 +323,12 @@ impl Session {
                 }
                 Some(HostRequest::Streaming { stream, .. }) => {
                     let request = stream.request;
-                    match self.dispatch(WorkerCommand::Stop { request }) {
+                    match self.dispatch_lifecycle(WorkerCommand::Stop { request }) {
                         Ok(call) => self.unanswered.push(call),
-                        Err(error) => self.fail_stream(request_id, error)?,
+                        Err(cause) => {
+                            self.unloading.get_or_insert(cause.clone());
+                            self.fail_stream(request_id, DispatchError::Stopped(cause))?;
+                        }
                     }
                 }
                 Some(HostRequest::Retiring(_)) | None => {}
@@ -365,28 +371,64 @@ impl Session {
                     })?,
                 }
             }
-            HostMessage::AttachMeasurementProcess { process } => self.unanswer(WorkerCommand::AttachMeasurementProcess { process }),
+            HostMessage::AttachMeasurementProcess { process } => {
+                self.dispatch_lifecycle_signal(WorkerCommand::AttachMeasurementProcess { process });
+            }
             HostMessage::ReleaseMeasurementRoom => {
                 // A claim not yet answered is withdrawn with it.
                 self.room = None;
                 self.client.release_measurement_room();
             }
-            HostMessage::Reprice => self.unanswer(WorkerCommand::Reprice),
+            HostMessage::Reprice => {
+                self.dispatch_lifecycle_signal(WorkerCommand::Reprice);
+            }
+            HostMessage::HotReloadRowClass {
+                row_class,
+                demand_bits,
+            } => {
+                let Some(demand) = magnitude_executor::Demand::from_bits(demand_bits) else {
+                    self.send(WorkerMessage::HotReloaded {
+                        result: Err(RequestError::InvalidRequest {
+                            reason: format!("invalid hot-reload demand bits: {demand_bits:#x}"),
+                        }),
+                    })?;
+                    return Ok(Flow::Continue);
+                };
+                match self.dispatch(WorkerCommand::HotReloadRowClass {
+                    row_class: row_class.into(),
+                    demand,
+                }) {
+                    Ok(call) => self.hot_reloads.push_back(call),
+                    Err(error) => self.send(WorkerMessage::HotReloaded {
+                        result: Err(undispatched(error)),
+                    })?,
+                }
+            }
             // Answered once the load has stopped (`Session::finish`).
             HostMessage::Shutdown => return Ok(Flow::Exit(WorkerExit::Shutdown)),
         }
         Ok(Flow::Continue)
     }
 
-    /// Dispatch a command the host awaits no reply to; one that cannot be
-    /// dispatched is reported.
-    fn unanswer(&mut self, command: WorkerCommand) {
-        match self.dispatch(command) {
+    /// Dispatch a non-admitting lifecycle command (`Stop`,
+    /// `AttachMeasurementProcess`, `Reprice`) via the uncounted lifecycle lane
+    /// so it can never fail with `DispatchError::Full`.
+    fn dispatch_lifecycle(
+        &self,
+        command: WorkerCommand,
+    ) -> Result<Call<UnloadCause>, UnloadCause> {
+        self.client.dispatch_lifecycle(command)
+    }
+
+    /// Route a host-initiated lifecycle signal without swallowing errors:
+    /// `DispatchError::Full` is impossible by construction, and a stopped
+    /// execution owner transitions `self.unloading` immediately.
+    fn dispatch_lifecycle_signal(&mut self, command: WorkerCommand) {
+        match self.dispatch_lifecycle(command) {
             Ok(call) => self.unanswered.push(call),
-            Err(error) => tracing::warn!(
-                "a command could not reach the execution owner: {}",
-                undispatched(error)
-            ),
+            Err(cause) => {
+                self.unloading.get_or_insert(cause);
+            }
         }
     }
 
@@ -626,6 +668,28 @@ impl Session {
                 })?,
             }
         }
+        while let Some(front) = self.hot_reloads.front_mut() {
+            let Poll::Ready(reply) = Self::poll_call(&waker, front) else {
+                break;
+            };
+            self.hot_reloads.pop_front();
+            match reply {
+                Ok(WorkerReply::HotReloaded(result)) => {
+                    self.send(WorkerMessage::HotReloaded { result: Ok(result) })?
+                }
+                Ok(_) => self.send(WorkerMessage::HotReloaded {
+                    result: Err(RequestError::internal(
+                        "execution owner returned an invalid hot-reload reply",
+                    )),
+                })?,
+                Err(CallError::Refused(reason)) => self.send(WorkerMessage::HotReloaded {
+                    result: Err(RequestError::internal(reason)),
+                })?,
+                Err(CallError::Stopped(cause)) => self.send(WorkerMessage::HotReloaded {
+                    result: Err(RequestError::ModelUnloaded { cause }),
+                })?,
+            }
+        }
         if let Some(census) = self.loaded.census.take(&self.waker) {
             self.send(WorkerMessage::Census { census })?;
         }
@@ -694,26 +758,28 @@ impl Session {
                             },
                         );
                     }
-                    PendingDisposition::Stop => match self.dispatch(WorkerCommand::Stop { request })
-                    {
-                        Ok(call) => {
-                            self.unanswered.push(call);
-                            self.requests.insert(
-                                id,
-                                HostRequest::Streaming {
-                                    stream: Stream::new(request, receiver, output_capacity),
-                                    retirement: Some(retirement),
-                                },
-                            );
+                    PendingDisposition::Stop => {
+                        match self.dispatch_lifecycle(WorkerCommand::Stop { request }) {
+                            Ok(call) => {
+                                self.unanswered.push(call);
+                                self.requests.insert(
+                                    id,
+                                    HostRequest::Streaming {
+                                        stream: Stream::new(request, receiver, output_capacity),
+                                        retirement: Some(retirement),
+                                    },
+                                );
+                            }
+                            Err(cause) => {
+                                self.unloading.get_or_insert(cause.clone());
+                                self.requests.insert(id, HostRequest::Retiring(retirement));
+                                self.send(WorkerMessage::AdmissionRefused {
+                                    request_id: id,
+                                    error: RequestError::ModelUnloaded { cause },
+                                })?;
+                            }
                         }
-                        Err(error) => {
-                            self.requests.insert(id, HostRequest::Retiring(retirement));
-                            self.send(WorkerMessage::AdmissionRefused {
-                                request_id: id,
-                                error: undispatched(error),
-                            })?;
-                        }
-                    },
+                    }
                 }
                 Ok(())
             }
@@ -1053,7 +1119,7 @@ mod tests {
             }
         }
 
-        let mut execution = Worker::spawn(|_| Ok(Box::new(AlreadyStopped)), 1).unwrap();
+        let execution = Worker::spawn(|_| Ok(Box::new(AlreadyStopped)), 1).unwrap();
         execution.stop();
         let (session, sent) = recorded_session(execution, Arc::new(CensusWatch::default()));
         let (exit, _) = session.run();
@@ -1109,5 +1175,226 @@ mod tests {
             assert_eq!(answers[..2], [(RoomClaimId(1), made.clone()), (RoomClaimId(3), made)], "{answers:?}");
             assert!(matches!(&answers[2..], [(RoomClaimId(4), Err(RequestError::ModelUnloaded { .. }))]), "{answers:?}");
         }
+    }
+
+    /// `Session` relays `HostMessage::HotReloadRowClass` to `WorkerCommand::HotReloadRowClass`,
+    /// preserves `HotReloadReceipt` and fail-closed `HotReloadError::IncompatibleReload` in FIFO
+    /// order, and rejects invalid demand bits before dispatching.
+    #[test]
+    fn session_relays_hot_reload_and_preserves_incompatible_reload() {
+        use super::super::protocol::{HotReloadError, HotReloadReceipt, HotReloadRowClass};
+        use magnitude_executor::programs::RowClass;
+        use magnitude_executor::Demand;
+
+        struct ReloadDriven {
+            calls: u64,
+            closing: bool,
+        }
+
+        impl Driven for ReloadDriven {
+            type Stopped = UnloadCause;
+
+            fn command(&mut self, command: WorkerCommand, _: u64) -> Result<WorkerReply, String> {
+                let WorkerCommand::HotReloadRowClass { row_class, demand } = command else {
+                    return Ok(WorkerReply::Acknowledged);
+                };
+                self.calls += 1;
+                if self.calls == 1 {
+                    assert_eq!(row_class, RowClass::Decode { segments: 1 });
+                    assert_eq!(demand, Demand::SELECT);
+                    Ok(WorkerReply::HotReloaded(Ok(HotReloadReceipt {
+                        family: "decode_s1".into(),
+                        new_generation: 2,
+                        superseded_generation: Some(1),
+                        superseded_retired: true,
+                    })))
+                } else {
+                    Ok(WorkerReply::HotReloaded(Err(
+                        HotReloadError::IncompatibleReload {
+                            active_generation: 2,
+                            reason: "abi port mismatch".into(),
+                        },
+                    )))
+                }
+            }
+
+            fn event(&mut self, event: Event, _: u64) {
+                if matches!(event, Event::Close) {
+                    self.closing = true;
+                }
+            }
+
+            fn run(&mut self, _: u64) -> Result<Reread, UnloadCause> {
+                if self.closing {
+                    Err(UnloadCause::Shutdown)
+                } else {
+                    Ok(Reread::Settled)
+                }
+            }
+        }
+
+        let execution = Worker::spawn(
+            |_| {
+                Ok(Box::new(ReloadDriven {
+                    calls: 0,
+                    closing: false,
+                }))
+            },
+            8,
+        )
+        .unwrap();
+        let (mut session, sent) = recorded_session(execution, Arc::new(CensusWatch::default()));
+
+        // Invalid demand bits fail closed before reaching execution owner.
+        assert!(matches!(
+            session.handle(HostMessage::HotReloadRowClass {
+                row_class: HotReloadRowClass::Decode { segments: 1 },
+                demand_bits: 0xFFFF_FFFF,
+            }),
+            Ok(Flow::Continue)
+        ));
+        assert!(matches!(
+            sent.lock().unwrap().as_slice(),
+            [WorkerMessage::HotReloaded {
+                result: Err(RequestError::InvalidRequest { .. })
+            }]
+        ));
+        sent.lock().unwrap().clear();
+
+        // Dispatch two reloads: first succeeds (G1 -> G2), second fails closed with IncompatibleReload.
+        assert!(matches!(
+            session.handle(HostMessage::HotReloadRowClass {
+                row_class: HotReloadRowClass::Decode { segments: 1 },
+                demand_bits: Demand::SELECT.bits(),
+            }),
+            Ok(Flow::Continue)
+        ));
+        assert!(matches!(
+            session.handle(HostMessage::HotReloadRowClass {
+                row_class: HotReloadRowClass::Decode { segments: 1 },
+                demand_bits: Demand::SELECT.bits(),
+            }),
+            Ok(Flow::Continue)
+        ));
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while sent.lock().unwrap().len() < 2 {
+            assert!(Instant::now() < deadline, "timed out waiting for hot-reload replies");
+            assert!(matches!(session.progress(), Ok(Flow::Continue)));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let messages = sent.lock().unwrap().clone();
+        assert!(matches!(
+            &messages[0],
+            WorkerMessage::HotReloaded {
+                result: Ok(Ok(HotReloadReceipt {
+                    family,
+                    new_generation: 2,
+                    superseded_generation: Some(1),
+                    superseded_retired: true,
+                }))
+            } if family == "decode_s1"
+        ));
+        assert!(matches!(
+            &messages[1],
+            WorkerMessage::HotReloaded {
+                result: Ok(Err(HotReloadError::IncompatibleReload {
+                    active_generation: 2,
+                    reason,
+                }))
+            } if reason == "abi port mismatch"
+        ));
+    }
+
+    /// Full wire-to-program E2E: `HostMessage::HotReloadRowClass` -> `Session`
+    /// -> `Worker` -> `ExecutionOwner<NativeFamily>` -> `Owner` ->
+    /// `ExecutorDomain` -> `TargetProgram::hot_reload_row_class` swaps
+    /// `Decode { segments: 1 }` atomically from `G1 -> G2` on a real live
+    /// target program without mocks.
+    #[test]
+    fn session_live_host_message_hot_reload_swaps_generation_on_real_target_program() {
+        use super::super::protocol::{HotReloadReceipt, HotReloadRowClass};
+        use magnitude_executor::Demand;
+
+        let limits = ServiceLimits {
+            prefill: magnitude_scheduler::PrefillAllowance::Explicit(8),
+            decode_tokens: 4,
+            decode_share: 0.5,
+            locality_seconds: 1.0,
+            conversations: std::num::NonZeroUsize::MIN,
+        };
+        let census = Arc::new(CensusWatch::default());
+        let owner_census = census.clone();
+        let execution = Worker::spawn(
+            move |wakes| {
+                let (_fixture, _definition, domain, bindings, pricing) =
+                    super::super::execution::tests::load_live_native_domain(64);
+                let owner =
+                    Owner::new(domain, bindings, limits, Arc::new(wakes) as Arc<dyn Wakes>)?;
+                Ok(Box::new(ExecutionOwner::new(
+                    owner,
+                    Arc::new(Plain),
+                    pricing,
+                    owner_census,
+                )) as Box<dyn Driven<Stopped = UnloadCause>>)
+            },
+            usize::MAX,
+        )
+        .unwrap();
+        let (mut session, sent) = recorded_session(execution, census);
+
+        for _ in 0..2 {
+            assert!(matches!(
+                session.handle(HostMessage::HotReloadRowClass {
+                    row_class: HotReloadRowClass::Decode { segments: 1 },
+                    demand_bits: Demand::SELECT.bits(),
+                }),
+                Ok(Flow::Continue)
+            ));
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while sent.lock().unwrap().len() < 2 {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for live Session hot-reload receipts"
+            );
+            assert!(matches!(session.progress(), Ok(Flow::Continue)));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        let messages = sent.lock().unwrap().clone();
+        let WorkerMessage::HotReloaded {
+            result:
+                Ok(Ok(HotReloadReceipt {
+                    family: family_1,
+                    new_generation: g1,
+                    superseded_generation: sup_1,
+                    superseded_retired: retired_1,
+                })),
+        } = &messages[0]
+        else {
+            panic!("first live HostMessage::HotReloadRowClass must succeed: {:?}", messages[0]);
+        };
+        let WorkerMessage::HotReloaded {
+            result:
+                Ok(Ok(HotReloadReceipt {
+                    family: family_2,
+                    new_generation: g2,
+                    superseded_generation: sup_2,
+                    superseded_retired: retired_2,
+                })),
+        } = &messages[1]
+        else {
+            panic!("second live HostMessage::HotReloadRowClass must succeed: {:?}", messages[1]);
+        };
+
+        assert!(!family_1.is_empty());
+        assert_eq!(family_2, family_1);
+        assert_eq!(*sup_1, None);
+        assert!(*retired_1);
+        assert_eq!(*sup_2, Some(*g1));
+        assert!(*g2 > *g1, "expected monotonic generation swap: g2={g2} > g1={g1}");
+        assert!(*retired_2);
     }
 }

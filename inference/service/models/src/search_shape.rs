@@ -2,9 +2,9 @@
 //! the engine's verdict on its header.
 //!
 //! A result's model file is found by size, never by name: its GGUFs (shards counted together,
-//! projectors excluded) largest first, skipping files whose header names no architecture, a
+//! projector names last) largest first, skipping files whose header names no architecture, a
 //! projector's or a drafter's (see `RecognizedArchitectures::declares_drafter`), or declares fewer tensors than blocks (a piece of a
-//! layer-split model), up to [`MAX_MODEL_FILE_READS`] files. Each is read from its
+//! layer-split model). Each is read from its
 //! first [`SHAPE_PREFIX_BYTES`] with one ranged GET: the metadata up to the tokenizer's token list,
 //! whose element count is the vocabulary size. When the prefix holds no shape (its writer put the
 //! shape keys after the token list) or a near miss of a catalog model's (a key after the token
@@ -40,14 +40,12 @@ use crate::inventory::ManagedModelStore;
 
 /// The bytes read from the start of a search result's GGUF.
 pub const SHAPE_PREFIX_BYTES: usize = 64 * 1024;
-/// The most GGUFs read to find a repository's model file.
-pub const MAX_MODEL_FILE_READS: usize = 3;
 /// How long finding and reading a repository's model file may take before its result is shown
 /// without what it would tell.
 const MODEL_READ_TIMEOUT: Duration = Duration::from_secs(15);
 /// Versions the cached outcome: a change to how the model file is found or what is kept of it
 /// drops older entries.
-const CACHE_VERSION: &str = "model-file.v9";
+const CACHE_VERSION: &str = "model-file.v10";
 const TOKENS_KEY: &str = "tokenizer.ggml.tokens";
 
 /// Each catalog model's shape fingerprint, as its first variant's model ID, in catalog order.
@@ -396,27 +394,28 @@ async fn read_repository_model(
         Ok(snapshot) => snapshot,
         Err(error) => return Err(error),
     };
-    let files = |projectors: bool| {
-        snapshot
-            .gguf_files
-            .iter()
-            .filter(|file| projectors || !crate::catalog::is_projector_path(&file.path))
-            .map(|file| CandidateGguf {
-                path: file.path.clone(),
-                size_bytes: file.size_bytes,
-            })
-            .collect::<Vec<_>>()
-    };
-    // `mmproj` names only order the reads: when every GGUF is so named, their headers decide.
-    let mut groups = group_ggufs(&files(false));
-    if groups.is_empty() {
-        groups = group_ggufs(&files(true));
-    }
-    groups.sort_by_key(|group| std::cmp::Reverse(group.size_bytes()));
+    let files = snapshot
+        .gguf_files
+        .iter()
+        .map(|file| CandidateGguf {
+            path: file.path.clone(),
+            size_bytes: file.size_bytes,
+        })
+        .collect::<Vec<_>>();
+    // Names can defer a probe, never exclude a file. Only a completed walk can
+    // classify a repository as exclusively projectors or drafters. The caller's
+    // timeout yields an unknown outcome without caching partial evidence.
+    let mut groups = group_ggufs(&files);
+    groups.sort_by_cached_key(|group| {
+        (
+            crate::catalog::is_projector_path(&group.primary().path),
+            std::cmp::Reverse(group.size_bytes()),
+        )
+    });
     let mut read_any = false;
     let mut drafters_only = true;
     let mut projectors_only = true;
-    for group in groups.iter().take(MAX_MODEL_FILE_READS) {
+    for group in &groups {
         let primary = group.primary();
         let prefix = Arc::new(
             models

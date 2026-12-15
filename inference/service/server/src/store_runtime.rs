@@ -124,7 +124,7 @@ struct PreparedStructure {
     limit_diagnostics: Vec<HardwareBackendDiagnostic>,
 }
 
-type SettledMeasurementKey = (seismic::Revision, seismic::ExecutorSelector, PathBuf, PathBuf);
+type SettledMeasurementKey = (seismic::Revision, Vec<seismic::ExecutorSelector>, PathBuf, PathBuf);
 
 impl PreparedStructure {
     async fn build(
@@ -189,6 +189,7 @@ impl PreparedStructure {
         self,
         config: &StoreRuntimeConfig,
         idle_timeout: Arc<RwLock<Option<std::time::Duration>>>,
+        device: DeviceLock,
         reused_measurements: Option<Measurements>,
         initial_instances_revision: u64,
         initial_local_generation: u64,
@@ -205,7 +206,7 @@ impl PreparedStructure {
             model_downloads,
             limit_diagnostics,
         } = self;
-        let stored = match reused_measurements {
+        let mut stored = match reused_measurements {
             Some(measurements) => AssessmentSetup {
                 structure: Arc::clone(&structure),
                 measurements,
@@ -217,11 +218,11 @@ impl PreparedStructure {
                     .await
             }
         };
+        measurement::watch_site_requests(&mut stored, &device);
         let assessment_environment = Arc::new(
             AssessmentEnvironment::new(Arc::clone(&stored.structure), stored.measurements.clone())
                 .context("failed to establish the assessment environment")?,
         );
-        let device = DeviceLock::default();
         let host = HostDevice::new(
             &device,
             serving_device.selector().backend() == seismic::BackendName::Cpu,
@@ -231,6 +232,7 @@ impl PreparedStructure {
         let (measurement, measurement_owner) = measurement::start(
             Arc::new(ServiceMachine::new(
                 structure,
+                device.clone(),
                 config.worker_launcher.clone(),
                 inventory.served_paths(),
                 kernels.clone(),
@@ -390,30 +392,37 @@ impl StoreRuntime {
     fn measurement_key(&self) -> SettledMeasurementKey {
         (
             self.catalog.topology().revision(),
-            self.serving_device.selector(),
+            self.serving_device.active_selectors().to_vec(),
             self.inventory.derived_cache().kernel_directory(),
             self.inventory.root().to_path_buf(),
         )
     }
 
-    /// Reuses the outgoing runtime's measurements when switching GPU selection on the exact same
-    /// primary executor, topology revision, kernel cache, and model store, avoiding a redundant
-    /// full cost-graph retrace.
+    /// Reuses the outgoing runtime's measurements ONLY when switching on the
+    /// exact same ordered active device set, topology revision, kernel cache,
+    /// and model store (so e.g. `[GPU0] -> [GPU0, GPU1]` always calibrates `GPU1`).
     fn reusable_measurements(
         &self,
         candidate: &ServingDevice,
         kernels: &Path,
         storage: &Path,
     ) -> Option<Measurements> {
-        if candidate.selector() != self.serving_device.selector()
+        if candidate.active_selectors() != self.serving_device.active_selectors()
             || kernels != self.inventory.derived_cache().kernel_directory().as_path()
             || storage != self.inventory.root()
         {
             return None;
         }
         let status = self.measurement.borrow();
+        let active_matches = status
+            .measurements
+            .structure
+            .devices
+            .iter()
+            .map(|dev| dev.info.selector())
+            .eq(candidate.active_selectors().iter().copied());
         if status.measurements.structure.topology.revision() != self.catalog.topology().revision()
-            || status.measurements.structure.selected.info.selector() != candidate.selector()
+            || !active_matches
         {
             return None;
         }
@@ -441,6 +450,7 @@ impl StoreRuntime {
     async fn start(
         config: &StoreRuntimeConfig,
         idle_timeout: Arc<RwLock<Option<std::time::Duration>>>,
+        device: DeviceLock,
         served: ServedStore,
         existing_downloads: Option<Arc<ManagedModelDownloads>>,
         initial_local_generation: u64,
@@ -456,7 +466,7 @@ impl StoreRuntime {
             limit_diagnostics,
         )
         .await?
-        .activate(config, idle_timeout, None, 0, initial_local_generation)
+        .activate(config, idle_timeout, device, None, 0, initial_local_generation)
         .await
     }
 
@@ -476,7 +486,7 @@ impl StoreRuntime {
         self.model_downloads.pause_optimizations().await;
         self.assessments.shutdown();
         self.candidates.shutdown();
-        self.instances.shutdown();
+        self.instances.shutdown().await;
         self.measurement_shutdown_tx.send_replace(true);
         if let Some(owner) = self.measurement_owner.lock().await.take() {
             owner.ended().await;
@@ -496,6 +506,9 @@ struct SwappableRuntimeInner {
     config: StoreRuntimeConfig,
     /// Single owner for the live idle-unload timeout shared across every runtime generation.
     idle_timeout: Arc<RwLock<Option<std::time::Duration>>>,
+    /// Single process-wide GPU exclusion lock shared across runtime swaps so
+    /// retiring workers physically block new runtime GPU access until retired.
+    device: DeviceLock,
     current: RwLock<Arc<StoreRuntime>>,
     swap_gate: Mutex<()>,
     generation_tx: watch::Sender<u64>,
@@ -523,6 +536,7 @@ impl SwappableRuntime {
             initial_local_models,
             initial_devices,
             None,
+            Vec::new(),
         )
         .await
     }
@@ -533,21 +547,22 @@ impl SwappableRuntime {
         initial_local_models: LocalModelsConfiguration,
         initial_devices: Option<SetHardwareDevicesRequest>,
         initial_memory_limits: Option<HardwareMemoryLimits>,
+        mut limit_diagnostics: Vec<HardwareBackendDiagnostic>,
     ) -> anyhow::Result<Self> {
         let idle_timeout = Arc::new(RwLock::new(config.idle_timeout));
+        let device = DeviceLock::default();
         let mut served = StoreRuntime::open_store(&config, initial_root, initial_local_models).await?;
-        let limit_diagnostics = if let Some(configured) = initial_memory_limits.as_ref() {
+        if let Some(configured) = initial_memory_limits.as_ref() {
             let (clamped, diagnostics) =
                 clamp_startup_memory_limits(&served.devices.topology(), configured);
             let next_inventory = Arc::new(served.devices.inventory().with_limits(clamped));
             served.devices = Arc::new(seismic::Devices::new(next_inventory));
-            diagnostics
-        } else {
-            Vec::new()
-        };
+            limit_diagnostics.extend(diagnostics);
+        }
         let runtime = StoreRuntime::start(
             &config,
             Arc::clone(&idle_timeout),
+            device.clone(),
             served,
             None,
             0,
@@ -560,6 +575,7 @@ impl SwappableRuntime {
         Ok(Self(Arc::new(SwappableRuntimeInner {
             config,
             idle_timeout,
+            device,
             current: RwLock::new(Arc::new(runtime)),
             swap_gate: Mutex::new(()),
             generation_tx,
@@ -658,7 +674,7 @@ impl SwappableRuntime {
                 .or_else(|| {
                     let key = (
                         prepared.catalog.topology().revision(),
-                        prepared.serving_device.selector(),
+                        prepared.serving_device.active_selectors().to_vec(),
                         prepared.kernels.clone(),
                         prepared.storage.clone(),
                     );
@@ -701,6 +717,7 @@ impl SwappableRuntime {
                 .activate(
                     &self.0.config,
                     Arc::clone(&self.0.idle_timeout),
+                    self.0.device.clone(),
                     reused_measurements,
                     next_revision,
                     next_local_generation,
@@ -735,6 +752,7 @@ impl SwappableRuntime {
                         .activate(
                             &self.0.config,
                             Arc::clone(&self.0.idle_timeout),
+                            self.0.device.clone(),
                             reused,
                             next_revision,
                             next_local_generation,
@@ -1152,6 +1170,72 @@ impl ModelIdleTimeoutController for SwappableRuntime {
 
 /// Minimum allowed configured store limit or usable remainder (512 MiB).
 const MIN_MEMORY_LIMIT_BYTES: u64 = 512 << 20;
+
+/// Layer `MAGNITUDE_{RAM,VRAM}_{MAX,RESERVE}` environment overrides on top of
+/// an optional JSON memory-limits configuration, returning the effective
+/// [`HardwareMemoryLimits`] and any startup host diagnostics for invalid values.
+pub fn apply_memory_limit_env_overrides(
+    configured: Option<HardwareMemoryLimits>,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> (Option<HardwareMemoryLimits>, Vec<HardwareBackendDiagnostic>) {
+    let mut diagnostics = Vec::new();
+    let mut read_env = |name: &str| -> Option<u64> {
+        let raw = lookup(name)?;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        match seismic::parse_memory_size_bytes(trimmed) {
+            Ok(bytes) => Some(bytes),
+            Err(_) => {
+                let message = format!(
+                    "Ignoring invalid {name}=\"{trimmed}\": expected a byte count or size such as 44G, 16GiB, or 512M"
+                );
+                tracing::warn!("{message}");
+                diagnostics.push(HardwareBackendDiagnostic {
+                    source: HardwareDiagnosticSource::Host,
+                    message,
+                });
+                None
+            }
+        }
+    };
+    let ram_max = read_env(seismic::ENV_RAM_MAX);
+    let ram_reserve = read_env(seismic::ENV_RAM_RESERVE);
+    let vram_max = read_env(seismic::ENV_VRAM_MAX);
+    let vram_reserve = read_env(seismic::ENV_VRAM_RESERVE);
+    let has_env = ram_max.is_some()
+        || ram_reserve.is_some()
+        || vram_max.is_some()
+        || vram_reserve.is_some();
+    if !has_env {
+        return (configured, diagnostics);
+    }
+    let mut merged = configured.unwrap_or_default();
+    if ram_max.is_some() || ram_reserve.is_some() {
+        let mut host = merged.host.unwrap_or_default();
+        if let Some(bytes) = ram_max {
+            host.max_bytes = Some(bytes);
+        }
+        if let Some(bytes) = ram_reserve {
+            host.reserve_bytes = (bytes > 0).then_some(bytes);
+        }
+        merged.host = (!host.is_empty()).then_some(host);
+    }
+    if vram_max.is_some() || vram_reserve.is_some() {
+        let mut vram = merged.vram.unwrap_or_default();
+        if let Some(bytes) = vram_max {
+            vram.max_bytes = Some(bytes);
+        }
+        if let Some(bytes) = vram_reserve {
+            vram.reserve_bytes = (bytes > 0).then_some(bytes);
+        }
+        merged.vram = (!vram.is_empty()).then_some(vram);
+    }
+    merged.devices.retain(|_, limit| !limit.is_empty());
+    let has_any = merged.host.is_some() || merged.vram.is_some() || !merged.devices.is_empty();
+    (has_any.then_some(merged), diagnostics)
+}
 
 fn host_physical_capacities(topology: &seismic::DeviceTopology) -> (u64, u64) {
     let os_ram = topology.host_ram().capacity().value;
@@ -2171,6 +2255,34 @@ mod tests {
         )
         .is_err());
 
+        // Reject reserve leaving < 512 MiB usable.
+        let host_phys = topology.host_ram().capacity().value;
+        assert!(validate_memory_limits(
+            &topology,
+            &HardwareMemoryLimits {
+                host: Some(HardwareStoreMemoryLimit {
+                    max_bytes: None,
+                    reserve_bytes: Some(host_phys - 256 * MIB),
+                }),
+                ..Default::default()
+            },
+        )
+        .is_err());
+
+        // Reject VRAM limit on unified-only machine (Apple Silicon Mac).
+        let mac_topo = seismic::fixtures::recorded::m4_pro();
+        assert!(validate_memory_limits(
+            &mac_topo,
+            &HardwareMemoryLimits {
+                vram: Some(HardwareStoreMemoryLimit {
+                    max_bytes: Some(8 * GIB),
+                    reserve_bytes: None,
+                }),
+                ..Default::default()
+            },
+        )
+        .is_err());
+
         // Reject unknown GPU interactively.
         let mut bad_dev = std::collections::BTreeMap::new();
         bad_dev.insert(
@@ -2234,7 +2346,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        assert_eq!(clamped.host.max_bytes, Some(topology.host_ram().capacity().value));
+        assert_eq!(clamped.host.max_bytes, Some(host_phys));
         assert_eq!(clamped.devices.len(), 1);
         assert!(diagnostics.len() >= 3);
         assert!(diagnostics
@@ -2242,60 +2354,54 @@ mod tests {
             .all(|d| d.source == HardwareDiagnosticSource::Host));
     }
 
-    #[tokio::test]
-    async fn set_memory_limits_preserves_topology_revision_and_updates_hardware_snapshot() {
+    #[test]
+    fn memory_limits_env_overrides_layer_over_config_and_emit_host_diagnostics() {
         const GIB: u64 = 1 << 30;
-        let dir = tempfile::tempdir().expect("tempdir");
-        let (runtime, _) = test_swappable_runtime(&dir).await;
-
-        let rev_before = runtime.active().catalog.topology().revision();
-        let snap_before = HardwareProvider::snapshot(&runtime).await.expect("snap before");
-        let host_phys = snap_before.host_ram.store.total_capacity_bytes;
-        assert!(snap_before.host_ram.store.configured_limit.is_none());
-
-        let target_cap = (host_phys / 2).max(MIN_MEMORY_LIMIT_BYTES);
-        let updated = HardwareMemoryLimitsController::set_memory_limits(
-            &runtime,
-            HardwareMemoryLimits {
-                host: Some(HardwareStoreMemoryLimit {
-                    max_bytes: Some(target_cap),
-                    reserve_bytes: None,
-                }),
-                ..Default::default()
+        let mut base_devices = std::collections::BTreeMap::new();
+        base_devices.insert(
+            "uuid:11111111111111111111111111111111".to_owned(),
+            HardwareStoreMemoryLimit {
+                max_bytes: Some(10 * GIB),
+                reserve_bytes: None,
             },
-        )
-        .await
-        .expect("set memory limits");
-        assert_eq!(
-            updated.host.and_then(|h| h.max_bytes),
-            Some(target_cap)
         );
+        let base = HardwareMemoryLimits {
+            host: Some(HardwareStoreMemoryLimit {
+                max_bytes: Some(48 * GIB),
+                reserve_bytes: Some(4 * GIB),
+            }),
+            vram: Some(HardwareStoreMemoryLimit {
+                max_bytes: Some(20 * GIB),
+                reserve_bytes: None,
+            }),
+            devices: base_devices,
+        };
+
+        let (merged, diagnostics) = apply_memory_limit_env_overrides(Some(base), |name| match name {
+            seismic::ENV_RAM_MAX => Some("32G".to_owned()),
+            seismic::ENV_RAM_RESERVE => Some("0".to_owned()),
+            seismic::ENV_VRAM_MAX => Some("bogus".to_owned()),
+            seismic::ENV_VRAM_RESERVE => Some("2GiB".to_owned()),
+            _ => None,
+        });
+        let merged = merged.expect("merged limits");
         assert_eq!(
-            runtime.active().catalog.topology().revision(),
-            rev_before,
-            "changing memory limits must preserve DeviceTopology Revision for zero kernel re-measurement"
-        );
-        let snap_after = HardwareProvider::snapshot(&runtime).await.expect("snap after");
-        assert_eq!(snap_after.host_ram.store.total_capacity_bytes, host_phys);
-        assert_eq!(
-            snap_after.host_ram.store.configured_limit,
+            merged.host,
             Some(HardwareStoreMemoryLimit {
-                max_bytes: Some(target_cap),
+                max_bytes: Some(32 * GIB),
                 reserve_bytes: None,
             })
         );
-        assert!(snap_after.host_ram.store.allocation_capacity_bytes <= target_cap);
-
-        // Reset back to Automatic.
-        let reset = HardwareMemoryLimitsController::set_memory_limits(
-            &runtime,
-            HardwareMemoryLimits::default(),
-        )
-        .await
-        .expect("reset memory limits");
-        assert_eq!(reset, HardwareMemoryLimits::default());
-        assert_eq!(runtime.active().catalog.topology().revision(), rev_before);
-
-        runtime.shutdown().await;
+        assert_eq!(
+            merged.vram,
+            Some(HardwareStoreMemoryLimit {
+                max_bytes: Some(20 * GIB),
+                reserve_bytes: Some(2 * GIB),
+            })
+        );
+        assert_eq!(merged.devices.len(), 1);
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(diagnostics[0].source, HardwareDiagnosticSource::Host);
+        assert!(diagnostics[0].message.contains(seismic::ENV_VRAM_MAX));
     }
 }

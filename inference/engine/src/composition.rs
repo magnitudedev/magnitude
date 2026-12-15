@@ -324,11 +324,11 @@ pub fn prepare_in_process(
 /// [`load_prepared`] for a host that loads in its own process: `load` is its
 /// load, and `worker` starts the host's executable in its worker role
 /// ([`crate::worker::serve_worker`] over its standard streams) for the
-/// model's Prepare when the load finds tuning units without a stored record.
+/// model's preparation if a requested marker is missing.
 /// Standing and load-scoped measurements settle first through
 /// [`settle_load_measurements`] when a kernel cache is configured.
 /// A Prepare that does not finish is reported on the diagnostic stream; the
-/// load then serves canonical defaults for the units without a record. The
+/// load then compiles and qualifies the required programs directly. The
 /// stream also carries `kernel preparation began` when the Prepare's process
 /// is started and `kernel preparation ended in S s` once it is gone.
 pub fn load_in_process<L>(
@@ -362,19 +362,17 @@ pub fn load_in_process<L>(
             &mut prepare_progress,
         )
     })?;
-    if let Preparation::Incomplete(error) = preparation {
-        tracing::warn!(
-            "kernel preparation did not finish ({error}); the load serves \
-             canonical defaults for the units without a stored tuning record"
-        );
+    match preparation {
+        Preparation::Incomplete(error) => tracing::warn!(%error, "preparation failed, compiling during load"),
+        Preparation::Deferred => tracing::info!("preparation deferred, compiling during load"),
+        _ => {}
     }
     Ok(loaded)
 }
 
 /// Load the model on a worker thread of this process over the in-process
-/// transport: the same worker and protocol a worker process runs. Like every
-/// load it searches nothing: `worker` starts this executable in its worker
-/// role for the model's Prepare when records are missing
+/// transport: the same worker and protocol a worker process runs. The host can start
+/// this executable in its worker role for the model's preparation
 /// ([`load_in_process`]).
 pub fn start_in_process(
     resolved: ResolvedEngineConfiguration,

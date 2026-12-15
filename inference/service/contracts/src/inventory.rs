@@ -406,7 +406,7 @@ mod schema {
         /// The cores the engine's CPU pool runs on: the performance cores this process may run
         /// on, under its CPU quota, one thread each.
         pub cpu_pool_cores: usize,
-        /// Engine build identity: engine version plus kernel bundle identity.
+        /// Engine version and a digest of its build inputs, including Seismic computations and compiler sources.
         pub native_build: String,
         /// Backends that discovery could not enumerate on this machine, with the engine's own reason,
         /// for example an absent driver or a backend this build lacks. Empty when every backend

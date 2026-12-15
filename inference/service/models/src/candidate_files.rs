@@ -883,13 +883,6 @@ fn is_digest(name: &str) -> bool {
             })
 }
 
-/// Whether a version's quantization (the GGUF's `general.file_type` name) is in the Q4_K class,
-/// which the repository step recommends among fitting versions.
-#[must_use]
-pub fn is_q4_k_class(quantization: &str) -> bool {
-    quantization.to_ascii_uppercase().starts_with("Q4_K")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

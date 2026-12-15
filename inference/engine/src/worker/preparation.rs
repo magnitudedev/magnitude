@@ -1,21 +1,8 @@
-//! Loading with preparation: the one way a host loads a model, and the one
-//! way a model's kernels are searched.
-//!
-//! A load never searches. The search runs in a Prepare worker, a process of
-//! its own that publishes each tuning unit's record to the kernel cache and
-//! exits; a load, in another process, reads the records. So nothing the
-//! search allocated exists in the process that serves, and a first load's
-//! serving process is a later load's.
-//!
-//! [`load_prepared`] is the sequence every host runs. The load is first
-//! asked to report tuning units without a stored record: one that finds
-//! every unit decided is simply the load, at no further cost. One that meets
-//! such a unit places nothing and ends; the model's Prepare then runs to its
-//! end and its process is shown gone; and the load is started again, now
-//! total: a unit still without a record, because the Prepare was stopped,
-//! failed or could not run, is served at its canonical default. A load
-//! under a development pin that tunes nothing is total from the start: no
-//! Prepare runs for it.
+//! A host first tries a load that requires a completed preparation marker.
+//! Missing or deliberately fresh markers start a separate worker to prewarm
+//! all selected devices. The host retires that worker before opening the
+//! serving process. If optional preparation was deferred, that process forms
+//! the missing programs through the same compiler and qualifies them.
 
 use super::client::prepare_worker;
 use super::protocol::{HostMessage, LoadProgress, WorkerMessage};
@@ -23,7 +10,7 @@ use super::transport::{FramedTransport, HostTransport};
 use crate::error::{LoadError, PreviewError};
 use crate::execution::LoadAttempt;
 use crate::options::ExecutionManifest;
-use magnitude_executor::{UnpreparedUnits, pinned_tuning};
+use magnitude_executor::UnpreparedUnits;
 use magnitude_service_utils::worker_ipc::{
     SpawnedWorkerChild, WorkerChildProcess, WorkerDiagnostics, clone_command, spawn_worker_child,
 };
@@ -85,17 +72,15 @@ impl std::fmt::Display for WorkerEnd {
 /// the load.
 #[derive(Debug)]
 pub enum Preparation {
-    /// The load found every tuning unit decided, or a development pin
-    /// decides them: nothing was started besides it.
+    /// A preparation marker already covered this request.
     Unneeded,
-    /// The load met a unit without a record, the Prepare ran to its end,
-    /// and the load that followed read its records.
+    /// The preparation worker completed its work.
     Prepared,
-    /// The manifest names no kernel cache, so no record could reach the
-    /// load: no Prepare was started, and the load serves canonical defaults.
+    /// Optional preparation could not fit the time or memory budget.
+    Deferred,
+    /// The manifest has no kernel cache. Load directly.
     Unshared,
-    /// The Prepare did not run to its end. The records it published stand;
-    /// the load serves canonical defaults for the units without one.
+    /// The preparation worker failed. The load may still compile directly.
     Incomplete(LoadError),
 }
 
@@ -171,6 +156,26 @@ where
     AF: Future<Output = Result<D, H>>,
     RF: Future<Output = Result<T, PricedFailure<H, C, S>>>,
 {
+    struct HeldDevice<'a, D, R: FnMut(D)> {
+        device: Option<D>,
+        release: &'a mut R,
+    }
+    impl<D, R: FnMut(D)> HeldDevice<'_, D, R> {
+        fn as_ref(&self) -> &D {
+            self.device.as_ref().expect("held device")
+        }
+        fn disarm(mut self) -> D {
+            self.device.take().expect("held device")
+        }
+    }
+    impl<D, R: FnMut(D)> Drop for HeldDevice<'_, D, R> {
+        fn drop(&mut self) {
+            if let Some(device) = self.device.take() {
+                (self.release)(device);
+            }
+        }
+    }
+
     let mut previous_preview_pending: Option<crate::error::PendingPrices> = None;
     let mut last_preview_settle = SettleProgress::Progressed;
     let mut previous_load_pending: Option<crate::error::PendingPrices> = None;
@@ -178,7 +183,10 @@ where
     loop {
         let mut preview_settled = false;
         let (previewed, device) = loop {
-            let device = acquire_device().await.map_err(PricedError::Host)?;
+            let device = HeldDevice {
+                device: Some(acquire_device().await.map_err(PricedError::Host)?),
+                release: &mut release_device,
+            };
             match preview().await {
                 Ok(value) => {
                     previous_preview_pending = None;
@@ -186,7 +194,7 @@ where
                     break (value, device);
                 }
                 Err(PreviewError::PricesPending { reason, pending }) => {
-                    release_device(device);
+                    drop(device);
                     if previous_preview_pending.as_ref() == Some(&pending)
                         && last_preview_settle == SettleProgress::Unchanged
                     {
@@ -201,7 +209,6 @@ where
                     preview_settled = true;
                 }
                 Err(error) => {
-                    release_device(device);
                     return Err(PricedError::Preview(error));
                 }
             }
@@ -210,10 +217,10 @@ where
             previous_load_pending = None;
             last_load_settle = SettleProgress::Progressed;
         }
-        match run(&previewed, &device, state).await {
-            Ok(value) => return Ok((value, previewed, device)),
+        match run(&previewed, device.as_ref(), state).await {
+            Ok(value) => return Ok((value, previewed, device.disarm())),
             Err(PricedFailure::Load(error @ LoadError::PricesPending { .. }, context, returned)) => {
-                release_device(device);
+                drop(device);
                 let LoadError::PricesPending { ref reason, ref pending } = error else {
                     unreachable!();
                 };
@@ -235,8 +242,7 @@ where
     }
 }
 
-/// Load `manifest`'s model, having its kernels searched first when records
-/// are missing.
+/// Load `manifest`'s model, warming programs first on a marker miss.
 ///
 /// `load` makes one attempt to load, in the mode it is given; when it
 /// returns [`LoadAttempt::Unprepared`], nothing of that attempt may remain
@@ -261,16 +267,13 @@ where
 {
     // Without a kernel cache a Prepare's records reach no load.
     if manifest.kernel_cache.is_none() {
-        return Ok((serve_defaults(&mut load)?, Preparation::Unshared));
-    }
-    if pinned_tuning::tunes_nothing() {
-        return Ok((serve_defaults(&mut load)?, Preparation::Unneeded));
+        return Ok((load_directly(&mut load)?, Preparation::Unshared));
     }
     if let LoadAttempt::Loaded(loaded) = load(UnpreparedUnits::Report)? {
         return Ok((*loaded, Preparation::Unneeded));
     }
     let preparation = prepare(manifest, start_prepare, prepare_progress)?;
-    Ok((serve_defaults(&mut load)?, preparation))
+    Ok((load_directly(&mut load)?, preparation))
 }
 
 /// Run `manifest`'s Prepare to its end in the worker process `start`
@@ -317,7 +320,7 @@ where
     // A worker lost says how its process ended: a crash or a kill leaves
     // no other trace.
     match prepared {
-        Ok(Ok(())) => Ok(Preparation::Prepared),
+        Ok(Ok(outcome)) => Ok(outcome),
         Ok(Err(error @ (LoadError::PricesPending { .. } | LoadError::DeviceLost { .. }))) => {
             Err(error)
         }
@@ -328,14 +331,14 @@ where
     }
 }
 
-/// The total load: every unit without a record at its canonical default.
-fn serve_defaults<L>(
+/// Permit the loading process to compile missing programs directly.
+fn load_directly<L>(
     load: &mut impl FnMut(UnpreparedUnits) -> Result<LoadAttempt<L>, LoadError>,
 ) -> Result<L, LoadError> {
     match load(UnpreparedUnits::ServeDefaults)? {
         LoadAttempt::Loaded(loaded) => Ok(*loaded),
         LoadAttempt::Unprepared => Err(LoadError::Internal {
-            reason: "a load serving canonical defaults stopped unprepared".into(),
+            reason: "an unconditional load stopped unprepared".into(),
         }),
     }
 }
@@ -517,15 +520,15 @@ mod tests {
                 }
                 (UnpreparedUnits::Report, false) => {
                     events.borrow_mut().push("load (reporting) loaded");
-                    LoadAttempt::Loaded(Box::new("stored records"))
+                    LoadAttempt::Loaded(Box::new("warm load"))
                 }
                 (UnpreparedUnits::ServeDefaults, true) => {
-                    events.borrow_mut().push("load (defaults) loaded");
-                    LoadAttempt::Loaded(Box::new("canonical defaults"))
+                    events.borrow_mut().push("direct load completed");
+                    LoadAttempt::Loaded(Box::new("cold load"))
                 }
                 (UnpreparedUnits::ServeDefaults, false) => {
-                    events.borrow_mut().push("load (defaults) loaded");
-                    LoadAttempt::Loaded(Box::new("stored records"))
+                    events.borrow_mut().push("direct load completed");
+                    LoadAttempt::Loaded(Box::new("warm load"))
                 }
             })
         }
@@ -534,7 +537,7 @@ mod tests {
     /// Complete records: the first load is the load. No Prepare is started
     /// and nothing else is paid.
     #[test]
-    fn a_load_with_every_record_stored_is_one_load() {
+    fn a_warm_load_opens_once() {
         let (missing, events) = (Cell::new(false), RefCell::new(Vec::new()));
         let (loaded, preparation) = load_prepared(
             &manifest(Some("kernels".into())),
@@ -545,7 +548,7 @@ mod tests {
             |_| {},
         )
         .unwrap();
-        assert_eq!(loaded, "stored records");
+        assert_eq!(loaded, "warm load");
         assert!(matches!(preparation, Preparation::Unneeded));
         assert_eq!(*events.borrow(), ["load (reporting) loaded"]);
     }
@@ -557,13 +560,7 @@ mod tests {
     #[test]
     fn a_first_load_is_a_prepare_and_then_a_load() {
         let (missing, events) = (Cell::new(true), RefCell::new(Vec::new()));
-        let tuning = LoadProgress::Tuning {
-            completed: 1,
-            total: 2,
-            work: None,
-            measured_configurations: 0,
-            formed_programs: 0,
-        };
+        let tuning = LoadProgress::Compiling { completed: 1, total: 2 };
         let mut reported = Vec::new();
         let (loaded, preparation) = load_prepared(
             &manifest(Some("kernels".into())),
@@ -582,7 +579,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(loaded, "stored records");
+        assert_eq!(loaded, "warm load");
         assert!(matches!(preparation, Preparation::Prepared));
         assert_eq!(reported, [tuning]);
         assert_eq!(
@@ -591,18 +588,30 @@ mod tests {
                 "load reported unprepared",
                 "prepare started",
                 "prepare waited for",
-                "load (defaults) loaded"
+                "direct load completed"
             ]
         );
     }
 
-    /// A Prepare that fails, is killed, or cannot be started never fails the
-    /// load: its process is still retired first, and the load serves
-    /// canonical defaults. One that reported its failure is waited for, as
-    /// is one whose stream ended without an outcome, which only its
-    /// process's end closes.
     #[test]
-    fn an_unfinished_prepare_leaves_the_load_to_canonical_defaults() {
+    fn deferred_preparation_is_reported_and_the_load_compiles_directly() {
+        let (missing, events) = (Cell::new(true), RefCell::new(Vec::new()));
+        let (loaded, preparation) = load_prepared(
+            &manifest(Some("kernels".into())),
+            attempts(&missing, &events),
+            scripted_prepare(vec![WorkerMessage::Unprepared], &events),
+            |_| {},
+        ).unwrap();
+        assert_eq!(loaded, "cold load");
+        assert!(matches!(preparation, Preparation::Deferred));
+        assert_eq!(*events.borrow(), [
+            "load reported unprepared", "prepare started", "prepare waited for", "direct load completed"
+        ]);
+    }
+
+    /// Retire a failed worker before proceeding with a cold load.
+    #[test]
+    fn an_unfinished_prepare_allows_a_cold_load() {
         let failure = LoadError::Internal {
             reason: "a canonical kernel did not form".into(),
         };
@@ -624,11 +633,11 @@ mod tests {
                 |_| {},
             )
             .unwrap();
-            assert_eq!(loaded, "canonical defaults");
+            assert_eq!(loaded, "cold load");
             assert!(matches!(preparation, Preparation::Incomplete(_)));
             assert_eq!(
                 events.borrow()[1..],
-                ["prepare started", retired, "load (defaults) loaded"]
+                ["prepare started", retired, "direct load completed"]
             );
         }
         // A host that cannot start a worker.
@@ -644,7 +653,7 @@ mod tests {
             |_| {},
         )
         .unwrap();
-        assert_eq!(loaded, "canonical defaults");
+        assert_eq!(loaded, "cold load");
         assert!(matches!(preparation, Preparation::Incomplete(_)));
     }
 
@@ -699,7 +708,7 @@ mod tests {
     /// Without a kernel cache no record can cross to the load's process:
     /// the load serves defaults at once, and never reports.
     #[test]
-    fn a_load_without_a_kernel_cache_serves_defaults_directly() {
+    fn a_load_without_a_kernel_cache_compiles_directly() {
         let (missing, events) = (Cell::new(true), RefCell::new(Vec::new()));
         let (loaded, preparation) = load_prepared(
             &manifest(None),
@@ -710,9 +719,9 @@ mod tests {
             |_| {},
         )
         .unwrap();
-        assert_eq!(loaded, "canonical defaults");
+        assert_eq!(loaded, "cold load");
         assert!(matches!(preparation, Preparation::Unshared));
-        assert_eq!(*events.borrow(), ["load (defaults) loaded"]);
+        assert_eq!(*events.borrow(), ["direct load completed"]);
     }
 
     /// A Prepare process that cannot be shown gone fails the load: it would
@@ -1267,5 +1276,60 @@ mod tests {
             crash_diag.contains("Hook before crash"),
             "pre-crash stdout must appear in diagnostics: {crash_diag:?}"
         );
+    }
+
+    #[test]
+    fn run_priced_releases_device_on_load_and_host_errors() {
+        // Load error (non-PricesPending) must release the acquired device via RAII guard.
+        let held = Cell::new(false);
+        let released = Cell::new(0usize);
+        let outcome = crate::preview::now(run_priced(
+            || std::future::ready(Ok::<_, PreviewError>("plan")),
+            || std::future::ready(Ok::<_, &'static str>(SettleProgress::Unchanged)),
+            || {
+                assert!(!held.replace(true));
+                std::future::ready(Ok("device-share"))
+            },
+            |_share| {
+                assert!(held.replace(false));
+                released.set(released.get() + 1);
+            },
+            (),
+            |&_plan, &_share, ()| {
+                std::future::ready(Err::<(), _>(PricedFailure::Load(
+                    LoadError::Internal { reason: "boom".into() },
+                    "worker-boom",
+                    (),
+                )))
+            },
+        ));
+        assert!(matches!(outcome, Err(PricedError::Load(LoadError::Internal { .. }, "worker-boom"))));
+        assert!(!held.get(), "device must be released on Load error");
+        assert_eq!(released.get(), 1);
+
+        // Host error must also release the acquired device via RAII guard.
+        let held = Cell::new(false);
+        let released = Cell::new(0usize);
+        let outcome = crate::preview::now(run_priced(
+            || std::future::ready(Ok::<_, PreviewError>("plan")),
+            || std::future::ready(Ok::<_, &'static str>(SettleProgress::Unchanged)),
+            || {
+                assert!(!held.replace(true));
+                std::future::ready(Ok("device-share"))
+            },
+            |_share| {
+                assert!(held.replace(false));
+                released.set(released.get() + 1);
+            },
+            (),
+            |&_plan, &_share, ()| {
+                std::future::ready(Err::<(), _>(PricedFailure::<&str, (), ()>::Host(
+                    "host-failure",
+                )))
+            },
+        ));
+        assert!(matches!(outcome, Err(PricedError::Host("host-failure"))));
+        assert!(!held.get(), "device must be released on Host error");
+        assert_eq!(released.get(), 1);
     }
 }

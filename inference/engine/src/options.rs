@@ -587,13 +587,9 @@ pub struct ExecutionManifest {
     /// The machine's page-release rate, which a load's searches price giving
     /// memory back by.
     pub release: ReleaseRate,
-    /// How the model's Prepare tunes, and the budget its load reads records
-    /// under: [`TuningSettings::STANDARD`] unless a diagnostic host chooses
-    /// a budget or fresh tuning. A load never searches and reads stored
-    /// records whether or not its Prepare searched afresh.
+    /// Preparation time budget and whether to ignore a completed warm-up.
     pub tuning: TuningSettings,
-    /// Where the Prepare and the load each append their tuning trace (JSON
-    /// Lines); `None` records none.
+    /// Append one JSON Lines formation record per rank on preparation and load.
     pub tuning_trace: Option<PathBuf>,
     /// The plan form decided once at load preview (`Whole` vs `Streamed`),
     /// stamped onto the manifest before Prepare/Load so both tune and execute

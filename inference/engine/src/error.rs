@@ -676,13 +676,8 @@ pub(crate) fn classify_plan_for(
         | PlanError::Unstreamed(_)) => unsupported(&error),
         PlanError::WeightBound { bound, needed } => PlanOutcome::WeightBound(WeightBoundBelowWeights { bound, needed }),
         PlanError::Pending(pending) => PlanOutcome::PricesPending(pending),
+        PlanError::Price(error) => PlanOutcome::PricesUnavailable(error.to_string()),
         PlanError::Unavailable(reason) => PlanOutcome::PricesUnavailable(reason),
-        PlanError::KernelDomain(violation) => PlanOutcome::Unsupported(kernel_domain(
-            violation.backend.as_str(),
-            violation.entry,
-            violation.elements,
-            violation.statics,
-        )),
         PlanError::Resource(capacity)
             if matches!(
                 capacity.resource,
@@ -709,19 +704,9 @@ pub(crate) fn classify_plan_for(
     }
 }
 
-/// A graph construction failure: a kernel call outside its kernel's domain
-/// is a property of the model on this backend; any other failure is an
-/// engine defect.
+/// Invalid graph construction is an engine error.
 pub(crate) fn classify_graph(error: GraphError) -> PlanOutcome {
-    match error {
-        GraphError::KernelDomain(violation) => PlanOutcome::Unsupported(kernel_domain(
-            violation.backend.as_str(),
-            violation.entry,
-            violation.elements,
-            violation.statics,
-        )),
-        GraphError::Invalid(reason) => PlanOutcome::Internal(reason),
-    }
+    PlanOutcome::Internal(error.to_string())
 }
 
 /// A program preparation failure: the load-side twin of [`classify_graph`],
@@ -738,12 +723,8 @@ pub(crate) fn classify_catalog(error: CatalogError) -> PlanOutcome {
             elements,
             statics,
         )),
-        // A load that stops unprepared is taken as its own outcome before
-        // any failure is classified; one that reaches here was not asked for.
         CatalogFailure::Preparation { .. }
-        | CatalogFailure::Tuning { .. }
-        | CatalogFailure::Qualification { .. }
-        | CatalogFailure::Unprepared { .. } => PlanOutcome::Internal(error.to_string()),
+        | CatalogFailure::Qualification { .. } => PlanOutcome::Internal(error.to_string()),
     }
 }
 
@@ -795,14 +776,6 @@ pub(crate) fn classify_platform(error: PlatformError) -> PlatformOutcome {
         PlatformError::Resolve(error) => PlatformOutcome::Device(error.into()),
         PlatformError::Memory(MemoryPolicyError::Observation(error)) => {
             PlatformOutcome::MemoryObservationUnavailable(error.to_string())
-        }
-        PlatformError::Policy { path, outcome } => {
-            PlatformOutcome::Unsupported(UnsupportedModel::reason(
-                UnsupportedReason::Backend {
-                    backend: path.to_string(),
-                },
-                format!("unsupported on the {path} backend: {outcome}"),
-            ))
         }
         PlatformError::Open(seismic::OpenError::Backend(seismic::TargetError::DeviceLost(reason))) => {
             PlatformOutcome::DeviceLost(reason)

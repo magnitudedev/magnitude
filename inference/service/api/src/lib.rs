@@ -40,8 +40,9 @@ use magnitude_service_contracts::models::{
 use magnitude_service_contracts::{
     DeviceSelectionMode, ExecutionBackend, HardwareDeviceController, HardwareDeviceSelection,
     HardwareInterconnect, HardwareMemoryLimits, HardwareMemoryLimitsController, HardwareProvider,
-    HardwareSnapshot, HardwareStoreMemoryLimit, HuggingFaceCredential, HuggingFaceModelCatalog, HuggingFaceModelSearchRequest, HuggingFaceModelSearchResults,
-    HuggingFaceRepositoryCheck, HuggingFaceRepositoryCheckRequest, HuggingFaceRepositoryRequest,
+    HardwareSnapshot, HardwareStoreMemoryLimit, HuggingFaceCredential, HuggingFaceModelCatalog,
+    HuggingFaceModelSearchRequest, HuggingFaceModelSearchResults, HuggingFaceRepositoryCheck,
+    HuggingFaceRepositoryCheckRequest, HuggingFaceRepositoryRequest,
     HuggingFaceRepositorySnapshot, InventoryError, ModelIdleTimeout, ModelIdleTimeoutController,
     ModelStoreController, ModelStoreLocation, SetHardwareDevicesRequest, SetModelStoreRequest,
 };
@@ -4287,5 +4288,112 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(zero.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    #[tokio::test]
+    async fn hardware_memory_limits_routes_enforce_auth_update_and_reject_invalid_limits() {
+        use std::sync::Mutex;
+
+        struct StubMemoryLimits {
+            current: Mutex<HardwareMemoryLimits>,
+        }
+
+        impl HardwareMemoryLimitsController for StubMemoryLimits {
+            fn current(&self) -> BoxFuture<'_, Result<HardwareMemoryLimits, InventoryError>> {
+                let value = self.current.lock().unwrap().clone();
+                Box::pin(async move { Ok(value) })
+            }
+
+            fn set_memory_limits(
+                &self,
+                request: HardwareMemoryLimits,
+            ) -> BoxFuture<'_, Result<HardwareMemoryLimits, InventoryError>> {
+                if request
+                    .host
+                    .and_then(|h| h.max_bytes)
+                    .is_some_and(|b| b < 512 << 20)
+                {
+                    return Box::pin(async {
+                        Err(InventoryError::InvalidRequest(
+                            "host maxBytes must be at least 512 MiB".to_owned(),
+                        ))
+                    });
+                }
+                *self.current.lock().unwrap() = request.clone();
+                Box::pin(async move { Ok(request) })
+            }
+        }
+
+        let controller = Arc::new(StubMemoryLimits {
+            current: Mutex::new(HardwareMemoryLimits::default()),
+        });
+        let state = AppState::new()
+            .with_authorization("secret-token")
+            .with_hardware_memory_limits(controller);
+
+        let unauth = test_app(state.clone())
+            .oneshot(
+                Request::get("/api/v1/hardware/memory-limits")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        let initial = test_app(state.clone())
+            .oneshot(
+                Request::get("/api/v1/hardware/memory-limits")
+                    .header("authorization", "Bearer secret-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(initial.status(), StatusCode::OK);
+        let initial_body: Value =
+            serde_json::from_slice(&initial.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(initial_body, json!({}));
+
+        let payload = json!({
+            "host": { "maxBytes": 34_359_738_368u64, "reserveBytes": 4_294_967_296u64 },
+            "vram": { "maxBytes": 17_179_869_184u64 },
+            "devices": {
+                "uuid:11111111111111111111111111111111": { "maxBytes": 8_589_934_592u64 }
+            }
+        });
+        let updated = test_app(state.clone())
+            .oneshot(
+                Request::put("/api/v1/hardware/memory-limits")
+                    .header("authorization", "Bearer secret-token")
+                    .header("content-type", "application/json")
+                    .body(Body::from(payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(updated.status(), StatusCode::OK);
+        let updated_body: Value =
+            serde_json::from_slice(&updated.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(updated_body, payload);
+
+        let invalid = test_app(state)
+            .oneshot(
+                Request::put("/api/v1/hardware/memory-limits")
+                    .header("authorization", "Bearer secret-token")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "host": { "maxBytes": 128 * (1u64 << 20) } }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+
+        let doc = openapi().expect("openapi");
+        assert!(doc.paths.paths.contains_key("/api/v1/hardware/memory-limits"));
     }
 }

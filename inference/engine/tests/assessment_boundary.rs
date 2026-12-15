@@ -318,7 +318,7 @@ fn refusal(gguf: &Gguf, name: &str) -> UnsupportedModel {
     let target = gguf.write(&scratch.file("target.gguf"));
     match inventory(&package(target)) {
         KernelInventory::Unsupported(unsupported) => unsupported,
-        KernelInventory::Requests(_) => panic!("{name}: the package is admitted"),
+        KernelInventory::Plans { .. } => panic!("{name}: the package is admitted"),
     }
 }
 
@@ -326,10 +326,10 @@ fn refusal(gguf: &Gguf, name: &str) -> UnsupportedModel {
 fn the_synthetic_target_is_admitted() {
     let scratch = Scratch::new("admitted");
     let target = llama().write(&scratch.file("target.gguf"));
-    let KernelInventory::Requests(requests) = inventory(&package(target)) else {
+    let KernelInventory::Plans { plain, drafted: None } = inventory(&package(target)) else {
         panic!("the synthetic llama target is supported");
     };
-    assert!(!requests.is_empty());
+    assert!(!plain.specializations().is_empty());
 }
 
 #[test]

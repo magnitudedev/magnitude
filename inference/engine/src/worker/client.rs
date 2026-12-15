@@ -6,8 +6,9 @@
 //! (std synchronization and wakers), so any async executor can drive it.
 
 use super::protocol::{
-    Admission, EngineBuild, ExecutionTimings, HostMessage, HostRequestId,
-    LoadProgress, MemoryObservation, RequestProgress, RoomClaimId, WorkerMessage,
+    Admission, EngineBuild, ExecutionTimings, HostMessage, HostRequestId, HotReloadError,
+    HotReloadReceipt, HotReloadRowClass, LoadProgress, MemoryObservation, RequestProgress,
+    RoomClaimId, WorkerMessage,
 };
 use super::transport::{HostTransport, MessageReceiver, MessageSender};
 use crate::census::AllocationCensus;
@@ -325,6 +326,7 @@ struct State {
     // Request handles and their output queues can disappear before executor state retires.
     leases: HashMap<HostRequestId, ReleaseGuard>,
     observation: Option<Shared<MemoryObservation>>,
+    hot_reloads: VecDeque<Shared<Result<HotReloadReceipt, HotReloadError>>>,
     /// The measurement room's pending claim, and the identity the next
     /// claim takes.
     room: Option<(RoomClaimId, Shared<RoomAnswer>)>,
@@ -373,6 +375,9 @@ impl State {
             slot.close(error.clone());
         }
         if let Some(reply) = self.observation.take() {
+            reply.lock().unwrap().fulfill(Err(error.clone()));
+        }
+        while let Some(reply) = self.hot_reloads.pop_front() {
             reply.lock().unwrap().fulfill(Err(error.clone()));
         }
         if let Some((_, reply)) = self.room.take() {
@@ -485,6 +490,13 @@ impl State {
                     reply.lock().unwrap().fulfill(room);
                 }
             }
+            WorkerMessage::HotReloaded { result } => {
+                let reply = self
+                    .hot_reloads
+                    .pop_front()
+                    .ok_or("hot-reload reply without a request")?;
+                reply.lock().unwrap().fulfill(result);
+            }
             WorkerMessage::Unloaded { cause } => {
                 self.unload(cause);
             }
@@ -585,8 +597,8 @@ pub struct WorkerConnection {
 /// load: the host sends `Hello` and `Load`. Without it, the worker was given
 /// its manifest directly (in-process). Either way the worker's `Hello` must
 /// carry this build, and its `LoadProgress` events reach `progress` until
-/// `Ready`, or until `Unprepared`: a worker asked to report tuning units
-/// without a stored record met one, placed nothing and is ending. Hosts
+/// `Ready`, or until `Unprepared` if the required marker was missing.
+/// In that case the worker placed nothing and is ending. Hosts
 /// reach this through [`super::load_prepared`].
 pub fn connect_worker(
     transport: impl HostTransport,
@@ -655,7 +667,7 @@ pub(super) fn prepare_worker(
     transport: impl HostTransport,
     manifest: ExecutionManifest,
     mut progress: impl FnMut(LoadProgress),
-) -> Result<Result<(), LoadError>, Lost> {
+) -> Result<Result<super::Preparation, LoadError>, Lost> {
     let (mut receiver, mut sender) = transport.split();
     let lost = |lost: Lost| lost;
     let ended = "it was prepared";
@@ -664,7 +676,8 @@ pub(super) fn prepare_worker(
     loop {
         match receive(&mut receiver, ended, lost)? {
             WorkerMessage::LoadProgress { progress: current } => progress(current),
-            WorkerMessage::Prepared => return Ok(Ok(())),
+            WorkerMessage::Prepared => return Ok(Ok(super::Preparation::Prepared)),
+            WorkerMessage::Unprepared => return Ok(Ok(super::Preparation::Deferred)),
             WorkerMessage::LoadFailed { error } => return Ok(Err(error)),
             _ => return Err(Lost::broke("unexpected message during preparation")),
         }
@@ -919,6 +932,37 @@ impl EngineClient {
     /// experts again from what is stored.
     pub fn reprice(&self) -> Result<(), RequestError> {
         self.connection.send(HostMessage::Reprice)
+    }
+
+    /// Hot-reload `(row_class, demand)` in place on the live worker's
+    /// single-owner `TargetProgram::generation_registry`, preserving
+    /// resident state and keeping in-flight pinned steps alive until drained.
+    pub async fn hot_reload_row_class(
+        &self,
+        row_class: HotReloadRowClass,
+        demand: magnitude_executor::Demand,
+    ) -> Result<Result<HotReloadReceipt, HotReloadError>, RequestError> {
+        let reply = self.connection.send_with_state(
+            |state| {
+                state.phase.check_open()?;
+                let reply = Arc::new(Mutex::new(SharedReply::default()));
+                state.hot_reloads.push_back(reply.clone());
+                Ok((
+                    reply,
+                    Some(HostMessage::HotReloadRowClass {
+                        row_class,
+                        demand_bits: demand.bits(),
+                    }),
+                ))
+            },
+            |state, reply, error| {
+                state
+                    .hot_reloads
+                    .retain(|pending| !Arc::ptr_eq(pending, reply));
+                reply.lock().unwrap().fulfill_if_pending(Err(error.clone()));
+            },
+        )?;
+        Self::wait(reply).await
     }
 
     /// Ask the worker to unload and exit. Open requests fail with

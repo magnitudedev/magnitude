@@ -523,6 +523,9 @@ async fn prepare(
                         Ok(WorkerPreparation::Prepared | WorkerPreparation::Unneeded) => {
                             return Ok(Preparation::Prepared);
                         }
+                        Ok(WorkerPreparation::Deferred) => {
+                            return Ok(Preparation::Skipped("preparation time or memory budget exhausted"));
+                        }
                         Ok(WorkerPreparation::Unshared) => {
                             return Ok(Preparation::Skipped(
                                 "the configuration names no kernel cache",

@@ -53,7 +53,6 @@ impl ExecutionManifest {
     /// Preview a load of this manifest on `catalog`. Only the manifest is read, so a host that
     /// shares its host artifacts elsewhere can still preview.
     pub fn preview(&self, catalog: &Devices) -> Result<LoadPreview, PreviewError> {
-        let _planning = seismic::PlanningSession::begin();
         let manifest = self;
         let selected = if !manifest.device_selection.is_single() {
             let candidates = crate::planning::select_mesh_devices(catalog, manifest)
@@ -95,7 +94,7 @@ impl ExecutionManifest {
                 >(manifest, candidates, group_links, target_kv_budget_bytes)
                 .map_err(classify_mesh)?;
                 if !mesh_plan.placement.is_single_device() {
-                    let bank_floor = if mesh_plan.placement.streamed_experts {
+                    let bank_floor = if mesh_plan.placement.is_streamed_experts() {
                         mesh_plan.min_streamed_bank_bytes
                     } else {
                         0
@@ -160,7 +159,7 @@ impl ExecutionManifest {
                         .collect();
                     let device = devices[0];
                     let backend = mesh_plan.devices[0].info.backend();
-                    let form = if mesh_plan.placement.streamed_experts {
+                    let form = if mesh_plan.placement.is_streamed_experts() {
                         PlanForm::Streamed
                     } else {
                         PlanForm::Whole

@@ -1583,7 +1583,10 @@ fn scan(
                             %error,
                             "model location could not be scanned"
                         );
-                        LocationScan::default()
+                        LocationScan {
+                            unreadable: BTreeMap::from([(root.path.clone(), error.to_string())]),
+                            ..LocationScan::default()
+                        }
                     })
                 })
                 .collect::<Vec<_>>()
@@ -1967,8 +1970,9 @@ fn append_discovered_groups(
         declared,
         &mut unreadable,
     )?;
-    for (path, detail) in unreadable {
-        tracing::warn!(path = %path.display(), %detail, "managed snapshot directory could not be read");
+    // A partial scan must not replace the last committed managed inventory.
+    if let Some((path, detail)) = unreadable.into_iter().next() {
+        return Err(InventoryError::Io(format!("{}: {detail}", path.display())));
     }
     for group in groups {
         let components = components_for_group(snapshot, &group, Some(&blobs))?;
@@ -2036,9 +2040,11 @@ pub(crate) fn scan_hf_cache(
         for snapshot_entry in readable_entries(&snapshots, &mut output.unreadable) {
             count += 1;
             if count > MAX_SCAN_ENTRIES {
-                return Err(InventoryError::Io(
-                    "Hugging Face cache scan exceeded entry bound".to_owned(),
-                ));
+                output.unreadable.insert(
+                    cache.to_path_buf(),
+                    format!("Hugging Face cache scan incomplete after {MAX_SCAN_ENTRIES} snapshots"),
+                );
+                return Ok(());
             }
             let commit = snapshot_entry.file_name().to_string_lossy().into_owned();
             let snapshot = snapshot_entry.path();
@@ -2806,13 +2812,14 @@ pub(crate) fn discover_groups(
     unreadable: &mut UnreadableDirectories,
 ) -> Result<Vec<ModelGroup>, InventoryError> {
     let mut files = Vec::new();
+    let mut gaps = UnreadableDirectories::new();
     collect_gguf(
         root,
         &stable_path(containment_root),
         linked_files,
         0,
         &mut files,
-        unreadable,
+        &mut gaps,
     );
     let candidate_files = files
         .into_iter()
@@ -2854,7 +2861,7 @@ pub(crate) fn discover_groups(
             .get(path)
             .filter(|projector| projectors.contains(projector))
             .cloned()
-            .or_else(|| unique_projector_for(path, &projectors, projector_scope)),
+            .or_else(|| unique_projector_for(path, &projectors, projector_scope, &gaps)),
         _ => None,
     };
     let output = candidates
@@ -2867,6 +2874,7 @@ pub(crate) fn discover_groups(
             }
         })
         .collect::<Vec<_>>();
+    unreadable.extend(gaps);
     Ok(output)
 }
 
@@ -2952,11 +2960,21 @@ fn collect_gguf_bounded(
     output: &mut Vec<PathBuf>,
     unreadable: &mut UnreadableDirectories,
 ) {
-    if depth > MAX_SCAN_DEPTH || output.len() >= MAX_SCAN_ENTRIES || *visited >= max_visited {
+    if depth > MAX_SCAN_DEPTH {
+        unreadable.insert(
+            directory.to_path_buf(),
+            format!("Scan incomplete beyond directory depth {MAX_SCAN_DEPTH}"),
+        );
         return;
     }
     for entry in readable_entries(directory, unreadable) {
-        if *visited >= max_visited || output.len() >= MAX_SCAN_ENTRIES {
+        // A bound reached on the very last entry is still a complete scan.
+        // Record the gap only when there actually is another entry to visit.
+        if *visited >= max_visited {
+            unreadable.insert(
+                directory.to_path_buf(),
+                format!("Scan incomplete after {max_visited} filesystem entries"),
+            );
             break;
         }
         *visited += 1;
@@ -2966,8 +2984,12 @@ fn collect_gguf_bounded(
         {
             continue;
         }
-        let Ok(file_type) = entry.file_type() else {
-            continue;
+        let file_type = match entry.file_type() {
+            Ok(kind) => kind,
+            Err(error) => {
+                unreadable.insert(directory.to_path_buf(), format!("{}: {error}", path.display()));
+                continue;
+            }
         };
         if file_type.is_symlink() {
             let canonical = match path.canonicalize() {
@@ -3006,9 +3028,6 @@ fn collect_gguf_bounded(
         {
             output.push(path);
         }
-        if output.len() >= MAX_SCAN_ENTRIES || *visited >= max_visited {
-            break;
-        }
     }
 }
 
@@ -3029,6 +3048,7 @@ fn unique_projector_for(
     model: &Path,
     projectors: &[PathBuf],
     scope: ProjectorScope<'_>,
+    gaps: &UnreadableDirectories,
 ) -> Option<PathBuf> {
     let parent = model.parent()?;
     let repo_root = match scope {
@@ -3041,6 +3061,11 @@ fn unique_projector_for(
     let stop = repo_root.as_deref().unwrap_or(parent);
     let mut current = Some(parent);
     while let Some(dir) = current.filter(|dir| dir.starts_with(stop)) {
+        // A cut in this directory can hide a competing projector. A cut
+        // elsewhere does not invalidate a unique local companion.
+        if gaps.contains_key(dir) {
+            return None;
+        }
         let matches = projectors
             .iter()
             .filter(|path| path.parent() == Some(dir))
@@ -3051,6 +3076,9 @@ fn unique_projector_for(
         current = dir.parent();
     }
     let repo_root = repo_root?;
+    if gaps.keys().any(|path| path.starts_with(&repo_root)) {
+        return None;
+    }
     let in_repo = projectors
         .iter()
         .filter(|path| path.starts_with(&repo_root))
@@ -3209,7 +3237,7 @@ fn broken_link_identity(path: &Path) -> Option<String> {
     Some(format!("{:x}", digest.finalize()))
 }
 
-fn file_identity(path: &Path, metadata: &fs::Metadata) -> String {
+pub(crate) fn file_identity(path: &Path, metadata: &fs::Metadata) -> String {
     let mut digest = Sha256::new();
     digest.update(stable_path(path).to_string_lossy().as_bytes());
     digest.update(metadata.len().to_le_bytes());
@@ -5260,6 +5288,21 @@ mod tests {
         );
         assert_eq!(visited, 5);
         assert!(files.is_empty());
+        assert!(unreadable[root].contains("5 filesystem entries"));
+
+        unreadable.clear();
+        let mut visited = 0;
+        collect_gguf_bounded(
+            root,
+            &stable_path(root),
+            LinkedFiles::Anywhere,
+            0,
+            21,
+            &mut visited,
+            &mut files,
+            &mut unreadable,
+        );
+        assert_eq!(files, [root.join("zzz-model.gguf")]);
         assert!(unreadable.is_empty());
     }
 }

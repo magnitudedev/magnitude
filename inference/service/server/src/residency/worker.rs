@@ -267,8 +267,8 @@ impl EngineWorker {
 impl SpawnedWorker {
     /// One attempt to load: send `Hello` and `Load{manifest, unprepared}` and wait for
     /// readiness, reporting load progress. Blocking: the worker reports its progress until it
-    /// is ready or fails. A worker asked to report tuning units without a stored record that
-    /// met one placed nothing; it is proven retired before `Unprepared` is returned.
+    /// is ready or fails. A worker missing a required preparation marker places
+    /// nothing and is retired before `Unprepared` is returned.
     pub fn connect(
         self,
         manifest: ExecutionManifest,

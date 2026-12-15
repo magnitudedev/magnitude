@@ -40,7 +40,7 @@ use magnitude_service_contracts::{
 };
 use magnitude_service_models::candidate_files::{
     CandidateFileRole, CandidateGguf, GgufGroup, RecognizedArchitectures, base_model_repositories,
-    display_name, group_ggufs, header_inspection, hugging_face_repository_from_url, is_q4_k_class,
+    display_name, group_ggufs, header_inspection, hugging_face_repository_from_url,
     local_directory, split_shard, version_label,
 };
 use magnitude_service_models::developers::DeveloperEvidence;
@@ -69,7 +69,6 @@ const SEARCH_RECOMMENDATION_BATCH: usize = 4;
 const MAX_LOCAL_SCAN_DEPTH: usize = 2;
 /// Drafters "in this folder" are the folder's own files, never a subfolder's.
 const DRAFTER_SCAN_DEPTH: usize = 1;
-const MAX_LOCAL_SCAN_FILES: usize = 512;
 /// Initial delay a custom model or Explore drafter check whose enrichment failed waits before it
 /// is tried again; consecutive failures double up to [`MAX_ENRICHMENT_RETRY_DELAY`].
 const ENRICHMENT_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(300);
@@ -1054,8 +1053,14 @@ impl ManagedModelCandidates {
         let target = self.model_target(model_id, Reach::Hub).await?;
         let context_choice = self.assessor.model_context_choice(model_id);
         Ok(recommended(
-            self.enumerate_drafters(&target, context_choice, None, true)
-                .await?,
+            self.drafter_list(
+                &target,
+                context_choice,
+                DrafterQuery::Recommendation,
+                &InspectionProgress::silent(),
+            )
+            .await?
+            .candidates,
         ))
     }
 
@@ -1171,8 +1176,7 @@ impl ManagedModelCandidates {
                 environment,
                 &target,
                 context_choice,
-                None,
-                false,
+                DrafterQuery::List(None),
                 &InspectionProgress::silent(),
             )
             .await?
@@ -2015,18 +2019,24 @@ impl ManagedModelCandidates {
                     .await?
                     .map(|(_, rungs)| (method.clone(), rungs)),
             )
-        } else if let Ok(list) = Box::pin(self.drafter_list(
+        } else if let Ok(list) = self.drafter_list_in(
+            environment,
             target,
             ContextChoice::Auto,
-            None,
-            true,
+            DrafterQuery::Recommendation,
             &InspectionProgress::silent(),
-        ))
+        )
         .await
             && let Some(best) = list
                 .candidates
-                .into_iter()
-                .find(|candidate| known_to_work(candidate) && is_bound(&candidate.verdict))
+                .iter()
+                .find(|candidate| candidate.automatic)
+                .or_else(|| {
+                    // With no fit at Auto, still offer previews at individual fixed rungs.
+                    list.candidates.iter().find(|candidate| {
+                        known_to_work(candidate) && is_bound(&candidate.verdict)
+                    })
+                })
             && let Some(method) = best.method.clone()
         {
             let drafter_material = Box::pin(self.candidate_drafter_material(&CandidateDrafter {
@@ -2726,7 +2736,7 @@ impl ManagedModelCandidates {
         }
         // Every readable version gets the engine's plain verdict, an architecture it doesn't
         // recognize included, so its reasons are the engine's own. Its drafter (built-in heads
-        // among them) is composed only for the recommended version; see `compose_recommended`.
+        // among them) is composed independently for every fitting target.
         if let Some(identity) = identity
             && let Some(cached) = self
                 .cached_assessment(&identity, None, &ModelMethod::Plain)
@@ -2748,11 +2758,8 @@ impl ManagedModelCandidates {
     /// projector with the drafter preselected for it (see `enumerate_drafters`). An unsupported
     /// version keeps its own verdict, and so does one whose drafters can't be worked out.
     ///
-    /// Resolves the preselected drafter once from the recommended version and composes it across
-    /// every fitting version sharing the same model fingerprint so all quants in a repository
-    /// compare like-for-like (drafter-boosted speeds side by side instead of only the recommended
-    /// quant carrying the drafter). Versions whose composed assessment fails or no longer fits
-    /// retain their plain verdict.
+    /// Drafters are selected per target. A tied version may ship different
+    /// embedded heads or have a different catalog binding.
     async fn compose_recommended(
         &self,
         source: &CandidateSource,
@@ -2761,99 +2768,39 @@ impl ManagedModelCandidates {
         projector: Option<CandidateFile>,
         progress: &InspectionProgress,
     ) -> Vec<ComposedVersion> {
-        let recommended = recommended_version(
-            targets
-                .iter()
-                .zip(&assessments)
-                .map(|(group, assessment)| (*group, assessment.as_ref())),
-        );
+        let environment = self.assessor.environment();
         let mut composed = assessments
             .into_iter()
             .map(|assessment| ComposedVersion { assessment, drafter: None })
             .collect::<Vec<_>>();
-        let Some(seed_index) = recommended else {
-            return composed;
-        };
-        let seed_fingerprint = composed[seed_index]
-            .assessment
-            .as_ref()
-            .and_then(|assessment| assessment.fingerprint.clone());
-        let seed_unsupported = composed[seed_index]
-            .assessment
-            .as_ref()
-            .is_none_or(|assessment| matches!(assessment.profile, ModelAssessment::Unsupported { .. }));
-        if seed_unsupported {
-            return composed;
-        }
-        progress.checking_drafters(seed_index);
-        let seed_candidate = version_candidate(source, targets[seed_index], projector.clone());
-        let resolved = match self.resolve_preselected_drafter(&seed_candidate, progress).await {
-            Ok(resolved) => resolved,
-            Err(error) => {
-                tracing::warn!(%error, "the preselected drafter of a candidate version is unavailable");
-                return composed;
-            }
-        };
-        let Some((chosen, drafter_material, engine)) = resolved else {
-            return composed;
-        };
-        let eligible = composed
-            .iter()
-            .enumerate()
-            .filter_map(|(index, entry)| {
-                let assessment = entry.assessment.as_ref()?;
-                if !matches!(assessment.profile, ModelAssessment::Fits { .. }) {
-                    return None;
-                }
-                if index != seed_index
-                    && (seed_fingerprint.is_none() || assessment.fingerprint != seed_fingerprint)
-                {
-                    return None;
-                }
-                Some(index)
-            })
-            .collect::<Vec<_>>();
-        let environment = self.assessor.environment();
-        let drafter_ref = drafter_material.as_ref();
-        let eligible_plain = eligible
-            .into_iter()
-            .filter_map(|index| {
-                let plain = composed[index].assessment.as_ref()?.profile.clone();
-                Some((index, plain))
-            })
-            .collect::<Vec<_>>();
-        let results = futures_util::stream::iter(eligible_plain.into_iter().map(|(index, plain)| {
+        for (index, entry) in composed.iter_mut().enumerate() {
+            let Some(plain) = entry.assessment.as_ref().filter(|a| fits(&a.profile)) else {
+                continue;
+            };
+            progress.checking_drafters(index);
             let candidate = version_candidate(source, targets[index], projector.clone());
-            let environment = &environment;
-            async move {
-                let target = match self.candidate_target(&candidate).await {
-                    Ok(target) => target,
-                    Err(error) => {
-                        tracing::warn!(%error, index, "failed to load candidate target for drafter composition");
-                        return (index, None);
-                    }
+            let result = async {
+                let target = self.candidate_target(&candidate).await?;
+                let Some((chosen, material, method)) = self
+                    .resolve_preselected_drafter(&candidate, &target, progress)
+                    .await?
+                else {
+                    return Ok::<_, InventoryError>(None);
                 };
-                match self.assess_in(environment, &target.material, drafter_ref, engine).await {
-                    Ok(assessed) if drafter_admission(&plain, &assessed.profile).is_ok() => {
-                        (index, Some(assessed))
-                    }
-                    Ok(_) => (index, None),
-                    Err(error) => {
-                        tracing::warn!(%error, index, "composed drafter assessment failed for candidate version");
-                        (index, None)
-                    }
+                let assessment = self
+                    .assess_in(&environment, &target.material, material.as_ref(), method)
+                    .await?;
+                Ok(Some((chosen, assessment)))
+            }.await;
+            match result {
+                Ok(Some((chosen, assessment)))
+                    if drafter_admission(&plain.profile, &assessment.profile).is_ok() =>
+                {
+                    entry.assessment = Some(assessment);
+                    entry.drafter = Some(chosen);
                 }
-            }
-        }))
-        .buffer_unordered(super::background_assessment_concurrency())
-        .collect::<Vec<_>>()
-        .await;
-        for (index, assessed) in results {
-            if let Some(assessed) = assessed {
-                composed[index] = ComposedVersion {
-                    assessment: Some(assessed),
-                    drafter: Some(chosen.clone()),
-                };
+                Ok(_) => {}
+                Err(error) => tracing::warn!(%error, index, "candidate composition unavailable"),
             }
         }
         composed
@@ -2866,11 +2813,11 @@ impl ManagedModelCandidates {
     async fn resolve_preselected_drafter(
         &self,
         candidate: &ModelCandidate,
+        target: &DrafterTarget,
         progress: &InspectionProgress,
     ) -> Result<Option<(DrafterCandidate, Option<DrafterMaterial>, ModelMethod)>, InventoryError> {
-        let target = self.candidate_target(candidate).await?;
         let drafters = self
-            .drafter_list(&target, candidate.context, None, true, progress)
+            .drafter_list(target, candidate.context, DrafterQuery::Recommendation, progress)
             .await?;
         let Some(chosen) = recommended(drafters.candidates) else {
             return Ok(None);
@@ -2904,25 +2851,19 @@ impl ManagedModelCandidates {
         &self,
         root: &Path,
         depth: usize,
-    ) -> (Vec<CandidateGguf>, Vec<ClassifiedGroup>) {
+    ) -> Result<Vec<ClassifiedGroup>, InventoryError> {
         let root = root.to_path_buf();
         let architectures = self.architectures.clone();
         let store = Arc::clone(self.models());
         magnitude_service_utils::blocking::run(move || {
-            let files = scan_ggufs(&root, depth);
-            let classified = classify_local(&store, &root, &files, &architectures);
-            (files, classified)
+            let files = scan_ggufs(&root, depth)?;
+            classify_local(&store, &root, &files, &architectures)
         })
         .await
     }
 
-    /// The version a repository's inspection would recommend, assessing only what that choice
-    /// needs. The recommended version is the largest that fits, served at a working context, that
-    /// keeps up (`recommended_version`). So versions are assessed largest first, a batch at a
-    /// time in parallel, and the search stops at the first batch whose best version is served at
-    /// a working context and keeps up: every version after it is smaller. A repository none of
-    /// whose versions keeps up is assessed whole. Drafters aren't composed: the verdict is the
-    /// target's own.
+    /// Assess every target in bounded batches. One header cannot establish
+    /// feasibility or performance for a different file in this repository.
     async fn search_recommendation(
         &self,
         repository: &HuggingFaceRepositoryId,
@@ -2939,19 +2880,10 @@ impl ManagedModelCandidates {
             .map(GgufGroup::size_bytes)
             .min()
             .unwrap_or(0);
-        let mut order = groups
+        let order = groups
             .into_iter()
             .filter(|group| !is_projector_name(&group.primary().path))
             .collect::<Vec<_>>();
-        // Quantized versions first (largest first), then full precision (largest first):
-        // `recommended_version` prefers any fitting quant over BF16/F16/F32, so assessing quants
-        // first settles in the opening batch instead of spending it on unquantized files.
-        order.sort_by_key(|group| {
-            (
-                full_precision_name(&group.primary().path),
-                std::cmp::Reverse(group.size_bytes()),
-            )
-        });
         let mut reference: Option<Vec<u8>> = {
             let store = Arc::clone(self.models());
             let repository = snapshot.repository.clone();
@@ -2974,11 +2906,10 @@ impl ManagedModelCandidates {
                     let read = std::time::Instant::now();
                     let classified = self
                         .classify_hugging_face_group(snapshot_ref, group, references)
-                        .await
-                        .ok()?;
+                        .await?;
                     let read_ms = read.elapsed().as_millis();
                     if !matches!(classified.role, CandidateFileRole::Target { .. }) {
-                        return None;
+                        return Ok::<_, InventoryError>(None);
                     }
                     let assess = std::time::Instant::now();
                     let shard_paths = classified
@@ -3004,10 +2935,10 @@ impl ManagedModelCandidates {
                         assess_ms = assess.elapsed().as_millis(),
                         "search recommendation version"
                     );
-                    Some((classified, assessment))
+                    Ok(Some((classified, assessment)))
                 }
             });
-            assessed.extend(futures_util::future::join_all(checks).await.into_iter().flatten());
+            assessed.extend(futures_util::future::try_join_all(checks).await?.into_iter().flatten());
             if reference.is_none()
                 && let Some(first_file) = assessed
                     .iter()
@@ -3020,40 +2951,6 @@ impl ManagedModelCandidates {
                     store.hugging_face_reference_header(&repository, &commit, &first_file)
                 })
                 .await;
-            }
-            let best = recommended_version(
-                assessed.iter().map(|(group, assessment)| (group, assessment.as_ref())),
-            );
-            // Largest first: once the best so far is a quant held in memory, served at a working
-            // context, that keeps up (or, before speed measurements exist, is Q4_K-class, matching
-            // `recommended_version`), every version not yet assessed is smaller, so none can beat
-            // it. Likewise, when every target in the opening batch is refused for a model-wide
-            // header reason (architecture, unrecognized tensor, tied output head, etc.), smaller
-            // quants of the same model carry the same refusal.
-            let settled = best.is_some_and(|index| {
-                !full_precision(&assessed[index].0)
-                    && matches!(
-                        assessed[index].1.as_ref().map(|assessment| &assessment.profile),
-                        Some(ModelAssessment::Fits { profile, served, residency: residency @ ModelResidency::Resident { .. }, .. })
-                            if working_context(profile, served)
-                                && match comparison_speed(served, residency) {
-                                    Some(speed) => speed >= TARGET_TOKENS_PER_SECOND,
-                                    None => assessed[index]
-                                        .0
-                                        .quantization
-                                        .as_deref()
-                                        .is_some_and(is_q4_k_class),
-                                }
-                    )
-            });
-            let refused_model_wide = !assessed.is_empty()
-                && assessed.iter().all(|(_, assessment)| {
-                    assessment
-                        .as_ref()
-                        .is_some_and(|assessment| is_model_wide_unsupported(&assessment.profile))
-                });
-            if settled || refused_model_wide {
-                break;
             }
         }
         tracing::debug!(
@@ -3076,15 +2973,24 @@ impl ManagedModelCandidates {
             })
             .collect::<Vec<_>>();
         let versions = candidate_versions(versions, Some(projector_bytes));
+        if versions.len() != assessed.len() || versions.iter().any(|v| v.assessment.is_none()) {
+            return Ok(SearchRecommendation::Unknown);
+        }
         let shown = versions
             .iter()
             .find(|version| version.recommended)
             .or_else(|| {
-                // Nothing fits: the smallest version that would run, with what it needs.
-                versions
-                    .iter()
-                    .filter(|version| matches!(version.assessment, Some(ModelAssessment::DoesNotFit { .. })))
-                    .min_by_key(|version| version.size_bytes)
+                if versions.iter().any(|v| v.assessment.as_ref().is_some_and(fits)) {
+                    return None; // No unique recommendation among the fitting versions.
+                }
+                // The existing shortfall display asks for the smallest package.
+                let shortfalls = versions.iter().filter(|version| {
+                    matches!(version.assessment, Some(ModelAssessment::DoesNotFit { .. }))
+                });
+                let smallest = shortfalls.clone().map(|v| v.size_bytes).min()?;
+                let mut choices = shortfalls.filter(|v| v.size_bytes == smallest);
+                let first = choices.next()?;
+                choices.next().is_none().then_some(first)
             });
         if let Some(version) = shown {
             return Ok(match version.assessment.clone() {
@@ -3098,7 +3004,7 @@ impl ManagedModelCandidates {
                 None => SearchRecommendation::Unknown,
             });
         }
-        // Every version was assessed and the engine refused each: the reasons of the largest.
+        // A repository-wide refusal needs the same reasons on every target.
         let refused = versions
             .iter()
             .filter_map(|version| match &version.assessment {
@@ -3107,7 +3013,7 @@ impl ManagedModelCandidates {
             })
             .collect::<Vec<_>>();
         Ok(match refused.first() {
-            Some(reasons) if refused.len() == versions.len() && !versions.is_empty() => {
+            Some(reasons) if refused.len() == versions.len() && refused.iter().all(|r| r == reasons) => {
                 SearchRecommendation::Unsupported(reasons.clone())
             }
             _ => SearchRecommendation::Unknown,
@@ -3316,7 +3222,7 @@ impl ManagedModelCandidates {
         } else {
             MAX_LOCAL_SCAN_DEPTH
         };
-        let (_, classified) = self.scan_local(&root, depth).await;
+        let classified = self.scan_local(&root, depth).await?;
         let projector = choose_projector(&classified);
         let targets = classified
             .iter()
@@ -3326,6 +3232,18 @@ impl ManagedModelCandidates {
                     group.group.files.iter().any(|file| &file.path == selected)
                 })
             })
+            .collect::<Vec<_>>();
+        // Local versions require a real model ID. Never invent one when even the
+        // primary header could not be read. Preserve readable peers in a folder.
+        if !targets.is_empty() && targets.iter().all(|group| group.unreadable.is_some()) {
+            let details = targets.iter()
+                .filter_map(|group| group.unreadable.as_deref())
+                .collect::<Vec<_>>()
+                .join("\n");
+            return Err(InventoryError::InvalidRequest(details));
+        }
+        let targets = targets.into_iter()
+            .filter(|group| group.unreadable.is_none())
             .collect::<Vec<_>>();
         if selected.is_some() && targets.is_empty() {
             let inspect_path = path.clone();
@@ -3617,22 +3535,9 @@ impl ManagedModelCandidates {
         }
     }
 
-    /// The catalog models a target derives from, best first: an exact catalog target alone; else
-    /// the lineage match that is the target's fingerprint match, else the first lineage match in
-    /// catalog order; then the fingerprint match when it is another one, whose drafter is the
-    /// fallback when the lineage match's is rejected. Locally, catalog upstreams match as far as
-    /// the Hub's answers are on this computer.
-    ///
-    /// The fingerprint match is the catalog model of the target's shape whose target weights the
-    /// target's weights derive from (see `weight_match`), which is lineage; when weight comparison
-    /// explicitly rejects a catalog model (same shape, different generation), neither exact
-    /// fingerprint nor shape-only `ModelShape::variant_of` falls back to that rejected model.
-    /// Otherwise (when no weight comparison was possible), falls back to the catalog model whose
-    /// fingerprint equals the target's, else the one the target is a variant of by shape (see
-    /// `ModelShape::variant_of`), so every model shown as a variant of a catalog model is offered
-    /// that model's drafter even when its converter wrote another token table (Ollama writes
-    /// unused entries as `[PAD<n>]`). The engine's verdict decides whether it binds, and a drafter
-    /// matched by shape alone is never automatic (see `known_to_work`).
+    /// Exact target bindings are exclusive. Otherwise preserve all matching
+    /// lineages and the full set of equally supported references. Shape alone
+    /// and ambiguous samples offer choices without asserting a trained match.
     async fn catalog_matches(
         &self,
         target: &DrafterTarget,
@@ -3645,54 +3550,48 @@ impl ManagedModelCandidates {
         }
         let weight_match = match fingerprint {
             Some(fingerprint) => self.weight_match(target, fingerprint).await,
-            None => WeightMatch::Unavailable,
-        };
-        let weighed = match &weight_match {
-            WeightMatch::Matched(model_id) => Some(model_id.clone()),
-            WeightMatch::Rejected(_) | WeightMatch::Unavailable => None,
+            None => WeightMatch::default(),
         };
         let fingerprinted = match fingerprint {
             Some(fingerprint) => {
                 let catalog = &self.catalog_facts().await.fingerprints;
-                resolve_fingerprint_match(fingerprint, catalog, &weight_match)
+                resolve_fingerprint_matches(fingerprint, catalog, &weight_match)
             }
-            None => None,
+            None => BTreeSet::new(),
         };
         let mut lineage_matches = match target.reach {
             Reach::Local => self.lineage.match_known_lineages(&target.lineage),
             Reach::Hub => self.lineage.match_lineages(&target.lineage).await,
         };
-        if let Some(weighed) = &weighed
-            && !lineage_matches
-                .iter()
-                .any(|matched| matched.model_id == *weighed)
-            && let Some(matched) = self.lineage.variant(weighed)
-        {
-            lineage_matches.push(matched);
-        }
-        if let Some(fingerprinted) = &fingerprinted {
-            lineage_matches.sort_by_key(|matched| matched.model_id != *fingerprinted);
-        }
+        // A rejected reference must not re-enter through a shared upstream.
+        lineage_matches.retain(|matched| !weight_match.rejected.contains(&matched.model_id));
+        lineage_matches.sort_by(|a, b| {
+            fingerprinted
+                .contains(&b.model_id)
+                .cmp(&fingerprinted.contains(&a.model_id))
+                .then_with(|| a.model_id.cmp(&b.model_id))
+        });
         let mut matches = lineage_matches
             .into_iter()
-            .take(1)
             .map(|matched| (matched, DrafterLineage::Lineage))
             .collect::<Vec<_>>();
-        if let Some(fingerprinted) = fingerprinted
-            && !matches
-                .iter()
-                .any(|(matched, _)| matched.model_id == fingerprinted)
-            && let Some(matched) = self.lineage.variant(&fingerprinted)
-        {
-            matches.push((matched, DrafterLineage::Fingerprint));
+        let evidence = if weight_match.closest.len() == 1 {
+            DrafterLineage::Lineage
+        } else {
+            DrafterLineage::Fingerprint
+        };
+        for id in fingerprinted {
+            if !matches.iter().any(|(matched, _)| matched.model_id == id)
+                && let Some(matched) = self.lineage.variant(&id)
+            {
+                matches.push((matched, evidence));
+            }
         }
         matches
     }
 
-    /// The catalog model of `fingerprint`'s shape whose target weights the target's weights
-    /// derive from, the least divergent when several do: the same weights requantized, or
-    /// fine-tuned, abliterated or quantization-aware trained from them, never another generation
-    /// of the shape (see `WeightSample`). The target's weights are sampled only when a catalog
+    /// Closest sampled references within the lineage threshold, including ties.
+    /// The target's weights are sampled only when a catalog
     /// model of its shape carries a sample.
     async fn weight_match(
         &self,
@@ -3708,10 +3607,10 @@ impl ManagedModelCandidates {
             .filter_map(|(model_id, _)| Some((model_id, facts.weight_samples.get(model_id)?)))
             .collect::<Vec<_>>();
         if references.is_empty() {
-            return WeightMatch::Unavailable;
+            return WeightMatch::default();
         }
         let Some(sample) = self.target_weight_sample(target).await else {
-            return WeightMatch::Unavailable;
+            return WeightMatch::default();
         };
         evaluate_weight_match(&sample, &references)
     }
@@ -3721,10 +3620,9 @@ impl ManagedModelCandidates {
     async fn target_weight_sample(&self, target: &DrafterTarget) -> Option<WeightSample> {
         match target.weights.as_ref()? {
             WeightSource::Files(shards) => {
-                let primary = shards.first()?.clone();
-                let models = Arc::clone(self.models());
+                let files = shards.clone();
                 let content = magnitude_service_utils::blocking::run(move || {
-                    models.local_gguf(&primary).ok()?.inspection.content_sample
+                    ManagedModelStore::local_weight_sample_key(&files)
                 })
                 .await?;
                 if let Some(known) = self
@@ -3738,8 +3636,13 @@ impl ManagedModelCandidates {
                 }
                 let models = Arc::clone(self.models());
                 let shards = shards.clone();
+                let expected = content.clone();
                 let sample = magnitude_service_utils::blocking::run(move || {
-                    models.local_weight_sample_shards(&shards)
+                    let sample = models.local_weight_sample_shards(&shards)?;
+                    if ManagedModelStore::local_weight_sample_key(&shards) != Some(expected) {
+                        return Err(InventoryError::Io("weight shards changed while sampling".into()));
+                    }
+                    Ok(sample)
                 })
                 .await
                 .map_err(|error| tracing::warn!(%error, "weight sample unavailable"))
@@ -3970,7 +3873,7 @@ impl ManagedModelCandidates {
                 snapshot.as_ref(),
                 &material.target_shards,
                 &hub_shards,
-            );
+            )?;
             Ok(DrafterTarget {
                 material,
                 repository,
@@ -4052,11 +3955,12 @@ impl ManagedModelCandidates {
         snapshot: Option<&HuggingFaceRepositorySnapshot>,
         target_shards: &[PathBuf],
         hub_shards: &[PathBuf],
-    ) -> (Vec<DrafterFolder>, Option<WeightSource>) {
+    ) -> Result<(Vec<DrafterFolder>, Option<WeightSource>), InventoryError> {
         let locations = self
             .resolver
             .get()
-            .and_then(|resolver| resolver.custom_model_locations(model_id).ok())
+            .map(|resolver| resolver.custom_model_locations(model_id))
+            .transpose()?
             .filter(|locations| !locations.is_empty())
             .unwrap_or_else(|| {
                 model
@@ -4090,41 +3994,13 @@ impl ManagedModelCandidates {
             }),
             _ => None,
         };
-        (folders, weights)
+        Ok((folders, weights))
     }
 
     // Drafter enumeration --------------------------------------------------------------------
 
-    /// The drafters offered for a target, in automatic-choice order (see `in_choice_order`), each
-    /// with the engine's verdict, then the explicit `other` reference when one is given. With
-    /// `stop_at_first_automatic`, sources after the first one automatic choice may take are not
-    /// assessed.
-    ///
-    /// A drafter the engine binds is automatic only when the model fits with it: a drafter never
-    /// makes a model that fits not fit, so the next candidate, or none, is chosen instead. When the
-    /// model doesn't fit without a drafter, served plain, never with its built-in heads, no drafter
-    /// is automatic, so a refusal reports the model's own shortfall. A catalog model, and a catalog
-    /// model's exact target, are offered only the catalog drafter, under the same rule.
-    async fn enumerate_drafters(
-        &self,
-        target: &DrafterTarget,
-        context_choice: ContextChoice,
-        other: Option<&str>,
-        stop_at_first_automatic: bool,
-    ) -> Result<Vec<DrafterCandidate>, InventoryError> {
-        self.drafter_list(
-            target,
-            context_choice,
-            other,
-            stop_at_first_automatic,
-            &InspectionProgress::silent(),
-        )
-        .await
-        .map(|list| list.candidates)
-    }
-
-    /// The drafter list of `enumerate_drafters`, with the listed reference a different drafter
-    /// resolves to: a candidate already listed that is the same file (the catalog drafter's
+    /// List candidates in product order, preserving every tie within a source.
+    /// Resolve a user-entered reference to an existing row for the same file (the catalog drafter's
     /// package, or the same repository, commit and path), else its own Other row.
     /// `progress` counts the drafter checks: the target's own built-in heads, each drafter next to
     /// it and each catalog drafter, as each is about to run.
@@ -4132,21 +4008,13 @@ impl ManagedModelCandidates {
         &'a self,
         target: &'a DrafterTarget,
         context_choice: ContextChoice,
-        other: Option<&'a str>,
-        stop_at_first_automatic: bool,
+        query: DrafterQuery<'a>,
         progress: &'a InspectionProgress,
     ) -> BoxFuture<'a, Result<DrafterList, InventoryError>> {
         Box::pin(async move {
             let environment = self.assessor.environment();
-            self.drafter_list_in(
-                &environment,
-                target,
-                context_choice,
-                other,
-                stop_at_first_automatic,
-                progress,
-            )
-            .await
+            self.drafter_list_in(&environment, target, context_choice, query, progress)
+                .await
         })
     }
 
@@ -4155,8 +4023,7 @@ impl ManagedModelCandidates {
         environment: &'a Arc<AssessmentEnvironment>,
         target: &'a DrafterTarget,
         context_choice: ContextChoice,
-        other: Option<&'a str>,
-        stop_at_first_automatic: bool,
+        query: DrafterQuery<'a>,
         progress: &'a InspectionProgress,
     ) -> BoxFuture<'a, Result<DrafterList, InventoryError>> {
         Box::pin(async move {
@@ -4216,9 +4083,8 @@ impl ManagedModelCandidates {
                 None if target.catalog.is_some() => Vec::new(),
                 None => self.catalog_matches(target, own.fingerprint.as_ref()).await,
             };
-            let matched = matches.first().cloned();
-            let embedded_catalog = matched.as_ref().is_some_and(|(matched, _)| {
-                matches!(
+            let embedded_catalog = matches.iter().any(|(matched, lineage)| {
+                *lineage != DrafterLineage::Fingerprint && matches!(
                     &matched.model.configuration.bundle,
                     ServableModelBundle::SpeculativeDecoding {
                         draft_source: SpeculativeDraftSource::Embedded,
@@ -4248,11 +4114,10 @@ impl ManagedModelCandidates {
                 })
             };
             // A catalog model, and a file that is exactly a catalog model's target, use only that
-            // catalog model's drafter, unless it doesn't fit or isn't faster on this machine,
+            // catalog model's drafter when it fits on this machine,
             // and their built-in heads, which serve while that drafter is not on this computer.
-            let exact_catalog = matches!(&matched, Some((_, DrafterLineage::Exact)));
-            if target.catalog.is_some() || exact_catalog {
-                let Some((matched, lineage)) = &matched else {
+            if target.catalog.is_some() || matches!(matches.as_slice(), [(_, DrafterLineage::Exact)]) {
+                let [(matched, lineage)] = matches.as_slice() else {
                     return Ok(DrafterList::default());
                 };
                 let catalog = self
@@ -4271,28 +4136,32 @@ impl ManagedModelCandidates {
                     entered: None,
                 });
             }
-            let done = |candidates: &[DrafterCandidate]| {
-                stop_at_first_automatic && candidates.iter().any(|candidate| candidate.automatic)
-            };
-            let catalog_file = matched
-                .as_ref()
-                .and_then(|(matched, _)| catalog_draft_key(&matched.model));
+            let catalog_files = matches
+                .iter()
+                .filter(|(_, lineage)| *lineage != DrafterLineage::Fingerprint)
+                .filter_map(|(matched, _)| catalog_draft_key(&matched.model))
+                .collect::<BTreeSet<_>>();
             let mut candidates = self
                 .next_to_model(
                     environment,
                     target,
                     context_choice,
                     plain,
-                    catalog_file.as_deref(),
+                    &catalog_files,
                     progress,
                 )
                 .await?;
-            // The best catalog match's drafter; when the engine rejects it, the fingerprint-matched
-            // catalog model's drafter is offered too.
+            // Every folder/repository candidate has now been assessed. A later source
+            // cannot displace an eligible one under the documented category order.
+            if matches!(query, DrafterQuery::Recommendation)
+                && candidates.iter().any(|candidate| candidate.automatic)
+            {
+                return Ok(DrafterList {
+                    candidates: in_choice_order(candidates),
+                    entered: None,
+                });
+            }
             for (matched, lineage) in &matches {
-                if done(&candidates) {
-                    break;
-                }
                 let Some(candidate) = self
                     .catalog_drafter(
                         environment,
@@ -4307,18 +4176,18 @@ impl ManagedModelCandidates {
                 else {
                     continue;
                 };
-                let bound = is_bound(&candidate.verdict);
-                candidates.push(candidate);
-                if bound {
-                    break;
+                if !candidates.iter().any(|other| other.reference == candidate.reference) {
+                    candidates.push(candidate);
                 }
             }
-            if !done(&candidates) {
-                candidates.extend(built_in());
+            if let Some(own) = built_in() {
+                // A fingerprint-only catalog suggestion cannot demote known local heads.
+                candidates.retain(|candidate| candidate.reference != own.reference);
+                candidates.push(own);
             }
             let mut candidates = in_choice_order(candidates);
             let mut entered = None;
-            if let Some(other) = other {
+            if let DrafterQuery::List(Some(other)) = query {
                 if let Some(matched_catalog) = other
                     .trim()
                     .parse::<ModelId>()
@@ -4351,7 +4220,7 @@ impl ManagedModelCandidates {
                 }
                 if entered.is_none() {
                     let mut related = target.lineage.clone();
-                    if let Some((matched, _)) = &matched {
+                    for (matched, _) in &matches {
                         related.extend(self.lineage.lineage_of(&matched.model_id).await);
                     }
                     let candidate = self
@@ -4557,7 +4426,7 @@ impl ManagedModelCandidates {
         target: &DrafterTarget,
         context_choice: ContextChoice,
         plain: &ModelAssessment,
-        catalog_file: Option<&str>,
+        catalog_files: &BTreeSet<String>,
         progress: &InspectionProgress,
     ) -> Result<Vec<DrafterCandidate>, InventoryError> {
         let outside_catalog = |snapshot: &HuggingFaceRepositorySnapshot, path: &Path| {
@@ -4566,7 +4435,7 @@ impl ManagedModelCandidates {
                 commit: snapshot.commit.clone(),
                 path: path_string(path),
             });
-            catalog_file != Some(key.as_str())
+            !catalog_files.contains(&key)
         };
         if let Some(snapshot) = &target.snapshot {
             let classified = match self
@@ -4657,7 +4526,7 @@ impl ManagedModelCandidates {
         }
         let mut pending = Vec::new();
         for folder in &target.folders {
-            let (_, classified) = self.scan_local(&folder.path, DRAFTER_SCAN_DEPTH).await;
+            let classified = self.scan_local(&folder.path, DRAFTER_SCAN_DEPTH).await?;
             pending.extend(
                 classified
                     .into_iter()
@@ -4808,7 +4677,10 @@ impl ManagedModelCandidates {
                     .into_iter()
                     .filter(|group| matches!(group.role, CandidateFileRole::Drafter { .. }))
                     .filter(|group| group.group.files.len() == 1)
-                    .min_by_key(|group| group.group.size_bytes())
+                    .min_by(|a, b| {
+                        a.group.size_bytes().cmp(&b.group.size_bytes())
+                            .then_with(|| a.group.primary().path.cmp(&b.group.primary().path))
+                    })
                     .map(|group| group.group.primary().path.clone())
                     .ok_or_else(|| {
                         InventoryError::InvalidRequest(format!("{repository} has no drafter GGUF"))
@@ -5023,12 +4895,7 @@ impl ManagedModelCandidates {
         };
         let chosen = match choice {
             DrafterChoice::None => return Ok(None),
-            DrafterChoice::Auto => self
-                .drafters(request(None))
-                .await?
-                .candidates
-                .into_iter()
-                .find(|candidate| candidate.automatic),
+            DrafterChoice::Auto => recommended(self.drafters(request(None)).await?.candidates),
             DrafterChoice::Reference { reference } => self
                 .drafters(request(drafter_input(reference)))
                 .await?
@@ -5377,8 +5244,7 @@ impl ModelCandidates for ManagedModelCandidates {
                 .drafter_list(
                     &target,
                     context_choice,
-                    other.as_deref(),
-                    false,
+                    DrafterQuery::List(other.as_deref()),
                     &InspectionProgress::silent(),
                 )
                 .await?;
@@ -5585,72 +5451,68 @@ fn bound_method(verdict: &DrafterVerdict) -> Option<SpeculativeMethod> {
     }
 }
 
-/// Outcome of comparing a target's early normalization weights against catalog
-/// models of the same shape.
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum WeightMatch {
-    /// Weights share lineage with this catalog model.
-    Matched(ModelId),
-    /// Weights were sampled and compared against catalog references of this
-    /// shape, and explicitly diverged beyond `LINEAGE_DIVERGENCE` from every
-    /// listed catalog model (for example a different generation of the same
-    /// architecture shape such as Qwen3.6-35B-A3B vs Qwen3.5-35B-A3B).
-    Rejected(BTreeSet<ModelId>),
-    /// No comparable weight sample was available for either the target or any
-    /// catalog model of its shape.
-    Unavailable,
+/// Comparable references are partitioned per model. A positive match must
+/// not erase the negative evidence for a different upstream in the same set.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct WeightMatch {
+    closest: BTreeSet<ModelId>,
+    rejected: BTreeSet<ModelId>,
 }
 
 fn evaluate_weight_match(
     sample: &WeightSample,
     references: &[(&ModelId, &WeightSample)],
 ) -> WeightMatch {
-    let mut best: Option<(f64, &ModelId)> = None;
+    let mut best = None;
+    let mut closest = BTreeSet::new();
     let mut rejected = BTreeSet::new();
     for &(model_id, reference) in references {
         let Some(divergence) = sample.divergence(reference) else {
             continue;
         };
-        if sample.shares_lineage_with(reference) {
-            if best.is_none_or(|(best_div, _)| divergence < best_div) {
-                best = Some((divergence, model_id));
-            }
-        } else {
+        if !sample.shares_lineage_with(reference) {
             rejected.insert(model_id.clone());
+            continue;
+        }
+        // Matching every observed tensor is stronger than a matching median:
+        // Pearson correlation alone is invariant to offsets and rescaling.
+        let score = (sample != reference, divergence);
+        if best.is_none_or(|value| score < value) {
+            closest.clear();
+            best = Some(score);
+        }
+        if best == Some(score) {
+            closest.insert(model_id.clone());
         }
     }
-    if let Some((_, model_id)) = best {
-        WeightMatch::Matched(model_id.clone())
-    } else if !rejected.is_empty() {
-        WeightMatch::Rejected(rejected)
-    } else {
-        WeightMatch::Unavailable
-    }
+    WeightMatch { closest, rejected }
 }
 
-fn resolve_fingerprint_match(
+fn resolve_fingerprint_matches(
     fingerprint: &ModelFingerprint,
     catalog: &[(ModelId, ModelFingerprint)],
     weight_match: &WeightMatch,
-) -> Option<ModelId> {
-    match weight_match {
-        WeightMatch::Matched(model_id) => Some(model_id.clone()),
-        WeightMatch::Rejected(rejected) => catalog
-            .iter()
-            .find(|(model_id, candidate)| {
-                !rejected.contains(model_id) && candidate == fingerprint
-            })
-            .map(|(model_id, _)| model_id.clone())
-            .or_else(|| {
-                ModelShape::of(fingerprint)
-                    .variant_of(catalog)
-                    .filter(|model_id| !rejected.contains(model_id))
-            }),
-        WeightMatch::Unavailable => catalog
-            .iter()
-            .find(|(_, candidate)| candidate == fingerprint)
-            .map(|(model_id, _)| model_id.clone())
-            .or_else(|| ModelShape::of(fingerprint).variant_of(catalog)),
+) -> BTreeSet<ModelId> {
+    if !weight_match.closest.is_empty() {
+        return weight_match.closest.clone();
+    }
+    let shape = ModelShape::of(fingerprint);
+    let mut exact = BTreeSet::new();
+    let mut similar = BTreeSet::new();
+    for (id, candidate) in catalog {
+        if weight_match.rejected.contains(id) {
+            continue;
+        }
+        if candidate == fingerprint {
+            exact.insert(id.clone());
+        } else if shape.matches(candidate) {
+            similar.insert(id.clone());
+        }
+    }
+    if exact.is_empty() {
+        similar
+    } else {
+        exact
     }
 }
 
@@ -5673,7 +5535,7 @@ fn is_bound(verdict: &DrafterVerdict) -> bool {
 /// slows decoding.
 fn known_to_work(candidate: &DrafterCandidate) -> bool {
     candidate.category != DrafterCategory::Other
-        && candidate.lineage != DrafterLineage::Fingerprint
+        && matches!(candidate.lineage, DrafterLineage::Exact | DrafterLineage::Lineage)
 }
 
 fn fits(assessment: &ModelAssessment) -> bool {
@@ -5729,15 +5591,22 @@ fn automatic_admission(
 }
 
 /// Candidates in automatic-choice order: by category (`DrafterCategory`'s order), then by method
-/// (LiLiCorr, DFlash2, DSpark, DFlash, MTP; one with no known method last), then the smaller download, and
-/// otherwise in enumeration order. The first bound candidate in this order is the recommendation.
+/// (LiLiCorr, DFlash2, DSpark, DFlash, MTP, unknown), then the smaller download,
+/// then stronger lineage. Keep every tie. Reference order supplies a repeatable
+/// representative for the first-automatic wire contract, never a performance estimate.
 fn in_choice_order(mut candidates: Vec<DrafterCandidate>) -> Vec<DrafterCandidate> {
-    candidates.sort_by_key(|candidate| {
+    let preference = |candidate: &DrafterCandidate| {
         (
             candidate.category,
             candidate.method.as_ref().map_or(usize::MAX, method_rank),
             download_bytes(candidate),
         )
+    };
+    candidates.sort_by(|left, right| {
+        preference(left)
+            .cmp(&preference(right))
+            .then_with(|| left.lineage.cmp(&right.lineage))
+            .then_with(|| left.reference.cmp(&right.reference))
     });
     candidates
 }
@@ -5807,7 +5676,7 @@ fn automatic(candidates: Vec<DrafterCandidate>) -> Vec<DrafterCandidate> {
 }
 
 fn recommended(candidates: Vec<DrafterCandidate>) -> Option<DrafterCandidate> {
-    automatic(candidates).into_iter().next()
+    candidates.into_iter().find(|candidate| candidate.automatic)
 }
 
 fn other_drafter_label(lineage: DrafterLineage) -> String {
@@ -5819,7 +5688,13 @@ fn other_drafter_label(lineage: DrafterLineage) -> String {
     }
 }
 
-/// A target's drafter candidates, and the listed reference its different drafter resolves to.
+/// A list may include a user-entered option and needs all lower-ranked sources.
+/// Recommendation-only callers may omit strictly dominated categories.
+enum DrafterQuery<'a> {
+    Recommendation,
+    List(Option<&'a str>),
+}
+
 #[derive(Default)]
 struct DrafterList {
     candidates: Vec<DrafterCandidate>,
@@ -6083,17 +5958,23 @@ fn classify_local(
     root: &Path,
     files: &[CandidateGguf],
     architectures: &RecognizedArchitectures,
-) -> Vec<ClassifiedGroup> {
+) -> Result<Vec<ClassifiedGroup>, InventoryError> {
     group_ggufs(files)
         .into_iter()
-        .filter_map(|group| {
-            let (gguf, classification) = store
-                .classify_local_gguf(&root.join(&group.primary().path), architectures)
-                .ok()?;
+        .map(|group| {
+            let path = root.join(&group.primary().path);
+            let (gguf, classification) = match store.classify_local_gguf(&path, architectures) {
+                Ok(classified) => classified,
+                Err(InventoryError::Integrity(detail)) => {
+                    tracing::warn!(path = %path.display(), %detail, "unreadable local GGUF");
+                    return Ok(unreadable_group(group, detail));
+                }
+                Err(error) => return Err(error),
+            };
             let local_digest =
                 local_digest(store, group.files.iter().map(|file| root.join(&file.path)));
             let inspection = gguf.inspection;
-            Some(ClassifiedGroup {
+            Ok(ClassifiedGroup {
                 role: classification.role,
                 quantization: classification.quantization,
                 embedded_mtp: classification.embedded_mtp,
@@ -6140,17 +6021,13 @@ fn header_digest(store: &ManagedModelStore, path: &Path) -> Option<String> {
 
 /// GGUF files under `root`, named by the paths the user sees: a symlinked file (a Hugging Face
 /// cache snapshot entry, or any link) is listed under its own name and read through the link.
-fn scan_ggufs(root: &Path, depth: usize) -> Vec<CandidateGguf> {
+fn scan_ggufs(root: &Path, depth: usize) -> Result<Vec<CandidateGguf>, InventoryError> {
     let mut found = Vec::new();
     let mut pending = vec![(root.to_path_buf(), 0_usize)];
     while let Some((directory, level)) = pending.pop() {
-        let Ok(entries) = std::fs::read_dir(&directory) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            if found.len() >= MAX_LOCAL_SCAN_FILES {
-                return found;
-            }
+        let failed = |error| InventoryError::Io(format!("{}: {error}", directory.display()));
+        for entry in std::fs::read_dir(&directory).map_err(failed)? {
+            let entry = entry.map_err(failed)?;
             let name = entry.file_name();
             let Some(name) = name.to_str() else {
                 continue;
@@ -6158,27 +6035,28 @@ fn scan_ggufs(root: &Path, depth: usize) -> Vec<CandidateGguf> {
             if name.starts_with('.') {
                 continue;
             }
-            let Ok(file_type) = entry.file_type() else {
-                continue;
-            };
+            let file_type = entry.file_type().map_err(failed)?;
             let path = entry.path();
             if file_type.is_dir() && level + 1 < depth {
                 pending.push((path, level + 1));
             } else if (file_type.is_file() || file_type.is_symlink())
                 && name.to_ascii_lowercase().ends_with(".gguf")
-                && let Ok(metadata) = std::fs::metadata(&path)
-                && metadata.is_file()
-                && let Ok(relative) = path.strip_prefix(root)
             {
+                let metadata = match std::fs::metadata(&path) {
+                    Ok(metadata) if metadata.is_file() => metadata,
+                    Ok(_) => continue,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(error) => return Err(InventoryError::Io(format!("{}: {error}", path.display()))),
+                };
                 found.push(CandidateGguf {
-                    path: relative.to_path_buf(),
+                    path: path.strip_prefix(root).expect("entry below scan root").to_path_buf(),
                     size_bytes: metadata.len(),
                 });
             }
         }
     }
     found.sort_by(|left, right| left.path.cmp(&right.path));
-    found
+    Ok(found)
 }
 
 /// The projector a vision target uses: the only one, or the smallest of several.
@@ -6551,17 +6429,14 @@ fn preview_headers(prepared: &magnitude_service_models::PreparedPreview) -> BTre
         .collect()
 }
 
-/// Versions with their verdicts. The recommended version is the largest fitting Q4_K-class
-/// version, else the largest fitting version.
+/// Versions with their verdicts. A tie leaves every alternative visible.
 /// `projector_bytes` is the projector a download adds, or `None` for local files used in place.
 fn candidate_versions(
     versions: Vec<AssessedVersion<'_>>,
     projector_bytes: Option<u64>,
 ) -> Vec<CandidateVersion> {
     let recommended = recommended_version(
-        versions
-            .iter()
-            .map(|version| (version.group, version.assessment.as_ref())),
+        versions.iter().map(|version| version.assessment.as_ref().map(|a| &a.profile)),
     );
     let labels = distinct_labels(
         &versions
@@ -6593,156 +6468,41 @@ fn candidate_versions(
         .collect()
 }
 
-/// The recommended version, by the rule the catalog's recommendations follow: among the fitting
-/// versions, those served at a working context first (see [`WORKING_CONTEXT`]); of those, the
-/// largest that decodes at [`TARGET_TOKENS_PER_SECOND`] in a long conversation, one held whole in
-/// memory before one streamed, else the largest within [`NEAR_FASTEST`] of the fastest: a 1-bit
-/// file a few percent faster than a 4-bit one is no better choice. A Q8 served at 32K is a worse coding model than a
-/// Q6 served at 128K, and a quant held in memory that keeps up beats a larger one streamed.
-/// Full-precision files are references, recommended only when a repository holds nothing else.
-/// Before this machine's speed measurements exist, Q4_K-class versions, then the largest.
+/// Preserve the service preference for longer contexts and resident weights.
+/// Speed can resolve a tie only at the same served depth with complete evidence.
+/// A singleton response cannot convey co-minima, so leave them unselected.
 fn recommended_version<'a>(
-    versions: impl Iterator<Item = (&'a ClassifiedGroup, Option<&'a CachedModelAssessment>)>,
+    versions: impl Iterator<Item = Option<&'a ModelAssessment>>,
 ) -> Option<usize> {
-    let fitting = versions
-        .enumerate()
-        .filter_map(|(index, (group, assessment))| match assessment.map(|assessment| &assessment.profile) {
-            Some(ModelAssessment::Fits { profile, served, residency, .. }) => Some((
-                index,
-                group,
-                working_context(profile, served),
-                comparison_speed(served, residency),
-                matches!(residency, ModelResidency::Resident { .. }),
-            )),
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    let working = fitting.iter().any(|candidate| candidate.2);
-    let quantized = fitting.iter().any(|candidate| !full_precision(candidate.1));
-    let pool = fitting
-        .into_iter()
-        .filter(|candidate| (candidate.2 || !working) && (!full_precision(candidate.1) || !quantized))
-        .collect::<Vec<_>>();
-    if pool.iter().all(|candidate| candidate.3.is_none()) {
-        return pool
-            .iter()
-            .max_by_key(|candidate| {
-                (
-                    candidate.1.quantization.as_deref().is_some_and(is_q4_k_class),
-                    candidate.1.group.size_bytes(),
-                )
-            })
-            .map(|candidate| candidate.0);
+    let mut fitting = Vec::new();
+    for (index, assessment) in versions.enumerate() {
+        if let ModelAssessment::Fits { served, residency, .. } = assessment? {
+            let resident = matches!(residency, ModelResidency::Resident { .. });
+            let speed = comparison_speed(served.context_length, residency);
+            fitting.push((index, (served.context_length, resident), speed));
+        }
     }
-    let fastest = pool
-        .iter()
-        .filter_map(|candidate| candidate.3)
-        .fold(0.0, f64::max);
-    let keeps_up = |speed: f64| speed >= TARGET_TOKENS_PER_SECOND;
-    let near_fastest = |speed: f64| speed >= fastest * NEAR_FASTEST;
-    pool.iter()
-        .filter(|candidate| candidate.3.is_some_and(keeps_up))
-        .max_by_key(|candidate| (candidate.4, candidate.1.group.size_bytes()))
-        .or_else(|| {
-            pool.iter()
-                .filter(|candidate| candidate.3.is_some_and(near_fastest))
-                .max_by_key(|candidate| (candidate.4, candidate.1.group.size_bytes()))
-        })
-        .map(|candidate| candidate.0)
-}
-
-/// Whether a version label names unquantized floats: 16 or 32 bits.
-fn is_full_precision_label(label: &str) -> bool {
-    let label = label.to_ascii_uppercase();
-    ["BF16", "F16", "FP16", "F32", "FP32"]
-        .iter()
-        .any(|kind| label == *kind || label.ends_with(&format!("-{kind}")))
-}
-
-/// Whether a version's weights are unquantized floats: 16 or 32 bits.
-fn full_precision(group: &ClassifiedGroup) -> bool {
-    is_full_precision_label(&version_label(
-        &group.group.primary().path,
-        group.quantization.as_deref(),
-    ))
-}
-
-/// Whether a GGUF's filename labels it as unquantized floats, used only to order search reads
-/// after quantized candidates; headers still decide every version's classification and verdict.
-fn full_precision_name(path: &Path) -> bool {
-    is_full_precision_label(&version_label(path, None))
-}
-
-/// Whether `reason` holds for every quantization of a model (architecture, tensor layout,
-/// metadata, tokenizer, chat template, backend) rather than a single file's weight types or
-/// corruption.
-fn is_model_wide_refusal(
-    reason: &magnitude_service_contracts::models::UnsupportedReason,
-) -> bool {
-    use magnitude_service_contracts::models::{KnownUnsupportedReason, UnsupportedReason};
-    match reason {
-        UnsupportedReason::Known(known) => match known {
-            KnownUnsupportedReason::Architecture { .. }
-            | KnownUnsupportedReason::RopeScaling { .. }
-            | KnownUnsupportedReason::UnrecognizedTensor { .. }
-            | KnownUnsupportedReason::UnrecognizedMetadata { .. }
-            | KnownUnsupportedReason::MissingMetadata { .. }
-            | KnownUnsupportedReason::Tokenizer { .. }
-            | KnownUnsupportedReason::ChatTemplate
-            | KnownUnsupportedReason::Backend { .. }
-            | KnownUnsupportedReason::TiedOutputHead
-            | KnownUnsupportedReason::DraftArchitecture { .. } => true,
-            KnownUnsupportedReason::WeightTypes { .. }
-            | KnownUnsupportedReason::KernelDomain { .. }
-            | KnownUnsupportedReason::TargetMismatch { .. }
-            | KnownUnsupportedReason::Unreadable
-            | KnownUnsupportedReason::UnsupportedFormat => false,
-        },
-        UnsupportedReason::Unrecognized(_) => false,
+    let best = fitting.iter().map(|entry| entry.1).max()?;
+    fitting.retain(|entry| entry.1 == best);
+    if fitting.len() > 1 && fitting.iter().all(|entry| entry.2.is_some()) {
+        let fastest = fitting.iter().filter_map(|entry| entry.2).max_by(f64::total_cmp);
+        fitting.retain(|entry| entry.2 == fastest);
+    }
+    match fitting.as_slice() {
+        [(index, ..)] => Some(*index),
+        _ => None,
     }
 }
 
-/// Whether `assessment` is a model-wide header refusal rather than a per-quant weight or file
-/// failure.
-fn is_model_wide_unsupported(assessment: &ModelAssessment) -> bool {
-    matches!(
-        assessment,
-        ModelAssessment::Unsupported { reasons, .. }
-            if reasons.iter().any(is_model_wide_refusal)
-    )
-}
-
-/// The decode speed recommendations compare: the estimate at the depth nearest
-/// [`COMPARISON_CONTEXT_TOKENS`], or the served context when that is shorter.
-fn comparison_speed(served: &ServingProfile, residency: &ModelResidency) -> Option<f64> {
+fn comparison_speed(depth: u32, residency: &ModelResidency) -> Option<f64> {
     let (ModelResidency::Resident { performance } | ModelResidency::Streamed { performance, .. }) =
         residency;
     let ModelPerformance::Estimated { samples } = performance else {
         return None;
     };
-    let depth = served.context_length.min(COMPARISON_CONTEXT_TOKENS);
-    samples
-        .iter()
-        .min_by_key(|sample| sample.context_tokens.abs_diff(depth))
-        .map(|sample| sample.estimated_tokens_per_second)
-}
-
-/// The decode speed a recommended version should reach: a long agent conversation stays
-/// responsive. The catalog's recommendations hold the same target.
-const TARGET_TOKENS_PER_SECOND: f64 = 10.0;
-/// The depth decode speeds are compared at: a long agent conversation.
-const COMPARISON_CONTEXT_TOKENS: u32 = 50_000;
-/// The share of the fastest version's speed within which versions decode alike, so the largest of
-/// them is recommended when none reaches [`TARGET_TOKENS_PER_SECOND`]. The catalog's
-/// recommendations hold the same share.
-const NEAR_FASTEST: f64 = 0.9;
-
-/// The context a version should be served at to be recommended over one that fits only a smaller
-/// context: 64K, or the model's whole context when it is trained for less.
-const WORKING_CONTEXT: u32 = 65_536;
-
-fn working_context(profile: &ServingProfile, served: &ServingProfile) -> bool {
-    served.context_length >= profile.context_length.min(WORKING_CONTEXT)
+    let mut matches = samples.iter().filter(|sample| sample.context_tokens == depth);
+    let speed = matches.next()?.estimated_tokens_per_second;
+    (matches.next().is_none() && speed.is_finite() && speed > 0.0).then_some(speed)
 }
 
 fn stem_without_shard(path: &Path) -> String {
@@ -6976,91 +6736,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_recommended_version_is_served_at_a_working_context_first() {
-        let group = |name: &str, quantization: &str, size_bytes: u64| ClassifiedGroup {
-            group: GgufGroup {
-                files: vec![CandidateGguf {
-                    path: PathBuf::from(name),
-                    size_bytes,
-                }],
-            },
-            role: CandidateFileRole::Target { architecture: None },
-            header_digest: String::new(),
-            local_digest: None,
-            local_id: None,
-            quantization: Some(quantization.to_owned()),
-            embedded_mtp: false,
-            base_repositories: BTreeSet::new(),
-            unreadable: None,
+    fn recommended_version_compares_only_equivalent_evidence() {
+        let fits = |depth| test_fit_assessment(depth, ModelPerformance::Pending, DrafterVerdict::None);
+        let a = fits(32_768);
+        let b = fits(65_536);
+        assert_eq!(recommended_version([Some(&b), Some(&a)].into_iter()), Some(0));
+        assert_eq!(recommended_version([Some(&a), Some(&b)].into_iter()), Some(1));
+        assert_eq!(recommended_version([Some(&b), Some(&b)].into_iter()), None);
+        assert_eq!(recommended_version([Some(&b), None].into_iter()), None);
+        let refused = ModelAssessment::Unsupported {
+            profile: None,
+            reasons: vec![magnitude_service_contracts::models::UnsupportedReason::Known(
+                magnitude_service_contracts::models::KnownUnsupportedReason::TiedOutputHead,
+            )],
+            detail: String::new(),
         };
-        let fits = |ceiling: u32, served: u32| CachedModelAssessment {
-            capabilities: serde_json::from_value(serde_json::json!({
-                "vision": false, "tools": false, "structuredOutput": false,
-                "reasoning": { "supported": false, "efforts": [] },
-            }))
-            .unwrap(),
-            template_fingerprint: String::new(),
-            fingerprint: None,
-            profile: ModelAssessment::Fits {
-                profile: ServingProfile {
-                    context_length: ceiling,
-                },
-                served: ServingProfile {
-                    context_length: served,
-                },
-                assessment_id: magnitude_service_contracts::models::ModelAssessmentId(String::new()),
-                memory: Vec::new(),
-                memory_breakdown: magnitude_service_contracts::models::MemoryBreakdown {
-                    weights_bytes: 0,
-                    context_bytes: 0,
-                    overhead_bytes: 0,
-                },
-                placement: magnitude_service_contracts::models::ModelPlacement {
-                    device_bytes: 0,
-                    host_bytes: 0,
-                    disk_bytes: 0,
-                    lookup_disk_bytes: 0,
-                    mesh: None,
-                },
-                residency: magnitude_service_contracts::models::ModelResidency::Resident {
-                    performance: magnitude_service_contracts::models::ModelPerformance::Pending,
-                },
-                projector: magnitude_service_contracts::models::ProjectorVerdict::None,
-                drafter: magnitude_service_contracts::models::DrafterVerdict::None,
-            },
+        let initial = std::iter::repeat_n(Some(&refused), SEARCH_RECOMMENDATION_BATCH);
+        assert_eq!(recommended_version(initial.chain([Some(&b)])), Some(SEARCH_RECOMMENDATION_BATCH));
+        let priced = |samples: &[(u32, f64)]| {
+            test_fit_assessment(40_960, estimated(samples), DrafterVerdict::None)
         };
-        let versions = [
-            group("q8.gguf", "Q8_0", 30),
-            group("q6.gguf", "Q6_K", 22),
-            group("q4.gguf", "Q4_K_M", 16),
-        ];
-        let pick = |assessments: [CachedModelAssessment; 3]| {
-            recommended_version(versions.iter().zip(assessments.iter().map(Some)))
+        let pick_speed = |samples: &[(u32, f64)]| {
+            let cases = [priced(&[(40_960, 100.0)]), priced(&[(40_960, 120.0)]), priced(samples)];
+            recommended_version(cases.iter().map(Some))
         };
-        // Every version at 256K: the Q4_K-class one.
-        assert_eq!(
-            pick([fits(262_144, 262_144), fits(262_144, 262_144), fits(262_144, 262_144)]),
-            Some(2)
-        );
-        // The Q4 and Q6 reach 64K, the Q8 only 32K: the largest at 64K or more.
-        assert_eq!(
-            pick([fits(262_144, 32_768), fits(262_144, 65_536), fits(262_144, 131_072)]),
-            Some(2)
-        );
-        assert_eq!(
-            pick([fits(262_144, 32_768), fits(262_144, 65_536), fits(262_144, 32_768)]),
-            Some(1)
-        );
-        // None reaches 64K: the Q4_K-class one at 32K.
-        assert_eq!(
-            pick([fits(262_144, 32_768), fits(262_144, 32_768), fits(262_144, 32_768)]),
-            Some(2)
-        );
-        // A model trained for 40K works at its whole context.
-        assert_eq!(
-            pick([fits(40_960, 40_960), fits(40_960, 32_768), fits(40_960, 32_768)]),
-            Some(0)
-        );
+        assert_eq!(pick_speed(&[(40_960, 99.0)]), Some(1));
+        assert_eq!(pick_speed(&[(40_960, 120.0)]), None);
+        assert_eq!(pick_speed(&[(40_959, 99.0)]), None);
+        assert_eq!(pick_speed(&[(40_960, f64::NAN)]), None);
+        assert_eq!(pick_speed(&[(40_960, 99.0), (40_960, 45.0)]), None);
     }
 
     fn minimal_gguf() -> Vec<u8> {
@@ -7453,6 +7157,9 @@ mod tests {
             candidate(DrafterCategory::Other, Some(Mtp), 1, "entered"),
         ]);
         assert_eq!(recommended(ordered.clone()), None);
+        let mut entered_catalog = candidate(DrafterCategory::CuratedDrafter, Some(Mtp), 1, "entered");
+        entered_catalog.lineage = DrafterLineage::None;
+        assert!(!known_to_work(&entered_catalog));
         let with_heads = in_choice_order(
             ordered
                 .into_iter()
@@ -7472,6 +7179,35 @@ mod tests {
             here,
         ]);
         assert_eq!(names(&ordered), ["here", "remote"]);
+    }
+
+    #[test]
+    fn equal_drafter_choices_are_retained_independent_of_discovery_order() {
+        let make = |name| {
+            candidate(DrafterCategory::NextToModel, Some(SpeculativeMethod::DFlash), 7, name)
+        };
+        for pair in [vec![make("a"), make("b")], vec![make("b"), make("a")]] {
+            let ordered = in_choice_order(pair);
+            assert_eq!(names(&ordered), ["a", "b"]);
+            assert!(ordered.iter().all(|candidate| candidate.automatic));
+            assert_eq!(recommended(ordered).unwrap().name, "a");
+        }
+    }
+
+    #[test]
+    fn local_discovery_visits_the_entire_requested_depth_before_returning() {
+        let root = tempfile::tempdir().unwrap();
+        let child = root.path().join("nested");
+        std::fs::create_dir(&child).unwrap();
+        for i in (0..513).rev() {
+            std::fs::File::create(root.path().join(format!("{i:03}.gguf"))).unwrap();
+        }
+        std::fs::File::create(child.join("model.gguf")).unwrap();
+        assert!(matches!(scan_ggufs(&root.path().join("missing"), 1), Err(InventoryError::Io(_))));
+        let files = scan_ggufs(root.path(), DRAFTER_SCAN_DEPTH).unwrap();
+        assert_eq!(files.len(), 513);
+        assert!(files.windows(2).all(|pair| pair[0].path < pair[1].path));
+        assert_eq!(scan_ggufs(root.path(), MAX_LOCAL_SCAN_DEPTH).unwrap().len(), 514);
     }
 
     #[test]
@@ -7662,7 +7398,7 @@ mod tests {
     /// Regression test (GitHub #269): when both target and catalog reference
     /// have `WeightSample`s and `weight_match` explicitly rejects lineage
     /// (`divergence > LINEAGE_DIVERGENCE`, e.g. Qwen3.6-35B-A3B vs
-    /// Qwen3.5-35B-A3B), `resolve_fingerprint_match` must NOT fall back to
+    /// Qwen3.5-35B-A3B), `resolve_fingerprint_matches` must NOT fall back to
     /// shape-only `ModelShape::variant_of` (or an identical-shape/tokenizer
     /// fingerprint) to offer a cross-generation drafter.
     #[test]
@@ -7717,71 +7453,39 @@ mod tests {
         assert!(same_lineage.shares_lineage_with(&ref_sample));
 
         let rejected = evaluate_weight_match(&other_generation, &[(&qwen35, &ref_sample)]);
-        assert_eq!(rejected, WeightMatch::Rejected(BTreeSet::from([qwen35.clone()])));
+        assert_eq!(rejected.rejected, BTreeSet::from([qwen35.clone()]));
 
-        // Neither exact fingerprint nor shape-only variant_of falls back to the rejected model.
+        for fp in [&qwen35_fp, &qwen36_different_tok] {
+            assert!(resolve_fingerprint_matches(fp, &catalog, &rejected).is_empty());
+        }
+        let one = BTreeSet::from([qwen35.clone()]);
         assert_eq!(
-            resolve_fingerprint_match(&qwen35_fp, &catalog, &rejected),
-            None
+            resolve_fingerprint_matches(&qwen36_different_tok, &catalog, &WeightMatch::default()),
+            one
         );
-        assert_eq!(
-            resolve_fingerprint_match(&qwen36_different_tok, &catalog, &rejected),
-            None
-        );
-
-        // When no weight comparison was possible, shape-only variant_of still matches.
-        assert_eq!(
-            resolve_fingerprint_match(&qwen36_different_tok, &catalog, &WeightMatch::Unavailable),
-            Some(qwen35.clone())
-        );
-
-        // When weights share lineage, it matches directly.
         let matched = evaluate_weight_match(&same_lineage, &[(&qwen35, &ref_sample)]);
-        assert_eq!(matched, WeightMatch::Matched(qwen35.clone()));
-        assert_eq!(
-            resolve_fingerprint_match(&qwen36_different_tok, &catalog, &matched),
-            Some(qwen35)
-        );
-    }
+        assert_eq!(matched.closest, one);
+        assert_eq!(resolve_fingerprint_matches(&qwen36_different_tok, &catalog, &matched), one);
 
-    #[test]
-    fn full_precision_name_orders_quantized_files_before_reference_floats() {
-        assert!(full_precision_name(Path::new("BF16/model-BF16-00001-of-00002.gguf")));
-        assert!(full_precision_name(Path::new("model-f16.gguf")));
-        assert!(full_precision_name(Path::new("model-FP32.gguf")));
-        assert!(!full_precision_name(Path::new("model-Q8_0.gguf")));
-        assert!(!full_precision_name(Path::new("model-UD-Q4_K_XL.gguf")));
-    }
-
-    #[test]
-    fn model_wide_unsupported_distinguishes_header_refusals_from_weight_types() {
-        use magnitude_service_contracts::models::{
-            KnownUnsupportedReason, UnsupportedReason, WeightTypeCount,
-        };
-        let unsupported = |reason: KnownUnsupportedReason| ModelAssessment::Unsupported {
-            profile: None,
-            reasons: vec![UnsupportedReason::Known(reason)],
-            detail: String::new(),
-        };
-        assert!(is_model_wide_unsupported(&unsupported(
-            KnownUnsupportedReason::TiedOutputHead
-        )));
-        assert!(is_model_wide_unsupported(&unsupported(
-            KnownUnsupportedReason::UnrecognizedTensor {
-                name: "rope_freqs.weight".to_owned(),
+        let peer: ModelId = "hf:owner/peer/peer.gguf".parse().expect("model ID");
+        let both = BTreeSet::from([qwen35.clone(), peer.clone()]);
+        let scaled = sample_from(0.0001, 2.3);
+        assert!(same_lineage.shares_lineage_with(&scaled));
+        let ranked = evaluate_weight_match(&same_lineage, &[(&peer, &scaled), (&qwen35, &ref_sample)]);
+        assert_eq!(ranked.closest, one);
+        for (a, b) in [(&peer, &qwen35), (&qwen35, &peer)] {
+            let tied = evaluate_weight_match(&same_lineage, &[(a, &ref_sample), (b, &ref_sample)]);
+            assert_eq!(tied.closest, both);
+            let mixed = evaluate_weight_match(&same_lineage, &[(a, &ref_sample), (b, &other_generation)]);
+            assert_eq!(mixed.closest, BTreeSet::from([a.clone()]));
+            assert_eq!(mixed.rejected, BTreeSet::from([b.clone()]));
+            let catalog = [(a.clone(), qwen35_fp.clone()), (b.clone(), qwen35_fp.clone())];
+            for fp in [&qwen35_fp, &qwen36_different_tok] {
+                assert_eq!(resolve_fingerprint_matches(fp, &catalog, &tied), both);
+                assert_eq!(resolve_fingerprint_matches(fp, &catalog, &WeightMatch::default()), both);
+                assert_eq!(resolve_fingerprint_matches(fp, &catalog, &rejected), BTreeSet::from([peer.clone()]));
             }
-        )));
-        assert!(!is_model_wide_unsupported(&unsupported(
-            KnownUnsupportedReason::WeightTypes {
-                types: vec![WeightTypeCount {
-                    ggml_type: "IQ1_M".to_owned(),
-                    tensor_count: 1,
-                }],
-            }
-        )));
-        assert!(!is_model_wide_unsupported(&unsupported(
-            KnownUnsupportedReason::Unreadable
-        )));
+        }
     }
 
     fn test_fit_assessment(
@@ -8056,7 +7760,6 @@ mod tests {
                             lookup_disk_bytes: 0,
                         },
                         bank: None,
-                        short_context_resident: false,
                     },
                     residency: EngineResidency::Resident { performance },
                 },

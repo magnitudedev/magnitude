@@ -724,8 +724,8 @@ pub(crate) fn tight_fit_from_execution(execution: Option<ModelExecution>) -> Opt
         samples
             .iter()
             .find(|sample| sample.context_tokens == fit.fit_context_tokens)
-            .or_else(|| samples.last())
             .map(|sample| sample.tokens_per_second)
+            .filter(|speed| speed.is_finite() && *speed > 0.0)
     });
     Some(TightFitContext {
         tokens: fit.fit_context_tokens,
@@ -1134,7 +1134,7 @@ pub(crate) fn map_model_placement(
         disk_bytes: placement.disk_bytes,
         lookup_disk_bytes: placement.lookup_disk_bytes,
         mesh: mesh.map(|m| magnitude_service_contracts::models::ModelMeshPlacement {
-            gpu_count: u32::try_from(m.gpu_count).unwrap_or(1),
+            gpu_count: u32::try_from(m.gpu_count).expect("mesh GPU count exceeds contract width"),
             devices: m
                 .devices
                 .iter()

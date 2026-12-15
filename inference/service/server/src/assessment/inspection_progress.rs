@@ -77,7 +77,7 @@ impl InspectionProgress {
         });
     }
 
-    /// Checking the drafters of the version at `index`, the one the inspection recommends.
+    /// Checking the drafters of the version at `index`.
     pub(super) fn checking_drafters(&self, index: usize) {
         self.update(|state| {
             let version = state

@@ -270,10 +270,17 @@ impl ModelInstances {
         }
     }
 
-    /// Stop the residency actor task (called only once verified idle).
-    pub fn shutdown(&self) {
-        if let Some(task) = self.actor_task.lock().expect("residency actor lock poisoned").take() {
-            task.abort();
+    /// Gracefully shut down the residency actor: close admission, abort
+    /// in-flight loads, stop and reap any active worker, and await actor exit.
+    pub async fn shutdown(&self) {
+        self.residency.shutdown();
+        let task = self
+            .actor_task
+            .lock()
+            .expect("residency actor lock poisoned")
+            .take();
+        if let Some(task) = task {
+            task.ended().await;
         }
     }
 
@@ -1703,7 +1710,7 @@ impl EngineResidency {
                             // If a Whole load hits InsufficientMemory (e.g. an external process
                             // took RAM mid-load), re-preview once against fresh live status for
                             // a streamable model and run `load_prepared` in `PlanForm::Streamed`
-                            // so the streamed form is tuned, never served with ServeDefaults.
+                            // so the streamed form has its own preparation marker.
                             if initial_form == magnitude_executor::PlanForm::Whole
                                 && matches!(loaded, Err(LoadError::InsufficientMemory { .. }))
                                 && spawn_failure.borrow().is_none()
@@ -1737,9 +1744,9 @@ impl EngineResidency {
                                     match prepared {
                                         Preparation::Incomplete(error) => tracing::warn!(
                                             %error,
-                                            "kernel preparation did not finish; the load serves \
-                                             canonical defaults for the units without a tuning record"
+                                            "preparation failed, compiling during load"
                                         ),
+                                        Preparation::Deferred => tracing::info!("preparation deferred, compiling during load"),
                                         Preparation::Unneeded
                                         | Preparation::Prepared
                                         | Preparation::Unshared => {

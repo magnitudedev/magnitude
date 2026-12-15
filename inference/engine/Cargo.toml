@@ -19,7 +19,6 @@ magnitude-batching = { path = "batching" }
 magnitude-family-contracts = { path = "families/contracts" }
 magnitude-cost-model = { path = "cost-model" }
 magnitude-executor = { path = "executor" }
-magnitude-kernels-bundle.workspace = true
 magnitude-family-registry = { path = "families/registry" }
 magnitude-family-qwen35 = { path = "families/qwen35" }
 magnitude-family-qwen4exp = { path = "families/qwen4exp" }
@@ -32,7 +31,6 @@ postcard.workspace = true
 sha2 = "=0.11.0"
 tokio = { version = "=1.53.0", features = ["rt", "sync", "macros", "time"] }
 seismic.workspace = true
-seismic-collectives.workspace = true
 seismic-io.workspace = true
 seismic-threads.workspace = true
 opentelemetry = "0.33.0"
@@ -78,9 +76,6 @@ proc-macro2 = "=1.0.107"
 libc = "=0.2.189"
 
 [features]
-# Development-only: lets `magnitude-harness` survey every admissible tuning
-# configuration (`--tuning-survey DIR`) for replaying the search.
-tuning-survey = ["magnitude-executor/tuning-survey"]
 # Development-only: the expert directory's routing replay, which
 # `magnitude-harness` prices its bars by.
 expert-routing = ["magnitude-executor/expert-routing"]

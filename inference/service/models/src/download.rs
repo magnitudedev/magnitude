@@ -1,4 +1,6 @@
+use std::collections::VecDeque;
 use std::fs::File;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -16,6 +18,8 @@ use magnitude_service_contracts::{
     Integrity, InventoryError, InventoryModel, InventoryProperties, ModelAvailability,
     ModelComponent, ModelDownloadEvent, ModelLocation, ModelSource,
 };
+use reqwest::StatusCode;
+use reqwest::header::{AUTHORIZATION, CONTENT_RANGE, RANGE, RETRY_AFTER};
 use seismic_io::Privacy;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -35,7 +39,17 @@ use crate::validation::ValidatedDownloadPackage;
 
 const MAX_ATTEMPTS: usize = 5;
 const INTEGRITY_CHECKPOINT_INTERVAL: u64 = 256 * 1024 * 1024;
-const MAX_INTEGRITY_RECORD_BYTES: u64 = 4 * 1024;
+const MAX_INTEGRITY_RECORD_BYTES: u64 = 64 * 1024;
+/// Default byte range size for parallel chunked downloads of large components.
+const PARALLEL_CHUNK_BYTES: u64 = 16 * 1024 * 1024;
+/// Maximum concurrent HTTP/1.1 range streams per component download.
+const MAX_PARALLEL_STREAMS: usize = 12;
+/// Per-worker write coalescing buffer flushed via positional writes (`pwrite` / `seek_write`).
+const CHUNK_WRITE_BUFFER_BYTES: usize = 1024 * 1024;
+/// Upper bound on server-supplied `Retry-After` delays.
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
+/// Default base delay for exponential retry backoff.
+const RETRY_BASE_DELAY: Duration = Duration::from_secs(1);
 /// Longest a source request may go without delivering bytes before the attempt is abandoned as a
 /// retryable network interruption.
 const SOURCE_STALL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -243,6 +257,7 @@ impl DownloadOperation {
 /// Bounds every wait on the model source. Cancellation ends a wait immediately, so a stalled
 /// request or a retry backoff never delays settling a cancelled operation, and a wait that
 /// receives nothing for `stall_timeout` becomes a retryable network interruption.
+#[derive(Clone)]
 struct TransferControl {
     cancelled: watch::Sender<bool>,
     stall_timeout: Duration,
@@ -283,6 +298,40 @@ impl TransferControl {
         tokio::select! {
             biased;
             () = self.cancellation() => Err(cancelled_error()),
+            () = tokio::time::sleep(delay) => Ok(()),
+        }
+    }
+
+    async fn source_wait_or_abort<T>(
+        &self,
+        abort: &mut watch::Receiver<bool>,
+        future: impl Future<Output = T>,
+    ) -> Result<T, DownloadError> {
+        if *abort.borrow() {
+            return Err(cancelled_error());
+        }
+        tokio::select! {
+            biased;
+            () = self.cancellation() => Err(cancelled_error()),
+            _ = abort.wait_for(|aborted| *aborted) => Err(cancelled_error()),
+            result = tokio::time::timeout(self.stall_timeout, future) => {
+                result.map_err(|_| source_stalled(self.stall_timeout))
+            }
+        }
+    }
+
+    async fn backoff_or_abort(
+        &self,
+        abort: &mut watch::Receiver<bool>,
+        delay: Duration,
+    ) -> Result<(), DownloadError> {
+        if *abort.borrow() {
+            return Err(cancelled_error());
+        }
+        tokio::select! {
+            biased;
+            () = self.cancellation() => Err(cancelled_error()),
+            _ = abort.wait_for(|aborted| *aborted) => Err(cancelled_error()),
             () = tokio::time::sleep(delay) => Ok(()),
         }
     }
@@ -334,6 +383,172 @@ struct DownloadIntegrityRecord {
     expected_size: u64,
     completed_bytes: u64,
     sha256_state: Option<Vec<u8>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    chunks: Option<ChunkCheckpoint>,
+}
+
+/// Durable chunk-completion bitmap for a parallel range download whose partial file is sized to
+/// `expected_size`. Every set bit corresponds to a chunk whose bytes were synced to disk before
+/// this record was published.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChunkCheckpoint {
+    chunk_size: u64,
+    /// Lowercase hex-encoded LSB-first bitset of durably written chunks.
+    completed_bitmap: String,
+}
+
+#[derive(Clone, Debug)]
+struct ChunkedDownloadState {
+    total_size: u64,
+    chunk_size: u64,
+    chunk_count: usize,
+    completed: Vec<u8>,
+    completed_bytes: u64,
+    checkpointed_bytes: u64,
+}
+
+enum PartialState {
+    /// Sequential prefix `[0..integrity.bytes)` with an incremental SHA-256 state.
+    Sequential(DownloadIntegrity),
+    /// Pre-sized file of length `expected_size` with a durable chunk-completion bitmap.
+    Chunked(ChunkedDownloadState),
+}
+
+impl ChunkedDownloadState {
+    fn new(total_size: u64, chunk_size: u64) -> Option<Self> {
+        if chunk_size == 0 || total_size <= chunk_size {
+            return None;
+        }
+        let chunk_count = usize::try_from(total_size.div_ceil(chunk_size)).ok()?;
+        Some(Self {
+            total_size,
+            chunk_size,
+            chunk_count,
+            completed: vec![0_u8; chunk_count.div_ceil(8)],
+            completed_bytes: 0,
+            checkpointed_bytes: 0,
+        })
+    }
+
+    fn restore(
+        total_size: u64,
+        checkpoint: &ChunkCheckpoint,
+        recorded_completed_bytes: u64,
+    ) -> Option<Self> {
+        if checkpoint.chunk_size == 0 || total_size <= checkpoint.chunk_size {
+            return None;
+        }
+        let chunk_count = usize::try_from(total_size.div_ceil(checkpoint.chunk_size)).ok()?;
+        let expected_bitmap_bytes = chunk_count.div_ceil(8);
+        let completed = decode_hex_exact(&checkpoint.completed_bitmap, expected_bitmap_bytes)?;
+        let trailing_bits = chunk_count % 8;
+        if trailing_bits != 0 {
+            let last = *completed.last()?;
+            if (last >> trailing_bits) != 0 {
+                return None;
+            }
+        }
+        let mut state = Self {
+            total_size,
+            chunk_size: checkpoint.chunk_size,
+            chunk_count,
+            completed,
+            completed_bytes: 0,
+            checkpointed_bytes: 0,
+        };
+        let mut summed = 0_u64;
+        for index in 0..chunk_count {
+            if state.is_complete(index) {
+                let range = state.chunk_range(index);
+                summed = summed.checked_add(range.end - range.start)?;
+            }
+        }
+        if summed != recorded_completed_bytes {
+            return None;
+        }
+        state.completed_bytes = summed;
+        state.checkpointed_bytes = summed;
+        Some(state)
+    }
+
+    fn chunk_range(&self, index: usize) -> Range<u64> {
+        debug_assert!(index < self.chunk_count);
+        let start = (index as u64) * self.chunk_size;
+        let end = start.saturating_add(self.chunk_size).min(self.total_size);
+        start..end
+    }
+
+    fn is_complete(&self, index: usize) -> bool {
+        (self.completed[index / 8] & (1_u8 << (index % 8))) != 0
+    }
+
+    fn mark_complete(&mut self, index: usize) {
+        if !self.is_complete(index) {
+            self.completed[index / 8] |= 1_u8 << (index % 8);
+            let range = self.chunk_range(index);
+            self.completed_bytes += range.end - range.start;
+        }
+    }
+
+    fn missing_chunks(&self) -> Vec<usize> {
+        (0..self.chunk_count)
+            .filter(|&index| !self.is_complete(index))
+            .collect()
+    }
+
+    fn is_all_complete(&self) -> bool {
+        self.completed_bytes == self.total_size
+    }
+
+    fn needs_checkpoint(&self, interval: u64) -> bool {
+        self.completed_bytes.saturating_sub(self.checkpointed_bytes) >= interval
+    }
+
+    fn mark_checkpointed(&mut self) {
+        self.checkpointed_bytes = self.completed_bytes;
+    }
+
+    fn record(&self, component: &ModelComponent) -> DownloadIntegrityRecord {
+        DownloadIntegrityRecord {
+            content: component.content.clone(),
+            expected_size: component.size_bytes,
+            completed_bytes: self.completed_bytes,
+            sha256_state: None,
+            chunks: Some(ChunkCheckpoint {
+                chunk_size: self.chunk_size,
+                completed_bitmap: encode_hex(&self.completed),
+            }),
+        }
+    }
+}
+
+fn encode_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn decode_hex_exact(encoded: &str, expected_len: usize) -> Option<Vec<u8>> {
+    let raw = encoded.as_bytes();
+    if raw.len() != expected_len.checked_mul(2)? {
+        return None;
+    }
+    let nibble = |byte: u8| match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    };
+    let mut out = Vec::with_capacity(expected_len);
+    for pair in raw.chunks_exact(2) {
+        out.push((nibble(pair[0])? << 4) | nibble(pair[1])?);
+    }
+    Some(out)
 }
 
 impl DownloadComponentPaths {
@@ -348,11 +563,36 @@ impl DownloadComponentPaths {
 
 impl DownloadIntegrityRecord {
     fn restore(self, content: &ContentIdentity, expected_size: u64) -> Option<DownloadIntegrity> {
+        if self.chunks.is_some() {
+            return None;
+        }
+        match self.restore_partial(content, expected_size)? {
+            PartialState::Sequential(integrity) => Some(integrity),
+            PartialState::Chunked(_) => None,
+        }
+    }
+
+    fn restore_partial(
+        self,
+        content: &ContentIdentity,
+        expected_size: u64,
+    ) -> Option<PartialState> {
         if &self.content != content
             || self.expected_size != expected_size
             || self.completed_bytes > expected_size
         {
             return None;
+        }
+        if let Some(chunk_checkpoint) = self.chunks {
+            if self.sha256_state.is_some() {
+                return None;
+            }
+            let state = ChunkedDownloadState::restore(
+                expected_size,
+                &chunk_checkpoint,
+                self.completed_bytes,
+            )?;
+            return Some(PartialState::Chunked(state));
         }
         let digest = match (content, self.sha256_state) {
             (ContentIdentity::Sha256 { .. }, Some(bytes)) => {
@@ -363,11 +603,11 @@ impl DownloadIntegrityRecord {
             (ContentIdentity::Sha256 { .. }, None) | (_, Some(_)) => return None,
             (_, None) => None,
         };
-        Some(DownloadIntegrity {
+        Some(PartialState::Sequential(DownloadIntegrity {
             digest,
             bytes: self.completed_bytes,
             checkpointed_bytes: self.completed_bytes,
-        })
+        }))
     }
 }
 
@@ -418,6 +658,7 @@ impl DownloadIntegrity {
                 .digest
                 .as_ref()
                 .map(|digest| digest.serialize().as_slice().to_vec()),
+            chunks: None,
         }
     }
 
@@ -983,11 +1224,11 @@ impl ManagedModelStore {
         })?;
         let required = package.components();
         let control = &operation.control;
-        let ((repo, commit), credentialed) = resolve_with_credential_fallback(
+        let ((repo, commit, token), credentialed) = resolve_with_credential_fallback(
             self.hub_credential(),
             &self.client,
             |client, token| async move {
-                resolve_package(
+                let (repo, commit) = resolve_package(
                     &client,
                     token.as_deref(),
                     owner,
@@ -997,7 +1238,8 @@ impl ManagedModelStore {
                     required,
                     control,
                 )
-                .await
+                .await?;
+                Ok((repo, commit, token))
             },
         )
         .await?;
@@ -1029,7 +1271,7 @@ impl ManagedModelStore {
             .component_sources(&repo_root, &components)
             .await
             .map_err(download_io)?;
-        let writes = match admitted_space {
+        let writes = Arc::new(match admitted_space {
             SpaceAdmission::Checked {
                 required_bytes,
                 available_bytes,
@@ -1048,7 +1290,7 @@ impl ManagedModelStore {
                 writes?
             }
             SpaceAdmission::Failed(error) => return Err(error),
-        };
+        });
 
         let started_at = now();
         let planned = InventoryModel {
@@ -1112,6 +1354,14 @@ impl ManagedModelStore {
 
         ensure_owned_directory(&repo_root).await?;
         ensure_owned_directory(&repo_root.join("blobs")).await?;
+        let remote = RemoteComponentSource::new(
+            build_download_http_client(TransferTuning::DEFAULT.max_concurrency)?,
+            repo.client().endpoint().to_owned(),
+            repo.repo_path(),
+            commit.clone(),
+            token,
+            TransferTuning::DEFAULT,
+        );
         let started = Instant::now();
         let mut resumed_by_component = Vec::with_capacity(components.len());
         for component in &components {
@@ -1124,9 +1374,8 @@ impl ManagedModelStore {
                 .checked_sub(Duration::from_millis(100))
                 .unwrap_or_else(Instant::now);
             download_component_with_retry(
-                &repo,
+                &remote,
                 &self.config.root,
-                &commit,
                 component,
                 sources[index].local(),
                 |file_completed, stage| {
@@ -1317,53 +1566,367 @@ async fn ensure_owned_directory(path: &Path) -> Result<(), DownloadError> {
         .map_err(inventory_download_error)
 }
 
+/// Chunking and concurrency settings for a component download.
+#[derive(Clone, Copy, Debug)]
+struct TransferTuning {
+    chunk_size: u64,
+    max_concurrency: usize,
+    checkpoint_interval: u64,
+    retry_base_delay: Duration,
+}
+
+impl TransferTuning {
+    const DEFAULT: Self = Self {
+        chunk_size: PARALLEL_CHUNK_BYTES,
+        max_concurrency: MAX_PARALLEL_STREAMS,
+        checkpoint_interval: INTEGRITY_CHECKPOINT_INTERVAL,
+        retry_base_delay: RETRY_BASE_DELAY,
+    };
+
+    fn backoff(&self, attempt: usize, retry_after: Option<Duration>) -> Duration {
+        retry_after.unwrap_or_else(|| {
+            let factor = 1_u32 << attempt.min(4);
+            self.retry_base_delay.saturating_mul(factor)
+        })
+    }
+}
+
+/// Shared HTTP transport, Hub coordinates, and transfer tuning for downloading components of one
+/// resolved revision.
+#[derive(Clone)]
+struct RemoteComponentSource {
+    http: reqwest::Client,
+    endpoint: String,
+    repository: String,
+    commit: String,
+    token: Option<String>,
+    tuning: TransferTuning,
+}
+
+impl RemoteComponentSource {
+    fn new(
+        http: reqwest::Client,
+        endpoint: String,
+        repository: String,
+        commit: String,
+        token: Option<String>,
+        tuning: TransferTuning,
+    ) -> Self {
+        Self {
+            http,
+            endpoint,
+            repository,
+            commit,
+            token,
+            tuning,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_tuning(mut self, tuning: TransferTuning) -> Self {
+        self.tuning = tuning;
+        self
+    }
+
+    fn component_url(&self, path: &Path) -> Result<reqwest::Url, DownloadError> {
+        crate::preview::resolve_url(&self.endpoint, &self.repository, &self.commit, path).map_err(
+            |error| DownloadError {
+                kind: DownloadErrorKind::InvalidRequest,
+                message: error.to_string(),
+                retryable: false,
+                resumable: false,
+            },
+        )
+    }
+}
+
+/// Builds the streaming HTTP/1.1 client for bulk model downloads.
+///
+/// Using HTTP/1.1 guarantees each concurrent range worker uses its own TCP connection instead of
+/// multiplexing over a single HTTP/2 connection, while `pool_max_idle_per_host` reuses established
+/// keep-alive TLS sockets across sequential chunks and shards. No total request timeout is set;
+/// stall detection is enforced per read through [`TransferControl`].
+fn build_download_http_client(max_concurrency: usize) -> Result<reqwest::Client, DownloadError> {
+    crate::http_tls::with_extra_ca_certificates(reqwest::Client::builder())
+        .user_agent(format!(
+            "magnitude-inference/{}",
+            env!("CARGO_PKG_VERSION")
+        ))
+        .http1_only()
+        .connect_timeout(crate::inventory::HUB_HTTP_CONNECT_TIMEOUT)
+        .pool_max_idle_per_host(max_concurrency.max(1))
+        .build()
+        .map_err(download_io)
+}
+
+/// Shared file handle supporting concurrent positional writes to disjoint byte ranges.
+#[derive(Clone)]
+struct PositionalFile {
+    #[cfg(unix)]
+    file: Arc<File>,
+    #[cfg(not(unix))]
+    file: Arc<std::sync::Mutex<File>>,
+}
+
+impl PositionalFile {
+    fn new(file: File) -> Self {
+        Self {
+            #[cfg(unix)]
+            file: Arc::new(file),
+            #[cfg(not(unix))]
+            file: Arc::new(std::sync::Mutex::new(file)),
+        }
+    }
+
+    async fn write_all_at(&self, offset: u64, data: Vec<u8>) -> Result<(), DownloadError> {
+        let handle = self.clone();
+        magnitude_service_utils::blocking::run(move || handle.write_all_at_sync(offset, &data))
+            .await
+    }
+
+    fn write_all_at_sync(&self, offset: u64, data: &[u8]) -> Result<(), DownloadError> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileExt as _;
+            self.file.write_all_at(data, offset).map_err(download_io)
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::FileExt as _;
+            let file = self
+                .file
+                .lock()
+                .expect("positional file lock is never poisoned");
+            let mut written = 0_usize;
+            while written < data.len() {
+                let count = file
+                    .seek_write(&data[written..], offset + written as u64)
+                    .map_err(download_io)?;
+                if count == 0 {
+                    return Err(download_io(std::io::Error::new(
+                        std::io::ErrorKind::WriteZero,
+                        "failed to write whole chunk buffer",
+                    )));
+                }
+                written += count;
+            }
+            Ok(())
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            use std::io::{Seek as _, SeekFrom, Write as _};
+            let mut file = self
+                .file
+                .lock()
+                .expect("positional file lock is never poisoned");
+            file.seek(SeekFrom::Start(offset)).map_err(download_io)?;
+            file.write_all(data).map_err(download_io)
+        }
+    }
+
+    async fn sync_data(&self) -> Result<(), DownloadError> {
+        let handle = self.clone();
+        magnitude_service_utils::blocking::run(move || {
+            #[cfg(unix)]
+            {
+                handle.file.sync_data().map_err(download_io)
+            }
+            #[cfg(not(unix))]
+            {
+                handle
+                    .file
+                    .lock()
+                    .expect("positional file lock is never poisoned")
+                    .sync_data()
+                    .map_err(download_io)
+            }
+        })
+        .await
+    }
+}
+
+/// Tracks the active resolved URL (typically a presigned CDN URL after Hub redirect) so parallel
+/// chunk workers skip per-chunk redirects and refresh from `origin_url` if a presigned URL expires.
+struct ResolvedSourceUrl {
+    origin_url: reqwest::Url,
+    token: Option<String>,
+    current: tokio::sync::RwLock<(reqwest::Url, u64)>,
+}
+
+impl ResolvedSourceUrl {
+    fn new(origin_url: reqwest::Url, resolved_url: reqwest::Url, token: Option<String>) -> Self {
+        Self {
+            origin_url,
+            token,
+            current: tokio::sync::RwLock::new((resolved_url, 1)),
+        }
+    }
+
+    async fn snapshot(&self) -> (reqwest::Url, u64) {
+        self.current.read().await.clone()
+    }
+
+    fn is_redirected(&self, url: &reqwest::Url) -> bool {
+        url != &self.origin_url
+    }
+
+    fn token_for(&self, url: &reqwest::Url) -> Option<&str> {
+        self.token
+            .as_deref()
+            .filter(|_| url.origin() == self.origin_url.origin())
+    }
+
+    async fn update_redirected(&self, expected_gen: u64, final_url: reqwest::Url) {
+        let mut guard = self.current.write().await;
+        if guard.1 == expected_gen && guard.0 != final_url {
+            guard.0 = final_url;
+        }
+    }
+
+    /// Resets the cached URL back to `origin_url` so the next attempt re-resolves a fresh CDN URL.
+    async fn invalidate(&self, failed_gen: u64) {
+        let mut guard = self.current.write().await;
+        if guard.1 == failed_gen && guard.0 != self.origin_url {
+            guard.0 = self.origin_url.clone();
+            guard.1 = guard.1.saturating_add(1);
+        }
+    }
+}
+
+struct ChunkWorkerContext {
+    http: reqwest::Client,
+    url_state: ResolvedSourceUrl,
+    file: PositionalFile,
+    component_path: PathBuf,
+    total_size: u64,
+    control: TransferControl,
+    writes: Arc<DownloadWrites>,
+    progress_tx: tokio::sync::mpsc::UnboundedSender<u64>,
+    tuning: TransferTuning,
+}
+
+struct InitialChunkProbe {
+    origin_url: reqwest::Url,
+    resolved_url: reqwest::Url,
+    chunk_index: usize,
+    response: reqwest::Response,
+    fresh_partial: bool,
+}
+
+#[derive(Debug)]
+struct ChunkTransferFailure {
+    error: DownloadError,
+    retry_after: Option<Duration>,
+}
+
 async fn download_component_with_retry(
-    repo: &hf_hub::HFRepository<hf_hub::RepoTypeModel>,
+    source: &RemoteComponentSource,
     root: &Path,
-    commit: &str,
     component: &ModelComponent,
     local_source: Option<&LocalSource>,
     mut progress: impl FnMut(u64, DownloadStage),
     control: &TransferControl,
-    writes: &DownloadWrites,
+    writes: &Arc<DownloadWrites>,
 ) -> Result<(), DownloadError> {
     let blobs = root
         .join("hub")
-        .join(hf_repo_dir(&repo.repo_path()))
+        .join(hf_repo_dir(&source.repository))
         .join("blobs");
     let paths = DownloadComponentPaths::new(&blobs, &blob_key(&component.content));
     if recover_completed_blob(&paths, component).await? {
         progress(component.size_bytes, DownloadStage::Verifying);
         return Ok(());
     }
-    if let Some(source) = local_source {
-        match copy_local_component(source, component, &paths, &mut progress, control, writes).await {
+    if let Some(local) = local_source {
+        match copy_local_component(local, component, &paths, &mut progress, control, writes).await {
             Ok(()) => return Ok(()),
             Err(error) if matches!(error.kind, DownloadErrorKind::Cancelled) => return Err(error),
             Err(error) => tracing::warn!(
                 path = %component.path.display(),
-                source = %source.path().display(),
+                source = %local.path().display(),
                 %error,
                 "copying the component from this computer failed; downloading it instead"
             ),
         }
     }
-    for attempt in 0..MAX_ATTEMPTS {
+    if control.is_cancelled() {
+        return Err(cancelled_error());
+    }
+    match recover_partial_state(&paths, component).await? {
+        PartialState::Chunked(chunked) => {
+            if chunked.is_all_complete() {
+                verify_and_publish_chunked(&paths, component, &mut progress, control).await
+            } else {
+                download_component_chunked_or_fallback(
+                    source,
+                    component,
+                    &paths,
+                    chunked,
+                    false,
+                    &mut progress,
+                    control,
+                    writes,
+                )
+                .await
+            }
+        }
+        PartialState::Sequential(integrity) => {
+            if integrity.bytes == 0
+                && source.tuning.max_concurrency > 1
+                && let Some(chunked) =
+                    ChunkedDownloadState::new(component.size_bytes, source.tuning.chunk_size)
+            {
+                download_component_chunked_or_fallback(
+                    source,
+                    component,
+                    &paths,
+                    chunked,
+                    true,
+                    &mut progress,
+                    control,
+                    writes,
+                )
+                .await
+            } else {
+                download_component_sequential_with_retry(
+                    source,
+                    component,
+                    &paths,
+                    0,
+                    &mut progress,
+                    control,
+                    writes,
+                )
+                .await
+            }
+        }
+    }
+}
+
+async fn download_component_sequential_with_retry(
+    source: &RemoteComponentSource,
+    component: &ModelComponent,
+    paths: &DownloadComponentPaths,
+    first_attempt: usize,
+    progress: &mut impl FnMut(u64, DownloadStage),
+    control: &TransferControl,
+    writes: &DownloadWrites,
+) -> Result<(), DownloadError> {
+    for attempt in first_attempt..MAX_ATTEMPTS {
         // Each attempt resumes from the durable checkpoint: streamed bytes
         // past it may have been counted without reaching the file (a
         // buffered write fails later, e.g. on a full disk).
-        let mut integrity = recover_partial(&paths, component).await?;
+        let mut integrity = recover_partial(paths, component).await?;
         progress(integrity.bytes, DownloadStage::Downloading);
         if control.is_cancelled() {
             return Err(cancelled_error());
         }
         match download_component_once(
-            repo,
-            commit,
+            source,
             component,
-            &paths,
+            paths,
             &mut integrity,
-            &mut progress,
+            progress,
             control,
             writes,
         )
@@ -1378,9 +1941,7 @@ async fn download_component_with_retry(
                     error = %error,
                     "model download attempt interrupted; resuming from the durable checkpoint"
                 );
-                control
-                    .backoff(Duration::from_secs(1_u64 << attempt.min(4)))
-                    .await?;
+                control.backoff(source.tuning.backoff(attempt, None)).await?;
             }
             Err(error) => return Err(error),
         }
@@ -1388,9 +1949,630 @@ async fn download_component_with_retry(
     unreachable!("bounded retry loop returns on its final attempt")
 }
 
+/// Probes byte-range support using the first missing chunk request itself so zero round-trips are
+/// wasted: a `206 Partial Content` response immediately enters the parallel chunked worker pool
+/// with that response already streaming, while a `200 OK` response falls back cleanly to
+/// single-stream sequential transfer using the same open HTTP response.
+#[allow(clippy::too_many_arguments)]
+async fn download_component_chunked_or_fallback(
+    source: &RemoteComponentSource,
+    component: &ModelComponent,
+    paths: &DownloadComponentPaths,
+    mut state: ChunkedDownloadState,
+    fresh_partial: bool,
+    progress: &mut impl FnMut(u64, DownloadStage),
+    control: &TransferControl,
+    writes: &Arc<DownloadWrites>,
+) -> Result<(), DownloadError> {
+    progress(state.completed_bytes, DownloadStage::Downloading);
+    let origin_url = source.component_url(&component.path)?;
+    let missing = state.missing_chunks();
+    let first_chunk = *missing
+        .first()
+        .expect("chunked download is only entered with at least one missing chunk");
+    let first_range = state.chunk_range(first_chunk);
+
+    enum ProbeOutcome {
+        Parallel {
+            response: reqwest::Response,
+            resolved_url: reqwest::Url,
+        },
+        FullStream(reqwest::Response),
+    }
+
+    let mut outcome = None;
+    for attempt in 0..MAX_ATTEMPTS {
+        if control.is_cancelled() {
+            return Err(cancelled_error());
+        }
+        let range_header = format!("bytes={}-{}", first_range.start, first_range.end - 1);
+        let mut request = source
+            .http
+            .get(origin_url.clone())
+            .header(RANGE, &range_header);
+        if let Some(token) = source.token.as_deref() {
+            request = request.header(AUTHORIZATION, format!("Bearer {token}"));
+        }
+        let sent = control
+            .source_wait(request.send())
+            .await
+            .and_then(|res| res.map_err(transfer_reqwest_error));
+        let probe = match sent {
+            Ok(response) => {
+                let status = response.status();
+                if status == StatusCode::PARTIAL_CONTENT {
+                    match validate_partial_response(
+                        &response,
+                        &first_range,
+                        component.size_bytes,
+                        &component.path,
+                    ) {
+                        Ok(()) => {
+                            let resolved_url = response.url().clone();
+                            Ok(ProbeOutcome::Parallel {
+                                response,
+                                resolved_url,
+                            })
+                        }
+                        Err(error) => Err(ChunkTransferFailure {
+                            error,
+                            retry_after: None,
+                        }),
+                    }
+                } else if status == StatusCode::OK {
+                    if response
+                        .content_length()
+                        .is_some_and(|len| len != component.size_bytes)
+                    {
+                        Err(ChunkTransferFailure {
+                            error: DownloadError {
+                                kind: DownloadErrorKind::Integrity,
+                                message: format!(
+                                    "unexpected Content-Length for {}",
+                                    component.path.display()
+                                ),
+                                retryable: true,
+                                resumable: true,
+                            },
+                            retry_after: None,
+                        })
+                    } else {
+                        Ok(ProbeOutcome::FullStream(response))
+                    }
+                } else {
+                    let retry_after = parse_retry_after(&response);
+                    Err(ChunkTransferFailure {
+                        error: http_response_error(
+                            status,
+                            &component.path,
+                            source.token.is_some(),
+                        ),
+                        retry_after,
+                    })
+                }
+            }
+            Err(error) => Err(ChunkTransferFailure {
+                error,
+                retry_after: None,
+            }),
+        };
+        match probe {
+            Ok(resolved) => {
+                outcome = Some(resolved);
+                break;
+            }
+            Err(failure) if failure.error.retryable() && attempt + 1 < MAX_ATTEMPTS => {
+                tracing::warn!(
+                    path = %component.path.display(),
+                    attempt = attempt + 1,
+                    error = %failure.error,
+                    "initial range request interrupted; retrying"
+                );
+                control
+                    .backoff(source.tuning.backoff(attempt, failure.retry_after))
+                    .await?;
+            }
+            Err(failure) => return Err(failure.error),
+        }
+    }
+
+    match outcome.expect("probe loop either breaks with outcome or returns error") {
+        ProbeOutcome::FullStream(response) => {
+            if !fresh_partial {
+                discard_component_files(paths).await?;
+            }
+            let mut integrity = DownloadIntegrity::empty(component);
+            progress(0, DownloadStage::Downloading);
+            match stream_sequential_response(
+                response,
+                component,
+                paths,
+                &mut integrity,
+                progress,
+                control,
+                writes,
+            )
+            .await
+            {
+                Ok(()) => Ok(()),
+                Err(error) if error.retryable() && MAX_ATTEMPTS > 1 => {
+                    tracing::warn!(
+                        path = %component.path.display(),
+                        attempt = 1,
+                        completed_bytes = integrity.checkpointed_bytes,
+                        error = %error,
+                        "single-stream fallback interrupted; retrying"
+                    );
+                    control.backoff(source.tuning.backoff(0, None)).await?;
+                    download_component_sequential_with_retry(
+                        source,
+                        component,
+                        paths,
+                        1,
+                        progress,
+                        control,
+                        writes,
+                    )
+                    .await
+                }
+                Err(error) => Err(error),
+            }
+        }
+        ProbeOutcome::Parallel {
+            response,
+            resolved_url,
+        } => {
+            download_component_chunked(
+                source,
+                component,
+                paths,
+                &mut state,
+                InitialChunkProbe {
+                    origin_url,
+                    resolved_url,
+                    chunk_index: first_chunk,
+                    response,
+                    fresh_partial,
+                },
+                progress,
+                writes,
+                control,
+            )
+            .await?;
+            verify_and_publish_chunked(paths, component, progress, control).await
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn download_component_chunked(
+    source: &RemoteComponentSource,
+    component: &ModelComponent,
+    paths: &DownloadComponentPaths,
+    state: &mut ChunkedDownloadState,
+    initial: InitialChunkProbe,
+    progress: &mut impl FnMut(u64, DownloadStage),
+    writes: &Arc<DownloadWrites>,
+    control: &TransferControl,
+) -> Result<(), DownloadError> {
+    let std_file = open_partial(&paths.partial)?;
+    if initial.fresh_partial {
+        std_file.set_len(component.size_bytes).map_err(download_io)?;
+    }
+    let file = PositionalFile::new(std_file);
+    let (abort_tx, _) = watch::channel(false);
+    let (progress_tx, mut progress_rx) = tokio::sync::mpsc::unbounded_channel::<u64>();
+    let ctx = Arc::new(ChunkWorkerContext {
+        http: source.http.clone(),
+        url_state: ResolvedSourceUrl::new(
+            initial.origin_url,
+            initial.resolved_url,
+            source.token.clone(),
+        ),
+        file: file.clone(),
+        component_path: component.path.clone(),
+        total_size: component.size_bytes,
+        control: control.clone(),
+        writes: Arc::clone(writes),
+        progress_tx,
+        tuning: source.tuning,
+    });
+
+    let mut pending: VecDeque<usize> = state
+        .missing_chunks()
+        .into_iter()
+        .filter(|&index| index != initial.chunk_index)
+        .collect();
+    let mut join_set: tokio::task::JoinSet<Result<usize, DownloadError>> =
+        tokio::task::JoinSet::new();
+
+    let spawn_worker = |join_set: &mut tokio::task::JoinSet<Result<usize, DownloadError>>,
+                        chunk_index: usize,
+                        chunk_range: Range<u64>,
+                        initial_response: Option<reqwest::Response>| {
+        let ctx = Arc::clone(&ctx);
+        let abort_rx = abort_tx.subscribe();
+        join_set.spawn(async move {
+            download_chunk_with_retry(ctx, chunk_index, chunk_range, initial_response, abort_rx)
+                .await?;
+            Ok(chunk_index)
+        });
+    };
+
+    let worker_limit = source.tuning.max_concurrency.max(1);
+    spawn_worker(
+        &mut join_set,
+        initial.chunk_index,
+        state.chunk_range(initial.chunk_index),
+        Some(initial.response),
+    );
+    while join_set.len() < worker_limit
+        && let Some(next_chunk) = pending.pop_front()
+    {
+        spawn_worker(&mut join_set, next_chunk, state.chunk_range(next_chunk), None);
+    }
+
+    let mut reported_bytes = state.completed_bytes;
+    while !join_set.is_empty() {
+        tokio::select! {
+            biased;
+            () = control.cancellation() => {
+                abort_tx.send_replace(true);
+                join_set.abort_all();
+                while join_set.join_next().await.is_some() {}
+                return Err(cancelled_error());
+            }
+            Some(delta) = progress_rx.recv() => {
+                reported_bytes = reported_bytes.saturating_add(delta).min(component.size_bytes);
+                progress(reported_bytes, DownloadStage::Downloading);
+            }
+            Some(joined) = join_set.join_next() => {
+                match joined {
+                    Ok(Ok(chunk_index)) => {
+                        state.mark_complete(chunk_index);
+                        while let Ok(delta) = progress_rx.try_recv() {
+                            reported_bytes =
+                                reported_bytes.saturating_add(delta).min(component.size_bytes);
+                        }
+                        reported_bytes = reported_bytes.max(state.completed_bytes);
+                        progress(reported_bytes, DownloadStage::Downloading);
+                        if state.needs_checkpoint(source.tuning.checkpoint_interval)
+                            && let Err(error) =
+                                persist_chunk_checkpoint(paths, component, state, &file).await
+                        {
+                            abort_tx.send_replace(true);
+                            join_set.abort_all();
+                            while join_set.join_next().await.is_some() {}
+                            return Err(error);
+                        }
+                        if let Some(next_chunk) = pending.pop_front() {
+                            spawn_worker(
+                                &mut join_set,
+                                next_chunk,
+                                state.chunk_range(next_chunk),
+                                None,
+                            );
+                        }
+                    }
+                    Ok(Err(error)) => {
+                        abort_tx.send_replace(true);
+                        join_set.abort_all();
+                        while join_set.join_next().await.is_some() {}
+                        persist_chunk_checkpoint_best_effort(
+                            paths,
+                            component,
+                            state,
+                            &file,
+                            &error,
+                        )
+                        .await;
+                        return Err(error);
+                    }
+                    Err(join_error) => {
+                        abort_tx.send_replace(true);
+                        join_set.abort_all();
+                        while join_set.join_next().await.is_some() {}
+                        let error = DownloadError {
+                            kind: DownloadErrorKind::Internal,
+                            message: format!("download worker failed: {join_error}"),
+                            retryable: true,
+                            resumable: true,
+                        };
+                        persist_chunk_checkpoint_best_effort(
+                            paths,
+                            component,
+                            state,
+                            &file,
+                            &error,
+                        )
+                        .await;
+                        return Err(error);
+                    }
+                }
+            }
+        }
+    }
+
+    while let Ok(delta) = progress_rx.try_recv() {
+        reported_bytes = reported_bytes.saturating_add(delta).min(component.size_bytes);
+    }
+    debug_assert!(state.is_all_complete());
+    progress(component.size_bytes, DownloadStage::Downloading);
+    persist_chunk_checkpoint(paths, component, state, &file).await?;
+    Ok(())
+}
+
+async fn download_chunk_with_retry(
+    ctx: Arc<ChunkWorkerContext>,
+    chunk_index: usize,
+    range: Range<u64>,
+    mut initial_response: Option<reqwest::Response>,
+    mut abort_rx: watch::Receiver<bool>,
+) -> Result<(), DownloadError> {
+    let mut chunk_high_water = 0_u64;
+    let mut refreshed_for_expiry = false;
+
+    for attempt in 0..MAX_ATTEMPTS {
+        if ctx.control.is_cancelled() || *abort_rx.borrow() {
+            return Err(cancelled_error());
+        }
+        let response = if let Some(response) = initial_response.take() {
+            Ok(response)
+        } else {
+            fetch_chunk_response(&ctx, &range, &mut abort_rx, &mut refreshed_for_expiry).await
+        };
+        let stream_result = match response {
+            Ok(response) => {
+                stream_chunk_to_file(&ctx, response, &range, &mut abort_rx, &mut chunk_high_water)
+                    .await
+                    .map_err(|error| ChunkTransferFailure {
+                        error,
+                        retry_after: None,
+                    })
+            }
+            Err(failure) => Err(failure),
+        };
+        match stream_result {
+            Ok(()) => return Ok(()),
+            Err(failure) if failure.error.retryable() && attempt + 1 < MAX_ATTEMPTS => {
+                tracing::warn!(
+                    path = %ctx.component_path.display(),
+                    chunk = chunk_index,
+                    range_start = range.start,
+                    range_end = range.end,
+                    attempt = attempt + 1,
+                    error = %failure.error,
+                    "chunk download interrupted; retrying chunk"
+                );
+                ctx.control
+                    .backoff_or_abort(
+                        &mut abort_rx,
+                        ctx.tuning.backoff(attempt, failure.retry_after),
+                    )
+                    .await?;
+            }
+            Err(failure) => return Err(failure.error),
+        }
+    }
+    unreachable!("bounded retry loop returns on its final attempt")
+}
+
+async fn fetch_chunk_response(
+    ctx: &ChunkWorkerContext,
+    range: &Range<u64>,
+    abort_rx: &mut watch::Receiver<bool>,
+    refreshed_for_expiry: &mut bool,
+) -> Result<reqwest::Response, ChunkTransferFailure> {
+    let range_header = format!("bytes={}-{}", range.start, range.end - 1);
+    loop {
+        let (target_url, generation) = ctx.url_state.snapshot().await;
+        let redirected = ctx.url_state.is_redirected(&target_url);
+        let token = ctx.url_state.token_for(&target_url);
+        let mut request = ctx.http.get(target_url.clone()).header(RANGE, &range_header);
+        if let Some(token) = token {
+            request = request.header(AUTHORIZATION, format!("Bearer {token}"));
+        }
+        let response = ctx
+            .control
+            .source_wait_or_abort(abort_rx, request.send())
+            .await
+            .and_then(|res| res.map_err(transfer_reqwest_error))
+            .map_err(|error| ChunkTransferFailure {
+                error,
+                retry_after: None,
+            })?;
+        let status = response.status();
+        if status == StatusCode::PARTIAL_CONTENT {
+            validate_partial_response(&response, range, ctx.total_size, &ctx.component_path)
+                .map_err(|error| ChunkTransferFailure {
+                    error,
+                    retry_after: None,
+                })?;
+            let final_url = response.url().clone();
+            if !redirected && final_url != target_url {
+                ctx.url_state.update_redirected(generation, final_url).await;
+            }
+            return Ok(response);
+        }
+        // A redirected presigned CDN URL can expire during a long download (typically 400, 401,
+        // 403, 404 or 410). Re-resolve through the Hub origin URL once before surfacing the error.
+        if redirected
+            && !*refreshed_for_expiry
+            && matches!(
+                status,
+                StatusCode::BAD_REQUEST
+                    | StatusCode::UNAUTHORIZED
+                    | StatusCode::FORBIDDEN
+                    | StatusCode::NOT_FOUND
+                    | StatusCode::GONE
+            )
+        {
+            *refreshed_for_expiry = true;
+            ctx.url_state.invalidate(generation).await;
+            continue;
+        }
+        if status.is_success() {
+            if redirected && !*refreshed_for_expiry {
+                *refreshed_for_expiry = true;
+                ctx.url_state.invalidate(generation).await;
+                continue;
+            }
+            return Err(ChunkTransferFailure {
+                error: DownloadError {
+                    kind: DownloadErrorKind::Network,
+                    message: format!(
+                        "expected HTTP 206 Partial Content for {} range {}-{}, got HTTP {status}",
+                        ctx.component_path.display(),
+                        range.start,
+                        range.end - 1
+                    ),
+                    retryable: true,
+                    resumable: true,
+                },
+                retry_after: None,
+            });
+        }
+        let retry_after = parse_retry_after(&response);
+        return Err(ChunkTransferFailure {
+            error: http_response_error(status, &ctx.component_path, token.is_some()),
+            retry_after,
+        });
+    }
+}
+
+async fn stream_chunk_to_file(
+    ctx: &ChunkWorkerContext,
+    mut response: reqwest::Response,
+    range: &Range<u64>,
+    abort_rx: &mut watch::Receiver<bool>,
+    chunk_high_water: &mut u64,
+) -> Result<(), DownloadError> {
+    let expected_len = range.end - range.start;
+    let flush_threshold = usize::try_from(expected_len)
+        .unwrap_or(CHUNK_WRITE_BUFFER_BYTES)
+        .min(CHUNK_WRITE_BUFFER_BYTES);
+    let mut buffer = Vec::with_capacity(flush_threshold);
+    let mut written_in_chunk = 0_u64;
+    let mut received_in_chunk = 0_u64;
+
+    loop {
+        let next = ctx
+            .control
+            .source_wait_or_abort(abort_rx, response.chunk())
+            .await?
+            .map_err(transfer_reqwest_error)?;
+        let Some(bytes) = next else {
+            break;
+        };
+        let bytes_len = u64::try_from(bytes.len()).map_err(|_| DownloadError {
+            kind: DownloadErrorKind::Integrity,
+            message: "download chunk size overflows u64".to_owned(),
+            retryable: false,
+            resumable: false,
+        })?;
+        if received_in_chunk
+            .checked_add(bytes_len)
+            .is_none_or(|next| next > expected_len)
+        {
+            return Err(DownloadError {
+                kind: DownloadErrorKind::Integrity,
+                message: format!(
+                    "chunk exceeded expected range length for {}",
+                    ctx.component_path.display()
+                ),
+                retryable: true,
+                resumable: true,
+            });
+        }
+        buffer.extend_from_slice(&bytes);
+        received_in_chunk += bytes_len;
+        if buffer.len() >= flush_threshold {
+            ctx.writes.admit()?;
+            let to_write = std::mem::replace(&mut buffer, Vec::with_capacity(flush_threshold));
+            let flush_len = to_write.len() as u64;
+            ctx.file
+                .write_all_at(range.start + written_in_chunk, to_write)
+                .await?;
+            written_in_chunk += flush_len;
+            record_chunk_progress(
+                written_in_chunk,
+                chunk_high_water,
+                &ctx.writes,
+                &ctx.progress_tx,
+            );
+        }
+    }
+
+    if !buffer.is_empty() {
+        ctx.writes.admit()?;
+        let flush_len = buffer.len() as u64;
+        ctx.file
+            .write_all_at(range.start + written_in_chunk, buffer)
+            .await?;
+        written_in_chunk += flush_len;
+        record_chunk_progress(
+            written_in_chunk,
+            chunk_high_water,
+            &ctx.writes,
+            &ctx.progress_tx,
+        );
+    }
+
+    if written_in_chunk != expected_len {
+        return Err(DownloadError {
+            kind: DownloadErrorKind::Network,
+            message: format!(
+                "chunk ended at {written_in_chunk} bytes; expected {expected_len} for {}",
+                ctx.component_path.display()
+            ),
+            retryable: true,
+            resumable: true,
+        });
+    }
+    Ok(())
+}
+
+fn record_chunk_progress(
+    written_in_chunk: u64,
+    chunk_high_water: &mut u64,
+    writes: &DownloadWrites,
+    progress_tx: &tokio::sync::mpsc::UnboundedSender<u64>,
+) {
+    let delta = written_in_chunk.saturating_sub(*chunk_high_water);
+    if delta > 0 {
+        *chunk_high_water = written_in_chunk;
+        writes.wrote(delta);
+        let _ = progress_tx.send(delta);
+    }
+}
+
+/// Verifies the completed partial file's exact size and SHA-256 before writing the final verified
+/// integrity record and atomically renaming it into the published content-addressed blob.
+async fn verify_and_publish_chunked(
+    paths: &DownloadComponentPaths,
+    component: &ModelComponent,
+    progress: &mut impl FnMut(u64, DownloadStage),
+    control: &TransferControl,
+) -> Result<(), DownloadError> {
+    progress(component.size_bytes, DownloadStage::Verifying);
+    let integrity = match verified_integrity(&paths.partial, component, &mut |_, _| {}, control)
+        .await
+    {
+        Ok(integrity) => integrity,
+        Err(error) if matches!(error.kind, DownloadErrorKind::Cancelled) => return Err(error),
+        Err(error) => {
+            if matches!(error.kind, DownloadErrorKind::Integrity) {
+                discard_component_files(paths).await?;
+            }
+            return Err(error);
+        }
+    };
+    atomic_json(&paths.checkpoint, &integrity.record(component)).await?;
+    publish_verified_blob(paths).await
+}
+
 async fn download_component_once(
-    repo: &hf_hub::HFRepository<hf_hub::RepoTypeModel>,
-    commit: &str,
+    source: &RemoteComponentSource,
     component: &ModelComponent,
     paths: &DownloadComponentPaths,
     integrity: &mut DownloadIntegrity,
@@ -1398,7 +2580,7 @@ async fn download_component_once(
     control: &TransferControl,
     writes: &DownloadWrites,
 ) -> Result<(), DownloadError> {
-    let mut offset = integrity.bytes;
+    let offset = integrity.bytes;
     if offset == component.size_bytes {
         progress(component.size_bytes, DownloadStage::Verifying);
         if let Err(error) = integrity.verify(component) {
@@ -1409,14 +2591,72 @@ async fn download_component_once(
         return Ok(());
     }
 
-    let request = repo
-        .download_file_stream()
-        .filename(component.path.to_string_lossy().into_owned())
-        .revision(commit.to_owned())
-        .range(offset..component.size_bytes)
-        .send();
-    let (_reported_length, mut stream) =
-        control.source_wait(request).await?.map_err(map_hf_error)?;
+    let url = source.component_url(&component.path)?;
+    let range_header = format!("bytes={offset}-{}", component.size_bytes - 1);
+    let mut request = source.http.get(url).header(RANGE, &range_header);
+    if let Some(token) = source.token.as_deref() {
+        request = request.header(AUTHORIZATION, format!("Bearer {token}"));
+    }
+    let response = control
+        .source_wait(request.send())
+        .await?
+        .map_err(transfer_reqwest_error)?;
+    let status = response.status();
+    if status == StatusCode::PARTIAL_CONTENT {
+        validate_partial_response(
+            &response,
+            &(offset..component.size_bytes),
+            component.size_bytes,
+            &component.path,
+        )?;
+    } else if status == StatusCode::OK {
+        if response
+            .content_length()
+            .is_some_and(|len| len != component.size_bytes)
+        {
+            return Err(DownloadError {
+                kind: DownloadErrorKind::Integrity,
+                message: format!("unexpected Content-Length for {}", component.path.display()),
+                retryable: true,
+                resumable: true,
+            });
+        }
+        if offset > 0 {
+            // The server ignored our Range header and returned the entire file from byte 0.
+            discard_component_files(paths).await?;
+            *integrity = DownloadIntegrity::empty(component);
+            progress(0, DownloadStage::Downloading);
+        }
+    } else {
+        return Err(http_response_error(
+            status,
+            &component.path,
+            source.token.is_some(),
+        ));
+    }
+
+    stream_sequential_response(
+        response,
+        component,
+        paths,
+        integrity,
+        progress,
+        control,
+        writes,
+    )
+    .await
+}
+
+async fn stream_sequential_response(
+    mut response: reqwest::Response,
+    component: &ModelComponent,
+    paths: &DownloadComponentPaths,
+    integrity: &mut DownloadIntegrity,
+    progress: &mut impl FnMut(u64, DownloadStage),
+    control: &TransferControl,
+    writes: &DownloadWrites,
+) -> Result<(), DownloadError> {
+    let mut offset = integrity.bytes;
     let std_file = open_partial(&paths.partial)?;
     let mut file = tokio::fs::File::from_std(std_file);
     file.seek(std::io::SeekFrom::Start(offset))
@@ -1424,9 +2664,9 @@ async fn download_component_once(
         .map_err(download_io)?;
     loop {
         let chunk = match control
-            .source_wait(stream.next())
+            .source_wait(response.chunk())
             .await
-            .and_then(|chunk| chunk.transpose().map_err(map_hf_error))
+            .and_then(|chunk| chunk.map_err(transfer_reqwest_error))
         {
             Ok(Some(chunk)) => chunk,
             Ok(None) => break,
@@ -1512,6 +2752,148 @@ async fn download_component_once(
     }
     publish_verified_blob(paths).await?;
     Ok(())
+}
+
+fn validate_partial_response(
+    response: &reqwest::Response,
+    expected_range: &Range<u64>,
+    expected_total: u64,
+    component_path: &Path,
+) -> Result<(), DownloadError> {
+    let expected_len = expected_range.end - expected_range.start;
+    let content_range = response
+        .headers()
+        .get(CONTENT_RANGE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(parse_content_range);
+    let valid_range = matches!(
+        content_range,
+        Some((start, end, total))
+            if start == expected_range.start
+                && end == expected_range.end - 1
+                && total.is_none_or(|total| total == expected_total)
+    );
+    if !valid_range {
+        return Err(DownloadError {
+            kind: DownloadErrorKind::Network,
+            message: format!(
+                "unexpected Content-Range for {} range {}-{}",
+                component_path.display(),
+                expected_range.start,
+                expected_range.end - 1
+            ),
+            retryable: true,
+            resumable: true,
+        });
+    }
+    if response
+        .content_length()
+        .is_some_and(|length| length != expected_len)
+    {
+        return Err(DownloadError {
+            kind: DownloadErrorKind::Network,
+            message: format!(
+                "unexpected Content-Length for {} range {}-{}",
+                component_path.display(),
+                expected_range.start,
+                expected_range.end - 1
+            ),
+            retryable: true,
+            resumable: true,
+        });
+    }
+    Ok(())
+}
+
+fn parse_content_range(header: &str) -> Option<(u64, u64, Option<u64>)> {
+    let prefix = header.get(..6)?;
+    if !prefix.eq_ignore_ascii_case("bytes ") {
+        return None;
+    }
+    let (span, total_str) = header[6..].trim().split_once('/')?;
+    let (start_str, end_str) = span.split_once('-')?;
+    let start = start_str.parse::<u64>().ok()?;
+    let end = end_str.parse::<u64>().ok()?;
+    if start > end {
+        return None;
+    }
+    let total = if total_str == "*" {
+        None
+    } else {
+        let total = total_str.parse::<u64>().ok()?;
+        if end >= total {
+            return None;
+        }
+        Some(total)
+    };
+    Some((start, end, total))
+}
+
+fn parse_retry_after(response: &reqwest::Response) -> Option<Duration> {
+    if response.status() != StatusCode::TOO_MANY_REQUESTS
+        && response.status() != StatusCode::SERVICE_UNAVAILABLE
+    {
+        return None;
+    }
+    let seconds = response
+        .headers()
+        .get(RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim()
+        .parse::<u64>()
+        .ok()?;
+    Some(Duration::from_secs(seconds).min(MAX_RETRY_AFTER))
+}
+
+fn http_response_error(
+    status: StatusCode,
+    component_path: &Path,
+    credentialed: bool,
+) -> DownloadError {
+    if status == StatusCode::PROXY_AUTHENTICATION_REQUIRED {
+        return DownloadError {
+            kind: DownloadErrorKind::ProxyAuthenticationRequired,
+            message: PROXY_AUTH_REQUIRED_MESSAGE.to_owned(),
+            retryable: false,
+            resumable: false,
+        };
+    }
+    let retryable =
+        status == StatusCode::REQUEST_TIMEOUT || status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error();
+    let kind = match status.as_u16() {
+        401 => DownloadErrorKind::CredentialRejected,
+        403 => DownloadErrorKind::SourceAccessDenied { credentialed },
+        404 => DownloadErrorKind::MissingSource,
+        _ if retryable => DownloadErrorKind::Network,
+        _ => DownloadErrorKind::SourceUnavailable,
+    };
+    DownloadError {
+        kind,
+        message: format!(
+            "Hugging Face returned HTTP {status} for {}",
+            component_path.display()
+        ),
+        retryable,
+        resumable: retryable,
+    }
+}
+
+fn transfer_reqwest_error(error: reqwest::Error) -> DownloadError {
+    if is_proxy_auth_reqwest_error(&error) {
+        return DownloadError {
+            kind: DownloadErrorKind::ProxyAuthenticationRequired,
+            message: format!("{PROXY_AUTH_REQUIRED_MESSAGE} ({})", error_chain(&error)),
+            retryable: false,
+            resumable: false,
+        };
+    }
+    DownloadError {
+        kind: DownloadErrorKind::Network,
+        message: error_chain(&error),
+        retryable: true,
+        resumable: true,
+    }
 }
 
 /// A component taken from a file already on this computer with the same content (the exact file
@@ -1779,10 +3161,10 @@ async fn verified_integrity(
     Ok(integrity)
 }
 
-async fn recover_partial(
+async fn recover_partial_state(
     paths: &DownloadComponentPaths,
     component: &ModelComponent,
-) -> Result<DownloadIntegrity, DownloadError> {
+) -> Result<PartialState, DownloadError> {
     let partial_len = regular_file_len(&paths.partial).await;
     let record = read_integrity_record(&paths.checkpoint).await;
     let Some((partial_len, record)) = partial_len.zip(record) else {
@@ -1791,26 +3173,51 @@ async fn recover_partial(
         {
             discard_component_files(paths).await?;
         }
-        return Ok(DownloadIntegrity::empty(component));
+        return Ok(PartialState::Sequential(DownloadIntegrity::empty(component)));
     };
-    let integrity = match DownloadIntegrity::restore(component, record) {
-        Ok(integrity) if partial_len >= integrity.bytes => integrity,
-        _ => {
-            discard_component_files(paths).await?;
-            return Ok(DownloadIntegrity::empty(component));
+    let Some(state) = record.restore_partial(&component.content, component.size_bytes) else {
+        discard_component_files(paths).await?;
+        return Ok(PartialState::Sequential(DownloadIntegrity::empty(component)));
+    };
+    match state {
+        PartialState::Sequential(integrity) => {
+            if partial_len < integrity.bytes {
+                discard_component_files(paths).await?;
+                return Ok(PartialState::Sequential(DownloadIntegrity::empty(component)));
+            }
+            if partial_len > integrity.bytes {
+                tokio::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&paths.partial)
+                    .await
+                    .map_err(download_io)?
+                    .set_len(integrity.bytes)
+                    .await
+                    .map_err(download_io)?;
+            }
+            Ok(PartialState::Sequential(integrity))
         }
-    };
-    if partial_len > integrity.bytes {
-        tokio::fs::OpenOptions::new()
-            .write(true)
-            .open(&paths.partial)
-            .await
-            .map_err(download_io)?
-            .set_len(integrity.bytes)
-            .await
-            .map_err(download_io)?;
+        PartialState::Chunked(chunked) => {
+            if partial_len != component.size_bytes {
+                discard_component_files(paths).await?;
+                return Ok(PartialState::Sequential(DownloadIntegrity::empty(component)));
+            }
+            Ok(PartialState::Chunked(chunked))
+        }
     }
-    Ok(integrity)
+}
+
+async fn recover_partial(
+    paths: &DownloadComponentPaths,
+    component: &ModelComponent,
+) -> Result<DownloadIntegrity, DownloadError> {
+    match recover_partial_state(paths, component).await? {
+        PartialState::Sequential(integrity) => Ok(integrity),
+        PartialState::Chunked(_) => {
+            discard_component_files(paths).await?;
+            Ok(DownloadIntegrity::empty(component))
+        }
+    }
 }
 
 async fn recover_completed_blob(
@@ -1909,6 +3316,41 @@ async fn persist_integrity_checkpoint(
     }
     atomic_json(&paths.checkpoint, &integrity.record(component)).await?;
     integrity.mark_checkpointed();
+    Ok(())
+}
+
+async fn persist_chunk_checkpoint_best_effort(
+    paths: &DownloadComponentPaths,
+    component: &ModelComponent,
+    state: &mut ChunkedDownloadState,
+    file: &PositionalFile,
+    original_error: &DownloadError,
+) {
+    if matches!(original_error.kind, DownloadErrorKind::Cancelled) {
+        return;
+    }
+    if let Err(checkpoint_error) = persist_chunk_checkpoint(paths, component, state, file).await {
+        tracing::warn!(
+            path = %component.path.display(),
+            original_kind = ?original_error.kind,
+            checkpoint_error = %checkpoint_error.message,
+            "failed to persist chunk download checkpoint on error path"
+        );
+    }
+}
+
+async fn persist_chunk_checkpoint(
+    paths: &DownloadComponentPaths,
+    component: &ModelComponent,
+    state: &mut ChunkedDownloadState,
+    file: &PositionalFile,
+) -> Result<(), DownloadError> {
+    if state.completed_bytes == state.checkpointed_bytes {
+        return Ok(());
+    }
+    file.sync_data().await?;
+    atomic_json(&paths.checkpoint, &state.record(component)).await?;
+    state.mark_checkpointed();
     Ok(())
 }
 
@@ -2147,12 +3589,16 @@ async fn recoverable_download_bytes(
     let Some(partial_len) = regular_file_len(&paths.partial).await else {
         return 0;
     };
-    read_integrity_record(&paths.checkpoint)
+    match read_integrity_record(&paths.checkpoint)
         .await
-        .and_then(|record| record.restore(content, expected_size))
-        .map(|integrity| integrity.bytes)
-        .filter(|completed| *completed <= partial_len)
-        .unwrap_or(0)
+        .and_then(|record| record.restore_partial(content, expected_size))
+    {
+        Some(PartialState::Sequential(integrity)) if integrity.bytes <= partial_len => {
+            integrity.bytes
+        }
+        Some(PartialState::Chunked(state)) if partial_len == expected_size => state.completed_bytes,
+        _ => 0,
+    }
 }
 
 /// Set what is at `path` aside, for the store's sweep ([`crate::store_fs::quarantine`]).
@@ -3566,17 +5012,19 @@ mod tests {
         (endpoint, ranges)
     }
 
-    fn source_repository(
-        endpoint: &str,
-        directory: &Path,
-    ) -> hf_hub::HFRepository<hf_hub::RepoTypeModel> {
-        hf_hub::HFClient::builder()
-            .endpoint(endpoint)
-            .cache_dir(directory.join("hf-hub"))
-            .retry_max_attempts(0)
-            .build()
-            .expect("source client")
-            .model("owner".to_owned(), "repository".to_owned())
+    fn source_remote(endpoint: &str) -> RemoteComponentSource {
+        source_remote_with_token(endpoint, None)
+    }
+
+    fn source_remote_with_token(endpoint: &str, token: Option<String>) -> RemoteComponentSource {
+        RemoteComponentSource::new(
+            build_download_http_client(MAX_PARALLEL_STREAMS).expect("source client"),
+            endpoint.to_owned(),
+            "owner/repository".to_owned(),
+            "a".repeat(40),
+            token,
+            TransferTuning::DEFAULT,
+        )
     }
 
     #[tokio::test]
@@ -3587,27 +5035,27 @@ mod tests {
         let component = model_component(&contents);
         let (endpoint, ranges) = serve_source(contents.clone(), 16 * 1024, 1);
         let directory = tempfile::tempdir().expect("temporary directory");
-        let repo = source_repository(&endpoint, directory.path());
+        let remote = source_remote(&endpoint);
         let blobs = directory
             .path()
             .join("hub")
-            .join(hf_repo_dir(&repo.repo_path()))
+            .join(hf_repo_dir(&remote.repository))
             .join("blobs");
         tokio::fs::create_dir_all(&blobs).await.expect("blobs");
         let paths = DownloadComponentPaths::new(&blobs, &blob_key(&component.content));
         let control = TransferControl::new(Duration::from_millis(300));
+        let writes = Arc::new(DownloadWrites::unbounded());
 
         let mut integrity = DownloadIntegrity::empty(&component);
         let started = Instant::now();
         let error = download_component_once(
-            &repo,
-            &"a".repeat(40),
+            &remote,
             &component,
             &paths,
             &mut integrity,
             &mut |_, _| {},
             &control,
-            &DownloadWrites::unbounded(),
+            &writes,
         )
         .await
         .expect_err("stalled source");
@@ -3627,14 +5075,13 @@ mod tests {
         );
 
         download_component_with_retry(
-            &repo,
+            &remote,
             directory.path(),
-            &"a".repeat(40),
             &component,
             None,
             |_, _| {},
             &control,
-            &DownloadWrites::unbounded(),
+            &writes,
         )
         .await
         .expect("resumed download");
@@ -3651,7 +5098,7 @@ mod tests {
         let component = model_component(&contents);
         let (endpoint, ranges) = serve_source(contents.clone(), usize::MAX, 0);
         let directory = tempfile::tempdir().expect("temporary directory");
-        let repo = source_repository(&endpoint, directory.path());
+        let remote = source_remote(&endpoint);
         let control = TransferControl::new(Duration::from_secs(60));
         let found = directory.path().join("found-blob");
         tokio::fs::write(&found, &contents)
@@ -3660,19 +5107,18 @@ mod tests {
         let blobs = directory
             .path()
             .join("hub")
-            .join(hf_repo_dir(&repo.repo_path()))
+            .join(hf_repo_dir(&remote.repository))
             .join("blobs");
         tokio::fs::create_dir_all(&blobs).await.expect("blobs");
 
         download_component_with_retry(
-            &repo,
+            &remote,
             directory.path(),
-            &"a".repeat(40),
             &component,
             Some(&LocalSource::probe(found.clone(), &blobs, directory.path()).expect("probe")),
             |_, _| {},
             &control,
-            &DownloadWrites::unbounded(),
+            &Arc::new(DownloadWrites::unbounded()),
         )
         .await
         .expect("copied component");
@@ -3781,7 +5227,7 @@ mod tests {
         let component = model_component(&contents);
         let (endpoint, ranges) = serve_source(contents.clone(), usize::MAX, 0);
         let directory = tempfile::tempdir().expect("temporary directory");
-        let repo = source_repository(&endpoint, directory.path());
+        let remote = source_remote(&endpoint);
         let control = TransferControl::new(Duration::from_secs(60));
         let changed = directory.path().join("changed.gguf");
         tokio::fs::write(&changed, vec![8_u8; 64 * 1024])
@@ -3790,19 +5236,18 @@ mod tests {
         let blobs = directory
             .path()
             .join("hub")
-            .join(hf_repo_dir(&repo.repo_path()))
+            .join(hf_repo_dir(&remote.repository))
             .join("blobs");
         tokio::fs::create_dir_all(&blobs).await.expect("blobs");
 
         download_component_with_retry(
-            &repo,
+            &remote,
             directory.path(),
-            &"a".repeat(40),
             &component,
             Some(&LocalSource::probe(changed.clone(), &blobs, directory.path()).expect("probe")),
             |_, _| {},
             &control,
-            &DownloadWrites::unbounded(),
+            &Arc::new(DownloadWrites::unbounded()),
         )
         .await
         .expect("downloaded component");
@@ -3827,7 +5272,7 @@ mod tests {
         let component = model_component(&contents);
         let (endpoint, ranges) = serve_source(contents.clone(), usize::MAX, 0);
         let directory = tempfile::tempdir().expect("temporary directory");
-        let repo = source_repository(&endpoint, directory.path());
+        let remote = source_remote(&endpoint);
         let control = TransferControl::new(Duration::from_secs(60));
         let found = directory.path().join("found-blob");
         tokio::fs::write(&found, &contents)
@@ -3845,14 +5290,13 @@ mod tests {
         let blobs = directory
             .path()
             .join("hub")
-            .join(hf_repo_dir(&repo.repo_path()))
+            .join(hf_repo_dir(&remote.repository))
             .join("blobs");
         tokio::fs::create_dir_all(&blobs).await.expect("blobs");
 
         download_component_with_retry(
-            &repo,
+            &remote,
             directory.path(),
-            &"a".repeat(40),
             &component,
             Some(
                 &LocalSource::probe(snapshot_entry.canonicalize().expect("entry"), &blobs, directory.path())
@@ -3860,7 +5304,7 @@ mod tests {
             ),
             |_, _| {},
             &control,
-            &DownloadWrites::unbounded(),
+            &Arc::new(DownloadWrites::unbounded()),
         )
         .await
         .expect("component from the local copy");
@@ -3965,26 +5409,25 @@ mod tests {
         let component = model_component(&contents);
         let (endpoint, ranges) = serve_source(contents.clone(), usize::MAX, 0);
         let directory = tempfile::tempdir().expect("temporary directory");
-        let repo = source_repository(&endpoint, directory.path());
+        let remote = source_remote(&endpoint);
         let control = TransferControl::new(Duration::from_secs(60));
         let found = directory.path().join("found.gguf");
         std::fs::write(&found, &contents).expect("found file");
         let blobs = directory
             .path()
             .join("hub")
-            .join(hf_repo_dir(&repo.repo_path()))
+            .join(hf_repo_dir(&remote.repository))
             .join("blobs");
         std::fs::create_dir_all(&blobs).expect("blobs");
 
         download_component_with_retry(
-            &repo,
+            &remote,
             directory.path(),
-            &"a".repeat(40),
             &component,
             Some(&LocalSource::Clone(found)),
             |_, _| {},
             &control,
-            &DownloadWrites::unbounded(),
+            &Arc::new(DownloadWrites::unbounded()),
         )
         .await
         .expect("a clone, or a copy where it fails");
@@ -4001,24 +5444,23 @@ mod tests {
         let component = model_component(&contents);
         let (endpoint, ranges) = serve_source(contents.clone(), usize::MAX, 0);
         let directory = tempfile::tempdir().expect("temporary directory");
-        let repo = source_repository(&endpoint, directory.path());
+        let remote = source_remote(&endpoint);
         let control = TransferControl::new(Duration::from_secs(60));
         let blobs = directory
             .path()
             .join("hub")
-            .join(hf_repo_dir(&repo.repo_path()))
+            .join(hf_repo_dir(&remote.repository))
             .join("blobs");
         std::fs::create_dir_all(&blobs).expect("blobs");
 
         download_component_with_retry(
-            &repo,
+            &remote,
             directory.path(),
-            &"a".repeat(40),
             &component,
             Some(&LocalSource::Clone(directory.path().join("vanished.gguf"))),
             |_, _| {},
             &control,
-            &DownloadWrites::unbounded(),
+            &Arc::new(DownloadWrites::unbounded()),
         )
         .await
         .expect("a vanished source is fetched instead");
@@ -4033,7 +5475,7 @@ mod tests {
         let component = model_component(&contents);
         let (endpoint, _ranges) = serve_source(contents, 1024, usize::MAX);
         let directory = tempfile::tempdir().expect("temporary directory");
-        let repo = source_repository(&endpoint, directory.path());
+        let remote = source_remote(&endpoint);
         let control = Arc::new(TransferControl::new(Duration::from_secs(60)));
         let cancel = Arc::clone(&control);
         tokio::spawn(async move {
@@ -4043,14 +5485,13 @@ mod tests {
 
         let started = Instant::now();
         let error = download_component_with_retry(
-            &repo,
+            &remote,
             directory.path(),
-            &"a".repeat(40),
             &component,
             None,
             |_, _| {},
             &control,
-            &DownloadWrites::unbounded(),
+            &Arc::new(DownloadWrites::unbounded()),
         )
         .await
         .expect_err("cancelled download");
@@ -4747,5 +6188,812 @@ mod tests {
         assert_eq!(hits.load(Ordering::SeqCst), 2);
 
         server.abort();
+    }
+
+    #[derive(Clone, Default)]
+    struct MockRangeServerOptions {
+        support_ranges: bool,
+        delay_per_chunk: Duration,
+        /// Per-range-start failure plans: `"503"`, `"truncate"`, `"stall"`.
+        failures: std::collections::BTreeMap<u64, VecDeque<&'static str>>,
+        corrupt_byte_at: Option<usize>,
+        stall_all_after: Option<usize>,
+    }
+
+    #[derive(Default)]
+    struct MockRangeServerStats {
+        requests: Vec<(String, Option<String>, Option<String>)>,
+        in_flight: usize,
+        peak_in_flight: usize,
+    }
+
+    /// Async in-process HTTP server for testing parallel range downloads, retries, fallbacks,
+    /// redirects, and cancellation with concurrent connections.
+    async fn spawn_mock_range_server(
+        contents: Vec<u8>,
+        options: MockRangeServerOptions,
+    ) -> (
+        String,
+        Arc<std::sync::Mutex<MockRangeServerStats>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind server");
+        let endpoint = format!("http://{}", listener.local_addr().expect("server addr"));
+        let contents = Arc::new(contents);
+        let failures = Arc::new(std::sync::Mutex::new(options.failures));
+        let stats = Arc::new(std::sync::Mutex::new(MockRangeServerStats::default()));
+        let server_stats = Arc::clone(&stats);
+        let handle = tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                let contents = Arc::clone(&contents);
+                let failures = Arc::clone(&failures);
+                let stats = Arc::clone(&server_stats);
+                let support_ranges = options.support_ranges;
+                let delay = options.delay_per_chunk;
+                let corrupt_byte_at = options.corrupt_byte_at;
+                let stall_all_after = options.stall_all_after;
+                tokio::spawn(async move {
+                    let (read_half, mut write_half) = socket.into_split();
+                    let mut reader = BufReader::new(read_half);
+                    let mut request_line = String::new();
+                    if reader.read_line(&mut request_line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let path = request_line
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap_or("/")
+                        .to_owned();
+                    let mut range_header = None;
+                    let mut auth_header = None;
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).await.unwrap_or(0) == 0 || line == "\r\n" {
+                            break;
+                        }
+                        if let Some((name, value)) = line.split_once(':') {
+                            if name.eq_ignore_ascii_case("range") {
+                                range_header = Some(value.trim().to_owned());
+                            } else if name.eq_ignore_ascii_case("authorization") {
+                                auth_header = Some(value.trim().to_owned());
+                            }
+                        }
+                    }
+
+                    {
+                        let mut guard = stats.lock().expect("stats");
+                        guard
+                            .requests
+                            .push((path, range_header.clone(), auth_header));
+                        guard.in_flight += 1;
+                        guard.peak_in_flight = guard.peak_in_flight.max(guard.in_flight);
+                    }
+                    struct InFlightGuard(Arc<std::sync::Mutex<MockRangeServerStats>>);
+                    impl Drop for InFlightGuard {
+                        fn drop(&mut self) {
+                            let mut guard = self.0.lock().expect("stats");
+                            guard.in_flight = guard.in_flight.saturating_sub(1);
+                        }
+                    }
+                    let _guard = InFlightGuard(Arc::clone(&stats));
+
+                    if !delay.is_zero() {
+                        tokio::time::sleep(delay).await;
+                    }
+
+                    if !support_ranges {
+                        let mut body = (*contents).clone();
+                        if let Some(idx) = corrupt_byte_at
+                            && idx < body.len()
+                        {
+                            body[idx] ^= 0xff;
+                        }
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = write_half.write_all(header.as_bytes()).await;
+                        let _ = write_half.write_all(&body).await;
+                        return;
+                    }
+
+                    let parsed = range_header
+                        .as_deref()
+                        .and_then(|value| value.strip_prefix("bytes="))
+                        .and_then(|span| span.split_once('-'))
+                        .and_then(|(s, e)| Some((s.parse::<usize>().ok()?, e.parse::<usize>().ok()?)));
+                    let Some((start, end)) = parsed else {
+                        let _ = write_half
+                            .write_all(
+                                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                        return;
+                    };
+
+                    let injected = failures
+                        .lock()
+                        .expect("failures")
+                        .get_mut(&(start as u64))
+                        .and_then(VecDeque::pop_front);
+
+                    if injected == Some("503") {
+                        let _ = write_half
+                            .write_all(
+                                b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                        return;
+                    }
+
+                    let mut body = contents[start..=end].to_vec();
+                    if let Some(idx) = corrupt_byte_at
+                        && idx >= start
+                        && idx <= end
+                    {
+                        body[idx - start] ^= 0xff;
+                    }
+                    let header = format!(
+                        "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\nContent-Range: bytes {start}-{end}/{}\r\nConnection: close\r\n\r\n",
+                        body.len(),
+                        contents.len()
+                    );
+                    let _ = write_half.write_all(header.as_bytes()).await;
+
+                    if let Some(stall_at) = stall_all_after {
+                        let prefix = stall_at.min(body.len());
+                        let _ = write_half.write_all(&body[..prefix]).await;
+                        let _ = write_half.flush().await;
+                        tokio::time::sleep(Duration::from_secs(120)).await;
+                        return;
+                    }
+                    if injected == Some("truncate") {
+                        let half = body.len() / 2;
+                        let _ = write_half.write_all(&body[..half]).await;
+                        let _ = write_half.flush().await;
+                        return;
+                    }
+                    if injected == Some("stall") {
+                        let quarter = body.len() / 4;
+                        let _ = write_half.write_all(&body[..quarter]).await;
+                        let _ = write_half.flush().await;
+                        tokio::time::sleep(Duration::from_secs(120)).await;
+                        return;
+                    }
+                    let _ = write_half.write_all(&body).await;
+                });
+            }
+        });
+        (endpoint, stats, handle)
+    }
+
+    fn test_parallel_tuning(chunk_size: u64, max_concurrency: usize) -> TransferTuning {
+        TransferTuning {
+            chunk_size,
+            max_concurrency,
+            checkpoint_interval: chunk_size * 2,
+            retry_base_delay: Duration::from_millis(10),
+        }
+    }
+
+    #[test]
+    fn parse_content_range_validates_bounds_and_total() {
+        assert_eq!(
+            parse_content_range("bytes 0-1023/4096"),
+            Some((0, 1023, Some(4096)))
+        );
+        assert_eq!(
+            parse_content_range("BYTES 1024-2047/*"),
+            Some((1024, 2047, None))
+        );
+        assert_eq!(parse_content_range("bytes 2048-1024/4096"), None);
+        assert_eq!(parse_content_range("bytes 0-4096/4096"), None);
+        assert_eq!(parse_content_range("items 0-10/20"), None);
+    }
+
+    #[test]
+    fn chunked_checkpoint_rejects_mismatched_counts_and_trailing_bits() {
+        let contents = vec![3_u8; 100_000];
+        let component = model_component(&contents);
+        let mut state = ChunkedDownloadState::new(component.size_bytes, 32_768).expect("4 chunks");
+        state.mark_complete(0);
+        state.mark_complete(3); // tail chunk: 100_000 - 3*32_768 = 1_696 bytes
+        let record = state.record(&component);
+        assert_eq!(record.completed_bytes, 32_768 + 1_696);
+
+        let restored = record
+            .restore_partial(&component.content, component.size_bytes)
+            .expect("valid chunked record");
+        let PartialState::Chunked(restored) = restored else {
+            panic!("expected chunked state");
+        };
+        assert_eq!(restored.missing_chunks(), vec![1, 2]);
+        assert_eq!(restored.completed_bytes, 32_768 + 1_696);
+
+        // Trailing bit outside 4-chunk count (bit 4 set -> 0x10) must be rejected.
+        let mut bad_bits = state.record(&component);
+        bad_bits.chunks.as_mut().unwrap().completed_bitmap = "19".to_owned();
+        assert!(
+            bad_bits
+                .restore_partial(&component.content, component.size_bytes)
+                .is_none()
+        );
+
+        // Mismatched completed_bytes must be rejected.
+        let mut bad_bytes = state.record(&component);
+        bad_bytes.completed_bytes += 1;
+        assert!(
+            bad_bytes
+                .restore_partial(&component.content, component.size_bytes)
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn parallel_chunked_download_runs_concurrently_and_verifies_sha256() {
+        // Non-multiple of chunk_size (250_000 = 7 * 32_768 + 20_624 -> 8 chunks).
+        let contents = (0..250_000_u32)
+            .map(|i| ((i * 31 + 17) % 251) as u8)
+            .collect::<Vec<_>>();
+        let component = model_component(&contents);
+        let (endpoint, stats, server) = spawn_mock_range_server(
+            contents.clone(),
+            MockRangeServerOptions {
+                support_ranges: true,
+                delay_per_chunk: Duration::from_millis(40),
+                ..Default::default()
+            },
+        )
+        .await;
+
+        let directory = tempfile::tempdir().expect("tempdir");
+        let remote = source_remote(&endpoint).with_tuning(test_parallel_tuning(32_768, 4));
+        let blobs = directory
+            .path()
+            .join("hub")
+            .join(hf_repo_dir(&remote.repository))
+            .join("blobs");
+        tokio::fs::create_dir_all(&blobs).await.expect("blobs");
+        let control = TransferControl::new(Duration::from_secs(10));
+        let writes = Arc::new(DownloadWrites::unbounded());
+        let mut progress_log = Vec::new();
+
+        download_component_with_retry(
+            &remote,
+            directory.path(),
+            &component,
+            None,
+            |completed, stage| progress_log.push((completed, stage)),
+            &control,
+            &writes,
+        )
+        .await
+        .expect("parallel download succeeds");
+
+        let paths = DownloadComponentPaths::new(&blobs, &blob_key(&component.content));
+        assert_eq!(tokio::fs::read(&paths.blob).await.expect("blob"), contents);
+        assert!(!paths.partial.exists(), "partial file renamed onto blob");
+        assert!(
+            recover_completed_blob(&paths, &component)
+                .await
+                .expect("recover completed"),
+            "final verified checkpoint allows instant recovery without rehashing"
+        );
+
+        let observed = stats.lock().expect("stats");
+        assert_eq!(observed.requests.len(), 8, "all 8 chunks fetched once");
+        assert!(
+            observed.peak_in_flight >= 2,
+            "expected parallel range requests, peak_in_flight was {}",
+            observed.peak_in_flight
+        );
+
+        // Progress must be monotonic, never exceed total_bytes, and end with Verifying at total.
+        assert!(!progress_log.is_empty());
+        let mut prev = 0_u64;
+        for &(completed, _) in &progress_log {
+            assert!(completed >= prev, "progress decreased: {completed} < {prev}");
+            assert!(
+                completed <= component.size_bytes,
+                "progress exceeded total: {completed} > {}",
+                component.size_bytes
+            );
+            prev = completed;
+        }
+        assert_eq!(
+            *progress_log.last().unwrap(),
+            (component.size_bytes, DownloadStage::Verifying)
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn parallel_chunked_resume_fetches_only_missing_chunks_and_verifies_sha256() {
+        let contents = (0..250_000_u32)
+            .map(|i| ((i * 19 + 7) % 251) as u8)
+            .collect::<Vec<_>>();
+        let component = model_component(&contents);
+        let chunk_size = 32_768_u64;
+        let directory = tempfile::tempdir().expect("tempdir");
+        let remote_blobs = directory
+            .path()
+            .join("hub")
+            .join(hf_repo_dir("owner/repository"))
+            .join("blobs");
+        tokio::fs::create_dir_all(&remote_blobs)
+            .await
+            .expect("blobs");
+        let paths = DownloadComponentPaths::new(&remote_blobs, &blob_key(&component.content));
+
+        // Simulate a crashed partial download with non-contiguous completed chunks {0, 2, 5}.
+        let mut partial_bytes = vec![0_u8; contents.len()];
+        let mut state = ChunkedDownloadState::new(component.size_bytes, chunk_size).unwrap();
+        for completed_index in [0_usize, 2, 5] {
+            let range = state.chunk_range(completed_index);
+            let (s, e) = (range.start as usize, range.end as usize);
+            partial_bytes[s..e].copy_from_slice(&contents[s..e]);
+            state.mark_complete(completed_index);
+        }
+        tokio::fs::write(&paths.partial, &partial_bytes)
+            .await
+            .expect("seed partial");
+        atomic_json(&paths.checkpoint, &state.record(&component))
+            .await
+            .expect("seed checkpoint");
+
+        // Recoverable bytes must report exact completed chunk sum (3 * 32_768), not file len.
+        assert_eq!(
+            recoverable_download_bytes(&paths, &component.content, component.size_bytes).await,
+            3 * chunk_size
+        );
+
+        let (endpoint, stats, server) = spawn_mock_range_server(
+            contents.clone(),
+            MockRangeServerOptions {
+                support_ranges: true,
+                ..Default::default()
+            },
+        )
+        .await;
+        let remote = source_remote(&endpoint).with_tuning(test_parallel_tuning(chunk_size, 4));
+        let control = TransferControl::new(Duration::from_secs(10));
+        let writes = Arc::new(DownloadWrites::unbounded());
+        let mut progress_log = Vec::new();
+
+        download_component_with_retry(
+            &remote,
+            directory.path(),
+            &component,
+            None,
+            |completed, stage| progress_log.push((completed, stage)),
+            &control,
+            &writes,
+        )
+        .await
+        .expect("resumed parallel download");
+
+        assert_eq!(tokio::fs::read(&paths.blob).await.expect("blob"), contents);
+        let requested_ranges: std::collections::BTreeSet<String> = stats
+            .lock()
+            .expect("stats")
+            .requests
+            .iter()
+            .filter_map(|(_, range, _)| range.clone())
+            .collect();
+        // Only missing chunks {1, 3, 4, 6, 7} should have been requested.
+        let expected_ranges: std::collections::BTreeSet<String> = [1_usize, 3, 4, 6, 7]
+            .into_iter()
+            .map(|idx| {
+                let r = state.chunk_range(idx);
+                format!("bytes={}-{}", r.start, r.end - 1)
+            })
+            .collect();
+        assert_eq!(requested_ranges, expected_ranges);
+        assert_eq!(progress_log[0], (3 * chunk_size, DownloadStage::Downloading));
+        assert_eq!(
+            *progress_log.last().unwrap(),
+            (component.size_bytes, DownloadStage::Verifying)
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn transient_chunk_failures_retry_without_corrupting_other_chunks_or_double_counting() {
+        let contents = (0..256 * 1024_u32)
+            .map(|i| ((i * 29 + 3) % 251) as u8)
+            .collect::<Vec<_>>();
+        let component = model_component(&contents);
+        let chunk_size = 32 * 1024_u64;
+        let mut failures = std::collections::BTreeMap::new();
+        // Chunk 1 fails with 503 twice, then succeeds.
+        failures.insert(chunk_size, VecDeque::from(["503", "503"]));
+        // Chunk 3 truncates mid-body once, then succeeds.
+        failures.insert(3 * chunk_size, VecDeque::from(["truncate"]));
+        // Chunk 5 stalls once (tripping stall_timeout), then succeeds.
+        failures.insert(5 * chunk_size, VecDeque::from(["stall"]));
+
+        let (endpoint, _stats, server) = spawn_mock_range_server(
+            contents.clone(),
+            MockRangeServerOptions {
+                support_ranges: true,
+                failures,
+                ..Default::default()
+            },
+        )
+        .await;
+        let directory = tempfile::tempdir().expect("tempdir");
+        let remote = source_remote(&endpoint).with_tuning(test_parallel_tuning(chunk_size, 4));
+        let blobs = directory
+            .path()
+            .join("hub")
+            .join(hf_repo_dir(&remote.repository))
+            .join("blobs");
+        tokio::fs::create_dir_all(&blobs).await.expect("blobs");
+        let control = TransferControl::new(Duration::from_millis(250));
+        let writes = Arc::new(DownloadWrites::unbounded());
+        let mut progress_log = Vec::new();
+
+        download_component_with_retry(
+            &remote,
+            directory.path(),
+            &component,
+            None,
+            |completed, stage| progress_log.push((completed, stage)),
+            &control,
+            &writes,
+        )
+        .await
+        .expect("transient chunk failures recover cleanly");
+
+        let paths = DownloadComponentPaths::new(&blobs, &blob_key(&component.content));
+        assert_eq!(tokio::fs::read(&paths.blob).await.expect("blob"), contents);
+
+        // Verify strictly monotonic progress with zero double-counting past total_bytes.
+        let mut prev = 0_u64;
+        for &(completed, _) in &progress_log {
+            assert!(completed >= prev, "progress regressed: {completed} < {prev}");
+            assert!(
+                completed <= component.size_bytes,
+                "progress double-counted past total: {completed} > {}",
+                component.size_bytes
+            );
+            prev = completed;
+        }
+        assert_eq!(prev, component.size_bytes);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn non_range_server_falls_back_cleanly_to_single_stream_download() {
+        let contents = (0..180_000_u32)
+            .map(|i| ((i * 13 + 5) % 251) as u8)
+            .collect::<Vec<_>>();
+        let component = model_component(&contents);
+        let (endpoint, stats, server) = spawn_mock_range_server(
+            contents.clone(),
+            MockRangeServerOptions {
+                support_ranges: false,
+                ..Default::default()
+            },
+        )
+        .await;
+        let directory = tempfile::tempdir().expect("tempdir");
+        let remote = source_remote(&endpoint).with_tuning(test_parallel_tuning(32_768, 4));
+        let blobs = directory
+            .path()
+            .join("hub")
+            .join(hf_repo_dir(&remote.repository))
+            .join("blobs");
+        tokio::fs::create_dir_all(&blobs).await.expect("blobs");
+        let control = TransferControl::new(Duration::from_secs(10));
+        let writes = Arc::new(DownloadWrites::unbounded());
+        let mut progress_log = Vec::new();
+
+        download_component_with_retry(
+            &remote,
+            directory.path(),
+            &component,
+            None,
+            |completed, stage| progress_log.push((completed, stage)),
+            &control,
+            &writes,
+        )
+        .await
+        .expect("200 OK fallback succeeds");
+
+        let paths = DownloadComponentPaths::new(&blobs, &blob_key(&component.content));
+        assert_eq!(tokio::fs::read(&paths.blob).await.expect("blob"), contents);
+        assert_eq!(
+            stats.lock().expect("stats").requests.len(),
+            1,
+            "200 OK fallback must stream the initial response without a redundant request"
+        );
+        let mut prev = 0_u64;
+        for &(completed, _) in &progress_log {
+            assert!(completed >= prev);
+            assert!(completed <= component.size_bytes);
+            prev = completed;
+        }
+        assert_eq!(
+            *progress_log.last().unwrap(),
+            (component.size_bytes, DownloadStage::Verifying)
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn parallel_cancellation_stops_all_in_flight_workers_promptly() {
+        let contents = vec![42_u8; 256 * 1024];
+        let component = model_component(&contents);
+        let (endpoint, stats, server) = spawn_mock_range_server(
+            contents,
+            MockRangeServerOptions {
+                support_ranges: true,
+                stall_all_after: Some(1024),
+                ..Default::default()
+            },
+        )
+        .await;
+        let directory = tempfile::tempdir().expect("tempdir");
+        let remote = source_remote(&endpoint).with_tuning(test_parallel_tuning(32 * 1024, 4));
+        let blobs = directory
+            .path()
+            .join("hub")
+            .join(hf_repo_dir(&remote.repository))
+            .join("blobs");
+        tokio::fs::create_dir_all(&blobs).await.expect("blobs");
+        let control = TransferControl::new(Duration::from_secs(60));
+        let cancel = control.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            cancel.cancel();
+        });
+
+        let started = Instant::now();
+        let error = download_component_with_retry(
+            &remote,
+            directory.path(),
+            &component,
+            None,
+            |_, _| {},
+            &control,
+            &Arc::new(DownloadWrites::unbounded()),
+        )
+        .await
+        .expect_err("cancelled parallel download");
+
+        assert!(matches!(error.kind, DownloadErrorKind::Cancelled));
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "parallel cancellation took {:?}",
+            started.elapsed()
+        );
+        assert!(
+            stats.lock().expect("stats").peak_in_flight >= 2,
+            "multiple workers were in flight before cancellation"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn parallel_chunked_download_rejects_corrupted_chunk_before_publishing_blob() {
+        let contents = (0..160_000_u32)
+            .map(|i| ((i * 41 + 11) % 251) as u8)
+            .collect::<Vec<_>>();
+        let component = model_component(&contents);
+        let (endpoint, _stats, server) = spawn_mock_range_server(
+            contents,
+            MockRangeServerOptions {
+                support_ranges: true,
+                corrupt_byte_at: Some(90_000),
+                ..Default::default()
+            },
+        )
+        .await;
+        let directory = tempfile::tempdir().expect("tempdir");
+        let remote = source_remote(&endpoint).with_tuning(test_parallel_tuning(32_768, 4));
+        let blobs = directory
+            .path()
+            .join("hub")
+            .join(hf_repo_dir(&remote.repository))
+            .join("blobs");
+        tokio::fs::create_dir_all(&blobs).await.expect("blobs");
+        let control = TransferControl::new(Duration::from_secs(10));
+
+        let error = download_component_with_retry(
+            &remote,
+            directory.path(),
+            &component,
+            None,
+            |_, _| {},
+            &control,
+            &Arc::new(DownloadWrites::unbounded()),
+        )
+        .await
+        .expect_err("corrupted chunk must fail SHA-256 verification");
+
+        assert!(matches!(error.kind, DownloadErrorKind::Integrity));
+        assert!(!error.retryable());
+        assert!(!error.resumable());
+        let paths = DownloadComponentPaths::new(&blobs, &blob_key(&component.content));
+        assert!(!paths.blob.exists(), "corrupted blob must never be published");
+        assert!(!paths.partial.exists(), "corrupted partial must be discarded");
+        assert!(
+            !paths.checkpoint.exists(),
+            "corrupted checkpoint must be discarded"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn parallel_download_reuses_redirected_cdn_without_token_and_refreshes_expired_url() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let contents = (0..160_000_u32)
+            .map(|i| ((i * 23 + 9) % 251) as u8)
+            .collect::<Vec<_>>();
+        let component = model_component(&contents);
+
+        // CDN server: serves `/v1` (expires with 403 after 2 requests) and `/v2` (always succeeds).
+        // Must NEVER receive the Hub Bearer token.
+        let cdn_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind cdn");
+        let cdn_addr = cdn_listener.local_addr().expect("cdn addr");
+        let cdn_contents = Arc::new(contents.clone());
+        let cdn_v1_hits = Arc::new(AtomicUsize::new(0));
+        let cdn_saw_auth = Arc::new(AtomicBool::new(false));
+        let cdn_server = {
+            let cdn_contents = Arc::clone(&cdn_contents);
+            let cdn_v1_hits = Arc::clone(&cdn_v1_hits);
+            let cdn_saw_auth = Arc::clone(&cdn_saw_auth);
+            tokio::spawn(async move {
+                while let Ok((socket, _)) = cdn_listener.accept().await {
+                    let cdn_contents = Arc::clone(&cdn_contents);
+                    let cdn_v1_hits = Arc::clone(&cdn_v1_hits);
+                    let cdn_saw_auth = Arc::clone(&cdn_saw_auth);
+                    tokio::spawn(async move {
+                        let (r, mut w) = socket.into_split();
+                        let mut reader = BufReader::new(r);
+                        let mut req_line = String::new();
+                        if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
+                            return;
+                        }
+                        let path = req_line.split_whitespace().nth(1).unwrap_or("/").to_owned();
+                        let mut range_header = None;
+                        loop {
+                            let mut line = String::new();
+                            if reader.read_line(&mut line).await.unwrap_or(0) == 0 || line == "\r\n"
+                            {
+                                break;
+                            }
+                            if let Some((k, v)) = line.split_once(':') {
+                                if k.eq_ignore_ascii_case("range") {
+                                    range_header = Some(v.trim().to_owned());
+                                } else if k.eq_ignore_ascii_case("authorization") {
+                                    cdn_saw_auth.store(true, Ordering::SeqCst);
+                                }
+                            }
+                        }
+                        if path == "/v1" && cdn_v1_hits.fetch_add(1, Ordering::SeqCst) >= 2 {
+                            let _ = w
+                                .write_all(
+                                    b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                )
+                                .await;
+                            return;
+                        }
+                        let (start, end) = range_header
+                            .as_deref()
+                            .and_then(|v| v.strip_prefix("bytes="))
+                            .and_then(|s| s.split_once('-'))
+                            .and_then(|(a, b)| Some((a.parse::<usize>().ok()?, b.parse::<usize>().ok()?)))
+                            .expect("range header");
+                        let body = &cdn_contents[start..=end];
+                        let header = format!(
+                            "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\nContent-Range: bytes {start}-{end}/{}\r\nConnection: close\r\n\r\n",
+                            body.len(),
+                            cdn_contents.len()
+                        );
+                        let _ = w.write_all(header.as_bytes()).await;
+                        let _ = w.write_all(body).await;
+                    });
+                }
+            })
+        };
+
+        // Hub server: requires Bearer token; 1st hit redirects to `/v1`, later hits redirect to `/v2`.
+        let hub_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind hub");
+        let hub_addr = hub_listener.local_addr().expect("hub addr");
+        let hub_hits = Arc::new(AtomicUsize::new(0));
+        let hub_server = {
+            let hub_hits = Arc::clone(&hub_hits);
+            tokio::spawn(async move {
+                while let Ok((socket, _)) = hub_listener.accept().await {
+                    let hub_hits = Arc::clone(&hub_hits);
+                    tokio::spawn(async move {
+                        let (r, mut w) = socket.into_split();
+                        let mut reader = BufReader::new(r);
+                        let mut req_line = String::new();
+                        if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
+                            return;
+                        }
+                        let mut auth = None;
+                        loop {
+                            let mut line = String::new();
+                            if reader.read_line(&mut line).await.unwrap_or(0) == 0 || line == "\r\n"
+                            {
+                                break;
+                            }
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.eq_ignore_ascii_case("authorization")
+                            {
+                                auth = Some(v.trim().to_owned());
+                            }
+                        }
+                        if auth.as_deref() != Some("Bearer hf_secret") {
+                            let _ = w
+                                .write_all(
+                                    b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                )
+                                .await;
+                            return;
+                        }
+                        let hit = hub_hits.fetch_add(1, Ordering::SeqCst);
+                        let target = if hit == 0 {
+                            format!("http://{cdn_addr}/v1")
+                        } else {
+                            format!("http://{cdn_addr}/v2")
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 302 Found\r\nLocation: {target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = w.write_all(resp.as_bytes()).await;
+                    });
+                }
+            })
+        };
+
+        let directory = tempfile::tempdir().expect("tempdir");
+        let remote = source_remote_with_token(
+            &format!("http://{hub_addr}"),
+            Some("hf_secret".to_owned()),
+        )
+        .with_tuning(test_parallel_tuning(32_768, 4));
+        let blobs = directory
+            .path()
+            .join("hub")
+            .join(hf_repo_dir(&remote.repository))
+            .join("blobs");
+        tokio::fs::create_dir_all(&blobs).await.expect("blobs");
+        let control = TransferControl::new(Duration::from_secs(10));
+
+        download_component_with_retry(
+            &remote,
+            directory.path(),
+            &component,
+            None,
+            |_, _| {},
+            &control,
+            &Arc::new(DownloadWrites::unbounded()),
+        )
+        .await
+        .expect("redirected download with presigned URL expiry refresh succeeds");
+
+        let paths = DownloadComponentPaths::new(&blobs, &blob_key(&component.content));
+        assert_eq!(tokio::fs::read(&paths.blob).await.expect("blob"), contents);
+        assert!(
+            !cdn_saw_auth.load(Ordering::SeqCst),
+            "Hub Bearer token must never be forwarded to a redirected CDN origin"
+        );
+        assert!(
+            hub_hits.load(Ordering::SeqCst) >= 2,
+            "expired CDN URL must trigger re-resolution through Hub origin"
+        );
+        hub_server.abort();
+        cdn_server.abort();
     }
 }

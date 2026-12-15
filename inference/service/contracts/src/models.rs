@@ -1051,7 +1051,7 @@ mod schema {
 
     /// A drafter's files, independent of which model uses it.
     #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
     #[serde(tag = "_tag", rename_all = "PascalCase", deny_unknown_fields)]
     pub enum DrafterReference {
         Embedded,

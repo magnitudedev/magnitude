@@ -20,7 +20,7 @@ use magnitude_executor::UnpreparedUnits;
 use magnitude_family_contracts::PreparedModelInput;
 use magnitude_generation::{DetailedUsage, FinishReason, Options, OutputToken};
 use magnitude_scheduler::prefix_cache::PrefixRetention;
-pub use magnitude_scheduler::protocol::{RoomAnswer, RoomRefusal};
+pub use magnitude_scheduler::protocol::{HotReloadError, HotReloadReceipt, RoomAnswer, RoomRefusal};
 use seismic::measure::Record;
 use seismic::{PointKey, StoreIdentity};
 use serde::{Deserialize, Serialize};
@@ -35,13 +35,7 @@ pub struct EngineBuild(pub String);
 
 impl EngineBuild {
     pub fn current() -> Self {
-        static BUILD: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
-            magnitude_executor::combine_build_identity(
-                env!("MAGNITUDE_ENGINE_RUST_BUILD"),
-                magnitude_kernels_bundle::identity(),
-            )
-        });
-        Self(BUILD.clone())
+        Self(env!("MAGNITUDE_ENGINE_BUILD").to_owned())
     }
 }
 
@@ -84,21 +78,51 @@ pub struct Admission {
     pub output_capacity: usize,
 }
 
+/// Serializable wire representation of `magnitude_executor::programs::RowClass`
+/// for live serving hot-reload commands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum HotReloadRowClass {
+    Decode { segments: usize },
+    Verify { rows: usize, segments: usize },
+    Prefill { rows: usize, segments: usize },
+}
+
+impl From<HotReloadRowClass> for magnitude_executor::programs::RowClass {
+    fn from(value: HotReloadRowClass) -> Self {
+        match value {
+            HotReloadRowClass::Decode { segments } => Self::Decode { segments },
+            HotReloadRowClass::Verify { rows, segments } => Self::Verify { rows, segments },
+            HotReloadRowClass::Prefill { rows, segments } => Self::Prefill { rows, segments },
+        }
+    }
+}
+
+impl From<magnitude_executor::programs::RowClass> for HotReloadRowClass {
+    fn from(value: magnitude_executor::programs::RowClass) -> Self {
+        match value {
+            magnitude_executor::programs::RowClass::Decode { segments } => {
+                Self::Decode { segments }
+            }
+            magnitude_executor::programs::RowClass::Verify { rows, segments } => {
+                Self::Verify { rows, segments }
+            }
+            magnitude_executor::programs::RowClass::Prefill { rows, segments } => {
+                Self::Prefill { rows, segments }
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum HostMessage {
     Hello { build: EngineBuild },
-    /// Load `manifest`'s model and serve it. A load never searches: each
-    /// tuning unit is prepared from its stored record. At a unit the kernel
-    /// cache has no record for, the load does what `unprepared` says: it
-    /// places nothing, answers `Unprepared` and exits, or it prepares the
-    /// unit at its canonical default and goes on.
+    /// Load and serve the model. The caller chooses whether to stop before
+    /// opening any device when a preparation marker is missing.
     Load {
         manifest: ExecutionManifest,
         unprepared: UnpreparedUnits,
     },
-    /// Search the tuning units of `manifest`'s model the kernel cache has no
-    /// record for, on the device its load selects, publishing each record;
-    /// then exit without loading the model. The only search there is.
+    /// Prewarm the compiler on the selected topology, then exit.
     Prepare {
         manifest: ExecutionManifest,
     },
@@ -141,6 +165,12 @@ pub enum HostMessage {
     /// The measurement job stored new records: price the experts again
     /// from what is stored.
     Reprice,
+    /// Hot-reload the live target program's compiled plan for `(row_class, demand_bits)`
+    /// in place via `TargetProgram::hot_reload_row_class`.
+    HotReloadRowClass {
+        row_class: HotReloadRowClass,
+        demand_bits: u32,
+    },
     Shutdown,
 }
 
@@ -165,7 +195,7 @@ pub struct TuningWork {
 pub enum LoadProgress {
     /// Device selection, planning and opening the device.
     Preparing,
-    /// Compiling mandatory baseline kernels for the device before tuning search.
+    /// Compiling the kernels selected for this device.
     Compiling { completed: u64, total: u64 },
     /// Tuning kernels for the device. Reported only by a Prepare that searches, never by a
     /// load: `total` is the tuning time in milliseconds and `completed` the milliseconds
@@ -278,8 +308,8 @@ pub enum WorkerMessage {
     MeasureFinished {
         failures: Vec<MeasureFailure>,
     },
-    /// A `Load` asked to report tuning units without a stored record met
-    /// one and placed nothing; the worker exits after this message.
+    /// The requested marker was missing, or a warm-up did not complete.
+    /// The worker exits after this message.
     Unprepared,
     LoadFailed {
         error: LoadError,
@@ -322,6 +352,10 @@ pub enum WorkerMessage {
     /// cannot answer it. A claim the host released is answered by no
     /// message, as is one the model's end released (`Unloaded` follows).
     MeasurementRoom { claim: RoomClaimId, room: Result<RoomAnswer, RequestError> },
+    /// The answer to `HostMessage::HotReloadRowClass`.
+    HotReloaded {
+        result: Result<Result<HotReloadReceipt, HotReloadError>, RequestError>,
+    },
     /// The model stopped serving. Every open request has already received
     /// its terminal outcome; the worker exits after this message.
     Unloaded { cause: UnloadCause },
@@ -434,5 +468,33 @@ mod tests {
         assert_eq!(round_trip(&refusal), refusal);
         let modalities = InputModalities { image: true };
         assert_eq!(round_trip(&modalities), modalities);
+
+        let reload_req = HostMessage::HotReloadRowClass {
+            row_class: HotReloadRowClass::Decode { segments: 1 },
+            demand_bits: magnitude_executor::Demand::SELECT.bits(),
+        };
+        let HostMessage::HotReloadRowClass {
+            row_class,
+            demand_bits,
+        } = round_trip(&reload_req)
+        else {
+            panic!("hot-reload request changed shape");
+        };
+        assert_eq!(row_class, HotReloadRowClass::Decode { segments: 1 });
+        assert_eq!(demand_bits, magnitude_executor::Demand::SELECT.bits());
+
+        let incompatible = HotReloadError::IncompatibleReload {
+            active_generation: 7,
+            reason: "kv dtype mismatch".into(),
+        };
+        let WorkerMessage::HotReloaded {
+            result: Ok(Err(decoded_err)),
+        } = round_trip(&WorkerMessage::HotReloaded {
+            result: Ok(Err(incompatible.clone())),
+        })
+        else {
+            panic!("hot-reload incompatible error changed shape");
+        };
+        assert_eq!(decoded_err, incompatible);
     }
 }

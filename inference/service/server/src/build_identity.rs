@@ -30,8 +30,7 @@ pub fn identity() -> IcnBinaryIdentity {
     }
 }
 
-/// The engine build identity: engine version plus the digest of the engine sources, which
-/// includes the native kernel bundle.
+/// The same engine build identity the worker checks during its handshake.
 pub fn native_build() -> String {
     EngineBuild::current().0
 }

@@ -199,15 +199,65 @@ impl StoreArgs {
         ))
     }
 
-    /// The store, presenting `HF_TOKEN` on Hub requests when it is set.
+    /// The store, presenting a resolved Hugging Face Hub token when configured via environment or
+    /// cached login token file (`HF_TOKEN`, `HUGGING_FACE_HUB_TOKEN`, `HF_TOKEN_PATH`,
+    /// `$HF_HOME/token`, `$XDG_CACHE_HOME/huggingface/token`, or `~/.cache/huggingface/token`).
     async fn open(&self) -> anyhow::Result<Arc<ManagedModelStore>> {
         let (model_store, cache_root) = self.roots()?;
         let models = open_catalog_models(model_store, cache_root, self.hf_caches.clone()).await?;
-        if let Ok(token) = std::env::var("HF_TOKEN") {
+        if let Some(token) = resolve_hub_token() {
             models.configure_hub_credential(Some(token))?;
         }
         Ok(models)
     }
+}
+
+fn resolve_hub_token() -> Option<String> {
+    resolve_hub_token_with(|key| std::env::var_os(key))
+}
+
+fn resolve_hub_token_with(
+    env: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Option<String> {
+    if env("HF_HUB_DISABLE_IMPLICIT_TOKEN").is_some_and(|value| !value.is_empty()) {
+        return None;
+    }
+    for key in ["HF_TOKEN", "HUGGING_FACE_HUB_TOKEN"] {
+        if let Some(value) = env(key)
+            && let Ok(text) = value.into_string()
+        {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    if let Some(path) = env("HF_TOKEN_PATH").filter(|value| !value.is_empty())
+        && let Some(token) = read_token_file(Path::new(&path))
+    {
+        return Some(token);
+    }
+    let hf_home = env("HF_HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            env("XDG_CACHE_HOME")
+                .filter(|value| !value.is_empty())
+                .map(|xdg| PathBuf::from(xdg).join("huggingface"))
+        })
+        .or_else(|| {
+            env("HOME")
+                .or_else(|| env("USERPROFILE"))
+                .filter(|value| !value.is_empty())
+                .map(|home| PathBuf::from(home).join(".cache").join("huggingface"))
+        })?;
+    read_token_file(&hf_home.join("token"))
+}
+
+fn read_token_file(path: &Path) -> Option<String> {
+    let contents = std::fs::read_to_string(path).ok()?;
+    let trimmed = contents.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
 /// Where a weight sample is read from.
@@ -841,5 +891,79 @@ mod tests {
         let parent = normalized.parent().expect("bare filename has a parent");
         assert!(!parent.as_os_str().is_empty());
         assert_eq!(parent, std::env::current_dir().expect("cwd"));
+    }
+
+    #[test]
+    fn resolve_hub_token_follows_huggingface_precedence() {
+        let dir = std::env::temp_dir().join(format!(
+            "catalog-tool-token-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        struct RemoveOnDrop(PathBuf);
+        impl Drop for RemoveOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = RemoveOnDrop(dir.clone());
+        let explicit_file = dir.join("explicit-token");
+        let hf_home = dir.join("hf-home");
+        let home_dir = dir.join("home");
+        std::fs::create_dir_all(&hf_home).expect("hf_home");
+        std::fs::create_dir_all(home_dir.join(".cache/huggingface")).expect("home cache");
+        std::fs::write(&explicit_file, "hf_explicit_file\n").expect("explicit token file");
+        std::fs::write(hf_home.join("token"), "hf_home_token\n").expect("hf_home token");
+        std::fs::write(home_dir.join(".cache/huggingface/token"), "hf_cached_token\n")
+            .expect("cached token");
+
+        let lookup = |pairs: &[(&str, &std::ffi::OsStr)]| {
+            let map: std::collections::HashMap<String, std::ffi::OsString> = pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect();
+            resolve_hub_token_with(move |key| map.get(key).cloned())
+        };
+
+        assert_eq!(
+            lookup(&[
+                ("HF_TOKEN", " hf_primary ".as_ref()),
+                ("HUGGING_FACE_HUB_TOKEN", "hf_legacy".as_ref()),
+                ("HF_TOKEN_PATH", explicit_file.as_os_str()),
+            ]),
+            Some("hf_primary".to_owned())
+        );
+        assert_eq!(
+            lookup(&[
+                ("HF_TOKEN", "   ".as_ref()),
+                ("HUGGING_FACE_HUB_TOKEN", "hf_legacy".as_ref()),
+            ]),
+            Some("hf_legacy".to_owned())
+        );
+        assert_eq!(
+            lookup(&[
+                ("HF_TOKEN_PATH", explicit_file.as_os_str()),
+                ("HF_HOME", hf_home.as_os_str()),
+            ]),
+            Some("hf_explicit_file".to_owned())
+        );
+        assert_eq!(
+            lookup(&[
+                ("HF_HOME", hf_home.as_os_str()),
+                ("HOME", home_dir.as_os_str()),
+            ]),
+            Some("hf_home_token".to_owned())
+        );
+        assert_eq!(
+            lookup(&[("HOME", home_dir.as_os_str())]),
+            Some("hf_cached_token".to_owned())
+        );
+        assert_eq!(
+            lookup(&[
+                ("HF_HUB_DISABLE_IMPLICIT_TOKEN", "1".as_ref()),
+                ("HF_TOKEN", "hf_primary".as_ref()),
+            ]),
+            None
+        );
     }
 }

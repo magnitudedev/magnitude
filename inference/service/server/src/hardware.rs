@@ -142,7 +142,11 @@ pub fn reported_by(by: ReportedBy) -> HardwareReportedBy {
         ReportedBy::MetalMaxBufferLength => HardwareReportedBy::MetalMaxBufferLength,
         ReportedBy::MetalRecommendedWorkingSet => HardwareReportedBy::MetalRecommendedWorkingSet,
         ReportedBy::MetalWorkingSetUnallocated => HardwareReportedBy::MetalWorkingSetUnallocated,
-        ReportedBy::CudaTotalMemory => HardwareReportedBy::CudaTotalMemory,
+        // The wire distinguishes total capacity from context-adjusted
+        // capacity. Keep the specific total provider in the topology.
+        ReportedBy::CudaTotalMemory
+        | ReportedBy::CudaNvmlPhysical
+        | ReportedBy::CudaDriverTotal => HardwareReportedBy::CudaTotalMemory,
         ReportedBy::CudaUsableMemory | ReportedBy::DxgiLocalBudget => {
             HardwareReportedBy::CudaUsableMemory
         }
@@ -636,5 +640,119 @@ mod tests {
             reported_by(ReportedBy::DxgiNonLocalBudget),
             HardwareReportedBy::DxgiDedicatedMemory
         );
+    }
+
+    #[test]
+    fn snapshot_reports_memory_limits_physical_free_os_limit_and_diagnostics() {
+        const GIB: u64 = 1 << 30;
+        let topology = seismic::fixtures::recorded::rtx3090();
+        let host_phys = topology.host_ram().capacity().value;
+        let gpu_phys_id = topology
+            .physical_devices()
+            .iter()
+            .find(|p| p.memory() == DeviceMemory::Own)
+            .expect("discrete GPU")
+            .identity()
+            .clone();
+
+        // Simulate cgroup/OS cap at `host_phys - 8 GiB`, with 4 GiB user reserve and 20 GiB user cap.
+        let os_total = host_phys - 8 * GIB;
+        let user_reserve = 4 * GIB;
+        let host_cap = 20 * GIB;
+        let raw_free = 30 * GIB;
+        let now = std::time::Instant::now();
+        let mut devices = std::collections::BTreeMap::new();
+        devices.insert(
+            gpu_phys_id,
+            seismic::StoreMemoryLimit {
+                max_bytes: Some(12 * GIB),
+                reserve_bytes: Some(2 * GIB),
+            },
+        );
+        let memory_limits = seismic::MemoryLimits {
+            host: seismic::StoreMemoryLimit {
+                max_bytes: Some(host_cap),
+                reserve_bytes: Some(user_reserve),
+            },
+            vram: seismic::StoreMemoryLimit {
+                max_bytes: Some(16 * GIB),
+                reserve_bytes: None,
+            },
+            devices,
+        };
+        let status = Status {
+            sample: seismic::Sample {
+                taken: std::time::SystemTime::now(),
+                host: seismic::HostSample {
+                    at: now,
+                    page_bytes: 4096,
+                    total: os_total - user_reserve,
+                    supply: seismic::Supply {
+                        free_beyond_target: (raw_free - user_reserve) as i64,
+                        clean_cache: 0,
+                        cold_reclaimable: 0,
+                    },
+                    reclaim_band: 0,
+                    counted: seismic::Counted {
+                        at: now,
+                        lag: std::time::Duration::ZERO,
+                    },
+                    cold: seismic::ColdPages::default(),
+                    evicted_anon: 0,
+                    own_reclaimed: None,
+                    wired: None,
+                    harm: None,
+                    pressure: Some(seismic::PressureLevel::Normal),
+                    lag: seismic::Lag {
+                        release: std::time::Duration::ZERO,
+                        growth: std::time::Duration::ZERO,
+                    },
+                    user_reserve,
+                    user_cap: Some(host_cap),
+                },
+                volumes: Vec::new(),
+                executors: topology.executors().iter().map(|e| e.id()).collect(),
+                grants: Vec::new(),
+                memory_limits,
+            },
+            runtime: RuntimeStatus::default(),
+        };
+        let extra_diag = HardwareBackendDiagnostic {
+            source: HardwareDiagnosticSource::Host,
+            message: "configured host maxBytes clamped".to_owned(),
+        };
+        let snap = snapshot(
+            &topology,
+            &status,
+            &ServedVolumes::new(Arc::new(VolumeReserves::new(None))),
+            &ServingDevice::of(seismic::ExecutorSelector::HostCpu),
+            std::slice::from_ref(&extra_diag),
+        )
+        .expect("snapshot");
+
+        assert_eq!(snap.host_ram.store.total_capacity_bytes, host_phys);
+        assert_eq!(snap.host_ram.store.allocation_capacity_bytes, host_cap);
+        assert!(snap.host_ram.store.os_limited);
+        assert_eq!(snap.host_ram.store.os_capacity_bytes, Some(os_total));
+        assert_eq!(
+            snap.host_ram.store.configured_limit,
+            Some(HardwareStoreMemoryLimit {
+                max_bytes: Some(host_cap),
+                reserve_bytes: Some(user_reserve),
+            })
+        );
+        // Physical free bytes stay unshifted by user_reserve / user_cap.
+        assert_eq!(snap.host_ram.current_free_bytes, raw_free);
+
+        let gpu = snap.device_memory.first().expect("discrete GPU store");
+        assert_eq!(gpu.store.allocation_capacity_bytes, 12 * GIB);
+        assert_eq!(
+            gpu.store.configured_limit,
+            Some(HardwareStoreMemoryLimit {
+                max_bytes: Some(12 * GIB),
+                reserve_bytes: Some(2 * GIB),
+            })
+        );
+        assert!(snap.backend_diagnostics.contains(&extra_diag));
     }
 }

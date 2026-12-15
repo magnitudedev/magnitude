@@ -726,7 +726,7 @@ fn real_gguf_2gpu_symmetric_and_asymmetric_reversed_e2e() {
             link,
             geom,
             2 << 30,
-            WorkloadPrior::default(),
+            WorkloadPrior::request(2048, 1).uniform_scenario(),
         ))
         .expect("solve symmetric 2-GPU placement");
         // Force active 2-GPU zero-slack 50/50 split for this test even for smaller models.
@@ -1035,20 +1035,17 @@ fn real_gguf_2gpu_symmetric_and_asymmetric_reversed_e2e() {
                 "rank 0's already-submitted H2D copies must be drained when rank 1 upload fails"
             );
 
-            // Astra `m5jxnn` #2: inject failure right after `entry.outputs.take()`
-            // consumes the output bank without restoring it. The single
-            // post-quiescence discard-on-failure owner must discard the broken
-            // bank so the subsequent same-shape retry rebuilds cleanly and
-            // matches `ctrl_step` logits (never panicking on `outputs == None`).
-            exec.fail_next_after_outputs_take(0);
+            // Refuse the launch with a live output lease. The same class
+            // must be reusable immediately after all peers have drained.
+            exec.fail_next_after_output_lease(0);
             let Err((ref_seq_back, take_err)) =
                 exec.step_tokens_recoverable(ref_seq, &[ref_d0.argmax_token as i32], true)
             else {
-                panic!("injected failure after entry.outputs.take() must return Err");
+                panic!("injected failure after output lease acquisition must return Err");
             };
             ref_seq = ref_seq_back;
             assert!(
-                take_err.contains("after entry.outputs.take() on rank 0"),
+                take_err.contains("after output lease acquisition on rank 0"),
                 "unexpected outputs-take failure error: {take_err}"
             );
             assert_eq!(
@@ -1197,7 +1194,7 @@ fn real_gguf_2gpu_symmetric_and_asymmetric_reversed_e2e() {
         // Wave 8 Leap 2: measure `LossyBf16` wire compression `max_KL` on real Qwen3.5-4B.
         if exec.uses_whole_step_graph() {
             exec.set_collective_wire_precision(
-                seismic_collectives::CollectiveWirePrecision::LossyBf16,
+                seismic::group::CollectiveWirePrecision::LossyBf16,
             );
             let bf_seq = exec.create_sequence().expect("create bf16 KL seq");
             let (mut bf_seq, bf_pf) = exec
@@ -1222,7 +1219,7 @@ fn real_gguf_2gpu_symmetric_and_asymmetric_reversed_e2e() {
             }
             exec.release_sequence(bf_seq).expect("release bf16 KL seq");
             exec.set_collective_wire_precision(
-                seismic_collectives::CollectiveWirePrecision::ExactF32,
+                seismic::group::CollectiveWirePrecision::ExactF32,
             );
             eprintln!(
                 "[P=2 sym LossyBf16 wire] Qwen3.5-4B max_KL(M=64+16dec, full_logits)={bf16_max_kl:.3e} (vs ExactF32 {max_kl:.3e})"
@@ -1306,7 +1303,7 @@ fn real_gguf_2gpu_symmetric_and_asymmetric_reversed_e2e() {
             link,
             geom,
             2 << 30,
-            WorkloadPrior::default(),
+            WorkloadPrior::request(2048, 1).uniform_scenario(),
         ))
         .expect("solve base placement");
         let rev_devices = open_cuda_devices(true).expect("open reversed [GPU1, GPU0]");
@@ -2137,7 +2134,7 @@ fn synthetic_llama_18b_2gpu_bandwidth_speedup_e2e() {
             link,
             geom,
             2 << 30,
-            WorkloadPrior::default(),
+            WorkloadPrior::request(2048, 1).uniform_scenario(),
         ))
         .expect("solve 32B 2-GPU placement");
         let mut sym_placement =
@@ -2174,14 +2171,14 @@ fn synthetic_llama_18b_2gpu_bandwidth_speedup_e2e() {
         }
 
         if std::env::var_os("MAGNITUDE_TEST_TUNE_SHARDED").is_some() {
-            let (searched, stored) = magnitude_engine::search_sharded_mesh(
+            let report = magnitude_engine::warm_sharded_mesh(
                 &resolved.manifest,
                 &package,
                 &sym_placement,
                 sym_devices.clone(),
             )
             .expect("search 18.45B P=2 sharded mesh kernels");
-            eprintln!("[18.45B P=2 search_sharded_mesh] searched={searched} stored={stored}");
+            eprintln!("[18.45B P=2 warm_sharded_mesh] {report:?}");
         }
 
         let mut exec = load_sharded_mesh_executor(
@@ -2213,8 +2210,8 @@ fn synthetic_llama_18b_2gpu_bandwidth_speedup_e2e() {
         );
 
         for (label, wire_precision) in [
-            ("ExactF32", seismic_collectives::CollectiveWirePrecision::ExactF32),
-            ("LossyBf16", seismic_collectives::CollectiveWirePrecision::LossyBf16),
+            ("ExactF32", seismic::group::CollectiveWirePrecision::ExactF32),
+            ("LossyBf16", seismic::group::CollectiveWirePrecision::LossyBf16),
         ] {
             exec.set_collective_wire_precision(wire_precision);
 
@@ -2239,7 +2236,7 @@ fn synthetic_llama_18b_2gpu_bandwidth_speedup_e2e() {
                 p2_tokens.push(cur_tok);
             }
             exec.release_sequence(seq).unwrap();
-            if wire_precision == seismic_collectives::CollectiveWirePrecision::ExactF32 {
+            if wire_precision == seismic::group::CollectiveWirePrecision::ExactF32 {
                 assert!(max_kl < 1e-3, "32B ExactF32 KL {max_kl:.3e} >= 1e-3");
                 assert_eq!(p2_tokens, p1_tokens, "32B P=2 ExactF32 greedy tokens diverged from P=1");
             }
@@ -2322,8 +2319,8 @@ fn synthetic_llama_18b_2gpu_bandwidth_speedup_e2e() {
             let tok512_match = warm512_out.argmax_token == argmax_token(&p1_prefill512_logits);
             exec.release_sequence(warm512).unwrap();
             let pf512_kl_limit = match wire_precision {
-                seismic_collectives::CollectiveWirePrecision::ExactF32 => 1e-3,
-                seismic_collectives::CollectiveWirePrecision::LossyBf16 => 5e-2,
+                seismic::group::CollectiveWirePrecision::ExactF32 => 1e-3,
+                seismic::group::CollectiveWirePrecision::LossyBf16 => 5e-2,
             };
             assert!(
                 kl512.is_finite() && kl512 < pf512_kl_limit,
@@ -2473,7 +2470,7 @@ fn real_gguf_2gpu_interleaved_multi_sequence_isolation() {
         link,
         geom,
         2 << 30,
-        WorkloadPrior::default(),
+        WorkloadPrior::request(2048, 1).uniform_scenario(),
     ))
     .expect("solve 2-GPU placement");
     let sym_placement =
@@ -4020,7 +4017,7 @@ fn run_moe_2gpu_p1_vs_p2(gguf_path: &std::path::Path) {
         let streamed_moe = weight_bound.is_some() && !force_expert_owned;
         if streamed_moe {
             if let Some(moe) = geom.moe.as_mut() {
-                moe.streamed_experts = true;
+                moe.residency = magnitude_cost_model::MoeResidencyMode::StreamedOnly;
             }
         }
         let solved = solve_placement(&PlacementInput::two_device(
@@ -4028,12 +4025,12 @@ fn run_moe_2gpu_p1_vs_p2(gguf_path: &std::path::Path) {
             link,
             geom,
             2 << 30,
-            WorkloadPrior::default(),
+            WorkloadPrior::request(2048, 1).uniform_scenario(),
         ))
         .expect("solve MoE 2-GPU placement");
         eprintln!(
-            "[MoE P=2 solver] active_devices={:?} full_model_overlap_funded={} expert_placement={:?}",
-            solved.active_devices, solved.full_model_overlap_funded, solved.expert_placement,
+            "[MoE P=2 solver] active_devices={:?} full_model_overlap_funded={} expert_ownership={:?}",
+            solved.active_devices, solved.full_model_overlap_funded, solved.expert_ownership,
         );
         let mut sym_placement =
             build_custom_placement(&solved, q_heads, kv_heads, ffn_intermediate, vocab, 0.5);
@@ -4044,21 +4041,28 @@ fn run_moe_2gpu_p1_vs_p2(gguf_path: &std::path::Path) {
         // (`weight_bound.is_some()`), keep the solver's streamed
         // `MeshExpertBank` placement (`FeatureSplit` / `Replicated`) since
         // `ExpertOwned` is resident-only.
-        let forced_expert_owned =
-            !streamed_moe && !sym_placement.expert_placement.is_expert_owned();
+        let forced_expert_owned = !streamed_moe
+            && !sym_placement
+                .resident_expert_placement()
+                .is_some_and(magnitude_cost_model::ExpertPlacement::is_expert_owned);
         if forced_expert_owned {
             let expert_ranges = magnitude_cost_model::partition_experts(expert_count, &[1, 1])
                 .expect("partition_experts for P=2 ExpertOwned");
-            let shared_owner = shared_inter.is_some().then_some(0);
-            sym_placement.expert_placement =
+            let shared_owner = if shared_inter.is_some() {
+                magnitude_cost_model::SharedExpertOwner::Rank(0)
+            } else {
+                magnitude_cost_model::SharedExpertOwner::NoneInModel
+            };
+            sym_placement.expert_ownership = magnitude_cost_model::ExpertOwnership::Resident(
                 magnitude_cost_model::ExpertPlacement::ExpertOwned {
                     expert_ranges,
                     shared_owner,
-                };
+                },
+            );
         }
         eprintln!(
-            "[MoE P=2 arm] weight_bound={weight_bound:?} streamed_moe={streamed_moe} forced_expert_owned={forced_expert_owned} expert_placement={:?}",
-            sym_placement.expert_placement,
+            "[MoE P=2 arm] weight_bound={weight_bound:?} streamed_moe={streamed_moe} forced_expert_owned={forced_expert_owned} expert_ownership={:?}",
+            sym_placement.expert_ownership,
         );
         if std::env::var_os("MAGNITUDE_TEST_SHARD_RECURRENT").is_some() {
             if let Some(delta) = resolved
@@ -4092,14 +4096,14 @@ fn run_moe_2gpu_p1_vs_p2(gguf_path: &std::path::Path) {
         }
 
         if std::env::var_os("MAGNITUDE_TEST_TUNE_SHARDED").is_some() {
-            let (searched, stored) = magnitude_engine::search_sharded_mesh(
+            let report = magnitude_engine::warm_sharded_mesh(
                 &resolved.manifest,
                 &package,
                 &sym_placement,
                 sym_devices.clone(),
             )
             .expect("search MoE P=2 sharded mesh kernels");
-            eprintln!("[MoE P=2 search_sharded_mesh] searched={searched} stored={stored}");
+            eprintln!("[MoE P=2 warm_sharded_mesh] {report:?}");
         }
 
         let mut exec = load_sharded_mesh_executor(
@@ -4113,10 +4117,10 @@ fn run_moe_2gpu_p1_vs_p2(gguf_path: &std::path::Path) {
         .expect("load MoE P=2 ShardedMeshExecutor");
 
         // Verify actual per-rank ExpertOwned ranges match sym_placement.
-        if let magnitude_cost_model::ExpertPlacement::ExpertOwned {
+        if let Some(magnitude_cost_model::ExpertPlacement::ExpertOwned {
             ref expert_ranges,
             shared_owner,
-        } = sym_placement.expert_placement
+        }) = sym_placement.resident_expert_placement()
         {
             assert_eq!(exec.shard_plan().ranks.len(), expert_ranges.len());
             for (r_idx, (rank_plan, &expected_range)) in exec
@@ -4137,7 +4141,7 @@ fn run_moe_2gpu_p1_vs_p2(gguf_path: &std::path::Path) {
                 );
                 assert_eq!(
                     exp.owns_shared,
-                    shared_owner == Some(r_idx),
+                    shared_owner.rank() == Some(r_idx),
                     "rank {r_idx} owns_shared mismatch"
                 );
             }
@@ -4163,7 +4167,7 @@ fn run_moe_2gpu_p1_vs_p2(gguf_path: &std::path::Path) {
             exec.uses_whole_step_graph()
         );
 
-        exec.set_collective_wire_precision(seismic_collectives::CollectiveWirePrecision::ExactF32);
+        exec.set_collective_wire_precision(seismic::group::CollectiveWirePrecision::ExactF32);
 
         // KL + 17-token greedy match check (M=64 prefill + 16 decode steps)
         let top3_summary = |logits: &[f32]| -> Vec<(usize, f32)> {
@@ -4293,13 +4297,13 @@ fn run_moe_2gpu_p1_vs_p2(gguf_path: &std::path::Path) {
         ] {
             exec.set_copy_engine_prefill_schedule(sched);
             for (prec_label, prec) in [
-                ("ExactF32", seismic_collectives::CollectiveWirePrecision::ExactF32),
-                ("LossyBf16", seismic_collectives::CollectiveWirePrecision::LossyBf16),
+                ("ExactF32", seismic::group::CollectiveWirePrecision::ExactF32),
+                ("LossyBf16", seismic::group::CollectiveWirePrecision::LossyBf16),
             ] {
                 exec.set_collective_wire_precision(prec);
                 let pf_kl_limit = match prec {
-                    seismic_collectives::CollectiveWirePrecision::ExactF32 => EXACT_F32_KL_GATE,
-                    seismic_collectives::CollectiveWirePrecision::LossyBf16 => LOSSY_BF16_KL_GATE,
+                    seismic::group::CollectiveWirePrecision::ExactF32 => EXACT_F32_KL_GATE,
+                    seismic::group::CollectiveWirePrecision::LossyBf16 => LOSSY_BF16_KL_GATE,
                 };
 
                 // Warm M=512 with full logits to check prefill KL vs P=1
@@ -4382,7 +4386,7 @@ fn run_moe_2gpu_p1_vs_p2(gguf_path: &std::path::Path) {
             }
         }
         exec.set_copy_engine_prefill_schedule(magnitude_executor::CopyEnginePrefillSchedule::Auto);
-        exec.set_collective_wire_precision(seismic_collectives::CollectiveWirePrecision::ExactF32);
+        exec.set_collective_wire_precision(seismic::group::CollectiveWirePrecision::ExactF32);
 
         eprintln!(
             "[MoE P=2 sym decode(M=1)] {p2_dec_tps:.1} tok/s ({p2_dec_ms:.3} ms/tok; {:.2}x vs P=1 {p1_decode_tps:.1} tok/s / {p1_decode_ms:.3} ms) | wall={:.3}ms | queue={:.3}ms | submit={:.3}ms | drain={:.3}ms | readout={:.3}ms | other={:.3}ms | ws_delta={ws_delta:?} | rep_delta={rep_delta:?}",
@@ -5153,19 +5157,25 @@ fn real_moe_2gpu_kl_isolation_e2e() {
         link,
         geom,
         2 << 30,
-        WorkloadPrior::default(),
+        WorkloadPrior::request(2048, 1).uniform_scenario(),
     ))
     .expect("solve MoE 2-GPU base placement");
 
     let expert_ranges = magnitude_cost_model::partition_experts(expert_count, &[1, 1])
         .expect("partition_experts for P=2 ExpertOwned");
-    let shared_owner = shared_inter.is_some().then_some(0);
+    let shared_owner = if shared_inter.is_some() {
+        magnitude_cost_model::SharedExpertOwner::Rank(0)
+    } else {
+        magnitude_cost_model::SharedExpertOwner::NoneInModel
+    };
 
     // Arm 0: canonical replicated baseline (ReplicatedExperts + ReplicatedAttention + ReplicatedRecurrent)
     let mut arm0_placement =
         build_custom_placement(&solved, q_heads, kv_heads, ffn_intermediate, vocab, 0.5);
     arm0_placement.full_model_overlap_funded = false;
-    arm0_placement.expert_placement = magnitude_cost_model::ExpertPlacement::Replicated;
+    arm0_placement.expert_ownership = magnitude_cost_model::ExpertOwnership::Resident(
+        magnitude_cost_model::ExpertPlacement::Replicated,
+    );
     arm0_placement.sublayers.attention.q_head_ranges =
         vec![IndexRange::new(0, q_heads), IndexRange::new(0, q_heads)];
     arm0_placement.sublayers.attention.kv_head_ranges =
@@ -5186,7 +5196,7 @@ fn real_moe_2gpu_kl_isolation_e2e() {
             512,
         )
         .unwrap_or_else(|e| panic!("[{label}] load_sharded_mesh_executor failed: {e}"));
-        exec.set_collective_wire_precision(seismic_collectives::CollectiveWirePrecision::ExactF32);
+        exec.set_collective_wire_precision(seismic::group::CollectiveWirePrecision::ExactF32);
         let capture_probe = RouterProbeConfig {
             capture: true,
             ..Default::default()
@@ -5246,16 +5256,20 @@ fn real_moe_2gpu_kl_isolation_e2e() {
     let mut arm1_placement =
         build_custom_placement(&solved, q_heads, kv_heads, ffn_intermediate, vocab, 0.5);
     arm1_placement.full_model_overlap_funded = false;
-    arm1_placement.expert_placement = magnitude_cost_model::ExpertPlacement::Replicated;
+    arm1_placement.expert_ownership = magnitude_cost_model::ExpertOwnership::Resident(
+        magnitude_cost_model::ExpertPlacement::Replicated,
+    );
 
     // Arm 2: ExpertOwned + ReplicatedAttention
     let mut arm2_placement =
         build_custom_placement(&solved, q_heads, kv_heads, ffn_intermediate, vocab, 0.5);
     arm2_placement.full_model_overlap_funded = false;
-    arm2_placement.expert_placement = magnitude_cost_model::ExpertPlacement::ExpertOwned {
-        expert_ranges: expert_ranges.clone(),
-        shared_owner,
-    };
+    arm2_placement.expert_ownership = magnitude_cost_model::ExpertOwnership::Resident(
+        magnitude_cost_model::ExpertPlacement::ExpertOwned {
+            expert_ranges: expert_ranges.clone(),
+            shared_owner,
+        },
+    );
     arm2_placement.sublayers.attention.q_head_ranges =
         vec![IndexRange::new(0, q_heads), IndexRange::new(0, q_heads)];
     arm2_placement.sublayers.attention.kv_head_ranges =
@@ -5266,10 +5280,12 @@ fn real_moe_2gpu_kl_isolation_e2e() {
     let mut arm3_placement =
         build_custom_placement(&solved, q_heads, kv_heads, ffn_intermediate, vocab, 0.5);
     arm3_placement.full_model_overlap_funded = false;
-    arm3_placement.expert_placement = magnitude_cost_model::ExpertPlacement::ExpertOwned {
-        expert_ranges,
-        shared_owner,
-    };
+    arm3_placement.expert_ownership = magnitude_cost_model::ExpertOwnership::Resident(
+        magnitude_cost_model::ExpertPlacement::ExpertOwned {
+            expert_ranges,
+            shared_owner,
+        },
+    );
 
     let arms: [(&str, PlacementPlan); 3] = [
         ("Arm1(ReplicatedExperts+ShardedAttention)", arm1_placement),
@@ -5310,9 +5326,9 @@ fn real_moe_2gpu_kl_isolation_e2e() {
     for &(label, ref placement) in &arms {
         let t_arm = Instant::now();
         eprintln!(
-            "\n=== [{label}] full_model_overlap_funded={} | expert_placement={:?} | Q={:?} | KV={:?} | kv_repl={} | vocab={:?} ===",
+            "\n=== [{label}] full_model_overlap_funded={} | expert_ownership={:?} | Q={:?} | KV={:?} | kv_repl={} | vocab={:?} ===",
             placement.full_model_overlap_funded,
-            placement.expert_placement,
+            placement.expert_ownership,
             placement.sublayers.attention.q_head_ranges,
             placement.sublayers.attention.kv_head_ranges,
             placement.sublayers.attention.kv_replicated,
@@ -5344,7 +5360,7 @@ fn real_moe_2gpu_kl_isolation_e2e() {
             );
         }
 
-        exec.set_collective_wire_precision(seismic_collectives::CollectiveWirePrecision::ExactF32);
+        exec.set_collective_wire_precision(seismic::group::CollectiveWirePrecision::ExactF32);
 
         // (a) Natural baseline (probe = None)
         let base_trace = try_run_p2_pf64_and_decode(&mut exec, &prompt_tokens, &p1_tokens, None, |_| None)
@@ -6237,7 +6253,7 @@ fn pipelined_prefill_fragmented_continuation_all_rows_and_decode_e2e() {
         link,
         geom,
         2 << 30,
-        WorkloadPrior::default(),
+        WorkloadPrior::request(2048, 1).uniform_scenario(),
     ))
     .expect("solve 2-GPU placement");
     let sym_placement =
@@ -6489,7 +6505,7 @@ fn pipelined_prefill_fault_injection_quarantine_e2e() {
             link,
             geom,
             2 << 30,
-            WorkloadPrior::default(),
+            WorkloadPrior::request(2048, 1).uniform_scenario(),
         ))
         .expect("solve placement");
         let mut sym_placement =
@@ -7631,17 +7647,19 @@ fn run_synthetic_2gpu_parity_and_bench_with_experts(
         link,
         geom,
         2 << 30,
-        WorkloadPrior::default(),
+        WorkloadPrior::request(2048, 1).uniform_scenario(),
     ))
     .expect("solve 2-GPU placement");
     let mut sym_placement =
         build_custom_placement(&solved, q_heads, kv_heads, ffn_intermediate, vocab, 0.5);
     if let Some(experts) = resident_expert_owned_count.filter(|_| weight_bound.is_none()) {
         let mid = experts / 2;
-        sym_placement.expert_placement = magnitude_cost_model::ExpertPlacement::ExpertOwned {
-            expert_ranges: vec![IndexRange::new(0, mid), IndexRange::new(mid, experts)],
-            shared_owner: Some(0),
-        };
+        sym_placement.expert_ownership = magnitude_cost_model::ExpertOwnership::Resident(
+            magnitude_cost_model::ExpertPlacement::ExpertOwned {
+                expert_ranges: vec![IndexRange::new(0, mid), IndexRange::new(mid, experts)],
+                shared_owner: magnitude_cost_model::SharedExpertOwner::Rank(0),
+            },
+        );
     }
 
     let mut exec = load_sharded_mesh_executor(
@@ -7653,7 +7671,7 @@ fn run_synthetic_2gpu_parity_and_bench_with_experts(
         512,
     )
     .expect("load P=2 ShardedMeshExecutor");
-    exec.set_collective_wire_precision(seismic_collectives::CollectiveWirePrecision::ExactF32);
+    exec.set_collective_wire_precision(seismic::group::CollectiveWirePrecision::ExactF32);
 
     for &(rank, ord, bytes, v_start, v_len) in &exec.rank_summaries() {
         eprintln!(
@@ -8106,7 +8124,7 @@ fn streamed_mesh_expert_bank_2gpu_partial_rank_refusal_teardown_e2e() {
         link,
         geom,
         2 << 30,
-        WorkloadPrior::default(),
+        WorkloadPrior::request(2048, 1).uniform_scenario(),
     ))
     .expect("solve 2-GPU placement");
     let placement =
@@ -8121,7 +8139,7 @@ fn streamed_mesh_expert_bank_2gpu_partial_rank_refusal_teardown_e2e() {
         512,
     )
     .expect("load streamed-bank P=2 ShardedMeshExecutor");
-    exec.set_collective_wire_precision(seismic_collectives::CollectiveWirePrecision::ExactF32);
+    exec.set_collective_wire_precision(seismic::group::CollectiveWirePrecision::ExactF32);
 
     let seq = exec.create_sequence().unwrap();
     let prompt: Vec<i32> = (0..16).map(|i| ((i * 17 + 3) % (vocab as i32 - 4)) + 1).collect();
@@ -8147,7 +8165,7 @@ fn streamed_mesh_expert_bank_2gpu_partial_rank_refusal_teardown_e2e() {
     // Partial-rank refusal: rank 0 begins flight and attaches entry while rank 1
     // refuses mid-step -> rank 1 cancels its flight and rank 0 drains/tears down
     // cleanly within bounded time (zero hang!).
-    exec.fail_next_after_outputs_take(1);
+    exec.fail_next_after_output_lease(1);
     let t_refusal = Instant::now();
     let (seq_back, err) = match exec.step_tokens_recoverable(seq, &[tok as i32], false) {
         Err(pair) => pair,
@@ -8164,7 +8182,7 @@ fn streamed_mesh_expert_bank_2gpu_partial_rank_refusal_teardown_e2e() {
         "partial-rank refusal/teardown hung: {refusal_elapsed:?}"
     );
     assert!(
-        err.contains("simulated failure after entry.outputs.take() on rank 1"),
+        err.contains("simulated failure after output lease acquisition on rank 1"),
         "expected exact injected rank-1 refusal error cause, got: {err}"
     );
     assert_eq!(seq_back.position(), pre_refusal_pos, "sequence position must be unchanged on refusal");
@@ -8288,7 +8306,7 @@ fn deepseek41_engram_2gpu_interleaved_sequences_and_ngram_refusal_retry_e2e() {
         link,
         geom,
         2 << 30,
-        WorkloadPrior::default(),
+        WorkloadPrior::request(2048, 1).uniform_scenario(),
     ))
     .expect("solve 2-GPU placement");
     let placement =
@@ -8303,7 +8321,7 @@ fn deepseek41_engram_2gpu_interleaved_sequences_and_ngram_refusal_retry_e2e() {
         512,
     )
     .expect("load deepseek41 P=2 ShardedMeshExecutor");
-    exec.set_collective_wire_precision(seismic_collectives::CollectiveWirePrecision::ExactF32);
+    exec.set_collective_wire_precision(seismic::group::CollectiveWirePrecision::ExactF32);
 
     let prompt_a: Vec<i32> = vec![11, 23, 37, 41, 53, 67, 71, 83];
     let cont_a: Vec<i32> = vec![97, 101, 103, 107];
@@ -8760,10 +8778,7 @@ fn run_p2_cross_backend_parity_arm(
         let probe_group = magnitude_executor::DeviceGroup::from_devices(devices.clone())
             .unwrap_or_else(|e| panic!("[{receipt_label}] DeviceGroup::from_devices failed: {e}"));
         assert!(
-            matches!(
-                probe_group.collectives(),
-                seismic_collectives::CollectiveGroup::HostStagedCrossBackend(_)
-            ),
+            probe_group.is_host_staged(),
             "[{receipt_label}] expected HostStagedCrossBackend collective group"
         );
     }
@@ -8785,7 +8800,7 @@ fn run_p2_cross_backend_parity_arm(
         link,
         geom,
         1 << 30,
-        WorkloadPrior::default(),
+        WorkloadPrior::request(2048, 1).uniform_scenario(),
     ))
     .expect("solve 2-device placement");
     let placement = build_custom_placement(

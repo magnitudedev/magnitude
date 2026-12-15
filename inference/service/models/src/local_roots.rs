@@ -100,12 +100,15 @@ pub(crate) fn scan_root(
     architectures: &RecognizedArchitectures,
 ) -> Result<LocationScan, InventoryError> {
     let mut output = LocationScan::default();
-    if root.kind == ModelRootKind::Folder && root.path.is_file() {
-        scan_folder_file(&root.path, cache, architectures, &mut output)?;
-        return Ok(output);
-    }
-    if !root.path.is_dir() {
-        return Ok(output);
+    match fs::metadata(&root.path) {
+        Ok(metadata) if root.kind == ModelRootKind::Folder && metadata.is_file() => {
+            scan_folder_file(&root.path, cache, architectures, &mut output)?;
+            return Ok(output);
+        }
+        Ok(metadata) if metadata.is_dir() => {}
+        Ok(_) => return Ok(output),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(output),
+        Err(error) => return Err(io_error(error)),
     }
     fs::read_dir(&root.path).map_err(io_error)?;
     match root.kind {

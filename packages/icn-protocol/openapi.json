@@ -6204,7 +6204,7 @@
           },
           "native_build": {
             "type": "string",
-            "description": "Engine build identity: engine version plus kernel bundle identity."
+            "description": "Engine version and a digest of its build inputs, including Seismic computations and compiler sources."
           },
           "backend_diagnostics": {
             "type": "array",
@@ -6819,7 +6819,7 @@
           },
           "native_build": {
             "type": "string",
-            "description": "Engine build identity: engine version plus kernel bundle identity.",
+            "description": "Engine version and a digest of its build inputs, including Seismic computations and compiler sources.",
             "minLength": 1
           },
           "capabilities": {

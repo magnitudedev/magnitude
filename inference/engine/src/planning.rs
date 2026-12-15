@@ -16,7 +16,9 @@ use magnitude_executor::{
     BackendPlan, ComponentSelection,
     DraftWidths,
     ChargedDraft, ExecutionPlanDraft, ExecutionPlanner, HeldCharge, MemoryBudget, PlanError, PlanForm, PlanPrices, Placed, PlannedMethod, PrefillAllowance, ResourceLimits,
-    assessment::{launch_prices, ExecutorCosts, Priced},
+    assessment::{
+        launch_prices, ExecutorCosts, Priced,
+    },
 };
 use magnitude_scheduler::ServiceLimits;
 use seismic::Devices;
@@ -35,6 +37,7 @@ pub enum ExecutionPlanningError {
     LogitsRows { required: usize, admitted: usize },
     /// The execution planner rejected the model on this device.
     Plan(PlanError),
+    Placement(magnitude_cost_model::PlacementError),
 }
 
 impl fmt::Display for ExecutionPlanningError {
@@ -49,16 +52,15 @@ impl fmt::Display for ExecutionPlanningError {
                 "model policy exports logits for {required} rows but a launch carries at most {admitted}"
             ),
             Self::Plan(error) => error.fmt(formatter),
+            Self::Placement(error) => error.fmt(formatter),
         }
     }
 }
 
 impl std::error::Error for ExecutionPlanningError {}
 
-/// Select the manifest's device as a load and its preview do, measuring
-/// nothing: what its graphs hold is the measurement job's point, read from
-/// its kernel cache's records, its backend's bound until stored there
-/// (`platform::select_recorded`).
+/// Select without opening the device. A cold preview can request graph
+/// memory alongside the rest of the executor's standing measurements.
 pub(crate) fn select_load_device(
     catalog: &Devices,
     manifest: &ExecutionManifest,
@@ -154,150 +156,6 @@ pub fn plan_resident(
     })
 }
 
-/// Extra device memory headroom above a whole-resident 512-row plan required
-/// to promote prefill launches to 2048 rows (+~570 MiB workspace).
-pub const PREFILL_2048_HEADROOM_BYTES: u64 = 2 << 30;
-/// Extra device memory headroom above a whole-resident 512-row plan required
-/// to promote prefill launches to 4096 rows (+~1.33 GiB workspace).
-pub const PREFILL_4096_HEADROOM_BYTES: u64 = 4 << 30;
-
-/// The VRAM-gated prefill launch row count for a whole-resident load on
-/// `backend` with `headroom_bytes` spare device memory beyond the 512-row
-/// whole-resident plan (weights, KV state, and 512-row scratch).
-///
-/// Only [`PrefillAllowance::Auto`] on CUDA and Metal promotes; tight budgets,
-/// streamed loads, explicit prefill budgets (including explicit 512), and
-/// other backends preserve the requested token allowance verbatim.
-pub const fn vram_gated_prefill_rows(
-    backend: seismic::BackendName,
-    prefill: PrefillAllowance,
-    headroom_bytes: u64,
-) -> usize {
-    let PrefillAllowance::Auto = prefill else {
-        return prefill.tokens();
-    };
-    let current_rows = prefill.tokens();
-    if !matches!(backend, seismic::BackendName::Cuda | seismic::BackendName::Metal) {
-        return current_rows;
-    }
-    if headroom_bytes >= PREFILL_4096_HEADROOM_BYTES {
-        4096
-    } else if headroom_bytes >= PREFILL_2048_HEADROOM_BYTES {
-        2048
-    } else {
-        current_rows
-    }
-}
-
-/// When a whole-resident load on CUDA or Metal has ample VRAM headroom beyond
-/// its auto 512-row plan, promote `max_launch_rows` and `max_prefill_rows`
-/// to `4096` (or `2048`), keeping the original 512-row whole plan if a larger
-/// launch class would not fit whole.
-fn promote_whole_prefill<C: HeldCharge>(
-    manifest: &ExecutionManifest,
-    selected: &SelectedDevice,
-    measurements: &Measurements,
-    whole: ChargedDraft<C>,
-    budget: &MemoryBudget,
-    check_recording: &impl Fn(&ChargedDraft<C>) -> Result<(), ExecutionPlanningError>,
-) -> Result<ChargedDraft<C>, ExecutionPlanningError> {
-    check_recording(&whole)?;
-    let current_rows = whole.draft().policy().limits().max_prefill_rows;
-    let headroom = budget
-        .room(whole.draft(), whole.charge())
-        .map_err(ExecutionPlanningError::Plan)?;
-    let target_rows =
-        vram_gated_prefill_rows(selected.info.backend(), manifest.service.prefill, headroom);
-    if target_rows <= current_rows {
-        return Ok(whole);
-    }
-    let candidates: &[usize] = if target_rows >= 4096 {
-        &[4096, 2048]
-    } else {
-        &[2048]
-    };
-    for &rows in candidates {
-        let mut promoted_manifest = manifest.clone();
-        promoted_manifest.service.prefill = PrefillAllowance::Explicit(rows);
-        let Ok(promoted_resident) = plan_resident(&promoted_manifest, selected) else {
-            continue;
-        };
-        let promoted_prices = plan_prices(measurements, &promoted_resident);
-        if let Ok(Placed::Whole(promoted_whole)) = promoted_resident.placed(
-            &promoted_manifest.definition,
-            promoted_manifest.model.weight_bound,
-            &promoted_prices,
-            budget,
-        ) {
-            if check_recording(&promoted_whole).is_ok() {
-                return Ok(promoted_whole);
-            }
-        }
-    }
-    Ok(whole)
-}
-
-/// Minimum committed resident expert slots a 512-row streamed bank must hold
-/// before auto prefill promotion considers larger chunk sizes (`4096`/`2048`/`1024`),
-/// ensuring tight-VRAM streamed caps never trade away a small expert bank.
-pub const STREAMED_PREFILL_MIN_BASE_SLOTS: u64 = 64;
-
-/// Minimum number of prompt chunks (`ExpertBankPlan::places`) a streamed load
-/// keeps across its context window so the expert-streaming conveyor overlaps
-/// PCIe transfers with GPU compute instead of collapsing to a serialized chunk.
-pub const STREAMED_PREFILL_MIN_PLACES: u64 = 4;
-
-/// Whether a 512-row streamed bank on `backend` with `base_slots` resident
-/// slots out of `ceiling` is eligible for auto prefill chunk promotion.
-pub const fn streamed_prefill_eligible(
-    backend: seismic::BackendName,
-    prefill: PrefillAllowance,
-    base_slots: u64,
-    ceiling: u64,
-) -> bool {
-    matches!(prefill, PrefillAllowance::Auto)
-        && matches!(
-            backend,
-            seismic::BackendName::Cuda | seismic::BackendName::Metal | seismic::BackendName::Cpu
-        )
-        && base_slots >= STREAMED_PREFILL_MIN_BASE_SLOTS
-        && base_slots * 2 >= ceiling
-}
-
-/// Largest candidate prefill chunk (`2048` or `1024`) given the 512-row bank's
-/// `base_places` that still leaves at least [`STREAMED_PREFILL_MIN_PLACES`]
-/// pipeline places.
-pub const fn streamed_prefill_max_rows(current_rows: usize, base_places: u64) -> usize {
-    let scale = (base_places / STREAMED_PREFILL_MIN_PLACES) as usize;
-    let cap = current_rows.saturating_mul(scale);
-    if cap >= 2048 {
-        2048
-    } else if cap >= 1024 {
-        1024
-    } else {
-        current_rows
-    }
-}
-
-/// Whether a promoted streamed bank retains at least 90% of the 512-row plan's
-/// resident VRAM slots, preserves full host-tier slot coverage (never dropping
-/// any host-tier slots and risking new file misses), keeps at least
-/// [`STREAMED_PREFILL_MIN_PLACES`] pipeline places, and stays at or above the
-/// bank's minimum progress floor (`ExpertBankPlan::floor`).
-pub const fn streamed_prefill_retains_bank(
-    base_slots: u64,
-    base_host_slots: u64,
-    promoted_slots: u64,
-    promoted_host_slots: u64,
-    promoted_floor: u64,
-    promoted_places: u64,
-) -> bool {
-    promoted_places >= STREAMED_PREFILL_MIN_PLACES
-        && promoted_slots >= promoted_floor
-        && promoted_slots * 10 >= base_slots * 9
-        && promoted_host_slots >= base_host_slots
-}
-
 /// Whether `promoted` is a strict upgrade over `base` under measured bank and
 /// compute prices: prefill must strictly improve and decode step cost (which
 /// prices device hits, host-link transfers, and file-tier misses) must not
@@ -317,167 +175,142 @@ pub fn streamed_prefill_cost_improves(
         && promoted.decode_step_s <= base.decode_step_s
 }
 
-/// When a streamed load on CUDA, Metal, or CPU holds an ample resident expert
-/// bank under `PrefillAllowance::Auto`, promote `max_launch_rows` and
-/// `max_prefill_rows` to the largest of `2048`, `1024` that keeps at least
-/// [`STREAMED_PREFILL_MIN_PLACES`] pipeline places across context, fits
-/// `budget` while retaining >= 90% of VRAM expert slots and 100% of host-tier
-/// slots, stays at or above the bank's minimum progress floor, AND strictly
-/// improves measured prefill cost without regressing measured decode cost
-/// under [`PlanPrices::streamed_prefill_costs`]. Any adverse or unmeasured
-/// tradeoff retains the baseline.
-fn promote_streamed_prefill<C: HeldCharge>(
+/// Among strict upgrades, select the unique candidate that is `<=` every rival
+/// on both `prefill_prompt_s` and `decode_step_s` with at least one strict
+/// improvement over every rival (identical optima and incomparable prefill/decode
+/// tradeoffs return `None`).
+fn dominant_prefill_upgrade<T>(
+    upgrades: &[(T, magnitude_executor::StreamedPrefillCosts)],
+) -> Option<usize> {
+    if upgrades.is_empty() {
+        return None;
+    }
+    let mut winner = None;
+    for (i, (_, a)) in upgrades.iter().enumerate() {
+        assert!(
+            a.prefill_prompt_s.is_finite()
+                && a.prefill_prompt_s > 0.0
+                && a.decode_step_s.is_finite()
+                && a.decode_step_s > 0.0,
+            "dominant_prefill_upgrade requires positive finite prefill and decode costs"
+        );
+        let dominates_all = upgrades.iter().enumerate().all(|(j, (_, b))| {
+            i == j
+                || (a.prefill_prompt_s <= b.prefill_prompt_s
+                    && a.decode_step_s <= b.decode_step_s
+                    && (a.prefill_prompt_s < b.prefill_prompt_s
+                        || a.decode_step_s < b.decode_step_s))
+        });
+        if dominates_all {
+            if winner.is_some() {
+                return None;
+            }
+            winner = Some(i);
+        }
+    }
+    winner
+}
+
+/// Auto is a request to improve prefill without slowing decode. Compare
+/// each admitted launch class at its own charged plan. Incomparable gains
+/// cannot establish one upgrade over all the others.
+#[allow(clippy::too_many_arguments)]
+fn promote_prefill<C: HeldCharge>(
     manifest: &ExecutionManifest,
     selected: &SelectedDevice,
-    measurements: &Measurements,
+    prices_for: &impl Fn(&ExecutionPlanDraft) -> Priced<PlanPrices>,
     base_prices: &Priced<PlanPrices>,
     form: Option<PlanForm>,
-    streamed: ChargedDraft<C>,
+    base: ChargedDraft<C>,
     budget: &MemoryBudget,
     check_recording: &impl Fn(&ChargedDraft<C>) -> Result<(), ExecutionPlanningError>,
 ) -> ChargedDraft<C> {
-    let current_rows = streamed.draft().policy().limits().max_prefill_rows;
-    let Some(base_bank) = streamed.draft().load().expert_bank() else {
-        return streamed;
-    };
-    let (base_slots, base_host_slots, base_ceiling, base_places) = (
-        base_bank.slots,
-        base_bank.host_slots,
-        base_bank.ceiling,
-        base_bank.places,
-    );
-    if !streamed_prefill_eligible(
-        selected.info.backend(),
-        manifest.service.prefill,
-        base_slots,
-        base_ceiling,
-    ) {
-        return streamed;
+    if !matches!(manifest.service.prefill, PrefillAllowance::Auto) {
+        return base;
     }
-    let base_elastic_home = !base_bank.whole() && base_bank.may_hold_homes();
-    let max_rows = if base_elastic_home {
-        // An elastic bank whose ceiling reaches `max_slots` runs short contexts
-        // at full `RunStage::Resident` speed (zero streaming misses to amortize).
-        // Gate prefill row promotion with the exact same single-owner headroom
-        // ladder (`vram_gated_prefill_rows`) used by `promote_whole_prefill` so
-        // tight discrete GPUs never double `GroupBuffers` + `prefill_arena` and
-        // crowd out `bank_free()`.
-        let short_headroom = streamed
-            .draft()
-            .short_context_whole_headroom_bytes(streamed.charge(), budget)
-            .unwrap_or(0);
-        let gated = vram_gated_prefill_rows(
-            selected.info.backend(),
-            manifest.service.prefill,
-            short_headroom,
-        );
-        let streamed_cap = if base_places >= 8 * STREAMED_PREFILL_MIN_PLACES {
-            streamed_prefill_max_rows(current_rows, base_places).max(4096)
+    let current = base.draft().policy().limits().max_prefill_rows;
+    let limit = admitted_launch_rows(selected.info.backend());
+    if current >= limit || manifest.definition.decoder.context_limit <= current as u64 {
+        return base;
+    }
+    let quote = |prices: &Priced<PlanPrices>, plan: &ChargedDraft<C>| {
+        let prices = prices.measured()?;
+        let draft = plan.draft();
+        let held_pass = plan.charge().held_pass.get() as u64;
+        let cost = if matches!(form, Some(PlanForm::Whole)) {
+            prices.resident_prefill_costs(draft, &manifest.definition, held_pass)
         } else {
-            streamed_prefill_max_rows(current_rows, base_places)
+            prices.streamed_prefill_costs(draft, &manifest.definition, held_pass)
         };
-        streamed_cap.min(gated)
-    } else {
-        streamed_prefill_max_rows(current_rows, base_places)
+        cost.ok()?.measured().copied()
     };
-    if max_rows <= current_rows {
-        return streamed;
-    }
-    let Priced::Measured(base_plan_prices) = base_prices else {
-        return streamed;
+    let Some(baseline) = quote(base_prices, &base) else {
+        return base;
     };
-    let base_held_pass = streamed.charge().held_pass.get() as u64;
-    let Ok(Priced::Measured(base_costs)) = base_plan_prices.streamed_prefill_costs(
-        streamed.draft(),
-        &manifest.definition,
-        base_held_pass,
-    ) else {
-        return streamed;
-    };
-    let candidates: &[usize] = if max_rows >= 4096 {
-        &[4096, 2048, 1024]
-    } else {
-        &[2048, 1024]
-    };
-    for &rows in candidates {
-        if rows > max_rows || rows <= current_rows {
+    let preserve_short_whole = base
+        .draft()
+        .load()
+        .expert_bank()
+        .is_some_and(|bank| !bank.whole() && bank.may_hold_homes());
+    let mut upgrades = Vec::new();
+    let context = usize::try_from(manifest.definition.decoder.context_limit).unwrap_or(usize::MAX);
+    for class in magnitude_batching::row_classes(limit.min(context)) {
+        let rows = class.min(context);
+        if rows <= current {
             continue;
         }
-        let mut promoted_manifest = manifest.clone();
-        promoted_manifest.service.prefill = PrefillAllowance::Explicit(rows);
-        let Ok(promoted_resident) = plan_resident(&promoted_manifest, selected) else {
+        let mut candidate = manifest.clone();
+        candidate.service.prefill = PrefillAllowance::Explicit(rows);
+        let Ok(resident) = plan_resident(&candidate, selected) else {
             continue;
         };
-        let promoted_prices = plan_prices(measurements, &promoted_resident);
-        let Priced::Measured(promoted_plan_prices) = &promoted_prices else {
-            continue;
-        };
-        let promoted_short = match form {
-            Some(PlanForm::Streamed) => promoted_resident
-                .streaming(&promoted_manifest.definition, promoted_manifest.model.weight_bound, budget)
-                .ok(),
-            _ => match promoted_resident.placed(
-                &promoted_manifest.definition,
-                promoted_manifest.model.weight_bound,
-                &promoted_prices,
-                budget,
-            ) {
-                Ok(Placed::Short(short)) => Some(short),
-                _ => None,
+        let prices = prices_for(&resident);
+        let draft = match form {
+            Some(PlanForm::Streamed) => resident
+                .streaming(&candidate.definition, candidate.model.weight_bound, &prices, budget)
+                .and_then(|short| short.streamed(&candidate.definition, &prices, budget)),
+            _ => match resident.placed(&candidate.definition, candidate.model.weight_bound, &prices, budget) {
+                Ok(Placed::Whole(whole)) if matches!(form, Some(PlanForm::Whole)) => Ok(whole),
+                Ok(Placed::Short(short)) if form.is_none() => short.streamed(&candidate.definition, &prices, budget),
+                Ok(_) => continue,
+                Err(error) => Err(error),
             },
         };
-        let Some(promoted_short) = promoted_short else {
-            continue;
+        let draft = match draft {
+            Ok(draft) => draft,
+            Err(PlanError::Resource(_) | PlanError::WeightBound { .. } | PlanError::Unstreamed(_)) => continue,
+            Err(_) => return base,
         };
-        let Ok(promoted_streamed) =
-            promoted_short.streamed(&promoted_manifest.definition, &promoted_prices, budget)
-        else {
-            continue;
-        };
-        let Some(promoted_bank) = promoted_streamed.draft().load().expert_bank() else {
-            continue;
-        };
-        if base_bank.whole() && !promoted_bank.whole() {
-            continue;
-        }
-        if !streamed_prefill_retains_bank(
-            base_slots,
-            base_host_slots,
-            promoted_bank.slots,
-            promoted_bank.host_slots,
-            promoted_bank.floor(),
-            promoted_bank.places,
-        ) || check_recording(&promoted_streamed).is_err()
+        // Bank landing capacity can shrink the requested class. Compare
+        // only wider executable launches, never a narrower fallback priced
+        // as the original request.
+        if draft.draft().policy().limits().max_prefill_rows <= current
+            || check_recording(&draft).is_err()
         {
             continue;
         }
-        let promoted_held_pass = promoted_streamed.charge().held_pass.get() as u64;
-        let Ok(Priced::Measured(promoted_costs)) = promoted_plan_prices.streamed_prefill_costs(
-            promoted_streamed.draft(),
-            &promoted_manifest.definition,
-            promoted_held_pass,
-        ) else {
+        // When `base` has an elastic home-bank (`!bank.whole() && bank.may_hold_homes()`),
+        // refuse any promoted `rows` whose short-context whole-bank steady bytes +
+        // 1-place prefill + two overlapping bank pool blocks (`2 * tier_block_bytes`)
+        // exceeds `budget.for_elastic_bank().for_streamable_whole()`, so tight
+        // discrete GPUs never crowd out short-context whole-bank residency (`max_slots`).
+        if preserve_short_whole
+            && matches!(
+                draft.draft().short_context_whole_bank_fits(draft.charge(), budget),
+                Ok(Some(false)) | Err(_)
+            )
+        {
             continue;
-        };
-        // An elastic bank whose ceiling holds every expert (`may_hold_homes`)
-        // settles to `RunStage::Resident` at short contexts (zero short-context
-        // decode delta between `base` and `promoted`); allow prefill promotion
-        // when both plans retain `may_hold_homes()` and full-context worst-case
-        // streamed decode cost stays within 5%.
-        let valid = |v: f64| v.is_finite() && v > 0.0;
-        let elastic_home_upgrade = base_elastic_home
-            && promoted_bank.may_hold_homes()
-            && valid(base_costs.decode_step_s)
-            && valid(base_costs.prefill_prompt_s)
-            && valid(promoted_costs.decode_step_s)
-            && valid(promoted_costs.prefill_prompt_s)
-            && promoted_costs.prefill_prompt_s < base_costs.prefill_prompt_s
-            && promoted_costs.decode_step_s <= base_costs.decode_step_s * 1.05;
-        if streamed_prefill_cost_improves(base_costs, promoted_costs) || elastic_home_upgrade {
-            return promoted_streamed;
+        }
+        let Some(cost) = quote(&prices, &draft) else { return base };
+        if streamed_prefill_cost_improves(baseline, cost) {
+            upgrades.push((draft, cost));
         }
     }
-    streamed
+    match dominant_prefill_upgrade(&upgrades) {
+        Some(index) => upgrades.swap_remove(index).0,
+        None => base,
+    }
 }
 
 /// Plan `resident` against `budget`, honoring `form` when decided:
@@ -518,7 +351,20 @@ fn plan_banked_with_measurements<C: HeldCharge>(
     budget: &MemoryBudget,
     measurements: &Measurements,
 ) -> Result<(ChargedDraft<C>, PlanForm), ExecutionPlanningError> {
-    let prices = plan_prices(measurements, &resident);
+    plan_banked_with_prices(manifest, selected, resident, form, budget, &|draft| {
+        plan_prices(measurements, draft, manifest.model.numerical_profile.as_ref())
+    })
+}
+
+fn plan_banked_with_prices<C: HeldCharge>(
+    manifest: &ExecutionManifest,
+    selected: &SelectedDevice,
+    resident: ExecutionPlanDraft,
+    form: Option<PlanForm>,
+    budget: &MemoryBudget,
+    prices_for: &impl Fn(&ExecutionPlanDraft) -> Priced<PlanPrices>,
+) -> Result<(ChargedDraft<C>, PlanForm), ExecutionPlanningError> {
+    let prices = prices_for(&resident);
     let check_recording = |whole: &ChargedDraft<C>| -> Result<(), ExecutionPlanningError> {
         // A recording load reads its routing from its bank's routing
         // records, which a load of no bank keeps none of.
@@ -529,85 +375,128 @@ fn plan_banked_with_measurements<C: HeldCharge>(
         }
         Ok(())
     };
-    let short = match form {
-        None => match resident
-            .placed(&manifest.definition, manifest.model.weight_bound, &prices, budget)
-            .map_err(ExecutionPlanningError::Plan)?
-        {
-            Placed::Whole(whole) => {
-                let whole = promote_whole_prefill(
-                    manifest,
-                    selected,
-                    measurements,
-                    whole,
-                    budget,
-                    &check_recording,
-                )?;
-                return Ok((whole, PlanForm::Whole));
-            }
-            Placed::Short(short) => short,
-        },
-        Some(PlanForm::Whole) => match resident
-            .placed(&manifest.definition, manifest.model.weight_bound, &prices, budget)
-            .map_err(ExecutionPlanningError::Plan)?
-        {
-            Placed::Whole(whole) => {
-                let whole = promote_whole_prefill(
-                    manifest,
-                    selected,
-                    measurements,
-                    whole,
-                    budget,
-                    &check_recording,
-                )?;
-                return Ok((whole, PlanForm::Whole));
-            }
-            Placed::Short(short) => {
-                return Err(ExecutionPlanningError::Plan(short.whole_short_error()));
-            }
-        },
+    let planned = match form {
         Some(PlanForm::Streamed) => resident
-            .streaming(&manifest.definition, manifest.model.weight_bound, budget)
-            .map_err(ExecutionPlanningError::Plan)?,
+            .streaming(&manifest.definition, manifest.model.weight_bound, &prices, budget)
+            .and_then(|short| short.streamed(&manifest.definition, &prices, budget))
+            .map(|draft| (draft, PlanForm::Streamed)),
+        _ => match resident.placed(&manifest.definition, manifest.model.weight_bound, &prices, budget)
+            .map_err(ExecutionPlanningError::Plan)?
+        {
+            Placed::Whole(whole) => Ok((whole, PlanForm::Whole)),
+            Placed::Short(short) if form.is_none() => short
+                .streamed(&manifest.definition, &prices, budget)
+                .map(|draft| (draft, PlanForm::Streamed)),
+            Placed::Short(short) => Err(short.whole_short_error()),
+        },
     };
-    let streamed = short
-        .streamed(&manifest.definition, &prices, budget)
-        .map_err(ExecutionPlanningError::Plan)?;
-    let streamed = promote_streamed_prefill(
-        manifest,
-        selected,
-        measurements,
-        &prices,
-        form,
-        streamed,
-        budget,
-        &check_recording,
+    let (draft, chosen_form) = planned.map_err(ExecutionPlanningError::Plan)?;
+    check_recording(&draft)?;
+    let promotion_form = match chosen_form {
+        PlanForm::Whole => Some(PlanForm::Whole),
+        PlanForm::Streamed => form,
+    };
+    let draft = promote_prefill(
+        manifest, selected, prices_for, &prices, promotion_form, draft, budget, &check_recording,
     );
-    Ok((streamed, PlanForm::Streamed))
+    Ok((draft, chosen_form))
+}
+
+/// Resolve the same policy for placement, preparation, and the load.
+pub(crate) fn resolve_profile(
+    profile: Option<&magnitude_executor::NumericalProfile>,
+) -> Result<magnitude_executor::ResolvedNumericalProfile, String> {
+    match profile {
+        Some(profile) => profile.resolve(),
+        None => Ok(magnitude_executor::ResolvedNumericalProfile::standard().clone()),
+    }
 }
 
 /// The prices a plan of `definition` as `plan` (its plan before any bank)
-/// settles its held pass on (`PlanPrices`): the executor's costs and the
+/// settles its held pass on (`PlanPrices`): the executor's costs, the
 /// streamed figures `measurements` hold, and its decode on those costs in
-/// each form, `plan`'s and the banked plan's streamed form's
-/// (`assessment::launch_prices`, `LaunchPrices::launch`). Pending or unavailable as the measurements
-/// or their streamed figures are: a plan that holds a bank waits for them.
-pub fn plan_prices(measurements: &Measurements, plan: &ExecutionPlanDraft) -> Priced<PlanPrices> {
+/// each form using verified calibrated `DevicePhysics` (`QuoteTarget::Calibrated`).
+///
+/// Uncalibrated devices (`physics.is_none()`) or mismatched physical identities
+/// explicitly return `Priced::Unavailable` — never silently fabricating rates or
+/// passing a `QuoteTarget::LegalityOnly` snapshot (`missing_launch = true`) as
+/// `Priced::Measured`.
+pub fn plan_prices_with_physics(
+    measurements: &Measurements,
+    plan: &ExecutionPlanDraft,
+    physics: Option<&std::sync::Arc<seismic::DevicePhysics>>,
+    profile: Option<&magnitude_executor::NumericalProfile>,
+) -> Priced<PlanPrices> {
     match measurements {
         Measurements::Pending(pending) => Priced::Pending(pending.clone()),
         Measurements::Unavailable { reason } => Priced::Unavailable(reason.clone()),
         Measurements::Measured { costs, streamed, .. } => streamed.as_ref().and_then(|figures| {
+            let profile = match resolve_profile(profile) {
+                Ok(profile) => profile,
+                Err(reason) => return Priced::Unavailable(reason),
+            };
+            let Some(physics) = physics else {
+                return Priced::Unavailable(
+                    "calibrated DevicePhysics is unavailable for this executor".into(),
+                );
+            };
+            let Some(identity) = plan
+                .device()
+                .topology()
+                .executor_identity(plan.device().executor().id())
+            else {
+                return Priced::Unavailable(
+                    "planned executor has no topology identity for DevicePhysics verification"
+                        .into(),
+                );
+            };
+            if physics.spec().device_id() != &identity.physical {
+                return Priced::Unavailable(format!(
+                    "calibrated DevicePhysics physical identity ({}) does not match planned executor ({})",
+                    physics.spec().device_id(),
+                    identity.physical,
+                ));
+            }
+            let physics_backend =
+                seismic::step::assessment::backend_of_device_spec(physics.spec());
+            if physics_backend != plan.device().backend() {
+                return Priced::Unavailable(format!(
+                    "calibrated DevicePhysics backend ({physics_backend:?}) does not match planned executor ({:?})",
+                    plan.device().backend(),
+                ));
+            }
+            let target = magnitude_executor::assessment::launches::QuoteTarget::for_calibrated(
+                std::sync::Arc::clone(physics),
+                profile.contract(),
+            );
             let (resident, steps) = (plan.clone(), ExecutorCosts::clone(costs));
             Priced::Measured(PlanPrices::new(
                 ExecutorCosts::clone(costs),
-                *figures,
+                figures.clone().with_profile(profile),
                 Box::new(move |definition, banked| {
-                    let prices = launch_prices(definition, &resident, banked, &steps)?;
+                    let prices = launch_prices(definition, &resident, banked, &steps, &target)?;
                     Ok(Box::new(move |rows, depth| Ok(prices.launch(rows, depth)?)))
                 }),
             ))
         }),
     }
+}
+
+/// The prices a plan of `definition` as `plan` (its plan before any bank)
+/// settles its held pass on (`PlanPrices`). Delegates to
+/// [`plan_prices_with_physics`]; without calibrated `DevicePhysics`, returns
+/// `Priced::Unavailable` rather than smuggling an uncalibrated
+/// `QuoteTarget::LegalityOnly` target as `Priced::Measured`.
+pub fn plan_prices(
+    measurements: &Measurements,
+    plan: &ExecutionPlanDraft,
+    profile: Option<&magnitude_executor::NumericalProfile>,
+) -> Priced<PlanPrices> {
+    let stored = match measurements {
+        Measurements::Measured { physics, .. } => physics.as_ref().map(|s| s.physics()),
+        _ => None,
+    };
+    plan_prices_with_physics(measurements, plan, stored, profile)
 }
 
 /// Plan the manifest's model on `backend`, which is all planning reads of a
@@ -669,6 +558,13 @@ fn planner_inputs(
     Ok((selection, method, limits))
 }
 
+fn admitted_launch_rows(backend: seismic::BackendName) -> usize {
+    match backend {
+        seismic::BackendName::Cuda | seismic::BackendName::Metal => MAX_CLASS_ROWS,
+        _ => 512,
+    }
+}
+
 /// The resource limits a load of this manifest plans for, encoding images of
 /// at most `image_cells` cells.
 fn resource_limits(
@@ -678,12 +574,7 @@ fn resource_limits(
     backend: seismic::BackendName,
 ) -> Result<ResourceLimits, ExecutionPlanningError> {
     let max_launch_rows = service.launch_rows();
-    // Larger prefill classes have a served gain and VRAM headroom gate on
-    // CUDA and Metal. Other backends retain their 512-row admission bound.
-    let admitted = match backend {
-        seismic::BackendName::Cuda | seismic::BackendName::Metal => MAX_CLASS_ROWS,
-        _ => 512,
-    };
+    let admitted = admitted_launch_rows(backend);
     if max_launch_rows > admitted {
         return Err(ExecutionPlanningError::LaunchRows {
             required: max_launch_rows,
@@ -719,7 +610,7 @@ fn resource_limits(
 
 /// Unified `P >= 1` mesh execution plan combining per-rank device selections,
 /// [`MeshBudget`], cost-model [`magnitude_cost_model::PlacementPlan`], derived
-/// [`magnitude_executor::MeshShardPlan`], and for `P == 1` its [`ChargedDraft`]
+/// [`magnitude_executor::MeshShardPlan`], for `P == 1` its [`ChargedDraft`]
 /// (`None` for `P >= 2`, where each rank plans its own sliced shard so models
 /// that fit only in aggregate across GPUs never fail unsliced rank-0 planning).
 pub struct MeshExecutionPlan<C: HeldCharge> {
@@ -727,6 +618,8 @@ pub struct MeshExecutionPlan<C: HeldCharge> {
     pub budget: magnitude_executor::MeshBudget,
     pub placement: magnitude_cost_model::PlacementPlan,
     pub shards: magnitude_executor::MeshShardPlan,
+    /// Evidence still required by the placement decision, with candidate identities.
+    pub obligations: Vec<magnitude_cost_model::PlacementObligation>,
     /// Per-active-rank runtime/workspace/graph overhead bytes deducted before
     /// `solve_placement` (ordered identically to `devices`).
     pub per_rank_overhead_bytes: Vec<u64>,
@@ -757,83 +650,26 @@ fn physical_tie_key<'a>(
     )
 }
 
-fn auto_mesh_backend_rank(b: seismic::BackendName) -> u8 {
-    match b {
-        seismic::BackendName::Cuda => 3,
-        seismic::BackendName::Metal => 2,
-        seismic::BackendName::Vulkan => 1,
-        seismic::BackendName::Cpu => 0,
-    }
-}
-
-fn auto_mesh_cap_score(ex: &seismic::Executor) -> (u64, u64, u8) {
-    let props = ex
-        .properties()
-        .map(|p| seismic::device::UniversalGpuProperties::of(&p))
-        .unwrap_or_else(|| seismic::device::UniversalGpuProperties::floor(ex.backend()));
-    let units = props.units.max(1) as f64;
-    let (bw_per_unit, flops_per_unit) = estimated_unit_rates(ex.backend(), ex.kind());
-    (
-        (units * flops_per_unit) as u64,
-        (units * bw_per_unit) as u64,
-        auto_mesh_backend_rank(ex.backend()),
-    )
-}
-
-/// Deterministic ordered selectors for `DeviceSelection::AutoMesh` over `topology`.
-/// Ties on capability score and device name break by stable physical identity
-/// (`PhysicalIdentity`), then selector identity, never by discovery/probe order.
+/// Resolve the requested GPU backend once through the same Automatic
+/// policy as a single device. The ordering within this backend is only
+/// for reproducible identities, never a claim about placement cost.
 pub(crate) fn auto_mesh_selectors(
     topology: &seismic::DeviceTopology,
     backend: Option<seismic::BackendName>,
 ) -> Vec<seismic::ExecutorSelector> {
-    let mut by_physical: std::collections::BTreeMap<
-        Option<&seismic::PhysicalIdentity>,
-        &seismic::Executor,
-    > = std::collections::BTreeMap::new();
-    for ex in topology.executors().iter().filter(|ex| {
-        if platform::unusable_reason(ex).is_some() {
-            return false;
-        }
-        match backend {
-            Some(b) => {
-                ex.backend() == b
-                    && matches!(
-                        ex.kind(),
-                        seismic::ExecutorKind::DiscreteGpu | seismic::ExecutorKind::IntegratedGpu
-                    )
-            }
-            None => ex.kind() == seismic::ExecutorKind::DiscreteGpu,
-        }
-    }) {
-        let phys_id = topology
-            .physical_device(ex.physical())
-            .map(seismic::PhysicalDevice::identity);
-        // Prefer the highest-priority native backend per physical GPU (e.g. CUDA
-        // over Vulkan for the same NVIDIA GPU), breaking ties deterministically.
-        let preference = |cand: &seismic::Executor| {
-            (
-                auto_mesh_backend_rank(cand.backend()),
-                std::cmp::Reverse(selector_tie_key(cand.selector())),
-            )
-        };
-        by_physical
-            .entry(phys_id)
-            .and_modify(|prev| {
-                if preference(ex) > preference(prev) {
-                    *prev = ex;
-                }
-            })
-            .or_insert(ex);
-    }
-    let mut gpus: Vec<&seismic::Executor> = by_physical.into_values().collect();
-    gpus.sort_by(|a, b| {
-        (a.kind() != seismic::ExecutorKind::DiscreteGpu)
-            .cmp(&(b.kind() != seismic::ExecutorKind::DiscreteGpu))
-            .then_with(|| auto_mesh_cap_score(b).cmp(&auto_mesh_cap_score(a)))
-            .then_with(|| a.name().cmp(b.name()))
-            .then_with(|| physical_tie_key(topology, a).cmp(&physical_tie_key(topology, b)))
-    });
+    let Some(backend) = backend.or_else(|| {
+        platform::select(topology, magnitude_executor::ExecutionPath::Native, platform::DeviceRequest::Automatic)
+            .ok().map(|device| device.backend())
+    }) else {
+        return Vec::new();
+    };
+    let mut gpus = topology.executors().iter().filter(|ex| {
+        ex.backend() == backend
+            && matches!(ex.kind(), seismic::ExecutorKind::DiscreteGpu | seismic::ExecutorKind::IntegratedGpu)
+            && platform::unusable_reason(ex).is_none()
+    }).collect::<Vec<_>>();
+    gpus.sort_by_key(|ex| physical_tie_key(topology, ex));
+    gpus.dedup_by_key(|ex| ex.physical());
     gpus.into_iter().map(|ex| ex.selector()).collect()
 }
 
@@ -976,16 +812,8 @@ pub(crate) fn candidate_mesh_groups(device_count: usize, auto_mesh: bool) -> Vec
     }
     let mut groups = Vec::new();
     let mut cur = Vec::with_capacity(device_count);
-    if device_count <= 6 {
-        for len in 2..=device_count {
-            push_subsets(0, device_count, len, &mut cur, &mut groups);
-        }
-    } else {
-        push_subsets(0, device_count, 2, &mut cur, &mut groups);
-        push_subsets(0, device_count, 3, &mut cur, &mut groups);
-        for len in 4..=device_count {
-            groups.push((0..len).collect());
-        }
+    for len in 2..=device_count {
+        push_subsets(0, device_count, len, &mut cur, &mut groups);
     }
     groups
 }
@@ -995,101 +823,29 @@ pub fn topology_interconnect(
     topology: &seismic::DeviceTopology,
     selected: &[SelectedDevice],
 ) -> Option<seismic::InterconnectKind> {
-    if selected.len() < 2 {
-        return None;
-    }
-    let selected_ids: Vec<seismic::ExecutorId> = selected.iter().map(|s| s.info.id()).collect();
-    let selected_stores: Vec<seismic::StoreId> = selected
-        .iter()
-        .filter_map(|s| {
-            s.info
-                .paths(seismic::Contract::DeviceOnly)
-                .first()
-                .and_then(|id| topology.access_path(*id))
-                .map(seismic::AccessPath::store)
-        })
-        .collect();
-    let mut best: Option<seismic::InterconnectKind> = None;
-    for path in topology.transfer_paths() {
-        let within_subset = selected_stores.len() < 2
-            || (path.from() != path.to()
-                && selected_stores.contains(&path.from())
-                && selected_stores.contains(&path.to()));
-        if within_subset && selected_ids.contains(&path.by()) {
-            if let Some(kind) = path.interconnect() {
-                best = Some(match (best, kind) {
-                    (Some(seismic::InterconnectKind::NvLink), _)
-                    | (_, seismic::InterconnectKind::NvLink) => seismic::InterconnectKind::NvLink,
-                    (Some(seismic::InterconnectKind::PcieP2p), _)
-                    | (_, seismic::InterconnectKind::PcieP2p) => seismic::InterconnectKind::PcieP2p,
-                    _ => seismic::InterconnectKind::HostStaged,
-                });
-            }
-        }
-    }
-    best.or(Some(seismic::InterconnectKind::HostStaged))
+    let ids = selected.iter().map(|s| s.info.id()).collect::<Vec<_>>();
+    seismic::group::topology_interconnect(topology, &ids)
 }
 
-/// Derive a physics-scaled two-regime read-only [`magnitude_cost_model::LinkCurve`]
-/// for a collective across `rank_count >= 2` ranks over `kind`.
-///
-/// Accounts for ring/tree hop latency scaling `(P - 1)` and algorithmic ring
-/// bandwidth efficiency `P / (2 * (P - 1))`, plus shared host-bus contention
-/// (`2 / P`) on host-staged PCIe fabrics.
-pub fn topology_link_curve(
-    kind: seismic::InterconnectKind,
-    rank_count: usize,
-) -> magnitude_cost_model::LinkCurve {
-    use magnitude_cost_model::{
-        InterconnectKind as CostInterconnect, LinkCurve, LinkRegime, LINK_REGIME_CROSSOVER_BYTES,
-    };
-    let p = rank_count.max(2) as f64;
-    let ring_eff = p / (2.0 * (p - 1.0));
-    match kind {
-        seismic::InterconnectKind::NvLink => {
-            let lat = 4e-6 * (1.0 + 0.5 * (p - 2.0));
-            let bw = 200e9 * ring_eff;
-            let submit = 8e-6 * (1.0 + 0.25 * (p - 2.0));
-            LinkCurve::single_regime(CostInterconnect::NvLink, lat, bw, submit)
-        }
-        seismic::InterconnectKind::PcieP2p => {
-            let dec_lat = 14e-6 * (p - 1.0);
-            let dec_bw = 20e9 * ring_eff;
-            let pre_lat = 18e-6 * (p - 1.0);
-            let pre_bw = 24e9 * ring_eff;
-            let submit = 15e-6 * (p / 2.0);
-            LinkCurve::two_regime(
-                CostInterconnect::PcieP2p,
-                LINK_REGIME_CROSSOVER_BYTES,
-                LinkRegime::new(dec_lat, dec_bw),
-                LinkRegime::new(pre_lat, pre_bw),
-                submit,
-            )
-        }
-        seismic::InterconnectKind::HostStaged => {
-            let host_share = 2.0 / p;
-            let dec_lat = 20e-6 * (p - 1.0);
-            let dec_bw = 12e9 * host_share;
-            let pre_lat = 24e-6 * (p - 1.0);
-            let pre_bw = 14e9 * host_share;
-            let submit = 18e-6 * (p / 2.0);
-            LinkCurve::two_regime(
-                CostInterconnect::HostStaged,
-                LINK_REGIME_CROSSOVER_BYTES,
-                LinkRegime::new(dec_lat, dec_bw),
-                LinkRegime::new(pre_lat, pre_bw),
-                submit,
-            )
-        }
-    }
-}
+pub use seismic::group::{stored_link_curve, store_link_curve};
 
-/// Build read-only topology-derived link curves (opening no device) for preview and assessment.
+/// Build read-only measured link curves (opening no device) for preview and assessment.
 ///
-/// When `auto_mesh` is `true`, enumerates `k`-of-`N` candidate subsets (`2..=N`)
-/// via [`candidate_mesh_groups`] with per-subset interconnect detection and
-/// rank-scaled [`topology_link_curve`]s so `solve_placement` compares `P = 1..=N`.
+/// Only groups with a stored measured [`magnitude_cost_model::LinkCurve`] are inserted;
+/// unmeasured groups are omitted rather than fabricated from static constants.
 pub fn topology_group_links_for(
+    topology: &seismic::DeviceTopology,
+    selected: &[SelectedDevice],
+    auto_mesh: bool,
+) -> std::collections::BTreeMap<Vec<usize>, magnitude_cost_model::LinkCurve> {
+    let store = seismic::ProgramStore::user();
+    topology_group_links_from_store(&*store, topology, selected, auto_mesh)
+}
+
+/// Store-parameterized variant of [`topology_group_links_for`] for tests and
+/// isolated artifact stores.
+pub fn topology_group_links_from_store(
+    store: &dyn seismic::ArtifactStore,
     topology: &seismic::DeviceTopology,
     selected: &[SelectedDevice],
     auto_mesh: bool,
@@ -1098,14 +854,24 @@ pub fn topology_group_links_for(
     for group in candidate_mesh_groups(selected.len(), auto_mesh) {
         let sub_selected: Vec<SelectedDevice> =
             group.iter().map(|&idx| selected[idx].clone()).collect();
-        let kind = topology_interconnect(topology, &sub_selected)
-            .unwrap_or(seismic::InterconnectKind::HostStaged);
-        out.insert(group.clone(), topology_link_curve(kind, group.len()));
+        let Some(kind) = topology_interconnect(topology, &sub_selected) else {
+            continue;
+        };
+        let identities: Option<Vec<seismic::Identity>> = sub_selected
+            .iter()
+            .map(|dev| topology.executor_identity(dev.info.id()))
+            .collect();
+        let Some(identities) = identities else {
+            continue;
+        };
+        if let Some(curve) = stored_link_curve(store, &identities, kind) {
+            out.insert(group, curve);
+        }
     }
     out
 }
 
-/// Build read-only topology-derived link curve for the full explicit group `[0..selected.len()]`.
+/// Build read-only measured link curve for the full explicit group `[0..selected.len()]`.
 pub fn topology_group_links(
     topology: &seismic::DeviceTopology,
     selected: &[SelectedDevice],
@@ -1190,7 +956,7 @@ pub fn single_gpu_fallback_reason_for(
         Some(seismic::InterconnectKind::PcieP2p) => "PCIe P2P",
         Some(seismic::InterconnectKind::HostStaged) | None => "PCIe",
     };
-    if placement.break_even.single_gpu_fits {
+    if placement.break_even.compared().is_some_and(|be| be.single_gpu_fits) {
         Some(format!(
             "Fits on GPU {gpu_num}. Splitting over {link_name} would be slower."
         ))
@@ -1249,39 +1015,6 @@ fn attention_storage_keys(
     [q, o]
 }
 
-fn attention_layer_geometry(
-    attn: &magnitude_family_contracts::Attention,
-) -> magnitude_cost_model::AttentionLayerGeometry {
-    let (query_row_stride, query_keys_absorbed) = match &attn.query_keys {
-        magnitude_family_contracts::QueryKeys::Direct => {
-            let mult = if matches!(
-                attn.gate,
-                magnitude_family_contracts::AttentionGate::Interleaved { .. }
-            ) {
-                2
-            } else {
-                1
-            };
-            (attn.width.saturating_mul(mult), false)
-        }
-        magnitude_family_contracts::QueryKeys::Absorbed { width, .. } => (*width, true),
-    };
-    let grouped_output = match &attn.output {
-        magnitude_family_contracts::OutputProjection::Full(_) => None,
-        magnitude_family_contracts::OutputProjection::GroupedLowRank { groups, rank, .. } => {
-            Some((*groups, *rank))
-        }
-    };
-    magnitude_cost_model::AttentionLayerGeometry {
-        q_heads: attn.heads,
-        kv_heads: attn.kv_heads,
-        head_dim: attn.width,
-        query_row_stride,
-        query_keys_absorbed,
-        grouped_output,
-    }
-}
-
 fn visit_operator<'a>(
     op: &'a magnitude_family_contracts::Operator,
     visit: &mut impl FnMut(&'a magnitude_family_contracts::Operator),
@@ -1296,7 +1029,7 @@ fn visit_operator<'a>(
     }
 }
 
-fn visit_block_operators<'a>(
+pub(crate) fn visit_block_operators<'a>(
     block: &'a magnitude_family_contracts::Block,
     mut f: impl FnMut(&'a magnitude_family_contracts::Operator),
 ) {
@@ -1319,7 +1052,7 @@ pub fn model_geometry_from_definition(
     let vocab = decoder.vocabulary;
     let mut distinct_attn: Vec<magnitude_cost_model::AttentionLayerGeometry> = Vec::new();
     let mut dense_ffn_intermediate: Option<u64> = None;
-    let mut dense_ffn_matrices: u64 = 3;
+    let mut dense_ffn_gating = magnitude_cost_model::FfnGating::Gated;
     let mut dense_ffn_layers = 0u64;
     let mut routed: Option<&magnitude_family_contracts::RoutedFfn> = None;
     let mut attn_layers = 0u64;
@@ -1331,7 +1064,7 @@ pub fn model_geometry_from_definition(
         visit_block_operators(block, |op| match op {
             magnitude_family_contracts::Operator::Attention(attn) => {
                 block_has_attn = true;
-                let spec = attention_layer_geometry(attn);
+                let spec = magnitude_executor::mesh::plan::attention_layer_geometry(attn);
                 if !distinct_attn.contains(&spec) {
                     distinct_attn.push(spec);
                 }
@@ -1341,9 +1074,9 @@ pub fn model_geometry_from_definition(
                 block_has_ffn = true;
                 if dense_ffn_intermediate.is_none() {
                     dense_ffn_intermediate = Some(dense.intermediate);
-                    dense_ffn_matrices = match dense.up {
-                        magnitude_family_contracts::FeedForwardUp::Plain { .. } => 2,
-                        magnitude_family_contracts::FeedForwardUp::Gated { .. } => 3,
+                    dense_ffn_gating = match dense.up {
+                        magnitude_family_contracts::FeedForwardUp::Plain { .. } => magnitude_cost_model::FfnGating::Plain,
+                        magnitude_family_contracts::FeedForwardUp::Gated { .. } => magnitude_cost_model::FfnGating::Gated,
                     };
                 }
             }
@@ -1388,42 +1121,43 @@ pub fn model_geometry_from_definition(
         magnitude_executor::mesh::UNIVERSAL_K_ALIGN,
     );
     geom.allreduces_per_layer = avg_ar_per_layer;
-    geom.head_dim = Some(head_dim);
-    geom.attention_layers = distinct_attn;
+    geom.head_dim = std::num::NonZeroU64::new(head_dim).expect("non-zero attention head_dim");
+    geom.attention_layers = match magnitude_cost_model::AttentionLayers::try_new(distinct_attn) {
+        Ok(attn_layers) => attn_layers,
+        Err(_) => magnitude_cost_model::AttentionLayers::uniform(q_heads, kv_heads, geom.head_dim),
+    };
     geom.tied_embeddings = decoder.exit.output.name == decoder.entry.embedding.name;
-    geom.ffn_matrices = dense_ffn_matrices;
+    geom.ffn_gating = dense_ffn_gating;
     if let Some(r) = routed {
-        let expert_matrices = match r.expert_up {
-            magnitude_family_contracts::FeedForwardUp::Plain { .. } => 2u64,
-            magnitude_family_contracts::FeedForwardUp::Gated { .. } => 3u64,
+        let expert_gating = match r.expert_up {
+            magnitude_family_contracts::FeedForwardUp::Plain { .. } => magnitude_cost_model::FfnGating::Plain,
+            magnitude_family_contracts::FeedForwardUp::Gated { .. } => magnitude_cost_model::FfnGating::Gated,
         };
         let mut moe = magnitude_cost_model::MoeGeometry::resident(
             r.experts,
             r.selected,
             hidden,
             r.intermediate,
-            weight_bytes_per_elem,
+            geom.weight_bytes_per_elem,
         );
-        moe.expert_matrices = expert_matrices;
-        moe.expert_bytes = ((expert_matrices as f64
+        moe.expert_gating = expert_gating;
+        moe.expert_bytes = ((expert_gating.matrices() as f64
             * hidden as f64
             * r.intermediate as f64
             * weight_bytes_per_elem)
             .ceil() as u64)
             .max(1);
-        geom.moe = Some(moe);
+        geom.moe = magnitude_cost_model::MoeArch::Routed(moe);
         if let Some(shared) = &r.shared {
             geom.moe_shared_intermediate = shared.intermediate;
-            geom.moe_shared_matrices = match shared.up {
-                magnitude_family_contracts::FeedForwardUp::Plain { .. } => 2,
-                magnitude_family_contracts::FeedForwardUp::Gated { .. } => 3,
+            geom.moe_shared_gating = match shared.up {
+                magnitude_family_contracts::FeedForwardUp::Plain { .. } => magnitude_cost_model::FfnGating::Plain,
+                magnitude_family_contracts::FeedForwardUp::Gated { .. } => magnitude_cost_model::FfnGating::Gated,
             };
         } else {
             geom.moe_shared_intermediate = 0;
         }
-        if dense_ffn_layers > 0 {
-            geom.dense_ffn_layers = Some(dense_ffn_layers);
-        }
+        geom.set_dense_ffn_layers(dense_ffn_layers);
     }
     let mut seen_mixer_blocks: HashSet<Vec<WeightStorageKey<'_>>> = HashSet::new();
     let mut seen_dense_ffn_blocks: HashSet<Vec<WeightStorageKey<'_>>> = HashSet::new();
@@ -1570,47 +1304,30 @@ pub fn model_geometry_from_definition(
         || (routed.is_some() && unique_moe_routed_layers != layers)
         || (geom.moe_shared_intermediate > 0 && unique_moe_shared_layers != layers);
     if needs_physical_counts {
-        geom.physical_weight_layers = Some(magnitude_cost_model::PhysicalWeightLayers {
+        geom.physical_weight_layers = magnitude_cost_model::PhysicalWeightLayers {
             attention: unique_attention_layers,
             ffn: unique_dense_ffn_layers,
             moe_routed: unique_moe_routed_layers,
             moe_shared: unique_moe_shared_layers,
-        });
+        };
     }
     if let Some((key_heads, value_heads, width, tiled, _, _)) = rec_first {
-        geom.recurrent = Some(magnitude_cost_model::RecurrentGeometry {
-            layers: rec_layers,
-            key_heads,
-            value_heads,
-            width,
-            tiled,
-            uniform: rec_uniform,
-            total_sharded_weight_bytes,
-            step_sharded_weight_bytes: (step_sharded_weight_bytes != total_sharded_weight_bytes)
-                .then_some(step_sharded_weight_bytes),
-            total_sharded_state_bytes,
-            total_state_flops_per_row,
-        });
+        geom.mixer = magnitude_cost_model::MixerArch::HybridRecurrent(
+            magnitude_cost_model::RecurrentGeometry {
+                layers: rec_layers,
+                key_heads,
+                value_heads,
+                width,
+                tiled,
+                uniform: rec_uniform,
+                total_sharded_weight_bytes,
+                step_sharded_weight_bytes,
+                total_sharded_state_bytes,
+                total_state_flops_per_row,
+            },
+        );
     }
     geom
-}
-
-/// Estimated per-hardware-unit `(bandwidth_bytes_per_sec, flops_per_sec)` rates
-/// used for capability estimation before measurements exist and for ordering
-/// discrete GPUs during automatic mesh selection.
-fn estimated_unit_rates(
-    backend: seismic::BackendName,
-    kind: seismic::ExecutorKind,
-) -> (f64, f64) {
-    match backend {
-        seismic::BackendName::Cuda => match kind {
-            seismic::ExecutorKind::DiscreteGpu => (10.5e9, 1.25e12),
-            _ => (6.0e9, 0.6e12),
-        },
-        seismic::BackendName::Metal => (12.0e9, 0.7e12),
-        seismic::BackendName::Vulkan => (9.0e9, 0.8e12),
-        seismic::BackendName::Cpu => (8.0e9, 0.08e12),
-    }
 }
 
 fn is_hyper_connection_weight(kind: magnitude_family_contracts::WeightKind) -> bool {
@@ -1636,7 +1353,7 @@ fn apply_exact_recurrent_weight_bytes(
     mut tensor_bytes: impl FnMut(&str) -> Option<u64>,
 ) {
     use std::collections::HashSet;
-    let Some(rec) = geom.recurrent.as_mut() else {
+    let magnitude_cost_model::MixerArch::HybridRecurrent(rec) = &mut geom.mixer else {
         return;
     };
     let mut seen: HashSet<WeightStorageKey<'_>> = HashSet::new();
@@ -1713,7 +1430,7 @@ fn apply_exact_recurrent_weight_bytes(
     }
     if saw_any && all_resolved && total_bytes > 0 {
         rec.total_sharded_weight_bytes = total_bytes;
-        rec.step_sharded_weight_bytes = (step_bytes != total_bytes).then_some(step_bytes);
+        rec.step_sharded_weight_bytes = step_bytes;
     }
 }
 
@@ -1972,28 +1689,13 @@ pub fn model_geometry_from_load(
         }
     }
 
-    let global_bpe = if total_target_bytes > 0 && total_target_elems > 0 {
-        let r = (total_target_bytes as f64) / (total_target_elems as f64);
-        if r.is_finite() && r > 0.05 && r <= 4.0 {
-            r
-        } else {
-            0.5625
-        }
+    // The prepared representation already gives the physical byte count.
+    // Out-of-range encodings and padding are real traffic too.
+    let non_routed_bpe = if non_routed_bytes > 0 && non_routed_elems > 0 {
+        non_routed_bytes as f64 / non_routed_elems as f64
     } else {
-        0.5625
-    };
-    let non_routed_bpe = if (routed_bytes > 0 || extra_replicated_bytes > 0)
-        && non_routed_bytes > 0
-        && non_routed_elems > 0
-    {
-        let r = (non_routed_bytes as f64) / (non_routed_elems as f64);
-        if r.is_finite() && r > 0.05 && r <= 4.0 {
-            r
-        } else {
-            global_bpe
-        }
-    } else {
-        global_bpe
+        assert!(total_target_bytes > 0 && total_target_elems > 0, "a prepared model has target weights");
+        total_target_bytes as f64 / total_target_elems as f64
     };
 
     let mut geom = model_geometry_from_definition(definition, non_routed_bpe);
@@ -2014,78 +1716,45 @@ pub fn model_geometry_from_load(
         }
         if let Some(bank) = load.expert_bank() {
             if let Ok(floor) = bank.floor_storage_demand() {
-                moe.min_streamed_bank_bytes = floor.device;
+                moe.min_streamed_bank = std::num::NonZeroU64::new(floor.device).map_or(
+                    magnitude_cost_model::MinStreamedBank::FloorFromSelected,
+                    magnitude_cost_model::MinStreamedBank::ExplicitBytes,
+                );
             }
         }
     }
     geom
 }
 
-/// Derive a [`magnitude_cost_model::DeviceCapability`] for `dev` from optional
-/// measured [`ExecutorCosts`] or proportional discovered hardware properties.
+/// Only a measured rank supplies placement service. Topology describes
+/// supported operations and capacity but cannot establish sustained rates.
 pub fn device_capability_for_device(
-    dev: &SelectedDevice,
+    _dev: &SelectedDevice,
     vram_available_bytes: u64,
     measured_costs: Option<&magnitude_executor::assessment::ExecutorCosts>,
 ) -> magnitude_cost_model::DeviceCapability {
     if let Some(costs) = measured_costs {
         let bw = costs.first.activation.bytes_per_second.value;
-        let flops = costs.matrix_flops(seismic::Element::bf16());
-        let launch = costs.step_round_trip_seconds.value.max(costs.launch());
-        if bw.is_finite() && bw > 0.0 && flops.is_finite() && flops > 0.0 {
+        let Some(flops) = costs.matrix_flops(seismic::Element::bf16()) else {
+            return magnitude_cost_model::DeviceCapability::discovery(vram_available_bytes);
+        };
+        let launch = costs.launch();
+        if bw.is_finite() && bw > 0.0 && flops.is_finite() && flops > 0.0
+            && launch.is_finite() && launch >= 0.0
+        {
             return magnitude_cost_model::DeviceCapability::measured(
                 bw,
                 flops,
                 vram_available_bytes,
-                if launch.is_finite() && launch > 0.0 {
-                    launch
-                } else {
-                    10e-6
-                },
+                launch,
             );
         }
     }
 
-    // Fallback before the measurement job stores `ExecutorCosts`: derive
-    // proportional device rates from the executor's discovered hardware unit
-    // count (`DeviceProperties::units`: SMs on CUDA, GPU cores on Metal,
-    // CUs on Vulkan, worker cores on CPU) and backend/kind, explicitly tagged
-    // `RateSource::Estimated`.
-    let units = if dev.info.backend() == seismic::BackendName::Cpu {
-        std::thread::available_parallelism()
-            .map(|n| n.get() as f64)
-            .unwrap_or(1.0)
-    } else {
-        let props = dev
-            .info
-            .properties()
-            .map(|p| seismic::device::UniversalGpuProperties::of(&p))
-            .unwrap_or_else(|| seismic::device::UniversalGpuProperties::floor(dev.info.backend()));
-        props.units.max(1) as f64
-    };
-    let (bw_per_unit, flops_per_unit) = estimated_unit_rates(dev.info.backend(), dev.info.kind());
-    let launch_overhead_seconds = match dev.info.backend() {
-        seismic::BackendName::Cuda => match dev.info.kind() {
-            seismic::ExecutorKind::DiscreteGpu => 10e-6,
-            _ => 12e-6,
-        },
-        seismic::BackendName::Metal => 15e-6,
-        seismic::BackendName::Vulkan => 20e-6,
-        seismic::BackendName::Cpu => 25e-6,
-    };
-    magnitude_cost_model::DeviceCapability::estimated(
-        units * bw_per_unit,
-        units * flops_per_unit,
-        vram_available_bytes,
-        launch_overhead_seconds,
-    )
+    magnitude_cost_model::DeviceCapability::discovery(vram_available_bytes)
 }
 
-/// Derive a [`magnitude_cost_model::DeviceCapability`] for `dev` from its
-/// stored [`ExecutorCosts`] measurements when available
-/// ([`magnitude_cost_model::RateSource::Measured`]), or proportionally from its
-/// discovered hardware properties (`units`, backend, kind) when no measurement
-/// record has been stored yet ([`magnitude_cost_model::RateSource::Estimated`]).
+/// Derive the capability from this executor's stored calibration, if present.
 pub fn device_capability_for(
     manifest: &ExecutionManifest,
     dev: &SelectedDevice,
@@ -2114,11 +1783,22 @@ pub fn requested_kv_plan(
     selected: &SelectedDevice,
 ) -> Result<(u64, usize), ExecutionPlanningError> {
     let resident = plan_resident(manifest, selected)?;
+    let (bytes, rows, _) = requested_state(manifest, selected, &resident)?;
+    Ok((bytes, rows))
+}
+
+fn requested_state(
+    manifest: &ExecutionManifest,
+    selected: &SelectedDevice,
+    resident: &ExecutionPlanDraft,
+) -> Result<(u64, usize, u64), ExecutionPlanningError> {
     let budget = MemoryBudget::of_selected_stable(selected).map_err(ExecutionPlanningError::Plan)?;
     let policy = resident.policy();
     let capacity = magnitude_executor::ResourceCapacity {
-        domain_bytes: budget.available().max(1 << 30),
-        tensor_operations: magnitude_executor::TensorOperations::Absent,
+        domain_bytes: budget.available(),
+        tensor_operations: magnitude_executor::TensorOperations::of(
+            selected.info.forms_tensor_operations(),
+        ),
         allocations: seismic::NativeAllocations::EXACT,
     };
     let state_plan = magnitude_executor::ResourcePlanner::state_plan(
@@ -2147,7 +1827,9 @@ pub fn requested_kv_plan(
         manifest.definition.decoder.context_limit,
         Some(kv_rows),
     );
-    Ok((workload_bytes.max(startup_bytes), admitted_rows))
+    let head = state_plan.head_workload_state_bytes()
+        .map_err(|e| ExecutionPlanningError::Plan(PlanError::ResourcePlanning(e)))?;
+    Ok((workload_bytes.max(startup_bytes), admitted_rows, head))
 }
 
 /// Derive the requested total KV/state VRAM budget in bytes from
@@ -2275,8 +1957,7 @@ pub(crate) struct PlacementInputParams<'a> {
     /// Per-rank runtime/workspace/graph overhead bytes deducted from each rank's
     /// `vram_available_bytes` before `solve_placement`.
     pub per_rank_overhead: &'a [u64],
-    /// Per-rank measured [`ExecutorCosts`] (peer `same_device_model` fallback is
-    /// applied uniformly when an entry is `None`).
+    /// Measurements are scoped to each selected physical device.
     pub per_rank_costs: &'a [Option<&'a magnitude_executor::assessment::ExecutorCosts>],
     pub group_links: std::collections::BTreeMap<Vec<usize>, magnitude_cost_model::LinkCurve>,
     pub model: magnitude_cost_model::ModelGeometry,
@@ -2295,33 +1976,23 @@ pub(crate) struct PlacementInputParams<'a> {
 ///   mandatory per-rank runtime/workspace/graph overhead;
 /// - attaches per-rank `elastic_bank_reserve_bytes` from `MeshBudget::rank_elastic_bank_reserve_bytes`
 ///   so streamed MoE slot sizing respects WDDM / TTM / UMA elastic reserves;
-/// - resolves per-rank measured `ExecutorCosts` with homogeneous peer fallback;
+/// - uses only each rank’s measured `ExecutorCosts`;
 /// - propagates any explicit `min_streamed_bank_bytes` floor onto `model.moe`.
 pub(crate) fn build_placement_input(
     mut params: PlacementInputParams<'_>,
 ) -> magnitude_cost_model::PlacementInput {
+    let ranks = params.selected.len();
+    assert_eq!(ranks, params.budget.devices.len(), "each rank has its own budget");
+    assert_eq!(ranks, params.per_rank_costs.len(), "each rank has a measurement state");
+    assert_eq!(ranks, params.per_rank_overhead.len(), "each rank has a structural charge");
     let devices: Vec<magnitude_cost_model::DeviceCapability> = params
         .selected
         .iter()
         .zip(&params.budget.devices)
         .enumerate()
         .map(|(idx, (dev, store))| {
-            let costs = params
-                .per_rank_costs
-                .get(idx)
-                .copied()
-                .flatten()
-                .or_else(|| {
-                    params
-                        .selected
-                        .iter()
-                        .zip(params.per_rank_costs)
-                        .find_map(|(peer, peer_costs)| {
-                            peer_costs
-                                .filter(|_| same_device_model(&dev.info, &peer.info))
-                        })
-                });
-            let overhead = params.per_rank_overhead.get(idx).copied().unwrap_or(0);
+            let costs = params.per_rank_costs[idx];
+            let overhead = params.per_rank_overhead[idx];
             let avail = store.available.saturating_sub(overhead);
             let elastic_reserve = params.budget.rank_elastic_bank_reserve_bytes(idx);
             device_capability_for_device(dev, avail, costs)
@@ -2332,14 +2003,17 @@ pub(crate) fn build_placement_input(
         params.model.moe.as_mut(),
         params.min_streamed_bank_bytes,
     ) {
-        moe.min_streamed_bank_bytes = floor_bytes;
+        moe.min_streamed_bank = std::num::NonZeroU64::new(floor_bytes).map_or(
+            magnitude_cost_model::MinStreamedBank::FloorFromSelected,
+            magnitude_cost_model::MinStreamedBank::ExplicitBytes,
+        );
     }
     magnitude_cost_model::PlacementInput {
         devices,
         group_links: params.group_links,
         model: params.model,
         target_kv_budget_bytes: params.target_kv_budget_bytes,
-        workload: magnitude_cost_model::WorkloadPrior::interactive(params.prefill_tokens),
+        workload: magnitude_cost_model::WorkloadPrior::unspecified(params.prefill_tokens),
     }
 }
 
@@ -2347,25 +2021,16 @@ fn device_overhead_for_resident(
     definition: &magnitude_family_contracts::ModelDefinition,
     resident: &magnitude_executor::ExecutionPlanDraft,
     dev: &SelectedDevice,
-) -> u64 {
-    magnitude_executor::assessment::StructuralCharge::of(definition, resident)
-        .ok()
-        .and_then(|structure| {
-            structure
-                .charge_at_context_with_pricing(
-                    definition,
-                    definition.decoder.context_limit,
-                    resident,
-                    dev.graph_cost,
-                )
-                .ok()
-        })
-        .and_then(|charge| {
-            charge
-                .device_overhead_bytes(&dev.reading.topology, &dev.info)
-                .ok()
-        })
-        .unwrap_or(0)
+) -> Result<u64, ExecutionPlanningError> {
+    dev.graph_cost.cost().map_err(ExecutionPlanningError::Plan)?;
+    let fail = |why: String| ExecutionPlanningError::Plan(PlanError::ResourcePlanning(why));
+    let structure = magnitude_executor::assessment::StructuralCharge::of(definition, resident)
+        .map_err(PlanError::from_assessment).map_err(ExecutionPlanningError::Plan)?;
+    let charge = structure.charge_at_context_with_pricing(
+        definition, definition.decoder.context_limit, resident, dev.graph_cost,
+    ).map_err(PlanError::from_assessment).map_err(ExecutionPlanningError::Plan)?;
+    charge.device_overhead_bytes(&dev.reading.topology, &dev.info)
+        .map_err(|e| fail(e.to_string()))
 }
 
 /// Derive the single-owner streamed `ExpertBank` floor VRAM charge and banked
@@ -2376,56 +2041,31 @@ fn streamed_bank_floor_and_overhead(
     definition: &magnitude_family_contracts::ModelDefinition,
     resident: &magnitude_executor::ExecutionPlanDraft,
     dev: &SelectedDevice,
-) -> Option<(u64, u64)> {
+    rank: usize,
+) -> Result<(u64, u64), ExecutionPlanningError> {
     let forms = resident
         .floor_forms(definition, None, |draft| {
-            let structure =
-                magnitude_executor::assessment::StructuralCharge::of(definition, draft)?;
-            Ok::<_, magnitude_executor::assessment::AssessmentError>((structure, ()))
+            magnitude_executor::assessment::StructuralCharge::of(definition, draft)
+                .map(|structure| (structure, ()))
+                .map_err(PlanError::from_assessment)
         })
-        .ok()?;
-    let bank_form = forms.bank()?;
+        .map_err(ExecutionPlanningError::Plan)?;
+    let bank_form = forms.bank().ok_or_else(|| ExecutionPlanningError::Plan(
+        PlanError::Unavailable(format!("rank {rank} admits only resident experts")),
+    ))?;
     bank_form.minimum_floor_and_overhead(
         definition,
         definition.decoder.context_limit,
         &dev.reading.topology,
         &dev.info,
         dev.graph_cost,
-    )
-}
-
-fn head_workload_state_bytes_for_resident(
-    manifest: &ExecutionManifest,
-    resident: &magnitude_executor::ExecutionPlanDraft,
-    selected: &SelectedDevice,
-) -> u64 {
-    if resident.load().head().is_none() {
-        return 0;
-    }
-    let Ok(budget) = MemoryBudget::of_selected_stable(selected) else {
-        return 0;
-    };
-    let policy = resident.policy();
-    let capacity = magnitude_executor::ResourceCapacity {
-        domain_bytes: budget.available().max(1 << 30),
-        tensor_operations: magnitude_executor::TensorOperations::Absent,
-        allocations: seismic::NativeAllocations::EXACT,
-    };
-    magnitude_executor::ResourcePlanner::state_plan(
-        &manifest.definition,
-        resident.load(),
-        policy.method(),
-        policy.codec(),
-        policy.limits(),
-        capacity,
-    )
-    .ok()
-    .and_then(|state| state.head_workload_state_bytes().ok())
-    .unwrap_or(0)
+    ).ok_or_else(|| ExecutionPlanningError::Plan(PlanError::Unavailable(
+        format!("rank {rank} has no streamed bank floor and overhead"),
+    )))
 }
 
 /// Plan unified `P >= 1` execution through `PlacementSolver` → `MeshShardPlan`
-/// → `MeshBudget` → rank-0 [`plan_execution`].
+/// → `MeshBudget` → [`plan_execution`] for a single active rank.
 ///
 /// Uses live device headroom (`MemoryBudget::of_selected_live`), deducts
 /// per-rank runtime/workspace/graph overhead identically to static assessment
@@ -2437,17 +2077,104 @@ fn head_workload_state_bytes_for_resident(
 pub fn plan_mesh_execution<C: HeldCharge>(
     manifest: &ExecutionManifest,
     selected: Vec<SelectedDevice>,
-    mut group_links: std::collections::BTreeMap<Vec<usize>, magnitude_cost_model::LinkCurve>,
+    group_links: std::collections::BTreeMap<Vec<usize>, magnitude_cost_model::LinkCurve>,
     target_kv_budget_bytes: u64,
 ) -> Result<MeshExecutionPlan<C>, ExecutionPlanningError> {
+    plan_mesh_execution_with(
+        manifest, selected, group_links, target_kv_budget_bytes,
+        |plan, link, payloads| {
+            let shards = crate::execution::project_mesh_shards(manifest, plan)?;
+            Ok((shards, (), payloads.map(|bytes| link.seconds(bytes))))
+        },
+    ).map(|(plan, _)| plan)
+}
+
+/// The actual decoder materializes hidden partials as F32 even when its
+/// terminal activation is BF16/F16. Both planning and issue use these widths.
+pub(crate) fn decoder_payloads(input: &magnitude_cost_model::PlacementInput) -> [u64; 2] {
+    [1, input.workload.prefill_rows.max(1)].map(|rows| {
+        rows.checked_mul(input.model.hidden).and_then(|n| n.checked_mul(4))
+            .expect("decoder hidden payload exceeds the address space")
+    })
+}
+
+pub(crate) fn decoder_exchange_times(
+    shards: &magnitude_executor::MeshShardPlan,
+    definition: &magnitude_family_contracts::ModelDefinition,
+    times: [f64; 2],
+) -> Result<magnitude_cost_model::placement::ExchangeTimes, String> {
+    let sites = shards.decoder_sum_count(definition)? as f64;
+    Ok(magnitude_cost_model::placement::ExchangeTimes {
+        decode_seconds: sites * times[0],
+        prefill_seconds: sites * times[1],
+    })
+}
+
+/// Preview only has headers. Live calls (`execution::select_mesh_placement`)
+/// retain the formed rank drafts and the same opened communicator that
+/// supplied the two workload prices.
+pub(crate) fn plan_mesh_execution_with<C: HeldCharge, T>(
+    manifest: &ExecutionManifest,
+    selected: Vec<SelectedDevice>,
+    group_links: std::collections::BTreeMap<Vec<usize>, magnitude_cost_model::LinkCurve>,
+    target_kv_budget_bytes: u64,
+    project: impl FnMut(
+        &magnitude_cost_model::PlacementPlan,
+        &magnitude_cost_model::LinkCurve,
+        [u64; 2],
+    ) -> Result<(magnitude_executor::MeshShardPlan, T, [f64; 2]), String>,
+) -> Result<(MeshExecutionPlan<C>, Option<T>), ExecutionPlanningError> {
+    compare_mesh(
+        manifest,
+        selected,
+        group_links,
+        target_kv_budget_bytes,
+        project,
+    )?
+    .resolve()
+}
+
+/// Singleton measurement requests and mesh ordering obligations can
+/// coexist. Keep both until the caller needs the next actionable error.
+enum MeshDecision<T> {
+    Ready(T),
+    Unresolved {
+        obligations: Vec<magnitude_cost_model::PlacementObligation>,
+        pending: Option<magnitude_executor::assessment::PendingPrices>,
+    },
+}
+
+impl<T> MeshDecision<T> {
+    fn resolve(self) -> Result<T, ExecutionPlanningError> {
+        match self {
+            Self::Ready(value) => Ok(value),
+            Self::Unresolved { pending: Some(prices), .. } => {
+                Err(ExecutionPlanningError::Plan(PlanError::Pending(prices)))
+            }
+            Self::Unresolved { obligations, pending: None } => Err(ExecutionPlanningError::Placement(
+                magnitude_cost_model::PlacementError::Unresolved { obligations },
+            )),
+        }
+    }
+}
+
+fn compare_mesh<C: HeldCharge, T>(
+    manifest: &ExecutionManifest,
+    selected: Vec<SelectedDevice>,
+    mut group_links: std::collections::BTreeMap<Vec<usize>, magnitude_cost_model::LinkCurve>,
+    target_kv_budget_bytes: u64,
+    mut project: impl FnMut(
+        &magnitude_cost_model::PlacementPlan,
+        &magnitude_cost_model::LinkCurve,
+        [u64; 2],
+    ) -> Result<(magnitude_executor::MeshShardPlan, T, [f64; 2]), String>,
+) -> Result<MeshDecision<(MeshExecutionPlan<C>, Option<T>)>, ExecutionPlanningError> {
     if selected.is_empty() {
         return Err(ExecutionPlanningError::Plan(PlanError::ResourcePlanning(
             "mesh execution requires at least one selected device".into(),
         )));
     }
-    // Single-owner eligibility gate: models with unsupported decoder output forms
-    // (`PostNorm`, `ScaledPostNorm`, `GatedPostNorm`) cannot run on
-    // `ShardedMeshExecutor`, so force single-device placement by construction.
+    // The decoder owns the exact feature gate, including replicated mixers.
     if sharded_mesh_unsupported_output_form(&manifest.definition).is_some() {
         group_links.clear();
     }
@@ -2459,49 +2186,50 @@ pub fn plan_mesh_execution<C: HeldCharge>(
     let initial_budget = magnitude_executor::MeshBudget::from_budgets(per_rank_budgets.clone())
         .map_err(ExecutionPlanningError::Plan)?;
 
-    let primary_resident = plan_resident(manifest, &selected[0]).ok();
-    let mut model = match primary_resident.as_ref() {
-        Some(resident) => model_geometry_from_load(&manifest.definition, resident.load()),
-        None => model_geometry_from_manifest(&manifest.definition, &manifest.package),
-    };
+    let residents = selected.iter()
+        .map(|device| plan_resident(manifest, device))
+        .collect::<Result<Vec<_>, _>>()?;
+    let per_rank_overhead = selected.iter().zip(&residents)
+        .map(|(dev, resident)| device_overhead_for_resident(&manifest.definition, resident, dev))
+        .collect::<Result<Vec<_>, _>>()?;
+    // The placement input removes ranks whose mandatory overhead already
+    // consumes their allocation. They cannot constrain a surviving rank's
+    // geometry, including its capacity-dependent history layout.
+    let funded = |rank: usize| initial_budget.devices[rank].available > per_rank_overhead[rank];
+    let primary = (0..selected.len()).find(|&r| funded(r)).ok_or_else(|| {
+        ExecutionPlanningError::Placement(magnitude_cost_model::PlacementError::Infeasible {
+            model_weight_bytes: model_geometry_from_load(&manifest.definition, residents[0].load()).resident_weight_bytes(),
+            target_kv_budget_bytes,
+            candidates_evaluated: selected.len() + group_links.len(),
+        })
+    })?;
+    let primary_resident = &residents[primary];
+    let mut model = model_geometry_from_load(&manifest.definition, primary_resident.load());
+    // PlacementInput carries a single geometry. It may represent a set
+    // of ranks only if each rank actually agrees on that geometry.
     let (drafter_admitted, _) = crate::execution::admitted_sharded_drafter_method(manifest);
+    let state = requested_state(manifest, &selected[primary], primary_resident)?;
+    for (rank, (device, resident)) in selected.iter().zip(&residents).enumerate() {
+        if rank == primary || !funded(rank) { continue; }
+        if model_geometry_from_load(&manifest.definition, resident.load()) != model
+            || ((drafter_admitted || !group_links.is_empty()) && requested_state(manifest, device, resident)? != state)
+        {
+            return Err(ExecutionPlanningError::Plan(PlanError::Unavailable(format!(
+                "rank {rank} requires different weight, history or head geometry"
+            ))));
+        }
+    }
     if selected.len() >= 2 && !drafter_admitted {
         model.rank0_full_lm_head = false;
     }
     let head_kv_bytes = if drafter_admitted {
-        primary_resident
-            .as_ref()
-            .map_or(0, |resident| {
-                head_workload_state_bytes_for_resident(manifest, resident, &selected[0])
-            })
-            .min(target_kv_budget_bytes)
+        state.2.min(target_kv_budget_bytes)
     } else {
         0
     };
     let shardable_kv_budget_bytes = target_kv_budget_bytes.saturating_sub(head_kv_bytes);
     model.rank0_unsharded_kv_bytes = head_kv_bytes;
 
-    let primary_overhead = primary_resident
-        .as_ref()
-        .map_or(0, |resident| {
-            device_overhead_for_resident(&manifest.definition, resident, &selected[0])
-        });
-    let per_rank_overhead: Vec<u64> = selected
-        .iter()
-        .enumerate()
-        .map(|(idx, dev)| {
-            if idx == 0
-                || (same_device_model(&dev.info, &selected[0].info)
-                    && dev.graph_cost == selected[0].graph_cost)
-            {
-                primary_overhead
-            } else {
-                plan_resident(manifest, dev).ok().map_or(primary_overhead, |res| {
-                    device_overhead_for_resident(&manifest.definition, &res, dev)
-                })
-            }
-        })
-        .collect();
     // Authoritative residency attestation:
     // - `PlanForm::Whole` forbids streaming (`allow_streamed_experts = false`).
     // - `PlanForm::Streamed` forces streaming (`streamed_experts = true`),
@@ -2524,7 +2252,7 @@ pub fn plan_mesh_execution<C: HeldCharge>(
     let mut min_streamed_bank_bytes: Option<u64> = None;
     let mut per_rank_banked_overhead = per_rank_overhead.clone();
     let mut streamed_overhead_delta: u64 = 0;
-    if model.moe.is_some() {
+    if model.moe.is_routed() {
         let supports_streaming = !forced_whole
             && selected.iter().all(|dev| {
                 magnitude_executor::device_supports_streamed_experts(dev, &manifest.definition)
@@ -2544,13 +2272,12 @@ pub fn plan_mesh_execution<C: HeldCharge>(
                 }
             }
             if !forced_streamed {
-                if let (Some(bound), Some(resident)) =
-                    (manifest.model.weight_bound, primary_resident.as_ref())
-                {
+                if let Some(bound) = manifest.model.weight_bound {
+                    let resident = primary_resident;
                     let unsliced_exceeds_bound = resident
                         .load()
                         .weight_bytes()
-                        .is_ok_and(|bytes| bytes > bound.bytes());
+                        .map_err(|e| ExecutionPlanningError::Plan(PlanError::ResourcePlanning(e.to_string())))? > bound.bytes();
                     if unsliced_exceeds_bound
                         && !resident_ep_fits_per_rank(
                             &model,
@@ -2565,67 +2292,44 @@ pub fn plan_mesh_execution<C: HeldCharge>(
             }
         }
         if selected.len() >= 2 && (supports_streaming || forced_streamed) {
-            let primary_banked = primary_resident.as_ref().and_then(|resident| {
-                streamed_bank_floor_and_overhead(&manifest.definition, resident, &selected[0])
-            });
-            if let Some((primary_floor, primary_banked_oh)) = primary_banked {
-                min_streamed_bank_bytes = Some(primary_floor);
-                for (idx, dev) in selected.iter().enumerate() {
-                    let (floor_b, banked_oh) = if idx == 0
-                        || (same_device_model(&dev.info, &selected[0].info)
-                            && dev.graph_cost == selected[0].graph_cost)
-                    {
-                        (primary_floor, primary_banked_oh)
-                    } else {
-                        plan_resident(manifest, dev)
-                            .ok()
-                            .and_then(|res| {
-                                streamed_bank_floor_and_overhead(&manifest.definition, &res, dev)
-                            })
-                            .unwrap_or((primary_floor, primary_banked_oh))
-                    };
-                    min_streamed_bank_bytes = Some(
-                        min_streamed_bank_bytes.map_or(floor_b, |prev| prev.max(floor_b)),
-                    );
-                    per_rank_banked_overhead[idx] = banked_oh.max(per_rank_overhead[idx]);
-                    streamed_overhead_delta = streamed_overhead_delta
-                        .max(banked_oh.saturating_sub(per_rank_overhead[idx]));
-                }
+            for (idx, (dev, resident)) in selected.iter().zip(&residents).enumerate() {
+                if !funded(idx) { continue; }
+                let (floor_b, banked_oh) = streamed_bank_floor_and_overhead(
+                    &manifest.definition, resident, dev, idx,
+                )?;
+                min_streamed_bank_bytes = Some(
+                    min_streamed_bank_bytes.map_or(floor_b, |prev| prev.max(floor_b)),
+                );
+                per_rank_banked_overhead[idx] = banked_oh.max(per_rank_overhead[idx]);
+                streamed_overhead_delta = streamed_overhead_delta
+                    .max(banked_oh.saturating_sub(per_rank_overhead[idx]));
             }
         }
-        let measured_transfer_bw = manifest.kernel_cache.as_deref().and_then(|kernels| {
-            let records = magnitude_executor::KernelCache::measurement_records(kernels);
-            let (streamed, _) = magnitude_executor::assessment::StreamedFigures::stored(
-                &selected[0].reading.topology,
-                &selected[0].info,
-                manifest.store(),
-                &records,
-            );
-            match streamed {
-                Priced::Measured(figures) => {
-                    let spb = figures
-                        .transfer
-                        .map(|line| line.seconds_per_byte())
-                        .filter(|&s| s.is_finite() && s > 0.0)
-                        .or_else(|| figures.memory.filter(|&s| s.is_finite() && s > 0.0))
-                        .or_else(|| {
-                            let s = figures.read.seconds_per_byte();
-                            (s.is_finite() && s > 0.0).then_some(s)
-                        })?;
-                    Some(1.0 / spb)
-                }
-                _ => None,
-            }
-        });
+        // A singleton's measured H2D rate cannot price an unknown mesh
+        // route or an arbitrary peer. Keep the obligation for those cases.
+        let measured_transfer_bw = if selected.len() == 1 {
+            manifest.kernel_cache.as_deref().and_then(|kernels| {
+                let records = magnitude_executor::KernelCache::measurement_records(kernels);
+                let (streamed, _) = magnitude_executor::assessment::StreamedFigures::stored(
+                    &selected[0].reading.topology,
+                    &selected[0].info,
+                    manifest.store(),
+                    &records,
+                );
+                let slope = streamed.measured()?.transfer?.seconds_per_byte();
+                (slope.is_finite() && slope > 0.0).then(|| 1.0 / slope)
+            })
+        } else {
+            None
+        };
         if let Some(moe) = model.moe.as_mut() {
-            if streamed_experts {
-                moe.streamed_experts = true;
-            }
-            if supports_streaming {
-                moe.allow_streamed_experts = true;
-            }
+            moe.residency = match (streamed_experts, supports_streaming) {
+                (true, _) => magnitude_cost_model::MoeResidencyMode::StreamedOnly,
+                (false, true) => magnitude_cost_model::MoeResidencyMode::ResidentOrStreamed,
+                (false, false) => magnitude_cost_model::MoeResidencyMode::ResidentOnly,
+            };
             if let Some(bw) = measured_transfer_bw {
-                moe.streamed_transfer_bytes_per_sec = bw;
+                moe.streamed_transfer = magnitude_cost_model::StreamedTransferRate::measured(bw);
             }
             if !streamed_experts {
                 moe.streamed_overhead_delta_bytes = streamed_overhead_delta;
@@ -2671,115 +2375,86 @@ pub fn plan_mesh_execution<C: HeldCharge>(
         prefill_tokens: manifest.service.prefill_tokens() as u64,
         min_streamed_bank_bytes,
     });
-    let single_device_placement_for =
-        |idx: usize,
-         draft: &ChargedDraft<C>,
-         base_input: &magnitude_cost_model::PlacementInput|
-         -> Result<magnitude_cost_model::PlacementPlan, ExecutionPlanningError> {
-            let mut fallback_input = base_input.clone();
-            fallback_input.group_links.clear();
-            if draft.draft().load().expert_bank().is_some() {
-                if let Some(moe) = fallback_input.model.moe.as_mut() {
-                    moe.streamed_experts = true;
+    let mut first_error = None;
+    let mut singleton_drafts = std::collections::BTreeMap::new();
+    let payloads = decoder_payloads(&input);
+    let project_plan = |plan: &magnitude_cost_model::PlacementPlan| {
+        if magnitude_executor::mesh::unsupported_decoder_fold(&manifest.definition, plan).is_some() {
+            return Ok(None);
+        }
+        let rank = plan.rank0_device();
+        let unresolved = |reason| magnitude_cost_model::PlacementObligation::Projection {
+            devices: plan.active_devices.clone(),
+            reason,
+        };
+        let projected = if plan.is_single_device() {
+            let draft = singleton_drafts.entry(rank)
+                .or_insert_with(|| plan_execution::<C>(manifest, &selected[rank]));
+            let draft = match draft {
+                Ok(draft) => draft,
+                Err(error @ ExecutionPlanningError::Plan(
+                    PlanError::Resource(_) | PlanError::WeightBound { .. }
+                    | PlanError::Unsupported(_) | PlanError::UnsupportedOperator { .. }
+                    | PlanError::Unstreamed(_)
+                )) => {
+                    first_error.get_or_insert_with(|| error.clone());
+                    return Ok(None);
                 }
+                Err(error) => return Err(unresolved(error.to_string())),
+            };
+            if draft.draft().load().expert_bank().is_some_and(|b| !b.whole()) != plan.is_streamed_experts() {
+                return Ok(None);
             }
-            let needed = single_device_fallback_vram_needed(
-                &fallback_input.model,
-                target_kv_budget_bytes,
-            );
-            for (i, cap) in fallback_input.devices.iter_mut().enumerate() {
-                cap.vram_available_bytes = if i == idx {
-                    cap.vram_available_bytes.max(needed)
-                } else {
-                    0
-                };
-            }
-            magnitude_cost_model::solve_placement(&fallback_input).map_err(|e| {
-                ExecutionPlanningError::Plan(PlanError::ResourcePlanning(e.to_string()))
+            crate::execution::project_mesh_shards(manifest, plan)
+                .map(|shards| (shards, None, None))
+        } else {
+            let link = &input.group_links[&plan.active_devices];
+            project(plan, link, payloads).and_then(|(shards, witness, times)| {
+                let exchange = decoder_exchange_times(&shards, &manifest.definition, times)?;
+                Ok((shards, Some(witness), Some(exchange)))
             })
         };
-
-    let try_single_device_candidates =
-        |skip: Option<usize>| -> Result<Option<(usize, ChargedDraft<C>)>, ExecutionPlanningError> {
-            let mut order: Vec<usize> = (0..selected.len())
-                .filter(|&idx| Some(idx) != skip)
-                .collect();
-            order.sort_by(|&a, &b| {
-                initial_budget.devices[b]
-                    .available
-                    .cmp(&initial_budget.devices[a].available)
-                    .then_with(|| a.cmp(&b))
-            });
-            let mut first_err: Option<ExecutionPlanningError> = None;
-            for idx in order {
-                match plan_execution::<C>(manifest, &selected[idx]) {
-                    Ok(draft) => return Ok(Some((idx, draft))),
-                    Err(err @ ExecutionPlanningError::Plan(PlanError::Pending(_))) => {
-                        return Err(err);
-                    }
-                    Err(err) => {
-                        if first_err.is_none() {
-                            first_err = Some(err);
-                        }
-                    }
-                }
-            }
-            match first_err {
-                Some(err) => Err(err),
-                None => Ok(None),
-            }
-        };
-
-    let (placement, primary_draft) = match magnitude_cost_model::solve_placement(&input) {
-        Ok(placement) if !placement.is_single_device() => (placement, None),
-        Ok(placement) => {
-            let rank0_idx = placement.rank0_device();
-            match plan_execution::<C>(manifest, &selected[rank0_idx]) {
-                Ok(draft) => (placement, Some(draft)),
-                Err(err @ ExecutionPlanningError::Plan(PlanError::Resource(_)))
-                    if selected.len() >= 2 =>
-                {
-                    // Runtime/graph overhead on `rank0_idx` exceeded its live capacity;
-                    // try the remaining candidate GPUs ordered by descending VRAM.
-                    match try_single_device_candidates(Some(rank0_idx)) {
-                        Ok(Some((idx, draft))) => {
-                            let placement = single_device_placement_for(idx, &draft, &input)?;
-                            (placement, Some(draft))
-                        }
-                        Err(pending @ ExecutionPlanningError::Plan(PlanError::Pending(_))) => {
-                            return Err(pending);
-                        }
-                        _ => return Err(err),
-                    }
-                }
-                Err(err) => return Err(err),
-            }
+        projected.map(|(shards, witness, times)| Some(((shards, witness), times)))
+            .map_err(unresolved)
+    };
+    let choice = magnitude_cost_model::placement::select_placement(&input, project_plan);
+    let choice = match choice {
+        Ok(choice) => choice,
+        Err(err @ magnitude_cost_model::PlacementError::Infeasible { .. }) => {
+            return Err(first_error.unwrap_or(ExecutionPlanningError::Placement(err)));
         }
-        Err(placement_err) => {
-            // When resident placement is infeasible (e.g., a `PostNorm` MoE model whose
-            // unsliced weights exceed one GPU's VRAM and streams via `ExpertBank`, or a
-            // large MoE exceeding aggregate VRAM), attempt single-device `plan_execution`
-            // on candidate GPUs ordered by descending available VRAM so streamed single-
-            // device plans and `PlanError::Pending` / `InsufficientMemory` surface cleanly.
-            match try_single_device_candidates(None)? {
-                Some((idx, draft)) => {
-                    let placement = single_device_placement_for(idx, &draft, &input)?;
-                    (placement, Some(draft))
-                }
-                None => {
-                    return Err(ExecutionPlanningError::Plan(PlanError::ResourcePlanning(
-                        placement_err.to_string(),
-                    )));
+        Err(magnitude_cost_model::PlacementError::Unresolved { obligations }) => {
+            // Keep the actionable measurements, including across repeated
+            // projections of a rank at the two workload endpoints.
+            let mut outstanding = magnitude_executor::assessment::Outstanding::default();
+            for result in singleton_drafts.values() {
+                if let Err(ExecutionPlanningError::Plan(PlanError::Pending(pending))) = result {
+                    let requests = pending.outstanding();
+                    for (out, required) in [
+                        (&mut outstanding.standing, &requests.standing),
+                        (&mut outstanding.loads, &requests.loads),
+                    ] {
+                        for request in required {
+                            if !out.contains(request) {
+                                out.push(request.clone());
+                            }
+                        }
+                    }
                 }
             }
+            return Ok(MeshDecision::Unresolved {
+                obligations,
+                pending: magnitude_executor::assessment::PendingPrices::new(outstanding),
+            });
         }
     };
-    let shards = magnitude_executor::MeshShardPlan::from_definition_for_streamed(
-        &manifest.definition,
-        &placement,
-        placement.streamed_experts,
-    )
-    .map_err(|e| ExecutionPlanningError::Plan(PlanError::ResourcePlanning(e)))?;
+    let placement = choice.plan;
+    let primary_draft = placement.is_single_device().then(|| {
+        singleton_drafts.remove(&placement.rank0_device()).and_then(Result::ok)
+            .expect("admitted singleton owns its charged draft")
+    });
+    let (shards, witness) = choice.projection;
+    drop(singleton_drafts);
     let ordered_devices: Vec<SelectedDevice> = placement
         .active_devices
         .iter()
@@ -2790,7 +2465,7 @@ pub fn plan_mesh_execution<C: HeldCharge>(
         .iter()
         .map(|&idx| per_rank_budgets[idx].clone())
         .collect();
-    let final_overhead = if placement.streamed_experts {
+    let final_overhead = if placement.is_streamed_experts() {
         &per_rank_banked_overhead
     } else {
         &per_rank_overhead
@@ -2800,13 +2475,14 @@ pub fn plan_mesh_execution<C: HeldCharge>(
         .iter()
         .map(|&idx| final_overhead[idx])
         .collect();
-    let effective_min_streamed_bank_bytes = if placement.streamed_experts {
+    let effective_min_streamed_bank_bytes = if placement.is_streamed_experts() {
         min_streamed_bank_bytes.unwrap_or_else(|| {
             input.model.moe.as_ref().map_or(0, |moe| {
-                moe.selected_experts
-                    .min(moe.routed_experts)
-                    .saturating_mul(moe.expert_bytes)
-                    .max(moe.min_streamed_bank_bytes)
+                moe.min_streamed_bank.floor_bytes(
+                    moe.selected_experts,
+                    moe.routed_experts,
+                    moe.expert_bytes,
+                )
             })
         })
     } else {
@@ -2814,7 +2490,9 @@ pub fn plan_mesh_execution<C: HeldCharge>(
     };
     let budget = magnitude_executor::MeshBudget::from_budgets(ordered_budgets)
         .map_err(ExecutionPlanningError::Plan)?;
-    Ok(MeshExecutionPlan {
+
+    Ok(MeshDecision::Ready((MeshExecutionPlan {
+        obligations: choice.obligations,
         devices: ordered_devices,
         budget,
         placement,
@@ -2822,34 +2500,7 @@ pub fn plan_mesh_execution<C: HeldCharge>(
         per_rank_overhead_bytes: ordered_overheads,
         min_streamed_bank_bytes: effective_min_streamed_bank_bytes,
         primary_draft,
-    })
-}
-
-/// Minimum synthetic VRAM floor needed by `single_device_placement_for` so a
-/// single-device `PlacementPlan` built around an already-succeeded
-/// `plan_execution` draft can never fail `solve_placement`'s streamed bank
-/// floor or overhead gates (issue #453).
-fn single_device_fallback_vram_needed(
-    model: &magnitude_cost_model::ModelGeometry,
-    target_kv_budget_bytes: u64,
-) -> u64 {
-    let streamed_reserve = model
-        .moe
-        .as_ref()
-        .filter(|m| m.is_bank_streamed())
-        .map_or(0, |moe| {
-            moe.selected_experts
-                .min(moe.routed_experts)
-                .saturating_mul(moe.expert_bytes)
-                .max(moe.min_streamed_bank_bytes)
-                .saturating_add(moe.streamed_overhead_delta_bytes)
-        });
-    model
-        .total_weight_bytes()
-        .max(model.resident_weight_bytes())
-        .saturating_add(target_kv_budget_bytes)
-        .saturating_add(streamed_reserve)
-        .saturating_add(16 << 20)
+    }, witness)))
 }
 
 #[cfg(test)]
@@ -2970,117 +2621,24 @@ mod tests {
     }
 
     #[test]
-    fn vram_gated_prefill_rows_promotes_by_headroom_and_backend() {
-        for backend in [seismic::BackendName::Cuda, seismic::BackendName::Metal] {
-            // Tight headroom stays at 512.
-            assert_eq!(vram_gated_prefill_rows(backend, PrefillAllowance::Auto, 0), 512);
-            assert_eq!(
-                vram_gated_prefill_rows(backend, PrefillAllowance::Auto, PREFILL_2048_HEADROOM_BYTES - 1),
-                512
-            );
-            // >= 2 GiB promotes to 2048.
-            assert_eq!(
-                vram_gated_prefill_rows(backend, PrefillAllowance::Auto, PREFILL_2048_HEADROOM_BYTES),
-                2048
-            );
-            assert_eq!(
-                vram_gated_prefill_rows(backend, PrefillAllowance::Auto, PREFILL_4096_HEADROOM_BYTES - 1),
-                2048
-            );
-            // >= 4 GiB promotes to 4096.
-            assert_eq!(
-                vram_gated_prefill_rows(backend, PrefillAllowance::Auto, PREFILL_4096_HEADROOM_BYTES),
-                4096
-            );
-            // Explicit budgets (including explicit 512 and sub-decode 8) are preserved verbatim.
-            assert_eq!(vram_gated_prefill_rows(backend, PrefillAllowance::Explicit(8), 64 << 30), 8);
-            assert_eq!(vram_gated_prefill_rows(backend, PrefillAllowance::Explicit(256), 64 << 30), 256);
-            assert_eq!(vram_gated_prefill_rows(backend, PrefillAllowance::Explicit(512), 64 << 30), 512);
-            assert_eq!(vram_gated_prefill_rows(backend, PrefillAllowance::Explicit(1024), 64 << 30), 1024);
-        }
-        // CPU and Vulkan stay at 512 regardless of headroom.
-        for backend in [seismic::BackendName::Cpu, seismic::BackendName::Vulkan] {
-            assert_eq!(vram_gated_prefill_rows(backend, PrefillAllowance::Auto, 128 << 30), 512);
-        }
-    }
-
-    #[test]
-    fn explicit_prefill_allowance_below_decode_and_explicit_512_are_preserved() {
-        let small_prefill = service(8, 32);
+    fn explicit_prefill_allowance_survives_the_decode_floor_and_backend_defaults() {
         for backend in [
             seismic::BackendName::Cpu,
             seismic::BackendName::Metal,
             seismic::BackendName::Cuda,
             seismic::BackendName::Vulkan,
         ] {
-            let limits = resource_limits(&small_prefill, &model(0), 0, backend).unwrap();
-            assert_eq!(limits.max_launch_rows, 32, "{backend:?}");
-            assert_eq!(limits.max_prefill_rows, 8, "{backend:?}");
-            assert_eq!(limits.max_selected_rows, 32, "{backend:?}");
+            for rows in [8, 256, 512] {
+                let limits = resource_limits(&service(rows, 32), &model(0), 0, backend).unwrap();
+                assert_eq!(limits.max_launch_rows, rows.max(32), "{backend:?}");
+                assert_eq!(limits.max_prefill_rows, rows, "{backend:?}");
+                assert_eq!(limits.max_selected_rows, 32, "{backend:?}");
+            }
         }
-
-        // Explicit 512 must not be promoted even when Metal or CUDA has generous headroom.
-        let explicit_512 = service(512, 32);
-        assert_eq!(
-            vram_gated_prefill_rows(seismic::BackendName::Metal, explicit_512.prefill, 64 << 30),
-            512
-        );
-        assert_eq!(
-            vram_gated_prefill_rows(seismic::BackendName::Cuda, explicit_512.prefill, 64 << 30),
-            512
-        );
-        // Standard auto 512 does promote on Metal/CUDA when headroom is available.
-        let auto_service = crate::options::standard_service_limits();
-        assert_eq!(auto_service.prefill_tokens(), 512);
-        assert_eq!(
-            vram_gated_prefill_rows(seismic::BackendName::Metal, auto_service.prefill, 64 << 30),
-            4096
-        );
     }
 
     #[test]
-    fn streamed_prefill_promotion_guards_bank_slots_and_explicit_budgets() {
-        for backend in [
-            seismic::BackendName::Cuda,
-            seismic::BackendName::Metal,
-            seismic::BackendName::Cpu,
-        ] {
-            // Ample resident bank (>= 64 slots and >= 50% of ceiling) is eligible under Auto.
-            assert!(streamed_prefill_eligible(backend, PrefillAllowance::Auto, 374, 512));
-            // Tight VRAM caps (< 64 slots or < 50% of ceiling) stay at 512.
-            assert!(!streamed_prefill_eligible(backend, PrefillAllowance::Auto, 24, 256));
-            assert!(!streamed_prefill_eligible(backend, PrefillAllowance::Auto, 128, 512));
-            // Explicit prefill budgets are never promoted.
-            assert!(!streamed_prefill_eligible(backend, PrefillAllowance::Explicit(512), 374, 512));
-        }
-        assert!(!streamed_prefill_eligible(
-            seismic::BackendName::Vulkan,
-            PrefillAllowance::Auto,
-            374,
-            512
-        ));
-        // Pipeline-place cap keeps >= 4 chunks across context for streamed DMA overlap
-        // (strict 3/4-place boundary: 7 base places cannot halve to 4, 8 base places can).
-        assert_eq!(streamed_prefill_max_rows(512, 4), 512);
-        assert_eq!(streamed_prefill_max_rows(512, 7), 512);
-        assert_eq!(streamed_prefill_max_rows(512, 8), 1024);
-        assert_eq!(streamed_prefill_max_rows(512, 15), 1024);
-        assert_eq!(streamed_prefill_max_rows(512, 16), 2048);
-        assert_eq!(streamed_prefill_max_rows(512, 64), 2048);
-        // Retention requires >= 90% of VRAM slots, 100% of host slots (witness: losing
-        // even 1 host slot from a full 512-slot host tier, or 512 -> 461, is rejected
-        // so promotion never opens new file misses), >= 4 places (3 rejected), and >= floor.
-        assert!(streamed_prefill_retains_bank(374, 512, 348, 512, 64, 4));
-        assert!(!streamed_prefill_retains_bank(374, 512, 348, 511, 64, 4));
-        assert!(!streamed_prefill_retains_bank(374, 512, 348, 461, 64, 4));
-        assert!(!streamed_prefill_retains_bank(374, 512, 348, 512, 64, 3));
-        assert!(!streamed_prefill_retains_bank(374, 512, 348, 512, 64, 1));
-        assert!(!streamed_prefill_retains_bank(374, 512, 330, 512, 64, 4));
-        assert!(!streamed_prefill_retains_bank(374, 512, 348, 400, 64, 4));
-        assert!(!streamed_prefill_retains_bank(374, 512, 348, 512, 360, 4));
-
-        // Strict cost guard: any modeled decode regression (even small) or
-        // non-improving prefill or non-finite cost must retain the baseline.
+    fn streamed_prefill_cost_improves_only_with_strict_prefill_gain_and_no_decode_loss() {
         let base_cost = magnitude_executor::StreamedPrefillCosts {
             decode_step_s: 0.012,
             prefill_prompt_s: 1.74,
@@ -3104,6 +2662,16 @@ mod tests {
             base_cost,
             magnitude_executor::StreamedPrefillCosts {
                 decode_step_s: 0.01202,
+                prefill_prompt_s: 1.58,
+                non_routed_prompt_s: 0.98,
+                routed_prompt_s: 0.60,
+                held_pass: 4,
+            },
+        ));
+        assert!(!streamed_prefill_cost_improves(
+            base_cost,
+            magnitude_executor::StreamedPrefillCosts {
+                decode_step_s: base_cost.decode_step_s * 1.05,
                 prefill_prompt_s: 1.58,
                 non_routed_prompt_s: 0.98,
                 routed_prompt_s: 0.60,
@@ -3134,12 +2702,50 @@ mod tests {
         ));
     }
 
-    /// Real planner-level test exercising `plan_banked` + `promote_streamed_prefill`
-    /// + `PlanPrices::streamed_prefill_costs` on a routed MoE model:
-    /// - Fitting case: generous budget where 1024 keeps full bank slots and
-    ///   strictly improves modeled prefill without regressing decode -> selects 1024.
-    /// - Costlier case: tight budget where 1024's larger workspace displaces
-    ///   expert slots (raising modeled decode/miss cost) -> retains 512.
+    // An independent oracle. Each metric has a minimum. Exactly one
+    // common owner of both minima must exist for Auto to move.
+    fn unique_prefill_minimum(
+        priced: &[(usize, magnitude_executor::StreamedPrefillCosts)],
+    ) -> Option<usize> {
+        let prefill = priced.iter().map(|(_, p)| p.prefill_prompt_s).reduce(f64::min)?;
+        let decode = priced.iter().map(|(_, p)| p.decode_step_s).reduce(f64::min)?;
+        let mut both = priced.iter()
+            .filter(|(_, p)| p.prefill_prompt_s == prefill && p.decode_step_s == decode);
+        let &(rows, _) = both.next()?;
+        both.next().is_none().then_some(rows)
+    }
+
+    #[test]
+    fn auto_prefill_requires_one_owner_of_both_minima_in_every_order() {
+        // Three ordered classes, both costs ranging from 1 to 4. Against a
+        // baseline of (3, 3), this includes ties, crossed optima, all rejected,
+        // and dominated duplicates below a unique optimum.
+        let quote = |decode, prompt| magnitude_executor::StreamedPrefillCosts {
+            decode_step_s: decode,
+            prefill_prompt_s: prompt,
+            non_routed_prompt_s: prompt / 2.0,
+            routed_prompt_s: prompt / 2.0,
+            held_pass: 1,
+        };
+        let baseline = quote(3.0, 3.0);
+        for mut word in 0..4096 {
+            let prices = [576, 640, 704].map(|rows| {
+                let cost = quote(f64::from(word % 4 + 1), f64::from(word / 4 % 4 + 1));
+                word /= 16;
+                (rows, cost)
+            });
+            let admissible: Vec<_> = prices.iter().copied()
+                .filter(|(_, p)| p.decode_step_s <= 3.0 && p.prefill_prompt_s < 3.0)
+                .collect();
+            let upgrades: Vec<_> = prices.into_iter()
+                .filter(|(_, p)| streamed_prefill_cost_improves(baseline, *p))
+                .collect();
+            let choice = dominant_prefill_upgrade(&upgrades).map(|i| upgrades[i].0);
+            assert_eq!(choice, unique_prefill_minimum(&admissible), "{prices:?}");
+        }
+    }
+
+    /// Plan against an offline CUDA topology with synthetic service rates.
     #[test]
     fn plan_banked_streamed_prefill_prices_fitting_and_costlier_candidates() {
         use magnitude_executor::{
@@ -3149,37 +2755,26 @@ mod tests {
         let cache = tempfile::tempdir().unwrap();
         let mut definition = magnitude_executor::fixtures::qwen4exp_fixture_definition_of(1, 128);
         definition.decoder.context_limit = 4096;
-        let model = crate::options::ModelPolicy::default().resolve(&definition).unwrap();
+        let model = crate::options::ModelPolicy::default()
+            .resolve(&definition)
+            .unwrap();
         let package = magnitude_executor::fixtures::streamed_experts_manifest(&definition);
-        let catalog = Devices::discover(&[]).unwrap();
-        let Some((manifest, selected)) = [seismic::BackendName::Cuda, seismic::BackendName::Metal]
-            .into_iter()
-            .find_map(|backend| {
-                let candidate = ExecutionManifest::new(
-                    package.clone(),
-                    definition.clone(),
-                    model.clone(),
-                    crate::options::standard_service_limits(),
-                    ExecutionPath::Native,
-                    DeviceRequest::Backend(backend),
-                    Some(cache.path().to_owned()),
-                    Some(cache.path().to_owned()),
-                    ReleaseRate::of_machine(None),
-                )
-                .ok()?;
-                let selected = select_load_device(&catalog, &candidate).ok()?;
-                Some((candidate, selected))
-            })
-        else {
-            // No streaming-capable GPU backend (CUDA/Metal) on this host.
-            return;
-        };
-        let costs = std::sync::Arc::new(magnitude_executor::assessment::synthetic::costs());
-        let measurements = Measurements::Measured {
-            costs,
-            records: std::sync::Arc::new(Vec::new()),
-            pending: false,
-            streamed: Priced::Measured(magnitude_executor::assessment::StreamedFigures {
+        let (_, mut ranks) = two_gpu_selected_with_low_gpu0(false);
+        let selected = ranks.pop().unwrap();
+        let manifest = ExecutionManifest::new(
+            package,
+            definition,
+            model,
+            crate::options::standard_service_limits(),
+            ExecutionPath::Native,
+            DeviceRequest::Selector(selected.info.selector()),
+            Some(cache.path().to_owned()),
+            Some(cache.path().to_owned()),
+            ReleaseRate::of_machine(None),
+        )
+        .unwrap();
+        let meas_costs = magnitude_executor::assessment::synthetic::costs();
+        let streamed_figures = magnitude_executor::assessment::StreamedFigures {
                 read: magnitude_cost_model::ReadLine::new(1e-5, 1.0 / 5e9).unwrap(),
                 memory: Some(1.0 / 60e9),
                 site: None,
@@ -3189,182 +2784,105 @@ mod tests {
                 sm_pull_bulk: None,
                 transfer_stall_share: Some(0.05),
                 tier_copy: None,
-            }),
         };
-        let resident = plan_resident(&manifest, &selected).unwrap();
-
-        // 1. Fitting case: generous budget so 1024 keeps the full bank ceiling
-        //    with zero decode regression and strictly lower modeled prefill.
-        let generous = MemoryBudget::fixed(16 << 30, None);
-        let (chosen_fit, form_fit) = plan_banked_with_measurements::<AssessmentMemoryCharge>(
-            &manifest,
-            &selected,
-            resident.clone(),
-            Some(PlanForm::Streamed),
-            &generous,
-            &measurements,
-        )
-        .unwrap();
-        assert_eq!(form_fit, PlanForm::Streamed);
-        assert_eq!(
-            chosen_fit.draft().policy().limits().max_prefill_rows,
-            1024,
-            "fitting streamed plan must promote from 512 to 1024"
-        );
-        let fit_bank = chosen_fit.draft().load().expert_bank().unwrap();
-        let fit_held_pass = chosen_fit.charge().held_pass.get() as u64;
-        assert!(fit_held_pass > 0 && fit_held_pass <= fit_bank.places);
-
-        // Price explicit 512 baseline and promoted 1024 through PlanPrices
-        // to assert actual cost terms and held_pass.
-        let mut base_manifest = manifest.clone();
-        base_manifest.service.prefill = PrefillAllowance::Explicit(512);
-        let base_resident = plan_resident(&base_manifest, &selected).unwrap();
-        let (base_fit, _) = plan_banked_with_measurements::<AssessmentMemoryCharge>(
-            &base_manifest,
-            &selected,
-            base_resident.clone(),
-            Some(PlanForm::Streamed),
-            &generous,
-            &measurements,
-        )
-        .unwrap();
-        let base_fit_prices = match plan_prices(&measurements, &base_resident) {
-            Priced::Measured(p) => p,
-            other => panic!("expected measured base prices, got {other:?}"),
+        let samples = |_: &ExecutionPlanDraft| {
+            Priced::Measured(magnitude_executor::assessment::synthetic::plan_prices_with_figures(
+                meas_costs.clone(), streamed_figures.clone(),
+            ))
         };
-        let base_fit_held_pass = base_fit.charge().held_pass.get() as u64;
-        let base_fit_costs = match base_fit_prices
-            .streamed_prefill_costs(base_fit.draft(), &base_manifest.definition, base_fit_held_pass)
-            .unwrap()
-        {
-            Priced::Measured(c) => c,
-            other => panic!("expected measured base costs, got {other:?}"),
-        };
-        let mut cand_manifest = manifest.clone();
-        cand_manifest.service.prefill = PrefillAllowance::Explicit(1024);
-        let cand_resident = plan_resident(&cand_manifest, &selected).unwrap();
-        let cand_fit_prices = match plan_prices(&measurements, &cand_resident) {
-            Priced::Measured(p) => p,
-            other => panic!("expected measured candidate prices, got {other:?}"),
-        };
-        let cand_fit_costs = match cand_fit_prices
-            .streamed_prefill_costs(chosen_fit.draft(), &cand_manifest.definition, fit_held_pass)
-            .unwrap()
-        {
-            Priced::Measured(c) => c,
-            other => panic!("expected measured candidate costs, got {other:?}"),
-        };
-        assert_eq!(base_fit_costs.held_pass, base_fit_held_pass);
-        assert_eq!(cand_fit_costs.held_pass, fit_held_pass);
-        assert!(
-            cand_fit_costs.prefill_prompt_s < base_fit_costs.prefill_prompt_s,
-            "fitting 1024 must strictly lower prefill cost: cand={cand_fit_costs:?} base={base_fit_costs:?}"
-        );
-        assert!(
-            cand_fit_costs.decode_step_s <= base_fit_costs.decode_step_s,
-            "fitting 1024 must not regress decode cost: cand={cand_fit_costs:?} base={base_fit_costs:?}"
-        );
-        assert!(
-            (cand_fit_costs.prefill_prompt_s
-                - (cand_fit_costs.non_routed_prompt_s + cand_fit_costs.routed_prompt_s))
-                .abs()
-                < 1e-12
-        );
-
-        // 2. Costlier case: set budget to the exact bytes needed by the 512-row
-        //    plan at full ceiling (zero spare headroom), so 1024's larger
-        //    workspace must displace resident expert slots and raise modeled
-        //    decode/miss cost -> plan_banked must retain 512.
-        let base_required = (16u64 << 30)
-            .saturating_sub(generous.room(base_fit.draft(), base_fit.charge()).unwrap());
-        let cand_required = (16u64 << 30)
-            .saturating_sub(generous.room(chosen_fit.draft(), chosen_fit.charge()).unwrap());
-        assert!(
-            cand_required > base_required,
-            "1024-row plan must require more bytes than 512-row plan: cand={cand_required} base={base_required}"
-        );
-        let tight = MemoryBudget::fixed(base_required, None);
-        let (chosen_tight, form_tight) = plan_banked_with_measurements::<AssessmentMemoryCharge>(
-            &manifest,
-            &selected,
-            resident,
-            Some(PlanForm::Streamed),
-            &tight,
-            &measurements,
-        )
-        .unwrap();
-        assert_eq!(form_tight, PlanForm::Streamed);
-        assert_eq!(
-            chosen_tight.draft().policy().limits().max_prefill_rows,
-            512,
-            "costlier tight-budget case must retain 512 instead of promoting to 1024"
-        );
-        let tight_base_bank = chosen_tight.draft().load().expert_bank().unwrap();
-        assert!(
-            streamed_prefill_eligible(
-                selected.info.backend(),
-                manifest.service.prefill,
-                tight_base_bank.slots,
-                tight_base_bank.ceiling,
-            ),
-            "tight-budget base plan must be eligible so retention is enforced by pricing/bank check: slots={} ceiling={}",
-            tight_base_bank.slots,
-            tight_base_bank.ceiling
-        );
-        // Verify candidate at the same tight budget has strictly worse modeled
-        // decode cost (or fewer slots) than the retained 512 baseline.
-        let tight_base_costs = match base_fit_prices
-            .streamed_prefill_costs(
-                chosen_tight.draft(),
-                &base_manifest.definition,
-                chosen_tight.charge().held_pass.get() as u64,
-            )
-            .unwrap()
-        {
-            Priced::Measured(c) => c,
-            other => panic!("expected measured tight base costs, got {other:?}"),
-        };
-        if let Ok((cand_tight, _)) = plan_banked_with_measurements::<AssessmentMemoryCharge>(
-            &cand_manifest,
-            &selected,
-            cand_resident,
-            Some(PlanForm::Streamed),
-            &tight,
-            &measurements,
-        ) {
-            let cand_tight_costs = match cand_fit_prices
-                .streamed_prefill_costs(
-                    cand_tight.draft(),
-                    &cand_manifest.definition,
-                    cand_tight.charge().held_pass.get() as u64,
-                )
-                .unwrap()
-            {
-                Priced::Measured(c) => c,
-                other => panic!("expected measured tight cand costs, got {other:?}"),
+        // Use explicit requests as independent witnesses for Auto. The selected
+        // width depends on the measured backend and the workspace it can fund.
+        let explicit = |rows, budget: &MemoryBudget| {
+            let mut request = manifest.clone();
+            request.service.prefill = PrefillAllowance::Explicit(rows);
+            let resident = plan_resident(&request, &selected)?;
+            let prices = samples(&resident);
+            let (draft, form) = plan_banked_with_prices::<AssessmentMemoryCharge>(
+                &request,
+                &selected,
+                resident,
+                Some(PlanForm::Streamed),
+                budget,
+                &samples,
+            )?;
+            assert_eq!(form, PlanForm::Streamed);
+            let admitted = draft.draft().policy().limits().max_prefill_rows;
+            // This discrete GPU has a separate host tier. Enumerate the
+            // classes whose worst-case distinct routes land at the device
+            // floor, even after the elastic bank shrinks.
+            let bank = draft.draft().load().expert_bank().unwrap();
+            let expected = magnitude_batching::row_classes(rows).into_iter()
+                .filter(|&width| bank.layers().iter().all(|layer| {
+                    let distinct = layer.experts.min(width as u64 * layer.selected);
+                    distinct <= bank.least_records(layer.group)
+                }))
+                .max().unwrap();
+            assert_eq!(admitted, expected);
+            let held = draft.charge().held_pass.get() as u64;
+            assert!(held > 0 && held <= draft.draft().load().expert_bank().unwrap().places);
+            let Priced::Measured(prices) = prices else {
+                panic!("expected measured prices")
             };
-            assert!(
-                !streamed_prefill_cost_improves(tight_base_costs, cand_tight_costs),
-                "tight 1024 candidate must not pass cost gate: base={tight_base_costs:?} cand={cand_tight_costs:?}"
-            );
+            let costs = prices
+                .streamed_prefill_costs(draft.draft(), &request.definition, held)
+                .map_err(ExecutionPlanningError::Plan)?;
+            let Priced::Measured(costs) = costs else {
+                panic!("expected measured costs")
+            };
+            assert_eq!(costs.held_pass, held);
+            assert!((costs.prefill_prompt_s - (costs.non_routed_prompt_s + costs.routed_prompt_s)).abs() < 1e-12);
+            Ok::<_, ExecutionPlanningError>((draft, costs))
+        };
+        let generous = MemoryBudget::fixed(16 << 30, None);
+        let (base_fit, _) = explicit(512, &generous).unwrap();
+        let base_fit_held_pass = base_fit.charge().held_pass.get() as u64;
+        let base_required = (16u64 << 30)
+            .checked_sub(generous.room(base_fit.draft(), base_fit.charge()).unwrap())
+            .unwrap();
+        let tight = MemoryBudget::fixed(base_required, None);
+        for (fitting, budget) in [(true, &generous), (false, &tight)] {
+            let (_, base) = explicit(512, budget).unwrap();
+            let mut improving = Vec::new();
+            for rows in magnitude_batching::row_classes(MAX_CLASS_ROWS) {
+                if rows <= 512 || rows > manifest.definition.decoder.context_limit as usize {
+                    continue;
+                }
+                match explicit(rows, budget) {
+                    Ok((draft, price))
+                        if draft.draft().policy().limits().max_prefill_rows > 512
+                            && price.prefill_prompt_s < base.prefill_prompt_s
+                            && price.decode_step_s <= base.decode_step_s =>
+                    {
+                        improving.push((draft.draft().policy().limits().max_prefill_rows, price))
+                    }
+                    Ok(_) | Err(ExecutionPlanningError::Plan(PlanError::Resource(_))) => {}
+                    Err(error) => panic!("explicit {rows} rows failed: {error:?}"),
+                }
+            }
+            let expected = unique_prefill_minimum(&improving).unwrap_or(512);
+            let (chosen, form) = plan_banked_with_prices::<AssessmentMemoryCharge>(
+                &manifest,
+                &selected,
+                plan_resident(&manifest, &selected).unwrap(),
+                Some(PlanForm::Streamed),
+                budget,
+                &samples,
+            )
+            .unwrap();
+            assert_eq!(form, PlanForm::Streamed);
+            assert_eq!(chosen.draft().policy().limits().max_prefill_rows, expected);
+            if fitting {
+                assert!(expected > 512, "fixture must exercise a priced promotion");
+            }
         }
 
-        // 3. Inconsistent residual witness: when whole-resident prefill is
+        // Inconsistent residual witness: when whole-resident prefill is
         //    smaller than resident routed compute (negative residual),
         //    streamed_prefill_costs must return Unavailable (never mask to 0.0)
-        //    and promote_streamed_prefill must retain the 512-row baseline.
-        let (meas_costs, streamed_figures) = match &measurements {
-            Measurements::Measured {
-                costs,
-                streamed: Priced::Measured(f),
-                ..
-            } => (costs.clone(), f.clone()),
-            _ => unreachable!(),
-        };
+        //    and promote_prefill must retain the 512-row baseline.
         let inconsistent_prices = magnitude_executor::PlanPrices::new(
-            (*meas_costs).clone(),
-            streamed_figures,
+            meas_costs.clone(),
+            streamed_figures.clone(),
             Box::new(move |_, _| {
                 Ok(Box::new(move |_, _| {
                     Ok(magnitude_cost_model::FormSeconds {
@@ -3375,20 +2893,16 @@ mod tests {
             }),
         );
         let res = inconsistent_prices
-            .streamed_prefill_costs(
-                base_fit.draft(),
-                &base_manifest.definition,
-                base_fit_held_pass,
-            )
+            .streamed_prefill_costs(base_fit.draft(), &manifest.definition, base_fit_held_pass)
             .unwrap();
         assert!(
             matches!(res, Priced::Unavailable(_)),
             "negative prefill residual must yield Unavailable, got {res:?}"
         );
-        let retained = promote_streamed_prefill(
+        let retained = promote_prefill(
             &manifest,
             &selected,
-            &measurements,
+            &samples,
             &Priced::Measured(inconsistent_prices),
             Some(PlanForm::Streamed),
             base_fit.clone(),
@@ -3510,9 +3024,9 @@ mod tests {
         }
         let geom_bf16 = model_geometry_from_manifest(&definition, &bf16_pkg);
         assert!(
-            (geom_bf16.weight_bytes_per_elem - 2.0).abs() < 1e-6,
+            (geom_bf16.weight_bytes_per_elem.get() - 2.0).abs() < 1e-6,
             "expected BF16 package weight_bytes_per_elem == 2.0, got {}",
-            geom_bf16.weight_bytes_per_elem
+            geom_bf16.weight_bytes_per_elem.get()
         );
 
         let mut q8_pkg = bf16_pkg.clone();
@@ -3522,9 +3036,9 @@ mod tests {
         }
         let geom_q8 = model_geometry_from_manifest(&definition, &q8_pkg);
         assert!(
-            (geom_q8.weight_bytes_per_elem - 1.0).abs() < 1e-6,
+            (geom_q8.weight_bytes_per_elem.get() - 1.0).abs() < 1e-6,
             "expected 1-byte/weight package weight_bytes_per_elem == 1.0, got {}",
-            geom_q8.weight_bytes_per_elem
+            geom_q8.weight_bytes_per_elem.get()
         );
         assert!(
             geom_bf16.total_weight_bytes() > geom_q8.total_weight_bytes(),
@@ -3604,8 +3118,8 @@ mod tests {
     }
 
     #[test]
-    fn device_capability_distinguishes_measured_and_estimated_rate_sources() {
-        use magnitude_cost_model::RateSource;
+    fn device_capability_requires_stored_device_costs() {
+        use magnitude_cost_model::DeviceCapability;
         use magnitude_executor::{
             ExecutionPath,
             platform::{DeviceRequest, ReleaseRate},
@@ -3628,16 +3142,17 @@ mod tests {
         let catalog = Devices::discover(&[]).unwrap();
         let selected = select_mesh_devices(&catalog, &manifest).unwrap();
 
-        // Without stored ExecutorCosts, capability must be explicitly tagged Estimated.
-        let est = device_capability_for(&manifest, &selected[0], 8 << 30);
-        assert_eq!(est.rate_source, RateSource::Estimated);
-        assert!(!est.is_measured());
+        let unmeas = device_capability_for(&manifest, &selected[0], 8 << 30);
+        assert!(matches!(unmeas, DeviceCapability::Discovery(_)));
+        assert!(!unmeas.is_calibrated());
+        assert!(unmeas.calibrated().is_none());
 
-        // Once ExecutorCosts are stored, capability must be explicitly tagged Measured.
+        // Once ExecutorCosts are stored, capability must be explicitly Calibrated.
         crate::execution::store_fixed_costs(&catalog.topology(), &selected[0].info, empty_cache.path());
         let meas = device_capability_for(&manifest, &selected[0], 8 << 30);
-        assert_eq!(meas.rate_source, RateSource::Measured);
-        assert!(meas.is_measured());
+        assert!(matches!(meas, DeviceCapability::Calibrated(_)));
+        assert!(meas.is_calibrated());
+        assert!(meas.calibrated().is_some());
     }
 
     #[test]
@@ -3663,7 +3178,7 @@ mod tests {
             group_links,
             model,
             target_kv_budget_bytes: 2u64 << 30,
-            workload: WorkloadPrior::default(),
+            workload: WorkloadPrior::request(2048, 1),
         })
         .expect("aggregate-only 2-GPU model must plan cleanly");
         assert_eq!(plan.active_devices, vec![0, 1]);
@@ -3794,6 +3309,59 @@ mod tests {
             matches!(err, ExecutionPlanningError::Plan(PlanError::Pending(_))),
             "expected PlanError::Pending from streamed probe, got {err:?}"
         );
+    }
+
+    // Observe every actually projected mesh before the comparison. The
+    // fixtures declare capacity and rates but no routing distribution.
+    fn routed_offers(
+        manifest: &ExecutionManifest,
+        selected: Vec<SelectedDevice>,
+        link: magnitude_cost_model::LinkCurve,
+        kv_bytes: u64,
+    ) -> Vec<magnitude_cost_model::PlacementPlan> {
+        use magnitude_cost_model::PlacementObligation;
+        let ranks: Vec<_> = (0..selected.len()).collect();
+        let mut offers = Vec::new();
+        let result = compare_mesh::<magnitude_executor::AssessmentMemoryCharge, _>(
+            manifest,
+            selected,
+            std::collections::BTreeMap::from([(ranks.clone(), link)]),
+            kv_bytes,
+            |plan, link, payloads| {
+                assert_eq!(plan.active_devices, ranks);
+                let shards = crate::execution::project_mesh_shards(manifest, plan).unwrap();
+                shards.verify_prefill_decode_coverage(512, 1).unwrap();
+                offers.push(plan.clone());
+                Ok((shards, (), payloads.map(|bytes| link.seconds(bytes))))
+            },
+        );
+        let decision = result.unwrap_or_else(|error| panic!("routed projection failed: {error:?}"));
+        let obligations = match &decision {
+            MeshDecision::Ready((plan, _)) => {
+                assert_eq!(offers.len(), 1);
+                assert_eq!(plan.placement.active_devices, ranks);
+                assert!(plan.placement.break_even.compared().is_none());
+                &plan.obligations
+            }
+            MeshDecision::Unresolved { obligations, .. } => obligations,
+        };
+        assert!(obligations.iter().any(|o| matches!(
+            o, PlacementObligation::RoutedWorkload { devices } if *devices == ranks
+        )), "missing routing obligation for {ranks:?}: {obligations:?}");
+        // The actionable singleton requests survive even when the mesh
+        // also needs a routing distribution. Neither can authorize issue.
+        if let MeshDecision::Unresolved { pending: Some(prices), .. } = &decision {
+            assert!(obligations.iter().any(|o| matches!(
+                o, PlacementObligation::Projection { devices, .. } if devices.len() == 1
+            )));
+            let expected = prices.clone();
+            assert!(matches!(
+                decision.resolve(),
+                Err(ExecutionPlanningError::Plan(PlanError::Pending(actual))) if actual == expected
+            ));
+        }
+        assert!(!offers.is_empty(), "no mesh covering {ranks:?}");
+        offers
     }
 
     #[test]
@@ -3952,7 +3520,7 @@ mod tests {
                     Err(ExecutionPlanningError::Plan(PlanError::Pending(pending))) => {
                         let device = catalog.open_backend(dev.info.backend()).unwrap();
                         let mut measurer = seismic::Measurer::new(
-                            magnitude_executor::SEARCH_SETTINGS.error_rate,
+                            magnitude_executor::MEASUREMENT_ERROR_RATE,
                             magnitude_executor::MIN_SAMPLE_SECONDS,
                         );
                         magnitude_executor::assessment::requests::measure(
@@ -3978,56 +3546,29 @@ mod tests {
             );
         }
 
-        let mut group_links = std::collections::BTreeMap::new();
-        group_links.insert(
-            vec![0, 1],
-            LinkCurve::single_regime(InterconnectKind::NvLink, 1e-6, 1e12, 1e-6),
-        );
-        let plan = plan_mesh_execution::<AssessmentMemoryCharge>(
-            &bounded_manifest,
-            vec![dev.clone(), dev.clone()],
-            group_links.clone(),
-            0,
-        )
-        .expect("2-rank mesh planning must succeed");
-        assert!(
-            matches!(
-                plan.placement.expert_placement,
-                ExpertPlacement::ExpertOwned { .. }
-            ),
-            "resident ExpertOwned EP must not be excluded when unsliced singleton streams but per-rank sliced experts fit: got {:?}",
-            plan.placement.expert_placement
-        );
+        let link = LinkCurve::single_regime(InterconnectKind::NvLink, 1e-6, 1e12, 1e-6);
+        let offers = routed_offers(&bounded_manifest, vec![dev.clone(), dev.clone()], link.clone(), 0);
+        assert!(offers.iter().any(|p| matches!(
+            p.resident_expert_placement(),
+            Some(ExpertPlacement::ExpertOwned { .. })
+        )));
 
-        // Conversely, when `weight_bound` is too small even for per-rank sliced
-        // experts on a streaming-capable backend, `plan_mesh_execution` must
-        // exclude `ExpertOwned`.
         if dev.info.backend() != seismic::BackendName::Cpu {
             let mut tight_manifest = bounded_manifest;
             tight_manifest.model.weight_bound = Some(WeightBound::Room(tight_bound));
-            let tight_plan = plan_mesh_execution::<AssessmentMemoryCharge>(
-                &tight_manifest,
-                vec![dev.clone(), dev],
-                group_links,
-                0,
-            )
-            .expect("streamed fallback planning must succeed");
-            assert!(
-                !matches!(
-                    tight_plan.placement.expert_placement,
-                    ExpertPlacement::ExpertOwned { .. }
-                ),
-                "tight weight_bound ({tight_bound}) that cannot fit per-rank sliced EP must exclude ExpertOwned: got {:?}",
-                tight_plan.placement.expert_placement
-            );
+            let offers = routed_offers(&tight_manifest, vec![dev.clone(), dev], link, 0);
+            assert!(offers.iter().all(|p| {
+                p.is_streamed_experts()
+                    && !p.resident_expert_placement().is_some_and(ExpertPlacement::is_expert_owned)
+            }));
         }
     }
 
     #[test]
     fn model_geometry_from_definition_uses_zero_dense_ffn_for_pure_moe_and_validates_mesh_shards() {
         use magnitude_cost_model::{
-            DeviceCapability, InterconnectKind, LinkCurve, PlacementInput, WorkloadPrior,
-            solve_placement,
+            DeviceCapability, InterconnectKind, LinkCurve, MoeResidencyMode, PlacementInput,
+            StreamedTransferRate, WorkloadPrior, placement::select_placement,
         };
         use magnitude_executor::fixtures::{qwen4exp_fixture_definition, streamed_experts_manifest};
 
@@ -4039,7 +3580,8 @@ mod tests {
             "pure-MoE model without DenseFfn sublayers must have ffn_intermediate == 0 (no phantom dense FFN)"
         );
         let moe = geom.moe.as_mut().expect("qwen4exp fixture has RoutedFfn");
-        moe.allow_streamed_experts = true;
+        moe.residency = MoeResidencyMode::StreamedOnly;
+        moe.streamed_transfer = StreamedTransferRate::measured(14e9);
 
         // Verify P=1 -> P=2 -> P=3 -> P=4 placement + MeshShardPlan::from_definition_for_streamed
         // + verify_prefill_decode_coverage all succeed cleanly with ffn_intermediate == 0.
@@ -4049,25 +3591,39 @@ mod tests {
             let devices = vec![DeviceCapability::measured(936e9, 142e12, 21 * gib, 10e-6); p];
             let mut group_links = std::collections::BTreeMap::new();
             if p >= 2 {
-                group_links.insert((0..p).collect(), link);
+                group_links.insert((0..p).collect(), link.clone());
             }
-            let placement = solve_placement(&PlacementInput {
+            // Each legal owner is a distinct shard projection on equal
+            // devices. Validate all of them without asserting a price order.
+            let mut owners = Vec::new();
+            let result = select_placement(&PlacementInput {
                 devices,
                 group_links,
                 model: geom.clone(),
                 target_kv_budget_bytes: 512 << 20,
-                workload: WorkloadPrior::default(),
-            })
-            .unwrap_or_else(|e| panic!("P={p} placement must succeed: {e}"));
-            let shards = magnitude_executor::MeshShardPlan::from_definition_for_streamed(
-                &definition,
-                &placement,
-                placement.streamed_experts,
-            )
-            .unwrap_or_else(|e| panic!("P={p} MeshShardPlan must succeed: {e}"));
-            shards
-                .verify_prefill_decode_coverage(512, 1)
-                .unwrap_or_else(|e| panic!("P={p} coverage must pass: {e}"));
+                workload: WorkloadPrior::request(2048, 1).uniform_scenario(),
+            }, |plan| {
+                if plan.active_devices.len() != p { return Ok(None); }
+                assert!(plan.is_streamed_experts());
+                let shards = magnitude_executor::MeshShardPlan::from_definition_for_streamed(
+                    &definition, plan, plan.is_streamed_experts(),
+                ).unwrap_or_else(|e| panic!("P={p} MeshShardPlan must succeed: {e}"));
+                shards.verify_prefill_decode_coverage(512, 1)
+                    .unwrap_or_else(|e| panic!("P={p} coverage must pass: {e}"));
+                owners.push(plan.streamed_shared_owner().rank());
+                Ok(Some(((), None)))
+            });
+            let expected = if p == 1 { vec![None] } else { (0..p).map(Some).collect() };
+            // Replicated and sharded recurrent mixers may share an owner.
+            owners.sort();
+            owners.dedup();
+            assert_eq!(owners, expected);
+            if let Err(error) = result {
+                assert!(p > 1 && matches!(&error,
+                    magnitude_cost_model::PlacementError::Unresolved { obligations }
+                    if matches!(obligations.as_slice(), [magnitude_cost_model::PlacementObligation::EqualCost { .. }])
+                ), "P={p} unexpected placement error: {error}");
+            }
         }
     }
 
@@ -4119,7 +3675,6 @@ mod tests {
                     wired: None,
                     harm: None,
                     pressure: Some(seismic::PressureLevel::Normal),
-                    psi_stall_us: None,
                     lag: seismic::Lag {
                         release: std::time::Duration::ZERO,
                         growth: std::time::Duration::ZERO,
@@ -4145,11 +3700,16 @@ mod tests {
                     &status,
                     &release,
                     e.clone(),
-                    GraphPricing::Bound(seismic::unmeasured_graph_cost(e.backend())),
+                    GraphPricing::Measured(seismic::GraphCost::Pooled { graph: 92_663, launch: 8_102, granule: 2 << 20 }),
                 )
             })
             .collect();
         assert_eq!(rtx3090s.len(), 4);
+
+        let cache = tempfile::tempdir().unwrap();
+        for rank in &rtx3090s {
+            crate::execution::store_fixed_costs(&topo, &rank.info, cache.path());
+        }
 
         let build_oversized_moe = |blocks: u64, experts: u64, intermediate: u64| {
             use magnitude_family_contracts::{
@@ -4215,8 +3775,8 @@ mod tests {
                 crate::options::standard_service_limits(),
                 ExecutionPath::Native,
                 DeviceRequest::Automatic,
-                None,
-                None,
+                Some(cache.path().to_owned()),
+                Some(cache.path().to_owned()),
                 release,
             )
             .unwrap()
@@ -4225,7 +3785,7 @@ mod tests {
         let link = LinkCurve::single_regime(InterconnectKind::HostStaged, 12e-6, 14e9, 18e-6);
 
         // 1. qwen3.8-flash-next:gguf:q2 scale (~46-50 GB weights + ~4.2 GB KV):
-        //    P=2 must succeed streamed across both GPUs; P=3 and P=4 promote to resident ExpertOwned.
+        //    P=2 requires streaming. P=3 and P=4 admit resident ExpertOwned.
         let qwen38_manifest = build_oversized_moe(28, 512, 8192);
         let qwen38_geom =
             model_geometry_from_manifest(&qwen38_manifest.definition, &qwen38_manifest.package);
@@ -4236,55 +3796,31 @@ mod tests {
         );
         let qwen38_kv = 4_194_841_552u64;
         for p in 2..=4usize {
-            let mut group_links = std::collections::BTreeMap::new();
-            group_links.insert((0..p).collect(), link);
-            let plan = plan_mesh_execution::<AssessmentMemoryCharge>(
-                &qwen38_manifest,
-                rtx3090s[..p].to_vec(),
-                group_links,
-                qwen38_kv,
-            )
-            .unwrap_or_else(|e| panic!("qwen3.8-scale plan_mesh_execution must succeed at P={p}: {e}"));
-            plan.shards
-                .verify_prefill_decode_coverage(512, 1)
-                .unwrap_or_else(|e| panic!("qwen3.8-scale P={p} coverage must pass: {e}"));
-            assert_eq!(plan.devices.len(), p, "P={p} should utilize all {p} GPUs");
+            let offers = routed_offers(&qwen38_manifest, rtx3090s[..p].to_vec(), link.clone(), qwen38_kv);
             if p == 2 {
-                assert!(
-                    plan.placement.streamed_experts,
-                    "48 GiB MoE on 2x 24 GiB must select streamed EP"
-                );
-                assert!(!plan.placement.expert_placement.is_expert_owned());
+                assert!(offers.iter().all(|plan| {
+                    plan.is_streamed_experts()
+                        && !plan
+                            .resident_expert_placement()
+                            .is_some_and(magnitude_cost_model::ExpertPlacement::is_expert_owned)
+                }));
             } else {
-                assert!(
-                    !plan.placement.streamed_experts
-                        && plan.placement.expert_placement.is_expert_owned(),
-                    "48 GiB MoE on {p}x 24 GiB must promote to resident ExpertOwned"
-                );
+                assert!(offers.iter().any(|plan| {
+                    !plan.is_streamed_experts()
+                        && plan
+                            .resident_expert_placement()
+                            .is_some_and(magnitude_cost_model::ExpertPlacement::is_expert_owned)
+                }));
             }
         }
 
-        // 2. qwen4-35b-a3b:gguf:q6 scale (~31 GB weights + ~12.2 GB KV):
-        //    P=2, P=3, P=4 must all succeed cleanly without Infeasible.
+        // The smaller model admits a covering projection at every size.
         let qwen4_manifest = build_oversized_moe(10, 512, 8192);
-        let qwen4_kv = 12_187_440_032u64;
         for p in 2..=4usize {
-            let mut group_links = std::collections::BTreeMap::new();
-            group_links.insert((0..p).collect(), link);
-            let plan = plan_mesh_execution::<AssessmentMemoryCharge>(
-                &qwen4_manifest,
-                rtx3090s[..p].to_vec(),
-                group_links,
-                qwen4_kv,
-            )
-            .unwrap_or_else(|e| panic!("qwen4-scale plan_mesh_execution must succeed at P={p}: {e}"));
-            plan.shards
-                .verify_prefill_decode_coverage(512, 1)
-                .unwrap_or_else(|e| panic!("qwen4-scale P={p} coverage must pass: {e}"));
-            assert_eq!(plan.devices.len(), p);
+            routed_offers(&qwen4_manifest, rtx3090s[..p].to_vec(), link.clone(), 12_187_440_032);
         }
 
-        // 3. PlanForm::Whole must still refuse oversized P=2 resident MoE.
+        // PlanForm::Whole must still refuse oversized P=2 resident MoE.
         let whole_manifest = qwen38_manifest.with_plan_form(PlanForm::Whole);
         let mut group_links = std::collections::BTreeMap::new();
         group_links.insert(vec![0, 1], link);
@@ -4301,29 +3837,36 @@ mod tests {
     }
 
     #[test]
-    fn topology_link_curve_scales_monotonically_with_rank_count_and_automesh_groups() {
-        for kind in [
-            seismic::InterconnectKind::HostStaged,
-            seismic::InterconnectKind::PcieP2p,
-            seismic::InterconnectKind::NvLink,
-        ] {
-            let p2 = topology_link_curve(kind, 2);
-            let p3 = topology_link_curve(kind, 3);
-            let p4 = topology_link_curve(kind, 4);
-            assert!(p2.is_valid() && p3.is_valid() && p4.is_valid());
-            assert!(
-                p2.decode_regime.latency_seconds < p3.decode_regime.latency_seconds
-                    && p3.decode_regime.latency_seconds < p4.decode_regime.latency_seconds,
-                "{kind:?}: decode collective latency must increase with rank count"
-            );
-            assert!(
-                p2.prefill_regime.bandwidth_bytes_per_sec
-                    > p3.prefill_regime.bandwidth_bytes_per_sec
-                    && p3.prefill_regime.bandwidth_bytes_per_sec
-                        > p4.prefill_regime.bandwidth_bytes_per_sec,
-                "{kind:?}: algorithmic collective bandwidth must decrease with rank count"
-            );
-        }
+    fn measured_link_curve_store_roundtrip_and_automesh_groups() {
+        let store = seismic::MemoryStore::default();
+        let ids = vec![
+            seismic::Identity {
+                physical: seismic::PhysicalIdentity::Registry(1),
+                backend: seismic::BackendName::Cpu,
+                driver: "rank0".into(),
+            },
+            seismic::Identity {
+                physical: seismic::PhysicalIdentity::Registry(2),
+                backend: seismic::BackendName::Cpu,
+                driver: "rank1".into(),
+            },
+        ];
+        // Unmeasured group returns None (never fabricates static link bandwidths).
+        assert!(stored_link_curve(&store, &ids, seismic::InterconnectKind::PcieP2p).is_none());
+
+        let curve = magnitude_cost_model::LinkCurve::single_regime(
+            magnitude_cost_model::InterconnectKind::PcieP2p,
+            12e-6,
+            24e9,
+            8e-6,
+        );
+        store_link_curve(&store, &ids, seismic::InterconnectKind::PcieP2p, &curve);
+        let loaded = stored_link_curve(&store, &ids, seismic::InterconnectKind::PcieP2p)
+            .expect("measured link curve round-trips");
+        assert_eq!(loaded, curve);
+        let mut reverse = ids.clone();
+        reverse.reverse();
+        assert!(stored_link_curve(&store, &reverse, seismic::InterconnectKind::PcieP2p).is_none());
 
         // AutoMesh enumerates all k-of-4 subsets (6 pairs + 4 triples + 1 quad = 11),
         // while explicit Mesh emits only [0, 1, 2, 3].
@@ -4339,7 +3882,7 @@ mod tests {
     fn model_geometry_from_definition_omits_phantom_dense_ffn_on_pure_moe() {
         let def = magnitude_executor::fixtures::qwen4exp_fixture_definition();
         let geom = model_geometry_from_definition(&def, 0.35);
-        assert!(geom.moe.is_some());
+        assert!(geom.moe.is_routed());
         assert_eq!(
             geom.ffn_intermediate, 0,
             "pure MoE model must not fabricate hidden*4 phantom dense FFN weights"
@@ -4366,7 +3909,6 @@ mod tests {
             wired: None,
             harm: Some(seismic::Harm { machine: 0, own: 0 }),
             pressure: Some(seismic::PressureLevel::Normal),
-            psi_stall_us: None,
             lag: seismic::Lag {
                 release: at_once,
                 growth: at_once,
@@ -4391,13 +3933,9 @@ mod tests {
         heterogeneous: bool,
     ) -> (seismic::DeviceTopology, Vec<SelectedDevice>) {
         let mut fixture = seismic::fixtures::rtx3090_host();
-        // Give GPU 0 very low usable VRAM so single-device fallback selects GPU 1.
-        let mut gpu0 = seismic::fixtures::rtx3090_granting(seismic::BackendName::Cuda, 1 << 20)
-            .cuda
-            .into_iter()
-            .next()
-            .unwrap();
-        gpu0.uuid = [0x11; 16];
+        // Both devices can be calibrated at full capacity. Only the
+        // current free-memory sample rules GPU 0 out for this load.
+        let gpu0 = seismic::fixtures::rtx3090_cuda([0x11; 16]);
         let mut gpu1 = seismic::fixtures::rtx3090_cuda([0x22; 16]);
         if heterogeneous {
             gpu1.name = "NVIDIA GeForce RTX 4090".into();
@@ -4405,7 +3943,13 @@ mod tests {
         fixture.cuda.push(gpu0);
         fixture.cuda.push(gpu1);
         let topology = seismic::fixtures::topology(&fixture);
-        let status = fixture_status_for(&topology);
+        let mut status = fixture_status_for(&topology);
+        let gpu0 = topology.executors().iter()
+            .find(|e| e.backend() == seismic::BackendName::Cuda).unwrap();
+        status.sample.grants.push((
+            gpu0.paths(seismic::Contract::DeviceOnly)[0],
+            Ok(seismic::Reported::new(1 << 20, seismic::ReportedBy::CudaFree)),
+        ));
         let release = platform::ReleaseRate::of_machine(None);
         let selected: Vec<SelectedDevice> = topology
             .executors()
@@ -4417,9 +3961,7 @@ mod tests {
                     &status,
                     &release,
                     e.clone(),
-                    platform::GraphPricing::Bound(seismic::unmeasured_graph_cost(
-                        seismic::BackendName::Cuda,
-                    )),
+                    platform::GraphPricing::Measured(seismic::GraphCost::Pooled { graph: 92_663, launch: 8_102, granule: 2 << 20 }),
                 )
             })
             .collect();
@@ -4428,7 +3970,7 @@ mod tests {
     }
 
     #[test]
-    fn plan_mesh_execution_collapses_unsupported_output_forms_and_uses_homogeneous_peer_on_gpu1() {
+    fn plan_mesh_execution_requires_the_selected_homogeneous_gpu_for_unsupported_forms() {
         use magnitude_cost_model::{InterconnectKind, LinkCurve};
         use magnitude_executor::{AssessmentMemoryCharge, ExecutionPath, platform::DeviceRequest};
         use magnitude_family_contracts::{OutputForm, RmsNorm, WeightDescriptor};
@@ -4481,9 +4023,7 @@ mod tests {
         let qwen4_def = magnitude_executor::fixtures::qwen4exp_fixture_definition();
         assert_eq!(sharded_mesh_unsupported_output_form(&qwen4_def), None);
 
-        // Genuinely unsupported feature (`ShortConv`) must still enforce
-        // `sharded_mesh_unsupported_output_form`, collapse to P == 1 on GPU 1,
-        // and reuse homogeneous GPU 0 standing costs.
+        // ShortConv now replicates. Its supported geometry stays eligible.
         let mut def = base_def.clone();
         def.decoder.blocks[0].sublayers[0].op = magnitude_family_contracts::Operator::ShortConv(
             Box::new(magnitude_family_contracts::ShortConv {
@@ -4496,9 +4036,11 @@ mod tests {
                 output: WeightDescriptor::stored("blk.0.shortconv.out", vec![hidden, hidden]),
             }),
         );
-        let label = "ShortConv";
+        assert_eq!(sharded_mesh_unsupported_output_form(&def), None);
+        // The local decoder can consume these taps while mesh cannot.
+        let (def, pkg) = magnitude_executor::fixtures::multistream_draft_fixture();
+        let label = "MultiStreamSublayerDraftTaps";
         assert_eq!(sharded_mesh_unsupported_output_form(&def), Some(label));
-        let pkg = magnitude_executor::fixtures::streamed_experts_manifest(&def);
         let policy = crate::options::ModelPolicy::default().resolve(&def).unwrap();
         let manifest = ExecutionManifest::new(
             pkg,
@@ -4522,6 +4064,19 @@ mod tests {
             vec![0, 1],
             LinkCurve::single_regime(InterconnectKind::NvLink, 1e-6, 1e12, 1e-6),
         );
+        let missing = plan_mesh_execution::<AssessmentMemoryCharge>(
+            &manifest,
+            selected.clone(),
+            group_links.clone(),
+            0,
+        )
+        .err()
+        .expect("identical GPU models still need independent measurements");
+        assert!(
+            matches!(missing, ExecutionPlanningError::Plan(PlanError::Pending(_))),
+            "expected pending measurements for GPU 1, got {missing:?}"
+        );
+        crate::execution::store_fixed_costs(&topology, &selected[1].info, cache.path());
         let plan = plan_mesh_execution::<AssessmentMemoryCharge>(
             &manifest,
             selected.clone(),
@@ -4794,10 +4349,10 @@ mod tests {
         assert!(
             solve_placement(&PlacementInput::two_device(
                 [rtx5090.clone(), rtx5090.clone()],
-                link,
+                link.clone(),
                 non_looped_geom,
                 27_263_510_528,
-                WorkloadPrior::default(),
+                WorkloadPrior::request(2048, 1).uniform_scenario(),
             ))
             .is_err(),
             "non-looped 48-physical-layer geometry must overflow 2x 29 GiB usable VRAM"
@@ -4807,19 +4362,19 @@ mod tests {
             link,
             looped_geom,
             27_263_510_528,
-            WorkloadPrior::default(),
+            WorkloadPrior::request(2048, 1).uniform_scenario(),
         ))
         .expect("Inkling-2-Mini looped geometry must find feasible P=2 placement on 2x RTX 5090");
         assert_eq!(plan.active_devices, vec![0, 1]);
         assert!(matches!(
-            plan.expert_placement,
-            ExpertPlacement::ExpertOwned { .. }
+            plan.resident_expert_placement(),
+            Some(ExpertPlacement::ExpertOwned { .. })
         ));
     }
 
     #[test]
     fn build_placement_input_deducts_overhead_attaches_elastic_reserve_and_plan_mesh_uses_live_budget() {
-        use magnitude_cost_model::{InterconnectKind, LinkCurve, RateSource};
+        use magnitude_cost_model::{DeviceCapability, InterconnectKind, LinkCurve};
         use magnitude_executor::{
             AssessmentMemoryCharge, ExecutionPath,
             platform::{DeviceRequest, GraphPricing, ReleaseRate},
@@ -4891,7 +4446,6 @@ mod tests {
                     wired: None,
                     harm: None,
                     pressure: Some(seismic::PressureLevel::Normal),
-                    psi_stall_us: None,
                     lag: seismic::Lag {
                         release: std::time::Duration::ZERO,
                         growth: std::time::Duration::ZERO,
@@ -4915,7 +4469,7 @@ mod tests {
                     &status,
                     &release,
                     e.clone(),
-                    GraphPricing::Bound(seismic::unmeasured_graph_cost(e.backend())),
+                    GraphPricing::Measured(seismic::GraphCost::Pooled { graph: 92_663, launch: 8_102, granule: 2 << 20 }),
                 )
             })
             .collect();
@@ -4940,7 +4494,7 @@ mod tests {
 
         let resident = plan_resident(&manifest, &selected[0]).unwrap();
         let geom = model_geometry_from_load(&definition, resident.load());
-        let overhead = device_overhead_for_resident(&definition, &resident, &selected[0]);
+        let overhead = device_overhead_for_resident(&definition, &resident, &selected[0]).unwrap();
 
         for p in 1..=4usize {
             let per_rank: Vec<MemoryBudget> = selected[..p]
@@ -4966,19 +4520,19 @@ mod tests {
             assert_eq!(input.devices.len(), p);
             for (r, cap) in input.devices.iter().enumerate() {
                 assert_eq!(
-                    cap.vram_available_bytes,
+                    cap.vram_available_bytes(),
                     live_dxgi.saturating_sub(overhead),
                     "P={p} rank {r} must use live DXGI budget minus per-rank overhead"
                 );
                 assert!(
-                    cap.elastic_bank_reserve_bytes > 0,
+                    cap.elastic_bank_reserve_bytes() > 0,
                     "P={p} rank {r} WDDM GPU must populate elastic_bank_reserve_bytes"
                 );
                 assert_eq!(
-                    cap.elastic_bank_reserve_bytes,
+                    cap.elastic_bank_reserve_bytes(),
                     mesh_budget.rank_elastic_bank_reserve_bytes(r)
                 );
-                assert_eq!(cap.rate_source, RateSource::Estimated);
+                assert!(matches!(cap, DeviceCapability::Discovery(_)));
             }
         }
 
@@ -4989,60 +4543,427 @@ mod tests {
             vec![0, 1],
             LinkCurve::single_regime(InterconnectKind::PcieP2p, 15e-6, 40e9, 20e-6),
         );
-        let mesh_plan = plan_mesh_execution::<AssessmentMemoryCharge>(
+        let missing = plan_mesh_execution::<AssessmentMemoryCharge>(
             &manifest,
             selected[..2].to_vec(),
             links,
             512 * MIB,
+        ).err().expect("no declared speeds on either device");
+        let ExecutionPlanningError::Placement(magnitude_cost_model::PlacementError::Unresolved {
+            obligations,
+        }) = missing else { panic!("expected missing rank rates, got {missing:?}") };
+        for device in 0..2 {
+            assert!(obligations.contains(&magnitude_cost_model::PlacementObligation::DeviceRates { device }));
+        }
+        let mesh_plan = plan_mesh_execution::<AssessmentMemoryCharge>(
+            &manifest,
+            selected[..1].to_vec(),
+            std::collections::BTreeMap::new(),
+            512 * MIB,
         )
-        .expect("live mesh planning must succeed");
+        .expect("the unique singleton needs no speed comparison");
         assert_eq!(mesh_plan.budget.devices[0].available, live_dxgi);
         assert_eq!(mesh_plan.per_rank_overhead_bytes.len(), mesh_plan.devices.len());
     }
 
     #[test]
-    fn single_device_fallback_succeeds_for_streamed_moe_with_min_streamed_bank_bytes() {
+    fn streamed_moe_requires_space_for_both_bank_floor_and_kv() {
         use magnitude_cost_model::{
-            DeviceCapability, ModelGeometry, MoeGeometry, PlacementInput, WorkloadPrior,
+            DeviceCapability, MinStreamedBank, ModelGeometry, MoeArch, MoeGeometry,
+            MoeResidencyMode, PlacementInput, PositiveF64, StreamedTransferRate, WorkloadPrior,
             solve_placement,
         };
+        use std::num::NonZeroU64;
         const MIB: u64 = 1 << 20;
         const GIB: u64 = 1 << 30;
 
-        // Issue #453 regression: 2x 8 GB GPUs (`devices set auto`) running a
-        // streamed MoE collapsed to `P = 1` (empty `group_links`, e.g.
-        // `Qwen4-35B-A3B` with `PerLayerEmbedding`). Even when live VRAM minus
-        // overhead cannot hold full-context KV + bank floor simultaneously in
-        // `solve_placement`, once `plan_execution` succeeds on GPU 0 the
-        // synthetic single-device fallback MUST include `min_streamed_bank_bytes`
-        // + `streamed_overhead_delta_bytes` so `solve_placement` never fails
-        // with `no feasible placement found across 2/1 candidate(s)`.
         let mut model = ModelGeometry::dense(2048, 0, 2, 16, 40, 248_320, 0.5625, 256);
-        model.head_dim = Some(256);
+        model.head_dim = NonZeroU64::new(256).unwrap();
         model.moe_shared_intermediate = 512;
-        let mut moe = MoeGeometry::resident(256, 8, 2048, 512, 0.31);
-        moe.streamed_experts = true;
-        moe.allow_streamed_experts = true;
-        moe.min_streamed_bank_bytes = 2 * GIB;
+        let mut moe =
+            MoeGeometry::resident(256, 8, 2048, 512, PositiveF64::new(0.31).unwrap());
+        moe.residency = MoeResidencyMode::StreamedOnly;
+        moe.streamed_transfer = StreamedTransferRate::measured(14e9);
+        moe.min_streamed_bank = MinStreamedBank::ExplicitBytes(NonZeroU64::new(2 * GIB).unwrap());
         moe.streamed_overhead_delta_bytes = 512 * MIB;
-        model.moe = Some(moe);
+        model.moe = MoeArch::Routed(moe);
 
         let kv_budget = 1940 * MIB;
-        let needed = single_device_fallback_vram_needed(&model, kv_budget);
-        let gpu_fallback = DeviceCapability::measured(448e9, 16e12, needed, 20e-6);
-        let gpu_disabled = DeviceCapability::measured(448e9, 16e12, 0, 20e-6);
-        let fallback_input = PlacementInput {
-            devices: vec![gpu_fallback, gpu_disabled],
+        let mut input = PlacementInput {
+            devices: vec![
+                DeviceCapability::measured(448e9, 16e12, 8 * GIB, 20e-6),
+                DeviceCapability::measured(448e9, 16e12, 0, 20e-6),
+            ],
             group_links: std::collections::BTreeMap::new(),
             model,
             target_kv_budget_bytes: kv_budget,
-            workload: WorkloadPrior::interactive(512),
+            workload: WorkloadPrior::request(512, 4).uniform_scenario(),
         };
-        let plan = solve_placement(&fallback_input)
-            .expect("single-device fallback with streamed bank floor must be feasible");
+        let plan = solve_placement(&input).expect("room for both bank and KV");
         assert!(plan.is_single_device());
-        assert!(plan.streamed_experts);
+        assert!(plan.is_streamed_experts());
         assert_eq!(plan.active_devices, vec![0]);
+
+        input.devices[0] = DeviceCapability::measured(448e9, 16e12, 2 * GIB, 20e-6);
+        assert!(matches!(
+            solve_placement(&input),
+            Err(magnitude_cost_model::PlacementError::Infeasible { .. })
+        ));
+    }
+
+    /// V5: on a tight discrete GPU with an elastic home-bank
+    /// (`!bank.whole() && bank.may_hold_homes()`), `promote_prefill` must admit
+    /// promotion at the exact tight-fit boundary (including `2 * tier_block_bytes`
+    /// for two overlapping bank pool blocks) and refuse promotion when the
+    /// elastic whole-bank budget is 1 byte or 1 tier block short.
+    #[test]
+    fn promote_prefill_preserves_elastic_home_bank_short_context_whole_residency() {
+        use magnitude_executor::{
+            AssessmentMemoryCharge, ExecutionPath, MemoryBudget, PlanForm,
+            platform::{DeviceRequest, ReleaseRate},
+        };
+        let cache = tempfile::tempdir().unwrap();
+        // Use a single prefill promotion candidate above 512 (`context_limit = 576`),
+        // `qwen4exp(8, 128)` with `intermediate = 1024` (total bank ~1.5 GiB, ~13× `tier_block`),
+        // and `conversations = 160` (4 attention layers -> full-context KV `K` ~320 MiB),
+        // satisfying `2 * tier_block < K < bank_span + tier_block` with wide margin so
+        // `req_576 - tier_block` still fits the 512-row floor while `req_576 < full_512_bytes`.
+        let mut definition = magnitude_executor::fixtures::qwen4exp_fixture_definition_of(8, 128);
+        definition.decoder.context_limit = 576;
+        let wide_intermediate = 1024u64;
+        for block in &mut definition.decoder.blocks {
+            for sublayer in &mut block.sublayers {
+                if let magnitude_family_contracts::Operator::RoutedFfn(ref mut ffn) = sublayer.op {
+                    ffn.intermediate = wide_intermediate;
+                    if let magnitude_family_contracts::FeedForwardUp::Gated {
+                        ref mut gate,
+                        ref mut up,
+                        ..
+                    } = ffn.expert_up
+                    {
+                        gate.shape[1] = wide_intermediate;
+                        up.shape[1] = wide_intermediate;
+                    }
+                    ffn.expert_down.shape[2] = wide_intermediate;
+                }
+            }
+        }
+        let model = crate::options::ModelPolicy::default()
+            .resolve(&definition)
+            .unwrap();
+        let package = magnitude_executor::fixtures::streamed_experts_manifest(&definition);
+        let (_, mut ranks) = two_gpu_selected_with_low_gpu0(false);
+        let selected = ranks.pop().unwrap();
+        let mut service = crate::options::standard_service_limits();
+        service.conversations = std::num::NonZeroUsize::new(160).unwrap();
+        let manifest = ExecutionManifest::new(
+            package,
+            definition,
+            model,
+            service,
+            ExecutionPath::Native,
+            DeviceRequest::Selector(selected.info.selector()),
+            Some(cache.path().to_owned()),
+            Some(cache.path().to_owned()),
+            ReleaseRate::of_machine(None),
+        )
+        .unwrap();
+        let meas_costs = magnitude_executor::assessment::synthetic::costs();
+        let streamed_figures = magnitude_executor::assessment::StreamedFigures {
+            read: magnitude_cost_model::ReadLine::new(1e-5, 1.0 / 5e9).unwrap(),
+            memory: Some(1.0 / 60e9),
+            site: None,
+            convert: Some(0.0),
+            transfer: Some(magnitude_cost_model::ReadLine::new(5e-6, 1.0 / 50e9).unwrap()),
+            routed_zerocopy: Some(1.0 / 45e9),
+            sm_pull_bulk: None,
+            transfer_stall_share: Some(0.05),
+            tier_copy: None,
+        };
+        let samples = |_: &ExecutionPlanDraft| {
+            Priced::Measured(magnitude_executor::assessment::synthetic::plan_prices_with_figures(
+                meas_costs.clone(),
+                streamed_figures.clone(),
+            ))
+        };
+
+        // Measure full-context whole-bank 512 bytes on a roomy budget, then size
+        // `probe_budget` just below it so `base_512` is an elastic home-bank
+        // (`!bank.whole() && bank.may_hold_homes()`).
+        let mut base_manifest = manifest.clone();
+        base_manifest.service.prefill = PrefillAllowance::Explicit(512);
+        let roomy = MemoryBudget::fixed(24 << 30, Some(64 << 30));
+        let (roomy_512, form) = plan_banked_with_prices::<AssessmentMemoryCharge>(
+            &base_manifest,
+            &selected,
+            plan_resident(&base_manifest, &selected).unwrap(),
+            Some(PlanForm::Streamed),
+            &roomy,
+            &samples,
+        )
+        .unwrap();
+        assert_eq!(form, PlanForm::Streamed);
+        let roomy_bank = roomy_512.draft().load().expert_bank().unwrap();
+        let tier_block = roomy_bank.tier_block_bytes(magnitude_executor::BankTier::Bank);
+        assert!(tier_block > 0, "elastic home-bank must have positive tier_block_bytes");
+        let full_512_bytes = (24u64 << 30)
+            .checked_sub(roomy.room(roomy_512.draft(), roomy_512.charge()).unwrap())
+            .unwrap();
+
+        let probe_budget = MemoryBudget::fixed(full_512_bytes - 1, Some(64 << 30));
+        let (base_512, _) = plan_banked_with_prices::<AssessmentMemoryCharge>(
+            &base_manifest,
+            &selected,
+            plan_resident(&base_manifest, &selected).unwrap(),
+            Some(PlanForm::Streamed),
+            &probe_budget,
+            &samples,
+        )
+        .unwrap();
+        let base_bank = base_512.draft().load().expert_bank().unwrap();
+        assert!(
+            !base_bank.whole() && base_bank.may_hold_homes(),
+            "tight discrete budget must yield an elastic home-bank (slots={}, max_slots={}, ceiling={})",
+            base_bank.slots,
+            base_bank.max_slots(),
+            base_bank.ceiling
+        );
+
+        let base_prices = samples(base_512.draft());
+        let promoted_probe = promote_prefill(
+            &manifest,
+            &selected,
+            &samples,
+            &base_prices,
+            Some(PlanForm::Streamed),
+            base_512.clone(),
+            &probe_budget,
+            &|_| Ok(()),
+        );
+        let promoted_rows = promoted_probe.draft().policy().limits().max_prefill_rows;
+        assert_eq!(
+            promoted_rows, 576,
+            "probe budget ({full_512_bytes}-1, tier_block={tier_block}) must promote from 512 to 576 when short-context whole-bank fits"
+        );
+        let req_512 = base_512
+            .draft()
+            .short_context_whole_bank_required_bytes(base_512.charge())
+            .unwrap()
+            .expect("base elastic home-bank requirement");
+        let req_promoted = promoted_probe
+            .draft()
+            .short_context_whole_bank_required_bytes(promoted_probe.charge())
+            .unwrap()
+            .expect("promoted elastic home-bank requirement");
+        assert!(
+            req_promoted > req_512,
+            "promoted class ({promoted_rows} rows: {req_promoted} B) must exceed 512-row requirement ({req_512} B)"
+        );
+
+        let mut cand_manifest = manifest.clone();
+        cand_manifest.service.prefill = PrefillAllowance::Explicit(576);
+        let run_promote = |avail: u64| {
+            let budget = MemoryBudget::fixed(avail, Some(64 << 30));
+            let (base, _) = plan_banked_with_prices::<AssessmentMemoryCharge>(
+                &base_manifest,
+                &selected,
+                plan_resident(&base_manifest, &selected).unwrap(),
+                Some(PlanForm::Streamed),
+                &budget,
+                &samples,
+            )
+            .unwrap();
+            let bank = base.draft().load().expert_bank().unwrap();
+            assert!(
+                !bank.whole() && bank.may_hold_homes(),
+                "512-row baseline must remain an elastic home-bank at avail={avail}"
+            );
+            // Verify 576 itself is still admissible at `avail` with identical
+            // short-context whole-bank requirement and strictly better prefill
+            // cost, so refusal at `req_promoted - 1` and `req_promoted - tier_block`
+            // is caused strictly by the V5 promotion gate (not admission or pass drift).
+            let cand_resident = plan_resident(&cand_manifest, &selected).unwrap();
+            let cand_prices = samples(&cand_resident);
+            let cand = cand_resident
+                .streaming::<AssessmentMemoryCharge>(
+                    &cand_manifest.definition,
+                    cand_manifest.model.weight_bound,
+                    &cand_prices,
+                    &budget,
+                )
+                .and_then(|short| short.streamed(&cand_manifest.definition, &cand_prices, &budget))
+                .unwrap_or_else(|e| panic!("576-row candidate must fit mandatory floor at avail={avail}: {e:?}"));
+            assert_eq!(
+                cand.draft().policy().limits().max_prefill_rows,
+                576,
+                "576-row candidate must not step down at avail={avail}"
+            );
+            assert_eq!(
+                cand.draft()
+                    .short_context_whole_bank_required_bytes(cand.charge())
+                    .unwrap(),
+                Some(req_promoted),
+                "recomputed 576-row short-context whole-bank requirement must stay invariant at avail={avail}"
+            );
+            let prices = samples(base.draft());
+            let base_cost = prices
+                .measured()
+                .unwrap()
+                .streamed_prefill_costs(
+                    base.draft(),
+                    &manifest.definition,
+                    base.charge().held_pass.get() as u64,
+                )
+                .unwrap()
+                .measured()
+                .copied()
+                .unwrap();
+            let cand_cost = cand_prices
+                .measured()
+                .unwrap()
+                .streamed_prefill_costs(
+                    cand.draft(),
+                    &cand_manifest.definition,
+                    cand.charge().held_pass.get() as u64,
+                )
+                .unwrap()
+                .measured()
+                .copied()
+                .unwrap();
+            assert!(
+                streamed_prefill_cost_improves(base_cost, cand_cost),
+                "576-row candidate must improve prefill without regressing decode at avail={avail} (base={base_cost:?}, cand={cand_cost:?})"
+            );
+            promote_prefill(
+                &manifest,
+                &selected,
+                &samples,
+                &prices,
+                Some(PlanForm::Streamed),
+                base,
+                &budget,
+                &|_| Ok(()),
+            )
+            .draft()
+            .policy()
+            .limits()
+            .max_prefill_rows
+        };
+
+        // 1. Exact tight-fit control: budget == req_promoted -> ADMITS 576.
+        assert_eq!(
+            run_promote(req_promoted),
+            576,
+            "exact tight fit including 2 * tier_block_bytes must admit promotion to 576"
+        );
+
+        // 2. One-byte-less control: budget == req_promoted - 1 -> REFUSES 576, stays at 512.
+        assert_eq!(
+            run_promote(req_promoted - 1),
+            512,
+            "one byte short of 576-row short-context whole-bank budget + 2 * tier_block_bytes must refuse promotion and stay at 512"
+        );
+
+        // 3. One-block-less control: budget == req_promoted - tier_block -> REFUSES 576, stays at 512.
+        assert_eq!(
+            run_promote(req_promoted - tier_block),
+            512,
+            "one tier_block_bytes short must refuse promotion and stay at 512"
+        );
+    }
+
+    #[test]
+    fn plan_prices_requires_calibrated_device_physics_and_prices_without_missing_launch() {
+        use magnitude_executor::assessment::synthetic;
+        let catalog = seismic::Devices::discover(&[]).unwrap();
+        let release = platform::ReleaseRate::of_machine(None);
+        let selected = platform::select_device(
+            &catalog,
+            magnitude_executor::ExecutionPath::Native,
+            platform::DeviceRequest::Backend(seismic::BackendName::Cpu),
+            &release,
+        )
+        .unwrap();
+        let device = catalog
+            .open(catalog.resolve(selected.info.selector()).unwrap())
+            .unwrap();
+        let definition = magnitude_executor::fixtures::tiny_definition();
+        let model = crate::options::ModelPolicy::default()
+            .resolve(&definition)
+            .unwrap();
+        let manifest = ExecutionManifest::new(
+            magnitude_executor::fixtures::tiny_manifest(&definition),
+            definition.clone(),
+            model,
+            crate::options::standard_service_limits(),
+            magnitude_executor::ExecutionPath::Native,
+            platform::DeviceRequest::Selector(selected.info.selector()),
+            None,
+            None,
+            release,
+        )
+        .unwrap();
+        let resident = plan_resident(&manifest, &selected).unwrap();
+        let measurements = Measurements::Measured {
+            costs: std::sync::Arc::new(synthetic::costs()),
+            records: std::sync::Arc::default(),
+            pending: false,
+            streamed: Priced::Measured(synthetic::streamed_figures()),
+            physics: None,
+        };
+
+        // Without calibrated DevicePhysics, `plan_prices` refuses cleanly as `Unavailable`
+        // rather than smuggling a `QuoteTarget::LegalityOnly` snapshot (`missing_launch = true`).
+        assert!(
+            matches!(plan_prices(&measurements, &resident, None), Priced::Unavailable(_)),
+            "uncalibrated plan_prices must stay Priced::Unavailable"
+        );
+
+        // With verified calibrated `DevicePhysics`, `plan_prices_with_physics` returns
+        // `Priced::Measured(PlanPrices)` using `QuoteTarget::Calibrated` (`missing_launch = false`),
+        // so launch quoting never fails with `MissingServiceRates::LAUNCH`.
+        let Priced::Measured(priced) = plan_prices_with_physics(
+            &measurements,
+            &resident,
+            Some(device.device_physics()),
+            None,
+        ) else {
+            panic!("calibrated DevicePhysics must yield Priced::Measured(PlanPrices)");
+        };
+        let prefill = priced.resident_prefill_costs(&resident, &definition, 1);
+        assert!(
+            !matches!(
+                prefill,
+                Err(PlanError::Unavailable(ref msg)) if msg.contains("launch_overhead_us")
+            ),
+            "calibrated plan prices must never fail with missing launch_overhead_us, got {prefill:?}"
+        );
+        if let Ok(Priced::Measured(cost)) = prefill {
+            assert!(cost.decode_step_s.is_finite() && cost.decode_step_s > 0.0);
+            assert!(cost.prefill_prompt_s.is_finite() && cost.prefill_prompt_s > 0.0);
+        }
+
+        // Swapped physical identity fails closed as `Priced::Unavailable`.
+        let (_, caps, limits, dialect, hierarchy) =
+            seismic::step::assessment::device_spec_from_topology(&selected.info).into_parts();
+        let wrong_spec = seismic::DeviceSpec::try_new(
+            seismic::PhysicalIdentity::Registry(u64::MAX - 1),
+            caps,
+            limits,
+            dialect,
+            hierarchy,
+        )
+        .unwrap();
+        let wrong_physics = std::sync::Arc::new(
+            seismic::DevicePhysics::test_fixture(&wrong_spec, |_| Ok(1.0)).unwrap(),
+        );
+        assert!(
+            matches!(
+                plan_prices_with_physics(&measurements, &resident, Some(&wrong_physics), None),
+                Priced::Unavailable(_)
+            ),
+            "mismatched physical DevicePhysics identity must fail closed as Priced::Unavailable"
+        );
     }
 }
 

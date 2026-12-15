@@ -268,11 +268,13 @@ pub struct StartedJob {
 pub trait MeasuredMachine: Send + Sync + 'static {
     /// What assessment reads of the stored records.
     type Stored: StoredRecords;
+    /// Moved from the room calculation into the worker that receives it.
+    type Reservation: Send + 'static;
     /// What the stored records give assessment now. Blocking; measures nothing.
     fn stored(&self) -> Self::Stored;
     /// Start a measurement job that has `time` from its device's opening to begin points in.
     /// Blocking.
-    fn start(&self, time: Duration) -> anyhow::Result<StartedJob>;
+    fn start(&self, time: Duration, reservation: Option<Self::Reservation>) -> anyhow::Result<StartedJob>;
     /// Release preempted `job`'s attempts of `keys`, so none is counted. Blocking.
     fn release_killed(&self, job: MeasureJob, keys: &[PointKey]) -> anyhow::Result<()>;
     /// Record why `job`'s active attempt of `key` ended (a hang kill or unexpected worker crash)
@@ -283,12 +285,24 @@ pub trait MeasuredMachine: Send + Sync + 'static {
     }
     /// The room a job takes of its device's storage at most, its worker's own bytes among it,
     /// which a job beside an idle resident model claims of it first. Blocking.
-    fn room(&self) -> anyhow::Result<u64>;
+    fn room(&self) -> anyhow::Result<(u64, Self::Reservation)>;
+}
+
+/// GPU assessment has no device lease to release when it discovers
+/// an unpriced CPU form. Signal the normal measurement queue directly.
+pub(crate) fn watch_site_requests(setup: &mut AssessmentSetup, device: &DeviceLock) {
+    if let Measurements::Measured { streamed, .. } = &mut setup.measurements {
+        if let magnitude_executor::assessment::Priced::Measured(figures) = streamed {
+            let signal = device.clone();
+            figures.on_site_request(move || signal.requested());
+        }
+    }
 }
 
 /// This service's machine: the assessment structure and the job it runs in an inference worker
 /// process.
 pub struct ServiceMachine {
+    device: DeviceLock,
     pub structure: Arc<AssessmentStructure>,
     pub launcher: WorkerLauncher,
     /// The paths the service discovered with, which the job discovers with.
@@ -305,6 +319,7 @@ impl ServiceMachine {
     /// with.
     pub fn new(
         structure: Arc<AssessmentStructure>,
+        device: DeviceLock,
         launcher: WorkerLauncher,
         served: Vec<std::path::PathBuf>,
         kernels: std::path::PathBuf,
@@ -312,6 +327,7 @@ impl ServiceMachine {
     ) -> Self {
         Self {
             structure,
+            device,
             launcher,
             served,
             kernels,
@@ -333,21 +349,26 @@ fn next_job() -> MeasureJob {
 
 impl MeasuredMachine for ServiceMachine {
     type Stored = AssessmentSetup;
+    type Reservation = (seismic::ExecutorSelector, magnitude_executor::assessment::Outstanding);
 
     fn stored(&self) -> AssessmentSetup {
-        self.structure.stored(&self.kernels, &self.storage)
+        let mut setup = self.structure.stored(&self.kernels, &self.storage);
+        watch_site_requests(&mut setup, &self.device);
+        setup
     }
 
-    fn start(&self, time: Duration) -> anyhow::Result<StartedJob> {
+    fn start(&self, time: Duration, reservation: Option<Self::Reservation>) -> anyhow::Result<StartedJob> {
         let job = next_job();
-        let target = self
-            .structure
-            .next_measurement_device(&self.kernels, &self.storage);
+        let (executor, reserved) = match reservation {
+            Some((executor, work)) => (executor, Some(work)),
+            None => (self.structure.next_measurement_device(&self.kernels, &self.storage).info.selector(), None),
+        };
         let request = MeasureRequest {
+            reserved,
             paths: self.served.clone(),
             kernels: self.kernels.clone(),
             storage: self.storage.clone(),
-            executor: target.info.selector(),
+            executor,
             job,
             time,
         };
@@ -388,12 +409,9 @@ impl MeasuredMachine for ServiceMachine {
         Ok(())
     }
 
-    fn room(&self) -> anyhow::Result<u64> {
-        let target = self
-            .structure
-            .next_measurement_device(&self.kernels, &self.storage);
+    fn room(&self) -> anyhow::Result<(u64, Self::Reservation)> {
         self.structure
-            .measurement_room_for(target)
+            .reserve_measurement(&self.kernels, &self.storage)
             .map_err(anyhow::Error::msg)
     }
 }
@@ -452,7 +470,9 @@ pub fn start<M: MeasuredMachine>(
     let (status, receiver) = watch::channel(MeasurementStatus::stored(stored));
     let owner = magnitude_service_utils::owner::spawn(
         "the measurement job",
-        run(machine, device, settled, shutdown, status),
+        // Subscribe before the owner is spawned. A request can arrive
+        // as soon as start returns, before the first task poll.
+        run(machine, device.changes(), device.requests(), device, settled, shutdown, status),
     );
     (receiver, owner)
 }
@@ -484,6 +504,8 @@ async fn read_stored<M: MeasuredMachine>(machine: &Arc<M>) -> M::Stored {
 /// service's life, so the backoff is this process's and a changed identity is the next process's discovery, starting anew.
 async fn run<M: MeasuredMachine>(
     machine: Arc<M>,
+    mut changes: crate::device_lock::DeviceChanges,
+    mut requests: Requested,
     device: DeviceLock,
     mut settled: watch::Receiver<bool>,
     mut shutdown: watch::Receiver<bool>,
@@ -492,8 +514,6 @@ async fn run<M: MeasuredMachine>(
     // A streamed load stores its point requests while it holds the device:
     // what it stored is read again once the device changes, as the job's records are after each
     // job, and requests it left run jobs again.
-    let mut changes = device.changes();
-    let mut requests = device.requests();
     let mut backoff = FIRST_RETRY;
     // What is stored, as the jobs read it: what is published may be unavailable instead
     // (`published`), and intermediate `Refining` updates are coalesced until `Settled`.
@@ -521,9 +541,9 @@ async fn run<M: MeasuredMachine>(
             // first; a model that cannot leaves the job to wait for it to change. The hold's end
             // releases the room (`DeviceJob`'s drop).
             let beside = held.beside().cloned();
-            if let Some(resident) = &beside {
+            let reservation = if let Some(resident) = &beside {
                 match make_room(&machine, resident.as_ref(), &mut held, &mut shutdown).await {
-                    Room::Made => {}
+                    Room::Made(reservation) => Some(reservation),
                     Room::Preempted => continue,
                     Room::Shutdown => {
                         drop(held);
@@ -549,7 +569,7 @@ async fn run<M: MeasuredMachine>(
                         continue;
                     }
                 }
-            }
+            } else { None };
             // A job refining measured costs leaves them measured, whatever becomes of it.
             let measured = status.borrow().measurements.stage() != Stage::Unmeasured;
             if !measured {
@@ -562,7 +582,7 @@ async fn run<M: MeasuredMachine>(
             let started = tokio::time::Instant::now();
             requests.mark_seen();
             let mut last_published: Option<(MeasurementProgress, tokio::time::Instant)> = None;
-            let (end, released, failed_attempt) = run_job(&machine, held, &mut shutdown, |progress| {
+            let (end, released, failed_attempt) = run_job(&machine, reservation, held, &mut shutdown, |progress| {
                 if measured {
                     return;
                 }
@@ -813,8 +833,8 @@ enum JobOutcome {
 }
 
 /// How making a measurement job's room beside an idle resident model ended.
-enum Room {
-    Made,
+enum Room<T> {
+    Made(T),
     /// The job was preempted first.
     Preempted,
     /// The service is shutting down.
@@ -849,18 +869,18 @@ async fn make_room<M: MeasuredMachine>(
     resident: &dyn ResidentRoom,
     job: &mut DeviceJob,
     shutdown: &mut watch::Receiver<bool>,
-) -> Room {
+) -> Room<M::Reservation> {
     let room = {
         let machine = Arc::clone(machine);
         magnitude_service_utils::blocking::run(move || machine.room()).await
     };
-    let bytes = match room {
+    let (bytes, reservation) = match room {
         Ok(bytes) => bytes,
         Err(error) => return Room::Unsized(format!("{error:#}")),
     };
     tokio::select! {
         answer = resident.claim(bytes) => match answer {
-            Ok(RoomAnswer::Made) => Room::Made,
+            Ok(RoomAnswer::Made) => Room::Made(reservation),
             Ok(RoomAnswer::Refused(refusal)) => Room::Unmade(Unmade::Refused(refusal)),
             Ok(RoomAnswer::Released) => unreachable!("the job's room is released only by the end of its hold"),
             Err(error) => Room::Unmade(Unmade::Unanswered(error)),
@@ -912,6 +932,7 @@ type FailedAttempt = (MeasureJob, PointKey, String);
 /// active point's failure diagnostic is returned to record on the attempt marker.
 async fn run_job<M: MeasuredMachine>(
     machine: &Arc<M>,
+    reservation: Option<M::Reservation>,
     mut exclusive: DeviceJob,
     shutdown: &mut watch::Receiver<bool>,
     mut on_progress: impl FnMut(MeasurementProgress),
@@ -930,7 +951,7 @@ async fn run_job<M: MeasuredMachine>(
     let time = job_time();
     let started = {
         let machine = Arc::clone(machine);
-        magnitude_service_utils::blocking::run(move || machine.start(time)).await
+        magnitude_service_utils::blocking::run(move || machine.start(time, reservation)).await
     };
     let StartedJob {
         job,
@@ -1215,6 +1236,7 @@ mod tests {
         started: AtomicUsize,
         /// The time each job was given.
         given: Mutex<Vec<Duration>>,
+        reservations: Mutex<Vec<Option<u64>>>,
         /// Every killed job's released attempts.
         released: Mutex<Vec<(MeasureJob, Vec<PointKey>)>>,
         /// Every hung or crashed job's recorded failure diagnostic.
@@ -1233,6 +1255,7 @@ mod tests {
                 reads: Mutex::new(reads.into()),
                 started: AtomicUsize::new(0),
                 given: Mutex::new(Vec::new()),
+                reservations: Mutex::new(Vec::new()),
                 released: Mutex::new(Vec::new()),
                 recorded_failures: Mutex::new(Vec::new()),
                 refusals: AtomicUsize::new(0),
@@ -1283,6 +1306,7 @@ mod tests {
 
     impl MeasuredMachine for ScriptedMachine {
         type Stored = Scripted;
+        type Reservation = u64;
 
         fn stored(&self) -> Scripted {
             if let Some(read) = self.reads.lock().unwrap().pop_front() {
@@ -1291,7 +1315,8 @@ mod tests {
             *self.stored.lock().unwrap()
         }
 
-        fn start(&self, time: Duration) -> anyhow::Result<StartedJob> {
+        fn start(&self, time: Duration, reservation: Option<Self::Reservation>) -> anyhow::Result<StartedJob> {
+            self.reservations.lock().unwrap().push(reservation);
             self.started.fetch_add(1, Ordering::SeqCst);
             self.log.lock().unwrap().push("start".into());
             self.given.lock().unwrap().push(time);
@@ -1316,8 +1341,8 @@ mod tests {
             Ok(())
         }
 
-        fn room(&self) -> anyhow::Result<u64> {
-            Ok(SCRATCH)
+        fn room(&self) -> anyhow::Result<(u64, Self::Reservation)> {
+            Ok((SCRATCH, SCRATCH))
         }
     }
 
@@ -1520,7 +1545,7 @@ mod tests {
     /// counts: it failed, and the next job follows on the failures' backoff.
     #[tokio::test(start_paused = true)]
     async fn a_job_that_hangs_after_storing_keeps_its_records_and_fails() {
-        let record = Record::Measured(seismic::measure::Timing { median: 1e-3, interval: None, samples: 1 });
+        let record = Record::Measured(seismic::measure::Timing { median: 1e-3, interval: None, samples: 1 }.into());
         let (hung, _, _hung) = job(vec![
             JobFrame::Attempting(key("probe")),
             JobFrame::Recorded(key("probe"), record),
@@ -1619,7 +1644,7 @@ mod tests {
             median: 1e-3,
             interval: None,
             samples: 1,
-        });
+        }.into());
         let (reported, _, _open) = job(vec![
             JobFrame::Recorded(key("probe"), record),
             JobFrame::Finished(Ok(Vec::new())),
@@ -1637,6 +1662,7 @@ mod tests {
             machine.log(),
             [format!("claim {SCRATCH}"), "start".into(), "release".into(), "reprice".into()]
         );
+        assert_eq!(*machine.reservations.lock().unwrap(), [Some(SCRATCH)]);
         assert!(device.try_job().is_none(), "the resident model still shares the device");
     }
 
@@ -1650,7 +1676,7 @@ mod tests {
             median: 1e-3,
             interval: None,
             samples: 1,
-        });
+        }.into());
         let (running, retired, _open) = job(vec![
             JobFrame::Attempting(key("probe")),
             JobFrame::Recorded(key("probe"), record),
@@ -1812,7 +1838,7 @@ mod tests {
             median: 1e-3,
             interval: None,
             samples: 1,
-        });
+        }.into());
         let (failing, _, _failing) = job(vec![JobFrame::Finished(Ok(Vec::new()))]);
         let (refining, _, _refining) = job(vec![
             JobFrame::Recorded(key("deep"), record),
@@ -1869,7 +1895,7 @@ mod tests {
     /// published unavailable.
     #[tokio::test(start_paused = true)]
     async fn a_slow_opening_within_its_limit_is_waited_for() {
-        let record = Record::Measured(seismic::measure::Timing { median: 1e-3, interval: None, samples: 1 });
+        let record = Record::Measured(seismic::measure::Timing { median: 1e-3, interval: None, samples: 1 }.into());
         let (slow, retired, frames) = unopened(Vec::new());
         let machine = ScriptedMachine::new(vec![slow], vec![COMPLETE]);
         let status = start(machine.clone(), PENDING, DeviceLock::default(), settled(), unstopped()).0;
@@ -1912,7 +1938,7 @@ mod tests {
     async fn a_device_that_could_not_be_opened_is_measured_once_it_opens() {
         let failure = || unopened(vec![JobFrame::Finished(Ok(vec![MeasureFailure::Machine { reason: "no device".into() }]))]);
         let ((first, _, _a), (second, _, _b)) = (failure(), failure());
-        let record = Record::Measured(seismic::measure::Timing { median: 1e-3, interval: None, samples: 1 });
+        let record = Record::Measured(seismic::measure::Timing { median: 1e-3, interval: None, samples: 1 }.into());
         let (third, _, _c) = job(vec![JobFrame::Recorded(key("probe"), record), JobFrame::Finished(Ok(Vec::new()))]);
         let machine = ScriptedMachine::new(vec![first, second, third], vec![PENDING, PENDING, COMPLETE]);
         let mut status = start(machine.clone(), PENDING, DeviceLock::default(), settled(), unstopped()).0;
@@ -1938,7 +1964,7 @@ mod tests {
     async fn a_busy_device_is_retried_and_never_published_unavailable() {
         let busy = || unopened(vec![JobFrame::Finished(Ok(vec![MeasureFailure::Busy { reason: "out of memory".into() }]))]);
         let ((first, _, _a), (second, _, _b)) = (busy(), busy());
-        let record = Record::Measured(seismic::measure::Timing { median: 1e-3, interval: None, samples: 1 });
+        let record = Record::Measured(seismic::measure::Timing { median: 1e-3, interval: None, samples: 1 }.into());
         let (third, _, _c) = job(vec![JobFrame::Recorded(key("probe"), record), JobFrame::Finished(Ok(Vec::new()))]);
         let machine = ScriptedMachine::new(vec![first, second, third], vec![PENDING, PENDING, COMPLETE]);
         let began = tokio::time::Instant::now();
@@ -1950,6 +1976,20 @@ mod tests {
         assert_eq!(machine.started.load(Ordering::SeqCst), 3);
         let elapsed = began.elapsed();
         assert!(elapsed >= FIRST_RETRY * 3 && elapsed < LAST_RETRY, "retried on the failures' backoff: {elapsed:?}");
+    }
+
+    /// Assessment can request a CPU form on the same synchronous turn
+    /// that starts the measurement owner, without taking a device lease.
+    #[tokio::test(start_paused = true)]
+    async fn first_site_request_before_owner_poll_is_observed() {
+        let (finished, _, _sender) = job(vec![JobFrame::Finished(Ok(Vec::new()))]);
+        let machine = ScriptedMachine::new(vec![finished], vec![REFINING, COMPLETE]);
+        let device = DeviceLock::default();
+        let mut status = start(machine.clone(), COMPLETE, device.clone(), settled(), unstopped()).0;
+        device.requested();
+        status.changed().await.unwrap();
+        assert_eq!(machine.started.load(Ordering::SeqCst), 1);
+        assert_eq!(status.borrow().measurements, COMPLETE);
     }
 
     /// Measurements stored at start leave nothing to measure.
@@ -2262,7 +2302,7 @@ mod tests {
             median: 1e-3,
             interval: None,
             samples: 1,
-        });
+        }.into());
         let (second, _, _b) = job(vec![
             JobFrame::Recorded(key("probe"), record),
             JobFrame::Finished(Ok(Vec::new())),
@@ -2356,6 +2396,7 @@ mod tests {
 
         impl MeasuredMachine for VersionedMachine {
             type Stored = VersionedStored;
+            type Reservation = u64;
 
             fn stored(&self) -> VersionedStored {
                 if let Some(read) = self.reads.lock().unwrap().pop_front() {
@@ -2364,7 +2405,7 @@ mod tests {
                 *self.stored.lock().unwrap()
             }
 
-            fn start(&self, _time: Duration) -> anyhow::Result<StartedJob> {
+            fn start(&self, _time: Duration, _reservation: Option<Self::Reservation>) -> anyhow::Result<StartedJob> {
                 self.started.fetch_add(1, Ordering::SeqCst);
                 let mut jobs = self.jobs.lock().unwrap();
                 anyhow::ensure!(!jobs.is_empty(), "no job is scripted");
@@ -2375,8 +2416,8 @@ mod tests {
                 Ok(())
             }
 
-            fn room(&self) -> anyhow::Result<u64> {
-                Ok(SCRATCH)
+            fn room(&self) -> anyhow::Result<(u64, Self::Reservation)> {
+                Ok((SCRATCH, SCRATCH))
             }
         }
 
@@ -2385,7 +2426,7 @@ mod tests {
                 median: 1e-3,
                 interval: None,
                 samples: 3,
-            })
+            }.into())
         };
         let (j1, _, _s1) = job(vec![
             JobFrame::Recorded(key("required"), record()),

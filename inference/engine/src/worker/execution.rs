@@ -17,8 +17,8 @@ use magnitude_scheduler::{
     owner::{AdmissionError, Owner, Ran, Status},
     prefix_cache::{CachePoint, PrefixCache, PrefixCacheCapacity, PrefixPath, PrefixRetention},
     protocol::{
-        AdmitRequest, RequestSnapshot, RoomAnswer, RoomGrant, RoomRefusal, WorkerCommand,
-        WorkerReply,
+        AdmitRequest, HotReloadError, HotReloadReceipt, RequestSnapshot, RoomAnswer, RoomGrant, RoomRefusal,
+        WorkerCommand, WorkerReply,
     },
     publication::{
         CapacityResource, ModelUnloadCause, PublicationQueue, PublicationSender, PublishError,
@@ -228,6 +228,16 @@ impl<F: ProgramFamily> Driven for ExecutionOwner<F> {
                 }
                 Ok(WorkerReply::Acknowledged)
             }
+            WorkerCommand::HotReloadRowClass { row_class, demand } => match &self.execution {
+                Execution::Serving(owner) => Ok(WorkerReply::HotReloaded(
+                    owner.hot_reload_row_class(row_class, demand),
+                )),
+                Execution::Draining(_, cause, _) | Execution::Stopped { cause, .. } => {
+                    Ok(WorkerReply::HotReloaded(Err(HotReloadError::Unsupported {
+                        reason: format!("execution is not serving ({cause})"),
+                    })))
+                }
+            },
         }
     }
 
@@ -276,6 +286,12 @@ impl<F: ProgramFamily> Driven for ExecutionOwner<F> {
         loop {
             match self.take() {
                 Execution::Serving(owner) => match owner.run(now) {
+                    Ok((owner, Ran { unload: true, in_flight: false, .. })) => {
+                        self.execution = Execution::Stopped {
+                            cause: UnloadCause::MemoryPressure,
+                            ended: Some(owner),
+                        }
+                    }
                     Ok((owner, Ran { unload: true, .. })) => {
                         self.execution = Execution::Draining(owner, UnloadCause::MemoryPressure, Instant::now())
                     }
@@ -577,6 +593,13 @@ impl ShardedOutputBuffer {
             None
         }
     }
+
+    /// Take any deferred completion during shutdown/close, discarding any
+    /// still-unpublished chunks (matching `Owner::terminalize_all`).
+    fn take_pending_finish_discarding_output(&mut self) -> Option<(FinishReason, RequestTimings)> {
+        self.pending.clear();
+        self.pending_finish.take()
+    }
 }
 
 struct ShardedRequest {
@@ -594,6 +617,8 @@ struct ShardedRequest {
     first_token_at: Option<Instant>,
     retain: bool,
     source: Option<u64>,
+    /// Prefix cache entry IDs retained by this request (invalidated on failure).
+    retained: Vec<u64>,
     branches: Vec<usize>,
     user_branch: Option<usize>,
     prompt_boundary_retained: bool,
@@ -613,6 +638,7 @@ struct ShardedPrefixPlan {
 /// entries from `prefix_cache` and/or invoking `reclaim_under_pressure()`.
 fn is_sharded_state_pressure_error(err: &str) -> bool {
     magnitude_executor::mesh::sharded::streamed_reclaim_need_for_error(err).is_some()
+        || err.contains("CapacityError {")
         || err.contains("mesh KV provision:")
         || err.contains("mesh tail relocation provision:")
         || err.contains("recurrent banks have live claims")
@@ -630,8 +656,13 @@ fn classify_sharded_request_error(err: String) -> RequestError {
     if is_sharded_state_pressure_error(&err) {
         let required =
             magnitude_executor::mesh::sharded::extract_refused_allocation_bytes(&err).unwrap_or(0);
+        let resource = if err.contains("HostStaging") {
+            ResourceKind::HostStaging
+        } else {
+            ResourceKind::DeviceMemory
+        };
         RequestError::Capacity(ServiceCapacityError {
-            resource: CapacityResource::Execution(ResourceKind::DeviceMemory),
+            resource: CapacityResource::Execution(resource),
             required,
             available: 0,
         })
@@ -740,7 +771,8 @@ fn admit_sharded_prefix(
 
     let prompt_boundary = generation.prompt().len().saturating_sub(1);
     if retain {
-        cache_points.retain(|&point| point > resumed_pos && point < prompt_boundary);
+        let minimum = prefix_cache.thresholds().min_prefix_hit();
+        cache_points.retain(|&point| point >= minimum && point > resumed_pos && point < prompt_boundary);
         cache_points.sort_unstable();
         cache_points.dedup();
     } else {
@@ -804,14 +836,14 @@ fn retain_sharded_checkpoint(
     point: CachePoint,
     held: impl FnOnce(&PrefixCache<MeshCheckpoint>) -> BTreeSet<u64>,
     occupied_bytes: impl Fn() -> u64,
-) -> Result<usize, String> {
+) -> Result<(Option<u64>, usize), String> {
     let position = seq.position();
     if position != generation.resident_position() {
         return Err("cached mesh prefix state differs from its generation position".into());
     }
     let path = PrefixPath::of(generation);
-    if position < prefix_cache.thresholds().min_prefix_hit || !path.exact_boundary(position) {
-        return Ok(0);
+    if position < prefix_cache.thresholds().min_prefix_hit() || !path.exact_boundary(position) {
+        return Ok((None, 0));
     }
     let outcome = prefix_cache.retain(
         path,
@@ -826,7 +858,7 @@ fn retain_sharded_checkpoint(
     } else {
         0
     };
-    Ok(evicted)
+    Ok((outcome.id(), evicted))
 }
 
 /// Release physical sequence state and signal request retirement to the
@@ -1193,6 +1225,13 @@ pub(crate) fn select_token_from_spec_owned(
 /// Execution surface driven by [`ShardedExecutionOwner`]. Implemented on
 /// [`ShardedMeshExecutor`] and thin test wrappers simulating executor faults.
 pub(crate) trait ShardedExecutorOps {
+    fn hot_reload_row_class(
+        &mut self,
+        _row_class: magnitude_executor::programs::RowClass,
+        _demand: magnitude_executor::Demand,
+    ) -> Result<HotReloadReceipt, HotReloadError> {
+        Err(HotReloadError::Unsupported { reason: "executor has no target program".into() })
+    }
     fn is_quarantined(&self) -> bool;
     fn hidden(&self) -> u64;
     fn supports_vision(&self) -> bool;
@@ -1289,6 +1328,16 @@ pub(crate) trait ShardedExecutorOps {
 }
 
 impl ShardedExecutorOps for ShardedMeshExecutor {
+    fn hot_reload_row_class(
+        &mut self,
+        row_class: magnitude_executor::programs::RowClass,
+        demand: magnitude_executor::Demand,
+    ) -> Result<HotReloadReceipt, HotReloadError> {
+        ShardedMeshExecutor::hot_reload_row_class(self, row_class, demand)
+            .map(HotReloadReceipt::from)
+            .map_err(HotReloadError::from)
+    }
+
     fn is_quarantined(&self) -> bool {
         ShardedMeshExecutor::is_quarantined(self)
     }
@@ -1623,23 +1672,36 @@ impl<E: ShardedExecutorOps> ShardedExecutionOwner<E> {
             .collect()
     }
 
-    fn retain_request_checkpoint(&mut self, req: &ShardedRequest, point: CachePoint) {
+    fn invalidate_request_prefixes(&mut self, req: &mut ShardedRequest) {
+        let source = req.source.take();
+        let retained = std::mem::take(&mut req.retained);
+        req.branches.clear();
+        for entry_id in source.into_iter().chain(retained) {
+            self.prefix_cache.invalidate(entry_id);
+        }
+    }
+
+    fn retain_request_checkpoint(
+        &mut self,
+        req: &mut ShardedRequest,
+        point: CachePoint,
+    ) -> Result<usize, String> {
         if !req.retain {
-            return;
+            return Ok(0);
         }
         let Some(seq) = req.seq.as_ref() else {
-            return;
+            return Ok(0);
         };
         let Some(executor) = self.executor.as_mut() else {
-            return;
+            return Ok(0);
         };
         // Drafter-enabled executors require matching `head_seq` checkpoints;
         // never retain `MethodCheckpoint::Plain` into `prefix_cache`.
         if executor.supports_drafter() {
-            return;
+            return Ok(0);
         }
         let active = &self.active;
-        let evicted = {
+        let (entry_id, evicted) = {
             let occupied = || executor.mesh_state_occupied_bytes();
             retain_sharded_checkpoint(
                 &mut self.prefix_cache,
@@ -1648,12 +1710,56 @@ impl<E: ShardedExecutorOps> ShardedExecutionOwner<E> {
                 point,
                 |cache| Self::held_entries_with(cache, active, Some(req)),
                 occupied,
-            )
-            .unwrap_or(0)
+            )?
         };
+        if let Some(id) = entry_id {
+            if !req.retained.contains(&id) {
+                req.retained.push(id);
+            }
+        }
         if evicted > 0 {
             executor.reclaim_state_pools();
         }
+        Ok(evicted)
+    }
+
+    /// Unified stop/withdrawal checkpoint retention policy shared with
+    /// `Owner` (`P = 1`): retain `CachePoint::Terminal` ONLY where
+    /// `resumes_from_stop` approves (at or past `min_prefix_hit`, on an exact
+    /// input boundary outside indivisible media spans, and with a method
+    /// checkpoint accounting for `position`). On any position/cache desync,
+    /// invalidate `req`'s source and retained entries rather than swallowing it.
+    fn retain_stopped_checkpoint(&mut self, req: &mut ShardedRequest) {
+        if !req.retain || req.seq.is_none() {
+            return;
+        }
+        let position = req.generation.resident_position();
+        let resumable = req.generation.method_checkpoint().is_ok_and(|method| {
+            magnitude_scheduler::owner::resumes_from_stop(
+                self.prefix_cache.thresholds(),
+                req.generation.layout(),
+                position,
+                &method,
+            )
+        });
+        if !resumable {
+            return;
+        }
+        if let Err(err) = self.retain_request_checkpoint(req, CachePoint::Terminal) {
+            tracing::error!(
+                request = ?req.id,
+                error = %err,
+                "sharded stopped checkpoint retention desynced; invalidating request prefixes"
+            );
+            self.invalidate_request_prefixes(req);
+        }
+    }
+
+    /// Withdraw/cancel `req`: apply the unified stop-checkpoint policy and
+    /// retire its physical state and session handle.
+    fn withdraw_request(&mut self, mut req: Box<ShardedRequest>) {
+        self.retain_stopped_checkpoint(&mut req);
+        retire_request(&mut req.seq, &mut req.head_seq, &mut req.retirement);
     }
 
     fn flush_all_pending(&mut self) {
@@ -1665,8 +1771,7 @@ impl<E: ShardedExecutorOps> ShardedExecutionOwner<E> {
             if !req.output.is_empty() {
                 match req.output.flush(&mut req.sender) {
                     FlushOutcome::Closed => {
-                        self.retain_request_checkpoint(&req, CachePoint::Terminal);
-                        retire_request(&mut req.seq, &mut req.head_seq, &mut req.retirement);
+                        self.withdraw_request(req);
                         continue;
                     }
                     FlushOutcome::Full | FlushOutcome::Drained => {}
@@ -1735,11 +1840,16 @@ impl<E: ShardedExecutorOps> ShardedExecutionOwner<E> {
         mut req: Box<ShardedRequest>,
         err: String,
     ) -> Result<Reread, UnloadCause> {
+        self.invalidate_request_prefixes(&mut req);
         if self.is_executor_quarantined() {
             return Err(self.quarantine_unload(Some(req), err));
         }
         req.sender.fail(classify_sharded_request_error(err));
         retire_request(&mut req.seq, &mut req.head_seq, &mut req.retirement);
+        self.after_request_retirement()
+    }
+
+    fn after_request_retirement(&mut self) -> Result<Reread, UnloadCause> {
         if self.active.is_empty() && self.prefix_cache.len() == 0 {
             if let Some(executor) = self.executor.as_mut() {
                 executor.reclaim_state_pools();
@@ -1760,6 +1870,7 @@ impl<E: ShardedExecutorOps> ShardedExecutionOwner<E> {
         prefix_cache: &mut PrefixCache<MeshCheckpoint>,
         active: &VecDeque<Box<ShardedRequest>>,
         req_id: RequestId,
+        sender: &mut PublicationSender,
         started: StartedRound,
         seq: MeshSequenceState,
         tokens_i32: &[i32],
@@ -1774,7 +1885,10 @@ impl<E: ShardedExecutorOps> ShardedExecutionOwner<E> {
         selects: &[SelectSpec],
         launch_work: magnitude_executor::LaunchWork,
         req_held_ids: &BTreeSet<u64>,
-    ) -> Result<(MeshSequenceState, Generation, MethodEffects), (Generation, String)> {
+    ) -> Result<
+        Result<(MeshSequenceState, Generation, MethodEffects), (MeshSequenceState, Generation)>,
+        (Generation, String),
+    > {
         let verify_res = {
             let mut cur_seq = seq;
             let mut pressure_reclaims = 0usize;
@@ -1877,12 +1991,18 @@ impl<E: ShardedExecutorOps> ShardedExecutionOwner<E> {
             }
         };
         let accepted_rows = transition.decision().accepted_rows;
-        let seq_after = match executor.commit_verify(advance, accepted_rows) {
-            Ok(s) => s,
-            Err(err) => return Err((started.abandon(), err)),
+        // This worker exclusively owns the request and the prepared
+        // transition. Only receiver withdrawal can race the physical commit.
+        let seq_after = match sender.commit_if_open(advance, |a| executor.commit_verify(a, accepted_rows)) {
+            Ok(Ok(s)) => s,
+            Ok(Err(err)) => return Err((started.abandon(), err)),
+            Err(uncommitted) => {
+                let seq_back = executor.abort_verify(uncommitted);
+                return Ok(Err((seq_back, started.abandon())));
+            }
         };
         let (generation, effects) = started.commit(transition);
-        Ok((seq_after, generation, effects))
+        Ok(Ok((seq_after, generation, effects)))
     }
 
     #[inline(never)]
@@ -2042,12 +2162,18 @@ impl<E: ShardedExecutorOps> ShardedExecutionOwner<E> {
                 } else {
                     CachePoint::Branch
                 };
-                self.retain_request_checkpoint(&req, point);
+                if let Err(err) = self.retain_request_checkpoint(&mut req, point) {
+                    return self.fail_active_request(req, err);
+                }
             }
             if !req.prompt_boundary_retained
                 && req.generation.prompt().len().checked_sub(1) == Some(resident)
             {
-                self.retain_request_checkpoint(&req, CachePoint::PromptBoundary);
+                if let Err(err) =
+                    self.retain_request_checkpoint(&mut req, CachePoint::PromptBoundary)
+                {
+                    return self.fail_active_request(req, err);
+                }
                 req.prompt_boundary_retained = true;
             }
         }
@@ -2063,20 +2189,16 @@ impl<E: ShardedExecutorOps> ShardedExecutionOwner<E> {
 
         let flush_status = req.output.flush(&mut req.sender);
         if flush_status == FlushOutcome::Closed {
-            self.retain_request_checkpoint(&req, CachePoint::Terminal);
-            retire_request(&mut req.seq, &mut req.head_seq, &mut req.retirement);
-            if self.has_runnable_request() {
-                self.wakes.completion().complete();
-                return Ok(Reread::Settled);
-            }
-            self.maybe_poll_streamed_banks();
-            return Ok(self.bank_reread());
+            self.withdraw_request(req);
+            return self.after_request_retirement();
         }
 
         if let Some(finish) = req.generation.finish_reason() {
             let timings = sharded_request_timings(&req);
             // Retain terminal prefix checkpoint BEFORE dropping `req.seq`.
-            self.retain_request_checkpoint(&req, CachePoint::Terminal);
+            if let Err(err) = self.retain_request_checkpoint(&mut req, CachePoint::Terminal) {
+                return self.fail_active_request(req, err);
+            }
             drop(req.head_seq.take());
             drop(req.seq.take());
             req.output.set_finish(finish, timings);
@@ -2198,7 +2320,7 @@ impl<E: ShardedExecutorOps> Driven for ShardedExecutionOwner<E> {
                             return Ok(WorkerReply::AdmissionRefused(unloaded(&cause)));
                         }
                         return Ok(WorkerReply::AdmissionRefused(AdmissionError::Refused(
-                            RequestError::Input(err),
+                            classify_sharded_request_error(err),
                         )));
                     }
                 };
@@ -2217,15 +2339,17 @@ impl<E: ShardedExecutorOps> Driven for ShardedExecutionOwner<E> {
                                 return Ok(WorkerReply::AdmissionRefused(unloaded(&cause)));
                             }
                             return Ok(WorkerReply::AdmissionRefused(AdmissionError::Refused(
-                                RequestError::Input(err),
+                                classify_sharded_request_error(err),
                             )));
                         }
                     }
                 } else {
                     None
                 };
-                let request = RequestId(self.next_request_id);
-                self.next_request_id = self.next_request_id.wrapping_add(1).max(1);
+                let request = magnitude_executor::memory::next_serving_request_id(
+                    &mut self.next_request_id,
+                )
+                .ok_or_else(|| "serving RequestId space exhausted before WARMUP_REQUEST_ID".to_owned())?;
                 let wake_sink = Arc::clone(&self.wakes);
                 let (sender, receiver) = PublicationQueue::bounded(
                     output_capacity.max(1),
@@ -2255,6 +2379,7 @@ impl<E: ShardedExecutorOps> Driven for ShardedExecutionOwner<E> {
                     first_token_at: None,
                     retain: plan.retain,
                     source: plan.source,
+                    retained: Vec::new(),
                     branches: plan.branches,
                     user_branch: plan.user_branch,
                     prompt_boundary_retained: plan.prompt_boundary_retained,
@@ -2266,8 +2391,9 @@ impl<E: ShardedExecutorOps> Driven for ShardedExecutionOwner<E> {
                 if let Some(pos) = self.active.iter().position(|r| r.id == request) {
                     if let Some(mut req) = self.active.remove(pos) {
                         let timings = sharded_request_timings(&req);
-                        // Retain terminal checkpoint BEFORE dropping `seq`.
-                        self.retain_request_checkpoint(&req, CachePoint::Terminal);
+                        // Retain stopped checkpoint under shared `resumes_from_stop` rules
+                        // BEFORE dropping `seq`.
+                        self.retain_stopped_checkpoint(&mut req);
                         drop(req.head_seq.take());
                         drop(req.seq.take());
                         match req.output.flush(&mut req.sender) {
@@ -2383,31 +2509,30 @@ impl<E: ShardedExecutorOps> Driven for ShardedExecutionOwner<E> {
             WorkerCommand::AttachMeasurementProcess { .. } => Ok(WorkerReply::Acknowledged),
             WorkerCommand::Reprice => {
                 if let Some(executor) = self.executor.as_ref() {
+                    // Load and validate every rank's measures before applying any
+                    // rank so partial/pending pricing fails fast without skewing
+                    // ranks (matching single-device fail-fast semantics).
+                    let mut loaded = Vec::with_capacity(self.pricings.len());
                     for (rank, pricing) in self.pricings.iter().enumerate() {
                         let Some(pricing) = pricing.as_ref() else {
                             continue;
                         };
-                        match crate::execution::load_measures(pricing) {
-                            Ok(measures) => {
-                                if let Err(err) = executor.apply_rank_measures(rank, &measures) {
-                                    tracing::warn!(
-                                        rank,
-                                        error = %err,
-                                        "sharded rank bank reprice application failed"
-                                    );
-                                }
-                            }
-                            Err(err) => {
-                                tracing::warn!(
-                                    rank,
-                                    error = %err,
-                                    "sharded rank bank reprice load_measures failed"
-                                );
-                            }
-                        }
+                        loaded.push((rank, crate::execution::load_measures(pricing)?));
+                    }
+                    for (rank, measures) in &loaded {
+                        executor.apply_rank_measures(*rank, measures)?;
                     }
                 }
                 Ok(WorkerReply::Acknowledged)
+            }
+            WorkerCommand::HotReloadRowClass { row_class, demand } => {
+                let result = match self.executor.as_mut() {
+                    Some(executor) => executor.hot_reload_row_class(row_class, demand),
+                    None => Err(HotReloadError::Unsupported {
+                        reason: "sharded execution is not serving".into(),
+                    }),
+                };
+                Ok(WorkerReply::HotReloaded(result))
             }
         }
     }
@@ -2442,9 +2567,8 @@ impl<E: ShardedExecutorOps> Driven for ShardedExecutionOwner<E> {
                     match wake.kind() {
                         magnitude_scheduler::publication::PublicationWakeKind::Cancelled => {
                             if self.active[pos].sender.process_cancelled(wake) {
-                                if let Some(mut removed) = self.active.remove(pos) {
-                                    self.retain_request_checkpoint(&removed, CachePoint::Terminal);
-                                    retire_request(&mut removed.seq, &mut removed.head_seq, &mut removed.retirement);
+                                if let Some(removed) = self.active.remove(pos) {
+                                    self.withdraw_request(removed);
                                 }
                             }
                         }
@@ -2464,16 +2588,37 @@ impl<E: ShardedExecutorOps> Driven for ShardedExecutionOwner<E> {
             }
             Event::Cancel(request) => {
                 if let Some(pos) = self.active.iter().position(|r| r.id == request) {
-                    if let Some(mut req) = self.active.remove(pos) {
-                        self.retain_request_checkpoint(&req, CachePoint::Terminal);
-                        retire_request(&mut req.seq, &mut req.head_seq, &mut req.retirement);
+                    if let Some(req) = self.active.remove(pos) {
+                        self.withdraw_request(req);
                     }
                 }
             }
             Event::Close => {
                 self.measurement_room_claim = None;
                 while let Some(mut req) = self.active.pop_front() {
-                    req.sender.fail(RequestError::WorkerClosed);
+                    let closed = if !req.output.is_empty() {
+                        req.output.flush(&mut req.sender) == FlushOutcome::Closed
+                    } else {
+                        false
+                    };
+                    if !closed {
+                        if let Some((finish, timings)) =
+                            req.output.take_pending_finish_discarding_output()
+                        {
+                            if matches!(finish, FinishReason::Failed) {
+                                req.sender.fail(RequestError::WorkerClosed);
+                            } else {
+                                req.sender.complete(
+                                    finish,
+                                    req.generation.detailed_usage(),
+                                    req.generation.method_identity().to_owned(),
+                                    timings,
+                                );
+                            }
+                        } else {
+                            req.sender.fail(RequestError::WorkerClosed);
+                        }
+                    }
                     retire_request(&mut req.seq, &mut req.head_seq, &mut req.retirement);
                 }
                 self.prefix_cache.evict_all();
@@ -2514,21 +2659,15 @@ impl<E: ShardedExecutorOps> Driven for ShardedExecutionOwner<E> {
         };
         let mut req = self.active.remove(runnable_pos).expect("runnable request");
         if !req.sender.receiver_open() {
-            self.retain_request_checkpoint(&req, CachePoint::Terminal);
-            retire_request(&mut req.seq, &mut req.head_seq, &mut req.retirement);
-            if self.has_runnable_request() {
-                self.wakes.completion().complete();
-                return Ok(Reread::Settled);
-            }
-            self.maybe_poll_streamed_banks();
-            return Ok(self.bank_reread());
+            self.withdraw_request(req);
+            return self.after_request_retirement();
         }
         let allowance = clamped_sharded_round_allowance(
             &req.generation,
             req.retain,
             &req.branches,
             req.prompt_boundary_retained,
-            self.prefix_cache.thresholds().min_prefix_hit,
+            self.prefix_cache.thresholds().min_prefix_hit(),
             self.service.prefill_tokens(),
             self.service.decode_tokens,
         );
@@ -2721,6 +2860,7 @@ impl<E: ShardedExecutorOps> Driven for ShardedExecutionOwner<E> {
                 &mut self.prefix_cache,
                 &self.active,
                 req_id,
+                &mut req.sender,
                 started,
                 seq,
                 &tokens_i32,
@@ -2752,11 +2892,20 @@ impl<E: ShardedExecutorOps> Driven for ShardedExecutionOwner<E> {
                 selects.first(),
                 launch_work,
                 &req_held_ids,
-            )
+            ).map(Ok)
         };
         drop(overlays);
         let (seq_after, generation, effects) = match step_result {
-            Ok(ok) => ok,
+            Ok(Ok(ok)) => ok,
+            Ok(Err((seq_back, generation))) => {
+                // Withdrawal won. Restore the pre-round sequence and generation
+                // so `withdraw_request` retains any resumable stopped checkpoint
+                // under the unified `resumes_from_stop` policy before retiring.
+                req.seq = Some(seq_back);
+                req.generation = generation;
+                self.withdraw_request(req);
+                return self.after_request_retirement();
+            }
             Err((generation, err)) => {
                 req.generation = generation;
                 return self.fail_active_request(req, err);
@@ -2772,7 +2921,7 @@ impl<E: ShardedExecutorOps> Driven for ShardedExecutionOwner<E> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use magnitude_executor::{fixtures, CompletionWake, KernelCache, RequestId};
     use magnitude_generation::Plain;
@@ -2822,7 +2971,7 @@ mod tests {
         let catalog = seismic::Devices::discover(&[]).unwrap();
         let (device, _) = seismic::testing::open_backend_tallied(&catalog, backend, Default::default()).unwrap();
         let mut measurer =
-            seismic::Measurer::new(magnitude_executor::SEARCH_SETTINGS.error_rate, magnitude_executor::MIN_SAMPLE_SECONDS);
+            seismic::Measurer::new(magnitude_executor::MEASUREMENT_ERROR_RATE, magnitude_executor::MIN_SAMPLE_SECONDS);
         magnitude_executor::assessment::requests::measure(
             &mut measurer,
             &seismic::Charges::tally(&device),
@@ -3344,7 +3493,7 @@ mod tests {
                 plan1.retain,
                 &plan1.branches,
                 plan1.prompt_boundary_retained,
-                cache.thresholds().min_prefix_hit,
+                cache.thresholds().min_prefix_hit(),
                 512,
                 32,
             );
@@ -4075,7 +4224,7 @@ mod tests {
             use magnitude_executor::{
                 mesh::{definition_for_readout_prepare, plan_sharded_state},
                 AttestedPrograms, ResolvedNumericalProfile, ResourcePlanner, TuningContext,
-                TuningSettings, UnpreparedUnits, UnreportedTuning,
+                UnreportedTuning,
             };
             use magnitude_state::KvCodec;
             use std::rc::Rc;
@@ -4096,8 +4245,8 @@ mod tests {
                     .unwrap(),
             );
             let prep_def = Box::new(definition_for_readout_prepare(sharded_def, rv).unwrap());
-            let mut attested = AttestedPrograms::prepare_draft(
-                &draft,
+            let (draft, mut attested) = AttestedPrograms::prepare_draft(
+                *draft,
                 charges,
                 TuningContext {
                     definition: &prep_def,
@@ -4105,9 +4254,7 @@ mod tests {
                     observer: &UnreportedTuning,
                     cache: None,
                     numerical_profile: &ResolvedNumericalProfile::standard(),
-                    settings: TuningSettings::STANDARD,
                 },
-                UnpreparedUnits::ServeDefaults,
             )
             .unwrap();
             let max_cells = draft.policy().limits().max_image_cells;
@@ -4141,7 +4288,6 @@ mod tests {
                     ledger::{CommittedKind, DeviceLedgers, LoadShape},
                     ClaimDemand,
                 },
-                platform::ReleaseRate,
                 ComponentLoader, DeviceReader, LoadPools, MachineReading, ResidencyStore,
                 ResourceDomainId,
             };
@@ -4165,7 +4311,6 @@ mod tests {
                 Rc::new(MachineReading::new(Rc::new(
                     seismic::Devices::discover(&[]).unwrap(),
                 ))),
-                ReleaseRate::of_machine(None),
                 Rc::new(device.clone()),
             )
             .unwrap();
@@ -4311,7 +4456,7 @@ mod tests {
                 link,
                 geom,
                 64 << 20,
-                WorkloadPrior::default(),
+                WorkloadPrior::request(2048, 1).uniform_scenario(),
             ))
             .unwrap();
             assert_eq!(placement.active_devices.len(), 2);
@@ -5409,7 +5554,14 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::task::{Context, Poll, Waker};
 
+        enum Inject {
+            Withdraw(magnitude_scheduler::publication::PublicationReceiver),
+            Fail,
+        }
+
         struct StrictDrafterHarness {
+            inject: Option<Inject>,
+            aborted: usize,
             inner: Box<magnitude_executor::ShardedMeshExecutor>,
             head_store: std::rc::Rc<magnitude_state::StateStore>,
             head_bindings: magnitude_state::StoreBindings,
@@ -5462,6 +5614,8 @@ mod tests {
                 )
                 .expect("head store");
                 Self {
+                    inject: None,
+                    aborted: 0,
                     inner,
                     head_store,
                     head_bindings,
@@ -5624,7 +5778,7 @@ mod tests {
                 if acceptable > 0 {
                     self.verify_steps += 1;
                 }
-                self.inner.step_verify_with_conditioning(
+                let step = self.inner.step_verify_with_conditioning(
                     seq,
                     tokens,
                     coords,
@@ -5635,7 +5789,17 @@ mod tests {
                     collect_full_logits,
                     capture_features,
                     launch_work,
-                )
+                )?;
+                if acceptable > 0 {
+                    match self.inject.take() {
+                        Some(Inject::Withdraw(receiver)) => drop(receiver),
+                        Some(Inject::Fail) => {
+                            return Err((self.inner.abort_verify(step.0), "verify readout failed".into()));
+                        }
+                        None => (),
+                    }
+                }
+                Ok(step)
             }
             fn commit_verify(
                 &mut self,
@@ -5648,6 +5812,7 @@ mod tests {
                 &mut self,
                 advance: magnitude_executor::mesh::sharded::MeshVerifyAdvance,
             ) -> MeshSequenceState {
+                self.aborted += 1;
                 self.inner.abort_verify(advance)
             }
             fn step_tokens_with_work_recoverable(
@@ -5736,15 +5901,17 @@ mod tests {
             let waker = Waker::from(Arc::new(TestShardedNoopWake));
             let mut cx = Context::from_waker(&waker);
 
-            // Request 1 (`prompt_len = 70`, chunked 64 + 6) & Request 2 (`prompt_len = 140`, chunked 64 + 64 + 12)
-            for (req_idx, prompt_len) in [(1usize, 70usize), (2usize, 140usize)] {
+            // Withdraw with a live advance, then fail the next readout.
+            // Follow both with the usual two multi-chunk success cases.
+            let mut withdrawn = None;
+            for (req_idx, prompt_len) in [(0usize, 10usize), (1, 10), (2, 70), (3, 140)] {
                 let prompt: Vec<TokenId> = (0..prompt_len)
                     .map(|i| TokenId(((i % 15) + 1) as u32))
                     .collect();
                 let layout = InputLayout::new(prompt.len(), Vec::new()).unwrap();
                 let seed =
                     GenerationSeed::new(prompt, layout, make_opts(choice, 8), None).unwrap();
-                let WorkerReply::Admitted { mut receiver, .. } = owner
+                let WorkerReply::Admitted { mut receiver, request } = owner
                     .command(
                         WorkerCommand::Admit(AdmitRequest {
                             seed,
@@ -5758,6 +5925,51 @@ mod tests {
                 else {
                     panic!("{label} req {req_idx}: Admit must succeed");
                 };
+
+                if let Some(stale) = withdrawn {
+                    assert_ne!(stale, request);
+                    owner.event(Event::Cancel(stale), 0);
+                    assert_eq!(owner.active.front().unwrap().id, request);
+                }
+                if req_idx < 2 {
+                    let retirement = receiver.retirement();
+                    let mut receiver = Some(receiver);
+                    owner.executor.as_mut().unwrap().inject = Some(if req_idx == 0 {
+                        withdrawn = Some(request);
+                        Inject::Withdraw(receiver.take().unwrap())
+                    } else {
+                        Inject::Fail
+                    });
+                    for tick in 0..64 {
+                        owner.run(tick).unwrap();
+                        if owner.active.is_empty() {
+                            break;
+                        }
+                    }
+                    if let Some(mut failed) = receiver {
+                        loop {
+                            match failed.poll_next(&mut cx) {
+                                Poll::Ready(Some(Publication::Output(_))) => (),
+                                Poll::Ready(Some(Publication::Failed(RequestError::Input(msg)))) => {
+                                    assert_eq!(msg, "verify readout failed");
+                                    break;
+                                }
+                                other => panic!("expected terminal verify failure, got {other:?}"),
+                            }
+                        }
+                    }
+                    let exec = owner.executor.as_mut().unwrap();
+                    assert!(exec.inject.is_none());
+                    assert_eq!(exec.aborted, 1, "withdrawn prefix must roll back exactly once");
+                    assert_eq!(exec.mesh_state_occupied_bytes(), 0);
+                    assert_eq!(owner.prefix_cache.len(), 0);
+                    assert!(owner.active.is_empty());
+                    assert!(retirement.poll(&waker).is_ready());
+                    exec.priming_steps = 0;
+                    exec.proposing_steps = 0;
+                    exec.verify_steps = 0;
+                    continue;
+                }
 
                 let mut emitted = Vec::new();
                 let mut completed = None;
@@ -6904,6 +7116,422 @@ mod tests {
         }
     }
 
+    /// Live row-class hot-reload wired through `ExecutionOwner::command` ->
+    /// `Owner::hot_reload_row_class` -> `ExecutorDomain::hot_reload_row_class`
+    /// -> `NativeFamily::hot_reload_row_class` -> `DecoderProgram::hot_reload_row_class`.
+    /// Verifies atomic G1 -> G2 publication on the single-owner
+    /// `GenerationRegistry`, fail-closed preservation of `IncompatibleReload`,
+    /// and fail-closed `Unsupported` when execution is stopped.
+    #[test]
+    fn live_row_class_hot_reload_through_execution_owner() {
+        use magnitude_executor::programs::decoder::{
+            GenerationError, GenerationId, TargetReloadError,
+        };
+        use magnitude_executor::programs::RowClass;
+        use magnitude_executor::Demand;
+        use magnitude_scheduler::protocol::HotReloadReceipt;
+
+        let (_dir, _definition, domain, bindings) =
+            magnitude_executor::fixtures::loaded::plain("live_hot_reload", 64);
+        let limits = ServiceLimits {
+            prefill: magnitude_scheduler::PrefillAllowance::Explicit(8),
+            decode_tokens: 4,
+            decode_share: 0.5,
+            locality_seconds: 1.0,
+            conversations: std::num::NonZeroUsize::MIN,
+        };
+        let owner = Owner::new(domain, bindings, limits, Arc::new(Unwoken)).unwrap();
+        let (pricing, _) = LoadPricing::fixture(
+            magnitude_executor::platform::DeviceRequest::Backend(seismic::BackendName::Cpu),
+            false,
+            None,
+        );
+        let mut execution =
+            ExecutionOwner::new(owner, Arc::new(Plain), pricing, Arc::default());
+
+        let row_class = RowClass::Decode { segments: 1 };
+        let demand = Demand::SELECT;
+
+        // 1. First hot-reload compiles & registers active generation G1.
+        let Ok(WorkerReply::HotReloaded(Ok(HotReloadReceipt {
+            family: family_1,
+            new_generation: g1,
+            superseded_generation: sup_1,
+            superseded_retired: retired_1,
+        }))) = execution.command(
+            WorkerCommand::HotReloadRowClass { row_class, demand },
+            0,
+        )
+        else {
+            panic!("first live hot-reload must succeed on NativeFamily");
+        };
+        assert!(!family_1.is_empty());
+        assert_eq!(sup_1, None);
+        assert!(retired_1);
+
+        // 2. Second hot-reload atomically publishes G2 superseding G1 on the
+        //    same single-owner `GenerationRegistry`.
+        let Ok(WorkerReply::HotReloaded(Ok(HotReloadReceipt {
+            family: family_2,
+            new_generation: g2,
+            superseded_generation: sup_2,
+            superseded_retired: retired_2,
+        }))) = execution.command(
+            WorkerCommand::HotReloadRowClass { row_class, demand },
+            1,
+        )
+        else {
+            panic!("second live hot-reload must publish G2 superseding G1");
+        };
+        assert_eq!(family_2, family_1);
+        assert!(g2 > g1, "expected monotonic generation id: g2={g2} > g1={g1}");
+        assert_eq!(sup_2, Some(g1));
+        assert!(retired_2);
+
+        // 3. `GenerationError::IncompatibleReload` maps fail-closed to
+        //    `HotReloadError::IncompatibleReload` preserving active generation and reason.
+        let mapped = HotReloadError::from(TargetReloadError::Generation(
+            GenerationError::IncompatibleReload {
+                active: GenerationId(g2),
+                reason: "persistent KV state layout mismatch".into(),
+            },
+        ));
+        assert_eq!(
+            mapped,
+            HotReloadError::IncompatibleReload {
+                active_generation: g2,
+                reason: "persistent KV state layout mismatch".into(),
+            }
+        );
+
+        // 4. Closing execution causes subsequent hot-reload to fail closed as Unsupported.
+        execution.event(Event::Close, 2);
+        let Ok(WorkerReply::HotReloaded(Err(HotReloadError::Unsupported { .. }))) =
+            execution.command(
+                WorkerCommand::HotReloadRowClass { row_class, demand },
+                3,
+            )
+        else {
+            panic!("hot-reload on draining/stopped execution must fail closed as Unsupported");
+        };
+    }
+
+    /// Load a live native `ExecutorDomain` backed by `TargetProgram` using
+    /// `ShardedTestFixture`'s real tiny F16/F32 GGUF package on
+    /// `DeviceRequest::Automatic` (Metal on macOS, CPU elsewhere), bypassing
+    /// the pre-existing BF16 AMX CPU codegen issue in `fixtures::loaded::plain`.
+    pub(in crate::worker) fn load_live_native_domain(
+        context: u64,
+    ) -> (
+        Box<dyn std::any::Any>,
+        magnitude_family_contracts::ModelDefinition,
+        Box<magnitude_executor::ExecutorDomain>,
+        magnitude_executor::StateBindings,
+        LoadPricing,
+    ) {
+        use magnitude_artifacts::Package;
+        use magnitude_executor::platform::{DeviceRequest, ReleaseRate};
+        use magnitude_executor::ExecutionPath;
+
+        let fixture = TestShardedMmFixture::new();
+        let mut definition = fixture.def.clone();
+        definition.vision = None;
+        definition.decoder.context_limit = definition.decoder.context_limit.max(context);
+        let package = Arc::new(Package::open_without_projector(&fixture.target_path).unwrap());
+        definition.artifact_identity = package.manifest().identity;
+        let model = crate::options::ModelPolicy::default()
+            .resolve(&definition)
+            .unwrap();
+        let limits = ServiceLimits {
+            prefill: magnitude_scheduler::PrefillAllowance::Explicit(8),
+            decode_tokens: 4,
+            decode_share: 0.5,
+            locality_seconds: 1.0,
+            conversations: std::num::NonZeroUsize::MIN,
+        };
+        let manifest = crate::options::ExecutionManifest::new(
+            package.manifest().clone(),
+            definition.clone(),
+            model,
+            limits,
+            ExecutionPath::Native,
+            DeviceRequest::Automatic,
+            None,
+            None,
+            ReleaseRate::of_machine(None),
+        )
+        .unwrap();
+        let (domain, bindings, _plan) = crate::build_native_domain(&manifest, package).unwrap();
+        let (pricing, _) = LoadPricing::fixture(DeviceRequest::Automatic, false, None);
+        (Box::new(fixture), definition, domain, bindings, pricing)
+    }
+
+    /// Live E2E hot-reload with an active in-flight `PinnedStepCompletion`:
+    /// admits a real generation request on `ExecutionOwner<NativeFamily>` ->
+    /// `Owner` -> `TargetProgram`, hot-reloads `Decode { segments: 1 }` while
+    /// a live decode step is in-flight pinning `G_old`, proves:
+    /// 1. `G_old -> G_new` publishes atomically with `superseded_retired == false`
+    ///    while the in-flight `PinnedStepCompletion` still pins `G_old`.
+    /// 2. After the in-flight step drains cleanly on `G_old`, the very next
+    ///    decode step pins `G_new` (zero stale-generation reads: a reload during
+    ///    that next step reports `superseded_generation == Some(G_new)` and
+    ///    `superseded_retired == false`).
+    /// 3. Resident KV state stays intact and the request completes all tokens
+    ///    with zero crashes or errors; once drained, a subsequent reload reports
+    ///    `superseded_retired == true`.
+    #[test]
+    fn live_hot_reload_pins_inflight_generation_and_retires_only_after_drain() {
+        use magnitude_artifacts::InputLayout;
+        use magnitude_executor::programs::RowClass;
+        use magnitude_executor::Demand;
+        use magnitude_family_contracts::PreparedModelInput;
+        use magnitude_generation::{
+            EndOfGeneration, GenerationSeed, MethodChoice, Options, Sampling, Shaping,
+        };
+        use magnitude_scheduler::protocol::HotReloadReceipt;
+        use magnitude_scheduler::publication::Publication;
+        use std::collections::BTreeSet;
+        use std::sync::{Condvar, Mutex};
+        use std::task::{Context, Poll, Waker};
+
+        struct NotifyWakes {
+            completions: Arc<(Mutex<usize>, Condvar)>,
+        }
+
+        impl NotifyWakes {
+            fn new() -> (Arc<Self>, Arc<(Mutex<usize>, Condvar)>) {
+                let completions = Arc::new((Mutex::new(0usize), Condvar::new()));
+                (
+                    Arc::new(Self {
+                        completions: Arc::clone(&completions),
+                    }),
+                    completions,
+                )
+            }
+        }
+
+        impl Wakes for NotifyWakes {
+            fn completion(&self) -> CompletionWake {
+                let completions = Arc::clone(&self.completions);
+                CompletionWake::new(move || {
+                    let (lock, cv) = &*completions;
+                    let mut count = lock.lock().unwrap();
+                    *count += 1;
+                    cv.notify_all();
+                })
+            }
+
+            fn publication(&self, _: RequestId, _: PublicationWake) {}
+
+            fn pressure(&self) -> Box<dyn Fn() + Send + Sync> {
+                Box::new(|| {})
+            }
+        }
+
+        let wait_for_completion =
+            |completions: &Arc<(Mutex<usize>, Condvar)>, expected: usize| {
+                let (lock, cv) = &**completions;
+                let mut count = lock.lock().unwrap();
+                let deadline = Instant::now() + Duration::from_secs(30);
+                while *count < expected {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    assert!(
+                        !rem.is_zero(),
+                        "timed out waiting for in-flight step completion #{expected} (seen={})",
+                        *count
+                    );
+                    let (guard, _) = cv.wait_timeout(count, rem).unwrap();
+                    count = guard;
+                }
+            };
+
+        let (_fixture, definition, domain, bindings, pricing) = load_live_native_domain(64);
+        let vocab = definition.decoder.vocabulary as usize;
+        let limits = ServiceLimits {
+            prefill: magnitude_scheduler::PrefillAllowance::Explicit(8),
+            decode_tokens: 4,
+            decode_share: 0.5,
+            locality_seconds: 1.0,
+            conversations: std::num::NonZeroUsize::MIN,
+        };
+        let (wakes, completions) = NotifyWakes::new();
+        let owner = Owner::new(domain, bindings, limits, wakes).unwrap();
+        let mut execution =
+            ExecutionOwner::new(owner, Arc::new(Plain), pricing, Arc::default());
+
+        let prompt = vec![TokenId(1), TokenId(2)];
+        let layout = InputLayout::new(prompt.len(), Vec::new()).unwrap();
+        let opts = Options {
+            max_tokens: 4,
+            output_capacity: 16,
+            context_limit: 64,
+            vocabulary: vocab,
+            stop_tokens: BTreeSet::new(),
+            suppressed_tokens: BTreeSet::new(),
+            sampling: Sampling::Greedy,
+            shaping: Shaping {
+                temperature: 0.0,
+                ..Shaping::default()
+            },
+            seed: 0,
+            forced_quantum: 0,
+            method: MethodChoice::Plain,
+            end_of_generation: EndOfGeneration::Stop,
+            reasoning_budget: None,
+        };
+        let seed = GenerationSeed::new(prompt, layout, opts, None).unwrap();
+        let WorkerReply::Admitted { mut receiver, .. } = execution
+            .command(
+                WorkerCommand::Admit(AdmitRequest {
+                    seed,
+                    input: PreparedModelInput::continuation_only(),
+                    retention: PrefixRetention::Transient,
+                    output_capacity: 16,
+                }),
+                0,
+            )
+            .unwrap()
+        else {
+            panic!("generation request must be admitted");
+        };
+
+        let waker = Waker::from(Arc::new(TestShardedNoopWake));
+        let mut cx = Context::from_waker(&waker);
+        let mut emitted = Vec::new();
+        let mut completed = None;
+        let drain_outputs = |rx: &mut magnitude_scheduler::publication::PublicationReceiver,
+                             cx: &mut Context<'_>,
+                             emitted: &mut Vec<magnitude_chat::OutputToken>,
+                             completed: &mut Option<FinishReason>| {
+            while let Poll::Ready(Some(item)) = rx.poll_next(cx) {
+                match item {
+                    Publication::Output(toks) => emitted.extend(toks),
+                    Publication::Completed { finish, .. } => *completed = Some(finish),
+                    Publication::Failed(err) => {
+                        panic!("generation request failed unexpectedly during hot-reload: {err:?}")
+                    }
+                }
+            }
+        };
+
+        // Tick 0: submit prefill step (2 prompt tokens -> token 1).
+        execution.run(0).unwrap();
+        wait_for_completion(&completions, 1);
+
+        // Tick 1: reconcile prefill (emits token 1) and immediately launch
+        // Decode step #1 (`Decode { segments: 1 }`, `Demand::SELECT`) pinning G_old.
+        execution.event(Event::Completion, 1);
+        execution.run(1).unwrap();
+        drain_outputs(&mut receiver, &mut cx, &mut emitted, &mut completed);
+        assert_eq!(
+            emitted.len(),
+            1,
+            "prefill must emit the first token before decode step #1 launches"
+        );
+
+        // Hot-reload `Decode { segments: 1 }` WHILE decode step #1 is in-flight
+        // holding its `PinnedStepCompletion` / `GenerationPin` on `G_old`.
+        let row_class = RowClass::Decode { segments: 1 };
+        let demand = Demand::SELECT;
+        let Ok(WorkerReply::HotReloaded(Ok(HotReloadReceipt {
+            family: family_1,
+            new_generation: g_new,
+            superseded_generation: Some(g_old),
+            superseded_retired: retired_while_inflight,
+        }))) = execution.command(
+            WorkerCommand::HotReloadRowClass { row_class, demand },
+            1,
+        )
+        else {
+            panic!("hot-reload during in-flight decode step #1 must publish G_new superseding G_old");
+        };
+        assert!(
+            g_new > g_old,
+            "expected monotonic generation swap: g_new={g_new} > g_old={g_old}"
+        );
+        assert!(
+            !retired_while_inflight,
+            "G_old ({g_old}) must NOT retire while decode step #1's PinnedStepCompletion is still in-flight"
+        );
+
+        // Drain decode step #1 (which completes on G_old and releases its
+        // PinnedStepCompletion / GenerationPin) and launch decode step #2
+        // (which must pin G_new, zero stale-generation reads).
+        wait_for_completion(&completions, 2);
+        execution.event(Event::Completion, 2);
+        execution.run(2).unwrap();
+        drain_outputs(&mut receiver, &mut cx, &mut emitted, &mut completed);
+        assert_eq!(
+            emitted.len(),
+            2,
+            "decode step #1 must complete cleanly on G_old and emit token 2"
+        );
+
+        // Hot-reload again while decode step #2 is in-flight: must supersede
+        // `g_new` with `superseded_retired == false`, proving decode step #2
+        // pinned `g_new` (never stale `g_old`).
+        let Ok(WorkerReply::HotReloaded(Ok(HotReloadReceipt {
+            family: family_2,
+            new_generation: g_next,
+            superseded_generation: Some(sup_2),
+            superseded_retired: retired_during_step_2,
+        }))) = execution.command(
+            WorkerCommand::HotReloadRowClass { row_class, demand },
+            2,
+        )
+        else {
+            panic!("hot-reload during in-flight decode step #2 must publish G_next superseding G_new");
+        };
+        assert_eq!(family_2, family_1);
+        assert_eq!(sup_2, g_new);
+        assert!(g_next > g_new);
+        assert!(
+            !retired_during_step_2,
+            "G_new ({g_new}) must be pinned by in-flight decode step #2 (proving zero stale G_old reads)"
+        );
+
+        // Drain the remaining decode steps to completion.
+        let mut expected_completions = 3usize;
+        for tick in 3..16u64 {
+            wait_for_completion(&completions, expected_completions);
+            execution.event(Event::Completion, tick);
+            execution.run(tick).unwrap();
+            drain_outputs(&mut receiver, &mut cx, &mut emitted, &mut completed);
+            if completed.is_some() {
+                break;
+            }
+            expected_completions += 1;
+        }
+        assert_eq!(
+            completed,
+            Some(FinishReason::Length),
+            "request must complete all 4 tokens cleanly across live hot-reloads"
+        );
+        assert_eq!(emitted.len(), 4);
+
+        // Once all in-flight PinnedStepCompletions have drained, a subsequent
+        // hot-reload must immediately retire the previously active generation.
+        let Ok(WorkerReply::HotReloaded(Ok(HotReloadReceipt {
+            family: family_3,
+            new_generation: g_final,
+            superseded_generation: Some(sup_3),
+            superseded_retired: retired_after_drain,
+        }))) = execution.command(
+            WorkerCommand::HotReloadRowClass { row_class, demand },
+            20,
+        )
+        else {
+            panic!("post-drain hot-reload must succeed");
+        };
+        assert_eq!(family_3, family_1);
+        assert_eq!(sup_3, g_next);
+        assert!(g_final > g_next);
+        assert!(
+            retired_after_drain,
+            "superseded generation ({g_next}) must retire immediately once all in-flight PinnedStepCompletions drain"
+        );
+    }
+
     #[test]
     fn classify_sharded_request_error_maps_vram_refusal_to_retryable_capacity() {
         let oom_err = "allocate output slot: the driver refused an allocation of 20971520 bytes: the device has 3997696 of its 25351356416 bytes free";
@@ -6912,6 +7540,33 @@ mod tests {
             RequestError::Capacity(ServiceCapacityError {
                 resource: CapacityResource::Execution(ResourceKind::DeviceMemory),
                 required: 20_971_520,
+                available: 0,
+            })
+        );
+        let v2_sized = "rank 0 submit: Capacity(CapacityError { resource: DeviceMemory, required: 20971520, available: 3997696, shortfall: 16973824 })";
+        assert_eq!(
+            classify_sharded_request_error(v2_sized.into()),
+            RequestError::Capacity(ServiceCapacityError {
+                resource: CapacityResource::Execution(ResourceKind::DeviceMemory),
+                required: 20_971_520,
+                available: 0,
+            })
+        );
+        let v2_unsized = "rank 1 submit: Capacity(CapacityError { resource: DeviceMemory, required: 0, available: 0, shortfall: 1 })";
+        assert_eq!(
+            classify_sharded_request_error(v2_unsized.into()),
+            RequestError::Capacity(ServiceCapacityError {
+                resource: CapacityResource::Execution(ResourceKind::DeviceMemory),
+                required: 0,
+                available: 0,
+            })
+        );
+        let v2_host = "rank 0 submit: Capacity(CapacityError { resource: HostStaging, required: 16777216, available: 0, shortfall: 16777216 })";
+        assert_eq!(
+            classify_sharded_request_error(v2_host.into()),
+            RequestError::Capacity(ServiceCapacityError {
+                resource: CapacityResource::Execution(ResourceKind::HostStaging),
+                required: 16_777_216,
                 available: 0,
             })
         );

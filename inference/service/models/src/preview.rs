@@ -5172,6 +5172,21 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn a_repository_is_not_drafters_only_after_three_larger_drafters() {
+        let repository = "someone/Mixed-GGUF";
+        let (endpoint, _, _) = serve_repositories(vec![
+            StubRepository::new(repository, Some("dflash"))
+                .file("draft-a.gguf", 4_000_000, Some(architecture_only("dflash")))
+                .file("draft-b.gguf", 3_000_000, Some(architecture_only("dflash")))
+                .file("draft-c.gguf", 2_000_000, Some(architecture_only("dflash")))
+                .file("mmproj-name.gguf", 1_000_000, Some(architecture_only("llama"))),
+        ]);
+        let (_temporary, store) = stub_store(endpoint).await;
+        let results = search_all(&shape_discovery(&store, &["llama"], Vec::new())).await;
+        assert_eq!(results[repository].architecture.as_deref(), Some("llama"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_projector_never_stands_in_for_the_model() {
         let llama = || {
             crate::test_gguf::gguf_bytes(

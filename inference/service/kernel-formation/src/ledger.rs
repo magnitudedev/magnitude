@@ -1,54 +1,24 @@
 //! What formation has established, kept between runs.
 //!
-//! A verdict is a fact about its inputs: the program and the toolchain
-//! identity its key addresses. Only the toolchain's own verdicts are kept,
-//! formed or rejected by a `static_assert`; a compile error is never kept. A
-//! completion records a coverage run that established everything, by a key
-//! derived from every input of its result.
+//! Each verdict identifies emitted code and its toolchain. Successful
+//! formations are reusable. Rejected images are retried to preserve failure
+//! diagnostics. A completion certifies the frontend check of one source set.
 //!
 //! Records are appended as they are established, so a run that dies keeps
 //! everything it finished. A line that does not parse is ignored and an
 //! absent file is an empty ledger: the ledger only skips work whose outcome
 //! is already known, and never decides an outcome.
 
-use sha2::{Digest, Sha256};
+pub use seismic::ArtifactKey as Key;
 use std::collections::BTreeMap;
-use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-
-/// A content address: the SHA-256 of length-prefixed parts, in order.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Key(String);
-
-impl Key {
-    pub fn of(parts: &[&[u8]]) -> Self {
-        let mut digest = Sha256::new();
-        for part in parts {
-            digest.update((part.len() as u64).to_le_bytes());
-            digest.update(part);
-        }
-        Self(
-            digest
-                .finalize()
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect(),
-        )
-    }
-}
-
-impl fmt::Display for Key {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
 
 /// What the toolchain established for one formation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Established {
     Formed,
-    /// A `static_assert` fired: the kernel declines the configuration.
+    /// The toolchain refused formation. A later run retries and reports diagnostics.
     Rejected,
 }
 
@@ -93,26 +63,26 @@ impl Ledger {
     }
 
     pub fn verdict(&self, key: &Key) -> Option<Established> {
-        self.records().verdicts.get(&key.0).copied()
+        self.records().verdicts.get(key.as_str()).copied()
     }
 
     pub fn record(&self, key: &Key, verdict: Established) {
-        self.establish(&verdict_line(&key.0, verdict), |records| {
-            records.verdicts.insert(key.0.clone(), verdict);
+        self.establish(&verdict_line(key.as_str(), verdict), |records| {
+            records.verdicts.insert(key.as_str().to_owned(), verdict);
         });
     }
 
     /// The summary of the completed run keyed `run`, if there is one.
     pub fn completion(&self, run: &Key) -> Option<String> {
-        self.records().completions.get(&run.0).cloned()
+        self.records().completions.get(run.as_str()).cloned()
     }
 
     /// Record that the run keyed `run` established everything, with its
     /// `summary` kept on one line.
     pub fn complete(&self, run: &Key, summary: &str) {
         let summary = summary.trim().replace('\n', "; ");
-        self.establish(&format!("c {run} {summary}\n"), move |records| {
-            records.completions.insert(run.0.clone(), summary);
+        self.establish(&format!("c {} {summary}\n", run.as_str()), move |records| {
+            records.completions.insert(run.as_str().to_owned(), summary);
         });
     }
 
@@ -284,10 +254,10 @@ mod tests {
         let text = std::fs::read_to_string(&path).unwrap();
         let found = parse(&text);
         assert_eq!(found.verdicts.len(), text.lines().count(), "every line parses, each record once");
-        assert!(found.verdicts.contains_key(&Key::of(&[b"a"]).0) && found.verdicts.contains_key(&Key::of(&[b"b"]).0));
+        assert!(found.verdicts.contains_key(Key::of(&[b"a"]).as_str()) && found.verdicts.contains_key(Key::of(&[b"b"]).as_str()));
         for record in 0..200u8 {
             let key = Key::of(&[b"appended", &[record]]);
-            assert_eq!(found.verdicts.get(&key.0), Some(&Established::Rejected), "no append is lost");
+            assert_eq!(found.verdicts.get(key.as_str()), Some(&Established::Rejected), "no append is lost");
         }
     }
 

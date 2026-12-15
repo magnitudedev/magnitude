@@ -83,7 +83,6 @@ fn recorded_setup(
         wired: None,
         harm: Some(seismic::Harm { machine: 0, own: 0 }),
         pressure: Some(seismic::PressureLevel::Normal),
-        psi_stall_us: None,
         lag: seismic::Lag { release: at_once, growth: at_once },
         user_reserve: 0,
         user_cap: None,
@@ -119,6 +118,7 @@ fn recorded_setup(
             policy,
             service,
             served_context: None,
+            stored_physics: None,
         }),
         measurements: Measurements::Pending(magnitude_executor::assessment::PendingPrices::standing(
             magnitude_executor::assessment::PointRequest::Costs(magnitude_executor::assessment::CostWalk::Required),

@@ -103,6 +103,9 @@ pub fn hang_silence(opened: bool) -> std::time::Duration {
 /// What one measurement job measures.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MeasureRequest {
+    /// Jobs beside a resident model run only the work that the model
+    /// made room for. Exclusive jobs can take the latest requests.
+    pub reserved: Option<magnitude_executor::assessment::Outstanding>,
     /// The paths the host's inventory serves: the job discovers with them,
     /// as the host did.
     pub paths: Vec<PathBuf>,
@@ -541,22 +544,13 @@ impl InProcessJobs {
             crate::planning::select_mesh_devices(catalog, manifest).map_err(|error| error.to_string())?
         };
         let topology = catalog.topology();
-        let mut executors: Vec<seismic::Executor> = Vec::with_capacity(candidates.len());
-        for dev in candidates {
-            let unified = topology.shared_ranges_lie_in_device_memory(&dev.info);
-            let duplicate = executors.iter().any(|prev| {
-                crate::planning::same_device_model(prev, &dev.info)
-                    && topology.shared_ranges_lie_in_device_memory(prev) == unified
-            });
-            if !duplicate {
-                executors.push(dev.info);
-            }
-        }
+        let executors: Vec<_> = candidates.into_iter().map(|dev| dev.info).collect();
         let primary = executors
             .first()
             .ok_or("no executor selected for in-process measurement")?;
         Ok(Some(Self {
             request: MeasureRequest {
+                reserved: None,
                 paths,
                 kernels,
                 storage: manifest.store().to_path_buf(),
@@ -579,6 +573,7 @@ impl InProcessJobs {
     pub fn of_line(catalog: &Devices, kernels: PathBuf, storage: PathBuf, executor: seismic::Executor) -> Self {
         Self {
             request: MeasureRequest {
+                reserved: None,
                 paths: Vec::new(),
                 kernels,
                 storage,
@@ -606,19 +601,25 @@ impl InProcessJobs {
         PointRequests::new(&self.request.kernels).outstanding(&self.topology, executor, &self.request.storage, &records, costs)
     }
 
-    /// The executor and outstanding requests the next job should measure: the
-    /// first distinct-model executor with remaining work, or rank 0 when all
-    /// are settled.
-    fn next_target(
+    /// The executor and blocking outstanding requests (required standing
+    /// prerequisites + waiting load requests, excluding optional
+    /// `CostWalk::Whole` refinement) the next job should measure: the first
+    /// distinct-model executor with blocking work, or rank 0 when all blocking
+    /// prerequisites are settled.
+    fn next_blocking_target(
         &self,
     ) -> Result<(seismic::ExecutorSelector, magnitude_executor::assessment::Outstanding), String> {
         let mut last = None;
         for executor in &self.executors {
             let outstanding = self.outstanding_for(executor)?;
-            if !outstanding.is_empty() {
-                return Ok((executor.selector(), outstanding));
+            #[cfg(feature = "machine-line")]
+            let blocking = if self.line { outstanding } else { outstanding.blocking() };
+            #[cfg(not(feature = "machine-line"))]
+            let blocking = outstanding.blocking();
+            if !blocking.is_empty() {
+                return Ok((executor.selector(), blocking));
             }
-            last = Some((executor.selector(), outstanding));
+            last = Some((executor.selector(), blocking));
         }
         Ok(last.unwrap_or_else(|| {
             (
@@ -631,16 +632,38 @@ impl InProcessJobs {
         }))
     }
 
-    /// The requests a job has points of left to measure, in its order
-    /// ([`PointRequests::outstanding`]).
-    pub fn outstanding(&self) -> Result<magnitude_executor::assessment::Outstanding, String> {
-        self.next_target().map(|(_, outstanding)| outstanding)
+    /// The executor and full outstanding requests (including `CostWalk::Whole`
+    /// fallback when a caller explicitly invokes [`Self::run`] after all
+    /// blocking prerequisites are satisfied — e.g., a discrete GPU whose
+    /// `host_reads()` explicitly needs `CostWalk::Whole` to unblock preview).
+    fn next_run_target(
+        &self,
+    ) -> Result<(seismic::ExecutorSelector, magnitude_executor::assessment::Outstanding), String> {
+        let (selector, blocking) = self.next_blocking_target()?;
+        if !blocking.is_empty() {
+            return Ok((selector, blocking));
+        }
+        let mut last = None;
+        for executor in &self.executors {
+            let outstanding = self.outstanding_for(executor)?;
+            if !outstanding.is_empty() {
+                return Ok((executor.selector(), outstanding));
+            }
+            last = Some((executor.selector(), outstanding));
+        }
+        Ok(last.unwrap_or((selector, blocking)))
     }
 
-    /// Run a job to its end, releasing what it held: what it left
-    /// outstanding, or that it measured nothing.
+    /// The blocking requests a waiting load still has points of left to
+    /// measure (excluding optional `CostWalk::Whole` background refinement).
+    pub fn outstanding(&self) -> Result<magnitude_executor::assessment::Outstanding, String> {
+        self.next_blocking_target().map(|(_, outstanding)| outstanding)
+    }
+
+    /// Run a job to its end, releasing what it held: what blocking requests it
+    /// left outstanding, or that it measured nothing.
     pub fn run(&mut self) -> Result<JobRun, JobsStopped> {
-        let (target_selector, before) = self.next_target().map_err(JobsStopped::Requests)?;
+        let (target_selector, before) = self.next_run_target().map_err(JobsStopped::Requests)?;
         self.request.executor = target_selector;
         self.request.job = MeasureJob(self.request.job.0 + 1);
         let mut recorded = false;
@@ -653,8 +676,9 @@ impl InProcessJobs {
         #[cfg(not(feature = "machine-line"))]
         let end = measure_machine(&self.request, &mut report);
         drop(end.held);
-        let (next_selector, outstanding) = self.next_target().map_err(JobsStopped::Requests)?;
-        match recorded || next_selector != target_selector || outstanding != before {
+        let (next_selector, after_run) = self.next_run_target().map_err(JobsStopped::Requests)?;
+        let (_, outstanding) = self.next_blocking_target().map_err(JobsStopped::Requests)?;
+        match recorded || next_selector != target_selector || after_run != before {
             true => Ok(JobRun { outstanding, failures: end.failures }),
             false => Err(JobsStopped::Stalled { outstanding, failures: end.failures }),
         }
@@ -699,9 +723,9 @@ pub fn measure_in_process(
         if pending.is_empty() {
             return Ok(());
         }
-        let mut measurer = Measurer::new(magnitude_executor::SEARCH_SETTINGS.error_rate, magnitude_executor::MIN_SAMPLE_SECONDS);
+        let mut measurer = Measurer::new(magnitude_executor::MEASUREMENT_ERROR_RATE, magnitude_executor::MIN_SAMPLE_SECONDS);
         let deadline = requests::JobDeadlines::new(std::time::Instant::now(), job_time());
-        let (mut measured, mut failed, mut expired) = (false, false, false);
+        let (mut measured, mut failed, mut expired) = (false, None::<String>, false);
         let walked = requests::measure(
             &mut measurer,
             charges,
@@ -712,7 +736,15 @@ pub fn measure_in_process(
             &mut |_, outcome| match outcome {
                 Outcome::Loaded(_) => {}
                 Outcome::Measured(_) | Outcome::Skipped(_) | Outcome::Unformed(_) => measured = true,
-                Outcome::Unmade(_) | Outcome::Failed(_) | Outcome::Store(_) => failed = true,
+                Outcome::Unmade(error) => {
+                    failed.get_or_insert_with(|| error.to_string());
+                }
+                Outcome::Failed(error) => {
+                    failed.get_or_insert_with(|| error.to_string());
+                }
+                Outcome::Store(error) => {
+                    failed.get_or_insert_with(|| error.to_string());
+                }
                 Outcome::Expired => expired = true,
             },
         )
@@ -721,19 +753,36 @@ pub fn measure_in_process(
             return Err(error.to_string());
         }
         if !expired {
-            if pending_requests().is_empty() || !measured {
+            let remaining = pending_requests();
+            if remaining.is_empty() {
                 return Ok(());
+            }
+            if !measured {
+                let detail = failed
+                    .as_deref()
+                    .map(|reason| format!(": {reason}"))
+                    .unwrap_or_default();
+                return Err(format!(
+                    "the measurement walk left {} request(s) pending without progress{detail}",
+                    remaining.len(),
+                ));
             }
             remeasure_passes += 1;
             if remeasure_passes >= MAX_REMEASURE_PASSES {
-                return Ok(());
+                return Err(format!(
+                    "the measurement walk still had {} request(s) pending after {MAX_REMEASURE_PASSES} passes",
+                    remaining.len(),
+                ));
             }
             continue;
         }
         // A point begun runs to its end, so a walk whose time ended having
         // measured nothing never will.
         if !measured {
-            return Err(format!("the measurement walk stopped: it measured nothing{}", if failed { " and failed" } else { "" }));
+            return Err(format!(
+                "the measurement walk stopped: it measured nothing{}",
+                if failed.is_some() { " and failed" } else { "" }
+            ));
         }
     }
 }
@@ -772,7 +821,11 @@ pub fn measure_machine(
     report: &mut dyn FnMut(MeasureEvent),
 ) -> MeasureEnd {
     measure_job(request, report, &|topology, executor, records, costs| {
-        PointRequests::new(&request.kernels).outstanding(topology, executor, &request.storage, records, costs)
+        let outstanding = match &request.reserved {
+            Some(work) => work.clone(),
+            None => PointRequests::new(&request.kernels).outstanding(topology, executor, &request.storage, records, costs)?,
+        };
+        Ok(outstanding.for_job())
     })
 }
 
@@ -824,45 +877,41 @@ fn paths_static_capacity(
 }
 
 /// Static single-allocation physical capacity ceiling for a measurement point
-/// `key` on `executor`: bounded by `executor.limits().max_allocation`, the
-/// static grant/store capacity of the paths the point allocates along, and —
-/// when `key` is confined to a specific `route` (`NativeKind::id`) — that
-/// kind's own backing Vulkan heap size (`KindMemory::Heap { bytes, .. }`).
-///
-/// A capacity refusal whose `required` fits within this ceiling is transient
-/// contention (another process currently holds the memory, Issue #448); one
-/// whose `required` exceeds this ceiling is structurally impossible on this
-/// hardware and MUST count toward `ENDED_JOBS = 2` so measurement terminates
-/// instead of retrying forever as `MeasureFailure::Busy` (Issue #539).
+/// in `scope` on `executor`, derived from the typed [`StoreScope`] rather than
+/// string-probing keys or defaulting blindly to `DeviceOnly`.
 fn point_physical_capacity(
     topology: &seismic::DeviceTopology,
     executor: &seismic::Executor,
-    key: &PointKey,
+    scope: magnitude_executor::assessment::StoreScope,
 ) -> u64 {
+    use magnitude_executor::assessment::StoreScope;
     let max_alloc = executor.limits().max_allocation.bytes();
-    let cap = if let Some(route_id) = key
-        .point
-        .get("route")
-        .and_then(|&id| u32::try_from(id).ok())
-    {
-        topology
+    match scope {
+        StoreScope::NativeKind(route_id) => topology
             .kinds()
             .iter()
             .find(|kind| kind.executor() == executor.id() && kind.native().id == route_id)
             .map(|kind| {
                 let along = paths_static_capacity(topology, kind.paths());
-                match kind.memory() {
+                let cap = match kind.memory() {
                     seismic::KindMemory::Heap { bytes, .. } => along.min(bytes),
                     seismic::KindMemory::DeviceMemory | seismic::KindMemory::HostRam => along,
-                }
+                };
+                cap.min(max_alloc)
             })
-            .unwrap_or_else(|| {
-                paths_static_capacity(topology, executor.paths(seismic::Contract::DeviceOnly))
-            })
-    } else {
-        paths_static_capacity(topology, executor.paths(seismic::Contract::DeviceOnly))
-    };
-    cap.min(max_alloc)
+            .unwrap_or(0),
+        StoreScope::Contract(contract) => {
+            paths_static_capacity(topology, executor.paths(contract)).min(max_alloc)
+        }
+        StoreScope::HostRam => topology.host_ram().capacity().value,
+        StoreScope::DeviceAndHost => {
+            let dev = paths_static_capacity(topology, executor.paths(seismic::Contract::DeviceOnly))
+                .min(max_alloc);
+            let shared = paths_static_capacity(topology, executor.paths(seismic::Contract::Shared))
+                .min(max_alloc);
+            dev.max(shared)
+        }
+    }
 }
 
 /// Whether `error` is a transient memory-capacity refusal that fits within the
@@ -982,22 +1031,22 @@ fn measure_job(request: &MeasureRequest, report: &mut dyn FnMut(MeasureEvent), r
     let markers = AttemptMarkers::new(&request.kernels);
     let unrecorded = RefCell::new(Vec::new());
     let mut measurer = Measurer::new(
-        magnitude_executor::SEARCH_SETTINGS.error_rate,
+        magnitude_executor::MEASUREMENT_ERROR_RATE,
         magnitude_executor::MIN_SAMPLE_SECONDS,
     );
     // Reports attempts, progress, and records as the walk goes; a RefCell as the request,
     // attempting, and visiting closures all report.
     let report = RefCell::new(report);
-    let total_standing = u32::try_from(requests::standing_points(topology, executor, &outstanding.standing))
-        .unwrap_or(u32::MAX);
+    let total_standing = requests::standing_points(topology, executor, &outstanding.standing)
+        .and_then(|points| u32::try_from(points).ok());
     let current_request: RefCell<Option<(Whose, PointRequest)>> = RefCell::new(None);
     let seen_standing: RefCell<HashSet<PointKey>> = RefCell::new(HashSet::new());
     let phase = Cell::new(MeasurementPhase::Baseline);
     let last_reported: Cell<Option<MeasurementProgress>> = Cell::new(None);
     let emit_progress = |completed: u32, next_phase: MeasurementPhase| {
-        if total_standing == 0 {
+        let Some(total_standing) = total_standing.filter(|&total| total > 0) else {
             return;
-        }
+        };
         let clamped = completed.min(total_standing);
         let monotonic_phase = phase.get().max(next_phase);
         phase.set(monotonic_phase);
@@ -1099,7 +1148,12 @@ fn measure_job(request: &MeasureRequest, report: &mut dyn FnMut(MeasureEvent), r
                 // Non-transient failures (e.g. `required` exceeding the route's
                 // physical heap or `max_allocation`) remain counted toward the two-job rule.
                 Outcome::Unmade(error) => {
-                    let capacity = point_physical_capacity(topology, executor, &key);
+                    let scope = current_request
+                        .borrow()
+                        .as_ref()
+                        .map(|(_, req)| requests::store_scope(req, &key))
+                        .expect("point outcome belongs to an active measurement request");
+                    let capacity = point_physical_capacity(topology, executor, scope);
                     handle_point_failure(
                         &markers,
                         request.job,
@@ -1112,7 +1166,12 @@ fn measure_job(request: &MeasureRequest, report: &mut dyn FnMut(MeasureEvent), r
                     return;
                 }
                 Outcome::Failed(error) => {
-                    let capacity = point_physical_capacity(topology, executor, &key);
+                    let scope = current_request
+                        .borrow()
+                        .as_ref()
+                        .map(|(_, req)| requests::store_scope(req, &key))
+                        .expect("point outcome belongs to an active measurement request");
+                    let capacity = point_physical_capacity(topology, executor, scope);
                     handle_point_failure(
                         &markers,
                         request.job,
@@ -1127,12 +1186,15 @@ fn measure_job(request: &MeasureRequest, report: &mut dyn FnMut(MeasureEvent), r
                 // The job's time ended before the point was begun: it was
                 // never attempted, and the next job takes it.
                 Outcome::Expired => return,
+                // A store failure did NOT resolve the point: preserve/note the
+                // attempt marker instead of resetting it via `markers.resolved`.
                 Outcome::Store(error) => {
-                    failures.push(MeasureFailure::Point {
-                        key: key.clone(),
-                        reason: error.to_string(),
-                    });
-                    None
+                    let reason = error.to_string();
+                    if let Err(err) = markers.note_failure(&key, request.job, &reason) {
+                        unrecorded.borrow_mut().push(err);
+                    }
+                    failures.push(MeasureFailure::Point { key, reason });
+                    return;
                 }
             };
             if let Err(error) = markers.resolved(&key) {
@@ -1396,7 +1458,7 @@ mod tests {
             interval: Some((0.0009, 0.0011)),
             samples: 8,
         };
-        RecordStore::store(&legacy, &measured_key, &Record::Measured(timing)).unwrap();
+        RecordStore::store(&legacy, &measured_key, &Record::Measured(timing.into())).unwrap();
         RecordStore::store(
             &legacy,
             &poisoned_key,
@@ -1406,7 +1468,7 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(RecordStore::load(&current, &measured_key).unwrap(), Some(Record::Measured(timing)));
+        assert_eq!(RecordStore::load(&current, &measured_key).unwrap(), Some(Record::Measured(timing.into())));
         assert_eq!(RecordStore::load(&current, &poisoned_key).unwrap(), None);
 
         // Current build's own Unobtainable persists within the same build.
@@ -1424,6 +1486,7 @@ mod tests {
         let executor = topology.executors().iter().find(|executor| executor.backend() == seismic::BackendName::Cpu).unwrap().clone();
         InProcessJobs {
             request: MeasureRequest {
+                reserved: None,
                 paths: Vec::new(),
                 kernels: root.to_path_buf(),
                 storage: root.to_path_buf(),
@@ -1643,13 +1706,18 @@ mod tests {
 
         let key_carveout = key_for_route(0);
         let key_shared = key_for_route(1);
+        let req_costs = magnitude_executor::assessment::PointRequest::Costs(
+            magnitude_executor::assessment::CostWalk::Required,
+        );
+        let scope_carveout = requests::store_scope(&req_costs, &key_carveout);
+        let scope_shared = requests::store_scope(&req_costs, &key_shared);
         assert_eq!(
-            point_physical_capacity(&topology, executor, &key_carveout),
+            point_physical_capacity(&topology, executor, scope_carveout),
             256 * MIB,
             "route 0 is confined to the 256 MiB carve-out heap"
         );
         assert_eq!(
-            point_physical_capacity(&topology, executor, &key_shared),
+            point_physical_capacity(&topology, executor, scope_shared),
             2 * GIB,
             "route 1 on the 7.45 GiB shared heap is capped by max_allocation (2 GiB)"
         );
@@ -1662,7 +1730,7 @@ mod tests {
             "rotated operands: allocation requires 1073741856 bytes; 252929328 bytes available",
             Some((1_073_741_856, 252_929_328)),
         );
-        let carveout_cap = point_physical_capacity(&topology, executor, &key_carveout);
+        let carveout_cap = point_physical_capacity(&topology, executor, scope_carveout);
         assert!(!is_transient_capacity_refusal(&oversized_carveout, carveout_cap));
         for job_id in 1..=2 {
             let job = MeasureJob(job_id);
@@ -1686,7 +1754,7 @@ mod tests {
         );
 
         // Transient refusal on route 1 (256 MiB <= 2 GiB): still Busy (Issue #448).
-        let shared_cap = point_physical_capacity(&topology, executor, &key_shared);
+        let shared_cap = point_physical_capacity(&topology, executor, scope_shared);
         let transient_shared = ExecutorCostsError::with_capacity_refusal(
             "rotated operands: allocation requires 268435456 bytes; 67108864 bytes available",
             Some((256 * MIB, 64 * MIB)),
@@ -1720,6 +1788,10 @@ mod tests {
     #[test]
     fn measurement_messages_round_trip_through_the_worker_encoding() {
         let request = MeasureRequest {
+            reserved: Some(magnitude_executor::assessment::Outstanding {
+                standing: vec![PointRequest::Costs(CostWalk::Required)],
+                loads: vec![PointRequest::TierCopy],
+            }),
             paths: vec!["/models".into(), "/cache".into()],
             kernels: "/cache/kernels".into(),
             storage: "/models".into(),

@@ -14,7 +14,7 @@ pub struct IcnBinaryIdentity {
     pub version: String,
     #[cfg_attr(feature = "openapi", schema(minimum = 1))]
     pub api_version: u32,
-    /// Engine build identity: engine version plus kernel bundle identity.
+    /// Engine version and a digest of its build inputs, including Seismic computations and compiler sources.
     #[cfg_attr(feature = "openapi", schema(min_length = 1))]
     pub native_build: String,
     #[cfg_attr(feature = "openapi", schema(min_items = 1))]

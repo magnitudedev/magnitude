@@ -7,7 +7,6 @@ import { IcnBinaryIdentity } from "@magnitudedev/icn-protocol"
 import { ICN_EXECUTABLE_NAME } from "@magnitudedev/release/executables"
 import { releaseBuildEnvironment, type ReleaseHost } from "@magnitudedev/release/targets"
 import { Effect, Option, Schema, Stream } from "effect"
-import { createHash } from "node:crypto"
 import { delimiter, dirname, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import { stageNvrtc } from "../../packages/release/scripts/build/nvrtc"
@@ -161,20 +160,6 @@ const buildScriptMessage = (messages: readonly CargoMessage[], packageName: stri
   return Effect.succeed(matches[0]!)
 }
 
-/** Matches `magnitude_executor::combine_build_identity`. */
-const combineBuildIdentity = (rustBuild: string, kernelIdentity: string): string => {
-  const plusIndex = rustBuild.indexOf("+")
-  const version = plusIndex === -1 ? rustBuild : rustBuild.slice(0, plusIndex)
-  const hash = createHash("sha256")
-    .update(rustBuild)
-    .update(Buffer.from([0]))
-    .update(kernelIdentity)
-    .digest()
-    .subarray(0, 12)
-    .toString("hex")
-  return `${version}+src.${hash}`
-}
-
 const readBuildIdentity = (messages: readonly CargoMessage[]) =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem
@@ -193,34 +178,20 @@ const readBuildIdentity = (messages: readonly CargoMessage[]) =>
     )
 
     const engineScript = yield* buildScriptMessage(messages, "magnitude-engine")
-    const engineRustBuild = yield* engineScript.env.pipe(
+    const engineBuild = yield* engineScript.env.pipe(
       Option.flatMap((entries) => {
-        const found = entries.find(([key]) => key === "MAGNITUDE_ENGINE_RUST_BUILD")
+        const found = entries.find(([key]) => key === "MAGNITUDE_ENGINE_BUILD")
         return found ? Option.some(found[1]) : Option.none()
       }),
       Option.match({
-        onNone: () => Effect.fail(new InferenceBuildFailed({ message: "magnitude-engine build script did not emit MAGNITUDE_ENGINE_RUST_BUILD" })),
+        onNone: () => Effect.fail(new InferenceBuildFailed({ message: "magnitude-engine build script did not emit MAGNITUDE_ENGINE_BUILD" })),
         onSome: Effect.succeed,
       }),
     )
 
-    const bundleScript = yield* buildScriptMessage(messages, "magnitude-kernels-bundle")
-    const bundleOutDir = yield* Option.match(bundleScript.out_dir, {
-      onNone: () => Effect.fail(new InferenceBuildFailed({ message: "magnitude-kernels-bundle build script reported no out_dir" })),
-      onSome: Effect.succeed,
-    })
-    const kernelsRsPath = resolve(bundleOutDir, "kernels.rs")
-    const kernelsRs = yield* fs.readFileString(kernelsRsPath).pipe(
-      Effect.mapError((cause) => new InferenceBuildFailed({ message: `failed to read ${kernelsRsPath}: ${String(cause)}` })),
-    )
-    const kernelIdentityMatch = /pub fn identity\(\) -> &'static str \{\s*"([^"]+)"\s*\}/.exec(kernelsRs)
-    if (!kernelIdentityMatch?.[1]) {
-      return yield* new InferenceBuildFailed({ message: `unable to extract kernel bundle identity from ${kernelsRsPath}` })
-    }
-
     return yield* Schema.decodeUnknown(IcnBinaryIdentity)({
       ...metadata,
-      native_build: combineBuildIdentity(engineRustBuild, kernelIdentityMatch[1]),
+      native_build: engineBuild,
     }).pipe(
       Effect.mapError((cause) => new InferenceBuildFailed({ message: `assembled build identity is invalid: ${String(cause)}` })),
     )

@@ -1375,18 +1375,18 @@ async fn inspection_groups_versions_and_preserves_presentation_and_engine_verdic
         .filter(|version| version.recommended)
         .map(|version| version.files[0].path.as_str())
         .collect::<Vec<_>>();
-    assert_eq!(recommended, ["llama-Q4_K_M.gguf"]);
+    assert!(recommended.is_empty(), "equivalent unpriced versions remain tied");
     let drafter = |file: &str| match &version(&inspection, file).assessment {
         Some(ModelAssessment::Fits { drafter, .. }) => drafter.clone(),
         other => panic!("{file} fits: {other:?}"),
     };
     assert!(
         matches!(drafter("llama-Q4_K_M.gguf"), DrafterVerdict::Bound { .. }),
-        "the recommended version is composed with its preselected drafter, as it installs"
+        "the first fitting version is composed with its own preselected drafter"
     );
     assert!(
         matches!(drafter("llama-Q8_0.gguf"), DrafterVerdict::Bound { .. }),
-        "other fitting versions sharing the recommended model's fingerprint are composed with the same preselected drafter for like-for-like speed comparison"
+        "other fitting versions retain their own drafter assessment"
     );
     assert_eq!(version(&inspection, "llama-Q4_K_M.gguf").label, "Q4_K_M");
     assert_eq!(
@@ -1548,7 +1548,10 @@ async fn inspection_reports_its_progress_in_order_with_counts_and_each_verdict()
             _ => None,
         })
         .collect::<Vec<_>>();
-    assert!(drafters.iter().all(|(version, completed, total)| *version == "Q4_K_M" && completed <= total));
+    assert!(drafters.iter().all(|(_, completed, total)| completed <= total));
+    for label in ["Q4_K_M", "Q8_0"] {
+        assert!(drafters.iter().any(|(version, ..)| *version == label));
+    }
     let (_, completed, total) = drafters.last().copied().expect("drafter checks are reported");
     assert!(total >= 1);
     assert_eq!(completed, total, "every planned drafter check finishes");
@@ -3038,7 +3041,7 @@ async fn a_flat_llama_cpp_root_offers_only_the_models_own_repository_drafters() 
             &target,
             ContextChoice::Auto,
             &plain.profile,
-            None,
+            &std::collections::BTreeSet::new(),
             &crate::assessment::inspection_progress::InspectionProgress::silent(),
         )
         .await
@@ -6484,14 +6487,10 @@ async fn assessed_in(
     }
 }
 
-/// QA: a first catalog after install is assessed before the measurement job has recorded the
-/// device's graph memory, its graphs priced at the backend's bound, and a model that fit only
-/// under the device's own cost stayed refused until the service restarted: the pool kept the
-/// structure it started with and finished its models again over their first preparation. Once
-/// the record lands, the pool prepares the model again on the structure the records give, and
-/// offers it, with no restart.
+/// A changed graph price must invalidate the pool's original preparation
+/// so the new fit is offered without a service restart.
 #[tokio::test]
-async fn a_model_refused_at_the_graph_bound_is_offered_once_its_graph_cost_lands() {
+async fn a_model_refused_at_an_old_graph_price_is_offered_after_repricing() {
     use crate::assessment::measurement::MeasurementStatus;
     use magnitude_engine::assessment::{AssessmentSetup, AssessmentStructure, Measurements};
     use magnitude_executor::platform::GraphPricing;
@@ -6507,10 +6506,10 @@ async fn a_model_refused_at_the_graph_bound_is_offered_once_its_graph_cost_lands
     )
     .expect("the CPU backend is selectable");
     // The CPU records nothing of its graphs, so its records price them at none from the start.
-    // An unrecorded device's bound stands in for them: one no model fits beside.
+    // Simulate a stale price so expensive that no model fits beside it.
     let recorded = GraphPricing::Measured(seismic::GraphCost::None);
     assert_eq!(structure.selected.graph_cost, recorded);
-    structure.selected.graph_cost = GraphPricing::Bound(seismic::GraphCost::Pooled {
+    structure.selected.graph_cost = GraphPricing::Measured(seismic::GraphCost::Pooled {
         graph: 0,
         launch: 1 << 40,
         granule: 1,
@@ -6525,7 +6524,7 @@ async fn a_model_refused_at_the_graph_bound_is_offered_once_its_graph_cost_lands
         )
             .expect("the CPU environment"),
     );
-    let bound = environment.id.clone();
+    let stale = environment.id.clone();
     let fixture = fixture_from(
         Vec::new(),
         LocalModelsConfiguration::default(),
@@ -6549,9 +6548,9 @@ async fn a_model_refused_at_the_graph_bound_is_offered_once_its_graph_cost_lands
         crate::assessment::HostDevice::new(&crate::device_lock::DeviceLock::default(), false),
     );
     let within = std::time::Duration::from_secs(120);
-    let refused = tokio::time::timeout(within, assessed_in(&assessments, &bound))
+    let refused = tokio::time::timeout(within, assessed_in(&assessments, &stale))
         .await
-        .expect("the model is assessed at the bound");
+        .expect("the model is assessed at the stale price");
     assert!(
         matches!(refused.as_slice(), [ModelAssessment::DoesNotFit { .. }]),
         "{refused:?}"
@@ -6564,7 +6563,7 @@ async fn a_model_refused_at_the_graph_bound_is_offered_once_its_graph_cost_lands
     let measured = AssessmentEnvironment::new(Arc::clone(&stored.structure), stored.measurements.clone())
         .expect("the recorded environment")
         .id;
-    assert_ne!(measured, bound);
+    assert_ne!(measured, stale);
     status.send(MeasurementStatus::stored(stored)).expect("the pool watches");
     let offered = tokio::time::timeout(within, assessed_in(&assessments, &measured))
         .await
@@ -6718,7 +6717,7 @@ async fn explore_drafter_admission_keeps_fitting_drafter_after_environment_adopt
                 median: 1e-3,
                 interval: None,
                 samples: 1,
-            }),
+            }.into()),
         )]
     };
 
@@ -6771,6 +6770,7 @@ async fn explore_drafter_admission_keeps_fitting_drafter_after_environment_adopt
             records: Arc::new(make_record(1)),
             pending: false,
             streamed: Priced::Unavailable("resident test".to_owned()),
+            physics: None,
         },
     };
     assert!(
