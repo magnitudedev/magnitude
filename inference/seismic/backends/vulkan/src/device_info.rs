@@ -581,6 +581,22 @@ impl DeviceInfo {
         width == SubgroupWidth::Required32
     }
 
+    /// Whether the device reports `shaderFloat16`, `RoundingModeRTE` for fp16,
+    /// and `SignedZeroInfNanPreserve` for fp16, before the `float16_arithmetic`
+    /// runtime correctness probe has run.
+    pub(crate) fn queried_float16(&self) -> bool {
+        self.queried.shader_float16
+            && self.queried.shader_rounding_mode_rte_float16
+            && self.queried.shader_signed_zero_inf_nan_preserve_float16
+    }
+
+    /// The `(min, max)` hardware subgroup sizes reported by the physical device
+    /// (`VkPhysicalDeviceVulkan13Properties`).
+    #[cfg(test)]
+    pub(crate) fn queried_subgroup_size_bounds(&self) -> (u32, u32) {
+        (self.queried.min_subgroup_size, self.queried.max_subgroup_size)
+    }
+
     /// Whether the device reports `VK_KHR_cooperative_matrix` and the
     /// `f16 x f16 -> f32` 16x16x16 subgroup shape, before the
     /// `cooperative_matrix_f16` runtime correctness probe has run.
@@ -650,8 +666,32 @@ impl Description {
     /// floor.
     pub fn properties(&self, probed: &Probed) -> Result<Properties, String> {
         self.floor.clone()?;
-        Ok(seismic_lang::device::vulkan::describe(&self.info.queried, probed)
-            .expect("a device meeting the floor answers every property query"))
+        let properties = seismic_lang::device::vulkan::describe(&self.info.queried, probed)
+            .expect("a device meeting the floor answers every property query");
+        match &probed.logical_subgroup_ops {
+            Some(seismic_lang::device::ProbeResult::Answer(false)) => {
+                let message = format!(
+                    "logical_subgroup_ops probe failed on {} ({}, {} lanes): driver/compiler miscomputed logical subgroup operations",
+                    self.info.name,
+                    self.info.driver_info,
+                    properties.subgroup_width.get(),
+                );
+                tracing::error!("{message}");
+                return Err(message);
+            }
+            Some(seismic_lang::device::ProbeResult::Unanswerable(reason)) => {
+                let message = format!(
+                    "logical_subgroup_ops probe failed on {} ({}, {} lanes): {reason}",
+                    self.info.name,
+                    self.info.driver_info,
+                    properties.subgroup_width.get(),
+                );
+                tracing::error!("{message}");
+                return Err(message);
+            }
+            Some(seismic_lang::device::ProbeResult::Answer(true)) | None => {}
+        }
+        Ok(properties)
     }
 }
 
@@ -664,6 +704,8 @@ struct Queried {
     nv_shader_sm_count: Option<u64>,
     subgroup_width: Option<SubgroupWidth>,
     min_subgroup_size: u32,
+    #[cfg_attr(not(test), allow(dead_code))]
+    max_subgroup_size: u32,
     max_compute_work_group_invocations: u32,
     max_compute_shared_memory_size: u32,
     max_compute_work_group_count: [u32; 3],
@@ -973,6 +1015,7 @@ pub(crate) fn describe(
         nv_shader_sm_count,
         subgroup_width,
         min_subgroup_size: v13.min_subgroup_size,
+        max_subgroup_size: v13.max_subgroup_size,
         max_compute_work_group_invocations: base.limits.max_compute_work_group_invocations,
         max_compute_shared_memory_size: base.limits.max_compute_shared_memory_size,
         max_compute_work_group_count: base.limits.max_compute_work_group_count,
@@ -1351,6 +1394,7 @@ mod tests {
             nv_shader_sm_count: None,
             subgroup_width: Some(SubgroupWidth::Required32),
             min_subgroup_size: 32,
+            max_subgroup_size: 64,
             max_compute_work_group_invocations: 1024,
             max_compute_shared_memory_size: 65536,
             max_compute_work_group_count: [65535; 3],
@@ -1397,6 +1441,7 @@ mod tests {
             nv_shader_sm_count: None,
             subgroup_width: Some(SubgroupWidth::Required32),
             min_subgroup_size: 32,
+            max_subgroup_size: 64,
             max_compute_work_group_invocations: 1024,
             max_compute_shared_memory_size: 65536,
             max_compute_work_group_count: [65535; 3],
@@ -1467,5 +1512,61 @@ mod tests {
         let nvidia = device_for(vk::DriverId::NVIDIA_PROPRIETARY).formation(&properties);
         assert!(!nvidia.merge_maximal_reconvergence_returns);
         assert!(!nvidia.inline_calls);
+    }
+
+    #[test]
+    fn float16_probe_gates_formation_float16_and_matrix_in_sync() {
+        use seismic_lang::device::{ProbeResult, Probes};
+        let queried = Queried {
+            device_type: DeviceType::Integrated,
+            amd_compute_units: Some(11),
+            nv_shader_sm_count: None,
+            subgroup_width: Some(SubgroupWidth::Fixed64),
+            min_subgroup_size: 64,
+            max_subgroup_size: 64,
+            max_compute_work_group_invocations: 1024,
+            max_compute_shared_memory_size: 65536,
+            max_compute_work_group_count: [65535; 3],
+            shader_float16: true,
+            shader_rounding_mode_rte_float16: true,
+            shader_signed_zero_inf_nan_preserve_float16: true,
+            shader_rounding_mode_rte_float32: true,
+            cooperative_matrix: true,
+            cooperative_matrix_f16_16x16x16: true,
+            integer_dot_product_4x8_mixed_signedness_accelerated: true,
+            shader_buffer_float32_atomic_add: true,
+            shader_shared_int64_atomics: true,
+            shader_denorm_preserve_float32: true,
+            shader_fma: ShaderFma::default(),
+            shader_subgroup_uniform_control_flow: true,
+            shader_maximal_reconvergence: true,
+        };
+
+        // Unrun probe takes safe value: float16 = false.
+        let unprobed = seismic_lang::device::vulkan::describe(&queried, &Probed::default()).unwrap();
+        assert!(!unprobed.float16.holds());
+        assert!(!FormationTarget::of(&unprobed, true, false, true).float16);
+
+        // Failed float16_arithmetic probe disables float16 AND keeps matrix == false
+        // even if cooperative_matrix_f16 answered 1 (preserving the device.matrix == SEISMIC_HAS_MATRIX invariant).
+        let mut failed = Probed::default();
+        failed.record("float16_arithmetic", ProbeResult::Answer(0)).unwrap();
+        failed.record("cooperative_matrix_f16", ProbeResult::Answer(1)).unwrap();
+        let failed_props = seismic_lang::device::vulkan::describe(&queried, &failed).unwrap();
+        assert!(!failed_props.float16.holds());
+        assert!(!failed_props.matrix.holds());
+        let failed_target = FormationTarget::of(&failed_props, true, false, true);
+        assert!(!failed_target.float16);
+        assert!(!failed_target.matrix);
+        assert_eq!(failed_target.matrix, failed_props.matrix.holds());
+
+        // Passing float16_arithmetic probe enables float16 cleanly.
+        let mut passed = Probed::default();
+        passed.record("float16_arithmetic", ProbeResult::Answer(1)).unwrap();
+        let passed_props = seismic_lang::device::vulkan::describe(&queried, &passed).unwrap();
+        assert!(passed_props.float16.holds());
+        let passed_target = FormationTarget::of(&passed_props, true, false, true);
+        assert!(passed_target.float16);
+        assert_eq!(passed_target.subgroup_lanes, 64);
     }
 }

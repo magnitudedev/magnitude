@@ -19,6 +19,13 @@ const MIB: u64 = 1 << 20;
 /// buffers, indirect buffers, and descriptor pools during `vkQueueSubmit2`.
 const VULKAN_COMMAND_SUBMIT_HEADROOM_MIN: u64 = 16 * MIB;
 
+/// Minimum submission and driver headroom reserved on a `DEVICE_LOCAL` heap of
+/// a multi-heap unified APU (`host_tier_heap.is_none()` and `device_heaps.len() > 1`).
+const UNIFIED_MULTI_HEAP_DL_RESERVE_MIN: u64 = 64 * MIB;
+/// Upper cap on submission and driver headroom reserved on a `DEVICE_LOCAL`
+/// heap of a multi-heap unified APU.
+const UNIFIED_MULTI_HEAP_DL_RESERVE_MAX: u64 = 512 * MIB;
+
 /// Submission, staging, control-word, and WDDM VidMm non-local headroom
 /// reserved below a Windows WDDM non-local (Shared GPU Memory) budget:
 ///
@@ -115,6 +122,46 @@ pub const fn vulkan_non_device_local_submit_reserve(
     staging_bound
         .saturating_add(upload_bound)
         .saturating_add(command_bound)
+}
+
+/// Single-owner submission and driver headroom reserved on a `DEVICE_LOCAL`
+/// heap of a multi-heap unified APU (`host_tier_heap.is_none()` and
+/// `device_heaps.len() > 1`, e.g. Linux RADV Vega 11 exposing a 9.10 GiB
+/// `DEVICE_LOCAL` heap paired with a 4.55 GiB non-device-local heap, or
+/// multi-heap Windows AMD APUs).
+///
+/// Prevents storage pools and granule blocks from packing the `DEVICE_LOCAL`
+/// heap to ~99.9% and starving `amdgpu_cs_ioctl` / TTM BO validation
+/// (`VK_ERROR_DEVICE_LOST`, Issue #615), while spilling remaining allocations
+/// cleanly onto the sibling unified heap in `device_heaps`.
+///
+/// Formula:
+/// `max(heap_budget / 32, vulkan_non_device_local_submit_reserve(device_local_bytes, least_object))`
+/// clamped to `[64 MiB, 512 MiB]` and bounded by `heap_budget / 4` so small
+/// BIOS carve-out heaps (e.g. 256 MiB) keep at least 75% usable.
+/// Both the reserve and `heap_budget - reserve` are continuous and monotone
+/// non-decreasing in `heap_budget`.
+pub const fn unified_multi_heap_device_local_reserve(
+    heap_budget: u64,
+    device_local_bytes: u64,
+    least_object: u64,
+) -> u64 {
+    let vk_submit = vulkan_non_device_local_submit_reserve(device_local_bytes, least_object);
+    let proportional = heap_budget / 32;
+    let raw = if proportional > vk_submit {
+        proportional
+    } else {
+        vk_submit
+    };
+    let clamped = if raw < UNIFIED_MULTI_HEAP_DL_RESERVE_MIN {
+        UNIFIED_MULTI_HEAP_DL_RESERVE_MIN
+    } else if raw > UNIFIED_MULTI_HEAP_DL_RESERVE_MAX {
+        UNIFIED_MULTI_HEAP_DL_RESERVE_MAX
+    } else {
+        raw
+    };
+    let quarter = heap_budget / 4;
+    if clamped < quarter { clamped } else { quarter }
 }
 
 /// Canonical reserve withheld below a discrete GPU's host-RAM aperture
@@ -222,5 +269,63 @@ mod tests {
             discrete_host_aperture_usable(false, 16 * GIB, 24 * GIB, Some(10 * MIB)),
             16 * GIB - 96 * MIB
         );
+    }
+
+    #[test]
+    fn unified_multi_heap_device_local_reserve_scales_monotonically_across_apu_geometries() {
+        // Vega 11 RADV (9.10 GiB = 9,318 MiB DEVICE_LOCAL + 4.55 GiB GTT, ~3.4 MiB least_object):
+        // 9318 MiB / 32 = 291 MiB reserve (~3.1% of heap[1]) so amdgpu_cs_ioctl never starves.
+        let vega11_budget = 9_541_304_320; // ~9,099.3 MiB
+        let vega11_reserve = unified_multi_heap_device_local_reserve(
+            vega11_budget,
+            vega11_budget,
+            3_500_000,
+        );
+        assert_eq!(vega11_reserve, vega11_budget / 32);
+        assert!(vega11_reserve > 280 * MIB && vega11_reserve < 300 * MIB);
+
+        // Radeon 780M 4 GiB carve-out -> 128 MiB reserve.
+        assert_eq!(
+            unified_multi_heap_device_local_reserve(4 * GIB, 4 * GIB, 12 * MIB),
+            128 * MIB
+        );
+
+        // Ryzen 5 7530U 256 MiB BIOS carve-out -> capped at quarter (64 MiB), keeping 192 MiB usable.
+        assert_eq!(
+            unified_multi_heap_device_local_reserve(256 * MIB, 256 * MIB, 4 * MIB),
+            64 * MIB
+        );
+
+        // Strix Halo Windows 11 70.71 GiB VGM -> capped at 512 MiB.
+        assert_eq!(
+            unified_multi_heap_device_local_reserve(70 * GIB, 74 * GIB, 32 * MIB),
+            512 * MIB
+        );
+
+        // Zero budget -> 0 reserve (no underflow).
+        assert_eq!(unified_multi_heap_device_local_reserve(0, 9 * GIB, 4 * MIB), 0);
+
+        // Monotonicity of both reserve and usable ceiling across all budget sizes.
+        let samples = [
+            0,
+            64 * MIB,
+            128 * MIB,
+            256 * MIB,
+            512 * MIB,
+            GIB,
+            2 * GIB,
+            4 * GIB,
+            9 * GIB,
+            16 * GIB,
+            32 * GIB,
+            70 * GIB,
+        ];
+        for pair in samples.windows(2) {
+            let (lo, hi) = (pair[0], pair[1]);
+            let r_lo = unified_multi_heap_device_local_reserve(lo, 9 * GIB, 4 * MIB);
+            let r_hi = unified_multi_heap_device_local_reserve(hi, 9 * GIB, 4 * MIB);
+            assert!(r_lo <= r_hi, "reserve monotone across {lo} -> {hi}");
+            assert!(lo - r_lo <= hi - r_hi, "usable monotone across {lo} -> {hi}");
+        }
     }
 }

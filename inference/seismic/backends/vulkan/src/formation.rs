@@ -1463,16 +1463,39 @@ impl DirectModule {
         )
     }
 
+    /// Like [`Self::compile`], but requests an explicit `required_subgroup_size`
+    /// (for testing 64-lane subgroup paths on hardware whose subgroup size
+    /// range spans `[32, 64]`).
+    #[cfg(test)]
+    pub(crate) fn compile_with_subgroup_size(
+        device: &Device,
+        entries: &[(&[u32], &ProgramEntry)],
+        required_subgroup_size: Option<u32>,
+    ) -> Result<(Self, Vec<u8>), NativeCompilationError> {
+        Self::compile_with_options(device, entries, created_with(device), required_subgroup_size)
+    }
+
     fn compile_with_flags(
         device: &Device,
         entries: &[(&[u32], &ProgramEntry)],
         flags: vk::PipelineCreateFlags,
+    ) -> Result<(Self, Vec<u8>), NativeCompilationError> {
+        let required_subgroup_size = device.info().requires_subgroup_size().then_some(SUBGROUP_WIDTH);
+        Self::compile_with_options(device, entries, flags, required_subgroup_size)
+    }
+
+    fn compile_with_options(
+        device: &Device,
+        entries: &[(&[u32], &ProgramEntry)],
+        flags: vk::PipelineCreateFlags,
+        required_subgroup_size: Option<u32>,
     ) -> Result<(Self, Vec<u8>), NativeCompilationError> {
         let (mut module, data) = Self::created(
             device,
             entries,
             &[],
             flags,
+            required_subgroup_size,
             |vulkan, cache| {
                 crate::instance::enumerate_bounded::<usize, u8>(
                     "vkGetPipelineCacheData",
@@ -1507,11 +1530,13 @@ impl DirectModule {
         pipelines: &[u8],
     ) -> Result<Option<Self>, NativeCompilationError> {
         let flags = vk::PipelineCreateFlags::FAIL_ON_PIPELINE_COMPILE_REQUIRED | created_with(device);
+        let required_subgroup_size = device.info().requires_subgroup_size().then_some(SUBGROUP_WIDTH);
         let Some((mut module, ())) = Self::created(
             device,
             entries,
             pipelines,
             flags,
+            required_subgroup_size,
             |_, _| Ok(()),
         )?
         else {
@@ -1532,6 +1557,7 @@ impl DirectModule {
         entries: &[(&[u32], &ProgramEntry)],
         kept: &[u8],
         flags: vk::PipelineCreateFlags,
+        required_subgroup_size: Option<u32>,
         after: impl FnOnce(&ash::Device, vk::PipelineCache) -> Result<T, NativeCompilationError>,
     ) -> Result<Option<(Self, T)>, NativeCompilationError> {
         let mut module = Self {
@@ -1547,7 +1573,7 @@ impl DirectModule {
             )
         }
         .map_err(|error| toolchain(format!("vkCreatePipelineCache failed: {error}")))?;
-        let created = module.create(cache, entries, flags).and_then(|served| {
+        let created = module.create(cache, entries, flags, required_subgroup_size).and_then(|served| {
             served
                 .then(|| after(vulkan, cache))
                 .transpose()
@@ -1564,6 +1590,7 @@ impl DirectModule {
         cache: vk::PipelineCache,
         entries: &[(&[u32], &ProgramEntry)],
         flags: vk::PipelineCreateFlags,
+        required_subgroup_size: Option<u32>,
     ) -> Result<bool, NativeCompilationError> {
         let device = self.device.clone();
         for (words, entry) in entries {
@@ -1571,9 +1598,9 @@ impl DirectModule {
             // validator does not know.
             let pipeline = if device.properties().fma_32.holds() {
                 let bound = seal::fma_khr(words).map_err(malformed)?;
-                self.pipeline(cache, &bound, entry, flags)?
+                self.pipeline(cache, &bound, entry, flags, required_subgroup_size)?
             } else {
-                self.pipeline(cache, words, entry, flags)?
+                self.pipeline(cache, words, entry, flags, required_subgroup_size)?
             };
             let Some(pipeline) = pipeline else {
                 return Ok(false);
@@ -1589,6 +1616,7 @@ impl DirectModule {
         words: &[u32],
         entry: &ProgramEntry,
         flags: vk::PipelineCreateFlags,
+        required_subgroup_size: Option<u32>,
     ) -> Result<Option<vk::Pipeline>, NativeCompilationError> {
         // Whether the module as shipped for this device reads its
         // subgroups; [`form`] also held its launch to whole ones where only
@@ -1622,7 +1650,7 @@ impl DirectModule {
             .map_entries(&entries)
             .data(&data);
         let mut subgroup = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
-            .required_subgroup_size(SUBGROUP_WIDTH);
+            .required_subgroup_size(required_subgroup_size.unwrap_or(SUBGROUP_WIDTH));
         let stage = vk::PipelineShaderStageCreateInfo::default()
             .flags(if full {
                 vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS
@@ -1633,7 +1661,7 @@ impl DirectModule {
             .module(shader)
             .name(c"main")
             .specialization_info(&specialization);
-        let stage = if self.device.info().requires_subgroup_size() {
+        let stage = if required_subgroup_size.is_some() {
             stage.push_next(&mut subgroup)
         } else {
             stage

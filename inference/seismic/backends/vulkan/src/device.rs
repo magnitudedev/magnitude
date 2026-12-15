@@ -2633,7 +2633,7 @@ impl Inner {
         let mut extensions: Vec<&CStr> = device_info::FLOOR_EXTENSIONS.to_vec();
         // Enabled wherever the device supports it, whether or not formation
         // takes the path, so the measurement job's probes reach it.
-        let matrix = properties.matrix.holds();
+        let matrix = info.queried_cooperative_matrix();
         if matrix {
             extensions.push(ash::khr::cooperative_matrix::NAME);
         }
@@ -2682,7 +2682,10 @@ impl Inner {
         let mut f12 = vk::PhysicalDeviceVulkan12Features::default()
             .buffer_device_address(true)
             .shader_int8(true)
-            .shader_float16(target.float16)
+            // Enabled wherever queried so probes opened with unrun `Probed`
+            // can validly test `OpCapability Float16`; `FormationTarget.float16`
+            // still decides whether formed kernels emit any fp16 operations.
+            .shader_float16(info.queried_float16())
             .storage_buffer8_bit_access(true)
             .scalar_block_layout(true)
             .timeline_semaphore(true)

@@ -453,7 +453,7 @@ mod tests {
         let program = directory.join("probe");
         std::fs::write(
             &program,
-            "#!/bin/sh\n[ \"$1 $2 $3\" = 'seismic-probe vulkan device' ] || exit 1\ncase \"$4\" in\n  rte_32_division) echo probing; echo 'answer 1' ;;\n  cooperative_matrix_f16) echo probing; echo 'answer 1' ;;\n  wide_accumulators) echo probing; echo 'the compiler trapped' >&2; kill -SEGV $$ ;;\n  thread_registers) [ -e \"$0.ran\" ] && { echo probing; kill -KILL $$; }; touch \"$0.ran\"; echo 'no device' >&2; kill -SEGV $$ ;;\n  register_file) echo probing; echo 'registers: measured' >&2; echo 'answer 65536' ;;\nesac\n",
+            "#!/bin/sh\n[ \"$1 $2 $3\" = 'seismic-probe vulkan device' ] || exit 1\ncase \"$4\" in\n  rte_32_division) echo probing; echo 'answer 1' ;;\n  float16_arithmetic) echo probing; echo 'answer 1' ;;\n  logical_subgroup_ops) echo probing; echo 'answer 1' ;;\n  cooperative_matrix_f16) echo probing; echo 'answer 1' ;;\n  wide_accumulators) echo probing; echo 'the compiler trapped' >&2; kill -SEGV $$ ;;\n  thread_registers) [ -e \"$0.ran\" ] && { echo probing; kill -KILL $$; }; touch \"$0.ran\"; echo 'no device' >&2; kill -SEGV $$ ;;\n  register_file) echo probing; echo 'registers: measured' >&2; echo 'answer 65536' ;;\nesac\n",
         )
         .unwrap();
         use std::os::unix::fs::PermissionsExt;
@@ -469,10 +469,12 @@ mod tests {
         let first = run::<Probed>(&store, &identity, 1, &program, &device, later);
         let kept = first.kept.iter().map(|kept| (kept.probe, kept.result.clone())).collect::<Vec<_>>();
         assert_eq!(kept[0], ("rte_32_division", ProbeResult::Answer(1)));
-        assert_eq!(kept[1], ("cooperative_matrix_f16", ProbeResult::Answer(1)));
-        assert!(matches!(&kept[2], ("wide_accumulators", ProbeResult::Unanswerable(reason)) if reason.contains("the compiler trapped")));
-        assert_eq!(kept[3], ("register_file", ProbeResult::Answer(65536)));
-        assert_eq!(first.kept[3].report, "registers: measured");
+        assert_eq!(kept[1], ("float16_arithmetic", ProbeResult::Answer(1)));
+        assert_eq!(kept[2], ("logical_subgroup_ops", ProbeResult::Answer(1)));
+        assert_eq!(kept[3], ("cooperative_matrix_f16", ProbeResult::Answer(1)));
+        assert!(matches!(&kept[4], ("wide_accumulators", ProbeResult::Unanswerable(reason)) if reason.contains("the compiler trapped")));
+        assert_eq!(kept[5], ("register_file", ProbeResult::Answer(65536)));
+        assert_eq!(first.kept[5].report, "registers: measured");
         assert!(matches!(&first.failures[..], [ProbeFailure::Failed { probe: "thread_registers", reason }] if reason.contains("before it began probing")));
         let probed: Probed = stored(&store, &identity, 1);
         assert_eq!(probed.unrun(), ["thread_registers"]);

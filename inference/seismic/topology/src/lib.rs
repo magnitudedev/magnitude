@@ -27,8 +27,8 @@ mod tests;
 
 pub use aperture::{
     discrete_host_aperture_reserve, discrete_host_aperture_usable,
-    vulkan_non_device_local_submit_reserve, wddm_non_local_headroom, wddm_non_local_reserve,
-    wddm_non_local_room,
+    unified_multi_heap_device_local_reserve, vulkan_non_device_local_submit_reserve,
+    wddm_non_local_headroom, wddm_non_local_reserve, wddm_non_local_room,
 };
 pub use kind::{HostReads, Kind, KindMemory, KindReport, NativeKind, Reach};
 pub use limits::{parse_gpu_physical_identity, MemoryLimits, StoreMemoryLimit};

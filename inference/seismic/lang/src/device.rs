@@ -659,6 +659,8 @@ properties! {
     probes {
         // `seismic_vulkan::probe`: each probe's kernel and its expected result.
         rte_32_division: Support,
+        float16_arithmetic: Support,
+        logical_subgroup_ops: Support,
         cooperative_matrix_f16: Support,
         wide_accumulators: Support,
         thread_registers: Count,
@@ -675,15 +677,26 @@ properties! {
         max_grid_y: Count = query(max_compute_work_group_count_y);
         max_grid_z: Count = query(max_compute_work_group_count_z);
         // Vulkan-specific extensions and driver probes.
+        // Native fp16 arithmetic (`OpCapability Float16`, `RoundingModeRTE 16`,
+        // `SignedZeroInfNanPreserve 16`): hardware conversion and mixed-width
+        // fma/pack/unpack must match IEEE-754 f16 bit-for-bit (#615).
         float16: Support = query(shader_float16)
             & query(shader_rounding_mode_rte_float16)
-            & query(shader_signed_zero_inf_nan_preserve_float16);
+            & query(shader_signed_zero_inf_nan_preserve_float16)
+            & probe(float16_arithmetic);
+        // Logical 32-lane subgroup operations (`subgroupAdd/Min/Max/All` on
+        // 32-lane hardware, `subgroupClustered*` + `SEISMIC_LANE_BASE` shuffle
+        // + high-half ballot on 64-lane hardware) verified bit-exact (#615).
+        logical_subgroup_ops: Support = probe(logical_subgroup_ops);
         // `VK_KHR_cooperative_matrix` f16 16x16x16 computes finite, accurate
         // outputs through both BDA and shared-memory `coopMatLoad`: Mesa ANV on
         // Intel Xe-LPG+ (Arrow Lake, #314) advertises the shape while producing
-        // non-finite outputs under forced 32-lane subgroups.
+        // non-finite outputs under forced 32-lane subgroups. Also requires
+        // `float16_arithmetic` so `device.matrix` and `SEISMIC_HAS_MATRIX`
+        // agree unconditionally.
         matrix: Support = query(cooperative_matrix)
             & query(cooperative_matrix_f16_16x16x16)
+            & probe(float16_arithmetic)
             & probe(cooperative_matrix_f16);
         // A subgroup's cooperative-matrix accumulator arrays of 8 and 16
         // fragments in the flash-attention body compute correctly: the
@@ -691,6 +704,7 @@ properties! {
         // accumulator arrays in an earlier form of the body.
         wide_accumulators: Support = query(cooperative_matrix)
             & query(cooperative_matrix_f16_16x16x16)
+            & probe(float16_arithmetic)
             & probe(wide_accumulators);
         // `RoundingModeRTE 32` forms and rounds fp32 as declared: the NVIDIA
         // 580 driver's compiler traps on fp32 `OpFDiv` under it.
@@ -926,6 +940,8 @@ mod tests {
         let answers = Answers { matrix: Some(true), later_asked: Default::default() };
         let unmeasured = vulkan::describe(&answers, &vulkan::Probed::default()).unwrap();
         assert!(!unmeasured.rounding_rte_32.holds());
+        assert!(!unmeasured.float16.holds());
+        assert!(!unmeasured.logical_subgroup_ops.holds());
         assert!(!unmeasured.matrix.holds());
         assert!(!unmeasured.wide_accumulators.holds());
         assert_eq!(unmeasured.registers_per_group.get(), None);
@@ -935,6 +951,8 @@ mod tests {
         let mut probed = vulkan::Probed::default();
         assert_eq!(probed.unrun().len(), <vulkan::Probed as Probes>::PROBES.len());
         probed.record("rte_32_division", ProbeResult::Answer(1)).unwrap();
+        probed.record("float16_arithmetic", ProbeResult::Answer(1)).unwrap();
+        probed.record("logical_subgroup_ops", ProbeResult::Answer(1)).unwrap();
         probed.record("cooperative_matrix_f16", ProbeResult::Answer(1)).unwrap();
         probed.record("wide_accumulators", ProbeResult::Unanswerable("the compiler crashed".into())).unwrap();
         probed.record("register_file", ProbeResult::Answer(65536)).unwrap();
@@ -943,6 +961,7 @@ mod tests {
         assert_eq!(probed.unrun(), ["thread_registers"]);
         let measured = vulkan::describe(&answers, &probed).unwrap();
         assert!(measured.rounding_rte_32.holds());
+        assert!(measured.logical_subgroup_ops.holds());
         assert!(measured.matrix.holds());
         assert!(!measured.wide_accumulators.holds());
         assert_eq!(measured.registers_per_group.get(), Some(65536));
