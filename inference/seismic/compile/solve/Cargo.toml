@@ -1,0 +1,23 @@
+[package]
+name = "seismic-solve"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+seismic-lang.workspace = true
+seismic-loop-ir = { path = "../loop-ir" }
+seismic-measure.workspace = true
+seismic-memory.workspace = true
+seismic-operand = { path = "../operand" }
+seismic-schedule = { path = "../schedule" }
+seismic-topology.workspace = true
+serde.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+seismic-operand = { path = "../operand", features = ["fixtures"] }
+seismic-schedule = { path = "../schedule", features = ["test-fixtures"] }
+
+[lints]
+workspace = true
