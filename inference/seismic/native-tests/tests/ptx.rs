@@ -1,37 +1,45 @@
-//! The CUDA device library (the CUDA prelude's inline-PTX helpers), one
-//! fixture per helper group, run on every available CUDA device against host
-//! references. Hosts without a CUDA device run nothing. Each formation's
-//! wall time (NVRTC compilation plus module load) is printed.
+//! Real CUDA instruction tests. Each checked entry embeds its own shader,
+//! runs through the runtime's authored launch path, and is compared with an
+//! independent host reference. A requested CUDA backend must be available.
 
-use seismic::{
-    BackendName, Device, Element, NativeKernel, NativeSpecialization, Tensor,
-};
+use seismic::{BackendName, Device, Element, Tensor};
 use seismic_native_tests::{
-    ptx_approximate, ptx_cp_async, ptx_dp4a_s8, ptx_dp4a_u8s8, ptx_ldmatrix, ptx_ldmatrix_trans,
-    ptx_load_nc, ptx_mma_m16n8k16, ptx_mma_m16n8k32_s8, ptx_pack, ptx_redux_s32, ptx_redux_u32,
-    ptx_rounded, ptx_shuffle, ptx_unpack,
+    ptx_approximate, ptx_cp_async, ptx_dp4a, ptx_ldmatrix, ptx_ldmatrix_trans, ptx_load_nc,
+    ptx_mma_m16n8k16_bf16, ptx_mma_m16n8k16_f16, ptx_mma_m16n8k32_s8, ptx_pack_bf16, ptx_pack_f16,
+    ptx_redux_s32, ptx_redux_u32, ptx_rounded, ptx_shuffle, ptx_unpack_bf16, ptx_unpack_f16,
 };
 use std::time::Instant;
 
-/// The CUDA device, where the host has one or the runner requests CUDA
-/// ([`seismic_native_tests::fresh_device`]): unstored, so each formation's
-/// wall time is its compile.
 fn cuda_devices() -> Vec<Device> {
-    seismic_native_tests::fresh_device(BackendName::Cuda).into_iter().collect()
+    seismic_native_tests::fresh_device(BackendName::Cuda)
+        .into_iter()
+        .collect()
 }
 
-/// Form a native kernel, reporting the formation's wall time.
-fn formed<E: seismic::Entry>(
-    label: &str,
-    form: impl FnOnce() -> Result<NativeKernel<E>, seismic::LoadError>,
-) -> NativeKernel<E> {
-    let started = Instant::now();
-    let kernel = form().unwrap_or_else(|error| panic!("{label}: {error}"));
-    eprintln!(
-        "formation {label}: {:.1} ms",
-        started.elapsed().as_secs_f64() * 1e3
-    );
-    kernel
+/// Every generated fixture has a fixed element signature and uses the
+/// default precision policy. Verify the actual formation, including its
+/// math options, before inspecting any output.
+macro_rules! formed {
+    ($device:expr, $entry:ident) => {{
+        let started = Instant::now();
+        let kernel = $device
+            .prepare_native_kernel::<$entry::Entry>(&$entry::Spec {
+                precision: Default::default(),
+            })
+            .unwrap_or_else(|error| panic!("{}: {error:?}", stringify!($entry)));
+        eprintln!(
+            "formation {}: {:.1} ms",
+            stringify!($entry),
+            started.elapsed().as_secs_f64() * 1e3
+        );
+        let program = kernel.formed().expect("CUDA kernel was formed");
+        assert!(program.is_native());
+        let artifact = &program.artifact_identity().0;
+        let major = seismic_cuda::nvrtc::BUNDLED_MAJOR;
+        assert!(artifact.contains(&format!("nvrtc {major}.")), "{artifact}");
+        assert!(artifact.contains("--fmad=false"), "{artifact}");
+        kernel
+    }};
 }
 
 fn tensor(charges: &seismic::Charges, element: Element, extents: &[u64], bytes: Vec<u8>) -> Tensor {
@@ -60,9 +68,9 @@ fn u16_bytes(values: &[u16]) -> Vec<u8> {
 }
 
 fn words<const N: usize>(tensor: &Tensor) -> Vec<[u8; N]> {
-    tensor
-        .read_to_host()
-        .expect("host read")
+    let bytes = tensor.read_to_host().expect("host read");
+    assert!(bytes.len().is_multiple_of(N));
+    bytes
         .chunks_exact(N)
         .map(|word| word.try_into().expect("word"))
         .collect()
@@ -110,45 +118,7 @@ impl Sequence {
     }
 }
 
-/// Round-to-nearest-even f32 → bf16 for non-NaN values.
-fn bf16_bits(value: f32) -> u16 {
-    let bits = value.to_bits();
-    ((bits + 0x7fff + ((bits >> 16) & 1)) >> 16) as u16
-}
-
-/// Round-to-nearest-even f32 → f16 for non-NaN values.
-fn f16_bits(value: f32) -> u16 {
-    let bits = value.to_bits();
-    let sign = ((bits >> 16) & 0x8000) as u16;
-    let exponent = ((bits >> 23) & 0xff) as i32;
-    let mantissa = bits & 0x7f_ffff;
-    if exponent == 0xff {
-        return sign | 0x7c00;
-    }
-    let biased = exponent - 127 + 15;
-    if biased >= 0x1f {
-        return sign | 0x7c00;
-    }
-    let round = |value: u32, shift: u32| {
-        let half = 1u32 << (shift - 1);
-        let remainder = value & ((1u32 << shift) - 1);
-        let truncated = value >> shift;
-        if remainder > half || (remainder == half && truncated & 1 == 1) {
-            truncated + 1
-        } else {
-            truncated
-        }
-    };
-    if biased <= 0 {
-        if biased < -10 {
-            return sign;
-        }
-        // Subnormal result: units of 2^-24.
-        return sign | round(mantissa | 0x80_0000, (14 - biased) as u32) as u16;
-    }
-    // A carry out of the mantissa increments the exponent (to infinity at the top).
-    sign | round(((biased as u32) << 23) | mantissa, 13) as u16
-}
+use seismic_native_tests::rounding::{bf16_bits, f16_bits};
 
 /// Exact f16 → f32.
 fn f16_value(bits: u16) -> f32 {
@@ -192,23 +162,20 @@ fn mma_m16n8k16_matches_the_f32_reference_for_f16_and_bf16() {
                 |values: &[f32]| u16_bytes(&values.iter().map(|v| encode(*v)).collect::<Vec<_>>());
             let a_tensor = tensor(&charges, element, &[16, k as u64], encoded(&a));
             let b_tensor = tensor(&charges, element, &[8, k as u64], encoded(&b));
-            let kernel = formed(&format!("ptx_mma_m16n8k16 {name}"), || {
-                ptx_mma_m16n8k16::native_for_device_with(
-                    &device,
-                    ptx_mma_m16n8k16::Elements { E: element },
-                    &NativeSpecialization::new().with_static("K", k as u64),
-                )
-            });
-            let artifact = &kernel.artifact().0;
-            assert!(artifact.contains("nvrtc 12."), "{artifact}");
-            assert!(artifact.contains("--fmad=false"), "{artifact}");
-            let result = kernel
-                .call(&charges, ptx_mma_m16n8k16::Args {
-                    a: &a_tensor,
-                    b: &b_tensor,
-                })
-                .expect("call");
-            assert_eq!(read_f32(&result.value), expected, "{name}");
+            let a = &a_tensor;
+            let b = &b_tensor;
+            let result = if element == Element::f16() {
+                formed!(device, ptx_mma_m16n8k16_f16)
+                    .call(&charges, ptx_mma_m16n8k16_f16::Args { a, b })
+                    .expect("f16 MMA")
+                    .value
+            } else {
+                formed!(device, ptx_mma_m16n8k16_bf16)
+                    .call(&charges, ptx_mma_m16n8k16_bf16::Args { a, b })
+                    .expect("bf16 MMA")
+                    .value
+            };
+            assert_eq!(read_f32(&result), expected, "{name}");
         }
     }
 }
@@ -231,17 +198,15 @@ fn mma_m16n8k32_s8_matches_the_integer_reference() {
                 (0..k).map(|l| a[i * k + l] * b[j * k + l]).sum::<i32>()
             })
             .collect::<Vec<_>>();
-        let kernel = formed("ptx_mma_m16n8k32_s8", || {
-            ptx_mma_m16n8k32_s8::native_for_device(
-                &device,
-                &NativeSpecialization::new().with_static("K", k as u64),
-            )
-        });
+        let kernel = formed!(device, ptx_mma_m16n8k32_s8);
         let result = kernel
-            .call(&charges, ptx_mma_m16n8k32_s8::Args {
-                a: &tensor(&charges, Element::i32(), &[16, k as u64], i32_bytes(&a)),
-                b: &tensor(&charges, Element::i32(), &[8, k as u64], i32_bytes(&b)),
-            })
+            .call(
+                &charges,
+                ptx_mma_m16n8k32_s8::Args {
+                    a: &tensor(&charges, Element::i32(), &[16, k as u64], i32_bytes(&a)),
+                    b: &tensor(&charges, Element::i32(), &[8, k as u64], i32_bytes(&b)),
+                },
+            )
             .expect("call");
         assert_eq!(read_i32(&result.value), expected);
     }
@@ -262,24 +227,16 @@ fn ldmatrix_fragments_reproduce_and_transpose_every_matrix() {
                 values[m * 64 + c * 8 + r]
             })
             .collect::<Vec<_>>();
-        for count in [1u64, 2, 4] {
-            let specialization = NativeSpecialization::new().with_param("COUNT", count);
-            let elements = || ptx_ldmatrix::Elements { E: Element::f16() };
-            let plain = formed(&format!("ptx_ldmatrix x{count}"), || {
-                ptx_ldmatrix::native_for_device_with(&device, elements(), &specialization)
-            });
-            let result = plain.call(&charges, ptx_ldmatrix::Args { x: &x }).expect("call");
+        let plain = formed!(device, ptx_ldmatrix);
+        let trans = formed!(device, ptx_ldmatrix_trans);
+        for count in [1, 2, 4] {
+            let result = plain
+                .call(&charges, ptx_ldmatrix::Args { x: &x, count })
+                .expect("ldmatrix");
             assert_eq!(read_u16(&result.value), values, "x{count}");
-            let trans = formed(&format!("ptx_ldmatrix_trans x{count}"), || {
-                ptx_ldmatrix_trans::native_for_device_with(
-                    &device,
-                    ptx_ldmatrix_trans::Elements { E: Element::f16() },
-                    &specialization,
-                )
-            });
             let result = trans
-                .call(&charges, ptx_ldmatrix_trans::Args { x: &x })
-                .expect("call");
+                .call(&charges, ptx_ldmatrix_trans::Args { x: &x, count })
+                .expect("ldmatrix.trans");
             assert_eq!(read_u16(&result.value), transposed, "x{count}.trans");
         }
     }
@@ -289,19 +246,16 @@ fn ldmatrix_fragments_reproduce_and_transpose_every_matrix() {
 fn cp_async_pipelines_copy_with_a_zero_filled_tail() {
     for device in cuda_devices() {
         let charges = seismic::Charges::tally(&device);
+        let kernel = formed!(device, ptx_cp_async);
         for n in [5003usize, 1000, 3] {
             let values = (0..n)
                 .map(|index| index as f32 * 0.5 - 7.0)
                 .collect::<Vec<_>>();
             let x = tensor(&charges, Element::f32(), &[n as u64], f32_bytes(&values));
-            for stages in [1u64, 2, 3] {
-                let kernel = formed(&format!("ptx_cp_async stages {stages} n {n}"), || {
-                    ptx_cp_async::native_for_device(
-                        &device,
-                        &NativeSpecialization::new().with_param("STAGES", stages),
-                    )
-                });
-                let result = kernel.call(&charges, ptx_cp_async::Args { x: &x }).expect("call");
+            for stages in [1, 2, 3] {
+                let result = kernel
+                    .call(&charges, ptx_cp_async::Args { x: &x, stages })
+                    .expect("cp.async");
                 let copied = read_f32(&result.value);
                 assert!(
                     !copied[0].is_nan(),
@@ -317,22 +271,16 @@ fn cp_async_pipelines_copy_with_a_zero_filled_tail() {
 fn non_coherent_loads_and_prefetch_copy_every_element() {
     for device in cuda_devices() {
         let charges = seismic::Charges::tally(&device);
+        let kernel = formed!(device, ptx_load_nc);
         for n in [5003usize, 4096, 2, 1] {
             let values = (0..n)
                 .map(|index| (index as f32).sqrt())
                 .collect::<Vec<_>>();
             let x = tensor(&charges, Element::f32(), &[n as u64], f32_bytes(&values));
-            for no_allocate in [0u64, 1] {
-                let kernel = formed(
-                    &format!("ptx_load_nc no_allocate {no_allocate} n {n}"),
-                    || {
-                        ptx_load_nc::native_for_device(
-                            &device,
-                            &NativeSpecialization::new().with_param("NO_ALLOCATE", no_allocate),
-                        )
-                    },
-                );
-                let result = kernel.call(&charges, ptx_load_nc::Args { x: &x }).expect("call");
+            for no_allocate in [0, 1] {
+                let result = kernel
+                    .call(&charges, ptx_load_nc::Args { x: &x, no_allocate })
+                    .expect("ld.global.nc");
                 assert_eq!(
                     read_f32(&result.value),
                     values,
@@ -365,13 +313,19 @@ fn shuffles_and_butterfly_reductions_match_the_lane_reference() {
                 expected[place(4)] = largest;
             }
         }
-        let kernel = formed("ptx_shuffle", || {
-            ptx_shuffle::native_for_device(&device, &NativeSpecialization::new())
-        });
+        let kernel = formed!(device, ptx_shuffle);
         let result = kernel
-            .call(&charges, ptx_shuffle::Args {
-                x: &tensor(&charges, Element::f32(), &[w as u64, 32], f32_bytes(&values)),
-            })
+            .call(
+                &charges,
+                ptx_shuffle::Args {
+                    x: &tensor(
+                        &charges,
+                        Element::f32(),
+                        &[w as u64, 32],
+                        f32_bytes(&values),
+                    ),
+                },
+            )
             .expect("call");
         assert_eq!(read_f32(&result.value), expected);
     }
@@ -386,43 +340,55 @@ fn redux_matches_the_integer_reference_for_signed_and_unsigned() {
         let signed = (0..w * 32)
             .map(|_| sequence.between(-1000, 1000))
             .collect::<Vec<_>>();
-        let unsigned = (0..w * 32)
-            .map(|_| sequence.between(0, 100_000))
+        let mut unsigned = (0..w * 32)
+            .map(|_| sequence.between(0, 100_000) as u32)
             .collect::<Vec<_>>();
-        let expected = |values: &[i32]| {
+        // Straddle the sign boundary without overflowing the unsigned sum.
+        unsigned[0] |= 1 << 31;
+        fn expected<T: Copy + Ord + std::iter::Sum>(values: &[T]) -> Vec<T> {
             values
                 .chunks_exact(32)
                 .flat_map(|row| {
                     [
-                        row.iter().sum::<i32>(),
+                        row.iter().copied().sum::<T>(),
                         *row.iter().min().expect("row"),
                         *row.iter().max().expect("row"),
                     ]
                 })
-                .collect::<Vec<_>>()
-        };
-        let s32 = formed("ptx_redux_s32", || {
-            ptx_redux_s32::native_for_device(&device, &NativeSpecialization::new())
-        })
-        .call(&charges, ptx_redux_s32::Args {
-            x: &tensor(&charges, Element::i32(), &[w as u64, 32], i32_bytes(&signed)),
-        })
-        .expect("call");
-        assert_eq!(read_i32(&s32.value), expected(&signed));
-        // The unsigned values are below 2^31, so their i32 view orders the same.
-        let u32 = formed("ptx_redux_u32", || {
-            ptx_redux_u32::native_for_device(&device, &NativeSpecialization::new())
-        })
-        .call(&charges, ptx_redux_u32::Args {
-            x: &tensor(
+                .collect()
+        }
+        let s32 = formed!(device, ptx_redux_s32)
+            .call(
                 &charges,
-                Element::u32(),
-                &[w as u64, 32],
-                i32_bytes(&unsigned),
-            ),
-        })
-        .expect("call");
-        assert_eq!(read_i32(&u32.value), expected(&unsigned));
+                ptx_redux_s32::Args {
+                    x: &tensor(
+                        &charges,
+                        Element::i32(),
+                        &[w as u64, 32],
+                        i32_bytes(&signed),
+                    ),
+                },
+            )
+            .expect("call");
+        assert_eq!(read_i32(&s32.value), expected(&signed));
+        let unsigned_result = formed!(device, ptx_redux_u32)
+            .call(
+                &charges,
+                ptx_redux_u32::Args {
+                    x: &tensor(
+                        &charges,
+                        Element::u32(),
+                        &[w as u64, 32],
+                        unsigned.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                    ),
+                },
+            )
+            .expect("call");
+        let actual: Vec<_> = words::<4>(&unsigned_result.value)
+            .into_iter()
+            .map(u32::from_le_bytes)
+            .collect();
+        assert_eq!(actual, expected(&unsigned));
     }
 }
 
@@ -451,31 +417,26 @@ fn dp4a_matches_the_byte_dot_product_reference() {
         };
         let b_tensor = tensor(&charges, Element::i32(), &[n as u64, 4], i32_bytes(&b));
         let acc_tensor = tensor(&charges, Element::i32(), &[n as u64], i32_bytes(&acc));
-        let s8 = formed("ptx_dp4a_s8", || {
-            ptx_dp4a_s8::native_for_device(&device, &NativeSpecialization::new())
-        })
-        .call(&charges, ptx_dp4a_s8::Args {
-            a: &tensor(&charges, Element::i32(), &[n as u64, 4], i32_bytes(&signed)),
-            b: &b_tensor,
-            acc: &acc_tensor,
-        })
-        .expect("call");
-        assert_eq!(read_i32(&s8.value), reference(&signed));
-        let u8s8 = formed("ptx_dp4a_u8s8", || {
-            ptx_dp4a_u8s8::native_for_device(&device, &NativeSpecialization::new())
-        })
-        .call(&charges, ptx_dp4a_u8s8::Args {
-            a: &tensor(
-                &charges,
-                Element::i32(),
-                &[n as u64, 4],
-                i32_bytes(&unsigned),
-            ),
-            b: &b_tensor,
-            acc: &acc_tensor,
-        })
-        .expect("call");
-        assert_eq!(read_i32(&u8s8.value), reference(&unsigned));
+        let kernel = formed!(device, ptx_dp4a);
+        for (unsigned_a, values) in [(0, &signed), (1, &unsigned)] {
+            let a = tensor(&charges, Element::i32(), &[n as u64, 4], i32_bytes(values));
+            let result = kernel
+                .call(
+                    &charges,
+                    ptx_dp4a::Args {
+                        a: &a,
+                        b: &b_tensor,
+                        acc: &acc_tensor,
+                        unsigned_a,
+                    },
+                )
+                .expect("dp4a");
+            assert_eq!(
+                read_i32(&result.value),
+                reference(values),
+                "unsigned_a={unsigned_a}"
+            );
+        }
     }
 }
 
@@ -514,19 +475,23 @@ fn pairs_pack_with_nearest_even_rounding_and_unpack_exactly() {
             ("f16", Element::f16(), f16_bits as fn(f32) -> u16),
             ("bf16", Element::bf16(), bf16_bits as fn(f32) -> u16),
         ] {
-            let kernel = formed(&format!("ptx_pack {name}"), || {
-                ptx_pack::native_for_device_with(
-                    &device,
-                    ptx_pack::Elements { E: element },
-                    &NativeSpecialization::new(),
-                )
-            });
-            let result = kernel.call(&charges, ptx_pack::Args { x: &x }).expect("call");
+            let result = if element == Element::f16() {
+                formed!(device, ptx_pack_f16)
+                    .call(&charges, ptx_pack_f16::Args { x: &x })
+                    .expect("pack f16")
+                    .value
+            } else {
+                formed!(device, ptx_pack_bf16)
+                    .call(&charges, ptx_pack_bf16::Args { x: &x })
+                    .expect("pack bf16")
+                    .value
+            };
             let expected = values
                 .iter()
                 .map(|value| encode(*value))
                 .collect::<Vec<_>>();
-            assert_eq!(read_u16(&result.value), expected, "{name}");
+            assert_eq!(result.element(), element);
+            assert_eq!(read_u16(&result), expected, "{name}");
         }
         // Every non-NaN 16-bit pattern widens exactly.
         for (name, element, decode, is_nan) in [
@@ -549,24 +514,25 @@ fn pairs_pack_with_nearest_even_rounding_and_unpack_exactly() {
             if patterns.len() % 2 == 1 {
                 patterns.push(0);
             }
-            let kernel = formed(&format!("ptx_unpack {name}"), || {
-                ptx_unpack::native_for_device_with(
-                    &device,
-                    ptx_unpack::Elements { E: element },
-                    &NativeSpecialization::new(),
-                )
-            });
-            let result = kernel
-                .call(&charges, ptx_unpack::Args {
-                    x: &tensor(
-                        &charges,
-                        element,
-                        &[patterns.len() as u64],
-                        u16_bytes(&patterns),
-                    ),
-                })
-                .expect("call");
-            let widened = read_f32(&result.value);
+            let x = tensor(
+                &charges,
+                element,
+                &[patterns.len() as u64],
+                u16_bytes(&patterns),
+            );
+            let result = if element == Element::f16() {
+                formed!(device, ptx_unpack_f16)
+                    .call(&charges, ptx_unpack_f16::Args { x: &x })
+                    .expect("unpack f16")
+                    .value
+            } else {
+                formed!(device, ptx_unpack_bf16)
+                    .call(&charges, ptx_unpack_bf16::Args { x: &x })
+                    .expect("unpack bf16")
+                    .value
+            };
+            let widened = read_f32(&result);
+            assert_eq!(widened.len(), patterns.len(), "{name}");
             for (bits, value) in patterns.iter().zip(widened) {
                 assert_eq!(
                     value.to_bits(),
@@ -595,15 +561,16 @@ fn rounded_arithmetic_is_correctly_rounded_including_subnormals() {
         let a = (0..n).map(|_| draw()).collect::<Vec<_>>();
         let b = (0..n).map(|_| draw()).collect::<Vec<_>>();
         let c = (0..n).map(|_| draw()).collect::<Vec<_>>();
-        let kernel = formed("ptx_rounded", || {
-            ptx_rounded::native_for_device(&device, &NativeSpecialization::new())
-        });
+        let kernel = formed!(device, ptx_rounded);
         let result = kernel
-            .call(&charges, ptx_rounded::Args {
-                a: &tensor(&charges, Element::f32(), &[n as u64], f32_bytes(&a)),
-                b: &tensor(&charges, Element::f32(), &[n as u64], f32_bytes(&b)),
-                c: &tensor(&charges, Element::f32(), &[n as u64], f32_bytes(&c)),
-            })
+            .call(
+                &charges,
+                ptx_rounded::Args {
+                    a: &tensor(&charges, Element::f32(), &[n as u64], f32_bytes(&a)),
+                    b: &tensor(&charges, Element::f32(), &[n as u64], f32_bytes(&b)),
+                    c: &tensor(&charges, Element::f32(), &[n as u64], f32_bytes(&c)),
+                },
+            )
             .expect("call");
         let values = read_f32(&result.value);
         for i in 0..n {
@@ -631,13 +598,14 @@ fn approximate_functions_stay_within_their_documented_error() {
         let x = (0..n)
             .map(|_| 0.01 + 8.0 * sequence.unit())
             .collect::<Vec<_>>();
-        let kernel = formed("ptx_approximate", || {
-            ptx_approximate::native_for_device(&device, &NativeSpecialization::new())
-        });
+        let kernel = formed!(device, ptx_approximate);
         let result = kernel
-            .call(&charges, ptx_approximate::Args {
-                x: &tensor(&charges, Element::f32(), &[n as u64], f32_bytes(&x)),
-            })
+            .call(
+                &charges,
+                ptx_approximate::Args {
+                    x: &tensor(&charges, Element::f32(), &[n as u64], f32_bytes(&x)),
+                },
+            )
             .expect("call");
         let values = read_f32(&result.value);
         // (reference, relative bound, absolute bound) per plane.

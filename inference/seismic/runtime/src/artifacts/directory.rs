@@ -157,7 +157,7 @@ impl DirectoryStore {
         }
     }
 
-    fn artifact(namespace: &str, key: &ArtifactKey) -> PathBuf {
+    pub(crate) fn artifact(namespace: &str, key: &ArtifactKey) -> PathBuf {
         Path::new(ARTIFACTS).join(namespace).join(key.as_str())
     }
 

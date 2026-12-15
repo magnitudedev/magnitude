@@ -1,11 +1,11 @@
-//! The embedder's artifact store around native formation. Each compile's
+//! The embedder's artifact store around device formation. Each compile's
 //! artifact is stored (CUDA's CUBIN, Vulkan's SPIR-V with its pipeline cache
 //! data, Metal's binary archive of its library and pipelines),
 //! with a pointer per entry naming the artifact that holds it. A later
 //! process loads every program from the store and compiles nothing; a
 //! damaged pointer, or a damaged artifact, is a miss, compiled and stored
-//! again, and the store's other entries are kept. The CPU's native entries
-//! (compiled into the binary) keep nothing.
+//! again, and the store's other entries are kept. CPU kernels cache the
+//! compiled shared library directly, without a separate pointer.
 //!
 //! A process after the first forms nothing at all: every device opened
 //! with default options forms through the user store, so a second process
@@ -13,10 +13,10 @@
 //! runs no probe ([`a_later_process_compiles_nothing`]).
 
 use seismic::{
-    ArtifactKey, ArtifactStore, BackendName, Device, DeviceOptions, Element, NativeSpecialization,
+    ArtifactKey, ArtifactStore, BackendName, Device, DeviceOptions, Element, PrecisionContract,
     ProgramStore, Tensor,
 };
-use seismic_native_tests::{add_one, split_sum};
+use seismic_native_tests::split_sum;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -60,7 +60,12 @@ impl ArtifactStore for RecordingStore {
         if namespace == seismic::PROBE_NAMESPACE {
             return self.probes.lock().unwrap().get(key).cloned();
         }
-        let found = self.store.lock().unwrap().get(&(namespace.to_owned(), key.clone())).cloned();
+        let found = self
+            .store
+            .lock()
+            .unwrap()
+            .get(&(namespace.to_owned(), key.clone()))
+            .cloned();
         let mut counts = self.counts.lock().unwrap();
         counts.gets += 1;
         counts.hits += usize::from(found.is_some());
@@ -69,43 +74,39 @@ impl ArtifactStore for RecordingStore {
 
     fn put(&self, namespace: &str, key: &ArtifactKey, bytes: &[u8]) {
         if namespace == seismic::PROBE_NAMESPACE {
-            self.probes.lock().unwrap().insert(key.clone(), bytes.to_vec());
+            self.probes
+                .lock()
+                .unwrap()
+                .insert(key.clone(), bytes.to_vec());
             return;
         }
-        self.store.lock().unwrap().insert((namespace.to_owned(), key.clone()), bytes.to_vec());
+        self.store
+            .lock()
+            .unwrap()
+            .insert((namespace.to_owned(), key.clone()), bytes.to_vec());
         self.counts.lock().unwrap().puts += 1;
     }
 }
 
-/// The available devices of `backends`, opened from fresh `Devices` with
-/// `store`, so nothing formed by an earlier open is reused in this process.
-/// Their graph cost is given, so opening forms no graph-cost kernel: what
-/// they form is what the test forms.
+/// Keep CUDA's one-time graph probe out of the artifact store under test.
 fn devices_of(backends: &[BackendName], store: &Arc<ProgramStore>) -> Vec<Device> {
-    backends
-        .iter()
-        .flat_map(|backend| {
-            // A backend this build lacks has no graph-cost bound, and no
-            // device to open.
-            if cfg!(target_os = "macos") && *backend == BackendName::Vulkan {
-                return Vec::new();
-            }
-            seismic_native_tests::devices_with(
-                &[*backend],
-                DeviceOptions {
-                    artifacts: Some(store.clone()),
-                    graph_cost: Some(seismic::unmeasured_graph_cost(*backend)),
-                },
-            )
-        })
-        .collect()
+    if backends.contains(&BackendName::Cuda) {
+        static CALIBRATE: std::sync::Once = std::sync::Once::new();
+        CALIBRATE.call_once(|| drop(seismic_native_tests::devices(&[BackendName::Cuda])));
+    }
+    seismic_native_tests::devices_with(
+        backends,
+        DeviceOptions { artifacts: Some(store.clone()), graph_cost: None },
+    )
 }
 
 /// The input of `split_sum` at N = 1000, all ones.
 const N: u64 = 1000;
 
 fn ones(charges: &seismic::Charges) -> Tensor {
-    let bytes = (0..N).flat_map(|_| 1.0f32.to_le_bytes()).collect::<Vec<_>>();
+    let bytes = (0..N)
+        .flat_map(|_| 1.0f32.to_le_bytes())
+        .collect::<Vec<_>>();
     Tensor::from_host(charges, Element::f32(), &[N], &bytes).expect("host tensor")
 }
 
@@ -115,20 +116,23 @@ fn checked_sum(device: &Device, sum: &Tensor) {
     assert_eq!(sum, N as f32, "{:?}", device.backend());
 }
 
-/// Form and run the defaults of `split_sum` at N = 1000.
+/// Form and run the checked reduction at N = 1000.
 fn form_and_run(device: &Device) {
-    let n = N;
-    let implementation = split_sum::native_implementation(device)
-        .expect("bundle")
-        .expect("split_sum has an implementation on every backend");
-    let defaults = implementation
-        .default_specialization(&NativeSpecialization::new().with_static("N", n))
-        .expect("statics");
-    let kernel = split_sum::native_for_device(device, &defaults)
+    let kernel = device
+        .prepare_kernel::<split_sum::Entry>(&split_sum::Spec {
+            precision: PrecisionContract::Exact,
+        })
         .unwrap_or_else(|error| panic!("{:?}: {error}", device.backend()));
     let charges = seismic::Charges::tally(device);
     let x = ones(&charges);
-    checked_sum(device, &kernel.call(&charges, split_sum::Args { x: &x }).expect("call").value);
+    let mut out = Tensor::from_host(&charges, Element::f32(), &[1], &[0; 4]).unwrap();
+    kernel
+        .dispatch_in_place(&split_sum::Args {
+            x: &x,
+            out: &mut out,
+        })
+        .unwrap();
+    checked_sum(device, &out);
 }
 
 /// What forming `split_sum` on fresh devices of `backend` over `store`
@@ -147,33 +151,6 @@ fn formed(backend: BackendName, store: &Arc<RecordingStore>) -> Option<(u64, u64
             (compiles + formed.compiles, misses + formed.load_misses)
         })
     })
-}
-
-/// Form `add_one` from its Seismic IR both ways a process prepares it, and
-/// run it. Analytical preparation opens the device's analytical context,
-/// whose service probes are formed through the device's programs before any
-/// is timed; whether their timings then qualify is the host's, not the
-/// store's, so its verdict is reported and never asserted. Preparation by
-/// feedback with no search time times nothing: it forms the entry's one
-/// candidate, which is run. The entry has no loop, so its IR leaves no
-/// mapping to choose and every process forms the same kernel whichever
-/// estimates its analytical context measured.
-fn form_and_run_planned(device: &Device) {
-    let charges = seismic::Charges::tally(device);
-    let analytical = seismic::PreparationOptions::analytical(seismic::PrecisionPolicy::Exact);
-    match add_one::for_device(&charges, analytical) {
-        Ok(_) => println!("{CHILD} analytical {:?} prepared", device.backend()),
-        Err(error) => println!("{CHILD} analytical {:?} not prepared: {error}", device.backend()),
-    }
-    let options = seismic::PreparationOptions::feedback(
-        seismic::PrecisionPolicy::Exact,
-        seismic::FeedbackOptions { search_time: std::time::Duration::ZERO, ..Default::default() },
-    );
-    let kernel = add_one::for_device(&charges, options).unwrap_or_else(|error| panic!("{:?}: {error}", device.backend()));
-    let x = Tensor::from_host(&charges, Element::f32(), &[1], &1.0f32.to_le_bytes()).expect("host tensor");
-    let result = kernel.call(&charges, add_one::Args { x: &x }).expect("call").value;
-    let result = f32::from_le_bytes(result.read_to_host().expect("read")[..4].try_into().unwrap());
-    assert_eq!(result, 2.0, "{:?}", device.backend());
 }
 
 /// The stored entries that are pointers: the artifact key each names, its
@@ -199,10 +176,6 @@ fn formation_uses_the_store(backend: BackendName) {
         return;
     };
     let first = store.counts();
-    if backend == BackendName::Cpu {
-        assert_eq!(first, Counts::default(), "{backend:?} keeps nothing");
-        return;
-    }
     // Every program is a miss, compiled once and stored: its artifact, and
     // a pointer per entry naming it. Each key is written once.
     assert!(compiles > 0);
@@ -211,8 +184,21 @@ fn formation_uses_the_store(backend: BackendName) {
     assert_eq!(first.puts, kept.len(), "{backend:?}");
     let pointers = pointers(&kept);
     let artifacts = kept.len() - pointers.len();
-    assert_eq!(artifacts as u64, compiles, "{backend:?}: one artifact a compile");
-    assert!(pointers.len() >= artifacts, "{backend:?}: every entry is named");
+    assert_eq!(
+        artifacts as u64, compiles,
+        "{backend:?}: one artifact a compile"
+    );
+    if backend == BackendName::Cpu {
+        assert!(
+            pointers.is_empty(),
+            "CPU stores compiled libraries by content key"
+        );
+    } else {
+        assert!(
+            pointers.len() >= artifacts,
+            "{backend:?}: every entry is named"
+        );
+    }
 
     // A fresh device, as a later process is, loads every program from the
     // store: nothing compiles and nothing is written.
@@ -245,21 +231,41 @@ fn a_damaged_artifact_is_a_miss_and_is_rewritten(backend: BackendName) {
     let named = pointers(&kept);
     let damaged = kept
         .keys()
-        .find(|(namespace, key)| named.iter().any(|(held, text)| held == namespace && text == key.as_str()))
+        .find(|(namespace, key)| {
+            named
+                .iter()
+                .any(|(held, text)| held == namespace && text == key.as_str())
+        })
         .expect("an artifact is stored")
         .clone();
     let middle = kept[&damaged].len() / 2;
-    store.store.lock().unwrap().get_mut(&damaged).expect("stored")[middle] ^= 0x5a;
+    store
+        .store
+        .lock()
+        .unwrap()
+        .get_mut(&damaged)
+        .expect("stored")[middle] ^= 0x5a;
     let (compiled, misses) = formed(backend, &store).expect("the device opens again");
-    assert_eq!((compiled, misses), (1, 1), "{backend:?}: the damaged artifact is a counted miss, compiled again");
+    assert_eq!(
+        (compiled, misses),
+        (1, 1),
+        "{backend:?}: the damaged artifact is a counted miss, compiled again"
+    );
     let rewritten = store.stored();
     assert_eq!(rewritten.len(), kept.len(), "{backend:?}");
     for (key, bytes) in &kept {
         if *key != damaged {
-            assert_eq!(&rewritten[key], bytes, "{backend:?}: every other entry is kept");
+            assert_eq!(
+                &rewritten[key], bytes,
+                "{backend:?}: every other entry is kept"
+            );
         }
     }
-    assert_eq!(formed(backend, &store), Some((0, 0)), "{backend:?}: the rewritten artifact loads");
+    assert_eq!(
+        formed(backend, &store),
+        Some((0, 0)),
+        "{backend:?}: the rewritten artifact loads"
+    );
 }
 
 #[test]
@@ -278,7 +284,7 @@ fn vulkan_damaged_artifacts_are_misses() {
 }
 
 #[test]
-fn cpu_formation_never_uses_the_store() {
+fn cpu_programs_are_kept_in_the_embedders_store() {
     formation_uses_the_store(BackendName::Cpu);
 }
 
@@ -311,14 +317,19 @@ struct Child {
     devices: Vec<(String, u64, u64)>,
     probe_runs: u64,
     probe_misses: u64,
-    analytical: Vec<String>,
 }
 
 /// This test's binary run again as a child, its cache directory `cache`:
 /// what it reported ([`form_every_program`]).
 fn child(cache: &std::path::Path) -> Child {
     let output = std::process::Command::new(std::env::current_exe().expect("the test binary"))
-        .args(["a_later_process_compiles_nothing", "--exact", "--nocapture", "--test-threads", "1"])
+        .args([
+            "a_later_process_compiles_nothing",
+            "--exact",
+            "--nocapture",
+            "--test-threads",
+            "1",
+        ])
         .env(CHILD, "1")
         .env("XDG_CACHE_HOME", cache)
         .output()
@@ -334,45 +345,53 @@ fn child(cache: &std::path::Path) -> Child {
     for line in stdout.lines() {
         // A report can follow the test harness's own `test … ... ` on its
         // line, which the harness ends only after the test.
-        let words = line.split_whitespace().skip_while(|word| *word != CHILD).collect::<Vec<_>>();
+        let words = line
+            .split_whitespace()
+            .skip_while(|word| *word != CHILD)
+            .collect::<Vec<_>>();
         let count = |word: &str| word.parse::<u64>().expect("a reported count");
         match words[..] {
             [CHILD, "device", backend, compiles, misses] => {
-                reported.devices.push((backend.to_owned(), count(compiles), count(misses)))
+                reported
+                    .devices
+                    .push((backend.to_owned(), count(compiles), count(misses)))
             }
-            [CHILD, "probes", runs, misses] => (reported.probe_runs, reported.probe_misses) = (count(runs), count(misses)),
-            [CHILD, "analytical", ref verdict @ ..] => reported.analytical.push(verdict.join(" ")),
+            [CHILD, "probes", runs, misses] => {
+                (reported.probe_runs, reported.probe_misses) = (count(runs), count(misses))
+            }
             _ => {}
         }
     }
-    assert!(!reported.devices.is_empty(), "the child reported no device:\n{stdout}");
+    assert!(
+        !reported.devices.is_empty(),
+        "the child reported no device:\n{stdout}"
+    );
     reported
 }
 
-/// A child's work: open each selected backend's device with default
-/// options, so it forms through the user store (Metal's discovery and
-/// probes, graph cost and the analytical context included); form native
-/// entries (but on the CPU, whose native entries are compiled into the
-/// binary) and one Seismic-IR kernel both ways it is prepared (but on
-/// Vulkan, which has no planned route); report what each device formed, and the device probes the
-/// process ran, once every program is stored.
+/// Open each selected device with the process store and form the reduction.
+/// Report only after the program store has settled.
 fn form_every_program() {
     use BackendName::{Cpu, Cuda, Metal, Vulkan};
     let devices = seismic_native_tests::devices(&[Metal, Cuda, Vulkan, Cpu]);
     for device in &devices {
-        if device.backend() != Cpu {
-            form_and_run(device);
-        }
-        if device.backend() != Vulkan {
-            form_and_run_planned(device);
-        }
+        form_and_run(device);
     }
     ProgramStore::user().settle();
     for device in &devices {
         let formed = device.programs_formed();
-        println!("{CHILD} device {:?} {} {}", device.backend(), formed.compiles, formed.load_misses);
+        println!(
+            "{CHILD} device {:?} {} {}",
+            device.backend(),
+            formed.compiles,
+            formed.load_misses
+        );
     }
-    println!("{CHILD} probes {} {}", seismic::probe_runs(), seismic::probe_misses());
+    println!(
+        "{CHILD} probes {} {}",
+        seismic::probe_runs(),
+        seismic::probe_misses()
+    );
 }
 
 /// Two processes over one fresh cache directory, each opening its devices
@@ -394,15 +413,35 @@ fn a_later_process_compiles_nothing() {
     std::fs::remove_dir_all(&cache).expect("the cache is removed");
     // Each device's counts, the evidence of which backends this run covered.
     println!("first process: {first:?}\nsecond process: {second:?}");
-    let compiled = first.devices.iter().map(|(_, compiles, _)| compiles).sum::<u64>();
+    let compiled = first
+        .devices
+        .iter()
+        .map(|(_, compiles, _)| compiles)
+        .sum::<u64>();
     assert!(compiled > 0, "the first process compiles: {first:?}");
     assert_eq!(
-        first.devices.iter().map(|(backend, ..)| backend).collect::<Vec<_>>(),
-        second.devices.iter().map(|(backend, ..)| backend).collect::<Vec<_>>(),
+        first
+            .devices
+            .iter()
+            .map(|(backend, ..)| backend)
+            .collect::<Vec<_>>(),
+        second
+            .devices
+            .iter()
+            .map(|(backend, ..)| backend)
+            .collect::<Vec<_>>(),
         "both processes open the same devices"
     );
     for (backend, compiles, misses) in &second.devices {
-        assert_eq!((*compiles, *misses), (0, 0), "{backend}: the second process compiles nothing and misses no load");
+        assert_eq!(
+            (*compiles, *misses),
+            (0, 0),
+            "{backend}: the second process compiles nothing and misses no load"
+        );
     }
-    assert_eq!((second.probe_runs, second.probe_misses), (0, 0), "the second process runs no probe and finds none damaged: {second:?}");
+    assert_eq!(
+        (second.probe_runs, second.probe_misses),
+        (0, 0),
+        "the second process runs no probe and finds none damaged: {second:?}"
+    );
 }

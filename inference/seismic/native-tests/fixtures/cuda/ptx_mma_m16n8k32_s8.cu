@@ -1,39 +1,26 @@
-// One warp computes the 16x8 tile, loading each operand fragment element by
-// element in the layout the prelude documents for the MMA helpers.
-
+// Pack each group of four signed input bytes into a fragment register.
 extern "C" __global__ void ptx_mma_m16n8k32_s8(SEISMIC_KERNEL_PARAMS) {
     const int *a = reinterpret_cast<const int *>(SEISMIC_PTR(SEISMIC_BUFFER_A));
     const int *b = reinterpret_cast<const int *>(SEISMIC_PTR(SEISMIC_BUFFER_B));
-    int *result = reinterpret_cast<int *>(SEISMIC_PTR(SEISMIC_RESULT_0_BUFFER));
-    const unsigned g = threadIdx.x / 4;
-    const unsigned t = threadIdx.x % 4;
-    // The four bytes k..k+3 of `row`, lowest k in the lowest byte.
-    auto a_quad = [&](unsigned long long row, unsigned long long k) {
-        unsigned quad = 0;
-        for (unsigned j = 0; j < 4; ++j) {
-            quad |= ((unsigned)a[row * SEISMIC_A_STRIDE_0 + (k + j) * SEISMIC_A_STRIDE_1] & 0xffu)
-                    << (8 * j);
-        }
-        return quad;
+    int *out = reinterpret_cast<int *>(SEISMIC_PTR(SEISMIC_RESULT_0_BUFFER));
+    const unsigned row = threadIdx.x / 4, quad = threadIdx.x % 4;
+    auto pack = [](const int *p) {
+        unsigned word = 0;
+        for (unsigned i = 0; i < 4; ++i) word |= (p[i] & 255u) << (8 * i);
+        return word;
     };
-    auto b_quad = [&](unsigned long long column, unsigned long long k) {
-        unsigned quad = 0;
-        for (unsigned j = 0; j < 4; ++j) {
-            quad |= ((unsigned)b[column * SEISMIC_B_STRIDE_0 + (k + j) * SEISMIC_B_STRIDE_1] & 0xffu)
-                    << (8 * j);
-        }
-        return quad;
-    };
-    int acc[4] = {0, 0, 0, 0};
-    for (unsigned long long k0 = 0; k0 < SEISMIC_DIM_K; k0 += 32) {
-        const unsigned fa[4] = {a_quad(g, k0 + 4 * t), a_quad(g + 8, k0 + 4 * t),
-                                a_quad(g, k0 + 4 * t + 16), a_quad(g + 8, k0 + 4 * t + 16)};
-        const unsigned fb[2] = {b_quad(g, k0 + 4 * t), b_quad(g, k0 + 4 * t + 16)};
-        seismic_mma_m16n8k32_s8(acc, fa, fb);
+    int x = 0, y = 0, z = 0, w = 0;
+    for (auto i = row * SEISMIC_DIM_K + 4 * quad; i < (row + 1) * SEISMIC_DIM_K; i += 32) {
+        const auto j = i + 8 * SEISMIC_DIM_K;
+        asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+            : "+r"(x), "+r"(y), "+r"(z), "+r"(w)
+            : "r"(pack(a+i)), "r"(pack(a+j)), "r"(pack(a+i+16)), "r"(pack(a+j+16)),
+              "r"(pack(b+i)), "r"(pack(b+i+16)));
     }
-    const unsigned long long r0 = SEISMIC_RESULT_0_STRIDE_0, r1 = SEISMIC_RESULT_0_STRIDE_1;
-    result[g * r0 + (2 * t) * r1] = acc[0];
-    result[g * r0 + (2 * t + 1) * r1] = acc[1];
-    result[(g + 8) * r0 + (2 * t) * r1] = acc[2];
-    result[(g + 8) * r0 + (2 * t + 1) * r1] = acc[3];
+    const unsigned dst = 8 * row + 2 * quad;
+    out[dst] = x;
+    out[dst + 1] = y;
+    out[dst + 64] = z;
+    out[dst + 65] = w;
 }

@@ -12,9 +12,7 @@
 //! ([`Store::own`]) is charged by name, and only for a purpose no holder
 //! causes: the backend's own memory (staging, contexts, driver objects);
 //! every allocation of a device opened on tallies ([`Charges::tally`],
-//! refused on a device opened in an embedder's ledger); a CUDA graph's
-//! recording placeholders ([`Charges::recording`]); a kernel's scalar
-//! result slots ([`Charges::result_slots`]). An embedder's ledger mints
+//! refused on a device opened in an embedder's ledger). An embedder's ledger mints
 //! charges from each store's identity alone, so no store's own entry is
 //! within its reach there. Work whose plan needs no storage runs
 //! through [`Charges::none`], and work that allocates in one store alone
@@ -25,27 +23,38 @@
 //! No allocation can be made that names no entry, so none is ever charged
 //! by default or found without an owner.
 //!
-//! A record table over a view's records is device storage made through the
-//! charges it is formed through, named where it is formed
-//! (`crate::driver::Allocation::view_table`), as every other allocation
-//! through them is: to their entry, in the kind they are confined to. An
-//! allocation holds no entry of its own for tables formed later.
-//!
 //! An allocation of a contract lands in one of the kinds its placement
 //! names, and lies along that kind's access path. Charges may confine the
 //! allocations made through them to one kind ([`Charges::confined`]).
 
+pub use seismic_native_target::process::{return_freed_pages, ProcessMemory};
+pub use seismic_memory::{host_page, BUFFER_ALIGNMENT};
+
+/// Logical buffer lifetimes and placement results used for public sizing.
+pub mod placement {
+    pub use seismic_memory::placement::{
+        aligned, colour_ends, liveness_floor, padded, place, place_dag, Buffer,
+        CompiledDagPlacement, CompiledPlacement, DagBuffer, DagBufferLife, DagTopology, Placed,
+        ReachBitset, Span,
+    };
+}
+
 pub use seismic_memory::entry::{Backed, BackedCharge, CarvableCharge, Carved, Change, Charge, Charging, DropInChange, Entry, Refused, ScopedDrop, Store, Tally, Wiring};
+pub use seismic_memory::ledger::{
+    Changes, Footprints, Ledgers, PressureEventsHandle, PressureSource, Sampled,
+    SourcesAlreadyRegistered,
+};
+pub use seismic_memory::observation::{PressureWake, ProcessFootprint, ProcessId};
 use crate::api::device::DeviceInner;
 pub use seismic_memory::{
     AllocationFailure, HostBlock, NoBlockingAllocationGuard, PageSize, assert_blocking_allocation_allowed,
     enter_no_blocking_allocation,
 };
-use seismic_compiler::errors::ExecutionError;
-use seismic_native_target::process::{ProcessFootprint, ProcessId};
+use seismic_native_target::errors::ExecutionError;
 use seismic_topology::{AccessPathId, Contract, DeviceTopology, Executor, PhysicalIdentity, StoreId, StoreIdentity};
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Once};
+use std::time::Instant;
 
 /// The bytes held along `topology`'s access paths `charges` on each store,
 /// each store once, in store order so that equal charges compare equal.
@@ -111,26 +120,162 @@ fn combine_host_footprint(
 /// now, read in the same query as the usage its driver's memory was just
 /// settled from ([`crate::api::device::DeviceInner::reconcile_driver_memory`]):
 /// the two are of one instant.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Grant {
-    pub left: u64,
-    /// Admissible room on `DEVICE_LOCAL` heaps alone (when the backend
-    /// distinguishes device-local from host-visible heaps, e.g. 2-heap
-    /// unified Vulkan APUs). `None` when not separately reported.
-    pub device_local_left: Option<u64>,
-    /// Largest single-heap admissible room across `device_heaps`. `None` when
-    /// not separately reported.
-    pub max_block_left: Option<u64>,
+pub use seismic_memory::DeviceGrantSample as Grant;
+
+/// Process-wide OS/driver [`Footprints`] implementation delegating to
+/// [`process_footprint`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SystemFootprints;
+
+impl Footprints for SystemFootprints {
+    fn footprint(&self, process: ProcessId, store: &StoreIdentity) -> ProcessFootprint {
+        process_footprint(process, store)
+    }
 }
 
-impl Grant {
-    /// A grant carrying only aggregate remaining room `left`.
-    pub const fn of(left: u64) -> Self {
-        Self {
-            left,
-            device_local_left: None,
-            max_block_left: None,
+struct DiscoveryPressureHandle(seismic_discovery::PressureEvents);
+
+impl PressureEventsHandle for DiscoveryPressureHandle {
+    fn wait(&self) -> PressureWake {
+        match self.0.wait() {
+            seismic_discovery::Wake::Pressure => PressureWake::Pressure,
+            seismic_discovery::Wake::Asked => PressureWake::Asked,
+            seismic_discovery::Wake::Lost => PressureWake::Lost,
         }
+    }
+
+    fn waker(&self) -> Box<dyn Fn() + Send + Sync> {
+        let waker = self.0.waker();
+        Box::new(move || waker.wake())
+    }
+}
+
+/// Process-wide OS memory [`PressureSource`] wrapping
+/// [`seismic_discovery::PressureEvents`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DiscoveryPressureSource;
+
+impl PressureSource for DiscoveryPressureSource {
+    fn open(&self) -> Option<Box<dyn PressureEventsHandle>> {
+        seismic_discovery::PressureEvents::open()
+            .map(|events| Box::new(DiscoveryPressureHandle(events)) as Box<dyn PressureEventsHandle>)
+    }
+}
+
+/// Atomically register [`SystemFootprints`] and [`DiscoveryPressureSource`]
+/// once on [`Ledgers::process()`].
+///
+/// Idempotent and race-free: never installs dummy sources and never overrides
+/// already-registered real sources.
+pub fn init_process_sources() {
+    static INIT: Once = Once::new();
+    INIT.call_once(|| {
+        let _ = Ledgers::register_process_sources(
+            Arc::new(SystemFootprints),
+            Arc::new(DiscoveryPressureSource),
+        );
+    });
+}
+
+/// Return the single process-wide [`Ledgers`] registry with real
+/// [`SystemFootprints`] and [`DiscoveryPressureSource`] atomically registered.
+pub fn process_ledgers() -> &'static Ledgers {
+    init_process_sources();
+    Ledgers::process()
+}
+
+/// One coordinated sample of the machine at a single instant: takes ONE host
+/// [`seismic_discovery::Status`] sample beside
+/// [`DeviceInner::reconcile_driver_memory`] and its [`Grant`] strictly outside
+/// store locks, stamped against [`Changes`] so crossed samples are rejected.
+pub struct DeviceSample {
+    status: seismic_discovery::Status,
+    grant: Option<Grant>,
+    at: Sampled,
+}
+
+impl DeviceSample {
+    /// Take one non-blocking sample on the calling thread, settling `device`'s
+    /// driver memory first and keeping its [`Grant`], then reading `status` at
+    /// one stamped instant. Returns `None` if an allocation change of another
+    /// thread crossed the sample.
+    pub fn try_now(
+        changes: &Changes,
+        device: &DeviceInner,
+        now: impl Fn() -> Instant,
+        status: impl Fn() -> seismic_discovery::Status,
+    ) -> Option<Self> {
+        Self::try_with(changes, || device.reconcile_driver_memory(), now, status)
+    }
+
+    /// Take one non-blocking sample with an explicit `reconcile` closure.
+    pub fn try_with(
+        changes: &Changes,
+        reconcile: impl Fn() -> Option<Grant>,
+        now: impl Fn() -> Instant,
+        status: impl Fn() -> seismic_discovery::Status,
+    ) -> Option<Self> {
+        let (at, grant, status) = Sampled::reconciled(changes, &now, reconcile, &status)?;
+        Some(Self { status, grant, at })
+    }
+
+    /// Take one settled sample on the calling thread, waiting for any concurrent
+    /// allocation changes to end before sampling (`Sampled::settled`), settling
+    /// `device`'s driver memory on each attempt so its [`Grant`] is of the exact
+    /// instant the sample stands at.
+    pub fn settled(
+        changes: &Changes,
+        device: &DeviceInner,
+        now: impl Fn() -> Instant,
+        status: impl Fn() -> seismic_discovery::Status,
+    ) -> Self {
+        Self::settled_with(changes, || device.reconcile_driver_memory(), now, status)
+    }
+
+    /// Take one settled sample with an explicit `reconcile` closure.
+    pub fn settled_with(
+        changes: &Changes,
+        reconcile: impl Fn() -> Option<Grant>,
+        now: impl Fn() -> Instant,
+        status: impl Fn() -> seismic_discovery::Status,
+    ) -> Self {
+        let (at, grant, status) = Sampled::settled(changes, &now, reconcile, &status);
+        Self { status, grant, at }
+    }
+
+    /// Construct a settled sample from a recorded/scripted [`seismic_discovery::HostSample`]
+    /// with no device driver reconcile (for tests and deterministic replay).
+    pub fn scripted(changes: &Changes, host: seismic_discovery::HostSample) -> Self {
+        let at = host.at;
+        let status = seismic_discovery::Status {
+            sample: seismic_discovery::Sample {
+                taken: std::time::SystemTime::now(),
+                host,
+                volumes: Vec::new(),
+                executors: Vec::new(),
+                grants: Vec::new(),
+                memory_limits: seismic_topology::MemoryLimits::default(),
+            },
+            runtime: seismic_discovery::RuntimeStatus::default(),
+        };
+        let (at, grant, status) = Sampled::settled(changes, &|| at, || None, &|| status.clone());
+        Self { status, grant, at }
+    }
+
+    pub fn status(&self) -> &seismic_discovery::Status {
+        &self.status
+    }
+
+    pub fn host(&self) -> &seismic_discovery::HostSample {
+        &self.status.sample.host
+    }
+
+    pub fn grant(&self) -> Option<Grant> {
+        self.grant
+    }
+
+    pub fn at(&self) -> Sampled {
+        self.at
     }
 }
 
@@ -245,6 +390,16 @@ impl DeviceStores {
         self.stores[self.placed(contract).store].clone()
     }
 
+    /// The device's single cached own entry for `contract`'s store.
+    ///
+    /// Reusing this cached entry (instead of calling `store.own()` per
+    /// allocation) preserves pointer identity across allocations so backend
+    /// block allocators (e.g. CUDA `Blocks`) pack multiple scratch buffers into
+    /// shared blocks instead of opening a fresh 64 MiB block per allocation.
+    pub(crate) fn own_entry(&self, contract: Contract) -> Arc<dyn Entry> {
+        self.own[self.placed(contract).store].clone()
+    }
+
     /// The kinds `contract`'s placement allocates from, in order, as the
     /// backend names them.
     pub(crate) fn kinds(&self, contract: Contract) -> &[u32] {
@@ -279,8 +434,7 @@ impl DeviceStores {
 /// What every allocation through a device is charged to: one entry of the
 /// embedder's ledger in each store the device reaches, minted for the
 /// device by that ledger ([`DeviceInner::charges`]), each store's own entry
-/// for a named purpose no holder causes ([`Self::tally`],
-/// [`Self::recording`], [`Self::result_slots`]), one entry of a single
+/// for a named purpose no holder causes ([`Self::tally`]), one entry of a single
 /// store's ledger, for work that allocates in it alone ([`Self::in_store`]),
 /// or none, for work that allocates nothing ([`Self::none`]). An allocation is
 /// made only through charges, which carry their device, so every one names
@@ -386,18 +540,6 @@ impl Charges {
         Self { device: device.clone(), entries: Entries::None, confined: None }
     }
 
-    /// Each of `device`'s stores' own entry, for a CUDA graph's recording
-    /// placeholders, which no holder causes.
-    pub(crate) fn recording(device: &Arc<DeviceInner>) -> Self {
-        Self::own_entries(device)
-    }
-
-    /// Each of `device`'s stores' own entry, for a kernel's scalar result
-    /// slots, which every call of it shares and no holder causes.
-    pub(crate) fn result_slots(device: &Arc<DeviceInner>) -> Self {
-        Self::own_entries(device)
-    }
-
     /// These charges, every allocation made through them landing in `kind`
     /// or refused, never moving on to another kind.
     ///
@@ -495,8 +637,8 @@ impl Charges {
         contract: Contract,
         bytes: u64,
         alignment: u64,
-        access: Option<Arc<crate::driver::AccessGroup>>,
-    ) -> Result<Arc<crate::driver::Allocation>, ExecutionError> {
+        access: Option<Arc<crate::storage::AccessGroup>>,
+    ) -> Result<Arc<crate::storage::Allocation>, ExecutionError> {
         self.device.allocate_contract(self.of(contract, bytes)?, bytes, alignment, access)
     }
 
@@ -505,19 +647,19 @@ impl Charges {
         &self,
         bytes: u64,
         alignment: u64,
-        access: Option<Arc<crate::driver::AccessGroup>>,
-    ) -> Result<Arc<crate::driver::Allocation>, ExecutionError> {
+        access: Option<Arc<crate::storage::AccessGroup>>,
+    ) -> Result<Arc<crate::storage::Allocation>, ExecutionError> {
         self.allocate_contract(Contract::DeviceOnly, bytes, alignment, access)
     }
 
     /// Device storage through these, in a hazard domain of its own.
-    pub(crate) fn allocate(&self, bytes: u64, alignment: u64) -> Result<Arc<crate::driver::Allocation>, ExecutionError> {
+    pub(crate) fn allocate(&self, bytes: u64, alignment: u64) -> Result<Arc<crate::storage::Allocation>, ExecutionError> {
         self.allocate_in(bytes, alignment, None)
     }
 
     /// Device storage through these that reads zero, backed
     /// ([`crate::backends::OpenedKind::zeroed`]).
-    pub(crate) fn allocate_zeroed(&self, bytes: u64, alignment: u64) -> Result<Arc<crate::driver::Allocation>, ExecutionError> {
+    pub(crate) fn allocate_zeroed(&self, bytes: u64, alignment: u64) -> Result<Arc<crate::storage::Allocation>, ExecutionError> {
         self.device.kind.zeroed(self.allocate(bytes, alignment)?, bytes)
     }
 
@@ -528,7 +670,7 @@ impl Charges {
         contract: Contract,
         bytes: u64,
         alignment: u64,
-    ) -> Result<Arc<crate::driver::Allocation>, ExecutionError> {
+    ) -> Result<Arc<crate::storage::Allocation>, ExecutionError> {
         self.allocate_contract(contract, bytes, alignment, None)
     }
 
@@ -538,7 +680,7 @@ impl Charges {
         contract: Contract,
         bytes: u64,
         alignment: u64,
-    ) -> Result<Arc<crate::driver::Allocation>, ExecutionError> {
+    ) -> Result<Arc<crate::storage::Allocation>, ExecutionError> {
         self.device.kind.zeroed(self.allocate_mapped(contract, bytes, alignment)?, bytes)
     }
 }
@@ -627,3 +769,33 @@ mod tests {
         assert_eq!(device_stores.stores.len(), 2);
     }
 }
+
+/// Store admission, claims and immutable observations for embedding policies.
+mod accounts;
+
+pub mod ledger {
+    pub use super::accounts::{MemoryScope, ScopedGroup, StoreAccount};
+    pub use seismic_memory::ledger::{
+        AdmitBudget, AdmitIntent, AdmitOutcome, CacheReclaimer, Cached, Changes, Changing,
+        Claim, Claiming, EntryBehavior, EntryClass, EntryId, Footprints, Grant, GrantMode,
+        GuaranteeId, Keeping, LiveIncrementalInput, LocalReclaimer, OpenChange,
+        Owner, OwnerId, OwnerReport, OwnerTag, PoolDraw, PoolId, PoolReclaimer, PoolSummary,
+        PressureWatch, PreviewOutcome, Reading, Reclaim, ReclaimClass, ReclaimError,
+        ReclaimOutcome, ReclaimablePool, ReliefBoundary, ReliefOffer, Sampled, Short, Standing,
+        StoreEstimate, StoreRequirement, StoreReserveKind, StoreReservePolicy,
+        StoreSnapshot, Value, WakeToken,
+    };
+    pub use seismic_memory::ledger::{
+        discrete_cuda_elastic_headroom, discrete_device_cache_reserve, discrete_device_safe_occupancy,
+        discrete_host_aperture, discrete_host_aperture_access_path, discrete_host_aperture_static,
+        unified_gpu_bank_reserve,
+        unwired_uma_os_reserve, wddm_local_cache_reserve,
+        DiscreteCacheReservePolicy, ProjectionMode,
+        StoreHeadroomInput,
+    };
+}
+
+mod grants;
+pub use grants::{aperture_absolute_limit, own_lag, StoreReadings};
+#[cfg(any(test, feature = "fixtures"))]
+pub use grants::DeviceGrant;

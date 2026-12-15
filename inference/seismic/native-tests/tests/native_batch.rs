@@ -1,5 +1,5 @@
-use seismic::{BackendName, Element, NativeSpecialization, NativeTensorBatch, Tensor};
-use seismic_native_tests::{scale_rows, scoped_scale};
+use seismic::{BackendName, Element, PrecisionContract, Tensor};
+use seismic_native_tests::{double_values, scale_rows};
 
 #[test]
 fn different_native_entries_complete_in_one_metal_batch() {
@@ -7,16 +7,16 @@ fn different_native_entries_complete_in_one_metal_batch() {
         return;
     };
     let charges = seismic::Charges::tally(&device);
-    let rows =
-        scale_rows::native_for_device(&device, &NativeSpecialization::new().with_param("ROWS", 1))
-            .unwrap();
-    let implementation = scoped_scale::native_implementation(&device)
-        .unwrap()
+    let rows = device
+        .prepare_kernel::<scale_rows::Entry>(&scale_rows::Spec {
+            precision: PrecisionContract::Exact,
+        })
         .unwrap();
-    let defaults = implementation
-        .default_specialization(&NativeSpecialization::new())
+    let doubled = device
+        .prepare_kernel::<double_values::Entry>(&double_values::Spec {
+            precision: PrecisionContract::Exact,
+        })
         .unwrap();
-    let scoped = scoped_scale::native_for_device(&device, &defaults).unwrap();
     let first_values = [1.0f32, -2.0, 3.0, 4.0];
     let second_values = [2.0f32, 0.5, -3.0, 8.0, 1.0, -1.0, 0.0];
     let bytes = |values: &[f32]| {
@@ -25,31 +25,31 @@ fn different_native_entries_complete_in_one_metal_batch() {
             .flat_map(|value| value.to_le_bytes())
             .collect::<Vec<_>>()
     };
-    let first = Tensor::from_host(&charges, Element::f32(), &[2, 2], &bytes(&first_values)).unwrap();
+    let first =
+        Tensor::from_host(&charges, Element::f32(), &[2, 2], &bytes(&first_values)).unwrap();
     let second = Tensor::from_host(&charges, Element::f32(), &[7], &bytes(&second_values)).unwrap();
     // SAFETY: both authored entries write every f32 result element.
     let mut first_result =
         unsafe { Tensor::uninitialized(&charges, Element::f32(), &[2, 2]) }.unwrap();
     let mut second_result =
         unsafe { Tensor::uninitialized(&charges, Element::f32(), &[7]) }.unwrap();
-    let mut batch = NativeTensorBatch::new(&charges);
+    let mut batch = device.batch();
     batch
-        .push(
+        .enqueue(
             &rows,
-            scale_rows::Args {
+            &scale_rows::Args {
                 x: &first,
                 factor: 3.0,
+                out: &mut first_result,
             },
-            scale_rows::OutputArgs {
-                value: &mut first_result,
-            },
+            &Default::default(),
         )
         .unwrap();
     batch
-        .push(
-            &scoped,
-            scoped_scale::Args { x: &second },
-            scoped_scale::OutputArgs {
+        .enqueue(
+            &doubled,
+            &double_values::Args { x: &second },
+            &double_values::OutputArgs {
                 value: &mut second_result,
             },
         )
@@ -65,84 +65,6 @@ fn different_native_entries_complete_in_one_metal_batch() {
     );
 }
 
-#[test]
-fn canonical_formation_alone_serves_a_legal_choice_without_building_observations() {
-    use seismic::{
-        NumericalRequirement, PointInputs, PointSource, PointSpec,
-    };
-
-    struct UnbuiltPoints {
-        weight: f64,
-    }
-    impl PointSource<'static, scoped_scale::Entry> for UnbuiltPoints {
-        fn points(&self) -> Vec<PointSpec> {
-            vec![PointSpec {
-                label: "required witness".into(),
-                weight: self.weight,
-                class: None,
-                cost: 1.,
-                census: true,
-            }]
-        }
-        fn build(&mut self, _: usize) -> Result<PointInputs<'static>, seismic::BuildError> {
-            panic!("the mandatory work and its record must not build observations")
-        }
-    }
-
-    let Some(device) = seismic_native_tests::fresh_device(BackendName::Metal) else {
-        return;
-    };
-    let charges = seismic::Charges::tally(&device);
-    // Both a demanded case and a zero-demand required witness have no evidence
-    // merely because their canonical program can be formed.
-    for weight in [1., 0.] {
-        let mut points = UnbuiltPoints { weight };
-        let unprepared = scoped_scale::native_search(
-            &charges,
-            &NativeSpecialization::new(),
-            NumericalRequirement::BitExact,
-        )
-        .unwrap();
-        let formed = device.programs_formed().programs;
-        assert!(unprepared.terminal().is_err());
-        assert_eq!(
-            device.programs_formed().programs,
-            formed,
-            "a record cannot compile a missing default"
-        );
-        let mut search = scoped_scale::native_search(
-            &charges,
-            &NativeSpecialization::new(),
-            NumericalRequirement::BitExact,
-        )
-        .unwrap();
-        search.prepare_defaults(&mut points).unwrap();
-        let formed = device.programs_formed().programs;
-        // From its mandatory work on the unit holds a legal served choice:
-        // the canonical default, with its unmeasured scope explicit.
-        let result = search.terminal().unwrap();
-        assert!(result.time.forming_seconds > 0.0);
-        assert!(result.observations.is_empty());
-        assert!(
-            result
-                .configurations
-                .iter()
-                .all(|record| record.observations.is_empty())
-        );
-        assert_eq!(result.served, [result.overall.clone()]);
-        assert!(matches!(
-            result.disposition,
-            seismic::TuningDisposition::CanonicalFallback { .. }
-        ));
-        assert_eq!(result, search.terminal().unwrap());
-        assert_eq!(
-            device.programs_formed().programs,
-            formed,
-            "the record reuses the prepared default"
-        );
-    }
-}
-
 /// Launch pairs Metal lets one process sample at once: 32 sample buffers
 /// of 2048 pairs (`seismic-metal` `tests/sample_buffers.rs`).
 const SAMPLED_PAIRS: usize = 32 * 2_048;
@@ -155,24 +77,35 @@ fn time_batches(batches: usize, launches: usize) {
         return;
     };
     let charges = seismic::Charges::tally(&device);
-    let rows =
-        scale_rows::native_for_device(&device, &NativeSpecialization::new().with_param("ROWS", 1))
-            .unwrap();
+    let rows = device
+        .prepare_kernel::<scale_rows::Entry>(&scale_rows::Spec {
+            precision: PrecisionContract::Exact,
+        })
+        .unwrap();
     let values = [1.0f32, -2.0, 3.0, 4.0];
-    let bytes = values.iter().flat_map(|value| value.to_le_bytes()).collect::<Vec<_>>();
+    let bytes = values
+        .iter()
+        .flat_map(|value| value.to_le_bytes())
+        .collect::<Vec<_>>();
     let input = Tensor::from_host(&charges, Element::f32(), &[2, 2], &bytes).unwrap();
     // SAFETY: the authored entry writes every f32 result element.
     let mut result = unsafe { Tensor::uninitialized(&charges, Element::f32(), &[2, 2]) }.unwrap();
-    let trace = device.trace_submissions(seismic::TraceDetail::Launches).unwrap();
+    let trace = device
+        .trace_submissions(seismic::TraceDetail::Launches)
+        .unwrap();
     let mut completions = Vec::new();
     for _ in 0..batches {
-        let mut batch = NativeTensorBatch::new(&charges);
+        let mut batch = device.batch();
         for _ in 0..launches {
             batch
-                .push(
+                .enqueue(
                     &rows,
-                    scale_rows::Args { x: &input, factor: 3.0 },
-                    scale_rows::OutputArgs { value: &mut result },
+                    &scale_rows::Args {
+                        x: &input,
+                        factor: 3.0,
+                        out: &mut result,
+                    },
+                    &Default::default(),
                 )
                 .unwrap();
         }
@@ -195,7 +128,11 @@ fn time_batches(batches: usize, launches: usize) {
     );
     assert_eq!(
         result.read_to_host().unwrap(),
-        values.map(|value| value * 3.0).iter().flat_map(|value| value.to_le_bytes()).collect::<Vec<_>>()
+        values
+            .map(|value| value * 3.0)
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect::<Vec<_>>()
     );
 }
 

@@ -1,10 +1,111 @@
-//! Public-runtime internals composed by the `seismic` crate. Backends form a
-//! private closed sum; callers see devices, tensor descriptors and prepared
-//! kernels, never compiler plans or raw buffers.
+//! Device, tensor and submission interfaces exposed through the `seismic` crate.
+//! Backend selection and raw storage stay private to the runtime.
 
-use seismic_compiler::errors::{ExecutionError, InvocationError};
+pub use seismic_native_target::errors::{ExecutionError, RefusalReading, TargetError};
+pub use seismic_native_target::{LaunchProgram, ProgramStatistic, StatisticValue};
+pub use seismic_native_target::blocks::BLOCK_CAP_BYTES as DEVICE_BLOCK_CAP_BYTES;
+pub use seismic_native_target::graph_cost::{
+    argument_bytes as graph_argument_bytes, GraphBytes, GraphCensus, GraphCost, LaunchGraphs,
+    LaunchedGraph,
+};
 use seismic_lang::registry::BackendName;
 use std::fmt;
+
+pub mod host;
+pub mod measure;
+
+/// The process share and worker entry points used by embedders.
+pub mod threads {
+    pub use seismic_threads::{
+        ending, main, quota, recoverable, run, set_share, share, spawn, spawn_scoped,
+        Panic, Submitter,
+    };
+}
+
+/// Replay one phase of ordered (owner, bytes) requests against the executor's
+/// block allocator. Only unavoidable tails count toward the admission claim.
+pub fn replay_device_blocks(
+    executor: &seismic_topology::Executor,
+    allocations: &[(usize, u64)],
+    spare_budget: Option<u64>,
+) -> Result<u64, String> {
+    use seismic_native_target::blocks::{
+        CUDA_MINIMUM_ALIGNMENT, Packing, VULKAN_MINIMUM_ALIGNMENT, vulkan_block_cap,
+    };
+    if let seismic_topology::Availability::Unavailable { reason } = executor.availability() {
+        return Err(reason.clone());
+    }
+    let limits = executor.limits().allocations();
+    let (cap, alignment) = match executor.backend() {
+        BackendName::Cuda => (DEVICE_BLOCK_CAP_BYTES, CUDA_MINIMUM_ALIGNMENT),
+        BackendName::Vulkan => (vulkan_block_cap(limits.max_allocation), VULKAN_MINIMUM_ALIGNMENT),
+        BackendName::Metal | BackendName::Cpu => return Ok(0),
+    };
+    let mut claims = std::collections::BTreeMap::<usize, u64>::new();
+    for &(owner, bytes) in allocations {
+        let total = claims.entry(owner).or_default();
+        *total = total.checked_add(bytes).ok_or("device owner claim overflows")?;
+    }
+    let mut packing = Packing::new(cap, limits.granularity, alignment).with_owner_claims(claims);
+    if let Some(spare) = spare_budget {
+        packing = packing.with_spare_budget(spare);
+    }
+    for &(owner, bytes) in allocations {
+        packing.allocate_for_owner(owner, bytes, 1).map_err(|error| error.to_string())?;
+    }
+    Ok(packing.stranded_bytes())
+}
+
+#[cfg(test)]
+#[test]
+fn replay_uses_each_executors_reported_granularity() {
+    use seismic_topology::fixtures::{rtx3090, topology};
+    const MIB: u64 = 1 << 20;
+    for granularity in [MIB, 2 * MIB, 8 * MIB] {
+        let mut reports = rtx3090();
+        reports.cuda[0].allocation_granularity = granularity;
+        let topology = topology(&reports);
+        let cuda = topology.executors().iter().find(|e| e.backend() == BackendName::Cuda).unwrap();
+        let stranded = replay_device_blocks(cuda, &[(0, MIB), (1, MIB)], None).unwrap();
+        assert_eq!(stranded, 2 * (granularity - MIB));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn replay_uses_the_vulkan_allocation_limit_before_sharing() {
+    use seismic_topology::fixtures::{rtx3090, topology};
+    const MIB: u64 = 1 << 20;
+    // A 16 MiB cap dedicates both blocks. With 64 MiB they can share,
+    // but the spare budget halves the 24 MiB claim to 12 MiB, stranding 3.
+    for (cap, expected) in [(16 * MIB, 0), (64 * MIB, 3 * MIB)] {
+        let mut reports = rtx3090();
+        reports.vulkan[0].max_allocation = cap;
+        reports.vulkan[0].least_object = Ok(8 * MIB);
+        let topology = topology(&reports);
+        let vulkan = topology.executors().iter().find(|e| e.backend() == BackendName::Vulkan).unwrap();
+        let allocations = [(0, 9 * MIB), (0, 15 * MIB)];
+        assert_eq!(replay_device_blocks(vulkan, &allocations, Some(4 * MIB)), Ok(expected));
+    }
+}
+
+/// Resolve caller dimensions before any implementation is formed.
+pub fn specialize_dimensions(
+    entry: &str,
+    mut bindings: seismic_lang::program::StagedBindings,
+    dimensions: &[(&str, u64)],
+) -> Result<seismic_lang::program::StagedBindings, crate::execution::CompilationError> {
+    for &(name, value) in dimensions {
+        let invalid = || crate::execution::CompilationError::Schedule(seismic_schedule::ScheduleError::InvalidOption {
+            detail: format!("invalid or conflicting specialization {name}={value} for {}", entry),
+        });
+        let dim = u32::try_from(value).map_err(|_| invalid())?;
+        if bindings.known_dims.insert(name.to_owned(), dim).is_some_and(|old| old != dim) {
+            return Err(invalid());
+        }
+    }
+    Ok(bindings)
+}
 
 /// A stable, immutable host mapping lent to a device. The owner is retained
 /// by backend storage through every submission that reads the mapping.
@@ -50,466 +151,47 @@ impl HostRegion {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CallError {
-    Invocation(InvocationError),
-    Output(OutputError),
     Execution(ExecutionError),
-    Workflow(WorkflowError),
-    /// Issuing a submission failed after earlier work of it was issued, and
-    /// fencing that work failed as well. Both are kept: either may decide
-    /// recovery.
-    Unfenced {
-        issue: Box<CallError>,
-        fence: ExecutionError,
-    },
 }
 
 impl CallError {
+    /// Preserve a failed prefix's issue and its independent completion.
+    pub(crate) fn with_completion(self, completion: ExecutionError) -> Self {
+        let Self::Execution(issue) = self;
+        Self::Execution(ExecutionError::IssueAndCompletionFailed {
+            issue: Box::new(issue),
+            completion: Box::new(completion),
+        })
+    }
+
+    /// The observation failure that prevents reuse of issued work's resources.
+    pub fn unfenced_error(&self) -> Option<&ExecutionError> {
+        let Self::Execution(error) = self;
+        error.is_unfenced().then_some(error)
+    }
+
     /// The memory-capacity refusal `(required, available)` carried by this call
     /// error, if any.
     pub fn capacity_refusal(&self) -> Option<(u64, u64)> {
-        match self {
-            Self::Invocation(error) => error.capacity_refusal(),
-            Self::Execution(error) => error.capacity_refusal(),
-            Self::Workflow(error) => error.capacity_refusal(),
-            Self::Unfenced { issue, fence } => {
-                issue.capacity_refusal().or_else(|| fence.capacity_refusal())
-            }
-            Self::Output(_) => None,
-        }
+        let Self::Execution(error) = self;
+        error.capacity_refusal()
     }
 
     /// Whether this call failure came from a terminal logical-device loss
     /// (`ExecutionError::DeviceLost`).
     pub fn is_device_lost(&self) -> bool {
-        match self {
-            Self::Execution(error) => error.is_device_lost(),
-            Self::Workflow(error) => error.is_device_lost(),
-            Self::Unfenced { issue, fence } => issue.is_device_lost() || fence.is_device_lost(),
-            Self::Invocation(_) | Self::Output(_) => false,
-        }
+        let Self::Execution(error) = self;
+        error.is_device_lost()
     }
 }
 
-/// A caller-supplied native result does not match the checked entry contract.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum OutputError {
-    Count { expected: usize, actual: usize },
-    WrongDevice { result: usize },
-    WrongRepresentation { result: usize },
-    ShapeMismatch { result: usize, axis: usize },
-    NoncanonicalLayout { result: usize },
-    IllegalAliasing { result: usize },
-}
-
-/// How a native graph's exact class fails the layout certified for its
-/// topology.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum LayoutMismatch {
-    /// Its ports, launches, their results and scratch, exports or stores
-    /// differ from the layout's topology.
-    Topology,
-    /// Its `buffer` takes `bytes`, more than the layout's `capacity` for it.
-    Exceeds {
-        buffer: GraphBuffer,
-        bytes: u64,
-        capacity: u64,
-    },
-}
-
-/// A buffer of a native graph's storage: a port of the given extents, a
-/// launch's result of the given extents, or a launch's scratch buffer.
-/// Launches count from 0 in the graph's order.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum GraphBuffer {
-    Port {
-        port: usize,
-        extents: Vec<u64>,
-    },
-    Result {
-        launch: usize,
-        result: usize,
-        extents: Vec<u64>,
-    },
-    Scratch {
-        launch: usize,
-        scratch: usize,
-    },
-}
-
-impl std::fmt::Display for LayoutMismatch {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Topology => f.write_str("native graph topology differs from its certified layout"),
-            Self::Exceeds {
-                buffer,
-                bytes,
-                capacity,
-            } => {
-                f.write_str("native graph ")?;
-                match buffer {
-                    GraphBuffer::Port { port, extents } => write!(f, "port {port} {extents:?}")?,
-                    GraphBuffer::Result {
-                        launch,
-                        result,
-                        extents,
-                    } => write!(f, "launch {launch}'s result {result} {extents:?}")?,
-                    GraphBuffer::Scratch { launch, scratch } => {
-                        write!(f, "launch {launch}'s scratch {scratch}")?
-                    }
-                }
-                write!(
-                    f,
-                    " takes {bytes} bytes, beyond the {capacity} of its certified layout"
-                )
-            }
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum WorkflowError {
-    Empty,
-    CrossWorkflowResult,
-    MissingProducerResult,
-    HostBoundaryRequired,
-    ReadOnlyTensor {
-        parameter: String,
-    },
-    TensorView(TensorError),
-    NativePortUnbound {
-        port: usize,
-    },
-    NativePortMismatch {
-        port: usize,
-    },
-    /// A tensor bound to a sealed graph's port that differs from the port's
-    /// representation, extents, strides or length, or a read-only tensor
-    /// bound where the graph writes.
-    NativePortBinding {
-        port: usize,
-        expected: String,
-        bound: String,
-    },
-    /// Argument `parameter` of a node of checked entry `entry` is not what
-    /// the entry declares: `expected` against the `bound` argument.
-    NativeGraphArgumentMismatch {
-        entry: &'static str,
-        parameter: usize,
-        expected: String,
-        bound: String,
-    },
-    NativePortAlreadyBound {
-        port: usize,
-    },
-    /// A slab view bound to a port a launch reads its grid from: a grid is
-    /// read whole from its binding, which a slab view's is not.
-    NativePortSlabGrid {
-        port: usize,
-    },
-    /// A tensor with elements other than a slab view bound to a slab port
-    /// (`&slab`): its natives read its binding as a slab address table. In
-    /// a graph, also a view with elements of a port from other than its
-    /// first byte: no table of the port's addresses starts there.
-    PlainSlabBinding {
-        parameter: String,
-    },
-    /// A slab view with elements bound to a plain tensor port (neither
-    /// `&slab` nor `records`): its binding is an address table, not elements.
-    SlabPlainBinding {
-        parameter: String,
-    },
-    /// A graph's record port bound other than to whole records of a
-    /// canonical view of a tensor bound per run or of the graph's
-    /// workspace: its table would be formed per run.
-    RecordPortBinding {
-        parameter: String,
-    },
-    /// A call that parks (an awaited port, `&await`) without a park node
-    /// just before it, or a park node before anything but such a call
-    /// (`TimelineNode::Park`); `node` is the call's ordinal, or the node
-    /// count where a park ends the graph.
-    ParkUnpaired {
-        node: usize,
-    },
-    /// A publication (`TimelineNode::Publish`) before any call: it
-    /// publishes the call before it.
-    PublishUnpreceded,
-    /// A launch condition of node `node` naming no word of an i32 tensor
-    /// the host writes: a node condition (`NativeGraphDraft::enqueue_under`)
-    /// of no external or owned input i32 port of its graph, or a condition
-    /// its kernel declares (`NativeLaunch::conditions`) bound to a node
-    /// result, a local or a record port.
-    ConditionWord {
-        node: usize,
-    },
-    /// A launch condition's word bound to storage the host does not
-    /// address, refused as its call or graph's bindings form: `parameter`
-    /// names the call's parameter or the graph's port.
-    UnaddressedCondition {
-        parameter: String,
-    },
-    /// Node `node`'s shared result (`NativeGraphDraft::share`) is not one a
-    /// graph may place where the result it shares lies: of another
-    /// description, read, exported or stored, sharing a stored or shared
-    /// result, or of a node whose condition is not exclusive of the other's.
-    SharedResult {
-        node: usize,
-    },
-    /// Standalone calls have no host-service boundary; this backend requires
-    /// an explicit graph park for an awaited entry.
-    ParkRequiresGraph,
-    /// A publication bound answered (`set_answered`): only a park waits
-    /// for an answer.
-    NotPark {
-        node: usize,
-    },
-    /// A run's timeline node was not bound to a timeline.
-    NativeTimelineUnbound {
-        node: usize,
-    },
-    NativeTimelineAlreadyBound {
-        node: usize,
-    },
-    /// A timeline node was bound to another device's timeline.
-    NativeTimelineMismatch {
-        node: usize,
-    },
-    NativeGraphSlotMismatch,
-    NativeGraphLayoutMismatch(LayoutMismatch),
-    NativeOutputLeaseConsumed,
-    NativeExportStillLive,
-    /// No upload region a family slot was created with holds the run's
-    /// `bytes` of input: the largest holds `largest`.
-    UploadRegionTooSmall {
-        bytes: u64,
-        largest: u64,
-    },
-    /// Tensors written together into one upload region exceed its byte
-    /// domain.
-    UploadBytesOverflow,
-    /// A family's workspace exceeds the shared execution arena it binds.
-    NativeArenaTooSmall {
-        required: u64,
-        capacity: u64,
-    },
-    /// A family that keeps a prewritten port in workspace between runs
-    /// cannot bind a shared execution arena.
-    NativeArenaPrewrittenPort,
-    /// A graph with timeline nodes was given to be measured: a run that
-    /// waits on or signals a timeline is not repeatable as the same work.
-    NativeGraphTimelineMeasured,
-    /// A run was sampled for its spans' device time on a backend that times
-    /// none (`native::spans`).
-    SpanTimingUnsupported {
-        backend: seismic_lang::registry::BackendName,
-    },
-    /// The device's backend is native-only (Vulkan): planned workflows are
-    /// refused.
-    PlannedRouteUnavailable {
-        backend: seismic_lang::registry::BackendName,
-    },
-    /// An operand carry declared in (`carry_in`) that no consumer of the
-    /// graph reads: none forms the operand of its tensor under its norm and
-    /// epsilon. `port` is the carry's rows port.
-    UnreadOperandCarry {
-        port: usize,
-    },
-    /// Node `node`, whose result an operand carry is declared out of
-    /// (`carry_out`), emits no normed operand of it in both forms a carry
-    /// holds, or emits it to a consumer in its own graph, or a carry of it
-    /// was declared twice.
-    OperandEmitter {
-        node: usize,
-    },
-    /// Node `node` reads a carried operand in forms other than the carry's:
-    /// its rows not formed, its Q8 blocks formed where the carry holds none
-    /// or not formed where it holds them, its NVFP4 transform not the
-    /// carry's, or a formation that cannot be left out.
-    OperandForms {
-        node: usize,
-    },
-    /// Node `node` binds an activation element other than its operand's
-    /// other end: a pair's producer, or the carry it reads or writes.
-    OperandElement {
-        node: usize,
-    },
-}
-impl fmt::Display for WorkflowError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", CallError::Workflow(self.clone()))
-    }
-}
-impl std::error::Error for WorkflowError {}
 impl fmt::Display for CallError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Invocation(e) => write!(f, "{e}"),
-            Self::Output(e) => write!(f, "{e}"),
-            Self::Execution(e) => write!(f, "{e}"),
-            Self::Unfenced { issue, fence } => {
-                write!(f, "{issue}; fencing the work issued before it also failed ({fence})")
-            }
-            Self::Workflow(WorkflowError::CrossWorkflowResult) => {
-                f.write_str("workflow result belongs to another workflow")
-            }
-            Self::Workflow(WorkflowError::Empty) => f.write_str("workflow has no nodes"),
-            Self::Workflow(WorkflowError::MissingProducerResult) => {
-                f.write_str("workflow result producer is absent or not ordered before its use")
-            }
-            Self::Workflow(WorkflowError::HostBoundaryRequired) => {
-                f.write_str("a scalar workflow dependency requires an explicit host boundary")
-            }
-            Self::Workflow(WorkflowError::ReadOnlyTensor { parameter }) => {
-                write!(f, "parameter `{parameter}` cannot write a mapped tensor")
-            }
-            Self::Workflow(WorkflowError::TensorView(error)) => write!(f, "{error}"),
-            Self::Workflow(WorkflowError::NativePortUnbound { port }) => {
-                write!(f, "native graph port {port} is unbound")
-            }
-            Self::Workflow(WorkflowError::NativePortMismatch { port }) => {
-                write!(f, "native graph port {port} has an incompatible tensor")
-            }
-            Self::Workflow(WorkflowError::NativePortBinding { port, expected, bound }) => {
-                write!(f, "native graph port {port} takes {expected}, bound {bound}")
-            }
-            Self::Workflow(WorkflowError::NativeGraphArgumentMismatch { entry, parameter, expected, bound }) => {
-                write!(
-                    f,
-                    "native graph argument {parameter} of {entry} takes {expected}, bound {bound}"
-                )
-            }
-            Self::Workflow(WorkflowError::NativePortAlreadyBound { port }) => {
-                write!(f, "native graph port {port} was bound twice")
-            }
-            Self::Workflow(WorkflowError::NativePortSlabGrid { port }) => {
-                write!(f, "native graph port {port} is a launch grid, which binds no slab view")
-            }
-            Self::Workflow(WorkflowError::PlainSlabBinding { parameter }) => write!(
-                f,
-                "`{parameter}` is a slab port, which binds a slab view or no elements"
-            ),
-            Self::Workflow(WorkflowError::SlabPlainBinding { parameter }) => write!(
-                f,
-                "`{parameter}` is a plain tensor port, which binds elements, not a slab view's address table"
-            ),
-            Self::Workflow(WorkflowError::RecordPortBinding { parameter }) => write!(
-                f,
-                "`{parameter}`: a native graph's record port binds only whole records of a \
-                 canonical view of a tensor bound per run or of the graph's workspace"
-            ),
-            Self::Workflow(WorkflowError::ParkUnpaired { node }) => write!(
-                f,
-                "native graph node {node}: a call that parks follows exactly one park node, and a park node \
-                 precedes only such a call"
-            ),
-            Self::Workflow(WorkflowError::PublishUnpreceded) => {
-                write!(f, "native graph: a publication precedes every call, so it publishes none")
-            }
-            Self::Workflow(WorkflowError::SharedResult { node }) => write!(
-                f,
-                "native graph node {node}'s shared result is not of the result it shares' description, is used, \
-                 or its node's condition is not exclusive of that result's node's"
-            ),
-            Self::Workflow(WorkflowError::ConditionWord { node }) => write!(
-                f,
-                "native graph node {node}'s launch condition names no word of an i32 tensor the host writes"
-            ),
-            Self::Workflow(WorkflowError::UnaddressedCondition { parameter }) => {
-                write!(f, "`{parameter}`: a launch condition's word is bound to storage the host does not address")
-            }
-            Self::Workflow(WorkflowError::ParkRequiresGraph) => {
-                f.write_str("an awaited native call requires a graph park on this backend")
-            }
-            Self::Workflow(WorkflowError::NotPark { node }) => {
-                write!(f, "native graph timeline node {node} is bound answered but is no park")
-            }
-            Self::Workflow(WorkflowError::NativeTimelineUnbound { node }) => {
-                write!(f, "native graph timeline node {node} is unbound")
-            }
-            Self::Workflow(WorkflowError::NativeTimelineAlreadyBound { node }) => {
-                write!(f, "native graph timeline node {node} was bound twice")
-            }
-            Self::Workflow(WorkflowError::NativeTimelineMismatch { node }) => {
-                write!(f, "native graph timeline node {node} names another device's timeline")
-            }
-            Self::Workflow(WorkflowError::NativeGraphSlotMismatch) => {
-                f.write_str("native graph slot belongs to another graph")
-            }
-            Self::Workflow(WorkflowError::NativeGraphLayoutMismatch(mismatch)) => {
-                write!(f, "{mismatch}")
-            }
-            Self::Workflow(WorkflowError::NativeOutputLeaseConsumed) => {
-                f.write_str("native graph output lease was already used")
-            }
-            Self::Workflow(WorkflowError::NativeExportStillLive) => {
-                f.write_str("native graph export is still retained")
-            }
-            Self::Workflow(WorkflowError::UploadRegionTooSmall { bytes, largest }) => write!(
-                f,
-                "no upload region of the native graph slot holds the run's {bytes} bytes of input; the largest holds {largest}"
-            ),
-            Self::Workflow(WorkflowError::UploadBytesOverflow) => {
-                f.write_str("tensors uploaded together exceed the upload byte domain")
-            }
-            Self::Workflow(WorkflowError::NativeArenaTooSmall { required, capacity }) => write!(
-                f,
-                "native graph family needs {required} workspace bytes; its execution arena holds {capacity}"
-            ),
-            Self::Workflow(WorkflowError::NativeArenaPrewrittenPort) => f.write_str(
-                "a native graph family with a prewritten port cannot bind a shared execution arena",
-            ),
-            Self::Workflow(WorkflowError::NativeGraphTimelineMeasured) => {
-                f.write_str("a native graph with timeline nodes cannot be measured")
-            }
-            Self::Workflow(WorkflowError::SpanTimingUnsupported { backend }) => {
-                write!(f, "`{}` times no span of a graph run", backend.as_str())
-            }
-            Self::Workflow(WorkflowError::PlannedRouteUnavailable { backend }) => write!(
-                f,
-                "`{}` is a native-only backend: planned workflows are unavailable",
-                backend.as_str()
-            ),
-            Self::Workflow(WorkflowError::UnreadOperandCarry { port }) => {
-                write!(f, "the operand carried in at native graph port {port} has no consumer that reads it")
-            }
-            Self::Workflow(WorkflowError::OperandEmitter { node }) => write!(
-                f,
-                "native graph node {node} emits no normed operand in both carried forms, or emits it within its graph"
-            ),
-            Self::Workflow(WorkflowError::OperandForms { node }) => {
-                write!(f, "native graph node {node} forms its operand other than the carry it reads holds it")
-            }
-            Self::Workflow(WorkflowError::OperandElement { node }) => {
-                write!(f, "native graph node {node} binds another activation element than its operand's other end")
-            }
-        }
+        let Self::Execution(error) = self;
+        error.fmt(f)
     }
 }
 impl std::error::Error for CallError {}
-
-impl fmt::Display for OutputError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Count { expected, actual } => {
-                write!(f, "expected {expected} tensor results, received {actual}")
-            }
-            Self::WrongDevice { result } => write!(f, "result {result} is on the wrong device"),
-            Self::WrongRepresentation { result } => {
-                write!(f, "result {result} has the wrong representation")
-            }
-            Self::ShapeMismatch { result, axis } => {
-                write!(f, "result {result} has the wrong extent on axis {axis}")
-            }
-            Self::NoncanonicalLayout { result } => {
-                write!(f, "result {result} does not have canonical storage layout")
-            }
-            Self::IllegalAliasing { result } => {
-                write!(f, "result {result} overlaps another call tensor")
-            }
-        }
-    }
-}
-impl std::error::Error for OutputError {}
 
 /// Real failures of public tensor construction/view creation. These cannot
 /// carry a schema parameter id and therefore are not invocation failures.
@@ -587,25 +269,6 @@ impl TensorError {
     pub fn is_device_lost(&self) -> bool {
         match self {
             Self::Execution(error) => error.is_device_lost(),
-            _ => false,
-        }
-    }
-}
-
-impl WorkflowError {
-    /// The memory-capacity refusal `(required, available)` carried by this
-    /// workflow error, if any.
-    pub fn capacity_refusal(&self) -> Option<(u64, u64)> {
-        match self {
-            Self::TensorView(error) => error.capacity_refusal(),
-            _ => None,
-        }
-    }
-
-    /// Whether this workflow error came from a terminal logical-device loss.
-    pub fn is_device_lost(&self) -> bool {
-        match self {
-            Self::TensorView(error) => error.is_device_lost(),
             _ => false,
         }
     }
@@ -793,13 +456,19 @@ impl From<ExecutionError> for TensorError {
 
 pub mod device {
     use crate::backends::OpenedKind;
-    use crate::driver::Allocation;
+    use crate::storage::Allocation;
     use seismic_topology::{Contract, DeviceTopology, Executor, StoreId, StoreIdentity};
     use std::sync::Arc;
 
     /// One opened executor: its immutable description, execution resources
     /// and the stores it charges.
     pub struct DeviceInner {
+        pub(crate) selections: crate::execution::compile::OpenedSelections,
+        /// Borrowed grids have one independently calibrated caller, even
+        /// when the device's native CPU pool also owns SMT participants.
+        pub(crate) caller: std::sync::Mutex<Option<Arc<DeviceInner>>>,
+        /// Shared only by openings of a single qualification invocation.
+        pub(crate) qualification: Option<Arc<crate::execution::qualification::QualificationLog>>,
         /// Process-unique monotonic identifier of this opened device, used to
         /// scope cross-queue synchronization handles (`TransferSync`).
         pub(crate) device_id: u64,
@@ -815,8 +484,11 @@ pub mod device {
         /// The device's properties, described once by its backend when it
         /// opened.
         pub(crate) properties: seismic_lang::device::DeviceProperties,
+        /// The observations and complete service calibration of this opening.
+        pub(crate) calibration: crate::hardware_profile::Calibration,
         /// Forms this device's native programs.
         pub(crate) programs: crate::backends::DevicePrograms,
+        pub(crate) formation_trace: crate::execution::trace::FormationSink,
         /// The active submission trace, if any (`native::trace`).
         pub(crate) trace: std::sync::Mutex<Option<Arc<crate::native::trace::TraceSink>>>,
         /// The program store this device was opened with; its program
@@ -830,16 +502,7 @@ pub mod device {
         pub(crate) pending_slab_repairs: crate::pool::PendingSlabRepairs,
         /// What the device's recorded graphs hold for their census,
         /// measured on opening where the driver takes it.
-        pub(crate) graph_cost: seismic_compiler::graph_cost::GraphCost,
-        /// Kernels tuning chose and formed, handed to the serving
-        /// preparation of the same specialization so nothing is formed twice
-        /// (`NativePrepared::hand_off`). Taken on first use.
-        pub(crate) chosen: std::sync::Mutex<
-            std::collections::HashMap<
-                crate::native::NativeHandoffKey,
-                crate::native::NativeHandoff,
-            >,
-        >,
+        pub(crate) graph_cost: seismic_native_target::graph_cost::GraphCost,
     }
     /// Convert a driver-reported host-tier `(available, excess)` reading (Vulkan
     /// non-device-local GTT / WDDM shared heap, or Windows WDDM CUDA
@@ -855,7 +518,45 @@ pub mod device {
         driver.map(|(available, excess)| crate::HostTierHeadroom { available, excess })
     }
 
+    pub(crate) fn apply_device_local_limit(
+        raw: crate::DeviceLocalHeadroom,
+        limit: seismic_topology::StoreMemoryLimit,
+        allocated: u64,
+    ) -> crate::DeviceLocalHeadroom {
+        let mut budget = raw.budget;
+        let mut left = raw.left;
+        if let Some(reserve) = limit.reserve_bytes {
+            budget = budget.saturating_sub(reserve);
+            left = left.saturating_sub(reserve);
+        }
+        if let Some(max_bytes) = limit.max_bytes {
+            budget = budget.min(max_bytes);
+            left = left.min(max_bytes.saturating_sub(allocated));
+        }
+        crate::DeviceLocalHeadroom { budget, left }
+    }
+
     impl DeviceInner {
+        pub fn is_qualification(&self) -> bool {
+            self.qualification.as_ref().is_some_and(|log| !log.is_step_experiment())
+        }
+
+        pub fn is_step_experiment(&self) -> bool {
+            self.qualification.as_ref().is_some_and(|log| log.is_step_experiment())
+        }
+
+        pub fn step_experiment_receipt(&self) -> Option<crate::execution::qualification::StepExperimentReceipt> {
+            self.qualification.as_ref().filter(|log| log.is_step_experiment()).map(|log| log.step_receipt(self))
+        }
+
+        pub fn qualification_dispatch_count(&self) -> Option<u64> {
+            self.qualification.as_ref().filter(|log| !log.is_step_experiment()).map(|log| log.dispatch_count())
+        }
+
+        pub fn qualification_receipt(&self) -> Option<crate::execution::qualification::QualificationReceipt> {
+            self.qualification.as_ref().filter(|log| !log.is_step_experiment()).map(|log| log.receipt())
+        }
+
         /// The device did work, a submission or an allocation: its test
         /// ran there (`seismic_lang::registry::TestDevice::ran`).
         pub(crate) fn ran_work(&self) {
@@ -998,17 +699,7 @@ pub mod device {
             let limit = self
                 .memory_limits
                 .for_physical(&self.topology, self.info.physical());
-            let mut budget = raw.budget;
-            let mut left = raw.left;
-            if let Some(reserve) = limit.reserve_bytes {
-                budget = budget.saturating_sub(reserve);
-                left = left.saturating_sub(reserve);
-            }
-            if let Some(max_bytes) = limit.max_bytes {
-                budget = budget.min(max_bytes);
-                left = left.min(max_bytes.saturating_sub(self.allocated()));
-            }
-            Some(crate::DeviceLocalHeadroom { budget, left })
+            Some(apply_device_local_limit(raw, limit, self.allocated()))
         }
         /// Live read-only Vulkan heap headroom (`left`, `device_local_left`,
         /// `max_block_left`) on a unified Vulkan device (`DeviceMemory::Host`)
@@ -1039,6 +730,19 @@ pub mod device {
         pub fn properties(&self) -> &seismic_lang::device::DeviceProperties {
             &self.properties
         }
+        /// Empirically measured [`HardwareProfile`](crate::hardware_profile::HardwareProfile)
+        /// for this opened device.
+        pub fn hardware_profile(&self) -> &crate::hardware_profile::HardwareProfile {
+            &self.calibration.profile
+        }
+        /// Eligibility and emission description for this exact context.
+        pub fn device_spec(&self) -> &Arc<seismic_operand::DeviceSpec> {
+            self.calibration.physics.spec()
+        }
+        /// Calibrated topology and services required for physical selection.
+        pub fn device_physics(&self) -> &Arc<seismic_operand::DevicePhysics> {
+            &self.calibration.physics
+        }
         /// Whether a Vulkan device has cooperative matrices to form
         /// (`FormationTarget::matrix_hardware`, whether or not the
         /// projection GEMMs choose the path), which a matrix program is
@@ -1062,22 +766,6 @@ pub mod device {
         pub fn whole_step_graph_counts(&self) -> (u64, u64) {
             self.native.whole_step_counts()
         }
-        /// Reserve budget in this device's graph ledger for `graphs` whole-step
-        /// graphs of `launches_per_graph` launches each.
-        pub fn hold_whole_step_graph(
-            self: &Arc<Self>,
-            launches_per_graph: u64,
-            graphs: u64,
-        ) -> Result<crate::native::GraphHold, seismic_compiler::errors::ExecutionError> {
-            crate::native::GraphHold::whole_step(self, launches_per_graph, graphs)
-        }
-        /// Reserve an exact private [`GraphCensus`] in this device's graph ledger.
-        pub fn hold_whole_step_census(
-            self: &Arc<Self>,
-            census: seismic_compiler::graph_cost::GraphCensus,
-        ) -> Result<crate::native::GraphHold, seismic_compiler::errors::ExecutionError> {
-            crate::native::GraphHold::whole_step_census(self, census)
-        }
         /// Cumulative host wall time (seconds) spent recording/instantiating
         /// graphs on this device.
         pub fn graph_record_seconds(&self) -> f64 {
@@ -1085,12 +773,18 @@ pub mod device {
         }
         /// What the graphs the device keeps may be made of: what every
         /// live graph slot's runs may record.
-        pub fn graph_budget(&self) -> seismic_compiler::graph_cost::GraphCensus {
+        pub fn graph_budget(&self) -> seismic_native_target::graph_cost::GraphCensus {
             self.native.graph_budget()
         }
         /// What the device's recorded graphs hold for their census.
-        pub fn graph_cost(&self) -> seismic_compiler::graph_cost::GraphCost {
+        pub fn graph_cost(&self) -> seismic_native_target::graph_cost::GraphCost {
             self.graph_cost
+        }
+        /// Physical bytes charged to a ledger `Entry` for a single
+        /// `Contract::DeviceOnly` allocation of `logical_bytes` on this device
+        /// (accounting for CPU carved block minimums and Metal page rounding).
+        pub fn backing_bytes_for_allocation(&self, logical_bytes: u64) -> u64 {
+            crate::execution::layout::backing_bytes_for_device(self, logical_bytes)
         }
         /// Device bytes currently charged to the driver's retained graph pool
         /// (non-zero on CUDA after graphs are instantiated; `0` on backends
@@ -1139,27 +833,15 @@ pub mod device {
         pub(crate) fn allocation_address(&self, allocation: &Arc<Allocation>, offset: u64) -> u64 {
             self.kind.allocation_address(allocation, offset)
         }
-        /// What decides how a configuration measures on this device: the
-        /// device, its backend's identity, the toolchain material that forms
-        /// its programs (a compiler, target or option change forms other
-        /// programs from the same source), and the bytes a cold pass of its
-        /// timing reads where it times cold passes
-        /// (`native::point::cold_bytes`). Not the build of the backend's
-        /// formation code, which keys stored programs alone
-        /// ([`seismic_native_target::ToolchainIdentity::stored`]).
+        /// Device, backend and program-forming toolchain identity. The
+        /// backend build keys stored programs separately through
+        /// [`seismic_native_target::ToolchainIdentity::stored`].
         pub fn tuning_identity(&self) -> String {
             let mut identity = format!("{};{}", self.info.name(), self.kind.tuning_identity());
             if let Some(toolchain) = self.programs.toolchain() {
                 identity = format!("{identity};toolchain {}", toolchain.material);
             }
-            match crate::native::point::cold_bytes(self) {
-                Some(cold) => format!("{identity};cold passes {cold} bytes"),
-                None => identity,
-            }
-        }
-        /// The device's last-level cache, where its backend reports it.
-        pub(crate) fn last_level_cache_bytes(&self) -> Option<u64> {
-            self.kind.last_level_cache_bytes()
+            identity
         }
         /// Lend the device `workers` for the programs it forms off the
         /// calling thread, or take them back (none). The device starts no
@@ -1167,6 +849,20 @@ pub mod device {
         /// thread that asks.
         pub fn staff(&self, workers: Option<Arc<seismic_native_target::workers::Workers>>) {
             self.programs.staff(workers);
+        }
+        /// The threads currently lent to this device for program formation, if
+        /// any.
+        pub fn workers(&self) -> Option<Arc<seismic_native_target::workers::Workers>> {
+            self.programs.workers()
+        }
+        /// Narrow concurrent background artifact persistence on this device's
+        /// [`ProgramStore`] to at most `max_concurrent.max(1)` active workers
+        /// until the returned guard drops.
+        pub fn narrow_store_persistence(
+            &self,
+            max_concurrent: usize,
+        ) -> crate::artifacts::PersistenceNarrow {
+            self.artifacts.narrow_persistence(max_concurrent)
         }
         /// Drop cached program-store lookup entries held by this device's
         /// program formers once load-time formation has completed.
@@ -1179,12 +875,11 @@ pub mod device {
         pub fn forms_tensor_operations(&self) -> bool {
             self.info().forms_tensor_operations()
         }
-        /// Whether large compute-heavy prefill runs should bypass CUDA graph
-        /// replay and execute as direct stream launches (`sm_121` / GB10).
-        pub fn prefers_direct_prefill(&self) -> bool {
+        /// Policy for submitting large multi-kernel step graphs on this device.
+        pub fn graph_replay_policy(&self) -> seismic_topology::GraphReplayPolicy {
             match &self.kind {
-                OpenedKind::Cuda(opened) => opened.service().prefers_direct_prefill(),
-                _ => false,
+                OpenedKind::Cuda(opened) => opened.service().graph_replay_policy(),
+                _ => seismic_topology::GraphReplayPolicy::AlwaysGraphed,
             }
         }
         pub(crate) fn supports_representation(
@@ -1218,7 +913,7 @@ pub mod device {
         pub fn cuda_ordinal(&self) -> Option<u32> {
             self.kind.cuda_ordinal()
         }
-        /// Whether `Region::Upload` and shared slot uploads are mirrored from
+        /// Whether uploads should be mirrored from
         /// pinned host memory into device-local VRAM before GPU kernels read
         /// them. Discrete CUDA GPUs map `Contract::Upload` over PCIe
         /// (`CU_MEMHOSTALLOC_DEVICEMAP`), which is uncached in GPU L1/L2;
@@ -1349,17 +1044,19 @@ pub mod device {
 }
 
 pub mod tensor {
+    mod snapshot;
     use super::{
         device::DeviceInner, HostRegion, RegionError, SharedWordError, TensorError,
         ViewChargeError,
     };
-    use crate::driver::Allocation;
+    use crate::storage::Allocation;
     use crate::memory::Charges;
     use crate::pool::{SlabHold, Slots};
     use crate::layout;
-    use seismic_compiler::errors::ExecutionError;
-    use seismic_compiler::prepared::TensorDescriptor;
+    use seismic_native_target::errors::ExecutionError;
+    pub use seismic_native_target::invocation::TensorDescriptor;
     use seismic_lang::ids::RepresentationId;
+    use seismic_lang::program::contract::SlabLeaseId;
     use seismic_lang::registry::{representation_info, RepresentationKind};
     use seismic_topology::Contract;
     use std::sync::{
@@ -1367,8 +1064,26 @@ pub mod tensor {
         Arc, Mutex, OnceLock, Weak,
     };
 
+    mod sealed_atomic_word {
+        pub trait Sealed {}
+    }
+
+    /// Certified host-shared atomic word types (`AtomicU32`, `AtomicU64`) whose
+    /// layout matches their underlying integer and for which any initialized
+    /// byte pattern is valid (`mvrdbs #1`).
+    ///
+    /// # Safety
+    /// Implementors must be lock-free atomic integer wrappers with no invalid
+    /// bit patterns and alignment equal to their width.
+    unsafe trait SharedAtomicWord: sealed_atomic_word::Sealed {}
+    impl sealed_atomic_word::Sealed for AtomicU32 {}
+    impl sealed_atomic_word::Sealed for AtomicU64 {}
+    unsafe impl SharedAtomicWord for AtomicU32 {}
+    unsafe impl SharedAtomicWord for AtomicU64 {}
+
     /// A non-owning observation of one physical tensor allocation. It keeps
     /// no storage alive and reads the same charge as the device ledger.
+    #[derive(Clone)]
     pub struct TensorStorageObserver {
         allocation: Weak<Allocation>,
         identity: u64,
@@ -1388,16 +1103,15 @@ pub mod tensor {
         /// The bytes the allocation charges along each access path, while
         /// it lives.
         pub fn path_charges(&self) -> Option<Vec<(seismic_topology::AccessPathId, u64)>> {
-            Some(self.allocation.upgrade()?.path_charges())
+            let allocation = self.allocation.upgrade()?;
+            Some(vec![(allocation.path(), allocation.bytes())])
         }
         pub fn identity(&self) -> u64 {
             self.identity
         }
 
         pub fn charged_bytes(&self) -> Option<u64> {
-            self.allocation
-                .upgrade()
-                .map(|allocation| allocation.charged_bytes())
+            self.allocation.upgrade().map(|allocation| allocation.bytes())
         }
     }
 
@@ -1487,13 +1201,6 @@ pub mod tensor {
             /// (`TensorInner::mirrored`, synced via `submit_fill_copies`).
             host_mirror: Option<Arc<Allocation>>,
         },
-        /// Shared input handed out by `NativeGraphFamilySlot::upload`:
-        /// structurally immutable ("written once") across views, carrying the
-        /// paired pinned host allocation (`host_mirror`) when `allocation` is
-        /// its device-local VRAM mirror.
-        Upload {
-            host_mirror: Option<Arc<Allocation>>,
-        },
         Slabs {
             view: SlabView,
             alias_identity: u64,
@@ -1513,26 +1220,6 @@ pub mod tensor {
         /// canonical `record_bytes` (e.g. page-aligned staging slots for
         /// zero-bounce direct I/O); `None` for canonical contiguous tensors.
         record_stride: Option<u64>,
-        /// This view's records as a native record port binds them, formed
-        /// at its first such binding ([`TensorInner::forming_records`]).
-        records: OnceLock<Arc<Records>>,
-    }
-
-    /// A view's records as a native record port reaches them
-    /// ([`TensorInner::forming_records`]): through a table of their device
-    /// addresses.
-    pub(crate) struct Records {
-        /// The table's allocation, and the byte offset of the view's entry 0.
-        pub(crate) table: Arc<Allocation>,
-        pub(crate) table_offset: u64,
-        pub(crate) count: u64,
-        /// The bytes of one record.
-        pub(crate) record: u64,
-        /// The allocation the records lie in, one after another from its
-        /// byte `.1`, which the encodings order by (`native::hazard`); none
-        /// for a slab view's, one record a slab, which its slab reach orders
-        /// ([`TensorInner::slab_reach`]).
-        pub(crate) storage: Option<(Arc<Allocation>, u64)>,
     }
 
     /// Where a view's records lie in its storage: records of a nonzero size
@@ -1561,33 +1248,13 @@ pub mod tensor {
         }
     }
 
-    /// What a slab view's binding reaches ([`TensorInner::slab_reach`]): its
-    /// address-table entries and, by address, each backed slot's slab region
-    /// `(relative_slot, (allocation, byte_offset, bytes))`, sorted by relative
-    /// slot index.
-    pub(crate) struct SlabReach {
-        pub(crate) table_bytes: u64,
-        /// The bytes of one slab's rows of the view, as its elements lie
-        /// in the view: slot `s` holds the view's bytes from `s` of them.
-        pub(crate) slab_bytes: u64,
-        /// Number of slots in this view (`first_slot..first_slot + slot_count`).
-        pub(crate) slot_count: usize,
-        /// Backed slots in `0..slot_count`, sorted by relative slot index.
+    /// Physical backing of the slots in a slab view. The slot order handles
+    /// ordinary views. External aliases can arrange the same bytes in a
+    /// different order, so index by allocation and offset on first use.
+    struct SlabReach {
+        slab_bytes: u64,
         backed: Vec<(usize, (u64, u64, u64))>,
-        /// Distinct `Allocation::access_identity()` values of any lent slab
-        /// lenders in this view's store (empty when no slabs are lent).
-        pub(crate) lender_groups: Box<[usize]>,
-        /// Globally unique logical allocation identity for this view's
-        /// `(Slots, region)` (`Slots::region_identity`), used to summarize
-        /// pool-backed slabs in O(1) reaches instead of O(slabs).
-        pub(crate) logical_allocation: u64,
-        /// Starting slot index of this view within its `Slots` store.
-        pub(crate) first_slot: usize,
-        /// Contiguous physical lender range for this view's leading lent
-        /// slots, if any: `(lender_allocation_id, lender_byte_base, lent_bytes)`
-        /// where view byte `b < lent_bytes` lies at `lender_byte_base + b` in
-        /// `lender_allocation_id`.
-        pub(crate) lent_region: Option<(u64, u64, u64)>,
+        physical_order: OnceLock<Box<[usize]>>,
     }
 
     /// The slots of `slab_bytes` each that hold bytes `[offset, offset +
@@ -1600,68 +1267,49 @@ pub mod tensor {
     }
 
     impl SlabReach {
-        fn new(
-            table_bytes: u64,
-            slab_bytes: u64,
-            slot_count: usize,
-            backed: Vec<(usize, (u64, u64, u64))>,
-            lender_groups: Box<[usize]>,
-            logical_allocation: u64,
-            first_slot: usize,
-            lent_region: Option<(u64, u64, u64)>,
-        ) -> Self {
-            Self {
-                table_bytes,
-                slab_bytes,
-                slot_count,
-                backed,
-                lender_groups,
-                logical_allocation,
-                first_slot,
-                lent_region,
-            }
-        }
-
-        /// The slots that hold the view's bytes `[offset, offset + bytes)`.
-        pub(crate) fn slots(&self, offset: u64, bytes: u64) -> std::ops::Range<usize> {
-            slots_holding(self.slab_bytes, offset, bytes)
-        }
-
-        /// Number of backed slots in this view.
-        pub(crate) fn backed_count(&self) -> usize {
-            self.backed.len()
+        fn new(slab_bytes: u64, backed: Vec<(usize, (u64, u64, u64))>) -> Self {
+            Self { slab_bytes, backed, physical_order: OnceLock::new() }
         }
 
         /// Whether any of `slots` is backed.
-        pub(crate) fn any_backed(&self, slots: std::ops::Range<usize>) -> bool {
+        fn any_backed(&self, slots: std::ops::Range<usize>) -> bool {
             let start = self.backed.partition_point(|&(slot, _)| slot < slots.start);
             self.backed.get(start).is_some_and(|&(slot, _)| slot < slots.end)
         }
 
-        #[cfg(test)]
-        pub(crate) fn for_test(
-            slab_bytes: u64,
-            regions: Vec<Option<(u64, u64, u64)>>,
-            logical_allocation: u64,
-            first_slot: usize,
-            lent_region: Option<(u64, u64, u64)>,
-        ) -> Self {
-            let slot_count = regions.len();
-            let backed = regions
-                .into_iter()
-                .enumerate()
-                .filter_map(|(slot, region)| region.map(|r| (slot, r)))
-                .collect();
-            Self::new(
-                seismic_lang::registry::record_table_entry(slot_count as u64),
-                slab_bytes,
-                slot_count,
-                backed,
-                Box::new([]),
-                logical_allocation,
-                first_slot,
-                lent_region,
-            )
+        /// Search only slots whose physical interval can intersect `range`.
+        /// They are all the same width. Clip each candidate to the bytes of
+        /// the logical view that the caller actually binds.
+        fn overlaps(
+            &self,
+            span: &std::ops::Range<u64>,
+            allocation: u64,
+            range: &std::ops::Range<u64>,
+        ) -> bool {
+            if span.is_empty() || range.is_empty() {
+                return false;
+            }
+            let order = self.physical_order.get_or_init(|| {
+                let mut order: Vec<_> = (0..self.backed.len()).collect();
+                order.sort_unstable_by_key(|&i| self.backed[i].1);
+                order.into_boxed_slice()
+            });
+            let lower = order.partition_point(|&i| {
+                let (id, start, _) = self.backed[i].1;
+                (id, start + self.slab_bytes) <= (allocation, range.start)
+            });
+            let bytes = span.end - span.start;
+            let slots = slots_holding(self.slab_bytes, span.start, bytes);
+            for &i in &order[lower..] {
+                let (slot, region @ (id, start, _)) = self.backed[i];
+                if id != allocation || start >= range.end {
+                    break;
+                }
+                if slots.contains(&slot) && meet(&self.region_bytes(slot, region, span.start, bytes).1, range) {
+                    return true;
+                }
+            }
+            false
         }
 
         /// The bytes device work reaches in backed slot `slot` for the view's
@@ -1692,12 +1340,12 @@ pub mod tensor {
         /// The bytes device work reaches for the view's bytes `[offset,
         /// offset + bytes)`: in each backed slot holding some, the slab's
         /// bytes that hold them ([`Self::region_bytes`]); free slots emit none.
-        pub(crate) fn bytes(
+        fn bytes(
             &self,
             offset: u64,
             bytes: u64,
         ) -> impl Iterator<Item = (u64, std::ops::Range<u64>)> + '_ {
-            let slots = self.slots(offset, bytes);
+            let slots = slots_holding(self.slab_bytes, offset, bytes);
             let start = self.backed.partition_point(|&(slot, _)| slot < slots.start);
             self.backed[start..]
                 .iter()
@@ -1711,16 +1359,9 @@ pub mod tensor {
         first.start.max(second.start) < first.end.min(second.end)
     }
 
-    /// The pairs `(first, second)`, `first < second`, of a launch's `count`
-    /// buffers that may share no bound byte: those it writes either of
-    /// (`written`, as the buffers' declared access says,
-    /// [`seismic_lang::entry::TensorAccess::writer`]). A launch reads a
-    /// buffer it writes nothing through as memory nothing in the launch
-    /// writes (Vulkan formation's execution model,
-    /// `seismic_vulkan::uniformity`), and orders its launches by what each
-    /// reaches, so binding refuses every such pair whose bytes meet: the one
-    /// rule each binder holds its bindings to, by the bytes it binds
-    /// ([`Reaching::meets`] for a tensor's).
+    /// Pairs of bound buffers where at least one is written. Their byte
+    /// ranges must be disjoint, including any backing slabs reached by
+    /// address ([`Reaching::meets`]).
     pub(crate) fn exclusive_pairs(
         count: usize,
         written: impl Fn(usize) -> bool,
@@ -1750,14 +1391,10 @@ pub mod tensor {
 
         /// Whether the bytes device work reaches for the tensor's bytes
         /// `span` and `other`'s bytes `other_span` share one: what binding
-        /// refuses of an exclusive pair ([`exclusive_pairs`]). A plain view
-        /// reaches its own bytes; a slab view its lent slabs' in their
-        /// lender, one range ([`SlabView::lent_bytes`]), and its other
-        /// slabs', which only its store holds, each region's apart
-        /// (`crate::pool::SlabStore::in_pool`). So each pair costs O(1),
-        /// whatever the slots, and reads a slab view's reach only where two
-        /// views of one store's region meet in it or a view of one of its
-        /// slabs is the other side.
+        /// refuses of an exclusive pair ([`exclusive_pairs`]). For ordinary
+        /// slabs the store and slot identify the bytes. External aliases
+        /// additionally require comparing the physical backing, even across
+        /// different stores or regions.
         pub(crate) fn meets(
             &self,
             span: std::ops::Range<u64>,
@@ -1765,10 +1402,7 @@ pub mod tensor {
             other_span: std::ops::Range<u64>,
         ) -> bool {
             match (&self.tensor.backing, &other.tensor.backing) {
-                (
-                    TensorBacking::Plain { .. } | TensorBacking::Upload { .. },
-                    TensorBacking::Plain { .. } | TensorBacking::Upload { .. },
-                ) => {
+                (TensorBacking::Plain { .. }, TensorBacking::Plain { .. }) => {
                     let (identity, range) = self.tensor.plain_bytes(span);
                     let (other_identity, other_range) = other.tensor.plain_bytes(other_span);
                     identity == other_identity && meet(&range, &other_range)
@@ -1776,21 +1410,22 @@ pub mod tensor {
                 (TensorBacking::Slabs { view, .. }, TensorBacking::Plain { hold, .. }) => {
                     self.meets_plain(view, span, other.tensor, hold.as_ref(), other_span)
                 }
-                (TensorBacking::Slabs { view, .. }, TensorBacking::Upload { .. }) => {
-                    self.meets_plain(view, span, other.tensor, None, other_span)
-                }
                 (TensorBacking::Plain { hold, .. }, TensorBacking::Slabs { view, .. }) => {
                     other.meets_plain(view, other_span, self.tensor, hold.as_ref(), span)
-                }
-                (TensorBacking::Upload { .. }, TensorBacking::Slabs { view, .. }) => {
-                    other.meets_plain(view, other_span, self.tensor, None, span)
                 }
                 (
                     TensorBacking::Slabs { view, .. },
                     TensorBacking::Slabs {
                         view: other_view, ..
                     },
-                ) => self.meets_slabs(view, span, other_view, other_span),
+                ) => {
+                    if view.slots.has_aliased_backings() || other_view.slots.has_aliased_backings() {
+                        let rhs = other.reach(other_view);
+                        return self.reach(view).bytes(span.start, span.end - span.start)
+                            .any(|(id, range)| rhs.overlaps(&other_span, id, &range));
+                    }
+                    self.meets_slabs(view, span, other_view, other_span)
+                }
             }
         }
 
@@ -1807,6 +1442,9 @@ pub mod tensor {
             plain_span: std::ops::Range<u64>,
         ) -> bool {
             let (identity, range) = plain.plain_bytes(plain_span);
+            if slabs.slots.has_aliased_backings() {
+                return self.reach(slabs).overlaps(&span, identity, &range);
+            }
             if slabs.lent_bytes(&span).is_some_and(|(lender, lent)| lender == identity && meet(&lent, &range)) {
                 return true;
             }
@@ -1917,36 +1555,9 @@ pub mod tensor {
             match &*cached {
                 Some((read, reach)) if *read == generation => reach.clone(),
                 _ => {
-                    let lender_groups = {
-                        let mut groups: Vec<usize> = self
-                            .slots
-                            .lenders()
-                            .map(|lender| lender.access_identity())
-                            .collect();
-                        groups.sort_unstable();
-                        groups.dedup();
-                        groups.into_boxed_slice()
-                    };
-                    let lent_region = self.slots.lent_region(self.region).and_then(|(lender, start)| {
-                        let lent_slots = self.slots.lent().saturating_sub(self.first).min(self.count);
-                        let lent_bytes = lent_slots as u64 * self.slab_bytes;
-                        (lent_bytes > 0).then(|| {
-                            (
-                                lender.identity(),
-                                start + self.first as u64 * self.slab_bytes,
-                                lent_bytes,
-                            )
-                        })
-                    });
                     let reach = Arc::new(SlabReach::new(
-                        seismic_lang::registry::record_table_entry(self.count as u64),
                         self.slab_bytes,
-                        self.count,
                         self.slots.reach(self.region, self.first, self.count, self.slab_bytes),
-                        lender_groups,
-                        self.slots.region_identity(self.region),
-                        self.first,
-                        lent_region,
                     ));
                     *cached = Some((generation, reach.clone()));
                     reach
@@ -1982,35 +1593,10 @@ pub mod tensor {
         }
     }
 
-    /// A tensor's elements on the host ([`TensorInner::image`]).
-    pub(crate) enum TensorImage {
-        Whole(Vec<u8>),
-        Slabs(Vec<Option<Vec<u8>>>),
-    }
-
-    /// A record table over `storage`, entry `i` the device address of its
-    /// `i`th byte offset in `offsets`
-    /// ([`seismic_lang::registry::record_table`]), in `storage`'s hazard
-    /// domain, formed through `charges` as device storage
-    /// ([`Charges::of`]), in the kind they are confined to where they are:
-    /// the one place a record table is formed.
-    pub(crate) fn record_table(
-        charges: &Charges,
-        storage: &Arc<Allocation>,
-        offsets: impl Iterator<Item = u64>,
-    ) -> Result<Arc<Allocation>, TensorError> {
-        let device = charges.device();
-        let bytes = seismic_lang::registry::record_table(
-            offsets.map(|offset| device.allocation_address(storage, offset)),
-        );
-        let table = device.allocate_contract(
-            charges.of(Contract::DeviceOnly, bytes.len() as u64)?,
-            bytes.len() as u64,
-            seismic_lang::registry::RECORD_TABLE_ENTRY_BYTES,
-            Some(storage.access_group().clone()),
-        )?;
-        table.storage().write(0, &bytes)?;
-        Ok(table)
+    /// Recover the owning opening when constructing a public tensor handle.
+    /// Borrowing a tensor in a dispatch argument grants no access to the opening.
+    pub fn opening(tensor: &TensorInner) -> &Arc<DeviceInner> {
+        tensor.device()
     }
 
     impl TensorInner {
@@ -2060,7 +1646,6 @@ pub mod tensor {
                     alias_identity,
                 },
                 record_stride: None,
-                records: OnceLock::new(),
             })
         }
 
@@ -2093,48 +1678,34 @@ pub mod tensor {
 
         /// The allocations device work bound to this view reaches, each in
         /// its own hazard domain: its own (a slab view's table, which every
-        /// pooled slab of its store shares a domain with), and a slab
-        /// view's lent slabs' storage.
+        /// pooled slab of its store shares a domain with), a slab view's lent
+        /// slabs' storage, and any external aliased backings.
         pub(crate) fn bound_allocations(&self) -> impl Iterator<Item = Arc<Allocation>> + '_ {
-            let lenders = match &self.backing {
-                TensorBacking::Plain { .. } | TensorBacking::Upload { .. } => None,
-                TensorBacking::Slabs { view, .. } => Some(view.slots.lenders().cloned()),
+            let (lenders, aliased) = match &self.backing {
+                TensorBacking::Plain { .. } => (None, Vec::new()),
+                TensorBacking::Slabs { view, .. } => (
+                    Some(view.slots.lenders().cloned()),
+                    view.slots.aliased_backings(),
+                ),
             };
-            std::iter::once(self.allocation.clone()).chain(lenders.into_iter().flatten())
+            std::iter::once(self.allocation.clone())
+                .chain(lenders.into_iter().flatten())
+                .chain(aliased)
         }
 
         /// Whether the tensor is a slab view: its binding is an address table,
         /// not its elements.
         pub(crate) fn is_slab_view(&self) -> bool {
             match &self.backing {
-                TensorBacking::Plain { .. } | TensorBacking::Upload { .. } => false,
+                TensorBacking::Plain { .. } => false,
                 TensorBacking::Slabs { .. } => true,
             }
         }
 
-        /// Whether the tensor may bind a slab port (`&slab`,
-        /// [`seismic_lang::entry::PortBinding::Slab`]): a slab view, or a
-        /// tensor of no elements, which has no row to address.
+        /// A slab port accepts a slab view or an empty tensor with no row
+        /// to address.
         pub(crate) fn binds_slab_port(&self) -> bool {
             self.is_slab_view() || self.extents.contains(&0)
-        }
-
-        /// Whether a call bound to this view holds it until its submission
-        /// records its fences: a slab view, whose store's slots device work
-        /// reads through its table as it runs.
-        pub(crate) fn holds_binding_lease(&self) -> bool {
-            self.is_slab_view()
-        }
-
-        /// What device work bound to a slab view reaches now: its address-table
-        /// entries (the binding, `[slabs, 2]` u32 at the view's offset) and
-        /// each backed slab's region ([`SlabView::reach`]); `None` for any
-        /// other view.
-        pub(crate) fn slab_reach(&self) -> Option<Arc<SlabReach>> {
-            match &self.backing {
-                TensorBacking::Plain { .. } | TensorBacking::Upload { .. } => None,
-                TensorBacking::Slabs { view, .. } => Some(view.reach()),
-            }
         }
 
         /// The slab a view of a slab's region lies in ([`SlabHold`]): its
@@ -2142,24 +1713,17 @@ pub mod tensor {
         pub(crate) fn slab_hold(&self) -> Option<&Arc<SlabHold>> {
             match &self.backing {
                 TensorBacking::Plain { hold, .. } => hold.as_ref(),
-                TensorBacking::Upload { .. } | TensorBacking::Slabs { .. } => None,
+                TensorBacking::Slabs { .. } => None,
             }
         }
 
-        /// Storage the host reads launch conditions (`HostWord::Port`) from:
-        /// the paired host-addressed allocation for a mirrored view
-        /// (`TensorBacking::Upload` or `TensorBacking::Plain` with
-        /// `host_mirror`), otherwise `self.allocation`.
-        pub(crate) fn condition_allocation(&self) -> &Arc<Allocation> {
+        /// Monotonic typed slab lease identity when this view belongs to a slab
+        /// (`SlabHold`) or a slabbed logical table snapshot (`Slots::table_lease`);
+        /// `None` for non-slabbed plain allocations.
+        pub fn slab_lease(&self) -> Option<SlabLeaseId> {
             match &self.backing {
-                TensorBacking::Plain {
-                    host_mirror: Some(host),
-                    ..
-                }
-                | TensorBacking::Upload {
-                    host_mirror: Some(host),
-                } => host,
-                _ => &self.allocation,
+                TensorBacking::Plain { hold, .. } => hold.as_ref().map(|h| h.lease_id()),
+                TensorBacking::Slabs { view, .. } => Some(view.slots.table_lease()),
             }
         }
 
@@ -2171,34 +1735,28 @@ pub mod tensor {
                     hold: hold.clone(),
                     host_mirror: host_mirror.clone(),
                 }),
-                TensorBacking::Upload { host_mirror } => Ok(TensorBacking::Upload {
-                    host_mirror: host_mirror.clone(),
-                }),
                 TensorBacking::Slabs { .. } => Err(TensorError::Region(RegionError::NotContiguous)),
             }
         }
 
         /// Whether the view has canonical row-major contiguous strides.
         pub(crate) fn is_contiguous(&self) -> bool {
-            layout::canonical(self.representation, &self.extents)
-                .is_ok_and(|layout| layout.strides == self.strides)
+            self.record_stride.is_none()
+                && layout::canonical(self.representation, &self.extents)
+                    .is_ok_and(|layout| layout.strides == self.strides)
         }
 
-        /// Whether writes through this view are forbidden — either its
-        /// underlying storage is read-only, it is a `TensorBacking::Upload`
-        /// shared input view ("written once"), or it is a device-local mirror
-        /// paired with an authoritative host allocation (`TensorInner::mirrored`),
-        /// which may be updated only by syncing from its paired host mirror via
-        /// `Device::submit_fill_copies`.
+        /// Read-only storage and device-local mirrors reject writes.
+        /// Only a fill copy from the paired host allocation may update a
+        /// mirror ([`Self::is_host_mirror_of`]).
         pub(crate) fn is_read_only(&self) -> bool {
             self.allocation.storage().read_only()
                 || matches!(
                     &self.backing,
-                    TensorBacking::Upload { .. }
-                        | TensorBacking::Plain {
-                            host_mirror: Some(_),
-                            ..
-                        }
+                    TensorBacking::Plain {
+                        host_mirror: Some(_),
+                        ..
+                    }
                 )
         }
 
@@ -2243,91 +1801,6 @@ pub mod tensor {
         /// reaches: its own (`Self::alias_identity`, range).
         fn plain_bytes(&self, span: std::ops::Range<u64>) -> (u64, std::ops::Range<u64>) {
             (self.alias_identity(), self.byte_offset + span.start..self.byte_offset + span.end)
-        }
-
-        /// The device bytes the tensor's elements occupy: a slab view's
-        /// backed slabs, otherwise its byte length.
-        pub(crate) fn occupied_bytes(&self) -> u64 {
-            match &self.backing {
-                TensorBacking::Plain { .. } | TensorBacking::Upload { .. } => self.byte_len,
-                TensorBacking::Slabs { view, .. } => {
-                    view.reach().backed_count() as u64 * view.slab_bytes
-                }
-            }
-        }
-
-        /// The bytes a device copy of the tensor is written from
-        /// ([`TensorInner::copy_of`]), in canonical layout: all of them, or
-        /// each backed slab's region of a slab view.
-        pub(crate) fn image(&self) -> Result<TensorImage, TensorError> {
-            match &self.backing {
-                TensorBacking::Plain { .. } | TensorBacking::Upload { .. } => {
-                    Ok(TensorImage::Whole(self.read_to_host()?))
-                }
-                TensorBacking::Slabs { view, .. } => Ok(TensorImage::Slabs(
-                    view.regions(self.representation)?
-                        .iter()
-                        .map(|region| region.as_ref().map(|r| r.read_to_host()).transpose())
-                        .collect::<Result<_, _>>()?,
-                )),
-            }
-        }
-
-        /// A tensor of this one's shape over storage of its own holding
-        /// `image` (this tensor's [`TensorInner::image`]): a call reads the
-        /// same values from it and shares no byte of storage with a call of
-        /// this one. A slab view's copy has its own slabs and address table.
-        /// A copy of a view the host addresses in place ([`Self::shared`])
-        /// is host-shared too, so the host reads it as it reads this one (a
-        /// launch condition's word, `native::condition_holds`). Allocated
-        /// through `charges`.
-        pub(crate) fn copy_of(&self, charges: &Charges, image: &TensorImage) -> Result<Self, TensorError> {
-            let device = charges;
-            match (image, &self.backing) {
-                (
-                    TensorImage::Whole(bytes),
-                    TensorBacking::Plain { .. } | TensorBacking::Upload { .. },
-                ) => {
-                    match self.condition_allocation().storage().host_address() {
-                        Some(_) => {
-                            let copy = Self::shared(device, self.representation, &self.extents)?;
-                            copy.write_from_host(bytes)?;
-                            Ok(copy)
-                        }
-                        None => Self::from_host(device, self.representation, &self.extents, bytes),
-                    }
-                }
-                (TensorImage::Slabs(images), TensorBacking::Slabs { view: slabs, .. })
-                    if images.len() == slabs.count =>
-                {
-                    if slabs.count == 0 {
-                        let slots = Slots::copy(device, self.representation, &slabs.slab_extents, &[None])?;
-                        let whole = Self::slabbed(
-                            &slots,
-                            0,
-                            self.representation,
-                            slabs.rows_per_slab,
-                            slabs.rows_per_slab,
-                            &self.extents[1..],
-                            crate::driver::fresh_allocation_identity(),
-                        )?;
-                        return whole.slice_leading(0, 0);
-                    }
-                    let slots = Slots::copy(device, self.representation, &slabs.slab_extents, images)?;
-                    Self::slabbed(
-                        &slots,
-                        0,
-                        self.representation,
-                        slabs.rows_per_slab,
-                        self.extents[0],
-                        &self.extents[1..],
-                        crate::driver::fresh_allocation_identity(),
-                    )
-                }
-                _ => Err(TensorError::SlabLayout(
-                    "a tensor image does not match the tensor".into(),
-                )),
-            }
         }
 
         pub fn canonical_layout(
@@ -2440,7 +1913,7 @@ pub mod tensor {
                 layout.strides,
                 backing,
             );
-            inner.record_stride = Some(slot_bytes);
+            inner.record_stride = (slot_bytes != record).then_some(slot_bytes);
             Ok(inner)
         }
 
@@ -2516,6 +1989,9 @@ pub mod tensor {
             if start >= end || end > extent {
                 return Err(TensorError::SliceOutOfBounds { extent, start, end });
             }
+            if end - start > 1 && self.record_stride.is_some() {
+                return Err(TensorError::Region(RegionError::NotContiguous));
+            }
             let extents = std::iter::once(end - start)
                 .chain(self.extents[1..].iter().copied())
                 .collect::<Vec<_>>();
@@ -2551,119 +2027,6 @@ pub mod tensor {
                 start: self.byte_offset,
                 record,
             })
-        }
-
-        pub(crate) fn record_stride(&self) -> Option<u64> {
-            self.record_stride
-        }
-
-        /// This canonical view's records as a native record port binds them:
-        /// a slab view of one row a slab binds its region's address table,
-        /// entry `i` its slot `i`'s record, as its slabs change. Any other
-        /// view binds a table its allocation holds of records of its size
-        /// and phase, or for a single record any table the allocation holds
-        /// with an entry at its address (`Allocation::view_table`); where it
-        /// holds none, one is formed through `charges`, the binder's, and
-        /// held with the storage from then on. A record port binds a tensor
-        /// only through this, as it is bound (`NativeGraphBindings::set`,
-        /// a native call's arguments), so a view bound again, or formed per
-        /// run over storage that holds its table, allocates nothing.
-        ///
-        /// Device work reaches the records by address alone, so they must
-        /// lie in storage the device holds resident (on Metal, its
-        /// residency set): a read-only host mapping, which the device makes
-        /// resident only where it is bound, is refused.
-        ///
-        /// # Panics
-        /// Where `charges` are another device's ([`Charges::of_device`]).
-        pub(crate) fn forming_records(&self, charges: &Charges) -> Result<Arc<Records>, TensorError> {
-            let charges = charges.of_device(&self.device);
-            if let Some(records) = self.records.get() {
-                return Ok(records.clone());
-            }
-            let record = seismic_lang::registry::record_bytes(self.representation, &self.extents)
-                .ok_or(TensorError::Region(RegionError::Unrecorded { offset: self.byte_offset }))?
-                .get();
-            let records = match &self.backing {
-                TensorBacking::Slabs { view, .. } if view.rows_per_slab == 1 => Records {
-                    table: self.allocation.clone(),
-                    table_offset: self.byte_offset,
-                    count: self.extents[0],
-                    record,
-                    storage: None,
-                },
-                TensorBacking::Slabs { .. } => {
-                    return Err(TensorError::SlabLayout(
-                        "a record port binds a slab view of one row a slab".into(),
-                    ))
-                }
-                TensorBacking::Plain { .. } | TensorBacking::Upload { .. } => {
-                    let stride = self.record_stride.unwrap_or(record);
-                    let (table, table_offset) = self.record_table(stride, charges)?;
-                    Records {
-                        table,
-                        table_offset,
-                        count: self.extents[0],
-                        record: stride,
-                        storage: Some((self.allocation.clone(), self.byte_offset)),
-                    }
-                }
-            };
-            Ok(self.records.get_or_init(|| Arc::new(records)).clone())
-        }
-
-        /// Form the record table for a record port without charging new memory:
-        /// succeeds when the view already caches a table or is a 1-row-per-slab
-        /// [`TensorBacking::Slabs`] view (whose table is its own allocation);
-        /// returns `Ok(None)` when a plain view would need `Charges` to allocate
-        /// a table.
-        pub(crate) fn forming_records_without_charges(&self) -> Result<Option<Arc<Records>>, TensorError> {
-            if let Some(records) = self.records.get() {
-                return Ok(Some(records.clone()));
-            }
-            let record = seismic_lang::registry::record_bytes(self.representation, &self.extents)
-                .ok_or(TensorError::Region(RegionError::Unrecorded { offset: self.byte_offset }))?
-                .get();
-            match &self.backing {
-                TensorBacking::Slabs { view, .. } if view.rows_per_slab == 1 => {
-                    let records = Records {
-                        table: self.allocation.clone(),
-                        table_offset: self.byte_offset,
-                        count: self.extents[0],
-                        record,
-                        storage: None,
-                    };
-                    Ok(Some(self.records.get_or_init(|| Arc::new(records)).clone()))
-                }
-                TensorBacking::Slabs { .. } => Err(TensorError::SlabLayout(
-                    "a record port binds a slab view of one row a slab".into(),
-                )),
-                TensorBacking::Plain { .. } | TensorBacking::Upload { .. } => Ok(None),
-            }
-        }
-
-        /// The table a record port binds this unslabbed view's
-        /// `record`-byte records through, and the byte of its first entry
-        /// ([`Self::forming_records`]), formed through `charges` where none
-        /// is held.
-        fn record_table(&self, record: u64, charges: &Charges) -> Result<(Arc<Allocation>, u64), TensorError> {
-            if layout::canonical(self.representation, &self.extents)?.strides != self.strides {
-                return Err(TensorError::Region(RegionError::NotContiguous));
-            }
-            if self.is_read_only() {
-                return Err(TensorError::HostRegion(
-                    "a record port's records cannot lie in a read-only host mapping".into(),
-                ));
-            }
-            self.allocation.view_table(
-                record,
-                self.byte_offset,
-                self.extents[0],
-                charges,
-                |phase, records, charges| {
-                    record_table(charges, &self.allocation, (0..records).map(|index| phase + index * record))
-                },
-            )
         }
 
         /// Exact canonical storage charge for a representation and logical
@@ -2703,7 +2066,7 @@ pub mod tensor {
         /// leading-axis records are spaced `slot_bytes` apart (at least
         /// `record_bytes` and aligned to `slot_bytes`'s power-of-two/4096
         /// boundary) so each record slot has direct-I/O alignment headroom
-        /// while binding to native record ports with logical shape `extents`.
+        /// while keeping the logical shape `extents`.
         pub fn shared_records(
             charges: &Charges,
             representation: RepresentationId,
@@ -2750,7 +2113,7 @@ pub mod tensor {
                     host_mirror: None,
                 },
             );
-            inner.record_stride = Some(slot_bytes);
+            inner.record_stride = (slot_bytes != record).then_some(slot_bytes);
             Ok(inner)
         }
 
@@ -2777,14 +2140,6 @@ pub mod tensor {
             let tensor = Self::words(charges, representation, extents)?;
             tensor.allocation().order_by_protocol();
             Ok(tensor)
-        }
-
-        /// Order this fresh tensor's allocation across native device queues by
-        /// the caller's explicit protocol (`Allocation::order_by_protocol`)
-        /// rather than automatic per-allocation cross-queue fences. Must be
-        /// called before any device or host access uses the allocation.
-        pub fn order_by_protocol(&self) {
-            self.allocation().order_by_protocol();
         }
 
         /// A zero-filled tensor in storage the host only writes in place
@@ -2817,6 +2172,13 @@ pub mod tensor {
                     expected: self.byte_len,
                     actual: offset.saturating_add(bytes.len() as u64),
                 })?;
+            if bytes.is_empty() {
+                return Ok(());
+            }
+            self.allocation
+                .mark_host_pointer_exposed()
+                .map_err(TensorError::Execution)?;
+            self.allocation.bump_write_generation();
             self.allocation
                 .storage()
                 .write(self.byte_offset + offset, bytes)
@@ -2851,6 +2213,18 @@ pub mod tensor {
                 .map_err(TensorError::Execution)
         }
 
+        /// Internal host address of this view's first byte without exporting
+        /// untracked writable pointer authority (used by borrowed/tracked
+        /// atomic word operations like `load_acquire_u64` / `store_release_u64`).
+        fn host_address_internal(&self) -> Option<std::ptr::NonNull<u8>> {
+            if self.is_slab_view() {
+                return None;
+            }
+            let base = self.allocation.storage().host_address()?;
+            // In bounds: a backed view's bytes lie inside its allocation.
+            Some(unsafe { base.add(self.byte_offset as usize) })
+        }
+
         /// The host address of this view's first byte, where the host
         /// addresses its storage in place: a view of one host-addressed
         /// allocation (see [`Self::shared`]), not slabbed. Valid while the
@@ -2862,15 +2236,20 @@ pub mod tensor {
                 return None;
             }
             let base = self.allocation.storage().host_address()?;
+            self.allocation.mark_host_pointer_exposed().ok()?;
             // In bounds: a backed view's bytes lie inside its allocation.
             Some(unsafe { base.add(self.byte_offset as usize) })
         }
 
-        /// The word of atomic `A` at `offset` bytes into this view, which the
-        /// host addresses in place: a view of one host-addressed allocation
-        /// (see [`Self::shared`]), the word aligned to its width and inside
-        /// the view.
-        fn shared_word<A>(&self, offset: u64) -> Result<&A, TensorError> {
+        /// The word of certified atomic `A` (`AtomicU32` or `AtomicU64`) at
+        /// `offset` bytes into this view, which the host addresses in place: a
+        /// view of one host-addressed allocation (see [`Self::shared`]), the
+        /// word aligned to its width and inside the view.
+        ///
+        /// Private by construction (`mvrdbs #1`): no caller or test can obtain
+        /// an untracked `&AtomicU32` / `&AtomicU64` handle; every read/write
+        /// must go through the tracked methods below.
+        fn shared_word<A: SharedAtomicWord>(&self, offset: u64) -> Result<&A, TensorError> {
             let info = representation_info(self.representation);
             if matches!(info.kind, RepresentationKind::Dense(dtype) if dtype.is_float()) {
                 return Err(TensorError::FloatingSharedRead {
@@ -2885,17 +2264,33 @@ pub mod tensor {
                 }));
             }
             let base = self
-                .host_address()
+                .host_address_internal()
                 .ok_or(TensorError::SharedWord(SharedWordError::NotHostAddressed))?;
             // In bounds: the word lies inside the view.
             let address = unsafe { base.as_ptr().add(offset as usize) };
             if address as usize % std::mem::align_of::<A>() != 0 {
                 return Err(TensorError::SharedWord(SharedWordError::Unaligned { offset }));
             }
-            // Aligned and live while `self` holds the allocation; the host
-            // touches shared words only through atomics (`A` is one of
-            // `AtomicU32`, `AtomicU64`, whose layout is its integer's).
+            // SAFETY: Aligned, in-bounds, and live while `self` holds the
+            // allocation; `A: SharedAtomicWord` is sealed to `AtomicU32` and
+            // `AtomicU64`, whose layout is its integer's and valid for any
+            // initialized bit pattern.
             Ok(unsafe { &*address.cast::<A>() })
+        }
+
+        /// Simulate a concurrent device-side 64-bit store with tracked
+        /// `write_generation` accounting (without exposing a raw `&AtomicU64`
+        /// handle or marking the host pointer exposed).
+        #[cfg(test)]
+        pub(super) fn simulate_device_store_u64(&self, offset: u64, value: u64) -> Result<(), TensorError> {
+            if self.is_read_only() {
+                return Err(TensorError::HostRegion("mapped tensor is read-only".into()));
+            }
+            let word = self.shared_word::<AtomicU64>(offset)?;
+            word.store(value, Ordering::Release);
+            fence(Ordering::SeqCst);
+            self.allocation.bump_write_generation();
+            Ok(())
         }
 
         /// A 64-bit word's acquire load: one access, as [`Self::load_acquire`]
@@ -2911,8 +2306,13 @@ pub mod tensor {
             if self.is_read_only() {
                 return Err(TensorError::HostRegion("mapped tensor is read-only".into()));
             }
-            self.shared_word::<AtomicU64>(offset)?.store(value, Ordering::Release);
+            let word = self.shared_word::<AtomicU64>(offset)?;
+            self.allocation
+                .mark_host_pointer_exposed()
+                .map_err(TensorError::Execution)?;
+            word.store(value, Ordering::Release);
             fence(Ordering::SeqCst);
+            self.allocation.bump_write_generation();
             Ok(())
         }
 
@@ -2923,15 +2323,39 @@ pub mod tensor {
         pub fn update_release_u64(
             &self,
             offset: u64,
-            update: impl FnMut(u64) -> Option<u64>,
+            mut update: impl FnMut(u64) -> Option<u64>,
         ) -> Result<bool, TensorError> {
             if self.is_read_only() {
                 return Err(TensorError::HostRegion("mapped tensor is read-only".into()));
             }
-            let published =
-                self.shared_word::<AtomicU64>(offset)?.fetch_update(Ordering::Release, Ordering::Acquire, update).is_ok();
-            fence(Ordering::SeqCst);
-            Ok(published)
+            let word = self.shared_word::<AtomicU64>(offset)?;
+            let mut current = word.load(Ordering::Acquire);
+            loop {
+                let Some(next) = update(current) else {
+                    return Ok(false);
+                };
+                let exposure = self
+                    .allocation
+                    .begin_host_pointer_exposure()
+                    .map_err(TensorError::Execution)?;
+                match word.compare_exchange_weak(
+                    current,
+                    next,
+                    Ordering::Release,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => {
+                        fence(Ordering::SeqCst);
+                        exposure.commit();
+                        self.allocation.bump_write_generation();
+                        return Ok(true);
+                    }
+                    Err(observed) => {
+                        drop(exposure);
+                        current = observed;
+                    }
+                }
+            }
         }
 
         /// The cross-agent publication contract of host-shared words: the
@@ -2955,8 +2379,13 @@ pub mod tensor {
             if self.is_read_only() {
                 return Err(TensorError::HostRegion("mapped tensor is read-only".into()));
             }
-            self.shared_word::<AtomicU32>(offset)?.store(value, Ordering::Release);
+            let word = self.shared_word::<AtomicU32>(offset)?;
+            self.allocation
+                .mark_host_pointer_exposed()
+                .map_err(TensorError::Execution)?;
+            word.store(value, Ordering::Release);
             fence(Ordering::SeqCst);
+            self.allocation.bump_write_generation();
             Ok(())
         }
 
@@ -3045,21 +2474,6 @@ pub mod tensor {
             ))
         }
 
-        /// A zero-filled tensor whose records' table is formed with it,
-        /// through `charges`, and held with its storage: a record port then
-        /// binds a view of a run of its records (a streamed table's landed
-        /// slots) through that table, allocating no other
-        /// (`Allocation::view_table`).
-        pub fn zeros_recorded(
-            charges: &Charges,
-            representation: RepresentationId,
-            extents: &[u64],
-        ) -> Result<Self, TensorError> {
-            let tensor = Self::zeros(charges, representation, extents)?;
-            tensor.forming_records(charges)?;
-            Ok(tensor)
-        }
-
         /// Allocate a canonical tensor without writing its storage. The
         /// caller must fully initialize all bytes, including representation
         /// padding, before any host read or device input use.
@@ -3112,7 +2526,7 @@ pub mod tensor {
             representation: RepresentationId,
             extents: &[u64],
             bytes: &[u8],
-            access: Option<Arc<crate::driver::AccessGroup>>,
+            access: Option<Arc<crate::storage::AccessGroup>>,
         ) -> Result<Self, TensorError> {
             let device = charges.device();
             if !device.supports_representation(representation) {
@@ -3167,29 +2581,6 @@ pub mod tensor {
         }
 
         #[allow(clippy::too_many_arguments)]
-        pub(crate) fn new_upload_view(
-            device: Arc<DeviceInner>,
-            allocation: Arc<Allocation>,
-            host_mirror: Option<Arc<Allocation>>,
-            byte_offset: u64,
-            byte_len: u64,
-            representation: RepresentationId,
-            extents: Vec<u64>,
-            strides: Vec<u64>,
-        ) -> Self {
-            Self::new_with_backing(
-                device,
-                allocation,
-                byte_offset,
-                byte_len,
-                representation,
-                extents,
-                strides,
-                TensorBacking::Upload { host_mirror },
-            )
-        }
-
-        #[allow(clippy::too_many_arguments)]
         fn new_with_backing(
             device: Arc<DeviceInner>,
             allocation: Arc<Allocation>,
@@ -3215,9 +2606,6 @@ pub mod tensor {
             if let TensorBacking::Plain {
                 host_mirror: Some(host),
                 ..
-            }
-            | TensorBacking::Upload {
-                host_mirror: Some(host),
             } = &backing
             {
                 assert!(
@@ -3235,7 +2623,6 @@ pub mod tensor {
                 strides,
                 backing,
                 record_stride: None,
-                records: OnceLock::new(),
             }
         }
         pub fn read_to_host(&self) -> Result<Vec<u8>, TensorError> {
@@ -3260,7 +2647,7 @@ pub mod tensor {
                     }
                     Ok(bytes)
                 }
-                TensorBacking::Plain { .. } | TensorBacking::Upload { .. } => {
+                TensorBacking::Plain { .. } => {
                     self.wait_adopted()?;
                     let access = self.allocation.acquire(false)?;
                     self.read_with(&access)
@@ -3269,7 +2656,7 @@ pub mod tensor {
         }
         pub(crate) fn read_with(
             &self,
-            access: &crate::driver::AllocationPermit,
+            access: &crate::storage::AllocationPermit,
         ) -> Result<Vec<u8>, TensorError> {
             let canonical = crate::layout::canonical(self.representation, &self.extents)?;
             let length = usize::try_from(canonical.byte_len).map_err(|_| {
@@ -3282,6 +2669,7 @@ pub mod tensor {
                 self.representation,
                 &self.extents,
                 &self.strides,
+                self.record_stride,
                 |offset, host| {
                     let offset = self.byte_offset.checked_add(offset).ok_or_else(|| {
                         ExecutionError::AllocationFailed(
@@ -3335,21 +2723,12 @@ pub mod tensor {
                     }
                     Ok(())
                 }
-                TensorBacking::Plain { .. } | TensorBacking::Upload { .. } => self.write_whole(bytes, false),
+                TensorBacking::Plain { .. } => self.write_whole(bytes),
             }
         }
 
-        /// Write `bytes` into storage no device work uses: an upload region
-        /// its owner took once the work that last read it completed
-        /// (`native::graph`). A use still in flight is an invariant
-        /// violation: it panics rather than wait.
-        pub(crate) fn write_idle(&self, bytes: &[u8]) -> Result<(), TensorError> {
-            self.write_whole(bytes, true)
-        }
-
-        /// Write `bytes` into an unslabbed view, waiting for every device use
-        /// of its storage unless `idle` holds none can be in flight.
-        fn write_whole(&self, bytes: &[u8], idle: bool) -> Result<(), TensorError> {
+        /// Write a complete unslabbed view after all device uses finish.
+        fn write_whole(&self, bytes: &[u8]) -> Result<(), TensorError> {
             if self.is_read_only() {
                 return Err(TensorError::HostRegion("mapped tensor is read-only".into()));
             }
@@ -3362,27 +2741,52 @@ pub mod tensor {
                 });
             }
             self.wait_adopted()?;
-            let _guard = match idle {
-                true => self
-                    .allocation
-                    .try_acquire(true)
-                    .expect("storage written as idle is used by no device work in flight"),
-                false => self.allocation.acquire(true)?,
-            };
+            let mut cache_write = crate::execution::dispatch::reserve_device_index_cache_host_write(
+                &self.device,
+                &self.allocation,
+            )?;
+            let permit = self.allocation.acquire(true)?;
+            cache_write.arm_dirty();
+            let write_res = self.write_prefix_with(&permit, bytes);
+            match write_res {
+                Ok(()) => {
+                    cache_write.commit();
+                    Ok(())
+                }
+                Err(err) => {
+                    cache_write.invalidate_uncertain();
+                    Err(err.into())
+                }
+            }
+        }
+
+        /// A plain view under a host write permit and a cache reservation
+        /// owned by the caller. A step transfer may cover only its prefix.
+        pub(crate) fn write_prefix_with(
+            &self,
+            permit: &crate::storage::AllocationPermit,
+            bytes: &[u8],
+        ) -> Result<(), ExecutionError> {
+            assert!(permit.owns(&self.allocation) && !self.is_slab_view() && !self.is_read_only());
             crate::layout::transfer_ranges(
                 self.representation,
                 &self.extents,
                 &self.strides,
+                self.record_stride,
                 |offset, host| {
+                    if host.start >= bytes.len() {
+                        return Ok(());
+                    }
                     let offset = self.byte_offset.checked_add(offset).ok_or_else(|| {
                         ExecutionError::AllocationFailed(
                             "tensor host transfer address overflow".to_owned(),
                         )
                     })?;
-                    self.allocation.storage().write(offset, &bytes[host])
+                    self.allocation
+                        .storage()
+                        .write(offset, &bytes[host.start..host.end.min(bytes.len())])
                 },
-            )?;
-            Ok(())
+            )
         }
 
         /// Write a canonical, contiguous tensor's physical bytes in place as
@@ -3402,7 +2806,7 @@ pub mod tensor {
                         "a chunked upload requires one contiguous allocation".into(),
                     ));
                 }
-                TensorBacking::Plain { .. } | TensorBacking::Upload { .. } => {}
+                TensorBacking::Plain { .. } => {}
             }
             if self.is_read_only() {
                 return Err(TensorError::HostRegion("mapped tensor is read-only".into()));
@@ -3414,24 +2818,48 @@ pub mod tensor {
                 ));
             }
             self.wait_adopted()?;
+            let mut cache_write = crate::execution::dispatch::reserve_device_index_cache_host_write(
+                &self.device,
+                &self.allocation,
+            )?;
             let _guard = self.allocation.acquire(true)?;
-            let mut write = |at: u64, bytes: &[u8]| -> std::io::Result<()> {
-                let end = at.checked_add(bytes.len() as u64).filter(|end| *end <= self.byte_len);
-                if end.is_none() {
-                    return Err(std::io::Error::other(format!(
-                        "a chunk of {} bytes at {at} of a tensor of {}",
-                        bytes.len(),
-                        self.byte_len
-                    )));
-                }
-                self.allocation
-                    .storage()
-                    .write(self.byte_offset + at, bytes)
-                    .map_err(std::io::Error::other)
+            let res = {
+                let mut write = |at: u64, bytes: &[u8]| -> std::io::Result<()> {
+                    let end = at
+                        .checked_add(bytes.len() as u64)
+                        .filter(|end| *end <= self.byte_len);
+                    if end.is_none() {
+                        return Err(std::io::Error::other(format!(
+                            "a chunk of {} bytes at {at} of a tensor of {}",
+                            bytes.len(),
+                            self.byte_len
+                        )));
+                    }
+                    if bytes.is_empty() {
+                        return Ok(());
+                    }
+                    cache_write.arm_dirty();
+                    self.allocation
+                        .storage()
+                        .write(self.byte_offset + at, bytes)
+                        .map_err(std::io::Error::other)
+                };
+                fill(&mut write)
             };
-            fill(&mut write).map_err(|error| TensorError::HostIo(error.to_string()))
+            match res {
+                Ok(()) => {
+                    cache_write.commit();
+                    Ok(())
+                }
+                Err(error) => {
+                    if cache_write.is_armed() {
+                        cache_write.invalidate_uncertain();
+                    }
+                    Err(TensorError::HostIo(error.to_string()))
+                }
+            }
         }
-        pub fn device(&self) -> &Arc<DeviceInner> {
+        pub(crate) fn device(&self) -> &Arc<DeviceInner> {
             &self.device
         }
         pub fn representation(&self) -> RepresentationId {
@@ -3452,14 +2880,34 @@ pub mod tensor {
         pub(crate) fn allocation(&self) -> &Arc<Allocation> {
             &self.allocation
         }
-        /// The allocation the tensor views: its identity and its backed
-        /// bytes.
-        pub(crate) fn allocation_bytes(&self) -> (u64, u64) {
-            (self.allocation.identity(), self.allocation.bytes())
+        /// Discharge a physical weight predicate
+        /// against this tensor view's actual weight bytes (fail-closed on slabbed
+        /// or non-contiguous views, cached per allocation write generation).
+        pub(crate) fn verify_weight(
+            &self,
+            requirement: crate::storage::WeightRequirement,
+        ) -> Result<crate::storage::WeightProof, ExecutionError> {
+            if self.is_slab_view() {
+                return Err(ExecutionError::SubmissionFailed(
+                    "weight proof cannot verify a slabbed tensor view".to_owned(),
+                ));
+            }
+            if !self.is_contiguous() {
+                return Err(ExecutionError::SubmissionFailed(format!(
+                    "{requirement:?} requires contiguous layout, got extents={:?} strides={:?}",
+                    self.extents, self.strides
+                )));
+            }
+            self.allocation.verify_weight(
+                requirement, self.representation,
+                &self.extents,
+                self.byte_offset,
+                self.byte_len,
+            )
         }
         pub(crate) fn alias_identity(&self) -> u64 {
             match &self.backing {
-                TensorBacking::Plain { .. } | TensorBacking::Upload { .. } => self.allocation.identity(),
+                TensorBacking::Plain { .. } => self.allocation.identity(),
                 TensorBacking::Slabs { alias_identity, .. } => *alias_identity,
             }
         }
@@ -3471,10 +2919,9 @@ pub mod tensor {
         pub fn storage_bytes(&self) -> u64 {
             self.allocation.bytes()
         }
-        /// What this tensor's allocation is charged, the record tables its
-        /// storage holds included.
+        /// Bytes charged for the physical allocation, including any padding.
         pub fn charged_bytes(&self) -> u64 {
-            self.allocation.charged_bytes()
+            self.storage_bytes()
         }
         /// A non-owning observation of this tensor's allocation.
         pub fn observe_storage(&self) -> TensorStorageObserver {
@@ -3492,22 +2939,10 @@ pub mod tensor {
             if layout::canonical(self.representation, &self.extents)?.strides != self.strides {
                 return Err(TensorError::ViewCharge(ViewChargeError::NotContiguous));
             }
-            let paths = self.allocation.storage_path_charges();
-            let mut skip = self.byte_offset;
-            let mut remaining = self.byte_len;
-            let mut held = Vec::new();
-            for (path, bytes) in paths {
-                let ignored = skip.min(bytes);
-                skip -= ignored;
-                let covered = remaining.min(bytes - ignored);
-                remaining -= covered;
-                if covered != 0 {
-                    held.push((path, covered));
-                }
-            }
-            if remaining != 0 {
+            if self.byte_offset.checked_add(self.byte_len).is_none_or(|end| end > self.allocation.bytes()) {
                 return Err(TensorError::ViewCharge(ViewChargeError::BeyondCharge));
             }
+            let held = (self.byte_len != 0).then(|| (self.allocation.path(), self.byte_len));
             Ok(crate::memory::store_charges(&self.device.topology, held)
                 .into_iter()
                 .collect())
@@ -3587,7 +3022,6 @@ pub mod tensor {
                     alias_identity,
                 },
                 record_stride: None,
-                records: OnceLock::new(),
             })
         }
 
@@ -3641,7 +3075,7 @@ pub mod tensor {
                     }
                     self.physical_slab_slice(start, end)
                 }
-                TensorBacking::Plain { .. } | TensorBacking::Upload { .. } => {
+                TensorBacking::Plain { .. } => {
                     if let Some(stride) = self.record_stride {
                         let extent = *self
                             .extents
@@ -3677,7 +3111,7 @@ pub mod tensor {
                         return Ok(inner);
                     }
                     self.view(
-                        &crate::api::kernel::ViewOperation::LeadingSlice { start, end },
+                        &layout::ViewOperation::LeadingSlice { start, end },
                         self.derived_backing()?,
                     )
                 }
@@ -3686,7 +3120,7 @@ pub mod tensor {
         /// Return a plain (non-slab) leading slice over `[start, end)` within a
         /// single backing slab, even when `[start, end)` spans an entire slab
         /// (unlike `slice_leading`, which keeps whole-slab spans as slab views).
-        /// For plain/upload tensors, identical to `slice_leading(start, end)`.
+        /// For plain tensors, identical to `slice_leading(start, end)`.
         pub fn physical_slab_slice(&self, start: u64, end: u64) -> Result<Self, TensorError> {
             match &self.backing {
                 TensorBacking::Slabs { view: slabs, .. } => {
@@ -3724,7 +3158,7 @@ pub mod tensor {
                     let local_start = start % slabs.rows_per_slab;
                     region.slice_leading(local_start, local_start + (end - start))
                 }
-                TensorBacking::Plain { .. } | TensorBacking::Upload { .. } => {
+                TensorBacking::Plain { .. } => {
                     self.slice_leading(start, end)
                 }
             }
@@ -3749,7 +3183,7 @@ pub mod tensor {
                             byte_offset: 0,
                             byte_len: self.byte_len,
                         },
-                        &crate::api::kernel::ViewOperation::Reshape {
+                        &layout::ViewOperation::Reshape {
                             extents: extents.to_vec(),
                         },
                     )?;
@@ -3777,11 +3211,10 @@ pub mod tensor {
                             alias_identity: *alias_identity,
                         },
                         record_stride: None,
-                        records: OnceLock::new(),
                     })
                 }
-                TensorBacking::Plain { .. } | TensorBacking::Upload { .. } => self.view(
-                    &crate::api::kernel::ViewOperation::Reshape {
+                TensorBacking::Plain { .. } => self.view(
+                    &layout::ViewOperation::Reshape {
                         extents: extents.to_vec(),
                     },
                     self.derived_backing()?,
@@ -3791,7 +3224,7 @@ pub mod tensor {
         /// This plain tensor seen through one view operation (`layout::apply_view`).
         fn view(
             &self,
-            operation: &crate::api::kernel::ViewOperation,
+            operation: &layout::ViewOperation,
             backing: TensorBacking,
         ) -> Result<Self, TensorError> {
             let view = layout::apply_view(
@@ -3821,7 +3254,7 @@ pub mod tensor {
         /// table's entries lie, what it binds, not where its elements do.
         pub fn descriptor(&self) -> TensorDescriptor {
             let (allocation, byte_offset) = match &self.backing {
-                TensorBacking::Plain { .. } | TensorBacking::Upload { .. } => {
+                TensorBacking::Plain { .. } => {
                     (self.allocation.identity(), self.byte_offset)
                 }
                 TensorBacking::Slabs {
@@ -3844,9 +3277,25 @@ pub mod tensor {
     #[cfg(test)]
     mod chunk_tests {
         use super::TensorInner;
-        use std::sync::Arc;
         use seismic_lang::registry;
         use seismic_lang::types::DType;
+
+        #[test]
+        fn slab_overlap_clips_external_aliases_to_bound_bytes() {
+            // Logical slots 0 and 3 alias the same physical bytes. Slot 1
+            // precedes them in storage and slot 2 has no backing.
+            let view = super::SlabReach::new(
+                16,
+                vec![(0, (7, 32, 16)), (1, (7, 16, 16)), (3, (7, 32, 16))],
+            );
+            assert!(view.overlaps(&(16..32), 7, &(20..21)));
+            assert!(!view.overlaps(&(32..48), 7, &(16..48)));
+            assert!(!view.overlaps(&(48..52), 7, &(36..40)));
+            assert!(view.overlaps(&(48..53), 7, &(36..40)));
+            assert!(!view.overlaps(&(0..64), 8, &(32..48)));
+            assert!(!view.overlaps(&(0..64), 7, &(48..52)));
+            assert!(!view.overlaps(&(0..64), 7, &(36..36)));
+        }
 
         /// A chunked upload lands each chunk at its offset, whatever order
         /// they come in, and refuses one past the tensor.
@@ -3935,61 +3384,44 @@ pub mod tensor {
             }
         }
 
-        /// Views formed per run of the same records bind the one table their
-        /// storage holds, entry `i` record `i`'s address: binding allocates
-        /// nothing after the first, and the storage is charged the table once.
         #[test]
-        fn views_of_the_same_records_bind_the_table_their_storage_holds() {
+        fn contiguous_record_views_use_direct_offsets_and_share_one_charge() {
             let device = crate::devices::Devices::discover(&[])
                 .unwrap()
                 .open_backend(registry::BackendName::Cpu)
                 .unwrap();
-            let tensor = TensorInner::zeros(&crate::memory::Charges::tally(&device), registry::dense(DType::U32), &[4, 8]).unwrap();
-            let charged = tensor.allocation.charged_bytes();
-            let first = tensor.slice_leading(1, 3).unwrap().forming_records(&crate::memory::Charges::tally(&device)).unwrap();
-            let again = tensor.slice_leading(1, 3).unwrap().forming_records(&crate::memory::Charges::tally(&device)).unwrap();
-            let later = tensor.slice_leading(2, 4).unwrap().forming_records(&crate::memory::Charges::tally(&device)).unwrap();
-            assert!(Arc::ptr_eq(&first.table, &again.table));
-            assert!(Arc::ptr_eq(&first.table, &later.table));
-            assert_eq!((first.table_offset, later.table_offset), (8, 16));
-            assert_eq!(tensor.allocation.charged_bytes(), charged + 4 * 8);
-            let mut entries = [0u8; 32];
-            first.table.storage().read(0, &mut entries).unwrap();
-            let base = device.allocation_address(&tensor.allocation, 0);
-            let addresses = entries
-                .chunks_exact(8)
-                .map(|entry| u64::from_le_bytes(entry.try_into().unwrap()) - base)
-                .collect::<Vec<_>>();
-            assert_eq!(addresses, [0, 32, 64, 96]);
+            let tensor = TensorInner::zeros(
+                &crate::memory::Charges::tally(&device), registry::dense(DType::U32), &[4, 8],
+            ).unwrap();
+            let first = tensor.record_region(1, 3).unwrap();
+            let later = tensor.record_region(2, 4).unwrap();
+            assert!(first.shares_allocation(&later));
+            assert_eq!((first.byte_offset(), later.byte_offset()), (32, 64));
+            let pair = first.reshape(&[1, 2, 8]).unwrap();
+            assert_eq!(pair.record_placement().unwrap().record(), 64);
+            assert_eq!(pair.byte_offset(), 32);
+            assert_eq!(tensor.charged_bytes(), 128);
         }
 
-        /// A single record binds any table its storage holds with an entry
-        /// at its address: once the storage holds the table of its rows, a
-        /// view of one record of several rows (a run of a streamed table's
-        /// slots) binds into it and allocates nothing; records spaced
-        /// otherwise bind a table of their own.
         #[test]
-        fn a_single_record_binds_a_held_table_with_its_address() {
+        fn padded_records_copy_payloads_without_treating_padding_as_data() {
             let device = crate::devices::Devices::discover(&[])
                 .unwrap()
                 .open_backend(registry::BackendName::Cpu)
                 .unwrap();
-            let tensor = TensorInner::zeros(&crate::memory::Charges::tally(&device), registry::dense(DType::U32), &[4, 8]).unwrap();
-            let rows = tensor.forming_records(&crate::memory::Charges::tally(&device)).unwrap();
-            let charged = tensor.allocation.charged_bytes();
-            let run = tensor
-                .slice_leading(1, 3)
-                .unwrap()
-                .reshape(&[1, 2, 8])
-                .unwrap()
-                .forming_records(&crate::memory::Charges::tally(&device))
-                .unwrap();
-            assert!(Arc::ptr_eq(&rows.table, &run.table));
-            assert_eq!(run.table_offset, 8);
-            assert_eq!(tensor.allocation.charged_bytes(), charged);
-            let pairs = tensor.reshape(&[2, 2, 8]).unwrap().forming_records(&crate::memory::Charges::tally(&device)).unwrap();
-            assert!(!Arc::ptr_eq(&rows.table, &pairs.table));
-            assert_eq!(tensor.allocation.charged_bytes(), charged + 2 * 8);
+            let tensor = TensorInner::shared_records(
+                &crate::memory::Charges::tally(&device), registry::dense(DType::U32), &[3, 2], 16,
+            ).unwrap();
+            let bytes: Vec<u8> = (0..24).collect();
+            tensor.write_from_host(&bytes).unwrap();
+            assert_eq!(tensor.read_to_host().unwrap(), bytes);
+            let second = tensor.record_region(1, 2).unwrap();
+            assert_eq!(second.byte_offset(), 16);
+            assert_eq!(second.read_to_host().unwrap(), bytes[8..16]);
+            assert!(matches!(
+                tensor.record_region(0, 2),
+                Err(super::TensorError::Region(super::RegionError::NotContiguous))
+            ));
         }
 
         #[test]
@@ -4007,18 +3439,14 @@ pub mod tensor {
             assert_eq!(view.observe_storage().charged_bytes(), Some(128));
         }
 
-        /// A view's bytes are attributed from its storage's own bytes alone:
-        /// the record tables the storage holds lie elsewhere, so a range
-        /// past the storage reaches past its charge however many it holds.
         #[test]
-        fn a_view_past_its_storage_reaches_past_the_charge_whatever_tables_it_holds() {
+        fn a_view_past_its_storage_reaches_past_the_charge() {
             let device = crate::devices::Devices::discover(&[])
                 .unwrap()
                 .open_backend(registry::BackendName::Cpu)
                 .unwrap();
             let tensor = TensorInner::zeros(&crate::memory::Charges::tally(&device), registry::dense(DType::U32), &[4, 8]).unwrap();
-            tensor.forming_records(&crate::memory::Charges::tally(&device)).unwrap();
-            assert_eq!(tensor.allocation.charged_bytes(), 128 + 4 * 8);
+            assert_eq!(tensor.charged_bytes(), 128);
             let mut past = tensor.slice_leading(3, 4).unwrap();
             past.byte_offset += 8;
             assert!(matches!(
@@ -4100,1055 +3528,46 @@ pub mod tensor {
                 Err(TensorError::Region(RegionError::FloatingReinterpret { .. }))
             ));
         }
-    }
-}
 
-pub mod kernel {
-    use super::{device::DeviceInner, tensor::TensorInner, CallError};
-    use seismic_compiler::errors::PreparationError;
-    use seismic_compiler::prepared::ArgumentValue;
-    use seismic_lang::checked::{CheckedModule, SourceError};
-    use seismic_lang::entry::ElementBindings;
-    use seismic_lang::ids::EntryId;
-    use std::collections::VecDeque;
-    use std::sync::Arc;
-
-    #[derive(Debug)]
-    pub enum PrepareError {
-        Source(SourceError),
-        Preparation(PreparationError),
-    }
-
-    /// An explicitly selected, formed native implementation.
-    pub struct NativePreparedAny {
-        pub(crate) inner: Arc<crate::native::NativePrepared>,
-    }
-
-    impl NativePreparedAny {
-        pub fn scalar_result_bytes(&self) -> u64 {
-            self.inner.scalar_result_bytes()
-        }
-        pub fn records_result(&self, ordinal: usize) -> bool {
-            self.inner.records_result(ordinal)
-        }
-        pub fn artifact(&self) -> &crate::native::NativeArtifactIdentity {
-            self.inner.artifact()
-        }
-        pub fn specialization(&self) -> &seismic_lang::checked::NativeSpecialization {
-            self.inner.specialization()
-        }
-        pub fn implementation(&self) -> &seismic_lang::checked::NativeImplementation {
-            self.inner.implementation()
-        }
-        /// What each launch's program uses, in ordinal order
-        /// ([`crate::native::NativePrepared::launch_programs`]).
-        pub fn launch_programs(&self) -> Vec<Option<seismic_native_target::LaunchProgram>> {
-            self.inner.launch_programs()
-        }
-        /// Check the launches of a call whose dimensions are `dimensions`
-        /// against the formed functions and the device limits.
-        pub fn admits(
-            &self,
-            dimensions: &std::collections::BTreeMap<String, u64>,
-        ) -> Result<(), super::CallError> {
-            self.inner.admits(dimensions)
-        }
-        /// Calls cycling through `rotation`, each argument set validated
-        /// and placed once, as `seismic-measure` times them.
-        pub fn point(
-            &self,
-            charges: &crate::memory::Charges,
-            rotation: Vec<EncodedArgs>,
-        ) -> Result<crate::native::KernelPoint, super::CallError> {
-            crate::native::KernelPoint::place(&self.inner, charges, rotation, Vec::new(), None)
-        }
-        /// The unrounded bytes placed in a standalone call's scratch
-        /// regions for `args`: its sync region and its body together.
-        pub fn standalone_scratch_bytes(
-            &self,
-            args: EncodedArgs,
-        ) -> Result<u64, super::CallError> {
-            self.inner.standalone_scratch_bytes(args)
-        }
-    }
-
-    #[derive(Clone)]
-    enum EncodedArgument {
-        Tensor(Arc<TensorInner>),
-        Scalar(EncodedScalar),
-    }
-
-    /// Opaque result edge inside one workflow draft. The workflow identity
-    /// prevents a result from being wired into another draft.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-    pub struct WorkflowResultRef {
-        pub workflow: u64,
-        pub node: u32,
-        pub result: u32,
-    }
-
-    #[derive(Clone)]
-    pub enum EncodedWorkflowArgument {
-        Tensor(WorkflowTensorArgument),
-        Scalar(EncodedScalar),
-        ScalarResult(WorkflowResultRef),
-    }
-
-    #[derive(Clone, Debug, PartialEq, Eq)]
-    pub enum ViewOperation {
-        LeadingSlice { start: u64, end: u64 },
-        Reshape { extents: Vec<u64> },
-    }
-
-    #[derive(Clone)]
-    pub enum WorkflowTensorArgument {
-        External(Arc<TensorInner>),
-        Result(WorkflowResultRef),
-        ResultView {
-            result: WorkflowResultRef,
-            operations: Vec<ViewOperation>,
-            /// The operations with their numbers as expressions over a
-            /// graph trace's facts (`native::dimension`), each of
-            /// `operations` the one at the recording's; none where no fact
-            /// reaches any of them, so `operations` are the view at every
-            /// model's facts.
-            expressions: Option<Arc<[crate::native::dimension::ViewExpr]>>,
-        },
-    }
-
-    /// Generated workflow arguments retain symbolic producer edges until
-    /// whole-workflow binding resolves them. They cannot be passed to the
-    /// one-node call path.
-    #[derive(Clone)]
-    pub struct EncodedWorkflowArgs {
-        arguments: Vec<EncodedWorkflowArgument>,
-    }
-
-    impl EncodedWorkflowArgs {
-        #[doc(hidden)]
-        pub fn new() -> Self {
-            Self {
-                arguments: Vec::new(),
-            }
-        }
-        #[doc(hidden)]
-        pub fn push_external_tensor(&mut self, tensor: Arc<TensorInner>) {
-            self.arguments.push(EncodedWorkflowArgument::Tensor(
-                WorkflowTensorArgument::External(tensor),
-            ));
-        }
-        #[doc(hidden)]
-        pub fn push_result_tensor(&mut self, result: WorkflowResultRef) {
-            self.arguments.push(EncodedWorkflowArgument::Tensor(
-                WorkflowTensorArgument::Result(result),
-            ));
-        }
-        #[doc(hidden)]
-        pub fn push_result_tensor_view(
-            &mut self,
-            result: WorkflowResultRef,
-            operations: Vec<ViewOperation>,
-            expressions: Option<Arc<[crate::native::dimension::ViewExpr]>>,
-        ) {
-            self.arguments.push(EncodedWorkflowArgument::Tensor(
-                WorkflowTensorArgument::ResultView { result, operations, expressions },
-            ));
-        }
-        #[doc(hidden)]
-        pub fn push_scalar(&mut self, value: EncodedScalar) {
-            self.arguments.push(EncodedWorkflowArgument::Scalar(value));
-        }
-        #[doc(hidden)]
-        pub fn push_result_scalar(&mut self, result: WorkflowResultRef) {
-            self.arguments
-                .push(EncodedWorkflowArgument::ScalarResult(result));
-        }
-        pub(crate) fn into_arguments(self) -> Vec<EncodedWorkflowArgument> {
-            self.arguments
-        }
-        pub fn arguments(&self) -> &[EncodedWorkflowArgument] {
-            &self.arguments
-        }
-    }
-
-    pub struct PendingWorkflowResults {
-        workflow: u64,
-        node: u32,
-        next: u32,
-        count: u32,
-    }
-
-    impl PendingWorkflowResults {
-        #[doc(hidden)]
-        pub fn new(workflow: u64, node: u32, count: u32) -> Self {
-            Self {
-                workflow,
-                node,
-                next: 0,
-                count,
-            }
-        }
-
-        #[doc(hidden)]
-        pub fn take(&mut self) -> WorkflowResultRef {
-            assert!(
-                self.next < self.count,
-                "generated workflow result schema over-read"
-            );
-            let result = WorkflowResultRef {
-                workflow: self.workflow,
-                node: self.node,
-                result: self.next,
+        #[test]
+        fn apply_device_local_limit_clamps_budget_and_left() {
+            const GIB: u64 = 1 << 30;
+            let raw = crate::DeviceLocalHeadroom {
+                budget: 24 * GIB,
+                left: 18 * GIB,
             };
-            self.next += 1;
-            result
-        }
-    }
-
-    #[doc(hidden)]
-    pub use crate::driver::workflow::ScalarValue as EncodedScalar;
-    impl EncodedScalar {
-        /// The argument the engine takes in for this host scalar, as given: a NaN's bits are
-        /// unobservable inside, and every scalar result leaves through `DecodedValue::scalar`.
-        pub(crate) fn value(&self) -> ArgumentValue {
-            match self.clone() {
-                Self::F32Bits(bits) => ArgumentValue::F32(f32::from_bits(bits)),
-                Self::F16(value) => ArgumentValue::F16(value),
-                Self::BF16(value) => ArgumentValue::BF16(value),
-                Self::I32(value) => ArgumentValue::I32(value),
-                Self::U32(value) => ArgumentValue::U32(value),
-                Self::U64(value) => ArgumentValue::U64(value),
-                Self::Bool(value) => ArgumentValue::Bool(value),
-                Self::Index(value) => ArgumentValue::Index(value),
-                Self::Range { start, end } => ArgumentValue::Range { start, end },
-            }
-        }
-    }
-
-    /// Generated call arguments. Each tensor descriptor and the allocation
-    /// keepalive it describes are one value, never parallel vectors joined by
-    /// ordinal at runtime.
-    #[derive(Clone)]
-    pub struct EncodedArgs {
-        arguments: Vec<EncodedArgument>,
-    }
-    impl EncodedArgs {
-        #[doc(hidden)]
-        pub fn new() -> Self {
-            Self {
-                arguments: Vec::new(),
-            }
-        }
-        pub(crate) fn into_workflow(self) -> EncodedWorkflowArgs {
-            let arguments = self
-                .arguments
-                .into_iter()
-                .map(|argument| match argument {
-                    EncodedArgument::Tensor(tensor) => {
-                        EncodedWorkflowArgument::Tensor(WorkflowTensorArgument::External(tensor))
-                    }
-                    EncodedArgument::Scalar(value) => EncodedWorkflowArgument::Scalar(value),
-                })
-                .collect();
-            EncodedWorkflowArgs { arguments }
-        }
-        #[doc(hidden)]
-        pub fn push_tensor(&mut self, tensor: Arc<TensorInner>) {
-            self.arguments.push(EncodedArgument::Tensor(tensor));
-        }
-        #[doc(hidden)]
-        pub fn push_scalar(&mut self, value: EncodedScalar) {
-            self.arguments.push(EncodedArgument::Scalar(value));
-        }
-        pub(crate) fn values(&self) -> Vec<ArgumentValue> {
-            self.arguments
-                .iter()
-                .map(|argument| match argument {
-                    EncodedArgument::Tensor(tensor) => ArgumentValue::Tensor(tensor.descriptor()),
-                    EncodedArgument::Scalar(value) => value.value(),
-                })
-                .collect()
-        }
-        pub(crate) fn tensor(&self, ordinal: usize) -> Option<&Arc<TensorInner>> {
-            match self.arguments.get(ordinal) {
-                Some(EncodedArgument::Tensor(tensor)) => Some(tensor),
-                _ => None,
-            }
-        }
-        pub(crate) fn tensors(&self) -> impl Iterator<Item = Option<&Arc<TensorInner>>> {
-            self.arguments.iter().map(|argument| match argument {
-                EncodedArgument::Tensor(tensor) => Some(tensor),
-                EncodedArgument::Scalar(_) => None,
-            })
-        }
-        /// The same arguments with every tensor replaced by `map`'s.
-        pub(crate) fn map_tensors<E>(
-            &self,
-            mut map: impl FnMut(&Arc<TensorInner>) -> Result<Arc<TensorInner>, E>,
-        ) -> Result<Self, E> {
-            let arguments = self
-                .arguments
-                .iter()
-                .map(|argument| {
-                    Ok(match argument {
-                        EncodedArgument::Tensor(tensor) => EncodedArgument::Tensor(map(tensor)?),
-                        EncodedArgument::Scalar(value) => EncodedArgument::Scalar(value.clone()),
-                    })
-                })
-                .collect::<Result<_, E>>()?;
-            Ok(Self { arguments })
-        }
-    }
-
-    /// Tensor result storage supplied by generated native entry bindings.
-    pub struct EncodedOutputs {
-        tensors: Vec<Arc<TensorInner>>,
-    }
-    impl EncodedOutputs {
-        #[doc(hidden)]
-        pub fn new() -> Self {
-            Self {
-                tensors: Vec::new(),
-            }
-        }
-        #[doc(hidden)]
-        pub fn push_tensor(&mut self, tensor: Arc<TensorInner>) {
-            self.tensors.push(tensor);
-        }
-        pub(crate) fn tensors(&self) -> &[Arc<TensorInner>] {
-            &self.tensors
-        }
-        pub(crate) fn into_tensors(self) -> Vec<Arc<TensorInner>> {
-            self.tensors
-        }
-    }
-
-    #[derive(Clone)]
-    pub enum DecodedValue {
-        Tensor(Arc<TensorInner>),
-        Scalar(ScalarResult),
-    }
-    impl DecodedValue {
-        /// A scalar result as it leaves the engine: a floating NaN is the registry's one NaN
-        /// (`layout::canonical_scalar`). The only constructor of a `ScalarResult`.
-        pub(crate) fn scalar(value: ArgumentValue) -> Self {
-            Self::Scalar(ScalarResult(crate::layout::canonical_scalar(value)))
-        }
-    }
-    /// A scalar result out of the engine, as `DecodedValue::scalar` built it.
-    #[derive(Clone, Debug)]
-    pub struct ScalarResult(ArgumentValue);
-    impl ScalarResult {
-        pub fn value(&self) -> &ArgumentValue {
-            &self.0
-        }
-        pub fn into_value(self) -> ArgumentValue {
-            self.0
-        }
-    }
-    pub struct DecodedResults {
-        values: VecDeque<DecodedValue>,
-    }
-    impl DecodedResults {
-        pub fn into_values(self) -> Vec<DecodedValue> {
-            self.values.into_iter().collect()
-        }
-        pub(crate) fn new(values: Vec<DecodedValue>) -> Self {
-            Self {
-                values: values.into(),
-            }
-        }
-        #[doc(hidden)]
-        pub fn take_tensor(&mut self) -> Arc<TensorInner> {
-            match self.values.pop_front() {
-                Some(DecodedValue::Tensor(tensor)) => tensor,
-                _ => panic!("unsafe generated Entry contract decoded a non-tensor as a tensor"),
-            }
-        }
-        #[doc(hidden)]
-        pub fn take_scalar(&mut self) -> ArgumentValue {
-            match self.values.pop_front() {
-                Some(DecodedValue::Scalar(value)) => value.into_value(),
-                _ => panic!("unsafe generated Entry contract decoded a non-scalar as a scalar"),
-            }
-        }
-    }
-
-    type WorkflowOutcome = seismic_lang::failure::SourceTermination<
-        Vec<Vec<DecodedValue>>,
-        seismic_compiler::errors::CheckFailure,
-    >;
-
-    type PendingCompletion = Box<dyn FnOnce() -> Result<WorkflowOutcome, super::CallError>>;
-
-    enum CompletionState {
-        Pending(PendingCompletion),
-        Running,
-        Complete(Result<WorkflowOutcome, super::CallError>),
-        Panicked,
-    }
-
-    /// Submitted workflow owner. It retains native execution, reservations,
-    /// buffers, and permits until the first resolution completes the device
-    /// work; completed values are then cached for independent typed resolves.
-    pub struct WorkflowCompletionAny {
-        workflow: u64,
-        state: std::sync::Mutex<CompletionState>,
-        changed: std::sync::Condvar,
-    }
-
-    impl WorkflowCompletionAny {
-        pub(crate) fn pending(
-            workflow: u64,
-            completion: impl FnOnce() -> Result<WorkflowOutcome, super::CallError> + 'static,
-        ) -> Self {
-            Self {
-                workflow,
-                state: std::sync::Mutex::new(CompletionState::Pending(Box::new(completion))),
-                changed: std::sync::Condvar::new(),
-            }
-        }
-
-        /// Complete native work exactly once and inspect its typed source
-        /// termination. A source stop has no returned product; device errors
-        /// remain errors. Caller-owned input storage already contains the
-        /// terminal prefix state when this method returns.
-        pub fn outcome(&self) -> Result<WorkflowOutcome, super::CallError> {
-            let completion = loop {
-                let mut state = self
-                    .state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                match std::mem::replace(&mut *state, CompletionState::Running) {
-                    CompletionState::Complete(result) => {
-                        let output = result.clone();
-                        *state = CompletionState::Complete(result);
-                        return output;
-                    }
-                    CompletionState::Running => {
-                        drop(
-                            self.changed
-                                .wait(state)
-                                .unwrap_or_else(std::sync::PoisonError::into_inner),
-                        );
-                    }
-                    CompletionState::Panicked => {
-                        *state = CompletionState::Panicked;
-                        panic!("workflow completion previously panicked");
-                    }
-                    CompletionState::Pending(completion) => break completion,
-                }
-            };
-
-            // Device completion must not run under a host mutex. Publish the
-            // terminal state afterward so concurrent resolvers wait without
-            // duplicating submission or synchronization.
-            let completed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(completion));
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            match completed {
-                Ok(result) => {
-                    *state = CompletionState::Complete(result.clone());
-                    self.changed.notify_all();
-                    result
-                }
-                Err(payload) => {
-                    *state = CompletionState::Panicked;
-                    self.changed.notify_all();
-                    drop(state);
-                    std::panic::resume_unwind(payload);
-                }
-            }
-        }
-
-        pub fn resolve(
-            &self,
-            outputs: Vec<WorkflowResultRef>,
-        ) -> Result<DecodedResults, super::CallError> {
-            let values = match self.outcome()? {
-                seismic_lang::failure::SourceTermination::Returned(values) => values,
-                seismic_lang::failure::SourceTermination::Failed(failure) => {
-                    return Err(super::CallError::Execution(
-                        seismic_compiler::errors::ExecutionError::DataCheckFailed(failure),
-                    ));
-                }
-            };
-            let values = outputs
-                .into_iter()
-                .map(|output| {
-                    if output.workflow != self.workflow {
-                        return Err(super::CallError::Workflow(
-                            super::WorkflowError::CrossWorkflowResult,
-                        ));
-                    }
-                    values
-                        .get(output.node as usize)
-                        .and_then(|results| results.get(output.result as usize))
-                        .cloned()
-                        .ok_or(super::CallError::Workflow(
-                            super::WorkflowError::MissingProducerResult,
-                        ))
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok(DecodedResults::new(values))
-        }
-    }
-
-    impl Drop for WorkflowCompletionAny {
-        fn drop(&mut self) {
-            // Abandoning a submitted workflow must still synchronize before its
-            // captured reservations, access permits, buffers, and native objects
-            // are released. Completion errors cannot be reported from Drop.
-            let state = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let unfinished = matches!(
-                &*state,
-                CompletionState::Pending(_) | CompletionState::Running
-            );
-            drop(state);
-            if unfinished {
-                // A destructor cannot surface either a device error or a
-                // completion panic. The completion path has already
-                // published `Panicked` and notified waiters before resuming
-                // that panic, so swallowing it here cannot strand another
-                // resolver or release resources before synchronization ran.
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let _ = self.outcome();
-                }));
-            }
-        }
-    }
-
-    pub struct PreparedAny {
-        pub(crate) inner: crate::backends::PreparedKind,
-    }
-
-    impl PreparedAny {
-        pub fn feedback_report(&self) -> Option<&seismic_compiler::feedback::FeedbackReport> {
-            self.inner.feedback_report()
-        }
-    }
-
-    pub struct WorkflowDraftAny {
-        inner: crate::backends::WorkflowDraftKind,
-    }
-
-    /// Workflow references and the first invocation are bound without acquiring
-    /// resources. Dependent invocations bind after producer results complete.
-    pub struct BoundWorkflowAny {
-        inner: crate::backends::BoundWorkflowKind,
-    }
-
-    impl BoundWorkflowAny {
-        /// Bounds actual newly acquired backing throughout this run, including
-        /// storage reached after producer completion or inside source control.
-        pub fn with_allocation_limit(mut self, bytes: u64) -> Self {
-            self.inner.set_allocation_limit(bytes);
-            self
-        }
-        /// Initial non-external reservation. Reached private allocations are charged during execution.
-        pub fn initial_allocation_bytes(&self) -> u64 {
-            self.inner.initial_allocation_bytes()
-        }
-    }
-
-    /// Initially admitted workflow. It owns initial capacity, allocations,
-    /// persistent leases, access permits, and a backend submission. Planned
-    /// private acquisitions may still fail after source execution begins.
-    pub struct AdmittedWorkflowAny {
-        inner: crate::backends::AdmittedWorkflowKind,
-    }
-
-    /// A workflow on `charges`' device, every allocation its runs make
-    /// charged to them.
-    pub fn workflow(charges: &crate::memory::Charges) -> Result<WorkflowDraftAny, super::WorkflowError> {
-        charges
-            .device()
-            .kind
-            .workflow(charges)
-            .map(|inner| WorkflowDraftAny { inner })
-    }
-
-    pub fn enqueue(
-        workflow: &mut WorkflowDraftAny,
-        kernel: &Arc<PreparedAny>,
-        args: EncodedWorkflowArgs,
-    ) -> Result<PendingWorkflowResults, super::WorkflowError> {
-        workflow.inner.enqueue(&kernel.inner, args)
-    }
-
-    pub fn bind_workflow(workflow: WorkflowDraftAny) -> Result<BoundWorkflowAny, CallError> {
-        workflow
-            .inner
-            .bind()
-            .map(|inner| BoundWorkflowAny { inner })
-    }
-
-    pub fn admit_workflow(workflow: BoundWorkflowAny) -> Result<AdmittedWorkflowAny, CallError> {
-        workflow
-            .inner
-            .admit()
-            .map(|inner| AdmittedWorkflowAny { inner })
-    }
-
-    pub fn submit_workflow(
-        workflow: AdmittedWorkflowAny,
-    ) -> Result<WorkflowCompletionAny, CallError> {
-        workflow.inner.submit()
-    }
-    pub struct FeedbackPreparation<'a> {
-        inner: crate::backends::FeedbackKind<'a>,
-    }
-    impl FeedbackPreparation<'_> {
-        pub fn continue_for(
-            &mut self,
-            additional: std::time::Duration,
-        ) -> Result<PreparedAny, PrepareError> {
-            self.inner
-                .continue_for(additional)
-                .map(|inner| PreparedAny { inner })
-        }
-        pub fn report(&self) -> &seismic_compiler::feedback::FeedbackReport {
-            self.inner.report()
-        }
-    }
-    /// Start a feedback preparation on `charges`' device, its trials'
-    /// inputs and runs allocated through `charges`.
-    pub fn start_feedback<'a>(
-        module: &CheckedModule,
-        entry: EntryId,
-        bindings: ElementBindings,
-        charges: &'a crate::memory::Charges,
-        precision: seismic_lang::precision::PrecisionPolicy,
-        options: seismic_compiler::feedback::FeedbackOptions,
-    ) -> Result<(FeedbackPreparation<'a>, PreparedAny), PrepareError> {
-        charges
-            .device()
-            .kind
-            .start_feedback(module, entry, bindings, charges, precision, options)
-            .map(|(inner, kernel)| (FeedbackPreparation { inner }, PreparedAny { inner: kernel }))
-    }
-
-    /// Prepare `entry` on `charges`' device, a feedback preparation's
-    /// trials allocated through `charges`.
-    pub fn prepare(
-        module: &CheckedModule,
-        entry: EntryId,
-        bindings: ElementBindings,
-        charges: &crate::memory::Charges,
-        options: seismic_compiler::feedback::PreparationOptions,
-    ) -> Result<PreparedAny, PrepareError> {
-        let logical = module
-            .entry(entry, &bindings)
-            .map_err(PrepareError::Source)?;
-        prepare_logical(logical, bindings, charges, options)
-    }
-
-    /// Prepare an already checked computation through the ordinary compiler,
-    /// cache and device-admission path. Bound numerical recipes enter its
-    /// logical identity; they do not add invocation arguments or another cache.
-    pub(crate) fn prepare_logical(
-        logical: seismic_lang::entry::LogicalEntry,
-        bindings: ElementBindings,
-        charges: &crate::memory::Charges,
-        options: seismic_compiler::feedback::PreparationOptions,
-    ) -> Result<PreparedAny, PrepareError> {
-        charges
-            .device()
-            .kind
-            .prepare(logical, bindings, charges, options)
-            .map(|inner| PreparedAny { inner })
-    }
-    /// A call of `kernel`, every allocation it makes charged to `charges`.
-    pub fn call(kernel: &Arc<PreparedAny>, charges: &crate::memory::Charges, args: EncodedArgs) -> Result<DecodedResults, CallError> {
-        kernel.inner.call(charges, args)
-    }
-
-    pub fn prepare_native(
-        module: &CheckedModule,
-        entry: EntryId,
-        bindings: ElementBindings,
-        device: &Arc<DeviceInner>,
-        specialization: seismic_lang::checked::NativeSpecialization,
-        cpu: Option<&'static crate::native::CpuNativeKernels>,
-    ) -> Result<NativePreparedAny, PrepareError> {
-        crate::native::NativePrepared::prepare(device, module, entry, bindings, specialization, cpu)
-            .map(|inner| NativePreparedAny { inner })
-    }
-
-    pub fn call_native(
-        kernel: &Arc<NativePreparedAny>,
-        charges: &crate::memory::Charges,
-        args: EncodedArgs,
-    ) -> Result<DecodedResults, CallError> {
-        kernel.inner.call(charges, args)
-    }
-
-    /// [`call_native`] of a call whose awaited words already hold their
-    /// answers: valid on every backend (`NativePrepared::call_answered`).
-    pub fn call_native_answered(
-        kernel: &Arc<NativePreparedAny>,
-        charges: &crate::memory::Charges,
-        args: EncodedArgs,
-    ) -> Result<DecodedResults, CallError> {
-        kernel.inner.call_answered(charges, args)
-    }
-
-    pub fn call_native_into(
-        kernel: &Arc<NativePreparedAny>,
-        charges: &crate::memory::Charges,
-        args: EncodedArgs,
-        outputs: EncodedOutputs,
-    ) -> Result<DecodedResults, CallError> {
-        kernel.inner.call_into(charges, args, outputs)
-    }
-
-    pub fn enqueue_native_many_into_transfer(
-        kernel: &Arc<NativePreparedAny>,
-        transfer: &crate::native::transfer::TransferInner,
-        wait_fences: &[&crate::native::transfer::TransferSync],
-        items: Vec<(EncodedArgs, EncodedOutputs)>,
-    ) -> Result<Option<(u64, crate::native::transfer::TransferSync)>, crate::native::transfer::TransferError> {
-        kernel
-            .inner
-            .enqueue_many_into_transfer(transfer, wait_fences, items)
-    }
-
-    /// Tensor-result calls from different native entries in one ordered
-    /// device submission. The caller retains output tensors until completion.
-    pub struct NativeTensorBatchAny {
-        inner: crate::native::NativeTensorBatch,
-    }
-
-    pub struct NativeTensorBatchCompletionAny {
-        inner: crate::native::NativeTensorBatchCompletion,
-    }
-
-    impl NativeTensorBatchAny {
-        /// A batch whose calls' scratch is charged to `charges`.
-        pub fn new(charges: &crate::memory::Charges) -> Self {
-            Self {
-                inner: crate::native::NativeTensorBatch::new(charges.clone()),
-            }
-        }
-
-        pub fn push(
-            &mut self,
-            kernel: &Arc<NativePreparedAny>,
-            args: EncodedArgs,
-            outputs: EncodedOutputs,
-        ) -> Result<(), CallError> {
-            self.inner.push(&kernel.inner, args, outputs)
-        }
-
-        pub fn submit(self) -> Result<NativeTensorBatchCompletionAny, CallError> {
-            self.inner
-                .submit()
-                .map(|inner| NativeTensorBatchCompletionAny { inner })
-        }
-    }
-
-    impl NativeTensorBatchCompletionAny {
-        pub fn is_complete(&self) -> bool {
-            self.inner.is_complete()
-        }
-
-        pub fn wait(self) -> Result<(), CallError> {
-            self.inner.wait()
-        }
-    }
-
-    pub fn call_native_with_commit(
-        kernel: &Arc<NativePreparedAny>,
-        charges: &crate::memory::Charges,
-        args: EncodedArgs,
-        commit: impl FnOnce(),
-    ) -> Result<DecodedResults, CallError> {
-        kernel.inner.call_with_commit(charges, args, commit)
-    }
-
-    #[cfg(test)]
-    mod completion_tests {
-        use super::*;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        #[test]
-        fn device_completion_failure_never_becomes_a_source_stop() {
-            let completion = WorkflowCompletionAny::pending(3, || {
-                Err(super::super::CallError::Execution(
-                    seismic_compiler::errors::ExecutionError::DeviceLost(
-                        "fixture device failure".into(),
-                    ),
-                ))
-            });
-            assert!(matches!(
-                completion.outcome(),
-                Err(super::super::CallError::Execution(
-                    seismic_compiler::errors::ExecutionError::DeviceLost(_),
-                ))
-            ));
-            assert!(matches!(
-                completion.resolve(Vec::new()),
-                Err(super::super::CallError::Execution(
-                    seismic_compiler::errors::ExecutionError::DeviceLost(_),
-                ))
-            ));
-        }
-
-        #[test]
-        fn completion_runs_once_and_caches() {
-            let runs = Arc::new(AtomicUsize::new(0));
-            let observed = runs.clone();
-            let completion = WorkflowCompletionAny::pending(7, move || {
-                observed.fetch_add(1, Ordering::SeqCst);
-                Ok(seismic_lang::failure::SourceTermination::Returned(
-                    Vec::new(),
-                ))
-            });
-            completion.resolve(Vec::new()).unwrap();
-            completion.resolve(Vec::new()).unwrap();
-            assert_eq!(runs.load(Ordering::SeqCst), 1);
-        }
-
-        #[test]
-        fn dropping_unresolved_completion_synchronizes() {
-            let runs = Arc::new(AtomicUsize::new(0));
-            let observed = runs.clone();
-            let completion = WorkflowCompletionAny::pending(9, move || {
-                observed.fetch_add(1, Ordering::SeqCst);
-                Ok(seismic_lang::failure::SourceTermination::Returned(
-                    Vec::new(),
-                ))
-            });
-            drop(completion);
-            assert_eq!(runs.load(Ordering::SeqCst), 1);
-        }
-
-        #[test]
-        fn dropping_unresolved_panicking_completion_is_non_panicking() {
-            let dropped = std::panic::catch_unwind(|| {
-                let completion =
-                    WorkflowCompletionAny::pending(11, move || panic!("completion fixture panic"));
-                drop(completion);
-            });
-            assert!(dropped.is_ok());
-        }
-
-        #[test]
-        fn slab_subviews_scope_reach_occupied_bytes_and_copy_of() {
-            let catalog = crate::devices::Devices::discover(&[]).unwrap();
-            let id = catalog
-                .resolve(seismic_topology::ExecutorSelector::HostCpu)
-                .unwrap();
-            let device = catalog.open(id).unwrap();
-            let topology = catalog.topology();
-            let info = topology.executor(id).unwrap();
-            let store = topology
-                .first_store(info, seismic_topology::Contract::DeviceOnly)
-                .unwrap();
-            let identity = topology.store_identity(store).unwrap();
-            let entry: Arc<dyn crate::memory::Entry> =
-                Arc::new(crate::memory::Tally::unbounded(identity));
-            let pool = crate::pool::Pool::open(
-                &crate::pool::PoolCharges::one(&crate::memory::Charges::in_store(&device, seismic_topology::Contract::DeviceOnly, entry)),
-                seismic_topology::Contract::DeviceOnly,
-                1 << 16,
-                1 << 18,
-            )
-            .unwrap();
-            let f32_rep = seismic_lang::registry::dense(seismic_lang::types::DType::F32);
-            let geometry = crate::pool::SlabGeometry {
-                rows_per_slab: 4,
-                logical_rows: 14,
-                capacity: 4,
-                slab_bytes: crate::pool::BLOCK_ALIGNMENT,
-                slab_alignment: crate::pool::BLOCK_ALIGNMENT,
-                regions: vec![(f32_rep, vec![2], 0)],
-            };
-            let slabs = crate::pool::SlabStore::in_pool(&crate::memory::Charges::tally(&device), &pool, geometry, &[]).unwrap();
-            for _ in 0..4 {
-                slabs.add_slab(crate::pool::SlabFill::Zeroed).unwrap();
-            }
-            // Free slot 0 and slot 2: slots 1 and 3 stay backed.
-            assert!(slabs.free_slab(0).unwrap());
-            assert!(slabs.free_slab(2).unwrap());
-
-            let logical = slabs.logical_region(0).unwrap();
-            let sub = logical.slice_leading(4, 14).unwrap(); // slots 1..4 (3 slots, 2 backed)
-            let reach = sub.slab_reach().unwrap();
+            // Default limit is a no-op.
             assert_eq!(
-                reach.table_bytes,
-                seismic_lang::registry::record_table_entry(3)
+                crate::api::device::apply_device_local_limit(
+                    raw,
+                    seismic_topology::StoreMemoryLimit::default(),
+                    6 * GIB,
+                ),
+                raw
             );
-            assert_eq!(reach.slot_count, 3);
-            assert_eq!(reach.backed_count(), 2);
-            assert_eq!(sub.occupied_bytes(), 2 * (4 * 2 * 4));
-
-            let img = sub.image().unwrap();
-            let copy = sub.copy_of(&crate::memory::Charges::tally(&device), &img).unwrap();
-            assert_eq!(copy.extents(), &[10, 2]);
-            assert_eq!(copy.occupied_bytes(), 2 * (4 * 2 * 4));
-            assert_eq!(copy.read_to_host().unwrap(), sub.read_to_host().unwrap());
-
-            // Empty sub-view (`count == 0`): 0 table bytes, 0 regions, round-trips `copy_of`.
-            let empty = sub.slice_leading(4, 4).unwrap();
-            let empty_reach = empty.slab_reach().unwrap();
-            assert_eq!(empty_reach.table_bytes, 0);
-            assert_eq!(empty_reach.slot_count, 0);
-            assert_eq!(empty_reach.backed_count(), 0);
-            assert_eq!(empty.occupied_bytes(), 0);
-            let empty_copy = empty.copy_of(&crate::memory::Charges::tally(&device), &empty.image().unwrap()).unwrap();
-            assert_eq!(empty_copy.extents(), &[0, 2]);
-            assert!(empty_copy.read_to_host().unwrap().is_empty());
-        }
-
-        /// Binding compares the bytes device work reaches
-        /// (`Reaching::meets`): a slab view's slot meets that slot's own
-        /// region view and no other slot's bytes, and a free slot's rows
-        /// meet nothing.
-        #[test]
-        fn reaching_compares_the_slab_bytes_bound() {
-            let catalog = crate::devices::Devices::discover(&[]).unwrap();
-            let id = catalog
-                .resolve(seismic_topology::ExecutorSelector::HostCpu)
-                .unwrap();
-            let device = catalog.open(id).unwrap();
-            let topology = catalog.topology();
-            let info = topology.executor(id).unwrap();
-            let store = topology
-                .first_store(info, seismic_topology::Contract::DeviceOnly)
-                .unwrap();
-            let identity = topology.store_identity(store).unwrap();
-            let entry: Arc<dyn crate::memory::Entry> =
-                Arc::new(crate::memory::Tally::unbounded(identity));
-            let pool = crate::pool::Pool::open(
-                &crate::pool::PoolCharges::one(&crate::memory::Charges::in_store(&device, seismic_topology::Contract::DeviceOnly, entry)),
-                seismic_topology::Contract::DeviceOnly,
-                1 << 16,
-                1 << 18,
-            )
-            .unwrap();
-            let f32_rep = seismic_lang::registry::dense(seismic_lang::types::DType::F32);
-            let geometry = crate::pool::SlabGeometry {
-                rows_per_slab: 4,
-                logical_rows: 16,
-                capacity: 4,
-                slab_bytes: crate::pool::BLOCK_ALIGNMENT,
-                slab_alignment: crate::pool::BLOCK_ALIGNMENT,
-                regions: vec![(f32_rep, vec![2], 0)],
-            };
-            let slabs = crate::pool::SlabStore::in_pool(&crate::memory::Charges::tally(&device), &pool, geometry, &[]).unwrap();
-            for _ in 0..4 {
-                slabs.add_slab(crate::pool::SlabFill::Zeroed).unwrap();
-            }
-            assert!(slabs.free_slab(2).unwrap());
-            let logical = slabs.logical_region(0).unwrap();
-            let region = slabs.slab_region(1, 0).unwrap().unwrap();
-            let (whole, one) = (crate::api::tensor::Reaching::new(&logical), crate::api::tensor::Reaching::new(&region));
-            // One slot's rows of the view: 4 rows of 2 f32.
-            let slot = 4 * 2 * 4;
-            let rows = |index: u64| index * slot..(index + 1) * slot;
-            assert!(whole.meets(rows(1), &whole, rows(1)));
-            assert!(!whole.meets(rows(0), &whole, rows(1)), "distinct slots lie apart");
-            assert!(whole.meets(rows(1), &one, 0..region.byte_len()), "a slot meets its region view");
-            assert!(!whole.meets(rows(0), &one, 0..region.byte_len()));
-            assert!(!whole.meets(rows(3), &one, 0..region.byte_len()));
-            // Slot 2 is free: its rows reach nothing, not even the whole view.
-            assert!(!whole.meets(rows(2), &whole, 0..4 * slot), "a free slot reaches nothing");
-        }
-
-        /// A pool's absent granule, which every free slot names and no slab
-        /// holds, is charged to its own entry as the pool opens, and its
-        /// blocks to theirs: what the blocks' entry holds is granules a slab
-        /// claims, and nothing more.
-        #[test]
-        fn a_pools_absent_granule_is_charged_apart_from_its_blocks() {
-            let catalog = crate::devices::Devices::discover(&[]).unwrap();
-            let id = catalog
-                .resolve(seismic_topology::ExecutorSelector::HostCpu)
-                .unwrap();
-            let device = catalog.open(id).unwrap();
-            let topology = catalog.topology();
-            let info = topology.executor(id).unwrap();
-            let store = topology
-                .first_store(info, seismic_topology::Contract::DeviceOnly)
-                .unwrap();
-            let identity = topology.store_identity(store).unwrap();
-            let (blocks, absent) = (
-                crate::memory::Tally::unbounded(identity.clone()),
-                crate::memory::Tally::unbounded(identity),
+            // Reserve reduces both budget and left; max_bytes caps budget and remaining headroom
+            // relative to currently allocated bytes.
+            let limited = crate::api::device::apply_device_local_limit(
+                raw,
+                seismic_topology::StoreMemoryLimit {
+                    max_bytes: Some(12 * GIB),
+                    reserve_bytes: Some(2 * GIB),
+                },
+                8 * GIB,
             );
-            let charges = |tally: &crate::memory::Tally| {
-                crate::memory::Charges::in_store(&device, seismic_topology::Contract::DeviceOnly, Arc::new(tally.clone()))
-            };
-            let pool = crate::pool::Pool::open(
-                &crate::pool::PoolCharges::apart(charges(&blocks), charges(&absent)),
-                seismic_topology::Contract::DeviceOnly,
-                1 << 16,
-                1 << 18,
-            )
-            .unwrap();
-            assert_eq!((blocks.held(), absent.held()), (0, 1 << 16), "the open allocates the absent granule alone");
-            pool.grow().unwrap();
-            assert_eq!((blocks.held(), absent.held()), (1 << 18, 1 << 16), "a block is the blocks' entry's");
-            assert_eq!(pool.held_bytes(), blocks.held() + absent.held());
-        }
-
-        #[test]
-        fn cached_slab_reach_does_not_retain_removed_pool_blocks() {
-            let catalog = crate::devices::Devices::discover(&[]).unwrap();
-            let id = catalog
-                .resolve(seismic_topology::ExecutorSelector::HostCpu)
-                .unwrap();
-            let device = catalog.open(id).unwrap();
-            let topology = catalog.topology();
-            let info = topology.executor(id).unwrap();
-            let store = topology
-                .first_store(info, seismic_topology::Contract::DeviceOnly)
-                .unwrap();
-            let identity = topology.store_identity(store).unwrap();
-            let tally = crate::memory::Tally::unbounded(identity);
-            let entry: Arc<dyn crate::memory::Entry> = Arc::new(tally.clone());
-            let pool = crate::pool::Pool::open(
-                &crate::pool::PoolCharges::one(&crate::memory::Charges::in_store(&device, seismic_topology::Contract::DeviceOnly, entry)),
-                seismic_topology::Contract::DeviceOnly,
-                1 << 16,
-                1 << 18,
-            )
-            .unwrap();
-            let absent = tally.held();
-            assert_eq!(absent, 1 << 16);
-            let f32_rep = seismic_lang::registry::dense(seismic_lang::types::DType::F32);
-            let geometry = crate::pool::SlabGeometry {
-                rows_per_slab: 4,
-                logical_rows: 16,
-                capacity: 4,
-                slab_bytes: crate::pool::BLOCK_ALIGNMENT,
-                slab_alignment: crate::pool::BLOCK_ALIGNMENT,
-                regions: vec![(f32_rep, vec![2], 0)],
-            };
-            let slabs = crate::pool::SlabStore::in_pool(&crate::memory::Charges::tally(&device), &pool, geometry, &[]).unwrap();
-            for _ in 0..4 {
-                slabs.add_slab(crate::pool::SlabFill::Zeroed).unwrap();
-            }
-            assert_eq!(tally.held(), absent + (1 << 18));
-
-            // Populate `SlabView.reach` on a live view, then free every slab without
-            // refreshing `logical.slab_reach()`: `return_freed` must still drop the
-            // idle pool block back to the store (`tally.held() == absent`).
-            let logical = slabs.logical_region(0).unwrap();
-            assert_eq!(logical.slab_reach().unwrap().slot_count, 4);
-            for slot in 0..4 {
-                assert!(slabs.free_slab(slot).unwrap());
-            }
-            assert_eq!(pool.return_freed(1 << 18).unwrap(), 1 << 18);
-            pool.wait_release_idle();
-            assert_eq!(tally.held(), absent, "stale cached SlabReach must not keep freed pool blocks alive");
-            assert_eq!(logical.extents(), &[16, 2]);
+            assert_eq!(limited.budget, 12 * GIB);
+            assert_eq!(limited.left, 4 * GIB);
+            // Allocated beyond max_bytes saturates left to 0.
+            let over = crate::api::device::apply_device_local_limit(
+                raw,
+                seismic_topology::StoreMemoryLimit {
+                    max_bytes: Some(10 * GIB),
+                    reserve_bytes: None,
+                },
+                12 * GIB,
+            );
+            assert_eq!(over.budget, 10 * GIB);
+            assert_eq!(over.left, 0);
         }
     }
 }

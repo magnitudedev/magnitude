@@ -31,10 +31,10 @@
 
 use crate::api::device::DeviceInner;
 use crate::api::tensor::TensorInner;
-use crate::backends::OpenedKind;
+use crate::backends::{cpu_buffer, cuda_buffer, OpenedKind};
 use crate::completion::{Committed, DeviceCompletion, RouteSubmission};
-use crate::driver::{typed_buffer, DeviceQueue};
-use seismic_compiler::errors::ExecutionError;
+use crate::storage::DeviceQueue;
+use seismic_native_target::errors::ExecutionError;
 pub use seismic_io::{DeviceId, FenceCapability, FenceError, ProducerId, TimelineObserver, TimelinePoint};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -119,9 +119,8 @@ struct Queue {
 
 impl Queue {
     /// Whether batch `value` is complete, or why it never will be: the
-    /// queue faulted or the device is lost. Each backend reports that only
-    /// once no copy runs any more: its queue has drained, or its context or
-    /// device is lost.
+    /// queue faulted or observation failed. A terminal fault establishes
+    /// physical retirement. A lost observation propagates as unfenced.
     fn completed(&self, value: u64) -> Result<bool, ExecutionError> {
         match &self.kind {
             TransferKind::Cpu { done } => Ok(done.load(Ordering::Acquire) >= value),
@@ -144,7 +143,7 @@ impl Queue {
 }
 
 /// A queued batch, as the allocations its runs read and write observe it:
-/// complete, or faulted once no copy of it runs ([`Queue::completed`]).
+/// complete, drained with a fault, or unfenced ([`Queue::completed`]).
 struct BatchFence {
     queue: Arc<Queue>,
     value: u64,
@@ -165,9 +164,11 @@ impl DeviceCompletion for BatchFence {
 
 /// Allocate a process-unique monotonic producer queue identifier for a
 /// transfer or fill-copy queue.
-pub(super) fn next_queue_id() -> u64 {
+fn next_queue_id() -> u64 {
     static NEXT_QUEUE_ID: AtomicU64 = AtomicU64::new(1);
-    NEXT_QUEUE_ID.fetch_add(1, Ordering::Relaxed)
+    NEXT_QUEUE_ID
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+        .expect("transfer producer identities exhausted")
 }
 
 /// Process-unique identity of one submitted transfer batch: scoped by opened
@@ -184,12 +185,14 @@ pub struct TransferSyncId {
 #[derive(Clone)]
 enum TransferSyncHandle {
     /// Host-only timeline (CPU transfer or CPU compute submission).
-    Cpu(Option<Arc<seismic_io::HostTimeline>>),
-    /// CUDA transfer-stream completion event (and optional backing queue for host wait).
-    Cuda {
-        event: Option<Arc<seismic_cuda::PooledEvent>>,
-        queue: Option<Arc<Queue>>,
+    Cpu(Arc<seismic_io::HostTimeline>),
+    /// CUDA transfer-stream completion event + backing queue (`DeviceAndHost`).
+    CudaEvent {
+        event: Arc<seismic_cuda::PooledEvent>,
+        queue: Arc<Queue>,
     },
+    /// CUDA transfer batch queued without a `CUevent` (`HostOnly`, host-waitable via `queue`).
+    CudaHostOnly(Arc<Queue>),
     /// CUDA compute-stream completion event retained inside `RouteSubmission`.
     CudaSubmission(Arc<RouteSubmission>),
     /// Metal 64-bit monotonic `MTLSharedEvent` shared across compute/blit/host.
@@ -198,17 +201,11 @@ enum TransferSyncHandle {
     /// Vulkan transfer-queue `VK_KHR_timeline_semaphore`.
     #[cfg(not(target_os = "macos"))]
     Vulkan(Arc<seismic_vulkan::transfer::TransferQueue>),
-    /// Vulkan compute-queue `VK_KHR_timeline_semaphore` retained inside `RouteSubmission`.
-    #[cfg(not(target_os = "macos"))]
-    VulkanSubmission {
-        semaphore: seismic_vulkan::vk::Semaphore,
-        route: Arc<RouteSubmission>,
-    },
 }
 
 /// Unified typed timeline fence handle (`TimelineFence`) bridging
 /// `seismic-runtime` queues (CUDA `CUevent` pool, Metal `MTLSharedEvent`,
-/// Vulkan `VK_KHR_timeline_semaphore`, CPU `HostOnly`) with `seismic-io` v2's
+/// Vulkan `VK_KHR_timeline_semaphore`, CPU `HostOnly`) with `seismic-io`'s
 /// [`TimelinePoint`] and [`TimelineObserver`].
 #[derive(Clone)]
 pub struct TransferSync {
@@ -216,7 +213,7 @@ pub struct TransferSync {
     handle: TransferSyncHandle,
 }
 
-/// Unified alias for [`TransferSync`] matching the `seismic-io` v2 architecture.
+/// Unified alias for [`TransferSync`] matching the `seismic-io` architecture.
 pub type TimelineFence = TransferSync;
 
 impl TransferSync {
@@ -232,15 +229,16 @@ impl TransferSync {
     /// [`FenceCapability::DeviceAndHost`].
     pub fn timeline_point(&self) -> TimelinePoint {
         let capability = match &self.handle {
-            TransferSyncHandle::Cpu(_) | TransferSyncHandle::Cuda { event: None, .. } => {
+            TransferSyncHandle::Cpu(_) | TransferSyncHandle::CudaHostOnly(_) => {
                 FenceCapability::HostOnly
             }
-            TransferSyncHandle::Cuda { event: Some(_), .. }
-            | TransferSyncHandle::CudaSubmission(_) => FenceCapability::DeviceAndHost,
+            TransferSyncHandle::CudaEvent { .. } | TransferSyncHandle::CudaSubmission(_) => {
+                FenceCapability::DeviceAndHost
+            }
             #[cfg(target_os = "macos")]
             TransferSyncHandle::Metal(_) => FenceCapability::DeviceAndHost,
             #[cfg(not(target_os = "macos"))]
-            TransferSyncHandle::Vulkan(_) | TransferSyncHandle::VulkanSubmission { .. } => {
+            TransferSyncHandle::Vulkan(_) => {
                 FenceCapability::DeviceAndHost
             }
         };
@@ -263,7 +261,7 @@ impl TransferSync {
     /// handle supported by `device`'s backend/queue. Rejects foreign-device,
     /// `HostOnly`-on-GPU, or unsupported handles loudly rather than silently
     /// ignoring them.
-    pub(super) fn validate_for_device(&self, device: &DeviceInner) -> Result<(), ExecutionError> {
+    pub(crate) fn validate_for_device(&self, device: &DeviceInner) -> Result<(), ExecutionError> {
         let expected = device.device_id();
         if self.id.device_id != expected {
             return Err(ExecutionError::SubmissionFailed(format!(
@@ -280,13 +278,12 @@ impl TransferSync {
         }
         match (&device.kind, &self.handle) {
             (OpenedKind::Cpu(_), TransferSyncHandle::Cpu(_)) => Ok(()),
-            (OpenedKind::Cuda(_), TransferSyncHandle::Cuda { event: Some(_), .. })
+            (OpenedKind::Cuda(_), TransferSyncHandle::CudaEvent { .. })
             | (OpenedKind::Cuda(_), TransferSyncHandle::CudaSubmission(_)) => Ok(()),
             #[cfg(target_os = "macos")]
             (OpenedKind::Metal(_), TransferSyncHandle::Metal(_)) => Ok(()),
             #[cfg(not(target_os = "macos"))]
-            (OpenedKind::Vulkan(_), TransferSyncHandle::Vulkan(_))
-            | (OpenedKind::Vulkan(_), TransferSyncHandle::VulkanSubmission { .. }) => Ok(()),
+            (OpenedKind::Vulkan(_), TransferSyncHandle::Vulkan(_)) => Ok(()),
             _ => Err(ExecutionError::SubmissionFailed(format!(
                 "transfer sync {:?} is not supported on backend {:?}",
                 self.id,
@@ -296,7 +293,8 @@ impl TransferSync {
     }
 
     /// Construct a host-only CPU fence already reached at `value`.
-    pub(super) fn from_cpu_reached(device_id: u64, producer_queue_id: u64, value: u64) -> Self {
+    #[cfg(test)]
+    fn from_cpu_reached(device_id: u64, producer_queue_id: u64, value: u64) -> Self {
         let tl = seismic_io::HostTimeline::new(DeviceId(device_id), ProducerId(producer_queue_id));
         tl.advance(value);
         Self {
@@ -305,63 +303,25 @@ impl TransferSync {
                 producer_queue_id,
                 value,
             },
-            handle: TransferSyncHandle::Cpu(Some(tl)),
+            handle: TransferSyncHandle::Cpu(tl),
         }
     }
 
-    /// Construct a `TransferSync` from a committed compute [`RouteSubmission`].
-    pub(super) fn from_compute_submission(
-        device: &DeviceInner,
-        route: &Arc<RouteSubmission>,
-        producer_queue_id: u64,
-        value: u64,
-        #[cfg(target_os = "macos")] metal_event: Option<Arc<seismic_metal::SharedEvent>>,
-    ) -> Self {
-        let device_id = device.device_id();
-        match route.committed() {
-            Committed::Cpu { .. } => Self::from_cpu_reached(device_id, producer_queue_id, value),
-            Committed::Cuda(_) => Self {
-                id: TransferSyncId {
-                    device_id,
-                    producer_queue_id,
-                    value,
-                },
-                handle: TransferSyncHandle::CudaSubmission(Arc::clone(route)),
+    /// A CUDA fill owns a fresh producer and its one completion event.
+    pub(crate) fn from_cuda_fill(device: &DeviceInner, route: &Arc<RouteSubmission>) -> Self {
+        assert!(matches!(route.committed(), Committed::Cuda(_)), "fill requires a CUDA submission");
+        Self {
+            id: TransferSyncId {
+                device_id: device.device_id(),
+                producer_queue_id: next_queue_id(),
+                value: 1,
             },
-            #[cfg(target_os = "macos")]
-            Committed::Metal(_) => Self {
-                id: TransferSyncId {
-                    device_id,
-                    producer_queue_id,
-                    value,
-                },
-                handle: TransferSyncHandle::Metal(
-                    metal_event.expect("Metal signaled submission must attach SharedEvent"),
-                ),
-            },
-            #[cfg(not(target_os = "macos"))]
-            Committed::Vulkan(submission) => {
-                if let Some((semaphore, sem_val, _)) = submission.ready_timeline_wait() {
-                    Self {
-                        id: TransferSyncId {
-                            device_id,
-                            producer_queue_id,
-                            value: sem_val,
-                        },
-                        handle: TransferSyncHandle::VulkanSubmission {
-                            semaphore,
-                            route: Arc::clone(route),
-                        },
-                    }
-                } else {
-                    Self::from_cpu_reached(device_id, producer_queue_id, value)
-                }
-            }
+            handle: TransferSyncHandle::CudaSubmission(Arc::clone(route)),
         }
     }
 
-    #[cfg(target_os = "macos")]
-    pub(super) fn from_metal_event(
+    #[cfg(all(test, target_os = "macos"))]
+    fn from_metal_event(
         device_id: u64,
         producer_queue_id: u64,
         value: u64,
@@ -377,22 +337,14 @@ impl TransferSync {
         }
     }
 
-    #[cfg(target_os = "macos")]
-    pub(super) fn metal_wait(&self) -> Option<(&seismic_metal::SharedEvent, u64)> {
-        match &self.handle {
-            TransferSyncHandle::Metal(event) => Some((event.as_ref(), self.id.value)),
-            _ => None,
-        }
-    }
-
     #[cfg(all(test, not(target_os = "macos")))]
     pub(super) fn cpu_for_test(device_id: u64, value: u64) -> Self {
         Self::from_cpu_reached(device_id, 1, value)
     }
 
-    pub(super) fn cuda_event(&self) -> Option<Arc<seismic_cuda::PooledEvent>> {
+    pub(crate) fn cuda_event(&self) -> Option<Arc<seismic_cuda::PooledEvent>> {
         match &self.handle {
-            TransferSyncHandle::Cuda { event, .. } => event.clone(),
+            TransferSyncHandle::CudaEvent { event, .. } => Some(Arc::clone(event)),
             TransferSyncHandle::CudaSubmission(route) => match route.committed() {
                 Committed::Cuda(sub) => Some(sub.completion_event_arc()),
                 _ => None,
@@ -414,25 +366,7 @@ impl TransferSync {
                 self.id.value,
                 queue.semaphore_owner() as Arc<dyn std::any::Any + Send + Sync>,
             )),
-            TransferSyncHandle::VulkanSubmission { semaphore, route } => Some((
-                *semaphore,
-                self.id.value,
-                Arc::clone(route) as Arc<dyn std::any::Any + Send + Sync>,
-            )),
             _ => None,
-        }
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    pub(super) fn from_vulkan_queue(
-        device_id: u64,
-        producer_queue_id: u64,
-        value: u64,
-        queue: Arc<seismic_vulkan::transfer::TransferQueue>,
-    ) -> Self {
-        Self {
-            id: TransferSyncId { device_id, producer_queue_id, value },
-            handle: TransferSyncHandle::Vulkan(queue),
         }
     }
 
@@ -445,10 +379,53 @@ impl TransferSync {
     pub fn wait(&self, timeout: Duration) -> Result<bool, FenceError> {
         <Self as TimelineObserver>::wait(self, self.timeline_point(), timeout)
     }
+
+    /// A host dependency must actually finish before a copy or gate can
+    /// issue. A bounded wait returning false provides no ordering.
+    fn wait_dependency(&self, timeout: Duration) -> Result<(), ExecutionError> {
+        if self.wait_native(timeout)? {
+            Ok(())
+        } else {
+            Err(ExecutionError::SynchronizationFailed(format!(
+                "transfer dependency {:?} did not finish within {timeout:?}", self.id
+            )).unfenced())
+        }
+    }
 }
 
-impl TimelineObserver for TransferSync {
-    fn is_reached(&self, point: TimelinePoint) -> Result<bool, FenceError> {
+/// Bounded-deadline poll for a non-blocking completion predicate so
+/// [`TimelineObserver::wait`] always honors `timeout` instead of blocking
+/// unboundedly.
+fn wait_completed_with_timeout(
+    completed: impl Fn() -> Result<bool, ExecutionError>,
+    timeout: Duration,
+) -> Result<bool, ExecutionError> {
+    if completed()? {
+        return Ok(true);
+    }
+    if timeout.is_zero() {
+        return Ok(false);
+    }
+    let deadline = std::time::Instant::now() + timeout;
+    let mut backoff = Duration::from_micros(50);
+    loop {
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return completed();
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        std::thread::sleep(backoff.min(remaining));
+        if completed()? {
+            return Ok(true);
+        }
+        backoff = (backoff * 2).min(Duration::from_millis(2));
+    }
+}
+
+impl TransferSync {
+    /// A submission event witnesses one batch. Checking just the producer
+    /// could certify a later submission or a wrapped CUDA completion word.
+    fn validate_point(&self, point: TimelinePoint) -> Result<(), FenceError> {
         let expected = self.timeline_point();
         if point.device != expected.device {
             return Err(FenceError::DeviceMismatch {
@@ -462,16 +439,22 @@ impl TimelineObserver for TransferSync {
                 producer: point.producer,
             });
         }
+        if point != expected {
+            return Err(FenceError::PointMismatch { expected, got: point });
+        }
+        Ok(())
+    }
+}
+
+impl TimelineObserver for TransferSync {
+    fn is_reached(&self, point: TimelinePoint) -> Result<bool, FenceError> {
+        self.validate_point(point)?;
         match &self.handle {
-            TransferSyncHandle::Cpu(Some(tl)) => tl.is_reached(point),
-            TransferSyncHandle::Cpu(None) => Ok(true),
-            TransferSyncHandle::Cuda { queue: Some(q), .. } => {
-                q.completed(point.value).map_err(|e| FenceError::Faulted(e.to_string()))
+            TransferSyncHandle::Cpu(tl) => tl.is_reached(point),
+            TransferSyncHandle::CudaEvent { queue, .. }
+            | TransferSyncHandle::CudaHostOnly(queue) => {
+                queue.completed(point.value).map_err(|e| FenceError::Faulted(e.to_string()))
             }
-            TransferSyncHandle::Cuda { event: Some(ev), queue: None } => {
-                ev.query().map_err(|e| FenceError::Faulted(e.to_string()))
-            }
-            TransferSyncHandle::Cuda { event: None, queue: None } => Ok(false),
             TransferSyncHandle::CudaSubmission(route) => {
                 route.completed().map_err(|e| FenceError::Faulted(e.to_string()))
             }
@@ -481,76 +464,41 @@ impl TimelineObserver for TransferSync {
             TransferSyncHandle::Vulkan(queue) => {
                 queue.reached(point.value).map_err(|e| FenceError::Faulted(e.to_string()))
             }
-            #[cfg(not(target_os = "macos"))]
-            TransferSyncHandle::VulkanSubmission { route, .. } => {
-                route.completed().map_err(|e| FenceError::Faulted(e.to_string()))
-            }
         }
     }
 
     fn wait(&self, point: TimelinePoint, timeout: Duration) -> Result<bool, FenceError> {
-        let expected = self.timeline_point();
-        if point.device != expected.device {
-            return Err(FenceError::DeviceMismatch {
-                expected: expected.device,
-                got: point.device,
-            });
-        }
-        if point.producer != expected.producer {
-            return Err(FenceError::UnknownProducer {
-                device: point.device,
-                producer: point.producer,
-            });
-        }
+        self.validate_point(point)?;
+        self.wait_native(timeout).map_err(|e| FenceError::Faulted(e.to_string()))
+    }
+}
+
+impl TransferSync {
+    fn wait_native(&self, timeout: Duration) -> Result<bool, ExecutionError> {
+        let point = self.timeline_point();
         match &self.handle {
-            TransferSyncHandle::Cpu(Some(tl)) => tl.wait(point, timeout),
-            TransferSyncHandle::Cpu(None) => Ok(true),
-            TransferSyncHandle::Cuda { queue: Some(q), .. } => {
-                q.wait(point.value, timeout).map_err(|e| FenceError::Faulted(e.to_string()))
-            }
-            TransferSyncHandle::Cuda { event: Some(ev), queue: None } => {
-                ev.synchronize().map_err(|e| FenceError::Faulted(e.to_string()))?;
-                Ok(true)
-            }
-            TransferSyncHandle::Cuda { event: None, queue: None } => Ok(false),
+            TransferSyncHandle::Cpu(tl) => tl.wait(point, timeout)
+                .map_err(|e| ExecutionError::SynchronizationFailed(e.to_string())),
+            TransferSyncHandle::CudaEvent { queue, .. }
+            | TransferSyncHandle::CudaHostOnly(queue) => queue.wait(point.value, timeout),
             TransferSyncHandle::CudaSubmission(route) => {
-                if route.completed().map_err(|e| FenceError::Faulted(e.to_string()))? {
-                    return Ok(true);
-                }
-                route.ended().map_err(|e| FenceError::Faulted(e.to_string()))?;
-                Ok(true)
+                wait_completed_with_timeout(|| route.completed(), timeout)
             }
             #[cfg(target_os = "macos")]
             TransferSyncHandle::Metal(event) => Ok(event.wait(point.value, timeout)),
             #[cfg(not(target_os = "macos"))]
-            TransferSyncHandle::Vulkan(queue) => {
-                queue.wait(point.value, timeout).map_err(|e| FenceError::Faulted(e.to_string()))
-            }
-            #[cfg(not(target_os = "macos"))]
-            TransferSyncHandle::VulkanSubmission { route, .. } => {
-                if route.completed().map_err(|e| FenceError::Faulted(e.to_string()))? {
-                    return Ok(true);
-                }
-                route.ended().map_err(|e| FenceError::Faulted(e.to_string()))?;
-                Ok(true)
-            }
+            TransferSyncHandle::Vulkan(queue) => queue.wait(point.value, timeout),
         }
     }
 }
 
-/// Monotonic process-wide ID generator for independent [`TransferInner`] queues
-/// so each CUDA/Vulkan/CPU transfer stream tracks its own allocation fence slot
-/// (`DeviceQueue::Transfer(queue_id)`) and reverse-order completion on stream B
-/// can never overwrite or erase stream A's fence.
-static NEXT_TRANSFER_QUEUE_ID: AtomicU64 = AtomicU64::new(1);
-
 /// One device's transfer queue.
 pub struct TransferInner {
     device: Arc<DeviceInner>,
-    producer_queue_id: u64,
+    /// Single monotonic producer identity used for both `TransferSyncId` and
+    /// `DeviceQueue::Transfer(producer_id.0)` hazard tracking.
+    producer_id: ProducerId,
     queue: Arc<Queue>,
-    /// Unique producer queue ID for `DeviceQueue::Transfer(queue_id)`.
-    queue_id: u64,
     /// The value the next batch takes: batches are numbered here alone,
     /// every backend's queue signalling the value it is given.
     next: AtomicU64,
@@ -590,9 +538,8 @@ impl TransferInner {
         };
         Ok(Self {
             device: device.clone(),
-            producer_queue_id: next_queue_id(),
+            producer_id: ProducerId(next_queue_id()),
             queue: Arc::new(Queue { kind }),
-            queue_id: NEXT_TRANSFER_QUEUE_ID.fetch_add(1, Ordering::Relaxed),
             next: AtomicU64::new(1),
             issuing: Mutex::new(()),
         })
@@ -611,10 +558,8 @@ impl TransferInner {
         self.copy_inner(items, &[], false).map(|(value, _)| value)
     }
 
-    /// [`Self::copy`], also returning a [`TransferSync`] event handle so a
-    /// [`super::graph::NativeGraphSequence`] can wait on the batch via
-    /// cross-stream event synchronization (`cuStreamWaitEvent` on CUDA,
-    /// timeline semaphore wait on Vulkan).
+    /// [`Self::copy`], also returning a [`TransferSync`] so another queue can
+    /// wait on the batch's CUDA event or Vulkan timeline semaphore.
     pub fn copy_synced(&self, items: &[TransferItem<'_>]) -> Result<(u64, TransferSync), TransferError> {
         self.copy_inner(items, &[], true)
     }
@@ -631,105 +576,6 @@ impl TransferInner {
         wait_fences: &[&TransferSync],
     ) -> Result<(u64, TransferSync), TransferError> {
         self.copy_inner(items, wait_fences, true)
-    }
-
-    /// Wait for any pending slab-adoption copies (`Slots::adopt`) populating
-    /// `tensors` before an unordered transfer queue reads or writes them.
-    pub(crate) fn wait_adopted_tensors<'a>(
-        tensors: impl IntoIterator<Item = &'a Arc<TensorInner>>,
-    ) -> Result<(), TransferError> {
-        for tensor in tensors {
-            tensor
-                .wait_adopted()
-                .map_err(TransferError::RefusedBeforeIssue)?;
-        }
-        Ok(())
-    }
-
-    /// Enqueue a CUDA kernel batch on this transfer queue's stream with full
-    /// same-device validation, producer-before-transfer `wait_fences`,
-    /// host-access permit exclusion, FIFO serialization under `self.issuing`,
-    /// stream completion signaling + [`TransferSync`] event return,
-    /// pre-issue vs possibly-issued [`TransferError`] disposition, and
-    /// `BatchFence` hazard tracking on every accessed input/output allocation
-    /// (matching [`Self::copy_inner`]).
-    pub(crate) fn enqueue_cuda_kernel_batch(
-        &self,
-        kernel_device_id: u64,
-        wait_fences: &[&TransferSync],
-        access: &[(Arc<crate::driver::Allocation>, bool)],
-        f: impl FnOnce(
-            &seismic_cuda::transfer::TransferQueue,
-            u32,
-            &[Arc<seismic_cuda::PooledEvent>],
-            bool,
-        ) -> Result<Option<Arc<seismic_cuda::PooledEvent>>, seismic_cuda::transfer::CopyError>,
-    ) -> Result<(u64, TransferSync), TransferError> {
-        seismic_memory::assert_blocking_allocation_allowed("TransferInner::enqueue_cuda_kernel_batch");
-        if self.device.device_id() != kernel_device_id {
-            return Err(TransferError::RefusedBeforeIssue(ExecutionError::SubmissionFailed(format!(
-                "enqueue_many_into_transfer device mismatch: transfer device {} != kernel device {}",
-                self.device.device_id(),
-                kernel_device_id
-            ))));
-        }
-        for fence in wait_fences {
-            fence
-                .validate_for_device(&self.device)
-                .map_err(TransferError::RefusedBeforeIssue)?;
-        }
-        let wait_events: Vec<Arc<seismic_cuda::PooledEvent>> = wait_fences
-            .iter()
-            .map(|fence| {
-                fence.cuda_event().ok_or_else(|| {
-                    TransferError::RefusedBeforeIssue(ExecutionError::SubmissionFailed(format!(
-                        "enqueue_many_into_transfer wait fence {:?} carries no CUDA event",
-                        fence.id()
-                    )))
-                })
-            })
-            .collect::<Result<_, _>>()?;
-        let permits = access
-            .iter()
-            .map(|(allocation, write)| allocation.acquire_for_device(*write))
-            .collect::<Vec<_>>();
-        let _issuing = self.issuing.lock().expect("transfer queue lock is never poisoned");
-        let TransferKind::Cuda(queue) = &self.queue.kind else {
-            drop(permits);
-            return Err(TransferError::RefusedBeforeIssue(ExecutionError::SubmissionFailed(
-                "enqueue_many_into_transfer requires a CUDA transfer queue".into(),
-            )));
-        };
-        let value = self.next.load(Ordering::Relaxed);
-        let outcome = f(queue, value as u32, &wait_events, true);
-        let cuda_event = match self.handle_cuda_copy_outcome(outcome, value, access) {
-            Ok(event) => event,
-            Err(err) => {
-                drop(permits);
-                return Err(err);
-            }
-        };
-        self.next.store(value + 1, Ordering::Relaxed);
-        let fence: Arc<dyn DeviceCompletion> = Arc::new(BatchFence {
-            queue: self.queue.clone(),
-            value,
-        });
-        for (allocation, write) in access {
-            allocation.record_device_use(DeviceQueue::Transfer(self.queue_id), fence.clone(), *write);
-        }
-        drop(permits);
-        let sync = TransferSync {
-            id: TransferSyncId {
-                device_id: self.device.device_id(),
-                producer_queue_id: self.producer_queue_id,
-                value,
-            },
-            handle: TransferSyncHandle::Cuda {
-                event: cuda_event,
-                queue: Some(Arc::clone(&self.queue)),
-            },
-        };
-        Ok((value, sync))
     }
 
     /// Raise `gate` to `value` once all previously queued copies on this
@@ -793,9 +639,7 @@ impl TransferInner {
             #[cfg(target_os = "windows")]
             (TransferKind::Cuda(queue), super::timeline::TimelineKind::Cuda(_)) => {
                 for fence in wait_fences {
-                    fence
-                        .wait(Duration::from_secs(60))
-                        .map_err(|e| TransferError::Execution(ExecutionError::SubmissionFailed(e.to_string())))?;
+                    fence.wait_dependency(Duration::from_secs(60)).map_err(TransferError::Execution)?;
                 }
                 // Do NOT hold `self.issuing` across the transfer wait: background
                 // `Copies` shares this `TransferInner` and must not stall or block
@@ -810,9 +654,7 @@ impl TransferInner {
             }
             _ => {
                 for fence in wait_fences {
-                    fence
-                        .wait(Duration::from_secs(60))
-                        .map_err(|e| TransferError::Execution(ExecutionError::SubmissionFailed(e.to_string())))?;
+                    fence.wait_dependency(Duration::from_secs(60)).map_err(TransferError::Execution)?;
                 }
                 let _issuing = self.issuing.lock().expect("transfer queue lock is never poisoned");
                 let latest = self.next.load(Ordering::Acquire).saturating_sub(1);
@@ -875,7 +717,8 @@ impl TransferInner {
         let permits = access
             .iter()
             .map(|(allocation, write)| allocation.acquire_for_device(*write))
-            .collect::<Vec<_>>();
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(TransferError::RefusedBeforeIssue)?;
         let _issuing = self.issuing.lock().expect("transfer queue lock is never poisoned");
         // A batch takes its value once queued: a refused one takes none.
         let value = self.next.load(Ordering::Relaxed);
@@ -888,9 +731,7 @@ impl TransferInner {
                     Signal(*mut u8, i32),
                 }
                 let read_at = |tensor: &TensorInner, offset: u64| {
-                    let base = typed_buffer::<seismic_cpu::Cpu, seismic_cpu::Executor>(tensor.allocation())
-                        .data_pointer()
-                        .cast_const();
+                    let base = cpu_buffer(tensor.allocation()).data_pointer();
                     // SAFETY: within the tensor's view, checked above.
                     unsafe { base.add((tensor.byte_offset() + offset) as usize) }
                 };
@@ -915,9 +756,7 @@ impl TransferInner {
                     })
                     .collect::<Result<Vec<_>, TransferError>>()?;
                 for fence in wait_fences {
-                    fence
-                        .wait(Duration::from_secs(60))
-                        .map_err(|e| TransferError::RefusedBeforeIssue(ExecutionError::SubmissionFailed(e.to_string())))?;
+                    fence.wait_dependency(Duration::from_secs(60)).map_err(TransferError::RefusedBeforeIssue)?;
                 }
                 for step in steps {
                     match step {
@@ -935,13 +774,12 @@ impl TransferInner {
                 done.store(value, Ordering::Release);
                 let tl = seismic_io::HostTimeline::new(
                     DeviceId(self.device.device_id()),
-                    ProducerId(self.producer_queue_id),
+                    self.producer_id,
                 );
                 tl.advance(value);
-                TransferSyncHandle::Cpu(Some(tl))
+                TransferSyncHandle::Cpu(tl)
             }
             TransferKind::Cuda(queue) => {
-                type Cuda = seismic_cuda::Cuda;
                 type Executor = seismic_cuda::Executor;
                 let wait_events: Vec<Arc<seismic_cuda::PooledEvent>> = wait_fences
                     .iter()
@@ -957,14 +795,14 @@ impl TransferInner {
                     .iter()
                     .map(|item| match item {
                         TransferItem::Run(run) => seismic_cuda::transfer::TransferItem::Run(seismic_cuda::transfer::TransferRun {
-                            source: typed_buffer::<Cuda, Executor>(run.source.allocation()),
+                            source: cuda_buffer(run.source.allocation()),
                             source_offset: run.source.byte_offset() + run.source_offset,
-                            destination: typed_buffer::<Cuda, Executor>(run.destination.allocation()),
+                            destination: cuda_buffer(run.destination.allocation()),
                             destination_offset: run.destination.byte_offset() + run.destination_offset,
                             bytes: run.bytes,
                         }),
                         TransferItem::Signal { word, offset, value } => seismic_cuda::transfer::TransferItem::Signal {
-                            word: typed_buffer::<Cuda, Executor>(word.allocation()),
+                            word: cuda_buffer(word.allocation()),
                             offset: word.byte_offset() + offset,
                             value: *value as u32,
                         },
@@ -979,9 +817,12 @@ impl TransferInner {
                         return Err(error);
                     }
                 };
-                TransferSyncHandle::Cuda {
-                    event: cuda_event,
-                    queue: Some(Arc::clone(&self.queue)),
+                match cuda_event {
+                    Some(event) => TransferSyncHandle::CudaEvent {
+                        event,
+                        queue: Arc::clone(&self.queue),
+                    },
+                    None => TransferSyncHandle::CudaHostOnly(Arc::clone(&self.queue)),
                 }
             }
             #[cfg(not(target_os = "macos"))]
@@ -1017,20 +858,21 @@ impl TransferInner {
                         },
                     })
                     .collect::<Vec<_>>();
-                queue.copy_after(&items, value, &wait_sems, wait_owners).map_err(TransferError::Execution)?;
+                queue.copy_after(&items, value, &wait_sems, wait_owners)
+                    .map_err(|error| vulkan_transfer_failure(error, &access))?;
                 TransferSyncHandle::Vulkan(Arc::clone(queue))
             }
         };
         self.next.store(value + 1, Ordering::Release);
         let fence: Arc<dyn DeviceCompletion> = Arc::new(BatchFence { queue: self.queue.clone(), value });
         for (allocation, write) in &access {
-            allocation.record_device_use(DeviceQueue::Transfer(self.queue_id), fence.clone(), *write);
+            allocation.record_device_use(DeviceQueue::Transfer(self.producer_id.0), fence.clone(), *write);
         }
         drop(permits);
         let sync = TransferSync {
             id: TransferSyncId {
                 device_id: self.device.device_id(),
-                producer_queue_id: self.producer_queue_id,
+                producer_queue_id: self.producer_id.0,
                 value,
             },
             handle,
@@ -1051,7 +893,7 @@ impl TransferInner {
         &self,
         result: Result<Option<Arc<seismic_cuda::PooledEvent>>, seismic_cuda::transfer::CopyError>,
         value: u64,
-        access: &[(Arc<crate::driver::Allocation>, bool)],
+        access: &[(Arc<crate::storage::Allocation>, bool)],
     ) -> Result<Option<Arc<seismic_cuda::PooledEvent>>, TransferError> {
         match result {
             Ok(event) => Ok(event),
@@ -1062,7 +904,7 @@ impl TransferInner {
                 self.next.store(value + 1, Ordering::Release);
                 let fence: Arc<dyn DeviceCompletion> = Arc::new(BatchFence { queue: self.queue.clone(), value });
                 for (allocation, write) in access {
-                    allocation.record_device_use(DeviceQueue::Transfer(self.queue_id), fence.clone(), *write);
+                    allocation.record_device_use(DeviceQueue::Transfer(self.producer_id.0), fence.clone(), *write);
                 }
                 Err(TransferError::Execution(error))
             }
@@ -1125,6 +967,24 @@ impl TransferInner {
         seismic_memory::assert_blocking_allocation_allowed("TransferInner::wait");
         self.queue.wait(value, timeout).map_err(TransferError::Execution)
     }
+}
+
+/// Called while the transfer owns all access permits. An ambiguous Vulkan
+/// submission closes the opening, so no later signal can stand in for its
+/// missing timeline value. Quarantine the access groups directly. This also
+/// prevents their pooled ranges and charges from retiring.
+#[cfg(any(test, not(target_os = "macos")))]
+fn vulkan_transfer_failure(
+    error: ExecutionError,
+    access: &[(Arc<crate::storage::Allocation>, bool)],
+) -> TransferError {
+    if !error.is_unfenced() {
+        return TransferError::RefusedBeforeIssue(error);
+    }
+    for (allocation, _) in access {
+        allocation.quarantine_unfenced(error.clone());
+    }
+    TransferError::Execution(error)
 }
 
 #[cfg(test)]
@@ -1266,6 +1126,27 @@ mod tests {
             transfer.copy(&[TransferItem::Signal { word: &slab_view, offset: 0, value: 1 }]),
             Err(TransferError::Run(_))
         ));
+    }
+
+    #[test]
+    fn vulkan_transfer_quarantines_only_ambiguous_submissions() {
+        let device = cpu();
+        let charges = crate::memory::Charges::tally(&device);
+        let repr = seismic_lang::registry::dense(seismic_lang::types::DType::I32);
+        let source = TensorInner::from_host(&charges, repr, &[1], &[1; 4]).unwrap();
+        let destination = TensorInner::from_host(&charges, repr, &[1], &[0; 4]).unwrap();
+        let access = [(source.allocation().clone(), false), (destination.allocation().clone(), true)];
+        let loss = ExecutionError::DeviceLost("queue lost".into());
+        assert!(vulkan_transfer_failure(loss.clone(), &access).refused_before_issue());
+        assert_eq!(destination.read_to_host().unwrap(), [0; 4]);
+        let permits = access.iter().map(|(a, w)| a.acquire_for_device(*w).unwrap()).collect::<Vec<_>>();
+        let error = vulkan_transfer_failure(loss.unfenced(), &access);
+        assert!(!error.refused_before_issue());
+        drop(permits);
+        for (allocation, _) in access {
+            assert!(allocation.is_quarantined());
+            assert!(matches!(allocation.acquire(false), Err(e) if e.is_unfenced()));
+        }
     }
 
     #[test]
@@ -1445,91 +1326,28 @@ mod tests {
         assert!(alloc.queue_order(NativeQueue::Fill, true).unwrap().is_empty());
     }
 
-    /// `NativeGraphSequence::follow_transfer` and `TransferSync::validate_for_device`
-    /// must reject foreign-device and unsupported `TransferSync` handles loudly
-    /// rather than silently accepting or ignoring them.
     #[test]
-    fn follow_transfer_rejects_foreign_device_and_unsupported_handle() {
-        use crate::native::graph::NativeGraphSequence;
-        use crate::native::NativeQueue;
-
-        let device_a = cpu();
-        let device_b = cpu();
-        assert_ne!(device_a.device_id(), device_b.device_id());
-
-        let queue_a = TransferInner::new(&device_a).unwrap();
-        let queue_b = TransferInner::new(&device_b).unwrap();
-
-        let make_pair = |device: &Arc<DeviceInner>| {
-            let charges = crate::memory::Charges::tally(device);
-            let i32s = seismic_lang::registry::dense(seismic_lang::types::DType::I32);
-            let src = TensorInner::from_host(&charges, i32s, &[2], &[1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
-            let dst = TensorInner::from_host(&charges, i32s, &[2], &[0; 8]).unwrap();
-            (src, dst)
-        };
-        let (src_a, dst_a) = make_pair(&device_a);
-        let (src_b, dst_b) = make_pair(&device_b);
-        fn run<'a>(src: &'a TensorInner, dst: &'a TensorInner) -> [TransferItem<'a>; 1] {
-            [TransferItem::Run(TransferRun {
-                source: src,
-                source_offset: 0,
-                destination: dst,
-                destination_offset: 0,
-                bytes: 4,
-            })]
+    fn transfer_observer_requires_its_exact_generation_and_capability() {
+        let sync = TransferSync::from_cpu_reached(7, 11, 5);
+        let expected = sync.timeline_point();
+        assert!(TimelineObserver::is_reached(&sync, expected).unwrap());
+        assert!(TimelineObserver::wait(&sync, expected, Duration::ZERO).unwrap());
+        for got in [
+            TimelinePoint { value: 4, ..expected },
+            TimelinePoint { value: expected.value + (1 << 32), ..expected },
+            TimelinePoint { capability: FenceCapability::DeviceAndHost, ..expected },
+        ] {
+            let mismatch = Err(FenceError::PointMismatch { expected, got });
+            assert_eq!(TimelineObserver::is_reached(&sync, got), mismatch);
+            assert_eq!(TimelineObserver::wait(&sync, got, Duration::ZERO), mismatch);
         }
-        let (_, sync_a) = queue_a.copy_synced(&run(&src_a, &dst_a)).unwrap();
-        let (_, sync_b) = queue_b.copy_synced(&run(&src_b, &dst_b)).unwrap();
-
-        // Same-device, matching handle -> accepted.
-        let mut seq_a = NativeGraphSequence::new(&device_a, NativeQueue::Compute);
-        assert!(seq_a.follow_transfer(sync_a).is_ok());
-
-        // Foreign-device handle -> rejected loudly.
-        let err = seq_a
-            .follow_transfer(sync_b)
-            .expect_err("foreign-device TransferSync must be rejected");
-        let msg = err.to_string();
-        assert!(
-            msg.contains("belongs to device"),
-            "unexpected foreign-device error: {msg}"
-        );
-
-        // Unsupported handle (e.g., CUDA handle without a recorded event on a
-        // CPU device, even with a matching device_id) -> rejected loudly.
-        let unsupported = TransferSync {
-            id: TransferSyncId {
-                device_id: device_a.device_id(),
-                producer_queue_id: 99,
-                value: 1,
-            },
-            handle: TransferSyncHandle::Cuda {
-                event: None,
-                queue: None,
-            },
-        };
-        let err = seq_a
-            .follow_transfer(unsupported)
-            .expect_err("unsupported TransferSync handle must be rejected");
-        let msg = err.to_string();
-        assert!(
-            msg.contains("is not supported on backend"),
-            "unexpected unsupported-handle error: {msg}"
-        );
     }
 
-    /// Stage 1: `TransferSync` bridges directly to `seismic_io::TimelinePoint`
-    /// (`HostOnly` on CPU, `DeviceAndHost` on Metal/GPU), implements
-    /// `TimelineObserver` (usable directly by `IoPlane::reserve_bus_until_fence`),
-    /// and `TransferInner::copy_after` orders a transfer after upstream fences
-    /// while rejecting foreign-device handles as `RefusedBeforeIssue`.
+    /// A queue accepts a fence from its own device and refuses a foreign
+    /// fence before issue. The same fence tracks bus usage on the I/O plane.
     #[test]
-    fn timeline_point_bridge_copy_after_and_io_plane_integration() {
-        use crate::devices::Devices;
+    fn transfer_fences_order_copies_and_release_bus_reservations() {
         use crate::memory::Charges;
-        use crate::native::graph::NativeGraphSequence;
-        use crate::native::NativeQueue;
-        use seismic_lang::registry::BackendName;
 
         let device_a = cpu();
         let device_b = cpu();
@@ -1604,11 +1422,9 @@ mod tests {
             )
             .err()
             .expect("foreign-device wait_fence must fail");
-        assert!(err.refused_before_issue(), "foreign wait fence must be RefusedBeforeIssue: {err}");
-
-        // `NativeGraphSequence::wait_fence` accepts same-device fence.
-        let mut seq = NativeGraphSequence::new(&device_a, NativeQueue::Compute);
-        assert!(seq.wait_fence(sync2.clone()).is_ok());
+        assert!(matches!(err, TransferError::RefusedBeforeIssue(_)), "{err}");
+        assert!(err.to_string().contains("belongs to device"), "{err}");
+        sync2.validate_for_device(&device_a).unwrap();
 
         // `TransferSync` plugs directly into `seismic_io::IoPlane::reserve_bus_until_fence`.
         let ddr = seismic_io::SharedBusId::HostDdr(seismic_io::NumaNodeId(0));
@@ -1631,43 +1447,34 @@ mod tests {
                 Arc::new(sync2),
             )
             .unwrap();
-        plane.poll_fence_reservations();
+        plane.poll_fence_reservations().unwrap();
         assert_eq!(plane.bus_ledger(ddr).unwrap().active_reservations, 0);
+    }
 
-        // On macOS Metal: `MTLSharedEvent` produces `DeviceAndHost` and rejects
-        // `HostOnly` CPU fences on GPU `wait_fence`.
-        #[cfg(target_os = "macos")]
-        {
-            let devices = Devices::discover(&[]).unwrap();
-            if let Ok(metal_exec) = devices.executor_of(BackendName::Metal) {
-                if let Ok(metal_dev) = devices.open(metal_exec) {
-                let OpenedKind::Metal(opened) = &metal_dev.kind else {
-                    unreachable!();
-                };
-                let ev = Arc::new(seismic_metal::SharedEvent::new(opened.service()).unwrap());
-                let metal_fence = TransferSync::from_metal_event(
-                    metal_dev.device_id(),
-                    next_queue_id(),
-                    1,
-                    Arc::clone(&ev),
-                );
-                assert_eq!(metal_fence.timeline_point().capability, FenceCapability::DeviceAndHost);
-                assert!(!metal_fence.is_reached().unwrap());
-                ev.signal(1);
-                assert!(metal_fence.is_reached().unwrap());
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn metal_accepts_shared_events_and_rejects_host_only_fences() {
+        use crate::devices::Devices;
+        use seismic_lang::registry::BackendName;
 
-                let mut mseq = NativeGraphSequence::new(&metal_dev, NativeQueue::Compute);
-                assert!(mseq.wait_fence(metal_fence).is_ok());
+        let devices = Devices::discover(&[]).unwrap();
+        let Ok(exec) = devices.executor_of(BackendName::Metal) else {
+            return;
+        };
+        let device = devices.open(exec).unwrap();
+        let OpenedKind::Metal(opened) = &device.kind else {
+            unreachable!();
+        };
+        let ev = Arc::new(seismic_metal::SharedEvent::new(opened.service()).unwrap());
+        let fence = TransferSync::from_metal_event(device.device_id(), next_queue_id(), 1, Arc::clone(&ev));
+        assert_eq!(fence.timeline_point().capability, FenceCapability::DeviceAndHost);
+        fence.validate_for_device(&device).unwrap();
+        assert!(!fence.is_reached().unwrap());
+        ev.signal(1);
+        assert!(fence.is_reached().unwrap());
 
-                // HostOnly CPU fence (even with matching device_id) is rejected on Metal!
-                let host_only = TransferSync::from_cpu_reached(metal_dev.device_id(), 77, 1);
-                assert!(
-                    mseq.wait_fence(host_only).is_err(),
-                    "Metal GPU wait_fence must reject HostOnly fence"
-                );
-            }
-            }
-        }
+        let host_only = TransferSync::from_cpu_reached(device.device_id(), 77, 1);
+        assert!(host_only.validate_for_device(&device).is_err());
     }
 
     #[test]
@@ -1923,5 +1730,96 @@ mod tests {
         bg.join().unwrap();
         assert_eq!(completed.current().unwrap(), TOTAL_FLIGHTS);
         assert_eq!(gate_sides.gate.load(), TOTAL_FLIGHTS as u32);
+    }
+
+    #[test]
+    fn wait_completed_with_timeout_honors_zero_and_finite_deadline() {
+        use std::sync::atomic::AtomicUsize;
+
+        // Zero timeout on an incomplete fence returns Ok(false) immediately.
+        let res = super::wait_completed_with_timeout(|| Ok(false), Duration::ZERO).unwrap();
+        assert!(!res);
+
+        // Finite timeout on a never-completing fence returns Ok(false) boundedly.
+        let t0 = std::time::Instant::now();
+        let res = super::wait_completed_with_timeout(|| Ok(false), Duration::from_millis(15)).unwrap();
+        let elapsed = t0.elapsed();
+        assert!(!res);
+        assert!(elapsed >= Duration::from_millis(10));
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "bounded wait must not block unboundedly (elapsed {elapsed:?})"
+        );
+
+        // Predicate that completes after a few polls returns Ok(true).
+        let polls = AtomicUsize::new(0);
+        let res = super::wait_completed_with_timeout(
+            || Ok(polls.fetch_add(1, Ordering::Relaxed) >= 2),
+            Duration::from_millis(200),
+        )
+        .unwrap();
+        assert!(res);
+        assert!(polls.load(Ordering::Relaxed) >= 3);
+
+        // The native observer preserves physical uncertainty until the public boundary.
+        let err = super::wait_completed_with_timeout(
+            || Err(ExecutionError::DeviceLost("simulated fault".into()).unfenced()),
+            Duration::from_secs(5),
+        )
+        .expect_err("fault must propagate");
+        assert!(err.is_unfenced() && err.is_device_lost());
+    }
+
+    #[test]
+    fn transfer_identifies_producer_and_refuses_unsupported_fence_before_issue() {
+        use crate::devices::Devices;
+        use crate::memory::Charges;
+
+        let catalog = Devices::discover(&[]).unwrap();
+        let cpu_id = catalog.resolve(seismic_topology::ExecutorSelector::HostCpu).unwrap();
+        let device = catalog.open(cpu_id).unwrap();
+        let charges = Charges::tally(&device);
+        let i32s = seismic_lang::registry::dense(seismic_lang::types::DType::I32);
+        let src = TensorInner::zeros(&charges, i32s, &[4]).unwrap();
+        let dst = TensorInner::zeros(&charges, i32s, &[4]).unwrap();
+        let transfer = TransferInner::new(&device).unwrap();
+        let items = [TransferItem::Run(TransferRun {
+            source: &src,
+            source_offset: 0,
+            destination: &dst,
+            destination_offset: 0,
+            bytes: 16,
+        })];
+        let (value, sync) = transfer.copy_synced(&items).unwrap();
+        assert_eq!(sync.id().producer_queue_id, transfer.producer_id.0);
+        assert_eq!(sync.timeline_point().producer, transfer.producer_id);
+
+        // CudaHostOnly is typed HostOnly by construction.
+        let host_only = TransferSync {
+            id: TransferSyncId {
+                device_id: device.device_id(),
+                producer_queue_id: 7,
+                value: 1,
+            },
+            handle: TransferSyncHandle::CudaHostOnly(Arc::new(Queue {
+                kind: TransferKind::Cpu {
+                    done: AtomicU64::new(0),
+                },
+            })),
+        };
+        assert_eq!(host_only.timeline_point().capability, FenceCapability::HostOnly);
+        assert!(!host_only.is_reached().unwrap());
+        assert!(host_only.wait_dependency(Duration::ZERO).unwrap_err().is_unfenced());
+        sync.wait_dependency(Duration::ZERO).unwrap();
+
+        // Matching device identity alone cannot make a CUDA handle usable on CPU.
+        let err = transfer
+            .copy_after(&items, &[&host_only])
+            .err()
+            .expect("unsupported handle must be refused");
+        assert!(matches!(err, TransferError::RefusedBeforeIssue(_)), "{err}");
+        assert!(err.to_string().contains("is not supported on backend"), "{err}");
+        let (next, _) = transfer.copy_after(&items, &[&sync]).unwrap();
+        assert_eq!(next, value + 1, "a refused batch must not consume a timeline value");
     }
 }

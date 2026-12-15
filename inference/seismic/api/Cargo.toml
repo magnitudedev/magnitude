@@ -5,28 +5,20 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-magnitude-ggml.workspace = true
 seismic-lang.workspace = true
 seismic-native-library.workspace = true
-seismic-memory.workspace = true
-seismic-compiler.workspace = true
 seismic-runtime.workspace = true
-seismic-collectives.workspace = true
-seismic-topology.workspace = true
-seismic-discovery.workspace = true
-seismic-measure.workspace = true
-seismic-native-cpu.workspace = true
-seismic-threads.workspace = true
 serde.workspace = true
-seismic-std.workspace = true
 sha2 = "0.10"
-self_cell = "1"
 
 [features]
-# Offline formation coverage of native implementations (`seismic::coverage`).
-coverage = ["seismic-runtime/coverage"]
+machine-line = ["seismic-runtime/machine-line"]
 # The recorded machines (`seismic::fixtures::recorded`), for other crates' tests.
-fixtures = ["seismic-topology/fixtures", "seismic-discovery/fixtures"]
+fixtures = ["seismic-runtime/fixtures"]
+coverage = ["seismic-runtime/coverage"]
+
+[dev-dependencies]
+seismic-runtime = { workspace = true, features = ["fixtures"] }
 
 [lints]
 workspace = true

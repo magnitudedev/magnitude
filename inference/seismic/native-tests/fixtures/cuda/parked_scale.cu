@@ -1,17 +1,17 @@
-// `parked_scale` (route.seismic): the kernel parks on the host's answer word,
-// read by volatile loads under system-scope fences, then scales `x` by it.
-#include <seismic/element.cuh>
-
+// Publish arrival to the host. A finite polling budget prevents a missed
+// answer from holding the device indefinitely.
 extern "C" __global__ void parked_scale(SEISMIC_KERNEL_PARAMS) {
-    const volatile int *answer = reinterpret_cast<const volatile int *>(SEISMIC_PTR(SEISMIC_BUFFER_ANSWER));
-    const float *x = reinterpret_cast<const float *>(SEISMIC_PTR(SEISMIC_BUFFER_X));
-    const auto result = SEISMIC_RESULT_0_OUT;
-    // Spins before the kernel stops waiting (see the Metal form).
+    auto answer = reinterpret_cast<const volatile int *>(SEISMIC_PTR(SEISMIC_BUFFER_ANSWER));
+    auto arrival = reinterpret_cast<volatile int *>(SEISMIC_PTR(SEISMIC_BUFFER_ARRIVAL));
+    auto x = reinterpret_cast<const volatile float *>(SEISMIC_PTR(SEISMIC_BUFFER_X));
+    auto out = reinterpret_cast<float *>(SEISMIC_PTR(SEISMIC_BUFFER_OUT));
+    __threadfence_system();
+    arrival[0] = 1;
     int seen = 0;
     for (unsigned spin = 0; spin < (1u << 24) && seen == 0; ++spin) {
-        __threadfence_system();
         seen = answer[0];
+        __threadfence_system();
     }
-    for (unsigned long long index = 0; index < SEISMIC_DIM_N; ++index)
-        result.put(index * SEISMIC_RESULT_0_STRIDE_0, x[index * SEISMIC_X_STRIDE_0] * float(seen));
+    for (unsigned long long i = 0; i < SEISMIC_DIM_N; ++i)
+        out[i] = seen != 0 ? x[i] * float(seen) : 0.0f;
 }

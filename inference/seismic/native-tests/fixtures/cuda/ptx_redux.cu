@@ -1,32 +1,23 @@
-// One warp per 32-lane row; lane 0 publishes the row's sum, minimum and
-// maximum.
-
-extern "C" __global__ void ptx_redux_s32(SEISMIC_KERNEL_PARAMS) {
-    const int *x = reinterpret_cast<const int *>(SEISMIC_PTR(SEISMIC_BUFFER_X));
-    int *result = reinterpret_cast<int *>(SEISMIC_PTR(SEISMIC_RESULT_0_BUFFER));
-    const unsigned long long row = blockIdx.x;
-    const int value = x[row * SEISMIC_X_STRIDE_0 + threadIdx.x * SEISMIC_X_STRIDE_1];
-    const int outputs[3] = {seismic_redux_add_s32(value), seismic_redux_min_s32(value),
-                            seismic_redux_max_s32(value)};
+// One warp reduces each input row. Only lane zero publishes the three results.
+template<class T>
+__device__ void reduce_row(const T *x, T *out) {
+    const T v = x[blockIdx.x * 32 + threadIdx.x];
+    const T sum = __reduce_add_sync(0xffffffff, v);
+    const T lo = __reduce_min_sync(0xffffffff, v);
+    const T hi = __reduce_max_sync(0xffffffff, v);
     if (threadIdx.x == 0) {
-        for (unsigned column = 0; column < 3; ++column) {
-            result[row * SEISMIC_RESULT_0_STRIDE_0 + column * SEISMIC_RESULT_0_STRIDE_1] =
-                outputs[column];
-        }
+        out[blockIdx.x * 3] = sum;
+        out[blockIdx.x * 3 + 1] = lo;
+        out[blockIdx.x * 3 + 2] = hi;
     }
 }
 
+extern "C" __global__ void ptx_redux_s32(SEISMIC_KERNEL_PARAMS) {
+    reduce_row(reinterpret_cast<const int *>(SEISMIC_PTR(SEISMIC_BUFFER_X)),
+               reinterpret_cast<int *>(SEISMIC_PTR(SEISMIC_RESULT_0_BUFFER)));
+}
+
 extern "C" __global__ void ptx_redux_u32(SEISMIC_KERNEL_PARAMS) {
-    const unsigned *x = reinterpret_cast<const unsigned *>(SEISMIC_PTR(SEISMIC_BUFFER_X));
-    unsigned *result = reinterpret_cast<unsigned *>(SEISMIC_PTR(SEISMIC_RESULT_0_BUFFER));
-    const unsigned long long row = blockIdx.x;
-    const unsigned value = x[row * SEISMIC_X_STRIDE_0 + threadIdx.x * SEISMIC_X_STRIDE_1];
-    const unsigned outputs[3] = {seismic_redux_add_u32(value), seismic_redux_min_u32(value),
-                                 seismic_redux_max_u32(value)};
-    if (threadIdx.x == 0) {
-        for (unsigned column = 0; column < 3; ++column) {
-            result[row * SEISMIC_RESULT_0_STRIDE_0 + column * SEISMIC_RESULT_0_STRIDE_1] =
-                outputs[column];
-        }
-    }
+    reduce_row(reinterpret_cast<const unsigned *>(SEISMIC_PTR(SEISMIC_BUFFER_X)),
+               reinterpret_cast<unsigned *>(SEISMIC_PTR(SEISMIC_RESULT_0_BUFFER)));
 }

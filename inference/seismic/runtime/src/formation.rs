@@ -40,8 +40,11 @@
 //! its reason, and its entries are compiled with the rest and stored again;
 //! no load fails a formation.
 
+#[cfg(feature = "coverage")]
+pub mod coverage;
+
 use crate::artifacts::{ArtifactKey, ArtifactStore, Claim, ProgramStore, Stores};
-use crate::native::Linear;
+
 use seismic_native_target::workers::Workers;
 use seismic_native_target::{
     Artifact, Compile, Formed, NativeCompilationError, ProgramEntry, ProgramSource, Programs, Toolchain,
@@ -77,7 +80,8 @@ impl std::iter::Sum for FormedPrograms {
     }
 }
 
-/// What forming a program does, known before it is formed.
+#[cfg(test)]
+/// Expected cache behavior of a formation in the cache tests.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum FormationClass {
     /// No compiler of the toolchain's runs: compiles live on the device
@@ -89,20 +93,32 @@ pub(crate) enum FormationClass {
     Compiled,
 }
 
-/// `call` on a thread of the former's ([`seismic_threads::run`]) while the
+/// `call` on a thread with [`seismic_threads::STACK_BYTES`] of stack while the
 /// caller waits. A call hands its program to the platform's compiler (NVRTC,
 /// or a Vulkan or Metal driver's shader compiler), whose recursion depth
 /// follows the program and the driver, neither of which the caller chose,
-/// so no toolchain call runs on its caller's stack, whoever started that
-/// thread. A thread is started for each call, which costs microseconds
-/// beside a compile or a platform load, and the callers that wait bound how
-/// many run at once.
+/// so no toolchain call runs on an arbitrarily-sized caller stack. When the
+/// caller is already a `seismic-worker` (or `seismic-compile`) thread — which
+/// `seismic_threads` already spawned with [`seismic_threads::STACK_BYTES`] —
+/// run `call` directly without spawning a nested OS thread.
 fn on_compiler_stack<R: Send>(call: impl FnOnce() -> R + Send) -> R {
-    seismic_threads::run(COMPILER_THREAD, call)
+    if matches!(
+        std::thread::current().name(),
+        Some(WORKER_THREAD | COMPILER_THREAD)
+    ) {
+        call()
+    } else {
+        seismic_threads::run(COMPILER_THREAD, call)
+    }
 }
 
-/// The name of every thread a toolchain call runs on.
+/// The name of every thread a toolchain call spawns when its caller is not
+/// already on a `seismic-worker` or compiler stack.
 const COMPILER_THREAD: &str = "seismic-compile";
+
+/// The name of worker pool threads (`seismic_native_target::workers`), which
+/// already carry [`seismic_threads::STACK_BYTES`].
+const WORKER_THREAD: &str = "seismic-worker";
 
 pub(crate) struct ProgramFormer<T: Toolchain> {
     /// Shared with the stores its compiles leave ([`ProgramFormer::compile_stored`]).
@@ -130,10 +146,6 @@ pub(crate) struct ProgramFormer<T: Toolchain> {
     compiles: std::sync::atomic::AtomicU64,
     /// The stored artifacts that did not load ([`FormedPrograms::load_misses`]).
     load_misses: std::sync::atomic::AtomicU64,
-    /// What this toolchain's compiles have taken in this process, each with
-    /// the entries it formed: what a compile of a source not yet compiled
-    /// here is priced by.
-    compiled: Mutex<Linear>,
     /// The threads its owner lent for work off the calling thread
     /// ([`ProgramFormer::staff`]); without them every source is formed in
     /// turn on the thread that asks.
@@ -149,7 +161,7 @@ impl<T: Toolchain> Drop for ProgramFormer<T> {
 }
 
 /// What a former read the store to keep ([`ProgramFormer::stored`]), by the
-/// key of an entry ([`ProgramFormer::entry_key`]), with the stores of that
+/// key of an entry ([`entry_key`]), with the stores of that
 /// entry ended when it was read ([`ProgramStore::stored`]).
 type Stored = HashMap<ArtifactKey, (Option<Pointer>, u64)>;
 
@@ -164,32 +176,48 @@ struct Pointer {
 }
 
 impl Pointer {
-    /// The pointer to the artifact `bytes` of a compile of the text keyed
-    /// `key` with the entry list `list`. The artifact's key names its bytes
-    /// too, so every compile is stored as a file of its own that no other
-    /// compile writes: processes compiling the same entries at once each
-    /// write their own artifact and then their pointers, and whichever
-    /// pointer is read names a whole artifact its digest matches.
-    fn of(key: &ArtifactKey, list: &str, bytes: &[u8]) -> Self {
-        let digest = ArtifactKey::of(&[bytes]);
-        let artifact = ArtifactKey::of(&[
-            b"artifact",
+    fn address(key: &ArtifactKey, list: &str, digest: &ArtifactKey) -> ArtifactKey {
+        ArtifactKey::of(&[
+            b"artifact-v2",
             key.as_str().as_bytes(),
             list.as_bytes(),
             digest.as_str().as_bytes(),
-        ]);
-        Self { artifact, digest }
+        ])
     }
 
-    /// The pointer as stored: the artifact's key and its digest.
-    fn text(&self) -> String {
-        format!("{} {}", self.artifact.as_str(), self.digest.as_str())
+    /// Publish the complete producer record only after its bytes are present.
+    /// Each entry can locate its parent independently after a partial eviction.
+    fn publish(
+        store: &ProgramStore,
+        namespace: &str,
+        key: &ArtifactKey,
+        entries: &[ProgramEntry],
+        slots: &[ArtifactKey],
+        bytes: &[u8],
+    ) {
+        let list = listed(entries);
+        let digest = ArtifactKey::of(&[bytes]);
+        let artifact = Self::address(key, &list, &digest);
+        store.put(namespace, &artifact, bytes);
+        let text = format!("{} {} {list}", artifact.as_str(), digest.as_str());
+        for slot in slots {
+            store.put(namespace, slot, text.as_bytes());
+        }
     }
 
-    /// The pointer [`Pointer::text`] wrote; none for any other text.
-    fn parse(text: &str) -> Option<Self> {
-        let (artifact, digest) = text.split_once(' ')?;
-        Some(Self { artifact: ArtifactKey::parse(artifact)?, digest: ArtifactKey::parse(digest)? })
+    /// Reconstruct the content address from the requested producer and the
+    /// entire original entry table, even for a load of just one member.
+    fn parse(key: &ArtifactKey, entry: &ProgramEntry, bytes: &[u8]) -> Option<Self> {
+        let text = std::str::from_utf8(bytes).ok()?;
+        let (artifact, rest) = text.split_once(' ')?;
+        let (digest, list) = rest.split_once(' ')?;
+        let artifact = ArtifactKey::parse(artifact)?;
+        let digest = ArtifactKey::parse(digest)?;
+        if Self::address(key, list, &digest) != artifact {
+            return None;
+        }
+        let entries: Vec<ProgramEntry> = serde_json::from_str(list).ok()?;
+        entries.contains(entry).then_some(Self { artifact, digest })
     }
 
     /// Whether `bytes` are the artifact's bytes as they were stored.
@@ -198,12 +226,7 @@ impl Pointer {
     }
 }
 
-/// A source as the former reads it: with the key of its text. Keying
-/// hashes the whole text, and a source tuning prices is asked about again
-/// at every price, so it is keyed once
-/// ([`ProgramFormer::keyed`]); a hash of every rendered source at every
-/// price took 0.17 s of each of the allocator's passes (a GB10 load,
-/// 2026-10-12).
+#[cfg(test)]
 #[derive(Clone)]
 pub(crate) struct Keyed {
     source: ProgramSource,
@@ -223,14 +246,29 @@ fn entry_symbols(entries: &[ProgramEntry]) -> String {
         .join(", ")
 }
 
-/// One line naming an entry list: its entries, tab-separated, each with
-/// its group size and constants.
+/// Struct fields, vector order and optional group size all participate.
 fn listed(entries: &[ProgramEntry]) -> String {
-    entries
-        .iter()
-        .map(|entry| format!("{}|{:?}|{:?}", entry.symbol, entry.group_size, entry.constants))
-        .collect::<Vec<_>>()
-        .join("\t")
+    serde_json::to_string(entries).expect("native entry tables serialize")
+}
+
+pub(crate) fn entry_key(key: &ArtifactKey, entry: &ProgramEntry) -> ArtifactKey {
+    ArtifactKey::of(&[b"entry-v2", key.as_str().as_bytes(), listed(std::slice::from_ref(entry)).as_bytes()])
+}
+
+/// A CPU shared library has one native symbol per compile. Verify its
+/// producer and contents before passing the bytes to the platform loader.
+pub(crate) fn stored_binary(
+    store: &ProgramStore, namespace: &str, key: &ArtifactKey, entry: &ProgramEntry,
+) -> Option<Vec<u8>> {
+    let pointer = Pointer::parse(key, entry, &store.get(namespace, &entry_key(key, entry))?)?;
+    let bytes = store.get(namespace, &pointer.artifact)?;
+    pointer.holds(&bytes).then_some(bytes)
+}
+
+pub(crate) fn store_binary(
+    store: &ProgramStore, namespace: &str, key: &ArtifactKey, entry: &ProgramEntry, bytes: &[u8],
+) {
+    Pointer::publish(store, namespace, key, std::slice::from_ref(entry), &[entry_key(key, entry)], bytes);
 }
 
 impl<T: Toolchain> ProgramFormer<T> {
@@ -245,7 +283,6 @@ impl<T: Toolchain> ProgramFormer<T> {
             stores: Arc::default(),
             compiles: std::sync::atomic::AtomicU64::new(0),
             load_misses: std::sync::atomic::AtomicU64::new(0),
-            compiled: Mutex::new(Linear::default()),
             workers: Mutex::new(None),
         }
     }
@@ -278,14 +315,6 @@ impl<T: Toolchain> ProgramFormer<T> {
             .clone()
     }
 
-    /// What this toolchain's compiles have taken, by the entries formed.
-    pub(crate) fn compiled(&self) -> Linear {
-        *self
-            .compiled
-            .lock()
-            .expect("compile observation lock is never poisoned")
-    }
-
     /// The compiles the toolchain has formed for this device, and the time
     /// its calls took.
     pub(crate) fn programs_formed(&self) -> FormedPrograms {
@@ -312,17 +341,6 @@ impl<T: Toolchain> ProgramFormer<T> {
             identity.stored.as_bytes(),
             &T::Artifact::ENCODING.to_le_bytes(),
             source.text.as_bytes(),
-        ])
-    }
-
-    /// Where the store keeps which artifact holds `entry` of the text keyed
-    /// `key`: each entry is kept apart, so any set of entries a request
-    /// names is served from the artifacts that hold them.
-    fn entry_key(key: &ArtifactKey, entry: &ProgramEntry) -> ArtifactKey {
-        ArtifactKey::of(&[
-            b"entry",
-            key.as_str().as_bytes(),
-            listed(std::slice::from_ref(entry)).as_bytes(),
         ])
     }
 
@@ -361,7 +379,7 @@ impl<T: Toolchain> ProgramFormer<T> {
     /// parse (damaged), which is reported and which the compile rewrites:
     /// the store is a cache.
     fn kept(&self, key: &ArtifactKey, entry: &ProgramEntry) -> Option<Pointer> {
-        let entry_key = Self::entry_key(key, entry);
+        let entry_key = entry_key(key, entry);
         let stores = self.store.stored(&entry_key);
         if let Some((kept, read)) = self.stored().get(&entry_key) {
             if *read == stores {
@@ -372,9 +390,9 @@ impl<T: Toolchain> ProgramFormer<T> {
         let namespace = self.toolchain.identity().namespace;
         let kept = (|| {
             let named = store.get(namespace, &entry_key)?;
-            let Some(kept) = std::str::from_utf8(&named).ok().and_then(Pointer::parse) else {
+            let Some(kept) = Pointer::parse(key, entry, &named) else {
                 let pointer = entry_key.as_str();
-                tracing::warn!("artifact store: the stored pointer {namespace}/{pointer} does not parse; it is compiled again");
+                tracing::warn!("artifact store: the stored pointer {namespace}/{pointer} does not verify for this producer and entry; it is compiled again");
                 return None;
             };
             store.contains(namespace, &kept.artifact).then_some(kept)
@@ -389,7 +407,7 @@ impl<T: Toolchain> ProgramFormer<T> {
     fn forget(&self, key: &ArtifactKey, entries: &[ProgramEntry]) {
         let mut stored = self.stored();
         for entry in entries {
-            stored.remove(&Self::entry_key(key, entry));
+            stored.remove(&entry_key(key, entry));
         }
     }
 
@@ -400,6 +418,7 @@ impl<T: Toolchain> ProgramFormer<T> {
     }
 
     /// `source` as the former reads it ([`Keyed`]).
+    #[cfg(test)]
     pub(crate) fn keyed(&self, source: ProgramSource) -> Keyed {
         Keyed {
             key: self.key(&source),
@@ -412,6 +431,7 @@ impl<T: Toolchain> ProgramFormer<T> {
     /// compile forms (the sources compile at once, so the call takes what
     /// its largest compile does). It reads the device's live compiles and
     /// the store and forms nothing.
+    #[cfg(test)]
     pub(crate) fn class(&self, sources: &[Keyed]) -> (FormationClass, usize) {
         let entries = sources
             .iter()
@@ -430,12 +450,13 @@ impl<T: Toolchain> ProgramFormer<T> {
     /// flight is read before the store: a store that ends between the two
     /// has counted its end, so the store's read sees what it stored, where
     /// the other order could miss both.
+    #[cfg(test)]
     fn compiling(&self, keyed: &Keyed) -> usize {
         let (_, missing) = self.held(&keyed.key, &keyed.source.entries);
         missing
             .iter()
             .filter(|entry| {
-                !self.store.in_flight(&Self::entry_key(&keyed.key, entry)) && self.kept(&keyed.key, entry).is_none()
+                !self.store.in_flight(&entry_key(&keyed.key, entry)) && self.kept(&keyed.key, entry).is_none()
             })
             .count()
     }
@@ -475,16 +496,18 @@ impl<T: Toolchain> ProgramFormer<T> {
         let key = self.key(source);
         let (mut compiles, missing) = self.held(&key, &source.entries);
         if missing.is_empty() {
+            crate::host_trace::event("native_program", "live", || entry_symbols(&source.entries));
             return Ok(Formed::new(key, compiles));
         }
         let began = std::time::Instant::now();
         let namespace = self.toolchain.identity().namespace;
-        let claimed = missing.iter().map(|entry| Self::entry_key(&key, entry)).collect::<Vec<_>>();
+        let claimed = missing.iter().map(|entry| entry_key(&key, entry)).collect::<Vec<_>>();
         let claim = self.store.claim(&claimed);
         // What a thread of this device formed while the claim waited.
         let (formed_beside, missing) = self.held(&key, &missing);
         compiles.extend(formed_beside);
         if missing.is_empty() {
+            crate::host_trace::event("native_program", "live", || entry_symbols(&source.entries));
             return Ok(Formed::new(key, compiles));
         }
         // What another former formed is read once it is stored.
@@ -532,12 +555,16 @@ impl<T: Toolchain> ProgramFormer<T> {
                 );
             }
             match loaded {
-                Ok(program) => formed.push(Compile::new(entries, program)),
+                Ok(program) => {
+                    crate::host_trace::event("native_program", "loaded", || format!("{namespace}: {}", entry_symbols(&entries)));
+                    formed.push(Compile::new(entries, program));
+                }
                 // The toolchain declined the artifact: its entries are
                 // compiled with the rest, and stored again.
                 Err(declined) => {
                     self.load_misses
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    crate::host_trace::event("native_program", "declined", || format!("{namespace}: {declined}"));
                     let kept = kept.artifact.as_str();
                     tracing::warn!("artifact store: the stored artifact {namespace}/{kept} does not load ({declined}); it is compiled again");
                     self.forget(&key, &entries);
@@ -616,7 +643,12 @@ impl<T: Toolchain> ProgramFormer<T> {
             entries: entries.to_vec(),
         };
         let began = std::time::Instant::now();
-        let (pending, program) = on_compiler_stack(|| self.toolchain.compile(&compiling))?;
+        crate::host_trace::event("native_program", "compile", || format!("no usable artifact for {}: {}",
+            self.toolchain.identity().namespace, entry_symbols(entries)));
+        let (pending, program) = on_compiler_stack(|| {
+            let _compile = crate::host_trace::phase(crate::host_trace::Phase::Compile);
+            self.toolchain.compile(&compiling)
+        })?;
         let took = began.elapsed();
         let namespace = self.toolchain.identity().namespace;
         if took >= SLOW_FORMATION {
@@ -628,25 +660,16 @@ impl<T: Toolchain> ProgramFormer<T> {
         }
         self.compiles
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.compiled
-            .lock()
-            .expect("compile observation lock is never poisoned")
-            .observe(entries.len(), took.as_secs_f64());
-        let (key, list) = (key.clone(), listed(entries));
-        let entry_keys = entries.iter().map(|entry| Self::entry_key(&key, entry)).collect::<Vec<_>>();
+        let key = key.clone();
+        let entry_keys = entries.iter().map(|entry| entry_key(&key, entry)).collect::<Vec<_>>();
         let (toolchain, store, storing) = (self.toolchain.clone(), self.store.clone(), entry_keys.clone());
         claim.store(&storing, &self.stores, move || match toolchain.artifact(pending) {
             Ok(artifact) => {
-                let pointer = Pointer::of(&key, &list, &artifact);
-                store.put(namespace, &pointer.artifact, &artifact);
-                let text = pointer.text();
-                for entry_key in &entry_keys {
-                    store.put(namespace, entry_key, text.as_bytes());
-                }
+                Pointer::publish(&store, namespace, &key, &compiling.entries, &entry_keys, &artifact);
             }
             Err(error) => tracing::warn!(
-                "artifact store: the artifact of {namespace}/{} ({list}) is not made: {error}; a later process compiles it again",
-                key.as_str()
+                "artifact store: the artifact of {namespace}/{} ({}) is not made: {error}; a later process compiles it again",
+                key.as_str(), listed(&compiling.entries)
             ),
         });
         Ok(program)
@@ -681,8 +704,8 @@ mod tests {
         /// Where the store holds the artifact that `entry` of the text
         /// keyed `key` was stored in, as its pointer names it.
         fn artifact(&self, key: &ArtifactKey, entry: &ProgramEntry) -> (String, ArtifactKey) {
-            let named = self.entries()[&(String::from("echo"), ProgramFormer::<Echo>::entry_key(key, entry))].clone();
-            let pointer = std::str::from_utf8(&named).ok().and_then(Pointer::parse).expect("the entry's pointer");
+            let named = self.entries()[&(String::from("echo"), entry_key(key, entry))].clone();
+            let pointer = Pointer::parse(key, entry, &named).expect("the entry's pointer");
             (String::from("echo"), pointer.artifact)
         }
     }
@@ -918,6 +941,58 @@ mod tests {
         assert_eq!(threads, [Some(COMPILER_THREAD.to_owned())]);
     }
 
+    /// Worker pool threads (`seismic-worker`) already carry `STACK_BYTES`, so
+    /// `on_compiler_stack` runs `compile` and `load` directly on the worker
+    /// without spawning a nested `seismic-compile` OS thread.
+    #[test]
+    fn worker_threads_run_toolchain_calls_without_nested_compiler_thread() {
+        let store = Arc::new(Held::default());
+        let workers = Arc::new(Workers::new(2));
+        let first = former(Some(store.clone()));
+        first.staff(Some(workers.clone()));
+        // Pass >= 2 sources so `ProgramFormer::form` dispatches via `workers`.
+        first
+            .form(&[source("a", &["ka"]), source("b", &["kb"])])
+            .unwrap();
+        assert_eq!(compiles(&first), 2);
+        // `workers.each` runs work across `seismic-worker` threads and the
+        // calling thread: worker-thread calls must execute directly on
+        // `seismic-worker` (zero nested `seismic-compile` spawn), while calls
+        // on the non-worker test thread still isolate onto `seismic-compile`.
+        let threads = first.toolchain().threads.lock().unwrap().clone();
+        assert_eq!(threads.len(), 2);
+        assert!(
+            threads.contains(&Some(WORKER_THREAD.to_owned())),
+            "expected at least one compile to run directly on {WORKER_THREAD}, got {threads:?}"
+        );
+        assert!(
+            threads
+                .iter()
+                .all(|t| matches!(t.as_deref(), Some(WORKER_THREAD | COMPILER_THREAD))),
+            "unexpected compile thread names: {threads:?}"
+        );
+        drop(first);
+
+        let second = former(Some(store));
+        second.staff(Some(workers));
+        second
+            .form(&[source("a", &["ka"]), source("b", &["kb"])])
+            .unwrap();
+        assert_eq!(compiles(&second), 0);
+        let threads = second.toolchain().threads.lock().unwrap().clone();
+        assert_eq!(threads.len(), 2);
+        assert!(
+            threads.contains(&Some(WORKER_THREAD.to_owned())),
+            "expected at least one load to run directly on {WORKER_THREAD}, got {threads:?}"
+        );
+        assert!(
+            threads
+                .iter()
+                .all(|t| matches!(t.as_deref(), Some(WORKER_THREAD | COMPILER_THREAD))),
+            "unexpected load thread names: {threads:?}"
+        );
+    }
+
     /// A rebuild of the backend's formation code, with the material the
     /// same, misses every program the store keeps and compiles it again;
     /// a former of the build that stored them loads them. That the tuning
@@ -1075,11 +1150,11 @@ mod tests {
         let launch = source("launch", &["k<8>"]);
         let gate = Arc::new(std::sync::Barrier::new(2));
         let racing = [process(0, Some(gate.clone())), process(1, Some(gate))];
-        let entry = ProgramFormer::<Echo>::entry_key(&racing[0].key(&launch), &launch.entries[0]);
+        let entry = entry_key(&racing[0].key(&launch), &launch.entries[0]);
         let reader = directory();
         // The pointer `bytes` and the artifact it names, whole.
         let whole = |bytes: &[u8]| {
-            let pointer = std::str::from_utf8(bytes).ok().and_then(Pointer::parse).expect("a pointer read is whole");
+            let pointer = Pointer::parse(&racing[0].key(&launch), &launch.entries[0], bytes).expect("a pointer read is whole");
             let artifact = reader.get("echo", &pointer.artifact).expect("a pointer read names an artifact stored before it");
             assert!(pointer.holds(&artifact), "a pointer read names the artifact's bytes");
         };
@@ -1177,6 +1252,76 @@ mod tests {
         assert_eq!(compiles(&serving), 0, "the compile stored the missed entries again");
     }
 
+    #[test]
+    fn stored_parent_and_complete_compiled_table_authorize_each_load() {
+        let bytes = Arc::new(Held::default());
+        let store = Arc::new(ProgramStore::new(bytes.clone()));
+        let cold = former_on(&store);
+        let mut original = source("source A", &["shared", "sibling"]);
+        original.entries[0].constants = vec![3, 5];
+        original.entries[0].group_size = Some([16, 2, 1]);
+        cold.form(&[original.clone()]).unwrap();
+        settled(&cold);
+        let key = cold.key(&original);
+        let requested = &original.entries[0];
+        let slot = entry_key(&key, requested);
+        let record = store.get("echo", &slot).unwrap();
+        let parent = Pointer::parse(&key, requested, &record).unwrap();
+        let subset = ProgramSource { text: original.text.clone(), entries: vec![requested.clone()] };
+        let warm = former_on(&store);
+        warm.form(&[subset.clone()]).unwrap();
+        assert_eq!(compiles(&warm), 0, "a genuine subset loads its parent");
+
+        // A valid blob and symbol do not authorize another producer, entry
+        // contract, or an edited list of siblings in the same compile.
+        for axis in ["text", "build", "material", "symbol", "group", "constant", "order", "omission", "duplicate"] {
+            let mut ask = subset.clone();
+            let mut table = original.entries.clone();
+            let mut material = "echo 1";
+            let mut build = "build 1";
+            match axis {
+                "text" => ask.text.push('!'),
+                "build" => build = "build 2",
+                "material" => material = "echo 2",
+                "symbol" => ask.entries[0].symbol = "other".into(),
+                "group" => ask.entries[0].group_size = Some([8, 4, 1]),
+                "constant" => ask.entries[0].constants.reverse(),
+                "order" => table.reverse(),
+                "omission" => table.truncate(1),
+                "duplicate" => table.push(table[1].clone()),
+                _ => unreachable!(),
+            }
+            let reader = former_of(store.clone(), false, material, build);
+            let target = entry_key(&reader.key(&ask), &ask.entries[0]);
+            let forged = format!("{} {} {}", parent.artifact.as_str(), parent.digest.as_str(), listed(&table));
+            store.put("echo", &target, forged.as_bytes());
+            reader.form(&[ask.clone()]).unwrap();
+            assert_eq!(compiles(&reader), 1, "{axis}");
+            assert_eq!(reader.programs_formed().load_misses, 0, "no driver call on invalid {axis}");
+            settled(&reader);
+            let reuse = former_of(store.clone(), false, material, build);
+            reuse.form(&[ask]).unwrap();
+            assert_eq!(compiles(&reuse), 0, "repaired {axis}");
+        }
+    }
+
+    #[test]
+    fn cpu_binary_rejects_cross_producer_and_damaged_payloads_before_loading() {
+        let store = ProgramStore::new(Arc::new(Held::default()));
+        let a = ArtifactKey::of(&[b"A"]);
+        let b = ArtifactKey::of(&[b"B"]);
+        let symbol = ProgramEntry::named("shared");
+        store_binary(&store, "cpu", &a, &symbol, b"payload A");
+        let read = |key| stored_binary(&store, "cpu", key, &symbol);
+        assert_eq!(read(&a).as_deref(), Some(b"payload A".as_slice()));
+        let record = store.get("cpu", &entry_key(&a, &symbol)).unwrap();
+        store.put("cpu", &entry_key(&b, &symbol), &record);
+        assert_eq!(read(&b), None);
+        let parent = Pointer::parse(&a, &symbol, &record).unwrap();
+        store.put("cpu", &parent.artifact, b"payload B");
+        assert_eq!(read(&a), None);
+    }
+
     /// A damaged entry pointer is a miss: the entry compiles again, and
     /// the compile rewrites the pointer, which a later former then follows.
     #[test]
@@ -1188,7 +1333,7 @@ mod tests {
         settled(&first);
         let pointer = (
             String::from("echo"),
-            ProgramFormer::<Echo>::entry_key(&first.key(&narrow), &narrow.entries[0]),
+            entry_key(&first.key(&narrow), &narrow.entries[0]),
         );
         store.entries().insert(pointer.clone(), b"not a key".to_vec());
         let damaged = former(Some(store.clone()));
@@ -1197,7 +1342,7 @@ mod tests {
         assert_eq!(compiles(&damaged), 1);
         settled(&damaged);
         let rewritten = store.entries()[&pointer].clone();
-        let parsed = std::str::from_utf8(&rewritten).ok().and_then(Pointer::parse);
+        let parsed = Pointer::parse(&first.key(&narrow), &narrow.entries[0], &rewritten);
         assert!(parsed.is_some(), "the compile rewrote the pointer");
         let after = former(Some(store));
         assert_eq!(class(&after, &[narrow]), (FormationClass::Kept, 0));
@@ -1217,7 +1362,7 @@ mod tests {
         assert_eq!(compiles(&first), 1);
         // What the toolchain's compiles took is observed with what they
         // formed.
-        assert!(first.compiled().price(2).is_some());
+        assert_eq!(first.programs_formed().compiles, 1);
         // Live on the device, and kept by the store once dropped.
         assert_eq!(class(&first, &[wide.clone()]), (Kept, 0));
         // A wider request compiles only what is not live.

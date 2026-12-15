@@ -5,15 +5,20 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+seismic-codegen.workspace = true
 seismic-cuda.workspace = true
+seismic-lang.workspace = true
 seismic-measure.workspace = true
 seismic-topology.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 
+[features]
+fixtures = []
+
 [dev-dependencies]
-seismic-lang.workspace = true
+seismic-memory.workspace = true
 seismic-topology = { workspace = true, features = ["fixtures"] }
 
 [lints]

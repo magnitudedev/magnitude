@@ -1,38 +1,77 @@
-//! The public Seismic API (spec §14): devices, tensors, prepared kernels,
-//! runtime-discovered functions, and the helpers generated bindings compose.
-//! This crate re-exports and
-//! composes; it contains no second implementation.
-//!
-//! Consumers import only this crate and `seismic-build`. Nothing here
-//! exposes `PlanSpace`, `FrozenPlan`, `ExecutableVariant`, target domains,
-//! solver decisions, raw backend buffers, binding indices, or manual arena
-//! allocation (§14.6).
-//!
-//! W9-B owns device/tensor internals, W9-C owns invocation, W9-A owns the
-//! generated-code contract. Dynamic callers use [`dynamic`] without implementing
-//! the unsafe generated entry contract.
+//! Seismic devices, tensors and programs. Generated Rust bindings implement
+//! [`kernel::KernelEntry`]. Runtime-discovered modules use [`dynamic`].
 
-pub use seismic_compiler::errors::{
-    CheckedBundleError, ExecutionError, InvocationError, PreparationError, RefusalReading,
-    TargetError,
+pub use seismic_runtime::api::{
+    ExecutionError, RefusalReading, TargetError, LaunchProgram, ProgramStatistic, StatisticValue,
 };
-pub use seismic_compiler::feedback::{
-    EvaluationMethod, FeedbackOptions, FeedbackReport, InvocationRange, InvocationScope,
-    PreparationOptions,
+pub use kernel::{DeviceSpec, FixedExactKernel};
+pub use seismic_runtime::{
+    CalibrationFailure, CalibrationRecord, DevicePhysics, DialectVersionFloor,
+    MatrixLayoutTransparency,
 };
-pub use seismic_lang::checked::{
-    CmpOp, Encoded as LaunchEncoding, NativeCondition, NativeImplementation,
-    NativeLaunch, NativeNatExpr, NativeParameter, NativeScratch, NativeSpecialization,
-    NativeSpecializationError, DeviceBound, OnDevice, RecordPort,
+pub use seismic_runtime::floor;
+pub use seismic_runtime::host_trace;
+pub use seismic_runtime::hardware_profile::HardwareProfile;
+#[cfg(feature = "machine-line")]
+pub use seismic_runtime::hardware_profile::{HARDWARE_PROBE_REV, line};
+pub use seismic_runtime::probes::NAMESPACE as PROBES_NAMESPACE;
+pub use seismic_lang::precision::{
+    CandidateCost, CandidateMenu, CandidateSummary, CandidateToken, DeclaredProvenance,
+    EmpiricalErrorObservation, FidelityMargin, Finite, Limit, MeasuredErrorSummary,
+    ObservableTarget, PrecisionBound, PrecisionContract, PrecisionPolicy, SelectionConstraints,
+    SpecialPolicy, Tolerance,
 };
-pub use seismic_lang::precision::{Finite, Limit, PrecisionPolicy, SpecialPolicy, Tolerance};
-pub use seismic_native_cpu::repack::ScaledCodeRows;
-pub use seismic_runtime::native::graph::DagNode;
+pub use cpu::repack::ScaledCodeRows;
+pub use seismic_runtime::compile_cache::SEISMIC_COMPILER_BUILD_ID;
 pub use seismic_runtime::{BatchOpKind, DeviceLocalHeadroom, DirectExternalOp, HostTierHeadroom};
 /// Numerical comparison helpers used by validation frontends, and the one
 /// selector of the backends a test runs on.
 pub mod testing {
-    pub use seismic_compiler::numerics::{compare_element, ElementComparison};
+    /// One calibrated ledger-bound device with private stores and a run-local
+    /// record. No numerical-only qualification or serving cache is reused.
+    #[cfg(feature = "machine-line")]
+    pub fn discover_for_step_experiment(
+        paths: &[std::path::PathBuf],
+    ) -> Result<super::Devices, super::DiscoveryError> {
+        seismic_runtime::devices::Devices::discover_for_step_experiment(paths)
+            .map(|inner| super::Devices { inner })
+    }
+
+    /// Resolve the exact call and inspect the qualification image against
+    /// the supplied target. The host owns the actual fixture tensors.
+    #[cfg(feature = "fixtures")]
+    pub fn verify_qualification_bind<E: crate::kernel::DirectEntry>(
+        host: &crate::Device,
+        target: &crate::DeviceSpec,
+        spec: &E::Spec,
+        regime: crate::kernel::RowRegime,
+        args: &crate::kernel::DispatchEncoder<'_>,
+        history_tokens: Option<&crate::measure::pricing::ObservedHistory>,
+        scan_visits: Option<&crate::measure::pricing::RecurrentScanVisits>,
+        fixed_exact: bool,
+    ) -> Result<(), String> {
+        let precision = E::spec_precision(spec);
+        let bindings = host.resolve_entry_bindings(
+            E::SOURCE_MODULE, E::ENTRY_NAME, &E::encode_spec(spec), precision, args,
+        ).map_err(|e| e.to_string())?;
+        crate::fixtures::verify_qualification_bind(
+            host.inner(), target, E::SOURCE_MODULE, E::ENTRY_NAME, &bindings,
+            precision, regime, args.as_runtime(), history_tokens, scan_visits, fixed_exact,
+        )
+    }
+
+
+    /// The logits harness and numerical fixtures form and record evidence
+    /// only within this invocation. Serving cannot construct this catalog.
+    #[cfg(any(feature = "machine-line", feature = "fixtures"))]
+    pub fn discover_for_numerical_qualification(
+        paths: &[std::path::PathBuf],
+    ) -> Result<super::Devices, super::DiscoveryError> {
+        seismic_runtime::devices::Devices::discover_for_numerical_qualification(paths)
+            .map(|inner| super::Devices { inner })
+    }
+
+    pub use seismic_runtime::observation::{compare_element, ElementComparison};
     use super::{Availability, BackendName, DeviceTopology, Executor};
 
     /// The backend the test runner requests
@@ -51,11 +90,20 @@ pub mod testing {
         TEST_SETUP_UNCHECKED as SETUP_UNCHECKED,
     };
 
+    /// Open a numerical test session with its own ledger and no timing authority.
+    #[cfg(feature = "fixtures")]
+    pub fn open_numerical_fixture(
+        devices: &super::Devices,
+        id: super::ExecutorId,
+    ) -> Result<super::Device, super::OpenError> {
+        devices.inner.open_numerical_fixture(id).map(|inner| super::Device { inner })
+    }
+
     /// Open executor `id` of `devices` with `options` as a device of its
     /// own, charging `stores`, shared with no other open: a test's, beside
     /// other tests in one process, reads and bounds what its own stores
     /// count ([`super::memory::Tally`]).
-    #[cfg(feature = "fixtures")]
+    #[cfg(any(test, feature = "fixtures"))]
     pub fn open_own(
         devices: &super::Devices,
         id: super::ExecutorId,
@@ -66,7 +114,7 @@ pub mod testing {
     }
 
     /// [`open_own`] of the first executor of `backend`.
-    #[cfg(feature = "fixtures")]
+    #[cfg(any(test, feature = "fixtures"))]
     pub fn open_backend_own(
         devices: &super::Devices,
         backend: BackendName,
@@ -80,7 +128,7 @@ pub mod testing {
     /// own ([`open_own`]) over unbounded tallies of its stores
     /// ([`super::Devices::tallies`]): the device, and its device store's
     /// tally, which a test reads and bounds.
-    #[cfg(feature = "fixtures")]
+    #[cfg(any(test, feature = "fixtures"))]
     pub fn open_tallied(
         devices: &super::Devices,
         id: super::ExecutorId,
@@ -95,7 +143,7 @@ pub mod testing {
     }
 
     /// [`open_tallied`] of the first executor of `backend`.
-    #[cfg(feature = "fixtures")]
+    #[cfg(any(test, feature = "fixtures"))]
     pub fn open_backend_tallied(
         devices: &super::Devices,
         backend: BackendName,
@@ -168,355 +216,109 @@ pub mod testing {
         }
     }
 }
-pub use seismic_runtime::memory::process_footprint;
+pub use seismic_runtime::memory::{process_footprint, ProcessFootprint, ProcessId};
+pub use seismic_runtime::memory::{return_freed_pages, ProcessMemory};
 pub use seismic_runtime::artifacts::{
     ArtifactKey, ArtifactStore, DeviceOptions, DirectoryStore, Eviction, Examining, MemoryStore, ProgramStore,
     DEFAULT_CAPACITY as DEFAULT_STORE_CAPACITY,
 };
 /// The embedder's ledger as Seismic charges it: every byte a device takes is
 /// charged to one [`memory::Entry`] of the [`memory::Store`] it lies in.
-pub mod memory {
-    pub use crate::Charges;
-    pub use seismic_runtime::memory::{
-        AllocationFailure, Backed, BackedCharge, CarvableCharge, Carved, Change, Charge, Charging,
-        DropInChange, Entry, Grant, HostBlock, NoBlockingAllocationGuard, PageSize, Refused,
-        ScopedDrop, Store, Tally, Wiring, assert_blocking_allocation_allowed,
-        enter_no_blocking_allocation,
+pub mod memory;
+pub mod inspection;
+#[cfg(feature = "coverage")]
+pub mod formation;
+pub mod group;
+pub mod step;
+pub mod source;
+
+pub mod hardware_profile {
+    pub use seismic_runtime::hardware_profile::{
+        CalibratedPhysics, CalibrationApplicability, CalibrationMiss, HardwareProfile,
+        StoredDevicePhysics, load_stored_device_physics, load_stored_device_physics_from_roots,
     };
 }
+pub mod rht {
+    pub use seismic_lang::rht::{Role, BLOCK_SIZE, transform_row_f32, transform_block_f32};
+}
+pub use seismic_lang::program::DeviceId;
+pub use seismic_lang::reference_math::float_literal;
+
 pub use seismic_runtime::probes::{carry as carry_probe_results, is_probe_invocation, probe_misses, probe_runs, serve_probe_if_asked, KeptProbe, ProbeFailure, ProbeRun, NAMESPACE as PROBE_NAMESPACE, PROBE_COMMAND, PROBE_LIMIT};
 /// What a native declaration reads of the device it runs on, `device.NAME`,
 /// and how each backend establishes it.
 pub use seismic_lang::device;
 pub use seismic_runtime::formation::FormedPrograms;
-pub use seismic_runtime::{large_page_backing, unmeasured_graph_cost, LargePageBacking};
-/// Offline formation coverage of a generated module's native
-/// implementations, and offline formation of the kernels a program requests.
-#[cfg(feature = "coverage")]
-pub mod coverage {
-    use crate::{generated::Module, KernelRequest, NativeSpecialization};
-    pub use seismic_runtime::native::coverage::{
-        form, Configuration, Coverage, CoverageError, Formation, FormationFailure, Forming,
-        GroupSite, InProcess, ProgramEntry, ProgramSource, Progress, RequestFailure, Target,
-        Toolchain, Untaken, Verdict,
-    };
-
-    /// Every resident weight representation a weight slot of `module`'s
-    /// native implementations does not take while it takes another, on
-    /// `toolchain`'s backend, by preprocessing alone.
-    pub fn untaken(module: &Module, toolchain: &Toolchain) -> Result<Vec<Untaken>, CoverageError> {
-        seismic_runtime::native::coverage::untaken(module.checked(), toolchain)
-    }
-
-    /// Form every native implementation of `module` with `toolchain`,
-    /// through `forming`, until every preprocessor group of its sources has
-    /// been formed under some configuration. `progress` counts the entries
-    /// searched.
-    pub fn cover(
-        module: &Module,
-        toolchain: &Toolchain,
-        forming: &dyn Forming,
-        progress: &Progress,
-    ) -> Result<Coverage, CoverageError> {
-        seismic_runtime::native::coverage::cover(module.checked(), toolchain, forming, progress)
-    }
-
-    /// Form the base configuration of every native implementation of
-    /// `module` with `toolchain`, through `forming`, in parallel across
-    /// entries. `progress` counts the entries formed.
-    pub fn form_bases(
-        module: &Module,
-        toolchain: &Toolchain,
-        forming: &dyn Forming,
-        progress: &Progress,
-    ) -> Result<Coverage, CoverageError> {
-        seismic_runtime::native::coverage::form_bases(module.checked(), toolchain, forming, progress)
-    }
-
-    fn lower_requests(
-        module: &Module,
-        toolchain: &Toolchain,
-        requests: &[KernelRequest],
-    ) -> Vec<seismic_runtime::native::coverage::Request> {
-        requests
-            .iter()
-            .map(|request| {
-                assert_eq!(
-                    request.backend,
-                    toolchain.backend(),
-                    "a request forms on its own backend"
-                );
-                seismic_runtime::native::coverage::Request {
-                    entry: module
-                        .checked()
-                        .entry_named(request.entry)
-                        .expect("a request names an entry of its module"),
-                    bindings: request.elements.iter().fold(
-                        seismic_lang::entry::ElementBindings::new(),
-                        |bindings, (name, element)| bindings.bind(name, element.id()),
-                    ),
-                    statics: request
-                        .statics
-                        .iter()
-                        .fold(NativeSpecialization::new(), |statics, (name, value)| {
-                            statics.with_static(name.clone(), *value)
-                        }),
-                }
-            })
-            .collect()
-    }
-
-    /// Form every kernel request at its default specialization on
-    /// `toolchain`'s base configuration, in parallel through `forming`;
-    /// results in request order. `progress` counts the requests formed.
-    pub fn form_requests(
-        module: &Module,
-        toolchain: &Toolchain,
-        forming: &dyn Forming,
-        requests: &[KernelRequest],
-        progress: &Progress,
-    ) -> Vec<Result<(), RequestFailure>> {
-        let requests = lower_requests(module, toolchain, requests);
-        seismic_runtime::native::coverage::form_requests(
-            module.checked(),
-            toolchain,
-            forming,
-            &requests,
-            progress,
-        )
-    }
-
-    /// Like [`form_requests`], forming each request across every base device
-    /// configuration of `toolchain` (on Vulkan: Wave32/Wave64, `MATRIX=0/1`,
-    /// `MAXIMAL_RECONVERGENCE=0/1`).
-    pub fn form_requests_on_bases(
-        module: &Module,
-        toolchain: &Toolchain,
-        forming: &dyn Forming,
-        requests: &[KernelRequest],
-        progress: &Progress,
-    ) -> Vec<Result<(), RequestFailure>> {
-        let requests = lower_requests(module, toolchain, requests);
-        seismic_runtime::native::coverage::form_requests_on_bases(
-            module.checked(),
-            toolchain,
-            forming,
-            &requests,
-            progress,
-        )
-    }
-
-    /// Like [`form_requests`], forming each request across explicit device
-    /// `configurations` (e.g. a non-floor Vulkan `FormationTarget`).
-    pub fn form_requests_on(
-        module: &Module,
-        toolchain: &Toolchain,
-        forming: &dyn Forming,
-        requests: &[KernelRequest],
-        configurations: &[Configuration],
-        progress: &Progress,
-    ) -> Vec<Result<(), RequestFailure>> {
-        let requests = lower_requests(module, toolchain, requests);
-        seismic_runtime::native::coverage::form_requests_on(
-            module.checked(),
-            toolchain,
-            forming,
-            &requests,
-            configurations,
-            progress,
-        )
-    }
-}
-/// Replay of the tuning search against recorded surveys (development).
-pub use seismic_runtime::native::replay;
-pub use seismic_runtime::native::survey::{
-    SurveyIndex, SurveyRecord, SurveyedPoint, SurveyedRow, SurveyedWork, WorkOutcome,
-};
-pub use seismic_runtime::native::search::{
-    Cost, LaunchKey, ParameterValues, SearchSettings, SearchStop,
-};
+pub use seismic_runtime::execution::qualification::{QualificationReceipt, StepExperimentReceipt};
+pub use seismic_runtime::execution::trace::{FormationTrace, KernelStatistics};
+pub use seismic_runtime::{large_page_backing, LargePageBacking};
 pub use seismic_runtime::native::trace::{
     host_seconds, GateOpening, SubmissionTrace, TraceDetail, TraceError, TracedLaunch,
-    TracedLaunchGeometry, TracedQueueSubmission, TracedSubmission,
+    TracedLaunchGeometry, TracedQueueSubmission, TracedSubmission, TracedWork,
 };
-pub use seismic_runtime::native::tune::{
-    admit, governing_ratio, reselect, return_freed_pages, BuildError, Configuration, ProcessFootprint, ProcessId,
-    ConfigurationRecord, Constraint, CoverageCheck, CoverageOutcome, DeclaredParameter, Difference,
-    Exclusion, FormationRecord, Formed, GoverningStep, Grounded, Narrowed, NumericalObservation,
-    NumericalRequirement, Outcome, Performed, PieceMemory, PointInputs, PointMeasurement,
-    PointRecord, PointSpec, ProcessMemory, Reselection, SearchPlan, Spent, Stage,
-    Standing, StepPower, Strategy, SubjectComparison, SubjectMeasurement, SurveyPlan, SurveyProgress, TuneError,
-    TuningDisposition, TuningInitializer, TuningMethod, TuningResult, TuningTime, UnitPlan,
-    Violation, Work, Workers, WorkloadRotation, WrittenRows, BF16_ROUNDING_RMS,
-    COMPARISON_VERSION, GOVERNING_STEP, MARGIN_BITS,
+pub use seismic_runtime::native::{FillCompletion, GraphReplays, NativeQueue, Workers};
+
+/// Device-independent argument sizing and accounting for recorded graphs.
+pub use seismic_runtime::api::{
+    graph_argument_bytes, GraphBytes, GraphCensus, GraphCost, LaunchGraphs,
+    LaunchedGraph,
 };
-pub use seismic_runtime::native::{
-    Footprint, GraphReplays, NativeAdmission, NativeArtifactIdentity, NativeQueue, Observed, Quote,
-};
-
-/// Result of checking one native entry's element bindings without device
-/// formation. Acceptance proves only checked source semantics.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum NativeBindingCheck {
-    AcceptedByCheckedEntry,
-    Unsupported(String),
-}
-
-/// One checked tensor port or result before device or native implementation formation.
-/// The byte count uses the registered canonical representation layout.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct NativeTensorMetadata {
-    pub element: Element,
-    pub extents: Vec<u64>,
-    pub canonical_bytes: u64,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum NativeTensorParameterCheck {
-    Checked(NativeTensorMetadata),
-    Unsupported(String),
-}
-
-/// Checked result leaves in schema order; `None` is a scalar leaf. Native
-/// graph formation still has to reject scalar results and validate the node.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum NativeTensorResultsCheck {
-    Checked(Vec<Option<NativeTensorMetadata>>),
-    Unsupported(String),
-}
-
-/// The CPU native ABI that generated bindings wrap. Kernel authors use the
-/// generated `Context` of their entry instead.
-pub mod native_cpu {
-    pub use seismic_native_cpu::abi::{
-        CpuInvocation, CpuKernelFn, CpuLaunchVariants, CpuNativeKernels, CpuVariant,
-    };
-}
-
-/// What recorded graphs are made of and what a device's hold for it.
-pub use seismic_compiler::graph_cost::{GraphBytes, GraphCensus, GraphCost, LaunchGraphs, LaunchedGraph};
 pub use seismic_lang::expr::{BigInt, BigUint};
 pub use seismic_lang::ids::StableEntryId;
 pub use seismic_lang::reference_math::conversion::exact_f64;
 pub use seismic_lang::registry::{
-    f16_bits, f16_to_f32, record_table_bytes, BackendName, GgufScales, Grid, GridScale, Layout, OperandRecipe,
+    bf16_round, f16_bits, f16_to_f32, record_table_bytes, BackendName, GgufScales, Grid, GridScale, Layout,
+    MultiPlaneReprProjection, OperandRecipe,
 };
 pub use seismic_lang::types::DType;
 /// The Seismic CPU library every CPU native kernel builds on.
-pub use seismic_native_cpu as cpu;
+pub use seismic_runtime::cpu;
 pub use seismic_runtime::api::tensor::RecordPlacement;
 pub use seismic_runtime::api::HostRegion;
 pub use seismic_runtime::api::{
-    CallError, OutputError, RegionError, SharedWordError, TensorError, ViewChargeError,
-    WorkflowError,
+    CallError, RegionError, SharedWordError, TensorError, ViewChargeError,
 };
 
 /// The largest block a dedicated device's allocator takes from its driver
 /// for an ordinary allocation (blocks grow from 64 MiB to it).
-pub use seismic_compiler::blocks::BLOCK_CAP_BYTES as DEVICE_BLOCK_CAP_BYTES;
-pub mod contract;
-pub use contract::{
-    ContractError, ContractNodeShape, ContractScratchMeta, EntryContract, EntrySizing,
-    NativeOperandNorm, OperandFormSpec, OperandRole, ScratchMeta, ScratchSpec, TensorParamSpec,
-    TensorResultSpec,
-};
-/// Primitives for direct graph sizing without bundle decoding or device handles.
+pub use seismic_runtime::api::DEVICE_BLOCK_CAP_BYTES;
+pub mod kernel;
+pub use seismic_runtime::execution::replay;
+/// Device-independent memory sizing and placement.
 pub mod sizing {
     pub use seismic_lang::cpu::CPU_Q8_VALUES;
     pub use seismic_lang::ids::RepresentationId;
-    pub use seismic_memory::placement::{
-        aligned, colour_ends, liveness_floor, padded, place, Buffer, CompiledPlacement, Placed,
-        Span,
+    pub use seismic_runtime::memory::placement::{
+        aligned, colour_ends, liveness_floor, padded, place, place_dag, Buffer,
+        CompiledDagPlacement, CompiledPlacement, DagBuffer, DagBufferLife, DagTopology, Placed,
+        ReachBitset, Span,
     };
-    pub use seismic_memory::BUFFER_ALIGNMENT;
-    pub use seismic_runtime::api::kernel::{
-        EncodedScalar, EncodedWorkflowArgs, EncodedWorkflowArgument, PendingWorkflowResults,
-        WorkflowResultRef, WorkflowTensorArgument,
-    };
-    pub use seismic_runtime::native::graph::{
-        argument_reference, bindings_heap, cuda_recorded_census, make_native_port,
-        make_timeline_port, operand_carry_ports, plan_heap_of, plan_storage_sizes,
-        plan_storage_with_links, recorded_census_of, resolve_operand_links, topology_heap_of,
-        CarriedBuffer,
-        CompiledStoragePlan, OperandCarrySide, OperandCarrySpec, OperandLinks, OperandNode,
-        OperandPair, PlanHeapNode, PlannedStorage, StorageNode, StoragePlacement, StoragePort,
-        StorageSizes, INPUT_NODE,
-    };
-    pub use seismic_runtime::native::timeline::TimelineNode;
-    pub use seismic_runtime::native::{
-        ScratchNeed, ScratchOperand, MINIMUM_SCRATCH_BYTES, OPERAND_ACTIVATION,
-    };
+    pub use seismic_runtime::memory::BUFFER_ALIGNMENT;
 }
 mod flight;
 pub use flight::{FlightCompletion, FlightRing};
 pub mod dim;
 pub use dim::{Argument, ArgumentWord, Dim, Reals, Table};
 
-pub use seismic_compiler::blocks::Packing as DeviceBlockPacking;
+pub use seismic_runtime::api::replay_device_blocks;
 
-/// A replay of `backend`'s device block allocator, the rule its blocks are
-/// placed by (`DeviceBlockPacking`), or `None` for a backend whose memory is
-/// the host's. CUDA blocks are whole granules of the driver's recommended
-/// allocation granularity, 2 MiB on every device measured, with ranges 256
-/// aligned; Vulkan blocks are exact, capped at 1 GiB (a device whose
-/// allocation limit is lower caps them lower), with ranges 16 aligned.
-pub fn device_block_packing(backend: BackendName) -> Option<DeviceBlockPacking> {
-    match backend {
-        BackendName::Cuda => Some(DeviceBlockPacking::new(DEVICE_BLOCK_CAP_BYTES, 2 << 20, 256)),
-        BackendName::Vulkan => Some(DeviceBlockPacking::new(DEVICE_BLOCK_CAP_BYTES, 1, 16)),
-        BackendName::Metal | BackendName::Cpu => None,
-    }
-}
 mod slab;
-pub use seismic_discovery::{
-    device_node, discover_processors, host_commit_headroom, host_sample, host_sample_with_limits,
-    parse_gpu_physical_identity, pin, place_process, reset_host_sample_history,
-    unplaced_processors, volume_available, volume_identity, ColdPages, Core, Counted,
-    DiscoveryError, FormFactor, HardwareIdentity, Harm, HostNode, HostSample, Inventory, Lag,
-    MemoryLimits, MemoryNode, ObservationError, OwnReclaimed, PciLocation, PressureEvents,
-    PressureLevel, PressureWaker, ProcessPlacement, Processors, PsiStallUs, RuntimeStatus, Sample,
-    Status, StoreMemoryLimit, Supply, SystemIdentity, Wake, WiredFigures, WiredLimit,
-    PSI_FULL_CRITICAL_PCT,
-};
+
 pub use seismic_lang::forms::MetalPacking;
-/// The threads this process may run at once (`seismic-threads`): its share
-/// of the machine, which every thread pool of the process sizes itself by.
-pub use seismic_threads as threads;
-pub use seismic_runtime::native::{LaunchProgram, ProgramStatistic, StatisticValue};
-/// Measuring work on a device (`seismic-measure`): the timing session, the
-/// sustained clock, the statistics and the records of measured points. The
-/// runtime's measurable work is [`KernelPoint`] and [`GraphPoint`].
-pub use seismic_measure as measure;
-/// Native multi-device collectives and link curve measurement (`seismic-collectives`).
-pub use seismic_collectives as collectives;
+pub use seismic_runtime::api::{measure, threads};
 pub use seismic_runtime::devices::{OpenError, ResolveError};
-pub use seismic_runtime::native::{
-    GraphPending, GraphPoint, GraphTiming, KernelPoint, NativeSpans, Point, PointPending,
-};
-pub use seismic_topology::{
-    discrete_host_aperture_reserve, discrete_host_aperture_usable, mirrors_upload_to_device,
-    vulkan_non_device_local_submit_reserve, wddm_non_local_headroom, wddm_non_local_reserve,
-    wddm_non_local_room, AccessPath, AccessPathId, AllocationLimit, Availability, CacheSize,
-    Contract, DeviceMemory, DeviceTopology, Diagnostic, DiagnosticSource, DrmMemory, Executor,
-    ExecutorId, ExecutorKind, ExecutorSelector, Grant, GrantKind, Host, HostReads, Identity,
-    InterconnectKind, Kind, KindId, KindMemory, Limits, NativeKind, PhysicalDevice,
-    PhysicalDeviceId, PhysicalIdentity, Reach, Reported, ReportedBy, Revision, Store, StoreId,
-    StoreIdentity, StoreKind, TransferPath, TransferPathId, VolumeId,
-};
+pub use seismic_runtime::api::host::*;
+
+mod point;
+pub use point::{GraphTiming, Point, PointPending};
+pub use seismic_runtime::operational::ReplayObservation;
 mod measurer;
-pub use measurer::{KernelIdentity, Measurer, PointKey, PointSubject};
-/// The recorded machines (`fixtures::recorded`), for other crates' tests.
-#[cfg(feature = "fixtures")]
-pub use seismic_topology::fixtures;
-/// Host samples recorded on real machines (`seismic_discovery::fixtures`),
-/// for other crates' tests.
-#[cfg(feature = "fixtures")]
-pub use seismic_discovery::fixtures as host_samples;
+pub use measurer::{KernelIdentity, PointKey, PointSubject};
+pub use measure::Measurer;
 mod pool;
 pub use pool::{block_bytes, BlockSize, BlockSizing, NativeAllocations, Pool, PoolCharges, SizingError, WeakPool, BLOCK_ALIGNMENT};
 pub use slab::{SlabFill, SlabLayout, SlabRegion, SlabTensor};
 
-use seismic_compiler::prepared::ArgumentValue;
 use seismic_lang::ids::RepresentationId;
 use std::fmt;
 use std::sync::Arc;
@@ -594,21 +396,7 @@ impl Devices {
     /// Every store executor `id` reaches, host RAM's among them, each once:
     /// the stores a device is opened charging ([`Self::open_in`]).
     pub fn reached_stores(&self, id: ExecutorId) -> Vec<StoreIdentity> {
-        let topology = self.topology();
-        let mut identities: Vec<StoreIdentity> = Vec::new();
-        let reached = topology
-            .access_paths()
-            .iter()
-            .filter(|path| path.executor() == id)
-            .map(|path| path.store())
-            .chain([topology.host_ram().id()]);
-        for store in reached {
-            let identity = topology.store_identity(store).expect("a path's store belongs to its topology");
-            if !identities.contains(&identity) {
-                identities.push(identity);
-            }
-        }
-        identities
+        self.inner.reached_stores(id)
     }
 
     /// An unbounded tally of each store executor `id` reaches: the stores a
@@ -701,9 +489,8 @@ pub struct Device {
 /// allocation is made that names no entry. Not `Clone`: a caller cannot
 /// accidentally keep lent charges past the lender's change ([`Device::charges`]'s
 /// minter); what allocates later is handed charges at its allocating call.
-/// Bound holders formed within a change and dropped with it (a [`Kernel`], a
-/// `Workflow`, a feedback campaign, a `PoolCharges`, or a bound executor
-/// program) explicitly retain a handle via [`Charges::share`].
+/// Holders scoped to a change may explicitly retain a handle via
+/// [`Charges::share`].
 pub struct Charges {
     inner: seismic_runtime::memory::Charges,
 }
@@ -757,6 +544,12 @@ impl Charges {
         &self.inner
     }
 
+    /// Run hardware probes on this opening, charged to these same store entries.
+    #[cfg(feature = "machine-line")]
+    pub fn line_probes(&self) -> line::LineProbes {
+        line::LineProbes::new(&self.inner)
+    }
+
     /// Share these exact charges (all reached store entries, single-store
     /// confinement, and kind confinement intact) with a bound holder formed
     /// within the lender's change and dropped with it.
@@ -766,6 +559,29 @@ impl Charges {
 }
 
 impl Device {
+    pub fn is_step_experiment(&self) -> bool {
+        self.inner.is_step_experiment()
+    }
+
+    pub fn step_experiment_receipt(&self) -> Option<StepExperimentReceipt> {
+        self.inner.step_experiment_receipt()
+    }
+
+    /// Whether this opening is confined to numerical qualification.
+    pub fn is_qualification(&self) -> bool {
+        self.inner.is_qualification()
+    }
+
+    /// Non-empty submissions recorded by this qualification invocation.
+    pub fn qualification_dispatch_count(&self) -> Option<u64> {
+        self.inner.qualification_dispatch_count()
+    }
+
+    /// Snapshot execution evidence for this qualification invocation.
+    pub fn qualification_receipt(&self) -> Option<QualificationReceipt> {
+        self.inner.qualification_receipt()
+    }
+
     /// Charges of this device, each store's entry the one `entry_in`
     /// names for it, called once with the identity of each store the device
     /// reaches: how an embedder's ledger mints what a holding allocates
@@ -800,6 +616,27 @@ impl Device {
     pub fn properties(&self) -> &device::DeviceProperties {
         self.inner.properties()
     }
+    /// Empirically measured [`HardwareProfile`](seismic_runtime::hardware_profile::HardwareProfile)
+    /// for this opened device.
+    pub fn hardware_profile(&self) -> &seismic_runtime::hardware_profile::HardwareProfile {
+        self.inner.hardware_profile()
+    }
+    /// Complete topology and measured services for physical selection.
+    pub fn device_physics(&self) -> &Arc<DevicePhysics> {
+        self.inner.device_physics()
+    }
+    /// Eligibility and emission description of the opened device.
+    pub fn device_spec(&self) -> Result<Arc<DeviceSpec>, String> {
+        Ok(Arc::clone(self.inner.device_spec()))
+    }
+    /// Read a cached [`HardwareProfile`](seismic_runtime::hardware_profile::HardwareProfile)
+    /// from the user artifact store without opening the device.
+    pub fn stored_hardware_profile(
+        identity: &Identity,
+    ) -> Option<seismic_runtime::hardware_profile::HardwareProfile> {
+        let store = seismic_runtime::artifacts::ProgramStore::user();
+        seismic_runtime::hardware_profile::stored_hardware_profile(&*store, identity)
+    }
     /// Whether a Vulkan device forms the cooperative-matrix path, which a
     /// matrix program is empty without; `None` on every other backend.
     pub fn forms_matrix_path(&self) -> Option<bool> {
@@ -819,35 +656,12 @@ impl Device {
     pub fn whole_step_graph_counts(&self) -> (u64, u64) {
         self.inner.whole_step_graph_counts()
     }
-    /// Reserve budget in this device's graph ledger for `graphs` whole-step
-    /// graphs of `launches_per_graph` launches each (including embedded
-    /// external ops).
-    pub fn hold_whole_step_graph(
-        &self,
-        launches_per_graph: u64,
-        graphs: u64,
-    ) -> Result<WholeStepGraphHold, ExecutionError> {
-        self.inner
-            .hold_whole_step_graph(launches_per_graph, graphs)
-            .map(|h| WholeStepGraphHold(Arc::new(h)))
-    }
-    /// Reserve an exact private [`GraphCensus`] in this device's graph ledger.
-    pub fn hold_whole_step_census(
-        &self,
-        census: GraphCensus,
-    ) -> Result<WholeStepGraphHold, ExecutionError> {
-        self.inner
-            .hold_whole_step_census(census)
-            .map(|h| WholeStepGraphHold(Arc::new(h)))
-    }
     /// Cumulative host wall time (seconds) spent recording/instantiating
     /// graphs on this device.
     pub fn graph_record_seconds(&self) -> f64 {
         self.inner.graph_record_seconds()
     }
-    /// What the graphs the device keeps may be made of: what its graph
-    /// families' and plans' live slots hold
-    /// ([`NativeGraphFamily::graphs`]).
+    /// Live recorded graph capacity for this device.
     pub fn graph_budget(&self) -> GraphCensus {
         self.inner.graph_budget()
     }
@@ -855,6 +669,12 @@ impl Device {
     /// when it opened.
     pub fn graph_cost(&self) -> GraphCost {
         self.inner.graph_cost()
+    }
+    /// Physical bytes charged to a ledger `Entry` for a single
+    /// `Contract::DeviceOnly` allocation of `logical_bytes` on this device
+    /// (accounting for CPU carved block minimums and Metal page rounding).
+    pub fn backing_bytes_for_allocation(&self, logical_bytes: u64) -> u64 {
+        self.inner.backing_bytes_for_allocation(logical_bytes)
     }
     /// Device bytes currently charged to the driver's retained graph pool
     /// (non-zero on CUDA after graphs are instantiated; `0` on backends
@@ -868,6 +688,10 @@ impl Device {
     }
     pub fn backend(&self) -> BackendName {
         self.inner.info().backend()
+    }
+    /// The opened device's process-local identifier in host traces.
+    pub fn device_id(&self) -> u64 {
+        self.inner.device_id()
     }
     /// The host threads this device's own execution keeps busy while its
     /// work runs: a CPU device's worker pool's participants, the submitting
@@ -891,6 +715,20 @@ impl Device {
     pub fn staff(&self, workers: Option<Arc<Workers>>) {
         self.inner.staff(workers)
     }
+    /// The threads currently lent to this device for program formation, if
+    /// any.
+    pub fn workers(&self) -> Option<Arc<Workers>> {
+        self.inner.workers()
+    }
+    /// Narrow concurrent background artifact persistence on this device's
+    /// [`ProgramStore`] to at most `max_concurrent.max(1)` active workers
+    /// until the returned guard drops.
+    pub fn narrow_store_persistence(
+        &self,
+        max_concurrent: usize,
+    ) -> seismic_runtime::artifacts::PersistenceNarrow {
+        self.inner.narrow_store_persistence(max_concurrent)
+    }
     /// Drop cached program-store lookup entries held by this device's program
     /// formers once load-time kernel formation has completed.
     pub fn release_formation_cache(&self) {
@@ -901,10 +739,9 @@ impl Device {
     pub fn forms_tensor_operations(&self) -> bool {
         self.inner.forms_tensor_operations()
     }
-    /// Whether large compute-heavy prefill runs should bypass CUDA graph
-    /// replay and execute as direct stream launches (`sm_121` / GB10).
-    pub fn prefers_direct_prefill(&self) -> bool {
-        self.inner.prefers_direct_prefill()
+    /// Policy for submitting large multi-kernel step graphs on this device.
+    pub fn graph_replay_policy(&self) -> GraphReplayPolicy {
+        self.inner.graph_replay_policy()
     }
     /// Whether this opened device exposes a distinct side queue for async
     /// transfers / fill DMA beside compute.
@@ -964,54 +801,19 @@ impl Device {
     pub fn ensure_command_buffer_capacity(&self, count: usize) -> Result<(), ExecutionError> {
         self.inner.ensure_command_buffer_capacity(count)
     }
+    /// Observe the artifacts and launch statistics formed on this opening.
+    pub fn trace_formation(&self) -> Result<FormationTrace<'_>, &'static str> {
+        self.inner.trace_formation()
+    }
+
     /// Record every native submission on this device until the returned
     /// trace is dropped (measurement only; see `TraceDetail`).
     pub fn trace_submissions(&self, detail: TraceDetail) -> Result<SubmissionTrace, TraceError> {
         SubmissionTrace::start(&self.inner, detail)
     }
-    /// Begin a checked direct-native graph on this opened device.
-    pub fn native_graph(&self) -> NativeGraph {
-        NativeGraph {
-            inner: seismic_runtime::native::graph::NativeGraphDraft::new(&self.inner),
-        }
-    }
-    /// Begin a checked metadata graph bound to this device's hardware
-    /// properties, for certifying layouts sealed on this device.
-    pub fn native_graph_metadata(&self) -> NativeGraphMetadata {
-        NativeGraphMetadata::new_for_device(self.backend(), Some(*self.properties()))
-    }
-    /// Begin an exact graph using a certified Seismic placement.
-    ///
-    /// Panics if `layout` was not certified for this device's properties:
-    /// kernel scratch bounds and active launch masks depend on hardware
-    /// properties (`device.shared_bytes_per_group`, `device.units`, etc.), so
-    /// sealing against a layout certified for the backend floor or a different
-    /// device is an invariant violation.
-    pub fn native_graph_with_layout(&self, layout: &NativeGraphLayout) -> NativeGraph {
-        assert_eq!(
-            layout.device,
-            Some(*self.properties()),
-            "native graph layout was not certified for this device's properties"
-        );
-        NativeGraph {
-            inner: seismic_runtime::native::graph::NativeGraphDraft::with_layout(
-                &self.inner,
-                layout.inner.clone(),
-            ),
-        }
-    }
-    /// An empty sequence of graph runs to submit together on `queue`.
-    pub fn native_sequence(&self, queue: NativeQueue) -> NativeGraphSequence {
-        NativeGraphSequence {
-            inner: seismic_runtime::native::graph::NativeGraphSequence::new(&self.inner, queue),
-        }
-    }
-    /// Queue byte-identical copies on the device's fill queue
-    /// (`NativeQueue::Fill`), ordered against compute work by allocation
-    /// hazards (on CUDA: `cuMemcpyHtoDAsync` / `cuMemcpyDtoDAsync` on
-    /// `NativeStream::Fill`, followed by `cuEventRecord` so subsequent
-    /// `NativeQueue::Compute` readers wait via `cuStreamWaitEvent`).
-    pub fn submit_fill_copies(&self, runs: &[TransferRun<'_>]) -> Result<NativeGraphCompletion, CallError> {
+    /// Submit byte-identical transfers on the device fill queue. Allocation
+    /// hazards order subsequent compute submissions after the copies.
+    pub fn submit_fill_copies(&self, runs: &[TransferRun<'_>]) -> Result<FillCompletion, CallError> {
         let runs = runs
             .iter()
             .map(|run| seismic_runtime::native::FillCopyRun {
@@ -1023,7 +825,6 @@ impl Device {
             })
             .collect::<Vec<_>>();
         seismic_runtime::native::submit_fill_copies(&self.inner, &runs)
-            .map(|inner| NativeGraphCompletion { inner })
     }
     /// The native programs this device has formed (compiled, or loaded from
     /// its artifact store) and the seconds forming took: for checks that
@@ -1127,10 +928,19 @@ pub struct IntegerCodes {
 }
 
 impl Element {
+    /// Whether the CPU has a packed eight-bit dot form for this representation.
+    pub fn cpu_int8(&self) -> bool {
+        seismic_lang::forms::cpu_int8_of(self.id())
+    }
+
     /// The storage registered under a unique storage name (`q4k`,
     /// `q4k@rows16`, `f32`, `gguf_q4_k`).
     pub fn named(name: &str) -> Option<Element> {
         seismic_lang::registry::representation(name).map(Element)
+    }
+    /// Code and coefficient planes of this writable packed representation.
+    pub fn multi_plane_projection(self) -> Option<MultiPlaneReprProjection> {
+        seismic_lang::registry::multi_plane_projection(self.0)
     }
     /// The element of storage `storage` (`q4k`, `nvfp4g16a4` for NVFP4's W4A4
     /// element) in `layout`.
@@ -1141,7 +951,7 @@ impl Element {
     /// scaled as `scales` says, are read as, when the registry converts
     /// from it.
     pub fn gguf_source(
-        encoding: magnitude_ggml::Encoding,
+        encoding: seismic_lang::registry::Encoding,
         scales: GgufScales,
         width: u64,
     ) -> Option<Element> {
@@ -1150,7 +960,7 @@ impl Element {
     /// The registered source of `encoding` scaled as `scales` says,
     /// whatever its rows' width.
     pub fn gguf_packet_source(
-        encoding: magnitude_ggml::Encoding,
+        encoding: seismic_lang::registry::Encoding,
         scales: GgufScales,
     ) -> Option<Element> {
         seismic_lang::registry::gguf_packet_source(encoding, scales).map(Element)
@@ -1253,6 +1063,11 @@ impl Element {
         seismic_lang::forms::metal_packing_of(self.0)
     }
 
+    /// Columns sharing one packing bound in this resident representation.
+    pub fn packing_run(&self) -> Option<u64> {
+        seismic_lang::forms::packing_run(self.0)
+    }
+
     fn derive_integer_codes(&self) -> Option<IntegerCodes> {
         use seismic_lang::reference_math::ReferenceScalar;
         use seismic_lang::registry::{DecodeComponent, DecodeStep, QuantizedComponent};
@@ -1285,6 +1100,38 @@ impl Element {
             _ => 1,
         }
     }
+
+    /// Whether canonical storage of `extents` in this element has zero
+    /// unpopulated row, column-group, or inter-plane padding bytes, so a
+    /// full-extent write (`import_dense` / `repack_weight`) overwrites every
+    /// physical byte of the allocation.
+    pub fn has_zero_canonical_padding(&self, extents: &[u64]) -> bool {
+        match &seismic_lang::registry::representation_info(self.0).kind {
+            seismic_lang::registry::RepresentationKind::Dense(_) => true,
+            seismic_lang::registry::RepresentationKind::PackedRows(layout) => {
+                let Some(&k) = extents.last() else {
+                    return false;
+                };
+                let n = if extents.len() >= 2 {
+                    extents[extents.len() - 2]
+                } else {
+                    1
+                };
+                let tile_rows = layout.tile_rows();
+                let group_unit = u64::from(layout.packet.group)
+                    .saturating_mul(u64::from(layout.group_multiple));
+                if tile_rows == 0 || group_unit == 0 || n % tile_rows != 0 || k % group_unit != 0 {
+                    return false;
+                }
+                let Some(geom) = layout.geometry(k) else {
+                    return false;
+                };
+                let payload_bytes: u64 = geom.bytes_per_row.iter().copied().sum();
+                payload_bytes == geom.stride
+            }
+            _ => false,
+        }
+    }
     /// The host's repack of a tensor of `shape` from `source` into this
     /// storage, as a device's repack binding converts it: between dense
     /// float elements by elements, each decoded to F32 and rounded into
@@ -1311,7 +1158,7 @@ impl Element {
             _ => {
                 let conversion =
                     seismic_lang::registry::representation_conversion(source.0, self.0)?;
-                seismic_native_cpu::repack::convert(conversion, shape, bytes)
+                cpu::repack::convert(conversion, shape, bytes)
             }
         }
     }
@@ -1381,18 +1228,18 @@ impl Element {
     }
     /// Fast native CPU decode of canonical dense, packed-row, or external GGUF
     /// bytes of a tensor of `shape` into row-major `f32` values
-    /// (`seismic_native_cpu::decode::decode_f32`), parallelized across host
+    /// (`cpu::decode::decode_f32`), parallelized across host
     /// threads. `None` when the representation has no native decode path or
     /// `bytes` is not its canonical byte count.
     pub fn decode_f32_host(self, shape: &[u64], bytes: &[u8]) -> Option<Vec<f32>> {
-        seismic_native_cpu::decode::decode_f32(self.0, shape, bytes)
+        cpu::decode::decode_f32(self.0, shape, bytes)
     }
     /// Fast native CPU decode of canonical dense, packed-row, or external GGUF
     /// bytes of a tensor of `shape` into row-major little-endian `f32` bytes
-    /// (`seismic_native_cpu::decode::decode_f32_bytes`), parallelized across
+    /// (`cpu::decode::decode_f32_bytes`), parallelized across
     /// host threads. `None` as [`Element::decode_f32_host`].
     pub fn decode_f32_bytes_host(self, shape: &[u64], bytes: &[u8]) -> Option<Vec<u8>> {
-        seismic_native_cpu::decode::decode_f32_bytes(self.0, shape, bytes)
+        cpu::decode::decode_f32_bytes(self.0, shape, bytes)
     }
     /// Rows of `columns` values stored as `source`, through the registered
     /// conversion of `source` into this storage, whose values are integer
@@ -1532,83 +1379,17 @@ impl BF16 {
     }
 }
 
-pub use seismic_runtime::native::graph::NativeTimelinePort;
 pub use seismic_runtime::native::timeline::{AnsweredBy, ParkAnswer};
 
 /// Timeline roles and node kinds (`seismic_runtime::native::timeline`).
 pub mod timeline {
     pub use seismic_runtime::native::timeline::{
-        Gate, Park, Parks, Publish, Reached, Signal, TimelineNodeKind, TimelineRole, ValuedRole, Wait,
+        Gate, Park, Parks, Publish, Reached, Signal, TimelineNodeKind, TimelineOperation, TimelineRole, ValuedRole, Wait,
     };
 }
 
-/// A monotonic value between the host and one device's native work, of role
-/// `R` (`timeline::Gate`, `Reached` or `Parks`), which says who raises it and
-/// who waits on it; the handle has only the operations of its role, and a
-/// graph's timeline node binds only a timeline of its own role
-/// (`NativeGraphBindings::set_timeline`). A sealed graph's node binds it per
-/// run: at a wait node (a `Gate`) the device runs nothing after it until the
-/// host has raised the timeline to the run's value; at a signal node (a
-/// `Reached`) the device raises it to the run's value once the work before
-/// has completed, its writes visible to the host.
-///
-/// So the host never waits on what only it raises, nor the device on what
-/// only it raises: on Metal, CUDA and Vulkan each side is its own event,
-/// word or semaphore, and such a wait would never return.
-///
-/// Each side has its own operations and nodes:
-///
-/// ```
-/// use seismic::timeline::{Gate, Reached, Signal, Wait};
-/// fn each_side_its_own(
-///     graph: &mut seismic::NativeGraph,
-///     bindings: &mut seismic::NativeGraphBindings,
-///     gate: &seismic::Timeline<Gate>,
-///     read: &seismic::Timeline<Reached>,
-/// ) {
-///     let (opened, done) = (graph.timeline(Wait), graph.timeline(Signal));
-///     bindings.set_timeline(opened, gate, 1).unwrap();
-///     bindings.set_timeline(done, read, 1).unwrap();
-///     gate.signal(1).unwrap();
-///     read.wait(1, std::time::Duration::from_secs(1)).unwrap();
-/// }
-/// ```
-///
-/// and neither the other's:
-///
-/// ```compile_fail
-/// fn host_waits_on_its_own_gate(gate: &seismic::Timeline<seismic::timeline::Gate>) {
-///     gate.wait(1, std::time::Duration::from_secs(1));
-/// }
-/// ```
-///
-/// ```compile_fail
-/// fn host_signals_the_devices_side(read: &seismic::Timeline<seismic::timeline::Reached>) {
-///     read.signal(1);
-/// }
-/// ```
-///
-/// ```compile_fail
-/// fn gate_bound_to_a_signal_node(
-///     graph: &mut seismic::NativeGraph,
-///     bindings: &mut seismic::NativeGraphBindings,
-///     gate: &seismic::Timeline<seismic::timeline::Gate>,
-/// ) {
-///     let signal = graph.timeline(seismic::timeline::Signal);
-///     bindings.set_timeline(signal, gate, 1);
-/// }
-/// ```
-///
-/// ```compile_fail
-/// fn park_bound_at_a_value(
-///     graph: &mut seismic::NativeGraph,
-///     bindings: &mut seismic::NativeGraphBindings,
-///     parks: &seismic::Timeline<seismic::timeline::Parks>,
-/// ) {
-///     let park = graph.timeline(seismic::timeline::Park);
-///     bindings.set_timeline(park, parks, 1);
-/// }
-/// ```
+/// A shared monotonic value. The timeline role determines which operations
+/// are available on the host and which are available on the device.
 ///
 /// Clones are handles of one timeline. Dropping the last opens every wait a
 /// run binds on it, and each such run whose wait was never reached fails its
@@ -1632,6 +1413,12 @@ impl<R: timeline::TimelineRole> Timeline<R> {
 }
 
 impl Timeline<timeline::Gate> {
+    /// Bind a wait for a batch or a step event. The binding does not keep
+    /// the last host handle alive.
+    pub fn wait_at(&self, value: u64) -> timeline::TimelineOperation {
+        self.host.wait_at(value)
+    }
+
     /// Raise the gate to `value` from the host, after every host write
     /// before it; a value it has reached already changes nothing.
     pub fn signal(&self, value: u64) -> Result<(), ExecutionError> {
@@ -1661,6 +1448,11 @@ impl Timeline<timeline::Gate> {
 }
 
 impl Timeline<timeline::Reached> {
+    /// Bind a signal after a batch or step prefix completes.
+    pub fn record_at(&self, value: u64) -> timeline::TimelineOperation {
+        self.host.record_at(value)
+    }
+
     /// Whether the device has raised the timeline to `value`; the device's
     /// loss where it cannot say.
     pub fn reached(&self, value: u64) -> Result<bool, ExecutionError> {
@@ -1703,7 +1495,7 @@ impl Timeline<timeline::Reached> {
 
 impl Timeline<timeline::Parks> {
     /// Whether the device reached the park or publication that took `value`
-    /// (`NativeGraphOutputs::park`), every device write before it visible
+    /// with every device write before it visible
     /// to the host; a park's call waits there unless the host answered it.
     /// The device's loss where it cannot say.
     pub fn reached(&self, value: u64) -> Result<bool, ExecutionError> {
@@ -1808,10 +1600,9 @@ pub use seismic_runtime::native::transfer::{
 /// Unified typed timeline fence alias for [`TransferSync`].
 pub type TimelineFence = TransferSync;
 
-/// A device-side completion handle for a [`Transfer`] batch or signaled
-/// [`NativeGraphSequence`], bridging CUDA `CUevent`, Metal `MTLSharedEvent`,
+/// A device-side completion handle for transfers and kernel batches. It maps CUDA `CUevent`, Metal `MTLSharedEvent`,
 /// Vulkan `VK_KHR_timeline_semaphore`, and CPU `HostOnly` timelines with
-/// `seismic-io` v2's [`TimelinePoint`] and [`TimelineObserver`].
+/// `seismic-io`'s [`TimelinePoint`] and [`TimelineObserver`].
 #[derive(Clone)]
 pub struct TransferSync {
     inner: seismic_runtime::native::transfer::TransferSync,
@@ -1901,7 +1692,7 @@ impl Transfer {
     }
 
     /// [`Self::copy`], also returning a [`TransferSync`] handle so a
-    /// [`NativeGraphSequence`] can wait on the batch via `cuStreamWaitEvent`.
+    /// subsequent device work can wait on the batch.
     pub fn copy_synced(&self, items: &[TransferItem<'_>]) -> Result<(u64, TransferSync), TransferError> {
         self.copy_with(items, |inner, items| {
             inner.copy_synced(items).map(|(value, sync)| (value, TransferSync { inner: sync }))
@@ -2029,6 +1820,7 @@ pub struct Tensor {
 /// A weak view of one tensor's physical storage. It never pins the
 /// allocation; callers can classify storage still charged after ownership
 /// moves without maintaining a second byte ledger.
+#[derive(Clone)]
 pub struct TensorStorageObserver {
     inner: seismic_runtime::api::tensor::TensorStorageObserver,
 }
@@ -2055,6 +1847,15 @@ impl TensorStorageObserver {
 impl Tensor {
     pub(crate) fn of_inner(inner: seismic_runtime::api::tensor::TensorInner) -> Tensor {
         Tensor { inner: Arc::new(inner) }
+    }
+
+    /// Snapshot mutable bindings for isolated execution. Submit all views
+    /// together so partial aliases and slab-backed views keep sharing the
+    /// same bytes. No returned view can reach the source allocations.
+    pub fn isolated_views(charges: &Charges, views: &[&Tensor]) -> Result<Vec<Tensor>, TensorError> {
+        let inputs = views.iter().map(|view| view.inner.as_ref()).collect::<Vec<_>>();
+        seismic_runtime::api::tensor::TensorInner::isolated_views(charges.inner(), &inputs)
+            .map(|copies| copies.into_iter().map(Self::of_inner).collect())
     }
 
     /// Canonical storage footprint and required alignment of a tensor shape.
@@ -2223,14 +2024,6 @@ impl Tensor {
         })
     }
 
-    /// Order this fresh tensor's allocation across native device queues by
-    /// the caller's explicit protocol (`Allocation::order_by_protocol`)
-    /// rather than automatic per-allocation cross-queue fences. Must be
-    /// called before any device or host access uses the allocation.
-    pub fn order_by_protocol(&self) {
-        self.inner.order_by_protocol();
-    }
-
     /// A zero-filled tensor in upload storage (`Contract::Upload`): what
     /// the host only writes in place while device work reads it, where a
     /// graph run's inputs lie (a large BAR's on Vulkan, whose host reads
@@ -2378,22 +2171,6 @@ impl Tensor {
             },
         )
     }
-    /// A zero-filled owned tensor whose records' address table, which a
-    /// native record port binds them through, is formed with it through
-    /// `charges` and held with its storage: a view of a run of its records
-    /// (a streamed table's landed slots) binds through that table, and
-    /// binding one allocates nothing.
-    pub fn zeros_recorded(
-        charges: &Charges,
-        element: Element,
-        extents: &[u64],
-    ) -> Result<Tensor, TensorError> {
-        seismic_runtime::api::tensor::TensorInner::zeros_recorded(charges.inner(), element.id(), extents).map(
-            |inner| Tensor {
-                inner: Arc::new(inner),
-            },
-        )
-    }
     /// An owned tensor initialized from host bytes in the representation's
     /// canonical dense layout.
     pub fn from_host(
@@ -2434,7 +2211,7 @@ impl Tensor {
     }
     pub fn device(&self) -> Device {
         Device {
-            inner: self.inner.device().clone(),
+            inner: seismic_runtime::api::tensor::opening(&self.inner).clone(),
         }
     }
     pub fn element(&self) -> Element {
@@ -2480,8 +2257,7 @@ impl Tensor {
     pub fn device_address(&self) -> u64 {
         self.inner.device_address()
     }
-    /// What this tensor's allocation is charged, the record tables its
-    /// storage holds included.
+    /// Physical bytes charged to this tensor's backing allocation.
     pub fn charged_bytes(&self) -> u64 {
         self.inner.charged_bytes()
     }
@@ -2496,7 +2272,7 @@ impl Tensor {
         }
     }
     pub fn belongs_to(&self, device: &Device) -> bool {
-        Arc::ptr_eq(self.inner.device(), device.inner())
+        Arc::ptr_eq(seismic_runtime::api::tensor::opening(&self.inner), device.inner())
     }
     pub fn shares_allocation(&self, other: &Tensor) -> bool {
         self.inner.shares_allocation(&other.inner)
@@ -2511,7 +2287,7 @@ impl Tensor {
             tensors.into_iter().map(|tensor| &tensor.inner),
         )
     }
-    pub(crate) fn descriptor(&self) -> seismic_compiler::prepared::TensorDescriptor {
+    pub(crate) fn descriptor(&self) -> seismic_runtime::api::tensor::TensorDescriptor {
         self.inner.descriptor()
     }
     pub(crate) fn inner(&self) -> &Arc<seismic_runtime::api::tensor::TensorInner> {
@@ -2528,4862 +2304,11 @@ impl fmt::Debug for Tensor {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Kernels
-// ---------------------------------------------------------------------------
-
-/// Failure of `for_device`.
-#[derive(Debug)]
-pub enum LoadError {
-    Bundle(CheckedBundleError),
-    Source(SourceLoadError),
-    Preparation(PreparationError),
-}
-
-impl LoadError {
-    fn from_prepare(error: seismic_runtime::api::kernel::PrepareError) -> Self {
-        match error {
-            seismic_runtime::api::kernel::PrepareError::Source(error) => {
-                Self::Source(SourceLoadError::from_internal(error))
-            }
-            seismic_runtime::api::kernel::PrepareError::Preparation(error) => {
-                Self::Preparation(error)
-            }
-        }
-    }
-}
-
-/// A checked source/binding error discovered while instantiating a generated
-/// entry. The checked compiler object and its internal IDs are deliberately
-/// not part of the public API.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SourceLoadError {
-    message: String,
-}
-
-impl SourceLoadError {
-    fn from_internal(error: seismic_lang::checked::SourceError) -> Self {
-        Self {
-            message: error.to_string(),
-        }
-    }
-}
-
-impl fmt::Display for SourceLoadError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.message)
-    }
-}
-
-impl std::error::Error for SourceLoadError {}
-
-impl fmt::Display for LoadError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Bundle(e) => write!(f, "{e}"),
-            Self::Source(e) => write!(f, "{e}"),
-            Self::Preparation(e) => write!(f, "{e}"),
-        }
-    }
-}
-impl std::error::Error for LoadError {}
-
-/// Symbolic tensor result owned by one workflow draft. It has no ordinary
-/// tensor operations and cannot be passed to `Kernel::call`.
-#[derive(Clone)]
-pub struct WorkflowTensor {
-    inner: seismic_runtime::api::kernel::WorkflowResultRef,
-}
-
-#[derive(Clone)]
-pub struct WorkflowTensorView {
-    inner: seismic_runtime::api::kernel::WorkflowResultRef,
-    operations: Vec<seismic_runtime::api::kernel::ViewOperation>,
-}
-
-impl WorkflowTensor {
-    /// Raw workflow result reference for direct graph sizing.
-    pub fn raw_ref(&self) -> seismic_runtime::api::kernel::WorkflowResultRef {
-        self.inner
-    }
-    /// A symbolic contiguous view of the leading axis. Bounds and packet
-    /// alignment are validated during whole-workflow admission, once the
-    /// producer's exact result descriptor exists.
-    pub fn slice_leading<S, E>(&self, start: S, end: E) -> WorkflowTensorView
-    where
-        Dim: From<S> + From<E>,
-    {
-        WorkflowTensorView {
-            inner: self.inner,
-            operations: Vec::new(),
-        }
-        .slice_leading(start, end)
-    }
-    /// A symbolic canonical reshape of a workflow result. Seismic checks
-    /// physical byte coverage and representation before graph execution.
-    pub fn reshape<D: Clone>(&self, extents: &[D]) -> WorkflowTensorView
-    where
-        Dim: From<D>,
-    {
-        WorkflowTensorView {
-            inner: self.inner,
-            operations: Vec::new(),
-        }
-        .reshape(extents)
-    }
-}
-
-impl WorkflowTensorView {
-    pub fn slice_leading<S, E>(&self, start: S, end: E) -> Self
-    where
-        Dim: From<S> + From<E>,
-    {
-        let (start, end) = (Dim::from(start), Dim::from(end));
-        let mut operations = self.operations.clone();
-        operations.push(seismic_runtime::api::kernel::ViewOperation::LeadingSlice {
-            start: start.recorded(),
-            end: end.recorded(),
-        });
-        Self { inner: self.inner, operations }
-    }
-    pub fn reshape<D: Clone>(&self, extents: &[D]) -> Self
-    where
-        Dim: From<D>,
-    {
-        let extents = extents.iter().cloned().map(Dim::from).collect::<Vec<_>>();
-        let mut operations = self.operations.clone();
-        operations.push(seismic_runtime::api::kernel::ViewOperation::Reshape {
-            extents: extents.iter().map(Dim::recorded).collect(),
-        });
-        Self { inner: self.inner, operations }
-    }
-}
-
-pub enum WorkflowTensorRef<'a> {
-    External(&'a Tensor),
-    Result(&'a WorkflowTensor),
-    View(&'a WorkflowTensorView),
-}
-
-impl<'a> From<&'a Tensor> for WorkflowTensorRef<'a> {
-    fn from(value: &'a Tensor) -> Self {
-        Self::External(value)
-    }
-}
-
-impl<'a> From<&'a WorkflowTensor> for WorkflowTensorRef<'a> {
-    fn from(value: &'a WorkflowTensor) -> Self {
-        Self::Result(value)
-    }
-}
-
-impl<'a> From<&'a WorkflowTensorView> for WorkflowTensorRef<'a> {
-    fn from(value: &'a WorkflowTensorView) -> Self {
-        Self::View(value)
-    }
-}
-
-pub enum WorkflowTensorMut<'a> {
-    External(&'a mut Tensor),
-    Result(&'a mut WorkflowTensor),
-    View(&'a mut WorkflowTensorView),
-}
-
-impl<'a> From<&'a mut Tensor> for WorkflowTensorMut<'a> {
-    fn from(value: &'a mut Tensor) -> Self {
-        Self::External(value)
-    }
-}
-
-impl<'a> From<&'a mut WorkflowTensor> for WorkflowTensorMut<'a> {
-    fn from(value: &'a mut WorkflowTensor) -> Self {
-        Self::Result(value)
-    }
-}
-
-impl<'a> From<&'a mut WorkflowTensorView> for WorkflowTensorMut<'a> {
-    fn from(value: &'a mut WorkflowTensorView) -> Self {
-        Self::View(value)
-    }
-}
-
-enum WorkflowTensorOwnedValue {
-    External(Tensor),
-    Result(WorkflowTensor),
-}
-
-pub struct WorkflowTensorOwned<'a> {
-    value: WorkflowTensorOwnedValue,
-    marker: std::marker::PhantomData<&'a ()>,
-}
-
-impl<'a> From<Tensor> for WorkflowTensorOwned<'a> {
-    fn from(value: Tensor) -> Self {
-        Self {
-            value: WorkflowTensorOwnedValue::External(value),
-            marker: std::marker::PhantomData,
-        }
-    }
-}
-
-impl<'a> From<WorkflowTensor> for WorkflowTensorOwned<'a> {
-    fn from(value: WorkflowTensor) -> Self {
-        Self {
-            value: WorkflowTensorOwnedValue::Result(value),
-            marker: std::marker::PhantomData,
-        }
-    }
-}
-
-#[derive(Clone)]
-pub struct WorkflowScalar<T> {
-    inner: seismic_runtime::api::kernel::WorkflowResultRef,
-    marker: std::marker::PhantomData<fn() -> T>,
-}
-
-pub enum WorkflowScalarValue<'a, T> {
-    Immediate(T),
-    Result(&'a WorkflowScalar<T>),
-}
-
-/// The contract a generated entry type satisfies.
-///
-/// # Safety
-///
-/// Implementations must be emitted together with the content-addressed
-/// checked bundle by `seismic-build`. `Args`, `OutputArgs`, `Results`, their
-/// encoders, `decode`, and `resolve` must describe that bundle entry exactly. Safe consumers
-/// never implement this trait; the unsafe boundary is what lets the runtime
-/// treat a schema mismatch as a compiler/generator invariant rather than a
-/// recoverable invocation condition.
-pub unsafe trait Entry: 'static {
-    /// Typed arguments.
-    type Args<'a>;
-    /// Typed results.
-    type Results;
-    /// Caller-owned tensor storage for checked native results.
-    type OutputArgs<'a>;
-    /// Typed arguments whose tensor/scalar leaves may reference results of
-    /// earlier nodes in the same workflow draft.
-    type WorkflowArgs<'a>;
-    /// Typed symbolic results returned while constructing a workflow.
-    type WorkflowResults;
-    const NAME: &'static str;
-    /// Element parameters binding contraction/matrix weights (`rank >= 2`,
-    /// read-only), resolved at check time from typed roles on the contract.
-    const MATRIX_WEIGHTS: &'static [&'static str];
-    /// Fixed device bytes one prepared direct native entry holds: its
-    /// scalar-result slots, none without scalar results.
-    const NATIVE_SCALAR_RESULT_BYTES: u64;
-    /// The checked module this entry belongs to.
-    fn module() -> Result<Arc<generated::Module>, CheckedBundleError>;
-    fn resolve(module: &generated::Module) -> Result<generated::EntryToken, CheckedBundleError>;
-    fn encode(args: Self::Args<'_>) -> generated::EncodedArgs;
-    fn encode_outputs(outputs: Self::OutputArgs<'_>) -> generated::EncodedOutputs;
-    fn decode(results: generated::DecodedResults) -> Self::Results;
-    fn encode_workflow(args: Self::WorkflowArgs<'_>) -> generated::EncodedWorkflowArgs;
-    fn decode_workflow(results: generated::PendingWorkflowResults) -> Self::WorkflowResults;
-    fn workflow_outputs(results: Self::WorkflowResults) -> Vec<generated::WorkflowResultRef>;
-}
-
-/// An entry none of whose native implementations, on any backend, declares
-/// a tuning parameter: its static values alone specialize it, so it is
-/// prepared without a tuning case. `seismic-build` implements it for every
-/// such entry and for no other, so preparing an entry that declares tuning
-/// parameters as an untuned one does not compile.
-pub trait Untuned: Entry {}
-
-/// A prepared kernel for one entry on one device under one precision
-/// policy. `call` validates, selects, allocates, and executes (§14.4).
-pub struct Kernel<E: Entry> {
-    inner: Arc<seismic_runtime::api::kernel::PreparedAny>,
-    marker: std::marker::PhantomData<E>,
-}
-
-/// Mutable feedback search state. Kernels returned by this preparation own
-/// their executable resources independently and are never changed by continuation.
-pub struct FeedbackPreparation<'device, E: Entry> {
-    inner: seismic_runtime::api::kernel::FeedbackPreparation<'device>,
-    marker: std::marker::PhantomData<E>,
-}
-
-impl<'device, E: Entry> FeedbackPreparation<'device, E> {
-    /// Start the search on `charges`' device, its trials allocated through
-    /// `charges`.
-    fn start(
-        charges: &'device Charges,
-        precision: PrecisionPolicy,
-        options: FeedbackOptions,
-        bindings: seismic_lang::entry::ElementBindings,
-    ) -> Result<(Self, Kernel<E>), LoadError> {
-        let module = E::module().map_err(LoadError::Bundle)?;
-        let entry = E::resolve(&module).map_err(LoadError::Bundle)?;
-        let (inner, kernel) = seismic_runtime::api::kernel::start_feedback(
-            module.checked(),
-            entry.id(),
-            bindings,
-            charges.inner(),
-            precision,
-            options,
-        )
-        .map_err(LoadError::from_prepare)?;
-        Ok((
-            Self {
-                inner,
-                marker: std::marker::PhantomData,
-            },
-            Kernel {
-                inner: Arc::new(kernel),
-                marker: std::marker::PhantomData,
-            },
-        ))
-    }
-
-    pub fn continue_for(
-        &mut self,
-        additional: std::time::Duration,
-    ) -> Result<Kernel<E>, LoadError> {
-        self.inner
-            .continue_for(additional)
-            .map(|inner| Kernel {
-                inner: Arc::new(inner),
-                marker: std::marker::PhantomData,
-            })
-            .map_err(LoadError::from_prepare)
-    }
-
-    pub fn report(&self) -> &FeedbackReport {
-        self.inner.report()
-    }
-}
-
-/// An explicitly selected, top-level native implementation of one entry.
-/// It has the same typed call contract as [`Kernel`]. It can be composed into
-/// a direct-native graph, but is not a portable workflow/compiler candidate.
-pub struct NativeKernel<E: Entry> {
-    inner: Arc<seismic_runtime::api::kernel::NativePreparedAny>,
-    marker: std::marker::PhantomData<E>,
-}
-
-/// Tensor-result native calls from any prepared entries on one device,
-/// encoded in order and completed with one device wait.
-pub struct NativeTensorBatch {
-    inner: seismic_runtime::api::kernel::NativeTensorBatchAny,
-}
-
-pub struct NativeTensorBatchCompletion {
-    inner: seismic_runtime::api::kernel::NativeTensorBatchCompletionAny,
-}
-
-impl NativeTensorBatch {
-    /// A batch whose calls' scratch is charged to `charges`.
-    pub fn new(charges: &Charges) -> Self {
-        Self {
-            inner: seismic_runtime::api::kernel::NativeTensorBatchAny::new(charges.inner()),
-        }
-    }
-
-    pub fn push<E: Entry>(
-        &mut self,
-        kernel: &NativeKernel<E>,
-        args: E::Args<'_>,
-        outputs: E::OutputArgs<'_>,
-    ) -> Result<(), CallError> {
-        self.inner
-            .push(&kernel.inner, E::encode(args), E::encode_outputs(outputs))
-    }
-
-    pub fn submit(self) -> Result<NativeTensorBatchCompletion, CallError> {
-        self.inner
-            .submit()
-            .map(|inner| NativeTensorBatchCompletion { inner })
-    }
-}
-
-impl NativeTensorBatchCompletion {
-    /// Whether the device has finished the batch, without waiting.
-    pub fn is_complete(&self) -> bool {
-        self.inner.is_complete()
-    }
-
-    /// Observe completion and any device failure. Dropping an unobserved
-    /// completion still waits so its mapped inputs stay alive.
-    pub fn wait(self) -> Result<(), CallError> {
-        self.inner.wait()
-    }
-}
-
-/// The points of one native tuning unit, whose inputs are built on request
-/// and held by the tuner only while its work uses them.
-pub trait PointSource<'a, E: Entry> {
-    /// The tuner gave up the inputs built for `point`: drop what the source
-    /// kept of them. A later [`PointSource::build`] builds them again.
-    fn release(&mut self, _point: usize) {}
-    /// Every point, in ascending cost.
-    fn points(&self) -> Vec<PointSpec>;
-    /// The dimensions of calls the unit's configuration serves at shapes its
-    /// points' inputs do not take, each naming every dimension its launches
-    /// read: a configuration whose launches at any exceed the formed
-    /// functions' or the device's limits is excluded as it is formed.
-    fn served(&self) -> Vec<std::collections::BTreeMap<String, u64>> {
-        Vec::new()
-    }
-    /// Build point `point`'s inputs, or say why they cannot be built: an
-    /// allocation the device refused is [`BuildError::Refused`] (what a
-    /// [`TensorError`] or [`CallError`] of allocation capacity converts to),
-    /// which the tuner prices and offers again rather than failing the unit.
-    fn build(&mut self, point: usize) -> Result<PointInputs<'a>, BuildError>;
-    /// A survey ([`Strategy::Survey`]) came this far: reported once its
-    /// configurations are counted, before it forms any, and as each batch
-    /// of them is formed and measured.
-    fn surveyed(&mut self, _progress: SurveyProgress) {}
-}
-
-impl<'a, E: Entry, S: PointSource<'a, E> + ?Sized> PointSource<'a, E> for &mut S {
-    fn release(&mut self, point: usize) {
-        (**self).release(point);
-    }
-    fn points(&self) -> Vec<PointSpec> {
-        (**self).points()
-    }
-
-    fn served(&self) -> Vec<std::collections::BTreeMap<String, u64>> {
-        (**self).served()
-    }
-
-    fn build(&mut self, point: usize) -> Result<PointInputs<'a>, BuildError> {
-        (**self).build(point)
-    }
-
-    fn surveyed(&mut self, progress: SurveyProgress) {
-        (**self).surveyed(progress);
-    }
-}
-
-/// A typed point source as Seismic's runtime asks it.
-struct TypedPoints<'s, 'a, E: Entry>(&'s mut dyn PointSource<'a, E>);
-
-impl<'a, E: Entry> seismic_runtime::native::tune::PointSource<'a> for TypedPoints<'_, 'a, E> {
-    fn release(&mut self, point: usize) {
-        self.0.release(point);
-    }
-    fn points(&self) -> Vec<PointSpec> {
-        self.0.points()
-    }
-
-    fn served(&self) -> Vec<std::collections::BTreeMap<String, u64>> {
-        self.0.served()
-    }
-
-    fn build(&mut self, point: usize) -> Result<PointInputs<'a>, BuildError> {
-        self.0.build(point)
-    }
-
-    fn surveyed(&mut self, progress: SurveyProgress) {
-        self.0.surveyed(progress);
-    }
-}
-
-/// The tuning of one native unit of entry `E`, advanced one piece of work at
-/// a time. From [`NativeSearch::prepare_defaults`] on the unit holds a legal
-/// served choice with a complete record ([`NativeSearch::terminal`]);
-/// everything after is optional and can only replace that choice with a
-/// better one. A consumer tuning several units decides which unit's next
-/// piece ([`NativeSearch::next`]) is worth starting, and whether its whole
-/// price fits the budget left ([`Quote::fits`]); a piece begun
-/// ([`NativeSearch::perform`]) runs to its end.
-pub struct NativeSearch<'a, E: Entry> {
-    inner: seismic_runtime::native::tune::UnitSearch<'a>,
-    entry: std::marker::PhantomData<E>,
-}
-
-/// The compile of a unit's next piece of work ([`NativeSearch::forming`]).
-pub type Forming = seismic_runtime::native::tune::Forming;
-/// The compile of a unit's canonical program ([`NativeSearch::grounding`]).
-pub type Grounding = seismic_runtime::native::tune::Grounding;
-pub use seismic_runtime::native::tune::GroundingKey;
-impl<'a, E: Entry> NativeSearch<'a, E> {
-    /// The unit's mandatory work: form the declared canonical program and
-    /// hand it to serving, without building point inputs or observations.
-    pub fn prepare_defaults(
-        &mut self,
-        points: &mut dyn PointSource<'a, E>,
-    ) -> Result<(), TuneError> {
-        self.inner.prepare_defaults(&mut TypedPoints(points))
-    }
-
-    /// The compile of the mandatory work, to run on any thread; none once
-    /// the canonical program is formed. [`NativeSearch::grounded`] takes
-    /// what it formed and ends the mandatory work.
-    pub fn grounding(
-        &mut self,
-        points: &mut dyn PointSource<'a, E>,
-    ) -> Result<Option<Grounding>, TuneError> {
-        self.inner.grounding(&TypedPoints(points))
-    }
-
-    pub fn grounded(&mut self, grounded: Grounded) -> Result<(), TuneError> {
-        self.inner.grounded(grounded)
-    }
-
-    /// The compile of the next piece of work ([`Work::forming`]), to run
-    /// ahead of it on any thread; none when the piece compiles nothing
-    /// ahead.
-    pub fn forming(&self) -> Option<Forming> {
-        self.inner.forming()
-    }
-
-    /// Give up what only running work needs: every point's inputs
-    /// (`points` drops what it built), the default's observations of them
-    /// and result storage; with no work left, the held programs too. The
-    /// served choice and the record stay, and work that follows builds the
-    /// inputs again, priced with that.
-    pub fn release(&mut self, points: &mut dyn PointSource<'a, E>) {
-        self.inner.release(&mut TypedPoints(points))
-    }
-
-    /// Offer the next piece with one challenger fewer; false when it has
-    /// no fewer to offer.
-    pub fn narrow(&mut self) -> bool {
-        self.inner.narrow()
-    }
-
-    /// Whether any of the unit's points has its inputs resident.
-    pub fn holds_inputs(&self) -> bool {
-        self.inner.holds_inputs()
-    }
-
-    /// The allocations the unit's resident inputs bind, each once: its
-    /// identity and its backed bytes. None when the unit holds no inputs.
-    pub fn bound_allocations(&self) -> Option<Vec<(u64, u64)>> {
-        self.inner.bound_allocations()
-    }
-
-    /// How many programs the unit's search holds formed.
-    pub fn programs_held(&self) -> usize {
-        self.inner.programs_held()
-    }
-
-    /// What the unit's held programs hold, as forming them was observed to
-    /// add.
-    pub fn held_programs(&self) -> u64 {
-        self.inner.held_programs()
-    }
-
-    /// Give up the programs the unit's search holds; a piece that follows
-    /// forms what it runs again, priced with that.
-    pub fn give_up_programs(&mut self) {
-        self.inner.give_up_programs()
-    }
-
-    /// The most a single piece of the unit's work has added to the bytes
-    /// held beyond the inputs it kept resident: what an unpriced footprint
-    /// is held to; none until a piece of it has been measured.
-    pub fn largest_footprint(&self) -> Option<u64> {
-        self.inner.largest_footprint()
-    }
-
-    /// Hold what the next piece's compile formed. Returns what the
-    /// compile took.
-    pub fn formed(&mut self, formed: Formed) -> Result<std::time::Duration, TuneError> {
-        self.inner.formed(formed)
-    }
-
-    /// How the unit's optional work measures and searches.
-    pub fn plan(&mut self, plan: UnitPlan) {
-        self.inner.plan(plan)
-    }
-
-    /// The unit's complete record as it stands.
-    pub fn terminal(&self) -> Result<TuningResult, TuneError> {
-        self.inner.terminal()
-    }
-
-    pub fn terminal_best(&self) -> Result<TuningResult, TuneError> {
-        self.inner.terminal_best()
-    }
-
-    /// The unit's next piece of work with its whole price; none when it
-    /// has none left.
-    pub fn next(&self) -> Option<Work> {
-        self.inner.next()
-    }
-
-    /// Run optional work before the consumer's cutoff. None is for an
-    /// explicitly unbounded caller, such as a kernel survey or test.
-    pub fn perform(
-        &mut self,
-        points: &mut dyn PointSource<'a, E>,
-        before: Option<std::time::Instant>,
-    ) -> Result<Performed, TuneError> {
-        self.inner.perform(&mut TypedPoints(points), before)
-    }
-
-    /// The longest single operation the unit has completed.
-    pub fn longest_operation(&self) -> std::time::Duration {
-        self.inner.longest_operation()
-    }
-
-    /// What building the inputs the unit holds took: what giving them up
-    /// is held to before the load has observed inputs given up.
-    pub fn inputs_built(&self) -> Quote {
-        self.inner.inputs_built()
-    }
-
-    /// The defaults' measurements at the points discovered so far.
-    pub fn service_measurements(&self) -> Vec<PointMeasurement> {
-        self.inner.service_measurements()
-    }
-
-    /// Weigh the unit's points by `weights`, in the order its source gave
-    /// them ([`UnitSearch::reweigh`]).
-    pub fn reweigh(&mut self, weights: &[f64]) -> Result<bool, TuneError> {
-        self.inner.reweigh(weights)
-    }
-
-    /// Whether the unit's defaults are measured at every discovery point.
-    pub fn discovered(&self) -> bool {
-        self.inner.discovered()
-    }
-
-    /// Where the unit's tuning stands.
-    pub fn standing(&self) -> Standing {
-        self.inner.standing()
-    }
-}
-
-/// Complete numerical `rotation`, its declared performance `workload`, and
-/// state initialization/observation as a point's inputs.
-pub fn point_inputs<'a, E: Entry>(
-    rotation: Vec<E::Args<'_>>,
-    workload: WorkloadRotation,
-    initialize: Option<TuningInitializer<'a>>,
-    written: std::collections::BTreeMap<String, WrittenRows>,
-) -> PointInputs<'a> {
-    PointInputs {
-        rotation: rotation.into_iter().map(E::encode).collect(),
-        workload,
-        initialize,
-        written,
-    }
-}
-
-/// One workload for native tuning with its inputs built up front: argument
-/// sets forming its full numerical contract, an explicit performance workload,
-/// and the point's invocation demand. Built up front, its inputs are handed
-/// over once: a tuner that gave them up cannot have them built again.
-pub struct TuningPoint<'a, E: Entry> {
-    pub label: String,
-    pub weight: f64,
-    /// Served-region identity for keyed reuse and discovery; it does not
-    /// independently normalize the expected elapsed-service objective.
-    pub class: Option<String>,
-    /// The point's cost relative to the unit's other points: points come in
-    /// ascending cost, and the tuner predicts a point's time from the
-    /// previous one's by the ratio of their costs.
-    pub cost: f64,
-    pub rotation: Vec<E::Args<'a>>,
-    /// Performance invocations selected from the full numerical witness vector.
-    pub workload: WorkloadRotation,
-    /// Required when the entry has `&mut` parameters: restores every writable
-    /// tensor in every rotation. The caller owns the pristine bytes; the tuner
-    /// invokes this initializer before reference and validation executions.
-    /// Timed passes after a candidate's validated invocation run without it.
-    pub initialize: Option<TuningInitializer<'a>>,
-    /// The leading-axis rows each named `&mut` parameter's entry writes. A
-    /// `&mut` parameter absent here is observed whole, as written
-    /// everywhere.
-    pub written: std::collections::BTreeMap<String, WrittenRows>,
-}
-
-impl<'a, E: Entry> PointSource<'a, E> for Vec<TuningPoint<'a, E>> {
-    fn points(&self) -> Vec<PointSpec> {
-        self.iter()
-            .map(|point| PointSpec {
-                label: point.label.clone(),
-                weight: point.weight,
-                class: point.class.clone(),
-                cost: point.cost,
-                census: point.weight > 0.0,
-            })
-            .collect()
-    }
-
-    fn build(&mut self, point: usize) -> Result<PointInputs<'a>, BuildError> {
-        let point = &mut self[point];
-        if point.rotation.is_empty() {
-            return Err(BuildError::Failed(format!(
-                "the inputs of `{}` were built up front and handed over already",
-                point.label
-            )));
-        }
-        Ok(point_inputs::<E>(
-            std::mem::take(&mut point.rotation),
-            point.workload.clone(),
-            point.initialize.take(),
-            std::mem::take(&mut point.written),
-        ))
-    }
-}
-
-/// A direct-native graph is assembled from generated entry arguments and
-/// symbolic result edges. Seismic derives every intermediate tensor from the
-/// checked entry contracts and owns its storage plan.
-pub struct NativeGraph {
-    inner: seismic_runtime::native::graph::NativeGraphDraft,
-}
-
-/// Backend-free storage projection of a native graph. The caller follows the
-/// same checked topology as a prepared graph. Native scratch uses the largest
-/// checked charge across the declaration's finite tuning choices.
-pub struct NativeGraphMetadata {
-    backend: BackendName,
-    device: Option<crate::device::DeviceProperties>,
-    inner: seismic_runtime::native::graph::NativeGraphMetadataDraft,
-    planning: PlanningSession,
-}
-
-/// Checked entries for the active planning session, keyed by the backend, the
-/// entry (its module and name) and its element bindings: what each binds to is
-/// a pure function of those, derived once per active planning wave, which every
-/// layer of a graph and every graph of every model, form and load binds again.
-/// Only successes are held, so every failure is the binding's own.
-type CheckedEntries = std::collections::HashMap<EntryKey, generated::NativeGraphCheckedEntry>;
-
-type EntryKey = (BackendName, usize, &'static str, Vec<(String, Element)>);
-
-/// Build-only planning caches shared across all active [`PlanningSession`]s
-/// and dropped completely when the last active session ends.
-#[derive(Default)]
-struct PlanningCaches {
-    checked_entries: std::sync::RwLock<CheckedEntries>,
-    checked_calls: std::sync::RwLock<CheckedCallsCache>,
-    scratch_walked: std::sync::RwLock<WalkedConfigsCache>,
-    launch_walked: std::sync::RwLock<WalkedConfigsCache>,
-    modules: std::sync::Mutex<Vec<Arc<generated::Module>>>,
-}
-
-/// Pin `module` in the active [`PlanningSession`] wave's caches so repeated
-/// `E::module()` calls during planning share one decoded [`generated::Module`]
-/// and drop it automatically when the last active planning session ends.
-/// Outside any active planning session this is a no-op, so one-off post-load
-/// lookups drop their decoded module immediately when their caller finishes.
-fn pin_module_in_active_planning(module: &Arc<generated::Module>) {
-    let caches = PLANNING_STATE
-        .lock()
-        .expect("planning session state poisoned")
-        .caches
-        .clone();
-    if let Some(caches) = caches {
-        let mut pinned = caches.modules.lock().expect("planning modules poisoned");
-        if !pinned.iter().any(|existing| Arc::ptr_eq(existing, module)) {
-            pinned.push(Arc::clone(module));
-        }
-    }
-}
-
-struct ActivePlanningState {
-    active: usize,
-    caches: Option<Arc<PlanningCaches>>,
-}
-
-static PLANNING_STATE: std::sync::Mutex<ActivePlanningState> =
-    std::sync::Mutex::new(ActivePlanningState {
-        active: 0,
-        caches: None,
-    });
-
-/// RAII scope owning the process's active graph-planning caches
-/// (`checked_entries`, `checked_calls`, `scratch_walked`, `launch_walked`) and
-/// the lifetime of evaluated entry shapes (`CompiledEntryShapes::forget_evaluated`).
-///
-/// Concurrent loads each hold their own `PlanningSession`. Finishing or
-/// dropping one session never clears caches while another session is still
-/// active; when the last active session ends, all planning caches are dropped
-/// (releasing their heap allocations) and evaluated entry shapes are forgotten.
-pub struct PlanningSession {
-    caches: Option<Arc<PlanningCaches>>,
-}
-
-impl PlanningSession {
-    /// Enter a graph-planning session, sharing the active caches with any
-    /// concurrent session or allocating fresh ones if none is active.
-    pub fn begin() -> Self {
-        let mut state = PLANNING_STATE
-            .lock()
-            .expect("planning session state poisoned");
-        state.active += 1;
-        let caches = state
-            .caches
-            .get_or_insert_with(|| Arc::new(PlanningCaches::default()))
-            .clone();
-        Self {
-            caches: Some(caches),
-        }
-    }
-
-    /// End this planning session explicitly. Returns `Some(released)` with the
-    /// number of evaluated entry shapes forgotten if this was the last active
-    /// session, or `None` if another session is still active.
-    pub fn finish(mut self) -> Option<usize> {
-        self.release()
-    }
-
-    fn caches(&self) -> &PlanningCaches {
-        self.caches
-            .as_deref()
-            .expect("live PlanningSession always holds caches")
-    }
-
-    fn release(&mut self) -> Option<usize> {
-        let own_caches = self.caches.take()?;
-        let (dropped_caches, released) = {
-            let mut state = PLANNING_STATE
-                .lock()
-                .expect("planning session state poisoned");
-            state.active = state
-                .active
-                .checked_sub(1)
-                .expect("planning session count underflow");
-            if state.active == 0 {
-                let dropped = state.caches.take();
-                let released = generated::forget_retained_entry_shapes();
-                (dropped, Some(released))
-            } else {
-                (None, None)
-            }
-        };
-        drop(dropped_caches);
-        drop(own_caches);
-        released
-    }
-}
-
-impl Drop for PlanningSession {
-    fn drop(&mut self) {
-        let _ = self.release();
-    }
-}
-
-/// A node's checked shapes and scratch, and the entry they were checked by.
-struct CheckedNode {
-    checked: generated::NativeGraphCheckedEntry,
-    parameters: Vec<Option<(RepresentationId, Vec<u64>)>>,
-    results: Vec<Option<(RepresentationId, Vec<u64>)>>,
-    scratch: Vec<seismic_runtime::native::ScratchNeed>,
-    active_launches: Option<seismic_runtime::native::graph::NodeLaunches>,
-}
-
-fn borrowed(dimensions: &[(String, u64)]) -> Vec<(&str, u64)> {
-    dimensions.iter().map(|(name, value)| (name.as_str(), *value)).collect()
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum NativeGraphMetadataError {
-    Bundle(CheckedBundleError),
-    Unsupported(String),
-    /// A call at statics outside its implementation's domain.
-    Inadmissible(KernelDomainViolation),
-    Tensor(TensorError),
-    Call(CallError),
-    Workflow(WorkflowError),
-}
-
-impl fmt::Display for NativeGraphMetadataError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Bundle(error) => write!(f, "{error}"),
-            Self::Unsupported(reason) => write!(f, "{reason}"),
-            Self::Inadmissible(violation) => write!(f, "{violation}"),
-            Self::Tensor(error) => write!(f, "{error}"),
-            Self::Call(error) => write!(f, "{error}"),
-            Self::Workflow(error) => write!(f, "{error}"),
-        }
-    }
-}
-
-/// An entry call whose statics or bound elements lie outside its
-/// implementation's domain on a backend: no configuration satisfies the
-/// implementation's `where`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct KernelDomainViolation {
-    pub entry: &'static str,
-    pub backend: BackendName,
-    /// The call's bound element representations, by parameter name.
-    pub elements: Vec<(String, String)>,
-    /// The call's static dimensions, by name.
-    pub statics: Vec<(String, u64)>,
-}
-
-impl fmt::Display for KernelDomainViolation {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "`{}` has no admissible {} configuration",
-            self.entry,
-            self.backend.as_str()
-        )?;
-        if !self.elements.is_empty() {
-            f.write_str(" for [")?;
-            for (index, (name, repr)) in self.elements.iter().enumerate() {
-                if index > 0 {
-                    f.write_str(", ")?;
-                }
-                write!(f, "{name}={repr}")?;
-            }
-            f.write_str("]")?;
-        }
-        let statics = self
-            .statics
-            .iter()
-            .map(|(name, value)| format!("{name}={value}"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        write!(f, " at {statics}")
-    }
-}
-
-impl std::error::Error for NativeGraphMetadataError {}
-
-pub use seismic_runtime::native::graph::{
-    GraphFamilyCensus, HostHeap, NativeGraphStorageBytes, UploadRegionFootprint,
-};
-
-#[derive(Clone)]
-pub struct NativeGraphLayout {
-    device: Option<crate::device::DeviceProperties>,
-    inner: Arc<seismic_runtime::native::graph::NativeGraphLayout>,
-}
-
-impl NativeGraphLayout {
-    /// The device properties this layout was certified against, or `None` when
-    /// certified offline against the backend floor.
-    pub fn device(&self) -> Option<crate::device::DeviceProperties> {
-        self.device
-    }
-
-    /// Unique identifier of this layout, shared across clones of it.
-    pub fn identity(&self) -> u64 {
-        self.inner.identity()
-    }
-
-    /// The host heap of each plan sealed into this layout, known from the
-    /// layout's topology before any plan is sealed
-    /// (`NativeGraphPlan::host_heap` is what a sealed plan holds).
-    pub fn plan_heap(&self) -> HostHeap {
-        self.inner.plan_heap()
-    }
-
-    /// The host heap of the shared static topology held once across all plans
-    /// sealed into this layout (`NativeGraphPlan::topology_heap`).
-    pub fn topology_heap(&self) -> HostHeap {
-        self.inner.topology_heap()
-    }
-
-    /// The host heap of one static binding of a plan sealed into this
-    /// layout, known before any plan is sealed or bound
-    /// (`BoundNativeGraphPlan::host_heap` is what a binding holds).
-    pub fn bound_heap(&self) -> HostHeap {
-        self.inner.bound_heap()
-    }
-
-    pub fn storage_bytes(&self) -> NativeGraphStorageBytes {
-        self.inner.storage_bytes()
-    }
-}
-
-fn owned_dimensions(dimensions: &[(&str, u64)]) -> Vec<(String, u64)> {
-    dimensions
-        .iter()
-        .map(|(name, value)| ((*name).to_owned(), *value))
-        .collect()
-}
-
-/// Named dimensions as a graph takes them, each a [`Dim`] or a `u64`.
-fn dims<'n>(dimensions: &[(&'n str, impl Clone + Into<Dim>)]) -> Vec<(&'n str, Dim)> {
-    dimensions
-        .iter()
-        .map(|(name, dimension)| (*name, dimension.clone().into()))
-        .collect()
-}
-
-/// Each dimension at the recording's facts: what the graph records at.
-fn recorded_dimensions<'n>(dimensions: &[(&'n str, Dim)]) -> Vec<(&'n str, u64)> {
-    dimensions
-        .iter()
-        .map(|(name, dimension)| (*name, dimension.recorded()))
-        .collect()
-}
-
-/// A node's call: its contract and implementation, its entry, backend and
-/// dimensions, of which what it checks to is a pure function
-/// ([`check_node`]).
-#[derive(Clone, PartialEq, Eq, Hash)]
-struct CallKey {
-    contract: usize,
-    implementation: usize,
-    entry: &'static str,
-    backend: BackendName,
-    device: Option<crate::device::DeviceProperties>,
-    dimensions: Vec<(String, u64)>,
-}
-
-type CheckedCallsCache =
-    std::collections::HashMap<CallKey, Result<Arc<CheckedNode>, NativeGraphMetadataError>>;
-type WalkedConfigsCache = std::collections::HashMap<
-    (usize, Option<crate::device::DeviceProperties>, Vec<u64>),
-    Arc<Vec<NativeSpecialization>>,
->;
-
-/// What a call of `checked` (entry `entry` on `backend`) at `dimensions`
-/// checks to ([`check_node`]), refusal included, cached for the active
-/// [`PlanningSession`] wave: every layer of a graph, every recording and every
-/// trace's admission at another model's dimensions repeat the same calls.
-fn checked_call(
-    caches: &PlanningCaches,
-    checked: &generated::NativeGraphCheckedEntry,
-    entry: &'static str,
-    backend: BackendName,
-    device: Option<crate::device::DeviceProperties>,
-    dimensions: &[(String, u64)],
-) -> Result<Arc<CheckedNode>, NativeGraphMetadataError> {
-    let device = device.filter(|d| d.backend() == backend);
-    let key = CallKey {
-        contract: checked.identity(),
-        implementation: std::ptr::from_ref(checked.implementation()) as usize,
-        entry,
-        backend,
-        device,
-        dimensions: dimensions.to_vec(),
-    };
-    if let Some(call) = caches
-        .checked_calls
-        .read()
-        .expect("checked calls are never poisoned")
-        .get(&key)
-    {
-        return call.clone();
-    }
-    let call = check_node(
-        caches,
-        checked.clone(),
-        entry,
-        backend,
-        device,
-        &borrowed(dimensions),
-    )
-    .map(Arc::new);
-    caches
-        .checked_calls
-        .write()
-        .expect("checked calls are never poisoned")
-        .insert(key, call.clone());
-    call
-}
-
-/// A native kernel a program needs on a backend: an entry at element
-/// bindings and static values. Every specialization of it (its tuning
-/// choices) shares the request.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct KernelRequest {
-    pub backend: BackendName,
-    pub entry: &'static str,
-    pub elements: std::collections::BTreeMap<String, Element>,
-    pub statics: std::collections::BTreeMap<String, u64>,
-}
-
-impl KernelRequest {
-    fn new(
-        backend: BackendName,
-        entry: &'static str,
-        elements: &[(&str, Element)],
-        statics: &NativeSpecialization,
-    ) -> Self {
-        Self {
-            backend,
-            entry,
-            elements: elements
-                .iter()
-                .map(|(name, element)| ((*name).to_owned(), *element))
-                .collect(),
-            statics: statics.statics().clone(),
-        }
-    }
-}
-
-impl fmt::Display for KernelRequest {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let elements = self
-            .elements
-            .iter()
-            .map(|(name, element)| format!("{name}={}", element.name()))
-            .collect::<Vec<_>>()
-            .join(",");
-        let statics = self
-            .statics
-            .iter()
-            .map(|(name, value)| format!("{name}={value}"))
-            .collect::<Vec<_>>()
-            .join(",");
-        write!(
-            f,
-            "{} `{}` [{elements}] {{{statics}}}",
-            self.backend.as_str(),
-            self.entry
-        )
-    }
-}
-
-/// An entry bound to its element bindings: prepared on a device, or named,
-/// without one, as the request preparing it makes.
-pub struct BoundEntry<E> {
-    elements: Vec<(&'static str, Element)>,
-    cpu: Option<&'static native_cpu::CpuNativeKernels>,
-    entry: std::marker::PhantomData<fn() -> E>,
-}
-
-impl<E> Clone for BoundEntry<E> {
-    fn clone(&self) -> Self {
-        Self {
-            elements: self.elements.clone(),
-            cpu: self.cpu,
-            entry: std::marker::PhantomData,
-        }
-    }
-}
-
-impl<E: Entry> BoundEntry<E> {
-    /// Every element parameter of the entry with the element it is bound
-    /// to: with the entry and its static values, what the entry's native
-    /// implementation on a device is a function of.
-    pub fn elements(&self) -> &[(&'static str, Element)] {
-        &self.elements
-    }
-
-    /// The element the entry's element parameter `name` is bound to.
-    pub fn element(&self, name: &str) -> Option<Element> {
-        self.elements
-            .iter()
-            .find(|(bound, _)| *bound == name)
-            .map(|(_, element)| *element)
-    }
-
-    /// The bound elements of this entry's contraction/matrix weight parameters,
-    /// resolved from typed contract roles rather than parameter naming.
-    pub fn matrix_weights(&self) -> impl Iterator<Item = Element> + '_ {
-        self.elements
-            .iter()
-            .filter(|(name, _)| E::MATRIX_WEIGHTS.contains(name))
-            .map(|&(_, element)| element)
-    }
-
-    /// The default specialization at `statics` as `device` offers this entry.
-    pub fn default_specialization(
-        &self,
-        device: &Device,
-        statics: &NativeSpecialization,
-    ) -> Result<Option<NativeSpecialization>, CheckedBundleError> {
-        generated::native_default_specialization::<E>(device, statics, &self.elements)
-    }
-
-    /// The numerical validation reference specialization at `statics` as
-    /// `device` offers this entry.
-    pub fn reference_specialization(
-        &self,
-        device: &Device,
-        statics: &NativeSpecialization,
-    ) -> Result<Option<NativeSpecialization>, CheckedBundleError> {
-        generated::native_reference_specialization::<E>(device, statics, &self.elements)
-    }
-
-    /// The entry's native implementation as `device` offers it at this
-    /// entry's elements ([`generated::native_offered`]).
-    pub fn offered(&self, device: &Device) -> Result<Option<OnDevice>, CheckedBundleError> {
-        generated::native_offered::<E>(device, &self.elements)
-    }
-
-    /// Validate a stored choice for this entry's actual element bindings.
-    pub fn specialization_valid(
-        &self,
-        device: &Device,
-        specialization: &NativeSpecialization,
-    ) -> Result<bool, CheckedBundleError> {
-        generated::native_specialization_valid::<E>(device, specialization, &self.elements)
-    }
-
-    /// The identity of this entry's implementation at `statics` on `device`.
-    pub fn digest(
-        &self,
-        device: &Device,
-        statics: &NativeSpecialization,
-    ) -> Result<String, TuneError> {
-        generated::digest_native::<E>(device, statics, &self.elements, self.cpu)
-    }
-
-    pub fn prepare(
-        &self,
-        device: &Device,
-        specialization: &NativeSpecialization,
-    ) -> Result<NativeKernel<E>, LoadError> {
-        generated::prepare_native::<E>(device, specialization, &self.elements, self.cpu)
-    }
-
-    pub fn request(
-        &self,
-        backend: BackendName,
-        specialization: &NativeSpecialization,
-    ) -> KernelRequest {
-        KernelRequest::new(backend, E::NAME, &self.elements, specialization)
-    }
-}
-
-thread_local! {
-    static RECORDING: std::cell::RefCell<Option<Vec<KernelRequest>>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-/// Run `run`, recording the request of every kernel this thread prepares
-/// meanwhile. Recordings do not nest.
-pub fn record_kernel_requests<R>(run: impl FnOnce() -> R) -> (R, Vec<KernelRequest>) {
-    /// Ends the recording however `run` exits.
-    struct Recording;
-    impl Drop for Recording {
-        fn drop(&mut self) {
-            RECORDING.with(|recording| recording.borrow_mut().take());
-        }
-    }
-    RECORDING.with(|recording| {
-        let mut recording = recording.borrow_mut();
-        assert!(recording.is_none(), "kernel request recordings do not nest");
-        *recording = Some(Vec::new());
-    });
-    let guard = Recording;
-    let result = run();
-    let requests = RECORDING
-        .with(|recording| recording.borrow_mut().take())
-        .expect("the recording is active until its guard drops");
-    drop(guard);
-    (result, requests)
-}
-
-fn record(request: impl FnOnce() -> KernelRequest) {
-    RECORDING.with(|recording| {
-        if let Some(requests) = recording.borrow_mut().as_mut() {
-            requests.push(request());
-        }
-    });
-}
-
-impl NativeGraphMetadata {
-    pub fn new(backend: BackendName) -> Self {
-        Self::new_for_device(backend, None)
-    }
-
-    /// Construct a metadata graph bound to `device`'s hardware properties when
-    /// known (falling back to conservative backend floor properties when `None`).
-    pub fn new_for_device(
-        backend: BackendName,
-        device: Option<crate::device::DeviceProperties>,
-    ) -> Self {
-        Self {
-            backend,
-            device: device.filter(|d| d.backend() == backend),
-            inner: seismic_runtime::native::graph::NativeGraphMetadataDraft::new(backend),
-            planning: PlanningSession::begin(),
-        }
-    }
-
-    /// The backend whose native declarations the graph checks.
-    pub fn backend(&self) -> BackendName {
-        self.backend
-    }
-
-    /// Number of enqueued nodes whose checked entry name equals `entry`.
-    pub fn entry_count(&self, entry: &str) -> usize {
-        self.inner.entry_count(entry)
-    }
-
-    /// A timeline node after every node enqueued so far
-    /// (`NativeGraph::timeline`).
-    pub fn timeline<N: timeline::TimelineNodeKind>(&mut self, node: N) -> NativeTimelinePort<N::Role> {
-        self.inner.timeline(node)
-    }
-
-    /// A conditional publication node after every node enqueued so far
-    /// (`NativeGraph::publish_under`).
-    pub fn publish_under(
-        &mut self,
-        conditions: &[(&NativePort, u64, LaunchEncoding)],
-    ) -> Result<NativeTimelinePort<timeline::Parks>, NativeGraphMetadataError> {
-        let conditions: Vec<_> = conditions
-            .iter()
-            .map(|&(port, index, encoded)| seismic_runtime::native::graph::NodeCondition {
-                port: port.inner,
-                index,
-                encoded,
-            })
-            .collect();
-        self.inner
-            .publish_under(&conditions)
-            .map_err(NativeGraphMetadataError::Workflow)
-    }
-
-    /// A span mark after every node enqueued so far, its ordinal returned
-    /// (`NativeGraph::span_mark`).
-    pub fn span_mark(&mut self) -> usize {
-        self.inner.span_mark()
-    }
-
-    pub fn port<D: Clone>(
-        &mut self,
-        element: Element,
-        extents: &[D],
-    ) -> Result<NativePort, NativeGraphMetadataError>
-    where
-        Dim: From<D>,
-    {
-        let extents = extents.iter().cloned().map(Dim::from).collect::<Vec<_>>();
-        let values = extents.iter().map(Dim::recorded).collect::<Vec<_>>();
-        let inner = self
-            .inner
-            .port(element.id(), &values, false, false)
-            .map_err(NativeGraphMetadataError::Tensor)?;
-        Ok(NativePort {
-            tensor: WorkflowTensor {
-                inner: inner.reference(),
-            },
-            inner,
-        })
-    }
-
-    /// `NativeGraph::local`.
-    pub fn local<D: Clone>(
-        &mut self,
-        element: Element,
-        extents: &[D],
-    ) -> Result<NativePort, NativeGraphMetadataError>
-    where
-        Dim: From<D>,
-    {
-        let extents = extents.iter().cloned().map(Dim::from).collect::<Vec<_>>();
-        let values = extents.iter().map(Dim::recorded).collect::<Vec<_>>();
-        let inner = self
-            .inner
-            .port(element.id(), &values, true, false)
-            .map_err(NativeGraphMetadataError::Tensor)?;
-        Ok(NativePort {
-            tensor: WorkflowTensor {
-                inner: inner.reference(),
-            },
-            inner,
-        })
-    }
-
-    fn entry_key<E: Entry>(
-        &self,
-        elements: &[(&str, Element)],
-    ) -> Result<EntryKey, NativeGraphMetadataError> {
-        let module = E::module().map_err(NativeGraphMetadataError::Bundle)?;
-        Ok((
-            self.backend,
-            Arc::as_ptr(&module) as usize,
-            E::NAME,
-            elements
-                .iter()
-                .map(|(name, element)| ((*name).to_owned(), *element))
-                .collect(),
-        ))
-    }
-
-    fn bind_checked<E: Entry>(
-        &mut self,
-        elements: &[(&str, Element)],
-    ) -> Result<generated::NativeGraphCheckedEntry, NativeGraphMetadataError> {
-        let key = self.entry_key::<E>(elements)?;
-        let entries = &self.planning.caches().checked_entries;
-        if let Some(checked) = entries.read().expect("checked entries are never poisoned").get(&key) {
-            return Ok(checked.clone());
-        }
-        let checked = generated::NativeGraphCheckedEntry::bind::<E>(self.backend, elements)
-            .map_err(NativeGraphMetadataError::Bundle)?
-            .map_err(NativeGraphMetadataError::Unsupported)?;
-        entries.write().expect("checked entries are never poisoned").insert(key, checked.clone());
-        Ok(checked)
-    }
-
-    fn checked_port<E: Entry>(
-        &mut self,
-        elements: &[(&str, Element)],
-        parameter: &str,
-        dimensions: &[(&str, Dim)],
-        local: bool,
-        owned_input: bool,
-    ) -> Result<NativePort, NativeGraphMetadataError> {
-        let checked = self.bind_checked::<E>(elements)?;
-        let metadata = checked
-            .parameter(parameter, &recorded_dimensions(dimensions))
-            .map_err(NativeGraphMetadataError::Unsupported)?;
-        let inner = self
-            .inner
-            .port(metadata.element.id(), &metadata.extents, local, owned_input)
-            .map_err(NativeGraphMetadataError::Tensor)?;
-        Ok(NativePort {
-            tensor: WorkflowTensor {
-                inner: inner.reference(),
-            },
-            inner,
-        })
-    }
-
-    pub fn input_for<E: Entry>(
-        &mut self,
-        elements: &[(&str, Element)],
-        parameter: &str,
-        dimensions: &[(&str, impl Clone + Into<Dim>)],
-    ) -> Result<NativePort, NativeGraphMetadataError> {
-        self.checked_port::<E>(elements, parameter, &dims(dimensions), true, true)
-    }
-
-    pub fn local_for<E: Entry>(
-        &mut self,
-        elements: &[(&str, Element)],
-        parameter: &str,
-        dimensions: &[(&str, impl Clone + Into<Dim>)],
-    ) -> Result<NativePort, NativeGraphMetadataError> {
-        self.checked_port::<E>(elements, parameter, &dims(dimensions), true, false)
-    }
-
-    /// An external port from a checked parameter (`NativeGraph::port_for`).
-    pub fn port_for<E: Entry>(
-        &mut self,
-        elements: &[(&str, Element)],
-        parameter: &str,
-        dimensions: &[(&str, impl Clone + Into<Dim>)],
-    ) -> Result<NativePort, NativeGraphMetadataError> {
-        self.checked_port::<E>(elements, parameter, &dims(dimensions), false, false)
-    }
-
-    pub fn prewrite(&mut self, port: &NativePort) -> Result<(), NativeGraphMetadataError> {
-        self.inner
-            .prewrite(port.inner)
-            .map_err(NativeGraphMetadataError::Workflow)
-    }
-
-    pub fn enqueue<E: Entry>(
-        &mut self,
-        elements: &[(&str, Element)],
-        dimensions: &[(&str, impl Clone + Into<Dim>)],
-        args: E::WorkflowArgs<'_>,
-    ) -> Result<E::WorkflowResults, NativeGraphMetadataError> {
-        self.enqueue_node::<E>(elements, &dims(dimensions), args, None)
-    }
-
-    /// [`Self::enqueue`] under a condition (`NativeGraph::enqueue_under`):
-    /// planning holds the node as any other, its condition kept for the
-    /// proof that results may share storage ([`Self::share`]).
-    pub fn enqueue_under<E: Entry>(
-        &mut self,
-        elements: &[(&str, Element)],
-        dimensions: &[(&str, impl Clone + Into<Dim>)],
-        args: E::WorkflowArgs<'_>,
-        port: &NativePort,
-        index: u64,
-        encoded: LaunchEncoding,
-    ) -> Result<E::WorkflowResults, NativeGraphMetadataError> {
-        let condition = seismic_runtime::native::graph::NodeCondition {
-            port: port.inner,
-            index,
-            encoded,
-        };
-        self.enqueue_node::<E>(elements, &dims(dimensions), args, Some(condition))
-    }
-
-    /// `NativeGraph::share`.
-    pub fn share(
-        &mut self,
-        other: &WorkflowTensor,
-        primary: &WorkflowTensor,
-    ) -> Result<(), NativeGraphMetadataError> {
-        self.inner
-            .share(other.inner, primary.inner)
-            .map_err(NativeGraphMetadataError::Workflow)
-    }
-
-    fn enqueue_node<E: Entry>(
-        &mut self,
-        elements: &[(&str, Element)],
-        dimensions: &[(&str, Dim)],
-        args: E::WorkflowArgs<'_>,
-        condition: Option<seismic_runtime::native::graph::NodeCondition>,
-    ) -> Result<E::WorkflowResults, NativeGraphMetadataError> {
-        let node = self.checked_node::<E>(elements, &recorded_dimensions(dimensions))?;
-        let encoded = E::encode_workflow(args);
-        let (parameters, results, scratch, sealed) = (
-            node.parameters.clone(),
-            node.results.clone(),
-            node.scratch.clone(),
-            node.checked.sealed_node().clone(),
-        );
-        let activation = elements
-            .iter()
-            .find(|(name, _)| *name == seismic_runtime::native::OPERAND_ACTIVATION)
-            .map(|(_, element)| element.id());
-        let pending = match condition {
-            Some(condition) => self.inner.enqueue_under(
-                E::NAME,
-                encoded,
-                parameters,
-                results,
-                scratch,
-                activation,
-                sealed,
-                node.active_launches,
-                condition,
-            ),
-            None => self.inner.enqueue(
-                E::NAME,
-                encoded,
-                parameters,
-                results,
-                scratch,
-                activation,
-                sealed,
-                node.active_launches,
-            ),
-        }
-        .map_err(NativeGraphMetadataError::Call)?;
-        Ok(E::decode_workflow(pending))
-    }
-
-    /// What a call of `E` at `dimensions` checks to: its shapes, its domain
-    /// (a call at statics outside it is refused) and its scratch.
-    fn checked_node<E: Entry>(
-        &mut self,
-        elements: &[(&str, Element)],
-        dimensions: &[(&str, u64)],
-    ) -> Result<Arc<CheckedNode>, NativeGraphMetadataError> {
-        let checked = self.bind_checked::<E>(elements)?;
-        checked_call(
-            self.planning.caches(),
-            &checked,
-            E::NAME,
-            self.backend,
-            self.device,
-            &owned_dimensions(dimensions),
-        )
-    }
-
-    pub fn export(&mut self, result: &WorkflowTensor) -> Result<(), NativeGraphMetadataError> {
-        self.inner
-            .export(result.inner)
-            .map_err(NativeGraphMetadataError::Workflow)
-    }
-
-    /// `NativeGraph::store`.
-    pub fn store(
-        &mut self,
-        result: &WorkflowTensor,
-        port: &NativePort,
-    ) -> Result<(), NativeGraphMetadataError> {
-        self.inner
-            .store(result.inner, port.inner)
-            .map_err(NativeGraphMetadataError::Workflow)
-    }
-
-    /// `NativeGraph::store_slice`.
-    pub fn store_slice(
-        &mut self,
-        result: &WorkflowTensor,
-        port: &NativePort,
-        leading_offset: u64,
-    ) -> Result<(), NativeGraphMetadataError> {
-        self.inner
-            .store_slice(result.inner, port.inner, leading_offset)
-            .map_err(NativeGraphMetadataError::Workflow)
-    }
-
-    /// `NativeGraph::operand_carry`: its ports are this graph's, of extents
-    /// over the recording's facts where `rows` or `width` are.
-    pub fn operand_carry<D: Clone>(
-        &mut self,
-        rows: D,
-        width: D,
-        activation: Element,
-    ) -> Result<OperandCarry, NativeGraphMetadataError>
-    where
-        Dim: From<D>,
-    {
-        self.operand_carry_over(Dim::from(rows), Dim::from(width), activation)
-    }
-
-    /// [`Self::operand_carry`] over `Dim`s: outside the generic body, whose
-    /// `Dim: From<D>` would bind every other conversion here to `D`.
-    fn operand_carry_over(
-        &mut self,
-        rows: Dim,
-        width: Dim,
-        activation: Element,
-    ) -> Result<OperandCarry, NativeGraphMetadataError> {
-        let shape = [rows.recorded(), width.recorded()];
-        let [(rows_repr, rows_extents), (quantized_repr, quantized_extents)] =
-            seismic_runtime::native::graph::operand_carry_ports(self.backend, rows, width);
-        Ok(OperandCarry {
-            rows: self.port(Element(rows_repr), &rows_extents)?,
-            quantized: self.port(Element(quantized_repr), &quantized_extents)?,
-            activation,
-            backend: self.backend,
-            shape,
-        })
-    }
-
-    /// `NativeGraph::carry_out`, in no form: what the graph reserves for a
-    /// carry is the same in each ([`OperandForms`]).
-    pub fn carry_out(&mut self, result: &WorkflowTensor, carry: &OperandCarry) -> Result<(), NativeGraphMetadataError> {
-        self.inner
-            .carry_out(result.inner, &carry.inner())
-            .map_err(NativeGraphMetadataError::Workflow)
-    }
-
-    /// `NativeGraph::carry_in`, in no form.
-    pub fn carry_in(
-        &mut self,
-        hidden: &NativePort,
-        carry: &OperandCarry,
-        norm: &NativePort,
-        epsilon: f32,
-    ) -> Result<(), NativeGraphMetadataError> {
-        self.inner
-            .carry_in(hidden.inner, &carry.inner(), norm.inner, epsilon)
-            .map_err(NativeGraphMetadataError::Workflow)
-    }
-
-    /// The host heap of the plan this exact topology seals to, from the
-    /// lengths its entries' schemas and declarations fix.
-    pub fn plan_heap(&self) -> HostHeap {
-        self.inner.plan_heap()
-    }
-
-    /// The host heap of the shared static topology for this exact graph
-    /// (`NativeGraphPlan::topology_heap`).
-    pub fn topology_heap(&self) -> HostHeap {
-        self.inner.topology_heap()
-    }
-
-    pub fn seal(self) -> Result<NativeGraphStorageBytes, NativeGraphMetadataError> {
-        self.inner
-            .seal()
-            .map_err(NativeGraphMetadataError::Workflow)
-    }
-
-    pub fn seal_with_layout(
-        self,
-        layout: &NativeGraphLayout,
-    ) -> Result<NativeGraphStorageBytes, NativeGraphMetadataError> {
-        if self.device != layout.device {
-            return Err(NativeGraphMetadataError::Workflow(
-                WorkflowError::NativeGraphLayoutMismatch(
-                    seismic_runtime::api::LayoutMismatch::Topology,
-                ),
-            ));
-        }
-        self.inner
-            .seal_with_layout(&layout.inner)
-            .map_err(NativeGraphMetadataError::Workflow)
-    }
-
-    /// Certify a single [`NativeGraphLayout`] as the element-wise maximum of
-    /// buffer capacities and active launch counts across a non-empty sequence
-    /// of concrete exact-shape drafts sharing one topology and device
-    /// properties.
-    pub fn certify_group(
-        drafts: impl IntoIterator<Item = NativeGraphMetadata>,
-    ) -> Result<NativeGraphLayout, NativeGraphMetadataError> {
-        let mut device: Option<Option<crate::device::DeviceProperties>> = None;
-        let mut inner_drafts = Vec::new();
-        for draft in drafts {
-            match device {
-                None => device = Some(draft.device),
-                Some(expected) if expected != draft.device => {
-                    return Err(NativeGraphMetadataError::Workflow(
-                        WorkflowError::NativeGraphLayoutMismatch(
-                            seismic_runtime::api::LayoutMismatch::Topology,
-                        ),
-                    ));
-                }
-                Some(_) => {}
-            }
-            inner_drafts.push(draft.inner);
-        }
-        seismic_runtime::native::graph::ValidatedMetadataDraft::certify_group(inner_drafts)
-            .map(|inner| NativeGraphLayout {
-                device: device.flatten(),
-                inner: Arc::new(inner),
-            })
-            .map_err(NativeGraphMetadataError::Workflow)
-    }
-}
-
-
-/// Each scratch buffer's bound at `dimension`
-/// ([`NativeImplementation::scratch_bound`]), the declaration's admitted
-/// configurations cached for the active [`PlanningSession`] wave for each
-/// value of its statics ([`NativeImplementation::scratch_configurations`]):
-/// every point at statics already walked is each configuration's charges,
-/// arithmetic.
-fn scratch_bound(
-    caches: &PlanningCaches,
-    implementation_key: usize,
-    device: Option<crate::device::DeviceProperties>,
-    bound: &seismic_lang::checked::OnDevice,
-    dimension: &impl Fn(&str) -> Option<u64>,
-) -> Result<Vec<u64>, String> {
-    let statics = bound
-        .statics
-        .iter()
-        .map(|name| dimension(name).ok_or_else(|| NativeSpecializationError::MissingStatic(name.clone()).to_string()))
-        .collect::<Result<Vec<_>, _>>()?;
-    let key = (implementation_key, device, statics);
-    let walked = &caches.scratch_walked;
-    let known = walked.read().expect("walked configurations are never poisoned").get(&key).cloned();
-    let configurations = match known {
-        Some(configurations) => configurations,
-        None => {
-            let statics = bound
-                .statics
-                .iter()
-                .zip(&key.2)
-                .fold(NativeSpecialization::new(), |statics, (name, &value)| statics.with_static(name.clone(), value));
-            let configurations =
-                Arc::new(bound.scratch_configurations(&statics).map_err(|error| error.to_string())?);
-            walked
-                .write()
-                .expect("walked configurations are never poisoned")
-                .insert(key, Arc::clone(&configurations));
-            configurations
-        }
-    };
-    bound
-        .scratch_bound_over(&configurations, dimension)
-        .map_err(|error| error.to_string())
-}
-
-/// Active-launch bitmasks per admitted launch-guard configuration at `dimension`
-/// ([`OnDevice::launch_masks_over`]), with the declaration's
-/// admitted configurations cached for the active [`PlanningSession`] wave for
-/// Cached admitted launch configurations at the call's statics
-/// (`OnDevice::launch_configurations`).
-fn launch_configurations_bound(
-    caches: &PlanningCaches,
-    implementation_key: usize,
-    device: Option<crate::device::DeviceProperties>,
-    bound: &seismic_lang::checked::OnDevice,
-    dimension: &impl Fn(&str) -> Option<u64>,
-) -> Result<Arc<Vec<NativeSpecialization>>, String> {
-    let statics = bound
-        .statics
-        .iter()
-        .map(|name| dimension(name).ok_or_else(|| NativeSpecializationError::MissingStatic(name.clone()).to_string()))
-        .collect::<Result<Vec<_>, _>>()?;
-    let key = (implementation_key, device, statics);
-    let walked = &caches.launch_walked;
-    if let Some(configurations) = walked
-        .read()
-        .expect("walked launch configurations are never poisoned")
-        .get(&key)
-        .cloned()
-    {
-        return Ok(configurations);
-    }
-    let statics = bound
-        .statics
-        .iter()
-        .zip(&key.2)
-        .fold(NativeSpecialization::new(), |statics, (name, &value)| statics.with_static(name.clone(), value));
-    let configurations =
-        Arc::new(bound.launch_configurations(&statics).map_err(|error| error.to_string())?);
-    walked
-        .write()
-        .expect("walked launch configurations are never poisoned")
-        .insert(key, Arc::clone(&configurations));
-    Ok(configurations)
-}
-
-/// Active-launch bitmasks across all admissible launch-guard configurations.
-fn launch_masks_bound(
-    caches: &PlanningCaches,
-    implementation_key: usize,
-    device: Option<crate::device::DeviceProperties>,
-    bound: &seismic_lang::checked::OnDevice,
-    dimension: &impl Fn(&str) -> Option<u64>,
-) -> Result<Vec<u64>, String> {
-    let configurations = launch_configurations_bound(caches, implementation_key, device, bound, dimension)?;
-    bound
-        .launch_masks_over(&configurations, dimension)
-        .map_err(|error| error.to_string())
-}
-
-/// Repeat-expanded active launch counts across all admissible configurations.
-fn launch_counts_bound(
-    caches: &PlanningCaches,
-    implementation_key: usize,
-    device: Option<crate::device::DeviceProperties>,
-    bound: &seismic_lang::checked::OnDevice,
-    dimension: &impl Fn(&str) -> Option<u64>,
-) -> Result<Vec<u64>, String> {
-    let configurations = launch_configurations_bound(caches, implementation_key, device, bound, dimension)?;
-    bound
-        .launch_counts_over(&configurations, dimension)
-        .map_err(|error| error.to_string())
-}
-
-/// What a call of `checked` (entry `entry` on `backend`) at `dimensions`
-/// checks to: its shapes, its domain (a call at statics outside it is
-/// refused) and its scratch at those dimensions.
-fn check_node(
-    caches: &PlanningCaches,
-    checked: generated::NativeGraphCheckedEntry,
-    entry: &'static str,
-    backend: BackendName,
-    device: Option<crate::device::DeviceProperties>,
-    dimensions: &[(&str, u64)],
-) -> Result<CheckedNode, NativeGraphMetadataError> {
-    let (parameters, results) = checked
-        .shapes(dimensions)
-        .map_err(NativeGraphMetadataError::Unsupported)?;
-    let implementation = checked.implementation();
-    let implementation_key = std::ptr::from_ref(implementation) as usize;
-    let bound = match device.filter(|d| d.backend() == backend) {
-        Some(props) => implementation.at_device(&props),
-        None => implementation.at_device(&crate::device::BackendFloor(backend)),
-    };
-    // A graph can only call an entry at statics its implementation
-    // admits, so every checked call can be prepared.
-    let mut statics = NativeSpecialization::new();
-    for name in &bound.statics {
-        let value = dimensions
-            .iter()
-            .find(|(candidate, _)| candidate == name)
-            .map(|(_, value)| *value)
-            .ok_or_else(|| {
-                NativeGraphMetadataError::Unsupported(format!(
-                    "`{}` declares `{name}` static, but the call supplies no value",
-                    entry
-                ))
-            })?;
-        statics = statics.with_static(name.clone(), value);
-    }
-    match bound.admits(&statics) {
-        Ok(()) => {}
-        Err(NativeSpecializationError::Inadmissible) => {
-            return Err(NativeGraphMetadataError::Inadmissible(
-                KernelDomainViolation {
-                    entry,
-                    backend,
-                    elements: checked.elements().to_vec(),
-                    statics: statics
-                        .statics()
-                        .iter()
-                        .map(|(name, value)| (name.clone(), *value))
-                        .collect(),
-                },
-            ));
-        }
-        Err(error) => {
-            return Err(NativeGraphMetadataError::Unsupported(format!(
-                "`{}`: {error}",
-                entry
-            )));
-        }
-    }
-    let dim_lookup = |name: &str| {
-        dimensions
-            .iter()
-            .find(|(candidate, _)| *candidate == name)
-            .map(|(_, value)| *value)
-    };
-    let scratch = scratch_bound(caches, implementation_key, device, &bound, &dim_lookup)
-        .map_err(|reason| {
-            NativeGraphMetadataError::Unsupported(format!(
-                "`{}` scratch bound at {dimensions:?}: {reason}",
-                entry
-            ))
-        })?
-        .into_iter()
-        .zip(&bound.scratch)
-        .map(|(bytes, buffer)| seismic_runtime::native::ScratchNeed::of(buffer, bytes))
-        .collect();
-    let active_launches = if backend == BackendName::Cuda {
-        let masks = launch_masks_bound(caches, implementation_key, device, &bound, &dim_lookup)
-            .map_err(|reason| {
-                NativeGraphMetadataError::Unsupported(format!(
-                    "`{}` launch masks at {dimensions:?}: {reason}",
-                    entry
-                ))
-            })?;
-        // Union of active launch bits across every admissible specialization:
-        // matches `NativeGraphFamily::with_launches` bitwise-OR layout form.
-        Some(seismic_runtime::native::graph::NodeLaunches::Mask(
-            masks.into_iter().fold(0u64, |acc, m| acc | m),
-        ))
-    } else if bound.repeat.is_some() {
-        let counts = launch_counts_bound(caches, implementation_key, device, &bound, &dim_lookup)
-            .map_err(|reason| {
-                NativeGraphMetadataError::Unsupported(format!(
-                    "`{}` launch counts at {dimensions:?}: {reason}",
-                    entry
-                ))
-            })?;
-        // Maximum repeat-expanded active launch count across every admissible
-        // specialization: matches `SizingDraft` and `NativeGraphDraft::seal`.
-        counts
-            .into_iter()
-            .max()
-            .filter(|&count| count > 0)
-            .map(seismic_runtime::native::graph::NodeLaunches::Count)
-    } else {
-        None
-    };
-    Ok(CheckedNode {
-        parameters: parameters
-            .into_iter()
-            .map(|parameter| {
-                parameter.map(|metadata| (metadata.element.id(), metadata.extents))
-            })
-            .collect(),
-        results: results
-            .into_iter()
-            .map(|result| result.map(|metadata| (metadata.element.id(), metadata.extents)))
-            .collect(),
-        scratch,
-        active_launches,
-        checked,
-    })
-}
-
-#[derive(Clone)]
-pub struct NativePort {
-    inner: seismic_runtime::native::graph::NativePort,
-    tensor: WorkflowTensor,
-}
-
-impl NativePort {
-    /// Construct a [`NativePort`] for direct graph sizing.
-    pub fn from_raw(workflow: u64, result: u32) -> Self {
-        let inner = seismic_runtime::native::graph::make_native_port(workflow, result);
-        Self {
-            tensor: WorkflowTensor {
-                inner: inner.reference(),
-            },
-            inner,
-        }
-    }
-    /// Port ordinal within its graph.
-    pub fn ordinal(&self) -> u32 {
-        self.inner.reference().result
-    }
-    pub fn tensor(&self) -> &WorkflowTensor {
-        &self.tensor
-    }
-    pub fn tensor_mut(&mut self) -> &mut WorkflowTensor {
-        &mut self.tensor
-    }
-}
-
-impl seismic_runtime::native::graph::CarryExtent for Dim {
-    fn ceil_div_mul(&self, divisor: u64, factor: u64) -> Self {
-        self.ceil_div(divisor) * factor
-    }
-}
-
-pub use seismic_runtime::native::graph::{cuda_recorded_census, OperandForms};
-
-/// An operand carried from one graph to the next
-/// ([`NativeGraph::operand_carry`]): a graph's producer of a tensor writes
-/// its operand, normed for the next graph's consumers, into the tensors a run
-/// binds to these ports ([`NativeGraph::carry_out`]), and the next graph's
-/// consumers read it from the tensors bound to its own carry's ports in
-/// place of forming it ([`NativeGraph::carry_in`]). A run binds the same
-/// tensors ([`Self::allocate`]) to the producer's ports and then to the
-/// consumer's. Its ports are the same in every form the operand takes
-/// ([`OperandForms`]), which only a graph of kernels names, at each end.
-#[derive(Clone, Debug)]
-pub struct OperandCarry {
-    /// F32 `[ROWS, WIDTH]`: the formed rows.
-    pub rows: NativePort,
-    /// U32 words `[q_rows, ceil(WIDTH / 256) * Q8_BYTES / 4]`: the rows' Q8
-    /// blocks, where `q_rows` is `ROWS` rounded up to the backend's Q8 row
-    /// tile (`operand_carry_row_tile`).
-    pub quantized: NativePort,
-    /// The activation element both ends bind, which the rows are rounded to.
-    pub activation: Element,
-    /// The backend whose carry port layout this carry was declared for.
-    backend: BackendName,
-    /// Its rows and width, which its tensors take.
-    shape: [u64; 2],
-}
-
-impl std::fmt::Debug for NativePort {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.inner.fmt(f)
-    }
-}
-
-impl OperandCarry {
-    /// Construct an [`OperandCarry`] from already-declared ports (for direct graph sizing).
-    pub fn from_ports(
-        rows: NativePort,
-        quantized: NativePort,
-        activation: Element,
-        backend: BackendName,
-        shape: [u64; 2],
-    ) -> Self {
-        Self {
-            rows,
-            quantized,
-            activation,
-            backend,
-            shape,
-        }
-    }
-
-    /// Tensors to bind to its ports, one run's carry: its rows, then its Q8
-    /// blocks.
-    pub fn allocate(&self, charges: &Charges) -> Result<[Tensor; 2], TensorError> {
-        let [(rows, rows_extents), (quantized, quantized_extents)] =
-            seismic_runtime::native::graph::operand_carry_ports(self.backend, self.shape[0], self.shape[1]);
-        Ok([
-            Tensor::zeros(charges, Element(rows), &rows_extents)?,
-            Tensor::zeros(charges, Element(quantized), &quantized_extents)?,
-        ])
-    }
-
-    /// It as the graph records it.
-    fn inner(&self) -> seismic_runtime::native::graph::OperandCarry {
-        seismic_runtime::native::graph::OperandCarry {
-            rows: self.rows.inner,
-            quantized: self.quantized.inner,
-            activation: self.activation.id(),
-        }
-    }
-}
-
-impl NativeGraph {
-    /// A timeline node after every node enqueued so far: a host gate the
-    /// device waits at, or a signal the host waits for (`Timeline`). Each
-    /// run binds it (`NativeGraphBindings::set_timeline`; a park,
-    /// `set_park` or `set_answered`).
-    pub fn timeline<N: timeline::TimelineNodeKind>(&mut self, node: N) -> NativeTimelinePort<N::Role> {
-        self.inner.timeline(node)
-    }
-
-    /// A publication node (`timeline::Publish`) after every node enqueued so
-    /// far, gated on the conjunction of `conditions` rather than the
-    /// immediately preceding node's encoding.
-    pub fn publish_under(
-        &mut self,
-        conditions: &[(&NativePort, u64, LaunchEncoding)],
-    ) -> Result<NativeTimelinePort<timeline::Parks>, WorkflowError> {
-        let conditions: Vec<_> = conditions
-            .iter()
-            .map(|&(port, index, encoded)| seismic_runtime::native::graph::NodeCondition {
-                port: port.inner,
-                index,
-                encoded,
-            })
-            .collect();
-        self.inner.publish_under(&conditions)
-    }
-
-    /// A span mark after every node enqueued so far, its ordinal returned: a
-    /// boundary of the plan's calls where a sampled run
-    /// ([`ReadyNativeGraphRun::queue_sampled`]) stamps the device's time, so
-    /// the device time between two marks is the calls' between them. It
-    /// divides no graph. Every plan of one layout marks alike.
-    pub fn span_mark(&mut self) -> usize {
-        self.inner.span_mark()
-    }
-
-    /// Declare an external tensor descriptor from model metadata. Sealing
-    /// checks each use against its generated Seismic entry contract.
-    pub fn port(&mut self, element: Element, extents: &[u64]) -> Result<NativePort, TensorError> {
-        let inner = self.inner.port(element.id(), extents)?;
-        Ok(NativePort {
-            tensor: WorkflowTensor {
-                inner: inner.reference(),
-            },
-            inner,
-        })
-    }
-
-    /// Declare a graph-local workspace tensor descriptor writable by
-    /// [`Self::store_slice`].
-    pub fn local(&mut self, element: Element, extents: &[u64]) -> Result<NativePort, TensorError> {
-        let inner = self.inner.local(element.id(), extents)?;
-        Ok(NativePort {
-            tensor: WorkflowTensor {
-                inner: inner.reference(),
-            },
-            inner,
-        })
-    }
-
-    /// Declare graph-owned mutable storage using a checked tensor parameter.
-    /// The entry contract derives its representation and extents from the
-    /// supplied dimension values; callers provide no independent shape.
-    pub fn local_for<E: Entry>(
-        &mut self,
-        kernel: &NativeKernel<E>,
-        parameter: &str,
-        dimensions: &[(&str, u64)],
-    ) -> Result<NativePort, CallError> {
-        let inner = self.inner.local_for(&kernel.inner, parameter, dimensions)?;
-        Ok(NativePort {
-            tensor: WorkflowTensor {
-                inner: inner.reference(),
-            },
-            inner,
-        })
-    }
-
-    /// Declare a Seismic-owned host upload tensor from a checked input
-    /// parameter. Its storage remains live from upload through its last use.
-    pub fn input_for<E: Entry>(
-        &mut self,
-        kernel: &NativeKernel<E>,
-        parameter: &str,
-        dimensions: &[(&str, u64)],
-    ) -> Result<NativePort, CallError> {
-        let inner = self.inner.input_for(&kernel.inner, parameter, dimensions)?;
-        Ok(NativePort {
-            tensor: WorkflowTensor {
-                inner: inner.reference(),
-            },
-            inner,
-        })
-    }
-
-    /// Declare an external tensor from a checked parameter: each run binds
-    /// it, in the layout the entry contract derives from the dimension
-    /// values.
-    pub fn port_for<E: Entry>(
-        &mut self,
-        kernel: &NativeKernel<E>,
-        parameter: &str,
-        dimensions: &[(&str, u64)],
-    ) -> Result<NativePort, CallError> {
-        let inner = self.inner.port_for(&kernel.inner, parameter, dimensions)?;
-        Ok(NativePort {
-            tensor: WorkflowTensor {
-                inner: inner.reference(),
-            },
-            inner,
-        })
-    }
-
-    /// Mark a checked local as filled before graph execution. Seismic keeps
-    /// its storage live from the start, including across earlier nodes.
-    pub fn prewrite(&mut self, port: &NativePort) -> Result<(), WorkflowError> {
-        self.inner.prewrite(port.inner)
-    }
-
-    pub fn enqueue<E: Entry>(
-        &mut self,
-        kernel: &NativeKernel<E>,
-        args: E::WorkflowArgs<'_>,
-    ) -> Result<E::WorkflowResults, WorkflowError> {
-        let pending = self
-            .inner
-            .enqueue(&kernel.inner, E::encode_workflow(args))?;
-        Ok(E::decode_workflow(pending))
-    }
-
-    /// [`Self::enqueue`] under a condition on word `index` of the i32 tensor
-    /// each run binds to external port `port`: the node's launches are
-    /// encoded only while the word is nonzero (`LaunchEncoding::WhileSet`)
-    /// or zero (`WhileClear`), as the host reads it when the run is queued,
-    /// and a park before it waits only where they are.
-    pub fn enqueue_under<E: Entry>(
-        &mut self,
-        kernel: &NativeKernel<E>,
-        args: E::WorkflowArgs<'_>,
-        port: &NativePort,
-        index: u64,
-        encoded: LaunchEncoding,
-    ) -> Result<E::WorkflowResults, WorkflowError> {
-        let condition = seismic_runtime::native::graph::NodeCondition {
-            port: port.inner,
-            index,
-            encoded,
-        };
-        let pending =
-            self.inner
-                .enqueue_under(&kernel.inner, E::encode_workflow(args), condition)?;
-        Ok(E::decode_workflow(pending))
-    }
-
-    /// Keep a result beyond the graph run. Exported tensors receive separate
-    /// storage so releasing a scratch slot does not reclaim a retained output.
-    pub fn export(&mut self, result: &WorkflowTensor) -> Result<(), WorkflowError> {
-        self.inner.export(result.inner)
-    }
-
-    /// Place node result `other` where node result `primary` lies, one
-    /// storage for both: their nodes' conditions are on one word, under
-    /// opposite encodings (`enqueue_under`), so each run has exactly one
-    /// writer, and every reader reads `primary`. Sealing proves it.
-    pub fn share(
-        &mut self,
-        other: &WorkflowTensor,
-        primary: &WorkflowTensor,
-    ) -> Result<(), WorkflowError> {
-        self.inner.share(other.inner, primary.inner)
-    }
-
-    /// Write the node result `result` into the tensor each run binds to the
-    /// external port `port`, which describes exactly that result, instead of
-    /// into graph storage.
-    pub fn store(
-        &mut self,
-        result: &WorkflowTensor,
-        port: &NativePort,
-    ) -> Result<(), WorkflowError> {
-        self.inner.store(result.inner, port.inner)
-    }
-
-    /// Write the node result `result` directly into a leading-axis slice of
-    /// `port` (external or graph-local workspace port) starting at
-    /// `leading_offset` rows, zero-copy.
-    pub fn store_slice(
-        &mut self,
-        result: &WorkflowTensor,
-        port: &NativePort,
-        leading_offset: u64,
-    ) -> Result<(), WorkflowError> {
-        self.inner
-            .store_slice(result.inner, port.inner, leading_offset)
-    }
-
-    /// Declare an operand carry of `rows` rows of `width` values, rounded
-    /// to `activation`: two external ports each run binds
-    /// ([`OperandCarry`]).
-    pub fn operand_carry(
-        &mut self,
-        rows: u64,
-        width: u64,
-        activation: Element,
-    ) -> Result<OperandCarry, TensorError> {
-        let backend = self.inner.backend();
-        let inner = self.inner.operand_carry(rows, width, activation.id())?;
-        let port = |inner: seismic_runtime::native::graph::NativePort| NativePort {
-            tensor: WorkflowTensor { inner: inner.reference() },
-            inner,
-        };
-        Ok(OperandCarry {
-            rows: port(inner.rows),
-            quantized: port(inner.quantized),
-            activation,
-            backend,
-            shape: [rows, width],
-        })
-    }
-
-    /// The producer of `result` emits its normed operand into `carry`'s
-    /// ports in `forms`, those the carry's readers in the next graph take.
-    /// Sealing refuses a producer that emits no normed operand of it in
-    /// both forms, or one of another activation element.
-    pub fn carry_out(
-        &mut self,
-        result: &WorkflowTensor,
-        carry: &OperandCarry,
-        forms: OperandForms,
-    ) -> Result<(), WorkflowError> {
-        self.inner.carry_out(result.inner, &carry.inner(), forms)
-    }
-
-    /// Consumers of the tensor bound to `hidden` whose operand is normed by
-    /// the tensor bound to `norm` under `epsilon` read it from `carry`,
-    /// which holds it in `forms`, the launch forming it left out. Sealing
-    /// refuses a carry no consumer reads, and a consumer whose forms at its
-    /// call are not `forms` or whose activation element is not the carry's.
-    pub fn carry_in(
-        &mut self,
-        hidden: &NativePort,
-        carry: &OperandCarry,
-        forms: OperandForms,
-        norm: &NativePort,
-        epsilon: f32,
-    ) -> Result<(), WorkflowError> {
-        self.inner.carry_in(hidden.inner, &carry.inner(), forms, norm.inner, epsilon)
-    }
-
-    pub fn seal(self) -> Result<NativeGraphPlan, CallError> {
-        self.inner.seal().map(|inner| NativeGraphPlan {
-            inner: Arc::new(inner),
-        })
-    }
-
-    /// Seal per-use work whose shapes no load can enumerate ahead (rows a
-    /// request brings): no slot of it instantiates a graph, so one may be
-    /// made with work in flight (`seismic_runtime`'s `seal_launched`).
-    pub fn seal_launched(self) -> Result<NativeGraphPlan, CallError> {
-        self.inner.seal_launched().map(|inner| NativeGraphPlan {
-            inner: Arc::new(inner),
-        })
-    }
-}
-
-#[derive(Clone)]
-pub struct NativeGraphPlan {
-    inner: Arc<seismic_runtime::native::graph::NativeGraphPlan>,
-}
-
-impl NativeGraphPlan {
-    /// The host heap this sealed plan holds, at its vectors' capacities.
-    pub fn host_heap(&self) -> HostHeap {
-        self.inner.host_heap()
-    }
-
-    /// Whether `self` and `other` share the same immutable sealed topology
-    /// allocation (true for every plan sealed from one [`NativeGraphLayout`]).
-    pub fn shares_topology(&self, other: &Self) -> bool {
-        self.inner.shares_topology(&other.inner)
-    }
-
-    /// The host heap of the shared immutable sealed topology referenced by
-    /// this plan (held once per [`NativeGraphLayout`], or once per standalone
-    /// plan).
-    pub fn topology_heap(&self) -> HostHeap {
-        self.inner.topology_heap()
-    }
-
-    /// Address identity of the shared sealed topology allocation, equal across
-    /// every plan that shares it (`Self::shares_topology`).
-    pub fn topology_identity(&self) -> usize {
-        self.inner.topology_identity()
-    }
-    /// The bytes of `host_heap`.
-    pub fn host_bytes(&self) -> u64 {
-        self.inner.host_bytes()
-    }
-    pub fn workspace_bytes(&self) -> u64 {
-        self.inner.workspace_bytes()
-    }
-    /// The bytes of a slot's own sync region a run of the plan uses.
-    pub fn sync_bytes(&self) -> u64 {
-        self.inner.sync_bytes()
-    }
-    pub fn output_bytes(&self) -> u64 {
-        self.inner.output_bytes()
-    }
-    pub fn slot_storage_bytes(&self) -> u64 {
-        self.inner.slot_storage_bytes()
-    }
-    /// Bytes of one submission's host-written inputs.
-    pub fn upload_bytes(&self) -> u64 {
-        self.inner.upload_bytes()
-    }
-    /// What recording one of its runs takes: its graphs, which every run of
-    /// it replays.
-    pub fn recorded(&self) -> GraphCensus {
-        self.inner.recorded()
-    }
-    /// What its runs' graphs cost serving so far: graphs recorded and
-    /// replays that updated them ([`Device::graph_replays`]).
-    pub fn graph_replays(&self) -> GraphReplays {
-        self.inner.graph_replays()
-    }
-    /// Whether any port of this plan keeps a prewritten value in workspace
-    /// across runs (forbidding shared [`NativeExecutionArena`] placement).
-    pub fn has_prewritten_ports(&self) -> bool {
-        self.inner.has_prewritten_ports()
-    }
-    /// A slot of the plan, its storage allocated through `charges`.
-    pub fn new_slot(&self, charges: &Charges) -> Result<NativeGraphSlot, TensorError> {
-        self.inner.new_slot(charges.inner()).map(|inner| NativeGraphSlot { inner })
-    }
-    /// A slot of the plan whose workspace is the shared `arena`, with its own
-    /// sync and upload regions allocated through `charges`.
-    pub fn new_slot_in(
-        &self,
-        charges: &Charges,
-        arena: &NativeExecutionArena,
-    ) -> Result<NativeGraphSlot, WorkflowError> {
-        self.inner
-            .new_slot_in(charges.inner(), &arena.inner)
-            .map(|inner| NativeGraphSlot { inner })
-    }
-    /// Runs of the plan with `bindings`, on a slot of their own allocated
-    /// through `charges`, as [`measure`] times them, each pass one run
-    /// timed as `timing` says. A plan with timeline nodes is refused.
-    pub fn point(
-        &self,
-        charges: &Charges,
-        bindings: NativeGraphBindings,
-        timing: GraphTiming,
-    ) -> Result<GraphPoint, CallError> {
-        self.inner.point(charges.inner(), bindings.inner, timing)
-    }
-    /// A run's outputs, allocated through `charges`.
-    pub fn new_outputs(&self, charges: &Charges) -> Result<NativeGraphOutputs, TensorError> {
-        self.inner
-            .new_outputs(charges.inner())
-            .map(|inner| NativeGraphOutputs { inner })
-    }
-    /// A run's outputs backed by the shared `arena` (exact counterpart of
-    /// [`Self::new_slot_in`]).
-    pub fn new_outputs_in(
-        &self,
-        arena: &NativeExecutionArena,
-    ) -> Result<NativeGraphOutputs, WorkflowError> {
-        self.inner
-            .new_outputs_in(&arena.inner)
-            .map(|inner| NativeGraphOutputs { inner })
-    }
-    pub fn bindings(&self) -> NativeGraphBindings {
-        NativeGraphBindings {
-            inner: self.inner.bindings(),
-        }
-    }
-    /// Bind the ports that stay fixed across runs, each through
-    /// [`NativeGraphBindings::set`]: a fixed record port's records formed
-    /// through `charges`.
-    pub fn bind_static(
-        &self,
-        charges: &Charges,
-        fixed: &[(&NativePort, &Tensor)],
-    ) -> Result<BoundNativeGraphPlan, CallError> {
-        let fixed = fixed
-            .iter()
-            .map(|(port, tensor)| (port.inner, tensor.inner.clone()))
-            .collect::<Vec<_>>();
-        self.inner
-            .bind_static(charges.inner(), &fixed)
-            .map(|inner| BoundNativeGraphPlan { inner })
-    }
-}
-
-pub struct NativeGraphFamilyOutputSlot {
-    inner: seismic_runtime::native::graph::NativeGraphFamilyOutputSlot,
-}
-
-impl NativeGraphFamilyOutputSlot {
-    /// Release the slot's storage: the bytes the device is no longer
-    /// charged, those of each allocation the slot alone held; one another
-    /// holder shares stays charged until it releases it.
-    pub fn release(self) -> u64 {
-        self.inner.release()
-    }
-
-    pub fn activate(self, plan: &NativeGraphPlan) -> Result<NativeGraphOutputs, WorkflowError> {
-        self.inner
-            .activate(&plan.inner)
-            .map(|inner| NativeGraphOutputs { inner })
-    }
-}
-
-pub struct BoundNativeGraphPlan {
-    inner: seismic_runtime::native::graph::BoundNativeGraphPlan,
-}
-
-impl BoundNativeGraphPlan {
-    pub fn bindings(&self) -> NativeGraphBindings {
-        NativeGraphBindings {
-            inner: self.inner.bindings(),
-        }
-    }
-
-    /// Create a fresh `NativeGraphBindings` for `plan`, pre-populated with
-    /// this binding's statically bound ports. `plan` must share the same
-    /// topology as the plan this binding was created for.
-    pub fn bindings_for(&self, plan: &NativeGraphPlan) -> NativeGraphBindings {
-        NativeGraphBindings {
-            inner: self.inner.bindings_for(&plan.inner),
-        }
-    }
-
-    /// Verify that this static binding can be reused for `plan` via
-    /// [`Self::bindings_for`].
-    pub fn check_compatible(&self, plan: &NativeGraphPlan) -> Result<(), CallError> {
-        self.inner.check_compatible(&plan.inner)
-    }
-
-    /// The host heap this binding holds, at its vectors' capacities.
-    pub fn host_heap(&self) -> HostHeap {
-        self.inner.host_heap()
-    }
-}
-
-#[derive(Clone)]
-pub struct NativeGraphFamily {
-    inner: Arc<seismic_runtime::native::graph::NativeGraphFamily>,
-}
-
-impl NativeGraphFamily {
-    /// A family of `plans` whose launch is one run of one of them, the
-    /// first `decodes` those a decode step may make, kept live for each
-    /// launch in flight.
-    pub fn new(plans: &[NativeGraphPlan], decodes: usize) -> Result<Self, WorkflowError> {
-        let plans = plans.iter().map(|plan| plan.inner.clone()).collect::<Vec<_>>();
-        seismic_runtime::native::graph::NativeGraphFamily::new(&plans, decodes)
-            .map(|inner| Self { inner: Arc::new(inner) })
-    }
-    /// A family of `plans` whose launches each make the runs of one of
-    /// `launches`, a plan once for each of its runs, the first `decodes`
-    /// those a decode step may make, kept live for each launch in flight:
-    /// its plans of one layout
-    /// share one graph, recorded as a run
-    /// first needs it, within what its live slots hold ([`Self::graphs`]).
-    /// A chain of `k + 2` launches in one submission further runs
-    /// `chains[k]`, each plan its count of runs, beyond each launch's own.
-    pub fn with_launches(
-        plans: &[NativeGraphPlan],
-        launches: &[Vec<NativeGraphPlan>],
-        decodes: usize,
-        chains: &[Vec<(NativeGraphPlan, u64)>],
-    ) -> Result<Self, WorkflowError> {
-        let inner = |plans: &[NativeGraphPlan]| {
-            plans
-                .iter()
-                .map(|plan| plan.inner.clone())
-                .collect::<Vec<_>>()
-        };
-        let launches = launches.iter().map(|runs| inner(runs)).collect::<Vec<_>>();
-        let chains = chains
-            .iter()
-            .map(|runs| runs.iter().map(|(plan, count)| (plan.inner.clone(), *count)).collect::<Vec<_>>())
-            .collect::<Vec<_>>();
-        seismic_runtime::native::graph::NativeGraphFamily::with_launches(&inner(plans), &launches, decodes, &chains)
-            .map(|inner| Self {
-                inner: Arc::new(inner),
-            })
-    }
-    /// What it pins for each launch in flight and the union of its
-    /// launches' graphs, which its live slots, each a
-    /// launch in flight, hold of its device's graph budget
-    /// ([`LaunchGraphs::held`]).
-    pub fn graphs(&self) -> LaunchGraphs {
-        self.inner.graphs()
-    }
-    /// Whether [`Self::record_decode`] records ahead (CUDA's only): elsewhere
-    /// a graph is recorded at its shape's first use, a bank shrink's step
-    /// included.
-    pub fn records_decode_ahead(&self) -> bool {
-        self.inner.records_decode_ahead()
-    }
-    /// Cap how many live slots of this family are decode-capable (floor)
-    /// flights that pin decode graphs; slots beyond `flights` serve prefill
-    /// chains only and never run decode (`LaunchGraphs::held_with_decode`).
-    pub fn cap_decode_flights(&self, flights: usize) -> Result<(), TensorError> {
-        self.inner.cap_decode_flights(flights)
-    }
-    /// Best-effort resize of decode-class copies pinned per decode-capable
-    /// flight on CUDA when multiple decode plans share a layout.
-    pub fn try_set_decode_copies(&self, copies: usize) -> bool {
-        self.inner.try_set_decode_copies(copies)
-    }
-    /// Record, ahead of it, every graph its decode launch replays that is
-    /// not kept, once the device's queued work has drained (CUDA's; other
-    /// backends record at a shape's first use, with no wait): a step of it
-    /// then records none, even the first after the bank shrank.
-    pub fn record_decode(&self) -> Result<(), TensorError> {
-        self.inner.record_decode()
-    }
-    /// What its graphs are made of: its layouts and what each launch's runs
-    /// replay.
-    pub fn census(&self) -> GraphFamilyCensus {
-        self.inner.census()
-    }
-    /// What its plans' graphs cost serving so far: graphs recorded and
-    /// replays that updated them, this family's alone of what its device
-    /// counts ([`Device::graph_replays`]).
-    pub fn graph_replays(&self) -> GraphReplays {
-        self.inner.graph_replays()
-    }
-    pub fn workspace_bytes(&self) -> u64 {
-        self.inner.workspace_bytes()
-    }
-    /// The bytes of each slot's own sync region.
-    pub fn sync_bytes(&self) -> u64 {
-        self.inner.sync_bytes()
-    }
-    /// The workspace no placement of the family's plans fits in less than.
-    pub fn workspace_floor_bytes(&self) -> u64 {
-        self.inner.workspace_floor_bytes()
-    }
-    pub fn output_bytes(&self) -> u64 {
-        self.inner.output_bytes()
-    }
-    /// The most input bytes one of the family's runs writes.
-    pub fn upload_bytes(&self) -> u64 {
-        self.inner.upload_bytes()
-    }
-    /// Whether this family's device mirrors upload regions from pinned host
-    /// storage into device-local VRAM.
-    pub fn mirrors_upload(&self) -> bool {
-        self.inner.mirrors_upload()
-    }
-    /// Per-contract runtime footprint of allocating `regions` for one slot of
-    /// this family (`UploadRegionFootprint::of`).
-    pub fn upload_footprint(&self, regions: &[u64]) -> Option<UploadRegionFootprint> {
-        self.inner.upload_footprint(regions)
-    }
-    /// A slot of outputs, allocated through `charges`.
-    pub fn new_output_slot(&self, charges: &Charges) -> Result<NativeGraphFamilyOutputSlot, TensorError> {
-        self.inner
-            .new_output_slot(charges.inner())
-            .map(|inner| NativeGraphFamilyOutputSlot { inner })
-    }
-    /// [`Self::new_output_slot`] of outputs the host reads as they complete
-    /// (`Contract::Shared`), with no copy queued behind later runs.
-    pub fn new_host_output_slot(&self, charges: &Charges) -> Result<NativeGraphFamilyOutputSlot, TensorError> {
-        self.inner
-            .new_host_output_slot(charges.inner())
-            .map(|inner| NativeGraphFamilyOutputSlot { inner })
-    }
-    /// A slot whose upload regions, of `regions` bytes each (one per run it
-    /// keeps in flight at once, holding that run's input), are allocated
-    /// here through `charges`; activation never allocates.
-    pub fn new_slot(&self, charges: &Charges, regions: &[u64]) -> Result<NativeGraphFamilySlot, TensorError> {
-        self.inner
-            .new_slot(charges.inner(), regions)
-            .map(|inner| NativeGraphFamilySlot { inner })
-    }
-    /// A slot whose workspace is the shared `arena`, with upload regions of
-    /// `regions` bytes each of its own, allocated through `charges`.
-    pub fn new_slot_in(
-        &self,
-        charges: &Charges,
-        arena: &NativeExecutionArena,
-        regions: &[u64],
-    ) -> Result<NativeGraphFamilySlot, WorkflowError> {
-        self.inner
-            .new_slot_in(charges.inner(), &arena.inner, regions)
-            .map(|inner| NativeGraphFamilySlot { inner })
-    }
-    /// Like [`Self::new_slot_in`], requiring `arena` to cover only plans up to
-    /// `workspace_limit` bytes.
-    pub fn new_slot_in_bounded(
-        &self,
-        charges: &Charges,
-        arena: &NativeExecutionArena,
-        regions: &[u64],
-        workspace_limit: u64,
-    ) -> Result<NativeGraphFamilySlot, WorkflowError> {
-        self.inner
-            .new_slot_in_bounded(charges.inner(), &arena.inner, regions, workspace_limit)
-            .map(|inner| NativeGraphFamilySlot { inner })
-    }
-    /// Allocate an elastic workspace arena of `bytes` bound to this family.
-    pub fn new_arena(
-        &self,
-        charges: &Charges,
-        bytes: u64,
-    ) -> Result<NativeGraphArena, WorkflowError> {
-        self.inner
-            .new_arena(charges.inner(), bytes)
-            .map(|inner| NativeGraphArena { inner })
-    }
-}
-
-/// An elastic workspace arena bound to one [`NativeGraphFamily`].
-pub struct NativeGraphArena {
-    inner: seismic_runtime::native::graph::NativeGraphArena,
-}
-
-impl NativeGraphArena {
-    pub fn bytes(&self) -> u64 {
-        self.inner.bytes()
-    }
-
-    pub fn charged_bytes(&self) -> u64 {
-        self.inner.charged_bytes()
-    }
-}
-
-/// One device's graph workspace, shared by the family slots created in it.
-#[derive(Clone)]
-pub struct NativeExecutionArena {
-    inner: seismic_runtime::native::graph::NativeExecutionArena,
-}
-
-impl NativeExecutionArena {
-    /// A device's shared graph workspace of `bytes`, allocated through
-    /// `charges`: every family slot created in it binds the one allocation.
-    pub fn new(charges: &Charges, bytes: u64) -> Result<Self, TensorError> {
-        seismic_runtime::native::graph::NativeExecutionArena::new(charges.inner(), bytes).map(|inner| Self { inner })
-    }
-
-    pub fn bytes(&self) -> u64 {
-        self.inner.bytes()
-    }
-
-    /// What the arena is charged: its bytes, and the record tables graph
-    /// slots formed over it while they live.
-    pub fn charged_bytes(&self) -> u64 {
-        self.inner.charged_bytes()
-    }
-}
-
-pub struct NativeGraphFamilySlot {
-    inner: seismic_runtime::native::graph::NativeGraphFamilySlot,
-}
-
-impl NativeGraphFamilySlot {
-    /// Release the slot's storage: the bytes the device is no longer
-    /// charged, those of each allocation the slot alone held; one another
-    /// holder shares stays charged until it releases it.
-    pub fn release(self) -> u64 {
-        self.inner.release()
-    }
-
-    pub fn activate<'a>(
-        &'a mut self,
-        plan: &NativeGraphPlan,
-    ) -> Result<NativeGraphFamilyActive<'a>, WorkflowError> {
-        self.inner
-            .activate(&plan.inner)
-            .map(|inner| NativeGraphFamilyActive { inner })
-    }
-
-    /// Activate `plan` against an elastic [`NativeGraphArena`] bound to this
-    /// slot's family.
-    pub fn activate_in<'a>(
-        &'a mut self,
-        plan: &NativeGraphPlan,
-        arena: &NativeGraphArena,
-    ) -> Result<NativeGraphFamilyActive<'a>, WorkflowError> {
-        self.inner
-            .activate_in(&plan.inner, &arena.inner)
-            .map(|inner| NativeGraphFamilyActive { inner })
-    }
-
-    /// Tensors of `tensors`' elements and extents, each holding its bytes,
-    /// written once into one of the slot's idle upload regions for several
-    /// runs to bind as external ports. The region stays taken while any of
-    /// them or a view of one lives and until the device's last use of it
-    /// completes. It holds [`upload_region_bytes`] of them.
-    pub fn upload(
-        &mut self,
-        tensors: &[(Element, &[u64], &[u8])],
-    ) -> Result<Vec<Tensor>, WorkflowError> {
-        let tensors = tensors
-            .iter()
-            .map(|&(element, extents, bytes)| (element.id(), extents, bytes))
-            .collect::<Vec<_>>();
-        Ok(self
-            .inner
-            .upload(&tensors)?
-            .into_iter()
-            .map(|inner| Tensor { inner })
-            .collect())
-    }
-}
-
-/// The bytes of the upload region [`NativeGraphFamilySlot::upload`] takes
-/// for tensors of `tensors`' elements and extents.
-pub fn upload_region_bytes(tensors: &[(Element, &[u64])]) -> Result<u64, WorkflowError> {
-    let tensors = tensors
-        .iter()
-        .map(|&(element, extents)| (element.id(), extents))
-        .collect::<Vec<_>>();
-    seismic_runtime::native::graph::upload_region_bytes(&tensors)
-}
-
-pub struct NativeGraphFamilyActive<'a> {
-    inner: seismic_runtime::native::graph::NativeGraphFamilyActive<'a>,
-}
-
-impl NativeGraphFamilyActive<'_> {
-    pub fn local(&mut self, port: &NativePort) -> Option<Tensor> {
-        self.inner.local(port.inner).map(|inner| Tensor { inner })
-    }
-
-    pub fn write_input(&mut self, port: &NativePort, bytes: &[u8]) -> Result<(), TensorError> {
-        self.inner.write_input(port.inner, bytes)
-    }
-    pub fn attach(
-        &mut self,
-        bindings: NativeGraphBindings,
-        outputs: NativeGraphOutputs,
-    ) -> Result<ReadyNativeGraphRun<'_>, CallError> {
-        self.inner
-            .attach(bindings.inner, outputs.inner)
-            .map(|inner| ReadyNativeGraphRun { inner })
-    }
-}
-
-pub struct NativeGraphBindings {
-    inner: seismic_runtime::native::graph::NativeGraphBindings,
-}
-
-impl NativeGraphBindings {
-    /// Bind external port `port` to `tensor`. Where a record port binds it,
-    /// the address table of its records is formed now, through `charges`
-    /// (the binder's), where its storage holds none yet, and held with the
-    /// storage: binding it again finds the table, and a run allocates
-    /// nothing.
-    pub fn set(&mut self, charges: &Charges, port: &NativePort, tensor: &Tensor) -> Result<(), WorkflowError> {
-        self.inner.set(charges.inner(), port.inner, tensor.inner.clone())
-    }
-
-    /// Bind timeline node `port` to `timeline` at `value` for this run: a
-    /// gate waits until the timeline reaches the value, a signal raises it
-    /// to the value.
-    pub fn set_timeline<R: timeline::ValuedRole>(
-        &mut self,
-        port: NativeTimelinePort<R>,
-        timeline: &Timeline<R>,
-        value: u64,
-    ) -> Result<(), WorkflowError> {
-        self.inner.set_timeline(port, &timeline.host, value)
-    }
-
-    /// Bind park node `port` to `timeline`: where the device's kernels do
-    /// not wait for the host themselves, a queued run that encodes the
-    /// park's call takes the timeline's next park value `v`, reported by
-    /// its outputs (`NativeGraphOutputs::park`): the device signals `v`
-    /// once the call waits, every write before visible to the host, and
-    /// goes on once the host answers (`Timeline::answer`). The timeline's
-    /// values are the runtime's: no node binds it at a value.
-    pub fn set_park(
-        &mut self,
-        port: NativeTimelinePort<timeline::Parks>,
-        timeline: &Timeline<timeline::Parks>,
-    ) -> Result<(), WorkflowError> {
-        self.inner.set_park(port, &timeline.host)
-    }
-
-    /// Bind park node `port` as answered before the run is submitted (the
-    /// words its call awaits already hold the answer): it binds no
-    /// operation, and a run of only such parks is the same work each time.
-    pub fn set_answered(&mut self, port: NativeTimelinePort<timeline::Parks>) -> Result<(), WorkflowError> {
-        self.inner.set_answered(port)
-    }
-
-    /// Bind an unsubmitted exported output lease as a graph destination
-    /// ([`Self::set`]). The tensor is only exposed to the checked graph
-    /// attachment.
-    pub fn set_reserved_export(
-        &mut self,
-        charges: &Charges,
-        port: &NativePort,
-        outputs: &NativeGraphOutputs,
-        result: &WorkflowTensor,
-    ) -> Result<(), WorkflowError> {
-        self.inner
-            .set_reserved_export(charges.inner(), port.inner, &outputs.inner, result.inner)
-    }
-}
-
-pub struct NativeGraphSlot {
-    inner: seismic_runtime::native::graph::NativeGraphSlot,
-}
-
-impl NativeGraphSlot {
-    pub fn write_input(&mut self, port: &NativePort, bytes: &[u8]) -> Result<(), TensorError> {
-        self.inner.write_input(port.inner, bytes)
-    }
-    pub fn attach(
-        &mut self,
-        bindings: NativeGraphBindings,
-        outputs: NativeGraphOutputs,
-    ) -> Result<ReadyNativeGraphRun<'_>, CallError> {
-        self.inner
-            .attach(bindings.inner, outputs.inner)
-            .map(|inner| ReadyNativeGraphRun { inner })
-    }
-}
-
-pub struct NativeGraphOutputs {
-    inner: seismic_runtime::native::graph::NativeGraphOutputs,
-}
-
-impl NativeGraphOutputs {
-    /// Reset a completed run's outputs in place for reuse by the same plan
-    /// after all exported tensor handles have been released.
-    pub fn reuse(self) -> Result<Self, WorkflowError> {
-        self.inner
-            .reuse()
-            .map(|inner| NativeGraphOutputs { inner })
-    }
-    pub fn recycle(self) -> Result<NativeGraphFamilyOutputSlot, WorkflowError> {
-        self.inner
-            .recycle()
-            .map(|inner| NativeGraphFamilyOutputSlot { inner })
-    }
-    pub fn exported(&self, result: &WorkflowTensor) -> Option<Tensor> {
-        self.inner
-            .exported_tensor(result.inner)
-            .map(|inner| Tensor { inner })
-    }
-
-    /// The value park node `port` of the queued run took on its timeline
-    /// (`NativeGraphBindings::set_park`); `None` where it binds nothing:
-    /// the device's kernels park themselves, it was bound answered, or the
-    /// run encodes none of its call's launches.
-    pub fn park(&self, port: NativeTimelinePort<timeline::Parks>) -> Option<u64> {
-        self.inner.park(port)
-    }
-}
-
-pub struct ReadyNativeGraphRun<'a> {
-    inner: seismic_runtime::native::graph::ReadyNativeGraphRun<'a>,
-}
-
-impl ReadyNativeGraphRun<'_> {
-    /// Submit without waiting. The outputs can be bound into later runs at
-    /// once; host reads of exported tensors wait for this run. The
-    /// completion reports its outcome.
-    pub fn submit(self) -> Result<(NativeGraphOutputs, NativeGraphCompletion), CallError> {
-        self.inner.submit().map(|(inner, completion)| {
-            (
-                NativeGraphOutputs { inner },
-                NativeGraphCompletion { inner: completion },
-            )
-        })
-    }
-
-    /// Append this run to `sequence` instead of submitting it: every run
-    /// queued on a sequence is submitted as one unit of device work, in
-    /// queue order. The outputs may be bound into later queued runs at
-    /// once; host reads of them are valid only after the sequence is
-    /// submitted.
-    pub fn queue(
-        self,
-        sequence: &mut NativeGraphSequence,
-    ) -> Result<NativeGraphOutputs, CallError> {
-        self.inner
-            .queue(&mut sequence.inner)
-            .map(|inner| NativeGraphOutputs { inner })
-    }
-
-    /// [`Self::queue`], the run sampled for its spans' device time: each
-    /// mark of its plan ([`NativeGraph::span_mark`]) stamped as the device
-    /// passes it, read through the returned spans once the run's work
-    /// completes ([`NativeSpans::seconds`]). Why the device's backend times
-    /// no span (Metal, the CPU).
-    pub fn queue_sampled(
-        self,
-        sequence: &mut NativeGraphSequence,
-    ) -> Result<(NativeGraphOutputs, NativeSpans), CallError> {
-        self.inner
-            .queue_sampled(&mut sequence.inner)
-            .map(|(inner, spans)| (NativeGraphOutputs { inner }, spans))
-    }
-}
-
-/// Ledger reservation for whole-step `DirectGraph`s on a [`Device`]; released
-/// automatically when this hold and all [`CompiledWholeStep`] / in-flight
-/// completions authorized by it drop.
-pub struct WholeStepGraphHold(Arc<seismic_runtime::native::GraphHold>);
-
-impl WholeStepGraphHold {
-    /// The private graph census reserved by this hold.
-    pub fn census(&self) -> GraphCensus {
-        self.0.census()
-    }
-
-    /// The portion of [`Self::census`] currently debited by live compiled
-    /// whole-step descriptors.
-    pub fn debited_census(&self) -> GraphCensus {
-        self.0.debited_census()
-    }
-}
-
-/// Graph runs queued for one submission (one Metal command buffer, one
-/// CUDA graph launch), executed in queue order as if submitted one by one.
-pub struct NativeGraphSequence {
-    inner: seismic_runtime::native::graph::NativeGraphSequence,
-}
-
-impl NativeGraphSequence {
-    pub fn is_empty(&self) -> bool {
-        self.inner.is_empty()
-    }
-    /// Wait on `fence` (`cuStreamWaitEvent` on CUDA, `MTLSharedEvent` on Metal,
-    /// timeline semaphore on Vulkan) before running any work queued in this
-    /// sequence.
-    pub fn wait_fence(&mut self, fence: TransferSync) -> Result<(), CallError> {
-        self.inner.wait_fence(fence.inner)
-    }
-    /// Wait on `sync` before running any work queued in this sequence
-    /// (delegates to [`Self::wait_fence`]).
-    pub fn follow_transfer(&mut self, sync: TransferSync) -> Result<(), CallError> {
-        self.wait_fence(sync)
-    }
-    /// Issue a same-stream device-to-device copy (`cuMemcpyDtoDAsync` on CUDA)
-    /// from `source` to `destination` immediately before this sequence's graph
-    /// launches.
-    pub fn copy_device(
-        &mut self,
-        source: &Tensor,
-        destination: &Tensor,
-        bytes: u64,
-    ) -> Result<(), CallError> {
-        self.inner.copy_device(source.inner(), destination.inner(), bytes)
-    }
-    /// Insert a `Timeline<Gate>` wait at the current point in the sequence
-    /// (before the next queued run), enabling non-blocking submission ahead of
-    /// asynchronous host/DMA completion.
-    pub fn wait_gate(&mut self, gate: &Timeline<timeline::Gate>, value: u64) -> Result<(), CallError> {
-        self.inner.wait_gate(&gate.host, value)
-    }
-    /// Insert an external CUDA operation (`BatchMemOp` or raw `Kernel`) at the
-    /// current point in the sequence (before run 0, between any two runs, or
-    /// after the last run).
-    ///
-    /// # Safety
-    /// Every address, kernel handle, parameter layout, and backing allocation
-    /// referenced by `op` must be valid for this sequence's CUDA device and
-    /// outlive GPU completion (including permanent quarantine on drain/fence
-    /// failure).
-    pub unsafe fn push_cuda_external_op(&mut self, op: seismic_runtime::DirectExternalOp) {
-        unsafe { self.inner.push_cuda_external_op(op) };
-    }
-    /// Inject a direct-fallback enqueue failure right after issuing `after_ops`
-    /// CUDA external ops to verify non-blocking partial-enqueue quarantine.
-    pub fn fail_direct_after_external_ops(&mut self, after_ops: usize) {
-        self.inner.fail_direct_after_external_ops(after_ops);
-    }
-    /// Compile this whole-step CUDA sequence into an immutable, zero-rebuild
-    /// [`CompiledWholeStep`] replay descriptor authorized strictly by `hold`'s
-    /// private ledger census. Returns `Ok(Err(self))` if `hold` is `None`,
-    /// not eligible, or the sequence exceeds `hold`'s private census.
-    /// Exact [`GraphCensus`] required to compile this sequence with
-    /// [`Self::compile_whole_step`], or `None` if ineligible.
-    /// Return the exact [`GraphCensus`] required by [`Self::compile_whole_step`].
-    pub fn whole_step_census(&self) -> Option<GraphCensus> {
-        self.inner.whole_step_census()
-    }
-
-    /// Return the exact [`GraphCensus`] required by [`Self::compile_whole_step_dag`].
-    pub fn whole_step_dag_census(&self) -> Option<GraphCensus> {
-        self.inner.whole_step_dag_census()
-    }
-
-    pub fn compile_whole_step(
-        self,
-        hold: Option<&WholeStepGraphHold>,
-    ) -> Result<Result<CompiledWholeStep, Self>, CallError> {
-        match self.inner.compile_whole_step(hold.map(|h| &h.0))? {
-            Ok(inner) => Ok(Ok(CompiledWholeStep { inner })),
-            Err(inner) => Ok(Err(Self { inner })),
-        }
-    }
-
-    /// Compile this multi-lane DAG sequence into one reusable [`CompiledWholeStep`].
-    pub fn compile_whole_step_dag(
-        self,
-        hold: Option<&WholeStepGraphHold>,
-    ) -> Result<Result<CompiledWholeStep, Self>, CallError> {
-        match self.inner.compile_whole_step_dag(hold.map(|h| &h.0))? {
-            Ok(inner) => Ok(Ok(CompiledWholeStep { inner })),
-            Err(inner) => Ok(Err(Self { inner })),
-        }
-    }
-
-    /// Queue one or more compute runs inside a multi-lane DAG depending on
-    /// `deps`, returning `(output, sink_node)`.
-    pub fn dag_run<T, E>(
-        &mut self,
-        deps: &[DagNode],
-        build: impl FnOnce(&mut Self) -> Result<T, E>,
-    ) -> Result<(T, DagNode), E> {
-        let start_run = self.inner.begin_dag_run(deps);
-        match build(self) {
-            Ok(out) => {
-                let node = self.inner.finish_dag_run(start_run, deps);
-                Ok((out, node))
-            }
-            Err(err) => {
-                self.inner.abort_dag_run(start_run);
-                Err(err)
-            }
-        }
-    }
-
-    /// Combine multiple [`DagNode`]s into a single dependency handle with zero
-    /// extra CUDA graph nodes.
-    pub fn dag_join(&mut self, deps: &[DagNode]) -> DagNode {
-        self.inner.dag_join(deps)
-    }
-
-    /// Append an external CUDA kernel node depending on explicit `deps`.
-    ///
-    /// # Safety
-    /// Same safety contract as [`DirectExternalOp::kernel`].
-    pub unsafe fn push_dag_kernel(&mut self, op: DirectExternalOp, deps: &[DagNode]) -> DagNode {
-        unsafe { self.inner.push_dag_kernel(op, deps) }
-    }
-
-    /// Append a `cuGraphAddBatchMemOpNode` depending on explicit `deps`.
-    ///
-    /// # Safety
-    /// Same safety contract as [`DirectExternalOp::batch_mem_op`].
-    pub unsafe fn push_dag_batch_mem_op(
-        &mut self,
-        ops: Vec<(BatchOpKind, u64, u32)>,
-        deps: &[DagNode],
-    ) -> DagNode {
-        unsafe { self.inner.push_dag_batch_mem_op(ops, deps) }
-    }
-
-    /// Append a Copy-Engine `cuGraphAddMemcpyNode` (`DtoH`) depending on `deps`.
-    ///
-    /// # Safety
-    /// `dst_host` and `src_dev` must name valid live allocations of at least
-    /// `bytes` bytes (`bytes > 0`) outliving GPU completion.
-    pub unsafe fn push_dag_memcpy_dtoh(
-        &mut self,
-        dst_host: *mut u8,
-        src_dev: u64,
-        bytes: usize,
-        deps: &[DagNode],
-    ) -> DagNode {
-        unsafe { self.inner.push_dag_memcpy_dtoh(dst_host, src_dev, bytes, deps) }
-    }
-
-    /// Append a Copy-Engine `cuGraphAddMemcpyNode` (`HtoD`) depending on `deps`.
-    ///
-    /// # Safety
-    /// `dst_dev` and `src_host` must name valid live allocations of at least
-    /// `bytes` bytes (`bytes > 0`) outliving GPU completion.
-    pub unsafe fn push_dag_memcpy_htod(
-        &mut self,
-        dst_dev: u64,
-        src_host: *const u8,
-        bytes: usize,
-        deps: &[DagNode],
-    ) -> DagNode {
-        unsafe { self.inner.push_dag_memcpy_htod(dst_dev, src_host, bytes, deps) }
-    }
-
-    /// Emit all CUDA Graph DAG nodes for one Copy-Engine pipelined `AllReduce`
-    /// barrier with explicit TX/RX/reduce concurrency dependencies.
-    ///
-    /// # Safety
-    /// `ops` must have been produced by `collectives::CollectiveGroup::pipelined_all_reduce_dag_ops`
-    /// for this rank's prepared flight, with all referenced buffers outliving
-    /// GPU completion (including quarantine).
-    pub unsafe fn push_pipelined_all_reduce_dag(
-        &mut self,
-        ops: &seismic_collectives::PipelinedAllReduceDagOps,
-        graph_entry: DagNode,
-        compute_ready: DagNode,
-        prev_tx_done: Option<DagNode>,
-        prev_reduce_done: Option<DagNode>,
-    ) -> PipelinedAllReduceDagTokens {
-        let tx_src_ready = if let Some(ref pack_op) = ops.pack_op {
-            let mut pack_deps = Vec::with_capacity(2);
-            pack_deps.push(compute_ready);
-            if let Some(prev_tx) = prev_tx_done {
-                pack_deps.push(prev_tx);
-            }
-            unsafe { self.push_dag_kernel(pack_op.clone(), &pack_deps) }
-        } else {
-            compute_ready
-        };
-
-        let tx_reuse_tok = ops.tx_reuse_wait_op.as_ref().map(|wait_op| {
-            let dep = prev_tx_done.unwrap_or(graph_entry);
-            let wait_ops = wait_op
-                .as_batch_mem_ops()
-                .expect("tx_reuse_wait_op must be BatchMemOp")
-                .to_vec();
-            unsafe { self.push_dag_batch_mem_op(wait_ops, &[dep]) }
-        });
-
-        let mut prev_tx_copy: Option<DagNode> = None;
-        for (c, chunk) in ops.tx_chunks.iter().enumerate() {
-            let mut copy_deps = Vec::with_capacity(2);
-            if c == 0 {
-                copy_deps.push(tx_src_ready);
-                if let Some(reuse_tok) = tx_reuse_tok {
-                    copy_deps.push(reuse_tok);
-                } else if ops.pack_op.is_none() {
-                    if let Some(prev_tx) = prev_tx_done {
-                        copy_deps.push(prev_tx);
-                    }
-                }
-            } else {
-                copy_deps.push(prev_tx_copy.expect("TX chunk > 0 has preceding TX copy"));
-            }
-            let copy_tok = unsafe {
-                self.push_dag_memcpy_dtoh(
-                    chunk.dst_host as *mut u8,
-                    chunk.src_dev,
-                    chunk.bytes,
-                    &copy_deps,
-                )
-            };
-            let _flag_tok = unsafe {
-                self.push_dag_batch_mem_op(
-                    vec![(BatchOpKind::Write, chunk.tx_flag_dev_addr, 1)],
-                    &[copy_tok],
-                )
-            };
-            prev_tx_copy = Some(copy_tok);
-        }
-        let tx_done = prev_tx_copy.expect("PipelinedAllReduceDagOps has >= 1 TX chunk");
-
-        let mut prev_rx_wait: Option<DagNode> = None;
-        let mut prev_rx_copy: Option<DagNode> = None;
-        for (c, chunk) in ops.rx_chunks.iter().enumerate() {
-            let wait_dep = if c == 0 {
-                prev_reduce_done.unwrap_or(graph_entry)
-            } else {
-                prev_rx_wait.expect("RX chunk > 0 has preceding RX wait")
-            };
-            let wait_tok = unsafe {
-                self.push_dag_batch_mem_op(
-                    vec![(BatchOpKind::WaitEq, chunk.wait_tx_flag_dev_addr, 1)],
-                    &[wait_dep],
-                )
-            };
-            let mut copy_deps = Vec::with_capacity(2);
-            copy_deps.push(wait_tok);
-            if let Some(prev_copy) = prev_rx_copy {
-                copy_deps.push(prev_copy);
-            }
-            let copy_tok = unsafe {
-                self.push_dag_memcpy_htod(
-                    chunk.dst_dev,
-                    chunk.src_host as *const u8,
-                    chunk.bytes,
-                    &copy_deps,
-                )
-            };
-            prev_rx_wait = Some(wait_tok);
-            prev_rx_copy = Some(copy_tok);
-        }
-        let last_rx_copy = prev_rx_copy.expect("PipelinedAllReduceDagOps has >= 1 RX chunk");
-        let rx_done_ops = ops
-            .rx_done_write_op
-            .as_batch_mem_ops()
-            .expect("rx_done_write_op must be BatchMemOp")
-            .to_vec();
-        let rx_done = unsafe { self.push_dag_batch_mem_op(rx_done_ops, &[last_rx_copy]) };
-        let reduce_done =
-            unsafe { self.push_dag_kernel(ops.reduce_op.clone(), &[compute_ready, last_rx_copy]) };
-        PipelinedAllReduceDagTokens {
-            tx_done,
-            rx_done,
-            reduce_done,
-        }
-    }
-    /// Submit every queued run without waiting; the completion reports all
-    /// of them.
-    pub fn submit(self) -> Result<NativeGraphCompletion, CallError> {
-        self.inner
-            .submit()
-            .map(|inner| NativeGraphCompletion { inner })
-    }
-    /// Submit every queued run and return both its [`NativeGraphCompletion`]
-    /// and a [`TransferSync`] signal fence (`DeviceAndHost` on GPU backends,
-    /// `HostOnly` on CPU).
-    pub fn submit_signaled(self) -> Result<(NativeGraphCompletion, TransferSync), CallError> {
-        self.inner
-            .submit_signaled()
-            .map(|(inner, sync)| (NativeGraphCompletion { inner }, TransferSync { inner: sync }))
-    }
-}
-
-/// Node handles returned by [`NativeGraphSequence::push_pipelined_all_reduce_dag`]
-/// for wiring explicit Copy-Engine + compute reduction dependencies across
-/// layers and microbatches.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PipelinedAllReduceDagTokens {
-    /// Final TX chunk completion token (`MemcpyDtoH`), guarding `local_bf16` and
-    /// `tx_reuse_wait` across subslot reuse.
-    pub tx_done: DagNode,
-    /// Completion token of `Write(rx_done_flag[b][rank], 1)`.
-    pub rx_done: DagNode,
-    /// Local HBM reduction completion token (`reduce2_{f32|bf16}`), guarding
-    /// subsequent compute and `peer_vram` anti-overwrite across subslot reuse.
-    pub reduce_done: DagNode,
-}
-
-/// Dynamic timeline binding passed to [`CompiledWholeStep::launch_with_timelines`]
-/// matching the compiled sequence's `Wait` / `Signal` timeline operations in
-/// exact order.
-#[derive(Clone)]
-pub enum WholeStepTimelineBinding {
-    Wait {
-        timeline: Timeline<timeline::Gate>,
-        value: u64,
-    },
-    Signal {
-        timeline: Timeline<timeline::Reached>,
-        value: u64,
-    },
-}
-
-/// Immutable, pre-validated whole-step CUDA `DirectGraph` replay descriptor
-/// launching in one `cuGraphLaunch` without per-step sequence reconstruction.
-pub struct CompiledWholeStep {
-    inner: seismic_runtime::native::graph::CompiledWholeStep,
-}
-
-impl CompiledWholeStep {
-    /// Inject a post-launch event-record failure on the next [`Self::launch`]
-    /// call (for testing non-blocking `Unfenced` quarantine).
-    pub fn fail_next_event_record(&self) {
-        self.inner.fail_next_event_record();
-    }
-
-    /// Launch this compiled whole-step graph on the compute stream.
-    pub fn launch(&self) -> Result<NativeGraphCompletion, CallError> {
-        self.inner
-            .launch()
-            .map(|inner| NativeGraphCompletion { inner })
-    }
-
-    /// Launch this compiled whole-step graph after updating its dynamic
-    /// `Wait`/`Signal` timeline word nodes via `cuGraphExecBatchMemOpNodeSetParams`.
-    pub fn launch_with_timelines(
-        &self,
-        bindings: &[WholeStepTimelineBinding],
-    ) -> Result<NativeGraphCompletion, CallError> {
-        if bindings.is_empty() {
-            return self.launch();
-        }
-        let runtime_bindings: Vec<seismic_runtime::native::graph::WholeStepTimelineBinding> =
-            bindings
-                .iter()
-                .map(|b| match b {
-                    WholeStepTimelineBinding::Wait { timeline, value } => {
-                        seismic_runtime::native::graph::WholeStepTimelineBinding::Wait {
-                            timeline: Arc::clone(&timeline.host),
-                            value: *value,
-                        }
-                    }
-                    WholeStepTimelineBinding::Signal { timeline, value } => {
-                        seismic_runtime::native::graph::WholeStepTimelineBinding::Signal {
-                            timeline: Arc::clone(&timeline.host),
-                            value: *value,
-                        }
-                    }
-                })
-                .collect();
-        self.inner
-            .launch_with_timelines(&runtime_bindings)
-            .map(|inner| NativeGraphCompletion { inner })
-    }
-}
-
-/// The outcome of one submitted native graph run.
-#[must_use = "a native graph completion reports whether the run succeeded"]
-pub struct NativeGraphCompletion {
-    inner: seismic_runtime::native::graph::NativeGraphCompletion,
-}
-
-impl NativeGraphCompletion {
-    pub fn is_complete(&self) -> bool {
-        self.inner.is_complete()
-    }
-    pub fn has_issue_failure(&self) -> bool {
-        self.inner.has_issue_failure()
-    }
-    pub fn wait(self) -> Result<(), CallError> {
-        self.inner.wait()
-    }
-}
-
-/// The only workflow phase that accepts nodes. It owns symbolic producer edges
-/// and no bound policy or live device resources.
-pub struct WorkflowDraft {
-    inner: seismic_runtime::api::kernel::WorkflowDraftAny,
-}
-
-/// A completely bound workflow. Selection, concrete output descriptors,
-/// hazards, lifetimes, and allocation requirements are fixed; no capacity or
-/// native resources have been acquired.
-pub struct BoundWorkflow {
-    inner: seismic_runtime::api::kernel::BoundWorkflowAny,
-}
-
-/// A graph-wide admitted workflow. It owns all reservations, allocations,
-/// persistent leases, and access permits required for submission.
-pub struct AdmittedWorkflow {
-    inner: seismic_runtime::api::kernel::AdmittedWorkflowAny,
-}
-
-/// Completion owner for a submitted workflow. It retains the native execution
-/// and all admitted resources until the first typed resolution completes it;
-/// later result groups resolve from the completed table without resubmission.
-pub struct WorkflowCompletion {
-    inner: seismic_runtime::api::kernel::WorkflowCompletionAny,
-}
-
-impl WorkflowDraft {
-    /// A planned workflow on `charges`' device, every allocation its runs
-    /// make charged to them; refused on a native-only backend.
-    pub fn new(charges: &Charges) -> Result<Self, WorkflowError> {
-        seismic_runtime::api::kernel::workflow(charges.inner()).map(|inner| Self { inner })
-    }
-
-    pub fn enqueue<E: Entry>(
-        &mut self,
-        kernel: &Kernel<E>,
-        args: E::WorkflowArgs<'_>,
-    ) -> Result<E::WorkflowResults, WorkflowError> {
-        let encoded = E::encode_workflow(args);
-        let pending =
-            seismic_runtime::api::kernel::enqueue(&mut self.inner, &kernel.inner, encoded)?;
-        Ok(E::decode_workflow(pending))
-    }
-
-    pub fn bind(self) -> Result<BoundWorkflow, CallError> {
-        seismic_runtime::api::kernel::bind_workflow(self.inner).map(|inner| BoundWorkflow { inner })
-    }
-}
-
-impl BoundWorkflow {
-    pub fn admit(self) -> Result<AdmittedWorkflow, CallError> {
-        seismic_runtime::api::kernel::admit_workflow(self.inner)
-            .map(|inner| AdmittedWorkflow { inner })
-    }
-}
-
-impl AdmittedWorkflow {
-    pub fn submit(self) -> Result<WorkflowCompletion, CallError> {
-        seismic_runtime::api::kernel::submit_workflow(self.inner)
-            .map(|inner| WorkflowCompletion { inner })
-    }
-}
-
-impl WorkflowCompletion {
-    pub fn resolve<E: Entry>(&self, outputs: E::WorkflowResults) -> Result<E::Results, CallError> {
-        let outputs = E::workflow_outputs(outputs);
-        let decoded = self.inner.resolve(outputs)?;
-        Ok(E::decode(decoded))
-    }
-}
-
-impl<E: Entry> Kernel<E> {
-    pub fn feedback_report(&self) -> Option<&FeedbackReport> {
-        self.inner.feedback_report()
-    }
-
-    /// Prepare on `charges`' device, a feedback preparation's trials
-    /// allocated through `charges`.
-    fn prepare(
-        charges: &Charges,
-        options: PreparationOptions,
-        bindings: seismic_lang::entry::ElementBindings,
-    ) -> Result<Self, LoadError> {
-        let module = E::module().map_err(LoadError::Bundle)?;
-        let entry = E::resolve(&module).map_err(LoadError::Bundle)?;
-        seismic_runtime::api::kernel::prepare(
-            module.checked(),
-            entry.id(),
-            bindings,
-            charges.inner(),
-            options,
-        )
-        .map(|inner| Self {
-            inner: Arc::new(inner),
-            marker: std::marker::PhantomData,
-        })
-        .map_err(LoadError::from_prepare)
-    }
-
-    /// A call, every allocation it makes charged to `charges`.
-    pub fn call(&self, charges: &Charges, args: E::Args<'_>) -> Result<E::Results, CallError> {
-        let encoded = E::encode(args);
-        let decoded = seismic_runtime::api::kernel::call(&self.inner, charges.inner(), encoded)?;
-        Ok(E::decode(decoded))
-    }
-}
-
-impl<E: Entry> NativeKernel<E> {
-    /// The device storage this prepared specialization holds: its
-    /// scalar-result slots ([`Entry::NATIVE_SCALAR_RESULT_BYTES`]).
-    pub fn scalar_result_bytes(&self) -> u64 {
-        self.inner.scalar_result_bytes()
-    }
-
-    /// The unrounded bytes placed in a standalone call's scratch
-    /// regions for `args`: its sync region and its body together.
-    pub fn standalone_scratch_bytes(&self, args: E::Args<'_>) -> Result<u64, CallError> {
-        self.inner.standalone_scratch_bytes(E::encode(args))
-    }
-
-    /// Whether result `ordinal` binds through a record table (`records (result ordinal)`).
-    pub fn records_result(&self, ordinal: usize) -> bool {
-        self.inner.records_result(ordinal)
-    }
-
-    fn prepare(
-        device: &Device,
-        specialization: NativeSpecialization,
-        bindings: seismic_lang::entry::ElementBindings,
-        cpu: Option<&'static native_cpu::CpuNativeKernels>,
-    ) -> Result<Self, LoadError> {
-        let module = E::module().map_err(LoadError::Bundle)?;
-        let entry = E::resolve(&module).map_err(LoadError::Bundle)?;
-        seismic_runtime::api::kernel::prepare_native(
-            module.checked(),
-            entry.id(),
-            bindings,
-            device.inner(),
-            specialization,
-            cpu,
-        )
-        .map(|inner| Self {
-            inner: Arc::new(inner),
-            marker: std::marker::PhantomData,
-        })
-        .map_err(LoadError::from_prepare)
-    }
-
-    /// The specialization this kernel was formed under.
-    pub fn specialization(&self) -> &NativeSpecialization {
-        self.inner.specialization()
-    }
-
-    /// Check the launches of a call whose dimensions are `dimensions`
-    /// against the formed functions and the device limits, as a call's are
-    /// checked from its arguments: whether the kernel serves a shape no
-    /// argument set at hand takes.
-    pub fn admits(
-        &self,
-        dimensions: &std::collections::BTreeMap<String, u64>,
-    ) -> Result<(), CallError> {
-        self.inner.admits(dimensions)
-    }
-
-    /// What was formed: backend, bindings, specialization, source digest
-    /// and toolchain.
-    pub fn artifact(&self) -> &NativeArtifactIdentity {
-        self.inner.artifact()
-    }
-
-    /// What each launch's program uses, in ordinal order: its threads and
-    /// what its backend's compiler reports (CUDA's registers and local
-    /// bytes a thread, Vulkan's pipeline statistics); none for a launch not
-    /// formed.
-    pub fn launch_programs(&self) -> Vec<Option<LaunchProgram>> {
-        self.inner.launch_programs()
-    }
-
-    /// Calls cycling through `rotation`, each argument set validated and
-    /// placed once with results of its own, as [`measure::measure`] times
-    /// them.
-    pub fn point(&self, charges: &Charges, rotation: Vec<E::Args<'_>>) -> Result<KernelPoint, CallError> {
-        self.inner
-            .point(charges.inner(), rotation.into_iter().map(E::encode).collect())
-    }
-
-    /// A call, its results and scratch allocated through `charges`.
-    pub fn call(&self, charges: &Charges, args: E::Args<'_>) -> Result<E::Results, CallError> {
-        let encoded = E::encode(args);
-        let decoded = seismic_runtime::api::kernel::call_native(&self.inner, charges.inner(), encoded)?;
-        Ok(E::decode(decoded))
-    }
-
-    /// [`Self::call`] of a call whose every awaited (`&await`) word already
-    /// holds its answer, written by the host before the call: it waits for
-    /// nothing, so it runs on every backend, where kernels park and where a
-    /// graph's park is a submission boundary alike (a graph binds such a
-    /// park answered: `NativeGraphBindings::set_answered`).
-    pub fn call_answered(&self, charges: &Charges, args: E::Args<'_>) -> Result<E::Results, CallError> {
-        let encoded = E::encode(args);
-        let decoded = seismic_runtime::api::kernel::call_native_answered(&self.inner, charges.inner(), encoded)?;
-        Ok(E::decode(decoded))
-    }
-
-    /// Execute into caller-owned tensor results after validating their checked
-    /// representation, device, and extents. Scalar results remain returned.
-    pub fn call_into(
-        &self,
-        charges: &Charges,
-        args: E::Args<'_>,
-        outputs: E::OutputArgs<'_>,
-    ) -> Result<E::Results, CallError> {
-        let encoded = E::encode(args);
-        let encoded_outputs = E::encode_outputs(outputs);
-        let decoded =
-            seismic_runtime::api::kernel::call_native_into(&self.inner, charges.inner(), encoded, encoded_outputs)?;
-        Ok(E::decode(decoded))
-    }
-
-    /// Enqueue multiple zero-scratch, tensor-output invocations of this native
-    /// kernel onto `transfer`'s CUDA stream inside one signaled `DirectBatch`,
-    /// waiting on any pending slab-adoption copies (`AdoptFence`) for all
-    /// inputs and supplied outputs, ordering after `wait_fences`, validating
-    /// same-device ownership, fence-tracking every input and output allocation
-    /// on the transfer queue, preserving pre-issue vs possibly-issued
-    /// [`TransferError`] disposition, and returning `(value, TransferSync)`
-    /// for downstream consumers (or `None` when `items` is empty).
-    pub fn enqueue_many_into_transfer<'a>(
-        &self,
-        transfer: &Transfer,
-        wait_fences: &[&TransferSync],
-        items: impl IntoIterator<Item = (E::Args<'a>, E::OutputArgs<'a>)>,
-    ) -> Result<Option<(u64, TransferSync)>, TransferError> {
-        let encoded: Vec<_> = items
-            .into_iter()
-            .map(|(args, outputs)| (E::encode(args), E::encode_outputs(outputs)))
-            .collect();
-        let inner_fences: Vec<&seismic_runtime::native::transfer::TransferSync> =
-            wait_fences.iter().map(|fence| &fence.inner).collect();
-        let out = seismic_runtime::api::kernel::enqueue_native_many_into_transfer(
-            &self.inner,
-            &transfer.inner,
-            &inner_fences,
-            encoded,
-        )?;
-        Ok(out.map(|(value, inner)| (value, TransferSync { inner })))
-    }
-}
-
-impl<E: Entry> Clone for NativeKernel<E> {
-    fn clone(&self) -> Self {
-        Self {
-            inner: self.inner.clone(),
-            marker: std::marker::PhantomData,
-        }
-    }
-}
-
-impl<E: Entry> fmt::Debug for NativeKernel<E> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("NativeKernel")
-            .field("entry", &E::NAME)
-            .finish()
-    }
-}
-
-impl<E: Entry> Clone for Kernel<E> {
-    fn clone(&self) -> Self {
-        Self {
-            inner: self.inner.clone(),
-            marker: std::marker::PhantomData,
-        }
-    }
-}
-
-impl<E: Entry> fmt::Debug for Kernel<E> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Kernel").field("entry", &E::NAME).finish()
-    }
-}
-
-/// Helpers generated code composes. Not for hand-written use.
-#[doc(hidden)]
-pub mod generated {
-    use super::*;
-
-    pub use std::sync::OnceLock;
-
-    use seismic_runtime::api::kernel::EncodedScalar;
-    pub use seismic_runtime::api::kernel::{
-        DecodedResults, EncodedArgs, EncodedOutputs, EncodedWorkflowArgs, PendingWorkflowResults,
-        WorkflowResultRef,
-    };
-
-    /// Opaque checked module token used only by generated bindings. Consumers
-    /// can name the type because Rust trait implementations must, but cannot
-    /// inspect or construct the compiler artifact it owns.
-    pub struct Module {
-        checked: Arc<seismic_lang::checked::CheckedModule>,
-        /// The contract of every entry and element binding graph metadata
-        /// has bound in this process (`EntryContract`), each formed once:
-        /// graphs bind the same few over and over, and forming one per graph
-        /// makes assessment many times slower. After assessing every
-        /// assessment fixture on Metal, these and their evaluated shapes
-        /// are at most 42 MB of what the process holds beyond the decoded
-        /// module (3 MB of it evaluated shapes), and assessing them all
-        /// again adds nothing.
-        entry_contracts: std::sync::Mutex<Vec<EntryContract>>,
-    }
-
-    /// What graph metadata reads of one checked entry at one element
-    /// binding: its call schema and its compiled tensor shapes. The
-    /// monomorphized entry they are derived from (`LogicalEntry`, its
-    /// arena and semantic program) is formed to derive them and dropped:
-    /// nothing else of it is read, and it is most of its size.
-    struct EntryContract {
-        entry: seismic_lang::ids::EntryId,
-        bindings: seismic_lang::entry::ElementBindings,
-        schema: Arc<seismic_lang::entry::CallSchema>,
-        shapes: Arc<seismic_lang::entry::CompiledEntryShapes>,
-    }
-
-    /// The compiled shapes every module of the process retains in its
-    /// cache: each memoizes the shapes it has evaluated
-    /// (`CompiledEntryShapes::forget_evaluated`).
-    static RETAINED_ENTRY_SHAPES: std::sync::Mutex<
-        Vec<std::sync::Weak<seismic_lang::entry::CompiledEntryShapes>>,
-    > = std::sync::Mutex::new(Vec::new());
-
-    /// Forget the evaluated shapes held by every live module's compiled entry
-    /// shapes, and return how many evaluated entry shapes were released.
-    /// Invoked only when the last active [`crate::PlanningSession`] ends.
-    pub(super) fn forget_retained_entry_shapes() -> usize {
-        let mut retained = RETAINED_ENTRY_SHAPES
-            .lock()
-            .expect("retained entry shapes poisoned");
-        retained.retain(|shapes| shapes.strong_count() > 0);
-        retained
-            .iter()
-            .filter_map(std::sync::Weak::upgrade)
-            .map(|shapes| shapes.forget_evaluated())
-            .sum()
-    }
-
-    /// Opaque proof that a generated entry name resolved in its own checked
-    /// module. Generated code can pass it back to Seismic, but consumers
-    /// never observe or fabricate compiler entry identifiers.
-    pub struct EntryToken(seismic_lang::ids::EntryId);
-
-    pub use seismic_compiler::feedback::InvocationParameter;
-    pub use seismic_lang::expr::SymbolValue;
-
-    pub fn invocation_scope<E: Entry>() -> Result<InvocationScope, CheckedBundleError> {
-        let module = E::module()?;
-        let entry = E::resolve(&module)?;
-        let stable = module
-            .checked()
-            .entries()
-            .iter()
-            .find(|candidate| candidate.id == entry.id())
-            .expect("resolved entry belongs to module")
-            .stable;
-        Ok(InvocationScope::for_entry(stable))
-    }
-
-    impl EntryToken {
-        pub(super) fn id(&self) -> seismic_lang::ids::EntryId {
-            self.0
-        }
-    }
-
-    impl Module {
-        fn new(checked: seismic_lang::checked::CheckedModule) -> Self {
-            Self {
-                checked: Arc::new(checked),
-                entry_contracts: std::sync::Mutex::new(Vec::new()),
-            }
-        }
-
-        /// The checked module the bundle holds: every source the build
-        /// checked, over the standard library, as the generated bindings
-        /// prepare and interpret it.
-        pub fn checked(&self) -> &seismic_lang::checked::CheckedModule {
-            &self.checked
-        }
-
-        fn checked_arc(&self) -> Arc<seismic_lang::checked::CheckedModule> {
-            Arc::clone(&self.checked)
-        }
-        #[doc(hidden)]
-        pub fn entry_named(&self, name: &str) -> Option<EntryToken> {
-            self.checked.entry_named(name).map(EntryToken)
-        }
-
-        /// The call schema and compiled tensor shapes of `entry` at
-        /// `bindings` (`EntryContract`), formed on first use.
-        fn entry_contract(
-            &self,
-            entry: seismic_lang::ids::EntryId,
-            bindings: &seismic_lang::entry::ElementBindings,
-        ) -> Result<
-            (
-                Arc<seismic_lang::entry::CallSchema>,
-                Arc<seismic_lang::entry::CompiledEntryShapes>,
-            ),
-            seismic_lang::checked::SourceError,
-        > {
-            let held = |contracts: &[EntryContract]| {
-                contracts
-                    .iter()
-                    .find(|contract| contract.entry == entry && contract.bindings == *bindings)
-                    .map(|contract| (contract.schema.clone(), contract.shapes.clone()))
-            };
-            if let Some(contract) = held(
-                &self
-                    .entry_contracts
-                    .lock()
-                    .expect("entry contract mutex poisoned"),
-            ) {
-                return Ok(contract);
-            }
-            let logical = self.checked.entry(entry, bindings)?;
-            let schema = logical.shared_schema();
-            let shapes = Arc::new(logical.compile_tensor_shapes());
-            drop(logical);
-            let mut contracts = self
-                .entry_contracts
-                .lock()
-                .expect("entry contract mutex poisoned");
-            if let Some(contract) = held(&contracts) {
-                return Ok(contract);
-            }
-            RETAINED_ENTRY_SHAPES
-                .lock()
-                .expect("retained entry shapes poisoned")
-                .push(Arc::downgrade(&shapes));
-            contracts.push(EntryContract {
-                entry,
-                bindings: bindings.clone(),
-                schema: schema.clone(),
-                shapes: shapes.clone(),
-            });
-            Ok((schema, shapes))
-        }
-    }
-
-    #[cfg(test)]
-    mod entry_contract_tests {
-        use super::*;
-        use seismic_lang::checked::{check_source, SourceFile, SourceSet};
-
-        #[test]
-        fn forms_one_contract_per_element_binding() {
-            let source = SourceSet::new(vec![SourceFile {
-                path: "cache.seismic".into(),
-                text:
-                    "fn copy[N](input: &tensor[N] A) -> tensor[N] A:\n    return to_owned(input)\n"
-                        .into(),
-            }]);
-            let module = Module::new(check_source(source).unwrap());
-            let entry = module.entry_named("copy").unwrap().id();
-            let f32_binding =
-                seismic_lang::entry::ElementBindings::new().bind("A", Element::f32().id());
-            let (first_schema, first_shapes) = module.entry_contract(entry, &f32_binding).unwrap();
-            let (schema, shapes) = module.entry_contract(entry, &f32_binding).unwrap();
-            assert!(Arc::ptr_eq(&first_schema, &schema));
-            assert!(Arc::ptr_eq(&first_shapes, &shapes));
-            assert_eq!(module.entry_contracts.lock().unwrap().len(), 1);
-        }
-
-        #[test]
-        fn planning_session_isolates_concurrent_loads_and_releases_on_last_end() {
-            static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
-            let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-
-            let source = SourceSet::new(vec![SourceFile {
-                path: "session.seismic".into(),
-                text:
-                    "fn copy[N](input: &tensor[N] A) -> tensor[N] A:\n    return to_owned(input)\n"
-                        .into(),
-            }]);
-            let module = Module::new(check_source(source).unwrap());
-            let entry = module.entry_named("copy").unwrap().id();
-            let f32_binding =
-                seismic_lang::entry::ElementBindings::new().bind("A", Element::f32().id());
-            let (_, shapes) = module.entry_contract(entry, &f32_binding).unwrap();
-
-            let session_a = crate::PlanningSession::begin();
-            let session_b = crate::PlanningSession::begin();
-            assert!(Arc::ptr_eq(
-                session_a.caches.as_ref().unwrap(),
-                session_b.caches.as_ref().unwrap(),
-            ));
-
-            // Populate both a session-owned cache and an evaluated entry shape.
-            let cache_key = (0x1234usize, None, vec![64u64]);
-            session_a
-                .caches()
-                .scratch_walked
-                .write()
-                .unwrap()
-                .insert(cache_key.clone(), Arc::new(Vec::new()));
-            let _ = shapes.parameter_shape("input", &[("N", 16)]).unwrap();
-
-            // Ending session A while session B is still active must NOT wipe B's
-            // working set or forget evaluated entry shapes.
-            assert_eq!(session_a.finish(), None);
-            assert!(
-                session_b
-                    .caches()
-                    .scratch_walked
-                    .read()
-                    .unwrap()
-                    .contains_key(&cache_key),
-                "finishing one session must not clear another active session's cache"
-            );
-
-            // Ending the last active session drops the caches and forgets
-            // evaluated entry shapes.
-            let released = session_b
-                .finish()
-                .expect("last active session must release caches");
-            assert!(
-                released >= 1,
-                "expected at least 1 evaluated entry shape released, got {released}"
-            );
-            {
-                let state = crate::PLANNING_STATE.lock().unwrap();
-                assert_eq!(state.active, 0);
-                assert!(state.caches.is_none());
-            }
-
-            // A subsequent session starts with fresh, empty caches, and RAII
-            // drop (e.g. on error unwind) releases them too.
-            {
-                let session_c = crate::PlanningSession::begin();
-                assert!(session_c.caches().scratch_walked.read().unwrap().is_empty());
-                session_c
-                    .caches()
-                    .launch_walked
-                    .write()
-                    .unwrap()
-                    .insert(cache_key, Arc::new(Vec::new()));
-                let _ = shapes.parameter_shape("input", &[("N", 32)]).unwrap();
-            }
-            {
-                let state = crate::PLANNING_STATE.lock().unwrap();
-                assert_eq!(state.active, 0);
-                assert!(state.caches.is_none());
-            }
-            assert_eq!(shapes.forget_evaluated(), 0);
-        }
-    }
-
-    /// Opaque generated-code encoder. It preserves parameter order without
-    /// exposing compiler argument enums or mutable ABI vectors to consumers.
-    pub struct ArgsEncoder {
-        inner: EncodedArgs,
-    }
-
-    impl ArgsEncoder {
-        pub fn new() -> Self {
-            Self {
-                inner: EncodedArgs::new(),
-            }
-        }
-        pub fn tensor(&mut self, tensor: &Tensor) {
-            self.inner.push_tensor(tensor.inner().clone());
-        }
-        pub fn f32(&mut self, value: f32) {
-            self.inner.push_scalar(EncodedScalar::from_f32(value));
-        }
-        pub fn f16(&mut self, value: F16) {
-            self.inner.push_scalar(EncodedScalar::F16(value.to_bits()));
-        }
-        pub fn bf16(&mut self, value: BF16) {
-            self.inner.push_scalar(EncodedScalar::BF16(value.to_bits()));
-        }
-        pub fn i32(&mut self, value: i32) {
-            self.inner.push_scalar(EncodedScalar::I32(value));
-        }
-        pub fn u32(&mut self, value: u32) {
-            self.inner.push_scalar(EncodedScalar::U32(value));
-        }
-        pub fn u64(&mut self, value: u64) {
-            self.inner.push_scalar(EncodedScalar::U64(value));
-        }
-        pub fn bool(&mut self, value: bool) {
-            self.inner.push_scalar(EncodedScalar::Bool(value));
-        }
-        pub fn index(&mut self, value: BigUint) {
-            self.inner.push_scalar(EncodedScalar::Index(value));
-        }
-        pub fn range(&mut self, value: (BigUint, BigUint)) {
-            self.inner.push_scalar(EncodedScalar::Range {
-                start: value.0,
-                end: value.1,
-            });
-        }
-        pub fn finish(self) -> EncodedArgs {
-            self.inner
-        }
-    }
-
-    /// Generated-code encoder for caller-supplied native result tensors.
-    pub struct OutputArgsEncoder {
-        inner: EncodedOutputs,
-    }
-
-    impl OutputArgsEncoder {
-        pub fn new() -> Self {
-            Self {
-                inner: EncodedOutputs::new(),
-            }
-        }
-        pub fn tensor(&mut self, tensor: &mut Tensor) {
-            self.inner.push_tensor(tensor.inner().clone());
-        }
-        pub fn finish(self) -> EncodedOutputs {
-            self.inner
-        }
-    }
-
-    pub struct WorkflowArgsEncoder {
-        inner: EncodedWorkflowArgs,
-    }
-
-    impl WorkflowArgsEncoder {
-        pub fn new() -> Self {
-            Self {
-                inner: EncodedWorkflowArgs::new(),
-            }
-        }
-        pub fn shared_tensor(&mut self, tensor: WorkflowTensorRef<'_>) {
-            match tensor {
-                WorkflowTensorRef::External(tensor) => {
-                    self.inner.push_external_tensor(tensor.inner().clone())
-                }
-                WorkflowTensorRef::Result(result) => self.inner.push_result_tensor(result.inner),
-                WorkflowTensorRef::View(view) => self
-                    .inner
-                    .push_result_tensor_view(view.inner, view.operations.clone(), None),
-            }
-        }
-        pub fn mutable_tensor(&mut self, tensor: WorkflowTensorMut<'_>) {
-            match tensor {
-                WorkflowTensorMut::External(tensor) => {
-                    self.inner.push_external_tensor(tensor.inner().clone())
-                }
-                WorkflowTensorMut::Result(result) => self.inner.push_result_tensor(result.inner),
-                WorkflowTensorMut::View(view) => self
-                    .inner
-                    .push_result_tensor_view(view.inner, view.operations.clone(), None),
-            }
-        }
-        pub fn owned_tensor(&mut self, tensor: WorkflowTensorOwned<'_>) {
-            match tensor.value {
-                WorkflowTensorOwnedValue::External(tensor) => {
-                    self.inner.push_external_tensor(tensor.inner().clone())
-                }
-                WorkflowTensorOwnedValue::Result(result) => {
-                    self.inner.push_result_tensor(result.inner)
-                }
-            }
-        }
-        pub fn f32(&mut self, value: crate::Argument<f32>) {
-            let value = value.value();
-            self.inner.push_scalar(EncodedScalar::from_f32(value));
-        }
-        pub fn f16(&mut self, value: crate::Argument<F16>) {
-            let value = value.value();
-            self.inner.push_scalar(EncodedScalar::F16(value.to_bits()));
-        }
-        pub fn bf16(&mut self, value: crate::Argument<BF16>) {
-            let value = value.value();
-            self.inner.push_scalar(EncodedScalar::BF16(value.to_bits()));
-        }
-        pub fn i32(&mut self, value: crate::Argument<i32>) {
-            let value = value.value();
-            self.inner.push_scalar(EncodedScalar::I32(value));
-        }
-        pub fn u32(&mut self, value: crate::Argument<u32>) {
-            let value = value.value();
-            self.inner.push_scalar(EncodedScalar::U32(value));
-        }
-        pub fn u64(&mut self, value: crate::Argument<u64>) {
-            let value = value.value();
-            self.inner.push_scalar(EncodedScalar::U64(value));
-        }
-        pub fn bool(&mut self, value: crate::Argument<bool>) {
-            let value = value.value();
-            self.inner.push_scalar(EncodedScalar::Bool(value));
-        }
-        pub fn index(&mut self, value: BigUint) {
-            self.inner.push_scalar(EncodedScalar::Index(value));
-        }
-        pub fn range(&mut self, value: (BigUint, BigUint)) {
-            self.inner.push_scalar(EncodedScalar::Range {
-                start: value.0,
-                end: value.1,
-            });
-        }
-        pub fn scalar_result<T>(&mut self, value: &WorkflowScalar<T>) {
-            self.inner.push_result_scalar(value.inner)
-        }
-        pub fn finish(self) -> EncodedWorkflowArgs {
-            self.inner
-        }
-    }
-
-    pub fn take_workflow_tensor(results: &mut PendingWorkflowResults) -> WorkflowTensor {
-        WorkflowTensor {
-            inner: results.take(),
-        }
-    }
-
-    pub fn take_workflow_scalar<T>(results: &mut PendingWorkflowResults) -> WorkflowScalar<T> {
-        WorkflowScalar {
-            inner: results.take(),
-            marker: std::marker::PhantomData,
-        }
-    }
-
-    pub fn workflow_tensor_ref(value: WorkflowTensor) -> WorkflowResultRef {
-        value.inner
-    }
-    pub fn workflow_scalar_ref<T>(value: WorkflowScalar<T>) -> WorkflowResultRef {
-        value.inner
-    }
-
-    /// Prepare `E` on `charges`' device, a feedback preparation's trials
-    /// allocated through `charges`.
-    pub fn prepare<E: Entry>(
-        charges: &Charges,
-        options: PreparationOptions,
-        elements: &[(&str, Element)],
-    ) -> Result<Kernel<E>, LoadError> {
-        let bindings = elements.iter().fold(
-            seismic_lang::entry::ElementBindings::new(),
-            |bindings, (name, element)| bindings.bind(name, element.id()),
-        );
-        Kernel::prepare(charges, options, bindings)
-    }
-
-    /// Start a feedback preparation of `E` on `charges`' device, its trials
-    /// allocated through `charges`.
-    pub fn start_feedback<'device, E: Entry>(
-        charges: &'device Charges,
-        precision: PrecisionPolicy,
-        options: FeedbackOptions,
-        elements: &[(&str, Element)],
-    ) -> Result<(FeedbackPreparation<'device, E>, Kernel<E>), LoadError> {
-        let bindings = elements.iter().fold(
-            seismic_lang::entry::ElementBindings::new(),
-            |bindings, (name, element)| bindings.bind(name, element.id()),
-        );
-        FeedbackPreparation::start(charges, precision, options, bindings)
-    }
-
-    fn element_bindings(elements: &[(&str, Element)]) -> seismic_lang::entry::ElementBindings {
-        elements.iter().fold(
-            seismic_lang::entry::ElementBindings::new(),
-            |bindings, (name, element)| bindings.bind(name, element.id()),
-        )
-    }
-
-    pub fn bound_entry<E: Entry>(
-        elements: &[(&'static str, Element)],
-        cpu: Option<&'static native_cpu::CpuNativeKernels>,
-    ) -> super::BoundEntry<E> {
-        super::BoundEntry {
-            elements: elements.to_vec(),
-            cpu,
-            entry: std::marker::PhantomData,
-        }
-    }
-
-    pub fn prepare_native<E: Entry>(
-        device: &Device,
-        specialization: &NativeSpecialization,
-        elements: &[(&str, Element)],
-        cpu: Option<&'static native_cpu::CpuNativeKernels>,
-    ) -> Result<NativeKernel<E>, LoadError> {
-        super::record(|| {
-            super::KernelRequest::new(device.backend(), E::NAME, elements, specialization)
-        });
-        NativeKernel::prepare(
-            device,
-            specialization.clone(),
-            element_bindings(elements),
-            cpu,
-        )
-    }
-
-    /// Whether preparation on a `backend` device takes `specialization` at
-    /// `elements`, decided without a device by the checks preparation makes
-    /// of the declaration (`seismic_runtime::native::admission`).
-    pub fn admit_native<E: Entry>(
-        backend: BackendName,
-        specialization: &NativeSpecialization,
-        elements: &[(&str, Element)],
-        cpu: Option<&'static native_cpu::CpuNativeKernels>,
-    ) -> Result<NativeAdmission, CheckedBundleError> {
-        let module = E::module()?;
-        let entry = E::resolve(&module)?;
-        Ok(seismic_runtime::native::admission(
-            module.checked(),
-            entry.id(),
-            &element_bindings(elements),
-            backend,
-            specialization.clone(),
-            cpu,
-        ))
-    }
-
-    /// The checked native implementation of an entry for a backend, without
-    /// opening a device: its declaration-level facts (statics, parameters,
-    /// constraint, whether one is declared). Its expressions may read the
-    /// bound elements (`operands(W)`, `form(W, NAME)`), so evaluating them,
-    /// and enumerating or validating configurations where `where` reads
-    /// them, takes [`native_implementation_at`].
-    pub fn native_implementation_for_backend<E: Entry>(
-        backend: BackendName,
-    ) -> Result<Option<NativeImplementation>, CheckedBundleError> {
-        let module = E::module()?;
-        let entry = E::resolve(&module)?;
-        Ok(module
-            .checked()
-            .native_implementation(entry.id(), backend)
-            .cloned())
-    }
-
-    /// The checked native implementation of an entry for a backend at
-    /// element bindings `elements`, every element read substituted: the
-    /// declaration a request of these bindings prepares, evaluable without a
-    /// device. Metadata-only assessment inspects the same declaration that
-    /// execution later prepares.
-    pub fn native_implementation_at<E: Entry>(
-        backend: BackendName,
-        elements: &[(&str, Element)],
-    ) -> Result<Option<Arc<NativeImplementation>>, CheckedBundleError> {
-        let module = E::module()?;
-        let entry = E::resolve(&module)?;
-        Ok(module
-            .checked()
-            .native_implementation_at(entry.id(), backend, &element_bindings(elements))
-            .cloned()
-            .map(Arc::new))
-    }
-
-    /// Resolve one metadata graph call from one checked entry and one set of
-    /// element bindings. The graph still validates every argument edge and
-    /// Seismic still places its storage when the graph seals.
-    pub enum CheckedNativeGraphCall {
-        Checked {
-            implementation: NativeImplementation,
-            parameters: Vec<Option<NativeTensorMetadata>>,
-            results: Vec<Option<NativeTensorMetadata>>,
-        },
-        Unsupported(String),
-    }
-
-    /// A checked entry and its backend declaration resolved once for a graph
-    /// resource template. Numeric dimensions can then be evaluated without
-    /// repeating module resolution or element monomorphization.
-    #[derive(Clone)]
-    pub struct NativeGraphCheckedEntry {
-        shapes: Arc<seismic_lang::entry::CompiledEntryShapes>,
-        /// The module's declaration at these element bindings (its element
-        /// reads substituted, `native_implementation_at`), shared via `Arc`
-        /// so `CheckedModule` can drop after planning completes.
-        implementation: Arc<NativeImplementation>,
-        /// The lengths of the vectors a sealed node calling the entry holds.
-        sealed_node: seismic_runtime::native::graph::SealedNodeShape,
-        /// The bound element representations `(parameter_name, repr_name)`.
-        elements: Arc<[(String, String)]>,
-    }
-
-    impl NativeGraphCheckedEntry {
-        pub fn bind<E: Entry>(
-            backend: BackendName,
-            elements: &[(&str, Element)],
-        ) -> Result<Result<Self, String>, CheckedBundleError> {
-            let module = E::module()?;
-            let entry = E::resolve(&module)?;
-            let bindings = element_bindings(elements);
-            let Some(implementation) = module
-                .checked()
-                .native_implementation_at(entry.id(), backend, &bindings)
-                .cloned()
-                .map(Arc::new)
-            else {
-                return Ok(Err(format!(
-                    "`{}` has no native implementation for `{}`",
-                    E::NAME,
-                    backend.as_str()
-                )));
-            };
-            let (schema, shapes) = match module.entry_contract(entry.id(), &bindings) {
-                Ok(contract) => contract,
-                Err(error) => return Ok(Err(error.to_string())),
-            };
-            let element_names: Arc<[(String, String)]> = elements
-                .iter()
-                .map(|(name, element)| ((*name).to_owned(), element.name().to_owned()))
-                .collect();
-            Ok(Ok(Self {
-                shapes,
-                sealed_node: seismic_runtime::native::graph::SealedNodeShape::of(
-                    &schema,
-                    &implementation,
-                ),
-                implementation,
-                elements: element_names,
-            }))
-        }
-
-        pub fn implementation(&self) -> &NativeImplementation {
-            &self.implementation
-        }
-
-        pub fn elements(&self) -> &[(String, String)] {
-            &self.elements
-        }
-
-        pub(crate) fn sealed_node(&self) -> &seismic_runtime::native::graph::SealedNodeShape {
-            &self.sealed_node
-        }
-
-        /// The identity of the entry and element bindings this contract
-        /// checks: contracts share the module's one shape table for them.
-        pub(crate) fn identity(&self) -> usize {
-            Arc::as_ptr(&self.shapes) as usize
-        }
-
-        /// The entry dimensions a tensor parameter's checked shape reads.
-        pub fn parameter_dimensions(&self, name: &str) -> Result<Vec<&str>, String> {
-            self.shapes
-                .parameter_dimensions(name)
-                .map_err(|error| error.to_string())
-        }
-
-        /// The entry dimensions a tensor result's checked shape reads.
-        pub fn result_dimensions(&self, ordinal: usize) -> Result<Vec<&str>, String> {
-            self.shapes
-                .result_dimensions(ordinal)
-                .map_err(|error| error.to_string())
-        }
-
-        pub fn result_count(&self) -> usize {
-            self.shapes.result_count()
-        }
-
-        /// `tensor`'s canonical bytes as a function of the dimensions
-        /// `varying` (in their order), every other dimension fixed at
-        /// `dimensions` (`CompiledEntryShapes::bound`).
-        pub(crate) fn bound_bytes(
-            &self,
-            tensor: seismic_lang::entry::TensorSlot<'_>,
-            dimensions: &[(&str, u64)],
-            varying: &[&str],
-        ) -> Result<impl Fn(&[u64]) -> Result<u64, String> + Send + Sync + 'static, String> {
-            let bound = self
-                .shapes
-                .bound(tensor, dimensions, varying)
-                .map_err(|error| error.to_string())?;
-            Ok(move |values: &[u64]| {
-                bound
-                    .at(values)
-                    .map_err(|error| error.to_string())
-                    .and_then(tensor_metadata)
-                    .map(|metadata| metadata.canonical_bytes)
-            })
-        }
-
-        pub fn result(
-            &self,
-            ordinal: usize,
-            dimensions: &[(&str, u64)],
-        ) -> Result<NativeTensorMetadata, String> {
-            self.shapes
-                .result_shape(ordinal, dimensions)
-                .map_err(|error| error.to_string())
-                .and_then(tensor_metadata)
-        }
-
-        pub fn parameter(
-            &self,
-            name: &str,
-            dimensions: &[(&str, u64)],
-        ) -> Result<NativeTensorMetadata, String> {
-            self.shapes
-                .parameter_shape(name, dimensions)
-                .map_err(|error| error.to_string())
-                .and_then(tensor_metadata)
-        }
-
-        pub fn shapes(
-            &self,
-            dimensions: &[(&str, u64)],
-        ) -> Result<
-            (
-                Vec<Option<NativeTensorMetadata>>,
-                Vec<Option<NativeTensorMetadata>>,
-            ),
-            String,
-        > {
-            let (parameters, results) = self
-                .shapes
-                .all_shapes(dimensions)
-                .map_err(|error| error.to_string())?;
-            let parameters = parameters
-                .into_iter()
-                .map(|shape| shape.map(tensor_metadata).transpose())
-                .collect::<Result<Vec<_>, _>>()?;
-            let results = results
-                .into_iter()
-                .map(|shape| shape.map(tensor_metadata).transpose())
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok((parameters, results))
-        }
-    }
-
-    fn tensor_metadata(
-        shape: seismic_lang::entry::CheckedTensorShape,
-    ) -> Result<NativeTensorMetadata, String> {
-        let element = Element(shape.representation);
-        let canonical_bytes = element
-            .canonical_byte_len(&shape.extents)
-            .map_err(|error| error.to_string())?;
-        Ok(NativeTensorMetadata {
-            element,
-            extents: shape.extents,
-            canonical_bytes,
-        })
-    }
-
-    pub fn checked_native_graph_call<E: Entry>(
-        backend: BackendName,
-        elements: &[(&str, Element)],
-        dimensions: &[(&str, u64)],
-    ) -> Result<CheckedNativeGraphCall, CheckedBundleError> {
-        let _session = crate::PlanningSession::begin();
-        let checked = match NativeGraphCheckedEntry::bind::<E>(backend, elements)? {
-            Ok(checked) => checked,
-            Err(reason) => return Ok(CheckedNativeGraphCall::Unsupported(reason)),
-        };
-        let (parameters, results) = match checked.shapes(dimensions) {
-            Ok(shapes) => shapes,
-            Err(reason) => return Ok(CheckedNativeGraphCall::Unsupported(reason)),
-        };
-        Ok(CheckedNativeGraphCall::Checked {
-            implementation: (*checked.implementation).clone(),
-            parameters,
-            results,
-        })
-    }
-
-    /// Check an entry's exact element bindings with the same checked-module
-    /// operation used by native preparation, without opening a device or
-    /// forming backend code. A successful check proves the semantic binding,
-    /// not that a backend compiler can form the native implementation.
-    pub fn checked_native_binding<E: Entry>(
-        backend: BackendName,
-        elements: &[(&str, Element)],
-    ) -> Result<NativeBindingCheck, CheckedBundleError> {
-        let module = E::module()?;
-        let entry = E::resolve(&module)?;
-        if module
-            .checked()
-            .native_implementation(entry.id(), backend)
-            .is_none()
-        {
-            return Ok(NativeBindingCheck::Unsupported(format!(
-                "`{}` has no native implementation for `{}`",
-                E::NAME,
-                backend.as_str()
-            )));
-        }
-        Ok(module
-            .checked()
-            .entry(entry.id(), &element_bindings(elements))
-            .map(|_| NativeBindingCheck::AcceptedByCheckedEntry)
-            .unwrap_or_else(|error| NativeBindingCheck::Unsupported(error.to_string())))
-    }
-
-    /// Resolve one native graph port from the checked entry and registry,
-    /// without opening a device or preparing a native kernel. This checks a
-    /// port's semantic shape and canonical storage, not graph liveness or
-    /// backend formation.
-    pub fn checked_native_tensor_parameter<E: Entry>(
-        backend: BackendName,
-        elements: &[(&str, Element)],
-        parameter: &str,
-        dimensions: &[(&str, u64)],
-    ) -> Result<NativeTensorParameterCheck, CheckedBundleError> {
-        let module = E::module()?;
-        let entry = E::resolve(&module)?;
-        if module
-            .checked()
-            .native_implementation(entry.id(), backend)
-            .is_none()
-        {
-            return Ok(NativeTensorParameterCheck::Unsupported(format!(
-                "`{}` has no native implementation for `{}`",
-                E::NAME,
-                backend.as_str()
-            )));
-        }
-        let logical = match module
-            .checked()
-            .entry(entry.id(), &element_bindings(elements))
-        {
-            Ok(logical) => logical,
-            Err(error) => return Ok(NativeTensorParameterCheck::Unsupported(error.to_string())),
-        };
-        let shape = match logical.tensor_parameter_shape(parameter, dimensions) {
-            Ok(shape) => shape,
-            Err(error) => return Ok(NativeTensorParameterCheck::Unsupported(error.to_string())),
-        };
-        let element = Element(shape.representation);
-        let canonical_bytes = match element.canonical_byte_len(&shape.extents) {
-            Ok(bytes) => bytes,
-            Err(error) => return Ok(NativeTensorParameterCheck::Unsupported(error.to_string())),
-        };
-        Ok(NativeTensorParameterCheck::Checked(NativeTensorMetadata {
-            element,
-            extents: shape.extents,
-            canonical_bytes,
-        }))
-    }
-
-    /// Resolve checked result storage for a native entry at exact dimensions.
-    /// This does not account for the result's graph lifetime or placement.
-    pub fn checked_native_tensor_results<E: Entry>(
-        backend: BackendName,
-        elements: &[(&str, Element)],
-        dimensions: &[(&str, u64)],
-    ) -> Result<NativeTensorResultsCheck, CheckedBundleError> {
-        let module = E::module()?;
-        let entry = E::resolve(&module)?;
-        if module
-            .checked()
-            .native_implementation(entry.id(), backend)
-            .is_none()
-        {
-            return Ok(NativeTensorResultsCheck::Unsupported(format!(
-                "`{}` has no native implementation for `{}`",
-                E::NAME,
-                backend.as_str()
-            )));
-        }
-        let logical = match module
-            .checked()
-            .entry(entry.id(), &element_bindings(elements))
-        {
-            Ok(logical) => logical,
-            Err(error) => return Ok(NativeTensorResultsCheck::Unsupported(error.to_string())),
-        };
-        let shapes = match logical.tensor_result_shapes(dimensions) {
-            Ok(shapes) => shapes,
-            Err(error) => return Ok(NativeTensorResultsCheck::Unsupported(error.to_string())),
-        };
-        let mut results = Vec::with_capacity(shapes.len());
-        for shape in shapes {
-            let Some(shape) = shape else {
-                results.push(None);
-                continue;
-            };
-            let element = Element(shape.representation);
-            let canonical_bytes = match element.canonical_byte_len(&shape.extents) {
-                Ok(bytes) => bytes,
-                Err(error) => {
-                    return Ok(NativeTensorResultsCheck::Unsupported(error.to_string()));
-                }
-            };
-            results.push(Some(NativeTensorMetadata {
-                element,
-                extents: shape.extents,
-                canonical_bytes,
-            }));
-        }
-        Ok(NativeTensorResultsCheck::Checked(results))
-    }
-
-    /// Parameter shapes in checked schema order, for a metadata graph node.
-    /// Scalar parameters have no tensor descriptor.
-    pub fn checked_native_tensor_parameters<E: Entry>(
-        backend: BackendName,
-        elements: &[(&str, Element)],
-        dimensions: &[(&str, u64)],
-    ) -> Result<NativeTensorResultsCheck, CheckedBundleError> {
-        use seismic_lang::entry::ParameterKind;
-
-        let module = E::module()?;
-        let entry = E::resolve(&module)?;
-        if module
-            .checked()
-            .native_implementation(entry.id(), backend)
-            .is_none()
-        {
-            return Ok(NativeTensorResultsCheck::Unsupported(format!(
-                "`{}` has no native implementation for `{}`",
-                E::NAME,
-                backend.as_str()
-            )));
-        }
-        let logical = match module
-            .checked()
-            .entry(entry.id(), &element_bindings(elements))
-        {
-            Ok(logical) => logical,
-            Err(error) => return Ok(NativeTensorResultsCheck::Unsupported(error.to_string())),
-        };
-        let mut parameters = Vec::with_capacity(logical.schema().parameters().len());
-        for parameter in logical.schema().parameters() {
-            if !matches!(&parameter.kind, ParameterKind::Tensor { .. }) {
-                parameters.push(None);
-                continue;
-            }
-            let shape = match logical.tensor_parameter_shape(&parameter.name, dimensions) {
-                Ok(shape) => shape,
-                Err(error) => {
-                    return Ok(NativeTensorResultsCheck::Unsupported(error.to_string()));
-                }
-            };
-            let element = Element(shape.representation);
-            let canonical_bytes = match element.canonical_byte_len(&shape.extents) {
-                Ok(bytes) => bytes,
-                Err(error) => {
-                    return Ok(NativeTensorResultsCheck::Unsupported(error.to_string()));
-                }
-            };
-            parameters.push(Some(NativeTensorMetadata {
-                element,
-                extents: shape.extents,
-                canonical_bytes,
-            }));
-        }
-        Ok(NativeTensorResultsCheck::Checked(parameters))
-    }
-
-    /// The checked native implementation of an entry for a device's
-    /// backend, bound on the device as preparation binds it
-    /// (`seismic_runtime::native::on_device`): every `device.NAME` it reads
-    /// is the device's value, and on a CPU it holds Seismic's worker and
-    /// tier parameters.
-    pub fn native_implementation<E: Entry>(
-        device: &Device,
-    ) -> Result<Option<OnDevice>, CheckedBundleError> {
-        Ok(native_implementation_for_backend::<E>(device.backend())?
-            .map(|implementation| seismic_runtime::native::on_device(device.inner(), implementation)))
-    }
-
-    /// The entry's native implementation at element bindings `elements` as
-    /// the opened device offers it (`seismic_runtime::native::offered`): the
-    /// declaration whose configurations preparation forms, its defaults the
-    /// ones preparation takes.
-    pub fn native_offered<E: Entry>(
-        device: &Device,
-        elements: &[(&str, Element)],
-    ) -> Result<Option<OnDevice>, CheckedBundleError> {
-        let module = E::module()?;
-        let entry = E::resolve(&module)?;
-        Ok(seismic_runtime::native::offered(
-            device.inner(),
-            module.checked(),
-            entry.id(),
-            &element_bindings(elements),
-        ))
-    }
-
-    /// The entry's default specialization at `statics` as the opened device
-    /// offers its implementation, including Seismic-owned CPU workers and ISA
-    /// tier. `None` when the backend has no implementation or nothing is
-    /// admissible at `statics`.
-    pub fn native_default_specialization<E: Entry>(
-        device: &Device,
-        statics: &NativeSpecialization,
-        elements: &[(&str, Element)],
-    ) -> Result<Option<NativeSpecialization>, CheckedBundleError> {
-        let module = E::module()?;
-        let entry = E::resolve(&module)?;
-        Ok(seismic_runtime::native::default_specialization(
-            device.inner(),
-            module.checked(),
-            entry.id(),
-            &element_bindings(elements),
-            statics,
-        ))
-    }
-
-    /// The numerical validation reference specialization at `statics` as
-    /// `device` offers its implementation.
-    pub fn native_reference_specialization<E: Entry>(
-        device: &Device,
-        statics: &NativeSpecialization,
-        elements: &[(&str, Element)],
-    ) -> Result<Option<NativeSpecialization>, CheckedBundleError> {
-        let module = E::module()?;
-        let entry = E::resolve(&module)?;
-        Ok(seismic_runtime::native::reference_specialization(
-            device.inner(),
-            module.checked(),
-            entry.id(),
-            &element_bindings(elements),
-            statics,
-        ))
-    }
-
-    /// Validate a native choice against the opened device's complete
-    /// parameter domain at element bindings `elements`, as preparation takes
-    /// it: Seismic-owned CPU workers and ISA tier as the choice gives them,
-    /// at their defaults where it leaves them unset.
-    pub fn native_specialization_valid<E: Entry>(
-        device: &Device,
-        specialization: &NativeSpecialization,
-        elements: &[(&str, Element)],
-    ) -> Result<bool, CheckedBundleError> {
-        let module = E::module()?;
-        let entry = E::resolve(&module)?;
-        Ok(seismic_runtime::native::specialization_valid(
-            device.inner(),
-            module.checked(),
-            entry.id(),
-            &element_bindings(elements),
-            specialization,
-        ))
-    }
-
-    /// Digest of the entry's implementation for `device`'s backend at these
-    /// bindings and static values, for keying stored tuning results.
-    pub fn digest_native<E: Entry>(
-        device: &Device,
-        statics: &NativeSpecialization,
-        elements: &[(&str, Element)],
-        cpu: Option<&'static native_cpu::CpuNativeKernels>,
-    ) -> Result<String, TuneError> {
-        let module = E::module().map_err(|error| TuneError::Declaration(error.to_string()))?;
-        let entry =
-            E::resolve(&module).map_err(|error| TuneError::Declaration(error.to_string()))?;
-        seismic_runtime::native::tune::implementation_digest(
-            device.inner(),
-            module.checked(),
-            entry.id(),
-            &element_bindings(elements),
-            statics,
-            cpu,
-        )
-    }
-
-    pub fn tune_native<E: Entry>(
-        charges: &Charges,
-        statics: &NativeSpecialization,
-        elements: &[(&str, Element)],
-        cpu: Option<&'static native_cpu::CpuNativeKernels>,
-        points: &mut dyn PointSource<'_, E>,
-        validation: NumericalRequirement,
-        strategy: Strategy,
-    ) -> Result<TuningResult, TuneError> {
-        let module = E::module().map_err(|error| TuneError::Declaration(error.to_string()))?;
-        let entry =
-            E::resolve(&module).map_err(|error| TuneError::Declaration(error.to_string()))?;
-        seismic_runtime::native::tune::tune(seismic_runtime::native::tune::TuneRequest {
-            charges: charges.inner(),
-            module: module.checked_arc(),
-            entry: entry.id(),
-            bindings: element_bindings(elements),
-            statics: statics.clone(),
-            cpu,
-            points: &mut TypedPoints(points),
-            validation,
-            strategy,
-        })
-    }
-
-    /// Open the search of the tuning unit of `E` at `statics` on `charges`'
-    /// device, what it allocates charged to them.
-    pub fn search_native<'a, E: Entry>(
-        charges: &Charges,
-        statics: &NativeSpecialization,
-        elements: &[(&str, Element)],
-        cpu: Option<&'static native_cpu::CpuNativeKernels>,
-        validation: NumericalRequirement,
-    ) -> Result<NativeSearch<'a, E>, TuneError> {
-        let module = E::module().map_err(|error| TuneError::Declaration(error.to_string()))?;
-        let entry =
-            E::resolve(&module).map_err(|error| TuneError::Declaration(error.to_string()))?;
-        Ok(NativeSearch {
-            inner: seismic_runtime::native::tune::UnitSearch::open(
-                seismic_runtime::native::tune::UnitRequest {
-                    charges: charges.inner(),
-                    module: module.checked_arc(),
-                    entry: entry.id(),
-                    bindings: element_bindings(elements),
-                    statics: statics.clone(),
-                    cpu,
-                    validation,
-                },
-            )?,
-            entry: std::marker::PhantomData,
-        })
-    }
-
-    fn tensor_result(inner: Arc<seismic_runtime::api::tensor::TensorInner>) -> Tensor {
-        Tensor { inner }
-    }
-
-    pub fn take_tensor(results: &mut DecodedResults) -> Tensor {
-        let inner = results.take_tensor();
-        tensor_result(inner)
-    }
-
-    macro_rules! scalar_result {
-        ($name:ident, $variant:ident, $ty:ty, $map:expr) => {
-            pub fn $name(results: &mut DecodedResults) -> $ty {
-                match results.take_scalar() {
-                    ArgumentValue::$variant(value) => ($map)(value),
-                    _ => panic!("generated result schema disagrees with prepared kernel"),
-                }
-            }
-        };
-    }
-    scalar_result!(take_f32, F32, f32, |value| value);
-    scalar_result!(take_f16, F16, F16, F16::from_bits);
-    scalar_result!(take_bf16, BF16, BF16, BF16::from_bits);
-    scalar_result!(take_i32, I32, i32, |value| value);
-    scalar_result!(take_u32, U32, u32, |value| value);
-    scalar_result!(take_u64, U64, u64, |value| value);
-    scalar_result!(take_bool, Bool, bool, |value| value);
-    scalar_result!(take_index, Index, BigUint, |value| value);
-
-    pub fn take_range(results: &mut DecodedResults) -> (BigUint, BigUint) {
-        match results.take_scalar() {
-            ArgumentValue::Range { start, end } => (start, end),
-            _ => panic!("generated result schema disagrees with prepared kernel"),
-        }
-    }
-
-    /// Weak static cache for a generated bundle's decoded [`Module`].
-    ///
-    /// Decodes on demand and stays resident for the lifetime of any active
-    /// [`crate::PlanningSession`] wave (which holds strong `Arc<Module>` pins
-    /// inside `PlanningCaches`). When the last active planning session ends,
-    /// those pins drop and the `CheckedModule` ASTs, `entry_contracts`, and
-    /// bound declarations are reclaimed automatically. Any one-off lookup
-    /// outside a planning session holds its `Arc<Module>` only for the call's
-    /// duration and never leaks permanently.
-    pub struct ModuleSlot {
-        module: std::sync::Mutex<std::sync::Weak<Module>>,
-    }
-
-    impl ModuleSlot {
-        pub const fn new() -> Self {
-            Self {
-                module: std::sync::Mutex::new(std::sync::Weak::new()),
-            }
-        }
-    }
-
-    pub fn module_from_bundle(
-        slot: &'static ModuleSlot,
-        bytes: &'static [u8],
-    ) -> Result<Arc<Module>, CheckedBundleError> {
-        {
-            let weak = slot.module.lock().expect("module slot poisoned");
-            if let Some(module) = weak.upgrade() {
-                drop(weak);
-                crate::pin_module_in_active_planning(&module);
-                return Ok(module);
-            }
-        }
-        let decoded = Arc::new(Module::new(seismic_lang::bundle::decode_checked_bundle(
-            bytes,
-        )?));
-        let module = {
-            let mut weak = slot.module.lock().expect("module slot poisoned");
-            if let Some(existing) = weak.upgrade() {
-                existing
-            } else {
-                *weak = Arc::downgrade(&decoded);
-                decoded
-            }
-        };
-        crate::pin_module_in_active_planning(&module);
-        Ok(module)
-    }
-}
-
 /// Checked dynamic integration for runtime-discovered functions.
 pub mod dynamic;
 
 /// Numerical policy values shared by every host language.
 pub mod precision {
-    pub use seismic_compiler::numerics::PolicyIdentity;
     pub use seismic_lang::precision::*;
 }
 

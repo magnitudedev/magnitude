@@ -1,35 +1,10 @@
-//! Generic device, tensor, and prepared-kernel machinery over the frozen
-//! backend contracts (spec §2.3, §12, §24.1 R9). No planning lives here.
+//! Runtime for compiled Seismic programs.
 //!
-//! The public surface is [`devices`] (opened execution resources over
-//! seismic-discovery's inventory) and [`api`] (the opened device, the
-//! tensor, and the call driver) which the public `seismic` crate composes.
-//! Everything else is private:
-//!
-//! - [`memory`]: the embedder's ledger handles a device charges every byte it
-//!   takes to, and which store each contract and kind lies in.
-//! - [`pool`]: a device's granule pools and the slab stores over them.
-//! - `driver`: the backend-generic opened device, preparation cache, and the
-//!   narrow primitive that issues one already-admitted node.
-//! - `native`: the explicitly selected authored-native route: formation,
-//!   graphs, asynchronous submission, measurement and tuning.
-//! - `workflow`: pure descriptor binding followed by graph-wide atomic
-//!   resource admission.
-//! - `execution`: consuming submission and completion ownership for an
-//!   already-admitted run, including closed-output decoding.
-//! - `backends`: the closed sum over backends, the one place backend crates
-//!   are named.
-//! - `layout`: the canonical dense layout of a representation.
-//! - `telemetry`: OpenTelemetry spans and metrics at the public boundaries.
-//!
-//! Runtime duties: bind dependency-closed workflows before allocation, retain
-//! their admitted resources through completion, evaluate chosen
-//! guards/durations/layout/geometry, submit owned
-//! asynchronous work, report data checks and external failures, and emit
-//! telemetry. It never infers placement, matches
-//! value kinds, reconciles joins, clamps copies, validates geometry against
-//! limits, chooses an alternative after a failure, compiles on call, or
-//! interprets the portable body.
+//! [`devices`] opens execution resources. [`api`] exposes devices and tensors.
+//! [`execution`] forms typed entries, binds their inputs and outputs, and owns
+//! direct dispatch, step plans, and completion. [`native`] supplies the queue,
+//! transfer, timeline, and tracing primitives those paths share. [`memory`]
+//! and [`pool`] own accounting, backing storage, and slab allocation.
 
 #![cfg_attr(
     test,
@@ -47,7 +22,15 @@
 )]
 
 pub mod api;
-pub use backends::unmeasured_graph_cost;
+pub mod inspection;
+pub mod host_trace;
+pub mod group;
+pub mod observation;
+pub use seismic_cpu::native as cpu;
+pub use seismic_operand::{
+    CalibrationFailure, CalibrationRecord, DevicePhysics, DialectVersionFloor,
+    MatrixLayoutTransparency,
+};
 pub use seismic_cuda::{BatchOpKind, DirectExternalOp};
 
 /// Live headroom reading of a discrete device's non-device-local host-tier
@@ -78,17 +61,21 @@ pub struct DeviceLocalHeadroom {
 /// and the time their backing took by phase.
 pub use seismic_memory::{large_page_backing, LargePageBacking};
 pub mod artifacts;
+pub mod compile_bridge;
+pub mod compile_cache;
 pub mod devices;
+pub mod floor;
+pub mod hardware_profile;
 
 mod backends;
 mod completion;
-mod driver;
-mod execution;
+mod storage;
 pub mod formation;
 mod layout;
 pub mod memory;
 pub mod native;
 pub mod pool;
 pub mod probes;
-mod resources;
+pub mod execution;
+pub mod operational;
 mod telemetry;

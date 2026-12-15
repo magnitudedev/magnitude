@@ -13,27 +13,31 @@
 //!     `0..P-1` reduction.
 //!   - **Invariant:** No GPU kernel ever spins on a host or DMA flag.
 
-use crate::dtype::{reduce_allreduce_sum_into, CollectiveDType};
+use crate::dtype::{apply_reduce_write_mode, reduce_allreduce_sum_into, CollectiveDType};
+use seismic_codegen::cpu::ordered::OrderedFold;
 use crate::kernels::{grid_for, CollectiveKernels, ReduceKernelKind, BLOCK_THREADS};
+use seismic_measure::links::CudaExchange;
 use crate::ring::{CollectiveRing, CommittedFlight, RingError, StagedFlight, DEFAULT_RING_SLOTS};
 use crate::vulkan::{
-    apply_reduce_write_mode, validate_participants, HostStagedCollectiveGraph,
+    validate_participants, HostStagedCollectiveGraph,
     HostStagedCollectiveGroup, HostStagedConfig, HostStagedEndpoint,
 };
 use seismic_cuda::direct::DirectExternalOp;
 use seismic_cuda::peer::{
-    BatchOpKind, DriverError, PeerContext, PeerDeviceBuffer, PeerEvent, PeerFunction, PeerGraph,
-    PeerGraphExec, PeerGraphNode, PeerModule, PeerStream, PeerStreamRef, PortableMapped,
+    BatchOpKind, DriverError, PeerContext, PeerContextGuard, PeerDeviceBuffer, PeerEntries,
+    PeerEvent, PeerFunction, PeerGraph, PeerGraphExec, PeerGraphNode, PeerModule, PeerStream,
+    PeerStreamRef, PortableMapped,
 };
+use seismic_lang::intrinsics::ReduceOp;
+use seismic_lang::precision::PrecisionContract;
+use seismic_lang::program::{CollectiveOp, RankId};
 use seismic_topology::BackendName;
 use serde::{Deserialize, Serialize};
 use std::ffi::c_void;
 use std::sync::Arc;
 use thiserror::Error;
 
-/// Payload threshold separating low-latency mapped/graph decode collectives
-/// from high-bandwidth async DMA prefill collectives.
-pub const LOW_LATENCY_THRESHOLD_BYTES: usize = 128 * 1024;
+pub use seismic_measure::links::DEFAULT_LOW_LATENCY_THRESHOLD_BYTES;
 
 /// Cache-line stride (bytes) for per-rank epoch words (prevents false sharing).
 const EPOCH_WORD_STRIDE: usize = 64;
@@ -41,6 +45,11 @@ const EPOCH_WORD_STRIDE: usize = 64;
 /// Ping-pong sub-buffers per ring slot so multi-step graphs (`steps_per_graph > 1`)
 /// are race-free by construction without an extra barrier.
 const PING_PONG_SUBSLOTS: usize = 2;
+
+/// Bounded wall-time spin-poll window shared across all ranks when waiting on
+/// a small staged stream collective (`CudaExchange::Staged`) before falling
+/// back to OS-blocking `cuEventSynchronize`.
+const STAGED_EVENT_POLL_BUDGET: std::time::Duration = std::time::Duration::from_micros(250);
 
 /// Cross-stream synchronization primitive used by `HostStaged` decode collectives.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -79,6 +88,90 @@ impl CollectiveWirePrecision {
             Self::LossyBf16 => 2,
         }
     }
+}
+
+/// Precision and reduction-ordering policy for collective operations.
+///
+/// - [`DeterministicF32`]: mandatory whenever `exact_floor` or
+///   [`PrecisionContract::Exact`] is active — strict rank-order (`0..P-1`) FP32
+///   accumulation with zero wire narrowing and zero reassociation.
+/// - [`F32`]: full FP32 wire precision without requiring strict rank order.
+/// - [`LossyBf16`]: explicitly admitted lossy BF16 wire compression (never
+///   admitted under `Exact` / `exact_floor`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum CollectivePrecisionPolicy {
+    #[default]
+    DeterministicF32,
+    F32,
+    LossyBf16,
+}
+
+impl CollectivePrecisionPolicy {
+    /// Resolve and validate `requested` against the full [`PrecisionContract`]
+    /// and `exact_floor` flag, failing closed whenever `Exact`, `exact_floor`,
+    /// a `PerObservable` exact observable, or a tight RMS ceiling forbids
+    /// non-deterministic or lossy wire precision.
+    pub fn resolve_for_contract(
+        contract: &PrecisionContract,
+        exact_floor: bool,
+        requested: Self,
+    ) -> Result<Self, CollectiveError> {
+        let require_exact =
+            exact_floor || contract.is_exact() || contract.has_any_exact_observable();
+        requested.validate_for_exact_floor(require_exact)?;
+        if requested == Self::LossyBf16
+            && !contract.allows_narrowing_floor(
+                seismic_lang::precision::BF16_ROUNDING_RMS_F64,
+                None,
+                &seismic_lang::precision::DeclaredProvenance::default(),
+            )
+        {
+            return Err(CollectiveError::PrecisionContractViolation(format!(
+                "PrecisionContract {contract:?} forbids CollectivePrecisionPolicy::LossyBf16 (BF16 rounding RMS exceeds contract allowance)"
+            )));
+        }
+        Ok(requested)
+    }
+
+    /// Validate that this policy satisfies `exact_floor` (fails closed unless
+    /// [`Self::DeterministicF32`] when `exact_floor == true`).
+    pub fn validate_for_exact_floor(self, exact_floor: bool) -> Result<(), CollectiveError> {
+        if exact_floor && self != Self::DeterministicF32 {
+            return Err(CollectiveError::PrecisionContractViolation(format!(
+                "exact_floor / Exact contract requires CollectivePrecisionPolicy::DeterministicF32, got {self:?}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Map this policy to the wire precision used on cross-device links.
+    #[inline]
+    pub const fn wire_precision(self) -> CollectiveWirePrecision {
+        match self {
+            Self::DeterministicF32 | Self::F32 => CollectiveWirePrecision::ExactF32,
+            Self::LossyBf16 => CollectiveWirePrecision::LossyBf16,
+        }
+    }
+
+    /// True iff this policy mandates deterministic rank-order reduction.
+    #[inline]
+    pub const fn requires_deterministic_order(self) -> bool {
+        matches!(self, Self::DeterministicF32)
+    }
+}
+
+/// Directed collective operation request executed on a single-owner
+/// [`CollectiveGroup`] over rank-ordered host/device-staged slices.
+pub struct DirectedCollectiveSlicesRequest<'a> {
+    pub op: CollectiveOp,
+    pub ranks: &'a [RankId],
+    pub dtype: CollectiveDType,
+    pub payload_bytes: usize,
+    pub exact_floor: bool,
+    pub precision: CollectivePrecisionPolicy,
+    pub write_mode: ReduceWriteMode,
+    pub src_slices: &'a [&'a [u8]],
+    pub dst_slices: &'a mut [&'a mut [u8]],
 }
 
 /// Optional IEEE round-to-nearest-even activation rounding applied to the
@@ -200,10 +293,12 @@ pub enum CollectiveError {
         enqueue_error: String,
         drain_error: String,
     },
-    #[error("whole-step gate token does not match an active flight on this collective group")]
+    #[error("token does not match an active flight on this collective group")]
     InvalidFlight,
     #[error("invalid collective layout or shape: {0}")]
     InvalidShape(String),
+    #[error("collective precision contract violation: {0}")]
+    PrecisionContractViolation(String),
 }
 
 /// Configuration for creating a `P >= 2` CUDA [`CollectiveGroup`].
@@ -213,7 +308,7 @@ pub struct CudaCollectiveConfig {
     /// reduction order.
     pub ordinals: Vec<u32>,
     /// Maximum low-latency decode payload per collective in bytes (default 128 KB).
-    pub max_decode_bytes: usize,
+    pub max_low_latency_bytes: usize,
     /// Number of pipelined ring slots (default 4).
     pub ring_slots: usize,
     /// Initial epoch word value (default 0; set near `u32::MAX` to test rollover).
@@ -234,7 +329,7 @@ impl CudaCollectiveConfig {
     pub fn new(ordinals: Vec<u32>) -> Self {
         Self {
             ordinals,
-            max_decode_bytes: LOW_LATENCY_THRESHOLD_BYTES,
+            max_low_latency_bytes: DEFAULT_LOW_LATENCY_THRESHOLD_BYTES,
             ring_slots: DEFAULT_RING_SLOTS,
             initial_epoch: 0,
             force_sync_mode: None,
@@ -322,24 +417,14 @@ impl WholeStepGateController {
 
     /// Decide on [`Drop`] whether whole-step staging and `start_gate` must be
     /// permanently retained (and controller marked quarantined): true if already
-    /// quarantined, or if `active_flight` is active and streams cannot be
-    /// cleanly quiesced.
-    fn should_retain_on_drop<F>(
-        &mut self,
-        gate_parked: bool,
-        has_external_uploads: bool,
-        quiesce_streams: F,
-    ) -> bool
-    where
-        F: FnOnce() -> bool,
-    {
+    /// quarantined, or if `active_flight` is still active (whole-step graphs run
+    /// on caller-owned external compute streams whose quiescence cannot be proven
+    /// by synchronizing internal group streams).
+    fn should_retain_on_drop(&mut self) -> bool {
         if self.quarantined {
             return true;
         }
-        if self.active_flight.is_none() {
-            return false;
-        }
-        if gate_parked || has_external_uploads || !quiesce_streams() {
+        if self.active_flight.is_some() {
             self.quarantined = true;
             return true;
         }
@@ -433,9 +518,6 @@ struct WholeStepState {
     /// graphs can never hit on stale stride/peer/table layout even if a grow
     /// reuses the exact same base address.
     layout_generation: u64,
-    /// Active CUDA-graphed pipelined prefill flight metadata when prepared via
-    /// `prepare_whole_step_pipelined`.
-    pipelined_active: Option<PipelinedFlightFlags>,
     /// Single 64B-aligned `u32` start gate word (`0` = parked, `1` = go).
     start_gate: Option<PortableMapped>,
     start_gate_dev_ptrs: Vec<u64>,
@@ -468,10 +550,13 @@ struct WholeStepState {
     issued_control_uploads: Vec<Option<*mut c_void>>,
     /// Number of per-rank control upload streams explicitly synchronized by
     /// `drain_issued_control_uploads` (observable for testing).
+    #[cfg(any(test, feature = "fixtures"))]
     drained_control_upload_count: u64,
     /// Optional fault injection: fail `upload_controls_async` on `(rank, write_idx)`.
+    #[cfg(any(test, feature = "fixtures"))]
     inject_fail_control_upload: Option<(usize, usize)>,
     /// Optional fault injection: fail the next `drain_issued_control_uploads` call.
+    #[cfg(any(test, feature = "fixtures"))]
     inject_fail_control_drain: bool,
 }
 
@@ -480,7 +565,6 @@ impl WholeStepState {
         Self {
             controller: WholeStepGateController::new(),
             layout_generation: 0,
-            pipelined_active: None,
             start_gate: None,
             start_gate_dev_ptrs: Vec::new(),
             flags: None,
@@ -495,8 +579,11 @@ impl WholeStepState {
             control_stage: None,
             control_stage_stride: 0,
             issued_control_uploads: Vec::new(),
+            #[cfg(any(test, feature = "fixtures"))]
             drained_control_upload_count: 0,
+            #[cfg(any(test, feature = "fixtures"))]
             inject_fail_control_upload: None,
+            #[cfg(any(test, feature = "fixtures"))]
             inject_fail_control_drain: false,
         }
     }
@@ -579,15 +666,19 @@ impl WholeStepState {
     }
 }
 
-/// Completion handle returned by [`CollectiveGroup::all_reduce_add_residual_on_streams`].
-///
-/// Guarantees lease retention: callers keep their `partial` and `residual`
-/// device allocations alive until [`CollectiveGroup::wait_stream_collective`]
-/// (or a subsequent stream sync on every rank's compute stream) completes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum StreamCollectiveTicket {
-    Local,
-    Cuda { epoch: u32, sub: usize },
+/// Keep input and destination leases until the matching wait succeeds
+/// or all participating streams drain. After slot reuse, only the newer
+/// ticket covers the chained readers of the previous issue.
+#[must_use = "retain this ticket until completion or drain all streams"]
+#[derive(Debug)]
+pub struct StreamCollectiveTicket(Option<StreamIssue>);
+
+#[derive(Debug)]
+struct StreamIssue {
+    group_id: u64,
+    epoch: u64,
+    sub: usize,
+    exchange: CudaExchange,
 }
 
 /// Captured graph / replay descriptor for repeated low-latency decode
@@ -634,6 +725,8 @@ pub struct CudaCollectiveGraph {
     count: usize,
     steps_per_graph: u32,
     nodes_per_rank: usize,
+    /// Actual barrier synchronization mode captured into this graph.
+    sync_mode: HostSyncMode,
     /// Kept alive for `PeerGraphExec::set_batch_mem_op_node` node handles.
     _graphs: Vec<Vec<PeerGraph>>,
     /// `[slot][rank]` instantiated executables.
@@ -660,11 +753,11 @@ impl CollectiveGroup {
     }
 
     /// Construct a `P >= 2` CUDA collective group (or `Local` if `ordinals.len() == 1`).
-    pub fn cuda(config: CudaCollectiveConfig) -> Result<Self, CollectiveError> {
+    pub fn cuda(config: CudaCollectiveConfig, entries: Vec<PeerEntries>) -> Result<Self, CollectiveError> {
         if config.ordinals.len() <= 1 {
             return Ok(Self::Local);
         }
-        Ok(Self::Cuda(Box::new(CudaCollectiveGroup::new(config)?)))
+        Ok(Self::Cuda(Box::new(CudaCollectiveGroup::new(config, entries)?)))
     }
 
     /// Construct a `P >= 1` Vulkan or mixed-backend (`CUDA + Vulkan`)
@@ -811,7 +904,7 @@ impl CollectiveGroup {
 
     /// Build a reusable low-latency decode graph capturing `steps_per_graph`
     /// `AllReduce(SUM)` steps per launch. For `Local`, emits zero graph nodes.
-    pub fn build_decode_graph(
+    pub fn build_low_latency_graph(
         &self,
         dtype: CollectiveDType,
         count: usize,
@@ -829,26 +922,26 @@ impl CollectiveGroup {
                 Ok(CollectiveGraph::Local)
             }
             Self::Cuda(g) => g
-                .build_decode_graph(dtype, count, device_ptrs, steps_per_graph)
+                .build_low_latency_graph(dtype, count, device_ptrs, steps_per_graph)
                 .map(|graph| CollectiveGraph::Cuda(Box::new(graph))),
             Self::HostStagedCrossBackend(g) => g
-                .build_decode_graph(dtype, count, device_ptrs, steps_per_graph)
+                .build_low_latency_graph(dtype, count, device_ptrs, steps_per_graph)
                 .map(|graph| CollectiveGraph::HostStaged(Box::new(graph))),
         }
     }
 
     /// Launch one replay of `graph` on the next ring slot.
-    pub fn launch_decode_graph(
+    pub fn launch_low_latency_graph(
         &mut self,
         graph: &CollectiveGraph,
     ) -> Result<FlightTicket, CollectiveError> {
         match (self, graph) {
             (Self::Local, CollectiveGraph::Local) => Ok(FlightTicket::Local),
             (Self::Cuda(g), CollectiveGraph::Cuda(cg)) => {
-                g.launch_decode_graph(cg).map(FlightTicket::Cuda)
+                g.launch_low_latency_graph(cg).map(FlightTicket::Cuda)
             }
             (Self::HostStagedCrossBackend(g), CollectiveGraph::HostStaged(hg)) => {
-                g.launch_decode_graph(hg).map(FlightTicket::HostStaged)
+                g.launch_low_latency_graph(hg).map(FlightTicket::HostStaged)
             }
             _ => Err(CollectiveError::GraphMismatch),
         }
@@ -865,7 +958,9 @@ impl CollectiveGroup {
     /// # Safety
     /// Every stream in `streams` must be a valid non-null `CUstream` belonging
     /// to rank `r`'s CUDA context, and all device pointers must remain valid
-    /// until the streams complete.
+    /// until the streams complete. Reuse chains the old sub-slot's readers
+    /// into the new ticket. A superseded ticket or failed wait provides no
+    /// permission to release those pointers.
     pub unsafe fn all_reduce_add_residual_on_streams(
         &mut self,
         dtype: CollectiveDType,
@@ -940,13 +1035,13 @@ impl CollectiveGroup {
                     });
                 }
                 if count > 0
-                    && (mode == ReduceWriteMode::AddResidual || partial_ptrs[0] != dst_ptrs[0])
+                    && (mode != ReduceWriteMode::OverwriteDst || partial_ptrs[0] != dst_ptrs[0])
                 {
                     return Err(CollectiveError::Backend(
-                        "Local stream collective is only a no-op for OverwriteDst with partial_ptrs[0] == dst_ptrs[0] (or count == 0); cannot write distinct dst or AddResidual on device pointers without a GPU backend".into(),
+                        "Local stream collective is only a no-op for OverwriteDst with partial_ptrs[0] == dst_ptrs[0] (or count == 0); cannot write distinct dst or non-OverwriteDst mode on device pointers without a GPU backend".into(),
                     ));
                 }
-                Ok(StreamCollectiveTicket::Local)
+                Ok(StreamCollectiveTicket(None))
             }
             Self::Cuda(g) => unsafe {
                 g.all_reduce_on_streams_with_mode(
@@ -1047,18 +1142,345 @@ impl CollectiveGroup {
         }
     }
 
+    /// Execute one directed `CollectiveOp` (`AllReduce`, `AllGather`,
+    /// `ReduceScatter`, or `SendRecv`) on this single-owner [`CollectiveGroup`],
+    /// strictly enforcing rank count, rank uniqueness/order, precision policy
+    /// (`DeterministicF32` for `exact_floor`), and exact payload byte bounds.
+    pub fn execute_directed_collective_slices(
+        &mut self,
+        req: &mut DirectedCollectiveSlicesRequest<'_>,
+    ) -> Result<(), CollectiveError> {
+        req.precision.validate_for_exact_floor(req.exact_floor)?;
+        if req.ranks.is_empty() {
+            return Err(CollectiveError::RankCountMismatch {
+                expected: self.rank_count(),
+                actual: 0,
+            });
+        }
+        let elem_bytes = req.dtype.element_bytes();
+        let group_ranks = self.rank_count();
+
+        // Reject duplicate ranks in `req.ranks` for every op.
+        for (i, &r) in req.ranks.iter().enumerate() {
+            if req.ranks[i + 1..].contains(&r) {
+                return Err(CollectiveError::InvalidShape(format!(
+                    "duplicate rank {r:?} in directed collective ranks"
+                )));
+            }
+        }
+        let check_rank_bounds = |ranks: &[RankId]| -> Result<(), CollectiveError> {
+            for &r in ranks {
+                if (r.0 as usize) >= group_ranks {
+                    return Err(CollectiveError::InvalidShape(format!(
+                        "directed collective rank {} out of bounds for collective group of {} ranks",
+                        r.0, group_ranks
+                    )));
+                }
+            }
+            Ok(())
+        };
+
+        match req.op {
+            CollectiveOp::SendRecv => {
+                if req.ranks.len() != 2 {
+                    return Err(CollectiveError::InvalidShape(format!(
+                        "SendRecv requires exactly 2 distinct ranks [src, dst], got {}",
+                        req.ranks.len()
+                    )));
+                }
+                if group_ranks < 2 {
+                    return Err(CollectiveError::RankCountMismatch {
+                        expected: 2,
+                        actual: group_ranks,
+                    });
+                }
+                check_rank_bounds(req.ranks)?;
+                if req.src_slices.len() != 1 || req.dst_slices.len() != 1 {
+                    return Err(CollectiveError::InvalidShape(format!(
+                        "SendRecv requires 1 src and 1 dst slice, got src={}, dst={}",
+                        req.src_slices.len(),
+                        req.dst_slices.len()
+                    )));
+                }
+                let src = req.src_slices[0];
+                let dst = &mut req.dst_slices[0];
+                if src.len() != req.payload_bytes || dst.len() != req.payload_bytes {
+                    return Err(CollectiveError::InvalidShape(format!(
+                        "SendRecv slice length mismatch (src={}, dst={}, expected={})",
+                        src.len(),
+                        dst.len(),
+                        req.payload_bytes
+                    )));
+                }
+                if req.precision == CollectivePrecisionPolicy::LossyBf16
+                    && req.dtype == CollectiveDType::F32
+                {
+                    if req.payload_bytes % 4 != 0 {
+                        return Err(CollectiveError::InvalidShape(format!(
+                            "F32 SendRecv payload {} not divisible by 4",
+                            req.payload_bytes
+                        )));
+                    }
+                    let quant = round_f32_slice_via_bf16(src);
+                    dst.copy_from_slice(&quant);
+                } else {
+                    dst.copy_from_slice(src);
+                }
+                Ok(())
+            }
+            CollectiveOp::AllReduce(reduce_op) => {
+                if req.ranks.len() != group_ranks {
+                    return Err(CollectiveError::RankCountMismatch {
+                        expected: group_ranks,
+                        actual: req.ranks.len(),
+                    });
+                }
+                check_rank_bounds(req.ranks)?;
+                if req.src_slices.len() != group_ranks || req.dst_slices.len() != group_ranks {
+                    return Err(CollectiveError::RankCountMismatch {
+                        expected: group_ranks,
+                        actual: if req.src_slices.len() != group_ranks {
+                            req.src_slices.len()
+                        } else {
+                            req.dst_slices.len()
+                        },
+                    });
+                }
+                if req.payload_bytes % elem_bytes != 0 {
+                    return Err(CollectiveError::InvalidShape(format!(
+                        "AllReduce payload {} not aligned to {:?} ({elem_bytes}B)",
+                        req.payload_bytes, req.dtype
+                    )));
+                }
+                let count = req.payload_bytes / elem_bytes;
+                for (i, s) in req.src_slices.iter().enumerate() {
+                    if s.len() != req.payload_bytes {
+                        return Err(CollectiveError::InvalidShape(format!(
+                            "AllReduce rank {i} src len {} != expected {}",
+                            s.len(),
+                            req.payload_bytes
+                        )));
+                    }
+                }
+                for (i, d) in req.dst_slices.iter().enumerate() {
+                    if d.len() != req.payload_bytes {
+                        return Err(CollectiveError::InvalidShape(format!(
+                            "AllReduce rank {i} dst len {} != expected {}",
+                            d.len(),
+                            req.payload_bytes
+                        )));
+                    }
+                }
+                if req.payload_bytes == 0 {
+                    return Ok(());
+                }
+                let quantized_storage: Vec<Vec<u8>> = if req.precision
+                    == CollectivePrecisionPolicy::LossyBf16
+                    && req.dtype == CollectiveDType::F32
+                {
+                    req.src_slices
+                        .iter()
+                        .map(|s| round_f32_slice_via_bf16(s))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let effective_srcs: Vec<&[u8]> = if quantized_storage.is_empty() {
+                    req.src_slices.to_vec()
+                } else {
+                    quantized_storage.iter().map(Vec::as_slice).collect()
+                };
+                match reduce_op {
+                    ReduceOp::Sum => self.all_reduce_host_slices_with_mode(
+                        req.dtype,
+                        count,
+                        &effective_srcs,
+                        req.dst_slices,
+                        req.write_mode,
+                    ),
+                    ReduceOp::Max | ReduceOp::Min => {
+                        let mut reduced = vec![0u8; req.payload_bytes];
+                        reduce_extrema_rank_order(
+                            req.dtype,
+                            reduce_op,
+                            &effective_srcs,
+                            &mut reduced,
+                        );
+                        for dst in req.dst_slices.iter_mut() {
+                            apply_reduce_write_mode(req.dtype, &reduced, dst, req.write_mode);
+                        }
+                        Ok(())
+                    }
+                    ReduceOp::Argmax => Err(CollectiveError::InvalidShape(
+                        "AllReduce(Argmax) is unsupported on raw slice collectives; use enqueue_argmax_f32_on_streams".into(),
+                    )),
+                }
+            }
+            CollectiveOp::AllGather => {
+                if req.ranks.len() != group_ranks {
+                    return Err(CollectiveError::RankCountMismatch {
+                        expected: group_ranks,
+                        actual: req.ranks.len(),
+                    });
+                }
+                check_rank_bounds(req.ranks)?;
+                if req.src_slices.len() != group_ranks || req.dst_slices.len() != group_ranks {
+                    return Err(CollectiveError::RankCountMismatch {
+                        expected: group_ranks,
+                        actual: if req.src_slices.len() != group_ranks {
+                            req.src_slices.len()
+                        } else {
+                            req.dst_slices.len()
+                        },
+                    });
+                }
+                let total_bytes = req
+                    .payload_bytes
+                    .checked_mul(group_ranks)
+                    .ok_or(CollectiveError::CountOverflow {
+                        count: req.payload_bytes,
+                    })?;
+                for (i, s) in req.src_slices.iter().enumerate() {
+                    if s.len() != req.payload_bytes {
+                        return Err(CollectiveError::InvalidShape(format!(
+                            "AllGather rank {i} src len {} != shard {}",
+                            s.len(),
+                            req.payload_bytes
+                        )));
+                    }
+                }
+                for (i, d) in req.dst_slices.iter().enumerate() {
+                    if d.len() != total_bytes {
+                        return Err(CollectiveError::InvalidShape(format!(
+                            "AllGather rank {i} dst len {} != expected total {total_bytes}",
+                            d.len()
+                        )));
+                    }
+                }
+                if req.payload_bytes == 0 {
+                    return Ok(());
+                }
+                let mut gathered = vec![0u8; total_bytes];
+                for (r, s) in req.src_slices.iter().enumerate() {
+                    let start = r * req.payload_bytes;
+                    let end = start + req.payload_bytes;
+                    if req.precision == CollectivePrecisionPolicy::LossyBf16
+                        && req.dtype == CollectiveDType::F32
+                    {
+                        if req.payload_bytes % 4 != 0 {
+                            return Err(CollectiveError::InvalidShape(format!(
+                                "F32 AllGather shard {} not divisible by 4",
+                                req.payload_bytes
+                            )));
+                        }
+                        gathered[start..end].copy_from_slice(&round_f32_slice_via_bf16(s));
+                    } else {
+                        gathered[start..end].copy_from_slice(s);
+                    }
+                }
+                for dst in req.dst_slices.iter_mut() {
+                    dst.copy_from_slice(&gathered);
+                }
+                Ok(())
+            }
+            CollectiveOp::ReduceScatter(reduce_op) => {
+                if req.ranks.len() != group_ranks {
+                    return Err(CollectiveError::RankCountMismatch {
+                        expected: group_ranks,
+                        actual: req.ranks.len(),
+                    });
+                }
+                check_rank_bounds(req.ranks)?;
+                if req.src_slices.len() != group_ranks || req.dst_slices.len() != group_ranks {
+                    return Err(CollectiveError::RankCountMismatch {
+                        expected: group_ranks,
+                        actual: if req.src_slices.len() != group_ranks {
+                            req.src_slices.len()
+                        } else {
+                            req.dst_slices.len()
+                        },
+                    });
+                }
+                let chunk_align = elem_bytes.checked_mul(group_ranks).ok_or(
+                    CollectiveError::CountOverflow {
+                        count: group_ranks,
+                    },
+                )?;
+                if req.payload_bytes % chunk_align != 0 {
+                    return Err(CollectiveError::InvalidShape(format!(
+                        "ReduceScatter payload {} must be divisible by ranks * elem_bytes ({chunk_align})",
+                        req.payload_bytes
+                    )));
+                }
+                let shard_bytes = req.payload_bytes / group_ranks;
+                for (i, s) in req.src_slices.iter().enumerate() {
+                    if s.len() != req.payload_bytes {
+                        return Err(CollectiveError::InvalidShape(format!(
+                            "ReduceScatter rank {i} src len {} != expected {}",
+                            s.len(),
+                            req.payload_bytes
+                        )));
+                    }
+                }
+                for (i, d) in req.dst_slices.iter().enumerate() {
+                    if d.len() != shard_bytes {
+                        return Err(CollectiveError::InvalidShape(format!(
+                            "ReduceScatter rank {i} dst len {} != shard {shard_bytes}",
+                            d.len()
+                        )));
+                    }
+                }
+                if req.payload_bytes == 0 {
+                    return Ok(());
+                }
+                let quantized_storage: Vec<Vec<u8>> = if req.precision
+                    == CollectivePrecisionPolicy::LossyBf16
+                    && req.dtype == CollectiveDType::F32
+                {
+                    req.src_slices
+                        .iter()
+                        .map(|s| round_f32_slice_via_bf16(s))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let effective_srcs: Vec<&[u8]> = if quantized_storage.is_empty() {
+                    req.src_slices.to_vec()
+                } else {
+                    quantized_storage.iter().map(Vec::as_slice).collect()
+                };
+                let mut reduced = vec![0u8; req.payload_bytes];
+                match reduce_op {
+                    ReduceOp::Sum => reduce_allreduce_sum_into(req.dtype, &effective_srcs, &mut reduced),
+                    ReduceOp::Max | ReduceOp::Min => {
+                        reduce_extrema_rank_order(req.dtype, reduce_op, &effective_srcs, &mut reduced);
+                    }
+                    ReduceOp::Argmax => {
+                        return Err(CollectiveError::InvalidShape(
+                            "ReduceScatter(Argmax) is unsupported on raw slice collectives".into(),
+                        ));
+                    }
+                }
+                for (r, dst) in req.dst_slices.iter_mut().enumerate() {
+                    let start = r * shard_bytes;
+                    let end = start + shard_bytes;
+                    apply_reduce_write_mode(req.dtype, &reduced[start..end], dst, req.write_mode);
+                }
+                Ok(())
+            }
+        }
+    }
+
     /// Wait on the host until every rank's compute stream has completed the
     /// work represented by `ticket` (used at step end or during error unwind
     /// to guarantee allocation leases are released only after last device use).
     pub fn wait_stream_collective(
-        &self,
+        &mut self,
         ticket: StreamCollectiveTicket,
     ) -> Result<(), CollectiveError> {
-        match (self, ticket) {
-            (Self::Local, StreamCollectiveTicket::Local) => Ok(()),
-            (Self::Cuda(g), StreamCollectiveTicket::Cuda { sub, .. }) => {
-                g.wait_stream_collective(sub)
-            }
+        match self {
+            Self::Local if ticket.0.is_none() => Ok(()),
+            Self::Cuda(group) => group.wait_stream_collective(ticket),
             _ => Err(CollectiveError::GraphMismatch),
         }
     }
@@ -1297,7 +1719,7 @@ impl CollectiveGroup {
     /// (`P == 2` CUDA and not quarantined).
     pub fn supports_pipelined_prefill(&self) -> bool {
         match self {
-            Self::Cuda(g) => g.ranks() == 2 && !g.pipelined_prefill_lifecycle.is_quarantined(),
+            Self::Cuda(g) => g.ranks() == 2 && !g.pipelined_prefill.is_quarantined(),
             Self::Local | Self::HostStagedCrossBackend(_) => false,
         }
     }
@@ -1306,14 +1728,14 @@ impl CollectiveGroup {
     /// compute kernels can never touch reused or freed staging buffers.
     pub fn quarantine_pipelined_prefill(&mut self) {
         if let Self::Cuda(g) = self {
-            g.pipelined_prefill_lifecycle.quarantine();
+            g.pipelined_prefill.quarantine();
         }
     }
 
     /// Whether pipelined-prefill staging is permanently quarantined.
     pub fn is_pipelined_prefill_quarantined(&self) -> bool {
         match self {
-            Self::Cuda(g) => g.pipelined_prefill_lifecycle.is_quarantined(),
+            Self::Cuda(g) => g.pipelined_prefill.is_quarantined(),
             Self::Local | Self::HostStagedCrossBackend(_) => false,
         }
     }
@@ -1584,6 +2006,7 @@ impl CollectiveGroup {
 
     /// Inject a failure on `upload_controls_async` for `(rank, write_idx)` on
     /// the next step (for testing post-H2D-submission drain and quarantine).
+    #[cfg(any(test, feature = "fixtures"))]
     pub fn inject_fail_next_control_upload(&mut self, rank: usize, write_idx: usize) {
         if let Self::Cuda(g) = self {
             g.whole_step.inject_fail_control_upload = Some((rank, write_idx));
@@ -1592,6 +2015,7 @@ impl CollectiveGroup {
 
     /// Inject a stream drain failure on the next `drain_issued_control_uploads`
     /// call (for testing permanent quarantine on control-upload drain failure).
+    #[cfg(any(test, feature = "fixtures"))]
     pub fn inject_fail_next_control_drain(&mut self) {
         if let Self::Cuda(g) = self {
             g.whole_step.inject_fail_control_drain = true;
@@ -1600,12 +2024,21 @@ impl CollectiveGroup {
 
     /// Number of per-rank control upload streams explicitly synchronized by
     /// `drain_issued_control_uploads`.
+    #[cfg(any(test, feature = "fixtures"))]
     pub fn drained_control_upload_count(&self) -> u64 {
         match self {
             Self::Cuda(g) => g.whole_step.drained_control_upload_count,
             Self::Local | Self::HostStagedCrossBackend(_) => 0,
         }
     }
+}
+
+/// Build a complete pair privately. If the second allocation fails, the
+/// first guard drops before the caller can publish either slot.
+fn opening_slots<T, E>(
+    mut allocate: impl FnMut() -> Result<T, E>,
+) -> Result<[Option<T>; PING_PONG_SUBSLOTS], E> {
+    Ok([Some(allocate()?), Some(allocate()?)])
 }
 
 /// Lazily allocated high-bandwidth staging for `payload > 128 KB` prefill.
@@ -1666,8 +2099,23 @@ fn write_peer_table_row(
     Ok(())
 }
 
+/// Map a distinct peer rank (`peer != rank`) into its compact `0..(P - 1)` slot.
+#[inline]
+fn peer_slot(rank: usize, peer: usize) -> usize {
+    debug_assert_ne!(rank, peer, "peer_slot requires distinct rank and peer");
+    if peer < rank {
+        peer
+    } else {
+        peer - 1
+    }
+}
+
 impl PrefillStaging {
-    fn allocate(contexts: &[PeerContext], bytes: usize) -> Result<Self, CollectiveError> {
+    fn allocate(
+        contexts: &[PeerContext],
+        bytes: usize,
+        allocate_host_stage: bool,
+    ) -> Result<Self, CollectiveError> {
         let ranks = contexts.len();
         if ranks < 2 {
             return Err(CollectiveError::InvalidShape(format!(
@@ -1675,26 +2123,28 @@ impl PrefillStaging {
             )));
         }
         let peer_count = ranks - 1;
-        let min_bytes = bytes.max(LOW_LATENCY_THRESHOLD_BYTES * 2);
+        let min_bytes = bytes.max(DEFAULT_LOW_LATENCY_THRESHOLD_BYTES * 2);
         let cap = checked_align_up(min_bytes, 4096).ok_or_else(|| {
             CollectiveError::InvalidShape(format!(
                 "PrefillStaging capacity {min_bytes} overflows 4096-byte alignment"
             ))
         })?;
-        let mut host_stage = Vec::with_capacity(ranks);
+        let mut host_stage = Vec::with_capacity(if allocate_host_stage { ranks } else { 0 });
         let mut dev_recv = Vec::with_capacity(ranks);
         let mut ready_events = Vec::with_capacity(ranks);
         let mut p2p_read_done_events = Vec::with_capacity(ranks);
         for ctx in contexts {
-            host_stage.push(ctx.alloc_portable_mapped(cap)?);
-            let mut per_peer = Vec::with_capacity(ranks);
-            let mut per_owner_read_done = Vec::with_capacity(ranks);
-            for _ in 0..ranks {
+            if allocate_host_stage {
+                host_stage.push(ctx.alloc_portable_mapped(cap)?);
+            }
+            let mut per_peer = Vec::with_capacity(peer_count);
+            let mut per_owner_read_done = Vec::with_capacity(peer_count);
+            for _ in 0..peer_count {
                 per_peer.push(ctx.alloc_device(cap)?);
-                per_owner_read_done.push(ctx.create_event(false)?);
+                per_owner_read_done.push(ctx.create_stream_event()?);
             }
             dev_recv.push(per_peer);
-            ready_events.push(ctx.create_event(false)?);
+            ready_events.push(ctx.create_stream_event()?);
             p2p_read_done_events.push(per_owner_read_done);
         }
         let table_entries = ranks.checked_mul(peer_count).ok_or_else(|| {
@@ -1721,7 +2171,9 @@ impl PrefillStaging {
             )
         };
         for (rank, row) in table_slice.chunks_exact_mut(peer_count).enumerate() {
-            write_peer_table_row(row, rank, ranks, |peer| dev_recv[rank][peer].device_ptr())?;
+            write_peer_table_row(row, rank, ranks, |peer| {
+                dev_recv[rank][peer_slot(rank, peer)].device_ptr()
+            })?;
         }
         Ok(Self {
             capacity_bytes: cap,
@@ -1733,6 +2185,16 @@ impl PrefillStaging {
             ptr_table_dev_ptrs,
             active_flight: None,
         })
+    }
+
+    #[inline]
+    fn peer_recv_ptr(&self, rank: usize, peer: usize) -> u64 {
+        self.dev_recv[rank][peer_slot(rank, peer)].device_ptr()
+    }
+
+    #[inline]
+    fn p2p_read_done_event(&self, reader: usize, owner: usize) -> &PeerEvent {
+        &self.p2p_read_done_events[reader][peer_slot(reader, owner)]
     }
 
     /// Device pointer to `rank`'s immutable `P - 1` peer staging table.
@@ -1853,6 +2315,18 @@ fn launch_prefill_reduce_with_driver<D: PrefillReduceDriver>(
     Ok(())
 }
 
+fn wait_for_stream_readers(
+    ranks: usize,
+    mut wait: impl FnMut(usize, usize) -> Result<(), CollectiveError>,
+) -> Result<(), CollectiveError> {
+    for rank in 0..ranks {
+        for peer in 0..ranks {
+            wait(rank, peer)?;
+        }
+    }
+    Ok(())
+}
+
 /// Execute one zero-host-sync async high-bandwidth prefill AllReduce enqueue on
 /// ping-pong sub-slot `sub` through `driver`.
 #[allow(clippy::too_many_arguments)]
@@ -1870,11 +2344,7 @@ fn execute_stream_prefill_collective<D: StreamPrefillDriver>(
     mode: ReduceWriteMode,
 ) -> Result<(), CollectiveError> {
     if reusing_sub {
-        for rank in 0..ranks {
-            for peer in 0..ranks {
-                driver.wait_sub_done(rank, peer, sub)?;
-            }
-        }
+        wait_for_stream_readers(ranks, |rank, peer| driver.wait_sub_done(rank, peer, sub))?;
     }
     execute_prefill_exchange(driver, ranks, is_p2p, payload_bytes)?;
     launch_prefill_reduce_with_driver(
@@ -1961,7 +2431,7 @@ impl CudaPrefillExchangeDriver<'_> {
         match event {
             PrefillEventId::Ready(rank) => &self.prefill.ready_events[rank],
             PrefillEventId::P2pReadDone { reader, owner } => {
-                &self.prefill.p2p_read_done_events[reader][owner]
+                self.prefill.p2p_read_done_event(reader, owner)
             }
         }
     }
@@ -1985,7 +2455,7 @@ impl PrefillExchangeDriver for CudaPrefillExchangeDriver<'_> {
         payload_bytes: usize,
     ) -> Result<(), CollectiveError> {
         self.contexts[reader].memcpy_peer_async(
-            self.prefill.dev_recv[reader][owner].device_ptr(),
+            self.prefill.peer_recv_ptr(reader, owner),
             &self.contexts[reader],
             self.src_ptrs[owner],
             &self.contexts[owner],
@@ -2017,7 +2487,7 @@ impl PrefillExchangeDriver for CudaPrefillExchangeDriver<'_> {
         let src_host = self.prefill.host_slice_ptr(peer)?;
         unsafe {
             self.contexts[rank].memcpy_htod_async(
-                self.prefill.dev_recv[rank][peer].device_ptr(),
+                self.prefill.peer_recv_ptr(rank, peer),
                 src_host,
                 payload_bytes,
                 self.streams[rank],
@@ -2029,7 +2499,7 @@ impl PrefillExchangeDriver for CudaPrefillExchangeDriver<'_> {
 
 impl PrefillReduceDriver for CudaPrefillExchangeDriver<'_> {
     fn peer_recv_ptr(&self, rank: usize, peer: usize) -> u64 {
-        self.prefill.dev_recv[rank][peer].device_ptr()
+        self.prefill.peer_recv_ptr(rank, peer)
     }
 
     fn peer_table_ptr(&self, rank: usize) -> u64 {
@@ -2044,9 +2514,10 @@ impl PrefillReduceDriver for CudaPrefillExchangeDriver<'_> {
         count_u32: u32,
         mode: ReduceWriteMode,
     ) -> Result<(), CollectiveError> {
+        let ctx_guard = self.contexts[rank].enter()?;
         unsafe {
             CudaCollectiveGroup::launch_reduce_2_on_stream(
-                &self.contexts[rank],
+                &ctx_guard,
                 &self.kernels[rank],
                 dtype,
                 addrs[0],
@@ -2066,9 +2537,10 @@ impl PrefillReduceDriver for CudaPrefillExchangeDriver<'_> {
         launch: ReduceNLaunch,
         mode: ReduceWriteMode,
     ) -> Result<(), CollectiveError> {
+        let ctx_guard = self.contexts[rank].enter()?;
         unsafe {
             CudaCollectiveGroup::launch_reduce_n_on_stream(
-                &self.contexts[rank],
+                &ctx_guard,
                 &self.kernels[rank],
                 dtype,
                 launch,
@@ -2110,14 +2582,21 @@ impl StreamPrefillDriver for CudaPrefillExchangeDriver<'_> {
 ///   GPU DMA may still be active.
 struct StreamSubSlotController {
     next_sub: usize,
-    quarantined: [bool; PING_PONG_SUBSLOTS],
+    slots: [StreamSlot; PING_PONG_SUBSLOTS],
+}
+
+#[derive(Clone, Copy)]
+enum StreamSlot {
+    Idle,
+    Issued(u64),
+    Quarantined,
 }
 
 impl StreamSubSlotController {
     const fn new() -> Self {
         Self {
             next_sub: 0,
-            quarantined: [false; PING_PONG_SUBSLOTS],
+            slots: [StreamSlot::Idle; PING_PONG_SUBSLOTS],
         }
     }
 
@@ -2126,11 +2605,15 @@ impl StreamSubSlotController {
     }
 
     const fn is_quarantined(&self, sub: usize) -> bool {
-        sub < PING_PONG_SUBSLOTS && self.quarantined[sub]
+        sub < PING_PONG_SUBSLOTS && matches!(self.slots[sub], StreamSlot::Quarantined)
+    }
+
+    fn pending(&self, sub: usize) -> bool {
+        matches!(self.slots[sub], StreamSlot::Issued(_))
     }
 
     fn has_any_quarantined(&self) -> bool {
-        self.quarantined.iter().any(|&q| q)
+        self.slots.iter().any(|s| matches!(s, StreamSlot::Quarantined))
     }
 
     fn check_usable(&self, sub: usize) -> Result<(), CollectiveError> {
@@ -2141,13 +2624,53 @@ impl StreamSubSlotController {
     }
 
     fn quarantine(&mut self, sub: usize) {
-        if sub < PING_PONG_SUBSLOTS {
-            self.quarantined[sub] = true;
-        }
+        self.slots[sub] = StreamSlot::Quarantined;
     }
 
-    fn advance(&mut self) {
-        self.next_sub = 1 - self.next_sub;
+    fn issued(&mut self, group_id: u64, epoch: u64, exchange: CudaExchange) -> StreamCollectiveTicket {
+        let sub = self.next_sub;
+        self.slots[sub] = StreamSlot::Issued(epoch);
+        self.next_sub = 1 - sub;
+        StreamCollectiveTicket(Some(StreamIssue {
+            group_id,
+            epoch,
+            sub,
+            exchange,
+        }))
+    }
+
+    fn wait(
+        &mut self,
+        group_id: u64,
+        ticket: StreamCollectiveTicket,
+        synchronize: impl FnOnce(usize, CudaExchange) -> Result<(), CollectiveError>,
+    ) -> Result<(), CollectiveError> {
+        let Some(issue) = ticket.0 else {
+            return Err(CollectiveError::GraphMismatch);
+        };
+        let sub = issue.sub;
+        if group_id != issue.group_id
+            || !matches!(self.slots[sub], StreamSlot::Issued(epoch) if epoch == issue.epoch)
+        {
+            return Err(CollectiveError::InvalidFlight);
+        }
+        let exchange = issue.exchange;
+        self.retire(sub, |sub| synchronize(sub, exchange))
+    }
+
+    fn retire(
+        &mut self,
+        sub: usize,
+        synchronize: impl FnOnce(usize) -> Result<(), CollectiveError>,
+    ) -> Result<(), CollectiveError> {
+        self.check_usable(sub)?;
+        if self.pending(sub) {
+            // A lost ticket or uncertain wait never frees live backing.
+            self.quarantine(sub);
+            synchronize(sub)?;
+            self.slots[sub] = StreamSlot::Idle;
+        }
+        Ok(())
     }
 
     /// Record the outcome of an enqueue attempt on `sub`. On `Ok`, advances
@@ -2155,35 +2678,36 @@ impl StreamSubSlotController {
     /// `0..ranks` via `drain_rank` without discarding drain errors; if any
     /// rank fails to drain, permanently quarantines `sub` and returns
     /// [`CollectiveError::PartialEnqueueDrainFailed`].
-    fn finish_or_drain<T, FDrain, EDrain>(
+    fn finish_or_drain<FDrain, EDrain>(
         &mut self,
+        group_id: u64,
         sub: usize,
         ranks: usize,
-        outcome: Result<T, CollectiveError>,
+        exchange: CudaExchange,
+        outcome: Result<u64, CollectiveError>,
         mut drain_rank: FDrain,
-    ) -> Result<T, CollectiveError>
+    ) -> Result<StreamCollectiveTicket, CollectiveError>
     where
         FDrain: FnMut(usize) -> Result<(), EDrain>,
         EDrain: std::fmt::Display,
     {
         match outcome {
-            Ok(val) => {
-                self.advance();
-                Ok(val)
+            Ok(epoch) => {
+                debug_assert_eq!(sub, self.next_sub);
+                Ok(self.issued(group_id, epoch, exchange))
             }
             Err(enqueue_err) => {
                 // Drain every rank's stream on partial enqueue failure so caller
                 // leases are not dropped while a GPU may still read them. Never
                 // discard drain errors; drain all ranks before reporting failure.
-                let mut first_drain_err: Option<String> = None;
+                let mut failures = Vec::new();
                 for rank in 0..ranks {
                     if let Err(drain_err) = drain_rank(rank) {
-                        if first_drain_err.is_none() {
-                            first_drain_err = Some(format!("rank {rank}: {drain_err}"));
-                        }
+                        failures.push(format!("rank {rank}: {drain_err}"));
                     }
                 }
-                if let Some(drain_error) = first_drain_err {
+                if !failures.is_empty() {
+                    let drain_error = failures.join(", ");
                     self.quarantine(sub);
                     Err(CollectiveError::PartialEnqueueDrainFailed {
                         sub,
@@ -2203,14 +2727,21 @@ pub struct CudaCollectiveGroup {
     group_id: u64,
     poisoned: bool,
     contexts: Vec<PeerContext>,
+    issue_order: seismic_cuda::peer::CollectiveIssueOrder,
     streams: Vec<PeerStream>,
     kernels: Vec<CollectiveKernels>,
     transport: CollectiveTransport,
     batch_mem_op_supported: bool,
+    /// Cross-stream synchronization mode selected for CUDA Graph capture
+    /// (`build_low_latency_graph`, `supports_whole_step_graph`).
+    graph_sync_mode: HostSyncMode,
+    /// Cross-stream synchronization mode executed by non-graphed staged
+    /// collectives (`enqueue_staged_sum`), distinct from graph capability.
+    stream_sync_mode: HostSyncMode,
     wire_precision: CollectiveWirePrecision,
     ring: CollectiveRing,
     slot_stride_bytes: usize,
-    max_decode_bytes: usize,
+    max_low_latency_bytes: usize,
     /// Portable mapped decode staging (retained on Drop if any stream sub-slot
     /// is quarantined):
     /// `[slot][sub][rank]` -> offset `(slot * 2 + sub) * P * slot_stride_bytes + rank * slot_stride_bytes`.
@@ -2239,19 +2770,23 @@ pub struct CudaCollectiveGroup {
     /// to zero-host-sync stream-enqueued `all_reduce_add_residual_on_streams`).
     total_slots: usize,
     stream_slot: usize,
-    stream_epoch: u32,
+    // Full issue identity. Only the low word goes to device barriers.
+    stream_epoch: u64,
     /// Ping-pong sub-slot & permanent quarantine tracker for stream collectives.
     stream_slots: StreamSubSlotController,
     /// Two-way ping-pong prefill staging for zero-host-sync multi-layer
     /// `all_reduce_add_residual_on_streams` when `payload > 128 KB`.
     stream_prefill: [Option<PrefillStaging>; PING_PONG_SUBSLOTS],
     stream_prefill_done: Vec<[PeerEvent; PING_PONG_SUBSLOTS]>,
-    stream_prefill_used: [bool; PING_PONG_SUBSLOTS],
     /// Portable mapped 64B-aligned `(max_val: f32, local_idx: u32)` per-rank
     /// staging for zero-DtoH device-side greedy readout.
     argmax_stage: Option<PortableMapped>,
     argmax_stage_dev_ptrs: Vec<u64>,
     argmax_done_events: Vec<PeerEvent>,
+    /// Per-rank flag tracking whether `enqueue_argmax_f32_on_streams` launched
+    /// an argmax kernel whose `argmax_done_events[rank]` has not yet been
+    /// synchronized by `wait_argmax_f32`.
+    argmax_pending: Vec<std::sync::atomic::AtomicBool>,
     /// Whole-step `DirectGraph` embedded collective state and abortable start gate.
     whole_step: WholeStepState,
     /// Monotonic generation bumped whenever `pipelined_prefill` buffers
@@ -2262,9 +2797,9 @@ pub struct CudaCollectiveGroup {
     /// Copy-Engine pipelined prefill (`num_barriers * (PREFILL_PIPE_CHUNKS + 1) * ranks`
     /// `64B`-aligned u32 words: `C` TX chunk flags + `1` `rx_done` flag per `(b, r)`).
     pipelined_dag_flags: Option<PipelinedDagFlags>,
-    /// Copy-Engine DMA state for 2-microbatch pipelined prefill (`P == 2`).
-    pipelined_prefill: Option<PipelinedPrefillState>,
-    pipelined_prefill_lifecycle: PipelinedPrefillLifecycle,
+    /// Exclusive lifecycle + staging owner for 2-microbatch pipelined prefill
+    /// (`Idle | Stream(...) | WholeStep(...) | Quarantined`).
+    pipelined_prefill: PipelinedPrefillLifecycle<PipelinedPrefillState>,
 }
 
 /// Per-sub-slot phase for 2-microbatch pipelined prefill.
@@ -2286,70 +2821,189 @@ enum PipelinedSubPhase {
     Finished,
 }
 
-/// Pure-Rust lifecycle & quarantine state machine for 2-microbatch pipelined
-/// prefill staging. Enforces that:
-/// - `prepare_start` owns the compute stream identities and transitions the
-///   sub-slot into `DrainOnly` before any rank issues work, rejecting double-
-///   start, drain-only slots, or mismatched streams; `commit_start` publishes
-///   `Started { elem_count, wire_precision }` ONLY after both ranks record
-///   their start events;
-/// - `prepare_finish` rejects unstarted or `DrainOnly` sub-slots, mismatched
-///   `count`, or mismatched compute streams, transitions into `DrainOnly`, and
-///   returns the snapshotted `wire_precision` from `commit_start`;
-///   `commit_finish` publishes `Finished` ONLY after both ranks record
-///   `ev_reduce_done`;
-/// - grow refuses in-use sub-slots and quarantines (never drops/replaces
-///   staging) if stream synchronization fails;
-/// - drain synchronizes the owned compute streams (never silently skipping them
-///   even if caller passes `&[]`), NEVER clears `sub_in_use` on failed sync,
-///   and permanently quarantines staging on failure.
-#[derive(Default, Debug, Clone)]
-struct PipelinedPrefillLifecycle {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PipelinedStreamState {
     sub_in_use: [bool; PING_PONG_SUBSLOTS],
     sub_phase: [PipelinedSubPhase; PING_PONG_SUBSLOTS],
-    active_compute_streams: Option<[usize; 2]>,
-    quarantined: bool,
+    active_compute_streams: [usize; 2],
 }
 
-impl PipelinedPrefillLifecycle {
+/// Exclusive mode for pipelined prefill staging: stream-mode microbatches and
+/// whole-step CUDA-graphed prefill cannot coexist by construction.
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+enum PipelinedPrefillMode {
+    #[default]
+    Idle,
+    Stream(PipelinedStreamState),
+    WholeStep(PipelinedFlightFlags),
+    Quarantined {
+        prior_stream: Option<PipelinedStreamState>,
+    },
+}
+
+/// Pure-Rust exclusive lifecycle & staging owner for 2-microbatch pipelined
+/// prefill (`Idle | Stream | WholeStep | Quarantined`).
+#[derive(Debug, Clone)]
+struct PipelinedPrefillLifecycle<S = ()> {
+    mode: PipelinedPrefillMode,
+    staging: Option<S>,
+}
+
+impl<S> Default for PipelinedPrefillLifecycle<S> {
+    fn default() -> Self {
+        Self {
+            mode: PipelinedPrefillMode::Idle,
+            staging: None,
+        }
+    }
+}
+
+impl<S> PipelinedPrefillLifecycle<S> {
+    fn is_idle(&self) -> bool {
+        matches!(self.mode, PipelinedPrefillMode::Idle)
+    }
+
     fn is_quarantined(&self) -> bool {
-        self.quarantined
+        matches!(self.mode, PipelinedPrefillMode::Quarantined { .. })
     }
 
     fn has_active_sub(&self) -> bool {
-        self.sub_in_use.iter().any(|&in_use| in_use)
+        match self.mode {
+            PipelinedPrefillMode::Stream(s)
+            | PipelinedPrefillMode::Quarantined {
+                prior_stream: Some(s),
+            } => s.sub_in_use.iter().any(|&in_use| in_use),
+            _ => false,
+        }
+    }
+
+    fn active_whole_step(&self) -> Option<PipelinedFlightFlags> {
+        match self.mode {
+            PipelinedPrefillMode::WholeStep(flags) => Some(flags),
+            _ => None,
+        }
+    }
+
+    fn staging(&self) -> Option<&S> {
+        self.staging.as_ref()
+    }
+
+    fn staging_mut(&mut self) -> Option<&mut S> {
+        self.staging.as_mut()
+    }
+
+    fn retain_staging_if(&mut self, retain: bool) {
+        retain_staging_if(retain, &mut self.staging);
     }
 
     #[cfg(test)]
     fn sub_in_use(&self) -> [bool; PING_PONG_SUBSLOTS] {
-        self.sub_in_use
+        match self.mode {
+            PipelinedPrefillMode::Stream(s)
+            | PipelinedPrefillMode::Quarantined {
+                prior_stream: Some(s),
+            } => s.sub_in_use,
+            _ => [false; PING_PONG_SUBSLOTS],
+        }
     }
 
     fn owned_compute_streams(&self) -> Option<[usize; 2]> {
-        self.active_compute_streams
+        match self.mode {
+            PipelinedPrefillMode::Stream(s)
+            | PipelinedPrefillMode::Quarantined {
+                prior_stream: Some(s),
+            } => Some(s.active_compute_streams),
+            _ => None,
+        }
     }
 
     fn quarantine(&mut self) {
-        self.quarantined = true;
+        let prior_stream = match self.mode {
+            PipelinedPrefillMode::Stream(s) => Some(s),
+            PipelinedPrefillMode::Quarantined { prior_stream } => prior_stream,
+            PipelinedPrefillMode::Idle | PipelinedPrefillMode::WholeStep(_) => None,
+        };
+        self.mode = PipelinedPrefillMode::Quarantined { prior_stream };
     }
 
+    fn begin_whole_step(&mut self, flags: PipelinedFlightFlags) -> Result<(), CollectiveError> {
+        match self.mode {
+            PipelinedPrefillMode::Idle => {
+                self.mode = PipelinedPrefillMode::WholeStep(flags);
+                Ok(())
+            }
+            PipelinedPrefillMode::Stream(_) => Err(CollectiveError::Backend(
+                "cannot prepare pipelined whole-step prefill while stream sub-slots are in use"
+                    .into(),
+            )),
+            PipelinedPrefillMode::WholeStep(_) => Err(CollectiveError::InvalidFlight),
+            PipelinedPrefillMode::Quarantined { .. } => {
+                Err(CollectiveError::SlotQuarantined { slot: 0 })
+            }
+        }
+    }
+
+    fn cancel_whole_step(&mut self) {
+        if matches!(self.mode, PipelinedPrefillMode::WholeStep(_)) {
+            self.mode = PipelinedPrefillMode::Idle;
+        }
+    }
+
+    /// Finish an active whole-step pipelined flight, returning `true` if a
+    /// whole-step pipelined flight was active.
+    fn finish_whole_step(&mut self, clean: bool) -> bool {
+        if matches!(self.mode, PipelinedPrefillMode::WholeStep(_)) {
+            self.mode = if clean {
+                PipelinedPrefillMode::Idle
+            } else {
+                PipelinedPrefillMode::Quarantined { prior_stream: None }
+            };
+            true
+        } else {
+            false
+        }
+    }
+
+    #[cfg(test)]
     fn check_grow<F>(&mut self, need_grow: bool, sync_streams: F) -> Result<bool, CollectiveError>
     where
         F: FnOnce() -> Result<(), CollectiveError>,
     {
-        if self.quarantined {
-            return Err(CollectiveError::SlotQuarantined { slot: 0 });
+        self.check_grow_staging(need_grow, |_| sync_streams())
+    }
+
+    fn check_grow_staging<F>(
+        &mut self,
+        need_grow: bool,
+        sync_existing: F,
+    ) -> Result<bool, CollectiveError>
+    where
+        F: FnOnce(Option<&S>) -> Result<(), CollectiveError>,
+    {
+        match self.mode {
+            PipelinedPrefillMode::Quarantined { .. } => {
+                return Err(CollectiveError::SlotQuarantined { slot: 0 });
+            }
+            PipelinedPrefillMode::WholeStep(_) => {
+                return Err(CollectiveError::Backend(
+                    "cannot grow or use stream pipelined prefill while whole-step pipelined prefill is active".into(),
+                ));
+            }
+            PipelinedPrefillMode::Stream(_) => {
+                if !need_grow {
+                    return Ok(false);
+                }
+                return Err(CollectiveError::Backend(
+                    "cannot grow pipelined prefill staging while sub-slots are in use".into(),
+                ));
+            }
+            PipelinedPrefillMode::Idle => {}
         }
         if !need_grow {
             return Ok(false);
         }
-        if self.has_active_sub() {
-            return Err(CollectiveError::Backend(
-                "cannot grow pipelined prefill staging while sub-slots are in use".into(),
-            ));
-        }
-        if let Err(e) = sync_streams() {
-            self.quarantined = true;
+        if let Err(e) = sync_existing(self.staging.as_ref()) {
+            self.quarantine();
             return Err(e);
         }
         Ok(true)
@@ -2363,15 +3017,35 @@ impl PipelinedPrefillLifecycle {
         sub: usize,
         compute_streams: [usize; 2],
     ) -> Result<bool, CollectiveError> {
-        if self.quarantined {
-            return Err(CollectiveError::SlotQuarantined { slot: sub });
-        }
         if sub >= PING_PONG_SUBSLOTS {
             return Err(CollectiveError::Backend(format!(
                 "pipelined prefill sub-slot {sub} out of range"
             )));
         }
-        match self.sub_phase[sub] {
+        let mut s = match self.mode {
+            PipelinedPrefillMode::Quarantined { .. } => {
+                return Err(CollectiveError::SlotQuarantined { slot: sub });
+            }
+            PipelinedPrefillMode::WholeStep(_) => {
+                return Err(CollectiveError::Backend(
+                    "cannot start stream pipelined prefill while whole-step pipelined prefill is active".into(),
+                ));
+            }
+            PipelinedPrefillMode::Idle => PipelinedStreamState {
+                sub_in_use: [false; PING_PONG_SUBSLOTS],
+                sub_phase: [PipelinedSubPhase::Idle; PING_PONG_SUBSLOTS],
+                active_compute_streams: compute_streams,
+            },
+            PipelinedPrefillMode::Stream(existing) => {
+                if existing.active_compute_streams != compute_streams {
+                    return Err(CollectiveError::Backend(
+                        "pipelined prefill compute stream identities changed mid-step".into(),
+                    ));
+                }
+                existing
+            }
+        };
+        match s.sub_phase[sub] {
             PipelinedSubPhase::Idle | PipelinedSubPhase::Finished => {}
             PipelinedSubPhase::Started { .. } => {
                 return Err(CollectiveError::Backend(format!(
@@ -2384,18 +3058,10 @@ impl PipelinedPrefillLifecycle {
                 )));
             }
         }
-        if let Some(prev) = self.active_compute_streams {
-            if prev != compute_streams {
-                return Err(CollectiveError::Backend(
-                    "pipelined prefill compute stream identities changed mid-step".into(),
-                ));
-            }
-        } else {
-            self.active_compute_streams = Some(compute_streams);
-        }
-        let reusing = self.sub_in_use[sub];
-        self.sub_in_use[sub] = true;
-        self.sub_phase[sub] = PipelinedSubPhase::DrainOnly;
+        let reusing = s.sub_in_use[sub];
+        s.sub_in_use[sub] = true;
+        s.sub_phase[sub] = PipelinedSubPhase::DrainOnly;
+        self.mode = PipelinedPrefillMode::Stream(s);
         Ok(reusing)
     }
 
@@ -2412,13 +3078,18 @@ impl PipelinedPrefillLifecycle {
                 "pipelined prefill sub-slot {sub} out of range"
             )));
         }
-        if self.sub_phase[sub] != PipelinedSubPhase::DrainOnly {
+        let PipelinedPrefillMode::Stream(s) = &mut self.mode else {
+            return Err(CollectiveError::Backend(format!(
+                "pipelined prefill commit_start on sub-slot {sub} requires Stream mode"
+            )));
+        };
+        if s.sub_phase[sub] != PipelinedSubPhase::DrainOnly {
             return Err(CollectiveError::Backend(format!(
                 "pipelined prefill commit_start on sub-slot {sub} requires DrainOnly phase, got {:?}",
-                self.sub_phase[sub]
+                s.sub_phase[sub]
             )));
         }
-        self.sub_phase[sub] = PipelinedSubPhase::Started {
+        s.sub_phase[sub] = PipelinedSubPhase::Started {
             elem_count,
             wire_precision,
         };
@@ -2436,25 +3107,38 @@ impl PipelinedPrefillLifecycle {
         elem_count: usize,
         compute_streams: [usize; 2],
     ) -> Result<CollectiveWirePrecision, CollectiveError> {
-        if self.quarantined {
-            return Err(CollectiveError::SlotQuarantined { slot: sub });
-        }
         if sub >= PING_PONG_SUBSLOTS {
             return Err(CollectiveError::Backend(format!(
                 "pipelined prefill sub-slot {sub} out of range"
             )));
         }
-        if self.active_compute_streams != Some(compute_streams) {
+        let s = match &mut self.mode {
+            PipelinedPrefillMode::Quarantined { .. } => {
+                return Err(CollectiveError::SlotQuarantined { slot: sub });
+            }
+            PipelinedPrefillMode::WholeStep(_) => {
+                return Err(CollectiveError::Backend(
+                    "cannot finish stream pipelined prefill while whole-step pipelined prefill is active".into(),
+                ));
+            }
+            PipelinedPrefillMode::Idle => {
+                return Err(CollectiveError::Backend(format!(
+                    "pipelined prefill finish called on unstarted sub {sub}"
+                )));
+            }
+            PipelinedPrefillMode::Stream(s) => s,
+        };
+        if s.active_compute_streams != compute_streams {
             return Err(CollectiveError::Backend(
                 "pipelined prefill finish compute stream identities do not match start".into(),
             ));
         }
-        match self.sub_phase[sub] {
+        match s.sub_phase[sub] {
             PipelinedSubPhase::Started {
                 elem_count: started,
                 wire_precision,
             } if started == elem_count => {
-                self.sub_phase[sub] = PipelinedSubPhase::DrainOnly;
+                s.sub_phase[sub] = PipelinedSubPhase::DrainOnly;
                 Ok(wire_precision)
             }
             PipelinedSubPhase::Started {
@@ -2479,13 +3163,18 @@ impl PipelinedPrefillLifecycle {
                 "pipelined prefill sub-slot {sub} out of range"
             )));
         }
-        if self.sub_phase[sub] != PipelinedSubPhase::DrainOnly {
+        let PipelinedPrefillMode::Stream(s) = &mut self.mode else {
+            return Err(CollectiveError::Backend(format!(
+                "pipelined prefill commit_finish on sub-slot {sub} requires Stream mode"
+            )));
+        };
+        if s.sub_phase[sub] != PipelinedSubPhase::DrainOnly {
             return Err(CollectiveError::Backend(format!(
                 "pipelined prefill commit_finish on sub-slot {sub} requires DrainOnly phase, got {:?}",
-                self.sub_phase[sub]
+                s.sub_phase[sub]
             )));
         }
-        self.sub_phase[sub] = PipelinedSubPhase::Finished;
+        s.sub_phase[sub] = PipelinedSubPhase::Finished;
         Ok(())
     }
 
@@ -2493,18 +3182,24 @@ impl PipelinedPrefillLifecycle {
         &mut self,
         sync_result: Result<(), CollectiveError>,
     ) -> Result<(), CollectiveError> {
-        if self.quarantined {
-            return Err(CollectiveError::SlotQuarantined { slot: 0 });
+        match self.mode {
+            PipelinedPrefillMode::Quarantined { .. } => {
+                return Err(CollectiveError::SlotQuarantined { slot: 0 });
+            }
+            PipelinedPrefillMode::WholeStep(_) => {
+                return Err(CollectiveError::Backend(
+                    "cannot drain stream pipelined prefill while whole-step pipelined prefill is active".into(),
+                ));
+            }
+            PipelinedPrefillMode::Idle | PipelinedPrefillMode::Stream(_) => {}
         }
         match sync_result {
             Ok(()) => {
-                self.sub_in_use = [false, false];
-                self.sub_phase = [PipelinedSubPhase::Idle; PING_PONG_SUBSLOTS];
-                self.active_compute_streams = None;
+                self.mode = PipelinedPrefillMode::Idle;
                 Ok(())
             }
             Err(e) => {
-                self.quarantined = true;
+                self.quarantine();
                 Err(e)
             }
         }
@@ -2628,40 +3323,51 @@ unsafe fn write_atomic_u32(
     word.store(value, ordering);
 }
 
+/// Preserve rank order and exclude the issuer without materializing a peer list.
+fn other_ranks(ranks: usize, rank: usize) -> impl ExactSizeIterator<Item = usize> {
+    (0..ranks - 1).map(move |index| index + usize::from(index >= rank))
+}
+
 #[inline]
 fn epoch_flag_word_index(slot: usize, sub: usize, owner_rank: usize, ranks: usize) -> usize {
     (slot * PING_PONG_SUBSLOTS + sub) * ranks + owner_rank
 }
 
-/// Enqueue a cross-rank barrier in two strict phases across `0..ranks`:
-/// - Phase 1 (`phase1_signal`): every rank enqueues its copy + signal
-///   (`Write(epoch)` or `event_record`), with ZERO waits enqueued.
-/// - Phase 2 (`phase2_wait_and_reduce`): ONLY after Phase 1 succeeds for ALL
-///   ranks `0..ranks`, every rank enqueues its peer waits (`WaitGeq(peers, epoch)`
-///   or `stream_wait_event`), reduction, and done event.
-///
-/// Correct by construction:
-/// - If any rank fails in Phase 1, ZERO ranks have enqueued any wait, so
-///   draining streams cannot deadlock and no host overwrite of reused
-///   `epoch_flags` words is ever needed.
-/// - If any rank fails in Phase 2 (including mid-op on 3+ rank sequential
-///   `cuStreamWaitValue32_v2` fallback), EVERY rank has already enqueued its
-///   GPU signal in Phase 1, so every enqueued wait is satisfied in FIFO GPU
-///   stream order without ever touching `epoch_flags` from the host.
-fn enqueue_two_phase_barrier<FPhase1, FPhase2>(
-    ranks: usize,
-    mut phase1_signal: FPhase1,
-    mut phase2_wait_and_reduce: FPhase2,
-) -> Result<(), CollectiveError>
-where
-    FPhase1: FnMut(usize) -> Result<(), CollectiveError>,
-    FPhase2: FnMut(usize) -> Result<(), CollectiveError>,
-{
-    for rank in 0..ranks {
-        phase1_signal(rank)?;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BarrierVisit {
+    Publish,
+    PublishAndConsume,
+    Consume,
+}
+
+impl BarrierVisit {
+    fn publishes(self) -> bool { self != Self::Consume }
+    fn consumes(self) -> bool { self != Self::Publish }
+
+    fn commands(self, ranks: usize, rank: usize) -> impl Iterator<Item = (BatchOpKind, usize)> {
+        let signal = self.publishes().then_some((BatchOpKind::Write, rank));
+        let waits = other_ranks(ranks, rank)
+            .take(if self.consumes() { ranks - 1 } else { 0 })
+            .map(|peer| (BatchOpKind::WaitGeq, peer));
+        signal.into_iter().chain(waits)
     }
-    for rank in 0..ranks {
-        phase2_wait_and_reduce(rank)?;
+}
+
+/// Only the last publisher may submit its signal and waits together.
+/// Every peer it can wait on has already signalled. Even a driver that
+/// accepts a prefix of that batch can leave no unfulfillable wait. Other
+/// ranks start waiting only after the complete batch succeeds.
+fn enqueue_two_phase_barrier(
+    ranks: usize,
+    mut visit: impl FnMut(usize, BarrierVisit) -> Result<(), CollectiveError>,
+) -> Result<(), CollectiveError> {
+    let last = ranks.checked_sub(1).expect("nonempty communicator");
+    for rank in 0..last {
+        visit(rank, BarrierVisit::Publish)?;
+    }
+    visit(last, BarrierVisit::PublishAndConsume)?;
+    for rank in 0..last {
+        visit(rank, BarrierVisit::Consume)?;
     }
     Ok(())
 }
@@ -2670,8 +3376,8 @@ where
 /// `launched_ranks..ranks` across all ping-pong sub-slots used by a freshly
 /// drained ring `slot` (`steps_per_graph` steps starting at `start_epoch`).
 ///
-/// Safe by construction for `launch_decode_graph`:
-/// - `launch_decode_graph` drains `slot` via `drain_next_slot_if_busy()` before
+/// Safe by construction for `launch_low_latency_graph`:
+/// - `launch_low_latency_graph` drains `slot` via `drain_next_slot_if_busy()` before
 ///   launching, so no prior flight is using `slot`.
 /// - Only ranks `launched_ranks..ranks` (which were never launched) have their
 ///   flag words written from host memory, so there is zero race with any GPU
@@ -2708,7 +3414,7 @@ unsafe fn release_unlaunched_graph_epoch_flags(
 /// events across `0..ranks`. If a partial launch occurs (`0 < launched < ranks`),
 /// invoke `release_unlaunched(launched)` BEFORE draining `0..launched` so
 /// already-launched graphs unblock and finish cleanly before returning `Err`.
-fn launch_decode_graph_ranks_with_cleanup<FLaunch, FRecord, FRelease, FDrain>(
+fn launch_low_latency_graph_ranks_with_cleanup<FLaunch, FRecord, FRelease, FDrain>(
     ranks: usize,
     mut launch_rank: FLaunch,
     mut record_done: FRecord,
@@ -3076,15 +3782,14 @@ fn grow_pipelined_prefill_state<S>(
     current_stride: Option<usize>,
     required_bytes: usize,
     generation: &mut u64,
-    lifecycle: &mut PipelinedPrefillLifecycle,
-    state_slot: &mut Option<S>,
+    lifecycle: &mut PipelinedPrefillLifecycle<S>,
     sync_existing: impl FnOnce(&S) -> Result<(), CollectiveError>,
     allocate_new: impl FnOnce(usize, u64) -> Result<S, CollectiveError>,
 ) -> Result<bool, CollectiveError> {
     let need_stride = align_up(required_bytes.max(64), 64);
     let need_grow = current_stride.is_none_or(|stride| stride < need_stride);
-    let should_alloc = lifecycle.check_grow(need_grow, || match state_slot.as_ref() {
-        Some(existing) => sync_existing(existing),
+    let should_alloc = lifecycle.check_grow_staging(need_grow, |existing| match existing {
+        Some(st) => sync_existing(st),
         None => Ok(()),
     })?;
     if !should_alloc {
@@ -3095,9 +3800,9 @@ fn grow_pipelined_prefill_state<S>(
         .expect("pipelined prefill generation overflow");
     // Drop old staging BEFORE allocating new buffers so VRAM/host slabs do
     // not double-spike and failed allocations never retain stale pointers.
-    *state_slot = None;
+    lifecycle.staging = None;
     let next = allocate_new(need_stride, *generation)?;
-    *state_slot = Some(next);
+    lifecycle.staging = Some(next);
     Ok(true)
 }
 
@@ -3174,20 +3879,40 @@ impl PipelinedPrefillState {
 
 impl CudaCollectiveGroup {
     /// Initialize a `P >= 2` CUDA collective group.
-    pub fn new(config: CudaCollectiveConfig) -> Result<Self, CollectiveError> {
+    pub fn new(config: CudaCollectiveConfig, entries: Vec<PeerEntries>) -> Result<Self, CollectiveError> {
         let ranks = config.ordinals.len();
+        // Two participants on one primary context can hold queue order
+        // while awaiting the other participant's launch decision.
+        let mut physical = std::collections::BTreeSet::new();
+        for &ordinal in &config.ordinals {
+            let ordinal = i32::try_from(ordinal).map_err(|_| {
+                CollectiveError::InvalidParticipant(format!("CUDA ordinal {ordinal} exceeds driver ABI"))
+            })?;
+            if !physical.insert(ordinal) {
+                return Err(CollectiveError::DuplicateParticipant {
+                    backend: BackendName::Cuda,
+                    device_id: ordinal.to_string(),
+                });
+            }
+        }
         let ring = CollectiveRing::with_initial_epoch(
             ranks,
             config.ring_slots,
             config.initial_epoch,
         )?;
-        let slot_stride_bytes = align_up(config.max_decode_bytes.max(64), 64);
+        let slot_stride_bytes = align_up(config.max_low_latency_bytes.max(64), 64);
 
+        if entries.len() != ranks {
+            return Err(CollectiveError::RankCountMismatch {
+                expected: ranks,
+                actual: entries.len(),
+            });
+        }
         let mut contexts = Vec::with_capacity(ranks);
         let mut streams = Vec::with_capacity(ranks);
         let mut kernels = Vec::with_capacity(ranks);
-        for &ordinal in &config.ordinals {
-            let ctx = PeerContext::retain(ordinal)?;
+        for (&ordinal, entries) in config.ordinals.iter().zip(entries) {
+            let ctx = PeerContext::retain(ordinal, entries)?;
             let stream = ctx.create_stream()?;
             let k = CollectiveKernels::load(&ctx)?;
             contexts.push(ctx);
@@ -3203,7 +3928,7 @@ impl CudaCollectiveGroup {
                     if a == b {
                         continue;
                     }
-                    if !contexts[a].can_access_peer(&contexts[b]).unwrap_or(false) {
+                    if !contexts[a].can_access_peer(&contexts[b])? {
                         all_p2p = false;
                         break 'probe;
                     }
@@ -3211,22 +3936,24 @@ impl CudaCollectiveGroup {
             }
         }
         if all_p2p {
-            for a in 0..ranks {
+            'enable: for a in 0..ranks {
                 for b in 0..ranks {
                     if a != b && contexts[a].enable_peer_access(&contexts[b]).is_err() {
                         all_p2p = false;
-                        break;
+                        break 'enable;
                     }
                 }
             }
         }
 
-        // Allocate portable mapped decode staging + 64B-aligned epoch words
-        // (ring_slots + 1 dedicated slot for zero-sync stream-enqueued collectives).
+        // Allocate write-combined portable mapped decode staging (pure GPU-to-GPU
+        // payload buffer; host CPU never reads `decode_stage`, eliminating CPU
+        // cache-snoop overhead across PCIe / multi-socket host RAM) + cacheable
+        // 64B-aligned epoch words (required for `BatchMemOp` & host access).
         let total_slots = config.ring_slots + 1;
         let stream_slot = config.ring_slots;
         let total_stage_bytes = total_slots * PING_PONG_SUBSLOTS * ranks * slot_stride_bytes;
-        let decode_stage = contexts[0].alloc_portable_mapped(total_stage_bytes)?;
+        let decode_stage = contexts[0].alloc_portable_mapped_write_combined(total_stage_bytes)?;
         let mut decode_stage_dev_ptrs = Vec::with_capacity(ranks);
         for ctx in &contexts {
             decode_stage_dev_ptrs.push(decode_stage.device_pointer_for(ctx)?);
@@ -3279,44 +4006,38 @@ impl CudaCollectiveGroup {
             }
         }
 
-        // Probe BatchMemOp live (NEVER gate on deprecated _V1 attribute).
-        // Require context-local peer mappings so peer ranks never run
-        // cross-context `BatchMemOp` against another context's host
-        // registration (which corrupts primary-context teardown on NVIDIA
-        // 595.x drivers).
-        let sync_mode = match config.force_sync_mode {
-            Some(mode) => mode,
-            None => {
-                if contexts[0].supports_graph_batch_mem_op()
-                    && contexts[0].supports_stream_mem_op()
-                    && epoch_flags.has_local_peer_mapping()
-                {
-                    let flag0 = epoch_flags_dev_ptrs[0];
-                    let probe = contexts[0]
+        // Derive true `BatchMemOp` hardware capability independently first
+        // (NEVER gate on deprecated _V1 attribute and NEVER derive capability
+        // from `config.force_sync_mode`). Require context-local peer mappings
+        // so peer ranks never run cross-context `BatchMemOp` against another
+        // context's host registration (which corrupts primary-context teardown
+        // on NVIDIA 595.x drivers).
+        let batch_mem_op_capable = epoch_flags.has_local_peer_mapping()
+            && (0..ranks).all(|rank| {
+                let flag = epoch_flags_dev_ptrs[rank];
+                contexts[rank].supports_graph_batch_mem_op()
+                    && contexts[rank].supports_stream_mem_op()
+                    && contexts[rank]
                         .stream_batch_mem_op(
-                            &streams[0],
+                            &streams[rank],
                             &[
-                                (BatchOpKind::Write, flag0, config.initial_epoch),
-                                (BatchOpKind::WaitGeq, flag0, config.initial_epoch),
+                                (BatchOpKind::Write, flag, config.initial_epoch),
+                                (BatchOpKind::WaitGeq, flag, config.initial_epoch),
                             ],
                         )
-                        .and_then(|()| contexts[0].stream_synchronize(&streams[0]));
-                    if probe.is_ok() {
-                        HostSyncMode::BatchMemOp
-                    } else {
-                        HostSyncMode::CudaEvent
-                    }
-                } else {
-                    HostSyncMode::CudaEvent
-                }
-            }
-        };
+                        .and_then(|()| contexts[rank].stream_synchronize(&streams[rank]))
+                        .is_ok()
+            });
+        let (graph_sync_mode, stream_sync_mode) =
+            resolve_cuda_sync_modes(config.force_sync_mode, batch_mem_op_capable)?;
 
-        let batch_mem_op_supported = sync_mode == HostSyncMode::BatchMemOp;
+        let batch_mem_op_supported = batch_mem_op_capable;
         let transport = if all_p2p {
             CollectiveTransport::DirectP2p { verified: false }
         } else {
-            CollectiveTransport::HostStaged { sync: sync_mode }
+            CollectiveTransport::HostStaged {
+                sync: graph_sync_mode,
+            }
         };
 
         let mut sync_events = Vec::with_capacity(total_slots);
@@ -3324,7 +4045,7 @@ impl CudaCollectiveGroup {
         for slot in 0..total_slots {
             let mut slot_sync = Vec::with_capacity(ranks);
             for ctx in &contexts {
-                slot_sync.push([ctx.create_event(false)?, ctx.create_event(false)?]);
+                slot_sync.push([ctx.create_stream_event()?, ctx.create_stream_event()?]);
             }
             sync_events.push(slot_sync);
             if slot < config.ring_slots {
@@ -3348,17 +4069,26 @@ impl CudaCollectiveGroup {
         }
 
         Ok(Self {
-            group_id: NEXT_CUDA_GROUP_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            group_id: NEXT_CUDA_GROUP_ID
+                .fetch_update(
+                    std::sync::atomic::Ordering::Relaxed,
+                    std::sync::atomic::Ordering::Relaxed,
+                    |id| id.checked_add(1),
+                )
+                .expect("CUDA group identity exhausted"),
             poisoned: false,
+            issue_order: seismic_cuda::peer::CollectiveIssueOrder::new(physical),
             contexts,
             streams,
             kernels,
             transport,
             batch_mem_op_supported,
+            graph_sync_mode,
+            stream_sync_mode,
             wire_precision: config.wire_precision,
             ring,
             slot_stride_bytes,
-            max_decode_bytes: config.max_decode_bytes,
+            max_low_latency_bytes: config.max_low_latency_bytes,
             decode_stage: Some(decode_stage),
             decode_stage_dev_ptrs,
             epoch_flags: Some(epoch_flags),
@@ -3371,19 +4101,20 @@ impl CudaCollectiveGroup {
             prefill: None,
             total_slots,
             stream_slot,
-            stream_epoch: config.initial_epoch,
+            stream_epoch: u64::from(config.initial_epoch),
             stream_slots: StreamSubSlotController::new(),
             stream_prefill: [None, None],
             stream_prefill_done,
-            stream_prefill_used: [false, false],
             argmax_stage: Some(argmax_stage),
             argmax_stage_dev_ptrs,
             argmax_done_events,
+            argmax_pending: (0..ranks)
+                .map(|_| std::sync::atomic::AtomicBool::new(false))
+                .collect(),
             whole_step: WholeStepState::new(),
             pipelined_prefill_generation: 0,
             pipelined_dag_flags: None,
-            pipelined_prefill: None,
-            pipelined_prefill_lifecycle: PipelinedPrefillLifecycle::default(),
+            pipelined_prefill: PipelinedPrefillLifecycle::default(),
         })
     }
 
@@ -3397,6 +4128,32 @@ impl CudaCollectiveGroup {
         self.transport
     }
 
+    /// Active transport and synchronization mode executed by non-graphed
+    /// staged stream collectives (`enqueue_staged_sum`).
+    pub fn staged_transport(&self) -> CollectiveTransport {
+        CollectiveTransport::HostStaged {
+            sync: if self.uses_stream_batch_mem_op() {
+                HostSyncMode::BatchMemOp
+            } else {
+                HostSyncMode::CudaEvent
+            },
+        }
+    }
+
+    /// Active transport and synchronization mode executed by bulk DMA stream
+    /// collectives (`CudaExchange::Bulk`): preserves `DirectP2p` for peer DMA,
+    /// and reports `HostStaged { sync: HostSyncMode::CudaEvent }` for
+    /// host-staged bulk exchanges (which coordinate via GPU stream events,
+    /// never graph `BatchMemOp`).
+    pub fn bulk_transport(&self) -> CollectiveTransport {
+        bulk_transport_for(self.transport)
+    }
+
+    /// Capacity of each preallocated rank-local exchange slot.
+    pub fn staged_capacity(&self) -> usize {
+        self.max_low_latency_bytes
+    }
+
     /// Active wire precision for whole-step `AllReduce` staging payloads.
     pub fn wire_precision(&self) -> CollectiveWirePrecision {
         self.wire_precision
@@ -3406,6 +4163,12 @@ impl CudaCollectiveGroup {
     /// payloads.
     pub fn set_wire_precision(&mut self, precision: CollectiveWirePrecision) {
         self.wire_precision = precision;
+    }
+
+    /// Cloning the order lets a cohort release or abort its own start gate
+    /// while holding the cross-communicator launch reservation.
+    pub fn issue_order(&self) -> seismic_cuda::peer::CollectiveIssueOrder {
+        self.issue_order.clone()
     }
 
     /// Context for `rank`.
@@ -3461,12 +4224,23 @@ impl CudaCollectiveGroup {
         self.decode_ptr_table_dev_ptrs[rank] + (entry_idx * 8) as u64
     }
 
-    fn uses_batch_mem_op(&self) -> bool {
+    /// Whether CUDA Graph capture (`build_low_latency_graph`) uses `BatchMemOp`.
+    fn uses_graph_batch_mem_op(&self) -> bool {
         should_use_batch_mem_op(
             self.transport,
+            self.batch_mem_op_supported && self.graph_sync_mode == HostSyncMode::BatchMemOp,
+            self.contexts.iter().all(|c| c.supports_graph_batch_mem_op()),
+            self.contexts.iter().all(|c| c.supports_stream_mem_op()),
+        )
+    }
+
+    /// Whether non-graphed staged stream collectives (`enqueue_staged_sum`) use
+    /// `BatchMemOp` instead of `CudaEvent`.
+    fn uses_stream_batch_mem_op(&self) -> bool {
+        should_use_stream_batch_mem_op(
+            self.stream_sync_mode,
             self.batch_mem_op_supported,
-            self.contexts[0].supports_graph_batch_mem_op(),
-            self.contexts[0].supports_stream_mem_op(),
+            self.contexts.iter().all(|c| c.supports_stream_mem_op()),
         )
     }
 
@@ -3483,9 +4257,33 @@ impl CudaCollectiveGroup {
 
     /// Synchronize ALL `P` ranks for `flight` and release its ring slot.
     pub fn drain(&mut self, flight: CommittedFlight) -> Result<(), CollectiveError> {
+        self.ring.validate_active_flight(flight)?;
         let slot = flight.slot;
-        for rank in 0..self.ranks() {
-            self.contexts[rank].event_synchronize(&self.done_events[slot][rank])?;
+        if self.slot_flights.get(slot).copied().flatten() != Some(flight) {
+            return Err(CollectiveError::InvalidFlight);
+        }
+        let mut ctx_guard: Option<PeerContextGuard<'_>> = None;
+        if let Err(err) = settle_rank_events(
+            &mut ctx_guard,
+            self.ranks(),
+            None,
+            |guard, rank| match guard {
+                Some(active) => active.switch_to(&self.contexts[rank]),
+                None => {
+                    *guard = Some(self.contexts[rank].enter()?);
+                    Ok(())
+                }
+            },
+            |_, _| unreachable!("blocking drain never polls"),
+            |guard, rank| {
+                guard
+                    .as_ref()
+                    .expect("rank context activated before blocking drain")
+                    .event_synchronize(&self.done_events[slot][rank])
+            },
+        ) {
+            self.poisoned = true;
+            return Err(err.into());
         }
         self.ring.mark_all_drained(flight)?;
         if self.slot_flights[slot] == Some(flight) {
@@ -3554,117 +4352,112 @@ impl CudaCollectiveGroup {
                     .event_record(&self.done_events[flight.slot][rank], &self.streams[rank])
                 {
                     self.poisoned = true;
+                    let mut drain_err = None;
+                    for r in 0..ranks {
+                        if let Err(sync_err) = self.contexts[r].stream_synchronize(&self.streams[r]) {
+                            drain_err.get_or_insert((r, sync_err));
+                        }
+                    }
+                    if let Some((r, sync_err)) = drain_err {
+                        return Err(CollectiveError::Backend(format!(
+                            "{e}; partial all_reduce_sum drain failed on rank {r}: {sync_err}"
+                        )));
+                    }
                     return Err(e.into());
                 }
             }
             return Ok(flight);
         }
 
-        let res = if payload_bytes <= self.max_decode_bytes {
-            self.submit_decode_direct(flight, dtype, count_u32, payload_bytes, device_ptrs)
+        let res = if payload_bytes <= self.max_low_latency_bytes {
+            self.enqueue_staged_sum(
+                flight.slot, 0, flight.start_epoch, dtype, count_u32, payload_bytes,
+                device_ptrs, device_ptrs, ReduceWriteMode::OverwriteDst,
+                |rank| ((&self.streams[rank]).into(), &self.done_events[flight.slot][rank]),
+            )
         } else {
             self.submit_prefill_dma(flight, dtype, count_u32, payload_bytes, device_ptrs)
         };
         if let Err(e) = res {
             self.poisoned = true;
+            let mut drain_err = None;
+            for rank in 0..ranks {
+                if let Err(sync_err) = self.contexts[rank].stream_synchronize(&self.streams[rank]) {
+                    drain_err.get_or_insert((rank, sync_err));
+                }
+            }
+            if let Some((rank, sync_err)) = drain_err {
+                return Err(CollectiveError::Backend(format!(
+                    "{e}; partial all_reduce_sum drain failed on rank {rank}: {sync_err}"
+                )));
+            }
             return Err(e);
         }
         Ok(flight)
     }
 
-    fn submit_decode_direct(
+    /// Mapped sum for both committed ring flights and externally supplied
+    /// streams. Keep one current-context guard across all rank visits, switching
+    /// directly per rank without redundant `cuCtxGetCurrent` / restore churn.
+    /// Individual CUDA calls still check their memory gate, and the guard
+    /// restores the caller's context on every exit (including errors) before
+    /// the owner drains or poisons the flight.
+    #[allow(clippy::too_many_arguments)]
+    fn enqueue_staged_sum<'a>(
         &self,
-        flight: CommittedFlight,
+        slot: usize,
+        sub: usize,
+        epoch: u32,
         dtype: CollectiveDType,
-        count_u32: u32,
-        payload_bytes: usize,
-        device_ptrs: &[u64],
+        count: u32,
+        bytes: usize,
+        partials: &[u64],
+        destinations: &[u64],
+        mode: ReduceWriteMode,
+        endpoint: impl Fn(usize) -> (PeerStreamRef, &'a PeerEvent),
     ) -> Result<(), CollectiveError> {
+        let batch = self.uses_stream_batch_mem_op();
         let ranks = self.ranks();
-        let slot = flight.slot;
-        let sub = 0usize;
-        let epoch = flight.start_epoch;
-
-        // Two-phase barrier enqueue (BatchMemOp primary, CUevent fallback):
-        // Phase 1 enqueues copy + signal (Write or event_record) on ALL ranks
-        // before Phase 2 enqueues ANY peer wait, reduce, or done event.
-        if self.uses_batch_mem_op() {
-            enqueue_two_phase_barrier(
-                ranks,
-                |rank| {
-                    let dst = self.stage_dev_ptr(rank, slot, sub, rank);
-                    self.launch_copy_on_stream(rank, dst, device_ptrs[rank], payload_bytes)?;
-                    let write_op = self.build_barrier_write_op(rank, slot, sub, epoch);
-                    self.contexts[rank].stream_batch_mem_op(&self.streams[rank], &write_op)?;
-                    Ok(())
-                },
-                |rank| {
-                    let wait_ops = self.build_barrier_wait_ops(rank, slot, sub, epoch);
-                    self.contexts[rank].stream_batch_mem_op(&self.streams[rank], &wait_ops)?;
-                    let dst = device_ptrs[rank];
-                    unsafe {
-                        self.launch_decode_reduce_on_stream(
-                            rank,
-                            slot,
-                            sub,
-                            dtype,
-                            count_u32,
-                            dst,
-                            dst,
-                            ReduceWriteMode::OverwriteDst,
-                            (&self.streams[rank]).into(),
-                        )?;
+        let mut ctx_guard = self.contexts[0].enter()?;
+        enqueue_two_phase_barrier(ranks, |rank, visit| {
+            let (stream, done) = endpoint(rank);
+            ctx_guard.switch_to(&self.contexts[rank])?;
+            if visit.publishes() {
+                let stage = self.stage_dev_ptr(rank, slot, sub, rank);
+                self.launch_copy_on_stream_ref(&ctx_guard, rank, stage, partials[rank], bytes, stream)?;
+            }
+            if batch {
+                ctx_guard.stream_batch_mem_op(stream, self.barrier_ops(visit, rank, slot, sub, epoch))?;
+            } else {
+                if visit.publishes() {
+                    ctx_guard.event_record(&self.sync_events[slot][rank][sub], stream)?;
+                }
+                if visit.consumes() {
+                    for peer in other_ranks(ranks, rank) {
+                        ctx_guard.stream_wait_event(stream, &self.sync_events[slot][peer][sub])?;
                     }
-                    self.contexts[rank]
-                        .event_record(&self.done_events[slot][rank], &self.streams[rank])?;
-                    Ok(())
-                },
-            )?;
-        } else {
-            enqueue_two_phase_barrier(
-                ranks,
-                |rank| {
-                    let dst = self.stage_dev_ptr(rank, slot, sub, rank);
-                    self.launch_copy_on_stream(rank, dst, device_ptrs[rank], payload_bytes)?;
-                    self.contexts[rank]
-                        .event_record(&self.sync_events[slot][rank][sub], &self.streams[rank])?;
-                    Ok(())
-                },
-                |rank| {
-                    for peer in 0..ranks {
-                        if peer != rank {
-                            self.contexts[rank].stream_wait_event(
-                                &self.streams[rank],
-                                &self.sync_events[slot][peer][sub],
-                            )?;
-                        }
-                    }
-                    let dst = device_ptrs[rank];
-                    unsafe {
-                        self.launch_decode_reduce_on_stream(
-                            rank,
-                            slot,
-                            sub,
-                            dtype,
-                            count_u32,
-                            dst,
-                            dst,
-                            ReduceWriteMode::OverwriteDst,
-                            (&self.streams[rank]).into(),
-                        )?;
-                    }
-                    self.contexts[rank]
-                        .event_record(&self.done_events[slot][rank], &self.streams[rank])?;
-                    Ok(())
-                },
-            )?;
-        }
-        Ok(())
+                }
+            }
+            if visit.consumes() {
+                // Every copy and release has been submitted. Storage stays
+                // pinned until completion or the caller's failure drain.
+                unsafe {
+                    self.launch_decode_reduce_on_stream(
+                        &ctx_guard,
+                        rank, slot, sub, dtype, count, partials[rank],
+                        destinations[rank], mode, stream,
+                    )?;
+                }
+                ctx_guard.event_record(done, stream)?;
+            }
+            Ok(())
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
     unsafe fn launch_decode_reduce_on_stream(
         &self,
+        ctx_guard: &PeerContextGuard<'_>,
         rank: usize,
         slot: usize,
         sub: usize,
@@ -3677,26 +4470,56 @@ impl CudaCollectiveGroup {
     ) -> Result<(), CollectiveError> {
         let ranks = self.ranks();
         if ranks == 2 {
-            let s0 = self.stage_dev_ptr(rank, slot, sub, 0);
-            let s1 = self.stage_dev_ptr(rank, slot, sub, 1);
-            unsafe {
-                Self::launch_reduce_2_on_stream(
-                    &self.contexts[rank],
-                    &self.kernels[rank],
-                    dtype,
+            // Read own partial directly from local VRAM (cutting PCIe host-RAM
+            // read traffic by 50%) and read the peer's partial from mapped
+            // staging, preserving strict rank order `0..1` and using 16-byte
+            // vectorized F32 loads/stores whenever aligned.
+            let peer_ptr = self.stage_dev_ptr(rank, slot, sub, 1 - rank);
+            if dtype == CollectiveDType::F32 {
+                let plan = plan_p2_reduce2(
+                    CollectiveWirePrecision::ExactF32,
+                    rank,
+                    partial_ptr,
+                    peer_ptr,
                     dst_ptr,
-                    s0,
-                    s1,
-                    count_u32,
+                    count_u32 as usize,
                     mode,
-                    stream,
-                )
+                )?;
+                unsafe {
+                    Self::launch_reduce_2_plan_on_stream(
+                        ctx_guard,
+                        &self.kernels[rank],
+                        plan.dispatch,
+                        plan.addrs,
+                        plan.launch_count,
+                        stream,
+                    )
+                }
+            } else {
+                let (s0, s1) = if rank == 0 {
+                    (partial_ptr, peer_ptr)
+                } else {
+                    (peer_ptr, partial_ptr)
+                };
+                unsafe {
+                    Self::launch_reduce_2_on_stream(
+                        ctx_guard,
+                        &self.kernels[rank],
+                        dtype,
+                        dst_ptr,
+                        s0,
+                        s1,
+                        count_u32,
+                        mode,
+                        stream,
+                    )
+                }
             }
         } else {
             let table = self.ptr_table_dev_ptr(rank, slot, sub);
             unsafe {
                 Self::launch_reduce_n_on_stream(
-                    &self.contexts[rank],
+                    ctx_guard,
                     &self.kernels[rank],
                     dtype,
                     ReduceNLaunch {
@@ -3725,7 +4548,14 @@ impl CudaCollectiveGroup {
         if !need_alloc {
             return Ok(());
         }
-        self.prefill = Some(PrefillStaging::allocate(&self.contexts, bytes)?);
+        // Drop old staging after drain before allocating replacement to avoid 2x peak memory.
+        self.prefill = None;
+        let allocate_host_stage = !matches!(self.transport, CollectiveTransport::DirectP2p { .. });
+        self.prefill = Some(PrefillStaging::allocate(
+            &self.contexts,
+            bytes,
+            allocate_host_stage,
+        )?);
         Ok(())
     }
 
@@ -3802,39 +4632,17 @@ impl CudaCollectiveGroup {
         Ok(())
     }
 
-    fn build_barrier_write_op(
+    fn barrier_ops(
         &self,
+        visit: BarrierVisit,
         rank: usize,
         slot: usize,
         sub: usize,
         epoch: u32,
-    ) -> [(BatchOpKind, u64, u32); 1] {
-        [(
-            BatchOpKind::Write,
-            self.flag_dev_ptr(rank, slot, sub, rank),
-            epoch,
-        )]
-    }
-
-    fn build_barrier_wait_ops(
-        &self,
-        rank: usize,
-        slot: usize,
-        sub: usize,
-        epoch: u32,
-    ) -> Vec<(BatchOpKind, u64, u32)> {
-        let ranks = self.ranks();
-        let mut ops = Vec::with_capacity(ranks.saturating_sub(1));
-        for peer in 0..ranks {
-            if peer != rank {
-                ops.push((
-                    BatchOpKind::WaitGeq,
-                    self.flag_dev_ptr(rank, slot, sub, peer),
-                    epoch,
-                ));
-            }
-        }
-        ops
+    ) -> impl Iterator<Item = (BatchOpKind, u64, u32)> + '_ {
+        visit.commands(self.ranks(), rank).map(move |(op, owner)| {
+            (op, self.flag_dev_ptr(rank, slot, sub, owner), epoch)
+        })
     }
 
     fn build_barrier_ops(
@@ -3844,24 +4652,12 @@ impl CudaCollectiveGroup {
         sub: usize,
         epoch: u32,
     ) -> Vec<(BatchOpKind, u64, u32)> {
-        let mut ops = Vec::with_capacity(self.ranks());
-        ops.extend_from_slice(&self.build_barrier_write_op(rank, slot, sub, epoch));
-        ops.extend(self.build_barrier_wait_ops(rank, slot, sub, epoch));
-        ops
-    }
-
-    fn launch_copy_on_stream(
-        &self,
-        rank: usize,
-        dst: u64,
-        src: u64,
-        payload_bytes: usize,
-    ) -> Result<(), CollectiveError> {
-        self.launch_copy_on_stream_ref(rank, dst, src, payload_bytes, (&self.streams[rank]).into())
+        self.barrier_ops(BarrierVisit::PublishAndConsume, rank, slot, sub, epoch).collect()
     }
 
     fn launch_copy_on_stream_ref(
         &self,
+        ctx_guard: &PeerContextGuard<'_>,
         rank: usize,
         dst: u64,
         src: u64,
@@ -3871,14 +4667,15 @@ impl CudaCollectiveGroup {
         let mut p_dst = dst;
         let mut p_src = src;
         if payload_bytes.is_multiple_of(16) && dst.is_multiple_of(16) && src.is_multiple_of(16) {
-            let mut p_count = (payload_bytes / 16) as u32;
+            let mut p_count = u32::try_from(payload_bytes / 16)
+                .map_err(|_| CollectiveError::CountOverflow { count: payload_bytes / 16 })?;
             let mut params: [*mut c_void; 3] = [
                 (&mut p_dst as *mut u64).cast(),
                 (&mut p_src as *mut u64).cast(),
                 (&mut p_count as *mut u32).cast(),
             ];
             unsafe {
-                self.contexts[rank].launch_kernel(
+                ctx_guard.launch_kernel(
                     &self.kernels[rank].copy_v4_u32,
                     grid_for(p_count),
                     [BLOCK_THREADS, 1, 1],
@@ -3888,14 +4685,15 @@ impl CudaCollectiveGroup {
                 )?;
             }
         } else {
-            let mut p_count = (payload_bytes / 2) as u32;
+            let mut p_count = u32::try_from(payload_bytes / 2)
+                .map_err(|_| CollectiveError::CountOverflow { count: payload_bytes / 2 })?;
             let mut params: [*mut c_void; 3] = [
                 (&mut p_dst as *mut u64).cast(),
                 (&mut p_src as *mut u64).cast(),
                 (&mut p_count as *mut u32).cast(),
             ];
             unsafe {
-                self.contexts[rank].launch_kernel(
+                ctx_guard.launch_kernel(
                     &self.kernels[rank].copy_u16,
                     grid_for(p_count),
                     [BLOCK_THREADS, 1, 1],
@@ -3930,18 +4728,15 @@ impl CudaCollectiveGroup {
         // drain prior uses of this ping-pong slot before reallocating. If any
         // rank's drain fails, permanently quarantine `sub` so its backing is
         // never reallocated or freed while DMA may still be active.
-        if self.stream_prefill_used[sub] {
-            for rank in 0..self.ranks() {
-                if let Err(err) =
-                    self.contexts[rank].event_synchronize(&self.stream_prefill_done[rank][sub])
-                {
-                    self.stream_slots.quarantine(sub);
-                    return Err(err.into());
-                }
-            }
-            self.stream_prefill_used[sub] = false;
-        }
-        self.stream_prefill[sub] = Some(PrefillStaging::allocate(&self.contexts, bytes)?);
+        self.retire_stream_slot(sub)?;
+        // Drop old staging after drain before allocating replacement to avoid 2x peak memory.
+        self.stream_prefill[sub] = None;
+        let allocate_host_stage = !matches!(self.transport, CollectiveTransport::DirectP2p { .. });
+        self.stream_prefill[sub] = Some(PrefillStaging::allocate(
+            &self.contexts,
+            bytes,
+            allocate_host_stage,
+        )?);
         Ok(())
     }
 
@@ -3965,7 +4760,7 @@ impl CudaCollectiveGroup {
     /// to rank `r`'s CUDA context, and `partial_ptrs[r]` / `residual_ptrs[r]`
     /// must remain valid until `streams[r]` completes.
     unsafe fn launch_reduce_2_func_on_stream(
-        context: &PeerContext,
+        ctx_guard: &PeerContextGuard<'_>,
         func: &PeerFunction,
         addrs: [u64; 3],
         launch_count: u32,
@@ -3982,7 +4777,7 @@ impl CudaCollectiveGroup {
                 (&mut p_count as *mut u32).cast(),
                 (&mut p_mode as *mut u32).cast(),
             ];
-            context.launch_kernel(
+            ctx_guard.launch_kernel(
                 func,
                 grid_for(launch_count),
                 [BLOCK_THREADS, 1, 1],
@@ -3997,7 +4792,7 @@ impl CudaCollectiveGroup {
                 (&mut p_s1 as *mut u64).cast(),
                 (&mut p_count as *mut u32).cast(),
             ];
-            context.launch_kernel(
+            ctx_guard.launch_kernel(
                 func,
                 grid_for(launch_count),
                 [BLOCK_THREADS, 1, 1],
@@ -4010,7 +4805,7 @@ impl CudaCollectiveGroup {
     }
 
     unsafe fn launch_reduce_2_plan_on_stream(
-        context: &PeerContext,
+        ctx_guard: &PeerContextGuard<'_>,
         kernels: &CollectiveKernels,
         plan: ReduceDispatchPlan,
         addrs: [u64; 3],
@@ -4020,7 +4815,7 @@ impl CudaCollectiveGroup {
         let func = kernels.function(plan.kernel);
         unsafe {
             Self::launch_reduce_2_func_on_stream(
-                context,
+                ctx_guard,
                 &func,
                 addrs,
                 launch_count,
@@ -4123,8 +4918,9 @@ impl CudaCollectiveGroup {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     unsafe fn launch_reduce_2_on_stream(
-        context: &PeerContext,
+        ctx_guard: &PeerContextGuard<'_>,
         kernels: &CollectiveKernels,
         dtype: CollectiveDType,
         res_ptr: u64,
@@ -4147,7 +4943,7 @@ impl CudaCollectiveGroup {
         };
         unsafe {
             Self::launch_reduce_2_func_on_stream(
-                context,
+                ctx_guard,
                 &func,
                 [res_ptr, s0, s1],
                 count_u32,
@@ -4158,7 +4954,7 @@ impl CudaCollectiveGroup {
     }
 
     unsafe fn launch_reduce_n_on_stream(
-        context: &PeerContext,
+        ctx_guard: &PeerContextGuard<'_>,
         kernels: &CollectiveKernels,
         dtype: CollectiveDType,
         launch: ReduceNLaunch,
@@ -4178,7 +4974,7 @@ impl CudaCollectiveGroup {
             (func, None)
         };
         launch.with_kernel_params(mode_code, |params| {
-            context.launch_kernel(
+            ctx_guard.launch_kernel(
                 &func,
                 grid_for(launch.count),
                 [BLOCK_THREADS, 1, 1],
@@ -4223,6 +5019,100 @@ impl CudaCollectiveGroup {
         streams: &[*mut c_void],
         mode: ReduceWriteMode,
     ) -> Result<StreamCollectiveTicket, CollectiveError> {
+        let bytes = dtype.payload_bytes(count).ok_or(CollectiveError::CountOverflow { count })?;
+        let exchange = CudaExchange::for_capacity(bytes as u64, self.max_low_latency_bytes as u64);
+        self.reserve_stream_exchange(exchange, bytes, 0)?;
+        unsafe {
+            self.issue_stream_exchange(exchange, dtype, count, partial_ptrs, dst_ptrs, streams, mode)
+        }
+    }
+
+    pub fn stream_quarantined(&self) -> bool {
+        self.stream_slots.has_any_quarantined()
+    }
+
+    /// Commit the maximum simultaneously live DMA staging for an unopened
+    /// stream. Decoder steps may start in either phase, and the two widths
+    /// share storage. Never retire or replace slots already in use here.
+    /// Return the usable capacity shared by both slots after rounding.
+    pub fn reserve_opening_bulk(&mut self, bytes: usize) -> Result<usize, CollectiveError> {
+        self.require_unreserved_opening()?;
+        let allocate_host_stage = !matches!(self.transport, CollectiveTransport::DirectP2p { .. });
+        self.stream_prefill = opening_slots(|| {
+            PrefillStaging::allocate(&self.contexts, bytes, allocate_host_stage)
+        })?;
+        let [Some(first), Some(second)] = &self.stream_prefill else {
+            unreachable!("opening_slots installs the whole pair")
+        };
+        Ok(first.capacity_bytes.min(second.capacity_bytes))
+    }
+
+    fn require_idle_streams(&self) -> Result<(), CollectiveError> {
+        if self.stream_slots.slots.iter().all(|slot| matches!(slot, StreamSlot::Idle)) {
+            Ok(())
+        } else {
+            Err(CollectiveError::InvalidFlight)
+        }
+    }
+
+    pub(crate) fn require_unreserved_opening(&self) -> Result<(), CollectiveError> {
+        if self.stream_prefill.iter().any(Option::is_some) {
+            return Err(CollectiveError::InvalidFlight);
+        }
+        self.require_idle_streams()
+    }
+
+    /// Every measured ticket has retired. Probe payloads are not a reservation
+    /// for serving, whose maximum payload and admission budget are still unknown.
+    pub(crate) fn release_probe_backing(&mut self) -> Result<(), CollectiveError> {
+        self.require_idle_streams()?;
+        self.stream_prefill = std::array::from_fn(|_| None);
+        Ok(())
+    }
+
+    /// Back one selected exchange at its future position without advancing
+    /// the stream or enqueueing work. The coordinator retains exclusive
+    /// access until all admitted exchanges are issued in the same order.
+    pub fn reserve_stream_exchange(
+        &mut self,
+        exchange: CudaExchange,
+        bytes: usize,
+        offset: usize,
+    ) -> Result<(), CollectiveError> {
+        let sub = (self.stream_slots.next_sub() + offset % PING_PONG_SUBSLOTS) % PING_PONG_SUBSLOTS;
+        self.stream_slots.check_usable(sub)?;
+        match exchange {
+            CudaExchange::Staged if bytes > self.max_low_latency_bytes => {
+                Err(CollectiveError::DecodePayloadTooLarge {
+                    bytes,
+                    max: self.max_low_latency_bytes,
+                })
+            }
+            CudaExchange::Staged => Ok(()),
+            CudaExchange::Bulk => self.ensure_stream_prefill_staging(sub, bytes),
+        }
+    }
+
+    /// Issue the selected exchange. A missing staging slot is an error.
+    ///
+    /// # Safety
+    /// Same safety contract as [`Self::all_reduce_add_residual_on_streams`].
+    pub unsafe fn issue_stream_exchange(
+        &mut self,
+        exchange: CudaExchange,
+        dtype: CollectiveDType,
+        count: usize,
+        partial_ptrs: &[u64],
+        dst_ptrs: &[u64],
+        streams: &[*mut c_void],
+        mode: ReduceWriteMode,
+    ) -> Result<StreamCollectiveTicket, CollectiveError> {
+        if exchange == CudaExchange::Staged {
+            let bytes = dtype.payload_bytes(count).ok_or(CollectiveError::CountOverflow { count })?;
+            if bytes > self.max_low_latency_bytes {
+                return Err(CollectiveError::DecodePayloadTooLarge { bytes, max: self.max_low_latency_bytes });
+            }
+        }
         let ranks = self.ranks();
         if streams.len() != ranks {
             return Err(CollectiveError::RankCountMismatch {
@@ -4230,34 +5120,82 @@ impl CudaCollectiveGroup {
                 actual: streams.len(),
             });
         }
-        let stream_refs: Vec<PeerStreamRef> = streams
-            .iter()
-            .map(|&raw| unsafe { PeerStreamRef::from_raw(raw) })
-            .collect();
+        // SAFETY: this operation requires valid native streams in rank order.
+        let stream_refs = unsafe { PeerStreamRef::from_raw_slice(streams) };
         let sub = self.stream_slots.next_sub();
         self.stream_slots.check_usable(sub)?;
         let outcome = self.enqueue_reduce_add_residual(
+            exchange,
             sub,
             dtype,
             count,
             partial_ptrs,
             dst_ptrs,
-            &stream_refs,
+            stream_refs,
             mode,
         );
         let contexts = &self.contexts;
-        self.stream_slots.finish_or_drain(sub, ranks, outcome, |rank| {
-            contexts[rank].stream_synchronize(stream_refs[rank])
+        self.stream_slots.finish_or_drain(
+            self.group_id,
+            sub,
+            ranks,
+            exchange,
+            outcome,
+            |rank| contexts[rank].stream_synchronize(stream_refs[rank]),
+        )
+    }
+
+    /// Only the issue that last recorded this slot's events may wait.
+    pub fn wait_stream_collective(
+        &mut self,
+        ticket: StreamCollectiveTicket,
+    ) -> Result<(), CollectiveError> {
+        let (contexts, done) = (&self.contexts, &self.stream_prefill_done);
+        self.stream_slots.wait(self.group_id, ticket, |sub, exchange| {
+            let poll_budget = (exchange == CudaExchange::Staged).then_some(STAGED_EVENT_POLL_BUDGET);
+            Self::wait_stream_events(contexts, done, sub, poll_budget)
         })
     }
 
-    /// Wait on the host until every rank's compute stream has completed the
-    /// stream collective recorded on ping-pong sub-slot `sub`.
-    pub fn wait_stream_collective(&self, sub: usize) -> Result<(), CollectiveError> {
-        for rank in 0..self.ranks() {
-            self.contexts[rank].event_synchronize(&self.stream_prefill_done[rank][sub])?;
-        }
-        Ok(())
+    fn retire_stream_slot(&mut self, sub: usize) -> Result<(), CollectiveError> {
+        let (contexts, done) = (&self.contexts, &self.stream_prefill_done);
+        self.stream_slots.retire(sub, |sub| {
+            Self::wait_stream_events(contexts, done, sub, None)
+        })
+    }
+
+    fn wait_stream_events(
+        contexts: &[PeerContext],
+        done: &[[PeerEvent; PING_PONG_SUBSLOTS]],
+        sub: usize,
+        poll_budget: Option<std::time::Duration>,
+    ) -> Result<(), CollectiveError> {
+        let mut ctx_guard: Option<PeerContextGuard<'_>> = None;
+        settle_rank_events(
+            &mut ctx_guard,
+            contexts.len(),
+            poll_budget,
+            |guard, rank| match guard {
+                Some(active) => active.switch_to(&contexts[rank]),
+                None => {
+                    *guard = Some(contexts[rank].enter()?);
+                    Ok(())
+                }
+            },
+            |guard, rank| {
+                guard
+                    .as_ref()
+                    .expect("rank context activated before event query")
+                    .event_query(&done[rank][sub])
+            },
+            |guard, rank| {
+                guard
+                    .as_ref()
+                    .expect("rank context activated before blocking event wait")
+                    .event_synchronize(&done[rank][sub])
+            },
+        )
+        .map_err(CollectiveError::from)
     }
 
     /// Enqueue 1-block device-side `argmax_f32` directly onto each participating
@@ -4300,6 +5238,7 @@ impl CudaCollectiveGroup {
                 (&mut p_logits as *mut u64).cast(),
                 (&mut p_count as *mut u32).cast(),
             ];
+            self.argmax_pending[rank].store(true, std::sync::atomic::Ordering::Release);
             unsafe {
                 self.contexts[rank].launch_kernel(
                     &self.kernels[rank].argmax_f32,
@@ -4327,6 +5266,7 @@ impl CudaCollectiveGroup {
         for (rank, &active) in participated.iter().enumerate() {
             if active {
                 self.contexts[rank].event_synchronize(&self.argmax_done_events[rank])?;
+                self.argmax_pending[rank].store(false, std::sync::atomic::Ordering::Release);
             }
         }
         Ok(())
@@ -4354,6 +5294,7 @@ impl CudaCollectiveGroup {
 
     fn enqueue_reduce_add_residual(
         &mut self,
+        exchange: CudaExchange,
         sub: usize,
         dtype: CollectiveDType,
         count: usize,
@@ -4361,7 +5302,7 @@ impl CudaCollectiveGroup {
         residual_ptrs: &[u64],
         streams: &[PeerStreamRef],
         mode: ReduceWriteMode,
-    ) -> Result<StreamCollectiveTicket, CollectiveError> {
+    ) -> Result<u64, CollectiveError> {
         let ranks = self.ranks();
         if partial_ptrs.len() != ranks {
             return Err(CollectiveError::RankCountMismatch {
@@ -4385,120 +5326,50 @@ impl CudaCollectiveGroup {
         let payload_bytes = dtype
             .payload_bytes(count)
             .ok_or(CollectiveError::CountOverflow { count })?;
-        self.stream_epoch = self.stream_epoch.wrapping_add(1);
-        let epoch = self.stream_epoch;
+        self.stream_epoch = self.stream_epoch.checked_add(1).expect("stream issue epoch exhausted");
+        let epoch = self.stream_epoch as u32;
 
-        if payload_bytes == 0 {
-            for (rank, &stream) in streams.iter().enumerate() {
-                self.contexts[rank]
-                    .event_record(&self.stream_prefill_done[rank][sub], stream)?;
-            }
-            return Ok(StreamCollectiveTicket::Cuda { epoch, sub });
+        // Mapped and empty commands record the same events as bulk DMA.
+        // Order every old reader before any replacement event or write.
+        if self.stream_slots.pending(sub) && (payload_bytes == 0 || exchange == CudaExchange::Staged) {
+            let mut ctx_guard = self.contexts[0].enter()?;
+            wait_for_stream_readers(ranks, |rank, peer| {
+                ctx_guard.switch_to(&self.contexts[rank])?;
+                ctx_guard.stream_wait_event(
+                    streams[rank],
+                    &self.stream_prefill_done[peer][sub],
+                )?;
+                Ok(())
+            })?;
         }
 
-        if payload_bytes <= self.max_decode_bytes {
-            let slot = self.stream_slot;
-
-            if self.uses_batch_mem_op() {
-                // Two-phase BatchMemOp enqueue:
-                // Phase 1: copy + Write(rank, epoch) on ALL ranks (no waits).
-                // Phase 2: WaitGeq(peers, epoch) + reduce + event_record on ALL ranks.
-                // Any Phase 1 failure leaves zero WaitGeqs on any stream; any
-                // Phase 2 failure already has every peer's GPU Write enqueued
-                // in FIFO stream order — zero host overwrite of reused epoch_flags.
-                enqueue_two_phase_barrier(
-                    ranks,
-                    |rank| {
-                        let dst = self.stage_dev_ptr(rank, slot, sub, rank);
-                        self.launch_copy_on_stream_ref(
-                            rank,
-                            dst,
-                            partial_ptrs[rank],
-                            payload_bytes,
-                            streams[rank],
-                        )?;
-                        let write_op = self.build_barrier_write_op(rank, slot, sub, epoch);
-                        self.contexts[rank].stream_batch_mem_op(streams[rank], &write_op)?;
-                        Ok(())
-                    },
-                    |rank| {
-                        let wait_ops = self.build_barrier_wait_ops(rank, slot, sub, epoch);
-                        self.contexts[rank].stream_batch_mem_op(streams[rank], &wait_ops)?;
-                        let res_ptr = residual_ptrs[rank];
-                        unsafe {
-                            self.launch_decode_reduce_on_stream(
-                                rank,
-                                slot,
-                                sub,
-                                dtype,
-                                count_u32,
-                                partial_ptrs[rank],
-                                res_ptr,
-                                mode,
-                                streams[rank],
-                            )?;
-                        }
-                        self.contexts[rank]
-                            .event_record(&self.stream_prefill_done[rank][sub], streams[rank])?;
-                        Ok(())
-                    },
-                )?;
-                return Ok(StreamCollectiveTicket::Cuda { epoch, sub });
+        if payload_bytes == 0 {
+            let mut ctx_guard = self.contexts[0].enter()?;
+            for (rank, &stream) in streams.iter().enumerate() {
+                ctx_guard.switch_to(&self.contexts[rank])?;
+                ctx_guard.event_record(&self.stream_prefill_done[rank][sub], stream)?;
             }
+            return Ok(self.stream_epoch);
+        }
 
-            // CUevent fallback path: same strict two-phase ordering (all copies
-            // and event_records across all ranks before any stream_wait_event).
-            enqueue_two_phase_barrier(
-                ranks,
-                |rank| {
-                    let dst = self.stage_dev_ptr(rank, slot, sub, rank);
-                    self.launch_copy_on_stream_ref(
-                        rank,
-                        dst,
-                        partial_ptrs[rank],
-                        payload_bytes,
-                        streams[rank],
-                    )?;
-                    self.contexts[rank]
-                        .event_record(&self.sync_events[slot][rank][sub], streams[rank])?;
-                    Ok(())
-                },
-                |rank| {
-                    for peer in 0..ranks {
-                        if peer != rank {
-                            self.contexts[rank].stream_wait_event(
-                                streams[rank],
-                                &self.sync_events[slot][peer][sub],
-                            )?;
-                        }
-                    }
-                    let res_ptr = residual_ptrs[rank];
-                    unsafe {
-                        self.launch_decode_reduce_on_stream(
-                            rank,
-                            slot,
-                            sub,
-                            dtype,
-                            count_u32,
-                            partial_ptrs[rank],
-                            res_ptr,
-                            mode,
-                            streams[rank],
-                        )?;
-                    }
-                    self.contexts[rank]
-                        .event_record(&self.stream_prefill_done[rank][sub], streams[rank])?;
-                    Ok(())
-                },
+        if exchange == CudaExchange::Staged {
+            self.enqueue_staged_sum(
+                self.stream_slot, sub, epoch, dtype, count_u32, payload_bytes,
+                partial_ptrs, residual_ptrs, mode,
+                |rank| (streams[rank], &self.stream_prefill_done[rank][sub]),
             )?;
-            return Ok(StreamCollectiveTicket::Cuda { epoch, sub });
+            return Ok(self.stream_epoch);
         }
 
         // High-bandwidth prefill path (> 128 KB): 2-way ping-pong async DMA
         // with GPU-side event waits (ZERO host sync per layer).
-        self.ensure_stream_prefill_staging(sub, payload_bytes)?;
+        if self.stream_prefill[sub].as_ref().is_none_or(|slot| slot.capacity_bytes < payload_bytes) {
+            return Err(CollectiveError::InvalidShape(format!(
+                "unreserved stream DMA slot {sub} for {payload_bytes} bytes"
+            )));
+        }
         let is_p2p = matches!(self.transport, CollectiveTransport::DirectP2p { .. });
-        let reusing_sub = self.stream_prefill_used[sub];
+        let reusing_sub = self.stream_slots.pending(sub);
         let prefill = self.stream_prefill[sub]
             .as_ref()
             .expect("stream prefill staging allocated");
@@ -4524,13 +5395,12 @@ impl CudaCollectiveGroup {
             residual_ptrs,
             mode,
         )?;
-        self.stream_prefill_used[sub] = true;
-        Ok(StreamCollectiveTicket::Cuda { epoch, sub })
+        Ok(self.stream_epoch)
     }
 
     /// Build a reusable CUDA Graph capturing `steps_per_graph` low-latency
     /// `AllReduce(SUM)` steps across all `P` ranks and all ring slots.
-    pub fn build_decode_graph(
+    pub fn build_low_latency_graph(
         &self,
         dtype: CollectiveDType,
         count: usize,
@@ -4551,15 +5421,20 @@ impl CudaCollectiveGroup {
         let payload_bytes = dtype
             .payload_bytes(count)
             .ok_or(CollectiveError::CountOverflow { count })?;
-        if payload_bytes > self.max_decode_bytes {
+        if payload_bytes > self.max_low_latency_bytes {
             return Err(CollectiveError::DecodePayloadTooLarge {
                 bytes: payload_bytes,
-                max: self.max_decode_bytes,
+                max: self.max_low_latency_bytes,
             });
         }
 
         let slots = self.ring.slot_count();
-        let use_batch = self.uses_batch_mem_op();
+        if !self.uses_graph_batch_mem_op() {
+            return Err(CollectiveError::Backend(
+                "build_low_latency_graph requires CUDA BatchMemOp support; HostSyncMode::CudaEvent graph capture is forbidden because partial rank launch failure cannot unblock waited peer events".into(),
+            ));
+        }
+        let sync_mode = HostSyncMode::BatchMemOp;
         let mut all_graphs = Vec::with_capacity(slots);
         let mut all_execs = Vec::with_capacity(slots);
         let mut all_mem_op_nodes = Vec::with_capacity(slots);
@@ -4586,7 +5461,8 @@ impl CudaCollectiveGroup {
                         && stage_dst.is_multiple_of(16)
                         && local_buf.is_multiple_of(16)
                     {
-                        let mut p_cnt = (payload_bytes / 16) as u32;
+                        let mut p_cnt = u32::try_from(payload_bytes / 16)
+                            .map_err(|_| CollectiveError::CountOverflow { count: payload_bytes / 16 })?;
                         let mut params: [*mut c_void; 3] = [
                             (&mut p_dst as *mut u64).cast(),
                             (&mut p_src as *mut u64).cast(),
@@ -4602,7 +5478,8 @@ impl CudaCollectiveGroup {
                             )?;
                         }
                     } else {
-                        let mut p_cnt = (payload_bytes / 2) as u32;
+                        let mut p_cnt = u32::try_from(payload_bytes / 2)
+                            .map_err(|_| CollectiveError::CountOverflow { count: payload_bytes / 2 })?;
                         let mut params: [*mut c_void; 3] = [
                             (&mut p_dst as *mut u64).cast(),
                             (&mut p_src as *mut u64).cast(),
@@ -4620,22 +5497,11 @@ impl CudaCollectiveGroup {
                     }
                     node_count += 1;
 
-                    // 2. Barrier node (BatchMemOp primary, CUevent fallback).
-                    if use_batch {
-                        let ops = self.build_barrier_ops(rank, slot, sub, 0);
-                        let node = graph.add_batch_mem_op_node(&ops)?;
-                        rank_mem_nodes.push(node);
-                        node_count += 1;
-                    } else {
-                        graph.add_event_record_node(&self.sync_events[slot][rank][sub])?;
-                        node_count += 1;
-                        for peer in 0..ranks {
-                            if peer != rank {
-                                graph.add_event_wait_node(&self.sync_events[slot][peer][sub])?;
-                                node_count += 1;
-                            }
-                        }
-                    }
+                    // 2. Barrier node (`BatchMemOp` required by construction).
+                    let ops = self.build_barrier_ops(rank, slot, sub, 0);
+                    let node = graph.add_batch_mem_op_node(&ops)?;
+                    rank_mem_nodes.push(node);
+                    node_count += 1;
 
                     // 3. Deterministic FP32 rank-order 0..P-1 reduction kernel.
                     if ranks == 2 {
@@ -4709,6 +5575,7 @@ impl CudaCollectiveGroup {
             count,
             steps_per_graph,
             nodes_per_rank,
+            sync_mode,
             _graphs: all_graphs,
             execs: all_execs,
             mem_op_nodes: all_mem_op_nodes,
@@ -4717,7 +5584,7 @@ impl CudaCollectiveGroup {
 
     /// Launch one replay of `graph` on the next ring slot, updating `BatchMemOp`
     /// epoch parameters in place via `cuGraphExecBatchMemOpNodeSetParams`.
-    pub fn launch_decode_graph(
+    pub fn launch_low_latency_graph(
         &mut self,
         graph: &CudaCollectiveGraph,
     ) -> Result<CommittedFlight, CollectiveError> {
@@ -4754,7 +5621,7 @@ impl CudaCollectiveGroup {
                     graph.execs[slot][rank].set_batch_mem_op_node(node, &ops)?;
                 }
             }
-            launch_decode_graph_ranks_with_cleanup(
+            launch_low_latency_graph_ranks_with_cleanup(
                 ranks,
                 |rank| {
                     graph.execs[slot][rank].launch(&self.streams[rank])?;
@@ -4766,7 +5633,7 @@ impl CudaCollectiveGroup {
                     Ok(())
                 },
                 |launched_ranks| {
-                    if self.uses_batch_mem_op() {
+                    if graph.sync_mode == HostSyncMode::BatchMemOp {
                         if let Some(flags) = self.epoch_flags.as_ref() {
                             unsafe {
                                 release_unlaunched_graph_epoch_flags(
@@ -4795,16 +5662,22 @@ impl CudaCollectiveGroup {
     /// True iff this CUDA group supports whole-step `DirectGraph` embedded
     /// collectives (`HostStaged` + `BatchMemOp` OR `DirectP2p` + `BatchMemOp`).
     pub fn supports_whole_step_graph(&self) -> bool {
-        match self.transport {
-            CollectiveTransport::HostStaged {
-                sync: HostSyncMode::BatchMemOp,
-            } => true,
-            CollectiveTransport::DirectP2p { .. } => self.batch_mem_op_supported,
-            CollectiveTransport::HostStaged { .. } => false,
-        }
+        self.batch_mem_op_supported
+            && self.graph_sync_mode == HostSyncMode::BatchMemOp
+            && matches!(
+                self.transport,
+                CollectiveTransport::HostStaged {
+                    sync: HostSyncMode::BatchMemOp,
+                } | CollectiveTransport::DirectP2p { .. }
+            )
     }
 
-    fn whole_step_uses_p2p(&self) -> bool {
+    /// Whether the prepared flight reads remote peer memory directly.
+    pub fn whole_step_quarantined(&self) -> bool {
+        self.whole_step.controller.is_quarantined()
+    }
+
+    pub fn whole_step_uses_p2p(&self) -> bool {
         matches!(self.transport, CollectiveTransport::DirectP2p { .. })
             && self.whole_step.staging.is_none()
     }
@@ -4814,7 +5687,7 @@ impl CudaCollectiveGroup {
             .pipelined_prefill_generation
             .checked_add(1)
             .expect("pipelined prefill generation overflow");
-        if let Some(st) = &mut self.pipelined_prefill {
+        if let Some(st) = self.pipelined_prefill.staging_mut() {
             st.generation = self.pipelined_prefill_generation;
         }
     }
@@ -4856,7 +5729,7 @@ impl CudaCollectiveGroup {
         self.ranks() == 2
             && self.batch_mem_op_supported
             && !self.whole_step.controller.is_quarantined()
-            && !self.pipelined_prefill_lifecycle.is_quarantined()
+            && !self.pipelined_prefill.is_quarantined()
     }
 
     /// Recommended chunk count (`1..=PREFILL_PIPE_MAX_CHUNKS`) for `wire_bytes`.
@@ -4889,12 +5762,12 @@ impl CudaCollectiveGroup {
                 "prepare_whole_step_pipelined requires CUDA BatchMemOp support".into(),
             ));
         }
-        if self.pipelined_prefill_lifecycle.is_quarantined()
+        if self.pipelined_prefill.is_quarantined()
             || self.whole_step.controller.is_quarantined()
         {
             return Err(CollectiveError::SlotQuarantined { slot: 0 });
         }
-        if self.pipelined_prefill_lifecycle.has_active_sub() {
+        if self.pipelined_prefill.has_active_sub() {
             return Err(CollectiveError::Backend(
                 "cannot prepare pipelined whole-step prefill while stream sub-slots are in use"
                     .into(),
@@ -4938,18 +5811,19 @@ impl CudaCollectiveGroup {
             if let Some(pflags) = &self.pipelined_dag_flags {
                 unsafe { zero_pipelined_used_flags(pflags.mapped.host_ptr(), num_barriers, ranks) };
             }
+            self.pipelined_prefill.begin_whole_step(PipelinedFlightFlags {
+                num_barriers,
+                num_chunks,
+            })?;
             Ok(())
         })();
 
         if let Err(e) = setup_res {
+            self.pipelined_prefill.cancel_whole_step();
             self.whole_step.controller.cancel_begin(gate);
             return Err(e);
         }
 
-        self.whole_step.pipelined_active = Some(PipelinedFlightFlags {
-            num_barriers,
-            num_chunks,
-        });
         self.whole_step.issued_control_uploads.clear();
         self.whole_step.issued_control_uploads.resize(ranks, None);
         Ok(gate)
@@ -4959,7 +5833,7 @@ impl CudaCollectiveGroup {
     /// for `rank`, invalidating cached `CompiledWholePrefill` graphs whenever
     /// staging or flag backings are reallocated.
     pub fn pipelined_prefill_whole_step_addrs(&self, rank: usize) -> Option<(u64, u64, u64, u64)> {
-        let st = self.pipelined_prefill.as_ref()?;
+        let st = self.pipelined_prefill.staging()?;
         let pflags = self.pipelined_dag_flags.as_ref()?;
         Some((
             st.generation,
@@ -4986,7 +5860,7 @@ impl CudaCollectiveGroup {
     ) -> Result<PipelinedAllReduceDagOps, CollectiveError> {
         let ranks = self.ranks();
         if self.whole_step.controller.is_quarantined()
-            || self.pipelined_prefill_lifecycle.is_quarantined()
+            || self.pipelined_prefill.is_quarantined()
         {
             return Err(CollectiveError::SlotQuarantined { slot: 0 });
         }
@@ -4995,15 +5869,22 @@ impl CudaCollectiveGroup {
             .controller
             .active_num_barriers()
             .ok_or(CollectiveError::InvalidFlight)?;
-        if self.whole_step.pipelined_active.is_none() {
-            return Err(CollectiveError::InvalidFlight);
-        }
-        if barrier_idx >= active_barriers {
+        let active_flags = self
+            .pipelined_prefill
+            .active_whole_step()
+            .ok_or(CollectiveError::InvalidFlight)?;
+        if barrier_idx >= active_barriers || barrier_idx >= active_flags.num_barriers {
             return Err(CollectiveError::InvalidShape(format!(
                 "pipelined barrier_idx {barrier_idx} out of range (prepared={active_barriers})"
             )));
         }
-        let st = self.pipelined_prefill.as_ref().ok_or_else(|| {
+        if num_chunks != active_flags.num_chunks {
+            return Err(CollectiveError::InvalidShape(format!(
+                "pipelined num_chunks {num_chunks} != prepared {}",
+                active_flags.num_chunks
+            )));
+        }
+        let st = self.pipelined_prefill.staging().ok_or_else(|| {
             CollectiveError::Backend("pipelined_prefill staging not prepared".into())
         })?;
         let pflags = self.pipelined_dag_flags.as_ref().ok_or_else(|| {
@@ -5418,7 +6299,8 @@ impl CudaCollectiveGroup {
                     && stage_dst.is_multiple_of(16)
                     && partial_ptr.is_multiple_of(16)
                 {
-                    let cnt = (payload_bytes / 16) as u32;
+                    let cnt = u32::try_from(payload_bytes / 16)
+                        .map_err(|_| CollectiveError::CountOverflow { count: payload_bytes / 16 })?;
                     let mut param_bytes = Vec::with_capacity(20);
                     param_bytes.extend_from_slice(&stage_dst.to_le_bytes());
                     param_bytes.extend_from_slice(&partial_ptr.to_le_bytes());
@@ -5438,7 +6320,8 @@ impl CudaCollectiveGroup {
                         )
                     }
                 } else {
-                    let cnt = (payload_bytes / 2) as u32;
+                    let cnt = u32::try_from(payload_bytes / 2)
+                        .map_err(|_| CollectiveError::CountOverflow { count: payload_bytes / 2 })?;
                     let mut param_bytes = Vec::with_capacity(20);
                     param_bytes.extend_from_slice(&stage_dst.to_le_bytes());
                     param_bytes.extend_from_slice(&partial_ptr.to_le_bytes());
@@ -5629,7 +6512,7 @@ impl CudaCollectiveGroup {
         }
         match disposition {
             FailedRankDisposition::NotSubmitted => {
-                if self.whole_step.pipelined_active.is_some() {
+                if self.pipelined_prefill.active_whole_step().is_some() {
                     if let Some(pflags) = &self.pipelined_dag_flags {
                         unsafe {
                             set_pipelined_flags_for_ranks(
@@ -5671,8 +6554,8 @@ impl CudaCollectiveGroup {
                 // Never impersonate an uncertain rank; permanently quarantine
                 // so pinned backings are retained across Drop.
                 self.whole_step.controller.mark_quarantined(gate)?;
-                if self.whole_step.pipelined_active.is_some() {
-                    self.pipelined_prefill_lifecycle.quarantine();
+                if self.pipelined_prefill.active_whole_step().is_some() {
+                    self.pipelined_prefill.quarantine();
                 }
             }
         }
@@ -5693,7 +6576,7 @@ impl CudaCollectiveGroup {
         all_drained_ok: bool,
     ) -> Result<(), CollectiveError> {
         let (owner_barriers, clean) = self.whole_step.controller.finish(gate, all_drained_ok)?;
-        let was_pipelined = self.whole_step.pipelined_active.take().is_some();
+        let was_pipelined = self.pipelined_prefill.finish_whole_step(clean);
         let ranks = self.ranks();
         self.whole_step.issued_control_uploads.clear();
         if clean {
@@ -5724,8 +6607,6 @@ impl CudaCollectiveGroup {
                     };
                 }
             }
-        } else if was_pipelined {
-            self.pipelined_prefill_lifecycle.quarantine();
         }
         Ok(())
     }
@@ -5737,14 +6618,13 @@ impl CudaCollectiveGroup {
                 "pipelined prefill requires P == 2".into(),
             ));
         }
-        let current_stride = self.pipelined_prefill.as_ref().map(|st| st.stride_bytes);
+        let current_stride = self.pipelined_prefill.staging().map(|st| st.stride_bytes);
         let contexts = &self.contexts;
         let mut generation = self.pipelined_prefill_generation;
         let allocated = grow_pipelined_prefill_state(
             current_stride,
             required_bytes,
             &mut generation,
-            &mut self.pipelined_prefill_lifecycle,
             &mut self.pipelined_prefill,
             |existing| {
                 let mut first_err: Option<CollectiveError> = None;
@@ -5790,20 +6670,20 @@ impl CudaCollectiveGroup {
                         ctx.alloc_device(need_stride)?,
                         ctx.alloc_device(need_stride)?,
                     ]);
-                    ev_compute_done.push([ctx.create_event(false)?, ctx.create_event(false)?]);
+                    ev_compute_done.push([ctx.create_stream_event()?, ctx.create_stream_event()?]);
                     let make_chunk_events =
                         || -> Result<[PeerEvent; PREFILL_PIPE_CHUNKS], CollectiveError> {
                             let mut v = Vec::with_capacity(PREFILL_PIPE_CHUNKS);
                             for _ in 0..PREFILL_PIPE_CHUNKS {
-                                v.push(ctx.create_event(false)?);
+                                v.push(ctx.create_stream_event()?);
                             }
                             v.try_into()
                                 .map_err(|_| CollectiveError::Backend("chunk event array init".into()))
                         };
                     ev_dtoh_chunk.push([make_chunk_events()?, make_chunk_events()?]);
-                    ev_dtoh_done.push([ctx.create_event(false)?, ctx.create_event(false)?]);
-                    ev_htod_done.push([ctx.create_event(false)?, ctx.create_event(false)?]);
-                    ev_reduce_done.push([ctx.create_event(false)?, ctx.create_event(false)?]);
+                    ev_dtoh_done.push([ctx.create_stream_event()?, ctx.create_stream_event()?]);
+                    ev_htod_done.push([ctx.create_stream_event()?, ctx.create_stream_event()?]);
+                    ev_reduce_done.push([ctx.create_stream_event()?, ctx.create_stream_event()?]);
                 }
                 Ok(PipelinedPrefillState {
                     generation: next_gen,
@@ -5856,10 +6736,8 @@ impl CudaCollectiveGroup {
         let count_u32 = u32::try_from(elem_count)
             .map_err(|_| CollectiveError::CountOverflow { count: elem_count })?;
         self.ensure_pipelined_prefill(wire_bytes)?;
-        let reusing = self
-            .pipelined_prefill_lifecycle
-            .prepare_start(sub, stream_ids)?;
-        let st = self.pipelined_prefill.as_ref().expect("ensured");
+        let reusing = self.pipelined_prefill.prepare_start(sub, stream_ids)?;
+        let st = self.pipelined_prefill.staging().expect("ensured");
         let chunks = prefill_pipe_chunks(wire_bytes, allow_chunking);
 
         // Phase 1: optional local-HBM F32->BF16 pack on compute stream, record
@@ -5969,7 +6847,7 @@ impl CudaCollectiveGroup {
             }
             self.contexts[r].event_record(&st.ev_htod_done[r][sub], rx)?;
         }
-        self.pipelined_prefill_lifecycle
+        self.pipelined_prefill
             .commit_start(sub, elem_count, wire_precision)?;
         Ok(())
     }
@@ -6026,15 +6904,15 @@ impl CudaCollectiveGroup {
         }
         let stream_ids = [compute_streams[0] as usize, compute_streams[1] as usize];
         let wire_precision = self
-            .pipelined_prefill_lifecycle
+            .pipelined_prefill
             .prepare_finish(sub, elem_count, stream_ids)?;
-        let st = self.pipelined_prefill.as_ref().ok_or_else(|| {
+        let st = self.pipelined_prefill.staging().ok_or_else(|| {
             CollectiveError::Backend("pipelined_all_reduce_finish called before start".into())
         })?;
         for r in 0..ranks {
-            let _ctx = self.contexts[r].enter()?;
+            let ctx_guard = self.contexts[r].enter()?;
             let compute = unsafe { PeerStreamRef::from_raw(compute_streams[r]) };
-            self.contexts[r].stream_wait_event(compute, &st.ev_htod_done[r][sub])?;
+            ctx_guard.stream_wait_event(compute, &st.ev_htod_done[r][sub])?;
             let peer_ptr = st.peer_vram[r][sub].device_ptr();
             let plan = plan_p2_reduce2(
                 wire_precision,
@@ -6047,7 +6925,7 @@ impl CudaCollectiveGroup {
             )?;
             unsafe {
                 Self::launch_reduce_2_plan_on_stream(
-                    &self.contexts[r],
+                    &ctx_guard,
                     &self.kernels[r],
                     plan.dispatch,
                     plan.addrs,
@@ -6055,9 +6933,9 @@ impl CudaCollectiveGroup {
                     compute,
                 )?;
             }
-            self.contexts[r].event_record(&st.ev_reduce_done[r][sub], compute)?;
+            ctx_guard.event_record(&st.ev_reduce_done[r][sub], compute)?;
         }
-        self.pipelined_prefill_lifecycle.commit_finish(sub)?;
+        self.pipelined_prefill.commit_finish(sub)?;
         Ok(())
     }
 
@@ -6075,7 +6953,7 @@ impl CudaCollectiveGroup {
         compute_streams: &[*mut c_void],
     ) -> Result<(), CollectiveError> {
         let mut first_err: Option<CollectiveError> = None;
-        let owned_compute = self.pipelined_prefill_lifecycle.owned_compute_streams();
+        let owned_compute = self.pipelined_prefill.owned_compute_streams();
         for r in 0..self.ranks() {
             // Always synchronize the compute stream identity owned by `start`
             // so passing `&[]` can never silently skip compute-stream fencing.
@@ -6090,7 +6968,7 @@ impl CudaCollectiveGroup {
                     }
                 }
             }
-            if let Some(st) = self.pipelined_prefill.as_ref() {
+            if let Some(st) = self.pipelined_prefill.staging() {
                 if let Err(e) = self.contexts[r].stream_synchronize(&st.tx_streams[r]) {
                     if first_err.is_none() {
                         first_err = Some(e.into());
@@ -6107,7 +6985,7 @@ impl CudaCollectiveGroup {
             Some(e) => Err(e),
             None => Ok(()),
         };
-        self.pipelined_prefill_lifecycle.complete_drain(sync_res)
+        self.pipelined_prefill.complete_drain(sync_res)
     }
 
     /// Current `(layout_generation, start_gate_addr, flags_base, staging_base)`
@@ -6213,9 +7091,13 @@ impl CudaCollectiveGroup {
         let stream_ref = unsafe { PeerStreamRef::from_raw(stream) };
         let _ctx = self.contexts[rank].enter()?;
         // Fast path: when all non-empty writes form one strictly adjacent
-        // (`gap == 0`) contiguous device range and no per-write fault injection
-        // is active, coalesce into ONE `cuMemcpyHtoDAsync` per rank.
-        if self.whole_step.inject_fail_control_upload.is_none() {
+        // (`gap == 0`) contiguous device range, coalesce into ONE
+        // `cuMemcpyHtoDAsync` per rank.
+        #[cfg(any(test, feature = "fixtures"))]
+        let allow_coalesce = self.whole_step.inject_fail_control_upload.is_none();
+        #[cfg(not(any(test, feature = "fixtures")))]
+        let allow_coalesce = true;
+        if allow_coalesce {
             if let Some((base_dev, span_bytes)) = contiguous_control_span(writes) {
                 if span_bytes <= self.whole_step.control_stage_stride {
                     unsafe {
@@ -6247,12 +7129,15 @@ impl CudaCollectiveGroup {
             if bytes.is_empty() {
                 continue;
             }
+            #[cfg(any(test, feature = "fixtures"))]
             if self.whole_step.inject_fail_control_upload == Some((rank, write_idx)) {
                 self.whole_step.inject_fail_control_upload = None;
                 return Err(CollectiveError::Backend(format!(
                     "injected async control upload failure on rank {rank} write {write_idx}"
                 )));
             }
+            #[cfg(not(any(test, feature = "fixtures")))]
+            let _ = write_idx;
             let host_ptr = unsafe { base_ptr.add(offset) };
             unsafe {
                 std::ptr::copy_nonoverlapping(bytes.as_ptr(), host_ptr, bytes.len());
@@ -6289,6 +7174,7 @@ impl CudaCollectiveGroup {
             if already_drained_ranks.get(rank).copied().unwrap_or(false) {
                 continue;
             }
+            #[cfg(any(test, feature = "fixtures"))]
             if self.whole_step.inject_fail_control_drain {
                 self.whole_step.inject_fail_control_drain = false;
                 if first_err.is_none() {
@@ -6301,7 +7187,10 @@ impl CudaCollectiveGroup {
             let stream_ref = unsafe { PeerStreamRef::from_raw(stream) };
             match self.contexts[rank].stream_synchronize(stream_ref) {
                 Ok(()) => {
-                    self.whole_step.drained_control_upload_count += 1;
+                    #[cfg(any(test, feature = "fixtures"))]
+                    {
+                        self.whole_step.drained_control_upload_count += 1;
+                    }
                 }
                 Err(e) => {
                     if first_err.is_none() {
@@ -6480,8 +7369,48 @@ const fn plan_reduce_dispatch(
     }
 }
 
+/// Resolve `(graph_sync_mode, stream_sync_mode)` for a CUDA collective group
+/// from the caller's optional override and the independently probed hardware
+/// capability (`batch_mem_op_capable`).
+///
+/// - Fails closed when `force_sync_mode` requests `BatchMemOp` without live
+///   hardware/local-mapping support, or requests non-CUDA `TimelineSemaphore`.
+/// - `force_sync_mode == Some(CudaEvent)` selects `(CudaEvent, CudaEvent)`
+///   regardless of `BatchMemOp` capability.
+/// - `force_sync_mode == None` retains `BatchMemOp` for CUDA graphs when
+///   capable while using `CudaEvent` for non-graphed staged streams to avoid
+///   PBDMA sysmem flag polling latency.
+fn resolve_cuda_sync_modes(
+    force_sync_mode: Option<HostSyncMode>,
+    batch_mem_op_capable: bool,
+) -> Result<(HostSyncMode, HostSyncMode), CollectiveError> {
+    match force_sync_mode {
+        Some(HostSyncMode::BatchMemOp) => {
+            if batch_mem_op_capable {
+                Ok((HostSyncMode::BatchMemOp, HostSyncMode::BatchMemOp))
+            } else {
+                Err(CollectiveError::Backend(
+                    "forced HostSyncMode::BatchMemOp requires driver stream/graph BatchMemOp support, context-local peer mappings, and a passing live probe".into(),
+                ))
+            }
+        }
+        Some(HostSyncMode::CudaEvent) => Ok((HostSyncMode::CudaEvent, HostSyncMode::CudaEvent)),
+        Some(HostSyncMode::TimelineSemaphore) => Err(CollectiveError::Backend(
+            "HostSyncMode::TimelineSemaphore is not supported for CUDA-only collective groups".into(),
+        )),
+        None => {
+            let graph_mode = if batch_mem_op_capable {
+                HostSyncMode::BatchMemOp
+            } else {
+                HostSyncMode::CudaEvent
+            };
+            Ok((graph_mode, HostSyncMode::CudaEvent))
+        }
+    }
+}
+
 /// Pure decision for whether a CUDA collective group uses `BatchMemOp` instead
-/// of `CUevent` cross-stream synchronization.
+/// of `CUevent` cross-stream synchronization for CUDA Graph capture.
 const fn should_use_batch_mem_op(
     transport: CollectiveTransport,
     batch_mem_op_supported: bool,
@@ -6497,6 +7426,79 @@ const fn should_use_batch_mem_op(
         )
         && graph_supported
         && stream_supported
+}
+
+/// Pure decision for whether non-graphed staged stream collectives use
+/// `BatchMemOp` instead of `CUevent` cross-stream synchronization.
+const fn should_use_stream_batch_mem_op(
+    stream_sync_mode: HostSyncMode,
+    batch_mem_op_supported: bool,
+    stream_supported: bool,
+) -> bool {
+    batch_mem_op_supported
+        && matches!(stream_sync_mode, HostSyncMode::BatchMemOp)
+        && stream_supported
+}
+
+/// Actual executed transport for `CudaExchange::Bulk`: peer DMA preserves
+/// `DirectP2p`, while host-staged bulk DMA executes GPU stream-event handoffs
+/// (`HostSyncMode::CudaEvent`), never graph `BatchMemOp`.
+const fn bulk_transport_for(transport: CollectiveTransport) -> CollectiveTransport {
+    match transport {
+        CollectiveTransport::DirectP2p { verified } => CollectiveTransport::DirectP2p { verified },
+        CollectiveTransport::HostStaged { .. } => CollectiveTransport::HostStaged {
+            sync: HostSyncMode::CudaEvent,
+        },
+    }
+}
+
+/// Settle completion events across all `ranks` with at most ONE shared
+/// wall-time polling deadline (`poll_budget`) across the entire ticket before
+/// falling back to OS-blocking synchronization.
+///
+/// - `poll_budget == None` (bulk transfers, teardown) blocks directly with
+///   zero polling.
+/// - Retries ONLY when `query_rank` reports `Ok(false)` (`CUDA_ERROR_NOT_READY`);
+///   any error is surfaced immediately as a real async error.
+/// - Always settles every remaining rank even after an error, returning the
+///   first error observed.
+fn settle_rank_events<S, E>(
+    state: &mut S,
+    ranks: usize,
+    poll_budget: Option<std::time::Duration>,
+    mut activate_rank: impl FnMut(&mut S, usize) -> Result<(), E>,
+    mut query_rank: impl FnMut(&mut S, usize) -> Result<bool, E>,
+    mut block_rank: impl FnMut(&mut S, usize) -> Result<(), E>,
+) -> Result<(), E> {
+    let mut first_error: Option<E> = None;
+    let mut shared_deadline: Option<std::time::Instant> = None;
+    for rank in 0..ranks {
+        if let Err(error) = activate_rank(state, rank) {
+            first_error.get_or_insert(error);
+            continue;
+        }
+        let outcome = match poll_budget {
+            None => block_rank(state, rank),
+            Some(budget) => loop {
+                match query_rank(state, rank) {
+                    Ok(true) => break Ok(()),
+                    Ok(false) => {
+                        let now = std::time::Instant::now();
+                        let deadline = *shared_deadline.get_or_insert(now + budget);
+                        if now >= deadline {
+                            break block_rank(state, rank);
+                        }
+                        std::hint::spin_loop();
+                    }
+                    Err(error) => break Err(error),
+                }
+            },
+        };
+        if let Err(error) = outcome {
+            first_error.get_or_insert(error);
+        }
+    }
+    first_error.map_or(Ok(()), Err)
 }
 
 /// Retain an optional staging backing across `Drop` when `retain` is true so
@@ -6516,39 +7518,33 @@ impl Drop for CudaCollectiveGroup {
     /// quiesced) rather than freeing host-mapped or device staging memory while
     /// GPU DMA may still be active.
     fn drop(&mut self) {
-        let gate_parked = self.whole_step.start_gate.as_ref().is_some_and(|sg| {
-            let gate_word =
-                unsafe { &*(sg.host_ptr().cast::<std::sync::atomic::AtomicU32>()) };
-            gate_word.load(std::sync::atomic::Ordering::Acquire) == 0
-        });
-        let has_external_uploads = self
-            .whole_step
-            .issued_control_uploads
-            .iter()
-            .any(Option::is_some);
-        let contexts = &self.contexts;
-        let streams = &self.streams;
-        let retain_whole_step = self.whole_step.controller.should_retain_on_drop(
-            gate_parked,
-            has_external_uploads,
-            || {
-                streams
-                    .iter()
-                    .enumerate()
-                    .all(|(rank, stream)| contexts[rank].stream_synchronize(stream).is_ok())
-            },
-        );
-        let retain_pipelined = self.pipelined_prefill_lifecycle.is_quarantined()
-            || self.pipelined_prefill_lifecycle.has_active_sub()
+        let retain_whole_step = self.whole_step.controller.should_retain_on_drop();
+        let retain_pipelined = !self.pipelined_prefill.is_idle()
             || retain_whole_step
-            || self.whole_step.controller.is_quarantined()
-            || self.whole_step.pipelined_active.is_some();
-        retain_staging_if(retain_pipelined, &mut self.pipelined_prefill);
+            || self.whole_step.controller.is_quarantined();
+        self.pipelined_prefill.retain_staging_if(retain_pipelined);
         retain_staging_if(retain_pipelined, &mut self.pipelined_dag_flags);
+        let mut retain_argmax = retain_whole_step || self.poisoned;
         if retain_whole_step {
             self.whole_step.retain_on_quarantine();
-            retain_staging_if(true, &mut self.argmax_stage);
         }
+        // Synchronize any pending argmax events on external compute streams;
+        // retain `argmax_stage` if synchronization fails or whole-step/group is
+        // already quarantined/poisoned.
+        for (rank, pending) in self.argmax_pending.iter().enumerate() {
+            if pending.load(std::sync::atomic::Ordering::Acquire) {
+                if retain_argmax
+                    || self.contexts[rank]
+                        .event_synchronize(&self.argmax_done_events[rank])
+                        .is_err()
+                {
+                    retain_argmax = true;
+                } else {
+                    pending.store(false, std::sync::atomic::Ordering::Release);
+                }
+            }
+        }
+        retain_staging_if(retain_argmax, &mut self.argmax_stage);
         if !self.poisoned {
             for flight in self.slot_flights.iter().flatten() {
                 for rank in 0..self.contexts.len() {
@@ -6562,6 +7558,16 @@ impl Drop for CudaCollectiveGroup {
                 }
                 if self.poisoned {
                     break;
+                }
+            }
+        }
+        for sub in 0..PING_PONG_SUBSLOTS {
+            if self.stream_slots.pending(sub) {
+                // An unresolved external gate can prevent progress.
+                if retain_whole_step || self.poisoned {
+                    self.stream_slots.quarantine(sub);
+                } else if self.retire_stream_slot(sub).is_err() {
+                    debug_assert!(self.stream_slots.is_quarantined(sub));
                 }
             }
         }
@@ -6979,6 +7985,41 @@ impl StreamPhaseProfiler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::peers::{cuda_pair, open_pair};
+
+    fn gate_wait(group: &CudaCollectiveGroup, rank: usize) -> DirectExternalOp {
+        let op = group.start_gate_wait_op(rank).unwrap();
+        assert!(op.is_host_gated() && op.as_batch_mem_ops().is_none());
+        op
+    }
+
+    #[test]
+    fn duplicate_cuda_ordinal_is_rejected_before_open() {
+        let result = CudaCollectiveGroup::new(CudaCollectiveConfig::new(vec![2, 1, 2]), Vec::new());
+        assert!(matches!(result, Err(CollectiveError::DuplicateParticipant {
+            backend: BackendName::Cuda, device_id,
+        }) if device_id == "2"));
+    }
+
+    #[test]
+    fn opening_slots_roll_back_on_last_rank_failure() {
+        let pool = std::rc::Rc::new(());
+        let mut calls = 0;
+        let result = opening_slots(|| {
+            let ranks = [pool.clone(), pool.clone()];
+            calls += 1;
+            if calls == PING_PONG_SUBSLOTS {
+                return Err("final event unavailable");
+            }
+            Ok(ranks)
+        });
+        assert_eq!(result.unwrap_err(), "final event unavailable");
+        assert_eq!(std::rc::Rc::strong_count(&pool), 1);
+        let granted = opening_slots(|| Ok::<_, ()>(pool.clone())).unwrap();
+        assert_eq!(std::rc::Rc::strong_count(&pool), 1 + PING_PONG_SUBSLOTS);
+        drop(granted);
+        assert_eq!(std::rc::Rc::strong_count(&pool), 1);
+    }
 
     #[test]
     fn local_collective_group_is_zero_overhead_noop() {
@@ -6992,11 +8033,11 @@ mod tests {
         group.drain(ticket).unwrap();
 
         let graph = group
-            .build_decode_graph(CollectiveDType::Bf16, 5120, &[0x1000], 64)
+            .build_low_latency_graph(CollectiveDType::Bf16, 5120, &[0x1000], 64)
             .unwrap();
         assert_eq!(graph.nodes_per_rank(), 0);
         assert_eq!(graph.steps_per_graph(), 0);
-        let g_ticket = group.launch_decode_graph(&graph).unwrap();
+        let g_ticket = group.launch_low_latency_graph(&graph).unwrap();
         assert_eq!(g_ticket, FlightTicket::Local);
         group.drain(g_ticket).unwrap();
 
@@ -7013,7 +8054,7 @@ mod tests {
                 )
                 .unwrap()
         };
-        assert_eq!(s_ticket, StreamCollectiveTicket::Local);
+        assert!(s_ticket.0.is_none());
         group.wait_stream_collective(s_ticket).unwrap();
 
         let zero_ticket = unsafe {
@@ -7027,7 +8068,7 @@ mod tests {
                 )
                 .unwrap()
         };
-        assert_eq!(zero_ticket, StreamCollectiveTicket::Local);
+        group.wait_stream_collective(zero_ticket).unwrap();
     }
 
     #[test]
@@ -7102,6 +8143,62 @@ mod tests {
     }
 
     #[test]
+    fn staged_barrier_visits_all_other_ranks_in_order() {
+        for ranks in [2, 3, 8] {
+            for rank in 0..ranks {
+                let peers = other_ranks(ranks, rank);
+                assert_eq!(peers.len(), ranks - 1);
+                assert!(peers.eq((0..ranks).filter(|&other| other != rank)));
+            }
+        }
+    }
+
+    #[test]
+    fn staged_barrier_every_partial_batch_wait_has_a_prior_peer_signal() {
+        for ranks in 2..=8 {
+            // A batch can be refused as a whole, or a sequential driver
+            // can fail at any command. Check every accepted prefix.
+            for cut in 0..=ranks * ranks {
+                let mut signals = vec![false; ranks];
+                let mut waits = vec![Vec::new(); ranks];
+                let mut commands = 0;
+                let mut visits = 0;
+                let result = enqueue_two_phase_barrier(ranks, |rank, visit| {
+                    visits += 1;
+                    for (kind, owner) in visit.commands(ranks, rank) {
+                        if commands == cut {
+                            return Err(CollectiveError::InvalidFlight);
+                        }
+                        commands += 1;
+                        match kind {
+                            BatchOpKind::Write => {
+                                assert_eq!(rank, owner);
+                                assert!(!signals[owner]);
+                                signals[owner] = true;
+                            }
+                            BatchOpKind::WaitGeq => {
+                                assert!(signals.iter().all(|sent| *sent));
+                                assert_ne!(rank, owner);
+                                waits[rank].push(owner);
+                            }
+                            BatchOpKind::WaitEq => panic!("cyclic epochs require WaitGeq"),
+                        }
+                    }
+                    Ok(())
+                });
+                assert_eq!(commands, cut);
+                assert_eq!(result.is_ok(), cut == ranks * ranks);
+                if result.is_ok() {
+                    assert_eq!(visits, 2 * ranks - 1);
+                    for (rank, peers) in waits.into_iter().enumerate() {
+                        assert!(peers.into_iter().eq((0..ranks).filter(|p| *p != rank)));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn two_phase_barrier_enqueues_all_writes_before_any_wait_without_host_flag_overwrite() {
         // Hold 1 regression test:
         // Queue epochs 1, 2, 3 on PING_PONG_SUBSLOTS = 2 (epoch 1 and epoch 3
@@ -7122,62 +8219,34 @@ mod tests {
             Write { sub: usize, epoch: u32 },
             WaitGeq { peer: usize, sub: usize, epoch: u32 },
         }
-        let queues: std::cell::RefCell<Vec<Vec<StreamOp>>> =
-            std::cell::RefCell::new(vec![Vec::new(); ranks]);
-
-        // Epochs 1 (sub 0) and 2 (sub 1) succeed completely (still in-flight on GPU).
-        for epoch in [1u32, 2u32] {
+        let mut queues = vec![Vec::new(); ranks];
+        let mut issue = |epoch: u32| {
             let sub = ((epoch - 1) as usize) % PING_PONG_SUBSLOTS;
-            enqueue_two_phase_barrier(
-                ranks,
-                |rank| {
-                    queues.borrow_mut()[rank].push(StreamOp::Write { sub, epoch });
-                    Ok(())
-                },
-                |rank| {
-                    for peer in 0..ranks {
-                        if peer != rank {
-                            queues.borrow_mut()[rank].push(StreamOp::WaitGeq { peer, sub, epoch });
-                        }
+            enqueue_two_phase_barrier(ranks, |rank, visit| {
+                if visit.publishes() {
+                    if rank == 1 && epoch == 3 {
+                        return Err(CollectiveError::Backend(
+                            "rank 1 Phase 1 write failed on epoch 3".into(),
+                        ));
                     }
-                    Ok(())
-                },
-            )
-            .unwrap();
-        }
-
-        // Epoch 3 (reusing sub = 0 while epoch 1 is still in-flight): rank 0
-        // succeeds in Phase 1, rank 1 fails in Phase 1.
+                    queues[rank].push(StreamOp::Write { sub, epoch });
+                }
+                if visit.consumes() {
+                    for peer in other_ranks(ranks, rank) {
+                        queues[rank].push(StreamOp::WaitGeq { peer, sub, epoch });
+                    }
+                }
+                Ok(())
+            })
+        };
+        issue(1).unwrap();
+        issue(2).unwrap();
+        let mut ctrl = StreamSubSlotController::new();
         let epoch3 = 3u32;
         let sub0 = 0usize;
-        let mut ctrl = StreamSubSlotController::new();
-        let outcome = enqueue_two_phase_barrier(
-            ranks,
-            |rank| {
-                if rank == 1 {
-                    return Err(CollectiveError::Backend(
-                        "rank 1 Phase 1 write failed on epoch 3".into(),
-                    ));
-                }
-                queues.borrow_mut()[rank].push(StreamOp::Write { sub: sub0, epoch: epoch3 });
-                Ok(())
-            },
-            |rank| {
-                for peer in 0..ranks {
-                    if peer != rank {
-                        queues.borrow_mut()[rank].push(StreamOp::WaitGeq {
-                            peer,
-                            sub: sub0,
-                            epoch: epoch3,
-                        });
-                    }
-                }
-                Ok(())
-            },
-        );
+        let outcome = issue(epoch3);
         assert!(outcome.is_err());
 
-        let queues = queues.into_inner();
         // ZERO WaitGeq ops for epoch 3 may exist on ANY rank.
         for (rank, q) in queues.iter().enumerate() {
             assert!(
@@ -7230,10 +8299,17 @@ mod tests {
         }
         let mut drained = Vec::new();
         let err = ctrl
-            .finish_or_drain::<(), _, &str>(sub0, ranks, outcome, |rank| {
-                drained.push(rank);
-                Ok(())
-            })
+            .finish_or_drain::<_, &str>(
+                1,
+                sub0,
+                ranks,
+                CudaExchange::Staged,
+                outcome.map(|()| u64::from(epoch3)),
+                |rank| {
+                    drained.push(rank);
+                    Ok(())
+                },
+            )
             .unwrap_err();
         assert!(matches!(err, CollectiveError::Backend(_)));
         assert_eq!(drained, vec![0, 1]);
@@ -7249,56 +8325,38 @@ mod tests {
         // through its 2 peer waits (after waiting on peer 1, before peer 2),
         // peer 1's signal is ALREADY enqueued so draining cannot deadlock.
         let ranks = 3usize;
-        let trace: std::cell::RefCell<Vec<(&'static str, usize, usize)>> =
-            std::cell::RefCell::new(Vec::new());
-        let signals_enqueued = std::cell::RefCell::new(vec![false; ranks]);
-        let waits_enqueued: std::cell::RefCell<Vec<(usize, usize)>> =
-            std::cell::RefCell::new(Vec::new());
-
-        let err = enqueue_two_phase_barrier(
-            ranks,
-            |rank| {
-                assert!(
-                    waits_enqueued.borrow().is_empty(),
-                    "no wait may be enqueued before all signals succeed"
-                );
-                signals_enqueued.borrow_mut()[rank] = true;
-                trace.borrow_mut().push(("signal", rank, rank));
-                Ok(())
-            },
-            |rank| {
-                assert!(
-                    signals_enqueued.borrow().iter().all(|&s| s),
-                    "all 3 ranks must have signaled before rank {rank} enqueues any wait"
-                );
-                for peer in 0..ranks {
-                    if peer != rank {
-                        if rank == 0 && peer == 2 {
-                            return Err(CollectiveError::Backend(
-                                "3-rank fallback failed on second wait op".into(),
-                            ));
-                        }
-                        waits_enqueued.borrow_mut().push((rank, peer));
-                        trace.borrow_mut().push(("wait", rank, peer));
+        let mut trace = Vec::new();
+        let mut signals_enqueued = vec![false; ranks];
+        let mut waits_enqueued = Vec::new();
+        let err = enqueue_two_phase_barrier(ranks, |rank, visit| {
+            if visit.publishes() {
+                assert!(waits_enqueued.is_empty());
+                signals_enqueued[rank] = true;
+                trace.push(("signal", rank, rank));
+            }
+            if visit.consumes() {
+                assert!(signals_enqueued.iter().all(|&s| s));
+                for peer in other_ranks(ranks, rank) {
+                    if rank == 0 && peer == 2 {
+                        return Err(CollectiveError::Backend(
+                            "3-rank fallback failed on second wait op".into(),
+                        ));
                     }
+                    waits_enqueued.push((rank, peer));
+                    trace.push(("wait", rank, peer));
                 }
-                Ok(())
-            },
-        )
-        .unwrap_err();
-
+            }
+            Ok(())
+        }).unwrap_err();
         assert!(matches!(err, CollectiveError::Backend(_)));
-        assert_eq!(
-            trace.into_inner(),
-            vec![
-                ("signal", 0, 0),
-                ("signal", 1, 1),
-                ("signal", 2, 2),
-                ("wait", 0, 1),
-            ]
-        );
-        let signals_enqueued = signals_enqueued.into_inner();
-        let waits_enqueued = waits_enqueued.into_inner();
+        assert_eq!(trace, [
+            ("signal", 0, 0),
+            ("signal", 1, 1),
+            ("signal", 2, 2),
+            ("wait", 2, 0),
+            ("wait", 2, 1),
+            ("wait", 0, 1),
+        ]);
         // Every enqueued wait's target peer already has its signal enqueued.
         for &(waiter, peer) in &waits_enqueued {
             assert!(
@@ -7311,7 +8369,7 @@ mod tests {
     #[test]
     fn captured_decode_partial_launch_releases_only_unlaunched_rank_waits_before_drain() {
         // Hold 3 regression test:
-        // When launch_decode_graph launches rank 0 (and optionally rank 1) and
+        // When launch_low_latency_graph launches rank 0 (and optionally rank 1) and
         // fails on the next rank, it MUST release ONLY the unlaunched ranks'
         // epoch_flags across every used ping-pong sub-slot BEFORE draining the
         // already-launched ranks.
@@ -7334,7 +8392,7 @@ mod tests {
         let steps_per_graph = 5u32;
         reset_slab(host_ptr, 0xDEAD);
         let mut drained = Vec::new();
-        let err = launch_decode_graph_ranks_with_cleanup(
+        let err = launch_low_latency_graph_ranks_with_cleanup(
             ranks,
             |rank| {
                 if rank == 1 {
@@ -7395,7 +8453,7 @@ mod tests {
         reset_slab(host_ptr, 0xCAFE);
         let mut release_called = false;
         let mut drain_called = false;
-        let err = launch_decode_graph_ranks_with_cleanup(
+        let err = launch_low_latency_graph_ranks_with_cleanup(
             ranks,
             |_rank| Err(CollectiveError::Backend("rank 0 launch failed".into())),
             |_rank| Ok(()),
@@ -7411,7 +8469,7 @@ mod tests {
         // release MUST NOT run (all ranks signal on GPU), all 3 ranks drain.
         let mut release_called = false;
         let mut drained = Vec::new();
-        let err = launch_decode_graph_ranks_with_cleanup(
+        let err = launch_low_latency_graph_ranks_with_cleanup(
             ranks,
             |_rank| Ok(()),
             |rank| {
@@ -7427,6 +8485,106 @@ mod tests {
         assert!(matches!(err, CollectiveError::Backend(_)));
         assert!(!release_called);
         assert_eq!(drained, vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn split_issue_releases_shared_stage_only_after_all_possible_users_retire() {
+        // Project the two destination FIFOs onto an uncertain enqueue return.
+        // Each can accept zero, one or both contributions. An observer can
+        // lose its marker even after the whole accepted prefix has ended.
+        let histories = (0..=2).flat_map(|accepted| {
+            (0..=accepted).flat_map(move |ended| {
+                [false, true]
+                    .into_iter()
+                    .filter(move |&observed| !observed || ended == accepted)
+                    .map(move |observed| (accepted, ended, observed))
+            })
+        });
+        for a in histories.clone() {
+            for b in histories.clone() {
+                let queues = [a, b];
+                let mut slots = StreamSubSlotController::new();
+                let mut drained = Vec::new();
+                let failure = slots.finish_or_drain(
+                    1, 0, 2, CudaExchange::Staged, Err(CollectiveError::Backend("split issue".into())),
+                    |rank| {
+                        drained.push(rank);
+                        queues[rank].2.then_some(()).ok_or("lost marker")
+                    },
+                ).unwrap_err();
+                assert_eq!(drained, [0, 1]);
+                let reusable = slots.check_usable(0).is_ok() && !slots.pending(0);
+                println!("R2 split {a:?} {b:?} {drained:?} reusable={reusable}");
+                // Staging aliases every command. Never release live work,
+                // including histories indistinguishable from an empty FIFO.
+                if reusable {
+                    assert!(queues.iter().all(|&(accepted, ended, _)| accepted == ended));
+                }
+                assert_eq!(reusable, a.2 && b.2);
+                match failure {
+                    CollectiveError::Backend(reason) => {
+                        assert!(reusable);
+                        assert_eq!(reason, "split issue");
+                    }
+                    CollectiveError::PartialEnqueueDrainFailed { enqueue_error, drain_error, sub } => {
+                        assert!(!reusable);
+                        assert_eq!(sub, 0);
+                        assert!(enqueue_error.contains("split issue"));
+                        for (rank, &(_, _, observed)) in queues.iter().enumerate() {
+                            assert_eq!(drain_error.contains(&format!("rank {rank}: lost marker")), !observed);
+                        }
+                    }
+                    other => panic!("unexpected split failure {other:?}"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn stream_ticket_rejects_other_openings_and_stale_issues_before_waiting() {
+        let mut slots = StreamSubSlotController::new();
+        let mut reopened = StreamSubSlotController::new();
+        let foreign = reopened.issued(2, 1, CudaExchange::Staged);
+        let stale = slots.issued(1, 1, CudaExchange::Staged);
+        assert!(matches!(
+            slots.wait(1, foreign, |_, _| panic!("waited on unrelated events")),
+            Err(CollectiveError::InvalidFlight)
+        ));
+        assert!(slots.pending(0) && reopened.pending(0));
+        // A replacement can have exactly the same low 32 barrier bits.
+        let other = slots.issued(1, 2, CudaExchange::Bulk);
+        let latest = slots.issued(1, (1u64 << 32) + 1, CudaExchange::Staged);
+        assert!(matches!(
+            slots.wait(1, stale, |_, _| panic!("waited on replacement events")),
+            Err(CollectiveError::InvalidFlight)
+        ));
+        assert!(slots.pending(0) && slots.pending(1));
+        slots.wait(1, other, |sub, exchange| {
+            assert_eq!((sub, exchange), (1, CudaExchange::Bulk));
+            Ok(())
+        }).unwrap();
+        assert!(slots.pending(0) && !slots.pending(1));
+        slots.wait(1, latest, |sub, exchange| {
+            assert_eq!((sub, exchange), (0, CudaExchange::Staged));
+            Ok(())
+        }).unwrap();
+        assert!(!slots.pending(0));
+    }
+
+    #[test]
+    fn stream_ticket_failed_wait_and_lost_receipt_retain_backing_until_drained() {
+        let mut slots = StreamSubSlotController::new();
+        let ticket = slots.issued(1, 1, CudaExchange::Staged);
+        assert!(slots.wait(1, ticket, |_, _| Err(CollectiveError::Backend("rank 1 failed".into()))).is_err());
+        assert!(matches!(
+            slots.retire(0, |_| panic!("retried an uncertain slot")),
+            Err(CollectiveError::SlotQuarantined { slot: 0 })
+        ));
+        let _ = slots.issued(1, 2, CudaExchange::Bulk);
+        assert!(slots.pending(1));
+        slots.retire(1, |_| Ok(())).unwrap();
+        assert!(!slots.pending(1));
+        assert!(slots.check_usable(0).is_err());
     }
 
     #[test]
@@ -7467,9 +8625,11 @@ mod tests {
         let sub = ctrl.next_sub();
         let mut drained = Vec::new();
         let err = ctrl
-            .finish_or_drain::<(), _, &str>(
+            .finish_or_drain::<_, &str>(
+                1,
                 sub,
                 2,
+                CudaExchange::Staged,
                 Err(CollectiveError::Backend("rank 1 launch failed".into())),
                 |rank| {
                     drained.push(rank);
@@ -7507,9 +8667,11 @@ mod tests {
             let mut drained_ranks = Vec::new();
             let err = fake
                 .slots
-                .finish_or_drain::<(), _, &str>(
+                .finish_or_drain::<_, &str>(
+                    1,
                     sub0,
                     2,
+                    CudaExchange::Staged,
                     Err(CollectiveError::Backend("rank 1 mid-enqueue launch failed".into())),
                     |rank| {
                         drained_ranks.push(rank);
@@ -7754,9 +8916,6 @@ mod tests {
     fn wire_precision_opposite_sign_cancellation_fidelity() {
         use crate::dtype::{bf16_bits_to_f32, f32_to_bf16_bits_rn};
 
-        let require_multi_gpu =
-            std::env::var("MAGNITUDE_REQUIRE_MULTI_GPU").as_deref() == Ok("1");
-
         // Host reference sanity for both vectorized (16) and scalar-tail (17) counts.
         let make_vectors = |count: usize| {
             let p0: Vec<f32> = (0..count)
@@ -7792,28 +8951,9 @@ mod tests {
 
         let cases = [(16usize, make_vectors(16)), (17usize, make_vectors(17))];
 
-        // Hardware verification when >= 2 CUDA GPUs are available; fail hard on
-        // designated multi-GPU rigs so init errors are never silently masked.
-        let mut group = match CudaCollectiveGroup::new(CudaCollectiveConfig::new(vec![0, 1])) {
-            Ok(g) => g,
-            Err(e) => {
-                if require_multi_gpu {
-                    panic!(
-                        "MAGNITUDE_REQUIRE_MULTI_GPU=1 set, but CudaCollectiveGroup::new failed: {e}"
-                    );
-                }
-                return;
-            }
-        };
-        if !group.supports_whole_step_graph() {
-            if require_multi_gpu {
-                panic!(
-                    "MAGNITUDE_REQUIRE_MULTI_GPU=1 set, but CudaCollectiveGroup does not support whole-step graph"
-                );
-            }
-            return;
-        }
-
+        let Some(_guard) = cuda_pair() else { return };
+        let (mut group, activity) = open_pair(CudaCollectiveConfig::new(vec![0, 1]));
+        assert!(group.supports_whole_step_graph());
         let to_bytes = |v: &[f32]| -> Vec<u8> {
             v.iter().flat_map(|x| x.to_le_bytes()).collect()
         };
@@ -7852,7 +8992,7 @@ mod tests {
 
                 let mut ops_by_rank = Vec::new();
                 for rank in 0..2 {
-                    let mut rank_ops = vec![group.start_gate_wait_op(rank).unwrap()];
+                    let mut rank_ops = vec![gate_wait(&group, rank)];
                     let (p_ptr, r_ptr) = if rank == 0 {
                         (p0_dev.device_ptr(), r0_dev.device_ptr())
                     } else {
@@ -7879,9 +9019,10 @@ mod tests {
                 }
                 group.commit_all_launched(&gate).unwrap();
                 for rank in 0..2 {
-                    group.contexts[rank]
-                        .stream_synchronize(&group.streams[rank])
-                        .unwrap();
+                    activity.rank_completed(
+                        rank,
+                        group.contexts[rank].stream_synchronize(&group.streams[rank]),
+                    );
                 }
                 group.finish_whole_step(gate, true).unwrap();
 
@@ -7933,28 +9074,9 @@ mod tests {
 
     #[test]
     fn prepare_whole_step_active_flight_preserves_addresses_and_flags() {
-        let require_multi_gpu =
-            std::env::var("MAGNITUDE_REQUIRE_MULTI_GPU").as_deref() == Ok("1");
-        let mut group = match CudaCollectiveGroup::new(CudaCollectiveConfig::new(vec![0, 1])) {
-            Ok(g) => g,
-            Err(e) => {
-                if require_multi_gpu {
-                    panic!(
-                        "MAGNITUDE_REQUIRE_MULTI_GPU=1 set, but CudaCollectiveGroup::new failed: {e}"
-                    );
-                }
-                return;
-            }
-        };
-        if !group.supports_whole_step_graph() {
-            if require_multi_gpu {
-                panic!(
-                    "MAGNITUDE_REQUIRE_MULTI_GPU=1 set, but whole-step graph unsupported"
-                );
-            }
-            return;
-        }
-
+        let Some(_guard) = cuda_pair() else { return };
+        let (mut group, activity) = open_pair(CudaCollectiveConfig::new(vec![0, 1]));
+        assert!(group.supports_whole_step_graph());
         let gate = group.prepare_whole_step(2, 256).unwrap();
         let addrs_before = group.whole_step_addrs(0).unwrap();
         // Write a live sentinel into flag[0] to prove a refused second
@@ -7976,6 +9098,20 @@ mod tests {
         assert!(matches!(err, Err(CollectiveError::InvalidFlight)));
         assert_eq!(group.whole_step_addrs(0).unwrap(), addrs_before);
         assert_eq!(flag0.load(std::sync::atomic::Ordering::Acquire), 1);
+
+        // Dispatch both waits against the preserved mapping. Release even a
+        // partial submission before propagating an enqueue error.
+        let waits = [0, 1].map(|rank| gate_wait(&group, rank));
+        let launches = [0, 1].map(|rank| unsafe {
+            // SAFETY: the active gate and its kernel module outlive the waits.
+            waits[rank].launch_on_peer_stream(&group.contexts[rank], &group.streams[rank])
+        });
+        group.commit_all_launched(&gate).unwrap();
+        let completions = [0, 1].map(|rank| group.contexts[rank].stream_synchronize(&group.streams[rank]));
+        for launch in launches {
+            launch.unwrap();
+        }
+        activity.group_completed(completions.into_iter().collect::<Result<(), _>>());
 
         // Active flight finishes cleanly and resets flags.
         group.finish_whole_step(gate, true).unwrap();
@@ -8245,33 +9381,41 @@ mod tests {
 
     #[test]
     fn seismic_argmax_f32_preserves_nan_and_neg_inf() {
-        let require_multi_gpu =
-            std::env::var("MAGNITUDE_REQUIRE_MULTI_GPU").as_deref() == Ok("1");
-        let group = match CudaCollectiveGroup::new(CudaCollectiveConfig::new(vec![0, 1])) {
-            Ok(g) => g,
-            Err(e) => {
-                if require_multi_gpu {
-                    panic!(
-                        "MAGNITUDE_REQUIRE_MULTI_GPU=1 set, but CudaCollectiveGroup::new failed: {e}"
-                    );
-                }
-                return;
-            }
-        };
+        let Some(_guard) = cuda_pair() else { return };
+        let (group, activity) = open_pair(CudaCollectiveConfig::new(vec![0, 1]));
         let to_bytes = |v: &[f32]| -> Vec<u8> {
             v.iter().flat_map(|x| x.to_le_bytes()).collect()
         };
 
-        let cases: &[(&str, Vec<f32>, bool)] = &[
-            ("all_nan", vec![f32::NAN; 17], true),
-            ("partial_nan", vec![1.0, 5.0, f32::NAN, 9.0, 2.0], true),
-            ("all_neg_inf", vec![f32::NEG_INFINITY; 17], false),
+        let width = BLOCK_THREADS as usize;
+        let mut signed_zero = vec![-1.0; width + 1];
+        signed_zero[width - 1] = -0.0;
+        signed_zero[width] = 0.0;
+        // Lane one replaces its first NaN with its second. In the final
+        // tree merge that lane wins over the NaN from the upper half.
+        let winner = f32::from_bits(0xffc0_1234);
+        let mut nan_tree = vec![f32::INFINITY; width * 2 + 2];
+        nan_tree[1] = f32::from_bits(0x7fc0_1111);
+        nan_tree[width / 2] = f32::from_bits(0x7fc0_2222);
+        nan_tree[width + 1] = winner;
+
+        let cases = [
+            ("empty", Vec::new(), f32::NEG_INFINITY, u32::MAX),
+            ("all_nan", vec![f32::NAN; 17], f32::NAN, u32::MAX),
+            ("partial_nan", vec![1.0, 5.0, f32::NAN, 9.0, 2.0], f32::NAN, u32::MAX),
+            ("nan_tree", nan_tree, winner, u32::MAX),
+            ("all_neg_inf", vec![f32::NEG_INFINITY; 17], f32::NEG_INFINITY, 0),
+            ("tied_max", vec![1.0, 7.0, 3.0, 7.0], 7.0, 1),
+            ("signed_zero", signed_zero, -0.0, BLOCK_THREADS - 1),
         ];
-        for (label, logits, expect_nan) in cases {
-            let dev = group.contexts[0].alloc_device(logits.len() * 4).unwrap();
-            group.contexts[0]
-                .upload_sync(dev.device_ptr(), &to_bytes(logits))
-                .unwrap();
+        for (label, logits, expected, expected_index) in cases {
+            // Keep a valid pointer even when the kernel must issue no reads.
+            let dev = group.contexts[0].alloc_device(logits.len().max(1) * 4).unwrap();
+            if !logits.is_empty() {
+                group.contexts[0]
+                    .upload_sync(dev.device_ptr(), &to_bytes(&logits))
+                    .unwrap();
+            }
             let op = group.argmax_op(0, dev.device_ptr(), logits.len()).unwrap();
             // SAFETY: `op` targets `group.contexts[0]` and `dev` + `argmax_stage`
             // outlive `stream_synchronize` below.
@@ -8279,21 +9423,13 @@ mod tests {
                 op.launch_on_peer_stream(&group.contexts[0], &group.streams[0])
                     .unwrap();
             }
-            group.contexts[0]
-                .stream_synchronize(&group.streams[0])
-                .unwrap();
+            activity.rank_completed(0, group.contexts[0].stream_synchronize(&group.streams[0]));
             let (val, idx) = group.read_argmax_f32(0).unwrap();
-            if *expect_nan {
-                assert!(
-                    val.is_nan() && idx == u32::MAX,
-                    "{label}: expected (NaN, u32::MAX), got ({val}, {idx})"
-                );
-            } else {
-                assert!(
-                    val == f32::NEG_INFINITY,
-                    "{label}: expected -inf, got ({val}, {idx})"
-                );
-            }
+            assert_eq!(
+                (val.to_bits(), idx),
+                (expected.to_bits(), expected_index),
+                "{label}: got ({val}, {idx})",
+            );
         }
     }
 
@@ -8305,19 +9441,9 @@ mod tests {
     /// `LossyBf16`.
     #[test]
     fn fused_1cta_all_reduce_delayed_rank_subslot_reuse_and_second_flight() {
-        let require_multi_gpu =
-            std::env::var("MAGNITUDE_REQUIRE_MULTI_GPU").as_deref() == Ok("1");
-        let mut group = match CudaCollectiveGroup::new(CudaCollectiveConfig::new(vec![0, 1])) {
-            Ok(g) => g,
-            Err(e) => {
-                if require_multi_gpu {
-                    panic!(
-                        "MAGNITUDE_REQUIRE_MULTI_GPU=1 set, but CudaCollectiveGroup::new failed: {e}"
-                    );
-                }
-                return;
-            }
-        };
+        let Some(_guard) = cuda_pair() else { return };
+        let (mut group, activity) = open_pair(CudaCollectiveConfig::new(vec![0, 1]));
+        assert!(group.supports_whole_step_graph());
         let to_bytes = |v: &[f32]| -> Vec<u8> {
             v.iter().flat_map(|x| x.to_le_bytes()).collect()
         };
@@ -8361,7 +9487,7 @@ mod tests {
             let mut execs = Vec::with_capacity(2);
             for r in 0..2 {
                 let mut g = PeerGraph::new(&group.contexts[r]).unwrap();
-                let start_op = group.start_gate_wait_op(r).unwrap();
+                let start_op = gate_wait(&group, r);
                 unsafe {
                     start_op.add_to_peer_graph(&mut g).unwrap();
                 }
@@ -8431,7 +9557,7 @@ mod tests {
                 execs[1].launch(&group.streams[1]).unwrap();
 
                 for r in 0..2 {
-                    group.contexts[r].stream_synchronize(&group.streams[r]).unwrap();
+                    activity.rank_completed(r, group.contexts[r].stream_synchronize(&group.streams[r]));
                 }
                 group.finish_whole_step(gate, true).unwrap();
 
@@ -8479,7 +9605,7 @@ mod tests {
 
     #[test]
     fn pipelined_prefill_lifecycle_grow_sync_failure_quarantines_without_replacing() {
-        let mut lc = PipelinedPrefillLifecycle::default();
+        let mut lc = PipelinedPrefillLifecycle::<()>::default();
         assert!(lc.check_grow(true, || Ok(())).unwrap());
         assert!(!lc.is_quarantined());
 
@@ -8514,7 +9640,7 @@ mod tests {
 
     #[test]
     fn pipelined_prefill_lifecycle_drain_failure_preserves_sub_in_use_and_quarantines() {
-        let mut lc = PipelinedPrefillLifecycle::default();
+        let mut lc = PipelinedPrefillLifecycle::<()>::default();
         let streams = [0x100usize, 0x200usize];
         let wrong_streams = [0x100usize, 0x300usize];
 
@@ -8576,7 +9702,7 @@ mod tests {
 
     #[test]
     fn pipelined_prefill_lifecycle_snapshots_wire_precision_per_flight() {
-        let mut lc = PipelinedPrefillLifecycle::default();
+        let mut lc = PipelinedPrefillLifecycle::<()>::default();
         let streams = [0x100usize, 0x200usize];
         let mut group_precision = CollectiveWirePrecision::LossyBf16;
 
@@ -8609,7 +9735,7 @@ mod tests {
 
     #[test]
     fn pipelined_prefill_lifecycle_partial_issue_enters_drain_only_until_drained() {
-        let mut lc = PipelinedPrefillLifecycle::default();
+        let mut lc = PipelinedPrefillLifecycle::<()>::default();
         let streams = [0x100usize, 0x200usize];
 
         // Case 1: partial start (rank 0 issued, rank 1 failed -> commit_start NOT called).
@@ -8851,9 +9977,11 @@ mod tests {
         {
             let mut slots = StreamSubSlotController::new();
             let sub0 = slots.next_sub();
-            let _ = slots.finish_or_drain::<(), _, &str>(
+            let _ = slots.finish_or_drain::<_, &str>(
+                1,
                 sub0,
                 2,
+                CudaExchange::Bulk,
                 Err(CollectiveError::Backend("partial enqueue".into())),
                 |rank| if rank == 0 { Err("drain fail") } else { Ok(()) },
             );
@@ -9651,7 +10779,7 @@ mod tests {
         for is_p2p in [false, true] {
             for ranks in [3usize, 4usize] {
             let elems = 4usize;
-            let payload_bytes = 256 * 1024; // > LOW_LATENCY_THRESHOLD_BYTES (prefill path)
+            let payload_bytes = 256 * 1024; // > DEFAULT_LOW_LATENCY_THRESHOLD_BYTES (prefill path)
             let mut sim = SimState::new(ranks, elems);
             let initial_tables = sim.sub_ptr_tables.clone();
 
@@ -9696,13 +10824,12 @@ mod tests {
             // Enqueue ALL 3 async prefill collectives BEFORE running ANY GPU work!
             // Ping-pong subslots: launch 0 -> sub 0, launch 1 -> sub 1, launch 2 -> sub 0.
             let mut ctrl = StreamSubSlotController::new();
-            let mut sub_used = [false; PING_PONG_SUBSLOTS];
             let mut sub_gen = [0usize; PING_PONG_SUBSLOTS];
             for launch_idx in 0..3 {
                 let sub = ctrl.next_sub();
                 let expected_sub = launch_idx % PING_PONG_SUBSLOTS;
                 assert_eq!(sub, expected_sub);
-                let reusing = sub_used[sub];
+                let reusing = ctrl.pending(sub);
                 if reusing {
                     sub_gen[sub] += 1;
                 }
@@ -9729,8 +10856,7 @@ mod tests {
                     modes[launch_idx],
                 )
                 .unwrap();
-                sub_used[sub] = true;
-                ctrl.advance();
+                let _ticket = ctrl.issued(1, launch_idx as u64 + 1, CudaExchange::Staged);
             }
 
             // While ALL 3 launches are still queued and unexecuted on GPU:
@@ -9993,39 +11119,191 @@ mod tests {
     }
 
     #[test]
-    fn whole_step_drop_policy_retains_on_active_flight_unless_cleanly_quiesced() {
+    fn resolve_cuda_sync_modes_separates_graph_and_stream_modes_and_fails_closed_on_incapable_force() {
+        // Default with hardware BatchMemOp: graphs keep BatchMemOp while
+        // non-graphed staged streams use CudaEvent.
+        assert_eq!(
+            resolve_cuda_sync_modes(None, true).unwrap(),
+            (HostSyncMode::BatchMemOp, HostSyncMode::CudaEvent)
+        );
+        // Default without BatchMemOp capability: both fall back to CudaEvent.
+        assert_eq!(
+            resolve_cuda_sync_modes(None, false).unwrap(),
+            (HostSyncMode::CudaEvent, HostSyncMode::CudaEvent)
+        );
+        // Forced CudaEvent succeeds regardless of BatchMemOp capability.
+        assert_eq!(
+            resolve_cuda_sync_modes(Some(HostSyncMode::CudaEvent), true).unwrap(),
+            (HostSyncMode::CudaEvent, HostSyncMode::CudaEvent)
+        );
+        assert_eq!(
+            resolve_cuda_sync_modes(Some(HostSyncMode::CudaEvent), false).unwrap(),
+            (HostSyncMode::CudaEvent, HostSyncMode::CudaEvent)
+        );
+        // Forced BatchMemOp succeeds ONLY when hardware/local-mapping probe passed,
+        // and fails closed when incapable.
+        assert_eq!(
+            resolve_cuda_sync_modes(Some(HostSyncMode::BatchMemOp), true).unwrap(),
+            (HostSyncMode::BatchMemOp, HostSyncMode::BatchMemOp)
+        );
+        assert!(matches!(
+            resolve_cuda_sync_modes(Some(HostSyncMode::BatchMemOp), false),
+            Err(CollectiveError::Backend(_))
+        ));
+        // Non-CUDA TimelineSemaphore is rejected for CUDA-only groups.
+        assert!(matches!(
+            resolve_cuda_sync_modes(Some(HostSyncMode::TimelineSemaphore), true),
+            Err(CollectiveError::Backend(_))
+        ));
+
+        assert!(should_use_stream_batch_mem_op(HostSyncMode::BatchMemOp, true, true));
+        assert!(!should_use_stream_batch_mem_op(HostSyncMode::CudaEvent, true, true));
+        assert!(!should_use_stream_batch_mem_op(HostSyncMode::BatchMemOp, false, true));
+        assert!(!should_use_stream_batch_mem_op(HostSyncMode::BatchMemOp, true, false));
+
+        assert_eq!(
+            bulk_transport_for(CollectiveTransport::DirectP2p { verified: false }),
+            CollectiveTransport::DirectP2p { verified: false }
+        );
+        assert_eq!(
+            bulk_transport_for(CollectiveTransport::HostStaged {
+                sync: HostSyncMode::BatchMemOp,
+            }),
+            CollectiveTransport::HostStaged {
+                sync: HostSyncMode::CudaEvent,
+            }
+        );
+    }
+
+    #[test]
+    fn settle_rank_events_shares_one_deadline_and_settles_all_ranks_on_error() {
+        // 1. Blocking mode (`None`): zero polls, settles all ranks even after rank 0 error.
+        let mut blocked = Vec::new();
+        let mut state = ();
+        let err = settle_rank_events::<(), &str>(
+            &mut state,
+            3,
+            None,
+            |_, _| Ok(()),
+            |_, _| panic!("blocking wait must never poll"),
+            |_, rank| {
+                blocked.push(rank);
+                match rank {
+                    0 => Err("rank 0 async error"),
+                    2 => Err("rank 2 secondary error"),
+                    _ => Ok(()),
+                }
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err, "rank 0 async error");
+        assert_eq!(blocked, vec![0, 1, 2]);
+
+        // 2. Staged polling completes without blocking when queries return Ready.
+        let mut queries = [0usize; 2];
+        let mut blocked = Vec::new();
+        let res = settle_rank_events::<(), &str>(
+            &mut state,
+            2,
+            Some(std::time::Duration::from_millis(10)),
+            |_, _| Ok(()),
+            |_, rank| {
+                queries[rank] += 1;
+                Ok(queries[rank] >= 2)
+            },
+            |_, rank| {
+                blocked.push(rank);
+                Ok(())
+            },
+        );
+        assert_eq!(res, Ok(()));
+        assert_eq!(queries, [2, 2]);
+        assert!(blocked.is_empty());
+
+        // 3. One shared deadline across all ranks: once rank 0 expires the
+        //    shared budget and blocks, rank 1 falls back immediately after a
+        //    single NOT_READY query instead of spinning a second budget.
+        let mut queries = [0usize; 2];
+        let mut blocked = Vec::new();
+        let res = settle_rank_events::<(), &str>(
+            &mut state,
+            2,
+            Some(std::time::Duration::ZERO),
+            |_, _| Ok(()),
+            |_, rank| {
+                queries[rank] += 1;
+                Ok(false)
+            },
+            |_, rank| {
+                blocked.push(rank);
+                Ok(())
+            },
+        );
+        assert_eq!(res, Ok(()));
+        assert_eq!(queries, [1, 1]);
+        assert_eq!(blocked, vec![0, 1]);
+
+        // 4. Real async query error surfaces immediately without retrying or
+        //    blocking rank 0, while still settling remaining ranks.
+        let mut queries = [0usize; 3];
+        let mut blocked = Vec::new();
+        let err = settle_rank_events::<(), &str>(
+            &mut state,
+            3,
+            Some(std::time::Duration::from_millis(10)),
+            |_, rank| {
+                if rank == 1 {
+                    Err("rank 1 activate failed")
+                } else {
+                    Ok(())
+                }
+            },
+            |_, rank| {
+                queries[rank] += 1;
+                if rank == 0 {
+                    Err("rank 0 illegal address")
+                } else {
+                    Ok(true)
+                }
+            },
+            |_, rank| {
+                blocked.push(rank);
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err, "rank 0 illegal address");
+        assert_eq!(queries, [1, 0, 1]);
+        assert!(blocked.is_empty());
+    }
+
+    #[test]
+    fn whole_step_drop_policy_always_retains_when_active_flight_exists() {
         // 1. Idle & unquarantined -> does not retain.
         let mut ctrl = WholeStepGateController::new();
-        assert!(!ctrl.should_retain_on_drop(false, false, || true));
+        assert!(!ctrl.should_retain_on_drop());
         assert!(!ctrl.is_quarantined());
 
-        // 2. Active flight + gate_parked (start_gate == 0) -> retains without polling streams.
+        // 2. Any active flight runs on caller-owned external compute streams, so
+        //    Drop MUST always retain backings and quarantine without pretending
+        //    internal streams prove external stream quiescence.
         let _gate = ctrl.begin(2).unwrap();
-        let mut quiesce_called = false;
-        assert!(ctrl.should_retain_on_drop(true, false, || {
-            quiesce_called = true;
-            true
-        }));
-        assert!(!quiesce_called);
+        assert!(ctrl.should_retain_on_drop());
         assert!(ctrl.is_quarantined());
 
-        // 3. Active flight + external uploads -> retains.
+        // 3. Cleanly finished flight -> does not retain.
         let mut ctrl2 = WholeStepGateController::new();
-        let _gate2 = ctrl2.begin(2).unwrap();
-        assert!(ctrl2.should_retain_on_drop(false, true, || true));
-        assert!(ctrl2.is_quarantined());
+        let gate2 = ctrl2.begin(2).unwrap();
+        assert_eq!(ctrl2.finish(gate2, true).unwrap(), (2, true));
+        assert!(!ctrl2.should_retain_on_drop());
+        assert!(!ctrl2.is_quarantined());
 
-        // 4. Active flight + gate released + no external uploads + quiesce fails -> retains.
+        // 4. Failed/quarantined finish -> retains even after active_flight clears.
         let mut ctrl3 = WholeStepGateController::new();
-        let _gate3 = ctrl3.begin(2).unwrap();
-        assert!(ctrl3.should_retain_on_drop(false, false, || false));
+        let gate3 = ctrl3.begin(2).unwrap();
+        assert_eq!(ctrl3.finish(gate3, false).unwrap(), (2, false));
+        assert!(ctrl3.should_retain_on_drop());
         assert!(ctrl3.is_quarantined());
-
-        // 5. Active flight + gate released + no external uploads + quiesce succeeds -> clean drop.
-        let mut ctrl4 = WholeStepGateController::new();
-        let _gate4 = ctrl4.begin(2).unwrap();
-        assert!(!ctrl4.should_retain_on_drop(false, false, || true));
-        assert!(!ctrl4.is_quarantined());
     }
 
     #[test]
@@ -10043,7 +11321,7 @@ mod tests {
             Err(CollectiveError::InvalidShape(_))
         ));
 
-        let mut lc = PipelinedPrefillLifecycle::default();
+        let mut lc = PipelinedPrefillLifecycle::<()>::default();
         assert!(lc
             .commit_start(0, 128, CollectiveWirePrecision::ExactF32)
             .is_err());
@@ -10352,17 +11630,16 @@ mod tests {
         }
 
         let mut generation = 0u64;
-        let mut lifecycle = PipelinedPrefillLifecycle::default();
-        let mut slot: Option<FakeStaging> = None;
+        let mut lifecycle: PipelinedPrefillLifecycle<FakeStaging> =
+            PipelinedPrefillLifecycle::default();
         let mut sync_calls = 0usize;
 
         // 1. First allocation bumps generation 0 -> 1.
         let alloc1 = grow_pipelined_prefill_state(
-            slot.as_ref().map(|s| s.stride),
+            lifecycle.staging().map(|s| s.stride),
             1024,
             &mut generation,
             &mut lifecycle,
-            &mut slot,
             |_| {
                 sync_calls += 1;
                 Ok(())
@@ -10372,16 +11649,15 @@ mod tests {
         .unwrap();
         assert!(alloc1);
         assert_eq!(generation, 1);
-        assert_eq!(slot.as_ref().unwrap().gen, 1);
+        assert_eq!(lifecycle.staging().unwrap().gen, 1);
         assert_eq!(sync_calls, 0);
 
         // 2. Request <= existing stride does NOT reallocate and MUST NOT bump generation.
         let alloc2 = grow_pipelined_prefill_state(
-            slot.as_ref().map(|s| s.stride),
+            lifecycle.staging().map(|s| s.stride),
             512,
             &mut generation,
             &mut lifecycle,
-            &mut slot,
             |_| {
                 sync_calls += 1;
                 Ok(())
@@ -10391,19 +11667,23 @@ mod tests {
         .unwrap();
         assert!(!alloc2);
         assert_eq!(generation, 1);
-        assert_eq!(slot.as_ref().unwrap().gen, 1);
+        assert_eq!(lifecycle.staging().unwrap().gen, 1);
         assert_eq!(sync_calls, 0);
 
         // 3. Reallocation bumps generation 1 -> 2, invalidating cache key tuple
         //    `(generation, stride_bytes, flags_ptr, start_gate_ptr)` even if the
         //    allocator returns identical base addresses.
-        let key_before = (slot.as_ref().unwrap().gen, slot.as_ref().unwrap().stride as u64, 0xF000u64, 0xA000u64);
+        let key_before = (
+            lifecycle.staging().unwrap().gen,
+            lifecycle.staging().unwrap().stride as u64,
+            0xF000u64,
+            0xA000u64,
+        );
         let alloc3 = grow_pipelined_prefill_state(
-            slot.as_ref().map(|s| s.stride),
+            lifecycle.staging().map(|s| s.stride),
             4096,
             &mut generation,
             &mut lifecycle,
-            &mut slot,
             |_| {
                 sync_calls += 1;
                 Ok(())
@@ -10414,7 +11694,7 @@ mod tests {
         assert!(alloc3);
         assert_eq!(sync_calls, 1);
         assert_eq!(generation, 2);
-        let st = slot.as_ref().unwrap();
+        let st = lifecycle.staging().unwrap();
         assert_eq!(st.gen, 2);
         assert_eq!(st.addr, 0xDEAD_0000);
         let key_after = (st.gen, st.stride as u64, 0xF000u64, 0xA000u64);
@@ -10422,17 +11702,16 @@ mod tests {
 
         // 4. Sync failure on next growth quarantines lifecycle without dropping old staging or bumping generation.
         let err = grow_pipelined_prefill_state(
-            slot.as_ref().map(|s| s.stride),
+            lifecycle.staging().map(|s| s.stride),
             8192,
             &mut generation,
             &mut lifecycle,
-            &mut slot,
             |_| Err(CollectiveError::Backend("stream sync failed".into())),
             |_, _| unreachable!("failed sync must abort before allocate"),
         );
         assert!(err.is_err());
         assert!(lifecycle.is_quarantined());
-        assert!(slot.is_some());
+        assert!(lifecycle.staging().is_some());
         assert_eq!(generation, 2);
     }
 
@@ -10480,4 +11759,431 @@ mod tests {
             assert_eq!(unsafe { read_atomic_u32(base_ptr, idx) }, 0);
         }
     }
+
+    struct StubSliceEndpoint {
+        info: crate::vulkan::HostStagedParticipantInfo,
+    }
+
+    impl crate::vulkan::HostStagedEndpoint for StubSliceEndpoint {
+        fn info(&self) -> &crate::vulkan::HostStagedParticipantInfo {
+            &self.info
+        }
+
+        fn gather_to_host(
+            &mut self,
+            _slot: usize,
+            _sub: usize,
+            _epoch: u32,
+            _device_buffer: u64,
+            _host_dst: &mut [u8],
+        ) -> Result<(), CollectiveError> {
+            Ok(())
+        }
+
+        fn scatter_from_host(
+            &mut self,
+            _slot: usize,
+            _sub: usize,
+            _epoch: u32,
+            _host_src: &[u8],
+            _device_buffer: u64,
+        ) -> Result<(), CollectiveError> {
+            Ok(())
+        }
+
+        fn drain_slot(&mut self, _slot: usize, _epoch: u32) -> Result<(), CollectiveError> {
+            Ok(())
+        }
+    }
+
+    fn make_2rank_host_staged_group() -> CollectiveGroup {
+        let eps: Vec<Box<dyn crate::vulkan::HostStagedEndpoint>> = (0..2)
+            .map(|r| {
+                Box::new(StubSliceEndpoint {
+                    info: crate::vulkan::HostStagedParticipantInfo {
+                        backend: BackendName::Vulkan,
+                        device_id: format!("vk-sim-{r}"),
+                        uses_timeline_semaphore: true,
+                    },
+                }) as Box<dyn crate::vulkan::HostStagedEndpoint>
+            })
+            .collect();
+        CollectiveGroup::host_staged_cross_backend(HostStagedConfig::new(), eps)
+            .expect("create 2-rank host-staged CollectiveGroup")
+    }
+
+    #[test]
+    fn directed_collective_precision_contract_enforces_deterministic_f32_for_exact() {
+        assert_eq!(
+            CollectivePrecisionPolicy::resolve_for_contract(
+                &PrecisionContract::Exact,
+                false,
+                CollectivePrecisionPolicy::DeterministicF32,
+            )
+            .unwrap(),
+            CollectivePrecisionPolicy::DeterministicF32
+        );
+        assert!(matches!(
+            CollectivePrecisionPolicy::resolve_for_contract(
+                &PrecisionContract::Exact,
+                false,
+                CollectivePrecisionPolicy::LossyBf16,
+            ),
+            Err(CollectiveError::PrecisionContractViolation(_))
+        ));
+        assert!(matches!(
+            CollectivePrecisionPolicy::resolve_for_contract(
+                &PrecisionContract::default_fidelity_margin(),
+                true,
+                CollectivePrecisionPolicy::F32,
+            ),
+            Err(CollectiveError::PrecisionContractViolation(_))
+        ));
+        assert_eq!(
+            CollectivePrecisionPolicy::resolve_for_contract(
+                &PrecisionContract::default_fidelity_margin(),
+                false,
+                CollectivePrecisionPolicy::LossyBf16,
+            )
+            .unwrap()
+            .wire_precision(),
+            CollectiveWirePrecision::LossyBf16
+        );
+
+        // PerObservable containing an Exact observable must enforce DeterministicF32 (never allow F32 / LossyBf16).
+        let mixed_exact = PrecisionContract::try_per_observable(
+            seismic_lang::precision::PrecisionBound::fidelity_margin_default(),
+            [(
+                seismic_lang::precision::ObservableTarget::MutableParam(0),
+                vec![seismic_lang::precision::PrecisionBound::Exact],
+            )],
+        )
+        .unwrap();
+        assert_eq!(
+            CollectivePrecisionPolicy::resolve_for_contract(
+                &mixed_exact,
+                false,
+                CollectivePrecisionPolicy::DeterministicF32,
+            )
+            .unwrap(),
+            CollectivePrecisionPolicy::DeterministicF32
+        );
+        assert!(matches!(
+            CollectivePrecisionPolicy::resolve_for_contract(
+                &mixed_exact,
+                false,
+                CollectivePrecisionPolicy::F32,
+            ),
+            Err(CollectiveError::PrecisionContractViolation(_))
+        ));
+        assert!(matches!(
+            CollectivePrecisionPolicy::resolve_for_contract(
+                &mixed_exact,
+                false,
+                CollectivePrecisionPolicy::LossyBf16,
+            ),
+            Err(CollectiveError::PrecisionContractViolation(_))
+        ));
+
+        // RelativeRms(0.0) is exact -> enforces DeterministicF32.
+        let zero_rms = PrecisionContract::relative_rms(0.0).unwrap();
+        assert!(matches!(
+            CollectivePrecisionPolicy::resolve_for_contract(
+                &zero_rms,
+                false,
+                CollectivePrecisionPolicy::F32,
+            ),
+            Err(CollectiveError::PrecisionContractViolation(_))
+        ));
+
+        // Tight RelativeRms(1e-4) (< BF16_ROUNDING_RMS_F64) forbids LossyBf16 while admitting F32.
+        let tight_rms = PrecisionContract::relative_rms(1.0e-4).unwrap();
+        assert!(matches!(
+            CollectivePrecisionPolicy::resolve_for_contract(
+                &tight_rms,
+                false,
+                CollectivePrecisionPolicy::LossyBf16,
+            ),
+            Err(CollectiveError::PrecisionContractViolation(_))
+        ));
+        assert_eq!(
+            CollectivePrecisionPolicy::resolve_for_contract(
+                &tight_rms,
+                false,
+                CollectivePrecisionPolicy::F32,
+            )
+            .unwrap(),
+            CollectivePrecisionPolicy::F32
+        );
+    }
+
+    #[test]
+    fn directed_collective_slices_allreduce_allgather_reducescatter_and_sendrecv() {
+        let mut group = make_2rank_host_staged_group();
+
+        // 1. AllReduce(Sum) with DeterministicF32 under exact_floor=true preserves exact rank order.
+        let r0: Vec<u8> = [1.0f32, 2.5, -3.25, 0.125]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let r1: Vec<u8> = [0.5f32, -1.5, 4.0, 0.875]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let mut d0 = vec![0u8; 16];
+        let mut d1 = vec![0u8; 16];
+        {
+            let srcs = [r0.as_slice(), r1.as_slice()];
+            let mut dsts = [d0.as_mut_slice(), d1.as_mut_slice()];
+            let mut req = DirectedCollectiveSlicesRequest {
+                op: CollectiveOp::AllReduce(ReduceOp::Sum),
+                ranks: &[RankId(0), RankId(1)],
+                dtype: CollectiveDType::F32,
+                payload_bytes: 16,
+                exact_floor: true,
+                precision: CollectivePrecisionPolicy::DeterministicF32,
+                write_mode: ReduceWriteMode::OverwriteDst,
+                src_slices: &srcs,
+                dst_slices: &mut dsts,
+            };
+            group
+                .execute_directed_collective_slices(&mut req)
+                .expect("exact DeterministicF32 AllReduce must succeed");
+        }
+        let expected_sum: Vec<f32> = vec![1.5, 1.0, 0.75, 1.0];
+        for dst in [&d0, &d1] {
+            let got: Vec<f32> = dst
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                .collect();
+            assert_eq!(got, expected_sum);
+        }
+
+        // 2. Reject LossyBf16 under exact_floor=true fail-closed.
+        {
+            let srcs = [r0.as_slice(), r1.as_slice()];
+            let mut dsts = [d0.as_mut_slice(), d1.as_mut_slice()];
+            let mut req = DirectedCollectiveSlicesRequest {
+                op: CollectiveOp::AllReduce(ReduceOp::Sum),
+                ranks: &[RankId(0), RankId(1)],
+                dtype: CollectiveDType::F32,
+                payload_bytes: 16,
+                exact_floor: true,
+                precision: CollectivePrecisionPolicy::LossyBf16,
+                write_mode: ReduceWriteMode::OverwriteDst,
+                src_slices: &srcs,
+                dst_slices: &mut dsts,
+            };
+            assert!(matches!(
+                group.execute_directed_collective_slices(&mut req),
+                Err(CollectiveError::PrecisionContractViolation(_))
+            ));
+        }
+
+        // 3. AllGather concatenates rank shards in exact rank order.
+        let mut g0 = vec![0u8; 32];
+        let mut g1 = vec![0u8; 32];
+        {
+            let srcs = [r0.as_slice(), r1.as_slice()];
+            let mut dsts = [g0.as_mut_slice(), g1.as_mut_slice()];
+            let mut req = DirectedCollectiveSlicesRequest {
+                op: CollectiveOp::AllGather,
+                ranks: &[RankId(0), RankId(1)],
+                dtype: CollectiveDType::F32,
+                payload_bytes: 16,
+                exact_floor: true,
+                precision: CollectivePrecisionPolicy::DeterministicF32,
+                write_mode: ReduceWriteMode::OverwriteDst,
+                src_slices: &srcs,
+                dst_slices: &mut dsts,
+            };
+            group
+                .execute_directed_collective_slices(&mut req)
+                .expect("AllGather must succeed");
+        }
+        assert_eq!(&g0[..16], r0.as_slice());
+        assert_eq!(&g0[16..], r1.as_slice());
+        assert_eq!(g0, g1);
+
+        // 4. ReduceScatter(Sum) scatters reduced halves to ranks 0 and 1.
+        let mut rs0 = vec![0u8; 8];
+        let mut rs1 = vec![0u8; 8];
+        {
+            let srcs = [r0.as_slice(), r1.as_slice()];
+            let mut dsts = [rs0.as_mut_slice(), rs1.as_mut_slice()];
+            let mut req = DirectedCollectiveSlicesRequest {
+                op: CollectiveOp::ReduceScatter(ReduceOp::Sum),
+                ranks: &[RankId(0), RankId(1)],
+                dtype: CollectiveDType::F32,
+                payload_bytes: 16,
+                exact_floor: true,
+                precision: CollectivePrecisionPolicy::DeterministicF32,
+                write_mode: ReduceWriteMode::OverwriteDst,
+                src_slices: &srcs,
+                dst_slices: &mut dsts,
+            };
+            group
+                .execute_directed_collective_slices(&mut req)
+                .expect("ReduceScatter must succeed");
+        }
+        let rs0_vals: Vec<f32> = rs0
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        let rs1_vals: Vec<f32> = rs1
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(rs0_vals, vec![1.5, 1.0]);
+        assert_eq!(rs1_vals, vec![0.75, 1.0]);
+
+        // 5. Directed SendRecv copies rank 1 -> rank 0 without fallback; single-rank fails closed.
+        let mut sr_dst = vec![0u8; 16];
+        {
+            let srcs = [r1.as_slice()];
+            let mut dsts = [sr_dst.as_mut_slice()];
+            let mut req = DirectedCollectiveSlicesRequest {
+                op: CollectiveOp::SendRecv,
+                ranks: &[RankId(1), RankId(0)],
+                dtype: CollectiveDType::F32,
+                payload_bytes: 16,
+                exact_floor: true,
+                precision: CollectivePrecisionPolicy::DeterministicF32,
+                write_mode: ReduceWriteMode::OverwriteDst,
+                src_slices: &srcs,
+                dst_slices: &mut dsts,
+            };
+            group
+                .execute_directed_collective_slices(&mut req)
+                .expect("SendRecv must succeed");
+        }
+        assert_eq!(sr_dst, r1);
+
+        let mut local = CollectiveGroup::local();
+        let srcs = [r0.as_slice()];
+        {
+            let mut dsts = [sr_dst.as_mut_slice()];
+            let mut bad_sr = DirectedCollectiveSlicesRequest {
+                op: CollectiveOp::SendRecv,
+                ranks: &[RankId(0), RankId(1)],
+                dtype: CollectiveDType::F32,
+                payload_bytes: 16,
+                exact_floor: true,
+                precision: CollectivePrecisionPolicy::DeterministicF32,
+                write_mode: ReduceWriteMode::OverwriteDst,
+                src_slices: &srcs,
+                dst_slices: &mut dsts,
+            };
+            assert!(matches!(
+                local.execute_directed_collective_slices(&mut bad_sr),
+                Err(CollectiveError::RankCountMismatch {
+                    expected: 2,
+                    actual: 1
+                })
+            ));
+        }
+
+        // Out-of-bounds rank in AllReduce must be rejected.
+        {
+            let mut dsts = [sr_dst.as_mut_slice()];
+            let mut out_of_bounds_ar = DirectedCollectiveSlicesRequest {
+                op: CollectiveOp::AllReduce(ReduceOp::Sum),
+                ranks: &[RankId(7)],
+                dtype: CollectiveDType::F32,
+                payload_bytes: 16,
+                exact_floor: true,
+                precision: CollectivePrecisionPolicy::DeterministicF32,
+                write_mode: ReduceWriteMode::OverwriteDst,
+                src_slices: &srcs,
+                dst_slices: &mut dsts,
+            };
+            assert!(matches!(
+                local.execute_directed_collective_slices(&mut out_of_bounds_ar),
+                Err(CollectiveError::InvalidShape(_))
+            ));
+        }
+
+        // P == 1 Local stream collectives must reject rounded write modes.
+        let stream = std::ptr::null_mut();
+        for mode in [
+            ReduceWriteMode::AddResidual,
+            ReduceWriteMode::AddResidualRounded(ReduceRounding::Bf16),
+            ReduceWriteMode::OverwriteDstRounded(ReduceRounding::Bf16),
+        ] {
+            let err = unsafe {
+                local.all_reduce_on_streams_with_mode(
+                    CollectiveDType::F32,
+                    16,
+                    &[0x1000],
+                    &[0x1000],
+                    &[stream],
+                    mode,
+                )
+            };
+            assert!(err.is_err(), "Local stream collective must reject {mode:?}");
+        }
+    }
+
+    #[test]
+    fn pipelined_prefill_mode_enforces_stream_vs_whole_step_exclusivity() {
+        let mut lc = PipelinedPrefillLifecycle::<()>::default();
+        let streams = [0x100usize, 0x200usize];
+        let flags = PipelinedFlightFlags {
+            num_barriers: 4,
+            num_chunks: 2,
+        };
+
+        // WholeStep mode forbids stream start, stream drain, grow, and nested WholeStep.
+        lc.begin_whole_step(flags).unwrap();
+        assert_eq!(lc.active_whole_step(), Some(flags));
+        assert!(lc.prepare_start(0, streams).is_err());
+        assert!(lc.check_grow(true, || Ok(())).is_err());
+        assert!(lc.complete_drain(Ok(())).is_err());
+        assert!(lc.begin_whole_step(flags).is_err());
+
+        // Clean finish returns to Idle so Stream mode can start.
+        assert!(lc.finish_whole_step(true));
+        assert!(lc.is_idle());
+        assert!(!lc.prepare_start(0, streams).unwrap());
+        // Stream mode forbids WholeStep.
+        assert!(lc.begin_whole_step(flags).is_err());
+        lc.commit_start(0, 128, CollectiveWirePrecision::ExactF32)
+            .unwrap();
+        lc.complete_drain(Ok(())).unwrap();
+        assert!(lc.is_idle());
+
+        // Unclean WholeStep finish permanently quarantines.
+        lc.begin_whole_step(flags).unwrap();
+        assert!(lc.finish_whole_step(false));
+        assert!(lc.is_quarantined());
+        assert!(matches!(
+            lc.begin_whole_step(flags),
+            Err(CollectiveError::SlotQuarantined { .. })
+        ));
+    }
+}
+
+fn round_f32_slice_via_bf16(src: &[u8]) -> Vec<u8> {
+    let mut out = vec![0u8; src.len()];
+    apply_reduce_write_mode(
+        CollectiveDType::F32,
+        src,
+        &mut out,
+        ReduceWriteMode::OverwriteDstRounded(ReduceRounding::Bf16),
+    );
+    out
+}
+
+fn reduce_extrema_rank_order(
+    dtype: CollectiveDType,
+    op: ReduceOp,
+    inputs: &[&[u8]],
+    out: &mut [u8],
+) {
+    let fold = match op {
+        ReduceOp::Max => OrderedFold::Maximum,
+        ReduceOp::Min => OrderedFold::Minimum,
+        _ => unreachable!("extrema require Max or Min"),
+    };
+    dtype.reduce(fold, inputs, out);
 }

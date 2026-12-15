@@ -3,38 +3,38 @@
 //! ignored in an ordinary run, and run by the one test here in a setup run of
 //! this executable.
 
-use seismic::{BackendName, NativeSpecialization};
-use seismic_native_tests::split_sum;
+use seismic::{BackendName, Element, PrecisionContract};
+use seismic_native_tests::owner_publish;
 
 mod setup_run {
     use super::*;
-
-    fn configuration(n: u64, parts: u64) -> NativeSpecialization {
-        NativeSpecialization::new().with_static("N", n).with_param("PARTS", parts).with_param("WIDTH", 32)
-    }
 
     /// Forms two requests its declarations take, then would work on its
     /// devices: a setup run ends it before that.
     #[test]
     #[ignore = "a case of a setup run (`a_setup_run_reads_each_setup_without_a_device`)"]
     fn adopted() {
-        let devices = seismic_native_tests::setup(&[BackendName::Cpu, BackendName::Metal], |setup| {
-            for parts in [1, 2] {
-                setup.admit(
-                    format_args!("split_sum PARTS {parts}"),
-                    split_sum::native_admission(setup.backend(), &configuration(2, parts)),
-                );
-            }
-        });
+        let devices =
+            seismic_native_tests::setup(&[BackendName::Cpu, BackendName::Metal], |setup| {
+                for e in [Element::f32(), Element::f16()] {
+                    setup.admit::<owner_publish::Entry>(&owner_publish::Spec {
+                        e,
+                        precision: PrecisionContract::Exact,
+                    });
+                }
+            });
         panic!("its device work ran on {} devices", devices.len());
     }
 
-    /// Forms a request the `where` condition refuses at N = 2.
+    /// Forms a specialization violating the declared floating-point bound.
     #[test]
     #[ignore = "a case of a setup run (`a_setup_run_reads_each_setup_without_a_device`)"]
     fn refused() {
         seismic_native_tests::setup(&[BackendName::Cpu], |setup| {
-            setup.admit("split_sum PARTS 4", split_sum::native_admission(setup.backend(), &configuration(2, 4)));
+            setup.admit::<owner_publish::Entry>(&owner_publish::Spec {
+                e: Element::i32(),
+                precision: PrecisionContract::Exact,
+            });
         });
         panic!("its device work ran");
     }
@@ -57,7 +57,11 @@ mod setup_run {
 fn a_setup_run_reads_each_setup_without_a_device() {
     let run = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--include-ignored", "--exact", "--test-threads", "1"])
-        .args(["setup_run::adopted", "setup_run::refused", "setup_run::unadopted"])
+        .args([
+            "setup_run::adopted",
+            "setup_run::refused",
+            "setup_run::unadopted",
+        ])
         .env("SEISMIC_TEST_SETUP", "1")
         .env("SEISMIC_TEST_BACKEND", "cpu")
         .output()
@@ -70,15 +74,26 @@ fn a_setup_run_reads_each_setup_without_a_device() {
             .split(&format!("---- setup_run::{case} stdout ----"))
             .nth(1)
             .unwrap_or_else(|| panic!("{case} has no captured output:\n{stdout}{stderr}"));
-        section.lines().skip_while(|line| !line.contains("panicked at")).nth(1).unwrap_or("").to_owned()
+        section
+            .lines()
+            .skip_while(|line| !line.contains("panicked at"))
+            .nth(1)
+            .unwrap_or("")
+            .to_owned()
     };
     assert_eq!(
         ended("adopted"),
-        format!("{} 2 requests admitted on [Cpu]", seismic::testing::SETUP_CHECKED)
+        format!(
+            "{} 2 requests admitted on [Cpu]",
+            seismic::testing::SETUP_CHECKED
+        )
     );
-    assert_eq!(
-        ended("refused"),
-        "split_sum PARTS 4 on Cpu: preparation refuses it: `split_sum`: configuration violates the native `where` condition"
+    let refused = ended("refused");
+    assert!(
+        refused.starts_with("owner_publish on Cpu: preparation refuses it: ")
+            && refused.contains("i32")
+            && refused.contains("Float"),
+        "{refused}"
     );
     assert_eq!(
         ended("unadopted"),
@@ -87,5 +102,8 @@ fn a_setup_run_reads_each_setup_without_a_device() {
             seismic::testing::SETUP_UNCHECKED
         )
     );
-    assert!(!stdout.contains("device work ran"), "a setup run ran a case's device work");
+    assert!(
+        !stdout.contains("device work ran"),
+        "a setup run ran a case's device work"
+    );
 }

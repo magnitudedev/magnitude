@@ -1,7 +1,11 @@
-use seismic_runtime::api::kernel::WorkflowDraftAny;
+use seismic_runtime::execution::ComposedStepGraph;
 
-fn submit_without_admission(draft: WorkflowDraftAny) {
-    let _ = draft.submit();
+// Negative control (H2/admission): an unadmitted `ComposedStepGraph` cannot
+// bypass admission to execute directly (execution requires an `AdmittedStep`).
+fn execute_without_admission(graph: ComposedStepGraph) {
+    let _ = graph.execute();
 }
 
-fn main() {}
+fn main() {
+    let _ = execute_without_admission;
+}

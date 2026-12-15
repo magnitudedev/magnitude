@@ -1,9 +1,7 @@
 //! Host timelines: a monotonic value one device's native work and the host
 //! both advance and wait on.
 //!
-//! A sealed graph carries timeline nodes between its kernel nodes
-//! (`NativeGraphDraft::wait_timeline`, `signal_timeline`) and each run binds
-//! every node to a timeline and a value:
+//! Each run binds a wait or signal to a timeline and a value.
 //!
 //! - **wait** (the host gate): the device runs nothing after the node until
 //!   the timeline reaches the value, which the host sets
@@ -49,7 +47,7 @@
 use crate::api::device::DeviceInner;
 use crate::api::TensorError;
 use crate::backends::OpenedKind;
-use seismic_compiler::errors::ExecutionError;
+use seismic_native_target::errors::ExecutionError;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::marker::PhantomData;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -127,14 +125,12 @@ impl TimelineRole for Gate {}
 impl TimelineRole for Reached {}
 impl TimelineRole for Parks {}
 
-/// A role whose nodes each run binds at a value of the host's
-/// (`NativeGraphBindings::set_timeline`).
+/// A role whose timeline value the host selects for each run.
 pub trait ValuedRole: TimelineRole {}
 impl ValuedRole for Gate {}
 impl ValuedRole for Reached {}
 
-/// A kind of timeline node a graph places (`NativeGraphDraft::timeline`),
-/// and the role of the timeline each run binds it to.
+/// A timeline operation and the role of the timeline it can bind.
 pub trait TimelineNodeKind: sealed::Sealed + Copy {
     const NODE: TimelineNode;
     type Role: TimelineRole;
@@ -199,6 +195,12 @@ impl<R: TimelineRole> TimelineHost<R> {
 }
 
 impl TimelineHost<Gate> {
+    /// A wait retains the timeline, never the host's authority to open it.
+    pub fn wait_at(&self, value: u64) -> TimelineOperation {
+        self.inner.await_at(value);
+        TimelineOperation { timeline: self.inner.clone(), action: TimelineAction::Wait, value }
+    }
+
     /// Raise the gate to `value`, after every host write before it; a value
     /// it has reached already changes nothing. Any thread may signal at any
     /// time.
@@ -231,6 +233,11 @@ impl TimelineHost<Gate> {
 }
 
 impl TimelineHost<Reached> {
+    /// Publish only after the preceding commands have completed successfully.
+    pub fn record_at(&self, value: u64) -> TimelineOperation {
+        TimelineOperation { timeline: self.inner.clone(), action: TimelineAction::Signal, value }
+    }
+
     /// Whether the device has raised the timeline to `value`; the device's
     /// loss where it cannot say.
     pub fn reached(&self, value: u64) -> Result<bool, ExecutionError> {
@@ -277,9 +284,9 @@ impl TimelineHost<Reached> {
 }
 
 impl TimelineHost<Parks> {
-    /// Whether the device reached the park or publication that took `value`
-    /// (`NativeGraphOutputs::park`), every write before it visible to the
-    /// host. A park's call waits there unless the host answered it
+    /// Whether the device reached the park or publication at `value` and
+    /// made all preceding writes visible to the host. A park's call waits
+    /// there unless the host answered it
     /// ([`Self::answered`]), which may come first. The device's loss where
     /// it cannot say.
     pub fn reached(&self, value: u64) -> Result<bool, ExecutionError> {
@@ -361,7 +368,7 @@ pub(crate) enum TimelineKind {
     Cpu(CpuTimeline),
     #[cfg(target_os = "macos")]
     Metal(TimelineSides<seismic_metal::SharedEvent>),
-    Cuda(TimelineSides<seismic_cuda::direct::HostWord>),
+    Cuda(TimelineSides<Arc<seismic_cuda::direct::HostWord>>),
     #[cfg(not(target_os = "macos"))]
     Vulkan(VulkanTimeline),
 }
@@ -432,10 +439,10 @@ impl TimelineInner {
                 gate: seismic_metal::SharedEvent::new(opened.service()).map_err(TensorError::Execution)?,
             }),
             OpenedKind::Cuda(opened) => TimelineKind::Cuda(TimelineSides {
-                reached: seismic_cuda::direct::HostWord::new(opened.service())
-                    .map_err(TensorError::Execution)?,
-                gate: seismic_cuda::direct::HostWord::new(opened.service())
-                    .map_err(TensorError::Execution)?,
+                reached: Arc::new(seismic_cuda::direct::HostWord::new(opened.service())
+                    .map_err(TensorError::Execution)?),
+                gate: Arc::new(seismic_cuda::direct::HostWord::new(opened.service())
+                    .map_err(TensorError::Execution)?),
             }),
             #[cfg(not(target_os = "macos"))]
             OpenedKind::Vulkan(opened) => TimelineKind::Vulkan(TimelineSides {
@@ -520,10 +527,8 @@ impl TimelineInner {
         }
     }
 
-    /// The value a park queued now takes (`NativeGraphBindings::set_park`),
-    /// each park two: the device signals it and waits for the next, the
-    /// host's answer. Runs are queued in the order the device runs them, so
-    /// it reaches the values in order.
+    /// Reserve two consecutive values in submission order. The device
+    /// signals the first and waits for the host to answer with the second.
     pub(crate) fn next_park(&self) -> u64 {
         self.parks.fetch_add(2, Ordering::Relaxed)
     }
@@ -733,10 +738,8 @@ pub enum TimelineNode {
     /// raises it to `v + 1` once its answer is written; the work after
     /// waits for `v + 1`.
     Park,
-    /// A publication of the call before it (the node enqueued last), whose
-    /// writes the host reads while the device goes on: bound as a park
-    /// (`NativeGraphBindings::set_park`), it takes the timeline's next park
-    /// value `v` when the run is queued and encodes a launch of that call.
+    /// Publish the preceding call's writes to the host while the device
+    /// continues. Queuing the run reserves the next park value `v`.
     /// Where the backend's devices make their writes visible to the host
     /// while work runs (`BackendName::parks_in_kernels`) it does nothing.
     /// Elsewhere it is a submission boundary: the timeline reaches `v` once
@@ -756,10 +759,77 @@ pub(crate) enum TimelineAction {
 
 /// A timeline node's operation bound to its timeline and value for one run.
 #[derive(Clone)]
-pub(crate) struct TimelineOperation {
-    pub(crate) action: TimelineAction,
-    pub(crate) timeline: Arc<TimelineInner>,
-    pub(crate) value: u64,
+pub struct TimelineOperation {
+    action: TimelineAction,
+    timeline: Arc<TimelineInner>,
+    value: u64,
+}
+
+impl TimelineOperation {
+    pub(crate) fn action(&self) -> TimelineAction {
+        self.action
+    }
+
+    pub(crate) fn belongs_to(&self, device: &Arc<DeviceInner>) -> bool {
+        Arc::ptr_eq(self.timeline.device(), device)
+    }
+
+    pub(crate) fn same_timeline(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.timeline, &other.timeline)
+    }
+
+    /// The device and role have been checked during step preparation.
+    pub(crate) fn cuda_word(&self) -> (&Arc<seismic_cuda::direct::HostWord>, u32) {
+        let TimelineKind::Cuda(sides) = self.timeline.kind() else {
+            unreachable!("CUDA graph timeline must belong to its device")
+        };
+        let word = match self.action {
+            TimelineAction::Wait => &sides.gate,
+            TimelineAction::Signal => &sides.reached,
+        };
+        (word, self.value as u32)
+    }
+
+    /// A teardown release is not a successful gate. Preserve the host
+    /// boundary whenever release could still authorize a dependent command.
+    pub(crate) fn graph_ready(&self) -> bool {
+        match self.action {
+            TimelineAction::Wait => self.timeline.signalled()
+                .is_ok_and(|value| self.timeline.covers(value, self.value)),
+            TimelineAction::Signal => matches!(self.timeline.reached(self.value), Ok(false)),
+        }
+    }
+
+    /// Run at a retired submission boundary, outside device queue order.
+    /// A released gate wakes a waiter but never authorizes subsequent work.
+    pub(crate) fn execute(&self, cancelled: Option<&dyn Fn() -> bool>) -> Result<bool, ExecutionError> {
+        if cancelled.is_some_and(|check| check()) {
+            return Ok(false);
+        }
+        match self.action {
+            TimelineAction::Signal => self.timeline.reach(self.value)?,
+            TimelineAction::Wait => {
+                if let (TimelineKind::Cpu(cpu), None) = (self.timeline.kind(), cancelled) {
+                    cpu.wait_unbounded(self.value);
+                } else {
+                    // Timed waits make cancellation and refused releases
+                    // observable even on backends without a host wake hook.
+                    while !self.timeline.wait_gated(self.value, Duration::from_millis(5))? {
+                        if let Some(error) = self.timeline.released_unsignalled(self.value) {
+                            return Err(error);
+                        }
+                        if cancelled.is_some_and(|check| check()) {
+                            return Ok(false);
+                        }
+                    }
+                }
+                if let Some(error) = self.timeline.released_unsignalled(self.value) {
+                    return Err(error);
+                }
+            }
+        }
+        Ok(true)
+    }
 }
 
 #[cfg(test)]

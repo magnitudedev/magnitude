@@ -7,14 +7,14 @@ publish = false
 
 [dependencies]
 seismic = { workspace = true, features = ["fixtures"] }
+seismic-lang.workspace = true
 
 [dev-dependencies]
-seismic-lang.workspace = true
-seismic-native-library.workspace = true
+seismic-cuda.workspace = true
+seismic-runtime.workspace = true
 
 [build-dependencies]
 seismic-build.workspace = true
-seismic-native-library.workspace = true
 
 [lints]
 workspace = true

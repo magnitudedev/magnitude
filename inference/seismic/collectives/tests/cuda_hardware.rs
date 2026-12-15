@@ -7,27 +7,18 @@
 use seismic_collectives::{
     bf16_bits_to_f32, f32_to_bf16_bits_rn, f32_to_f16_bits_rn, measure_links,
     reference_allreduce_sum, CollectiveDType, CollectiveGroup, CollectiveWirePrecision,
-    CudaCollectiveConfig, HostSyncMode, LinkParticipant, MeasureLinksOptions, ReduceRounding,
-    ReduceWriteMode, StreamCollectiveTicket,
+    CudaCollectiveConfig, CudaCollectiveGroup, HostSyncMode, LinkParticipant, MeasureLinksOptions, ReduceRounding,
+    ReduceWriteMode,
 };
-use seismic_measure::HeldStore;
+use seismic_measure::{links::CudaExchange, HeldStore};
 use seismic_topology::{
     BackendName, Identity, InterconnectKind, PhysicalIdentity, StoreKind,
 };
-use std::sync::{Mutex, MutexGuard};
-
-fn gpu_lock() -> MutexGuard<'static, ()> {
-    static LOCK: Mutex<()> = Mutex::new(());
-    LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-fn cuda_gpu_count() -> u32 {
-    let count = seismic_cuda::device_count().unwrap_or(0);
-    if count >= 2 {
-        seismic_lang::registry::test_device_reached("2-GPU CUDA collectives hardware test");
-    }
-    count
-}
+#[path = "support/link_evidence.rs"]
+mod link_evidence;
+#[path = "support/peers.rs"]
+mod peers;
+use peers::{cuda_pair, open_pair, PeerActivity};
 
 fn fill_pattern(dtype: CollectiveDType, count: usize, rank: usize) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(count * dtype.element_bytes());
@@ -46,10 +37,7 @@ fn fill_pattern(dtype: CollectiveDType, count: usize, rank: usize) -> Vec<u8> {
 
 #[test]
 fn topology_discovers_pairwise_gpu_transfer_paths() {
-    if cuda_gpu_count() < 2 {
-        eprintln!("skipping: requires >= 2 CUDA GPUs");
-        return;
-    }
+    let Some(_guard) = cuda_pair() else { return };
 
     let mut diagnostics = Vec::new();
     let cuda_reports: Vec<_> = seismic_cuda::topology::describe(&mut diagnostics)
@@ -122,20 +110,26 @@ fn topology_discovers_pairwise_gpu_transfer_paths() {
 
 #[test]
 fn allreduce_bit_exact_across_decode_prefill_and_event_fallback() {
-    let _guard = gpu_lock();
-    if cuda_gpu_count() < 2 {
-        eprintln!("skipping: requires >= 2 CUDA GPUs");
-        return;
-    }
+    let Some(_guard) = cuda_pair() else { return };
 
     let d = 5120usize;
     let row_counts = [1usize, 4, 8, 512, 2048];
 
-    for force_sync in [None, Some(HostSyncMode::CudaEvent)] {
+    let mut batch_capable = false;
+    for force_sync in [
+        None,
+        Some(HostSyncMode::BatchMemOp),
+        Some(HostSyncMode::CudaEvent),
+    ] {
+        if force_sync == Some(HostSyncMode::BatchMemOp) && !batch_capable {
+            continue;
+        }
         let mut cfg = CudaCollectiveConfig::new(vec![0, 1]);
         cfg.force_sync_mode = force_sync;
-        let mut group = CollectiveGroup::cuda(cfg).expect("create 2-GPU CollectiveGroup");
-        let cuda = group.as_cuda_mut().unwrap();
+        let (mut cuda, activity) = open_pair(cfg);
+        if force_sync.is_none() {
+            batch_capable = cuda.supports_whole_step_graph();
+        }
 
         for dtype in [CollectiveDType::Bf16, CollectiveDType::F16, CollectiveDType::F32] {
             for &m in &row_counts {
@@ -153,7 +147,7 @@ fn allreduce_bit_exact_across_decode_prefill_and_event_fallback() {
                 let flight = cuda
                     .all_reduce_sum(dtype, count, &[b0.device_ptr(), b1.device_ptr()])
                     .unwrap();
-                cuda.drain(flight).unwrap();
+                activity.group_completed(cuda.drain(flight));
 
                 let mut out0 = vec![0u8; payload_bytes];
                 let mut out1 = vec![0u8; payload_bytes];
@@ -175,11 +169,7 @@ fn allreduce_bit_exact_across_decode_prefill_and_event_fallback() {
 
 #[test]
 fn graph_replay_1000_steps_epoch_rollover_and_cancel_safety() {
-    let _guard = gpu_lock();
-    if cuda_gpu_count() < 2 {
-        eprintln!("skipping: requires >= 2 CUDA GPUs");
-        return;
-    }
+    let Some(_guard) = cuda_pair() else { return };
 
     let count = 5120usize; // M=1, D=5120 BF16 (10 KB)
     let dtype = CollectiveDType::Bf16;
@@ -188,8 +178,7 @@ fn graph_replay_1000_steps_epoch_rollover_and_cancel_safety() {
     // Start right near u32::MAX - 2 to verify cyclic u32 epoch rollover on real hardware!
     let mut cfg = CudaCollectiveConfig::new(vec![0, 1]);
     cfg.initial_epoch = u32::MAX - 2;
-    let mut group = CollectiveGroup::cuda(cfg).expect("create 2-GPU CollectiveGroup");
-    let cuda = group.as_cuda_mut().unwrap();
+    let (mut cuda, activity) = open_pair(cfg);
 
     // 1. Test partial staged submission + cancel leaves slot cleanly reusable.
     {
@@ -209,13 +198,13 @@ fn graph_replay_1000_steps_epoch_rollover_and_cancel_safety() {
 
     // First verify single-replay bit-exactness across the u32::MAX -> 0 boundary.
     let graph = cuda
-        .build_decode_graph(dtype, count, &[b0.device_ptr(), b1.device_ptr()], 1)
+        .build_low_latency_graph(dtype, count, &[b0.device_ptr(), b1.device_ptr()], 1)
         .unwrap();
     for step in 0..8 {
         cuda.context(0).upload_sync(b0.device_ptr(), &h0).unwrap();
         cuda.context(1).upload_sync(b1.device_ptr(), &h1).unwrap();
-        let flight = cuda.launch_decode_graph(&graph).unwrap();
-        cuda.drain(flight).unwrap();
+        let flight = cuda.launch_low_latency_graph(&graph).unwrap();
+        activity.group_completed(cuda.drain(flight));
 
         let mut out0 = vec![0u8; payload_bytes];
         let mut out1 = vec![0u8; payload_bytes];
@@ -230,18 +219,40 @@ fn graph_replay_1000_steps_epoch_rollover_and_cancel_safety() {
     cuda.context(0).upload_sync(b0.device_ptr(), &zeros).unwrap();
     cuda.context(1).upload_sync(b1.device_ptr(), &zeros).unwrap();
     for _ in 0..1000 {
-        let _ = cuda.launch_decode_graph(&graph).unwrap();
+        let _ = cuda.launch_low_latency_graph(&graph).unwrap();
     }
-    cuda.drain_all().unwrap();
+    activity.group_completed(cuda.drain_all());
+}
+
+#[test]
+fn whole_step_calibration_replays_each_write_mode_and_retires_the_gate() {
+    let Some(_guard) = cuda_pair() else { return };
+    use seismic_collectives::links::measure_whole_step;
+    use ReduceWriteMode::*;
+    let (mut group, activity) = open_pair(CudaCollectiveConfig::new(vec![0, 1]));
+    let sequence = [
+        (5120 * 4, OverwriteDst),
+        (5120 * 4, AddResidual),
+        (20480 * 4, OverwriteDstRounded(ReduceRounding::Bf16)),
+        (20480 * 4, AddResidualRounded(ReduceRounding::F16)),
+        (13 * 4, OverwriteDstRounded(ReduceRounding::F16)),
+        (13 * 4, AddResidualRounded(ReduceRounding::Bf16)),
+    ];
+    group.set_wire_precision(CollectiveWirePrecision::LossyBf16);
+    assert!(measure_whole_step(&mut group, &sequence).unwrap().is_none());
+    group.set_wire_precision(CollectiveWirePrecision::ExactF32);
+    let measured = measure_whole_step(&mut group, &sequence)
+        .map(|m| m.expect("requires graph-capable CUDA pair and probe backing"));
+    let (p2p, times) = activity.group_completed(measured);
+    assert_eq!(p2p, group.whole_step_uses_p2p());
+    assert!(times.iter().all(|&s| s.is_finite() && s > 0.0));
+    let gate = group.prepare_whole_step(sequence.len(), 20480 * 4).unwrap();
+    group.finish_whole_step(gate, true).unwrap();
 }
 
 #[test]
 fn measure_links_resolves_curve_and_persists() {
-    let _guard = gpu_lock();
-    if cuda_gpu_count() < 2 {
-        eprintln!("skipping: requires >= 2 CUDA GPUs");
-        return;
-    }
+    let Some(_guard) = cuda_pair() else { return };
 
     let d0 = seismic_cuda::describe(0).unwrap();
     let d1 = seismic_cuda::describe(1).unwrap();
@@ -266,16 +277,22 @@ fn measure_links_resolves_curve_and_persists() {
         },
     ];
 
-    let store = HeldStore::default();
+    let store = link_evidence::Evidence::default();
     let options = MeasureLinksOptions::default();
-    let links = measure_links(
-        &participants,
-        InterconnectKind::HostStaged,
-        &store,
-        &options,
-    )
-    .expect("measure_links succeeds");
-
+    let (cuda, activity) = open_pair(CudaCollectiveConfig::new(vec![0, 1]));
+    let (mut cuda, links) = activity.group_completed(
+        seismic_collectives::links::measure_opened_links(
+            cuda,
+            vec![id0.clone(), id1.clone()],
+            InterconnectKind::HostStaged,
+            &store,
+            &options,
+        ),
+    );
+    // Cold calibration uses both DMA slots. Serving must be able to reserve
+    // its own backing on that same communicator after the final probe wait.
+    cuda.reserve_opening_bulk(2 << 20).expect("reserve after calibration");
+    assert!(links.group(&[id1.clone(), id0.clone()]).is_none());
     let group_curve = links
         .group(&[id0.clone(), id1.clone()])
         .expect("group curve present");
@@ -285,29 +302,45 @@ fn measure_links_resolves_curve_and_persists() {
     eprintln!(
         "measured group curve: t0={t0_us:.2} us, B_link={bw_gb_s:.2} GB/s, pred(10KB)={pred_10k_us:.2} us"
     );
-    assert!(t0_us > 0.0 && t0_us < 50.0, "unexpected t0={t0_us} us");
-    assert!(bw_gb_s > 5.0, "unexpected bw={bw_gb_s} GB/s");
-    assert!(links.directed(&id0, &id1).is_some());
-    assert!(links.directed(&id1, &id0).is_some());
-
-    // Second call with the same store must hit cached records and reproduce identical curve.
+    store.explain(
+        &mut cuda,
+        [&id0, &id1],
+        [
+            links.directed(&id0, &id1).expect("ordered 0 to 1"),
+            links.directed(&id1, &id0).expect("ordered 1 to 0"),
+            group_curve,
+        ],
+        &options,
+    );
+    drop(cuda);
+    store.expect_cached();
     let cached = measure_links(
         &participants,
+        peers::entries(&[0, 1]),
         InterconnectKind::HostStaged,
         &store,
         &options,
     )
     .expect("cached measure_links succeeds");
+    for (from, to) in [(&id0, &id1), (&id1, &id0)] {
+        let curve = links.directed(from, to).expect("measured ordered pair");
+        let path = links.authorized_path(from, to).expect("authorized ordered pair");
+        assert_eq!(cached.directed(from, to), Some(curve));
+        assert_eq!(cached.authorized_path(from, to), Some(path));
+    }
     assert_eq!(cached.group(&[id0, id1]), Some(group_curve));
+    store.verify_hits(3 * options.payloads.len());
+    eprintln!("R5 fresh and cached group 0<t0_us<50={} B_GB_s>5={} t0_us={t0_us} B_GB_s={bw_gb_s}",
+        t0_us > 0.0 && t0_us < 50.0, bw_gb_s > 5.0);
+
+    // Check the performance limits after collecting all correctness evidence.
+    assert!(t0_us > 0.0 && t0_us < 50.0, "unexpected t0={t0_us} us");
+    assert!(bw_gb_s > 5.0, "unexpected bw={bw_gb_s} GB/s");
 }
 
 #[test]
 fn overwrite_allreduce_replaces_nan_dst_and_preserves_guards_and_residual() {
-    let _guard = gpu_lock();
-    if cuda_gpu_count() < 2 {
-        eprintln!("skipping: requires >= 2 CUDA GPUs");
-        return;
-    }
+    let Some(_guard) = cuda_pair() else { return };
 
     const GUARD_ELEMS: usize = 4; // 16 bytes so `dst_ptr = base + 16` stays 16B-aligned
     const GUARD_VAL: f32 = 12345.0;
@@ -371,8 +404,7 @@ fn overwrite_allreduce_replaces_nan_dst_and_preserves_guards_and_residual() {
     ] {
         let mut cfg = CudaCollectiveConfig::new(vec![0, 1]);
         cfg.wire_precision = precision;
-        let mut group = CollectiveGroup::cuda(cfg).expect("create 2-GPU CollectiveGroup");
-        let cuda = group.as_cuda_mut().unwrap();
+        let (mut cuda, activity) = open_pair(cfg);
         let s0 = cuda.context(0).create_stream().unwrap();
         let s1 = cuda.context(1).create_stream().unwrap();
         let streams = [&s0, &s1];
@@ -445,7 +477,7 @@ fn overwrite_allreduce_replaces_nan_dst_and_preserves_guards_and_residual() {
                 }
                 cuda.commit_all_launched(&gate).unwrap();
                 for rank in 0..2 {
-                    cuda.context(rank).stream_synchronize(streams[rank]).unwrap();
+                    activity.rank_completed(rank, cuda.context(rank).stream_synchronize(streams[rank]));
                 }
                 cuda.finish_whole_step(gate, true).unwrap();
 
@@ -491,7 +523,7 @@ fn overwrite_allreduce_replaces_nan_dst_and_preserves_guards_and_residual() {
             }
             cuda.commit_all_launched(&gate).unwrap();
             for rank in 0..2 {
-                cuda.context(rank).stream_synchronize(streams[rank]).unwrap();
+                activity.rank_completed(rank, cuda.context(rank).stream_synchronize(streams[rank]));
             }
             cuda.finish_whole_step(gate, true).unwrap();
 
@@ -554,7 +586,7 @@ fn overwrite_allreduce_replaces_nan_dst_and_preserves_guards_and_residual() {
                         ReduceWriteMode::OverwriteDst,
                     )
                     .unwrap();
-                    cuda.pipelined_all_reduce_drain(&raw_streams).unwrap();
+                    activity.group_completed(cuda.pipelined_all_reduce_drain(&raw_streams));
                 }
 
                 let mut out0 = vec![0u8; total_bytes];
@@ -578,7 +610,7 @@ fn overwrite_allreduce_replaces_nan_dst_and_preserves_guards_and_residual() {
                     .unwrap();
                 cuda.pipelined_all_reduce_finish(0, count, &p_ptrs, &d_ptrs, &raw_streams)
                     .unwrap();
-                cuda.pipelined_all_reduce_drain(&raw_streams).unwrap();
+                activity.group_completed(cuda.pipelined_all_reduce_drain(&raw_streams));
             }
 
             let mut out0 = vec![0u8; total_bytes];
@@ -599,11 +631,7 @@ fn overwrite_allreduce_replaces_nan_dst_and_preserves_guards_and_residual() {
 /// `v4`, scalar tail, and pipelined `v4`/scalar paths.
 #[test]
 fn lossy_bf16_rounded_epilogue_witness_across_all_paths() {
-    let _guard = gpu_lock();
-    if cuda_gpu_count() < 2 {
-        eprintln!("skipping: requires >= 2 CUDA GPUs");
-        return;
-    }
+    let Some(_guard) = cuda_pair() else { return };
 
     let f32_to_bytes = |vals: &[f32]| -> Vec<u8> {
         let mut out = Vec::with_capacity(vals.len() * 4);
@@ -621,8 +649,7 @@ fn lossy_bf16_rounded_epilogue_witness_across_all_paths() {
 
     let mut cfg = CudaCollectiveConfig::new(vec![0, 1]);
     cfg.wire_precision = CollectiveWirePrecision::LossyBf16;
-    let mut group = CollectiveGroup::cuda(cfg).expect("create 2-GPU CollectiveGroup");
-    let cuda = group.as_cuda_mut().unwrap();
+    let (mut cuda, activity) = open_pair(cfg);
     let s0 = cuda.context(0).create_stream().unwrap();
     let s1 = cuda.context(1).create_stream().unwrap();
     let streams = [&s0, &s1];
@@ -713,7 +740,7 @@ fn lossy_bf16_rounded_epilogue_witness_across_all_paths() {
                 }
                 cuda.commit_all_launched(&gate).unwrap();
                 for (rank, &stream) in streams.iter().enumerate() {
-                    cuda.context(rank).stream_synchronize(stream).unwrap();
+                    activity.rank_completed(rank, cuda.context(rank).stream_synchronize(stream));
                 }
                 cuda.finish_whole_step(gate, true).unwrap();
 
@@ -768,7 +795,7 @@ fn lossy_bf16_rounded_epilogue_witness_across_all_paths() {
                     mode,
                 )
                 .unwrap();
-                cuda.pipelined_all_reduce_drain(&raw_streams).unwrap();
+                activity.group_completed(cuda.pipelined_all_reduce_drain(&raw_streams));
             }
 
             for (rank, dev) in [(0, &d0_dev), (1, &d1_dev)] {
@@ -796,11 +823,7 @@ fn lossy_bf16_rounded_epilogue_witness_across_all_paths() {
 /// peer completes its inbound read.
 #[test]
 fn prefill_in_place_allreduce_skewed_peer_preserves_partials() {
-    let _guard = gpu_lock();
-    if cuda_gpu_count() < 2 {
-        eprintln!("skipping: requires >= 2 CUDA GPUs");
-        return;
-    }
+    let Some(_guard) = cuda_pair() else { return };
 
     let count = 1usize << 19; // 524,288 F32 elems = 2 MiB (> 128 KB prefill threshold)
     let payload_bytes = count * 4;
@@ -810,8 +833,12 @@ fn prefill_in_place_allreduce_skewed_peer_preserves_partials() {
 
     let mut cfg = CudaCollectiveConfig::new(vec![0, 1]);
     cfg.allow_direct_p2p = true;
-    let mut group = CollectiveGroup::cuda(cfg).expect("create 2-GPU CollectiveGroup");
-    let cuda = group.as_cuda_mut().unwrap();
+    let (mut cuda, activity) = open_pair(cfg);
+    cuda.reserve_opening_bulk(payload_bytes).expect("back both DMA slots");
+    assert!(matches!(
+        cuda.reserve_opening_bulk(payload_bytes),
+        Err(seismic_collectives::CollectiveError::InvalidFlight)
+    ));
     let transport = cuda.transport();
     let d0 = seismic_cuda::describe(0).unwrap();
     let d1 = seismic_cuda::describe(1).unwrap();
@@ -864,7 +891,7 @@ fn prefill_in_place_allreduce_skewed_peer_preserves_partials() {
         let flight = cuda
             .all_reduce_sum(CollectiveDType::F32, count, &ptrs)
             .unwrap();
-        cuda.drain(flight).unwrap();
+        activity.group_completed(cuda.drain(flight));
 
         for (rank, dev) in [(0, &b0), (1, &b1)] {
             let mut out = vec![0u8; payload_bytes];
@@ -878,7 +905,12 @@ fn prefill_in_place_allreduce_skewed_peer_preserves_partials() {
 
     // 2. Stream-ordered in-place prefill (`partial_ptrs == dst_ptrs`) with
     //    heavy DtoD pre-work skewing rank 1's stream behind rank 0.
+    //    Mark both ends of the payload so a stale slot fails on reuse.
+    let mut h1 = h1;
     for step in 0..4 {
+        h1[..4].copy_from_slice(&(step as f32 + 16.0).to_le_bytes());
+        h1[payload_bytes - 4..].copy_from_slice(&(-32.0 - step as f32).to_le_bytes());
+        let expected = reference_allreduce_sum(CollectiveDType::F32, &[&h0, &h1]);
         cuda.context(0).upload_sync(b0.device_ptr(), &h0).unwrap();
         cuda.context(1).upload_sync(b1.device_ptr(), &h1).unwrap();
         for _ in 0..8 {
@@ -891,22 +923,31 @@ fn prefill_in_place_allreduce_skewed_peer_preserves_partials() {
                 )
                 .unwrap();
         }
+        // Issue both phases without lazy reservation. A missing opening
+        // slot must fail here. Exercise the capacity chooser on reuse.
         let ticket = unsafe {
-            cuda.all_reduce_on_streams_with_mode(
-                CollectiveDType::F32,
-                count,
-                &ptrs,
-                &ptrs,
-                &raw_streams,
-                ReduceWriteMode::OverwriteDst,
-            )
-            .unwrap()
-        };
-        let sub = match ticket {
-            StreamCollectiveTicket::Cuda { sub, .. } => sub,
-            StreamCollectiveTicket::Local => panic!("expected CUDA stream ticket"),
-        };
-        cuda.wait_stream_collective(sub).unwrap();
+            if step < 2 {
+                cuda.issue_stream_exchange(
+                    CudaExchange::Bulk,
+                    CollectiveDType::F32,
+                    count,
+                    &ptrs,
+                    &ptrs,
+                    &raw_streams,
+                    ReduceWriteMode::OverwriteDst,
+                )
+            } else {
+                cuda.all_reduce_on_streams_with_mode(
+                    CollectiveDType::F32,
+                    count,
+                    &ptrs,
+                    &ptrs,
+                    &raw_streams,
+                    ReduceWriteMode::OverwriteDst,
+                )
+            }
+        }.unwrap();
+        activity.group_completed(cuda.wait_stream_collective(ticket));
 
         for (rank, dev) in [(0, &b0), (1, &b1)] {
             let mut out = vec![0u8; payload_bytes];
@@ -925,24 +966,28 @@ fn prefill_in_place_allreduce_skewed_peer_preserves_partials() {
 /// in `libcuda.so` regardless of context teardown order.
 #[test]
 fn batch_mem_op_peer_context_teardown_survives_alloc_churn() {
-    let _guard = gpu_lock();
-    if cuda_gpu_count() < 2 {
-        return;
-    }
+    let Some(_guard) = cuda_pair() else { return };
 
     for reverse_release in [false, true] {
-        let keep0 = seismic_cuda::peer::PeerContext::retain(0).unwrap();
-        let keep1 = seismic_cuda::peer::PeerContext::retain(1).unwrap();
+        let ([keep0, keep1], _host) = peers::retain_pair();
         {
-            let mut group = CollectiveGroup::cuda(CudaCollectiveConfig::new(vec![0, 1])).unwrap();
-            let cuda = group.as_cuda_mut().unwrap();
+            let mut cfg = CudaCollectiveConfig::new(vec![0, 1]);
+            cfg.force_sync_mode = Some(HostSyncMode::BatchMemOp);
+            let (mut cuda, activity) = open_pair(cfg);
             if let seismic_collectives::CollectiveTransport::HostStaged { sync } = cuda.transport() {
                 assert_eq!(
                     sync,
-                    seismic_collectives::HostSyncMode::BatchMemOp,
+                    HostSyncMode::BatchMemOp,
                     "Linux/Windows shared-alias PortableMapped must retain hardware BatchMemOp"
                 );
             }
+            assert_eq!(
+                cuda.staged_transport(),
+                seismic_collectives::CollectiveTransport::HostStaged {
+                    sync: HostSyncMode::BatchMemOp,
+                },
+                "forced BatchMemOp must exercise direct stream BatchMemOp teardown witness"
+            );
 
             let b0 = cuda.context(0).alloc_device(2 * 1024 * 1024).unwrap();
             let b1 = cuda.context(1).alloc_device(2 * 1024 * 1024).unwrap();
@@ -950,14 +995,14 @@ fn batch_mem_op_peer_context_teardown_survives_alloc_churn() {
 
             // Direct stream BatchMemOp decode AllReduce.
             let f = cuda.all_reduce_sum(CollectiveDType::Bf16, 4096, &ptrs).unwrap();
-            cuda.drain(f).unwrap();
+            activity.group_completed(cuda.drain(f));
 
             // Graphed BatchMemOp decode AllReduce.
             let graph = cuda
-                .build_decode_graph(CollectiveDType::Bf16, 4096, &ptrs, 4)
+                .build_low_latency_graph(CollectiveDType::Bf16, 4096, &ptrs, 4)
                 .unwrap();
-            let gf = cuda.launch_decode_graph(&graph).unwrap();
-            cuda.drain(gf).unwrap();
+            let gf = cuda.launch_low_latency_graph(&graph).unwrap();
+            activity.group_completed(cuda.drain(gf));
             drop(graph);
 
             // Post-BatchMemOp device and host allocation churn before teardown.
@@ -983,16 +1028,67 @@ fn batch_mem_op_peer_context_teardown_survives_alloc_churn() {
         }
     }
 
+    // Default mixed-mode teardown & execution coverage: when BatchMemOp is
+    // capable, graph mode retains BatchMemOp while non-graphed staged stream
+    // mode executes CudaEvent.
+    {
+        let ([keep0, keep1], _host) = peers::retain_pair();
+        {
+            let (mut cuda, activity) = open_pair(CudaCollectiveConfig::new(vec![0, 1]));
+            if let seismic_collectives::CollectiveTransport::HostStaged { sync } = cuda.transport() {
+                assert_eq!(
+                    sync,
+                    HostSyncMode::BatchMemOp,
+                    "default HostStaged graph capability must retain BatchMemOp"
+                );
+            }
+            assert!(
+                cuda.supports_whole_step_graph(),
+                "default BatchMemOp-capable group must retain whole-step graph support"
+            );
+            assert_eq!(
+                cuda.staged_transport(),
+                seismic_collectives::CollectiveTransport::HostStaged {
+                    sync: HostSyncMode::CudaEvent,
+                },
+                "default non-graphed staged stream mode must use CudaEvent"
+            );
+
+            let b0 = cuda.context(0).alloc_device(2 * 1024 * 1024).unwrap();
+            let b1 = cuda.context(1).alloc_device(2 * 1024 * 1024).unwrap();
+            let ptrs = [b0.device_ptr(), b1.device_ptr()];
+
+            let f = cuda.all_reduce_sum(CollectiveDType::Bf16, 4096, &ptrs).unwrap();
+            activity.group_completed(cuda.drain(f));
+
+            let graph = cuda
+                .build_low_latency_graph(CollectiveDType::Bf16, 4096, &ptrs, 4)
+                .unwrap();
+            let gf = cuda.launch_low_latency_graph(&graph).unwrap();
+            activity.group_completed(cuda.drain(gf));
+            drop(graph);
+        }
+        drop(keep1);
+        drop(keep0);
+    }
+
     // Also verify releasing the caller's peer context handle while a
     // `PortableMapped` allocation is still live tears down cleanly once the
     // mapping drops.
-    let keep0 = seismic_cuda::peer::PeerContext::retain(0).unwrap();
-    let keep1 = seismic_cuda::peer::PeerContext::retain(1).unwrap();
+    let ([keep0, keep1], host) = peers::retain_pair();
+    let activity = PeerActivity::opened([&keep0, &keep1]);
     let s1 = keep1.create_stream().unwrap();
+    let page = seismic_memory::host_page().unwrap();
+    host.bound(page);
     let flags = keep0.alloc_portable_mapped(512).unwrap();
     assert!(flags.has_local_peer_mapping());
     let fl0 = flags.device_pointer_for(&keep0).unwrap();
     let fl1 = flags.device_pointer_for(&keep1).unwrap();
+    assert_eq!(host.held(), page, "aliases must share one page charge");
+    assert!(matches!(
+        keep1.alloc_portable_mapped_write_combined(1),
+        Err(error) if error.is_capacity_refusal()
+    ));
     let s0 = keep0.create_stream().unwrap();
     keep0
         .stream_batch_mem_op(&s0, &[(seismic_cuda::peer::BatchOpKind::Write, fl0, 7)])
@@ -1006,8 +1102,8 @@ fn batch_mem_op_peer_context_teardown_survives_alloc_churn() {
             ],
         )
         .unwrap();
-    keep0.stream_synchronize(&s0).unwrap();
-    keep1.stream_synchronize(&s1).unwrap();
+    activity.rank_completed(0, keep0.stream_synchronize(&s0));
+    activity.rank_completed(1, keep1.stream_synchronize(&s1));
     unsafe {
         assert_eq!(std::ptr::read_volatile(flags.host_ptr().cast::<u32>()), 7);
         assert_eq!(
@@ -1019,5 +1115,7 @@ fn batch_mem_op_peer_context_teardown_survives_alloc_churn() {
     drop(s0);
     drop(keep1);
     drop(keep0);
+    assert_eq!(host.held(), page, "the allocation outlives the peer handles");
     drop(flags);
+    assert_eq!(host.held(), 0);
 }

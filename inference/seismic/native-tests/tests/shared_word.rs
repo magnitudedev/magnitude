@@ -5,41 +5,47 @@
 #[cfg(target_os = "macos")]
 #[test]
 fn a_running_kernel_and_the_host_exchange_words() {
-    use seismic::{BackendName, Element, NativeSpecialization, Tensor};
+    use seismic::{BackendName, Element, PrecisionContract, Tensor};
     use seismic_native_tests::word_exchange;
     use std::time::{Duration, Instant};
 
-    let Some(device) = seismic_native_tests::fresh_device(BackendName::Metal) else { return };
+    let Some(device) = seismic_native_tests::fresh_device(BackendName::Metal) else {
+        return;
+    };
     let charges = seismic::Charges::tally(&device);
-    let kernel = word_exchange::native_for_device(&device, &NativeSpecialization::new()).unwrap();
-    let mut graph = device.native_graph();
-    let mut exchange = graph.port(Element::i32(), &[4]).unwrap();
-    graph
-        .enqueue(
-            &kernel,
-            word_exchange::WorkflowArgs {
-                exchange: exchange.tensor_mut().into(),
-            },
-        )
+    assert!(
+        device
+            .prepare_native_kernel::<word_exchange::Entry>(&word_exchange::Spec {
+                precision: PrecisionContract::Exact
+            })
+            .is_err(),
+        "opaque shader bodies cannot certify an exact contract"
+    );
+    let kernel = device
+        .prepare_native_kernel::<word_exchange::Entry>(&word_exchange::Spec {
+            precision: PrecisionContract::default(),
+        })
         .unwrap();
-    let plan = graph.seal().unwrap();
-    let mut slot = plan.new_slot(&charges).unwrap();
-    let words = Tensor::shared(&charges, Element::i32(), &[4]).unwrap();
+    let mut words = Tensor::shared(&charges, Element::i32(), &[4]).unwrap();
     // SAFETY: no device work uses the tensor yet.
     unsafe { words.write_shared(0, &[0; 16]).unwrap() };
-    let mut bindings = plan.bindings();
-    bindings.set(&charges, &exchange, &words).unwrap();
-    let (_, completion) = slot
-        .attach(bindings, plan.new_outputs(&charges).unwrap())
-        .unwrap()
-        .submit()
+    let completion = kernel
+        .enqueue(
+            &word_exchange::Args {
+                exchange: &mut words,
+            },
+            &Default::default(),
+        )
         .unwrap();
 
     // Device to host: once word 0 is published, what the kernel wrote
     // before it (word 3) is visible.
     let deadline = Instant::now() + Duration::from_secs(10);
     while words.load_acquire(0).unwrap() != 1 {
-        assert!(Instant::now() < deadline, "the kernel never published word 0");
+        assert!(
+            Instant::now() < deadline,
+            "the kernel never published word 0"
+        );
         std::hint::spin_loop();
     }
     assert_eq!(words.load_acquire(12).unwrap(), 42);

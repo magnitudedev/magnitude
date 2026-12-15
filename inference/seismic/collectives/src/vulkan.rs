@@ -19,12 +19,9 @@
 //!   collapse directly to [`crate::CollectiveGroup::Local`] with zero staging
 //!   buffers, zero waits, zero host threads, and zero graph nodes.
 
-use crate::dtype::{
-    bf16_bits_to_f32, f16_bits_to_f32, f32_to_bf16_bits_rn, f32_to_f16_bits_rn,
-    reduce_allreduce_sum_into, CollectiveDType,
-};
+use crate::dtype::{apply_reduce_write_mode, reduce_allreduce_sum_into, CollectiveDType};
 use crate::group::{
-    CollectiveError, CollectiveTransport, HostSyncMode, ReduceWriteMode, LOW_LATENCY_THRESHOLD_BYTES,
+    CollectiveError, CollectiveTransport, HostSyncMode, ReduceWriteMode, DEFAULT_LOW_LATENCY_THRESHOLD_BYTES,
 };
 use crate::ring::{
     cyclic_geq, CollectiveRing, CommittedFlight, StagedFlight, DEFAULT_RING_SLOTS,
@@ -43,7 +40,7 @@ const PING_PONG_SUBSLOTS: usize = 2;
 #[derive(Clone, Debug)]
 pub struct HostStagedConfig {
     /// Maximum low-latency decode payload per collective in bytes (default 128 KB).
-    pub max_decode_bytes: usize,
+    pub max_low_latency_bytes: usize,
     /// Number of pipelined ring slots (default 4).
     pub ring_slots: usize,
     /// Initial epoch word value (default 0; set near `u32::MAX` to test rollover).
@@ -54,7 +51,7 @@ impl HostStagedConfig {
     /// Default configuration (`128 KB` decode staging, 4 ring slots, epoch 0).
     pub const fn new() -> Self {
         Self {
-            max_decode_bytes: LOW_LATENCY_THRESHOLD_BYTES,
+            max_low_latency_bytes: DEFAULT_LOW_LATENCY_THRESHOLD_BYTES,
             ring_slots: DEFAULT_RING_SLOTS,
             initial_epoch: 0,
         }
@@ -392,8 +389,8 @@ pub struct CudaHostStagedEndpoint {
 impl CudaHostStagedEndpoint {
     /// Open a CUDA endpoint on device `ordinal` for a collective with
     /// `ring_slots` ring slots.
-    pub fn new(ordinal: u32, ring_slots: usize) -> Result<Self, CollectiveError> {
-        let context = PeerContext::retain(ordinal)?;
+    pub fn new(ordinal: u32, ring_slots: usize, entries: seismic_cuda::peer::PeerEntries) -> Result<Self, CollectiveError> {
+        let context = PeerContext::retain(ordinal, entries)?;
         let stream = context.create_stream()?;
         let gather_event = context.create_event(false)?;
         let slots = ring_slots.max(1);
@@ -589,8 +586,8 @@ struct HostStagingRing {
 }
 
 impl HostStagingRing {
-    fn new(ring_slots: usize, ranks: usize, max_decode_bytes: usize, initial_epoch: u32) -> Self {
-        let slot_stride_bytes = align_up(max_decode_bytes.max(64), 64);
+    fn new(ring_slots: usize, ranks: usize, max_low_latency_bytes: usize, initial_epoch: u32) -> Self {
+        let slot_stride_bytes = align_up(max_low_latency_bytes.max(64), 64);
         let slots = (0..ring_slots)
             .map(|_| SlotStagingBuffer::new(ranks, slot_stride_bytes))
             .collect();
@@ -683,11 +680,15 @@ impl HostStagingRing {
     }
 }
 
+static NEXT_HOST_STAGED_GROUP_ID: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
 /// Sealed replay descriptor for repeated low-latency decode `AllReduce(SUM)`
 /// steps over a [`HostStagedCollectiveGroup`] (corresponding to Vulkan
 /// secondary-command-buffer replay and mixed `CUDA + Vulkan` replay).
 #[derive(Clone, Debug)]
 pub struct HostStagedCollectiveGraph {
+    group_id: u64,
     ranks: usize,
     dtype: CollectiveDType,
     count: usize,
@@ -744,10 +745,11 @@ pub(crate) fn validate_participants(
 /// Native `P >= 2` Vulkan and cross-backend (`CUDA + Vulkan`) `HostStaged`
 /// collective group.
 pub struct HostStagedCollectiveGroup {
+    group_id: u64,
     endpoints: Vec<Box<dyn HostStagedEndpoint>>,
     ring: CollectiveRing,
     staging: HostStagingRing,
-    max_decode_bytes: usize,
+    max_low_latency_bytes: usize,
     slot_flights: Vec<Option<CommittedFlight>>,
     slot_drained_mask: Vec<u64>,
     /// Slots permanently quarantined after a drain failure: never marked
@@ -790,14 +792,22 @@ impl HostStagedCollectiveGroup {
         let staging = HostStagingRing::new(
             config.ring_slots,
             ranks,
-            config.max_decode_bytes,
+            config.max_low_latency_bytes,
             config.initial_epoch,
         );
+        let group_id = NEXT_HOST_STAGED_GROUP_ID
+            .fetch_update(
+                std::sync::atomic::Ordering::Relaxed,
+                std::sync::atomic::Ordering::Relaxed,
+                |id| id.checked_add(1),
+            )
+            .expect("HostStaged group identity exhausted");
         Ok(Self {
+            group_id,
             endpoints,
             ring,
             staging,
-            max_decode_bytes: config.max_decode_bytes,
+            max_low_latency_bytes: config.max_low_latency_bytes,
             slot_flights: vec![None; config.ring_slots],
             slot_drained_mask: vec![0; config.ring_slots],
             slot_quarantined: vec![false; config.ring_slots],
@@ -1080,7 +1090,7 @@ impl HostStagedCollectiveGroup {
             .payload_bytes(count)
             .ok_or(CollectiveError::CountOverflow { count })?;
 
-        // Grow staging capacity for prefill payloads (> max_decode_bytes) only
+        // Grow staging capacity for prefill payloads (> max_low_latency_bytes) only
         // after draining all in-flight slots (and refusing if any slot is
         // quarantined) so no live transfer can see a reallocated buffer.
         if payload_bytes > self.staging.slot_stride_bytes {
@@ -1172,7 +1182,7 @@ impl HostStagedCollectiveGroup {
 
     /// Build a reusable low-latency decode replay descriptor capturing
     /// `steps_per_graph` `AllReduce(SUM)` steps across all `P` participants.
-    pub fn build_decode_graph(
+    pub fn build_low_latency_graph(
         &self,
         dtype: CollectiveDType,
         count: usize,
@@ -1194,13 +1204,14 @@ impl HostStagedCollectiveGroup {
         let payload_bytes = dtype
             .payload_bytes(count)
             .ok_or(CollectiveError::CountOverflow { count })?;
-        if payload_bytes > self.max_decode_bytes {
+        if payload_bytes > self.max_low_latency_bytes {
             return Err(CollectiveError::DecodePayloadTooLarge {
                 bytes: payload_bytes,
-                max: self.max_decode_bytes,
+                max: self.max_low_latency_bytes,
             });
         }
         Ok(HostStagedCollectiveGraph {
+            group_id: self.group_id,
             ranks,
             dtype,
             count,
@@ -1213,13 +1224,19 @@ impl HostStagedCollectiveGroup {
 
     /// Launch one replay of `graph` on the next ring slot, advancing cyclic
     /// `u32` epochs across each step with ping-pong sub-slots.
-    pub fn launch_decode_graph(
+    pub fn launch_low_latency_graph(
         &mut self,
         graph: &HostStagedCollectiveGraph,
     ) -> Result<CommittedFlight, CollectiveError> {
         let ranks = self.ranks();
-        if graph.ranks != ranks {
+        if graph.group_id != self.group_id || graph.ranks != ranks {
             return Err(CollectiveError::GraphMismatch);
+        }
+        if graph.payload_bytes > self.staging.slot_stride_bytes {
+            return Err(CollectiveError::DecodePayloadTooLarge {
+                bytes: graph.payload_bytes,
+                max: self.staging.slot_stride_bytes,
+            });
         }
         self.drain_next_slot_if_busy()?;
         let mut staged =
@@ -1236,6 +1253,18 @@ impl HostStagedCollectiveGroup {
         for step_idx in 0..graph.steps_per_graph {
             let sub = (step_idx as usize) % PING_PONG_SUBSLOTS;
             let epoch = flight.start_epoch.wrapping_add(step_idx);
+            if step_idx >= PING_PONG_SUBSLOTS as u32 {
+                // Drain all endpoints for the prior step that occupied this
+                // ping-pong sub-slot before reusing `rank_stage`/`reduced_stage`.
+                let prev_epoch = flight
+                    .start_epoch
+                    .wrapping_add(step_idx - PING_PONG_SUBSLOTS as u32);
+                for rank in 0..ranks {
+                    if let Err(err) = self.endpoints[rank].drain_slot(flight.slot, prev_epoch) {
+                        return Err(self.abort_failed_flight(flight, prev_epoch, ranks, err));
+                    }
+                }
+            }
             if let Err((err, touched_ranks)) = self.execute_step(
                 flight.slot,
                 sub,
@@ -1282,81 +1311,6 @@ impl Drop for HostStagedCollectiveGroup {
             }
             if !quiescent {
                 self.staging.retain_slot_backing(slot);
-            }
-        }
-    }
-}
-
-/// Apply `mode` (`OverwriteDst`, `AddResidual`, `OverwriteDstRounded`, or
-/// `AddResidualRounded`) of `reduced` into `dst` in FP32 precision.
-pub(crate) fn apply_reduce_write_mode(
-    dtype: CollectiveDType,
-    reduced: &[u8],
-    dst: &mut [u8],
-    mode: ReduceWriteMode,
-) {
-    debug_assert_eq!(reduced.len(), dst.len());
-    match mode {
-        ReduceWriteMode::OverwriteDst => {
-            dst.copy_from_slice(reduced);
-        }
-        ReduceWriteMode::OverwriteDstRounded(rounding) => match dtype {
-            CollectiveDType::F32 => {
-                let count = dst.len() / 4;
-                for i in 0..count {
-                    let off = i * 4;
-                    let r = f32::from_le_bytes(reduced[off..off + 4].try_into().unwrap());
-                    let rounded = rounding.round_f32(r);
-                    dst[off..off + 4].copy_from_slice(&rounded.to_le_bytes());
-                }
-            }
-            CollectiveDType::F16 | CollectiveDType::Bf16 => {
-                dst.copy_from_slice(reduced);
-            }
-        },
-        ReduceWriteMode::AddResidual | ReduceWriteMode::AddResidualRounded(_) => {
-            let rounding = mode.rounding();
-            let elem_bytes = dtype.element_bytes();
-            let count = dst.len() / elem_bytes;
-            match dtype {
-                CollectiveDType::F32 => {
-                    for i in 0..count {
-                        let off = i * 4;
-                        let r = f32::from_le_bytes(reduced[off..off + 4].try_into().unwrap());
-                        let r = match rounding {
-                            Some(rnd) => rnd.round_f32(r),
-                            None => r,
-                        };
-                        let d = f32::from_le_bytes(dst[off..off + 4].try_into().unwrap());
-                        dst[off..off + 4].copy_from_slice(&(d + r).to_le_bytes());
-                    }
-                }
-                CollectiveDType::F16 => {
-                    for i in 0..count {
-                        let off = i * 2;
-                        let r = f16_bits_to_f32(u16::from_le_bytes(
-                            reduced[off..off + 2].try_into().unwrap(),
-                        ));
-                        let d = f16_bits_to_f32(u16::from_le_bytes(
-                            dst[off..off + 2].try_into().unwrap(),
-                        ));
-                        let out = f32_to_f16_bits_rn(d + r);
-                        dst[off..off + 2].copy_from_slice(&out.to_le_bytes());
-                    }
-                }
-                CollectiveDType::Bf16 => {
-                    for i in 0..count {
-                        let off = i * 2;
-                        let r = bf16_bits_to_f32(u16::from_le_bytes(
-                            reduced[off..off + 2].try_into().unwrap(),
-                        ));
-                        let d = bf16_bits_to_f32(u16::from_le_bytes(
-                            dst[off..off + 2].try_into().unwrap(),
-                        ));
-                        let out = f32_to_bf16_bits_rn(d + r);
-                        dst[off..off + 2].copy_from_slice(&out.to_le_bytes());
-                    }
-                }
             }
         }
     }
@@ -1549,12 +1503,12 @@ mod tests {
         group.drain(ticket).unwrap();
 
         let graph = group
-            .build_decode_graph(CollectiveDType::Bf16, 1024, &[0], 32)
+            .build_low_latency_graph(CollectiveDType::Bf16, 1024, &[0], 32)
             .unwrap();
         assert!(matches!(graph, CollectiveGraph::Local));
         assert_eq!(graph.nodes_per_rank(), 0);
         assert_eq!(graph.steps_per_graph(), 0);
-        let g_ticket = group.launch_decode_graph(&graph).unwrap();
+        let g_ticket = group.launch_low_latency_graph(&graph).unwrap();
         assert_eq!(g_ticket, FlightTicket::Local);
         group.drain(g_ticket).unwrap();
     }
@@ -1670,12 +1624,12 @@ mod tests {
         s_vk.lock().unwrap()[..payload].copy_from_slice(&v1);
 
         let graph = group
-            .build_decode_graph(CollectiveDType::F32, count, &[0, 0], 4)
+            .build_low_latency_graph(CollectiveDType::F32, count, &[0, 0], 4)
             .unwrap();
         assert_eq!(graph.steps_per_graph(), 4);
         assert_eq!(graph.nodes_per_rank(), 12);
 
-        let ticket = group.launch_decode_graph(&graph).unwrap();
+        let ticket = group.launch_low_latency_graph(&graph).unwrap();
         group.drain(ticket).unwrap();
 
         for i in 0..count {
@@ -1762,10 +1716,10 @@ mod tests {
 
         // Also exercise pipelined multi-step decode graph replay across ring wraparound.
         let graph = group
-            .build_decode_graph(CollectiveDType::Bf16, count, &[0, 0], 2)
+            .build_low_latency_graph(CollectiveDType::Bf16, count, &[0, 0], 2)
             .unwrap();
         for _ in 0..16 {
-            let _ = group.launch_decode_graph(&graph).unwrap();
+            let _ = group.launch_low_latency_graph(&graph).unwrap();
         }
         group.as_host_staged_mut().unwrap().drain_all().unwrap();
     }
@@ -2009,9 +1963,9 @@ mod tests {
         let next_epoch = hs.last_committed_epoch().wrapping_add(1);
         st0.lock().unwrap().fail_scatter_on_epoch = Some(next_epoch.wrapping_add(1));
         let graph = hs
-            .build_decode_graph(CollectiveDType::F32, 16, &[0, 0, 0], 2)
+            .build_low_latency_graph(CollectiveDType::F32, 16, &[0, 0, 0], 2)
             .unwrap();
-        let replay_err = hs.launch_decode_graph(&graph);
+        let replay_err = hs.launch_low_latency_graph(&graph);
         assert!(matches!(replay_err, Err(CollectiveError::Backend(_))));
         assert!(!hs.has_quarantined_slots());
         assert_eq!(st0.lock().unwrap().drain_calls.len(), 1);
@@ -2026,7 +1980,7 @@ mod tests {
         // and staging reallocation for prefill is refused.
         let mut cfg = HostStagedConfig::new();
         cfg.ring_slots = 2;
-        cfg.max_decode_bytes = 256;
+        cfg.max_low_latency_bytes = 256;
         let (e0, st0) = FaultEndpoint::new(HostStagedParticipantInfo::vulkan("vk-0"), 1024);
         let (e1, st1) = FaultEndpoint::new(HostStagedParticipantInfo::cuda("cuda:0"), 1024);
         let mut hs = HostStagedCollectiveGroup::new(cfg, vec![Box::new(e0), Box::new(e1)]).unwrap();
@@ -2040,7 +1994,7 @@ mod tests {
         assert_eq!(st0.lock().unwrap().drain_calls.len(), 1);
         assert_eq!(st1.lock().unwrap().drain_calls.len(), 1);
 
-        // Prefill payload (> max_decode_bytes) MUST refuse staging reallocation
+        // Prefill payload (> max_low_latency_bytes) MUST refuse staging reallocation
         // while slot 0 is quarantined.
         let resize_err = hs.all_reduce_sum(CollectiveDType::F32, 128, &[0, 0]);
         assert!(matches!(
@@ -2465,5 +2419,32 @@ mod tests {
             assert_eq!(vals[0].to_bits(), expected_ow.to_bits());
             assert!(vals[1].abs() < 1e-6);
         }
+    }
+
+    #[test]
+    fn host_staged_graph_rejects_cross_group_replay() {
+        let (a0, _) = MockEndpoint::new(HostStagedParticipantInfo::vulkan("vk:0"), 64);
+        let (a1, _) = MockEndpoint::new(HostStagedParticipantInfo::vulkan("vk:1"), 64);
+        let group_a = HostStagedCollectiveGroup::vulkan_only(
+            HostStagedConfig::new(),
+            vec![Box::new(a0), Box::new(a1)],
+        )
+        .unwrap();
+
+        let (b0, _) = MockEndpoint::new(HostStagedParticipantInfo::vulkan("vk:0"), 64);
+        let (b1, _) = MockEndpoint::new(HostStagedParticipantInfo::vulkan("vk:1"), 64);
+        let mut group_b = HostStagedCollectiveGroup::vulkan_only(
+            HostStagedConfig::new(),
+            vec![Box::new(b0), Box::new(b1)],
+        )
+        .unwrap();
+
+        let graph_a = group_a
+            .build_low_latency_graph(CollectiveDType::F32, 8, &[0, 0], 4)
+            .unwrap();
+        assert!(matches!(
+            group_b.launch_low_latency_graph(&graph_a),
+            Err(CollectiveError::GraphMismatch)
+        ));
     }
 }

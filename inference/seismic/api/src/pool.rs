@@ -156,6 +156,10 @@ impl Pool {
         WeakPool { inner: self.inner.downgrade() }
     }
 
+    pub fn downgrade_reclaimable(&self) -> std::sync::Weak<dyn crate::memory::ledger::ReclaimablePool> {
+        self.inner.downgrade_reclaimable()
+    }
+
     pub(crate) fn inner(&self) -> &seismic_runtime::pool::Pool {
         &self.inner
     }

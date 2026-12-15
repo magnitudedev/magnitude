@@ -1,41 +1,19 @@
-// One thread per row: pack the row's four byte values little-endian and
-// accumulate their dot product with `dp4a`.
-
-__device__ __forceinline__ unsigned ptx_dp4a_quad(const int *values, unsigned long long row,
-                                                  unsigned long long s0, unsigned long long s1) {
-    unsigned quad = 0;
-    for (unsigned j = 0; j < 4; ++j) {
-        quad |= ((unsigned)values[row * s0 + j * s1] & 0xffu) << (8 * j);
+extern "C" __global__ void ptx_dp4a(SEISMIC_KERNEL_PARAMS) {
+    const auto row = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (row >= SEISMIC_DIM_N) return;
+    auto pack = [&](const unsigned char *buffer) {
+        const int *p = reinterpret_cast<const int *>(buffer) + row * 4;
+        unsigned word = 0;
+        for (unsigned i = 0; i < 4; ++i) word |= (p[i] & 255u) << (8 * i);
+        return word;
+    };
+    const unsigned a = pack(SEISMIC_PTR(SEISMIC_BUFFER_A));
+    const unsigned b = pack(SEISMIC_PTR(SEISMIC_BUFFER_B));
+    const int acc = reinterpret_cast<const int *>(SEISMIC_PTR(SEISMIC_BUFFER_ACC))[row];
+    int *out = reinterpret_cast<int *>(SEISMIC_PTR(SEISMIC_RESULT_0_BUFFER));
+    if (SEISMIC_PARAM_UNSIGNED_A) {
+        asm("dp4a.u32.s32 %0, %1, %2, %3;" : "=r"(out[row]) : "r"(a), "r"(b), "r"(acc));
+    } else {
+        asm("dp4a.s32.s32 %0, %1, %2, %3;" : "=r"(out[row]) : "r"(a), "r"(b), "r"(acc));
     }
-    return quad;
-}
-
-extern "C" __global__ void ptx_dp4a_s8(SEISMIC_KERNEL_PARAMS) {
-    const int *a = reinterpret_cast<const int *>(SEISMIC_PTR(SEISMIC_BUFFER_A));
-    const int *b = reinterpret_cast<const int *>(SEISMIC_PTR(SEISMIC_BUFFER_B));
-    const int *acc = reinterpret_cast<const int *>(SEISMIC_PTR(SEISMIC_BUFFER_ACC));
-    int *result = reinterpret_cast<int *>(SEISMIC_PTR(SEISMIC_RESULT_0_BUFFER));
-    const unsigned long long row = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
-    if (row >= SEISMIC_DIM_N) {
-        return;
-    }
-    result[row * SEISMIC_RESULT_0_STRIDE_0] = seismic_dp4a_s8(
-        (int)ptx_dp4a_quad(a, row, SEISMIC_A_STRIDE_0, SEISMIC_A_STRIDE_1),
-        (int)ptx_dp4a_quad(b, row, SEISMIC_B_STRIDE_0, SEISMIC_B_STRIDE_1),
-        acc[row * SEISMIC_ACC_STRIDE_0]);
-}
-
-extern "C" __global__ void ptx_dp4a_u8s8(SEISMIC_KERNEL_PARAMS) {
-    const int *a = reinterpret_cast<const int *>(SEISMIC_PTR(SEISMIC_BUFFER_A));
-    const int *b = reinterpret_cast<const int *>(SEISMIC_PTR(SEISMIC_BUFFER_B));
-    const int *acc = reinterpret_cast<const int *>(SEISMIC_PTR(SEISMIC_BUFFER_ACC));
-    int *result = reinterpret_cast<int *>(SEISMIC_PTR(SEISMIC_RESULT_0_BUFFER));
-    const unsigned long long row = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
-    if (row >= SEISMIC_DIM_N) {
-        return;
-    }
-    result[row * SEISMIC_RESULT_0_STRIDE_0] = seismic_dp4a_u8s8(
-        ptx_dp4a_quad(a, row, SEISMIC_A_STRIDE_0, SEISMIC_A_STRIDE_1),
-        (int)ptx_dp4a_quad(b, row, SEISMIC_B_STRIDE_0, SEISMIC_B_STRIDE_1),
-        acc[row * SEISMIC_ACC_STRIDE_0]);
 }

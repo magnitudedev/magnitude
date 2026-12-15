@@ -8,7 +8,7 @@
 //!
 //! | Backend | Moves |
 //! |---|---|
-//! | CUDA | the compute stream, after the fill stream's work they follow by what they touch (`Allocation::queue_order`): a `cuMemcpyDtoDAsync` per copy, two `cuMemsetD32Async` per word, the value carried in the call |
+//! | CUDA | the compute stream, after the fill stream's work they follow by what they touch (`Allocation::queue_order_into`): a `cuMemcpyDtoDAsync` per copy, two `cuMemsetD32Async` per word, the value carried in the call |
 //! | Vulkan | one queue submission: a `vkCmdCopyBuffer` per copy and a `vkCmdUpdateBuffer` per word, the value carried in the command buffer, between barriers (`seismic_vulkan::direct::DirectBatch::transfer`) |
 //! | CPU | its native work completes as it is submitted, so none is in flight: copied and written on the calling thread, as its native work runs |
 //! | Metal | none formed: every storage is host-addressed, and the host copies and writes once the work using the domain has ended (host write access), the one backend whose moves wait for it |
@@ -17,12 +17,12 @@
 //! queue: host access to it, the release of what lies in it, and native
 //! work of the other queue order after them as after any native work.
 
-use super::{IssuedWork, NativeQueue};
+use super::{IssuedWork, NativeQueue, QueueIssue};
 use crate::api::device::DeviceInner;
 use crate::backends::OpenedKind;
 use crate::completion::{Committed, DeviceCompletion, RouteSubmission};
-use crate::driver::{Allocation, DeviceQueue};
-use seismic_compiler::errors::ExecutionError;
+use crate::storage::Allocation;
+use seismic_native_target::errors::ExecutionError;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -126,7 +126,7 @@ pub(super) enum MoveSubmitMode {
 ///   `device.native.order` (strict lock hierarchy `native.order < memory_gate`).
 pub(crate) struct MovePermit {
     #[cfg(target_os = "macos")]
-    host: Option<crate::driver::AllocationPermit>,
+    host: Option<crate::storage::AllocationPermit>,
 }
 
 /// Outcome of a non-blocking move submission ([`try_submit_prepared`]).
@@ -294,21 +294,22 @@ fn submit_with_mode(
     let _ = permit;
     // Owns retirement until the moves are recorded, as a native
     // submission's: unwinding waits for issued work before releasing.
-    let mut issued = IssuedWork(None);
+    let mut issued = IssuedWork::for_domains(std::slice::from_ref(&domain));
     // Host access is excluded while the moves are encoded; device work is
     // not waited for.
-    let device_permit = domain.acquire_for_device(true);
-    let _order = device.native.order.lock().expect("native submission order lock is never poisoned");
-    let queue = NativeQueue::Compute;
-    let after = domain.queue_order(queue, true)?;
-    let Some(committed) = encode_with_mode(device, &after, steps, mode)? else {
-        drop(device_permit);
+    let issue = QueueIssue::with_permits(
+        &device.native, NativeQueue::Compute, [(domain.acquire_for_device(true)?, true)],
+    )?;
+    let Some(committed) = encode_with_mode(device, &issue.after, steps, mode).inspect_err(|error| {
+        if error.is_unfenced() {
+            issued.quarantine(error);
+        }
+    })? else {
         return Ok(MoveOutcome::Deferred);
     };
     let route = issued.0.insert(Arc::new(RouteSubmission::Committed(committed)));
     let completion: Arc<dyn DeviceCompletion> = route.clone();
-    domain.record_device_use(DeviceQueue::Native(queue), completion.clone(), true);
-    drop(device_permit);
+    issue.publish(&completion);
     drop(issued.take());
     Ok(MoveOutcome::Submitted(Some(completion)))
 }
@@ -375,20 +376,20 @@ pub(crate) fn submit_multi_domain(
         drop(permits);
         return Ok(None);
     }
-    let mut issued = IssuedWork(None);
-    let permits: Vec<_> = distinct.iter().map(|domain| domain.acquire_for_device(true)).collect();
-    let _order = device.native.order.lock().expect("native submission order lock is never poisoned");
-    let queue = NativeQueue::Compute;
-    let mut after = Vec::new();
-    for domain in &distinct {
-        after.extend(domain.queue_order(queue, true)?);
-    }
-    let route = issued.0.insert(Arc::new(RouteSubmission::Committed(encode(device, &after, steps)?)));
+    let mut issued = IssuedWork::for_domains(&distinct);
+    let permits = distinct
+        .iter()
+        .map(|domain| domain.acquire_for_device(true).map(|permit| (permit, true)))
+        .collect::<Result<Vec<_>, _>>()?;
+    let issue = QueueIssue::with_permits(&device.native, NativeQueue::Compute, permits)?;
+    let committed = encode(device, &issue.after, steps).inspect_err(|error| {
+        if error.is_unfenced() {
+            issued.quarantine(error);
+        }
+    })?;
+    let route = issued.0.insert(Arc::new(RouteSubmission::Committed(committed)));
     let completion: Arc<dyn DeviceCompletion> = route.clone();
-    for domain in &distinct {
-        domain.record_device_use(DeviceQueue::Native(queue), completion.clone(), true);
-    }
-    drop(permits);
+    issue.publish(&completion);
     drop(issued.take());
     Ok(Some(completion))
 }

@@ -46,11 +46,12 @@ use crate::api::device::DeviceInner;
 use crate::api::tensor::TensorInner;
 use crate::api::TensorError;
 use crate::completion::DeviceCompletion;
-use crate::driver::{AccessGroup, Allocation, DeviceUses};
+use crate::storage::{AccessGroup, Allocation, DeviceUses};
 use crate::native::moves::{self, MoveStep};
 use crate::memory::{Charges, Entry, Wiring};
-use seismic_compiler::errors::ExecutionError;
+use seismic_native_target::errors::ExecutionError;
 use seismic_lang::ids::RepresentationId;
+use seismic_lang::program::contract::SlabLeaseId;
 use seismic_memory::pool::{BlockId, Blocks, Claimed, Fence, GranuleId, GranulePool, Move};
 use seismic_topology::Contract;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -82,7 +83,9 @@ impl Fence for DeviceUses {
     }
 
     fn wait(&self) {
-        self.retire();
+        // The infallible pool callback observes the sticky domain failure.
+        // A lost fence stays incomplete, never becoming a free granule.
+        let _ = self.retire();
     }
 }
 
@@ -237,9 +240,32 @@ impl Pool {
     pub fn downgrade(&self) -> WeakPool {
         WeakPool(Arc::downgrade(&self.0))
     }
+
+    pub fn downgrade_reclaimable(&self) -> Weak<dyn seismic_memory::ledger::ReclaimablePool> {
+        Arc::downgrade(&self.0) as Weak<dyn seismic_memory::ledger::ReclaimablePool>
+    }
+}
+
+impl seismic_memory::ledger::ReclaimablePool for PoolShared {
+    fn return_freed_sync(&self, need: u64) -> Result<u64, String> {
+        let Some(shared) = self.self_weak.upgrade() else {
+            return Ok(0);
+        };
+        Pool(shared)
+            .return_freed_sync(need)
+            .map_err(|error| error.to_string())
+    }
+
+    fn releasing(&self) -> bool {
+        let Some(shared) = self.self_weak.upgrade() else {
+            return false;
+        };
+        Pool(shared).releasing()
+    }
 }
 
 struct PoolShared {
+    self_weak: Weak<PoolShared>,
     device: Arc<DeviceInner>,
     contract: Contract,
     blocks: PoolBlocks,
@@ -279,17 +305,39 @@ struct PoolState {
     /// `MoveStep::Copy` completions should be retired once their flights end
     /// ([`Pool::return_freed_sync`] and [`Pool::await_owed`]).
     pending_adopts: Vec<Arc<AdoptFence>>,
+    /// Sticky execution/device-lost error recorded when settling a deferred
+    /// [`AdoptFence`] fails (either synchronously or on the background
+    /// `spawn_await_owed` waiter), so GPU execution failures are never silently
+    /// swallowed.
+    adopt_error: Option<ExecutionError>,
     #[cfg(test)]
     waiters: Vec<std::thread::JoinHandle<()>>,
 }
 
 impl PoolState {
     fn is_releasing(&self) -> bool {
-        !self.releasing.is_empty() || self.waiting || self.dropping > 0
+        // Quarantined blocks remain charged, but cannot make further
+        // progress. Wake observers once active waiters and drops finish.
+        self.waiting || self.dropping > 0
+            || self.releasing.iter().any(|(_, uses)| !uses.quarantined())
     }
 }
 
 impl PoolShared {
+    fn check_usable(&self) -> Result<(), ExecutionError> {
+        self.blocks.access.check_usable()
+    }
+
+    /// A terminal observation failure is sticky across every block in this
+    /// pool. Never spawn another waiter for a permanently missing fence.
+    fn pending_fences(&self, state: &mut PoolState) -> Option<Vec<Arc<DeviceUses>>> {
+        self.check_usable().ok()?;
+        let mut fences = state.granules.awaited().unwrap_or_default();
+        self.check_usable().ok()?;
+        fences.extend(state.releasing.iter().map(|(_, uses)| uses.clone()));
+        (!fences.is_empty() || !state.pending_adopts.is_empty()).then_some(fences)
+    }
+
     fn state(&self) -> MutexGuard<'_, PoolState> {
         seismic_memory::assert_blocking_allocation_allowed("PoolShared::state");
         self.state.lock().expect("granule pool lock poisoned")
@@ -305,10 +353,12 @@ impl PoolShared {
     /// Returns `Ok(true)` if this thread allocated and installed a block, or
     /// `Ok(false)` if it waited for another thread's growth to finish.
     fn grow_once(&self, fill: SlabFill) -> Result<bool, ExecutionError> {
+        self.check_usable()?;
         match self.grow_gate.enter_or_wait() {
             seismic_memory::pool::GrowTurn::Waited => Ok(false),
             seismic_memory::pool::GrowTurn::Grow(_guard) => {
                 let block = self.allocate_block(fill)?;
+                self.check_usable()?;
                 self.state().granules.install(block, fill);
                 Ok(true)
             }
@@ -381,7 +431,8 @@ impl Pool {
         let access = Arc::new(AccessGroup::default());
         let blocks = PoolBlocks { device: device.clone(), kinds, access: access.clone() };
         let absent = blocks.allocate(granule, &absent, SlabFill::Zeroed)?;
-        let shared = Arc::new(PoolShared {
+        let shared = Arc::new_cyclic(|self_weak| PoolShared {
+            self_weak: self_weak.clone(),
             device: device.clone(),
             contract,
             blocks: blocks.clone(),
@@ -398,6 +449,7 @@ impl Pool {
                 waiting: false,
                 wakers: Vec::new(),
                 pending_adopts: Vec::new(),
+                adopt_error: None,
                 #[cfg(test)]
                 waiters: Vec::new(),
             }),
@@ -434,7 +486,8 @@ impl Pool {
 
     /// Granules claimable now, in process.
     pub fn free_granules(&self) -> usize {
-        self.0.state().granules.free_granules()
+        let count = self.0.state().granules.free_granules();
+        if self.0.check_usable().is_ok() { count } else { 0 }
     }
 
     /// Bytes freed for outside demand not yet returned to the OS or driver.
@@ -449,10 +502,9 @@ impl Pool {
         self.0.state().is_releasing()
     }
 
-    /// Register a one-shot callback to fire once every block currently
-    /// releasing, dropping, or awaited by [`Self::await_owed`] has dropped to
-    /// the OS/driver. Fires immediately outside the pool lock if nothing is
-    /// releasing, dropping, or awaited.
+    /// Register a one-shot callback once release activity ends, including a
+    /// terminal failure. Quarantined blocks stay charged. Check `held_bytes`
+    /// for returned capacity and `adopt_error` for the terminal failure.
     pub fn wake_on_release(&self, wake: impl FnOnce() + Send + 'static) {
         let immediate = {
             let mut state = self.0.state();
@@ -522,6 +574,10 @@ impl Pool {
         // The uses before the blocks leave: work submitted after reaches
         // no granule of theirs, every one free.
         let uses = Arc::new(self.0.uses());
+        if uses.quarantined() {
+            self.fire_release_wakers();
+            return 0;
+        }
         let (bytes, released, released_bytes) = {
             let mut state = self.0.state();
             let returned = state.granules.return_empty();
@@ -596,8 +652,10 @@ impl Pool {
     }
 
     fn return_freed_inner(&self, freed: u64, spawn_waiter: bool) -> Result<(u64, bool), TensorError> {
+        self.0.check_usable()?;
         self.0.state().granules.owe(freed);
         let mut returned = self.return_empty(spawn_waiter);
+        self.0.check_usable()?;
         let mut skip = std::collections::BTreeSet::new();
         let mut deferred = false;
         loop {
@@ -637,6 +695,7 @@ impl Pool {
         if spawn_waiter {
             self.await_owed();
         }
+        self.0.check_usable()?;
         Ok((returned, deferred))
     }
 
@@ -663,7 +722,7 @@ impl Pool {
     /// block or vacate a serving block right now without waiting for future
     /// granule releases.
     pub fn can_return_freed(&self) -> bool {
-        self.0.state().granules.can_return_freed()
+        self.0.state().granules.can_return_freed() && self.0.check_usable().is_ok()
     }
 
     pub fn return_freed(&self, freed: u64) -> Result<u64, TensorError> {
@@ -689,6 +748,7 @@ impl Pool {
                 fences.extend(state.releasing.iter().map(|(_, uses)| uses.clone()));
                 fences
             };
+            self.0.check_usable().inspect_err(|_| self.fire_release_wakers())?;
             if fences.is_empty() {
                 if deferred && self.0.state().granules.owed() > 0 {
                     if let Err(error) = self.0.device.wait_host_gates_open() {
@@ -709,7 +769,7 @@ impl Pool {
                 break;
             }
             for fence in &fences {
-                fence.wait();
+                fence.retire().inspect_err(|_| self.fire_release_wakers())?;
             }
             returned += self.return_empty(false);
             let more = self.0.state().granules.owed() > 0;
@@ -728,19 +788,49 @@ impl Pool {
             }
         }
         self.wait_release_idle();
-        self.settle_pending_adopts();
+        self.settle_pending_adopts().map_err(TensorError::Execution)?;
         Ok(returned)
+    }
+
+    /// Sticky execution error from the pool's hazard domain or a failed
+    /// deferred [`AdoptFence`] wait, if any.
+    pub fn adopt_error(&self) -> Option<ExecutionError> {
+        self.0.check_usable().err().or_else(|| self.0.state().adopt_error.clone())
     }
 
     /// Wait on and settle any [`AdoptFence`]s queued by [`Slots::adopt`] on
     /// this non-blocking-free thread, flipping `AdoptFence::settled` to `true`
     /// and dropping their `DeviceCompletion`s so subsequent host reads inside
     /// `NoBlockingAllocationGuard` take the lock-free fast path.
-    fn settle_pending_adopts(&self) {
+    ///
+    /// Propagates the first GPU execution/device-lost error and records it as
+    /// sticky `PoolState::adopt_error` so neither synchronous nor background
+    /// callers silently swallow device failures.
+    fn settle_pending_adopts(&self) -> Result<(), ExecutionError> {
+        self.0.check_usable()?;
         let adopts = std::mem::take(&mut self.0.state().pending_adopts);
+        let mut first_error: Option<ExecutionError> = None;
         for fence in adopts {
-            let _ = fence.wait();
+            if let Err(error) = self.0.blocks.access.observe(fence.wait()) {
+                if error.is_unfenced() {
+                    return Err(error);
+                }
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
         }
+        if let Some(error) = first_error {
+            let mut state = self.0.state();
+            if state.adopt_error.is_none() {
+                state.adopt_error = Some(error.clone());
+            }
+            return Err(error);
+        }
+        if let Some(error) = self.0.state().adopt_error.clone() {
+            return Err(error);
+        }
+        Ok(())
     }
 
     /// Where blocks wait on flights to return, return them as those flights
@@ -761,11 +851,9 @@ impl Pool {
             if state.waiting {
                 return;
             }
-            let mut fences = state.granules.awaited().unwrap_or_default();
-            fences.extend(state.releasing.iter().map(|(_, uses)| uses.clone()));
-            if fences.is_empty() && state.pending_adopts.is_empty() {
+            let Some(fences) = self.0.pending_fences(&mut state) else {
                 return;
-            }
+            };
             state.waiting = true;
             fences
         };
@@ -779,12 +867,14 @@ impl Pool {
             // so `wake_on_release()` / `releasing()` never observe a gap before
             // newly emptied blocks have physically dropped.
             pool.return_empty(false);
-            pool.settle_pending_adopts();
+            if let Err(error) = pool.settle_pending_adopts() {
+                tracing::error!("pool: background adopt fence wait failed: {error}");
+            }
             let next = {
                 let mut state = pool.0.state();
-                let mut fences = state.granules.awaited().unwrap_or_default();
-                fences.extend(state.releasing.iter().map(|(_, uses)| uses.clone()));
-                if fences.is_empty() && state.pending_adopts.is_empty() {
+                if let Some(fences) = pool.0.pending_fences(&mut state) {
+                    Ok(fences)
+                } else {
                     state.waiting = false;
                     let wakers = if !state.is_releasing() {
                         std::mem::take(&mut state.wakers)
@@ -792,8 +882,6 @@ impl Pool {
                         Vec::new()
                     };
                     Err(wakers)
-                } else {
-                    Ok(fences)
                 }
             };
             match next {
@@ -839,7 +927,8 @@ impl Pool {
     /// they were; a refusal's error returns then.
     fn vacate_emptiest(&self, skip: &mut std::collections::BTreeSet<BlockId>) -> Result<VacateStep, TensorError> {
         let pool = &self.0;
-        let vacating = {
+        pool.check_usable()?;
+        let mut vacating = {
             let mut state = pool.state();
             let Some(block) = state.granules.emptiest_excluding(skip) else {
                 return Ok(VacateStep::None);
@@ -857,10 +946,6 @@ impl Pool {
         let (mut failure, mut stays, mut deferred) = (None, false, false);
         for (store, moved) in by_store {
             if deferred {
-                let mut state = pool.state();
-                for m in &moved {
-                    state.granules.release(m.to, None);
-                }
                 continue;
             }
             let slots = pool.state().stores.get(&store).and_then(Weak::upgrade);
@@ -872,31 +957,28 @@ impl Pool {
                 Ok(AdoptOutcome::Done(adopted)) => {
                     for (moved, adopted) in moved.iter().zip(adopted) {
                         match adopted {
-                            Adopted::Moved => {}
-                            // Its new granule goes back free.
+                            Adopted::Moved => vacating.mark_copied(moved.to),
+                            // Its new granule goes back free (released now if
+                            // block completes vacation, or atomically inside
+                            // `unvacate` if the block stays).
                             Adopted::Left => pool.state().granules.release(moved.to, None),
                             Adopted::Viewed => {
-                                pool.state().granules.release(moved.to, None);
                                 stays = true;
                             }
                         }
                     }
                 }
                 Ok(AdoptOutcome::Deferred) => {
-                    let mut state = pool.state();
-                    for m in &moved {
-                        state.granules.release(m.to, None);
-                    }
                     deferred = true;
                     stays = true;
                 }
-                // The store's moves failed: release any destination granule not
-                // already handed to a `GranuleHold` (which releases on drop).
+                // The store's moves failed: mark any destination granule already
+                // handed to a `GranuleHold` (which releases on drop) as copied;
+                // `unvacate` atomically releases every uncopied destination.
                 Err((error, owned)) => {
-                    let mut state = pool.state();
                     for (moved, is_owned) in moved.iter().zip(owned) {
-                        if !is_owned {
-                            state.granules.release(moved.to, None);
+                        if is_owned {
+                            vacating.mark_copied(moved.to);
                         }
                     }
                     failure = Some(error);
@@ -1066,15 +1148,35 @@ impl AdoptFence {
 
 static NEXT_SLAB_HOLD_ID: AtomicU64 = AtomicU64::new(1);
 
+/// Mint a strictly monotonic non-zero [`SlabLeaseId`] from `counter`.
+///
+/// Fails closed (panics) when the `u64` lease identity space is exhausted
+/// (`u64::MAX`) or corrupted (`0`) rather than wrapping around to `0` or
+/// aliasing an existing slab lease.
+pub fn mint_slab_lease_id(counter: &AtomicU64) -> SlabLeaseId {
+    let raw = counter
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| {
+            if id == 0 {
+                return None;
+            }
+            id.checked_add(1)
+        })
+        .expect("slab lease identity space exhausted");
+    SlabLeaseId::new(raw).expect("slab lease id must be non-zero")
+}
+
 /// A slab's place, held by the slab and by every view of its regions
 /// (`TensorInner::in_slab`): its store's slot, and its granule where it is
 /// a pool's. A view's bytes are that slot's slab's, which no other store
 /// holds, so binding's no-alias check finds the slot a view lies in without
 /// a search (`api::tensor::Reaching`).
 pub(crate) struct SlabHold {
-    /// Monotonic lease identity unique to this slab hold (never reused even if
-    /// the granule is later reassigned inside the same live `PoolBlock`).
-    id: u64,
+    /// Monotonic typed lease identity unique to this slab hold (never reused
+    /// even if the granule is later reassigned inside the same live `PoolBlock`).
+    id: SlabLeaseId,
+    /// Owning device ID used on drop to retire stale cache entries for `id`
+    /// without touching the physical `PoolBlock`'s `allocation_id` or sibling granules.
+    device_id: Option<u64>,
     /// The store's identity ([`Slots::id`]).
     store: u64,
     slot: usize,
@@ -1087,13 +1189,15 @@ pub(crate) struct SlabHold {
 
 impl SlabHold {
     fn new(
+        device_id: Option<u64>,
         store: u64,
         slot: usize,
         granule: Option<GranuleHold>,
         adopt: Option<Arc<AdoptFence>>,
     ) -> Arc<Self> {
         Arc::new(Self {
-            id: NEXT_SLAB_HOLD_ID.fetch_add(1, Ordering::Relaxed),
+            id: mint_slab_lease_id(&NEXT_SLAB_HOLD_ID),
+            device_id,
             store,
             slot,
             granule,
@@ -1101,14 +1205,33 @@ impl SlabHold {
         })
     }
 
-    /// Monotonic identity of this slab lease.
-    pub(crate) fn identity(&self) -> u64 {
+    /// Monotonic typed lease identity of this slab hold.
+    pub(crate) fn lease_id(&self) -> SlabLeaseId {
         self.id
+    }
+
+    /// Disassemble an exclusively-owned `SlabHold` (e.g. during slot
+    /// permutation) without running `Drop`'s cache eviction under a leaf lock;
+    /// the caller is responsible for retiring the returned `(old_id, device_id)`
+    /// once the leaf lock is released.
+    fn into_parts(
+        mut self,
+    ) -> (
+        SlabLeaseId,
+        Option<u64>,
+        u64,
+        Option<GranuleHold>,
+        Option<Arc<AdoptFence>>,
+    ) {
+        let device_id = self.device_id.take();
+        let granule = self.granule.take();
+        let adopt = self.adopt.take();
+        (self.id, device_id, self.store, granule, adopt)
     }
 
     #[cfg(test)]
     pub(crate) fn new_for_test(store: u64, slot: usize) -> Arc<Self> {
-        Self::new(store, slot, None, None)
+        Self::new(None, store, slot, None, None)
     }
 
     /// The identity of the store whose slot holds the slab.
@@ -1125,10 +1248,14 @@ impl SlabHold {
     /// this slab to finish before unordered queues or direct host access
     /// touch its bytes. Lock-free no-op once settled or for non-adopted slabs.
     pub(crate) fn wait_adopted(&self) -> Result<(), ExecutionError> {
-        match &self.adopt {
-            Some(fence) => fence.wait(),
-            None => Ok(()),
+        if let Some(granule) = &self.granule {
+            granule.pool.check_usable()?;
+            if let Some(fence) = &self.adopt {
+                granule.pool.blocks.access.observe(fence.wait())?;
+            }
+            return Ok(());
         }
+        self.adopt.as_ref().map_or(Ok(()), |fence| fence.wait())
     }
 
     /// Whether any pending slab-adoption copy (`Slots::adopt`) populating
@@ -1136,6 +1263,18 @@ impl SlabHold {
     /// no-blocking-allocation scope.
     pub(crate) fn is_adopted(&self) -> bool {
         self.adopt.as_ref().is_none_or(|fence| fence.is_settled())
+    }
+}
+
+impl Drop for SlabHold {
+    /// Retire cached index certificates and host shadows keyed to this slab
+    /// lease before `GranuleHold::drop` returns the granule to the pool.
+    /// Leaves the physical `PoolBlock`'s `allocation_id`, `write_gen`, pins,
+    /// and any live sibling granules untouched.
+    fn drop(&mut self) {
+        if let Some(device_id) = self.device_id {
+            crate::execution::dispatch::evict_device_slab_lease(device_id, self.id);
+        }
     }
 }
 
@@ -1177,11 +1316,22 @@ struct Slab {
     /// [`Slots::adopt`] detects any view created (and possibly written and
     /// dropped) during its unlocked copy phase.
     views: u64,
+    /// External backing allocation when this slot was populated by
+    /// [`SlabStore::alias_buffer_from`]; `None` for pooled, lent, or copied slabs.
+    aliased: Option<Arc<Allocation>>,
 }
 
 impl Slab {
     fn new(regions: Vec<(Arc<Allocation>, u64)>, hold: Arc<SlabHold>) -> Self {
-        Self { regions, hold, views: 0 }
+        Self { regions, hold, views: 0, aliased: None }
+    }
+
+    fn aliased(
+        regions: Vec<(Arc<Allocation>, u64)>,
+        hold: Arc<SlabHold>,
+        backing: Arc<Allocation>,
+    ) -> Self {
+        Self { regions, hold, views: 0, aliased: Some(backing) }
     }
 
     fn granule(&self) -> Option<GranuleId> {
@@ -1195,19 +1345,49 @@ impl Slab {
 #[derive(Default)]
 struct Slabs {
     slots: BTreeMap<usize, Slab>,
+    /// External allocations currently backing aliased slots
+    /// (`SlabStore::alias_buffer_from`), mapped by `Allocation::identity()` to
+    /// `(allocation, live_slot_count)`. Maintained atomically with `slots`.
+    aliased_backings: HashMap<u64, (Arc<Allocation>, usize)>,
 }
 
 impl Slabs {
     fn from_map(slots: BTreeMap<usize, Slab>) -> Self {
-        Self { slots }
+        Self { slots, aliased_backings: HashMap::new() }
+    }
+
+    fn retain_alias(&mut self, backing: &Arc<Allocation>) {
+        let entry = self.aliased_backings.entry(backing.identity())
+            .or_insert_with(|| (backing.clone(), 0));
+        entry.1 += 1;
     }
 
     fn insert(&mut self, slot: usize, slab: Slab) {
-        self.slots.insert(slot, slab);
+        if let Some(backing) = &slab.aliased {
+            self.retain_alias(backing);
+        }
+        if let Some(prev) = self.slots.insert(slot, slab) {
+            if let Some(backing) = &prev.aliased {
+                self.decrement_aliased(backing.identity());
+            }
+        }
     }
 
     fn take(&mut self, slot: usize) -> Option<Slab> {
-        self.slots.remove(&slot)
+        let slab = self.slots.remove(&slot)?;
+        if let Some(backing) = &slab.aliased {
+            self.decrement_aliased(backing.identity());
+        }
+        Some(slab)
+    }
+
+    fn decrement_aliased(&mut self, id: u64) {
+        if let std::collections::hash_map::Entry::Occupied(mut entry) = self.aliased_backings.entry(id) {
+            entry.get_mut().1 -= 1;
+            if entry.get().1 == 0 {
+                entry.remove();
+            }
+        }
     }
 }
 
@@ -1307,12 +1487,10 @@ pub(crate) struct Slots {
     table: Arc<Allocation>,
     capacity: usize,
     slab_bytes: u64,
+    /// Required byte alignment of every slab's base address (`SlabGeometry::slab_alignment`).
+    slab_alignment: u64,
     /// Each region's byte offset in a granule.
     offsets: Vec<u64>,
-    /// Per region, a globally unique synthetic allocation identity
-    /// (`fresh_allocation_identity`), disjoint from every physical
-    /// `Allocation::identity()` and from every other `(Slots, region)`.
-    region_ids: Vec<u64>,
     /// The device address every free slot names: a whole slab's bytes.
     absent: u64,
     /// The leading slots whose slabs are lent, never freed.
@@ -1326,6 +1504,10 @@ pub(crate) struct Slots {
     /// mutation (`add_slabs`, `free_slab`, `adopt`) so `SlabView::reach()`
     /// never caches stale slabs under a new generation.
     generation: AtomicU64,
+    /// Monotonic typed slab lease of the current logical table mapping, rotated
+    /// atomically alongside `generation` so `ViewGeometryKey` / `ValidatedIndexCache`
+    /// distinguish logical table remaps without rekeying `self.table`.
+    table_lease: AtomicU64,
     /// Serializes mutations (`add_slabs`, `free_slab`, `adopt`) so `slabs`
     /// stays a leaf lock for `region_view` / `backed` / `backed_count` / `reach`
     /// and is never held across `pool.state()`, `granules.grow()`,
@@ -1337,6 +1519,10 @@ pub(crate) struct Slots {
     /// never acquire the `slabs` mutex.
     backed: Box<[AtomicBool]>,
     backed_count: AtomicUsize,
+    /// Number of currently backed aliased slots (`SlabStore::alias_buffer_from`),
+    /// allowing `aliased_backings()` to skip locking `slabs` in the common case
+    /// where no slots are aliased.
+    aliased_count: AtomicUsize,
     /// The device work that last wrote the table ([`Self::adopt`] or
     /// [`Self::point_many`]), while it may still run: a later repoint is
     /// ordered after it, never a host write it could land over. Changed under
@@ -1381,11 +1567,6 @@ impl Slots {
         self.id
     }
 
-    /// The unique logical allocation identity for region `region` of this store.
-    pub(crate) fn region_identity(&self, region: usize) -> u64 {
-        self.region_ids[region]
-    }
-
     /// The leading slots whose slabs are lent: `0..lent`.
     pub(crate) fn lent(&self) -> usize {
         self.lent
@@ -1406,6 +1587,10 @@ impl Slots {
         self.capacity
     }
 
+    pub(crate) fn slab_alignment(&self) -> u64 {
+        self.slab_alignment
+    }
+
     /// A table of `regions × capacity` entries in `access`, of `contract`
     /// through `charges`: record-table storage, aligned to its entry, as every
     /// reader of an entry (a native kernel's, [`Self::point_many`]'s atomic
@@ -1422,6 +1607,126 @@ impl Slots {
             .and_then(seismic_lang::registry::record_table_bytes)
             .ok_or_else(|| TensorError::SlabLayout("a slab table's bytes overflow".into()))?;
         Ok(charges.allocate_contract(contract, bytes, seismic_lang::registry::RECORD_TABLE_ENTRY_BYTES, access)?)
+    }
+
+    /// Publish an address table only after every backed and absent address
+    /// has been resolved. A private snapshot has no mutable parent pool.
+    #[allow(clippy::too_many_arguments)]
+    fn initialized(
+        id: u64,
+        device: &Arc<DeviceInner>,
+        pool: Option<Arc<PoolShared>>,
+        table: Arc<Allocation>,
+        capacity: usize,
+        slab_bytes: u64,
+        slab_alignment: u64,
+        offsets: Vec<u64>,
+        absent: u64,
+        lent: usize,
+        lent_regions: Vec<(Arc<Allocation>, u64)>,
+        slabs: Slabs,
+    ) -> Result<Arc<Self>, TensorError> {
+        let words = seismic_lang::registry::record_table(offsets.iter().enumerate().flat_map(|(region, offset)| {
+            let regions = &slabs.slots;
+            (0..capacity).map(move |slot| match regions.get(&slot) {
+                Some(slab) => {
+                    let (allocation, at) = &slab.regions[region];
+                    device.allocation_address(allocation, *at)
+                }
+                None => absent + *offset,
+            })
+        }));
+        if !words.is_empty() {
+            table.storage().write(0, &words)?;
+        }
+        let backed = (0..capacity).map(|slot| AtomicBool::new(slot < lent)).collect::<Box<[_]>>();
+        // A live store initially holds only its lent prefix. A private
+        // table has immutable external backings for every copied slot.
+        let aliased = if slabs.aliased_backings.is_empty() {
+            0
+        } else {
+            for &slot in slabs.slots.keys() {
+                backed[slot].store(true, Ordering::Relaxed);
+            }
+            slabs.slots.len()
+        };
+        Ok(Arc::new(Self {
+            id, device: device.clone(), pool, table, capacity, slab_bytes, slab_alignment,
+            offsets, absent, lent, lent_regions,
+            generation: AtomicU64::new(0),
+            table_lease: AtomicU64::new(mint_slab_lease_id(&NEXT_SLAB_HOLD_ID).get()),
+            mutate: Mutex::new(()),
+            backed,
+            backed_count: AtomicUsize::new(slabs.slots.len()),
+            slabs: Mutex::new(slabs),
+            aliased_count: AtomicUsize::new(aliased),
+            repointed: Mutex::new(None),
+            device_repoints: AtomicU64::new(0),
+            has_pending_absent: AtomicBool::new(false),
+            pending_absent: Mutex::new(BTreeSet::new()),
+            #[cfg(test)]
+            inject_point_error: Mutex::new(None),
+        }))
+    }
+
+    /// Preserve the region-major table geometry. Only entries reachable
+    /// through the requested views carry data, every other entry points
+    /// into private zeroes. No store can add, free or repoint these slots.
+    pub(crate) fn isolated(
+        &self,
+        charges: &Charges,
+        rows: BTreeMap<usize, BTreeMap<usize, (Arc<Allocation>, u64)>>,
+    ) -> Result<Arc<Self>, TensorError> {
+        Self::isolated_table(
+            charges, self.capacity, self.slab_bytes, self.slab_alignment, self.offsets.clone(), rows,
+        )
+    }
+
+    pub(crate) fn isolated_table(
+        charges: &Charges,
+        capacity: usize,
+        slab_bytes: u64,
+        alignment: u64,
+        offsets: Vec<u64>,
+        rows: BTreeMap<usize, BTreeMap<usize, (Arc<Allocation>, u64)>>,
+    ) -> Result<Arc<Self>, TensorError> {
+        let id = crate::storage::fresh_allocation_identity();
+        let alignment = alignment.max(seismic_lang::registry::RECORD_TABLE_ENTRY_BYTES);
+        let overflow = || TensorError::SlabLayout("private slab table size overflow".into());
+        let offset = (capacity as u64).checked_mul(offsets.len() as u64)
+            .and_then(seismic_lang::registry::record_table_bytes)
+            .and_then(|n| n.checked_add(alignment - 1))
+            .map(|n| n / alignment * alignment).ok_or_else(overflow)?;
+        let holes = rows.len() < capacity || rows.values().any(|row| row.len() < offsets.len());
+        let bytes = if holes { offset.checked_add(slab_bytes).ok_or_else(overflow)? } else { offset.max(1) };
+        let table = charges.allocate_zeroed(bytes, alignment)?;
+        let absent = if holes { charges.device().allocation_address(&table, offset) } else { 0 };
+        let mut slabs = Slabs::default();
+        for (index, mut row) in rows {
+            // The regions of a lent slab can name separate allocations.
+            // Pin every such allocation in the same hazard set used for
+            // ordinary external aliases, once per slot.
+            let mut seen = BTreeSet::new();
+            for (allocation, _) in row.values() {
+                if seen.insert(allocation.identity()) {
+                    slabs.retain_alias(allocation);
+                }
+            }
+            let regions = offsets.iter().enumerate().map(|(region, base)| {
+                row.remove(&region).unwrap_or_else(|| (table.clone(), offset + *base))
+            }).collect();
+            slabs.slots.insert(
+                index,
+                Slab::new(
+                    regions,
+                    SlabHold::new(Some(charges.device().device_id()), id, index, None, None),
+                ),
+            );
+        }
+        Self::initialized(
+            id, charges.device(), None, table, capacity, slab_bytes, alignment,
+            offsets, absent, 0, Vec::new(), slabs,
+        )
     }
 
     /// Where entry `(region, slot)` lies in the table, in bytes.
@@ -1450,10 +1755,49 @@ impl Slots {
             .map(|(_, (lender, _))| lender)
     }
 
+    pub(crate) fn has_aliased_backings(&self) -> bool {
+        self.aliased_count.load(Ordering::Acquire) != 0
+    }
+
+    /// Distinct external allocations currently backing aliased slots
+    /// (`SlabStore::alias_buffer_from`), excluding the table and any lent
+    /// allocations already yielded by [`Self::lenders`]. Lock-free empty return
+    /// when no slots are aliased.
+    pub(crate) fn aliased_backings(&self) -> Vec<Arc<Allocation>> {
+        if !self.has_aliased_backings() {
+            return Vec::new();
+        }
+        self.slabs()
+            .aliased_backings
+            .values()
+            .filter(|(alloc, _)| {
+                !Arc::ptr_eq(alloc, &self.table)
+                    && !self.lent_regions.iter().any(|(lender, _)| Arc::ptr_eq(lender, alloc))
+            })
+            .map(|(alloc, _)| alloc.clone())
+            .collect()
+    }
+
     /// The table's generation now: a view's reach read after it shows
     /// every slab change before it ([`Self::point`]).
     pub(crate) fn generation(&self) -> u64 {
         self.generation.load(Ordering::Acquire)
+    }
+
+    /// Monotonic typed lease identity of the current logical slab-table mapping.
+    pub(crate) fn table_lease(&self) -> SlabLeaseId {
+        SlabLeaseId::new(self.table_lease.load(Ordering::Acquire))
+            .expect("slab table lease must be non-zero")
+    }
+
+    /// Rotate `table_lease` and bump `generation` under `self.slabs()`,
+    /// returning the superseded lease for post-lock cache retirement so
+    /// `self.slabs()` stays a strict leaf lock.
+    fn bump_table_generation(&self) -> Option<SlabLeaseId> {
+        let next = mint_slab_lease_id(&NEXT_SLAB_HOLD_ID);
+        let prev = self.table_lease.swap(next.get(), Ordering::AcqRel);
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        SlabLeaseId::new(prev)
     }
 
     /// Point each `(slot, base_address)` pair's entries, region by region, at
@@ -1531,7 +1875,13 @@ impl Slots {
             return Ok(());
         }
         let mut repointed = self.repointed();
-        let pending = repointed.as_ref().is_some_and(|written| matches!(written.completed(), Ok(false)));
+        let access = self.table.access_group();
+        access.check_usable()?;
+        let pending = if let Some(written) = repointed.as_ref() {
+            !access.observe(written.completed())?
+        } else {
+            false
+        };
         match self.table.storage().host_address().filter(|_| !pending) {
             Some(base) => {
                 let write_slot = |slot: usize, base_address: u64| {
@@ -1765,7 +2115,7 @@ impl Slots {
         let mut confirmed: Vec<usize> = Vec::with_capacity(moving.len());
         let mut previous: Vec<(usize, Slab)> = Vec::with_capacity(moving.len());
         let mut fence: Option<Arc<AdoptFence>> = None;
-        {
+        let prev_table_lease = {
             let mut slabs = self.slabs();
             for (&i, (_, to)) in moving.iter().zip(blocks) {
                 let m = &moved[i];
@@ -1781,6 +2131,7 @@ impl Slots {
                     let new_slab = Slab::new(
                         self.offsets.iter().map(|offset| (to.clone(), at(m.to) + offset)).collect(),
                         SlabHold::new(
+                            Some(self.device.device_id()),
                             self.id,
                             m.holder.slot,
                             Some(GranuleHold { pool: pool.clone(), granule: m.to }),
@@ -1799,8 +2150,13 @@ impl Slots {
                 }
             }
             if !confirmed.is_empty() {
-                self.generation.fetch_add(1, Ordering::AcqRel);
+                self.bump_table_generation()
+            } else {
+                None
             }
+        };
+        if let Some(prev) = prev_table_lease {
+            crate::execution::dispatch::evict_device_slab_lease(self.device.device_id(), prev);
         }
         let Some(fence) = fence else {
             return Ok(AdoptOutcome::Done(adopted));
@@ -1827,15 +2183,21 @@ impl Slots {
                 if previous.is_empty() {
                     return;
                 }
-                let rolled_back = {
+                let (rolled_back, prev_table_lease) = {
                     let mut slabs = self.slots.slabs();
                     let rolled_back: Vec<Option<Slab>> = previous
                         .into_iter()
                         .map(|(slot, old)| slabs.slots.insert(slot, old))
                         .collect();
-                    self.slots.generation.fetch_add(1, Ordering::AcqRel);
-                    rolled_back
+                    let prev_table_lease = self.slots.bump_table_generation();
+                    (rolled_back, prev_table_lease)
                 };
+                if let Some(prev) = prev_table_lease {
+                    crate::execution::dispatch::evict_device_slab_lease(
+                        self.slots.device.device_id(),
+                        prev,
+                    );
+                }
                 self.fence.failed(reason);
                 drop(rolled_back);
             }
@@ -1899,81 +2261,13 @@ impl Slots {
         Ok(AdoptOutcome::Done(adopted))
     }
 
-    /// A store of fixed slabs, one region of `representation` over
-    /// `extents` (a slab's rows) each, holding `images` (`None` a free
-    /// slot), in storage of their own: a slab view's copy
-    /// (`TensorInner::copy_of`). Its free slots name its first slab.
-    pub(crate) fn copy(
-        charges: &Charges,
-        representation: RepresentationId,
-        extents: &[u64],
-        images: &[Option<Vec<u8>>],
-    ) -> Result<Arc<Self>, TensorError> {
-        let device = charges.device();
-        let id = crate::driver::fresh_allocation_identity();
-        let capacity = images.len();
-        let table = Self::allocate_table(charges, Contract::DeviceOnly, 1, capacity, None)?;
-        let slabs = images
-            .iter()
-            .enumerate()
-            .map(|(slot, image)| {
-                image
-                    .as_ref()
-                    .map(|bytes| {
-                        let slab = TensorInner::from_host_in(charges, representation, extents, bytes, Some(table.access_group().clone()))?;
-                        Ok::<_, TensorError>(Slab::new(
-                            vec![(slab.allocation().clone(), 0)],
-                            SlabHold::new(id, slot, None, None),
-                        ))
-                    })
-                    .transpose()
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let address = |slab: &Slab| device.allocation_address(&slab.regions[0].0, 0);
-        let absent = slabs.iter().flatten().next().map_or(0, address);
-        let words = seismic_lang::registry::record_table(slabs.iter().map(|slab| slab.as_ref().map_or(absent, address)));
-        // Fresh: nothing uses it yet.
-        table.storage().write(0, &words)?;
-        let backed: Box<[AtomicBool]> = slabs
-            .iter()
-            .map(|slab| AtomicBool::new(slab.is_some()))
-            .collect();
-        let backed_count = AtomicUsize::new(slabs.iter().filter(|slab| slab.is_some()).count());
-        Ok(Arc::new(Self {
-            id,
-            device: device.clone(),
-            pool: None,
-            table,
-            capacity,
-            slab_bytes: crate::layout::canonical(representation, extents)?.byte_len,
-            offsets: vec![0],
-            region_ids: vec![crate::driver::fresh_allocation_identity()],
-            absent,
-            lent: 0,
-            lent_regions: Vec::new(),
-            generation: AtomicU64::new(0),
-            mutate: Mutex::new(()),
-            slabs: Mutex::new(Slabs::from_map(
-                slabs
-                    .into_iter()
-                    .enumerate()
-                    .filter_map(|(slot, slab)| slab.map(|slab| (slot, slab)))
-                    .collect(),
-            )),
-            backed,
-            backed_count,
-            repointed: Mutex::new(None),
-            device_repoints: AtomicU64::new(0),
-            has_pending_absent: AtomicBool::new(false),
-            pending_absent: Mutex::new(BTreeSet::new()),
-            #[cfg(test)]
-            inject_point_error: Mutex::new(None),
-        }))
-    }
 }
 
 impl Drop for Slots {
     fn drop(&mut self) {
+        if let Some(lease) = SlabLeaseId::new(self.table_lease.load(Ordering::Acquire)) {
+            crate::execution::dispatch::evict_device_slab_lease(self.device.device_id(), lease);
+        }
         if let Some(pool) = &self.pool {
             pool.state().stores.remove(&self.id);
         }
@@ -2006,6 +2300,7 @@ impl SlabStore {
     /// Where `charges` are of another device than the pool's.
     pub fn in_pool(charges: &Charges, pool: &Pool, geometry: SlabGeometry, lent: &[Arc<TensorInner>]) -> Result<Self, TensorError> {
         let shared = &pool.0;
+        shared.check_usable()?;
         let refused = |why: String| TensorError::SlabLayout(why);
         if geometry.rows_per_slab == 0 {
             return Err(refused("a slab holds at least one row".into()));
@@ -2037,7 +2332,7 @@ impl SlabStore {
         }
         let device = &shared.device;
         charges.of_device(device);
-        let id = crate::driver::fresh_allocation_identity();
+        let id = crate::storage::fresh_allocation_identity();
         let capacity = geometry.capacity;
         let mut slabs = BTreeMap::new();
         let lent_slabs = match lent {
@@ -2086,7 +2381,13 @@ impl SlabStore {
                             Ok::<_, TensorError>((tensor.allocation().clone(), tensor.byte_offset() + slot as u64 * bytes))
                         })
                         .collect::<Result<Vec<_>, _>>()?;
-                    slabs.insert(slot, Slab::new(regions, SlabHold::new(id, slot, None, None)));
+                    slabs.insert(
+                        slot,
+                        Slab::new(
+                            regions,
+                            SlabHold::new(Some(device.device_id()), id, slot, None, None),
+                        ),
+                    );
                 }
                 count
             }
@@ -2116,50 +2417,14 @@ impl SlabStore {
         )?;
         let offsets = geometry.regions.iter().map(|(_, _, offset)| *offset).collect::<Vec<_>>();
         let absent = device.allocation_address(&shared.absent.allocation, 0);
-        let slots = Arc::new(Slots {
-            id,
-            device: device.clone(),
-            pool: Some(shared.clone()),
-            table,
-            capacity,
-            slab_bytes: geometry.slab_bytes,
-            region_ids: (0..offsets.len())
-                .map(|_| crate::driver::fresh_allocation_identity())
-                .collect(),
-            offsets,
-            absent,
-            lent: lent_slabs,
-            lent_regions: lent.iter().map(|tensor| (tensor.allocation().clone(), tensor.byte_offset())).collect(),
-            generation: AtomicU64::new(0),
-            mutate: Mutex::new(()),
-            slabs: Mutex::new(Slabs::default()),
-            backed: (0..capacity)
-                .map(|slot| AtomicBool::new(slot < lent_slabs))
-                .collect(),
-            backed_count: AtomicUsize::new(lent_slabs),
-            repointed: Mutex::new(None),
-            device_repoints: AtomicU64::new(0),
-            has_pending_absent: AtomicBool::new(false),
-            pending_absent: Mutex::new(BTreeSet::new()),
-            #[cfg(test)]
-            inject_point_error: Mutex::new(None),
-        });
-        let words = seismic_lang::registry::record_table((0..slots.offsets.len()).flat_map(|region| {
-            let slots = &slots;
-            let slabs = &slabs;
-            (0..capacity).map(move |slot| match slabs.get(&slot) {
-                Some(slab) => {
-                    let (allocation, offset) = &slab.regions[region];
-                    slots.device.allocation_address(allocation, *offset)
-                }
-                None => slots.absent + slots.offsets[region],
-            })
-        }));
-        // Fresh: nothing uses it yet.
-        slots.table.storage().write(0, &words)?;
-        *slots.slabs() = Slabs::from_map(slabs);
+        let slots = Slots::initialized(
+            id, device, Some(shared.clone()), table, capacity, geometry.slab_bytes,
+            geometry.slab_alignment, offsets, absent, lent_slabs,
+            lent.iter().map(|tensor| (tensor.allocation().clone(), tensor.byte_offset())).collect(),
+            Slabs::from_map(slabs),
+        )?;
         shared.state().stores.insert(slots.id, Arc::downgrade(&slots));
-        let aliases = (0..geometry.regions.len()).map(|_| crate::driver::fresh_allocation_identity()).collect();
+        let aliases = (0..geometry.regions.len()).map(|_| crate::storage::fresh_allocation_identity()).collect();
         Ok(Self { slots, geometry, aliases })
     }
 
@@ -2195,6 +2460,19 @@ impl SlabStore {
     /// work rather than immediately visible.
     pub fn device_repoints(&self) -> u64 {
         self.slots.device_repoints.load(Ordering::Acquire)
+    }
+
+    /// Test-only fault injection hook forcing `point_many` repoints on this
+    /// store to fail with `error` (or clearing the fault when `None`).
+    #[cfg(test)]
+    pub(crate) fn set_inject_point_error(&self, error: Option<ExecutionError>) {
+        *self.slots.inject_point_error.lock().expect("inject lock") = error;
+    }
+
+    /// Test-only accessor for this store's `pool.absent` sentinel address.
+    #[cfg(test)]
+    pub(crate) fn absent_address(&self) -> u64 {
+        self.slots.absent
     }
 
     /// Region `region`'s table: `[capacity, 2]` u32, one 64-bit address an
@@ -2284,6 +2562,7 @@ impl SlabStore {
         }
         let slots = &self.slots;
         let pool = slots.pool.as_ref().expect("a store that adds slabs is a pool's");
+        pool.check_usable()?;
         // Serialize mutations under `mutate` while keeping `slabs` a leaf lock:
         // `region_view` (called by request service to answer parked GPU kernels)
         // only acquires `slabs`, so it never blocks behind `pool.grow_once()`,
@@ -2323,6 +2602,7 @@ impl SlabStore {
                     };
                     let block = state.granules.block(granule.block).allocation.clone();
                     let hold = SlabHold::new(
+                        Some(slots.device.device_id()),
                         slots.id,
                         slot,
                         Some(GranuleHold { pool: pool.clone(), granule }),
@@ -2342,6 +2622,9 @@ impl SlabStore {
                 pool.grow_once(fill).map_err(TensorError::Execution)?;
             }
         }
+        // Taking a granule can poll a different granule's fence and
+        // discover that this shared hazard domain lost retirement.
+        pool.check_usable()?;
         let mut copies = Vec::new();
         if fill == SlabFill::Zeroed {
             // No work in flight reads a claimed granule: its last reader ended.
@@ -2352,7 +2635,7 @@ impl SlabStore {
             for item in &claimed {
                 if !item.fresh {
                     match item.block.storage().host_address() {
-                        Some(_) => crate::driver::write_zeros(item.block.storage(), item.base, slots.slab_bytes)?,
+                        Some(_) => crate::storage::write_zeros(item.block.storage(), item.base, slots.slab_bytes)?,
                         None => copies.push(MoveStep::Copy {
                             source: &pool.absent.allocation,
                             source_offset: 0,
@@ -2399,7 +2682,7 @@ impl SlabStore {
             let updates: Vec<(usize, u64)> = claimed.iter().map(|item| (item.slot, item.address)).collect();
             slots.point_many(&updates)?;
         }
-        {
+        let prev_table_lease = {
             let mut slabs = slots.slabs();
             let added = claimed.len();
             for item in claimed {
@@ -2414,7 +2697,10 @@ impl SlabStore {
                 slots.backed[slot].store(true, Ordering::Release);
             }
             slots.backed_count.fetch_add(added, Ordering::Release);
-            slots.generation.fetch_add(1, Ordering::AcqRel);
+            slots.bump_table_generation()
+        };
+        if let Some(prev) = prev_table_lease {
+            crate::execution::dispatch::evict_device_slab_lease(slots.device.device_id(), prev);
         }
         Ok(free_slots)
     }
@@ -2440,11 +2726,16 @@ impl SlabStore {
             return Ok(Vec::new());
         }
         let slots = &self.slots;
+        slots.table.access_group().check_usable()?;
+        backing.allocation().access_group().check_usable()?;
         if !Arc::ptr_eq(backing.device(), &slots.device) {
             return Err(TensorError::SlabLayout("aliased backing tensor is on a different device".into()));
         }
         if backing.is_slab_view() || backing.slab_hold().is_some() {
             return Err(TensorError::SlabLayout("aliased backing tensor must not be a slab view".into()));
+        }
+        if backing.is_read_only() {
+            return Err(TensorError::SlabLayout("aliased backing tensor must not be read-only".into()));
         }
         if slot_stride_bytes < slots.slab_bytes {
             return Err(TensorError::SlabLayout(format!(
@@ -2470,6 +2761,19 @@ impl SlabStore {
                 backing.byte_len()
             )));
         }
+        let backing_offset = backing.byte_offset();
+        for i in 0..count {
+            let base = backing_offset
+                .checked_add((i as u64) * slot_stride_bytes)
+                .ok_or_else(|| TensorError::SlabLayout("aliased slot offset overflows".into()))?;
+            if base % slots.slab_alignment != 0 {
+                return Err(TensorError::SlabLayout(format!(
+                    "aliased slot {} offset {base} is not aligned to slab alignment {}",
+                    start_slot + i,
+                    slots.slab_alignment
+                )));
+            }
+        }
         let _mutate = slots.mutate();
         {
             let slabs = slots.slabs();
@@ -2480,7 +2784,6 @@ impl SlabStore {
             }
         }
         let allocation = backing.allocation().clone();
-        let backing_offset = backing.byte_offset();
         let updates: Vec<(usize, u64)> = (0..count)
             .map(|i| {
                 let slot = start_slot + i;
@@ -2490,23 +2793,28 @@ impl SlabStore {
             })
             .collect();
         slots.point_many(&updates)?;
-        {
+        let prev_table_lease = {
             let mut slabs = slots.slabs();
             for i in 0..count {
                 let slot = start_slot + i;
                 let base = backing_offset + (i as u64) * slot_stride_bytes;
-                let hold = SlabHold::new(slots.id, slot, None, None);
+                let hold = SlabHold::new(Some(slots.device.device_id()), slots.id, slot, None, None);
                 slabs.insert(
                     slot,
-                    Slab::new(
+                    Slab::aliased(
                         slots.offsets.iter().map(|offset| (allocation.clone(), base + offset)).collect(),
                         hold,
+                        allocation.clone(),
                     ),
                 );
                 slots.backed[slot].store(true, Ordering::Release);
             }
             slots.backed_count.fetch_add(count, Ordering::Release);
-            slots.generation.fetch_add(1, Ordering::AcqRel);
+            slots.aliased_count.fetch_add(count, Ordering::Release);
+            slots.bump_table_generation()
+        };
+        if let Some(prev) = prev_table_lease {
+            crate::execution::dispatch::evict_device_slab_lease(slots.device.device_id(), prev);
         }
         Ok((start_slot..end_slot).collect())
     }
@@ -2534,6 +2842,7 @@ impl SlabStore {
             return Ok(());
         }
         let slots = &self.slots;
+        slots.table.access_group().check_usable()?;
         let mut forward: BTreeMap<usize, usize> = BTreeMap::new();
         let mut incoming: BTreeSet<usize> = BTreeSet::new();
         for &(from, to) in &filtered {
@@ -2647,8 +2956,9 @@ impl SlabStore {
                 }
             }
             // Rotate `Slab` ownership in `slabs` without dropping any `GranuleHold`.
-            {
+            let (evict_holds, prev_table_lease) = {
                 let mut slabs = slots.slabs();
+                let mut evict_holds = Vec::new();
                 for cycle in &pointer_cycles {
                     let taken: Vec<Slab> = cycle
                         .iter()
@@ -2659,11 +2969,22 @@ impl SlabStore {
                         let inner = Arc::try_unwrap(slab.hold)
                             .ok()
                             .expect("validated strong_count == 1 under mutate lock");
-                        let hold = SlabHold::new(inner.store, to, inner.granule, inner.adopt);
+                        let (old_id, device_id, store, granule, adopt) = inner.into_parts();
+                        if let Some(dev_id) = device_id {
+                            evict_holds.push((dev_id, old_id));
+                        }
+                        let hold = SlabHold::new(device_id, store, to, granule, adopt);
                         slabs.insert(to, Slab::new(slab.regions, hold));
                     }
                 }
-                slots.generation.fetch_add(1, Ordering::AcqRel);
+                let prev_table_lease = slots.bump_table_generation();
+                (evict_holds, prev_table_lease)
+            };
+            for (dev_id, old_id) in evict_holds {
+                crate::execution::dispatch::evict_device_slab_lease(dev_id, old_id);
+            }
+            if let Some(prev) = prev_table_lease {
+                crate::execution::dispatch::evict_device_slab_lease(slots.device.device_id(), prev);
             }
             slots.point_many(&updates)?;
         }
@@ -2774,7 +3095,13 @@ impl SlabStore {
                 }
             }
             if let Some(completion) = last_completion {
-                completion.ended()?;
+                completion.ended().inspect_err(|error| {
+                    if error.is_unfenced() {
+                        for (allocation, _) in slot_regions.values().chain(&transient_scratch).flatten() {
+                            allocation.quarantine_unfenced(error.clone());
+                        }
+                    }
+                })?;
             }
         }
         Ok(())
@@ -2800,7 +3127,8 @@ impl SlabStore {
     /// registered with `DeviceInner::pending_slab_repairs` (flushed before the
     /// next device compute submission, table read, or table repoint), while the
     /// slabs and their granules are freed immediately so empty pool blocks can
-    /// be returned to relieve memory pressure. Refused (`SlabLayout`) if any
+    /// be returned to relieve memory pressure. Loss of a physical fence leaves
+    /// the slabs backed and closes the pool. Refused (`SlabLayout`) if any
     /// index is a lent slot.
     pub fn free_slabs(&self, indices: &[usize]) -> Result<usize, TensorError> {
         let slots = &self.slots;
@@ -2827,28 +3155,45 @@ impl SlabStore {
             return Ok(0);
         }
         let updates: Vec<(usize, u64)> = present.iter().map(|&slot| (slot, slots.absent)).collect();
-        if let Err(error) = slots.point_many(&updates) {
+        if let Err(error) = slots.table.access_group().observe(slots.point_many(&updates)) {
+            // A lost repoint fence leaves the table capable of reaching
+            // either address. Keep the slot and every backing it owns.
+            if slots.table.is_quarantined() {
+                return Err(TensorError::Execution(error));
+            }
             tracing::warn!(
                 slots = present.len(),
                 "deferring absent-slab table repoint for freed slots after device error: {error}"
             );
             slots.defer_absent_repoints(&present);
         }
-        let removed: Vec<Slab> = {
+        let (removed, prev_table_lease): (Vec<Slab>, Option<SlabLeaseId>) = {
             let mut slabs = slots.slabs();
             let mut removed = Vec::with_capacity(present.len());
+            let mut aliased_removed = 0usize;
             for &slot in &present {
                 if let Some(slab) = slabs.take(slot) {
                     slots.backed[slot].store(false, Ordering::Release);
+                    if slab.aliased.is_some() {
+                        aliased_removed += 1;
+                    }
                     removed.push(slab);
                 }
             }
-            if !removed.is_empty() {
+            let prev_table_lease = if !removed.is_empty() {
                 slots.backed_count.fetch_sub(removed.len(), Ordering::Release);
-                slots.generation.fetch_add(1, Ordering::AcqRel);
-            }
-            removed
+                if aliased_removed > 0 {
+                    slots.aliased_count.fetch_sub(aliased_removed, Ordering::Release);
+                }
+                slots.bump_table_generation()
+            } else {
+                None
+            };
+            (removed, prev_table_lease)
         };
+        if let Some(prev) = prev_table_lease {
+            crate::execution::dispatch::evict_device_slab_lease(slots.device.device_id(), prev);
+        }
         let count = removed.len();
         drop(removed);
         Ok(count)
@@ -2858,7 +3203,7 @@ impl SlabStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::driver::DeviceQueue;
+    use crate::storage::DeviceQueue;
 
     /// Work in flight on a pool until the test ends it, recording each
     /// thread that waited on it.
@@ -2891,6 +3236,83 @@ mod tests {
             }
             Ok(())
         }
+    }
+
+    #[test]
+    fn unfenced_pool_return_preserves_the_charge_and_stops_waiting() {
+        struct Lost(AtomicUsize);
+        impl DeviceCompletion for Lost {
+            fn completed(&self) -> Result<bool, ExecutionError> {
+                Ok(false)
+            }
+
+            fn ended(&self) -> Result<(), ExecutionError> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Err(ExecutionError::SynchronizationFailed("lost pool fence".into()).unfenced())
+            }
+        }
+
+        let catalog = crate::devices::Devices::discover(&[]).unwrap();
+        let id = catalog.resolve(seismic_topology::ExecutorSelector::HostCpu).unwrap();
+        let device = catalog.open(id).unwrap();
+        let topology = catalog.topology();
+        let store = topology.first_store(topology.executor(id).unwrap(), Contract::DeviceOnly).unwrap();
+        for background in [false, true] {
+            let tally = crate::memory::Tally::unbounded(topology.store_identity(store).unwrap());
+            let charges = Charges::in_store(&device, Contract::DeviceOnly, Arc::new(tally.clone()));
+            let pool = Pool::open(&PoolCharges::one(&charges), Contract::DeviceOnly,
+                BLOCK_ALIGNMENT, BLOCK_ALIGNMENT).unwrap();
+            pool.grow().unwrap();
+            let charged = tally.held();
+            let lost = Arc::new(Lost(AtomicUsize::new(0)));
+            pool.0.absent.allocation.record_device_use(DeviceQueue::Transfer(0), lost.clone(), false);
+            if background {
+                pool.return_empty_blocks();
+                pool.join_waiters();
+            }
+            assert!(matches!(pool.return_freed_sync(0),
+                Err(TensorError::Execution(error)) if error.is_unfenced()));
+            assert!(pool.adopt_error().is_some_and(|e| e.is_unfenced()));
+            assert!(!pool.releasing());
+            assert_eq!(pool.free_granules(), 0);
+            assert_eq!(pool.held_bytes(), charged);
+            assert!(matches!(pool.grow(),
+                Err(TensorError::Execution(error)) if error.is_unfenced()));
+            drop(pool);
+            assert_eq!(lost.0.load(Ordering::Relaxed), 1);
+            assert_eq!(tally.held(), charged, "unknown execution must retain backing and charge");
+        }
+    }
+
+    #[test]
+    fn unfenced_table_repoint_preserves_the_slot_and_all_backings() {
+        let catalog = crate::devices::Devices::discover(&[]).unwrap();
+        let id = catalog.resolve(seismic_topology::ExecutorSelector::HostCpu).unwrap();
+        let device = catalog.open(id).unwrap();
+        let charges = Charges::tally(&device);
+        let pool = Pool::open(&PoolCharges::one(&charges), Contract::DeviceOnly,
+            BLOCK_ALIGNMENT, 2 * BLOCK_ALIGNMENT).unwrap();
+        let slabs = SlabStore::in_pool(&charges, &pool, SlabGeometry {
+            rows_per_slab: 1,
+            logical_rows: 2,
+            capacity: 2,
+            slab_bytes: BLOCK_ALIGNMENT,
+            slab_alignment: BLOCK_ALIGNMENT,
+            regions: vec![(seismic_lang::registry::dense(seismic_lang::types::DType::I32), vec![1], 0)],
+        }, &[]).unwrap();
+        let slot = slabs.add_slab(SlabFill::Zeroed).unwrap();
+        let before = pool.held_bytes();
+        let lost = ExecutionError::SynchronizationFailed("lost table fence".into()).unfenced();
+        slabs.set_inject_point_error(Some(lost.clone()));
+        assert!(matches!(slabs.free_slab(slot), Err(TensorError::Execution(e)) if e == lost));
+        slabs.set_inject_point_error(None);
+        assert!(slabs.is_backed(slot));
+        assert_eq!(pool.held_bytes(), before);
+        assert_eq!(pool.free_granules(), 0);
+        assert!(matches!(
+            slabs.add_slab(SlabFill::Zeroed),
+            Err(TensorError::Execution(e)) if e == lost
+        ));
     }
 
     /// A vacate spends only the enqueue of its moves beside the pool's work
@@ -3754,6 +4176,46 @@ mod tests {
         assert_eq!(ended_calls.load(Ordering::Acquire), 1);
     }
 
+    #[test]
+    fn settle_pending_adopts_propagates_sync_and_records_background_errors() {
+        let catalog = crate::devices::Devices::discover(&[]).unwrap();
+        let id = catalog.resolve(seismic_topology::ExecutorSelector::HostCpu).unwrap();
+        let device = catalog.open(id).unwrap();
+        let charges = Charges::tally(&device);
+        let (granule, block) = (1 << 16, 1 << 18);
+
+        // 1. Synchronous `return_freed_sync` propagates AdoptFence failure.
+        let pool_sync = Pool::open(&PoolCharges::one(&charges), Contract::DeviceOnly, granule, block).unwrap();
+        let failing_sync = Arc::new(AdoptFence::pending());
+        failing_sync.failed("simulated GPU device lost".into());
+        pool_sync.0.state().pending_adopts.push(failing_sync);
+        let err = pool_sync.return_freed_sync(0).unwrap_err();
+        assert!(
+            matches!(err, TensorError::Execution(ExecutionError::SubmissionFailed(ref msg)) if msg.contains("simulated GPU device lost")),
+            "expected SubmissionFailed error, got {err:?}"
+        );
+        assert!(pool_sync.adopt_error().is_some());
+
+        // 2. Background `spawn_await_owed` records sticky `adopt_error`, and a later
+        //    `return_freed_sync` surfaces it rather than silently succeeding.
+        let pool_bg = Pool::open(&PoolCharges::one(&charges), Contract::DeviceOnly, granule, block).unwrap();
+        let failing_bg = Arc::new(AdoptFence::pending());
+        failing_bg.failed("background device lost".into());
+        pool_bg.0.state().pending_adopts.push(failing_bg);
+        pool_bg.await_owed();
+        pool_bg.join_waiters();
+        assert!(
+            matches!(pool_bg.adopt_error(), Some(ExecutionError::SubmissionFailed(ref msg)) if msg.contains("background device lost")),
+            "expected sticky background adopt_error, got {:?}",
+            pool_bg.adopt_error()
+        );
+        let err_bg = pool_bg.return_freed_sync(0).unwrap_err();
+        assert!(
+            matches!(err_bg, TensorError::Execution(ExecutionError::SubmissionFailed(ref msg)) if msg.contains("background device lost")),
+            "expected sticky error on return_freed_sync, got {err_bg:?}"
+        );
+    }
+
     /// While `Slots::adopt` Phase 4 is still submitting table repoints
     /// (`AdoptFence` in `Pending`), `region_view` returns immediately under
     /// `NoBlockingAllocationGuard`; `wait_adopted` blocks until submission
@@ -3847,26 +4309,22 @@ mod tests {
     }
 
     #[test]
-    fn wait_adopted_tensors_blocks_until_stalled_adopt_fence_settles_for_transfer_kernels() {
-        struct CountingCompletion {
-            flight: Arc<Flight>,
-            completed_calls: Arc<AtomicU64>,
-            ended_calls: Arc<AtomicU64>,
+    fn transfer_waits_for_destination_slab_adoption_before_copy() {
+        use crate::native::transfer::{TransferInner, TransferItem, TransferRun};
+
+        struct Adoption {
+            flight: InFlight,
+            waiting: std::sync::mpsc::Sender<()>,
         }
 
-        impl DeviceCompletion for CountingCompletion {
+        impl DeviceCompletion for Adoption {
             fn completed(&self) -> Result<bool, ExecutionError> {
-                self.completed_calls.fetch_add(1, Ordering::AcqRel);
-                Ok(*self.flight.done.lock().unwrap())
+                self.flight.completed()
             }
 
             fn ended(&self) -> Result<(), ExecutionError> {
-                self.ended_calls.fetch_add(1, Ordering::AcqRel);
-                let mut done = self.flight.done.lock().unwrap();
-                while !*done {
-                    done = self.flight.ended.wait(done).unwrap();
-                }
-                Ok(())
+                self.waiting.send(()).unwrap();
+                self.flight.ended()
             }
         }
 
@@ -3889,13 +4347,11 @@ mod tests {
         slabs.add_slab(SlabFill::Zeroed).unwrap();
 
         let flight = Arc::new(Flight::default());
-        let completed_calls = Arc::new(AtomicU64::new(0));
-        let ended_calls = Arc::new(AtomicU64::new(0));
+        let (waiting, started) = std::sync::mpsc::channel();
         let fence = Arc::new(AdoptFence::pending());
-        fence.submitted(Some(Arc::new(CountingCompletion {
-            flight: flight.clone(),
-            completed_calls: completed_calls.clone(),
-            ended_calls: ended_calls.clone(),
+        fence.submitted(Some(Arc::new(Adoption {
+            flight: InFlight(Arc::clone(&flight)),
+            waiting,
         })));
         {
             let mut guard = slabs.slots.slabs();
@@ -3903,31 +4359,135 @@ mod tests {
             Arc::get_mut(&mut slab.hold).expect("unique slab hold").adopt = Some(fence);
         }
 
-        let input_view = Arc::new(slabs.slab_region(0, 0).unwrap().unwrap());
-        let output_view = Arc::new(slabs.slab_region(1, 0).unwrap().unwrap());
+        let input_view = slabs.slab_region(0, 0).unwrap().unwrap();
+        let output_view = slabs.slab_region(1, 0).unwrap().unwrap();
         assert!(input_view.is_adopted());
         assert!(!output_view.is_adopted());
 
-        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let done_bg = Arc::clone(&done);
+        let queue = TransferInner::new(&device).unwrap();
         let handle = std::thread::spawn(move || {
-            crate::native::transfer::TransferInner::wait_adopted_tensors([&input_view, &output_view])
-                .expect("wait_adopted_tensors succeeds once adoption finishes");
-            done_bg.store(true, Ordering::Release);
+            queue.copy(&[TransferItem::Run(TransferRun {
+                source: &input_view,
+                source_offset: 0,
+                destination: &output_view,
+                destination_offset: 0,
+                bytes: 4,
+            })])
         });
 
-        // While adoption is stalled, transfer-kernel pre-issue wait MUST block
-        // even though all public caller waits are satisfied.
-        std::thread::sleep(std::time::Duration::from_millis(30));
-        assert!(
-            !done.load(Ordering::Acquire),
-            "transfer kernel must wait on stalled AdoptFence before issue"
-        );
-
+        let entered_wait = started.recv_timeout(std::time::Duration::from_secs(5));
+        let finished_early = handle.is_finished();
         flight.complete();
-        handle.join().expect("waiter thread joins cleanly");
-        assert!(done.load(Ordering::Acquire));
-        assert!(ended_calls.load(Ordering::Acquire) >= 1);
+        let value = handle.join().unwrap().unwrap();
+        entered_wait.expect("the transfer must wait on the destination's adoption fence");
+        assert!(!finished_early);
+        assert_eq!(value, 1);
+    }
+
+    #[test]
+    fn alias_buffer_from_rejects_read_only_and_misaligned_backings() {
+        let catalog = crate::devices::Devices::discover(&[]).unwrap();
+        let id = catalog.resolve(seismic_topology::ExecutorSelector::HostCpu).unwrap();
+        let device = catalog.open(id).unwrap();
+        let charges = Charges::tally(&device);
+        let pool = Pool::open(&PoolCharges::one(&charges), Contract::DeviceOnly, 1 << 16, 1 << 18).unwrap();
+        let i32s = seismic_lang::registry::dense(seismic_lang::types::DType::I32);
+        let elems_per_slab = BLOCK_ALIGNMENT / 4;
+        let geometry = SlabGeometry {
+            rows_per_slab: 1,
+            logical_rows: 4,
+            capacity: 4,
+            slab_bytes: BLOCK_ALIGNMENT,
+            slab_alignment: BLOCK_ALIGNMENT,
+            regions: vec![(i32s, vec![elems_per_slab], 0)],
+        };
+        let slabs = SlabStore::in_pool(&charges, &pool, geometry, &[]).unwrap();
+
+        let backing = TensorInner::zeros(&charges, i32s, &[elems_per_slab * 4]).unwrap();
+
+        // 1) Read-only backing must be rejected.
+        let ro = TensorInner::mirrored(&charges, &backing).unwrap();
+        assert!(ro.is_read_only());
+        let err = slabs
+            .alias_buffer_from(0, 2, &ro, BLOCK_ALIGNMENT)
+            .expect_err("read-only backing must be rejected");
+        assert!(err.to_string().contains("read-only"), "unexpected error: {err}");
+
+        // 2) Misaligned backing byte_offset must be rejected (16 i32s = 64 bytes).
+        let misaligned_view = backing.slice_leading(16, 16 + elems_per_slab * 2).unwrap();
+        let err = slabs
+            .alias_buffer_from(0, 1, &misaligned_view, BLOCK_ALIGNMENT)
+            .expect_err("misaligned backing_offset must be rejected");
+        assert!(err.to_string().contains("not aligned"), "unexpected error: {err}");
+
+        // 3) Misaligned slot_stride_bytes (when count > 1) must be rejected.
+        let err = slabs
+            .alias_buffer_from(0, 2, &backing, BLOCK_ALIGNMENT + 64)
+            .expect_err("misaligned slot_stride_bytes must be rejected");
+        assert!(err.to_string().contains("not aligned"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn alias_buffer_from_tracks_bound_allocations_and_slab_reach_until_freed() {
+        let catalog = crate::devices::Devices::discover(&[]).unwrap();
+        let id = catalog.resolve(seismic_topology::ExecutorSelector::HostCpu).unwrap();
+        let device = catalog.open(id).unwrap();
+        let charges = Charges::tally(&device);
+        let pool = Pool::open(&PoolCharges::one(&charges), Contract::DeviceOnly, 1 << 16, 1 << 18).unwrap();
+        let i32s = seismic_lang::registry::dense(seismic_lang::types::DType::I32);
+        let elems_per_slab = BLOCK_ALIGNMENT / 4;
+        let geometry = SlabGeometry {
+            rows_per_slab: 1,
+            logical_rows: 4,
+            capacity: 4,
+            slab_bytes: BLOCK_ALIGNMENT,
+            slab_alignment: BLOCK_ALIGNMENT,
+            regions: vec![(i32s, vec![elems_per_slab], 0)],
+        };
+        let slabs = SlabStore::in_pool(&charges, &pool, geometry, &[]).unwrap();
+        let view = slabs.logical_region(0).unwrap();
+        let backing = TensorInner::zeros(&charges, i32s, &[elems_per_slab * 4]).unwrap();
+
+        use crate::api::tensor::Reaching;
+        let overlaps = |span| Reaching::new(&view).meets(
+            0..view.byte_len(), &Reaching::new(&backing), span,
+        );
+        assert!(!view.bound_allocations().any(|a| Arc::ptr_eq(&a, backing.allocation())));
+        assert!(!overlaps(0..backing.byte_len()));
+
+        // Alias slots 1..3 from backing.
+        let aliased = slabs.alias_buffer_from(1, 2, &backing, BLOCK_ALIGNMENT).unwrap();
+        assert_eq!(aliased, vec![1, 2]);
+        assert!(
+            view.bound_allocations().any(|a| Arc::ptr_eq(&a, backing.allocation())),
+            "bound_allocations must include aliased external backing"
+        );
+        assert!(overlaps(0..backing.byte_len()));
+        assert!(overlaps(0..BLOCK_ALIGNMENT));
+        assert!(overlaps(BLOCK_ALIGNMENT..2 * BLOCK_ALIGNMENT));
+        assert!(!overlaps(2 * BLOCK_ALIGNMENT..backing.byte_len()));
+
+        // The same merge used by typed dispatch must order a plain write
+        // against reads through either alias of this slab backing.
+        let accesses = crate::native::merge_access(
+            view.bound_allocations().map(|a| (a.clone(), false))
+                .chain(std::iter::once((backing.allocation().clone(), true))),
+        );
+        let aliases: Vec<_> = accesses.iter().filter(|(a, _)|
+            a.access_identity() == backing.allocation().access_identity()).collect();
+        assert_eq!(aliases.len(), 1);
+        assert!(aliases[0].1);
+
+        // Free one slot: backing still tracked for remaining aliased slot.
+        assert!(slabs.free_slab(1).unwrap());
+        assert!(view.bound_allocations().any(|a| Arc::ptr_eq(&a, backing.allocation())));
+        assert!(overlaps(BLOCK_ALIGNMENT..2 * BLOCK_ALIGNMENT));
+        assert!(!overlaps(0..BLOCK_ALIGNMENT));
+
+        // Free last aliased slot: backing is released from tracking cleanly.
+        assert!(slabs.free_slab(2).unwrap());
+        assert!(!view.bound_allocations().any(|a| Arc::ptr_eq(&a, backing.allocation())));
+        assert!(!overlaps(0..backing.byte_len()));
     }
 
     #[test]
@@ -4088,7 +4648,7 @@ mod tests {
     /// `pool.absent`.
     #[test]
     fn free_slabs_defers_absent_repoint_on_device_refused_and_releases_granules_and_blocks() {
-        use seismic_compiler::errors::RefusalReading;
+        use seismic_native_target::errors::RefusalReading;
         let catalog = crate::devices::Devices::discover(&[]).unwrap();
         let id = catalog.resolve(seismic_topology::ExecutorSelector::HostCpu).unwrap();
         let device = catalog.open(id).unwrap();
@@ -4164,7 +4724,7 @@ mod tests {
     /// and remaining unbacked dirty slots with `pool.absent`.
     #[test]
     fn free_slabs_piggybacks_deferred_absent_repoints_on_add_slabs_and_reclaim() {
-        use seismic_compiler::errors::RefusalReading;
+        use seismic_native_target::errors::RefusalReading;
         let catalog = crate::devices::Devices::discover(&[]).unwrap();
         let id = catalog.resolve(seismic_topology::ExecutorSelector::HostCpu).unwrap();
         let device = catalog.open(id).unwrap();
@@ -4242,7 +4802,7 @@ mod tests {
     #[test]
     #[ignore = "requires a Vulkan host"]
     fn vulkan_free_slabs_under_device_refused_releases_blocks_and_repairs_table() {
-        use seismic_compiler::errors::RefusalReading;
+        use seismic_native_target::errors::RefusalReading;
         let catalog = crate::devices::Devices::discover(&[]).unwrap();
         let id = catalog
             .topology()
@@ -4586,6 +5146,50 @@ mod tests {
         let relocated2 = slabs.slab_region(6, 0).unwrap().unwrap();
         assert!(relocated2.is_adopted(), "return_freed_sync settles pending adopts");
         assert_eq!(relocated2.read_to_host().unwrap(), image2);
+    }
+
+    /// `free_slabs` deduplicates duplicate slot indices so `aliased_count` is
+    /// decremented exactly once per freed aliased slot.
+    #[test]
+    fn free_slabs_decrements_aliased_count_once_for_deduped_aliased_slots() {
+        let catalog = crate::devices::Devices::discover(&[]).unwrap();
+        let id = catalog.resolve(seismic_topology::ExecutorSelector::HostCpu).unwrap();
+        let device = catalog.open(id).unwrap();
+        let charges = crate::memory::Charges::tally(&device);
+        let (granule, block) = (1 << 16, 1 << 18);
+        let pool = Pool::open(&PoolCharges::one(&charges), Contract::DeviceOnly, granule, block).unwrap();
+        let i32s = seismic_lang::registry::dense(seismic_lang::types::DType::I32);
+        let geometry = SlabGeometry {
+            rows_per_slab: 4,
+            logical_rows: 4 * 4,
+            capacity: 4,
+            slab_bytes: BLOCK_ALIGNMENT,
+            slab_alignment: BLOCK_ALIGNMENT,
+            regions: vec![(i32s, vec![2], 0)],
+        };
+        let slabs = SlabStore::in_pool(&charges, &pool, geometry, &[]).unwrap();
+
+        let backing = TensorInner::zeros(&charges, i32s, &[(3 * BLOCK_ALIGNMENT) / 4]).unwrap();
+        assert_eq!(
+            slabs.alias_buffer_from(0, 3, &backing, BLOCK_ALIGNMENT).unwrap(),
+            vec![0, 1, 2]
+        );
+        assert_eq!(slabs.slots.aliased_count.load(Ordering::Acquire), 3);
+        assert_eq!(slabs.backed_count(), 3);
+        assert_eq!(slabs.slots.aliased_backings().len(), 1);
+
+        // Pass duplicate aliased slot indices: must free 2 slots and decrement
+        // `aliased_count` by 2 (never 5 / never underflow).
+        assert_eq!(slabs.free_slabs(&[1, 1, 2, 1, 2]).unwrap(), 2);
+        assert_eq!(slabs.slots.aliased_count.load(Ordering::Acquire), 1);
+        assert_eq!(slabs.backed_count(), 1);
+        assert_eq!(slabs.slots.aliased_backings().len(), 1);
+
+        // Free the remaining aliased slot with duplicate indices.
+        assert_eq!(slabs.free_slabs(&[0, 0]).unwrap(), 1);
+        assert_eq!(slabs.slots.aliased_count.load(Ordering::Acquire), 0);
+        assert_eq!(slabs.backed_count(), 0);
+        assert!(slabs.slots.aliased_backings().is_empty());
     }
 
     /// Regression for BUG-002 AB-BA lock-order inversion between

@@ -29,113 +29,99 @@ impl CollectiveDType {
     }
 }
 
-/// Convert IEEE-754 `f16` bits to `f32` (exact).
-pub fn f16_bits_to_f32(bits: u16) -> f32 {
-    let sign = u32::from(bits >> 15) << 31;
-    let exp = u32::from((bits >> 10) & 0x1f);
-    let mant = u32::from(bits & 0x03ff);
-    let f32_bits = if exp == 0 {
-        if mant == 0 {
-            sign
-        } else {
-            // Subnormal f16 -> normal f32.
-            let mut m = mant;
-            let mut e = 127 - 14;
-            while (m & 0x0400) == 0 {
-                m <<= 1;
-                e -= 1;
-            }
-            m &= 0x03ff;
-            sign | (e << 23) | (m << 13)
-        }
-    } else if exp == 0x1f {
-        // Inf / NaN.
-        sign | (0xff << 23) | (mant << 13)
-    } else {
-        sign | ((exp + (127 - 15)) << 23) | (mant << 13)
-    };
-    f32::from_bits(f32_bits)
-}
+use crate::group::{ReduceRounding, ReduceWriteMode};
+use seismic_codegen::cpu::ordered::{HostRows, OrderedFold};
+pub use seismic_lang::narrow_float::f16_to_f32 as f16_bits_to_f32;
 
-/// Convert `f32` to IEEE-754 `f16` bits with round-to-nearest-even (matching
-/// PTX `cvt.rn.f16.f32`).
+/// Binary16 wire payloads retain the high NaN bits, including the sign.
+#[inline]
 pub fn f32_to_f16_bits_rn(value: f32) -> u16 {
-    let bits = value.to_bits();
-    let sign = ((bits >> 16) & 0x8000) as u16;
-    let exp = ((bits >> 23) & 0xff) as i32;
-    let mant = bits & 0x007f_ffff;
-
-    if exp == 0xff {
-        // Inf or NaN.
-        if mant == 0 {
-            return sign | 0x7c00;
-        }
-        let nan_mant = ((mant >> 13) as u16).max(1);
-        return sign | 0x7c00 | nan_mant;
+    if value.is_nan() {
+        let bits = value.to_bits();
+        let sign = ((bits >> 16) & 0x8000) as u16;
+        let payload = ((bits >> 13) & 0x3ff) as u16;
+        sign | 0x7c00 | payload.max(1)
+    } else {
+        seismic_lang::narrow_float::f16_bits(value)
     }
-
-    let unbiased = exp - 127;
-    if unbiased > 15 {
-        // Overflow to Inf.
-        return sign | 0x7c00;
-    }
-    if unbiased >= -14 {
-        // Normal f16.
-        let h_exp = ((unbiased + 15) as u16) << 10;
-        let shifted = mant >> 13;
-        let rem = mant & 0x1fff;
-        let round_up = rem > 0x1000 || (rem == 0x1000 && (shifted & 1) != 0);
-        let h_mant = (shifted as u16) + u16::from(round_up);
-        return sign | (h_exp + h_mant);
-    }
-    if unbiased < -25 {
-        // Underflow to signed zero.
-        return sign;
-    }
-    // Subnormal f16.
-    let full_mant = mant | 0x0080_0000;
-    let shift = (-14 - unbiased) as u32 + 13;
-    let shifted = full_mant >> shift;
-    let mask = (1u32 << shift) - 1;
-    let half = 1u32 << (shift - 1);
-    let rem = full_mant & mask;
-    let round_up = rem > half || (rem == half && (shifted & 1) != 0);
-    sign | ((shifted as u16) + u16::from(round_up))
 }
 
-/// Convert `bf16` bits to `f32` (exact: shift left by 16).
 #[inline]
 pub fn bf16_bits_to_f32(bits: u16) -> f32 {
     f32::from_bits(u32::from(bits) << 16)
 }
 
-/// Convert `f32` to `bf16` bits with round-to-nearest-even (matching PTX
-/// `cvt.rn.bf16.f32`).
 #[inline]
 pub fn f32_to_bf16_bits_rn(value: f32) -> u16 {
-    let bits = value.to_bits();
-    if (bits & 0x7fff_ffff) > 0x7f80_0000 {
-        // Quiet NaN.
-        return ((bits >> 16) as u16) | 0x0040;
+    (seismic_lang::narrow_float::bf16_round(value).to_bits() >> 16) as u16
+}
+
+impl CollectiveDType {
+    fn emit(self, rows: HostRows<'_>, dst: &mut [u8], round: Option<ReduceRounding>) {
+        match self {
+            Self::F32 => rows.emit(dst, f32::from_le_bytes, f32::to_le_bytes, |v| {
+                round.map_or(v, |r| r.round_f32(v))
+            }),
+            Self::Bf16 => rows.emit(
+                dst,
+                |b| bf16_bits_to_f32(u16::from_le_bytes(b)),
+                |v| f32_to_bf16_bits_rn(v).to_le_bytes(),
+                std::convert::identity,
+            ),
+            Self::F16 => rows.emit(
+                dst,
+                |b| f16_bits_to_f32(u16::from_le_bytes(b)),
+                |v| f32_to_f16_bits_rn(v).to_le_bytes(),
+                std::convert::identity,
+            ),
+        }
     }
-    let lsb = (bits >> 16) & 1;
-    let rounding_bias = 0x7fff + lsb;
-    (bits.wrapping_add(rounding_bias) >> 16) as u16
+
+    pub(crate) fn reduce(self, fold: OrderedFold, inputs: &[&[u8]], out: &mut [u8]) {
+        self.emit(HostRows::Reduce(fold, inputs), out, None)
+    }
+}
+
+pub(crate) fn apply_reduce_write_mode(
+    dtype: CollectiveDType,
+    source: &[u8],
+    dst: &mut [u8],
+    mode: ReduceWriteMode,
+) {
+    // Narrow rows were already rounded by the reduction store. Copying
+    // without conversion also preserves signaling NaNs on exact overwrite.
+    if mode.is_overwrite() && (mode.rounding().is_none() || dtype != CollectiveDType::F32) {
+        dst.copy_from_slice(source);
+    } else {
+        dtype.emit(
+            HostRows::Map {
+                source,
+                add_destination: !mode.is_overwrite(),
+            },
+            dst,
+            mode.rounding(),
+        );
+    }
 }
 
 /// Deterministic FP32 rank-order `0..inputs.len()` `AllReduce(SUM)` writing
 /// directly into pre-allocated `out` (zero heap allocations).
 pub fn reduce_allreduce_sum_into(dtype: CollectiveDType, inputs: &[&[u8]], out: &mut [u8]) {
-    assert!(!inputs.is_empty(), "reduce_allreduce_sum_into requires at least 1 rank");
-    let bytes = out.len();
-    assert!(
-        inputs.iter().all(|buf| buf.len() == bytes),
-        "all rank buffers and output must have equal byte length"
-    );
-    let elem_bytes = dtype.element_bytes();
-    assert_eq!(bytes % elem_bytes, 0, "payload bytes must be a multiple of element_bytes");
-    let count = bytes / elem_bytes;
+    dtype.reduce(OrderedFold::Sum, inputs, out);
+}
 
+/// Deterministic CPU reference `AllReduce(SUM)` accumulating in FP32 strictly
+/// in rank order `0..inputs.len()`.
+pub fn reference_allreduce_sum(dtype: CollectiveDType, inputs: &[&[u8]]) -> Vec<u8> {
+    assert!(
+        !inputs.is_empty(),
+        "reference_allreduce_sum requires at least 1 rank"
+    );
+    let mut out = vec![0u8; inputs[0].len()];
+    let bytes = out.len();
+    assert!(inputs.iter().all(|buf| buf.len() == bytes));
+    assert_eq!(bytes % dtype.element_bytes(), 0);
+    let count = bytes / dtype.element_bytes();
     match dtype {
         CollectiveDType::F32 => {
             for i in 0..count {
@@ -173,14 +159,6 @@ pub fn reduce_allreduce_sum_into(dtype: CollectiveDType, inputs: &[&[u8]], out: 
             }
         }
     }
-}
-
-/// Deterministic CPU reference `AllReduce(SUM)` accumulating in FP32 strictly
-/// in rank order `0..inputs.len()`.
-pub fn reference_allreduce_sum(dtype: CollectiveDType, inputs: &[&[u8]]) -> Vec<u8> {
-    assert!(!inputs.is_empty(), "reference_allreduce_sum requires at least 1 rank");
-    let mut out = vec![0u8; inputs[0].len()];
-    reduce_allreduce_sum_into(dtype, inputs, &mut out);
     out
 }
 
@@ -211,4 +189,41 @@ mod tests {
         assert_eq!(f32::from_le_bytes(res_012.try_into().unwrap()), 1.0);
         assert_eq!(f32::from_le_bytes(res_021.try_into().unwrap()), 0.0);
     }
+}
+
+#[test]
+fn ordered_host_rows_preserve_wire_bits_and_rank_order() {
+    let pack = |values: &[f32]| {
+        let mut bytes = vec![0xaa];
+        bytes.extend(values.iter().flat_map(|v| v.to_le_bytes()));
+        bytes
+    };
+    let a = pack(&[-0.0, 0.0, 1e8, f32::NAN, -2.0]);
+    let b = pack(&[0.0, -0.0, -1e8, 1.0, 2.0]);
+    let c = pack(&[0.0, 0.0, 1.0, 2.0, 0.0]);
+    let inputs = [&a[1..], &b[1..], &c[1..]];
+    let mut out = [0xaa; 21];
+    let dtype = CollectiveDType::F32;
+    for (fold, expected) in [
+        (OrderedFold::Maximum, [-0.0, 0.0, 1e8, f32::NAN, 2.0]),
+        (OrderedFold::Minimum, [-0.0, 0.0, -1e8, f32::NAN, -2.0]),
+    ] {
+        dtype.reduce(fold, &inputs, &mut out[1..]);
+        assert_eq!(out.as_slice(), pack(&expected));
+    }
+    reduce_allreduce_sum_into(dtype, &inputs, &mut out[1..]);
+    assert_eq!(out[9..13], 1f32.to_le_bytes());
+    assert_eq!(out[1..5], 0f32.to_le_bytes());
+    for dtype in [CollectiveDType::F16, CollectiveDType::Bf16] {
+        let signed_nan = 0xfc01u16.to_le_bytes();
+        let mut dst = [0; 2];
+        apply_reduce_write_mode(
+            dtype,
+            &signed_nan,
+            &mut dst,
+            ReduceWriteMode::OverwriteDstRounded(ReduceRounding::F16),
+        );
+        assert_eq!(dst, signed_nan);
+    }
+    assert_eq!(f32_to_f16_bits_rn(f32::from_bits(0xff80_0001)), 0xfc01);
 }

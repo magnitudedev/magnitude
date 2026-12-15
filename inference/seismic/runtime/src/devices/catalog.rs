@@ -1,6 +1,7 @@
 use super::{OpenError, ResolveError};
 use crate::api::device::DeviceInner;
-use crate::artifacts::DeviceOptions;
+use crate::artifacts::{DeviceOptions, ProgramStore};
+use crate::execution::qualification::QualificationLog;
 use crate::memory::{DeviceStores, Store, Tally};
 use seismic_discovery::{DiscoveryError, Inventory, RuntimeStatus, Status};
 use seismic_topology::{
@@ -25,16 +26,53 @@ fn opened() -> MutexGuard<'static, HashMap<ExecutorId, Weak<DeviceInner>>> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// A session has its own discovery answers, measured services, compiled
+/// programs and execution log. Neither the inventory nor a device selector
+/// carries this capability into another catalog.
+pub(crate) struct Qualification {
+    log: Arc<QualificationLog>,
+    store: Arc<ProgramStore>,
+    opened: OnceLock<()>,
+}
+
+impl Qualification {
+    #[cfg(any(test, feature = "machine-line", feature = "fixtures"))]
+    fn new(log: QualificationLog) -> Self {
+        Self {
+            opened: OnceLock::new(),
+            log: Arc::new(log),
+            store: Arc::new(ProgramStore::new(Arc::new(crate::artifacts::MemoryStore::default()))),
+        }
+    }
+
+    pub(crate) fn store(&self) -> Arc<ProgramStore> {
+        self.store.clone()
+    }
+
+    pub(crate) fn log(&self) -> Arc<QualificationLog> {
+        self.log.clone()
+    }
+}
+
+fn same_objective(a: Option<&Arc<QualificationLog>>, b: Option<&Arc<QualificationLog>>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        _ => false,
+    }
+}
+
 /// Runtime resources over an inventory. Machine discovery and sampling
 /// belong to the inventory.
 pub struct Devices {
+    qualification: Option<Qualification>,
     inventory: Arc<Inventory>,
 }
 
 impl Devices {
     /// Devices over `inventory`, which discovers and samples the machine.
     pub fn new(inventory: Arc<Inventory>) -> Self {
-        Self { inventory }
+        Self { inventory, qualification: None }
     }
 
     /// Devices over a newly discovered inventory serving `paths`, its
@@ -59,6 +97,46 @@ impl Devices {
         self.inventory.memory_limits()
     }
 
+    /// Only the development harness and numerical fixtures can initiate qualification.
+    #[cfg(any(test, feature = "machine-line", feature = "fixtures"))]
+    pub fn discover_for_numerical_qualification(paths: &[PathBuf]) -> Result<Self, DiscoveryError> {
+        Self::discover_private(paths, QualificationLog::default())
+    }
+
+    #[cfg(feature = "machine-line")]
+    pub fn discover_for_step_experiment(paths: &[PathBuf]) -> Result<Self, DiscoveryError> {
+        Self::discover_private(paths, QualificationLog::experiment())
+    }
+
+    /// Exercise the real private opening and ledger admission in numerical
+    /// fixtures that own no external model load or memory budget.
+    #[cfg(any(test, feature = "fixtures"))]
+    pub fn open_numerical_fixture(&self, id: ExecutorId) -> Result<Arc<DeviceInner>, OpenError> {
+        let session = self.qualification.as_ref().expect("private numerical fixture catalog");
+        assert!(!session.log.is_step_experiment());
+        let topology = self.topology();
+        let executor = topology.executor(id).ok_or(OpenError::Stale(id))?;
+        let stores = tallies(&topology, executor);
+        // Serialize the session claim against an open_in on the same
+        // catalog. Independent fixtures never share the resulting device.
+        let registry = opened();
+        if session.opened.set(()).is_err() {
+            return Err(OpenError::Unavailable {
+                selector: executor.selector(),
+                reason: "private fixture already consumed its opening".into(),
+            });
+        }
+        drop(registry);
+        self.open_isolated(id, DeviceOptions::default(), stores, Some(session))
+    }
+
+    #[cfg(any(test, feature = "machine-line", feature = "fixtures"))]
+    fn discover_private(paths: &[PathBuf], log: QualificationLog) -> Result<Self, DiscoveryError> {
+        let qualification = Qualification::new(log);
+        let inventory = Arc::new(Inventory::discover(paths, qualification.store.clone())?);
+        Ok(Self { inventory, qualification: Some(qualification) })
+    }
+
     /// The inventory these devices are over.
     pub fn inventory(&self) -> &Arc<Inventory> {
         &self.inventory
@@ -76,6 +154,11 @@ impl Devices {
             .resolve(selector)
             .map(|executor| executor.id())
             .ok_or(ResolveError::Missing(selector))
+    }
+
+    /// The unique stores required by an opened executor, including host RAM.
+    pub fn reached_stores(&self, id: ExecutorId) -> Vec<seismic_topology::StoreIdentity> {
+        reached_stores(&self.topology(), id)
     }
 
     /// Open executor `id` of the current revision with default options;
@@ -111,10 +194,88 @@ impl Devices {
         options: DeviceOptions,
         stores: Option<Vec<Arc<dyn Store>>>,
     ) -> Result<Arc<DeviceInner>, OpenError> {
-        let topology = self.topology();
+        Self::open_on(
+            self.topology(),
+            Arc::clone(self.inventory.memory_limits()),
+            self.qualification.as_ref(),
+            id,
+            options,
+            stores,
+        )
+    }
+
+    /// Borrow this load's host ledger and its exact processor inventory. A
+    /// qualification session is confined to its single admitted executor.
+    pub(crate) fn cpu_worker_device(primary: &Arc<DeviceInner>) -> Result<Arc<DeviceInner>, OpenError> {
+        if primary.qualification.is_some() {
+            return Err(OpenError::ObjectiveConflict(ExecutorSelector::HostCpu));
+        }
+        if matches!(&primary.kind, crate::backends::OpenedKind::Cpu(cpu) if cpu.caller_only) {
+            return Ok(Arc::clone(primary));
+        }
+        let mut slot = primary.caller.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(device) = slot.as_ref() {
+            return Ok(Arc::clone(device));
+        }
+        let topology = primary.topology();
+        let cpu = topology.executors().iter()
+            .find(|executor| executor.selector() == ExecutorSelector::HostCpu)
+            .ok_or_else(|| OpenError::NoDevice {
+                backend: BackendName::Cpu,
+                diagnostics: topology.diagnostics().iter().filter(|d|
+                    d.source == DiagnosticSource::Backend(BackendName::Cpu)
+                ).map(|d| d.message.clone()).collect(),
+            })?;
+        let store = primary.memory.host_store();
+        if let Availability::Unavailable { reason } = cpu.availability() {
+            return Err(OpenError::Unavailable { selector: cpu.selector(), reason: reason.clone() });
+        }
+        let memory = DeviceStores::new(topology, cpu, vec![store.clone()], true);
+        let device = crate::backends::open_caller(
+            cpu.clone(),
+            topology.clone(),
+            memory,
+            Arc::clone(&primary.memory_limits),
+            primary.artifacts.clone(),
+        )?;
+        if !Arc::ptr_eq(&store, &device.memory.host_store()) {
+            return Err(OpenError::StoreConflict(ExecutorSelector::HostCpu));
+        }
+        *slot = Some(device.clone());
+        Ok(device)
+    }
+
+    fn open_on(
+        topology: Arc<DeviceTopology>,
+        memory_limits: Arc<MemoryLimits>,
+        qualification: Option<&Qualification>,
+        id: ExecutorId,
+        options: DeviceOptions,
+        stores: Option<Vec<Arc<dyn Store>>>,
+    ) -> Result<Arc<DeviceInner>, OpenError> {
         let info = topology.executor(id).ok_or(OpenError::Stale(id))?.clone();
+        if qualification.is_some() {
+            if stores.is_none() {
+                return Err(OpenError::Unavailable {
+                    selector: info.selector(),
+                    reason: "private opening requires the load's memory ledger".into(),
+                });
+            }
+            if options.artifacts.is_some() {
+                return Err(OpenError::ArtifactStoreConflict(info.selector()));
+            }
+        }
         let mut opened = opened();
         opened.retain(|_, device| device.strong_count() != 0);
+        // ExecutorId is revision-local. Two independent inventories can
+        // name the same native executor with different IDs.
+        let requested = qualification.map(|session| &session.log);
+        if opened.values().filter_map(Weak::upgrade).any(|device| {
+            device.info().selector() == info.selector()
+                && !same_objective(device.qualification.as_ref(), requested)
+        }) {
+            return Err(OpenError::ObjectiveConflict(info.selector()));
+        }
         if let Some(device) = opened.get(&id).and_then(Weak::upgrade) {
             if options.artifacts.as_ref().is_some_and(|requested| !Arc::ptr_eq(&device.artifacts, requested)) {
                 return Err(OpenError::ArtifactStoreConflict(info.selector()));
@@ -129,6 +290,14 @@ impl Devices {
             }
             return Ok(device);
         }
+        // One invocation may share its live, ledger-bound opening. It
+        // cannot replace it after teardown or accumulate a second device.
+        if qualification.is_some_and(|session| session.opened.get().is_some()) {
+            return Err(OpenError::Unavailable {
+                selector: info.selector(),
+                reason: "private session already consumed its opening".into(),
+            });
+        }
         if let Availability::Unavailable { reason } = info.availability() {
             return Err(OpenError::Unavailable {
                 selector: info.selector(),
@@ -138,13 +307,10 @@ impl Devices {
         let shared_in = stores.is_some();
         let stores = stores.unwrap_or_else(|| tallies(&topology, &info));
         let memory = DeviceStores::new(&topology, &info, stores, shared_in);
-        let device = crate::backends::open(
-            info,
-            topology,
-            memory,
-            Arc::clone(self.inventory.memory_limits()),
-            options,
-        )?;
+        let device = crate::backends::open(info, topology, memory, memory_limits, options, qualification)?;
+        if let Some(session) = qualification {
+            session.opened.set(()).expect("the opening registry serializes admissions");
+        }
         opened.insert(id, Arc::downgrade(&device));
         Ok(device)
     }
@@ -159,12 +325,28 @@ impl Devices {
         options: DeviceOptions,
         stores: Vec<Arc<dyn Store>>,
     ) -> Result<Arc<DeviceInner>, OpenError> {
+        self.open_isolated(id, options, stores, None)
+    }
+
+    fn open_isolated(
+        &self,
+        id: ExecutorId,
+        options: DeviceOptions,
+        stores: Vec<Arc<dyn Store>>,
+        fixture: Option<&Qualification>,
+    ) -> Result<Arc<DeviceInner>, OpenError> {
         let topology = self.topology();
         let info = topology.executor(id).ok_or(OpenError::Stale(id))?.clone();
         if let Availability::Unavailable { reason } = info.availability() {
             return Err(OpenError::Unavailable {
                 selector: info.selector(),
                 reason: reason.clone(),
+            });
+        }
+        if self.qualification.is_some() && fixture.is_none() {
+            return Err(OpenError::Unavailable {
+                selector: info.selector(),
+                reason: "private opening requires a shared ledger opening".into(),
             });
         }
         let memory = DeviceStores::new(&topology, &info, stores, false);
@@ -174,6 +356,7 @@ impl Devices {
             memory,
             Arc::clone(self.inventory.memory_limits()),
             options,
+            fixture,
         )
     }
 
@@ -192,6 +375,12 @@ impl Devices {
     ) -> Result<crate::probes::ProbeRun, OpenError> {
         let topology = self.topology();
         let selector = topology.executor(id).ok_or(OpenError::Stale(id))?.selector();
+        if self.qualification.is_some() {
+            return Err(OpenError::Unavailable {
+                selector,
+                reason: "private session cannot publish probe results".into(),
+            });
+        }
         match selector {
             #[cfg(not(target_os = "macos"))]
             ExecutorSelector::Vulkan { uuid } => {
@@ -315,11 +504,15 @@ impl Devices {
 /// An unbounded [`Tally`] of every store `executor` of `topology` reaches:
 /// the stores of a device opened outside any embedder's ledger.
 fn tallies(topology: &DeviceTopology, executor: &seismic_topology::Executor) -> Vec<Arc<dyn Store>> {
+    reached_stores(topology, executor.id()).into_iter().map(|identity| Arc::new(Tally::unbounded(identity)) as Arc<dyn Store>).collect()
+}
+
+fn reached_stores(topology: &DeviceTopology, id: ExecutorId) -> Vec<seismic_topology::StoreIdentity> {
     let mut identities = Vec::new();
     let reached = topology
         .access_paths()
         .iter()
-        .filter(|path| path.executor() == executor.id())
+        .filter(|path| path.executor() == id)
         .map(|path| path.store())
         .chain([topology.host_ram().id()]);
     for store in reached {
@@ -328,7 +521,7 @@ fn tallies(topology: &DeviceTopology, executor: &seismic_topology::Executor) -> 
             identities.push(identity);
         }
     }
-    identities.into_iter().map(|identity| Arc::new(Tally::unbounded(identity)) as Arc<dyn Store>).collect()
+    identities
 }
 
 /// Vulkan is not built on macOS: there a Vulkan request is refused with the
@@ -353,6 +546,27 @@ mod tests {
 #[cfg(test)]
 mod opened_tests {
     use super::*;
+
+    #[test]
+    fn qualification_uses_private_evidence_and_opening_identity() {
+        use crate::artifacts::{ArtifactKey, ArtifactStore};
+        let a = Qualification::new(QualificationLog::default());
+        let b = Qualification::new(QualificationLog::default());
+        let timing = Qualification::new(QualificationLog::experiment());
+        assert!(timing.log.is_step_experiment());
+        assert!(!a.log.is_step_experiment());
+        assert!(!same_objective(Some(&a.log), Some(&timing.log)));
+        let key = ArtifactKey::of(&[b"qualification"]);
+        a.store.put("test", &key, b"session A");
+        assert_eq!(a.store.get("test", &key).as_deref(), Some(b"session A".as_slice()));
+        assert!(b.store.get("test", &key).is_none());
+        assert!(timing.store.get("test", &key).is_none());
+        assert!(same_objective(None, None));
+        assert!(same_objective(Some(&a.log), Some(&a.log.clone())));
+        assert!(!same_objective(Some(&a.log), Some(&b.log)));
+        assert!(!same_objective(None, Some(&a.log)));
+        assert!(!same_objective(Some(&a.log), None));
+    }
 
     /// An open that panics while it holds the opened executors leaves
     /// every later open of the process working.

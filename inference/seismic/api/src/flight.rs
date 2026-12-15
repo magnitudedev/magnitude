@@ -13,17 +13,29 @@ use std::collections::VecDeque;
 pub trait FlightCompletion {
     type Error;
     /// Whether the work has completed, without waiting.
-    fn is_complete(&self) -> bool;
+    fn is_complete(&self) -> Result<bool, Self::Error>;
     /// The completed work's outcome. Called only once it is complete, so it
     /// does not wait.
     fn finish(self) -> Result<(), Self::Error>;
 }
 
-impl FlightCompletion for crate::NativeTensorBatchCompletion {
+impl FlightCompletion for crate::FillCompletion {
     type Error = crate::CallError;
 
-    fn is_complete(&self) -> bool {
-        crate::NativeTensorBatchCompletion::is_complete(self)
+    fn is_complete(&self) -> Result<bool, Self::Error> {
+        crate::FillCompletion::is_complete(self)
+    }
+
+    fn finish(self) -> Result<(), Self::Error> {
+        self.wait()
+    }
+}
+
+impl FlightCompletion for crate::kernel::PendingDispatch {
+    type Error = crate::kernel::DispatchError;
+
+    fn is_complete(&self) -> Result<bool, Self::Error> {
+        self.is_completed()
     }
 
     fn finish(self) -> Result<(), Self::Error> {
@@ -38,8 +50,19 @@ struct Entry<T, C> {
 }
 
 impl<T, C: FlightCompletion> Entry<T, C> {
-    fn complete(&self) -> bool {
-        self.last.as_ref().is_none_or(FlightCompletion::is_complete)
+    fn complete(&self) -> Result<bool, C::Error> {
+        self.last
+            .as_ref()
+            .map_or(Ok(true), FlightCompletion::is_complete)
+    }
+
+    /// Shrinking has no error return. Keep storage pinned on a failed poll
+    /// and let the next fallible operation report it.
+    fn releasable(&self, pending_error: &mut Option<C::Error>) -> bool {
+        self.complete().unwrap_or_else(|error| {
+            pending_error.get_or_insert(error);
+            false
+        })
     }
 }
 
@@ -58,7 +81,11 @@ pub struct FlightRing<T, C: FlightCompletion> {
 
 impl<T, C: FlightCompletion> Default for FlightRing<T, C> {
     fn default() -> Self {
-        Self { entries: VecDeque::new(), retiring: Vec::new(), pending_error: None }
+        Self {
+            entries: VecDeque::new(),
+            retiring: Vec::new(),
+            pending_error: None,
+        }
     }
 }
 
@@ -78,10 +105,17 @@ impl<T, C: FlightCompletion> FlightRing<T, C> {
     /// completion via [`FlightCompletion::finish`], recording any error to be
     /// surfaced by [`Self::retire`] or [`Self::next`]. On a `make` failure the
     /// entries made before it are held.
-    pub fn resize<E>(&mut self, entries: usize, mut make: impl FnMut() -> Result<T, E>) -> Result<(), E> {
+    pub fn resize<E>(
+        &mut self,
+        entries: usize,
+        mut make: impl FnMut() -> Result<T, E>,
+    ) -> Result<(), E> {
         self.shrink_where(entries, |_| true);
         while self.entries.len() < entries {
-            self.entries.push_back(Entry { value: make()?, last: None });
+            self.entries.push_back(Entry {
+                value: make()?,
+                last: None,
+            });
         }
         Ok(())
     }
@@ -93,11 +127,15 @@ impl<T, C: FlightCompletion> FlightRing<T, C> {
     /// dropping them (so a caller can free pinned host/device backing
     /// off-thread); entries whose work is still in flight move to `retiring`
     /// and retire once their work completes.
-    pub fn shrink_take_where(&mut self, target: usize, mut release_first: impl FnMut(&T) -> bool) -> Vec<T> {
+    pub fn shrink_take_where(
+        &mut self,
+        target: usize,
+        mut release_first: impl FnMut(&T) -> bool,
+    ) -> Vec<T> {
         let mut taken = Vec::new();
         let mut i = 0;
         while i < self.retiring.len() {
-            if self.retiring[i].complete() {
+            if self.retiring[i].releasable(&mut self.pending_error) {
                 let completed = self.retiring.swap_remove(i);
                 taken.push(self.finish_and_take(completed));
             } else {
@@ -114,7 +152,7 @@ impl<T, C: FlightCompletion> FlightRing<T, C> {
                 .entries
                 .remove(index)
                 .expect("a ring longer than its target has an entry");
-            if released.complete() {
+            if released.releasable(&mut self.pending_error) {
                 taken.push(self.finish_and_take(released));
             } else {
                 self.retiring.push(released);
@@ -139,22 +177,35 @@ impl<T, C: FlightCompletion> FlightRing<T, C> {
     /// are in flight than the capacity the ring was sized for.
     pub fn next(&mut self) -> Result<FlightUse<'_, T, C>, C::Error> {
         self.retire()?;
-        let mut entry = self.entries.pop_front().expect("FlightRing::next precondition: the ring holds an entry");
+        let entry = self
+            .entries
+            .front()
+            .expect("FlightRing::next precondition: the ring holds an entry");
         assert!(
-            entry.complete(),
+            entry.complete()?,
             "a flight ring's entry is reused while the work that last used it is in flight: \
              more uses are in flight than the {} its capacity holds",
             self.entries.len() + 1
         );
+        let mut entry = self
+            .entries
+            .pop_front()
+            .expect("the completed entry is at the front");
         let observed = entry.last.take().map_or(Ok(()), FlightCompletion::finish);
         // The entry stays in turn whatever its last work's outcome.
-        let entry = FlightUse { ring: self, entry: Some(entry) };
+        let entry = FlightUse {
+            ring: self,
+            entry: Some(entry),
+        };
         observed.map(|()| entry)
     }
 
     /// Every entry held, in turn and retiring.
     pub fn values(&self) -> impl Iterator<Item = &T> {
-        self.entries.iter().chain(&self.retiring).map(|entry| &entry.value)
+        self.entries
+            .iter()
+            .chain(&self.retiring)
+            .map(|entry| &entry.value)
     }
 
     /// Observe and drop retiring entries whose work has completed, returning
@@ -183,7 +234,7 @@ impl<T, C: FlightCompletion> FlightRing<T, C> {
     fn retire_completed(&mut self) {
         let mut i = 0;
         while i < self.retiring.len() {
-            if self.retiring[i].complete() {
+            if self.retiring[i].releasable(&mut self.pending_error) {
                 let completed = self.retiring.swap_remove(i);
                 self.record_completion(completed);
             } else {
@@ -203,13 +254,20 @@ pub struct FlightUse<'a, T, C: FlightCompletion> {
 
 impl<T, C: FlightCompletion> FlightUse<'_, T, C> {
     pub fn value(&mut self) -> &mut T {
-        &mut self.entry.as_mut().expect("a live use holds its entry").value
+        &mut self
+            .entry
+            .as_mut()
+            .expect("a live use holds its entry")
+            .value
     }
 
     /// The work that uses the entry was submitted: its completion guards
     /// the entry's next use.
     pub fn submitted(mut self, completion: C) {
-        self.entry.as_mut().expect("a live use holds its entry").last = Some(completion);
+        self.entry
+            .as_mut()
+            .expect("a live use holds its entry")
+            .last = Some(completion);
     }
 }
 
@@ -232,8 +290,8 @@ mod tests {
 
     impl FlightCompletion for Work {
         type Error = ();
-        fn is_complete(&self) -> bool {
-            self.0.get()
+        fn is_complete(&self) -> Result<bool, Self::Error> {
+            Ok(self.0.get())
         }
         fn finish(self) -> Result<(), ()> {
             Ok(())
@@ -266,8 +324,15 @@ mod tests {
                 }
                 let mut entry = ring.next().unwrap();
                 let value = *entry.value();
-                assert_eq!(value, step % depth, "depth {depth}: entries are used in turn");
-                assert!(flying.iter().all(|(used, _)| *used != value), "depth {depth}: an entry in flight is never reused");
+                assert_eq!(
+                    value,
+                    step % depth,
+                    "depth {depth}: entries are used in turn"
+                );
+                assert!(
+                    flying.iter().all(|(used, _)| *used != value),
+                    "depth {depth}: an entry in flight is never reused"
+                );
                 let done = Rc::new(Cell::new(false));
                 entry.submitted(Work(done.clone()));
                 flying.push_back((value, done));
@@ -281,7 +346,9 @@ mod tests {
     fn a_use_beyond_the_capacity_panics() {
         let mut ring = ring(2);
         for _ in 0..3 {
-            ring.next().unwrap().submitted(Work(Rc::new(Cell::new(false))));
+            ring.next()
+                .unwrap()
+                .submitted(Work(Rc::new(Cell::new(false))));
         }
     }
 
@@ -301,6 +368,31 @@ mod tests {
         assert_eq!(*ring.next().unwrap().value(), 1);
     }
 
+    #[test]
+    fn failed_poll_retains_the_entry_until_completion_is_known() {
+        struct Poll(Rc<Cell<Result<bool, &'static str>>>);
+        impl FlightCompletion for Poll {
+            type Error = &'static str;
+            fn is_complete(&self) -> Result<bool, Self::Error> {
+                self.0.get()
+            }
+            fn finish(self) -> Result<(), Self::Error> {
+                assert_eq!(self.0.get(), Ok(true));
+                Ok(())
+            }
+        }
+        let state = Rc::new(Cell::new(Err("device poll")));
+        let mut ring = FlightRing::<u32, Poll>::default();
+        ring.resize::<()>(1, || Ok(17)).unwrap();
+        ring.next().unwrap().submitted(Poll(state.clone()));
+        assert!(matches!(ring.next(), Err("device poll")));
+        assert_eq!(ring.len(), 1);
+        assert!(ring.shrink_take_where(0, |_| true).is_empty());
+        assert_eq!(ring.retire(), Err("device poll"));
+        state.set(Ok(true));
+        assert_eq!(ring.shrink_take_where(0, |_| true), vec![17]);
+    }
+
     struct FailingWork {
         done: Rc<Cell<bool>>,
         error: &'static str,
@@ -308,8 +400,8 @@ mod tests {
 
     impl FlightCompletion for FailingWork {
         type Error = &'static str;
-        fn is_complete(&self) -> bool {
-            self.done.get()
+        fn is_complete(&self) -> Result<bool, Self::Error> {
+            Ok(self.done.get())
         }
         fn finish(self) -> Result<(), &'static str> {
             Err(self.error)
@@ -328,9 +420,10 @@ mod tests {
 
         // Already-completed failing entry dropped during shrink surfaces its error.
         let done_now = Rc::new(Cell::new(true));
-        ring.next()
-            .unwrap()
-            .submitted(FailingWork { done: done_now, error: "shrunk fault" });
+        ring.next().unwrap().submitted(FailingWork {
+            done: done_now,
+            error: "shrunk fault",
+        });
         drop(ring.next().unwrap());
         ring.resize::<()>(1, || unreachable!()).unwrap();
         assert_eq!(ring.retire(), Err("shrunk fault"));
@@ -338,9 +431,10 @@ mod tests {
         // In-flight failing entry retired later surfaces its error on next()/retire().
         ring.resize::<()>(2, || Ok(2)).unwrap();
         let done_later = Rc::new(Cell::new(false));
-        ring.next()
-            .unwrap()
-            .submitted(FailingWork { done: done_later.clone(), error: "retired fault" });
+        ring.next().unwrap().submitted(FailingWork {
+            done: done_later.clone(),
+            error: "retired fault",
+        });
         drop(ring.next().unwrap());
         ring.resize::<()>(1, || unreachable!()).unwrap();
         assert_eq!(ring.retiring.len(), 1);
@@ -368,7 +462,10 @@ mod tests {
         }
         ring.shrink_where(2, |(_, floor)| !floor);
         assert_eq!(ring.len(), 2);
-        assert!(ring.values().all(|(_, floor)| *floor), "only floor entries remain");
+        assert!(
+            ring.values().all(|(_, floor)| *floor),
+            "only floor entries remain"
+        );
     }
 
     #[test]
@@ -399,18 +496,36 @@ mod tests {
         for _ in 0..6 {
             let _ = ring.next().unwrap();
         }
-        assert_eq!(ring.values().next().copied(), Some((0, true)), "floor sits at front before shrink");
+        assert_eq!(
+            ring.values().next().copied(),
+            Some((0, true)),
+            "floor sits at front before shrink"
+        );
 
         // 8 -> 4 (smaller class): the in-flight class entry (1) moves to `retiring`
         // (never returned early, never displaces floor), while 3 completed class
         // entries are detached and floor (0) stays intact.
         let detached_4 = ring.shrink_take_where(4, |(_, floor)| !floor);
-        assert_eq!(detached_4.len(), 3, "3 completed class entries detached; 1 still in flight");
-        assert!(detached_4.iter().all(|(_, floor)| !floor), "only class entries detached");
+        assert_eq!(
+            detached_4.len(),
+            3,
+            "3 completed class entries detached; 1 still in flight"
+        );
+        assert!(
+            detached_4.iter().all(|(_, floor)| !floor),
+            "only class entries detached"
+        );
         assert_eq!(ring.len(), 4);
-        assert_eq!(ring.retiring.len(), 1, "in-flight class entry waits in retiring");
+        assert_eq!(
+            ring.retiring.len(),
+            1,
+            "in-flight class entry waits in retiring"
+        );
         assert_eq!(ring.retiring[0].value, (inflight_id, false));
-        assert!(ring.values().any(|&(id, floor)| id == 0 && floor), "floor survived 8->4");
+        assert!(
+            ring.values().any(|&(id, floor)| id == 0 && floor),
+            "floor survived 8->4"
+        );
 
         // 4 -> 1 (floor release): detaches the remaining 3 completed class entries;
         // floor (0) remains the sole active entry while the in-flight class entry
@@ -419,8 +534,16 @@ mod tests {
         assert_eq!(detached_1.len(), 3);
         assert!(detached_1.iter().all(|(_, floor)| !floor));
         assert_eq!(ring.len(), 1, "active ring holds only floor entry");
-        assert_eq!(ring.entries[0].value, (0, true), "floor identity preserved at 1");
-        assert_eq!(ring.retiring.len(), 1, "in-flight class entry still waits in retiring");
+        assert_eq!(
+            ring.entries[0].value,
+            (0, true),
+            "floor identity preserved at 1"
+        );
+        assert_eq!(
+            ring.retiring.len(),
+            1,
+            "in-flight class entry still waits in retiring"
+        );
         assert_eq!(ring.retiring[0].value, (inflight_id, false));
 
         // 1 -> 8 (regrow while retiring class entry is still in flight, then complete it).

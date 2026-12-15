@@ -9,6 +9,9 @@ pub mod dtype;
 pub mod group;
 pub mod kernels;
 pub mod links;
+#[cfg(test)]
+#[path = "../tests/support/peers.rs"]
+mod peers;
 pub mod ring;
 pub mod vulkan;
 
@@ -17,16 +20,16 @@ pub use dtype::{
     reduce_allreduce_sum_into, reference_allreduce_sum, CollectiveDType,
 };
 pub use group::{
-    CollectiveError, CollectiveGraph, CollectiveGroup, CollectiveTransport,
-    CollectiveWirePrecision, CudaCollectiveConfig, CudaCollectiveGraph, CudaCollectiveGroup,
-    FailedRankDisposition, FlightTicket, HostSyncMode, PipelinedAllReduceDagOps,
-    PipelinedRxChunkOp, PipelinedTxChunkOp, ReduceRounding, ReduceWriteMode,
-    StreamCollectiveTicket, StreamPhaseProfiler, WholeStepGate, LOW_LATENCY_THRESHOLD_BYTES,
-    PREFILL_PIPE_CHUNKS,
+    CollectiveError, CollectiveGraph, CollectiveGroup, CollectivePrecisionPolicy,
+    CollectiveTransport, CollectiveWirePrecision, CudaCollectiveConfig, CudaCollectiveGraph,
+    CudaCollectiveGroup, DirectedCollectiveSlicesRequest, FailedRankDisposition, FlightTicket,
+    HostSyncMode, PipelinedAllReduceDagOps, PipelinedRxChunkOp, PipelinedTxChunkOp,
+    ReduceRounding, ReduceWriteMode, StreamCollectiveTicket, StreamPhaseProfiler, WholeStepGate,
+    DEFAULT_LOW_LATENCY_THRESHOLD_BYTES, PREFILL_PIPE_CHUNKS,
 };
 pub use links::{
-    measure_links, DirectedLinkKey, GroupScheduleKey, LinkCurve, LinkMeasureError,
-    LinkParticipant, LinkRecordKey, MeasureLinksOptions, PairwiseLinks, DEFAULT_PROBE_PAYLOADS,
+    measure_links, DirectedLinkKey, GroupScheduleKey, LinkMeasureError, LinkParticipant,
+    LinkRecordKey, MeasureLinksOptions, DEFAULT_PROBE_PAYLOADS,
 };
 pub use ring::{
     cyclic_geq, CollectiveRing, CommittedFlight, FlightLayout, RingError, StagedFlight,

@@ -22,7 +22,7 @@ constant uint PATIENCE = 1u << 24;
 kernel void word_exchange(
     volatile coherent(system) device int *exchange [[buffer(SEISMIC_BUFFER_EXCHANGE)]],
     constant ulong *seismic_words [[buffer(SEISMIC_BUFFER_WORDS)]]) {
-    const ulong stride = SEISMIC_EXCHANGE_STRIDE_0;
+    const ulong stride = 1;
     exchange[3 * stride] = 42;
     system_fence();
     exchange[0] = 1;

@@ -1,38 +1,38 @@
-// One warp computes the 16x8 tile, loading each operand fragment element by
-// element in the layout the prelude documents for the MMA helpers.
-#include <seismic/element.cuh>
-
-extern "C" __global__ void ptx_mma_m16n8k16(SEISMIC_KERNEL_PARAMS) {
-    const unsigned short *a = reinterpret_cast<const unsigned short *>(SEISMIC_PTR(SEISMIC_BUFFER_A));
-    const unsigned short *b = reinterpret_cast<const unsigned short *>(SEISMIC_PTR(SEISMIC_BUFFER_B));
-    const auto result = SEISMIC_RESULT_0_OUT;
-    const unsigned g = threadIdx.x / 4;
-    const unsigned t = threadIdx.x % 4;
-    // The pair (k, k + 1) of `row`, lower k in the low half.
-    auto a_pair = [&](unsigned long long row, unsigned long long k) {
-        return (unsigned)a[row * SEISMIC_A_STRIDE_0 + k * SEISMIC_A_STRIDE_1] |
-               ((unsigned)a[row * SEISMIC_A_STRIDE_0 + (k + 1) * SEISMIC_A_STRIDE_1] << 16);
-    };
-    auto b_pair = [&](unsigned long long column, unsigned long long k) {
-        return (unsigned)b[column * SEISMIC_B_STRIDE_0 + k * SEISMIC_B_STRIDE_1] |
-               ((unsigned)b[column * SEISMIC_B_STRIDE_0 + (k + 1) * SEISMIC_B_STRIDE_1] << 16);
-    };
-    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    for (unsigned long long k0 = 0; k0 < SEISMIC_DIM_K; k0 += 16) {
-        const unsigned fa[4] = {a_pair(g, k0 + 2 * t), a_pair(g + 8, k0 + 2 * t),
-                                a_pair(g, k0 + 2 * t + 8), a_pair(g + 8, k0 + 2 * t + 8)};
-        const unsigned fb[2] = {b_pair(g, k0 + 2 * t), b_pair(g, k0 + 2 * t + 8)};
-#if ELEMENT_KIND(SEISMIC_ELEMENT_E) == ELEMENT_BF16
-        seismic_mma_m16n8k16_bf16(acc, fa, fb);
-#elif ELEMENT_KIND(SEISMIC_ELEMENT_E) == ELEMENT_F16
-        seismic_mma_m16n8k16_f16(acc, fa, fb);
-#else
-#error "ptx_mma_m16n8k16 binds E to f16 or bf16"
-#endif
+// Each lane consumes four pairs from A and two pairs from transposed B.
+template<bool BF16>
+__device__ void tile(const unsigned *a, const unsigned *b, float *out, unsigned long long k) {
+    const unsigned row = threadIdx.x / 4, pair = threadIdx.x % 4;
+    const auto stride = k / 2;
+    float x = 0, y = 0, z = 0, w = 0;
+    for (auto i = row * stride + pair; i < (row + 1) * stride; i += 8) {
+        const auto j = i + 8 * stride;
+        if constexpr (BF16) {
+            asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                : "+f"(x), "+f"(y), "+f"(z), "+f"(w)
+                : "r"(a[i]), "r"(a[j]), "r"(a[i+4]), "r"(a[j+4]), "r"(b[i]), "r"(b[i+4]));
+        } else {
+            asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                : "+f"(x), "+f"(y), "+f"(z), "+f"(w)
+                : "r"(a[i]), "r"(a[j]), "r"(a[i+4]), "r"(a[j+4]), "r"(b[i]), "r"(b[i+4]));
+        }
     }
-    const unsigned long long r0 = SEISMIC_RESULT_0_STRIDE_0, r1 = SEISMIC_RESULT_0_STRIDE_1;
-    result.put(g * r0 + (2 * t) * r1, acc[0]);
-    result.put(g * r0 + (2 * t + 1) * r1, acc[1]);
-    result.put((g + 8) * r0 + (2 * t) * r1, acc[2]);
-    result.put((g + 8) * r0 + (2 * t + 1) * r1, acc[3]);
+    const unsigned dst = 8 * row + 2 * pair;
+    out[dst] = x;
+    out[dst + 1] = y;
+    out[dst + 64] = z;
+    out[dst + 65] = w;
+}
+
+extern "C" __global__ void ptx_mma_m16n8k16_f16(SEISMIC_KERNEL_PARAMS) {
+    tile<false>(reinterpret_cast<const unsigned *>(SEISMIC_PTR(SEISMIC_BUFFER_A)),
+                reinterpret_cast<const unsigned *>(SEISMIC_PTR(SEISMIC_BUFFER_B)),
+                reinterpret_cast<float *>(SEISMIC_PTR(SEISMIC_RESULT_0_BUFFER)), SEISMIC_DIM_K);
+}
+
+extern "C" __global__ void ptx_mma_m16n8k16_bf16(SEISMIC_KERNEL_PARAMS) {
+    tile<true>(reinterpret_cast<const unsigned *>(SEISMIC_PTR(SEISMIC_BUFFER_A)),
+               reinterpret_cast<const unsigned *>(SEISMIC_PTR(SEISMIC_BUFFER_B)),
+               reinterpret_cast<float *>(SEISMIC_PTR(SEISMIC_RESULT_0_BUFFER)), SEISMIC_DIM_K);
 }

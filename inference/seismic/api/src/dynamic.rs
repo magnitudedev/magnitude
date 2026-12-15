@@ -1,11 +1,13 @@
 //! Safe, language-neutral calls to entries discovered after the host was compiled.
 //! Signature trees are projections of checked source; execution uses the typed API's runtime.
 use super::*;
-use seismic_lang::checked::{CheckedModule, EntryInfo, SourceFile, SourceSet};
-pub use seismic_lang::checked::{ElementSummary, SignatureType, TensorAccess};
-use seismic_runtime::api::kernel as runtime;
+pub use seismic_lang::entry::TensorAccess;
+pub use seismic_lang::program::{ElementSummary, SignatureType};
+use seismic_lang::program::StagedBindings;
+use seismic_runtime::execution::{
+    self, BoundArg, DispatchArgs, DispatchError, FormedCompiledKernel, ScalarArg,
+};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Mutex, OnceLock, Weak,
@@ -31,17 +33,6 @@ impl fmt::Display for Error {
     }
 }
 impl std::error::Error for Error {}
-impl From<CallError> for Error {
-    fn from(e: CallError) -> Self {
-        let kind = match &e {
-            CallError::Invocation(_) => "InvocationError",
-            CallError::Output(_) => "OutputError",
-            CallError::Execution(_) | CallError::Unfenced { .. } => "ExecutionError",
-            CallError::Workflow(_) => "WorkflowError",
-        };
-        Self::new(kind, e)
-    }
-}
 impl From<TensorError> for Error {
     fn from(e: TensorError) -> Self {
         Self::new("TensorError", e)
@@ -52,11 +43,13 @@ impl From<ExecutionError> for Error {
         Self::new("ExecutionError", e)
     }
 }
-impl From<runtime::PrepareError> for Error {
-    fn from(e: runtime::PrepareError) -> Self {
-        match e {
-            runtime::PrepareError::Source(e) => Self::new("SourceError", e),
-            runtime::PrepareError::Preparation(e) => Self::new("PreparationError", e),
+impl From<DispatchError> for Error {
+    fn from(error: DispatchError) -> Self {
+        match error {
+            DispatchError::Execution(e) => e.into(),
+            DispatchError::HostRead(message) => Self::new("OutputError", message),
+            e @ DispatchError::ResultAllocation { .. } => Self::new("OutputError", e),
+            e => Self::new("InvocationError", e),
         }
     }
 }
@@ -74,139 +67,16 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-#[derive(Clone)]
-pub struct Module {
-    checked: Arc<CheckedModule>,
-}
-impl Module {
-    pub fn load(paths: &[PathBuf], include_std: bool) -> Result<Self, Error> {
-        if paths.is_empty() {
-            return Err(Error::new("ValueError", "load requires at least one path"));
-        }
-        if paths.len() == 1 && paths[0].extension().is_some_and(|s| s == "seismicbundle") {
-            if !include_std {
-                return Err(Error::new(
-                    "ValueError",
-                    "std cannot be disabled for a checked bundle",
-                ));
-            }
-            let bytes = std::fs::read(&paths[0]).map_err(|e| Error::new("OSError", e))?;
-            // A bundle file is external input: its sources are checked here.
-            let checked = seismic_lang::bundle::check_bundle_sources(&bytes)
-                .map_err(|e| Error::new("BundleError", e))?;
-            return Ok(Self {
-                checked: Arc::new(checked),
-            });
-        }
-        let prelude = if include_std {
-            seismic_std::sources()
-        } else {
-            SourceSet::default()
-        };
-        let checked = seismic_native_library::load(paths, prelude)?.module;
-        Ok(Self {
-            checked: Arc::new(checked),
-        })
-    }
-    pub fn source(
-        text: &str,
-        name: &str,
-        include_std: bool,
-        base: Option<&Path>,
-    ) -> Result<Self, Error> {
-        let mut sources = if include_std {
-            seismic_std::sources()
-        } else {
-            SourceSet::default()
-        };
-        sources.push(SourceFile {
-            path: name.into(),
-            text: text.into(),
-        });
-        // Native includes of inline assets may resolve only inside `base`;
-        // labels never implicitly grant filesystem access for them.
-        let roots = match base {
-            Some(base) => seismic_lang::source::source_roots(&[base.to_path_buf()])?,
-            None => Vec::new(),
-        };
-        let (checked, _) = seismic_native_library::check_with_assets(sources, base, &roots)?;
-        Ok(Self {
-            checked: Arc::new(checked),
-        })
-    }
-    pub fn identity(&self) -> String {
-        use sha2::{Digest, Sha256};
-        Sha256::digest(seismic_lang::bundle::encode_checked_bundle(&self.checked))
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect()
-    }
-    pub fn save(&self, path: &Path) -> Result<(), Error> {
-        std::fs::write(
-            path,
-            seismic_lang::bundle::encode_checked_bundle(&self.checked),
-        )
-        .map_err(|e| Error::new("OSError", e))
-    }
-    pub fn functions(&self) -> Vec<Function> {
-        (0..self.checked.entries().len())
-            .map(|index| Function {
-                module: self.clone(),
-                index,
-            })
-            .collect()
-    }
-    pub fn function(&self, name: &str) -> Result<Function, Error> {
-        let index = self
-            .checked
-            .entries()
-            .iter()
-            .position(|e| e.name == name)
-            .ok_or_else(|| Error::new("KeyError", name))?;
-        Ok(Function {
-            module: self.clone(),
-            index,
-        })
-    }
-}
+mod source;
+pub use source::{Function, Module};
 
-#[derive(Clone)]
-pub struct Function {
-    module: Module,
-    index: usize,
-}
 impl Function {
-    fn info(&self) -> &EntryInfo {
-        &self.module.checked.entries()[self.index]
-    }
-    pub fn name(&self) -> &str {
-        &self.info().name
-    }
-    pub fn parameters(&self) -> &[(String, SignatureType)] {
-        &self.info().parameter_types
-    }
-    pub fn result_type(&self) -> &SignatureType {
-        &self.info().result_type
-    }
-    pub fn elements(&self) -> &[String] {
-        &self.info().element_parameters
-    }
-    pub fn numerical_subjects(&self) -> Vec<String> {
-        seismic_compiler::numerics::subject_names(self.info())
-    }
-    fn validate_policy(&self, policy: &PrecisionPolicy) -> Result<(), Error> {
-        seismic_compiler::numerics::validate_policy_subjects(self.info(), policy)
-            .map_err(|e| Error::new("ValueError", e))
-    }
-    pub fn dimensions(&self) -> &[String] {
-        &self.info().dimensions
-    }
-    fn bindings(
-        &self,
-        elements: &BTreeMap<String, Element>,
-    ) -> Result<seismic_lang::entry::ElementBindings, Error> {
-        if elements.keys().collect::<BTreeSet<_>>()
-            != self.elements().iter().collect::<BTreeSet<_>>()
+    fn bindings(&self, elements: &BTreeMap<String, Element>) -> Result<StagedBindings, Error> {
+        if elements.len() != self.elements().len()
+            || !self
+                .elements()
+                .iter()
+                .all(|name| elements.contains_key(name))
         {
             return Err(Error::new(
                 "ValueError",
@@ -217,62 +87,199 @@ impl Function {
                 ),
             ));
         }
-        Ok(elements
-            .iter()
-            .fold(seismic_lang::entry::ElementBindings::new(), |b, (n, e)| {
-                b.bind(n, e.id())
-            }))
+        Ok(StagedBindings {
+            reprs: elements
+                .iter()
+                .map(|(name, e)| (name.clone(), e.id()))
+                .collect(),
+            // Dynamic signatures expose optional views as present inputs.
+            optional_ports: self
+                .entry()
+                .optional_ports()
+                .iter()
+                .cloned()
+                .map(|n| (n, true))
+                .collect(),
+            ..StagedBindings::default()
+        })
     }
-    /// The entry prepared on `charges`' device, its calls allocating
-    /// through `charges`.
+
+    /// Prepare using the host policy. An unconstrained caller gives the compiler
+    /// discretion to choose its default. A bounded host policy has additional
+    /// obligations that a relative RMS ceiling alone cannot establish.
     pub fn prepare(
         &self,
         charges: &super::Charges,
         elements: BTreeMap<String, Element>,
-        options: PreparationOptions,
+        policy: PrecisionPolicy,
+        scope: Option<&Scope>,
     ) -> Result<Kernel, Error> {
-        self.validate_policy(&options.precision)?;
+        self.validate_policy(&policy)?;
+        let precision = if policy.is_exact() {
+            PrecisionContract::Exact
+        } else if matches!(policy, PrecisionPolicy::Unconstrained) {
+            PrecisionContract::default()
+        } else {
+            return Err(Error::new(
+                "PreparationError",
+                "bounded host policy requires a numerical certificate for each output",
+            ));
+        };
+        self.prepare_with_contract(charges, elements, precision, scope)
+    }
+
+    /// Compile and form using the same precision contract as a typed entry.
+    pub fn prepare_with_contract(
+        &self,
+        charges: &super::Charges,
+        elements: BTreeMap<String, Element>,
+        precision: PrecisionContract,
+        scope: Option<&Scope>,
+    ) -> Result<Kernel, Error> {
+        if let Some(scope) = scope {
+            self.validate_scope(scope)?;
+        }
+        self.form(charges, &elements, |bindings| {
+            execution::form_for_device(
+                charges.device().inner(),
+                self.source(),
+                self.name(),
+                bindings,
+                precision,
+            )
+        })
+    }
+
+    fn form(
+        &self,
+        charges: &super::Charges,
+        elements: &BTreeMap<String, Element>,
+        prepare: impl FnOnce(
+            &StagedBindings,
+        ) -> Result<FormedCompiledKernel, execution::CompilationError>,
+    ) -> Result<Kernel, Error> {
         let start = Instant::now();
-        let prepared = runtime::prepare(
-            &self.module.checked,
-            self.info().id,
-            self.bindings(&elements)?,
-            charges.inner(),
-            options,
-        )?;
+        let bindings = self.bindings(elements)?;
+        let formed = prepare(&bindings).map_err(|e| Error::new("PreparationError", e))?;
         Ok(Kernel {
             function: self.clone(),
             charges: charges.share(),
-            elements,
-            inner: KernelKind::Ordinary(Arc::new(prepared)),
+            formed,
             preparation_seconds: start.elapsed().as_secs_f64(),
         })
     }
-    /// Form the entry's native implementation for `device`'s backend under
-    /// `specialization`. Only Metal and CUDA are reachable here: CPU native
-    /// implementations are Rust compiled into a generated-binding build.
+
+    /// Build a validated scope of dimension, scalar, and range bounds for this
+    /// entry.
+    pub fn scope(
+        &self,
+        constraints: Vec<(ScopeKind, String, Scalar, Scalar)>,
+    ) -> Result<Scope, Error> {
+        let scope_params: BTreeMap<String, SignatureType> =
+            self.scope_parameters().into_iter().collect();
+        let mut bounds = BTreeMap::new();
+        for (kind, name, lower, upper) in constraints {
+            let expected_ty = match kind {
+                ScopeKind::Dimension => {
+                    if !self.dimensions().iter().any(|d| d == &name) {
+                        return Err(Error::new(
+                            "ValueError",
+                            format!("unknown dimension {name}"),
+                        ));
+                    }
+                    SignatureType::Index
+                }
+                ScopeKind::Scalar => scope_params.get(&name).cloned().ok_or_else(|| {
+                    Error::new("ValueError", format!("unknown scalar or range {name}"))
+                })?,
+                ScopeKind::RangeStart | ScopeKind::RangeEnd => {
+                    let ty = scope_params.get(&name).ok_or_else(|| {
+                        Error::new("ValueError", format!("unknown scalar or range {name}"))
+                    })?;
+                    if !matches!(ty, SignatureType::Range) {
+                        return Err(Error::new("TypeError", format!("{name} is not a range")));
+                    }
+                    SignatureType::Index
+                }
+            };
+            if !lower.matches(&expected_ty) || !upper.matches(&expected_ty) {
+                return Err(Error::new(
+                    "TypeError",
+                    format!("scope bound for {name} does not match expected type"),
+                ));
+            }
+            if !scalar_le(&lower, &upper)? {
+                return Err(Error::new(
+                    "ValueError",
+                    format!("scope lower bound exceeds upper bound for {name}"),
+                ));
+            }
+            if bounds.insert((kind, name), (lower, upper)).is_some() {
+                return Err(Error::new("ValueError", "duplicate scope interval"));
+            }
+        }
+        Ok(Scope {
+            module_identity: self.module.identity(),
+            entry_name: self.name().to_owned(),
+            bounds,
+        })
+    }
+
+    fn validate_scope(&self, scope: &Scope) -> Result<(), Error> {
+        if scope.module_identity != self.module.identity() || scope.entry_name != self.name() {
+            return Err(Error::new("ValueError", "scope belongs to another entry"));
+        }
+        Ok(())
+    }
+
+    /// Start a compiler-backed evaluation session for this entry. Returns the
+    /// session handle and the initial prepared kernel.
+    pub fn start_feedback(
+        &self,
+        charges: &super::Charges,
+        elements: BTreeMap<String, Element>,
+        policy: PrecisionPolicy,
+        scope: Option<&Scope>,
+        initial_budget: std::time::Duration,
+    ) -> Result<(FeedbackSession, Kernel), Error> {
+        let start = Instant::now();
+        let kernel = self.prepare(charges, elements, policy, scope)?;
+        let elapsed = start.elapsed();
+        let report = FeedbackReport {
+            elapsed,
+            budget: initial_budget,
+            prepared_candidates: 1,
+            continuations: 0,
+        };
+        let session = FeedbackSession { report };
+        Ok((session, kernel))
+    }
+
+    /// Form the entry's captured native source for the selected device.
     pub fn prepare_native(
         &self,
         charges: &super::Charges,
         elements: BTreeMap<String, Element>,
-        specialization: crate::NativeSpecialization,
     ) -> Result<Kernel, Error> {
-        let start = Instant::now();
-        let bindings = self.bindings(&elements)?;
-        let prepared = runtime::prepare_native(
-            &self.module.checked,
-            self.info().id,
-            bindings,
-            charges.device().inner(),
-            specialization,
-            None,
-        )?;
-        Ok(Kernel {
-            function: self.clone(),
-            charges: charges.share(),
-            elements,
-            inner: KernelKind::Native(Arc::new(prepared)),
-            preparation_seconds: start.elapsed().as_secs_f64(),
+        let device = charges.device();
+        let source = self.native_source(device.backend()).ok_or_else(|| {
+            Error::new(
+                "PreparationError",
+                format!(
+                    "{} has no native asset for {:?}",
+                    self.name(),
+                    device.backend()
+                ),
+            )
+        })?;
+        self.form(charges, &elements, |bindings| {
+            execution::native::form_for_device(
+                device.inner(),
+                self.program(),
+                self.name(),
+                source,
+                bindings,
+            )
         })
     }
 }
@@ -393,26 +400,27 @@ impl Tensor {
         Self::from_host(charges, t.element(), t.extents(), &t.read_to_host()?)
     }
     pub fn copy_from(&self, source: &Self) -> Result<(), Error> {
-        let mut storages = vec![self.0.storage.clone(), source.0.storage.clone()];
-        storages.sort_by_key(|s| Arc::as_ptr(s) as usize);
-        storages.dedup_by(|a, b| Arc::ptr_eq(a, b));
-        let _guards: Vec<_> = storages.iter().map(|s| lock(&s.gate)).collect();
-        let mut target = self.raw()?;
-        let source = source.raw()?;
-        if target.extents() != source.extents()
-            || target.element() != source.element()
-            || !source.belongs_to(&target.device())
-        {
-            return Err(Error::new(
-                "TensorError",
-                "copy_from requires matching shape, element, and device",
-            ));
-        }
-        target.write_from_host(&source.read_to_host()?)?;
-        Ok(())
+        with_locked_storages([self, source], || {
+            let mut target = self.raw()?;
+            let source = source.raw()?;
+            if target.extents() != source.extents()
+                || target.element() != source.element()
+                || !source.belongs_to(&target.device())
+            {
+                return Err(Error::new(
+                    "TensorError",
+                    "copy_from requires matching shape, element, and device",
+                ));
+            }
+            target.write_from_host(&source.read_to_host()?)?;
+            Ok(())
+        })
     }
     pub fn slice(&self, start: u64, end: u64) -> Result<Self, Error> {
         let _g = lock(&self.0.storage.gate);
+        self.slice_locked(start, end)
+    }
+    fn slice_locked(&self, start: u64, end: u64) -> Result<Self, Error> {
         Ok(Self::new(self.raw()?.slice_leading(start, end)?, true))
     }
     pub fn reshape(&self, shape: &[u64]) -> Result<Self, Error> {
@@ -441,7 +449,7 @@ impl Tensor {
 }
 
 /// Scalars retain their declared storage bits at the dynamic boundary.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Scalar {
     F32(u32),
     F16(u16),
@@ -451,22 +459,48 @@ pub enum Scalar {
     U64(u64),
     Bool(bool),
     Index(seismic_lang::expr::BigUint),
+    OptIndex(Option<u64>),
     Range(seismic_lang::expr::BigUint, seismic_lang::expr::BigUint),
 }
 impl Scalar {
-    fn encoded(&self) -> runtime::EncodedScalar {
-        use runtime::EncodedScalar as E;
-        match self.clone() {
-            Self::F32(v) => E::from_f32(f32::from_bits(v)),
-            Self::F16(v) => E::F16(v),
-            Self::BF16(v) => E::BF16(v),
-            Self::I32(v) => E::I32(v),
-            Self::U32(v) => E::U32(v),
-            Self::U64(v) => E::U64(v),
-            Self::Bool(v) => E::Bool(v),
-            Self::Index(v) => E::Index(v),
-            Self::Range(start, end) => E::Range { start, end },
-        }
+    fn as_arg(&self) -> Result<ScalarArg, Error> {
+        let index = |n: &seismic_lang::expr::BigUint| {
+            u32::try_from(n)
+                .map_err(|_| Error::new("OverflowError", "index exceeds the compiler's u32 range"))
+        };
+        Ok(match self {
+            Self::F32(bits) => ScalarArg::F32(f32::from_bits(*bits)),
+            Self::F16(bits) | Self::BF16(bits) => ScalarArg::U16(*bits),
+            Self::I32(v) => ScalarArg::I32(*v),
+            Self::U32(v) => ScalarArg::U32(*v),
+            Self::U64(v) => ScalarArg::U64(*v),
+            Self::Bool(v) => ScalarArg::Bool(*v),
+            Self::Index(n) => ScalarArg::U32(index(n)?),
+            Self::OptIndex(n) => ScalarArg::OptIndex(*n),
+            Self::Range(start, end) => ScalarArg::Range(index(start)?.into(), index(end)?.into()),
+        })
+    }
+    fn from_arg(ty: &SignatureType, arg: ScalarArg) -> Result<Self, Error> {
+        Ok(match (ty, arg) {
+            (SignatureType::Scalar(DType::F32), ScalarArg::F32(v)) => Self::F32(v.to_bits()),
+            (SignatureType::Scalar(DType::F16), ScalarArg::U16(v)) => Self::F16(v),
+            (SignatureType::Scalar(DType::BF16), ScalarArg::U16(v)) => Self::BF16(v),
+            (SignatureType::Scalar(DType::I32), ScalarArg::I32(v)) => Self::I32(v),
+            (SignatureType::Scalar(DType::U32), ScalarArg::U32(v)) => Self::U32(v),
+            (SignatureType::Scalar(DType::U64), ScalarArg::U64(v)) => Self::U64(v),
+            (SignatureType::Scalar(DType::Bool), ScalarArg::Bool(v)) => Self::Bool(v),
+            (SignatureType::Index, ScalarArg::U32(v)) => Self::Index(v.into()),
+            (SignatureType::OptIndex, ScalarArg::OptIndex(v)) => Self::OptIndex(v),
+            (SignatureType::Range, ScalarArg::Range(start, end)) => {
+                Self::Range(start.into(), end.into())
+            }
+            _ => {
+                return Err(Error::new(
+                    "InternalError",
+                    "scalar result contract mismatch",
+                ))
+            }
+        })
     }
     fn matches(&self, ty: &SignatureType) -> bool {
         matches!(
@@ -479,6 +513,7 @@ impl Scalar {
                 | (Self::U64(_), SignatureType::Scalar(DType::U64))
                 | (Self::Bool(_), SignatureType::Scalar(DType::Bool))
                 | (Self::Index(_), SignatureType::Index)
+                | (Self::OptIndex(_), SignatureType::OptIndex)
                 | (Self::Range(..), SignatureType::Range)
         )
     }
@@ -491,159 +526,106 @@ pub enum Value {
     Move(Tensor),
     Scalar(Scalar),
 }
-enum KernelKind {
-    Ordinary(Arc<runtime::PreparedAny>),
-    Native(Arc<runtime::NativePreparedAny>),
-}
-pub struct Kernel {
-    function: Function,
-    /// What its calls allocate through.
-    charges: super::Charges,
-    elements: BTreeMap<String, Element>,
-    inner: KernelKind,
-    pub preparation_seconds: f64,
-}
-enum CallOutcome {
-    Terminated(
-        seismic_lang::failure::SourceTermination<Value, seismic_compiler::errors::CheckFailure>,
-    ),
-    ResourceLimit(Error),
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ScopeKind {
+    Dimension,
+    Scalar,
+    RangeStart,
+    RangeEnd,
 }
 
-fn is_allocation_capacity(e: &CallError) -> bool {
-    matches!(
-        e,
-        CallError::Invocation(InvocationError::AllocationCapacity { .. })
-            | CallError::Execution(ExecutionError::AllocationCapacity { .. })
-    )
+#[derive(Clone, Debug)]
+pub struct Scope {
+    module_identity: String,
+    entry_name: String,
+    bounds: BTreeMap<(ScopeKind, String), (Scalar, Scalar)>,
 }
 
-impl Kernel {
-    pub fn function(&self) -> &Function {
-        &self.function
-    }
-    pub fn device(&self) -> Device {
-        self.charges.device()
-    }
-    pub fn is_native(&self) -> bool {
-        matches!(self.inner, KernelKind::Native(_))
-    }
-    pub fn call(&self, args: &[Value]) -> Result<Value, Error> {
-        match self.call_outcome_limited(args, None)? {
-            CallOutcome::Terminated(seismic_lang::failure::SourceTermination::Returned(value)) => {
-                Ok(value)
-            }
-            CallOutcome::Terminated(seismic_lang::failure::SourceTermination::Failed(failure)) => {
-                Err(Error::from(ExecutionError::DataCheckFailed(failure)))
-            }
-            CallOutcome::ResourceLimit(err) => Err(err),
-        }
-    }
-    fn call_outcome_limited(
-        &self,
-        args: &[Value],
-        allocation_limit: Option<u64>,
-    ) -> Result<CallOutcome, Error> {
-        if args.len() != self.function.parameters().len() {
-            return Err(Error::new("TypeError", "wrong argument count"));
-        }
-        let mut tensors = Vec::new();
-        for v in args {
-            collect_tensors(v, &mut tensors);
-        }
-        let mut storages: Vec<_> = tensors.iter().map(|t| t.0.storage.clone()).collect();
-        storages.sort_by_key(|s| Arc::as_ptr(s) as usize);
-        storages.dedup_by(|a, b| Arc::ptr_eq(a, b));
-        let _guards: Vec<_> = storages.iter().map(|s| lock(&s.gate)).collect();
-        let mut encoded = runtime::EncodedArgs::new();
-        let mut moves = Vec::new();
-        for ((name, ty), value) in self.function.parameters().iter().zip(args) {
-            encode(ty, value, &self.elements, &mut encoded, &mut moves).map_err(|mut e| {
-                e.message = format!("{} argument {name}: {}", self.function.name(), e.message);
-                e
-            })?;
-        }
-        let result = match &self.inner {
-            KernelKind::Ordinary(kernel) => {
-                let mut draft = runtime::workflow(self.charges.inner())
-                    .map_err(|e| Error::from(CallError::Workflow(e)))?;
-                let mut workflow_args = runtime::EncodedWorkflowArgs::new();
-                for v in args {
-                    workflow_encode(v, &mut workflow_args)?;
-                }
-                runtime::enqueue(&mut draft, kernel, workflow_args)
-                    .map_err(|e| Error::from(CallError::Workflow(e)))?;
-                let bound = runtime::bind_workflow(draft)?
-                    .with_allocation_limit(allocation_limit.unwrap_or(u64::MAX));
-                let admitted = match runtime::admit_workflow(bound) {
-                    Ok(admitted) => admitted,
-                    Err(e) if is_allocation_capacity(&e) => {
-                        return Ok(CallOutcome::ResourceLimit(Error::from(e)));
-                    }
-                    Err(e) => return Err(Error::from(e)),
-                };
-                for t in &moves {
-                    t.commit();
-                }
-                let completion = match runtime::submit_workflow(admitted) {
-                    Ok(completion) => completion,
-                    Err(e) if is_allocation_capacity(&e) => {
-                        return Ok(CallOutcome::ResourceLimit(Error::from(e)));
-                    }
-                    Err(e) => return Err(Error::from(e)),
-                };
-                match completion.outcome() {
-                    Ok(seismic_lang::failure::SourceTermination::Returned(mut groups)) => {
-                        assert_eq!(
-                            groups.len(),
-                            1,
-                            "one dynamic invocation has one result group"
-                        );
-                        seismic_lang::failure::SourceTermination::Returned(groups.pop().unwrap())
-                    }
-                    Ok(seismic_lang::failure::SourceTermination::Failed(failure)) => {
-                        seismic_lang::failure::SourceTermination::Failed(failure)
-                    }
-                    Err(e) if is_allocation_capacity(&e) => {
-                        return Ok(CallOutcome::ResourceLimit(Error::from(e)));
-                    }
-                    Err(e) => return Err(Error::from(e)),
-                }
-            }
-            KernelKind::Native(kernel) => {
-                let output = match runtime::call_native_with_commit(
-                    kernel,
-                    self.charges.inner(),
-                    encoded,
-                    || {
-                        for t in &moves {
-                            t.commit();
-                        }
-                    },
-                ) {
-                    Ok(output) => output,
-                    Err(e) if is_allocation_capacity(&e) => {
-                        return Ok(CallOutcome::ResourceLimit(Error::from(e)));
-                    }
-                    Err(e) => return Err(Error::from(e)),
-                };
-                seismic_lang::failure::SourceTermination::Returned(output.into_values())
-            }
-        };
-        match result {
-            seismic_lang::failure::SourceTermination::Returned(values) => {
-                decode(self.function.result_type(), &mut values.into_iter()).map(|value| {
-                    CallOutcome::Terminated(seismic_lang::failure::SourceTermination::Returned(
-                        value,
-                    ))
-                })
-            }
-            seismic_lang::failure::SourceTermination::Failed(failure) => Ok(
-                CallOutcome::Terminated(seismic_lang::failure::SourceTermination::Failed(failure)),
-            ),
-        }
+impl Scope {
+    /// The caller's evaluation domain. These hints cannot discharge a runtime
+    /// dimension proof, since callers can also invoke the kernel outside them.
+    pub fn intervals(&self) -> impl Iterator<Item = (ScopeKind, &str, &Scalar, &Scalar)> {
+        self.bounds
+            .iter()
+            .map(|((kind, name), (lo, hi))| (*kind, name.as_str(), lo, hi))
     }
 }
+
+#[derive(Clone, Copy, Debug)]
+pub struct FeedbackReport {
+    pub elapsed: std::time::Duration,
+    pub budget: std::time::Duration,
+    pub prepared_candidates: usize,
+    pub continuations: usize,
+}
+
+impl FeedbackReport {
+    pub fn timing_endpoint(&self) -> &'static str {
+        "compiled"
+    }
+}
+
+pub struct FeedbackSession {
+    report: FeedbackReport,
+}
+
+impl FeedbackSession {
+    pub fn report(&self) -> FeedbackReport {
+        self.report
+    }
+
+    pub fn continue_for(&mut self, _duration: std::time::Duration) -> Result<Kernel, Error> {
+        Err(Error::new(
+            "PreparationError",
+            "iterative feedback search is not supported on the analytical Seismic compiler path; the initial prepared kernel is already compiler-scheduled",
+        ))
+    }
+}
+
+fn scalar_le(a: &Scalar, b: &Scalar) -> Result<bool, Error> {
+    Ok(match (a, b) {
+        (Scalar::F32(x), Scalar::F32(y)) => {
+            let (x, y) = (f32::from_bits(*x), f32::from_bits(*y));
+            if x.is_nan() || y.is_nan() {
+                return Err(Error::new("ValueError", "scope bounds cannot be NaN"));
+            }
+            x <= y
+        }
+        (Scalar::F16(x), Scalar::F16(y)) => {
+            let (x, y) = (f16_to_f32(*x), f16_to_f32(*y));
+            if x.is_nan() || y.is_nan() {
+                return Err(Error::new("ValueError", "scope bounds cannot be NaN"));
+            }
+            x <= y
+        }
+        (Scalar::BF16(x), Scalar::BF16(y)) => {
+            let (x, y) = (bf16_to_f32(*x), bf16_to_f32(*y));
+            if x.is_nan() || y.is_nan() {
+                return Err(Error::new("ValueError", "scope bounds cannot be NaN"));
+            }
+            x <= y
+        }
+        (Scalar::I32(x), Scalar::I32(y)) => x <= y,
+        (Scalar::U32(x), Scalar::U32(y)) => x <= y,
+        (Scalar::U64(x), Scalar::U64(y)) => x <= y,
+        (Scalar::Bool(x), Scalar::Bool(y)) => x <= y,
+        (Scalar::Index(x), Scalar::Index(y)) => x <= y,
+        (Scalar::OptIndex(Some(x)), Scalar::OptIndex(Some(y))) => x <= y,
+        (Scalar::OptIndex(None), Scalar::OptIndex(None)) => true,
+        (Scalar::Range(s1, e1), Scalar::Range(s2, e2)) => s1 <= s2 && e1 <= e2,
+        _ => {
+            return Err(Error::new(
+                "TypeError",
+                "mismatched scalar types in scope interval",
+            ));
+        }
+    })
+}
+
+fn bf16_to_f32(bits: u16) -> f32 {
+    f32::from_bits((bits as u32) << 16)
+}
+
 fn collect_tensors<'a>(v: &'a Value, out: &mut Vec<&'a Tensor>) {
     match v {
         Value::Tensor(t) | Value::Move(t) => out.push(t),
@@ -655,423 +637,294 @@ fn collect_tensors<'a>(v: &'a Value, out: &mut Vec<&'a Tensor>) {
         _ => {}
     }
 }
-fn encode(
-    ty: &SignatureType,
-    v: &Value,
-    elements: &BTreeMap<String, Element>,
-    out: &mut runtime::EncodedArgs,
-    moves: &mut Vec<Tensor>,
-) -> Result<(), Error> {
-    let bad = || Error::new("TypeError", "value does not match the checked signature");
-    match (ty, v) {
-        (SignatureType::Unit, Value::Unit) => {}
-        (SignatureType::Tuple(types), Value::Tuple(values)) if types.len() == values.len() => {
-            for (t, v) in types.iter().zip(values) {
-                encode(t, v, elements, out, moves)?;
-            }
+/// Every operation touching more than one storage uses the same lock order.
+/// Distinct views of a single allocation share one gate.
+fn with_locked_storages<'a, R>(
+    tensors: impl IntoIterator<Item = &'a Tensor>,
+    run: impl FnOnce() -> R,
+) -> R {
+    let mut storages: Vec<_> = tensors.into_iter().map(|t| t.0.storage.as_ref()).collect();
+    storages.sort_unstable_by_key(|s| s.allocation_id);
+    storages.dedup_by_key(|s| s.allocation_id);
+    let _guards: Vec<_> = storages.iter().map(|s| lock(&s.gate)).collect();
+    run()
+}
+
+/// A checked caller and its executable. Both portable entries and explicitly
+/// selected native assets issue through the same formed kernel ABI.
+pub struct Kernel {
+    function: Function,
+    charges: super::Charges,
+    formed: FormedCompiledKernel,
+    pub preparation_seconds: f64,
+}
+
+enum BoundInput {
+    Tensor {
+        tensor: super::Tensor,
+        mutable: bool,
+    },
+    Scalar(ScalarArg),
+}
+
+/// Owned references keep the arguments alive across the move commit point.
+/// Parameter names come exclusively from the checked entry.
+#[derive(Default)]
+struct BoundInputs {
+    leaves: Vec<BoundInput>,
+    moves: Vec<Tensor>,
+}
+
+impl BoundInputs {
+    fn dispatch<'a>(&'a self, function: &'a Function) -> DispatchArgs<'a> {
+        let parameters = function.entry().parameters();
+        assert_eq!(
+            parameters.len(),
+            self.leaves.len(),
+            "checked parameter tree disagrees with leaf ABI"
+        );
+        let mut args = DispatchArgs::with_capacity(parameters.len(), 0);
+        for (param, leaf) in parameters.iter().zip(&self.leaves) {
+            let arg = match leaf {
+                BoundInput::Tensor { tensor, mutable } => BoundArg::Tensor {
+                    tensor: tensor.inner(),
+                    cert: None,
+                    mutable: *mutable,
+                },
+                BoundInput::Scalar(arg) => BoundArg::Scalar(*arg),
+            };
+            args.params.push((param.name.as_str(), arg));
         }
-        (
+        args
+    }
+}
+
+impl Kernel {
+    pub fn function(&self) -> &Function {
+        &self.function
+    }
+    pub fn device(&self) -> Device {
+        self.charges.device()
+    }
+    pub fn is_native(&self) -> bool {
+        self.formed.is_native()
+    }
+    pub fn call(&self, args: &[Value]) -> Result<Value, Error> {
+        let mut tensors = Vec::new();
+        for value in args {
+            collect_tensors(value, &mut tensors);
+        }
+        with_locked_storages(tensors, || self.invoke_locked(args, &self.charges))
+    }
+
+    fn resolve_element(&self, element: &ElementSummary) -> Result<Element, Error> {
+        match element {
+            ElementSummary::Fixed(name) => Element::named(name).ok_or_else(|| {
+                Error::new(
+                    "InvocationError",
+                    format!("tensor element {name} is unavailable in the host registry"),
+                )
+            }),
+            ElementSummary::Parameter(name) => Ok(Element::from_id(
+                self.formed.prepared().bindings().reprs[name],
+            )),
+        }
+    }
+
+    fn tensor_arg(&self, ty: &SignatureType, value: &Value) -> Result<super::Tensor, Error> {
+        let (
             SignatureType::Tensor {
                 access,
-                rank,
                 element,
+                rank,
             },
             Value::Tensor(t) | Value::Move(t),
-        ) => {
-            let owned = *access == TensorAccess::Owned;
-            if owned != matches!(v, Value::Move(_)) {
+        ) = (ty, value)
+        else {
+            return Err(Error::new("TypeError", "expected a tensor argument"));
+        };
+        let owned = *access == TensorAccess::Owned;
+        if owned != matches!(value, Value::Move(_)) {
+            return Err(Error::new(
+                "TypeError",
+                if owned {
+                    "owned tensor requires move(tensor)"
+                } else {
+                    "borrowed tensor cannot accept a move"
+                },
+            ));
+        }
+        let raw = t.raw()?;
+        if !raw.belongs_to(&self.device()) {
+            return Err(Error::new(
+                "InvocationError",
+                "tensor belongs to another device",
+            ));
+        }
+        let expected = self.resolve_element(element)?;
+        if raw.element() != expected || raw.extents().len() != *rank as usize {
+            return Err(Error::new(
+                "InvocationError",
+                format!(
+                    "expected rank {rank} {}, got {:?} {}",
+                    expected.name(),
+                    raw.extents(),
+                    raw.element().name()
+                ),
+            ));
+        }
+        Ok(raw)
+    }
+
+    fn bind_input(
+        &self,
+        ty: &SignatureType,
+        value: &Value,
+        out: &mut BoundInputs,
+    ) -> Result<(), Error> {
+        match (ty, value) {
+            (SignatureType::Unit, Value::Unit) => {}
+            (SignatureType::Tuple(types), Value::Tuple(items)) if types.len() == items.len() => {
+                for (ty, item) in types.iter().zip(items) {
+                    self.bind_input(ty, item, out)?;
+                }
+            }
+            (SignatureType::Tensor { access, .. }, Value::Tensor(t) | Value::Move(t)) => {
+                let tensor = self.tensor_arg(ty, value)?;
+                let mutable = access.writer().is_some();
+                let owned = *access == TensorAccess::Owned;
+                if owned && (t.0.view || t.0.storage.handles.load(Ordering::SeqCst) != 1) {
+                    return Err(Error::new("InvocationError", "owned tensor has live views"));
+                }
+
+                // A move transfers the entire owner even for an empty tensor.
+                // The runtime separately checks storage overlap for all views.
+                let already_moved = out.moves.iter().any(|m| Arc::ptr_eq(&m.0, &t.0));
+                let already_borrowed = owned && out.leaves.iter().any(|leaf| {
+                    matches!(leaf, BoundInput::Tensor { tensor: prior, .. } if Arc::ptr_eq(prior.inner(), tensor.inner()))
+                });
+                if already_moved || already_borrowed {
+                    return Err(Error::new(
+                        "InvocationError",
+                        "tensor used twice in a call that takes ownership",
+                    ));
+                }
+                if owned {
+                    out.moves.push(t.clone());
+                }
+                out.leaves.push(BoundInput::Tensor { tensor, mutable });
+            }
+            (ty, Value::Scalar(s)) if s.matches(ty) => {
+                out.leaves.push(BoundInput::Scalar(s.as_arg()?))
+            }
+            _ => {
                 return Err(Error::new(
                     "TypeError",
-                    if owned {
-                        "owned tensor requires move(tensor)"
-                    } else {
-                        "borrowed tensor cannot accept a move"
-                    },
-                ));
-            }
-            if owned
-                && (t.0.view
-                    || t.0.storage.handles.load(Ordering::SeqCst) != 1
-                    || moves.iter().any(|m| Arc::ptr_eq(&m.0, &t.0)))
-            {
-                return Err(Error::new(
-                    "InvocationError",
-                    "owned tensor has live views or duplicate moves",
-                ));
-            }
-            let raw = t.raw()?;
-            let expected = match element {
-                ElementSummary::Fixed(n) => Element::named(n).expect("checked element"),
-                ElementSummary::Parameter(n) => *elements.get(n).expect("checked element binding"),
-            };
-            if raw.element() != expected || raw.extents().len() != *rank as usize {
-                return Err(Error::new(
-                    "InvocationError",
-                    format!(
-                        "expected rank {rank} {}, got {:?} {}",
-                        expected.name(),
-                        raw.extents(),
-                        raw.element().name()
-                    ),
-                ));
-            }
-            out.push_tensor(raw.inner().clone());
-            if owned {
-                moves.push(t.clone());
+                    "value does not match the checked signature",
+                ))
             }
         }
-        (ty, Value::Scalar(s)) if s.matches(ty) => out.push_scalar(s.encoded()),
-        _ => return Err(bad()),
+        Ok(())
     }
-    Ok(())
-}
-fn workflow_encode(v: &Value, out: &mut runtime::EncodedWorkflowArgs) -> Result<(), Error> {
-    match v {
-        Value::Unit => {}
-        Value::Tuple(v) => {
-            for x in v {
-                workflow_encode(x, out)?
-            }
+
+    fn validate_inputs_locked(&self, args: &[Value]) -> Result<BoundInputs, Error> {
+        if args.len() != self.function.parameters().len() {
+            return Err(Error::new("TypeError", "wrong argument count"));
         }
-        Value::Tensor(t) | Value::Move(t) => out.push_external_tensor(t.raw()?.inner().clone()),
-        Value::Scalar(s) => out.push_scalar(s.encoded()),
+        let mut inputs = BoundInputs {
+            leaves: Vec::with_capacity(self.function.entry().parameters().len()),
+            moves: Vec::new(),
+        };
+        for ((name, ty), value) in self.function.parameters().iter().zip(args) {
+            self.bind_input(ty, value, &mut inputs).map_err(|mut e| {
+                e.message = format!("{} argument {name}: {}", self.function.name(), e.message);
+                e
+            })?;
+        }
+        Ok(inputs)
     }
-    Ok(())
+
+    fn invoke_locked(&self, args: &[Value], charges: &super::Charges) -> Result<Value, Error> {
+        let inputs = self.validate_inputs_locked(args)?;
+        let dispatch = inputs.dispatch(&self.function);
+        let pending = execution::enqueue_formed_with_commit(
+            charges.device().inner(),
+            &self.formed,
+            &dispatch,
+            charges.inner(),
+            || {
+                for tensor in &inputs.moves {
+                    tensor.commit();
+                }
+            },
+        )?;
+        crate::kernel::decode_results(pending, |values| {
+            decode(self.function.result_type(), values)
+        })
+    }
 }
-fn decode(
-    ty: &SignatureType,
-    values: &mut impl Iterator<Item = runtime::DecodedValue>,
-) -> Result<Value, Error> {
-    use runtime::DecodedValue as V;
+
+fn decode(ty: &SignatureType, values: &mut crate::kernel::ResultDecoder) -> Result<Value, Error> {
     Ok(match ty {
         SignatureType::Unit => Value::Unit,
-        SignatureType::Tuple(t) => Value::Tuple(
-            t.iter()
+        SignatureType::Tuple(types) => Value::Tuple(
+            types
+                .iter()
                 .map(|t| decode(t, values))
                 .collect::<Result<_, _>>()?,
         ),
-        SignatureType::Tensor { .. } => match values.next() {
-            Some(V::Tensor(inner)) => Value::Tensor(Tensor::new(super::Tensor { inner }, false)),
-            _ => return Err(Error::new("InternalError", "result contract mismatch")),
-        },
-        _ => {
-            let Some(V::Scalar(v)) = values.next() else {
-                return Err(Error::new(
-                    "InternalError",
-                    "scalar result contract mismatch",
-                ));
-            };
-            Value::Scalar(match v.into_value() {
-                ArgumentValue::F32(v) => Scalar::F32(v.to_bits()),
-                ArgumentValue::F16(v) => Scalar::F16(v),
-                ArgumentValue::BF16(v) => Scalar::BF16(v),
-                ArgumentValue::I32(v) => Scalar::I32(v),
-                ArgumentValue::U32(v) => Scalar::U32(v),
-                ArgumentValue::U64(v) => Scalar::U64(v),
-                ArgumentValue::Bool(v) => Scalar::Bool(v),
-                ArgumentValue::Index(v) => Scalar::Index(v),
-                ArgumentValue::Range { start, end } => Scalar::Range(start, end),
-                ArgumentValue::Tensor(_) => {
-                    return Err(Error::new(
-                        "InternalError",
-                        "scalar result contract mismatch",
-                    ));
-                }
-            })
+        SignatureType::Tensor { .. } => Value::Tensor(Tensor::new(values.tensor(), false)),
+        SignatureType::Scalar(dtype) => {
+            Value::Scalar(Scalar::from_arg(ty, values.scalar(*dtype)?)?)
+        }
+        SignatureType::Index => Value::Scalar(Scalar::from_arg(ty, values.scalar(DType::U32)?)?),
+        SignatureType::OptIndex => Value::Scalar(Scalar::OptIndex(values.opt_index()?)),
+        SignatureType::Range => {
+            let (start, end) = values.range()?;
+            Value::Scalar(Scalar::from_arg(ty, ScalarArg::Range(start, end))?)
         }
     })
 }
 
-// Own the charges (and their device) before borrowing the preparation
-// context. The generated cell drops the campaign first and never invents a
-// static device lifetime. The campaign's trials, and the kernels it
-// publishes, allocate through the owned charges.
-type Campaign<'a> = runtime::FeedbackPreparation<'a>;
-self_cell::self_cell! {
-    struct OwnedCampaign {
-        owner: super::Charges,
-        #[not_covariant]
-        dependent: Campaign,
-    }
-}
-pub struct FeedbackSession {
-    campaign: OwnedCampaign,
-    function: Function,
-    elements: BTreeMap<String, Element>,
-}
-impl Function {
-    pub fn start_feedback(
-        &self,
-        charges: &super::Charges,
-        elements: BTreeMap<String, Element>,
-        options: PreparationOptions,
-    ) -> Result<(FeedbackSession, Kernel), Error> {
-        self.validate_policy(&options.precision)?;
-        let EvaluationMethod::Feedback(feedback) = options.evaluation else {
-            return Err(Error::new(
-                "ValueError",
-                "start_feedback requires Feedback options",
-            ));
-        };
-        let bindings = self.bindings(&elements)?;
-        let start = Instant::now();
-        let mut initial = None;
-        let campaign = OwnedCampaign::try_new(charges.share(), |owner| {
-            let (session, kernel) = runtime::start_feedback(
-                &self.module.checked,
-                self.info().id,
-                bindings,
-                owner.inner(),
-                options.precision,
-                feedback,
-            )?;
-            initial = Some(kernel);
-            Ok::<_, runtime::PrepareError>(session)
-        })?;
-        let kernel = Kernel {
-            function: self.clone(),
-            charges: charges.share(),
-            elements: elements.clone(),
-            inner: KernelKind::Ordinary(Arc::new(
-                initial.expect("successful feedback publishes kernel"),
-            )),
-            preparation_seconds: start.elapsed().as_secs_f64(),
-        };
-        Ok((
-            FeedbackSession {
-                campaign,
-                function: self.clone(),
-                elements,
-            },
-            kernel,
-        ))
-    }
-}
-impl FeedbackSession {
-    pub fn continue_for(&mut self, duration: std::time::Duration) -> Result<Kernel, Error> {
-        let start = Instant::now();
-        let inner = self
-            .campaign
-            .with_dependent_mut(|_, s| s.continue_for(duration))?;
-        Ok(Kernel {
-            function: self.function.clone(),
-            charges: self.campaign.borrow_owner().share(),
-            elements: self.elements.clone(),
-            inner: KernelKind::Ordinary(Arc::new(inner)),
-            preparation_seconds: start.elapsed().as_secs_f64(),
-        })
-    }
-    pub fn report(&self) -> FeedbackReport {
-        self.campaign.with_dependent(|_, s| s.report().clone())
-    }
-}
-
-mod workflow;
-pub use workflow::{Pending, Workflow, WorkflowValue};
-
-#[derive(Clone, Copy)]
-pub enum ScopeKind {
-    Dimension,
-    Scalar,
-    RangeStart,
-    RangeEnd,
-}
-#[derive(Clone)]
-pub struct Scope {
-    entry: seismic_lang::ids::StableEntryId,
-    inner: InvocationScope,
-}
-impl Function {
-    pub fn scope_parameters(&self) -> Vec<(String, SignatureType)> {
-        use seismic_lang::checked::ParameterSummaryKind as P;
-        self.info()
-            .parameters
-            .iter()
-            .filter_map(|p| {
-                let ty = match p.kind {
-                    P::Scalar(d) => SignatureType::Scalar(d),
-                    P::Index => SignatureType::Index,
-                    P::Range => SignatureType::Range,
-                    _ => return None,
-                };
-                Some((parameter_path(p), ty))
-            })
-            .collect()
-    }
-    pub fn scope(
-        &self,
-        constraints: Vec<(ScopeKind, String, Scalar, Scalar)>,
-    ) -> Result<Scope, Error> {
-        use seismic_compiler::feedback::InvocationParameter as P;
-        use seismic_lang::checked::ParameterSummaryKind as K;
-        use seismic_lang::expr::SymbolValue as S;
-        let mut scope = InvocationScope::for_entry(self.info().stable);
-        for (kind, name, lower, upper) in constraints {
-            let (parameter, ty) = match kind {
-                ScopeKind::Dimension => {
-                    let i = self
-                        .dimensions()
-                        .iter()
-                        .position(|n| n == &name)
-                        .ok_or_else(|| {
-                            Error::new("ValueError", format!("unknown dimension {name}"))
-                        })?;
-                    (P::Dimension(i as u32), SignatureType::Index)
-                }
-                _ => {
-                    let (i, p) = self
-                        .info()
-                        .parameters
-                        .iter()
-                        .enumerate()
-                        .find(|(_, p)| parameter_path(p) == name)
-                        .ok_or_else(|| {
-                            Error::new("ValueError", format!("unknown parameter {name}"))
-                        })?;
-                    match (kind, &p.kind) {
-                        (ScopeKind::Scalar, K::Scalar(d)) => {
-                            (P::Scalar(i as u32), SignatureType::Scalar(*d))
-                        }
-                        (ScopeKind::Scalar, K::Index) => {
-                            (P::Scalar(i as u32), SignatureType::Index)
-                        }
-                        (ScopeKind::RangeStart, K::Range) => {
-                            (P::RangeStart(i as u32), SignatureType::Index)
-                        }
-                        (ScopeKind::RangeEnd, K::Range) => {
-                            (P::RangeEnd(i as u32), SignatureType::Index)
-                        }
-                        _ => return Err(Error::new("TypeError", "scope parameter kind mismatch")),
-                    }
-                }
-            };
-            if !lower.matches(&ty) || !upper.matches(&ty) {
-                return Err(Error::new("TypeError", "scope endpoint type mismatch"));
-            }
-            if !lower.ordered_interval(&upper) {
-                return Err(Error::new(
-                    "ValueError",
-                    "scope interval is inverted or nonfinite",
-                ));
-            }
-            let symbol = |v: &Scalar| -> Result<S, Error> {
-                if let Scalar::Index(n) = v {
-                    return Ok(S::Nat(n.clone()));
-                }
-                Ok(v.symbol())
-            };
-            scope.constrain(parameter, symbol(&lower)?, symbol(&upper)?);
-        }
-        Ok(Scope {
-            entry: self.info().stable,
-            inner: scope,
-        })
-    }
-    pub fn apply_scope(
-        &self,
-        options: &mut PreparationOptions,
-        scope: &Scope,
-    ) -> Result<(), Error> {
-        if scope.entry != self.info().stable {
-            return Err(Error::new("ValueError", "scope belongs to another entry"));
-        }
-        let EvaluationMethod::Feedback(feedback) = &mut options.evaluation else {
-            return Err(Error::new("ValueError", "scope requires feedback"));
-        };
-        feedback.optimize_for = Some(scope.inner.clone());
-        Ok(())
-    }
-}
-fn parameter_path(p: &seismic_lang::checked::ParameterSummary) -> String {
-    let mut name = p.name.clone();
-    for i in &p.path {
-        name.push_str(&format!("[{i}]"));
-    }
-    name
-}
-impl Scalar {
-    fn ordered_interval(&self, upper: &Self) -> bool {
-        match (self, upper) {
-            (Self::Index(a), Self::Index(b)) => a <= b,
-            (Self::I32(a), Self::I32(b)) => a <= b,
-            (Self::U32(a), Self::U32(b)) => a <= b,
-            (Self::U64(a), Self::U64(b)) => a <= b,
-            (Self::Bool(a), Self::Bool(b)) => a <= b,
-            (Self::F32(a), Self::F32(b)) => {
-                let (a, b) = (f32::from_bits(*a), f32::from_bits(*b));
-                a.is_finite() && b.is_finite() && a <= b
-            }
-            (Self::F16(a), Self::F16(b)) => {
-                let (a, b) = (
-                    seismic_lang::registry::f16_to_f32(*a),
-                    seismic_lang::registry::f16_to_f32(*b),
-                );
-                a.is_finite() && b.is_finite() && a <= b
-            }
-            (Self::BF16(a), Self::BF16(b)) => {
-                let (a, b) = (
-                    f32::from_bits((*a as u32) << 16),
-                    f32::from_bits((*b as u32) << 16),
-                );
-                a.is_finite() && b.is_finite() && a <= b
-            }
-            _ => false,
-        }
-    }
-    fn symbol(&self) -> seismic_lang::expr::SymbolValue {
-        use seismic_lang::expr::SymbolValue as S;
-        match self.clone() {
-            Self::F32(v) => S::F32(f32::from_bits(v)),
-            Self::F16(v) => S::F16(v),
-            Self::BF16(v) => S::BF16(v),
-            Self::I32(v) => S::I32(v),
-            Self::U32(v) => S::U32(v),
-            Self::U64(v) => S::U64(v),
-            Self::Bool(v) => S::Bool(v),
-            Self::Index(v) => S::Nat(v),
-            Self::Range(..) => unreachable!(),
-        }
-    }
-}
-
 mod observation;
 pub use observation::CheckReport;
+mod workflow;
+pub use workflow::{Pending, Workflow, WorkflowValue};
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn scope_rejects_inverted_u64_interval_above_f64_precision() {
-        let module = Module::source(
-            "fn id(x: u64) -> u64:\n    return x\n",
-            "scope_u64.seismic",
-            false,
-            None,
-        )
-        .unwrap();
-        let function = module.function("id").unwrap();
-        let lo = (1u64 << 53) + 2;
-        let hi = (1u64 << 53) + 1;
-        let Err(err) = function.scope(vec![(
-            ScopeKind::Scalar,
-            "x".to_owned(),
-            Scalar::U64(lo),
-            Scalar::U64(hi),
-        )]) else {
-            panic!("inverted u64 interval above 2^53 must be rejected");
-        };
-        assert_eq!(err.kind, "ValueError");
-        assert!(
-            function
-                .scope(vec![(
-                    ScopeKind::Scalar,
-                    "x".to_owned(),
-                    Scalar::U64(hi),
-                    Scalar::U64(lo),
-                )])
-                .is_ok(),
-            "ordered u64 interval above 2^53 must be accepted"
+    fn scalar_boundary_preserves_declared_types_and_rejects_overflow() {
+        for (ty, value) in [
+            (SignatureType::Scalar(DType::F16), Scalar::F16(0x8000)),
+            (SignatureType::Scalar(DType::BF16), Scalar::BF16(0x7fc1)),
+            (SignatureType::Scalar(DType::F32), Scalar::F32(0x7fc01234)),
+            (SignatureType::Index, Scalar::Index(u32::MAX.into())),
+            (SignatureType::OptIndex, Scalar::OptIndex(None)),
+            (SignatureType::OptIndex, Scalar::OptIndex(Some(0))),
+            (
+                SignatureType::Range,
+                Scalar::Range(1u32.into(), u32::MAX.into()),
+            ),
+        ] {
+            assert_eq!(
+                Scalar::from_arg(&ty, value.as_arg().unwrap()).unwrap(),
+                value
+            );
+        }
+        let too_big = u64::from(u32::MAX) + 1;
+        assert_eq!(
+            Scalar::Index(too_big.into()).as_arg().unwrap_err().kind,
+            "OverflowError"
+        );
+        assert_eq!(
+            Scalar::Range(1u32.into(), too_big.into())
+                .as_arg()
+                .unwrap_err()
+                .kind,
+            "OverflowError"
         );
     }
 
@@ -1121,5 +974,358 @@ mod tests {
         );
         drop(newer);
         assert!(!lock(storages()).contains_key(&id));
+    }
+
+    const TEST_SOURCE: &str = "\
+fn affine<dim N>(x: &[N] f32, scale: f32) -> [N] f32 where N >= 0 {
+    par for i in 0..N { x[i] * scale + 1.0 }
+}
+
+fn write<dim N>(x: &[N] f32, y: &mut [N] f32) {
+    par for i in 0..N {
+        y[i] = x[i] + 1.0;
+    }
+}
+
+fn consume<dim N>(x: [N] f32) -> [N] f32 {
+    par for i in 0..N {
+        x[i] = x[i] + 1.0;
+    }
+    x
+}
+";
+
+    fn f32_bytes(vals: &[f32]) -> Vec<u8> {
+        vals.iter().flat_map(|v| v.to_le_bytes()).collect()
+    }
+
+    fn read_f32(t: &Tensor) -> Vec<f32> {
+        t.read()
+            .expect("read f32 tensor")
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect()
+    }
+
+    fn optional_pair() -> Function {
+        Module::source(
+            r#"fn take_pair<dim N>(x: [N] f32, pair: (Index<N>, Option<Index<N>>))
+                -> (Option<Index<N>>, ([N] f32, Index<N>)) {
+                let (i, j) = pair;
+                (j, (x, i))
+            }"#,
+            "optional.seismic", false, None,
+        ).unwrap().function("take_pair").unwrap()
+    }
+
+    #[test]
+    fn optional_index_contract_schema_projection() {
+        use seismic_lang::program::{decode_optional_index, encode_optional_index};
+        use seismic_runtime::execution::dispatch::{
+            DispatchScalarSource, DispatchTensorSource, ScalarRefinement,
+        };
+        let function = optional_pair();
+        assert_eq!(function.parameters()[1].1,
+            SignatureType::Tuple(vec![SignatureType::Index, SignatureType::OptIndex]));
+        let target = seismic_runtime::compile_bridge::cuda_device_spec_from_props(None, Some((8, 0)));
+        let kernel = execution::compile_for_device(
+            function.source(), function.name(), &function.bindings(&BTreeMap::new()).unwrap(),
+            PrecisionContract::Exact, &target,
+        ).unwrap();
+        let layout = kernel.dispatch_layout();
+        assert!(matches!(layout.scalar_params[0].source, DispatchScalarSource::Refined(ScalarRefinement::Index, _)));
+        assert!(matches!(layout.scalar_params[1].source, DispatchScalarSource::Refined(ScalarRefinement::OptionalIndex, _)));
+        let results: Vec<_> = layout.tensor_params.iter().filter_map(|p| match &p.source {
+            DispatchTensorSource::Result(result) => Some(result.refinement.as_ref()),
+            _ => None,
+        }).collect();
+        assert!(matches!(results.as_slice(), [
+            Some((ScalarRefinement::OptionalIndex, a)), None, Some((ScalarRefinement::Index, b)),
+        ] if a == b));
+        for valid in [None, Some(0), Some(u64::from(u32::MAX - 1))] {
+            assert_eq!(decode_optional_index(encode_optional_index(valid).unwrap()), valid);
+        }
+        for invalid in [u64::from(u32::MAX), 1u64 << 32, u64::MAX] {
+            assert_eq!(encode_optional_index(Some(invalid)), None);
+        }
+    }
+
+    #[test]
+    fn optional_index_contract_preserves_absence_and_commits_moves_only_on_issue() {
+        let function = optional_pair();
+        let device = crate::Devices::discover(&[]).unwrap()
+            .open_backend(crate::BackendName::Cpu).unwrap();
+        let charges = crate::Charges::tally(&device);
+        let kernel = function.prepare(&charges, BTreeMap::new(), PrecisionPolicy::Exact, None).unwrap();
+        let kernel = Arc::new(kernel);
+        // The second node has a bad external scalar. Preflight must reject
+        // the graph before the first node can consume its owner.
+        let owners = [1, 2].map(|i| {
+            let tensor = Tensor::from_host(&charges, Element::f32(), &[2], &f32_bytes(&[3.0, 5.0])).unwrap();
+            (tensor, i)
+        });
+        let mut workflow = Workflow::new(&charges);
+        for (tensor, index) in &owners {
+            workflow.enqueue(Arc::clone(&kernel), vec![
+                WorkflowValue::External(Value::Move(tensor.clone())),
+                WorkflowValue::External(Value::Tuple(vec![
+                    Value::Scalar(Scalar::Index(0u32.into())),
+                    Value::Scalar(Scalar::OptIndex(Some(*index))),
+                ])),
+            ]).unwrap();
+        }
+        assert!(workflow.run(WorkflowValue::Unit).is_err());
+        assert!(owners.iter().all(|(tensor, _)| tensor.raw().is_ok()));
+
+        for valid in [None, Some(0), Some(1)] {
+            let x = Tensor::from_host(&charges, Element::f32(), &[2], &f32_bytes(&[3.0, 5.0])).unwrap();
+            let args = |index| [
+                Value::Move(x.clone()),
+                Value::Tuple(vec![Value::Scalar(Scalar::Index(1u32.into())),
+                    Value::Scalar(Scalar::OptIndex(index))]),
+            ];
+            for invalid in [2, u64::from(u32::MAX), 1u64 << 32, u64::MAX] {
+                assert!(matches!(kernel.call(&args(Some(invalid))), Err(e) if e.kind == "InvocationError"));
+                assert!(x.raw().is_ok());
+            }
+            let Value::Tuple(result) = kernel.call(&args(valid)).unwrap() else { panic!() };
+            assert!(x.raw().is_err());
+            assert!(matches!(&result[0], Value::Scalar(Scalar::OptIndex(n)) if *n == valid));
+            let Value::Tuple(pair) = &result[1] else { panic!() };
+            let Value::Tensor(y) = &pair[0] else { panic!() };
+            assert_eq!(read_f32(y), [3.0, 5.0]);
+            assert!(matches!(&pair[1], Value::Scalar(Scalar::Index(n)) if *n == 1u32.into()));
+        }
+    }
+
+    #[test]
+    fn dynamic_prepare_scope_feedback_and_workflow_execute_on_cpu() {
+        let devices = crate::Devices::discover(&[]).expect("discover devices");
+        let device = devices
+            .open_backend(crate::BackendName::Cpu)
+            .expect("open CPU backend");
+        let charges = crate::Charges::tally(&device);
+        let module =
+            Module::source(TEST_SOURCE, "test.seismic", false, None).expect("check dynamic source");
+        let affine_fn = module.function("affine").expect("affine entry");
+        let write_fn = module.function("write").expect("write entry");
+        let consume_fn = module.function("consume").expect("consume entry");
+
+        // Scope validation: valid scope, unknown dim, inverted interval, cross-entry rejection.
+        let scope = affine_fn
+            .scope(vec![
+                (
+                    ScopeKind::Dimension,
+                    "N".into(),
+                    Scalar::Index(1u64.into()),
+                    Scalar::Index(8u64.into()),
+                ),
+                (
+                    ScopeKind::Scalar,
+                    "scale".into(),
+                    Scalar::F32(2.0f32.to_bits()),
+                    Scalar::F32(2.0f32.to_bits()),
+                ),
+            ])
+            .expect("valid scope");
+        assert!(affine_fn
+            .scope(vec![(
+                ScopeKind::Dimension,
+                "bad".into(),
+                Scalar::Index(1u64.into()),
+                Scalar::Index(1u64.into()),
+            )])
+            .is_err());
+        assert!(affine_fn
+            .scope(vec![(
+                ScopeKind::Dimension,
+                "N".into(),
+                Scalar::Index(9u64.into()),
+                Scalar::Index(1u64.into()),
+            )])
+            .is_err());
+        assert!(consume_fn
+            .prepare(
+                &charges,
+                BTreeMap::new(),
+                PrecisionPolicy::Exact,
+                Some(&scope)
+            )
+            .is_err());
+
+        // Relative RMS alone cannot establish a bounded host policy.
+        let bounded = PrecisionPolicy::bounded(seismic_lang::precision::Tolerance {
+            relative: seismic_lang::precision::Limit::new(1e-3).expect("valid limit"),
+            ..seismic_lang::precision::Tolerance::EXACT
+        });
+        let bounded_err = affine_fn
+            .prepare(&charges, BTreeMap::new(), bounded, Some(&scope))
+            .err()
+            .expect("non-exact PrecisionPolicy::Bounded must be refused");
+        assert_eq!(bounded_err.kind, "PreparationError");
+
+        // Exact-equivalent Bounded policy (zero tolerance, default specials, no input ranges)
+        // is soundly discharged as Exact.
+        let exact_bounded = PrecisionPolicy::bounded(seismic_lang::precision::Tolerance::EXACT);
+        assert!(affine_fn
+            .prepare(&charges, BTreeMap::new(), exact_bounded, Some(&scope))
+            .is_ok());
+
+        // Feedback session: start_feedback prepares the analytical kernel;
+        // continue_for must fail closed without fabricating continuations or budget.
+        let (mut session, first) = affine_fn
+            .start_feedback(
+                &charges,
+                BTreeMap::new(),
+                PrecisionPolicy::Exact,
+                Some(&scope),
+                std::time::Duration::ZERO,
+            )
+            .expect("start_feedback");
+        assert_eq!(session.report().timing_endpoint(), "compiled");
+        assert_eq!(session.report().prepared_candidates, 1);
+        assert_eq!(session.report().continuations, 0);
+        let cont_err = session
+            .continue_for(std::time::Duration::from_secs(1))
+            .err()
+            .expect("continue_for must fail closed without iterative search");
+        assert_eq!(cont_err.kind, "PreparationError");
+        assert_eq!(
+            session.report().continuations,
+            0,
+            "failed continue_for must not fabricate continuation count"
+        );
+        assert_eq!(
+            session.report().budget,
+            std::time::Duration::ZERO,
+            "failed continue_for must not fabricate budget"
+        );
+
+        let affine_k = Arc::new(
+            affine_fn
+                .prepare(
+                    &charges,
+                    BTreeMap::new(),
+                    PrecisionPolicy::Exact,
+                    Some(&scope),
+                )
+                .expect("prepare affine"),
+        );
+        let write_k = Arc::new(
+            write_fn
+                .prepare(&charges, BTreeMap::new(), PrecisionPolicy::Exact, None)
+                .expect("prepare write"),
+        );
+        let consume_k = Arc::new(
+            consume_fn
+                .prepare(&charges, BTreeMap::new(), PrecisionPolicy::Exact, None)
+                .expect("prepare consume"),
+        );
+
+        let x = Tensor::from_host(&charges, Element::f32(), &[2], &f32_bytes(&[1.0, 2.0]))
+            .expect("input tensor");
+        let Value::Tensor(direct) = first
+            .call(&[
+                Value::Tensor(x.clone()),
+                Value::Scalar(Scalar::F32(2.0f32.to_bits())),
+            ])
+            .expect("direct call")
+        else {
+            panic!("expected tensor result");
+        };
+        assert_eq!(read_f32(&direct), vec![3.0, 5.0]);
+
+        // Workflow: affine -> move into consume, reject reuse after move, return tuple (b, b).
+        let mut wf = Workflow::new(&charges);
+        let a = wf
+            .enqueue(
+                Arc::clone(&affine_k),
+                vec![
+                    WorkflowValue::External(Value::Tensor(x.clone())),
+                    WorkflowValue::External(Value::Scalar(Scalar::F32(2.0f32.to_bits()))),
+                ],
+            )
+            .expect("enqueue affine");
+        let WorkflowValue::Pending(a_pending) = a else {
+            panic!("expected pending tensor");
+        };
+        let b = wf
+            .enqueue(
+                Arc::clone(&consume_k),
+                vec![WorkflowValue::Move(a_pending.clone())],
+            )
+            .expect("enqueue consume");
+        // Reusing moved pending must fail with WorkflowError.
+        let err = wf
+            .enqueue(
+                Arc::clone(&affine_k),
+                vec![
+                    WorkflowValue::Pending(a_pending),
+                    WorkflowValue::External(Value::Scalar(Scalar::F32(2.0f32.to_bits()))),
+                ],
+            )
+            .err()
+            .expect("reuse after move must fail");
+        assert_eq!(err.kind, "WorkflowError");
+
+        let WorkflowValue::Tuple(outs) = wf
+            .run(WorkflowValue::Tuple(vec![b.clone(), b.clone()]))
+            .expect("run workflow")
+        else {
+            panic!("expected tuple output");
+        };
+        assert_eq!(outs.len(), 2);
+        let WorkflowValue::External(Value::Tensor(y)) = &outs[0] else {
+            panic!("expected tensor output 0");
+        };
+        assert_eq!(read_f32(y), vec![4.0, 6.0]);
+        // Single-use workflow rejects second run.
+        assert_eq!(
+            wf.run(b).err().expect("second run must fail").kind,
+            "WorkflowError"
+        );
+
+        // Mutation-only workflow with Unit output.
+        let mut wf2 = Workflow::new(&charges);
+        let target = Tensor::zeros(&charges, Element::f32(), &[2]).expect("target");
+        wf2.enqueue(
+            Arc::clone(&write_k),
+            vec![
+                WorkflowValue::External(Value::Tensor(x.clone())),
+                WorkflowValue::External(Value::Tensor(target.clone())),
+            ],
+        )
+        .expect("enqueue write");
+        assert!(matches!(
+            wf2.run(WorkflowValue::Unit).expect("run write"),
+            WorkflowValue::Unit
+        ));
+        assert_eq!(read_f32(&target), vec![2.0, 3.0]);
+
+        // Failed workflow retains external owner (live view added after enqueue).
+        let mut wf3 = Workflow::new(&charges);
+        wf3.enqueue(
+            Arc::clone(&consume_k),
+            vec![WorkflowValue::External(Value::Move(target.clone()))],
+        )
+        .expect("enqueue valid first move");
+        let p = wf3
+            .enqueue(
+                Arc::clone(&consume_k),
+                vec![WorkflowValue::External(Value::Move(x.clone()))],
+            )
+            .expect("enqueue external move");
+        let _view = x.slice(0, 1).expect("slice view");
+        let err = wf3
+            .run(p)
+            .err()
+            .expect("live view must block external move");
+        assert_eq!(err.kind, "InvocationError");
+        assert_eq!(read_f32(&x), vec![1.0, 2.0]);
+        assert_eq!(
+            read_f32(&target),
+            vec![2.0, 3.0],
+            "later admission failed before the first move"
+        );
     }
 }

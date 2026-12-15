@@ -1,11 +1,10 @@
 //! Measuring Seismic work across devices: the sustained clocks of every
-//! physical device a caller measures on ([`Measurer`]), and the keys its
+//! physical device a caller measures on ([`crate::Measurer`]), and the keys its
 //! records are kept under ([`PointKey`], [`PointSubject`], [`KernelIdentity`]).
 
-use crate::measure::{self, Attempt, HeldClocks, Measure, Outcome, RecordStore, Work};
 use crate::{
-    BackendName, BoundEntry, CallError, DeviceTopology, Entry, Identity, LoadError,
-    NativeSpecialization, PhysicalIdentity, VolumeId,
+    BackendName, DeviceTopology, Identity,
+    PhysicalIdentity, VolumeId,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -94,7 +93,11 @@ pub(crate) fn normalize_os(os_build: &str) -> String {
 ///   `major.minor`, dropping patch/build components.
 pub(crate) fn normalize_driver(backend: BackendName, driver: &str) -> String {
     match backend {
-        BackendName::Metal | BackendName::Cpu => normalize_os(driver),
+        BackendName::Metal => normalize_os(driver),
+        BackendName::Cpu => match driver.rsplit_once(";workers=") {
+            Some((os, workers)) => format!("{};workers={workers}", normalize_os(os)),
+            None => normalize_os(driver),
+        },
         BackendName::Cuda => driver.trim().to_owned(),
         BackendName::Vulkan => normalize_vulkan_driver(driver),
     }
@@ -166,88 +169,45 @@ pub struct PointKey {
     pub point: BTreeMap<String, u64>,
 }
 
-/// The identity of an entry's kernel on a backend, computed without opening a
-/// device: its formed declaration (excluding `source_path` and tuning search
-/// domains), element bindings, default specialization values, backend, the
-/// source this build renders of it (with Metal `tensor_ops` when enabled),
-/// and the backend toolchain (`seismic_runtime::native::tune::kernel_digest`).
-/// With the executor's subject it names the program a device runs.
+/// The identity of a kernel in a measured workload.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct KernelIdentity(String);
 
 impl KernelIdentity {
-    /// The identity of `entry`'s kernel on `backend` at `statics`.
-    /// `tensor_ops` states whether a Metal executor forms Metal 4 tensor
-    /// operations (`Executor::forms_tensor_operations`); ignored on other
-    /// backends.
-    pub fn of<E: Entry>(
+    /// Use the executable identity recorded by device formation.
+    pub fn of(kernel: &crate::kernel::FormedCompiledKernel) -> Self {
+        Self(kernel.artifact_identity().0.clone())
+    }
+
+    /// Workload identity before opening an executor. The measurement's
+    /// point subject carries the hardware and driver identity.
+    pub fn of_spec<E: crate::kernel::KernelEntry>(
+        spec: &E::Spec,
         backend: BackendName,
         tensor_ops: bool,
-        entry: &BoundEntry<E>,
-        statics: &NativeSpecialization,
-    ) -> Result<Self, LoadError> {
-        let module = E::module().map_err(LoadError::Bundle)?;
-        let resolved = E::resolve(&module).map_err(LoadError::Bundle)?;
-        let bindings = entry.elements.iter().fold(
-            seismic_lang::entry::ElementBindings::new(),
-            |bindings, (name, element)| bindings.bind(name, element.id()),
-        );
-        seismic_runtime::native::tune::kernel_digest(
-            backend,
-            tensor_ops,
-            module.checked(),
-            resolved.id(),
-            &bindings,
-            statics,
-            entry.cpu,
-        )
-        .map(Self)
-        .map_err(LoadError::from_prepare)
+    ) -> Self {
+        use sha2::{Digest, Sha256};
+        let mut digest = Sha256::new();
+        for part in [
+            "sealed-measurement-v2",
+            crate::SEISMIC_COMPILER_BUILD_ID,
+            backend.as_str(),
+            E::SOURCE_MODULE,
+            E::ENTRY_NAME,
+        ] {
+            digest.update((part.len() as u64).to_le_bytes());
+            digest.update(part.as_bytes());
+        }
+        digest.update([u8::from(tensor_ops)]);
+        digest.update(E::encode_spec(spec).stable_digest());
+        digest.update(E::spec_precision(spec).stable_digest());
+        Self(format!("{:x}", digest.finalize()))
     }
 
     /// The digest, as hexadecimal text.
     pub fn as_str(&self) -> &str {
         &self.0
-    }
-}
-
-/// The sustained clocks a caller holds across the devices it measures on,
-/// one per physical device, each established by the first measurement there
-/// and raised by every later one ([`HeldClocks`]).
-pub struct Measurer {
-    clocks: HeldClocks<PhysicalIdentity, CallError>,
-}
-
-impl Measurer {
-    /// No clock held yet; clocks are established with readings of
-    /// `reading_seconds` of device time and the evidence a lead takes at
-    /// `error_rate`.
-    pub fn new(error_rate: f64, reading_seconds: f64) -> Self {
-        Self {
-            clocks: HeldClocks::new(error_rate, reading_seconds),
-        }
-    }
-
-    /// Measure the points `store` holds no record of, each formed only once
-    /// `attempting` lets it proceed, none begun once `deadline` has passed
-    /// and each begun timed to its end, and record each but one not formed
-    /// now, whose timing failed or that was not begun
-    /// ([`measure::measure_all`], the one writer of records).
-    pub fn measure_all<K, W, G, F>(
-        &mut self,
-        points: Vec<(K, F)>,
-        how: &Measure,
-        deadline: measure::Deadline,
-        store: &dyn RecordStore<K>,
-        attempting: &mut dyn FnMut(&K) -> Attempt,
-    ) -> Vec<(K, Outcome<CallError, G>)>
-    where
-        W: Work<Error = CallError, Clock = PhysicalIdentity>,
-        G: std::fmt::Display,
-        F: FnOnce() -> Result<W, measure::Unformed<G>>,
-    {
-        measure::measure_all(points, how, deadline, &mut self.clocks, store, attempting)
     }
 }
 
@@ -276,6 +236,14 @@ mod tests {
 
     #[test]
     fn normalize_driver_ignores_os_and_vulkan_patch_updates() {
+        assert_eq!(
+            normalize_driver(BackendName::Cpu, "macOS 15.7.9 (24G830);workers=10"),
+            "macOS 15;workers=10"
+        );
+        assert_ne!(
+            normalize_driver(BackendName::Cpu, "macOS 15.7.9 (24G830);workers=10"),
+            normalize_driver(BackendName::Cpu, "macOS 15.7.9 (24G830);workers=8")
+        );
         assert_eq!(
             normalize_driver(BackendName::Metal, "macOS 15.7.9 (24G830)"),
             normalize_driver(BackendName::Metal, "macOS 15.7.8 (24G700)")
@@ -337,12 +305,13 @@ mod tests {
 
     #[test]
     fn point_key_subjects_store_and_load_in_record_store() {
+        use crate::measure::RecordStore;
         let store = crate::measure::HeldStore::default();
         let record = crate::measure::Record::Measured(crate::measure::Timing {
             median: 1e-3,
             interval: None,
             samples: 1,
-        });
+        }.into());
         let subjects = [
             PointSubject::executor(&Identity {
                 physical: PhysicalIdentity::Registry(0x1234),

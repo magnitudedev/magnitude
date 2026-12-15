@@ -1,7 +1,8 @@
 //! Opened execution resources over the machine topology.
 mod catalog;
 pub use catalog::Devices;
-use seismic_compiler::errors::TargetError;
+pub(crate) use catalog::Qualification;
+use seismic_native_target::errors::TargetError;
 use seismic_topology::{BackendName, ExecutorId, ExecutorSelector};
 use std::fmt;
 
@@ -23,6 +24,9 @@ pub enum OpenError {
     /// identity.
     IdentityChanged(ExecutorSelector),
     Backend(TargetError),
+    Calibration(seismic_operand::CalibrationFailure),
+    /// A qualification opening cannot alias a serving or another session's device.
+    ObjectiveConflict(ExecutorSelector),
     /// The device is already open with a different artifact store.
     ArtifactStoreConflict(ExecutorSelector),
     /// The device is already open charging other ledgers' stores.
@@ -53,6 +57,10 @@ impl fmt::Display for OpenError {
                 write!(f, "device {selector} changed identity since discovery")
             }
             Self::Backend(error) => write!(f, "{error}"),
+            Self::Calibration(error) => write!(f, "{error}"),
+            Self::ObjectiveConflict(selector) => {
+                write!(f, "device {selector} is open for another execution objective or qualification session")
+            }
             Self::ArtifactStoreConflict(selector) => {
                 write!(
                     f,

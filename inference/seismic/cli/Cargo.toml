@@ -9,10 +9,9 @@ name = "seismic"
 path = "src/main.rs"
 
 [dependencies]
-seismic-lang.workspace = true
-seismic-native-library.workspace = true
-seismic-std.workspace = true
-seismic-threads.workspace = true
+seismic.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 
 [lints]
 workspace = true

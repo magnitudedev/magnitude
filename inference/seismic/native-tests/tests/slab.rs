@@ -1,5 +1,16 @@
-use seismic::{BackendName, Element, NativeSpecialization, NativeTensorBatch, SlabFill, SlabRegion, SlabTensor, Tensor};
+use seismic::{
+    kernel::{DispatchError, KernelEntry},
+    BackendName, Element, PrecisionContract, SlabFill, SlabRegion, SlabTensor, Tensor,
+};
 use seismic_native_tests::{pool, scale_rows, slab_scale};
+
+fn prepare_scale(device: &seismic::Device) -> seismic::kernel::CompiledKernel<slab_scale::Entry> {
+    device
+        .prepare_kernel::<slab_scale::Entry>(&slab_scale::Spec {
+            precision: PrecisionContract::Exact,
+        })
+        .unwrap()
+}
 
 #[test]
 fn native_cpu_reads_rows_across_slab_boundary() {
@@ -51,41 +62,27 @@ fn native_cuda_slab_port_refuses_a_plain_tensor() {
     slab_port_refuses_a_plain_tensor(BackendName::Cuda);
 }
 
-/// A slab port (`&slab`) binds a slab view: its natives read its binding as
-/// a slab address table, so a plain tensor's elements would be taken for
-/// slab addresses. A call refuses one, as a native graph's port binding
-/// does, before anything is encoded.
+/// Refuse a dense tensor before interpreting its values as an address table.
 fn slab_port_refuses_a_plain_tensor(backend: BackendName) {
-    let Some(device) = seismic_native_tests::fresh_device(backend) else { return };
+    let Some(device) = seismic_native_tests::fresh_device(backend) else {
+        return;
+    };
     let charges = seismic::Charges::tally(&device);
-    let kernel = slab_scale::native_for_device(&device, &NativeSpecialization::new()).unwrap();
+    let kernel = prepare_scale(&device);
     let plain = Tensor::from_host(&charges, Element::f32(), &[4, 1], &[0; 16]).unwrap();
-    let refused = seismic::WorkflowError::PlainSlabBinding { parameter: "x".into() };
-    match kernel.call(&charges, slab_scale::Args { x: &plain, slab_rows: 4, factor: 2.0, delay_ms: 0 }) {
-        Err(seismic::CallError::Workflow(error)) => assert_eq!(error, refused),
-        other => panic!("a plain tensor at a slab port: {:?}", other.map(|_| ())),
-    }
-
-    let mut graph = device.native_graph();
-    let port = graph.port(Element::f32(), &[4, 1]).unwrap();
-    let scaled = graph
-        .enqueue(
-            &kernel,
-            slab_scale::WorkflowArgs {
-                x: port.tensor().into(),
-                slab_rows: seismic::Argument::from(4),
-                factor: seismic::Argument::from(2.0),
-                delay_ms: seismic::Argument::from(0),
-            },
-        )
-        .unwrap()
-        .value;
-    graph.export(&scaled).unwrap();
-    let plan = graph.seal().unwrap();
-    let mut bindings = plan.bindings();
-    assert_eq!(
-        bindings.set(&charges, &port, &plain),
-        Err(seismic::WorkflowError::PlainSlabBinding { parameter: "port 0".into() })
+    let mut out = Tensor::zeros(&charges, Element::f32(), &[4, 1]).unwrap();
+    let args = slab_scale::Args {
+        x: &plain,
+        slab_rows: 4,
+        factor: 2.0,
+    };
+    let outputs = slab_scale::OutputArgs { value: &mut out };
+    let encoded = slab_scale::Entry::bind_args(&args, Some(&outputs));
+    let prepared = kernel.bind_encoded(&encoded).and_then(|selected| device.batch().enqueue_encoded(&selected, &encoded));
+    assert!(
+        matches!(prepared, Err(DispatchError::UnexpectedArgKind { ref param, expected: "slab tensor" }) if param == "x"),
+        "{:?}",
+        prepared
     );
 }
 
@@ -94,7 +91,9 @@ fn slab_port_refuses_a_plain_tensor(backend: BackendName) {
 /// tensor is; a slice past the extent is still refused.
 #[test]
 fn an_empty_slice_of_a_slab_view_holds_no_slab() {
-    let Some(device) = seismic_native_tests::fresh_device(BackendName::Cpu) else { return };
+    let Some(device) = seismic_native_tests::fresh_device(BackendName::Cpu) else {
+        return;
+    };
     let charges = seismic::Charges::tally(&device);
     let slabs = SlabTensor::in_pool(
         &charges,
@@ -125,7 +124,9 @@ fn native_reads_rows_across_slab_boundary(backend: BackendName) {
 }
 
 fn native_reads_rows_with_slab_size(backend: BackendName, slab_rows: u64) {
-    let Some(device) = seismic_native_tests::fresh_device(backend) else { return };
+    let Some(device) = seismic_native_tests::fresh_device(backend) else {
+        return;
+    };
     let charges = seismic::Charges::tally(&device);
     let tail_rows = slab_rows.min(44);
     let logical_rows = slab_rows + tail_rows;
@@ -153,14 +154,16 @@ fn native_reads_rows_with_slab_size(backend: BackendName, slab_rows: u64) {
             .unwrap();
     }
     let logical = slabs.logical_region(0).unwrap();
-    let kernel = slab_scale::native_for_device(&device, &NativeSpecialization::new()).unwrap();
+    let kernel = prepare_scale(&device);
     let result = kernel
-        .call(&charges, slab_scale::Args {
-            x: &logical,
-            slab_rows: slab_rows as u32,
-            factor: 2.0,
-            delay_ms: 0,
-        })
+        .call(
+            &charges,
+            slab_scale::Args {
+                x: &logical,
+                slab_rows: slab_rows as u32,
+                factor: 2.0,
+            },
+        )
         .unwrap()
         .value;
     let values = result.read_to_host().unwrap();
@@ -198,7 +201,9 @@ fn native_vulkan_reads_reused_interior_slab_index() {
 }
 
 fn native_reads_reused_interior_slab_index(backend: BackendName) {
-    let Some(device) = seismic_native_tests::fresh_device(backend) else { return };
+    let Some(device) = seismic_native_tests::fresh_device(backend) else {
+        return;
+    };
     let charges = seismic::Charges::tally(&device);
     let slabs = SlabTensor::in_pool(
         &charges,
@@ -228,14 +233,16 @@ fn native_reads_reused_interior_slab_index(backend: BackendName) {
             .unwrap();
     }
     let logical = slabs.logical_region(0).unwrap();
-    let kernel = slab_scale::native_for_device(&device, &NativeSpecialization::new()).unwrap();
+    let kernel = prepare_scale(&device);
     let output = kernel
-        .call(&charges, slab_scale::Args {
-            x: &logical,
-            slab_rows: 256,
-            factor: 2.0,
-            delay_ms: 0,
-        })
+        .call(
+            &charges,
+            slab_scale::Args {
+                x: &logical,
+                slab_rows: 256,
+                factor: 2.0,
+            },
+        )
         .unwrap()
         .value
         .read_to_host()
@@ -283,79 +290,66 @@ fn metal_submission_cost_with_one_and_one_hundred_slabs() {
             .write_from_host(&1f32.to_le_bytes())
             .unwrap();
         let logical = slabs.logical_region(0).unwrap();
-        let kernel = slab_probe::native_for_device(device, &NativeSpecialization::new()).unwrap();
-        let mut graph = device.native_graph();
-        let input = graph.port(Element::f32(), &[rows, 1]).unwrap();
-        let output = graph
-            .enqueue(
-                &kernel,
-                slab_probe::WorkflowArgs {
-                    x: input.tensor().into(),
-                },
-            )
-            .unwrap()
-            .value;
-        graph.export(&output).unwrap();
-        let plan = graph.seal().unwrap();
-        let mut queue_samples = Vec::new();
+        let kernel = device
+            .prepare_kernel::<slab_probe::Entry>(&slab_probe::Spec {
+                precision: PrecisionContract::Exact,
+            })
+            .unwrap();
+        let mut output = Tensor::zeros(charges, Element::f32(), &[1]).unwrap();
         let mut submit_samples = Vec::new();
+        let mut queue_samples = Vec::new();
         for index in 0..600 {
-            let mut bindings = plan.bindings();
-            bindings.set(charges, &input, &logical).unwrap();
-            let outputs = plan.new_outputs(charges).unwrap();
-            let mut slot = plan.new_slot(charges).unwrap();
-            let ready = slot.attach(bindings, outputs).unwrap();
-            let mut sequence = device.native_sequence(seismic::NativeQueue::Compute);
+            let args = slab_probe::Args {
+                x: &logical,
+                slab_rows: 256,
+                out: &mut output,
+            };
+            let mut batch = device.batch();
             let start = Instant::now();
-            let outputs = ready.queue(&mut sequence).unwrap();
+            batch.enqueue(&kernel, &args, &Default::default()).unwrap();
             let queue_nanos = start.elapsed().as_nanos();
             let start = Instant::now();
-            let completion = sequence.submit().unwrap();
+            let pending = batch.submit().unwrap();
             let submit_nanos = start.elapsed().as_nanos();
-            completion.wait().unwrap();
-            assert_eq!(
-                outputs.exported(&output).unwrap().read_to_host().unwrap(),
-                1f32.to_le_bytes()
-            );
+            pending.wait().unwrap();
+            assert_eq!(output.read_to_host().unwrap(), 1f32.to_le_bytes());
             if index >= 100 {
-                queue_samples.push(queue_nanos);
                 submit_samples.push(submit_nanos);
+                queue_samples.push(queue_nanos);
             }
         }
-        queue_samples.sort_unstable();
         submit_samples.sort_unstable();
+        queue_samples.sort_unstable();
         (
-            queue_samples[queue_samples.len() / 2],
             submit_samples[submit_samples.len() / 2],
+            queue_samples[queue_samples.len() / 2],
         )
     }
 
-    let Some(device) = seismic_native_tests::fresh_device(BackendName::Metal) else { return };
+    let Some(device) = seismic_native_tests::fresh_device(BackendName::Metal) else {
+        return;
+    };
     let charges = seismic::Charges::tally(&device);
     let one_before = sample(&charges, 1);
     let hundred = sample(&charges, 100);
     let one_after = sample(&charges, 1);
     eprintln!(
-        "Metal queue/submit median ns: 1 slab before={one_before:?}, 100 slabs={hundred:?}, 1 slab after={one_after:?}"
+        "Metal submit/queue median ns: 1 slab before={one_before:?}, 100 slabs={hundred:?}, 1 slab after={one_after:?}"
     );
 }
 
-/// A slab freed while a submitted graph run reads it frees at once: its
-/// slot names the pool's zero slab from then, and the run reads the rows it
-/// had, whole, until it completes.
+/// Both runtime-allocated and borrowed destinations keep a submitted read
+/// valid when its caller drops the view and frees a backing slab.
 #[test]
 fn a_slab_freed_beside_a_submitted_read_keeps_its_rows_for_it() {
-    free_after_submitted_read(BackendName::Cpu);
+    for device in seismic_native_tests::every_device() {
+        for caller_owned in [false, true] {
+            free_after_submitted_read(&device, caller_owned);
+        }
+    }
 }
 
-#[cfg(target_os = "macos")]
-#[test]
-fn metal_frees_slab_after_submitted_read() {
-    free_after_submitted_read(BackendName::Metal);
-}
-
-fn free_after_submitted_read(backend: BackendName) {
-    let Some(device) = seismic_native_tests::fresh_device(backend) else { return };
+fn free_after_submitted_read(device: &seismic::Device, caller_owned: bool) {
     let charges = seismic::Charges::tally(&device);
     let slabs = SlabTensor::in_pool(
         &charges,
@@ -380,37 +374,36 @@ fn free_after_submitted_read(backend: BackendName) {
             .write_from_host(&values)
             .unwrap();
     }
-    let kernel = slab_scale::native_for_device(&device, &NativeSpecialization::new()).unwrap();
-    let mut graph = device.native_graph();
-    let input = graph.port(Element::f32(), &[300, 1]).unwrap();
-    let output = graph
-        .enqueue(
-            &kernel,
-            slab_scale::WorkflowArgs {
-                x: input.tensor().into(),
-                slab_rows: seismic::Argument::from(256),
-                factor: seismic::Argument::from(2.0),
-                delay_ms: seismic::Argument::from(80),
-            },
-        )
-        .unwrap()
-        .value;
-    graph.export(&output).unwrap();
-    let plan = graph.seal().unwrap();
-    let mut bindings = plan.bindings();
+    let kernel = prepare_scale(&device);
     let logical = slabs.logical_region(0).unwrap();
-    bindings.set(&charges, &input, &logical).unwrap();
-    let mut slot = plan.new_slot(&charges).unwrap();
-    let (outputs, completion) = slot
-        .attach(bindings, plan.new_outputs(&charges).unwrap())
-        .unwrap()
-        .submit()
-        .unwrap();
-    drop(logical);
-    assert!(slabs.free_slab(0).unwrap());
-    completion.wait().unwrap();
+    let args = slab_scale::Args {
+        x: &logical,
+        slab_rows: 256,
+        factor: 2.0,
+    };
+    let result = if caller_owned {
+        let mut value = Tensor::zeros(&charges, Element::f32(), &[300, 1]).unwrap();
+        let mut batch = device.batch();
+        batch
+            .enqueue(
+                &kernel,
+                &args,
+                &slab_scale::OutputArgs { value: &mut value },
+            )
+            .unwrap();
+        let pending = batch.submit().unwrap();
+        drop(logical);
+        assert!(slabs.free_slab(0).unwrap());
+        pending.wait().unwrap();
+        value
+    } else {
+        let pending = kernel.enqueue_call(&charges, args).unwrap();
+        drop(logical);
+        assert!(slabs.free_slab(0).unwrap());
+        pending.wait().unwrap().value
+    };
     assert_eq!(slabs.add_slab(SlabFill::Zeroed).unwrap(), 0);
-    let values = outputs.exported(&output).unwrap().read_to_host().unwrap();
+    let values = result.read_to_host().unwrap();
     for (row, bytes) in values.chunks_exact(4).enumerate() {
         let got = f32::from_le_bytes(bytes.try_into().unwrap());
         let expected = row as f32 * 2.0;
@@ -425,11 +418,12 @@ fn free_after_submitted_read(backend: BackendName) {
     }
 }
 
-/// A queued graph run holds off no slab change: its store's table is read as
-/// the run runs, so a slab frees beside it.
+/// Until submission the batch must not block a change to the backing table.
 #[test]
-fn a_queued_graph_run_holds_off_no_slab_change() {
-    let Some(device) = seismic_native_tests::fresh_device(BackendName::Cpu) else { return };
+fn a_queued_read_holds_off_no_slab_change() {
+    let Some(device) = seismic_native_tests::fresh_device(BackendName::Cpu) else {
+        return;
+    };
     let charges = seismic::Charges::tally(&device);
     let slabs = SlabTensor::in_pool(
         &charges,
@@ -444,188 +438,80 @@ fn a_queued_graph_run_holds_off_no_slab_change() {
     .unwrap();
     slabs.add_slab(SlabFill::Zeroed).unwrap();
     slabs.add_slab(SlabFill::Zeroed).unwrap();
-
-    let kernel = slab_scale::native_for_device(&device, &NativeSpecialization::new()).unwrap();
-    let mut graph = device.native_graph();
-    let input = graph.port(Element::f32(), &[300, 1]).unwrap();
-    let output = graph
+    let kernel = prepare_scale(&device);
+    let logical = slabs.logical_region(0).unwrap();
+    let mut out = Tensor::zeros(&charges, Element::f32(), &[300, 1]).unwrap();
+    let mut batch = device.batch();
+    batch
         .enqueue(
             &kernel,
-            slab_scale::WorkflowArgs {
-                x: input.tensor().into(),
-                slab_rows: seismic::Argument::from(256),
-                factor: seismic::Argument::from(2.0),
-                delay_ms: seismic::Argument::from(0),
-            },
-        )
-        .unwrap()
-        .value;
-    graph.export(&output).unwrap();
-    let plan = graph.seal().unwrap();
-    let mut bindings = plan.bindings();
-    let logical = slabs.logical_region(0).unwrap();
-    bindings.set(&charges, &input, &logical).unwrap();
-    let mut slot = plan.new_slot(&charges).unwrap();
-    let ready = slot.attach(bindings, plan.new_outputs(&charges).unwrap()).unwrap();
-    drop(logical);
-    let mut sequence = device.native_sequence(seismic::NativeQueue::Compute);
-    ready.queue(&mut sequence).unwrap();
-    assert!(slabs.free_slab(0).unwrap());
-    assert_eq!(slabs.add_slab(SlabFill::Zeroed).unwrap(), 0);
-    drop(sequence);
-}
-
-#[test]
-fn freeing_a_slab_after_a_submitted_batch_read() {
-    free_after_batch_read(BackendName::Cpu);
-}
-
-#[cfg(target_os = "macos")]
-#[test]
-fn metal_frees_slab_after_a_submitted_batch_read() {
-    free_after_batch_read(BackendName::Metal);
-}
-
-/// A slab freed while a batch's read is in flight keeps its rows for that
-/// read: its granule is claimable again only once the batch completes.
-fn free_after_batch_read(backend: BackendName) {
-    let Some(device) = seismic_native_tests::fresh_device(backend) else { return };
-    let charges = seismic::Charges::tally(&device);
-    let slabs = SlabTensor::in_pool(
-        &charges,
-        &pool(&device),
-        256,
-        300,
-        &[SlabRegion {
-            element: Element::f32(),
-            row_shape: vec![1],
-        }],
-    )
-    .unwrap();
-    slabs.add_slab(SlabFill::Zeroed).unwrap();
-    slabs.add_slab(SlabFill::Zeroed).unwrap();
-    for (start, rows) in [(0, 256), (256, 44)] {
-        let values = (start..start + rows)
-            .flat_map(|row| (row as f32).to_le_bytes())
-            .collect::<Vec<_>>();
-        slabs
-            .region_rows(0, start, rows)
-            .unwrap()
-            .write_from_host(&values)
-            .unwrap();
-    }
-    let kernel = slab_scale::native_for_device(&device, &NativeSpecialization::new()).unwrap();
-    let logical = slabs.logical_region(0).unwrap();
-    let mut value = Tensor::zeros(&charges, Element::f32(), &[300, 1]).unwrap();
-    let mut batch = NativeTensorBatch::new(&charges);
-    batch
-        .push(
-            &kernel,
-            slab_scale::Args {
+            &slab_scale::Args {
                 x: &logical,
                 slab_rows: 256,
                 factor: 2.0,
-                delay_ms: 80,
             },
-            slab_scale::OutputArgs { value: &mut value },
+            &slab_scale::OutputArgs { value: &mut out },
         )
         .unwrap();
-    let completion = batch.submit().unwrap();
     drop(logical);
     assert!(slabs.free_slab(0).unwrap());
-    completion.wait().unwrap();
-    assert_eq!(slabs.add_slab(SlabFill::Zeroed).unwrap(), 0);
-    let values = value.read_to_host().unwrap();
-    for (row, bytes) in values.chunks_exact(4).enumerate() {
-        let got = f32::from_le_bytes(bytes.try_into().unwrap());
-        let expected = row as f32 * 2.0;
-        if row < 256 {
-            assert!(
-                got == expected || got == 0.0,
-                "freed slot 0 row {row} reads whole as old ({expected}) or absent (0.0), got {got}"
-            );
-        } else {
-            assert_eq!(got, expected);
-        }
-    }
+    drop(batch);
 }
 
-
+/// Reject the inverse mismatch during binding, before issuing any work.
 #[test]
 fn plain_port_refuses_a_slab_view() {
-    for device in seismic_native_tests::devices(&[
-        BackendName::Cpu,
-        BackendName::Metal,
-        BackendName::Cuda,
-        BackendName::Vulkan,
-    ]) {
-        plain_port_refuses_a_non_empty_slab_view(device);
-    }
-}
-
-fn plain_port_refuses_a_non_empty_slab_view(device: seismic::Device) {
-    let charges = seismic::Charges::tally(&device);
-    let kernel =
-        scale_rows::native_for_device(&device, &NativeSpecialization::new().with_param("ROWS", 1))
+    for device in seismic_native_tests::every_device() {
+        let charges = seismic::Charges::tally(&device);
+        let kernel = device
+            .prepare_kernel::<scale_rows::Entry>(&scale_rows::Spec {
+                precision: PrecisionContract::Exact,
+            })
             .unwrap();
-    let slabs = SlabTensor::in_pool(
-        &charges,
-        &pool(&device),
-        2,
-        4,
-        &[SlabRegion {
-            element: Element::f32(),
-            row_shape: vec![1],
-        }],
-    )
-    .unwrap();
-    slabs.add_slab(SlabFill::Zeroed).unwrap();
-    slabs.add_slab(SlabFill::Zeroed).unwrap();
-    let logical = slabs.logical_region(0).unwrap();
-    let subview = logical.slice_leading(0, 4).unwrap();
-    let refused = seismic::WorkflowError::SlabPlainBinding {
-        parameter: "x".into(),
-    };
-    match kernel.call(&charges, scale_rows::Args {
-        x: &subview,
-        factor: 2.0,
-    }) {
-        Err(seismic::CallError::Workflow(error)) => assert_eq!(error, refused),
-        other => panic!("a non-empty slab view at a plain port: {:?}", other.map(|_| ())),
-    }
-    let empty = logical.slice_leading(2, 2).unwrap();
-    match kernel.call(&charges, scale_rows::Args {
-        x: &empty,
-        factor: 2.0,
-    }) {
-        Err(seismic::CallError::Workflow(seismic::WorkflowError::SlabPlainBinding { .. })) => {
-            panic!("an empty slab view has no elements and is permitted at a plain port")
-        }
-        Err(seismic::CallError::Invocation(seismic::InvocationError::OutsideTargetDomain)) => {}
-        other => panic!("unexpected scale_rows empty result: {:?}", other.map(|_| ())),
-    }
-
-    let mut graph = device.native_graph();
-    let port = graph.port(Element::f32(), &[4, 1]).unwrap();
-    let scaled = graph
-        .enqueue(
-            &kernel,
-            scale_rows::WorkflowArgs {
-                x: port.tensor().into(),
-                factor: seismic::Argument::from(2.0),
-            },
+        let slabs = SlabTensor::in_pool(
+            &charges,
+            &pool(&device),
+            2,
+            4,
+            &[SlabRegion {
+                element: Element::f32(),
+                row_shape: vec![1],
+            }],
         )
-        .unwrap()
-        .value;
-    graph.export(&scaled).unwrap();
-    let plan = graph.seal().unwrap();
-    let mut bindings = plan.bindings();
-    assert_eq!(
-        bindings.set(&charges, &port, &subview),
-        Err(seismic::WorkflowError::SlabPlainBinding {
-            parameter: "port 0".into(),
-        })
-    );
+        .unwrap();
+        slabs.add_slab(SlabFill::Zeroed).unwrap();
+        slabs.add_slab(SlabFill::Zeroed).unwrap();
+        let logical = slabs.logical_region(0).unwrap();
+        let subview = logical.slice_leading(0, 4).unwrap();
+        let mut out = Tensor::zeros(&charges, Element::f32(), &[4, 1]).unwrap();
+        let args = scale_rows::Args {
+            x: &subview,
+            factor: 2.0,
+            out: &mut out,
+        };
+        let encoded = scale_rows::Entry::bind_args(&args, None);
+        let prepared = kernel.bind_encoded(&encoded).and_then(|selected| device.batch().enqueue_encoded(&selected, &encoded));
+        assert!(
+            matches!(prepared, Err(DispatchError::UnexpectedArgKind { ref param, expected: "plain tensor" }) if param == "x"),
+            "{:?}",
+            prepared
+        );
+
+        // An empty view names no slab. An empty grid can have an independent
+        // target restriction, but binding it must never demand a dense copy.
+        let empty = logical.slice_leading(2, 2).unwrap();
+        let mut empty_output = out.slice_leading(0, 0).unwrap();
+        let args = scale_rows::Args {
+            x: &empty,
+            factor: 2.,
+            out: &mut empty_output,
+        };
+        let encoded = scale_rows::Entry::bind_args(&args, None);
+        assert!(!matches!(
+            kernel.bind_encoded(&encoded).and_then(|selected| device.batch().enqueue_encoded(&selected, &encoded)),
+            Err(DispatchError::UnexpectedArgKind {ref param, expected:"plain tensor"}) if param=="x"
+        ));
+    }
 }
 
 #[test]
@@ -688,9 +574,7 @@ fn multi_slab_subviews_compose_and_scope_slabs_on(device: seismic::Device) {
         .iter()
         .flat_map(|v| v.to_le_bytes())
         .collect::<Vec<_>>();
-    assert!(logical
-        .write_from_host(&vec![0u8; 14 * 2 * 4])
-        .is_err());
+    assert!(logical.write_from_host(&vec![0u8; 14 * 2 * 4]).is_err());
     mid_and_tail.write_from_host(&ten_bytes).unwrap();
     assert_eq!(mid_and_tail.read_to_host().unwrap(), ten_bytes);
 
@@ -733,16 +617,18 @@ fn multi_slab_subviews_compose_and_scope_slabs_on(device: seismic::Device) {
     assert_eq!(slabs.add_slab(SlabFill::Zeroed).unwrap(), 2);
     mid_and_tail.write_from_host(&ten_bytes).unwrap();
 
-    // Native `&slab` kernel reads the exact sub-view slots (`first..first+count`)
+    // The `@ Slab` kernel reads the exact sub-view slots (`first..first+count`)
     // from region 1's table offset for both `mid_and_tail` and `nested`.
-    let kernel = slab_scale::native_for_device(&device, &NativeSpecialization::new()).unwrap();
+    let kernel = prepare_scale(&device);
     let scaled_mid = kernel
-        .call(&charges, slab_scale::Args {
-            x: &mid_and_tail,
-            slab_rows: 4,
-            factor: 3.0,
-            delay_ms: 0,
-        })
+        .call(
+            &charges,
+            slab_scale::Args {
+                x: &mid_and_tail,
+                slab_rows: 4,
+                factor: 3.0,
+            },
+        )
         .unwrap();
     let got_mid = scaled_mid
         .value
@@ -755,12 +641,14 @@ fn multi_slab_subviews_compose_and_scope_slabs_on(device: seismic::Device) {
     assert_eq!(got_mid, want_mid);
 
     let scaled_nested = kernel
-        .call(&charges, slab_scale::Args {
-            x: &nested,
-            slab_rows: 4,
-            factor: 2.0,
-            delay_ms: 0,
-        })
+        .call(
+            &charges,
+            slab_scale::Args {
+                x: &nested,
+                slab_rows: 4,
+                factor: 2.0,
+            },
+        )
         .unwrap();
     let got_nested = scaled_nested
         .value

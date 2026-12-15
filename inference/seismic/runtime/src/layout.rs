@@ -2,10 +2,8 @@
 //! layout host transfers use, plus actual affine result footprints. Both derive
 //! from the registry's representation facts in this owner.
 
-use crate::api::kernel::ViewOperation;
 use crate::api::TensorError;
-use seismic_compiler::errors::ExecutionError;
-use seismic_compiler::prepared::ArgumentValue;
+use seismic_native_target::errors::ExecutionError;
 use seismic_lang::ids::RepresentationId;
 use seismic_lang::reference_math::conversion::canonical_nan;
 use seismic_lang::registry::{self, representation_info, RepresentationKind};
@@ -91,27 +89,6 @@ fn f32_is_nan(bits: u32) -> bool {
     bits & 0x7fff_ffff > 0x7f80_0000
 }
 
-/// A scalar result as it leaves the engine: a floating NaN of any sign and payload is the
-/// registry's one NaN, as in a tensor's bytes (`canonicalize_in_place`). Other scalars are
-/// unchanged.
-pub(crate) fn canonical_scalar(value: ArgumentValue) -> ArgumentValue {
-    let half = |dtype: DType, bits: u16| {
-        if bits & 0x7fff > half_infinity(dtype) {
-            canonical_nan(dtype) as u16
-        } else {
-            bits
-        }
-    };
-    match value {
-        ArgumentValue::F32(value) if f32_is_nan(value.to_bits()) => {
-            ArgumentValue::F32(f32::from_bits(canonical_nan(DType::F32)))
-        }
-        ArgumentValue::F16(bits) => ArgumentValue::F16(half(DType::F16, bits)),
-        ArgumentValue::BF16(bits) => ArgumentValue::BF16(half(DType::BF16, bits)),
-        other => other,
-    }
-}
-
 /// Every NaN of a dense floating tensor's bytes, of any sign and payload, becomes the registry's one
 /// NaN (`canonical_nan`). This is the way out of the engine (`TensorInner::read_with`), so a NaN's
 /// bits are unobservable: inside, they are whatever the backend's arithmetic and the host gave.
@@ -149,6 +126,7 @@ pub(crate) fn transfer_ranges(
     representation: RepresentationId,
     extents: &[u64],
     strides: &[u64],
+    record_stride: Option<u64>,
     mut transfer: impl FnMut(u64, std::ops::Range<usize>) -> Result<(), ExecutionError>,
 ) -> Result<(), ExecutionError> {
     let invalid = || unaddressable(representation_info(representation).name, extents);
@@ -157,13 +135,23 @@ pub(crate) fn transfer_ranges(
     if host_len == 0 {
         return Ok(());
     }
-    seismic_ir::storage::addressed_span_u64(representation, extents, strides)
+    seismic_lang::registry::addressed_span_u64(representation, extents, strides)
         .ok_or_else(invalid)?;
+    if let Some(stride) = record_stride {
+        let width = registry::record_bytes(representation, extents).ok_or_else(invalid)?.get();
+        let host_width = usize::try_from(width).map_err(|_| invalid())?;
+        for row in 0..extents[0] {
+            let offset = row.checked_mul(stride).ok_or_else(invalid)?;
+            let host = row as usize * host_width;
+            transfer(offset, host..host + host_width)?;
+        }
+        return Ok(());
+    }
     if strides == canonical.strides {
         return transfer(0, 0..host_len);
     }
     let (units, width) =
-        seismic_ir::storage::concrete_storage_units(representation, extents).ok_or_else(invalid)?;
+        seismic_lang::registry::concrete_storage_units(representation, extents).ok_or_else(invalid)?;
     let host_width = usize::try_from(width).map_err(|_| invalid())?;
     for linear in 0..canonical.byte_len / width {
         let mut remaining = linear;
@@ -185,24 +173,6 @@ pub(crate) fn transfer_ranges(
     Ok(())
 }
 
-/// Validate the actual descriptor footprint, retaining noncanonical affine
-/// strides. Buffer-capacity and access-permission checks belong to its binding.
-pub(crate) fn validates_view(
-    representation: RepresentationId,
-    extents: &[u64],
-    strides: &[u64],
-    byte_offset: u64,
-    byte_len: u64,
-) -> bool {
-    seismic_ir::storage::valid_concrete_view(
-        representation,
-        extents,
-        strides,
-        byte_offset,
-        byte_len,
-    )
-}
-
 /// A tensor view's geometry: logical extents, storage-unit strides and the
 /// byte range it addresses in its backing.
 pub(crate) struct ViewGeometry {
@@ -212,9 +182,12 @@ pub(crate) struct ViewGeometry {
     pub byte_len: u64,
 }
 
-/// The one meaning of a [`ViewOperation`] over a tensor view. Tensor handles,
-/// native-graph description and workflow planning all apply view operations
-/// through this owner, so they accept and refuse exactly the same views.
+/// A view transformation that leaves the backing allocation unchanged.
+pub(crate) enum ViewOperation {
+    LeadingSlice { start: u64, end: u64 },
+    Reshape { extents: Vec<u64> },
+}
+
 pub(crate) fn apply_view(
     representation: RepresentationId,
     source: ViewGeometry,
@@ -344,7 +317,7 @@ fn leading_slice(
                     end,
                 });
             }
-            let (_, width) = seismic_ir::storage::concrete_storage_units(representation, extents)
+            let (_, width) = seismic_lang::registry::concrete_storage_units(representation, extents)
                 .ok_or_else(|| TensorError::Execution(unaddressable(info.name, extents)))?;
             (packet.logical_group, width)
         }
@@ -381,7 +354,7 @@ fn leading_slice(
     let mut extents = extents.to_vec();
     extents[0] = end - start;
     let overflow = || TensorError::Execution(unaddressable(info.name, &extents));
-    let (byte_len, _) = seismic_ir::storage::addressed_span_u64(representation, &extents, strides)
+    let (byte_len, _) = seismic_lang::registry::addressed_span_u64(representation, &extents, strides)
         .ok_or_else(overflow)?;
     // Empty views have no addressed element. Retain the backing's valid anchor
     // instead of inventing an out-of-allocation one-past strided coordinate.
@@ -430,14 +403,14 @@ mod tests {
         let layout = canonical(representation, &[4, 8]).unwrap();
         assert_eq!(layout.strides, vec![8, 1]);
         assert_eq!(layout.byte_len, 128);
-        assert!(validates_view(representation, &[4, 8], &[8, 1], 0, 128));
-        assert!(!validates_view(representation, &[4, 8], &[8, 2], 0, 128));
+        assert!(registry::valid_concrete_view(representation, &[4, 8], &[8, 1], 0, 128));
+        assert!(!registry::valid_concrete_view(representation, &[4, 8], &[8, 2], 0, 128));
 
         let slice = leading_slice(representation, &[4, 8], &[8, 1], 1, 3).unwrap();
         assert_eq!(slice.relative_offset, 32);
         assert_eq!(slice.byte_len, 64);
         assert_eq!(slice.extents, vec![2, 8]);
-        assert!(validates_view(
+        assert!(registry::valid_concrete_view(
             representation,
             &slice.extents,
             &slice.strides,
@@ -449,13 +422,13 @@ mod tests {
     #[test]
     fn strided_publication_and_leading_slice_use_addressed_span() {
         let repr = registry::dense(DType::U32);
-        assert!(validates_view(repr, &[3], &[2], 4, 20));
-        assert!(!validates_view(repr, &[3], &[2], 4, 12));
+        assert!(registry::valid_concrete_view(repr, &[3], &[2], 4, 20));
+        assert!(!registry::valid_concrete_view(repr, &[3], &[2], 4, 12));
         let slice = leading_slice(repr, &[3, 2], &[1, 3], 1, 3).unwrap();
         assert_eq!(slice.relative_offset, 4);
         assert_eq!(slice.byte_len, 20);
         assert_eq!(slice.extents, vec![2, 2]);
-        assert!(validates_view(
+        assert!(registry::valid_concrete_view(
             repr,
             &slice.extents,
             &slice.strides,
@@ -464,7 +437,7 @@ mod tests {
         ));
         let empty = leading_slice(repr, &[3], &[10], 3, 3).unwrap();
         assert_eq!((empty.relative_offset, empty.byte_len), (0, 0));
-        assert!(!validates_view(repr, &[u64::MAX], &[u64::MAX], 0, 4));
+        assert!(!registry::valid_concrete_view(repr, &[u64::MAX], &[u64::MAX], 0, 4));
     }
 
     #[test]
@@ -475,7 +448,7 @@ mod tests {
             .flat_map(u32::to_ne_bytes)
             .collect::<Vec<_>>();
         let mut host = vec![0; 24];
-        transfer_ranges(repr, &[3, 2], &[1, 3], |offset, range| {
+        transfer_ranges(repr, &[3, 2], &[1, 3], None, |offset, range| {
             host[range.clone()]
                 .copy_from_slice(&source[offset as usize..offset as usize + range.len()]);
             Ok(())
@@ -487,7 +460,7 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(words, [1, 4, 2, 5, 3, 6]);
         let mut sparse = vec![0xff; 20];
-        transfer_ranges(repr, &[3], &[2], |offset, range| {
+        transfer_ranges(repr, &[3], &[2], None, |offset, range| {
             sparse[offset as usize..offset as usize + range.len()].copy_from_slice(&source[range]);
             Ok(())
         })
