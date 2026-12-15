@@ -62,7 +62,7 @@ magnitude connections sync [harness]
 magnitude connections remove <harness>
 magnitude hf login|status|logout
 magnitude docs [topic-id]
-magnitude completion <bash|zsh|fish>
+magnitude completion <bash|zsh|fish|powershell>
 ```
 
 Run `magnitude serve` to host inference in the foreground, or open the desktop app. While `serve`
