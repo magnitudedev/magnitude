@@ -2555,6 +2555,7 @@ fn prepared_key(manifest: &ExecutionManifest) -> Result<TuningCacheKey, LoadErro
         kernel_cache: None,
         model_store: None,
         tuning_trace: None,
+        memory_limits: seismic::MemoryLimits::default(),
         tuning: TuningSettings {
             fresh: false,
             ..manifest.tuning
@@ -2611,6 +2612,7 @@ fn prepared_key(manifest: &ExecutionManifest) -> Result<TuningCacheKey, LoadErro
                 ref tuning,
                 ref tuning_trace,
                 ref plan_form,
+                memory_limits: _,
             } = load;
             serde_json::to_string(&LegacySinglePreparedManifest {
                 package,
@@ -2859,9 +2861,9 @@ fn build_inner(
 /// A load whose graphs are sealed and whose plan is admitted on the device
 /// it opened ([`seal_graphs`]): what its target import starts from.
 struct SealedLoad {
-    startup: Startup,
+    startup: Box<Startup>,
     /// The plan before the weight cap: every expert resident.
-    resident: ExecutionPlanDraft,
+    resident: Box<ExecutionPlanDraft>,
     /// The plan the load runs, which its pricing derives its step from
     /// ([`LoadPricing`]).
     planned: ExecutionPlanDraft,
@@ -2988,8 +2990,8 @@ fn seal_graphs(
     ))
     .map_err(internal)?;
     Ok(Box::new(SealedLoad {
-        startup,
-        resident,
+        startup: Box::new(startup),
+        resident: Box::new(resident),
         planned,
         execution_plan,
         device: Rc::new(opened.into_device()),
@@ -3005,13 +3007,13 @@ fn seal_graphs(
 /// A load whose resources are allocated and whose target is imported
 /// ([`import_target`]): what its domain is made of.
 struct ImportedTarget {
-    startup: Startup,
+    startup: Box<Startup>,
     execution_plan: ExecutionPlan,
     /// The plan before the weight cap: every expert resident.
-    resident: ExecutionPlanDraft,
+    resident: Box<ExecutionPlanDraft>,
     /// The plan the load runs, at the slots its import admitted.
     planned: ExecutionPlanDraft,
-    plan: ResourcePlan,
+    plan: Box<ResourcePlan>,
     device: Rc<seismic::Device>,
     device_selector: ExecutorSelector,
     programs: Rc<AttestedPrograms>,
@@ -3263,7 +3265,7 @@ fn import_target(
         head_enabled,
         mut phase_started,
     } = *sealed;
-    let plan = execution_plan.resources().clone();
+    let plan = Box::new(execution_plan.resources().clone());
     let target_graphs = programs
         .target_graphs()
         .ok_or_else(|| internal("qualified program set has no target graphs"))?;
@@ -3809,7 +3811,7 @@ fn assemble_domain(
             BankPricing::new(manifest, bank, lines, site_requests)
         })
         .transpose()?;
-    let pricing = LoadPricing::new(manifest, resident, planned, (*device).clone(), bank)?;
+    let pricing = LoadPricing::new(manifest, *resident, planned, (*device).clone(), bank)?;
     domain
         .measure_load(load_measures(&pricing).map_err(internal)?, &mut bindings)
         .map_err(|error| domain_refused(error, &startup.ledgers))?;
@@ -3833,7 +3835,7 @@ fn assemble_domain(
     Ok(Box::new(NativeDomain {
         domain,
         bindings,
-        plan,
+        plan: *plan,
         device: device_selector,
         opened_device: (*device).clone(),
         pricing,
@@ -4691,7 +4693,7 @@ fn load_memory_record(moment: &str, device: &seismic::Device) -> serde_json::Val
     let large = seismic::large_page_backing();
     // The host the load runs beside: its binding scope, and what the OS
     // can give a taker of it (`seismic::Supply`).
-    let host = seismic::host_sample();
+    let host = device.host_sample();
     let host = serde_json::json!({
         "total_bytes": host.total,
         "supply_bytes": host.supply.total(),
@@ -6172,7 +6174,10 @@ mod tests {
             wired: None,
             harm: None,
             pressure: Some(seismic::PressureLevel::Normal),
+            psi_stall_us: None,
             lag,
+            user_reserve: 0,
+            user_cap: None,
         };
         let shape = Arc::new(LoadShape { stores: Vec::new() });
         let base_free = total as i64 / 2;
@@ -7452,10 +7457,13 @@ mod tests {
             wired: None,
             harm: None,
             pressure: Some(seismic::PressureLevel::Normal),
+            psi_stall_us: None,
             lag: seismic::Lag {
                 release: std::time::Duration::ZERO,
                 growth: std::time::Duration::ZERO,
             },
+            user_reserve: 0,
+            user_cap: None,
         };
         let sample = magnitude_executor::memory::ledger::Sample::scripted(scope.changes(), host);
         let (ledgers, _) = DeviceLedgers::discrete_in(

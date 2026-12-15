@@ -3825,9 +3825,10 @@ impl<F: ProgramFamily> Service<F> {
                         DomainError::Capacity(capacity) => {
                             let optional_head = self.head_optional_shortfall(&group_);
                             if submit_retries < MAX_SUBMIT_CAPACITY_RETRIES {
+                                let relief_ask = escalated_submit_capacity(&capacity, submit_retries);
                                 let step = match self.relieve_capacity_step(
                                     &mut bindings,
-                                    &capacity,
+                                    &relief_ask,
                                     false,
                                     |this| group_provision_excluded(&this.domain, group_.operations()),
                                     &mut submit_exhausted,
@@ -3841,6 +3842,7 @@ impl<F: ProgramFamily> Service<F> {
                                         tracing::warn!(
                                             resource = ?capacity.resource,
                                             lacks = capacity.lacks(),
+                                            relief_lacks = relief_ask.lacks(),
                                             retry = submit_retries,
                                             "mid-submit capacity refusal relieved; retrying submission"
                                         );
@@ -3881,6 +3883,7 @@ impl<F: ProgramFamily> Service<F> {
                             // become evictable and attempt request preemption
                             // before parking or refusing.
                             if submit_retries < MAX_SUBMIT_CAPACITY_RETRIES {
+                                let relief_ask = escalated_submit_capacity(&capacity, submit_retries);
                                 let own = group_
                                     .operations()
                                     .iter()
@@ -3897,7 +3900,7 @@ impl<F: ProgramFamily> Service<F> {
                                 }
                                 let step = match self.relieve_capacity_step(
                                     &mut bindings,
-                                    &capacity,
+                                    &relief_ask,
                                     true,
                                     |this| group_provision_excluded(&this.domain, group_.operations()),
                                     &mut submit_exhausted,
@@ -3911,6 +3914,7 @@ impl<F: ProgramFamily> Service<F> {
                                         tracing::warn!(
                                             resource = ?capacity.resource,
                                             lacks = capacity.lacks(),
+                                            relief_lacks = relief_ask.lacks(),
                                             retry = submit_retries,
                                             "mid-submit capacity refusal relieved by preemption; retrying submission"
                                         );
@@ -5284,7 +5288,31 @@ pub(crate) enum ReliefStep {
 
 /// Bounded retry cap for mid-submit capacity refusals relieved via
 /// [`MemoryStep::relieve_capacity_step`] in [`Owner::advance`].
-const MAX_SUBMIT_CAPACITY_RETRIES: usize = 4;
+const MAX_SUBMIT_CAPACITY_RETRIES: usize = 5;
+
+/// Scale the reclaim ask on repeated mid-submit byte refusals (`1x, 2x, 4x,
+/// 8x, 16x`) so a driver whose real overcommit or per-heap deficit is much
+/// larger than a single refused allocation (for example a 256 MiB Vulkan
+/// granule or staging refusal under a multi-GiB WDDM budget drop) clears the
+/// deficit within [`MAX_SUBMIT_CAPACITY_RETRIES`] instead of chipping away at
+/// `lacks` one chunk at a time until retries exhaust.
+fn escalated_submit_capacity(
+    capacity: &magnitude_executor::CapacityError,
+    retry: usize,
+) -> magnitude_executor::CapacityError {
+    if retry == 0
+        || capacity.is_unspecified()
+        || capacity.resource.measure() != magnitude_executor::ResourceMeasure::Bytes
+    {
+        return capacity.clone();
+    }
+    let scale = 1u64 << retry.min(4);
+    magnitude_executor::CapacityError::new(
+        capacity.resource,
+        capacity.lacks().saturating_mul(scale),
+        0,
+    )
+}
 
 /// What relieving a claim short of memory came to ([`relieve`]): its last
 /// try, and whether a change of ours under way will free memory for it.
@@ -7812,6 +7840,54 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
         );
         assert!(owner.snapshot(req1).is_some(), "retried request stays alive");
         assert!(!owner.service.unloaded, "model must not unload on capacity refusal");
+    }
+
+    /// Regression for #568: repeated mid-submit byte refusals (such as 256 MiB
+    /// Vulkan `granule_block` or host-staging refusals under a multi-GiB WDDM
+    /// budget drop) must escalate the reclaim ask (`1x -> 2x -> 4x -> 8x -> 16x`)
+    /// so cache relief clears multi-chunk deficits within `MAX_SUBMIT_CAPACITY_RETRIES`.
+    #[test]
+    fn mid_submit_repeated_capacity_refusal_escalates_relief_and_recovers() {
+        use magnitude_executor::CapacityError;
+        let base = CapacityError::new(ResourceKind::DeviceMemory, 256 << 20, 0);
+        assert_eq!(escalated_submit_capacity(&base, 0).lacks(), 256 << 20);
+        assert_eq!(escalated_submit_capacity(&base, 1).lacks(), 512 << 20);
+        assert_eq!(escalated_submit_capacity(&base, 2).lacks(), 1024 << 20);
+        assert_eq!(escalated_submit_capacity(&base, 3).lacks(), 2048 << 20);
+        assert_eq!(escalated_submit_capacity(&base, 4).lacks(), 4096 << 20);
+        // Unsized and non-byte refusals stay unscaled.
+        let unspecified = CapacityError::unspecified(ResourceKind::DeviceMemory);
+        assert_eq!(escalated_submit_capacity(&unspecified, 3), unspecified);
+        let rows = CapacityError::new(ResourceKind::StateRows, 64, 0);
+        assert_eq!(escalated_submit_capacity(&rows, 3), rows);
+
+        let (mut owner, vocabulary) = mid_submit_capacity_owner();
+        let (req, _rx) = owner
+            .admit(make_gen_for(vocabulary, 128, 4), PreparedModelInput::continuation_only(), PrefixRetention::Transient, 4, 0)
+            .unwrap();
+        let bank_before = owner.service.domain.expert_residency().unwrap().unwrap().slots;
+        assert_eq!(bank_before, 8);
+        fixtures::CAPACITY_ATTEMPTS.with(|c| c.set(0));
+        // Refuse twice with a small byte deficit so retry 0 reclaims 1x and
+        // retry 1 escalates to 2x before attempt 3 succeeds.
+        fixtures::CAPACITY_REFUSALS.with(|c| c.set(Some((2, 262_144, 200_000))));
+        let (owner, _) = owner.run(1).expect("escalating mid-submit refusal must recover cleanly");
+        fixtures::CAPACITY_REFUSALS.with(|c| c.set(None));
+        assert!(
+            matches!(owner.pipeline, Pipeline::InFlight(..)),
+            "escalated relief must recover into Pipeline::InFlight"
+        );
+        assert_eq!(
+            fixtures::CAPACITY_ATTEMPTS.with(|c| c.get()),
+            3,
+            "must attempt 3 times (2 refused + 1 retried success)"
+        );
+        let bank_after = owner.service.domain.expert_residency().unwrap().unwrap().slots;
+        assert!(
+            bank_after < bank_before,
+            "escalated mid-submit refusal must shrink CacheKind::Bank ({bank_before} -> {bank_after})"
+        );
+        assert!(owner.snapshot(req).is_some(), "recovered request stays alive");
     }
 
     /// QA Bug C regression test (bounded failure):

@@ -52,6 +52,8 @@ describe("ACN boundary lifecycle policy", () => {
       "RegenerateNetworkApiKey",
       "GetGpuDevices",
       "SetGpuDevices",
+      "GetMemoryLimits",
+      "SetMemoryLimits",
       "WatchHarnessConnections",
       "ConnectHarness",
       "SyncHarnessConnections",

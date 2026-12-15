@@ -85,6 +85,7 @@ pub struct ResolvedConfigurations {
     release: ReleaseRate,
     serving: ServingDevice,
     bounds: LoadBounds,
+    memory_limits: seismic::MemoryLimits,
     cache: ResolutionCache<ResolvedConfiguration>,
 }
 
@@ -102,8 +103,16 @@ impl ResolvedConfigurations {
             release,
             serving,
             bounds,
+            memory_limits: seismic::MemoryLimits::default(),
             cache: ResolutionCache::new(RETAINED_CONFIGURATIONS),
         }
+    }
+
+    /// Attach configured [`seismic::MemoryLimits`] stamped onto every resolved
+    /// [`ExecutionManifest`] so workers enforce the exact same limits as assessment.
+    pub fn with_memory_limits(mut self, memory_limits: seismic::MemoryLimits) -> Self {
+        self.memory_limits = memory_limits;
+        self
     }
 
     /// The kernel cache directory where standing machine measurement records are stored.
@@ -162,7 +171,10 @@ impl ResolvedConfigurations {
         let resolved = magnitude_service_utils::blocking::run(move || configuration.resolve())
             .await
             .map_err(resolve_failure)?;
-        let manifest = resolved.manifest.with_device_selection(device_selection);
+        let manifest = resolved
+            .manifest
+            .with_device_selection(device_selection)
+            .with_memory_limits(self.memory_limits.clone());
         Ok(Arc::new(ResolvedConfiguration {
             host: resolved.host,
             manifest,

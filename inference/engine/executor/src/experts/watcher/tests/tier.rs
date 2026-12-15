@@ -898,3 +898,146 @@ fn configure_owned_experts_marks_mirror_policy_dirty_and_syncs_policy_dev() {
     assert_eq!(words[POLICY_OWN_START as usize], 0);
     assert_eq!(words[POLICY_OWN_END as usize], 0);
 }
+
+/// Regression for #527 (0.3.30): right after prefill releases host memory
+/// (`memory released ... holding=Host`), `HostTier` compaction (`Slots::adopt`)
+/// leaves unsettled `AdoptFence`s on relocated slabs. When `expert-requests`
+/// runs `Residency::refill_tier()` (`capture_to_overflow`) or `Decode::resume()`
+/// (`HostOverflow` restore) inside `residency::lock` (`NoBlockingAllocationGuard`),
+/// neither path may call `AdoptFence::wait`:
+/// - `refill_tier()` skips capturing unsettled victims into `HostOverflow` and
+///   evicts them cleanly without panicking;
+/// - a demand request whose expert is in `HostOverflow` while the claimed
+///   `Host::Landing` slot has an unsettled `AdoptFence` declines the inline
+///   copy, falls through cleanly to the async landing path, and completes once
+///   the adoption fence settles.
+#[test]
+fn refill_tier_and_decode_overflow_never_call_adopt_fence_wait_under_residency_lock() {
+    use crate::experts::landing::TierTensor;
+    use crate::experts::overflow::OverflowPayload;
+    use crate::experts::source::{RecordStore, Records};
+
+    struct PooledStore {
+        store: Arc<seismic::SlabTensor>,
+        region: usize,
+    }
+
+    impl RecordStore for PooledStore {
+        fn view(&self, record: u64) -> Option<seismic::Tensor> {
+            self.store.slab_region(record as usize, self.region).unwrap()
+        }
+
+        fn holds(&self, record: u64) -> bool {
+            self.store.is_backed(record as usize)
+        }
+
+        fn count(&self) -> u64 {
+            self.store.capacity() as u64
+        }
+    }
+
+    // Host-tier watcher with 1 layer, 8 experts, 1 bank record, 6 tier records
+    // (`STAGING + 2`: 4 reserve + 2 kept, matching `host_overflow_captures_*`).
+    const TIER_SLOTS: usize = (STAGING + 2) as usize;
+    let harness = lending("adopt-fence-overflow", EXPERTS, 1, 1, STAGING, DECODE, TIER_SLOTS as u32, Placer::Tier, false);
+    let device = crate::test_support::open_backend(&seismic::Devices::discover(&[]).unwrap(), seismic::BackendName::Cpu).unwrap();
+    let charges = seismic::Charges::tally(&device);
+    let tier_count = {
+        let state = residency::lock(&harness.watcher.state);
+        state.core.groups[0].tier.as_ref().expect("Placer::Tier has a host tier").len()
+    };
+    let record_i32s = RECORD / 4;
+    let regions: Vec<seismic::SlabRegion> = (0..tier_count)
+        .map(|_| seismic::SlabRegion { element: seismic::Element::i32(), row_shape: vec![record_i32s] })
+        .collect();
+    let layout = seismic::SlabLayout::for_regions(1, TIER_SLOTS as u64, &regions).unwrap();
+    let granule = layout.slab_bytes.next_multiple_of(layout.slab_alignment);
+    let pool = seismic::Pool::open(&seismic::PoolCharges::one(&charges), seismic::Contract::Shared, granule, TIER_SLOTS as u64 * granule).unwrap();
+    let store = Arc::new(seismic::SlabTensor::in_pool(&charges, &pool, 1, TIER_SLOTS as u64, &regions).unwrap());
+    assert_eq!(store.add_slabs(TIER_SLOTS, seismic::SlabFill::Zeroed).unwrap(), (0..TIER_SLOTS).collect::<Vec<_>>());
+
+    let pooled_tier: Vec<TierTensor> = (0..tier_count)
+        .map(|region| {
+            let records = Records::pooled(
+                Arc::new(PooledStore { store: store.clone(), region }),
+                RECORD,
+            );
+            TierTensor::new(records, seismic::Element::i32(), seismic::Element::i32(), [1, record_i32s], RECORD).unwrap()
+        })
+        .collect();
+
+    // Swap group 0's tier to the pooled SlabTensor and activate HostOverflow.
+    {
+        let mut state = residency::lock(&harness.watcher.state);
+        state.core.groups[0].tier = Some(pooled_tier);
+        state.core.overflow.set_capacities(&[4]);
+        assert!(state.core.overflow.active());
+    }
+
+    // 1. Land experts 0..4 into the host tier so we have kept victims.
+    harness.request(&[0, 1]).complete().unwrap();
+    harness.request(&[2, 3]).complete().unwrap();
+    harness.retired();
+    harness.tier_ready();
+
+    // Attach unsettled AdoptFences to ALL tier slabs (simulating a concurrent
+    // `holding=Host` compaction pass via `Slots::adopt`).
+    let gates: Vec<_> = (0..TIER_SLOTS).map(|slot| store.attach_pending_adopt_for_test(slot)).collect();
+
+    // 2. Drive `Residency::refill_tier()` directly under `residency::lock`
+    //    (which holds `NoBlockingAllocationGuard`): `capture_to_overflow` must
+    //    skip unsettled slabs without panicking on `AdoptFence::wait`.
+    {
+        let mut state = residency::lock(&harness.watcher.state);
+        let mut grants = Vec::new();
+        for expert in 4..EXPERTS {
+            if let crate::experts::host_records::Claim::Taken(grant) = state.core.directory.claim_landing(
+                0,
+                expert,
+                0,
+                crate::experts::host_records::Taking::Out,
+                crate::experts::host_records::Refuses,
+            ) {
+                grants.push(grant);
+            }
+            if state.core.directory.refill_short() {
+                break;
+            }
+        }
+        assert!(state.core.directory.refill_short(), "claims must trigger refill_tier");
+        state.refill_tier();
+        // Release the synthetic grants so slots return cleanly.
+        for grant in grants {
+            state.core.directory.unlanded(0, crate::experts::directory::HostRecord(grant.record()));
+        }
+    }
+
+    // 3. Seed expert 7 in `HostOverflow` while all tier slabs still have
+    //    unsettled `AdoptFence`s, then request expert 7 through `expert-requests`:
+    //    `Decode::resume` must NOT panic inside `NoBlockingAllocationGuard`;
+    //    it must release the unsettled claim and fall through to async landing,
+    //    which completes cleanly once the adoption fences settle.
+    {
+        let state = residency::lock(&harness.watcher.state);
+        let payload = Arc::new(OverflowPayload {
+            tensors: (0..tier_count).map(|_| vec![0x3Cu8; RECORD as usize].into_boxed_slice()).collect(),
+        });
+        state.core.overflow.insert(0, (0, 7), payload, false);
+        assert!(state.core.overflow.contains((0, 7)));
+    }
+
+    // Publish the request without blocking on `file.answered`, give
+    // `expert-requests` a brief window to hit `Decode::resume` while the
+    // fences are still unsettled, then settle the fences so the async compute
+    // worker's `wait_adopted()` completes and publishes `FILE_ANSWER`.
+    let step = harness.step();
+    assert!(harness.ask_at(&step, 0, &[7]), "expert 7 must miss and ask the file");
+    std::thread::sleep(Duration::from_millis(30));
+    for gate in gates {
+        gate.settle();
+    }
+    let file = &harness.layers[0].1;
+    eventually("step's overflow-fallback request was never answered", || file.answered(step.sequence(), 0));
+    step.complete().expect("decode request must complete cleanly after unsettled AdoptFence fallback");
+    assert!(harness.watcher.shared().fault().is_none(), "expert-requests must not fault or panic");
+}

@@ -82,15 +82,23 @@ fn stream_sums(
 fn ngram_gate<L: Isa, E: Elements>(_l: L, cx: &Context<'_, E>, group: [u64; 3], shared: &mut [u8]) {
     let row = group[0] as usize;
     let (h, s) = (cx.dim_h() as usize, cx.dim_s() as usize);
+    let epsilon = cx.arg_epsilon();
+    // SAFETY: each work item writes its own row.
+    let mut out = unsafe { cx.result_0().row_mut([row, 0]) };
+    if cx.dim_nm() != 0 && cx.arg_media_mask().get([row]) != 0 {
+        let inv = 1.0 / epsilon.sqrt();
+        for stream in 0..s {
+            out.set(stream, 0.0);
+            out.set(s + stream, inv);
+        }
+        return;
+    }
     let product = cx.dim_pr() != 0;
     let norms = seismic::cpu::tensor::floats(shared, if product { h } else { 2 * h });
     let (key_norm, query_norm) = norms.split_at_mut(h);
-    let epsilon = cx.arg_epsilon();
     let h_f32 = h as f32;
     let sqrt_h = h_f32.sqrt();
     let values = reduce::sum_squares(&cx.arg_value().row([row, 0])[..h]) / h_f32;
-    // SAFETY: each work item writes its own row.
-    let mut out = unsafe { cx.result_0().row_mut([row, 0]) };
     for stream in 0..s {
         cx.arg_key_norm().decode_row(stream, key_norm);
         let qn = if product {

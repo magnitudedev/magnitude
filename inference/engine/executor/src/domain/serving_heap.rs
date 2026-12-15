@@ -1177,7 +1177,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 Ok(Followed::Holds)
             }
             Some((holding, BankMove::Shrink { to })) => self.shrink_expert_bank_to(bindings, holding, to, wake).map(Followed::Shrank),
-            Some((holding, BankMove::Grow { to })) => self.grow_expert_bank(holding, to, wake, slot_wake).map(Followed::Grew),
+            Some((holding, BankMove::Grow { to })) => self.grow_expert_bank(holding, to, super::GrowthMode::Serving, wake, slot_wake).map(Followed::Grew),
         }
     }
 
@@ -1284,6 +1284,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         &mut self,
         holding: BankHolding,
         to: u64,
+        mode: super::GrowthMode,
         wake: crate::CompletionWake,
         _slot_wake: crate::CompletionWake,
     ) -> Result<BankStep, DomainError> {
@@ -1345,7 +1346,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 }
             })
         };
-        let mut step = bank.grow(self.resources.ledgers(), holding, to, make_wake())?;
+        let mut step = bank.grow(self.resources.ledgers(), holding, to, mode, make_wake())?;
         if matches!(step, BankStep::Deferred)
             && !self.wants_idle_class_gap.get()
             && !self.resources.releasing_slots()
@@ -1371,7 +1372,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                     .unwrap_or_else(|never| match never {});
                     let clamped_bytes = (t.charge)(clamped).saturating_sub((t.charge)(t.at));
                     if clamped > t.at && clamped < to && clamped_bytes >= t.shape.block_bytes() {
-                        step = bank.grow(self.resources.ledgers(), holding, clamped, make_wake())?;
+                        step = bank.grow(self.resources.ledgers(), holding, clamped, mode, make_wake())?;
                     }
                 }
             }
@@ -2824,7 +2825,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 let _ = tx.send(());
             });
             if let BankStep::Begun(_) =
-                self.grow_expert_bank(BankHolding::Experts, to, wake, crate::CompletionWake::new(|| {}))?
+                self.grow_expert_bank(BankHolding::Experts, to, super::GrowthMode::Startup, wake, crate::CompletionWake::new(|| {}))?
             {
                 let mut current_rx = rx;
                 let finished = loop {
@@ -2857,7 +2858,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         let bank = self.family.expert_bank().expect("a test grows a banked load");
         match self.next_bank_move(bank)? {
             Some((holding, BankMove::Grow { to })) => {
-                self.grow_expert_bank(holding, to, wake, crate::CompletionWake::new(|| {}))
+                self.grow_expert_bank(holding, to, super::GrowthMode::Serving, wake, crate::CompletionWake::new(|| {}))
             }
             _ => Ok(BankStep::AtLimit),
         }

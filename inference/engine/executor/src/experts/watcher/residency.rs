@@ -1090,11 +1090,14 @@ impl Residency {
                 {
                     // SAFETY: `victims` are unheld `Host::Kept` records chosen in
                     // this residency turn before `refill_with` unmaps them, so
-                    // their resident bytes are complete and immutable.
-                    let payload = unsafe {
-                        crate::experts::overflow::HostOverflow::copy_from_tier(tier_tensors, record)
-                    };
-                    self.core.overflow.insert(group, staged, Arc::new(payload), false);
+                    // their resident bytes are complete and immutable. Skip any
+                    // slab whose compaction copy (`AdoptFence`) is still in flight
+                    // so we never block inside `NoBlockingAllocationGuard`.
+                    if let Some(payload) = unsafe {
+                        crate::experts::overflow::HostOverflow::try_copy_from_tier(tier_tensors, record)
+                    } {
+                        self.core.overflow.insert(group, staged, Arc::new(payload), false);
+                    }
                 }
             }
         }

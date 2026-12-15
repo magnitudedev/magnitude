@@ -2031,6 +2031,7 @@ fn non_cuda_p2_sharded_vision_encode_and_overlay_matches_p1() {
         merger: VisionMerger {
             norm: None,
             reduction: CellReduction::Concatenate,
+            padding: Default::default(),
             standardize: None,
             projection_norm: None,
             stages: vec![MergerStage {
@@ -2044,6 +2045,7 @@ fn non_cuda_p2_sharded_vision_encode_and_overlay_matches_p1() {
             }],
             feed_forward: None,
             output_norm: None,
+            framing: None,
         },
     }));
 
@@ -6110,6 +6112,7 @@ fn p2_qwen4exp_low_rank_hc_rank1_execution_planner_prepares_both_ranks() {
             volumes: Vec::new(),
             executors: topology.executors().iter().map(|executor| executor.id()).collect(),
             grants: Vec::new(),
+            memory_limits: seismic::MemoryLimits::default(),
         },
         runtime: Default::default(),
     };

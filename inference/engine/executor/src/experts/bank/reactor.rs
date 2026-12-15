@@ -302,6 +302,7 @@ impl DecodeReactor {
         let worker_shared = Arc::clone(&shared);
         let worker_gates = gates.clone();
         let worker = match seismic::threads::spawn("decode-dma-reactor", move || {
+            seismic_io::waited_on();
             reactor_loop(worker_shared, worker_gates);
         }) {
             Ok(worker) => worker,

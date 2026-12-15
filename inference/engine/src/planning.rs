@@ -1955,6 +1955,7 @@ pub fn model_geometry_from_load(
             }
             WeightKind::Router
             | WeightKind::RouterSelectionBias
+            | WeightKind::RouterMediaSelectionBias
             | WeightKind::ExpertOutputNorm
             | WeightKind::ExpertScale => {
                 extra_replicated_bytes = extra_replicated_bytes.saturating_add(resident_bytes);
@@ -2352,6 +2353,7 @@ fn device_overhead_for_resident(
         .and_then(|structure| {
             structure
                 .charge_at_context_with_pricing(
+                    definition,
                     definition.decoder.context_limit,
                     resident,
                     dev.graph_cost,
@@ -4117,14 +4119,18 @@ mod tests {
                     wired: None,
                     harm: None,
                     pressure: Some(seismic::PressureLevel::Normal),
+                    psi_stall_us: None,
                     lag: seismic::Lag {
                         release: std::time::Duration::ZERO,
                         growth: std::time::Duration::ZERO,
                     },
+                    user_reserve: 0,
+                    user_cap: None,
                 },
                 volumes: Vec::new(),
                 executors: topo.executors().iter().map(seismic::Executor::id).collect(),
                 grants: Vec::new(),
+                memory_limits: seismic::MemoryLimits::default(),
             },
             runtime: Default::default(),
         };
@@ -4360,10 +4366,13 @@ mod tests {
             wired: None,
             harm: Some(seismic::Harm { machine: 0, own: 0 }),
             pressure: Some(seismic::PressureLevel::Normal),
+            psi_stall_us: None,
             lag: seismic::Lag {
                 release: at_once,
                 growth: at_once,
             },
+            user_reserve: 0,
+            user_cap: None,
         };
         seismic::Status {
             sample: seismic::Sample {
@@ -4372,6 +4381,7 @@ mod tests {
                 volumes: Vec::new(),
                 executors: topology.executors().iter().map(|e| e.id()).collect(),
                 grants: Vec::new(),
+                memory_limits: seismic::MemoryLimits::default(),
             },
             runtime: Default::default(),
         }
@@ -4881,14 +4891,18 @@ mod tests {
                     wired: None,
                     harm: None,
                     pressure: Some(seismic::PressureLevel::Normal),
+                    psi_stall_us: None,
                     lag: seismic::Lag {
                         release: std::time::Duration::ZERO,
                         growth: std::time::Duration::ZERO,
                     },
+                    user_reserve: 0,
+                    user_cap: None,
                 },
                 volumes: Vec::new(),
                 executors: cuda_execs.iter().map(seismic::Executor::id).collect(),
                 grants,
+                memory_limits: seismic::MemoryLimits::default(),
             },
             runtime: Default::default(),
         };

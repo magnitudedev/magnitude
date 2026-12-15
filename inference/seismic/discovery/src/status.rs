@@ -9,7 +9,8 @@
 use crate::gather::Natives;
 use crate::host::HostSample;
 use seismic_topology::{
-    AccessPath, AccessPathId, DeviceTopology, ExecutorId, GrantSource, Reported, ReportedBy, StoreId, StoreKind,
+    AccessPath, AccessPathId, DeviceTopology, ExecutorId, GrantSource, MemoryLimits, Reported,
+    ReportedBy, StoreId, StoreKind,
 };
 use std::collections::HashMap;
 use std::fmt;
@@ -51,6 +52,8 @@ pub struct Sample {
     /// executor: Vulkan heap budgets less usage, Metal's working set less
     /// allocated.
     pub grants: Vec<(AccessPathId, Result<Reported<u64>, ObservationError>)>,
+    /// User-configured memory limits active when this sample was taken.
+    pub memory_limits: MemoryLimits,
 }
 
 /// What only opened executors know, as the runtime reports it.
@@ -136,9 +139,10 @@ pub(crate) fn sample(
     topology: &DeviceTopology,
     executors: &[ExecutorId],
     natives: &Natives,
+    memory_limits: &MemoryLimits,
 ) -> Sample {
     let taken = SystemTime::now();
-    let host = crate::host::host_sample();
+    let host = crate::host::host_sample_with_limits(&memory_limits.host);
     let volumes = topology
         .stores()
         .iter()
@@ -163,6 +167,7 @@ pub(crate) fn sample(
         volumes,
         executors: executors.to_vec(),
         grants,
+        memory_limits: memory_limits.clone(),
     }
 }
 

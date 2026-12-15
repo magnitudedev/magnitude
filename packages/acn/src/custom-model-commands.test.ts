@@ -1909,5 +1909,47 @@ describe("context candidates", () => {
     const result = await run((commands) => commands.setModelContext(foundId, { _tag: "Fixed", tokens: 65_536 }))
     expect(result).toEqual({ context: { _tag: "Fixed", tokens: 65_536 } })
   })
+
+  it("accepts exact decimal context rungs and reports copy-pasteable options on mismatch (#589)", async () => {
+    const response = nativeContexts({
+      nativeLimit: 131_000,
+      autoRung: 131_000,
+      rungs: [
+        {
+          tokens: 131_000,
+          isNative: true,
+          fits: true,
+          memoryBytes: 8 * 1024 ** 3,
+          placement: { deviceBytes: 8 * 1024 ** 3, hostBytes: 0, diskBytes: 0, lookupDiskBytes: 0 },
+          residency: {
+            _tag: "Resident",
+            performance: { _tag: "Estimated", samples: [{ contextTokens: 131_000, estimatedTokensPerSecond: 45 }] },
+          },
+        },
+        {
+          tokens: 65_536,
+          isNative: false,
+          fits: true,
+          memoryBytes: 6 * 1024 ** 3,
+          placement: { deviceBytes: 6 * 1024 ** 3, hostBytes: 0, diskBytes: 0, lookupDiskBytes: 0 },
+          residency: {
+            _tag: "Resident",
+            performance: { _tag: "Estimated", samples: [{ contextTokens: 65_536, estimatedTokensPerSecond: 50 }] },
+          },
+        },
+      ],
+    })
+    const { run } = harness({ contexts: response })
+
+    const accepted = await run((commands) => commands.setModelContext(foundId, { _tag: "Fixed", tokens: 131_000 }))
+    expect(accepted).toEqual({ context: { _tag: "Fixed", tokens: 131_000 } })
+
+    const rejected = await run((commands) => Effect.flip(commands.setModelContext(foundId, { _tag: "Fixed", tokens: 134_144 })))
+    expect(rejected).toMatchObject({
+      _tag: "LocalModelMutationFailed",
+      code: "invalid_context_rung",
+      message: "Choose one of the available context sizes for this model: 131000, 64k.",
+    })
+  })
 })
 

@@ -138,7 +138,7 @@ describe("recommendations", () => {
     expect(project([measured, rung({ id: "a:gguf:q8", storageBytes: 2 * GB, fits: false })]).complete).toBe(true)
   })
 
-  it("prefers ISTA-DASLab 2-bit over larger quants even when NVFP4 and Q6 reach 10 tok/s, listing rungs smallest first", () => {
+  it("prefers GSQ-RCO 2-bit (ISTA-DASLab or AtomicChat) over larger quants even when NVFP4/MXFP4 and Q6 reach 10 tok/s, listing rungs smallest first", () => {
     const { models: [model] } = project([
       rung({ id: "flash:gguf:q6", storageBytes: 170 * GB, tokensPerSecond: 20, quantName: "UD-Q6_K_XL", quantRepository: "unsloth/Flash-GGUF" }),
       rung({ id: "flash:gguf:nvfp4", storageBytes: 129 * GB, tokensPerSecond: 30, quantName: "NVFP4", quantRepository: "magnitudedev/Flash-NVFP4-GGUF" }),
@@ -148,6 +148,15 @@ describe("recommendations", () => {
     expect(model?.rungs).toEqual(["flash:gguf:q2", "flash:gguf:iq3", "flash:gguf:nvfp4", "flash:gguf:q6"].map(hf))
     expect(model?.chosen).toEqual(Option.some(hf("flash:gguf:q2")))
     expect(model?.meetsTarget).toBe(true)
+
+    const { models: [atomic] } = project([
+      rung({ id: "ds:gguf:mxfp4", storageBytes: 433 * GB, tokensPerSecond: 20, quantName: "AD-MXFP4", quantRepository: "AtomicChat/DeepSeek-V4.1-Flash-1214-GGUF" }),
+      rung({ id: "ds:gguf:q3", storageBytes: 375 * GB, tokensPerSecond: 25, quantName: "AD-Q3_K", quantRepository: "AtomicChat/DeepSeek-V4.1-Flash-1214-GGUF" }),
+      rung({ id: "ds:gguf:iq2-xxs", storageBytes: 249 * GB, tokensPerSecond: 35, quantName: "IQ2_XXS", quantRepository: "AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF" }),
+    ])
+    expect(atomic?.rungs).toEqual(["ds:gguf:iq2-xxs", "ds:gguf:q3", "ds:gguf:mxfp4"].map(hf))
+    expect(atomic?.chosen).toEqual(Option.some(hf("ds:gguf:iq2-xxs")))
+    expect(atomic?.meetsTarget).toBe(true)
   })
 
   it("prefers native 4-bit (NVFP4/MXFP4) when there is no ISTA 2-bit, falling back to 2-bit when NVFP4 does not fit or is too slow", () => {

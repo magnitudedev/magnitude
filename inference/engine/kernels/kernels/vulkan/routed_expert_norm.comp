@@ -4,6 +4,7 @@
 // The Vulkan form of `metal/routed_expert_norm.metal`.
 #include <seismic/element.glsl>
 #include "lib/core/reduce.glsl"
+#include "lib/streaming/control.glsl"
 
 #define ROUTED_NORM_ROWS ELEMENT_OF(SEISMIC_ROWS)
 #define ROUTED_NORM_WEIGHT ELEMENT_OF(SEISMIC_NORM)
@@ -24,6 +25,15 @@ void routed_expert_norm() {
     if (used_blocks <= 0 || b >= uint64_t(used_blocks)) {
         return;
     }
+    const int e = element_i32_index(SEISMIC_PTR(SEISMIC_BUFFER_EXPERTS), b * SEISMIC_EXPERTS_STRIDE_0);
+    if (SEISMIC_DIM_X > 0ul) {
+        if (e < 0 || uint64_t(e) >= SEISMIC_DIM_X
+            || streaming_held_input(SEISMIC_PTR(SEISMIC_BUFFER_MAP) + uint64_t(e) * SEISMIC_MAP_STRIDE_0 * 4ul,
+                   SEISMIC_MAP_STRIDE_1,
+                   streaming_step(SEISMIC_PTR(SEISMIC_BUFFER_STEP), SEISMIC_STEP_STRIDE_0)) == -1) {
+            return;
+        }
+    }
     const uint64_t width = SEISMIC_DIM_H;
     const uint64_t width8 = width & ~7ul;
     const uint64_t t = gl_WorkGroupID.x;
@@ -32,7 +42,6 @@ void routed_expert_norm() {
     const uint64_t step8 = threads * 8ul;
     const uint64_t base_i = uint64_t(thread) * 8ul;
     const Out result = out_offset(SEISMIC_OUT_RESULT, b * SEISMIC_RESULT_STRIDE_0 + t * SEISMIC_RESULT_STRIDE_1);
-    const int e = element_i32_index(SEISMIC_PTR(SEISMIC_BUFFER_EXPERTS), b * SEISMIC_EXPERTS_STRIDE_0);
     if (e < 0 || uint64_t(e) >= SEISMIC_DIM_E) {
         if (SEISMIC_RESULT_STRIDE_2 == 1ul && stored_aligned16(out_stored(result, 0ul))) {
             for (uint64_t i = base_i; i < width8; i += step8) {

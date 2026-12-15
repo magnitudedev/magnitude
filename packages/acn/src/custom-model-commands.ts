@@ -54,6 +54,7 @@ import {
   type ModelLocation,
   type ModelLocationError,
 } from "@magnitudedev/acn-protocol"
+import { formatContextArgument } from "@magnitudedev/utils"
 import {
   IcnCandidates,
   IcnDownloads,
@@ -531,6 +532,17 @@ export const CustomModelCommandsLive: Layer.Layer<
     return { candidates: yield* withPinnedDrafter(target.modelId, target, listed.candidates), entered: Option.none() }
   })
 
+  const invalidContextRungError = (rungs: readonly ContextCandidatesResponse["rungs"][number][]) => {
+    const options = rungs.map((rung) => formatContextArgument(rung.tokens))
+    return new LocalModelMutationFailed({
+      code: "invalid_context_rung",
+      message: options.length > 0
+        ? `Choose one of the available context sizes for this model: ${options.join(", ")}.`
+        : "Choose one of the available context sizes for this model.",
+      retryable: false,
+    })
+  }
+
   const listContextRungs = (target: ContextTarget): Effect.Effect<ContextCandidatesResponse, ModelCandidateError> =>
     Effect.gen(function* () {
       const label = target._tag === "Model" ? target.modelId : target.files[0]
@@ -879,11 +891,7 @@ export const CustomModelCommandsLive: Layer.Layer<
         const rungsResponse = yield* listContextRungs({ _tag: "Candidate", source, files: selected.files })
         const matched = rungsResponse.rungs.find((rung) => rung.tokens === requestedContext.tokens)
         if (matched === undefined) {
-          return yield* new LocalModelMutationFailed({
-            code: "invalid_context_rung",
-            message: "Choose one of the available context sizes for this model.",
-            retryable: false,
-          })
+          return yield* invalidContextRungError(rungsResponse.rungs)
         }
         if (!matched.fits && !force) {
           return yield* new ModelVersionNotRunnable({
@@ -966,11 +974,7 @@ export const CustomModelCommandsLive: Layer.Layer<
         const rungsResponse = yield* listContextRungs({ _tag: "Model", modelId })
         const matched = rungsResponse.rungs.find((rung) => rung.tokens === context.tokens)
         if (matched === undefined) {
-          return yield* new LocalModelMutationFailed({
-            code: "invalid_context_rung",
-            message: "Choose one of the available context sizes for this model.",
-            retryable: false,
-          })
+          return yield* invalidContextRungError(rungsResponse.rungs)
         }
         if (!matched.fits) {
           return yield* new LocalModelMutationFailed({
@@ -1066,11 +1070,7 @@ export const CustomModelCommandsLive: Layer.Layer<
           const rungsResponse = yield* listContextRungs({ _tag: "Model", modelId })
           const matched = rungsResponse.rungs.find((rung) => rung.tokens === requestedContext.tokens)
           if (matched === undefined) {
-            return yield* new LocalModelMutationFailed({
-              code: "invalid_context_rung",
-              message: "Choose one of the available context sizes for this model.",
-              retryable: false,
-            })
+            return yield* invalidContextRungError(rungsResponse.rungs)
           }
           if (!matched.fits) {
             return yield* new ModelVersionNotRunnable({

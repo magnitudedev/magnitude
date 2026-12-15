@@ -51,9 +51,9 @@ pub mod fixtures;
 mod domain_tests;
 
 pub use family::{
-    BankHolding, BankResize, BankResized, BankStep, ElasticBank, ExpertResidency, HostResidency,
-    NativeFamily,
-    ProgramFamily, ResizeTimes, RunningBegun, RunningPressure, TableResidency, OptionalComponent, TrafficHold, Trip,
+    BankHolding, BankResize, BankResized, BankStep, ElasticBank, ExpertResidency, GrowthMode,
+    HostResidency, NativeFamily, ProgramFamily, ResizeTimes, RunningBegun, RunningPressure,
+    TableResidency, OptionalComponent, TrafficHold, Trip,
 };
 pub use reader::{DeviceReader, LoadRoom, MachineReading, StatusReading};
 pub use in_flight::{
@@ -188,10 +188,17 @@ impl DomainError {
     /// Classify a [`seismic::TensorError`] into a typed [`DomainError`],
     /// preserving capacity refusals as [`Self::Capacity`] and device loss as
     /// [`Self::Device`] instead of erasing them to [`Self::Invariant`].
-    pub(crate) fn from_tensor(context: &str, error: seismic::TensorError) -> Self {
+    /// `split_host` distinguishes discrete GPUs with a separate host-staging
+    /// store (`true`) from unified-memory devices (`false`) where every
+    /// refusal belongs to [`ResourceKind::DeviceMemory`].
+    pub(crate) fn from_tensor_for(
+        context: &str,
+        error: seismic::TensorError,
+        split_host: bool,
+    ) -> Self {
         match error {
             seismic::TensorError::Execution(execution) => {
-                if let Some(capacity) = Self::execution_capacity_refusal(&execution, true, 0, 0) {
+                if let Some(capacity) = Self::execution_capacity_refusal(&execution, split_host, 0, 0) {
                     return Self::Capacity(capacity);
                 }
                 match execution {
@@ -203,6 +210,11 @@ impl DomainError {
             }
             other => Self::invariant(format!("{context}: {other}")),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_tensor(context: &str, error: seismic::TensorError) -> Self {
+        Self::from_tensor_for(context, error, true)
     }
 }
 
@@ -3266,7 +3278,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 (
                     PoolClass::Vision {
                         patch_rows: self
-                            .image_class(image.patches())
+                            .image_class(image.grid(), image.patches())
                             .map_err(DomainError::Input)?,
                     },
                     Vec::new(),
@@ -4032,7 +4044,9 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 other => DomainError::Device(DeviceError::Execution(format!("component import: {other}"))),
             },
             ResidencyError::Import(WeightImportError::Submit(SubmitError::Capacity(capacity))) => {
-                DomainError::Capacity(capacity.clone())
+                DomainError::Capacity(
+                    capacity.clone().normalize_resource(ledgers.has_separate_host()),
+                )
             }
             ResidencyError::Import(WeightImportError::Submit(SubmitError::Device(error)))
             | ResidencyError::Import(WeightImportError::Completion(error)) => {
@@ -4544,7 +4558,9 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         // returning freed physical blocks across BOTH `HistoryState` and
         // `RecurrentState` pools. `shrink_by_pool` releases empty slabs from
         // both pools at once on hybrid models, so returning only one pool would
-        // orphan the other pool's freed granules in `Holding::Pool`.
+        // orphan the other pool's freed granules in `Holding::Pool`. Uses
+        // `StateSlabsInner::protected_steps` so live requests' reserved and
+        // provisioning slabs are never unbacked during synchronous reclaim.
         let shrink_and_return_state_pools = |res: &AllocatedResources,
                                              target: &magnitude_state::StateStore,
                                              head: Option<&magnitude_state::StateStore>,
@@ -4557,14 +4573,17 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             let history_pool = target.pool().clone();
             let recurrent_pool = target.recurrent_pool().cloned();
             let changes = res.ledgers().changes().clone();
+            let (target_next, head_next) = {
+                let s = slabs.borrow();
+                (s.protected_steps(false), s.protected_steps(true))
+            };
             let returned = changes.change(|_| -> Result<u64, crate::memory::ledger::ReclaimError> {
-                let next = magnitude_state::NextSteps::default();
                 let mut rel = target
-                    .shrink_by_pool(&next)
+                    .shrink_by_pool(&target_next)
                     .map_err(|error| crate::memory::ledger::ReclaimError::Invariant(error.to_string()))?;
                 if let Some(head) = head {
                     let h = head
-                        .shrink_by_pool(&next)
+                        .shrink_by_pool(&head_next)
                         .map_err(|error| crate::memory::ledger::ReclaimError::Invariant(error.to_string()))?;
                     rel.history += h.history;
                     rel.recurrent += h.recurrent;
@@ -5030,5 +5049,36 @@ mod domain_error_tests {
             invariant.to_string().contains("a list grid's blocks"),
             "non-capacity error should preserve context: {invariant}"
         );
+    }
+
+    #[test]
+    fn unified_memory_normalizes_heap_reserve_submit_refusals_to_device_memory() {
+        let heap_reserve = seismic::ExecutionError::DeviceRefused {
+            required: 256 << 20,
+            reading: seismic::RefusalReading::HeapReserve {
+                heap: 0,
+                budget: 35 << 30,
+                usage: (35 << 30) - (512 << 20),
+                reserve: 512 << 20,
+            },
+        };
+        let crate::SubmitError::Capacity(cap) = crate::SubmitError::from_execution(heap_reserve.clone()) else {
+            panic!("expected capacity error");
+        };
+        assert_eq!(cap.resource, ResourceKind::HostStaging);
+        // Discrete GPU (`split_host = true`) preserves `HostStaging`.
+        assert_eq!(cap.clone().normalize_resource(true).resource, ResourceKind::HostStaging);
+        // Unified memory (`split_host = false`) normalizes to `DeviceMemory`
+        // so scheduler relief & prefill downscaling engage instead of reporting
+        // a phantom separate host-staging deficit.
+        let unified = cap.normalize_resource(false);
+        assert_eq!(unified.resource, ResourceKind::DeviceMemory);
+        assert_eq!(unified.lacks(), 256 << 20);
+
+        let tensor_err = seismic::TensorError::Execution(heap_reserve);
+        assert!(matches!(
+            DomainError::from_tensor_for("a list grid's blocks", tensor_err, false),
+            DomainError::Capacity(c) if c.resource == ResourceKind::DeviceMemory && c.lacks() == (256 << 20)
+        ));
     }
 }

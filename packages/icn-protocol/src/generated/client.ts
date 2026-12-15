@@ -82,10 +82,12 @@ export const makeIcnApiClient = (options: GeneratedClientOptions) =>
       system: {
         getHardware: makeHttpOperation(http, options, Operations.getHardwareOperation),
         getHardwareDevices: makeHttpOperation(http, options, Operations.getHardwareDevicesOperation),
+        getHardwareMemoryLimits: makeHttpOperation(http, options, Operations.getHardwareMemoryLimitsOperation),
         getModelIdleTimeout: makeHttpOperation(http, options, Operations.getModelIdleTimeoutOperation),
         getModelStore: makeHttpOperation(http, options, Operations.getModelStoreOperation),
         health: makeHttpOperation(http, options, Operations.healthOperation),
         setHardwareDevices: makeHttpOperation(http, options, Operations.setHardwareDevicesOperation),
+        setHardwareMemoryLimits: makeHttpOperation(http, options, Operations.setHardwareMemoryLimitsOperation),
         setModelIdleTimeout: makeHttpOperation(http, options, Operations.setModelIdleTimeoutOperation),
         setModelStore: makeHttpOperation(http, options, Operations.setModelStoreOperation),
         watchInferenceEvents: makeStreamOperation(http, options, Operations.watchInferenceEventsOperation),

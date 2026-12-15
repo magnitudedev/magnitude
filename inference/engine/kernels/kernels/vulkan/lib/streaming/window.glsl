@@ -59,7 +59,7 @@
             const uint tiles = uint(REPACK_ROW_GROUPS(D)) * uint(REPACK_GROUP(S)) / tile_columns; \
             const uint64_t packet_bytes = NAME##_plane_code_bytes(); \
             for (uint tile = gl_LocalInvocationIndex / REPACK_TILE_ROWS; tile < tiles; \
-                 tile += gl_WorkGroupSize.x / REPACK_TILE_ROWS) { \
+                 tile += uint(SEISMIC_CONST_WINDOW_THREADS) / REPACK_TILE_ROWS) { \
                 const uint column0 = tile * tile_columns; \
                 const uint64_t index = uint64_t(column0 / uint(REPACK_GROUP(S))); \
                 const uint64_t packet = REPACK_PLANAR(S) \
@@ -81,7 +81,7 @@
         return ELEMENT_BYTES(ELEMENT_OF(S)); \
     } \
     uint NAME##_span() { \
-        return streaming_dense_span(NAME##_element(), gl_WorkGroupSize.x, uint(SEISMIC_CONST_WINDOW_BYTES)); \
+        return streaming_dense_span(NAME##_element(), uint(SEISMIC_CONST_WINDOW_THREADS), uint(SEISMIC_CONST_WINDOW_BYTES)); \
     } \
     uint64_t NAME##_items() { \
         return uint64_t(streaming_dense_items(uint(N) * uint(K), NAME##_element(), NAME##_span())); \
@@ -94,8 +94,8 @@
         const uint count = min(in_span, uint(N) * uint(K) - first); \
         /* A thread's row and column step with its element: two divides an item. */ \
         uint row = (first + gl_LocalInvocationIndex) / uint(K), column = (first + gl_LocalInvocationIndex) % uint(K); \
-        const uint row_step = gl_WorkGroupSize.x / uint(K), column_step = gl_WorkGroupSize.x % uint(K); \
-        for (uint e = gl_LocalInvocationIndex; e < count; e += gl_WorkGroupSize.x) { \
+        const uint row_step = uint(SEISMIC_CONST_WINDOW_THREADS) / uint(K), column_step = uint(SEISMIC_CONST_WINDOW_THREADS) % uint(K); \
+        for (uint e = gl_LocalInvocationIndex; e < count; e += uint(SEISMIC_CONST_WINDOW_THREADS)) { \
             const uint64_t n = uint64_t(row), k = uint64_t(column); \
             const uint64_t src_at = record + (n * REPACK_STRIDE_1(SRC) + k * REPACK_STRIDE_2(SRC)) * uint64_t(NAME##_element()); \
             const uint src_bits = ELEMENT_OF(S) == ELEMENT_F32 \

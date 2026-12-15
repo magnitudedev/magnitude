@@ -92,7 +92,7 @@ native routed_land for cuda from "cuda/routed_land.cu":
         shared_bytes (min(V, 1) * max(packed(UG), max(packed(UU), packed(UD))) * MIRROR_BYTES)
 
 native routed_select_streamed for cuda from "cuda/routed_select_streamed.cu":
-    static (H, E, K, ES, TM)
+    static (H, E, K, ES, MB, TM)
     where H % 32 == 0 and E <= 1024 and K <= E and K <= 32
     project dense single (router) rows rms ordered (router)
     scratch logits bytes (M * E * 4)

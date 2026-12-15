@@ -1656,24 +1656,29 @@ pub(super) fn qualify_general_routed(
         let mut routes = zeros(Element::i32(), &[rows, k])?;
         let mut weights = zeros(Element::f32(), &[rows, k])?;
         let normalized = match &kernels.select {
-            GeneralRoutedSelectKernel::Select(select) => select
-                .call(charges, routed_select::Args {
-                    residual: &residual,
-                    norm: &norm,
-                    router_norm: &router_norm,
-                    router: &router,
-                    bias: &bias,
-                    expert_scale: &unit_scale(charges, select, "ES", "routed_select", &label)?,
-                    routes: &mut routes,
-                    weights: &mut weights,
-                    epsilon: 1.0e-5,
-                    score: shape.score,
-                    normalization: shape.normalization,
-                    normalization_epsilon: f32::from_bits(shape.normalization_epsilon),
-                    scale: f32::from_bits(shape.scale),
-                })
-                .map_err(failed!("routed_select"))?
-                .value,
+            GeneralRoutedSelectKernel::Select(select) => {
+                let mb = u64::from(shape.media_bias);
+                select
+                    .call(charges, routed_select::Args {
+                        residual: &residual,
+                        norm: &norm,
+                        router_norm: &router_norm,
+                        router: &router,
+                        bias: &bias,
+                        media_bias: &zeros(Element::f32(), &[mb * e])?,
+                        media_mask: &zeros(Element::i32(), &[mb * rows])?,
+                        expert_scale: &unit_scale(charges, select, "ES", "routed_select", &label)?,
+                        routes: &mut routes,
+                        weights: &mut weights,
+                        epsilon: 1.0e-5,
+                        score: shape.score,
+                        normalization: shape.normalization,
+                        normalization_epsilon: f32::from_bits(shape.normalization_epsilon),
+                        scale: f32::from_bits(shape.scale),
+                    })
+                    .map_err(failed!("routed_select"))?
+                    .value
+            }
             GeneralRoutedSelectKernel::PlainRoute(route) => route
                 .call(charges, routed_route::Args {
                     residual: &residual,
@@ -1912,6 +1917,8 @@ pub(super) fn qualify_general_routed(
                             experts: &block_experts,
                             used: &used,
                             norm: &expert_norm_w,
+                            map,
+                            step,
                             epsilon: 1.0e-5,
                             result: &mut normed,
                         })
@@ -2623,6 +2630,7 @@ mod tests {
             ("RHT", 0),
             ("SN", 1),
             ("IN", 0),
+            ("MB", 0),
         ];
 
         // General routed up-only with `routed_up` in GATHERED=1 form.
@@ -2642,6 +2650,7 @@ mod tests {
                 normalization_epsilon: 0,
                 scale: 1.0_f32.to_bits(),
                 bias: false,
+                media_bias: false,
                 expert_scale: false,
                 router_norm: false,
                 shared_output_norm_epsilon: None,
@@ -2798,6 +2807,7 @@ mod tests {
             ("CD", 1),
             ("SN", 1),
             ("IN", 0),
+            ("MB", 0),
         ];
         let binding = crate::GeneralRoutedBinding {
             shape: GeneralRoutedShape {
@@ -2815,6 +2825,7 @@ mod tests {
                 normalization_epsilon: 507_307_272,
                 scale: 1_075_838_976,
                 bias: true,
+                media_bias: false,
                 expert_scale: false,
                 router_norm: false,
                 shared_output_norm_epsilon: None,

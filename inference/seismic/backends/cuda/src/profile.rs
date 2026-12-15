@@ -308,16 +308,9 @@ fn admit_device_with(
         }
         other => TargetError::DeviceUnavailable(other.to_string()),
     })?;
-    let required_driver = formation.minimum_driver_api();
-    if driver_api < required_driver {
-        return Err(TargetError::UnsupportedDriver(format!(
-            "{name}: driver API {driver_api} is below {required_driver}: \
-             forward-compatible PTX from NVRTC {}.{} for sm_{} requires a CUDA {required_driver} driver",
-            formation.release.0,
-            formation.release.1,
-            compute_capability.architecture(),
-        )));
-    }
+    formation
+        .check_driver_api(driver_api)
+        .map_err(|reason| TargetError::UnsupportedDriver(format!("{name}: {reason}")))?;
     graph_support().map_err(|error| match error {
         crate::graph_cost::GraphSupportError::MissingSymbol(symbol) => {
             TargetError::UnsupportedDriver(format!(
@@ -2858,9 +2851,48 @@ mod floor_tests {
         .unwrap_err();
         let expected_floor = format!("{major}.9");
         assert!(
-            matches!(&old_driver_err, TargetError::UnsupportedDriver(reason) if reason.contains(&expected_floor) && reason.contains("sm_110")),
+            matches!(
+                &old_driver_err,
+                TargetError::UnsupportedDriver(reason)
+                    if reason.contains(&expected_floor)
+                        && reason.contains("sm_110")
+                        && reason.contains("forward-compatible PTX")
+            ),
             "unexpected error: {old_driver_err:?}"
         );
+
+        // NVRTC 13.5 direct CUBIN loaded via SEISMIC_NVRTC_DIRECTORY is
+        // admitted on a CUDA 13.0+ driver and rejected with a CUBIN-specific
+        // message on a CUDA 12.x driver (not "forward-compatible PTX").
+        let nvrtc_13_5 = [75, 80, 86, 87, 89, 90, 100, 103, 110, 120, 121];
+        admit_device_with(
+            "RTX 5080",
+            ComputeCapability { major: 12, minor: 0 },
+            DriverApiVersion(13_000),
+            || formation_for(120, (13, 5), &nvrtc_13_5),
+            || Ok(()),
+        )
+        .expect("NVRTC 13.5 CUBIN passes admission on a CUDA 13.0 driver");
+        if DriverApiVersion::MINIMUM < DriverApiVersion(13_000) {
+            let cubin_driver_err = admit_device_with(
+                "RTX 5080",
+                ComputeCapability { major: 12, minor: 0 },
+                DriverApiVersion(12_090),
+                || formation_for(120, (13, 5), &nvrtc_13_5),
+                || panic!("driver below NVRTC 13 CUBIN floor must not run graph probe"),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(
+                    &cubin_driver_err,
+                    TargetError::UnsupportedDriver(reason)
+                        if reason.contains("13.0")
+                            && reason.contains("CUBIN")
+                            && !reason.contains("forward-compatible PTX")
+                ),
+                "unexpected error: {cubin_driver_err:?}"
+            );
+        }
 
         // Missing NVRTC is rejected at discovery time before running the graph probe.
         let missing_err = admit_device_with(

@@ -1044,7 +1044,7 @@ fn load_failure<S: StoredRecords>(
         LoadError::Unsupported(_) => "unsupported_model",
         LoadError::Device(_) => "device_unavailable",
         LoadError::MemoryObservationUnavailable { .. } => "memory_observation_unavailable",
-        LoadError::DeviceLost { .. } => "device_lost",
+        LoadError::DeviceLost { .. } => super::DEVICE_LOST_FAILURE_CODE,
         LoadError::WorkerLost { .. } => "worker_exited",
         LoadError::Configuration { .. } => "invalid_model_configuration",
         LoadError::PricesPending { .. } => {

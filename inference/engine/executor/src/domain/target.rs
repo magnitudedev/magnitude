@@ -296,9 +296,11 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 self.restore_advances(requests, advances);
                 abort(self, priming, front);
                 return Err(match error {
-                    crate::SubmitError::Capacity(capacity) => {
-                        Unsubmitted::Refused(DomainError::Capacity(capacity))
-                    }
+                    crate::SubmitError::Capacity(capacity) => Unsubmitted::Refused(
+                        DomainError::Capacity(
+                            capacity.normalize_resource(self.resources.ledgers().has_separate_host()),
+                        ),
+                    ),
                     other => Unsubmitted::Failed(other.into()),
                 });
             }
@@ -825,11 +827,15 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         &self,
         operations: &[Operation],
         ahead: &[Operation],
-    ) -> Result<Vec<Vec<u64>>, String> {
+    ) -> Result<Vec<Vec<Option<u64>>>, String> {
         let context = crate::operators::row_rule_context(&self.definition.decoder);
         if context == 0 {
             return Ok(vec![Vec::new(); operations.len()]);
         }
+        let blocking = self.definition.vision.is_some()
+            && crate::operators::row_rules(&self.definition.decoder)
+                .into_iter()
+                .any(|(_, hash)| hash.media == magnitude_family_contracts::NGramMedia::Blocking);
         operations
             .iter()
             .map(|operation| {
@@ -850,21 +856,26 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                     })
                     .collect::<Result<Vec<_>, _>>()?;
                 let mut end = ahead.first().map_or(*position, |(start, _)| *start);
-                let mut tokens = self.preceding_tokens(*request, end, context)?.to_vec();
+                let mut tokens = self.preceding_ngram_tokens(*request, end, context, blocking)?;
+                let spans = self.requests.get(request).map(|e| e.input.layout().spans()).unwrap_or(&[]);
                 for (at, fed) in ahead {
                     if at != end {
                         return Err("a chain's launches do not follow each other".into());
                     }
-                    tokens.extend_from_slice(fed);
+                    tokens.extend(fed.iter().enumerate().map(|(offset, token)| {
+                        let pos = at + offset;
+                        if blocking && spans.iter().any(|span| span.start <= pos && pos < span.end) {
+                            None
+                        } else {
+                            Some(u64::from(token.0))
+                        }
+                    }));
                     end += fed.len();
                 }
                 if end != *position {
                     return Err("a chained launch does not follow the launches before it".into());
                 }
-                Ok(tokens[tokens.len().saturating_sub(context)..]
-                    .iter()
-                    .map(|token| u64::from(token.0))
-                    .collect())
+                Ok(tokens[tokens.len().saturating_sub(context)..].to_vec())
             })
             .collect()
     }

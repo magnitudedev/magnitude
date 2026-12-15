@@ -83,7 +83,10 @@ fn recorded_setup(
         wired: None,
         harm: Some(seismic::Harm { machine: 0, own: 0 }),
         pressure: Some(seismic::PressureLevel::Normal),
+        psi_stall_us: None,
         lag: seismic::Lag { release: at_once, growth: at_once },
+        user_reserve: 0,
+        user_cap: None,
     };
     let status = seismic::Status {
         sample: seismic::Sample {
@@ -92,6 +95,7 @@ fn recorded_setup(
             volumes: Vec::new(),
             executors: topology.executors().iter().map(|executor| executor.id()).collect(),
             grants: Vec::new(),
+            memory_limits: seismic::MemoryLimits::default(),
         },
         runtime: Default::default(),
     };

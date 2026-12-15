@@ -5,6 +5,8 @@ import {
   DirectoryListing,
   GpuDevicesChange,
   GpuDevicesSettings,
+  MemoryLimitsChange,
+  MemoryLimitsSettings,
   ModelIdleTimeoutChange,
   ModelIdleTimeoutSettings,
   ModelStorageChange,
@@ -100,6 +102,19 @@ const SetModelIdleTimeout = Rpc.make("SetModelIdleTimeout", {
   error: ServerSettingsFailed,
 }).pipe(atMostOnce)
 
+const GetMemoryLimits = Rpc.make("GetMemoryLimits", {
+  payload: Schema.Struct({}),
+  success: MemoryLimitsSettings,
+  error: ServerSettingsFailed,
+}).pipe(replaySafe)
+
+/** Updates RAM and VRAM memory limits on the inference host without restarting the service. */
+const SetMemoryLimits = Rpc.make("SetMemoryLimits", {
+  payload: MemoryLimitsChange,
+  success: MemoryLimitsSettings,
+  error: ServerSettingsFailed,
+}).pipe(atMostOnce)
+
 export const Configuration = {
   getModelStorage: GetModelStorage,
   setModelStorage: SetModelStorage,
@@ -107,6 +122,8 @@ export const Configuration = {
   setModelIdleTimeout: SetModelIdleTimeout,
   getGpuDevices: GetGpuDevices,
   setGpuDevices: SetGpuDevices,
+  getMemoryLimits: GetMemoryLimits,
+  setMemoryLimits: SetMemoryLimits,
   browseDirectories: BrowseDirectories,
   getNetworkAccess: GetNetworkAccess,
   setNetworkAccess: SetNetworkAccess,

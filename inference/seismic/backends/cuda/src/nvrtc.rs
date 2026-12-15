@@ -51,12 +51,23 @@ pub const BUNDLED_MAJOR: u32 = 12;
 /// engine development setting, not part of the installed runtime contract.
 pub const DIRECTORY_SETTING: &str = "SEISMIC_NVRTC_DIRECTORY";
 
-#[cfg(all(target_os = "windows", target_arch = "aarch64"))]
-const LIBRARY: &str = "nvrtc64_130_0.dll";
-#[cfg(all(target_os = "windows", not(target_arch = "aarch64")))]
-const LIBRARY: &str = "nvrtc64_120_0.dll";
-#[cfg(not(target_os = "windows"))]
-const LIBRARY: &str = "libnvrtc.so.12";
+/// The NVRTC major versions accepted when [`DIRECTORY_SETTING`] overrides the
+/// installation's runtime directory. [`BUNDLED_MAJOR`] is tried first so a
+/// directory carrying both majors keeps the bundled ABI.
+const OVERRIDE_MAJORS: &[u32] = match BUNDLED_MAJOR {
+    12 => &[12, 13],
+    13 => &[13],
+    _ => unreachable!(),
+};
+
+/// The NVRTC shared library file name for CUDA `major`.
+fn library_name(major: u32) -> String {
+    if cfg!(target_os = "windows") {
+        format!("nvrtc64_{major}0_0.dll")
+    } else {
+        format!("libnvrtc.so.{major}")
+    }
+}
 
 /// The builtins library NVRTC `major.minor` opens by name.
 fn builtins_library(major: u32, minor: u32) -> String {
@@ -108,19 +119,31 @@ static NVRTC: OnceLock<Result<Arc<Nvrtc>, ToolchainUnavailable>> = OnceLock::new
 /// The installation directory, beside `bin/`, that holds NVRTC.
 const RUNTIME_DIRECTORY: &str = "runtime";
 
-/// The one directory NVRTC is loaded from.
-fn directory() -> Result<PathBuf, ToolchainUnavailable> {
-    resolve_directory(std::env::var_os(DIRECTORY_SETTING), std::env::current_exe)
+/// Where NVRTC is loaded from and which CUDA major versions that source
+/// permits.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct NvrtcSource {
+    directory: PathBuf,
+    allowed_majors: &'static [u32],
 }
 
-/// The development setting when present, otherwise the runtime directory of
-/// the installation whose `bin/` holds `executable`.
-fn resolve_directory(
+/// The one directory and major-version policy NVRTC is loaded from.
+fn source() -> Result<NvrtcSource, ToolchainUnavailable> {
+    resolve_source(std::env::var_os(DIRECTORY_SETTING), std::env::current_exe)
+}
+
+/// The development setting when present (accepting [`OVERRIDE_MAJORS`]),
+/// otherwise the runtime directory of the installation whose `bin/` holds
+/// `executable` (strictly requiring [`BUNDLED_MAJOR`]).
+fn resolve_source(
     setting: Option<std::ffi::OsString>,
     executable: impl FnOnce() -> std::io::Result<PathBuf>,
-) -> Result<PathBuf, ToolchainUnavailable> {
+) -> Result<NvrtcSource, ToolchainUnavailable> {
     if let Some(directory) = setting {
-        return Ok(PathBuf::from(directory));
+        return Ok(NvrtcSource {
+            directory: PathBuf::from(directory),
+            allowed_majors: OVERRIDE_MAJORS,
+        });
     }
     let executable = executable().map_err(|error| ToolchainUnavailable::Unlocated {
         reason: format!("the executable path is unavailable: {error}"),
@@ -134,7 +157,58 @@ fn resolve_directory(
                 executable.display()
             ),
         })?;
-    Ok(root.join(RUNTIME_DIRECTORY))
+    Ok(NvrtcSource {
+        directory: root.join(RUNTIME_DIRECTORY),
+        allowed_majors: &[BUNDLED_MAJOR],
+    })
+}
+
+/// Find the first NVRTC shared library present in `directory` among
+/// `allowed_majors`, returning `(major, library_file_name)`.
+fn select_library(
+    directory: &Path,
+    allowed_majors: &[u32],
+) -> Result<(u32, String), ToolchainUnavailable> {
+    for &major in allowed_majors {
+        let name = library_name(major);
+        if directory.join(&name).is_file() {
+            return Ok((major, name));
+        }
+    }
+    let expected = allowed_majors
+        .iter()
+        .map(|&major| library_name(major))
+        .collect::<Vec<_>>()
+        .join(" or ");
+    Err(ToolchainUnavailable::Missing {
+        library: expected,
+        directory: directory.to_path_buf(),
+    })
+}
+
+fn validate_release(
+    expected_major: u32,
+    library: &str,
+    path: &Path,
+    major: c_int,
+    minor: c_int,
+) -> Result<(u32, u32), ToolchainUnavailable> {
+    let (Ok(major), Ok(minor)) = (u32::try_from(major), u32::try_from(minor)) else {
+        return Err(ToolchainUnavailable::Unusable {
+            library: library.to_owned(),
+            path: path.to_path_buf(),
+            reason: format!("nvrtcVersion returned negative release {major}.{minor}"),
+        });
+    };
+    if major != expected_major {
+        return Err(ToolchainUnavailable::IncompatibleVersion {
+            library: library.to_owned(),
+            path: path.to_path_buf(),
+            found: format!("{major}.{minor}"),
+            required: format!("{expected_major}.x"),
+        });
+    }
+    Ok((major, minor))
 }
 
 fn open(directory: &Path, library: &str) -> Result<(PathBuf, Library), ToolchainUnavailable> {
@@ -155,13 +229,15 @@ fn open(directory: &Path, library: &str) -> Result<(PathBuf, Library), Toolchain
     Ok((path, loaded))
 }
 
-fn load_from(directory: &Path) -> Result<Nvrtc, ToolchainUnavailable> {
-    let (path, library) = open(directory, LIBRARY)?;
+fn load_from(source: &NvrtcSource) -> Result<Nvrtc, ToolchainUnavailable> {
+    let (expected_major, library_file) =
+        select_library(&source.directory, source.allowed_majors)?;
+    let (path, library) = open(&source.directory, &library_file)?;
     macro_rules! symbol {
         ($name:literal) => {
             *unsafe { library.get(concat!($name, "\0").as_bytes()) }.map_err(|error| {
                 ToolchainUnavailable::Unusable {
-                    library: LIBRARY.to_owned(),
+                    library: library_file.clone(),
                     path: path.clone(),
                     reason: format!("{}: {error}", $name),
                 }
@@ -173,21 +249,13 @@ fn load_from(directory: &Path) -> Result<Nvrtc, ToolchainUnavailable> {
     let (mut major, mut minor) = (0, 0);
     if unsafe { version(&mut major, &mut minor) } != 0 {
         return Err(ToolchainUnavailable::Unusable {
-            library: LIBRARY.to_owned(),
+            library: library_file,
             path,
             reason: "nvrtcVersion failed".into(),
         });
     }
-    let release = (major as u32, minor as u32);
-    if release.0 != BUNDLED_MAJOR {
-        return Err(ToolchainUnavailable::IncompatibleVersion {
-            library: LIBRARY.to_owned(),
-            path,
-            found: format!("{}.{}", release.0, release.1),
-            required: format!("{BUNDLED_MAJOR}.x"),
-        });
-    }
-    let (_, builtins) = open(directory, &builtins_library(release.0, release.1))?;
+    let release = validate_release(expected_major, &library_file, &path, major, minor)?;
+    let (_, builtins) = open(&source.directory, &builtins_library(release.0, release.1))?;
     Ok(Nvrtc {
         error_string: symbol!("nvrtcGetErrorString"),
         create: symbol!("nvrtcCreateProgram"),
@@ -212,7 +280,7 @@ fn load_from(directory: &Path) -> Result<Nvrtc, ToolchainUnavailable> {
 impl Nvrtc {
     fn get() -> Result<Arc<Self>, ToolchainUnavailable> {
         NVRTC
-            .get_or_init(|| load_from(&directory()?).map(Arc::new))
+            .get_or_init(|| load_from(&source()?).map(Arc::new))
             .clone()
     }
 
@@ -385,6 +453,26 @@ impl Formation {
                 crate::DriverApiVersion(self.release.0 * 1000 + self.release.1 * 10)
             }
         }
+    }
+
+    /// Check that `driver_api` meets [`Self::minimum_driver_api`], returning a
+    /// human-readable explanation if the driver is too old for this formation.
+    pub fn check_driver_api(&self, driver_api: crate::DriverApiVersion) -> Result<(), String> {
+        let required = self.minimum_driver_api();
+        if driver_api >= required {
+            return Ok(());
+        }
+        let output = match self.target {
+            FormationTarget::Cubin { .. } => "CUBIN",
+            FormationTarget::Ptx { .. } => "forward-compatible PTX",
+        };
+        Err(format!(
+            "driver API {driver_api} is below {required}: \
+             {output} from NVRTC {}.{} for sm_{} requires a CUDA {required} driver",
+            self.release.0,
+            self.release.1,
+            self.target.device_architecture(),
+        ))
     }
 
     /// Whether this formation enables `sm_12xa` FP4 MMA instructions.
@@ -897,24 +985,33 @@ mod tests {
         #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
         {
             assert_eq!(BUNDLED_MAJOR, 13);
-            assert_eq!(LIBRARY, "nvrtc64_130_0.dll");
+            assert_eq!(OVERRIDE_MAJORS, &[13]);
+            assert_eq!(library_name(BUNDLED_MAJOR), "nvrtc64_130_0.dll");
         }
         #[cfg(all(target_os = "windows", not(target_arch = "aarch64")))]
         {
             assert_eq!(BUNDLED_MAJOR, 12);
-            assert_eq!(LIBRARY, "nvrtc64_120_0.dll");
+            assert_eq!(OVERRIDE_MAJORS, &[12, 13]);
+            assert_eq!(library_name(BUNDLED_MAJOR), "nvrtc64_120_0.dll");
         }
         #[cfg(not(target_os = "windows"))]
         {
             assert_eq!(BUNDLED_MAJOR, 12);
-            assert_eq!(LIBRARY, "libnvrtc.so.12");
+            assert_eq!(OVERRIDE_MAJORS, &[12, 13]);
+            assert_eq!(library_name(BUNDLED_MAJOR), "libnvrtc.so.12");
         }
 
         if cfg!(target_os = "windows") {
+            assert_eq!(library_name(12), "nvrtc64_120_0.dll");
+            assert_eq!(library_name(13), "nvrtc64_130_0.dll");
             assert_eq!(builtins_library(12, 9), "nvrtc-builtins64_129.dll");
+            assert_eq!(builtins_library(13, 0), "nvrtc-builtins64_130.dll");
             assert_eq!(builtins_library(13, 5), "nvrtc-builtins64_135.dll");
         } else {
+            assert_eq!(library_name(12), "libnvrtc.so.12");
+            assert_eq!(library_name(13), "libnvrtc.so.13");
             assert_eq!(builtins_library(12, 9), "libnvrtc-builtins.so.12.9");
+            assert_eq!(builtins_library(13, 0), "libnvrtc-builtins.so.13.0");
             assert_eq!(builtins_library(13, 5), "libnvrtc-builtins.so.13.5");
         }
     }
@@ -931,7 +1028,10 @@ mod tests {
         }
         let (major, minor) =
             release().expect("NVRTC loads from the directory named by SEISMIC_NVRTC_DIRECTORY");
-        assert_eq!(major, BUNDLED_MAJOR);
+        assert!(
+            OVERRIDE_MAJORS.contains(&major),
+            "unexpected NVRTC major {major} (expected one of {OVERRIDE_MAJORS:?})"
+        );
         let supported = supported_architectures().expect("NVRTC reports supported architectures");
         assert!(!supported.is_empty());
 
@@ -1031,26 +1131,38 @@ mod tests {
     #[test]
     fn an_installed_executable_loads_nvrtc_from_the_runtime_directory_beside_bin() {
         let root = installation_root();
-        let resolved = resolve_directory(None, || Ok(root.join("bin").join("magnitude-inference")))
+        let resolved = resolve_source(None, || Ok(root.join("bin").join("magnitude-inference")))
             .expect("an installed executable locates its runtime directory");
-        assert_eq!(resolved, root.join("runtime"));
+        assert_eq!(
+            resolved,
+            NvrtcSource {
+                directory: root.join("runtime"),
+                allowed_majors: &[BUNDLED_MAJOR],
+            }
+        );
     }
 
     #[test]
     fn the_development_setting_replaces_the_installation_runtime_directory() {
-        let toolkit = std::env::temp_dir().join("cuda-12.9").join("lib64");
-        let resolved = resolve_directory(Some(toolkit.clone().into_os_string()), || {
+        let toolkit = std::env::temp_dir().join("cuda-13.5").join("lib64");
+        let resolved = resolve_source(Some(toolkit.clone().into_os_string()), || {
             panic!("the executable is not consulted when the setting is present")
         })
         .expect("the setting names the directory");
-        assert_eq!(resolved, toolkit);
+        assert_eq!(
+            resolved,
+            NvrtcSource {
+                directory: toolkit,
+                allowed_majors: OVERRIDE_MAJORS,
+            }
+        );
     }
 
     #[test]
     fn an_executable_outside_a_bin_directory_is_typed_unlocated() {
         let root = installation_root();
         let top = root.ancestors().last().expect("a filesystem root").to_path_buf();
-        match resolve_directory(None, || Ok(top.join("magnitude-inference"))) {
+        match resolve_source(None, || Ok(top.join("magnitude-inference"))) {
             Err(ToolchainUnavailable::Unlocated { .. }) => {}
             other => panic!("expected an unlocated toolchain, got {other:?}"),
         }
@@ -1058,7 +1170,7 @@ mod tests {
 
     #[test]
     fn an_unavailable_executable_path_is_typed_unlocated() {
-        match resolve_directory(None, || Err(std::io::Error::other("no /proc"))) {
+        match resolve_source(None, || Err(std::io::Error::other("no /proc"))) {
             Err(ToolchainUnavailable::Unlocated { reason }) => assert!(reason.contains("no /proc")),
             other => panic!("expected an unlocated toolchain, got {other:?}"),
         }
@@ -1066,18 +1178,135 @@ mod tests {
 
     #[test]
     fn a_directory_without_nvrtc_is_typed_missing() {
-        let directory = std::env::temp_dir().join("seismic-nvrtc-absent");
+        let directory = std::env::temp_dir().join(format!(
+            "seismic-nvrtc-absent-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&directory);
         std::fs::create_dir_all(&directory).expect("scratch directory");
-        match load_from(&directory) {
+
+        let installed = NvrtcSource {
+            directory: directory.clone(),
+            allowed_majors: &[BUNDLED_MAJOR],
+        };
+        match load_from(&installed) {
             Err(ToolchainUnavailable::Missing {
                 library,
                 directory: reported,
             }) => {
-                assert_eq!(library, LIBRARY);
+                assert_eq!(library, library_name(BUNDLED_MAJOR));
                 assert_eq!(reported, directory);
             }
             other => panic!("expected a missing library, got {:?}", other.err()),
         }
+
+        let overridden = NvrtcSource {
+            directory: directory.clone(),
+            allowed_majors: OVERRIDE_MAJORS,
+        };
+        let expected_override = OVERRIDE_MAJORS
+            .iter()
+            .map(|&major| library_name(major))
+            .collect::<Vec<_>>()
+            .join(" or ");
+        match load_from(&overridden) {
+            Err(ToolchainUnavailable::Missing {
+                library,
+                directory: reported,
+            }) => {
+                assert_eq!(library, expected_override);
+                assert_eq!(reported, directory);
+            }
+            other => panic!("expected a missing library, got {:?}", other.err()),
+        }
+
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn select_library_probes_allowed_majors_in_order() {
+        let base = std::env::temp_dir().join(format!(
+            "seismic-nvrtc-probe-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+
+        let only_12 = base.join("cuda-12");
+        let only_13 = base.join("cuda-13");
+        let both = base.join("cuda-both");
+        for dir in [&only_12, &only_13, &both] {
+            std::fs::create_dir_all(dir).expect("probe directory");
+        }
+        std::fs::write(only_12.join(library_name(12)), b"").expect("stub 12");
+        std::fs::write(only_13.join(library_name(13)), b"").expect("stub 13");
+        std::fs::write(both.join(library_name(12)), b"").expect("stub both 12");
+        std::fs::write(both.join(library_name(13)), b"").expect("stub both 13");
+
+        // Override policy [12, 13] accepts CUDA 12, accepts CUDA 13, and prefers 12 when both exist.
+        assert_eq!(
+            select_library(&only_12, &[12, 13]),
+            Ok((12, library_name(12)))
+        );
+        assert_eq!(
+            select_library(&only_13, &[12, 13]),
+            Ok((13, library_name(13)))
+        );
+        assert_eq!(
+            select_library(&both, &[12, 13]),
+            Ok((12, library_name(12)))
+        );
+
+        // Strict bundled policy rejects the other major as Missing.
+        assert_eq!(
+            select_library(&only_13, &[12]),
+            Err(ToolchainUnavailable::Missing {
+                library: library_name(12),
+                directory: only_13.clone(),
+            })
+        );
+        assert_eq!(
+            select_library(&only_12, &[13]),
+            Err(ToolchainUnavailable::Missing {
+                library: library_name(13),
+                directory: only_12.clone(),
+            })
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn validate_release_checks_loaded_major_against_expected() {
+        let lib12 = library_name(12);
+        let lib13 = library_name(13);
+        let path12 = PathBuf::from(&lib12);
+        let path13 = PathBuf::from(&lib13);
+
+        assert_eq!(validate_release(12, &lib12, &path12, 12, 9), Ok((12, 9)));
+        assert_eq!(validate_release(13, &lib13, &path13, 13, 5), Ok((13, 5)));
+
+        assert_eq!(
+            validate_release(12, &lib12, &path12, 13, 5),
+            Err(ToolchainUnavailable::IncompatibleVersion {
+                library: lib12.clone(),
+                path: path12.clone(),
+                found: "13.5".into(),
+                required: "12.x".into(),
+            })
+        );
+        assert_eq!(
+            validate_release(13, &lib13, &path13, 14, 0),
+            Err(ToolchainUnavailable::IncompatibleVersion {
+                library: lib13.clone(),
+                path: path13.clone(),
+                found: "14.0".into(),
+                required: "13.x".into(),
+            })
+        );
+        assert!(matches!(
+            validate_release(13, &lib13, &path13, -1, 0),
+            Err(ToolchainUnavailable::Unusable { .. })
+        ));
     }
 
     /// When the resolved directory holds NVRTC and its builtins (the
@@ -1088,13 +1317,21 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn formation_binds_the_builtins_of_the_resolved_directory() {
-        let directory = directory().expect("the NVRTC directory resolves");
-        if !directory.join(LIBRARY).is_file() {
-            eprintln!("{} holds no {LIBRARY}; nothing to verify", directory.display());
+        let resolved = source().expect("the NVRTC source resolves");
+        if select_library(&resolved.directory, resolved.allowed_majors).is_err() {
+            eprintln!(
+                "{} holds no supported NVRTC library ({:?}); nothing to verify",
+                resolved.directory.display(),
+                resolved.allowed_majors
+            );
             return;
         }
-        let directory = std::fs::canonicalize(directory).expect("directory");
-        let nvrtc = load_from(&directory).expect("NVRTC loads from the named directory");
+        let directory = std::fs::canonicalize(&resolved.directory).expect("directory");
+        let nvrtc = load_from(&NvrtcSource {
+            directory: directory.clone(),
+            allowed_majors: resolved.allowed_majors,
+        })
+        .expect("NVRTC loads from the named directory");
         let architecture = *nvrtc
             .supported_architectures()
             .expect("architectures")

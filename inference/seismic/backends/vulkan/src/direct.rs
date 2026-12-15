@@ -686,17 +686,12 @@ impl Stamps {
     }
 
     /// The device seconds from mark `from` to mark `to`, once the queue has
-    /// passed both (waited for here).
+    /// passed both.
     pub fn seconds(&self, from: usize, to: usize) -> Result<f64, ExecutionError> {
-        let mut values = vec![0u64; self.marks as usize];
-        self.device.inner.vk("vkGetQueryPoolResults", |device| unsafe {
-            device.get_query_pool_results(
-                self.pool,
-                0,
-                &mut values,
-                vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
-            )
-        })?;
+        let values = self
+            .device
+            .inner
+            .query_timestamps_after_completion(self.pool, 0, self.marks)?;
         let limits = self.device.info().limits;
         let ticks = values[to].wrapping_sub(values[from]) & mask(limits.timestamp_valid_bits);
         Ok(ticks as f64 * limits.timestamp_period / 1e9)
@@ -1327,10 +1322,13 @@ impl<T: Timing> DirectBatch<T> {
                     vk::AccessFlags2::TRANSFER_READ | vk::AccessFlags2::TRANSFER_WRITE,
                 );
             }
+            let mut tracker = crate::transfer::TransferBarrierTracker::new();
             for (source, destination, region) in &copies {
+                tracker.before_copy(raw, self.command, *source, *destination, *region);
                 raw.cmd_copy_buffer(self.command, *source, *destination, std::slice::from_ref(region));
             }
             for (buffer, offset, bytes) in &words {
+                tracker.before_signal(raw, self.command, *buffer, *offset, bytes.len() as u64);
                 cmd_update_buffer(raw, self.command, *buffer, *offset, bytes);
             }
             // The copies' and words' writes to what follows: this batch's
@@ -1698,18 +1696,9 @@ impl<T: HasTimestamps> DirectSubmission<T> {
         self.finish()?;
         let pool = T::pool(&self.stamps);
         let first = T::first_query(&self.stamps);
-        let mut values = vec![0u64; count as usize];
         self.device
             .inner
-            .vk("vkGetQueryPoolResults", |raw| unsafe {
-                raw.get_query_pool_results(
-                    pool,
-                    first,
-                    &mut values,
-                    vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
-                )
-            })?;
-        Ok(values)
+            .query_timestamps_after_completion(pool, first, count)
     }
 
     /// Device execution time between the batch's start and end timestamps.

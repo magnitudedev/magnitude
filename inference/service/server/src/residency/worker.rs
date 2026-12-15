@@ -1,6 +1,7 @@
 //! The engine worker process (integration spec §8.1, §10): the service executable's
-//! `inference-worker` role runs the engine's worker over its standard streams. The service owns
-//! the spawn, the framed transport, crash handling and the proof that the process has retired.
+//! `inference-worker` role runs the engine's worker over stdin and a dedicated inherited IPC
+//! write pipe (with stdout redirected to diagnostics). The service owns the spawn, the framed
+//! transport, crash handling and the proof that the process has retired.
 
 use std::collections::VecDeque;
 use std::io::Read;
@@ -10,7 +11,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use magnitude_engine::error::{LoadError, UnloadCause};
 use magnitude_engine::options::ExecutionManifest;
 use magnitude_engine::worker::protocol::LoadProgress;
-use magnitude_engine::worker::transport::{FramedTransport, stdio_worker_transport};
+use magnitude_engine::worker::transport::{FramedTransport, inherited_worker_transport};
 use magnitude_engine::LoadAttempt;
 use magnitude_engine::worker::{
     EngineClient, WorkerConnection, WorkerEnd, WorkerExit, WorkerProcess, WorkerReport, connect_worker,
@@ -46,11 +47,21 @@ pub fn worker_exit_code(exit: &WorkerExit) -> i32 {
 }
 
 /// The `inference-worker` process entry, on `threads`: its share of the machine, set before
-/// anything of the engine sizes a pool. Serve one load over standard streams until shutdown,
-/// host loss or unload, then end the process, which releases what the load holds.
+/// anything of the engine sizes a pool. Serve one load over stdin and its dedicated inherited
+/// IPC write pipe until shutdown, host loss or unload, then end the process, which releases what
+/// the load holds.
 pub fn run_inference_worker(threads: std::num::NonZeroUsize) -> ! {
     seismic::threads::set_share(threads);
-    let served = serve_worker(stdio_worker_transport());
+    let transport = match inherited_worker_transport() {
+        Ok(transport) => transport,
+        Err(error) => {
+            eprintln!("inference worker failed to open dedicated IPC transport: {error}");
+            std::process::exit(worker_exit_code(&WorkerExit::TransportFailed(
+                error.to_string(),
+            )));
+        }
+    };
+    let served = serve_worker(transport);
     let code = worker_exit_code(&served.exit);
     if code != 0 {
         eprintln!("inference worker ended: {:?}", served.exit);
@@ -129,7 +140,7 @@ pub struct EngineWorker {
 
 /// The host end of an inference worker process's transport.
 pub type HostEnd = FramedTransport<
-    std::io::BufReader<crate::worker_process::BlockingStdout>,
+    std::io::BufReader<crate::worker_process::BlockingIpcRead>,
     crate::worker_process::BlockingStdin,
     magnitude_engine::worker::protocol::WorkerMessage,
     magnitude_engine::worker::protocol::HostMessage,
@@ -156,7 +167,7 @@ impl EngineWorker {
         let BlockingChild {
             process,
             stdin,
-            stdout,
+            ipc_read,
             stderr,
         } = launcher.spawn_blocking_io(command)?;
         let pid = process_id(&process);
@@ -175,7 +186,7 @@ impl EngineWorker {
         }
         Ok(SpawnedWorker {
             worker,
-            transport: FramedTransport::new(std::io::BufReader::new(stdout), stdin),
+            transport: FramedTransport::new(std::io::BufReader::new(ipc_read), stdin),
         })
     }
 
@@ -332,7 +343,7 @@ impl JobWorker {
         let BlockingChild {
             process,
             stdin,
-            stdout,
+            ipc_read,
             stderr,
         } = launcher.spawn_blocking_io(command)?;
         let pid = process_id(&process);
@@ -345,7 +356,7 @@ impl JobWorker {
             worker.retire(false).map_err(|(_, error)| error)?;
             return Err(error.into());
         }
-        let transport = FramedTransport::new(std::io::BufReader::new(stdout), stdin);
+        let transport = FramedTransport::new(std::io::BufReader::new(ipc_read), stdin);
         Ok((worker, transport))
     }
 

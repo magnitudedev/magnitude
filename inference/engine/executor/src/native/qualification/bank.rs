@@ -963,6 +963,7 @@ impl<'a> Served<'a> {
                 Self::General { binding: b, route: GeneralBankRoute::Select(kernel), .. } => {
                     let shape = b.shape;
                     let (h, e) = (shape.hidden, shape.experts);
+                    let mb = u64::from(shape.media_bias);
                     let router_norm = zeros(b.router_norm, &[h], entry)?;
                     kernel
                         .call(charges, routed_select_streamed::Args {
@@ -971,6 +972,8 @@ impl<'a> Served<'a> {
                             router_norm: &router_norm,
                             router: &zeros(b.router, &[e, h], entry)?,
                             bias: &zeros(Element::f32(), &[e], entry)?,
+                            media_bias: &zeros(Element::f32(), &[mb * e], entry)?,
+                            media_mask: &zeros(Element::i32(), &[mb], entry)?,
                             expert_scale: &unit_scale(charges, kernel, "ES", entry, label)?,
                             routes: &mut routes,
                             weights: &mut zeros(Element::f32(), &[1, selected], entry)?,
@@ -1608,6 +1611,7 @@ mod tests {
             ("E", EXPERTS),
             ("K", SELECTED),
             ("ES", 0),
+            ("MB", 0),
             ("F", FEATURES),
             ("T", TILE_ROWS),
             ("US", 0),
@@ -2097,6 +2101,7 @@ mod tests {
                 normalization_epsilon: 0,
                 scale: 1.0_f32.to_bits(),
                 bias: false,
+                media_bias: false,
                 expert_scale: false,
                 router_norm: false,
                 shared_output_norm_epsilon: None,
@@ -2123,6 +2128,7 @@ mod tests {
             ("E", EXPERTS),
             ("K", SELECTED),
             ("ES", 0),
+            ("MB", 0),
             ("F", FEATURES),
             ("T", TILE_ROWS),
             ("US", 0),

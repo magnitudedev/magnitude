@@ -46,7 +46,7 @@ import {
 } from "./fixtures/inference"
 import { registerInferenceCommands } from "./inference"
 import { CliModelsConnection, type CliModelsClient } from "./inference-client"
-import { parseDrafterArgument, parsePullReference } from "./model-references"
+import { parseContextArgument, parseDrafterArgument, parsePullReference } from "./model-references"
 import { asJson, jsonDocument, renderCommandError, runCommand } from "./output"
 import { findModel, fitDetailSections } from "./model-format"
 import { describeLocalHardware } from "./inference-format"
@@ -58,6 +58,9 @@ import {
   hardwareJson,
   hideModel,
   inspectionJson,
+  resetMemoryLimits,
+  setMemoryLimits,
+  showMemoryLimits,
   listModels,
   loadInstance,
   modelDetailJson,
@@ -68,7 +71,9 @@ import {
   removeModelFolder,
   renderFamilies,
   renderDevices,
+  renderContextRungs,
   renderHardware,
+  manageModelContext,
   setDevices,
   renderInspection,
   renderPreparation,
@@ -183,10 +188,12 @@ describe("inference argument validation", () => {
 describe("inference command surface", () => {
   it("puts finding, downloading, and running models under models", () => {
     const root = program()
-    expect(root.commands.map((command) => command.name())).toEqual(["hardware", "devices", "models"])
+    expect(root.commands.map((command) => command.name())).toEqual(["hardware", "devices", "memory", "models"])
     const devices = root.commands[1]!
     expect(devices.commands.map((command) => command.name())).toEqual(["list", "set"])
-    const models = root.commands[2]!
+    const memory = root.commands[2]!
+    expect(memory.commands.map((command) => command.name())).toEqual(["show", "set", "reset"])
+    const models = root.commands[3]!
     expect(models.commands.map((command) => command.name())).toEqual([
       "list", "recommend", "search", "show", "pull", "cancel", "load", "stop", "rm", "drafter", "context", "hide", "unhide", "folders", "families",
     ])
@@ -196,7 +203,7 @@ describe("inference command surface", () => {
 
   it("accepts --json on every inference command", () => {
     const leaves = leafCommands(program())
-    expect(leaves.length).toBe(22)
+    expect(leaves.length).toBe(25)
     for (const command of leaves) {
       expect(command.options.map(({ long }) => long), command.name()).toContain("--json")
     }
@@ -214,6 +221,9 @@ describe("inference command surface", () => {
       "magnitude hardware": { arguments: [], options: [] },
       "devices list": { arguments: [], options: [] },
       "devices set": { arguments: ["<selection>"], options: [] },
+      "memory show": { arguments: [], options: [] },
+      "memory set": { arguments: [], options: ["--ram-max", "--ram-reserve", "--vram-max", "--vram-reserve", "--device"] },
+      "memory reset": { arguments: [], options: [] },
       "models list": { arguments: [], options: ["--all"] },
       "models recommend": { arguments: [], options: ["--country", "--limit"] },
       "models search": { arguments: ["<query>"], options: ["--limit", "--more"] },
@@ -1645,5 +1655,385 @@ describe("hardware output", () => {
       "32 GB unified memory (16 GB GPU) · Vulkan GPU acceleration · in use",
     )
     expect(presentation.accelerators).toEqual([])
+  })
+
+  it("shows, sets (global + per-device), and resets memory limits via CLI", async () => {
+    const system = LocalInferenceMemoryDomainIdSchema.make("system")
+    const vram0 = LocalInferenceMemoryDomainIdSchema.make("vram0")
+    const vram1 = LocalInferenceMemoryDomainIdSchema.make("vram1")
+    const uuid0 = LocalInferenceAcceleratorIdSchema.make("uuid:11111111111111111111111111111111")
+    const uuid1 = LocalInferenceAcceleratorIdSchema.make("uuid:22222222222222222222222222222222")
+    let limitsState: Record<string, unknown> = {}
+    const makeMultiGpuHw = (): LocalInferenceHardware => ({
+      ...makeHardware({
+        totalSystemMemoryBytes: 64 * GiB,
+        activeDeviceId: LocalInferenceDeviceIdSchema.make("cuda:0"),
+        activeDeviceIds: [
+          LocalInferenceDeviceIdSchema.make("cuda:0"),
+          LocalInferenceDeviceIdSchema.make("cuda:1"),
+        ],
+        accelerators: [
+          {
+            acceleratorId: uuid0,
+            name: "NVIDIA GeForce RTX 4060 Ti",
+            executors: [{ deviceId: LocalInferenceDeviceIdSchema.make("cuda:0"), backend: "cuda", memoryDomainIds: [vram0] }],
+          },
+          {
+            acceleratorId: uuid1,
+            name: "NVIDIA GeForce RTX 4060 Ti",
+            executors: [{ deviceId: LocalInferenceDeviceIdSchema.make("cuda:1"), backend: "cuda", memoryDomainIds: [vram1] }],
+          },
+        ],
+        memoryDomains: [
+          {
+            memoryDomainId: system,
+            kind: "System",
+            totalBytes: 64 * GiB,
+            availableBytes: Option.some(50 * GiB),
+            allocationCapacityBytes: (limitsState.host as { maxBytes?: number } | undefined)?.maxBytes ?? 64 * GiB,
+            ...(limitsState.host ? { configuredLimit: limitsState.host as { maxBytes?: number; reserveBytes?: number } } : {}),
+          },
+          {
+            memoryDomainId: vram0,
+            kind: "PhysicalDevice",
+            totalBytes: 16 * GiB,
+            availableBytes: Option.some(15 * GiB),
+            allocationCapacityBytes: ((limitsState.devices as Record<string, { maxBytes?: number }> | undefined)?.[uuid0]?.maxBytes)
+              ?? (limitsState.vram as { maxBytes?: number } | undefined)?.maxBytes
+              ?? 16 * GiB,
+            ...(((limitsState.devices as Record<string, { maxBytes?: number }> | undefined)?.[uuid0] ?? limitsState.vram)
+              ? { configuredLimit: ((limitsState.devices as Record<string, { maxBytes?: number }> | undefined)?.[uuid0] ?? limitsState.vram) as { maxBytes?: number; reserveBytes?: number } }
+              : {}),
+            physicalDeviceId: uuid0,
+          },
+          {
+            memoryDomainId: vram1,
+            kind: "PhysicalDevice",
+            totalBytes: 16 * GiB,
+            availableBytes: Option.some(15 * GiB),
+            allocationCapacityBytes: (limitsState.vram as { maxBytes?: number } | undefined)?.maxBytes ?? 16 * GiB,
+            ...(limitsState.vram ? { configuredLimit: limitsState.vram as { maxBytes?: number; reserveBytes?: number } } : {}),
+            physicalDeviceId: uuid1,
+          },
+        ],
+      }),
+    })
+
+    const setLimitsMock = vi.fn((next: Record<string, unknown>) => {
+      limitsState = next
+      return Effect.succeed(limitsState)
+    })
+    const client = {
+      models: { getLocalEnvironment: vi.fn(() => Effect.sync(makeMultiGpuHw)) },
+      configuration: {
+        getMemoryLimits: vi.fn(() => Effect.sync(() => limitsState)),
+        setMemoryLimits: setLimitsMock,
+      },
+    } as unknown as CliModelsClient
+
+    const setRes = await capture(() =>
+      setMemoryLimits({ ramMax: "40G", vramMax: "12G", json: true }).pipe(
+        Effect.provideService(CliModelsConnection, { connect: Effect.succeed(client) }),
+      ),
+    )
+    expect(setRes.stderr).toBe("")
+    expect(setLimitsMock).toHaveBeenCalledWith({
+      host: { maxBytes: 40 * GiB },
+      vram: { maxBytes: 12 * GiB },
+    })
+
+    const perDeviceRes = await capture(() =>
+      setMemoryLimits({ device: "1", vramMax: "8G", json: true }).pipe(
+        Effect.provideService(CliModelsConnection, { connect: Effect.succeed(client) }),
+      ),
+    )
+    expect(perDeviceRes.stderr).toBe("")
+    expect(setLimitsMock).toHaveBeenLastCalledWith({
+      host: { maxBytes: 40 * GiB },
+      vram: { maxBytes: 12 * GiB },
+      devices: { [uuid0]: { maxBytes: 8 * GiB } },
+    })
+
+    const showRes = await capture(() =>
+      showMemoryLimits().pipe(
+        Effect.provideService(CliModelsConnection, { connect: Effect.succeed(client) }),
+      ),
+    )
+    expect(showRes.stdout).toContain("Memory limits: Custom")
+    expect(showRes.stdout).toContain("40 GB")
+    expect(showRes.stdout).toContain("8 GB")
+
+    const hwText = renderHardware({ hardware: makeMultiGpuHw(), models: [] })
+    expect(hwText).toContain("Limit         max 40 GB")
+    expect(hwText).toContain("Limit         max 8 GB")
+
+    const resetRes = await capture(() =>
+      resetMemoryLimits({ json: true }).pipe(
+        Effect.provideService(CliModelsConnection, { connect: Effect.succeed(client) }),
+      ),
+    )
+    expect(resetRes.stderr).toBe("")
+    expect(JSON.parse(resetRes.stdout).mode).toBe("automatic")
+  })
+
+  it("maps --device N to the same GPU order as devices list and devices set when raw GPU 2 is active (#588)", async () => {
+    const system = LocalInferenceMemoryDomainIdSchema.make("system")
+    const vramA = LocalInferenceMemoryDomainIdSchema.make("vram-a")
+    const vramB = LocalInferenceMemoryDomainIdSchema.make("vram-b")
+    const uuidA = LocalInferenceAcceleratorIdSchema.make("uuid:aaaa-gpu-a")
+    const uuidB = LocalInferenceAcceleratorIdSchema.make("uuid:bbbb-gpu-b")
+    const devA = LocalInferenceDeviceIdSchema.make("vulkan:0")
+    const devB = LocalInferenceDeviceIdSchema.make("vulkan:1")
+
+    let limitsState: { host?: { maxBytes?: number }; vram?: { maxBytes?: number }; devices?: Record<string, { maxBytes?: number }> } = {}
+    const makeReversedDualGpuHw = (): LocalInferenceHardware => ({
+      ...makeHardware({
+        totalSystemMemoryBytes: 64 * GiB,
+        activeDeviceId: devB,
+        activeDeviceIds: [devB],
+        deviceSelectionMode: "custom",
+        accelerators: [
+          {
+            acceleratorId: uuidA,
+            name: "AMD Radeon RX 7900 XTX",
+            executors: [{ deviceId: devA, backend: "vulkan", memoryDomainIds: [vramA] }],
+          },
+          {
+            acceleratorId: uuidB,
+            name: "AMD Radeon RX 7900 XTX",
+            executors: [{ deviceId: devB, backend: "vulkan", memoryDomainIds: [vramB] }],
+          },
+        ],
+        memoryDomains: [
+          { memoryDomainId: system, kind: "System", totalBytes: 64 * GiB, availableBytes: Option.some(48 * GiB) },
+          {
+            memoryDomainId: vramA,
+            kind: "PhysicalDevice",
+            totalBytes: 24 * GiB,
+            availableBytes: Option.some(23 * GiB),
+            physicalDeviceId: uuidA,
+            ...(limitsState.devices?.[uuidA] ? { configuredLimit: limitsState.devices[uuidA], allocationCapacityBytes: limitsState.devices[uuidA]!.maxBytes ?? 24 * GiB } : {}),
+          },
+          {
+            memoryDomainId: vramB,
+            kind: "PhysicalDevice",
+            totalBytes: 24 * GiB,
+            availableBytes: Option.some(23 * GiB),
+            physicalDeviceId: uuidB,
+            ...(limitsState.devices?.[uuidB] ? { configuredLimit: limitsState.devices[uuidB], allocationCapacityBytes: limitsState.devices[uuidB]!.maxBytes ?? 24 * GiB } : {}),
+          },
+        ],
+      }),
+    })
+
+    const setLimitsMock = vi.fn((next: typeof limitsState) => {
+      limitsState = next
+      return Effect.succeed(limitsState)
+    })
+    const setGpuDevicesMock = vi.fn((change: { mode: "automatic" | "custom"; deviceIds: readonly string[] }) =>
+      Effect.succeed({ mode: change.mode, deviceIds: [...change.deviceIds] }),
+    )
+    const client = {
+      models: { getLocalEnvironment: vi.fn(() => Effect.sync(makeReversedDualGpuHw)) },
+      configuration: {
+        getMemoryLimits: vi.fn(() => Effect.sync(() => limitsState)),
+        setMemoryLimits: setLimitsMock,
+        setGpuDevices: setGpuDevicesMock,
+      },
+    } as unknown as CliModelsClient
+
+    // devices list puts active GPU B at index 1 and inactive GPU A at index 2.
+    const view = devicesViewFromHardware(makeReversedDualGpuHw())
+    expect(view.devices.map((d) => [d.index, d.deviceId, d.active])).toEqual([
+      [1, devB, true],
+      [2, devA, false],
+    ])
+
+    // devices set 1 selects GPU B (vulkan:1).
+    await capture(() =>
+      setDevices(["1"], { json: true }).pipe(
+        Effect.provideService(CliModelsConnection, { connect: Effect.succeed(client) }),
+      ),
+    )
+    expect(setGpuDevicesMock).toHaveBeenLastCalledWith({ mode: "custom", deviceIds: [devB] })
+
+    // memory set --device 1 MUST target GPU B (uuidB), NOT raw index 0 (uuidA).
+    const setDevice1 = await capture(() =>
+      setMemoryLimits({ device: "1", vramMax: "8G" }).pipe(
+        Effect.provideService(CliModelsConnection, { connect: Effect.succeed(client) }),
+      ),
+    )
+    expect(setDevice1.stderr).toBe("")
+    expect(setLimitsMock).toHaveBeenLastCalledWith({
+      devices: { [uuidB]: { maxBytes: 8 * GiB } },
+    })
+    // And the rendered table labels active GPU B as GPU 1 with 8 GB and inactive GPU A as GPU 2 with Auto.
+    expect(setDevice1.stdout).toMatch(/AMD Radeon RX 7900 XTX · GPU 1\s+24 GB\s+8 GB\s+8 GB\s+Auto/)
+    expect(setDevice1.stdout).toMatch(/AMD Radeon RX 7900 XTX · GPU 2\s+24 GB\s+24 GB\s+Auto\s+Auto/)
+
+    // memory set --device 2 targets inactive GPU A (uuidA), preserving GPU B's limit.
+    const setDevice2 = await capture(() =>
+      setMemoryLimits({ device: "2", vramMax: "12G", json: true }).pipe(
+        Effect.provideService(CliModelsConnection, { connect: Effect.succeed(client) }),
+      ),
+    )
+    expect(setDevice2.stderr).toBe("")
+    expect(setLimitsMock).toHaveBeenLastCalledWith({
+      devices: {
+        [uuidB]: { maxBytes: 8 * GiB },
+        [uuidA]: { maxBytes: 12 * GiB },
+      },
+    })
+    const parsedShow = JSON.parse(setDevice2.stdout)
+    expect(parsedShow.pools.map((p: { pool: string; maxBytes: number | null }) => [p.pool, p.maxBytes])).toEqual([
+      ["System memory", null],
+      ["AMD Radeon RX 7900 XTX · GPU 1", 8 * GiB],
+      ["AMD Radeon RX 7900 XTX · GPU 2", 12 * GiB],
+    ])
+
+    // hardware view also puts GPU 1 (8 GB) before GPU 2 (12 GB).
+    const hwText = renderHardware({ hardware: makeReversedDualGpuHw(), models: [] })
+    expect(hwText.indexOf("GPU 1")).toBeLessThan(hwText.indexOf("GPU 2"))
+    expect(hwText.indexOf("Limit         max 8 GB")).toBeLessThan(hwText.indexOf("Limit         max 12 GB"))
+
+    // Unified-memory machine gives a clean error (never "1-0") for --device 1.
+    const unifiedHw = makeHardware({
+      accelerators: [{
+        acceleratorId: LocalInferenceAcceleratorIdSchema.make("apple-gpu"),
+        name: "Apple M3 Max",
+        executors: [{ deviceId: LocalInferenceDeviceIdSchema.make("metal:0"), backend: "metal", memoryDomainIds: [system] }],
+      }],
+      activeDeviceId: LocalInferenceDeviceIdSchema.make("metal:0"),
+      memoryDomains: [{ memoryDomainId: system, kind: "UnifiedMemory", totalBytes: 64 * GiB, availableBytes: Option.some(48 * GiB) }],
+    })
+    const unifiedClient = {
+      models: { getLocalEnvironment: vi.fn(() => Effect.succeed(unifiedHw)) },
+      configuration: { getMemoryLimits: vi.fn(() => Effect.succeed({})), setMemoryLimits: vi.fn() },
+    } as unknown as CliModelsClient
+    const unifiedErr = await capture(() =>
+      setMemoryLimits({ device: "1", vramMax: "8G" }).pipe(
+        Effect.provideService(CliModelsConnection, { connect: Effect.succeed(unifiedClient) }),
+      ),
+    )
+    expect(unifiedErr.exitCode).toBe(1)
+    expect(unifiedErr.stderr).toContain("No discrete GPU devices detected")
+    expect(unifiedErr.stderr).not.toContain("1-0")
+  })
+
+  it("suggests copy-pasteable context arguments that round-trip to exact rung token counts (#589)", async () => {
+    const output = renderContextRungs({
+      modelId: FOUND_MODEL_ID,
+      current: { _tag: "Auto" },
+      nativeLimit: 131_000,
+      autoRung: Option.some(131_000),
+      autoShortfallBytes: Option.none(),
+      rungs: [
+        {
+          tokens: 131_000,
+          isNative: true,
+          fits: true,
+          shortfallBytes: Option.none(),
+          memoryBytes: 14 * GiB,
+          placement: Option.none(),
+          residency: Option.none(),
+          drafterEffect: Option.none(),
+        },
+        {
+          tokens: 65_536,
+          isNative: false,
+          fits: true,
+          shortfallBytes: Option.none(),
+          memoryBytes: 10 * GiB,
+          placement: Option.none(),
+          residency: Option.none(),
+          drafterEffect: Option.none(),
+        },
+      ],
+    })
+    // Table keeps readable shorthand while copy-pasteable command uses exact 131000.
+    expect(output).toContain("131K *")
+    expect(output).toContain(`Change: magnitude models context ${FOUND_MODEL_ID} <auto | 131000 | ...>`)
+    expect(output).not.toContain("<auto | 131k |")
+
+    // Round-trip the printed suggestion through manageModelContext -> setModelContext.
+    const suggested = /<auto \| ([^ |]+) \| \.\.\.>/.exec(output)?.[1]
+    expect(suggested).toBe("131000")
+    expect(Effect.runSync(parseContextArgument(suggested!))).toEqual({ _tag: "Fixed", tokens: 131_000 })
+
+    const setModelContext = vi.fn(({ context }: { modelId: string; context: unknown }) => Effect.succeed({ context }))
+    const client = {
+      models: { setModelContext },
+    } as unknown as CliModelsClient
+    const res = await capture(() =>
+      manageModelContext(FOUND_MODEL_ID, suggested).pipe(
+        Effect.provideService(CliModelsConnection, { connect: Effect.succeed(client) }),
+      ),
+    )
+    expect(res.stderr).toBe("")
+    expect(setModelContext).toHaveBeenCalledWith({
+      modelId: FOUND_MODEL_ID,
+      context: { _tag: "Fixed", tokens: 131_000 },
+    })
+
+    // Binary rung (131072) still suggests 128k, and 1000000 suggests 1000000.
+    const binaryOutput = renderContextRungs({
+      modelId: FOUND_MODEL_ID,
+      current: { _tag: "Auto" },
+      nativeLimit: 131_072,
+      autoRung: Option.some(131_072),
+      autoShortfallBytes: Option.none(),
+      rungs: [{
+        tokens: 131_072,
+        isNative: true,
+        fits: true,
+        shortfallBytes: Option.none(),
+        memoryBytes: 14 * GiB,
+        placement: Option.none(),
+        residency: Option.none(),
+        drafterEffect: Option.none(),
+      }],
+    })
+    expect(binaryOutput).toContain(`Change: magnitude models context ${FOUND_MODEL_ID} <auto | 128k | ...>`)
+
+    // Model detail tightFitContext suggestion and HF pull refusal suggestion also use exact tokens.
+    const baseDoesNotFit = doesNotFitAssessment()
+    if (baseDoesNotFit._tag !== "DoesNotFit") throw new Error("expected DoesNotFit fixture")
+    const baseFound = makeFoundModel()
+    if (baseFound.servingState._tag !== "Assessed") throw new Error("expected Assessed fixture")
+    const tightDetail = renderModelDetail({
+      model: makeFoundModel({
+        servingState: {
+          ...baseFound.servingState,
+          assessment: {
+            ...baseDoesNotFit,
+            tightFitContext: Option.some({ tokens: 100_000, estimatedTokensPerSecond: Option.some(35) }),
+          },
+        },
+      }),
+      models: [],
+      hardware: makeHardware(),
+      drafters: { _tag: "NotApplicable" },
+      hidden: false,
+    })
+    expect(tightDetail).toContain(`Fits at 100K - magnitude models context ${FOUND_MODEL_ID} 100000`)
+    expect(tightDetail).not.toContain(`magnitude models context ${FOUND_MODEL_ID} 100k`)
+
+    const refusalClient = {
+      models: {
+        addHuggingFaceModel: () => Effect.fail(new ModelVersionNotRunnable({
+          reference: `${TEST_REPOSITORY}:Q4_K_M`,
+          version: "Q4_K_M",
+          verdict: { _tag: "DoesNotFit", deficitBytes: 2 * GiB, tightFitContextTokens: Option.some(131_000) },
+        })),
+      },
+    } as unknown as CliModelsClient
+    const pullErr = await capture(() =>
+      pullModel(`${TEST_REPOSITORY}:Q4_K_M`, {}).pipe(
+        Effect.provideService(CliModelsConnection, { connect: Effect.succeed(refusalClient) }),
+      ),
+    )
+    expect(pullErr.exitCode).toBe(1)
+    expect(pullErr.stderr).toContain(`Fits at 131K context: magnitude models pull ${TEST_REPOSITORY}:Q4_K_M --context 131000`)
+    expect(pullErr.stderr).not.toContain("--context 131k")
   })
 })

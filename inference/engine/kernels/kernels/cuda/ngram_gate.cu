@@ -30,8 +30,17 @@ extern "C" __global__ void ngram_gate(SEISMIC_KERNEL_PARAMS) {
                           (SEISMIC_DIM_PR == 1 ||
                            (SEISMIC_QUERY_NORM_STRIDE_1 == 1ull &&
                             (reinterpret_cast<u64>(qn_base) & (4ull * QueryNorm::bytes - 1ull)) == 0ull));
+    const int *media_mask = reinterpret_cast<const int *>(SEISMIC_PTR(SEISMIC_BUFFER_MEDIA_MASK));
     const auto scales = SEISMIC_RESULT_0_OUT;
     for (u64 row = blockIdx.y; row < SEISMIC_DIM_M; row += gridDim.y) {
+        if (SEISMIC_DIM_NM != 0 && media_mask[row * SEISMIC_MEDIA_MASK_STRIDE_0] != 0) {
+            if (threadIdx.x == 0) {
+                const auto out = scales.offset(row * SEISMIC_RESULT_0_STRIDE_0);
+                out.put(stream * SEISMIC_RESULT_0_STRIDE_1, 0.0f);
+                out.put((SEISMIC_DIM_S + stream) * SEISMIC_RESULT_0_STRIDE_1, rsqrtf(epsilon));
+            }
+            continue;
+        }
         const float *k = key + row * SEISMIC_KEY_STRIDE_0 + stream * SEISMIC_KEY_STRIDE_1;
         const float *x = hidden + row * SEISMIC_HIDDEN_STRIDE_0 + stream * SEISMIC_HIDDEN_STRIDE_1;
         const float *v = value + row * SEISMIC_VALUE_STRIDE_0;

@@ -15,10 +15,19 @@ extern "C" __global__ void vision_norm(SEISMIC_KERNEL_PARAMS) {
     const u32 g = SEISMIC_DIM_G, h = SEISMIC_DIM_H;
     const u32 row = blockIdx.x;
     const int *order = reinterpret_cast<const int *>(SEISMIC_PTR(SEISMIC_BUFFER_ORDER));
-    const u32 from = SEISMIC_DIM_NO == 1 ? (u32)order[row] : row;
+    const int from_i32 = SEISMIC_DIM_NO == 1 ? order[row] : (int)row;
     const u32 cell = row / g, member = row % g;
     const bool interleave = (int)SEISMIC_PARAM_INTERLEAVE != 0;
     const u64 first = (u64)cell * SEISMIC_RESULT_0_STRIDE_0 + (interleave ? member : (u64)member * h);
+    if (from_i32 < 0) {
+        auto out = SEISMIC_RESULT_0_OUT.offset(first);
+        const u64 stride = interleave ? g : 1;
+        for (u32 i = threadIdx.x; i < h; i += blockDim.x) {
+            out.put((u64)i * stride, 0.0f);
+        }
+        return;
+    }
+    const u32 from = (u32)from_i32;
     const float *source = reinterpret_cast<const float *>(SEISMIC_PTR(SEISMIC_BUFFER_SOURCE));
     const int centered_code = (int)SEISMIC_PARAM_CENTERED;
     const int activation = (int)SEISMIC_PARAM_ACTIVATION;

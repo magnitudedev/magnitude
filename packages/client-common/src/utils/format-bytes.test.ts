@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest"
 import {
+  formatContext,
+  formatContextArgument,
   formatMemoryCapacity,
   formatMemorySize,
   formatStorageSize,
@@ -57,5 +59,24 @@ describe("byte formatting", () => {
     expect(formatMemoryCapacity(24 * 1024 ** 3)).toBe("24 GB")
     expect(formatMemoryCapacity(7.5 * 1024 ** 3)).toBe("7.5 GB")
     expect(formatMemoryCapacity(1024 ** 4)).toBe("1 TB")
+  })
+
+  it("formats context arguments with binary suffixes only for exact binary multiples (#589)", () => {
+    expect(formatContext(32_768)).toBe("32K")
+    expect(formatContextArgument(32_768)).toBe("32k")
+    expect(formatContext(131_072)).toBe("128K")
+    expect(formatContextArgument(131_072)).toBe("128k")
+    expect(formatContext(1_048_576)).toBe("1M")
+    expect(formatContextArgument(1_048_576)).toBe("1m")
+    expect(formatContext(128_000)).toBe("125K")
+    expect(formatContextArgument(128_000)).toBe("125k")
+
+    // Non-binary rungs keep readable display labels while CLI args stay exact integers.
+    expect(formatContext(131_000)).toBe("131K")
+    expect(formatContextArgument(131_000)).toBe("131000")
+    expect(formatContext(100_000)).toBe("100K")
+    expect(formatContextArgument(100_000)).toBe("100000")
+    expect(formatContext(1_000_000)).toBe("1000K")
+    expect(formatContextArgument(1_000_000)).toBe("1000000")
   })
 })

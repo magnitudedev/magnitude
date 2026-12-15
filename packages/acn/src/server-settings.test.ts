@@ -1,6 +1,6 @@
 import { BunContext } from "@effect/platform-bun"
 import { Chunk, Effect, Layer, Option, Stream } from "effect"
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs"
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { describe, expect, it } from "vitest"
@@ -232,6 +232,17 @@ describe("network access", () => {
     }))
     expect(Option.isSome(before) && Option.isSome(after) && before.value !== after.value).toBe(true)
   })
+
+  it("preserves network.port in config.json when updating network access settings", async () => {
+    const dataDir = fresh()
+    writeFileSync(join(dataDir, "config.json"), JSON.stringify({ network: { enabled: false, port: 10200 } }))
+    await run(dataDir, Effect.flatMap(ServerSettings, service => service.setNetworkAccess({
+      enabled: Option.some(true), bind: Option.none(), requireApiKey: Option.none(), remoteApp: Option.none(),
+    })))
+    const saved = JSON.parse(readFileSync(join(dataDir, "config.json"), "utf8")) as { network: { enabled: boolean; port?: number } }
+    expect(saved.network.enabled).toBe(true)
+    expect(saved.network.port).toBe(10200)
+  })
 })
 
 describe("served addresses", () => {
@@ -430,5 +441,72 @@ describe("model idle timeout", () => {
     expect(failed._tag).toBe("Left")
     if (failed._tag === "Left") expect(failed.left.message).toBe("Inference engine rejected timeout.")
     expect(stillSaved).toEqual({ minutes: 15 })
+  })
+})
+
+describe("memory limits", () => {
+  it("persists flat memoryLimits, omits on reset to automatic, and refreshes LocalInferenceHardware", async () => {
+    const dataDir = fresh()
+    const order: string[] = []
+    const GIB = 1024 ** 3
+    let activeLimits: {
+      host: Option.Option<{ maxBytes: Option.Option<number>; reserveBytes: Option.Option<number> }>
+      vram: Option.Option<{ maxBytes: Option.Option<number>; reserveBytes: Option.Option<number> }>
+      devices: Option.Option<Record<string, { maxBytes: Option.Option<number>; reserveBytes: Option.Option<number> }>>
+    } = { host: Option.none(), vram: Option.none(), devices: Option.none() }
+
+    const stubIcn = {
+      system: {
+        getHardwareMemoryLimits: () => Effect.succeed(activeLimits),
+        setHardwareMemoryLimits: ({ payload }: { payload: typeof activeLimits }) => {
+          order.push("icn.setHardwareMemoryLimits")
+          activeLimits = payload
+          return Effect.succeed(activeLimits)
+        },
+      },
+    } as unknown as IcnClientService
+
+    const stubHardware: LocalInferenceHardwareApi = {
+      state: Effect.die("unused"),
+      changes: Stream.empty,
+      refresh: Effect.sync(() => {
+        order.push("localHardware.refresh")
+      }),
+    }
+
+    const layer = ServerSettingsLive.pipe(
+      Layer.provideMerge(AcnChangesLive),
+      Layer.provide(Layer.succeed(IcnClient, stubIcn)),
+      Layer.provide(Layer.succeed(LocalInferenceHardware, stubHardware)),
+      Layer.provide(Layer.succeed(AcnHost, { dataDir, port: 10100, activeNetwork: LOOPBACK_ONLY, container: Option.none() })),
+      Layer.provide(BunContext.layer),
+    )
+
+    const applied = await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+      const service = yield* ServerSettings
+      return yield* service.setMemoryLimits({
+        host: { maxBytes: 44 * GIB },
+        vram: { maxBytes: 16 * GIB },
+        devices: { "uuid:11111111111111111111111111111111": { maxBytes: 12 * GIB } },
+      })
+    }).pipe(Effect.provide(layer))))
+
+    expect(applied).toEqual({
+      host: { maxBytes: 44 * GIB },
+      vram: { maxBytes: 16 * GIB },
+      devices: { "uuid:11111111111111111111111111111111": { maxBytes: 12 * GIB } },
+    })
+    expect(order).toEqual(["icn.setHardwareMemoryLimits", "localHardware.refresh"])
+    const saved = JSON.parse(readFileSync(join(dataDir, "config.json"), "utf8"))
+    expect(saved.memoryLimits).toEqual(applied)
+
+    // Resetting to {} omits memoryLimits completely from config.json.
+    const reset = await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+      const service = yield* ServerSettings
+      return yield* service.setMemoryLimits({})
+    }).pipe(Effect.provide(layer))))
+    expect(reset).toEqual({})
+    const afterReset = JSON.parse(readFileSync(join(dataDir, "config.json"), "utf8"))
+    expect("memoryLimits" in afterReset).toBe(false)
   })
 })

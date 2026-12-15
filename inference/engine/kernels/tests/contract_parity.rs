@@ -901,6 +901,7 @@ fn contract_node_shape_presence_matches_native_implementation_all_entries() {
         vision_gated_convolution,
         vision_pool,
         vision_position,
+        vision_frame,
         matmul,
         argmax_row,
         attention_update,

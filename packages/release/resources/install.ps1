@@ -286,6 +286,38 @@ function Initialize-CommandDirectory {
   if ($directory.PSObject.Methods['SetAccessControl']) { $directory.SetAccessControl($security) }
   else { [IO.FileSystemAclExtensions]::SetAccessControl($directory, $security) }
 }
+# Retries filesystem moves/deletes when Windows Defender or a freshly exited binary briefly holds a handle.
+function Test-FileLockException($Exception) {
+  for ($current = $Exception; $null -ne $current; $current = $current.InnerException) {
+    if ($current -is [UnauthorizedAccessException]) { return $true }
+    if ($current -is [IO.IOException] -and
+        $current -isnot [IO.FileNotFoundException] -and
+        $current -isnot [IO.DirectoryNotFoundException] -and
+        $current -isnot [IO.PathTooLongException] -and
+        $current -isnot [IO.DriveNotFoundException]) { return $true }
+  }
+  return $false
+}
+function Invoke-WithFileLockRetry([scriptblock]$Action, [string]$Description) {
+  $delays = @(50, 100, 200, 400, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500)
+  for ($attempt = 0; ; $attempt++) {
+    try {
+      & $Action
+      return
+    } catch {
+      $ex = $_.Exception
+      $isLock = Test-FileLockException $ex
+      if ($isLock -and $attempt -lt $delays.Length) {
+        Start-Sleep -Milliseconds $delays[$attempt]
+        continue
+      }
+      if ($isLock) {
+        throw "$Description because another process (such as a running Magnitude process or antivirus scanner) is locking it. Stop any running Magnitude processes and run the installer again. ($($ex.Message))"
+      }
+      throw
+    }
+  }
+}
 # A running launcher (a serve started at login, say) cannot be overwritten, but it can be renamed away.
 function Install-Launcher([string]$Source) {
   Initialize-CommandDirectory
@@ -300,10 +332,10 @@ function Install-Launcher([string]$Source) {
   Copy-Item -LiteralPath $Source -Destination $incoming
   if (Test-Path -LiteralPath $target) {
     $retired = Join-Path $commandDirectory "magnitude-retired-$suffix.exe"
-    Move-Item -LiteralPath $target -Destination $retired
+    Invoke-WithFileLockRetry { Move-Item -LiteralPath $target -Destination $retired -ErrorAction Stop } "Could not retire $target"
     Remove-Item -LiteralPath $retired -Force -ErrorAction SilentlyContinue
   }
-  Move-Item -LiteralPath $incoming -Destination $target
+  Invoke-WithFileLockRetry { Move-Item -LiteralPath $incoming -Destination $target -ErrorAction Stop } "Could not install $target"
 }
 # Names the version in one replacement, so the launcher reads either the old or the new version.
 function Set-CurrentVersion([string]$TargetVersion) {
@@ -311,8 +343,15 @@ function Set-CurrentVersion([string]$TargetVersion) {
   Get-ChildItem -LiteralPath $cliRoot -Force -Filter '.current-*' | Remove-Item -Force -ErrorAction SilentlyContinue
   $temporary = Join-Path $cliRoot ('.current-' + [Guid]::NewGuid().ToString('N'))
   [IO.File]::WriteAllText($temporary, "$TargetVersion`n")
-  if (Test-Path -LiteralPath $current) { [IO.File]::Replace($temporary, $current, [NullString]::Value) }
-  else { [IO.File]::Move($temporary, $current) }
+  try {
+    Invoke-WithFileLockRetry {
+      if (Test-Path -LiteralPath $current) { [IO.File]::Replace($temporary, $current, [NullString]::Value) }
+      else { [IO.File]::Move($temporary, $current) }
+    } "Could not switch the current version at $current"
+  } catch {
+    Remove-Item -LiteralPath $temporary -Force -ErrorAction SilentlyContinue
+    throw
+  }
 }
 function Assert-CliFiles([string]$Directory) {
   $allowed = $cliFiles + @('LICENSE')
@@ -441,7 +480,9 @@ function Install-MagnitudeCli {
     Complete-InstallerProgress 'Verified download checksum'
     [IO.Directory]::CreateDirectory($cliRoot) | Out-Null
     $script:Staging = Join-Path $cliRoot ".staging-$resolvedVersion"
-    if (Test-Path -LiteralPath $script:Staging) { Remove-Item -LiteralPath $script:Staging -Recurse -Force }
+    if (Test-Path -LiteralPath $script:Staging) {
+      Invoke-WithFileLockRetry { Remove-Item -LiteralPath $script:Staging -Recurse -Force -ErrorAction Stop } "Could not clear $script:Staging"
+    }
     [IO.Directory]::CreateDirectory($script:Staging) | Out-Null
     # Windows' bsdtar refuses members that climb out of the folder; only regular top-level files are kept.
     Invoke-InstallerProcess (Join-Path $env:SystemRoot 'System32\tar.exe') @('-xzf', $archive, '-C', $script:Staging) 'Extracting CLI' 'Extracted CLI'
@@ -455,8 +496,10 @@ function Install-MagnitudeCli {
     Invoke-InstallerProcess $staged (@('_verify-windows-installation', $offerPath, $archive) + $verifySelector + @('cli-only')) 'Verifying CLI release' 'Verified CLI release'
     $reported = Get-CliVersion $staged
     if ($reported -ne $resolvedVersion) { throw "The downloaded magnitude command reports version '$reported', not $resolvedVersion." }
-    if (Test-Path -LiteralPath $target) { Remove-Item -LiteralPath $target -Recurse -Force }
-    Move-Item -LiteralPath $script:Staging -Destination $target
+    if (Test-Path -LiteralPath $target) {
+      Invoke-WithFileLockRetry { Remove-Item -LiteralPath $target -Recurse -Force -ErrorAction Stop } "Could not replace $target"
+    }
+    Invoke-WithFileLockRetry { Move-Item -LiteralPath $script:Staging -Destination $target -ErrorAction Stop } "Could not move the update into place"
     $script:Staging = $null
     Set-CurrentVersion $resolvedVersion
     # Keep the version a running serve may still use; a folder still in use stays for the next run.

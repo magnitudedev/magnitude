@@ -84,6 +84,35 @@ const machineIdentity = (hardware: InferenceSchema.HardwareSnapshot): MachineIde
   })
 }
 
+const projectStoreLimit = (
+  limit: Option.Option<InferenceSchema.HardwareStoreMemoryLimit> | undefined,
+) => {
+  const raw = Option.getOrUndefined(limit ?? Option.none())
+  if (!raw) return undefined
+  const maxBytes = Option.getOrUndefined(raw.maxBytes)
+  const reserveBytes = Option.getOrUndefined(raw.reserveBytes)
+  if (maxBytes === undefined && (reserveBytes === undefined || reserveBytes <= 0)) return undefined
+  return {
+    ...(maxBytes !== undefined ? { maxBytes } : {}),
+    ...(reserveBytes !== undefined && reserveBytes > 0 ? { reserveBytes } : {}),
+  }
+}
+
+const resolveHostOsCapacity = (store: InferenceSchema.HardwareStore) => {
+  const configuredLimit = projectStoreLimit(store.configured_limit)
+  const explicitOsLimited = Option.getOrUndefined(store.os_limited ?? Option.none())
+  const explicitOsCapacity = Option.getOrUndefined(store.os_capacity_bytes ?? Option.none())
+  const isContainerLimited = explicitOsLimited !== undefined
+    ? explicitOsLimited
+    : (configuredLimit === undefined && store.allocation_capacity_bytes < store.total_capacity_bytes)
+  const osHostCapacityBytes = explicitOsCapacity !== undefined
+    ? explicitOsCapacity
+    : isContainerLimited
+      ? store.allocation_capacity_bytes
+      : store.total_capacity_bytes
+  return { configuredLimit, isContainerLimited, osHostCapacityBytes }
+}
+
 export const projectInferenceHardware = (
   hardware: InferenceSchema.HardwareSnapshot,
   instances: InferenceSchema.ModelInstancesSnapshot,
@@ -105,11 +134,15 @@ export const projectInferenceHardware = (
   const discreteDeviceMemory = hardware.device_memory.filter(memory =>
     !integratedPhysicalIds.has(memory.physical_device_id),
   )
-  const isContainerLimited = host.store.allocation_capacity_bytes < host.store.total_capacity_bytes
+  const {
+    configuredLimit: hostConfiguredLimit,
+    isContainerLimited,
+    osHostCapacityBytes,
+  } = resolveHostOsCapacity(host.store)
   const integratedDedicatedBytes = isContainerLimited
     ? 0
     : integratedCarveoutMemory.reduce((sum, memory) => sum + memory.store.total_capacity_bytes, 0)
-  const totalSystemMemoryBytes = host.store.allocation_capacity_bytes + integratedDedicatedBytes
+  const totalSystemMemoryBytes = osHostCapacityBytes + integratedDedicatedBytes
   const activeIntegrated = active.physical.kind === "integrated_gpu"
   const activeIntegratedCarveout = activeIntegrated
     ? integratedCarveoutMemory.find(memory => memory.physical_device_id === active.physical.id)
@@ -143,6 +176,10 @@ export const projectInferenceHardware = (
       })),
     }]
   })
+  const hostAllocationCapacityBytes = Math.min(
+    totalSystemMemoryBytes,
+    host.store.allocation_capacity_bytes + integratedDedicatedBytes,
+  )
   const memoryDomains = [
     {
       memoryDomainId: LocalInferenceMemoryDomainIdSchema.make(host.store.id),
@@ -152,13 +189,26 @@ export const projectInferenceHardware = (
       kind: activeIntegrated ? "UnifiedMemory" as const : "System" as const,
       totalBytes: totalSystemMemoryBytes,
       availableBytes: Option.some(hostAvailableBytes),
+      ...(hostAllocationCapacityBytes < totalSystemMemoryBytes || hostConfiguredLimit !== undefined
+        ? { allocationCapacityBytes: hostAllocationCapacityBytes }
+        : {}),
+      ...(isContainerLimited ? { osLimited: true } : {}),
+      ...(hostConfiguredLimit !== undefined ? { configuredLimit: hostConfiguredLimit } : {}),
     },
-    ...discreteDeviceMemory.map(memory => ({
-      memoryDomainId: LocalInferenceMemoryDomainIdSchema.make(memory.store.id),
-      kind: "PhysicalDevice" as const,
-      totalBytes: memory.store.total_capacity_bytes,
-      availableBytes: Option.flatMap(memory.current_free_bytes, Option.fromNullable),
-    })),
+    ...discreteDeviceMemory.map(memory => {
+      const configuredLimit = projectStoreLimit(memory.store.configured_limit)
+      return {
+        memoryDomainId: LocalInferenceMemoryDomainIdSchema.make(memory.store.id),
+        kind: "PhysicalDevice" as const,
+        totalBytes: memory.store.total_capacity_bytes,
+        availableBytes: Option.flatMap(memory.current_free_bytes, Option.fromNullable),
+        ...(memory.store.allocation_capacity_bytes < memory.store.total_capacity_bytes || configuredLimit !== undefined
+          ? { allocationCapacityBytes: memory.store.allocation_capacity_bytes }
+          : {}),
+        ...(configuredLimit !== undefined ? { configuredLimit } : {}),
+        physicalDeviceId: LocalInferenceAcceleratorIdSchema.make(memory.physical_device_id),
+      }
+    }),
   ]
   const platform = hardware.platform === "macos"
     ? "MacOS"
@@ -317,6 +367,6 @@ export const summarizeInferenceHardware = (
     cpuModel: Option.flatMap(hardware.cpu_model, Option.fromNullable).pipe(Option.filter(model => model.trim().length > 0)),
     cpuPoolCores: hardware.cpu_pool_cores,
     logicalCpus: hardware.logical_cpus,
-    memoryBytes: hardware.host_ram.store.allocation_capacity_bytes,
+    memoryBytes: resolveHostOsCapacity(hardware.host_ram.store).osHostCapacityBytes,
   } satisfies AcnHardwareSummary
 })

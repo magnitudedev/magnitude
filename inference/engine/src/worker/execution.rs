@@ -6,7 +6,7 @@ use crate::execution::{LoadPricing, load_measures};
 use crate::census::AllocationCensus;
 use magnitude_executor::{
     ConditioningOverlay, ExpertCover, FeatureReader, FeatureRef, FeatureRows, FeatureSpan,
-    Operation, ProgramFamily, RequestId, ResourceDomainId, Sampling, SelectSpec,
+    Operation, ProgramFamily, RequestId, ResourceDomainId, ResourceKind, Sampling, SelectSpec,
     ShardedMeshExecutor, TokenId,
 };
 use magnitude_generation::{
@@ -21,8 +21,8 @@ use magnitude_scheduler::{
         WorkerReply,
     },
     publication::{
-        ModelUnloadCause, PublicationQueue, PublicationSender, PublishError, RequestError,
-        RequestTimings,
+        CapacityResource, ModelUnloadCause, PublicationQueue, PublicationSender, PublishError,
+        RequestError, RequestTimings, ServiceCapacityError,
     },
     serving::ServingCensus,
     worker::{Driven, Event, Reread, Wakes},
@@ -620,6 +620,24 @@ fn is_sharded_state_pressure_error(err: &str) -> bool {
         || err.contains("slab")
         || err.contains("exhausted")
         || err.contains("allocate sharded")
+}
+
+/// Map an unrecovered sharded execution error to the typed scheduler
+/// [`RequestError`] variant so VRAM / state capacity exhaustion surfaces as a
+/// retryable 503 (`InsufficientMemory` / `Overloaded`) rather than a client
+/// `400 invalid_request_error`.
+fn classify_sharded_request_error(err: String) -> RequestError {
+    if is_sharded_state_pressure_error(&err) {
+        let required =
+            magnitude_executor::mesh::sharded::extract_refused_allocation_bytes(&err).unwrap_or(0);
+        RequestError::Capacity(ServiceCapacityError {
+            resource: CapacityResource::Execution(ResourceKind::DeviceMemory),
+            required,
+            available: 0,
+        })
+    } else {
+        RequestError::Input(err)
+    }
 }
 
 /// Apply `retention` to `generation`, look up any reusable `MeshCheckpoint`
@@ -1720,7 +1738,7 @@ impl<E: ShardedExecutorOps> ShardedExecutionOwner<E> {
         if self.is_executor_quarantined() {
             return Err(self.quarantine_unload(Some(req), err));
         }
-        req.sender.fail(RequestError::Input(err));
+        req.sender.fail(classify_sharded_request_error(err));
         retire_request(&mut req.seq, &mut req.head_seq, &mut req.retirement);
         if self.active.is_empty() && self.prefix_cache.len() == 0 {
             if let Some(executor) = self.executor.as_mut() {
@@ -3969,6 +3987,7 @@ mod tests {
                 merger: VisionMerger {
                     norm: None,
                     reduction: CellReduction::Concatenate,
+                    padding: Default::default(),
                     standardize: None,
                     projection_norm: None,
                     stages: vec![MergerStage {
@@ -3982,6 +4001,7 @@ mod tests {
                     }],
                     feed_forward: None,
                     output_norm: None,
+                    framing: None,
                 },
             }));
 
@@ -6882,5 +6902,30 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn classify_sharded_request_error_maps_vram_refusal_to_retryable_capacity() {
+        let oom_err = "allocate output slot: the driver refused an allocation of 20971520 bytes: the device has 3997696 of its 25351356416 bytes free";
+        assert_eq!(
+            classify_sharded_request_error(oom_err.into()),
+            RequestError::Capacity(ServiceCapacityError {
+                resource: CapacityResource::Execution(ResourceKind::DeviceMemory),
+                required: 20_971_520,
+                available: 0,
+            })
+        );
+        assert_eq!(
+            classify_sharded_request_error("provision sharded drafter head state: allocation failed: out of space".into()),
+            RequestError::Capacity(ServiceCapacityError {
+                resource: CapacityResource::Execution(ResourceKind::DeviceMemory),
+                required: 0,
+                available: 0,
+            })
+        );
+        assert_eq!(
+            classify_sharded_request_error("deferred prefill priming".into()),
+            RequestError::Input("deferred prefill priming".into()),
+        );
     }
 }

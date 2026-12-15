@@ -51,18 +51,20 @@ pub use draft::{
 pub use family::{FamilyError, FamilyInputAdapter, MarkerTokens, ModelFamily};
 pub use images::{
     ImageCrop, ImageMarkers, SequentialImageInput, SpatialControls, cell_raster_controls,
-    image_crop_identity, image_crops,
+    image_crop_identity, image_crops, patch_raster_controls,
 };
 pub use inputs::{
     InputPreparationError, ModelInputAdapter, PreparedModelInput, PreparedVisionInput, TokenPlan,
     VisionPositionBlend, VisionSpatialControls,
 };
 pub use vision::{
-    CellReduction, LinearClamp, LinearPart, MergerStage, NormPart, PositionSampling, Standardize,
-    VisionActivation, VisionAttention, VisionAttentionScale, VisionAttentionSpan, VisionBlock,
-    VisionDescription, VisionFeedForward, VisionGatedConvolution, VisionLinear, VisionLinearSite,
-    VisionMerger, VisionNorm, VisionNormSite, VisionOperator, VisionPositions, VisionPreprocessing,
-    VisionResampling, VisionResize, VisionStem, VisionUp, VisionWeight,
+    CellGridPadding, CellReduction, FEATURE_LAYOUT_END, FEATURE_LAYOUT_PAD,
+    FEATURE_LAYOUT_ROW_END, FEATURE_LAYOUT_START, LinearClamp, LinearPart, MergerStage, NormPart,
+    PositionSampling, Standardize, VisionActivation, VisionAttention, VisionAttentionScale,
+    VisionAttentionSpan, VisionBlock, VisionDescription, VisionFeatureFraming, VisionFeedForward,
+    VisionGatedConvolution, VisionGridLayout, VisionLinear, VisionLinearSite, VisionMerger,
+    VisionNorm, VisionNormSite, VisionOperator, VisionPositions, VisionPreprocessing, VisionResampling,
+    VisionResize, VisionStem, VisionUp, VisionWeight,
 };
 
 /// Stable identity selected by a family adapter after artifact recognition.
@@ -953,6 +955,7 @@ pub enum WeightKind {
     Router,
     RouterInputNorm,
     RouterSelectionBias,
+    RouterMediaSelectionBias,
     SharedRouter,
     ExpertGate,
     ExpertUp,

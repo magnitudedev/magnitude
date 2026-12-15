@@ -39,6 +39,13 @@ export { previousInstallationUpgrade } from "./previous-installation-live"
 export { AppearancePreferences, AppearancePreferencesFailed, makeAppearancePreferences } from "./appearance-preferences"
 
 export { recoverWindowsUpdateDirectory, WindowsUpdateDirectoryFailed } from "./windows-update-directory"
+export {
+  DEFAULT_WINDOWS_FS_RETRY_DELAYS,
+  fsErrorCode,
+  isWindowsFsLockError,
+  retryWindowsFsEffect,
+  type WindowsFsOperation,
+} from "./windows-fs"
 
 export { ApplicationRuntime, InstallationLayout, standaloneInstallationRoot, ApplicationProfile, ApplicationRuntimeUnavailable, resolveInstalledApplicationRuntime, resolveApplicationProfile, applicationNativeHostPath, applicationServiceCommand, makeApplicationService } from "./application-bootstrap"
 export {

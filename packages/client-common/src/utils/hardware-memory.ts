@@ -1,6 +1,8 @@
 import { Option } from "effect"
 import type {
+  LocalInferenceAcceleratorId,
   LocalInferenceBackend,
+  LocalInferenceDeviceId,
   LocalInferenceHardware,
   LocalInferenceMemoryDomainId,
   ModelInstanceAllocation,
@@ -11,6 +13,13 @@ export type HardwareMemoryBreakdownStatus =
   | "rounding_adjusted"
   | "inconsistent"
   | "missing_free"
+
+export interface MemoryDomainLimitOverlay {
+  readonly tickLeftPct: number
+  readonly shadedLeftPct: number
+  readonly shadedWidthPct: number
+  readonly limitBytes: number
+}
 
 export interface HardwareMemoryDomainView {
   readonly id: LocalInferenceMemoryDomainId
@@ -26,6 +35,9 @@ export interface HardwareMemoryDomainView {
   readonly status: HardwareMemoryBreakdownStatus
   readonly notice: string | null
   readonly participatesInModelServing: boolean
+  readonly allocationCapacityBytes?: number
+  readonly configuredLimit?: LocalInferenceHardware["memoryDomains"][number]["configuredLimit"]
+  readonly limitOverlay: MemoryDomainLimitOverlay | null
 }
 
 export interface HardwareMemoryView {
@@ -53,6 +65,8 @@ export interface MemoryDomainBarLayout {
   readonly rightSegment: MemoryBarSegment | null
   /** Free headroom in the middle, present when observed. */
   readonly freeBytes: number | null
+  /** Hatched reserved/limit zone on the right edge when a user memory limit is configured. */
+  readonly limitOverlay: MemoryDomainLimitOverlay | null
 }
 
 const MIB = 1024 ** 2
@@ -129,15 +143,183 @@ export const deriveHardwareRoles = (hardware: LocalInferenceHardware): LocalHard
   }
 }
 
-/** Every memory domain's name: system or unified memory, or a device's accelerators and its GPU ordinal. */
+/** One device in the canonical user-facing order shared across CLI and UI surfaces. */
+export interface OrderedHardwareDevice {
+  /** 1-based device number shared across `devices list`, `devices set`, `memory show`, `memory set --device`, and GPU labels. */
+  readonly index: number
+  readonly accelerator: LocalInferenceHardware["accelerators"][number]
+  readonly role: LocalHardwareRole
+  readonly active: boolean
+  /** Active executor when in use, otherwise the accelerator's first executor. */
+  readonly primaryExecutor: LocalInferenceHardware["accelerators"][number]["executors"][number] | undefined
+  readonly deviceId: LocalInferenceDeviceId | undefined
+  readonly dedicatedMemoryBytes: Option.Option<number>
+  readonly placesOnHost: boolean
+  /** Discrete `PhysicalDevice` memory domains owned by this accelerator. */
+  readonly physicalDomainIds: readonly LocalInferenceMemoryDomainId[]
+  /** Physical GPU identity used for per-device VRAM limits (`limits.devices[physicalDeviceId]`). */
+  readonly physicalDeviceId: LocalInferenceAcceleratorId | undefined
+}
+
+/** One discrete `PhysicalDevice` memory domain ordered to match `orderedHardwareDevices(hardware)`. */
+export interface OrderedPhysicalMemoryDomain {
+  /** 1-based GPU number matching `orderedHardwareDevices(hardware)`. */
+  readonly index: number
+  readonly domain: LocalInferenceHardware["memoryDomains"][number]
+  readonly device: OrderedHardwareDevice | undefined
+  readonly physicalDeviceId: LocalInferenceAcceleratorId | undefined
+}
+
+const activeHardwareDeviceIds = (hardware: LocalInferenceHardware): ReadonlySet<LocalInferenceDeviceId> =>
+  new Set(
+    hardware.activeDeviceIds && hardware.activeDeviceIds.length > 0
+      ? hardware.activeDeviceIds
+      : [hardware.activeDeviceId],
+  )
+
+const parsePositiveDeviceIndex = (token: string): number | undefined => {
+  if (!/^\d+$/.test(token)) return undefined
+  const value = Number(token)
+  return Number.isSafeInteger(value) && value >= 1 ? value : undefined
+}
+
+/**
+ * The canonical 1-based device list shared across `devices list`, `devices set`,
+ * `memory show`, `memory set --device`, and GPU labels: discrete GPUs when present
+ * (otherwise all accelerators), active devices first in `deriveHardwareRoles` order.
+ */
+export const orderedHardwareDevices = (
+  hardware: LocalInferenceHardware,
+): readonly OrderedHardwareDevice[] => {
+  const roles = deriveHardwareRoles(hardware)
+  const activeIds = activeHardwareDeviceIds(hardware)
+  const discrete = roles.devices.filter(({ dedicatedMemoryBytes }) => Option.isSome(dedicatedMemoryBytes))
+  const list = discrete.length > 0 ? discrete : roles.devices
+  return list.map((device, i): OrderedHardwareDevice => {
+    const activeExec = device.accelerator.executors.find((executor) => activeIds.has(executor.deviceId))
+    const primaryExecutor = activeExec ?? device.accelerator.executors[0]
+    const domainIds = acceleratorMemoryDomainIds(device.accelerator)
+    const physicalDomains = hardware.memoryDomains.filter((domain) =>
+      domain.kind === "PhysicalDevice" && domainIds.has(domain.memoryDomainId))
+    const physicalDeviceId = physicalDomains.find((domain) => domain.physicalDeviceId !== undefined)?.physicalDeviceId
+      ?? (physicalDomains.length > 0 ? device.accelerator.acceleratorId : undefined)
+    return {
+      index: i + 1,
+      accelerator: device.accelerator,
+      role: device.role,
+      active: activeExec !== undefined,
+      primaryExecutor,
+      deviceId: primaryExecutor?.deviceId,
+      dedicatedMemoryBytes: device.dedicatedMemoryBytes,
+      placesOnHost: device.placesOnHost,
+      physicalDomainIds: physicalDomains.map((domain) => domain.memoryDomainId),
+      physicalDeviceId,
+    }
+  })
+}
+
+/**
+ * Every `PhysicalDevice` memory domain in canonical GPU order (`orderedHardwareDevices`),
+ * followed by any unattached physical domains in their reported order.
+ */
+export const orderedPhysicalMemoryDomains = (
+  hardware: LocalInferenceHardware,
+): readonly OrderedPhysicalMemoryDomain[] => {
+  const devices = orderedHardwareDevices(hardware)
+  const domainsById = new Map(hardware.memoryDomains.map((domain) => [domain.memoryDomainId, domain]))
+  const seen = new Set<LocalInferenceMemoryDomainId>()
+  const ordered: OrderedPhysicalMemoryDomain[] = []
+  let maxIndex = 0
+  for (const device of devices) {
+    if (device.physicalDomainIds.length === 0) continue
+    maxIndex = Math.max(maxIndex, device.index)
+    for (const domainId of device.physicalDomainIds) {
+      if (seen.has(domainId)) continue
+      const domain = domainsById.get(domainId)
+      if (!domain || domain.kind !== "PhysicalDevice") continue
+      seen.add(domainId)
+      ordered.push({
+        index: device.index,
+        domain,
+        device,
+        physicalDeviceId: domain.physicalDeviceId ?? device.physicalDeviceId,
+      })
+    }
+  }
+  for (const domain of hardware.memoryDomains) {
+    if (domain.kind !== "PhysicalDevice" || seen.has(domain.memoryDomainId)) continue
+    seen.add(domain.memoryDomainId)
+    maxIndex += 1
+    ordered.push({
+      index: maxIndex,
+      domain,
+      device: undefined,
+      physicalDeviceId: domain.physicalDeviceId,
+    })
+  }
+  return ordered
+}
+
+const deviceMatchesIdentifier = (device: OrderedHardwareDevice, token: string): boolean =>
+  device.deviceId === token
+  || device.accelerator.executors.some((executor) => executor.deviceId === token)
+  || device.physicalDeviceId === token
+  || device.accelerator.acceleratorId === token
+
+/** Resolves a 1-based device number (from `devices list`) or device/physical identifier. */
+export const resolveHardwareDevice = (
+  hardware: LocalInferenceHardware,
+  token: string,
+): Option.Option<OrderedHardwareDevice> => {
+  const trimmed = token.trim()
+  if (trimmed.length === 0) return Option.none()
+  const devices = orderedHardwareDevices(hardware)
+  const index = parsePositiveDeviceIndex(trimmed)
+  if (index !== undefined && index <= devices.length) {
+    return Option.fromNullable(devices[index - 1])
+  }
+  return Option.fromNullable(devices.find((device) => deviceMatchesIdentifier(device, trimmed)))
+}
+
+/**
+ * Resolves a discrete GPU target (`--device <N | physical-id | device-id>`) using the exact
+ * same 1-based ordering as `devices list` and `devices set`, returning its physical GPU identity
+ * for per-device VRAM limits.
+ */
+export const resolveDiscreteGpuPhysicalDeviceId = (
+  hardware: LocalInferenceHardware,
+  token: string,
+): Option.Option<LocalInferenceAcceleratorId> => {
+  const trimmed = token.trim()
+  if (trimmed.length === 0) return Option.none()
+  const discreteDevices = orderedHardwareDevices(hardware).filter((device) => device.physicalDomainIds.length > 0)
+  const index = parsePositiveDeviceIndex(trimmed)
+  if (index !== undefined) {
+    if (index <= discreteDevices.length) {
+      return Option.fromNullable(discreteDevices[index - 1]?.physicalDeviceId)
+    }
+    const orphan = orderedPhysicalMemoryDomains(hardware).find((entry) => entry.index === index)
+    return Option.fromNullable(orphan?.physicalDeviceId)
+  }
+  const byDevice = discreteDevices.find((device) => deviceMatchesIdentifier(device, trimmed))
+  if (byDevice !== undefined) {
+    return Option.fromNullable(byDevice.physicalDeviceId)
+  }
+  const byDomain = orderedPhysicalMemoryDomains(hardware).find((entry) => entry.physicalDeviceId === trimmed)
+  return Option.fromNullable(byDomain?.physicalDeviceId)
+}
+
+/** Every memory domain's name: system or unified memory, or a device's accelerators and its canonical GPU ordinal. */
 export const memoryDomainLabels = (
   hardware: LocalInferenceHardware,
 ): ReadonlyMap<LocalInferenceMemoryDomainId, string> => {
-  let physicalOrdinal = 0
+  const ordinalByDomain = new Map(
+    orderedPhysicalMemoryDomains(hardware).map(({ domain, index }) => [domain.memoryDomainId, index] as const),
+  )
   return new Map(hardware.memoryDomains.map((domain) => {
     if (domain.kind === "System") return [domain.memoryDomainId, "System memory"]
     if (domain.kind === "UnifiedMemory") return [domain.memoryDomainId, "Unified memory"]
-    physicalOrdinal += 1
+    const physicalOrdinal = ordinalByDomain.get(domain.memoryDomainId) ?? 1
     const accelerators = hardware.accelerators.filter((accelerator) =>
       acceleratorMemoryDomainIds(accelerator).has(domain.memoryDomainId))
     return [
@@ -191,7 +373,12 @@ export const deriveHardwareMemoryView = (
         ? acceleratorDomainIds
         : hardware.memoryDomains.map(({ memoryDomainId }) => memoryDomainId))
   const labels = memoryDomainLabels(hardware)
-  const domains = hardware.memoryDomains.map((domain): HardwareMemoryDomainView => {
+  const orderedPhysical = orderedPhysicalMemoryDomains(hardware)
+  let nextPhysical = 0
+  const orderedMemoryDomains = hardware.memoryDomains.map((domain) =>
+    domain.kind === "PhysicalDevice" ? orderedPhysical[nextPhysical++]!.domain : domain,
+  )
+  const domains = orderedMemoryDomains.map((domain): HardwareMemoryDomainView => {
     const allocation = Option.fromNullable(allocations.get(domain.memoryDomainId))
     const participatesInModelServing = fallbackModelServingDomainIds.has(domain.memoryDomainId)
       || Option.exists(allocation, (resident) =>
@@ -211,12 +398,20 @@ export const deriveHardwareMemoryView = (
       onNone: () => 0,
       onSome: (resident) => resident.contextBytes,
     })
+    const limitOverlay = computeMemoryLimitOverlay(domain.totalBytes, domain.configuredLimit)
     const base = {
       id: domain.memoryDomainId,
       label: labels.get(domain.memoryDomainId)!,
       kind: domain.kind,
       totalBytes: domain.totalBytes,
       participatesInModelServing,
+      ...(domain.allocationCapacityBytes !== undefined
+        ? { allocationCapacityBytes: domain.allocationCapacityBytes }
+        : {}),
+      ...(domain.configuredLimit !== undefined
+        ? { configuredLimit: domain.configuredLimit }
+        : {}),
+      limitOverlay,
     }
     if (freeBytes === null || usedBytes === null) return {
       ...base,
@@ -272,6 +467,28 @@ export const deriveHardwareMemoryView = (
 const capacityPercent = (bytes: number, totalBytes: number): number =>
   totalBytes > 0 ? (bytes / totalBytes) * 100 : 0
 
+export const computeMemoryLimitOverlay = (
+  totalBytes: number,
+  configuredLimit: LocalInferenceHardware["memoryDomains"][number]["configuredLimit"] | undefined,
+): MemoryDomainLimitOverlay | null => {
+  if (!configuredLimit || totalBytes <= 0) return null
+  const { maxBytes, reserveBytes } = configuredLimit
+  if (maxBytes === undefined && (reserveBytes === undefined || reserveBytes <= 0)) return null
+  const fromReserve = reserveBytes !== undefined && reserveBytes > 0
+    ? Math.max(0, totalBytes - reserveBytes)
+    : totalBytes
+  const fromMax = maxBytes !== undefined ? Math.min(totalBytes, maxBytes) : totalBytes
+  const limitBytes = Math.min(fromMax, fromReserve)
+  if (limitBytes >= totalBytes) return null
+  const tickLeftPct = capacityPercent(limitBytes, totalBytes)
+  return {
+    tickLeftPct,
+    shadedLeftPct: tickLeftPct,
+    shadedWidthPct: Math.max(0, 100 - tickLeftPct),
+    limitBytes,
+  }
+}
+
 /**
  * The participating memory domains to display as full-capacity bars, device memory first.
  * Falls back to all domains when none are marked participating.
@@ -317,5 +534,6 @@ export const memoryDomainBarLayout = (domain: HardwareMemoryDomainView): MemoryD
     leftSegments,
     rightSegment,
     freeBytes: domain.freeBytes,
+    limitOverlay: domain.limitOverlay,
   }
 }

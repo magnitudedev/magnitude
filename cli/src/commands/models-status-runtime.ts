@@ -55,7 +55,7 @@ import {
   withResolvedModelId,
   type CliModelsClient,
 } from "./inference-client"
-import { formatContext } from "./inference-format"
+import { formatContext, formatContextArgument } from "./inference-format"
 import { LocalModelJsonSchema } from "./json-schemas"
 import {
   ensureTrailingNewline,
@@ -511,7 +511,7 @@ export const renderModelDetail = (view: ModelDetailView): string => {
           onNone: () => [],
           onSome: ({ tokens }) => [[
             "Context",
-            `Fits at ${formatContext(tokens)} - magnitude models context ${model.modelId} ${formatContext(tokens).toLowerCase()}`,
+            `Fits at ${formatContext(tokens)} - magnitude models context ${model.modelId} ${formatContextArgument(tokens)}`,
           ]] as const,
         },
       ),

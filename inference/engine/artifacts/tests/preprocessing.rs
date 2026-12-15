@@ -320,3 +320,103 @@ fn oversized_preparation_is_refused_before_resizing_or_slicing() {
         assert!(error.contains("prepared image pixels exceed capacity"), "{error}");
     }
 }
+
+#[test]
+fn framed_token_budget_matches_deepseek41_grid_padding_and_bf16_rounding() {
+    let proc = configured(
+        14,
+        3,
+        ImageResize::FramedTokenBudget {
+            min_pixels: 295_936,
+            max_tokens: 1024,
+        },
+    );
+    // 1. Nominal 672x672 (48x48 patches = 16x16 cells -> 16*17 + 2 = 274 tokens).
+    assert_eq!(proc.resized_size(672, 672).unwrap(), (672, 672));
+
+    // 2. Non-multiple-of-3 patch grid: 600x600 (>= min_pixels) -> ceil to patch 14 = 602x602 (43x43 patches).
+    assert_eq!(proc.resized_size(600, 600).unwrap(), (602, 602));
+
+    // 3. Below min_pixels (295936 = 544^2): 100x200 upscales by sqrt(295936 / 20000) ~= 3.84666
+    //    -> h = int(100 * r) = 384 -> ceil(384/14)*14 = 392, w = int(200 * r) = 769 -> ceil(769/14)*14 = 770.
+    assert_eq!(proc.resized_size(100, 200).unwrap(), (392, 770));
+    // Transposed: 200x100 -> (770, 392).
+    assert_eq!(proc.resized_size(200, 100).unwrap(), (770, 392));
+
+    // 4. Above max_tokens = 1024: large square 2000x2000 shrinks to fit H_c*(W_c+1)+2 <= 1024.
+    //    ratio = 1.0 -> max_w_f = sqrt(1022.25) - 0.5 = 31.4726 -> floor = 31 cells -> 31*42 = 1302 px.
+    //    31 * 32 + 2 = 994 <= 1024.
+    assert_eq!(proc.resized_size(2000, 2000).unwrap(), (1302, 1302));
+
+    // 5. Transposed large asymmetric aspect: 1000x3000 vs 3000x1000 have different framed token counts
+    //    (because newlines scale with H_c, not W_c), so their solved sizes are not simple transposes.
+    let (h_wide, w_wide) = proc.resized_size(1000, 3000).unwrap();
+    let (h_tall, w_tall) = proc.resized_size(3000, 1000).unwrap();
+    for (bh, bw) in [(h_wide, w_wide), (h_tall, w_tall)] {
+        assert_eq!(bh % 14, 0);
+        assert_eq!(bw % 14, 0);
+        let ch = (bh / 14).div_ceil(3);
+        let cw = (bw / 14).div_ceil(3);
+        assert!(ch * (cw + 1) + 2 <= 1024, "({bh}, {bw}) exceeded 1024 tokens");
+    }
+    assert!(w_wide > h_wide && h_tall > w_tall);
+
+    // 6. Centered gray-127 padding + patch-raster order + BF16 rounding on a small synthetic budget.
+    let small = ImageProcessor::new(ImageProcessorConfig {
+        resize: ImageResize::FramedTokenBudget {
+            min_pixels: 0,
+            max_tokens: 64,
+        },
+        resampling: Resampling::Bicubic,
+        patch: 14,
+        merge: 3,
+        frames: 1,
+        mean: [0.5, 0.5, 0.5],
+        std: [0.5, 0.5, 0.5],
+    })
+    .unwrap();
+    // 14x20 white image -> canvas (14, 28); im_ratio = 20/14 < dest_ratio = 28/14 -> content (14, 20),
+    // off_x = round((28 - 20) * 0.5) = 4, so columns 0..4 and 24..28 are gray 127!
+    let mut encoded = Cursor::new(Vec::new());
+    DynamicImage::ImageRgb8(RgbImage::from_pixel(20, 14, Rgb([255, 255, 255])))
+        .write_to(&mut encoded, ImageFormat::Png)
+        .unwrap();
+    let prepared = small.prepare(&[encoded.into_inner()]).unwrap();
+    let grids = prepared
+        .tensors()
+        .iter()
+        .find(|t| t.name() == "image_grid_thw")
+        .unwrap();
+    let grid: Vec<i64> = grids
+        .data()
+        .chunks_exact(8)
+        .map(|b| i64::from_le_bytes(b.try_into().unwrap()))
+        .collect();
+    assert_eq!(grid, vec![1, 1, 2]); // 1x2 patch grid (not divisible by merge=3!)
+    let pixels = prepared
+        .tensors()
+        .iter()
+        .find(|t| t.name() == "pixel_values")
+        .unwrap();
+    assert_eq!(pixels.shape(), &[2, 3 * 14 * 14]);
+    let vals: Vec<f32> = pixels
+        .data()
+        .chunks_exact(4)
+        .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+        .collect();
+    // Every normalized pixel must be BF16-rounded (low 16 bits zero).
+    assert!(vals.iter().all(|v| v.to_bits() & 0xffff == 0));
+    // Column 0 of patch (0, 0) is gray-127 padding: (127/255 - 0.5)/0.5 rounded to BF16.
+    let expected_gray = {
+        let v = (127.0f32 / 255.0 - 0.5) / 0.5;
+        let bits = v.to_bits();
+        let lsb = (bits >> 16) & 1;
+        f32::from_bits(bits.wrapping_add(0x7fff + lsb) & 0xffff_0000)
+    };
+    assert_eq!(vals[0].to_bits(), expected_gray.to_bits());
+    // Column 4 of patch (0, 0) is white content (+1.0).
+    assert_eq!(vals[4], 1.0);
+    // Column 13 of patch (0, 1) (x = 27) is right gray-127 padding.
+    let patch1_base = 3 * 14 * 14;
+    assert_eq!(vals[patch1_base + 13].to_bits(), expected_gray.to_bits());
+}

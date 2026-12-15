@@ -3125,6 +3125,7 @@ impl<'r, 'a, G: GraphDraft + 'a> BlockPass<'r, 'a, G> {
                             &Dim::from(rows),
                             epsilon,
                             None,
+                            None,
                         )?;
                         if let Some(inputs) = step {
                             *step_inputs = Some(inputs);
@@ -3164,6 +3165,7 @@ impl<'r, 'a, G: GraphDraft + 'a> BlockPass<'r, 'a, G> {
                             RoutedSum::Residual,
                             &Dim::from(rows),
                             epsilon,
+                            None,
                             None,
                         )?;
                         if let Some(inputs) = step {

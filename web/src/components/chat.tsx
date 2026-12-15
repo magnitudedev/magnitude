@@ -10,6 +10,7 @@ import {
 import { Cause, DateTime, Effect, Option, Schema } from "effect"
 import {
   chatMessages,
+  type ChatUserMessage,
   generateSessionId,
   type InferenceModel,
   liveResponse,
@@ -21,6 +22,7 @@ import {
   type WatchedChat,
 } from "@magnitudedev/sdk"
 import {
+  carryoverChatTurnToNewDraft,
   chatComposerText,
   chatComposerUploads,
   chatDraft,
@@ -34,6 +36,7 @@ import {
   hasPendingImageUpload,
   localModelResidency,
   type PendingUpload,
+  readStoredChatAttachment,
   reasoningEffortFor,
   selectedChat,
   type ChatRequestSettings,
@@ -175,18 +178,31 @@ function ChatView({
   const active = Option.getOrUndefined(runningResponse(messages))
   const input = useRef<HTMLTextAreaElement>(null)
   const scroller = useRef<HTMLDivElement>(null)
-  /** A new chat with this model, its draft `text`: empty, or the message a chat that outgrew its context couldn't answer. */
-  const startNewChat = (text = "") => {
+  /** Starts a new chat with this model: empty, or carrying over a turn whose chat outgrew its context. */
+  const startNewChat = (
+    carryover?: { readonly asked: ChatUserMessage; readonly responseId: MessageId },
+  ) => {
     clearError()
-    select(null)
     revokeUploadPreviews(registry.get(chatDraft(null)).uploads)
     // The new chat keeps this model and starts from its settings.
-    setNewDraft({
-      text,
-      uploads: [],
-      settings: { model: effectiveSettings.model },
-      submitted: null,
-    })
+    const nextSettings = { model: effectiveSettings.model }
+    if (carryover && id !== null) {
+      void carryoverChatTurnToNewDraft(
+        registry,
+        nextSettings,
+        { chatId: id, sourceDraft: draft, asked: carryover.asked, responseId: carryover.responseId },
+        (chatId, attachmentId) => readStoredChatAttachment(registry, client, chatId, attachmentId),
+      )
+    } else {
+      registry.set(chatUploadPreparations(null), [])
+      setNewDraft({
+        text: carryover?.asked.text ?? "",
+        uploads: [],
+        settings: nextSettings,
+        submitted: null,
+      })
+    }
+    select(null)
     input.current?.focus()
   }
   const follow = useRef(true)
@@ -419,7 +435,10 @@ function ChatView({
                           ? () => void submit(message.id)
                           : undefined
                       }
-                      newChat={pending ? undefined : () => { const asked = messages[index - 1]; startNewChat(asked?._tag === "user" ? asked.text : "") }}
+                      newChat={pending ? undefined : () => {
+                        const asked = messages[index - 1]
+                        startNewChat(asked?._tag === "user" ? { asked, responseId: message.id } : undefined)
+                      }}
                       notify={setNotice}
                     />
                   )

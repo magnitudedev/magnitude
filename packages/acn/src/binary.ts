@@ -11,17 +11,21 @@ import { defaultDataDir } from "./data-dir"
 import { ACN_EXECUTABLE_NAME } from "@magnitudedev/release/executables"
 
 const debug = Options.boolean("debug")
-const port = Options.integer("port").pipe(Options.withDefault(10100))
+const port = Options.integer("port").pipe(Options.optional)
 const dataDir = Options.text("data-dir").pipe(Options.withDefault(defaultDataDir()))
 
 const launchServer = (options: {
-  readonly port: number
+  readonly port: Option.Option<number>
   readonly debug: boolean
   readonly dataDir: string
 }) => Effect.scoped(Effect.gen(function* () {
   yield* installOwnerGuard
   const owner = yield* makeAcnOwnerControl
-  yield* launchAcnServer(options, owner)
+  yield* launchAcnServer({
+    debug: options.debug,
+    dataDir: options.dataDir,
+    ...(Option.isSome(options.port) ? { port: options.port.value } : {}),
+  }, owner)
 }))
 
 const serve = Command.make("serve", { port, debug, dataDir }, launchServer).pipe(

@@ -248,6 +248,7 @@ fn a_job_commit_limit_bounds_the_scope() {
             limit_bytes: 8 * GB,
             used_bytes: 6 * GB,
             reclaimable_bytes: 0,
+            floor_bytes: 0,
         }]
     );
     let sample = sample(&machine);
@@ -279,6 +280,7 @@ fn a_job_working_set_limit_is_a_physical_scope() {
             limit_bytes: 5 * GB,
             used_bytes: 2 * GB,
             reclaimable_bytes: 0,
+            floor_bytes: 0,
         }]
     );
     let sample = sample(&machine);
@@ -695,4 +697,39 @@ fn pagefile_policy_parsing_and_expansion_room() {
         },
     );
     assert_eq!(full_disk, 0);
+}
+
+/// User `reserve_bytes` deducts cleanly beyond `windows_floor` from both physical
+/// supply and pagefile commit headroom while keeping `PressureLevel` strictly on
+/// `windows_floor` and preserving `used = total - supply` (zero accounting drift).
+#[test]
+fn windows_user_reserve_bounds_commit_without_false_pressure_or_drift() {
+    let mut machine = Machine::new();
+    machine.status.ullAvailPageFile = 12 * GB;
+    let baseline = sample(&machine);
+    let floor = windows_floor(64 * GB);
+    assert_eq!(baseline.pressure, Some(PressureLevel::Normal));
+    assert_eq!(baseline.supply.total(), 12 * GB - floor);
+    let baseline_used = (baseline.total as i128) - baseline.supply.signed_total();
+
+    let limit = seismic_topology::StoreMemoryLimit {
+        max_bytes: Some(32 * GB),
+        reserve_bytes: Some(8 * GB),
+    };
+    let limited = memory::sample_with_limits(&machine, &limit);
+    let extra = 8 * GB - floor;
+    assert_eq!(limited.pressure, Some(PressureLevel::Normal));
+    assert_eq!(limited.user_reserve, extra);
+    assert_eq!(limited.user_cap, Some(32 * GB));
+    assert_eq!(limited.total, 64 * GB - extra);
+    assert_eq!(limited.supply.total(), 4 * GB);
+    let limited_used = (limited.total as i128) - limited.supply.signed_total();
+    assert_eq!(limited_used, baseline_used);
+
+    // Even when `ullAvailPageFile` drops below `reserve_bytes` (but remains well above
+    // `windows_floor`), usable supply goes to 0 without triggering false Warn/Critical.
+    machine.status.ullAvailPageFile = 6 * GB;
+    let below_reserve = memory::sample_with_limits(&machine, &limit);
+    assert_eq!(below_reserve.pressure, Some(PressureLevel::Normal));
+    assert_eq!(below_reserve.supply.total(), 0);
 }

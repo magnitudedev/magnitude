@@ -65,6 +65,14 @@ native draft_rows for metal from "metal/draft_rows.metal":
 
 # CUDA shares the standard projection row bands. Large classes stage each
 # normalized row/stream once and share combine weight tiles across rows.
+# Single-stream 16-bit dense combine weights (`dense_bytes(CW) == 2`) stage
+# both A and B at 128-byte XOR-swizzled pitch (`projection::GemmShape::STAGE_DENSE`):
+#   SmallGemm (BM=64, 3 stages): 3 * (64 * 128 + 128 * 128) = 73,728 B
+#   LargeGemm (BM=128, 2 stages): 2 * (128 * 128 + 128 * 128) = 65,536 B
+# On 64 KiB-SMEM devices (e.g. Turing sm_75, `shared_bytes_per_group < 73728`),
+# 16-bit dense combine weights skip `draft_rows_gemm_small` and fall through to
+# `draft_rows_gemm` (65,536 B). Packed quants and F32 match their non-STAGE_DENSE
+# `GemmActiveShape::LAYOUT_BYTES` bounds (`projection.cuh`).
 native draft_rows for cuda from "cuda/draft_rows.cu":
     static (D)
     where D % 64 == 0
@@ -77,14 +85,14 @@ native draft_rows for cuda from "cuda/draft_rows.cu":
         threadgroups (1, M * S, 1)
         threads_per_threadgroup (256, 1, 1)
         shared_bytes (8 * D)
-    launch draft_rows_gemm_small when M * S > 16 and M * S <= 64:
+    launch draft_rows_gemm_small when M * S > 16 and M * S <= 64 and (dense_bytes(CW) != 2 or device.shared_bytes_per_group >= 73728):
         threadgroups (ceil_div(D, 128), 1, 1)
         threads_per_threadgroup (256, 1, 1)
-        shared_bytes (3 * (64 * 144 + 10240) + 2048)
-    launch draft_rows_gemm when M * S > 64:
+        shared_bytes (min(1, dense_bytes(CW) / 2) * (1 - min(1, dense_bytes(CW) / 4)) * (3 * (64 * 128 + 128 * 128)) + (1 - min(1, dense_bytes(CW) / 2) * (1 - min(1, dense_bytes(CW) / 4))) * (3 * (64 * 144 + packed(CW) * 10240) + packed(CW) * 2048))
+    launch draft_rows_gemm when M * S > 64 or (M * S > 16 and dense_bytes(CW) == 2 and device.shared_bytes_per_group < 73728):
         threadgroups (ceil_div(D, 128), ceil_div(M * S, 128), 1)
         threads_per_threadgroup (256, 1, 1)
-        shared_bytes (2 * (128 * 144 + 10240) + 2048)
+        shared_bytes (min(1, dense_bytes(CW) / 2) * (1 - min(1, dense_bytes(CW) / 4)) * (2 * (128 * 128 + 128 * 128)) + (1 - min(1, dense_bytes(CW) / 2) * (1 - min(1, dense_bytes(CW) / 4))) * (2 * (128 * 144 + packed(CW) * 10240) + packed(CW) * 2048))
 
 native draft_rows for vulkan from "vulkan/draft_rows.comp":
     static (D)

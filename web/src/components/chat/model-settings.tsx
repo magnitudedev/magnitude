@@ -1,6 +1,6 @@
 import { useRef, useState } from "react"
 import { Option, Schema } from "effect"
-import { Result, useAtomSet, useAtomValue } from "@effect-atom/atom-react"
+import { Atom, Result, useAtomSet, useAtomValue } from "@effect-atom/atom-react"
 import { type InferenceModel, RequestedResponseSettings, type SavedChatModelDefaults, ServingModelId } from "@magnitudedev/sdk"
 import {
   changedChatDefaults,
@@ -9,12 +9,14 @@ import {
   reasoningEffortFor,
   reasoningLevels,
   type ChatRequestSettings,
+  localModelResidency,
   useAgentClient,
 } from "@magnitudedev/client-common"
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../ui/select"
 import { SettingsGroup, SettingsRow } from "../settings-row"
 import { ErrorNotice } from "../error-notice"
 import { ChatSettingsFields } from "./settings"
+import { sortPickerModels, type PickerModel } from "./model-picker"
+import { ModelSettingsPicker } from "./model-settings-picker"
 import { chatModelsPending, useChatModels } from "./served-models"
 import { ChatModelSettingsSkeleton } from "./skeletons"
 import { errorText } from "./shared"
@@ -22,19 +24,48 @@ import { errorText } from "./shared"
 const SAVE_DELAY_MS = 400
 
 /**
+ * The downloaded model (its local model id) whose chat settings Settings should open on, set by that model's
+ * "Chat settings" shortcut on the Models page and spent when Settings opens.
+ */
+export const chatSettingsTarget = Atom.keepAlive(Atom.make<string | null>(null))
+
+/**
  * Settings → Chat: each model's settings, which every chat with that model uses from its next message. A chat
  * itself chooses only its model and thinking level.
  */
-export function ChatModelSettings({ onOpenModels }: { onOpenModels?: () => void } = {}) {
+export function ChatModelSettings({ onOpenModels, initialModel }: { onOpenModels?: () => void; initialModel?: string } = {}) {
   const client = useAgentClient()
   const { result, local, models, localFor, nameOf, contextFor, contextLimitFor } = useChatModels()
   const savedResult = useAtomValue(client.Chat.ListChatModelDefaults({})).result
   const [chosen, setChosen] = useState<string | undefined>(undefined)
-  const model = models.find(entry => entry.id === chosen) ?? models[0]
+  // The model on show, so the default stays put when another model loads or a list refresh reorders the picker.
+  const shown = useRef<string | undefined>(undefined)
   if (Result.isFailure(result) || Result.isFailure(savedResult)) return <ErrorNotice title="Couldn’t read chat settings" description={errorText(Result.isFailure(result) ? result : savedResult) ?? "Try again."} />
   if (chatModelsPending({ servable: result, local, defaults: savedResult, models })) return <ChatModelSettingsSkeleton />
   if (!Result.isSuccess(result) || !Result.isSuccess(savedResult)) return null
-  if (!model) return <p className="text-sm text-slate-500">Download a model to set its chat settings.</p>
+  const saved = savedResult.value
+  // The picker's rows, in its order: without a choice or a shortcut, Settings opens on the first (a loaded model).
+  const pickerModels = sortPickerModels(models.map((entry): PickerModel => {
+    const found = localFor(entry.id)
+    return {
+      model: entry,
+      name: nameOf(entry),
+      context: contextFor(entry),
+      loaded: found !== undefined && Option.exists(localModelResidency(found), (residency) => residency._tag === "Ready"),
+      note: ServingModelId.make(entry.id) in saved ? "Custom settings" : null,
+    }
+  }))
+  const targeted = initialModel === undefined ? undefined : models.find(entry => localFor(entry.id)?.modelId === initialModel)?.id
+  // A shortcut to a model chat can't use now (it stopped fitting or went away since): say so instead of opening
+  // another model's settings, which could then be edited by mistake.
+  if (initialModel !== undefined && targeted === undefined && chosen === undefined && pickerModels.length > 0) return <SettingsGroup>
+    <SettingsRow label="Model" hint="The model you opened can't be used for chat right now, so it has no chat settings. Choose a model to set."
+      control={<ModelSettingsPicker models={pickerModels} model={undefined} onModel={setChosen} />} />
+  </SettingsGroup>
+  const current = pickerModels.find(entry => entry.model.id === (chosen ?? targeted ?? shown.current)) ?? pickerModels[0]
+  const model = current?.model
+  if (!current || !model) return <p className="text-sm text-slate-500">Download a model to set its chat settings.</p>
+  shown.current = model.id
   const localModel = localFor(model.id)
   const limit = contextLimitFor(model)
   const contextMode = localModel?.contextChoice._tag === "Fixed"
@@ -45,12 +76,9 @@ export function ChatModelSettings({ onOpenModels }: { onOpenModels?: () => void 
   return <>
     <SettingsGroup>
       <SettingsRow label="Model" hint="Each model keeps its own settings. Every chat with it uses them from its next message."
-        control={<Select items={models.map(entry => ({ value: entry.id, label: nameOf(entry) }))} value={model.id} onValueChange={next => setChosen(next ?? undefined)}>
-          <SelectTrigger aria-label="Model to set" className="w-64 text-[13px]"><SelectValue /></SelectTrigger>
-          <SelectContent>{models.map(entry => <SelectItem key={entry.id} value={entry.id}>{nameOf(entry)}</SelectItem>)}</SelectContent>
-        </Select>} />
+        control={<ModelSettingsPicker models={pickerModels} model={current} onModel={setChosen} />} />
     </SettingsGroup>
-    <ModelSettings key={model.id} model={model} saved={savedResult.value} context={contextFor(model)} contextLimit={limit} contextMode={contextMode} onOpenModels={onOpenModels} />
+    <ModelSettings key={model.id} model={model} saved={saved} context={contextFor(model)} contextLimit={limit} contextMode={contextMode} onOpenModels={onOpenModels} />
   </>
 }
 

@@ -6,6 +6,7 @@ import { homedir } from "node:os"
 import { ProcessGroupControllerLive } from "@magnitudedev/utils/process-groups/native"
 import { Effect, Layer, Option, Schema } from "effect"
 import { MAGNITUDE_RPC_VERSION } from "@magnitudedev/sdk"
+import { resolveServicePort } from "@magnitudedev/storage"
 import { ApplicationLaunchFailed, launchApplicationProcess, makeApplicationClient } from "./application-client"
 import { NativeHost, NativeHostUnavailable, nativeHostLayer } from "./index"
 import { WindowsProcessObserver, WindowsProcessObserverUnavailable, nativeWindowsProcessObserverLayer } from "./windows-process-observer"
@@ -22,7 +23,13 @@ export const makeDesktopApplicationHost = (developmentRepository: Option.Option<
   const development = Option.isSome(developmentRepository)
   const desktopIsolatedProfile = development || process.env.MAGNITUDE_DEV_DATA_DIR !== undefined
   const desktopDataDirectory = process.env.MAGNITUDE_DEV_DATA_DIR ?? join(homedir(), development ? ".magnitude-desktop-dev" : ".magnitude")
-  const desktopServiceOrigin = `http://127.0.0.1:${desktopIsolatedProfile ? process.env.MAGNITUDE_DEV_PORT ?? "11101" : "10100"}`
+  const desktopServicePort = resolveServicePort({
+    dataDirectory: desktopDataDirectory,
+    isolated: desktopIsolatedProfile,
+    environment: process.env,
+    platform: process.platform,
+  })
+  const desktopServiceOrigin = `http://127.0.0.1:${desktopServicePort}`
   const developmentAddon = Option.map(developmentRepository, repository => join(repository, `packages/daemon-management/dist/native/win32-${process.arch}/desktop-host.node`))
   const hostNative = windowsNative?.host ?? Option.match(developmentAddon, {
     onNone: () => Layer.effect(NativeHost, Effect.fail(new NativeHostUnavailable({ message: "The CLI installation is missing its native Windows adapter. Reinstall Magnitude CLI." }))),
@@ -72,9 +79,10 @@ export const makeDesktopApplicationHost = (developmentRepository: Option.Option<
         yield* exists(join(bundle, "Contents/Frameworks/Electron Framework.framework"))
         yield* waitForMacApplicationInstallation(bundle).pipe(Effect.provide(NativeMacApplicationInstallation),
           Effect.mapError(error => new ApplicationLaunchFailed({ message: error.message })))
+        const portEnv = process.env.MAGNITUDE_PORT?.trim()
         return yield* launchApplicationProcess({
           executable: "/usr/bin/open",
-          arguments: ["-n", ...(intent === "EnsureRunning" ? ["-g", "-j"] : []), ...macOpenProxyEnvArguments(process.env), "-a", bundle, "--args", ...argumentsForIntent],
+          arguments: ["-n", ...(intent === "EnsureRunning" ? ["-g", "-j"] : []), ...macOpenProxyEnvArguments(process.env), ...(portEnv ? ["--env", `MAGNITUDE_PORT=${portEnv}`] : []), "-a", bundle, "--args", ...argumentsForIntent],
           environment,
         }, observe)
       }

@@ -25,6 +25,79 @@ use magnitude_service_contracts::models::{
 /// The failure code of a load that fits the machine but could not be given its memory.
 pub const MEMORY_SHORTAGE_FAILURE_CODE: &str = "memory_shortage";
 
+/// The failure code of a load or serving worker terminated by GPU device loss.
+pub const DEVICE_LOST_FAILURE_CODE: &str = "device_lost";
+
+/// Consecutive `device_lost` failures without a healthy recovery before
+/// automatic inference-triggered loads trip the circuit breaker.
+///
+/// One transient `device_lost` allows a single recovery attempt so a transient
+/// GPU reset can self-heal; a second consecutive `device_lost` confirms the
+/// fault persists and halts automatic reloads until an explicit model load
+/// (`ResidencyAcquisition::Warm`) or service/hardware reset.
+const DEVICE_LOST_TRIP_THRESHOLD: u32 = 2;
+
+/// Minimum time a `Ready` instance must remain alive without failing before
+/// its stability clears a prior `device_lost` streak.
+const DEVICE_LOST_HEALTHY_WINDOW: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Single-owner circuit breaker for consecutive GPU `device_lost` failures in
+/// [`ModelResidency`].
+#[derive(Default)]
+struct DeviceLostBreaker {
+    consecutive: u32,
+    last_message: Option<String>,
+}
+
+impl DeviceLostBreaker {
+    fn is_tripped(&self) -> bool {
+        self.consecutive >= DEVICE_LOST_TRIP_THRESHOLD
+    }
+
+    fn reset(&mut self) {
+        self.consecutive = 0;
+        self.last_message = None;
+    }
+
+    fn tripped_message(&self) -> String {
+        let base = format!(
+            "automatic model recovery paused after {} consecutive GPU device loss failures; reload the model explicitly or restart the service once the GPU has recovered",
+            self.consecutive,
+        );
+        match &self.last_message {
+            Some(detail) if !detail.is_empty() => format!("{base} (last failure: {detail})"),
+            _ => base,
+        }
+    }
+
+    fn tripped_inventory_error(&self) -> InventoryError {
+        InventoryError::ModelOperation {
+            code: DEVICE_LOST_FAILURE_CODE.to_owned(),
+            message: self.tripped_message(),
+            retryable: false,
+        }
+    }
+
+    /// Record a `device_lost` failure (during load or while serving). Returns
+    /// the failure unchanged below threshold (`retryable: true` for a single
+    /// transient loss), or non-retryable with breaker-tripped guidance once
+    /// [`DEVICE_LOST_TRIP_THRESHOLD`] consecutive failures occur.
+    fn record(&mut self, failure: ModelOperationFailure) -> ModelOperationFailure {
+        debug_assert_eq!(failure.code(), DEVICE_LOST_FAILURE_CODE);
+        self.consecutive = self.consecutive.saturating_add(1);
+        self.last_message = Some(failure.message());
+        if self.is_tripped() {
+            ModelOperationFailure::new(
+                DEVICE_LOST_FAILURE_CODE,
+                self.tripped_message(),
+                false,
+            )
+        } else {
+            failure
+        }
+    }
+}
+
 /// Observes model loading: its stage and completed fraction in `[0, 1]`.
 pub type LoadingObserver = Arc<dyn Fn(ModelLoadStage, f32, Option<ModelLoadDetails>) + Send + Sync>;
 
@@ -221,6 +294,7 @@ struct ReadyResidency<R> {
     stable_auto_key: Option<String>,
     resources: ResidentResources<R>,
     idle_deadline: Option<tokio::time::Instant>,
+    ready_since: tokio::time::Instant,
 }
 
 impl<R> ReadyResidency<R> {
@@ -875,6 +949,8 @@ pub struct ModelResidency<D: ModelResidencyDriver> {
     /// Whether residency has demand for the device, as it last stood: its end is the driver's
     /// to act on ([`ModelResidencyDriver::demand_ended`]).
     demanded: bool,
+    /// Circuit breaker tracking consecutive `device_lost` failures across loads and serving.
+    device_lost: DeviceLostBreaker,
 }
 
 impl<D: ModelResidencyDriver> ModelResidency<D> {
@@ -892,6 +968,7 @@ impl<D: ModelResidencyDriver> ModelResidency<D> {
             next_lease_token: 1,
             idle: None,
             demanded: false,
+            device_lost: DeviceLostBreaker::default(),
         }
     }
 
@@ -1101,6 +1178,18 @@ impl<D: ModelResidencyDriver> ModelResidency<D> {
         }
         if let Some(failure) = self.retirement_failure() {
             let _ = waiter.reply.send(Err(Self::inventory_failure(failure)));
+            return;
+        }
+        if waiter.is_warm() && self.device_lost.is_tripped() {
+            tracing::info!(
+                model.id = %waiter.target.model_id,
+                "clearing device_lost circuit breaker on explicit model load"
+            );
+            self.device_lost.reset();
+        } else if waiter.is_inference() && self.device_lost.is_tripped() {
+            let _ = waiter
+                .reply
+                .send(Err(self.device_lost.tripped_inventory_error()));
             return;
         }
         let had_queue = !self.queue.is_empty();
@@ -1619,6 +1708,7 @@ impl<D: ModelResidencyDriver> ModelResidency<D> {
                         leases: std::collections::BTreeSet::new(),
                     },
                     idle_deadline: None,
+                    ready_since: tokio::time::Instant::now(),
                 };
                 for waiter in loading.waiters.drain(..) {
                     match waiter.purpose {
@@ -1644,6 +1734,7 @@ impl<D: ModelResidencyDriver> ModelResidency<D> {
                 self.reconcile_waiters();
             }
             Err(failure) => {
+                let failure = self.record_failure(failure);
                 for waiter in loading.waiters.drain(..) {
                     let _ = waiter.reply.send(Err(Self::inventory_failure(&failure)));
                 }
@@ -1666,6 +1757,9 @@ impl<D: ModelResidencyDriver> ModelResidency<D> {
             self.state = state;
             return;
         };
+        if ready.ready_since.elapsed() >= DEVICE_LOST_HEALTHY_WINDOW {
+            self.device_lost.reset();
+        }
         let stopping = ready.stopping(reason);
         if reason == ModelReleaseReason::UserStop || ready.resources.leases.is_empty() {
             let control = self.controller.start_worker_release(
@@ -1786,6 +1880,31 @@ impl<D: ModelResidencyDriver> ModelResidency<D> {
         }
     }
 
+    fn record_failure(&mut self, failure: ModelOperationFailure) -> ModelOperationFailure {
+        if failure.code() != DEVICE_LOST_FAILURE_CODE {
+            return failure;
+        }
+        let failure = self.device_lost.record(failure);
+        if self.device_lost.is_tripped() {
+            tracing::warn!(
+                consecutive = self.device_lost.consecutive,
+                "device_lost circuit breaker tripped; rejecting automatic inference loads until explicit reload"
+            );
+            let mut retained = std::collections::VecDeque::with_capacity(self.queue.len());
+            while let Some(waiter) = self.queue.pop_front() {
+                if waiter.is_inference() {
+                    let _ = waiter
+                        .reply
+                        .send(Err(self.device_lost.tripped_inventory_error()));
+                } else {
+                    retained.push_back(waiter);
+                }
+            }
+            self.queue = retained;
+        }
+        failure
+    }
+
     fn worker_failed(&mut self, instance_id: ModelInstanceId, failure: ModelOperationFailure) {
         let ResidencyState::Ready(ready) = &self.state else {
             return;
@@ -1798,6 +1917,10 @@ impl<D: ModelResidencyDriver> ModelResidency<D> {
         else {
             unreachable!()
         };
+        if ready.ready_since.elapsed() >= DEVICE_LOST_HEALTHY_WINDOW {
+            self.device_lost.reset();
+        }
+        let failure = self.record_failure(failure);
         self.begin_failed_release(ready.instance, ready.resources.worker, failure);
     }
 
@@ -1939,6 +2062,19 @@ impl<D: ModelResidencyDriver> ModelResidency<D> {
         while let Some(waiter) = self.queue.pop_front() {
             if waiter.reply.is_closed() {
                 continue;
+            }
+            if waiter.is_inference() && self.device_lost.is_tripped() {
+                let _ = waiter
+                    .reply
+                    .send(Err(self.device_lost.tripped_inventory_error()));
+                continue;
+            }
+            if waiter.is_warm() && self.device_lost.is_tripped() {
+                tracing::info!(
+                    model.id = %waiter.target.model_id,
+                    "clearing device_lost circuit breaker on queued explicit model load"
+                );
+                self.device_lost.reset();
             }
             self.start_loading(waiter);
             break;
@@ -4181,6 +4317,335 @@ mod tests {
 
         client.stop(instance_b).await.expect("cleanup stop");
         let _ = load_b.await;
+        actor.abort();
+    }
+
+    fn test_prepared(model: &str) -> PreparedResidency<String> {
+        PreparedResidency {
+            package_ids: vec![ModelPackageId(format!("pkg-{model}"))],
+            allocation: allocation(1),
+            device: test_device(),
+            devices: Vec::new(),
+            mesh: None,
+            worker: Arc::new(TestResidencyWorker::default()),
+            resident: model.to_owned(),
+        }
+    }
+
+    /// Issue #571 regression: 1 transient `device_lost` allows one recovery
+    /// attempt, while 2 consecutive `device_lost` failures trip the circuit
+    /// breaker so subsequent inference requests fail immediately (`retryable:
+    /// false`) without spawning any worker.
+    #[tokio::test]
+    async fn consecutive_device_lost_trips_circuit_breaker_and_stops_spawning_workers() {
+        let (client, mut loads, _, actor) = test_residency(false);
+        let inference = || ResidencyAcquisition::Inference { progress: None };
+
+        // 1st inference load fails with device_lost -> retryable: true (1 transient allowed).
+        let first = tokio::spawn({
+            let client = client.clone();
+            async move { client.acquire(test_target("model-a"), inference()).await }
+        });
+        let (first_id, _) = loads.recv().await.expect("first worker spawned");
+        client.load_completion().finish(
+            first_id,
+            Err(ModelOperationFailure::new("device_lost", "vkGetQueryPoolResults: device lost", true)),
+        );
+        let err = first.await.unwrap().err().expect("first load fails");
+        assert!(
+            matches!(
+                err,
+                InventoryError::ModelOperation {
+                    ref code,
+                    retryable: true,
+                    ..
+                } if code == "device_lost"
+            ),
+            "first transient device_lost must remain retryable: {err:?}"
+        );
+
+        // 2nd inference load is allowed as a single recovery attempt; failing again trips the breaker.
+        let second = tokio::spawn({
+            let client = client.clone();
+            async move { client.acquire(test_target("model-a"), inference()).await }
+        });
+        let (second_id, _) = loads.recv().await.expect("second recovery worker spawned");
+        client.load_completion().finish(
+            second_id,
+            Err(ModelOperationFailure::new("device_lost", "vkWaitSemaphores: device lost", true)),
+        );
+        let err = second.await.unwrap().err().expect("second load fails");
+        assert!(
+            matches!(
+                err,
+                InventoryError::ModelOperation {
+                    ref code,
+                    retryable: false,
+                    ..
+                } if code == "device_lost"
+            ),
+            "second consecutive device_lost must trip the breaker as non-retryable: {err:?}"
+        );
+
+        // 3rd inference request must fail immediately (0ms) without spawning a worker.
+        let third = tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            client.acquire(test_target("model-a"), inference()),
+        )
+        .await
+        .expect("tripped circuit breaker must fail immediately without entering Loading");
+        let err = third.err().expect("third request rejected by tripped breaker");
+        assert!(
+            matches!(
+                err,
+                InventoryError::ModelOperation {
+                    ref code,
+                    retryable: false,
+                    ..
+                } if code == "device_lost"
+            ),
+            "tripped breaker must return non-retryable device_lost: {err:?}"
+        );
+        assert!(
+            loads.try_recv().is_err(),
+            "tripped breaker must never spawn another worker for automatic inference"
+        );
+
+        actor.abort();
+    }
+
+    /// Issue #571 regression: `Unloaded(DeviceLost)` followed by
+    /// `LoadFailed(DeviceLost)` trips the breaker; an explicit manual load
+    /// (`ResidencyAcquisition::Warm`) resets the breaker and recovers.
+    #[tokio::test]
+    async fn device_lost_breaker_covers_unloaded_then_load_failed_and_resets_on_explicit_load() {
+        let (client, mut loads, _, actor) = test_residency(false);
+        let inference = || ResidencyAcquisition::Inference { progress: None };
+
+        // Bring instance 1 to Ready.
+        let load1 = tokio::spawn({
+            let client = client.clone();
+            async move { client.acquire(test_target("model-a"), inference()).await }
+        });
+        let (id1, _) = loads.recv().await.expect("worker 1 spawned");
+        client.load_completion().finish(id1.clone(), Ok(test_prepared("model-a")));
+        let ResidencyGrant::Lease(lease1) = load1.await.unwrap().expect("worker 1 ready") else {
+            panic!("expected lease");
+        };
+        drop(lease1);
+
+        // Resident worker fails with Unloaded(DeviceLost) -> consecutive = 1.
+        client.notifier().send(ResidencyNotification::WorkerFailed {
+            instance_id: id1,
+            failure: ModelOperationFailure::new("device_lost", "engine unloaded: device lost", true),
+        });
+
+        // Next inference request triggers automatic reload -> LoadFailed(DeviceLost) -> consecutive = 2 (tripped!).
+        let load2 = tokio::spawn({
+            let client = client.clone();
+            async move { client.acquire(test_target("model-a"), inference()).await }
+        });
+        let (id2, _) = loads.recv().await.expect("recovery worker 2 spawned");
+        client.load_completion().finish(
+            id2,
+            Err(ModelOperationFailure::new("device_lost", "load failed: device lost", true)),
+        );
+        let err = load2.await.unwrap().err().expect("load 2 fails");
+        assert!(matches!(
+            err,
+            InventoryError::ModelOperation {
+                ref code,
+                retryable: false,
+                ..
+            } if code == "device_lost"
+        ));
+
+        // Automatic inference fails immediately with 0 worker spawns.
+        let rejected = tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            client.acquire(test_target("model-a"), inference()),
+        )
+        .await
+        .expect("tripped breaker rejects immediately");
+        assert!(matches!(
+            rejected,
+            Err(InventoryError::ModelOperation {
+                ref code,
+                retryable: false,
+                ..
+            }) if code == "device_lost"
+        ));
+        assert!(loads.try_recv().is_err(), "no worker spawned while tripped");
+
+        // Explicit manual load (Warm) resets the breaker and loads cleanly.
+        let explicit = tokio::spawn({
+            let client = client.clone();
+            async move { client.acquire(test_target("model-a"), ResidencyAcquisition::Warm).await }
+        });
+        let (id3, _) = loads.recv().await.expect("explicit load spawns worker 3");
+        client.load_completion().finish(id3.clone(), Ok(test_prepared("model-a")));
+        let ResidencyGrant::Ready(ready) = explicit.await.unwrap().expect("explicit load recovers") else {
+            panic!("expected ready");
+        };
+        assert_eq!(ready.id, id3);
+
+        // Inference works again on the recovered instance.
+        let ResidencyGrant::Lease(lease3) = client
+            .acquire(test_target("model-a"), inference())
+            .await
+            .expect("inference succeeds after explicit recovery")
+        else {
+            panic!("expected lease");
+        };
+        assert_eq!(lease3.instance_id(), &id3);
+        drop(lease3);
+        client.stop(id3).await.expect("cleanup stop");
+        actor.abort();
+    }
+
+    /// Issue #571 regression: an instance that crashes immediately after
+    /// becoming Ready does NOT reset the consecutive `device_lost` counter
+    /// (even if its lease drops first), whereas an instance that stays healthy
+    /// past the stability window DOES reset the counter.
+    #[tokio::test(start_paused = true)]
+    async fn device_lost_breaker_resets_after_healthy_window_but_not_immediate_crash() {
+        let (client, mut loads, _, actor) = test_residency(false);
+        let inference = || ResidencyAcquisition::Inference { progress: None };
+
+        // 1st failure: LoadFailed(device_lost) -> consecutive = 1.
+        let load1 = tokio::spawn({
+            let client = client.clone();
+            async move { client.acquire(test_target("model-a"), inference()).await }
+        });
+        let (id1, _) = loads.recv().await.expect("worker 1 spawned");
+        client.load_completion().finish(
+            id1,
+            Err(ModelOperationFailure::new("device_lost", "first loss", true)),
+        );
+        let _ = load1.await.unwrap().err().expect("load 1 fails");
+
+        // 2nd worker reaches Ready, hands out a lease that drops immediately, then crashes within 1s.
+        let load2 = tokio::spawn({
+            let client = client.clone();
+            async move { client.acquire(test_target("model-a"), inference()).await }
+        });
+        let (id2, _) = loads.recv().await.expect("worker 2 spawned");
+        client.load_completion().finish(id2.clone(), Ok(test_prepared("model-a")));
+        let ResidencyGrant::Lease(lease2) = load2.await.unwrap().expect("worker 2 ready") else {
+            panic!("expected lease");
+        };
+        tokio::time::advance(std::time::Duration::from_secs(1)).await;
+        // Drop lease BEFORE WorkerFailed arrives (simulating the request error racing ahead of supervisor).
+        drop(lease2);
+        client.snapshot().await.unwrap();
+        client.notifier().send(ResidencyNotification::WorkerFailed {
+            instance_id: id2,
+            failure: ModelOperationFailure::new("device_lost", "immediate post-ready loss", true),
+        });
+        client.snapshot().await.unwrap();
+
+        // Must be tripped now: immediate rejection with 0 spawns.
+        let rejected = tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            client.acquire(test_target("model-a"), inference()),
+        )
+        .await
+        .expect("immediate crash after ready must trip breaker");
+        assert!(matches!(
+            rejected,
+            Err(InventoryError::ModelOperation {
+                ref code,
+                retryable: false,
+                ..
+            }) if code == "device_lost"
+        ));
+        assert!(loads.try_recv().is_err());
+
+        // Explicit Warm load resets breaker and brings worker 3 Ready.
+        let load3 = tokio::spawn({
+            let client = client.clone();
+            async move { client.acquire(test_target("model-a"), ResidencyAcquisition::Warm).await }
+        });
+        let (id3, _) = loads.recv().await.expect("worker 3 spawned");
+        client.load_completion().finish(id3.clone(), Ok(test_prepared("model-a")));
+        let _ = load3.await.unwrap().expect("worker 3 ready");
+
+        // Advance past the healthy stability window, then hit a fresh transient device_lost.
+        tokio::time::advance(std::time::Duration::from_secs(31)).await;
+        client.notifier().send(ResidencyNotification::WorkerFailed {
+            instance_id: id3,
+            failure: ModelOperationFailure::new("device_lost", "later transient loss", true),
+        });
+        client.snapshot().await.unwrap();
+
+        // Because worker 3 ran healthy past the window, consecutive reset to 0 -> now 1 (NOT tripped).
+        let load4 = tokio::spawn({
+            let client = client.clone();
+            async move { client.acquire(test_target("model-a"), inference()).await }
+        });
+        let (id4, _) = loads.recv().await.expect("recovery worker 4 allowed after healthy reset");
+        client.load_completion().finish(id4.clone(), Ok(test_prepared("model-a")));
+        let ResidencyGrant::Lease(lease4) = load4.await.unwrap().expect("worker 4 ready") else {
+            panic!("expected lease");
+        };
+        drop(lease4);
+        client.stop(id4).await.expect("cleanup stop");
+        actor.abort();
+    }
+
+    /// Issue #571 regression: queued inference waiters behind a failing load
+    /// are immediately rejected without spawning another worker when the
+    /// breaker trips.
+    #[tokio::test]
+    async fn device_lost_breaker_fails_queued_inference_waiters_when_tripped() {
+        let (client, mut loads, _, actor) = test_residency(false);
+        let inference = || ResidencyAcquisition::Inference { progress: None };
+
+        // 1st failure: consecutive = 1.
+        let load1 = tokio::spawn({
+            let client = client.clone();
+            async move { client.acquire(test_target("model-a"), inference()).await }
+        });
+        let (id1, _) = loads.recv().await.expect("worker 1 spawned");
+        client.load_completion().finish(
+            id1,
+            Err(ModelOperationFailure::new("device_lost", "first loss", true)),
+        );
+        let _ = load1.await.unwrap().err().expect("load 1 fails");
+
+        // 2nd load for model-a starts, and an inference waiter for model-b queues behind it.
+        let load2 = tokio::spawn({
+            let client = client.clone();
+            async move { client.acquire(test_target("model-a"), inference()).await }
+        });
+        let (id2, _) = loads.recv().await.expect("worker 2 spawned");
+        let queued = tokio::spawn({
+            let client = client.clone();
+            async move { client.acquire(test_target("model-b"), inference()).await }
+        });
+        client.snapshot().await.unwrap();
+
+        // 2nd load fails with device_lost -> trips breaker -> queued model-b must fail without spawning!
+        client.load_completion().finish(
+            id2,
+            Err(ModelOperationFailure::new("device_lost", "second loss", true)),
+        );
+        let err2 = load2.await.unwrap().err().expect("load 2 fails");
+        assert!(matches!(
+            err2,
+            InventoryError::ModelOperation { ref code, retryable: false, .. } if code == "device_lost"
+        ));
+        let queued_err = tokio::time::timeout(std::time::Duration::from_millis(100), queued)
+            .await
+            .expect("queued inference waiter must fail immediately when breaker trips")
+            .unwrap()
+            .err()
+            .expect("queued waiter fails");
+        assert!(matches!(
+            queued_err,
+            InventoryError::ModelOperation { ref code, retryable: false, .. } if code == "device_lost"
+        ));
+        assert!(loads.try_recv().is_err(), "queued model-b must NOT spawn a worker");
         actor.abort();
     }
 }

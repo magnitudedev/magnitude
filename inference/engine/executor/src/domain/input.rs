@@ -64,7 +64,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         }
         if self.definition.vision.is_some() {
             for prepared in input.vision().values() {
-                self.image_class(prepared.spatial().rows())?;
+                self.image_class(Some(prepared.grid()), prepared.spatial().rows())?;
             }
         }
         let images = input
@@ -106,11 +106,39 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         Ok(&before[before.len().saturating_sub(count)..])
     }
 
+    /// Media-aware preceding tokens for `request` before `position` (`None` at
+    /// positions inside an admitted media span when `blocking` is true, else
+    /// `Some(token)`), oldest first, up to `count` entries.
+    pub(crate) fn preceding_ngram_tokens(
+        &self,
+        request: RequestId,
+        position: usize,
+        count: usize,
+        blocking: bool,
+    ) -> Result<Vec<Option<u64>>, String> {
+        let tokens = self.preceding_tokens(request, position, count)?;
+        let start = position - tokens.len();
+        let entry = self.installed_request(request)?;
+        let spans = entry.input.layout().spans();
+        Ok(tokens
+            .iter()
+            .enumerate()
+            .map(|(offset, token)| {
+                let at = start + offset;
+                if blocking && spans.iter().any(|span| span.start <= at && at < span.end) {
+                    None
+                } else {
+                    Some(u64::from(token.0))
+                }
+            })
+            .collect())
+    }
+
     /// Prefetch the stored-table rows `request`'s sequence will read when
     /// its target feeds `tokens` (host-known: a prompt, resumed rows) at
     /// `position`, following the tokens it holds before it: each n-gram
-    /// input's row rule (`NGramHash::rows`) over them, the rows its steps
-    /// will name, held for the request until they are read or it ends
+    /// input's row rule (`NGramHash::rows_with_media`) over them, the rows its
+    /// steps will name, held for the request until they are read or it ends
     /// (`StoredTable::prefetch`), leaving one launch's rows of each table
     /// unheld. What a waiter for the prefetches waits on; the domain's work
     /// does not.
@@ -122,20 +150,36 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     ) -> Result<Vec<crate::stored_table::Prefetched>, String> {
         let tables = self.family.stored_tables()?;
         let launch = self.execution.policy().limits().max_launch_rows;
-        let tokens = tokens.iter().map(|token| u64::from(token.0)).collect::<Vec<_>>();
+        let has_vision = self.definition.vision.is_some();
+        let spans = self.installed_request(request)?.input.layout().spans();
         crate::operators::row_rules(&self.definition.decoder)
             .into_iter()
             .filter_map(|(block, hash)| tables.get(&block).map(|table| (table, hash)))
             .map(|(table, hash)| {
-                let preceding = self
-                    .preceding_tokens(request, position, hash.context as usize)?
+                let blocking =
+                    has_vision && hash.media == magnitude_family_contracts::NGramMedia::Blocking;
+                let preceding = self.preceding_ngram_tokens(
+                    request,
+                    position,
+                    hash.context as usize,
+                    blocking,
+                )?;
+                let masked = tokens
                     .iter()
-                    .map(|token| u64::from(token.0))
+                    .enumerate()
+                    .map(|(offset, token)| {
+                        let at = position + offset;
+                        if blocking && spans.iter().any(|span| span.start <= at && at < span.end) {
+                            None
+                        } else {
+                            Some(u64::from(token.0))
+                        }
+                    })
                     .collect::<Vec<_>>();
                 let heads = usize::try_from(hash.heads().map_err(|error| error.to_string())?)
                     .map_err(|_| "an n-gram input's heads exceed the host's")?;
                 let reserve = heads.checked_mul(launch).ok_or("a launch's table rows overflow")?;
-                table.prefetch(request.0, hash.rows(&preceding, &tokens), reserve)
+                table.prefetch(request.0, hash.rows_with_media(&preceding, &masked), reserve)
             })
             .collect()
     }

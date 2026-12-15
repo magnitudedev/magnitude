@@ -18,14 +18,22 @@ use std::path::{Path, PathBuf};
 /// ([`process_limits`] of the cgroups it is in now).
 #[cfg(test)]
 pub(super) fn limits(sys: &impl Sys) -> Vec<Limit> {
-    process_limits(sys, &Cgroups::of_process(sys))
+    let host_swap_disabled = sys
+        .text(Path::new("/proc/meminfo"))
+        .and_then(|meminfo| kib_field(&meminfo, "SwapTotal:"))
+        == Some(0);
+    process_limits(sys, &Cgroups::of_process(sys), host_swap_disabled)
 }
 
 /// Every limit on this process's memory now, within `cgroups`: theirs
 /// innermost first, then `RLIMIT_AS`'s and the memory nodes'.
-pub(super) fn process_limits(sys: &impl Sys, cgroups: &Cgroups) -> Vec<Limit> {
+pub(super) fn process_limits(
+    sys: &impl Sys,
+    cgroups: &Cgroups,
+    host_swap_disabled: bool,
+) -> Vec<Limit> {
     let status = sys.text(Path::new("/proc/self/status"));
-    let mut limits = cgroups.limits(sys);
+    let mut limits = cgroups.limits(sys, host_swap_disabled);
     limits.extend(address_space(sys, status.as_deref()));
     limits.extend(status.as_deref().and_then(|status| allowed_nodes(sys, status)));
     limits
@@ -76,7 +84,11 @@ pub(crate) fn diagnostics(sys: &impl Sys) -> Vec<Diagnostic> {
         }
     }
     let host_total = super::memory::host_total(sys).value;
-    let active = cgroups.limits(sys);
+    let host_swap_disabled = sys
+        .text(Path::new("/proc/meminfo"))
+        .and_then(|meminfo| kib_field(&meminfo, "SwapTotal:"))
+        == Some(0);
+    let active = cgroups.limits(sys, host_swap_disabled);
     let gib = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
     let hard_cap = active
         .iter()
@@ -206,15 +218,33 @@ impl Cgroups {
 
     /// The cgroups' limits now, innermost first: the v1 hierarchical limit,
     /// and each v2 level's hard (`memory.max`) and soft (`memory.high`) limits
-    /// from this process's cgroup up to the mount.
-    fn limits(&self, sys: &impl Sys) -> Vec<Limit> {
-        let v1 = self.v1.as_ref().and_then(|v1| v1_limit(sys, v1));
-        let v2 = self
-            .v2
-            .iter()
-            .flat_map(|v2| v2.levels())
-            .flat_map(|(directory, cgroup)| v2_limits(sys, &directory, &cgroup));
-        v1.into_iter().chain(v2).collect()
+    /// from this process's cgroup up to the mount, propagating swapless
+    /// constraints (`host_swap_disabled` or any ancestor `memory.swap.max == 0`)
+    /// down to every enclosed level.
+    fn limits(&self, sys: &impl Sys, host_swap_disabled: bool) -> Vec<Limit> {
+        let v1 = self
+            .v1
+            .as_ref()
+            .and_then(|v1| v1_limit(sys, v1, host_swap_disabled));
+        let mut v2_out = Vec::new();
+        if let Some(v2) = &self.v2 {
+            let levels: Vec<_> = v2.levels().collect();
+            let mut ancestor_swap_disabled = host_swap_disabled;
+            let mut effective_swap_disabled = vec![false; levels.len()];
+            for (idx, (directory, _)) in levels.iter().enumerate().rev() {
+                let own_swap_disabled = sys
+                    .text(&directory.join("memory.swap.max"))
+                    .is_some_and(|value| value.trim() == "0");
+                ancestor_swap_disabled |= own_swap_disabled;
+                effective_swap_disabled[idx] = ancestor_swap_disabled;
+            }
+            for ((directory, cgroup), swap_disabled) in
+                levels.into_iter().zip(effective_swap_disabled)
+            {
+                v2_out.extend(v2_limits(sys, &directory, &cgroup, swap_disabled));
+            }
+        }
+        v1.into_iter().chain(v2_out).collect()
     }
 }
 
@@ -250,11 +280,11 @@ pub(super) fn oom_floor(limit_bytes: u64, swap_disabled: bool) -> u64 {
 /// which its siblings share: the visible level whose own
 /// `memory.limit_in_bytes` is that limit, else (the level is above the
 /// mount) the mount's root, the outermost visible; its clean file cache
-/// from that level's hierarchical (`total_`) counts, excluding mapped
-/// regular-file pages (`total_mapped_file − total_shmem`). None where the
-/// limit is the page counter's maximum ([`v1_unlimited_bytes`]) or a file
+/// from that level's hierarchical (`total_`) counts (excluding
+/// `total_active_file` when swap is disabled, `memsw == limit`). None where
+/// the limit is the page counter's maximum ([`v1_unlimited_bytes`]) or a file
 /// is missing.
-fn v1_limit(sys: &impl Sys, mount: &CgroupMount) -> Option<Limit> {
+fn v1_limit(sys: &impl Sys, mount: &CgroupMount, host_swap_disabled: bool) -> Option<Limit> {
     let own = mount.cgroup.join("memory.stat");
     let limit_bytes = stat_field(&own, &sys.text(&own)?, "hierarchical_memory_limit")?;
     if limit_bytes >= v1_unlimited_bytes(sys.page()) {
@@ -277,23 +307,22 @@ fn v1_limit(sys: &impl Sys, mount: &CgroupMount) -> Option<Limit> {
         "total_dirty",
         "total_writeback",
     ];
-    let mapped_file = stat_field(&path, &stat, "total_mapped_file")
-        .unwrap_or(0)
-        .saturating_sub(stat_field(&path, &stat, "total_shmem").unwrap_or(0));
+    let swap_disabled = host_swap_disabled
+        || read_bytes(sys, &setter.join("memory.memsw.limit_in_bytes")) == Some(limit_bytes);
     let reclaimable_bytes = clean_cache(
         cache.map(|key| stat_field(&path, &stat, key)),
-        mapped_file,
+        !swap_disabled,
     )
     .min(raw_used);
-    let swap_disabled =
-        read_bytes(sys, &setter.join("memory.memsw.limit_in_bytes")) == Some(limit_bytes);
+    let floor_bytes = oom_floor(limit_bytes, swap_disabled);
     Some(Limit {
         kind: ProcessLimitKind::CgroupV1 {
             cgroup: mount.name(setter),
         },
         limit_bytes,
-        used_bytes: raw_used.saturating_add(oom_floor(limit_bytes, swap_disabled)),
+        used_bytes: raw_used.saturating_add(floor_bytes),
         reclaimable_bytes,
+        floor_bytes,
     })
 }
 
@@ -305,11 +334,16 @@ fn v1_limit(sys: &impl Sys, mount: &CgroupMount) -> Option<Limit> {
 ///   `memory.max`: bounds unthrottled supply directly against `memory.current`
 ///   without subtracting [`oom_floor`] and without clamping hard capacity.
 ///
-/// Both share the level's clean file cache from `memory.stat`, excluding
-/// mapped regular-file pages (`file_mapped − shmem`, executables and shared
-/// libraries). Empty where both are `max` or missing (the root, or no memory
-/// controller), or where `memory.current` is missing.
-fn v2_limits(sys: &impl Sys, directory: &Path, cgroup: &str) -> Vec<Limit> {
+/// Both share the level's clean file cache from `memory.stat` (with swapless
+/// `memory.max` crediting only cold `inactive_file`, keeping `active_file`
+/// untouched alongside [`oom_floor`]). Empty where both are `max` or missing
+/// (the root, or no memory controller), or where `memory.current` is missing.
+fn v2_limits(
+    sys: &impl Sys,
+    directory: &Path,
+    cgroup: &str,
+    effective_swap_disabled: bool,
+) -> Vec<Limit> {
     let read_bound = |name: &str| {
         let file = directory.join(name);
         let value = sys.text(&file)?;
@@ -327,36 +361,25 @@ fn v2_limits(sys: &impl Sys, directory: &Path, cgroup: &str) -> Vec<Limit> {
     let path = directory.join("memory.stat");
     let cache = ["active_file", "inactive_file", "file_dirty", "file_writeback"];
     let stat = sys.text(&path);
-    let mapped_file = stat
-        .as_deref()
-        .and_then(|stat| stat_field(&path, stat, "file_mapped"))
-        .unwrap_or(0)
-        .saturating_sub(
-            stat.as_deref()
-                .and_then(|stat| stat_field(&path, stat, "shmem"))
-                .unwrap_or(0),
-        );
-    let reclaimable_bytes = clean_cache(
-        cache.map(|key| stat.as_deref().and_then(|stat| stat_field(&path, stat, key))),
-        mapped_file,
-    )
-    .min(raw_used);
+    let file_counts = cache.map(|key| stat.as_deref().and_then(|stat| stat_field(&path, stat, key)));
     let mut out = Vec::new();
     if let Some(limit_bytes) = max_limit {
-        let swap_disabled = sys
-            .text(&directory.join("memory.swap.max"))
-            .is_some_and(|value| value.trim() == "0");
+        let swap_disabled = effective_swap_disabled;
+        let floor_bytes = oom_floor(limit_bytes, swap_disabled);
+        let reclaimable_bytes = clean_cache(file_counts, !swap_disabled).min(raw_used);
         out.push(Limit {
             kind: ProcessLimitKind::CgroupV2 {
                 cgroup: cgroup.to_owned(),
             },
             limit_bytes,
-            used_bytes: raw_used.saturating_add(oom_floor(limit_bytes, swap_disabled)),
+            used_bytes: raw_used.saturating_add(floor_bytes),
             reclaimable_bytes,
+            floor_bytes,
         });
     }
     if let Some(limit_bytes) = high_limit {
         if max_limit.is_none_or(|max_bytes| limit_bytes < max_bytes) {
+            let reclaimable_bytes = clean_cache(file_counts, true).min(raw_used);
             out.push(Limit {
                 kind: ProcessLimitKind::CgroupV2High {
                     cgroup: cgroup.to_owned(),
@@ -364,6 +387,7 @@ fn v2_limits(sys: &impl Sys, directory: &Path, cgroup: &str) -> Vec<Limit> {
                 limit_bytes,
                 used_bytes: raw_used,
                 reclaimable_bytes,
+                floor_bytes: 0,
             });
         }
     }
@@ -405,6 +429,7 @@ fn address_space(sys: &impl Sys, status: Option<&str>) -> Option<Limit> {
         limit_bytes,
         used_bytes,
         reclaimable_bytes: 0,
+        floor_bytes: 0,
     })
 }
 
@@ -454,9 +479,7 @@ fn allowed_nodes(sys: &impl Sys, status: &str) -> Option<Limit> {
         cache += clean_cache(
             ["Active(file):", "Inactive(file):", "Dirty:", "Writeback:"]
                 .map(|name| kib_field(&meminfo, name)),
-            kib_field(&meminfo, "Mapped:")
-                .unwrap_or(0)
-                .saturating_sub(kib_field(&meminfo, "Shmem:").unwrap_or(0)),
+            true,
         );
         misc_reclaimable = misc_reclaimable
             .saturating_add(super::memory::kernel_misc_reclaimable(Some(&meminfo)));
@@ -484,6 +507,7 @@ fn allowed_nodes(sys: &impl Sys, status: &str) -> Option<Limit> {
         limit_bytes: total,
         used_bytes: total.saturating_sub(free).saturating_add(floor),
         reclaimable_bytes: cache,
+        floor_bytes: floor,
     })
 }
 

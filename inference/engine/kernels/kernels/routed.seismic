@@ -1655,24 +1655,27 @@ native routed_combine for cpu from "cpu/routed_combine.rs":
 # The logits read `router_input` = A(rms(residual) * router_norm); the
 # experts read `normalized` = A(rms(residual) * norm) (the same inverse;
 # one tensor bound to both norms when the router reads the sublayer input).
-fn routed_select[M, H, E, K, ES](residual: &tensor[M, H] f32, norm: &tensor[H] NW,
+fn routed_select[M, H, E, K, ES, MB](residual: &tensor[M, H] f32, norm: &tensor[H] NW,
     router_norm: &tensor[H] RNW, router: &tensor[E, H] RW, bias: &tensor[E] f32,
+    media_bias: &tensor[MB * E] f32, media_mask: &tensor[MB * M] i32,
     expert_scale: &tensor[ES] f32, routes: &mut tensor[M, K] i32,
     weights: &mut tensor[M, K] f32, epsilon: f32, score: i32, normalization: i32,
     normalization_epsilon: f32, scale: f32) -> tensor[M, H] A
-    where ES >= 0 and (ES == 0 or ES == E) and operands(RW) == 0:
+    where ES >= 0 and (ES == 0 or ES == E) and MB >= 0 and MB <= 1 and operands(RW) == 0:
     let mut keys = tensor[M, E] f32
-    return select_route(residual, norm, router_norm, router, bias, expert_scale, routes, weights,
-        epsilon, score, normalization, normalization_epsilon, scale, keys)
+    return select_route(residual, norm, router_norm, router, bias, media_bias, media_mask,
+        expert_scale, routes, weights, epsilon, score, normalization, normalization_epsilon,
+        scale, keys)
 
 # `routed_select`'s body, `keys` each row's ranked value of every expert
 # (`select_experts`).
-fn select_route[M, H, E, K, ES](residual: &tensor[M, H] f32, norm: &tensor[H] NW,
+fn select_route[M, H, E, K, ES, MB](residual: &tensor[M, H] f32, norm: &tensor[H] NW,
     router_norm: &tensor[H] RNW, router: &tensor[E, H] RW, bias: &tensor[E] f32,
+    media_bias: &tensor[MB * E] f32, media_mask: &tensor[MB * M] i32,
     expert_scale: &tensor[ES] f32, routes: &mut tensor[M, K] i32,
     weights: &mut tensor[M, K] f32, epsilon: f32, score: i32, normalization: i32,
     normalization_epsilon: f32, scale: f32, keys: &mut tensor[M, E] f32) -> tensor[M, H] A
-    where ES >= 0 and (ES == 0 or ES == E) and operands(RW) == 0:
+    where ES >= 0 and (ES == 0 or ES == E) and MB >= 0 and MB <= 1 and operands(RW) == 0:
     let mut normalized = tensor[M, H] A
     let mut router_input = tensor[M, H] A
     let mut logits = tensor[M, E] f32
@@ -1680,7 +1683,7 @@ fn select_route[M, H, E, K, ES](residual: &tensor[M, H] f32, norm: &tensor[H] NW
     rms_norm(residual, router_norm, router_input, epsilon)
     linear(router_input, router, logits)
     let mut scores = tensor[M, E] f32
-    select_experts(logits, bias, score, routes, scores, keys)
+    select_experts(logits, bias, media_bias, media_mask, score, routes, scores, keys)
     for row in 0..M:
         for choice in 0..K:
             weights[row, choice] = scores[row, routes[row, choice]]
@@ -1714,7 +1717,7 @@ fn select_route[M, H, E, K, ES](residual: &tensor[M, H] f32, norm: &tensor[H] NW
 # to arrive selects (decode rows take one launch); its GEMM is
 # `routed_route`'s tiles (`metal/lib/routed/logits.h`).
 native routed_select for metal from "metal/routed_select.metal":
-    static (H, E, K, ES)
+    static (H, E, K, ES, MB)
     where H % 32 == 0 and E <= device.max_group_threads and K <= E
     project dense single (router) rows rms ordered (router)
     scratch logits bytes (M * E * 4)
@@ -1724,7 +1727,7 @@ native routed_select for metal from "metal/routed_select.metal":
         threads_per_threadgroup (256, 1, 1)
 
 native routed_select for cuda from "cuda/routed_select.cu":
-    static (H, E, K, ES)
+    static (H, E, K, ES, MB)
     where H % 32 == 0 and E <= device.max_group_threads and K <= E
     project dense single (router) rows rms ordered (router)
     scratch logits bytes (M * E * 4)
@@ -1734,7 +1737,7 @@ native routed_select for cuda from "cuda/routed_select.cu":
         threads_per_threadgroup (256, 1, 1)
 
 native routed_select for vulkan from "vulkan/routed_select.comp":
-    static (H, E, K, ES)
+    static (H, E, K, ES, MB)
     where H % 32 == 0 and E <= device.max_group_threads and K <= E
     project dense single (router) rows rms ordered (router)
     scratch logits bytes (M * E * 4)
@@ -2290,7 +2293,7 @@ native routed_experts_up for metal from "metal/routed_experts_up.metal":
     records (expert_up, expert_down, records_up, records_down)
     project routed grouped (expert_up) down (expert_down)
     launch routed_experts_up_rht before quantize when RHT == 1:
-        threadgroups (F / 256, B * T, 1)
+        threadgroups (F / 256, B, T)
         threads_per_threadgroup (32, 1, 1)
 
 native routed_experts_up for cuda from "cuda/routed_experts_up.cu":
@@ -2300,7 +2303,7 @@ native routed_experts_up for cuda from "cuda/routed_experts_up.cu":
     scratch rht_product bytes (ceil_div(B, CD) * T * F * 2) when RHT == 1 and INT8 == 1
     launch routed_experts_up_rht before quantize when RHT == 1:
         reads (INT8, OPERAND)
-        threadgroups (F / 256, ceil_div(B, CD) * T, 1)
+        threadgroups (F / 256, ceil_div(B, CD), T)
         threads_per_threadgroup (32, 1, 1)
     launch routed_experts_up_rht_quantize before down when RHT == 1 and INT8 == 1:
         reads (INT8, K64, OPERAND)
@@ -2310,7 +2313,7 @@ native routed_experts_up for cuda from "cuda/routed_experts_up.cu":
     launch routed_experts_up_rht1 before quantize1 when RHT == 1 and CD >= 2:
         reads (INT8, OPERAND)
         alike (routed_experts_up_rht)
-        threadgroups (F / 256, ceil_div(B, CD) * T, 1)
+        threadgroups (F / 256, ceil_div(B, CD), T)
         threads_per_threadgroup (32, 1, 1)
     launch routed_experts_up_rht_quantize1 before down1 when RHT == 1 and INT8 == 1 and CD >= 2:
         reads (INT8, K64, OPERAND)
@@ -2321,7 +2324,7 @@ native routed_experts_up for cuda from "cuda/routed_experts_up.cu":
     launch routed_experts_up_rht2 before quantize2 when RHT == 1 and CD >= 3:
         reads (INT8, OPERAND)
         alike (routed_experts_up_rht)
-        threadgroups (F / 256, ceil_div(B, CD) * T, 1)
+        threadgroups (F / 256, ceil_div(B, CD), T)
         threads_per_threadgroup (32, 1, 1)
     launch routed_experts_up_rht_quantize2 before down2 when RHT == 1 and INT8 == 1 and CD >= 3:
         reads (INT8, K64, OPERAND)
@@ -2332,7 +2335,7 @@ native routed_experts_up for cuda from "cuda/routed_experts_up.cu":
     launch routed_experts_up_rht3 before quantize3 when RHT == 1 and CD >= 4:
         reads (INT8, OPERAND)
         alike (routed_experts_up_rht)
-        threadgroups (F / 256, ceil_div(B, CD) * T, 1)
+        threadgroups (F / 256, ceil_div(B, CD), T)
         threads_per_threadgroup (32, 1, 1)
     launch routed_experts_up_rht_quantize3 before down3 when RHT == 1 and INT8 == 1 and CD >= 4:
         reads (INT8, K64, OPERAND)
@@ -2347,7 +2350,7 @@ native routed_experts_up for vulkan from "vulkan/routed_experts_up.comp":
     project routed grouped (expert_up) down (expert_down)
     restate TILE_M in [32, 64, 128] default 64
     launch routed_experts_up_rht before quantize when RHT == 1:
-        threadgroups (ceil_div(F / 256, 2), B * T, 1)
+        threadgroups (ceil_div(F / 256, 2), B, T)
         threads_per_threadgroup (64, 1, 1)
 
 native routed_experts_up for cpu from "cpu/routed_experts_up.rs":
@@ -2958,8 +2961,9 @@ fn routed_route_streamed[M, H, PT, NM, E, K, S, ES, FW, FLIGHT, RING, P, GM, TM,
 # ports and results, bit for bit, then `resolve` (a layer whose POLICY_WHOLE
 # word is set resolves only its hits, and reads the experts its front rows skip
 # from the layer's front ring `front`).
-fn routed_select_streamed[M, H, E, K, ES, FW, FLIGHT, RING, P, GM, TM](residual: &tensor[M, H] f32,
+fn routed_select_streamed[M, H, E, K, ES, MB, FW, FLIGHT, RING, P, GM, TM](residual: &tensor[M, H] f32,
     norm: &tensor[H] NW, router_norm: &tensor[H] RNW, router: &tensor[E, H] RW, bias: &tensor[E] f32,
+    media_bias: &tensor[MB * E] f32, media_mask: &tensor[MB * M] i32,
     expert_scale: &tensor[ES] f32, routes: &mut tensor[M, K] i32,
     weights: &mut tensor[M, K] f32, epsilon: f32, score: i32, normalization: i32,
     normalization_epsilon: f32, scale: f32,
@@ -2969,10 +2973,11 @@ fn routed_select_streamed[M, H, E, K, ES, FW, FLIGHT, RING, P, GM, TM](residual:
     routing: &mut tensor[FLIGHT, ROUTING_WORDS(P)] i32, keys: &mut tensor[FLIGHT, VERIFY_ROWS, E] i32,
     front: &mut tensor[RING] i32, land_grid: &mut tensor[3] i32, land_groups: i32)
     -> tensor[M, H] A
-    where ES >= 0 and (ES == 0 or ES == E) and operands(RW) == 0 and M <= VERIFY_ROWS and FW >= FILE_ENTRY(P) and FW % 2 == 0 and FLIGHT > 0 and FLIGHT < 65536 and P >= M * K and GM >= E and TM >= 0 and (TM == 0 or TM == E) and RING >= HINT_ENTRY(M * K):
+    where ES >= 0 and (ES == 0 or ES == E) and MB >= 0 and MB <= 1 and operands(RW) == 0 and M <= VERIFY_ROWS and FW >= FILE_ENTRY(P) and FW % 2 == 0 and FLIGHT > 0 and FLIGHT < 65536 and P >= M * K and GM >= E and TM >= 0 and (TM == 0 or TM == E) and RING >= HINT_ENTRY(M * K):
     let mut ranked = tensor[M, E] f32
-    let normalized = select_route(residual, norm, router_norm, router, bias, expert_scale, routes,
-        weights, epsilon, score, normalization, normalization_epsilon, scale, ranked)
+    let normalized = select_route(residual, norm, router_norm, router, bias, media_bias, media_mask,
+        expert_scale, routes, weights, epsilon, score, normalization, normalization_epsilon,
+        scale, ranked)
     resolve[P = P, E = E](routes, weights, ranked, map, tier, policy, sited, step, file, routing, keys, sources,
         front, land_grid, land_groups)
     return normalized
@@ -3118,24 +3123,32 @@ native routed_down_sited for cpu from "cpu/routed_down_sited.rs":
 # for each active block `b` (`i32(b) < used[0]`) with `e = experts[b]` in `0..E`
 # and row `t`, normalizes `rows[b, t]` in F32 and scales by `norm[e]` into
 # `result[b, t]`; active blocks with out-of-range `e` (`e < 0` or `e >= E`)
-# write zeros without reading `norm`; inactive blocks (`i32(b) >= used[0]`) are
-# skipped without reading `experts`, `rows`, or `norm` and leave `result[b]`
-# untouched.
-fn routed_expert_norm[B, T, H, E](rows: &tensor[B, T, H] A,
+# write zeros without reading `norm`; inactive blocks (`i32(b) >= used[0]`, or
+# when mapped with `X > 0`, blocks whose expert is absent from the active
+# streaming window `held(map, e, step) == -1`) are skipped without reading
+# `rows` or `norm` and leave `result[b]` untouched.
+fn routed_expert_norm[B, T, H, E, X, QS](rows: &tensor[B, T, H] A,
     experts: &tensor[B] i32, used: &tensor[1] i32, norm: &tensor[E, H] NW,
-    epsilon: f32, result: &mut tensor[B, T, H] A):
+    map: &tensor[X, MAP_WORDS] i32, step: &tensor[QS] i32,
+    epsilon: f32, result: &mut tensor[B, T, H] A)
+    where X >= 0 and QS >= 0 and ((X == 0 and QS == 0) or (X >= E and QS == STEP_WORDS)):
     parallel for b in 0..B:
         if i32(b) < used[0]:
             let e = experts[b]
-            parallel for t in 0..T:
-                if e >= 0 and e < i32(E):
-                    let r = f32(rows[b, t])
-                    let inverse = rsqrt(sum_any_order(r * r) / f32(H) + epsilon)
-                    parallel for h in 0..H:
-                        result[b, t, h] = f32(rows[b, t, h]) * inverse * f32(norm[e, h])
-                else:
-                    parallel for h in 0..H:
-                        result[b, t, h] = f32(0.0)
+            let mut active = true
+            if X > 0 and QS == STEP_WORDS:
+                let q = (u64(u32(step[STEP_HIGH])) << u64(32)) | u64(u32(step[STEP_LOW]))
+                active = e >= 0 and e < i32(X) and held(map, e, q) != i32(-1)
+            if active:
+                parallel for t in 0..T:
+                    if e >= 0 and e < i32(E):
+                        let r = f32(rows[b, t])
+                        let inverse = rsqrt(sum_any_order(r * r) / f32(H) + epsilon)
+                        parallel for h in 0..H:
+                            result[b, t, h] = f32(rows[b, t, h]) * inverse * f32(norm[e, h])
+                    else:
+                        parallel for h in 0..H:
+                            result[b, t, h] = f32(0.0)
 
 native routed_expert_norm for metal from "metal/routed_expert_norm.metal":
     launch routed_expert_norm:

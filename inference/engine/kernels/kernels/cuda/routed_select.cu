@@ -70,13 +70,15 @@ extern "C" __global__ void routed_select_ordered_gemv(SEISMIC_KERNEL_PARAMS) {
         return;
     const float *logits = reinterpret_cast<const float *>(SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_LOGITS));
     const float *bias = reinterpret_cast<const float *>(SEISMIC_PTR(SEISMIC_BUFFER_BIAS));
+    const float *media_bias = reinterpret_cast<const float *>(SEISMIC_PTR(SEISMIC_BUFFER_MEDIA_BIAS));
+    const int *media_mask = reinterpret_cast<const int *>(SEISMIC_PTR(SEISMIC_BUFFER_MEDIA_MASK));
     const float *expert_scale = reinterpret_cast<const float *>(SEISMIC_PTR(SEISMIC_BUFFER_EXPERT_SCALE));
     int *routes = reinterpret_cast<int *>(SEISMIC_PTR(SEISMIC_BUFFER_ROUTES));
     const auto weights = SEISMIC_OUT_WEIGHTS;
     for (unsigned row = threadIdx.x / 32; row < m; row += blockDim.x / 32) {
         const float *row_logits = logits + static_cast<unsigned long long>(row) * SEISMIC_DIM_E;
-        select_row(row, [&](unsigned e) { return __ldcg(row_logits + e); }, bias, expert_scale, routes, weights,
-                   seismic_words_value);
+        select_row(row, [&](unsigned e) { return __ldcg(row_logits + e); }, bias, media_bias, media_mask,
+                   expert_scale, routes, weights, seismic_words_value);
     }
 }
 
@@ -106,6 +108,8 @@ extern "C" __global__ void routed_select_select(SEISMIC_KERNEL_PARAMS) {
         reinterpret_cast<const float *>(SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_LOGITS)) + row * SEISMIC_DIM_E;
     select_row(row, [&](unsigned e) { return row_logits[e]; },
                reinterpret_cast<const float *>(SEISMIC_PTR(SEISMIC_BUFFER_BIAS)),
+               reinterpret_cast<const float *>(SEISMIC_PTR(SEISMIC_BUFFER_MEDIA_BIAS)),
+               reinterpret_cast<const int *>(SEISMIC_PTR(SEISMIC_BUFFER_MEDIA_MASK)),
                reinterpret_cast<const float *>(SEISMIC_PTR(SEISMIC_BUFFER_EXPERT_SCALE)),
                reinterpret_cast<int *>(SEISMIC_PTR(SEISMIC_BUFFER_ROUTES)), SEISMIC_OUT_WEIGHTS, seismic_words_value);
 }

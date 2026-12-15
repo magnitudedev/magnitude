@@ -269,6 +269,10 @@ pub(crate) struct PreparedTargetBlockGraph<P = Option<SplitPorts>> {
     pub per_layer: Option<NativePort>,
     /// What each step binds of a block with an n-gram input.
     pub ngram: Option<NGramStepPorts>,
+    /// Per-row media mask (`LaunchControl::MediaMask`, `[rows] i32`), present
+    /// when a vision-capable block runs `Router::media_bias` or
+    /// `NGramMedia::Blocking`.
+    pub media_mask: Option<NativePort>,
     /// What a run binds of a graph that sets its step word: its sequence and,
     /// of a decode graph, its token rows (`StreamedLayer::step`).
     pub step_inputs: Option<crate::operators::routed::streamed::StepInputs>,
@@ -443,6 +447,7 @@ impl SealedBlockGraph {
                     taps: parts.taps,
                     per_layer: parts.per_layer,
                     ngram: parts.ngram,
+                    media_mask: parts.media_mask,
                     step_inputs: parts.step_inputs,
                     ports: $ports,
                     residual: parts.residual,
@@ -857,6 +862,8 @@ struct BlockGraphParts<F> {
     per_layer: Option<NativePort>,
     /// What each step binds of a block with an n-gram input.
     ngram: Option<NGramStepPorts>,
+    /// Per-row media mask shared by routed selection and blocking n-gram input.
+    media_mask: Option<NativePort>,
     /// What a run of a graph that sets its step word binds (`StepInputs`).
     step_inputs: Option<crate::operators::routed::streamed::StepInputs>,
     ports: StagePorts,
@@ -937,6 +944,7 @@ fn block_graph<'a, G: GraphDraft + 'a>(
                 taps: None,
                 per_layer: None,
                 ngram: None,
+                media_mask: None,
                 step_inputs: None,
                 ports,
                 span: None,
@@ -1066,6 +1074,20 @@ fn block_graph<'a, G: GraphDraft + 'a>(
             Ok::<_, GraphError>((side, CarryPorts { carry, forms: side.reader, norm }, port))
         })
         .transpose()?;
+    let needs_ffn_mask = !matches!(stage, RunStage::Combine)
+        && matches!(
+            &shape.sublayers.feed_forward,
+            Some((_, block::FeedForwardTopology::GeneralRouted(topology))) if topology.form.media_bias
+        );
+    let needs_ngram_mask = !matches!(stage, RunStage::Front)
+        && shape
+            .sublayers
+            .ngram
+            .as_ref()
+            .is_some_and(|topology| topology.rule.media_blocking != 0);
+    let media_mask = (needs_ffn_mask || needs_ngram_mask)
+        .then(|| graph.port(Element::i32(), &[rows.clone()]))
+        .transpose()?;
     let block::FeedForwardOutput {
         carry: output,
         step_inputs,
@@ -1084,6 +1106,7 @@ fn block_graph<'a, G: GraphDraft + 'a>(
             norm: norm.tensor(),
             epsilon: side.epsilon(),
         }),
+        media_mask.as_ref().map(NativePort::tensor),
     )?;
     if let Some(taps) = taps.as_mut().filter(|taps| taps.positions.middle && low_rank_streams) {
         if shape.sublayers.feed_forward.is_none() {
@@ -1105,6 +1128,7 @@ fn block_graph<'a, G: GraphDraft + 'a>(
             taps: taps.map(|taps| taps.ports),
             per_layer: None,
             ngram: None,
+            media_mask,
             step_inputs,
             ports,
             span: None,
@@ -1116,7 +1140,15 @@ fn block_graph<'a, G: GraphDraft + 'a>(
     let (output, per_layer) = sublayers.per_layer(graph, per_layer, output, weights, constants)?;
     // The n-gram input's windows follow the mixer's bank components, or are
     // the block's bank, over the slot tables it takes as inputs.
-    let (output, ngram) = sublayers.ngram(graph, ngram, &mut state_ports, output, weights, constants)?;
+    let (output, ngram) = sublayers.ngram(
+        graph,
+        ngram,
+        &mut state_ports,
+        output,
+        weights,
+        constants,
+        media_mask.as_ref().map(NativePort::tensor),
+    )?;
     let residual = shape.residual.then(|| output.clone());
     // The decoder's last block ends with its exit: a low-rank exit site,
     // whose partials the readout sums, or the collapse of Sinkhorn streams
@@ -1172,6 +1204,7 @@ fn block_graph<'a, G: GraphDraft + 'a>(
         taps: taps.map(|taps| taps.ports),
         per_layer,
         ngram,
+        media_mask,
         step_inputs,
         ports,
         span,
@@ -1462,6 +1495,12 @@ impl GraphDraft for PortAuditDraft {
         self.declared.insert(port.ordinal());
         Ok(port)
     }
+    fn local<D: Clone>(&mut self, element: Element, extents: &[D]) -> Result<NativePort, GraphError>
+    where
+        Dim: From<D>,
+    {
+        GraphDraft::local(&mut self.inner, element, extents)
+    }
     fn local_for<'a, E: seismic::EntryContract + 'a>(
         &mut self,
         entry: Self::Binding<'a, E>,
@@ -1517,6 +1556,14 @@ impl GraphDraft for PortAuditDraft {
     }
     fn store(&mut self, result: &WorkflowTensor, port: &NativePort) -> Result<(), GraphError> {
         GraphDraft::store(&mut self.inner, result, port)
+    }
+    fn store_slice(
+        &mut self,
+        result: &WorkflowTensor,
+        port: &NativePort,
+        leading_offset: u64,
+    ) -> Result<(), GraphError> {
+        GraphDraft::store_slice(&mut self.inner, result, port, leading_offset)
     }
     fn operand_carry(&mut self, rows: u64, width: &Dim, activation: Element) -> Result<OperandCarry, GraphError> {
         let carry = GraphDraft::operand_carry(&mut self.inner, rows, width, activation)?;
@@ -1739,6 +1786,9 @@ pub(super) fn checked_block_graph_audit_ports_and_parks(
     }
     if let Some(ngram) = &parts.ngram {
         bound.insert(ngram.tokens.ordinal());
+    }
+    if let Some(p) = &parts.media_mask {
+        bound.insert(p.ordinal());
     }
     if let Some(step) = &parts.step_inputs {
         bound.insert(step.sequence.ordinal());

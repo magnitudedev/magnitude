@@ -159,6 +159,7 @@ pub(super) fn binding(
             |kind| lookup(routed, kind),
             |kind| scalable(routed, kind),
             activation,
+            false,
         )?,
         norm,
         scaled,

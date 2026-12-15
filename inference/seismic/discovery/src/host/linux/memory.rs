@@ -2,12 +2,13 @@
 //! sources in order, or its documented value where none answers.
 
 use super::super::{
-    beyond, binding, resolve, ColdPages, Counted, Harm, HostSample, Lag, Limit, OwnReclaimed,
-    PressureLevel, ProcessLimitKind, Scope, Supply,
+    apply_host_user_limit, beyond, binding, resolve, ColdPages, Counted, Harm, HostSample, Lag,
+    Limit, OwnReclaimed, PressureLevel, ProcessLimitKind, PsiStallUs, Scope, Supply,
+    PSI_FULL_CRITICAL_PCT,
 };
 use super::limits::{self, Cgroups};
 use super::Sys;
-use seismic_topology::{Reported, ReportedBy};
+use seismic_topology::{Reported, ReportedBy, StoreMemoryLimit};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -45,7 +46,12 @@ fn total_of(sys: &impl Sys, meminfo: Option<&str>) -> Reported<u64> {
 /// ([`limits::process_limits`], [`super::super::binding`]). The cgroups
 /// are found again at every sample, so a process moved to another cgroup
 /// is read in the one it is in.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn sample(sys: &impl Sys) -> HostSample {
+    sample_with_limits(sys, &StoreMemoryLimit::default())
+}
+
+pub(crate) fn sample_with_limits(sys: &impl Sys, limit: &StoreMemoryLimit) -> HostSample {
     let at = Instant::now();
     let page = sys.page();
     let meminfo = sys.text(Path::new("/proc/meminfo"));
@@ -57,13 +63,12 @@ pub(crate) fn sample(sys: &impl Sys) -> HostSample {
     let mountinfo = sys.text(Path::new("/proc/self/mountinfo"));
     let virtualized_meminfo = is_meminfo_virtualized(mountinfo.as_deref());
     let cgroups = Cgroups::of_process_with_mountinfo(sys, mountinfo.as_deref());
-    let limits = limits::process_limits(sys, &cgroups);
+    let swap_disabled = field("SwapTotal:") == Some(0);
+    let limits = limits::process_limits(sys, &cgroups, swap_disabled);
     let cold_machine = resolve(&[((), &|| field("Inactive(anon):"))], (), || 0).0;
     let file_clean = clean_cache(
         ["Active(file):", "Inactive(file):", "Dirty:", "Writeback:"].map(field),
-        field("Mapped:")
-            .unwrap_or(0)
-            .saturating_sub(field("Shmem:").unwrap_or(0)),
+        true,
     );
     // When `/proc/meminfo` is virtualized by a container filesystem such as
     // `fuse.lxcfs` (Proxmox/LXC), `MemTotal`, `MemFree`, file LRU counts, and
@@ -127,7 +132,6 @@ pub(crate) fn sample(sys: &impl Sys) -> HostSample {
     // When host swap is explicitly disabled (`SwapTotal: 0 kB`), kswapd has no
     // anonymous escape valve once clean file cache drains: reserve the same
     // swapless OOM-safety floor as a swapless cgroup (`min(total / 12, 4 GiB)`).
-    let swap_disabled = field("SwapTotal:") == Some(0);
     let floor = if swap_disabled {
         zone_floor.max(limits::oom_floor(total, true))
     } else {
@@ -141,7 +145,7 @@ pub(crate) fn sample(sys: &impl Sys) -> HostSample {
     let swap_free = resolve(&[((), &|| field("SwapFree:"))], (), || 0).0;
     let evicted_anon = swap_total.saturating_sub(swap_free);
     let cold_reclaimable = cold_machine.min(swap_free).min(total.saturating_sub(immediate));
-    let pressure = pressure(sys, &cgroups);
+    let (pressure, psi_stall_us) = pressure(sys, &cgroups);
     let machine = sys
         .text(Path::new("/proc/vmstat"))
         .and_then(|vmstat| refault_count(&vmstat));
@@ -173,6 +177,12 @@ pub(crate) fn sample(sys: &impl Sys) -> HostSample {
         },
     };
     let binding = binding(host, &limits);
+    let applied_floor = match binding.supplier {
+        None => floor,
+        Some(index) => limits[index].floor_bytes,
+    };
+    let (effective_total, effective_supply, user_reserve, user_cap) =
+        apply_host_user_limit(binding.scope.total, binding.scope.supply, applied_floor, limit);
     let reclaim_band = match binding.supplier.map(|index| &limits[index]) {
         Some(Limit {
             kind: ProcessLimitKind::AllowedNodes { nodes },
@@ -191,8 +201,8 @@ pub(crate) fn sample(sys: &impl Sys) -> HostSample {
     HostSample {
         at,
         page_bytes: page,
-        total: binding.scope.total,
-        supply: binding.scope.supply,
+        total: effective_total,
+        supply: effective_supply,
         reclaim_band,
         counted,
         cold: ColdPages {
@@ -204,6 +214,7 @@ pub(crate) fn sample(sys: &impl Sys) -> HostSample {
         wired: None,
         harm,
         pressure,
+        psi_stall_us,
         lag: Lag {
             // A free returns its pages in the call, and a cgroup's
             // `memory.current` uncharges them in it.
@@ -221,14 +232,16 @@ pub(crate) fn sample(sys: &impl Sys) -> HostSample {
                     ProcessLimitKind::CgroupV1 { .. }
                     | ProcessLimitKind::CgroupV2 { .. }
                     | ProcessLimitKind::CgroupV2High { .. },
-                ) if binding.scope.supply.clean_cache > 0
-                    && binding.scope.supply.free_beyond_target <= 0 =>
+                ) if effective_supply.clean_cache > 0
+                    && effective_supply.free_beyond_target <= 0 =>
                 {
                     FLUSH_TIME
                 }
                 _ => Duration::ZERO,
             },
         },
+        user_reserve,
+        user_cap,
     }
 }
 
@@ -426,17 +439,25 @@ fn zones_info(zoneinfo: &str, keep: impl Fn(usize) -> bool) -> (u64, u64, u64, u
     (total_low, total_band, total_cma, total_cma_free)
 }
 
-/// The pressure level: the higher of the machine's PSI
-/// (`/proc/pressure/memory`) and this process's cgroup v2's
-/// (`memory.pressure`), each where it answers; none where neither does (a
-/// kernel built without PSI, booted `psi=0`, a cgroup with
+/// The pressure level and raw cumulative `full total=` stall counters: the
+/// higher level of the machine's PSI (`/proc/pressure/memory`) and this
+/// process's cgroup v2's (`memory.pressure`), each where it answers, plus both
+/// raw monotonic `full total=` microsecond counters when present; none where
+/// neither answers (a kernel built without PSI, booted `psi=0`, a cgroup with
 /// `cgroup.pressure` 0, a sandbox's `/proc`).
-fn pressure(sys: &impl Sys, cgroups: &Cgroups) -> Option<PressureLevel> {
-    let machine = psi_level(sys, Path::new("/proc/pressure/memory"));
+fn pressure(sys: &impl Sys, cgroups: &Cgroups) -> (Option<PressureLevel>, Option<PsiStallUs>) {
+    let machine = psi_sample(sys, Path::new("/proc/pressure/memory"));
     let cgroup = cgroups
         .unified()
-        .and_then(|directory| psi_level(sys, &directory.join("memory.pressure")));
-    machine.max(cgroup)
+        .and_then(|directory| psi_sample(sys, &directory.join("memory.pressure")));
+    let level = machine.map(|(l, _)| l).max(cgroup.map(|(l, _)| l));
+    let machine_full_us = machine.and_then(|(_, full)| full);
+    let cgroup_full_us = cgroup.and_then(|(_, full)| full);
+    let stall_us = (machine_full_us.is_some() || cgroup_full_us.is_some()).then_some(PsiStallUs {
+        machine_full_us,
+        cgroup_full_us,
+    });
+    (level, stall_us)
 }
 
 /// Parsed fields of a Linux PSI file (`/proc/pressure/memory` or
@@ -451,8 +472,9 @@ pub(crate) struct PsiReading {
 }
 
 /// Minimum elapsed wall interval before computing instantaneous PSI stall rate
-/// `Δtotal_us / Δwall_us` from consecutive readings; shorter gaps fall back to
-/// `avg10` so sub-10ms back-to-back reads do not amplify timer granularity.
+/// `Δtotal_us / Δwall_us` from consecutive readings; shorter gaps preserve the
+/// prior valid window's classified [`PressureLevel`] without shifting the
+/// baseline or silently falling back to the 10-second `avg10` moving average.
 const PSI_MIN_DELTA: Duration = Duration::from_millis(10);
 
 /// Stateful tracker converting cumulative Linux PSI `total=<us>` counters into
@@ -461,7 +483,7 @@ const PSI_MIN_DELTA: Duration = Duration::from_millis(10);
 /// Linux's 10-second `avg10` decay tail after a transient stall has ended.
 #[derive(Default)]
 pub(super) struct PsiTracker {
-    prev: std::collections::HashMap<std::path::PathBuf, (Instant, u64, u64)>,
+    prev: std::collections::HashMap<std::path::PathBuf, (Instant, u64, u64, PressureLevel)>,
 }
 
 impl PsiTracker {
@@ -471,33 +493,36 @@ impl PsiTracker {
         at: Instant,
         reading: PsiReading,
     ) -> PressureLevel {
-        let (some_pct, full_pct) = match (reading.some_total_us, reading.full_total_us) {
+        match (reading.some_total_us, reading.full_total_us) {
             (Some(some_us), Some(full_us)) => {
-                let prev = self.prev.get(path).copied();
-                let rates = prev.and_then(|(prev_at, prev_some, prev_full)| {
-                    let dt = at.checked_duration_since(prev_at)?;
+                if let Some((prev_at, prev_some, prev_full, last_level)) =
+                    self.prev.get(path).copied()
+                {
+                    let Some(dt) = at.checked_duration_since(prev_at) else {
+                        return last_level;
+                    };
                     if dt < PSI_MIN_DELTA {
-                        return None;
+                        return last_level;
                     }
                     let dt_us = dt.as_secs_f64() * 1e6;
                     if dt_us <= 0.0 {
-                        return None;
+                        return last_level;
                     }
                     let d_some = some_us.saturating_sub(prev_some) as f64;
                     let d_full = full_us.saturating_sub(prev_full) as f64;
-                    Some((100.0 * d_some / dt_us, 100.0 * d_full / dt_us))
-                });
-                // Advance the baseline only on first observation or once
-                // `PSI_MIN_DELTA` has elapsed so rapid polls do not starve the
-                // delta window.
-                if prev.is_none() || rates.is_some() {
-                    self.prev.insert(path.to_path_buf(), (at, some_us, full_us));
+                    let level = classify_psi(100.0 * d_some / dt_us, 100.0 * d_full / dt_us);
+                    self.prev
+                        .insert(path.to_path_buf(), (at, some_us, full_us, level));
+                    level
+                } else {
+                    let level = classify_psi(reading.some_avg10, reading.full_avg10);
+                    self.prev
+                        .insert(path.to_path_buf(), (at, some_us, full_us, level));
+                    level
                 }
-                rates.unwrap_or((reading.some_avg10, reading.full_avg10))
             }
-            _ => (reading.some_avg10, reading.full_avg10),
-        };
-        classify_psi(some_pct, full_pct)
+            _ => classify_psi(reading.some_avg10, reading.full_avg10),
+        }
     }
 
     fn clear(&mut self) {
@@ -507,7 +532,7 @@ impl PsiTracker {
 
 fn classify_psi(some_pct: f64, full_pct: f64) -> PressureLevel {
     match (some_pct, full_pct) {
-        (_, full) if full >= 0.5 => PressureLevel::Critical,
+        (_, full) if full >= PSI_FULL_CRITICAL_PCT => PressureLevel::Critical,
         (some, _) if some >= 1.0 => PressureLevel::Warn,
         _ => PressureLevel::Normal,
     }
@@ -534,18 +559,20 @@ pub(crate) fn reset_sample_history() {
     }
 }
 
-/// The pressure level a PSI file `path` reports: instantaneous stall rate
-/// `Δtotal_us / Δwall_us` between samples (falling back to `avg10` on the
-/// first reading or when `total=` is absent), critical at `full >= 0.5%`,
-/// warn at `some >= 1.0%`; none where the file is missing.
+/// The pressure level and raw `full total=` microsecond counter a PSI file
+/// `path` reports: instantaneous stall rate `Δtotal_us / Δwall_us` between
+/// samples (falling back to `avg10` only on the first reading or when `total=`
+/// is absent), critical at `full >= 0.5%`, warn at `some >= 1.0%`; none where
+/// the file is missing.
 ///
 /// # Panics
 /// Where the file reads no level.
-fn psi_level(sys: &impl Sys, path: &Path) -> Option<PressureLevel> {
+fn psi_sample(sys: &impl Sys, path: &Path) -> Option<(PressureLevel, Option<u64>)> {
     let text = sys.text(path)?;
     let reading = parse_psi_reading(&text)
         .unwrap_or_else(|| panic!("invariant violated: {} reads {text:?}", path.display()));
-    Some(sys.observe_psi(path, reading))
+    let level = sys.observe_psi(path, reading);
+    Some((level, reading.full_total_us))
 }
 
 pub(super) fn parse_psi_reading(text: &str) -> Option<PsiReading> {
@@ -599,27 +626,41 @@ fn refault_count(text: &str) -> Option<u64> {
     }
 }
 
-/// Clean file cache from its four LRU counts (`active`, `inactive`, `dirty`,
-/// `writeback`), also excluding `mapped_file` (mapped regular-file pages such
-/// as executables and shared libraries that cannot drop cleanly): 0 where any
-/// of the four primary counts is missing.
+/// Clean file page cache from its four LRU counts (`active`, `inactive`,
+/// `dirty`, `writeback`): 0 where any of the four primary counts is missing.
 ///
-/// Linux places `shmem` (tmpfs, `/dev/shm`, memfd, CUDA `cuMemHostAlloc`) on
-/// the anonymous/unevictable LRU (`mm/vmscan.c:folio_is_file_lru` is false),
-/// never on `active_file + inactive_file`. Mapped `shmem` is however counted
-/// in `NR_FILE_MAPPED` (`Mapped:` / `file_mapped` / `total_mapped_file`), so
-/// callers pass `mapped.saturating_sub(shmem)` as `mapped_file`.
+/// Linux's `NR_FILE_MAPPED` (`Mapped:` in `/proc/meminfo`, `file_mapped` in
+/// cgroup v2 `memory.stat`, `total_mapped_file` in cgroup v1) counts not only
+/// regular-file mappings on the file LRU, but also `shmem` and non-LRU
+/// character-device mappings inserted via `vm_insert_page` / `VM_MIXEDMAP`
+/// (such as NVIDIA `/dev/nvidia-uvm` `cuMemAllocManaged` allocations on Linux
+/// UMA, which increment both `Mapped:` and cgroup `file_mapped` 1:1 while
+/// adding 0 to `Active(file)`, `Inactive(file)`, and `Shmem`). Subtracting
+/// marginal `Mapped - Shmem` from the file LRU is therefore unsound and wipes
+/// real clean file cache to 0 once managed GPU memory exceeds cached file
+/// pages.
+///
+/// Instead, follow the file LRU lists directly:
+/// - When `include_active` is `true` (host RAM, NUMA, or swap-enabled cgroup,
+///   where OS watermarks / `oom_floor` / `cache_reserve` already protect hot
+///   working-set pages): credit `(active + inactive) - (dirty + writeback)`.
+/// - When `include_active` is `false` (swapless hard cgroup where hot
+///   `active_file` executable/library refaults have no swap escape valve):
+///   credit only cold `inactive - (dirty + writeback)`, keeping 100% of
+///   `active_file` untouched alongside the swapless `oom_floor`.
 pub(super) fn clean_cache(
     [active, inactive, dirty, writeback]: [Option<u64>; 4],
-    mapped_file: u64,
+    include_active: bool,
 ) -> u64 {
     resolve(
         &[((), &|| {
-            Some(
-                active?
-                    .saturating_add(inactive?)
-                    .saturating_sub(dirty?.saturating_add(writeback?).saturating_add(mapped_file)),
-            )
+            let file_lru = if include_active {
+                active?.saturating_add(inactive?)
+            } else {
+                let _ = active?;
+                inactive?
+            };
+            Some(file_lru.saturating_sub(dirty?.saturating_add(writeback?)))
         })],
         (),
         || 0,

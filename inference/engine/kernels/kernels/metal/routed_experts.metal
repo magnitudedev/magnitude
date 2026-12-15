@@ -310,7 +310,7 @@ kernel void routed_experts_int8_rows(EXPERTS_ARGUMENTS, PROJECTION_THREADGROUP_A
     EXPERTS_BLOCK(index / uint(SEISMIC_DIM_T));
     (void)source;
     const routed::Grouped in = EXPERTS_ROWS(0);
-    projection::int8_quantize(in,
+    projection::int8_quantize<projection::int8_biased<packets::W0, packets::W1>()>(in,
         EXPERTS_INT8_OPERAND(uint(SEISMIC_DIM_H)), uint(SEISMIC_DIM_B) * uint(SEISMIC_DIM_T), uint(SEISMIC_DIM_H),
         index, thread_index, lane, 1.0f);
 }
@@ -581,7 +581,7 @@ kernel void routed_experts_down_int8_rows(EXPERTS_ARGUMENTS, PROJECTION_THREADGR
     EXPERTS_BLOCK(index / uint(SEISMIC_DIM_T));
     (void)source;
     const routed::GroupedProducts in = EXPERTS_PRODUCT_ROWS;
-    projection::int8_quantize(in,
+    projection::int8_quantize<projection::int8_biased<packets::W2>()>(in,
         EXPERTS_INT8_OPERAND(uint(SEISMIC_DIM_F)), uint(SEISMIC_DIM_B) * uint(SEISMIC_DIM_T), uint(SEISMIC_DIM_F),
         index, thread_index, lane, 1.0f);
 }

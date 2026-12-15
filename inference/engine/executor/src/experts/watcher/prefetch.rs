@@ -1263,7 +1263,15 @@ impl Prefetch {
         let device = core.layers[naming.layer]
             .landing
             .as_ref()
-            .map(|list| Arc::new(DeviceLanding::new(list.clone(), at, ended.clone(), shared.landings.clone())));
+            .map(|list| {
+                Arc::new(DeviceLanding::new(
+                    list.clone(),
+                    at,
+                    ended.clone(),
+                    shared.landings.clone(),
+                    shared.parks.kept(),
+                ))
+            });
         let (serving, end, done, rem, finished) = (
             shared.clone(),
             ended.clone(),
@@ -1337,7 +1345,7 @@ impl Prefetch {
                         .tensors
                         .iter()
                         .map(|t| crate::experts::landing::RawRegionSource {
-                            tensor: t.staging.hold(t.staged).tensor(),
+                            tensor: t.staging.tensor(t.staged),
                             lead: t.lead as u64,
                             bytes: t.bytes,
                         })
@@ -1728,7 +1736,7 @@ impl Prefetch {
                     return false;
                 };
                 if let Need::Due { device: Some(device), .. } = &inbound.need {
-                    if inbound.record.is_some() && device.converted() {
+                    if inbound.record.is_some() && device.converted(past) {
                         staging.release(inbound.record.take().expect("checked above"));
                         freed = true;
                     }
@@ -2809,7 +2817,7 @@ impl Prefetch {
         // Zero-SSD fast path: if already held in pageable `HostOverflow`,
         // restore directly into a claimed `HostTier` record with 0 SSD I/O and
         // 0 staging slot consumed (~35 µs).
-        if let Some(payload) = core.overflow.get(staged) {
+        if let Some(payload) = core.overflow.peek(staged) {
             let claim = match claim_kind {
                 AheadClaim::Interest { step, p, path_cost } => {
                     core.directory.claim_ahead(target, expert, keep, ahead.taking(), step, p, path_cost)
@@ -2835,10 +2843,11 @@ impl Prefetch {
             let tier = grant.record();
             let tier_tensors = core.groups[group].tier.as_ref().expect("HostTier checked above");
             // SAFETY: `grant` exclusively owns `Host::Landing` record `tier`.
-            unsafe {
-                crate::experts::overflow::HostOverflow::copy_to_tier(&payload, tier_tensors, tier);
+            if !unsafe { crate::experts::overflow::HostOverflow::try_copy_to_tier(&payload, tier_tensors, tier) } {
+                core.directory.unlanded(target, HostRecord(tier));
+                return Err(Short::Tier);
             }
-            core.overflow.remove(staged);
+            core.overflow.finish_restore(staged, payload.bytes());
             grant.map();
             if matches!(ahead, Ahead::Cover) {
                 core.directory.landed_prompt(target, HostRecord(tier), expert, None);

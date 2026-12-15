@@ -1270,9 +1270,13 @@ fn watch(
                 bank: bank_records.next().unwrap_or_default(),
                 // The bank records the directory places into: none where
                 // landings land into the bank itself (their records are the
-                // landings').
+                // landings'). Read directly from `bank.present(index)` (the
+                // physically backed count at `initial_slots`, matching lines
+                // 926 and 968) rather than `plan.committed_records(index)` so
+                // `BankRecords` never claims unbacked records above `plan.floor()`
+                // during `BankPhase::Loading` or panics on subsequent growth.
                 records: match plan.placer() {
-                    Placer::Tier => usize::try_from(plan.committed_records(index))
+                    Placer::Tier => usize::try_from(bank.present(index))
                         .map_err(|_| "committed records exceed the host")?,
                     Placer::Bank => 0,
                 },

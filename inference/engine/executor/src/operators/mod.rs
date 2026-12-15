@@ -1034,6 +1034,7 @@ pub(crate) fn is_fixed_dense_role(kind: WeightKind) -> bool {
             | WeightKind::StateSpaceSkip
             | WeightKind::StateSpaceNorm
             | WeightKind::RouterSelectionBias
+            | WeightKind::RouterMediaSelectionBias
             | WeightKind::ExpertScale
             | WeightKind::SharedRouter
             | WeightKind::ConvolutionBase
@@ -1059,6 +1060,9 @@ pub(crate) fn is_fixed_dense_role(kind: WeightKind) -> bool {
                     | VisionWeight::KeyNorm
                     | VisionWeight::OperatorLayerScale
                     | VisionWeight::FeedForwardLayerScale
+                    | VisionWeight::FeatureStart
+                    | VisionWeight::FeatureRowEnd
+                    | VisionWeight::FeatureEnd
                     | VisionWeight::Linear {
                         part: magnitude_family_contracts::LinearPart::InputMinimum
                             | magnitude_family_contracts::LinearPart::InputMaximum
@@ -1648,6 +1652,7 @@ pub(crate) fn feed_forward_slot(
     lookup: impl Fn(WeightScope, WeightKind) -> Result<Element, PlanError>,
     scalable: impl Fn(WeightScope, WeightKind) -> Result<crate::ScalableWeight, PlanError>,
     activation: Element,
+    vision: bool,
 ) -> Result<crate::FeedForwardProgramSlot, PlanError> {
     use crate::FeedForwardProgramSlot as Slot;
     let local = |kind| match sublayer.input {
@@ -1674,6 +1679,7 @@ pub(crate) fn feed_forward_slot(
             local,
             local_scalable,
             activation,
+            vision,
         )?),
         FeedForward::Parallel(branches) => {
             let WeightScope::TargetSublayer(index) = scope else {

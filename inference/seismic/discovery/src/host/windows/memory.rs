@@ -3,11 +3,12 @@
 //! capacity.
 
 use super::super::{
-    beyond, binding, resolve, ColdPages, Counted, HostSample, Lag, Limit, PressureLevel,
-    ProcessLimitKind, Scope, Supply,
+    apply_host_user_limit, beyond, binding, resolve, ColdPages, Counted, HostSample, Lag, Limit,
+    PressureLevel, ProcessLimitKind, Scope, Supply,
 };
 use super::limits::job_limits;
 use super::Sys;
+use seismic_topology::StoreMemoryLimit;
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::System::Performance::{PDH_HCOUNTER, PDH_HQUERY};
@@ -423,7 +424,12 @@ pub(crate) fn commit_headroom(sys: &impl Sys) -> Option<u64> {
 /// effective commit/physical headroom. Windows reports no `harm`: no
 /// unprivileged counter separates reclaimed-page refaults from cold file, DLL,
 /// or memory-mapped reads.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn sample(sys: &impl Sys) -> HostSample {
+    sample_with_limits(sys, &StoreMemoryLimit::default())
+}
+
+pub(crate) fn sample_with_limits(sys: &impl Sys, limit: &StoreMemoryLimit) -> HostSample {
     let at = Instant::now();
     let status = sys.memory_status();
     let counters = sys.counters();
@@ -480,12 +486,18 @@ pub(crate) fn sample(sys: &impl Sys) -> HostSample {
     };
     // A job's commit and working set count a growth in the call, whichever
     // scope binds.
-    let scope = binding(host, &limits).scope;
+    let bound = binding(host, &limits);
+    let applied_floor = match bound.supplier {
+        None => floor,
+        Some(index) => limits[index].floor_bytes,
+    };
+    let (effective_total, effective_supply, user_reserve, user_cap) =
+        apply_host_user_limit(bound.scope.total, bound.scope.supply, applied_floor, limit);
     HostSample {
         at,
         page_bytes: sys.page(),
-        total: scope.total,
-        supply: scope.supply,
+        total: effective_total,
+        supply: effective_supply,
         // `windows_floor` is already subtracted from `free_beyond_target`.
         reclaim_band: 0,
         counted: Counted {
@@ -507,11 +519,14 @@ pub(crate) fn sample(sys: &impl Sys) -> HostSample {
         wired: None,
         harm: None,
         pressure: Some(pressure),
+        psi_stall_us: None,
         // A free decommits in the call, and a growth commits in it.
         lag: Lag {
             release: Duration::ZERO,
             growth: Duration::ZERO,
         },
+        user_reserve,
+        user_cap,
     }
 }
 

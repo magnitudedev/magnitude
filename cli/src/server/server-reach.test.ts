@@ -94,6 +94,7 @@ describe("serve ready output", () => {
         port: 10100,
         pending: true,
         container: false,
+        remoteApp: false,
         interfaces: [{ name: "eth0", address: "192.168.1.5", kind: "lan" }],
         reachableAddresses: [],
         warning: Option.some('Configured network.bind "192.0.2.1" is not available on this computer. Listening on 127.0.0.1 only.'),

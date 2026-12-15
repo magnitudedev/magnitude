@@ -1,7 +1,7 @@
 use super::{ExpertBank, HeldTable};
 use magnitude_cost_model::LiveDecode;
 use crate::planning::BankTier;
-use crate::domain::{BankHolding, BankResize, BankResized, BankStep, DomainError, ElasticBank, ExpertResidency, ResizeTimes, TableResidency};
+use crate::domain::{BankHolding, BankResize, BankResized, BankStep, DomainError, ElasticBank, ExpertResidency, GrowthMode, ResizeTimes, TableResidency};
 use crate::experts::derived::{BankShape, HoldingTarget};
 use crate::memory::ledger::{CacheReclaimer, Claim, CommittedKind, DeviceLedgers, ReclaimError, ReclaimOutcome, Recorded, ReliefBoundary};
 use crate::CompletionWake;
@@ -96,6 +96,9 @@ impl CacheReclaimer for TableReclaimer {
 pub(crate) struct ServedBank {
     bank: Arc<ExpertBank>,
     tables: Vec<HeldTable>,
+    /// Whether the domain's ledgers have a separate host-staging store
+    /// (discrete GPUs) rather than unified device+host memory.
+    split_host: bool,
     /// The resizes of tables done when asked, each until an advance
     /// reports it, in the order they were done.
     finished: Mutex<std::collections::VecDeque<BankResized>>,
@@ -136,6 +139,7 @@ impl ServedBank {
         let served = Self {
             bank,
             tables,
+            split_host: ledgers.has_separate_host(),
             finished: Mutex::default(),
             _floors: Vec::new(),
         };
@@ -451,7 +455,7 @@ impl ElasticBank for ServedBank {
     fn tier_copy(&self, costs: &crate::assessment::TierCopyCosts) -> Result<(), DomainError> {
         self.bank
             .apply_tier_copy(costs)
-            .map_err(|error| DomainError::from_tensor("a list grid's blocks", error))
+            .map_err(|error| DomainError::from_tensor_for("a list grid's blocks", error, self.split_host))
     }
 
     fn device_convert(&self, lines: &[magnitude_cost_model::RecordLine]) {
@@ -634,7 +638,7 @@ impl ElasticBank for ServedBank {
         self.bank.plan.streamed_layers(lines)
     }
 
-    fn grow(&self, ledgers: &DeviceLedgers, holding: BankHolding, to: u64, wake: CompletionWake) -> Result<BankStep, DomainError> {
+    fn grow(&self, ledgers: &DeviceLedgers, holding: BankHolding, to: u64, mode: GrowthMode, wake: CompletionWake) -> Result<BankStep, DomainError> {
         // Hard load-phase barrier: refuse elastic growth until `seal_load(LoadComplete)`.
         if !self.bank.is_serving() {
             return Ok(BankStep::Deferred);
@@ -667,7 +671,7 @@ impl ElasticBank for ServedBank {
         // synchronous admission reclaim can reclaim a running growth.
         self.bank.cache.grow(holding, claim);
         let step = match holding {
-            BankHolding::Experts => self.bank.grow(to, ledger.clone(), wake),
+            BankHolding::Experts => self.bank.grow(to, ledger.clone(), mode, wake),
             BankHolding::Table { table: index } => self.resize_table(index, to, Instant::now(), Duration::ZERO, wake),
             BankHolding::Host => self.bank.grow_host(to, ledger.clone(), wake),
         };

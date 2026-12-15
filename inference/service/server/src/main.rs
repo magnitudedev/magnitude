@@ -99,6 +99,10 @@ enum Command {
         /// the owner replaces it at runtime via `PUT /api/v1/hardware/devices`.
         #[arg(long)]
         devices_config: Option<PathBuf>,
+        /// JSON RAM/VRAM memory limits configuration in effect at startup;
+        /// the owner replaces it at runtime via `PUT /api/v1/hardware/memory-limits`.
+        #[arg(long)]
+        memory_limits_config: Option<PathBuf>,
         /// Verified release or prepared development installation.
         #[arg(long)]
         installation: PathBuf,
@@ -120,7 +124,7 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// The contained engine worker: load one model and serve it over standard streams.
+    /// The contained engine worker: load one model and serve it over its dedicated IPC pipe.
     #[command(hide = true)]
     InferenceWorker {
         /// The threads the worker may run at once: its share of the machine.
@@ -156,9 +160,9 @@ fn uses_service_heap_policy(command: &Command) -> bool {
 
 fn serve(command: Command) -> anyhow::Result<()> {
     match command {
-        // The engine worker owns standard output for its protocol: it exports no telemetry and
-        // runs no async runtime of the service's. Its events go to standard error, which the
-        // service records in its log, at the level the launcher sets (`RUST_LOG`).
+        // The engine worker speaks framed IPC over stdin and its dedicated inherited write pipe
+        // (stdout is redirected to stderr at spawn time). It exports no telemetry and runs no
+        // async runtime of the service's; diagnostics go to stderr, which the service records.
         Command::InferenceWorker { threads } => {
             worker_process::install_parent_watchdog()?;
             telemetry::init_worker()?;
@@ -218,6 +222,7 @@ async fn run(command: Command) -> anyhow::Result<()> {
             cache_root,
             local_models_config,
             devices_config,
+            memory_limits_config,
             installation,
             model_idle_timeout_minutes,
             weight_cap,
@@ -257,7 +262,26 @@ async fn run(command: Command) -> anyhow::Result<()> {
                 }
                 None => None,
             };
-            let runtime = SwappableRuntime::start(
+            let initial_memory_limits = match memory_limits_config {
+                Some(path) => {
+                    let raw = std::fs::read_to_string(&path).with_context(|| {
+                        format!(
+                            "failed to read memory limits configuration at {}",
+                            path.display()
+                        )
+                    })?;
+                    let parsed: magnitude_service_contracts::HardwareMemoryLimits =
+                        serde_json::from_str(&raw).with_context(|| {
+                            format!(
+                                "failed to parse memory limits configuration at {}",
+                                path.display()
+                            )
+                        })?;
+                    Some(parsed)
+                }
+                None => None,
+            };
+            let runtime = SwappableRuntime::start_with_memory_limits(
                 StoreRuntimeConfig {
                     cache_root,
                     release_catalog,
@@ -269,6 +293,7 @@ async fn run(command: Command) -> anyhow::Result<()> {
                 inventory_root,
                 initial_local_models,
                 initial_devices,
+                initial_memory_limits,
             )
             .await?;
             let native_build = build_identity::native_build();
@@ -291,6 +316,7 @@ async fn run(command: Command) -> anyhow::Result<()> {
                 .with_model_assessments(Arc::new(runtime.clone()))
                 .with_hardware(Arc::new(runtime.clone()))
                 .with_hardware_devices(Arc::new(runtime.clone()))
+                .with_hardware_memory_limits(Arc::new(runtime.clone()))
                 .with_model_store(Arc::new(runtime.clone()))
                 .with_model_idle_timeout(Arc::new(runtime.clone()))
                 .with_model_controller(Arc::new(runtime.clone()));

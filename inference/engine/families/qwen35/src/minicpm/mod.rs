@@ -125,6 +125,7 @@ pub fn describe_projector(
     let merger = VisionMerger {
         norm: Some(r.norm("v.post_ln", hidden)?),
         reduction: CellReduction::Concatenate,
+        padding: Default::default(),
         standardize: None,
         projection_norm: Some(r.norm("mm.input_norm", joined)?),
         stages: vec![
@@ -141,6 +142,7 @@ pub fn describe_projector(
         ],
         feed_forward: None,
         output_norm: None,
+        framing: None,
     };
     // The released graph reads the four boundary tokens from the target's
     // embedding table. Some GGUF exports also carry this unused helper table;

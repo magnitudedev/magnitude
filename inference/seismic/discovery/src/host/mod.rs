@@ -22,7 +22,9 @@ pub(crate) use platform::{LiveSys, Sys};
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use linux::Tree;
 
-use seismic_topology::{CacheSize, DrmMemory, Firmware, HostNode, PciLocation, Processors, Reported};
+use seismic_topology::{
+    CacheSize, DrmMemory, Firmware, HostNode, PciLocation, Processors, Reported, StoreMemoryLimit,
+};
 use std::fmt;
 #[cfg(any(target_os = "macos", test))]
 use std::sync::Mutex;
@@ -120,7 +122,13 @@ pub(crate) fn pin(cpus: &[usize]) -> Result<(), String> {
 /// Host RAM at one instant ([`HostSample`]), read now: every figure from
 /// its sources in order, or its documented value where none answers.
 pub fn host_sample() -> HostSample {
-    sample(&LiveSys)
+    host_sample_with_limits(&StoreMemoryLimit::default())
+}
+
+/// Host RAM at one instant ([`HostSample`]), read now with configured host
+/// memory limits applied on top of OS / cgroup / job limits.
+pub fn host_sample_with_limits(limit: &StoreMemoryLimit) -> HostSample {
+    sample_with_limits(&LiveSys, limit)
 }
 
 /// Remaining host virtual commit headroom above the OS safety floor (or above
@@ -138,8 +146,50 @@ pub fn reset_host_sample_history() {
 }
 
 /// Host RAM at one instant from `sys` ([`host_sample`]).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn sample(sys: &impl Sys) -> HostSample {
-    platform::sample(sys)
+    sample_with_limits(sys, &StoreMemoryLimit::default())
+}
+
+/// Host RAM at one instant from `sys` with configured host memory limits.
+pub(crate) fn sample_with_limits(sys: &impl Sys, limit: &StoreMemoryLimit) -> HostSample {
+    platform::sample_with_limits(sys, limit)
+}
+
+/// Apply user-configured host memory limits (`reserve_bytes` and `max_bytes`)
+/// onto the post-binding `(total, supply)` scope without accounting drift:
+/// - `extra = reserve_bytes.saturating_sub(applied_floor).min(total)`
+/// - shifts `total -= extra` and `supply.free_beyond_target -= extra` so
+///   `used = total - supply` stays invariant (zero accounting drift)
+/// - re-clamps `cold_reclaimable` so `supply.total() <= total` holds by construction
+/// - carries `user_cap = limit.max_bytes` without shifting `used`.
+pub(crate) fn apply_host_user_limit(
+    total: u64,
+    mut supply: Supply,
+    applied_floor: u64,
+    limit: &StoreMemoryLimit,
+) -> (u64, Supply, u64, Option<u64>) {
+    let extra = limit
+        .reserve_bytes
+        .unwrap_or(0)
+        .saturating_sub(applied_floor)
+        .min(total);
+    if extra > 0 {
+        let effective_total = total - extra;
+        let extra_i64 = i64::try_from(extra).unwrap_or(i64::MAX);
+        supply.free_beyond_target = supply.free_beyond_target.saturating_sub(extra_i64);
+        let max_cold = u64::try_from(
+            (i128::from(effective_total)
+                - i128::from(supply.free_beyond_target)
+                - i128::from(supply.clean_cache))
+            .max(0),
+        )
+        .unwrap_or(0);
+        supply.cold_reclaimable = supply.cold_reclaimable.min(max_cold);
+        (effective_total, supply, extra, limit.max_bytes)
+    } else {
+        (total, supply, 0, limit.max_bytes)
+    }
 }
 
 /// Host RAM at one instant: what the OS can give a taker without writing
@@ -231,7 +281,21 @@ pub struct HostSample {
     /// The OS's pressure level; none where the OS reports none (Linux built
     /// or booted without PSI, `psi=0`).
     pub pressure: Option<PressureLevel>,
+    /// Cumulative monotonic OS memory full-stall counters in microseconds
+    /// (Linux `/proc/pressure/memory` and cgroup v2 `memory.pressure`
+    /// `full total=`), if reported by the OS. Consumers measuring their own
+    /// quiet intervals use deltas of these counters directly instead of sharing
+    /// process-global PSI delta state.
+    pub psi_stall_us: Option<PsiStallUs>,
     pub lag: Lag,
+    /// Extra bytes beyond the OS/cgroup floor deducted from [`Self::total`] and
+    /// [`Supply::free_beyond_target`] by configured `MemoryLimits::host.reserve_bytes`.
+    /// `0` when automatic or already covered by the OS/cgroup floor.
+    pub user_reserve: u64,
+    /// Hard ceiling on bytes Magnitude itself may hold in host RAM (and unified
+    /// memory), from configured `MemoryLimits::host.max_bytes`. Never shifts
+    /// `used = total - supply`.
+    pub user_cap: Option<u64>,
 }
 
 /// What the OS can give a taker without writing anyone's dirty data, in
@@ -253,12 +317,10 @@ pub struct Supply {
     /// `external_page_count`) above the larger of `vm.vm_page_xpmapped_min`
     /// and any temporary compression floor while the OS compresses others'
     /// memory;
-    /// Linux `Active(file) + Inactive(file) − Dirty − Writeback − (Mapped − Shmem)`
-    /// (regular-file mappings excluded because executables/libraries stay
-    /// resident; `Shmem` is on the anon/unevictable LRU rather than the file
-    /// LRU, while mapped `Shmem` is counted in `Mapped`), within a cgroup its
-    /// `active_file + inactive_file − file_dirty − file_writeback −
-    /// (file_mapped − shmem)`; Windows reclaimable standby
+    /// Linux `Active(file) + Inactive(file) − Dirty − Writeback` on bare metal,
+    /// NUMA, and swap-enabled cgroups, and cold `inactive_file − file_dirty −
+    /// file_writeback` (excluding `active_file`) inside swapless hard cgroups;
+    /// Windows reclaimable standby
     /// lists (`Normal Priority` + `Reserve`, keeping `Standby Cache Core`
     /// protected), bounded with free pages by available system commit.
     pub clean_cache: u64,
@@ -278,6 +340,14 @@ impl Supply {
     pub fn balance(&self) -> i64 {
         let rest = i64::try_from(self.clean_cache.saturating_add(self.cold_reclaimable)).expect("a store's bytes fit i64");
         self.free_beyond_target.saturating_add(rest)
+    }
+
+    /// The three parts together in signed 128-bit arithmetic (never saturating
+    /// around large negative `free_beyond_target` + large cache).
+    pub fn signed_total(&self) -> i128 {
+        i128::from(self.free_beyond_target)
+            + i128::from(self.clean_cache)
+            + i128::from(self.cold_reclaimable)
     }
 
     /// What a taker can have now: the balance, none where it is short.
@@ -423,17 +493,63 @@ pub struct Harm {
     pub own: u64,
 }
 
+/// Linux PSI `full` memory-stall percentage threshold classified as
+/// [`PressureLevel::Critical`]. Shared by Linux `PsiTracker` and consumers
+/// computing self-scoped quiet-window stall rates from [`PsiStallUs`].
+pub const PSI_FULL_CRITICAL_PCT: f64 = 0.5;
+
+/// Cumulative monotonic OS memory full-stall counters in microseconds
+/// (Linux `/proc/pressure/memory` and cgroup v2 `memory.pressure` `full total=`),
+/// kept separate so consumers can compute exact stall rates over any `[s0, s1]`
+/// wall interval without sharing process-global PSI delta state or mixing
+/// machine and cgroup baselines.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PsiStallUs {
+    /// Machine-wide `/proc/pressure/memory` `full total=` in microseconds.
+    pub machine_full_us: Option<u64>,
+    /// Process cgroup v2 `memory.pressure` `full total=` in microseconds.
+    pub cgroup_full_us: Option<u64>,
+}
+
+impl PsiStallUs {
+    /// Maximum cumulative `full` stall delta (in microseconds) across machine
+    /// and cgroup counters between `earlier` and `self`, computed independently
+    /// per counter without mixing baselines.
+    ///
+    /// Returns `None` (unproven recovery) if neither counter is present or if
+    /// any counter present in `earlier` disappears or regresses (`now < prev`,
+    /// e.g. cgroup move/reset) so a missing/reset cgroup counter can never
+    /// certify recovery from a quiet machine counter alone.
+    pub fn delta_full_us_since(self, earlier: Self) -> Option<u64> {
+        let checked_delta = |now: Option<u64>, prev: Option<u64>| -> Result<Option<u64>, ()> {
+            match (prev, now) {
+                (Some(p), Some(n)) if n >= p => Ok(Some(n - p)),
+                (Some(_), _) => Err(()),
+                (None, _) => Ok(None),
+            }
+        };
+        let machine = checked_delta(self.machine_full_us, earlier.machine_full_us).ok()?;
+        let cgroup = checked_delta(self.cgroup_full_us, earlier.cgroup_full_us).ok()?;
+        match (machine, cgroup) {
+            (Some(m), Some(c)) => Some(m.max(c)),
+            (Some(m), None) => Some(m),
+            (None, Some(c)) => Some(c),
+            (None, None) => None,
+        }
+    }
+}
+
 /// The OS's memory pressure level now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum PressureLevel {
     Normal,
-    /// macOS `kern.memorystatus_vm_pressure_level` warn; Linux PSI `some
-    /// avg10 >= 1.0`; Windows the low-memory resource notification or commit
-    /// headroom within the host safety floor.
+    /// macOS `kern.memorystatus_vm_pressure_level` warn; Linux PSI `some >= 1.0%`;
+    /// Windows the low-memory resource notification or commit headroom within
+    /// the host safety floor.
     Warn,
-    /// macOS critical; Linux PSI `full avg10 >= 0.5`; Windows critical
-    /// commit exhaustion (`<= floor / 2`) or low-memory notification with
-    /// physical availability within the host safety floor.
+    /// macOS critical; Linux PSI `full >= 0.5%` ([`PSI_FULL_CRITICAL_PCT`]);
+    /// Windows critical commit exhaustion (`<= floor / 2`) or low-memory
+    /// notification with physical availability within the host safety floor.
     Critical,
 }
 
@@ -574,6 +690,10 @@ pub(crate) struct Limit {
     /// limit of address space or commit, where reclaiming physical pages
     /// does not release the accounted resource.
     pub(crate) reclaimable_bytes: u64,
+    /// Safety floor already added to `used_bytes` (e.g. Linux cgroup `oom_floor`
+    /// or `AllowedNodes` zone floor), so user `reserve_bytes` deducts only the
+    /// excess above it without double-reserving.
+    pub(crate) floor_bytes: u64,
 }
 
 #[cfg(any(not(target_os = "macos"), test))]
@@ -649,6 +769,7 @@ mod tests {
             limit_bytes: limit,
             used_bytes: used,
             reclaimable_bytes: reclaimable,
+            floor_bytes: 0,
         }
     }
 
@@ -704,6 +825,7 @@ mod tests {
             limit_bytes: 32 * GB,
             used_bytes: 35 * GB,
             reclaimable_bytes: GB,
+            floor_bytes: 0,
         };
         let overrun = binding(host(64 * GB, 40 * GB, 0, 0), &[high]);
         let supply = Supply { free_beyond_target: -3 * GB as i64, clean_cache: GB, cold_reclaimable: 0 };
@@ -720,6 +842,7 @@ mod tests {
             limit_bytes: 14 * GB,
             used_bytes: 10 * GB,
             reclaimable_bytes: GB,
+            floor_bytes: 0,
         };
         let bound = binding(host(32 * GB, 20 * GB, 0, 0), &[high]);
         assert_eq!(bound.scope.total, 32 * GB, "soft memory.high must not clamp host RAM capacity");
@@ -759,5 +882,96 @@ mod tests {
         assert_eq!(count.of(u32::MAX - 1), u64::from(u32::MAX - 1));
         assert_eq!(count.of(3), u64::from(u32::MAX) + 4);
         assert_eq!(count.of(3), u64::from(u32::MAX) + 4);
+    }
+
+    #[test]
+    fn apply_host_user_limit_preserves_used_and_handles_max_and_reserve() {
+        let base_total = 64 * GB;
+        let base_supply = Supply {
+            free_beyond_target: (2 * GB) as i64,
+            clean_cache: 20 * GB,
+            cold_reclaimable: 5 * GB,
+        };
+        let base_used = i128::from(base_total) - i128::from(base_supply.balance());
+
+        // Default limit is a strict no-op.
+        let (t0, s0, r0, c0) =
+            apply_host_user_limit(base_total, base_supply, 256 << 20, &StoreMemoryLimit::default());
+        assert_eq!((t0, s0, r0, c0), (base_total, base_supply, 0, None));
+
+        // Reserve below applied OS floor is a no-op.
+        let (t1, s1, r1, c1) = apply_host_user_limit(
+            base_total,
+            base_supply,
+            512 << 20,
+            &StoreMemoryLimit {
+                max_bytes: Some(40 * GB),
+                reserve_bytes: Some(256 << 20),
+            },
+        );
+        assert_eq!((t1, s1, r1, c1), (base_total, base_supply, 0, Some(40 * GB)));
+
+        // Reserve exceeding applied floor shifts total and free_beyond_target equally,
+        // keeping `used = total - supply.balance()` strictly invariant (zero drift).
+        let os_floor = 256 << 20;
+        let reserve = 10 * GB;
+        let expected_extra = reserve - os_floor;
+        let (t2, s2, r2, c2) = apply_host_user_limit(
+            base_total,
+            base_supply,
+            os_floor,
+            &StoreMemoryLimit {
+                max_bytes: Some(44 * GB),
+                reserve_bytes: Some(reserve),
+            },
+        );
+        assert_eq!(r2, expected_extra);
+        assert_eq!(t2, base_total - expected_extra);
+        assert_eq!(c2, Some(44 * GB));
+        assert!(s2.total() <= t2);
+        let used2 = i128::from(t2) - i128::from(s2.balance());
+        assert_eq!(used2, base_used, "reserve_bytes must never shift used/others");
+    }
+
+    #[test]
+    fn psi_stall_us_computes_independent_machine_and_cgroup_deltas() {
+        let s0 = PsiStallUs {
+            machine_full_us: Some(11_684_804_491),
+            cgroup_full_us: Some(5_000),
+        };
+        // Zero advance on both -> 0 us even with huge baseline.
+        assert_eq!(s0.delta_full_us_since(s0), Some(0));
+
+        // Cgroup advances more than machine -> takes max of independent deltas.
+        let s1 = PsiStallUs {
+            machine_full_us: Some(11_684_804_591), // +100 us
+            cgroup_full_us: Some(5_400),           // +400 us
+        };
+        assert_eq!(s1.delta_full_us_since(s0), Some(400));
+
+        // Machine advances more than cgroup.
+        let s2 = PsiStallUs {
+            machine_full_us: Some(11_684_805_491), // +1000 us from s0
+            cgroup_full_us: Some(5_200),           // +200 us from s0
+        };
+        assert_eq!(s2.delta_full_us_since(s0), Some(1_000));
+
+        // Machine-only or cgroup-only comparisons work when the same source persists.
+        let m0 = PsiStallUs { machine_full_us: Some(11_684_804_491), cgroup_full_us: None };
+        let m1 = PsiStallUs { machine_full_us: Some(11_684_804_791), cgroup_full_us: None };
+        assert_eq!(m1.delta_full_us_since(m0), Some(300));
+        let c0 = PsiStallUs { machine_full_us: None, cgroup_full_us: Some(5_000) };
+        let c1 = PsiStallUs { machine_full_us: None, cgroup_full_us: Some(5_250) };
+        assert_eq!(c1.delta_full_us_since(c0), Some(250));
+
+        // Disappearing or regressing counter returns None (unproven recovery —
+        // a lost/reset cgroup counter never certifies recovery from machine alone).
+        let cgroup_gone = PsiStallUs { machine_full_us: Some(11_684_804_491), cgroup_full_us: None };
+        assert_eq!(cgroup_gone.delta_full_us_since(s0), None);
+        let cgroup_reset = PsiStallUs { machine_full_us: Some(11_684_804_491), cgroup_full_us: Some(4_999) };
+        assert_eq!(cgroup_reset.delta_full_us_since(s0), None);
+
+        // Disjoint counters yield None (never mix machine and cgroup baselines).
+        assert_eq!(c1.delta_full_us_since(m0), None);
     }
 }

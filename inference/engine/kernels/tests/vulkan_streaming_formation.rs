@@ -91,7 +91,7 @@ fn vulkan_streaming_forms() {
     let mut route_without_shared = route;
     route_without_shared.iter_mut().find(|(name, _)| *name == "S").unwrap().1 = 0;
     requests.push(request("routed_route_shared", &route_elements, &route_without_shared));
-    let select = [("H", 2048), ("E", 64), ("K", 4), ("ES", 0)];
+    let select = [("H", 2048), ("E", 64), ("K", 4), ("ES", 0), ("MB", 0)];
     let select_elements = [("A", b), ("NW", b), ("RNW", b), ("RW", b)];
     requests.push(request("routed_select", &select_elements, &select));
     // Across a link (a tier, TM = E) and on unified memory (none).
@@ -201,15 +201,13 @@ fn vulkan_attention_worklist_forms_without_maximal_reconvergence() {
 ///    (`merge_maximal_reconvergence_returns: true`, `inline_calls: false`) and
 ///    `MESA_RADV` (`inline_calls: true`).
 /// 4. On Vulkan (`SEISMIC_PARKS_IN_KERNELS == 0`), `routed_round` and
-///    `routed_land` convert packed records directly via `NAME_place` (no
-///    20 KiB LDS `streaming_window_copy`, no `_place_shared`, no inner loop
-///    barriers or `LAND_ITEMS` atomics), macro-inline `streaming_land` so its
-///    two `barrier()` (`0x108`) calls live directly in `main()` without
-///    `#pragma seismic_inline_calls` / `InlineExhaustive` bloat under
-///    `AMD_PROPRIETARY`, unify onto a single Workgroup block
-///    (`seismic_shared_i32`), and — along with `routed_copy` — read their
-///    indirect dispatch dimensions from `SEISMIC_BUFFER_GRID` rather than
-///    `BuiltIn NumWorkgroups`. Meanwhile `routed_output` also keeps
+///    `routed_land` convert packed records directly via `NAME_place` (identical
+///    to `repack_weight.comp`) with zero Workgroup shared memory, zero
+///    `OpControlBarrier`, zero `OpMemoryBarrier`, zero `OpAtomic*`, zero
+///    `OpCapability Int64Atomics`, zero `OpSpecConstantOp` (`UDiv` on duplicate
+///    `SpecId 0`), and — along with `routed_copy` — read their indirect
+///    dispatch dimensions from `SEISMIC_BUFFER_GRID` rather than
+///    `BuiltIn NumWorkgroups`. Meanwhile `routed_output` keeps
 ///    `inline_calls: false` under `AMD_PROPRIETARY` and macro-inlines its
 ///    arrival barrier.
 #[test]
@@ -325,9 +323,11 @@ fn vulkan_vmm_routed_output_and_streaming_land_form_for_amd_and_radv() {
                 const OP_NAME: u32 = 5;
                 const OP_MEMORY_MODEL: u32 = 14;
                 const OP_ENTRY_POINT: u32 = 15;
+                const OP_CAPABILITY: u32 = 17;
                 const OP_TYPE_INT: u32 = 21;
                 const OP_TYPE_POINTER: u32 = 32;
                 const OP_CONSTANT: u32 = 43;
+                const OP_SPEC_CONSTANT_OP: u32 = 52;
                 const OP_FUNCTION: u32 = 54;
                 const OP_FUNCTION_END: u32 = 56;
                 const OP_FUNCTION_CALL: u32 = 57;
@@ -335,18 +335,28 @@ fn vulkan_vmm_routed_output_and_streaming_land_form_for_amd_and_radv() {
                 const OP_DECORATE: u32 = 71;
                 const OP_CONTROL_BARRIER: u32 = 224;
                 const OP_MEMORY_BARRIER: u32 = 225;
+                const OP_ATOMIC_LOAD: u32 = 227;
+                const OP_ATOMIC_STORE: u32 = 228;
+                const OP_ATOMIC_EXCHANGE: u32 = 229;
+                const OP_ATOMIC_COMPARE_EXCHANGE: u32 = 230;
+                const OP_ATOMIC_IINCREMENT: u32 = 232;
+                const OP_ATOMIC_IDECREMENT: u32 = 233;
+                const OP_ATOMIC_IADD: u32 = 234;
+                const OP_ATOMIC_ISUB: u32 = 235;
+                const OP_ATOMIC_SMIN: u32 = 236;
+                const OP_ATOMIC_UMIN: u32 = 237;
+                const OP_ATOMIC_SMAX: u32 = 238;
+                const OP_ATOMIC_UMAX: u32 = 239;
+                const CAPABILITY_INT64_ATOMICS: u32 = 12;
                 const DECORATION_BUILT_IN: u32 = 11;
                 const BUILT_IN_NUM_WORKGROUPS: u32 = 24;
                 const MEMORY_MODEL_VULKAN: u32 = 3;
                 const STORAGE_WORKGROUP: u32 = 4;
-                const SCOPE_WORKGROUP: u32 = 2;
                 const SCOPE_QUEUE_FAMILY: u32 = 5;
-                const SEM_ACQUIRE_RELEASE: u32 = 0x8;
                 const SEM_UNIFORM_MEMORY: u32 = 0x40;
                 const SEM_WORKGROUP_MEMORY: u32 = 0x100;
                 const SEM_MAKE_AVAILABLE: u32 = 0x2000;
                 const SEM_MAKE_VISIBLE: u32 = 0x4000;
-                const WORKGROUP_BARRIER_SEMANTICS: u32 = SEM_ACQUIRE_RELEASE | SEM_WORKGROUP_MEMORY;
                 let decode_spv_str = |words: &[u32]| -> String {
                     let bytes: Vec<u8> = words
                         .iter()
@@ -373,7 +383,6 @@ fn vulkan_vmm_routed_output_and_streaming_land_form_for_amd_and_radv() {
                         ));
                     }
                     let mut names = std::collections::HashMap::<u32, String>::new();
-                    let mut entry_fn_id = None::<u32>;
                     let mut entry_interfaces = std::collections::HashSet::<u32>::new();
                     let mut ptr_types = std::collections::HashMap::<u32, (u32, u32)>::new();
                     let mut workgroup_vars = Vec::<(u32, u32)>::new();
@@ -382,10 +391,12 @@ fn vulkan_vmm_routed_output_and_streaming_land_form_for_amd_and_radv() {
                     let mut at = 5;
                     let mut saw_vmm = false;
                     let mut saw_num_workgroups = false;
+                    let mut saw_int64_atomics = false;
+                    let mut spec_constant_ops = 0usize;
                     let mut control_barriers = 0usize;
-                    let mut helper_control_barriers = 0usize;
+                    let mut memory_barriers = 0usize;
+                    let mut atomics = 0usize;
                     let mut function_calls = 0usize;
-                    let mut in_entry = false;
                     while at < module.len() {
                         let words = (module[at] >> 16) as usize;
                         let opcode = module[at] & 0xffff;
@@ -395,8 +406,10 @@ fn vulkan_vmm_routed_output_and_streaming_land_form_for_amd_and_radv() {
                                 let name = decode_spv_str(&module[at + 2..at + words]);
                                 names.insert(id, name);
                             }
+                            OP_CAPABILITY if words >= 2 && module[at + 1] == CAPABILITY_INT64_ATOMICS => {
+                                saw_int64_atomics = true;
+                            }
                             OP_ENTRY_POINT if words >= 4 => {
-                                entry_fn_id = Some(module[at + 2]);
                                 // Skip execution model, entry id, and NUL-terminated name string.
                                 let mut idx = 3;
                                 while idx < words && (module[at + idx] & 0xff00_0000) != 0
@@ -424,16 +437,15 @@ fn vulkan_vmm_routed_output_and_streaming_land_form_for_amd_and_radv() {
                             OP_CONSTANT if words >= 4 && int32_types.contains(&module[at + 1]) => {
                                 u32_constants.insert(module[at + 2], module[at + 3]);
                             }
+                            OP_SPEC_CONSTANT_OP => {
+                                spec_constant_ops += 1;
+                            }
                             OP_VARIABLE if words >= 4 && module[at + 3] == STORAGE_WORKGROUP => {
                                 workgroup_vars.push((module[at + 2], module[at + 1]));
                             }
                             OP_FUNCTION if words >= 5 => {
                                 let fn_id = module[at + 2];
                                 let fn_name = names.get(&fn_id).map(String::as_str);
-                                in_entry = entry_fn_id == Some(fn_id)
-                                    || fn_name.is_some_and(|n| {
-                                        n.starts_with(&format!("{}(", entry.symbol))
-                                    });
                                 if let Some(name) = fn_name {
                                     if is_landing
                                         && (name.starts_with("streaming_barrier(")
@@ -467,9 +479,7 @@ fn vulkan_vmm_routed_output_and_streaming_land_form_for_amd_and_radv() {
                             OP_FUNCTION_CALL => {
                                 function_calls += 1;
                             }
-                            OP_FUNCTION_END => {
-                                in_entry = false;
-                            }
+                            OP_FUNCTION_END => {}
                             OP_DECORATE
                                 if words >= 4
                                     && module[at + 2] == DECORATION_BUILT_IN
@@ -478,6 +488,7 @@ fn vulkan_vmm_routed_output_and_streaming_land_form_for_amd_and_radv() {
                                 saw_num_workgroups = true;
                             }
                             OP_MEMORY_BARRIER if words >= 3 => {
+                                memory_barriers += 1;
                                 let scope = u32_constants.get(&module[at + 1]).copied();
                                 let sem = u32_constants.get(&module[at + 2]).copied();
                                 if scope == Some(SCOPE_QUEUE_FAMILY)
@@ -500,21 +511,20 @@ fn vulkan_vmm_routed_output_and_streaming_land_form_for_amd_and_radv() {
                             }
                             OP_CONTROL_BARRIER if words >= 4 && is_landing => {
                                 control_barriers += 1;
-                                if !in_entry {
-                                    helper_control_barriers += 1;
-                                }
-                                let exec_scope = u32_constants.get(&module[at + 1]).copied();
-                                let mem_scope = u32_constants.get(&module[at + 2]).copied();
-                                let sem = u32_constants.get(&module[at + 3]).copied();
-                                if exec_scope != Some(SCOPE_WORKGROUP)
-                                    || mem_scope != Some(SCOPE_WORKGROUP)
-                                    || sem != Some(WORKGROUP_BARRIER_SEMANTICS)
-                                {
-                                    return Verdict::Failed(format!(
-                                        "[{label}] {} OpControlBarrier expected Workgroup/Workgroup/0x108 (exec={exec_scope:?}, mem={mem_scope:?}, sem={sem:?})",
-                                        entry.symbol
-                                    ));
-                                }
+                            }
+                            OP_ATOMIC_LOAD
+                            | OP_ATOMIC_STORE
+                            | OP_ATOMIC_EXCHANGE
+                            | OP_ATOMIC_COMPARE_EXCHANGE
+                            | OP_ATOMIC_IINCREMENT
+                            | OP_ATOMIC_IDECREMENT
+                            | OP_ATOMIC_IADD
+                            | OP_ATOMIC_ISUB
+                            | OP_ATOMIC_SMIN
+                            | OP_ATOMIC_UMIN
+                            | OP_ATOMIC_SMAX
+                            | OP_ATOMIC_UMAX => {
+                                atomics += 1;
                             }
                             _ => {}
                         }
@@ -523,12 +533,6 @@ fn vulkan_vmm_routed_output_and_streaming_land_form_for_amd_and_radv() {
                     if !saw_vmm {
                         return Verdict::Failed(format!(
                             "[{label}] {} missing OpMemoryModel ... Vulkan",
-                            entry.symbol
-                        ));
-                    }
-                    if is_landing && control_barriers == 0 {
-                        return Verdict::Failed(format!(
-                            "[{label}] {} expected at least one Workgroup OpControlBarrier",
                             entry.symbol
                         ));
                     }
@@ -544,7 +548,7 @@ fn vulkan_vmm_routed_output_and_streaming_land_form_for_amd_and_radv() {
                             .copied()
                             .filter(|(var_id, _)| entry_interfaces.contains(var_id))
                             .collect();
-                        if active_workgroup_vars.len() != 1 {
+                        if !active_workgroup_vars.is_empty() {
                             let ty_names: Vec<_> = active_workgroup_vars
                                 .iter()
                                 .map(|(_, ptr_ty)| {
@@ -555,33 +559,32 @@ fn vulkan_vmm_routed_output_and_streaming_land_form_for_amd_and_radv() {
                                 })
                                 .collect();
                             return Verdict::Failed(format!(
-                                "[{label}] {} expected exactly 1 active Workgroup variable (`seismic_shared_i32_t`), found {}: {ty_names:?}",
+                                "[{label}] {} expected 0 active Workgroup variables on boundary-parked Vulkan, found {}: {ty_names:?}",
                                 entry.symbol,
                                 active_workgroup_vars.len()
                             ));
                         }
-                        let (_, ptr_ty) = active_workgroup_vars[0];
-                        let ty_name = ptr_types
-                            .get(&ptr_ty)
-                            .and_then(|&(_, pointee)| names.get(&pointee).map(String::as_str));
-                        if ty_name != Some("seismic_shared_i32_t") {
+                        if control_barriers != 0 {
                             return Verdict::Failed(format!(
-                                "[{label}] {} expected sole Workgroup block `seismic_shared_i32_t`, found `{ty_name:?}`",
+                                "[{label}] {} expected 0 OpControlBarrier instructions on boundary-parked Vulkan, found {control_barriers}",
                                 entry.symbol
                             ));
                         }
-                        if (entry.symbol == "routed_round" || entry.symbol == "routed_land")
-                            && helper_control_barriers != 0
-                        {
+                        if memory_barriers != 0 {
                             return Verdict::Failed(format!(
-                                "[{label}] {} expected all OpControlBarrier instructions directly in `{}`/main(), found {helper_control_barriers} in helper functions",
-                                entry.symbol,
+                                "[{label}] {} expected 0 OpMemoryBarrier instructions on boundary-parked Vulkan, found {memory_barriers}",
                                 entry.symbol
                             ));
                         }
-                        if entry.symbol == "routed_round" && control_barriers != 2 {
+                        if atomics != 0 || saw_int64_atomics {
                             return Verdict::Failed(format!(
-                                "[{label}] {} expected exactly 2 OpControlBarrier instructions (broadcast + arrival, zero inside conversion loop), found {control_barriers}",
+                                "[{label}] {} expected 0 OpAtomic* instructions and no Int64Atomics on boundary-parked Vulkan (atomics={atomics}, int64_atomics={saw_int64_atomics})",
+                                entry.symbol
+                            ));
+                        }
+                        if spec_constant_ops != 0 {
+                            return Verdict::Failed(format!(
+                                "[{label}] {} expected 0 OpSpecConstantOp instructions (no gl_WorkGroupSize UDiv on duplicate SpecId 0), found {spec_constant_ops}",
                                 entry.symbol
                             ));
                         }

@@ -13,8 +13,10 @@ const decodeHealth = Schema.decodeUnknownSync(AcnHealthResponseSchema)
 
 function candidateOrigins(): string[] {
   const devPort = process.env.MAGNITUDE_DEV_PORT ?? '11101'
+  const configuredPort = process.env.MAGNITUDE_PORT?.trim()
   const origins = [
     process.env.MAGNITUDE_SERVICE_ORIGIN,
+    configuredPort ? `http://127.0.0.1:${configuredPort}` : undefined,
     MAGNITUDE_SERVICE_ORIGIN,
     `http://127.0.0.1:${devPort}`,
   ].filter((origin): origin is string => typeof origin === 'string' && origin.length > 0)

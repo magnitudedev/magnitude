@@ -1879,11 +1879,25 @@ export const LocalInferenceAcceleratorSchema = Schema.Struct({
     memoryDomainIds: Schema.Array(LocalInferenceMemoryDomainIdSchema),
   })),
 })
+export const LocalInferenceStoreMemoryLimitSchema = Schema.Struct({
+  maxBytes: Schema.optional(NonNegativeSafeInteger),
+  reserveBytes: Schema.optional(NonNegativeSafeInteger),
+})
+export type LocalInferenceStoreMemoryLimit = typeof LocalInferenceStoreMemoryLimitSchema.Type
+
 export const LocalInferenceMemoryDomainSchema = Schema.Struct({
   memoryDomainId: LocalInferenceMemoryDomainIdSchema,
   kind: Schema.Literal("System", "PhysicalDevice", "UnifiedMemory"),
   totalBytes: NonNegativeSafeInteger,
   availableBytes: Schema.optionalWith(NonNegativeSafeInteger, { as: "Option", exact: true }),
+  /** Effective allocation ceiling for Magnitude in this domain (after OS/driver and user limits). */
+  allocationCapacityBytes: Schema.optional(NonNegativeSafeInteger),
+  /** True when the OS, cgroup, or container bounds this store below its physical capacity. */
+  osLimited: Schema.optional(Schema.Boolean),
+  /** User-configured limit active on this domain, when set. */
+  configuredLimit: Schema.optional(LocalInferenceStoreMemoryLimitSchema),
+  /** Physical GPU identity owning this store, for discrete `PhysicalDevice` domains. */
+  physicalDeviceId: Schema.optional(LocalInferenceAcceleratorIdSchema),
 })
 /** The volume holding the model store: the bytes downloads may still write there, above its reserve. */
 export const LocalInferenceModelStorageSchema = Schema.Struct({

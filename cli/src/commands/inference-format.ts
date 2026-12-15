@@ -5,7 +5,7 @@ import {
   formatMemoryCapacity,
 } from "@magnitudedev/client-common"
 
-export { formatContext } from "@magnitudedev/client-common"
+export { formatContext, formatContextArgument } from "@magnitudedev/client-common"
 import type { LocalInferenceHardware } from "@magnitudedev/sdk"
 
 export interface LocalHardwarePresentation {

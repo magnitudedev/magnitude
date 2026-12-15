@@ -143,6 +143,7 @@ pub(crate) fn drafted_with_vision(
         merger: VisionMerger {
             norm: Some(layer_norm("post", 128)),
             reduction: CellReduction::Concatenate,
+            padding: Default::default(),
             standardize: None,
             projection_norm: None,
             stages: vec![
@@ -159,6 +160,7 @@ pub(crate) fn drafted_with_vision(
             ],
             feed_forward: None,
             output_norm: None,
+            framing: None,
         },
     };
     let mut named = std::collections::HashSet::new();
@@ -1092,7 +1094,7 @@ fn bind_domain(
         crate::ComponentLoader::vision(store, definition.clone(), package.clone())
             .unwrap_or_else(|error| panic!("{backend:?}: {error}"))
     });
-    let (domain, bindings) = ExecutorDomain::new(
+    let (mut domain, bindings) = ExecutorDomain::new(
         execution,
         definition.clone(),
         reader,
@@ -1109,6 +1111,9 @@ fn bind_domain(
     )
     .unwrap_or_else(|error| panic!("{backend:?}: {error}"));
     domain.seal_load(crate::LoadComplete::sealed());
+    domain
+        .settle_bank_after_startup()
+        .unwrap_or_else(|error| panic!("{backend:?}: {error}"));
     domain
         .begin_host_backing()
         .unwrap_or_else(|error| panic!("{backend:?}: {error}"));

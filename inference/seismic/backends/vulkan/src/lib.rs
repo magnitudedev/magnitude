@@ -41,7 +41,7 @@ pub use graph_cost::{graph_cost, UNMEASURED as UNMEASURED_GRAPH_COST};
 /// process's program store).
 pub type VulkanPrograms = std::sync::Arc<dyn seismic_native_target::Programs<toolchain::VulkanToolchain>>;
 pub use instance::LoaderError;
-pub use memory::{Buffer, MemoryStores};
+pub use memory::{Buffer, MemoryStores, ReconcileHeadroom};
 
 /// Enumerate the physical devices against the floor, from their reported
 /// properties alone: discovery opens no logical device. GPUs come first, so

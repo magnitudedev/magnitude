@@ -493,10 +493,69 @@ impl<'a> QualificationView<'a> {
                 VisionEntry::ResidualAdd => {
                     qualify_residual_add(charges, kernels, kernel, rows, description.hidden, label)?;
                 }
+                VisionEntry::Frame => {
+                    qualify_vision_frame(charges, kernels, kernel, label)?;
+                }
             }
         }
         Ok(())
     }
+}
+
+#[inline(never)]
+fn qualify_vision_frame(
+    charges: &seismic::Charges,
+    kernels: &crate::native::VisionKernels,
+    kernel: &VisionKernel,
+    label: &str,
+) -> Result<(), CatalogFailure> {
+    let entry = "vision_frame";
+    let statics = |name: &'static str| {
+        kernel.dimension(name).ok_or_else(|| CatalogFailure::Qualification {
+            entry,
+            bindings: label.to_owned(),
+            outcome: format!("vision kernel fixes no dimension {name}"),
+        })
+    };
+    let (h, ns, nr, ne) = (statics("H")?, statics("NS")?, statics("NR")?, statics("NE")?);
+    let cells_vals = pattern(2 * h, 5, 0);
+    let start_vals = pattern(ns * h, 7, 1);
+    let row_end_vals = pattern(nr * h, 11, 2);
+    let end_vals = pattern(ne * h, 13, 3);
+    let mut layout = Vec::new();
+    let mut expected = Vec::new();
+    if ns == 1 {
+        layout.push(-1i32);
+        expected.extend_from_slice(&start_vals);
+    }
+    layout.push(1i32);
+    expected.extend_from_slice(&cells_vals[h as usize..]);
+    if nr == 1 {
+        layout.push(-2i32);
+        expected.extend_from_slice(&row_end_vals);
+    }
+    layout.push(0i32);
+    expected.extend_from_slice(&cells_vals[..h as usize]);
+    if ne == 1 {
+        layout.push(-3i32);
+        expected.extend_from_slice(&end_vals);
+    }
+    layout.push(-4i32);
+    expected.extend(std::iter::repeat_n(0.0f32, h as usize));
+    let result = prepared(&kernels.frame, kernel, entry, label)?
+        .call(
+            charges,
+            magnitude_kernels::vision_frame::Args {
+                cells: &semantic_f32(charges, &[2, h], &cells_vals, entry, label)?,
+                start: &semantic_f32(charges, &[ns, h], &start_vals, entry, label)?,
+                row_end: &semantic_f32(charges, &[nr, h], &row_end_vals, entry, label)?,
+                end: &semantic_f32(charges, &[ne, h], &end_vals, entry, label)?,
+                layout: &semantic_i32(charges, &[layout.len() as u64], &layout, entry, label)?,
+            },
+        )
+        .map_err(|error| qualification_dynamic(entry, label, error))?
+        .value;
+    require_values(&result, &expected, entry, label)
 }
 
 #[inline(never)]

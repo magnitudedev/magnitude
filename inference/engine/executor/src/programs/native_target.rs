@@ -2108,21 +2108,37 @@ impl NativeTargetProgram {
             .into_iter()
             .find_map(|(block, hash)| (block == index).then(|| hash.clone()))
             .ok_or_else(|| invalid("a stored table's block has no row rule"))?;
+        let blocking = self.graphs.prepared.controls().media_mask
+            && hash.media == magnitude_family_contracts::NGramMedia::Blocking;
         match state.tokens() {
             TargetTokens::Host(host_slots) => {
                 let mut rows = Vec::new();
                 for (slot, host) in host_slots.iter().enumerate() {
                     let [start, end] = batch.segments[slot];
-                    let tokens = usize::try_from(start)
+                    let raw = usize::try_from(start)
                         .ok()
                         .zip(usize::try_from(end).ok())
                         .and_then(|(start, end)| batch.tokens.get(start..end))
-                        .ok_or_else(|| invalid("a slot's segment lies outside the batch"))?
+                        .ok_or_else(|| invalid("a slot's segment lies outside the batch"))?;
+                    let tokens = raw
                         .iter()
-                        .map(|token| u64::try_from(*token))
-                        .collect::<Result<Vec<_>, _>>()
-                        .map_err(|_| invalid("a host token is negative"))?;
-                    rows.push(hash.rows(&host.slot.preceding, &tokens));
+                        .enumerate()
+                        .map(|(offset, token)| {
+                            let is_media = blocking
+                                && host.conditioning_slices.iter().any(|slice| {
+                                    offset >= slice.destination
+                                        && offset < slice.destination + slice.source.features.rows()
+                                });
+                            if is_media {
+                                Ok(None)
+                            } else {
+                                u64::try_from(*token)
+                                    .map(Some)
+                                    .map_err(|_| invalid("a host token is negative"))
+                            }
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
+                    rows.push(hash.rows_with_media(&host.slot.preceding, &tokens));
                 }
                 Ok(StepRows::Known(rows))
             }
@@ -2130,7 +2146,8 @@ impl NativeTargetProgram {
                 let notice = notice
                     .cloned()
                     .ok_or_else(|| invalid("selected tokens without their notice"))?;
-                let preceding: Vec<Vec<u64>> = slots.iter().map(|slot| slot.preceding.clone()).collect();
+                let preceding: Vec<Vec<Option<u64>>> =
+                    slots.iter().map(|slot| slot.preceding.clone()).collect();
                 let segments = batch.segments[..preceding.len()].to_vec();
                 Ok(StepRows::Selected(Box::new(move || {
                     // A slot's rows are its segment's selection rows (a
@@ -2142,13 +2159,23 @@ impl NativeTargetProgram {
                         .iter()
                         .zip(&segments)
                         .map(|(preceding, &[start, end])| {
-                            let rows = usize::try_from(start).ok().zip(usize::try_from(end).ok()).and_then(|(start, end)| selected.get(start..end));
+                            let rows = usize::try_from(start)
+                                .ok()
+                                .zip(usize::try_from(end).ok())
+                                .and_then(|(start, end)| selected.get(start..end));
                             let tokens = rows.and_then(|rows| {
                                 rows.iter()
-                                    .map(|&[token, status]| u64::try_from(token).ok().filter(|_| status == 0))
+                                    .map(|&[token, status]| {
+                                        u64::try_from(token)
+                                            .ok()
+                                            .filter(|_| status == 0)
+                                            .map(Some)
+                                    })
                                     .collect::<Option<Vec<_>>>()
                             });
-                            tokens.map_or_else(Vec::new, |tokens| hash.rows(preceding, &tokens))
+                            tokens.map_or_else(Vec::new, |tokens| {
+                                hash.rows_with_media(preceding, &tokens)
+                            })
                         })
                         .collect())
                 })))
@@ -3297,8 +3324,14 @@ impl NativeTargetProgram {
             .ok_or_else(|| invalid("batch has no terminal segment row"))?;
         let slots = u64::try_from(slots)
             .map_err(|_| invalid("request slot class exceeds u64"))?;
+        let conditioning = self.conditioning_sources(state, batch)?;
+        let media_rows = conditioning
+            .iter()
+            .map(|(_, start, end)| *start..*end)
+            .collect::<Vec<_>>();
         let controls = GraphControls::new(
             batch,
+            &media_rows,
             self.graphs.prepared.controls(),
             graph_workspace.slot_mut(),
         )?;
@@ -3306,11 +3339,6 @@ impl NativeTargetProgram {
             .outputs(entry_at)
             .exported(&entry.hidden)
             .ok_or_else(|| invalid("target embedding hidden was not exported"))?;
-        let conditioning = self.conditioning_sources(state, batch)?;
-        let media_rows = conditioning
-            .iter()
-            .map(|(_, start, end)| *start..*end)
-            .collect::<Vec<_>>();
         for (source, start, end) in conditioning {
             let overlay = self.overlay((end - start) as u64)?;
             let destination = hidden
@@ -3977,6 +4005,11 @@ impl NativeTargetProgram {
                     return Err(invalid("a per-layer block graph has no per-layer rows"));
                 }
             }
+            if let Some(port) = &graph.media_mask {
+                bindings
+                    .set(&self.unallocating(), port, controls.bound(LaunchControl::MediaMask)?)
+                    .map_err(SubmitError::from)?;
+            }
             // An n-gram input reads the step's token rows: the host's, as
             // the entry kept them, or the previous step's selection.
             if let Some(ports) = &graph.ngram {
@@ -4468,6 +4501,7 @@ impl GraphControls {
     /// launch's graph workspace `slot` as `layout` places them.
     fn new(
         batch: &TargetBatchUpload<'_>,
+        media_rows: &[std::ops::Range<usize>],
         layout: &LaunchControlLayout,
         slot: &mut seismic::NativeGraphFamilySlot,
     ) -> Result<Self, SubmitError> {
@@ -4538,6 +4572,15 @@ impl GraphControls {
                     Ok(match *control {
                         LaunchControl::Coordinates => {
                             Cow::Owned(i32_bytes(batch.coordinates.as_flattened()))
+                        }
+                        LaunchControl::MediaMask => {
+                            let mask = (0..rows)
+                                .map(|row| {
+                                    let row = row as usize;
+                                    i32::from(media_rows.iter().any(|r| r.contains(&row)))
+                                })
+                                .collect::<Vec<_>>();
+                            Cow::Owned(i32_bytes(&mask))
                         }
                         LaunchControl::Visible { read: at } => {
                             Cow::Borrowed(read(at)?.1.visible.as_slice())

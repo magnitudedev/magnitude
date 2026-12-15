@@ -278,7 +278,10 @@ fn bank_regrows_immediately_from_ledger_valuation_after_shrink() {
             wired: None,
             harm: Some(seismic::Harm { machine: 0, own: 0 }),
             pressure: Some(seismic::PressureLevel::Normal),
+            psi_stall_us: None,
             lag: NO_LAG,
+            user_reserve: 0,
+            user_cap: None,
         };
         ledger.read(ledger.sampled(at), Reading::host(&sample));
     };
@@ -1299,7 +1302,10 @@ fn post_warmup_settled_read_absorbs_load_overhead_without_poisoning_pinned_headr
         wired: None,
         harm: Some(seismic::Harm { machine: 0, own: 0 }),
         pressure: Some(seismic::PressureLevel::Normal),
+        psi_stall_us: None,
         lag: NO_LAG,
+        user_reserve: 0,
+        user_cap: None,
     };
 
     let scope = Ledgers::new();

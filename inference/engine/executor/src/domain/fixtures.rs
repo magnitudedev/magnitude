@@ -235,8 +235,13 @@ impl StatusReading for StillHost {
 
     fn reconcile(&self, device: &seismic::Device) -> Option<seismic::memory::Grant> {
         let _ = device.reconcile_driver_memory();
-        self.first_grant.map(|grant| seismic::memory::Grant {
-            left: grant.left.saturating_sub(self.taken(device.device_store())),
+        self.first_grant.map(|grant| {
+            let taken = self.taken(device.device_store());
+            seismic::memory::Grant {
+                left: grant.left.saturating_sub(taken),
+                device_local_left: grant.device_local_left.map(|v| v.saturating_sub(taken)),
+                max_block_left: grant.max_block_left.map(|v| v.saturating_sub(taken)),
+            }
         })
     }
 
@@ -2321,7 +2326,7 @@ impl ElasticBank for FakeBank {
 
     /// Its slots' growth takes its cache on `ledgers` first, as the served
     /// bank's does.
-    fn grow(&self, ledgers: &crate::memory::ledger::DeviceLedgers, holding: crate::BankHolding, to: u64, wake: crate::CompletionWake) -> Result<BankStep, DomainError> {
+    fn grow(&self, ledgers: &crate::memory::ledger::DeviceLedgers, holding: crate::BankHolding, to: u64, _mode: super::GrowthMode, wake: crate::CompletionWake) -> Result<BankStep, DomainError> {
         if !self.is_serving() {
             return Ok(BankStep::Deferred);
         }

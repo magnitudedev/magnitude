@@ -656,6 +656,26 @@ fn least_object_bytes(heaps: u64, object_limit: u64, block_cap: u64) -> u64 {
     hard_least.max(target_least)
 }
 
+/// Coherent per-epoch headroom across a Vulkan device's `device_heaps`,
+/// computed once from one transition-quiet [`ReconcileSnapshot`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReconcileHeadroom {
+    /// Total admissible room across `device_heaps` after deducting per-heap
+    /// overcommit (`usage > limit`), `submit_reserve` on non-device-local
+    /// heaps, `unshown_beyond`, `additional_driver_reserve`, and local
+    /// eviction.
+    pub left: u64,
+    /// Admissible room on `DEVICE_LOCAL` heaps in `device_heaps` alone.
+    /// On 2-heap unified APUs (`heap1` device-local + `heap0` host-visible),
+    /// this bounds how much of an OS-unmanaged BIOS/VGM carve-out is still
+    /// free without double-counting host-visible `heap0` (already in OS RAM).
+    pub device_local_left: u64,
+    /// Largest single-heap admissible room across `device_heaps` (bounded by
+    /// `left`). A single block larger than `max_block_left` cannot fit on any
+    /// heap even if `left >= block_size`.
+    pub max_block_left: u64,
+}
+
 impl Memory {
     /// The first kind of the backend's own device storage: the kind of the
     /// store whose own entry the device's own memory is charged to.
@@ -831,7 +851,11 @@ impl Memory {
     /// their usage, less what of our blocks the usage does not show yet.
     /// Takes no lock a block's creation or freeing holds, so it runs from
     /// anywhere but inside a transition.
-    pub(crate) fn reconcile(&self, driver: &Arc<dyn Entry>, driver_charge: &Mutex<Option<Charge>>) -> u64 {
+    pub(crate) fn reconcile_headroom(
+        &self,
+        driver: &Arc<dyn Entry>,
+        driver_charge: &Mutex<Option<Charge>>,
+    ) -> ReconcileHeadroom {
         assert_eq!(OPEN.with(std::cell::Cell::get), 0, "a reconciliation inside a block transition");
         let snap = self.unheld_snapshot();
         let mut charge = driver_charge.lock().expect("driver charge lock poisoned");
@@ -842,22 +866,25 @@ impl Memory {
             let change = driver.change();
             *charge = (snap.settled.driver > 0).then(|| Charge::took(&change, driver, snap.settled.driver, Wiring::Pageable));
         }
+        self.headroom_from_snapshot(&snap)
+    }
+
+    /// Read-only live headroom across `device_heaps` from one coherent
+    /// transition-quiet snapshot (without mutating `driver_charge`), sharing
+    /// the exact single-owner heap math with [`Self::reconcile_headroom`].
+    pub(crate) fn heap_headroom(&self) -> ReconcileHeadroom {
+        assert_eq!(OPEN.with(std::cell::Cell::get), 0, "a headroom read inside a block transition");
+        let snap = self.unheld_snapshot();
+        self.headroom_from_snapshot(&snap)
+    }
+
+    fn headroom_from_snapshot(&self, snap: &ReconcileSnapshot) -> ReconcileHeadroom {
         let submit_reserve = self.non_device_local_submit_reserve();
-        let room = self
+        let usage = self
             .device_heaps
             .iter()
-            .map(|&heap| {
-                let idx = heap as usize;
-                reconcile_heap_room(
-                    self.layout.heaps[idx].bytes,
-                    self.layout.heaps[idx].device_local,
-                    snap.budgets[idx],
-                    snap.heap_held[idx],
-                    submit_reserve,
-                )
-            })
+            .map(|&heap| snap.budgets[heap as usize].usage)
             .sum::<u64>();
-        let usage = self.device_heaps.iter().map(|&heap| snap.budgets[heap as usize].usage).sum::<u64>();
         // `device_local_heap_room` already floors `usage` at `tracked_usage`
         // (`snap.device_held`), so only the non-block portion (`snap.settled.beyond`)
         // of `snap.settled.unshown` remains to deduct when `usage < snap.device_held`.
@@ -865,10 +892,17 @@ impl Memory {
         // transition-quiet epoch as `snap.budgets`/`snap.settled` prevents a
         // concurrent block release from double-subtracting freed bytes.
         let unshown_beyond = unshown_beyond_bytes(snap.settled, snap.device_held, usage);
-        let room = room
-            .saturating_sub(unshown_beyond)
-            .saturating_sub(self.device_local_additional_driver_reserve(snap.settled.driver));
-        apply_local_eviction(room, snap.local_eviction)
+        let additional_driver = self.device_local_additional_driver_reserve(snap.settled.driver);
+        reconcile_heaps_headroom(
+            &self.device_heaps,
+            &self.layout.heaps,
+            &snap.budgets,
+            &snap.heap_held,
+            submit_reserve,
+            unshown_beyond,
+            additional_driver,
+            snap.local_eviction,
+        )
     }
 
     /// Additional reconciled driver headroom (`peak_driver - live_driver`) kept
@@ -1879,13 +1913,45 @@ fn coherent_device_local_block_room(
         .saturating_sub(additional_driver)
 }
 
-/// Admissible headroom on one heap in `device_heaps` during [`Memory::reconcile`]:
-/// - `DEVICE_LOCAL` heaps use `device_local_heap_room` (no `submit_reserve` deduction).
+/// Admissible headroom `(available, excess)` on one heap in `device_heaps`:
+/// - `DEVICE_LOCAL` heaps use `effective_budget - effective_usage` (no `submit_reserve`),
+///   returning `excess = effective_usage.saturating_sub(effective_budget)`.
 /// - Non-device-local heaps included in `device_heaps` on unified 2-heap APUs
 ///   (e.g. Windows AMD Radeon 780M / Strix Halo shared Windows RAM heap) deduct
 ///   `submit_reserve` via `non_device_local_room`, matching `candidate_block_room`
 ///   and `block_kinds` by construction so the ledger never admits bytes that
 ///   physical pool allocation refuses (#393).
+fn reconcile_heap_room_and_excess(
+    heap_bytes: u64,
+    device_local: bool,
+    reported: crate::HeapBudget,
+    tracked: u64,
+    submit_reserve: u64,
+) -> (u64, u64) {
+    if device_local {
+        let effective_budget = if reported.budget > 0 {
+            reported.budget.min(heap_bytes)
+        } else {
+            heap_bytes
+        };
+        let effective_usage = reported.usage.max(tracked);
+        (
+            effective_budget.saturating_sub(effective_usage),
+            effective_usage.saturating_sub(effective_budget),
+        )
+    } else {
+        let room = non_device_local_room(
+            heap_bytes,
+            reported.budget,
+            reported.usage,
+            tracked,
+            submit_reserve,
+        );
+        (room.available, room.excess)
+    }
+}
+
+#[cfg(test)]
 fn reconcile_heap_room(
     heap_bytes: u64,
     device_local: bool,
@@ -1893,11 +1959,74 @@ fn reconcile_heap_room(
     tracked: u64,
     submit_reserve: u64,
 ) -> u64 {
-    if device_local {
-        device_local_heap_room(heap_bytes, reported.budget, reported.usage, tracked)
-    } else {
-        non_device_local_room(heap_bytes, reported.budget, reported.usage, tracked, submit_reserve)
-            .available
+    reconcile_heap_room_and_excess(heap_bytes, device_local, reported, tracked, submit_reserve).0
+}
+
+/// Coherent aggregate and per-class headroom across `device_heaps`:
+/// - Deducts per-heap overcommit (`excess`) from aggregate `left` so a WDDM
+///   budget drop on `heap1` (e.g. `dwm.exe` 6.2 GiB on Strix Halo Windows) is
+///   never masked by `saturating_sub(0)` alongside free room on `heap0`.
+/// - Tracks `device_local_left` separately from host-visible heaps so unified
+///   Windows APUs never double-count `heap0` as dedicated carve-out supply.
+/// - Tracks `max_block_left` (the largest single-heap admissible room) so
+///   multi-heap fragmentation (`180 MiB + 180 MiB < 256 MiB`) never tricks
+///   bank growth into attempting a block that fits on neither heap.
+#[allow(clippy::too_many_arguments)]
+fn reconcile_heaps_headroom(
+    device_heaps: &[u32],
+    heaps: &[crate::MemoryHeap],
+    budgets: &[crate::HeapBudget],
+    heap_held: &[u64],
+    submit_reserve: u64,
+    unshown_beyond: u64,
+    additional_driver: u64,
+    local_eviction: LocalEviction,
+) -> ReconcileHeadroom {
+    let mut total_avail = 0u64;
+    let mut total_excess = 0u64;
+    let mut dl_avail = 0u64;
+    let mut dl_excess = 0u64;
+    let mut max_heap_avail = 0u64;
+    for &heap in device_heaps {
+        let idx = heap as usize;
+        let dl = heaps[idx].device_local;
+        let (avail, excess) = reconcile_heap_room_and_excess(
+            heaps[idx].bytes,
+            dl,
+            budgets[idx],
+            heap_held[idx],
+            submit_reserve,
+        );
+        total_avail = total_avail.saturating_add(avail);
+        total_excess = total_excess.saturating_add(excess);
+        max_heap_avail = max_heap_avail.max(avail);
+        if dl {
+            dl_avail = dl_avail.saturating_add(avail);
+            dl_excess = dl_excess.saturating_add(excess);
+        }
+    }
+    let common_deduct = unshown_beyond.saturating_add(additional_driver);
+    let left = apply_local_eviction(
+        total_avail
+            .saturating_sub(total_excess)
+            .saturating_sub(common_deduct),
+        local_eviction,
+    );
+    let device_local_left = apply_local_eviction(
+        dl_avail
+            .saturating_sub(dl_excess)
+            .saturating_sub(common_deduct),
+        local_eviction,
+    );
+    let max_block_left = apply_local_eviction(
+        max_heap_avail.saturating_sub(common_deduct),
+        local_eviction,
+    )
+    .min(left);
+    ReconcileHeadroom {
+        left,
+        device_local_left,
+        max_block_left,
     }
 }
 
@@ -3161,6 +3290,121 @@ mod tests {
             shared_room,
             (6 * GIB - 500 * MIB) - submit_reserve,
             "shared heap room must preserve full submit_reserve so block_kinds never refuses"
+        );
+    }
+
+    /// Regression for #568 follow-up (Strix Halo Windows 11, AMD VGM = 64 GB):
+    /// `heap[0]` host-visible 37.22 GiB (budget 35.35 GiB) + `heap[1]` device-local
+    /// 74.43 GiB (budget 70.71 GiB), `dwm.exe` holding 6.2 GiB.
+    ///
+    /// Verifies three invariants of `reconcile_heaps_headroom`:
+    /// 1. When WDDM drops `heap[1]`'s budget below usage (overcommit from `dwm.exe`),
+    ///    the excess is deducted from aggregate `left` instead of being masked by
+    ///    `saturating_sub(0)`, and `device_local_left == 0`.
+    /// 2. When `heap[1]` is full and `heap[0]` has 10 GiB free, `device_local_left == 0`
+    ///    (never double-counting `heap[0]` as free dedicated VGM).
+    /// 3. Under cross-heap fragmentation (`heap[1] = 180 MiB` free + `heap[0] = 180 MiB`
+    ///    free above `submit_reserve`), `max_block_left == 180 MiB < 256 MiB` even though
+    ///    aggregate `left == 360 MiB`.
+    #[test]
+    fn strix_halo_win11_vgm_64gb_reconcile_deducts_overcommit_and_reports_per_heap_bounds() {
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        let heap0_size: u64 = 39_964_672_000; // 37.22 GiB
+        let heap0_budget: u64 = 37_956_771_840; // 35.35 GiB
+        let heap1_size: u64 = 79_918_604_288; // 74.43 GiB
+        let heap1_budget: u64 = 75_924_283_392; // 70.71 GiB
+        let dwm_bytes: u64 = 6_657_199_309; // ~6.2 GiB
+        let submit_reserve = seismic_topology::vulkan_non_device_local_submit_reserve(
+            heap1_size,
+            32 * MIB,
+        );
+        assert_eq!(submit_reserve, 256 * MIB);
+
+        let heaps = vec![
+            crate::MemoryHeap { bytes: heap0_size, device_local: false },
+            crate::MemoryHeap { bytes: heap1_size, device_local: true },
+        ];
+        let device_heaps = [1u32, 0u32];
+
+        // 1. WDDM drops heap[1] budget by 6.2 GiB (`dwm.exe`) while heap[1] holds 68.5 GiB
+        //    (4 GiB over budget) and heap[0] still has 5 GiB free above submit_reserve.
+        let tightened_heap1_budget = heap1_budget - dwm_bytes;
+        let heap1_overcommit = 4 * GIB;
+        let heap1_usage = tightened_heap1_budget + heap1_overcommit;
+        let heap0_avail = 5 * GIB;
+        let heap0_usage = heap0_budget - submit_reserve - heap0_avail;
+        let over = reconcile_heaps_headroom(
+            &device_heaps,
+            &heaps,
+            &[
+                crate::HeapBudget { budget: heap0_budget, usage: heap0_usage },
+                crate::HeapBudget { budget: tightened_heap1_budget, usage: heap1_usage },
+            ],
+            &[heap0_usage, heap1_usage],
+            submit_reserve,
+            0,
+            0,
+            LocalEviction::default(),
+        );
+        assert_eq!(over.device_local_left, 0, "overcommitted device-local heap has 0 free");
+        assert_eq!(
+            over.left,
+            heap0_avail - heap1_overcommit,
+            "device-local overcommit must deduct from aggregate left instead of being masked"
+        );
+        assert_eq!(over.max_block_left, over.left);
+
+        // 2. heap[1] full (0 free), heap[0] has 10 GiB free above submit_reserve:
+        //    `device_local_left` must be 0 so `heap[0]` is never double-counted as dedicated VGM.
+        let heap0_ten_free = heap0_budget - submit_reserve - 10 * GIB;
+        let spilled = reconcile_heaps_headroom(
+            &device_heaps,
+            &heaps,
+            &[
+                crate::HeapBudget { budget: heap0_budget, usage: heap0_ten_free },
+                crate::HeapBudget { budget: heap1_budget, usage: heap1_budget },
+            ],
+            &[heap0_ten_free, heap1_budget],
+            submit_reserve,
+            0,
+            0,
+            LocalEviction::default(),
+        );
+        assert_eq!(spilled.left, 10 * GIB);
+        assert_eq!(spilled.device_local_left, 0);
+        assert_eq!(spilled.max_block_left, 10 * GIB);
+
+        // 3. Cross-heap fragmentation: 180 MiB left on heap[1] + 180 MiB left on heap[0]
+        //    above submit_reserve -> aggregate is 360 MiB (>= 256 MiB), yet neither heap
+        //    can fit a single 256 MiB granule_block (`max_block_left == 180 MiB`).
+        let sliver = 180 * MIB;
+        let frag = reconcile_heaps_headroom(
+            &device_heaps,
+            &heaps,
+            &[
+                crate::HeapBudget {
+                    budget: heap0_budget,
+                    usage: heap0_budget - submit_reserve - sliver,
+                },
+                crate::HeapBudget {
+                    budget: heap1_budget,
+                    usage: heap1_budget - sliver,
+                },
+            ],
+            &[heap0_budget - submit_reserve - sliver, heap1_budget - sliver],
+            submit_reserve,
+            0,
+            0,
+            LocalEviction::default(),
+        );
+        assert_eq!(frag.left, 2 * sliver);
+        assert_eq!(frag.device_local_left, sliver);
+        assert_eq!(frag.max_block_left, sliver);
+        assert!(
+            frag.max_block_left < 256 * MIB,
+            "max_block_left ({}) must reject a 256 MiB block under cross-heap fragmentation",
+            frag.max_block_left
         );
     }
 }

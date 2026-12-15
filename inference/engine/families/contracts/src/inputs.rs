@@ -193,23 +193,27 @@ impl PreparedVisionInput {
             .and_then(|width| usize::try_from(width).ok())
             .ok_or(InputPreparationError::VisionGeometry)?;
         let table_rows = vision.stem.positions().map(VisionPositions::rows);
-        let merge = usize::try_from(vision.preprocessing.merge)
-            .ok()
-            .filter(|merge| *merge > 0)
-            .ok_or(InputPreparationError::VisionGeometry)?;
+        vision
+            .cell_grid(grid)
+            .map_err(|_| InputPreparationError::VisionGeometry)?;
+        let output_rows = vision
+            .output_rows(grid)
+            .map_err(|_| InputPreparationError::VisionGeometry)?;
+        let max_output_rows = vision
+            .max_output_rows()
+            .map_err(|_| InputPreparationError::VisionGeometry)?;
         let rows = grid
             .into_iter()
             .try_fold(1usize, |product, extent| product.checked_mul(extent))
             .ok_or(InputPreparationError::VisionGeometry)?;
         let windowed = vision.window.is_some();
         if grid.contains(&0)
+            || (output_rows as u64) > max_output_rows
             || pixels.dtype() != DType::F32
             || pixels.shape().len() != 2
             || pixels.shape()[0] != rows
             || pixels.shape()[1] != patch_width
             || spatial.rows() != rows
-            || grid[1] % merge != 0
-            || grid[2] % merge != 0
             || windowed == spatial.window_ranges().is_empty()
             || (!windowed
                 && spatial
@@ -346,15 +350,10 @@ impl PreparedModelInput {
             return Err(InputPreparationError::InputAlignment);
         }
         if let Some(description) = &definition.vision {
-            let merge_area = usize::try_from(description.cell_rows())
-                .ok()
-                .filter(|area| *area > 0)
-                .ok_or(InputPreparationError::VisionGeometry)?;
             if spans.iter().any(|span| {
-                let [t, h, w] = vision[&span.identity].grid();
-                t.checked_mul(h)
-                    .and_then(|patches| patches.checked_mul(w))
-                    .map(|patches| patches / merge_area != span.end - span.start)
+                description
+                    .output_rows(vision[&span.identity].grid())
+                    .map(|rows| rows != span.end - span.start)
                     .unwrap_or(true)
             }) {
                 return Err(InputPreparationError::InputAlignment);

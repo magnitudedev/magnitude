@@ -31,7 +31,12 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         let submission = match self.family.submit_vision(launch) {
             Ok(submission) => submission,
             Err((crate::SubmitError::Capacity(capacity), _)) => {
-                return Err(SubmitFailure::Refused(DomainError::Capacity(capacity), bindings));
+                return Err(SubmitFailure::Refused(
+                    DomainError::Capacity(
+                        capacity.normalize_resource(self.resources.ledgers().has_separate_host()),
+                    ),
+                    bindings,
+                ));
             }
             Err((error, _)) => return Err(SubmitFailure::Failed(error.into())),
         };
@@ -69,30 +74,45 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             return Err("image is already encoded".into());
         }
         let prepared = image.prepared_input().map_err(|error| error.to_string())?;
-        let class = self.image_class(prepared.spatial().rows())?;
+        let class = self.image_class(Some(prepared.grid()), prepared.spatial().rows())?;
         let batch = crate::batching::ValidatedVisionBatch::new(prepared, class)
             .map_err(|error| error.to_string())?;
         Ok((*request, image.clone(), batch))
     }
 
-    /// The patch rows of the class an image of `patch_rows` encodes in: the
-    /// cell class covering its cells, within the load's image cell limit.
-    pub(super) fn image_class(&self, patch_rows: usize) -> Result<usize, String> {
-        let cell = self
+    /// The patch rows of the class an image encodes in: the cell class
+    /// covering its merged cells (`VisionDescription::cell_count`), within the
+    /// load's image cell limit.
+    pub(super) fn image_class(
+        &self,
+        grid: Option<[usize; 3]>,
+        patch_rows: usize,
+    ) -> Result<usize, String> {
+        let vision = self
             .definition
             .vision
             .as_ref()
-            .ok_or("vision definition is absent")?
-            .cell_rows();
-        let cell = usize::try_from(cell).map_err(|_| "vision merge area exceeds host domain")?;
+            .ok_or("vision definition is absent")?;
+        let cell = usize::try_from(vision.cell_rows())
+            .map_err(|_| "vision merge area exceeds host domain")?;
         let limit = self.execution.policy().limits().max_image_cells;
-        if cell == 0 || !patch_rows.is_multiple_of(cell) || patch_rows / cell > limit {
+        let actual_cells = match grid {
+            Some(grid) => vision.cell_count(grid).map_err(|error| error.to_string())?,
+            None => {
+                if cell == 0 || !patch_rows.is_multiple_of(cell) {
+                    return Err(format!(
+                        "image encodes {patch_rows} vision patch rows which is not a cell multiple"
+                    ));
+                }
+                patch_rows / cell
+            }
+        };
+        if cell == 0 || actual_cells == 0 || actual_cells > limit {
             return Err(format!(
-                "image encodes {patch_rows} vision patch rows but the load prepares at most {}",
-                limit.saturating_mul(cell)
+                "image encodes {actual_cells} vision cells ({patch_rows} patch rows) but the load prepares at most {limit} cells"
             ));
         }
-        let cells = magnitude_batching::image_cell_class(patch_rows / cell)
+        let cells = magnitude_batching::image_cell_class(actual_cells)
             .ok_or("image encodes no vision cells")?;
         Ok(cells * cell)
     }
@@ -115,20 +135,14 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         let duration = started.elapsed();
         let timed = self.timed(epoch);
         let (core, output) = completed.into_parts();
-        let patch_rows = core.batch().patch_rows();
-        let merge = usize::try_from(
-            self.definition
-                .vision
-                .as_ref()
-                .expect("invariant violated: a vision flight on a load without vision")
-                .cell_rows(),
-        )
-        .expect("invariant violated: a vision merge area exceeds the host's");
-        assert!(
-            merge != 0 && patch_rows.is_multiple_of(merge),
-            "invariant violated: a vision flight's patch rows differ from its merge geometry"
-        );
-        let output_rows = patch_rows / merge;
+        let vision = self
+            .definition
+            .vision
+            .as_ref()
+            .expect("invariant violated: a vision flight on a load without vision");
+        let output_rows = vision
+            .output_rows(core.batch().input().grid())
+            .map_err(|error| DomainError::invariant(error.to_string()))?;
         let view = output
             .slice_leading(0, output_rows as u64)
             .map_err(|error| DomainError::invariant(error.to_string()))?;

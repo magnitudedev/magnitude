@@ -172,6 +172,8 @@ fn native_routed_expert_norm_matches_portable_body() {
                     ints(&[blocks], &experts),
                     ints(&[1], &used),
                     floats(norm_dtype, &[num_experts, width], &norm),
+                    ints(&[0, constants::MAP_WORDS as usize], &[]),
+                    ints(&[0], &[]),
                     Input::F32(epsilon),
                     floats(act_dtype, &[blocks, tile, width], &init_result),
                 ],
@@ -185,6 +187,8 @@ fn native_routed_expert_norm_matches_portable_body() {
                 &seismic::NativeSpecialization::new(),
             )
             .unwrap();
+            let empty_map = i32_tensor(&device, &[0, constants::MAP_WORDS], &[]);
+            let empty_step = i32_tensor(&device, &[0], &[]);
             let mut out = tensor(&device, act_dtype, &[blocks as u64, tile as u64, width as u64], &init_result);
             kernel
                 .call(&charges, routed_expert_norm::Args {
@@ -192,6 +196,8 @@ fn native_routed_expert_norm_matches_portable_body() {
                     experts: &i32_tensor(&device, &[blocks as u64], &experts),
                     used: &i32_tensor(&device, &[1], &used),
                     norm: &tensor(&device, norm_dtype, &[num_experts as u64, width as u64], &norm),
+                    map: &empty_map,
+                    step: &empty_step,
                     epsilon,
                     result: &mut out,
                 })
@@ -287,6 +293,8 @@ fn native_resident_flight0_down_project_expert_norm_sited_pipeline() {
         // Reshape published [M, K, H] as [M*K, 1, H] and routes [M, K] as [M*K].
         let pub_vals = read_floats(DType::BF16, &published);
         let used = i32_tensor(&device, &[1], &[(m * k) as i32]);
+        let empty_map = i32_tensor(&device, &[0, constants::MAP_WORDS], &[]);
+        let empty_step = i32_tensor(&device, &[0], &[]);
         let mut normed = seismic::Tensor::zeros(&charges, bf16, &[m * k, 1, h]).unwrap();
         expert_norm
             .call(&charges, routed_expert_norm::Args {
@@ -294,6 +302,8 @@ fn native_resident_flight0_down_project_expert_norm_sited_pipeline() {
                 experts: &i32_tensor(&device, &[m * k], &routes_vals),
                 used: &used,
                 norm: &tensor(&device, DType::F32, &[e, h], &norm_vals),
+                map: &empty_map,
+                step: &empty_step,
                 epsilon,
                 result: &mut normed,
             })
@@ -569,6 +579,8 @@ fn native_routed_expert_norm_gates_inactive_blocks() {
                 ints(&[blocks], &experts),
                 ints(&[1], &used),
                 floats(norm_dtype, &[num_experts, width], &norm),
+                ints(&[0, constants::MAP_WORDS as usize], &[]),
+                ints(&[0], &[]),
                 Input::F32(epsilon),
                 floats(act_dtype, &[blocks, tile, width], &sentinel),
             ],
@@ -583,6 +595,8 @@ fn native_routed_expert_norm_gates_inactive_blocks() {
             &seismic::NativeSpecialization::new(),
         )
         .unwrap();
+        let empty_map = i32_tensor(&device, &[0, constants::MAP_WORDS], &[]);
+        let empty_step = i32_tensor(&device, &[0], &[]);
         let mut out = tensor(&device, act_dtype, &[blocks as u64, tile as u64, width as u64], &sentinel);
         kernel
             .call(&charges, routed_expert_norm::Args {
@@ -590,6 +604,8 @@ fn native_routed_expert_norm_gates_inactive_blocks() {
                 experts: &i32_tensor(&device, &[blocks as u64], &experts),
                 used: &i32_tensor(&device, &[1], &used),
                 norm: &tensor(&device, norm_dtype, &[num_experts as u64, width as u64], &norm),
+                map: &empty_map,
+                step: &empty_step,
                 epsilon,
                 result: &mut out,
             })
@@ -637,6 +653,8 @@ fn native_routed_expert_norm_gates_inactive_blocks() {
                 experts: &i32_tensor(&device, &[blocks as u64], &experts),
                 used: &i32_tensor(&device, &[1], &zero_used),
                 norm: &tensor(&device, norm_dtype, &[num_experts as u64, width as u64], &norm),
+                map: &empty_map,
+                step: &empty_step,
                 epsilon,
                 result: &mut zero_out,
             })
@@ -789,6 +807,8 @@ fn native_routed_down_norm_combine_matches_unfused_a_rounding() {
                 .unwrap();
             let fused_vals = read_floats(DType::F32, &fused_out.value);
 
+            let empty_map = i32_tensor(&device, &[0, constants::MAP_WORDS], &[]);
+            let empty_step = i32_tensor(&device, &[0], &[]);
             let mut normed_t = seismic::Tensor::zeros(&charges, element(act_dtype), &[k as u64, 1, width as u64]).unwrap();
             expert_norm
                 .call(&charges, routed_expert_norm::Args {
@@ -796,6 +816,8 @@ fn native_routed_down_norm_combine_matches_unfused_a_rounding() {
                     experts: &i32_tensor(&device, &[k as u64], &routes),
                     used: &i32_tensor(&device, &[1], &used),
                     norm: &tensor(&device, DType::F32, &[num_experts as u64, width as u64], &norm),
+                    map: &empty_map,
+                    step: &empty_step,
                     epsilon,
                     result: &mut normed_t,
                 })
@@ -945,5 +967,301 @@ fn native_routed_up_part_matches_portable_body() {
                 }
             }
         }
+    }
+}
+
+/// Multi-window streamed `routed_expert_norm`: when mapped (`X = E`, `QS = STEP_WORDS`),
+/// blocks whose expert is absent from the active window (`held(map, e, step) == -1`)
+/// must be skipped without reading `rows` (even when `rows` holds NaNs from an
+/// uninitialized per-window local) and must leave `result` untouched so earlier
+/// windows' outputs survive intact.
+#[test]
+fn native_routed_expert_norm_skips_inactive_window_blocks() {
+    let module = crate::common::kernels();
+    for device in devices() {
+        let charges = seismic::Charges::tally(&device);
+        let (blocks, tile, width, num_experts) = (6usize, 2usize, 512usize, 8usize);
+        let act_dtype = DType::BF16;
+        let norm_dtype = DType::F32;
+        let mut rows = stored(act_dtype, &pattern(blocks * tile * width, 211, 8.0));
+        let norm = stored(norm_dtype, &pattern(num_experts * width, 223, 1.5));
+        // Experts 0, 3, 7 are active in this window (bank record 2, scratch slot -2, scratch slot -3);
+        // experts 1, 2, 4, 5, 6 belong to another window (absent -> -1).
+        let experts: Vec<i32> = vec![0, 1, 3, 5, 7, 2];
+        let active_blocks = [true, false, true, false, true, false];
+        for (b, &is_active) in active_blocks.iter().enumerate() {
+            if !is_active {
+                let start = b * tile * width;
+                rows[start..start + tile * width].fill(f32::NAN);
+            }
+        }
+        let seq = 5u64;
+        let mut step_vals = vec![0i32; constants::STEP_WORDS as usize];
+        step_vals[constants::STEP_LOW as usize] = seq as i32;
+        step_vals[constants::STEP_HIGH as usize] = (seq >> 32) as i32;
+        let map_w = constants::MAP_WORDS as usize;
+        let mut map_vals = vec![0i32; num_experts * map_w];
+        for expert in 0..num_experts {
+            map_vals[expert * map_w + constants::MAP_RECORD as usize] = -1;
+        }
+        let mut set_entry = |expert: usize, slot: i32, from: u64, until: u64| {
+            let base = expert * map_w;
+            map_vals[base + constants::MAP_FROM as usize] = from as i32;
+            map_vals[base + constants::MAP_FROM as usize + 1] = (from >> 32) as i32;
+            map_vals[base + constants::MAP_UNTIL as usize] = until as i32;
+            map_vals[base + constants::MAP_UNTIL as usize + 1] = (until >> 32) as i32;
+            map_vals[base + constants::MAP_RECORD as usize] = slot;
+        };
+        set_entry(0, 2, 0, u64::MAX);     // bank record 2, always valid
+        set_entry(3, -2, 0, seq + 1);     // scratch slot 0, valid at seq (< seq + 1)
+        set_entry(7, -3, seq, u64::MAX);  // scratch slot 1, valid from seq onward
+        set_entry(5, 4, 0, seq);          // expired bank record (seq >= until) -> held() == -1
+        // experts 1, 2, 4, 6 stay record = -1 (absent)
+
+        let used = [blocks as i32];
+        let epsilon = 1e-6f32;
+        let sentinel: Vec<f32> = (0..blocks * tile * width)
+            .map(|i| registry::bf16_round(11.5 + (i % 13) as f32 * 0.25))
+            .collect();
+
+        let expected = interpret(
+            module,
+            "routed_expert_norm",
+            &[("A", act_dtype), ("NW", norm_dtype)],
+            vec![
+                floats(act_dtype, &[blocks, tile, width], &rows),
+                ints(&[blocks], &experts),
+                ints(&[1], &used),
+                floats(norm_dtype, &[num_experts, width], &norm),
+                ints(&[num_experts, map_w], &map_vals),
+                ints(&[constants::STEP_WORDS as usize], &step_vals),
+                Input::F32(epsilon),
+                floats(act_dtype, &[blocks, tile, width], &sentinel),
+            ],
+        );
+
+        let kernel = declared::prepared(
+            &device,
+            &routed_expert_norm::native_entry_with(routed_expert_norm::Elements {
+                A: element(act_dtype),
+                NW: element(norm_dtype),
+            }),
+            &seismic::NativeSpecialization::new(),
+        )
+        .unwrap();
+        let mut out = tensor(&device, act_dtype, &[blocks as u64, tile as u64, width as u64], &sentinel);
+        kernel
+            .call(&charges, routed_expert_norm::Args {
+                rows: &tensor(&device, act_dtype, &[blocks as u64, tile as u64, width as u64], &rows),
+                experts: &i32_tensor(&device, &[blocks as u64], &experts),
+                used: &i32_tensor(&device, &[1], &used),
+                norm: &tensor(&device, norm_dtype, &[num_experts as u64, width as u64], &norm),
+                map: &i32_tensor(&device, &[num_experts as u64, constants::MAP_WORDS], &map_vals),
+                step: &i32_tensor(&device, &[constants::STEP_WORDS], &step_vals),
+                epsilon,
+                result: &mut out,
+            })
+            .unwrap();
+
+        let actual = read_floats(act_dtype, &out);
+        assert_eq!(actual.len(), expected.len());
+        for (b, &is_active) in active_blocks.iter().enumerate() {
+            let start = b * tile * width;
+            for offset in 0..tile * width {
+                let idx = start + offset;
+                if is_active {
+                    assert!(actual[idx].is_finite(), "{:?} active block {b}[{offset}] non-finite", device.backend());
+                    let err = (f64::from(actual[idx]) - expected[idx]).abs();
+                    assert!(
+                        err <= 1e-2 * expected[idx].abs().max(1.0),
+                        "{:?} active block {b}[{offset}]: actual {} vs expected {}",
+                        device.backend(),
+                        actual[idx],
+                        expected[idx]
+                    );
+                } else {
+                    assert_eq!(
+                        actual[idx].to_bits(),
+                        sentinel[idx].to_bits(),
+                        "{:?} inactive window block {b}[{offset}] clobbered: actual {} vs sentinel {}",
+                        device.backend(),
+                        actual[idx],
+                        sentinel[idx]
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Issue #606 regression test: `routed_experts_up` with `mxfp4g32` weights and
+/// `ReluSquared` activation where intermediate activations exceed `127 * 65520`
+/// (~8.32e6, overflowing FP16 INT8 activation scales on Metal 4 NAX). Must stay
+/// 100% finite and match the reference across all active backends.
+#[test]
+fn native_routed_experts_up_mxfp4_relu_squared_large_activation_stays_finite() {
+    use magnitude_kernels::{routed_experts_up, routed_group};
+
+    for device in devices() {
+        let charges = seismic::Charges::tally(&device);
+        let (m, h, f, e, k, tile) = (64u64, 256u64, 256u64, 4u64, 2u64, 32u64);
+        let blocks = (m * k + e * (tile - 1)) / tile;
+        let bf16 = seismic::Element::bf16();
+        let is_cpu = device.backend() == seismic::BackendName::Cpu;
+        let layout = device.backend().resident_layout();
+        let packet_id = registry::storage("mxfp4g32", registry::Layout::Packet).expect("mxfp4g32 packet");
+        let registry::RepresentationKind::Packed(packet_layout) = &registry::representation_info(packet_id).kind
+        else {
+            panic!("mxfp4g32 packet layout");
+        };
+        let rows_id = registry::storage("mxfp4g32", layout).expect("mxfp4g32 resident");
+        let mxfp4 = seismic::Element::named(registry::representation_info(rows_id).name).expect("mxfp4g32 element");
+
+        let mut group_spec = seismic::NativeSpecialization::new();
+        let mut up_spec = seismic::NativeSpecialization::new();
+        if !is_cpu {
+            group_spec = group_spec.with_static("E", e).with_static("K", k).with_static("T", tile);
+            up_spec = up_spec
+                .with_static("H", h)
+                .with_static("F", f)
+                .with_static("T", tile)
+                .with_static("US", 0)
+                .with_static("CD", 1)
+                .with_static("RHT", 0);
+        }
+
+        let group_kernel = declared::prepared(&device, &routed_group::native_entry(), &group_spec).unwrap();
+        let up_entry = routed_experts_up::native_entry_with(routed_experts_up::Elements {
+            A: bf16,
+            EUW: mxfp4,
+            EDW: mxfp4,
+        });
+        let up_kernel = declared::prepared(&device, &up_entry, &up_spec).unwrap();
+
+        // Build deterministic MXFP4 tensors: high scale (E8M0=137 -> 2^10) on `expert_up`
+        // so `up_proj(x)` easily exceeds 4,000 and `ReluSquared(up_proj(x))` exceeds 1.6e7
+        // (well above `127 * 65520 = 8.32e6`); small scale (E8M0=117 -> 2^-10) on `expert_down`
+        // so the final BF16 output stays comfortably in range.
+        let make_mxfp4 = |rows_e: u64, out_d: u64, in_d: u64, e8m0: u8, seed: u64| -> seismic::Tensor {
+            let shape = [rows_e, out_d, in_d];
+            let packets = (rows_e * out_d * in_d / u64::from(packet_layout.group)) as usize;
+            let psize = packet_layout.packet_size as usize;
+            let mut raw = vec![0u8; packets * psize];
+            let mut s = seed;
+            for pkt in raw.chunks_exact_mut(psize) {
+                for plane in &packet_layout.planes {
+                    let start = plane.offset as usize;
+                    let end = start + plane.bytes_per_group as usize;
+                    if plane.name == "block_scale" {
+                        pkt[start..end].fill(e8m0);
+                    } else {
+                        for b in &mut pkt[start..end] {
+                            s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
+                            *b = (s >> 56) as u8;
+                        }
+                    }
+                }
+            }
+            let placed = match &registry::representation_info(rows_id).kind {
+                registry::RepresentationKind::PackedRows(rows) => rows.place(&shape, &raw),
+                registry::RepresentationKind::Packed(_) => raw,
+                other => panic!("unexpected mxfp4g32 kind {other:?}"),
+            };
+            seismic::Tensor::from_host(&charges, mxfp4, &shape, &placed).unwrap()
+        };
+
+        let normalized_vals = stored(DType::BF16, &pattern((m * h) as usize, 606, 2.0));
+        let normalized = tensor(&device, DType::BF16, &[m, h], &normalized_vals);
+        let routes_vals: Vec<i32> = (0..m * k).map(|i| ((i * 3 + 1) % e) as i32).collect();
+        let routes = i32_tensor(&device, &[m, k], &routes_vals);
+        let first = i32_tensor(&device, &[1], &[0]);
+        let rows_t = i32_tensor(&device, &[1], &[m as i32]);
+        let mut counts = i32_tensor(&device, &[e], &vec![0i32; e as usize]);
+        let mut order = i32_tensor(&device, &[blocks, tile], &vec![-1i32; (blocks * tile) as usize]);
+        let mut inverse = i32_tensor(&device, &[m, k], &vec![-1i32; (m * k) as usize]);
+        let mut block_experts = i32_tensor(&device, &[blocks], &vec![0i32; blocks as usize]);
+        let mut used = i32_tensor(&device, &[1], &[0]);
+
+        group_kernel
+            .call(&charges, routed_group::Args {
+                first: &first,
+                rows: &rows_t,
+                routes: &routes,
+                counts: &mut counts,
+                order: &mut order,
+                inverse: &mut inverse,
+                blocks: &mut block_experts,
+                used: &mut used,
+            })
+            .unwrap();
+
+        let expert_up = make_mxfp4(e, f, h, 137, 0x606_0001);
+        let expert_down = make_mxfp4(e, h, f, 117, 0x606_0002);
+        let empty_map = i32_tensor(&device, &[0, constants::MAP_WORDS], &[]);
+        let empty_step = i32_tensor(&device, &[0], &[]);
+        let up_scale = tensor(&device, DType::F32, &[0], &[]);
+        let chunk_div = i32_tensor(&device, &[0, 1], &[]);
+        let rht = i32_tensor(&device, &[0, 0], &[]);
+
+        let out = up_kernel
+            .call(&charges, routed_experts_up::Args {
+                first: &first,
+                rows: &rows_t,
+                normalized: &normalized,
+                order: &order,
+                blocks: &block_experts,
+                used: &used,
+                expert_up: &expert_up,
+                expert_down: &expert_down,
+                map: &empty_map,
+                step: &empty_step,
+                records_up: &expert_up,
+                records_down: &expert_down,
+                up_scale: &up_scale,
+                activation: 2, // ReluSquared
+                chunk_div: &chunk_div,
+                rht: &rht,
+                rht_seed: 0,
+                rht_layer: 0,
+            })
+            .unwrap()
+            .value;
+
+        let used_blocks = used
+            .read_to_host()
+            .unwrap()
+            .chunks_exact(4)
+            .map(|b| i32::from_le_bytes(b.try_into().unwrap()))
+            .next()
+            .unwrap() as usize;
+        let order_vals: Vec<i32> = order
+            .read_to_host()
+            .unwrap()
+            .chunks_exact(4)
+            .map(|b| i32::from_le_bytes(b.try_into().unwrap()))
+            .collect();
+        let actual = read_floats(DType::BF16, &out);
+        let mut live_checked = 0usize;
+        let mut max_abs = 0.0f32;
+        for b in 0..used_blocks {
+            for t in 0..tile as usize {
+                if order_vals[b * tile as usize + t] < 0 {
+                    continue;
+                }
+                live_checked += 1;
+                let base = (b * tile as usize + t) * h as usize;
+                for col in 0..h as usize {
+                    let v = actual[base + col];
+                    assert!(
+                        v.is_finite(),
+                        "{:?} routed_experts_up mxfp4g32 ReluSquared overflow produced non-finite {v} at block={b} row={t} col={col}",
+                        device.backend()
+                    );
+                    max_abs = max_abs.max(v.abs());
+                }
+            }
+        }
+        assert!(live_checked == (m * k) as usize, "expected all {} live rows checked, got {live_checked}", m * k);
+        assert!(max_abs > 1.0, "{:?} expected non-trivial output magnitude, got max_abs={max_abs}", device.backend());
     }
 }

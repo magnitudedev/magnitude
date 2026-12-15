@@ -62,6 +62,133 @@ pub enum TransferItem<'a> {
     Signal { word: TransferEnd<'a>, value: u32 },
 }
 
+/// A byte range `[start, end)` within a single `vk::Buffer`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BufferSpan {
+    buffer: vk::Buffer,
+    start: u64,
+    end: u64,
+}
+
+impl BufferSpan {
+    fn new(buffer: vk::Buffer, offset: u64, size: u64) -> Self {
+        Self { buffer, start: offset, end: offset + size }
+    }
+
+    fn overlaps(self, other: Self) -> bool {
+        self.buffer == other.buffer && self.start < other.end && other.start < self.end
+    }
+}
+
+/// Tracks unsynchronized transfer reads and writes within a single Vulkan
+/// command buffer (`TransferQueue::copy_after` and `DirectBatch::transfer`).
+///
+/// Consecutive `vkCmdCopyBuffer` commands in one Vulkan command buffer have no
+/// implicit execution or memory dependency: disjoint copies execute
+/// concurrently, while dependent copies (RAW `A -> B` then `B -> C`, WAR, or
+/// WAW) and signal fills/updates require a `TRANSFER -> TRANSFER` barrier with
+/// `TRANSFER_WRITE -> TRANSFER_READ | TRANSFER_WRITE`.
+pub(crate) struct TransferBarrierTracker {
+    reads: Vec<BufferSpan>,
+    writes: Vec<BufferSpan>,
+    has_copy_writes: bool,
+}
+
+impl TransferBarrierTracker {
+    pub(crate) fn new() -> Self {
+        Self {
+            reads: Vec::new(),
+            writes: Vec::new(),
+            has_copy_writes: false,
+        }
+    }
+
+    /// Record a `vkCmdCopyBuffer` step and return whether a `TRANSFER` barrier
+    /// must be emitted before it.
+    fn record_copy(&mut self, source: vk::Buffer, destination: vk::Buffer, region: vk::BufferCopy) -> bool {
+        let read_span = BufferSpan::new(source, region.src_offset, region.size);
+        let write_span = BufferSpan::new(destination, region.dst_offset, region.size);
+        let needs_barrier = self
+            .writes
+            .iter()
+            .any(|written| written.overlaps(read_span) || written.overlaps(write_span))
+            || self.reads.iter().any(|read| read.overlaps(write_span));
+        if needs_barrier {
+            self.reset();
+        }
+        self.reads.push(read_span);
+        self.writes.push(write_span);
+        self.has_copy_writes = true;
+        needs_barrier
+    }
+
+    /// Record a transfer signal write (`vkCmdFillBuffer` / `vkCmdUpdateBuffer`)
+    /// that must follow every copy before it and return whether a `TRANSFER`
+    /// barrier must be emitted before it.
+    fn record_signal(&mut self, buffer: vk::Buffer, offset: u64, size: u64) -> bool {
+        let write_span = BufferSpan::new(buffer, offset, size);
+        let needs_barrier = self.has_copy_writes
+            || self.writes.iter().any(|written| written.overlaps(write_span))
+            || self.reads.iter().any(|read| read.overlaps(write_span));
+        if needs_barrier {
+            self.reset();
+        }
+        self.writes.push(write_span);
+        needs_barrier
+    }
+
+    fn reset(&mut self) {
+        self.reads.clear();
+        self.writes.clear();
+        self.has_copy_writes = false;
+    }
+
+    /// Emit the intra-batch `TRANSFER` pipeline barrier when `source -> destination`
+    /// hazards with any unsynchronized transfer step recorded earlier in this
+    /// command buffer.
+    pub(crate) unsafe fn before_copy(
+        &mut self,
+        raw: &ash::Device,
+        command: vk::CommandBuffer,
+        source: vk::Buffer,
+        destination: vk::Buffer,
+        region: vk::BufferCopy,
+    ) {
+        if self.record_copy(source, destination, region) {
+            unsafe { Self::emit_barrier(raw, command) };
+        }
+    }
+
+    /// Emit the intra-batch `TRANSFER` pipeline barrier before a signal fill or
+    /// buffer update so it follows every preceding copy and exposes prior
+    /// writes to both subsequent reads and writes.
+    pub(crate) unsafe fn before_signal(
+        &mut self,
+        raw: &ash::Device,
+        command: vk::CommandBuffer,
+        buffer: vk::Buffer,
+        offset: u64,
+        size: u64,
+    ) {
+        if self.record_signal(buffer, offset, size) {
+            unsafe { Self::emit_barrier(raw, command) };
+        }
+    }
+
+    unsafe fn emit_barrier(raw: &ash::Device, command: vk::CommandBuffer) {
+        unsafe {
+            barrier(
+                raw,
+                command,
+                vk::PipelineStageFlags2::TRANSFER,
+                vk::AccessFlags2::TRANSFER_WRITE,
+                vk::PipelineStageFlags2::TRANSFER,
+                vk::AccessFlags2::TRANSFER_READ | vk::AccessFlags2::TRANSFER_WRITE,
+            );
+        }
+    }
+}
+
 /// A recorded step of a batch.
 enum Command {
     Copy(vk::Buffer, vk::Buffer, vk::BufferCopy),
@@ -258,21 +385,16 @@ impl TransferQueue {
                         vk::PipelineStageFlags2::TRANSFER,
                         vk::AccessFlags2::TRANSFER_READ | vk::AccessFlags2::TRANSFER_WRITE,
                     );
+                    let mut tracker = TransferBarrierTracker::new();
                     for step in &regions {
                         match *step {
                             Command::Copy(source, destination, region) => {
+                                tracker.before_copy(raw, command, source, destination, region);
                                 raw.cmd_copy_buffer(command, source, destination, std::slice::from_ref(&region))
                             }
                             // A signal follows every copy before it.
                             Command::Fill(buffer, offset, value) => {
-                                barrier(
-                                    raw,
-                                    command,
-                                    vk::PipelineStageFlags2::TRANSFER,
-                                    vk::AccessFlags2::TRANSFER_WRITE,
-                                    vk::PipelineStageFlags2::TRANSFER,
-                                    vk::AccessFlags2::TRANSFER_WRITE,
-                                );
+                                tracker.before_signal(raw, command, buffer, offset, 4);
                                 raw.cmd_fill_buffer(command, buffer, offset, 4, value);
                             }
                         }
@@ -370,7 +492,7 @@ impl Drop for TransferQueue {
             || self
                 .device
                 .inner
-                .wait_timeline_bounded(self.semaphore.raw(), last, false)
+                .wait_timeline_bounded(self.semaphore.raw(), last, false, || last)
                 .is_ok();
         if drained {
             unsafe {
@@ -683,6 +805,157 @@ mod tests {
             let buf = device.allocate(4096, 256, &own).expect("buf");
             let mut out = vec![0u8; 4096];
             device.read(&buf, 0, &mut out).unwrap();
+        }
+    }
+
+    /// Pure hazard-tracking test for [`TransferBarrierTracker`]: disjoint
+    /// copies emit zero intra-batch barriers; RAW (`A -> B` then `B -> C`),
+    /// WAR, WAW, and signals following copies emit the minimal barrier and
+    /// reset tracked spans so subsequent non-overlapping copies run cleanly.
+    #[test]
+    fn transfer_barrier_tracker_detects_raw_war_waw_and_elides_disjoint_barriers() {
+        use ash::vk::Handle;
+
+        let host = vk::Buffer::from_raw(1);
+        let scratch = vk::Buffer::from_raw(2);
+        let bank = vk::Buffer::from_raw(3);
+        let commits = vk::Buffer::from_raw(4);
+        let region = |src_offset, dst_offset, size| vk::BufferCopy { src_offset, dst_offset, size };
+
+        // 1. Disjoint Phase-1 H2D copies (`host -> scratch`) emit zero barriers.
+        let mut tracker = TransferBarrierTracker::new();
+        assert!(!tracker.record_copy(host, scratch, region(0, 0, 589_824)));
+        assert!(!tracker.record_copy(host, scratch, region(589_824, 589_824, 589_824)));
+        assert!(!tracker.record_copy(host, scratch, region(1_179_648, 1_179_648, 589_824)));
+
+        // 2. First Phase-2 D2D copy (`scratch -> bank`) reads a region written
+        //    in Phase 1 -> RAW hazard requires one barrier and resets tracking.
+        assert!(tracker.record_copy(scratch, bank, region(0, 0, 589_824)));
+        // Subsequent Phase-2 copies on disjoint scratch/bank slices need no
+        // additional barrier because the RAW barrier already flushed Phase 1.
+        assert!(!tracker.record_copy(scratch, bank, region(589_824, 589_824, 589_824)));
+
+        // 3. Signal (`commits` fill) follows all copies before it -> requires
+        //    one barrier, and a second disjoint signal immediately after needs
+        //    no barrier.
+        assert!(tracker.record_signal(commits, 0, 4));
+        assert!(!tracker.record_signal(commits, 4, 4));
+        // Overlapping signal on the same word (WAW) requires a barrier.
+        assert!(tracker.record_signal(commits, 4, 4));
+
+        // 4. WAR: copy writing a span previously read by an earlier copy.
+        let mut war = TransferBarrierTracker::new();
+        assert!(!war.record_copy(scratch, bank, region(0, 0, 4096)));
+        assert!(war.record_copy(host, scratch, region(0, 2048, 4096)));
+
+        // 5. WAW: two copies writing overlapping destination spans.
+        let mut waw = TransferBarrierTracker::new();
+        assert!(!waw.record_copy(host, bank, region(0, 0, 4096)));
+        assert!(waw.record_copy(host, bank, region(4096, 2048, 4096)));
+    }
+
+    /// Regression for #587 / #201: a single `TransferQueue` batch containing
+    /// Phase-1 H2D copies (`host -> scratch`) followed by Phase-2 D2D seed
+    /// copies (`scratch -> bank`) and per-record `Signal` fills must emit a
+    /// `TRANSFER_WRITE -> TRANSFER_READ | TRANSFER_WRITE` barrier between the
+    /// phases (zero `SYNC-HAZARD-READ-AFTER-WRITE` under Vulkan sync
+    /// validation and zero stale/poison bytes copied into `bank`). Also tests
+    /// the single-queue `DirectBatch::transfer` path.
+    #[test]
+    fn intra_batch_h2d_then_d2d_chain_and_signals_land_cleanly() {
+        for description in crate::test_devices() {
+            let device = Device::open(
+                description.info.uuid,
+                crate::unbounded_stores(&description.info),
+                &Default::default(),
+            )
+            .expect("a device meeting the floor opens");
+            let own = device.own();
+            let chunk = 589_824u64;
+            let experts = 4u64;
+            let total = chunk * experts;
+            let host_src = device.allocate_upload(total, 256, &own).expect("host_src");
+            let poison_src = device.allocate_upload(total, 256, &own).expect("poison_src");
+            let scratch = device.allocate(total, 256, &own).expect("scratch");
+            let bank = device.allocate(total, 256, &own).expect("bank");
+            let commits = device.allocate_upload(experts * 8, 256, &own).expect("commits");
+
+            let poison = vec![0xFFu8; total as usize];
+            device.write(&poison_src, 0, &poison).unwrap();
+            let expected: Vec<u8> = (0..total)
+                .map(|i| ((i.wrapping_mul(31) ^ 0x5A) & 0x7F) as u8)
+                .collect();
+            device.write(&host_src, 0, &expected).unwrap();
+
+            if let Ok(queue) = TransferQueue::new(&device) {
+                // Pre-fill scratch with 0xFF poison before testing the chain.
+                queue
+                    .copy(
+                        &[TransferItem::Run(TransferRun {
+                            source: TransferEnd(&poison_src, 0),
+                            destination: TransferEnd(&scratch, 0),
+                            bytes: total,
+                        })],
+                        1,
+                    )
+                    .unwrap();
+                assert!(queue.wait(1, Duration::from_secs(10)).unwrap());
+
+                // Phase 1: Host -> Scratch (H2D)
+                // Phase 2: Scratch -> Bank (D2D) + Signal(commits)
+                let mut items = Vec::with_capacity((experts * 3) as usize);
+                for e in 0..experts {
+                    items.push(TransferItem::Run(TransferRun {
+                        source: TransferEnd(&host_src, e * chunk),
+                        destination: TransferEnd(&scratch, e * chunk),
+                        bytes: chunk,
+                    }));
+                }
+                for e in 0..experts {
+                    items.push(TransferItem::Run(TransferRun {
+                        source: TransferEnd(&scratch, e * chunk),
+                        destination: TransferEnd(&bank, e * chunk),
+                        bytes: chunk,
+                    }));
+                    items.push(TransferItem::Signal {
+                        word: TransferEnd(&commits, e * 4),
+                        value: 0x100 + e as u32,
+                    });
+                }
+                queue.copy(&items, 2).unwrap();
+                assert!(queue.wait(2, Duration::from_secs(10)).unwrap());
+
+                let mut got = vec![0u8; total as usize];
+                device.read(&bank, 0, &mut got).unwrap();
+                assert!(got == expected, "{}: TransferQueue H2D->D2D chain landed byte-for-byte", description.info.name);
+                let mut words = vec![0u8; (experts * 4) as usize];
+                device.read(&commits, 0, &mut words).unwrap();
+                for e in 0..experts {
+                    let word = u32::from_le_bytes(words[(e * 4) as usize..((e + 1) * 4) as usize].try_into().unwrap());
+                    assert_eq!(word, 0x100 + e as u32, "{}: signal word {e} written", description.info.name);
+                }
+            }
+
+            // Also verify `DirectBatch::transfer` handles intra-batch H2D->D2D + word signals.
+            let mut batch = crate::direct::DirectBatch::unmeasured(&device).unwrap();
+            batch
+                .transfer(
+                    &[
+                        (TransferEnd(&poison_src, 0), TransferEnd(&scratch, 0), chunk),
+                        (TransferEnd(&host_src, 0), TransferEnd(&scratch, 0), chunk),
+                        (TransferEnd(&scratch, 0), TransferEnd(&bank, 0), chunk),
+                    ],
+                    &[(TransferEnd(&commits, 0), 0xDEAD_BEEF_CAFE_BABEu64)],
+                )
+                .unwrap();
+            batch.commit().unwrap().finish().unwrap();
+
+            let mut got = vec![0u8; chunk as usize];
+            device.read(&bank, 0, &mut got).unwrap();
+            assert!(got == expected[..chunk as usize], "{}: DirectBatch::transfer chain landed byte-for-byte", description.info.name);
+            let mut word = [0u8; 8];
+            device.read(&commits, 0, &mut word).unwrap();
+            assert_eq!(u64::from_le_bytes(word), 0xDEAD_BEEF_CAFE_BABEu64);
         }
     }
 }

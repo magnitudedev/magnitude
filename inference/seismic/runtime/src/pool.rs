@@ -1064,6 +1064,20 @@ impl AdoptFence {
     }
 }
 
+/// Test-only handle to an unsettled [`AdoptFence`] attached to a slab slot
+/// ([`SlabStore::attach_pending_adopt_for_test`]).
+#[cfg(feature = "fixtures")]
+pub struct PendingAdoptGate(Arc<AdoptFence>);
+
+#[cfg(feature = "fixtures")]
+impl PendingAdoptGate {
+    /// Settle the simulated adoption so `Tensor::is_adopted()` becomes `true`
+    /// and any blocked `Tensor::wait_adopted()` returns `Ok(())`.
+    pub fn settle(self) {
+        self.0.submitted(None);
+    }
+}
+
 static NEXT_SLAB_HOLD_ID: AtomicU64 = AtomicU64::new(1);
 
 /// A slab's place, held by the slab and by every view of its regions
@@ -2229,6 +2243,20 @@ impl SlabStore {
             .ok_or_else(|| TensorError::SlabLayout("unknown slab region".into()))?;
         let extents = std::iter::once(self.geometry.rows_per_slab).chain(row_shape.iter().copied()).collect::<Vec<_>>();
         self.slots.region_view(slot, region, *representation, &extents)
+    }
+
+    /// Attach an unsettled [`AdoptFence`] to backed `slot` so downstream tests
+    /// can deterministically exercise the window between `Slots::adopt` and
+    /// copy settlement on any backend.
+    #[cfg(feature = "fixtures")]
+    pub fn attach_pending_adopt_for_test(&self, slot: usize) -> PendingAdoptGate {
+        let fence = Arc::new(AdoptFence::pending());
+        let mut guard = self.slots.slabs();
+        let slab = guard.slots.get_mut(&slot).expect("backed slot for pending adopt test");
+        Arc::get_mut(&mut slab.hold)
+            .expect("unique slab hold when attaching pending adopt")
+            .adopt = Some(fence.clone());
+        PendingAdoptGate(fence)
     }
 
     /// The logical tensor of region `region`: its rows over every slot,

@@ -44,6 +44,18 @@ common_chat_rendered_prompt common_chat_template_render_prompt(
     const std::optional<json> & tools_override = std::nullopt,
     const std::optional<json> & additional_context = std::nullopt);
 
+// Convert typed `media_marker` parts in `user` and `tool` array content into
+// `{"type": "image"}`, render the template, and rewrite each template-emitted
+// `img_placeholder` back to the caller's marker (masking any literal
+// `img_placeholder` in message or tool strings so it remains verbatim).
+common_chat_rendered_prompt common_chat_render_with_image_markers(
+    const common_chat_template & tmpl,
+    const autoparser::generation_params & inputs,
+    json adjusted_messages,
+    const std::string & img_placeholder,
+    const std::optional<json> & additional_context = std::nullopt,
+    bool render_generation_prompt = true);
+
 // Build or reuse the cached PEG parser, GBNF grammar, and recorded relaxations/diagnostics
 // for `tmpl` when all parser- and grammar-affecting inputs match.
 void common_chat_apply_cached_parser(

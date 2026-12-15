@@ -62,6 +62,8 @@ pub(crate) struct RoutedSelectCase {
     router_norm: Tensor,
     router: Tensor,
     bias: Tensor,
+    media_bias: Tensor,
+    media_mask: Tensor,
     expert_scale: Tensor,
     routes: CaseState,
     weights: CaseState,
@@ -92,7 +94,14 @@ impl EntryTuning for RoutedSelectTuning {
         let shape = self.binding.shape;
         let [_, statics @ ..] = shape.select_dimensions(0);
         let down = scale_extent(inputs, &self.scopes, WeightKind::ExpertDown)?;
-        Ok([statics.as_slice(), &[("ES", shape.expert_scale_extent(down))]].concat())
+        Ok([
+            statics.as_slice(),
+            &[
+                ("ES", shape.expert_scale_extent(down)),
+                ("MB", u64::from(shape.media_bias)),
+            ],
+        ]
+        .concat())
     }
 
     fn routed_work(&self) -> Option<RoutedWork> {
@@ -149,6 +158,16 @@ impl EntryTuning for RoutedSelectTuning {
                     } else {
                         inputs.f32s(&[shape.experts], &vec![0.0; experts])?
                     },
+                    media_bias: if shape.media_bias {
+                        inputs.weight(scope, WeightKind::RouterMediaSelectionBias)?
+                    } else {
+                        inputs.f32s(&[0], &[])?
+                    },
+                    media_mask: if shape.media_bias {
+                        inputs.i32s(&[rows], &vec![0; rows as usize])?
+                    } else {
+                        inputs.i32s(&[0], &[])?
+                    },
                     expert_scale: if shape.expert_scale {
                         inputs.weight(scope, WeightKind::ExpertScale)?
                     } else {
@@ -170,6 +189,8 @@ impl EntryTuning for RoutedSelectTuning {
             router_norm: &case.router_norm,
             router: &case.router,
             bias: &case.bias,
+            media_bias: &case.media_bias,
+            media_mask: &case.media_mask,
             expert_scale: &case.expert_scale,
             routes: case.routes.tensor_mut(),
             weights: case.weights.tensor_mut(),
@@ -286,6 +307,8 @@ impl EntryTuning for RoutedSelectStreamedTuning {
             router_norm: &select.router_norm,
             router: &select.router,
             bias: &select.bias,
+            media_bias: &select.media_bias,
+            media_mask: &select.media_mask,
             expert_scale: &select.expert_scale,
             routes: select.routes.tensor_mut(),
             weights: select.weights.tensor_mut(),

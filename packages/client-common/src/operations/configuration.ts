@@ -21,6 +21,15 @@ const SetGpuDevices = mutation(Rpcs.setGpuDevices, (client) => client.configurat
     QueryClient.invalidate(Models.GetRecommendations.match()),
   ], { discard: true }),
 });
+const GetMemoryLimits = query(Rpcs.getMemoryLimits, (client) => client.configuration.getMemoryLimits);
+const SetMemoryLimits = mutation(Rpcs.setMemoryLimits, (client) => client.configuration.setMemoryLimits, {
+  synchronize: () => Effect.all([
+    QueryClient.invalidate(GetMemoryLimits.match({})),
+    QueryClient.invalidate(Models.GetLocalEnvironment.match()),
+    QueryClient.invalidate(Models.GetCatalog.match()),
+    QueryClient.invalidate(Models.GetRecommendations.match()),
+  ], { discard: true }),
+});
 const BrowseDirectories = query(Rpcs.browseDirectories, (client) => client.configuration.browseDirectories);
 const GetNetworkAccess = query(Rpcs.getNetworkAccess, (client) => client.configuration.getNetworkAccess);
 const SetNetworkAccess = mutation(Rpcs.setNetworkAccess, (client) => client.configuration.setNetworkAccess, {
@@ -42,6 +51,8 @@ export const Configuration = Group.make({
   SetModelIdleTimeout,
   GetGpuDevices,
   SetGpuDevices,
+  GetMemoryLimits,
+  SetMemoryLimits,
   BrowseDirectories,
   GetNetworkAccess,
   SetNetworkAccess,

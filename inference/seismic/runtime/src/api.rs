@@ -809,6 +809,7 @@ pub mod device {
         pub(crate) info: Executor,
         pub(crate) topology: Arc<DeviceTopology>,
         pub(crate) memory: Arc<crate::memory::DeviceStores>,
+        pub(crate) memory_limits: Arc<seismic_topology::MemoryLimits>,
         pub(crate) capabilities: std::sync::OnceLock<Vec<String>>,
         pub(crate) kind: OpenedKind,
         /// The device's properties, described once by its backend when it
@@ -871,6 +872,15 @@ pub mod device {
         }
         pub fn info(&self) -> &Executor {
             &self.info
+        }
+        /// Configured RAM/VRAM limits active on the inventory this device was
+        /// opened from.
+        pub fn memory_limits(&self) -> &Arc<seismic_topology::MemoryLimits> {
+            &self.memory_limits
+        }
+        /// Fresh host RAM sample read with this device's configured host limits.
+        pub fn host_sample(&self) -> seismic_discovery::HostSample {
+            seismic_discovery::host_sample_with_limits(&self.memory_limits.host)
         }
         /// Process-unique monotonic identifier of this opened device.
         pub fn device_id(&self) -> u64 {
@@ -954,7 +964,7 @@ pub mod device {
             if !own_memory {
                 return None;
             }
-            match &self.kind {
+            let raw = match &self.kind {
                 OpenedKind::Cuda(opened) => {
                     let service = opened.service();
                     let dxgi = service.luid().and_then(seismic_discovery::dxgi_local_video_memory);
@@ -981,6 +991,45 @@ pub mod device {
                     Some(crate::DeviceLocalHeadroom {
                         budget: mb.heap_budget_bytes,
                         left: mb.heap_budget_bytes.saturating_sub(mb.heap_usage_bytes),
+                    })
+                }
+                _ => None,
+            }?;
+            let limit = self
+                .memory_limits
+                .for_physical(&self.topology, self.info.physical());
+            let mut budget = raw.budget;
+            let mut left = raw.left;
+            if let Some(reserve) = limit.reserve_bytes {
+                budget = budget.saturating_sub(reserve);
+                left = left.saturating_sub(reserve);
+            }
+            if let Some(max_bytes) = limit.max_bytes {
+                budget = budget.min(max_bytes);
+                left = left.min(max_bytes.saturating_sub(self.allocated()));
+            }
+            Some(crate::DeviceLocalHeadroom { budget, left })
+        }
+        /// Live read-only Vulkan heap headroom (`left`, `device_local_left`,
+        /// `max_block_left`) on a unified Vulkan device (`DeviceMemory::Host`)
+        /// without mutating driver-memory charges, for per-block elastic bank
+        /// growth guards; `None` on discrete or non-Vulkan devices.
+        pub fn unified_heap_headroom(&self) -> Option<crate::memory::Grant> {
+            let unified_host = self
+                .topology
+                .physical_device(self.info.physical())
+                .is_some_and(|physical| physical.memory() == seismic_topology::DeviceMemory::Host);
+            if !unified_host {
+                return None;
+            }
+            match &self.kind {
+                #[cfg(not(target_os = "macos"))]
+                OpenedKind::Vulkan(opened) => {
+                    let h = opened.service().heap_headroom();
+                    Some(crate::memory::Grant {
+                        left: h.left,
+                        device_local_left: Some(h.device_local_left),
+                        max_block_left: Some(h.max_block_left),
                     })
                 }
                 _ => None,
@@ -1214,7 +1263,14 @@ pub mod device {
         pub fn reconcile_driver_memory(&self) -> Option<crate::memory::Grant> {
             match &self.kind {
                 #[cfg(not(target_os = "macos"))]
-                OpenedKind::Vulkan(opened) => Some(crate::memory::Grant { left: opened.service().reconcile_driver_memory() }),
+                OpenedKind::Vulkan(opened) => {
+                    let h = opened.service().reconcile_driver_headroom();
+                    Some(crate::memory::Grant {
+                        left: h.left,
+                        device_local_left: Some(h.device_local_left),
+                        max_block_left: Some(h.max_block_left),
+                    })
+                }
                 #[cfg(target_os = "macos")]
                 OpenedKind::Metal(opened) => {
                     opened.service().request_residency();

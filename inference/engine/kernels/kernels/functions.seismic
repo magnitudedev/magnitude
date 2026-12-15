@@ -189,11 +189,14 @@ fn rank_choices[M, E, K](logits: &tensor[M, E] f32, routes: &mut tensor[M, K] i3
 
 # The general routed form's selection order (`routed_select` and its hints):
 # each row's scores s[e] = score(logit[e]) into `scores` (0 softmax over all
-# E, 1 sigmoid, 2 sqrt(softplus)), then its K choices ranked on s[e] + bias[e]
-# (the selection-only bias; a family without one binds zeros) by
-# `rank_experts`, `keys` holding each expert's ranked value.
-fn select_experts[M, E, K](logits: &tensor[M, E] f32, bias: &tensor[E] f32, score: i32,
-    routes: &mut tensor[M, K] i32, scores: &mut tensor[M, E] f32, keys: &mut tensor[M, E] f32):
+# E, 1 sigmoid, 2 sqrt(softplus)), then its K choices ranked on s[e] + b[e]
+# (the selection-only bias: `media_bias` on rows with `MB == 1` and
+# `media_mask[row] != 0`, else `bias`) by `rank_experts`, `keys` holding each
+# expert's ranked value.
+fn select_experts[M, E, K, MB](logits: &tensor[M, E] f32, bias: &tensor[E] f32,
+    media_bias: &tensor[MB * E] f32, media_mask: &tensor[MB * M] i32, score: i32,
+    routes: &mut tensor[M, K] i32, scores: &mut tensor[M, E] f32, keys: &mut tensor[M, E] f32)
+    where MB >= 0 and MB <= 1:
     for row in 0..M:
         let values = f32(logits[row])
         let maximum = reduce(values, 0, max)
@@ -207,7 +210,11 @@ fn select_experts[M, E, K](logits: &tensor[M, E] f32, bias: &tensor[E] f32, scor
             if score == 2:
                 s = sqrt(max(logit, 0.0) + log(1.0 + exp(-abs(logit))))
             scores[row, expert] = s
-            keys[row, expert] = s + bias[expert]
+            let mut b = bias[expert]
+            if MB == 1:
+                if media_mask[row] != 0:
+                    b = media_bias[expert]
+            keys[row, expert] = s + b
     rank_experts(keys, routes)
 
 # Decode routing with the shared expert, the reference body of

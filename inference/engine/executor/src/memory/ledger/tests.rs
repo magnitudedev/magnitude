@@ -106,7 +106,10 @@ pub(crate) fn host_sample(total: u64, available: u64) -> seismic::HostSample {
         wired: None,
         harm: Some(seismic::Harm { machine: 0, own: 0 }),
         pressure: Some(seismic::PressureLevel::Normal),
+        psi_stall_us: None,
         lag: NOW,
+        user_reserve: 0,
+        user_cap: None,
     }
 }
 
@@ -224,7 +227,7 @@ fn a_free_the_driver_shows_late_stays_the_drivers_until_it_shows() {
                     *charged = (unheld > 0).then(|| seismic::memory::Charge::took(&driver.change(), &driver, unheld, Pageable));
                 });
             }
-            seismic::memory::Grant { left: TOTAL - usage }
+            seismic::memory::Grant::of(TOTAL - usage)
         };
         let (sampled, grant, ()) = Sampled::reconciled(&ledger.store.changes, &|| at, reconcile, &|| ()).expect("no change of another thread is beside it");
         ledger.read(sampled, device(TOTAL, grant.left));
@@ -1971,7 +1974,10 @@ fn linux_unified_host_prices_cuda_and_vulkan_grants_without_wired_figures() {
         wired: None,
         harm: None,
         pressure: None,
+        psi_stall_us: None,
         lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
+        user_reserve: 0,
+        user_cap: None,
     };
 
     // Unified CUDA on GB10: `path.grant()` is `CudaTotalMemory` (`GB10_CUDA_TOTAL`), `wired` is `None`.
@@ -2030,7 +2036,7 @@ fn linux_unified_host_prices_cuda_and_vulkan_grants_without_wired_figures() {
     let vulkan_sample = Sample::scripted(vulkan_scope.changes(), linux_gb10.clone());
     let vulkan_left = seismic::fixtures::GB10_VULKAN_HEAP - 4 * GB;
     let (_, vulkan_reading) = DeviceLedgers::unified_in(&vulkan_scope, shape())
-        .read_granted(&vulkan_sample, DeviceGrant::HostBudget { capacity: seismic::fixtures::GB10_VULKAN_HEAP, left: vulkan_left, dedicated: 0 });
+        .read_granted(&vulkan_sample, DeviceGrant::HostBudget { capacity: seismic::fixtures::GB10_VULKAN_HEAP, left: vulkan_left, dedicated: 0, dedicated_left: 0 });
     assert_eq!(vulkan_reading.device.wired_limit(), None);
     assert_eq!(vulkan_reading.device.budget(), vulkan_left, "bounded by the Vulkan heap budget left");
 
@@ -3286,9 +3292,10 @@ fn bank_growth_room_partial_prefix_boundary_and_unwired_uma_zero_growth() {
         "GraphSlots release still yields 0 net gain under competing unbacked commitments"
     );
 
-    // `PressureLevel::Critical` vetoes optional bank growth in both
-    // `unwired_uma_grow_room` and `bank_growth_room` even with abundant
-    // immediate supply and victim caches.
+    // An instantaneous `PressureLevel::Critical` tick with abundant immediate
+    // supply (and no standing `Boundary` cap) does NOT collapse unwired UMA
+    // admissible capacity to 0; sustained host stalls are confirmed in the
+    // resize guard while `Boundary` owns scarcity + `cap` + `admits_growth`.
     let t4 = t3 + Duration::from_secs(1);
     let crit_sample = seismic::HostSample {
         at: t4,
@@ -3303,23 +3310,28 @@ fn bank_growth_room_partial_prefix_boundary_and_unwired_uma_zero_growth() {
     let u2_crit = uma2.estimate();
     assert_eq!(
         u2_crit.unwired_uma_grow_room(prefill_reserve, 0).saturating_sub(10 * GB),
-        0,
-        "Critical pressure vetoes unwired_uma_grow_room"
+        uma_grow_comp,
+        "instantaneous Critical tick with abundant supply does not zero unwired_uma_grow_room"
     );
     assert_eq!(
         u2_crit.bank_growth_room(0, false, prefill_reserve),
-        0,
-        "Critical pressure vetoes base bank_growth_room"
+        uma_grow_comp,
+        "instantaneous Critical tick with abundant supply preserves base bank_growth_room"
     );
     assert_eq!(
         u2_crit.bank_growth_room(GB, false, prefill_reserve),
-        0,
-        "Critical pressure vetoes Prefix-victim bank_growth_room"
+        uma_grow_comp + GB,
+        "instantaneous Critical tick with abundant supply preserves Prefix-victim bank_growth_room"
     );
+    // Live swap-out (`newly_evicted`) reduces live unwired UMA immediate-supply
+    // headroom byte-for-byte: here immediate-supply headroom is `24 - 2 - 1 - 3 = 18 GB`
+    // (grant-clamped to 5 GB), so 15 GB of live swap-out pulls headroom down to 3 GB.
+    let mut swapped_sample = crit_sample.clone();
+    swapped_sample.evicted_anon = 15 * GB;
     assert_eq!(
-        u2_crit.bank_growth_room(2 * GB, true, prefill_reserve),
-        0,
-        "Critical pressure vetoes GraphSlots-victim bank_growth_room"
+        u2_crit.live_uma_bank_headroom(&swapped_sample, prefill_reserve, 0, 0),
+        3 * GB,
+        "live swap-out (newly_evicted) must deduct from live_uma_bank_headroom byte-for-byte"
     );
 }
 
@@ -5408,7 +5420,10 @@ fn wired_metal_prefix_and_bank_caches_exclude_cold_reclaimable() {
         }),
         harm: Some(seismic::Harm { machine: 0, own: 0 }),
         pressure: Some(seismic::PressureLevel::Normal),
+        psi_stall_us: None,
         lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
+        user_reserve: 0,
+        user_cap: None,
     };
     ledger.read(ledger.sampled(at), Reading::unified(&sample, 48 * GB));
 
@@ -6175,4 +6190,137 @@ fn cache_up_to_in_pool_transfers_spare_granules_without_stranding_prefix() {
         drop(slot);
         pools.state.freed(&pools.state.change(), GB, Pageable);
     });
+}
+
+/// Issue #568 follow-up (Strix Halo Windows 11, 128 GiB RAM, AMD VGM = 64 GiB):
+/// `heap0` host-visible 37.22 GiB (budget 35.35 GiB) + `heap1` device-local 74.43 GiB
+/// (budget 70.71 GiB) minus ~6.2 GiB `dwm.exe`.
+///
+/// Once the 64 GiB dedicated carve-out is full (leaving only `1 GiB` of Vulkan
+/// grant headroom and `1 GiB` of Windows `ullAvailPhys`), `Reading::with_dedicated`
+/// MUST NOT add the entire 64 GiB carve-out back into `supply` / `immediate_supply`:
+/// - `others` must still reflect Windows OS + `dwm.exe` instead of collapsing to 0;
+/// - `live_uma_bank_headroom` must drop to 0 instead of seeing +64 GiB of phantom
+///   immediate supply and allowing bank growth to slam into `Vulkan allocation refused`.
+#[test]
+fn strix_halo_win11_vgm_64gb_dedicated_exhaustion_preserves_others_and_stops_phantom_growth() {
+    use crate::memory::supply::windows_uma_bank_reserve;
+
+    const MIB: u64 = 1 << 20;
+    const GIB: u64 = 1 << 30;
+    let heap0_bytes: u64 = 39_964_672_000; // 37.22 GiB
+    let heap1_bytes: u64 = 79_918_604_288; // 74.43 GiB
+    let capacity: u64 = heap0_bytes + heap1_bytes; // 111.65 GiB
+    let windows_total_phys: u64 = 64 * GIB;
+    let dedicated_vgm: u64 = 64 * GIB;
+    let reserve_128 = windows_uma_bank_reserve(windows_total_phys + dedicated_vgm);
+    assert_eq!(reserve_128, 2 * GIB);
+
+    let (_scope, ledger, _pools) = host();
+    let mut clock = Clock::new();
+    let t0 = clock.next();
+    let win_sample = |at, avail_phys: u64| seismic::HostSample {
+        at,
+        counted: seismic::Counted { at, lag: Duration::ZERO },
+        supply: seismic::Supply {
+            free_beyond_target: i64::try_from(avail_phys).unwrap(),
+            clean_cache: 0,
+            cold_reclaimable: 0,
+        },
+        reclaim_band: 0,
+        wired: None,
+        ..host_sample(windows_total_phys, 0)
+    };
+
+    // Initial idle reading: Windows OS uses 18 GiB (46 GiB free), dwm.exe uses 6.2 GiB on heap1.
+    let idle_left: u64 = 99 * GIB;
+    ledger.read(
+        ledger.sampled(t0),
+        Reading::host_budget(&win_sample(t0, 46 * GIB), capacity, idle_left)
+            .with_dedicated(dedicated_vgm)
+            .with_cache_reserve(reserve_128),
+    );
+
+    // Model + bank allocate 64 GiB on heap1 (dedicated full!) + 30 GiB on heap0
+    // (shared Windows RAM), leaving 16 GiB of Windows `ullAvailPhys` and 5 GiB of
+    // Vulkan grant headroom (after dwm.exe's 6.2 GiB).
+    let _loaded = commit(&ledger, 94 * GIB);
+    let t1 = t0 + Duration::from_secs(5);
+    ledger.read(
+        ledger.sampled(t1),
+        Reading::host_budget(&win_sample(t1, 16 * GIB), capacity, 5 * GIB)
+            .with_dedicated(dedicated_vgm)
+            .with_cache_reserve(reserve_128),
+    );
+    let est1 = ledger.estimate();
+    assert!(
+        est1.others() >= 10 * GIB,
+        "Windows OS + dwm.exe occupancy must NOT be erased to 0 once dedicated VGM is allocated; got others={}",
+        est1.others()
+    );
+
+    // Now simulate heap0 & Windows RAM tightening to 1 GiB free while grant headroom
+    // is only 1 GiB (below 2 GiB cache_reserve + 1 GiB unit): `live_uma_bank_headroom`
+    // MUST return 0, never adding +64 GiB of phantom dedicated supply.
+    let t2 = t1 + Duration::from_secs(5);
+    ledger.read(
+        ledger.sampled(t2),
+        Reading::host_budget(&win_sample(t2, GIB), capacity, GIB)
+            .with_dedicated(dedicated_vgm)
+            .with_cache_reserve(reserve_128),
+    );
+    let est2 = ledger.estimate();
+    let live = est2.live_uma_bank_headroom(&win_sample(t2, GIB), 2 * GIB, 0, 0);
+    assert_eq!(
+        live, 0,
+        "live_uma_bank_headroom must be 0 when dedicated VGM is exhausted and only 1 GiB Windows RAM remains, got {live}"
+    );
+
+    // Even if `self.read.grant` were stale at 10 GiB while fresh `ullAvailPhys` just
+    // collapsed to 1 GiB after dedicated VGM was already exhausted (left = 1 GiB at read),
+    // fresh `immediate_supply` must NOT add +64 GiB phantom dedicated RAM.
+    assert!(
+        est2.unwired_uma_import_room(2 * GIB, 0) < 256 * MIB,
+        "unwired_uma_import_room must not admit another 256 MiB block when only 1 GiB remains"
+    );
+
+    // Live per-block Vulkan grant guard (`live_uma_bank_headroom_with_grant`):
+    // 1. Cross-heap fragmentation (`heap1 = 180 MiB`, `heap0 = 180 MiB` -> `left = 360 MiB`,
+    //    `max_block_left = 180 MiB`) on a healthy estimate MUST stop a 256 MiB block.
+    let frag_grant = seismic::memory::Grant {
+        left: 360 * MIB,
+        device_local_left: Some(180 * MIB),
+        max_block_left: Some(180 * MIB),
+    };
+    let frag_live = est1.live_uma_bank_headroom_with_grant(
+        &win_sample(t1, 16 * GIB),
+        Some(frag_grant),
+        0,
+        0,
+        0,
+    );
+    assert!(
+        frag_live < 256 * MIB,
+        "cross-heap fragmentation (max_block_left = 180 MiB) must stop a 256 MiB bank block, got {frag_live}"
+    );
+
+    // 2. Mid-growth WDDM budget snapback (`dwm.exe` 6.2 GiB) dropping live Vulkan grant
+    //    `left` to 1 GiB and `device_local_left` to 0 MUST immediately stop growth to 0
+    //    even while `est1`'s earlier `self.read.grant` was still 5 GiB above committed.
+    let snapped_grant = seismic::memory::Grant {
+        left: GIB,
+        device_local_left: Some(0),
+        max_block_left: Some(GIB),
+    };
+    let snapped_live = est1.live_uma_bank_headroom_with_grant(
+        &win_sample(t1, 16 * GIB),
+        Some(snapped_grant),
+        2 * GIB,
+        0,
+        0,
+    );
+    assert_eq!(
+        snapped_live, 0,
+        "mid-growth WDDM budget snapback must immediately stop bank growth with 0 overshoot, got {snapped_live}"
+    );
 }

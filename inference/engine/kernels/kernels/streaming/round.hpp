@@ -25,6 +25,8 @@ STREAMING_FN STREAMING_SYSTEM_WORDS streaming_round_lane(u64 q, STREAMING_DEVICE
 // the device's (a system-scope fence), so the host serving the round sees
 // the device past what came before it.
 STREAMING_FN void streaming_round_arrive(STREAMING_SYSTEM_WORDS lane, u64 stride, u64 q) {
+#if SEISMIC_PARKS_IN_KERNELS
     streaming_system_fence();
+#endif
     streaming_request_slot(lane, stride, q);
 }

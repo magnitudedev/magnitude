@@ -180,6 +180,7 @@ pub fn describe_projector(
         merger: VisionMerger {
             norm: Some(post_norm),
             reduction: CellReduction::Interleave,
+            padding: Default::default(),
             standardize: None,
             projection_norm: None,
             stages,
@@ -188,6 +189,7 @@ pub fn describe_projector(
                 weight: None,
                 epsilon: feature_epsilon,
             }),
+            framing: None,
         },
     });
     meta.finish()?;

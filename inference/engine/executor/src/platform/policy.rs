@@ -33,14 +33,40 @@ use std::{
 };
 
 /// Host RAM's fit as `host` reads it: its capacity within the binding
-/// scope's total, and the OS's supply ([`seismic::Supply`]) as headroom.
+/// scope's total and any configured `user_cap`, and the OS's supply
+/// ([`seismic::Supply`]) bounded by `user_cap` as headroom.
 fn host_ram_fit(store: &Store, host: &HostSample) -> StoreFit {
-    store_fit(store, store.capacity().value.min(host.total), host.supply.total(), MemoryConstraint::HostRam)
+    let os_total = host
+        .total
+        .saturating_add(host.user_reserve)
+        .min(store.capacity().value);
+    let physical_free = ((host.supply.signed_total() + i128::from(host.user_reserve))
+        .max(0) as u64)
+        .min(os_total);
+    let mut capacity = store.capacity().value.min(host.total);
+    let mut headroom = host.supply.total();
+    if let Some(cap) = host.user_cap {
+        capacity = capacity.min(cap);
+        headroom = headroom.min(cap);
+    }
+    store_fit(store, capacity, headroom, physical_free, MemoryConstraint::HostRam)
 }
 
 /// `store`'s fit from its capacity within process limits and its headroom.
-fn store_fit(store: &Store, capacity_bytes: u64, headroom_bytes: u64, constraint: MemoryConstraint) -> StoreFit {
-    StoreFit { store: store.id(), capacity_bytes, headroom_bytes, constraint }
+fn store_fit(
+    store: &Store,
+    capacity_bytes: u64,
+    headroom_bytes: u64,
+    physical_free_bytes: u64,
+    constraint: MemoryConstraint,
+) -> StoreFit {
+    StoreFit {
+        store: store.id(),
+        capacity_bytes,
+        headroom_bytes,
+        physical_free_bytes,
+        constraint,
+    }
 }
 
 /// The bytes one round of the page-release probe takes and frees, at most
@@ -330,6 +356,9 @@ pub struct StoreFit {
     /// What a live claim may take: host RAM's supply, a volume's space, a
     /// device memory's capacity, each within what is left of its grants.
     pub headroom_bytes: u64,
+    /// Observed free bytes of the store before user-configured `max_bytes` /
+    /// `reserve_bytes` caps, for accurate physical memory attribution (`used = total - free`).
+    pub physical_free_bytes: u64,
     /// What bounds the store's room.
     pub constraint: MemoryConstraint,
 }
@@ -424,15 +453,33 @@ impl<'a> Fit<'a> {
             .topology
             .store(id)
             .ok_or(MemoryPolicyError::ForeignIdentifier)?;
-        let (constraint, margin, headroom_bytes) = match store.kind() {
+        let (constraint, margin, headroom_bytes, user_cap) = match store.kind() {
             StoreKind::HostRam => return Ok(host_ram_fit(store, &self.status.sample.host)),
-            StoreKind::DeviceMemory(_) => (MemoryConstraint::DeviceLocal, 0, store.capacity().value),
+            StoreKind::DeviceMemory(physical_id) => {
+                let is_own = self
+                    .topology
+                    .physical_device(*physical_id)
+                    .is_some_and(|p| p.memory() == seismic::DeviceMemory::Own);
+                let limit = self.status.sample.memory_limits.for_store(self.topology, id);
+                let reserve = if is_own {
+                    limit.reserve_bytes.unwrap_or(0)
+                } else {
+                    0
+                };
+                (
+                    MemoryConstraint::DeviceLocal,
+                    reserve,
+                    store.capacity().value,
+                    limit.max_bytes,
+                )
+            }
             // A volume keeps the margin its writes need (`super::volume`),
             // and none where this process writes nothing.
             StoreKind::Volume(volume) => (
                 MemoryConstraint::Volume,
                 self.volumes.and_then(|volumes| volumes.margin(volume)).unwrap_or(0),
                 self.status.volume_space(id).map_err(MemoryPolicyError::Observation)?,
+                None,
             ),
         };
         // A store's own figure knows only this process; what is left of a
@@ -447,7 +494,18 @@ impl<'a> Fit<'a> {
                 Ok(left) => Ok(least.min(left.value)),
                 Err(error) => Err(MemoryPolicyError::Observation(error.clone())),
             })?;
-        Ok(store_fit(store, store.capacity().value.saturating_sub(margin), headroom_bytes.saturating_sub(margin), constraint))
+        let physical_free = match store.kind() {
+            StoreKind::DeviceMemory(_) => headroom_bytes,
+            StoreKind::Volume(_) => headroom_bytes.saturating_sub(margin),
+            StoreKind::HostRam => unreachable!("handled above"),
+        };
+        let mut capacity = store.capacity().value.saturating_sub(margin);
+        let mut headroom = headroom_bytes.saturating_sub(margin);
+        if let Some(cap) = user_cap {
+            capacity = capacity.min(cap);
+            headroom = headroom.min(cap);
+        }
+        Ok(store_fit(store, capacity, headroom, physical_free, constraint))
     }
 
     /// Host RAM's fit from a host sample alone, as [`Fit::store`] gives it
@@ -555,6 +613,17 @@ impl<'a> Fit<'a> {
             FitMode::Stable => fit.capacity_bytes,
             FitMode::Live => fit.headroom_bytes,
         };
+        let is_unified_host_store = |store_id: StoreId| -> bool {
+            self.topology.store(store_id).is_some_and(|s| match s.kind() {
+                StoreKind::HostRam => true,
+                StoreKind::DeviceMemory(phys) => self
+                    .topology
+                    .physical_device(*phys)
+                    .is_some_and(|p| p.memory() == seismic::DeviceMemory::Host),
+                StoreKind::Volume(_) => false,
+            })
+        };
+        let mut unified_host_cap = self.status.sample.host.user_cap;
         let mut stores = BTreeMap::<StoreId, u64>::new();
         let mut grants = BTreeMap::<AccessPathId, u64>::new();
         let mut placed = BTreeMap::<StoreId, u64>::new();
@@ -563,8 +632,18 @@ impl<'a> Fit<'a> {
         for &(store, bytes) in direct {
             let fit = self.store(store)?;
             let room = stores.entry(store).or_insert(room_of(&fit));
-            let take = bytes.min(*room);
+            let unified_bound = if is_unified_host_store(store) {
+                unified_host_cap.unwrap_or(u64::MAX)
+            } else {
+                u64::MAX
+            };
+            let take = bytes.min(*room).min(unified_bound);
             *room -= take;
+            if is_unified_host_store(store) {
+                if let Some(cap) = unified_host_cap.as_mut() {
+                    *cap = cap.saturating_sub(take);
+                }
+            }
             *placed.entry(store).or_default() += take;
             if take < bytes {
                 refused.push(FitRefusal {
@@ -590,14 +669,25 @@ impl<'a> Fit<'a> {
                 let fit = self.store(path.store())?;
                 let room = stores.entry(path.store()).or_insert(room_of(&fit));
                 let grant = grants.entry(id).or_insert(self.grant(id, mode)?);
-                let constraint = if *room <= *grant {
+                let unified_store = is_unified_host_store(path.store());
+                let effective_room = if unified_store {
+                    (*room).min(unified_host_cap.unwrap_or(u64::MAX))
+                } else {
+                    *room
+                };
+                let constraint = if effective_room <= *grant {
                     fit.constraint
                 } else {
                     MemoryConstraint::Grant
                 };
-                let take = left.min(*room).min(*grant);
+                let take = left.min(effective_room).min(*grant);
                 *room -= take;
                 *grant -= take;
+                if unified_store {
+                    if let Some(cap) = unified_host_cap.as_mut() {
+                        *cap = cap.saturating_sub(take);
+                    }
+                }
                 left -= take;
                 *placed.entry(path.store()).or_default() += take;
                 last = Some((path.store(), constraint));
@@ -636,6 +726,8 @@ pub struct DomainReading {
     /// What a live claim may take: host RAM's supply, a volume's space, a
     /// device memory's capacity, each within what is left of its grants.
     pub headroom_bytes: u64,
+    /// Observed free bytes before user-configured memory caps (`max_bytes` / `reserve_bytes`).
+    pub physical_free_bytes: u64,
     /// The store across revisions, as other processes name it.
     pub identity: seismic::StoreIdentity,
     /// What bounds `headroom_bytes`.
@@ -680,6 +772,7 @@ pub(crate) fn domain_readings(device: &seismic::Device, status: &Status) -> Resu
                 role: DomainRole::of(topology, device.info(), store),
                 domain: store,
                 headroom_bytes: reading.headroom_bytes,
+                physical_free_bytes: reading.physical_free_bytes,
                 identity: topology
                     .store_identity(store)
                     .expect("observed store belongs to topology"),
@@ -734,6 +827,7 @@ mod tests {
                 volumes: Vec::new(),
                 executors: Vec::new(),
                 grants: Vec::new(),
+                memory_limits: seismic::MemoryLimits::default(),
             },
             runtime: RuntimeStatus::default(),
         }

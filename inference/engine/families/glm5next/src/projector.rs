@@ -247,6 +247,7 @@ fn build_merger(
     Ok(VisionMerger {
         norm: Some(rms(tensor("v.post_ln.weight", &[hidden])?)),
         reduction: CellReduction::Interleave,
+        padding: Default::default(),
         standardize: None,
         projection_norm: None,
         stages: vec![
@@ -281,5 +282,6 @@ fn build_merger(
             )?),
         }),
         output_norm: None,
+        framing: None,
     })
 }

@@ -167,6 +167,7 @@ mod upload_region_tests {
             picked: vec![None, None],
             units: vec![false, false],
             max_segments: 4,
+            media_mask: false,
             region_bytes: 0,
         };
         let decode_rows = magnitude_kernels::constants::VERIFY_ROWS;
@@ -206,7 +207,7 @@ mod upload_region_tests {
         }
         // Without history reads: coordinates and the slot controls, each
         // at a 256-byte boundary; the last, one slot's word.
-        let plain = LaunchControlLayout::of(&reads, &[], &[], &[], 16, 4, 1).unwrap();
+        let plain = LaunchControlLayout::of(&reads, &[], &[], &[], false, 16, 4, 1).unwrap();
         assert_eq!(plain.region_bytes(), 5 * 256 + 4);
     }
 
@@ -227,6 +228,7 @@ mod upload_region_tests {
             ],
             units: vec![false, false, true],
             max_segments: 4,
+            media_mask: false,
             region_bytes: 0,
         };
         let controls = layout.controls(16, 2, 1);

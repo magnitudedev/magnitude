@@ -108,8 +108,17 @@ common_chat_params common_chat_params_init_deepseek_v3_2(const common_chat_templ
     const std::string PARAM_END    = "</" + DSML + TAG_SP + "parameter>";
     const std::string TC_SEPARATOR = "\n\n";
 
-    auto rendered = common_chat_template_render_prompt(
-        tmpl, inputs, adjusted_messages, std::nullopt, additional_context);
+    const std::string IMG_PLACEHOLDER = "<｜deepseek_image｜>";
+    const bool has_deepseek_image = tmpl.source().find(IMG_PLACEHOLDER) != std::string::npos;
+    auto rendered = has_deepseek_image
+        ? common_chat_render_with_image_markers(
+              tmpl,
+              inputs,
+              adjusted_messages.has_value() ? std::move(*adjusted_messages) : inputs.messages,
+              IMG_PLACEHOLDER,
+              additional_context)
+        : common_chat_template_render_prompt(
+              tmpl, inputs, adjusted_messages, std::nullopt, additional_context);
     data.prompt = std::move(rendered.prompt);
     data.generation_prompt = std::move(rendered.generation_prompt);
     // The reply opens as the template renders it, before any reasoning tag:
