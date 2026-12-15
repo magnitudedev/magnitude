@@ -1,5 +1,4 @@
-mod declared;
-use magnitude_kernels::conditioning_overlay;
+use magnitude_kernels::entries::conditioning_overlay;
 use seismic_lang::reference_math::conversion::canonical_nan;
 use seismic_lang::types::DType;
 
@@ -8,7 +7,11 @@ use seismic_lang::types::DType;
 /// ([`seismic_native_tests::first_and_cpu`]).
 fn devices() -> Vec<seismic::Device> {
     use seismic::BackendName::{Cpu, Metal, Vulkan};
-    let gpu = if cfg!(target_os = "macos") { Metal } else { Vulkan };
+    let gpu = if cfg!(target_os = "macos") {
+        Metal
+    } else {
+        Vulkan
+    };
     seismic_native_tests::first_and_cpu(&[gpu], &[gpu, Cpu])
 }
 
@@ -18,7 +21,7 @@ fn devices() -> Vec<seismic::Device> {
 /// F32 store agree on every non-NaN value, so this checks the values, not that
 /// the overlay moves bits.
 #[test]
-fn native_overlay_publishes_conditioned_rows_value_exactly() {
+fn overlay_publishes_conditioned_rows_value_exactly() {
     for device in devices() {
         let charges = seismic::Charges::tally(&device);
         for (rows, width) in [(1usize, 2usize), (5, 37), (3, 2560)] {
@@ -58,9 +61,12 @@ fn native_overlay_publishes_conditioned_rows_value_exactly() {
                 &bytes(&vec![0xdead_beef; rows * width]),
             )
             .unwrap();
-            declared::prepared(&device, &conditioning_overlay::native_entry(), &seismic::NativeSpecialization::new())
+            device
+                .prepare_kernel::<conditioning_overlay::Entry>(&conditioning_overlay::Spec {
+                    precision: seismic::PrecisionContract::Exact,
+                })
                 .unwrap()
-                .call(&charges, conditioning_overlay::Args {
+                .dispatch_in_place(&conditioning_overlay::Args {
                     input: &source,
                     out: &mut out,
                 })

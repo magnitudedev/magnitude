@@ -4,7 +4,7 @@
 
 /// The widest verify block: a verification pass's rows, drafting's
 /// (`VERIFY_ROWS`).
-const VERIFY_ROWS: usize = magnitude_kernels::constants::VERIFY_ROWS as usize;
+const VERIFY_ROWS: usize = magnitude_kernels::entries::constants::VERIFY_ROWS as usize;
 
 /// Rows `rows` of a VERIFY_ROWS-row verify block after the history `spans`
 /// (the last ending at the block's first row), launched alone: block row i

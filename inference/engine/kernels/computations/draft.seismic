@@ -1,0 +1,51 @@
+// Shared-history input publication and vocabulary projection.
+
+// Shared-history heads concatenate one embedding and one conditioning row.
+// Every output element is written once, so scratch is initialized by a single producer.
+fn joined_rows<dim M, dim D, A: Float>(
+    embedding:    &[M, D] A,
+    conditioning: &[M, D] f32,
+    joined:       &mut [M, 2 * D] A,
+) {
+    par for (row, col) in (0..M, 0..(2 * D)) {
+        joined[row, col] = if col < D {
+            embedding[row, col]
+        } else {
+            A(conditioning[row, col - D])
+        };
+    }
+}
+
+// Vocabulary projection of already-normalized feature rows.
+// When `token_rows` is absent, projects onto the first S rows of `weight`;
+// when present, gathers independent candidate rows per feature row.
+fn readout_project_rows<dim O, dim V, dim D, dim S, A: Float, OW: Numeric>(
+    features:     &[O, D] A,
+    weight:       &[V, D] OW,
+    token_rows:   Option<&[O, S] Option<Index<V>>>,
+    weight_scale: Option<&[1] f32>,
+    softcap:      f32,
+    logits:       &mut [O, S] f32,
+) where S >= 1, S <= V {
+    let rows = if operands(weight) == 0 {
+        features
+    } else {
+        prepared_rows<A>(features, operands(weight))
+    };
+    par for (row, col) in (0..O, 0..S) {
+        let raw = if let Some(tr) = token_rows {
+            if let Some(tok) = tr[row, col] {
+                let acc: f32 = contract for k in 0..D { (rows[row, k], weight[tok, k]) };
+                let scaled = if let Some(s) = weight_scale { acc * s[0] } else { acc };
+                cap_logit(scaled, softcap)
+            } else {
+                -inf
+            }
+        } else {
+            let acc: f32 = contract for k in 0..D { (rows[row, k], weight[col, k]) };
+            let scaled = if let Some(s) = weight_scale { acc * s[0] } else { acc };
+            cap_logit(scaled, softcap)
+        };
+        logits[row, col] = raw;
+    }
+}

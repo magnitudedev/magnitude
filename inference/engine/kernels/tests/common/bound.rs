@@ -93,37 +93,6 @@ pub fn gamma(n: usize) -> f64 {
     nu / (1.0 - nu)
 }
 
-/// The most rows a backend's `project_rows` serves with its GEMV launches
-/// (Metal's batched GEMV among them), where it sums in F32 over unstaged
-/// operands: the rows below the first row count at which `dense.seismic`
-/// lets one of its GEMM launches (`gemm`, `gemm_<form>`) run, read from the
-/// declaration's launch conditions; every row count where it declares no
-/// GEMM (the CPU).
-pub fn gemv_rows(backend: BackendName) -> usize {
-    use magnitude_kernels::project_rows::Entry;
-    let native = seismic::generated::native_implementation_for_backend::<Entry>(backend)
-        .expect("the kernel bundle decodes")
-        .unwrap_or_else(|| panic!("`project_rows` has a {backend:?} implementation"));
-    let gemm = format!("{}_gemm", <Entry as seismic::Entry>::NAME);
-    let form = format!("{gemm}_");
-    let gemms: Vec<usize> = native.launches.iter().enumerate()
-        .filter(|(_, launch)| launch.kernel == gemm || launch.kernel.starts_with(&form))
-        .map(|(ordinal, _)| ordinal)
-        .collect();
-    if gemms.is_empty() {
-        return usize::MAX;
-    }
-    let bound = native.at_device(&seismic::device::BackendFloor(backend));
-    // Every declared GEMM starts within 4096 rows.
-    let first = (1..=4096u64)
-        .find(|&rows| {
-            let at = seismic::NativeSpecialization::new().with_range("M", rows, rows);
-            gemms.iter().any(|&launch| bound.reachable(&at, launch))
-        })
-        .unwrap_or_else(|| panic!("{backend:?}: `project_rows` declares a GEMM no row count up to 4096 runs"));
-    usize::try_from(first - 1).expect("a row count fits usize")
-}
-
 /// The supremum of `|d/dx x / (1 + e^-x)|`: 1.09984 at `x = 2.3993`.
 pub const SILU_SLOPE: f64 = 1.1;
 
@@ -147,10 +116,10 @@ fn silu_moved(libraries: &[&Library], x: f64, dx: f64) -> f64 {
     carried + evaluation * (silu_f64(x).abs() + carried)
 }
 
-/// How far `R(R(silu(g)) u)` may differ between a native and a host that
+/// How far `R(silu(g) u)` may differ between a native and a host that
 /// each evaluate SiLU and multiply in F32, `R` the rounding to `output`, for
 /// a host-rounded gate `g` and up `u` the native's are within `dg` and `du`
-/// of: `a = R(silu(g))` and `value = R(a u)` are the host's.
+/// of: `a = silu(g)` and `value = R(a u)` are the host's.
 pub fn silu_product_between(
     output: Float,
     (native, host): (&Library, &Library),
@@ -158,7 +127,7 @@ pub fn silu_product_between(
     (u, du): (f32, f64),
     (a, value): (f32, f32),
 ) -> f64 {
-    let da = output.rounded(silu_moved(&[native, host], f64::from(g), dg), a);
+    let da = Float::F32.rounded(silu_moved(&[native, host], f64::from(g), dg), a);
     let (a, u) = (f64::from(a).abs(), f64::from(u).abs());
     let product = da * (u + du) + a * du + 2.0 * Float::F32.unit() * (a + da) * (u + du);
     output.rounded(product, value)
@@ -280,64 +249,6 @@ impl Form {
         weight: Staging::Exact,
     };
 
-    /// The projection family's form (`project_rows`, `dense_*`,
-    /// `attention_*`, `gated_delta_project`, the readouts) on `backend` at
-    /// `rows` activation rows of `act`, over a weight resident as `weight`,
-    /// at the declarations' default arithmetic (no INT8, PACK or
-    /// F16-operand tuning). Paths are under `kernels/kernels/`; a kernel that
-    /// changes what it stages changes this:
-    /// - CPU (`cpu/lib/projection/stage.rs`, `projection.rs`): both
-    ///   operands widened exactly to F32.
-    /// - Metal: the GEMVs and batched GEMVs (to [`gemv_rows`]) hold both in
-    ///   F32 (`metal/lib/projection/gemv.h`, `projection.h` `matrix_value`).
-    ///   Past them every GEMM keeps the A words unchanged
-    ///   (`metal/lib/projection/projection.h` above `gemm_tile`) and rounds
-    ///   the weight's F32 values to half (`gemm_store_step`, and the tall
-    ///   form's staging `half4(half(even.x), …)`).
-    /// - Vulkan: the GEMVs (to [`gemv_rows`]) hold both in F32
-    ///   (`vulkan/lib/projection/projection.glsl` `element_split8`). The
-    ///   GEMM past them packs both as F16 (`projection_gemm_load_a`,
-    ///   `projection_gemm_store_b_of`: `element_pack8(ELEMENT_F16, …)`), a
-    ///   BF16 row first scaled by `2^-(e'-15)` when its largest magnitude
-    ///   `2^e'·m` reaches 2^15 (`projection_gemm_row_exponent`).
-    /// - CUDA: the MMA operands are A's type. A dense weight of A's own type
-    ///   is exact and any other is converted to A
-    ///   (`seismic/lang/native-library/cuda/packets.cuh` `Dense`). A packed
-    ///   weight's codes or table values are exact in A, its scales folded
-    ///   in F32, in the GEMVs (to [`gemv_rows`], `cuda/lib/projection/projection.cuh`)
-    ///   and in the GEMMs past them over the formats CUDA's GEMM folds
-    ///   ([`Element::cuda_gemm_fold`]); over the rest the GEMM rounds each
-    ///   value `code · scale - bias` to A (`projection.cuh`
-    ///   `dequantize_pair`).
-    pub fn projection(backend: BackendName, rows: usize, act: Float, weight: Element) -> Form {
-        let dense = Float::dense(weight);
-        let staged = |to: Float| Staging::weight(weight, to);
-        match backend {
-            BackendName::Cpu => Form::F32,
-            BackendName::Metal if rows <= gemv_rows(backend) => Form::F32,
-            BackendName::Metal => Form {
-                activation: Staging::Exact,
-                weight: staged(Float::F16),
-            },
-            BackendName::Vulkan if rows <= gemv_rows(backend) => Form::F32,
-            BackendName::Vulkan => Form {
-                activation: match act {
-                    Float::Bf16 => Staging::IntoF16 { scaled: true },
-                    float => float.staged_as(Float::F16),
-                },
-                weight: staged(Float::F16),
-            },
-            BackendName::Cuda => Form {
-                activation: Staging::Exact,
-                weight: match dense {
-                    Some(float) => float.staged_as(act),
-                    None if rows <= gemv_rows(backend) || weight.cuda_gemm_fold() => Staging::Exact,
-                    None => Staging::Rounded(act),
-                },
-            },
-        }
-    }
-
     /// How far this form's F32 sum may be from the exact `Σ x w`. With
     /// staged operands `|x̂ - x| <= u_x|x| + η_x`, `|ŵ - w| <= u_w|w| + η_w`,
     /// the products move by at most
@@ -399,17 +310,6 @@ pub fn assert_within<E: Copy + Into<f64> + std::fmt::Display>(
 }
 
 impl Form {
-    /// The projection family's matrix-unit GEMM at any row count: the form
-    /// [`Form::projection`] gives past every GEMV band. The routed grouped
-    /// and combine entries run it for every block, whatever its rows
-    /// (`metal/lib/routed/routed.h` `expert_paired` and
-    /// `metal/routed_combine.metal` `projection::gemm`;
-    /// `vulkan/routed_experts.comp` and `vulkan/routed_combine.comp`
-    /// `projection_gemm`; `cuda/lib/routed/routed.cuh` `routed_gemm`).
-    pub fn matrix(backend: BackendName, act: Float, weight: Element) -> Form {
-        Form::projection(backend, usize::MAX, act, weight)
-    }
-
     /// CUDA's F16-operand GEMM (`OPERAND = 1`,
     /// `cuda/lib/projection/projection.cuh` `F16GemmOperands`): the
     /// activation staged as F16 with no range scaling, and every weight

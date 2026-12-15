@@ -2,9 +2,14 @@
 //! Run only with MAGNITUDE_REAL_RECURRENT_FIXTURE set to its generated directory.
 
 mod common;
-mod declared;
+use seismic::{
+    PrecisionContract,
+    kernel::{CertifiedTensor, RowRegime},
+};
 
-use magnitude_kernels::{attention_output, gated_delta_project, gated_delta_step, repack_weight};
+use magnitude_kernels::entries::{
+    attention_output, gated_delta, gated_delta_project, repack_weight,
+};
 use seismic::{BackendName, Device, Element, SlabRegion, Tensor};
 use std::{fs, path::Path};
 
@@ -59,20 +64,20 @@ fn repacked(
     let wire = bytes(path, name, "wire");
     let logical = shape.iter().product::<u64>();
     let input = Tensor::from_host(&charges, source_element, &[1, 1, logical], &wire).unwrap();
-    declared::prepared(
-        device,
-        &repack_weight::native_entry_with(repack_weight::Elements {
-            E: source_element,
-            U: resident_element,
-        }),
-        &seismic::NativeSpecialization::new(),
-    )
-    .unwrap()
-    .call(&charges, repack_weight::Args { source: &input })
-    .unwrap()
-    .value
-    .reshape(shape)
-    .unwrap()
+    let mut destination = Tensor::zeros(&charges, resident_element, &[1, 1, logical]).unwrap();
+    device
+        .prepare_kernel::<repack_weight::Entry>(&repack_weight::Spec {
+            e: source_element,
+            u: resident_element,
+            precision: PrecisionContract::Exact,
+        })
+        .unwrap()
+        .dispatch_in_place(&repack_weight::Args {
+            source: &input,
+            destination: &mut destination,
+        })
+        .unwrap();
+    destination.reshape(shape).unwrap()
 }
 
 fn read_f32(actual: &Tensor) -> Vec<f32> {
@@ -156,19 +161,6 @@ fn actual_4b_recurrent_stage_boundaries_vs_cpu_gguf() {
     }
 }
 
-/// The step's specialization at the 4B geometry: the statics and 32 state
-/// rows per threadgroup on Metal, 32 state rows per work item on the CPU.
-fn step_specialization(device: &Device) -> seismic::NativeSpecialization {
-    let rows = seismic::NativeSpecialization::new().with_param("ROWS", 32);
-    if device.backend() == BackendName::Cpu {
-        return rows;
-    }
-    rows.with_static("NK", 16)
-        .with_static("NV", 32)
-        .with_static("W", 128)
-        .with_static("C", 4)
-}
-
 fn actual_4b_recurrent_stage_boundaries_vs_cpu_gguf_on(device: &Device, path: &Path) {
     let charges = seismic::Charges::tally(device);
     println!("{}:", device.backend().as_str());
@@ -188,10 +180,10 @@ fn actual_4b_recurrent_stage_boundaries_vs_cpu_gguf_on(device: &Device, path: &P
     let rate = f32_tensor(&device, &[32], &expected(path, "rate"));
     let time_bias = f32_tensor(&device, &[32], &expected(path, "time_bias"));
     let recurrent_norm = f32_tensor(&device, &[128], &expected(path, "recurrent_norm"));
-    let indices = |shape: &[u64], values: &[i32]| {
+    let indices = |shape: &[u64], values: &[u32]| {
         Tensor::from_host(
             &charges,
-            Element::i32(),
+            Element::u32(),
             shape,
             &values
                 .iter()
@@ -200,7 +192,8 @@ fn actual_4b_recurrent_stage_boundaries_vs_cpu_gguf_on(device: &Device, path: &P
         )
         .unwrap()
     };
-    let segments = indices(&[2, 2], &[0, 1, 1, 1]);
+    let segments =
+        Tensor::from_host(&charges, Element::u64(), &[1], &(1u64 << 32).to_le_bytes()).unwrap();
     // Bank 0 is the zero seed the advance reads; bank 1 is its successor.
     // One tape row per bank: the window holds C - 1 + 1 rows.
     let tape_row = (32 + 16) * 128 + 32;
@@ -221,7 +214,8 @@ fn actual_4b_recurrent_stage_boundaries_vs_cpu_gguf_on(device: &Device, path: &P
                 element: Element::f32(),
                 row_shape: vec![1, tape_row as u64],
             },
-        ]);
+        ],
+    );
     slabs.add_slab(seismic::SlabFill::Zeroed).unwrap();
     for (region, bytes) in [
         vec![0u8; 2 * 4 * 8192 * 2],
@@ -241,85 +235,104 @@ fn actual_4b_recurrent_stage_boundaries_vs_cpu_gguf_on(device: &Device, path: &P
     let mut delta = slabs.logical_region(1).unwrap();
     let mut tape = slabs.logical_region(2).unwrap();
 
-    let projection = declared::prepared(
-        &device,
-        &gated_delta_project::native_entry_with(gated_delta_project::Elements {
-            NW: f32e,
-            QW: q5,
-            GW: q4,
-            AW: q8,
-            BW: q8,
-            A: bf16,
-        }),
-        &seismic::NativeSpecialization::new(),
-    )
-    .unwrap()
-    .call(&charges, gated_delta_project::Args {
-        hidden: &hidden,
-        input_norm: &norm,
-        qkv_weight: &qkv,
-        gate_weight: &gate,
-        alpha_weight: &alpha,
-        beta_weight: &beta,
-        epsilon: 1e-6,
-        qkv_bound: &f32_tensor(device, &[0], &[]),
-        gate_bound: &f32_tensor(device, &[0], &[]),
-    })
-    .unwrap()
-    .value;
+    let mut projection = Tensor::zeros(&charges, bf16, &[1, 8192 + 4096 + 64]).unwrap();
+    device
+        .prepare_kernel_with_regime::<gated_delta_project::Entry>(
+            &gated_delta_project::Spec {
+                a: bf16,
+                nw: f32e,
+                qw: q5,
+                gw: q4,
+                aw: q8,
+                bw: q8,
+                has_input_norm: true,
+                has_qkv_bound: false,
+                has_gate_bound: false,
+                precision: PrecisionContract::Exact,
+            },
+            RowRegime::Decode,
+        )
+        .unwrap()
+        .dispatch_with_dims(
+            &gated_delta_project::Args {
+                hidden: &hidden.reshape(&[1, 1, 2560]).unwrap(),
+                input_norm: Some(&norm),
+                qkv_weight: &qkv,
+                gate_weight: &gate,
+                alpha_weight: &alpha,
+                beta_weight: &beta,
+                eps: 1e-6,
+                qkv_bound: None,
+                gate_bound: None,
+                out: &mut projection,
+            },
+            &gated_delta_project::OutputArgs::default(),
+            &[("NK", 16), ("NV", 32), ("W", 128)],
+        )
+        .unwrap();
     report(path, "projection", read_bf16(&projection));
-
-    // The step publishes the gated rows; its raw outputs are internal.
-    let gated = declared::prepared(
-        &device,
-        &gated_delta_step::native_entry_with(gated_delta_step::Elements { RN: f32e, A: bf16 }),
-        &step_specialization(device),
-    )
-    .unwrap()
-    .call(&charges, gated_delta_step::Args {
-        projection: &projection,
-        convolution: &convolution,
-        rate: &rate,
-        time_bias: &time_bias,
-        recurrent_norm: &recurrent_norm,
-        segments: &segments,
-        stop: &indices(&[1], &[1]),
-        previous_bank: &indices(&[1], &[0]),
-        previous_tape: &indices(&[1], &[0]),
-        following_bank: &indices(&[1], &[1]),
-        window: &mut window,
-        delta: &mut delta,
-        tape: &mut tape,
-        norm_epsilon: 128e-6,
-        epsilon: 1e-6,
-        grouped: false,
-        gate_function: 0,
-        slab_banks: 2,
-    })
-    .unwrap()
-    .value;
+    let mut gated = Tensor::zeros(&charges, bf16, &[1, 32, 128]).unwrap();
+    let zero = indices(&[1], &[0]);
+    let one = indices(&[1], &[1]);
+    device
+        .prepare_kernel_with_regime::<gated_delta::Entry>(
+            &gated_delta::Spec {
+                a: bf16,
+                rn: f32e,
+                grouped: false,
+                gate_fn: gated_delta::GateFunction::Silu,
+                precision: PrecisionContract::Exact,
+            },
+            RowRegime::Decode,
+        )
+        .unwrap()
+        .dispatch_with_dims(
+            &gated_delta::Args {
+                projection: &projection,
+                convolution: &convolution,
+                rate: &rate,
+                time_bias: &time_bias,
+                recurrent_norm: &recurrent_norm,
+                segments: CertifiedTensor::host(&segments),
+                stop: CertifiedTensor::host(&one),
+                previous_bank: CertifiedTensor::host(&zero),
+                previous_tape: CertifiedTensor::host(&zero),
+                following_bank: CertifiedTensor::host(&one),
+                window: &mut window,
+                delta: &mut delta,
+                tape: &mut tape,
+                norm_eps: 128e-6,
+                eps: 1e-6,
+                slab_banks: 2,
+                out: &mut gated,
+            },
+            &gated_delta::OutputArgs::default(),
+            &[("NK", 16)],
+        )
+        .unwrap();
     report(path, "delta", read_f32(&delta.slice_leading(1, 2).unwrap()));
-    let projected = declared::prepared(
-        &device,
-        &attention_output::native_entry_with(attention_output::Elements { OW: q5, A: bf16 }),
-        &seismic::NativeSpecialization::new(),
-    )
-    .unwrap()
-    .call(&charges, attention_output::Args {
-        hidden: &hidden,
-        inject: &no_inject(&device, hidden.extents()[0]),
-        gated: &gated,
-        output_weight: &output,
-        unrounded: 0,
-        output_scale: &f32_tensor(device, &[0], &[]),
-        output_bound: &f32_tensor(device, &[0], &[]),
-    })
-    .unwrap()
-    .value;
+    let mut projected = Tensor::zeros(&charges, f32e, &[1, 2560]).unwrap();
+    device
+        .prepare_kernel_with_regime::<attention_output::Entry>(
+            &attention_output::Spec {
+                a: bf16,
+                ow: q5,
+                unrounded: false,
+                has_output_scale: false,
+                has_output_bound: false,
+                precision: PrecisionContract::Exact,
+            },
+            RowRegime::Decode,
+        )
+        .unwrap()
+        .dispatch_in_place(&attention_output::Args {
+            hidden: &hidden,
+            gated: &gated,
+            output_weight: &output,
+            output_scale: None,
+            output_bound: None,
+            out: &mut projected,
+        })
+        .unwrap();
     report(path, "output", read_f32(&projected));
-}
-
-/// The inject port of a single residual stream: no columns.
-fn no_inject(device: &seismic::Device, rows: u64) -> seismic::Tensor {
-    seismic::Tensor::zeros(&seismic::Charges::tally(device), seismic::Element::f32(), &[rows, 0]).unwrap()
 }

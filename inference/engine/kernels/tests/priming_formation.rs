@@ -1,214 +1,129 @@
-use seismic::coverage::{form_requests, InProcess, Progress, Toolchain};
-use seismic::{BackendName, Element, Entry, KernelRequest};
-/// The Vulkan request of `E` at `elements`, binding every static its own
-/// declaration names from `form`: a declared static the form has no value
-/// for fails by name, so the requests follow the declarations as they grow.
-fn request<E: Entry>(elements: &[(&str, Element)], form: &[(&str, u64)]) -> KernelRequest {
-    let implementation =
-        seismic::generated::native_implementation_for_backend::<E>(BackendName::Vulkan)
-            .unwrap()
-            .unwrap_or_else(|| panic!("{} has a Vulkan implementation", E::NAME));
-    let statics = implementation
-        .statics
-        .iter()
-        .map(|name| {
-            let (_, value) = form
-                .iter()
-                .find(|(candidate, _)| candidate == name)
-                .unwrap_or_else(|| {
-                    panic!("{} declares `{name}` static, which the form does not bind", E::NAME)
-                });
-            (name.clone(), *value)
-        })
-        .collect();
-    KernelRequest {
-        backend: BackendName::Vulkan,
-        entry: E::NAME,
-        elements: elements.iter().map(|(k, v)| (k.to_string(), *v)).collect(),
-        statics,
+//! Verify the emitted Vulkan ABI of projection and history priming. Physical
+//! multi-plane outputs must stay separate even when query projection is absent.
+#[path = "common/formation.rs"]
+mod formation;
+use magnitude_kernels::entries::{attention_append, attention_project, dense_output};
+use seismic::{kernel::RowRegime, BackendName, Element};
+use seismic_lang::{
+    program::ConstValue,
+    registry::{self, Layout, OperandRecipe, RepresentationKind},
+};
+
+fn projection(q: u32, weights: [Element; 3]) {
+    let target = formation::floor(BackendName::Vulkan);
+    let mut b = formation::bindings::<attention_project::Entry>();
+    for id in b.reprs.values_mut() {
+        *id = Element::bf16().id()
     }
+    for (slot, element) in ["QW", "KW", "VW"].into_iter().zip(weights) {
+        *b.reprs.get_mut(slot).unwrap() = element.id();
+    }
+    b.known_dims = [("D".into(), 2560), ("K".into(), 1024), ("V".into(), 1024)].into();
+    if q != 0 {
+        b.known_dims.insert("Q".into(), q);
+    }
+    b.consts.insert(
+        "MODE".into(),
+        ConstValue::EnumVariant {
+            enum_name: "ProjectMode".into(),
+            ordinal: u32::from(q == 0),
+        },
+    );
+    for name in ["query_weight", "query_out"] {
+        *b.optional_ports.get_mut(name).unwrap() = q != 0;
+    }
+    *b.optional_ports.get_mut("input_norm").unwrap() = true;
+    let compiled = formation::form::<attention_project::Entry>(&target, &b, RowRegime::Prefill);
+    let has = |name: &str| {
+        compiled
+            .dispatch_layout()
+            .tensor_params
+            .iter()
+            .any(|p| p.name == name)
+    };
+    assert_eq!(has("query_out"), q != 0);
+    assert_eq!(has("query_weight"), q != 0);
+    assert!(has("key_out") && has("value_out"));
 }
-/// The K8/V4 history plane widths for a `width`-column head, as the engine's
-/// affine codec lays them out and `attention_append_k8v4` declares them: 8-bit
-/// key and 4-bit value codes packed into u32 words, and a (scale, zero) pair per
-/// 32-column group.
-fn k8v4_planes(width: u64) -> [(&'static str, u64); 4] {
-    let coefficients = 2 * width / 32;
-    [
-        ("KC", width * 8 / 32),
-        ("KP", coefficients),
-        ("VC", width * 4 / 32),
-        ("VP", coefficients),
-    ]
-}
+
 #[test]
 fn vulkan_priming_abi_forms() {
-    let module = magnitude_kernels::module().unwrap();
-    // glslang is linked: Vulkan forms on every host.
-    let toolchain = Toolchain::open(BackendName::Vulkan).expect("Vulkan forms on every host");
-    let mut requests = Vec::new();
-    // Qwen 4B fixture geometry; cover all normalization/presence branches.
-    let (p, s) = (32, 192);
-    for planes in [&[][..], &k8v4_planes(2 * p + s)[..]] {
-        for f in [0, 1] {
-            for n in [0, 1] {
-                for nv in [0, 1] {
-                    // Rotary halves split, own values, keys unrounded.
-                    let form = [
-                        &[
-                            ("KV", 4),
-                            ("P", p),
-                            ("S", s),
-                            ("F", f),
-                            ("N", n),
-                            ("NV", nv),
-                            ("RA", 0),
-                            ("RT", 0),
-                            ("VK", 0),
-                            ("KR", 0),
-                        ][..],
-                        planes,
-                    ]
-                    .concat();
-                    let elements = [("A", Element::bf16())];
-                    requests.push(if planes.is_empty() {
-                        request::<magnitude_kernels::attention_append_dense::Entry>(&elements, &form)
-                    } else {
-                        request::<magnitude_kernels::attention_append_k8v4::Entry>(&elements, &form)
-                    });
+    let target = formation::floor(BackendName::Vulkan);
+    for affine in [false, true] {
+        for fresh in [false, true] {
+            for key_norm in [false, true] {
+                for value_norm in [false, true] {
+                    let mut b = formation::bindings::<attention_append::Entry>();
+                    for id in b.reprs.values_mut() {
+                        *id = Element::bf16().id()
+                    }
+                    if affine {
+                        b.reprs
+                            .insert("K".into(), Element::named("AffineK8").unwrap().id());
+                        b.reprs
+                            .insert("V".into(), Element::named("AffineV4").unwrap().id());
+                    }
+                    b.known_dims = [("KV".into(), 4), ("P".into(), 32), ("S".into(), 192)].into();
+                    for (name, live) in [
+                        ("fresh_v", fresh),
+                        ("key_norm", key_norm),
+                        ("value_norm", value_norm),
+                    ] {
+                        *b.optional_ports.get_mut(name).unwrap() = live;
+                    }
+                    let prepared =
+                        formation::form::<attention_append::Entry>(&target, &b, RowRegime::Prefill);
+                    for name in ["history_k", "history_v"] {
+                        let t = prepared
+                            .dispatch_layout()
+                            .tensor_params
+                            .iter()
+                            .find(|t| t.name == name)
+                            .unwrap();
+                        assert!(t.is_slab);
+                        assert_eq!(t.multi_plane.is_some(), affine);
+                        assert_eq!(t.aux_planes.len(), usize::from(affine));
+                        for aux in &t.aux_planes {
+                            assert_ne!(t.buffer_ordinal, aux.buffer_ordinal)
+                        }
+                    }
                 }
             }
         }
     }
-    // Full and static-zero query forms use identical K/V projection geometry.
     for q in [0, 8192] {
-        for weight in [
+        for w in [
             Element::bf16(),
-            Element::stored("q8g32s", seismic_lang::registry::Layout::Rows16).unwrap(),
+            Element::stored("q8g32s", Layout::Rows16).unwrap(),
         ] {
-            requests.push(request::<magnitude_kernels::attention_project::Entry>(
-                &[
-                    ("A", Element::bf16()),
-                    ("Y", Element::bf16()),
-                    ("IY", Element::bf16()),
-                    ("NW", Element::bf16()),
-                    ("QW", weight),
-                    ("GW", weight),
-                    ("KW", weight),
-                    ("VW", weight),
-                    ("IQW", weight),
-                    ("IKW", weight),
-                ],
-                &[
-                    ("D", 2560),
-                    ("PT", 1),
-                    ("NM", 2560),
-                    ("Q", q),
-                    ("GR", 0),
-                    ("K", 1024),
-                    ("V", 1024),
-                    ("IQ", 0),
-                    ("IK", 0),
-                    ("QS", 0),
-                    ("GS", 0),
-                    ("KS", 0),
-                    ("VS", 0),
-                ],
-            ));
+            projection(q, [w; 3]);
         }
     }
-    let results = form_requests(
-        &module,
-        &toolchain,
-        &InProcess,
-        &requests,
-        &Progress::default(),
-    );
-    let failed = requests
-        .iter()
-        .zip(results)
-        .filter(|(request, result)| {
-            eprintln!("{request}: {result:?}");
-            result.is_err()
-        })
-        .map(|(request, _)| request.to_string())
-        .collect::<Vec<_>>();
-    assert!(failed.is_empty(), "{} of {} requests fail to form: {failed:#?}", failed.len(), requests.len());
-    eprintln!("FORMED {} exact native Vulkan requests", requests.len());
 }
 
-/// Every weight whose Vulkan decoder stages a table in shared memory
-/// (`form(W, TABLE)`, `packets_stage_tables`) forms in a single projection
-/// (`dense_output`) and in a segmented one (`attention_project`) whose four
-/// slots read two tables, one twice (staged once) and one of each other kind,
-/// so every staged reader, copy and place compiles (and, where the slots'
-/// tables pass the bound, every read in place), and the module seals without
-/// 64-bit division (`seal.rs`).
 #[test]
 fn vulkan_staged_table_projections_form() {
-    use seismic_lang::forms::Form;
-    use seismic_lang::registry::{self, Layout, RepresentationKind};
-    let module = magnitude_kernels::module().unwrap();
-    let toolchain = Toolchain::open(BackendName::Vulkan).expect("Vulkan forms on every host");
-    let table = Form::named(BackendName::Vulkan, "TABLE").expect("Vulkan stages tables");
-    let staged: Vec<_> = registry::representations()
-        .iter()
-        .filter(|info| matches!(&info.kind, RepresentationKind::PackedRows(rows) if rows.layout == Layout::Rows16))
-        .filter(|info| table.of(info.id) > 0)
-        .collect();
+    let target = formation::floor(BackendName::Vulkan);
+    // The compiler owns table staging. Exercise every resident row layout,
+    // including table-backed recipes even when the selected launch streams them.
+    let mut rounded = Vec::new();
+    for rep in registry::representations() {
+        if !matches!(&rep.kind,RepresentationKind::PackedRows(rows) if rows.layout==Layout::Rows16)
+        {
+            continue;
+        }
+        let mut b = formation::bindings::<dense_output::Entry>();
+        b.reprs.insert("DW".into(), rep.id);
+        b.reprs.insert("A".into(), Element::bf16().id());
+        b.known_dims = [("H".into(), 2048), ("F".into(), 4096)].into();
+        formation::form::<dense_output::Entry>(&target, &b, RowRegime::Prefill);
+        if rep.operands == OperandRecipe::Rounded {
+            rounded.push(Element::from_id(rep.id));
+        }
+    }
+    assert!(rounded.len() >= 2);
     let plain = Element::stored("q8g32s", Layout::Rows16).unwrap();
-    // A segmented projection's weights take one operand recipe, the plain
-    // weight's (rounded rows).
-    let segmented: Vec<Element> = staged
-        .iter()
-        .filter(|info| info.operands == registry::OperandRecipe::Rounded)
-        .map(|info| Element::named(info.name).expect("a registered representation"))
-        .collect();
-    assert!(segmented.len() >= 2, "some rows16 weights of the plain recipe stage tables");
-    let mut requests = Vec::new();
-    for info in &staged {
-        requests.push(request::<magnitude_kernels::dense_output::Entry>(
-            &[("A", Element::bf16()), ("DW", Element::named(info.name).expect("a registered representation"))],
-            &[("H", 2048), ("F", 4096), ("DS", 0)],
-        ));
+    for (i, &weight) in rounded.iter().enumerate() {
+        projection(8192, [weight, rounded[(i + 1) % rounded.len()], plain]);
     }
-    for (index, &weight) in segmented.iter().enumerate() {
-        let other = segmented[(index + 1) % segmented.len()];
-        requests.push(request::<magnitude_kernels::attention_project::Entry>(
-            &[
-                ("A", Element::bf16()),
-                ("Y", Element::bf16()),
-                ("IY", Element::f32()),
-                ("NW", Element::bf16()),
-                ("QW", weight),
-                ("GW", plain),
-                ("KW", other),
-                ("VW", weight),
-                ("IQW", Element::bf16()),
-                ("IKW", Element::bf16()),
-            ],
-            &[
-                ("D", 2048),
-                ("PT", 1),
-                ("NM", 2048),
-                ("Q", 4096),
-                ("GR", 4096),
-                ("K", 512),
-                ("V", 512),
-                ("IQ", 2048),
-                ("IK", 128),
-                ("QS", 0),
-                ("GS", 0),
-                ("KS", 0),
-                ("VS", 0),
-            ],
-        ));
-    }
-    let results = form_requests(&module, &toolchain, &InProcess, &requests, &Progress::default());
-    let failed = requests
-        .iter()
-        .zip(results)
-        .filter_map(|(request, result)| result.err().map(|error| format!("{request}: {error}")))
-        .collect::<Vec<_>>();
-    assert!(failed.is_empty(), "{} of {} requests fail to form: {failed:#?}", failed.len(), requests.len());
 }

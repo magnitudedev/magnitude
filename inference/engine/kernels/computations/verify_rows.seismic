@@ -1,0 +1,5 @@
+// Widest draft verification step row count (anchor + max draft proposals).
+const VERIFY_ROWS: u32 = 16u32;
+
+// Widest row count served by single-step GEMV before routing to batched matrix-unit launch.
+const PROJECTION_GEMV_MAX_M: u32 = 8u32;

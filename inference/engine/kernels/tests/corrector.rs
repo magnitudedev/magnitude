@@ -3,22 +3,20 @@
 //! `corrector_path`) against host models of their contracts
 //! (`corrector.seismic`, transcribed from llama.cpp's
 //! `build_lilicorr_scores` and the greedy lattice walk of
-//! `common/speculative.cpp`). The host models are checked against the
-//! portable bodies at small shapes; the CPU test runs everywhere, the
-//! accelerator test on every other device the host has.
+//! `common/speculative.cpp`). Both small exact shapes and production
+//! geometries run through the same generated entries.
 
-mod common;
-mod declared;
-
-use magnitude_kernels::{
+use corrector_rows::CorrectorRowForm;
+use magnitude_kernels::entries::{
     corrector_attention, corrector_factors, corrector_features, corrector_nodes, corrector_path,
     corrector_rows,
 };
-use seismic::{BackendName, Device, Element, NativeSpecialization, Tensor};
+use seismic::kernel::{certify_host_indices_u32, CertifiedTensor};
+use seismic::{BackendName, Device, Element, PrecisionContract, Tensor};
+use seismic_native_tests::rounding::bf16_bits;
 
 fn bf16_round(value: f32) -> f32 {
-    let bits = value.to_bits();
-    f32::from_bits((bits + 0x7fff + ((bits >> 16) & 1)) & 0xffff_0000)
+    f32::from_bits(u32::from(bf16_bits(value)) << 16)
 }
 
 fn bf16_bytes(values: &[f32]) -> Vec<u8> {
@@ -74,22 +72,9 @@ fn values(count: usize, seed: u32) -> Vec<f32> {
         .collect()
 }
 
-fn specialization(
-    statics: &[String],
-    defaults: impl Fn(&NativeSpecialization) -> NativeSpecialization,
-    extents: &[(&str, u64)],
-) -> NativeSpecialization {
-    defaults(
-        &statics
-            .iter()
-            .fold(NativeSpecialization::new(), |fixed, name| {
-                let (_, value) = extents
-                    .iter()
-                    .find(|(extent, _)| extent == name)
-                    .unwrap_or_else(|| panic!("static {name} has no extent"));
-                fixed.with_static(name.clone(), *value)
-            }),
-    )
+fn output(device: &Device, element: Element, shape: &[usize]) -> Tensor {
+    let extents = shape.iter().map(|&v| v as u64).collect::<Vec<_>>();
+    Tensor::zeros(&seismic::Charges::tally(device), element, &extents).unwrap()
 }
 
 fn tensor(device: &Device, element: Element, shape: &[usize], bytes: &[u8]) -> Tensor {
@@ -188,7 +173,7 @@ fn rows_model(
     values: &[f32],
     bias: &[f32],
     residual: Option<&[f32]>,
-    form: i32,
+    form: CorrectorRowForm,
     epsilon: f32,
 ) -> Vec<f32> {
     let mut out = vec![0.0f32; rows * width];
@@ -204,9 +189,9 @@ fn rows_model(
             .max(epsilon);
         for column in 0..width {
             let mut value = match form {
-                1 => silu(biased[column]),
-                2 => biased[column] / length,
-                _ => biased[column],
+                CorrectorRowForm::Silu => silu(biased[column]),
+                CorrectorRowForm::UnitNorm => biased[column] / length,
+                CorrectorRowForm::BiasResidual => biased[column],
             };
             if let Some(residual) = residual {
                 value += residual[row * width + column];
@@ -279,7 +264,7 @@ fn path_model(
     anchor: &[f32],
 ) -> Vec<i32> {
     let dot = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| x * y).sum::<f32>();
-    let mut out = vec![0i32; steps * slots * 2];
+    let mut out = vec![0i32; steps * slots];
     for slot in 0..slots {
         let mut previous = 0usize;
         for step in 0..steps {
@@ -304,109 +289,12 @@ fn path_model(
             let best = (0..top_k)
                 .max_by(|a, b| scores[*a].total_cmp(&scores[*b]).then(b.cmp(a)))
                 .unwrap();
-            out[(step * slots + slot) * 2] = tokens[(slot * rows + step) * top_k + best];
+            out[step * slots + slot] = tokens[(slot * rows + step) * top_k + best];
             previous = best;
         }
     }
     out
 }
-
-// ---------------------------------------------------------------------------
-// The portable bodies.
-
-mod portable {
-    use seismic_lang::{
-        checked::CheckedModule,
-        entry::ElementBindings,
-        failure::SourceTermination,
-        interp::{Arg, Interpreter, OutcomeValue, TensorData},
-        reference_math::ReferenceScalar,
-        registry,
-        types::DType,
-    };
-
-    pub enum Input {
-        Tensor(DType, Vec<usize>, Vec<f64>),
-        F32(f32),
-        I32(i32),
-    }
-
-    pub fn floats(dtype: DType, shape: &[usize], values: &[f32]) -> Input {
-        Input::Tensor(
-            dtype,
-            shape.to_vec(),
-            values.iter().map(|v| f64::from(*v)).collect(),
-        )
-    }
-
-    pub fn ints(shape: &[usize], values: &[i32]) -> Input {
-        Input::Tensor(
-            DType::I32,
-            shape.to_vec(),
-            values.iter().map(|v| f64::from(*v)).collect(),
-        )
-    }
-
-    /// The first result of `name`, or with `mutated` the values of its input
-    /// `mutated` after the run.
-    pub fn run(
-        module: &CheckedModule,
-        name: &str,
-        bindings: &[(&str, DType)],
-        inputs: Vec<Input>,
-        mutated: Option<usize>,
-    ) -> Vec<f64> {
-        let elements = bindings
-            .iter()
-            .fold(ElementBindings::new(), |elements, (name, dtype)| {
-                elements.bind(name, registry::dense(*dtype))
-            });
-        let logical = module
-            .entry(module.entry_named(name).unwrap(), &elements)
-            .unwrap();
-        let mut interpreter = Interpreter::new(&logical);
-        let arguments = inputs
-            .into_iter()
-            .map(|input| match input {
-                Input::Tensor(dtype, shape, values) => {
-                    Arg::Tensor(interpreter.add_tensor(TensorData::dense(dtype, shape, values)))
-                }
-                Input::F32(value) => Arg::Scalar(ReferenceScalar::F32(value.to_bits())),
-                Input::I32(value) => Arg::Scalar(ReferenceScalar::I32(value)),
-            })
-            .collect::<Vec<_>>();
-        let outcome = interpreter.run(&arguments).unwrap();
-        if let SourceTermination::Failed(failure) = outcome.termination() {
-            panic!("{name} portable body failed: {failure}");
-        }
-        let tensor = match mutated {
-            None => {
-                let result = outcome.results().next().unwrap();
-                let OutcomeValue::Tensor(tensor) = result.value() else {
-                    panic!("{name} returns a tensor")
-                };
-                (0..tensor.element_count())
-                    .map(|index| tensor.read(index).unwrap())
-                    .collect()
-            }
-            Some(ordinal) => {
-                let inputs = outcome.inputs().collect::<Vec<_>>();
-                let input = inputs
-                    .iter()
-                    .find(|input| input.ordinal() == ordinal)
-                    .unwrap();
-                let tensor = input.tensor();
-                (0..tensor.element_count())
-                    .map(|index| tensor.read(index).unwrap())
-                    .collect()
-            }
-        };
-        tensor
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Fixtures.
 
 struct Features {
     rows: usize,
@@ -509,218 +397,87 @@ impl Path {
             &self.anchor,
         )
     }
+}
 
-    fn candidates(&self) -> Vec<i32> {
-        self.tokens.iter().flat_map(|token| [*token, 0]).collect()
+// The small reference cases use F32, retaining the tighter error bound.
+// Production projections round once to the declared activation storage.
+fn check_activation(
+    result: &Tensor,
+    expected: Vec<f32>,
+    element: Element,
+    tolerance: f32,
+    what: &str,
+) {
+    let actual = result.read_to_host().unwrap();
+    if element == Element::bf16() {
+        let expected: Vec<_> = expected.into_iter().map(bf16_round).collect();
+        close(&bf16_values(&actual), &expected, 1.0e-2, what);
+    } else {
+        assert_eq!(element, Element::f32());
+        close(&f32_values(&actual), &expected, tolerance, what);
     }
 }
 
-#[test]
-fn host_models_match_the_portable_bodies() {
-    use portable::{floats, ints, run, Input};
-    use seismic_lang::types::DType;
-    let module = crate::common::kernels();
-
-    let case = Features::new(2, 40, 4, 6);
-    let actual = run(
-        &module,
-        "corrector_features",
-        &[("A", DType::F32)],
-        vec![
-            floats(DType::F32, &[2, 40], &case.logits),
-            floats(DType::F32, &[2, 4], &case.unary),
-            floats(DType::F32, &[5], &case.norm_weight),
-            floats(DType::F32, &[5], &case.norm_bias),
-            floats(DType::F32, &[6, 5], &case.up_weight),
-            floats(DType::F32, &[6], &case.up_bias),
-            Input::F32(1.0e-5),
-        ],
-        None,
-    );
-    let actual = actual.iter().map(|v| *v as f32).collect::<Vec<_>>();
-    close(
-        &actual,
-        &case.expected(),
-        1.0e-4,
-        "portable corrector_features",
-    );
-
-    let (rows, width) = (3usize, 7usize);
-    let input = values(rows * width, 6);
-    let bias = values(width, 7);
-    let residual = values(rows * width, 8);
-    for (form, with_residual) in [(0, true), (1, false), (2, false)] {
-        let residual_rows = usize::from(with_residual);
-        let actual = run(
-            &module,
-            "corrector_rows",
-            &[("Y", DType::F32)],
-            vec![
-                floats(DType::F32, &[rows, width], &input),
-                floats(DType::F32, &[width], &bias),
-                floats(
-                    DType::F32,
-                    &[residual_rows, rows, width],
-                    if with_residual { &residual } else { &[] },
-                ),
-                Input::I32(form),
-                Input::F32(1.0e-4),
-            ],
-            None,
-        );
-        let actual = actual.iter().map(|v| *v as f32).collect::<Vec<_>>();
-        let expected = rows_model(
-            rows,
-            width,
-            &input,
-            &bias,
-            with_residual.then_some(&residual[..]),
-            form,
-            1.0e-4,
-        );
-        close(
-            &actual,
-            &expected,
-            1.0e-5,
-            &format!("portable corrector_rows form {form}"),
-        );
-    }
-
-    let (blocks, nodes, heads, head_width) = (2usize, 3usize, 2usize, 4usize);
-    let joined = 3 * heads * head_width;
-    let qkv = values(blocks * nodes * joined, 9);
-    let input_bias = values(joined, 10);
-    let bias = values(heads * nodes * nodes, 11);
-    let actual = run(
-        &module,
-        "corrector_attention",
-        &[("A", DType::F32)],
-        vec![
-            floats(DType::F32, &[blocks, nodes, 3, heads, head_width], &qkv),
-            floats(DType::F32, &[3, heads, head_width], &input_bias),
-            floats(DType::F32, &[heads, nodes, nodes], &bias),
-        ],
-        None,
-    );
-    let actual = actual.iter().map(|v| *v as f32).collect::<Vec<_>>();
-    let expected = attention_model(blocks, nodes, heads, head_width, &qkv, &input_bias, &bias);
-    close(&actual, &expected, 1.0e-5, "portable corrector_attention");
-
-    let case = Path::new(2, 3, 4, 8, 2);
-    let mut selection = vec![-1i32; case.steps * case.slots * 2];
-    let actual = run(
-        &module,
-        "corrector_path",
-        &[],
-        vec![
-            ints(&[2, 3, 4, 2], &case.candidates()),
-            floats(DType::F32, &[2, 3, 4, 8], &case.incoming),
-            floats(DType::F32, &[2, 3, 4, 8], &case.outgoing),
-            floats(DType::F32, &[2, 8], &case.anchor),
-            ints(&[case.steps, case.slots, 2], &selection),
-        ],
-        Some(4),
-    );
-    selection = actual.iter().map(|v| *v as i32).collect();
-    assert_eq!(selection, case.expected(), "portable corrector_path");
-}
-
-// ---------------------------------------------------------------------------
-// Natives.
-
-fn features_match(device: &Device, case: &Features) {
-    let charges = seismic::Charges::tally(device);
-    let entry = corrector_features::native_entry_with(corrector_features::Elements { A: Element::bf16() });
-    let implementation = entry
-        .offered(device)
-        .unwrap()
-        .expect("corrector_features has a native implementation at its elements");
-    let kernel = entry
-        .prepare(
-            device,
-            &specialization(
-                &implementation.statics,
-                |fixed| implementation.default_specialization(fixed).unwrap(),
-                &[
-                    ("M", case.rows as u64),
-                    ("V", case.vocabulary as u64),
-                    ("K", case.top_k as u64),
-                    ("H", case.width as u64),
-                ],
-            ),
-        )
+fn features_match(device: &Device, case: &Features, a: Element) {
+    let kernel = device
+        .prepare_kernel::<corrector_features::Entry>(&corrector_features::Spec {
+            a,
+            precision: PrecisionContract::Exact,
+        })
         .unwrap();
-    let result = kernel
-        .call(&charges, corrector_features::Args {
+    let mut result = output(device, a, &[case.rows * case.top_k, case.width]);
+    kernel
+        .dispatch_in_place(&corrector_features::Args {
             logits: &f32_tensor(device, &[case.rows, case.vocabulary], &case.logits),
             unary: &f32_tensor(device, &[case.rows, case.top_k], &case.unary),
             norm_weight: &f32_tensor(device, &[5], &case.norm_weight),
             norm_bias: &f32_tensor(device, &[5], &case.norm_bias),
             up_weight: &f32_tensor(device, &[case.width, 5], &case.up_weight),
             up_bias: &f32_tensor(device, &[case.width], &case.up_bias),
-            epsilon: 1.0e-5,
+            eps: 1.0e-5,
+            out: &mut result,
         })
-        .unwrap()
-        .value;
-    let expected = case
-        .expected()
-        .into_iter()
-        .map(bf16_round)
-        .collect::<Vec<_>>();
-    close(
-        &bf16_values(&result.read_to_host().unwrap()),
-        &expected,
-        1.0e-2,
+        .unwrap();
+    check_activation(
+        &result,
+        case.expected(),
+        a,
+        1.0e-4,
         &format!("{:?} corrector_features", device.backend()),
     );
 }
 
-fn rows_match(device: &Device) {
-    let charges = seismic::Charges::tally(device);
-    let (rows, width) = (5usize, 1030usize);
-    let input = values(rows * width, 12);
-    let bias = values(width, 13);
-    let residual = values(rows * width, 14);
-    for (form, with_residual, output) in [
-        (0, true, Element::f32()),
-        (0, false, Element::bf16()),
-        (1, false, Element::bf16()),
-        (2, false, Element::f32()),
+fn rows_match(device: &Device, rows: usize, width: usize, seed: u32) {
+    use CorrectorRowForm::*;
+    let input = values(rows * width, seed);
+    let bias = values(width, seed + 1);
+    let residual = values(rows * width, seed + 2);
+    for (form, with_residual, y) in [
+        (BiasResidual, true, Element::f32()),
+        (BiasResidual, false, Element::bf16()),
+        (Silu, false, Element::bf16()),
+        (Silu, false, Element::f32()),
+        (UnitNorm, false, Element::f32()),
     ] {
-        let residual_rows = usize::from(with_residual);
-        let entry = corrector_rows::native_entry_with(corrector_rows::Elements { Y: output });
-        let implementation = entry
-            .offered(device)
-            .unwrap()
-            .expect("corrector_rows has a native implementation at its elements");
-        let kernel = entry
-            .prepare(
-                device,
-                &specialization(
-                    &implementation.statics,
-                    |fixed| implementation.default_specialization(fixed).unwrap(),
-                    &[
-                        ("M", rows as u64),
-                        ("N", width as u64),
-                        ("R", residual_rows as u64),
-                    ],
-                ),
-            )
+        let kernel = device
+            .prepare_kernel::<corrector_rows::Entry>(&corrector_rows::Spec {
+                form,
+                has_residual: with_residual,
+                y,
+                precision: PrecisionContract::Exact,
+            })
             .unwrap();
-        let result = kernel
-            .call(&charges, corrector_rows::Args {
+        let optional = with_residual.then(|| f32_tensor(device, &[rows, width], &residual));
+        let mut result = output(device, y, &[rows, width]);
+        kernel
+            .dispatch_in_place(&corrector_rows::Args {
                 values: &f32_tensor(device, &[rows, width], &input),
                 bias: &f32_tensor(device, &[width], &bias),
-                residual: &f32_tensor(
-                    device,
-                    &[residual_rows, rows, width],
-                    if with_residual { &residual } else { &[] },
-                ),
-                form,
-                epsilon: 1.0e-4,
+                residual: optional.as_ref(),
+                eps: 1.0e-4,
+                out: &mut result,
             })
-            .unwrap()
-            .value;
+            .unwrap();
         let expected = rows_model(
             rows,
             width,
@@ -730,32 +487,17 @@ fn rows_match(device: &Device) {
             form,
             1.0e-4,
         );
-        let what = format!(
-            "{:?} corrector_rows form {form} {}",
-            device.backend(),
-            output.name()
+        check_activation(
+            &result,
+            expected,
+            y,
+            1.0e-5,
+            &format!("{:?} corrector_rows {form:?}", device.backend()),
         );
-        if output == Element::f32() {
-            close(
-                &f32_values(&result.read_to_host().unwrap()),
-                &expected,
-                1.0e-5,
-                &what,
-            );
-        } else {
-            let expected = expected.into_iter().map(bf16_round).collect::<Vec<_>>();
-            close(
-                &bf16_values(&result.read_to_host().unwrap()),
-                &expected,
-                1.0e-2,
-                &what,
-            );
-        }
     }
 }
 
 fn nodes_match(device: &Device) {
-    let charges = seismic::Charges::tally(device);
     let (slots, rows, top_k, width) = (2usize, 3usize, 4usize, 70usize);
     let nodes = slots * rows * top_k;
     let token = values(nodes * width, 15);
@@ -766,35 +508,20 @@ fn nodes_match(device: &Device) {
     let feature_bias = values(width, 20);
     let slot = values(rows * width, 21);
     let rank = values(top_k * width, 22);
-    let implementation = corrector_nodes::native_implementation(device)
-        .unwrap()
-        .expect("corrector_nodes has a native implementation on every device");
     for with_token_bias in [true, false] {
-        let token_rows = usize::from(with_token_bias);
-        let kernel = declared::prepared(
-            device,
-            &corrector_nodes::native_entry(),
-            &specialization(
-                &implementation.statics,
-                |fixed| implementation.default_specialization(fixed).unwrap(),
-                &[
-                    ("S", slots as u64),
-                    ("J", rows as u64),
-                    ("K", top_k as u64),
-                    ("H", width as u64),
-                    ("TB", token_rows as u64),
-                ],
-            ),
-        )
-        .unwrap();
-        let result = kernel
-            .call(&charges, corrector_nodes::Args {
+        let kernel = device
+            .prepare_kernel::<corrector_nodes::Entry>(&corrector_nodes::Spec {
+                has_token_bias: with_token_bias,
+                precision: PrecisionContract::Exact,
+            })
+            .unwrap();
+        let optional = with_token_bias.then(|| f32_tensor(device, &[width], &token_bias));
+        let mut result = output(device, Element::f32(), &[slots, rows, top_k, width]);
+        kernel
+            .dispatch_in_place(&corrector_nodes::Args {
                 token: &f32_tensor(device, &[slots, rows, top_k, width], &token),
-                token_bias: &f32_tensor(
-                    device,
-                    &[token_rows, width],
-                    if with_token_bias { &token_bias } else { &[] },
-                ),
+                token_bias: optional.as_ref(),
+                out: &mut result,
                 pass: &f32_tensor(device, &[slots, rows, width], &pass),
                 pass_bias: &f32_tensor(device, &[width], &pass_bias),
                 feature: &f32_tensor(device, &[slots, rows, top_k, width], &feature),
@@ -802,8 +529,7 @@ fn nodes_match(device: &Device) {
                 slot: &f32_tensor(device, &[rows, width], &slot),
                 rank: &f32_tensor(device, &[top_k, width], &rank),
             })
-            .unwrap()
-            .value;
+            .unwrap();
         let mut expected = vec![0.0f32; nodes * width];
         for s in 0..slots {
             for j in 0..rows {
@@ -826,59 +552,60 @@ fn nodes_match(device: &Device) {
             &f32_values(&result.read_to_host().unwrap()),
             &expected,
             1.0e-5,
-            &format!("{:?} corrector_nodes TB={token_rows}", device.backend()),
+            &format!(
+                "{:?} corrector_nodes token_bias={with_token_bias}",
+                device.backend()
+            ),
         );
     }
 }
 
-fn attention_matches(device: &Device, blocks: usize, nodes: usize, heads: usize, width: usize) {
-    let charges = seismic::Charges::tally(device);
+fn attention_matches(
+    device: &Device,
+    blocks: usize,
+    nodes: usize,
+    heads: usize,
+    width: usize,
+    a: Element,
+) {
     let joined = 3 * heads * width;
-    let qkv = values(blocks * nodes * joined, 23)
-        .into_iter()
-        .map(|value| value / 2.0)
-        .collect::<Vec<_>>();
-    let input_bias = values(joined, 24)
-        .into_iter()
-        .map(|value| value / 4.0)
-        .collect::<Vec<_>>();
-    let bias = values(heads * nodes * nodes, 25);
-    let entry = corrector_attention::native_entry_with(corrector_attention::Elements { A: Element::bf16() });
-    let implementation = entry
-        .offered(device)
-        .unwrap()
-        .expect("corrector_attention has a native implementation at its elements");
-    let kernel = entry
-        .prepare(
-            device,
-            &specialization(
-                &implementation.statics,
-                |fixed| implementation.default_specialization(fixed).unwrap(),
-                &[
-                    ("S", blocks as u64),
-                    ("N", nodes as u64),
-                    ("NH", heads as u64),
-                    ("W", width as u64),
-                ],
-            ),
+    let (qkv, input_bias, bias) = if a == Element::f32() {
+        (
+            values(blocks * nodes * joined, 9),
+            values(joined, 10),
+            values(heads * nodes * nodes, 11),
         )
+    } else {
+        (
+            values(blocks * nodes * joined, 23)
+                .into_iter()
+                .map(|v| v / 2.)
+                .collect(),
+            values(joined, 24).into_iter().map(|v| v / 4.).collect(),
+            values(heads * nodes * nodes, 25),
+        )
+    };
+    let kernel = device
+        .prepare_kernel::<corrector_attention::Entry>(&corrector_attention::Spec {
+            a,
+            precision: PrecisionContract::Exact,
+        })
         .unwrap();
-    let result = kernel
-        .call(&charges, corrector_attention::Args {
+    let mut result = output(device, a, &[blocks, nodes, heads, width]);
+    kernel
+        .dispatch_in_place(&corrector_attention::Args {
             qkv: &f32_tensor(device, &[blocks, nodes, 3, heads, width], &qkv),
             input_bias: &f32_tensor(device, &[3, heads, width], &input_bias),
             bias: &f32_tensor(device, &[heads, nodes, nodes], &bias),
+            out: &mut result,
         })
-        .unwrap()
-        .value;
-    let expected = attention_model(blocks, nodes, heads, width, &qkv, &input_bias, &bias)
-        .into_iter()
-        .map(bf16_round)
-        .collect::<Vec<_>>();
-    close(
-        &bf16_values(&result.read_to_host().unwrap()),
-        &expected,
-        1.0e-2,
+        .unwrap();
+    let expected = attention_model(blocks, nodes, heads, width, &qkv, &input_bias, &bias);
+    check_activation(
+        &result,
+        expected,
+        a,
+        1.0e-5,
         &format!(
             "{:?} corrector_attention N={nodes} W={width}",
             device.backend()
@@ -887,7 +614,6 @@ fn attention_matches(device: &Device, blocks: usize, nodes: usize, heads: usize,
 }
 
 fn factors_match(device: &Device) {
-    let charges = seismic::Charges::tally(device);
     let (blocks, nodes, width) = (2usize, 5usize, 90usize);
     let x = values(blocks * nodes * width, 26)
         .into_iter()
@@ -897,27 +623,17 @@ fn factors_match(device: &Device) {
         .into_iter()
         .map(bf16_round)
         .collect::<Vec<_>>();
-    let entry = corrector_factors::native_entry_with(corrector_factors::Elements { A: Element::bf16() });
-    let implementation = entry
-        .offered(device)
-        .unwrap()
-        .expect("corrector_factors has a native implementation at its elements");
-    let kernel = entry
-        .prepare(
-            device,
-            &specialization(
-                &implementation.statics,
-                |fixed| implementation.default_specialization(fixed).unwrap(),
-                &[
-                    ("S", blocks as u64),
-                    ("N", nodes as u64),
-                    ("H", width as u64),
-                ],
-            ),
-        )
+    let a = Element::bf16();
+    let kernel = device
+        .prepare_kernel::<corrector_factors::Entry>(&corrector_factors::Spec {
+            a,
+            precision: PrecisionContract::Exact,
+        })
         .unwrap();
-    let result = kernel
-        .call(&charges, corrector_factors::Args {
+    let mut result = output(device, a, &[blocks, nodes, 3, width]);
+    kernel
+        .dispatch_in_place(&corrector_factors::Args {
+            out: &mut result,
             nodes: &tensor(
                 device,
                 Element::bf16(),
@@ -931,8 +647,7 @@ fn factors_match(device: &Device) {
                 &bf16_bytes(&anchor),
             ),
         })
-        .unwrap()
-        .value;
+        .unwrap();
     let mut expected = Vec::new();
     for block in 0..blocks {
         for node in 0..nodes {
@@ -951,57 +666,47 @@ fn factors_match(device: &Device) {
     );
 }
 
-fn path_matches(device: &Device, case: &Path) {
-    let charges = seismic::Charges::tally(device);
-    let implementation = corrector_path::native_implementation(device)
-        .unwrap()
-        .expect("corrector_path has a native implementation on every device");
-    let kernel = declared::prepared(
-        device,
-        &corrector_path::native_entry(),
-        &specialization(
-            &implementation.statics,
-            |fixed| implementation.default_specialization(fixed).unwrap(),
-            &[
-                ("S", case.slots as u64),
-                ("J", case.rows as u64),
-                ("K", case.top_k as u64),
-                ("F", case.factor as u64),
-                ("P", case.steps as u64),
-            ],
-        ),
-    )
-    .unwrap();
-    let mut selection = tensor(
-        device,
-        Element::i32(),
-        &[case.steps, case.slots, 2],
-        &i32_bytes(&vec![-1; case.steps * case.slots * 2]),
-    );
-    kernel
-        .call(&charges, corrector_path::Args {
-            candidates: &tensor(
-                device,
-                Element::i32(),
-                &[case.slots, case.rows, case.top_k, 2],
-                &i32_bytes(&case.candidates()),
-            ),
-            incoming: &f32_tensor(
-                device,
-                &[case.slots, case.rows, case.top_k, case.factor],
-                &case.incoming,
-            ),
-            outgoing: &f32_tensor(
-                device,
-                &[case.slots, case.rows, case.top_k, case.factor],
-                &case.outgoing,
-            ),
-            anchor: &f32_tensor(device, &[case.slots, case.factor], &case.anchor),
-            selection: &mut selection,
+fn walk(device: &Device, case: &Path) -> Vec<i32> {
+    const V: u64 = 131072;
+    let kernel = device
+        .prepare_kernel::<corrector_path::Entry>(&corrector_path::Spec {
+            precision: PrecisionContract::Exact,
         })
         .unwrap();
+    let candidates = tensor(
+        device,
+        Element::u32(),
+        &[case.slots, case.rows, case.top_k],
+        &i32_bytes(&case.tokens),
+    );
+    let ids: Vec<_> = case.tokens.iter().map(|&id| id as u32).collect();
+    let cert = certify_host_indices_u32(&candidates, &ids, V, Some(u64::from(u32::MAX))).unwrap();
+    let mut selection = tensor(
+        device,
+        Element::u32(),
+        &[case.steps, case.slots],
+        &i32_bytes(&vec![17; case.steps * case.slots]),
+    );
+    let shape = [case.slots, case.rows, case.top_k, case.factor];
+    kernel
+        .dispatch_with_dims(
+            &corrector_path::Args {
+                candidates: CertifiedTensor::certified(&candidates, cert),
+                incoming: &f32_tensor(device, &shape, &case.incoming),
+                outgoing: &f32_tensor(device, &shape, &case.outgoing),
+                anchor: &f32_tensor(device, &[case.slots, case.factor], &case.anchor),
+                selection: &mut selection,
+            },
+            &Default::default(),
+            &[("V", V)],
+        )
+        .unwrap();
+    i32_values(&selection.read_to_host().unwrap())
+}
+
+fn path_matches(device: &Device, case: &Path) {
     assert_eq!(
-        i32_values(&selection.read_to_host().unwrap()),
+        walk(device, case),
         case.expected(),
         "{:?} corrector_path P={}",
         device.backend(),
@@ -1009,16 +714,54 @@ fn path_matches(device: &Device, case: &Path) {
     );
 }
 
+fn rank_and_missing_candidates(device: &Device) {
+    // The first winner's token 9137 is far outside the two-rank lattice.
+    // Its outgoing edge is negative, so the second winner has rank zero.
+    let mut case = Path {
+        slots: 1,
+        rows: 3,
+        top_k: 2,
+        factor: 1,
+        steps: 3,
+        tokens: vec![520, 9137, 88, 93, 712, 19],
+        incoming: vec![0., 1., -1., 1., 1., 1.],
+        outgoing: vec![1., -1., 1., -1., 0., 0.],
+        anchor: vec![1.],
+    };
+    assert_eq!(
+        walk(device, &case),
+        [9137, 88, 712],
+        "carry the winning rank and break ties by lowest rank"
+    );
+    case.tokens[2] = -1;
+    assert_eq!(
+        walk(device, &case),
+        [9137, 93, 712],
+        "an absent candidate never wins"
+    );
+    case.tokens[3] = -1;
+    assert_eq!(
+        walk(device, &case),
+        [9137, -1, -1],
+        "the first empty row disconnects the remaining path"
+    );
+}
+
 fn entries_match_on(device: &Device) {
+    features_match(device, &Features::new(2, 40, 4, 6), Element::f32());
+    rows_match(device, 3, 7, 6);
+    attention_matches(device, 2, 3, 2, 4, Element::f32());
+    path_matches(device, &Path::new(2, 3, 4, 8, 2));
+    rank_and_missing_candidates(device);
     // A full-vocabulary row (Nemotron's 131072) and a small one.
-    features_match(device, &Features::new(3, 1000, 8, 64));
-    features_match(device, &Features::new(2, 131072, 8, 1024));
-    rows_match(device);
+    features_match(device, &Features::new(3, 1000, 8, 64), Element::bf16());
+    features_match(device, &Features::new(2, 131072, 8, 1024), Element::bf16());
+    rows_match(device, 5, 1030, 12);
     nodes_match(device);
-    attention_matches(device, 2, 12, 3, 32);
+    attention_matches(device, 2, 12, 3, 32, Element::bf16());
     // The Nemotron 3.5 correctors' geometry: 7 slots of 8 candidates, 8 heads
     // of 128 columns.
-    attention_matches(device, 1, 56, 8, 128);
+    attention_matches(device, 1, 56, 8, 128, Element::bf16());
     factors_match(device);
     for steps in [1, 3, 7] {
         path_matches(device, &Path::new(3, 7, 8, 1024, steps));
@@ -1034,7 +777,9 @@ fn corrector_entries_match_the_host_model_on_cpu() {
 
 #[test]
 fn corrector_entries_match_the_host_model_on_accelerators() {
-    for device in seismic_native_tests::devices(&[BackendName::Metal, BackendName::Cuda, BackendName::Vulkan]) {
+    for device in
+        seismic_native_tests::devices(&[BackendName::Metal, BackendName::Cuda, BackendName::Vulkan])
+    {
         entries_match_on(&device);
     }
 }

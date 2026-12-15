@@ -1,6 +1,5 @@
-mod declared;
-use magnitude_kernels::{constants, import_dense, repack_weight, routed_round, routed_step, SlotTable};
-
+use magnitude_kernels::entries::{import_dense, repack_weight};
+use seismic::kernel::KernelEntry;
 mod e4m3;
 
 fn dense_bytes(name: &str, values: &[f32]) -> Vec<u8> {
@@ -28,7 +27,11 @@ fn conversions() -> Vec<(seismic::Element, seismic::OperandRecipe)> {
         .flat_map(|source| {
             seismic::OperandRecipe::ALL
                 .into_iter()
-                .filter(move |operands| source.converted(seismic::Layout::Packet, *operands).is_some())
+                .filter(move |operands| {
+                    source
+                        .converted(seismic::Layout::Packet, *operands)
+                        .is_some()
+                })
                 .map(move |operands| (source, operands))
         })
         .collect()
@@ -50,7 +53,12 @@ fn reference_vectors(encoding: magnitude_ggml::Encoding) -> (Vec<u8>, Vec<f32>) 
         .chunks_exact(4)
         .map(|value| f32::from_le_bytes(value.try_into().unwrap()))
         .collect::<Vec<_>>();
-    assert_eq!(values.len() as u64, blocks * encoding.block_elements(), "{}", path.display());
+    assert_eq!(
+        values.len() as u64,
+        blocks * encoding.block_elements(),
+        "{}",
+        path.display()
+    );
     (file[4..4 + bytes].to_vec(), values)
 }
 
@@ -63,7 +71,9 @@ fn e8m0_scales() -> Vec<(Vec<u8>, f32)> {
         0 => f32::from_bits(0x0040_0000),
         scale => f32::from_bits(u32::from(scale) << 23),
     };
-    [0u8, 1, 100, 120, 127, 140, 254, 255].map(|scale| (vec![scale], e8m0(scale))).to_vec()
+    [0u8, 1, 100, 120, 127, 140, 254, 255]
+        .map(|scale| (vec![scale], e8m0(scale)))
+        .to_vec()
 }
 
 /// F32 scales across the range the importer admits (`f32_scale`: zero, ±0,
@@ -71,9 +81,20 @@ fn e8m0_scales() -> Vec<(Vec<u8>, f32)> {
 /// largest products overflow), each its bytes and itself.
 fn f32_scales() -> Vec<(Vec<u8>, f32)> {
     let least = f32::from_bits(10 << 23);
-    [0.0f32, -0.0, least, -least, 2.232_142_9e-3, 0.1, -0.333_333_34, 1.000_000_1, 1234.567, 3.0e38]
-        .map(|scale| (scale.to_le_bytes().to_vec(), scale))
-        .to_vec()
+    [
+        0.0f32,
+        -0.0,
+        least,
+        -least,
+        2.232_142_9e-3,
+        0.1,
+        -0.333_333_34,
+        1.000_000_1,
+        1234.567,
+        3.0e38,
+    ]
+    .map(|scale| (scale.to_le_bytes().to_vec(), scale))
+    .to_vec()
 }
 
 /// Every E4M3 code under each scale of `grid`'s kind (`e8m0_scales`,
@@ -99,7 +120,11 @@ fn grid_vectors(grid: seismic::Grid) -> (Vec<u8>, [u64; 2], Vec<f32>) {
             scale_bytes.extend_from_slice(bytes);
         }
     }
-    ([codes, scale_bytes].concat(), [scales.len() as u64 * tile_rows, COLUMNS], values)
+    (
+        [codes, scale_bytes].concat(),
+        [scales.len() as u64 * tile_rows, COLUMNS],
+        values,
+    )
 }
 
 /// Every GGUF source the registry converts from imports, in every layout and
@@ -114,11 +139,14 @@ fn every_gguf_source_imports_as_the_reference_dequantizes() {
     for (source, operands) in conversions() {
         let width = source.logical_group().unwrap().max(128);
         let encoding = |scales| {
-            magnitude_ggml::Encoding::ALL
-                .into_iter()
-                .find(|encoding| seismic::Element::gguf_source(*encoding, scales, width) == Some(source))
+            magnitude_ggml::Encoding::ALL.into_iter().find(|encoding| {
+                seismic::Element::gguf_source(*encoding, scales, width) == Some(source)
+            })
         };
-        let scales = GgufScales::ALL.into_iter().filter(|scales| encoding(*scales).is_some()).collect::<Vec<_>>();
+        let scales = GgufScales::ALL
+            .into_iter()
+            .filter(|scales| encoding(*scales).is_some())
+            .collect::<Vec<_>>();
         let (bytes, shape, reference) = match scales[..] {
             [GgufScales::Own] => {
                 let (bytes, reference) = reference_vectors(encoding(GgufScales::Own).unwrap());
@@ -128,14 +156,26 @@ fn every_gguf_source_imports_as_the_reference_dequantizes() {
             [GgufScales::Grid(grid)] => grid_vectors(grid),
             _ => panic!("{} is no one encoding's source", source.name()),
         };
-        let bits = |value: f32| if value.is_nan() { f32::NAN.to_bits() } else { value.to_bits() };
+        let bits = |value: f32| {
+            if value.is_nan() {
+                f32::NAN.to_bits()
+            } else {
+                value.to_bits()
+            }
+        };
         for layout in seismic::Layout::ALL {
             let element = source.converted(layout, operands).unwrap();
             let stored = element.repack_host(source, &shape, &bytes).unwrap();
             let values = element.decode_host(&shape, &stored).unwrap();
             assert_eq!(
-                values.iter().map(|value| bits(*value as f32)).collect::<Vec<_>>(),
-                reference.iter().map(|value| bits(*value)).collect::<Vec<_>>(),
+                values
+                    .iter()
+                    .map(|value| bits(*value as f32))
+                    .collect::<Vec<_>>(),
+                reference
+                    .iter()
+                    .map(|value| bits(*value))
+                    .collect::<Vec<_>>(),
                 "{} -> {}",
                 source.name(),
                 element.name()
@@ -166,7 +206,8 @@ fn real_gguf_tensors_import_as_the_reference_dequantizes() {
             .into_iter()
             .find(|encoding| encoding.ggml_name() == *type_name)
             .unwrap_or_else(|| panic!("type `{type_name}`"));
-        let source = seismic::Element::gguf_source(encoding, seismic::GgufScales::Own, shape[1]).unwrap();
+        let source =
+            seismic::Element::gguf_source(encoding, seismic::GgufScales::Own, shape[1]).unwrap();
         for layout in seismic::Layout::ALL {
             let element = source
                 .converted(layout, seismic::OperandRecipe::Rounded)
@@ -231,11 +272,12 @@ fn k_quant_six_bit_locals_decode_as_gguf_defines_them() {
 
 #[test]
 fn generated_surface_is_one_dense_import_and_one_exact_repack() {
-    let _ = import_dense::for_device_with;
-    let _ = import_dense::native_for_device_with;
-    let _ = repack_weight::for_device_with;
-    let _ = repack_weight::native_for_device_with;
-    let source = include_str!("../kernels/import.seismic");
+    assert_eq!(import_dense::Entry::ENTRY_NAME, "import_dense");
+    assert_eq!(repack_weight::Entry::ENTRY_NAME, "repack_weight");
+    let source = import_dense::Entry::SOURCE_MODULE;
+    assert_eq!(source, repack_weight::Entry::SOURCE_MODULE);
+    assert_eq!(source.matches("fn import_dense<").count(), 1);
+    assert_eq!(source.matches("exact fn repack_weight<").count(), 1);
     assert!(!source.contains("copy_to_f32"));
     assert!(!source.contains("NegativeExp"));
 }
@@ -254,12 +296,11 @@ fn metal_dense_import_matches_host_for_all_nine_pairs() {
     }
 }
 
-/// A record port whose records lie in a graph's workspace (an import's
-/// result read by the next node) binds through the slot's workspace record
-/// table: f32 -> f16 -> f32 over 3 matrices of 7 rows returns the source.
+/// A three-matrix batch must pass the intermediate in its original record
+/// order through both conversions. Negative zero must survive the round trip.
 #[cfg(target_os = "macos")]
 #[test]
-fn metal_record_ports_bind_graph_workspace_records() {
+fn metal_batch_preserves_intermediate_records() {
     let Some(device) = device(seismic::BackendName::Metal) else {
         return;
     };
@@ -268,41 +309,41 @@ fn metal_record_ports_bind_graph_workspace_records() {
     let extents = [3, 7, values.len() as u64];
     let bytes = dense_bytes("f32", &values).repeat(21);
     let [f32, f16] = ["f32", "f16"].map(|name| seismic::Element::named(name).unwrap());
-    let import = |source, destination| {
-        declared::prepared(
-            &device,
-            &import_dense::native_entry_with(import_dense::Elements { E: source, U: destination }),
-            &seismic::NativeSpecialization::new(),
-        )
-        .unwrap()
+    let import = |e, u| {
+        device
+            .prepare_kernel::<import_dense::Entry>(&import_dense::Spec {
+                e,
+                u,
+                precision: Default::default(),
+            })
+            .unwrap()
     };
     let (narrow, widen) = (import(f32, f16), import(f16, f32));
-    let mut graph = device.native_graph();
-    let source_port = graph.port(f32, &extents).unwrap();
-    let result_port = graph.port(f32, &extents).unwrap();
-    let narrowed = graph
-        .enqueue(&narrow, import_dense::WorkflowArgs { source: source_port.tensor().into() })
-        .unwrap()
-        .value;
-    let widened = graph
-        .enqueue(&widen, import_dense::WorkflowArgs { source: (&narrowed).into() })
-        .unwrap()
-        .value;
-    graph.store(&widened, &result_port).unwrap();
-    let plan = graph.seal().unwrap();
     let source = seismic::Tensor::from_host(&charges, f32, &extents, &bytes).unwrap();
-    let result = seismic::Tensor::from_host(&charges, f32, &extents, &vec![0; bytes.len()]).unwrap();
-    let mut bindings = plan.bindings();
-    bindings.set(&charges, &source_port, &source).unwrap();
-    bindings.set(&charges, &result_port, &result).unwrap();
-    let (_, completion) = plan
-        .new_slot(&charges)
-        .unwrap()
-        .attach(bindings, plan.new_outputs(&charges).unwrap())
-        .unwrap()
-        .submit()
+    let mut workspace = seismic::Tensor::zeros(&charges, f16, &extents).unwrap();
+    let mut result = seismic::Tensor::zeros(&charges, f32, &extents).unwrap();
+    let mut batch = device.batch();
+    batch
+        .enqueue(
+            &narrow,
+            &import_dense::Args {
+                source: &source,
+                destination: &mut workspace,
+            },
+            &Default::default(),
+        )
         .unwrap();
-    completion.wait().unwrap();
+    batch
+        .enqueue(
+            &widen,
+            &import_dense::Args {
+                source: &workspace,
+                destination: &mut result,
+            },
+            &Default::default(),
+        )
+        .unwrap();
+    batch.submit_with_charges(&charges).unwrap().wait().unwrap();
     assert_eq!(result.read_to_host().unwrap(), bytes);
 }
 
@@ -350,10 +391,7 @@ fn metal_repack_timing() {
     let Some(device) = device(seismic::BackendName::Metal) else {
         return;
     };
-    repack_timing(
-        &device,
-        &[seismic::Layout::Packet, seismic::Layout::Rows32],
-    );
+    repack_timing(&device, &[seismic::Layout::Packet, seismic::Layout::Rows32]);
 }
 
 /// The Vulkan repack's time and source read rate over a 4096 x 4096 tensor
@@ -397,31 +435,32 @@ fn repack_timing(device: &seismic::Device, layouts: &[seismic::Layout]) {
                 .unwrap();
         for &layout in layouts {
             let destination = source_element.converted(layout, operands).unwrap();
-            let kernel = declared::prepared(
-                device,
-                &repack_weight::native_entry_with(repack_weight::Elements {
-                    E: source_element,
-                    U: destination,
-                }),
-                &seismic::NativeSpecialization::new(),
-            )
-            .unwrap();
+            let kernel = device
+                .prepare_kernel::<repack_weight::Entry>(&repack_weight::Spec {
+                    e: source_element,
+                    u: destination,
+                    precision: Default::default(),
+                })
+                .unwrap();
             let mut result = seismic::Tensor::zeros(&charges, destination, &shape).unwrap();
             const CALLS: u32 = 20;
             let best = (0..12)
                 .map(|_| {
-                    let mut batch = seismic::NativeTensorBatch::new(&charges);
+                    let mut batch = device.batch();
                     for _ in 0..CALLS {
                         batch
-                            .push(
+                            .enqueue(
                                 &kernel,
-                                repack_weight::Args { source: &source },
-                                repack_weight::OutputArgs { value: &mut result },
+                                &repack_weight::Args {
+                                    source: &source,
+                                    destination: &mut result,
+                                },
+                                &Default::default(),
                             )
                             .unwrap();
                     }
                     let started = std::time::Instant::now();
-                    batch.submit().unwrap().wait().unwrap();
+                    batch.submit_with_charges(&charges).unwrap().wait().unwrap();
                     started.elapsed() / CALLS
                 })
                 .skip(1)
@@ -484,21 +523,29 @@ fn cuda_repack_into_mma16_matches_the_host_at_a_real_shape() {
         let length = source_element.canonical_byte_len(&shape).unwrap();
         let bytes = source_bytes(length, 11);
         let source = seismic::Tensor::from_host(&charges, source_element, &shape, &bytes).unwrap();
-        let label = format!("{} -> {} over {shape:?}", source_element.name(), destination.name());
-        let native = declared::prepared(
-            &device,
-            &repack_weight::native_entry_with(repack_weight::Elements {
-                E: source_element,
-                U: destination,
-            }),
-            &seismic::NativeSpecialization::new(),
-        )
-        .unwrap()
-        .call(&charges, repack_weight::Args { source: &source })
-        .unwrap_or_else(|error| panic!("{label}: {error:?}"))
-        .value;
+        let label = format!(
+            "{} -> {} over {shape:?}",
+            source_element.name(),
+            destination.name()
+        );
+        let mut native = seismic::Tensor::zeros(&charges, destination, &shape).unwrap();
+        device
+            .prepare_kernel::<repack_weight::Entry>(&repack_weight::Spec {
+                e: source_element,
+                u: destination,
+                precision: Default::default(),
+            })
+            .unwrap()
+            .dispatch_in_place(&repack_weight::Args {
+                source: &source,
+                destination: &mut native,
+            })
+            .unwrap();
         assert!(
-            native.read_to_host().unwrap() == destination.repack_host(source_element, &shape, &bytes).unwrap(),
+            native.read_to_host().unwrap()
+                == destination
+                    .repack_host(source_element, &shape, &bytes)
+                    .unwrap(),
             "{label}"
         );
         println!("{label}: exact");
@@ -533,7 +580,7 @@ fn vulkan_repack_matches_the_registered_conversion_for_every_format() {
     }
 }
 
-/// A planar source's streamed conversion (`routed_round`, its window holding
+/// A planar source's streamed conversion (streamed repacking, its window holding
 /// the codes and the scales of their tiles) at GLM-5.3-Flash's real expert
 /// extents, up/gate and down, equals the registry's host conversion byte for
 /// byte: the planar windows' tile grids at a width of many windows, which the
@@ -541,17 +588,36 @@ fn vulkan_repack_matches_the_registered_conversion_for_every_format() {
 fn planar_streamed_conversion_matches_the_host_at_real_extents(device: &seismic::Device) {
     let charges = seismic::Charges::tally(device);
     let resident = device.backend().resident_layout();
-    for (source_element, operands) in conversions().into_iter().filter(|(element, _)| element.is_planar()) {
+    for (source_element, operands) in conversions()
+        .into_iter()
+        .filter(|(element, _)| element.is_planar())
+    {
         let destination = source_element.converted(resident, operands).unwrap();
         if has_records(destination) {
             continue;
         }
-        for shape in [[1, 16, 256], [1, 16, 6144], [1, 48, 6144], [2, 2048, 6144], [2, 6144, 2048]] {
-            let bytes = source_bytes(source_element.canonical_byte_len(&shape).unwrap(), shape[1] as u32);
-            let source = seismic::Tensor::from_host(&charges, source_element, &shape, &bytes).unwrap();
-            let label = format!("{} -> {} over {shape:?}", source_element.name(), destination.name());
+        for shape in [
+            [1, 16, 256],
+            [1, 16, 6144],
+            [1, 48, 6144],
+            [2, 2048, 6144],
+            [2, 6144, 2048],
+        ] {
+            let bytes = source_bytes(
+                source_element.canonical_byte_len(&shape).unwrap(),
+                shape[1] as u32,
+            );
+            let source =
+                seismic::Tensor::from_host(&charges, source_element, &shape, &bytes).unwrap();
+            let label = format!(
+                "{} -> {} over {shape:?}",
+                source_element.name(),
+                destination.name()
+            );
             let actual = streamed_conversion(device, &source, destination, &shape);
-            let expected = destination.repack_host(source_element, &shape, &bytes).unwrap();
+            let expected = destination
+                .repack_host(source_element, &shape, &bytes)
+                .unwrap();
             assert!(
                 actual == expected,
                 "{label}: streamed: {} of {} bytes differ, the first at {:?}",
@@ -584,28 +650,64 @@ fn vulkan_planar_streamed_conversion_matches_the_host_at_real_extents() {
     }
 }
 
-/// Regression check for Issue #355: `routed_round` on Vulkan must convert
+/// Regression check for Issue #355: streamed repacking on Vulkan must convert
 /// `Contract::Shared` host-staged conveyors identically to `Element::repack_host`
 /// across recycled pool ranges (host zeroing after GPU reads of non-zero bytes
 /// at the same pinned `Contract::Shared` block), in-place host overwrites,
 /// full `whole` tiles, and partial-row / sub-word tail shapes.
 #[test]
-fn vulkan_streamed_routed_round_matches_host_over_recycled_shared_conveyor() {
+fn vulkan_streamed_repack_matches_host_over_recycled_shared_conveyor() {
     let Some(device) = device(seismic::BackendName::Vulkan) else {
         return;
     };
     let charges = seismic::Charges::tally(&device);
     let _pin_shared = seismic::Tensor::shared(&charges, seismic::Element::i32(), &[16]).unwrap();
     let cases: &[(&str, &str, &[[u64; 3]])] = &[
-        ("gguf_nvfp4", "nvfp4g16@rows16", &[[1, 512, 2048], [1, 2048, 512], [1, 17, 192]]),
-        ("gguf_nvfp4", "nvfp4g16a4@rows16", &[[1, 512, 2048], [1, 2048, 512]]),
-        ("gguf_q2_0", "q2g64@rows16", &[[1, 512, 2048], [1, 2048, 512], [1, 17, 192]]),
-        ("gguf_q2_k", "q2k@rows16", &[[1, 256, 2048], [1, 2048, 512], [1, 17, 512]]),
-        ("gguf_iq2_s", "iq2s@rows16", &[[1, 512, 2048], [1, 2048, 512], [1, 17, 512]]),
-        ("gguf_iq3_xxs", "iq3xxs@rows16", &[[1, 512, 2048], [1, 2048, 512], [1, 17, 512]]),
-        ("gguf_iq1_s", "iq1s@rows16", &[[1, 512, 2048], [1, 2048, 512], [1, 17, 512]]),
-        ("gguf_iq1_m", "iq1m@rows16", &[[1, 512, 2048], [1, 2048, 512], [1, 17, 512]]),
-        ("gguf_q4_k", "q4k@rows16", &[[1, 256, 2048], [1, 2048, 512], [1, 17, 512]]),
+        (
+            "gguf_nvfp4",
+            "nvfp4g16@rows16",
+            &[[1, 512, 2048], [1, 2048, 512], [1, 17, 192]],
+        ),
+        (
+            "gguf_nvfp4",
+            "nvfp4g16a4@rows16",
+            &[[1, 512, 2048], [1, 2048, 512]],
+        ),
+        (
+            "gguf_q2_0",
+            "q2g64@rows16",
+            &[[1, 512, 2048], [1, 2048, 512], [1, 17, 192]],
+        ),
+        (
+            "gguf_q2_k",
+            "q2k@rows16",
+            &[[1, 256, 2048], [1, 2048, 512], [1, 17, 512]],
+        ),
+        (
+            "gguf_iq2_s",
+            "iq2s@rows16",
+            &[[1, 512, 2048], [1, 2048, 512], [1, 17, 512]],
+        ),
+        (
+            "gguf_iq3_xxs",
+            "iq3xxs@rows16",
+            &[[1, 512, 2048], [1, 2048, 512], [1, 17, 512]],
+        ),
+        (
+            "gguf_iq1_s",
+            "iq1s@rows16",
+            &[[1, 512, 2048], [1, 2048, 512], [1, 17, 512]],
+        ),
+        (
+            "gguf_iq1_m",
+            "iq1m@rows16",
+            &[[1, 512, 2048], [1, 2048, 512], [1, 17, 512]],
+        ),
+        (
+            "gguf_q4_k",
+            "q4k@rows16",
+            &[[1, 256, 2048], [1, 2048, 512], [1, 17, 512]],
+        ),
     ];
     for &(src_name, dst_name, shapes) in cases {
         let src_el = seismic::Element::named(src_name).unwrap();
@@ -619,7 +721,7 @@ fn vulkan_streamed_routed_round_matches_host_over_recycled_shared_conveyor() {
 
             // 1. Dirty GPU caches on a pinned `Contract::Shared` pool range,
             //    drop it so the pool recycles the range, then allocate a
-            //    host-zeroed `Tensor::shared` conveyor and run `routed_round`.
+            //    host-zeroed `Tensor::shared` conveyor and run streamed repacking.
             let sh_pat = seismic::Tensor::shared(&charges, src_el, &shape).unwrap();
             // SAFETY: no device work uses `sh_pat` yet.
             unsafe { sh_pat.write_shared(0, &pat_src).unwrap() };
@@ -627,7 +729,11 @@ fn vulkan_streamed_routed_round_matches_host_over_recycled_shared_conveyor() {
             assert!(
                 actual_pat == exp_pat,
                 "{src_name} -> {dst_name} {shape:?} shared pattern mismatch: {} of {} bytes differ",
-                actual_pat.iter().zip(&exp_pat).filter(|(a, b)| a != b).count(),
+                actual_pat
+                    .iter()
+                    .zip(&exp_pat)
+                    .filter(|(a, b)| a != b)
+                    .count(),
                 exp_pat.len()
             );
             drop(sh_pat);
@@ -680,19 +786,21 @@ fn dense_import_matches_host_for_all_nine_pairs(device: &seismic::Device) {
                     &repeated(dense_bytes(source_name, &values)),
                 )
                 .unwrap();
-                let elements = import_dense::Elements {
-                    E: source_element,
-                    U: destination_element,
-                };
-                let native = declared::prepared(
-                    &device,
-                    &import_dense::native_entry_with(elements),
-                    &seismic::NativeSpecialization::new(),
-                )
-                .unwrap()
-                .call(&charges, import_dense::Args { source: &source })
-                .unwrap()
-                .value;
+                let mut native =
+                    seismic::Tensor::zeros(&charges, destination_element, source.extents())
+                        .unwrap();
+                device
+                    .prepare_kernel::<import_dense::Entry>(&import_dense::Spec {
+                        e: source_element,
+                        u: destination_element,
+                        precision: Default::default(),
+                    })
+                    .unwrap()
+                    .dispatch_in_place(&import_dense::Args {
+                        source: &source,
+                        destination: &mut native,
+                    })
+                    .unwrap();
                 assert_eq!(
                     native.read_to_host().unwrap(),
                     repeated(dense_bytes(destination_name, &values)),
@@ -721,99 +829,51 @@ fn unit_columns(element: seismic::Element) -> u32 {
 /// streaming backend.
 const ROW_TILE: u64 = 16;
 
-/// The scratch slots a round lands (`routed_round`) from `source` (a stored
-/// [records, N, K] stack, the conveyor's up-only records, their down dense
-/// BF16 zeros), each record into the slot of its index, the round served
-/// before its call.
+/// Convert one record at a time from the actual conveyor backing, as the
+/// expert prefill converter does. Each record view is gone by batch submit.
 fn streamed_conversion(
     device: &seismic::Device,
     source: &seismic::Tensor,
     destination: seismic::Element,
     shape: &[u64; 3],
 ) -> Vec<u8> {
-    const SEQUENCE: i32 = 1;
     let charges = seismic::Charges::tally(device);
-    let words = |values: &[i32]| {
-        let bytes = values.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>();
-        seismic::Tensor::from_host(&charges, seismic::Element::i32(), &[values.len() as u64], &bytes).unwrap()
-    };
-    let shared = |shape: &[u64], values: &[i32]| {
-        let tensor = seismic::Tensor::shared(&charges, seismic::Element::i32(), shape).unwrap();
-        // SAFETY: no device work uses the tensor yet.
-        unsafe { tensor.write_shared(0, &values.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>()).unwrap() };
-        tensor
-    };
-    let zeros = |element: seismic::Element, shape: &[u64]| seismic::Tensor::zeros(&charges, element, shape).unwrap();
-    let mut step = words(&[0; constants::STEP_WORDS as usize]);
-    let none = zeros(seismic::Element::i32(), &[0, 2]);
-    declared::prepared(device, &routed_step::native_entry(), &seismic::NativeSpecialization::new())
-        .unwrap()
-        .call(&charges, routed_step::Args {
-            step: &mut step,
-            sequence: &words(&magnitude_kernels::step_words(SEQUENCE as u64, 0)),
-            guesses: &none,
+    let kernel = device
+        .prepare_kernel::<repack_weight::Entry>(&repack_weight::Spec {
+            e: source.element(),
+            u: destination,
+            precision: Default::default(),
         })
         .unwrap();
-    // Every record into its own slot, all landed.
-    let records = shape[0];
-    let entry = |index: u64| constants::LANDING_ENTRY(index) as usize;
-    let mut landing = vec![0; entry(records)];
-    landing[constants::LANDING_HEAD as usize] = SEQUENCE;
-    landing[constants::LANDING_HEAD as usize + 1] = records as i32;
-    for record in 0..records {
-        landing[entry(record) + constants::LANDING_FROM as usize] = record as i32;
-        landing[entry(record) + constants::LANDING_TO as usize] = record as i32;
+    let slots = seismic::Tensor::zeros(&charges, destination, shape).unwrap();
+    let mut batch = device.batch();
+    for record in 0..shape[0] {
+        let src = source.record_region(record, record + 1).unwrap();
+        let mut dst = slots.record_region(record, record + 1).unwrap();
+        batch
+            .enqueue(
+                &kernel,
+                &repack_weight::Args {
+                    source: &src,
+                    destination: &mut dst,
+                },
+                &Default::default(),
+            )
+            .unwrap();
     }
-    // The round's lane answered for the step.
-    let table = SlotTable::scratch(1, 1);
-    let mut scratch = vec![0; table.words() as usize];
-    scratch[(table.lane(SEQUENCE as u64, constants::ROUND_LANE(0)) + constants::SLOT_ANSWER) as usize] = SEQUENCE;
-    let bf16 = seismic::Element::bf16();
-    let down = [records, shape[2], shape[1]];
-    let mut gate = zeros(destination, &[0, shape[1], shape[2]]);
-    let mut slots = zeros(destination, shape);
-    let mut down_slots = zeros(bf16, &down);
-    let list = magnitude_kernels::constants::LIST_ENTRY(1);
-    let native = declared::prepared(
-        device,
-        &routed_round::native_entry_with(routed_round::Elements {
-            SG: source.element(),
-            SU: source.element(),
-            SD: bf16,
-            UG: destination,
-            UU: destination,
-            UD: bf16,
-        }),
-        &seismic::NativeSpecialization::new(),
-    )
-    .unwrap();
-    native
-    .call_answered(&charges, routed_round::Args {
-        step: &step,
-        scratch: &mut shared(&table.extents(), &scratch),
-        window: &words(&[0]),
-        rounds: 1,
-        round: 0,
-        landing: &mut shared(&[landing.len() as u64], &landing),
-        tiered: &words(&vec![0; list as usize]),
-        conveyor_gate: &zeros(source.element(), &[0, shape[1], shape[2]]),
-        conveyor_up: source,
-        conveyor_down: &zeros(bf16, &down),
-        gate: &mut gate,
-        up: &mut slots,
-        down: &mut down_slots,
-        seeds: &words(&vec![0; list as usize]),
-        map: &words(&vec![0; constants::MAP_WORDS as usize]).reshape(&[1, constants::MAP_WORDS]).unwrap(),
-        grid: &words(&[constants::LAND_GROUPS as i32, 1, 1]),
-    })
-    .unwrap();
+    if device.backend() == seismic::BackendName::Cuda {
+        let (done, _signal) = batch.submit_on_fill(&charges, None).unwrap();
+        done.wait().unwrap();
+    } else {
+        batch.submit_with_charges(&charges).unwrap().wait().unwrap();
+    }
     slots.read_to_host().unwrap()
 }
 
 /// K8: the native repack of every (format, layout) conversion equals the
 /// registry's host reference byte for byte, and its storage decodes to the
 /// source's values; where the backend streams, so does its streamed
-/// conversion (`routed_round`, record by record into scratch slots),
+/// conversion (streamed repacking, record by record into scratch slots),
 /// so a streamed record holds what the resident import places. Shapes cover
 /// a row count off the 16-row tile, several matrices, a packing axis with an
 /// odd number of q8 packets (mma16 pads rows to whole 64-column k-blocks),
@@ -827,9 +887,7 @@ fn repack_matches_the_registered_conversion(
 ) {
     let device = device.clone();
     let charges = seismic::Charges::tally(&device);
-    let streams = routed_round::native_implementation(&device)
-        .unwrap()
-        .is_some();
+    let streams = device.backend() != seismic::BackendName::Cpu;
     for (source_element, operands) in conversions() {
         let source_name = source_element.name();
         let group = source_element.logical_group().unwrap();
@@ -842,7 +900,9 @@ fn repack_matches_the_registered_conversion(
             let bytes = source_bytes(length, shape[1] as u32);
             let source =
                 seismic::Tensor::from_host(&charges, source_element, &shape, &bytes).unwrap();
-            let packet = source_element.converted(seismic::Layout::Packet, operands).unwrap();
+            let packet = source_element
+                .converted(seismic::Layout::Packet, operands)
+                .unwrap();
             let expected_values = packet
                 .decode_host(
                     &shape,
@@ -861,18 +921,19 @@ fn repack_matches_the_registered_conversion(
                 {
                     continue;
                 }
-                let native = declared::prepared(
-                    &device,
-                    &repack_weight::native_entry_with(repack_weight::Elements {
-                        E: source_element,
-                        U: destination,
-                    }),
-                    &seismic::NativeSpecialization::new(),
-                )
-                .unwrap()
-                .call(&charges, repack_weight::Args { source: &source })
-                .unwrap()
-                .value;
+                let mut native = seismic::Tensor::zeros(&charges, destination, &shape).unwrap();
+                device
+                    .prepare_kernel::<repack_weight::Entry>(&repack_weight::Spec {
+                        e: source_element,
+                        u: destination,
+                        precision: Default::default(),
+                    })
+                    .unwrap()
+                    .dispatch_in_place(&repack_weight::Args {
+                        source: &source,
+                        destination: &mut native,
+                    })
+                    .unwrap();
                 let actual = native.read_to_host().unwrap();
                 let label = format!("{source_name} -> {} over {shape:?}", destination.name());
                 let expected = destination
@@ -903,18 +964,32 @@ fn repack_matches_the_registered_conversion(
         // block's mirror (CUDA then converts it in place) and spans several
         // windows, as the catalog's widest records do.
         let resident = device.backend().resident_layout();
-        let destination = source_element.converted(resident, operands).filter(|_| streams && layouts.contains(&resident));
-        if let Some(destination) = destination.filter(|&destination| records || !has_records(destination)) {
+        let destination = source_element
+            .converted(resident, operands)
+            .filter(|_| streams && layouts.contains(&resident));
+        if let Some(destination) =
+            destination.filter(|&destination| records || !has_records(destination))
+        {
             let mut wide = group;
-            while destination.canonical_byte_len(&[1, ROW_TILE, wide]).unwrap() <= constants::MIRROR_BYTES {
+            while destination
+                .canonical_byte_len(&[1, ROW_TILE, wide])
+                .unwrap()
+                <= 32 * 1024
+            {
                 wide *= 2;
             }
             let shape = [whole_tiles[0], whole_tiles[1], wide];
-            let bytes = source_bytes(source_element.canonical_byte_len(&shape).unwrap(), shape[1] as u32);
-            let source = seismic::Tensor::from_host(&charges, source_element, &shape, &bytes).unwrap();
+            let bytes = source_bytes(
+                source_element.canonical_byte_len(&shape).unwrap(),
+                shape[1] as u32,
+            );
+            let source =
+                seismic::Tensor::from_host(&charges, source_element, &shape, &bytes).unwrap();
             assert!(
                 streamed_conversion(&device, &source, destination, &shape)
-                    == destination.repack_host(source_element, &shape, &bytes).unwrap(),
+                    == destination
+                        .repack_host(source_element, &shape, &bytes)
+                        .unwrap(),
                 "{source_name} -> {} over {shape:?}: streamed",
                 destination.name()
             );

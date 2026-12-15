@@ -12,10 +12,10 @@
 //! scale (`Q8_0`), an F32 grid scale (`fp8g128`), an E8M0 byte (`mxfp8g32`,
 //! `mxfp4`) and UE4M3 fields (`nvfp4`).
 
-mod declared;
+mod gathers;
 
-use magnitude_kernels::{embedding_rows, stored_rows};
-use seismic::{BackendName, Device, Element, GgufScales, Grid, Layout, NativeSpecialization, Tensor};
+use gathers::{slot_store, Placement, Selection};
+use seismic::{BackendName, Device, Element, GgufScales, Grid, Layout, Tensor};
 use seismic_lang::registry::bf16_round;
 
 mod gguf_formats;
@@ -45,7 +45,16 @@ fn cases() -> Vec<Case> {
         },
         Case {
             format: Format::F8_E4M3_F32,
-            scales: &[0x7f80_0000, 0xff80_0000, 0x7fc0_0000, 0xffc0_0000, 0x7f80_0001, 0xff80_0001, 0x7fff_ffff, 0xffff_ffff],
+            scales: &[
+                0x7f80_0000,
+                0xff80_0000,
+                0x7fc0_0000,
+                0xffc0_0000,
+                0x7f80_0001,
+                0xff80_0001,
+                0x7fff_ffff,
+                0xffff_ffff,
+            ],
             set: |block, bits| block[..4].copy_from_slice(&bits.to_le_bytes()),
         },
         Case {
@@ -68,31 +77,15 @@ fn cases() -> Vec<Case> {
     ]
 }
 
-fn i32_tensor(device: &Device, shape: &[u64], values: &[i32]) -> Tensor {
-    let charges = seismic::Charges::tally(device);
-    let bytes = values.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>();
-    Tensor::from_host(&charges, Element::i32(), shape, &bytes).unwrap()
-}
-
-/// A result's values as F32, whatever its element (the gather's wide result is F32, a row of
-/// `stored_rows` the activation's BF16).
-fn read_f32(tensor: &Tensor) -> Vec<f32> {
-    let bytes = tensor.read_to_host().unwrap();
-    if tensor.element() == Element::bf16() {
-        bytes
-            .chunks_exact(2)
-            .map(|word| f32::from_bits(u32::from(u16::from_le_bytes(word.try_into().unwrap())) << 16))
-            .collect()
-    } else {
-        bytes.chunks_exact(4).map(|word| f32::from_le_bytes(word.try_into().unwrap())).collect()
-    }
-}
-
 /// The reference's value as the BF16 gather returns it: the registry's one
 /// NaN for any NaN.
 fn expected(value: f64) -> u32 {
     let value = value as f32;
-    if value.is_nan() { 0x7fc0_0000 } else { bf16_round(value).to_bits() }
+    if value.is_nan() {
+        0x7fc0_0000
+    } else {
+        bf16_round(value).to_bits()
+    }
 }
 
 #[test]
@@ -120,7 +113,7 @@ struct Fixture {
     resident: Vec<u8>,
     reference: Vec<f64>,
     /// Row `r`'s selection of row `r`.
-    tokens: Vec<i32>,
+    tokens: Vec<u32>,
 }
 
 fn fixture(case: &Case, layout: Layout) -> Option<Fixture> {
@@ -141,7 +134,11 @@ fn fixture(case: &Case, layout: Layout) -> Option<Fixture> {
             format.set_grid_scales(
                 &mut bytes,
                 &shape,
-                |row, packet| case.scales.get(((row / tile_rows) * column_tiles + packet) % patterns).copied(),
+                |row, packet| {
+                    case.scales
+                        .get(((row / tile_rows) * column_tiles + packet) % patterns)
+                        .copied()
+                },
                 case.set,
             );
             (rows, bytes)
@@ -175,75 +172,93 @@ fn fixture(case: &Case, layout: Layout) -> Option<Fixture> {
         reference.iter().any(|value| value.is_nan()),
         "{format:?}: the blocks hold non-finite products"
     );
-    let tokens = (0..rows as i32).flat_map(|row| [row, 0]).collect::<Vec<_>>();
-    Some(Fixture { element, rows, shape, resident, reference, tokens })
+    let tokens = (0..rows as u32).collect();
+    Some(Fixture {
+        element,
+        rows,
+        shape,
+        resident,
+        reference,
+        tokens,
+    })
 }
 
 /// The rows gathered by `embedding_rows` in `layout`.
 fn gather(device: &Device, case: &Case, layout: Layout) {
     let charges = seismic::Charges::tally(device);
-    let Some(Fixture { element, rows, shape, resident, reference, tokens }) = fixture(case, layout) else {
+    let Some(Fixture {
+        element,
+        rows,
+        shape,
+        resident,
+        reference,
+        tokens,
+    }) = fixture(case, layout)
+    else {
         return;
     };
-    let format = case.format;
-    let elements = || embedding_rows::Elements { EW: element, A: Element::bf16() };
-    let statics = embedding_rows::native_implementation(device)
-        .unwrap()
-        .unwrap()
-        .statics
-        .clone();
-    let fixed = statics.iter().fold(NativeSpecialization::new(), |fixed, name| {
-        assert_eq!(name, "D", "the gather's only static is its width");
-        fixed.with_static(name.clone(), K as u64)
-    });
-    let specialization = embedding_rows::native_entry_with(elements())
-        .default_specialization(device, &fixed)
-        .unwrap()
-        .unwrap();
-    let out = declared::prepared(device, &embedding_rows::native_entry_with(elements()), &specialization)
-        .unwrap()
-        .call(&charges, embedding_rows::Args {
-            table: &Tensor::from_host(&charges, element, &shape, &resident).unwrap(),
-            tokens: &i32_tensor(device, &[rows as u64, 2], &tokens),
-            directory: &i32_tensor(device, &[0, 1], &[]),
-            scale: 1.0,
-            normalize: 0,
-            epsilon: 0.0,
-        })
-        .unwrap();
-    check(device, "embedding_rows", format, layout, &read_f32(&out.r1), &reference);
+    let table = Tensor::from_host(&charges, element, &shape, &resident).unwrap();
+    let query = Selection::new(device, &tokens, rows as u64, None);
+    let [embedded, widened] = query.embedding(&table, false, 0.0);
+    for output in [embedded, widened] {
+        check(
+            device,
+            "embedding_rows",
+            case.format,
+            layout,
+            &output,
+            &reference,
+        );
+    }
 }
 
-/// The rows read by `stored_rows` from resident slots (one record holding every row, in the
-/// rows16 layout every backend's `stored_rows` reads) through a dense directory.
+/// Read the same rows from a single lent record through a dense directory.
 fn read_stored(device: &Device, case: &Case) {
-    let charges = seismic::Charges::tally(device);
-    let Some(Fixture { element, rows, resident, reference, tokens, .. }) = fixture(case, Layout::Rows16) else {
+    let Some(Fixture {
+        element,
+        rows,
+        resident,
+        reference,
+        tokens,
+        ..
+    }) = fixture(case, Layout::Rows16)
+    else {
         return;
     };
-    let stored = stored_rows::native_entry_with(stored_rows::Elements { E: element, A: Element::bf16() });
-    let Some(offered) = stored.offered(device).unwrap() else {
-        return;
-    };
-    let specialization = offered
-        .default_specialization(&NativeSpecialization::new().with_static("W", K as u64))
-        .unwrap();
-    let slots = (0..rows as i32).collect::<Vec<_>>();
-    let result = stored
-        .prepare(device, &specialization)
-        .unwrap()
-        .call(&charges, stored_rows::Args {
-            slots: &Tensor::from_host(&charges, element, &[1, rows as u64, K as u64], &resident).unwrap(),
-            tokens: &i32_tensor(device, &[rows as u64, 2], &tokens),
-            directory: &i32_tensor(device, &[rows as u64, 1], &slots),
-        })
-        .unwrap()
-        .value;
-    check(device, "stored_rows", case.format, Layout::Rows16, &read_f32(&result), &reference);
+    let slots = slot_store(
+        device,
+        element,
+        [1, rows as u64, K as u64],
+        &resident,
+        Placement::Whole,
+    );
+    let directory = (0..rows as i32).collect::<Vec<_>>();
+    let query = Selection::new(
+        device,
+        &tokens,
+        rows as u64,
+        Some((&directory, [rows as u64, 1])),
+    );
+    check(
+        device,
+        "stored_rows",
+        case.format,
+        Layout::Rows16,
+        &query.stored(&slots),
+        &reference,
+    );
 }
 
 /// Asserts `actual` is the reference's values as a BF16 gather returns them.
-fn check(device: &Device, kernel: &str, format: Format, layout: Layout, actual: &[f32], reference: &[f64]) {
+fn check(
+    device: &Device,
+    kernel: &str,
+    format: Format,
+    layout: Layout,
+    actual: &[f32],
+    reference: &[f64],
+) {
+    assert_eq!(actual.len(), reference.len());
     let failures = (0..actual.len())
         .filter(|i| actual[*i].to_bits() != expected(reference[*i]))
         .collect::<Vec<_>>();

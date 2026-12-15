@@ -1,20 +1,14 @@
-// `state_space_step` and `state_space_chunk` against their shared portable
-// body (`state_space_rows`), on every backend this host opens.
-//
-// Small geometries run the body in the Seismic interpreter; the Nemotron-H
-// geometries (Lightning, Super, Ultra) use an independent f64 host model of
-// the same contract, pinned to the interpreter on the small cases. Every case
-// checks the mixed outputs, the published state and tape, the published
-// window (bit-exact: it is a copy), and that no bank other than each slot's
-// successor changes: accepted banks, the zero seed, and unrelated banks keep
-// their exact bytes.
-
 mod common;
-mod declared;
+#[path = "common/evaluate.rs"]
+mod evaluate;
+use evaluate::row_regime;
 mod versions_common;
 
-use magnitude_kernels::{state_space_chunk, state_space_gate, state_space_step};
-use seismic::{Device, Element, NativeSpecialization, Tensor};
+use magnitude_kernels::entries::{state_space, state_space_gate};
+use seismic::{
+    Device, Element, PrecisionContract, Tensor,
+    kernel::{CertifiedTensor, RowRegime},
+};
 use versions_common::*;
 
 #[derive(Clone, Copy, Debug)]
@@ -96,10 +90,14 @@ impl Case {
                 projection[row * width + dt + head] = random.next() * 3.0;
             }
         }
-        let convolution = (0..g.channels() * g.convolution).map(|_| random.next() * 0.6).collect();
+        let convolution = (0..g.channels() * g.convolution)
+            .map(|_| random.next() * 0.6)
+            .collect();
         let bias = (0..g.channels()).map(|_| random.next() * 0.3).collect();
         // ssm_a = -exp(A_log): decays from long to short memory.
-        let rate = (0..g.heads).map(|_| -(0.3 + 4.0 * (random.next() + 1.0))).collect();
+        let rate = (0..g.heads)
+            .map(|_| -(0.3 + 4.0 * (random.next() + 1.0)))
+            .collect();
         // dt_bias: step sizes from about 0.02 to 2.
         let time_bias = (0..g.heads).map(|_| -1.5 + 1.5 * random.next()).collect();
         let skip = (0..g.heads).map(|_| random.next()).collect();
@@ -121,7 +119,8 @@ impl Case {
                 // Tape rows: inputs, B and decays in (0.5, 1).
                 let (u, b) = (g.heads * g.head_width, g.groups * g.state_width);
                 for entry in 0..g.tape {
-                    let row = &mut tape[bank * g.tape_bank() + entry * g.tape_row()..][..g.tape_row()];
+                    let row =
+                        &mut tape[bank * g.tape_bank() + entry * g.tape_row()..][..g.tape_row()];
                     for (index, value) in row.iter_mut().enumerate() {
                         *value = if index < u {
                             random.next() * 0.3
@@ -158,7 +157,11 @@ impl Case {
     fn continued(&self, outcome: &Outcome, rows: usize, slots: Vec<SlotCase>, seed: u64) -> Self {
         let fresh = Case::new(self.geometry, rows, slots, seed);
         let projection = if self.bf16 {
-            fresh.projection.iter().map(|value| bf16_round(*value)).collect()
+            fresh
+                .projection
+                .iter()
+                .map(|value| bf16_round(*value))
+                .collect()
         } else {
             fresh.projection.clone()
         };
@@ -211,7 +214,8 @@ impl Case {
                 .map(|value| *value as f64)
                 .collect::<Vec<_>>();
             for entry in 0..slot.taped {
-                let row = &self.tape[slot.previous * g.tape_bank() + entry * g.tape_row()..][..g.tape_row()];
+                let row = &self.tape[slot.previous * g.tape_bank() + entry * g.tape_row()..]
+                    [..g.tape_row()];
                 for head in 0..nh {
                     let decay = row[nh * p + g.groups * n + head] as f64;
                     let b = &row[nh * p + g.group_of(head) * n..][..n];
@@ -249,7 +253,8 @@ impl Case {
                         let mut sum = self.bias[channel] as f64;
                         for tap in 0..c {
                             sum += self.convolution[channel * c + tap] as f64
-                                * raw(local as isize + tap as isize - (c as isize - 1), channel) as f64;
+                                * raw(local as isize + tap as isize - (c as isize - 1), channel)
+                                    as f64;
                         }
                         sum / (1.0 + (-sum).exp())
                     })
@@ -260,7 +265,8 @@ impl Case {
                     let group = g.group_of(head);
                     let b = &prepared[nh * p + group * n..][..n];
                     let cc = &prepared[nh * p + g.groups * n + group * n..][..n];
-                    let shifted = self.projection[row * width + dt + head] as f64 + self.time_bias[head] as f64;
+                    let shifted = self.projection[row * width + dt + head] as f64
+                        + self.time_bias[head] as f64;
                     let delta = shifted.max(0.0) + (1.0 + (-shifted.abs()).exp()).ln();
                     let decay = (self.rate[head] as f64 * delta).exp();
                     if let Some(entry) = entry {
@@ -278,7 +284,8 @@ impl Case {
                             s[column] = s[column] * decay + input * b[column];
                             output += s[column] * cc[column];
                         }
-                        mixed[(row * nh + head) * p + channel] = (output + self.skip[head] as f64 * value) as f32;
+                        mixed[(row * nh + head) * p + channel] =
+                            (output + self.skip[head] as f64 * value) as f32;
                     }
                 }
                 if let Some(entry) = entry {
@@ -292,8 +299,10 @@ impl Case {
             }
             for row in 0..c - 1 + recorded {
                 for channel in 0..channels {
-                    window[slot.following * g.window_bank() + row * channels + channel] =
-                        raw(slot.stop as isize + row as isize - (c as isize - 1), channel);
+                    window[slot.following * g.window_bank() + row * channels + channel] = raw(
+                        slot.stop as isize + row as isize - (c as isize - 1),
+                        channel,
+                    );
                 }
             }
         }
@@ -305,137 +314,142 @@ impl Case {
         }
     }
 
-    /// The portable body executed by the Seismic interpreter (F32
-    /// activations).
     fn oracle(&self) -> Outcome {
-        use seismic_lang::{
-            entry::ElementBindings,
-            failure::SourceTermination,
-            interp::{Arg, Interpreter, OutcomeValue, TensorData},
-            reference_math::ReferenceScalar,
-            registry,
-            types::DType,
-        };
-        assert!(!self.bf16);
-        let module = crate::common::kernels();
-        let elements = ElementBindings::new().bind("A", registry::dense(DType::F32));
-        let logical = module
-            .entry(module.entry_named("state_space_step").unwrap(), &elements)
-            .unwrap();
+        use evaluate::{floats, portable, ranges, read_floats, u32_arg, unsigned, zeros};
+        use seismic_lang::types::DType;
+        let a = Element::f32();
         let g = self.geometry;
-        let floats = |shape: Vec<usize>, values: &[f32]| {
-            TensorData::dense(DType::F32, shape, values.iter().map(|value| f64::from(*value)).collect())
-        };
-        let ints = |shape: Vec<usize>, values: Vec<i32>| {
-            TensorData::dense(DType::I32, shape, values.into_iter().map(f64::from).collect())
-        };
-        let each = |f: fn(&SlotCase) -> usize| self.slots.iter().map(|slot| f(slot) as i32).collect::<Vec<_>>();
         let count = self.slots.len();
-        let mut interpreter = Interpreter::new(&logical);
-        let tensors = vec![
-            floats(vec![self.rows, g.projection_width()], &self.projection),
-            floats(vec![g.channels(), g.convolution], &self.convolution),
-            floats(vec![g.channels()], &self.bias),
-            floats(vec![g.heads], &self.rate),
-            floats(vec![g.heads], &self.time_bias),
-            floats(vec![g.heads], &self.skip),
-            ints(vec![count + 1, 2], segments(&self.slots, self.rows)),
-            ints(vec![count], each(|slot| slot.stop)),
-            ints(vec![count], each(|slot| slot.previous)),
-            ints(vec![count], each(|slot| slot.taped)),
-            ints(vec![count], each(|slot| slot.following)),
-            floats(vec![g.banks, g.window_rows(), g.channels()], &self.window),
-            floats(vec![g.banks, g.heads, g.head_width, g.state_width], &self.state),
-            floats(vec![g.banks, g.tape, g.tape_row()], &self.tape),
-        ];
-        let mut arguments = tensors
-            .into_iter()
-            .map(|tensor| Arg::Tensor(interpreter.add_tensor(tensor)))
-            .collect::<Vec<_>>();
-        arguments.push(Arg::Scalar(ReferenceScalar::U32(self.slab_banks as u32)));
-        let outcome = interpreter.run_bounded(&arguments, u64::MAX).unwrap();
-        if let SourceTermination::Failed(failure) = outcome.termination() {
-            panic!("portable state-space body failed: {failure}");
-        }
-        let read = |reader: seismic_lang::interp::TensorReader<'_>| {
-            (0..reader.element_count())
-                .map(|index| reader.read(index).unwrap() as f32)
-                .collect::<Vec<_>>()
+        let each = |value: fn(&SlotCase) -> usize| {
+            unsigned(
+                [count],
+                &self
+                    .slots
+                    .iter()
+                    .map(|s| value(s) as i32)
+                    .collect::<Vec<_>>(),
+            )
         };
-        let mixed = match outcome.results().next().unwrap().value() {
-            OutcomeValue::Tensor(reader) => read(reader),
-            _ => panic!("mixed output is a tensor"),
-        };
-        let input = |ordinal| {
-            outcome
-                .inputs()
-                .find(|input| input.ordinal() == ordinal)
-                .map(|input| read(input.tensor()))
-                .expect("a mutable input")
-        };
+        let values = portable::<state_space::Entry>(
+            &state_space::Spec {
+                a,
+                precision: PrecisionContract::Exact,
+            },
+            &[
+                ("M", self.rows),
+                ("B", count),
+                ("S", g.banks),
+                ("T", g.tape),
+                ("C", g.convolution),
+                ("NH", g.heads),
+                ("P", g.head_width),
+                ("G", g.groups),
+                ("N", g.state_width),
+            ],
+            vec![
+                (
+                    "projection",
+                    floats([self.rows, g.projection_width()], &self.projection),
+                ),
+                (
+                    "convolution",
+                    floats([g.channels(), g.convolution], &self.convolution),
+                ),
+                ("convolution_bias", floats([g.channels()], &self.bias)),
+                ("rate", floats([g.heads], &self.rate)),
+                ("time_bias", floats([g.heads], &self.time_bias)),
+                ("skip", floats([g.heads], &self.skip)),
+                (
+                    "window",
+                    floats([g.banks, g.window_rows(), g.channels()], &self.window),
+                ),
+                (
+                    "state",
+                    floats([g.banks, g.heads, g.head_width, g.state_width], &self.state),
+                ),
+                ("tape", floats([g.banks, g.tape, g.tape_row()], &self.tape)),
+                ("stop", each(|s| s.stop)),
+                ("previous_bank", each(|s| s.previous)),
+                ("previous_tape", each(|s| s.taped)),
+                ("following_bank", each(|s| s.following)),
+                (
+                    "segments",
+                    ranges([count], &segments(&self.slots, self.rows)),
+                ),
+                ("slab_banks", u32_arg(self.slab_banks as u32)),
+                (
+                    "out",
+                    zeros(
+                        if a == Element::bf16() {
+                            DType::BF16
+                        } else {
+                            DType::F32
+                        },
+                        [self.rows, g.heads, g.head_width],
+                    ),
+                ),
+            ],
+            &["out", "window", "state", "tape"],
+        );
         Outcome {
-            mixed,
-            window: input(11),
-            state: input(12),
-            tape: input(13),
+            mixed: read_floats(&values["out"]),
+            window: read_floats(&values["window"]),
+            state: read_floats(&values["state"]),
+            tape: read_floats(&values["tape"]),
         }
     }
-
-    /// The specialization with `ROWS` state rows per threadgroup (CPU entries
-    /// have no static dimensions).
-    fn specialization(&self, device: &Device, rows: u64) -> NativeSpecialization {
-        if is_cpu(device) {
-            return NativeSpecialization::new().with_param("ROWS", rows);
-        }
+    fn execute(&self, device: &Device, regime: RowRegime, reuse: bool) -> Outcome {
+        self.run(device, regime, self.bind(device, reuse))
+    }
+    fn run(&self, device: &Device, regime: RowRegime, mut bound: Bound) -> Outcome {
         let g = self.geometry;
-        NativeSpecialization::new()
-            .with_static("NH", g.heads as u64)
-            .with_static("P", g.head_width as u64)
-            .with_static("G", g.groups as u64)
-            .with_static("N", g.state_width as u64)
-            .with_static("C", g.convolution as u64)
-            .with_param("ROWS", rows)
-    }
-
-    /// The step (`chunk` false) or the chunk with `ROWS` state rows per
-    /// threadgroup; `reuse` places the banks with an interior slab freed and
-    /// reused.
-    fn native(&self, device: &Device, chunk: bool, rows: u64, reuse: bool) -> Outcome {
-        let charges = seismic::Charges::tally(device);
-        let mut bound = self.bind(device, reuse);
-        let specialization = self.specialization(device, rows);
-        let activation = self.activation();
-        let mixed: Tensor = if chunk {
-            declared::prepared(
-                device,
-                &state_space_chunk::native_entry_with(state_space_chunk::Elements { A: activation }),
-                &specialization,
+        let a = self.activation();
+        let mut out = Tensor::zeros(
+            &seismic::Charges::tally(device),
+            a,
+            &[self.rows, g.heads, g.head_width].map(|x| x as u64),
+        )
+        .unwrap();
+        let kernel = device
+            .prepare_kernel_with_regime::<state_space::Entry>(
+                &state_space::Spec {
+                    a,
+                    precision: PrecisionContract::Exact,
+                },
+                regime,
             )
-            .unwrap()
-            .call(&charges, bound.chunk_args(self.slab_banks))
-            .unwrap()
-            .value
-        } else {
-            declared::prepared(
-                device,
-                &state_space_step::native_entry_with(state_space_step::Elements { A: activation }),
-                &specialization,
+            .unwrap();
+        kernel
+            .dispatch_with_dims(
+                &state_space::Args {
+                    projection: &bound.projection,
+                    convolution: &bound.convolution,
+                    convolution_bias: &bound.bias,
+                    rate: &bound.rate,
+                    time_bias: &bound.time_bias,
+                    skip: &bound.skip,
+                    window: &mut bound.window,
+                    state: &mut bound.state,
+                    tape: &mut bound.tape,
+                    stop: CertifiedTensor::host(&bound.slots.stop),
+                    previous_bank: CertifiedTensor::host(&bound.slots.previous),
+                    previous_tape: CertifiedTensor::host(&bound.slots.previous_tape),
+                    following_bank: CertifiedTensor::host(&bound.slots.following),
+                    segments: CertifiedTensor::host(&bound.slots.segments),
+                    slab_banks: self.slab_banks as u32,
+                    out: &mut out,
+                },
+                &state_space::OutputArgs::default(),
+                &[("G", g.groups as u64)],
             )
-            .unwrap()
-            .call(&charges, bound.step_args(self.slab_banks))
-            .unwrap()
-            .value
-        };
+            .unwrap();
         Outcome {
-            mixed: read(&mixed),
+            mixed: read(&out),
             window: read(&bound.window),
             state: read(&bound.state),
             tape: read(&bound.tape),
         }
     }
-
-    /// The case's device tensors; `reuse` places the banks with an interior
-    /// slab freed and reused.
     fn bind(&self, device: &Device, reuse: bool) -> Bound {
         let g = self.geometry;
         let activation = self.activation();
@@ -462,15 +476,30 @@ impl Case {
         let tape = if g.tape > 0 {
             logical.pop().unwrap()
         } else {
-            tensor(device, Element::f32(), &[g.banks as u64, 0, g.tape_row() as u64], &[])
+            tensor(
+                device,
+                Element::f32(),
+                &[g.banks as u64, 0, g.tape_row() as u64],
+                &[],
+            )
         };
         let state = logical.pop().unwrap();
         let window = logical.pop().unwrap();
         let heads = g.heads as u64;
         Bound {
             _slabs: slabs,
-            projection: tensor(device, activation, &[self.rows as u64, g.projection_width() as u64], &self.projection),
-            convolution: tensor(device, Element::f32(), &[g.channels() as u64, g.convolution as u64], &self.convolution),
+            projection: tensor(
+                device,
+                activation,
+                &[self.rows as u64, g.projection_width() as u64],
+                &self.projection,
+            ),
+            convolution: tensor(
+                device,
+                Element::f32(),
+                &[g.channels() as u64, g.convolution as u64],
+                &self.convolution,
+            ),
             bias: tensor(device, Element::f32(), &[g.channels() as u64], &self.bias),
             rate: tensor(device, Element::f32(), &[heads], &self.rate),
             time_bias: tensor(device, Element::f32(), &[heads], &self.time_bias),
@@ -498,53 +527,10 @@ struct Bound {
     tape: Tensor,
 }
 
-impl Bound {
-    fn step_args(&mut self, slab_banks: u64) -> state_space_step::Args<'_> {
-        state_space_step::Args {
-            projection: &self.projection,
-            convolution: &self.convolution,
-            convolution_bias: &self.bias,
-            rate: &self.rate,
-            time_bias: &self.time_bias,
-            skip: &self.skip,
-            segments: &self.slots.segments,
-            stop: &self.slots.stop,
-            previous_bank: &self.slots.previous,
-            previous_tape: &self.slots.previous_tape,
-            following_bank: &self.slots.following,
-            window: &mut self.window,
-            state: &mut self.state,
-            tape: &mut self.tape,
-            slab_banks: slab_banks as u32,
-        }
-    }
-
-    fn chunk_args(&mut self, slab_banks: u64) -> state_space_chunk::Args<'_> {
-        state_space_chunk::Args {
-            projection: &self.projection,
-            convolution: &self.convolution,
-            convolution_bias: &self.bias,
-            rate: &self.rate,
-            time_bias: &self.time_bias,
-            skip: &self.skip,
-            segments: &self.slots.segments,
-            stop: &self.slots.stop,
-            previous_bank: &self.slots.previous,
-            previous_tape: &self.slots.previous_tape,
-            following_bank: &self.slots.following,
-            window: &mut self.window,
-            state: &mut self.state,
-            tape: &mut self.tape,
-            slab_banks: slab_banks as u32,
-        }
-    }
-}
-
-/// Max absolute error relative to the reference's RMS, and the plain RMS of
-/// the difference relative to it.
 fn errors(actual: &[f32], expected: &[f32]) -> (f64, f64) {
     assert_eq!(actual.len(), expected.len());
-    let scale = (expected.iter().map(|v| (*v as f64).powi(2)).sum::<f64>() / expected.len().max(1) as f64)
+    let scale = (expected.iter().map(|v| (*v as f64).powi(2)).sum::<f64>()
+        / expected.len().max(1) as f64)
         .sqrt()
         .max(1e-12);
     let mut max = 0.0f64;
@@ -555,7 +541,10 @@ fn errors(actual: &[f32], expected: &[f32]) -> (f64, f64) {
         max = max.max(difference);
         squares += difference * difference;
     }
-    (max / scale, (squares / actual.len().max(1) as f64).sqrt() / scale)
+    (
+        max / scale,
+        (squares / actual.len().max(1) as f64).sqrt() / scale,
+    )
 }
 
 /// Mixed outputs within `(max, rms)` relative tolerances; BF16 outputs are
@@ -565,15 +554,23 @@ fn check_mixed(label: &str, bf16: bool, actual: &[f32], expected: &[f32], tolera
     let (max, rms) = errors(actual, expected);
     println!("{label} mixed: max/rms {max:.3e} rms/rms {rms:.3e}");
     if bf16 {
-        let scale = (expected.iter().map(|v| (*v as f64).powi(2)).sum::<f64>() / expected.len() as f64).sqrt();
+        let scale = (expected.iter().map(|v| (*v as f64).powi(2)).sum::<f64>()
+            / expected.len() as f64)
+            .sqrt();
         for (index, (a, e)) in actual.iter().zip(expected).enumerate() {
             let rounded = bf16_round(*e) as f64;
             let allowed = rounded.abs() * 2f64.powi(-7) + tolerance.0 * scale;
-            assert!((*a as f64 - rounded).abs() <= allowed, "{label} mixed[{index}] {a} vs {rounded}");
+            assert!(
+                (*a as f64 - rounded).abs() <= allowed,
+                "{label} mixed[{index}] {a} vs {rounded}"
+            );
         }
         assert!(rms <= tolerance.1, "{label} mixed rms error {rms}");
     } else {
-        assert!(max <= tolerance.0 && rms <= tolerance.1, "{label} mixed error {max} {rms}");
+        assert!(
+            max <= tolerance.0 && rms <= tolerance.1,
+            "{label} mixed error {max} {rms}"
+        );
     }
 }
 
@@ -587,7 +584,10 @@ fn check(label: &str, case: &Case, actual: &Outcome, expected: &Outcome, toleran
     for bank in 0..g.banks {
         let window = &actual.window[bank * g.window_bank()..][..g.window_bank()];
         let expected_window = &expected.window[bank * g.window_bank()..][..g.window_bank()];
-        assert!(same_bits(window, expected_window), "{label} window bank {bank} differs");
+        assert!(
+            same_bits(window, expected_window),
+            "{label} window bank {bank} differs"
+        );
         let state = &actual.state[bank * g.state_bank()..][..g.state_bank()];
         let tape = &actual.tape[bank * g.tape_bank()..][..g.tape_bank()];
         let original_tape = &case.tape[bank * g.tape_bank()..][..g.tape_bank()];
@@ -596,12 +596,21 @@ fn check(label: &str, case: &Case, actual: &Outcome, expected: &Outcome, toleran
             let expected_state = &expected.state[bank * g.state_bank()..][..g.state_bank()];
             let (max, rms) = errors(state, expected_state);
             println!("{label} state bank {bank}: max/rms {max:.3e} rms/rms {rms:.3e}");
-            assert!(max <= tolerance.0 && rms <= tolerance.1, "{label} state error {max} {rms}");
+            assert!(
+                max <= tolerance.0 && rms <= tolerance.1,
+                "{label} state error {max} {rms}"
+            );
             let recorded = g.tape.min(slot.rows - slot.stop) * g.tape_row();
             if recorded > 0 {
-                let (max, rms) = errors(&tape[..recorded], &expected.tape[bank * g.tape_bank()..][..recorded]);
+                let (max, rms) = errors(
+                    &tape[..recorded],
+                    &expected.tape[bank * g.tape_bank()..][..recorded],
+                );
                 println!("{label} tape bank {bank}: max/rms {max:.3e} rms/rms {rms:.3e}");
-                assert!(max <= tolerance.0 && rms <= tolerance.1, "{label} tape error {max} {rms}");
+                assert!(
+                    max <= tolerance.0 && rms <= tolerance.1,
+                    "{label} tape error {max} {rms}"
+                );
             }
             assert!(
                 same_bits(&tape[recorded..], &original_tape[recorded..]),
@@ -617,11 +626,6 @@ fn check(label: &str, case: &Case, actual: &Outcome, expected: &Outcome, toleran
     }
 }
 
-/// State rows per threadgroup of every mapping a geometry admits.
-fn mappings(g: Geometry) -> Vec<u64> {
-    [32u64, 16, 64].into_iter().filter(|rows| g.head_width as u64 % rows == 0).collect()
-}
-
 const SMALL: Geometry = Geometry {
     heads: 4,
     head_width: 32,
@@ -634,17 +638,29 @@ const SMALL: Geometry = Geometry {
 
 fn small_cases() -> Vec<(&'static str, Case)> {
     vec![
-        ("one row from the zero seed", Case::new(SMALL, 1, vec![slot(1, 1, 0, 3)], 1)),
+        (
+            "one row from the zero seed",
+            Case::new(SMALL, 1, vec![slot(1, 1, 0, 3)], 1),
+        ),
         (
             "short slots shorter than the window, padded rows",
-            Case::new(SMALL, 8, vec![slot(2, 2, 1, 4), slot(1, 1, 2, 5), slot(3, 3, 0, 3)], 2),
+            Case::new(
+                SMALL,
+                8,
+                vec![slot(2, 2, 1, 4), slot(1, 1, 2, 5), slot(3, 3, 0, 3)],
+                2,
+            ),
         ),
         (
             "verify slots from tape versions",
             Case::new(
                 SMALL,
                 16,
-                vec![version(4, 1, 1, 4, 2), version(6, 2, 2, 5, 0), version(3, 3, 3, 6, 3)],
+                vec![
+                    version(4, 1, 1, 4, 2),
+                    version(6, 2, 2, 5, 0),
+                    version(3, 3, 3, 6, 3),
+                ],
                 3,
             ),
         ),
@@ -653,7 +669,11 @@ fn small_cases() -> Vec<(&'static str, Case)> {
             Case::new(
                 SMALL,
                 128,
-                vec![slot(70, 45, 1, 4), version(37, 37, 2, 5, 2), slot(20, 0, 3, 6)],
+                vec![
+                    slot(70, 45, 1, 4),
+                    version(37, 37, 2, 5, 2),
+                    slot(20, 0, 3, 6),
+                ],
                 4,
             ),
         ),
@@ -661,17 +681,28 @@ fn small_cases() -> Vec<(&'static str, Case)> {
 }
 
 #[test]
-fn step_and_chunk_match_the_portable_body() {
+fn state_space_matches_interpreter_and_host() {
     for (label, case) in small_cases() {
         let oracle = case.oracle();
-        check(&format!("{label}: host vs body"), &case, &case.host(), &oracle, (1e-4, 1e-5));
+        check(
+            &format!("{label}: host vs body"),
+            &case,
+            &case.host(),
+            &oracle,
+            (1e-4, 1e-5),
+        );
         for device in devices() {
             let backend = device.backend().as_str();
-            for rows in mappings(case.geometry) {
-                for reuse in [false, true] {
-                    let label = format!("{backend} {label} ROWS {rows} reused slab {reuse}");
-                    check(&format!("{label}: step"), &case, &case.native(&device, false, rows, reuse), &oracle, (2e-5, 2e-6));
-                    check(&format!("{label}: chunk"), &case, &case.native(&device, true, rows, reuse), &oracle, (2e-4, 2e-5));
+            for reuse in [false, true] {
+                for regime in [RowRegime::General, row_regime(case.rows)] {
+                    let actual = case.execute(&device, regime, reuse);
+                    check(
+                        &format!("{backend} {label} {regime:?} reused slab {reuse}"),
+                        &case,
+                        &actual,
+                        &oracle,
+                        (2e-5, 2e-6),
+                    );
                 }
             }
         }
@@ -690,7 +721,11 @@ fn nemotron() -> [(&'static str, Geometry); 3] {
         banks: 6,
         tape: 15,
     };
-    [("Lightning", geometry(64)), ("Super", geometry(128)), ("Ultra", geometry(256))]
+    [
+        ("Lightning", geometry(64)),
+        ("Super", geometry(128)),
+        ("Ultra", geometry(256)),
+    ]
 }
 
 /// Decode, a 16-row verify from a tape version recording its tape, and a
@@ -701,19 +736,33 @@ fn nemotron_geometries_agree_with_the_host_model() {
     for (name, geometry) in nemotron() {
         for (label, rows, slots) in [
             ("decode", 1, vec![slot(1, 1, 1, 3)]),
-            ("batched decode", 3, vec![slot(1, 1, 1, 3), slot(1, 1, 0, 4), slot(1, 1, 2, 5)]),
+            (
+                "batched decode",
+                3,
+                vec![slot(1, 1, 1, 3), slot(1, 1, 0, 4), slot(1, 1, 2, 5)],
+            ),
             ("verify 16", 16, vec![version(16, 1, 1, 3, 4)]),
-            ("prefill 160, two slots", 160, vec![slot(100, 77, 1, 3), slot(60, 60, 2, 4)]),
+            (
+                "prefill 160, two slots",
+                160,
+                vec![slot(100, 77, 1, 3), slot(60, 60, 2, 4)],
+            ),
         ] {
             let case = Case::new(geometry, rows, slots, 21).with_bf16_activations();
             let host = case.host();
             for device in devices() {
                 let backend = device.backend().as_str();
                 let label = format!("{backend} {name} {label}");
-                let step = case.native(&device, false, 32, false);
+                let step = case.execute(&device, RowRegime::General, false);
                 check(&format!("{label}: step"), &case, &step, &host, (1e-4, 3e-3));
-                let chunk = case.native(&device, true, 32, false);
-                check(&format!("{label}: chunk"), &case, &chunk, &host, (1e-3, 3e-3));
+                let chunk = case.execute(&device, row_regime(case.rows), false);
+                check(
+                    &format!("{label}: chunk"),
+                    &case,
+                    &chunk,
+                    &host,
+                    (1e-3, 3e-3),
+                );
             }
         }
     }
@@ -723,7 +772,7 @@ fn nemotron_geometries_agree_with_the_host_model() {
 /// whatever its peers (here a 40-row slot on the chunked path), so a
 /// request's verify rows never depend on the class; `ROWS` never changes bits.
 #[test]
-fn chunk_short_slots_get_the_step_bits_and_rows_never_change_bits() {
+fn short_slots_match_general_schedule_in_prefill() {
     let (_, lightning) = nemotron()[0];
     let geometry = Geometry {
         banks: 11,
@@ -741,14 +790,9 @@ fn chunk_short_slots_get_the_step_bits_and_rows_never_change_bits() {
     let row_elements = geometry.heads * geometry.head_width;
     for device in devices() {
         let backend = device.backend().as_str();
-        let step = case.native(&device, false, 32, false);
-        for rows in mappings(geometry) {
-            let other = case.native(&device, false, rows, false);
-            assert!(
-                same_bits(&other.mixed, &step.mixed) && same_bits(&other.state, &step.state),
-                "{backend} step ROWS {rows} changed result bits"
-            );
-            let chunk = case.native(&device, true, rows, false);
+        let step = case.execute(&device, RowRegime::General, false);
+        {
+            let chunk = case.execute(&device, row_regime(case.rows), false);
             let mut first = 0;
             for s in &case.slots {
                 let range = first * row_elements..(first + s.rows) * row_elements;
@@ -756,11 +800,12 @@ fn chunk_short_slots_get_the_step_bits_and_rows_never_change_bits() {
                 if s.rows > 16 {
                     continue;
                 }
-                let bank = s.following * geometry.state_bank()..(s.following + 1) * geometry.state_bank();
+                let bank =
+                    s.following * geometry.state_bank()..(s.following + 1) * geometry.state_bank();
                 assert!(
                     same_bits(&step.mixed[range.clone()], &chunk.mixed[range])
                         && same_bits(&step.state[bank.clone()], &chunk.state[bank]),
-                    "{backend} chunk ROWS {rows}: a {}-row slot differs from the step",
+                    "{backend} prefill: a {}-row slot differs from the step",
                     s.rows
                 );
             }
@@ -782,27 +827,37 @@ fn tape_versions_equal_runs_that_stopped_there() {
     };
     for device in devices() {
         let backend = device.backend().as_str();
-        for chunk in [false, true] {
-            let run = |case: &Case| case.native(&device, chunk, 32, false);
+        for regime in [RowRegime::General, RowRegime::Verify] {
+            let run = |case: &Case| case.execute(&device, regime, false);
             for accepted in 0..verify {
-                let tentative = Case::new(geometry, verify, vec![slot(verify, 1, 1, 2)], 41).with_bf16_activations();
+                let tentative = Case::new(geometry, verify, vec![slot(verify, 1, 1, 2)], 41)
+                    .with_bf16_activations();
                 let first = run(&tentative);
-                let continued = tentative.continued(&first, 3, vec![version(3, 3, 2, 3, accepted)], 42);
+                let continued =
+                    tentative.continued(&first, 3, vec![version(3, 3, 2, 3, accepted)], 42);
                 let from_tape = run(&continued);
                 let stopped =
-                    Case::new(geometry, verify, vec![slot(verify, 1 + accepted, 1, 2)], 41).with_bf16_activations();
+                    Case::new(geometry, verify, vec![slot(verify, 1 + accepted, 1, 2)], 41)
+                        .with_bf16_activations();
                 let reference_first = run(&stopped);
-                let expected = run(&stopped.continued(&reference_first, 3, vec![slot(3, 3, 2, 3)], 42));
+                let expected =
+                    run(&stopped.continued(&reference_first, 3, vec![slot(3, 3, 2, 3)], 42));
                 let bank = |values: &[f32], size: usize| values[3 * size..4 * size].to_vec();
                 assert!(
                     same_bits(&from_tape.mixed, &expected.mixed)
-                        && same_bits(&bank(&from_tape.state, geometry.state_bank()), &bank(&expected.state, geometry.state_bank()))
-                        && same_bits(&bank(&from_tape.window, geometry.window_bank()), &bank(&expected.window, geometry.window_bank())),
-                    "{backend} chunk {chunk}: version (bank, {accepted}) differs from a run that stopped after {} rows",
+                        && same_bits(
+                            &bank(&from_tape.state, geometry.state_bank()),
+                            &bank(&expected.state, geometry.state_bank())
+                        )
+                        && same_bits(
+                            &bank(&from_tape.window, geometry.window_bank()),
+                            &bank(&expected.window, geometry.window_bank())
+                        ),
+                    "{backend} {regime:?}: version (bank, {accepted}) differs from a run that stopped after {} rows",
                     1 + accepted
                 );
                 check(
-                    &format!("{backend} chunk {chunk}: from version (bank, {accepted})"),
+                    &format!("{backend} {regime:?}: from version (bank, {accepted})"),
                     &continued,
                     &from_tape,
                     &continued.host(),
@@ -831,8 +886,15 @@ fn chunk_boundaries_continue_the_state() {
         let backend = device.backend().as_str();
         let mut mixed = Vec::new();
         let mut state: Option<(Case, Outcome)> = None;
-        for (chunk, (first, rows)) in [(0usize, 77usize), (77, 1), (78, 122)].into_iter().enumerate() {
-            let (previous, following) = if chunk == 0 { (1, 3) } else { (2 + chunk, 3 + chunk) };
+        for (chunk, (first, rows)) in [(0usize, 77usize), (77, 1), (78, 122)]
+            .into_iter()
+            .enumerate()
+        {
+            let (previous, following) = if chunk == 0 {
+                (1, 3)
+            } else {
+                (2 + chunk, 3 + chunk)
+            };
             let slots = vec![slot(rows, rows, previous, following)];
             let mut case = match &state {
                 None => Case {
@@ -843,18 +905,34 @@ fn chunk_boundaries_continue_the_state() {
                 Some((case, outcome)) => case.continued(outcome, rows, slots, 0),
             };
             case.projection = whole.projection[first * width..(first + rows) * width].to_vec();
-            let outcome = case.native(&device, true, 32, false);
+            let outcome = case.execute(&device, row_regime(case.rows), false);
             mixed.extend_from_slice(&outcome.mixed);
             state = Some((case, outcome));
         }
         let (_, last) = state.unwrap();
-        check_mixed(&format!("{backend} chunked prefill"), true, &mixed, &expected.mixed, (1e-3, 3e-3));
-        let bank = |values: &[f32], bank: usize| values[bank * geometry.state_bank()..][..geometry.state_bank()].to_vec();
+        check_mixed(
+            &format!("{backend} chunked prefill"),
+            true,
+            &mixed,
+            &expected.mixed,
+            (1e-3, 3e-3),
+        );
+        let bank = |values: &[f32], bank: usize| {
+            values[bank * geometry.state_bank()..][..geometry.state_bank()].to_vec()
+        };
         let (max, rms) = errors(&bank(&last.state, 5), &bank(&expected.state, 2));
         println!("{backend} chunked prefill state: max/rms {max:.3e} rms/rms {rms:.3e}");
-        assert!(max <= 1e-3 && rms <= 1e-4, "{backend}: chunked prefill state differs: {max} {rms}");
-        let window = |values: &[f32], bank: usize| values[bank * geometry.window_bank()..][..geometry.window_bank()].to_vec();
-        assert!(same_bits(&window(&last.window, 5), &window(&expected.window, 2)), "{backend}: chunked window differs");
+        assert!(
+            max <= 1e-3 && rms <= 1e-4,
+            "{backend}: chunked prefill state differs: {max} {rms}"
+        );
+        let window = |values: &[f32], bank: usize| {
+            values[bank * geometry.window_bank()..][..geometry.window_bank()].to_vec()
+        };
+        assert!(
+            same_bits(&window(&last.window, 5), &window(&expected.window, 2)),
+            "{backend}: chunked window differs"
+        );
     }
 }
 
@@ -883,8 +961,12 @@ impl GateCase {
             width,
             rows,
             columns,
-            mixed: (0..rows * channels).map(|_| bf16_round(random.next() * 2.0)).collect(),
-            projection: (0..rows * columns).map(|_| bf16_round(random.next() * 3.0)).collect(),
+            mixed: (0..rows * channels)
+                .map(|_| bf16_round(random.next() * 2.0))
+                .collect(),
+            projection: (0..rows * columns)
+                .map(|_| bf16_round(random.next() * 3.0))
+                .collect(),
             norm: (0..channels).map(|_| 0.5 + random.next()).collect(),
             epsilon: 1e-5,
         }
@@ -904,76 +986,97 @@ impl GateCase {
                         self.mixed[row * channels + channel] as f64 * gate / (1.0 + (-gate).exp())
                     })
                     .collect::<Vec<_>>();
-                let inverse =
-                    1.0 / (gated.iter().map(|v| v * v).sum::<f64>() / span as f64 + self.epsilon as f64).sqrt();
+                let inverse = 1.0
+                    / (gated.iter().map(|v| v * v).sum::<f64>() / span as f64
+                        + self.epsilon as f64)
+                        .sqrt();
                 for (column, value) in gated.iter().enumerate() {
                     let channel = group * span + column;
-                    out[row * channels + channel] = (value * inverse * self.norm[channel] as f64) as f32;
+                    out[row * channels + channel] =
+                        (value * inverse * self.norm[channel] as f64) as f32;
                 }
             }
         }
         out
     }
 
-    /// The portable body executed by the Seismic interpreter (BF16
-    /// activations).
     fn oracle(&self) -> Vec<f32> {
-        use seismic_lang::{
-            entry::ElementBindings,
-            interp::{Arg, Interpreter, OutcomeValue, TensorData},
-            reference_math::ReferenceScalar,
-            registry,
-            types::DType,
-        };
-        let module = crate::common::kernels();
-        let elements = ElementBindings::new().bind("A", registry::dense(DType::BF16));
-        let logical = module
-            .entry(module.entry_named("state_space_gate").unwrap(), &elements)
-            .unwrap();
-        let dense = |dtype, shape: Vec<usize>, values: &[f32]| {
-            TensorData::dense(dtype, shape, values.iter().map(|value| f64::from(*value)).collect())
-        };
-        let mut interpreter = Interpreter::new(&logical);
-        let tensors = vec![
-            dense(DType::BF16, vec![self.rows, self.groups * self.heads, self.width], &self.mixed),
-            dense(DType::BF16, vec![self.rows, self.columns], &self.projection),
-            dense(DType::F32, vec![self.groups, self.heads, self.width], &self.norm),
-        ];
-        let mut arguments = tensors
-            .into_iter()
-            .map(|tensor| Arg::Tensor(interpreter.add_tensor(tensor)))
-            .collect::<Vec<_>>();
-        arguments.push(Arg::Scalar(ReferenceScalar::F32(self.epsilon.to_bits())));
-        let outcome = interpreter.run_bounded(&arguments, u64::MAX).unwrap();
-        let values = match outcome.results().next().unwrap().value() {
-            OutcomeValue::Tensor(reader) => {
-                (0..reader.element_count()).map(|index| reader.read(index).unwrap() as f32).collect()
-            }
-            _ => panic!("normalized rows are a tensor"),
-        };
-        values
+        use evaluate::{activation, f32_arg, floats, portable, read_floats, zeros};
+        let a = Element::bf16();
+        let shape = [self.rows, self.groups * self.heads, self.width];
+        let values = portable::<state_space_gate::Entry>(
+            &state_space_gate::Spec {
+                a,
+                precision: PrecisionContract::Exact,
+            },
+            &[
+                ("M", self.rows),
+                ("G", self.groups),
+                ("U", self.heads),
+                ("P", self.width),
+                ("J", self.columns),
+            ],
+            vec![
+                ("mixed", activation(a, shape, &self.mixed)),
+                (
+                    "projection",
+                    activation(a, [self.rows, self.columns], &self.projection),
+                ),
+                (
+                    "state_norm",
+                    floats([self.groups, self.heads, self.width], &self.norm),
+                ),
+                ("eps", f32_arg(self.epsilon)),
+                ("out", zeros(seismic_lang::types::DType::BF16, shape)),
+            ],
+            &["out"],
+        );
+        read_floats(&values["out"])
     }
-
-    fn native(&self, device: &Device) -> Vec<f32> {
+    fn execute(&self, device: &Device) -> Vec<f32> {
         let charges = seismic::Charges::tally(device);
         let heads = (self.groups * self.heads) as u64;
-        let mixed = tensor(device, Element::bf16(), &[self.rows as u64, heads, self.width as u64], &self.mixed);
-        let projection = tensor(device, Element::bf16(), &[self.rows as u64, self.columns as u64], &self.projection);
-        let norm = tensor(device, Element::f32(), &[self.groups as u64, self.heads as u64, self.width as u64], &self.norm);
-        let out = declared::prepared(
+        let mixed = tensor(
             device,
-            &state_space_gate::native_entry_with(state_space_gate::Elements { A: Element::bf16() }),
-            &NativeSpecialization::new(),
+            Element::bf16(),
+            &[self.rows as u64, heads, self.width as u64],
+            &self.mixed,
+        );
+        let projection = tensor(
+            device,
+            Element::bf16(),
+            &[self.rows as u64, self.columns as u64],
+            &self.projection,
+        );
+        let norm = tensor(
+            device,
+            Element::f32(),
+            &[self.groups as u64, self.heads as u64, self.width as u64],
+            &self.norm,
+        );
+        let mut out = Tensor::zeros(
+            &charges,
+            Element::bf16(),
+            &[self.rows as u64, heads, self.width as u64],
         )
-        .unwrap()
-        .call(&charges, state_space_gate::Args {
-            mixed: &mixed,
-            projection: &projection,
-            state_norm: &norm,
-            epsilon: self.epsilon,
-        })
-        .unwrap()
-        .value;
+        .unwrap();
+        device
+            .prepare_kernel_with_regime::<state_space_gate::Entry>(
+                &state_space_gate::Spec {
+                    a: Element::bf16(),
+                    precision: PrecisionContract::Exact,
+                },
+                row_regime(self.rows),
+            )
+            .unwrap()
+            .dispatch_in_place(&state_space_gate::Args {
+                mixed: &mixed,
+                projection: &projection,
+                state_norm: &norm,
+                eps: self.epsilon,
+                out: &mut out,
+            })
+            .unwrap();
         read(&out)
     }
 }
@@ -984,24 +1087,39 @@ impl GateCase {
 fn gate_matches_the_portable_body_and_host_model() {
     let small = GateCase::new(2, 3, 16, 5, 61);
     let oracle = small.oracle();
-    check_mixed("gate: host vs body", true, &oracle, &small.host(), (1e-6, 3e-3));
+    check_mixed(
+        "gate: host vs body",
+        true,
+        &oracle,
+        &small.host(),
+        (1e-6, 3e-3),
+    );
     for device in devices() {
         let backend = device.backend().as_str();
-        check_mixed(&format!("{backend} gate small"), true, &small.native(&device), &small.host(), (1e-6, 3e-3));
+        check_mixed(
+            &format!("{backend} gate small"),
+            true,
+            &small.execute(&device),
+            &small.host(),
+            (1e-6, 3e-3),
+        );
         for (name, heads) in [("Lightning", 8), ("Super", 16), ("Ultra", 32)] {
             for rows in [1, 16, 70] {
                 let case = GateCase::new(8, heads, 64, rows, 62);
-                check_mixed(&format!("{backend} gate {name} {rows} rows"), true, &case.native(&device), &case.host(), (1e-6, 3e-3));
+                check_mixed(
+                    &format!("{backend} gate {name} {rows} rows"),
+                    true,
+                    &case.execute(&device),
+                    &case.host(),
+                    (1e-6, 3e-3),
+                );
             }
         }
     }
 }
 
-/// Trailing power-of-two padded empty slots (`segments = [actual_rows, actual_rows]`,
-/// `previous = -1`, `following = -1`) leave outputs and all banks bit-identical
-/// to an unpadded launch for both `state_space_step` and `state_space_chunk`.
 #[test]
-fn padded_empty_slots_match_unpadded_for_step_and_chunk() {
+fn padded_empty_slots_preserve_banks_and_outputs() {
     let geometry = Geometry {
         banks: 8,
         tape: 4,
@@ -1012,50 +1130,23 @@ fn padded_empty_slots_match_unpadded_for_step_and_chunk() {
     let active_elems = 6 * geometry.heads * geometry.head_width;
     for device in devices() {
         let backend = device.backend().as_str();
-        for chunk in [false, true] {
-            let expected = case.native(&device, chunk, 16, false);
-            let charges = seismic::Charges::tally(&device);
+        for regime in [RowRegime::General, row_regime(case.rows)] {
+            let expected = case.execute(&device, regime, false);
             let mut bound = case.bind(&device, false);
             bound.slots = SlotTensors::padded(&device, &case.slots, case.rows, 4);
-            let specialization = case.specialization(&device, 16);
-            let activation = case.activation();
-            let mixed: Tensor = if chunk {
-                declared::prepared(
-                    &device,
-                    &state_space_chunk::native_entry_with(state_space_chunk::Elements { A: activation }),
-                    &specialization,
-                )
-                .unwrap()
-                .call(&charges, bound.chunk_args(case.slab_banks))
-                .unwrap()
-                .value
-            } else {
-                declared::prepared(
-                    &device,
-                    &state_space_step::native_entry_with(state_space_step::Elements { A: activation }),
-                    &specialization,
-                )
-                .unwrap()
-                .call(&charges, bound.step_args(case.slab_banks))
-                .unwrap()
-                .value
-            };
-            let actual = Outcome {
-                mixed: read(&mixed),
-                window: read(&bound.window),
-                state: read(&bound.state),
-                tape: read(&bound.tape),
-            };
-            let mode = if chunk { "chunk" } else { "step" };
+            let actual = case.run(&device, regime, bound);
             assert!(
-                same_bits(&actual.mixed[..active_elems], &expected.mixed[..active_elems]),
-                "{backend} {mode}: padded-slot mixed output differs"
+                same_bits(
+                    &actual.mixed[..active_elems],
+                    &expected.mixed[..active_elems]
+                ),
+                "{backend} {regime:?}: padded-slot mixed output differs"
             );
             assert!(
                 same_bits(&actual.window, &expected.window)
                     && same_bits(&actual.state, &expected.state)
                     && same_bits(&actual.tape, &expected.tape),
-                "{backend} {mode}: padded-slot bank arenas differ"
+                "{backend} {regime:?}: padded-slot bank arenas differ"
             );
         }
     }

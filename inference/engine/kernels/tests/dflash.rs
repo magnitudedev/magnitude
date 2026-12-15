@@ -4,10 +4,10 @@
 //! runs everywhere; the accelerator test covers every other device the host
 //! has.
 
-mod declared;
+use seismic::{PrecisionContract, kernel::CertifiedTensor};
 
-use magnitude_kernels::{draft_confidence, feature_rows, tap_rows, token_confidence};
-use seismic::{BackendName, Device, Element, NativeSpecialization, Tensor};
+use magnitude_kernels::entries::{draft_confidence, feature_rows, tap_rows, token_confidence};
+use seismic::{BackendName, Device, Element, Tensor};
 
 fn bf16_round(value: f32) -> f32 {
     let bits = value.to_bits();
@@ -29,11 +29,17 @@ fn bf16_values(bytes: &[u8]) -> Vec<f32> {
 }
 
 fn f32_bytes(values: &[f32]) -> Vec<u8> {
-    values.iter().flat_map(|value| value.to_le_bytes()).collect()
+    values
+        .iter()
+        .flat_map(|value| value.to_le_bytes())
+        .collect()
 }
 
 fn i32_bytes(values: &[i32]) -> Vec<u8> {
-    values.iter().flat_map(|value| value.to_le_bytes()).collect()
+    values
+        .iter()
+        .flat_map(|value| value.to_le_bytes())
+        .collect()
 }
 
 fn values(count: usize, seed: u32) -> Vec<f32> {
@@ -46,50 +52,20 @@ fn values(count: usize, seed: u32) -> Vec<f32> {
         .collect()
 }
 
-/// The entry's declared statics fixed from `extents`, its parameters at
-/// their defaults.
-fn specialization(
-    statics: &[String],
-    defaults: impl Fn(&NativeSpecialization) -> NativeSpecialization,
-    extents: &[(&str, u64)],
-) -> NativeSpecialization {
-    defaults(&statics.iter().fold(NativeSpecialization::new(), |fixed, name| {
-        let (_, value) = extents
-            .iter()
-            .find(|(extent, _)| extent == name)
-            .unwrap_or_else(|| panic!("static {name} has no extent"));
-        fixed.with_static(name.clone(), *value)
-    }))
-}
-
 fn taps_write_their_column_blocks(device: &Device) {
     let charges = seismic::Charges::tally(device);
     for (rows, width, taps) in [(1usize, 64usize, 2usize), (5, 96, 3), (17, 128, 5)] {
-        let extents = [
-            ("M", rows as u64),
-            ("D", width as u64),
-            ("T", taps as u64),
-        ];
-        let entry = tap_rows::native_entry_with(tap_rows::Elements { A: Element::bf16() });
-        let implementation = entry
-            .offered(device)
-            .unwrap()
-            .expect("tap_rows has a native implementation at its elements");
-        let kernel = entry
-            .prepare(
-                device,
-                &specialization(
-                    &implementation.statics,
-                    |fixed| implementation.default_specialization(fixed).unwrap(),
-                    &extents,
-                ),
-            )
+        let kernel = device
+            .prepare_kernel::<tap_rows::Entry>(&tap_rows::Spec {
+                a: Element::bf16(),
+                precision: PrecisionContract::Exact,
+            })
             .unwrap();
         let sentinel = vec![7.0f32; rows * taps * width];
         let mut buffer = Tensor::from_host(
             &charges,
             Element::bf16(),
-            &[rows as u64, (taps * width) as u64],
+            &[rows as u64, taps as u64, width as u64],
             &bf16_bytes(&sentinel),
         )
         .unwrap();
@@ -104,12 +80,10 @@ fn taps_write_their_column_blocks(device: &Device) {
                 &f32_bytes(&residual_values),
             )
             .unwrap();
-            let index = Tensor::from_host(&charges, Element::i32(), &[1], &i32_bytes(&[tap as i32]))
-                .unwrap();
             kernel
-                .call(&charges, tap_rows::Args {
+                .dispatch_in_place(&tap_rows::Args {
                     residual: &residual,
-                    index: &index,
+                    index: tap as u64,
                     taps: &mut buffer,
                 })
                 .unwrap();
@@ -133,25 +107,11 @@ fn features_gather_the_published_rows(device: &Device) {
     let charges = seismic::Charges::tally(device);
     for (rows, width, published) in [(1usize, 64usize, vec![0i32]), (9, 96, vec![8, 0, 3])] {
         let outputs = published.len();
-        let extents = [
-            ("M", rows as u64),
-            ("O", outputs as u64),
-            ("D", width as u64),
-        ];
-        let entry = feature_rows::native_entry_with(feature_rows::Elements { A: Element::bf16() });
-        let implementation = entry
-            .offered(device)
-            .unwrap()
-            .expect("feature_rows has a native implementation at its elements");
-        let kernel = entry
-            .prepare(
-                device,
-                &specialization(
-                    &implementation.statics,
-                    |fixed| implementation.default_specialization(fixed).unwrap(),
-                    &extents,
-                ),
-            )
+        let kernel = device
+            .prepare_kernel::<feature_rows::Entry>(&feature_rows::Spec {
+                a: Element::bf16(),
+                precision: PrecisionContract::Exact,
+            })
             .unwrap();
         let fused_values = values(rows * width, 11);
         let fused = Tensor::from_host(
@@ -163,18 +123,20 @@ fn features_gather_the_published_rows(device: &Device) {
         .unwrap();
         let out_rows = Tensor::from_host(
             &charges,
-            Element::i32(),
+            Element::u32(),
             &[outputs as u64],
             &i32_bytes(&published),
         )
         .unwrap();
-        let features = kernel
-            .call(&charges, feature_rows::Args {
+        let mut features =
+            Tensor::zeros(&charges, Element::bf16(), &[outputs as u64, width as u64]).unwrap();
+        kernel
+            .dispatch_in_place(&feature_rows::Args {
                 fused: &fused,
-                out_rows: &out_rows,
+                out_rows: CertifiedTensor::host(&out_rows),
+                features: &mut features,
             })
-            .unwrap()
-            .value;
+            .unwrap();
         let expected = published
             .iter()
             .flat_map(|&row| {
@@ -195,25 +157,11 @@ fn features_gather_the_published_rows(device: &Device) {
 fn confidence_declines_below_the_threshold(device: &Device) {
     let charges = seismic::Charges::tally(device);
     let (slots, width, rank) = (6usize, 128usize, 32usize);
-    let extents = [
-        ("S", slots as u64),
-        ("D", width as u64),
-        ("R", rank as u64),
-    ];
-    let entry = draft_confidence::native_entry_with(draft_confidence::Elements { A: Element::bf16() });
-    let implementation = entry
-        .offered(device)
-        .unwrap()
-        .expect("draft_confidence has a native implementation at its elements");
-    let kernel = entry
-        .prepare(
-            device,
-            &specialization(
-                &implementation.statics,
-                |fixed| implementation.default_specialization(fixed).unwrap(),
-                &extents,
-            ),
-        )
+    let kernel = device
+        .prepare_kernel::<draft_confidence::Entry>(&draft_confidence::Spec {
+            a: Element::bf16(),
+            precision: PrecisionContract::Exact,
+        })
         .unwrap();
     let feature_values = values(slots * width, 3)
         .into_iter()
@@ -269,43 +217,28 @@ fn confidence_declines_below_the_threshold(device: &Device) {
         &f32_bytes(&weight_values),
     )
     .unwrap();
-    let bias = Tensor::from_host(&charges, Element::f32(), &[1], &f32_bytes(&[bias_value])).unwrap();
-    // Every slot proposes token 10 + slot; slot 0 already failed selection.
-    let initial = (0..slots)
-        .flat_map(|slot| [10 + slot as i32, i32::from(slot == 0)])
-        .collect::<Vec<_>>();
-    let mut selection = Tensor::from_host(
+    let bias =
+        Tensor::from_host(&charges, Element::f32(), &[1], &f32_bytes(&[bias_value])).unwrap();
+    let mut declined = Tensor::zeros(
         &charges,
-        Element::i32(),
-        &[slots as u64, 2],
-        &i32_bytes(&initial),
+        Element::dense(seismic_lang::types::DType::Bool),
+        &[slots as u64],
     )
     .unwrap();
     kernel
-        .call(&charges, draft_confidence::Args {
+        .dispatch_in_place(&draft_confidence::Args {
             features: &features,
             memory: &memory,
             weight: &weight,
             bias: &bias,
             threshold,
-            selection: &mut selection,
+            declined: &mut declined,
         })
         .unwrap();
-    let actual = selection
-        .read_to_host()
-        .unwrap()
-        .chunks_exact(4)
-        .map(|word| i32::from_le_bytes(word.try_into().unwrap()))
-        .collect::<Vec<_>>();
-    let expected = (0..slots)
-        .flat_map(|slot| {
-            let status = if confidences[slot] < threshold {
-                3
-            } else {
-                initial[slot * 2 + 1]
-            };
-            [10 + slot as i32, status]
-        })
+    let actual = declined.read_to_host().unwrap();
+    let expected = confidences
+        .iter()
+        .map(|&x| u8::from(x < threshold))
         .collect::<Vec<_>>();
     assert_eq!(actual, expected, "{:?} draft_confidence", device.backend());
 }
@@ -314,29 +247,23 @@ fn confidence_declines_below_the_threshold(device: &Device) {
 /// it names, and 0 for a selection that failed.
 fn token_confidence_is_the_selected_probability(device: &Device) {
     let charges = seismic::Charges::tally(device);
-    let implementation = token_confidence::native_implementation(device)
-        .unwrap()
-        .expect("token_confidence has a native implementation on every device");
     let (rows, vocabulary) = (5usize, 3001usize);
     // Selection r reads logits row (2 r) mod 5: rows out of order.
-    let row_map = (0..rows).map(|row| (2 * row % rows) as i32).collect::<Vec<_>>();
-    let kernel = declared::prepared(
-        device,
-        &token_confidence::native_entry(),
-        &specialization(
-            &implementation.statics,
-            |fixed| implementation.default_specialization(fixed).unwrap(),
-            &[("M", rows as u64), ("N", rows as u64), ("V", vocabulary as u64)],
-        ),
-    )
-    .unwrap();
+    let row_map = (0..rows)
+        .map(|row| (2 * row % rows) as i32)
+        .collect::<Vec<_>>();
+    let kernel = device
+        .prepare_kernel::<token_confidence::Entry>(&token_confidence::Spec {
+            precision: PrecisionContract::Exact,
+        })
+        .unwrap();
     let logit_values = values(rows * vocabulary, 11)
         .into_iter()
         .map(|value| value / 64.0)
         .collect::<Vec<_>>();
     // Row r selects token 97 r; row 3's selection failed.
     let selection_values = (0..rows)
-        .flat_map(|row| [97 * row as i32, i32::from(row == 3)])
+        .map(|row| if row == 3 { -1 } else { 97 * row as i32 })
         .collect::<Vec<_>>();
     let expected = (0..rows)
         .map(|row| {
@@ -345,7 +272,10 @@ fn token_confidence_is_the_selected_probability(device: &Device) {
             }
             let line = &logit_values[row_map[row] as usize * vocabulary..][..vocabulary];
             let maximum = line.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-            let total = line.iter().map(|logit| (logit - maximum).exp()).sum::<f32>();
+            let total = line
+                .iter()
+                .map(|logit| (logit - maximum).exp())
+                .sum::<f32>();
             (line[97 * row] - maximum).exp() / total
         })
         .collect::<Vec<_>>();
@@ -359,7 +289,7 @@ fn token_confidence_is_the_selected_probability(device: &Device) {
     let selection = Tensor::from_host(
         &charges,
         Element::i32(),
-        &[rows as u64, 2],
+        &[rows as u64],
         &i32_bytes(&selection_values),
     )
     .unwrap();
@@ -371,11 +301,18 @@ fn token_confidence_is_the_selected_probability(device: &Device) {
     )
     .unwrap();
     kernel
-        .call(&charges, token_confidence::Args {
+        .dispatch_in_place(&token_confidence::Args {
             logits: &logits,
-            rows: &Tensor::from_host(&charges, Element::i32(), &[rows as u64], &i32_bytes(&row_map))
+            rows: CertifiedTensor::host(
+                &Tensor::from_host(
+                    &charges,
+                    Element::i32(),
+                    &[rows as u64],
+                    &i32_bytes(&row_map),
+                )
                 .unwrap(),
-            selection: &selection,
+            ),
+            selected: CertifiedTensor::host(&selection),
             confidence: &mut confidence,
         })
         .unwrap();
@@ -411,7 +348,9 @@ fn dflash_entries_match_the_host_model_on_cpu() {
 
 #[test]
 fn dflash_entries_match_the_host_model_on_accelerators() {
-    for device in seismic_native_tests::devices(&[BackendName::Metal, BackendName::Cuda, BackendName::Vulkan]) {
+    for device in
+        seismic_native_tests::devices(&[BackendName::Metal, BackendName::Cuda, BackendName::Vulkan])
+    {
         entries_match_on(&device);
     }
 }

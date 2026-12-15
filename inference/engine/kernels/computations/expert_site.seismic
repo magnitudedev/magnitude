@@ -1,0 +1,120 @@
+// Host worker windows of the routed feed-forward. T is a whole span of
+// panel rows, K the physical record pitch, C the packed input's logical
+// width. K splits start on complete 256-element activation blocks. Keeping
+// the record pitch makes the address of every scale and code unambiguous.
+fn routed_site_project<dim M, dim K, dim T, dim C, W: Numeric>(
+    x:       &[M, C] f32,
+    weight:  &[T, K] W,
+    k_block: Index<(K - C) / 256 + 1>,
+    out:     &mut [M, T] f32,
+) where C >= 1, C <= K {
+    par for (row, n) in (0..M, 0..T) {
+        out[row, n] = contract for k in 0..C {
+            (x[row, k], weight[n, u32(k_block) * 256 + k])
+        };
+    }
+}
+
+// Each worker feeds its partial once, in the site's established K order.
+// Neither scale nor activation commutes with the partition join.
+exact fn routed_site_join<dim N>(
+    partial: &[N] f32,
+    sum:     &mut [N] f32,
+) {
+    par for i in 0..N {
+        sum[i] = sum[i] + partial[i];
+    }
+}
+
+enum UpActivation { Relu2, Gelu, Silu }
+
+exact fn routed_site_activate<
+    dim N, const ACT: UpActivation, const GLU_LIMIT: Option<f32>,
+    const GATE_CAP: Option<f32>, const UP_CAP: Option<f32>,
+>(
+    gate:       Option<&[N] f32>,
+    up:         &[N] f32,
+    gate_scale: f32,
+    up_scale:   f32,
+    out:        &mut [N] f32,
+) where GATE_CAP.is_some() == UP_CAP.is_some(),
+        GATE_CAP.is_none() || (ACT == UpActivation::Silu && GLU_LIMIT.is_none()),
+        GLU_LIMIT.is_none() || (GLU_LIMIT.unwrap() > 0.0 && GLU_LIMIT.unwrap() < inf),
+        GATE_CAP.is_none() || (GATE_CAP.unwrap() > 0.0 && GATE_CAP.unwrap() < inf),
+        UP_CAP.is_none() || (UP_CAP.unwrap() > 0.0 && UP_CAP.unwrap() < inf) {
+    par for i in 0..N {
+        let u = up_scale * up[i];
+        let g = if let Some(values) = gate { gate_scale * values[i] } else { u };
+        out[i] = if gate.is_some() && GATE_CAP.is_some() {
+            // SITU retains the sigmoid of the unmodified gate.
+            let cap = GATE_CAP.unwrap();
+            let other = UP_CAP.unwrap();
+            cap * tanh(g / cap) * sigmoid(g) * (other * tanh(u / other))
+        } else {
+            let a = if let Some(lim) = GLU_LIMIT {
+                if gate.is_some() { if g > lim { lim } else { g } } else { g }
+            } else { g };
+            let activated = match ACT {
+                UpActivation::Silu => a / (1.0 + exp(-a)),
+                UpActivation::Gelu => {
+                    let z = 0.7978846 * (a + 0.044715 * (a * a * a));
+                    a / (1.0 + exp(-2.0 * z))
+                }
+                UpActivation::Relu2 => {
+                    let r = max(a, 0.0);
+                    r * r
+                }
+            };
+            if gate.is_some() {
+                let value = if let Some(lim) = GLU_LIMIT {
+                    // The positive limit orders both endpoints. Keep comparisons
+                    // explicit so NaNs and signed zero retain the input bits.
+                    let low = -lim;
+                    let clipped = if u < low { low } else { u };
+                    if clipped > lim { lim } else { clipped }
+                } else { u };
+                activated * value
+            } else { activated }
+        };
+    }
+}
+
+exact fn routed_site_squares<dim N>(
+    dots: &[N] f32,
+    sum:  &mut [1] f32,
+) {
+    sum[0] = 0.0;
+    for i in 0..N {
+        sum[0] = sum[0] + dots[i] * dots[i];
+    }
+}
+
+// The cross-worker reduction is separate from the parallel channel slices.
+// Each worker sees the same ordered partials for the complete expert row.
+exact fn routed_site_inv_rms<dim W>(
+    sums:   &[W] f32,
+    inv_h:  f32,
+    eps:    f32,
+    result: &mut [1] f32,
+) {
+    result[0] = 0.0;
+    for worker in 0..W {
+        result[0] = result[0] + sums[worker];
+    }
+    result[0] = 1.0 / sqrt(result[0] * inv_h + eps);
+}
+
+// One selected expert contributes to one output row. Keeping the invocation
+// ordered preserves duplicate routing choices and avoids a scatter race.
+exact fn routed_site_accumulate<dim N>(
+    dots:    &[N] f32,
+    weight:  f32,
+    norm:    Option<&[N] f32>,
+    inv_rms: f32,
+    acc:     &mut [N] f32,
+) {
+    par for i in 0..N {
+        let value = if let Some(n) = norm { dots[i] * inv_rms * n[i] } else { dots[i] };
+        acc[i] = acc[i] + weight * value;
+    }
+}

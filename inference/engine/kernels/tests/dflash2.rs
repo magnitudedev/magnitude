@@ -5,14 +5,16 @@
 //! one step of the candidate path. The CPU test runs everywhere; the
 //! accelerator test covers every other device the host has.
 
-mod declared;
-
-use magnitude_kernels::{
+#[path = "common/formation.rs"]
+mod formation;
+use magnitude_kernels::entries::{
     draft_confidence, draft_convolve_input, draft_convolve_residual, draft_convolve_residual_norm,
     draft_gated_rows, draft_path_step, draft_select_chain, draft_top_k, feature_rows,
-    rnn_markov_gate, tap_rows, token_confidence, widen_rows,
+    readout_features_rows, rnn_markov_gate, select_compact_rows, tap_rows, token_confidence,
+    widen_rows,
 };
-use seismic::{BackendName, Device, Element, NativeSpecialization, Tensor};
+use seismic::{BackendName, Device, Element, Tensor};
+use seismic::{PrecisionContract, kernel::CertifiedTensor};
 
 fn bf16_round(value: f32) -> f32 {
     let bits = value.to_bits();
@@ -71,24 +73,6 @@ fn values(count: usize, seed: u32) -> Vec<f32> {
         .collect()
 }
 
-fn specialization(
-    statics: &[String],
-    defaults: impl Fn(&NativeSpecialization) -> NativeSpecialization,
-    extents: &[(&str, u64)],
-) -> NativeSpecialization {
-    defaults(
-        &statics
-            .iter()
-            .fold(NativeSpecialization::new(), |fixed, name| {
-                let (_, value) = extents
-                    .iter()
-                    .find(|(extent, _)| extent == name)
-                    .unwrap_or_else(|| panic!("static {name} has no extent"));
-                fixed.with_static(name.clone(), *value)
-            }),
-    )
-}
-
 fn tensor(device: &Device, element: Element, shape: &[usize], bytes: &[u8]) -> Tensor {
     let charges = seismic::Charges::tally(device);
     let shape = shape
@@ -143,12 +127,6 @@ fn convolutions_restart_at_every_block(device: &Device) {
     let charges = seismic::Charges::tally(device);
     let (rows, groups, channels, taps, block) = (10usize, 4usize, 8usize, 3usize, 4u32);
     let width = groups * channels;
-    let extents = [
-        ("M", rows as u64),
-        ("G", groups as u64),
-        ("C", channels as u64),
-        ("K", taps as u64),
-    ];
     let input_values = values(rows * width, 1)
         .into_iter()
         .map(bf16_round)
@@ -169,43 +147,37 @@ fn convolutions_restart_at_every_block(device: &Device) {
     let base = tensor(
         device,
         Element::f32(),
-        &[2, taps, width],
+        &[2, taps, groups, channels],
         &f32_bytes(&base_values),
     );
 
-    let entry = draft_convolve_input::native_entry_with(draft_convolve_input::Elements {
-        A: Element::bf16(),
-        Y: Element::bf16(),
-    });
-    let implementation = entry
-        .offered(device)
-        .unwrap()
-        .expect("draft_convolve_input has a native implementation at its elements");
-    let kernel = entry
-        .prepare(
-            device,
-            &specialization(
-                &implementation.statics,
-                |fixed| implementation.default_specialization(fixed).unwrap(),
-                &extents,
-            ),
-        )
-        .unwrap();
     let input = tensor(
         device,
         Element::bf16(),
-        &[rows, width],
+        &[rows, groups, channels],
         &bf16_bytes(&input_values),
     );
-    let convolved = kernel
-        .call(&charges, draft_convolve_input::Args {
+    let mut convolved = Tensor::zeros(
+        &charges,
+        Element::bf16(),
+        &[rows as u64, groups as u64, channels as u64],
+    )
+    .unwrap();
+    device
+        .prepare_kernel::<draft_convolve_input::Entry>(&draft_convolve_input::Spec {
+            a: Element::bf16(),
+            y: Element::bf16(),
+            precision: PrecisionContract::Exact,
+        })
+        .unwrap()
+        .dispatch_in_place(&draft_convolve_input::Args {
             input: &input,
             dynamic: &dynamic,
             base: &base,
             block,
+            out: &mut convolved,
         })
-        .unwrap()
-        .value;
+        .unwrap();
     let expected = convolve(
         rows,
         groups,
@@ -227,41 +199,38 @@ fn convolutions_restart_at_every_block(device: &Device) {
         &format!("{:?} draft_convolve_input", device.backend()),
     );
 
-    let implementation = draft_convolve_residual::native_implementation(device)
-        .unwrap()
-        .expect("draft_convolve_residual has a native implementation on every device");
-    let kernel = declared::prepared(
-        device,
-        &draft_convolve_residual::native_entry(),
-        &specialization(
-            &implementation.statics,
-            |fixed| implementation.default_specialization(fixed).unwrap(),
-            &extents,
-        ),
-    )
-    .unwrap();
     let output = tensor(
         device,
         Element::f32(),
-        &[rows, width],
+        &[rows, groups, channels],
         &f32_bytes(&output_values),
     );
     let residual = tensor(
         device,
         Element::f32(),
-        &[rows, width],
+        &[rows, groups, channels],
         &f32_bytes(&residual_values),
     );
-    let finished = kernel
-        .call(&charges, draft_convolve_residual::Args {
+    let mut finished = Tensor::zeros(
+        &charges,
+        Element::f32(),
+        &[rows as u64, groups as u64, channels as u64],
+    )
+    .unwrap();
+    device
+        .prepare_kernel::<draft_convolve_residual::Entry>(&draft_convolve_residual::Spec {
+            precision: PrecisionContract::Exact,
+        })
+        .unwrap()
+        .dispatch_in_place(&draft_convolve_residual::Args {
             residual: &residual,
             output: &output,
             dynamic: &dynamic,
             base: &base,
             block,
+            out: &mut finished,
         })
-        .unwrap()
-        .value;
+        .unwrap();
     let expected = convolve(
         rows,
         groups,
@@ -285,41 +254,52 @@ fn convolutions_restart_at_every_block(device: &Device) {
     );
 
     // Also verify draft_convolve_residual_norm matches residual + RMSNorm.
-    let norm_values = (0..width).map(|i| 0.75 + 0.01 * (i % 19) as f32).collect::<Vec<_>>();
-    let norm_tensor = tensor(device, Element::bf16(), &[width], &bf16_bytes(&norm_values));
+    let norm_values = (0..width)
+        .map(|i| 0.75 + 0.01 * (i % 19) as f32)
+        .collect::<Vec<_>>();
+    let norm_tensor = tensor(
+        device,
+        Element::bf16(),
+        &[groups, channels],
+        &bf16_bytes(&norm_values),
+    );
+
     let epsilon = 1.0e-6f32;
-    let fused_entry =
-        draft_convolve_residual_norm::native_entry_with(draft_convolve_residual_norm::Elements {
-            NW: Element::bf16(),
-            A: Element::bf16(),
-        });
-    let fused_impl = fused_entry
-        .offered(device)
-        .unwrap()
-        .expect("draft_convolve_residual_norm has a native implementation");
-    let fused_kernel = fused_entry
-        .prepare(
-            device,
-            &specialization(
-                &fused_impl.statics,
-                |fixed| fused_impl.default_specialization(fixed).unwrap(),
-                &extents,
-            ),
+    let mut next = Tensor::zeros(
+        &charges,
+        Element::f32(),
+        &[rows as u64, groups as u64, channels as u64],
+    )
+    .unwrap();
+    let mut normed = Tensor::zeros(
+        &charges,
+        Element::bf16(),
+        &[rows as u64, groups as u64, channels as u64],
+    )
+    .unwrap();
+    device
+        .prepare_kernel::<draft_convolve_residual_norm::Entry>(
+            &draft_convolve_residual_norm::Spec {
+                a: Element::bf16(),
+                nw: Element::bf16(),
+                precision: PrecisionContract::Exact,
+            },
         )
-        .unwrap();
-    let fused = fused_kernel
-        .call(&charges, draft_convolve_residual_norm::Args {
+        .unwrap()
+        .dispatch_in_place(&draft_convolve_residual_norm::Args {
             residual: &residual,
             output: &output,
             dynamic: &dynamic,
             base: &base,
             norm: &norm_tensor,
             block,
-            epsilon,
+            eps: epsilon,
+            next: &mut next,
+            normed: &mut normed,
         })
         .unwrap();
     close(
-        &f32_values(&fused.r0.read_to_host().unwrap()),
+        &f32_values(&next.read_to_host().unwrap()),
         &expected,
         1.0e-5,
         &format!("{:?} draft_convolve_residual_norm next", device.backend()),
@@ -335,7 +315,7 @@ fn convolutions_restart_at_every_block(device: &Device) {
         }
     }
     close(
-        &bf16_values(&fused.r1.read_to_host().unwrap()),
+        &bf16_values(&normed.read_to_host().unwrap()),
         &expected_normed,
         1.0e-2,
         &format!("{:?} draft_convolve_residual_norm normed", device.backend()),
@@ -345,21 +325,6 @@ fn convolutions_restart_at_every_block(device: &Device) {
 fn gated_rows_are_silu_times_up(device: &Device) {
     let charges = seismic::Charges::tally(device);
     let (rows, width) = (3usize, 300usize);
-    let entry = draft_gated_rows::native_entry_with(draft_gated_rows::Elements { A: Element::bf16() });
-    let implementation = entry
-        .offered(device)
-        .unwrap()
-        .expect("draft_gated_rows has a native implementation at its elements");
-    let kernel = entry
-        .prepare(
-            device,
-            &specialization(
-                &implementation.statics,
-                |fixed| implementation.default_specialization(fixed).unwrap(),
-                &[("M", rows as u64), ("F", width as u64)],
-            ),
-        )
-        .unwrap();
     let gate_values = values(rows * width, 6)
         .into_iter()
         .map(bf16_round)
@@ -368,8 +333,14 @@ fn gated_rows_are_silu_times_up(device: &Device) {
         .into_iter()
         .map(bf16_round)
         .collect::<Vec<_>>();
-    let gated = kernel
-        .call(&charges, draft_gated_rows::Args {
+    let mut gated = Tensor::zeros(&charges, Element::bf16(), &[rows as u64, width as u64]).unwrap();
+    device
+        .prepare_kernel::<draft_gated_rows::Entry>(&draft_gated_rows::Spec {
+            a: Element::bf16(),
+            precision: PrecisionContract::Exact,
+        })
+        .unwrap()
+        .dispatch_in_place(&draft_gated_rows::Args {
             gate: &tensor(
                 device,
                 Element::bf16(),
@@ -382,9 +353,9 @@ fn gated_rows_are_silu_times_up(device: &Device) {
                 &[rows, width],
                 &bf16_bytes(&up_values),
             ),
+            out: &mut gated,
         })
-        .unwrap()
-        .value;
+        .unwrap();
     let expected = gate_values
         .iter()
         .zip(&up_values)
@@ -397,9 +368,128 @@ fn gated_rows_are_silu_times_up(device: &Device) {
         &format!("{:?} draft_gated_rows", device.backend()),
     );
 }
+fn top_k(
+    device: &Device,
+    rows: usize,
+    vocabulary: usize,
+    count: usize,
+    logits: &[f32],
+) -> (Tensor, Tensor) {
+    let mut candidates = tensor(
+        device,
+        Element::i32(),
+        &[rows, count],
+        &i32_bytes(&vec![-7; rows * count]),
+    );
+    let mut unary = tensor(
+        device,
+        Element::f32(),
+        &[rows, count],
+        &f32_bytes(&vec![f32::NAN; rows * count]),
+    );
+    device
+        .prepare_kernel::<draft_top_k::Entry>(&draft_top_k::Spec {
+            k: count as u32,
+            precision: PrecisionContract::Exact,
+        })
+        .unwrap()
+        .dispatch_in_place(&draft_top_k::Args {
+            logits: &tensor(
+                device,
+                Element::f32(),
+                &[rows, vocabulary],
+                &f32_bytes(logits),
+            ),
+            candidates: &mut candidates,
+            unary: &mut unary,
+        })
+        .unwrap();
+    (candidates, unary)
+}
+fn select(
+    device: &Device,
+    table: &Tensor,
+    anchors: &[i32],
+    candidates: &Tensor,
+    unary: &Tensor,
+    hidden: &[f32],
+    successor: &[f32],
+) -> Vec<i32> {
+    let slots = anchors.len();
+    let rank = table.extents()[1] as usize;
+    let steps = candidates.extents()[0] as usize / slots;
+    let count = candidates.extents()[1] as usize;
+    let shape = [steps as u64, slots as u64, count as u64];
+    let charges = seismic::Charges::tally(device);
+    let mut selection =
+        Tensor::zeros(&charges, Element::i32(), &[steps as u64, slots as u64]).unwrap();
+    device
+        .prepare_kernel::<draft_select_chain::Entry>(&draft_select_chain::Spec {
+            a: Element::bf16(),
+            ew: table.element(),
+            precision: PrecisionContract::Exact,
+        })
+        .unwrap()
+        .dispatch_in_place(&draft_select_chain::Args {
+            table,
+            anchors: CertifiedTensor::host(&tensor(
+                device,
+                Element::i32(),
+                &[slots],
+                &i32_bytes(anchors),
+            )),
+            candidates: CertifiedTensor::host(&candidates.reshape(&shape).unwrap()),
+            unary: &unary.reshape(&shape).unwrap(),
+            hidden: &tensor(
+                device,
+                Element::bf16(),
+                &[steps, slots, rank],
+                &bf16_bytes(hidden),
+            ),
+            successor: &tensor(
+                device,
+                Element::bf16(),
+                &[steps, slots, count, rank],
+                &bf16_bytes(successor),
+            ),
+            selection: &mut selection,
+        })
+        .unwrap();
+    i32_values(&selection.read_to_host().unwrap())
+}
+#[test]
+fn draft_top_k_exact_excludes_nan_payloads_and_distinguishes_empty_from_negative_infinity() {
+    for device in seismic_native_tests::every_device() {
+        for v in [1usize, 2, 128] {
+            // The exact entry excludes NaNs even for a singleton. A valid
+            // -infinity has the same score as an empty slot but a real index.
+            let mut logits: Vec<_> = [0x7fc0_0001, 0xffc0_0002]
+                .into_iter()
+                .map(f32::from_bits)
+                .cycle()
+                .take(3 * v)
+                .collect();
+            logits[2 * v - 1] = f32::NEG_INFINITY;
+            logits[3 * v - 1] = 0.;
+            logits[2 * v] = -0.;
+            let (candidates, unary) = top_k(&device, 3, v, 1, &logits);
+            assert_eq!(
+                candidates.read_to_host().unwrap(),
+                i32_bytes(&[-1, (v - 1) as i32, 0]),
+                "{:?} V={v} excludes NaNs and breaks zero ties by index",
+                device.backend()
+            );
+            assert_eq!(
+                unary.read_to_host().unwrap(),
+                f32_bytes(&[f32::NEG_INFINITY, f32::NEG_INFINITY, 0.]),
+                "{:?} V={v} canonicalizes the winning negative zero",
+                device.backend()
+            );
+        }
+    }
+}
 
 fn top_k_orders_by_value_then_token(device: &Device, vocabulary: usize, count: usize) {
-    let charges = seismic::Charges::tally(device);
     let rows = 3usize;
     let mut logits = values(rows * vocabulary, 8);
     // Ties: row 1 holds its maximum at tokens 900 and 7; row 2 at 3 tokens.
@@ -417,47 +507,7 @@ fn top_k_orders_by_value_then_token(device: &Device, vocabulary: usize, count: u
     if vocabulary > 65_536 {
         logits[2 * vocabulary + 79_469] = 11.0;
     }
-    let implementation = draft_top_k::native_implementation(device)
-        .unwrap()
-        .expect("draft_top_k has a native implementation on every device");
-    let kernel = declared::prepared(
-        device,
-        &draft_top_k::native_entry(),
-        &specialization(
-            &implementation.statics,
-            |fixed| implementation.default_specialization(fixed).unwrap(),
-            &[
-                ("M", rows as u64),
-                ("V", vocabulary as u64),
-                ("K", count as u64),
-            ],
-        ),
-    )
-    .unwrap();
-    let mut candidates = tensor(
-        device,
-        Element::i32(),
-        &[rows * count, 2],
-        &i32_bytes(&vec![-7; rows * count * 2]),
-    );
-    let mut unary = tensor(
-        device,
-        Element::f32(),
-        &[rows, count],
-        &f32_bytes(&vec![0.0; rows * count]),
-    );
-    kernel
-        .call(&charges, draft_top_k::Args {
-            logits: &tensor(
-                device,
-                Element::f32(),
-                &[rows, vocabulary],
-                &f32_bytes(&logits),
-            ),
-            candidates: &mut candidates,
-            unary: &mut unary,
-        })
-        .unwrap();
+    let (candidates, unary) = top_k(device, rows, vocabulary, count, &logits);
     let mut expected_tokens = Vec::new();
     let mut expected_values = Vec::new();
     for row in 0..rows {
@@ -465,7 +515,7 @@ fn top_k_orders_by_value_then_token(device: &Device, vocabulary: usize, count: u
         let line = &logits[row * vocabulary..][..vocabulary];
         order.sort_by(|a, b| line[*b].total_cmp(&line[*a]).then(a.cmp(b)));
         for &token in &order[..count] {
-            expected_tokens.extend([token as i32, 0]);
+            expected_tokens.push(token as i32);
             expected_values.push(line[token]);
         }
     }
@@ -497,10 +547,6 @@ fn path_step_selects_the_best_joint_score(device: &Device) {
     let tokens = (0..slots * count)
         .map(|index| 100 + index as i32)
         .collect::<Vec<_>>();
-    let candidate_rows = tokens
-        .iter()
-        .flat_map(|token| [*token, 0])
-        .collect::<Vec<_>>();
     let score = |slot: usize, candidate: usize| {
         (0..rank)
             .map(|r| {
@@ -525,63 +571,52 @@ fn path_step_selects_the_best_joint_score(device: &Device) {
             sorted[count - 1] - sorted[count - 2] > 1.0e-3,
             "fixture has a clear winner"
         );
-        expected.extend([tokens[slot * count + best], 0]);
+        expected.push(tokens[slot * count + best]);
     }
-    let entry = draft_path_step::native_entry_with(draft_path_step::Elements { A: Element::bf16() });
-    let implementation = entry
-        .offered(device)
-        .unwrap()
-        .expect("draft_path_step has a native implementation at its elements");
-    let kernel = entry
-        .prepare(
-            device,
-            &specialization(
-                &implementation.statics,
-                |fixed| implementation.default_specialization(fixed).unwrap(),
-                &[("S", slots as u64), ("K", count as u64), ("R", rank as u64)],
-            ),
-        )
-        .unwrap();
-    let mut selection = tensor(
-        device,
-        Element::i32(),
-        &[slots, 2],
-        &i32_bytes(&vec![-1; slots * 2]),
-    );
-    kernel
-        .call(&charges, draft_path_step::Args {
-            candidates: &tensor(
-                device,
-                Element::i32(),
-                &[slots * count, 2],
-                &i32_bytes(&candidate_rows),
-            ),
-            unary: &tensor(
-                device,
-                Element::f32(),
-                &[slots, count],
-                &f32_bytes(&unary_values),
-            ),
-            hidden: &tensor(
-                device,
-                Element::bf16(),
-                &[slots, rank],
-                &bf16_bytes(&hidden_values),
-            ),
-            predecessor: &tensor(
-                device,
-                Element::bf16(),
-                &[slots, rank],
-                &bf16_bytes(&predecessor_values),
-            ),
-            successor: &tensor(
-                device,
-                Element::bf16(),
-                &[slots * count, rank],
-                &bf16_bytes(&successor_values),
-            ),
-            selection: &mut selection,
+    let mut selection = Tensor::zeros(&charges, Element::i32(), &[slots as u64]).unwrap();
+    device
+        .prepare_kernel::<draft_path_step::Entry>(&draft_path_step::Spec {
+            a: Element::bf16(),
+            precision: PrecisionContract::Exact,
         })
+        .unwrap()
+        .dispatch_with_dims(
+            &draft_path_step::Args {
+                candidates: CertifiedTensor::host(&tensor(
+                    device,
+                    Element::i32(),
+                    &[slots, count],
+                    &i32_bytes(&tokens),
+                )),
+                unary: &tensor(
+                    device,
+                    Element::f32(),
+                    &[slots, count],
+                    &f32_bytes(&unary_values),
+                ),
+                hidden: &tensor(
+                    device,
+                    Element::bf16(),
+                    &[slots, rank],
+                    &bf16_bytes(&hidden_values),
+                ),
+                predecessor: &tensor(
+                    device,
+                    Element::bf16(),
+                    &[slots, rank],
+                    &bf16_bytes(&predecessor_values),
+                ),
+                successor: &tensor(
+                    device,
+                    Element::bf16(),
+                    &[slots, count, rank],
+                    &bf16_bytes(&successor_values),
+                ),
+                selection: &mut selection,
+            },
+            &Default::default(),
+            &[("V", 128)],
+        )
         .unwrap();
     assert_eq!(
         i32_values(&selection.read_to_host().unwrap()),
@@ -599,8 +634,7 @@ fn select_chain_matches_host_model_for_table(
     dims: (usize, usize, usize, usize, usize),
 ) {
     let (steps, slots, count, rank, vocab) = dims;
-    let charges = seismic::Charges::tally(device);
-    let anchors = [12i32, 0, -1, 0, 37, 0];
+    let anchors = [12i32, -1, 37];
     let outputs = steps * slots;
     let hidden_values = (0..outputs * rank)
         .map(|i| bf16_round(((i * 7 + 3) % 29) as f32 / 10.0 - 1.4))
@@ -614,11 +648,10 @@ fn select_chain_matches_host_model_for_table(
     let tokens = (0..outputs * count)
         .map(|i| ((i * 23 + 9) % vocab) as i32)
         .collect::<Vec<_>>();
-    let candidate_rows = tokens.iter().flat_map(|&t| [t, 0]).collect::<Vec<_>>();
 
-    let mut expected = vec![0i32; outputs * 2];
+    let mut expected = vec![-1; outputs];
     for slot in 0..slots {
-        let mut prev = anchors[slot * 2];
+        let mut prev = anchors[slot];
         for step in 0..steps {
             let row = step * slots + slot;
             let mut best_score = f32::NEG_INFINITY;
@@ -640,75 +673,34 @@ fn select_chain_matches_host_model_for_table(
                 }
             }
             let chosen = tokens[row * count + best_cand];
-            expected[row * 2] = chosen;
-            expected[row * 2 + 1] = 0;
+            expected[row] = chosen;
             prev = chosen;
         }
     }
 
-    let entry = draft_select_chain::native_entry_with(draft_select_chain::Elements {
-        EW: table_element,
-        A: Element::bf16(),
-    });
-    let implementation = entry
-        .offered(device)
-        .unwrap()
-        .expect("draft_select_chain has a native implementation at its elements");
-    let kernel = entry
-        .prepare(
-            device,
-            &specialization(
-                &implementation.statics,
-                |fixed| implementation.default_specialization(fixed).unwrap(),
-                &[
-                    ("P", steps as u64),
-                    ("S", slots as u64),
-                    ("K", count as u64),
-                    ("R", rank as u64),
-                    ("V", vocab as u64),
-                ],
-            ),
-        )
-        .unwrap();
-    let mut selection = tensor(
+    let table = tensor(device, table_element, &[vocab, rank], table_bytes);
+    let candidates = tensor(
         device,
         Element::i32(),
-        &[outputs, 2],
-        &i32_bytes(&vec![-1; outputs * 2]),
+        &[outputs, count],
+        &i32_bytes(&tokens),
     );
-    kernel
-        .call(&charges, draft_select_chain::Args {
-            table: &tensor(device, table_element, &[vocab, rank], table_bytes),
-            anchors: &tensor(device, Element::i32(), &[slots, 2], &i32_bytes(&anchors)),
-            candidates: &tensor(
-                device,
-                Element::i32(),
-                &[outputs * count, 2],
-                &i32_bytes(&candidate_rows),
-            ),
-            unary: &tensor(
-                device,
-                Element::f32(),
-                &[outputs, count],
-                &f32_bytes(&unary_values),
-            ),
-            hidden: &tensor(
-                device,
-                Element::bf16(),
-                &[outputs, rank],
-                &bf16_bytes(&hidden_values),
-            ),
-            successor: &tensor(
-                device,
-                Element::bf16(),
-                &[outputs * count, rank],
-                &bf16_bytes(&successor_values),
-            ),
-            selection: &mut selection,
-        })
-        .unwrap();
+    let unary = tensor(
+        device,
+        Element::f32(),
+        &[outputs, count],
+        &f32_bytes(&unary_values),
+    );
     assert_eq!(
-        i32_values(&selection.read_to_host().unwrap()),
+        select(
+            device,
+            &table,
+            &anchors,
+            &candidates,
+            &unary,
+            &hidden_values,
+            &successor_values
+        ),
         expected,
         "{:?} draft_select_chain ({:?})",
         device.backend(),
@@ -733,10 +725,9 @@ fn select_chain_matches_multi_step_host_model(device: &Device) {
     // (as DFlash2 drafters like Qwen3.8-Flash-Next-DFlash2-Q8_0 use).
     let (packed_rank, packed_vocab) = (256usize, 64usize);
     let shape = [packed_vocab as u64, packed_rank as u64];
-    for (source_name, resident_name, seed) in [
-        ("gguf_q8_0", "q8g32s", 17u32),
-        ("gguf_q4_k", "q4k", 29u32),
-    ] {
+    for (source_name, resident_name, seed) in
+        [("gguf_q8_0", "q8g32s", 17u32), ("gguf_q4_k", "q4k", 29u32)]
+    {
         let source = Element::named(source_name).unwrap();
         let resident = Element::stored(resident_name, device.backend().resident_layout()).unwrap();
         let raw_len = source.canonical_byte_len(&shape).unwrap() as usize;
@@ -763,127 +754,41 @@ fn select_chain_matches_multi_step_host_model(device: &Device) {
 
 #[test]
 fn vulkan_dflash2_kernels_form() {
-    use seismic::coverage::{form_requests, InProcess, Progress, Toolchain};
-    use seismic::{Entry, KernelRequest};
+    let target = formation::floor(BackendName::Vulkan);
+    macro_rules! form { ($($entry:ident),*)=>{$(
+formation::form::<$entry::Entry>(&target,&formation::bindings::<$entry::Entry>(),seismic::kernel::RowRegime::General);
+)*} }
+    form!(
+        tap_rows,
+        feature_rows,
+        widen_rows,
+        draft_confidence,
+        token_confidence,
+        draft_convolve_input,
+        draft_convolve_residual,
+        draft_convolve_residual_norm,
+        draft_gated_rows,
+        draft_top_k,
+        draft_path_step,
+        rnn_markov_gate,
+        readout_features_rows,
+        select_compact_rows
+    );
     use seismic_lang::registry::Layout;
-
-    let module = magnitude_kernels::module().unwrap();
-    let toolchain = Toolchain::open(BackendName::Vulkan).expect("Vulkan forms on every host");
-    let mut requests = vec![
-        KernelRequest {
-            backend: BackendName::Vulkan,
-            entry: tap_rows::Entry::NAME,
-            elements: [("A".to_string(), Element::bf16())].into_iter().collect(),
-            statics: Default::default(),
-        },
-        KernelRequest {
-            backend: BackendName::Vulkan,
-            entry: feature_rows::Entry::NAME,
-            elements: [("A".to_string(), Element::bf16())].into_iter().collect(),
-            statics: Default::default(),
-        },
-        KernelRequest {
-            backend: BackendName::Vulkan,
-            entry: widen_rows::Entry::NAME,
-            elements: [("A".to_string(), Element::bf16())].into_iter().collect(),
-            statics: Default::default(),
-        },
-        KernelRequest {
-            backend: BackendName::Vulkan,
-            entry: draft_confidence::Entry::NAME,
-            elements: [("A".to_string(), Element::bf16())].into_iter().collect(),
-            statics: Default::default(),
-        },
-        KernelRequest {
-            backend: BackendName::Vulkan,
-            entry: token_confidence::Entry::NAME,
-            elements: Default::default(),
-            statics: Default::default(),
-        },
-        KernelRequest {
-            backend: BackendName::Vulkan,
-            entry: draft_convolve_input::Entry::NAME,
-            elements: [
-                ("A".to_string(), Element::bf16()),
-                ("Y".to_string(), Element::bf16()),
-            ]
-            .into_iter()
-            .collect(),
-            statics: Default::default(),
-        },
-        KernelRequest {
-            backend: BackendName::Vulkan,
-            entry: draft_convolve_residual::Entry::NAME,
-            elements: Default::default(),
-            statics: Default::default(),
-        },
-        KernelRequest {
-            backend: BackendName::Vulkan,
-            entry: draft_convolve_residual_norm::Entry::NAME,
-            elements: [
-                ("NW".to_string(), Element::bf16()),
-                ("A".to_string(), Element::bf16()),
-            ]
-            .into_iter()
-            .collect(),
-            statics: Default::default(),
-        },
-        KernelRequest {
-            backend: BackendName::Vulkan,
-            entry: draft_gated_rows::Entry::NAME,
-            elements: [("A".to_string(), Element::bf16())].into_iter().collect(),
-            statics: Default::default(),
-        },
-        KernelRequest {
-            backend: BackendName::Vulkan,
-            entry: draft_top_k::Entry::NAME,
-            elements: Default::default(),
-            statics: Default::default(),
-        },
-        KernelRequest {
-            backend: BackendName::Vulkan,
-            entry: draft_path_step::Entry::NAME,
-            elements: [("A".to_string(), Element::bf16())].into_iter().collect(),
-            statics: Default::default(),
-        },
-        KernelRequest {
-            backend: BackendName::Vulkan,
-            entry: rnn_markov_gate::Entry::NAME,
-            elements: [("A".to_string(), Element::bf16())].into_iter().collect(),
-            statics: Default::default(),
-        },
-    ];
     for ew in [
         Element::bf16(),
         Element::stored("q8g32s", Layout::Rows16).unwrap(),
         Element::stored("q4k", Layout::Rows16).unwrap(),
     ] {
-        requests.push(KernelRequest {
-            backend: BackendName::Vulkan,
-            entry: draft_select_chain::Entry::NAME,
-            elements: [
-                ("EW".to_string(), ew),
-                ("A".to_string(), Element::bf16()),
-            ]
-            .into_iter()
-            .collect(),
-            statics: [("R".to_string(), 256)].into_iter().collect(),
-        });
+        formation::prepare::<draft_select_chain::Entry>(
+            &target,
+            &draft_select_chain::Spec {
+                a: Element::bf16(),
+                ew,
+                precision: PrecisionContract::Exact,
+            },
+        );
     }
-
-    let results = form_requests(&module, &toolchain, &InProcess, &requests, &Progress::default());
-    let failures = requests
-        .iter()
-        .zip(results)
-        .filter_map(|(request, result)| result.err().map(|error| format!("{request}: {error}")))
-        .collect::<Vec<_>>();
-    assert!(
-        failures.is_empty(),
-        "{} of {} Vulkan DFlash2 requests failed to form:\n{}",
-        failures.len(),
-        requests.len(),
-        failures.join("\n"),
-    );
 }
 
 fn entries_match_on(device: &Device) {
@@ -903,34 +808,37 @@ fn dflash2_entries_match_the_host_model_on_cpu() {
 
 #[test]
 fn dflash2_entries_match_the_host_model_on_accelerators() {
-    for device in seismic_native_tests::devices(&[BackendName::Metal, BackendName::Cuda, BackendName::Vulkan]) {
+    for device in
+        seismic_native_tests::devices(&[BackendName::Metal, BackendName::Cuda, BackendName::Vulkan])
+    {
         entries_match_on(&device);
     }
 }
 
 #[test]
 fn partitioned_top_k_matches_full_vocabulary_on_accelerators() {
-    for device in seismic_native_tests::devices(&[
-        BackendName::Metal,
-        BackendName::Cuda,
-        BackendName::Vulkan,
-    ]) {
+    for device in
+        seismic_native_tests::devices(&[BackendName::Metal, BackendName::Cuda, BackendName::Vulkan])
+    {
         let backend = device.backend();
         for vocabulary in [8192usize, 8193, 8199, 65_536, 248_320] {
             top_k_orders_by_value_then_token(&device, vocabulary, 16);
-            eprintln!("{backend:?} partitioned top-k V={vocabulary} K=16 passed exact host comparison");
+            eprintln!(
+                "{backend:?} partitioned top-k V={vocabulary} K=16 passed exact host comparison"
+            );
         }
-        // Small-K register-resident top-16 paths (K=1 for RNN Markov, K=8, K=16)
-        // plus shortlist K=64 (tile merge) and K=128 (streaming merge on V=248_320)
-        // with heavy cross-partition ties at the K-th rank.
         for count in [1usize, 8, 64, 128] {
             top_k_orders_by_value_then_token(&device, 248_320, count);
-            eprintln!("{backend:?} partitioned top-k V=248320 K={count} passed exact host comparison");
+            eprintln!(
+                "{backend:?} partitioned top-k V=248320 K={count} passed exact host comparison"
+            );
         }
         top_k_breaks_heavy_ties_across_partitions(&device);
         top_k_shortlist_sparse_matches_host(&device, 248_320, 16);
         top_k_shortlist_sparse_matches_host(&device, 248_320, 64);
-        eprintln!("{backend:?} shortlist-sparse top-k V=248320 K=16,64 passed exact host comparison");
+        eprintln!(
+            "{backend:?} shortlist-sparse top-k V=248320 K=16,64 passed exact host comparison"
+        );
     }
 }
 
@@ -939,7 +847,6 @@ fn partitioned_top_k_matches_full_vocabulary_on_accelerators() {
 /// `[O, 248_320]`, followed by `draft_top_k` (`K=16` and `K=64`). Every
 /// selected token must match the host reference and stay strictly in `0..V`.
 fn top_k_shortlist_sparse_matches_host(device: &Device, vocabulary: usize, count: usize) {
-    let charges = seismic::Charges::tally(device);
     let rows = 3usize;
     let mut logits = vec![f32::NEG_INFINITY; rows * vocabulary];
     // Row 0: 64 finite shortlist entries scattered across the full 248,320 vocab
@@ -974,51 +881,7 @@ fn top_k_shortlist_sparse_matches_host(device: &Device, vocabulary: usize, count
         logits[2 * vocabulary + tok] = 3.0 - (i as f32) * 0.5;
     }
 
-    let implementation = draft_top_k::native_implementation(device)
-        .unwrap()
-        .expect("draft_top_k has a native implementation on every device");
-    let kernel = declared::prepared(
-        device,
-        &draft_top_k::native_entry(),
-        &specialization(
-            &implementation.statics,
-            |fixed| implementation.default_specialization(fixed).unwrap(),
-            &[
-                ("M", rows as u64),
-                ("V", vocabulary as u64),
-                ("K", count as u64),
-            ],
-        ),
-    )
-    .unwrap();
-    let mut candidates = tensor(
-        device,
-        Element::i32(),
-        &[rows * count, 2],
-        &i32_bytes(&vec![-7; rows * count * 2]),
-    );
-    let mut unary = tensor(
-        device,
-        Element::f32(),
-        &[rows, count],
-        &f32_bytes(&vec![0.0; rows * count]),
-    );
-    kernel
-        .call(
-            &charges,
-            draft_top_k::Args {
-                logits: &tensor(
-                    device,
-                    Element::f32(),
-                    &[rows, vocabulary],
-                    &f32_bytes(&logits),
-                ),
-                candidates: &mut candidates,
-                unary: &mut unary,
-            },
-        )
-        .unwrap();
-
+    let (candidates, unary) = top_k(device, rows, vocabulary, count, &logits);
     let mut expected_tokens = Vec::new();
     let mut expected_values = Vec::new();
     for row in 0..rows {
@@ -1028,7 +891,7 @@ fn top_k_shortlist_sparse_matches_host(device: &Device, vocabulary: usize, count
             .collect::<Vec<_>>();
         order.sort_by(|a, b| line[*b].total_cmp(&line[*a]).then(a.cmp(b)));
         for &token in &order[..count] {
-            expected_tokens.extend([token as i32, 0]);
+            expected_tokens.push(token as i32);
             expected_values.push(line[token]);
         }
     }
@@ -1048,15 +911,10 @@ fn top_k_shortlist_sparse_matches_host(device: &Device, vocabulary: usize, count
     );
 }
 
-/// Chained `draft_top_k` -> `draft_select_chain` regression test (Issue #500):
-/// - Slot 0 has finite shortlist-sparse logits across `V = 248_320` (`K = 16`)
-///   and must select valid in-vocabulary tokens with `status = 0`.
-/// - Slot 1 has all-NaN logits on step 1 (so `draft_top_k` emits OOV sentinel
-///   candidates); `draft_select_chain` must emit `(0, 2)` (`Selected::NonFinite`)
-///   instead of leaking `0x7fffffff` or `-1` with `status = 0`, and carry a clean
-///   fallback into step 2.
+/// Chained shortlist regression for issue 500. A finite row must select
+/// a vocabulary index. An all-NaN row must publish None and clear its
+/// predecessor before the next step. Other slots remain independent.
 fn top_k_then_select_chain_handles_shortlist_and_nonfinite(device: &Device) {
-    let charges = seismic::Charges::tally(device);
     let (steps, slots, count, rank, vocab) = (3usize, 2usize, 16usize, 32usize, 248_320usize);
     let outputs = steps * slots;
 
@@ -1077,46 +935,7 @@ fn top_k_then_select_chain_handles_shortlist_and_nonfinite(device: &Device) {
         }
     }
 
-    let top_k_impl = draft_top_k::native_implementation(device)
-        .unwrap()
-        .expect("draft_top_k native implementation");
-    let top_k_kernel = declared::prepared(
-        device,
-        &draft_top_k::native_entry(),
-        &specialization(
-            &top_k_impl.statics,
-            |fixed| top_k_impl.default_specialization(fixed).unwrap(),
-            &[
-                ("M", outputs as u64),
-                ("V", vocab as u64),
-                ("K", count as u64),
-            ],
-        ),
-    )
-    .unwrap();
-    let mut candidates = tensor(
-        device,
-        Element::i32(),
-        &[outputs * count, 2],
-        &i32_bytes(&vec![-7; outputs * count * 2]),
-    );
-    let mut unary = tensor(
-        device,
-        Element::f32(),
-        &[outputs, count],
-        &f32_bytes(&vec![0.0; outputs * count]),
-    );
-    top_k_kernel
-        .call(
-            &charges,
-            draft_top_k::Args {
-                logits: &tensor(device, Element::f32(), &[outputs, vocab], &f32_bytes(&logits)),
-                candidates: &mut candidates,
-                unary: &mut unary,
-            },
-        )
-        .unwrap();
-
+    let (candidates, unary) = top_k(device, outputs, vocab, count, &logits);
     // Small table (bf16, all deterministic finite values) for the full V rows.
     let table_values = (0..vocab * rank)
         .map(|i| bf16_round(((i * 19 + 5) % 41) as f32 / 11.0 - 1.8))
@@ -1127,7 +946,7 @@ fn top_k_then_select_chain_handles_shortlist_and_nonfinite(device: &Device) {
     let successor_values = (0..outputs * count * rank)
         .map(|i| bf16_round(((i * 13 + 7) % 31) as f32 / 10.0 - 1.5))
         .collect::<Vec<_>>();
-    let anchors = [42i32, 0, 100, 0];
+    let anchors = [42i32, 100];
 
     // Compute host reference from the exact `candidates` / `unary` emitted by `draft_top_k`
     // (after first asserting finite rows produced exact in-vocabulary candidates).
@@ -1138,9 +957,9 @@ fn top_k_then_select_chain_handles_shortlist_and_nonfinite(device: &Device) {
             let row = step * slots + slot;
             if slot == 1 && step == 1 {
                 for c in 0..count {
-                    let tok = got_candidates[(row * count + c) * 2];
+                    let tok = got_candidates[row * count + c];
                     assert!(
-                        tok < 0 || tok as usize >= vocab,
+                        tok == -1,
                         "{:?} all-NaN row expected OOV sentinel candidate, got {tok}",
                         device.backend()
                     );
@@ -1151,7 +970,7 @@ fn top_k_then_select_chain_handles_shortlist_and_nonfinite(device: &Device) {
                 order.sort_by(|a, b| line[*b].total_cmp(&line[*a]).then(a.cmp(b)));
                 for c in 0..count {
                     assert_eq!(
-                        got_candidates[(row * count + c) * 2],
+                        got_candidates[row * count + c],
                         order[c] as i32,
                         "{:?} chained top-k row={row} rank={c}",
                         device.backend()
@@ -1161,9 +980,9 @@ fn top_k_then_select_chain_handles_shortlist_and_nonfinite(device: &Device) {
         }
     }
 
-    let mut expected = vec![0i32; outputs * 2];
+    let mut expected = vec![-1; outputs];
     for slot in 0..slots {
-        let mut prev = anchors[slot * 2];
+        let mut prev = anchors[slot];
         for step in 0..steps {
             let row = step * slots + slot;
             let mut best_score = f32::NEG_INFINITY;
@@ -1184,84 +1003,35 @@ fn top_k_then_select_chain_handles_shortlist_and_nonfinite(device: &Device) {
                     best_cand = cand;
                 }
             }
-            let chosen = got_candidates[(row * count + best_cand) * 2];
+            let chosen = got_candidates[row * count + best_cand];
             if chosen >= 0 && (chosen as usize) < vocab {
-                expected[row * 2] = chosen;
-                expected[row * 2 + 1] = 0;
+                expected[row] = chosen;
                 prev = chosen;
             } else {
-                expected[row * 2] = 0;
-                expected[row * 2 + 1] = 2;
                 prev = -1;
             }
         }
     }
 
-    let select_entry = draft_select_chain::native_entry_with(draft_select_chain::Elements {
-        EW: Element::bf16(),
-        A: Element::bf16(),
-    });
-    let select_impl = select_entry
-        .offered(device)
-        .unwrap()
-        .expect("draft_select_chain native implementation");
-    let select_kernel = select_entry
-        .prepare(
-            device,
-            &specialization(
-                &select_impl.statics,
-                |fixed| select_impl.default_specialization(fixed).unwrap(),
-                &[
-                    ("P", steps as u64),
-                    ("S", slots as u64),
-                    ("K", count as u64),
-                    ("R", rank as u64),
-                    ("V", vocab as u64),
-                ],
-            ),
-        )
-        .unwrap();
-    let mut selection = tensor(
+    let table = tensor(
         device,
-        Element::i32(),
-        &[outputs, 2],
-        &i32_bytes(&vec![-1; outputs * 2]),
+        Element::bf16(),
+        &[vocab, rank],
+        &bf16_bytes(&table_values),
     );
-    select_kernel
-        .call(
-            &charges,
-            draft_select_chain::Args {
-                table: &tensor(
-                    device,
-                    Element::bf16(),
-                    &[vocab, rank],
-                    &bf16_bytes(&table_values),
-                ),
-                anchors: &tensor(device, Element::i32(), &[slots, 2], &i32_bytes(&anchors)),
-                candidates: &candidates,
-                unary: &unary,
-                hidden: &tensor(
-                    device,
-                    Element::bf16(),
-                    &[outputs, rank],
-                    &bf16_bytes(&hidden_values),
-                ),
-                successor: &tensor(
-                    device,
-                    Element::bf16(),
-                    &[outputs * count, rank],
-                    &bf16_bytes(&successor_values),
-                ),
-                selection: &mut selection,
-            },
-        )
-        .unwrap();
-
-    let got_selection = i32_values(&selection.read_to_host().unwrap());
+    let got_selection = select(
+        device,
+        &table,
+        &anchors,
+        &candidates,
+        &unary,
+        &hidden_values,
+        &successor_values,
+    );
     assert_eq!(
         got_selection,
         expected,
-        "{:?} chained draft_top_k -> draft_select_chain (expected NonFinite status=2 on all-NaN step)",
+        "{:?} chained draft_top_k -> draft_select_chain (expected None on all-NaN step)",
         device.backend()
     );
 }
@@ -1275,396 +1045,217 @@ fn draft_top_k_and_select_chain_handle_shortlist_and_nonfinite_on_cpu() {
 
 #[test]
 fn draft_top_k_and_select_chain_handle_shortlist_and_nonfinite_on_accelerators() {
-    for device in seismic_native_tests::devices(&[
-        BackendName::Metal,
-        BackendName::Cuda,
-        BackendName::Vulkan,
-    ]) {
+    for device in
+        seismic_native_tests::devices(&[BackendName::Metal, BackendName::Cuda, BackendName::Vulkan])
+    {
         top_k_then_select_chain_handles_shortlist_and_nonfinite(&device);
     }
 }
 
-/// Regression check for Issue #500:
-/// 1. DFlash2 and shortlist Vulkan kernels (`draft_top_k`, `draft_select_chain`,
-///    `draft_path_step`, `draft_convolve_residual_norm`, `draft_confidence`,
-///    `readout_features_rows`, `select_compact_rows`) form cleanly and pass
-///    `spirv-val` across all Vulkan driver profiles (`default`, `AMD_PROPRIETARY`
-///    32/64-lane, `MESA_RADV` 32/64-lane, and non-`MaximallyReconvergesKHR` floor).
-/// 2. Under `AMD_PROPRIETARY` (`inline_calls = false`, `merge_maximal_reconvergence_returns = true`),
-///    every one of these shaders has:
-///    - ZERO `OpControlBarrier` instructions inside helper functions;
-///    - ZERO `OpGroupNonUniform*` subgroup instructions inside helper functions;
-///    - At most ONE `Workgroup` `OpVariable` block (eliminating multi-block
-///      `WorkgroupMemoryExplicitLayoutKHR` aliasing on Windows `amdvlk64.dll` LLPC);
-///    - For `draft_top_k`: ZERO dynamic `OpAccessChain` indices into `Function`-class
-///      arrays (keeping `local_val[16]`/`local_tok[16]` register-resident with no
-///      scratch-memory spilling or `inout` array `OpFunctionCall`s), and NO
-///      `MaximallyReconvergesKHR` execution mode reliance;
-///    - For `draft_select_chain`: NO `MaximallyReconvergesKHR` execution mode reliance.
+// Keep the Issue 500 constraints on the emitted program across wave sizes.
 #[test]
 fn vulkan_dflash2_spirv_profiles_validate_and_inline_barriers() {
-    use magnitude_kernels::{readout_features_rows, select_compact_rows};
-    use seismic::coverage::{form_requests, Formation, Forming, Progress, Target, Toolchain, Verdict};
-    use seismic::{Entry, KernelRequest};
-    use seismic_lang::registry::Layout;
+    for profile in [
+        formation::floor(BackendName::Vulkan),
+        formation::vulkan_profile(256, 16384, 32, false),
+        formation::vulkan_profile(256, 16384, 64, false),
+    ] {
+        let validate = |program: seismic::kernel::PreparedCompiledKernel| {
+            for kernel in program.lowered_kernels() {
+                verify_spirv(
+                    program.entry_name(),
+                    kernel.payload.as_spirv_words().unwrap(),
+                );
+            }
+        };
+        macro_rules! check { ($($entry:ident),*)=>{$(
+validate(formation::form::<$entry::Entry>(&profile,&formation::bindings::<$entry::Entry>(),seismic::kernel::RowRegime::General));
+)*} }
+        check!(
+            draft_path_step,
+            draft_convolve_residual_norm,
+            draft_confidence,
+            readout_features_rows,
+            select_compact_rows
+        );
+        for k in [16, 64, 128] {
+            validate(formation::prepare::<draft_top_k::Entry>(
+                &profile,
+                &draft_top_k::Spec {
+                    k,
+                    precision: PrecisionContract::Exact,
+                },
+            ));
+        }
+        for ew in [
+            Element::bf16(),
+            Element::stored("q8g32s", seismic_lang::registry::Layout::Rows16).unwrap(),
+        ] {
+            validate(formation::prepare::<draft_select_chain::Entry>(
+                &profile,
+                &draft_select_chain::Spec {
+                    a: Element::bf16(),
+                    ew,
+                    precision: PrecisionContract::Exact,
+                },
+            ));
+        }
+    }
+}
 
-    struct ProfileVerifier;
-    impl Forming for ProfileVerifier {
-        fn form(&self, formation: Formation<'_>) -> Verdict {
-            let Target::Vulkan(base) = formation.target else {
-                return Verdict::Failed("expected Vulkan target".into());
-            };
+fn verify_spirv(name: &str, module: &[u32]) {
+    const OP_NAME: u32 = 5;
+    const OP_ENTRY_POINT: u32 = 15;
+    const OP_EXECUTION_MODE: u32 = 16;
+    const OP_TYPE_ARRAY: u32 = 28;
+    const OP_TYPE_POINTER: u32 = 32;
+    const OP_CONSTANT: u32 = 43;
+    const OP_FUNCTION: u32 = 54;
+    const OP_FUNCTION_END: u32 = 56;
+    const OP_VARIABLE: u32 = 59;
+    const OP_ACCESS_CHAIN: u32 = 65;
+    const OP_IN_BOUNDS_ACCESS_CHAIN: u32 = 66;
+    const OP_CONTROL_BARRIER: u32 = 224;
+    const OP_GROUP_NON_UNIFORM_FIRST: u32 = 333;
+    const OP_GROUP_NON_UNIFORM_LAST: u32 = 364;
+    const STORAGE_WORKGROUP: u32 = 4;
+    const STORAGE_FUNCTION: u32 = 7;
+    const MODE_MAXIMALLY_RECONVERGES: u32 = 6023;
 
-            // `form_requests` calls `form()` for `FormationTarget::FLOOR` and
-            // every variation (including `subgroup_lanes = 32/64` and
-            // `maximal_reconvergence = false/true`), baking those `#define`s
-            // into `formation.program.text`. For each text, check the driver
-            // optimizer modes that share its prefix defines: default (NVIDIA/Intel),
-            // `AMD_PROPRIETARY` (`merge_maximal_reconvergence_returns = true`,
-            // `inline_calls = false`), and `MESA_RADV` (`inline_calls = true`).
-            let mut amd_prop = base;
-            amd_prop.merge_maximal_reconvergence_returns = base.maximal_reconvergence;
-            amd_prop.inline_calls = false;
+    let decode_spv_str = |words: &[u32]| -> String {
+        let bytes: Vec<u8> = words
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .take_while(|&b| b != 0)
+            .collect();
+        String::from_utf8_lossy(&bytes).into_owned()
+    };
+    let mut names = std::collections::HashMap::<u32, String>::new();
+    let mut array_types = std::collections::HashSet::<u32>::new();
+    let mut ptr_to_fn_array_types = std::collections::HashSet::<u32>::new();
+    let mut fn_array_vars = std::collections::HashSet::<u32>::new();
+    let mut constant_ids = std::collections::HashSet::<u32>::new();
+    let mut entry_fn_id = None::<u32>;
+    let mut in_entry = false;
 
-            let mut radv = base;
-            radv.merge_maximal_reconvergence_returns = false;
-            radv.inline_calls = true;
-
-            const OP_NAME: u32 = 5;
-            const OP_ENTRY_POINT: u32 = 15;
-            const OP_EXECUTION_MODE: u32 = 16;
-            const OP_TYPE_ARRAY: u32 = 28;
-            const OP_TYPE_POINTER: u32 = 32;
-            const OP_CONSTANT: u32 = 43;
-            const OP_FUNCTION: u32 = 54;
-            const OP_FUNCTION_END: u32 = 56;
-            const OP_VARIABLE: u32 = 59;
-            const OP_ACCESS_CHAIN: u32 = 65;
-            const OP_IN_BOUNDS_ACCESS_CHAIN: u32 = 66;
-            const OP_CONTROL_BARRIER: u32 = 224;
-            const OP_GROUP_NON_UNIFORM_FIRST: u32 = 333;
-            const OP_GROUP_NON_UNIFORM_LAST: u32 = 364;
-            const STORAGE_WORKGROUP: u32 = 4;
-            const STORAGE_FUNCTION: u32 = 7;
-            const MODE_MAXIMALLY_RECONVERGES: u32 = 6023;
-
-            let decode_spv_str = |words: &[u32]| -> String {
-                let bytes: Vec<u8> = words
-                    .iter()
-                    .flat_map(|w| w.to_le_bytes())
-                    .take_while(|&b| b != 0)
-                    .collect();
-                String::from_utf8_lossy(&bytes).into_owned()
-            };
-
-            let suffix = format!(
-                "w{}_mr{}",
-                base.subgroup_lanes,
-                if base.maximal_reconvergence { 1 } else { 0 }
-            );
-            for (driver, target) in [
-                ("default", base),
-                ("AMD_PROPRIETARY", amd_prop),
-                ("MESA_RADV", radv),
-            ] {
-                let label = format!("{driver}_{suffix}");
-                for entry in &formation.program.entries {
-                    let module = match seismic_vulkan::formation::form(
-                        &formation.program.text,
-                        entry,
-                        target.environment(),
-                    ) {
-                        Ok(module) => module,
-                        Err(error) => {
-                            return Verdict::Failed(format!("[{label}] {}: {error}", entry.symbol));
-                        }
-                    };
-                    if let Err(error) = seismic_vulkan::formation::validate(&module) {
-                        return Verdict::Failed(format!(
-                            "[{label}] {} failed spirv-val: {error}",
-                            entry.symbol
-                        ));
-                    }
-
-                    let mut names = std::collections::HashMap::<u32, String>::new();
-                    let mut array_types = std::collections::HashSet::<u32>::new();
-                    let mut ptr_to_fn_array_types = std::collections::HashSet::<u32>::new();
-                    let mut fn_array_vars = std::collections::HashSet::<u32>::new();
-                    let mut constant_ids = std::collections::HashSet::<u32>::new();
-                    let mut entry_fn_id = None::<u32>;
-                    let mut in_entry = false;
-                    let mut entry_barriers = 0usize;
-                    let mut helper_barriers = 0usize;
-                    let mut helper_barrier_fns = Vec::<String>::new();
-                    let mut helper_subgroup_ops = 0usize;
-                    let mut helper_subgroup_fns = Vec::<String>::new();
-                    let mut workgroup_var_ids = std::collections::HashSet::<u32>::new();
-                    let mut accessed_wg_vars = std::collections::HashSet::<u32>::new();
-                    let mut dynamic_fn_array_accesses = 0usize;
-                    let mut uses_maximal_reconvergence = false;
-                    let mut current_fn = String::new();
-                    let mut at = 5;
-                    while at < module.len() {
-                        let words = (module[at] >> 16) as usize;
-                        let opcode = module[at] & 0xffff;
-                        match opcode {
-                            OP_NAME if words >= 3 => {
-                                let id = module[at + 1];
-                                let name = decode_spv_str(&module[at + 2..at + words]);
-                                names.insert(id, name);
-                            }
-                            OP_ENTRY_POINT if words >= 4 => {
-                                entry_fn_id = Some(module[at + 2]);
-                            }
-                            OP_EXECUTION_MODE if words >= 3 => {
-                                if module[at + 2] == MODE_MAXIMALLY_RECONVERGES {
-                                    uses_maximal_reconvergence = true;
-                                }
-                            }
-                            OP_TYPE_ARRAY if words >= 4 => {
-                                array_types.insert(module[at + 1]);
-                            }
-                            OP_TYPE_POINTER if words >= 4 => {
-                                if module[at + 2] == STORAGE_FUNCTION
-                                    && array_types.contains(&module[at + 3])
-                                {
-                                    ptr_to_fn_array_types.insert(module[at + 1]);
-                                }
-                            }
-                            OP_CONSTANT if words >= 4 => {
-                                constant_ids.insert(module[at + 2]);
-                            }
-                            OP_VARIABLE if words >= 4 => {
-                                let ty = module[at + 1];
-                                let id = module[at + 2];
-                                let storage = module[at + 3];
-                                if storage == STORAGE_WORKGROUP {
-                                    workgroup_var_ids.insert(id);
-                                } else if storage == STORAGE_FUNCTION
-                                    && ptr_to_fn_array_types.contains(&ty)
-                                {
-                                    fn_array_vars.insert(id);
-                                }
-                            }
-                            OP_FUNCTION if words >= 5 => {
-                                let fn_id = module[at + 2];
-                                let fn_name = names.get(&fn_id).map(String::as_str);
-                                current_fn = fn_name.unwrap_or("<unnamed>").to_owned();
-                                in_entry = entry_fn_id == Some(fn_id)
-                                    || fn_name.is_some_and(|n| {
-                                        n.starts_with(&format!("{}(", entry.symbol))
-                                    });
-                            }
-                            OP_FUNCTION_END => {
-                                in_entry = false;
-                            }
-                            OP_CONTROL_BARRIER => {
-                                if in_entry {
-                                    entry_barriers += 1;
-                                } else {
-                                    helper_barriers += 1;
-                                    if !helper_barrier_fns.contains(&current_fn) {
-                                        helper_barrier_fns.push(current_fn.clone());
-                                    }
-                                }
-                            }
-                            OP_GROUP_NON_UNIFORM_FIRST..=OP_GROUP_NON_UNIFORM_LAST => {
-                                if !in_entry {
-                                    helper_subgroup_ops += 1;
-                                    if !helper_subgroup_fns.contains(&current_fn) {
-                                        helper_subgroup_fns.push(current_fn.clone());
-                                    }
-                                }
-                            }
-                            OP_ACCESS_CHAIN | OP_IN_BOUNDS_ACCESS_CHAIN if words >= 5 => {
-                                let base_ptr = module[at + 3];
-                                if workgroup_var_ids.contains(&base_ptr) {
-                                    accessed_wg_vars.insert(base_ptr);
-                                }
-                                if fn_array_vars.contains(&base_ptr) {
-                                    for idx in &module[at + 4..at + words] {
-                                        if !constant_ids.contains(idx) {
-                                            dynamic_fn_array_accesses += 1;
-                                        }
-                                    }
-                                }
-                            }
-                            _ => {}
-                        }
-                        at += words;
-                    }
-                    eprintln!(
-                        "SPIR-V [{label}] {}: words={} entry_barriers={} helper_barriers={} helper_sg={} wg_vars={} dyn_fn_arr={} mr={}",
-                        entry.symbol,
-                        module.len(),
-                        entry_barriers,
-                        helper_barriers,
-                        helper_subgroup_ops,
-                        accessed_wg_vars.len(),
-                        dynamic_fn_array_accesses,
-                        uses_maximal_reconvergence,
-                    );
-                    if helper_barriers > 0 {
-                        return Verdict::Failed(format!(
-                            "[{label}] {} has {helper_barriers} OpControlBarrier(s) inside helper functions {:?} (must be inlined directly in entry)",
-                            entry.symbol,
-                            helper_barrier_fns
-                        ));
-                    }
-                    if helper_subgroup_ops > 0 {
-                        return Verdict::Failed(format!(
-                            "[{label}] {} has {helper_subgroup_ops} subgroup op(s) inside helper functions {:?} (must be inlined directly in entry)",
-                            entry.symbol,
-                            helper_subgroup_fns
-                        ));
-                    }
-                    if accessed_wg_vars.len() > 1 {
-                        return Verdict::Failed(format!(
-                            "[{label}] {} accesses {} Workgroup OpVariable blocks (must access at most 1 to avoid WorkgroupMemoryExplicitLayoutKHR multi-block aliasing)",
-                            entry.symbol,
-                            accessed_wg_vars.len()
-                        ));
-                    }
-                    if entry.symbol == "draft_top_k" && dynamic_fn_array_accesses > 0 {
-                        return Verdict::Failed(format!(
-                            "[{label}] draft_top_k has {dynamic_fn_array_accesses} dynamic Function-array OpAccessChain(s) (must stay constant-indexed in registers)"
-                        ));
-                    }
-                    if matches!(entry.symbol.as_str(), "draft_top_k" | "draft_select_chain")
-                        && uses_maximal_reconvergence
-                    {
-                        return Verdict::Failed(format!(
-                            "[{label}] {} relies on MaximallyReconvergesKHR (leading barrier must reconverge lanes directly)",
-                            entry.symbol
-                        ));
+    let mut helper_barriers = 0usize;
+    let mut helper_barrier_fns = Vec::<String>::new();
+    let mut helper_subgroup_ops = 0usize;
+    let mut helper_subgroup_fns = Vec::<String>::new();
+    let mut workgroup_var_ids = std::collections::HashSet::<u32>::new();
+    let mut accessed_wg_vars = std::collections::HashSet::<u32>::new();
+    let mut dynamic_fn_array_accesses = 0usize;
+    let mut uses_maximal_reconvergence = false;
+    let mut current_fn = String::new();
+    let mut at = 5;
+    while at < module.len() {
+        let words = (module[at] >> 16) as usize;
+        assert!(words > 0 && at + words <= module.len());
+        let opcode = module[at] & 0xffff;
+        match opcode {
+            OP_NAME if words >= 3 => {
+                let id = module[at + 1];
+                let name = decode_spv_str(&module[at + 2..at + words]);
+                names.insert(id, name);
+            }
+            OP_ENTRY_POINT if words >= 4 => {
+                entry_fn_id = Some(module[at + 2]);
+            }
+            OP_EXECUTION_MODE if words >= 3 => {
+                if module[at + 2] == MODE_MAXIMALLY_RECONVERGES {
+                    uses_maximal_reconvergence = true;
+                }
+            }
+            OP_TYPE_ARRAY if words >= 4 => {
+                array_types.insert(module[at + 1]);
+            }
+            OP_TYPE_POINTER if words >= 4 => {
+                if module[at + 2] == STORAGE_FUNCTION && array_types.contains(&module[at + 3]) {
+                    ptr_to_fn_array_types.insert(module[at + 1]);
+                }
+            }
+            OP_CONSTANT if words >= 4 => {
+                constant_ids.insert(module[at + 2]);
+            }
+            OP_VARIABLE if words >= 4 => {
+                let ty = module[at + 1];
+                let id = module[at + 2];
+                let storage = module[at + 3];
+                if storage == STORAGE_WORKGROUP {
+                    workgroup_var_ids.insert(id);
+                } else if storage == STORAGE_FUNCTION && ptr_to_fn_array_types.contains(&ty) {
+                    fn_array_vars.insert(id);
+                }
+            }
+            OP_FUNCTION if words >= 5 => {
+                let fn_id = module[at + 2];
+                let fn_name = names.get(&fn_id).map(String::as_str);
+                current_fn = fn_name.unwrap_or("<unnamed>").to_owned();
+                in_entry = entry_fn_id == Some(fn_id);
+            }
+            OP_FUNCTION_END => {
+                in_entry = false;
+            }
+            OP_CONTROL_BARRIER => {
+                if !in_entry {
+                    helper_barriers += 1;
+                    if !helper_barrier_fns.contains(&current_fn) {
+                        helper_barrier_fns.push(current_fn.clone());
                     }
                 }
             }
-            Verdict::Formed
+            OP_GROUP_NON_UNIFORM_FIRST..=OP_GROUP_NON_UNIFORM_LAST => {
+                if !in_entry {
+                    helper_subgroup_ops += 1;
+                    if !helper_subgroup_fns.contains(&current_fn) {
+                        helper_subgroup_fns.push(current_fn.clone());
+                    }
+                }
+            }
+            OP_ACCESS_CHAIN | OP_IN_BOUNDS_ACCESS_CHAIN if words >= 5 => {
+                let base_ptr = module[at + 3];
+                if workgroup_var_ids.contains(&base_ptr) {
+                    accessed_wg_vars.insert(base_ptr);
+                }
+                if fn_array_vars.contains(&base_ptr) {
+                    for idx in &module[at + 4..at + words] {
+                        if !constant_ids.contains(idx) {
+                            dynamic_fn_array_accesses += 1;
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
+        at += words;
     }
 
-    let module = magnitude_kernels::module().unwrap();
-    let toolchain = Toolchain::open(BackendName::Vulkan).expect("Vulkan forms on every host");
-    let requests = vec![
-        KernelRequest {
-            backend: BackendName::Vulkan,
-            entry: draft_top_k::Entry::NAME,
-            elements: Default::default(),
-            statics: Default::default(),
-        },
-        KernelRequest {
-            backend: BackendName::Vulkan,
-            entry: draft_select_chain::Entry::NAME,
-            elements: [
-                ("EW".to_string(), Element::bf16()),
-                ("A".to_string(), Element::bf16()),
-            ]
-            .into_iter()
-            .collect(),
-            statics: [("R".to_string(), 256)].into_iter().collect(),
-        },
-        KernelRequest {
-            backend: BackendName::Vulkan,
-            entry: draft_select_chain::Entry::NAME,
-            elements: [
-                ("EW".to_string(), Element::stored("q8g32s", Layout::Rows16).unwrap()),
-                ("A".to_string(), Element::bf16()),
-            ]
-            .into_iter()
-            .collect(),
-            statics: [("R".to_string(), 256)].into_iter().collect(),
-        },
-        KernelRequest {
-            backend: BackendName::Vulkan,
-            entry: draft_path_step::Entry::NAME,
-            elements: [("A".to_string(), Element::bf16())].into_iter().collect(),
-            statics: Default::default(),
-        },
-        KernelRequest {
-            backend: BackendName::Vulkan,
-            entry: draft_convolve_residual_norm::Entry::NAME,
-            elements: [
-                ("A".to_string(), Element::bf16()),
-                ("NW".to_string(), Element::f32()),
-            ]
-            .into_iter()
-            .collect(),
-            statics: Default::default(),
-        },
-        KernelRequest {
-            backend: BackendName::Vulkan,
-            entry: draft_confidence::Entry::NAME,
-            elements: [("A".to_string(), Element::bf16())].into_iter().collect(),
-            statics: Default::default(),
-        },
-        KernelRequest {
-            backend: BackendName::Vulkan,
-            entry: readout_features_rows::Entry::NAME,
-            elements: [
-                ("A".to_string(), Element::bf16()),
-                ("NW".to_string(), Element::f32()),
-            ]
-            .into_iter()
-            .collect(),
-            statics: [
-                ("D".to_string(), 5120),
-                ("PT".to_string(), 1),
-                ("NM".to_string(), 5120),
-            ]
-            .into_iter()
-            .collect(),
-        },
-        KernelRequest {
-            backend: BackendName::Vulkan,
-            entry: select_compact_rows::Entry::NAME,
-            elements: Default::default(),
-            statics: Default::default(),
-        },
-    ];
-    let results = form_requests(&module, &toolchain, &ProfileVerifier, &requests, &Progress::default());
-    let failures = requests
-        .iter()
-        .zip(results)
-        .filter_map(|(request, result)| result.err().map(|error| format!("{request}: {error}")))
-        .collect::<Vec<_>>();
-    assert!(
-        failures.is_empty(),
-        "{} of {} Vulkan DFlash2 profile checks failed:\n{}",
-        failures.len(),
-        requests.len(),
-        failures.join("\n"),
+    assert_eq!(
+        helper_barriers, 0,
+        "{name} barriers in {helper_barrier_fns:?}"
     );
-
-    let strip_line_comments = |src: &str| -> String {
-        src.lines()
-            .map(|line| line.split("//").next().unwrap_or(""))
-            .collect::<Vec<_>>()
-            .join("\n")
-    };
-    let draft_top_k_code = strip_line_comments(include_str!("../kernels/vulkan/draft_top_k.comp"));
-    assert!(
-        !draft_top_k_code.contains("reduce_group_max_u32")
-            && !draft_top_k_code.contains("0x7fffffffu -")
-            && !draft_top_k_code.contains("seismic_shared_f32")
-            && !draft_top_k_code.contains("seismic_redux_min_u32"),
-        "vulkan/draft_top_k.comp must use single-block seismic_shared_u32 and paired subgroupShuffleXor butterfly without helper reductions"
+    assert_eq!(
+        helper_subgroup_ops, 0,
+        "{name} subgroup operations in {helper_subgroup_fns:?}"
     );
-    let reduce_code = strip_line_comments(include_str!("../kernels/vulkan/lib/core/reduce.glsl"));
     assert!(
-        !reduce_code.contains("uintBitsToFloat(value)"),
-        "vulkan/lib/core/reduce.glsl: reduce_group_max_u32 must use seismic_shared_u32, not float LDS via uintBitsToFloat"
+        accessed_wg_vars.len() <= 1,
+        "{name} uses multiple workgroup blocks"
     );
-    let convolve_norm_code =
-        strip_line_comments(include_str!("../kernels/vulkan/draft_convolve_residual_norm.comp"));
-    assert!(
-        !convolve_norm_code.contains("total / float("),
-        "vulkan/draft_convolve_residual_norm.comp must use seismic_div_rn, not bare float /"
-    );
+    if name == "draft_top_k" {
+        assert_eq!(
+            dynamic_fn_array_accesses, 0,
+            "{name} dynamic register-array access"
+        );
+    }
+    if matches!(name, "draft_top_k" | "draft_select_chain") {
+        assert!(
+            !uses_maximal_reconvergence,
+            "{name} relies on maximal reconvergence"
+        );
+    }
 }
-
 fn top_k_breaks_heavy_ties_across_partitions(device: &Device) {
-    let charges = seismic::Charges::tally(device);
     let (rows, vocabulary, count) = (2usize, 12_288usize, 64usize);
     let mut logits = vec![-1.0f32; rows * vocabulary];
     // Row 0: 200 tied tokens at 5.0 scattered across all 3 partitions (must pick
@@ -1682,47 +1273,7 @@ fn top_k_breaks_heavy_ties_across_partitions(device: &Device) {
     for tok in (0..vocabulary).step_by(37) {
         logits[vocabulary + tok] = if tok % 2 == 0 { -0.0f32 } else { 0.0f32 };
     }
-    let implementation = draft_top_k::native_implementation(device)
-        .unwrap()
-        .expect("draft_top_k has a native implementation on every device");
-    let kernel = declared::prepared(
-        device,
-        &draft_top_k::native_entry(),
-        &specialization(
-            &implementation.statics,
-            |fixed| implementation.default_specialization(fixed).unwrap(),
-            &[
-                ("M", rows as u64),
-                ("V", vocabulary as u64),
-                ("K", count as u64),
-            ],
-        ),
-    )
-    .unwrap();
-    let mut candidates = tensor(
-        device,
-        Element::i32(),
-        &[rows * count, 2],
-        &i32_bytes(&vec![-7; rows * count * 2]),
-    );
-    let mut unary = tensor(
-        device,
-        Element::f32(),
-        &[rows, count],
-        &f32_bytes(&vec![0.0; rows * count]),
-    );
-    kernel
-        .call(&charges, draft_top_k::Args {
-            logits: &tensor(
-                device,
-                Element::f32(),
-                &[rows, vocabulary],
-                &f32_bytes(&logits),
-            ),
-            candidates: &mut candidates,
-            unary: &mut unary,
-        })
-        .unwrap();
+    let (candidates, unary) = top_k(device, rows, vocabulary, count, &logits);
     let mut expected_tokens = Vec::new();
     let mut expected_values = Vec::new();
     for row in 0..rows {
@@ -1734,7 +1285,7 @@ fn top_k_breaks_heavy_ties_across_partitions(device: &Device) {
             vb.total_cmp(&va).then(a.cmp(b))
         });
         for &token in &order[..count] {
-            expected_tokens.extend([token as i32, 0]);
+            expected_tokens.push(token as i32);
             expected_values.push(line[token]);
         }
     }

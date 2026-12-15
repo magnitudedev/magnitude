@@ -1,7 +1,9 @@
 mod common;
-mod declared;
+#[path = "common/evaluate.rs"]
+mod evaluate;
 
-use magnitude_kernels::copy_rows;
+use magnitude_kernels::entries::copy_rows;
+use seismic::kernel::CertifiedTensor;
 use seismic_lang::reference_math::conversion::canonical_nan;
 use seismic_lang::types::DType;
 
@@ -40,67 +42,51 @@ fn slabbed_rows(
 
 #[test]
 fn portable_copy_moves_only_the_indexed_dense_rows() {
-    use seismic_lang::{
-        entry::ElementBindings,
-        interp::{Arg, Interpreter, TensorData},
-        registry,
-        types::DType,
-    };
-    let module = crate::common::kernels();
-    let logical = module
-        .entry(
-            module.entry_named("copy_rows").unwrap(),
-            &ElementBindings::new().bind("A", registry::dense(DType::U32)),
-        )
-        .unwrap();
-    let source = (0..24).map(f64::from).collect::<Vec<_>>();
-    let mut interpreter = Interpreter::new(&logical);
-    let rows = interpreter.add_tensor(TensorData::dense(DType::U32, vec![4, 2, 3], source));
-    let from = interpreter.add_tensor(TensorData::dense(DType::I32, vec![2], vec![3.0, 1.0]));
-    let to = interpreter.add_tensor(TensorData::dense(DType::I32, vec![2], vec![0.0, 2.0]));
-    let outcome = interpreter
-        .run(&[
-            Arg::Tensor(rows),
-            Arg::Tensor(from),
-            Arg::Tensor(to),
-            Arg::Scalar(seismic_lang::reference_math::ReferenceScalar::U32(2)),
-        ])
-        .unwrap();
-    let input = outcome.inputs().next().unwrap();
-    let rows = input.tensor();
-    let data = (0..rows.element_count())
-        .map(|index| rows.read(index).unwrap())
-        .collect::<Vec<_>>();
-    assert_eq!(&data[0..6], &[18.0, 19.0, 20.0, 21.0, 22.0, 23.0]);
-    assert_eq!(&data[6..12], &[6.0, 7.0, 8.0, 9.0, 10.0, 11.0]);
-    assert_eq!(&data[12..18], &[6.0, 7.0, 8.0, 9.0, 10.0, 11.0]);
-    assert_eq!(&data[18..24], &[18.0, 19.0, 20.0, 21.0, 22.0, 23.0]);
+    use evaluate::*;
+    let data = portable::<copy_rows::Entry>(
+        &spec(seismic::Element::u32()),
+        &[("N", 4), ("T", 4), ("KV", 2), ("W", 3)],
+        vec![
+            ("rows", unsigned([4, 2, 3], &(0..24).collect::<Vec<_>>())),
+            // Either missing endpoint suppresses the entire row transfer.
+            ("from", signed([4], &[3, 1, -1, 0])),
+            ("to", signed([4], &[0, 2, 1, -1])),
+            ("slab_rows", u32_arg(2)),
+        ],
+        &["rows"],
+    );
+    let data = read_words(&data["rows"]);
+    assert_eq!(&data[0..6], &[18, 19, 20, 21, 22, 23]);
+    assert_eq!(&data[6..12], &[6, 7, 8, 9, 10, 11]);
+    assert_eq!(&data[12..18], &[6, 7, 8, 9, 10, 11]);
+    assert_eq!(&data[18..24], &[18, 19, 20, 21, 22, 23]);
+}
+
+fn spec(a: seismic::Element) -> copy_rows::Spec {
+    copy_rows::Spec {
+        a,
+        precision: Default::default(),
+    }
 }
 
 #[test]
-fn generated_surface_exposes_native_and_planned_dense_plane_bindings() {
-    fn planned(
-        device: &seismic::Device,
-        elements: copy_rows::Elements,
-    ) -> Result<seismic::Kernel<copy_rows::Entry>, seismic::LoadError> {
-        copy_rows::for_device_with(
-            &seismic::Charges::tally(device),
-            seismic::PreparationOptions::analytical(seismic::PrecisionPolicy::Exact),
-            elements,
-        )
-    }
-    fn native(
-        device: &seismic::Device,
-        elements: copy_rows::Elements,
-    ) -> Result<seismic::NativeKernel<copy_rows::Entry>, seismic::LoadError> {
-        copy_rows::native_for_device_with(device, elements, &seismic::NativeSpecialization::new())
-    }
-    let _ = (planned, native);
+fn generated_surface_exposes_dense_plane_bindings() {
+    use seismic::kernel::KernelEntry;
+    assert_eq!(copy_rows::Entry::ENTRY_NAME, "copy_rows");
+    assert_eq!(
+        copy_rows::Entry::encode_spec(&spec(seismic::Element::u32())).reprs["A"],
+        seismic::Element::u32().id()
+    );
 }
 
 #[test]
 fn native_copies_indexed_word_plane_rows_bit_exactly_on_every_device() {
-    for device in seismic_native_tests::devices(&[seismic::BackendName::Metal, seismic::BackendName::Cuda, seismic::BackendName::Vulkan, seismic::BackendName::Cpu]) {
+    for device in seismic_native_tests::devices(&[
+        seismic::BackendName::Metal,
+        seismic::BackendName::Cuda,
+        seismic::BackendName::Vulkan,
+        seismic::BackendName::Cpu,
+    ]) {
         copy_word_plane_rows(&device);
     }
 }
@@ -126,19 +112,16 @@ fn copy_word_plane_rows(device: &seismic::Device) {
             .unwrap();
     let to = seismic::Tensor::from_host(&charges, seismic::Element::i32(), &[2], &indices(&[0, 2]))
         .unwrap();
-    declared::prepared(
-        &device,
-        &copy_rows::native_entry_with(copy_rows::Elements { A: element }),
-        &seismic::NativeSpecialization::new(),
-    )
-    .unwrap()
-    .call(&charges, copy_rows::Args {
-        rows: &mut rows_region,
-        from: &from,
-        to: &to,
-        slab_rows: 2,
-    })
-    .unwrap();
+    device
+        .prepare_kernel::<copy_rows::Entry>(&spec(element))
+        .unwrap()
+        .dispatch_in_place(&copy_rows::Args {
+            rows: &mut rows_region,
+            from: CertifiedTensor::host(&from),
+            to: CertifiedTensor::host(&to),
+            slab_rows: 2,
+        })
+        .unwrap();
     let actual = rows_region
         .read_to_host()
         .unwrap()
@@ -156,7 +139,11 @@ fn copy_word_plane_rows(device: &seismic::Device) {
 /// ([`seismic_native_tests::first_and_cpu`]).
 fn devices() -> Vec<seismic::Device> {
     use seismic::BackendName::{Cpu, Metal, Vulkan};
-    let gpu = if cfg!(target_os = "macos") { Metal } else { Vulkan };
+    let gpu = if cfg!(target_os = "macos") {
+        Metal
+    } else {
+        Vulkan
+    };
     seismic_native_tests::first_and_cpu(&[gpu], &[gpu, Cpu])
 }
 
@@ -184,19 +171,16 @@ fn assert_native_two_byte_plane_copy(
     let to = seismic::Tensor::from_host(&charges, seismic::Element::i32(), &[2], &indices(&[0, 2]))
         .unwrap();
 
-    declared::prepared(
-        &device,
-        &copy_rows::native_entry_with(copy_rows::Elements { A: element }),
-        &seismic::NativeSpecialization::new(),
-    )
-    .unwrap()
-    .call(&charges, copy_rows::Args {
-        rows: &mut rows_region,
-        from: &from,
-        to: &to,
-        slab_rows: 2,
-    })
-    .unwrap();
+    device
+        .prepare_kernel::<copy_rows::Entry>(&spec(element))
+        .unwrap()
+        .dispatch_in_place(&copy_rows::Args {
+            rows: &mut rows_region,
+            from: CertifiedTensor::host(&from),
+            to: CertifiedTensor::host(&to),
+            slab_rows: 2,
+        })
+        .unwrap();
 
     let actual = rows_region
         .read_to_host()
@@ -275,29 +259,30 @@ fn native_copy_across_slab_boundary_on(device: &seismic::Device) {
         2,
     );
     let mut rows_region = rows.logical_region(0).unwrap();
-    let from =
-        seismic::Tensor::from_host(&charges, seismic::Element::i32(), &[1], &0_i32.to_le_bytes())
-            .unwrap();
-    let to =
-        seismic::Tensor::from_host(&charges, seismic::Element::i32(), &[1], &2_i32.to_le_bytes())
-            .unwrap();
-    declared::prepared(
-        &device,
-        &copy_rows::native_entry_with(copy_rows::Elements { A: element }),
-        &seismic::NativeSpecialization::new(),
-    )
-    .unwrap()
-    .call_into(
+    let from = seismic::Tensor::from_host(
         &charges,
-        copy_rows::Args {
-            rows: &mut rows_region,
-            from: &from,
-            to: &to,
-            slab_rows: 2,
-        },
-        copy_rows::OutputArgs,
+        seismic::Element::i32(),
+        &[1],
+        &0_i32.to_le_bytes(),
     )
     .unwrap();
+    let to = seismic::Tensor::from_host(
+        &charges,
+        seismic::Element::i32(),
+        &[1],
+        &2_i32.to_le_bytes(),
+    )
+    .unwrap();
+    device
+        .prepare_kernel::<copy_rows::Entry>(&spec(element))
+        .unwrap()
+        .dispatch_in_place(&copy_rows::Args {
+            rows: &mut rows_region,
+            from: CertifiedTensor::host(&from),
+            to: CertifiedTensor::host(&to),
+            slab_rows: 2,
+        })
+        .unwrap();
     let actual = rows_region
         .read_to_host()
         .unwrap()

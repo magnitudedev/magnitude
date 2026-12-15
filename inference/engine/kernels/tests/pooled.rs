@@ -1,25 +1,28 @@
-// `pool_rows` (pooled.seismic) against an independent host model of pooled
+// `pool_rows` (attention.seismic) against an independent host model of pooled
 // rows: each row's u (LayerNorm-ed per token under a token norm, and gate
 // scores) appended to the window, each complete group of RATE tokens pooled
 // (softmax-gated, with a per-place gate term or none, or mean), RMS-normed
 // unless its tokens were,
 // rotated at its first token's coordinates, rounded by the independent
 // rounding model (a rounded row from its pooled row, norm and rotation each
-// held in the activation element) and stored in the row element. The portable body
-// equals the host model, and every backend this host opens equals the
-// portable body: the window planes (but a token-normed u, within F32
+// held in the activation element) and stored in the row element. The typed CPU kernel
+// is checked against the host model. Each available backend must agree with
+// both references on the window planes (but a token-normed u, within F32
 // arithmetic order), block rows written and origin coordinates exactly, the
 // latents within F32 arithmetic order, the rounded
 // block rows identical but where an F32 input sits on a rounding boundary.
 
 mod common;
+#[path = "common/pooling.rs"]
+mod pooling;
 mod rounding_model;
 mod versions_common;
 
-use magnitude_kernels::pool_rows;
-use rounding_model::{COMPRESSED, NONE, Rounding};
 use common::bound::{self, Library};
-use seismic::{BackendName, Device, Element, NativeSpecialization};
+use magnitude_kernels::entries::pool_rows;
+use pooling::{Pool, pool};
+use rounding_model::{COMPRESSED, INDEX, NONE, Rounding};
+use seismic::{BackendName, Device, Element};
 use versions_common::*;
 
 const EPSILON: f32 = 1e-6;
@@ -63,7 +66,12 @@ struct Case {
 }
 
 fn coordinates(position: usize) -> [i32; 4] {
-    [position as i32, position as i32 / 2 + 3, position as i32 % 5, 0]
+    [
+        position as i32,
+        position as i32 / 2 + 3,
+        position as i32 % 5,
+        0,
+    ]
 }
 
 fn window_of(position: usize) -> usize {
@@ -91,7 +99,9 @@ impl Case {
         let start = first - first % rate;
         let mut draw = |scale: f32| (0..w).map(|_| random.next() * scale).collect::<Vec<_>>();
         let u = (start..first + rows).map(|_| draw(1.5)).collect();
-        let g = (start..first + rows).map(|_| if gated { draw(2.0) } else { Vec::new() }).collect();
+        let g = (start..first + rows)
+            .map(|_| if gated { draw(2.0) } else { Vec::new() })
+            .collect();
         let norm = draw(0.5).iter().map(|x| 1.0 + x).collect();
         Self {
             element,
@@ -112,7 +122,9 @@ impl Case {
             norm,
             // Three coordinate axes, a rotary base of 1e4.
             components: (0..p).map(|pair| (pair % 3) as i32).collect(),
-            frequencies: (0..p).map(|pair| 1.0e4f64.powf(-((2 * pair) as f64) / (2 * p) as f64) as f32).collect(),
+            frequencies: (0..p)
+                .map(|pair| 1.0e4f64.powf(-((2 * pair) as f64) / (2 * p) as f64) as f32)
+                .collect(),
             amplitudes: vec![1.0; p],
         }
     }
@@ -141,7 +153,9 @@ impl Case {
         let mut random = Random(seed);
         let w = self.w();
         self.row = Element::f32();
-        self.places = (0..self.rate).map(|_| (0..w).map(|_| random.next() * 2.0).collect()).collect();
+        self.places = (0..self.rate)
+            .map(|_| (0..w).map(|_| random.next() * 2.0).collect())
+            .collect();
         self.bias = Some((0..w).map(|_| random.next() * 0.25).collect());
         self
     }
@@ -159,17 +173,20 @@ impl Case {
         prefix.g.truncate(kept);
         prefix
     }
-    fn tn(&self) -> usize {
-        usize::from(self.bias.is_some())
-    }
     /// A token's u as the window holds it: LayerNorm-ed under a token norm.
     fn token(&self, u: &[f32]) -> Vec<f32> {
-        let Some(bias) = &self.bias else { return u.to_vec() };
+        let Some(bias) = &self.bias else {
+            return u.to_vec();
+        };
         let w = u.len() as f32;
         let mean = u.iter().sum::<f32>() / w;
         let variance = u.iter().map(|x| (x - mean) * (x - mean)).sum::<f32>() / w;
         let inverse = 1.0 / (variance + EPSILON).sqrt();
-        u.iter().zip(&self.norm).zip(bias).map(|((x, n), b)| (x - mean) * inverse * n + b).collect()
+        u.iter()
+            .zip(&self.norm)
+            .zip(bias)
+            .map(|((x, n), b)| (x - mean) * inverse * n + b)
+            .collect()
     }
     /// Whether a value is held in BF16: a rounded row's model holds its
     /// pooled row, norm and rotation in the activation element (DeepSeek
@@ -212,14 +229,33 @@ impl Case {
         for row in 0..self.rows {
             let position = self.position(row);
             let complete = self.completes(position);
-            window_destinations.push(if complete { -1 } else { window_of(position) as i32 });
-            block_destinations.push(if complete { block_of(position / self.rate) as i32 } else { -1 });
+            window_destinations.push(if complete {
+                -1
+            } else {
+                window_of(position) as i32
+            });
+            block_destinations.push(if complete {
+                block_of(position / self.rate) as i32
+            } else {
+                -1
+            });
             let members = position - position % self.rate..position;
-            let spans = members.map(|member| [window_of(member) as i32, window_of(member) as i32 + 1]);
-            window_visible.extend(spans.chain(std::iter::repeat([0, 0])).take(self.spans()).flatten());
+            let spans =
+                members.map(|member| [window_of(member) as i32, window_of(member) as i32 + 1]);
+            window_visible.extend(
+                spans
+                    .chain(std::iter::repeat([0, 0]))
+                    .take(self.spans())
+                    .flatten(),
+            );
             row_coordinates.extend(coordinates(position));
         }
-        (window_destinations, window_visible, block_destinations, row_coordinates)
+        (
+            window_destinations,
+            window_visible,
+            block_destinations,
+            row_coordinates,
+        )
     }
 
     /// The window planes before the launch: the pending tokens before it.
@@ -234,7 +270,11 @@ impl Case {
     }
 
     fn write_window(&self, rows: &mut [f32], coordinate_rows: &mut [i32], position: usize) {
-        let (width, at, index) = (self.window_width(), window_of(position), position - self.start());
+        let (width, at, index) = (
+            self.window_width(),
+            window_of(position),
+            position - self.start(),
+        );
         rows[at * width..][..self.w()].copy_from_slice(&self.token(&self.u[index]));
         rows[at * width + self.w()..][..self.gt() * self.w()].copy_from_slice(&self.g[index]);
         coordinate_rows[at * 4..][..4].copy_from_slice(&coordinates(position));
@@ -262,7 +302,7 @@ struct Outcome {
     blocks: Vec<f32>,
 }
 
-/// The host model, in F32 in the portable body's order.
+/// Independent host model in the declared F32 arithmetic order.
 fn model(case: &Case) -> Outcome {
     let w = case.w();
     let (mut window, mut window_coordinates) = case.window_planes();
@@ -277,16 +317,26 @@ fn model(case: &Case) -> Outcome {
             continue;
         }
         let group = position - position % case.rate;
-        let members = (group..=position).map(|member| member - case.start()).collect::<Vec<_>>();
-        let u = members.iter().map(|&m| case.token(&case.u[m])).collect::<Vec<_>>();
+        let members = (group..=position)
+            .map(|member| member - case.start())
+            .collect::<Vec<_>>();
+        let u = members
+            .iter()
+            .map(|&m| case.token(&case.u[m]))
+            .collect::<Vec<_>>();
         // Member i's gate scores plus its place's term.
-        let gate = |i: usize, c: usize| case.g[members[i]][c] + case.places.get(i).map_or(0.0, |place| place[c]);
+        let gate = |i: usize, c: usize| {
+            case.g[members[i]][c] + case.places.get(i).map_or(0.0, |place| place[c])
+        };
         let pooled = (0..w)
             .map(|c| {
                 if case.gated {
                     let top = (0..case.rate).fold(f32::NEG_INFINITY, |top, i| top.max(gate(i, c)));
-                    let total = (0..case.rate).fold(0.0f32, |total, i| total + (gate(i, c) - top).exp());
-                    (0..case.rate).fold(0.0f32, |sum, i| sum + (gate(i, c) - top).exp() / total * u[i][c])
+                    let total =
+                        (0..case.rate).fold(0.0f32, |total, i| total + (gate(i, c) - top).exp());
+                    (0..case.rate).fold(0.0f32, |sum, i| {
+                        sum + (gate(i, c) - top).exp() / total * u[i][c]
+                    })
                 } else {
                     u.iter().fold(0.0f32, |sum, u| sum + u[c]) / case.rate as f32
                 }
@@ -298,189 +348,120 @@ fn model(case: &Case) -> Outcome {
         } else {
             let squares = pooled.iter().fold(0.0f32, |sum, x| sum + x * x);
             let inverse = 1.0 / (squares / w as f32 + EPSILON).sqrt();
-            pooled.iter().zip(&case.norm).map(|(x, n)| case.hold(x * inverse * n)).collect::<Vec<_>>()
+            pooled
+                .iter()
+                .zip(&case.norm)
+                .map(|(x, n)| case.hold(x * inverse * n))
+                .collect::<Vec<_>>()
         };
         let origin = coordinates(group);
         let mut rotated = normed.clone();
         for pair in 0..case.p {
             let (lo, hi) = case.columns(pair);
             let angle = origin[case.components[pair] as usize] as f32 * case.frequencies[pair];
-            let (c, s) = (angle.cos() * case.amplitudes[pair], angle.sin() * case.amplitudes[pair]);
+            let (c, s) = (
+                angle.cos() * case.amplitudes[pair],
+                angle.sin() * case.amplitudes[pair],
+            );
             rotated[lo] = normed[lo] * c - normed[hi] * s;
             rotated[hi] = normed[hi] * c + normed[lo] * s;
         }
-        let rotated = rotated.into_iter().map(|x| case.hold(x)).collect::<Vec<_>>();
+        let rotated = rotated
+            .into_iter()
+            .map(|x| case.hold(x))
+            .collect::<Vec<_>>();
         let destination = block_of(position / case.rate);
-        for (target, value) in blocks[destination * w..][..w].iter_mut().zip(rounding_model::round(case.rounding, &rotated)) {
-            *target = if case.row == Element::bf16() { bf16_round(value) } else { value };
+        for (target, value) in blocks[destination * w..][..w]
+            .iter_mut()
+            .zip(rounding_model::round(case.rounding, &rotated))
+        {
+            *target = if case.row == Element::bf16() {
+                bf16_round(value)
+            } else {
+                value
+            };
         }
         latent[row * w..][..w].copy_from_slice(&normed);
         latent_rows[row] = destination as i32;
         latent_coordinates[row * 4..][..4].copy_from_slice(&origin);
     }
-    Outcome { latent, latent_rows, latent_coordinates, window, window_coordinates, blocks }
-}
-
-fn portable(case: &Case) -> Outcome {
-    use seismic_lang::{
-        entry::ElementBindings,
-        failure::SourceTermination,
-        interp::{Arg, Interpreter, OutcomeValue, TensorData},
-        reference_math::ReferenceScalar,
-        registry,
-        types::DType,
-    };
-    let dtype = |element: Element| if element == Element::bf16() { DType::BF16 } else { DType::F32 };
-    let (element, row) = (dtype(case.element), dtype(case.row));
-    let module = crate::common::kernels();
-    let logical = module
-        .entry(
-            module.entry_named("pool_rows").unwrap(),
-            &ElementBindings::new().bind("A", registry::dense(element)).bind("Y", registry::dense(row)),
-        )
-        .unwrap();
-    let mut interpreter = Interpreter::new(&logical);
-    let (m, w, gt) = (case.rows, case.w(), case.gt());
-    let (window_destinations, window_visible, block_destinations, row_coordinates) = case.controls();
-    let (window, window_coordinates) = case.window_planes();
-    let launch = |values: &[Vec<f32>]| {
-        values[case.first - case.start()..].iter().flatten().map(|x| f64::from(*x)).collect::<Vec<_>>()
-    };
-    let mut tensor = |dtype, shape: Vec<usize>, values: Vec<f64>| {
-        Arg::Tensor(interpreter.add_tensor(TensorData::dense(dtype, shape, values)))
-    };
-    let floats = |values: &[f32]| values.iter().map(|x| f64::from(*x)).collect::<Vec<_>>();
-    let ints = |values: &[i32]| values.iter().map(|x| f64::from(*x)).collect::<Vec<_>>();
-    let args = vec![
-        tensor(DType::F32, vec![m, w], launch(&case.u)),
-        tensor(DType::F32, vec![m, gt * w], launch(&case.g)),
-        tensor(DType::F32, vec![case.places.len(), w], floats(&case.places.concat())),
-        tensor(DType::F32, vec![1, w], floats(&case.norm)),
-        tensor(DType::F32, vec![case.tn(), w], floats(case.bias.as_deref().unwrap_or(&[]))),
-        tensor(DType::I32, vec![case.p], ints(&case.components)),
-        tensor(DType::F32, vec![case.p], floats(&case.frequencies)),
-        tensor(DType::F32, vec![case.p], floats(&case.amplitudes)),
-        tensor(DType::I32, vec![m, 4], ints(&row_coordinates)),
-        tensor(DType::I32, vec![m, case.spans(), 2], ints(&window_visible)),
-        tensor(DType::I32, vec![m], ints(&window_destinations)),
-        tensor(DType::I32, vec![m], ints(&block_destinations)),
-        tensor(DType::F32, vec![WINDOW_ROWS, case.window_width()], floats(&window)),
-        tensor(DType::I32, vec![WINDOW_ROWS, 4], ints(&window_coordinates)),
-        tensor(row, vec![BLOCK_ROWS, w], vec![f64::from(SENTINEL); BLOCK_ROWS * w]),
-        tensor(DType::I32, vec![0, usize::from(case.adjacent), usize::from(case.trailing), case.rate, gt], Vec::new()),
-        Arg::Scalar(ReferenceScalar::F32(EPSILON.to_bits())),
-        Arg::Scalar(ReferenceScalar::U32(WINDOW_SLAB_ROWS as u32)),
-        Arg::Scalar(ReferenceScalar::U32(BLOCK_SLAB_ROWS as u32)),
-        Arg::Scalar(ReferenceScalar::I32(case.rounding.block)),
-        Arg::Scalar(ReferenceScalar::I32(case.rounding.element)),
-        Arg::Scalar(ReferenceScalar::I32(case.rounding.scale)),
-        Arg::Scalar(ReferenceScalar::F32(case.rounding.amax_floor.to_bits())),
-    ];
-    let outcome = interpreter.run_bounded(&args, u64::MAX).unwrap();
-    if let SourceTermination::Failed(failure) = outcome.termination() {
-        panic!("portable pool_rows failed: {failure}");
-    }
-    let values = |value: OutcomeValue<'_>| match value {
-        OutcomeValue::Tensor(reader) => (0..reader.element_count()).map(|i| reader.read(i).unwrap()).collect::<Vec<_>>(),
-        _ => panic!("a tensor result"),
-    };
-    let mut results = outcome.results();
-    let latent = values(results.next().unwrap().value()).into_iter().map(|v| v as f32).collect();
-    let latent_rows = values(results.next().unwrap().value()).into_iter().map(|v| v as i32).collect();
-    let latent_coordinates = values(results.next().unwrap().value()).into_iter().map(|v| v as i32).collect();
-    let plane = |ordinal: usize| {
-        let input = outcome.inputs().find(|input| input.ordinal() == ordinal).unwrap();
-        let reader = input.tensor();
-        (0..reader.element_count()).map(|i| reader.read(i).unwrap()).collect::<Vec<_>>()
-    };
     Outcome {
         latent,
         latent_rows,
         latent_coordinates,
-        window: plane(12).into_iter().map(|v| v as f32).collect(),
-        window_coordinates: plane(13).into_iter().map(|v| v as i32).collect(),
-        blocks: plane(14).into_iter().map(|v| v as f32).collect(),
+        window,
+        window_coordinates,
+        blocks,
     }
 }
 
-/// `case`'s `pool_rows` static values.
-fn statics(case: &Case) -> NativeSpecialization {
-    [
-        ("P", case.p as u64),
-        ("S", case.s as u64),
-        ("GT", case.gt() as u64),
-        ("PR", case.places.len() as u64),
-        ("TN", case.tn() as u64),
-        ("RA", u64::from(case.adjacent)),
-        ("RT", u64::from(case.trailing)),
-        ("RATE", case.rate as u64),
-    ]
-    .iter()
-    .fold(NativeSpecialization::new(), |spec, (name, value)| spec.with_static(*name, *value))
+/// Build the arguments once per launch, including the state of pending tokens.
+/// A supplied history lets a test vary physical spans without changing the sequence.
+fn with_inputs<T>(case: &Case, visible: Option<&[i32]>, run: impl FnOnce(Pool<'_>) -> T) -> T {
+    let (wd, spans, bd, coordinates) = case.controls();
+    let (window, window_coordinates) = case.window_planes();
+    let first = case.first - case.start();
+    let gate = case.gated.then(|| case.g[first..].concat());
+    let places = (!case.places.is_empty()).then(|| case.places.concat());
+    run(Pool {
+        activation: case.element,
+        row: case.row,
+        width: case.w(),
+        adjacent: case.adjacent,
+        trailing: case.trailing,
+        rate: case.rate,
+        rounding: case.rounding,
+        u: &case.u[first..].concat(),
+        g: gate.as_deref(),
+        position: places.as_deref(),
+        norm: &case.norm,
+        bias: case.bias.as_deref(),
+        components: &case.components,
+        frequencies: &case.frequencies,
+        amplitudes: &case.amplitudes,
+        coordinates: &coordinates,
+        visible: visible.unwrap_or(&spans),
+        window_destinations: &wd,
+        block_destinations: &bd,
+        window: &window,
+        window_coordinates: &window_coordinates,
+        blocks: &vec![SENTINEL; BLOCK_ROWS * case.w()],
+        win_slab: WINDOW_SLAB_ROWS,
+        blk_slab: BLOCK_SLAB_ROWS,
+        eps: EPSILON,
+    })
 }
 
-fn native(device: &Device, case: &Case) -> Outcome {
-    let charges = seismic::Charges::tally(device);
-    let (m, w, gt) = (case.rows as u64, case.w() as u64, case.gt() as u64);
-    let entry = pool_rows::native_entry_with(pool_rows::Elements { A: case.element, Y: case.row });
-    let specialization = entry.offered(device).unwrap().unwrap().default_specialization(&statics(case)).unwrap();
-    let kernel = entry.prepare(device, &specialization).unwrap();
-    let (window_destinations, window_visible, block_destinations, row_coordinates) = case.controls();
-    let (window, window_coordinates) = case.window_planes();
-    let plane = |rows: usize, slab_rows: usize, element: Element, width: u64, values: &[f32]| {
-        let (slabs, logical) = slab_arenas(
-            device,
-            rows,
-            slab_rows as u64,
-            &[Arena { element, bank_shape: vec![width], values }],
-            false,
-        );
-        (slabs, logical.into_iter().next().unwrap())
+fn backends(case: &Case) -> Vec<Device> {
+    let spec = with_inputs(case, None, |input| input.spec());
+    seismic_native_tests::setup(
+        &[
+            BackendName::Cpu,
+            BackendName::Metal,
+            BackendName::Cuda,
+            BackendName::Vulkan,
+        ],
+        |setup| setup.admit::<pool_rows::Entry>(&spec),
+    )
+}
+
+fn run(device: &Device, case: &Case, visible: Option<&[i32]>) -> Outcome {
+    let result = with_inputs(case, visible, |input| pool(device, input));
+    let words = |tensor: &seismic::Tensor| {
+        tensor
+            .read_to_host()
+            .unwrap()
+            .chunks_exact(4)
+            .map(|word| i32::from_le_bytes(word.try_into().unwrap()))
+            .collect::<Vec<_>>()
     };
-    let (_window_slabs, mut window_plane) =
-        plane(WINDOW_ROWS, WINDOW_SLAB_ROWS, Element::f32(), case.window_width() as u64, &window);
-    // 32-bit words travel as the bits of f32 values (`bytes`).
-    let coordinate_words = window_coordinates.iter().map(|value| f32::from_bits(*value as u32)).collect::<Vec<_>>();
-    let (_coordinate_slabs, mut coordinate_plane) =
-        plane(WINDOW_ROWS, WINDOW_SLAB_ROWS, Element::i32(), 4, &coordinate_words);
-    let (_block_slabs, mut block_plane) =
-        plane(BLOCK_ROWS, BLOCK_SLAB_ROWS, case.row, w, &vec![SENTINEL; BLOCK_ROWS * case.w()]);
-    let launch = |values: &[Vec<f32>]| values[case.first - case.start()..].concat();
-    let results = kernel
-        .call(&charges, pool_rows::Args {
-            u: &tensor(device, Element::f32(), &[m, w], &launch(&case.u)),
-            g: &tensor(device, Element::f32(), &[m, gt * w], &launch(&case.g)),
-            position: &tensor(device, Element::f32(), &[case.places.len() as u64, w], &case.places.concat()),
-            norm: &tensor(device, Element::f32(), &[1, w], &case.norm),
-            bias: &tensor(device, Element::f32(), &[case.tn() as u64, w], case.bias.as_deref().unwrap_or(&[])),
-            rotary_components: &ints(device, &[case.p as u64], &case.components),
-            rotary_frequencies: &tensor(device, Element::f32(), &[case.p as u64], &case.frequencies),
-            rotary_amplitudes: &tensor(device, Element::f32(), &[case.p as u64], &case.amplitudes),
-            coordinates: &ints(device, &[m, 4], &row_coordinates),
-            window_visible: &ints(device, &[m, case.spans() as u64, 2], &window_visible),
-            window_destinations: &ints(device, &[m], &window_destinations),
-            block_destinations: &ints(device, &[m], &block_destinations),
-            window_rows: &mut window_plane,
-            window_coordinates: &mut coordinate_plane,
-            block_rows: &mut block_plane,
-            form: &ints(device, &[0, u64::from(case.adjacent), u64::from(case.trailing), case.rate as u64, gt], &[]),
-            epsilon: EPSILON,
-            window_slab_rows: WINDOW_SLAB_ROWS as u32,
-            block_slab_rows: BLOCK_SLAB_ROWS as u32,
-            block: case.rounding.block,
-            element: case.rounding.element,
-            scale: case.rounding.scale,
-            amax_floor: case.rounding.amax_floor,
-        })
-        .unwrap();
-    let words = |values: Vec<f32>| values.into_iter().map(|value| value.to_bits() as i32).collect::<Vec<_>>();
     Outcome {
-        latent: read(&results.r0),
-        latent_rows: words(read(&results.r1)),
-        latent_coordinates: words(read(&results.r2)),
-        window: read(&window_plane),
-        window_coordinates: words(read(&coordinate_plane)),
-        blocks: read(&block_plane),
+        latent: read(&result.latent),
+        latent_rows: words(&result.latent_rows),
+        latent_coordinates: words(&result.latent_coordinates),
+        window: read(&result.window),
+        window_coordinates: words(&result.window_coordinates),
+        blocks: read(&result.blocks),
     }
 }
 
@@ -497,31 +478,62 @@ fn agree(label: &str, case: &Case, backend: BackendName, actual: &Outcome, expec
         // LayerNorm, within the LayerNorm bound of `backend`'s library and
         // the host's; its gate scores and unwritten rows are copies, held
         // exactly.
-        assert_eq!(actual.window.len(), expected.window.len(), "{label}: window plane");
+        assert_eq!(
+            actual.window.len(),
+            expected.window.len(),
+            "{label}: window plane"
+        );
         let libraries = (&Library::of(backend), &Library::of(BackendName::Cpu));
         let mut bounds = vec![0.0; expected.window.len()];
         for (index, u) in case.u.iter().enumerate() {
             let at = window_of(case.start() + index) * case.window_width();
-            bounds[at..][..case.w()]
-                .copy_from_slice(&bound::layer_norm_between(libraries, u, &case.norm, bias, EPSILON));
+            bounds[at..][..case.w()].copy_from_slice(&bound::layer_norm_between(
+                libraries, u, &case.norm, bias, EPSILON,
+            ));
         }
-        for (index, ((a, e), bound)) in actual.window.iter().zip(&expected.window).zip(&bounds).enumerate() {
-            let held = a.to_bits() == e.to_bits() || (f64::from(*a) - f64::from(*e)).abs() <= *bound;
+        for (index, ((a, e), bound)) in actual
+            .window
+            .iter()
+            .zip(&expected.window)
+            .zip(&bounds)
+            .enumerate()
+        {
+            let held =
+                a.to_bits() == e.to_bits() || (f64::from(*a) - f64::from(*e)).abs() <= *bound;
             assert!(held, "{label}: window[{index}] {a} vs {e}, bound {bound}");
         }
     } else {
-        assert!(same_bits(&actual.window, &expected.window), "{label}: window plane");
+        assert!(
+            same_bits(&actual.window, &expected.window),
+            "{label}: window plane"
+        );
     }
-    assert_eq!(actual.window_coordinates, expected.window_coordinates, "{label}: window coordinates");
-    assert_eq!(actual.latent_rows, expected.latent_rows, "{label}: latent rows");
-    assert_eq!(actual.latent_coordinates, expected.latent_coordinates, "{label}: latent coordinates");
+    assert_eq!(
+        actual.window_coordinates, expected.window_coordinates,
+        "{label}: window coordinates"
+    );
+    assert_eq!(
+        actual.latent_rows, expected.latent_rows,
+        "{label}: latent rows"
+    );
+    assert_eq!(
+        actual.latent_coordinates, expected.latent_coordinates,
+        "{label}: latent coordinates"
+    );
     // A held latent may sit one BF16 code (2^-7 |x|) apart where its F32
     // value straddles a BF16 rounding boundary.
     let held = if case.holds() { 2f32.powi(-7) } else { 0.0 };
     for (index, (a, e)) in actual.latent.iter().zip(&expected.latent).enumerate() {
-        assert!((a - e).abs() <= 1e-6 + (1e-5 + held) * e.abs(), "{label}: latent[{index}] {a} vs {e}");
+        assert!(
+            (a - e).abs() <= 1e-6 + (1e-5 + held) * e.abs(),
+            "{label}: latent[{index}] {a} vs {e}"
+        );
     }
-    assert_eq!(actual.blocks.len(), expected.blocks.len(), "{label}: block plane");
+    assert_eq!(
+        actual.blocks.len(),
+        expected.blocks.len(),
+        "{label}: block plane"
+    );
     if case.rounding.block == 0 {
         // A stored value is a latent pair (v, w) turned, v c - w s: with v, w
         // within the latent bar b(x) = 1e-6 + 1e-5 |x| and c, s within the
@@ -530,13 +542,25 @@ fn agree(label: &str, case: &Case, backend: BackendName, actual: &Outcome, expec
         // 2 b(m) + 2^-12 m of the oracle's, m the row's largest |value|; a BF16
         // plane adds one code (2^-7 |x|) of its publication.
         let w = case.w();
-        let publication = if case.row == Element::f32() { 0.0 } else { 2f32.powi(-7) };
-        for (row, (a, e)) in actual.blocks.chunks(w).zip(expected.blocks.chunks(w)).enumerate() {
+        let publication = if case.row == Element::f32() {
+            0.0
+        } else {
+            2f32.powi(-7)
+        };
+        for (row, (a, e)) in actual
+            .blocks
+            .chunks(w)
+            .zip(expected.blocks.chunks(w))
+            .enumerate()
+        {
             let m = e.iter().fold(0f32, |m, x| m.max(x.abs()));
             let bound = 2.0 * (1e-6 + 1e-5 * m) + 2f32.powi(-12) * m;
             for (column, (a, e)) in a.iter().zip(e).enumerate() {
                 let limit = bound + publication * e.abs();
-                assert!((a - e).abs() <= limit, "{label}: block [{row}, {column}] {a} vs {e}");
+                assert!(
+                    (a - e).abs() <= limit,
+                    "{label}: block [{row}, {column}] {a} vs {e}"
+                );
             }
         }
         return;
@@ -546,18 +570,54 @@ fn agree(label: &str, case: &Case, backend: BackendName, actual: &Outcome, expec
         .iter()
         .zip(&expected.blocks)
         .filter(|(a, e)| a.to_bits() != e.to_bits())
-        .inspect(|(a, e)| assert!((*a - *e).abs() <= a.abs().max(e.abs()), "{label}: block value {a} vs {e}"))
+        .inspect(|(a, e)| {
+            assert!(
+                (*a - *e).abs() <= a.abs().max(e.abs()),
+                "{label}: block value {a} vs {e}"
+            )
+        })
         .count();
-    assert!(differing <= actual.blocks.len() / 512 + 16, "{label}: {differing} block values differ");
+    assert!(
+        differing <= actual.blocks.len() / 512 + 16,
+        "{label}: {differing} block values differ"
+    );
 }
 
 fn check(case: &Case, label: &str) {
+    let devices = backends(case);
     let expected = model(case);
-    let oracle = portable(case);
-    agree(&format!("{label} portable"), case, BackendName::Cpu, &oracle, &expected);
-    for device in offering(&pool_rows::native_entry_with(pool_rows::Elements { A: case.element, Y: case.row })) {
+    let cpu = devices.iter().find(|d| d.backend() == BackendName::Cpu);
+    let oracle = match cpu {
+        Some(device) => run(device, case, None),
+        None => run(&seismic_native_tests::cpu(), case, None),
+    };
+    agree(
+        &format!("{label} CPU"),
+        case,
+        BackendName::Cpu,
+        &oracle,
+        &expected,
+    );
+    for device in devices
+        .into_iter()
+        .filter(|d| d.backend() != BackendName::Cpu)
+    {
         let backend = device.backend();
-        agree(&format!("{label} {}", backend.as_str()), case, backend, &native(&device, case), &oracle);
+        let actual = run(&device, case, None);
+        agree(
+            &format!("{label} {} vs CPU", backend.as_str()),
+            case,
+            backend,
+            &actual,
+            &oracle,
+        );
+        agree(
+            &format!("{label} {} vs model", backend.as_str()),
+            case,
+            backend,
+            &actual,
+            &expected,
+        );
     }
 }
 
@@ -572,18 +632,41 @@ const QWEN4: (usize, usize, bool, bool) = (32, 64, false, false);
 fn softmax_gated_rows_at_v41_shape() {
     // Rate 2, E2M1/16/E4M3 rounding: nine rows from an odd position, so the
     // first row completes a group its previous launch began.
-    check(&Case::new(Element::bf16(), V41, true, 2, COMPRESSED, 101, 9, 1).with_yarn(), "v41 gated");
+    check(
+        &Case::new(Element::bf16(), V41, true, 2, COMPRESSED, 101, 9, 1).with_yarn(),
+        "v41 gated",
+    );
     // One row: a decode step completing its group.
-    check(&Case::new(Element::bf16(), V41, true, 2, COMPRESSED, 7, 1, 2).with_yarn(), "v41 gated one row");
+    check(
+        &Case::new(Element::bf16(), V41, true, 2, COMPRESSED, 7, 1, 2).with_yarn(),
+        "v41 gated one row",
+    );
+}
+
+#[test]
+fn selected_keys_keep_rounded_values_in_the_f32_index_plane() {
+    let mut case = Case::new(Element::bf16(), QWEN4, false, 4, INDEX, 42, 16, 13);
+    case.row = Element::f32();
+    check(&case, "rounded mean keys");
+    check(
+        &Case::new(Element::bf16(), QWEN4, true, 4, INDEX, 47, 1, 14).with_token_keys(15),
+        "rounded gated keys",
+    );
 }
 
 #[test]
 fn mean_rows_at_qwen4_shape() {
     // Qwen4exp's mean of four raw keys, unrounded, in an F32 block plane:
     // sixteen rows from a group's third token, finishing four groups.
-    check(&Case::new(Element::f32(), QWEN4, false, 4, NONE, 42, 16, 4), "qwen4 mean");
+    check(
+        &Case::new(Element::f32(), QWEN4, false, 4, NONE, 42, 16, 4),
+        "qwen4 mean",
+    );
     // In the activation element.
-    check(&Case::new(Element::bf16(), QWEN4, false, 4, NONE, 42, 16, 5), "qwen4 mean bf16");
+    check(
+        &Case::new(Element::bf16(), QWEN4, false, 4, NONE, 42, 16, 5),
+        "qwen4 mean bf16",
+    );
 }
 
 #[test]
@@ -591,15 +674,24 @@ fn large_width_m8_falls_back_from_fused_pool_rows_when_shared_exceeds_capacity()
     // M = 8, W = 4096 requires 128 KiB fused shared memory (> 96-100 KiB SMEM
     // on CUDA GPUs) and must fall back cleanly to the 16 KiB two-launch path.
     const WIDE: (usize, usize, bool, bool) = (0, 4096, false, false);
-    check(&Case::new(Element::f32(), WIDE, false, 4, NONE, 42, 8, 12), "wide m8 fallback");
+    check(
+        &Case::new(Element::f32(), WIDE, false, 4, NONE, 42, 8, 12),
+        "wide m8 fallback",
+    );
 }
 
 #[test]
 fn groups_straddle_launches() {
     // A group's tokens over three launches: the first two rows only append,
     // then one row completes the group from three pending tokens.
-    check(&Case::new(Element::f32(), QWEN4, false, 4, NONE, 45, 2, 6), "qwen4 pending rows");
-    check(&Case::new(Element::f32(), QWEN4, false, 4, NONE, 47, 1, 7), "qwen4 one completing row");
+    check(
+        &Case::new(Element::f32(), QWEN4, false, 4, NONE, 45, 2, 6),
+        "qwen4 pending rows",
+    );
+    check(
+        &Case::new(Element::f32(), QWEN4, false, 4, NONE, 47, 1, 7),
+        "qwen4 one completing row",
+    );
 }
 
 /// GLM-5.3-Flash's indexer keys: W = 128 without a rotary, groups of four
@@ -609,9 +701,15 @@ const GLM: (usize, usize, bool, bool) = (0, 128, false, false);
 
 #[test]
 fn token_normed_keys_gated_by_place_at_glm_shape() {
-    check(&Case::new(Element::bf16(), GLM, true, 4, NONE, 42, 16, 8).with_token_keys(9), "glm keys");
+    check(
+        &Case::new(Element::bf16(), GLM, true, 4, NONE, 42, 16, 8).with_token_keys(9),
+        "glm keys",
+    );
     // A decode step completing its group from three pending tokens.
-    check(&Case::new(Element::bf16(), GLM, true, 4, NONE, 47, 1, 10).with_token_keys(11), "glm keys one row");
+    check(
+        &Case::new(Element::bf16(), GLM, true, 4, NONE, 47, 1, 10).with_token_keys(11),
+        "glm keys one row",
+    );
 }
 
 /// A verify that accepts a prefix of its rows leaves, bit for bit on every
@@ -628,33 +726,170 @@ fn token_normed_keys_gated_by_place_at_glm_shape() {
 #[test]
 fn an_accepted_prefix_leaves_the_state_its_own_launch_does() {
     let cases = [
-        (Case::new(Element::bf16(), V41, true, 2, COMPRESSED, 101, 9, 1).with_yarn(), "v41 gated"),
-        (Case::new(Element::f32(), QWEN4, false, 4, NONE, 42, 16, 4), "qwen4 mean"),
-        (Case::new(Element::bf16(), GLM, true, 4, NONE, 42, 16, 8).with_token_keys(9), "glm keys"),
+        (
+            Case::new(Element::bf16(), V41, true, 2, COMPRESSED, 101, 9, 1).with_yarn(),
+            "v41 gated",
+        ),
+        (
+            Case::new(Element::f32(), QWEN4, false, 4, NONE, 42, 16, 4),
+            "qwen4 mean",
+        ),
+        (
+            Case::new(Element::bf16(), GLM, true, 4, NONE, 42, 16, 8).with_token_keys(9),
+            "glm keys",
+        ),
     ];
-    let bits = |values: &[f32]| values.iter().map(|value| value.to_bits()).collect::<Vec<_>>();
+    let bits = |values: &[f32]| {
+        values
+            .iter()
+            .map(|value| value.to_bits())
+            .collect::<Vec<_>>()
+    };
     for (case, label) in &cases {
         let (w, width) = (case.w(), case.window_width());
-        for device in offering(&pool_rows::native_entry_with(pool_rows::Elements { A: case.element, Y: case.row })) {
-            let whole = native(&device, case);
+        for device in backends(case) {
+            let whole = run(&device, case, None);
             for rows in 1..case.rows {
-                let prefix = native(&device, &case.prefix(rows));
+                let prefix = run(&device, &case.prefix(rows), None);
                 for row in 0..rows {
                     let position = case.position(row);
-                    let label = format!("{label} {} prefix of {rows} at {position}", device.backend().as_str());
-                    assert_eq!(bits(&prefix.latent[row * w..][..w]), bits(&whole.latent[row * w..][..w]), "{label}: latent");
-                    assert_eq!(prefix.latent_rows[row], whole.latent_rows[row], "{label}: latent row");
-                    assert_eq!(prefix.latent_coordinates[row * 4..][..4], whole.latent_coordinates[row * 4..][..4], "{label}: origin");
+                    let label = format!(
+                        "{label} {} prefix of {rows} at {position}",
+                        device.backend().as_str()
+                    );
+                    assert_eq!(
+                        bits(&prefix.latent[row * w..][..w]),
+                        bits(&whole.latent[row * w..][..w]),
+                        "{label}: latent"
+                    );
+                    assert_eq!(
+                        prefix.latent_rows[row], whole.latent_rows[row],
+                        "{label}: latent row"
+                    );
+                    assert_eq!(
+                        prefix.latent_coordinates[row * 4..][..4],
+                        whole.latent_coordinates[row * 4..][..4],
+                        "{label}: origin"
+                    );
                     if case.completes(position) {
                         let at = block_of(position / case.rate) * w;
-                        assert_eq!(bits(&prefix.blocks[at..][..w]), bits(&whole.blocks[at..][..w]), "{label}: block row");
+                        assert_eq!(
+                            bits(&prefix.blocks[at..][..w]),
+                            bits(&whole.blocks[at..][..w]),
+                            "{label}: block row"
+                        );
                     } else {
                         let at = window_of(position);
-                        assert_eq!(bits(&prefix.window[at * width..][..width]), bits(&whole.window[at * width..][..width]), "{label}: window row");
-                        assert_eq!(prefix.window_coordinates[at * 4..][..4], whole.window_coordinates[at * 4..][..4], "{label}: window coordinates");
+                        assert_eq!(
+                            bits(&prefix.window[at * width..][..width]),
+                            bits(&whole.window[at * width..][..width]),
+                            "{label}: window row"
+                        );
+                        assert_eq!(
+                            prefix.window_coordinates[at * 4..][..4],
+                            whole.window_coordinates[at * 4..][..4],
+                            "{label}: window coordinates"
+                        );
                     }
                 }
             }
         }
     }
+}
+
+/// The final three tokens sit in disjoint ranges. The first retained token
+/// is inside the first range. Earlier cells are sentinels with invalid origins.
+#[test]
+fn completion_uses_only_the_last_group_across_window_spans() {
+    let case = Case::new(Element::bf16(), GLM, true, 4, NONE, 47, 1, 13).with_token_keys(14);
+    let [x, y, z] = [44, 45, 46].map(|pos| window_of(pos) as i32);
+    let visible = [x - 2, x + 1, 0, 0, y, y + 1, z, z + 1];
+    let expected = model(&case);
+    for device in backends(&case) {
+        let actual = run(&device, &case, Some(&visible));
+        agree(
+            "last three across spans",
+            &case,
+            device.backend(),
+            &actual,
+            &expected,
+        );
+        assert_eq!(actual.latent_coordinates, coordinates(44));
+    }
+}
+
+/// A block destination alone cannot publish an incomplete group. The output
+/// slots start with stale data so leaving a latent untouched also fails.
+#[test]
+fn insufficient_window_clears_latents_and_preserves_block_storage() {
+    let case = Case::new(Element::f32(), QWEN4, false, 4, NONE, 47, 1, 15);
+    let [y, z] = [45, 46].map(|pos| window_of(pos) as i32);
+    let visible = [y, y + 1, 0, 0, z, z + 1];
+    let (window, coordinates) = case.window_planes();
+    for device in backends(&case) {
+        let actual = run(&device, &case, Some(&visible));
+        assert_eq!(actual.latent, vec![0.; case.w()]);
+        assert_eq!(actual.latent_rows, [-1]);
+        assert_eq!(actual.latent_coordinates, [0; 4]);
+        assert_eq!(actual.blocks, vec![SENTINEL; BLOCK_ROWS * case.w()]);
+        assert_eq!(actual.window, window);
+        assert_eq!(actual.window_coordinates, coordinates);
+    }
+}
+
+#[path = "common/evaluate.rs"]
+mod evaluate;
+
+#[test]
+fn pool_identity_publishes_only_completed_rows() {
+    use evaluate::{activation, f32_arg, floats, i32_arg, portable, read_floats, read_words, signed, u32_arg, unsigned, zeros};
+    use magnitude_kernels::entries::pool_identity as identity;
+    use seismic_lang::types::DType;
+    let spec = identity::Spec {
+        a: Element::bf16(),
+        y: Element::bf16(),
+        norm: identity::PoolNorm::Pooled,
+        layout: identity::RotaryLayout::Adjacent,
+        placement: identity::RotaryPlacement::Trailing,
+        round_in_act: true,
+        has_bias: false,
+        precision: seismic::PrecisionContract::Exact,
+    };
+    let norm: Vec<_> = (0..32).map(|c| (c as f32 - 8.) / 7.).collect();
+    let outputs = portable::<identity::Entry>(
+        &spec,
+        &[("M", 2), ("TB", 2), ("W", 32), ("P", 1)],
+        vec![
+            ("u", floats([2, 32], &[1.; 64])),
+            ("norm", floats([32], &norm)),
+            ("rotary_components", unsigned([1], &[0])),
+            ("rotary_frequencies", floats([1], &[0.])),
+            ("rotary_amplitudes", floats([1], &[2.])),
+            ("coordinates", signed([2, 4], &[3, 0, 1, 2, 4, 3, 2, 1])),
+            ("block_destinations", signed([2], &[1, -1])),
+            ("block_rows", activation(spec.y, [2, 32], &[-9.; 64])),
+            ("blk_slab", u32_arg(1)),
+            ("eps", f32_arg(0.)),
+            ("block", i32_arg(COMPRESSED.block)),
+            ("element", i32_arg(COMPRESSED.element)),
+            ("rounding_scale", i32_arg(COMPRESSED.scale)),
+            ("amax_floor", f32_arg(COMPRESSED.amax_floor)),
+            ("latent", floats([2, 32], &[8.; 64])),
+            ("latent_rows", zeros(DType::I32, [2])),
+            ("latent_coordinates", signed([2, 4], &[-1; 8])),
+        ],
+        &["block_rows", "latent", "latent_rows", "latent_coordinates"],
+    );
+    let mut held: Vec<_> = norm.into_iter().map(bf16_round).collect();
+    let latent = read_floats(&outputs["latent"]);
+    assert_eq!(&latent[..32], held.as_slice());
+    assert_eq!(&latent[32..], &[0.; 32]);
+    assert_eq!(read_words(&outputs["latent_rows"]), [1, -1]);
+    assert_eq!(read_words(&outputs["latent_coordinates"]), [3, 0, 1, 2, 0, 0, 0, 0]);
+    held[30] *= 2.;
+    held[31] *= 2.;
+    let expected: Vec<_> = rounding_model::round(COMPRESSED, &held).into_iter().map(bf16_round).collect();
+    let stored = read_floats(&outputs["block_rows"]);
+    assert_eq!(&stored[..32], &[-9.; 32]);
+    assert_eq!(&stored[32..], expected.as_slice());
 }

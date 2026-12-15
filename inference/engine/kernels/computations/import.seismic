@@ -1,0 +1,46 @@
+// Weight import and packing bounds over [B, N, K] weight views.
+
+// Dense import between any two qualified representations E -> U.
+fn import_dense<dim B, dim N, dim K, E: Numeric, U: Numeric>(
+    source:      &[B, N, K] E,
+    destination: &mut [B, N, K] U,
+) {
+    par for (b, n, k) in (0..B, 0..N, 0..K) {
+        destination[b, n, k] = U(f32(source[b, n, k]));
+    }
+}
+
+// Packing bound of a resident [N, K] weight: per run of K / R columns sharing
+// a scale, the largest sum over one row's run of (code - centre)^2, exact in f32.
+exact fn packing_bound<dim N, dim K, dim R, W: Numeric>(
+    weight: &[N, K] W,
+    bound:  &mut [R] f32,
+) where R > 0, K % R == 0 {
+    let run_len = K / R;
+    par for run in 0..R {
+        let first = run * run_len;
+        let low = quantized_code_min(weight, 0, first);
+        let centre = if low >= 0 {
+            (quantized_code_max(weight, 0, first) + 1) / 2
+        } else {
+            0
+        };
+        let largest: i32 = reduce(Max) for n in 0..N {
+            reduce(Sum) for c in 0..run_len {
+                let centred = quantized_code(weight, n, first + c) - centre;
+                centred * centred
+            }
+        };
+        bound[run] = f32(largest);
+    }
+}
+
+// Exact representation conversion of an external weight into resident storage U.
+exact fn repack_weight<dim B, dim N, dim K, E: Numeric, U: Numeric>(
+    source:      &[B, N, K] E,
+    destination: &mut [B, N, K] U,
+) {
+    par for (b, n) in (0..B, 0..N) {
+        destination[b, n, ..] = encode<U>(decode(source[b, n, ..]));
+    }
+}

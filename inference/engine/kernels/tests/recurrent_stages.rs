@@ -1,34 +1,30 @@
-// Recurrent state entries against their semantic oracle, on Metal (when
-// present) and the CPU.
-//
-// `gated_delta_step` and `gated_delta_chunk` share one portable body
-// (`gated_delta_rows`), and Kimi Delta Attention's `kimi_delta_step` and
-// `kimi_delta_chunk` theirs (`kimi_delta_rows`); a case is one form's
-// (`Case::per_channel`). Small geometries run that body in the Seismic
-// interpreter; the real 4B geometry uses an independent f64 host model of the
-// same contract. Every case checks the gated outputs, the published window
-// (bit-exact: it is a copy) and state, and that no bank other than each
-// slot's successor changes: accepted banks, the zero seed, and unrelated
-// banks keep their exact bytes.
-
+//! Typed gated and per-channel delta recurrence against the independent f64
+//! trajectory, the checked computation interpreter and exact publication checks.
 mod common;
-mod declared;
-
-use common::{
-    bound::Float,
-    recurrent_bound::{
-        Bounds, Native, RowTrace, Shape, SlotTrace, StateRow, Trace, CUDA_CHUNK_PIECE, METAL_CHUNK_PIECE,
-        VULKAN_CHUNK_PIECE,
-        SEQUENTIAL_ROWS,
-    },
+#[path = "recurrent_stages/cuda.rs"]
+mod cuda;
+#[path = "common/evaluate.rs"]
+mod evaluate;
+#[path = "recurrent_stages/vulkan.rs"]
+mod vulkan;
+use evaluate::row_regime;
+#[path = "common/recurrent_bound.rs"]
+mod recurrent_bound;
+mod versions_common;
+use common::bound;
+use common::bound::Float;
+use magnitude_kernels::entries::{gated_delta, kimi_delta};
+use recurrent_bound::{
+    Bounds, CUDA_CHUNK_PIECE, METAL_CHUNK_PIECE, Native, RowTrace, SEQUENTIAL_ROWS, Shape,
+    SlotTrace, StateRow, Trace, VULKAN_CHUNK_PIECE,
 };
-
-use magnitude_kernels::{gated_delta_chunk, gated_delta_step, kimi_delta_chunk, kimi_delta_step};
 use seismic::{
-    BackendName, Device, Element, NativeSpecialization, SlabRegion, SlabTensor,
-    Tensor,
+    BackendName, Device, Element, PrecisionContract, Tensor,
+    kernel::{CertifiedTensor, RowRegime},
 };
-
+use versions_common::{
+    Arena, SlotCase, SlotTensors, devices, read, segments, slab_arenas, slot, tensor,
+};
 const SENTINEL: f32 = 7.25;
 
 #[derive(Clone, Copy)]
@@ -75,29 +71,6 @@ impl Geometry {
         self.tape * self.tape_row()
     }
 }
-
-/// One slot: its rows, published prefix, the version it reads (accepted bank
-/// and its tape rows) and its successor bank.
-#[derive(Clone, Copy)]
-struct SlotCase {
-    rows: usize,
-    stop: usize,
-    previous: usize,
-    following: usize,
-    taped: usize,
-}
-
-/// A slot reading bank `previous` with no tape rows.
-fn slot(rows: usize, stop: usize, previous: usize, following: usize) -> SlotCase {
-    SlotCase {
-        rows,
-        stop,
-        previous,
-        following,
-        taped: 0,
-    }
-}
-
 struct Case {
     geometry: Geometry,
     bf16: bool,
@@ -134,133 +107,6 @@ struct Outcome {
     delta: Vec<f32>,
     tape: Vec<f32>,
 }
-
-/// Device tensors of one case; each call mutates its window, delta and tape.
-struct Tensors {
-    inputs: Inputs,
-    convolution: Tensor,
-    rate: Tensor,
-    time_bias: Tensor,
-    norm: Tensor,
-    segments: Tensor,
-    stop: Tensor,
-    previous: Tensor,
-    previous_tape: Tensor,
-    following: Tensor,
-    _slabs: SlabTensor,
-    window: Tensor,
-    delta: Tensor,
-    tape: Tensor,
-    slab_banks: u32,
-}
-
-/// A case's rows as its form's entries take them.
-enum Inputs {
-    /// Gated DeltaNet: the projection row qkv | z | alpha | beta.
-    Gated { projection: Tensor },
-    /// Kimi Delta Attention: q | k | v, beta, z and the decay inputs, and
-    /// the decay's lower bound.
-    Kimi {
-        projection: Tensor,
-        beta: Tensor,
-        gate: Tensor,
-        decay: Tensor,
-        lower: f32,
-    },
-}
-
-/// The state entries' common arguments of `$tensors` for `$case`, beside
-/// the form's inputs `$inputs`.
-macro_rules! state_args {
-    ($module:ident, $tensors:expr, $case:expr, { $($inputs:tt)* }) => {
-        $module::Args {
-            $($inputs)*
-            convolution: &$tensors.convolution,
-            rate: &$tensors.rate,
-            time_bias: &$tensors.time_bias,
-            recurrent_norm: &$tensors.norm,
-            segments: &$tensors.segments,
-            stop: &$tensors.stop,
-            previous_bank: &$tensors.previous,
-            previous_tape: &$tensors.previous_tape,
-            following_bank: &$tensors.following,
-            window: &mut $tensors.window,
-            delta: &mut $tensors.delta,
-            tape: &mut $tensors.tape,
-            norm_epsilon: $case.epsilon,
-            epsilon: $case.rms_epsilon,
-            grouped: $case.grouped,
-            gate_function: $case.gate_function,
-            slab_banks: $tensors.slab_banks,
-        }
-    };
-}
-
-impl Tensors {
-    /// A Gated DeltaNet case's projection row.
-    fn projection(&self) -> &Tensor {
-        match &self.inputs {
-            Inputs::Gated { projection } => projection,
-            Inputs::Kimi { .. } => panic!("a Kimi Delta Attention case has no projection row"),
-        }
-    }
-
-    fn step_args<'a>(&'a mut self, case: &Case) -> gated_delta_step::Args<'a> {
-        let Inputs::Gated { projection } = &self.inputs else {
-            panic!("`gated_delta_step` runs Gated DeltaNet cases")
-        };
-        state_args!(gated_delta_step, self, case, { projection, })
-    }
-
-    fn chunk_args<'a>(&'a mut self, case: &Case) -> gated_delta_chunk::Args<'a> {
-        let Inputs::Gated { projection } = &self.inputs else {
-            panic!("`gated_delta_chunk` runs Gated DeltaNet cases")
-        };
-        state_args!(gated_delta_chunk, self, case, { projection, })
-    }
-
-    /// The case's form's step (`chunk` false) or chunk on `device` at
-    /// `specialization`, its gated rows.
-    fn run(
-        &mut self,
-        device: &Device,
-        case: &Case,
-        activation: Element,
-        chunk: bool,
-        specialization: &NativeSpecialization,
-    ) -> Tensor {
-        let charges = seismic::Charges::tally(device);
-        macro_rules! call {
-            ($module:ident, $args:expr) => {
-                declared::prepared(
-                    device,
-                    &$module::native_entry_with($module::Elements {
-                        RN: Element::f32(),
-                        A: activation,
-                    }),
-                    specialization,
-                )
-                .unwrap()
-                .call(&charges, $args)
-                .unwrap()
-                .value
-            };
-        }
-        match (&self.inputs, chunk) {
-            (Inputs::Gated { .. }, false) => call!(gated_delta_step, self.step_args(case)),
-            (Inputs::Gated { .. }, true) => call!(gated_delta_chunk, self.chunk_args(case)),
-            (&Inputs::Kimi { ref projection, ref beta, ref gate, ref decay, lower }, false) => call!(
-                kimi_delta_step,
-                state_args!(kimi_delta_step, self, case, { projection, beta, gate, decay, decay_lower: lower, })
-            ),
-            (&Inputs::Kimi { ref projection, ref beta, ref gate, ref decay, lower }, true) => call!(
-                kimi_delta_chunk,
-                state_args!(kimi_delta_chunk, self, case, { projection, beta, gate, decay, decay_lower: lower, })
-            ),
-        }
-    }
-}
-
 struct Random(u64);
 
 impl Random {
@@ -397,7 +243,11 @@ impl Case {
     fn part(&self, first: usize, rows: usize, slot: SlotCase, arenas: Option<&Outcome>) -> Self {
         let width = self.geometry.projection_width();
         let (window, delta, tape) = match arenas {
-            Some(outcome) => (outcome.window.clone(), outcome.delta.clone(), outcome.tape.clone()),
+            Some(outcome) => (
+                outcome.window.clone(),
+                outcome.delta.clone(),
+                outcome.tape.clone(),
+            ),
             None => (self.window.clone(), self.delta.clone(), self.tape.clone()),
         };
         Self {
@@ -524,18 +374,6 @@ impl Case {
         }
         self
     }
-
-    fn segments(&self) -> Vec<i32> {
-        let mut segments = Vec::new();
-        let mut row = 0;
-        for slot in &self.slots {
-            segments.extend([row as i32, (row + slot.rows) as i32]);
-            row += slot.rows;
-        }
-        segments.extend([self.rows as i32, self.rows as i32]);
-        segments
-    }
-
     /// The f64 host's trajectory, which every bound of this case derives from.
     fn trace(&self) -> &Trace {
         self.trace.get_or_init(|| self.host_traced().1)
@@ -727,7 +565,8 @@ impl Case {
                             absolute_key += (s[column] * key[column]).abs();
                         }
                         let decayed = norm_of(s);
-                        let difference = prepared[(2 * nk + value_head) * w + state_row] - remembered;
+                        let difference =
+                            prepared[(2 * nk + value_head) * w + state_row] - remembered;
                         let residual = difference * beta;
                         if let Some(entry) = entry {
                             tape[entry + value_head * w + state_row] = residual as f32;
@@ -833,390 +672,351 @@ impl Case {
         gated
     }
 
-    /// The portable body executed by the Seismic interpreter.
-    fn oracle(&self) -> Outcome {
-        use seismic_lang::{
-            entry::ElementBindings,
-            failure::SourceTermination,
-            interp::{Arg, Interpreter, OutcomeValue, TensorData},
-            reference_math::ReferenceScalar,
-            registry,
-            types::DType,
-        };
-        let module = crate::common::kernels();
-        let elements = ElementBindings::new()
-            .bind("A", registry::dense(DType::F32))
-            .bind("RN", registry::dense(DType::F32));
-        let per_channel = self.per_channel();
-        let entry = if per_channel { "kimi_delta_step" } else { "gated_delta_step" };
-        let logical = module
-            .entry(module.entry_named(entry).unwrap(), &elements)
-            .unwrap();
-        let g = self.geometry;
-        let floats = |shape: Vec<usize>, values: &[f32]| {
-            TensorData::dense(
-                DType::F32,
-                shape,
-                values.iter().map(|value| f64::from(*value)).collect(),
-            )
-        };
-        let ints = |values: Vec<i32>| {
-            TensorData::dense(
-                DType::I32,
-                vec![values.len()],
-                values.into_iter().map(f64::from).collect(),
-            )
-        };
-        let mut interpreter = Interpreter::new(&logical);
-        let mut tensors = if per_channel {
-            let [projection, beta, gate, decay] = self.operands();
-            vec![
-                floats(vec![self.rows, g.channels()], &projection),
-                floats(vec![self.rows, g.value_heads], &beta),
-                floats(vec![self.rows, g.value_heads * g.width], &gate),
-                floats(vec![self.rows, g.decays()], &decay),
-            ]
+    fn activation(&self) -> Element {
+        if self.bf16 {
+            Element::bf16()
         } else {
-            vec![floats(vec![self.rows, g.projection_width()], &self.projection)]
+            Element::f32()
+        }
+    }
+    fn oracle(&self) -> Outcome {
+        use evaluate::{
+            activation, f32_arg, floats, portable, ranges, read_floats, u32_arg, unsigned, zeros,
         };
-        // The window, delta and tape arguments' ordinals.
-        let state = tensors.len() + 9;
-        tensors.extend([
-            floats(vec![g.channels(), g.convolution], &self.convolution),
-            floats(vec![g.value_heads], &self.rate),
-            floats(vec![g.decays()], &self.time_bias),
-            floats(vec![g.width], &self.norm),
-            TensorData::dense(
-                DType::I32,
-                vec![self.slots.len() + 1, 2],
-                self.segments().into_iter().map(f64::from).collect(),
-            ),
-            ints(self.slots.iter().map(|slot| slot.stop as i32).collect()),
-            ints(self.slots.iter().map(|slot| slot.previous as i32).collect()),
-            ints(self.slots.iter().map(|slot| slot.taped as i32).collect()),
-            ints(
-                self.slots
+        use seismic_lang::types::DType;
+        let g = self.geometry;
+        let a = self.activation();
+        let (m, b, nk, nv, w) = (
+            self.rows,
+            self.slots.len(),
+            g.key_heads,
+            g.value_heads,
+            g.width,
+        );
+        let each = |value: fn(&SlotCase) -> usize| {
+            unsigned(
+                [b],
+                &self
+                    .slots
                     .iter()
-                    .map(|slot| slot.following as i32)
-                    .collect(),
+                    .map(|s| value(s) as i32)
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let dims = [
+            ("M", m),
+            ("B", b),
+            ("S", g.banks),
+            ("NK", nk),
+            ("NV", nv),
+            ("W", w),
+            ("C", g.convolution),
+            ("T", g.tape),
+        ];
+        let mut args = vec![
+            (
+                "convolution",
+                floats([g.channels(), g.convolution], &self.convolution),
             ),
-            floats(vec![g.banks, g.window_rows(), g.channels()], &self.window),
-            floats(vec![g.banks, g.value_heads, g.width, g.width], &self.delta),
-            floats(vec![g.banks, g.tape, g.tape_row()], &self.tape),
-        ]);
-        let mut arguments = tensors
-            .into_iter()
-            .map(|tensor| Arg::Tensor(interpreter.add_tensor(tensor)))
-            .collect::<Vec<_>>();
-        arguments.push(Arg::Scalar(ReferenceScalar::F32(self.epsilon.to_bits())));
-        arguments.push(Arg::Scalar(ReferenceScalar::F32(
-            self.rms_epsilon.to_bits(),
-        )));
-        if let Some(lower) = self.decay_lower {
-            arguments.push(Arg::Scalar(ReferenceScalar::F32(lower.to_bits())));
-        }
-        arguments.push(Arg::Scalar(ReferenceScalar::Bool(self.grouped)));
-        arguments.push(Arg::Scalar(ReferenceScalar::I32(self.gate_function)));
-        arguments.push(Arg::Scalar(ReferenceScalar::U32(2)));
-        let outcome = interpreter.run_bounded(&arguments, u64::MAX).unwrap();
-        if let SourceTermination::Failed(failure) = outcome.termination() {
-            panic!("portable recurrent body failed: {failure}");
-        }
-        let read = |reader: seismic_lang::interp::TensorReader<'_>| {
-            (0..reader.element_count())
-                .map(|index| reader.read(index).unwrap() as f32)
-                .collect::<Vec<_>>()
+            ("rate", floats([nv], &self.rate)),
+            ("recurrent_norm", floats([w], &self.norm)),
+            ("segments", ranges([b], &segments(&self.slots, m))),
+            ("stop", each(|s| s.stop)),
+            ("previous_bank", each(|s| s.previous)),
+            ("previous_tape", each(|s| s.taped)),
+            ("following_bank", each(|s| s.following)),
+            (
+                "window",
+                activation(a, [g.banks, g.window_rows(), g.channels()], &self.window),
+            ),
+            ("delta", floats([g.banks, nv, w, w], &self.delta)),
+            ("tape", floats([g.banks, g.tape, g.tape_row()], &self.tape)),
+            ("norm_eps", f32_arg(self.epsilon)),
+            ("eps", f32_arg(self.rms_epsilon)),
+            ("slab_banks", u32_arg(2)),
+            (
+                "out",
+                zeros(if self.bf16 { DType::BF16 } else { DType::F32 }, [m, nv, w]),
+            ),
+        ];
+        let observe = ["out", "window", "delta", "tape"];
+        let result = if let Some(lower) = self.decay_lower {
+            let [projection, beta, gate, decay] = self.operands();
+            args.extend([
+                ("projection", activation(a, [m, g.channels()], &projection)),
+                ("beta", activation(a, [m, nv], &beta)),
+                ("gate", activation(a, [m, nv, w], &gate)),
+                ("decay", activation(a, [m, nv, w], &decay)),
+                ("decay_lower", f32_arg(lower)),
+                ("time_bias", floats([nv, w], &self.time_bias)),
+            ]);
+            portable::<kimi_delta::Entry>(
+                &self.kimi_spec(PrecisionContract::Exact),
+                &dims,
+                args,
+                &observe,
+            )
+        } else {
+            args.extend([
+                (
+                    "projection",
+                    activation(a, [m, g.projection_width()], &self.projection),
+                ),
+                ("time_bias", floats([nv], &self.time_bias)),
+            ]);
+            portable::<gated_delta::Entry>(
+                &self.gated_spec(PrecisionContract::Exact),
+                &dims,
+                args,
+                &observe,
+            )
         };
-        let gated = match outcome.results().next().unwrap().value() {
-            OutcomeValue::Tensor(reader) => read(reader),
-            _ => panic!("gated output is a tensor"),
+        Outcome {
+            gated: read_floats(&result["out"]),
+            window: read_floats(&result["window"]),
+            delta: read_floats(&result["delta"]),
+            tape: read_floats(&result["tape"]),
+        }
+    }
+    fn gated_spec(&self, precision: PrecisionContract) -> gated_delta::Spec {
+        use gated_delta::{GateFunction, Spec};
+        Spec {
+            a: self.activation(),
+            rn: Element::f32(),
+            grouped: self.grouped,
+            gate_fn: match self.gate_function {
+                0 => GateFunction::Silu,
+                1 => GateFunction::Sigmoid,
+                _ => panic!("unknown gate"),
+            },
+            precision,
+        }
+    }
+    fn kimi_spec(&self, precision: PrecisionContract) -> kimi_delta::Spec {
+        use kimi_delta::{GateFunction, Spec};
+        Spec {
+            a: self.activation(),
+            rn: Element::f32(),
+            grouped: self.grouped,
+            gate_fn: match self.gate_function {
+                0 => GateFunction::Silu,
+                1 => GateFunction::Sigmoid,
+                _ => panic!("unknown gate"),
+            },
+            precision,
+        }
+    }
+
+    fn run(&self, device: &Device, regime: RowRegime) -> Outcome {
+        self.run_slots(
+            device,
+            regime,
+            false,
+            self.slots.len(),
+            PrecisionContract::Exact,
+        )
+    }
+    fn served(&self, device: &Device) -> Outcome {
+        self.run(device, row_regime(self.rows))
+    }
+    /// Compare the admitted schedule with the exact specialization. Assess
+    /// only written values so the unchanged banks cannot dilute the error.
+    fn check_fidelity(&self, device: &Device, reference: &Outcome) -> Outcome {
+        let candidate = self.run_slots(
+            device,
+            row_regime(self.rows),
+            false,
+            self.slots.len(),
+            PrecisionContract::default_fidelity_margin(),
+        );
+        let limit =
+            seismic_lang::precision::FidelityMargin::CANONICAL.allowance_for_storage_rms(0.0);
+        let within = |name, actual: &[f32], expected: &[f32]| {
+            assert_eq!(actual.len(), expected.len());
+            let mut error = 0.0;
+            let mut scale = 0.0;
+            for (&a, &e) in actual.iter().zip(expected) {
+                assert!(a.is_finite() && e.is_finite(), "{name} non-finite value");
+                error += (f64::from(a) - f64::from(e)).powi(2);
+                scale += f64::from(e).powi(2);
+            }
+            assert!(
+                error <= scale * limit.powi(2),
+                "{name} exceeds the fidelity margin"
+            );
         };
-        let mut window = None;
-        let mut delta = None;
-        let mut tape = None;
-        for input in outcome.inputs() {
-            match input.ordinal() {
-                ordinal if ordinal == state => window = Some(read(input.tensor())),
-                ordinal if ordinal == state + 1 => delta = Some(read(input.tensor())),
-                ordinal if ordinal == state + 2 => tape = Some(read(input.tensor())),
-                _ => {}
+        within("gated", &candidate.gated, &reference.gated);
+        assert!(versions_common::same_bits(
+            &candidate.window,
+            &reference.window
+        ));
+        let g = self.geometry;
+        for bank in 0..g.banks {
+            let slot = self.slots.iter().find(|slot| slot.following == bank);
+            let recorded = slot.map_or(0, |s| (s.rows - s.stop).min(g.tape));
+            for (name, actual, expected, stride, written) in [
+                (
+                    "delta",
+                    &candidate.delta,
+                    &reference.delta,
+                    g.delta_bank(),
+                    if slot.is_some() { g.delta_bank() } else { 0 },
+                ),
+                (
+                    "tape",
+                    &candidate.tape,
+                    &reference.tape,
+                    g.tape_bank(),
+                    recorded * g.tape_row(),
+                ),
+            ] {
+                let data = bank * stride..bank * stride + written;
+                let untouched = data.end..(bank + 1) * stride;
+                within(name, &actual[data.clone()], &expected[data]);
+                assert!(
+                    versions_common::same_bits(&actual[untouched.clone()], &expected[untouched]),
+                    "{name} bank {bank} changed outside the published range"
+                );
             }
         }
-        Outcome {
-            gated,
-            window: window.expect("window is a mutable input"),
-            delta: delta.expect("delta is a mutable input"),
-            tape: tape.expect("tape is a mutable input"),
-        }
+        candidate
     }
 
-    /// Device tensors of the case in `activation`.
-    fn tensors(&self, device: &Device, activation: Element) -> Tensors {
-        self.tensors_with_reused_slab(device, activation, false)
-    }
-
-    fn tensors_with_reused_slab(
+    fn run_slots(
         &self,
         device: &Device,
-        activation: Element,
+        regime: RowRegime,
         reuse: bool,
-    ) -> Tensors {
+        slot_count: usize,
+        precision: PrecisionContract,
+    ) -> Outcome {
         let g = self.geometry;
-        let from_f32 = |shape: &[u64], values: &[f32]| {
-            Tensor::from_host(
-                &seismic::Charges::tally(device),
-                Element::f32(),
-                shape,
-                &values
-                    .iter()
-                    .flat_map(|value| value.to_le_bytes())
-                    .collect::<Vec<_>>(),
-            )
-            .unwrap()
-        };
-        let from_activation = |shape: &[u64], values: &[f32]| {
-            let bytes = if activation == Element::bf16() {
-                values
-                    .iter()
-                    .flat_map(|value| ((bf16_round(*value).to_bits() >> 16) as u16).to_le_bytes())
-                    .collect::<Vec<_>>()
-            } else {
-                values
-                    .iter()
-                    .flat_map(|value| value.to_le_bytes())
-                    .collect()
-            };
-            Tensor::from_host(&seismic::Charges::tally(device), activation, shape, &bytes).unwrap()
-        };
-        let ints = |shape: &[u64], values: Vec<i32>| {
-            Tensor::from_host(
-                &seismic::Charges::tally(device),
-                Element::i32(),
-                shape,
-                &values
-                    .into_iter()
-                    .flat_map(i32::to_le_bytes)
-                    .collect::<Vec<_>>(),
-            )
-            .unwrap()
-        };
-        let slots = self.slots.len() as u64;
-        let activation_bytes = |values: &[f32]| {
-            if activation == Element::bf16() {
-                values
-                    .iter()
-                    .flat_map(|value| ((bf16_round(*value).to_bits() >> 16) as u16).to_le_bytes())
-                    .collect::<Vec<_>>()
-            } else {
-                values
-                    .iter()
-                    .flat_map(|value| value.to_le_bytes())
-                    .collect::<Vec<_>>()
-            }
-        };
-        let mut regions = vec![
-            SlabRegion {
-                element: activation,
-                row_shape: vec![g.window_rows() as u64, g.channels() as u64],
+        let a = self.activation();
+        let (m, nv, w, nb, t) = (
+            self.rows as u64,
+            g.value_heads as u64,
+            g.width as u64,
+            g.banks as u64,
+            g.tape as u64,
+        );
+        let f = Element::f32();
+        let mut arenas = vec![
+            Arena {
+                element: a,
+                bank_shape: vec![g.window_rows() as u64, g.channels() as u64],
+                values: &self.window,
             },
-            SlabRegion {
-                element: Element::f32(),
-                row_shape: vec![g.value_heads as u64, g.width as u64, g.width as u64],
+            Arena {
+                element: f,
+                bank_shape: vec![nv, w, w],
+                values: &self.delta,
             },
         ];
-        if g.tape > 0 {
-            regions.push(SlabRegion {
-                element: Element::f32(),
-                row_shape: vec![g.tape as u64, g.tape_row() as u64],
+        if t > 0 {
+            arenas.push(Arena {
+                element: f,
+                bank_shape: vec![t, g.tape_row() as u64],
+                values: &self.tape,
             });
         }
-        let slab_banks = 2u64;
-        let slabs = crate::common::slab_tensor(device, slab_banks, g.banks as u64, &regions);
-        let mut contents = vec![
-            activation_bytes(&self.window),
-            self.delta
-                .iter()
-                .flat_map(|value| value.to_le_bytes())
-                .collect::<Vec<_>>(),
-        ];
-        if g.tape > 0 {
-            contents.push(
-                self.tape
-                    .iter()
-                    .flat_map(|value| value.to_le_bytes())
-                    .collect::<Vec<_>>(),
-            );
-        }
-        let count = (g.banks as u64).div_ceil(slab_banks);
-        for slab in 0..count {
-            assert_eq!(slabs.add_slab(seismic::SlabFill::Zeroed).unwrap(), slab as usize);
-        }
-        if reuse {
-            assert!(count >= 3);
-            slabs.free_slab(1).unwrap();
-            assert_eq!(slabs.add_slab(seismic::SlabFill::Zeroed).unwrap(), 1);
-        }
-        for slab in 0..count {
-            let start = slab * slab_banks;
-            let count = slab_banks.min(g.banks as u64 - start);
-            for (region, bytes) in contents.iter().enumerate() {
-                let row_bytes = bytes.len() / g.banks;
-                slabs
-                    .region_rows(region, start, count)
-                    .unwrap()
-                    .write_from_host(
-                        &bytes[start as usize * row_bytes..(start + count) as usize * row_bytes],
-                    )
-                    .unwrap();
-            }
-        }
-        let window = slabs.logical_region(0).unwrap();
-        let delta = slabs.logical_region(1).unwrap();
-        let tape = if g.tape > 0 {
-            slabs.logical_region(2).unwrap()
+        let (_slabs, mut logical) = slab_arenas(device, g.banks, 2, &arenas, reuse);
+        let mut tape = if t > 0 {
+            logical.pop().unwrap()
         } else {
-            from_f32(&[g.banks as u64, 0, g.tape_row() as u64], &[])
+            tensor(device, f, &[nb, 0, g.tape_row() as u64], &[])
         };
-        let rows = self.rows as u64;
-        let inputs = match self.decay_lower {
-            Some(lower) if self.per_channel() => {
-                let [projection, beta, gate, decay] = self.operands();
-                Inputs::Kimi {
-                    projection: from_activation(&[rows, g.channels() as u64], &projection),
-                    beta: from_activation(&[rows, g.value_heads as u64], &beta),
-                    gate: from_activation(&[rows, (g.value_heads * g.width) as u64], &gate),
-                    decay: from_activation(&[rows, g.decays() as u64], &decay),
-                    lower,
-                }
-            }
-            _ => Inputs::Gated {
-                projection: from_activation(&[rows, g.projection_width() as u64], &self.projection),
-            },
-        };
-        Tensors {
-            inputs,
-            convolution: from_f32(
-                &[g.channels() as u64, g.convolution as u64],
-                &self.convolution,
-            ),
-            rate: from_f32(&[g.value_heads as u64], &self.rate),
-            time_bias: from_f32(&[g.decays() as u64], &self.time_bias),
-            norm: from_f32(&[g.width as u64], &self.norm),
-            segments: ints(&[slots + 1, 2], self.segments()),
-            stop: ints(
-                &[slots],
-                self.slots.iter().map(|slot| slot.stop as i32).collect(),
-            ),
-            previous: ints(
-                &[slots],
-                self.slots.iter().map(|slot| slot.previous as i32).collect(),
-            ),
-            previous_tape: ints(
-                &[slots],
-                self.slots.iter().map(|slot| slot.taped as i32).collect(),
-            ),
-            following: ints(
-                &[slots],
-                self.slots
-                    .iter()
-                    .map(|slot| slot.following as i32)
-                    .collect(),
-            ),
-            _slabs: slabs,
-            window,
-            delta,
-            tape,
-            slab_banks: slab_banks as u32,
-        }
-    }
-
-    /// The specialization with `ROWS` state rows per threadgroup (Metal) or
-    /// work item (CPU, whose implementations have no static dimensions).
-    fn specialization(&self, device: &Device, rows: u64, chunk: bool) -> NativeSpecialization {
-        let g = self.geometry;
-        if is_cpu(device) {
-            let spec = NativeSpecialization::new().with_param("ROWS", rows);
-            return if chunk && !self.per_channel() {
-                spec.with_static("NV", g.value_heads as u64)
-            } else {
-                spec
-            };
-        }
-        NativeSpecialization::new()
-            .with_static("NK", g.key_heads as u64)
-            .with_static("NV", g.value_heads as u64)
-            .with_static("W", g.width as u64)
-            .with_static("C", g.convolution as u64)
-            .with_param("ROWS", rows)
-    }
-
-    /// The step with `ROWS` state rows per threadgroup or work item.
-    fn native_step(
-        &self,
-        device: &Device,
-        activation: Element,
-        rows: u64,
-    ) -> seismic::NativeKernel<gated_delta_step::Entry> {
-        declared::prepared(
+        let mut delta = logical.pop().unwrap();
+        let mut window = logical.pop().unwrap();
+        let mut out = Tensor::zeros(&seismic::Charges::tally(device), a, &[m, nv, w]).unwrap();
+        let slots = SlotTensors::padded(device, &self.slots, self.rows, slot_count);
+        let convolution = tensor(
             device,
-            &gated_delta_step::native_entry_with(gated_delta_step::Elements {
-                RN: Element::f32(),
-                A: activation,
-            }),
-            &self.specialization(device, rows, false),
-        )
-        .unwrap()
-    }
+            f,
+            &[g.channels() as u64, g.convolution as u64],
+            &self.convolution,
+        );
+        let rate = tensor(device, f, &[nv], &self.rate);
+        let recurrent_norm = tensor(device, f, &[w], &self.norm);
+        let dims = [("NK", g.key_heads as u64)];
 
-    /// The step (`None`) or the chunk with `ROWS` (`Some`).
-    fn native(&self, device: &Device, activation: Element, chunk: Option<u64>) -> Outcome {
-        self.native_with_reused_slab(device, activation, chunk, false)
-    }
-
-    fn native_with_reused_slab(
-        &self,
-        device: &Device,
-        activation: Element,
-        chunk: Option<u64>,
-        reuse: bool,
-    ) -> Outcome {
-        let mut t = self.tensors_with_reused_slab(device, activation, reuse);
-        let rows = match chunk {
-            // Per-channel decay at ROWS == W exceeds the step's
-            // threadgroup memory at the small widths.
-            None if self.per_channel() => 32.min(self.geometry.width as u64 / 2),
-            None => 32.min(self.geometry.width as u64),
-            Some(mapping) => mapping,
-        };
-        let gated = t.run(device, self, activation, chunk.is_some(), &self.specialization(device, rows, chunk.is_some()));
+        if let Some(lower) = self.decay_lower {
+            let [projection, beta, gate, decay] = self.operands();
+            device
+                .prepare_kernel_with_regime::<kimi_delta::Entry>(&self.kimi_spec(precision), regime)
+                .unwrap()
+                .dispatch_with_dims(
+                    &kimi_delta::Args {
+                        projection: &tensor(device, a, &[m, g.channels() as u64], &projection),
+                        beta: &tensor(device, a, &[m, nv], &beta),
+                        gate: &tensor(device, a, &[m, nv, w], &gate),
+                        decay: &tensor(device, a, &[m, nv, w], &decay),
+                        decay_lower: lower,
+                        time_bias: &tensor(device, f, &[nv, w], &self.time_bias),
+                        convolution: &convolution,
+                        rate: &rate,
+                        recurrent_norm: &recurrent_norm,
+                        segments: CertifiedTensor::host(&slots.segments),
+                        stop: CertifiedTensor::host(&slots.stop),
+                        previous_bank: CertifiedTensor::host(&slots.previous),
+                        previous_tape: CertifiedTensor::host(&slots.previous_tape),
+                        following_bank: CertifiedTensor::host(&slots.following),
+                        window: &mut window,
+                        delta: &mut delta,
+                        tape: &mut tape,
+                        norm_eps: self.epsilon,
+                        eps: self.rms_epsilon,
+                        slab_banks: 2,
+                        out: &mut out,
+                    },
+                    &kimi_delta::OutputArgs::default(),
+                    &dims,
+                )
+                .unwrap();
+        } else {
+            device
+                .prepare_kernel_with_regime::<gated_delta::Entry>(
+                    &self.gated_spec(precision),
+                    regime,
+                )
+                .unwrap()
+                .dispatch_with_dims(
+                    &gated_delta::Args {
+                        projection: &tensor(
+                            device,
+                            a,
+                            &[m, g.projection_width() as u64],
+                            &self.projection,
+                        ),
+                        time_bias: &tensor(device, f, &[nv], &self.time_bias),
+                        convolution: &convolution,
+                        rate: &rate,
+                        recurrent_norm: &recurrent_norm,
+                        segments: CertifiedTensor::host(&slots.segments),
+                        stop: CertifiedTensor::host(&slots.stop),
+                        previous_bank: CertifiedTensor::host(&slots.previous),
+                        previous_tape: CertifiedTensor::host(&slots.previous_tape),
+                        following_bank: CertifiedTensor::host(&slots.following),
+                        window: &mut window,
+                        delta: &mut delta,
+                        tape: &mut tape,
+                        norm_eps: self.epsilon,
+                        eps: self.rms_epsilon,
+                        slab_banks: 2,
+                        out: &mut out,
+                    },
+                    &gated_delta::OutputArgs::default(),
+                    &dims,
+                )
+                .unwrap();
+        }
         Outcome {
-            gated: read(&gated),
-            window: read(&t.window),
-            delta: read(&t.delta),
-            tape: read(&t.tape),
+            gated: read(&out),
+            window: read(&window),
+            delta: read(&delta),
+            tape: read(&tape),
         }
     }
 }
-
-fn read(tensor: &Tensor) -> Vec<f32> {
-    let bytes = tensor.read_to_host().unwrap();
-    if tensor.element() == Element::bf16() {
-        bytes
-            .chunks_exact(2)
-            .map(|word| {
-                f32::from_bits(u32::from(u16::from_le_bytes(word.try_into().unwrap())) << 16)
-            })
-            .collect()
-    } else {
-        bytes
-            .chunks_exact(4)
-            .map(|word| f32::from_le_bytes(word.try_into().unwrap()))
-            .collect()
-    }
-}
-
-/// The entry whose output is `actual`, and the one whose output `expected`
-/// is (`None`: the f64 host's), for the bounds of their difference.
 #[derive(Clone, Copy)]
 struct Pair {
     actual: Option<Native>,
@@ -1225,26 +1025,31 @@ struct Pair {
 
 /// The output of `actual`, compared with the f64 host model.
 fn against_host(actual: Native) -> Pair {
-    Pair { actual: Some(actual), expected: None }
+    Pair {
+        actual: Some(actual),
+        expected: None,
+    }
 }
 
 /// The outputs of two entries, compared with each other.
 fn between(actual: Native, expected: Native) -> Pair {
-    Pair { actual: Some(actual), expected: Some(expected) }
+    Pair {
+        actual: Some(actual),
+        expected: Some(expected),
+    }
 }
 
 /// The f64 host model's output, compared with the portable body's.
 fn host_against_body() -> Pair {
-    Pair { actual: None, expected: Some(ORACLE) }
+    Pair {
+        actual: None,
+        expected: Some(ORACLE),
+    }
 }
 
 /// `device`'s step entry and its chunk entry.
 fn step_of(device: &Device) -> Native {
     Native::Step(device.backend())
-}
-
-fn chunk_of(device: &Device) -> Native {
-    Native::Chunk(device.backend())
 }
 
 /// The portable body, executed by the interpreter in F32 on the CPU's
@@ -1257,7 +1062,10 @@ const ORACLE: Native = Native::Step(BackendName::Cpu);
 /// and must be bit-exact; every non-successor bank must be untouched.
 fn check(label: &str, case: &Case, actual: &Outcome, expected: &Outcome, pair: Pair) {
     let g = case.geometry;
-    let bounds = match (pair.actual.map(|n| case.bounds(n)), pair.expected.map(|n| case.bounds(n))) {
+    let bounds = match (
+        pair.actual.map(|n| case.bounds(n)),
+        pair.expected.map(|n| case.bounds(n)),
+    ) {
         (Some(actual), Some(expected)) => std::rc::Rc::new(actual.plus(&expected)),
         (Some(bounds), None) | (None, Some(bounds)) => bounds,
         (None, None) => panic!("two host outputs have no bound to compare"),
@@ -1276,7 +1084,9 @@ fn check(label: &str, case: &Case, actual: &Outcome, expected: &Outcome, pair: P
         }
         println!("{label} {what}: largest difference is {used:.3} of its bound");
     };
-    within("gated", &actual.gated, &expected.gated, &|index| bounds.gated[index]);
+    within("gated", &actual.gated, &expected.gated, &|index| {
+        bounds.gated[index]
+    });
     for bank in 0..g.banks {
         let window = &actual.window[bank * g.window_bank()..][..g.window_bank()];
         let delta = &actual.delta[bank * g.delta_bank()..][..g.delta_bank()];
@@ -1298,12 +1108,19 @@ fn check(label: &str, case: &Case, actual: &Outcome, expected: &Outcome, pair: P
             .find(|slot| slot.following == bank)
             .map(|slot| g.tape.min(slot.rows - slot.stop) * g.tape_row());
         if let Some(recorded) = recorded {
-            let state = bounds.delta[bank].as_ref().expect("a successor's state bound");
-            within(&format!("delta bank {bank}"), delta, expected_delta, &|index| {
-                state[index / g.width]
-            });
+            let state = bounds.delta[bank]
+                .as_ref()
+                .expect("a successor's state bound");
+            within(
+                &format!("delta bank {bank}"),
+                delta,
+                expected_delta,
+                &|index| state[index / g.width],
+            );
             if recorded > 0 {
-                let recorded_bounds = bounds.tape[bank].as_ref().expect("a successor's tape bound");
+                let recorded_bounds = bounds.tape[bank]
+                    .as_ref()
+                    .expect("a successor's tape bound");
                 within(
                     &format!("tape bank {bank}"),
                     &tape[..recorded],
@@ -1359,7 +1176,13 @@ fn model(case: &Case, native: Native) -> Modelled {
         Native::ChunkWy(BackendName::Vulkan) => (VULKAN_CHUNK_PIECE, true, false),
         _ => (0, false, false),
     };
-    let single = |x: f32| if f16 { Float::F16.round(x as f64) as f32 } else { x };
+    let single = |x: f32| {
+        if f16 {
+            Float::F16.round(x as f64) as f32
+        } else {
+            x
+        }
+    };
     let split = |x: f32| {
         if f16 {
             let high = single(x);
@@ -1374,17 +1197,25 @@ fn model(case: &Case, native: Native) -> Modelled {
     for (slot, slot_trace) in case.slots.iter().zip(&trace.slots) {
         let mut bank = vec![0.0f32; nv * w * w];
         for head in 0..nv {
-            let key_head = if case.grouped { head * nk / nv } else { head % nk };
+            let key_head = if case.grouped {
+                head * nk / nv
+            } else {
+                head % nk
+            };
             let prepared = |row: usize| &trace.rows[first + row].prepared;
             let q = |row: usize, c: usize| prepared(row)[key_head * w + c];
             let k = |row: usize, c: usize| prepared(row)[(nk + key_head) * w + c];
             let beta = |row: usize| trace.rows[first + row].beta[head] as f32;
-            let log_decay = |row: usize, j: usize| trace.rows[first + row].log_decay[head * dw + j] as f32;
+            let log_decay =
+                |row: usize, j: usize| trace.rows[first + row].log_decay[head * dw + j] as f32;
             let mut states: Vec<Vec<f32>> = (0..w)
-                .map(|i| case.delta[slot.previous * g.delta_bank() + (head * w + i) * w..][..w].to_vec())
+                .map(|i| {
+                    case.delta[slot.previous * g.delta_bank() + (head * w + i) * w..][..w].to_vec()
+                })
                 .collect();
             for entry in 0..slot.taped {
-                let row = &case.tape[slot.previous * g.tape_bank() + entry * g.tape_row()..][..g.tape_row()];
+                let row = &case.tape[slot.previous * g.tape_bank() + entry * g.tape_row()..]
+                    [..g.tape_row()];
                 let decay = &row[(nv + nk) * w + head * dw..][..dw];
                 let key = &row[nv * w + key_head * w..][..w];
                 for (i, s) in states.iter_mut().enumerate() {
@@ -1425,7 +1256,9 @@ fn model(case: &Case, native: Native) -> Modelled {
                         }
                     }
                     let last = |j: usize| cumulative[n - 1][j];
-                    let pair = |t: usize, s: usize, c: usize| (cumulative[t][c % dw] - cumulative[s][c % dw]).exp();
+                    let pair = |t: usize, s: usize, c: usize| {
+                        (cumulative[t][c % dw] - cumulative[s][c % dw]).exp()
+                    };
                     let mut a = vec![vec![0.0f32; n]; n];
                     let mut d = vec![vec![0.0f32; n]; n];
                     for t in 0..n {
@@ -1455,7 +1288,11 @@ fn model(case: &Case, native: Native) -> Modelled {
                         }
                     }
                     let tb: Vec<Vec<f32>> = (0..n)
-                        .map(|row| (0..n).map(|column| inverse[row][column] * beta(start + column)).collect())
+                        .map(|row| {
+                            (0..n)
+                                .map(|column| inverse[row][column] * beta(start + column))
+                                .collect()
+                        })
                         .collect();
                     let gamma_of = |t: usize, c: usize| cumulative[t][c % dw].exp();
                     let tail_of = |t: usize, c: usize| (last(c % dw) - cumulative[t][c % dw]).exp();
@@ -1468,17 +1305,24 @@ fn model(case: &Case, native: Native) -> Modelled {
                             for c in 0..w {
                                 let scale = if dw == 1 { 1.0 } else { gamma_of(t, c) };
                                 x = (split(s[c]) * split(k(start + t, c) * scale)).mul_add(1.0, x);
-                                yy = (single(s[c]) * single(q(start + t, c) * scale)).mul_add(1.0, yy);
+                                yy = (single(s[c]) * single(q(start + t, c) * scale))
+                                    .mul_add(1.0, yy);
                             }
                             let outer = if dw == 1 { gamma_of(t, 0) } else { 1.0 };
-                            z[t] = single(prepared(start + t)[2 * nk * w + head * w + i]) - x * outer;
+                            z[t] =
+                                single(prepared(start + t)[2 * nk * w + head * w + i]) - x * outer;
                             y[t] = yy * outer;
                         }
                         let u: Vec<f32> = (0..n)
-                            .map(|t| (0..=t).fold(0.0f32, |sum, r| split(z[r]).mul_add(single(tb[t][r]), sum)))
+                            .map(|t| {
+                                (0..=t).fold(0.0f32, |sum, r| {
+                                    split(z[r]).mul_add(single(tb[t][r]), sum)
+                                })
+                            })
                             .collect();
                         for t in 0..n {
-                            let out = (0..=t).fold(y[t], |sum, r| single(d[t][r]).mul_add(single(u[r]), sum));
+                            let out = (0..=t)
+                                .fold(y[t], |sum, r| single(d[t][r]).mul_add(single(u[r]), sum));
                             raw[((first + start + t) * nv + head) * w + i] = out;
                         }
                         for c in 0..w {
@@ -1513,7 +1357,8 @@ fn model(case: &Case, native: Native) -> Modelled {
                         s[c] *= factors[c % dw];
                         remembered = s[c].mul_add(k(local, c), remembered);
                     }
-                    let residual = (prepared(local)[2 * nk * w + head * w + i] - remembered) * beta(local);
+                    let residual =
+                        (prepared(local)[2 * nk * w + head * w + i] - remembered) * beta(local);
                     let mut output = 0.0f32;
                     for c in 0..w {
                         s[c] = residual.mul_add(k(local, c), s[c]);
@@ -1540,8 +1385,19 @@ fn model(case: &Case, native: Native) -> Modelled {
 /// each bound the model uses.
 #[test]
 fn bounds_hold_for_a_cpu_model_of_each_form() {
-    let kimi = Geometry { decay_width: SMALL.width, banks: 7, tape: 3, ..SMALL };
-    let version = |rows, stop, previous, following, taped| SlotCase { rows, stop, previous, following, taped };
+    let kimi = Geometry {
+        decay_width: SMALL.width,
+        banks: 7,
+        tape: 3,
+        ..SMALL
+    };
+    let version = |rows, stop, previous, following, taped| SlotCase {
+        rows,
+        stop,
+        previous,
+        following,
+        taped,
+    };
     let mut cases: Vec<(String, Case)> = small_cases()
         .into_iter()
         .chain(tape_cases())
@@ -1552,7 +1408,11 @@ fn bounds_hold_for_a_cpu_model_of_each_form() {
         Case::new(
             kimi,
             64,
-            vec![version(5, 2, 1, 4, 2), version(43, 37, 2, 5, 3), version(9, 9, 0, 6, 0)],
+            vec![
+                version(5, 2, 1, 4, 2),
+                version(43, 37, 2, 5, 3),
+                version(9, 9, 0, 6, 0),
+            ],
             false,
             61,
         )
@@ -1588,7 +1448,8 @@ fn bounds_hold_for_a_cpu_model_of_each_form() {
                 let limit = bounds.delta[bank].as_ref().unwrap();
                 for (index, (a, e)) in state.iter().zip(expected).enumerate() {
                     let difference = (*a as f64 - *e as f64).abs();
-                    state_used = state_used.max(difference / limit[index / g.width].max(f64::MIN_POSITIVE));
+                    state_used =
+                        state_used.max(difference / limit[index / g.width].max(f64::MIN_POSITIVE));
                     worst = worst.max(difference);
                     allowed = allowed.max(limit[index / g.width]);
                     squares += (*e as f64).powi(2);
@@ -1610,24 +1471,6 @@ fn bounds_hold_for_a_cpu_model_of_each_form() {
         }
     }
 }
-
-fn metal() -> Option<Device> {
-    seismic_native_tests::devices(&[BackendName::Metal]).into_iter().next()
-}
-
-/// Metal when present and the CPU device, or a requested one alone
-/// ([`seismic_native_tests::devices`]). (Vulkan's mappings are checked in
-/// `vulkan_recurrent.rs`, CUDA's in `cuda_recurrent.rs`.)
-fn devices() -> Vec<Device> {
-    seismic_native_tests::devices(&[BackendName::Metal, BackendName::Cpu])
-}
-
-fn is_cpu(device: &Device) -> bool {
-    device.backend() == BackendName::Cpu
-}
-
-/// The chunk's `ROWS` mappings on Metal and on the CPU.
-const CHUNK_ROWS: [u64; 3] = [128, 64, 32];
 
 const SMALL: Geometry = Geometry {
     key_heads: 2,
@@ -1720,7 +1563,7 @@ fn step_gates_a_head_of_twelve_lanes() {
     );
     let oracle = case.oracle();
     for device in devices() {
-        let step = case.native(&device, Element::f32(), None);
+        let step = case.run(&device, RowRegime::General);
         check(
             &format!("{} W = 96: step", device.backend().as_str()),
             &case,
@@ -1746,7 +1589,7 @@ fn step_and_chunk_match_the_portable_body_on(device: &Device) {
             &oracle,
             host_against_body(),
         );
-        let step = case.native(device, Element::f32(), None);
+        let step = case.run(device, RowRegime::General);
         check(
             &format!("{label}: step"),
             &case,
@@ -1754,17 +1597,14 @@ fn step_and_chunk_match_the_portable_body_on(device: &Device) {
             &oracle,
             between(step_of(device), ORACLE),
         );
-        // One mapping per distinct kernel path: ROWS never changes result bits
-        // (`step_row_block_never_changes_bits_and_stop_equals_a_shorter_run`).
-        for rows in CHUNK_ROWS.into_iter().take(1) {
-            let rows = rows.min(case.geometry.width as u64);
-            let chunked = case.native(device, Element::f32(), Some(rows));
+        {
+            let chunked = case.served(device);
             check(
-                &format!("{label}: chunk ROWS {rows}"),
+                &format!("{label}: served"),
                 &case,
                 &chunked,
                 &oracle,
-                between(chunk_of(device), ORACLE),
+                between(step_of(device), ORACLE),
             );
         }
     }
@@ -1826,7 +1666,7 @@ fn check_slab_tape_bank_crossing(device: &Device) {
     let (_, case) = tape_cases().remove(0);
     let host = case.host();
     let backend = device.backend().as_str();
-    let step = case.native(device, Element::f32(), None);
+    let step = case.run(device, RowRegime::General);
     check(
         &format!("{backend} slab tape step"),
         &case,
@@ -1834,13 +1674,13 @@ fn check_slab_tape_bank_crossing(device: &Device) {
         &host,
         against_host(step_of(device)),
     );
-    let chunk = case.native(device, Element::f32(), Some(32));
+    let chunk = case.served(device);
     check(
         &format!("{backend} slab tape chunk"),
         &case,
         &chunk,
         &host,
-        against_host(chunk_of(device)),
+        against_host(step_of(device)),
     );
 }
 
@@ -1855,7 +1695,13 @@ fn check_reused_interior_bank_slab(device: &Device) {
     let (_, case) = tape_cases().remove(0);
     let host = case.host();
     let backend = device.backend().as_str();
-    let step = case.native_with_reused_slab(device, Element::f32(), None, true);
+    let step = case.run_slots(
+        device,
+        RowRegime::General,
+        true,
+        case.slots.len(),
+        PrecisionContract::Exact,
+    );
     check(
         &format!("{backend} reused bank step"),
         &case,
@@ -1863,13 +1709,19 @@ fn check_reused_interior_bank_slab(device: &Device) {
         &host,
         against_host(step_of(device)),
     );
-    let chunk = case.native_with_reused_slab(device, Element::f32(), Some(32), true);
+    let chunk = case.run_slots(
+        device,
+        row_regime(case.rows),
+        true,
+        case.slots.len(),
+        PrecisionContract::Exact,
+    );
     check(
         &format!("{backend} reused bank chunk"),
         &case,
         &chunk,
         &host,
-        against_host(chunk_of(device)),
+        against_host(step_of(device)),
     );
 }
 
@@ -1902,7 +1754,13 @@ fn tape_versions_equal_stopped_runs(
         };
         let continued = tentative.continued(&first, 3, vec![next], 42);
         let from_tape = run(&continued);
-        let stopped = form(Case::new(g, verify, vec![slot(verify, 1 + accepted, 1, 2)], true, 41));
+        let stopped = form(Case::new(
+            g,
+            verify,
+            vec![slot(verify, 1 + accepted, 1, 2)],
+            true,
+            41,
+        ));
         let reference_first = run(&stopped);
         let reference = stopped.continued(&reference_first, 3, vec![slot(3, 3, 2, 3)], 42);
         let expected = run(&reference);
@@ -1951,21 +1809,18 @@ fn tape_cases_match_the_portable_body_on(device: &Device) {
         check(
             &format!("{label}: step"),
             &case,
-            &case.native(device, Element::f32(), None),
+            &case.run(device, RowRegime::General),
             &oracle,
             between(step_of(device), ORACLE),
         );
-        // One mapping per distinct kernel path: ROWS never changes result bits
-        // (`step_row_block_never_changes_bits_and_stop_equals_a_shorter_run`).
-        for rows in CHUNK_ROWS.into_iter().take(1) {
-            let rows = rows.min(case.geometry.width as u64);
-            let chunked = case.native(device, Element::f32(), Some(rows));
+        {
+            let chunked = case.served(device);
             check(
-                &format!("{label}: chunk ROWS {rows}"),
+                &format!("{label}: served"),
                 &case,
                 &chunked,
                 &oracle,
-                between(chunk_of(device), ORACLE),
+                between(step_of(device), ORACLE),
             );
         }
     }
@@ -1992,74 +1847,61 @@ fn tape_versions_equal_runs_that_stopped_there_on(device: &Device) {
     let per_head = |case: Case| case.with_bf16_activations();
     // Kimi Delta Attention: a decay per key channel, replayed from the tape.
     let per_channel = |case: Case| case.with_bf16_activations().with_bounded_decay();
-    let forms: [(&str, Geometry, &dyn Fn(Case) -> Case); 3] =
-        [("", SMALL, &per_head), ("", qwen, &per_head), (" KDA", kda(4, 0), &per_channel)];
+    let forms: [(&str, Geometry, &dyn Fn(Case) -> Case); 3] = [
+        ("", SMALL, &per_head),
+        ("", qwen, &per_head),
+        (" KDA", kda(4, 0), &per_channel),
+    ];
     for (name, geometry, form) in forms {
-        tape_versions_equal_stopped_runs(&format!("{backend}{name} step"), geometry, form, step_of(device), &|case| {
-            case.native(device, Element::bf16(), None)
-        });
-        tape_versions_equal_stopped_runs(&format!("{backend}{name} chunk"), geometry, form, chunk_of(device), &|case| {
-            case.native(device, Element::bf16(), Some(32))
-        });
+        tape_versions_equal_stopped_runs(
+            &format!("{backend}{name} step"),
+            geometry,
+            form,
+            step_of(device),
+            &|case| case.run(device, RowRegime::General),
+        );
+        tape_versions_equal_stopped_runs(
+            &format!("{backend}{name} chunk"),
+            geometry,
+            form,
+            step_of(device),
+            &|case| case.served(device),
+        );
     }
 }
 
 #[test]
-fn step_row_block_never_changes_bits_and_stop_equals_a_shorter_run() {
+fn verify_preserves_bits_and_stop_equals_a_shorter_run() {
     for device in devices() {
-        step_row_block_never_changes_bits_and_stop_equals_a_shorter_run_on(&device);
+        verify_preserves_bits_and_stop_equals_a_shorter_run_on(&device);
     }
 }
 
-fn step_row_block_never_changes_bits_and_stop_equals_a_shorter_run_on(device: &Device) {
-    let charges = seismic::Charges::tally(device);
+fn verify_preserves_bits_and_stop_equals_a_shorter_run_on(device: &Device) {
     let slot = |rows, stop| slot(rows, stop, 1, 2);
-    let full = Case::new(SMALL, 6, vec![slot(6, 3)], false, 11);
-    let mut reference = None;
-    for rows in [16u64, 32] {
-        let mut t = full.tensors(device, Element::f32());
-        let gated = full
-            .native_step(device, Element::f32(), rows)
-            .call(&charges, t.step_args(&full))
-            .unwrap()
-            .value;
-        let outcome = (read(&gated), read(&t.window), read(&t.delta));
-        match &reference {
-            None => reference = Some(outcome),
-            Some(reference) => assert!(
-                reference
-                    .0
-                    .iter()
-                    .zip(&outcome.0)
-                    .all(|(a, b)| a.to_bits() == b.to_bits())
-                    && reference.2 == outcome.2,
-                "ROWS={rows} changed result bits"
-            ),
-        }
+    let verify = |geometry: Geometry| {
+        let full = Case::new(geometry, 6, vec![slot(6, 3)], false, 11);
+        let reference = full.run(device, RowRegime::General);
+        exact_outcome("verify vs general", &reference, &full.served(device));
+        let prefix = full.part(0, 3, slot(3, 3), None);
+        let short = prefix.run(device, RowRegime::General);
+        assert!(
+            versions_common::same_bits(&short.delta, &reference.delta),
+            "stop-row state differs from the state of a shorter run"
+        );
+        assert!(
+            versions_common::same_bits(&short.window, &reference.window),
+            "stop-row window differs from the window of a shorter run"
+        );
+    };
+    verify(SMALL);
+    if device.backend() == BackendName::Vulkan {
+        verify(Geometry {
+            width: 128,
+            banks: 3,
+            ..SMALL
+        });
     }
-    // Publishing after row 3 of 6 equals running only the first 3 rows.
-    let (_, full_window, full_delta) = reference.unwrap();
-    let mut prefix = Case::new(SMALL, 6, vec![slot(6, 3)], false, 11);
-    prefix.rows = 3;
-    prefix.slots = vec![slot(3, 3)];
-    prefix.projection.truncate(3 * SMALL.projection_width());
-    let short = prefix.native(device, Element::f32(), None);
-    assert!(
-        short
-            .delta
-            .iter()
-            .zip(&full_delta)
-            .all(|(a, b)| a.to_bits() == b.to_bits()),
-        "stop-row state differs from the state of a shorter run"
-    );
-    assert!(
-        short
-            .window
-            .iter()
-            .zip(&full_window)
-            .all(|(a, b)| a.to_bits() == b.to_bits()),
-        "stop-row window differs from the window of a shorter run"
-    );
 }
 
 #[test]
@@ -2112,7 +1954,7 @@ fn real_4b_geometry_step_and_chunk_agree_with_the_host_model_on(device: &Device)
         let label = format!("{backend} {label}");
         let case = Case::new(geometry, rows, slots, false, 21).with_bf16_activations();
         let host = case.host();
-        let step = case.native(device, Element::bf16(), None);
+        let step = case.run(device, RowRegime::General);
         check(
             &format!("4B {label}: step"),
             &case,
@@ -2120,52 +1962,18 @@ fn real_4b_geometry_step_and_chunk_agree_with_the_host_model_on(device: &Device)
             &host,
             against_host(step_of(device)),
         );
-        if rows > SEQUENTIAL_ROWS {
-            let mut reference: Option<Outcome> = None;
-            for rows in CHUNK_ROWS {
-                let chunked = case.native(device, Element::bf16(), Some(rows));
-                check(
-                    &format!("4B {label}: chunk ROWS {rows}"),
-                    &case,
-                    &chunked,
-                    &host,
-                    against_host(chunk_of(device)),
-                );
-                check(
-                    &format!("4B {label}: chunk ROWS {rows} vs step"),
-                    &case,
-                    &chunked,
-                    &step,
-                    between(chunk_of(device), step_of(device)),
-                );
-                // ROWS never changes result bits.
-                match &reference {
-                    Some(reference) => assert!(
-                        reference
-                            .gated
-                            .iter()
-                            .zip(&chunked.gated)
-                            .all(|(a, b)| a.to_bits() == b.to_bits())
-                            && reference
-                                .delta
-                                .iter()
-                                .zip(&chunked.delta)
-                                .all(|(a, b)| a.to_bits() == b.to_bits()),
-                        "4B {label}: chunk ROWS {rows} changed result bits"
-                    ),
-                    None => reference = Some(chunked),
-                }
-            }
-        }
+
+        let served = case.served(device);
+        check(
+            &format!("4B {label}: served"),
+            &case,
+            &served,
+            &host,
+            against_host(step_of(device)),
+        );
+        exact_outcome(&label, &step, &served);
     }
 }
-
-/// MTP verify: a slot of at most 16 rows gets the step's state bits from the
-/// chunk entry too, whatever its peers (here a 40-row slot on the chunked
-/// path), so a request's verify rows never depend on the class. The gating
-/// reduces each head's squares in its class's order (Metal: the step's lane
-/// butterfly, the chunk's strided simd sum; the CPU: one order), so the gated
-/// rows agree to two BF16 ulps, and bit for bit where the orders agree.
 #[test]
 fn chunk_short_slots_get_the_step_bits() {
     for device in devices() {
@@ -2193,615 +2001,14 @@ fn chunk_short_slots_get_the_step_bits_on(device: &Device) {
         slot(SEQUENTIAL_ROWS, 0, 11, 12),
     ];
     let case = Case::new(geometry, 86, slots, false, 31).with_bf16_activations();
-    let step = case.native(device, Element::bf16(), None);
+    let step = case.run(device, RowRegime::General);
     let host = case.host();
-    let row_elements = geometry.value_heads * geometry.width;
-    // The two classes' gating orders each lie within their bound of the host.
-    let differences = case.bounds(step_of(device)).plus(&case.bounds(chunk_of(device)));
-    for rows in CHUNK_ROWS {
-        let chunk = case.native(device, Element::bf16(), Some(rows));
-        let mut first = 0;
-        for s in &case.slots {
-            let range = first * row_elements..(first + s.rows) * row_elements;
-            first += s.rows;
-            if s.rows > SEQUENTIAL_ROWS {
-                continue;
-            }
-            let bank =
-                s.following * geometry.delta_bank()..(s.following + 1) * geometry.delta_bank();
-            assert!(
-                step.delta[bank.clone()]
-                    .iter()
-                    .zip(&chunk.delta[bank])
-                    .all(|(a, b)| a.to_bits() == b.to_bits()),
-                "{backend} chunk ROWS {rows}: a {}-row slot's state differs from the step",
-                s.rows
-            );
-            let start = range.start;
-            for (index, (a, b)) in step.gated[range.clone()]
-                .iter()
-                .zip(&chunk.gated[range])
-                .enumerate()
-            {
-                // Beyond the step's GEMV gating (at most 8 rows) both gate the
-                // same raw rows in one order; elsewhere the two orders of
-                // the RMS sum differ within their bounds from the host.
-                let allowed = if is_cpu(device) {
-                    0.0
-                } else {
-                    differences.gated[start + index]
-                };
-                assert!(
-                    (*a as f64 - *b as f64).abs() <= allowed,
-                    "{backend} chunk ROWS {rows}: a {}-row slot's gated[{index}] {b} differs from the step's {a}",
-                    s.rows
-                );
-            }
-        }
-        check(
-            &format!("{backend} 4B verify mix: chunk ROWS {rows}"),
-            &case,
-            &chunk,
-            &host,
-            against_host(chunk_of(device)),
-        );
-    }
+    let served = case.served(device);
+    let label = format!("{backend} 4B verify mix");
+    exact_outcome(&label, &step, &served);
+    check(&label, &case, &served, &host, against_host(step_of(device)));
 }
 
-/// BF16 values of `count` pseudo-random numbers in [-scale, scale].
-fn bf16_values(count: usize, scale: f32, seed: u64) -> Vec<f32> {
-    let mut random = Random(seed);
-    (0..count)
-        .map(|_| bf16_round(random.next() * scale))
-        .collect()
-}
-
-fn bf16_tensor(device: &Device, shape: &[u64], values: &[f32]) -> Tensor {
-    let bytes = values
-        .iter()
-        .flat_map(|value| ((bf16_round(*value).to_bits() >> 16) as u16).to_le_bytes())
-        .collect::<Vec<_>>();
-    Tensor::from_host(&seismic::Charges::tally(device), Element::bf16(), shape, &bytes).unwrap()
-}
-
-/// The inputs of the recurrent projection of a case: F32 hidden rows, BF16
-/// norm and qkv | z | alpha | beta weights.
-struct ProjectionInputs {
-    hidden: Tensor,
-    norm: Tensor,
-    weights: [Tensor; 4],
-}
-
-impl ProjectionInputs {
-    fn new(device: &Device, case: &Case, hidden: usize, seed: u64) -> Self {
-        let g = case.geometry;
-        let mut random = Random(seed);
-        let values = (0..case.rows * hidden)
-            .map(|_| random.next() * 2.0)
-            .collect::<Vec<_>>();
-        let norm = (0..hidden)
-            .map(|_| 1.0 + 0.5 * random.next())
-            .collect::<Vec<_>>();
-        let rows = [
-            g.channels(),
-            g.value_heads * g.width,
-            g.value_heads,
-            g.value_heads,
-        ];
-        let scale = 2.0 / (hidden as f32).sqrt();
-        let weights = std::array::from_fn(|segment| {
-            bf16_tensor(
-                device,
-                &[rows[segment] as u64, hidden as u64],
-                &bf16_values(rows[segment] * hidden, scale, seed + 1 + segment as u64),
-            )
-        });
-        Self {
-            hidden: Tensor::from_host(
-                &seismic::Charges::tally(device),
-                Element::f32(),
-                &[case.rows as u64, hidden as u64],
-                &values
-                    .iter()
-                    .flat_map(|value| value.to_le_bytes())
-                    .collect::<Vec<_>>(),
-            )
-            .unwrap(),
-            norm: bf16_tensor(device, &[hidden as u64], &norm),
-            weights,
-        }
-    }
-}
-
-/// One projection mapping of the GEMV and batched GEMV launches.
-#[derive(Clone, Copy, Debug)]
-struct ProjectionMapping {
-    simdgroups: u64,
-    rows: u64,
-    lanes: u64,
-    batch_simdgroups: u64,
-    batch_rows: u64,
-}
-
-/// The convolved step form (`gated_delta_project_convolved`, then
-/// `gated_delta_step_convolved`) against `gated_delta_project`, then
-/// `gated_delta_step`, at equal mappings on Metal: the projection, the gated
-/// rows and every bank's window, state and tape are bit-identical. Cases
-/// cover 1..16 rows in the GEMV and batched classes, slots shorter and longer
-/// than the window, interior stop rows, tape versions, grouped heads, and
-/// the 35B geometry.
-#[test]
-fn convolved_step_form_gives_the_step_bits() {
-    let Some(device) = metal() else {
-        return;
-    };
-    let big = Geometry {
-        key_heads: 16,
-        value_heads: 32,
-        width: 128,
-        decay_width: 1,
-        convolution: 4,
-        banks: 11,
-        tape: 3,
-    };
-    let q27 = Geometry {
-        key_heads: 16,
-        value_heads: 48,
-        width: 128,
-        decay_width: 1,
-        convolution: 4,
-        banks: 11,
-        tape: 3,
-    };
-    let small = Geometry {
-        banks: 11,
-        tape: 3,
-        ..SMALL
-    };
-    let version = |rows, stop, previous, following, taped| SlotCase {
-        rows,
-        stop,
-        previous,
-        following,
-        taped,
-    };
-    let cases = vec![
-        ("one row", small, 1, vec![slot(1, 1, 1, 6)], false, 512),
-        (
-            "two rows, one slot",
-            small,
-            2,
-            vec![version(2, 1, 2, 6, 1)],
-            true,
-            512,
-        ),
-        (
-            "three one-row slots",
-            small,
-            3,
-            (0..3).map(|s| slot(1, 1, 1 + s, 6 + s)).collect(),
-            false,
-            512,
-        ),
-        (
-            "four rows from a tape version, stop inside",
-            small,
-            4,
-            vec![version(4, 1, 3, 7, 3)],
-            true,
-            512,
-        ),
-        (
-            "five rows over two slots",
-            small,
-            5,
-            vec![version(2, 2, 1, 6, 0), version(3, 1, 2, 7, 2)],
-            false,
-            512,
-        ),
-        (
-            "eight rows, padded",
-            small,
-            8,
-            vec![version(3, 3, 1, 6, 1), version(4, 2, 2, 8, 0)],
-            true,
-            512,
-        ),
-        (
-            "nine rows, one slot",
-            small,
-            9,
-            vec![version(9, 5, 4, 9, 2)],
-            false,
-            512,
-        ),
-        (
-            "sixteen rows over five slots",
-            small,
-            16,
-            vec![
-                version(4, 1, 1, 6, 1),
-                version(1, 1, 2, 7, 0),
-                version(6, 6, 3, 8, 3),
-                version(3, 2, 4, 9, 0),
-                version(2, 1, 5, 10, 2),
-            ],
-            true,
-            512,
-        ),
-        ("27B one row", q27, 1, vec![slot(1, 1, 1, 6)], true, 5120),
-        (
-            "27B four-row verify",
-            q27,
-            4,
-            vec![version(4, 1, 2, 6, 2)],
-            true,
-            5120,
-        ),
-        (
-            "27B eight-row verify",
-            q27,
-            8,
-            vec![version(8, 1, 2, 6, 2)],
-            true,
-            5120,
-        ),
-        (
-            "27B two slots of four",
-            q27,
-            8,
-            vec![version(4, 1, 1, 6, 1), version(4, 2, 2, 7, 0)],
-            true,
-            5120,
-        ),
-        ("35B one row", big, 1, vec![slot(1, 1, 1, 6)], true, 2048),
-        (
-            "35B four-row verify",
-            big,
-            4,
-            vec![version(4, 1, 2, 6, 2)],
-            true,
-            2048,
-        ),
-        (
-            "35B five one-row slots, padded to eight rows",
-            big,
-            8,
-            (0..5).map(|s| slot(1, 1, 1 + s, 6 + s)).collect(),
-            true,
-            2048,
-        ),
-        (
-            "35B sixteen rows over two slots",
-            big,
-            16,
-            vec![version(8, 3, 1, 6, 1), version(7, 7, 2, 7, 0)],
-            true,
-            2048,
-        ),
-    ];
-    let mappings = [
-        ProjectionMapping {
-            simdgroups: 16,
-            rows: 1,
-            lanes: 16,
-            batch_simdgroups: 8,
-            batch_rows: 2,
-        },
-        ProjectionMapping {
-            simdgroups: 4,
-            rows: 4,
-            lanes: 32,
-            batch_simdgroups: 4,
-            batch_rows: 1,
-        },
-        ProjectionMapping {
-            simdgroups: 2,
-            rows: 2,
-            lanes: 16,
-            batch_simdgroups: 16,
-            batch_rows: 4,
-        },
-    ];
-    for (index, (label, geometry, rows, slots, grouped, hidden)) in cases.into_iter().enumerate() {
-        let case =
-            Case::new(geometry, rows, slots, grouped, 70 + index as u64).with_bf16_activations();
-        let inputs = ProjectionInputs::new(&device, &case, hidden, 90 + index as u64);
-        for mapping in mappings {
-            let (old_projection, old) = step_form(&device, &case, &inputs, hidden, mapping);
-            let (new_projection, new) = convolved_form(&device, &case, &inputs, hidden, mapping);
-            let label = format!("{label} {mapping:?}");
-            let same = |what: &str, a: &[f32], b: &[f32]| {
-                assert_eq!(a.len(), b.len(), "{label}: {what} length");
-                if let Some(index) = a
-                    .iter()
-                    .zip(b)
-                    .position(|(a, b)| a.to_bits() != b.to_bits())
-                {
-                    panic!(
-                        "{label}: {what}[{index}] {} differs from {}",
-                        b[index], a[index]
-                    );
-                }
-            };
-            same("projection", &old_projection, &new_projection);
-            same("gated", &old.gated, &new.gated);
-            same("window", &old.window, &new.window);
-            same("delta", &old.delta, &new.delta);
-            same("tape", &old.tape, &new.tape);
-        }
-    }
-}
-
-/// `specialization` with `mapping` on the `dense` projection's GEMV and
-/// batched launches (`launch` names them) of a recurrent projection (SMALL is
-/// the entry's own, set by the one that has a small-row GEMM): every
-/// GEMV launch takes the mapping in its row form, and the batched launch its
-/// batched rows (dense weights have no matrix GEMV).
-fn gemv_mappings(
-    specialization: NativeSpecialization,
-    launch: fn(&str) -> usize,
-    mapping: ProjectionMapping,
-) -> NativeSpecialization {
-    let specialization = ["gemv", "gemv_rows", "gemv_pair"].into_iter().fold(specialization, |specialization, gemv| {
-        specialization
-            .with_launch_param(launch(gemv), "SIMDGROUPS", mapping.simdgroups)
-            .with_launch_param(launch(gemv), "ROWS", mapping.rows)
-    });
-    specialization
-        .with_param("LANES", mapping.lanes)
-        .with_param("TILED", 0)
-        .with_param("MATRIX_FROM", 9)
-        .with_launch_param(launch("batch"), "BATCH_SIMDGROUPS", mapping.batch_simdgroups)
-        .with_launch_param(launch("batch"), "BATCH_ROWS", mapping.batch_rows)
-        .with_launch_param(launch("batch"), "BATCH_PARTS", 2)
-}
-
-/// `gated_delta_project`, then `gated_delta_step` (ROWS 32): the projection
-/// and the outcome.
-fn step_form(
-    device: &Device,
-    case: &Case,
-    inputs: &ProjectionInputs,
-    hidden: usize,
-    mapping: ProjectionMapping,
-) -> (Vec<f32>, Outcome) {
-    let charges = seismic::Charges::tally(device);
-    use magnitude_kernels::gated_delta_project;
-    let g = case.geometry;
-    let launch = crate::common::metal_launch::<gated_delta_project::Entry>;
-    let specialization = gemv_mappings(
-        NativeSpecialization::new()
-            .with_static("H", hidden as u64)
-            .with_static("NK", g.key_heads as u64)
-            .with_static("NV", g.value_heads as u64)
-            .with_static("W", g.width as u64)
-            .with_static("QB", 0)
-            .with_static("ZB", 0)
-            .with_static("PT", 1)
-            .with_static("NM", hidden as u64)
-            .with_param("TALL", 0)
-            .with_param("PACK", 0)
-            .with_param("RESIDUE", 1)
-            .with_param("SMALL", 1)
-            .with_launch_param(launch("packed"), "PACK_TOKENS", 4)
-            .with_launch_param(launch("packed"), "WEIGHTS_AHEAD", 0)
-            .with_launch_param(launch("gemm"), "TILE_M", 64)
-            .with_launch_param(launch("gemm"), "TILE_N", 64)
-            .with_launch_param(launch("tall"), "TALL_M", 128)
-            .with_launch_param(launch("tall"), "TALL_K", 64)
-            .with_launch_param(launch("tall"), "STAGERS", 2),
-        launch,
-        mapping,
-    );
-    let projection = declared::prepared(
-        device,
-        &gated_delta_project::native_entry_with(gated_delta_project::Elements {
-            NW: Element::bf16(),
-            QW: Element::bf16(),
-            GW: Element::bf16(),
-            AW: Element::bf16(),
-            BW: Element::bf16(),
-            A: Element::bf16(),
-        }),
-        &specialization,
-    )
-    .unwrap()
-    .call(&charges, gated_delta_project::Args {
-        hidden: &inputs.hidden,
-        input_norm: &inputs.norm,
-        qkv_weight: &inputs.weights[0],
-        gate_weight: &inputs.weights[1],
-        alpha_weight: &inputs.weights[2],
-        beta_weight: &inputs.weights[3],
-        epsilon: 1e-6,
-        qkv_bound: &Tensor::from_host(&charges, Element::f32(), &[0], &[]).unwrap(),
-        gate_bound: &Tensor::from_host(&charges, Element::f32(), &[0], &[]).unwrap(),
-    })
-    .unwrap()
-    .value;
-    let mut t = case.tensors(device, Element::bf16());
-    t.inputs = Inputs::Gated { projection };
-    let gated = case
-        .native_step(device, Element::bf16(), 32)
-        .call(&charges, t.step_args(case))
-        .unwrap()
-        .value;
-    (
-        read(t.projection()),
-        Outcome {
-            gated: read(&gated),
-            window: read(&t.window),
-            delta: read(&t.delta),
-            tape: read(&t.tape),
-        },
-    )
-}
-
-/// `gated_delta_project_convolved`, then `gated_delta_step_convolved` (ROWS
-/// 32): the projection and the outcome.
-fn convolved_form(
-    device: &Device,
-    case: &Case,
-    inputs: &ProjectionInputs,
-    hidden: usize,
-    mapping: ProjectionMapping,
-) -> (Vec<f32>, Outcome) {
-    let charges = seismic::Charges::tally(device);
-    use magnitude_kernels::{gated_delta_project_convolved, gated_delta_step_convolved};
-    let g = case.geometry;
-    let specialization = gemv_mappings(
-        NativeSpecialization::new()
-            .with_static("H", hidden as u64)
-            .with_static("NK", g.key_heads as u64)
-            .with_static("NV", g.value_heads as u64)
-            .with_static("W", g.width as u64)
-            .with_static("C", g.convolution as u64)
-            .with_static("PT", 1)
-            .with_static("NM", hidden as u64),
-        crate::common::metal_launch::<gated_delta_project_convolved::Entry>,
-        mapping,
-    );
-    let mut t = case.tensors(device, Element::bf16());
-    let projected = declared::prepared(
-        device,
-        &gated_delta_project_convolved::native_entry_with(gated_delta_project_convolved::Elements {
-            NW: Element::bf16(),
-            QW: Element::bf16(),
-            GW: Element::bf16(),
-            AW: Element::bf16(),
-            BW: Element::bf16(),
-            A: Element::bf16(),
-        }),
-        &specialization,
-    )
-    .unwrap()
-    .call(&charges, gated_delta_project_convolved::Args {
-        hidden: &inputs.hidden,
-        input_norm: &inputs.norm,
-        qkv_weight: &inputs.weights[0],
-        gate_weight: &inputs.weights[1],
-        alpha_weight: &inputs.weights[2],
-        beta_weight: &inputs.weights[3],
-        convolution: &t.convolution,
-        segments: &t.segments,
-        stop: &t.stop,
-        previous_bank: &t.previous,
-        previous_tape: &t.previous_tape,
-        following_bank: &t.following,
-        window: &mut t.window,
-        epsilon: 1e-6,
-        slab_banks: t.slab_banks,
-    })
-    .unwrap();
-    let step = NativeSpecialization::new()
-        .with_static("NK", g.key_heads as u64)
-        .with_static("NV", g.value_heads as u64)
-        .with_static("W", g.width as u64)
-        .with_param("ROWS", 32);
-    let gated = declared::prepared(
-        device,
-        &gated_delta_step_convolved::native_entry_with(gated_delta_step_convolved::Elements {
-            RN: Element::f32(),
-            A: Element::bf16(),
-        }),
-        &step,
-    )
-    .unwrap()
-    .call(&charges, gated_delta_step_convolved::Args {
-        projection: &projected.r0,
-        convolved: &projected.r1,
-        rate: &t.rate,
-        time_bias: &t.time_bias,
-        recurrent_norm: &t.norm,
-        segments: &t.segments,
-        stop: &t.stop,
-        previous_bank: &t.previous,
-        previous_tape: &t.previous_tape,
-        following_bank: &t.following,
-        delta: &mut t.delta,
-        tape: &mut t.tape,
-        norm_epsilon: case.epsilon,
-        epsilon: case.rms_epsilon,
-        grouped: case.grouped,
-        gate_function: case.gate_function,
-        slab_banks: t.slab_banks,
-    })
-    .unwrap()
-    .value;
-    (
-        read(&projected.r0),
-        Outcome {
-            gated: read(&gated),
-            window: read(&t.window),
-            delta: read(&t.delta),
-            tape: read(&t.tape),
-        },
-    )
-}
-
-/// The normalized staging of the batch fallback retains its prior projection
-/// and all recurrent state bits, including a partial second row fragment.
-#[test]
-fn convolved_batch_fallback_keeps_state_bits() {
-    let Some(device) = metal() else {
-        return;
-    };
-    let case = Case::new(
-        Geometry {
-            banks: 5,
-            tape: 3,
-            ..SMALL
-        },
-        13,
-        vec![
-            SlotCase {
-                rows: 2,
-                stop: 1,
-                previous: 1,
-                following: 3,
-                taped: 2,
-            },
-            SlotCase {
-                rows: 10,
-                stop: 8,
-                previous: 2,
-                following: 4,
-                taped: 1,
-            },
-        ],
-        true,
-        172,
-    )
-    .with_bf16_activations();
-    let mapping = ProjectionMapping {
-        simdgroups: 8,
-        rows: 2,
-        lanes: 16,
-        batch_simdgroups: 8,
-        batch_rows: 2,
-    };
-    let inputs = ProjectionInputs::new(&device, &case, 512, 173);
-    let (before_projection, before) = step_form(&device, &case, &inputs, 512, mapping);
-    let (after_projection, after) = convolved_form(&device, &case, &inputs, 512, mapping);
-    for (label, a, b) in [
-        ("projection", before_projection, after_projection),
-        ("gated", before.gated, after.gated),
-        ("window", before.window, after.window),
-        ("delta", before.delta, after.delta),
-        ("tape", before.tape, after.tape),
-    ] {
-        assert_eq!(
-            a.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-            b.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-            "{label}"
-        );
-    }
-}
-
-/// GLM-5.3-Flash's linear attention: 64 heads of 128, one decay per key
-/// channel (Kimi Delta Attention's bounded sigmoid, log decays in (-5, 0)),
-/// convolution 4.
 fn kda(banks: usize, tape: usize) -> Geometry {
     Geometry {
         key_heads: 64,
@@ -2814,60 +2021,22 @@ fn kda(banks: usize, tape: usize) -> Geometry {
     }
 }
 
-/// One backend's state entries for the per-channel checks: the step and each
-/// chunk mapping (a label and its run of a case in an activation element).
-struct PerChannelEntries<'a> {
-    backend: &'a str,
-    kind: BackendName,
-    step: Box<dyn Fn(&Case, Element) -> Outcome + 'a>,
-    chunks: Vec<(String, Box<dyn Fn(&Case, Element) -> Outcome + 'a>)>,
-}
-
-impl PerChannelEntries<'_> {
-    fn step_form(&self) -> Native {
-        Native::Step(self.kind)
-    }
-
-    fn chunk_form(&self) -> Native {
-        Native::Chunk(self.kind)
+fn exact_outcome(label: &str, a: &Outcome, b: &Outcome) {
+    for (name, l, r) in [
+        ("gated", &a.gated, &b.gated),
+        ("window", &a.window, &b.window),
+        ("delta", &a.delta, &b.delta),
+        ("tape", &a.tape, &b.tape),
+    ] {
+        assert!(
+            versions_common::same_bits(l, r),
+            "{label}: {name} differs at {:?}",
+            versions_common::first_difference(l, r)
+        );
     }
 }
-
-impl<'a> PerChannelEntries<'a> {
-    /// The step and the chunk (one `CHUNK_ROWS` mapping: ROWS never changes bits) on
-    /// `device` through the portable entries.
-    fn native(device: &'a Device) -> Self {
-        Self {
-            backend: device.backend().as_str(),
-            kind: device.backend(),
-            step: Box::new(move |case: &Case, activation| case.native(device, activation, None)),
-            chunks: CHUNK_ROWS
-                .into_iter()
-                .take(1)
-                .map(|rows| {
-                    let run: Box<dyn Fn(&Case, Element) -> Outcome + 'a> =
-                        Box::new(move |case: &Case, activation| {
-                            case.native(device, activation, Some(rows.min(case.geometry.width as u64)))
-                        });
-                    (format!("chunk ROWS {rows}"), run)
-                })
-                .collect(),
-        }
-    }
-}
-
-/// Per-channel decays in the portable body's small geometry: the step and
-/// the chunk against the interpreted body, from the zero seed, from tape
-/// versions (whose decays replay per channel) and over slots whose chunked
-/// pieces end inside them; the host model against the body.
 #[test]
 fn per_channel_decay_matches_the_portable_body() {
-    for device in devices() {
-        per_channel_decay_matches_the_portable_body_on(&PerChannelEntries::native(&device));
-    }
-}
-
-fn per_channel_decay_matches_the_portable_body_on(entries: &PerChannelEntries) {
     let geometry = Geometry {
         decay_width: SMALL.width,
         banks: 7,
@@ -2887,7 +2056,11 @@ fn per_channel_decay_matches_the_portable_body_on(entries: &PerChannelEntries) {
             Case::new(
                 geometry,
                 64,
-                vec![version(5, 2, 1, 4, 2), version(43, 37, 2, 5, 3), version(9, 9, 0, 6, 0)],
+                vec![
+                    version(5, 2, 1, 4, 2),
+                    version(43, 37, 2, 5, 3),
+                    version(9, 9, 0, 6, 0),
+                ],
                 false,
                 61,
             )
@@ -2906,50 +2079,44 @@ fn per_channel_decay_matches_the_portable_body_on(entries: &PerChannelEntries) {
             .with_sigmoid_gate(),
         ),
     ];
+
     for (label, case) in &cases {
-        let label = format!("{} per-channel {label}", entries.backend);
-        let oracle = case.oracle();
-        check(&format!("{label}: host vs body"), case, &case.host(), &oracle, host_against_body());
+        let reference = case.oracle();
         check(
-            &format!("{label}: step"),
+            &format!("{label}: host vs body"),
             case,
-            &(entries.step)(case, Element::f32()),
-            &oracle,
-            between(entries.step_form(), ORACLE),
+            &case.host(),
+            &reference,
+            host_against_body(),
         );
-        for (mapping, chunk) in &entries.chunks {
-            check(
-                &format!("{label}: {mapping}"),
-                case,
-                &chunk(case, Element::f32()),
-                &oracle,
-                between(entries.chunk_form(), ORACLE),
-            );
+        for device in devices() {
+            for regime in [RowRegime::General, row_regime(case.rows)] {
+                check(
+                    label,
+                    case,
+                    &case.run(&device, regime),
+                    &reference,
+                    between(step_of(&device), ORACLE),
+                );
+            }
         }
     }
 }
-
-/// GLM-5.3-Flash's geometry: decode, verify and prefill on the step and the
-/// chunk, against the f64 host model of the recurrence, with BF16
-/// activations. The prefills are the fewest rows that reach every chunk path
-/// on every backend (`METAL_CHUNK_PIECE` on Metal, `CUDA_CHUNK_PIECE` on CUDA): a chunked slot over
-/// 16 rows whose last piece is partial and ends at its stop row, inside a
-/// piece, with rows after the stop row advancing sequentially; and a chunked
-/// slot beside a short (sequential) one. Decays reach -5 a row, so a 16-row
-/// piece already spans cumulative log decays to -80.
 #[test]
-fn kda_geometry_step_and_chunk_agree_with_the_host_model() {
-    for device in devices() {
-        kda_geometry_step_and_chunk_agree_with_the_host_model_on(&PerChannelEntries::native(&device));
-    }
-}
-
-fn kda_geometry_step_and_chunk_agree_with_the_host_model_on(entries: &PerChannelEntries) {
+fn kda_geometry_matches_host() {
     let geometry = kda(9, 0);
     let cases = [
         ("decode, one slot", 1, vec![slot(1, 1, 1, 3)]),
-        ("verify, two slots", 8, vec![slot(4, 2, 1, 3), slot(4, 4, 2, 4)]),
-        ("prefill 21, stop inside the second piece", 21, vec![slot(21, 18, 1, 3)]),
+        (
+            "verify, two slots",
+            8,
+            vec![slot(4, 2, 1, 3), slot(4, 4, 2, 4)],
+        ),
+        (
+            "prefill 21, stop inside the second piece",
+            21,
+            vec![slot(21, 18, 1, 3)],
+        ),
         (
             "prefill 24, a chunked and a short slot",
             24,
@@ -2957,68 +2124,46 @@ fn kda_geometry_step_and_chunk_agree_with_the_host_model_on(entries: &PerChannel
         ),
     ];
     for (label, rows, slots) in cases {
-        let label = format!("{} KDA {label}", entries.backend);
         let case = Case::new(geometry, rows, slots, false, 63)
             .with_bf16_activations()
             .with_bounded_decay();
         let host = case.host();
-        check(
-            &format!("{label}: step"),
-            &case,
-            &(entries.step)(&case, Element::bf16()),
-            &host,
-            against_host(entries.step_form()),
-        );
-        if rows > SEQUENTIAL_ROWS {
-            for (mapping, chunk) in &entries.chunks {
+        for device in devices() {
+            for regime in [RowRegime::General, row_regime(case.rows)] {
                 check(
-                    &format!("{label}: {mapping}"),
+                    label,
                     &case,
-                    &chunk(&case, Element::bf16()),
+                    &case.run(&device, regime),
                     &host,
-                    against_host(entries.chunk_form()),
+                    against_host(step_of(&device)),
                 );
             }
         }
     }
 }
-
-/// A prefill of n rows on the chunk, then m one-row decode steps from the
-/// state it published (carried in its stored form), equals one step advance
-/// of all n + m rows: the decode rows' outputs and the final state, within
-/// the sum of the two runs' bounds from the host model (`Native::Prefill`
-/// for the first, whose rows after the prefill advance row by row).
 #[test]
 fn kda_prefill_then_decode_equals_decode_alone() {
     for device in devices() {
-        kda_prefill_then_decode_equals_decode_alone_on(&PerChannelEntries::native(&device));
-    }
-}
+        let (n, m) = (20, 3);
+        let geometry = kda(5, 0);
+        let whole = Case::new(geometry, n + m, vec![slot(n + m, n + m, 1, 2)], false, 64)
+            .with_bf16_activations()
+            .with_bounded_decay();
+        let row = geometry.value_heads * geometry.width;
+        let bank = geometry.delta_bank();
 
-fn kda_prefill_then_decode_equals_decode_alone_on(entries: &PerChannelEntries) {
-    // One full piece of either backend's chunk and a partial one, then three
-    // decode steps.
-    let (n, m) = (20, 3);
-    let geometry = kda(5, 0);
-    let whole = Case::new(geometry, n + m, vec![slot(n + m, n + m, 1, 2)], false, 64)
-        .with_bf16_activations()
-        .with_bounded_decay();
-    let row = geometry.value_heads * geometry.width;
-    let bank = geometry.delta_bank();
-    let backend = entries.backend;
-    let alone = (entries.step)(&whole, Element::bf16());
-    let decode = whole.bounds(entries.step_form());
-    let prefill = whole.bounds(Native::Prefill(entries.kind, n));
-    for (mapping, chunk) in &entries.chunks {
-        let mut outcome = chunk(&whole.part(0, n, slot(n, n, 1, 2), None), Element::bf16());
+        let backend = device.backend().as_str();
+        let alone = whole.run(&device, RowRegime::General);
+        let decode = whole.bounds(step_of(&device));
+        let prefill = whole.bounds(Native::Prefill(device.backend(), n));
+        let mut outcome = whole.part(0, n, slot(n, n, 1, 2), None).served(&device);
         let mut decoded = Vec::new();
         let mut source = 2;
         for step in 0..m {
             let following = [3, 4, 1][step];
-            outcome = (entries.step)(
-                &whole.part(n + step, 1, slot(1, 1, source, following), Some(&outcome)),
-                Element::bf16(),
-            );
+            outcome = whole
+                .part(n + step, 1, slot(1, 1, source, following), Some(&outcome))
+                .served(&device);
             decoded.extend_from_slice(&outcome.gated[..row]);
             source = following;
         }
@@ -3026,243 +2171,100 @@ fn kda_prefill_then_decode_equals_decode_alone_on(entries: &PerChannelEntries) {
             let allowed = decode.gated[n * row + index] + prefill.gated[n * row + index];
             assert!(
                 (*a as f64 - *b as f64).abs() <= allowed,
-                "{backend} {mapping}: decode output [{index}] after a prefill {a} vs decode alone {b}, bound {allowed:e}"
+                "{backend} prefill: decode output [{index}] after a prefill {a} vs decode alone {b}, bound {allowed:e}"
             );
         }
         let after = outcome.delta[source * bank..][..bank].iter();
         let alone_state = alone.delta[2 * bank..][..bank].iter();
-        let (decode_state, prefill_state) = (decode.delta[2].as_ref().unwrap(), prefill.delta[2].as_ref().unwrap());
+        let (decode_state, prefill_state) = (
+            decode.delta[2].as_ref().unwrap(),
+            prefill.delta[2].as_ref().unwrap(),
+        );
         for (index, (a, b)) in after.zip(alone_state).enumerate() {
-            let allowed = decode_state[index / geometry.width] + prefill_state[index / geometry.width];
+            let allowed =
+                decode_state[index / geometry.width] + prefill_state[index / geometry.width];
             assert!(
                 (*a as f64 - *b as f64).abs() <= allowed,
-                "{backend} {mapping}: state[{index}] after a prefill and decode {a} vs decode alone {b}, bound {allowed:e}"
+                "{backend} prefill: state[{index}] after a prefill and decode {a} vs decode alone {b}, bound {allowed:e}"
             );
         }
     }
 }
 
-/// Seconds per call of `point` (a kernel point with `submit`): 200
-/// back-to-back calls per sample timed on the device, after one warm-up
-/// sample; the (median, min) of 15 samples.
-macro_rules! time_point {
-    ($point:expr) => {{
-        const CALLS: usize = 200;
-        $point.submit(CALLS).unwrap().wait().unwrap();
-        let mut seconds = (0..15)
-            .map(|_| $point.submit(CALLS).unwrap().seconds().unwrap() / CALLS as f64)
-            .collect::<Vec<_>>();
-        seconds.sort_by(f64::total_cmp);
-        (seconds[7], seconds[0])
-    }};
-}
-
-/// Device time of the delta steps per mapping at their models' recurrent
-/// geometries, for one decode slot of 1 to 8 rows (one-row decode and MTP
-/// verify), on every GPU this host has: `gated_delta_step` at Qwen3.5-4B's
-/// (16 key heads, 32 value heads, W 128, C 4) and, on CUDA,
-/// `kimi_delta_step` at GLM-5.3-Flash's (`kda`), in bf16 activations.
 #[test]
-#[ignore = "timing at shape; run alone on a quiet host"]
-fn step_timing_at_decode_shapes() {
-    use seismic::measure::{Pending, Work};
-    let geometry = Geometry {
-        key_heads: 16,
-        value_heads: 32,
-        width: 128,
-        decay_width: 1,
-        convolution: 4,
-        banks: 3,
-        tape: 0,
-    };
-    let statics = |g: Geometry| {
-        NativeSpecialization::new()
-            .with_static("NK", g.key_heads as u64)
-            .with_static("NV", g.value_heads as u64)
-            .with_static("W", g.width as u64)
-            .with_static("C", g.convolution as u64)
-    };
-    let cuda_mappings = |g: Geometry| -> Vec<(String, NativeSpecialization)> {
-        [(2u64, 4u64), (4, 4), (2, 8), (4, 8)]
-            .into_iter()
-            .map(|(rows, warps)| {
-                let mapping =
-                    statics(g).with_launch_param(0, "ROWS", rows).with_launch_param(0, "WARPS", warps);
-                (format!("ROWS {rows} WARPS {warps}"), mapping)
-            })
-            .collect()
-    };
-    let backends = [BackendName::Metal, BackendName::Cuda, BackendName::Vulkan];
-    for device in seismic_native_tests::devices(&backends) {
-        let charges = seismic::Charges::tally(&device);
-        let backend = device.backend();
-        let mappings: Vec<(String, NativeSpecialization)> = match backend {
-            BackendName::Metal => [32u64, 16, 64]
-                .into_iter()
-                .map(|rows| (format!("ROWS {rows}"), statics(geometry).with_param("ROWS", rows)))
-                .collect(),
-            BackendName::Cuda => cuda_mappings(geometry),
-            BackendName::Vulkan => [(2u64, 4u64), (4, 4), (2, 8), (4, 8)]
-                .into_iter()
-                .map(|(rows, warps)| {
-                    let mapping = statics(geometry).with_param("ROWS", rows).with_param("WARPS", warps);
-                    (format!("ROWS {rows} WARPS {warps}"), mapping)
-                })
-                .collect(),
-            other => panic!("no step mappings for {other:?}"),
+fn padded_slots_preserve_all_outputs() {
+    for per_channel in [false, true] {
+        let geometry = Geometry {
+            banks: 8,
+            tape: 4,
+            decay_width: if per_channel { SMALL.width } else { 1 },
+            ..SMALL
         };
-        for rows in 1..=8 {
-            let case = Case::new(geometry, rows, vec![slot(rows, rows, 1, 2)], true, 7);
-            for (label, specialization) in &mappings {
-                let kernel = declared::prepared(
-                    &device,
-                    &gated_delta_step::native_entry_with(gated_delta_step::Elements {
-                        RN: Element::f32(),
-                        A: Element::bf16(),
-                    }),
-                    specialization,
-                )
-                .unwrap();
-                let mut t = case.tensors(&device, Element::bf16());
-                let point = kernel.point(&charges, vec![t.step_args(&case)]).unwrap();
-                let (median, min) = time_point!(point);
-                eprintln!(
-                    "{backend:?} gated_delta_step M={rows} {label}: {:.2} us (min {:.2})",
-                    1e6 * median,
-                    1e6 * min
-                );
-            }
+        let mut case = Case::new(
+            geometry,
+            8,
+            vec![slot(3, 3, 0, 1), slot(2, 1, 2, 3), slot(1, 1, 4, 5)],
+            false,
+            88,
+        );
+        if per_channel {
+            case = case.with_bounded_decay();
         }
-        if backend != BackendName::Cuda {
-            continue;
-        }
-        let kimi = kda(3, 0);
-        for rows in 1..=8 {
-            let case = Case::new(kimi, rows, vec![slot(rows, rows, 1, 2)], false, 63)
-                .with_bf16_activations()
-                .with_bounded_decay();
-            for (label, specialization) in &cuda_mappings(kimi) {
-                let kernel = declared::prepared(
-                    &device,
-                    &kimi_delta_step::native_entry_with(kimi_delta_step::Elements {
-                        RN: Element::f32(),
-                        A: Element::bf16(),
-                    }),
-                    specialization,
-                )
-                .unwrap();
-                let mut t = case.tensors(&device, Element::bf16());
-                let Inputs::Kimi { projection, beta, gate, decay, lower } = &t.inputs else {
-                    panic!("a Kimi Delta Attention case has Kimi inputs")
-                };
-                let (projection, beta, gate, decay, lower) =
-                    (projection.clone(), beta.clone(), gate.clone(), decay.clone(), *lower);
-                let point = kernel
-                    .point(&charges, vec![state_args!(kimi_delta_step, t, case, {
-                        projection: &projection, beta: &beta, gate: &gate, decay: &decay, decay_lower: lower,
-                    })])
-                    .unwrap();
-                let (median, min) = time_point!(point);
-                eprintln!(
-                    "{backend:?} kimi_delta_step M={rows} {label}: {:.2} us (min {:.2})",
-                    1e6 * median,
-                    1e6 * min
+        for device in devices() {
+            for regime in [RowRegime::General, RowRegime::Verify] {
+                exact_outcome(
+                    "padded controls",
+                    &case.run(&device, regime),
+                    &case.run_slots(&device, regime, false, 4, PrecisionContract::Exact),
                 );
             }
         }
     }
 }
 
-/// Trailing power-of-two padded empty slots (`segments = [actual_rows, actual_rows]`,
-/// `previous = -1`, `following = -1`) leave outputs and all banks bit-identical
-/// to an unpadded launch for both Gated DeltaNet and Kimi Delta Attention
-/// (`step` and `chunk`).
 #[test]
-fn padded_empty_slots_match_unpadded_for_gated_and_kimi_delta() {
-    let slots = vec![slot(3, 3, 0, 1), slot(2, 1, 2, 3), slot(1, 1, 4, 5)];
-    let gated_geom = Geometry {
-        banks: 8,
-        tape: 4,
-        ..SMALL
+fn checked_recurrent_domain_excludes_unaligned_heads() {
+    use seismic::kernel::KernelEntry;
+    use seismic_lang::{
+        expr::{Assignment, SymbolValue},
+        program::{check_module, monomorphize_entry, parse_module},
     };
-    let kimi_geom = Geometry {
-        decay_width: SMALL.width,
-        banks: 8,
-        tape: 4,
-        ..SMALL
-    };
-    let gated_case = Case::new(gated_geom, 8, slots.clone(), false, 101);
-    let mut kimi_case = Case::new(kimi_geom, 8, slots, false, 102);
-    kimi_case.decay_lower = Some(-5.0);
-    let ints = |device: &Device, shape: &[u64], values: &[i32]| {
-        Tensor::from_host(
-            &seismic::Charges::tally(device),
-            Element::i32(),
-            shape,
-            &values.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>(),
+    fn check<E: KernelEntry>(spec: &E::Spec) {
+        let program =
+            check_module(E::SOURCE_MODULE, &parse_module(E::SOURCE_MODULE).unwrap()).unwrap();
+        let mono = monomorphize_entry(
+            &program,
+            E::ENTRY_NAME,
+            E::encode_spec(spec),
+            PrecisionContract::Exact,
         )
-        .unwrap()
-    };
-    for device in devices() {
-        let backend = device.backend().as_str();
-        for (label, case) in [("gated", &gated_case), ("kimi", &kimi_case)] {
-            let active = 6 * case.geometry.value_heads * case.geometry.width;
-            for chunk in [None, Some(32u64)] {
-                let expected = case.native(&device, Element::f32(), chunk);
-                let mut t = case.tensors_with_reused_slab(&device, Element::f32(), false);
-                let padded_slots = 4u64;
-                let mut segs = Vec::with_capacity((padded_slots as usize + 1) * 2);
-                let mut row = 0i32;
-                for s in &case.slots {
-                    segs.extend([row, row + s.rows as i32]);
-                    row += s.rows as i32;
-                }
-                segs.extend([row, row, row, row]);
-                let mut stop: Vec<i32> = case.slots.iter().map(|s| s.stop as i32).collect();
-                let mut prev: Vec<i32> = case.slots.iter().map(|s| s.previous as i32).collect();
-                let mut tape: Vec<i32> = case.slots.iter().map(|s| s.taped as i32).collect();
-                let mut next: Vec<i32> = case.slots.iter().map(|s| s.following as i32).collect();
-                stop.push(0);
-                prev.push(-1);
-                tape.push(0);
-                next.push(-1);
-                t.segments = ints(&device, &[padded_slots + 1, 2], &segs);
-                t.stop = ints(&device, &[padded_slots], &stop);
-                t.previous = ints(&device, &[padded_slots], &prev);
-                t.previous_tape = ints(&device, &[padded_slots], &tape);
-                t.following = ints(&device, &[padded_slots], &next);
-                let rows = match chunk {
-                    None if case.per_channel() => 32.min(case.geometry.width as u64 / 2),
-                    None => 32.min(case.geometry.width as u64),
-                    Some(mapping) => mapping,
+        .unwrap();
+        for width in [1u64, 40, 96] {
+            let mut values = Assignment::new();
+            for dim in &mono.entry.schema.dimensions {
+                let n = match dim.name.as_str() {
+                    "W" => width,
+                    "NK" => 2,
+                    "NV" => 4,
+                    _ => 1,
                 };
-                let gated = t.run(&device, case, Element::f32(), chunk.is_some(), &case.specialization(&device, rows, chunk.is_some()));
-                let actual = Outcome {
-                    gated: read(&gated),
-                    window: read(&t.window),
-                    delta: read(&t.delta),
-                    tape: read(&t.tape),
-                };
-                let mode = if chunk.is_some() { "chunk" } else { "step" };
-                assert!(
-                    actual.gated[..active].iter().zip(&expected.gated[..active]).all(|(a, b)| a.to_bits() == b.to_bits()),
-                    "{backend} {label} {mode}: padded-slot gated output differs"
-                );
-                assert!(
-                    actual.window.iter().zip(&expected.window).all(|(a, b)| a.to_bits() == b.to_bits())
-                        && actual.delta.iter().zip(&expected.delta).all(|(a, b)| a.to_bits() == b.to_bits())
-                        && actual.tape.iter().zip(&expected.tape).all(|(a, b)| a.to_bits() == b.to_bits()),
-                    "{backend} {label} {mode}: padded-slot bank arenas differ"
-                );
+                values.bind(dim.symbol, SymbolValue::Nat(n.into()));
             }
+            assert_eq!(
+                mono.entry
+                    .domain
+                    .evaluate(&mono.entry.arena, &values)
+                    .unwrap(),
+                width == 96,
+                "{} {width}",
+                E::ENTRY_NAME
+            );
         }
     }
+    let case = Case::new(SMALL, 1, vec![slot(1, 1, 0, 1)], false, 107);
+    check::<gated_delta::Entry>(&case.gated_spec(PrecisionContract::Exact));
+    check::<kimi_delta::Entry>(&case.kimi_spec(PrecisionContract::Exact));
 }
-
-/// Speculative verify (`M=10, stop=1, tape=9` and `stop=0` / `M=16`): the
-/// chunked WY path writes tape innovations `u`, keys `k`, and decays `d`
-/// directly from the WY matrix `U`, matching the host and sequential step
-/// within the analytical error bounds (and across all `ROWS` values).
 #[test]
 fn chunk_taped_verify_m10_parity() {
     for device in devices() {
@@ -3283,7 +2285,7 @@ fn chunk_taped_verify_m10_parity() {
         ] {
             let case = Case::new(geometry, rows, slots, false, 77).with_bf16_activations();
             let host = case.host();
-            let step = case.native(&device, Element::bf16(), None);
+            let step = case.run(&device, RowRegime::General);
             check(
                 &format!("{backend} {label}: step"),
                 &case,
@@ -3291,56 +2293,13 @@ fn chunk_taped_verify_m10_parity() {
                 &host,
                 against_host(step_of(&device)),
             );
-            let mut reference: Option<Outcome> = None;
-            for chunk_rows in CHUNK_ROWS {
-                let chunked = case.native(&device, Element::bf16(), Some(chunk_rows));
-                check(
-                    &format!("{backend} {label}: chunk ROWS {chunk_rows}"),
-                    &case,
-                    &chunked,
-                    &host,
-                    against_host(chunk_of(&device)),
-                );
-                check(
-                    &format!("{backend} {label}: chunk ROWS {chunk_rows} vs step"),
-                    &case,
-                    &chunked,
-                    &step,
-                    between(chunk_of(&device), step_of(&device)),
-                );
-                match &reference {
-                    Some(reference) => assert!(
-                        reference
-                            .gated
-                            .iter()
-                            .zip(&chunked.gated)
-                            .all(|(a, b)| a.to_bits() == b.to_bits())
-                            && reference
-                                .delta
-                                .iter()
-                                .zip(&chunked.delta)
-                                .all(|(a, b)| a.to_bits() == b.to_bits())
-                            && reference
-                                .tape
-                                .iter()
-                                .zip(&chunked.tape)
-                                .all(|(a, b)| a.to_bits() == b.to_bits()),
-                        "{backend} {label}: chunk ROWS {chunk_rows} changed result bits"
-                    ),
-                    None => reference = Some(chunked),
-                }
-            }
+
+            let actual = case.served(&device);
+            check(label, &case, &actual, &host, against_host(step_of(&device)));
+            exact_outcome(label, &step, &actual);
         }
     }
 }
-
-/// Chunkwise WY boundary parity around `SEQUENTIAL_ROWS` (16) and the 32-token
-/// WY chunk boundary:
-/// - A 16-row slot (`publish == lo + 16`) must take the sequential path and
-///   match `gated_delta_step` bit-for-bit on both state and gated outputs.
-/// - Slots crossing into and across 32-token WY chunks (`17`, `32`, `33`, `64`
-///   published rows, including post-publish tape rows) must agree with both
-///   the host model and `gated_delta_step` within contract tolerance.
 #[test]
 fn chunk_wy_boundary_parity_around_16_and_32_rows() {
     let geometry = Geometry {
@@ -3362,62 +2321,33 @@ fn chunk_wy_boundary_parity_around_16_and_32_rows() {
     let total_rows: usize = slots.iter().map(|s| s.rows).sum();
     let case = Case::new(geometry, total_rows, slots, false, 97).with_bf16_activations();
     let host = case.host();
-    let row_elements = geometry.value_heads * geometry.width;
-
     for device in devices() {
-        let backend = device.backend().as_str();
-        let step = case.native(&device, Element::bf16(), None);
-        for chunk_rows in CHUNK_ROWS {
-            let chunked = case.native(&device, Element::bf16(), Some(chunk_rows));
-            check(
-                &format!("{backend} wy-boundary: chunk ROWS {chunk_rows} vs host"),
-                &case,
-                &chunked,
-                &host,
-                against_host(chunk_of(&device)),
-            );
-            check(
-                &format!("{backend} wy-boundary: chunk ROWS {chunk_rows} vs step"),
-                &case,
-                &chunked,
-                &step,
-                between(chunk_of(&device), step_of(&device)),
-            );
-            // On CPU, slot 0 has exactly 16 published rows (`publish == lo + 16`)
-            // and must stay on the sequential step path, matching
-            // `gated_delta_step` bit-for-bit on both state and output. GPU
-            // backends may legally choose WY at 16 rows and are verified by the
-            // policy parity checks above.
-            if backend == "cpu" {
-                let s0 = &case.slots[0];
-                let bank0 = s0.following * geometry.delta_bank()
-                    ..(s0.following + 1) * geometry.delta_bank();
-                assert!(
-                    step.delta[bank0.clone()]
-                        .iter()
-                        .zip(&chunked.delta[bank0])
-                        .all(|(a, b)| a.to_bits() == b.to_bits()),
-                    "cpu wy-boundary ROWS {chunk_rows}: 16-row slot (publish == lo + 16) state diverged from step"
-                );
-                let range0 = 0..s0.rows * row_elements;
-                assert!(
-                    step.gated[range0.clone()]
-                        .iter()
-                        .zip(&chunked.gated[range0])
-                        .all(|(a, b)| a.to_bits() == b.to_bits()),
-                    "cpu wy-boundary ROWS {chunk_rows}: 16-row slot gated output diverged from step"
-                );
-            }
-        }
+        let label = format!("{} recurrence boundaries", device.backend().as_str());
+        let served = case.served(&device);
+        check(
+            &label,
+            &case,
+            &served,
+            &host,
+            against_host(step_of(&device)),
+        );
+        exact_outcome(&label, &case.run(&device, RowRegime::General), &served);
+        case.check_fidelity(&device, &served);
     }
+}
 
-    // Witness taped replay (`taped > 0`) + ragged state-row tail
-    // (`W = 40` with `ROWS = 32` -> 32-row block + ragged 8-row tail, `8 % 16 != 0`)
-    // + continuation through the zero-alloc in-place transposed WY path (`publish > lo + 16`).
+#[test]
+fn cpu_ragged_continuation_and_extreme_decay() {
+    let Some(device) = seismic_native_tests::devices(&[BackendName::Cpu])
+        .into_iter()
+        .next()
+    else {
+        return;
+    };
     let ragged_geo = Geometry {
         key_heads: 2,
         value_heads: 4,
-        width: 40,
+        width: 96,
         decay_width: 1,
         convolution: 4,
         banks: 8,
@@ -3434,42 +2364,36 @@ fn chunk_wy_boundary_parity_around_16_and_32_rows() {
     }];
     let cont_case = seed_case.continued(&seed_host, 35, cont_slots, 137);
     let cont_host = cont_case.host();
-    for device in devices() {
-        if device.backend() != BackendName::Cpu {
-            continue;
-        }
-        let step = cont_case.native(&device, Element::f32(), None);
-        let chunked = cont_case.native(&device, Element::f32(), Some(32));
+    {
+        let step = cont_case.run(&device, RowRegime::General);
+        let chunked = cont_case.served(&device);
         check(
             "cpu taped+ragged W=24 WY continuation vs host",
             &cont_case,
             &chunked,
             &cont_host,
-            against_host(chunk_of(&device)),
+            against_host(step_of(&device)),
         );
         check(
             "cpu taped+ragged W=24 WY continuation vs step",
             &cont_case,
             &chunked,
             &step,
-            between(chunk_of(&device), step_of(&device)),
+            between(step_of(&device), step_of(&device)),
         );
     }
 
-    // Witness CPU Kimi Delta Attention (`decay_width == W`) at ragged `W = 40`
-    // with `ROWS = 64` chunk continuation so `chunk_scan` never over-requests
-    // padded WY scratch from Kimi's unpadded `min(ROWS, W) * W * 4` allocation.
     let kimi_ragged = Geometry {
         key_heads: 2,
         value_heads: 4,
-        width: 40,
-        decay_width: 40,
+        width: 96,
+        decay_width: 96,
         convolution: 4,
         banks: 8,
         tape: 4,
     };
-    let kimi_seed = Case::new(kimi_ragged, 20, vec![slot(20, 17, 1, 2)], false, 149)
-        .with_bounded_decay();
+    let kimi_seed =
+        Case::new(kimi_ragged, 20, vec![slot(20, 17, 1, 2)], false, 149).with_bounded_decay();
     let kimi_seed_host = kimi_seed.host();
     let kimi_cont_slots = vec![SlotCase {
         rows: 22,
@@ -3482,45 +2406,14 @@ fn chunk_wy_boundary_parity_around_16_and_32_rows() {
         .continued(&kimi_seed_host, 22, kimi_cont_slots, 151)
         .with_bounded_decay();
     let kimi_cont_host = kimi_cont.host();
-    for device in devices() {
-        if device.backend() != BackendName::Cpu {
-            continue;
-        }
-        let chunked = kimi_cont.native(&device, Element::f32(), Some(64));
+    {
+        let chunked = kimi_cont.served(&device);
         check(
-            "cpu kimi ragged W=40 ROWS=64 continuation vs host",
+            "cpu kimi ragged W=96 ROWS=64 continuation vs host",
             &kimi_cont,
             &chunked,
             &kimi_cont_host,
-            against_host(chunk_of(&device)),
-        );
-    }
-
-    // Witness CPU Kimi Delta Attention at `W = 1` (`decays == W == 1`) so
-    // `chunk_scan` drives padded scratch from `PADDED_STATE`, never `decays == 1`.
-    let kimi_w1 = Geometry {
-        key_heads: 2,
-        value_heads: 4,
-        width: 1,
-        decay_width: 1,
-        convolution: 4,
-        banks: 8,
-        tape: 4,
-    };
-    let kimi_w1_case = Case::new(kimi_w1, 18, vec![slot(18, 18, 1, 2)], false, 157)
-        .with_bounded_decay();
-    let kimi_w1_host = kimi_w1_case.host();
-    for device in devices() {
-        if device.backend() != BackendName::Cpu {
-            continue;
-        }
-        let chunked = kimi_w1_case.native(&device, Element::f32(), Some(32));
-        check(
-            "cpu kimi W=1 chunk vs host",
-            &kimi_w1_case,
-            &chunked,
-            &kimi_w1_host,
-            against_host(chunk_of(&device)),
+            against_host(step_of(&device)),
         );
     }
 
@@ -3533,12 +2426,9 @@ fn chunk_wy_boundary_parity_around_16_and_32_rows() {
     poisoned_case.projection[20 * pw..21 * pw].fill(f32::NAN);
     poisoned_case.projection[21 * pw..22 * pw].fill(f32::INFINITY);
     let prefix_elems = 20 * SMALL.value_heads * SMALL.width;
-    for device in devices() {
-        if device.backend() != BackendName::Cpu {
-            continue;
-        }
-        let clean = clean_case.native(&device, Element::f32(), Some(32));
-        let poisoned = poisoned_case.native(&device, Element::f32(), Some(32));
+    {
+        let clean = clean_case.served(&device);
+        let poisoned = poisoned_case.served(&device);
         assert!(
             clean.gated[..prefix_elems]
                 .iter()
@@ -3577,11 +2467,8 @@ fn chunk_wy_boundary_parity_around_16_and_32_rows() {
             }
         }
         case.delta[bank..2 * bank].fill(2.0f32.powi(init_exp));
-        for device in devices() {
-            if device.backend() != BackendName::Cpu {
-                continue;
-            }
-            let out = case.native(&device, Element::f32(), Some(32));
+        {
+            let out = case.served(&device);
             let final_state = &out.delta[2 * bank..3 * bank];
             for (idx, &val) in final_state.iter().enumerate() {
                 let rel = ((val - expected_val) / expected_val).abs();
@@ -3628,11 +2515,8 @@ fn chunk_wy_boundary_parity_around_16_and_32_rows() {
         bd_case.delta[bank + head * SMALL.width * SMALL.width] = 2.0f32.powi(126);
     }
     let expected_comp1 = -2.0f32.powi(-36);
-    for device in devices() {
-        if device.backend() != BackendName::Cpu {
-            continue;
-        }
-        let out = bd_case.native(&device, Element::f32(), Some(32));
+    {
+        let out = bd_case.served(&device);
         let final_state = &out.delta[2 * bank..3 * bank];
         for head in 0..SMALL.value_heads {
             let got = final_state[head * SMALL.width * SMALL.width + 1];
@@ -3676,11 +2560,8 @@ fn chunk_wy_boundary_parity_around_16_and_32_rows() {
     }
     k_decay_case.delta[bank..2 * bank].fill(0.0);
     let expected_kd = 2.0f32.powi(-34);
-    for device in devices() {
-        if device.backend() != BackendName::Cpu {
-            continue;
-        }
-        let out = k_decay_case.native(&device, Element::f32(), Some(32));
+    {
+        let out = k_decay_case.served(&device);
         let final_state = &out.delta[2 * bank..3 * bank];
         for head in 0..SMALL.value_heads {
             let got = final_state[head * SMALL.width * SMALL.width + 1];
@@ -3692,28 +2573,20 @@ fn chunk_wy_boundary_parity_around_16_and_32_rows() {
         }
     }
 }
-
-/// Regression test for reusable per-worker WY scratch (`WyWorkspace` in
-/// `gated_delta_chunk_scan`'s `shared_bytes`):
-/// 1. Poisoning every worker's persistent `shared` scratch with a NaN/Inf
-///    chunk call must never contaminate a subsequent clean multi-chunk WY
-///    prefill (including ragged `W = 40` tails) on the same CPU device.
-/// 2. The maximum WY geometry (`W = 256, ROWS = 128`) runs cleanly within
-///    worker thread stack bounds and matches host/step within contract bounds.
-/// 3. `gated_delta_step` stays strictly row-sequential (`ROWS`-invariant) even
-///    on ragged `W = 40` long slots (`> 16` rows).
 #[test]
 fn cpu_wy_shared_workspace_reuse_max_width_and_step_rows_invariance() {
-    let cpu = devices()
+    let Some(cpu) = seismic_native_tests::devices(&[BackendName::Cpu])
         .into_iter()
-        .find(|d| d.backend() == BackendName::Cpu)
-        .expect("CPU device available");
+        .next()
+    else {
+        return;
+    };
 
     // 1. Stale/NaN worker scratch reuse across ragged multi-chunk WY prefill.
     let ragged = Geometry {
         key_heads: 2,
         value_heads: 4,
-        width: 40,
+        width: 96,
         decay_width: 1,
         convolution: 4,
         banks: 8,
@@ -3724,10 +2597,10 @@ fn cpu_wy_shared_workspace_reuse_max_width_and_step_rows_invariance() {
     poison_case.projection.fill(f32::NAN);
     poison_case.delta.fill(f32::INFINITY);
 
-    let baseline = clean_case.native(&cpu, Element::f32(), Some(32));
+    let baseline = clean_case.served(&cpu);
     // Run poisoned call to dirty persistent worker `shared` scratch buffers.
-    let _ = poison_case.native(&cpu, Element::f32(), Some(32));
-    let after_poison = clean_case.native(&cpu, Element::f32(), Some(32));
+    let _ = poison_case.served(&cpu);
+    let after_poison = clean_case.served(&cpu);
     assert!(
         baseline
             .gated
@@ -3759,61 +2632,26 @@ fn cpu_wy_shared_workspace_reuse_max_width_and_step_rows_invariance() {
     };
     let max_case = Case::new(max_wy, 37, vec![slot(37, 35, 1, 2)], false, 193);
     let max_host = max_case.host();
-    let max_step = max_case.native(&cpu, Element::f32(), None);
-    let max_chunk = max_case.native(&cpu, Element::f32(), Some(128));
+    let max_step = max_case.run(&cpu, RowRegime::General);
+    let max_chunk = max_case.served(&cpu);
     check(
         "cpu max WY W=256 ROWS=128 vs host",
         &max_case,
         &max_chunk,
         &max_host,
-        against_host(chunk_of(&cpu)),
+        against_host(step_of(&cpu)),
     );
     check(
         "cpu max WY W=256 ROWS=128 vs step",
         &max_case,
         &max_chunk,
         &max_step,
-        between(chunk_of(&cpu), step_of(&cpu)),
+        between(step_of(&cpu), step_of(&cpu)),
     );
 
-    // 3. `gated_delta_step` stays strictly row-sequential and ROWS-invariant on ragged long slots.
-    let mut step_ref: Option<Outcome> = None;
-    for step_rows in [16u64, 32, 64] {
-        let mut tensors = clean_case.tensors_with_reused_slab(&cpu, Element::f32(), false);
-        let gated = tensors.run(
-            &cpu,
-            &clean_case,
-            Element::f32(),
-            false,
-            &clean_case.specialization(&cpu, step_rows, false),
-        );
-        let outcome = Outcome {
-            gated: read(&gated),
-            window: read(&tensors.window),
-            delta: read(&tensors.delta),
-            tape: read(&tensors.tape),
-        };
-        if let Some(reference) = &step_ref {
-            assert!(
-                reference
-                    .gated
-                    .iter()
-                    .zip(&outcome.gated)
-                    .all(|(a, b)| a.to_bits() == b.to_bits())
-                    && reference
-                        .delta
-                        .iter()
-                        .zip(&outcome.delta)
-                        .all(|(a, b)| a.to_bits() == b.to_bits())
-                    && reference
-                        .tape
-                        .iter()
-                        .zip(&outcome.tape)
-                        .all(|(a, b)| a.to_bits() == b.to_bits()),
-                "cpu gated_delta_step ROWS={step_rows} diverged on ragged W=40 long slot"
-            );
-        } else {
-            step_ref = Some(outcome);
-        }
-    }
+    exact_outcome(
+        "workspace reuse after poison",
+        &clean_case.run(&cpu, RowRegime::General),
+        &after_poison,
+    );
 }

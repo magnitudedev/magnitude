@@ -1,20 +1,14 @@
-// `short_conv_rows` against its portable body, on every backend this host
-// opens.
-//
-// The entry's arithmetic is fixed by the body (a tap-ascending F32 FMA chain
-// times the gate, rounded to A), so every native must reproduce it bit for
-// bit. Small cases run the body in the Seismic interpreter; an F32 host
-// replica of the same recipe, pinned to the interpreter bit for bit, checks
-// the LFM2 geometry (2048 channels, 3 taps: LFM2.5 2.6B and 8B-A1B share it).
-// Every case checks the outputs, the published windows (copies), and that
-// no bank other than each slot's successor changes.
-
 mod common;
-mod declared;
+#[path = "common/evaluate.rs"]
+mod evaluate;
+use evaluate::row_regime;
 mod versions_common;
 
-use magnitude_kernels::short_conv_rows;
-use seismic::{Device, Element, NativeSpecialization, Tensor};
+use magnitude_kernels::entries::short_conv_rows;
+use seismic::{
+    Device, Element, PrecisionContract, Tensor,
+    kernel::CertifiedTensor,
+};
 use versions_common::*;
 
 #[derive(Clone, Copy)]
@@ -58,13 +52,19 @@ struct Outcome {
 impl Case {
     fn new(geometry: Geometry, rows: usize, slots: Vec<SlotCase>, seed: u64) -> Self {
         let mut random = Random(seed);
-        let projection = (0..rows * 2 * geometry.channels).map(|_| random.next() * 2.0).collect();
-        let convolution = (0..geometry.channels * geometry.taps).map(|_| random.next() * 0.7).collect();
+        let projection = (0..rows * 2 * geometry.channels)
+            .map(|_| random.next() * 2.0)
+            .collect();
+        let convolution = (0..geometry.channels * geometry.taps)
+            .map(|_| random.next() * 0.7)
+            .collect();
         let mut window = vec![SENTINEL; geometry.banks * geometry.window_bank()];
         window[..geometry.window_bank()].fill(0.0);
         for slot in &slots {
             if slot.previous != 0 {
-                for value in &mut window[slot.previous * geometry.window_bank()..][..geometry.window_bank()] {
+                for value in
+                    &mut window[slot.previous * geometry.window_bank()..][..geometry.window_bank()]
+                {
                     *value = random.next() * 2.0;
                 }
             }
@@ -96,7 +96,13 @@ impl Case {
         let g = self.geometry;
         let ch = g.channels;
         let last = g.taps - 1;
-        let round = |value: f32| if activation == Element::bf16() { bf16_round(value) } else { value };
+        let round = |value: f32| {
+            if activation == Element::bf16() {
+                bf16_round(value)
+            } else {
+                value
+            }
+        };
         let mut gated = vec![0.0f32; self.rows * ch];
         let mut window = self.window.clone();
         for (slot, first) in self.slots.iter().zip(firsts(&self.slots)) {
@@ -117,7 +123,8 @@ impl Case {
                         let value = input(local as isize + tap as isize - last as isize, channel);
                         sum = self.convolution[channel * g.taps + tap].mul_add(value, sum);
                     }
-                    gated[row * ch + channel] = round(self.projection[row * 2 * ch + ch + channel] * sum);
+                    gated[row * ch + channel] =
+                        round(self.projection[row * 2 * ch + ch + channel] * sum);
                 }
             }
             let published = last + g.tape.min(slot.rows - slot.stop);
@@ -131,82 +138,120 @@ impl Case {
         Outcome { gated, window }
     }
 
-    /// The portable body executed by the Seismic interpreter.
-    fn oracle(&self, activation: Element) -> Outcome {
-        use seismic_lang::{
-            entry::ElementBindings,
-            failure::SourceTermination,
-            interp::{Arg, Interpreter, OutcomeValue, TensorData},
-            reference_math::ReferenceScalar,
-            registry,
-            types::DType,
-        };
-        let module = crate::common::kernels();
-        let dtype = if activation == Element::bf16() { DType::BF16 } else { DType::F32 };
-        let elements = ElementBindings::new().bind("A", registry::dense(dtype));
-        let logical = module
-            .entry(module.entry_named("short_conv_rows").unwrap(), &elements)
-            .unwrap();
-        let g = self.geometry;
-        let floats = |shape: Vec<usize>, values: &[f32]| {
-            TensorData::dense(DType::F32, shape, values.iter().map(|value| f64::from(*value)).collect())
-        };
-        let ints = |shape: Vec<usize>, values: Vec<i32>| {
-            TensorData::dense(DType::I32, shape, values.into_iter().map(f64::from).collect())
-        };
-        let each = |f: fn(&SlotCase) -> usize| self.slots.iter().map(|slot| f(slot) as i32).collect::<Vec<_>>();
-        let count = self.slots.len();
-        let mut interpreter = Interpreter::new(&logical);
-        let tensors = vec![
-            floats(vec![self.rows, 2 * g.channels], &self.projection),
-            floats(vec![g.channels, g.taps], &self.convolution),
-            ints(vec![count + 1, 2], segments(&self.slots, self.rows)),
-            ints(vec![count], each(|slot| slot.stop)),
-            ints(vec![count], each(|slot| slot.previous)),
-            ints(vec![count], each(|slot| slot.taped)),
-            ints(vec![count], each(|slot| slot.following)),
-            floats(vec![g.banks, g.window_rows(), g.channels], &self.window),
-        ];
-        let mut arguments = tensors
-            .into_iter()
-            .map(|tensor| Arg::Tensor(interpreter.add_tensor(tensor)))
-            .collect::<Vec<_>>();
-        arguments.push(Arg::Scalar(ReferenceScalar::U32(self.slab_banks as u32)));
-        let outcome = interpreter.run_bounded(&arguments, u64::MAX).unwrap();
-        if let SourceTermination::Failed(failure) = outcome.termination() {
-            panic!("portable short convolution body failed: {failure}");
-        }
-        let read = |reader: seismic_lang::interp::TensorReader<'_>| {
-            (0..reader.element_count())
-                .map(|index| reader.read(index).unwrap() as f32)
-                .collect::<Vec<_>>()
-        };
-        let gated = match outcome.results().next().unwrap().value() {
-            OutcomeValue::Tensor(reader) => read(reader),
-            _ => panic!("the gated output is a tensor"),
-        };
-        let window = outcome
-            .inputs()
-            .find(|input| input.ordinal() == 7)
-            .map(|input| read(input.tensor()))
-            .expect("window is a mutable input");
-        Outcome { gated, window }
-    }
+    fn oracle(&self, a: Element) -> Outcome {
+        use evaluate::{floats, portable, ranges, read_floats, u32_arg, unsigned, zeros};
+        use seismic_lang::types::DType;
 
-    /// The native entry on `device` in `activation`; `reuse` places the banks
-    /// with an interior slab freed and reused.
-    fn native(&self, device: &Device, activation: Element, reuse: bool) -> Outcome {
-        let charges = seismic::Charges::tally(device);
-        let mut bound = self.bind(device, reuse);
-        let gated = kernel(device, activation).call(&charges, bound.args(self.slab_banks)).unwrap().value;
+        let g = self.geometry;
+        let count = self.slots.len();
+        let each = |value: fn(&SlotCase) -> usize| {
+            unsigned(
+                [count],
+                &self
+                    .slots
+                    .iter()
+                    .map(|s| value(s) as i32)
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let values = portable::<short_conv_rows::Entry>(
+            &short_conv_rows::Spec {
+                a,
+                precision: PrecisionContract::Exact,
+            },
+            &[
+                ("M", self.rows),
+                ("B", count),
+                ("S", g.banks),
+                ("T", g.tape),
+                ("C", g.taps),
+                ("CH", g.channels),
+            ],
+            vec![
+                (
+                    "projection",
+                    floats([self.rows, 2 * g.channels], &self.projection),
+                ),
+                (
+                    "convolution",
+                    floats([g.channels, g.taps], &self.convolution),
+                ),
+                (
+                    "window",
+                    floats([g.banks, g.window_rows(), g.channels], &self.window),
+                ),
+                ("stop", each(|s| s.stop)),
+                ("previous_bank", each(|s| s.previous)),
+                ("previous_tape", each(|s| s.taped)),
+                ("following_bank", each(|s| s.following)),
+                (
+                    "segments",
+                    ranges([count], &segments(&self.slots, self.rows)),
+                ),
+                ("slab_banks", u32_arg(self.slab_banks as u32)),
+                (
+                    "out",
+                    zeros(
+                        if a == Element::bf16() {
+                            DType::BF16
+                        } else {
+                            DType::F32
+                        },
+                        [self.rows, g.channels],
+                    ),
+                ),
+            ],
+            &["out", "window"],
+        );
         Outcome {
-            gated: read(&gated),
+            gated: read_floats(&values["out"]),
+            window: read_floats(&values["window"]),
+        }
+    }
+    fn execute(&self, device: &Device, a: Element, reuse: bool) -> Outcome {
+        self.run(device, a, self.bind(device, reuse))
+    }
+    fn run(&self, device: &Device, a: Element, mut bound: Bound) -> Outcome {
+        let g = self.geometry;
+        let regime = row_regime(self.rows);
+        let mut out = Tensor::zeros(
+            &seismic::Charges::tally(device),
+            a,
+            &[self.rows, g.channels].map(|x| x as u64),
+        )
+        .unwrap();
+        let kernel = device
+            .prepare_kernel_with_regime::<short_conv_rows::Entry>(
+                &short_conv_rows::Spec {
+                    a,
+                    precision: PrecisionContract::Exact,
+                },
+                regime,
+            )
+            .unwrap();
+        kernel
+            .dispatch_with_dims(
+                &short_conv_rows::Args {
+                    projection: &bound.projection,
+                    convolution: &bound.convolution,
+                    window: &mut bound.window,
+                    stop: CertifiedTensor::host(&bound.slots.stop),
+                    previous_bank: CertifiedTensor::host(&bound.slots.previous),
+                    previous_tape: CertifiedTensor::host(&bound.slots.previous_tape),
+                    following_bank: CertifiedTensor::host(&bound.slots.following),
+                    segments: CertifiedTensor::host(&bound.slots.segments),
+                    slab_banks: self.slab_banks as u32,
+                    out: &mut out,
+                },
+                &short_conv_rows::OutputArgs::default(),
+                &[("T", g.tape as u64)],
+            )
+            .unwrap();
+        Outcome {
+            gated: read(&out),
             window: read(&bound.window),
         }
     }
-
-    /// The case's device tensors; `reuse` places the banks with an interior
-    /// slab freed and reused.
     fn bind(&self, device: &Device, reuse: bool) -> Bound {
         let g = self.geometry;
         let (slabs, mut arenas) = slab_arenas(
@@ -222,21 +267,22 @@ impl Case {
         );
         Bound {
             _slabs: slabs,
-            projection: tensor(device, Element::f32(), &[self.rows as u64, 2 * g.channels as u64], &self.projection),
-            convolution: tensor(device, Element::f32(), &[g.channels as u64, g.taps as u64], &self.convolution),
+            projection: tensor(
+                device,
+                Element::f32(),
+                &[self.rows as u64, 2 * g.channels as u64],
+                &self.projection,
+            ),
+            convolution: tensor(
+                device,
+                Element::f32(),
+                &[g.channels as u64, g.taps as u64],
+                &self.convolution,
+            ),
             slots: SlotTensors::new(device, &self.slots, self.rows),
             window: arenas.remove(0),
         }
     }
-}
-
-fn kernel(device: &Device, activation: Element) -> seismic::NativeKernel<short_conv_rows::Entry> {
-    declared::prepared(
-        device,
-        &short_conv_rows::native_entry_with(short_conv_rows::Elements { A: activation }),
-        &NativeSpecialization::new(),
-    )
-    .unwrap()
 }
 
 /// Device tensors of one case; each call mutates its window arena.
@@ -246,22 +292,6 @@ struct Bound {
     convolution: Tensor,
     slots: SlotTensors,
     window: Tensor,
-}
-
-impl Bound {
-    fn args(&mut self, slab_banks: u64) -> short_conv_rows::Args<'_> {
-        short_conv_rows::Args {
-            projection: &self.projection,
-            convolution: &self.convolution,
-            segments: &self.slots.segments,
-            stop: &self.slots.stop,
-            previous_bank: &self.slots.previous,
-            previous_tape: &self.slots.previous_tape,
-            following_bank: &self.slots.following,
-            window: &mut self.window,
-            slab_banks: slab_banks as u32,
-        }
-    }
 }
 
 /// Outputs and windows equal bit for bit.
@@ -287,40 +317,64 @@ const SMALL: Geometry = Geometry {
 
 fn small_cases() -> Vec<(&'static str, Case)> {
     vec![
-        ("decode from the zero seed", Case::new(SMALL, 1, vec![slot(1, 1, 0, 3)], 1)),
+        (
+            "decode from the zero seed",
+            Case::new(SMALL, 1, vec![slot(1, 1, 0, 3)], 1),
+        ),
         (
             "batched decode with padded rows",
-            Case::new(SMALL, 5, vec![slot(1, 1, 1, 4), slot(1, 1, 2, 5), slot(1, 1, 0, 6)], 2),
+            Case::new(
+                SMALL,
+                5,
+                vec![slot(1, 1, 1, 4), slot(1, 1, 2, 5), slot(1, 1, 0, 6)],
+                2,
+            ),
         ),
         (
             "verify slots from tape versions",
             Case::new(
                 SMALL,
                 16,
-                vec![version(4, 1, 1, 4, 2), version(6, 2, 2, 5, 0), version(3, 3, 3, 6, 3)],
+                vec![
+                    version(4, 1, 1, 4, 2),
+                    version(6, 2, 2, 5, 0),
+                    version(3, 3, 3, 6, 3),
+                ],
                 3,
             ),
         ),
         (
             "prefill slots with an interior stop and a zero stop",
-            Case::new(SMALL, 90, vec![slot(60, 41, 1, 4), slot(20, 0, 2, 5), slot(1, 1, 3, 6)], 4),
+            Case::new(
+                SMALL,
+                90,
+                vec![slot(60, 41, 1, 4), slot(20, 0, 2, 5), slot(1, 1, 3, 6)],
+                4,
+            ),
         ),
     ]
 }
 
 #[test]
-fn natives_match_the_portable_body() {
+fn short_conv_matches_interpreter_and_host() {
     for (label, case) in small_cases() {
         for activation in [Element::f32(), Element::bf16()] {
             let oracle = case.oracle(activation);
             let host = case.host(activation);
-            check_same(&format!("{label} {}: host replica vs body", activation.name()), &host, &oracle);
+            check_same(
+                &format!("{label} {}: host replica vs body", activation.name()),
+                &host,
+                &oracle,
+            );
             for device in devices() {
                 let backend = device.backend().as_str();
                 for reuse in [false, true] {
-                    let native = case.native(&device, activation, reuse);
+                    let native = case.execute(&device, activation, reuse);
                     check_same(
-                        &format!("{backend} {label} {} (reused slab {reuse})", activation.name()),
+                        &format!(
+                            "{backend} {label} {} (reused slab {reuse})",
+                            activation.name()
+                        ),
                         &native,
                         &oracle,
                     );
@@ -343,9 +397,17 @@ fn lfm2_geometry_matches_the_host_replica() {
     };
     let cases = [
         ("decode", 1, vec![slot(1, 1, 1, 5)]),
-        ("batched decode", 4, (0..4).map(|b| slot(1, 1, b, 5 + b)).collect::<Vec<_>>()),
+        (
+            "batched decode",
+            4,
+            (0..4).map(|b| slot(1, 1, b, 5 + b)).collect::<Vec<_>>(),
+        ),
         ("verify 16 rows", 16, vec![version(16, 1, 1, 5, 7)]),
-        ("prefill 512, two slots", 512, vec![slot(300, 211, 1, 5), slot(212, 212, 2, 6)]),
+        (
+            "prefill 512, two slots",
+            512,
+            vec![slot(300, 211, 1, 5), slot(212, 212, 2, 6)],
+        ),
     ];
     for device in devices() {
         let backend = device.backend().as_str();
@@ -354,7 +416,7 @@ fn lfm2_geometry_matches_the_host_replica() {
             for activation in [Element::bf16(), Element::f32()] {
                 check_same(
                     &format!("{backend} LFM2 {label} {}", activation.name()),
-                    &case.native(&device, activation, false),
+                    &case.execute(&device, activation, false),
                     &case.host(activation),
                 );
             }
@@ -375,11 +437,18 @@ fn chunk_boundaries_equal_one_run() {
     for device in devices() {
         let backend = device.backend().as_str();
         let whole = Case::new(geometry, 384, vec![slot(384, 384, 1, 2)], 23);
-        let expected = whole.native(&device, Element::bf16(), false);
+        let expected = whole.execute(&device, Element::bf16(), false);
         let mut gated = Vec::new();
         let mut state: Option<(Case, Outcome)> = None;
-        for (chunk, (first, rows)) in [(0usize, 128usize), (128, 1), (129, 255)].into_iter().enumerate() {
-            let (previous, following) = if chunk == 0 { (1, 3) } else { (2 + chunk, 3 + chunk) };
+        for (chunk, (first, rows)) in [(0usize, 128usize), (128, 1), (129, 255)]
+            .into_iter()
+            .enumerate()
+        {
+            let (previous, following) = if chunk == 0 {
+                (1, 3)
+            } else {
+                (2 + chunk, 3 + chunk)
+            };
             let slots = vec![slot(rows, rows, previous, following)];
             let mut case = match &state {
                 None => Case {
@@ -390,13 +459,18 @@ fn chunk_boundaries_equal_one_run() {
                 Some((case, outcome)) => case.continued(outcome, rows, slots, 0),
             };
             case.projection = whole.projection[first * 4096..(first + rows) * 4096].to_vec();
-            let outcome = case.native(&device, Element::bf16(), false);
+            let outcome = case.execute(&device, Element::bf16(), false);
             gated.extend_from_slice(&outcome.gated);
             state = Some((case, outcome));
         }
         let (_, last) = state.unwrap();
-        assert!(same_bits(&gated, &expected.gated), "{backend}: chunked outputs differ from one run");
-        let bank = |values: &[f32], bank: usize| values[bank * geometry.window_bank()..][..geometry.window_bank()].to_vec();
+        assert!(
+            same_bits(&gated, &expected.gated),
+            "{backend}: chunked outputs differ from one run"
+        );
+        let bank = |values: &[f32], bank: usize| {
+            values[bank * geometry.window_bank()..][..geometry.window_bank()].to_vec()
+        };
         assert!(
             same_bits(&bank(&last.window, 5), &bank(&expected.window, 2)),
             "{backend}: the chunked run's window differs from one run's"
@@ -418,7 +492,7 @@ fn tape_versions_equal_runs_that_stopped_there() {
     };
     for device in devices() {
         let backend = device.backend().as_str();
-        let run = |case: &Case| case.native(&device, Element::bf16(), false);
+        let run = |case: &Case| case.execute(&device, Element::bf16(), false);
         for accepted in 0..verify {
             let tentative = Case::new(geometry, verify, vec![slot(verify, 1, 1, 2)], 41);
             let first = run(&tentative);
@@ -427,7 +501,9 @@ fn tape_versions_equal_runs_that_stopped_there() {
             let stopped = Case::new(geometry, verify, vec![slot(verify, 1 + accepted, 1, 2)], 41);
             let reference_first = run(&stopped);
             let expected = run(&stopped.continued(&reference_first, 3, vec![slot(3, 3, 2, 3)], 42));
-            let bank = |values: &[f32]| values[3 * geometry.window_bank()..4 * geometry.window_bank()].to_vec();
+            let bank = |values: &[f32]| {
+                values[3 * geometry.window_bank()..4 * geometry.window_bank()].to_vec()
+            };
             assert!(
                 same_bits(&from_tape.gated, &expected.gated)
                     && same_bits(&bank(&from_tape.window), &bank(&expected.window)),
@@ -438,9 +514,6 @@ fn tape_versions_equal_runs_that_stopped_there() {
     }
 }
 
-/// Trailing power-of-two padded empty slots (`segments = [actual_rows, actual_rows]`,
-/// `previous = -1`, `following = -1`) leave outputs and all banks bit-identical
-/// to an unpadded launch.
 #[test]
 fn padded_empty_slots_match_unpadded_bits() {
     let geometry = Geometry {
@@ -453,20 +526,15 @@ fn padded_empty_slots_match_unpadded_bits() {
     let case = Case::new(geometry, 8, slots, 77);
     for device in devices() {
         let backend = device.backend().as_str();
-        let expected = case.native(&device, Element::f32(), false);
-        let charges = seismic::Charges::tally(&device);
+        let expected = case.execute(&device, Element::f32(), false);
         let mut bound = case.bind(&device, false);
         bound.slots = SlotTensors::padded(&device, &case.slots, case.rows, 4);
-        let gated = kernel(&device, Element::f32())
-            .call(&charges, bound.args(case.slab_banks))
-            .unwrap()
-            .value;
-        let actual = Outcome {
-            gated: read(&gated),
-            window: read(&bound.window),
-        };
+        let actual = case.run(&device, Element::f32(), bound);
         assert!(
-            same_bits(&actual.gated[..6 * geometry.channels], &expected.gated[..6 * geometry.channels]),
+            same_bits(
+                &actual.gated[..6 * geometry.channels],
+                &expected.gated[..6 * geometry.channels]
+            ),
             "{backend}: padded-slot gated output differs"
         );
         assert!(

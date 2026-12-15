@@ -21,11 +21,11 @@
 //! makes 2^128 (F32 inf) and the registry, as OCP MX's E8M0, NaN; no test
 //! takes it.
 
-mod declared;
+use seismic::kernel::{CertifiedTensor, RowRegime};
 
 use magnitude_ggml::Encoding;
-use magnitude_kernels::{embedding_rows, project_rows};
-use seismic::{BackendName, Device, Element, GgufScales, Grid, GridScale, Layout, NativeSpecialization, Tensor};
+use magnitude_kernels::entries::{embedding_rows, project_rows};
+use seismic::{BackendName, Device, Element, GgufScales, Grid, GridScale, Layout, Tensor};
 use seismic_lang::reference_math::conversion::canonical_nan;
 use seismic_lang::registry::bf16_round;
 use seismic_lang::types::DType;
@@ -55,7 +55,10 @@ fn keeps_subnormals(device: &Device) -> bool {
 /// below it some are subnormal, which only a device that keeps subnormals
 /// takes.
 fn exponents(device: &Device, last: u8) -> Vec<u8> {
-    assert!(last <= 254, "scale byte 255 is inf to the reference and NaN to the registry");
+    assert!(
+        last <= 254,
+        "scale byte 255 is inf to the reference and NaN to the registry"
+    );
     let first = if keeps_subnormals(device) { 0 } else { 10 };
     (first..=last).collect()
 }
@@ -74,8 +77,14 @@ impl Scale {
     /// (`gguf_f8_e4m3_f32_128x128`).
     fn grid(self) -> Grid {
         match self {
-            Self::E8m0(_) => Grid { scale: GridScale::E8m0, tile: [1, 32] },
-            Self::F32(_) => Grid { scale: GridScale::F32, tile: [128, 128] },
+            Self::E8m0(_) => Grid {
+                scale: GridScale::E8m0,
+                tile: [1, 32],
+            },
+            Self::F32(_) => Grid {
+                scale: GridScale::F32,
+                tile: [128, 128],
+            },
         }
     }
 
@@ -123,7 +132,11 @@ impl Table {
                 scales.extend(scale.bytes());
             }
         }
-        let source = rows.iter().flat_map(|(_, codes)| *codes).chain(scales).collect();
+        let source = rows
+            .iter()
+            .flat_map(|(_, codes)| *codes)
+            .chain(scales)
+            .collect();
         Self { rows, source }
     }
 
@@ -164,8 +177,12 @@ impl Table {
     fn resident(&self, layout: Layout) -> (Element, Vec<u8>) {
         let grid = self.rows[0].0.grid();
         let source = Element::gguf_packet_source(Encoding::F8E4M3, GgufScales::Grid(grid)).unwrap();
-        let element = source.converted(layout, seismic::OperandRecipe::Rounded).unwrap();
-        let bytes = element.repack_host(source, &self.shape(), &self.source).unwrap();
+        let element = source
+            .converted(layout, seismic::OperandRecipe::Rounded)
+            .unwrap();
+        let bytes = element
+            .repack_host(source, &self.shape(), &self.source)
+            .unwrap();
         let host = element
             .decode_host(&self.shape(), &bytes)
             .unwrap()
@@ -173,7 +190,12 @@ impl Table {
             .map(|value| value as f32)
             .collect::<Vec<_>>();
         let every = vec![true; host.len()];
-        assert_same(&format!("host decode of {} in {layout:?}", element.name()), &host, &self.values(), &every);
+        assert_same(
+            &format!("host decode of {} in {layout:?}", element.name()),
+            &host,
+            &self.values(),
+            &every,
+        );
         (element, bytes)
     }
 }
@@ -205,7 +227,9 @@ fn f32_scales() -> Vec<Scale> {
             _ => mantissa(),
         };
         let sign = if exponent % 2 == 0 { 0 } else { 1 << 31 };
-        scales.push(Scale::F32(f32::from_bits(sign | (((127 + exponent) as u32) << 23) | bits)));
+        scales.push(Scale::F32(f32::from_bits(
+            sign | (((127 + exponent) as u32) << 23) | bits,
+        )));
     }
     scales
 }
@@ -241,21 +265,22 @@ fn assert_same(label: &str, actual: &[f32], expected: &[f32], kept: &[bool]) {
         failures
             .iter()
             .take(4)
-            .map(|i| (*i, format!("{:#010x}", actual[*i].to_bits()), format!("{:#010x}", expected[*i].to_bits())))
+            .map(|i| (
+                *i,
+                format!("{:#010x}", actual[*i].to_bits()),
+                format!("{:#010x}", expected[*i].to_bits())
+            ))
             .collect::<Vec<_>>()
     );
 }
 
 fn i32_tensor(device: &Device, shape: &[u64], values: &[i32]) -> Tensor {
     let charges = seismic::Charges::tally(device);
-    let bytes = values.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>();
+    let bytes = values
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect::<Vec<_>>();
     Tensor::from_host(&charges, Element::i32(), shape, &bytes).unwrap()
-}
-
-fn f32_tensor(device: &Device, shape: &[u64], values: &[f32]) -> Tensor {
-    let charges = seismic::Charges::tally(device);
-    let bytes = values.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>();
-    Tensor::from_host(&charges, Element::f32(), shape, &bytes).unwrap()
 }
 
 fn read_f32(tensor: &Tensor) -> Vec<f32> {
@@ -267,24 +292,16 @@ fn read_f32(tensor: &Tensor) -> Vec<f32> {
         .collect()
 }
 
-/// The default specialization of an entry's native on `device` at
-/// `extents` (each of its statics').
-fn defaults<E: seismic::Entry>(
-    device: &Device,
-    entry: &seismic::BoundEntry<E>,
-    statics: &[String],
-    extents: &[(&str, u64)],
-) -> NativeSpecialization {
-    let fixed = statics.iter().fold(NativeSpecialization::new(), |fixed, name| {
-        let (_, value) = extents
-            .iter()
-            .find(|(extent, _)| extent == name)
-            .unwrap_or_else(|| panic!("static {name} has no extent"));
-        fixed.with_static(name.clone(), *value)
-    });
-    entry.default_specialization(device, &fixed).unwrap().unwrap()
+fn projection(a: Element, w: Element) -> project_rows::Spec {
+    project_rows::Spec {
+        a,
+        w,
+        y: Element::f32(),
+        has_weight_scale: false,
+        has_weight_bound: false,
+        precision: Default::default(),
+    }
 }
-
 /// Every code under every exponent, gathered: each row's F32 values are
 /// the reference's rounded to the gather's BF16 (its F32 result is the A row
 /// widened), bit for bit (inf where 448 2^(e - 127) passes F32's range, NaN
@@ -294,7 +311,10 @@ fn defaults<E: seismic::Entry>(
 #[test]
 fn e4m3_gathers_match_the_reference_at_every_code_and_exponent() {
     for device in seismic_native_tests::every_device() {
-        let scales = exponents(&device, 254).into_iter().map(Scale::E8m0).collect();
+        let scales = exponents(&device, 254)
+            .into_iter()
+            .map(Scale::E8m0)
+            .collect();
         e4m3_gathers_match_the_reference_on(&device, scales);
     }
 }
@@ -318,47 +338,56 @@ fn e4m3_gathers_match_the_reference_on(device: &Device, scales: Vec<Scale>) {
             .map(|(r, scale)| (scale, rotated(&codes, r)))
             .collect(),
     );
-    let expected = table.values().into_iter().map(bf16_round).collect::<Vec<_>>();
+    let expected = table
+        .values()
+        .into_iter()
+        .map(bf16_round)
+        .collect::<Vec<_>>();
     let kept = table.kept(device);
     let rows = table.rows.len();
-    let pairs = (0..rows as i32).flat_map(|row| [row, 0]).collect::<Vec<_>>();
-    let tokens = i32_tensor(device, &[rows as u64, 2], &pairs);
-    let directory = i32_tensor(device, &[0, 1], &[]);
+    let tokens = i32_tensor(
+        device,
+        &[rows as u64],
+        &(0..rows as i32).collect::<Vec<_>>(),
+    );
     let mut layouts = vec![device.backend().resident_layout()];
     if device.backend() == BackendName::Cuda {
         layouts.push(Layout::Rows16);
     }
     for layout in layouts {
         let (element, bytes) = table.resident(layout);
-        let elements = || embedding_rows::Elements {
-            EW: element,
-            A: Element::bf16(),
-        };
-        let statics = embedding_rows::native_implementation(device)
-            .unwrap()
-            .unwrap()
-            .statics
-            .clone();
-        let specialization = defaults(
-            device,
-            &embedding_rows::native_entry_with(elements()),
-            &statics,
-            &[("D", K as u64)],
-        );
-        let out = declared::prepared(device, &embedding_rows::native_entry_with(elements()), &specialization)
-            .unwrap()
-            .call(&charges, embedding_rows::Args {
-                table: &Tensor::from_host(&charges, element, &table.shape(), &bytes).unwrap(),
-                tokens: &tokens,
-                directory: &directory,
-                scale: 1.0,
-                normalize: 0,
-                epsilon: 0.0,
+        let mut embedded = Tensor::zeros(&charges, Element::bf16(), &table.shape()).unwrap();
+        let mut widened = Tensor::zeros(&charges, Element::f32(), &table.shape()).unwrap();
+        device
+            .prepare_kernel::<embedding_rows::Entry>(&embedding_rows::Spec {
+                ew: element,
+                a: Element::bf16(),
+                normalize: false,
+                has_directory: false,
+                precision: Default::default(),
             })
+            .unwrap()
+            .dispatch_with_dims(
+                &embedding_rows::Args {
+                    table: &Tensor::from_host(&charges, element, &table.shape(), &bytes).unwrap(),
+                    tokens: CertifiedTensor::host(&tokens),
+                    directory: None,
+                    scale: 1.0,
+                    eps: 0.0,
+                    embedded: &mut embedded,
+                    widened: &mut widened,
+                },
+                &Default::default(),
+                &[("R", 1), ("F", 1), ("X", rows as u64)],
+            )
             .unwrap();
         assert_same(
-            &format!("{:?} gather of {} from {layout:?}", device.backend(), element.name()),
-            &read_f32(&out.r1),
+            &format!(
+                "{:?} gather of {} from {layout:?}",
+                device.backend(),
+                element.name()
+            ),
+            &read_f32(&widened),
             &expected,
             &kept,
         );
@@ -374,7 +403,10 @@ fn e4m3_gathers_match_the_reference_on(device: &Device, scales: Vec<Scale>) {
 fn e4m3_gemv_products_match_the_reference_at_every_code_and_exponent() {
     for device in seismic_native_tests::every_device() {
         // 448 2^(e - 127) is finite up to e = 245.
-        let scales = exponents(&device, 245).into_iter().map(Scale::E8m0).collect();
+        let scales = exponents(&device, 245)
+            .into_iter()
+            .map(Scale::E8m0)
+            .collect();
         e4m3_gemv_products_match_the_reference_on(&device, scales, Scale::E8m0(127));
     }
 }
@@ -416,42 +448,35 @@ fn e4m3_gemv_products_match_the_reference_on(device: &Device, scales: Vec<Scale>
     let values = table.values();
     let kept = table.kept(device);
     let (element, bytes) = table.resident(device.backend().resident_layout());
-    let weight = Tensor::from_host(&charges, element, &table.shape(), &bytes).unwrap();
+    let weight = Tensor::from_host(&charges, element, &[1, n as u64, K as u64], &bytes).unwrap();
     for act in [Element::bf16(), Element::f16()] {
-        let elements = || project_rows::Elements {
-            A: act,
-            W: element,
-            Y: Element::f32(),
-        };
-        let statics = project_rows::native_implementation(device)
-            .unwrap()
-            .unwrap()
-            .statics
-            .clone();
-        let specialization = defaults(
-            device,
-            &project_rows::native_entry_with(elements()),
-            &statics,
-            &[("G", 1), ("K", K as u64), ("N", n as u64), ("WS", 0), ("WB", 0)],
-        );
-        let kernel =
-            declared::prepared(device, &project_rows::native_entry_with(elements()), &specialization).unwrap();
+        let kernel = device
+            .prepare_kernel_with_regime::<project_rows::Entry>(
+                &projection(act, element),
+                RowRegime::Decode,
+            )
+            .unwrap();
         // 1.0 in BF16 and F16.
-        let one = if act == Element::bf16() { 0x3f80u16 } else { 0x3c00u16 };
+        let one = if act == Element::bf16() {
+            0x3f80u16
+        } else {
+            0x3c00u16
+        };
         let mut actual = Vec::with_capacity(K * n);
         for column in 0..K {
             let source = (0..K)
                 .flat_map(|k| (if k == column { one } else { 0 }).to_le_bytes())
                 .collect::<Vec<_>>();
-            let out = kernel
-                .call(&charges, project_rows::Args {
-                    source: &Tensor::from_host(&charges, act, &[1, K as u64], &source).unwrap(),
+            let mut out = Tensor::zeros(&charges, Element::f32(), &[1, 1, n as u64]).unwrap();
+            kernel
+                .dispatch_in_place(&project_rows::Args {
+                    source: &Tensor::from_host(&charges, act, &[1, 1, K as u64], &source).unwrap(),
                     weight: &weight,
-                    weight_scale: &f32_tensor(device, &[0], &[]),
-                    weight_bound: &f32_tensor(device, &[0], &[]),
+                    weight_scale: None,
+                    weight_bound: None,
+                    out: &mut out,
                 })
-                .unwrap()
-                .value;
+                .unwrap();
             actual.extend(read_f32(&out));
         }
         let expected = (0..K)
@@ -493,7 +518,11 @@ fn e4m3_half_packet_gemm_preserves_full_e8m0_exponent() {
         let exp = i32::from((bits >> 10) & 0x1f);
         let mant = f32::from(bits & 0x3ff);
         if exp == 31 {
-            if mant == 0.0 { sign * f32::INFINITY } else { f32::NAN }
+            if mant == 0.0 {
+                sign * f32::INFINITY
+            } else {
+                f32::NAN
+            }
         } else if exp == 0 {
             sign * mant * 2f32.powi(-24)
         } else {
@@ -543,57 +572,45 @@ fn e4m3_half_packet_gemm_preserves_full_e8m0_exponent() {
         }
         let charges = seismic::Charges::tally(&device);
         let (element, bytes) = table.resident(device.backend().resident_layout());
-        let weight = Tensor::from_host(&charges, element, &table.shape(), &bytes).unwrap();
-        let entries = || project_rows::Elements {
-            A: Element::f16(),
-            W: element,
-            Y: Element::f32(),
-        };
-        let entry = project_rows::native_entry_with(entries());
-        let statics = project_rows::native_implementation(&device)
-            .unwrap()
-            .unwrap()
-            .statics
-            .clone();
-
-        // M=17 with TALL=0, SMALL=0 tests gemm_accumulate -> gemm_store_b -> HalfPacket::values_half4.
-        // M=65 with TALL=1 on Metal 3 also tests gemm_tall_stage_item -> HalfPacket::values_half4.
-        let mut modes: Vec<(usize, u64)> = vec![(17, 0)];
-        let tall_spec = defaults(&device, &entry, &statics, &[("G", 1), ("K", K as u64), ("N", n as u64), ("WS", 0), ("WB", 0)])
-            .with_param("TALL", 1);
-        if entry.prepare(&device, &tall_spec).is_ok() {
-            modes.push((65, 1));
-        }
-
-        for (m, tall) in modes {
-            let spec = defaults(&device, &entry, &statics, &[("G", 1), ("K", K as u64), ("N", n as u64), ("WS", 0), ("WB", 0)])
-                .with_param("TALL", tall)
-                .with_param("SMALL", 0)
-                .with_param("INT8", 0)
-                .with_param("PACK", 0);
-            let kernel = declared::prepared(&device, &entry, &spec).unwrap();
+        let weight =
+            Tensor::from_host(&charges, element, &[1, n as u64, K as u64], &bytes).unwrap();
+        let kernel = device
+            .prepare_kernel_with_regime::<project_rows::Entry>(
+                &projection(Element::f16(), element),
+                RowRegime::Prefill,
+            )
+            .unwrap();
+        for m in [17usize, 65] {
             let one_f16 = 0x3c00u16;
             let mut source_bytes = vec![0u8; m * K * 2];
             for r in 0..cases.len() {
                 let off = (r * K + r) * 2;
                 source_bytes[off..off + 2].copy_from_slice(&one_f16.to_le_bytes());
             }
-            let out = kernel
-                .call(&charges, project_rows::Args {
-                    source: &Tensor::from_host(&charges, Element::f16(), &[m as u64, K as u64], &source_bytes).unwrap(),
+            let mut out =
+                Tensor::zeros(&charges, Element::f32(), &[m as u64, 1, n as u64]).unwrap();
+            kernel
+                .dispatch_in_place(&project_rows::Args {
+                    source: &Tensor::from_host(
+                        &charges,
+                        Element::f16(),
+                        &[m as u64, 1, K as u64],
+                        &source_bytes,
+                    )
+                    .unwrap(),
                     weight: &weight,
-                    weight_scale: &f32_tensor(&device, &[0], &[]),
-                    weight_bound: &f32_tensor(&device, &[0], &[]),
+                    weight_scale: None,
+                    weight_bound: None,
+                    out: &mut out,
                 })
-                .unwrap()
-                .value;
+                .unwrap();
             let actual = read_f32(&out);
             for (idx, &(_, _, expected)) in cases.iter().enumerate() {
                 let got = actual[idx * n + idx];
                 assert_eq!(
                     got.to_bits(),
                     expected.to_bits(),
-                    "Metal TALL={tall} M={m} case {idx} (scale={}, code=0x{:02x}): got {got} ({:#010x}), expected {expected} ({:#010x})",
+                    "Metal M={m} case {idx} (scale={}, code=0x{:02x}): got {got} ({:#010x}), expected {expected} ({:#010x})",
                     cases[idx].0,
                     cases[idx].1,
                     got.to_bits(),

@@ -3,75 +3,33 @@
 //! interpreter), and certified selections against the full planes readout.
 //! Tests return early when no device of either backend is available.
 
-mod common;
-mod declared;
+#[path = "common/evaluate.rs"]
+mod evaluate;
 mod random;
-
 use random::Rng;
 
-use magnitude_kernels::constants::VERIFY_ROWS;
-use magnitude_kernels::{
-    readout_exact_rows, readout_planes_rows, readout_refine_rows, readout_top_rows,
+use magnitude_kernels::entries::{
+    readout_exact_rows, readout_planes_rows, readout_project_rows, readout_refine_rows,
+    readout_top_rows,
 };
-use seismic::{BackendName, Device, Element, NativeSpecialization, Tensor};
+use seismic::{
+    kernel::{CertifiedTensor, DispatchError, F32Bits, RowRegime},
+    BackendName, Device, Element, Tensor,
+};
 use seismic_lang::{
-    checked::CheckedModule,
-    entry::ElementBindings,
-    failure::SourceTermination,
-    interp::{Arg, Interpreter, OracleOutcome, OutcomeValue, TensorData},
-    reference_math::ReferenceScalar,
-    registry::{self, bf16_round, f16_bits},
+    registry::{bf16_round, f16_bits},
     types::DType,
 };
+const PROGRESSIVE_ROW_LIMIT: usize = 8;
 
 const EPSILON: f32 = 1e-6;
 
 /// The device under test: the first available of Metal and CUDA, or the
 /// backend `SEISMIC_TEST_BACKEND` selects (`seismic_native_tests::devices`).
 fn device() -> Option<Device> {
-    seismic_native_tests::devices(&[BackendName::Metal, BackendName::Cuda]).into_iter().next()
-}
-
-/// A top level's or full pass's specialization with the scan parameters.
-/// CUDA: the `planes` form's, after the stage launch. Metal: the GEMV's tile
-/// mapping (entry-wide, every GEMV row count's), and on the full pass, whose
-/// rows past VERIFY_ROWS the batched GEMV and the GEMM serve, theirs (the top
-/// level serves only GEMV rows).
-fn scan_spec<E: seismic::Entry>(
-    device: &Device,
-    head: &Head,
-    planes: bool,
-    scan: u64,
-    rows: u64,
-) -> NativeSpecialization {
-    let spec = formed_statics(head);
-    if device.backend() != BackendName::Metal {
-        spec.with_launch_param(1, width_param(device), scan)
-            .with_launch_param(1, "ROWS", rows)
-    } else {
-        let spec = spec
-            .with_param(width_param(device), scan)
-            .with_param("ROWS", rows)
-            .with_param("LANES", 32);
-        if planes {
-            let (batch, gemm) = (common::metal_launch::<E>("batch"), common::metal_launch::<E>("gemm"));
-            spec.with_launch_param(batch, "BATCH_SIMDGROUPS", scan)
-                .with_launch_param(batch, "BATCH_ROWS", rows.min(2))
-                .with_launch_param(gemm, "TILE_M", 64)
-                .with_launch_param(gemm, "TILE_N", 64)
-        } else {
-            spec
-        }
-    }
-}
-
-/// The threadgroup-size parameter of the scan and gather launches.
-fn width_param(device: &Device) -> &'static str {
-    if device.backend() == BackendName::Metal {
-        "SIMDGROUPS"
-    } else {
-        "WARPS"
-    }
+    seismic_native_tests::devices(&[BackendName::Metal, BackendName::Cuda])
+        .into_iter()
+        .next()
 }
 
 fn f16_value(bits: u16) -> f32 {
@@ -219,6 +177,19 @@ impl Selection {
             constrained: (0..o).map(|row| i32::from(row == 2)).collect(),
         }
     }
+    fn mask_words(&self, v: usize) -> Vec<u32> {
+        let mut words = self.mask.clone();
+        for (mask, &flag) in words
+            .chunks_exact_mut(v.div_ceil(32))
+            .zip(&self.constrained)
+        {
+            if flag == 0 {
+                mask.fill(u32::MAX);
+            }
+        }
+        words
+    }
+
     fn competes(&self, row: usize, token: usize, v: usize) -> bool {
         self.constrained[row] == 0
             || (self.mask[row * v.div_ceil(32) + token / 32] >> (token % 32)) & 1 != 0
@@ -277,7 +248,6 @@ struct Tensors {
     draws: Tensor,
     temperature: Tensor,
     mask: Tensor,
-    constrained: Tensor,
 }
 
 fn tensor(device: &Device, element: Element, shape: &[usize], bytes: Vec<u8>) -> Tensor {
@@ -323,7 +293,7 @@ struct Case {
     m: usize,
     hidden: Vec<f32>,
     norm: Vec<f32>,
-    out_rows: Vec<i32>,
+    out_rows: Vec<u32>,
     selection: Selection,
 }
 
@@ -349,7 +319,7 @@ impl Case {
             m,
             hidden,
             norm: (0..d).map(|_| rng.uniform(0.75, 1.25)).collect(),
-            out_rows: (0..o).map(|i| ((i * 2 + 1) % m) as i32).collect(),
+            out_rows: (0..o).map(|i| ((i * 2 + 1) % m) as u32).collect(),
             selection: Selection::new(o, head.v, rng),
         }
     }
@@ -383,7 +353,7 @@ impl Case {
             radius: tensor(device, Element::f32(), &[v, 2], f32s(&head.radius)),
             out_rows: tensor(
                 device,
-                Element::i32(),
+                Element::u32(),
                 &[o],
                 self.out_rows.iter().flat_map(|r| r.to_le_bytes()).collect(),
             ),
@@ -393,24 +363,11 @@ impl Case {
                 device,
                 Element::u32(),
                 &[o, v.div_ceil(32)],
-                words(&selection.mask),
-            ),
-            constrained: tensor(
-                device,
-                Element::i32(),
-                &[o],
-                selection
-                    .constrained
-                    .iter()
-                    .flat_map(|c| c.to_le_bytes())
-                    .collect(),
+                words(&selection.mask_words(v)),
             ),
         }
     }
 }
-
-/// The natives' launch parameters: (scan width, scan rows, gather width).
-type Params = (u64, u64, u64);
 
 struct Levels {
     coarse: Vec<f32>,
@@ -423,145 +380,200 @@ struct Levels {
     planes: Vec<f32>,
 }
 
-fn statics(head: &Head) -> NativeSpecialization {
-    NativeSpecialization::new()
-        .with_static("V", head.v as u64)
-        .with_static("D", head.d as u64)
-        .with_static("P", (head.bits / 2 - 1) as u64)
+struct Readout<'a> {
+    device: &'a Device,
+    t: &'a Tensors,
+    regime: RowRegime,
+    cap: Option<F32Bits>,
 }
-
-/// The statics of the entries that form their input (top, planes): one
-/// part normalized at the row width.
-fn formed_statics(head: &Head) -> NativeSpecialization {
-    statics(head)
-        .with_static("PT", 1)
-        .with_static("NM", head.d as u64)
+fn cap(value: f32) -> Option<F32Bits> {
+    (value > 0.0).then(|| F32Bits::from_f32(value))
 }
-
-/// Every level natively, each from the previous native level.
-fn run(device: &Device, head: &Head, t: &Tensors, params: Params) -> Levels {
-    run_with_softcap(device, head, t, params, 0.0)
+fn top_spec(softcap: Option<F32Bits>) -> readout_top_rows::Spec {
+    readout_top_rows::Spec {
+        a: Element::bf16(),
+        nw: Element::bf16(),
+        softcap,
+        has_norm: true,
+        has_mask: true,
+        precision: Default::default(),
+    }
 }
-
-fn run_with_softcap(
-    device: &Device,
-    head: &Head,
-    t: &Tensors,
-    (scan, rows, gather): Params,
-    softcap: f32,
-) -> Levels {
-    let charges = seismic::Charges::tally(device);
-    let width = width_param(device);
-    let top = declared::prepared(
-        device,
-        &readout_top_rows::native_entry_with(readout_top_rows::Elements {
-            NW: Element::bf16(),
-            A: Element::bf16(),
-        }),
-        &scan_spec::<readout_top_rows::Entry>(device, head, false, scan, rows),
-    )
-    .unwrap()
-    .call(&charges, readout_top_rows::Args {
+fn refine_spec(softcap: Option<F32Bits>) -> readout_refine_rows::Spec {
+    readout_refine_rows::Spec {
+        a: Element::bf16(),
         softcap,
-        hidden: &t.hidden,
-        norm: &t.norm,
-        top: &t.top,
-        bit3: &t.bit3,
-        rest: &t.rest,
-        scales: &t.scales,
-        radius: &t.radius,
-        out_rows: &t.out_rows,
-        draws: &t.draws,
-        temperature: &t.temperature,
-        mask: &t.mask,
-        constrained: &t.constrained,
-        epsilon: EPSILON,
-    })
-    .unwrap();
-    let refine = declared::prepared(
-        device,
-        &readout_refine_rows::native_entry_with(readout_refine_rows::Elements { A: Element::bf16() }),
-        &statics(head).with_launch_param(0, width, gather),
-    )
-    .unwrap()
-    .call(&charges, readout_refine_rows::Args {
+        has_mask: true,
+        precision: Default::default(),
+    }
+}
+fn exact_spec(softcap: Option<F32Bits>) -> readout_exact_rows::Spec {
+    readout_exact_rows::Spec {
+        a: Element::bf16(),
         softcap,
-        features: &top.r2,
-        top: &t.top,
-        bit3: &t.bit3,
-        rest: &t.rest,
-        scales: &t.scales,
-        radius: &t.radius,
-        coarse: &top.r0,
-        floor: &top.r1,
-        length: &top.r3,
-        draws: &t.draws,
-        temperature: &t.temperature,
-        mask: &t.mask,
-        constrained: &t.constrained,
-    })
-    .unwrap();
-    let exact = declared::prepared(
-        device,
-        &readout_exact_rows::native_entry_with(readout_exact_rows::Elements { A: Element::bf16() }),
-        &statics(head).with_launch_param(0, width, gather),
-    )
-    .unwrap()
-    .call(&charges, readout_exact_rows::Args {
+        has_mask: true,
+        precision: Default::default(),
+    }
+}
+fn planes_spec(softcap: Option<F32Bits>) -> readout_planes_rows::Spec {
+    readout_planes_rows::Spec {
+        a: Element::bf16(),
+        nw: Element::bf16(),
         softcap,
-        features: &top.r2,
-        top: &t.top,
-        bit3: &t.bit3,
-        rest: &t.rest,
-        scales: &t.scales,
-        radius: &t.radius,
-        fine: &refine.r0,
-        floor: &refine.r1,
-        length: &top.r3,
-        draws: &t.draws,
-        temperature: &t.temperature,
-        mask: &t.mask,
-        constrained: &t.constrained,
-    })
-    .unwrap()
-    .value;
-    let planes = declared::prepared(
-        device,
-        &readout_planes_rows::native_entry_with(readout_planes_rows::Elements {
-            NW: Element::bf16(),
-            A: Element::bf16(),
-        }),
-        &scan_spec::<readout_planes_rows::Entry>(device, head, true, scan, rows),
-    )
-    .unwrap()
-    .call(&charges, readout_planes_rows::Args {
-        softcap,
-        hidden: &t.hidden,
-        norm: &t.norm,
-        top: &t.top,
-        bit3: &t.bit3,
-        rest: &t.rest,
-        scales: &t.scales,
-        out_rows: &t.out_rows,
-        epsilon: EPSILON,
-    })
-    .unwrap()
-    .value;
-    Levels {
-        coarse: read_f32(&top.r0),
-        threshold4: read_f32(&top.r1),
-        features: top.r2,
-        length: top.r3,
-        fine: read_f32(&refine.r0),
-        threshold5: read_f32(&refine.r1),
-        exact: read_f32(&exact),
-        planes: read_f32(&planes),
+        has_norm: true,
+        precision: Default::default(),
     }
 }
 
-/// A certified selection keeps every row its exact level can select, with the
-/// full planes readout's logits bit for bit, so it selects what the full
-/// readout selects; on peaked rows it keeps few rows.
+impl Readout<'_> {
+    fn zeros(&self, element: Element, shape: &[u64]) -> Tensor {
+        Tensor::zeros(&seismic::Charges::tally(self.device), element, shape).unwrap()
+    }
+    fn dims(&self) -> [(&'static str, u64); 1] {
+        [("P", self.t.rest.extents()[2])]
+    }
+    fn planes(&self, rows: &Tensor) -> Vec<f32> {
+        let t = self.t;
+        let mut logits = self.zeros(Element::f32(), &[rows.extents()[0], t.top.extents()[0]]);
+        self.device
+            .prepare_kernel_with_regime::<readout_planes_rows::Entry>(
+                &planes_spec(self.cap),
+                self.regime,
+            )
+            .unwrap()
+            .dispatch_with_dims(
+                &readout_planes_rows::Args {
+                    hidden: &t.hidden,
+                    norm: Some(&t.norm),
+                    top: &t.top,
+                    bit3: &t.bit3,
+                    rest: &t.rest,
+                    scales: &t.scales,
+                    out_rows: CertifiedTensor::host(rows),
+                    eps: EPSILON,
+                    logits: &mut logits,
+                },
+                &Default::default(),
+                &self.dims(),
+            )
+            .unwrap();
+        read_f32(&logits)
+    }
+    fn refine(
+        &self,
+        features: &Tensor,
+        length: &Tensor,
+        coarse: &Tensor,
+        floor: &Tensor,
+    ) -> (Tensor, Tensor) {
+        let t = self.t;
+        let mut finer = self.zeros(Element::f32(), coarse.extents());
+        let mut threshold = self.zeros(Element::f32(), floor.extents());
+        self.device
+            .prepare_kernel_with_regime::<readout_refine_rows::Entry>(
+                &refine_spec(self.cap),
+                self.regime,
+            )
+            .unwrap()
+            .dispatch_with_dims(
+                &readout_refine_rows::Args {
+                    features,
+                    top: &t.top,
+                    bit3: &t.bit3,
+                    scales: &t.scales,
+                    radius: &t.radius,
+                    coarse,
+                    floor,
+                    length,
+                    draws: &t.draws,
+                    temperature: &t.temperature,
+                    mask: Some(&t.mask),
+                    finer: &mut finer,
+                    threshold: &mut threshold,
+                },
+                &Default::default(),
+                &self.dims(),
+            )
+            .unwrap();
+        (finer, threshold)
+    }
+    fn exact(&self, features: &Tensor, length: &Tensor, fine: &Tensor, floor: &Tensor) -> Tensor {
+        let t = self.t;
+        let mut logits = self.zeros(Element::f32(), fine.extents());
+        self.device
+            .prepare_kernel_with_regime::<readout_exact_rows::Entry>(
+                &exact_spec(self.cap),
+                self.regime,
+            )
+            .unwrap()
+            .dispatch_with_dims(
+                &readout_exact_rows::Args {
+                    features,
+                    top: &t.top,
+                    bit3: &t.bit3,
+                    rest: &t.rest,
+                    scales: &t.scales,
+                    radius: &t.radius,
+                    fine,
+                    floor,
+                    length,
+                    draws: &t.draws,
+                    temperature: &t.temperature,
+                    mask: Some(&t.mask),
+                    logits: &mut logits,
+                },
+                &Default::default(),
+                &self.dims(),
+            )
+            .unwrap();
+        logits
+    }
+    fn run(&self) -> Levels {
+        let t = self.t;
+        let o = t.out_rows.extents()[0];
+        let mut coarse = self.zeros(Element::f32(), &[o, t.top.extents()[0]]);
+        let mut threshold4 = self.zeros(Element::f32(), &[o]);
+        let mut features = self.zeros(Element::bf16(), &[o, t.hidden.extents()[2]]);
+        let mut length = self.zeros(Element::f32(), &[o]);
+        self.device
+            .prepare_kernel_with_regime::<readout_top_rows::Entry>(&top_spec(self.cap), self.regime)
+            .unwrap()
+            .dispatch_with_dims(
+                &readout_top_rows::Args {
+                    hidden: &t.hidden,
+                    norm: Some(&t.norm),
+                    top: &t.top,
+                    scales: &t.scales,
+                    radius: &t.radius,
+                    out_rows: CertifiedTensor::host(&t.out_rows),
+                    draws: &t.draws,
+                    temperature: &t.temperature,
+                    mask: Some(&t.mask),
+                    eps: EPSILON,
+                    logits: &mut coarse,
+                    threshold: &mut threshold4,
+                    features: &mut features,
+                    length: &mut length,
+                },
+                &Default::default(),
+                &self.dims(),
+            )
+            .unwrap();
+        let (fine, threshold5) = self.refine(&features, &length, &coarse, &threshold4);
+        let exact = self.exact(&features, &length, &fine, &threshold5);
+        Levels {
+            coarse: read_f32(&coarse),
+            threshold4: read_f32(&threshold4),
+            features,
+            length,
+            fine: read_f32(&fine),
+            threshold5: read_f32(&threshold5),
+            exact: read_f32(&exact),
+            planes: self.planes(&t.out_rows),
+        }
+    }
+}
+
 #[test]
 fn progressive_selection_selects_what_the_full_readout_selects() {
     let Some(device) = device() else { return };
@@ -571,9 +583,15 @@ fn progressive_selection_selects_what_the_full_readout_selects() {
         for o in [1usize, 2, 3, 4, 5, 8] {
             let case = Case::new(o, &head, peaked, &mut rng);
             let t = case.tensors(&device, &head);
-            for params in [(8u64, 2u64, 8u64), (4, 1, 4), (8, 4, 4)] {
-                let context = format!("peaked {peaked} O {o} params {params:?}");
-                let levels = run(&device, &head, &t, params);
+            for regime in [evaluate::row_regime(o), RowRegime::General] {
+                let context = format!("peaked {peaked} O {o} {regime:?}");
+                let levels = Readout {
+                    device: &device,
+                    t: &t,
+                    regime,
+                    cap: None,
+                }
+                .run();
                 let (v, d) = (head.v, head.d);
                 let x = read_bf16(&levels.features);
                 let length = read_f32(&levels.length);
@@ -677,7 +695,13 @@ fn progressive_softcap_preserves_full_selection_and_saturated_ties() {
             let case = Case::new(rows, &head, false, &mut rng);
             let t = case.tensors(&device, &head);
             for cap in [0.0, 0.001, 0.1, 30.0] {
-                let levels = run_with_softcap(&device, &head, &t, (8, 2, 8), cap);
+                let levels = Readout {
+                    device: &device,
+                    t: &t,
+                    regime: evaluate::row_regime(rows),
+                    cap: self::cap(cap),
+                }
+                .run();
                 for (token, (&selected, &full)) in
                     levels.exact.iter().zip(&levels.planes).enumerate()
                 {
@@ -713,42 +737,24 @@ fn progressive_softcap_preserves_full_selection_and_saturated_ties() {
     }
 }
 
-/// The full planes readout projects every row class, in blocks of `VERIFY_ROWS` rows:
+/// The full planes readout projects every row class, in blocks of `PROGRESSIVE_ROW_LIMIT` rows:
 /// each row's logits are its features' exact dot products with the head.
 #[test]
 fn planes_readout_projects_every_row_class() {
     let Some(device) = device() else { return };
-    let charges = seismic::Charges::tally(&device);
     let head = Head::new(301, 1088, 43);
     let mut rng = Rng(11);
-    for o in [VERIFY_ROWS as usize + 1, 16, 21] {
+    for o in [PROGRESSIVE_ROW_LIMIT + 1, 16, 21] {
         let case = Case::new(o, &head, false, &mut rng);
         let t = case.tensors(&device, &head);
         let (v, d) = (head.v, head.d);
-        let planes = read_f32(
-            &declared::prepared(
-                &device,
-                &readout_planes_rows::native_entry_with(readout_planes_rows::Elements {
-                    NW: Element::bf16(),
-                    A: Element::bf16(),
-                }),
-                &scan_spec::<readout_planes_rows::Entry>(&device, &head, true, 4, 2),
-            )
-            .unwrap()
-            .call(&charges, readout_planes_rows::Args {
-                softcap: 0.0,
-                hidden: &t.hidden,
-                norm: &t.norm,
-                top: &t.top,
-                bit3: &t.bit3,
-                rest: &t.rest,
-                scales: &t.scales,
-                out_rows: &t.out_rows,
-                epsilon: EPSILON,
-            })
-            .unwrap()
-            .value,
-        );
+        let planes = Readout {
+            device: &device,
+            t: &t,
+            regime: evaluate::row_regime(o),
+            cap: None,
+        }
+        .planes(&t.out_rows);
         for row in 0..o {
             let source = case.out_rows[row] as usize;
             let hidden = &case.hidden[source * d..(source + 1) * d];
@@ -781,60 +787,41 @@ fn planes_readout_projects_every_row_class() {
     }
 }
 
-/// Metal's batched full pass (above `VERIFY_ROWS` rows) decodes each code
-/// once for every row, where the scalar GEMV (up to `VERIFY_ROWS`) decodes it
-/// once a row; both project the same exact view. A row in a batched call (9
-/// and 16 rows), on flat and peaked rows, selects what the same row selects
-/// in the scalar call of the first `VERIFY_ROWS` rows, and each logit stays
-/// within F32 rounding of the scalar one (relative to the terms' magnitude).
+/// The same prefix of rows must select the same tokens in a batched full
+/// projection and a short verification call, within F32 rounding.
 #[test]
 fn planes_batched_full_pass_selects_what_the_scalar_pass_selects() {
     let Some(device) = device() else { return };
-    let charges = seismic::Charges::tally(&device);
     if device.backend() != BackendName::Metal {
         return;
     }
     let head = Head::new(3001, 2048, 47);
     let (v, d) = (head.v, head.d);
     let mut rng = Rng(13);
-    let scalar_rows = VERIFY_ROWS as usize;
+    let scalar_rows = PROGRESSIVE_ROW_LIMIT;
     let project = |t: &Tensors, out_rows: &Tensor| {
-        read_f32(
-            &declared::prepared(
-                &device,
-                &readout_planes_rows::native_entry_with(readout_planes_rows::Elements {
-                    NW: Element::bf16(),
-                    A: Element::bf16(),
-                }),
-                &scan_spec::<readout_planes_rows::Entry>(&device, &head, true, 8, 2),
-            )
-            .unwrap()
-            .call(&charges, readout_planes_rows::Args {
-                softcap: 0.0,
-                hidden: &t.hidden,
-                norm: &t.norm,
-                top: &t.top,
-                bit3: &t.bit3,
-                rest: &t.rest,
-                scales: &t.scales,
-                out_rows,
-                epsilon: EPSILON,
-            })
-            .unwrap()
-            .value,
-        )
+        let regime = evaluate::row_regime(out_rows.extents()[0] as usize);
+        Readout {
+            device: &device,
+            t,
+            regime,
+            cap: None,
+        }
+        .planes(out_rows)
     };
     for peaked in [false, true] {
-        for o in [VERIFY_ROWS as usize + 1, 16] {
+        for o in [PROGRESSIVE_ROW_LIMIT + 1, 16, 17] {
             let case = Case::new(o, &head, peaked, &mut rng);
             let t = case.tensors(&device, &head);
-            // The scalar GEMV serves the first `VERIFY_ROWS` rows, the
-            // batched pass all `o`.
+            // Feed the same leading rows to both calls.
             let first = tensor(
                 &device,
-                Element::i32(),
+                Element::u32(),
                 &[scalar_rows],
-                case.out_rows[..scalar_rows].iter().flat_map(|r| r.to_le_bytes()).collect(),
+                case.out_rows[..scalar_rows]
+                    .iter()
+                    .flat_map(|r| r.to_le_bytes())
+                    .collect(),
             );
             let (scalar, batched) = (project(&t, &first), project(&t, &t.out_rows));
             for row in 0..scalar_rows {
@@ -877,58 +864,6 @@ fn planes_batched_full_pass_selects_what_the_scalar_pass_selects() {
 // ---------------------------------------------------------------------------
 // Portable bodies.
 
-enum Input {
-    Data(TensorData),
-    F32(f32),
-}
-
-fn dense(dtype: DType, shape: &[usize], values: impl Iterator<Item = f64>) -> Input {
-    Input::Data(TensorData::dense(dtype, shape.to_vec(), values.collect()))
-}
-
-fn interpret(
-    module: &CheckedModule,
-    name: &str,
-    bindings: &[&str],
-    inputs: Vec<Input>,
-) -> OracleOutcome {
-    let elements = bindings
-        .iter()
-        .fold(ElementBindings::new(), |elements, name| {
-            elements.bind(name, registry::dense(DType::BF16))
-        });
-    let logical = module
-        .entry(module.entry_named(name).unwrap(), &elements)
-        .unwrap();
-    let mut interpreter = Interpreter::new(&logical);
-    let arguments = inputs
-        .into_iter()
-        .map(|input| match input {
-            Input::Data(data) => Arg::Tensor(interpreter.add_tensor(data)),
-            Input::F32(value) => Arg::Scalar(ReferenceScalar::F32(value.to_bits())),
-        })
-        .collect::<Vec<_>>();
-    let outcome = interpreter
-        .run(&arguments)
-        .unwrap_or_else(|error| panic!("{name}: {error}"));
-    if let SourceTermination::Failed(failure) = outcome.termination() {
-        panic!("{name} failed: {failure}");
-    }
-    outcome
-}
-
-fn result(outcome: &OracleOutcome, index: usize) -> Vec<f32> {
-    let result = outcome.results().nth(index).unwrap();
-    let OutcomeValue::Tensor(tensor) = result.value() else {
-        panic!("tensor result")
-    };
-    (0..tensor.element_count())
-        .map(|i| tensor.read(i).unwrap() as f32)
-        .collect()
-}
-
-/// Native values agree with portable ones: equal non-finite values, finite
-/// values within `tolerance` relative to `scale`.
 fn assert_close(label: &str, native: &[f32], portable: &[f32], scale: f32) {
     assert_eq!(native.len(), portable.len(), "{label}: lengths");
     for (i, (a, b)) in native.iter().zip(portable).enumerate() {
@@ -941,6 +876,7 @@ fn assert_close(label: &str, native: &[f32], portable: &[f32], scale: f32) {
 /// Native survivors cover the portable ones (the natives' margin keeps extra
 /// rows near a threshold, never fewer), with agreeing logits where both keep.
 fn assert_covers(label: &str, native: &[f32], portable: &[f32], scale: f32) {
+    assert_eq!(native.len(), portable.len(), "{label}: lengths");
     for (i, (a, b)) in native.iter().zip(portable).enumerate() {
         if b.is_finite() {
             assert!(
@@ -954,8 +890,8 @@ fn assert_covers(label: &str, native: &[f32], portable: &[f32], scale: f32) {
 #[test]
 fn progressive_portable_bodies_match_the_natives() {
     let Some(device) = device() else { return };
-    let charges = seismic::Charges::tally(&device);
-    let module = crate::common::kernels();
+    use evaluate::{activation, f32_arg, floats, portable, read_floats, zeros};
+    use seismic_loop_ir::{InterpArg, InterpTensor};
     let softcap = 30.0;
     // A vocabulary that is no multiple of 32 or of the scan's rows, and a
     // width with a partial 1,024-column chunk.
@@ -970,127 +906,106 @@ fn progressive_portable_bodies_match_the_natives() {
         let case = Case::new(3, &head, false, &mut rng);
         let (o, m, groups) = (case.o, case.m, d / 32);
         let selection = &case.selection;
-        let words = |values: &[u32]| values.iter().map(|w| f64::from(*w)).collect::<Vec<_>>();
-        let planes = || {
-            vec![
-                dense(
-                    DType::U32,
-                    &[v, groups, head.bits / 2],
-                    words(&head.top).into_iter(),
-                ),
-                dense(DType::U32, &[v, groups], words(&head.bit3).into_iter()),
-                dense(
-                    DType::U32,
-                    &[v, groups, head.bits / 2 - 1],
-                    words(&head.rest).into_iter(),
-                ),
-                dense(
-                    DType::F16,
-                    &[v, groups],
-                    head.scales.iter().map(|s| f64::from(f16_value(*s))),
-                ),
-                dense(
-                    DType::F32,
-                    &[v, 2],
-                    head.radius.iter().map(|r| f64::from(*r)),
-                ),
-            ]
+        let p = bits / 2 - 1;
+        let dims = [("O", o), ("V", v), ("D", d), ("P", p), ("M", m), ("PT", 1)];
+        let words = |shape: &[usize], v: &[u32]| {
+            InterpArg::Tensor(InterpTensor::from_u32(shape.to_vec(), v))
         };
-        let selecting = || {
-            vec![
-                dense(DType::U32, &[o, 6], words(&selection.draws).into_iter()),
-                dense(
-                    DType::F32,
-                    &[o],
-                    selection.temperature.iter().map(|t| f64::from(*t)),
-                ),
-                dense(
-                    DType::U32,
-                    &[o, v.div_ceil(32)],
-                    words(&selection.mask).into_iter(),
-                ),
-                dense(
-                    DType::I32,
-                    &[o],
-                    selection.constrained.iter().map(|c| f64::from(*c)),
-                ),
-            ]
-        };
-        let rows = || {
+        let zeros_f32 = |shape: &[usize]| zeros(DType::F32, shape.to_vec());
+        let mut inputs = vec![
+            ("hidden", floats([m, 1, d], &case.hidden)),
+            ("norm", activation(Element::bf16(), [d], &case.norm)),
+            ("out_rows", words(&[o], &case.out_rows)),
+            ("eps", f32_arg(EPSILON)),
+            ("top", words(&[v, groups, p + 1], &head.top)),
+            ("bit3", words(&[v, groups], &head.bit3)),
+            ("rest", words(&[v, groups, p], &head.rest)),
             (
-                dense(
-                    DType::F32,
-                    &[m, 1, d],
-                    case.hidden.iter().map(|x| f64::from(*x)),
+                "scales",
+                activation(
+                    Element::f16(),
+                    [v, groups],
+                    &head
+                        .scales
+                        .iter()
+                        .map(|&bits| f16_value(bits))
+                        .collect::<Vec<_>>(),
                 ),
-                dense(
-                    DType::BF16,
-                    &[d],
-                    case.norm.iter().map(|x| f64::from(bf16_round(*x))),
-                ),
-                dense(
-                    DType::I32,
-                    &[o],
-                    case.out_rows.iter().map(|r| f64::from(*r)),
-                ),
-            )
-        };
-        let (hidden, norm, out_rows) = rows();
-        let mut inputs = vec![hidden, norm];
-        inputs.extend(planes());
-        inputs.push(out_rows);
-        inputs.extend(selecting());
-        inputs.push(Input::F32(EPSILON));
-        inputs.push(Input::F32(softcap));
-        let top = interpret(&module, "readout_top_rows", &["NW", "A"], inputs);
-        let (coarse, threshold4, features, length) = (
-            result(&top, 0),
-            result(&top, 1),
-            result(&top, 2),
-            result(&top, 3),
+            ),
+            ("radius", floats([v, 2], &head.radius)),
+            ("draws", words(&[o, 6], &selection.draws)),
+            ("temperature", floats([o], &selection.temperature)),
+            (
+                "mask",
+                words(&[o, v.div_ceil(32)], &selection.mask_words(v)),
+            ),
+            ("logits", zeros_f32(&[o, v])),
+            ("threshold", zeros_f32(&[o])),
+            ("features", zeros(DType::BF16, [o, d])),
+            ("length", zeros_f32(&[o])),
+        ];
+        let top = portable::<readout_top_rows::Entry>(
+            &top_spec(cap(softcap)),
+            &dims,
+            inputs.clone(),
+            &["logits", "threshold", "features", "length"],
         );
-        let level = |name: &str, previous: &[f32], floor: &[f32]| {
-            let mut inputs = vec![dense(
-                DType::BF16,
-                &[o, d],
-                features.iter().map(|x| f64::from(*x)),
-            )];
-            inputs.extend(planes());
-            inputs.push(dense(
-                DType::F32,
-                &[o, v],
-                previous.iter().map(|x| f64::from(*x)),
-            ));
-            inputs.push(dense(DType::F32, &[o], floor.iter().map(|x| f64::from(*x))));
-            inputs.push(dense(
-                DType::F32,
-                &[o],
-                length.iter().map(|x| f64::from(*x)),
-            ));
-            inputs.extend(selecting());
-            inputs.push(Input::F32(softcap));
-            interpret(&module, name, &["A"], inputs)
-        };
-        let refine = level("readout_refine_rows", &coarse, &threshold4);
-        let (fine, threshold5) = (result(&refine, 0), result(&refine, 1));
-        let exact = result(&level("readout_exact_rows", &fine, &threshold5), 0);
-        let (hidden, norm, out_rows) = rows();
-        let mut inputs = vec![hidden, norm];
-        inputs.extend(planes().into_iter().take(4));
-        inputs.push(out_rows);
-        inputs.push(Input::F32(EPSILON));
-        inputs.push(Input::F32(softcap));
-        let full = result(
-            &interpret(&module, "readout_planes_rows", &["NW", "A"], inputs),
-            0,
+        let [coarse, threshold4, features, length] =
+            ["logits", "threshold", "features", "length"].map(|name| read_floats(&top[name]));
+        let full = read_floats(
+            &portable::<readout_planes_rows::Entry>(
+                &planes_spec(cap(softcap)),
+                &dims,
+                inputs.clone(),
+                &["logits"],
+            )["logits"],
+        );
+        inputs.retain(|(name, _)| {
+            !matches!(
+                *name,
+                "features" | "length" | "hidden" | "norm" | "out_rows" | "eps"
+            )
+        });
+        inputs.extend([
+            ("features", InterpArg::Tensor(top["features"].clone())),
+            ("length", InterpArg::Tensor(top["length"].clone())),
+            ("coarse", floats([o, v], &coarse)),
+            ("floor", floats([o], &threshold4)),
+            ("finer", zeros_f32(&[o, v])),
+        ]);
+        let refine = portable::<readout_refine_rows::Entry>(
+            &refine_spec(cap(softcap)),
+            &dims,
+            inputs.clone(),
+            &["finer", "threshold"],
+        );
+        let [fine, threshold5] = ["finer", "threshold"].map(|name| read_floats(&refine[name]));
+        inputs.retain(|(name, _)| !matches!(*name, "coarse" | "floor" | "finer" | "threshold"));
+        inputs.extend([
+            ("fine", floats([o, v], &fine)),
+            ("floor", floats([o], &threshold5)),
+        ]);
+        let exact = read_floats(
+            &portable::<readout_exact_rows::Entry>(
+                &exact_spec(cap(softcap)),
+                &dims,
+                inputs,
+                &["logits"],
+            )["logits"],
         );
         assert!(exact.iter().any(|z| z.is_finite()) && exact.iter().any(|z| !z.is_finite()));
 
         let t = case.tensors(&device, &head);
         let scale = full.iter().fold(0f32, |a, b| a.max(b.abs()));
         let context = format!("V {v} D {d}");
-        for params in [(4u64, 1u64, 4u64), (8, 2, 8)] {
-            let levels = run_with_softcap(&device, &head, &t, params, softcap);
+        for regime in [RowRegime::Verify, RowRegime::General] {
+            let levels = Readout {
+                device: &device,
+                t: &t,
+                regime,
+                cap: cap(softcap),
+            }
+            .run();
             assert_close(
                 &format!("{context} top logits"),
                 &levels.coarse,
@@ -1124,68 +1039,38 @@ fn progressive_portable_bodies_match_the_natives() {
             );
         }
         // Each native level from the portable previous level.
-        let width = width_param(&device);
+        let readout = Readout {
+            device: &device,
+            t: &t,
+            regime: RowRegime::Verify,
+            cap: cap(softcap),
+        };
         let features_tensor = tensor(&device, Element::bf16(), &[o, d], bf16_bytes(&features));
         let length_tensor = tensor(&device, Element::f32(), &[o], f32s(&length));
-        let native_refine = declared::prepared(
-            &device,
-            &readout_refine_rows::native_entry_with(readout_refine_rows::Elements { A: Element::bf16() }),
-            &statics(&head).with_launch_param(0, width, 4),
-        )
-        .unwrap()
-        .call(&charges, readout_refine_rows::Args {
-            softcap,
-            features: &features_tensor,
-            top: &t.top,
-            bit3: &t.bit3,
-            rest: &t.rest,
-            scales: &t.scales,
-            radius: &t.radius,
-            coarse: &tensor(&device, Element::f32(), &[o, v], f32s(&coarse)),
-            floor: &tensor(&device, Element::f32(), &[o], f32s(&threshold4)),
-            length: &length_tensor,
-            draws: &t.draws,
-            temperature: &t.temperature,
-            mask: &t.mask,
-            constrained: &t.constrained,
-        })
-        .unwrap();
+        let native_refine = readout.refine(
+            &features_tensor,
+            &length_tensor,
+            &tensor(&device, Element::f32(), &[o, v], f32s(&coarse)),
+            &tensor(&device, Element::f32(), &[o], f32s(&threshold4)),
+        );
         assert_covers(
             &format!("{context} refine from portable"),
-            &read_f32(&native_refine.r0),
+            &read_f32(&native_refine.0),
             &fine,
             scale,
         );
         assert_close(
             &format!("{context} refine threshold from portable"),
-            &read_f32(&native_refine.r1),
+            &read_f32(&native_refine.1),
             &threshold5,
             scale,
         );
-        let native_exact = declared::prepared(
-            &device,
-            &readout_exact_rows::native_entry_with(readout_exact_rows::Elements { A: Element::bf16() }),
-            &statics(&head).with_launch_param(0, width, 4),
-        )
-        .unwrap()
-        .call(&charges, readout_exact_rows::Args {
-            softcap,
-            features: &features_tensor,
-            top: &t.top,
-            bit3: &t.bit3,
-            rest: &t.rest,
-            scales: &t.scales,
-            radius: &t.radius,
-            fine: &tensor(&device, Element::f32(), &[o, v], f32s(&fine)),
-            floor: &tensor(&device, Element::f32(), &[o], f32s(&threshold5)),
-            length: &length_tensor,
-            draws: &t.draws,
-            temperature: &t.temperature,
-            mask: &t.mask,
-            constrained: &t.constrained,
-        })
-        .unwrap()
-        .value;
+        let native_exact = readout.exact(
+            &features_tensor,
+            &length_tensor,
+            &tensor(&device, Element::f32(), &[o, v], f32s(&fine)),
+            &tensor(&device, Element::f32(), &[o], f32s(&threshold5)),
+        );
         assert_covers(
             &format!("{context} exact from portable"),
             &read_f32(&native_exact),
@@ -1195,12 +1080,50 @@ fn progressive_portable_bodies_match_the_natives() {
     }
 }
 
-/// Canonical selection changes the physical row lookup, not the projection's
-/// scale/cap semantics. Invalid sentinels must never become weight addresses.
+fn project(
+    device: &Device,
+    features: &Tensor,
+    weight: &Tensor,
+    tokens: Option<&Tensor>,
+    scale: &Tensor,
+    softcap: f32,
+    regime: RowRegime,
+) -> Result<Vec<f32>, DispatchError> {
+    let columns = tokens.map_or(weight.extents()[0], |t| t.extents()[1]);
+    let mut logits = Tensor::zeros(
+        &seismic::Charges::tally(device),
+        Element::f32(),
+        &[features.extents()[0], columns],
+    )
+    .unwrap();
+    device
+        .prepare_kernel_with_regime::<readout_project_rows::Entry>(
+            &readout_project_rows::Spec {
+                a: Element::bf16(),
+                ow: Element::bf16(),
+                has_token_rows: tokens.is_some(),
+                has_weight_scale: true,
+                precision: Default::default(),
+            },
+            regime,
+        )
+        .unwrap()
+        .dispatch_in_place(&readout_project_rows::Args {
+            features,
+            weight,
+            token_rows: tokens.map(CertifiedTensor::host),
+            weight_scale: Some(scale),
+            softcap,
+            logits: &mut logits,
+        })?;
+    Ok(read_f32(&logits))
+}
+
+/// Missing IDs produce negative infinity. Other out-of-domain values must
+/// fail certification before the projection is allowed to read a weight row.
 #[test]
 fn prepared_full_and_indexed_share_projection_and_mask_invalid_ids() {
     let Some(device) = device() else { return };
-    let charges = seismic::Charges::tally(&device);
     let (o, v, d, s) = (2usize, 9usize, 64usize, 5usize);
     let features = (0..o * d)
         .map(|i| bf16_round(((i * 13 % 31) as f32 - 15.0) / 32.0))
@@ -1212,60 +1135,39 @@ fn prepared_full_and_indexed_share_projection_and_mask_invalid_ids() {
     let weight_tensor = tensor(&device, Element::bf16(), &[v, d], bf16_bytes(&weights));
     let ids = [8i32, 2, 2, -1, 9, 0, 7, 3, i32::MAX, -17];
     let scale_tensor = tensor(&device, Element::f32(), &[1], f32s(&[-0.75]));
-    let project = |indexed: bool, cap: f32| {
-        let columns = if indexed { s } else { v };
-        let tokens = tensor(
+    let indexed = |ids: &[i32]| {
+        tensor(
             &device,
             Element::i32(),
-            &[o, usize::from(indexed), columns],
-            if indexed {
-                ids.iter().flat_map(|id| id.to_le_bytes()).collect()
-            } else {
-                Vec::new()
-            },
-        );
-        let spec = NativeSpecialization::new()
-            .with_static("V", v as u64)
-            .with_static("D", d as u64)
-            .with_static("S", columns as u64)
-            .with_static("I", u64::from(indexed))
-            .with_static("WS", 1);
-        let spec = match device.backend() {
-            BackendName::Metal => spec
-                .with_launch_param(0, "SIMDGROUPS", 4)
-                .with_launch_param(0, "ROWS", 1)
-                .with_param("LANES", 32),
-            BackendName::Cuda => spec
-                .with_param("OPERAND", 0)
-                .with_param("KSPLIT", 4)
-                .with_launch_param(4, "ROTATE", 2),
-            _ => spec,
-        };
-        let kernel = declared::prepared(
-            &device,
-            &magnitude_kernels::readout_project_rows::native_entry_with(magnitude_kernels::readout_project_rows::Elements {
-                A: Element::bf16(),
-                OW: Element::bf16(),
-            }),
-            &spec,
-        )
-        .unwrap();
-        read_f32(
-            &kernel
-                .call(&charges, magnitude_kernels::readout_project_rows::Args {
-                    features: &features_tensor,
-                    weight: &weight_tensor,
-                    token_rows: &tokens,
-                    weight_scale: &scale_tensor,
-                    softcap: cap,
-                })
-                .unwrap()
-                .value,
+            &[o, s],
+            ids.iter().flat_map(|id| id.to_le_bytes()).collect(),
         )
     };
+    let run = |tokens: Option<&Tensor>, cap| {
+        project(
+            &device,
+            &features_tensor,
+            &weight_tensor,
+            tokens,
+            &scale_tensor,
+            cap,
+            RowRegime::Verify,
+        )
+    };
+    let valid = ids.map(|x| if x < 0 || x as usize >= v { -1 } else { x });
+    for i in [4, 8, 9] {
+        let mut invalid = valid;
+        invalid[i] = ids[i];
+        assert!(
+            matches!(run(Some(&indexed(&invalid)),0.0),Err(DispatchError::CertValidation{param,..}) if param=="token_rows"),
+            "invalid id {}",
+            ids[i]
+        );
+    }
+    let tokens = indexed(&valid);
     for cap in [0.0f32, 0.1, 30.0] {
-        let full = project(false, cap);
-        let indexed = project(true, cap);
+        let full = run(None, cap).unwrap();
+        let indexed = run(Some(&tokens), cap).unwrap();
         for row in 0..o {
             for column in 0..s {
                 let id = ids[row * s + column];
@@ -1296,12 +1198,9 @@ fn prepared_full_and_indexed_share_projection_and_mask_invalid_ids() {
     }
 }
 
-/// Issue #458: Vulkan `readout_project_rows_gather_choice` (`I = 1`) must honor
-/// `GATHER_LANES` (both default `16` and `32`) and `GATHER_ROWS` across
-/// multi-workgroup shortlist widths rather than hardcoding 32 lanes (which
-/// left the upper half of `S` unwritten under `GATHER_LANES = 16`).
+/// Issue #458: the shortlist tail beyond 16 or 32 lanes must be written.
 #[test]
-fn prepared_indexed_gather_choice_matches_oracle_across_gather_lanes() {
+fn prepared_indexed_gather_matches_oracle_across_shortlist_tails() {
     let devices = seismic_native_tests::devices(&[
         BackendName::Vulkan,
         BackendName::Cuda,
@@ -1311,8 +1210,12 @@ fn prepared_indexed_gather_choice_matches_oracle_across_gather_lanes() {
         return;
     }
     for device in devices {
-        let charges = seismic::Charges::tally(&device);
-        for (o, v, d, s) in [(1usize, 64usize, 64usize, 37usize), (2, 19, 64, 5)] {
+        for (o, v, d, s) in [
+            (1usize, 64usize, 64usize, 37usize),
+            (2, 19, 64, 5),
+            (2, 64, 64, 17),
+            (1, 64, 64, 33),
+        ] {
             let features = (0..o * d)
                 .map(|i| bf16_round(((i * 13 % 31) as f32 - 15.0) / 32.0))
                 .collect::<Vec<_>>();
@@ -1321,10 +1224,8 @@ fn prepared_indexed_gather_choice_matches_oracle_across_gather_lanes() {
                 .collect::<Vec<_>>();
             let ids = (0..o * s)
                 .map(|idx| {
-                    if idx % 11 == 5 {
+                    if idx % 11 == 5 || idx % 13 == 9 {
                         -1i32
-                    } else if idx % 13 == 9 {
-                        v as i32
                     } else {
                         ((idx * 7 + 3) % v) as i32
                     }
@@ -1335,54 +1236,21 @@ fn prepared_indexed_gather_choice_matches_oracle_across_gather_lanes() {
             let tokens = tensor(
                 &device,
                 Element::i32(),
-                &[o, 1, s],
+                &[o, s],
                 ids.iter().flat_map(|id| id.to_le_bytes()).collect(),
             );
             let scale_tensor = tensor(&device, Element::f32(), &[1], f32s(&[-0.75]));
-            let configs: Vec<(u64, u64)> = if device.backend() == BackendName::Vulkan {
-                vec![(16, 1), (16, 2), (32, 1), (32, 2)]
-            } else {
-                vec![(0, 0)]
-            };
-            for (gather_lanes, gather_rows) in configs {
-                let mut spec = NativeSpecialization::new()
-                    .with_static("V", v as u64)
-                    .with_static("D", d as u64)
-                    .with_static("S", s as u64)
-                    .with_static("I", 1)
-                    .with_static("WS", 1);
-                if device.backend() == BackendName::Vulkan {
-                    spec = spec
-                        .with_param("GATHER_LANES", gather_lanes)
-                        .with_param("GATHER_ROWS", gather_rows)
-                        .with_param("GATHER_SIMDGROUPS", 2);
-                }
-                let kernel = declared::prepared(
+            for regime in [evaluate::row_regime(o), RowRegime::General] {
+                let actual = project(
                     &device,
-                    &magnitude_kernels::readout_project_rows::native_entry_with(
-                        magnitude_kernels::readout_project_rows::Elements {
-                            A: Element::bf16(),
-                            OW: Element::bf16(),
-                        },
-                    ),
-                    &spec,
+                    &features_tensor,
+                    &weight_tensor,
+                    Some(&tokens),
+                    &scale_tensor,
+                    30.0,
+                    regime,
                 )
                 .unwrap();
-                let actual = read_f32(
-                    &kernel
-                        .call(
-                            &charges,
-                            magnitude_kernels::readout_project_rows::Args {
-                                features: &features_tensor,
-                                weight: &weight_tensor,
-                                token_rows: &tokens,
-                                weight_scale: &scale_tensor,
-                                softcap: 30.0,
-                            },
-                        )
-                        .unwrap()
-                        .value,
-                );
                 assert_eq!(actual.len(), o * s);
                 for row in 0..o {
                     for col in 0..s {
@@ -1392,7 +1260,7 @@ fn prepared_indexed_gather_choice_matches_oracle_across_gather_lanes() {
                             assert_eq!(
                                 got,
                                 f32::NEG_INFINITY,
-                                "{:?} S={s} GATHER_LANES={gather_lanes} GATHER_ROWS={gather_rows} ({row},{col})",
+                                "{:?} S={s} {regime:?} ({row},{col})",
                                 device.backend()
                             );
                             continue;
@@ -1404,7 +1272,7 @@ fn prepared_indexed_gather_choice_matches_oracle_across_gather_lanes() {
                         let expected = 30.0 * (sum / 30.0).tanh();
                         assert!(
                             (got - expected).abs() <= 2e-5,
-                            "{:?} S={s} GATHER_LANES={gather_lanes} GATHER_ROWS={gather_rows} ({row},{col}): got {got}, expected {expected}",
+                            "{:?} S={s} {regime:?} ({row},{col}): got {got}, expected {expected}",
                             device.backend()
                         );
                     }

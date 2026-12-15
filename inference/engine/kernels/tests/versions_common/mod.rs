@@ -32,7 +32,13 @@ pub fn slot(rows: usize, stop: usize, previous: usize, following: usize) -> Slot
 }
 
 /// A slot reading version (`previous`, `taped`).
-pub fn version(rows: usize, stop: usize, previous: usize, following: usize, taped: usize) -> SlotCase {
+pub fn version(
+    rows: usize,
+    stop: usize,
+    previous: usize,
+    following: usize,
+    taped: usize,
+) -> SlotCase {
     SlotCase {
         rows,
         stop,
@@ -42,7 +48,7 @@ pub fn version(rows: usize, stop: usize, previous: usize, following: usize, tape
     }
 }
 
-/// The `segments` rows of `slots` packed from row 0, then the end row pair.
+/// The `segments` rows of `slots` packed from row 0, one pair per slot.
 pub fn segments(slots: &[SlotCase], rows: usize) -> Vec<i32> {
     let mut segments = Vec::new();
     let mut row = 0;
@@ -50,7 +56,7 @@ pub fn segments(slots: &[SlotCase], rows: usize) -> Vec<i32> {
         segments.extend([row as i32, (row + slot.rows) as i32]);
         row += slot.rows;
     }
-    segments.extend([rows as i32, rows as i32]);
+    assert!(row <= rows);
     segments
 }
 
@@ -92,13 +98,6 @@ pub fn devices() -> Vec<Device> {
     seismic_native_tests::devices(&[Metal, Cuda, Vulkan, Cpu])
 }
 
-/// Every backend this host can open whose declaration offers `entry` at its
-/// bound elements: the entry's declaration, not the test, decides where it
-/// runs.
-pub fn offering<E: seismic::Entry>(entry: &seismic::BoundEntry<E>) -> Vec<Device> {
-    devices().into_iter().filter(|device| entry.offered(device).unwrap().is_some()).collect()
-}
-
 pub fn is_cpu(device: &Device) -> bool {
     device.backend() == BackendName::Cpu
 }
@@ -112,7 +111,10 @@ pub fn bytes(element: Element, values: &[f32]) -> Vec<u8> {
     } else {
         // 32-bit words (`u32`, `i32`) travel as the bits of their f32 values.
         assert!([Element::f32(), Element::u32(), Element::i32()].contains(&element));
-        values.iter().flat_map(|value| value.to_le_bytes()).collect()
+        values
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect()
     }
 }
 
@@ -127,7 +129,10 @@ pub fn ints(device: &Device, shape: &[u64], values: &[i32]) -> Tensor {
         &charges,
         Element::i32(),
         shape,
-        &values.iter().flat_map(|value| value.to_le_bytes()).collect::<Vec<_>>(),
+        &values
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect::<Vec<_>>(),
     )
     .unwrap()
 }
@@ -137,7 +142,9 @@ pub fn read(tensor: &Tensor) -> Vec<f32> {
     if tensor.element() == Element::bf16() {
         bytes
             .chunks_exact(2)
-            .map(|word| f32::from_bits(u32::from(u16::from_le_bytes(word.try_into().unwrap())) << 16))
+            .map(|word| {
+                f32::from_bits(u32::from(u16::from_le_bytes(word.try_into().unwrap())) << 16)
+            })
             .collect()
     } else {
         bytes
@@ -161,39 +168,46 @@ impl SlotTensors {
         Self::padded(device, slots, rows, slots.len())
     }
 
-    /// Build slot control tensors padded up to `padded_slots` with trailing
-    /// empty slots (`segments = [actual_rows, actual_rows]`, `bank = -1`,
-    /// `following_bank = -1`, `stop = 0`, `previous_tape = 0`), matching
-    /// `PackedRowTables`.
+    /// Pad with empty segments at the end of the active rows. Each destination
+    /// stays distinct and in the existing bank arena. Empty slots must leave
+    /// its sentinel bytes unchanged even though the source is the zero bank.
     pub fn padded(device: &Device, slots: &[SlotCase], rows: usize, padded_slots: usize) -> Self {
         assert!(padded_slots >= slots.len());
-        let pad = padded_slots - slots.len();
-        let count = padded_slots as u64;
-        let actual_rows: usize = slots.iter().map(|slot| slot.rows).sum();
-        let mut segs = Vec::with_capacity((padded_slots + 1) * 2);
-        let mut row = 0;
-        for slot in slots {
-            segs.extend([row as i32, (row + slot.rows) as i32]);
-            row += slot.rows;
+        let mut controls = slots.to_vec();
+        for bank in 1.. {
+            if controls.len() == padded_slots {
+                break;
+            }
+            if !slots
+                .iter()
+                .any(|s| s.previous == bank || s.following == bank)
+            {
+                controls.push(slot(0, 0, 0, bank));
+            }
         }
-        let tail = if pad > 0 { actual_rows as i32 } else { rows as i32 };
-        for _ in 0..=pad {
-            segs.extend([tail, tail]);
+        let mut row = 0u32;
+        let mut packed = Vec::with_capacity(controls.len() * 8);
+        for s in &controls {
+            packed.extend(row.to_le_bytes());
+            row += u32::try_from(s.rows).unwrap();
+            packed.extend(row.to_le_bytes());
         }
-        let mut stop: Vec<i32> = slots.iter().map(|slot| slot.stop as i32).collect();
-        let mut previous: Vec<i32> = slots.iter().map(|slot| slot.previous as i32).collect();
-        let mut previous_tape: Vec<i32> = slots.iter().map(|slot| slot.taped as i32).collect();
-        let mut following: Vec<i32> = slots.iter().map(|slot| slot.following as i32).collect();
-        stop.resize(padded_slots, 0);
-        previous.resize(padded_slots, -1);
-        previous_tape.resize(padded_slots, 0);
-        following.resize(padded_slots, -1);
+        assert!(row as usize <= rows);
+        let shape = [controls.len() as u64];
+        let charges = seismic::Charges::tally(device);
+        let indices = |value: fn(&SlotCase) -> usize| {
+            let words = controls
+                .iter()
+                .flat_map(|s| u32::try_from(value(s)).unwrap().to_le_bytes())
+                .collect::<Vec<_>>();
+            Tensor::from_host(&charges, Element::u32(), &shape, &words).unwrap()
+        };
         Self {
-            segments: ints(device, &[count + 1, 2], &segs),
-            stop: ints(device, &[count], &stop),
-            previous: ints(device, &[count], &previous),
-            previous_tape: ints(device, &[count], &previous_tape),
-            following: ints(device, &[count], &following),
+            segments: Tensor::from_host(&charges, Element::u64(), &shape, &packed).unwrap(),
+            stop: indices(|s| s.stop),
+            previous: indices(|s| s.previous),
+            previous_tape: indices(|s| s.taped),
+            following: indices(|s| s.following),
         }
     }
 }
@@ -228,7 +242,10 @@ pub fn slab_arenas(
     let slabs = crate::common::slab_tensor(device, slab_banks, banks as u64, &regions);
     let count = (banks as u64).div_ceil(slab_banks);
     for slab in 0..count {
-        assert_eq!(slabs.add_slab(seismic::SlabFill::Zeroed).unwrap(), slab as usize);
+        assert_eq!(
+            slabs.add_slab(seismic::SlabFill::Zeroed).unwrap(),
+            slab as usize
+        );
     }
     if reuse {
         assert!(count >= 3);
@@ -244,7 +261,9 @@ pub fn slab_arenas(
             slabs
                 .region_rows(region, start, rows)
                 .unwrap()
-                .write_from_host(&contents[start as usize * row_bytes..(start + rows) as usize * row_bytes])
+                .write_from_host(
+                    &contents[start as usize * row_bytes..(start + rows) as usize * row_bytes],
+                )
                 .unwrap();
         }
     }
@@ -257,7 +276,8 @@ pub fn slab_arenas(
 /// The largest absolute difference relative to the reference's RMS.
 pub fn relative_max(actual: &[f32], expected: &[f32]) -> f64 {
     assert_eq!(actual.len(), expected.len());
-    let scale = (expected.iter().map(|v| (*v as f64).powi(2)).sum::<f64>() / expected.len().max(1) as f64)
+    let scale = (expected.iter().map(|v| (*v as f64).powi(2)).sum::<f64>()
+        / expected.len().max(1) as f64)
         .sqrt()
         .max(1e-12);
     actual
@@ -271,7 +291,11 @@ pub fn relative_max(actual: &[f32], expected: &[f32]) -> f64 {
 }
 
 pub fn same_bits(actual: &[f32], expected: &[f32]) -> bool {
-    actual.len() == expected.len() && actual.iter().zip(expected).all(|(a, e)| a.to_bits() == e.to_bits())
+    actual.len() == expected.len()
+        && actual
+            .iter()
+            .zip(expected)
+            .all(|(a, e)| a.to_bits() == e.to_bits())
 }
 
 /// The index of the first differing element, for messages.

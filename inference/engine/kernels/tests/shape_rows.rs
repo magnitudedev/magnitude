@@ -1,9 +1,13 @@
 mod common;
 mod decision;
-mod declared;
+#[path = "common/evaluate.rs"]
+mod evaluate;
+#[path = "common/tensors.rs"]
+mod tensors;
+use seismic::kernel::{CertifiedTensor, KernelEntry, RowRegime};
 
 use decision::{Cut, Quantity};
-use magnitude_kernels::{sample_rows, shape_rows};
+use magnitude_kernels::entries::{sample_rows, shape_rows};
 
 const ROWS: usize = 3;
 const VOCABULARY: usize = 6;
@@ -138,79 +142,87 @@ fn philox_score(value: f32, token: u32, draw: [u32; 6]) -> Quantity {
 }
 
 #[test]
-// Remove this ignore as part of compiler-convergence coverage once the
-// reference evaluator supports the index-to-i32 cast used by token history.
-#[ignore = "Seismic reference math lacks the IDX-to-I32 cast required by Hn=64 history matching"]
 fn portable_shaping_matches_the_ordered_host_reference() {
-    use seismic_lang::{
-        interp::{Arg, Interpreter, TensorData},
-        types::DType,
-    };
-    let module = crate::common::kernels();
-    let logical = module
-        .entry(
-            module.entry_named("shape_rows").unwrap(),
-            &Default::default(),
-        )
-        .unwrap();
+    use evaluate::*;
     let (logits, params, history) = fixture();
     let expected = host_reference(&logits, &params, &history);
-    let mut interpreter = Interpreter::new(&logical);
-    let logits = interpreter.add_tensor(TensorData::dense(
-        DType::F32,
-        vec![ROWS, VOCABULARY],
-        logits.iter().map(|value| f64::from(*value)).collect(),
-    ));
-    let mask = interpreter.add_tensor(TensorData::dense(
-        DType::U32,
-        vec![ROWS, VOCABULARY.div_ceil(32)],
-        vec![0.0; ROWS * VOCABULARY.div_ceil(32)],
-    ));
-    let constrained =
-        interpreter.add_tensor(TensorData::dense(DType::I32, vec![ROWS], vec![0.0; ROWS]));
-    let params = interpreter.add_tensor(TensorData::dense(
-        DType::F32,
-        vec![ROWS, 8],
-        params.iter().map(|value| f64::from(*value)).collect(),
-    ));
-    let history = interpreter.add_tensor(TensorData::dense(
-        DType::I32,
-        vec![ROWS, HISTORY],
-        history.iter().map(|value| f64::from(*value)).collect(),
-    ));
-    let outcome = interpreter
-        .run(&[
-            Arg::Tensor(logits),
-            Arg::Tensor(mask),
-            Arg::Tensor(constrained),
-            Arg::Tensor(params),
-            Arg::Tensor(history),
-        ])
-        .unwrap();
-    // The rows are shaped in place.
-    let logits_input = outcome.inputs().next().unwrap();
-    let shaped = logits_input.tensor();
-    let actual = (0..shaped.element_count())
-        .map(|index| shaped.read(index).unwrap() as f32)
-        .collect::<Vec<_>>();
+    let out = portable::<shape_rows::Entry>(
+        &shape_rows::Spec {
+            has_mask: false,
+            precision: Default::default(),
+        },
+        &[("SX", ROWS), ("V", VOCABULARY), ("HN", HISTORY)],
+        vec![
+            ("logits", floats([ROWS, VOCABULARY], &logits)),
+            ("params", floats([ROWS, 8], &params)),
+            ("history", signed([ROWS, HISTORY], &history)),
+        ],
+        &["logits"],
+    );
+    let actual = read_floats(&out["logits"]);
     assert_values(&actual, &expected);
     assert_eq!(&actual[..VOCABULARY], &[3.0, 2.0, 1.0, 0.0, -1.0, -2.0]);
 }
 
+/// A tie selects the lowest admitted token. An empty mask and a masked
+/// nonfinite value both have no token but must produce different statuses.
 #[test]
-fn generated_surface_exposes_planned_and_native_preparation() {
-    let planned: fn(&seismic::Charges, seismic::PreparationOptions) -> _ = shape_rows::for_device;
-    let native: fn(&seismic::Device, &seismic::NativeSpecialization) -> _ =
-        shape_rows::native_for_device;
-    let _ = (planned, native);
-    let planned_sample: fn(&seismic::Charges, seismic::PreparationOptions) -> _ =
-        sample_rows::for_device;
-    let native_sample: fn(&seismic::Device, &seismic::NativeSpecialization) -> _ =
-        sample_rows::native_for_device;
-    let _ = (planned_sample, native_sample);
+fn portable_sampling_separates_missing_tokens_from_row_status() {
+    use evaluate::{floats, portable, read_words, unsigned, zeros};
+    use seismic_lang::types::DType;
+    let out = portable::<sample_rows::Entry>(
+        &sample_rows::Spec {
+            has_mask: true,
+            precision: Default::default(),
+        },
+        &[("SX", 3), ("V", 4)],
+        vec![
+            (
+                "logits",
+                floats(
+                    [3, 4],
+                    &[
+                        8.0,
+                        4.0,
+                        5.0,
+                        4.0,
+                        0.0,
+                        1.0,
+                        2.0,
+                        3.0,
+                        0.0,
+                        1.0,
+                        f32::INFINITY,
+                        2.0,
+                    ],
+                ),
+            ),
+            ("mask", unsigned([3, 1], &[0b1010, 0, 0b1011])),
+            ("draws", zeros(DType::U32, [3, 6])),
+            ("tokens", zeros(DType::I32, [3])),
+            ("status", zeros(DType::U32, [3])),
+        ],
+        &["tokens", "status"],
+    );
+    assert_eq!(read_words(&out["tokens"]), [1, -1, -1]);
+    assert_eq!(read_words(&out["status"]), [0, 1, 2]);
 }
 
-const PARTITIONS: [u64; 3] = [64, 32, 128];
+#[test]
+fn generated_surface_stages_mask_presence() {
+    for has_mask in [true, false] {
+        let shape = shape_rows::Entry::encode_spec(&shape_rows::Spec {
+            has_mask,
+            precision: Default::default(),
+        });
+        let sample = sample_rows::Entry::encode_spec(&sample_rows::Spec {
+            has_mask,
+            precision: Default::default(),
+        });
+        assert_eq!(shape.optional_ports["mask"], has_mask);
+        assert_eq!(sample.optional_ports["mask"], has_mask);
+    }
+}
 
 /// Every accelerator the host has, then the CPU; a requested backend alone
 /// ([`seismic_native_tests::devices`]).
@@ -219,42 +231,33 @@ fn devices() -> Vec<seismic::Device> {
     seismic_native_tests::devices(&[Metal, Cuda, Vulkan, Cpu])
 }
 
-fn is_cpu(device: &seismic::Device) -> bool {
-    device.backend() == seismic::BackendName::Cpu
+/// Compare independently planned execution regimes on identical inputs.
+fn regimes(rows: usize) -> [RowRegime; 2] {
+    [evaluate::row_regime(rows), RowRegime::General]
 }
 
-/// The partition counts `device`'s native forms declare: the CPU's one,
-/// the pool's (`device.units`, `None`: no setting), else each PARTS.
-fn partitions(device: &seismic::Device) -> Vec<Option<u64>> {
-    if is_cpu(device) {
-        vec![None]
-    } else {
-        PARTITIONS.into_iter().map(Some).collect()
-    }
-}
-
-/// PARTS on `device` where it is a setting, plus the static dimensions and
-/// WIDTH of the CUDA and Vulkan forms (Metal and the CPU have neither).
-fn specialization_on(
+fn masks(
     device: &seismic::Device,
-    parts: Option<u64>,
-    statics: &[(&str, u64)],
-) -> seismic::NativeSpecialization {
-    let specialization = parts
-        .into_iter()
-        .fold(seismic::NativeSpecialization::new(), |specialization, parts| specialization.with_param("PARTS", parts));
-    if matches!(
-        device.backend(),
-        seismic::BackendName::Metal | seismic::BackendName::Cpu
-    ) {
-        return specialization;
+    vocabulary: usize,
+    mask: &[u32],
+    constrained: &[i32],
+) -> Option<seismic::Tensor> {
+    let width = vocabulary.div_ceil(32);
+    assert_eq!(mask.len(), width * constrained.len());
+    if constrained.iter().all(|&c| c == 0) {
+        return None;
     }
-    statics
-        .iter()
-        .fold(specialization, |specialization, (name, value)| {
-            specialization.with_static(*name, *value)
-        })
-        .with_param("WIDTH", 256)
+    let mut bits = mask.to_vec();
+    for (row, &flag) in bits.chunks_exact_mut(width).zip(constrained) {
+        if flag == 0 {
+            row.fill(u32::MAX);
+        }
+    }
+    Some(tensors::u32_tensor(
+        device,
+        &[constrained.len() as u64, width as u64],
+        &bits,
+    ))
 }
 
 /// Shaping of unconstrained rows (their all-zero masks are never read).
@@ -265,7 +268,7 @@ fn native_shape(
     vocabulary: usize,
     params: &[f32],
     history: &[i32],
-    parts: Option<u64>,
+    regime: RowRegime,
 ) -> Vec<f32> {
     native_shape_constrained(
         device,
@@ -276,7 +279,7 @@ fn native_shape(
         &vec![0; rows],
         params,
         history,
-        parts,
+        regime,
     )
 }
 
@@ -290,93 +293,36 @@ fn native_shape_constrained(
     constrained: &[i32],
     params: &[f32],
     history: &[i32],
-    parts: Option<u64>,
+    regime: RowRegime,
 ) -> Vec<f32> {
-    let charges = seismic::Charges::tally(device);
     let hn = history.len() / rows;
-    let f32_bytes = |values: &[f32]| {
-        values
-            .iter()
-            .flat_map(|v| v.to_le_bytes())
-            .collect::<Vec<_>>()
+    let mut logits = tensors::f32_tensor(device, &[rows as u64, vocabulary as u64], logits);
+    let mask = masks(device, vocabulary, mask, constrained);
+    let params = tensors::f32_tensor(device, &[rows as u64, 8], params);
+    let history = tensors::i32_tensor(device, &[rows as u64, hn as u64], history);
+    let spec = shape_rows::Spec {
+        has_mask: mask.is_some(),
+        precision: Default::default(),
     };
-    let mut logits = seismic::Tensor::from_host(
-        &charges,
-        seismic::Element::f32(),
-        &[rows as u64, vocabulary as u64],
-        &f32_bytes(logits),
-    )
-    .unwrap();
-    let mask = seismic::Tensor::from_host(
-        &charges,
-        seismic::Element::u32(),
-        &[rows as u64, vocabulary.div_ceil(32) as u64],
-        &mask
-            .iter()
-            .flat_map(|v| v.to_le_bytes())
-            .collect::<Vec<_>>(),
-    )
-    .unwrap();
-    let constrained = seismic::Tensor::from_host(
-        &charges,
-        seismic::Element::i32(),
-        &[rows as u64],
-        &constrained
-            .iter()
-            .flat_map(|v| v.to_le_bytes())
-            .collect::<Vec<_>>(),
-    )
-    .unwrap();
-    let params = seismic::Tensor::from_host(
-        &charges,
-        seismic::Element::f32(),
-        &[rows as u64, 8],
-        &f32_bytes(params),
-    )
-    .unwrap();
-    let history = seismic::Tensor::from_host(
-        &charges,
-        seismic::Element::i32(),
-        &[rows as u64, hn as u64],
-        &history
-            .iter()
-            .flat_map(|v| v.to_le_bytes())
-            .collect::<Vec<_>>(),
-    )
-    .unwrap();
-    let specialization = specialization_on(
-        device,
-        parts,
-        &[("V", vocabulary as u64), ("Hn", hn as u64)],
-    );
-    declared::prepared(device, &shape_rows::native_entry(), &specialization)
+    device
+        .prepare_kernel_with_regime::<shape_rows::Entry>(&spec, regime)
         .unwrap()
-        .call(&charges, shape_rows::Args {
+        .dispatch_in_place(&shape_rows::Args {
             logits: &mut logits,
-            mask: &mask,
-            constrained: &constrained,
+            mask: mask.as_ref(),
             params: &params,
-            history: &history,
+            history: CertifiedTensor::host(&history),
         })
         .unwrap();
-    logits
-        .read_to_host()
-        .unwrap()
-        .chunks_exact(4)
-        .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
-        .collect()
+    tensors::read_f32(&logits)
 }
 
-/// Regression check: CUDA `shape_rows` (`WIDTH = 512` on prepare/apply, 1024 on
-/// select) and `sample_rows` (`WIDTH = 512` on partition) must keep
-/// `CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK >= threads_per_block` on Ampere/SM_86
-/// and match the default `WIDTH = 256` results bit-for-bit.
+/// Wide-vocabulary launches must fit the hardware and agree bit for bit.
 #[test]
-fn cuda_shape_and_sample_rows_launch_cleanly_at_wide_blocks() {
+fn cuda_shape_and_sample_rows_launch_cleanly_at_full_vocabulary() {
     let Some(device) = seismic_native_tests::fresh_device(seismic::BackendName::Cuda) else {
         return;
     };
-    let charges = seismic::Charges::tally(&device);
     let rows = 2usize;
     let vocabulary = 248_320usize;
     let hn = 64usize;
@@ -389,18 +335,21 @@ fn cuda_shape_and_sample_rows_launch_cleanly_at_wide_blocks() {
     .flatten()
     .collect();
     let history_host: Vec<i32> = (0..rows * hn)
-        .map(|i| if i % 3 == 0 { -1 } else { ((i * 7919) % vocabulary) as i32 })
+        .map(|i| {
+            if i % 3 == 0 {
+                -1
+            } else {
+                ((i * 7919) % vocabulary) as i32
+            }
+        })
         .collect();
     let mask_words = vocabulary.div_ceil(32);
     let mask_host = vec![0u32; rows * mask_words];
     let constrained_host = vec![0i32; rows];
-    let draws_host: Vec<u32> = [
-        [0, 0, 0, 0, 0, 0],
-        [1, 0x1234_5678, 0x9abc_def0, 7, 11, 13],
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
+    let draws_host: Vec<u32> = [[0, 0, 0, 0, 0, 0], [1, 0x1234_5678, 0x9abc_def0, 7, 11, 13]]
+        .into_iter()
+        .flatten()
+        .collect();
 
     let base_shaped = native_shape(
         &device,
@@ -409,7 +358,7 @@ fn cuda_shape_and_sample_rows_launch_cleanly_at_wide_blocks() {
         vocabulary,
         &params_host,
         &history_host,
-        Some(64),
+        RowRegime::Verify,
     );
     let base_sampled = native_sample(
         &device,
@@ -419,140 +368,34 @@ fn cuda_shape_and_sample_rows_launch_cleanly_at_wide_blocks() {
         &mask_host,
         &constrained_host,
         &draws_host,
-        Some(64),
+        RowRegime::Verify,
     );
 
-    let f32_bytes = |values: &[f32]| {
-        values
-            .iter()
-            .flat_map(|v| v.to_le_bytes())
-            .collect::<Vec<_>>()
-    };
-    let mut logits = seismic::Tensor::from_host(
-        &charges,
-        seismic::Element::f32(),
-        &[rows as u64, vocabulary as u64],
-        &f32_bytes(&logits_host),
-    )
-    .unwrap();
-    let mask = seismic::Tensor::from_host(
-        &charges,
-        seismic::Element::u32(),
-        &[rows as u64, mask_words as u64],
-        &mask_host
-            .iter()
-            .flat_map(|v| v.to_le_bytes())
-            .collect::<Vec<_>>(),
-    )
-    .unwrap();
-    let constrained = seismic::Tensor::from_host(
-        &charges,
-        seismic::Element::i32(),
-        &[rows as u64],
-        &constrained_host
-            .iter()
-            .flat_map(|v| v.to_le_bytes())
-            .collect::<Vec<_>>(),
-    )
-    .unwrap();
-    let params = seismic::Tensor::from_host(
-        &charges,
-        seismic::Element::f32(),
-        &[rows as u64, 8],
-        &f32_bytes(&params_host),
-    )
-    .unwrap();
-    let history = seismic::Tensor::from_host(
-        &charges,
-        seismic::Element::i32(),
-        &[rows as u64, hn as u64],
-        &history_host
-            .iter()
-            .flat_map(|v| v.to_le_bytes())
-            .collect::<Vec<_>>(),
-    )
-    .unwrap();
-
-    let shape_spec = seismic::NativeSpecialization::new()
-        .with_param("PARTS", 64)
-        .with_param("WIDTH", 512)
-        .with_static("V", vocabulary as u64)
-        .with_static("Hn", hn as u64);
-    declared::prepared(&device, &shape_rows::native_entry(), &shape_spec)
-        .unwrap()
-        .call(
-            &charges,
-            shape_rows::Args {
-                logits: &mut logits,
-                mask: &mask,
-                constrained: &constrained,
-                params: &params,
-                history: &history,
-            },
-        )
-        .unwrap();
-    let wide_shaped: Vec<f32> = logits
-        .read_to_host()
-        .unwrap()
-        .chunks_exact(4)
-        .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
-        .collect();
-    assert!(
-        wide_shaped
-            .iter()
-            .zip(&base_shaped)
-            .all(|(a, b)| a.to_bits() == b.to_bits()),
-        "WIDTH 512 shape_rows diverged from WIDTH 256"
+    let shaped = native_shape(
+        &device,
+        &logits_host,
+        rows,
+        vocabulary,
+        &params_host,
+        &history_host,
+        RowRegime::General,
     );
-
-    let logits_for_sample = seismic::Tensor::from_host(
-        &charges,
-        seismic::Element::f32(),
-        &[rows as u64, vocabulary as u64],
-        &f32_bytes(&logits_host),
-    )
-    .unwrap();
-    let draws = seismic::Tensor::from_host(
-        &charges,
-        seismic::Element::u32(),
-        &[rows as u64, 6],
-        &draws_host
-            .iter()
-            .flat_map(|v| v.to_le_bytes())
-            .collect::<Vec<_>>(),
-    )
-    .unwrap();
-    let mut result = seismic::Tensor::from_host(
-        &charges,
-        seismic::Element::i32(),
-        &[rows as u64, 2],
-        &vec![0u8; rows * 8],
-    )
-    .unwrap();
-    let sample_spec = seismic::NativeSpecialization::new()
-        .with_param("PARTS", 64)
-        .with_param("WIDTH", 512)
-        .with_static("V", vocabulary as u64);
-    declared::prepared(&device, &sample_rows::native_entry(), &sample_spec)
-        .unwrap()
-        .call(
-            &charges,
-            sample_rows::Args {
-                logits: &logits_for_sample,
-                mask: &mask,
-                constrained: &constrained,
-                draws: &draws,
-                result: &mut result,
-            },
-        )
-        .unwrap();
-    let wide_sampled: Vec<i32> = result
-        .read_to_host()
-        .unwrap()
-        .chunks_exact(4)
-        .map(|b| i32::from_le_bytes(b.try_into().unwrap()))
-        .collect();
-    assert_eq!(wide_sampled, base_sampled, "WIDTH 512 sample_rows diverged from WIDTH 256");
+    let sampled = native_sample(
+        &device,
+        &logits_host,
+        rows,
+        vocabulary,
+        &mask_host,
+        &constrained_host,
+        &draws_host,
+        RowRegime::General,
+    );
+    assert_eq!(shaped.len(), base_shaped.len());
+    assert!(shaped
+        .iter()
+        .zip(base_shaped)
+        .all(|(a, b)| a.to_bits() == b.to_bits()));
+    assert_eq!(sampled, base_sampled);
 }
 
 fn native_sample(
@@ -563,68 +406,35 @@ fn native_sample(
     mask: &[u32],
     constrained: &[i32],
     draws: &[u32],
-    parts: Option<u64>,
+    regime: RowRegime,
 ) -> Vec<i32> {
-    let words = vocabulary.div_ceil(32);
     let charges = seismic::Charges::tally(device);
-    let u32_bytes = |values: &[u32]| {
-        values
-            .iter()
-            .flat_map(|v| v.to_le_bytes())
-            .collect::<Vec<_>>()
+    let logits = tensors::f32_tensor(device, &[rows as u64, vocabulary as u64], logits);
+    let mask = masks(device, vocabulary, mask, constrained);
+    let draws = tensors::u32_tensor(device, &[rows as u64, 6], draws);
+    let mut tokens =
+        seismic::Tensor::zeros(&charges, seismic::Element::i32(), &[rows as u64]).unwrap();
+    let mut status =
+        seismic::Tensor::zeros(&charges, seismic::Element::u32(), &[rows as u64]).unwrap();
+    let spec = sample_rows::Spec {
+        has_mask: mask.is_some(),
+        precision: Default::default(),
     };
-    let logits = seismic::Tensor::from_host(
-        &charges,
-        seismic::Element::f32(),
-        &[rows as u64, vocabulary as u64],
-        &logits
-            .iter()
-            .flat_map(|v| v.to_le_bytes())
-            .collect::<Vec<_>>(),
-    )
-    .unwrap();
-    let mask = seismic::Tensor::from_host(
-        &charges,
-        seismic::Element::u32(),
-        &[rows as u64, words as u64],
-        &u32_bytes(mask),
-    )
-    .unwrap();
-    let constrained = seismic::Tensor::from_host(
-        &charges,
-        seismic::Element::i32(),
-        &[rows as u64],
-        &constrained
-            .iter()
-            .flat_map(|v| v.to_le_bytes())
-            .collect::<Vec<_>>(),
-    )
-    .unwrap();
-    let draws = seismic::Tensor::from_host(
-        &charges,
-        seismic::Element::u32(),
-        &[rows as u64, 6],
-        &u32_bytes(draws),
-    )
-    .unwrap();
-    let mut result =
-        seismic::Tensor::zeros(&charges, seismic::Element::i32(), &[rows as u64, 2]).unwrap();
-    let specialization = specialization_on(device, parts, &[("V", vocabulary as u64)]);
-    declared::prepared(device, &sample_rows::native_entry(), &specialization)
+    device
+        .prepare_kernel_with_regime::<sample_rows::Entry>(&spec, regime)
         .unwrap()
-        .call(&charges, sample_rows::Args {
+        .dispatch_in_place(&sample_rows::Args {
             logits: &logits,
-            mask: &mask,
-            constrained: &constrained,
+            mask: mask.as_ref(),
             draws: &draws,
-            result: &mut result,
+            tokens: &mut tokens,
+            status: &mut status,
         })
         .unwrap();
-    result
-        .read_to_host()
-        .unwrap()
-        .chunks_exact(4)
-        .map(|b| i32::from_le_bytes(b.try_into().unwrap()))
+    tensors::read_i32(&tokens)
+        .into_iter()
+        .zip(tensors::read_u32(&status))
+        .flat_map(|(t, s)| [t, i32::try_from(s).unwrap()])
         .collect()
 }
 
@@ -684,7 +494,11 @@ fn sample_reference(logits: &[f32], mask: &[u32], constrained: bool, draw: [u32;
         (false, Some((_, token))) => (token as i32, 0),
         (false, None) => (-1, 1),
     };
-    Sampled { token, status, scores }
+    Sampled {
+        token,
+        status,
+        scores,
+    }
 }
 
 /// A native's `(token, status)` against the host's draw: the status
@@ -757,7 +571,11 @@ fn shaping_reference(logits: &[f32], p: &[f32], history: &[i32]) -> (Vec<f32>, V
         // each is decided against the other side's nearest. With k at the
         // vocabulary, top-k removes nothing and decides no token.
         for (rank, &token) in order.iter().enumerate() {
-            let against = if rank < k { order.get(k).copied() } else { Some(kth) };
+            let against = if rank < k {
+                order.get(k).copied()
+            } else {
+                Some(kth)
+            };
             if let Some(against) = against {
                 cuts[token].push(Cut {
                     quantity: tempered[token],
@@ -839,7 +657,11 @@ fn shaping_reference(logits: &[f32], p: &[f32], history: &[i32]) -> (Vec<f32>, V
 /// removed as the host decided it except within rounding of one of its cuts
 /// (`decision::selected`).
 fn assert_shaped(label: &str, actual: &[f32], expected: &[f32], cuts: &[Vec<Cut>]) {
-    let kept = |row: &[f32]| row.iter().map(|value| *value != f32::NEG_INFINITY).collect::<Vec<_>>();
+    let kept = |row: &[f32]| {
+        row.iter()
+            .map(|value| *value != f32::NEG_INFINITY)
+            .collect::<Vec<_>>()
+    };
     let decided = decision::selected(&kept(expected), &kept(actual), |token| cuts[token].clone());
     assert!(
         decided.is_empty(),
@@ -864,7 +686,11 @@ fn assert_shaped(label: &str, actual: &[f32], expected: &[f32], cuts: &[Vec<Cut>
         wrong.is_empty(),
         "{label}: {} kept values differ, first {:?}",
         wrong.len(),
-        wrong.iter().take(4).map(|t| (*t, actual[*t], expected[*t])).collect::<Vec<_>>()
+        wrong
+            .iter()
+            .take(4)
+            .map(|t| (*t, actual[*t], expected[*t]))
+            .collect::<Vec<_>>()
     );
 }
 
@@ -878,16 +704,30 @@ fn shaping_reference_refuses_a_top_k_off_by_one() {
     // Temperature 1, top-k 3; top-p, min-p and penalties off.
     let params = [1.0f32, 3.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0];
     let (expected, cuts) = shaping_reference(&logits, &params, &[-1; 4]);
-    let kept = |row: &[f32]| row.iter().map(|value| *value != f32::NEG_INFINITY).collect::<Vec<_>>();
+    let kept = |row: &[f32]| {
+        row.iter()
+            .map(|value| *value != f32::NEG_INFINITY)
+            .collect::<Vec<_>>()
+    };
     assert_eq!(kept(&expected), [true, true, true, false, false]);
-    let decided = |actual: &[f32]| decision::selected(&kept(&expected), &kept(actual), |token| cuts[token].clone());
+    let decided = |actual: &[f32]| {
+        decision::selected(&kept(&expected), &kept(actual), |token| cuts[token].clone())
+    };
     assert!(decided(&expected).is_empty());
     let mut fewer = expected.clone();
     fewer[2] = f32::NEG_INFINITY;
-    assert_eq!(decided(&fewer), [2], "keeping k - 1 drops the k-th beyond rounding");
+    assert_eq!(
+        decided(&fewer),
+        [2],
+        "keeping k - 1 drops the k-th beyond rounding"
+    );
     let mut more = expected.clone();
     more[3] = logits[3];
-    assert_eq!(decided(&more), [3], "keeping k + 1 keeps the (k + 1)-th beyond rounding");
+    assert_eq!(
+        decided(&more),
+        [3],
+        "keeping k + 1 keeps the (k + 1)-th beyond rounding"
+    );
 }
 
 #[test]
@@ -909,17 +749,24 @@ fn native_shaping_preserves_unit_mass_when_top_k_precedes_top_p() {
                 logits[0] = 4.0;
                 logits[vocabulary - 1] = second;
                 let params = [1.0, 2.0, top_p, 0.0, 1.0, 0.0, 0.0, 0.0];
-                for parts in partitions(&device) {
-                    let actual = native_shape(&device, &logits, 1, vocabulary, &params, &[-1; 64], parts);
+                for regime in regimes(1) {
+                    let actual =
+                        native_shape(&device, &logits, 1, vocabulary, &params, &[-1; 64], regime);
                     let mut expected = vec![f32::NEG_INFINITY; vocabulary];
                     expected[0] = 4.0;
                     if keep_second {
                         expected[vocabulary - 1] = second;
                     }
                     if actual != expected {
-                        let kept = |row: &[f32]| row.iter().enumerate().filter(|(_, value)| value.is_finite()).map(|(token, _)| token).collect::<Vec<_>>();
+                        let kept = |row: &[f32]| {
+                            row.iter()
+                                .enumerate()
+                                .filter(|(_, value)| value.is_finite())
+                                .map(|(token, _)| token)
+                                .collect::<Vec<_>>()
+                        };
                         mismatches.push(format!(
-                            "{:?}, V={vocabulary}, second={second}, top_p={top_p}, PARTS={parts:?}: kept {:?}, expected {:?}",
+                            "{:?}, V={vocabulary}, second={second}, top_p={top_p}, regime={regime:?}: kept {:?}, expected {:?}",
                             device.backend(),
                             kept(&actual),
                             kept(&expected)
@@ -942,8 +789,8 @@ fn native_shaping_matches_the_host_reference() {
 fn native_shaping_matches_the_host_reference_on(device: &seismic::Device) {
     let (logits, params, history) = fixture();
     let expected = host_reference(&logits, &params, &history);
-    for parts in partitions(device) {
-        let actual = native_shape(device, &logits, ROWS, VOCABULARY, &params, &history, parts);
+    for regime in regimes(ROWS) {
+        let actual = native_shape(device, &logits, ROWS, VOCABULARY, &params, &history, regime);
         assert_values(&actual, &expected);
     }
 }
@@ -971,8 +818,8 @@ fn cutoff_ties_and_history_counts_on(device: &seismic::Device) {
     history[VOCAB] = 5;
     history[VOCAB + 1] = 300;
     history[VOCAB + 2] = 300;
-    for parts in partitions(device) {
-        let actual = native_shape(device, &logits, 2, VOCAB, &params, &history, parts);
+    for regime in regimes(2) {
+        let actual = native_shape(device, &logits, 2, VOCAB, &params, &history, regime);
         assert_eq!(actual[5], 4.0);
         assert_eq!(actual[300], f32::NEG_INFINITY);
         assert_eq!(actual[400], f32::NEG_INFINITY);
@@ -990,7 +837,7 @@ fn cutoff_ties_and_history_counts_on(device: &seismic::Device) {
 }
 
 #[test]
-fn native_shaping_matches_the_ordered_semantics_at_full_vocabulary_for_every_partition_count() {
+fn native_shaping_matches_the_ordered_semantics_at_full_vocabulary_across_regimes() {
     for device in devices() {
         ordered_semantics_at_full_vocabulary_on(&device);
     }
@@ -1036,16 +883,18 @@ fn ordered_semantics_at_full_vocabulary_on(device: &seismic::Device) {
             vocabulary,
             &params,
             &history,
-            partitions(device)[0],
+            regimes(rows)[0],
         );
-        for parts in &partitions(device)[1..] {
-            let other = native_shape(device, &logits, rows, vocabulary, &params, &history, *parts);
+        for regime in &regimes(rows)[1..] {
+            let other = native_shape(
+                device, &logits, rows, vocabulary, &params, &history, *regime,
+            );
             assert!(
                 other
                     .iter()
                     .zip(&base)
                     .all(|(a, b)| a.to_bits() == b.to_bits()),
-                "V {vocabulary}: PARTS {parts:?} changes the result"
+                "V {vocabulary}: regime {regime:?} changes the result"
             );
         }
         for row in 0..rows {
@@ -1077,14 +926,14 @@ fn ordered_semantics_at_full_vocabulary_on(device: &seismic::Device) {
             (0..kept.len()).collect::<Vec<_>>(),
             "the reference keeps the lowest indices"
         );
-        for parts in partitions(device) {
-            let out = native_shape(device, &logits, 1, vocabulary, &params, &[-1; 64], parts);
+        for regime in regimes(1) {
+            let out = native_shape(device, &logits, 1, vocabulary, &params, &[-1; 64], regime);
             let survivors = (0..vocabulary)
                 .filter(|t| out[*t] > f32::NEG_INFINITY)
                 .collect::<Vec<_>>();
             assert_eq!(
                 survivors, kept,
-                "V {vocabulary} top-p {top_p} PARTS {parts:?}"
+                "V {vocabulary} top-p {top_p} regime {regime:?}"
             );
         }
     }
@@ -1098,7 +947,7 @@ fn ordered_semantics_at_full_vocabulary_on(device: &seismic::Device) {
         1000,
         &[1.0, 5.0, 0.5, 0.1, 1.0, 0.0, 0.0, 0.0],
         &[-1; 64],
-        partitions(device)[0],
+        regimes(1)[0],
     );
     assert!(out.iter().all(|v| *v != f32::NEG_INFINITY));
 }
@@ -1156,9 +1005,9 @@ fn constrained_shaping_ranks_only_admitted_tokens_on(device: &seismic::Device) {
             &constrained,
             &params,
             &history,
-            partitions(device)[0],
+            regimes(rows)[0],
         );
-        for parts in &partitions(device)[1..] {
+        for regime in &regimes(rows)[1..] {
             let other = native_shape_constrained(
                 device,
                 &logits,
@@ -1168,14 +1017,14 @@ fn constrained_shaping_ranks_only_admitted_tokens_on(device: &seismic::Device) {
                 &constrained,
                 &params,
                 &history,
-                *parts,
+                *regime,
             );
             assert!(
                 other
                     .iter()
                     .zip(&base)
                     .all(|(a, b)| a.to_bits() == b.to_bits()),
-                "V {vocabulary}: PARTS {parts:?} changes the result"
+                "V {vocabulary}: regime {regime:?} changes the result"
             );
         }
         for row in 0..rows {
@@ -1212,7 +1061,7 @@ fn constrained_shaping_ranks_only_admitted_tokens_on(device: &seismic::Device) {
             vocabulary,
             &params[..8],
             &history[..64],
-            partitions(device)[0],
+            regimes(1)[0],
         );
         assert!((0..vocabulary)
             .filter(|token| admitted(*token))
@@ -1229,7 +1078,7 @@ fn constrained_shaping_ranks_only_admitted_tokens_on(device: &seismic::Device) {
             &mask,
             &constrained,
             &draws,
-            partitions(device)[0],
+            regimes(rows)[0],
         );
         for row in [0usize, 1] {
             assert_eq!(sampled[2 * row + 1], 0, "V {vocabulary} row {row} status");
@@ -1248,7 +1097,7 @@ fn constrained_shaping_ranks_only_admitted_tokens_on(device: &seismic::Device) {
 }
 
 #[test]
-fn native_sampling_statuses_ties_masks_and_winners_are_partition_invariant() {
+fn native_sampling_statuses_ties_masks_and_winners_are_regime_invariant() {
     for device in devices() {
         sampling_statuses_ties_masks_and_winners_on(&device);
     }
@@ -1302,9 +1151,9 @@ fn sampling_statuses_ties_masks_and_winners_on(device: &seismic::Device) {
             &mask,
             &constrained,
             &draws,
-            partitions(device)[0],
+            regimes(rows)[0],
         );
-        for parts in &partitions(device)[1..] {
+        for regime in &regimes(rows)[1..] {
             assert_eq!(
                 native_sample(
                     device,
@@ -1314,10 +1163,10 @@ fn sampling_statuses_ties_masks_and_winners_on(device: &seismic::Device) {
                     &mask,
                     &constrained,
                     &draws,
-                    *parts
+                    *regime
                 ),
                 base,
-                "V {vocabulary}: PARTS {parts:?} changes the winners"
+                "V {vocabulary}: regime {regime:?} changes the winners"
             );
         }
         for row in 0..rows {
@@ -1375,7 +1224,11 @@ fn cpu_flattened_spans_match_the_host_references_at_every_split() {
         (2, 33 * units + 5),
     ] {
         let label = format!("{rows} rows of {vocabulary} tokens on {units} participants");
-        let logits = logits_pattern(rows * vocabulary, (rows * 31 + vocabulary) as u64, vocabulary < 64);
+        let logits = logits_pattern(
+            rows * vocabulary,
+            (rows * 31 + vocabulary) as u64,
+            vocabulary < 64,
+        );
         let words = vocabulary.div_ceil(32);
         // Odd rows admit every other token; greedy and Gumbel draws alternate.
         let constrained = (0..rows).map(|row| (row % 2) as i32).collect::<Vec<_>>();
@@ -1389,7 +1242,16 @@ fn cpu_flattened_spans_match_the_host_references_at_every_split() {
                 }
             })
             .collect::<Vec<u32>>();
-        let sampled = native_sample(&device, &logits, rows, vocabulary, &mask, &constrained, &draws, None);
+        let sampled = native_sample(
+            &device,
+            &logits,
+            rows,
+            vocabulary,
+            &mask,
+            &constrained,
+            &draws,
+            RowRegime::General,
+        );
         for row in 0..rows {
             let draw: [u32; 6] = draws[row * 6..row * 6 + 6].try_into().unwrap();
             let expected = sample_reference(
@@ -1398,14 +1260,32 @@ fn cpu_flattened_spans_match_the_host_references_at_every_split() {
                 constrained[row] != 0,
                 draw,
             );
-            assert_sampled(&format!("{label}: sampled row {row}"), (sampled[2 * row], sampled[2 * row + 1]), &expected);
+            assert_sampled(
+                &format!("{label}: sampled row {row}"),
+                (sampled[2 * row], sampled[2 * row + 1]),
+                &expected,
+            );
         }
 
         let params = shaping.repeat(rows);
         let history = (0..rows * 64)
-            .map(|i| if i % 5 == 0 { ((i * 7) % vocabulary) as i32 } else { -1 })
+            .map(|i| {
+                if i % 5 == 0 {
+                    ((i * 7) % vocabulary) as i32
+                } else {
+                    -1
+                }
+            })
             .collect::<Vec<_>>();
-        let shaped = native_shape(&device, &logits, rows, vocabulary, &params, &history, None);
+        let shaped = native_shape(
+            &device,
+            &logits,
+            rows,
+            vocabulary,
+            &params,
+            &history,
+            RowRegime::General,
+        );
         for row in 0..rows {
             let (expected, cuts) = shaping_reference(
                 &logits[row * vocabulary..(row + 1) * vocabulary],
@@ -1444,18 +1324,32 @@ mod decision_rules {
         // other removes it.
         let at = weight(0.05 + 3.0 * step(0.05));
         assert!(at.value >= MIN_P.value);
-        assert!(selected(&[true], &[false], |_| vec![Cut { quantity: at, boundary: MIN_P }]).is_empty());
+        assert!(selected(&[true], &[false], |_| vec![Cut {
+            quantity: at,
+            boundary: MIN_P
+        }])
+        .is_empty());
     }
 
     #[test]
     fn a_mask_flip_far_from_its_cut_is_rejected() {
         // Removed far above the cut, and kept far below it.
         let (above, below) = (weight(0.2), weight(0.001));
-        let cut = |token: usize| vec![Cut { quantity: [above, below][token], boundary: MIN_P }];
+        let cut = |token: usize| {
+            vec![Cut {
+                quantity: [above, below][token],
+                boundary: MIN_P,
+            }]
+        };
         assert_eq!(selected(&[true, false], &[false, true], cut), [0, 1]);
         // A close cut excuses only its own token.
         let at = weight(0.05);
-        let cuts = |token: usize| vec![Cut { quantity: [at, below][token], boundary: MIN_P }];
+        let cuts = |token: usize| {
+            vec![Cut {
+                quantity: [at, below][token],
+                boundary: MIN_P,
+            }]
+        };
         assert_eq!(selected(&[true, false], &[false, true], cuts), [1]);
     }
 
@@ -1481,7 +1375,10 @@ mod decision_rules {
         let exact = [Quantity::exact(1.0), Quantity::exact(1.0)];
         assert_eq!(chosen(&exact, &[0], &[1]), [0]);
         assert_eq!(chosen(&exact, &[0], &[usize::MAX]), [0]);
-        assert_eq!(chosen(&[Quantity::INELIGIBLE, Quantity::INELIGIBLE], &[0], &[1]), [0]);
+        assert_eq!(
+            chosen(&[Quantity::INELIGIBLE, Quantity::INELIGIBLE], &[0], &[1]),
+            [0]
+        );
     }
 
     #[test]
@@ -1490,8 +1387,16 @@ mod decision_rules {
         // cut. The other keeps the lowest and removes the highest instead,
         // each beyond rounding of the cut, while the near-cut token agrees.
         let tokens = [weight(0.4), weight(0.05 + 3.0 * step(0.05)), weight(0.01)];
-        let cut = |token: usize| vec![Cut { quantity: tokens[token], boundary: MIN_P }];
-        assert_eq!(selected(&[true, true, false], &[false, true, true], cut), [0, 2]);
+        let cut = |token: usize| {
+            vec![Cut {
+                quantity: tokens[token],
+                boundary: MIN_P,
+            }]
+        };
+        assert_eq!(
+            selected(&[true, true, false], &[false, true, true], cut),
+            [0, 2]
+        );
         // A top-k whose k-th and next are a rounding apart is unsettled.
         assert!(settled(&tokens, 1));
         assert!(!settled(&[weight(0.4), weight(0.4 + step(0.4))], 1));

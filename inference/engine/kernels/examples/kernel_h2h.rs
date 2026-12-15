@@ -1,45 +1,32 @@
-//! The CPU kernel head-to-head's Magnitude side: `project_rows` (a stage
-//! launch, then the rows launch) through the CPU backend's pool, timed per
-//! quant × shape × activation rows, at every `ROWS` × `INT8` configuration
-//! the declaration offers, at one pool size a process. llama.cpp's side is
-//! `campaigns/cpu-kernels/scripts/ggml-build.sh`'s `ggml-mul-mat`, which
-//! reads the same data files and prints the same JSONL.
+//! Compare the CPU `project_rows` entry with ggml-mul-mat on identical GGUF
+//! weights and F32 activations. Use one process per worker count.
 //!
-//! `kernel_h2h --write-data DIR [--quants a,b] [--shapes NxK,..]` writes the
-//! shared data: GGUF blocks of each quant × shape (`w-QUANT-NxK.bin`:
-//! random codes, scale fields set so a row dot with unit-normal activations
-//! is of order one) and 512 unit-normal F32
-//! activation rows per K (`x-K.bin`). `kernel_h2h --data DIR --threads T
-//! --rotation-bytes B --host H --cpu C --placement P [--quants a,b]
-//! [--shapes NxK,..] [--rows 1,..] [--search full|forms|default]` prints one
-//! line per cell and choice.
+//! `kernel_h2h --write-data DIR [--quants a,b] [--shapes NxK,..]` writes
+//! `w-QUANT-NxK.bin` and 512 activation rows per K in `x-K.bin`.
+//! `kernel_h2h --data DIR --threads T --rotation-bytes B --host H --cpu C
+//! --placement P [--quants a,b] [--shapes NxK,..] [--rows 1,..]
+//! [--search full|forms|default] [--seconds S]` prints JSONL.
 //!
-//! Cold weights: a call's weights are one of `ceil(B / weight bytes)`
-//! copies, called in turn in one pass (one pool job, a barrier between
-//! calls), so with B at least four times the host's last-level cache no
-//! call finds its weights cached, as in a model step. The 512-row prefill
-//! reads its weights once a call and is arithmetic-bound, so it takes one
-//! copy. A sample is one pass; its time is per call.
+//! Each sample replays a batch over independent copies of the weights.
+//! For up to eight activation rows, choose B well above the last-level
+//! cache size to approximate the weight traffic of a model step. Larger
+//! batches use a single copy. Times are per call over 20 passes.
 //!
-//! Search: one pass of each form (`INT8`) at the default `ROWS`; the forms
-//! within twice the fastest are searched over every `ROWS`, one pass each,
-//! and those within 1.25 times the fastest get two more; the fastest by its
-//! median, the default, and the default's ROWS in the other form are then
-//! timed over 20 passes; `--search forms` times the default and that other
-//! form alone, `--search default` the default alone. `--seconds S` times each
-//! printed configuration for about `S` seconds more first (`seismic::measure`,
-//! a `Stop::Count` of 50 ms samples), so a sampling profiler's stops fall in
-//! the timed cell, not in the seconds of setup before it: a line on stderr,
-//! `repeating ..`, marks its start. Each printed
-//! configuration is checked against an f64 reference on 64 of its weight
-//! rows (`rel_err`, the relative RMS error), and must hold every value
-//! within the int8-activation bound (`within`): half a 256-value block's
-//! quantization step times |w| per product, plus 1e-4 of the magnitude sum.
+//! `default` measures the serving row regime with the default precision
+//! contract. `forms` adds Exact. `full` (the default) also measures both
+//! contracts without a row specialization and reports the fastest passing
+//! case, plus the two serving cases, each once. The compiler chooses all
+//! tiling and operand representations. Each case checks up to 64 columns
+//! against an f64 dot product. `--seconds S` repeats each reported case in
+//! 50 ms samples after a `repeating ...` marker on stderr for profilers.
 
 use magnitude_ggml::Encoding;
-use magnitude_kernels::project_rows;
+use magnitude_kernels::entries::project_rows;
+use seismic::kernel::RowRegime;
 use seismic::measure::{measure, Measure, Pending, Stop, Work};
-use seismic::{BackendName, Device, Element, GgufScales, NativeSpecialization, OperandRecipe, Tensor};
+use seismic::{
+    BackendName, Charges, Element, GgufScales, GraphTiming, OperandRecipe, Point, PrecisionContract, Tensor,
+};
 
 /// A block's scale field, set so the block's largest code reaches `reach`:
 /// an f16 at a byte offset; an f16 whose four nibbles are the top nibbles
@@ -57,8 +44,16 @@ enum Scale {
 /// code (mxfp4) and odd (q1_0) classes the head-to-head has timed, and every
 /// grid type (iq1_s .. iq3_s).
 const QUANTS: [(&str, Encoding, &[Scale]); 14] = [
-    ("q4_k", Encoding::Q4K, &[Scale::F16(0, 945.0), Scale::F16(2, 63.0)]),
-    ("q5_k", Encoding::Q5K, &[Scale::F16(0, 1953.0), Scale::F16(2, 63.0)]),
+    (
+        "q4_k",
+        Encoding::Q4K,
+        &[Scale::F16(0, 945.0), Scale::F16(2, 63.0)],
+    ),
+    (
+        "q5_k",
+        Encoding::Q5K,
+        &[Scale::F16(0, 1953.0), Scale::F16(2, 63.0)],
+    ),
     ("q6_k", Encoding::Q6K, &[Scale::F16(208, 4096.0)]),
     ("q8_0", Encoding::Q8_0, &[Scale::F16(0, 127.0)]),
     ("iq4_nl", Encoding::Iq4Nl, &[Scale::F16(0, 128.0)]),
@@ -105,12 +100,21 @@ fn source(encoding: Encoding) -> Element {
 /// Bytes and values of one GGUF block of `encoding`.
 fn block(encoding: Encoding) -> (usize, usize) {
     let values = source(encoding).logical_group().expect("a source has packets");
-    (source(encoding).canonical_byte_len(&[1, values]).expect("a packet's bytes") as usize, values as usize)
+    (
+        source(encoding)
+            .canonical_byte_len(&[1, values])
+            .expect("a packet's bytes") as usize,
+        values as usize,
+    )
 }
 
 fn write_data(dir: &std::path::Path, quants: &[String], shapes: &[(usize, usize)]) {
     std::fs::create_dir_all(dir).expect("data directory");
-    for (index, (name, encoding, fields)) in QUANTS.iter().enumerate().filter(|(_, q)| quants.iter().any(|s| s == q.0)) {
+    for (index, (name, encoding, fields)) in QUANTS
+        .iter()
+        .enumerate()
+        .filter(|(_, q)| quants.iter().any(|s| s == q.0))
+    {
         let (bytes, values) = block(*encoding);
         for &(n, k) in shapes {
             let mut rng = Rng((index * 7919 + n * 31 + k) as u64);
@@ -121,9 +125,8 @@ fn write_data(dir: &std::path::Path, quants: &[String], shapes: &[(usize, usize)
                 let reach = scale * (0.5 + rng.unit() as f32);
                 for field in *fields {
                     match *field {
-                        Scale::F16(at, magnitude) => {
-                            block[at..at + 2].copy_from_slice(&seismic::f16_bits(reach / magnitude).to_le_bytes())
-                        }
+                        Scale::F16(at, magnitude) => block[at..at + 2]
+                            .copy_from_slice(&seismic::f16_bits(reach / magnitude).to_le_bytes()),
                         Scale::F16Nibbles(at, magnitude) => {
                             let bits = seismic::f16_bits(reach / magnitude);
                             for (i, word) in block[at..at + 8].chunks_exact_mut(2).enumerate() {
@@ -132,7 +135,9 @@ fn write_data(dir: &std::path::Path, quants: &[String], shapes: &[(usize, usize)
                                 word.copy_from_slice(&(kept | (top << 12)).to_le_bytes());
                             }
                         }
-                        Scale::E8M0(at, magnitude) => block[at] = (128.0 + (reach / magnitude).log2().round()) as u8,
+                        Scale::E8M0(at, magnitude) => {
+                            block[at] = (128.0 + (reach / magnitude).log2().round()) as u8
+                        }
                     }
                 }
             }
@@ -148,8 +153,11 @@ fn write_data(dir: &std::path::Path, quants: &[String], shapes: &[(usize, usize)
             let (u, v) = (rng.unit().max(f64::MIN_POSITIVE), rng.unit());
             ((-2.0 * u.ln()).sqrt() * (std::f64::consts::TAU * v).cos()) as f32
         });
-        std::fs::write(dir.join(format!("x-{k}.bin")), normal.flat_map(f32::to_le_bytes).collect::<Vec<_>>())
-            .expect("activations file");
+        std::fs::write(
+            dir.join(format!("x-{k}.bin")),
+            normal.flat_map(f32::to_le_bytes).collect::<Vec<_>>(),
+        )
+        .expect("activations file");
     }
 }
 
@@ -159,64 +167,187 @@ struct Check {
     rows: Vec<usize>,
     reference: Vec<f64>,
     bound: Vec<f64>,
+    exact_bound: Vec<f64>,
 }
 
 impl Check {
     fn new(element: Element, encoding: Encoding, gguf: &[u8], x: &[f32], n: usize, k: usize) -> Self {
         let row_bytes = gguf.len() / n;
         // Eight groups of eight rows spread over the matrix.
-        let groups = (0..CHECKED / 8).map(|g| g * n / 8 / 8 * 8);
+        let (groups, size) = if n < CHECKED { (1, n) } else { (CHECKED / 8, 8) };
         let mut rows = Vec::new();
         let mut weights = Vec::new();
-        for first in groups {
+        for group in 0..groups {
+            let first = group * n / groups / size * size;
+            let shape = [1, size as u64, k as u64];
             let packed = element
-                .repack_host(source(encoding), &[8, k as u64], &gguf[first * row_bytes..(first + 8) * row_bytes])
+                .repack_host(
+                    source(encoding),
+                    &shape,
+                    &gguf[first * row_bytes..(first + size) * row_bytes],
+                )
                 .expect("checked rows repack");
-            weights.extend(element.decode_host(&[8, k as u64], &packed).expect("checked rows decode"));
-            rows.extend(first..first + 8);
+            weights.extend(element.decode_host(&shape, &packed).expect("checked rows decode"));
+            rows.extend(first..first + size);
         }
-        let (mut reference, mut bound) = (Vec::new(), Vec::new());
+        let (mut reference, mut bound, mut exact_bound) = (Vec::new(), Vec::new(), Vec::new());
+        // A rounded product and K additions in binary32. Keep the original
+        // int8 step allowance only for contracts that admit operand rounding.
+        let ku = (k + 1) as f64 * f32::EPSILON as f64 / 2.0;
+        let gamma = ku / (1.0 - ku);
         for x in x.chunks_exact(k) {
-            let steps = x.chunks(256).map(|run| run.iter().fold(0f32, |m, v| m.max(v.abs())) as f64 / 127.0).collect::<Vec<_>>();
+            let steps = x
+                .chunks(256)
+                .map(|run| run.iter().fold(0f32, |m, v| m.max(v.abs())) as f64 / 127.0)
+                .collect::<Vec<_>>();
             for w in weights.chunks_exact(k) {
                 let exact = w.iter().zip(x).map(|(w, x)| w * *x as f64).sum::<f64>();
-                let rounding = w.iter().enumerate().map(|(i, w)| w.abs() * steps[i / 256] * 0.5).sum::<f64>();
+                let rounding = w
+                    .iter()
+                    .enumerate()
+                    .map(|(i, w)| w.abs() * steps[i / 256] * 0.5)
+                    .sum::<f64>();
                 let magnitude = w.iter().zip(x).map(|(w, x)| (w * *x as f64).abs()).sum::<f64>();
                 reference.push(exact);
-                bound.push(rounding + 1e-4 * magnitude);
+                let limit = rounding + 1e-4 * magnitude;
+                bound.push(limit);
+                exact_bound.push(limit.min(gamma * magnitude));
             }
         }
-        Self { rows, reference, bound }
+        Self {
+            rows,
+            reference,
+            bound,
+            exact_bound,
+        }
     }
     /// Relative RMS error of `y` (activation-major, `n` columns) and whether
     /// every checked value is within its bound.
-    fn judge(&self, y: &[f32], n: usize) -> (f64, bool) {
+    fn judge(&self, y: &[f32], n: usize, precision: &PrecisionContract) -> (f64, bool) {
+        let limits = if precision == &PrecisionContract::Exact {
+            &self.exact_bound
+        } else {
+            &self.bound
+        };
         let (mut error, mut scale, mut within) = (0.0, 0.0, true);
         for (a, y) in y.chunks_exact(n).enumerate() {
             for (c, row) in self.rows.iter().enumerate() {
-                let (exact, bound) = (self.reference[a * CHECKED + c], self.bound[a * CHECKED + c]);
+                let i = a * self.rows.len() + c;
+                let (exact, bound) = (self.reference[i], limits[i]);
                 let difference = y[*row] as f64 - exact;
                 (error, scale) = (error + difference * difference, scale + exact * exact);
                 within &= difference.abs() <= bound;
             }
         }
-        ((error / scale).sqrt(), within)
+        ((error / scale.max(f64::MIN_POSITIVE)).sqrt(), within)
     }
 }
 
 fn arguments() -> std::collections::HashMap<String, String> {
     let words = std::env::args().skip(1).collect::<Vec<_>>();
-    words.chunks(2).map(|pair| (pair[0].trim_start_matches("--").to_owned(), pair.get(1).cloned().unwrap_or_default())).collect()
+    words
+        .chunks(2)
+        .map(|pair| {
+            (
+                pair[0].trim_start_matches("--").to_owned(),
+                pair.get(1).cloned().unwrap_or_default(),
+            )
+        })
+        .collect()
 }
 
-fn f32_tensor(device: &Device, shape: &[u64], values: &[f32]) -> Tensor {
-    Tensor::from_host(&seismic::Charges::tally(device), Element::f32(), shape, &values.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>())
-        .expect("an F32 tensor")
+fn f32_tensor(charges: &Charges, shape: &[u64], values: &[f32]) -> Tensor {
+    Tensor::from_host(
+        charges,
+        Element::f32(),
+        shape,
+        &values.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>(),
+    )
+    .expect("an F32 tensor")
 }
 
-fn quantiles(mut ms: Vec<f64>) -> [f64; 3] {
-    ms.sort_by(f64::total_cmp);
-    [0.5, 0.1, 0.9].map(|q| ms[((ms.len() - 1) as f64 * q).round() as usize])
+struct Trial {
+    point: Point,
+    config: String,
+    ms: [f64; SAMPLES],
+    rel_err: f64,
+    within: bool,
+}
+
+impl Trial {
+    fn prepare(
+        charges: &Charges,
+        source: &Tensor,
+        weights: &[Tensor],
+        check: &Check,
+        regime: RowRegime,
+        precision: PrecisionContract,
+    ) -> Self {
+        let device = charges.device();
+        let m = source.extents()[0] as usize;
+        let n = weights[0].extents()[1] as usize;
+        let label = if precision == PrecisionContract::Exact {
+            "exact"
+        } else {
+            "default"
+        };
+        let kernel = device
+            .prepare_kernel_with_regime::<project_rows::Entry>(
+                &project_rows::Spec {
+                    a: source.element(),
+                    w: weights[0].element(),
+                    y: Element::f32(),
+                    has_weight_scale: false,
+                    has_weight_bound: false,
+                    precision: precision.clone(),
+                },
+                regime,
+            )
+            .expect("prepare project_rows");
+        let mut out = f32_tensor(charges, &[m as u64, 1, n as u64], &vec![f32::NAN; m * n]);
+        let mut batch = device.batch();
+        for weight in weights {
+            batch
+                .enqueue(
+                    &kernel,
+                    &project_rows::Args {
+                        source,
+                        weight,
+                        weight_scale: None,
+                        weight_bound: None,
+                        out: &mut out,
+                    },
+                    &Default::default(),
+                )
+                .expect("bind project_rows");
+        }
+        let point = batch
+            .into_measurement(charges, GraphTiming::Device, weights.len())
+            .expect("a placed rotation");
+        point
+            .submit(1)
+            .expect("warmup")
+            .wait()
+            .expect("warmup completion");
+        let y = out
+            .read_to_host()
+            .unwrap()
+            .chunks_exact(4)
+            .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+            .collect::<Vec<_>>();
+        let (rel_err, within) = check.judge(&y, n, &precision);
+        Self {
+            point,
+            config: format!("regime={regime:?},precision={label}"),
+            ms: [0.; SAMPLES],
+            rel_err,
+            within,
+        }
+    }
+
+    fn quantile(&self, q: f64) -> f64 {
+        self.ms[((SAMPLES - 1) as f64 * q).round() as usize]
+    }
 }
 
 fn main() {
@@ -229,146 +360,188 @@ fn start() {
         Some(list) => list.split(',').map(str::to_owned).collect::<Vec<_>>(),
         None => all,
     };
-    let shapes = selected("shapes", SHAPES.iter().map(|(n, k)| format!("{n}x{k}")).collect());
+    let shapes = selected("shapes", SHAPES.iter().map(|(n, k)| format!("{n}x{k}")).collect())
+        .into_iter()
+        .map(|shape| {
+            let (n, k) = shape.split_once('x').expect("a shape is NxK");
+            (
+                n.parse::<usize>().expect("N is a count"),
+                k.parse::<usize>().expect("K is a count"),
+            )
+        })
+        .collect::<Vec<_>>();
     let quants = selected("quants", QUANTS.iter().map(|q| q.0.to_owned()).collect());
-    if let Some(dir) = options.get("write-data") {
-        let shapes = shapes
+    for name in &quants {
+        let &(_, encoding, _) = QUANTS
             .iter()
-            .map(|shape| {
-                let (n, k) = shape.split_once('x').expect("a shape is NxK");
-                (n.parse().expect("N is a count"), k.parse().expect("K is a count"))
-            })
-            .collect::<Vec<_>>();
+            .find(|q| q.0 == name.as_str())
+            .expect("unknown quant");
+        let (_, width) = block(encoding);
+        for &(n, k) in &shapes {
+            assert!(
+                n > 0 && k > 0 && k % 32 == 0 && k % width == 0,
+                "invalid {name} projection {n}x{k}"
+            );
+        }
+    }
+    if let Some(dir) = options.get("write-data") {
         return write_data(std::path::Path::new(dir), &quants, &shapes);
     }
-    let option = |name: &str| options.get(name).unwrap_or_else(|| panic!("--{name} is required")).clone();
-    let threads = option("threads").parse::<std::num::NonZeroUsize>().expect("--threads is a positive count");
-    // The pool every CPU device of the process shares (`seismic_cpu::open_host`),
-    // held so the device opened next runs on exactly `threads` participants;
-    // what it holds of its own is charged to a tally of host RAM's.
+    let option = |name: &str| {
+        options
+            .get(name)
+            .unwrap_or_else(|| panic!("--{name} is required"))
+            .clone()
+    };
+    let threads = option("threads")
+        .parse::<std::num::NonZeroUsize>()
+        .expect("--threads is a positive count");
+    // Keep the process-wide CPU pool alive so the device uses the requested thread count.
     let host = std::sync::Arc::new(seismic::memory::Tally::unbounded(seismic::StoreIdentity::HostRam));
     let pool = seismic_cpu::open_host(threads, host).expect("the host pool");
-    assert_eq!(pool.executor.workers(), threads.get(), "the pool has the asked participants");
-    let device = seismic::Devices::discover(&[]).unwrap().open_backend(BackendName::Cpu).expect("the CPU device");
+    assert_eq!(
+        pool.executor.workers(),
+        threads.get(),
+        "the pool has the asked participants"
+    );
+    let device = seismic::Devices::discover(&[])
+        .unwrap()
+        .open_backend(BackendName::Cpu)
+        .expect("the CPU device");
     let charges = seismic::Charges::tally(&device);
-    let rotation: usize = option("rotation-bytes").parse().expect("--rotation-bytes is a byte count");
+    let rotation: usize = option("rotation-bytes")
+        .parse()
+        .expect("--rotation-bytes is a byte count");
     let data = std::path::PathBuf::from(option("data"));
-    // `--search`: `full` (the default) searches every ROWS x INT8; `forms`
-    // times the default and its ROWS in the other form; `default` the
-    // default alone. Only the configurations timed are formed.
-    let search = options.get("search").map_or("full", String::as_str).to_owned();
-    assert!(matches!(search.as_str(), "full" | "forms" | "default"), "--search is full, forms or default");
-    let seconds = options.get("seconds").map(|s| s.parse::<f64>().expect("--seconds is a duration"));
-    let rows: Vec<usize> = selected("rows", ROWS.iter().map(usize::to_string).collect()).iter().map(|r| r.parse().unwrap()).collect();
-    let prefix = format!(
+    let choices = match options.get("search").map_or("full", String::as_str) {
+        "full" => 4,
+        "forms" => 2,
+        "default" => 1,
+        _ => panic!("--search is full, forms or default"),
+    };
+    let seconds = options
+        .get("seconds")
+        .map(|s| s.parse::<f64>().expect("--seconds is a duration"));
+    let rows: Vec<usize> = selected("rows", ROWS.iter().map(usize::to_string).collect())
+        .iter()
+        .map(|r| r.parse().unwrap())
+        .collect();
+    let prefix =
+        format!(
         "\"host\":\"{}\",\"cpu\":\"{}\",\"placement\":\"{}\",\"engine\":\"magnitude\",\"threads\":{threads}",
         option("host"), option("cpu"), option("placement")
     );
-    let empty = f32_tensor(&device, &[0], &[]);
+    assert!(
+        rows.iter().all(|&m| (1..=PREFILL).contains(&m)),
+        "rows must be in 1..={PREFILL}"
+    );
+    let max_rows = *rows.iter().max().expect("at least one row count");
     for &(name, encoding, _) in QUANTS.iter().filter(|q| quants.iter().any(|s| s == q.0)) {
-        for shape in &shapes {
-            let (n, k) = shape.split_once('x').map(|(n, k)| (n.parse::<usize>().unwrap(), k.parse::<usize>().unwrap())).expect("a shape NxK");
+        for &(n, k) in &shapes {
+            let shape = format!("{n}x{k}");
             let gguf = std::fs::read(data.join(format!("w-{name}-{shape}.bin"))).expect("weights file");
             let x = std::fs::read(data.join(format!("x-{k}.bin"))).expect("activations file");
-            let x = x.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect::<Vec<_>>();
-            let element = source(encoding).converted(device.backend().resident_layout(), OperandRecipe::Rounded).expect("a CPU layout");
-            let packed = element.repack_host(source(encoding), &[n as u64, k as u64], &gguf).expect("repack");
-            let copies = rotation.div_ceil(gguf.len()).max(1);
-            let weights = (0..copies).map(|_| Tensor::from_host(&charges, element, &[n as u64, k as u64], &packed).unwrap()).collect::<Vec<_>>();
-            let check = Check::new(element, encoding, &gguf, &x, n, k);
-            let elements = || project_rows::Elements { A: Element::f32(), W: element, Y: Element::f32() };
-            let offered = seismic::generated::native_offered::<project_rows::Entry>(&device, project_rows::native_entry_with(elements()).elements())
-                .unwrap()
-                .expect("a CPU project_rows");
-            let statics = [("G", 1), ("K", k), ("N", n), ("WS", 0), ("WB", 0)]
-                .into_iter()
-                .filter(|(name, _)| offered.implementation().statics.iter().any(|declared| declared == name))
-                .fold(NativeSpecialization::new(), |spec, (name, value)| spec.with_static(name, value as u64));
-            let default = offered.default_specialization(&statics).expect("a default configuration");
-            let chosen = |rows: u64, int8: u64| default.clone().with_param("ROWS", rows).with_param("INT8", int8);
-            let (rows_default, int8_default) = (default.param("ROWS").unwrap(), default.param("INT8").unwrap());
-            let timed = |(r, i): (u64, u64)| match search.as_str() {
-                "full" => true,
-                "forms" => r == rows_default,
-                _ => (r, i) == (rows_default, int8_default),
+            let x = x[..max_rows * k * 4]
+                .chunks_exact(4)
+                .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+                .collect::<Vec<_>>();
+            let element = source(encoding)
+                .converted(device.backend().resident_layout(), OperandRecipe::Rounded)
+                .expect("a CPU layout");
+            let dims = [1, n as u64, k as u64];
+            let packed = element
+                .repack_host(source(encoding), &dims, &gguf)
+                .expect("repack");
+            let copies = if rows.iter().any(|&m| m <= 8) {
+                rotation.div_ceil(gguf.len()).max(1)
+            } else {
+                1
             };
-            let configurations = [8, 4, 2, 1].into_iter().flat_map(|r| [(r, 1), (r, 0)]).filter(|c| timed(*c)).filter_map(|(r, i)| {
-                project_rows::native_for_device_with(&device, elements(), &chosen(r, i)).ok().map(|kernel| ((r, i), kernel))
-            });
-            let configurations = configurations.collect::<std::collections::BTreeMap<_, _>>();
+            let weights = (0..copies)
+                .map(|_| Tensor::from_host(&charges, element, &dims, &packed).unwrap())
+                .collect::<Vec<_>>();
+            let check = Check::new(element, encoding, &gguf, &x, n, k);
             for &m in &rows {
-                let activations = f32_tensor(&device, &[m as u64, k as u64], &x[..m * k]);
+                let activations = f32_tensor(&charges, &[m as u64, 1, k as u64], &x[..m * k]);
                 let calls = if m <= 8 { copies } else { 1 };
-                let args = |weight| project_rows::Args { source: &activations, weight, weight_scale: &empty, weight_bound: &empty };
-                let points = configurations
-                    .iter()
-                    .map(|(config, kernel)| (*config, kernel.point(&charges, weights[..calls].iter().map(args).collect()).expect("a placed rotation")))
-                    .collect::<std::collections::BTreeMap<_, _>>();
-                let pass = |config| {
-                    let pending = Work::submit(&points[&config], 1).expect("a pass");
-                    pending.seconds().expect("a timed pass") * 1e3 / calls as f64
+                let serving = [RowRegime::Decode, RowRegime::Verify, RowRegime::Prefill]
+                    .into_iter()
+                    .find(|r| r.served_row_range().unwrap().contains(&(m as u64)))
+                    .expect("a supported row count");
+                let mut trials: Vec<_> = [
+                    (serving, PrecisionContract::default()),
+                    (serving, PrecisionContract::Exact),
+                    (RowRegime::General, PrecisionContract::default()),
+                    (RowRegime::General, PrecisionContract::Exact),
+                ]
+                .into_iter()
+                .take(choices)
+                .map(|(regime, precision)| {
+                    Trial::prepare(
+                        &charges,
+                        &activations,
+                        &weights[..calls],
+                        &check,
+                        regime,
+                        precision,
+                    )
+                })
+                .collect();
+                // Interleave complete passes so thermal drift affects all cases.
+                for i in 0..SAMPLES {
+                    for trial in &mut trials {
+                        let pending = trial.point.submit(1).expect("a pass");
+                        trial.ms[i] = pending.seconds().expect("a timed pass") * 1e3
+                            / trial.point.calls_per_pass() as f64;
+                    }
+                }
+                for trial in &mut trials {
+                    trial.ms.sort_by(f64::total_cmp);
+                }
+                let best = if choices == 4 {
+                    trials
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, t)| t.within)
+                        .min_by(|(_, a), (_, b)| a.quantile(0.5).total_cmp(&b.quantile(0.5)))
+                        .map(|(i, _)| i)
+                } else {
+                    None
                 };
-                // Config `config` timed to SAMPLES passes in all, checked, and
-                // printed as `choice`.
-                let report = |choice: &str, config: (u64, u64), taken: &mut Vec<f64>| {
+                let report = |choice: &str, trial: &Trial| {
                     if let Some(seconds) = seconds {
-                        // The line a profiler waits for before it samples.
                         eprintln!("repeating {name} {shape} rows {m} for {seconds} s");
-                        // Samples of at least `SAMPLE_SECONDS` each, as many as fill `seconds`.
-                        let samples = std::num::NonZeroUsize::new((seconds / SAMPLE_SECONDS).ceil().max(1.0) as usize).unwrap();
-                        let how = Measure { stop: Stop::Count(samples), min_sample_seconds: SAMPLE_SECONDS };
-                        measure(&points[&config], &how, None).expect("a timed repeat");
+                        let samples =
+                            std::num::NonZeroUsize::new((seconds / SAMPLE_SECONDS).ceil().max(1.0) as usize)
+                                .unwrap();
+                        let how = Measure {
+                            stop: Stop::Count(samples),
+                            min_sample_seconds: SAMPLE_SECONDS,
+                        };
+                        measure(&trial.point, &how, None).expect("a timed repeat");
                     }
-                    while taken.len() < SAMPLES {
-                        taken.push(pass(config));
-                    }
-                    let [median, p10, p90] = quantiles(taken.clone());
-                    let y = configurations[&config].call(&charges, args(&weights[0])).expect("a checked call").value.read_to_host().unwrap();
-                    let y = y.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect::<Vec<_>>();
-                    let (rel_err, within) = check.judge(&y, n);
+                    let [median, p10, p90] = [0.5, 0.1, 0.9].map(|q| trial.quantile(q));
+                    let rel_err = if trial.rel_err.is_finite() {
+                        format!("{:.3e}", trial.rel_err)
+                    } else {
+                        "null".to_owned()
+                    };
                     println!(
-                        "{{{prefix},\"quant\":\"{name}\",\"shape\":\"{shape}\",\"rows\":{m},\"config\":\"ROWS={},INT8={}\",\"choice\":\"{choice}\",\"copies\":{calls},\"ms_median\":{median:.5},\"ms_p10\":{p10:.5},\"ms_p90\":{p90:.5},\"gbps\":{:.3},\"rel_err\":{rel_err:.3e},\"within\":{within}}}",
-                        config.0, config.1, gguf.len() as f64 / median / 1e6
+                        "{{{prefix},\"quant\":\"{name}\",\"shape\":\"{shape}\",\"rows\":{m},\"config\":\"{}\",\"choice\":\"{choice}\",\"copies\":{calls},\"ms_median\":{median:.5},\"ms_p10\":{p10:.5},\"ms_p90\":{p90:.5},\"gbps\":{:.3},\"rel_err\":{rel_err},\"within\":{}}}",
+                        trial.config, gguf.len() as f64 / median / 1e6, trial.within
                     );
                 };
-                pass((rows_default, int8_default));
-                let (default, other) = ((rows_default, int8_default), (rows_default, 1 - int8_default));
-                let mut samples = std::collections::BTreeMap::<(u64, u64), Vec<f64>>::new();
-                // Without the search, the formed configurations alone: the
-                // default, and with `forms` its ROWS in the other form.
-                if search != "full" {
-                    let reported = [("default", default), ("other_form", other)].into_iter().filter(|(_, c)| points.contains_key(c));
-                    for (choice, config) in reported.collect::<Vec<_>>() {
-                        report(choice, config, samples.entry(config).or_default());
+                if let Some(i) = best {
+                    report("best", &trials[i]);
+                }
+                for (i, label) in ["default", "other_form"]
+                    .into_iter()
+                    .take(trials.len())
+                    .enumerate()
+                {
+                    if Some(i) != best {
+                        report(label, &trials[i]);
                     }
-                    continue;
-                }
-                for form in [1, 0].into_iter().filter(|i| points.contains_key(&(rows_default, *i))) {
-                    samples.insert((rows_default, form), vec![pass((rows_default, form))]);
-                }
-                let fastest = |samples: &std::collections::BTreeMap<_, Vec<f64>>| samples.values().map(|s| quantiles(s.clone())[0]).fold(f64::INFINITY, f64::min);
-                let forms = samples.iter().filter(|(_, s)| s[0] <= 2.0 * fastest(&samples)).map(|(c, _)| c.1).collect::<Vec<_>>();
-                for config in points.keys().filter(|c| forms.contains(&c.1) && !samples.contains_key(c)).copied().collect::<Vec<_>>() {
-                    samples.insert(config, vec![pass(config)]);
-                }
-                let near = samples.iter().filter(|(_, s)| s[0] <= 1.25 * fastest(&samples)).map(|(c, _)| *c).collect::<Vec<_>>();
-                for config in near {
-                    let more = [pass(config), pass(config)];
-                    samples.get_mut(&config).unwrap().extend(more);
-                }
-                let best = *samples.iter().min_by(|a, b| quantiles(a.1.clone())[0].total_cmp(&quantiles(b.1.clone())[0])).unwrap().0;
-                // The fastest, the declared default, and the default's ROWS in
-                // the other form (INT8), each once: a run settles the
-                // default's choice between the forms.
-                let mut reported = vec![("best", best)];
-                if best != default {
-                    reported.push(("default", default));
-                }
-                if best != other && points.contains_key(&other) {
-                    reported.push(("other_form", other));
-                }
-                for (choice, config) in reported {
-                    report(choice, config, samples.entry(config).or_default());
                 }
             }
         }

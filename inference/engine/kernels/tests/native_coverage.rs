@@ -1,35 +1,51 @@
-//! Every native implementation of the kernel module forms, at its base
-//! configuration and in parallel, with the backend's real toolchain, so a
-//! formation-time refusal of any kernel or library source fails here whether
-//! or not a model run happens to launch it. The search of every authored
-//! preprocessor group is `seismic::coverage::cover`'s, which costs hours.
-
-use seismic::coverage::{form_bases, InProcess, Progress, Toolchain};
-use seismic::BackendName;
+//! Compile the entire checked entry catalog. Validate SPIR-V directly on every
+//! host. When a matching device is present, form with its production toolchain.
+#[path = "common/formation.rs"]
+mod formation;
+use seismic::{kernel::RowRegime, BackendName, PrecisionContract};
 
 fn every_entry_forms(backend: BackendName) {
-    let module = magnitude_kernels::module().unwrap();
-    let toolchain = Toolchain::open(backend).unwrap_or_else(|error| panic!("{backend:?} forms on this host: {error}"));
-    let coverage = form_bases(&module, &toolchain, &InProcess, &Progress::default()).unwrap();
-    assert!(
-        coverage.failures.is_empty() && coverage.unimplemented.is_empty(),
-        "{coverage}"
-    );
+    let target = formation::floor(backend);
+    let devices = seismic_native_tests::devices(&[backend]);
+    let mut exercised = Vec::new();
+    for (source, module) in formation::corpus() {
+        for (name, entry) in module.entries() {
+            let bindings = formation::base(entry);
+            let prepared = formation::compile(
+                &target,
+                source,
+                name,
+                &bindings,
+                PrecisionContract::default(),
+                RowRegime::General,
+            );
+            assert_eq!(prepared.target(), backend);
+            for device in &devices {
+                device
+                    .form_entry(source, name, &bindings, PrecisionContract::default(), RowRegime::General)
+                    .unwrap_or_else(|e| panic!("{name} on {backend:?}: {e}"));
+            }
+            exercised.push(name.clone());
+        }
+    }
+    exercised.sort();
+    assert!(!exercised.is_empty());
+    assert_eq!(exercised, magnitude_kernels::entries::ENTRY_NAMES);
 }
 
 #[test]
 fn every_vulkan_entry_forms() {
-    every_entry_forms(BackendName::Vulkan);
+    every_entry_forms(BackendName::Vulkan)
 }
-
-#[cfg(target_os = "macos")]
 #[test]
 fn every_metal_entry_forms() {
-    every_entry_forms(BackendName::Metal);
+    every_entry_forms(BackendName::Metal)
 }
-
-#[cfg(target_os = "linux")]
 #[test]
 fn every_cuda_entry_forms() {
-    every_entry_forms(BackendName::Cuda);
+    every_entry_forms(BackendName::Cuda)
+}
+#[test]
+fn every_cpu_entry_forms() {
+    every_entry_forms(BackendName::Cpu)
 }

@@ -1,10 +1,4 @@
-// Shared fixtures of the gated-attention entry tests (`attention.rs`,
-// `cuda_attention.rs`, `attention_k8v4.rs`), included textually: cases of rows with their controls, projections, weights and dense
-// history, the host model of the portable body, the devices, device tensors
-// and the row builders.
-
-include!("vulkan_prefill.rs");
-
+// Host equations, control data and tensor dimensions for gated attention.
 fn bf16_bits(value: f32) -> u16 {
     let bits = value.to_bits();
     ((bits + 0x7fff + ((bits >> 16) & 1)) >> 16) as u16
@@ -105,14 +99,7 @@ impl Case {
             .collect();
         let coordinates = rows
             .iter()
-            .flat_map(|row| {
-                [
-                    row.position,
-                    row.position + 3,
-                    row.position / 2,
-                    0,
-                ]
-            })
+            .flat_map(|row| [row.position, row.position + 3, row.position / 2, 0])
             .collect();
         let visible = rows
             .iter()
@@ -144,7 +131,10 @@ impl Case {
                 .collect(),
             coordinates,
             visible,
-            fresh: rows.iter().flat_map(|row| [row.fresh.0, row.fresh.1]).collect(),
+            fresh: rows
+                .iter()
+                .flat_map(|row| [row.fresh.0, row.fresh.1])
+                .collect(),
             destinations: rows.iter().map(|row| row.destination).collect(),
             history_key,
             history_value,
@@ -203,7 +193,10 @@ impl Case {
 
     /// `expected` where row `row` reads its key `o` (spans in order, then
     /// fresh rows) only when `reads(row, o)`: a WorkList prefill.
-    fn expected_reading(&self, reads: &dyn Fn(usize, usize) -> bool) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+    fn expected_reading(
+        &self,
+        reads: &dyn Fn(usize, usize) -> bool,
+    ) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
         self.expected_holding(reads, &|vector, _| vector.to_vec())
     }
 
@@ -221,11 +214,7 @@ impl Case {
             .map(|row| {
                 (0..kv)
                     .map(|head| {
-                        self.prepare(
-                            &self.key[(row * kv + head) * w..][..w],
-                            &self.key_norm,
-                            row,
-                        )
+                        self.prepare(&self.key[(row * kv + head) * w..][..w], &self.key_norm, row)
                     })
                     .collect::<Vec<_>>()
             })
@@ -258,7 +247,8 @@ impl Case {
                     let hi = self.visible[(row * self.spans + span) * 2 + 1];
                     for token in lo.max(0)..hi {
                         let at = (token as usize * kv + kv_head) * w;
-                        entries.push((&self.history_key[at..][..w], &self.history_value[at..][..w]));
+                        entries
+                            .push((&self.history_key[at..][..w], &self.history_value[at..][..w]));
                     }
                 }
                 for token in self.fresh[row * 2].max(0)..self.fresh[row * 2 + 1] {
@@ -301,7 +291,8 @@ impl Case {
                         .map(|((_, value), weight)| weight * f64::from(value[column]))
                         .sum::<f64>()
                         / denominator;
-                    let gate = f64::from(self.query_gate[(row * kv * g + head) * 2 * w + w + column]);
+                    let gate =
+                        f64::from(self.query_gate[(row * kv * g + head) * 2 * w + w + column]);
                     gated[(row * kv * g + head) * w + column] =
                         bf16((attended / (1.0 + (-gate).exp())) as f32);
                 }
@@ -325,188 +316,103 @@ impl Case {
     }
 }
 
-/// Metal on macOS, elsewhere Vulkan when present (both run the Metal
-/// decode/prefill contract with the same decode parameters), and the CPU
-/// device; a requested backend among them alone
-/// ([`seismic_native_tests::first_and_cpu`]).
 fn devices() -> Vec<Device> {
-    use BackendName::{Cpu, Metal, Vulkan};
-    let gpu = if cfg!(target_os = "macos") { Metal } else { Vulkan };
-    seismic_native_tests::first_and_cpu(&[gpu], &[gpu, Cpu])
+    seismic_native_tests::devices(&[
+        BackendName::Metal,
+        BackendName::Vulkan,
+        BackendName::Cuda,
+        BackendName::Cpu,
+    ])
 }
-
-fn is_cpu(device: &Device) -> bool {
-    device.backend() == BackendName::Cpu
-}
-
-#[allow(dead_code)]
-fn bf16_tensor(device: &Device, shape: &[usize], values: &[f32]) -> Tensor {
-    let shape = shape.iter().map(|x| *x as u64).collect::<Vec<_>>();
-    let bytes = values
-        .iter()
-        .flat_map(|value| bf16_bits(*value).to_le_bytes())
-        .collect::<Vec<_>>();
-    Tensor::from_host(&seismic::Charges::tally(device), Element::bf16(), &shape, &bytes).unwrap()
-}
-
-fn f32_tensor(device: &Device, shape: &[usize], values: &[f32]) -> Tensor {
-    let shape = shape.iter().map(|x| *x as u64).collect::<Vec<_>>();
-    let bytes = values
-        .iter()
-        .flat_map(|value| value.to_le_bytes())
-        .collect::<Vec<_>>();
-    Tensor::from_host(&seismic::Charges::tally(device), Element::f32(), &shape, &bytes).unwrap()
-}
-
-/// The history row tiles (256 rows) holding a row of any of the `visible`
-/// spans ([lo, hi) pairs): distinct and ascending, as the affine prefill
-/// entry's `history_tiles` lists them; one -1 when no row sees history.
-fn history_tiles(visible: &[i32]) -> Vec<i32> {
-    let tiles = visible
-        .chunks_exact(2)
-        .filter(|span| span[1] > span[0])
-        .flat_map(|span| span[0] / 256..=(span[1] - 1) / 256)
-        .collect::<std::collections::BTreeSet<_>>();
-    if tiles.is_empty() {
-        vec![-1]
-    } else {
-        tiles.into_iter().collect()
+impl Case {
+    fn input(&self, slab: usize) -> run::Input<'_> {
+        let f = self.geometry;
+        run::Input {
+            m: self.rows,
+            t: self.history_rows,
+            kv: f.kv,
+            g: f.g,
+            p: f.p,
+            s: f.s,
+            i: f.w(),
+            u: 0,
+            r: self.spans,
+            slab,
+            adjacent: false,
+            trailing: false,
+            inverse: false,
+            stored: false,
+            rounded: false,
+            softplus: false,
+            q: &self.query_gate,
+            gate: &[],
+            key: &self.key,
+            value: &self.value,
+            qn: &self.query_norm,
+            kn: &self.key_norm,
+            vn: &[],
+            sinks: &self.sinks,
+            components: &self.components,
+            freq: &self.frequencies,
+            amp: vec![1.; f.p],
+            coords: &self.coordinates,
+            visible: &self.visible,
+            fresh: &self.fresh,
+            destinations: &self.destinations,
+            selection: &[],
+            block: 1,
+            picks: &[],
+            selected: &[],
+            selected_slab: 1,
+            hk: &self.history_key,
+            hv: &self.history_value,
+            eps: self.epsilon,
+            scale: self.scale,
+        }
     }
 }
-
-fn i32_tensor(device: &Device, shape: &[usize], values: &[i32]) -> Tensor {
-    let shape = shape.iter().map(|x| *x as u64).collect::<Vec<_>>();
-    let bytes = values
-        .iter()
-        .flat_map(|value| value.to_le_bytes())
-        .collect::<Vec<_>>();
-    Tensor::from_host(&seismic::Charges::tally(device), Element::i32(), &shape, &bytes).unwrap()
-}
-
-fn bf16_values(tensor: &Tensor) -> Vec<f32> {
-    tensor
-        .read_to_host()
-        .unwrap()
-        .chunks_exact(2)
-        .map(|bytes| f32::from_bits(u32::from(u16::from_le_bytes([bytes[0], bytes[1]])) << 16))
-        .collect()
-}
-
-/// A prefill specialization in the Visible form: no WorkList bitmap (`B`,
-/// a static of the GPU natives, is 0).
-fn visible_prefill(device: &Device, specialization: NativeSpecialization) -> NativeSpecialization {
-    if is_cpu(device) {
-        specialization
-    } else {
-        specialization.with_static("B", 0)
-    }
-}
-
-/// A prefill's absent WorkList bitmap: `rows` rows of no words.
-fn no_selection(device: &Device, rows: usize) -> Tensor {
-    Tensor::from_host(&seismic::Charges::tally(device), Element::u32(), &[rows as u64, 0], &[]).unwrap()
-}
-
-/// A prefill's WorkList block keys `keys` (`BR`), carried by the extent of
-/// an empty table: 1 for a read of every visible row.
-#[allow(dead_code)]
-fn block_slots(device: &Device, keys: usize) -> Tensor {
-    Tensor::from_host(&seismic::Charges::tally(device), Element::i32(), &[0, keys as u64], &[]).unwrap()
-}
-
-/// The mix entries' `form` (`RA`, `RT`, `RO`, `VK`), carried by the extents
-/// of an empty table: half-split pairs over the leading columns, no output
-/// rotary, values of their own.
-#[allow(dead_code)]
-fn half_split_layout(device: &Device) -> Tensor {
-    Tensor::from_host(&seismic::Charges::tally(device), Element::i32(), &[0, 0, 0, 0, 0], &[]).unwrap()
-}
-
-/// The appends' `form` (`RA`, `RT`, `VK`): half-split leading, values of
-/// their own.
-#[allow(dead_code)]
-fn half_split_append_layout(device: &Device) -> Tensor {
-    Tensor::from_host(&seismic::Charges::tally(device), Element::i32(), &[0, 0, 0, 0], &[]).unwrap()
-}
-
-/// The dense entries' `form` (`RA`, `RT`, `RO`, `VK`, `KR`, `AB`): half-split
-/// leading, no output rotary, values of their own, no key rounding, no
-/// absorbed latent read.
-#[allow(dead_code)]
-fn dense_layout(device: &Device) -> Tensor {
-    Tensor::from_host(&seismic::Charges::tally(device), Element::i32(), &[0, 0, 0, 0, 0, 0, 0], &[]).unwrap()
-}
-
-/// The dense append's `form` (`RA`, `RT`, `VK`, `KR`): half-split leading,
-/// values of their own, no key rounding.
-#[allow(dead_code)]
-fn dense_append_layout(device: &Device) -> Tensor {
-    Tensor::from_host(&seismic::Charges::tally(device), Element::i32(), &[0, 0, 0, 0, 0], &[]).unwrap()
-}
-
-/// The dense mix entries' statics `specialization` with no key rounding
-/// (`KR`) and no index-list source (`KS`).
-#[allow(dead_code)]
-fn dense_statics(specialization: NativeSpecialization) -> NativeSpecialization {
-    specialization.with_static("KR", 0).with_static("AB", 0).with_static("KS", 0)
-}
-
-/// A dense entry's absent index-list source: `rows` rows of no picks
-/// (`KS` = 0) over an empty plane of `kv` heads of width `w` (`TS` = 0).
-#[allow(dead_code)]
-fn no_picks(device: &Device, rows: usize, kv: usize, w: usize) -> (Tensor, Tensor) {
-    (
-        Tensor::from_host(&seismic::Charges::tally(device), Element::i32(), &[rows as u64, 0], &[]).unwrap(),
-        Tensor::from_host(&seismic::Charges::tally(device), Element::bf16(), &[0, kv as u64, w as u64], &[]).unwrap(),
-    )
-}
-
-fn statics(geometry: Geometry) -> NativeSpecialization {
-    NativeSpecialization::new()
-        .with_static("KV", geometry.kv as u64)
-        .with_static("G", geometry.g as u64)
-        .with_static("P", geometry.p as u64)
-        .with_static("S", geometry.s as u64)
-}
-
-/// The `attention_*` family's statics of Qwen's form (attention.seismic):
-/// gates interleaved after each query head (I = W), no separate gate, one
-/// fresh layer, q/k norms, no value norm, half-split leading rotary pairs,
-/// no output rotary and values of its own.
-fn qwen_form(specialization: NativeSpecialization, geometry: Geometry) -> NativeSpecialization {
-    specialization
-        .with_static("I", geometry.w() as u64)
-        .with_static("U", 0)
-        .with_static("F", 1)
-        .with_static("NQ", 1)
-        .with_static("N", 1)
-        .with_static("NV", 0)
-        .with_static("RA", 0)
-        .with_static("RT", 0)
-        .with_static("RO", 0)
-        .with_static("VK", 0)
-}
-
-/// The declared decode `SLICES` (query-group splits across simdgroups, warps
-/// or subgroups) admissible for `geometry` with `simds` of them.
-fn decode_slices(geometry: Geometry, simds: u64) -> impl Iterator<Item = u64> {
-    [1u64, 2, 4, 8]
-        .into_iter()
-        .filter(move |slices| geometry.g as u64 % slices == 0 && simds % slices == 0)
-}
-
-const SMALL: Geometry = Geometry { kv: 2, g: 2, p: 4, s: 24 };
-const QWEN: Geometry = Geometry { kv: 4, g: 4, p: 32, s: 192 };
+const SMALL: Geometry = Geometry {
+    kv: 2,
+    g: 2,
+    p: 4,
+    s: 24,
+};
+const QWEN: Geometry = Geometry {
+    kv: 4,
+    g: 4,
+    p: 32,
+    s: 192,
+};
 
 /// Decode rows of two sequences: multi-span history with a gap, speculative
 /// rows seeing earlier fresh rows, a row with no destination, and a padding
 /// row that sees nothing.
 fn decode_rows(base: i32) -> Vec<Row> {
     vec![
-        Row { spans: vec![(0, base), (base + 7, base + 19)], fresh: (0, 1), destination: base + 40, position: base + 12 },
-        Row { spans: vec![(0, base), (base + 7, base + 19)], fresh: (0, 2), destination: base + 41, position: base + 13 },
-        Row { spans: vec![(base + 20, base + 33)], fresh: (2, 3), destination: -1, position: 13 },
-        Row { spans: vec![], fresh: (0, 0), destination: -1, position: 0 },
+        Row {
+            spans: vec![(0, base), (base + 7, base + 19)],
+            fresh: (0, 1),
+            destination: base + 40,
+            position: base + 12,
+        },
+        Row {
+            spans: vec![(0, base), (base + 7, base + 19)],
+            fresh: (0, 2),
+            destination: base + 41,
+            position: base + 13,
+        },
+        Row {
+            spans: vec![(base + 20, base + 33)],
+            fresh: (2, 3),
+            destination: -1,
+            position: 13,
+        },
+        Row {
+            spans: vec![],
+            fresh: (0, 0),
+            destination: -1,
+            position: 0,
+        },
     ]
 }
 
@@ -519,7 +425,12 @@ fn prefill_rows(rows: usize, history: i32) -> Vec<Row> {
         .map(|row| {
             let r = row as i32;
             if row + 2 >= rows {
-                Row { spans: vec![], fresh: (0, 0), destination: -1, position: 0 }
+                Row {
+                    spans: vec![],
+                    fresh: (0, 0),
+                    destination: -1,
+                    position: 0,
+                }
             } else if row < boundary {
                 Row {
                     spans: vec![(0, history / 2), (history / 2 + 9, history)],

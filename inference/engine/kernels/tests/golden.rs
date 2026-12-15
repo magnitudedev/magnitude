@@ -1,44 +1,51 @@
-//! Kernel-level golden harness for bit-exact refactoring of the native kernels.
+//! Hash the mutable results of typed Seismic entries at representative
+//! model geometries. The executable stays fixed while edits to computation
+//! bodies are loaded from disk. ABI changes require rebuilding the bindings.
 //!
-//! For every entry of the selected families it forms the native
-//! implementation of the opened device's backend at a covering sample of the
-//! declared parameter configurations (every configuration when the domain is
-//! small; otherwise the defaults, each single-parameter variation and a fixed
-//! pseudo-random sample, all filtered by `where`), runs representative shapes
-//! at the real Qwen3.5 geometry (real 4B GGUF weights where the model has
-//! them), and hashes every result and every `&mut` argument after the call.
-//! `record` writes the hashes (running each call twice to reject
-//! nondeterministic outputs); `compare` requires identical hashes for the
-//! same key set.
+//! Record mode repeats every case with fresh output and state buffers.
+//! Comparison requires the same set of outputs and identical bytes.
 //!
-//! Sources are read from `kernels/` under the run-time `CARGO_MANIFEST_DIR`
-//! through the dynamic API, so a record, an edit of the kernel sources and a
-//! compare run use one test binary.
+//! Choose `record` or `compare` in GOLDEN_MODE and set GOLDEN_DIR to the baseline
+//! directory. Model projections read GOLDEN_GGUF, the Qwen3.5-4B-Q4_K_M weights.
+//! Narrow the run with GOLDEN_FAMILIES, for example `projection,readout`.
 //!
-//! ```text
-//! GOLDEN_MODE=record|compare GOLDEN_DIR=<dir> GOLDEN_FAMILIES=projection,readout \
-//!   [GOLDEN_ENTRIES=dense_expand,...] [GOLDEN_GGUF=<Qwen3.5-4B-Q4_K_M.gguf>] \
-//!   cargo test --release -p magnitude-kernels --test golden -- --ignored --nocapture
-//! ```
-//!
-//! Families: projection, attention, recurrent, readout, routed, sampling,
-//! import, state, vision, plus `library` (every entry built on the projection
-//! library) and `all`.
+//! Optional filters include GOLDEN_ENTRIES, GOLDEN_VARIANTS, GOLDEN_SOURCES
+//! and GOLDEN_BACKEND. GOLDEN_VERBOSE prints each selected case.
+//! Families include projection, attention, recurrent,
+//! readout, routed, sampling, import, state, vision, library and all.
 
 use magnitude_ggml::Encoding;
-use seismic::dynamic::{Function, Module, Scalar, SignatureType, Tensor, TensorAccess, Value};
-use seismic::{BackendName, Device, Element, Layout, NativeSpecialization};
-use seismic_lang::checked::{CheckedModule, NativeImplementation};
+use magnitude_kernels::entries;
+use seismic::kernel::{
+    CertifiedTensor, FormedCompiledKernel, KernelEntry, RowRegime, StagedBindings,
+};
+use seismic::{BackendName, Device, Element, Layout, PrecisionContract, Tensor};
+use seismic_build::bindings::checked_modules;
 use seismic_lang::registry::{bf16_round, f16_bits};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+mod common;
 mod gguf_formats;
+#[path = "common/golden.rs"]
+mod golden_digest;
+#[path = "common/grouped.rs"]
+#[allow(
+    dead_code,
+    reason = "golden dispatches live sources and only needs the host reference"
+)]
+mod grouped;
+#[path = "common/tensors.rs"]
+mod tensors;
 
 use gguf_formats::{Format, Rng};
+use golden_digest::hash;
+use grouped::Tables;
 
 // ---------------------------------------------------------------------------
 // Values
@@ -98,31 +105,6 @@ fn i32_bytes(values: &[i32]) -> Vec<u8> {
 
 fn u32_bytes(values: &[u32]) -> Vec<u8> {
     values.iter().flat_map(|v| v.to_le_bytes()).collect()
-}
-
-/// A 128-bit content hash (two independent multiply-xorshift lanes over
-/// 8-byte words, then the length).
-fn hash(bytes: &[u8]) -> String {
-    let mix = |mut x: u64| {
-        x ^= x >> 33;
-        x = x.wrapping_mul(0xff51afd7ed558ccd);
-        x ^= x >> 33;
-        x = x.wrapping_mul(0xc4ceb9fe1a85ec53);
-        x ^ (x >> 33)
-    };
-    let (mut a, mut b) = (0x243f_6a88_85a3_08d3u64, 0x1319_8a2e_0370_7344u64);
-    let mut chunks = bytes.chunks_exact(8);
-    for chunk in &mut chunks {
-        let word = u64::from_le_bytes(chunk.try_into().unwrap());
-        a = mix(a ^ word).wrapping_add(0x9e37_79b9_7f4a_7c15);
-        b = mix(b.rotate_left(29) ^ word.wrapping_mul(0x2545_f491_4f6c_dd1d));
-    }
-    let mut tail = [0u8; 8];
-    tail[..chunks.remainder().len()].copy_from_slice(chunks.remainder());
-    let word = u64::from_le_bytes(tail);
-    a = mix(a ^ word ^ bytes.len() as u64);
-    b = mix(b ^ word.rotate_left(17) ^ (bytes.len() as u64).wrapping_mul(3));
-    format!("{a:016x}{b:016x}")
 }
 
 // ---------------------------------------------------------------------------
@@ -292,46 +274,148 @@ impl Gguf {
 // Cases
 // ---------------------------------------------------------------------------
 
-/// One argument. Shared tensors are uploaded once per case; mutable ones
-/// are recreated from their bytes for every run.
-#[derive(Clone)]
-enum Arg {
-    Shared(Tensor),
-    Mutable {
-        element: Element,
-        shape: Vec<u64>,
-        bytes: Vec<u8>,
-    },
-    Scalar(Scalar),
+/// Host image re-uploaded for every invocation of a stateful case.
+struct Initial {
+    element: Element,
+    shape: Vec<u64>,
+    bytes: Vec<u8>,
 }
 
-/// One call shape.
+impl Initial {
+    fn upload(&self, ctx: &Ctx) -> Tensor {
+        ctx.tensor(self.element, &self.shape, &self.bytes)
+    }
+}
+
+fn digest(tensor: &Tensor) -> String {
+    hash(&tensor.read_to_host().unwrap())
+}
+
+fn regime(rows: usize) -> RowRegime {
+    [RowRegime::Decode, RowRegime::Verify, RowRegime::Prefill]
+        .into_iter()
+        .find(|r| r.served_row_range().unwrap().contains(&(rows as u64)))
+        .unwrap_or(RowRegime::General)
+}
+
+type Digests = Vec<(&'static str, String)>;
+
 struct Case {
     label: String,
-    args: Vec<Arg>,
+    invoke: Box<dyn Fn(&Ctx) -> Digests>,
 }
 
-/// Element bindings and static dimensions shared by a list of cases.
+impl Case {
+    fn new(label: String, invoke: impl Fn(&Ctx) -> Digests + 'static) -> Self {
+        Self {
+            label,
+            invoke: Box::new(invoke),
+        }
+    }
+}
+
 struct Variant {
     label: String,
-    elements: Vec<(&'static str, Element)>,
-    statics: Vec<(&'static str, u64)>,
-    /// Configurations to run: every sampled one (true) or the first three.
-    every_configuration: bool,
     cases: Vec<Case>,
 }
 
+type Specialization = (&'static str, StagedBindings, PrecisionContract, RowRegime);
+
 struct Ctx {
+    sources: HashMap<String, Arc<str>>,
+    kernels: RefCell<HashMap<Specialization, Arc<FormedCompiledKernel>>>,
     device: Device,
     /// What its tensors and kernels allocate through: the device's tallies.
     charges: seismic::Charges,
     backend: BackendName,
     gguf: Option<Gguf>,
     /// Resident real weights by (tensor name, rows).
-    weights: std::cell::RefCell<HashMap<(String, usize), (Tensor, Format)>>,
+    weights: RefCell<HashMap<(String, usize), (Tensor, Format)>>,
 }
 
 impl Ctx {
+    fn load(device: Device, paths: &[PathBuf], gguf: Option<Gguf>) -> Self {
+        Self {
+            sources: live_sources(paths),
+            kernels: RefCell::default(),
+            charges: seismic::Charges::tally(&device),
+            backend: device.backend(),
+            device,
+            gguf,
+            weights: Default::default(),
+        }
+    }
+
+    /// Golden state cases place all logical rows in a single physical slab.
+    fn state<const N: usize>(&self, planes: [&Initial; N]) -> (seismic::SlabTensor, [Tensor; N]) {
+        let rows = planes[0].shape[0];
+        let regions = planes.map(|plane| {
+            assert_eq!(plane.shape[0], rows);
+            seismic::SlabRegion {
+                element: plane.element,
+                row_shape: plane.shape[1..].to_vec(),
+            }
+        });
+        let store = common::slab_tensor(&self.device, rows, rows, &regions);
+        store.add_slab(seismic::SlabFill::Zeroed).unwrap();
+        let tensors = std::array::from_fn(|i| {
+            store
+                .region_rows(i, 0, rows)
+                .unwrap()
+                .write_from_host(&planes[i].bytes)
+                .unwrap();
+            store.logical_region(i).unwrap()
+        });
+        (store, tensors)
+    }
+
+    fn zeros(&self, element: Element, shape: &[u64]) -> Tensor {
+        Tensor::zeros(&self.charges, element, shape).unwrap()
+    }
+
+    /// Form once per entry, specialization and served row range. The generated
+    /// argument encoder remains the sole definition of argument order and types.
+    fn dispatch<E: KernelEntry>(
+        &self,
+        spec: &E::Spec,
+        args: &E::Args<'_>,
+        regime: RowRegime,
+        dims: &[(&'static str, u64)],
+    ) {
+        E::validate_optional_ports(spec, args).unwrap();
+        let key = (
+            E::ENTRY_NAME,
+            E::encode_spec(spec),
+            E::spec_precision(spec).clone(),
+            regime,
+        );
+        let kernel = self
+            .kernels
+            .borrow_mut()
+            .entry(key)
+            .or_insert_with_key(|(name, bindings, precision, regime)| {
+                let source = self
+                    .sources
+                    .get(*name)
+                    .unwrap_or_else(|| panic!("missing computation {name}"));
+                self.device
+                    .form_entry(source, name, bindings, precision.clone(), *regime)
+                    .unwrap_or_else(|e| panic!("forming {name} for {regime:?}: {e}"))
+            })
+            .clone();
+        let mut encoded = E::bind_args(args, None);
+        for &(name, value) in dims {
+            encoded.push_dim(name, value);
+        }
+        let mut batch = self.device.batch();
+        batch.enqueue_encoded(&kernel, &encoded).unwrap();
+        batch
+            .submit_with_charges(&self.charges)
+            .unwrap()
+            .wait()
+            .unwrap();
+    }
+
     fn layout(&self) -> Layout {
         self.backend.resident_layout()
     }
@@ -339,18 +423,21 @@ impl Ctx {
         Tensor::from_host(&self.charges, element, shape, bytes)
             .unwrap_or_else(|e| panic!("upload {} {shape:?}: {e}", element.name()))
     }
-    fn dense(&self, element: Element, shape: &[u64], values: &[f32]) -> Arg {
-        Arg::Shared(self.tensor(element, shape, &dense_bytes(element, values)))
+    fn dense(&self, element: Element, shape: &[u64], values: &[f32]) -> Tensor {
+        self.tensor(element, shape, &dense_bytes(element, values))
     }
-    fn dense_mut(&self, element: Element, shape: &[u64], values: &[f32]) -> Arg {
-        Arg::Mutable {
+    fn dense_mut(&self, element: Element, shape: &[u64], values: &[f32]) -> Initial {
+        Initial {
             element,
             shape: shape.to_vec(),
             bytes: dense_bytes(element, values),
         }
     }
-    fn ints(&self, shape: &[u64], values: &[i32]) -> Arg {
-        Arg::Shared(self.tensor(Element::i32(), shape, &i32_bytes(values)))
+    fn ints(&self, shape: &[u64], values: &[i32]) -> Tensor {
+        self.tensor(Element::i32(), shape, &i32_bytes(values))
+    }
+    fn indices(&self, shape: &[u64], values: &[u32]) -> Tensor {
+        self.tensor(Element::u32(), shape, &u32_bytes(values))
     }
     fn resident(&self, format: Format) -> Element {
         format.element(self.layout())
@@ -363,7 +450,6 @@ impl Ctx {
             .unwrap_or_else(|| panic!("{format:?} {shape:?} repack"));
         self.tensor(resident, shape, &bytes)
     }
-    /// A dense weight of `shape` holding the decoded values of a packed one.
     /// A dense weight of `shape` with GGUF-like magnitudes (the host decode
     /// of a packed weight is far too slow at model widths).
     fn dense_weight(&self, shape: &[u64], seed: u64, element: Element) -> Tensor {
@@ -419,28 +505,20 @@ impl Ctx {
         let external = format.external(&mut rng, shape, WEIGHT_SCALE);
         self.packed(format, shape, &external)
     }
-    fn norm(&self, name: &str, element: Element) -> Arg {
+    fn norm(&self, name: &str, element: Element) -> Tensor {
         let values = self.gguf().f32s(name);
         self.dense(element, &[values.len() as u64], &values)
     }
 }
 
-fn f32s(value: f32) -> Arg {
-    Arg::Scalar(Scalar::F32(value.to_bits()))
-}
-
-fn i32s(value: i32) -> Arg {
-    Arg::Scalar(Scalar::I32(value))
-}
-
 /// `out_rows` for O of M rows: the identity when O == M, else a scattered
 /// ascending selection that ends at the last row.
-fn out_rows(m: usize, o: usize) -> Vec<i32> {
+fn out_rows(m: usize, o: usize) -> Vec<u32> {
     if o == m {
-        return (0..m as i32).collect();
+        return (0..m as u32).collect();
     }
     (0..o)
-        .map(|i| if i + 1 == o { m - 1 } else { i * m / o } as i32)
+        .map(|i| if i + 1 == o { m - 1 } else { i * m / o } as u32)
         .collect()
 }
 
@@ -482,21 +560,21 @@ const CONVOLUTION: usize = 4;
 const VOCABULARY_SLICE: usize = 8200;
 
 /// Activation element variants of a projection entry: (label, A, norm
-/// element, dense weights, every configuration).
-fn projection_variants() -> Vec<(&'static str, Element, Element, Option<Element>, bool)> {
+/// element, optional dense weight representation).
+fn projection_variants() -> Vec<(&'static str, Element, Element, Option<Element>)> {
     vec![
-        ("bf16", bf16(), f32e(), None, true),
-        ("f16", f16(), bf16(), None, false),
-        ("f32", f32e(), f32e(), None, false),
-        ("dense-bf16", bf16(), f32e(), Some(bf16()), false),
-        ("dense-f16", f16(), f32e(), Some(f16()), false),
+        ("bf16", bf16(), f32e(), None),
+        ("f16", f16(), bf16(), None),
+        ("f32", f32e(), f32e(), None),
+        ("dense-bf16", bf16(), f32e(), Some(bf16())),
+        ("dense-f16", f16(), f32e(), Some(f16())),
     ]
 }
 
 fn dense_expand(ctx: &Ctx) -> Vec<Variant> {
     projection_variants()
         .into_iter()
-        .map(|(label, a, nw, dense, every)| {
+        .map(|(label, a, nw, dense)| {
             let (gate, gf) = ctx.real("blk.0.ffn_gate.weight", FFN, dense);
             let (up, uf) = ctx.real("blk.0.ffn_up.weight", FFN, dense);
             let norm = ctx.norm("blk.0.post_attention_norm.weight", nw);
@@ -504,34 +582,55 @@ fn dense_expand(ctx: &Ctx) -> Vec<Variant> {
             let mut rng = Rng::keyed(1);
             let cases = PROJECTION_ROWS
                 .iter()
-                .map(|&(m, o)| Case {
-                    label: format!("m{m}o{o}"),
-                    args: vec![
-                        ctx.dense(
-                            f32e(),
-                            &[m as u64, HIDDEN as u64],
-                            &activations(&mut rng, m, HIDDEN, 1.0),
-                        ),
-                        norm.clone(),
-                        Arg::Shared(gate.clone()),
-                        Arg::Shared(up.clone()),
-                        ctx.ints(&[o as u64], &out_rows(m, o)),
-                        f32s(1e-6),
-                        // SiLU: the Qwen feed-forward.
-                        i32s(0),
-                    ],
+                .map(|&(m, o)| {
+                    use entries::dense_expand as entry;
+                    let spec = entry::Spec {
+                        nw,
+                        gw: weight_element(gf),
+                        uw: weight_element(uf),
+                        a,
+                        act: entry::GluActivation::Silu,
+                        glu_limit: None,
+                        gate_cap: None,
+                        up_cap: None,
+                        precision: PrecisionContract::Exact,
+                        has_norm: true,
+                        has_gate_scale: false,
+                        has_up_scale: false,
+                        has_gate_bound: false,
+                        has_up_bound: false,
+                    };
+                    let residual = ctx.dense(
+                        f32e(),
+                        &[m as u64, HIDDEN as u64],
+                        &activations(&mut rng, m, HIDDEN, 1.0),
+                    );
+                    let norm = norm.clone();
+                    let gate_weight = gate.clone();
+                    let up_weight = up.clone();
+                    let out_rows = ctx.indices(&[o as u64], &out_rows(m, o));
+                    Case::new(format!("m{m}o{o}"), move |ctx| {
+                        let mut out = ctx.zeros(a, &[o as u64, FFN as u64]);
+                        let args = entry::Args {
+                            residual: &residual,
+                            norm: Some(&norm),
+                            gate_weight: &gate_weight,
+                            up_weight: &up_weight,
+                            out_rows: CertifiedTensor::host(&out_rows),
+                            gate_scale: None,
+                            up_scale: None,
+                            gate_bound: None,
+                            up_bound: None,
+                            eps: 1e-6,
+                            out: &mut out,
+                        };
+                        ctx.dispatch::<entry::Entry>(&spec, &args, regime(m), &[]);
+                        vec![("out", digest(&out))]
+                    })
                 })
                 .collect();
             Variant {
                 label: label.into(),
-                elements: vec![
-                    ("NW", nw),
-                    ("GW", weight_element(gf)),
-                    ("UW", weight_element(uf)),
-                    ("A", a),
-                ],
-                statics: vec![("H", HIDDEN as u64), ("F", FFN as u64)],
-                every_configuration: every,
                 cases,
             }
         })
@@ -541,34 +640,52 @@ fn dense_expand(ctx: &Ctx) -> Vec<Variant> {
 fn dense_output(ctx: &Ctx) -> Vec<Variant> {
     projection_variants()
         .into_iter()
-        .map(|(label, a, _, dense, every)| {
+        .map(|(label, a, _, dense)| {
             let (down, df) = ctx.real("blk.0.ffn_down.weight", HIDDEN, dense);
             let mut rng = Rng::keyed(2);
             let cases = PROJECTION_ROWS
                 .iter()
-                .map(|&(m, o)| Case {
-                    label: format!("m{m}o{o}"),
-                    args: vec![
-                        ctx.dense(
-                            f32e(),
-                            &[m as u64, HIDDEN as u64],
-                            &activations(&mut rng, m, HIDDEN, 1.0),
-                        ),
-                        ctx.dense(
-                            a,
-                            &[o as u64, FFN as u64],
-                            &activations(&mut rng, o, FFN, 0.3),
-                        ),
-                        Arg::Shared(down.clone()),
-                        ctx.ints(&[o as u64], &out_rows(m, o)),
-                    ],
+                .map(|&(m, o)| {
+                    use entries::dense_output as entry;
+                    let spec = entry::Spec {
+                        dw: dense.unwrap_or_else(|| ctx.resident(df)),
+                        a,
+                        precision: PrecisionContract::Exact,
+                        has_inject: false,
+                        has_down_scale: false,
+                        has_down_bound: false,
+                    };
+                    let residual = ctx.dense(
+                        f32e(),
+                        &[m as u64, 1, HIDDEN as u64],
+                        &activations(&mut rng, m, HIDDEN, 1.0),
+                    );
+                    let product = ctx.dense(
+                        a,
+                        &[o as u64, FFN as u64],
+                        &activations(&mut rng, o, FFN, 0.3),
+                    );
+                    let down_weight = down.clone();
+                    let out_rows = ctx.indices(&[o as u64], &out_rows(m, o));
+                    Case::new(format!("m{m}o{o}"), move |ctx| {
+                        let mut out = ctx.zeros(f32e(), &[o as u64, 1, HIDDEN as u64]);
+                        let args = entry::Args {
+                            residual: &residual,
+                            inject: None,
+                            product: &product,
+                            down_weight: &down_weight,
+                            out_rows: CertifiedTensor::host(&out_rows),
+                            down_scale: None,
+                            down_bound: None,
+                            out: &mut out,
+                        };
+                        ctx.dispatch::<entry::Entry>(&spec, &args, regime(m), &[("IN", 0)]);
+                        vec![("out", digest(&out))]
+                    })
                 })
                 .collect();
             Variant {
                 label: label.into(),
-                elements: vec![("DW", dense.unwrap_or_else(|| ctx.resident(df))), ("A", a)],
-                statics: vec![("H", HIDDEN as u64), ("F", FFN as u64)],
-                every_configuration: every,
                 cases,
             }
         })
@@ -586,7 +703,7 @@ fn rows_only() -> Vec<usize> {
 fn attention_project(ctx: &Ctx) -> Vec<Variant> {
     projection_variants()
         .into_iter()
-        .map(|(label, a, nw, dense, every)| {
+        .map(|(label, a, nw, dense)| {
             let (q, qf) = ctx.real("blk.3.attn_q.weight", KV * GROUP * 2 * HEAD, dense);
             let (k, kf) = ctx.real("blk.3.attn_k.weight", KV * HEAD, dense);
             let (v, vf) = ctx.real("blk.3.attn_v.weight", KV * HEAD, dense);
@@ -594,54 +711,101 @@ fn attention_project(ctx: &Ctx) -> Vec<Variant> {
             let element = |f: Format| dense.unwrap_or_else(|| ctx.resident(f));
             // Qwen's form: the gate is interleaved in the query segment, so
             // the gate segment is zero rows of the query's element.
-            let gate = ctx.tensor(element(qf), &[0, HIDDEN as u64], &[]);
             let mut rng = Rng::keyed(3);
             let cases = rows_only()
                 .into_iter()
-                .map(|m| Case {
-                    label: format!("m{m}"),
-                    args: vec![
-                        ctx.dense(
-                            f32e(),
-                            &[m as u64, HIDDEN as u64],
-                            &activations(&mut rng, m, HIDDEN, 1.0),
-                        ),
-                        norm.clone(),
-                        Arg::Shared(q.clone()),
-                        Arg::Shared(gate.clone()),
-                        Arg::Shared(k.clone()),
-                        Arg::Shared(v.clone()),
-                        Arg::Shared(gate.clone()),
-                        Arg::Shared(gate.clone()),
-                        f32s(1e-6),
-                        i32s(0),
-                    ],
+                .map(|m| {
+                    use entries::attention_project as entry;
+                    let spec = entry::Spec {
+                        nw,
+                        qw: element(qf),
+                        gw: element(qf),
+                        kw: element(kf),
+                        vw: element(vf),
+                        iqw: element(qf),
+                        ikw: element(qf),
+                        a,
+                        y: a,
+                        iy: a,
+                        mode: entry::ProjectMode::Full,
+                        precision: PrecisionContract::Exact,
+                        has_input_norm: true,
+                        has_query_weight: true,
+                        has_gate_weight: false,
+                        has_key_weight: true,
+                        has_value_weight: true,
+                        has_indexer_query_weight: false,
+                        has_indexer_key_weight: false,
+                        has_query_scale: false,
+                        has_gate_scale: false,
+                        has_key_scale: false,
+                        has_value_scale: false,
+                        has_query_bound: false,
+                        has_gate_bound: false,
+                        has_key_bound: false,
+                        has_value_bound: false,
+                        has_query_out: true,
+                        has_gate_out: false,
+                        has_key_out: true,
+                        has_value_out: true,
+                        has_indexer_query_out: false,
+                        has_indexer_key_out: false,
+                    };
+                    let hidden = ctx.dense(
+                        f32e(),
+                        &[m as u64, HIDDEN as u64],
+                        &activations(&mut rng, m, HIDDEN, 1.0),
+                    );
+                    let input_norm = norm.clone();
+                    let query_weight = q.clone();
+                    let key_weight = k.clone();
+                    let value_weight = v.clone();
+                    Case::new(format!("m{m}"), move |ctx| {
+                        let mut query_out =
+                            ctx.zeros(a, &[m as u64, (KV * GROUP * 2 * HEAD) as u64]);
+                        let mut key_out = ctx.zeros(a, &[m as u64, (KV * HEAD) as u64]);
+                        let mut value_out = ctx.zeros(a, &[m as u64, (KV * HEAD) as u64]);
+                        let args = entry::Args {
+                            hidden: &hidden,
+                            input_norm: Some(&input_norm),
+                            query_weight: Some(&query_weight),
+                            gate_weight: None,
+                            key_weight: Some(&key_weight),
+                            value_weight: Some(&value_weight),
+                            indexer_query_weight: None,
+                            indexer_key_weight: None,
+                            query_scale: None,
+                            gate_scale: None,
+                            key_scale: None,
+                            value_scale: None,
+                            query_bound: None,
+                            gate_bound: None,
+                            key_bound: None,
+                            value_bound: None,
+                            eps: 1e-6,
+                            query_out: Some(&mut query_out),
+                            gate_out: None,
+                            key_out: Some(&mut key_out),
+                            value_out: Some(&mut value_out),
+                            indexer_query_out: None,
+                            indexer_key_out: None,
+                        };
+                        ctx.dispatch::<entry::Entry>(
+                            &spec,
+                            &args,
+                            regime(m),
+                            &[("GR", 0), ("IQ", 0), ("IK", 0)],
+                        );
+                        vec![
+                            ("query_out", digest(&query_out)),
+                            ("key_out", digest(&key_out)),
+                            ("value_out", digest(&value_out)),
+                        ]
+                    })
                 })
                 .collect();
             Variant {
                 label: label.into(),
-                elements: vec![
-                    ("NW", nw),
-                    ("QW", element(qf)),
-                    ("GW", element(qf)),
-                    ("KW", element(kf)),
-                    ("VW", element(vf)),
-                    ("IQW", element(qf)),
-                    ("IKW", element(qf)),
-                    ("A", a),
-                    ("Y", a),
-                    ("IY", a),
-                ],
-                statics: vec![
-                    ("D", HIDDEN as u64),
-                    ("Q", (KV * GROUP * 2 * HEAD) as u64),
-                    ("GR", 0),
-                    ("K", (KV * HEAD) as u64),
-                    ("V", (KV * HEAD) as u64),
-                    ("IQ", 0),
-                    ("IK", 0),
-                ],
-                every_configuration: every,
                 cases,
             }
         })
@@ -649,36 +813,67 @@ fn attention_project(ctx: &Ctx) -> Vec<Variant> {
 }
 
 fn attention_output(ctx: &Ctx) -> Vec<Variant> {
+    project_gated_rows(ctx, "blk.3.attn_output.weight", KV * GROUP, HEAD, 0.5, 4)
+}
+
+fn recurrent_output(ctx: &Ctx) -> Vec<Variant> {
+    project_gated_rows(ctx, "blk.0.ssm_out.weight", VALUE_HEADS, STATE, 1.0, 6)
+}
+
+/// Attention and recurrent state both produce gated rows for the same projection.
+fn project_gated_rows(
+    ctx: &Ctx,
+    name: &str,
+    heads: usize,
+    width: usize,
+    scale: f32,
+    seed: u64,
+) -> Vec<Variant> {
     projection_variants()
         .into_iter()
-        .map(|(label, a, _, dense, every)| {
-            let (weight, wf) = ctx.real("blk.3.attn_output.weight", HIDDEN, dense);
-            let mut rng = Rng::keyed(4);
-            let q = KV * GROUP;
+        .map(|(label, a, _, dense)| {
+            let (weight, wf) = ctx.real(name, HIDDEN, dense);
+            let mut rng = Rng::keyed(seed);
             let cases = rows_only()
                 .into_iter()
-                .map(|m| Case {
-                    label: format!("m{m}"),
-                    args: vec![
-                        ctx.dense(
-                            f32e(),
-                            &[m as u64, HIDDEN as u64],
-                            &activations(&mut rng, m, HIDDEN, 1.0),
-                        ),
-                        ctx.dense(
-                            a,
-                            &[m as u64, q as u64, HEAD as u64],
-                            &activations(&mut rng, m, q * HEAD, 0.5),
-                        ),
-                        Arg::Shared(weight.clone()),
-                    ],
+                .map(|m| {
+                    use entries::attention_output as entry;
+                    let spec = entry::Spec {
+                        ow: dense.unwrap_or_else(|| ctx.resident(wf)),
+                        a,
+                        unrounded: false,
+                        precision: PrecisionContract::Exact,
+                        has_output_scale: false,
+                        has_output_bound: false,
+                    };
+                    let hidden = ctx.dense(
+                        f32e(),
+                        &[m as u64, HIDDEN as u64],
+                        &activations(&mut rng, m, HIDDEN, 1.0),
+                    );
+                    let gated = ctx.dense(
+                        a,
+                        &[m as u64, heads as u64, width as u64],
+                        &activations(&mut rng, m, heads * width, scale),
+                    );
+                    let output_weight = weight.clone();
+                    Case::new(format!("m{m}"), move |ctx| {
+                        let mut out = ctx.zeros(f32e(), &[m as u64, HIDDEN as u64]);
+                        let args = entry::Args {
+                            hidden: &hidden,
+                            gated: &gated,
+                            output_weight: &output_weight,
+                            output_scale: None,
+                            output_bound: None,
+                            out: &mut out,
+                        };
+                        ctx.dispatch::<entry::Entry>(&spec, &args, regime(m), &[]);
+                        vec![("out", digest(&out))]
+                    })
                 })
                 .collect();
             Variant {
                 label: label.into(),
-                elements: vec![("OW", dense.unwrap_or_else(|| ctx.resident(wf))), ("A", a)],
-                statics: vec![("D", HIDDEN as u64), ("Q", q as u64), ("W", HEAD as u64)],
-                every_configuration: every,
                 cases,
             }
         })
@@ -693,19 +888,10 @@ fn recurrent_width() -> usize {
     recurrent_channels() + VALUE_HEADS * STATE + 2 * VALUE_HEADS
 }
 
-fn recurrent_statics_projection() -> Vec<(&'static str, u64)> {
-    vec![
-        ("H", HIDDEN as u64),
-        ("NK", KEY_HEADS as u64),
-        ("NV", VALUE_HEADS as u64),
-        ("W", STATE as u64),
-    ]
-}
-
 fn recurrent_project(ctx: &Ctx) -> Vec<Variant> {
     projection_variants()
         .into_iter()
-        .map(|(label, a, nw, dense, every)| {
+        .map(|(label, a, nw, dense)| {
             let (qkv, qf) = ctx.real("blk.0.attn_qkv.weight", recurrent_channels(), dense);
             let (gate, gf) = ctx.real("blk.0.attn_gate.weight", VALUE_HEADS * STATE, dense);
             let (alpha, af) = ctx.real("blk.0.ssm_alpha.weight", VALUE_HEADS, dense);
@@ -715,77 +901,60 @@ fn recurrent_project(ctx: &Ctx) -> Vec<Variant> {
             let mut rng = Rng::keyed(5);
             let cases = rows_only()
                 .into_iter()
-                .map(|m| Case {
-                    label: format!("m{m}"),
-                    args: vec![
-                        ctx.dense(
-                            f32e(),
-                            &[m as u64, HIDDEN as u64],
-                            &activations(&mut rng, m, HIDDEN, 1.0),
-                        ),
-                        norm.clone(),
-                        Arg::Shared(qkv.clone()),
-                        Arg::Shared(gate.clone()),
-                        Arg::Shared(alpha.clone()),
-                        Arg::Shared(beta.clone()),
-                        f32s(1e-6),
-                    ],
+                .map(|m| {
+                    use entries::gated_delta_project as entry;
+                    let spec = entry::Spec {
+                        nw,
+                        qw: element(qf),
+                        gw: element(gf),
+                        aw: element(af),
+                        bw: element(bf),
+                        a,
+                        precision: PrecisionContract::Exact,
+                        has_input_norm: true,
+                        has_qkv_bound: false,
+                        has_gate_bound: false,
+                    };
+                    let hidden = ctx.dense(
+                        f32e(),
+                        &[m as u64, 1, HIDDEN as u64],
+                        &activations(&mut rng, m, HIDDEN, 1.0),
+                    );
+                    let input_norm = norm.clone();
+                    let qkv_weight = qkv.clone();
+                    let gate_weight = gate.clone();
+                    let alpha_weight = alpha.clone();
+                    let beta_weight = beta.clone();
+                    Case::new(format!("m{m}"), move |ctx| {
+                        let mut out = ctx.zeros(a, &[m as u64, (recurrent_width()) as u64]);
+                        let args = entry::Args {
+                            hidden: &hidden,
+                            input_norm: Some(&input_norm),
+                            qkv_weight: &qkv_weight,
+                            gate_weight: &gate_weight,
+                            alpha_weight: &alpha_weight,
+                            beta_weight: &beta_weight,
+                            qkv_bound: None,
+                            gate_bound: None,
+                            eps: 1e-6,
+                            out: &mut out,
+                        };
+                        ctx.dispatch::<entry::Entry>(
+                            &spec,
+                            &args,
+                            regime(m),
+                            &[
+                                ("NK", KEY_HEADS as u64),
+                                ("NV", VALUE_HEADS as u64),
+                                ("W", STATE as u64),
+                            ],
+                        );
+                        vec![("out", digest(&out))]
+                    })
                 })
                 .collect();
             Variant {
                 label: label.into(),
-                elements: vec![
-                    ("NW", nw),
-                    ("QW", element(qf)),
-                    ("GW", element(gf)),
-                    ("AW", element(af)),
-                    ("BW", element(bf)),
-                    ("A", a),
-                ],
-                statics: recurrent_statics_projection(),
-                every_configuration: every,
-                cases,
-            }
-        })
-        .collect()
-}
-
-/// The recurrent output projection: `attention_output` over the gated rows
-/// [M, NV, W] the recurrent state entries publish.
-fn recurrent_output(ctx: &Ctx) -> Vec<Variant> {
-    projection_variants()
-        .into_iter()
-        .map(|(label, a, _, dense, every)| {
-            let (weight, wf) = ctx.real("blk.0.ssm_out.weight", HIDDEN, dense);
-            let mut rng = Rng::keyed(6);
-            let cases = rows_only()
-                .into_iter()
-                .map(|m| Case {
-                    label: format!("m{m}"),
-                    args: vec![
-                        ctx.dense(
-                            f32e(),
-                            &[m as u64, HIDDEN as u64],
-                            &activations(&mut rng, m, HIDDEN, 1.0),
-                        ),
-                        ctx.dense(
-                            a,
-                            &[m as u64, VALUE_HEADS as u64, STATE as u64],
-                            &activations(&mut rng, m, VALUE_HEADS * STATE, 1.0),
-                        ),
-                        Arg::Shared(weight.clone()),
-                    ],
-                })
-                .collect();
-            Variant {
-                label: label.into(),
-                elements: vec![("OW", dense.unwrap_or_else(|| ctx.resident(wf))), ("A", a)],
-                statics: vec![
-                    ("D", HIDDEN as u64),
-                    ("Q", VALUE_HEADS as u64),
-                    ("W", STATE as u64),
-                ],
-                every_configuration: every,
                 cases,
             }
         })
@@ -814,7 +983,9 @@ fn recurrent_case(
     let channels = recurrent_channels();
     let width = recurrent_width();
     let gates = channels + VALUE_HEADS * STATE;
-    let mut projection = (0..rows * width).map(|_| rng.uniform(-1.0, 1.0)).collect::<Vec<_>>();
+    let mut projection = (0..rows * width)
+        .map(|_| rng.uniform(-1.0, 1.0))
+        .collect::<Vec<_>>();
     for row in 0..rows {
         for head in 0..VALUE_HEADS {
             projection[row * width + gates + head] = rng.uniform(-1.0, 1.0) * 3.0;
@@ -846,59 +1017,102 @@ fn recurrent_case(
     let mut segments = Vec::new();
     let mut row = 0;
     for slot in slots {
-        segments.extend([row as i32, (row + slot.rows) as i32]);
+        segments.extend((row as u32).to_le_bytes());
+        segments.extend(((row + slot.rows) as u32).to_le_bytes());
         row += slot.rows;
     }
-    segments.extend([rows as i32, rows as i32]);
+
     let b = slots.len() as u64;
     let gguf = ctx.gguf();
     let convolution = gguf.f32s("blk.0.ssm_conv1d.weight");
-    Case {
-        label: label.into(),
-        args: vec![
-            ctx.dense(a, &[rows as u64, width as u64], &projection),
-            ctx.dense(f32e(), &[channels as u64, CONVOLUTION as u64], &convolution),
-            ctx.dense(f32e(), &[VALUE_HEADS as u64], &gguf.f32s("blk.0.ssm_a")),
-            ctx.dense(
-                f32e(),
-                &[VALUE_HEADS as u64],
-                &gguf.f32s("blk.0.ssm_dt.bias"),
-            ),
-            ctx.norm("blk.0.ssm_norm.weight", f32e()),
-            ctx.ints(&[b + 1, 2], &segments),
-            ctx.ints(
-                &[b],
-                &slots.iter().map(|s| s.stop as i32).collect::<Vec<_>>(),
-            ),
-            ctx.ints(
-                &[b],
-                &slots.iter().map(|s| s.previous as i32).collect::<Vec<_>>(),
-            ),
-            ctx.ints(&[b], &vec![0; slots.len()]),
-            ctx.ints(
-                &[b],
-                &slots.iter().map(|s| s.following as i32).collect::<Vec<_>>(),
-            ),
-            ctx.dense_mut(
-                a,
+    {
+        use entries::gated_delta as entry;
+        let spec = entry::Spec {
+            a,
+            rn: f32e(),
+            grouped,
+            gate_fn: entry::GateFunction::Silu,
+            precision: PrecisionContract::Exact,
+        };
+        let projection = ctx.dense(a, &[rows as u64, width as u64], &projection);
+        let convolution = ctx.dense(f32e(), &[channels as u64, CONVOLUTION as u64], &convolution);
+        let rate = ctx.dense(f32e(), &[VALUE_HEADS as u64], &gguf.f32s("blk.0.ssm_a"));
+        let time_bias = ctx.dense(
+            f32e(),
+            &[VALUE_HEADS as u64],
+            &gguf.f32s("blk.0.ssm_dt.bias"),
+        );
+        let recurrent_norm = ctx.norm("blk.0.ssm_norm.weight", f32e());
+        let segments = ctx.tensor(Element::u64(), &[b], &segments);
+        let stop = ctx.indices(
+            &[b],
+            &slots.iter().map(|s| s.stop as u32).collect::<Vec<_>>(),
+        );
+        let previous_bank = ctx.indices(
+            &[b],
+            &slots.iter().map(|s| s.previous as u32).collect::<Vec<_>>(),
+        );
+        let previous_tape = ctx.indices(&[b], &vec![0; slots.len()]);
+        let following_bank = ctx.indices(
+            &[b],
+            &slots.iter().map(|s| s.following as u32).collect::<Vec<_>>(),
+        );
+        let initial_window = ctx.dense_mut(
+            a,
+            &[
+                banks as u64,
+                (CONVOLUTION - 1 + TAPE) as u64,
+                channels as u64,
+            ],
+            &window,
+        );
+        let initial_delta = ctx.dense_mut(
+            f32e(),
+            &[banks as u64, VALUE_HEADS as u64, STATE as u64, STATE as u64],
+            &delta,
+        );
+        let initial_tape =
+            ctx.dense_mut(f32e(), &[banks as u64, TAPE as u64, tape_row as u64], &tape);
+        Case::new(label.to_owned(), move |ctx| {
+            let (_store, [mut window, mut delta, mut tape]) =
+                ctx.state([&initial_window, &initial_delta, &initial_tape]);
+            let mut out = ctx.zeros(a, &[rows as u64, VALUE_HEADS as u64, STATE as u64]);
+            let args = entry::Args {
+                projection: &projection,
+                convolution: &convolution,
+                rate: &rate,
+                time_bias: &time_bias,
+                recurrent_norm: &recurrent_norm,
+                segments: CertifiedTensor::host(&segments),
+                stop: CertifiedTensor::host(&stop),
+                previous_bank: CertifiedTensor::host(&previous_bank),
+                previous_tape: CertifiedTensor::host(&previous_tape),
+                following_bank: CertifiedTensor::host(&following_bank),
+                window: &mut window,
+                delta: &mut delta,
+                tape: &mut tape,
+                norm_eps: 1e-6 * STATE as f32,
+                eps: 1e-6,
+                slab_banks: banks as u32,
+                out: &mut out,
+            };
+            ctx.dispatch::<entry::Entry>(
+                &spec,
+                &args,
+                regime(rows),
                 &[
-                    banks as u64,
-                    (CONVOLUTION - 1 + TAPE) as u64,
-                    channels as u64,
+                    ("NK", KEY_HEADS as u64),
+                    ("NV", VALUE_HEADS as u64),
+                    ("W", STATE as u64),
                 ],
-                &window,
-            ),
-            ctx.dense_mut(
-                f32e(),
-                &[banks as u64, VALUE_HEADS as u64, STATE as u64, STATE as u64],
-                &delta,
-            ),
-            ctx.dense_mut(f32e(), &[banks as u64, TAPE as u64, tape_row as u64], &tape),
-            f32s(1e-6 * STATE as f32),
-            f32s(1e-6),
-            Arg::Scalar(Scalar::Bool(grouped)),
-            Arg::Scalar(Scalar::U32(banks as u32)),
-        ],
+            );
+            vec![
+                ("window", digest(&window)),
+                ("delta", digest(&delta)),
+                ("tape", digest(&tape)),
+                ("out", digest(&out)),
+            ]
+        })
     }
 }
 
@@ -909,10 +1123,10 @@ fn recurrent_state(ctx: &Ctx) -> Vec<Variant> {
         previous,
         following,
     };
-    [("bf16", bf16(), true), ("f32", f32e(), false)]
+    [("bf16", bf16()), ("f32", f32e())]
         .into_iter()
-        .map(|(label, a, every)| {
-            let mut cases = vec![
+        .map(|(label, a)| {
+            let cases = vec![
                 recurrent_case(ctx, a, "m1", 1, &[slot(1, 1, 1, 3)], 5, false, 31),
                 recurrent_case(
                     ctx,
@@ -946,27 +1160,10 @@ fn recurrent_state(ctx: &Ctx) -> Vec<Variant> {
                     false,
                     36,
                 ),
+                recurrent_case(ctx, a, "m20stop0", 20, &[slot(19, 0, 0, 1)], 3, false, 37),
             ];
-            cases.push(recurrent_case(
-                ctx,
-                a,
-                "m20stop0",
-                20,
-                &[slot(19, 0, 0, 1)],
-                3,
-                false,
-                37,
-            ));
             Variant {
                 label: label.into(),
-                elements: vec![("RN", f32e()), ("A", a)],
-                statics: vec![
-                    ("NK", KEY_HEADS as u64),
-                    ("NV", VALUE_HEADS as u64),
-                    ("W", STATE as u64),
-                    ("C", CONVOLUTION as u64),
-                ],
-                every_configuration: every,
                 cases,
             }
         })
@@ -998,26 +1195,37 @@ fn features_rows(ctx: &Ctx) -> Vec<Variant> {
         let mut rng = Rng::keyed(7);
         let cases = readout_rows()
             .into_iter()
-            .map(|(m, o)| Case {
-                label: format!("m{m}o{o}"),
-                args: vec![
-                    // The rows as their `[M, PT, D]` parts (one part).
-                    ctx.dense(
-                        f32e(),
-                        &[m as u64, 1, HIDDEN as u64],
-                        &activations(&mut rng, m, HIDDEN, 1.0),
-                    ),
-                    norm.clone(),
-                    ctx.ints(&[o as u64], &out_rows(m, o)),
-                    f32s(1e-6),
-                ],
+            .map(|(m, o)| {
+                use entries::readout_features_rows as entry;
+                let spec = entry::Spec {
+                    nw,
+                    a,
+                    precision: PrecisionContract::Exact,
+                    has_norm: true,
+                };
+                let hidden = ctx.dense(
+                    f32e(),
+                    &[m as u64, 1, HIDDEN as u64],
+                    &activations(&mut rng, m, HIDDEN, 1.0),
+                );
+                let norm = norm.clone();
+                let out_rows = ctx.indices(&[o as u64], &out_rows(m, o));
+                Case::new(format!("m{m}o{o}"), move |ctx| {
+                    let mut out = ctx.zeros(a, &[o as u64, HIDDEN as u64]);
+                    let args = entry::Args {
+                        hidden: &hidden,
+                        norm: Some(&norm),
+                        out_rows: CertifiedTensor::host(&out_rows),
+                        eps: 1e-6,
+                        out: &mut out,
+                    };
+                    ctx.dispatch::<entry::Entry>(&spec, &args, regime(m), &[]);
+                    vec![("out", digest(&out))]
+                })
             })
             .collect();
         Variant {
             label: label.into(),
-            elements: vec![("NW", nw), ("A", a)],
-            statics: vec![("D", HIDDEN as u64)],
-            every_configuration: true,
             cases,
         }
     })
@@ -1027,38 +1235,49 @@ fn features_rows(ctx: &Ctx) -> Vec<Variant> {
 fn head_rows(ctx: &Ctx) -> Vec<Variant> {
     projection_variants()
         .into_iter()
-        .map(|(label, a, nw, dense, every)| {
+        .map(|(label, a, nw, dense)| {
             let (weight, wf) = ctx.real("token_embd.weight", VOCABULARY_SLICE, dense);
             let norm = ctx.norm("output_norm.weight", nw);
             let mut rng = Rng::keyed(8);
             let cases = PROJECTION_ROWS
                 .iter()
-                .map(|&(m, o)| Case {
-                    label: format!("m{m}o{o}"),
-                    args: vec![
-                        ctx.dense(
-                            f32e(),
-                            &[m as u64, HIDDEN as u64],
-                            &activations(&mut rng, m, HIDDEN, 1.0),
-                        ),
-                        norm.clone(),
-                        Arg::Shared(weight.clone()),
-                        ctx.ints(&[o as u64], &out_rows(m, o)),
-                        f32s(1e-6),
-                        // No softcap: the Qwen head.
-                        f32s(0.0),
-                    ],
+                .map(|&(m, o)| {
+                    use entries::readout_head_rows as entry;
+                    let spec = entry::Spec {
+                        nw,
+                        ow: dense.unwrap_or_else(|| ctx.resident(wf)),
+                        a,
+                        softcap: None,
+                        precision: PrecisionContract::Exact,
+                        has_norm: true,
+                        has_weight_scale: false,
+                    };
+                    let hidden = ctx.dense(
+                        f32e(),
+                        &[m as u64, 1, HIDDEN as u64],
+                        &activations(&mut rng, m, HIDDEN, 1.0),
+                    );
+                    let norm = norm.clone();
+                    let weight = weight.clone();
+                    let out_rows = ctx.indices(&[o as u64], &out_rows(m, o));
+                    Case::new(format!("m{m}o{o}"), move |ctx| {
+                        let mut out = ctx.zeros(f32e(), &[o as u64, VOCABULARY_SLICE as u64]);
+                        let args = entry::Args {
+                            hidden: &hidden,
+                            norm: Some(&norm),
+                            weight: &weight,
+                            out_rows: CertifiedTensor::host(&out_rows),
+                            weight_scale: None,
+                            eps: 1e-6,
+                            out: &mut out,
+                        };
+                        ctx.dispatch::<entry::Entry>(&spec, &args, regime(m), &[]);
+                        vec![("out", digest(&out))]
+                    })
                 })
                 .collect();
             Variant {
                 label: label.into(),
-                elements: vec![
-                    ("NW", nw),
-                    ("OW", dense.unwrap_or_else(|| ctx.resident(wf))),
-                    ("A", a),
-                ],
-                statics: vec![("V", VOCABULARY_SLICE as u64), ("D", HIDDEN as u64)],
-                every_configuration: every,
                 cases,
             }
         })
@@ -1068,7 +1287,7 @@ fn head_rows(ctx: &Ctx) -> Vec<Variant> {
 fn selected_rows(ctx: &Ctx) -> Vec<Variant> {
     projection_variants()
         .into_iter()
-        .map(|(label, a, nw, dense, every)| {
+        .map(|(label, a, nw, dense)| {
             let (weight, wf) = ctx.real("token_embd.weight", VOCABULARY_SLICE, dense);
             let norm = ctx.norm("output_norm.weight", nw);
             let mut rng = Rng::keyed(9);
@@ -1077,35 +1296,46 @@ fn selected_rows(ctx: &Ctx) -> Vec<Variant> {
                 .flat_map(|&(m, o)| [(m, o, 37usize), (m, o, 300)])
                 .map(|(m, o, sv)| {
                     let selected = (0..sv)
-                        .map(|_| rng.below(VOCABULARY_SLICE) as i32)
+                        .map(|_| rng.below(VOCABULARY_SLICE) as u32)
                         .collect::<Vec<_>>();
-                    Case {
-                        label: format!("m{m}o{o}s{sv}"),
-                        args: vec![
-                            ctx.dense(
-                                f32e(),
-                                &[m as u64, HIDDEN as u64],
-                                &activations(&mut rng, m, HIDDEN, 1.0),
-                            ),
-                            norm.clone(),
-                            Arg::Shared(weight.clone()),
-                            ctx.ints(&[o as u64], &out_rows(m, o)),
-                            ctx.ints(&[sv as u64], &selected),
-                            f32s(1e-6),
-                            f32s(0.0),
-                        ],
+                    {
+                        use entries::readout_selected_rows as entry;
+                        let spec = entry::Spec {
+                            nw,
+                            ow: dense.unwrap_or_else(|| ctx.resident(wf)),
+                            a,
+                            softcap: None,
+                            precision: PrecisionContract::Exact,
+                            has_norm: true,
+                        };
+                        let hidden = ctx.dense(
+                            f32e(),
+                            &[m as u64, 1, HIDDEN as u64],
+                            &activations(&mut rng, m, HIDDEN, 1.0),
+                        );
+                        let norm = norm.clone();
+                        let weight = weight.clone();
+                        let out_rows = ctx.indices(&[o as u64], &out_rows(m, o));
+                        let selected = ctx.indices(&[sv as u64], &selected);
+                        Case::new(format!("m{m}o{o}s{sv}"), move |ctx| {
+                            let mut out = ctx.zeros(f32e(), &[o as u64, sv as u64]);
+                            let args = entry::Args {
+                                hidden: &hidden,
+                                norm: Some(&norm),
+                                weight: &weight,
+                                out_rows: CertifiedTensor::host(&out_rows),
+                                selected: CertifiedTensor::host(&selected),
+                                eps: 1e-6,
+                                out: &mut out,
+                            };
+                            ctx.dispatch::<entry::Entry>(&spec, &args, regime(m), &[]);
+                            vec![("out", digest(&out))]
+                        })
                     }
                 })
                 .collect();
             Variant {
                 label: label.into(),
-                elements: vec![
-                    ("NW", nw),
-                    ("OW", dense.unwrap_or_else(|| ctx.resident(wf))),
-                    ("A", a),
-                ],
-                statics: vec![("V", VOCABULARY_SLICE as u64), ("D", HIDDEN as u64)],
-                every_configuration: every,
                 cases,
             }
         })
@@ -1115,28 +1345,43 @@ fn selected_rows(ctx: &Ctx) -> Vec<Variant> {
 fn readout_project_rows(ctx: &Ctx) -> Vec<Variant> {
     projection_variants()
         .into_iter()
-        .map(|(label, a, _, dense, every)| {
+        .map(|(label, a, _, dense)| {
             let (weight, wf) = ctx.real("token_embd.weight", VOCABULARY_SLICE, dense);
             let mut rng = Rng::keyed(10);
             let cases = rows_only()
                 .into_iter()
-                .map(|o| Case {
-                    label: format!("o{o}"),
-                    args: vec![
-                        ctx.dense(
-                            a,
-                            &[o as u64, HIDDEN as u64],
-                            &activations(&mut rng, o, HIDDEN, 1.0),
-                        ),
-                        Arg::Shared(weight.clone()),
-                    ],
+                .map(|o| {
+                    use entries::readout_project_rows as entry;
+                    let spec = entry::Spec {
+                        ow: dense.unwrap_or_else(|| ctx.resident(wf)),
+                        a,
+                        precision: PrecisionContract::Exact,
+                        has_token_rows: false,
+                        has_weight_scale: false,
+                    };
+                    let features = ctx.dense(
+                        a,
+                        &[o as u64, HIDDEN as u64],
+                        &activations(&mut rng, o, HIDDEN, 1.0),
+                    );
+                    let weight = weight.clone();
+                    Case::new(format!("o{o}"), move |ctx| {
+                        let mut logits = ctx.zeros(f32e(), &[o as u64, VOCABULARY_SLICE as u64]);
+                        let args = entry::Args {
+                            features: &features,
+                            weight: &weight,
+                            token_rows: None,
+                            weight_scale: None,
+                            softcap: 0.0,
+                            logits: &mut logits,
+                        };
+                        ctx.dispatch::<entry::Entry>(&spec, &args, regime(o), &[]);
+                        vec![("logits", digest(&logits))]
+                    })
                 })
                 .collect();
             Variant {
                 label: label.into(),
-                elements: vec![("OW", dense.unwrap_or_else(|| ctx.resident(wf))), ("A", a)],
-                statics: vec![("V", VOCABULARY_SLICE as u64), ("D", HIDDEN as u64)],
-                every_configuration: every,
                 cases,
             }
         })
@@ -1164,43 +1409,57 @@ fn draft_rows(ctx: &Ctx) -> Vec<Variant> {
         let mut rng = Rng::keyed(11);
         let cases = [1usize, 2, 4, 8, 16]
             .into_iter()
-            .map(|m| Case {
-                label: format!("m{m}"),
-                args: vec![
-                    // (token, status) rows, the `sample_rows` result layout.
-                    ctx.ints(
-                        &[m as u64, 2],
-                        &(0..m)
-                            .flat_map(|_| [rng.below(VOCABULARY_SLICE) as i32, 0])
-                            .collect::<Vec<_>>(),
-                    ),
-                    // An empty directory: the tokens are the table's rows.
-                    ctx.ints(&[0, 1], &[]),
-                    Arg::Shared(table.clone()),
-                    ctx.dense(
-                        a,
-                        &[m as u64, HIDDEN as u64],
-                        &activations(&mut rng, m, HIDDEN, 1.0),
-                    ),
-                    ctx.norm("output_norm.weight", norm_element),
-                    ctx.norm("blk.0.attn_norm.weight", norm_element),
-                    Arg::Shared(combine.clone()),
-                    f32s(1e-6),
-                ],
+            .map(|m| {
+                use entries::draft_rows as entry;
+                let spec = entry::Spec {
+                    ew: element(tf),
+                    a,
+                    c: a,
+                    en: norm_element,
+                    hn: norm_element,
+                    cw: element(combine_format),
+                    precision: PrecisionContract::Exact,
+                    has_directory: false,
+                };
+                let tokens = ctx.ints(
+                    &[m as u64],
+                    &(0..m)
+                        .map(|_| rng.below(VOCABULARY_SLICE) as i32)
+                        .collect::<Vec<_>>(),
+                );
+                let table = table.clone();
+                let conditioning = ctx.dense(
+                    a,
+                    &[m as u64, 1, HIDDEN as u64],
+                    &activations(&mut rng, m, HIDDEN, 1.0),
+                );
+                let embedding_norm = ctx.norm("output_norm.weight", norm_element);
+                let hidden_norm = ctx.dense(
+                    norm_element,
+                    &[1, HIDDEN as u64],
+                    &ctx.gguf().f32s("blk.0.attn_norm.weight"),
+                );
+                let combine = combine.clone();
+                Case::new(format!("m{m}"), move |ctx| {
+                    let mut out = ctx.zeros(f32e(), &[m as u64, 1, HIDDEN as u64]);
+                    let args = entry::Args {
+                        tokens: CertifiedTensor::host(&tokens),
+                        directory: None,
+                        table: &table,
+                        conditioning: &conditioning,
+                        embedding_norm: &embedding_norm,
+                        hidden_norm: &hidden_norm,
+                        combine: &combine,
+                        eps: 1e-6,
+                        out: &mut out,
+                    };
+                    ctx.dispatch::<entry::Entry>(&spec, &args, regime(m), &[("R", 0), ("F", 1)]);
+                    vec![("out", digest(&out))]
+                })
             })
             .collect();
         Variant {
             label: label.into(),
-            elements: vec![
-                ("EW", element(tf)),
-                ("A", a),
-                ("C", a),
-                ("EN", norm_element),
-                ("HN", norm_element),
-                ("CW", element(combine_format)),
-            ],
-            statics: vec![],
-            every_configuration: true,
             cases,
         }
     })
@@ -1222,31 +1481,49 @@ fn embedding_rows(ctx: &Ctx) -> Vec<Variant> {
         let mut rng = Rng::keyed(12);
         let cases = [1usize, 3, 8, 64]
             .into_iter()
-            .map(|m| Case {
-                label: format!("m{m}"),
-                args: vec![
-                    Arg::Shared(table.clone()),
-                    // (token, status) rows, the `sample_rows` result layout.
-                    ctx.ints(
-                        &[m as u64, 2],
-                        &(0..m)
-                            .flat_map(|_| [rng.below(VOCABULARY_SLICE) as i32, 0])
-                            .collect::<Vec<_>>(),
-                    ),
-                    // An empty directory: the tokens are the table's rows.
-                    ctx.ints(&[0, 1], &[]),
-                    // The Qwen entry: unscaled, not normalized.
-                    f32s(1.0),
-                    i32s(0),
-                    f32s(0.0),
-                ],
+            .map(|m| {
+                use entries::embedding_rows as entry;
+                let spec = entry::Spec {
+                    ew: dense.unwrap_or_else(|| ctx.resident(tf)),
+                    a,
+                    normalize: false,
+                    precision: PrecisionContract::Exact,
+                    has_directory: false,
+                };
+                let table = table.clone();
+                let tokens = ctx.ints(
+                    &[m as u64],
+                    &(0..m)
+                        .map(|_| rng.below(VOCABULARY_SLICE) as i32)
+                        .collect::<Vec<_>>(),
+                );
+                Case::new(format!("m{m}"), move |ctx| {
+                    let mut embedded = ctx.zeros(a, &[m as u64, HIDDEN as u64]);
+                    let mut widened = ctx.zeros(f32e(), &[m as u64, HIDDEN as u64]);
+                    let args = entry::Args {
+                        table: &table,
+                        tokens: CertifiedTensor::host(&tokens),
+                        directory: None,
+                        scale: 1.0,
+                        eps: 0.0,
+                        embedded: &mut embedded,
+                        widened: &mut widened,
+                    };
+                    ctx.dispatch::<entry::Entry>(
+                        &spec,
+                        &args,
+                        regime(m),
+                        &[("R", 0), ("F", 1), ("X", VOCABULARY_SLICE as u64)],
+                    );
+                    vec![
+                        ("embedded", digest(&embedded)),
+                        ("widened", digest(&widened)),
+                    ]
+                })
             })
             .collect();
         Variant {
             label: label.into(),
-            elements: vec![("EW", dense.unwrap_or_else(|| ctx.resident(tf))), ("A", a)],
-            statics: vec![("D", HIDDEN as u64)],
-            every_configuration: true,
             cases,
         }
     })
@@ -1288,41 +1565,14 @@ fn group_blocks(rows: usize, experts: usize) -> usize {
     (rows * ROUTED_CHOICES + experts * (ROUTED_TILE - 1)).div_ceil(ROUTED_TILE)
 }
 
-fn host_group(routes: &[i32], experts: usize, blocks: usize) -> (Vec<i32>, Vec<i32>, Vec<i32>) {
-    let mut order = vec![-1; blocks * ROUTED_TILE];
-    let mut inverse = vec![0; routes.len()];
-    let mut table = vec![-1; blocks];
-    let mut block = 0;
-    for expert in 0..experts as i32 {
-        let mut lane = 0;
-        for (flat, route) in routes.iter().enumerate() {
-            if *route == expert {
-                table[block] = expert;
-                order[block * ROUTED_TILE + lane] = (flat / ROUTED_CHOICES) as i32;
-                inverse[flat] = (block * ROUTED_TILE + lane) as i32;
-                lane += 1;
-                if lane == ROUTED_TILE {
-                    lane = 0;
-                    block += 1;
-                }
-            }
-        }
-        if lane > 0 {
-            block += 1;
-        }
-    }
-    (order, inverse, table)
-}
-
 fn routed_route(ctx: &Ctx) -> Vec<Variant> {
     [
-        ("bf16", bf16(), f32e(), bf16(), true),
-        ("f32", f32e(), bf16(), f32e(), false),
-        ("f16", f16(), f32e(), f16(), false),
+        ("bf16", bf16(), f32e(), bf16()),
+        ("f32", f32e(), bf16(), f32e()),
+        ("f16", f16(), f32e(), f16()),
     ]
     .into_iter()
-    .filter(|(_, a, ..)| ctx.device.backend() == BackendName::Cpu || *a != f32e())
-    .map(|(label, a, nw, rw, every)| {
+    .map(|(label, a, nw, rw)| {
         let mut rng = Rng::keyed(13);
         let router = ctx.dense(
             rw,
@@ -1349,38 +1599,59 @@ fn routed_route(ctx: &Ctx) -> Vec<Variant> {
                     let (first, rest) = residual.split_at_mut(ROUTED_HIDDEN);
                     rest[..ROUTED_HIDDEN].copy_from_slice(first);
                 }
-                Case {
-                    label: format!("m{m}n{normalize}"),
-                    args: vec![
-                        ctx.dense(f32e(), &[m as u64, ROUTED_HIDDEN as u64], &residual),
-                        norm.clone(),
-                        router.clone(),
-                        shared.clone(),
-                        Arg::Mutable {
-                            element: Element::i32(),
-                            shape: vec![m as u64, ROUTED_CHOICES as u64],
-                            bytes: i32_bytes(&vec![-7; m * ROUTED_CHOICES]),
-                        },
-                        ctx.dense_mut(
-                            f32e(),
-                            &[m as u64, ROUTED_CHOICES as u64],
-                            &vec![-3.0; m * ROUTED_CHOICES],
-                        ),
-                        f32s(1e-6),
-                        i32s(normalize),
-                    ],
+                {
+                    use entries::routed_route as entry;
+                    let spec = entry::Spec {
+                        k: ROUTED_CHOICES as u32,
+                        nw,
+                        rw,
+                        srw: f32e(),
+                        a,
+                        normalize: normalize != 0,
+                        precision: PrecisionContract::Exact,
+                        has_norm: true,
+                        has_expert_scale: false,
+                    };
+                    let residual = ctx.dense(f32e(), &[m as u64, ROUTED_HIDDEN as u64], &residual);
+                    let norm = norm.clone();
+                    let router = router.clone();
+                    let shared_router = shared.clone();
+                    let initial_scores = ctx.dense_mut(
+                        f32e(),
+                        &[m as u64, ROUTED_CHOICES as u64],
+                        &vec![-3.0; m * ROUTED_CHOICES],
+                    );
+                    Case::new(format!("m{m}n{normalize}"), move |ctx| {
+                        let mut normalized = ctx.zeros(a, &[m as u64, ROUTED_HIDDEN as u64]);
+                        let mut routes =
+                            ctx.zeros(Element::u32(), &[m as u64, ROUTED_CHOICES as u64]);
+                        let mut scores = initial_scores.upload(ctx);
+                        let mut coefficient = ctx.zeros(f32e(), &[m as u64]);
+                        let args = entry::Args {
+                            residual: &residual,
+                            norm: Some(&norm),
+                            router: &router,
+                            shared_router: &shared_router,
+                            expert_scale: None,
+                            eps: 1e-6,
+                            normalized: &mut normalized,
+                            routes: &mut routes,
+                            scores: &mut scores,
+                            coefficient: &mut coefficient,
+                        };
+                        ctx.dispatch::<entry::Entry>(&spec, &args, regime(m), &[]);
+                        vec![
+                            ("normalized", digest(&normalized)),
+                            ("routes", digest(&routes)),
+                            ("scores", digest(&scores)),
+                            ("coefficient", digest(&coefficient)),
+                        ]
+                    })
                 }
             })
             .collect();
         Variant {
             label: label.into(),
-            elements: vec![("NW", nw), ("RW", rw), ("SRW", f32e()), ("A", a)],
-            statics: vec![
-                ("H", ROUTED_HIDDEN as u64),
-                ("E", ROUTED_EXPERTS as u64),
-                ("K", ROUTED_CHOICES as u64),
-            ],
-            every_configuration: every,
             cases,
         }
     })
@@ -1415,60 +1686,78 @@ fn routed_weights(ctx: &Ctx, formats: [Format; 6], dense: Option<Element>) -> Ro
     RoutedWeights { tensors, elements }
 }
 
-fn routed_weight_variants() -> Vec<(&'static str, Element, [Format; 6], Option<Element>, bool)> {
+fn routed_weight_variants() -> Vec<(&'static str, Element, [Format; 6], Option<Element>)> {
     let (q4k, q5k, q6k, q8) = (Format::Q4K, Format::Q5K, Format::Q6K, Format::Q8);
     vec![
-        ("35b-mix", bf16(), [q4k, q4k, q5k, q8, q8, q8], None, true),
-        ("k-mix", bf16(), [q5k, q6k, q4k, q4k, q6k, q5k], None, false),
-        ("f16", f16(), [q4k, q4k, q5k, q8, q8, q8], None, false),
-        ("dense-bf16", bf16(), [q4k; 6], Some(bf16()), false),
+        ("35b-mix", bf16(), [q4k, q4k, q5k, q8, q8, q8], None),
+        ("k-mix", bf16(), [q5k, q6k, q4k, q4k, q6k, q5k], None),
+        ("f16", f16(), [q4k, q4k, q5k, q8, q8, q8], None),
+        ("dense-bf16", bf16(), [q4k; 6], Some(bf16())),
     ]
 }
 
 fn routed_expand(ctx: &Ctx) -> Vec<Variant> {
     routed_weight_variants()
         .into_iter()
-        .map(|(label, a, formats, dense, every)| {
+        .map(|(label, a, formats, dense)| {
             let weights = routed_weights(ctx, formats, dense);
             let mut rng = Rng::keyed(14);
             let cases = [1usize, 2, 3, 8]
                 .into_iter()
-                .map(|m| Case {
-                    label: format!("m{m}"),
-                    args: vec![
-                        ctx.dense(
-                            a,
-                            &[m as u64, ROUTED_HIDDEN as u64],
-                            &activations(&mut rng, m, ROUTED_HIDDEN, 1.0),
-                        ),
-                        ctx.ints(
-                            &[m as u64, ROUTED_CHOICES as u64],
-                            &routes(m, ROUTED_EXPERTS_SMALL, 60 + m as u64),
-                        ),
-                        Arg::Shared(weights.tensors[0].clone()),
-                        Arg::Shared(weights.tensors[1].clone()),
-                        Arg::Shared(weights.tensors[3].clone()),
-                        Arg::Shared(weights.tensors[4].clone()),
-                    ],
+                .map(|m| {
+                    use entries::routed_expand as entry;
+                    let spec = entry::Spec {
+                        egw: weights.elements[0],
+                        euw: weights.elements[1],
+                        sgw: weights.elements[3],
+                        suw: weights.elements[4],
+                        a,
+                        precision: PrecisionContract::Exact,
+                        has_gate_scale: false,
+                        has_up_scale: false,
+                    };
+                    let normalized = ctx.dense(
+                        a,
+                        &[m as u64, ROUTED_HIDDEN as u64],
+                        &activations(&mut rng, m, ROUTED_HIDDEN, 1.0),
+                    );
+                    let routes = ctx.indices(
+                        &[m as u64, ROUTED_CHOICES as u64],
+                        &routes(m, ROUTED_EXPERTS_SMALL, 60 + m as u64)
+                            .into_iter()
+                            .map(|slot| slot as u32)
+                            .collect::<Vec<_>>(),
+                    );
+                    let expert_gate = weights.tensors[0].clone();
+                    let expert_up = weights.tensors[1].clone();
+                    let shared_gate = weights.tensors[3].clone();
+                    let shared_up = weights.tensors[4].clone();
+                    Case::new(format!("m{m}"), move |ctx| {
+                        let mut expert_product =
+                            ctx.zeros(a, &[m as u64, ROUTED_CHOICES as u64, ROUTED_FFN as u64]);
+                        let mut shared_product = ctx.zeros(a, &[m as u64, ROUTED_SHARED as u64]);
+                        let args = entry::Args {
+                            normalized: &normalized,
+                            routes: CertifiedTensor::host(&routes),
+                            expert_gate: &expert_gate,
+                            expert_up: &expert_up,
+                            shared_gate: &shared_gate,
+                            shared_up: &shared_up,
+                            gate_scale: None,
+                            up_scale: None,
+                            expert_product: &mut expert_product,
+                            shared_product: &mut shared_product,
+                        };
+                        ctx.dispatch::<entry::Entry>(&spec, &args, regime(m), &[]);
+                        vec![
+                            ("expert_product", digest(&expert_product)),
+                            ("shared_product", digest(&shared_product)),
+                        ]
+                    })
                 })
                 .collect();
-            let el = weights.elements;
             Variant {
                 label: label.into(),
-                elements: vec![
-                    ("EGW", el[0]),
-                    ("EUW", el[1]),
-                    ("SGW", el[3]),
-                    ("SUW", el[4]),
-                    ("A", a),
-                ],
-                statics: vec![
-                    ("H", ROUTED_HIDDEN as u64),
-                    ("K", ROUTED_CHOICES as u64),
-                    ("F", ROUTED_FFN as u64),
-                    ("S", ROUTED_SHARED as u64),
-                ],
-                every_configuration: every,
                 cases,
             }
         })
@@ -1478,65 +1767,74 @@ fn routed_expand(ctx: &Ctx) -> Vec<Variant> {
 fn routed_output(ctx: &Ctx) -> Vec<Variant> {
     routed_weight_variants()
         .into_iter()
-        .map(|(label, a, formats, dense, every)| {
+        .map(|(label, a, formats, dense)| {
             let weights = routed_weights(ctx, formats, dense);
             let mut rng = Rng::keyed(15);
             let cases = [1usize, 2, 3, 8]
                 .into_iter()
                 .map(|m| {
                     let k = ROUTED_CHOICES;
-                    Case {
-                        label: format!("m{m}"),
-                        args: vec![
-                            ctx.dense(
-                                f32e(),
-                                &[m as u64, ROUTED_HIDDEN as u64],
-                                &activations(&mut rng, m, ROUTED_HIDDEN, 1.0),
-                            ),
-                            // No inject: the single residual stream (`IN` 0).
-                            ctx.dense(f32e(), &[m as u64, 0], &[]),
-                            ctx.dense(
-                                a,
-                                &[m as u64, k as u64, ROUTED_FFN as u64],
-                                &activations(&mut rng, m * k, ROUTED_FFN, 0.3),
-                            ),
-                            ctx.dense(
-                                a,
-                                &[m as u64, ROUTED_SHARED as u64],
-                                &activations(&mut rng, m, ROUTED_SHARED, 0.3),
-                            ),
-                            ctx.ints(
-                                &[m as u64, k as u64],
-                                &routes(m, ROUTED_EXPERTS_SMALL, 70 + m as u64),
-                            ),
-                            // No sources (`XS` 0): each choice reads its expert's stack row.
-                            ctx.ints(&[0, m as u64, k as u64], &[]),
-                            ctx.dense(
-                                f32e(),
-                                &[m as u64, k as u64],
-                                &uniform(&mut rng, m * k, 0.0, 0.3),
-                            ),
-                            ctx.dense(f32e(), &[m as u64], &uniform(&mut rng, m, 0.1, 0.9)),
-                            Arg::Shared(weights.tensors[2].clone()),
-                            // No host tier (`TR` 0): a view of none of the down records.
-                            Arg::Shared(ctx.tensor(weights.elements[2], &[0, ROUTED_HIDDEN as u64, ROUTED_FFN as u64], &[])),
-                            Arg::Shared(weights.tensors[5].clone()),
-                        ],
+                    {
+                        use entries::routed_output as entry;
+                        let spec = entry::Spec {
+                            edw: weights.elements[2],
+                            sdw: weights.elements[5],
+                            a,
+                            precision: PrecisionContract::Exact,
+                            has_inject: false,
+                            has_tier_down: false,
+                        };
+                        let residual = ctx.dense(
+                            f32e(),
+                            &[m as u64, 1, ROUTED_HIDDEN as u64],
+                            &activations(&mut rng, m, ROUTED_HIDDEN, 1.0),
+                        );
+                        let expert_product = ctx.dense(
+                            a,
+                            &[m as u64, k as u64, ROUTED_FFN as u64],
+                            &activations(&mut rng, m * k, ROUTED_FFN, 0.3),
+                        );
+                        let shared_product = ctx.dense(
+                            a,
+                            &[m as u64, ROUTED_SHARED as u64],
+                            &activations(&mut rng, m, ROUTED_SHARED, 0.3),
+                        );
+                        let sources = ctx.ints(
+                            &[m as u64, k as u64],
+                            &routes(m, ROUTED_EXPERTS_SMALL, 70 + m as u64),
+                        );
+                        let scores = ctx.dense(
+                            f32e(),
+                            &[m as u64, k as u64],
+                            &uniform(&mut rng, m * k, 0.0, 0.3),
+                        );
+                        let coefficient =
+                            ctx.dense(f32e(), &[m as u64], &uniform(&mut rng, m, 0.1, 0.9));
+                        let expert_down = weights.tensors[2].clone();
+                        let shared_down = weights.tensors[5].clone();
+                        Case::new(format!("m{m}"), move |ctx| {
+                            let mut out = ctx.zeros(f32e(), &[m as u64, 1, ROUTED_HIDDEN as u64]);
+                            let args = entry::Args {
+                                residual: &residual,
+                                inject: None,
+                                expert_product: &expert_product,
+                                shared_product: &shared_product,
+                                sources: CertifiedTensor::host(&sources),
+                                scores: &scores,
+                                coefficient: &coefficient,
+                                expert_down: &expert_down,
+                                tier_down: None,
+                                shared_down: &shared_down,
+                                out: &mut out,
+                            };
+                            ctx.dispatch::<entry::Entry>(&spec, &args, regime(m), &[("TR", 0)]);
+                            vec![("out", digest(&out))]
+                        })
                     }
                 })
                 .collect();
-            let el = weights.elements;
             Variant {
                 label: label.into(),
-                elements: vec![("EDW", el[2]), ("SDW", el[5]), ("A", a)],
-                statics: vec![
-                    ("H", ROUTED_HIDDEN as u64),
-                    ("K", ROUTED_CHOICES as u64),
-                    ("F", ROUTED_FFN as u64),
-                    ("S", ROUTED_SHARED as u64),
-                    ("TR", 0),
-                ],
-                every_configuration: every,
                 cases,
             }
         })
@@ -1544,68 +1842,63 @@ fn routed_output(ctx: &Ctx) -> Vec<Variant> {
 }
 
 fn routed_group(ctx: &Ctx) -> Vec<Variant> {
-    let cases = [(1usize, 64usize), (9, 64), (64, 64), (300, 256), (512, 64)]
+    [(64, &[1usize, 9, 64, 512][..]), (256, &[300][..])]
         .into_iter()
-        .map(|(m, e)| {
-            let b = group_blocks(m, e);
-            let k = ROUTED_CHOICES;
-            Case {
-                label: format!("m{m}e{e}"),
-                args: vec![
-                    ctx.ints(&[1], &[0]),
-                    ctx.ints(&[1], &[m as i32]),
-                    ctx.ints(&[m as u64, k as u64], &routes(m, e, 80 + m as u64)),
-                    Arg::Mutable {
-                        element: Element::i32(),
-                        shape: vec![e as u64],
-                        bytes: i32_bytes(&vec![-5; e]),
-                    },
-                    Arg::Mutable {
-                        element: Element::i32(),
-                        shape: vec![b as u64, ROUTED_TILE as u64],
-                        bytes: i32_bytes(&vec![-5; b * ROUTED_TILE]),
-                    },
-                    Arg::Mutable {
-                        element: Element::i32(),
-                        shape: vec![m as u64, k as u64],
-                        bytes: i32_bytes(&vec![-5; m * k]),
-                    },
-                    Arg::Mutable {
-                        element: Element::i32(),
-                        shape: vec![b as u64],
-                        bytes: i32_bytes(&vec![-5; b]),
-                    },
-                    Arg::Mutable {
-                        element: Element::i32(),
-                        shape: vec![1],
-                        bytes: i32_bytes(&[-5]),
-                    },
-                ],
-            }
-        })
-        .collect::<Vec<_>>();
-    // E is static: one variant per expert count.
-    let mut variants = Vec::new();
-    for e in [64usize, 256] {
-        variants.push(Variant {
+        .map(|(e, rows)| Variant {
             label: format!("e{e}"),
-            elements: vec![],
-            statics: vec![("E", e as u64), ("K", ROUTED_CHOICES as u64)],
-            every_configuration: true,
-            cases: vec![],
-        });
-    }
-    for case in cases {
-        let e = if case.label.ends_with("e256") { 1 } else { 0 };
-        variants[e].cases.push(case);
-    }
-    variants
+            cases: rows.iter().map(|&m| routed_group_case(ctx, m, e)).collect(),
+        })
+        .collect()
+}
+
+fn routed_group_case(ctx: &Ctx, m: usize, e: usize) -> Case {
+    use entries::routed_group as entry;
+    let b = group_blocks(m, e);
+    let shape = [m as u64, ROUTED_CHOICES as u64];
+    let choices = routes(m, e, 80 + m as u64);
+    let expected = Tables::reference(&choices, ROUTED_CHOICES, e, ROUTED_TILE, b);
+    let routes = ctx.ints(&shape, &choices);
+    let spec = entry::Spec {
+        precision: PrecisionContract::Exact,
+    };
+    Case::new(format!("m{m}e{e}"), move |ctx| {
+        let mut counts = ctx.tensor(Element::u32(), &[e as u64], &u32_bytes(&vec![u32::MAX; e]));
+        let mut order = ctx.zeros(Element::i32(), &[b as u64, ROUTED_TILE as u64]);
+        let mut inverse = ctx.ints(&shape, &vec![-1; m * ROUTED_CHOICES]);
+        let mut blocks = ctx.zeros(Element::u32(), &[b as u64]);
+        let mut used = ctx.tensor(Element::u32(), &[1], &u32::MAX.to_le_bytes());
+        let args = entry::Args {
+            first: 0,
+            active_rows: m as u32,
+            routes: CertifiedTensor::host(&routes),
+            counts: &mut counts,
+            order: &mut order,
+            inverse: &mut inverse,
+            blocks: &mut blocks,
+            used: &mut used,
+        };
+        ctx.dispatch::<entry::Entry>(&spec, &args, regime(m), &[]);
+        [
+            ("counts", counts, u32_bytes(&expected.counts)),
+            ("order", order, i32_bytes(&expected.order)),
+            ("inverse", inverse, i32_bytes(&expected.inverse)),
+            ("blocks", blocks, u32_bytes(&expected.blocks)),
+            ("used", used, u32_bytes(&[expected.used])),
+        ]
+        .into_iter()
+        .map(|(name, tensor, want)| {
+            let bytes = tensor.read_to_host().unwrap();
+            assert!(bytes == want, "routed_group {name} differs at M={m} E={e}");
+            (name, hash(&bytes))
+        })
+        .collect()
+    })
 }
 
 fn routed_experts(ctx: &Ctx) -> Vec<Variant> {
     routed_weight_variants()
         .into_iter()
-        .map(|(label, a, formats, dense, every)| {
+        .map(|(label, a, formats, dense)| {
             let weights = routed_weights(ctx, formats, dense);
             let mut rng = Rng::keyed(16);
             let e = ROUTED_EXPERTS_SMALL;
@@ -1614,42 +1907,70 @@ fn routed_experts(ctx: &Ctx) -> Vec<Variant> {
                 .map(|m| {
                     let b = group_blocks(m, e);
                     let routes = routes(m, e, 90 + m as u64);
-                    let (order, _, blocks) = host_group(&routes, e, b);
-                    let used = blocks.iter().filter(|expert| **expert >= 0).count() as i32;
-                    Case {
-                        label: format!("m{m}"),
-                        args: vec![
-                            ctx.ints(&[1], &[0]),
-                            ctx.ints(&[1], &[m as i32]),
-                            ctx.dense(
-                                a,
-                                &[m as u64, ROUTED_HIDDEN as u64],
-                                &activations(&mut rng, m, ROUTED_HIDDEN, 1.0),
-                            ),
-                            ctx.ints(&[b as u64, ROUTED_TILE as u64], &order),
-                            ctx.ints(&[b as u64], &blocks),
-                            ctx.ints(&[1], &[used]),
-                            Arg::Shared(weights.tensors[0].clone()),
-                            Arg::Shared(weights.tensors[1].clone()),
-                            Arg::Shared(weights.tensors[2].clone()),
-                            // No slot map: the stacks also bind as the
-                            // records, never read.
-                            ctx.ints(&[0], &[]),
-                            Arg::Shared(weights.tensors[0].clone()),
-                            Arg::Shared(weights.tensors[1].clone()),
-                            Arg::Shared(weights.tensors[2].clone()),
-                            // SiLU: the Qwen experts.
-                            i32s(0),
-                        ],
+                    let Tables {
+                        order,
+                        blocks,
+                        used,
+                        ..
+                    } = Tables::reference(&routes, ROUTED_CHOICES, e, ROUTED_TILE, b);
+                    let placement = (0..e as i32).map(|slot| -2 - slot).collect::<Vec<_>>();
+                    {
+                        use entries::routed_experts as entry;
+                        let spec = entry::Spec {
+                            egw: weights.elements[0],
+                            euw: weights.elements[1],
+                            edw: weights.elements[2],
+                            a,
+                            act: entry::GluActivation::Silu,
+                            glu_limit: None,
+                            gate_cap: None,
+                            up_cap: None,
+                            precision: PrecisionContract::Exact,
+                            has_records_gate: false,
+                            has_records_up: false,
+                            has_records_down: false,
+                            has_gate_scale: false,
+                            has_up_scale: false,
+                        };
+                        let normalized = ctx.dense(
+                            a,
+                            &[m as u64, ROUTED_HIDDEN as u64],
+                            &activations(&mut rng, m, ROUTED_HIDDEN, 1.0),
+                        );
+                        let order = ctx.ints(&[b as u64, ROUTED_TILE as u64], &order);
+                        let blocks = ctx.indices(&[b as u64], &blocks);
+                        let used = ctx.tensor(Element::u32(), &[1], &used.to_le_bytes());
+                        let placement = ctx.ints(&[e as u64], &placement);
+                        let expert_gate = weights.tensors[0].clone();
+                        let expert_up = weights.tensors[1].clone();
+                        let expert_down = weights.tensors[2].clone();
+                        Case::new(format!("m{m}"), move |ctx| {
+                            let mut out =
+                                ctx.zeros(a, &[b as u64, ROUTED_TILE as u64, ROUTED_HIDDEN as u64]);
+                            let args = entry::Args {
+                                normalized: &normalized,
+                                order: CertifiedTensor::host(&order),
+                                blocks: CertifiedTensor::host(&blocks),
+                                used: &used,
+                                placement: CertifiedTensor::host(&placement),
+                                expert_gate: &expert_gate,
+                                expert_up: &expert_up,
+                                expert_down: &expert_down,
+                                records_gate: None,
+                                records_up: None,
+                                records_down: None,
+                                gate_scale: None,
+                                up_scale: None,
+                                out: &mut out,
+                            };
+                            ctx.dispatch::<entry::Entry>(&spec, &args, regime(m), &[("R", 0)]);
+                            vec![("out", digest(&out))]
+                        })
                     }
                 })
                 .collect();
-            let el = weights.elements;
             Variant {
                 label: label.into(),
-                elements: vec![("EGW", el[0]), ("EUW", el[1]), ("EDW", el[2]), ("A", a)],
-                statics: vec![("H", ROUTED_HIDDEN as u64), ("F", ROUTED_FFN as u64)],
-                every_configuration: every,
                 cases,
             }
         })
@@ -1659,7 +1980,7 @@ fn routed_experts(ctx: &Ctx) -> Vec<Variant> {
 fn routed_combine(ctx: &Ctx) -> Vec<Variant> {
     routed_weight_variants()
         .into_iter()
-        .map(|(label, a, formats, dense, every)| {
+        .map(|(label, a, formats, dense)| {
             let weights = routed_weights(ctx, formats, dense);
             let mut rng = Rng::keyed(17);
             let e = ROUTED_EXPERTS_SMALL;
@@ -1669,49 +1990,69 @@ fn routed_combine(ctx: &Ctx) -> Vec<Variant> {
                 .map(|m| {
                     let b = group_blocks(m, e);
                     let routes = routes(m, e, 100 + m as u64);
-                    let (_, inverse, _) = host_group(&routes, e, b);
-                    Case {
-                        label: format!("m{m}"),
-                        args: vec![
-                            ctx.dense(
-                                f32e(),
-                                &[m as u64, ROUTED_HIDDEN as u64],
-                                &activations(&mut rng, m, ROUTED_HIDDEN, 1.0),
-                            ),
-                            ctx.dense(
-                                a,
-                                &[b as u64, ROUTED_TILE as u64, ROUTED_HIDDEN as u64],
-                                &activations(&mut rng, b * ROUTED_TILE, ROUTED_HIDDEN, 0.2),
-                            ),
-                            ctx.ints(&[m as u64, k as u64], &inverse),
-                            ctx.dense(
-                                f32e(),
-                                &[m as u64, k as u64],
-                                &uniform(&mut rng, m * k, 0.0, 0.3),
-                            ),
-                            ctx.dense(
-                                a,
-                                &[m as u64, ROUTED_HIDDEN as u64],
-                                &activations(&mut rng, m, ROUTED_HIDDEN, 1.0),
-                            ),
-                            ctx.dense(f32e(), &[m as u64], &uniform(&mut rng, m, 0.1, 0.9)),
-                            Arg::Shared(weights.tensors[3].clone()),
-                            Arg::Shared(weights.tensors[4].clone()),
-                            Arg::Shared(weights.tensors[5].clone()),
-                        ],
+                    let Tables { inverse, used, .. } =
+                        Tables::reference(&routes, ROUTED_CHOICES, e, ROUTED_TILE, b);
+                    {
+                        use entries::routed_combine as entry;
+                        let spec = entry::Spec {
+                            sgw: weights.elements[3],
+                            suw: weights.elements[4],
+                            sdw: weights.elements[5],
+                            a,
+                            precision: PrecisionContract::Exact,
+                            has_inject: false,
+                        };
+                        let residual = ctx.dense(
+                            f32e(),
+                            &[m as u64, 1, ROUTED_HIDDEN as u64],
+                            &activations(&mut rng, m, ROUTED_HIDDEN, 1.0),
+                        );
+                        let expert_output = ctx.dense(
+                            a,
+                            &[b as u64, ROUTED_TILE as u64, ROUTED_HIDDEN as u64],
+                            &activations(&mut rng, b * ROUTED_TILE, ROUTED_HIDDEN, 0.2),
+                        );
+                        let inverse = ctx.ints(&[m as u64, k as u64], &inverse);
+                        let used = ctx.tensor(Element::u32(), &[1], &used.to_le_bytes());
+                        let scores = ctx.dense(
+                            f32e(),
+                            &[m as u64, k as u64],
+                            &uniform(&mut rng, m * k, 0.0, 0.3),
+                        );
+                        let normalized = ctx.dense(
+                            a,
+                            &[m as u64, ROUTED_HIDDEN as u64],
+                            &activations(&mut rng, m, ROUTED_HIDDEN, 1.0),
+                        );
+                        let coefficient =
+                            ctx.dense(f32e(), &[m as u64], &uniform(&mut rng, m, 0.1, 0.9));
+                        let shared_gate = weights.tensors[3].clone();
+                        let shared_up = weights.tensors[4].clone();
+                        let shared_down = weights.tensors[5].clone();
+                        Case::new(format!("m{m}"), move |ctx| {
+                            let mut out = ctx.zeros(f32e(), &[m as u64, 1, ROUTED_HIDDEN as u64]);
+                            let args = entry::Args {
+                                residual: &residual,
+                                inject: None,
+                                expert_output: &expert_output,
+                                inverse: CertifiedTensor::host(&inverse),
+                                used: &used,
+                                scores: &scores,
+                                normalized: &normalized,
+                                coefficient: &coefficient,
+                                shared_gate: &shared_gate,
+                                shared_up: &shared_up,
+                                shared_down: &shared_down,
+                                out: &mut out,
+                            };
+                            ctx.dispatch::<entry::Entry>(&spec, &args, regime(m), &[]);
+                            vec![("out", digest(&out))]
+                        })
                     }
                 })
                 .collect();
-            let el = weights.elements;
             Variant {
                 label: label.into(),
-                elements: vec![("SGW", el[3]), ("SUW", el[4]), ("SDW", el[5]), ("A", a)],
-                statics: vec![
-                    ("H", ROUTED_HIDDEN as u64),
-                    ("K", k as u64),
-                    ("S", ROUTED_SHARED as u64),
-                ],
-                every_configuration: every,
                 cases,
             }
         })
@@ -1761,32 +2102,44 @@ fn shape_rows(ctx: &Ctx) -> Vec<Variant> {
                         .flat_map(|r| params[(r + 1) % 6])
                         .collect::<Vec<_>>();
                     let words = v.div_ceil(32);
-                    let mask = (0..sx * words)
+                    let mut mask = (0..sx * words)
                         .map(|_| rng.next() | 0x0101_0101)
                         .collect::<Vec<u32>>();
-                    let constrained = (0..sx).map(|r| (r % 2) as i32).collect::<Vec<_>>();
-                    Case {
-                        label: format!("s{sx}"),
-                        args: vec![
-                            // Shaped in place.
-                            ctx.dense_mut(f32e(), &[sx as u64, v as u64], &logits(&mut rng, sx, v)),
-                            Arg::Shared(ctx.tensor(
-                                Element::u32(),
-                                &[sx as u64, words as u64],
-                                &u32_bytes(&mask),
-                            )),
-                            ctx.ints(&[sx as u64], &constrained),
-                            ctx.dense(f32e(), &[sx as u64, 8], &rows),
-                            ctx.ints(&[sx as u64, hn as u64], &history),
-                        ],
+                    // Alternate unconstrained and constrained rows in one dispatch.
+                    for row in mask.chunks_exact_mut(words).step_by(2) {
+                        row.fill(u32::MAX);
+                    }
+                    {
+                        use entries::shape_rows as entry;
+                        let spec = entry::Spec {
+                            precision: PrecisionContract::Exact,
+                            has_mask: true,
+                        };
+                        let initial_logits =
+                            ctx.dense_mut(f32e(), &[sx as u64, v as u64], &logits(&mut rng, sx, v));
+                        let mask = ctx.tensor(
+                            Element::u32(),
+                            &[sx as u64, words as u64],
+                            &u32_bytes(&mask),
+                        );
+                        let params = ctx.dense(f32e(), &[sx as u64, 8], &rows);
+                        let history = ctx.ints(&[sx as u64, hn as u64], &history);
+                        Case::new(format!("s{sx}"), move |ctx| {
+                            let mut logits = initial_logits.upload(ctx);
+                            let args = entry::Args {
+                                logits: &mut logits,
+                                mask: Some(&mask),
+                                params: &params,
+                                history: CertifiedTensor::host(&history),
+                            };
+                            ctx.dispatch::<entry::Entry>(&spec, &args, regime(sx), &[]);
+                            vec![("logits", digest(&logits))]
+                        })
                     }
                 })
                 .collect();
             Variant {
                 label: format!("v{v}"),
-                elements: vec![],
-                statics: vec![("V", v as u64), ("Hn", 24)],
-                every_configuration: true,
                 cases,
             }
         })
@@ -1802,10 +2155,13 @@ fn sample_rows(ctx: &Ctx) -> Vec<Variant> {
             let cases = [1usize, 5]
                 .into_iter()
                 .map(|m| {
-                    let mask = (0..m * words)
+                    let mut mask = (0..m * words)
                         .map(|_| rng.next() | 0x0101_0101)
                         .collect::<Vec<u32>>();
-                    let constrained = (0..m).map(|r| (r % 2) as i32).collect::<Vec<_>>();
+                    // Alternate unconstrained and constrained rows in one dispatch.
+                    for row in mask.chunks_exact_mut(words).step_by(2) {
+                        row.fill(u32::MAX);
+                    }
                     let draws = (0..m)
                         .flat_map(|r| {
                             [
@@ -1818,35 +2174,38 @@ fn sample_rows(ctx: &Ctx) -> Vec<Variant> {
                             ]
                         })
                         .collect::<Vec<u32>>();
-                    Case {
-                        label: format!("m{m}"),
-                        args: vec![
-                            ctx.dense(f32e(), &[m as u64, v as u64], &logits(&mut rng, m, v)),
-                            Arg::Shared(ctx.tensor(
-                                Element::u32(),
-                                &[m as u64, words as u64],
-                                &u32_bytes(&mask),
-                            )),
-                            ctx.ints(&[m as u64], &constrained),
-                            Arg::Shared(ctx.tensor(
-                                Element::u32(),
-                                &[m as u64, 6],
-                                &u32_bytes(&draws),
-                            )),
-                            Arg::Mutable {
-                                element: Element::i32(),
-                                shape: vec![m as u64, 2],
-                                bytes: i32_bytes(&vec![-9; 2 * m]),
-                            },
-                        ],
+                    {
+                        use entries::sample_rows as entry;
+                        let spec = entry::Spec {
+                            precision: PrecisionContract::Exact,
+                            has_mask: true,
+                        };
+                        let logits =
+                            ctx.dense(f32e(), &[m as u64, v as u64], &logits(&mut rng, m, v));
+                        let mask = ctx.tensor(
+                            Element::u32(),
+                            &[m as u64, words as u64],
+                            &u32_bytes(&mask),
+                        );
+                        let draws = ctx.tensor(Element::u32(), &[m as u64, 6], &u32_bytes(&draws));
+                        Case::new(format!("m{m}"), move |ctx| {
+                            let mut tokens = ctx.zeros(Element::i32(), &[m as u64]);
+                            let mut status = ctx.zeros(Element::u32(), &[m as u64]);
+                            let args = entry::Args {
+                                logits: &logits,
+                                mask: Some(&mask),
+                                draws: &draws,
+                                tokens: &mut tokens,
+                                status: &mut status,
+                            };
+                            ctx.dispatch::<entry::Entry>(&spec, &args, regime(m), &[]);
+                            vec![("tokens", digest(&tokens)), ("status", digest(&status))]
+                        })
                     }
                 })
                 .collect();
             Variant {
                 label: format!("v{v}"),
-                elements: vec![],
-                statics: vec![("V", v as u64)],
-                every_configuration: true,
                 cases,
             }
         })
@@ -1874,17 +2233,28 @@ fn import_dense(ctx: &Ctx) -> Vec<Variant> {
                 values[0] = 1.0e30;
                 values[1] = -0.0;
                 values[2] = 7.0e-41;
-                Case {
-                    label: format!("{shape:?}"),
-                    args: vec![ctx.dense(e, &shape, &values)],
+                {
+                    use entries::import_dense as entry;
+                    let spec = entry::Spec {
+                        e,
+                        u,
+                        precision: PrecisionContract::Exact,
+                    };
+                    let source = ctx.dense(e, &shape, &values);
+                    Case::new(format!("{shape:?}"), move |ctx| {
+                        let mut destination = ctx.zeros(u, &shape);
+                        let args = entry::Args {
+                            source: &source,
+                            destination: &mut destination,
+                        };
+                        ctx.dispatch::<entry::Entry>(&spec, &args, RowRegime::General, &[]);
+                        vec![("destination", digest(&destination))]
+                    })
                 }
             })
             .collect();
         Variant {
             label: format!("{}-{}", e.name(), u.name()),
-            elements: vec![("E", e), ("U", u)],
-            statics: vec![],
-            every_configuration: true,
             cases,
         }
     })
@@ -1900,17 +2270,28 @@ fn repack_weight(ctx: &Ctx) -> Vec<Variant> {
                 .into_iter()
                 .map(|shape| {
                     let external = format.external(&mut rng, &shape, WEIGHT_SCALE);
-                    Case {
-                        label: format!("{shape:?}"),
-                        args: vec![Arg::Shared(ctx.tensor(format.source(), &shape, &external))],
+                    {
+                        use entries::repack_weight as entry;
+                        let spec = entry::Spec {
+                            e: format.source(),
+                            u: ctx.resident(format),
+                            precision: PrecisionContract::Exact,
+                        };
+                        let source = ctx.tensor(format.source(), &shape, &external);
+                        Case::new(format!("{shape:?}"), move |ctx| {
+                            let mut destination = ctx.zeros(ctx.resident(format), &shape);
+                            let args = entry::Args {
+                                source: &source,
+                                destination: &mut destination,
+                            };
+                            ctx.dispatch::<entry::Entry>(&spec, &args, RowRegime::General, &[]);
+                            vec![("destination", digest(&destination))]
+                        })
                     }
                 })
                 .collect();
             Variant {
                 label: format.name(),
-                elements: vec![("E", format.source()), ("U", ctx.resident(format))],
-                statics: vec![],
-                every_configuration: true,
                 cases,
             }
         })
@@ -1939,26 +2320,35 @@ fn copy_rows(ctx: &Ctx) -> Vec<Variant> {
                     .collect::<Vec<_>>();
                 let from = (0..n).map(|i| i as i32).collect::<Vec<_>>();
                 let to = (0..n).map(|i| (t - n + i) as i32).collect::<Vec<_>>();
-                Case {
-                    label: format!("n{n}t{t}kv{kv}w{w}"),
-                    args: vec![
-                        Arg::Mutable {
-                            element,
-                            shape: vec![t as u64, kv as u64, w as u64],
-                            bytes: rows,
-                        },
-                        ctx.ints(&[n as u64], &from),
-                        ctx.ints(&[n as u64], &to),
-                        Arg::Scalar(Scalar::U32(t as u32)),
-                    ],
+                {
+                    use entries::copy_rows as entry;
+                    let spec = entry::Spec {
+                        a: element,
+                        precision: PrecisionContract::Exact,
+                    };
+                    let initial_rows = Initial {
+                        element,
+                        shape: vec![t as u64, kv as u64, w as u64],
+                        bytes: rows,
+                    };
+                    let from = ctx.ints(&[n as u64], &from);
+                    let to = ctx.ints(&[n as u64], &to);
+                    Case::new(format!("n{n}t{t}kv{kv}w{w}"), move |ctx| {
+                        let (_store, [mut rows]) = ctx.state([&initial_rows]);
+                        let args = entry::Args {
+                            rows: &mut rows,
+                            from: CertifiedTensor::host(&from),
+                            to: CertifiedTensor::host(&to),
+                            slab_rows: t as u32,
+                        };
+                        ctx.dispatch::<entry::Entry>(&spec, &args, RowRegime::General, &[]);
+                        vec![("rows", digest(&rows))]
+                    })
                 }
             })
             .collect();
             Variant {
                 label: element.name().into(),
-                elements: vec![("A", element)],
-                statics: vec![],
-                every_configuration: true,
                 cases,
             }
         })
@@ -1969,23 +2359,30 @@ fn conditioning_overlay(ctx: &Ctx) -> Vec<Variant> {
     let mut rng = Rng::keyed(23);
     let cases = [(1usize, 2560usize), (7, 2560), (3, 100)]
         .into_iter()
-        .map(|(m, d)| Case {
-            label: format!("m{m}d{d}"),
-            args: vec![
-                ctx.dense(
-                    f32e(),
-                    &[m as u64, d as u64],
-                    &activations(&mut rng, m, d, 2.0),
-                ),
-                ctx.dense_mut(f32e(), &[m as u64, d as u64], &vec![5.0; m * d]),
-            ],
+        .map(|(m, d)| {
+            use entries::conditioning_overlay as entry;
+            let spec = entry::Spec {
+                precision: PrecisionContract::Exact,
+            };
+            let input = ctx.dense(
+                f32e(),
+                &[m as u64, d as u64],
+                &activations(&mut rng, m, d, 2.0),
+            );
+            let initial_out = ctx.dense_mut(f32e(), &[m as u64, d as u64], &vec![5.0; m * d]);
+            Case::new(format!("m{m}d{d}"), move |ctx| {
+                let mut out = initial_out.upload(ctx);
+                let args = entry::Args {
+                    input: &input,
+                    out: &mut out,
+                };
+                ctx.dispatch::<entry::Entry>(&spec, &args, regime(m), &[]);
+                vec![("out", digest(&out))]
+            })
         })
         .collect();
     vec![Variant {
         label: "f32".into(),
-        elements: vec![],
-        statics: vec![],
-        every_configuration: true,
         cases,
     }]
 }
@@ -2000,49 +2397,66 @@ fn vision_stem(ctx: &Ctx) -> Vec<Variant> {
             let mut rng = Rng::keyed(24);
             let cases = [1usize, 5]
                 .into_iter()
-                .map(|m| Case {
-                    label: format!("m{m}"),
-                    args: vec![
-                        ctx.dense(
-                            f32e(),
-                            &[m as u64, c as u64, 2, p as u64, p as u64],
-                            &uniform(&mut rng, m * c * 2 * p * p, -1.0, 1.0),
-                        ),
-                        ctx.dense(
-                            w,
-                            &[h as u64, c as u64, p as u64, p as u64],
-                            &uniform(&mut rng, p * p * c * h, -0.05, 0.05),
-                        ),
-                        ctx.dense(
-                            w,
-                            &[1, h as u64, c as u64, p as u64, p as u64],
-                            &uniform(&mut rng, p * p * c * h, -0.05, 0.05),
-                        ),
-                        ctx.dense(b, &[1, h as u64], &uniform(&mut rng, h, -0.1, 0.1)),
-                        ctx.dense(
-                            b,
-                            &[l as u64, h as u64],
-                            &uniform(&mut rng, h * l, -0.5, 0.5),
-                        ),
-                        ctx.ints(
-                            &[m as u64, 4],
-                            &(0..m * 4).map(|i| (i * 5 % l) as i32).collect::<Vec<_>>(),
-                        ),
-                        ctx.dense(f32e(), &[m as u64, 4], &uniform(&mut rng, m * 4, 0.0, 0.5)),
-                    ],
+                .map(|m| {
+                    use entries::vision_patch_stem as entry;
+                    let spec = entry::Spec {
+                        w0: w,
+                        w1: w,
+                        b,
+                        pe: b,
+                        precision: PrecisionContract::Exact,
+                        has_next_frame_weight: true,
+                        has_bias: true,
+                        has_table: true,
+                        has_indices: true,
+                        has_coefficients: true,
+                    };
+                    let pixels = ctx.dense(
+                        f32e(),
+                        &[m as u64, c as u64, 2, p as u64, p as u64],
+                        &uniform(&mut rng, m * c * 2 * p * p, -1.0, 1.0),
+                    );
+                    let frame_weight = ctx.dense(
+                        w,
+                        &[h as u64, c as u64, p as u64, p as u64],
+                        &uniform(&mut rng, p * p * c * h, -0.05, 0.05),
+                    );
+                    let next_frame_weight = ctx.dense(
+                        w,
+                        &[1, h as u64, c as u64, p as u64, p as u64],
+                        &uniform(&mut rng, p * p * c * h, -0.05, 0.05),
+                    );
+                    let bias = ctx.dense(b, &[h as u64], &uniform(&mut rng, h, -0.1, 0.1));
+                    let table = ctx.dense(
+                        b,
+                        &[l as u64, h as u64],
+                        &uniform(&mut rng, h * l, -0.5, 0.5),
+                    );
+                    let indices = ctx.indices(
+                        &[m as u64, 4],
+                        &(0..m * 4).map(|i| (i * 5 % l) as u32).collect::<Vec<_>>(),
+                    );
+                    let coefficients =
+                        ctx.dense(f32e(), &[m as u64, 4], &uniform(&mut rng, m * 4, 0.0, 0.5));
+                    Case::new(format!("m{m}"), move |ctx| {
+                        let mut out = ctx.zeros(f32e(), &[m as u64, h as u64]);
+                        let args = entry::Args {
+                            pixels: &pixels,
+                            frame_weight: &frame_weight,
+                            next_frame_weight: Some(&next_frame_weight),
+                            bias: Some(&bias),
+                            table: Some(&table),
+                            indices: Some(CertifiedTensor::host(&indices)),
+                            coefficients: Some(&coefficients),
+                            out: &mut out,
+                        };
+                        ctx.dispatch::<entry::Entry>(&spec, &args, regime(m), &[]);
+                        vec![("out", digest(&out))]
+                    })
                 })
                 .collect();
             Variant {
                 label: label.into(),
-                elements: vec![("W0", w), ("W1", w), ("B", b), ("PE", b)],
-                statics: vec![
-                    ("C", c as u64),
-                    ("S", 1),
-                    ("P", p as u64),
-                    ("H", h as u64),
-                    ("NB", 1),
-                ],
-                every_configuration: true,
                 cases,
             }
         })
@@ -2060,35 +2474,44 @@ fn vision_norm(ctx: &Ctx) -> Vec<Variant> {
                 let mut rng = Rng::keyed(25);
                 let cases = [2usize, 70]
                     .into_iter()
-                    .map(|cells| Case {
-                        label: format!("c{cells}"),
-                        args: vec![
-                            ctx.dense(
-                                f32e(),
-                                &[cells as u64, g as u64, h as u64],
-                                &uniform(&mut rng, cells * g * h, -1.0, 1.0),
-                            ),
-                            ctx.dense(n, &[1, h as u64], &uniform(&mut rng, h, 0.5, 1.5)),
-                            ctx.dense(n, &[1, h as u64], &uniform(&mut rng, h, -0.1, 0.1)),
-                            ctx.ints(&[0, (cells * g) as u64], &[]),
-                            f32s(1e-6),
-                            i32s(1),
-                            i32s(0),
-                            i32s(0),
-                        ],
+                    .map(|cells| {
+                        use entries::vision_norm as entry;
+                        let spec = entry::Spec {
+                            nwe: n,
+                            nbe: n,
+                            y: a,
+                            kind: entry::VisionNormKind::Rms,
+                            interleave: false,
+                            act: entry::VisionActivation::None,
+                            precision: PrecisionContract::Exact,
+                            has_weight: true,
+                            has_bias: true,
+                            has_order: false,
+                        };
+                        let source = ctx.dense(
+                            f32e(),
+                            &[cells as u64, g as u64, h as u64],
+                            &uniform(&mut rng, cells * g * h, -1.0, 1.0),
+                        );
+                        let weight = ctx.dense(n, &[h as u64], &uniform(&mut rng, h, 0.5, 1.5));
+                        let bias = ctx.dense(n, &[h as u64], &uniform(&mut rng, h, -0.1, 0.1));
+                        Case::new(format!("c{cells}"), move |ctx| {
+                            let mut out = ctx.zeros(a, &[cells as u64, (g * h) as u64]);
+                            let args = entry::Args {
+                                source: &source,
+                                weight: Some(&weight),
+                                bias: Some(&bias),
+                                order: None,
+                                eps: 1e-6,
+                                out: &mut out,
+                            };
+                            ctx.dispatch::<entry::Entry>(&spec, &args, RowRegime::General, &[]);
+                            vec![("out", digest(&out))]
+                        })
                     })
                     .collect();
                 Variant {
                     label: format!("{label}_g{g}"),
-                    elements: vec![("NWE", n), ("NBE", n), ("Y", a)],
-                    statics: vec![
-                        ("G", g as u64),
-                        ("H", h as u64),
-                        ("NW", 1),
-                        ("NB", 1),
-                        ("NO", 0),
-                    ],
-                    every_configuration: true,
                     cases,
                 }
             })
@@ -2101,12 +2524,13 @@ fn vision_norm(ctx: &Ctx) -> Vec<Variant> {
 fn vision_linear(ctx: &Ctx) -> Vec<Variant> {
     let (n, k) = (192usize, 128usize);
     // (label, activation, residual, output in F32)
+    use entries::vision_linear::VisionActivation;
     let forms = [
-        ("plain", 0, false, false),
-        ("tanh", 1, false, false),
-        ("erf", 2, false, false),
-        ("residual", 0, true, true),
-        ("f32", 0, false, true),
+        ("plain", VisionActivation::None, false, false),
+        ("tanh", VisionActivation::GeluTanh, false, false),
+        ("erf", VisionActivation::GeluErf, false, false),
+        ("residual", VisionActivation::None, true, true),
+        ("f32", VisionActivation::None, false, true),
     ];
     [
         ("f16", f16(), f16(), f32e()),
@@ -2118,52 +2542,61 @@ fn vision_linear(ctx: &Ctx) -> Vec<Variant> {
             .into_iter()
             .map(move |(form, activation, residual, f32_output)| {
                 let mut rng = Rng::keyed(26);
-                let nr = u64::from(residual);
+                let y = if f32_output { f32e() } else { a };
                 let cases = [2usize, 70]
                     .into_iter()
-                    .map(|m| Case {
-                        label: format!("m{m}"),
-                        args: vec![
-                            ctx.dense(
-                                a,
-                                &[m as u64, k as u64],
-                                &uniform(&mut rng, m * k, -1.0, 1.0),
-                            ),
-                            ctx.dense(
-                                w,
-                                &[n as u64, k as u64],
-                                &uniform(&mut rng, n * k, -0.1, 0.1),
-                            ),
-                            ctx.dense(b, &[1, n as u64], &uniform(&mut rng, n, -0.1, 0.1)),
+                    .map(|m| {
+                        use entries::vision_linear as entry;
+                        let spec = entry::Spec {
+                            a,
+                            w,
+                            b,
+                            y,
+                            act: activation,
+                            precision: PrecisionContract::Exact,
+                            has_bias: true,
+                            has_residual: residual,
+                            has_gate: false,
+                            has_clamp_min: false,
+                            has_clamp_max: false,
+                        };
+                        let x = ctx.dense(
+                            a,
+                            &[m as u64, k as u64],
+                            &uniform(&mut rng, m * k, -1.0, 1.0),
+                        );
+                        let weight = ctx.dense(
+                            w,
+                            &[n as u64, k as u64],
+                            &uniform(&mut rng, n * k, -0.1, 0.1),
+                        );
+                        let bias = ctx.dense(b, &[n as u64], &uniform(&mut rng, n, -0.1, 0.1));
+                        let residual = residual.then(|| {
                             ctx.dense(
                                 f32e(),
-                                &[nr, m as u64, n as u64],
-                                &uniform(&mut rng, nr as usize * m * n, -1.0, 1.0),
-                            ),
-                            ctx.dense(a, &[0, m as u64, n as u64], &[]),
-                            ctx.dense(f32e(), &[0], &[]),
-                            ctx.dense(f32e(), &[0], &[]),
-                            i32s(activation),
-                        ],
+                                &[m as u64, n as u64],
+                                &uniform(&mut rng, m * n, -1.0, 1.0),
+                            )
+                        });
+                        Case::new(format!("m{m}"), move |ctx| {
+                            let mut out = ctx.zeros(y, &[m as u64, n as u64]);
+                            let args = entry::Args {
+                                x: &x,
+                                weight: &weight,
+                                bias: Some(&bias),
+                                residual: residual.as_ref(),
+                                gate: None,
+                                clamp_min: None,
+                                clamp_max: None,
+                                out: &mut out,
+                            };
+                            ctx.dispatch::<entry::Entry>(&spec, &args, regime(m), &[]);
+                            vec![("out", digest(&out))]
+                        })
                     })
                     .collect();
                 Variant {
                     label: format!("{label}_{form}"),
-                    elements: vec![
-                        ("A", a),
-                        ("W", w),
-                        ("B", b),
-                        ("Y", if f32_output { f32e() } else { a }),
-                    ],
-                    statics: vec![
-                        ("N", n as u64),
-                        ("K", k as u64),
-                        ("NB", 1),
-                        ("NR", nr),
-                        ("NG", 0),
-                        ("NC", 0),
-                    ],
-                    every_configuration: true,
                     cases,
                 }
             })
@@ -2184,52 +2617,63 @@ fn vision_attention(ctx: &Ctx) -> Vec<Variant> {
                 .map(|m| {
                     let shape = [m as u64, heads as u64, width as u64];
                     let count = m * heads * width;
-                    Case {
-                        label: format!("m{m}"),
-                        args: vec![
-                            ctx.dense(a, &shape, &uniform(&mut rng, count, -1.0, 1.0)),
-                            ctx.dense(a, &shape, &uniform(&mut rng, count, -1.0, 1.0)),
-                            ctx.dense(a, &shape, &uniform(&mut rng, count, -1.0, 1.0)),
-                            ctx.dense(f32e(), &[0, width as u64], &[]),
-                            ctx.dense(f32e(), &[0, width as u64], &[]),
-                            ctx.dense(f32e(), &[0, width as u64], &[]),
-                            ctx.ints(
-                                &[m as u64, 2],
-                                &(0..m * 2).map(|i| (i % 9) as i32).collect::<Vec<_>>(),
-                            ),
-                            ctx.ints(&[0, m as u64, 2], &[]),
-                            f32s(10000f32.ln()),
-                            f32s(1e-6),
-                            i32s(0),
-                        ],
+                    {
+                        use entries::vision_attention as entry;
+                        let spec = entry::Spec {
+                            a,
+                            unit_scale: false,
+                            precision: PrecisionContract::Exact,
+                            has_query_norm: false,
+                            has_key_norm: false,
+                            has_value_norm: false,
+                            has_spans: false,
+                        };
+                        let query = ctx.dense(a, &shape, &uniform(&mut rng, count, -1.0, 1.0));
+                        let key = ctx.dense(a, &shape, &uniform(&mut rng, count, -1.0, 1.0));
+                        let value = ctx.dense(a, &shape, &uniform(&mut rng, count, -1.0, 1.0));
+                        let coordinates = ctx.ints(
+                            &[m as u64, 2],
+                            &(0..m * 2).map(|i| (i % 9) as i32).collect::<Vec<_>>(),
+                        );
+                        Case::new(format!("m{m}"), move |ctx| {
+                            let mut out = ctx.zeros(a, &shape);
+                            let args = entry::Args {
+                                query: &query,
+                                key: &key,
+                                value: &value,
+                                query_norm: None,
+                                key_norm: None,
+                                value_norm: None,
+                                coordinates: &coordinates,
+                                spans: None,
+                                log_base: 10000f32.ln(),
+                                eps: 1e-6,
+                                out: &mut out,
+                            };
+                            ctx.dispatch::<entry::Entry>(
+                                &spec,
+                                &args,
+                                regime(m),
+                                &[("G", 1), ("P", p as u64)],
+                            );
+                            vec![("out", digest(&out))]
+                        })
                     }
                 })
                 .collect();
             Variant {
                 label: label.into(),
-                elements: vec![("A", a)],
-                statics: vec![
-                    ("H", heads as u64),
-                    ("P", p as u64),
-                    ("NQ", 0),
-                    ("NV", 0),
-                    ("WS", 0),
-                ],
-                every_configuration: true,
                 cases,
             }
         })
         .collect()
 }
 
-/// A harness entry: a stable id (golden file name), the function names it
-/// may carry (current first, then names before a rename), its family, and
-/// its case builder.
+/// A fixture family and its independent golden file.
 struct EntrySpec {
     id: &'static str,
-    names: &'static [&'static str],
     family: &'static str,
-    /// Built on the projection library (`packets`/`projection` headers).
+    /// Exercise projection-backed operators together.
     library: bool,
     build: fn(&Ctx) -> Vec<Variant>,
 }
@@ -2237,210 +2681,174 @@ struct EntrySpec {
 const ENTRIES: &[EntrySpec] = &[
     EntrySpec {
         id: "dense_expand",
-        names: &["dense_expand"],
         family: "projection",
         library: true,
         build: dense_expand,
     },
     EntrySpec {
         id: "dense_output",
-        names: &["dense_output"],
         family: "projection",
         library: true,
         build: dense_output,
     },
     EntrySpec {
         id: "attention_project",
-        names: &["attention_project"],
         family: "attention",
         library: true,
         build: attention_project,
     },
     EntrySpec {
         id: "attention_output",
-        names: &["attention_output"],
         family: "attention",
         library: true,
         build: attention_output,
     },
     EntrySpec {
         id: "recurrent_project",
-        names: &["gated_delta_project"],
         family: "recurrent",
         library: true,
         build: recurrent_project,
     },
     EntrySpec {
         id: "recurrent_output",
-        names: &["attention_output"],
         family: "recurrent",
         library: true,
         build: recurrent_output,
     },
     EntrySpec {
-        id: "recurrent_step",
-        names: &["gated_delta_step"],
-        family: "recurrent",
-        library: false,
-        build: recurrent_state,
-    },
-    EntrySpec {
-        id: "recurrent_chunk",
-        names: &["gated_delta_chunk"],
+        id: "gated_delta",
         family: "recurrent",
         library: false,
         build: recurrent_state,
     },
     EntrySpec {
         id: "features_rows",
-        names: &["readout_features_rows", "qwen_features_rows"],
         family: "readout",
         library: true,
         build: features_rows,
     },
     EntrySpec {
         id: "head_rows",
-        names: &["readout_head_rows", "qwen_head_rows"],
         family: "readout",
         library: true,
         build: head_rows,
     },
     EntrySpec {
         id: "selected_rows",
-        names: &["readout_selected_rows", "qwen_selected_rows"],
         family: "readout",
         library: true,
         build: selected_rows,
     },
     EntrySpec {
         id: "readout_project_rows",
-        names: &["readout_project_rows"],
         family: "readout",
         library: true,
         build: readout_project_rows,
     },
     EntrySpec {
         id: "draft_rows",
-        names: &["draft_rows"],
         family: "readout",
         library: true,
         build: draft_rows,
     },
     EntrySpec {
         id: "embedding_rows",
-        names: &["embedding_rows", "qwen_embedding_rows"],
         family: "readout",
         library: true,
         build: embedding_rows,
     },
     EntrySpec {
         id: "routed_route",
-        names: &["routed_route"],
         family: "routed",
         library: false,
         build: routed_route,
     },
     EntrySpec {
         id: "routed_expand",
-        names: &["routed_expand"],
         family: "routed",
         library: true,
         build: routed_expand,
     },
     EntrySpec {
         id: "routed_output",
-        names: &["routed_output"],
         family: "routed",
         library: true,
         build: routed_output,
     },
     EntrySpec {
         id: "routed_group",
-        names: &["routed_group"],
         family: "routed",
         library: false,
         build: routed_group,
     },
     EntrySpec {
         id: "routed_experts",
-        names: &["routed_experts"],
         family: "routed",
         library: true,
         build: routed_experts,
     },
     EntrySpec {
         id: "routed_combine",
-        names: &["routed_combine"],
         family: "routed",
         library: true,
         build: routed_combine,
     },
     EntrySpec {
         id: "shape_rows",
-        names: &["shape_rows"],
         family: "sampling",
         library: false,
         build: shape_rows,
     },
     EntrySpec {
         id: "sample_rows",
-        names: &["sample_rows"],
         family: "sampling",
         library: false,
         build: sample_rows,
     },
     EntrySpec {
         id: "import_dense",
-        names: &["import_dense"],
         family: "import",
         library: false,
         build: import_dense,
     },
     EntrySpec {
         id: "repack_weight",
-        names: &["repack_weight"],
         family: "import",
         library: false,
         build: repack_weight,
     },
     EntrySpec {
         id: "copy_rows",
-        names: &["copy_rows"],
         family: "state",
         library: false,
         build: copy_rows,
     },
     EntrySpec {
         id: "conditioning_overlay",
-        names: &["conditioning_overlay", "qwen_conditioning_overlay"],
         family: "state",
         library: false,
         build: conditioning_overlay,
     },
     EntrySpec {
         id: "vision_patch_stem",
-        names: &["vision_patch_stem"],
         family: "vision",
         library: false,
         build: vision_stem,
     },
     EntrySpec {
         id: "vision_norm",
-        names: &["vision_norm"],
         family: "vision",
         library: false,
         build: vision_norm,
     },
     EntrySpec {
         id: "vision_linear",
-        names: &["vision_linear"],
         family: "vision",
         library: false,
         build: vision_linear,
     },
     EntrySpec {
         id: "vision_attention",
-        names: &["vision_attention"],
         family: "vision",
         library: false,
         build: vision_attention,
@@ -2448,224 +2856,8 @@ const ENTRIES: &[EntrySpec] = &[
 ];
 
 // ---------------------------------------------------------------------------
-// Configurations
+// Capture and compare
 // ---------------------------------------------------------------------------
-
-/// A tuning parameter of the configuration domain: an entry parameter by its
-/// name, a launch-scoped one as `name@launch` (see `specialization`).
-struct Parameter {
-    name: String,
-    values: Vec<u64>,
-}
-
-/// The entry's parameters, then every launch's scoped parameters.
-fn parameters(native: &NativeImplementation) -> Vec<Parameter> {
-    let entry = native.params.iter().map(|p| Parameter {
-        name: p.name.clone(),
-        values: p.values.clone(),
-    });
-    let scoped = native
-        .launches
-        .iter()
-        .enumerate()
-        .flat_map(|(launch, declared)| {
-            declared.params.iter().map(move |p| Parameter {
-                name: format!("{}@{launch}", p.name),
-                values: p.values.clone(),
-            })
-        });
-    entry.chain(scoped).collect()
-}
-
-/// Every configuration when the domain has at most 48; otherwise the
-/// defaults, each single-parameter variation of them and 8 pseudo-random
-/// configurations. Inadmissible configurations (`where`) are dropped.
-fn configurations(
-    native: &NativeImplementation,
-    statics: &[(&str, u64)],
-    seed: &str,
-) -> Vec<Vec<(String, u64)>> {
-    let params = &parameters(native);
-    let total = params.iter().map(|p| p.values.len()).product::<usize>();
-    // The declaration's default at the statics, the one device-free
-    // default, each parameter's value in `parameters`' order.
-    let at = statics
-        .iter()
-        .fold(NativeSpecialization::new(), |at, (name, value)| at.with_static(*name, *value));
-    let defaults = native
-        .default_specialization_without_device(&at)
-        .expect("a golden declaration's defaults read no device property")
-        .expect("the case's statics admit a default");
-    let defaults = &defaults;
-    let valued = |value: Option<u64>| value.expect("a default values every parameter");
-    let default = native
-        .params
-        .iter()
-        .map(|p| valued(defaults.param(&p.name)))
-        .chain(native.launches.iter().enumerate().flat_map(|(launch, declared)| {
-            declared.params.iter().map(move |p| valued(defaults.launch_param(launch, &p.name)))
-        }))
-        .collect::<Vec<u64>>();
-    let mut chosen: Vec<Vec<u64>> = Vec::new();
-    let push = |config: Vec<u64>, chosen: &mut Vec<Vec<u64>>| {
-        if !chosen.contains(&config) {
-            chosen.push(config);
-        }
-    };
-    if total <= 48 {
-        let mut index = vec![0usize; params.len()];
-        loop {
-            push(
-                index
-                    .iter()
-                    .zip(params)
-                    .map(|(i, p)| p.values[*i])
-                    .collect(),
-                &mut chosen,
-            );
-            let mut digit = 0;
-            loop {
-                if digit == params.len() {
-                    break;
-                }
-                index[digit] += 1;
-                if index[digit] < params[digit].values.len() {
-                    break;
-                }
-                index[digit] = 0;
-                digit += 1;
-            }
-            if digit == params.len() {
-                break;
-            }
-        }
-    } else {
-        push(default.clone(), &mut chosen);
-        for (i, parameter) in params.iter().enumerate() {
-            for value in parameter.values.iter().filter(|value| **value != default[i]) {
-                let mut config = default.clone();
-                config[i] = *value;
-                push(config, &mut chosen);
-            }
-        }
-        let mut rng = Rng::keyed(
-            seed.bytes()
-                .fold(7u64, |h, b| h.wrapping_mul(31).wrapping_add(u64::from(b))),
-        );
-        for _ in 0..8 {
-            push(
-                params
-                    .iter()
-                    .map(|p| p.values[rng.below(p.values.len())])
-                    .collect(),
-                &mut chosen,
-            );
-        }
-    }
-    chosen
-        .into_iter()
-        .map(|config| {
-            params
-                .iter()
-                .map(|p| p.name.clone())
-                .zip(config)
-                .collect::<Vec<_>>()
-        })
-        .filter(
-            |config| match native
-                .at_device(&seismic::device::BackendFloor(native.backend))
-                .validate(&specialization(statics, config))
-            {
-                Ok(_) => true,
-                Err(error) => {
-                    if std::env::var_os("GOLDEN_VERBOSE").is_some() {
-                        println!("{seed}: configuration {config:?} rejected: {error:?}");
-                    }
-                    false
-                }
-            },
-        )
-        .collect()
-}
-
-fn specialization(statics: &[(&str, u64)], config: &[(String, u64)]) -> NativeSpecialization {
-    let with_statics = statics
-        .iter()
-        .fold(NativeSpecialization::new(), |s, (name, value)| {
-            s.with_static(*name, *value)
-        });
-    config.iter().fold(with_statics, |s, (name, value)| {
-        match name.split_once('@') {
-            Some((scoped, launch)) => s.with_launch_param(launch.parse().unwrap(), scoped, *value),
-            None => s.with_param(name.clone(), *value),
-        }
-    })
-}
-
-// ---------------------------------------------------------------------------
-// Running
-// ---------------------------------------------------------------------------
-
-fn outputs(function: &Function, args: &[Value], result: Value, out: &mut Vec<(String, Vec<u8>)>) {
-    fn flatten(value: Value, index: &mut usize, out: &mut Vec<(String, Vec<u8>)>) {
-        match value {
-            Value::Unit => {}
-            Value::Tuple(values) => {
-                for value in values {
-                    flatten(value, index, out);
-                }
-            }
-            Value::Tensor(tensor) | Value::Move(tensor) => {
-                out.push((format!("r{index}"), tensor.read().unwrap()));
-                *index += 1;
-            }
-            Value::Scalar(scalar) => {
-                out.push((format!("r{index}"), format!("{scalar:?}").into_bytes()));
-                *index += 1;
-            }
-        }
-    }
-    flatten(result, &mut 0, out);
-    for ((name, ty), value) in function.parameters().iter().zip(args) {
-        if let (
-            SignatureType::Tensor {
-                access: TensorAccess::Mutable,
-                ..
-            },
-            Value::Tensor(tensor),
-        ) = (ty, value)
-        {
-            out.push((name.clone(), tensor.read().unwrap()));
-        }
-    }
-}
-
-fn run(
-    ctx: &Ctx,
-    kernel: &seismic::dynamic::Kernel,
-    case: &Case,
-) -> Result<Vec<(String, String)>, String> {
-    let args = case
-        .args
-        .iter()
-        .map(|arg| match arg {
-            Arg::Shared(tensor) => Value::Tensor(tensor.clone()),
-            Arg::Mutable {
-                element,
-                shape,
-                bytes,
-            } => Value::Tensor(ctx.tensor(*element, shape, bytes)),
-            Arg::Scalar(scalar) => Value::Scalar(scalar.clone()),
-        })
-        .collect::<Vec<_>>();
-    let result = kernel.call(&args).map_err(|e| format!("ERR {}", e.kind))?;
-    let mut out = Vec::new();
-    outputs(kernel.function(), &args, result, &mut out);
-    Ok(out
-        .into_iter()
-        .map(|(name, bytes)| (name, hash(&bytes)))
-        .collect())
-}
 
 #[derive(PartialEq, Eq, Clone, Copy)]
 enum Mode {
@@ -2676,162 +2868,53 @@ enum Mode {
 struct Report {
     compared: usize,
     mismatches: Vec<String>,
-    nondeterministic: Vec<String>,
+    recorded: usize,
 }
 
-fn run_entry(
-    ctx: &Ctx,
-    checked: &CheckedModule,
-    module: &Module,
-    spec: &EntrySpec,
-    mode: Mode,
-    dir: &Path,
-    report: &mut Report,
-) {
-    let Some(name) = spec
-        .names
-        .iter()
-        .copied()
-        .find(|name| checked.entry_named(name).is_some())
-    else {
-        panic!("{}: none of {:?} is an entry", spec.id, spec.names);
-    };
-    let id = checked.entry_named(name).unwrap();
-    let Some(native) = checked.native_implementation(id, ctx.backend) else {
-        println!("{}: no {:?} implementation", spec.id, ctx.backend);
-        return;
-    };
-    let function = module.function(name).unwrap();
+fn run_entry(ctx: &Ctx, spec: &EntrySpec, mode: Mode, dir: &Path, report: &mut Report) {
     let started = std::time::Instant::now();
-    // `GOLDEN_VARIANTS` runs only the listed variants (a long entry split
-    // over several runs); their keys go to their own golden file.
     let only = std::env::var("GOLDEN_VARIANTS")
         .ok()
         .filter(|list| !list.is_empty());
-    // `GOLDEN_CONFIGURATIONS=a..b` runs configurations a..b of each variant
-    // (a variant whose configurations outlast one run); its keys go to their
-    // own golden file too.
-    let slice = std::env::var("GOLDEN_CONFIGURATIONS")
-        .ok()
-        .filter(|range| !range.is_empty())
-        .map(|range| {
-            let (start, end) = range
-                .split_once("..")
-                .expect("GOLDEN_CONFIGURATIONS is a..b");
-            start.parse::<usize>().unwrap()..end.parse::<usize>().unwrap()
-        });
-    let variants = (spec.build)(ctx)
-        .into_iter()
-        .filter(|variant| {
-            only.as_deref()
-                .is_none_or(|list| list.split(',').any(|label| label.trim() == variant.label))
-        })
-        .collect::<Vec<_>>();
-    let mut lines: BTreeMap<String, String> = BTreeMap::new();
-    let mut prepared = 0usize;
-    for variant in &variants {
-        // A variant names the statics of either backend's declaration. The
-        // golden entries run over the single residual stream: those of the
-        // streams' join (`SN` 1, `IN` 0) and input form (`PT` 1, `NM` the
-        // row width, `D` or `H`) that the declaration names.
-        let width = variant
-            .statics
-            .iter()
-            .find(|(name, _)| *name == "D" || *name == "H")
-            .map_or(0, |(_, value)| *value);
-        let statics = variant
-            .statics
-            .iter()
-            .copied()
-            .chain([("SN", 1), ("IN", 0), ("PT", 1), ("NM", width)])
-            .filter(|(name, _)| native.statics.iter().any(|s| s == name))
-            .collect::<Vec<_>>();
-        let mut configs = configurations(native, &statics, spec.id);
-        if !variant.every_configuration {
-            configs.truncate(3);
+    let verbose = std::env::var_os("GOLDEN_VERBOSE").is_some();
+    let mut lines = BTreeMap::new();
+    for variant in (spec.build)(ctx) {
+        if only
+            .as_deref()
+            .is_some_and(|list| !list.split(',').any(|v| v.trim() == variant.label))
+        {
+            continue;
         }
-        if let Some(range) = &slice {
-            configs = configs
-                .into_iter()
-                .skip(range.start)
-                .take(range.end - range.start)
-                .collect();
-        }
-        let elements = variant
-            .elements
-            .iter()
-            .map(|(n, e)| (n.to_string(), *e))
-            .collect::<BTreeMap<_, _>>();
-        for config in &configs {
-            let config_label = config
-                .iter()
-                .map(|(n, v)| format!("{n}={v}"))
-                .collect::<Vec<_>>()
-                .join(",");
-            let prefix = format!("{}|{}", variant.label, config_label);
-            let kernel = match function.prepare_native(
-                &ctx.charges,
-                elements.clone(),
-                specialization(&statics, config),
-            ) {
-                Ok(kernel) => kernel,
-                Err(error) => {
-                    lines.insert(format!("{prefix}|prepare"), format!("ERR {}", error.kind));
-                    if std::env::var_os("GOLDEN_VERBOSE").is_some() {
-                        println!("{}: {prefix}: {}", spec.id, error.message);
-                    }
-                    continue;
-                }
-            };
-            prepared += 1;
-            for case in &variant.cases {
-                let key = format!("{prefix}|{}", case.label);
-                match run(ctx, &kernel, case) {
-                    Ok(outputs) => {
-                        let again = if mode == Mode::Record {
-                            Some(run(ctx, &kernel, case))
-                        } else {
-                            None
-                        };
-                        for (output, digest) in &outputs {
-                            let stable = match &again {
-                                Some(Ok(second)) => {
-                                    second.iter().any(|(n, d)| n == output && d == digest)
-                                }
-                                _ => true,
-                            };
-                            if !stable {
-                                report
-                                    .nondeterministic
-                                    .push(format!("{}: {key}|{output}", spec.id));
-                            }
-                            lines.insert(
-                                format!("{key}|{output}"),
-                                if stable {
-                                    digest.clone()
-                                } else {
-                                    "NONDET".into()
-                                },
-                            );
-                        }
-                    }
-                    Err(error) => {
-                        if std::env::var_os("GOLDEN_VERBOSE").is_some() {
-                            println!("{}: {key}: {error}", spec.id);
-                        }
-                        lines.insert(format!("{key}|call"), error);
-                    }
-                }
+        for case in variant.cases {
+            let key = format!("{}|{}", variant.label, case.label);
+            if verbose {
+                println!("{} {key}", spec.id);
+            }
+            let outputs = (case.invoke)(ctx);
+            assert!(!outputs.is_empty(), "{} {key}: no results", spec.id);
+            if mode == Mode::Record {
+                assert_eq!(
+                    outputs,
+                    (case.invoke)(ctx),
+                    "{} {key}: unstable outputs",
+                    spec.id
+                );
+            }
+            for (output, digest) in outputs {
+                let name = format!("{key}|{output}");
+                assert!(
+                    lines.insert(name.clone(), digest).is_none(),
+                    "{}: duplicate {name}",
+                    spec.id
+                );
             }
         }
     }
+    assert!(!lines.is_empty(), "{}: no cases selected", spec.id);
     let variants_part = only
         .as_ref()
         .map_or(String::new(), |list| format!(".{}", list.replace(',', "+")));
-    let slice_part = slice.as_ref().map_or(String::new(), |range| {
-        format!(".c{}-{}", range.start, range.end)
-    });
-    let path = dir.join(format!("{}{variants_part}{slice_part}.golden", spec.id));
+    let path = dir.join(format!("{}{variants_part}.golden", spec.id));
     match mode {
         Mode::Record => {
             let mut text = String::new();
@@ -2839,24 +2922,24 @@ fn run_entry(
                 writeln!(text, "{key}\t{value}").unwrap();
             }
             std::fs::write(&path, text).unwrap();
+            report.recorded += lines.len();
         }
         Mode::Compare => {
             let text = std::fs::read_to_string(&path)
                 .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-            let golden = text
-                .lines()
-                .map(|line| {
-                    let (key, value) = line.split_once('\t').unwrap();
-                    (key.to_string(), value.to_string())
-                })
-                .collect::<BTreeMap<_, _>>();
+            let mut golden = BTreeMap::new();
+            for line in text.lines() {
+                let (key, value) = line.split_once('\t').unwrap();
+                assert!(
+                    golden.insert(key.to_owned(), value.to_owned()).is_none(),
+                    "{}: duplicate key {key}",
+                    path.display()
+                );
+            }
             let keys = golden.keys().chain(lines.keys()).collect::<BTreeSet<_>>();
             for key in keys {
                 let (expected, actual) = (golden.get(key), lines.get(key));
                 report.compared += 1;
-                if expected == Some(&"NONDET".to_string()) {
-                    continue;
-                }
                 if expected != actual {
                     report.mismatches.push(format!(
                         "{}: {key}: golden {expected:?} now {actual:?}",
@@ -2866,18 +2949,81 @@ fn run_entry(
             }
         }
     }
-    let errors = lines.values().filter(|v| v.starts_with("ERR")).count();
     println!(
-        "{}: {} keys ({errors} error keys), {prepared} configurations prepared, {:.1}s",
+        "{}: {} results, {:.1}s",
         spec.id,
         lines.len(),
         started.elapsed().as_secs_f64()
     );
+    ctx.kernels.borrow_mut().clear();
+}
+
+/// Each file in computations is a closed module, as in the binding build.
+/// Preserve the binary across edits by resolving each entry at run time.
+fn live_sources(paths: &[PathBuf]) -> HashMap<String, Arc<str>> {
+    let mut by_entry = HashMap::new();
+    for module in checked_modules(paths, &[], |_| {}).unwrap() {
+        let checked = module.checked;
+        let source: Arc<str> = checked.source().into();
+        for name in checked.entries().keys() {
+            assert!(
+                by_entry.insert(name.clone(), source.clone()).is_none(),
+                "duplicate computation {name}"
+            );
+        }
+    }
+    by_entry
+}
+
+fn package_dir() -> PathBuf {
+    std::env::var_os("CARGO_MANIFEST_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::current_dir().unwrap())
+}
+
+#[test]
+fn live_copy_rows_uses_checked_source() {
+    use entries::copy_rows as entry;
+    use BackendName::{Cpu, Cuda, Metal, Vulkan};
+
+    let spec = entry::Spec {
+        a: Element::u32(),
+        precision: PrecisionContract::Exact,
+    };
+    for device in seismic_native_tests::devices(&[Metal, Cuda, Vulkan, Cpu]) {
+        // Keep the same device, entry and specialization across two live bodies.
+        // Reusing the generated body or a stale program would copy the wrong row.
+        for (file, expected) in [
+            ("computations/state.seismic", [1, 2, 3, 4, 1, 2]),
+            ("tests/common/copy_reverse.seismic", [5, 6, 3, 4, 5, 6]),
+        ] {
+            let ctx = Ctx::load(device.clone(), &[package_dir().join(file)], None);
+            let (_store, [mut rows]) = ctx.state([&Initial {
+                element: Element::u32(),
+                shape: vec![3, 1, 2],
+                bytes: u32_bytes(&[1, 2, 3, 4, 5, 6]),
+            }]);
+            let from = ctx.ints(&[1], &[0]);
+            let to = ctx.ints(&[1], &[2]);
+            let args = entry::Args {
+                rows: &mut rows,
+                from: CertifiedTensor::host(&from),
+                to: CertifiedTensor::host(&to),
+                slab_rows: 3,
+            };
+            ctx.dispatch::<entry::Entry>(&spec, &args, RowRegime::General, &[]);
+            assert_eq!(rows.read_to_host().unwrap(), u32_bytes(&expected), "{file}");
+        }
+    }
 }
 
 #[test]
 #[ignore = "golden capture/compare; run explicitly with GOLDEN_MODE and GOLDEN_DIR"]
 fn golden() {
+    assert!(
+        std::env::var_os("GOLDEN_CONFIGURATIONS").is_none(),
+        "The compiler selects the launch plan. Select fixtures with GOLDEN_VARIANTS."
+    );
     let mode = match std::env::var("GOLDEN_MODE").as_deref() {
         Ok("record") => Mode::Record,
         Ok("compare") => Mode::Compare,
@@ -2888,9 +3034,10 @@ fn golden() {
     // host also has a Vulkan device).
     let backends = match std::env::var("GOLDEN_BACKEND").ok().as_deref() {
         Some("vulkan") => vec![BackendName::Vulkan],
+        Some("cpu") => vec![BackendName::Cpu],
         Some("cuda") => vec![BackendName::Cuda],
         Some("metal") => vec![BackendName::Metal],
-        Some(other) => panic!("GOLDEN_BACKEND={other}: expected metal, cuda or vulkan"),
+        Some(other) => panic!("GOLDEN_BACKEND={other}: expected cpu, metal, cuda or vulkan"),
         None => vec![BackendName::Metal, BackendName::Cuda],
     };
     let (backend, device) = backends
@@ -2914,17 +3061,7 @@ fn golden() {
         .as_deref()
         .map(|list| list.split(',').map(str::trim).collect::<Vec<_>>());
     let gguf = std::env::var_os("GOLDEN_GGUF").map(|path| Gguf::open(Path::new(&path)));
-    let ctx = Ctx {
-        charges: seismic::Charges::tally(&device),
-        device,
-        backend,
-        gguf,
-        weights: Default::default(),
-    };
-    let kernels = PathBuf::from(
-        std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR"),
-    )
-    .join("kernels");
+    let kernels = package_dir().join("computations");
     // `GOLDEN_SOURCES` names the declaration files to load (so another
     // family's in-progress declarations cannot block a run); default: all.
     let sources = match std::env::var("GOLDEN_SOURCES")
@@ -2937,26 +3074,24 @@ fn golden() {
             .collect::<Vec<_>>(),
         None => vec![kernels],
     };
-    let checked = seismic_native_library::load(&sources, seismic_std::sources())
-        .unwrap()
-        .module;
-    let module = Module::load(&sources, true).unwrap();
+    let ctx = Ctx::load(device, &sources, gguf);
     let mut report = Report {
         compared: 0,
         mismatches: Vec::new(),
-        nondeterministic: Vec::new(),
+        recorded: 0,
     };
     for spec in ENTRIES {
         let selected = families.iter().any(|family| {
             *family == "all" || *family == spec.family || (*family == "library" && spec.library)
         }) && entries.as_ref().is_none_or(|list| list.contains(&spec.id));
         if selected {
-            run_entry(&ctx, &checked, &module, spec, mode, &dir, &mut report);
+            run_entry(&ctx, spec, mode, &dir, &mut report);
         }
     }
-    for line in &report.nondeterministic {
-        println!("NONDETERMINISTIC {line}");
-    }
+    assert!(
+        report.compared + report.recorded > 0,
+        "no golden entries selected"
+    );
     if mode == Mode::Compare {
         for line in &report.mismatches {
             println!("MISMATCH {line}");

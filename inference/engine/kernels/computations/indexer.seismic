@@ -1,0 +1,234 @@
+// Select and coalesce visible history spans in logical sequence order.
+
+// Select each row's top-K scored key-plane rows in span order (dense when
+// complete[row] <= K), using certified TopK with canonical tie-breaking.
+exact fn rows_topk<dim M, dim N, dim R, dim TB, const K: u32>(
+    scores:   &[M, N] f32,
+    complete: &[M] u32,
+    spans:    &[M, R] Range<TB>,
+    selected: &mut [M, K] Option<Index<TB>>,
+) where K >= 1 {
+    par for row in 0..M {
+        // The tie key is the logical ordinal. Distinct spans can refer to
+        // the same plane row or present rows in a different physical order.
+        let total: u64 = reduce(Sum) for sp in 0..R { u64(spans[row, sp].len()) };
+        let limit = u32(min(total, u64(N)));
+        let top = reduce(TopK<K, LowestIndex, CanonicalPosZero, ExcludeNaN>)
+            for ordinal in 0..limit
+        {
+            let score = if complete[row] <= K { 0.0 } else { scores[row, ordinal] };
+            (score, ordinal)
+        };
+        let picked: [N] u32 = par for i in 0..N { 0u32 };
+        for rank in 0..K {
+            selected[row, rank] = None;
+            let ordinal = u32(top[rank].index);
+            if ordinal < limit {
+                picked[ordinal] = 1u32;
+            }
+        }
+        let count: [1] u32 = par for i in 0..1 { 0u32 };
+        for (ordinal, at) in spans[row, ..].flatten().enumerate() {
+            if ordinal < limit {
+                if picked[ordinal] != 0 && count[0] < K {
+                    selected[row, count[0]] = Some(at);
+                    count[0] = count[0] + 1u32;
+                }
+            }
+        }
+    }
+}
+
+// Convert each row's picked unit ordinals plus its tail unit `complete[row]`
+// into an optional WorkList bitmap [M, B] and an ascending unit list [M, K + 1].
+fn unit_reads<dim M, dim K, dim B, dim U>(
+    picks:    &[M, K] Option<Index<U>>,
+    complete: &[M] Index<U>,
+    bitmap:   Option<&mut [M, B] u32>,
+    units:    &mut [M, K + 1] Option<Index<U>>,
+) {
+    par for row in 0..M {
+        let tail = complete[row];
+        // Preserve the logical order of present picks. An absent slot can
+        // occur anywhere and must never cause the tail to overwrite a pick.
+        let count: [1] u32 = par for i in 0..1 { 0u32 };
+        par for p in 0..(K + 1) {
+            units[row, p] = None;
+        }
+        for p in 0..K {
+            if let Some(pick) = picks[row, p] {
+                let n = count[0];
+                if n < K {
+                    units[row, n] = Some(pick);
+                    count[0] = n + 1u32;
+                }
+            }
+        }
+        if count[0] <= K {
+            units[row, count[0]] = Some(tail);
+        }
+
+        if let Some(bm) = bitmap {
+            par for word in 0..B {
+                bm[row, word] = reduce(BitOr) for bit in 0..32 {
+                    let unit = word * 32 + bit;
+                    let hit: bool = reduce(Or) for p in 0..K {
+                        if let Some(pk) = picks[row, p] { pk == unit } else { false }
+                    };
+                    if unit >= tail || hit { 1u32 << bit } else { 0u32 }
+                };
+            }
+        }
+    }
+}
+
+// Score blocks of BU consecutive units: max over block units, +inf for the
+// newest (possibly partial) block.
+fn candidate_blocks<dim M, dim N, dim NB, const BU: u32>(
+    scores:   &[M, N] f32,
+    complete: &[M] u32,
+    blocks:   &mut [M, NB] f32,
+    lists:    &mut [M, 1] Range<NB>,
+) where BU >= 1, NB >= 1, NB * BU >= N {
+    par for row in 0..M {
+        let units = min(complete[row], N);
+        let count = units / BU + if units % BU != 0 { 1u32 } else { 0u32 };
+        lists[row, 0] = range(0, count);
+
+        par for blk in 0..NB {
+            blocks[row, blk] = if blk < count {
+                if blk == count - 1 {
+                    inf
+                } else {
+                    reduce(Max) for offset in 0..BU {
+                        let u = blk * BU + offset;
+                        if u < units { scores[row, u] } else { -inf }
+                    }
+                }
+            } else {
+                -inf
+            };
+        }
+    }
+}
+
+// Project a set of logical blocks onto physical ranges in list order.
+// Count each distinct block once, then include the earliest uncovered units
+// needed to meet minimum. Intersection with each source span preserves its
+// order and multiplicity even for overlapping or repeated physical ranges.
+// A zero-length range contributes no elements when a consumer flattens it.
+// A shorter destination explicitly requests the prefix of the coalesced list.
+exact fn history_runs<dim R, dim NB, dim TB, dim P>(
+    spans: &[R] Range<TB>,
+    picked: &[NB] u32,
+    width: u32,
+    minimum: u32,
+    tail: u32,
+    include_tail: bool,
+    output: &mut [P] Range<TB>,
+) where width >= 1 {
+    let w = u64(width);
+    let total: u64 = reduce(Sum) for sp in 0..R { u64(spans[sp].len()) };
+    let held: u64 = reduce(Sum) for b in 0..NB {
+        let start = u64(b) * w;
+        if picked[b] != 0 && start < total { min(total - start, w) } else { u64(0) }
+    };
+    let tail_start = u64(tail) * w;
+    let marked_tail = if tail < NB { picked[tail] != 0 } else { false };
+    let held_tail = if include_tail && !marked_tail && tail_start < total {
+        min(total - tail_start, w)
+    } else { u64(0) };
+    let target = min(u64(minimum), total);
+    let needed = if target > held + held_tail { target - held - held_tail } else { u64(0) };
+    let remaining: [1] u64 = par for i in 0..1 { needed };
+    let base: [1] u64 = par for i in 0..1 { u64(0) };
+    let count: [1] u32 = par for i in 0..1 { 0u32 };
+    for p in 0..P {
+        output[p] = range(0, 0);
+    }
+    for sp in 0..R {
+        let span = spans[sp];
+        let begin = base[0];
+        let end = begin + u64(span.len());
+        let first = begin / w;
+        let cells = (end + w - u64(1)) / w - first;
+        let prior = count[0];
+        for i in 0..u32(cells) {
+            let b = first + u64(i);
+            let start = max(b * w, begin);
+            let stop = min((b + u64(1)) * w, end);
+            let marked = if b < u64(NB) { picked[u32(b)] != 0 } else { false };
+            let selected = marked || (include_tail && b == u64(tail));
+            let take = if selected { stop - start } else { min(remaining[0], stop - start) };
+            if !selected {
+                remaining[0] = remaining[0] - take;
+            }
+            if take > 0 {
+                let lo = span.start + u32(start - begin);
+                let hi = lo + u32(take);
+                let n = count[0];
+                if n > prior {
+                    let previous = output[n - 1];
+                    if previous.end == lo {
+                        output[n - 1] = range(previous.start, hi);
+                    } else if n < P {
+                        output[n] = range(lo, hi);
+                        count[0] = n + 1u32;
+                    }
+                } else if n < P {
+                    output[n] = range(lo, hi);
+                    count[0] = n + 1u32;
+                }
+            }
+        }
+        base[0] = end;
+    }
+}
+
+// At most B chosen runs plus one fill prefix, split at R - 1 boundaries.
+fn candidate_rows<dim M, dim R, dim B, dim NB, dim TB, const BU: u32, const K: u32>(
+    blocks: &[M, B] Option<Index<NB>>,
+    spans:  &[M, R] Range<TB>,
+    pool:   &mut [M, B + R] Range<TB>,
+) where BU >= 1 {
+    par for row in 0..M {
+        let picked: [NB] u32 = par for b in 0..NB { 0u32 };
+        for p in 0..B {
+            if let Some(b) = blocks[row, p] {
+                picked[b] = 1u32;
+            }
+        }
+        history_runs(spans[row, ..], picked, BU, K, 0u32, false, pool[row, ..]);
+    }
+}
+
+// Fused decode selection for a token source over pooled keys: select top-K
+// unit ordinals in [0, complete[row]), append the tail unit, and map through
+// visible spans into coalesced token segments.
+exact fn select_unit_segments<dim M, dim N, dim R, dim TB, const K: u32, const BU: u32>(
+    scores:   &[M, N] f32,
+    complete: &[M] u32,
+    spans:    &[M, R] Range<TB>,
+    pool:     &mut [M, K + 1 + R] Range<TB>,
+) where BU >= 1 {
+    par for row in 0..M {
+        let tail  = complete[row];
+        let limit = min(tail, N);
+        let picked: [N] u32 = par for i in 0..N { 0u32 };
+        if K > 0 {
+            let top = reduce(TopK<K, LowestIndex, CanonicalPosZero, ExcludeNaN>)
+                for unit in 0..limit
+            {
+                let s = if tail <= K { 0.0 } else { scores[row, unit] };
+                (s, unit)
+            };
+            for rank in 0..K {
+                let unit = u32(top[rank].index);
+                if unit < limit {
+                    picked[unit] = 1u32;
+                }
+            }
+        }
+        history_runs(spans[row, ..], picked, BU, 0u32, tail, true, pool[row, ..]);
+    }
+}

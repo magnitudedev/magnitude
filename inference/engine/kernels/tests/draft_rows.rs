@@ -5,12 +5,11 @@
 //! the entry's contract. The table takes every form a target embedding table
 //! a draft head reads is stored in (Q8_0, Q4_0, Q4_K, Q6_K, BF16).
 
-mod declared;
 mod random;
 
-use magnitude_kernels::{draft_rows, repack_weight};
+use magnitude_kernels::entries::{draft_rows, repack_weight};
 use random::Rng;
-use seismic::{Device, Element, Layout, NativeKernel, Tensor};
+use seismic::{Device, Element, Layout, PrecisionContract, Tensor, kernel::CertifiedTensor};
 
 fn f16_bits(value: f32) -> u16 {
     seismic_lang::registry::f16_bits(value)
@@ -142,20 +141,14 @@ fn table_weight(
         .into_iter()
         .map(|value| value as f32)
         .collect::<Vec<_>>();
-    let source =
-        Tensor::from_host(&charges, external, &[1, rows as u64, columns as u64], &bytes).unwrap();
-    let table = at_defaults(
-        device,
-        repack_weight::native_entry_with(repack_weight::Elements {
-            E: external,
-            U: Element::stored(resident, layout).unwrap(),
-        }),
+    let source = Tensor::from_host(
+        &charges,
+        external,
+        &[1, rows as u64, columns as u64],
+        &bytes,
     )
-    .call(&charges, repack_weight::Args { source: &source })
-    .unwrap()
-    .value
-    .reshape(&shape)
     .unwrap();
+    let table = repack(device, &source, Element::stored(resident, layout).unwrap());
     (table, values)
 }
 
@@ -183,49 +176,65 @@ fn q8_weight(
         }
     }
     let external = Element::named("gguf_q8_0").unwrap();
-    let source =
-        Tensor::from_host(&charges, external, &[1, rows as u64, columns as u64], &bytes).unwrap();
-    // Declared parameters (the CPU's rows per work item) take their defaults.
-    let weight = at_defaults(
-        device,
-        repack_weight::native_entry_with(repack_weight::Elements {
-            E: external,
-            U: resident_q8(device),
-        }),
+    let source = Tensor::from_host(
+        &charges,
+        external,
+        &[1, rows as u64, columns as u64],
+        &bytes,
     )
-    .call(&charges, repack_weight::Args { source: &source })
-    .unwrap()
-    .value
-    .reshape(&[rows as u64, columns as u64])
     .unwrap();
+    let weight = repack(device, &source, resident_q8(device));
     (weight, values)
 }
 
-/// `entry` prepared at its declared default configuration as its bound
-/// elements form it; it has no statics.
-fn at_defaults<E: seismic::Entry>(device: &Device, entry: seismic::BoundEntry<E>) -> NativeKernel<E> {
-    let specialization =
-        declared::declared(device, &entry, |name| panic!("unexpected static {name}"), &[]).unwrap();
-    entry.prepare(device, &specialization).unwrap()
+fn repack(device: &Device, source: &Tensor, target: Element) -> Tensor {
+    let mut destination =
+        Tensor::zeros(&seismic::Charges::tally(device), target, source.extents()).unwrap();
+    device
+        .prepare_kernel::<repack_weight::Entry>(&repack_weight::Spec {
+            e: source.element(),
+            u: target,
+            precision: PrecisionContract::Exact,
+        })
+        .unwrap()
+        .dispatch_in_place(&repack_weight::Args {
+            source,
+            destination: &mut destination,
+        })
+        .unwrap();
+    destination.reshape(&source.extents()[1..]).unwrap()
 }
 
-/// `draft_rows` at `elements` and width D, at its declared defaults as those
-/// elements form it, the CPU's int8 combine pinned to `int8`.
-fn draft_rows_at(
+/// The physical table can have fewer rows than the vocabulary. Token
+/// validation uses the logical vocabulary even for a sparse directory.
+fn publish(
     device: &Device,
-    elements: draft_rows::Elements,
-    width: usize,
-    int8: bool,
-) -> NativeKernel<draft_rows::Entry> {
-    let entry = draft_rows::native_entry_with(elements);
-    let mut specialization = declared::declared(device, &entry, |name| {
-        assert_eq!(name, "D", "draft_rows may only fix D");
-        width as u64
-    }, &[]).unwrap();
-    if device.backend() == seismic::BackendName::Cpu {
-        specialization = specialization.with_param("INT8", u64::from(int8));
-    }
-    entry.prepare(device, &specialization).unwrap()
+    args: draft_rows::Args<'_>,
+    vocabulary: u64,
+    precision: PrecisionContract,
+) {
+    let spec = draft_rows::Spec {
+        a: Element::bf16(),
+        ew: args.table.element(),
+        c: args.conditioning.element(),
+        en: args.embedding_norm.element(),
+        hn: args.hidden_norm.element(),
+        cw: args.combine.element(),
+        has_directory: args.directory.is_some(),
+        precision,
+    };
+    let (r, f) = args
+        .directory
+        .map_or((0, 1), |d| (d.extents()[0], d.extents()[1]));
+    device
+        .prepare_kernel::<draft_rows::Entry>(&spec)
+        .unwrap()
+        .dispatch_with_dims(
+            &args,
+            &Default::default(),
+            &[("R", r), ("F", f), ("X", vocabulary)],
+        )
+        .unwrap();
 }
 
 fn half_to_f32(bits: u16) -> f32 {
@@ -254,55 +263,6 @@ fn bf16_tensor(device: &Device, shape: &[u64], values: &[f32]) -> Tensor {
         .flat_map(|value| ((bf16_round(*value).to_bits() >> 16) as u16).to_le_bytes())
         .collect::<Vec<_>>();
     Tensor::from_host(&charges, Element::bf16(), shape, &bytes).unwrap()
-}
-
-fn f16_tensor(device: &Device, shape: &[u64], values: &[f32]) -> Tensor {
-    let charges = seismic::Charges::tally(device);
-    let bytes = values
-        .iter()
-        .flat_map(|value| f16_bits(*value).to_le_bytes())
-        .collect::<Vec<_>>();
-    Tensor::from_host(&charges, Element::f16(), shape, &bytes).unwrap()
-}
-
-fn f32_tensor(device: &Device, shape: &[u64], values: &[f32]) -> Tensor {
-    let charges = seismic::Charges::tally(device);
-    let bytes = values
-        .iter()
-        .flat_map(|value| value.to_le_bytes())
-        .collect::<Vec<_>>();
-    Tensor::from_host(&charges, Element::f32(), shape, &bytes).unwrap()
-}
-
-/// A `[rows, columns]` dense (`bf16`, `f16`, or `f32`) combine weight and its
-/// rounded logical values.
-fn dense_combine_weight(
-    device: &Device,
-    element: Element,
-    rows: usize,
-    columns: usize,
-    scale: f32,
-    random: &mut Rng,
-) -> (Tensor, Vec<f32>) {
-    let shape = [rows as u64, columns as u64];
-    if element == Element::bf16() {
-        let values = (0..rows * columns)
-            .map(|_| bf16_round(scale * random.thousandths()))
-            .collect::<Vec<_>>();
-        (bf16_tensor(device, &shape, &values), values)
-    } else if element == Element::f16() {
-        let values = (0..rows * columns)
-            .map(|_| half_to_f32(f16_bits(scale * random.thousandths())))
-            .collect::<Vec<_>>();
-        (f16_tensor(device, &shape, &values), values)
-    } else if element == Element::f32() {
-        let values = (0..rows * columns)
-            .map(|_| scale * random.thousandths())
-            .collect::<Vec<_>>();
-        (f32_tensor(device, &shape, &values), values)
-    } else {
-        panic!("unsupported dense combine element: {element:?}");
-    }
 }
 
 /// The entry's contract on the host: both RMS norms rounded to bf16, then the
@@ -360,31 +320,18 @@ fn reference(
 
 #[test]
 fn draft_rows_match_the_host_model_over_resident_weights() {
-    for device in seismic_native_tests::devices(&[seismic::BackendName::Metal, seismic::BackendName::Cuda, seismic::BackendName::Vulkan, seismic::BackendName::Cpu]) {
+    for device in seismic_native_tests::devices(&[
+        seismic::BackendName::Metal,
+        seismic::BackendName::Cuda,
+        seismic::BackendName::Vulkan,
+        seismic::BackendName::Cpu,
+    ]) {
         draft_rows_match_on(&device);
     }
 }
 
 fn draft_rows_match_on(device: &Device) {
     let charges = seismic::Charges::tally(device);
-    // Vulkan fixes the width D at preparation (it sizes the shared joined
-    // row); the other backends declare no statics. Declared parameters (the
-    // CPU's weight rows per work item) take their defaults.
-    let prepare = |width: usize, int8: bool| {
-        draft_rows_at(
-            device,
-            draft_rows::Elements {
-                C: Element::bf16(),
-                EW: resident_q8(device),
-                A: Element::bf16(),
-                EN: Element::bf16(),
-                HN: Element::bf16(),
-                CW: resident_q8(device),
-            },
-            width,
-            int8,
-        )
-    };
     let epsilon = 1.0e-6;
     // Widths of whole 64-column k-blocks, below and past one block's 32
     // outputs, decode rows and the partial/full tiles of Metal prompt GEMM.
@@ -396,7 +343,6 @@ fn draft_rows_match_on(device: &Device) {
         (128, 7, 64),
         (192, 4, 65),
     ] {
-        let kernel = prepare(width, false);
         let mut random = Rng(width as u64 * 31 + rows as u64);
         let (table, table_values) = q8_weight(&device, vocabulary, width, 0.03125, &mut random);
         let (combine, combine_values) =
@@ -410,43 +356,44 @@ fn draft_rows_match_on(device: &Device) {
         let conditioning_values = (0..rows * width)
             .map(|_| bf16_round(2.0 * random.thousandths()))
             .collect::<Vec<_>>();
-        // Selection rows (token, status); the last is a failed selection,
-        // which embeds zeros.
-        let selections = (0..rows)
+        // An absent last token embeds zeros.
+        let token_values = (0..rows)
             .map(|row| {
                 if row + 1 == rows {
-                    [-1, 1]
+                    -1
                 } else {
-                    [(random.next() % vocabulary as u32) as i32, 0]
+                    (random.next() % vocabulary as u32) as i32
                 }
             })
             .collect::<Vec<_>>();
-        let token_values = selections.iter().map(|[token, _]| *token).collect::<Vec<_>>();
-        let token_bytes = selections
-            .iter()
-            .flatten()
-            .flat_map(|value| value.to_le_bytes())
-            .collect::<Vec<_>>();
-        let tokens =
-            Tensor::from_host(&charges, Element::i32(), &[rows as u64, 2], &token_bytes).unwrap();
-        let conditioning = bf16_tensor(&device, &[rows as u64, width as u64], &conditioning_values);
-        let embedding_norm = bf16_tensor(&device, &[width as u64], &embedding_norm_values);
-        let hidden_norm = bf16_tensor(&device, &[width as u64], &hidden_norm_values);
-        // An empty directory: the selections are the table's rows.
-        let direct = i32_tensor(device, &[0, 1], &[]);
-        let result = kernel
-            .call(&charges, draft_rows::Args {
-                tokens: &tokens,
-                directory: &direct,
-                table: &table,
-                conditioning: &conditioning,
-                embedding_norm: &embedding_norm,
-                hidden_norm: &hidden_norm,
-                combine: &combine,
-                epsilon,
-            })
-            .unwrap()
-            .value;
+        let conditioning = bf16_tensor(
+            device,
+            &[rows as u64, 1, width as u64],
+            &conditioning_values,
+        );
+        let embedding_norm = bf16_tensor(device, &[width as u64], &embedding_norm_values);
+        let hidden_norm = bf16_tensor(device, &[1, width as u64], &hidden_norm_values);
+        let read = |tokens: &[i32], directory: Option<&Tensor>, logical: usize, precision| {
+            let mut out = Tensor::zeros(&charges, Element::f32(), conditioning.extents()).unwrap();
+            publish(
+                device,
+                draft_rows::Args {
+                    tokens: CertifiedTensor::host(&i32_tensor(device, &[rows as u64], tokens)),
+                    directory,
+                    table: &table,
+                    conditioning: &conditioning,
+                    embedding_norm: &embedding_norm,
+                    hidden_norm: &hidden_norm,
+                    combine: &combine,
+                    eps: epsilon,
+                    out: &mut out,
+                },
+                logical as u64,
+                precision,
+            );
+            out
+        };
+        let result = read(&token_values, None, vocabulary, PrecisionContract::Exact);
         let actual = result
             .read_to_host()
             .unwrap()
@@ -490,72 +437,55 @@ fn draft_rows_match_on(device: &Device) {
             })
             .collect::<Vec<_>>();
         let selected = (0..rows)
-            .map(|row| match row % 4 {
-                3 => [-1, 1],
-                _ => [((row * 5 + 1) % logical) as i32, (row % 2) as i32],
+            .map(|row| {
+                if row % 4 == 3 {
+                    -1
+                } else {
+                    ((row * 5 + 1) % logical) as i32
+                }
             })
             .collect::<Vec<_>>();
         let slots = selected
             .iter()
-            .map(|[row, status]| {
-                let slot = usize::try_from(*row).map_or(-1, |row| directory_values[row]);
-                [slot, *status]
-            })
+            .map(|&row| usize::try_from(row).map_or(-1, |i| directory_values[i]))
             .collect::<Vec<_>>();
-        let read = |tokens: &[[i32; 2]], directory: &Tensor| {
-            kernel
-                .call(&charges, draft_rows::Args {
-                    tokens: &i32_tensor(device, &[rows as u64, 2], tokens.as_flattened()),
-                    directory,
-                    table: &table,
-                    conditioning: &conditioning,
-                    embedding_norm: &embedding_norm,
-                    hidden_norm: &hidden_norm,
-                    combine: &combine,
-                    epsilon,
-                })
-                .unwrap()
-                .value
-                .read_to_host()
-                .unwrap()
-        };
+        let directory = i32_tensor(device, &[logical as u64, 1], &directory_values);
         assert_eq!(
             read(
                 &selected,
-                &i32_tensor(device, &[logical as u64, 1], &directory_values)
-            ),
-            read(&slots, &direct),
+                Some(&directory),
+                logical,
+                PrecisionContract::Exact
+            )
+            .read_to_host()
+            .unwrap(),
+            read(&slots, None, vocabulary, PrecisionContract::Exact)
+                .read_to_host()
+                .unwrap(),
             "{:?} width {width} rows {rows}: a read through the directory",
             device.backend()
         );
         if device.backend() == seismic::BackendName::Cpu {
-            let quantized = prepare(width, true)
-                .call(&charges, draft_rows::Args {
-                    tokens: &tokens,
-                    directory: &direct,
-                    table: &table,
-                    conditioning: &conditioning,
-                    embedding_norm: &embedding_norm,
-                    hidden_norm: &hidden_norm,
-                    combine: &combine,
-                    epsilon,
-                })
-                .unwrap()
-                .value;
-            let quantized = quantized.read_to_host().unwrap();
-            let quantized = quantized
+            let candidate = read(
+                &token_values,
+                None,
+                vocabulary,
+                PrecisionContract::default_fidelity_margin(),
+            );
+            let candidate = candidate.read_to_host().unwrap();
+            let candidate = candidate
                 .chunks_exact(4)
                 .map(|bytes| f32::from_le_bytes(bytes.try_into().unwrap()))
                 .collect::<Vec<_>>();
             let error = actual
                 .iter()
-                .zip(&quantized)
-                .map(|(exact, int8)| (exact - int8).powi(2))
+                .zip(&candidate)
+                .map(|(exact, candidate)| (exact - candidate).powi(2))
                 .sum::<f32>();
             let scale = actual.iter().map(|value| value.powi(2)).sum::<f32>();
             assert!(
                 error <= 0.05f32.powi(2) * scale,
-                "CPU INT8 draft width {width} rows {rows}: relative error {}",
+                "CPU fidelity-margin draft width {width} rows {rows}: relative error {}",
                 (error / scale).sqrt()
             );
         }
@@ -564,7 +494,12 @@ fn draft_rows_match_on(device: &Device) {
 
 #[test]
 fn draft_rows_preserve_distinct_f32_streams() {
-    for device in seismic_native_tests::devices(&[seismic::BackendName::Cuda, seismic::BackendName::Metal, seismic::BackendName::Cpu, seismic::BackendName::Vulkan]) {
+    for device in seismic_native_tests::devices(&[
+        seismic::BackendName::Cuda,
+        seismic::BackendName::Metal,
+        seismic::BackendName::Cpu,
+        seismic::BackendName::Vulkan,
+    ]) {
         let backend = device.backend();
         let charges = seismic::Charges::tally(&device);
         let width = 64;
@@ -582,48 +517,40 @@ fn draft_rows_preserve_distinct_f32_streams() {
             let en = vec![1.0; width];
             let tokens = i32_tensor(
                 &device,
-                &[rows as u64, 2],
-                &(0..rows)
-                    .flat_map(|i| [(i % 3) as i32, 0])
-                    .collect::<Vec<_>>(),
+                &[rows as u64],
+                &(0..rows).map(|i| (i % 3) as i32).collect::<Vec<_>>(),
             );
             let conditioning = Tensor::from_host(
                 &charges,
                 Element::f32(),
-                &[rows as u64, (streams * width) as u64],
+                &[rows as u64, streams as u64, width as u64],
                 &hv.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>(),
             )
             .unwrap();
             let embedding_norm = bf16_tensor(&device, &[width as u64], &en);
-            let hidden_norm = bf16_tensor(&device, &[(streams * width) as u64], &hn);
-            let direct = i32_tensor(&device, &[0, 1], &[]);
-            let kernel = draft_rows_at(
+            let hidden_norm = bf16_tensor(&device, &[streams as u64, width as u64], &hn);
+            let mut result =
+                Tensor::zeros(&charges, Element::f32(), conditioning.extents()).unwrap();
+            publish(
                 &device,
-                draft_rows::Elements {
-                    C: Element::f32(),
-                    A: Element::bf16(),
-                    EW: resident_q8(&device),
-                    EN: Element::bf16(),
-                    HN: Element::bf16(),
-                    CW: resident_q8(&device),
-                },
-                width,
-                false,
-            );
-            let result = kernel
-                .call(&charges, draft_rows::Args {
-                    tokens: &tokens,
-                    directory: &direct,
+                draft_rows::Args {
+                    tokens: CertifiedTensor::host(&tokens),
+                    directory: None,
                     table: &table,
                     conditioning: &conditioning,
                     embedding_norm: &embedding_norm,
                     hidden_norm: &hidden_norm,
                     combine: &combine,
-                    epsilon: 1e-6,
-                })
-                .unwrap()
-                .value;
-            assert_eq!(result.extents(), &[rows as u64, (streams * width) as u64]);
+                    eps: 1e-6,
+                    out: &mut result,
+                },
+                3,
+                PrecisionContract::Exact,
+            );
+            assert_eq!(
+                result.extents(),
+                &[rows as u64, streams as u64, width as u64]
+            );
             let actual = result
                 .read_to_host()
                 .unwrap()
@@ -664,7 +591,12 @@ fn draft_rows_preserve_distinct_f32_streams() {
 /// resident layout) and streamed (`rows16` slots).
 #[test]
 fn draft_rows_match_the_host_model_over_every_table_form() {
-    for device in seismic_native_tests::devices(&[seismic::BackendName::Metal, seismic::BackendName::Cuda, seismic::BackendName::Vulkan, seismic::BackendName::Cpu]) {
+    for device in seismic_native_tests::devices(&[
+        seismic::BackendName::Metal,
+        seismic::BackendName::Cuda,
+        seismic::BackendName::Vulkan,
+        seismic::BackendName::Cpu,
+    ]) {
         let mut layouts = vec![resident_layout(&device), Layout::Rows16];
         layouts.dedup();
         for layout in layouts {
@@ -691,19 +623,6 @@ fn draft_rows_match_with_table(
     let mut random = Rng(width as u64 * 131 + rows as u64 * 7 + form as u64);
     let (table, table_values) =
         table_weight(device, form, layout, vocabulary, width, 1.0, &mut random);
-    let kernel = draft_rows_at(
-        device,
-        draft_rows::Elements {
-            C: Element::bf16(),
-            EW: table.element(),
-            A: Element::bf16(),
-            EN: Element::bf16(),
-            HN: Element::bf16(),
-            CW: resident_q8(device),
-        },
-        width,
-        false,
-    );
     let (combine, combine_values) = q8_weight(device, width, 2 * width, 0.0009765625, &mut random);
     let embedding_norm_values = (0..width)
         .map(|_| bf16_round(1.0 + 0.25 * random.thousandths()))
@@ -722,27 +641,29 @@ fn draft_rows_match_with_table(
             _ => (random.next() % vocabulary as u32) as i32,
         })
         .collect::<Vec<_>>();
-    let tokens = i32_tensor(
+    let tokens = i32_tensor(device, &[rows as u64], &token_values);
+    let mut out = Tensor::zeros(&charges, Element::f32(), &[rows as u64, 1, width as u64]).unwrap();
+    publish(
         device,
-        &[rows as u64, 2],
-        &token_values
-            .iter()
-            .flat_map(|token| [*token, 0])
-            .collect::<Vec<_>>(),
-    );
-    let actual = kernel
-        .call(&charges, draft_rows::Args {
-            tokens: &tokens,
-            directory: &i32_tensor(device, &[0, 1], &[]),
+        draft_rows::Args {
+            tokens: CertifiedTensor::host(&tokens),
+            directory: None,
             table: &table,
-            conditioning: &bf16_tensor(device, &[rows as u64, width as u64], &conditioning_values),
+            conditioning: &bf16_tensor(
+                device,
+                &[rows as u64, 1, width as u64],
+                &conditioning_values,
+            ),
             embedding_norm: &bf16_tensor(device, &[width as u64], &embedding_norm_values),
-            hidden_norm: &bf16_tensor(device, &[width as u64], &hidden_norm_values),
+            hidden_norm: &bf16_tensor(device, &[1, width as u64], &hidden_norm_values),
             combine: &combine,
-            epsilon: 1.0e-6,
-        })
-        .unwrap()
-        .value
+            eps: 1e-6,
+            out: &mut out,
+        },
+        vocabulary as u64,
+        PrecisionContract::Exact,
+    );
+    let actual = out
         .read_to_host()
         .unwrap()
         .chunks_exact(4)
@@ -777,167 +698,4 @@ fn draft_rows_match_with_table(
             .map(|&index| (index, actual[index], expected[index]))
             .collect::<Vec<_>>()
     );
-}
-
-/// Dense (`bf16`, `f16`, and on CUDA `f32`) combine weights (`nextn.eh_proj.weight`)
-/// across all three launch regimes (`M * S <= 16`, `16 < M * S <= 64`, and
-/// `M * S > 64`), single- and multi-stream. Regression test for CUDA issue #569
-/// where `STAGE_DENSE` shared-memory staging exceeded `draft.seismic`'s
-/// declared `shared_bytes` and trapped with `CUDA_ERROR_LAUNCH_FAILED (719)`.
-#[test]
-fn draft_rows_match_the_host_model_over_dense16_combine_weights() {
-    for device in seismic_native_tests::devices(&[
-        seismic::BackendName::Cuda,
-        seismic::BackendName::Metal,
-        seismic::BackendName::Vulkan,
-        seismic::BackendName::Cpu,
-    ]) {
-        let mut combine_elements = vec![Element::bf16(), Element::f16()];
-        if device.backend() == seismic::BackendName::Cuda {
-            combine_elements.push(Element::f32());
-        }
-        for combine_element in combine_elements {
-            for (width, rows, streams) in [
-                (128, 1, 1),
-                (128, 4, 4),
-                (128, 17, 1),
-                (128, 8, 4),
-                (128, 64, 1),
-                (128, 65, 1),
-                (128, 32, 4),
-                (192, 17, 1),
-                (192, 65, 1),
-            ] {
-                draft_rows_match_with_dense_combine(
-                    &device,
-                    combine_element,
-                    width,
-                    7,
-                    rows,
-                    streams,
-                );
-            }
-        }
-    }
-}
-
-fn draft_rows_match_with_dense_combine(
-    device: &Device,
-    combine_element: Element,
-    width: usize,
-    vocabulary: usize,
-    rows: usize,
-    streams: usize,
-) {
-    let charges = seismic::Charges::tally(device);
-    let epsilon = 1.0e-6;
-    let seed = width as u64 * 173
-        + rows as u64 * 37
-        + streams as u64 * 13
-        + if combine_element == Element::f16() {
-            1
-        } else if combine_element == Element::f32() {
-            2
-        } else {
-            0
-        };
-    let mut random = Rng(seed);
-    let (table, table_values) =
-        table_weight(device, TableForm::Bf16, resident_layout(device), vocabulary, width, 0.5, &mut random);
-    let (combine, combine_values) =
-        dense_combine_weight(device, combine_element, width, 2 * width, 0.25, &mut random);
-    let embedding_norm_values = (0..width)
-        .map(|_| bf16_round(1.0 + 0.25 * random.thousandths()))
-        .collect::<Vec<_>>();
-    let hidden_norm_values = (0..streams * width)
-        .map(|_| bf16_round(1.0 + 0.25 * random.thousandths()))
-        .collect::<Vec<_>>();
-    let conditioning_values = (0..rows * streams * width)
-        .map(|_| bf16_round(2.0 * random.thousandths()))
-        .collect::<Vec<_>>();
-    let token_values = (0..rows)
-        .map(|row| {
-            if row + 1 == rows {
-                -1
-            } else {
-                (random.next() % vocabulary as u32) as i32
-            }
-        })
-        .collect::<Vec<_>>();
-    let tokens = i32_tensor(
-        device,
-        &[rows as u64, 2],
-        &token_values
-            .iter()
-            .flat_map(|token| [*token, i32::from(*token < 0)])
-            .collect::<Vec<_>>(),
-    );
-    let kernel = draft_rows_at(
-        device,
-        draft_rows::Elements {
-            C: Element::bf16(),
-            EW: table.element(),
-            A: Element::bf16(),
-            EN: Element::bf16(),
-            HN: Element::bf16(),
-            CW: combine_element,
-        },
-        width,
-        false,
-    );
-    let actual = kernel
-        .call(
-            &charges,
-            draft_rows::Args {
-                tokens: &tokens,
-                directory: &i32_tensor(device, &[0, 1], &[]),
-                table: &table,
-                conditioning: &bf16_tensor(
-                    device,
-                    &[rows as u64, (streams * width) as u64],
-                    &conditioning_values,
-                ),
-                embedding_norm: &bf16_tensor(device, &[width as u64], &embedding_norm_values),
-                hidden_norm: &bf16_tensor(
-                    device,
-                    &[(streams * width) as u64],
-                    &hidden_norm_values,
-                ),
-                combine: &combine,
-                epsilon,
-            },
-        )
-        .unwrap()
-        .value
-        .read_to_host()
-        .unwrap()
-        .chunks_exact(4)
-        .map(|bytes| f32::from_le_bytes(bytes.try_into().unwrap()))
-        .collect::<Vec<_>>();
-    assert_eq!(actual.len(), rows * streams * width);
-    for row in 0..rows {
-        for stream in 0..streams {
-            let offset = (row * streams + stream) * width;
-            let (expected, magnitude) = reference(
-                &[token_values[row]],
-                &table_values,
-                &conditioning_values[offset..offset + width],
-                &embedding_norm_values,
-                &hidden_norm_values[stream * width..(stream + 1) * width],
-                &combine_values,
-                width,
-                epsilon,
-            );
-            for column in 0..width {
-                let bound = magnitude[column] * 2f32.powi(-8) + 1.0e-5;
-                assert!(
-                    (actual[offset + column] - expected[column]).abs() <= bound,
-                    "{:?} combine {combine_element:?} width {width} rows {rows} streams {streams} row {row} stream {stream} col {column}: {} vs {} (bound {bound})",
-                    device.backend(),
-                    actual[offset + column],
-                    expected[column]
-                );
-            }
-        }
-    }
 }

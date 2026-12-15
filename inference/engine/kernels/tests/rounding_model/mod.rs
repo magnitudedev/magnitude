@@ -1,5 +1,5 @@
 // An independent host model of the trained block roundings
-// (`rounding.seismic`, DeepSeek's reference `block_round`): each run's scale
+// (`attention.seismic`, DeepSeek's reference `block_round`): each run's scale
 // from its largest magnitude, the F32 quotient x / s clamped, then the
 // nearest value of the element's enumerated codes (ties to the code of even
 // encoding), times s. Shared by the rounding and indexer tests.

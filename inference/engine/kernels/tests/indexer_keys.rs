@@ -13,9 +13,9 @@ mod rounding_model;
 mod versions_common;
 
 use indexer_common::*;
-use magnitude_kernels::indexer_keys;
-use rounding_model::{INDEX, NONE, Rounding};
-use seismic::{Element, NativeSpecialization, Tensor};
+use magnitude_kernels::entries::indexer_keys;
+use rounding_model::{Rounding, INDEX, NONE};
+use seismic::Element;
 use versions_common::*;
 
 struct Case {
@@ -34,20 +34,42 @@ struct Case {
 impl Case {
     fn new(rows: usize, layout: Layout, rounding: Rounding, seed: u64) -> Self {
         let mut random = Random(seed);
-        let key = (0..rows * W).map(|i| bf16_round(random.next() * [0.02, 1.0, 40.0][i / W % 3])).collect();
+        let key = (0..rows * W)
+            .map(|i| bf16_round(random.next() * [0.02, 1.0, 40.0][i / W % 3]))
+            .collect();
         let key_norm = (0..W).map(|_| 1.0 + 0.5 * random.next()).collect();
         // Every other row completes a unit; the units' rows cross a slab
         // edge.
         let latent_rows = (0..rows)
-            .map(|row| if row % 2 == 1 { (SLAB_ROWS - rows / 2 + row * 3) as i32 } else { -1 })
+            .map(|row| {
+                if row % 2 == 1 {
+                    (SLAB_ROWS - rows / 2 + row * 3) as i32
+                } else {
+                    -1
+                }
+            })
             .collect::<Vec<_>>();
-        let positions = (0..rows).map(|row| (random.next().abs() * 65_000.0) as usize + row).collect();
+        let positions = (0..rows)
+            .map(|row| (random.next().abs() * 65_000.0) as usize + row)
+            .collect();
         let plane_rows = 2 * SLAB_ROWS;
-        Self { rows, layout, rounding, key, key_norm, latent_rows, positions, plane_rows }
+        Self {
+            rows,
+            layout,
+            rounding,
+            key,
+            key_norm,
+            latent_rows,
+            positions,
+            plane_rows,
+        }
     }
 
     fn coordinates(&self) -> Vec<i32> {
-        self.positions.iter().flat_map(|position| coordinates(*position)).collect()
+        self.positions
+            .iter()
+            .flat_map(|position| coordinates(*position))
+            .collect()
     }
 
     /// The model's plane: SENTINEL, with each completing row's key.
@@ -55,7 +77,13 @@ impl Case {
         let mut plane = vec![SENTINEL; self.plane_rows * W];
         for row in 0..self.rows {
             if let Ok(at) = usize::try_from(self.latent_rows[row]) {
-                let key = prepare(&self.key[row * W..][..W], Some(&self.key_norm), self.positions[row], self.layout, self.rounding);
+                let key = prepare(
+                    &self.key[row * W..][..W],
+                    Some(&self.key_norm),
+                    self.positions[row],
+                    self.layout,
+                    self.rounding,
+                );
                 plane[at * W..][..W].copy_from_slice(&key);
             }
         }
@@ -63,62 +91,51 @@ impl Case {
     }
 }
 
-fn portable(case: &Case) -> Vec<f32> {
+fn run(device: Option<&seismic::Device>, case: &Case) -> Vec<f32> {
+    use indexer_keys::{RotaryLayout, RotaryPlacement};
     let m = case.rows;
-    let [block, element, scale, floor] = rounding_inputs(case.rounding);
-    let (_, inputs) = interpret(
-        "indexer_keys",
-        true,
+    let spec = indexer_keys::Spec {
+        a: Element::bf16(),
+        layout: if case.layout.ra == 1 {
+            RotaryLayout::Adjacent
+        } else {
+            RotaryLayout::HalfSplit
+        },
+        placement: if case.layout.rt == 1 {
+            RotaryPlacement::Trailing
+        } else {
+            RotaryPlacement::Leading
+        },
+        rounding: case.rounding.block != 0,
+        precision: Default::default(),
+    };
+    let results = evaluate::<indexer_keys::Entry>(
+        device,
+        &spec,
+        &[("M", m), ("TB", case.plane_rows), ("P", P), ("S", S)],
         vec![
-            Input::Bf16(vec![m, W], case.key.clone()),
-            Input::F32(vec![1, W], case.key_norm.clone()),
-            Input::I32(vec![m], case.latent_rows.clone()),
-            Input::I32(vec![P], vec![0; P]),
-            Input::F32(vec![P], frequencies()),
-            Input::F32(vec![P], vec![1.0; P]),
-            Input::I32(vec![m, 4], case.coordinates()),
-            Input::F32(vec![case.plane_rows, W], vec![SENTINEL; case.plane_rows * W]),
-            Input::I32(vec![0, case.layout.ra, case.layout.rt], Vec::new()),
-            Input::ScalarF32(EPSILON),
-            block,
-            element,
-            scale,
-            floor,
-            Input::ScalarU32(SLAB_ROWS as u32),
+            ("key", activation(Element::bf16(), [m, W], &case.key)),
+            ("key_norm", floats([W], &case.key_norm)),
+            ("latent_rows", signed([m], &case.latent_rows)),
+            ("rotary_components", unsigned([P], &[0; P])),
+            ("rotary_frequencies", floats([P], &frequencies())),
+            ("rotary_amplitudes", floats([P], &[1.; P])),
+            ("coordinates", signed([m, 4], &case.coordinates())),
+            (
+                "keys",
+                floats([case.plane_rows, W], &vec![SENTINEL; case.plane_rows * W]),
+            ),
+            ("eps", f32_arg(EPSILON)),
+            ("block", i32_arg(case.rounding.block)),
+            ("element", i32_arg(case.rounding.element)),
+            ("scale", i32_arg(case.rounding.scale)),
+            ("amax_floor", f32_arg(case.rounding.amax_floor)),
+            ("slab_rows", u32_arg(SLAB_ROWS as u32)),
         ],
+        &["keys"],
+        false,
     );
-    after(&inputs, 7).iter().map(|v| *v as f32).collect()
-}
-
-fn native(device: &seismic::Device, case: &Case) -> Vec<f32> {
-    let charges = seismic::Charges::tally(device);
-    let m = case.rows as u64;
-    let statics = [("P", P as u64), ("S", S as u64), ("RA", case.layout.ra as u64), ("RT", case.layout.rt as u64)];
-    let specialization = statics.iter().fold(NativeSpecialization::new(), |spec, (name, value)| spec.with_static(*name, *value));
-    let entry = indexer_keys::native_entry_with(indexer_keys::Elements { A: Element::bf16() });
-    let specialization = entry.offered(device).unwrap().unwrap().default_specialization(&specialization).unwrap();
-    let kernel = entry.prepare(device, &specialization).unwrap();
-    let (_slabs, mut keys) = plane(device, Element::f32(), case.plane_rows, &vec![SENTINEL; case.plane_rows * W]);
-    kernel
-        .call(&charges, indexer_keys::Args {
-            key: &tensor(device, Element::bf16(), &[m, W as u64], &case.key),
-            key_norm: &tensor(device, Element::f32(), &[1, W as u64], &case.key_norm),
-            latent_rows: &ints(device, &[m], &case.latent_rows),
-            rotary_components: &ints(device, &[P as u64], &[0; P]),
-            rotary_frequencies: &tensor(device, Element::f32(), &[P as u64], &frequencies()),
-            rotary_amplitudes: &tensor(device, Element::f32(), &[P as u64], &[1.0; P]),
-            coordinates: &ints(device, &[m, 4], &case.coordinates()),
-            keys: &mut keys,
-            form: &Tensor::from_host(&charges, Element::i32(), &[0, case.layout.ra as u64, case.layout.rt as u64], &[]).unwrap(),
-            epsilon: EPSILON,
-            block: case.rounding.block,
-            element: case.rounding.element,
-            scale: case.rounding.scale,
-            amax_floor: case.rounding.amax_floor,
-            slab_rows: SLAB_ROWS as u32,
-        })
-        .unwrap();
-    read(&keys)
+    read_floats(&results["keys"])
 }
 
 fn check(case: &Case, label: &str) {
@@ -127,17 +144,20 @@ fn check(case: &Case, label: &str) {
         for at in 0..case.plane_rows {
             let (a, e) = (&actual[at * W..][..W], &expected[at * W..][..W]);
             if case.latent_rows.contains(&(at as i32)) {
-                assert!(near_codes(a, e, case.rounding, 2), "{who} {label}: key row {at} {a:?} vs model {e:?}");
+                assert!(
+                    near_codes(a, e, case.rounding, 2),
+                    "{who} {label}: key row {at} {a:?} vs model {e:?}"
+                );
             } else {
                 assert!(same_bits(a, e), "{who} {label}: plane row {at} written");
             }
         }
     };
     if case.rows <= 8 {
-        compare(&portable(case), "portable");
+        compare(&run(None, case), "portable");
     }
-    for device in offering(&indexer_keys::native_entry_with(indexer_keys::Elements { A: Element::bf16() })) {
-        compare(&native(&device, case), device.backend().as_str());
+    for device in devices() {
+        compare(&run(Some(&device), case), device.backend().as_str());
     }
 }
 

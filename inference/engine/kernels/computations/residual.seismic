@@ -1,0 +1,116 @@
+// Residual row ops: sublayer tails whose RMS norm spans a whole output row.
+// Every value stays F32; nothing here publishes in the activation type.
+
+// Sandwich-norm tail: out = (residual[out_rows[row]] + rms(projected) * norm) * scale.
+fn post_norm_residual<dim M, dim O, dim D, NW: Float>(
+    residual:  &[M, D] f32,
+    projected: &[O, D] f32,
+    norm:      &[D] NW,
+    out_rows:  &[O] Index<M>,
+    eps:       f32,
+    scale:     f32,
+    out:       &mut [O, D] f32,
+) {
+    par for row in 0..O {
+        let sq: f32 = reduce(Sum) for col in 0..D {
+            let p = projected[row, col];
+            p * p
+        };
+        let inv = rsqrt(sq / f32(D) + eps);
+        let src_row = out_rows[row];
+        par for col in 0..D {
+            out[row, col] = (residual[src_row, col] + projected[row, col] * inv * f32(norm[col])) * scale;
+        }
+    }
+}
+
+// Gated sandwich-norm tail (Ergo): per-channel residual gate and branch-gated norm.
+fn gated_post_norm_residual<dim M, dim O, dim D, NW: Float, GW: Float>(
+    residual:  &[M, D] f32,
+    projected: &[O, D] f32,
+    norm:      &[D] NW,
+    gate:      &[D] GW,
+    out_rows:  &[O] Index<M>,
+    eps:       f32,
+    out:       &mut [O, D] f32,
+) {
+    par for row in 0..O {
+        let sq: f32 = reduce(Sum) for col in 0..D {
+            let p = projected[row, col];
+            p * p
+        };
+        let inv = rsqrt(sq / f32(D) + eps);
+        let src_row = out_rows[row];
+        par for col in 0..D {
+            out[row, col] = residual[src_row, col] * f32(gate[col]) + projected[row, col] * inv * f32(norm[col]);
+        }
+    }
+}
+
+// Tail of a feed-forward with a dense branch beside routed experts:
+//   f = rms(dense) * dense_norm + rms(routed) * routed_norm
+//   out = (residual + rms(f) * norm) * scale
+fn moe_tail<dim M, dim D, NW: Float>(
+    residual:    &[M, D] f32,
+    dense:       &[M, D] f32,
+    routed:      &[M, D] f32,
+    dense_norm:  &[D] NW,
+    routed_norm: &[D] NW,
+    norm:        &[D] NW,
+    eps:         f32,
+    scale:       f32,
+    out:         &mut [M, D] f32,
+) {
+    par for row in 0..M {
+        let d_sq: f32 = reduce(Sum) for col in 0..D {
+            let v = dense[row, col];
+            v * v
+        };
+        let r_sq: f32 = reduce(Sum) for col in 0..D {
+            let v = routed[row, col];
+            v * v
+        };
+        let d_inv = rsqrt(d_sq / f32(D) + eps);
+        let r_inv = rsqrt(r_sq / f32(D) + eps);
+
+        let combined: [D] f32 = par for col in 0..D {
+            dense[row, col] * d_inv * f32(dense_norm[col])
+                + routed[row, col] * r_inv * f32(routed_norm[col])
+        };
+
+        let c_sq: f32 = reduce(Sum) for col in 0..D {
+            let v = combined[col];
+            v * v
+        };
+        let c_inv = rsqrt(c_sq / f32(D) + eps);
+
+        par for col in 0..D {
+            out[row, col] = (residual[row, col] + combined[col] * c_inv * f32(norm[col])) * scale;
+        }
+    }
+}
+
+// Per-layer inputs (PLE): combine model projection chunks and gathered token rows.
+fn per_layer_inputs<dim M, dim L, dim P, TW: Numeric, NW: Float>(
+    gathered:        &[M, L, P] TW,
+    projected:       &[M, L, P] f32,
+    norm:            &[P] NW,
+    eps:             f32,
+    gathered_scale:  f32,
+    projected_scale: f32,
+    scale:           f32,
+    out:             &mut [M, L, P] f32,
+) {
+    par for (row, layer) in (0..M, 0..L) {
+        let sq: f32 = reduce(Sum) for col in 0..P {
+            let p = projected[row, layer, col] * projected_scale;
+            p * p
+        };
+        let inv = rsqrt(sq / f32(P) + eps);
+        par for col in 0..P {
+            let normalized = projected[row, layer, col] * projected_scale * inv * f32(norm[col]);
+            let token = f32(gathered[row, layer, col]) * gathered_scale;
+            out[row, layer, col] = (normalized + token) * scale;
+        }
+    }
+}

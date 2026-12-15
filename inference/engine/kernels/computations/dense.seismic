@@ -1,0 +1,70 @@
+// Dense projections over activation rows.
+//
+// `project_rows` projects G independent groups of K columns through G blocks of N weight rows.
+// `project_segments` fuses 2-way, 3-way, or 4-way projections sharing the same input rows.
+
+fn project_rows<
+    dim M, dim G, dim K, dim N,
+    dim WEIGHT_RUNS,
+    A: Float, W: Numeric, Y: Float,
+>(
+    source:       &[M, G, K] A,
+    weight:       &[G, N, K] W,
+    weight_scale: Option<&[1] f32>,
+    weight_bound: witness Option<&[WEIGHT_RUNS] f32>,
+    out:          &mut [M, G, N] Y,
+) where packing_bound_of(weight_bound, weight),
+        G >= 1,
+        K % 32 == 0 {
+    let rows = if operands(weight) == 0 {
+        source
+    } else {
+        prepared_tiles<A>(source, operands(weight))
+    };
+    par for (row, group, col) in (0..M, 0..G, 0..N) {
+        let raw: f32 = contract for k in 0..K { (rows[row, group, k], weight[group, col, k]) };
+        let scaled = if let Some(s) = weight_scale { raw * s[0] } else { raw };
+        out[row, group, col] = Y(scaled);
+    }
+}
+
+fn project_segments<
+    dim M, dim K, dim N0, dim N1, dim N2, dim N3,
+    dim W0_RUNS, dim W1_RUNS, dim W2_RUNS, dim W3_RUNS,
+    A: Float, W0: Numeric, W1: Numeric, W2: Numeric, W3: Numeric, Y: Float,
+>(
+    source:   &[M, K] A,
+    w0:       &[N0, K] W0,
+    w1:       &[N1, K] W1,
+    w2:       Option<&[N2, K] W2>,
+    w3:       Option<&[N3, K] W3>,
+    w0_scale: Option<&[1] f32>,
+    w1_scale: Option<&[1] f32>,
+    w2_scale: Option<&[1] f32>,
+    w3_scale: Option<&[1] f32>,
+    w0_bound: witness Option<&[W0_RUNS] f32>,
+    w1_bound: witness Option<&[W1_RUNS] f32>,
+    w2_bound: witness Option<&[W2_RUNS] f32>,
+    w3_bound: witness Option<&[W3_RUNS] f32>,
+    y0:       &mut [M, N0] Y,
+    y1:       &mut [M, N1] Y,
+    y2:       Option<&mut [M, N2] Y>,
+    y3:       Option<&mut [M, N3] Y>,
+) where packing_bound_of(w0_bound, w0),
+        packing_bound_of(w1_bound, w1),
+        packing_bound_of(w2_bound, w2),
+        packing_bound_of(w3_bound, w3),
+        N0 >= 1,
+        N1 >= 1,
+        K % 32 == 0,
+        w2.is_some() == y2.is_some(),
+        w3.is_some() == y3.is_some() {
+    linear_scaled_rows<A, W0, f32, Y>(source, w0, w0_scale, None, y0);
+    linear_scaled_rows<A, W1, f32, Y>(source, w1, w1_scale, None, y1);
+    if let (Some(w2_v), Some(y2_v)) = (w2, y2) {
+        linear_scaled_rows<A, W2, f32, Y>(source, w2_v, w2_scale, None, y2_v);
+    }
+    if let (Some(w3_v), Some(y3_v)) = (w3, y3) {
+        linear_scaled_rows<A, W3, f32, Y>(source, w3_v, w3_scale, None, y3_v);
+    }
+}

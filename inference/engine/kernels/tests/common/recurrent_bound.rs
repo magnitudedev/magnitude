@@ -68,17 +68,18 @@
 #![allow(dead_code)]
 
 use super::bound::{gamma, Float, Library};
-use magnitude_kernels::constants;
+
 use seismic::BackendName;
 
 /// Rows at or below which a slot advances row-sequentially with the step's
 /// bits on every backend, and the WY form's piece of Metal's and CUDA's
 /// chunks: the module constants of `recurrent.seismic`, which the kernels
 /// read as `SEISMIC_CONST_*`.
-pub const SEQUENTIAL_ROWS: usize = constants::SEQUENTIAL_ROWS as usize;
-pub const METAL_CHUNK_PIECE: usize = constants::METAL_CHUNK_PIECE as usize;
-pub const CUDA_CHUNK_PIECE: usize = constants::CUDA_CHUNK_PIECE as usize;
-pub const VULKAN_CHUNK_PIECE: usize = constants::VULKAN_CHUNK_PIECE as usize;
+// Parameters of the independent CPU error model.
+pub const SEQUENTIAL_ROWS: usize = 8;
+pub const METAL_CHUNK_PIECE: usize = 16;
+pub const CUDA_CHUNK_PIECE: usize = 16;
+pub const VULKAN_CHUNK_PIECE: usize = 16;
 
 const U: f64 = 1.0 / 16_777_216.0;
 /// An f16's unit roundoff and half its subnormal step.

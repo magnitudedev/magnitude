@@ -1,0 +1,891 @@
+// Packed target readout: features, full vocabulary head, selected vocabulary rows,
+// and progressive bit-plane certified selection (`top`, `refine`, `exact`, `planes`).
+
+const PROGRESSIVE_GROUP: u32 = 32u32;
+const PROGRESSIVE_LANES: u32 = 8u32;
+
+// Shared high-code extractor matching `inference/engine/executor/src/progressive.rs`:
+// - `P == 1` (4-bit codes): `top[v, g, 0..2]` packs 16 x 2-bit codes per word.
+// - `P == 3` (8-bit codes): `top[v, g, 0..4]` packs 8 x 4-bit codes (nibbles) per word.
+exact fn progressive_high_code(
+    t0: u32,
+    t1: u32,
+    t2: u32,
+    t3: u32,
+    within: u32,
+    is_p1: bool,
+) -> u32 {
+    if is_p1 {
+        let word = if within < 16u32 { t0 } else { t1 };
+        (word >> (2u32 * (within & 15u32))) & 3u32
+    } else {
+        let q = within >> 3u32;
+        let word = if q == 0u32 {
+            t0
+        } else if q == 1u32 {
+            t1
+        } else if q == 2u32 {
+            t2
+        } else {
+            t3
+        };
+        (word >> (4u32 * (within & 7u32))) & 15u32
+    }
+}
+
+// Branchless 8-nibble centered dot product for `P == 3` coarse view:
+// `sum_{e=0..7} x_e * (hi_e - 7.53125)` where `16 * (hi - 7.53125) == hi * 16 - 120.5` exactly.
+// Uses exact IEEE-754 exponent `2^18` (`0x4880_0000`, ULP = 1/32): placing the 4-bit nibble
+// at bits `5..8` gives `262144.0 + hi`, and subtracting `262151.53125` (`0x4880_00F1`, exact F32)
+// yields `hi - 7.53125` in 1 shift + 1 mask + 1 OR + 1 FSUB (no slow u32->f32 conversion).
+exact fn nibble_dot8(
+    word: u32,
+    x0: f32,
+    x1: f32,
+    x2: f32,
+    x3: f32,
+    x4: f32,
+    x5: f32,
+    x6: f32,
+    x7: f32,
+) -> f32 {
+    let lift = 262151.53125;
+    let d0 = x0 * (bitcast_f32(((word << 5u32) & 0x0000_01e0u32) | 0x4880_0000u32) - lift);
+    let d1 = x1 * (bitcast_f32(((word << 1u32) & 0x0000_01e0u32) | 0x4880_0000u32) - lift);
+    let d2 = x2 * (bitcast_f32(((word >> 3u32) & 0x0000_01e0u32) | 0x4880_0000u32) - lift);
+    let d3 = x3 * (bitcast_f32(((word >> 7u32) & 0x0000_01e0u32) | 0x4880_0000u32) - lift);
+    let d4 = x4 * (bitcast_f32(((word >> 11u32) & 0x0000_01e0u32) | 0x4880_0000u32) - lift);
+    let d5 = x5 * (bitcast_f32(((word >> 15u32) & 0x0000_01e0u32) | 0x4880_0000u32) - lift);
+    let d6 = x6 * (bitcast_f32(((word >> 19u32) & 0x0000_01e0u32) | 0x4880_0000u32) - lift);
+    let d7 = x7 * (bitcast_f32(((word >> 23u32) & 0x0000_01e0u32) | 0x4880_0000u32) - lift);
+    ((d0 + d1) + (d2 + d3)) + ((d4 + d5) + (d6 + d7))
+}
+
+// Branchless 8-crumb centered dot product for `P == 1` coarse view:
+// `sum_{e=0..7} x_e * (hi_e - 1.625)` where `4 * (hi - 1.625) == hi * 4 - 6.5` exactly.
+// Uses exact IEEE-754 exponent `2^18` (`0x4880_0000`, ULP = 1/32) minus `262145.625` (`0x4880_0034`).
+exact fn crumb_dot8(
+    word: u32,
+    shift_base: u32,
+    x0: f32,
+    x1: f32,
+    x2: f32,
+    x3: f32,
+    x4: f32,
+    x5: f32,
+    x6: f32,
+    x7: f32,
+) -> f32 {
+    let lift = 262145.625;
+    let w = word >> shift_base;
+    let d0 = x0 * (bitcast_f32(((w << 5u32) & 0x0000_0060u32) | 0x4880_0000u32) - lift);
+    let d1 = x1 * (bitcast_f32(((w << 3u32) & 0x0000_0060u32) | 0x4880_0000u32) - lift);
+    let d2 = x2 * (bitcast_f32(((w << 1u32) & 0x0000_0060u32) | 0x4880_0000u32) - lift);
+    let d3 = x3 * (bitcast_f32(((w >> 1u32) & 0x0000_0060u32) | 0x4880_0000u32) - lift);
+    let d4 = x4 * (bitcast_f32(((w >> 3u32) & 0x0000_0060u32) | 0x4880_0000u32) - lift);
+    let d5 = x5 * (bitcast_f32(((w >> 5u32) & 0x0000_0060u32) | 0x4880_0000u32) - lift);
+    let d6 = x6 * (bitcast_f32(((w >> 7u32) & 0x0000_0060u32) | 0x4880_0000u32) - lift);
+    let d7 = x7 * (bitcast_f32(((w >> 9u32) & 0x0000_0060u32) | 0x4880_0000u32) - lift);
+    ((d0 + d1) + (d2 + d3)) + ((d4 + d5) + (d6 + d7))
+}
+
+// Branchless 8-element bit-3 sign dot product for `readout_refine_rows` delta:
+// code `8 * q + e` sits at bit `4 * e + q` in `b3_word` (matching `progressive.rs::bit_of`).
+exact fn bit3_sign_dot8(
+    b3_word: u32,
+    q: u32,
+    x0: f32,
+    x1: f32,
+    x2: f32,
+    x3: f32,
+    x4: f32,
+    x5: f32,
+    x6: f32,
+    x7: f32,
+) -> f32 {
+    let w = b3_word >> q;
+    let d0 = if (w & 1u32) != 0u32 { x0 } else { -x0 };
+    let d1 = if (w & 16u32) != 0u32 { x1 } else { -x1 };
+    let d2 = if (w & 256u32) != 0u32 { x2 } else { -x2 };
+    let d3 = if (w & 4096u32) != 0u32 { x3 } else { -x3 };
+    let d4 = if (w & 65536u32) != 0u32 { x4 } else { -x4 };
+    let d5 = if (w & 1048576u32) != 0u32 { x5 } else { -x5 };
+    let d6 = if (w & 16777216u32) != 0u32 { x6 } else { -x6 };
+    let d7 = if (w & 268435456u32) != 0u32 { x7 } else { -x7 };
+    ((d0 + d1) + (d2 + d3)) + ((d4 + d5) + (d6 + d7))
+}
+
+// Branchless 8-element full-code dot product for `readout_planes_rows` (`P == 3`, 8-bit codes):
+// `sum_{e=0..7} x_e * ((code_e - 128.0) * sc)` in exact left-to-right order where
+// `code_e = (hi_e << 4) | (b3_e << 3) | lo_e` uses exact IEEE-754 exponent `2^23`
+// (`0x4B00_0000`, ULP = 1.0) minus `8388736.0` (`2^23 + 128`). Scaling each decoded
+// weight before multiplying by `x_e` prevents spurious FP32 overflow on large finite
+// activations with small group scales (e.g. `x = 2^122, code = 192, scale = 1/64`).
+exact fn planes_dot8_p3(
+    acc: f32,
+    t_word: u32,
+    b3_word: u32,
+    r0: u32,
+    r1: u32,
+    r2: u32,
+    q: u32,
+    sc: f32,
+    x0: f32,
+    x1: f32,
+    x2: f32,
+    x3: f32,
+    x4: f32,
+    x5: f32,
+    x6: f32,
+    x7: f32,
+) -> f32 {
+    let lift = 8388736.0;
+    let b3q = b3_word >> q;
+    let r0q = r0 >> q;
+    let r1q = r1 >> q;
+    let r2q = r2 >> q;
+    let c0 = ((t_word & 15u32) << 4u32) | ((b3q & 1u32) << 3u32) | ((r0q & 1u32) << 2u32) | ((r1q & 1u32) << 1u32) | (r2q & 1u32);
+    let c1 = (((t_word >> 4u32) & 15u32) << 4u32) | (((b3q >> 4u32) & 1u32) << 3u32) | (((r0q >> 4u32) & 1u32) << 2u32) | (((r1q >> 4u32) & 1u32) << 1u32) | ((r2q >> 4u32) & 1u32);
+    let c2 = (((t_word >> 8u32) & 15u32) << 4u32) | (((b3q >> 8u32) & 1u32) << 3u32) | (((r0q >> 8u32) & 1u32) << 2u32) | (((r1q >> 8u32) & 1u32) << 1u32) | ((r2q >> 8u32) & 1u32);
+    let c3 = (((t_word >> 12u32) & 15u32) << 4u32) | (((b3q >> 12u32) & 1u32) << 3u32) | (((r0q >> 12u32) & 1u32) << 2u32) | (((r1q >> 12u32) & 1u32) << 1u32) | ((r2q >> 12u32) & 1u32);
+    let c4 = (((t_word >> 16u32) & 15u32) << 4u32) | (((b3q >> 16u32) & 1u32) << 3u32) | (((r0q >> 16u32) & 1u32) << 2u32) | (((r1q >> 16u32) & 1u32) << 1u32) | ((r2q >> 16u32) & 1u32);
+    let c5 = (((t_word >> 20u32) & 15u32) << 4u32) | (((b3q >> 20u32) & 1u32) << 3u32) | (((r0q >> 20u32) & 1u32) << 2u32) | (((r1q >> 20u32) & 1u32) << 1u32) | ((r2q >> 20u32) & 1u32);
+    let c6 = (((t_word >> 24u32) & 15u32) << 4u32) | (((b3q >> 24u32) & 1u32) << 3u32) | (((r0q >> 24u32) & 1u32) << 2u32) | (((r1q >> 24u32) & 1u32) << 1u32) | ((r2q >> 24u32) & 1u32);
+    let c7 = (((t_word >> 28u32) & 15u32) << 4u32) | (((b3q >> 28u32) & 1u32) << 3u32) | (((r0q >> 28u32) & 1u32) << 2u32) | (((r1q >> 28u32) & 1u32) << 1u32) | ((r2q >> 28u32) & 1u32);
+    let d0 = x0 * ((bitcast_f32(c0 | 0x4B00_0000u32) - lift) * sc);
+    let d1 = x1 * ((bitcast_f32(c1 | 0x4B00_0000u32) - lift) * sc);
+    let d2 = x2 * ((bitcast_f32(c2 | 0x4B00_0000u32) - lift) * sc);
+    let d3 = x3 * ((bitcast_f32(c3 | 0x4B00_0000u32) - lift) * sc);
+    let d4 = x4 * ((bitcast_f32(c4 | 0x4B00_0000u32) - lift) * sc);
+    let d5 = x5 * ((bitcast_f32(c5 | 0x4B00_0000u32) - lift) * sc);
+    let d6 = x6 * ((bitcast_f32(c6 | 0x4B00_0000u32) - lift) * sc);
+    let d7 = x7 * ((bitcast_f32(c7 | 0x4B00_0000u32) - lift) * sc);
+    (((((((acc + d0) + d1) + d2) + d3) + d4) + d5) + d6) + d7
+}
+
+// Branchless 8-element full-code dot product for `readout_planes_rows` (`P == 1`, 4-bit codes):
+// `acc + sum_{e=0..7} x_e * ((code_e - 8.0) * sc)` in exact left-to-right order where
+// `code_e = (hi_e << 2) | (b3_e << 1) | lo_e` uses exact IEEE-754 exponent `2^23`
+// (`0x4B00_0000`, ULP = 1.0) minus `8388616.0` (`2^23 + 8`).
+exact fn planes_dot8_p1(
+    acc: f32,
+    t_word: u32,
+    shift_base: u32,
+    b3_word: u32,
+    r0: u32,
+    q: u32,
+    sc: f32,
+    x0: f32,
+    x1: f32,
+    x2: f32,
+    x3: f32,
+    x4: f32,
+    x5: f32,
+    x6: f32,
+    x7: f32,
+) -> f32 {
+    let lift = 8388616.0;
+    let tw = t_word >> shift_base;
+    let b3q = b3_word >> q;
+    let r0q = r0 >> q;
+    let c0 = ((tw & 3u32) << 2u32) | ((b3q & 1u32) << 1u32) | (r0q & 1u32);
+    let c1 = (((tw >> 2u32) & 3u32) << 2u32) | (((b3q >> 4u32) & 1u32) << 1u32) | ((r0q >> 4u32) & 1u32);
+    let c2 = (((tw >> 4u32) & 3u32) << 2u32) | (((b3q >> 8u32) & 1u32) << 1u32) | ((r0q >> 8u32) & 1u32);
+    let c3 = (((tw >> 6u32) & 3u32) << 2u32) | (((b3q >> 12u32) & 1u32) << 1u32) | ((r0q >> 12u32) & 1u32);
+    let c4 = (((tw >> 8u32) & 3u32) << 2u32) | (((b3q >> 16u32) & 1u32) << 1u32) | ((r0q >> 16u32) & 1u32);
+    let c5 = (((tw >> 10u32) & 3u32) << 2u32) | (((b3q >> 20u32) & 1u32) << 1u32) | ((r0q >> 20u32) & 1u32);
+    let c6 = (((tw >> 12u32) & 3u32) << 2u32) | (((b3q >> 24u32) & 1u32) << 1u32) | ((r0q >> 24u32) & 1u32);
+    let c7 = (((tw >> 14u32) & 3u32) << 2u32) | (((b3q >> 28u32) & 1u32) << 1u32) | ((r0q >> 28u32) & 1u32);
+    let d0 = x0 * ((bitcast_f32(c0 | 0x4B00_0000u32) - lift) * sc);
+    let d1 = x1 * ((bitcast_f32(c1 | 0x4B00_0000u32) - lift) * sc);
+    let d2 = x2 * ((bitcast_f32(c2 | 0x4B00_0000u32) - lift) * sc);
+    let d3 = x3 * ((bitcast_f32(c3 | 0x4B00_0000u32) - lift) * sc);
+    let d4 = x4 * ((bitcast_f32(c4 | 0x4B00_0000u32) - lift) * sc);
+    let d5 = x5 * ((bitcast_f32(c5 | 0x4B00_0000u32) - lift) * sc);
+    let d6 = x6 * ((bitcast_f32(c6 | 0x4B00_0000u32) - lift) * sc);
+    let d7 = x7 * ((bitcast_f32(c7 | 0x4B00_0000u32) - lift) * sc);
+    (((((((acc + d0) + d1) + d2) + d3) + d4) + d5) + d6) + d7
+}
+
+fn readout_features_rows<
+    dim M, dim O, dim D, dim PT,
+    A: Float, NW: Float,
+>(
+    hidden:   &[M, PT, D] f32,
+    norm:     Option<&[D] NW>,
+    out_rows: &[O] Index<M>,
+    eps:      f32,
+    out:      &mut [O, D] A,
+) where (norm.is_some() && PT == 1) || (norm.is_none() && PT >= 1),
+        norm.is_none() || D >= 1 {
+    par for (row, col) in (0..O, 0..D) {
+        if let Some(n) = norm {
+            let sq: f32 = reduce(Sum) for k in 0..D {
+                let v = hidden[out_rows[row], 0, k];
+                v * v
+            };
+            out[row, col] = A(hidden[out_rows[row], 0, col] * rsqrt(sq / f32(D) + eps) * f32(n[col]));
+        } else {
+            let summed: f32 = reduce(Sum) for part in 0..PT {
+                hidden[out_rows[row], part, col]
+            };
+            out[row, col] = A(summed);
+        }
+    }
+}
+
+fn readout_head_rows<
+    dim M, dim O, dim V, dim D, dim PT,
+    const SOFTCAP: Option<f32>,
+    A: Float, NW: Float, OW: Numeric,
+>(
+    hidden:       &[M, PT, D] f32,
+    norm:         Option<&[D] NW>,
+    weight:       &[V, D] OW,
+    out_rows:     &[O] Index<M>,
+    weight_scale: Option<&[1] f32>,
+    eps:          f32,
+    out:          &mut [O, V] f32,
+) where (norm.is_some() && PT == 1) || (norm.is_none() && PT >= 1),
+        norm.is_none() || D >= 1 {
+    let features: [O, D] A = par for (row, col) in (0..O, 0..D) {
+        if let Some(n) = norm {
+            let sq: f32 = reduce(Sum) for k in 0..D {
+                let v = hidden[out_rows[row], 0, k];
+                v * v
+            };
+            A(hidden[out_rows[row], 0, col] * rsqrt(sq / f32(D) + eps) * f32(n[col]))
+        } else {
+            let summed: f32 = reduce(Sum) for part in 0..PT {
+                hidden[out_rows[row], part, col]
+            };
+            A(summed)
+        }
+    };
+
+    let rows = if operands(weight) == 0 {
+        features
+    } else {
+        prepared_rows<A>(features, operands(weight))
+    };
+
+    par for (row, col) in (0..O, 0..V) {
+        let raw: f32 = contract for k in 0..D { (rows[row, k], weight[col, k]) };
+        let z = if let Some(s) = weight_scale { raw * s[0] } else { raw };
+        out[row, col] = if let Some(sc) = SOFTCAP {
+            sc * (2.0 / (1.0 + exp(-2.0 * (z / sc))) - 1.0)
+        } else {
+            z
+        };
+    }
+}
+
+fn readout_selected_rows<
+    dim M, dim O, dim V, dim D, dim PT, dim SV,
+    const SOFTCAP: Option<f32>,
+    A: Float, NW: Float, OW: Numeric,
+>(
+    hidden:   &[M, PT, D] f32,
+    norm:     Option<&[D] NW>,
+    weight:   &[V, D] OW,
+    out_rows: &[O] Index<M>,
+    selected: &[SV] Index<V>,
+    eps:      f32,
+    out:      &mut [O, SV] f32,
+) where (norm.is_some() && PT == 1) || (norm.is_none() && PT >= 1),
+        norm.is_none() || D >= 1 {
+    let features: [O, D] A = par for (row, col) in (0..O, 0..D) {
+        if let Some(n) = norm {
+            let sq: f32 = reduce(Sum) for k in 0..D {
+                let v = hidden[out_rows[row], 0, k];
+                v * v
+            };
+            A(hidden[out_rows[row], 0, col] * rsqrt(sq / f32(D) + eps) * f32(n[col]))
+        } else {
+            let summed: f32 = reduce(Sum) for part in 0..PT {
+                hidden[out_rows[row], part, col]
+            };
+            A(summed)
+        }
+    };
+
+    let rows = if operands(weight) == 0 {
+        features
+    } else {
+        prepared_rows<A>(features, operands(weight))
+    };
+
+    par for (row, col) in (0..O, 0..SV) {
+        let z: f32 = contract for k in 0..D { (rows[row, k], weight[selected[col], k]) };
+        out[row, col] = if let Some(sc) = SOFTCAP {
+            sc * (2.0 / (1.0 + exp(-2.0 * (z / sc))) - 1.0)
+        } else {
+            z
+        };
+    }
+}
+
+fn readout_top_rows<
+    dim M, dim O, dim V, dim D, dim PT, dim P,
+    const SOFTCAP: Option<f32>,
+    A: Float, NW: Float,
+>(
+    hidden:      &[M, PT, D] f32,
+    norm:        Option<&[D] NW>,
+    top:         &[V, (D + 31) / 32, P + 1] u32,
+    scales:      &[V, (D + 31) / 32] f16,
+    radius:      &[V, 2] f32,
+    out_rows:    &[O] Index<M>,
+    draws:       &[O, 6] u32,
+    temperature: &[O] f32,
+    mask:        Option<&[O, (V + 31) / 32] u32>,
+    eps:         f32,
+    logits:      &mut [O, V] f32,
+    threshold:   &mut [O] f32,
+    features:    &mut [O, D] A,
+    length:      &mut [O] f32,
+) where O <= 8,
+        D >= 1,
+        D % 32 == 0,
+        P >= 1,
+        P <= 3,
+        P % 2 == 1,
+        (norm.is_some() && PT == 1) || (norm.is_none() && PT >= 1) {
+    par for (row, col) in (0..O, 0..D) {
+        if let Some(n) = norm {
+            let sq: f32 = reduce(Sum) for k in 0..D {
+                let v = hidden[out_rows[row], 0, k];
+                v * v
+            };
+            features[row, col] = A(hidden[out_rows[row], 0, col] * rsqrt(sq / f32(D) + eps) * f32(n[col]));
+        } else {
+            let summed: f32 = reduce(Sum) for part in 0..PT {
+                hidden[out_rows[row], part, col]
+            };
+            features[row, col] = A(summed);
+        }
+    }
+
+    publish(features);
+
+    par for row in 0..O {
+        let f0 = f32(features[row, 0]);
+        // Scale-normalized L2 norm upper bound: prevents both F32 square underflow
+        // (e.g. BF16 x_i = -2^-80 where x_i^2 underflows to 0) and overflow (x_i = -2^122),
+        // keeping `scaled_sq` in `[1.0, D]` for every nonzero finite vector (FTZ-safe).
+        let max_abs: f32 = reduce(Max) for k in 0..D {
+            let v = if k == 0 { f0 } else { f32(features[row, k]) };
+            let a = abs(v);
+            if a == a { a } else { inf }
+        };
+        let max_finite = (max_abs > 0.0) && (max_abs < inf);
+        let scaled_sq: f32 = reduce(Sum) for k in 0..D {
+            let v = if k == 0 { f0 } else { f32(features[row, k]) };
+            let s = if max_finite { v / max_abs } else { 0.0 };
+            s * s
+        };
+        // Conservative upper bound on ||x||_2 covering division, sum-of-squares, sqrt,
+        // and final multiply rounding so `radius * length` never under-covers ||x||_2.
+        let len_ub = if max_abs == 0.0 {
+            0.0
+        } else if max_finite {
+            max_abs * sqrt(scaled_sq) * (1.0 + f32(i32(D + 24)) * (1.0 / 16777216.0))
+        } else {
+            inf
+        };
+        length[row] = if f0 == f0 { len_ub } else { inf };
+    }
+
+    publish(length);
+
+    par for (row, token) in (0..O, 0..V) {
+        if P == 3 {
+            let z: f32 = reduce(Sum) for g in 0..(D / 32) {
+                let base = g * 32;
+                let x0 = f32(features[row, base + 0]);
+                let x1 = f32(features[row, base + 1]);
+                let x2 = f32(features[row, base + 2]);
+                let x3 = f32(features[row, base + 3]);
+                let x4 = f32(features[row, base + 4]);
+                let x5 = f32(features[row, base + 5]);
+                let x6 = f32(features[row, base + 6]);
+                let x7 = f32(features[row, base + 7]);
+                let x8 = f32(features[row, base + 8]);
+                let x9 = f32(features[row, base + 9]);
+                let x10 = f32(features[row, base + 10]);
+                let x11 = f32(features[row, base + 11]);
+                let x12 = f32(features[row, base + 12]);
+                let x13 = f32(features[row, base + 13]);
+                let x14 = f32(features[row, base + 14]);
+                let x15 = f32(features[row, base + 15]);
+                let x16 = f32(features[row, base + 16]);
+                let x17 = f32(features[row, base + 17]);
+                let x18 = f32(features[row, base + 18]);
+                let x19 = f32(features[row, base + 19]);
+                let x20 = f32(features[row, base + 20]);
+                let x21 = f32(features[row, base + 21]);
+                let x22 = f32(features[row, base + 22]);
+                let x23 = f32(features[row, base + 23]);
+                let x24 = f32(features[row, base + 24]);
+                let x25 = f32(features[row, base + 25]);
+                let x26 = f32(features[row, base + 26]);
+                let x27 = f32(features[row, base + 27]);
+                let x28 = f32(features[row, base + 28]);
+                let x29 = f32(features[row, base + 29]);
+                let x30 = f32(features[row, base + 30]);
+                let x31 = f32(features[row, base + 31]);
+                let t0 = top[token, g, 0];
+                let t1 = top[token, g, 1];
+                let t2 = top[token, g, 2];
+                let t3 = top[token, g, 3];
+                let sc = f32(scales[token, g]) * 16.0;
+                let q0 = nibble_dot8(t0, x0, x1, x2, x3, x4, x5, x6, x7);
+                let q1 = nibble_dot8(t1, x8, x9, x10, x11, x12, x13, x14, x15);
+                let q2 = nibble_dot8(t2, x16, x17, x18, x19, x20, x21, x22, x23);
+                let q3 = nibble_dot8(t3, x24, x25, x26, x27, x28, x29, x30, x31);
+                ((q0 + q1) + (q2 + q3)) * sc
+            };
+            logits[row, token] = z;
+        } else {
+            let z: f32 = reduce(Sum) for g in 0..(D / 32) {
+                let base = g * 32;
+                let x0 = f32(features[row, base + 0]);
+                let x1 = f32(features[row, base + 1]);
+                let x2 = f32(features[row, base + 2]);
+                let x3 = f32(features[row, base + 3]);
+                let x4 = f32(features[row, base + 4]);
+                let x5 = f32(features[row, base + 5]);
+                let x6 = f32(features[row, base + 6]);
+                let x7 = f32(features[row, base + 7]);
+                let x8 = f32(features[row, base + 8]);
+                let x9 = f32(features[row, base + 9]);
+                let x10 = f32(features[row, base + 10]);
+                let x11 = f32(features[row, base + 11]);
+                let x12 = f32(features[row, base + 12]);
+                let x13 = f32(features[row, base + 13]);
+                let x14 = f32(features[row, base + 14]);
+                let x15 = f32(features[row, base + 15]);
+                let x16 = f32(features[row, base + 16]);
+                let x17 = f32(features[row, base + 17]);
+                let x18 = f32(features[row, base + 18]);
+                let x19 = f32(features[row, base + 19]);
+                let x20 = f32(features[row, base + 20]);
+                let x21 = f32(features[row, base + 21]);
+                let x22 = f32(features[row, base + 22]);
+                let x23 = f32(features[row, base + 23]);
+                let x24 = f32(features[row, base + 24]);
+                let x25 = f32(features[row, base + 25]);
+                let x26 = f32(features[row, base + 26]);
+                let x27 = f32(features[row, base + 27]);
+                let x28 = f32(features[row, base + 28]);
+                let x29 = f32(features[row, base + 29]);
+                let x30 = f32(features[row, base + 30]);
+                let x31 = f32(features[row, base + 31]);
+                let t0 = top[token, g, 0];
+                let t1 = top[token, g, 1];
+                let sc = f32(scales[token, g]) * 4.0;
+                let q0 = crumb_dot8(t0, 0u32, x0, x1, x2, x3, x4, x5, x6, x7);
+                let q1 = crumb_dot8(t0, 16u32, x8, x9, x10, x11, x12, x13, x14, x15);
+                let q2 = crumb_dot8(t1, 0u32, x16, x17, x18, x19, x20, x21, x22, x23);
+                let q3 = crumb_dot8(t1, 16u32, x24, x25, x26, x27, x28, x29, x30, x31);
+                ((q0 + q1) + (q2 + q3)) * sc
+            };
+            logits[row, token] = z;
+        }
+    }
+
+    publish(logits);
+
+    par for row in 0..O {
+        let len = length[row];
+        let len_finite = (len > -inf) && (len < inf);
+        let best_lb: f32 = reduce(Max) for token in 0..V {
+            let masked_in = if let Some(m) = mask {
+                ((m[row, token / 32] >> u32(token % 32)) & 1u32) != 0u32
+            } else {
+                true
+            };
+            let est = logits[row, token];
+            let est_finite = (est > -inf) && (est < inf);
+            if masked_in && est_finite && len_finite {
+                let raw_lb = est - radius[token, 0] * len;
+                let capped = if let Some(sc) = SOFTCAP {
+                    sc * (2.0 / (1.0 + exp(-2.0 * (raw_lb / sc))) - 1.0)
+                } else {
+                    raw_lb
+                };
+                let noise = philox_gumbel(draws[row, ..], token);
+                let lb = capped / temperature[row] + noise;
+                if (lb > -inf) && (lb < inf) { lb } else { -inf }
+            } else {
+                -inf
+            }
+        };
+        threshold[row] = if len_finite { best_lb } else { -inf };
+    }
+}
+
+fn readout_refine_rows<
+    dim O, dim V, dim D, dim P,
+    const SOFTCAP: Option<f32>,
+    A: Float,
+>(
+    features:    &[O, D] A,
+    top:         &[V, (D + 31) / 32, P + 1] u32,
+    bit3:        &[V, (D + 31) / 32] u32,
+    scales:      &[V, (D + 31) / 32] f16,
+    radius:      &[V, 2] f32,
+    coarse:      &[O, V] f32,
+    floor:       &[O] f32,
+    length:      &[O] f32,
+    draws:       &[O, 6] u32,
+    temperature: &[O] f32,
+    mask:        Option<&[O, (V + 31) / 32] u32>,
+    finer:       &mut [O, V] f32,
+    threshold:   &mut [O] f32,
+) where D % 32 == 0,
+        P >= 1,
+        P <= 3,
+        P % 2 == 1 {
+    par for (row, token) in (0..O, 0..V) {
+        let masked_in = if let Some(m) = mask {
+            ((m[row, token / 32] >> u32(token % 32)) & 1u32) != 0u32
+        } else {
+            true
+        };
+        let est = coarse[row, token];
+        let est_finite = (est > -inf) && (est < inf);
+        let len_val = length[row];
+        let len_finite = (len_val > -inf) && (len_val < inf);
+        let fl = floor[row];
+        let fl_finite = (fl > -inf) && (fl < inf);
+        let raw_ub = est + radius[token, 0] * len_val;
+        let capped_ub = if let Some(sc) = SOFTCAP {
+            sc * (2.0 / (1.0 + exp(-2.0 * (raw_ub / sc))) - 1.0)
+        } else {
+            raw_ub
+        };
+        let noise = philox_gumbel(draws[row, ..], token);
+        let score_ub = capped_ub / temperature[row] + noise;
+        let uncertifiable = (!est_finite) || (!len_finite) || (!fl_finite) || (score_ub != score_ub) || (score_ub == inf);
+        let margin = if fl_finite { (1.0 / 262144.0) * (1.0 + abs(fl)) } else { 0.0 };
+        let survives = masked_in && (uncertifiable || (score_ub >= fl - margin));
+        if survives {
+            if est_finite {
+                let delta_scale = if P == 3 { 4.0 } else { 1.0 };
+                let delta: f32 = reduce(Sum) for g in 0..(D / 32) {
+                    let base = g * 32;
+                    let x0 = f32(features[row, base + 0]);
+                    let x1 = f32(features[row, base + 1]);
+                    let x2 = f32(features[row, base + 2]);
+                    let x3 = f32(features[row, base + 3]);
+                    let x4 = f32(features[row, base + 4]);
+                    let x5 = f32(features[row, base + 5]);
+                    let x6 = f32(features[row, base + 6]);
+                    let x7 = f32(features[row, base + 7]);
+                    let x8 = f32(features[row, base + 8]);
+                    let x9 = f32(features[row, base + 9]);
+                    let x10 = f32(features[row, base + 10]);
+                    let x11 = f32(features[row, base + 11]);
+                    let x12 = f32(features[row, base + 12]);
+                    let x13 = f32(features[row, base + 13]);
+                    let x14 = f32(features[row, base + 14]);
+                    let x15 = f32(features[row, base + 15]);
+                    let x16 = f32(features[row, base + 16]);
+                    let x17 = f32(features[row, base + 17]);
+                    let x18 = f32(features[row, base + 18]);
+                    let x19 = f32(features[row, base + 19]);
+                    let x20 = f32(features[row, base + 20]);
+                    let x21 = f32(features[row, base + 21]);
+                    let x22 = f32(features[row, base + 22]);
+                    let x23 = f32(features[row, base + 23]);
+                    let x24 = f32(features[row, base + 24]);
+                    let x25 = f32(features[row, base + 25]);
+                    let x26 = f32(features[row, base + 26]);
+                    let x27 = f32(features[row, base + 27]);
+                    let x28 = f32(features[row, base + 28]);
+                    let x29 = f32(features[row, base + 29]);
+                    let x30 = f32(features[row, base + 30]);
+                    let x31 = f32(features[row, base + 31]);
+                    let b3_word = bit3[token, g];
+                    let sc = f32(scales[token, g]) * delta_scale;
+                    let q0 = bit3_sign_dot8(b3_word, 0u32, x0, x1, x2, x3, x4, x5, x6, x7);
+                    let q1 = bit3_sign_dot8(b3_word, 1u32, x8, x9, x10, x11, x12, x13, x14, x15);
+                    let q2 = bit3_sign_dot8(b3_word, 2u32, x16, x17, x18, x19, x20, x21, x22, x23);
+                    let q3 = bit3_sign_dot8(b3_word, 3u32, x24, x25, x26, x27, x28, x29, x30, x31);
+                    ((q0 + q1) + (q2 + q3)) * sc
+                };
+                let fval = est + delta;
+                // Keep `+inf` sentinel for overflowed/NaN survivors so `readout_exact_rows`
+                // distinguishes uncertifiable survivors (`+inf`) from certified-pruned (`-inf`).
+                finer[row, token] = if (fval > -inf) && (fval < inf) { fval } else { inf };
+            } else {
+                // Nonfinite coarse estimate (e.g. overflowed `-inf`/`+inf`/`NaN`): force exact pass.
+                finer[row, token] = inf;
+            }
+        } else {
+            finer[row, token] = -inf;
+        }
+    }
+
+    publish(finer);
+
+    par for row in 0..O {
+        let len = length[row];
+        let len_finite = (len > -inf) && (len < inf);
+        let best_lb: f32 = reduce(Max) for token in 0..V {
+            let fval = finer[row, token];
+            if (fval > -inf) && (fval < inf) && len_finite {
+                let raw_lb = fval - radius[token, 1] * len;
+                let capped = if let Some(sc) = SOFTCAP {
+                    sc * (2.0 / (1.0 + exp(-2.0 * (raw_lb / sc))) - 1.0)
+                } else {
+                    raw_lb
+                };
+                let noise = philox_gumbel(draws[row, ..], token);
+                let lb = capped / temperature[row] + noise;
+                if (lb > -inf) && (lb < inf) { lb } else { -inf }
+            } else {
+                -inf
+            }
+        };
+        let fl = floor[row];
+        let fl_safe = if (fl > -inf) && (fl < inf) { fl } else { -inf };
+        threshold[row] = if len_finite { max(fl_safe, best_lb) } else { -inf };
+    }
+}
+
+exact fn readout_exact_rows<
+    dim O, dim V, dim D, dim P,
+    const SOFTCAP: Option<f32>,
+    A: Float,
+>(
+    features:    &[O, D] A,
+    top:         &[V, (D + 31) / 32, P + 1] u32,
+    bit3:        &[V, (D + 31) / 32] u32,
+    rest:        &[V, (D + 31) / 32, P] u32,
+    scales:      &[V, (D + 31) / 32] f16,
+    radius:      &[V, 2] f32,
+    fine:        &[O, V] f32,
+    floor:       &[O] f32,
+    length:      &[O] f32,
+    draws:       &[O, 6] u32,
+    temperature: &[O] f32,
+    mask:        Option<&[O, (V + 31) / 32] u32>,
+    logits:      &mut [O, V] f32,
+) where D % 32 == 0,
+        P >= 1,
+        P <= 3,
+        P % 2 == 1 {
+    par for (row, token) in (0..O, 0..V) {
+        let masked_in = if let Some(m) = mask {
+            ((m[row, token / 32] >> u32(token % 32)) & 1u32) != 0u32
+        } else {
+            true
+        };
+        let est = fine[row, token];
+        let est_finite = (est > -inf) && (est < inf);
+        let len_val = length[row];
+        let len_finite = (len_val > -inf) && (len_val < inf);
+        let fl = floor[row];
+        let fl_finite = (fl > -inf) && (fl < inf);
+        // `-inf` in `fine` means certified-pruned by `readout_refine_rows`; `+inf` or `NaN`
+        // means an uncertifiable survivor that MUST be evaluated exactly.
+        let not_pruned = (est > -inf) || (est != est);
+        let raw_ub = est + radius[token, 1] * len_val;
+        let capped_ub = if let Some(sc) = SOFTCAP {
+            sc * (2.0 / (1.0 + exp(-2.0 * (raw_ub / sc))) - 1.0)
+        } else {
+            raw_ub
+        };
+        let noise = philox_gumbel(draws[row, ..], token);
+        let score_ub = capped_ub / temperature[row] + noise;
+        let uncertifiable = (!est_finite) || (!len_finite) || (!fl_finite) || (score_ub != score_ub) || (score_ub == inf);
+        let margin = if fl_finite { (1.0 / 262144.0) * (1.0 + abs(fl)) } else { 0.0 };
+        let survives = masked_in && not_pruned && (uncertifiable || (score_ub >= fl - margin));
+        if survives {
+            let mid_step = f32(1u32 << u32(P));
+            let sign = f32(1u32 << u32(2 * P + 1));
+            let idx2 = if P == 3 { 2 } else { 0 };
+            let idx3 = if P == 3 { 3 } else { 0 };
+            let r1_idx = if P == 3 { 1 } else { 0 };
+            let r2_idx = if P == 3 { 2 } else { 0 };
+            let is_p1 = P == 1;
+            let z: f32 = reduce(Sum) for k in 0..D {
+                let g = k / 32;
+                let within = u32(k % 32);
+                let bit_pos = 4u32 * (within % 8u32) + (within / 8u32);
+                let t0 = top[token, g, 0];
+                let t1 = top[token, g, 1];
+                let t2 = top[token, g, idx2];
+                let t3 = top[token, g, idx3];
+                let hi = f32(progressive_high_code(t0, t1, t2, t3, within, is_p1));
+                let b3 = f32((bit3[token, g] >> bit_pos) & 1u32);
+                let r0 = rest[token, g, 0];
+                let r1 = rest[token, g, r1_idx];
+                let r2 = rest[token, g, r2_idx];
+                let lo_u32 = if is_p1 {
+                    (r0 >> bit_pos) & 1u32
+                } else {
+                    (((r0 >> bit_pos) & 1u32) << 2u32)
+                        | (((r1 >> bit_pos) & 1u32) << 1u32)
+                        | ((r2 >> bit_pos) & 1u32)
+                };
+                let code = (hi * 2.0 + b3) * mid_step + f32(lo_u32);
+                let w = (code - sign) * f32(scales[token, g]);
+                f32(features[row, k]) * w
+            };
+            let capped = if let Some(sc) = SOFTCAP {
+                sc * (2.0 / (1.0 + exp(-2.0 * (z / sc))) - 1.0)
+            } else {
+                z
+            };
+            logits[row, token] = capped / temperature[row];
+        } else {
+            logits[row, token] = -inf;
+        }
+    }
+}
+
+fn readout_planes_rows<
+    dim M, dim O, dim V, dim D, dim PT, dim P,
+    const SOFTCAP: Option<f32>,
+    A: Float, NW: Float,
+>(
+    hidden:   &[M, PT, D] f32,
+    norm:     Option<&[D] NW>,
+    top:      &[V, (D + 31) / 32, P + 1] u32,
+    bit3:     &[V, (D + 31) / 32] u32,
+    rest:     &[V, (D + 31) / 32, P] u32,
+    scales:   &[V, (D + 31) / 32] f16,
+    out_rows: &[O] Index<M>,
+    eps:      f32,
+    logits:   &mut [O, V] f32,
+) where D % 32 == 0,
+        P >= 1,
+        P <= 3,
+        P % 2 == 1,
+        (norm.is_some() && PT == 1) || (norm.is_none() && PT >= 1) {
+    let features: [O, D] A = par for (row, col) in (0..O, 0..D) {
+        if let Some(n) = norm {
+            let sq: f32 = reduce(Sum) for k in 0..D {
+                let v = hidden[out_rows[row], 0, k];
+                v * v
+            };
+            A(hidden[out_rows[row], 0, col] * rsqrt(sq / f32(D) + eps) * f32(n[col]))
+        } else {
+            let summed: f32 = reduce(Sum) for part in 0..PT {
+                hidden[out_rows[row], part, col]
+            };
+            A(summed)
+        }
+    };
+
+    par for (row, token) in (0..O, 0..V) {
+        if P == 3 {
+            let z: f32 = reduce(Sum) for g in 0..(D / 32) {
+                let base = g * 32;
+                let x0 = f32(features[row, base + 0]);
+                let x1 = f32(features[row, base + 1]);
+                let x2 = f32(features[row, base + 2]);
+                let x3 = f32(features[row, base + 3]);
+                let x4 = f32(features[row, base + 4]);
+                let x5 = f32(features[row, base + 5]);
+                let x6 = f32(features[row, base + 6]);
+                let x7 = f32(features[row, base + 7]);
+                let x8 = f32(features[row, base + 8]);
+                let x9 = f32(features[row, base + 9]);
+                let x10 = f32(features[row, base + 10]);
+                let x11 = f32(features[row, base + 11]);
+                let x12 = f32(features[row, base + 12]);
+                let x13 = f32(features[row, base + 13]);
+                let x14 = f32(features[row, base + 14]);
+                let x15 = f32(features[row, base + 15]);
+                let x16 = f32(features[row, base + 16]);
+                let x17 = f32(features[row, base + 17]);
+                let x18 = f32(features[row, base + 18]);
+                let x19 = f32(features[row, base + 19]);
+                let x20 = f32(features[row, base + 20]);
+                let x21 = f32(features[row, base + 21]);
+                let x22 = f32(features[row, base + 22]);
+                let x23 = f32(features[row, base + 23]);
+                let x24 = f32(features[row, base + 24]);
+                let x25 = f32(features[row, base + 25]);
+                let x26 = f32(features[row, base + 26]);
+                let x27 = f32(features[row, base + 27]);
+                let x28 = f32(features[row, base + 28]);
+                let x29 = f32(features[row, base + 29]);
+                let x30 = f32(features[row, base + 30]);
+                let x31 = f32(features[row, base + 31]);
+                let t0 = top[token, g, 0];
+                let t1 = top[token, g, 1];
+                let t2 = top[token, g, 2];
+                let t3 = top[token, g, 3];
+                let b3_word = bit3[token, g];
+                let r0 = rest[token, g, 0];
+                let r1 = rest[token, g, 1];
+                let r2 = rest[token, g, 2];
+                let sc = f32(scales[token, g]);
+                let q0 = planes_dot8_p3(0.0, t0, b3_word, r0, r1, r2, 0u32, sc, x0, x1, x2, x3, x4, x5, x6, x7);
+                let q1 = planes_dot8_p3(q0, t1, b3_word, r0, r1, r2, 1u32, sc, x8, x9, x10, x11, x12, x13, x14, x15);
+                let q2 = planes_dot8_p3(q1, t2, b3_word, r0, r1, r2, 2u32, sc, x16, x17, x18, x19, x20, x21, x22, x23);
+                planes_dot8_p3(q2, t3, b3_word, r0, r1, r2, 3u32, sc, x24, x25, x26, x27, x28, x29, x30, x31)
+            };
+            logits[row, token] = if let Some(sc) = SOFTCAP {
+                sc * (2.0 / (1.0 + exp(-2.0 * (z / sc))) - 1.0)
+            } else {
+                z
+            };
+        } else {
+            let z: f32 = reduce(Sum) for g in 0..(D / 32) {
+                let base = g * 32;
+                let x0 = f32(features[row, base + 0]);
+                let x1 = f32(features[row, base + 1]);
+                let x2 = f32(features[row, base + 2]);
+                let x3 = f32(features[row, base + 3]);
+                let x4 = f32(features[row, base + 4]);
+                let x5 = f32(features[row, base + 5]);
+                let x6 = f32(features[row, base + 6]);
+                let x7 = f32(features[row, base + 7]);
+                let x8 = f32(features[row, base + 8]);
+                let x9 = f32(features[row, base + 9]);
+                let x10 = f32(features[row, base + 10]);
+                let x11 = f32(features[row, base + 11]);
+                let x12 = f32(features[row, base + 12]);
+                let x13 = f32(features[row, base + 13]);
+                let x14 = f32(features[row, base + 14]);
+                let x15 = f32(features[row, base + 15]);
+                let x16 = f32(features[row, base + 16]);
+                let x17 = f32(features[row, base + 17]);
+                let x18 = f32(features[row, base + 18]);
+                let x19 = f32(features[row, base + 19]);
+                let x20 = f32(features[row, base + 20]);
+                let x21 = f32(features[row, base + 21]);
+                let x22 = f32(features[row, base + 22]);
+                let x23 = f32(features[row, base + 23]);
+                let x24 = f32(features[row, base + 24]);
+                let x25 = f32(features[row, base + 25]);
+                let x26 = f32(features[row, base + 26]);
+                let x27 = f32(features[row, base + 27]);
+                let x28 = f32(features[row, base + 28]);
+                let x29 = f32(features[row, base + 29]);
+                let x30 = f32(features[row, base + 30]);
+                let x31 = f32(features[row, base + 31]);
+                let t0 = top[token, g, 0];
+                let t1 = top[token, g, 1];
+                let b3_word = bit3[token, g];
+                let r0 = rest[token, g, 0];
+                let sc = f32(scales[token, g]);
+                let q0 = planes_dot8_p1(0.0, t0, 0u32, b3_word, r0, 0u32, sc, x0, x1, x2, x3, x4, x5, x6, x7);
+                let q1 = planes_dot8_p1(q0, t0, 16u32, b3_word, r0, 1u32, sc, x8, x9, x10, x11, x12, x13, x14, x15);
+                let q2 = planes_dot8_p1(q1, t1, 0u32, b3_word, r0, 2u32, sc, x16, x17, x18, x19, x20, x21, x22, x23);
+                planes_dot8_p1(q2, t1, 16u32, b3_word, r0, 3u32, sc, x24, x25, x26, x27, x28, x29, x30, x31)
+            };
+            logits[row, token] = if let Some(sc) = SOFTCAP {
+                sc * (2.0 / (1.0 + exp(-2.0 * (z / sc))) - 1.0)
+            } else {
+                z
+            };
+        }
+    }
+}

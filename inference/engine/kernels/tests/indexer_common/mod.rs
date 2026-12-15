@@ -7,15 +7,15 @@
 
 use crate::rounding_model::{self, Rounding};
 use crate::versions_common::*;
+use magnitude_kernels::entries::{candidate_rows, indexer_score, rows_topk, unit_reads};
+use seismic::kernel::{record_host_tensor_shadow, DispatchEncoder, KernelEntry};
 use seismic::{Device, Element, Tensor};
-use seismic_lang::{
-    entry::ElementBindings,
-    failure::SourceTermination,
-    interp::{Arg, Interpreter, OutcomeValue, TensorData},
-    reference_math::ReferenceScalar,
-    registry,
-    types::DType,
-};
+use seismic_lang::{reference_math::ReferenceScalar, types::DType};
+use seismic_loop_ir::InterpArg;
+#[path = "../common/evaluate.rs"]
+mod evaluate;
+pub use evaluate::*;
+use std::collections::BTreeMap;
 
 /// V4.1's indexer: 32 heads of 128 columns, the trailing 64 rotated in
 /// adjacent pairs (RA = RT = 1).
@@ -40,7 +40,9 @@ pub const HALF_SPLIT: Layout = Layout { ra: 0, rt: 0 };
 
 /// The compressed rotary's frequencies (theta 160000 over 64 dims).
 pub fn frequencies() -> Vec<f32> {
-    (0..P).map(|pair| 160_000f32.powf(-(2.0 * pair as f32) / (2.0 * P as f32))).collect()
+    (0..P)
+        .map(|pair| 160_000f32.powf(-(2.0 * pair as f32) / (2.0 * P as f32)))
+        .collect()
 }
 
 /// A text row's coordinates at `position`.
@@ -52,7 +54,13 @@ pub fn coordinates(position: usize) -> [i32; 4] {
 /// rotated at `coordinates` (axis 0), then rounded; a rounded row from its
 /// norm and rotation each held in the BF16 activation element (DeepSeek
 /// V4.1's `k_norm` output and in-place rotations).
-pub fn prepare(x: &[f32], norm: Option<&[f32]>, position: usize, layout: Layout, rounding: Rounding) -> Vec<f32> {
+pub fn prepare(
+    x: &[f32],
+    norm: Option<&[f32]>,
+    position: usize,
+    layout: Layout,
+    rounding: Rounding,
+) -> Vec<f32> {
     let hold = |y: &mut [f32]| {
         if rounding.block != 0 {
             y.iter_mut().for_each(|v| *v = bf16_round(*v));
@@ -69,7 +77,11 @@ pub fn prepare(x: &[f32], norm: Option<&[f32]>, position: usize, layout: Layout,
     }
     let first = if layout.rt == 1 { S } else { 0 };
     for (pair, frequency) in frequencies().iter().enumerate() {
-        let (lo, hi) = if layout.ra == 1 { (first + 2 * pair, first + 2 * pair + 1) } else { (first + pair, first + pair + P) };
+        let (lo, hi) = if layout.ra == 1 {
+            (first + 2 * pair, first + 2 * pair + 1)
+        } else {
+            (first + pair, first + pair + P)
+        };
         let (sin, cos) = (position as f32 * frequency).sin_cos();
         let (low, high) = (y[lo], y[hi]);
         y[lo] = low * cos - high * sin;
@@ -87,7 +99,11 @@ pub fn code_step(rounding: Rounding, row: &[f32]) -> f32 {
     if rounding.block == 0 {
         return 0.0;
     }
-    let (max, step) = if rounding.element == 0 { (448.0, 32.0) } else { (6.0, 2.0) };
+    let (max, step) = if rounding.element == 0 {
+        (448.0, 32.0)
+    } else {
+        (6.0, 2.0)
+    };
     row.chunks(rounding.block as usize)
         .map(|run| run.iter().fold(rounding.amax_floor, |a, v| a.max(v.abs())) / max * 2.0 * step)
         .fold(0.0, f32::max)
@@ -101,7 +117,10 @@ pub fn code_step(rounding: Rounding, row: &[f32]) -> f32 {
 pub fn near_codes(actual: &[f32], expected: &[f32], rounding: Rounding, flips: usize) -> bool {
     if rounding.block == 0 {
         let top = expected.iter().fold(0.0f32, |m, v| m.max(v.abs()));
-        return actual.iter().zip(expected).all(|(x, y)| (x - y).abs() <= 1e-5 * top);
+        return actual
+            .iter()
+            .zip(expected)
+            .all(|(x, y)| (x - y).abs() <= 1e-5 * top);
     }
     let block = rounding.block as usize;
     let mut differing = 0;
@@ -119,80 +138,26 @@ pub fn near_codes(actual: &[f32], expected: &[f32], rounding: Rounding, flips: u
     differing <= flips
 }
 
-/// An interpreter argument.
-pub enum Input {
-    F32(Vec<usize>, Vec<f32>),
-    Bf16(Vec<usize>, Vec<f32>),
-    I32(Vec<usize>, Vec<i32>),
-    ScalarF32(f32),
-    ScalarI32(i32),
-    ScalarU32(u32),
-    U32(Vec<usize>, Vec<u32>),
-}
-
-/// Entry `entry`'s portable body over `inputs` with element `A` BF16 when
-/// `activation`: its results, and its inputs after the call.
-pub fn interpret(entry: &str, activation: bool, inputs: Vec<Input>) -> (Vec<Vec<f64>>, Vec<(usize, Vec<f64>)>) {
-    let bindings = match activation {
-        true => ElementBindings::new().bind("A", registry::dense(DType::BF16)),
-        false => ElementBindings::new(),
-    };
-    interpret_with(entry, &bindings, inputs)
-}
-
-/// [`interpret`] with the element bindings given.
-pub fn interpret_with(
-    entry: &str,
-    bindings: &ElementBindings,
-    inputs: Vec<Input>,
-) -> (Vec<Vec<f64>>, Vec<(usize, Vec<f64>)>) {
-    let module = crate::common::kernels();
-    let logical = module.entry(module.entry_named(entry).unwrap(), bindings).unwrap();
-    let mut interpreter = Interpreter::new(&logical);
-    let args = inputs
-        .into_iter()
-        .map(|input| match input {
-            Input::F32(shape, v) => Arg::Tensor(interpreter.add_tensor(TensorData::dense(DType::F32, shape, v.iter().map(|x| f64::from(*x)).collect()))),
-            Input::Bf16(shape, v) => Arg::Tensor(interpreter.add_tensor(TensorData::dense(DType::BF16, shape, v.iter().map(|x| f64::from(*x)).collect()))),
-            Input::I32(shape, v) => Arg::Tensor(interpreter.add_tensor(TensorData::dense(DType::I32, shape, v.iter().map(|x| f64::from(*x)).collect()))),
-            Input::U32(shape, v) => Arg::Tensor(interpreter.add_tensor(TensorData::dense(DType::U32, shape, v.iter().map(|x| f64::from(*x)).collect()))),
-            Input::ScalarF32(x) => Arg::Scalar(ReferenceScalar::F32(x.to_bits())),
-            Input::ScalarI32(x) => Arg::Scalar(ReferenceScalar::I32(x)),
-            Input::ScalarU32(x) => Arg::Scalar(ReferenceScalar::U32(x)),
-        })
-        .collect::<Vec<_>>();
-    let outcome = interpreter.run_bounded(&args, u64::MAX).unwrap();
-    if let SourceTermination::Failed(failure) = outcome.termination() {
-        panic!("portable {entry} failed: {failure}");
-    }
-    macro_rules! values {
-        ($reader:expr) => {{
-            let reader = $reader;
-            (0..reader.element_count()).map(|i| reader.read(i).unwrap()).collect::<Vec<f64>>()
-        }};
-    }
-    let results = outcome
-        .results()
-        .map(|result| match result.value() {
-            OutcomeValue::Tensor(reader) => values!(reader),
-            _ => panic!("a tensor result"),
-        })
-        .collect();
-    let inputs = outcome.inputs().map(|input| (input.ordinal(), values!(input.tensor()))).collect();
-    (results, inputs)
-}
-
-/// Parameter `ordinal`'s values after a call (`interpret`'s second result).
-pub fn after(inputs: &[(usize, Vec<f64>)], ordinal: usize) -> &[f64] {
-    &inputs.iter().find(|(at, _)| *at == ordinal).expect("the parameter's values after the call").1
-}
-
 /// A key plane of `rows` rows of W columns in `element`, in slabs of
 /// SLAB_ROWS rows: the slabs (kept alive by the caller) and the logical
 /// plane.
-pub fn plane(device: &Device, element: Element, rows: usize, values: &[f32]) -> (seismic::SlabTensor, Tensor) {
-    let (slabs, logical) =
-        slab_arenas(device, rows, SLAB_ROWS as u64, &[Arena { element, bank_shape: vec![W as u64], values }], false);
+pub fn plane(
+    device: &Device,
+    element: Element,
+    rows: usize,
+    values: &[f32],
+) -> (seismic::SlabTensor, Tensor) {
+    let (slabs, logical) = slab_arenas(
+        device,
+        rows,
+        SLAB_ROWS as u64,
+        &[Arena {
+            element,
+            bank_shape: vec![W as u64],
+            values,
+        }],
+        false,
+    );
     (slabs, logical.into_iter().next().unwrap())
 }
 
@@ -231,12 +196,299 @@ pub fn scattered_spans(count: usize, seed: u64) -> Vec<[i32; 2]> {
     spans
 }
 
-/// A rounding as an entry's four scalar inputs.
-pub fn rounding_inputs(rounding: Rounding) -> [Input; 4] {
-    [
-        Input::ScalarI32(rounding.block),
-        Input::ScalarI32(rounding.element),
-        Input::ScalarI32(rounding.scale),
-        Input::ScalarF32(rounding.amax_floor),
-    ]
+pub fn plane_rows(spans: &[i32]) -> usize {
+    spans
+        .chunks_exact(2)
+        .map(|p| p[1] as usize)
+        .max()
+        .unwrap_or(0)
+        .max(1)
+}
+/// Bind the same named data twice. The interpreter takes its order from the
+/// lifted program. The device takes its order and types from the compiled ABI.
+pub fn evaluate<E: KernelEntry>(
+    device: Option<&Device>,
+    spec: &E::Spec,
+    dims: &[(&'static str, usize)],
+    args: Args,
+    outputs: &[&'static str],
+    time: bool,
+) -> Results {
+    let Some(device) = device else {
+        return portable::<E>(spec, dims, args, outputs);
+    };
+    let charges = seismic::Charges::tally(device);
+    let mut tensors = BTreeMap::new();
+    let mut planes = Vec::new();
+    for (name, arg) in &args {
+        let InterpArg::Tensor(t) = arg else { continue };
+        let width = t.dtype.bytes() as usize;
+        let data = t
+            .data
+            .iter()
+            .flat_map(|v| v.bits().to_le_bytes().into_iter().take(width))
+            .collect::<Vec<_>>();
+        let shape = t.shape.iter().map(|&x| x as u64).collect::<Vec<_>>();
+        let tensor = if *name == "keys" {
+            let (slabs, mut values) = slab_arenas(
+                device,
+                t.shape[0],
+                SLAB_ROWS as u64,
+                &[Arena {
+                    element: Element::f32(),
+                    bank_shape: shape[1..].to_vec(),
+                    values: &read_floats(t),
+                }],
+                false,
+            );
+            planes.push(slabs);
+            values.pop().unwrap()
+        } else {
+            Tensor::from_host(&charges, Element::dense(t.dtype), &shape, &data).unwrap()
+        };
+        if !outputs.contains(name) && matches!(t.dtype, DType::U32 | DType::I32 | DType::U64) {
+            record_host_tensor_shadow(&tensor, &data)
+        }
+        tensors.insert(*name, tensor);
+    }
+    let mut encoder = DispatchEncoder::default();
+    for &(name, d) in dims {
+        encoder.push_dim(name, d as u64)
+    }
+    for (name, arg) in &args {
+        match arg {
+            InterpArg::Tensor(_) => {
+                encoder.push_tensor(name, &tensors[name], outputs.contains(name))
+            }
+            InterpArg::Scalar(ReferenceScalar::I32(v)) => encoder.push_scalar_i32(name, *v),
+            InterpArg::Scalar(ReferenceScalar::F32(v)) => {
+                encoder.push_scalar_f32(name, f32::from_bits(*v))
+            }
+            InterpArg::Scalar(ReferenceScalar::U32(v)) => encoder.push_scalar_u32(name, *v),
+            _ => panic!("unsupported {name}"),
+        }
+    }
+    let kernel = device.prepare_kernel::<E>(spec).unwrap();
+    let mut batch = device.batch();
+    batch
+        .enqueue_encoded(&kernel.bind_encoded(&encoder).unwrap(), &encoder)
+        .unwrap();
+    if time {
+        use seismic::measure::{Pending, Work};
+        let point = batch
+            .into_measurement(&charges, seismic::GraphTiming::Device, 1)
+            .unwrap();
+        let warmup = point.submit(1).unwrap().seconds().unwrap();
+        let passes = ((0.001 / warmup).ceil() as usize).clamp(1, 4096);
+        let mut samples = (0..15)
+            .map(|_| 1e6 * point.submit(passes).unwrap().seconds().unwrap() / passes as f64)
+            .collect::<Vec<_>>();
+        samples.sort_by(f64::total_cmp);
+        eprintln!("{} {dims:?} median {:.2} us", E::ENTRY_NAME, samples[7]);
+    } else {
+        batch.submit_with_charges(&charges).unwrap().wait().unwrap();
+    }
+    args.into_iter()
+        .filter_map(|(name, arg)| {
+            if !outputs.contains(&name) {
+                return None;
+            }
+            let InterpArg::Tensor(mut t) = arg else {
+                panic!("scalar result")
+            };
+            let data = tensors[name].read_to_host().unwrap();
+            let width = t.dtype.bytes() as usize;
+            assert_eq!(data.len(), t.data.len() * width);
+            for (slot, bytes) in t.data.iter_mut().zip(data.chunks_exact(width)) {
+                let mut bits = [0; 8];
+                bits[..width].copy_from_slice(bytes);
+                *slot = ReferenceScalar::from_bits(t.dtype, u64::from_le_bytes(bits));
+            }
+            Some((name, t))
+        })
+        .collect()
+}
+pub fn topk(
+    device: Option<&Device>,
+    k: usize,
+    complete: &[i32],
+    scores: &[f32],
+    spans: &[i32],
+) -> Vec<i32> {
+    let m = complete.len();
+    let n = scores.len() / m;
+    let r = spans.len() / 2 / m;
+    let results = evaluate::<rows_topk::Entry>(
+        device,
+        &rows_topk::Spec {
+            k: k.try_into().unwrap(),
+            precision: Default::default(),
+        },
+        &[("M", m), ("N", n), ("R", r), ("TB", plane_rows(spans))],
+        vec![
+            ("scores", floats([m, n], scores)),
+            ("complete", unsigned([m], complete)),
+            ("spans", ranges([m, r], spans)),
+            ("selected", zeros(DType::I32, [m, k])),
+        ],
+        &["selected"],
+        false,
+    );
+    read_words(&results["selected"])
+}
+pub fn runs(
+    device: Option<&Device>,
+    m: usize,
+    bu: usize,
+    k: usize,
+    blocks: &[i32],
+    spans: &[i32],
+    time: bool,
+) -> Vec<i32> {
+    let b = blocks.len() / m;
+    let r = spans.len() / 2 / m;
+    let nb = usize::try_from(blocks.iter().copied().max().unwrap_or(-1).max(0)).unwrap() + 1;
+    let results = evaluate::<candidate_rows::Entry>(
+        device,
+        &candidate_rows::Spec {
+            bu: bu.try_into().unwrap(),
+            k: k.try_into().unwrap(),
+            precision: Default::default(),
+        },
+        &[
+            ("M", m),
+            ("R", r),
+            ("B", b),
+            ("NB", nb),
+            ("TB", plane_rows(spans)),
+        ],
+        vec![
+            ("blocks", signed([m, b], blocks)),
+            ("spans", ranges([m, r], spans)),
+            ("pool", zeros(DType::U64, [m, b + r])),
+        ],
+        &["pool"],
+        time,
+    );
+    read_words(&results["pool"])
+}
+pub fn reads(
+    device: Option<&Device>,
+    complete: &[i32],
+    picks: &[i32],
+    words: usize,
+) -> (Vec<i32>, Vec<i32>) {
+    let m = complete.len();
+    let k = picks.len() / m;
+    let u = usize::try_from(complete.iter().chain(picks).copied().max().unwrap()).unwrap() + 1;
+    let mut args = vec![
+        ("picks", signed([m, k], picks)),
+        ("complete", unsigned([m], complete)),
+        ("units", zeros(DType::I32, [m, k + 1])),
+    ];
+    if words > 0 {
+        args.push(("bitmap", zeros(DType::U32, [m, words])))
+    }
+    let results = evaluate::<unit_reads::Entry>(
+        device,
+        &unit_reads::Spec {
+            has_bitmap: words > 0,
+            precision: Default::default(),
+        },
+        &[("M", m), ("K", k), ("B", words), ("U", u)],
+        args,
+        if words > 0 {
+            &["units", "bitmap"]
+        } else {
+            &["units"]
+        },
+        false,
+    );
+    (
+        results.get("bitmap").map(read_words).unwrap_or_default(),
+        read_words(&results["units"]),
+    )
+}
+
+pub struct Scoring<'a> {
+    pub h: usize,
+    pub n: usize,
+    pub layout: Layout,
+    pub rounding: Rounding,
+    pub activation: Element,
+    pub query: &'a [f32],
+    pub norm: Option<&'a [f32]>,
+    pub weights: Option<&'a [f32]>,
+    pub keys: &'a [f32],
+    pub components: &'a [i32],
+    pub frequencies: &'a [f32],
+    pub coordinates: &'a [i32],
+    pub spans: &'a [i32],
+    pub scale: f32,
+    pub eps: f32,
+}
+pub fn score(device: Option<&Device>, s: Scoring<'_>, time: bool) -> Vec<f32> {
+    use indexer_score::{RotaryLayout, RotaryPlacement};
+    let m = s.coordinates.len() / 4;
+    let p = s.components.len();
+    let w = s.query.len() / m / s.h;
+    let tb = s.keys.len() / w;
+    let r = s.spans.len() / 2 / m;
+    let spec = indexer_score::Spec {
+        a: s.activation,
+        layout: if s.layout.ra == 1 {
+            RotaryLayout::Adjacent
+        } else {
+            RotaryLayout::HalfSplit
+        },
+        placement: if s.layout.rt == 1 {
+            RotaryPlacement::Trailing
+        } else {
+            RotaryPlacement::Leading
+        },
+        rounding: s.rounding.block != 0,
+        has_query_norm: s.norm.is_some(),
+        has_head_weights: s.weights.is_some(),
+        precision: Default::default(),
+    };
+    let mut args = vec![
+        ("query", activation(s.activation, [m, s.h, w], s.query)),
+        ("rotary_components", unsigned([p], s.components)),
+        ("rotary_frequencies", floats([p], s.frequencies)),
+        ("rotary_amplitudes", floats([p], &vec![1.; p])),
+        ("coordinates", signed([m, 4], s.coordinates)),
+        ("keys", floats([tb, w], s.keys)),
+        ("spans", ranges([m, r], s.spans)),
+        ("scale", f32_arg(s.scale)),
+        ("eps", f32_arg(s.eps)),
+        ("block", i32_arg(s.rounding.block)),
+        ("element", i32_arg(s.rounding.element)),
+        ("rounding_scale", i32_arg(s.rounding.scale)),
+        ("amax_floor", f32_arg(s.rounding.amax_floor)),
+        ("slab_rows", u32_arg(SLAB_ROWS as u32)),
+        ("scores", zeros(DType::F32, [m, s.n])),
+    ];
+    if let Some(norm) = s.norm {
+        args.push(("query_norm", floats([w], norm)))
+    }
+    if let Some(weights) = s.weights {
+        args.push(("head_weights", activation(s.activation, [m, s.h], weights)))
+    }
+    let results = evaluate::<indexer_score::Entry>(
+        device,
+        &spec,
+        &[
+            ("M", m),
+            ("H", s.h),
+            ("P", p),
+            ("S", w - 2 * p),
+            ("TB", tb),
+            ("R", r),
+            ("N", s.n),
+        ],
+        args,
+        &["scores"],
+        time,
+    );
+    read_floats(&results["scores"])
 }

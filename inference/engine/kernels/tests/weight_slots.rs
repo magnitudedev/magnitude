@@ -1,34 +1,71 @@
-use seismic::BackendName;
-use seismic::coverage::{Toolchain, untaken};
+//! Resident representations must be interchangeable at every numeric weight
+//! port. Exercise the typed declarations before any target-specific emission.
+#[path = "common/formation.rs"]
+mod formation;
+use seismic::{BackendName, PrecisionContract};
+use seismic_lang::program::{
+    ast::{ReprBoundAst, StagedParamAst},
+    monomorphize_entry,
+};
+use seismic_lang::registry::{self, RepresentationKind};
 
-/// Planning gives a weight any representation of its backend's resident
-/// layout, so a weight slot that takes one of them takes every one; one it
-/// lacks fails only when a model needing it forms. Preprocessing decides, so
-/// this checks Vulkan on every host (glslang is linked), and CUDA and Metal
-/// where this host has their toolchains.
 #[test]
 fn weight_slots_take_every_resident_representation() {
-    let module = magnitude_kernels::module().unwrap();
-    let mut untaken_by_backend = Vec::new();
-    for backend in [BackendName::Vulkan, BackendName::Cuda, BackendName::Metal] {
-        let toolchain = match Toolchain::open(backend) {
-            Ok(toolchain) => toolchain,
-            Err(error) => {
-                assert_ne!(
-                    backend,
-                    BackendName::Vulkan,
-                    "Vulkan forms on every host: {error}"
-                );
-                continue;
+    let modules = formation::corpus().collect::<Vec<_>>();
+    for backend in [
+        BackendName::Vulkan,
+        BackendName::Cuda,
+        BackendName::Metal,
+        BackendName::Cpu,
+    ] {
+        let layout = backend.resident_layout();
+        let rows = registry::representations()
+            .iter()
+            .filter(
+                |rep| matches!(&rep.kind,RepresentationKind::PackedRows(row) if row.layout==layout),
+            )
+            .collect::<Vec<_>>();
+        assert!(!rows.is_empty(), "{backend:?} has no resident packed rows");
+        let mut exercised = 0;
+        for (_, module) in &modules {
+            for (name, entry) in module.entries() {
+                let mut bindings = formation::base(entry);
+                for parameter in &entry.decl().staged_params {
+                    let StagedParamAst::Repr {
+                        name: slot,
+                        bound: Some(ReprBoundAst::Numeric),
+                        ..
+                    } = parameter
+                    else {
+                        continue;
+                    };
+                    let original = bindings.reprs[slot];
+                    let mut refusals = Vec::new();
+                    for rep in &rows {
+                        bindings.reprs.insert(slot.clone(), rep.id);
+                        if let Err(e) = monomorphize_entry(
+                            module,
+                            name,
+                            bindings.clone(),
+                            PrecisionContract::default(),
+                        ) {
+                            refusals.push(format!("{}: {e:?}", rep.name));
+                        }
+                    }
+                    bindings.reprs.insert(slot.clone(), original);
+                    if refusals.len() < rows.len() {
+                        exercised += 1;
+                        assert!(
+                            refusals.is_empty(),
+                            "{backend:?} {name}.{slot}: {refusals:?}"
+                        );
+                    }
+                }
             }
-        };
-        for found in untaken(&module, &toolchain).unwrap() {
-            untaken_by_backend.push(format!("{}: {found}", backend.as_str()));
         }
+        assert!(
+            exercised > 0,
+            "no {backend:?} resident weight slots exercised"
+        );
     }
-    assert!(
-        untaken_by_backend.is_empty(),
-        "untaken representations:\n{}",
-        untaken_by_backend.join("\n")
-    );
 }

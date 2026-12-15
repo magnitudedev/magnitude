@@ -1,23 +1,15 @@
-// Reads of a streamed gathered table through its directory (`gathered_row`,
-// target.seismic), dense and hashed, on every backend this host opens:
-//
-// - `stored_rows` decodes the resident rows its directory names exactly as
-//   its portable body does, slots holding stored rows converted by the
-//   registry's host repack; for IQ4_NL and Q8_0 also exactly as the decode
-//   of the rows as stored does (what the slots held before they were
-//   resident); its slots in records of several rows, held in one allocation
-//   and, where the device reserves, in reserved storage (Metal's chunks);
-// - `embedding_rows` through a hashed directory reads what a direct read of
-//   the slots it names reads;
-// - a selection that names no row and a row without a slot read zeros,
-//   whatever the slots hold, and a row beside one reads its own values.
+//! Stored and embedding gathers over dense directories, hashed directories
+//! with tombstones, and direct token IDs. Compare both record placements
+//! with the registry's row decoder and independently decode IQ4_NL and Q8_0.
 
-mod common;
-mod versions_common;
+mod gathers;
+mod random;
 
-use magnitude_kernels::{embedding_rows, stored_rows};
-use seismic::{Device, Element, NativeSpecialization, Tensor};
-use versions_common::*;
+use gathers::{slot_store, Placement, Selection};
+use random::Rng;
+use seismic::{Device, Element, Tensor};
+use seismic_lang::registry::bf16_round;
+use seismic_native_tests::every_device;
 
 const IQ4: [f32; 16] = [
     -127.0, -104.0, -83.0, -65.0, -49.0, -35.0, -22.0, -10.0, 1.0, 13.0, 25.0, 38.0, 53.0, 69.0,
@@ -65,25 +57,25 @@ fn directories(rows: usize, held: &[usize], buckets: usize) -> (Vec<i32>, Vec<i3
 /// The slot a read of selection `selected` finds through the dense
 /// directory: `None` of a selection that names no row or a row without a
 /// slot, which reads zeros.
-fn found(dense: &[i32], selected: i32) -> Option<usize> {
-    usize::try_from(selected)
-        .ok()
-        .and_then(|row| usize::try_from(dense[row]).ok())
+fn found(dense: &[i32], selected: u32) -> Option<usize> {
+    dense
+        .get(selected as usize)
+        .and_then(|&slot| usize::try_from(slot).ok())
 }
 
 /// Stored IQ4_NL rows of `width` values: per 32-value block an f16 scale
 /// (finite, of either sign, some subnormal) and sixteen bytes of nibbles.
-fn stored(random: &mut Random, rows: usize, width: usize, q8: bool) -> Vec<u8> {
+fn stored(random: &mut Rng, rows: usize, width: usize, q8: bool) -> Vec<u8> {
     let mut bytes = Vec::new();
     for _ in 0..rows * width / 32 {
-        let scale = random.next() * 0.01;
+        let scale = random.symmetric() * 0.01;
         let bits = match bytes.len() % 7 {
             0 => 0x0003, // subnormal
             _ => seismic_lang::registry::f16_bits(scale),
         };
         bytes.extend_from_slice(&bits.to_le_bytes());
         for _ in 0..if q8 { 32 } else { 16 } {
-            bytes.push((random.next().to_bits() >> 8) as u8);
+            bytes.push((random.symmetric().to_bits() >> 8) as u8);
         }
     }
     bytes
@@ -110,106 +102,34 @@ fn decode(stored: &[u8], row: usize, width: usize, q8: bool) -> Vec<f32> {
         .collect()
 }
 
-/// Whether a native decode `actual` is the portable decode `expected`: the
-/// same bits, or both zero (the shared decoders form a biased code's value
-/// as one fused `d * code - offset * d`, whose exact cancellation is +0
-/// where the registry's reference keeps the sign of `d * 0`), or both NaN
-/// (random scale fields include NaNs, whose payloads no conversion or
-/// decode keeps).
+fn same_bits(actual: &[f32], expected: &[f32]) -> bool {
+    actual.len() == expected.len()
+        && actual
+            .iter()
+            .zip(expected)
+            .all(|(a, e)| a.to_bits() == e.to_bits())
+}
+
+fn embedding_table(device: &Device, rows: usize, width: usize, values: &[f32]) -> Tensor {
+    let bytes = values
+        .iter()
+        .flat_map(|&value| ((bf16_round(value).to_bits() >> 16) as u16).to_le_bytes())
+        .collect::<Vec<_>>();
+    Tensor::from_host(
+        &seismic::Charges::tally(device),
+        Element::bf16(),
+        &[rows as u64, width as u64],
+        &bytes,
+    )
+    .unwrap()
+}
+
+/// A biased code's exact cancellation may change a zero's sign. NaN
+/// payloads in randomly generated scales are not preserved by repacking.
 fn same_value(actual: f32, expected: f32) -> bool {
     actual.to_bits() == expected.to_bits()
         || (actual == 0.0 && expected == 0.0)
         || (actual.is_nan() && expected.is_nan())
-}
-
-/// `embedding_rows` over a bf16 table at its declared defaults, width D
-/// static where the backend declares it (the CPU declares no static width).
-fn embedding_rows_at(device: &Device, width: usize) -> seismic::NativeKernel<embedding_rows::Entry> {
-    let entry = embedding_rows::native_entry_with(embedding_rows::Elements {
-        EW: Element::bf16(),
-        A: Element::bf16(),
-    });
-    let statics = match is_cpu(device) {
-        true => NativeSpecialization::new(),
-        false => NativeSpecialization::new().with_static("D", width as u64),
-    };
-    let spec = entry.offered(device).unwrap().unwrap().default_specialization(&statics).unwrap();
-    entry.prepare(device, &spec).unwrap()
-}
-
-fn stored_rows_native(
-    device: &Device,
-    width: u64,
-    resident: Element,
-) -> seismic::NativeKernel<stored_rows::Entry> {
-    let entry = stored_rows::native_entry_with(stored_rows::Elements {
-        E: resident,
-        A: Element::bf16(),
-    });
-    let spec = entry
-        .offered(device)
-        .unwrap()
-        .unwrap()
-        .default_specialization(&NativeSpecialization::new().with_static("W", width))
-        .unwrap();
-    entry.prepare(device, &spec).unwrap()
-}
-
-/// The portable body's rows, from its interpreter.
-fn stored_rows_portable(
-    slots: &[u8],
-    shape: [usize; 3],
-    tokens: &[i32],
-    directory: &[i32],
-    directory_shape: [usize; 2],
-    resident: &str,
-) -> Vec<f32> {
-    use seismic_lang::{
-        entry::ElementBindings,
-        failure::SourceTermination,
-        interp::{Arg, Interpreter, OutcomeValue, TensorData},
-        registry,
-        types::DType,
-    };
-    let module = crate::common::kernels();
-    let elements = ElementBindings::new()
-        .bind("E", registry::representation(resident).unwrap())
-        .bind("A", registry::dense(DType::BF16));
-    let logical = module
-        .entry(module.entry_named("stored_rows").unwrap(), &elements)
-        .unwrap();
-    let mut interpreter = Interpreter::new(&logical);
-    let ints = |shape: Vec<usize>, values: &[i32]| {
-        TensorData::dense(
-            DType::I32,
-            shape,
-            values.iter().map(|value| f64::from(*value)).collect(),
-        )
-    };
-    let arguments = [
-        TensorData::encoded(
-            registry::representation(resident).unwrap(),
-            shape.to_vec(),
-            slots.to_vec(),
-        )
-        .unwrap(),
-        ints(vec![tokens.len() / 2, 2], tokens),
-        ints(directory_shape.to_vec(), directory),
-    ]
-    .into_iter()
-    .map(|tensor| Arg::Tensor(interpreter.add_tensor(tensor)))
-    .collect::<Vec<_>>();
-    let outcome = interpreter.run_bounded(&arguments, u64::MAX).unwrap();
-    if let SourceTermination::Failed(failure) = outcome.termination() {
-        panic!("portable stored_rows failed: {failure}");
-    }
-    let values = match outcome.results().next().unwrap().value() {
-        OutcomeValue::Tensor(reader) => (0..reader.element_count())
-            .map(|index| reader.read(index).unwrap() as f32)
-            .collect(),
-        _ => panic!("the result is a tensor"),
-    };
-    values
 }
 
 #[test]
@@ -233,15 +153,17 @@ fn stored_rows_match(source: &str, resident: &str, as_stored: Option<bool>) {
     let (rows, slots, width, buckets) = (300usize, 24usize, 160usize, 64usize);
     // The slots as 3 records of 8.
     let (records, per) = (3usize, 8usize);
-    let mut random = Random(41);
-    let (source_element, resident_element) =
-        (Element::named(source).unwrap(), Element::named(resident).unwrap());
+    let mut random = Rng(41);
+    let (source_element, resident_element) = (
+        Element::named(source).unwrap(),
+        Element::named(resident).unwrap(),
+    );
     let stored_slots = match as_stored {
         Some(q8) => stored(&mut random, slots, width, q8),
         None => (0..source_element
             .canonical_byte_len(&[slots as u64, width as u64])
             .unwrap())
-            .map(|_| (random.next().to_bits() >> 8) as u8)
+            .map(|_| (random.symmetric().to_bits() >> 8) as u8)
             .collect(),
     };
     let stored_slots = resident_element
@@ -250,131 +172,96 @@ fn stored_rows_match(source: &str, resident: &str, as_stored: Option<bool>) {
     let resident_slots = resident_element
         .repack_host(source_element, &[slots as u64, width as u64], &stored_slots)
         .unwrap();
-    // The portable body is the reference of an encoding not read as stored
-    // before.
-    let decode = |slot: usize| match as_stored {
-        Some(q8) => decode(&stored_slots, slot, width, q8),
-        None => {
-            let shape = [1, 1, width];
-            let row = resident_slots.len() / slots;
-            stored_rows_portable(
-                &resident_slots[slot * row..(slot + 1) * row],
-                shape,
-                &[0, 0],
-                &[],
-                [0, 1],
-                resident,
-            )
+    let extents = [records as u64, per as u64, width as u64];
+    let reference = resident_element
+        .decode_host(&extents, &resident_slots)
+        .unwrap()
+        .into_iter()
+        .map(|v| bf16_round(v as f32))
+        .collect::<Vec<_>>();
+    if let Some(q8) = as_stored {
+        // A layout conversion must preserve all bits of these source rows.
+        for (slot, row) in reference.chunks_exact(width).enumerate() {
+            assert!(
+                same_bits(row, &decode(&stored_slots, slot, width, q8)),
+                "{source} slot {slot}"
+            );
         }
-    };
+    }
     let held = (0..slots)
         .map(|slot| (slot * 37 + 5) % rows)
         .collect::<Vec<_>>();
     let (dense, hashed) = directories(rows, &held, buckets);
-    // Held rows, rows no slot holds, a failed selection.
     let selections = (0..20)
-        .flat_map(|index| {
-            let row = match index % 5 {
-                4 => -1,
-                3 => ((index * 11 + 1) % rows) as i32,
-                _ => held[(index * 7) % slots] as i32,
-            };
-            [row, (index % 2) as i32]
+        .map(|index| match index % 5 {
+            4 => u32::MAX,
+            3 => ((index * 11 + 1) % rows) as u32,
+            _ => held[(index * 7) % slots] as u32,
         })
         .collect::<Vec<_>>();
-    // A selection that names no row, and a row without a slot, read zeros.
-    let read_slot = |slot: Option<usize>| match slot {
-        Some(slot) => decode(slot),
-        None => vec![0.0; width],
-    };
-    let expected = selections
-        .chunks_exact(2)
-        .flat_map(|pair| read_slot(found(&dense, pair[0])))
+    let direct = selections
+        .iter()
+        .map(|&row| {
+            if row == u32::MAX {
+                row
+            } else {
+                row.min(slots as u32 - 1)
+            }
+        })
         .collect::<Vec<_>>();
     let forms = [
-        (dense.clone(), [rows, 1]),
-        (hashed.clone(), [buckets, 2]),
-        // The empty directory: the selections are slots themselves.
-        (Vec::new(), [0, 1]),
-    ];
-    for (directory, shape) in &forms {
-        let selections = match shape[0] {
-            0 => selections
-                .chunks_exact(2)
-                .flat_map(|pair| [pair[0].min(slots as i32 - 1), pair[1]])
-                .collect::<Vec<_>>(),
-            _ => selections.clone(),
-        };
-        let expected = match shape[0] {
-            0 => selections
-                .chunks_exact(2)
-                .flat_map(|pair| read_slot(usize::try_from(pair[0]).ok()))
-                .collect::<Vec<_>>(),
-            _ => expected.clone(),
-        };
-        let portable = stored_rows_portable(
-            &resident_slots,
-            [records, per, width],
+        (
             &selections,
-            directory,
-            *shape,
-            resident,
-        );
-        assert!(
-            same_bits(&portable, &expected),
-            "{source} portable, directory {shape:?}"
-        );
-        let extents = [records as u64, per as u64, width as u64];
-        let record_bytes = resident_slots.len() / records;
-        // The slots in one allocation, and in a store of one slab a record
-        // that the host writes record by record.
-        let placements = devices().into_iter().flat_map(|device| {
-            let charges = seismic::Charges::tally(&device);
-            let whole = Tensor::from_host(&charges, resident_element, &extents, &resident_slots).unwrap();
-            let regions = [seismic::SlabRegion { element: resident_element, row_shape: vec![per as u64, width as u64] }];
-            let records_store = crate::common::slab_tensor(&device, 1, records as u64, &regions);
-            for (record, bytes) in resident_slots.chunks_exact(record_bytes).enumerate() {
-                let slab = records_store.add_slab(seismic::SlabFill::Unwritten).unwrap();
-                assert_eq!(slab, record);
-                records_store.slab_region(slab, 0).unwrap().unwrap().write_from_host(bytes).unwrap();
-            }
-            let recorded = records_store.logical_region(0).unwrap();
-            // The tensor views the store's granules: the store lives beside it.
-            [(device.clone(), whole, None), (device, recorded, Some(records_store))]
-        });
-        for (device, slots_tensor, _records_store) in placements {
-            let charges = seismic::Charges::tally(&device);
-            let result = stored_rows_native(&device, width as u64, resident_element)
-                .call(&charges, stored_rows::Args {
-                    slots: &slots_tensor,
-                    tokens: &ints(&device, &[selections.len() as u64 / 2, 2], &selections),
-                    directory: &ints(&device, &[shape[0] as u64, shape[1] as u64], directory),
-                })
-                .unwrap()
-                .value;
-            let actual = read(&result);
-            // Rows read as stored before decode to their former bits. The
-            // others decode to the portable values (`same_value`).
-            let decoded = match as_stored {
-                Some(_) => same_bits(&actual, &expected),
-                None => {
-                    actual.len() == expected.len()
-                        && actual.iter().zip(&expected).all(|(a, e)| same_value(*a, *e))
+            rows,
+            Some((dense.as_slice(), [rows as u64, 1])),
+        ),
+        (
+            &selections,
+            rows,
+            Some((hashed.as_slice(), [buckets as u64, 2])),
+        ),
+        (&direct, slots, None),
+    ];
+    for device in every_device() {
+        for placement in [Placement::Whole, Placement::Banked] {
+            let store = slot_store(
+                &device,
+                resident_element,
+                extents,
+                &resident_slots,
+                placement,
+            );
+            for (tokens, bound, directory) in forms {
+                let mut expected = vec![0.0; tokens.len() * width];
+                for (&id, out) in tokens.iter().zip(expected.chunks_exact_mut(width)) {
+                    let slot = match directory {
+                        Some(_) => found(&dense, id),
+                        None => (id != u32::MAX).then_some(id as usize),
+                    };
+                    if let Some(slot) = slot {
+                        out.copy_from_slice(&reference[slot * width..(slot + 1) * width]);
+                    }
                 }
-            };
-            assert!(
-                decoded,
-                "{source} {:?} directory {shape:?}: {:?}",
-                device.backend(),
-                actual
+                let query = Selection::new(&device, tokens, bound as u64, directory);
+                let actual = query.stored(&store);
+                let same = |a: f32, e: f32| match as_stored {
+                    Some(_) => a.to_bits() == e.to_bits(),
+                    None => same_value(a, e),
+                };
+                assert_eq!(actual.len(), expected.len());
+                if let Some((index, (got, want))) = actual
                     .iter()
                     .zip(&expected)
                     .enumerate()
-                    .find(|(_, (a, e))| match as_stored {
-                        Some(_) => a.to_bits() != e.to_bits(),
-                        None => !same_value(**a, **e),
-                    })
-            );
+                    .find(|(_, (a, e))| !same(**a, **e))
+                {
+                    panic!(
+                        "{source} {:?} directory {:?} value {index}: {got} vs {want}",
+                        device.backend(),
+                        directory.map(|d| d.1)
+                    );
+                }
+            }
         }
     }
 }
@@ -382,62 +269,44 @@ fn stored_rows_match(source: &str, resident: &str, as_stored: Option<bool>) {
 #[test]
 fn embedding_rows_through_a_hashed_directory_read_the_slots_it_names() {
     let (rows, slots, width, buckets) = (500usize, 40usize, 64usize, 128usize);
-    let mut random = Random(7);
+    let mut random = Rng(7);
     let table = (0..slots * width)
-        .map(|_| random.next())
+        .map(|_| random.symmetric())
         .collect::<Vec<_>>();
     let held = (0..slots)
         .map(|slot| (slot * 97 + 3) % rows)
         .collect::<Vec<_>>();
     let (dense, hashed) = directories(rows, &held, buckets);
     let selections = (0..33)
-        .flat_map(|index| {
-            let row = match index % 4 {
-                3 => ((index * 13) % rows) as i32,
-                2 if index % 8 == 2 => -1,
-                _ => held[(index * 5) % slots] as i32,
-            };
-            [row, 0]
+        .map(|index| match index % 4 {
+            3 => ((index * 13) % rows) as u32,
+            2 if index % 8 == 2 => u32::MAX,
+            _ => held[(index * 5) % slots] as u32,
         })
         .collect::<Vec<_>>();
     let direct = selections
-        .chunks_exact(2)
-        .flat_map(|pair| [found(&dense, pair[0]).map_or(-1, |slot| slot as i32), pair[1]])
+        .iter()
+        .map(|&row| found(&dense, row).map_or(u32::MAX, |slot| slot as u32))
         .collect::<Vec<_>>();
-    for device in devices() {
-        let charges = seismic::Charges::tally(&device);
-        let kernel = embedding_rows_at(&device, width);
-        let table = tensor(
-            &device,
-            Element::bf16(),
-            &[slots as u64, width as u64],
-            &table,
-        );
-        let read_through = |selections: &[i32], directory: &[i32], shape: [u64; 2]| {
-            let result = kernel
-                .call(&charges, embedding_rows::Args {
-                    table: &table,
-                    tokens: &ints(&device, &[selections.len() as u64 / 2, 2], selections),
-                    directory: &ints(&device, &shape, directory),
-                    scale: 1.0,
-                    normalize: 0,
-                    epsilon: 0.0,
-                })
-                .unwrap();
-            read(&result.r0)
-        };
-        let expected = read_through(&direct, &[], [0, 1]);
+    for device in every_device() {
+        let table = embedding_table(&device, slots, width, &table);
+        let expected =
+            Selection::new(&device, &direct, slots as u64, None).embedding(&table, false, 0.0);
         for (directory, shape) in [(&dense, [rows as u64, 1]), (&hashed, [buckets as u64, 2])] {
-            assert!(
-                same_bits(&read_through(&selections, directory, shape), &expected),
-                "{:?} directory {shape:?}",
-                device.backend()
-            );
+            let query = Selection::new(&device, &selections, rows as u64, Some((directory, shape)));
+            let read = query.embedding(&table, false, 0.0);
+            for (actual, expected) in read.iter().zip(&expected) {
+                assert!(
+                    same_bits(actual, expected),
+                    "{:?} directory {shape:?}",
+                    device.backend()
+                );
+            }
         }
     }
 }
 
-/// A selection that names no row (-1: a failed selection, a launch row
+/// A selection that names no row (a failed selection, a launch row
 /// outside every batch slot) and a row without a slot read zeros on every
 /// backend, normalized or not, through a dense, a hashed or the empty
 /// directory, while the slots hold other rows' values; the held row beside
@@ -446,9 +315,9 @@ fn embedding_rows_through_a_hashed_directory_read_the_slots_it_names() {
 #[test]
 fn a_row_that_names_no_table_row_reads_zeros() {
     let (rows, slots, width, buckets) = (64usize, 8usize, 64usize, 16usize);
-    let mut random = Random(3);
+    let mut random = Rng(3);
     let values = (0..slots * width)
-        .map(|_| random.next() + 2.0)
+        .map(|_| random.symmetric() + 2.0)
         .collect::<Vec<_>>();
     let stored_slots = stored(&mut random, slots, width, true);
     // The slots hold the rows resident, as a stored table converts them.
@@ -460,74 +329,56 @@ fn a_row_that_names_no_table_row_reads_zeros() {
         .repack_host(
             source,
             &[slots as u64, width as u64],
-            &resident.repack_source(source, &[slots as u64, width as u64], stored_slots.clone()).unwrap(),
+            &resident
+                .repack_source(source, &[slots as u64, width as u64], stored_slots.clone())
+                .unwrap(),
         )
         .unwrap();
     // Rows 0 and 2 have no slot; the fourth selection's row has slot 3.
     let held = (0..slots).map(|slot| slot * 5 + 1).collect::<Vec<_>>();
     let (dense, hashed) = directories(rows, &held, buckets);
-    let selections = [0, 0, 2, 0, -1, 1, held[3] as i32, 0];
+    let selections = [0, 2, u32::MAX, held[3] as u32];
     let unslotted = 3 * width;
-    let forms = [
-        (dense, [rows as u64, 1]),
-        (hashed, [buckets as u64, 2]),
-    ];
-    for device in devices() {
-        let charges = seismic::Charges::tally(&device);
-        let embedding = embedding_rows_at(&device, width);
-        let table = tensor(&device, Element::bf16(), &[slots as u64, width as u64], &values);
-        // The slots as one record of every slot (`stored_rows`' [C, P, W]).
-        let slots_tensor = Tensor::from_host(
-            &charges,
+    let forms = [(dense, [rows as u64, 1]), (hashed, [buckets as u64, 2])];
+    for device in every_device() {
+        let table = embedding_table(&device, slots, width, &values);
+        let store = slot_store(
+            &device,
             resident,
-            &[1, slots as u64, width as u64],
+            [1, slots as u64, width as u64],
             &resident_slots,
-        )
-        .unwrap();
+            Placement::Whole,
+        );
         let backend = device.backend();
-        let embed = |tokens: &[i32], directory: &[i32], shape: [u64; 2], normalize: i32| {
-            let result = embedding
-                .call(&charges, embedding_rows::Args {
-                    table: &table,
-                    tokens: &ints(&device, &[tokens.len() as u64 / 2, 2], tokens),
-                    directory: &ints(&device, &shape, directory),
-                    scale: 1.0,
-                    normalize,
-                    epsilon: 1e-6,
-                })
-                .unwrap();
-            [read(&result.r0), read(&result.r1)]
-        };
-        for normalize in [0, 1] {
-            // The held row as a table held whole reads it, and a selection
-            // of no row through the empty directory.
-            let [own, _] = embed(&[3, 0], &[], [0, 1], normalize);
-            let [whole, _] = embed(&[-1, 1], &[], [0, 1], normalize);
-            assert!(whole.iter().all(|value| value.to_bits() == 0), "{backend:?} whole");
+        let direct = Selection::new(&device, &[3], slots as u64, None);
+        let absent = Selection::new(&device, &[u32::MAX], slots as u64, None);
+        for normalize in [false, true] {
+            let own = direct.embedding(&table, normalize, 1e-6);
+            for whole in absent.embedding(&table, normalize, 1e-6) {
+                assert!(
+                    whole.iter().all(|value| value.to_bits() == 0),
+                    "{backend:?} whole"
+                );
+            }
             for (directory, shape) in &forms {
-                for output in embed(&selections, directory, *shape, normalize) {
+                let query =
+                    Selection::new(&device, &selections, rows as u64, Some((directory, *shape)));
+                for (output, own) in query.embedding(&table, normalize, 1e-6).iter().zip(&own) {
                     assert!(
                         output[..unslotted].iter().all(|value| value.to_bits() == 0),
                         "{backend:?} embedding_rows {shape:?} normalize {normalize}"
                     );
                     assert!(
-                        same_bits(&output[unslotted..], &own),
+                        same_bits(&output[unslotted..], own),
                         "{backend:?} embedding_rows {shape:?} normalize {normalize}: beside"
                     );
                 }
             }
         }
         for (directory, shape) in &forms {
-            let stored = read(
-                &stored_rows_native(&device, width as u64, resident)
-                    .call(&charges, stored_rows::Args {
-                        slots: &slots_tensor,
-                        tokens: &ints(&device, &[4, 2], &selections),
-                        directory: &ints(&device, shape, directory),
-                    })
-                    .unwrap()
-                    .value,
-            );
+            let query =
+                Selection::new(&device, &selections, rows as u64, Some((directory, *shape)));
+            let stored = query.stored(&store);
             assert!(
                 stored[..unslotted].iter().all(|value| value.to_bits() == 0),
                 "{backend:?} stored_rows {shape:?}"

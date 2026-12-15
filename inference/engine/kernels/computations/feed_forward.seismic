@@ -1,0 +1,145 @@
+// Packed feed-forward stages: paired gated expansion (`dense_expand`),
+// down projection with residual scatter (`dense_output`), and up-only expansion (`dense_up`).
+
+enum GluActivation { Silu, Gelu, Relu }
+enum UnaryActivation { Silu, Gelu, ReluSq }
+
+fn dense_expand<
+    dim M, dim O, dim H, dim F,
+    dim GATE_RUNS, dim UP_RUNS,
+    const ACT: GluActivation, const GLU_LIMIT: Option<f32>,
+    const GATE_CAP: Option<f32>, const UP_CAP: Option<f32>,
+    A: Float, NW: Float, GW: Numeric, UW: Numeric,
+>(
+    residual:    &[M, H] f32,
+    norm:        Option<&[H] NW>,
+    gate_weight: &[F, H] GW,
+    up_weight:   &[F, H] UW,
+    out_rows:    &[O] Index<M>,
+    gate_scale:  Option<&[1] f32>,
+    up_scale:    Option<&[1] f32>,
+    gate_bound:  witness Option<&[GATE_RUNS] f32>,
+    up_bound:    witness Option<&[UP_RUNS] f32>,
+    eps:         f32,
+    out:         &mut [O, F] A,
+) where packing_bound_of(gate_bound, gate_weight),
+        packing_bound_of(up_bound, up_weight),
+        H % 32 == 0,
+        GATE_CAP.is_some() == UP_CAP.is_some(),
+        GATE_CAP.is_none() || (ACT == GluActivation::Silu && GLU_LIMIT.is_none()),
+        GLU_LIMIT.is_none() || (GLU_LIMIT.unwrap() > 0.0 && GLU_LIMIT.unwrap() < inf),
+        GATE_CAP.is_none() || (GATE_CAP.unwrap() > 0.0 && GATE_CAP.unwrap() < inf),
+        UP_CAP.is_none() || (UP_CAP.unwrap() > 0.0 && UP_CAP.unwrap() < inf) {
+    let x: [O, H] A = par for (row, col) in (0..O, 0..H) {
+        let r = residual[out_rows[row], col];
+        if let Some(n) = norm {
+            let sq: f32 = reduce(Sum) for k in 0..H {
+                let v = residual[out_rows[row], k];
+                v * v
+            };
+            A(r * rsqrt(sq / f32(H) + eps) * f32(n[col]))
+        } else {
+            A(r)
+        }
+    };
+
+    let gate: [O, F] f32 = linear_values<A, GW>(x, gate_weight, gate_scale);
+    let up_values: [O, F] f32 = linear_values<A, UW>(x, up_weight, up_scale);
+    par for (row, col) in (0..O, 0..F) {
+        let g = f32(A(gate[row, col]));
+        let u = f32(A(up_values[row, col]));
+
+        let act = if let Some(cap) = GATE_CAP {
+            cap * tanh(g / cap) * sigmoid(g)
+        } else {
+            let gc = if let Some(lim) = GLU_LIMIT { min(g, lim) } else { g };
+            match ACT {
+                GluActivation::Silu => gc / (1.0 + exp(-gc)),
+                GluActivation::Gelu => gelu(gc),
+                GluActivation::Relu => max(gc, 0.0),
+            }
+        };
+        let up = if let Some(cap) = UP_CAP {
+            cap * tanh(u / cap)
+        } else {
+            if let Some(lim) = GLU_LIMIT { clamp(u, -lim, lim) } else { u }
+        };
+        out[row, col] = A(act * up);
+    }
+}
+
+fn dense_output<
+    dim M, dim O, dim H, dim SN, dim IN, dim F,
+    dim DOWN_RUNS,
+    A: Float, DW: Numeric,
+>(
+    residual:    &[M, SN, H] f32,
+    inject:      Option<&[O, IN] f32>,
+    product:     &[O, F] A,
+    down_weight: &[H, F] DW,
+    out_rows:    &[O] Index<M>,
+    down_scale:  Option<&[1] f32>,
+    down_bound:  witness Option<&[DOWN_RUNS] f32>,
+    out:         &mut [O, SN, H] f32,
+) where packing_bound_of(down_bound, down_weight),
+        SN >= 1,
+        F % 32 == 0,
+        (inject.is_none() && SN == 1) || (inject.is_some() && (IN == SN || IN == SN + SN * SN)) {
+    let projected: [O, H] f32 = linear_values<A, DW>(product, down_weight, down_scale);
+    par for (row, lane, col) in (0..O, 0..SN, 0..H) {
+        let p = f32(A(projected[row, col]));
+        if let Some(inj) = inject {
+            let base = if IN == SN {
+                residual[out_rows[row], lane, col]
+            } else {
+                reduce(Sum) for src in 0..SN {
+                    inj[row, SN + lane * SN + src] * residual[out_rows[row], src, col]
+                }
+            };
+            out[row, lane, col] = base + inj[row, lane] * p;
+        } else {
+            out[row, lane, col] = residual[out_rows[row], lane, col] + p;
+        }
+    }
+}
+
+fn dense_up<
+    dim M, dim O, dim H, dim F,
+    const ACT: UnaryActivation,
+    A: Float, NW: Float, UW: Numeric,
+>(
+    residual:  &[M, H] f32,
+    norm:      Option<&[H] NW>,
+    up_weight: &[F, H] UW,
+    out_rows:  &[O] Index<M>,
+    up_scale:  Option<&[1] f32>,
+    eps:       f32,
+    out:       &mut [O, F] A,
+) {
+    let x: [O, H] A = par for (row, col) in (0..O, 0..H) {
+        let r = residual[out_rows[row], col];
+        if let Some(n) = norm {
+            let sq: f32 = reduce(Sum) for k in 0..H {
+                let v = residual[out_rows[row], k];
+                v * v
+            };
+            A(r * rsqrt(sq / f32(H) + eps) * f32(n[col]))
+        } else {
+            A(r)
+        }
+    };
+
+    let projected: [O, F] f32 = linear_values<A, UW>(x, up_weight, up_scale);
+    par for (row, col) in (0..O, 0..F) {
+        let u = f32(A(projected[row, col]));
+        let act = match ACT {
+            UnaryActivation::Silu   => u / (1.0 + exp(-u)),
+            UnaryActivation::Gelu   => gelu(u),
+            UnaryActivation::ReluSq => {
+                let r = max(u, 0.0);
+                r * r
+            }
+        };
+        out[row, col] = A(act);
+    }
+}

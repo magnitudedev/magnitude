@@ -1,226 +1,126 @@
-//! The CUDA `attention_decode` / `attention_prefill` in Qwen's form against
-//! the same cases, host model and portable-body pin as the Metal tests
-//! (included verbatim; their Metal tests skip without a Metal device).
+//! CUDA dense attention against independent host equations. General and
+//! row-specialized execution start from fresh history and must produce
+//! identical BF16 output and history bytes under exact precision.
+#![allow(dead_code)]
+mod common;
+#[path = "common/evaluate.rs"]
+mod evaluate;
+#[path = "attention_common/run.rs"]
+mod run;
 
-include!("attention.rs");
+use seismic::{kernel::RowRegime, BackendName, Device};
 
-/// The CUDA device, where the host has one or the runner requests CUDA
-/// ([`seismic_native_tests::devices`]).
+include!("attention_common/fixtures.rs");
+include!("attention_common/dense.rs");
+
 fn cuda() -> Option<Device> {
-    seismic_native_tests::devices(&[BackendName::Cuda]).into_iter().next()
+    seismic_native_tests::devices(&[BackendName::Cuda])
+        .into_iter()
+        .next()
 }
 
-fn cuda_decode(
-    device: &Device,
-    geometry: Geometry,
-    (parts, warps, slices): (u64, u64, u64),
-) -> seismic::NativeKernel<attention_decode::Entry> {
-    declared::prepared(
-        device,
-        &attention_decode::native_entry_with(attention_decode::Elements { A: Element::bf16() }),
-        &dense_statics(qwen_form(statics(geometry), geometry))
-            .with_static("SK", 0)
-            .with_param("PARTS", parts)
-            .with_param("WARPS", warps)
-            .with_param("SLICES", slices)
-            .with_param("MATRIX", 0)
-            .with_param("STAGES", 2)
-            .with_param("COLUMNS", 1)
-            .with_param("QREG", 0),
-    )
-    .unwrap()
+fn compare(device: &Device, label: &str, case: &Case, slab: usize, portable: bool) {
+    let expected = case.expected();
+    let input = case.input(slab);
+    if portable {
+        check_portable(
+            &format!("{label} interpreter"),
+            case,
+            input.portable(),
+            &expected,
+        );
+    }
+    let regime = input.regime();
+    assert_ne!(
+        regime,
+        RowRegime::General,
+        "{label} requires a row specialization"
+    );
+    let reference = input.dense(device, regime, false, false);
+    check(label, case, reference.dense(), &expected);
+    let run = |mode, reused| {
+        let observed = input.dense(device, mode, false, reused);
+        assert!(
+            reference == observed,
+            "{label}: {regime:?} and {mode:?} (reused={reused}) differ"
+        );
+    };
+    run(RowRegime::General, false);
+    if case.history_rows.div_ceil(slab) >= 3 {
+        // Repeat both plans after freeing and recycling an interior slab.
+        run(regime, true);
+        run(RowRegime::General, true);
+    }
 }
-
-fn cuda_prefill(
-    device: &Device,
-    geometry: Geometry,
-    (warps, split_groups): (u64, u64),
-) -> seismic::NativeKernel<attention_prefill::Entry> {
-    declared::prepared(
-        device,
-        &attention_prefill::native_entry_with(attention_prefill::Elements { A: Element::bf16() }),
-        &visible_prefill(device, dense_statics(qwen_form(statics(geometry), geometry)))
-            .with_static("SK", 0)
-            .with_param("WARPS", warps)
-            .with_param("SPLIT_GROUPS", split_groups)
-            .with_param("STAGES", 2)
-            .with_param("COLUMNS", 1)
-            .with_param("QREG", 0),
-    )
-    .unwrap()
-}
-
-/// (PARTS, WARPS, SLICES); every tested group divides by 2.
-const DECODE_CONFIGS: [(u64, u64, u64); 4] = [(12, 4, 1), (24, 8, 2), (48, 4, 1), (12, 8, 1)];
-/// (WARPS, SPLIT_GROUPS).
-const PREFILL_CONFIGS: [(u64, u64); 3] = [(4, 1), (2, 1), (4, 256)];
 
 #[test]
 fn cuda_decode_matches_portable_body() {
     let Some(device) = cuda() else { return };
-    let case = Case::new(SMALL, 64, 2, &decode_rows(5), 11);
-    check_host_model_against_portable_body("attention_decode", &case);
-    let expected = case.expected();
-    for config in DECODE_CONFIGS {
-        let kernel = cuda_decode(&device, SMALL, config);
-        let mut bound = Bound::new(&device, &case);
-        let gated = run_decode(&kernel, &mut bound, &case);
-        check(
-            &format!("cuda small decode {config:?}"),
-            &case,
-            &gated,
-            &bound,
-            &expected,
-        );
+    // A single row selects Decode. The speculative batch selects Verify.
+    let rows = decode_rows(5);
+    for (label, batch) in [
+        ("cuda single decode", &rows[..1]),
+        ("cuda speculative decode", &rows[..]),
+    ] {
+        let case = Case::new(SMALL, 64, 2, batch, 11);
+        compare(&device, label, &case, case.history_rows, true);
     }
 }
 
-/// Visible spans crossing slab edges (one span over several slabs) at every
-/// decode configuration.
 #[test]
 fn cuda_decode_reads_spans_crossing_history_slabs() {
     let Some(device) = cuda() else { return };
-    let rows = [
-        Row {
-            spans: vec![(0, 200)],
-            fresh: (0, 1),
-            destination: 200,
-            position: 200,
-        },
-        Row {
-            spans: vec![(7, 150), (170, 199)],
-            fresh: (1, 2),
-            destination: 201,
-            position: 199,
-        },
-    ];
-    let case = Case::new(SMALL, 224, 2, &rows, 43);
-    let expected = case.expected();
-    for config in DECODE_CONFIGS {
-        let kernel = cuda_decode(&device, SMALL, config);
-        // A reused middle slab puts consecutive slabs at unrelated addresses.
-        for reused in [false, true] {
-            let mut bound = Bound::new_with_options(&device, &case, 32, reused, Element::bf16());
-            let gated = run_decode(&kernel, &mut bound, &case);
-            check(
-                &format!("cuda crossing-span decode {config:?} reused={reused}"),
-                &case,
-                &gated,
-                &bound,
-                &expected,
-            );
-        }
-    }
+    compare(&device, "cuda crossing spans", &crossing_spans(), 32, false);
 }
 
 #[test]
 fn cuda_prefill_matches_portable_body() {
     let Some(device) = cuda() else { return };
     let case = Case::new(SMALL, 128, 2, &prefill_rows(20, 23), 23);
-    check_host_model_against_portable_body("attention_prefill", &case);
-    let expected = case.expected();
-    for config in PREFILL_CONFIGS {
-        let kernel = cuda_prefill(&device, SMALL, config);
-        let mut bound = Bound::new(&device, &case);
-        let gated = run_prefill(&kernel, &mut bound, &case);
-        check(
-            &format!("cuda small prefill {config:?}"),
-            &case,
-            &gated,
-            &bound,
-            &expected,
-        );
-    }
+    compare(
+        &device,
+        "cuda small prefill",
+        &case,
+        case.history_rows,
+        true,
+    );
 }
 
-#[test]
-fn cuda_qwen_geometry_decode_and_prefill_match_host_model() {
+fn grouped(geometry: Geometry, contexts: &[usize], batches: &[(usize, i32)]) {
     let Some(device) = cuda() else { return };
-    for context in [256, 4096, 16384] {
-        let case = Case::new(QWEN, context + 128, 2, &decode_rows(context as i32 - 40), 5);
-        let expected = case.expected();
-        for config in DECODE_CONFIGS {
-            let kernel = cuda_decode(&device, QWEN, config);
-            let mut bound = Bound::new(&device, &case);
-            let gated = run_decode(&kernel, &mut bound, &case);
-            check(
-                &format!("cuda decode context {context} {config:?}"),
-                &case,
-                &gated,
-                &bound,
-                &expected,
-            );
-        }
-    }
-    for (rows, history) in [(40, 300), (128, 1000)] {
+    for &context in contexts {
         let case = Case::new(
-            QWEN,
-            history as usize + 256,
-            2,
-            &prefill_rows(rows, history),
-            7,
-        );
-        let expected = case.expected();
-        for config in PREFILL_CONFIGS {
-            let kernel = cuda_prefill(&device, QWEN, config);
-            let mut bound = Bound::new(&device, &case);
-            let gated = run_prefill(&kernel, &mut bound, &case);
-            check(
-                &format!("cuda prefill {rows} rows {config:?}"),
-                &case,
-                &gated,
-                &bound,
-                &expected,
-            );
-        }
-    }
-}
-
-#[test]
-fn cuda_eight_query_group_decode_and_prefill_match_host_model() {
-    let Some(device) = cuda() else { return };
-    for context in [256, 4096] {
-        let case = Case::new(
-            QWEN35B,
+            geometry,
             context + 128,
             2,
             &decode_rows(context as i32 - 40),
             5,
         );
-        let expected = case.expected();
-        for config in DECODE_CONFIGS {
-            let kernel = cuda_decode(&device, QWEN35B, config);
-            let mut bound = Bound::new(&device, &case);
-            let gated = run_decode(&kernel, &mut bound, &case);
-            check(
-                &format!("cuda group-8 decode context {context} {config:?}"),
-                &case,
-                &gated,
-                &bound,
-                &expected,
-            );
-        }
+        let label = format!("cuda group-{} decode context {context}", geometry.g);
+        compare(&device, &label, &case, case.history_rows, false);
     }
-    for (rows, history) in [(40, 300), (128, 1000), (64, 4096)] {
+    for &(rows, history) in batches {
         let case = Case::new(
-            QWEN35B,
+            geometry,
             history as usize + 256,
             2,
             &prefill_rows(rows, history),
             7,
         );
-        let expected = case.expected();
-        for config in PREFILL_CONFIGS {
-            let kernel = cuda_prefill(&device, QWEN35B, config);
-            let mut bound = Bound::new(&device, &case);
-            let gated = run_prefill(&kernel, &mut bound, &case);
-            check(
-                &format!("cuda group-8 prefill {rows} rows {config:?}"),
-                &case,
-                &gated,
-                &bound,
-                &expected,
-            );
-        }
+        let label = format!(
+            "cuda group-{} prefill {rows} rows history {history}",
+            geometry.g
+        );
+        compare(&device, &label, &case, case.history_rows, false);
     }
+}
+
+#[test]
+fn cuda_qwen_geometry_decode_and_prefill_match_host_model() {
+    grouped(QWEN, &[256, 4096, 16384], &[(40, 300), (128, 1000)]);
+}
+
+#[test]
+fn cuda_eight_query_group_decode_and_prefill_match_host_model() {
+    grouped(QWEN35B, &[256, 4096], &[(40, 300), (128, 1000), (64, 4096)]);
 }

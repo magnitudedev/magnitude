@@ -3,15 +3,11 @@
 //! reference that rounds each exact quotient by search over every value of
 //! the two codes, and the registry's recipe of each representation.
 
-use seismic_lang::{
-    checked::check_source,
-    entry::ElementBindings,
-    failure::SourceTermination,
-    interp::{Arg, Interpreter, TensorData},
-    reference_math::ReferenceScalar,
-    registry,
-    types::DType,
-};
+use seismic_lang::program::{monomorphize_entry, StagedBindings};
+use seismic_lang::reference_math::ReferenceScalar;
+use seismic_lang::{precision::PrecisionContract, registry, source};
+use seismic_loop_ir::compute::{interp::eval_computation, lift::lift_monomorphized_entry};
+use seismic_loop_ir::{InterpArg, InterpTensor, RegionParam};
 
 /// Every E2M1 magnitude, by code.
 const E2M1: [f32; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
@@ -80,47 +76,40 @@ fn reference_row(row: &[f32]) -> Vec<f32> {
 
 /// `operand_rows` over `rows` with recipe `recipe`, in F32.
 fn portable(rows: &[Vec<f32>], recipe: i32) -> Vec<Vec<f32>> {
-    let module = check_source(seismic_std::sources()).unwrap();
-    let bindings = ElementBindings::new()
-        .bind("T", registry::dense(DType::F32))
-        .bind("V", registry::dense(DType::F32));
-    let logical = module
-        .entry(module.entry_named("operand_rows").unwrap(), &bindings)
-        .unwrap();
-    let mut interpreter = Interpreter::new(&logical);
+    let module = source::check_program(source::SourceSet::std_kernels()).unwrap();
+    let f32_repr = registry::representation("f32").unwrap();
+    let bindings = StagedBindings {
+        reprs: [("T".into(), f32_repr), ("V".into(), f32_repr)].into(),
+        ..Default::default()
+    };
+    let entry = monomorphize_entry(
+        &module.program,
+        "operand_rows",
+        bindings,
+        PrecisionContract::Exact,
+    )
+    .unwrap();
+    let lifted = lift_monomorphized_entry(&entry).unwrap();
     let width = rows[0].len();
-    let x = interpreter.add_tensor(TensorData::dense(
-        DType::F32,
-        vec![rows.len(), width],
-        rows.iter().flatten().map(|value| f64::from(*value)).collect(),
-    ));
-    let y = interpreter.add_tensor(TensorData::dense(
-        DType::F32,
-        vec![rows.len(), width],
-        vec![0.0; rows.len() * width],
-    ));
-    let outcome = interpreter
-        .run_bounded(
-            &[
-                Arg::Tensor(x),
-                Arg::Scalar(ReferenceScalar::I32(recipe)),
-                Arg::Tensor(y),
-            ],
-            u64::MAX,
-        )
-        .unwrap();
-    if let SourceTermination::Failed(failure) = outcome.termination() {
-        panic!("portable operand_rows failed: {failure}");
-    }
-    let output = outcome
-        .inputs()
-        .find(|input| input.ordinal() == 2)
-        .expect("y is written");
-    let reader = output.tensor();
-    (0..rows.len())
+    let shape = vec![rows.len(), width];
+    let values = rows.iter().flatten().copied().collect::<Vec<_>>();
+    let args = [
+        InterpArg::Scalar(ReferenceScalar::I32(i32::try_from(rows.len()).unwrap())),
+        InterpArg::Scalar(ReferenceScalar::I32(i32::try_from(width).unwrap())),
+        InterpArg::Tensor(InterpTensor::from_f32(shape.clone(), &values)),
+        InterpArg::Scalar(ReferenceScalar::I32(recipe)),
+        InterpArg::Tensor(InterpTensor::zeros(f32_repr, shape)),
+    ];
+    let RegionParam::Tensor(output) = lifted.program.params.last().unwrap() else {
+        panic!("operand_rows must write its last tensor");
+    };
+    let evaluated = eval_computation(&lifted.program, &args);
+    evaluated.tensors[output]
+        .data
+        .chunks_exact(width)
         .map(|row| {
-            (0..width)
-                .map(|k| reader.read(row * width + k).unwrap() as f32)
+            row.iter()
+                .map(|x| f32::from_bits(x.bits() as u32))
                 .collect()
         })
         .collect()
@@ -153,7 +142,11 @@ fn rows() -> Vec<Vec<f32>> {
                         // nearest the tie.
                         _ if row == 6 => {
                             let tie = [0.25f32, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0, 6.0][k % 8] * 3.0;
-                            f32::from_bits(if k % 2 == 0 { tie.to_bits() + 1 } else { tie.to_bits() - 1 })
+                            f32::from_bits(if k % 2 == 0 {
+                                tie.to_bits() + 1
+                            } else {
+                                tie.to_bits() - 1
+                            })
                         }
                         _ => unit * binade,
                     }
@@ -171,7 +164,11 @@ fn assert_recipe(rows: &[Vec<f32>]) {
         let expected = reference_row(input);
         for (k, (got, want)) in output.iter().zip(&expected).enumerate() {
             assert!(
-                if want.is_nan() { got.is_nan() } else { got.to_bits() == want.to_bits() },
+                if want.is_nan() {
+                    got.is_nan()
+                } else {
+                    got.to_bits() == want.to_bits()
+                },
                 "row {row} column {k}: x {} gave {got}, the recipe {want}",
                 input[k]
             );
@@ -201,7 +198,9 @@ fn non_finite_values_make_their_row_nan() {
     rows.push(finite[2].clone());
     assert_recipe(&rows);
     let quantized = portable(&rows, 1);
-    assert!(quantized[1..rows.len() - 1].iter().all(|row| row.iter().all(|value| value.is_nan())));
+    assert!(quantized[1..rows.len() - 1]
+        .iter()
+        .all(|row| row.iter().all(|value| value.is_nan())));
 }
 
 #[test]
@@ -246,7 +245,11 @@ fn reference_fouroversix_mae_row(row: &[f32]) -> Vec<f32> {
             };
             let (q6, mae6) = eval(d6);
             let (q4, mae4) = eval(d4);
-            if mae4 < mae6 { q4 } else { q6 }
+            if mae4 < mae6 {
+                q4
+            } else {
+                q6
+            }
         })
         .collect()
 }
@@ -271,7 +274,11 @@ fn reference_mxfp8_row(row: &[f32]) -> Vec<f32> {
                 .iter()
                 .map(|&value| {
                     let m = nearest_even(&magnitudes, value.abs(), s);
-                    if value < 0.0 { -m * s } else { m * s }
+                    if value < 0.0 {
+                        -m * s
+                    } else {
+                        m * s
+                    }
                 })
                 .collect()
         })
@@ -316,15 +323,16 @@ fn nvfp4_fouroversix_mae_and_mxfp8_operand_rows_match_reference_and_cpu() {
         if recipe == 2 {
             // Verify tie keeps scale-6 (1.25 -> 1.0) and scale-4 win picks scale-4 (2.25 -> 2.25).
             assert_eq!(got_portable[tie_idx][1], 1.0, "tie must keep scale-6");
-            assert_eq!(got_portable[scale4_idx][1], 2.25, "scale-4 must win on 2.25 + 6.0");
+            assert_eq!(
+                got_portable[scale4_idx][1], 2.25,
+                "scale-4 must win on 2.25 + 6.0"
+            );
         }
         for (row_idx, (input, output)) in test_rows.iter().zip(&got_portable).enumerate() {
             let expected = reference(input);
             let mut cpu = input.clone();
             seismic::cpu::quant::nvfp4::apply_recipe(enum_recipe, &mut cpu);
-            for (k, ((got, want), cpu_val)) in
-                output.iter().zip(&expected).zip(&cpu).enumerate()
-            {
+            for (k, ((got, want), cpu_val)) in output.iter().zip(&expected).zip(&cpu).enumerate() {
                 assert!(
                     if want.is_nan() {
                         got.is_nan() && cpu_val.is_nan()
@@ -372,9 +380,15 @@ fn fouroversix_global_scale_1536_avoids_scale4_saturation() {
 
     // Peak block must reconstruct bit-for-bit exactly (proving g = 2.0 and no scale-4 saturation).
     for k in 0..15 {
-        assert_eq!(got_r2[k], 768.0, "block 0 col {k} must stay exact under g=2.0, d4=512");
+        assert_eq!(
+            got_r2[k], 768.0,
+            "block 0 col {k} must stay exact under g=2.0, d4=512"
+        );
     }
-    assert_eq!(got_r2[15], 2048.0, "block 0 peak must stay exact under g=2.0, d4=512");
+    assert_eq!(
+        got_r2[15], 2048.0,
+        "block 0 peak must stay exact under g=2.0, d4=512"
+    );
     assert_eq!(got_r2, ref_r2);
     assert_eq!(cpu_r2, ref_r2);
 
@@ -383,8 +397,14 @@ fn fouroversix_global_scale_1536_avoids_scale4_saturation() {
     let ref_r1 = reference_row(&row);
     let mut cpu_r1 = row.clone();
     seismic::cpu::quant::nvfp4::apply_recipe(registry::OperandRecipe::Nvfp4Rows, &mut cpu_r1);
-    assert_eq!(got_r1[0], 704.0, "recipe 1 must still use 2688 (g=1.0, d6=352)");
-    assert_eq!(got_r1[15], 2112.0, "recipe 1 must still use 2688 (g=1.0, d6=352)");
+    assert_eq!(
+        got_r1[0], 704.0,
+        "recipe 1 must still use 2688 (g=1.0, d6=352)"
+    );
+    assert_eq!(
+        got_r1[15], 2112.0,
+        "recipe 1 must still use 2688 (g=1.0, d6=352)"
+    );
     assert_eq!(got_r1, ref_r1);
     assert_eq!(cpu_r1, ref_r1);
 }
@@ -393,7 +413,8 @@ fn fouroversix_global_scale_1536_avoids_scale4_saturation() {
 #[test]
 fn only_nvfp4_weights_take_nvfp4_operands() {
     for info in registry::representations() {
-        let nvfp4 = info.representation == "nvfp4g16" || info.representation == "nvfp4_e2m1_block16";
+        let nvfp4 =
+            info.representation == "nvfp4g16" || info.representation == "nvfp4_e2m1_block16";
         let mxfp8 = info.representation == "mxfp8g32";
         if matches!(
             info.operands,
@@ -406,7 +427,9 @@ fn only_nvfp4_weights_take_nvfp4_operands() {
         }
         let recipes = registry::representations()
             .iter()
-            .filter(|other| other.representation == info.representation && other.layout == info.layout)
+            .filter(|other| {
+                other.representation == info.representation && other.layout == info.layout
+            })
             .map(|other| other.operands)
             .collect::<Vec<_>>();
         let expected: &[_] = if nvfp4 {
@@ -416,7 +439,10 @@ fn only_nvfp4_weights_take_nvfp4_operands() {
                 registry::OperandRecipe::Nvfp4FourOverSixMae,
             ]
         } else if mxfp8 {
-            &[registry::OperandRecipe::Rounded, registry::OperandRecipe::Mxfp8Rows]
+            &[
+                registry::OperandRecipe::Rounded,
+                registry::OperandRecipe::Mxfp8Rows,
+            ]
         } else {
             &[registry::OperandRecipe::Rounded]
         };

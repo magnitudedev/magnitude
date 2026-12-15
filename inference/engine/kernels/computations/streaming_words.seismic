@@ -1,0 +1,19 @@
+// Protocol geometry constants shared between kernels and host runtime.
+const DECODE_STAGE_SLOTS: u32 = 64u32;
+const LIST_GROUPS: u32 = 64u32;
+const LIST_ROWS: u32 = 8u32;
+const LIST_PART_BYTES: u32 = 16384u32;
+const PULSE_MS: u32 = 10u32;
+const PULSE_SPINS: u32 = 1500000u32;
+const STEP_GUESS_BITS: u32 = 2u32;
+
+// Pure helper: canonical unsigned magnitude key for routing weight hints
+// (clears sign bit so -0.0 == +0.0 and u32 order matches |weight|).
+exact fn weight_magnitude_key<dim M, dim K>(
+    weights: &[M, K] f32,
+    out:     &mut [M, K] u32,
+) {
+    par for (row, choice) in (0..M, 0..K) {
+        out[row, choice] = bitcast_u32(weights[row, choice]) & 0x7fff_ffffu32;
+    }
+}

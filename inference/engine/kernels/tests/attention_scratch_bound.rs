@@ -1,182 +1,251 @@
-//! Planning sizes every attention call's scratch over the configurations its
-//! Metal declaration admits (`NativeImplementation::scratch_bound`). Those
-//! declarations list many values per parameter, entry-wide and per launch,
-//! so a bound that walks the product of their domains takes minutes at
-//! DeepSeek V4.1's shapes; it must take a moment.
+//! Time the scratch queries issued by planning after selection. A long
+//! history and a wide head must not trigger another schedule search.
 
-use seismic_lang::bundle::decode_checked_bundle;
-use seismic_lang::entry::ElementBindings;
-use seismic_lang::registry::{self, BackendName};
-use seismic_lang::types::DType;
-use std::time::{Duration, Instant};
+#[path = "common/formation.rs"]
+mod formation;
 
-/// DeepSeek V4.1 Flash's window attention by the family's static names
-/// (`AttentionGeometry::mix_statics`): 64 query heads over one key/value
-/// head 512 wide (32 adjacent trailing rotary pairs, 448 other dims), one
-/// fresh layer, a key norm and no query or value norm, sinks, the attended
-/// row turned back, and the stored key as the value.
-const V41_MIX: [(&str, u64); 15] = [
-    ("KV", 1),
-    ("G", 64),
-    ("P", 32),
-    ("S", 448),
-    ("I", 0),
-    ("U", 0),
-    ("F", 1),
-    ("NQ", 0),
-    ("N", 1),
-    ("NV", 0),
-    ("SK", 1),
-    ("RA", 1),
-    ("RT", 1),
-    ("RO", 1),
-    ("VK", 1),
-];
-
-/// The statics `entry` is held to at DeepSeek V4.1's shapes: its
-/// projections over a 4096-wide hidden state (query rows 64 * 512, one key
-/// head and no value or gate rows of its own; the output of 64 heads 512
-/// wide), the mix entries' [`V41_MIX`]. The affine K8/V4 entries hold
-/// values of their own (`VK = 0`), which V4.1 does not, so they are held to
-/// its head geometry with projected values.
-fn v41_statics(entry: &str) -> Vec<(&'static str, u64)> {
-    match entry {
-        "attention_project" => vec![
-            ("D", 4096),
-            ("Q", 64 * 512),
-            ("GR", 0),
-            ("K", 512),
-            ("V", 0),
-            ("IQ", 0),
-            ("IK", 0),
-        ],
-        "attention_output" => vec![("D", 4096), ("Q", 64), ("W", 512)],
-        entry if entry.ends_with("_k8v4") => V41_MIX
-            .iter()
-            .map(|&(name, value)| (name, if name == "VK" { 0 } else { value }))
-            .collect(),
-        _ => V41_MIX.to_vec(),
-    }
-}
+use formation::{floor, selected_workspace};
+use magnitude_kernels::entries::{
+    attention_append as append, attention_kv as kv, attention_output as output,
+    attention_project as project,
+};
+use seismic::{BackendName, Element};
+use seismic_schedule::planning::providers::{ReduceAttentionPayload, TypedOpExecutionPayload};
+use std::time::Duration;
 
 #[test]
 fn metal_attention_scratch_bounds_at_deepseek_v41_take_a_moment() {
-    let module = decode_checked_bundle(magnitude_kernels::bundle_bytes())
-        .expect("the embedded kernel bundle decodes");
-    let mut admitted = Vec::new();
+    let target = floor(BackendName::Metal);
+    let a = Element::bf16();
+    let project = project::Spec {
+        mode: project::ProjectMode::Full,
+        a,
+        nw: a,
+        y: a,
+        iy: a,
+        qw: a,
+        gw: a,
+        kw: a,
+        vw: a,
+        iqw: a,
+        ikw: a,
+        has_input_norm: true,
+        has_query_weight: true,
+        has_gate_weight: false,
+        has_key_weight: true,
+        has_value_weight: false,
+        has_indexer_query_weight: false,
+        has_indexer_key_weight: false,
+        has_query_scale: false,
+        has_gate_scale: false,
+        has_key_scale: false,
+        has_value_scale: false,
+        has_query_bound: false,
+        has_gate_bound: false,
+        has_key_bound: false,
+        has_value_bound: false,
+        has_query_out: true,
+        has_gate_out: false,
+        has_key_out: true,
+        has_value_out: false,
+        has_indexer_query_out: false,
+        has_indexer_key_out: false,
+        precision: Default::default(),
+    };
+    let output = output::Spec {
+        a,
+        ow: a,
+        unrounded: false,
+        has_output_scale: false,
+        has_output_bound: false,
+        precision: Default::default(),
+    };
+
+    // 64 heads over a single 512-column key. Adjacent trailing rotary,
+    // key norm and sinks. The dense window also reads its value from K.
     let mut spent = Duration::ZERO;
-    for entry in module.entries() {
-        if !entry.name.starts_with("attention_") {
-            continue;
-        }
-        if module.native_implementation(entry.id, BackendName::Metal).is_none() {
-            continue;
-        }
-        let native = [DType::BF16, DType::F16, DType::F32]
-            .into_iter()
-            .find_map(|dtype| {
-                let bindings = entry
-                    .element_parameters
-                    .iter()
-                    .fold(ElementBindings::new(), |bindings, name| {
-                        bindings.bind(name, registry::dense(dtype))
-                    });
-                module.native_implementation_at(entry.id, BackendName::Metal, &bindings)
-            })
-            .unwrap_or_else(|| panic!("`{}` forms at dense elements on Metal", entry.name));
-        let fixed = v41_statics(&entry.name)
-            .into_iter()
-            .filter(|(name, _)| native.statics.iter().any(|candidate| candidate == name))
-            .collect::<Vec<_>>();
-        // Metal's decode holds no form of 64 heads 512 wide (the prefill
-        // entry attends V4.1's decode rows), so not every entry admits them.
-        let Some(statics) = native
-            .search_statics(&fixed)
-            .unwrap_or_else(|error| panic!("`{}`: {error}", entry.name))
-        else {
-            eprintln!("`{}` admits no statics at {fixed:?}", entry.name);
-            continue;
-        };
-        admitted.push(entry.name.clone());
-        // A decode row and a prefill batch, over a long history.
-        for rows in [1, 4096] {
-            let dimension = |name: &str| match name {
-                "M" => Some(rows),
-                name => statics.static_value(name).or(Some(4096)),
+    for m in [1, 4096] {
+        spent += selected_workspace::<project::Entry>(
+            &target,
+            &project,
+            "M",
+            &[
+                ("M", m),
+                ("D", 4096),
+                ("Q", 64 * 512),
+                ("GR", 0),
+                ("K", 512),
+                ("V", 0),
+                ("IQ", 0),
+                ("IK", 0),
+            ],
+            &[("query_out", &[m, 64 * 512]), ("key_out", &[m, 512])],
+        )
+        .sizing_time;
+        for affine in [false, true] {
+            // The affine counterpart has a separate projected value.
+            let (k, v) = if affine {
+                (
+                    Element::named("AffineK8").unwrap(),
+                    Element::named("AffineV4").unwrap(),
+                )
+            } else {
+                (a, a)
             };
-            let started = Instant::now();
-            let bound = native
-                .at_device(&seismic::device::BackendFloor(native.backend))
-                .scratch_bound(&dimension);
-            let elapsed = started.elapsed();
-            eprintln!("`{}` at M = {rows}: {bound:?} in {elapsed:?}", entry.name);
-            bound.unwrap_or_else(|error| panic!("`{}` at M = {rows}: {error}", entry.name));
-            spent += elapsed;
+            let mix = kv::Spec {
+                a,
+                k,
+                v,
+                rotary_layout: kv::RotaryLayout::Adjacent,
+                rotary_placement: kv::RotaryPlacement::Trailing,
+                output_rotary: true,
+                stored_key_value: !affine,
+                key_rounding: false,
+                gate_fn: kv::GateFunction::Sigmoid,
+                interleaved_gate: false,
+                has_gate: false,
+                has_fresh_k: true,
+                has_fresh_v: affine,
+                has_query_norm: false,
+                has_key_norm: true,
+                has_value_norm: false,
+                has_sinks: true,
+                has_selection: false,
+                has_selected_rows: false,
+                has_selected: false,
+                has_history_v: affine,
+                precision: Default::default(),
+            };
+            let append = append::Spec {
+                a,
+                k,
+                v,
+                rotary_layout: append::RotaryLayout::Adjacent,
+                rotary_placement: append::RotaryPlacement::Trailing,
+                stored_key_value: mix.stored_key_value,
+                key_rounding: mix.key_rounding,
+                has_fresh_v: mix.has_fresh_v,
+                has_key_norm: mix.has_key_norm,
+                has_value_norm: mix.has_value_norm,
+                has_history_v: mix.has_history_v,
+                precision: mix.precision.clone(),
+            };
+            let common = [("M", m), ("T", 4096), ("KV", 1), ("P", 32), ("S", 448)];
+            let mut dims = common.to_vec();
+            dims.extend([
+                ("G", 64),
+                ("I", 0),
+                ("U", 0),
+                ("R", 4096),
+                ("B", 0),
+                ("KS", 0),
+                ("TS", 0),
+            ]);
+            spent += selected_workspace::<kv::Entry>(
+                &target,
+                &mix,
+                "M",
+                &dims,
+                &[("out", &[m, 1, 64, 512]), ("history_k", &[4096, 1, 512])],
+            )
+            .sizing_time;
+            spent += selected_workspace::<append::Entry>(
+                &target,
+                &append,
+                "M",
+                &common,
+                &[("history_k", &[4096, 1, 512])],
+            )
+            .sizing_time;
         }
+        spent += selected_workspace::<output::Entry>(
+            &target,
+            &output,
+            "M",
+            &[("M", m), ("D", 4096), ("Q", 64), ("W", 512)],
+            &[("out", &[m, 4096]), ("gated", &[m, 64, 512])],
+        )
+        .sizing_time;
     }
-    // The entries a V4.1 window layer plans with on Metal.
-    for entry in ["attention_project", "attention_prefill", "attention_append_dense", "attention_output"] {
-        assert!(admitted.iter().any(|name| name == entry), "`{entry}` is bounded at V4.1's statics");
-    }
-    assert!(spent < Duration::from_secs(1), "bounding took {spent:?}");
+    assert!(spent < Duration::from_secs(1), "sizing took {spent:?}");
 }
 
 #[test]
 fn metal_attention_prefill_ks_admits_ragged_head_group_g33() {
-    let module = decode_checked_bundle(magnitude_kernels::bundle_bytes())
-        .expect("the embedded kernel bundle decodes");
-    let entry = module
-        .entries()
-        .iter()
-        .find(|entry| entry.name == "attention_prefill")
-        .expect("attention_prefill entry");
-    let bindings = entry
-        .element_parameters
-        .iter()
-        .fold(ElementBindings::new(), |bindings, name| {
-            bindings.bind(name, registry::dense(DType::BF16))
-        });
-    let native = module
-        .native_implementation_at(entry.id, BackendName::Metal, &bindings)
-        .expect("attention_prefill forms at BF16 on Metal");
-    let fixed = [
-        ("KV", 1u64),
-        ("G", 33),
-        ("P", 64),
-        ("S", 0),
-        ("I", 0),
-        ("U", 0),
-        ("F", 1),
-        ("NQ", 0),
-        ("N", 0),
-        ("NV", 0),
-        ("B", 0),
-        ("SK", 0),
-        ("RA", 0),
-        ("RT", 0),
-        ("RO", 0),
-        ("VK", 0),
-        ("KR", 0),
-        ("AB", 0),
-        ("KS", 512),
-    ];
-    let mut statics = seismic_lang::checked::NativeSpecialization::new();
-    for (name, value) in fixed {
-        statics = statics.with_static(name, value);
-    }
-    let on_device = native.at_device(&seismic::device::BackendFloor(BackendName::Metal));
-    let default = on_device
-        .default_specialization(&statics)
-        .expect("Metal attention_prefill with KS>0, G=33, W=128, B=0 must admit a valid HEADS");
-    assert!(
-        default.params().get("HEADS").is_some(),
-        "default specialization must resolve HEADS for ragged G=33 KS>0"
-    );
-    let dimension = |name: &str| match name {
-        "M" => Some(64),
-        name => statics.static_value(name).or(Some(1024)),
+    let a = Element::bf16();
+    let mix = kv::Spec {
+        a,
+        k: a,
+        v: a,
+        rotary_layout: kv::RotaryLayout::HalfSplit,
+        rotary_placement: kv::RotaryPlacement::Leading,
+        output_rotary: false,
+        stored_key_value: false,
+        key_rounding: false,
+        gate_fn: kv::GateFunction::Sigmoid,
+        interleaved_gate: false,
+        has_gate: false,
+        has_fresh_k: true,
+        has_fresh_v: true,
+        has_query_norm: false,
+        has_key_norm: false,
+        has_value_norm: false,
+        has_sinks: false,
+        has_selection: false,
+        has_selected_rows: true,
+        has_selected: true,
+        has_history_v: true,
+        precision: Default::default(),
     };
-    on_device
-        .scratch_bound(&dimension)
-        .expect("Metal attention_prefill with KS>0, G=33, W=128, B=0 must bound scratch cleanly");
+    let workspace = selected_workspace::<kv::Entry>(
+        &floor(BackendName::Metal),
+        &mix,
+        "M",
+        &[
+            ("M", 64),
+            ("T", 1024),
+            ("KV", 1),
+            ("G", 33),
+            ("P", 64),
+            ("S", 0),
+            ("I", 0),
+            ("U", 0),
+            ("R", 1024),
+            ("B", 0),
+            ("KS", 512),
+            ("TS", 1024),
+        ],
+        &[
+            ("out", &[64, 1, 33, 128]),
+            ("selected_rows", &[64, 512]),
+            ("selected", &[1024, 1, 128]),
+        ],
+    );
+    // The committed head packing must cover all 33 heads without a
+    // fractional group. Inspect the chosen launch rather than a default tile.
+    let mut packs = workspace
+        .program
+        .artifact()
+        .step_graph()
+        .nodes()
+        .iter()
+        .filter_map(|node| {
+            let seismic_schedule::StepNode::Kernel(kernel) = node else {
+                return None;
+            };
+            match &kernel.resolved_alternative()?.payload {
+                TypedOpExecutionPayload::ReduceAttention(ReduceAttentionPayload::Fa2Prefill(
+                    plan,
+                )) => Some(plan.layout.packed_g),
+                _ => None,
+            }
+        })
+        .peekable();
+    assert!(packs.peek().is_some(), "no selected prefill head packing");
+    for heads in packs {
+        assert!(
+            heads > 0 && 33 % heads == 0,
+            "cannot pack G=33 into groups of {heads}"
+        );
+    }
 }
