@@ -269,8 +269,9 @@ Function un.onInit
   ReadRegStr $8 HKCU "${REGKEY}" "InstallLocation"
   ${If} $8 != ""
   ${AndIf} $8 != $INSTDIR
+    MessageBox MB_OK|MB_ICONSTOP "This uninstaller does not match the registered Magnitude installation." /SD IDOK
     SetErrorLevel 1
-    Abort "This uninstaller does not match the registered Magnitude installation."
+    Abort
   ${EndIf}
   System::Call '$PLUGINSDIR\MagnitudeInstallGuard.dll::AcquireRemovalExecutable(w "$INSTDIR\Uninstall Magnitude.exe") i .r0'
   ${If} $0 != 0
