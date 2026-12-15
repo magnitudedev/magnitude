@@ -8,14 +8,18 @@
 
 /* The desktop's bundled CLI wins; otherwise the standalone version `.magnitude\\cli\\current` names. */
 static BOOL resolve(WCHAR *executable) {
-  PWSTR local = NULL, profile = NULL;
+  PWSTR profile = NULL;
   BOOL found = FALSE;
-  if (SUCCEEDED(SHGetKnownFolderPath(&FOLDERID_LocalAppData, KF_FLAG_DEFAULT, NULL, &local))) {
-    int length = swprintf(executable, 32768, L"%ls\\Programs\\Magnitude\\resources\\magnitude.exe", local);
+  WCHAR directory[32768];
+  DWORD bytes = sizeof(directory);
+  LONG status = RegGetValueW(HKEY_CURRENT_USER,
+    L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\MagnitudeDesktop",
+    L"InstallLocation", RRF_RT_REG_SZ, NULL, directory, &bytes);
+  if (status == ERROR_SUCCESS && wcslen(directory) >= 3 && directory[1] == L':' && directory[2] == L'\\') {
+    int length = swprintf(executable, 32768, L"%ls\\resources\\magnitude.exe", directory);
     DWORD attributes = length > 0 && length < 32768 ? GetFileAttributesW(executable) : INVALID_FILE_ATTRIBUTES;
     found = attributes != INVALID_FILE_ATTRIBUTES && !(attributes & FILE_ATTRIBUTE_DIRECTORY);
   }
-  CoTaskMemFree(local);
   if (found) return TRUE;
   if (FAILED(SHGetKnownFolderPath(&FOLDERID_Profile, KF_FLAG_DEFAULT, NULL, &profile))) { CoTaskMemFree(profile); return FALSE; }
   WCHAR pointer[32768];

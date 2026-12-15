@@ -1,7 +1,7 @@
 import { resolveMacApplicationPath } from "./mac-application-path"
 import { ApplicationControlFailed, ApplicationControlUnavailable, requestApplication, requestLoginStartup, requestApplicationUpdate } from "./application-control"
 import { access } from "node:fs/promises"
-import { join } from "node:path"
+import { basename, dirname, join } from "node:path"
 import { homedir } from "node:os"
 import { ProcessGroupControllerLive } from "@magnitudedev/utils/process-groups/native"
 import { Effect, Layer, Option, Schema } from "effect"
@@ -40,9 +40,20 @@ export const makeDesktopApplicationHost = (developmentRepository: Option.Option<
     onSome: nativeWindowsProcessObserverLayer,
   })
   const localAppDataDirectory = Effect.flatMap(NativeHost, native => native.localAppDataDirectory).pipe(Effect.provide(hostNative))
-  const windowsExecutable = process.env.MAGNITUDE_DESKTOP_PATH ? Effect.succeed(process.env.MAGNITUDE_DESKTOP_PATH)
-    : localAppDataDirectory.pipe(Effect.map(directory => join(directory, "Programs/Magnitude/Magnitude.exe")),
-      Effect.mapError(error => new ApplicationLaunchFailed({ message: error.message })))
+  const windowsExecutable = Effect.gen(function* () {
+    const resources = dirname(process.execPath)
+    if (basename(resources).toLowerCase() === "resources") {
+      const bundledApplication = join(dirname(resources), "Magnitude.exe")
+      const exists = yield* Effect.tryPromise(() => access(bundledApplication)).pipe(
+        Effect.as(true), Effect.orElseSucceed(() => false),
+      )
+      if (exists) return bundledApplication
+    }
+    const directory = yield* localAppDataDirectory.pipe(
+      Effect.mapError(error => new ApplicationLaunchFailed({ message: error.message })),
+    )
+    return join(directory, "Programs/Magnitude/Magnitude.exe")
+  })
   const applicationDataDirectory = Effect.succeed(desktopDataDirectory)
   const stateDirectory = applicationDataDirectory.pipe(Effect.flatMap(dataDirectory =>
     applicationStateDirectory({ platform: process.platform, dataDirectory, override: Option.fromNullable(process.env.MAGNITUDE_DESKTOP_STATE_DIR) })))

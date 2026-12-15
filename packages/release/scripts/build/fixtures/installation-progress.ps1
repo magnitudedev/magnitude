@@ -11,6 +11,43 @@ Invoke-Expression $source.Substring($start, $end - $start)
 $openStart = $source.IndexOf('function Open-InstalledDesktop(')
 $openEnd = $source.IndexOf("`ntry {", $openStart)
 Invoke-Expression $source.Substring($openStart, $openEnd - $openStart)
+# The real bootstrap functions are loaded without executing downloads or touching HKCU.
+foreach ($name in 'Get-DesktopInstallDirectory', 'Install-MagnitudeCli', 'Install-MagnitudeDesktop') {
+  $function = $tree.Find({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name }, $false)
+  Invoke-Expression $function.Extent.Text
+}
+& {
+  $script:FixtureInstall = $env:SystemDrive + '\Apps\Custom Magnitude'
+  $script:FixtureLocation = $script:FixtureInstall + '\'
+  function Get-ItemProperty {
+    param($LiteralPath, $ErrorAction)
+    if ($LiteralPath -notlike '*\Uninstall\MagnitudeDesktop') { throw "Unexpected registry key: $LiteralPath" }
+    [pscustomobject]@{InstallLocation=$script:FixtureLocation}
+  }
+  function Test-Path {
+    param($LiteralPath, $PathType)
+    if ($LiteralPath -ne ($script:FixtureInstall + '\Magnitude.exe') -or $PathType -ne 'Leaf') {
+      throw "CLI conflict check did not use the registered desktop executable: $LiteralPath"
+    }
+    return $true
+  }
+  function Get-Process {
+    [pscustomobject]@{Path=($script:FixtureInstall + '\resources\magnitude-service.exe')}
+  }
+  if ((Get-DesktopInstallDirectory) -ne $script:FixtureInstall) { throw 'Custom desktop path did not resolve.' }
+  if ((Install-MagnitudeCli) -notlike '*desktop app is installed*') { throw 'CLI install missed the existing desktop.' }
+  try {
+    Install-MagnitudeDesktop
+    throw 'Desktop installer failed to detect the running custom installation.'
+  } catch {
+    if ($_.Exception.Message -notlike 'Magnitude is running.*') { throw }
+  }
+  $script:FixtureLocation = $null
+  if ((Get-DesktopInstallDirectory) -ne (Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Programs\Magnitude')) {
+    throw 'Desktop path did not fall back when no registration exists.'
+  }
+  Write-Output 'Windows custom desktop registration checks passed'
+}
 # Launch selection is checked with fake process/CLI calls; no desktop is actually started.
 & {
   $script:LaunchCalls = 0

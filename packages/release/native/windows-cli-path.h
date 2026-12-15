@@ -131,9 +131,47 @@ done:
   return error;
 }
 
+/* Resolve aliases of existing directories before comparing PATH targets. */
+static BOOL same_cli_directory(LPCWSTR left, LPCWSTR right) {
+  if (cli_path_entry_matches(left, wcslen(left), right)) return TRUE;
+  const DWORD sharing = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+  HANDLE first = CreateFileW(left, FILE_READ_ATTRIBUTES, sharing, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+  if (first == INVALID_HANDLE_VALUE) return FALSE;
+  HANDLE second = CreateFileW(right, FILE_READ_ATTRIBUTES, sharing, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+  BY_HANDLE_FILE_INFORMATION a, b;
+  BOOL same = second != INVALID_HANDLE_VALUE &&
+    GetFileInformationByHandle(first, &a) && GetFileInformationByHandle(second, &b) &&
+    a.dwVolumeSerialNumber == b.dwVolumeSerialNumber &&
+    a.nFileIndexHigh == b.nFileIndexHigh && a.nFileIndexLow == b.nFileIndexLow;
+  if (second != INVALID_HANDLE_VALUE) CloseHandle(second);
+  CloseHandle(first);
+  return same;
+}
+
+static BOOL contains_cli_directory(LPWSTR path, LPCWSTR directory) {
+  for (;;) {
+    if (same_cli_directory(path, directory)) return TRUE;
+    LPWSTR separator = wcsrchr(path, L'\\');
+    if (!separator || separator <= path + 2) return FALSE;
+    *separator = 0;
+  }
+}
+__declspec(dllexport) DWORD WINAPI ValidateCliDestination(LPCWSTR destination, LPCWSTR directory) {
+  if (!leaseHeld || !destination || !directory) return ERROR_INVALID_PARAMETER;
+  WCHAR path[CLI_PATH_CAPACITY], cli[CLI_PATH_CAPACITY];
+  DWORD length = GetFullPathNameW(destination, CLI_PATH_CAPACITY, path, NULL);
+  DWORD cliLength = GetFullPathNameW(directory, CLI_PATH_CAPACITY, cli, NULL);
+  if (!length || length >= CLI_PATH_CAPACITY || !cliLength || cliLength >= CLI_PATH_CAPACITY)
+    return ERROR_BAD_PATHNAME;
+  if (contains_cli_directory(path, cli)) return ERROR_ALREADY_EXISTS;
+  /* Path was shortened by the walk. Compare the CLI's ancestors to the original. */
+  if (!GetFullPathNameW(destination, CLI_PATH_CAPACITY, path, NULL)) return ERROR_BAD_PATHNAME;
+  return contains_cli_directory(cli, path) ? ERROR_ALREADY_EXISTS : ERROR_SUCCESS;
+}
+
 /* Retire previous commands after installing the bundled CLI and registering its PATH. */
-__declspec(dllexport) DWORD WINAPI RemovePreviousCliCommands(LPCWSTR directory, LPCWSTR bundled, LPWSTR conflict, DWORD capacity) {
-  if (!leaseHeld || !directory || !bundled || !conflict || capacity < 2) return ERROR_INVALID_PARAMETER;
+__declspec(dllexport) DWORD WINAPI RemovePreviousCliCommands(LPCWSTR directory, LPCWSTR installation, LPCWSTR bundled, LPWSTR conflict, DWORD capacity) {
+  if (!leaseHeld || !directory || !installation || !bundled || !conflict || capacity < 2) return ERROR_INVALID_PARAMETER;
   conflict[0] = 0;
   WCHAR *path = calloc(CLI_PATH_CAPACITY, sizeof(WCHAR));
   WCHAR *entry = calloc(CLI_PATH_CAPACITY, sizeof(WCHAR));
@@ -155,8 +193,8 @@ __declspec(dllexport) DWORD WINAPI RemovePreviousCliCommands(LPCWSTR directory, 
       wmemcpy(entry, cursor, count); entry[count] = 0;
       DWORD needed = ExpandEnvironmentStringsW(entry, expanded, CLI_PATH_CAPACITY);
       if (!needed || needed > CLI_PATH_CAPACITY) { error = needed ? ERROR_BUFFER_OVERFLOW : GetLastError(); goto finish; }
-      if (!cli_path_entry_matches(expanded, wcslen(expanded), directory) &&
-          !cli_path_entry_matches(expanded, wcslen(expanded), bundled)) {
+      if (!same_cli_directory(expanded, directory) && !same_cli_directory(expanded, installation) &&
+          !same_cli_directory(expanded, bundled)) {
         static const LPCWSTR extensions[] = {L"", L".exe", L".com", L".cmd", L".bat", L".ps1"};
         for (size_t i = 0; i < sizeof(extensions) / sizeof(extensions[0]); i++) {
           if (swprintf(candidate, CLI_PATH_CAPACITY, L"%ls\\magnitude%ls", expanded, extensions[i]) < 0) { error = ERROR_BUFFER_OVERFLOW; goto finish; }

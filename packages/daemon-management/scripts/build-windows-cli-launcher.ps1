@@ -22,7 +22,7 @@ try {
     -OutputRes $versionResource
   & cl.exe /nologo /W4 /WX /O2 /MT /std:c11 /D_WIN32_WINNT=0x0A00 /D_CRT_SECURE_NO_WARNINGS `
     (Join-Path $native 'windows-job.c') (Join-Path $native 'windows-cli-launcher.c') (Join-Path $native 'windows-cli-main.c') `
-    $versionResource "/Fe:$Output" /link /WX "/MACHINE:$linkerMachine" /DYNAMICBASE /NXCOMPAT /MANIFEST:EMBED "/MANIFESTUAC:level='asInvoker' uiAccess='false'" shell32.lib ole32.lib uuid.lib
+    $versionResource "/Fe:$Output" /link /WX "/MACHINE:$linkerMachine" /DYNAMICBASE /NXCOMPAT /MANIFEST:EMBED "/MANIFESTUAC:level='asInvoker' uiAccess='false'" shell32.lib ole32.lib uuid.lib advapi32.lib
   if ($LASTEXITCODE -ne 0) { throw 'Native Windows CLI launcher compilation failed.' }
 } finally {
   Pop-Location

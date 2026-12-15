@@ -14,6 +14,8 @@ Var PreviousVersion
 !define MUI_UNICON "Magnitude.ico"
 !define MUI_ABORTWARNING
 !insertmacro MUI_PAGE_WELCOME
+!define MUI_PAGE_CUSTOMFUNCTION_PRE SkipDirectoryForUpgrade
+!insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
 !insertmacro MUI_PAGE_FINISH
 !insertmacro MUI_UNPAGE_CONFIRM
@@ -39,7 +41,6 @@ Var PreviousVersion
 !macroend
 Function .onInit
   SetShellVarContext current
-  StrCpy $INSTDIR "$LOCALAPPDATA\Programs\Magnitude"
   !insertmacro LoadGuard
   System::Call '$PLUGINSDIR\MagnitudeInstallGuard.dll::CheckNativeArchitecture(w "${TARGET_ARCH}") i .r0'
   ${If} $0 != 0
@@ -52,6 +53,30 @@ Function .onInit
     Abort
   ${EndIf}
   !insertmacro Lease
+  ReadRegStr $8 HKCU "${REGKEY}" "InstallLocation"
+  ${If} $8 != ""
+    StrCpy $INSTDIR $8
+  ${EndIf}
+FunctionEnd
+Function SkipDirectoryForUpgrade
+  ReadRegStr $8 HKCU "${REGKEY}" "InstallLocation"
+  ${If} $8 != ""
+    Abort
+  ${EndIf}
+FunctionEnd
+Function ValidateDestination
+  System::Call 'kernel32::GetFullPathNameW(w "$INSTDIR", i 1024, w .r8, p 0) i .r0'
+  ${If} $0 == 0
+  ${OrIf} $0 >= 1024
+    SetErrorLevel 1
+    Abort "Choose a valid installation directory."
+  ${EndIf}
+  StrCpy $INSTDIR $8
+  System::Call '$PLUGINSDIR\MagnitudeInstallGuard.dll::ValidateCliDestination(w "$INSTDIR", w "$LOCALAPPDATA\Programs\Magnitude CLI") i .r0'
+  ${If} $0 != 0
+    SetErrorLevel 1
+    Abort "Choose an installation folder outside the Magnitude CLI folder."
+  ${EndIf}
   StrCpy $PreviousVersion ""
   System::Call '$PLUGINSDIR\MagnitudeInstallGuard.dll::ReadInstallationVersion(w "$INSTDIR", w "${REGKEY}", w .r8, i 1024) i .r0'
   ${If} $0 == 0
@@ -109,7 +134,8 @@ Function .onInstFailed
   Call CleanupStage
 FunctionEnd
 Section "Magnitude"
-  System::Call '$PLUGINSDIR\MagnitudeInstallGuard.dll::CreateStage(w .r9, i 1024) i .r0'
+  Call ValidateDestination
+  System::Call '$PLUGINSDIR\MagnitudeInstallGuard.dll::CreateStage(w "$INSTDIR", w .r9, i 1024) i .r0'
   ${If} $0 != 0
     SetErrorLevel 1
     Abort "Could not create a private installation stage."
@@ -228,18 +254,25 @@ installed:
     SetErrorLevel 1
     Abort "Magnitude is installed, but its command could not be added to PATH (code $0). Run setup again to repair command registration."
   ${EndIf}
-  System::Call '$PLUGINSDIR\MagnitudeInstallGuard.dll::RemovePreviousCliCommands(w "$LOCALAPPDATA\Programs\Magnitude CLI", w "$INSTDIR\resources", w .r8, i 1024) i .r0'
+  System::Call '$PLUGINSDIR\MagnitudeInstallGuard.dll::RemovePreviousCliCommands(w "$LOCALAPPDATA\Programs\Magnitude CLI", w "$INSTDIR", w "$INSTDIR\resources", w .r8, i 1024) i .r0'
   ${If} $0 != 0
     SetErrorLevel 1
     Abort "Magnitude is installed, but setup could not replace a previous command: $8 (code $0). Close programs using it and run setup again."
   ${EndIf}
   DetailPrint "The magnitude command is available in new terminals."
 SectionEnd
+; NSIS carries the original uninstaller directory into its temporary child as $INSTDIR.
 Function un.onInit
   SetShellVarContext current
-  StrCpy $INSTDIR "$LOCALAPPDATA\Programs\Magnitude"
   !insertmacro LoadGuard
   !insertmacro Lease
+  ReadRegStr $8 HKCU "${REGKEY}" "InstallLocation"
+  ${If} $8 != ""
+  ${AndIf} $8 != $INSTDIR
+    MessageBox MB_OK|MB_ICONSTOP "This uninstaller does not match the registered Magnitude installation." /SD IDOK
+    SetErrorLevel 1
+    Abort
+  ${EndIf}
   System::Call '$PLUGINSDIR\MagnitudeInstallGuard.dll::AcquireRemovalExecutable(w "$INSTDIR\Uninstall Magnitude.exe") i .r0'
   ${If} $0 != 0
     MessageBox MB_OK|MB_ICONSTOP "The installed uninstaller does not match this copy or is in use (code $0). Close applications using these files and retry. Application files were preserved." /SD IDOK
@@ -248,7 +281,7 @@ Function un.onInit
   ${EndIf}
 FunctionEnd
 Section "Uninstall"
-  System::Call '$PLUGINSDIR\MagnitudeInstallGuard.dll::RetirePreviousForRemoval() i .r0'
+  System::Call '$PLUGINSDIR\MagnitudeInstallGuard.dll::RetirePreviousForRemoval(w "$INSTDIR") i .r0'
   ${If} $0 != 0
     MessageBox MB_OK|MB_ICONSTOP "Previous application files could not be retired (code $0). Close applications using them and run this uninstaller again. The current installation was preserved." /SD IDOK
     SetErrorLevel 1
