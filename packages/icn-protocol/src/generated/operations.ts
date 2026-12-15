@@ -360,7 +360,7 @@ export const createAnthropicMessageOperation = {
       mediaType: "application/json",
     },
     {
-      status: 503,
+      status: 529,
       schema: S.suspend((): S.Schema<Schemas.ErrorEnvelope, Schemas.ErrorEnvelopeEncoded> => Schemas.ErrorEnvelope),
       mediaType: "application/json",
     },

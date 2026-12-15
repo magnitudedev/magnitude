@@ -12,6 +12,13 @@ use utoipa::ToSchema;
 
 static NEXT_HTTP_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 
+pub(crate) fn next_http_request_id() -> String {
+    format!(
+        "req_icn_{}",
+        NEXT_HTTP_REQUEST_ID.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
 /// Why a served model could not be bound, as the model source reports it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ModelUnavailable {
@@ -172,6 +179,20 @@ impl ApiError {
         )
     }
 
+    /// The transient overload refusal: the same classification the engine's
+    /// exhausted request capacity reports (`RequestError::Overloaded`), so a
+    /// request shed before it reaches the engine is retried exactly like one
+    /// the engine itself refused.
+    pub fn overloaded() -> Self {
+        Self::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            SERVER,
+            "overloaded",
+            true,
+            TRANSIENT_UNAVAILABLE.into(),
+        )
+    }
+
     pub fn shutting_down() -> Self {
         Self::new(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -205,10 +226,7 @@ impl ApiError {
         if transient {
             insert_retry_after(&mut response);
         }
-        let request_id = format!(
-            "req_icn_{}",
-            NEXT_HTTP_REQUEST_ID.fetch_add(1, Ordering::Relaxed)
-        );
+        let request_id = next_http_request_id();
         if let Ok(value) = request_id.parse() {
             response.headers_mut().insert("x-request-id", value);
         }

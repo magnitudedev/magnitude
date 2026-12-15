@@ -77,8 +77,8 @@
               }
             }
           },
-          "503": {
-            "description": "Memory or request capacity is temporarily unavailable",
+          "529": {
+            "description": "Server is temporarily overloaded",
             "content": {
               "application/json": {
                 "schema": {

@@ -24,7 +24,8 @@ utoipa.workspace = true
 
 [dev-dependencies]
 http-body-util = "0.1.3"
-tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "test-util", "net", "io-util"] }
+tokio-tungstenite = "0.29"
 tower = { version = "0.5.3", features = ["util"] }
 
 [lints]
