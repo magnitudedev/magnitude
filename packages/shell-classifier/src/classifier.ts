@@ -43,53 +43,91 @@ export function classifyShellCommand(command: string): ClassificationResult {
 }
 
 export function isGitAllowed(command: string): boolean {
-  const commands = parseShellCommand(command)
+  return gitAllowedIn(parseShellCommand(command))
+}
 
+function gitAllowedIn(commands: readonly SimpleCommand[]): boolean {
   for (const cmd of commands) {
-    if (!cmd.name) continue
-    const name = baseName(cmd.name)
-    if (name !== 'git') continue
-    if (!isGitReadOnly(cmd.args)) return false
+    if (cmd.name) {
+      const name = baseName(cmd.name)
+      if (name === 'git' && !isGitReadOnly(cmd.args)) return false
+    }
+    for (const substitution of commandSubstitutions(cmd)) {
+      if (!gitAllowedIn(parseShellCommand(substitution))) return false
+    }
   }
 
   return true
 }
 
-export function writesStayWithin(command: string, env: Record<string, string>, ...allowedRoots: string[]): boolean {
-  const commands = parseShellCommand(command)
-  const initialCwd = allowedRoots[0] ?? process.cwd()
-  let effectiveCwd = initialCwd
-  let previousCwd: string | null = null
+/** Every command substitution in a command: assignments, command name, arguments, and redirect targets. */
+function commandSubstitutions(cmd: SimpleCommand): readonly string[] {
+  const sources = [
+    ...cmd.assignments.map((assignment) => assignment.value),
+    ...(cmd.name === null ? [] : [cmd.name]),
+    ...cmd.args,
+    ...cmd.redirects.map((redirect) => redirect.target),
+  ]
+  return sources.flatMap(extractCommandSubstitutions)
+}
 
+interface WriteCheckState {
+  cwd: string
+  previousCwd: string | null
+}
+
+export function writesStayWithin(command: string, env: Record<string, string>, ...allowedRoots: string[]): boolean {
+  return writesWithin(parseShellCommand(command), env, allowedRoots, {
+    cwd: allowedRoots[0] ?? process.cwd(),
+    previousCwd: null,
+  })
+}
+
+function writesWithin(
+  commands: readonly SimpleCommand[],
+  env: Record<string, string>,
+  allowedRoots: readonly string[],
+  state: WriteCheckState,
+): boolean {
   for (const cmd of commands) {
+    // Substitutions run in subshells at this point in the command sequence, so their own
+    // writes are checked from the current directory without letting their `cd` leak out.
+    for (const substitution of commandSubstitutions(cmd)) {
+      if (!writesWithin(parseShellCommand(substitution), env, allowedRoots, { ...state })) return false
+    }
+
     if (cmd.name) {
+      // A substituted command name resolves to a command we cannot see here.
+      if (hasCommandSubstitution(cmd.name)) return false
       const name = baseName(cmd.name)
       if (name === 'cd') {
-        const oldCwd = effectiveCwd
         const target = cmd.args[0]
 
         let resolvedTarget: string
         if (!target) {
           const home = env.HOME ?? env.USERPROFILE
           if (!home) return false
-          resolvedTarget = expandAndResolve(home, env, effectiveCwd)
+          resolvedTarget = expandAndResolve(home, env, state.cwd)
         } else if (target === '-') {
-          if (!previousCwd) return false
-          resolvedTarget = previousCwd
+          if (!state.previousCwd) return false
+          resolvedTarget = state.previousCwd
         } else {
+          // A substituted directory is not a path whose expansion this check can bound.
+          if (hasCommandSubstitution(target)) return false
           if (hasUndefinedEnvVars(target, env)) return false
           if (target.startsWith('~') && !env.HOME && !env.USERPROFILE) return false
-          resolvedTarget = expandAndResolve(target, env, effectiveCwd)
+          resolvedTarget = expandAndResolve(target, env, state.cwd)
         }
 
-        previousCwd = oldCwd
-        effectiveCwd = resolvedTarget
+        state.previousCwd = state.cwd
+        state.cwd = resolvedTarget
         continue
       }
     }
 
     for (const redir of cmd.redirects) {
-      const resolvedTarget = expandAndResolve(redir.target, env, effectiveCwd)
+      if (hasCommandSubstitution(redir.target)) return false
+      const resolvedTarget = expandAndResolve(redir.target, env, state.cwd)
       if (!isPathWithin(resolvedTarget, env, ...allowedRoots)) return false
     }
 
@@ -98,7 +136,8 @@ export function writesStayWithin(command: string, env: Record<string, string>, .
       if (WRITE_PATH_COMMANDS.has(name)) {
         for (const arg of cmd.args) {
           if (arg.startsWith('-')) continue
-          const resolvedArg = expandAndResolve(arg, env, effectiveCwd)
+          if (hasCommandSubstitution(arg)) return false
+          const resolvedArg = expandAndResolve(arg, env, state.cwd)
           if (!isPathWithin(resolvedArg, env, ...allowedRoots)) return false
         }
       }
@@ -106,6 +145,10 @@ export function writesStayWithin(command: string, env: Record<string, string>, .
   }
 
   return true
+}
+
+function hasCommandSubstitution(value: string): boolean {
+  return extractCommandSubstitutions(value).length > 0
 }
 
 // ─── Classification ─────────────────────────────────────────
@@ -122,80 +165,188 @@ function worstTier(a: ShellSafetyTier, b: ShellSafetyTier): ShellSafetyTier {
 }
 
 function classifyCommand(cmd: SimpleCommand): ClassificationResult {
-  if (!cmd.name) {
-    if (cmd.assignments.length === 0) return { tier: 'readonly', reason: null }
-    let worst: ShellSafetyTier = 'readonly'
-    let forbiddenReason: string | null = null
-    for (const a of cmd.assignments) {
-      const assignmentResult = classifyAssignmentValue(a.value)
-      worst = worstTier(worst, assignmentResult.tier)
-      if (assignmentResult.reason) forbiddenReason = assignmentResult.reason
-      if (worst === 'forbidden') return { tier: 'forbidden', reason: forbiddenReason }
+  let result: ClassificationResult = { tier: 'readonly', reason: null }
+
+  if (cmd.name) {
+    if (cmd.assignments.length > 0) {
+      result = { tier: 'normal', reason: null }
+    } else {
+      const hasRedirects = cmd.redirects.length > 0
+      const name = baseName(cmd.name)
+      const args = cmd.args
+
+      if ((name === 'bash' || name === 'sh' || name === 'zsh') && isShellCInvocation(name, args)) {
+        const innerCommand = extractShellCCommand(args)
+        result = innerCommand ? classifyShellCommand(innerCommand) : { tier: 'normal', reason: null }
+      } else if (name === 'sudo') {
+        const innerCmd: SimpleCommand = { assignments: [], name: args[0] ?? null, args: args.slice(1), redirects: cmd.redirects }
+        const innerResult = classifyCommand(innerCmd)
+        result = innerResult.tier === 'forbidden' || innerResult.tier === 'mass-destructive'
+          ? innerResult
+          : { tier: 'normal', reason: null }
+      } else {
+        const forbiddenReason = isForbidden(name, args)
+        if (forbiddenReason) result = { tier: 'forbidden', reason: forbiddenReason }
+        else if (isMassDestructive(name, args)) result = { tier: 'mass-destructive', reason: null }
+        else if (isReadOnly(name, args)) result = { tier: hasRedirects ? 'normal' : 'readonly', reason: null }
+        else result = { tier: 'normal', reason: null }
+      }
     }
-    return { tier: worst, reason: null }
   }
 
-  if (cmd.assignments.length > 0) return { tier: 'normal', reason: null }
-
-  const hasRedirects = cmd.redirects.length > 0
-
-  const name = baseName(cmd.name)
-  const args = cmd.args
-
-  if ((name === 'bash' || name === 'sh' || name === 'zsh') && isShellCInvocation(name, args)) {
-    const innerCommand = extractShellCCommand(args)
-    if (innerCommand) return classifyShellCommand(innerCommand)
-    return { tier: 'normal', reason: null }
+  for (const substitution of commandSubstitutions(cmd)) {
+    result = worseResult(result, classifyShellCommand(substitution))
   }
 
-  if (name === 'sudo') {
-    const innerCmd: SimpleCommand = { assignments: [], name: args[0] ?? null, args: args.slice(1), redirects: cmd.redirects }
-    const innerResult = classifyCommand(innerCmd)
-    if (innerResult.tier === 'forbidden' || innerResult.tier === 'mass-destructive') return innerResult
-    return { tier: 'normal', reason: null }
-  }
-
-  const forbiddenReason = isForbidden(name, args)
-  if (forbiddenReason) return { tier: 'forbidden', reason: forbiddenReason }
-  if (isMassDestructive(name, args)) return { tier: 'mass-destructive', reason: null }
-  if (isReadOnly(name, args)) return { tier: hasRedirects ? 'normal' : 'readonly', reason: null }
-  return { tier: 'normal', reason: null }
+  return result
 }
 
-function classifyAssignmentValue(value: string): ClassificationResult {
-  const subs = extractCommandSubstitutions(value)
-  if (subs.length === 0) return { tier: 'readonly', reason: null }
-
-  let worst: ShellSafetyTier = 'readonly'
-  let forbiddenReason: string | null = null
-  for (const sub of subs) {
-    const result = classifyShellCommand(sub)
-    worst = worstTier(worst, result.tier)
-    if (result.reason) forbiddenReason = result.reason
-    if (worst === 'forbidden') return { tier: 'forbidden', reason: forbiddenReason }
-  }
-  return { tier: worst, reason: null }
+function worseResult(a: ClassificationResult, b: ClassificationResult): ClassificationResult {
+  if (TIER_ORDER[b.tier] > TIER_ORDER[a.tier]) return b
+  if (TIER_ORDER[b.tier] === TIER_ORDER[a.tier] && a.reason === null && b.reason !== null) return b
+  return a
 }
 
+function findClosingParen(value: string, openParen: number): number {
+  let i = openParen + 1
+  let single = false
+  let double = false
+
+  while (i < value.length) {
+    const c = value[i]!
+
+    if (c === '\\') {
+      i += 2
+      continue
+    }
+    if (single) {
+      if (c === "'") single = false
+      i++
+      continue
+    }
+    if (c === '`') {
+      i++
+      while (i < value.length) {
+        if (value[i] === '\\') i += 2
+        else if (value[i] === '`') { i++; break }
+        else i++
+      }
+      continue
+    }
+    if (double) {
+      if (c === '"') double = false
+      else if (c === '$' && value[i + 1] === '(') {
+        const end = findClosingParen(value, i + 1)
+        if (end === -1) return -1
+        i = end + 1
+        continue
+      }
+      i++
+      continue
+    }
+    if (c === "'") {
+      single = true
+      i++
+      continue
+    }
+    if (c === '"') {
+      double = true
+      i++
+      continue
+    }
+    if (c === '$' && value[i + 1] === '(') {
+      // Arithmetic expansion `$((...))` is not a command substitution.
+      if (value[i + 2] === '(') {
+        let depth = 2
+        let j = i + 3
+        while (j < value.length && depth > 0) {
+          if (value[j] === '(') depth++
+          else if (value[j] === ')') depth--
+          j++
+        }
+        if (depth > 0) return -1
+        i = j
+        continue
+      }
+      const end = findClosingParen(value, i + 1)
+      if (end === -1) return -1
+      i = end + 1
+      continue
+    }
+    if (c === '(') {
+      const end = findClosingParen(value, i)
+      if (end === -1) return -1
+      i = end + 1
+      continue
+    }
+    if (c === ')') return i
+    i++
+  }
+
+  return -1
+}
+
+/** Inner command text of every `$()` and backtick substitution in a word. */
 function extractCommandSubstitutions(value: string): string[] {
   const results: string[] = []
   let i = 0
 
   while (i < value.length) {
-    if (value[i] === '$' && value[i + 1] === '(') {
-      let depth = 1
-      const start = i + 2
-      let j = start
-      while (j < value.length && depth > 0) {
-        if (value[j] === '(') depth++
-        else if (value[j] === ')') depth--
-        if (depth > 0) j++
-      }
-      if (depth === 0) results.push(value.slice(start, j))
-      i = j + 1
-    } else {
-      i++
+    const c = value[i]!
+
+    if (c === '\\') {
+      i += 2
+      continue
     }
+
+    if (c === '`') {
+      let j = i + 1
+      let body = ''
+      let closed = false
+      while (j < value.length) {
+        const d = value[j]!
+        if (d === '\\' && j + 1 < value.length) {
+          body += d + value[j + 1]!
+          j += 2
+          continue
+        }
+        if (d === '`') {
+          closed = true
+          break
+        }
+        body += d
+        j++
+      }
+      results.push(body)
+      if (!closed) break
+      i = j + 1
+      continue
+    }
+
+    if (c === '$' && value[i + 1] === '(') {
+      // Arithmetic expansion `$((...))` is not a command substitution.
+      if (value[i + 2] === '(') {
+        let depth = 2
+        let j = i + 3
+        while (j < value.length && depth > 0) {
+          if (value[j] === '(') depth++
+          else if (value[j] === ')') depth--
+          j++
+        }
+        i = j
+        continue
+      }
+      const close = findClosingParen(value, i + 1)
+      if (close === -1) {
+        results.push(value.slice(i + 2))
+        break
+      }
+      results.push(value.slice(i + 2, close))
+      i = close + 1
+      continue
+    }
+
+    i++
   }
 
   return results

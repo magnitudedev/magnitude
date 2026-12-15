@@ -286,6 +286,34 @@ describe('shell-classifier', () => {
     test('composite command with forbidden git is forbidden', () => {
       expect(classifyShellCommand('echo ok && git push').tier).toBe('forbidden')
     })
+
+    test('substitution in an argument is classified with its inner command', () => {
+      expect(classifyShellCommand('echo $(rm -rf /usr)').tier).toBe('forbidden')
+      expect(classifyShellCommand('echo "$(rm -rf /usr)"').tier).toBe('forbidden')
+      expect(classifyShellCommand('echo `rm -rf /usr`').tier).toBe('forbidden')
+      expect(classifyShellCommand('echo $(rm -rf dir)').tier).toBe('mass-destructive')
+      expect(classifyShellCommand('echo $(npm test)').tier).toBe('normal')
+      expect(classifyShellCommand('echo $(ls -la)').tier).toBe('readonly')
+    })
+
+    test('substitution in an assignment before a command is classified', () => {
+      expect(classifyShellCommand('FOO=$(rm -rf /usr) echo hi').tier).toBe('forbidden')
+    })
+
+    test('a substituted command name stays visible to the classifier', () => {
+      expect(classifyShellCommand('$(rm -rf /usr)').tier).toBe('forbidden')
+      expect(classifyShellCommand('$(echo ls)').tier).toBe('normal')
+    })
+
+    test('nested substitutions and quoted parens stay balanced', () => {
+      expect(classifyShellCommand('echo $(echo $(rm -rf /usr))').tier).toBe('forbidden')
+      expect(classifyShellCommand('echo `echo $(rm -rf /usr)`').tier).toBe('forbidden')
+      expect(classifyShellCommand("echo $(echo ')')").tier).toBe('readonly')
+    })
+
+    test('arithmetic expansion is not a command substitution', () => {
+      expect(classifyShellCommand('echo $((1 + 2))').tier).toBe('readonly')
+    })
   })
 
   describe('variable assignments', () => {
@@ -625,6 +653,21 @@ describe('shell-classifier', () => {
     test('redirect to $M within workspace allowed', () => {
       expect(writesStayWithin('echo x > $M/file', { M: '/workspace' }, '/project', '/workspace')).toBe(true)
     })
+
+    test('inner write commands of substitutions are checked against allowed roots', () => {
+      expect(writesStayWithin('echo $(rm ../outside/file)', {}, '/project')).toBe(false)
+      expect(writesStayWithin('echo `rm ../outside/file`', {}, '/project')).toBe(false)
+      expect(writesStayWithin('echo $(cat file)', {}, '/project')).toBe(true)
+    })
+
+    test('dynamic write paths and redirect targets are rejected', () => {
+      expect(writesStayWithin('rm $(echo ../outside/file)', {}, '/project')).toBe(false)
+      expect(writesStayWithin('echo x > $(cat target)', {}, '/project')).toBe(false)
+    })
+
+    test('cd inside a substitution does not escape the outer cwd', () => {
+      expect(writesStayWithin('echo $(cd /outside && rm file)', {}, '/project')).toBe(false)
+    })
   })
 
   describe('isGitAllowed', () => {
@@ -666,6 +709,12 @@ describe('shell-classifier', () => {
 
     test('git with -c config override is not allowed', () => {
       expect(isGitAllowed('git -c user.name=x status')).toBe(false)
+    })
+
+    test('git inside a command substitution is checked', () => {
+      expect(isGitAllowed('echo $(git status)')).toBe(true)
+      expect(isGitAllowed('echo $(git push --force)')).toBe(false)
+      expect(isGitAllowed('echo `git commit -m "msg"`')).toBe(false)
     })
   })
 })
