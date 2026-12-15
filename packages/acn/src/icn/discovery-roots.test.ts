@@ -87,10 +87,14 @@ describe("llama.cpp location", () => {
   it("lists the cache once when the override ends with a directory separator", () => {
     expect(llamaCppCandidates(linux({ LLAMA_CACHE: "/home/ada/.cache/llama.cpp/" })))
       .toEqual(["/home/ada/.cache/llama.cpp"])
+    expect(llamaCppCandidates(linux({ LLAMA_CACHE: "/" })))
+      .toEqual(["/", "/home/ada/.cache/llama.cpp"])
     expect(llamaCppCandidates(windows({ LLAMA_CACHE: "C:/Users/ada/AppData/Local/llama.cpp/" })))
       .toEqual(["C:\\Users\\ada\\AppData\\Local\\llama.cpp"])
     expect(llamaCppCandidates(windows({ LLAMA_CACHE: "D:\\" })))
       .toEqual(["D:\\", "C:\\Users\\ada\\AppData\\Local\\llama.cpp"])
+    expect(llamaCppCandidates(windows({ LLAMA_CACHE: "\\\\nas\\models\\" })))
+      .toEqual(["\\\\nas\\models\\", "C:\\Users\\ada\\AppData\\Local\\llama.cpp"])
   })
 })
 

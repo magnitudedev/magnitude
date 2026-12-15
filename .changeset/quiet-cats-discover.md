@@ -2,4 +2,4 @@
 "@magnitudedev/cli": patch
 ---
 
-Deduplicate equivalent `LLAMA_CACHE` roots during model discovery.
+Deduplicate equivalent automatic model location paths with trailing directory separators during model discovery.
