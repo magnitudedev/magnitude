@@ -247,7 +247,7 @@ export const createAnthropicMessage = HttpApiEndpoint.post("createAnthropicMessa
   )
   .addError(
     S.suspend((): S.Schema<Schemas.ErrorEnvelope, Schemas.ErrorEnvelopeEncoded> => Schemas.ErrorEnvelope),
-    { status: 503 },
+    { status: 529 },
   )
 
 export const ensureModelInstance = HttpApiEndpoint.post("ensureModelInstance", "/api/v1/instances")

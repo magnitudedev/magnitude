@@ -1148,7 +1148,7 @@ impl StreamProjector {
                 "error",
                 &StreamEvent::Error {
                     error: StreamError {
-                        r#type: anthropic_error_type(error.status),
+                        r#type: anthropic_error_type(&error),
                         message: error.body.message,
                     },
                     request_id: self.request_id.clone(),
@@ -1217,25 +1217,29 @@ fn anthropic_overloaded_status() -> StatusCode {
 
 /// The Anthropic error type for a classified failure, before or during a stream. Claude Code
 /// retries `overloaded_error` wherever it appears, including before a stream's first content.
-fn anthropic_error_type(status: StatusCode) -> &'static str {
-    match status.as_u16() {
+fn anthropic_error_type(error: &ApiError) -> &'static str {
+    if error.is_transient_unavailable() {
+        return "overloaded_error";
+    }
+    match error.status.as_u16() {
         400 => "invalid_request_error",
         404 => "not_found_error",
         429 => "rate_limit_error",
-        503 | 529 => "overloaded_error",
+        529 => "overloaded_error",
         _ => "api_error",
     }
 }
 
 fn anthropic_error_response(request_id: String, error: ApiError) -> Response {
-    let error_type = anthropic_error_type(error.status);
+    let error_type = anthropic_error_type(&error);
+    let transient = error.is_transient_unavailable();
     // Anthropic publishes overloaded_error as HTTP 529, not 503.
+    // Non-retryable 503s (such as server shutdown) remain HTTP 503 `api_error`.
     let status = if error_type == "overloaded_error" {
         anthropic_overloaded_status()
     } else {
         error.status
     };
-    let transient = error.is_transient_unavailable();
     let mut response = (
         status,
         Json(ErrorEnvelope {
