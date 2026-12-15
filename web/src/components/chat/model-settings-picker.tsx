@@ -2,7 +2,7 @@ import { useRef, useState, type KeyboardEvent } from "react"
 import { Popover } from "@base-ui/react/popover"
 import { CaretDownIcon } from "@phosphor-icons/react"
 import { NamedLogo, labForName } from "../model-logo"
-import { ModelPickerOption, ModelSearch, matchesModelSearch, searchFirst, sortPickerModels, stepModelRows, type PickerModel } from "./model-picker"
+import { ModelPickerOption, ModelSearch, matchesModelSearch, sortPickerModels, stepModelRows, type PickerModel } from "./model-picker"
 
 /**
  * Settings → Chat's choice of which model to set: the chat picker's rows, order (loaded first, then by name) and
@@ -16,8 +16,8 @@ export function ModelSettingsPicker({ models, model, onModel }: {
 }) {
   const [open, setOpen] = useState(false)
   const [search, setSearch] = useState("")
+  const popup = useRef<HTMLDivElement>(null)
   const list = useRef<HTMLDivElement>(null)
-  const searchBox = useRef<HTMLInputElement>(null)
   const shown = sortPickerModels(models).filter(entry => matchesModelSearch(entry.name, search))
   const pick = (id: string) => { onModel(id); setOpen(false); setSearch("") }
   const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
@@ -31,8 +31,8 @@ export function ModelSettingsPicker({ models, model, onModel }: {
     </Popover.Trigger>
     <Popover.Portal>
       <Popover.Positioner side="bottom" align="end" sideOffset={6} className="isolate z-50">
-        <Popover.Popup initialFocus={searchFirst(searchBox)} className="chat-popover w-[28rem] max-w-[calc(100vw-2rem)]" onKeyDown={onKeyDown}>
-          <ModelSearch inputRef={searchBox} value={search} onChange={setSearch} onPickFirst={() => { if (shown[0]) pick(shown[0].model.id) }} />
+        <Popover.Popup ref={popup} initialFocus={popup} className="chat-popover w-[25rem] max-w-[calc(100vw-2rem)]" onKeyDown={onKeyDown}>
+          <ModelSearch value={search} onChange={setSearch} onPickFirst={() => { if (shown[0]) pick(shown[0].model.id) }} />
           <div ref={list} role="listbox" aria-label="Model to set" className="chat-popover-list">
             {shown.length === 0 && <p className="px-2 py-1.5 text-slate-500">No models match.</p>}
             {shown.map(entry => (

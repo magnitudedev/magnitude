@@ -32,13 +32,6 @@ export const matchesModelSearch = (name: string, search: string): boolean => {
   return search.trim().toLowerCase().split(/\s+/).every(word => haystack.includes(word))
 }
 
-/**
- * Where a model picker puts focus on opening: its search box, so typing finds a model at once; on touch, the default
- * (the popup itself), so the on-screen keyboard stays down until the box is tapped.
- */
-export const searchFirst = (search: RefObject<HTMLInputElement | null>) =>
-  (openType: string) => openType === "touch" ? true : search.current
-
 /** Up and Down through a picker's model rows, wrapping at either end; from outside the rows, both start at the top. */
 export const stepModelRows = (event: KeyboardEvent<HTMLElement>, list: HTMLElement | null) => {
   event.preventDefault()
@@ -52,7 +45,7 @@ export const stepModelRows = (event: KeyboardEvent<HTMLElement>, list: HTMLEleme
  * they neither pick a model nor reach the picker's arrow-key handling.
  */
 export function ModelSearch({ inputRef, value, onChange, onPickFirst }: {
-  inputRef: RefObject<HTMLInputElement | null>
+  inputRef?: RefObject<HTMLInputElement | null>
   value: string
   onChange: (value: string) => void
   onPickFirst: () => void
@@ -166,7 +159,7 @@ export function ModelPicker({ models, model, name, selected, onModel, onEffort, 
     </Popover.Trigger>
     <Popover.Portal>
       <Popover.Positioner side="top" align="end" sideOffset={6} className="isolate z-50">
-        <Popover.Popup ref={popup} initialFocus={searchFirst(searchBox)} className="chat-popover w-[28rem] max-w-[calc(100vw-2rem)]" onKeyDown={onKeyDown}>
+        <Popover.Popup ref={popup} initialFocus={popup} className="chat-popover w-[25rem] max-w-[calc(100vw-2rem)]" onKeyDown={onKeyDown}>
           {levels.length > 0 && <div className="model-picker-thinking">
             <span>Thinking</span>
             <div role="radiogroup" aria-label="Thinking level" className="model-picker-levels">
