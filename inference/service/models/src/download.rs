@@ -1313,7 +1313,8 @@ async fn publish_package_snapshot(
     // into the stage, so that snapshot too is published whole. A stage that is not published is
     // discarded with what it holds: a failure first takes each blob back out of it, and a dead
     // writer's stage keeps them until the next download does (`snapshot_blobs::restore_staged`).
-    let mut staged = crate::store_fs::stage(snapshot).map_err(download_io)?;
+    let staged = crate::store_fs::stage(snapshot).map_err(download_io)?;
+    let stage = staged.path().to_owned();
     let mut moved = Vec::new();
     let mut directories = std::collections::BTreeSet::new();
     let mut filled = Ok(());
@@ -1335,20 +1336,15 @@ async fn publish_package_snapshot(
     if filled.is_ok() {
         filled = sync_directories(&directories).await;
     }
-    let published = match filled {
+    let published: Result<(), (seismic_io::Staged, DownloadError)> = match filled {
         Ok(()) => {
             crate::snapshot_blobs::crash_point("publish:before_stage");
-            let (returned, published) = magnitude_service_utils::blocking::run(move || {
-                let published = staged.publish();
-                (staged, published)
-            })
-            .await;
-            staged = returned;
-            published.map_err(|error| download_io(std::io::Error::other(error)))
+            magnitude_service_utils::blocking::run(move || staged.try_publish())
+                .await
+                .map_err(|(staged, error)| (staged, download_io(std::io::Error::other(error))))
         }
-        Err(error) => Err(error),
+        Err(error) => Err((staged, error)),
     };
-    let stage = staged.path().to_owned();
     let repository = repo_root.to_owned();
     let entries = moved
         .iter()
@@ -1357,7 +1353,7 @@ async fn publish_package_snapshot(
             (blob, stage.join(&component.path), snapshot.join(&component.path))
         })
         .collect::<Vec<_>>();
-    if let Err(error) = published {
+    if let Err((staged, error)) = published {
         let back = magnitude_service_utils::blocking::run(move || {
             entries.iter().all(|(blob, staged_entry, published_entry)| {
                 std::fs::rename(staged_entry, blob).is_ok()

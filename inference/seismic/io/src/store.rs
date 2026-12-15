@@ -1755,10 +1755,22 @@ impl Staged {
     /// A directory renames over no non-empty one, so what holds the target is
     /// first renamed aside under a temporary name and removed once this stage
     /// is in place. If renaming the stage fails and restoring the previous
-    /// target also fails, [`StoreError::RestoreFailed`] is returned. A stage
-    /// that is not published stays whole until it is dropped, so its writer
-    /// may first take back what it moved into it.
-    pub fn publish(&mut self) -> Result<(), StoreError> {
+    /// target also fails, [`StoreError::RestoreFailed`] is returned.
+    pub fn publish(self) -> Result<(), StoreError> {
+        self.try_publish().map_err(|(_staged, error)| error)
+    }
+
+    /// Rename the stage into place as [`Staged::publish`] does, returning the
+    /// unpublished stage on failure so its writer may first take back what it
+    /// moved into it before the stage is dropped and removed.
+    pub fn try_publish(mut self) -> Result<(), (Self, StoreError)> {
+        match self.publish_inner() {
+            Ok(()) => Ok(()),
+            Err(error) => Err((self, error)),
+        }
+    }
+
+    fn publish_inner(&mut self) -> Result<(), StoreError> {
         let _held = lock_record(&self.root, self.privacy, &self.relative, Holding::Exclusive)?;
         let directory = parent(&self.target);
         let name = self.target.file_name().expect("a staged path has a name");
@@ -2252,7 +2264,7 @@ mod tests {
                 let store = &store;
                 seismic_threads::spawn_scoped(scope, format!("staging-{writer}"), move || {
                     for _ in 0..25 {
-                        let mut staged = store.stage(target).unwrap();
+                        let staged = store.stage(target).unwrap();
                         for file in ["a", "b", "c"] {
                             fs::write(staged.path().join(file), [writer]).unwrap();
                         }
@@ -2401,7 +2413,7 @@ mod tests {
                 let store = &store;
                 seismic_threads::spawn_scoped(scope, format!("q-stage-{writer}"), move || {
                     for _ in 0..20 {
-                        let mut staged = store.stage(target).unwrap();
+                        let staged = store.stage(target).unwrap();
                         fs::write(staged.path().join("v"), [writer]).unwrap();
                         staged.publish().unwrap();
                     }

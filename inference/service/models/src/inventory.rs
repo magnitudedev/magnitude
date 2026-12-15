@@ -1931,18 +1931,15 @@ pub(crate) fn catalog_components_present(
         {
             return false;
         }
+        let linked = blob.canonicalize().is_ok_and(|canonical_blob| {
+            canonical_blob.starts_with(&canonical_blobs)
+                && blob
+                    .metadata()
+                    .is_ok_and(|metadata| metadata.is_file() && metadata.len() == component.size_bytes)
+                && same_file::is_same_file(&destination, &canonical_blob).unwrap_or(false)
+        });
         // On a volume without hard links the blob's bytes were moved into the entry.
-        if crate::snapshot_blobs::publishes(repository_root, &blob, &destination) {
-            return true;
-        }
-        let Ok(canonical_blob) = blob.canonicalize() else {
-            return false;
-        };
-        canonical_blob.starts_with(&canonical_blobs)
-            && blob
-                .metadata()
-                .is_ok_and(|metadata| metadata.is_file() && metadata.len() == component.size_bytes)
-            && same_file::is_same_file(&destination, &canonical_blob).unwrap_or(false)
+        linked || crate::snapshot_blobs::publishes(repository_root, &blob, &destination)
     })
 }
 
