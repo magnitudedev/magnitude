@@ -12,6 +12,7 @@ use tokenizers::{
     normalizers::{replace::Replace, unicode::NFC, NormalizerWrapper},
     pre_tokenizers::{
         byte_level::ByteLevel,
+        metaspace::{Metaspace, PrependScheme},
         sequence::Sequence,
         split::{Split as SplitStage, SplitPattern},
         PreTokenizerWrapper,
@@ -152,6 +153,8 @@ pub enum Normalization {
     Nfc,
     /// Every space becomes U+2581, the SentencePiece word marker.
     Metaspace,
+    /// `Metaspace`, and a space before text that begins the input.
+    MetaspacePrefixed,
 }
 
 /// How a split pattern's matches become pieces.
@@ -253,7 +256,7 @@ impl ByteBpeTokenizer {
         .map(|b| format!("{b:02x}"))
         .collect();
         let normalizer: Option<NormalizerWrapper> = match config.normalization {
-            Normalization::None => None,
+            Normalization::None | Normalization::MetaspacePrefixed => None,
             Normalization::Nfc => Some(NFC.into()),
             Normalization::Metaspace => Some(
                 Replace::new(" ", "\u{2581}")
@@ -262,6 +265,9 @@ impl ByteBpeTokenizer {
             ),
         };
         let mut stages = config.split_stages()?;
+        if config.normalization == Normalization::MetaspacePrefixed {
+            stages.push(Metaspace::new('\u{2581}', PrependScheme::First, false).into());
+        }
         if config.encoding == PieceEncoding::ByteLevel {
             stages.push(ByteLevel::new(false, false, false).into());
         }
