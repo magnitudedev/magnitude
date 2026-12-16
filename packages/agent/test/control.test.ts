@@ -1,0 +1,410 @@
+import { mkdtemp } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { BunContext } from "@effect/platform-bun"
+import { Deferred, Duration, Effect, Layer, Option, Ref, Schema, Stream } from "effect"
+import { describe, expect, it } from "vitest"
+import * as Native from "@magnitudedev/icn-protocol/schemas"
+import { MessageId, SessionId, StopId } from "@magnitudedev/acn-protocol/schemas/identifier"
+import { ServingModelId } from "@magnitudedev/acn-protocol/schemas/serving-usage"
+import { SessionView as SessionViewSchema, type SessionView } from "@magnitudedev/acn-protocol/schemas/transcript"
+import { GlobalStorage, makeGlobalStorage, SessionStoreLive } from "@magnitudedev/storage"
+import { BunSqliteDriverLayer } from "@magnitudedev/storage/sqlite/bun"
+import { applyDecodedPatch, compilePatchMap } from "@magnitudedev/utils/patch"
+import { AgentInference, AgentSkills, InferenceFailed, InferenceObserver, SessionListObserver, Sessions, SessionsLive } from "../src"
+
+// Stop, Send now and withdrawal against a model whose stream can hang mid-step, so commands land
+// while a step is genuinely running.
+
+const model = ServingModelId.make("test-model")
+const chunk = (delta: Record<string, unknown>, finish?: string) => Schema.decodeUnknownSync(Native.ChatCompletionChunk)({
+  id: "c", object: "chat.completion.chunk", created: 0, model: "test-model",
+  choices: [{ index: 0, delta, ...(finish === undefined ? {} : { finish_reason: finish }) }],
+  ...(finish === undefined ? {} : { timings: { cache_n: 0, prompt_n: 10, prompt_ms: 1, predicted_n: 5, predicted_ms: 1, sampler_ms: 0, parser_ms: 0, prompt_per_second: 1, prompt_per_token_ms: 1, predicted_per_second: 1, predicted_per_token_ms: 1, time_to_first_token_ms: 1 } }),
+})
+const served = (id: string, contextLength: number, supportedParameters: ReadonlyArray<string> = ["tools"]) => ({
+  id, object: "model", created: 0, owned_by: "local", name: id, description: "",
+  context_length: contextLength, supported_parameters: [...supportedParameters],
+  architecture: { input_modalities: ["text"], output_modalities: ["text"] },
+  top_provider: { context_length: contextLength, is_moderated: false, max_completion_tokens: 4096 },
+})
+const bigModel = ServingModelId.make("big-model")
+const plainModel = ServingModelId.make("plain-model")
+const modelsWith = (contextLength: number) => Schema.decodeUnknownSync(Native.OpenAiModelsResponse)({
+  object: "list",
+  data: [served("test-model", contextLength), served("big-model", 262144), served("plain-model", contextLength, [])],
+})
+const settings = { temperature: Option.none(), maxOutputTokens: Option.none(), topP: Option.none(), topK: Option.none(), minP: Option.none(), repetitionPenalty: Option.none(), presencePenalty: Option.none(), frequencyPenalty: Option.none(), seed: Option.none(), stop: [] }
+
+type Script = { readonly chunks: ReadonlyArray<Native.ChatCompletionChunk>; readonly hang: boolean; readonly failWhen?: Deferred.Deferred<void>; readonly failure?: InferenceFailed["error"] }
+const hangs = (text: string): Script => ({ chunks: [chunk({ content: text })], hang: true })
+const answers = (text: string): Script => ({ chunks: [chunk({ content: text }), chunk({}, "stop")], hang: false })
+
+const harness = async (scripts: ReadonlyArray<Script>, contextLength = 32768) => {
+  const served = { contextLength }
+  const root = await mkdtemp(join(tmpdir(), "magnitude-agent-control-"))
+  const requests = Ref.unsafeMake<ReadonlyArray<Native.ChatCompletionRequest>>([])
+  let call = 0
+  const inference = AgentInference.of({
+    models: Effect.sync(() => modelsWith(served.contextLength)),
+    generate: (request) => Stream.unwrap(Effect.map(Ref.update(requests, (all) => [...all, request]), () => {
+      const script = scripts[Math.min(call, scripts.length - 1)]!
+      call += 1
+      const stream = Stream.fromIterable(script.chunks)
+      if (script.failWhen !== undefined) {
+        return Stream.concat(stream, Stream.unwrap(Effect.as(Deferred.await(script.failWhen), Stream.fail(new InferenceFailed({ error: script.failure ?? { _tag: "rejected", message: "Refused." } })))))
+      }
+      return script.hang ? Stream.concat(stream, Stream.never) : stream
+    })),
+  })
+  const layer = SessionsLive.pipe(Layer.provide(Layer.mergeAll(
+    SessionStoreLive.pipe(Layer.provide(Layer.mergeAll(Layer.succeed(GlobalStorage, makeGlobalStorage({ root })), BunSqliteDriverLayer, BunContext.layer))),
+    Layer.succeed(AgentInference, inference),
+    Layer.succeed(InferenceObserver, { hold: Effect.void, record: () => Effect.void }),
+    Layer.succeed(SessionListObserver, { changed: Effect.void }),
+    Layer.succeed(AgentSkills, { offered: Effect.succeed([]) }),
+    BunContext.layer,
+  )))
+  return { layer, requests, root, served }
+}
+
+const sessionId = SessionId.make("control")
+const compiled = compilePatchMap(SessionViewSchema)
+
+/** Waits until the watched view satisfies the predicate, and returns it. */
+const until = (predicate: (view: SessionView) => boolean, within: Duration.DurationInput = "10 seconds") => Effect.flatMap(Sessions, (sessions) =>
+  sessions.watch(sessionId).pipe(
+    Stream.mapAccumEffect(Option.none<SessionView>(), (state, event) => Effect.gen(function* () {
+      const next = event._tag === "state" ? event.view : event._tag === "patch"
+        ? (yield* applyDecodedPatch(Option.getOrThrow(state) as never, event.ops as never, compiled as never)) as SessionView
+        : Option.getOrThrow(state)
+      return [Option.some(next), next] as const
+    })),
+    Stream.filter(predicate),
+    Stream.take(1),
+    Stream.runHead,
+    Effect.map(Option.getOrThrow),
+    Effect.timeout(within),
+  ))
+
+const send = (messageId: string, text: string, on = model) => Effect.flatMap(Sessions, (sessions) => sessions.send({
+  sessionId, messageId: MessageId.make(messageId), text, uploads: [], savedAttachments: [], mentions: [],
+  model: on, reasoningEffort: Option.none(), settings,
+}))
+
+const streaming = (view: SessionView) => view.live.text.join("").length > 0 || view.transcript.entries.some((entry) => entry._tag === "step" && entry.parts.length > 0)
+
+describe("turn control", () => {
+  it("uses the capabilities the loaded model is served with, without showing a model switch", async () => {
+    const { layer, served } = await harness([answers("One."), answers("Two.")])
+    const view = await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+      yield* send("m1", "First")
+      const first = yield* until((current) => !current.session.running && current.transcript.entries.some((entry) => entry._tag === "step"))
+      served.contextLength = 16384
+      yield* send("m2", "Second")
+      const second = yield* until((current) => !current.session.running && current.transcript.entries.filter((entry) => entry._tag === "step").length === 2)
+      return { first, second }
+    }).pipe(Effect.provide(layer))))
+    expect(view.first.context.limit).toEqual(Option.some(32768))
+    expect(view.second.context.limit).toEqual(Option.some(16384))
+    expect(view.second.transcript.entries.some((entry) => entry._tag === "model_switched")).toBe(false)
+  })
+
+  it("stops a running step, keeps its partial output, and returns pending messages", async () => {
+    const { layer, requests } = await harness([hangs("Working on it"), answers("Done.")])
+    const result = await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+      yield* send("m1", "Start something long")
+      yield* until(streaming)
+      yield* send("m2", "Also do this")
+      const returned = yield* Effect.flatMap(Sessions, (sessions) => sessions.stop(sessionId, StopId.make("stop")))
+      const stopped = yield* until((view) => !view.session.running && view.transcript.entries.some((entry) => entry._tag === "notice" && entry.kind === "stopped"))
+      return { returned, stopped }
+    }).pipe(Effect.provide(layer))))
+    expect(result.returned.map((message) => message.text)).toEqual(["Also do this"])
+    expect(result.stopped.transcript.pending).toHaveLength(0)
+    const step = result.stopped.transcript.entries.find((entry) => entry._tag === "step")
+    expect(step?._tag === "step" && Option.exists(step.end, (end) => end.outcome._tag === "interrupted")).toBe(true)
+    expect(Effect.runSync(Ref.get(requests))).toHaveLength(1)
+  })
+
+  it("Send now ends the running step and delivers the message in the next one", async () => {
+    const { layer, requests } = await harness([hangs("Reading lots of files"), answers("Okay, switching to that.")])
+    const view = await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+      yield* send("m1", "Read every file")
+      yield* until(streaming)
+      yield* send("m2", "Actually, stop and summarize")
+      yield* until((current) => current.transcript.pending.length === 1)
+      yield* Effect.flatMap(Sessions, (sessions) => sessions.sendNow(sessionId, MessageId.make("m2")))
+      return yield* until((current) => !current.session.running && current.transcript.entries.filter((entry) => entry._tag === "step").length === 2)
+    }).pipe(Effect.provide(layer))))
+    const steps = view.transcript.entries.filter((entry) => entry._tag === "step")
+    expect(steps[0]?._tag === "step" && Option.exists(steps[0].end, (end) => end.outcome._tag === "interrupted" && end.outcome.by === "steer")).toBe(true)
+    expect(view.transcript.entries.filter((entry) => entry._tag === "user").map((entry) => entry._tag === "user" ? entry.text : "")).toEqual(["Read every file", "Actually, stop and summarize"])
+    const second = Effect.runSync(Ref.get(requests))[1]!
+    const contentOf = (content: unknown) => typeof content === "string" ? content : Option.isOption(content) ? String(Option.getOrElse(content, () => "")) : ""
+    const texts = (second.messages as ReadonlyArray<{ role: string; content: unknown }>).map((message) => `${message.role}:${contentOf(message.content)}`)
+    expect(texts).toContain("assistant:Reading lots of files")
+    expect(texts.at(-1)).toBe("user:Actually, stop and summarize")
+  })
+
+  it("answers a message sent during a turn that then fails, in a new turn", async () => {
+    const failing = Effect.runSync(Deferred.make<void>())
+    const { layer, requests } = await harness([{ chunks: [chunk({ content: "Starting" })], hang: false, failWhen: failing }, answers("Here is the other thing.")])
+    const view = await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+      yield* send("m1", "Do the first thing")
+      yield* until(streaming)
+      yield* send("m2", "And the other thing")
+      yield* until((current) => current.transcript.pending.length === 1)
+      yield* Deferred.succeed(failing, undefined)
+      return yield* until((current) => !current.session.running && current.transcript.pending.length === 0 && current.transcript.entries.filter((entry) => entry._tag === "step").length === 2)
+    }).pipe(Effect.provide(layer))))
+    const steps = view.transcript.entries.filter((entry) => entry._tag === "step")
+    expect(steps[0]?._tag === "step" && Option.exists(steps[0].end, (end) => end.outcome._tag === "failed")).toBe(true)
+    expect(steps[1]?._tag === "step" && steps[1].turnId !== steps[0]?.turnId).toBe(true)
+    expect(JSON.stringify(Effect.runSync(Ref.get(requests))[1]!.messages.at(-1))).toContain("And the other thing")
+  })
+
+  it("ends a turn at once when the engine refuses a first message as too long, since there is nothing to summarize", async () => {
+    const refused = Effect.runSync(Deferred.make<void>())
+    Effect.runSync(Deferred.succeed(refused, undefined))
+    const tooLong: Script = { chunks: [], hang: false, failWhen: refused, failure: { _tag: "inference", code: "context_length_exceeded", message: "Too long.", param: Option.none(), retryable: false } }
+    const { layer, requests } = await harness([tooLong])
+    const view = await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+      yield* send("m1", "A very long first message")
+      return yield* until((current) => !current.session.running && current.transcript.entries.some((entry) => entry._tag === "step"))
+    }).pipe(Effect.provide(layer))))
+    expect(Effect.runSync(Ref.get(requests))).toHaveLength(1)
+    expect(view.transcript.entries.filter((entry) => entry._tag === "step")).toHaveLength(1)
+  })
+
+  it("withdraws a pending message back to the composer", async () => {
+    const { layer } = await harness([hangs("Busy")])
+    const result = await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+      yield* send("m1", "First")
+      yield* until(streaming)
+      yield* send("m2", "Second thought")
+      yield* until((view) => view.transcript.pending.length === 1)
+      const withdrawn = yield* Effect.flatMap(Sessions, (sessions) => sessions.withdraw(sessionId, MessageId.make("m2")))
+      const view = yield* until((current) => current.transcript.pending.length === 0)
+      const again = yield* Effect.flatMap(Sessions, (sessions) => sessions.withdraw(sessionId, MessageId.make("m2")))
+      yield* Effect.flatMap(Sessions, (sessions) => sessions.stop(sessionId, StopId.make("stop")))
+      return { withdrawn, again, view }
+    }).pipe(Effect.provide(layer))))
+    expect(result.withdrawn.text).toBe("Second thought")
+    expect(result.again).toEqual(result.withdrawn)
+    expect(result.view.transcript.pending).toHaveLength(0)
+  })
+
+  it("a repeated Stop returns what it returned the first time and leaves a later turn running", async () => {
+    const { layer } = await harness([hangs("First"), hangs("Second")])
+    const result = await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+      const stop = (id: string) => Effect.flatMap(Sessions, (sessions) => sessions.stop(sessionId, StopId.make(id)))
+      yield* send("m1", "Start")
+      yield* until(streaming)
+      yield* send("m2", "Also this")
+      const first = yield* stop("s1")
+      yield* until((view) => !view.session.running)
+      yield* send("m3", "Start again")
+      yield* until((view) => view.session.running && view.live.text.join("").includes("Second"))
+      const repeated = yield* stop("s1")
+      yield* Effect.sleep("200 millis")
+      const running = yield* until((view) => view.session.running)
+      yield* stop("s2")
+      return { first, repeated, running }
+    }).pipe(Effect.provide(layer))))
+    expect(result.first.map((message) => message.text)).toEqual(["Also this"])
+    expect(result.repeated).toEqual(result.first)
+    expect(result.running.session.running).toBe(true)
+  })
+
+  it("pauses a turn after 100 tool calls and continues in a new turn when the user writes", async () => {
+    const empty = await mkdtemp(join(tmpdir(), "magnitude-agent-empty-"))
+    const globs = { chunks: [chunk({ tool_calls: [{ index: 0, id: "g", type: "function", function: { name: "glob", arguments: JSON.stringify({ pattern: "*.nothing", path: empty }) } }] }), chunk({}, "tool_calls")], hang: false }
+    const { layer, requests } = await harness([globs])
+    const view = await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+      yield* send("m1", "Keep searching.")
+      yield* until((current) => !current.session.running && current.transcript.entries.some((entry) => entry._tag === "notice" && entry.kind === "tool_limit"), "25 seconds")
+      yield* send("m2", "Go on.")
+      return yield* until((current) => current.transcript.entries.filter((entry) => entry._tag === "user").length === 2 && current.transcript.entries.filter((entry) => entry._tag === "step").length > 100, "25 seconds")
+    }).pipe(Effect.provide(layer))))
+    const steps = view.transcript.entries.filter((entry) => entry._tag === "step")
+    expect(steps.slice(0, 100).every((entry) => entry._tag === "step" && entry.toolCalls.length === 1)).toBe(true)
+    expect(view.transcript.entries.findIndex((entry) => entry._tag === "notice" && entry.kind === "tool_limit")).toBeGreaterThan(view.transcript.entries.findIndex((entry) => entry === steps[99]))
+    expect(Effect.runSync(Ref.get(requests)).length).toBeGreaterThan(100)
+  }, 30_000)
+
+  it("keeps a step that reads many large files within the context, so it can still be summarized", async () => {
+    const contextLength = 40_000
+    const folder = await mkdtemp(join(tmpdir(), "magnitude-agent-files-"))
+    const files = await Promise.all(Array.from({ length: 12 }, async (_, index) => {
+      const path = join(folder, `part${index}.txt`)
+      await Bun.write(path, Array.from({ length: 400 }, (_, line) => `line ${line} of file ${index} with some words to fill it out`).join("\n"))
+      return path
+    }))
+    const calls = files.map((path, index) => ({ index, id: `call-${index}`, type: "function", function: { name: "read", arguments: JSON.stringify({ path }) } }))
+    const { layer, requests } = await harness([{ chunks: [chunk({ tool_calls: calls }), chunk({}, "tool_calls")], hang: false }, answers("Read them all.")], contextLength)
+    await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+      yield* send("m1", "Read all twelve files.")
+      yield* until((view) => !view.session.running && view.transcript.entries.filter((entry) => entry._tag === "step").length === 2)
+    }).pipe(Effect.provide(layer))))
+    const all = Effect.runSync(Ref.get(requests))
+    const followUp = JSON.stringify(all[1]!.messages)
+    expect(followUp.length / 3).toBeLessThan(contextLength)
+    expect(followUp).toContain("Continue reading with offset")
+  })
+
+  it("stops a step in its first of three calls: that call stopped, the others not run, the step interrupted", async () => {
+    const shell = (index: number, command: string) => ({ index, id: `s${index}`, type: "function", function: { name: "shell", arguments: JSON.stringify({ command }) } })
+    const calls = { chunks: [chunk({ tool_calls: [shell(0, "sleep 20"), shell(1, "echo b"), shell(2, "echo c")] }), chunk({}, "tool_calls")], hang: false }
+    const { layer, requests } = await harness([calls, answers("unused")])
+    const view = await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+      yield* send("m1", "Run these")
+      yield* until((current) => current.transcript.entries.some((entry) => entry._tag === "step" && entry.toolCalls.some((call) => Option.isSome(call.started))))
+      yield* Effect.flatMap(Sessions, (sessions) => sessions.stop(sessionId, StopId.make("stop")))
+      return yield* until((current) => !current.session.running && current.transcript.entries.some((entry) => entry._tag === "step" && Option.isSome(entry.end)))
+    }).pipe(Effect.provide(layer))))
+    const step = view.transcript.entries.find((entry) => entry._tag === "step")
+    if (step?._tag !== "step") throw new Error("no step")
+    expect(step.toolCalls.map((call) => Option.map(call.end, (end) => end.result))).toEqual([
+      Option.some({ _tag: "interrupted", by: "user", started: true }),
+      Option.some({ _tag: "interrupted", by: "user", started: false }),
+      Option.some({ _tag: "interrupted", by: "user", started: false }),
+    ])
+    expect(Option.exists(step.end, (end) => end.outcome._tag === "interrupted")).toBe(true)
+    expect(Effect.runSync(Ref.get(requests))).toHaveLength(1)
+  })
+
+  it("stops generation after a complete call: that call is kept as not run, the one still arriving is dropped", async () => {
+    const complete = { index: 0, id: "s0", type: "function", function: { name: "shell", arguments: JSON.stringify({ command: "echo a" }) } }
+    const partial = { index: 1, id: "s1", type: "function", function: { name: "shell", arguments: "{\"comm" } }
+    const generating = { chunks: [chunk({ content: "Running two" }), chunk({ tool_calls: [complete] }), chunk({ tool_calls: [partial] })], hang: true }
+    const { layer, requests } = await harness([generating, answers("Fine.")])
+    const view = await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+      yield* send("m1", "Run two commands")
+      yield* until(streaming)
+      yield* Effect.sleep("200 millis")
+      yield* Effect.flatMap(Sessions, (sessions) => sessions.stop(sessionId, StopId.make("stop")))
+      yield* until((current) => !current.session.running && current.transcript.entries.some((entry) => entry._tag === "step" && Option.isSome(entry.end)))
+      yield* send("m2", "Go on")
+      return yield* until((current) => !current.session.running && current.transcript.entries.filter((entry) => entry._tag === "step").length === 2)
+    }).pipe(Effect.provide(layer))))
+    const step = view.transcript.entries.find((entry) => entry._tag === "step")
+    if (step?._tag !== "step") throw new Error("no step")
+    expect(step.toolCalls.map((call) => Option.map(call.end, (end) => end.result))).toEqual([Option.some({ _tag: "interrupted", by: "user", started: false })])
+    const next = JSON.stringify(Effect.runSync(Ref.get(requests))[1]!.messages)
+    expect(next).toContain("echo a")
+    expect(next).toContain("[Not run: the user stopped the turn.]")
+    expect(next).not.toContain("comm\\\"")
+  })
+
+  it("Send now during a call stops it, skips the rest, and delivers the message in the next step", async () => {
+    const shell = (index: number, command: string) => ({ index, id: `s${index}`, type: "function", function: { name: "shell", arguments: JSON.stringify({ command }) } })
+    const calls = { chunks: [chunk({ tool_calls: [shell(0, "sleep 20"), shell(1, "echo b")] }), chunk({}, "tool_calls")], hang: false }
+    const { layer, requests } = await harness([calls, answers("Switching.")])
+    const view = await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+      yield* send("m1", "Run these")
+      yield* until((current) => current.transcript.entries.some((entry) => entry._tag === "step" && entry.toolCalls.some((call) => Option.isSome(call.started))))
+      yield* send("m2", "Never mind")
+      yield* until((current) => current.transcript.pending.length === 1)
+      yield* Effect.flatMap(Sessions, (sessions) => sessions.sendNow(sessionId, MessageId.make("m2")))
+      return yield* until((current) => !current.session.running && current.transcript.entries.filter((entry) => entry._tag === "step").length === 2)
+    }).pipe(Effect.provide(layer))))
+    const first = view.transcript.entries.find((entry) => entry._tag === "step")
+    if (first?._tag !== "step") throw new Error("no step")
+    expect(first.toolCalls.map((call) => Option.map(call.end, (end) => end.result))).toEqual([
+      Option.some({ _tag: "interrupted", by: "steer", started: true }),
+      Option.some({ _tag: "interrupted", by: "steer", started: false }),
+    ])
+    const second = JSON.stringify(Effect.runSync(Ref.get(requests))[1]!.messages)
+    expect(second).toContain("the user sent a new message")
+    expect(second).toContain("Never mind")
+  })
+
+  it("runs a step's calls in order and ends the step after the last", async () => {
+    const shell = (index: number, command: string) => ({ index, id: `s${index}`, type: "function", function: { name: "shell", arguments: JSON.stringify({ command }) } })
+    const calls = { chunks: [chunk({ tool_calls: [shell(0, "echo one"), shell(1, "echo two")] }), chunk({}, "tool_calls")], hang: false }
+    const { layer, requests } = await harness([calls, answers("Both ran.")])
+    const view = await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+      yield* send("m1", "Run both")
+      return yield* until((current) => !current.session.running && current.transcript.entries.filter((entry) => entry._tag === "step").length === 2)
+    }).pipe(Effect.provide(layer))))
+    const first = view.transcript.entries.find((entry) => entry._tag === "step")
+    if (first?._tag !== "step") throw new Error("no step")
+    expect(first.toolCalls.map((call) => Option.exists(call.end, (end) => end.result._tag === "success"))).toEqual([true, true])
+    expect(Option.exists(first.end, (end) => end.outcome._tag === "finished")).toBe(true)
+    const followUp = JSON.stringify(Effect.runSync(Ref.get(requests))[1]!.messages)
+    expect(followUp.indexOf("one")).toBeLessThan(followUp.indexOf("two"))
+  })
+
+  it("summarizes before the next step when one step's tool results carry the conversation past the limit", async () => {
+    const contextLength = 200_000
+    const folder = await mkdtemp(join(tmpdir(), "magnitude-agent-crossing-"))
+    const files = await Promise.all(Array.from({ length: 12 }, async (_, index) => {
+      const path = join(folder, `chunk${index}.txt`)
+      await Bun.write(path, Array.from({ length: 1000 }, (_, line) => `chunk ${index} line ${line} with words to make it long enough`).join("\n"))
+      return path
+    }))
+    const calls = files.map((path, index) => ({ index, id: `c${index}`, type: "function", function: { name: "read", arguments: JSON.stringify({ path }) } }))
+    const { layer, requests } = await harness([answers("Hello."), { chunks: [chunk({ tool_calls: calls }), chunk({}, "tool_calls")], hang: false }, answers("SUMMARY: read twelve chunks."), answers("Done reading.")], contextLength)
+    await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+      yield* send("m1", "Hi")
+      yield* until((view) => !view.session.running && view.transcript.entries.some((entry) => entry._tag === "step"))
+      yield* send("m2", "Read all twelve chunks.")
+      yield* until((view) => !view.session.running && view.transcript.entries.some((entry) => entry._tag === "compaction" && Option.isSome(entry.end)), "20 seconds")
+    }).pipe(Effect.provide(layer))))
+    const all = Effect.runSync(Ref.get(requests))
+    expect(JSON.stringify(all[2]!.messages.at(-1))).toContain("Write a summary")
+    expect(JSON.stringify(all[3]!.messages)).toContain("SUMMARY: read twelve chunks.")
+  })
+
+  it("drops a summary decided at the end of a turn when the next turn switches to a model with room for it", async () => {
+    const { layer, requests } = await harness([answers("First answer."), answers("A long answer. ".repeat(1000)), answers("Plenty of room now.")], 4000)
+    const view = await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+      yield* send("m1", "First question")
+      yield* until((current) => !current.session.running && current.transcript.entries.length >= 2)
+      yield* send("m2", "Explain at length")
+      yield* until((current) => !current.session.running && current.transcript.entries.filter((entry) => entry._tag === "step").length === 2)
+      yield* send("m3", "And now?", bigModel)
+      return yield* until((current) => !current.session.running && current.transcript.entries.filter((entry) => entry._tag === "step").length === 3)
+    }).pipe(Effect.provide(layer))))
+    expect(view.transcript.entries.some((entry) => entry._tag === "compaction")).toBe(false)
+    expect(Effect.runSync(Ref.get(requests))).toHaveLength(3)
+  })
+
+  it("compacts a conversation that outgrew the context, keeping the newest messages verbatim", async () => {
+    const { layer, requests } = await harness([answers("First answer."), answers("Second answer."), answers("SUMMARY: the user asked three things."), answers("Third answer.")], 4000)
+    const view = await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+      yield* send("m1", "First question")
+      yield* until((current) => !current.session.running && current.transcript.entries.length >= 2)
+      yield* send("m2", "Second question")
+      yield* until((current) => !current.session.running && current.transcript.entries.length >= 4)
+      yield* send("m3", "Third question " + "with a lot of detail ".repeat(800))
+      return yield* until((current) => !current.session.running && current.transcript.entries.some((entry) => entry._tag === "compaction" && Option.isSome(entry.end)) && current.transcript.entries.filter((entry) => entry._tag === "step").length === 3)
+    }).pipe(Effect.provide(layer))))
+    const compaction = view.transcript.entries.find((entry) => entry._tag === "compaction")
+    expect(compaction?._tag === "compaction" && Option.exists(compaction.end, (end) => end.outcome._tag === "completed")).toBe(true)
+    const all = Effect.runSync(Ref.get(requests))
+    expect(all).toHaveLength(4)
+    // The summary request is the conversation as the last step sent it, with only the instruction added,
+    // so the engine reads it from its cache.
+    const summary = all[2]!.messages
+    expect(JSON.stringify(summary.slice(0, all[1]!.messages.length))).toBe(JSON.stringify(all[1]!.messages))
+    expect(JSON.stringify(summary.at(-1))).toContain("Write a summary")
+    const last = JSON.stringify(all[3]!.messages)
+    expect(last).toContain("SUMMARY: the user asked three things.")
+    expect(last).toContain("Third question")
+  })
+
+  it("falls back cleanly to plain chat without tools when the model does not support tool calling", async () => {
+    const { layer, requests } = await harness([answers("Hello without tools!")])
+    const view = await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+      yield* send("m1", "Say hi", plainModel)
+      return yield* until((current) => !current.session.running && current.transcript.entries.some((entry) => entry._tag === "step"))
+    }).pipe(Effect.provide(layer))))
+    const step = view.transcript.entries.find((entry) => entry._tag === "step")
+    expect(step?._tag === "step" && Option.exists(step.end, (end) => end.outcome._tag === "finished")).toBe(true)
+    const sent = Effect.runSync(Ref.get(requests))[0]!
+    expect(Option.isNone(sent.tools)).toBe(true)
+    expect(JSON.stringify(sent.messages[0])).toContain("You are Magnitude, a helpful assistant")
+  })
+})

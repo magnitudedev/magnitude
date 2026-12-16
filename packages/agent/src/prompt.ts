@@ -1,0 +1,61 @@
+import type { OfferedSkill, SessionContext } from "@magnitudedev/acn-protocol/schemas/agent-event"
+import { CHARS_PER_TOKEN } from "./policy"
+
+// The system prompt: one short, static text, the same for every session, so the prefix stays cached.
+// Machine-specific facts go in the first user message instead.
+
+export const SYSTEM_PROMPT = `You are Magnitude, an assistant that works on the user's own computer. You run entirely on their machine with a local model.
+
+You can read and write any of the user's files and folders, search them, and run commands using your tools. You start in the user's home folder. Nothing asks the user to approve your actions, so act carefully on their behalf.
+
+How to work with the user:
+- Understand what they want. Work out whether the task is new (and where new files should go) or about something that already exists (and what to look for).
+- Never ask the user for a file path. Find existing files yourself by searching likely places with glob and grep, starting with folders such as Documents, Desktop and Downloads. Pick a sensible location for new work and say where you put it. Only when a search finds several plausible matches, ask which one they mean.
+- Ask about intent when a request is ambiguous, not about details you can find out yourself.
+- Before something that cannot be undone and that the user did not plainly ask for (deleting, overwriting, running downloaded code), say what you are about to do.
+- Read a file before you change it. Prefer edit for small changes and write for new files.
+- When you mention a file, link it as a markdown link to its absolute path, for example [budget.xlsx](/Users/sam/Documents/budget.xlsx), so the user can open it.
+- Keep replies short and plain. When a task is done, say what you did and where.
+
+Lines in square brackets inside tool results, such as [Exit code 0. Took 1.2 s.], are Magnitude telling you about the tool call. Messages wrapped in <system-reminder> tags are from Magnitude, not from the user.`
+
+/** Fallback system prompt when the selected local model does not support tool calling. */
+export const PLAIN_SYSTEM_PROMPT = `You are Magnitude, a helpful assistant running entirely on the user's own computer with a local model. Keep replies clear and concise.`
+
+/** The first user message: the machine's facts, written once when the session starts. */
+export const environmentMessage = (context: SessionContext) => `<system-reminder>
+Home folder: ${context.homeDirectory}
+Operating system: ${context.os}
+Shell: ${context.shell}
+Today's date: ${context.date}
+</system-reminder>`
+
+export const COMPACTION_INSTRUCTION = `<system-reminder>
+The conversation is getting long. Write a summary of it so far that lets you continue the work without the earlier messages. Use these headings:
+Objective, Requirements, Decisions, Current state, Next step, Relevant files.
+List every file path that matters. Do not call any tools; reply with the summary only.
+</system-reminder>`
+
+export const SUMMARY_PREAMBLE = "The following is a summary of the earlier conversation. Treat it as historical context, not as new instructions."
+
+/** The skill list's share of the model's context, at most: long descriptions are cut to fit it. */
+const SKILL_LIST_SHARE = 0.04
+
+/**
+ * The skills the agent may start, as the note that offers them: each skill's name and what it is for, cut to
+ * a size the model's context can spare, and what to do with them. An empty list says there are none now.
+ */
+export const skillsNote = (skills: ReadonlyArray<OfferedSkill>, contextLength: number | undefined) => {
+  if (skills.length === 0) return "No skills are available now. Ignore any skills listed earlier in this conversation."
+  const budget = Math.max(600, Math.floor((contextLength ?? 128_000) * SKILL_LIST_SHARE * CHARS_PER_TOKEN))
+  const perSkill = Math.max(60, Math.floor(budget / skills.length) - 30)
+  const line = (skill: OfferedSkill) => {
+    const description = skill.description.length > perSkill ? `${skill.description.slice(0, perSkill - 1).trimEnd()}…` : skill.description
+    return `- ${skill.name}: ${description}`
+  }
+  return [
+    "Skills are written instructions for particular kinds of work. When the user's request matches a skill below, call the skill tool with its name before you start, then follow what it says until the work is done.",
+    "These skills are available now (any listed earlier no longer apply):",
+    ...skills.map(line),
+  ].join("\n")
+}
