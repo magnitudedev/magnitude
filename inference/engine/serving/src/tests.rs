@@ -1813,6 +1813,22 @@ fn chat_reasoning_object_and_enable_thinking_share_single_reasoning_intent() {
     let qoder_off = adapt(json!({"enable_thinking": false})).unwrap();
     assert_eq!(qoder_off.input.reasoning, ReasoningIntent::Disabled);
 
+    let agreeing_off = adapt(json!({
+        "enable_thinking": false,
+        "chat_template_kwargs": {"enable_thinking": false}
+    }))
+    .unwrap();
+    assert_eq!(agreeing_off.input.reasoning, ReasoningIntent::Disabled);
+    assert!(!agreeing_off.input.template_arguments.contains_key("enable_thinking"));
+
+    let agreeing_on = adapt(json!({
+        "enable_thinking": true,
+        "chat_template_kwargs": {"enable_thinking": true}
+    }))
+    .unwrap();
+    assert_eq!(agreeing_on.input.reasoning, ReasoningIntent::Enabled);
+    assert!(!agreeing_on.input.template_arguments.contains_key("enable_thinking"));
+
     let qoder_on = adapt(json!({"enable_thinking": true, "thinking_budget_tokens": 32})).unwrap();
     assert_eq!(qoder_on.input.reasoning, ReasoningIntent::Enabled);
     assert_eq!(qoder_on.controls.reasoning_budget.map(|b| b.get()), Some(32));
@@ -1827,7 +1843,10 @@ fn chat_reasoning_object_and_enable_thinking_share_single_reasoning_intent() {
         json!({"enable_thinking": true, "reasoning_effort": "high"}),
         json!({"thinking_budget_tokens": 64, "reasoning": {"max_tokens": 64}}),
         json!({"reasoning": {"effort": "high"}, "chat_template_kwargs": {"enable_thinking": true}}),
-        json!({"enable_thinking": false, "chat_template_kwargs": {"enable_thinking": false}}),
+        json!({"enable_thinking": false, "chat_template_kwargs": {"enable_thinking": true}}),
+        json!({"enable_thinking": true, "chat_template_kwargs": {"enable_thinking": false}}),
+        json!({"enable_thinking": false, "chat_template_kwargs": {"enable_thinking": "no"}}),
+        json!({"enable_thinking": false, "chat_template_kwargs": {"thinking": false}}),
         json!({"reasoning": {"enabled": false, "effort": "high"}}),
         json!({"reasoning": {"enabled": false, "max_tokens": 64}}),
         json!({"reasoning": {"enabled": false}, "thinking_budget_tokens": 64}),

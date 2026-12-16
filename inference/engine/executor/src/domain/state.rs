@@ -1689,7 +1689,15 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             && self.idle_class.held_places().is_some()
             && self.idle_class.held_arena_bytes() < needed_1place_arena
         {
+            let t_idle = std::time::Instant::now();
+            let idle_bytes = self.idle_class.bytes();
             let _ = self.release_idle_class_now();
+            tracing::debug!(
+                idle_bytes,
+                needed_1place_arena,
+                ms = format_args!("{:.1}", t_idle.elapsed().as_secs_f64() * 1000.0),
+                "released smaller idle_class before prefill arena upgrade"
+            );
         }
         // A closed group's idle slots, which this group's class takes up
         // again, are kept in the change's keep phase, their allocation kept
@@ -2135,7 +2143,15 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             self.resources.release_class();
             self.idle_class.idle_with_arena(Some(buffer_places), arena_bytes, claims);
             self.idle_class.idle(None, idle);
-            if graph_record_s > 0.0 {
+            // On backends that update graphs in-flight (CUDA), first-time cold
+            // graph capture before any `IdleClass` eviction (`idle_class_evictions == 0`)
+            // is one-time compilation, not an eviction rebuild cost; only charge
+            // `graph_record_s` into `IdleClass` valuation once an eviction has
+            // occurred (matching `ownership.rs`) or on backends where each slot
+            // records its own command buffers.
+            let attribute_record_s = !self.execution.device().backend().graphs_update_in_flight()
+                || self.served.borrow().idle_class_evictions > 0;
+            if attribute_record_s && graph_record_s > 0.0 {
                 self.idle_class.record_rebuild(graph_record_s, true);
                 let total_rebuild = self.idle_class.rebuild_seconds();
                 self.served.borrow_mut().record_idle_class_rebuild(total_rebuild);

@@ -2123,7 +2123,7 @@ impl ExpertBankPlan {
         let (selected, host, groups, _) = self.structured.into_parts();
         let structured = conveyor::Structured::new(selected, host, groups, layers, Some(window_slots), decode_rows)
             .expect("the layers keep the bank's lending");
-        let blocks = size_pool_blocks(structured.granules(), self.allocations)
+        let blocks = size_pool_blocks_for_structured(&structured, self.allocations)
             .expect("the layers size valid bank blocks");
         let residency = ResidencyOrder::default_for(
             structured.groups(),
@@ -2300,7 +2300,34 @@ impl ExpertBankPlan {
     }
 }
 
+/// Size each distinct granule's pool block under `allocations`, accounting for
+/// each pool's ceiling granule capacity across all member layers mapped to it
+/// (`seismic::block_bytes_for_capacity`).
+pub(super) fn size_pool_blocks_for_structured(
+    structured: &conveyor::Structured,
+    allocations: seismic::NativeAllocations,
+) -> Result<Vec<seismic::BlockSize>, String> {
+    let granules = structured.granules();
+    let mut per_pool_cap = vec![0u64; granules.len()];
+    for layer in structured.layers().iter() {
+        let pool = structured.group_pools()[layer.group];
+        per_pool_cap[pool] = per_pool_cap[pool].saturating_add(layer.experts);
+    }
+    granules
+        .iter()
+        .zip(per_pool_cap)
+        .map(|(&granule, cap)| {
+            seismic::block_bytes_for_capacity(
+                seismic::BlockSizing { granule, allocations },
+                Some(cap.max(1)),
+            )
+            .map_err(|error| format!("the bank's records pool blocks: {error:?}"))
+        })
+        .collect()
+}
+
 /// Size each distinct granule's pool block under `allocations`.
+#[cfg(test)]
 pub(super) fn size_pool_blocks(
     granules: &[u64],
     allocations: seismic::NativeAllocations,

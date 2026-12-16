@@ -3287,6 +3287,13 @@ impl Scratch {
             && core.directory.leased_records(self.conveyor.lending().group, self.lease_records.as_deref())
     }
 
+    /// Whether an active prompt group is currently blocked waiting to acquire
+    /// its lent bank/host records (e.g. behind in-flight promotion or write-back
+    /// copies on `LinkMover`).
+    pub(super) fn awaiting_lease(&self, core: &Core) -> bool {
+        self.conveyor.serving.is_some() && !self.leased(core)
+    }
+
     /// Give each of `opened.cold` of tier `index`'s pass set `set_idx` its
     /// scratch slot, slot `e % lw` of the scratch the lender lends the group,
     /// once the group holds every record it lies in: whether every one has

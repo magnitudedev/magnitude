@@ -3,7 +3,7 @@
 
 use crate::{Charges, Contract, Device, TensorError};
 
-pub use seismic_runtime::pool::{block_bytes, BlockSize, BlockSizing, NativeAllocations, SizingError, BLOCK_ALIGNMENT};
+pub use seismic_runtime::pool::{block_bytes, block_bytes_for_capacity, BlockSize, BlockSizing, NativeAllocations, SizingError, BLOCK_ALIGNMENT};
 
 /// One store's granule pool on a device: blocks of the backend's plain
 /// allocations, each charged to the pool's ledger entry, cut into granules

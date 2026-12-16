@@ -509,18 +509,21 @@ impl Residency {
             }
             let mut outcome = TurnOutcome::default();
             if shared.life.ended().is_none() {
-                // Prioritize pending `ResizeHandoff` requests over background
-                // telemetry feeding so bank shrinks never stall behind a
-                // `feed_stack` batch.
-                let decoded = if shared.resizing.is_pending() {
+                // Prioritize pending `ResizeHandoff` requests and `hold_traffic`
+                // quiescence waits (used by synchronous bank admission reclaim)
+                // over background telemetry feeding so neither shrinks nor
+                // `wait_traffic_quiet` stall behind a `feed_stack` backlog.
+                let urgent = shared.resizing.is_pending() || shared.traffic_held();
+                let decoded = if urgent {
                     None
                 } else {
                     shared.telemetry.feed_while(|| {
                         !shared.resizing.is_pending()
+                            && !shared.traffic_held()
                             && !shared.life.stopping()
                             && shared.life.ended().is_none()
                     });
-                    if shared.resizing.is_pending() {
+                    if shared.resizing.is_pending() || shared.traffic_held() {
                         None
                     } else {
                         copier.as_ref().and_then(|_| shared.telemetry.decoded_since(&mut decoded_steps))
@@ -622,7 +625,7 @@ impl Residency {
     /// is actively running, so `residency`'s lock is never held for more than
     /// ~0.5 ms and prefill/decode request servicing never stalls.
     fn learn_prompt_routes(&mut self, turn: &mut Turn, _: Option<&Copier>, _: Option<&MissCurve>) -> bool {
-        if self.shared.steps.scratch_running() || self.pending_prompt_routes.is_empty() {
+        if self.traffic_held() || self.shared.steps.scratch_running() || self.pending_prompt_routes.is_empty() {
             return true;
         }
         turn.more_prompt_routes = self.pending_prompt_routes.drain_slice(&mut self.ledger, PROMPT_ROUTES_SLICE_ROWS);
@@ -639,7 +642,7 @@ impl Residency {
     pub(super) fn learn_told(&mut self) -> bool {
         let mut told = false;
         let link_only = self.core.directory.tier_complete() && !self.core.directory.all_groups_whole();
-        while !self.shared.resizing.is_pending() {
+        while !self.shared.resizing.is_pending() && !self.shared.traffic_held() {
             let Ok(mut event) = self.inbox.try_recv() else {
                 break;
             };
@@ -796,7 +799,7 @@ impl Residency {
                 }
             }
         }
-        if !self.shared.resizing.is_pending() {
+        if !self.shared.resizing.is_pending() && !self.shared.traffic_held() {
             let (judged, accepted) = self.ledger.take_judged();
             if !judged.is_empty() || !accepted.is_empty() {
                 self.shared.telemetry.judged(&judged, &accepted);
@@ -882,19 +885,23 @@ impl Residency {
 
     /// Drive Path 1 (`Prefetch`), cover reads, and prompt-group hastening.
     fn hasten(&mut self, turn: &mut Turn, _: Option<&Copier>, _: Option<&MissCurve>) -> bool {
-        let held = self.traffic_held()
-            || seismic_io::global_plane().has_demand_claim(crate::experts::copies::LINK_H2D);
-        let paused = held || self.asked.is_some() || self.shared.resizing.is_pending();
-        if paused {
+        // Cover reads transfer NVMe -> Host RAM at lowest drive priority
+        // (`Want::undated(0.)`) and never touch PCIe `LINK_H2D`; cancelling them
+        // on `LINK_H2D` demand claims creates a starvation loop where an
+        // incomplete host tier keeps hitting NVMe on demand. Only pause/cancel
+        // cover reads for measurement holds or pending resizes.
+        let cover_paused =
+            self.traffic_held() || self.asked.is_some() || self.shared.resizing.is_pending();
+        let link_demand =
+            seismic_io::global_plane().has_demand_claim(crate::experts::copies::LINK_H2D);
+        if cover_paused {
             self.prefetch.cancel_cover();
         } else {
             let told = self.learn_told();
             let reads_finished = self.prefetch.take_reads_finished();
             turn.changed |= told || reads_finished;
-            if turn.changed {
-                if !self.core.directory.tier_complete() {
-                    self.prefetch.drive(&mut self.core, &mut self.ledger, &self.shared);
-                }
+            if turn.changed && !link_demand && !self.core.directory.tier_complete() {
+                self.prefetch.drive(&mut self.core, &mut self.ledger, &self.shared);
             }
             let scratch = &self.scratch;
             let stack_visits = self.core.stack_visits.clone();

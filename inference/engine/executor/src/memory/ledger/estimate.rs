@@ -364,6 +364,12 @@ pub struct Estimate {
     /// `held()` after honoring each state pool's pinned physical block floor
     /// (`State::releasable_prefix`).
     releasable_prefix: u64,
+    /// Net bytes of backed non-`Records` `CacheKind::Spare` releasable right
+    /// now without evicting `CacheKind::Prefix` (`State::releasable_pooled_caches`).
+    releasable_spare: u64,
+    /// Additional backed non-`Records` `CacheKind::Spare` bytes in state pool
+    /// blocks unlocked when backed `CacheKind::Prefix` evicts.
+    prefix_unlocked_spare: u64,
     /// A change of the process's no reading shows yet.
     pending: bool,
     /// The store's readings so far with some of the process's bytes
@@ -625,8 +631,17 @@ impl Estimate {
         self.releasable_prefix
     }
 
-    /// Non-bank cache bytes (`GraphSlots`, `Prefix`) that currently yield to
-    /// `CacheKind::Bank` under the ledger's per-byte value comparison.
+    pub fn releasable_spare(&self) -> u64 {
+        self.releasable_spare
+    }
+
+    pub fn prefix_unlocked_spare(&self) -> u64 {
+        self.prefix_unlocked_spare
+    }
+
+    /// Non-bank cache bytes (`GraphSlots`, `Prefix` + any state-pool `Spare`
+    /// unlocked by evicting `Prefix`) that currently yield to `CacheKind::Bank`
+    /// under the ledger's per-byte value comparison.
     pub(crate) fn yielding_cache(&self) -> u64 {
         let graph_slots = if self.graph_slots_yield_to_bank {
             self.cache_of(CacheKind::GraphSlots)
@@ -634,7 +649,7 @@ impl Estimate {
             0
         };
         let prefix = if self.prefix_yields_to_bank {
-            self.releasable_prefix
+            self.releasable_prefix.saturating_add(self.prefix_unlocked_spare)
         } else {
             0
         };
@@ -643,15 +658,16 @@ impl Estimate {
 
     /// Holdings that compete with the elastic bank against `bank_budget()` /
     /// `pinned_budget()` / `cap()`: total `held()` less non-bank caches that
-    /// currently yield to `CacheKind::Bank` ([`Self::yielding_cache`]) and
-    /// already-evicted free granules waiting in `bank_spare` (which `room_in_with`
-    /// already excludes from `beside`), so yielding `GraphSlots`/`Prefix` or
-    /// returning `Experts` pool blocks never falsely trigger a cascading shrink
-    /// against `CacheKind::Table` (#614).
+    /// currently yield to `CacheKind::Bank` ([`Self::yielding_cache`]),
+    /// already-evicted free granules waiting in `bank_spare`, and immediately
+    /// releasable backed non-bank `Spare` blocks (`releasable_spare`), so
+    /// yielding caches or returning pool blocks never falsely trigger a
+    /// cascading shrink against `CacheKind::Table` (#614).
     pub(crate) fn held_non_yielding(&self) -> u64 {
         self.held()
             .saturating_sub(self.yielding_cache())
             .saturating_sub(self.bank_spare)
+            .saturating_sub(self.releasable_spare)
     }
 
     /// The one bound on an allocation (Seismic's, through an entry): the
@@ -1435,6 +1451,7 @@ impl Estimate {
         let bank = self.cache_of(CacheKind::Bank)
             + self.cache_of(CacheKind::Table)
             + self.bank_spare
+            + self.releasable_spare
             + reclaimed_cache;
         let beside = self.committed.saturating_add(self.cache.saturating_sub(bank)).saturating_add(self.shed);
         let room = budget.saturating_sub(beside.saturating_add(reserve));
@@ -1456,7 +1473,9 @@ impl Estimate {
         let held = self.cache_of(CacheKind::Bank) + self.cache_of(CacheKind::Table) + self.bank_spare;
         let total = if self.is_unwired_unified_host() {
             let mut counterfactual = self.clone();
-            let clamped = reclaimed_cache.min(counterfactual.cache.saturating_sub(held));
+            let clamped = reclaimed_cache
+                .saturating_add(self.releasable_spare)
+                .min(counterfactual.cache.saturating_sub(held));
             let physical = clamped.min(counterfactual.allocated);
             counterfactual.cache = counterfactual.cache.saturating_sub(clamped);
             counterfactual.allocated = counterfactual.allocated.saturating_sub(physical);
@@ -1605,6 +1624,7 @@ impl State {
     /// free granules so peer ranks sharing `HostRam` never count each other's
     /// records-pool spare granules as their own in-place spare.
     pub(super) fn estimate_at(&self, read: Read, rank: u32) -> Estimate {
+        let (releasable_spare, releasable_prefix, prefix_unlocked_spare) = self.releasable_pooled_caches();
         Estimate {
             read,
             committed: self.committed,
@@ -1618,7 +1638,9 @@ impl State {
             bank_value: self.bank_value(),
             graph_slots_yield_to_bank: self.graph_slots_yield_to_bank(),
             prefix_yields_to_bank: self.prefix_yields_to_bank(),
-            releasable_prefix: self.releasable_prefix(),
+            releasable_prefix,
+            releasable_spare,
+            prefix_unlocked_spare,
             pending: self.journal.pending(),
             unobserved_readings: self.unobserved_readings,
             accounting_violations: self.accounting_violations,

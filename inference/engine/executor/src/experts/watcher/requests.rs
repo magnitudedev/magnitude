@@ -342,8 +342,25 @@ impl Requests {
         let joined = residency.join();
         // Settle `PrefillFill` DMA batches on `Copies` (prefill `Pass` GPU
         // reader lifecycle events were already applied in `apply_polled_passes`).
-        let released = released_passes
+        let mut released = released_passes
             | residency.scratch.settle_prefill_copies(&mut residency.core, &self.shared);
+        // If an active prompt group is waiting to acquire its lent records
+        // while promotions or write-backs are still recorded as moving, settle
+        // completed `LinkMover` copies here on the foreground thread so a
+        // prompt lease can never deadlock behind background `Residency::keep`
+        // starvation.
+        if let Some(copier) = &self.copier {
+            if residency.scratch.awaiting_lease(&residency.core) && residency.core.directory.moving() {
+                let progress = residency.prefetch.reached();
+                released |= residency.link.settle(
+                    &mut residency.core,
+                    &mut residency.ledger,
+                    &self.shared,
+                    copier,
+                    progress,
+                );
+            }
+        }
         let mut refilled = if residency.core.extents.tier_copy_dma && residency.core.directory.refill_short() {
             residency.refill_tier()
         } else {

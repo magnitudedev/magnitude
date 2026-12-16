@@ -59,7 +59,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 
 /// How a pool's blocks are sized, which its opener decides
 /// ([`Pool::open`]'s `block_bytes`).
-pub use seismic_memory::pool::{block_bytes, BlockSize, BlockSizing, NativeAllocations, SizingError};
+pub use seismic_memory::pool::{block_bytes, block_bytes_for_capacity, BlockSize, BlockSizing, NativeAllocations, SizingError};
 
 /// The alignment every native allocation a block is starts at, at least:
 /// what a slab's alignment divides (`seismic::SlabLayout::slab_alignment`

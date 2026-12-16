@@ -1842,19 +1842,24 @@ impl DraftLoad {
                 .then_some(next_target_regime.0)
                 .flatten(),
         );
+        let cover_changed = match (state.verify_prior.as_ref(), prior.as_ref()) {
+            (Some(prev), Some(next)) => prev.cover_reading != next.cover_reading,
+            _ => false,
+        };
         let continuous_transition = match (state.verify_prior.as_ref(), prior.as_ref()) {
             (Some(prev), Some(next)) if prev_target_regime != next_target_regime => {
                 let prev_plain = prev.verify_seconds.first().copied().unwrap_or(0.0);
                 let next_plain = next.verify_seconds.first().copied().unwrap_or(0.0);
                 prev.structural_epoch == next.structural_epoch
+                    && prev.cover_reading == next.cover_reading
                     && prev_plain > 0.0
                     && next_plain > 0.0
                     && (next_plain - prev_plain).abs() > 1e-12
             }
             _ => false,
         };
-        if prev_target_regime != next_target_regime {
-            if continuous_transition {
+        if prev_target_regime != next_target_regime || cover_changed {
+            if continuous_transition && !cover_changed {
                 let old_entries = std::mem::take(&mut state.target_costs);
                 let mut carried = BTreeMap::new();
                 let prev_prior = state.verify_prior.as_ref().expect("continuous_transition requires prev prior");
@@ -1886,6 +1891,13 @@ impl DraftLoad {
                     }
                 }
                 state.target_costs = carried;
+            } else if cover_changed {
+                state.target_costs.clear();
+                state.plain_seconds = 0.0;
+                state.streamed_draft_streak = 0;
+                state.streamed_plain_backoff = 0;
+                state.streamed_plain_settling = false;
+                state.last_plain_seconds = None;
             } else {
                 state
                     .target_costs
@@ -2228,7 +2240,13 @@ impl DraftController {
     /// proposal as right.
     pub fn new(widest: usize, load: Arc<DraftLoad>) -> Self {
         let (depths, pld_depths, look_run) = {
-            let state = load.lock();
+            let mut state = load.lock();
+            // Runtime yield streaks measure sustained plain/neural runs within
+            // a single request: a new request (e.g. structured JSON right after
+            // creative prose) must never inherit the prior request's streak and
+            // trip Trigger A before its own acceptance rate is observed.
+            state.plain_streak = 0;
+            state.neural_streak = 0;
             let depths = if state.depths.len() == widest {
                 state
                     .depths
@@ -2715,6 +2733,22 @@ impl DraftController {
                 }
             }
             drop(load);
+            self.chosen = Some(false);
+            self.choice = RoundChoice {
+                generated: 0,
+                verified: 0,
+                look: false,
+            };
+            self.timing.expected = ExpectedLaunch::Target;
+            return DraftDecision::Plain;
+        }
+        if self.load.lock().verify_prior.as_ref().is_some_and(|p| p.cover_reading) {
+            // While initial SSD -> RAM/VRAM cover reads are actively warming
+            // the expert bank, run single-row plain decode so multi-row neural
+            // verification never multiplies cold SSD misses by 4-8x while the
+            // drafter's cross-attention KV cache stays warm via `taps() == true`.
+            self.switch = SwitchStage::Ready;
+            self.plain_probe_followup = false;
             self.chosen = Some(false);
             self.choice = RoundChoice {
                 generated: 0,
@@ -3593,6 +3627,20 @@ impl DraftController {
         };
         let load_state = &mut *load;
         let verify_prior = load_state.verify_prior.as_ref();
+        // Never record cold SSD cover-read latencies into steady-state
+        // `target_costs` / `last_plain_seconds` (or insert empty buckets) so a
+        // 32 ms cold stall cannot poison `pure_verify(1)` once warming finishes.
+        if verify_prior.is_some_and(|p| p.cover_reading) {
+            self.last_round_target_seconds = took;
+            if size <= self.sequences.max(1) && self.choice.generated == 0 {
+                self.summary.plain_seconds += took;
+                self.summary.plain_samples += 1;
+            } else {
+                self.summary.verify_seconds += took;
+                self.summary.verify_samples += 1;
+            }
+            return;
+        }
         let streamed = verify_prior.is_some()
             || load_state
                 .launch_prices

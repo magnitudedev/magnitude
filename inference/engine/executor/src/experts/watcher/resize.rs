@@ -438,11 +438,9 @@ impl Shared {
         };
         match ask.waits() {
             true => self.steps.between_flights(|| post(ask))?,
-            false => {
-                post(ask);
-                self.events().notify();
-            }
+            false => post(ask),
         }
+        self.events().notify();
         // The watcher answers, or ends/stops serving (`Shared::end_serving`,
         // `Shared::stop_serving`), and either notifies under this lock.
         let mut resize = resizing.resize.lock().expect("watcher resize");

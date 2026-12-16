@@ -6344,3 +6344,73 @@ fn strix_halo_win11_vgm_64gb_dedicated_exhaustion_preserves_others_and_stops_pha
         "mid-growth WDDM budget snapback must immediately stop bank growth with 0 overshoot, got {snapped_live}"
     );
 }
+
+#[test]
+fn releasable_state_spare_and_prefix_unlocked_spare_conserve_state_pool_blocks() {
+    const MIB: u64 = 1 << 20;
+    let (_scope, ledger, pools) = host();
+    let start = Instant::now();
+    ledger.read(ledger.sampled(start), device(8 * GB, 8 * GB));
+
+    let bank = ledger
+        .cached_with(CacheKind::Bank, GB, Reclaim::Unbacked)
+        .expect("1 GiB bank fits");
+    bank.value(Value::per_byte(10.0, NonZeroU64::new(GB).unwrap()));
+    ledger.read(ledger.sampled(start + Duration::from_secs(1)), device(8 * GB, 7 * GB));
+
+    // Back 1 whole 1 GiB `HistoryState` pool block with backed `Spare` and `Prefix`
+    // reclaimers (matching production `StateSlabs`).
+    ledger
+        .change(|_| pools.state.take(&pools.state.change(), GB, Pageable))
+        .expect("1 GiB state block allocates");
+    let spare_reclaimer = LocalReclaimer::new(|_need, _boundary| Ok(ReclaimOutcome::AtFloor));
+    let prefix_reclaimer = LocalReclaimer::new(|_need, _boundary| Ok(ReclaimOutcome::AtFloor));
+
+    // 1. With 0 active requests and 0 Prefix, a 1 GiB backed `Spare` block is
+    //    immediately releasable via `releasable_spare()`.
+    let backed_spare_full = ledger
+        .cache(
+            CacheKind::Spare,
+            GB,
+            Reclaim::Backed(Arc::downgrade(&spare_reclaimer) as std::sync::Weak<dyn CacheReclaimer>),
+        )
+        .expect("backed 1 GiB spare fits");
+    let est_spare = ledger.estimate();
+    assert_eq!(est_spare.releasable_spare(), GB);
+    assert_eq!(est_spare.releasable_prefix(), 0);
+    assert_eq!(est_spare.prefix_unlocked_spare(), 0);
+    drop(backed_spare_full);
+
+    // 2. Split the 1 GiB block into 256 MiB backed `Prefix` + 768 MiB backed `Spare`
+    //    with 0 active requests: `Spare` alone cannot free the block (`releasable_spare == 0`),
+    //    `releasable_prefix == 256 MiB`, and evicting `Prefix` unlocks the remaining
+    //    `768 MiB` (`prefix_unlocked_spare == 768 MiB`), totaling exactly `1 GiB` with
+    //    zero double-counting.
+    let backed_prefix = ledger
+        .cache(
+            CacheKind::Prefix,
+            256 * MIB,
+            Reclaim::Backed(Arc::downgrade(&prefix_reclaimer) as std::sync::Weak<dyn CacheReclaimer>),
+        )
+        .expect("backed 256 MiB prefix fits");
+    backed_prefix.value(Value::per_byte(0.001, NonZeroU64::new(256 * MIB).unwrap()));
+    let backed_spare = ledger
+        .cache(
+            CacheKind::Spare,
+            768 * MIB,
+            Reclaim::Backed(Arc::downgrade(&spare_reclaimer) as std::sync::Weak<dyn CacheReclaimer>),
+        )
+        .expect("backed 768 MiB spare fits");
+    let est_both = ledger.estimate();
+    assert!(est_both.prefix_yields_to_bank());
+    assert_eq!(est_both.releasable_spare(), 0);
+    assert_eq!(est_both.releasable_prefix(), 256 * MIB);
+    assert_eq!(est_both.prefix_unlocked_spare(), 768 * MIB);
+    assert_eq!(est_both.yielding_cache(), GB);
+
+    ledger.change(|_| {
+        drop(backed_spare);
+        drop(backed_prefix);
+        drop(bank);
+    });
+}

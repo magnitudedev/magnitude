@@ -109,6 +109,9 @@ pub struct StreamedVerifyPrior {
     /// `None` when the widest priced verify pass fits in VRAM or bank capacity
     /// is unavailable.
     pub vram_knee_rows: Option<usize>,
+    /// Whether the expert bank is actively running initial SSD -> RAM/VRAM
+    /// cover reads (`ElasticBank::cover_reading()`).
+    pub cover_reading: bool,
 }
 
 impl TwoRowPricing {
@@ -495,6 +498,7 @@ pub(super) struct RuntimeDrafterYield {
     yielded: bool,
     yielded_at_steps: u64,
     yielded_structural_epoch: u64,
+    last_structural_epoch: Option<u64>,
     reprobe_opened_at_steps: u64,
     next_reprobe_at_steps: u64,
     backoff: u32,
@@ -1194,13 +1198,18 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         let dev_limit = dev_est.cap().map_or(dev_ceiling, |cap| dev_ceiling.min(cap));
         let dev_over = dev_est.held_now().saturating_sub(dev_limit);
         if dev_over > 0 {
+            let spare_yields = dev_est.releasable_spare() > 0;
             let gs_yields = dev_est.graph_slots_yield_to_bank();
             let prefix_yields = dev_est.prefix_yields_to_bank();
-            if gs_yields || prefix_yields {
+            if spare_yields || gs_yields || prefix_yields {
                 reclaimed = reclaimed.saturating_add(device.reclaim_kinds(
                     dev_over,
                     crate::memory::ledger::ReliefBoundary::Idle,
-                    |ck| (gs_yields && ck == CacheKind::GraphSlots) || (prefix_yields && ck == CacheKind::Prefix),
+                    |ck| {
+                        (spare_yields && ck == CacheKind::Spare)
+                            || (gs_yields && ck == CacheKind::GraphSlots)
+                            || (prefix_yields && ck == CacheKind::Prefix)
+                    },
                 ));
             }
         }
@@ -1263,9 +1272,45 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         let grow_pauses = self
             .last_grow_pause
             .map(|pause| super::effective_grow_pause_seconds(pause, now));
+        let group_class_open = self.group_class.is_some();
+        let drafter_yielded = self.drafter_yield.yielded;
         self.derive_bank(bank, |derived| {
+            // Two single-owner anti-thrash filters on `HostTier`:
+            // 1. While a temporary prefill `GroupClass` is open, defer cold
+            //    `0 -> N` `HostTier` growth (e.g. a whole bank that transiently
+            //    dipped 256 -> 253 for a single prefill): once `GroupClass`
+            //    closes moments later, VRAM either regrows back to whole or
+            //    stays partial and grows `HostTier` cleanly.
+            // 2. While the drafter is temporarily runtime-yielded, retain an
+            //    already-warm `HostTier` when `HostRam` has no deficit
+            //    (`owed == 0`): restoring the drafter at idle will shrink VRAM
+            //    back below whole, and dropping 9+ GB of warm host experts
+            //    only to re-allocate and re-read from SSD seconds later stalls
+            //    decode by >2 s.
+            let filtered: Vec<_> = derived
+                .iter()
+                .copied()
+                .filter(|&(target, slots)| {
+                    if group_class_open
+                        && matches!(target.holding, BankHolding::Host)
+                        && target.at == 0
+                        && slots > 0
+                    {
+                        return false;
+                    }
+                    if drafter_yielded
+                        && matches!(target.holding, BankHolding::Host)
+                        && target.at > 0
+                        && slots == 0
+                        && target.owed == 0
+                    {
+                        return false;
+                    }
+                    true
+                })
+                .collect();
             select_bank_move(
-                derived,
+                &filtered,
                 |tier| self.resources.ledgers().of(tier),
                 &self.growth_refused,
                 &grow_pauses,
@@ -1543,7 +1588,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                             .and_then(|plan| {
                                 let current = bank.slots();
                                 let floor = plan.floor();
-                                if !plan.whole_at(current) || current <= floor {
+                                if current <= floor {
                                     return None;
                                 }
                                 let at_held = held_step_seconds?;
@@ -1624,7 +1669,9 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 )
                 .unwrap_or_else(|never| match never {});
                 let releasable_gs = self.idle_class.bytes().min(est.cache_of(CacheKind::GraphSlots));
-                let prefix_total = est.releasable_prefix();
+                let prefix_total = est
+                    .releasable_prefix()
+                    .saturating_add(est.prefix_unlocked_spare());
                 if (free_base >= plan.ceiling && hold_without >= current)
                     || (releasable_gs == 0 && prefix_total == 0)
                 {
@@ -1687,7 +1734,15 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                                 .decode_step_seconds(&victim_held)?
                                 .expect("cached decode_price is available");
                             let saved = (at_lo - at_victim).max(0.0);
-                            Ok((Value::recompute(saved, uses.max(1), bytes), hi_slots))
+                            // Crossing the `Streamed -> Resident` cliff (`whole_at(hi_slots)`)
+                            // accelerates every future decode step across all turns, not just
+                            // a single request's per-turn horizon.
+                            let effective_uses = if !plan.whole_at(lo_slots) && plan.whole_at(hi_slots) {
+                                bank_uses.max(uses).max(1)
+                            } else {
+                                uses.max(1)
+                            };
+                            Ok((Value::recompute(saved, effective_uses, bytes), hi_slots))
                         };
                         let prefix_entry = self.retained_entry_bytes().min(prefix_total);
                         let prefix_unit = if prefix_entry > 0 { prefix_entry } else { prefix_total };
@@ -1758,12 +1813,9 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                                             .expect("cached decode_price is available");
                                         let saved = (at_lo - at_whole).max(0.0);
                                         if saved > 0.0 {
-                                            gs_val = gs_val.max(Value::recompute(saved, bank_uses.max(1), total_surrendered));
-                                            prefix_val = prefix_val.max(Value::recompute(
-                                                saved,
-                                                prefix_bank_uses.max(1),
-                                                total_surrendered,
-                                            ));
+                                            let cliff_val = Value::recompute(saved, bank_uses.max(1), total_surrendered);
+                                            gs_val = gs_val.max(cliff_val);
+                                            prefix_val = prefix_val.max(cliff_val);
                                         }
                                     }
                                 }
@@ -2442,6 +2494,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             accepts: regime.accepts,
             stand: regime.stand,
             vram_knee_rows,
+            cover_reading: bank.cover().reading,
         }))
     }
 
@@ -2510,11 +2563,16 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         if self.head_component.loader().is_none() {
             return Ok(false);
         }
-        let bank_info = self.family.expert_bank().zip(self.expert_bank_plan());
-        let current_slots = bank_info.map_or(0, |(bank, _)| bank.slots());
-        let structural_epoch = bank_info.map_or(0, |(bank, _)| bank.structural_regime_epoch());
-        let cover_reading = bank_info.is_some_and(|(bank, _)| bank.cover().reading);
-        let partial_bank = bank_info.is_some_and(|(bank, plan)| !plan.whole_at(bank.slots()));
+        let (current_slots, structural_epoch, cover_reading, partial_bank) =
+            match self.family.expert_bank().zip(self.expert_bank_plan()) {
+                Some((bank, plan)) => (
+                    bank.slots(),
+                    bank.structural_regime_epoch(),
+                    bank.cover().reading,
+                    !plan.whole_at(bank.slots()),
+                ),
+                None => (0, 0, false, false),
+            };
         let decode_steps = self.served.borrow().decode_steps;
 
         if self.drafter_yield.yielded {
@@ -2580,7 +2638,18 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         }
 
         // Only yield while the drafter is resident and initial SSD cover reads
-        // are not actively warming an expert bank.
+        // are not actively warming an expert bank. Advance `reprobe_opened_at_steps`
+        // across cold cover reads and structural regime transitions so a cold-SSD
+        // `plain_streak` cannot immediately fire Trigger A the moment warming
+        // finishes into RAM.
+        let regime_changed = self
+            .drafter_yield
+            .last_structural_epoch
+            .is_some_and(|prev| prev != structural_epoch);
+        self.drafter_yield.last_structural_epoch = Some(structural_epoch);
+        if cover_reading || regime_changed {
+            self.drafter_yield.reprobe_opened_at_steps = decode_steps;
+        }
         if !self.head_component.is_bound_or_idle() || cover_reading {
             return Ok(false);
         }
@@ -2623,9 +2692,10 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             }
         };
 
-        // Trigger A: sustained plain decode -> yield drafter so prefill skips
-        // target feature fusion and head KV injection and freed VRAM/UMA serves
-        // KV/prefix caches or elastic expert-bank growth.
+        // Trigger A: sustained plain decode -> yield drafter so freed VRAM/UMA
+        // grows a partial expert bank meaningfully (or unlocks `Whole`), or at
+        // an idle boundary on a resident/dense model so subsequent prefills
+        // skip target feature fusion and head KV injection.
         // Require at least `RUNTIME_YIELD_PLAIN_STREAK` fresh decode steps
         // since the last re-probe window opened so plain steps accumulated
         // while yielded never immediately re-trigger a yield before probing.
@@ -2633,7 +2703,40 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             && decode_steps >= self.drafter_yield.reprobe_opened_at_steps.saturating_add(RUNTIME_YIELD_PLAIN_STREAK)
         {
             let freed_bytes = self.head_component.own_bytes().unwrap_or(0);
-            if self.yield_drafter_for_bank(bindings)? {
+            let should_yield = if let Some(plan) = self.expert_bank_plan().filter(|_| partial_bank) {
+                // On a partial expert bank, only park the drafter for sustained
+                // plain decode when freeing its VRAM relieves an active hold
+                // deficit, unlocks full `Whole` residency, or converts at least
+                // half of `freed_bytes` into new bank slots: parking 660 MB for
+                // 0-2 slots near the ceiling burns ~400-500 ms synchronously
+                // while stranding subsequent high-acceptance requests (e.g.
+                // structured JSON) off the drafter.
+                let charge = |slots| {
+                    plan.resident_charge(slots)
+                        .expect("invariant violated: a bank plan charges every size within its ceiling")
+                };
+                let est = self.resources.ledgers().device().estimate();
+                let hold_without = crate::experts::derived::slots_within(
+                    est.hold_room_with(0),
+                    (plan.floor(), current_slots),
+                    &|s| Ok::<_, std::convert::Infallible>(charge(s)),
+                )
+                .unwrap_or_else(|never| match never {});
+                let slots_with_yield = self.bank_slots_after_drafter_yield(plan, current_slots, freed_bytes);
+                let net_gained_bytes = charge(slots_with_yield).saturating_sub(charge(hold_without));
+                plan.whole_at(slots_with_yield)
+                    || (slots_with_yield > hold_without && net_gained_bytes.saturating_mul(2) >= freed_bytes)
+            } else {
+                // On a resident (`Whole`) MoE or dense model there is no
+                // partial expert bank waiting for VRAM, and plain decode with
+                // the drafter resident already runs at full target speed. Never
+                // inject a ~500 ms synchronous mid-request park stall while a
+                // request is actively streaming; only yield proactively at an
+                // idle boundary (or on-demand via ledger reclaim under VRAM
+                // pressure).
+                self.requests.is_empty()
+            };
+            if should_yield && self.yield_drafter_for_bank(bindings)? {
                 let interval = (RUNTIME_YIELD_REPROBE_BASE_STEPS << self.drafter_yield.backoff.min(3)).min(4096);
                 self.drafter_yield.yielded = true;
                 self.drafter_yield.yielded_at_steps = decode_steps;
@@ -2658,23 +2761,14 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         // bank, check whether handing the drafter's footprint to the expert
         // bank is predicted (via `decode_price()`) to beat active drafting by
         // at least 5%.
-        let Some((bank, plan)) = bank_info.filter(|_| partial_bank) else {
+        let Some((bank, plan)) = self.family.expert_bank().zip(self.expert_bank_plan()).filter(|_| partial_bank) else {
             return Ok(false);
         };
         if signal.draft_streak >= RUNTIME_YIELD_DRAFT_STREAK {
             if let Some(draft_tps) = signal.draft_tps.filter(|&r| r.is_finite() && r > 0.0) {
                 let draft_bytes = self.head_component.own_bytes().unwrap_or(0);
                 if draft_bytes > 0 {
-                    let charge = |slots| {
-                        plan.resident_charge(slots)
-                            .expect("invariant violated: a bank plan charges every size within its ceiling")
-                    };
-                    let s_without = crate::experts::derived::slots_within(
-                        draft_bytes,
-                        (current_slots, plan.ceiling),
-                        &|s| Ok::<_, std::convert::Infallible>(charge(s)),
-                    )
-                    .unwrap_or_else(|never| match never {});
+                    let s_without = self.bank_slots_after_drafter_yield(plan, current_slots, draft_bytes);
                     if s_without > current_slots {
                         let host_slots = if plan.tiered() { bank.host_slots() } else { 0 };
                         let held_with = plan.held_slots_runtime(current_slots, host_slots);
@@ -2723,6 +2817,44 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         }
 
         Ok(false)
+    }
+
+    /// Reachable expert-bank slot count if the drafter yields `freed_bytes`.
+    /// When the bank ceiling is `Whole` (`plan.whole_at(plan.ceiling)`), also
+    /// credits releasable `GraphSlots` and `Prefix` coalition room that yields
+    /// to cross the `Streamed -> Resident` cliff once the drafter steps aside.
+    fn bank_slots_after_drafter_yield(
+        &self,
+        plan: &crate::planning::ExpertBankPlan,
+        current_slots: u64,
+        freed_bytes: u64,
+    ) -> u64 {
+        let charge = |slots| {
+            plan.resident_charge(slots)
+                .expect("invariant violated: a bank plan charges every size within its ceiling")
+        };
+        let est = self.resources.ledgers().device().estimate();
+        let room_with_yield = if plan.whole_at(plan.ceiling) {
+            let releasable_gs = self.idle_class.bytes().min(est.cache_of(CacheKind::GraphSlots));
+            let releasable_prefix = est
+                .releasable_prefix()
+                .saturating_add(est.prefix_unlocked_spare());
+            est.bank_growth_room(
+                freed_bytes
+                    .saturating_add(releasable_gs)
+                    .saturating_add(releasable_prefix),
+                releasable_gs > 0,
+                plan.prefill_idle_class_bytes,
+            )
+        } else {
+            est.bank_growth_room(freed_bytes, false, plan.prefill_idle_class_bytes)
+        };
+        crate::experts::derived::slots_within(
+            freed_bytes.max(room_with_yield),
+            (current_slots, plan.ceiling),
+            &|s| Ok::<_, std::convert::Infallible>(charge(s)),
+        )
+        .unwrap_or_else(|never| match never {})
     }
 
     /// Open a pending runtime-yield restore or backed-off re-probe window at

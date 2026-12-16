@@ -4791,3 +4791,105 @@ fn switch_leave_unpipelined_plain_probe_never_poisons_pure_verify_1() {
         plain.cost() * 1000.0
     );
 }
+
+#[test]
+fn cover_reading_defers_neural_verify_and_never_poisons_steady_plain() {
+    use crate::DraftDecision;
+
+    let load = Arc::new(DraftLoad::default());
+    load.observe_streamed(Some(StreamedVerifyPrior {
+        regime_epoch: 1,
+        structural_epoch: 1,
+        verify_seconds: vec![0.010, 0.015, 0.020, 0.025],
+        cover_reading: true,
+        ..Default::default()
+    }));
+    let mut ctrl = DraftController::new(5, Arc::clone(&load));
+    let ctx = CONTEXT.next_power_of_two();
+
+    // 1. While `cover_reading == true`, `generate_with_pld` runs single-row
+    //    plain decode (never amplifying cold SSD misses with multi-row verify)
+    //    and cold 32.5 ms stalls never pollute `target_costs`.
+    for _ in 0..4 {
+        assert_eq!(
+            ctrl.generate_with_pld(5, CONTEXT, true, 0),
+            DraftDecision::Plain
+        );
+        ctrl.timed(
+            TimedLaunch::Target,
+            Some(LaunchDuration::settled(Duration::from_micros(32_500))),
+            1,
+            1,
+        );
+        ctrl.committed(&[TokenId(42)]);
+    }
+    assert!(
+        load.lock().target_costs.get(&(TargetRegimeId(Some(1)), ctx, 1)).is_none(),
+        "cold cover_reading stalls must never pollute target_costs"
+    );
+
+    // 2. Once `cover_reading` flips `true -> false`, `DraftController` resets
+    //    cleanly and immediately enables neural drafting on the warm bank.
+    load.observe_streamed(Some(StreamedVerifyPrior {
+        regime_epoch: 1,
+        structural_epoch: 1,
+        verify_seconds: vec![0.010, 0.015, 0.020, 0.025],
+        cover_reading: false,
+        ..Default::default()
+    }));
+    assert!(
+        matches!(
+            ctrl.generate_with_pld(5, CONTEXT, true, 0),
+            DraftDecision::Neural(g) if g > 0
+        ),
+        "neural drafting must resume immediately once cover_reading finishes"
+    );
+}
+
+#[test]
+fn dflash_adaptive_keeps_taps_on_plain_rounds_and_suppresses_when_yielded() {
+    use crate::{DFlash, Method};
+
+    let dflash = DFlash::new("dflash-taps-test", 5).unwrap().adaptive();
+    // Force plain rounds via cover_reading while drafter is still live in VRAM.
+    dflash.observe_streamed_prior(Some(StreamedVerifyPrior {
+        regime_epoch: 1,
+        structural_epoch: 1,
+        verify_seconds: vec![0.010, 0.015, 0.020, 0.025],
+        cover_reading: true,
+        ..Default::default()
+    }));
+    let state = dflash.create(None).unwrap();
+    assert!(
+        state.taps(),
+        "live DFlash must keep taps enabled on plain rounds to prevent skipped-token KV blindness"
+    );
+
+    dflash.observe_drafter_yielded(true);
+    assert!(
+        !state.taps(),
+        "runtime-yielded DFlash must suppress taps completely"
+    );
+}
+
+#[test]
+fn new_request_resets_plain_and_neural_streaks() {
+    let load = Arc::new(DraftLoad::default());
+    {
+        let mut state = load.lock();
+        state.plain_streak = 28;
+        state.neural_streak = 0;
+    }
+    assert_eq!(load.runtime_stats().plain_streak, 28);
+
+    let _next_req = DraftController::new(15, load.clone());
+    let stats = load.runtime_stats();
+    assert_eq!(
+        stats.plain_streak, 0,
+        "a new request must not inherit the previous request's plain_streak"
+    );
+    assert_eq!(
+        stats.neural_streak, 0,
+        "a new request must not inherit the previous request's neural_streak"
+    );
+}

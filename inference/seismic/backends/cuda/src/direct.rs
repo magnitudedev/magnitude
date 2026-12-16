@@ -887,6 +887,33 @@ impl DirectExternalOp {
         }
     }
 
+    /// Whether this external op is a `BatchMemOp` (whose stream memory wait/write
+    /// words can be updated via Tier-2 `ReplayUpdate::WordsOnly` without
+    /// rebinding kernel launches).
+    pub fn is_batch_mem_op(&self) -> bool {
+        matches!(self.inner, DirectExternalOpInner::BatchMemOp(_))
+    }
+
+    /// Append parameter binding words split across `launch_into` (stable launch
+    /// and buffer parameters) and `word_into` (`BatchMemOp` wait/write values
+    /// that advance monotonically per step), so steady-state whole-sequence
+    /// replays hit Tier-2 `ReplayUpdate::WordsOnly` instead of rebinding every
+    /// kernel node.
+    pub fn encode_split_binding_words(&self, launch_into: &mut Vec<u64>, word_into: &mut Vec<u64>) {
+        match &self.inner {
+            DirectExternalOpInner::BatchMemOp(ops) => {
+                launch_into.push(1);
+                launch_into.push(ops.len() as u64);
+                for &(kind, addr, val) in ops {
+                    word_into.push(kind.tag());
+                    word_into.push(addr);
+                    word_into.push(u64::from(val));
+                }
+            }
+            _ => self.encode_binding_words(launch_into),
+        }
+    }
+
     /// Append exact parameter binding words to `into` for `Replays` exact-match
     /// caching (so steady-state decode with fixed addresses does zero updates).
     pub fn encode_binding_words(&self, into: &mut Vec<u64>) {
@@ -3470,6 +3497,27 @@ extern "C" __global__ void mark(unsigned int* out, Words words, unsigned int* sc
         assert_ne!(dtoh, htod);
         assert_eq!(dtoh.structure_key(), (3, 1));
         assert_eq!(htod.structure_key(), (4, 1));
+
+        let mem_step1 = unsafe {
+            DirectExternalOp::batch_mem_op(vec![
+                (BatchOpKind::WaitGeq, 0x4000, 10),
+                (BatchOpKind::Write, 0x4004, 10),
+            ])
+        };
+        let mem_step2 = unsafe {
+            DirectExternalOp::batch_mem_op(vec![
+                (BatchOpKind::WaitGeq, 0x4000, 11),
+                (BatchOpKind::Write, 0x4004, 11),
+            ])
+        };
+        assert!(mem_step1.is_batch_mem_op());
+        assert!(!dtoh.is_batch_mem_op());
+        let (mut l1, mut w1) = (Vec::new(), Vec::new());
+        let (mut l2, mut w2) = (Vec::new(), Vec::new());
+        mem_step1.encode_split_binding_words(&mut l1, &mut w1);
+        mem_step2.encode_split_binding_words(&mut l2, &mut w2);
+        assert_eq!(l1, l2, "BatchMemOp value increments must keep launch_bound stable for Tier-2 WordsOnly");
+        assert_ne!(w1, w2, "BatchMemOp value increments must be recorded in word_bound");
         let mut words = Vec::new();
         dtoh.encode_binding_words(&mut words);
         htod.encode_binding_words(&mut words);

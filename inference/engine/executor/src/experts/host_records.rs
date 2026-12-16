@@ -2080,10 +2080,15 @@ impl HostRecords {
 
     /// Select up to `self.reserve.max(1)` coldest unheld records (never lent
     /// records while `lending`) to immediately free for active `tier_copy_dma`
-    /// prefill demand when `self.ready.len() <= self.pool`, bypassing
-    /// `file_lacked` and `graced.len()` reserve gating.
+    /// prefill demand when `self.lacked() > 0 && self.ready.len() <= self.pool`,
+    /// bypassing `file_lacked` and `graced.len()` reserve gating.
+    ///
+    /// A complete host tier (`self.lacked() == 0`) can never receive a landing
+    /// and may have `POLICY_RESOLVED == 1` published on the device; evicting
+    /// from it mid-flight would violate `POLICY_RESOLVED == 1` on the very next
+    /// decode step.
     pub fn reclaim_victims_for_scratch_dma<K: Ord + Copy>(&self, rank: impl Rank<K>, lending: bool) -> Vec<(u32, Staged)> {
-        if self.has_ready_beyond_pool() {
+        if self.lacked() == 0 || self.has_ready_beyond_pool() {
             return Vec::new();
         }
         let need = self.reserve.max(1);
@@ -4477,6 +4482,39 @@ mod tests {
             lacking,
             vec![(0, 4), (0, 5), (0, 6), (0, 7), (1, 4), (1, 5), (1, 6), (1, 7)],
             "lacking must contain only owned experts"
+        );
+    }
+
+    #[test]
+    fn reclaim_victims_for_scratch_dma_never_evicts_complete_settled_tier() {
+        // 1 layer with 4 experts, 6 records with 2 lent -> 4 unlent records.
+        // Once all 4 experts are kept outside `0..2`, the host tier is complete
+        // and settled (`POLICY_RESOLVED == 1`). Claiming the 2 lent records
+        // leaves `ready == 0 <= pool`, which previously tricked
+        // `reclaim_victims_for_scratch_dma` into evicting kept experts mid-flight
+        // and tripping the `POLICY_RESOLVED == 0` invariant on the next decode.
+        let mut host = HostRecords::new(
+            6,
+            2,
+            vec![(0, 4, None)],
+            Resolution::BeforeStamp,
+            (2, 0),
+            inbound(1),
+        );
+        for expert in 0..4 {
+            let Claim::Taken(grant) = host.claim_unconditional((0, expert), Taking::Ahead) else {
+                panic!("expected unconditional claim for expert {expert}");
+            };
+            host.landed(grant.record(), (0, expert), Some(1), Kept::Alone);
+        }
+        assert_eq!(host.lacked(), 0);
+        assert!(host.settled(), "all experts kept outside 0..lent");
+        let (ok, unmapped) = host.lease_records(ScratchGroup::at(2, 1), None, |_, _| 0u64, true, None);
+        assert!(ok && unmapped.is_empty());
+        assert!(!host.has_ready_beyond_pool(), "all unlent records hold experts and lent are claimed");
+        assert!(
+            host.reclaim_victims_for_scratch_dma(|_, _| 0u64, true).is_empty(),
+            "complete/settled host tier must never evict kept experts for scratch DMA"
         );
     }
 }

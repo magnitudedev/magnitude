@@ -522,52 +522,80 @@ impl State {
 
     /// Maximum net bytes evicting `CacheKind::Prefix` can actually release from
     /// `held()` across all state pools, honoring each pool's physical block
-    /// floor:
-    ///
-    /// For a state pool `key` with physical allocation `pool_allocated`,
-    /// logical holdings `pool_held = other_held + prefix_held`, and block
-    /// granularity `block`:
-    /// - Current pool contribution to `held()` is `max(pool_held, pool_allocated)`.
-    /// - If `key` holds any [`Reclaim::Backed`] `Prefix` entries, their
-    ///   reclaimer can vacate slabs and shrink `StateStore` down to the blocks
-    ///   physically pinned by active non-prefix holdings
-    ///   (`CommittedKind::Request(_)` and `CommittedKind::Backing(_)`):
-    ///   `min_allocated = pool_allocated.min(pinned_physical.div_ceil(block) * block)`.
-    ///   Logical [`CommittedKind::RequestSlot`] reservations pin no physical
-    ///   slabs when idle, so evicting backed `Prefix` at idle returns the full
-    ///   emptied block(s).
-    /// - If `key` holds only [`Reclaim::Unbacked`] `Prefix` entries, no
-    ///   reclaimer can shrink `pool_allocated`, so `min_allocated = pool_allocated`.
-    /// - Therefore evicting `prefix_held` can reduce `held()` by at most
-    ///   `(max(pool_held, pool_allocated) - max(other_held, min_allocated)).min(prefix_held)`.
-    ///
-    /// Preserves monotonicity: inserting `CacheKind::Prefix` into spare
-    /// granules of a pinned multi-granule state pool block (or an unbacked
-    /// prefix over an existing pool block) can never fabricate phantom room in
-    /// `yielding_cache()`, `hold_room()`, or `grow_room()`.
+    /// floor ([`Self::releasable_pooled_caches`]).
     pub(super) fn releasable_prefix(&self) -> u64 {
+        self.releasable_pooled_caches().1
+    }
+
+    /// Net bytes releasable from `held()` across non-`Records` pools by:
+    /// 1. `releasable_spare`: backed `CacheKind::Spare` alone (honoring
+    ///    `(pinned_physical + prefix_held)` rounded up to pool blocks),
+    /// 2. `releasable_prefix`: `CacheKind::Prefix` (honoring `pinned_physical`
+    ///    rounded up to pool blocks, strictly `<= total_prefix`), and
+    /// 3. `prefix_unlocked_spare`: additional backed `CacheKind::Spare` in the
+    ///    same state pool blocks that becomes free once backed `Prefix` evicts
+    ///    (disjoint from both `releasable_spare` and `releasable_prefix` so
+    ///    `spare + prefix + prefix_unlocked_spare` never double-counts).
+    pub(super) fn releasable_pooled_caches(&self) -> (u64, u64, u64) {
         let total_prefix = self.cache_of[CacheKind::Prefix.index()];
-        if total_prefix == 0 {
-            return 0;
+        let total_spare = self.cache_of[CacheKind::Spare.index()];
+        if total_prefix == 0 && total_spare == 0 {
+            return (0, 0, 0);
         }
-        // Per-pool `(key, prefix_held, has_backed_prefix, pinned_physical)`.
-        let mut by_pool: Vec<(PoolKey, u64, bool, u64)> = Vec::with_capacity(2);
-        let mut unpooled = 0u64;
+        struct PoolReleasable {
+            key: PoolKey,
+            prefix_held: u64,
+            has_backed_prefix: bool,
+            spare_held: u64,
+            has_backed_spare: bool,
+            pinned_physical: u64,
+        }
+        let mut by_pool: Vec<PoolReleasable> = Vec::with_capacity(2);
+        let mut unpooled_prefix = 0u64;
         for (&id, entry) in &self.held {
-            if entry.bytes == 0 || entry.holding != Holding::Cache(CacheKind::Prefix) {
+            if entry.bytes == 0 {
                 continue;
             }
             let backed = matches!(self.reclaim.get(&id), Some(super::admission::Reclaim::Backed(_)));
-            match self.entry_pool_key(id, entry.holding) {
-                Some(key) => {
-                    if let Some((_, sum, has_backed, _)) = by_pool.iter_mut().find(|(k, _, _, _)| *k == key) {
-                        *sum = sum.saturating_add(entry.bytes);
-                        *has_backed |= backed;
-                    } else {
-                        by_pool.push((key, entry.bytes, backed, 0));
+            match entry.holding {
+                Holding::Cache(CacheKind::Prefix) => match self.entry_pool_key(id, entry.holding) {
+                    Some(key) => {
+                        if let Some(p) = by_pool.iter_mut().find(|p| p.key == key) {
+                            p.prefix_held = p.prefix_held.saturating_add(entry.bytes);
+                            p.has_backed_prefix |= backed;
+                        } else {
+                            by_pool.push(PoolReleasable {
+                                key,
+                                prefix_held: entry.bytes,
+                                has_backed_prefix: backed,
+                                spare_held: 0,
+                                has_backed_spare: false,
+                                pinned_physical: 0,
+                            });
+                        }
+                    }
+                    None => unpooled_prefix = unpooled_prefix.saturating_add(entry.bytes),
+                },
+                Holding::Cache(CacheKind::Spare) => {
+                    if let Some(key) = self.entry_pool_key(id, entry.holding) {
+                        if !matches!(key, PoolKey::Records(_)) {
+                            if let Some(p) = by_pool.iter_mut().find(|p| p.key == key) {
+                                p.spare_held = p.spare_held.saturating_add(entry.bytes);
+                                p.has_backed_spare |= backed;
+                            } else {
+                                by_pool.push(PoolReleasable {
+                                    key,
+                                    prefix_held: 0,
+                                    has_backed_prefix: false,
+                                    spare_held: entry.bytes,
+                                    has_backed_spare: backed,
+                                    pinned_physical: 0,
+                                });
+                            }
+                        }
                     }
                 }
-                None => unpooled = unpooled.saturating_add(entry.bytes),
+                _ => {}
             }
         }
         if !by_pool.is_empty() {
@@ -588,46 +616,80 @@ impl State {
                     let rank = key.map_or(0, PoolKey::rank);
                     let history = entry.bytes.saturating_sub(recurrent);
                     if history > 0 {
-                        if let Some((_, _, _, pinned)) = by_pool
-                            .iter_mut()
-                            .find(|(k, _, _, _)| *k == PoolKey::HistoryState(rank))
-                        {
-                            *pinned = pinned.saturating_add(history);
+                        if let Some(p) = by_pool.iter_mut().find(|p| p.key == PoolKey::HistoryState(rank)) {
+                            p.pinned_physical = p.pinned_physical.saturating_add(history);
                         }
                     }
-                    if let Some((_, _, _, pinned)) = by_pool
-                        .iter_mut()
-                        .find(|(k, _, _, _)| *k == PoolKey::RecurrentState(rank))
-                    {
-                        *pinned = pinned.saturating_add(recurrent);
+                    if let Some(p) = by_pool.iter_mut().find(|p| p.key == PoolKey::RecurrentState(rank)) {
+                        p.pinned_physical = p.pinned_physical.saturating_add(recurrent);
                     }
                 } else if let Some(key) = key {
-                    if let Some((_, _, _, pinned)) = by_pool.iter_mut().find(|(k, _, _, _)| *k == key) {
-                        *pinned = pinned.saturating_add(entry.bytes);
+                    if let Some(p) = by_pool.iter_mut().find(|p| p.key == key) {
+                        p.pinned_physical = p.pinned_physical.saturating_add(entry.bytes);
                     }
                 }
             }
         }
-        let mut releasable = unpooled;
-        for (key, prefix_held, has_backed, pinned_physical) in by_pool {
-            let Some(pool) = self.pool(key) else {
-                releasable = releasable.saturating_add(prefix_held);
+        let mut releasable_spare = 0u64;
+        let mut releasable_prefix = unpooled_prefix;
+        let mut prefix_unlocked_spare = 0u64;
+        for p in by_pool {
+            let Some(pool) = self.pool(p.key) else {
+                releasable_prefix = releasable_prefix.saturating_add(p.prefix_held);
                 continue;
             };
             let pool_allocated = self.held[&pool.entry].allocated;
-            let pool_held = self.pooled_held(key);
-            let other_held = pool_held.saturating_sub(prefix_held);
+            let pool_held = self.pooled_held(p.key);
             let block = pool.block.get();
-            let min_allocated = if has_backed {
-                pool_allocated.min(pinned_physical.div_ceil(block).saturating_mul(block))
-            } else {
-                pool_allocated
-            };
             let total_before = pool_held.max(pool_allocated);
-            let total_after = other_held.max(min_allocated);
-            releasable = releasable.saturating_add(total_before.saturating_sub(total_after).min(prefix_held));
+            // 1. Backed non-Records `Spare` releasable without evicting `Prefix`.
+            let spare_rel = if p.has_backed_spare && p.spare_held > 0 {
+                let pinned_for_spare = p.pinned_physical.saturating_add(p.prefix_held);
+                let min_alloc_spare = pool_allocated.min(pinned_for_spare.div_ceil(block).saturating_mul(block));
+                let other_non_spare = pool_held.saturating_sub(p.spare_held);
+                let after_spare = other_non_spare.max(min_alloc_spare);
+                total_before.saturating_sub(after_spare).min(p.spare_held)
+            } else {
+                0
+            };
+            // 2. `Prefix` bytes releasable (capped at `p.prefix_held`).
+            let prefix_rel = if p.prefix_held > 0 {
+                let other_non_prefix = pool_held.saturating_sub(p.prefix_held);
+                let min_alloc_prefix = if p.has_backed_prefix {
+                    pool_allocated.min(p.pinned_physical.div_ceil(block).saturating_mul(block))
+                } else {
+                    pool_allocated
+                };
+                let after_prefix = other_non_prefix.max(min_alloc_prefix);
+                total_before.saturating_sub(after_prefix).min(p.prefix_held)
+            } else {
+                0
+            };
+            // 3. Additional backed `Spare` in the same pool block(s) unlocked
+            //    when backed `Prefix` is evicted (e.g. a 128 MiB state block
+            //    holding 40 MiB Prefix + 88 MiB Spare with 0 active requests).
+            let unlocked_spare = if p.has_backed_prefix && p.has_backed_spare && p.prefix_held > 0 && p.spare_held > spare_rel {
+                let combined_cache = p.prefix_held.saturating_add(p.spare_held);
+                let other_neither = pool_held.saturating_sub(combined_cache);
+                let min_alloc_both = pool_allocated.min(p.pinned_physical.div_ceil(block).saturating_mul(block));
+                let after_both = other_neither.max(min_alloc_both);
+                let combined_rel = total_before.saturating_sub(after_both).min(combined_cache);
+                combined_rel
+                    .saturating_sub(spare_rel)
+                    .saturating_sub(prefix_rel)
+                    .min(p.spare_held.saturating_sub(spare_rel))
+            } else {
+                0
+            };
+            releasable_spare = releasable_spare.saturating_add(spare_rel);
+            releasable_prefix = releasable_prefix.saturating_add(prefix_rel);
+            prefix_unlocked_spare = prefix_unlocked_spare.saturating_add(unlocked_spare);
         }
-        releasable.min(total_prefix)
+        (
+            releasable_spare.min(total_spare),
+            releasable_prefix.min(total_prefix),
+            prefix_unlocked_spare.min(total_spare.saturating_sub(releasable_spare)),
+        )
     }
 
     fn cache_kind_yields_to_bank(&self, other: CacheKind) -> bool {

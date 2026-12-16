@@ -1280,3 +1280,27 @@ fn wake_residency_keeps_resize_handoff_open_and_stop_serving_fails_fast() {
     handle2.join().expect("closed shrink thread joined");
     assert!(errored, "shrink_outcome on closed ResizeHandoff must return Err");
 }
+
+/// Regression test (#413): `Ask::BeginRehome` (`ask.waits() == true`) must call
+/// `self.events().notify()` after `between_flights` posts the ask; otherwise a
+/// sleeping `expert-residency` thread never wakes at idle and deadlocks into
+/// the 5-second watchdog `SIGABRT`.
+#[test]
+fn begin_rehome_wakes_sleeping_residency_without_deadlock() {
+    let harness = lending("begin-rehome-wakes-idle", EXPERTS, 4, 1, 3, DECODE, 7, Placer::Tier, true);
+    let shared = Arc::clone(harness.watcher.shared());
+
+    // Give `expert-residency` time to settle into its idle `events.wait(seen)`.
+    std::thread::sleep(std::time::Duration::from_millis(50));
+
+    let rehome_shared = shared.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        let res = rehome_shared.run_rehome_transaction(|_plans, _committed| Ok(()));
+        let _ = tx.send(res.map(|_| ()));
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(2))
+        .expect("begin_rehome must wake sleeping expert-residency instead of deadlocking")
+        .expect("begin_rehome succeeds at idle");
+    handle.join().expect("begin_rehome thread joined");
+}

@@ -738,15 +738,129 @@ impl ExecutionPlanDraft {
         if self.load.bank.as_ref().is_some_and(|bank| !bank.reaches_whole()) {
             return placed(figures, Placing::Short { ceiling, short: None });
         }
-        let mut last_short = None;
         let whole_budget = budget.for_streamable_whole();
+        let mut last_short = match self.try_place_whole_streamable(
+            &ceiling,
+            definition,
+            bound,
+            held,
+            &whole_budget,
+            confirm,
+            &mut figures,
+        )? {
+            Ok((draft, charge, found)) => return placed(figures, Placing::Whole { draft, charge, found }),
+            Err(short) => short,
+        };
+        let keep_closer = |last: &mut Option<(u64, u64)>, next: Option<(u64, u64)>| {
+            if let Some(short) = next {
+                if last.is_none_or(|(req, avail)| short.0.saturating_sub(short.1) < req.saturating_sub(avail)) {
+                    *last = Some(short);
+                }
+            }
+        };
+        // Step down `max_drafting_slots` (preserving full proposal width and
+        // full prefill rows) before giving up on Whole/Resident placement for
+        // a streamable MoE model with a drafter: avoids letting 16-32x batched
+        // draft readout workspace (~130-240 MB) push a fitting model off the
+        // cliff into Streamed.
+        if self.policy.method.drafts() && self.policy.limits.max_drafting_slots > 1 {
+            for slots in drafting_slots_ladder(self.policy.limits.max_drafting_slots) {
+                let stepped = self.with_drafting_slots_cap(slots);
+                let stepped_ceiling = BankCeiling {
+                    whole: ceiling.whole.with_drafting_slots_cap(slots),
+                    ceiling: ceiling.ceiling,
+                    places: ceiling.places,
+                };
+                let mut stepped_figures = PlacementFigures {
+                    pricing: self.device.graph_pricing,
+                    form: None,
+                    bank: None,
+                    resident: None,
+                };
+                match stepped.try_place_whole_streamable(
+                    &stepped_ceiling,
+                    definition,
+                    bound,
+                    held,
+                    &whole_budget,
+                    confirm,
+                    &mut stepped_figures,
+                )? {
+                    Ok((draft, charge, found)) => {
+                        return placed(stepped_figures, Placing::Whole { draft, charge, found });
+                    }
+                    Err(short) => keep_closer(&mut last_short, short),
+                }
+            }
+        }
+        // If Whole/Resident is still slightly short due to the elastic
+        // `prefill_arena` (e.g. 240 MB at 1024 rows), step `max_prefill_rows`
+        // down to `WHOLE_PREFILL_ROWS_FLOOR` (256 rows, still GEMM-saturated)
+        // before falling into Streamed.
+        const WHOLE_PREFILL_ROWS_FLOOR: usize = 256;
+        if self.policy.limits.max_prefill_rows > WHOLE_PREFILL_ROWS_FLOOR {
+            let (base, base_whole) = if self.policy.method.drafts() && self.policy.limits.max_drafting_slots > 1 {
+                (self.with_drafting_slots_cap(1), ceiling.whole.with_drafting_slots_cap(1))
+            } else {
+                (self.clone(), ceiling.whole.clone())
+            };
+            for rows in prefill_rows_ladder(base.policy.limits.max_prefill_rows)
+                .into_iter()
+                .filter(|&rows| rows >= WHOLE_PREFILL_ROWS_FLOOR)
+            {
+                let stepped = base.with_prefill_rows_cap(rows);
+                let places = prompt_places_at(stepped.policy.limits, definition.decoder.context_limit).max(1);
+                let stepped_whole = base_whole.with_prefill_rows_cap(rows).with_chain(places)?;
+                let stepped_ceiling = BankCeiling {
+                    whole: stepped_whole,
+                    ceiling: ceiling.ceiling,
+                    places: NonZeroUsize::new(usize::try_from(places).unwrap_or(usize::MAX))
+                        .map_or(ceiling.places, PassLaunches::new),
+                };
+                let mut stepped_figures = PlacementFigures {
+                    pricing: self.device.graph_pricing,
+                    form: None,
+                    bank: None,
+                    resident: None,
+                };
+                match stepped.try_place_whole_streamable(
+                    &stepped_ceiling,
+                    definition,
+                    bound,
+                    held,
+                    &whole_budget,
+                    confirm,
+                    &mut stepped_figures,
+                )? {
+                    Ok((draft, charge, found)) => {
+                        return placed(stepped_figures, Placing::Whole { draft, charge, found });
+                    }
+                    Err(short) => keep_closer(&mut last_short, short),
+                }
+            }
+        }
+        placed(figures, Placing::Short { ceiling, short: last_short })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_place_whole_streamable<C: HeldCharge, T, E: From<PlanError>>(
+        &self,
+        ceiling: &BankCeiling,
+        definition: &ModelDefinition,
+        bound: HeldBound,
+        held: &mut HeldCharges<C>,
+        whole_budget: &super::MemoryBudget,
+        confirm: &mut impl FnMut(&Self, &AssessmentMemoryCharge) -> Result<Result<T, NonZeroU64>, E>,
+        figures: &mut PlacementFigures,
+    ) -> Result<Result<(Self, C, T), Option<(u64, u64)>>, E> {
+        let mut last_short = None;
         let experts = ceiling.whole.bank().max_slots();
         let whole_cap = self.whole_pass_cap(definition)?;
         if ceiling.whole.bank().whole_at(ceiling.ceiling) {
             let mut fitting = Vec::new();
             for pass in super::pass_ladder(ceiling.places.min(whole_cap)) {
                 let draft = ceiling.whole.resized(experts, experts, pass)?;
-                let charge = held.charge(definition, &draft, &whole_budget)?;
+                let charge = held.charge(definition, &draft, whole_budget)?;
                 let fit = whole_budget.fit_whole(&draft, charge.charge())?;
                 figures.bank = Some(Need { fit: Some(fit), terms: NeedTerms::of(&draft, charge.charge())? });
                 if fit.short.is_some() {
@@ -760,7 +874,7 @@ impl ExecutionPlanDraft {
                     Ok(found) => {
                         debug_assert!(draft.bank().whole());
                         figures.form = Some(WholeForm::Bank);
-                        return placed(figures, Placing::Whole { draft, charge, found });
+                        return Ok(Ok((draft, charge, found)));
                     }
                     Err(_) => {
                         last_short = Some((fit.limiting_required, fit.limiting_available));
@@ -771,7 +885,7 @@ impl ExecutionPlanDraft {
         let mut startup_fallback: Option<Box<(Self, C, super::WholeFit)>> = None;
         for places in self.whole_chains(definition, bound)?.into_iter().flatten() {
             let resident = self.held_whole_at(definition, places)?;
-            let charge = held.charge(definition, &resident, &whole_budget)?;
+            let charge = held.charge(definition, &resident, whole_budget)?;
             let fit = whole_budget.fit_whole_resident(&resident, charge.charge(), places)?;
             figures.resident = Some(Need { fit: Some(fit), terms: NeedTerms::of(&resident, charge.charge())? });
             if fit.short.is_some() {
@@ -791,7 +905,7 @@ impl ExecutionPlanDraft {
                 match confirm(&resident, charge.charge())? {
                     Ok(found) => {
                         figures.form = Some(WholeForm::Resident);
-                        return placed(figures, Placing::Whole { draft: resident, charge, found });
+                        return Ok(Ok((resident, charge, found)));
                     }
                     Err(_) => {
                         last_short = Some((fit.limiting_required, fit.limiting_available));
@@ -805,14 +919,14 @@ impl ExecutionPlanDraft {
             match confirm(&resident, charge.charge())? {
                 Ok(found) => {
                     figures.form = Some(WholeForm::Resident);
-                    return placed(figures, Placing::Whole { draft: resident, charge, found });
+                    return Ok(Ok((resident, charge, found)));
                 }
                 Err(_) => {
                     last_short = Some((fit.limiting_required, fit.limiting_available));
                 }
             }
         }
-        placed(figures, Placing::Short { ceiling, short: last_short })
+        Ok(Err(last_short))
     }
 
     /// The second stage, for experts no whole plan holds: the bank the room
@@ -856,6 +970,25 @@ impl ExecutionPlanDraft {
                 };
                 return narrowed.streamed_in(narrow_ceiling, bound, definition, prices, held, budget, confirm);
             }
+        }
+        // On a streamed MoE bank, target verify launches are bounded by
+        // `decode_rows` (`<= VERIFY_ROWS = 16`). Keeping `max_drafting_slots`
+        // at 16–32 for a block drafter (DFlash/DSpark) inflates the shared
+        // readout workspace (`slots * proposals * vocab`) and recorded draft
+        // graphs by ~160–240 MB, stealing resident expert slots for concurrent
+        // draft batches that a streamed bank can never verify at once. Cap to 4
+        // concurrent drafting slots while preserving full proposal width.
+        const STREAMED_BLOCK_DRAFTING_SLOTS_CAP: usize = 4;
+        if matches!(self.policy.method, crate::PlannedMethod::DFlash { .. })
+            && self.policy.limits.max_drafting_slots > STREAMED_BLOCK_DRAFTING_SLOTS_CAP
+        {
+            let capped = self.with_drafting_slots_cap(STREAMED_BLOCK_DRAFTING_SLOTS_CAP);
+            let capped_ceiling = BankCeiling {
+                whole: ceiling.whole.with_drafting_slots_cap(STREAMED_BLOCK_DRAFTING_SLOTS_CAP),
+                ceiling: ceiling.ceiling,
+                places: ceiling.places,
+            };
+            return capped.streamed_in(capped_ceiling, bound, definition, prices, held, budget, confirm);
         }
         let (ceiling, settled) = match self.with_paths(ceiling, bound, definition, prices, held, budget, confirm)? {
             Ok(settled) => settled,
@@ -2243,15 +2376,29 @@ impl ExecutionPlanDraft {
             if bank_slots >= whole.bank().max_slots() && pass > whole_cap {
                 break;
             }
-            // Steady-state decode runs with `IdleClass` (`CacheKind::GraphSlots`)
-            // reclaimable by `CacheKind::Bank` growth, matching `settle_bank_at`'s
-            // `room + slack` bank sizing (`bank_slots`).
-            // During prefill, however, the prompt group's `pass_working_set`
-            // (`idle_class + chained_window`) physically coexists with the bank,
-            // shrinking live prefill residency to `prefill_slots` and requiring
-            // `evicted_bytes` to be reloaded once prefill ends (`refill_seconds`).
+            // Price the true decode + prefill cost of `pass_working_set`
+            // (`idle_class + chained_window`):
+            // 1. Keeping `IdleClass` (`CacheKind::GraphSlots`) warm across decode
+            //    permanently leaves `serving_room - idle_class` for the expert
+            //    bank (`warm_decode_slots`), since bank growth does not
+            //    cannibalize warm `GraphSlots` (and WDDM `prefill_commit_reserve`
+            //    holds `idle_class` out of VRAM bank headroom).
+            // 2. Evicting `IdleClass` and regrowing the bank after each prompt
+            //    recovers `bank_slots` eventually, but pays `refill_seconds`
+            //    plus degraded decode while the `evicted_slots` cold slots
+            //    re-populate after prefill.
+            // Take the faster of the two regimes so oversized `pass` widths
+            // (e.g. `pass=8..16` eating 2.8–4.9 GB of VRAM on a 100%-RAM
+            // partial bank) are priced honestly against their decode cost.
             let decode_host = whole.bank().host_ceiling_at(bank_slots).unwrap_or(0);
             let decode_held = whole.bank().held_slots(bank_slots, decode_host);
+            let warm_decode_slots = slots_within(
+                serving_room.saturating_sub(idle_class),
+                (points[0], *ceiling),
+                &reserved,
+            )?;
+            let warm_decode_host = whole.bank().host_ceiling_at(warm_decode_slots).unwrap_or(0);
+            let warm_decode_held = whole.bank().held_slots(warm_decode_slots, warm_decode_host);
             let pass_working_set = idle_class.saturating_add(chained_window);
             let prefill_room = serving_room
                 .saturating_add(park_host)
@@ -2267,14 +2414,26 @@ impl ExecutionPlanDraft {
                 chunk_div,
                 experts_shared,
             };
-            let seconds = rates.decode_steps_per_s * prices.step_seconds(&decode_held)
+            let prompt_seconds = prices.prompt_seconds_for(
+                charge.held_pass.get() as u64,
+                &prefill_held,
+                pass_form,
+            );
+            let decode_step_full = prices.step_seconds(&decode_held);
+            let decode_step_warm = prices.step_seconds(&warm_decode_held);
+            let decode_step_prefill = prices.step_seconds(&prefill_held);
+            let seconds_keep_warm = rates.decode_steps_per_s * decode_step_warm
+                + rates.requests_per_s * (prompt_seconds + park_seconds);
+            let evicted_slots = bank_slots.saturating_sub(prefill_slots);
+            let selected = whole.bank().selected().max(1) as f64;
+            let decode_per_req = (rates.decode_steps_per_s / rates.requests_per_s.max(1e-9)).max(0.0);
+            let cold_steps = ((evicted_slots as f64) / (0.5 * selected)).min(decode_per_req);
+            let cold_decode_penalty =
+                cold_steps * 0.5 * (decode_step_prefill - decode_step_full).max(0.0);
+            let seconds_evict_regrow = rates.decode_steps_per_s * decode_step_full
                 + rates.requests_per_s
-                    * (prices.prompt_seconds_for(
-                        charge.held_pass.get() as u64,
-                        &prefill_held,
-                        pass_form,
-                    ) + refill_seconds
-                      + park_seconds);
+                    * (prompt_seconds + refill_seconds + cold_decode_penalty + park_seconds);
+            let seconds = seconds_keep_warm.min(seconds_evict_regrow);
             if chosen.as_ref().is_none_or(|best| seconds <= best.seconds) {
                 chosen = Some(ChosenPassCandidate {
                     pass,

@@ -2378,6 +2378,12 @@ impl ExpertBank {
 
                 // 3. Loop across eviction passes until `total_returned >= need`,
                 //    the tier reaches its floor, or nothing further can evict.
+                let reclaim_started = Instant::now();
+                let mut wait_quiet_ms = 0.0f64;
+                let mut shrink_ms = 0.0f64;
+                let mut release_ms = 0.0f64;
+                let mut wb_retries = 0u32;
+                let mut passes = 0u32;
                 let mut total_returned = 0u64;
                 let mut total_released = 0u64;
                 let mut evicted_any = false;
@@ -2392,6 +2398,7 @@ impl ExpertBank {
                 let charge = |at| Ok::<_, std::convert::Infallible>(charge_fn(&self.counts, at));
 
                 while total_returned < need {
+                    passes += 1;
                     let deficit = need - total_returned;
                     let mut flushed = self
                         .cache
@@ -2401,8 +2408,10 @@ impl ExpertBank {
                         .map_err(|error| ShrinkError::Reclaim(ReclaimError::Invariant(error.to_string())))?;
                     if flushed == 0 && stores.has_free_block() {
                         if _traffic.is_none() {
+                            let t_q = Instant::now();
                             _traffic = Some(self.watcher.shared().hold_traffic());
                             self.watcher.shared().wait_traffic_quiet().map_err(|e| ShrinkError::Reclaim(ReclaimError::Invariant(e)))?;
+                            wait_quiet_ms += t_q.elapsed().as_secs_f64() * 1000.0;
                         }
                         flushed = self
                             .cache
@@ -2444,23 +2453,30 @@ impl ExpertBank {
                     };
 
                     if _traffic.is_none() {
+                        let t_q = Instant::now();
                         _traffic = Some(self.watcher.shared().hold_traffic());
                         self.watcher.shared().wait_traffic_quiet().map_err(|e| ShrinkError::Reclaim(ReclaimError::Invariant(e)))?;
+                        wait_quiet_ms += t_q.elapsed().as_secs_f64() * 1000.0;
                     }
                     let evicting = self.evicting(tier);
                     let charged = stores.charged();
                     let candidates = self
                         .candidates(tier, (shallowest, deepest))
                         .map_err(|error| ShrinkError::Reclaim(ReclaimError::Invariant(error.to_string())))?;
-                    let Evicted { slots, records, .. } = match self
+                    let t_s = Instant::now();
+                    let outcome = self
                         .watcher
                         .shared()
                         .shrink_outcome(evicting, candidates, None)
-                        .map_err(|e| ShrinkError::Reclaim(ReclaimError::Invariant(e)))?
-                    {
+                        .map_err(|e| ShrinkError::Reclaim(ReclaimError::Invariant(e)))?;
+                    shrink_ms += t_s.elapsed().as_secs_f64() * 1000.0;
+                    let Evicted { slots, records, .. } = match outcome {
                         crate::experts::watcher::ShrinkOutcome::Evicted(evicted) => evicted,
                         crate::experts::watcher::ShrinkOutcome::WritingBack => {
+                            wb_retries += 1;
+                            let t_q = Instant::now();
                             self.watcher.shared().wait_traffic_quiet().map_err(|e| ShrinkError::Reclaim(ReclaimError::Invariant(e)))?;
+                            wait_quiet_ms += t_q.elapsed().as_secs_f64() * 1000.0;
                             continue;
                         }
                         crate::experts::watcher::ShrinkOutcome::Unavailable => break,
@@ -2478,9 +2494,11 @@ impl ExpertBank {
                             }
                         }
                     }
+                    let t_r = Instant::now();
                     let (released, returned) = self
                         .release_evicted(&stores, tier, to, charged, &records, Some(deficit))
                         .map_err(|error| ShrinkError::Reclaim(ReclaimError::Invariant(error.to_string())))?;
+                    release_ms += t_r.elapsed().as_secs_f64() * 1000.0;
                     evicted_any = true;
                     current_from = to;
                     total_released = total_released.saturating_add(released);
@@ -2488,6 +2506,7 @@ impl ExpertBank {
                 }
 
                 if evicted_any {
+                    let total_ms = reclaim_started.elapsed().as_secs_f64() * 1000.0;
                     tracing::info!(
                         ?holding,
                         from = initial_from,
@@ -2495,6 +2514,12 @@ impl ExpertBank {
                         need,
                         released = total_released,
                         returned = total_returned,
+                        passes,
+                        wb_retries,
+                        wait_quiet_ms = format_args!("{wait_quiet_ms:.1}"),
+                        shrink_ms = format_args!("{shrink_ms:.1}"),
+                        release_ms = format_args!("{release_ms:.1}"),
+                        total_ms = format_args!("{total_ms:.1}"),
                         "expert bank reclaimed synchronously for admission"
                     );
                 }

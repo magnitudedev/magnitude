@@ -747,18 +747,6 @@ impl RoundStage {
     fn has_transaction(&self) -> bool {
         matches!(self, Self::Entering { .. } | Self::Drafting(_))
     }
-
-    fn is_drafting(&self) -> bool {
-        matches!(
-            self,
-            Self::Entering {
-                resume_draft: Some(_),
-                ..
-            } | Self::ResumeDraft(_)
-                | Self::Drafting(_)
-                | Self::Proposed { .. }
-        )
-    }
 }
 
 #[derive(Clone)]
@@ -1735,21 +1723,14 @@ impl MethodState for DrafterState {
         Ok(MethodEffects::default())
     }
 
-    /// A drafter whose feature costs the step nothing, or one without the
-    /// controller, takes every round's. Under the controller a fused-taps
-    /// drafter takes one only for the next round's draft: from a round that
-    /// drafted (its rows' successors are the next draft's pairs) or one
-    /// preparing to draft, so a round drafting nothing costs a plain step.
+    /// Publish target features on every round while the drafter is live in VRAM
+    /// (`!is_drafter_yielded()`), keeping own-history cross-attention drafters
+    /// (DFlash/DSpark and MTP) gap-free across temporary plain decode phases so
+    /// re-probing never suffers skipped-token KV blindness (`skipped > 0`).
+    /// When the drafter is runtime-yielded, suppresses feature publication
+    /// completely so plain decode pays zero tap/fusion overhead.
     fn taps(&self) -> bool {
-        if self.is_drafter_yielded() {
-            return false;
-        }
-        match &self.width {
-            WidthPolicy::Adaptive(control) if self.drafter.fuses_taps() => {
-                self.round.is_drafting() || control.preparing()
-            }
-            _ => true,
-        }
+        !self.is_drafter_yielded()
     }
 
     fn publishes_behind(&self) -> bool {
