@@ -525,6 +525,46 @@ describe("models list and model details", () => {
     })
     expect(rowOf(renderModelsList(statusView({ models: [downloading] })), ADDED_MODEL_ID)).not.toContain("Update available")
   })
+
+  it("sorts models list by speed or size when requested and places assessing models at the bottom", () => {
+    const withSpeed = (modelId: string, displayName: string, storageBytes: number, speed: number): LocalModel => {
+      const base = makeFoundModel({
+        modelId: HuggingFaceFormModelIdSchema.make(modelId),
+        storageBytes,
+        presentation: { ...makeFoundModel().presentation, displayName },
+      })
+      if (base.servingState._tag !== "Assessed" || base.servingState.assessment._tag !== "Fits") return base
+      return {
+        ...base,
+        servingState: {
+          ...base.servingState,
+          assessment: {
+            ...base.servingState.assessment,
+            residency: {
+              _tag: "Resident",
+              performance: { _tag: "Estimated", samples: [{ contextTokens: 32_768, estimatedTokensPerSecond: speed }] },
+            },
+          },
+        },
+      }
+    }
+    const slow = withSpeed("hf:org/slow/slow.gguf", "Alpha Slow", 16e9, 18)
+    const fast = withSpeed("hf:org/fast/fast.gguf", "Zulu Fast", 2e9, 54)
+    const pending = makeFoundModel({
+      modelId: HuggingFaceFormModelIdSchema.make("hf:org/pending/pending.gguf"),
+      storageBytes: 8e9,
+      presentation: { ...makeFoundModel().presentation, displayName: "Beta Pending" },
+      servingState: { _tag: "Assessing", profile: { contextLength: 32_768 } },
+    })
+
+    const bySpeed = renderModelsList(statusView({ models: [slow, pending, fast], sort: "speed" }))
+    expect(bySpeed.indexOf("Zulu Fast")).toBeLessThan(bySpeed.indexOf("Alpha Slow"))
+    expect(bySpeed.indexOf("Alpha Slow")).toBeLessThan(bySpeed.indexOf("Beta Pending"))
+
+    const bySize = renderModelsList(statusView({ models: [slow, pending, fast], sort: "size" }))
+    expect(bySize.indexOf("Zulu Fast")).toBeLessThan(bySize.indexOf("Beta Pending"))
+    expect(bySize.indexOf("Beta Pending")).toBeLessThan(bySize.indexOf("Alpha Slow"))
+  })
 })
 
 const INTERNAL_KEYS = [

@@ -1,5 +1,5 @@
 import { Option } from "effect"
-import { localModelResidency, type DrafterTarget, type LocalModel, type LocalModelAssessment, type LocalModelDeveloper, type LocalModelFamily, type ModelResidency, type ModelTransferProgress, type RecommendedModel, type SpeculativeMethod, type UnsupportedLocalModel } from "@magnitudedev/sdk"
+import { comparisonTokensPerSecond, localModelResidency, type DrafterTarget, type LocalModel, type LocalModelAssessment, type LocalModelDeveloper, type LocalModelFamily, type ModelResidency, type ModelTransferProgress, type RecommendedModel, type SpeculativeMethod, type UnsupportedLocalModel } from "@magnitudedev/sdk"
 import { describeModelLoadFailure, fitPlacementPhrase, modelDownloadFailureMessage, modelFailureLabel, formatStorageSize, ladderBitWidths, localModelQuantName, localModelSizeBytes, quantBitWidth, unsupportedReasonMessages, type LocalModelCommandStatus, type ServingMemory } from "@magnitudedev/client-common"
 import { labForDeveloper } from "../model-logo"
 import { modelCommandNotice } from "../model-error"
@@ -47,12 +47,8 @@ const tiersOf = (assessment: Extract<LocalModelAssessment, { _tag: "Fits" }>, me
   placementTiers(assessment.placement, memory)
 
 /** The estimate at the context the speed figure stands for: the sample nearest min(50K, served). */
-const speedOf = (assessment: Extract<LocalModelAssessment, { _tag: "Fits" }>): number | null => {
-  const performance = assessment.residency.performance
-  if (performance._tag !== "Estimated" || performance.samples.length === 0) return null
-  const target = Math.min(50_000, assessment.served.contextLength)
-  return performance.samples.reduce((best, sample) => Math.abs(sample.contextTokens - target) < Math.abs(best.contextTokens - target) ? sample : best).estimatedTokensPerSecond
-}
+const speedOf = (assessment: Extract<LocalModelAssessment, { _tag: "Fits" }>): number | null =>
+  Option.getOrNull(comparisonTokensPerSecond(assessment.residency.performance, assessment.served.contextLength))
 
 const meshSplitsOf = (assessment: Extract<LocalModelAssessment, { _tag: "Fits" }>): readonly GpuSplitSlice[] => {
   const mesh = assessment.placement.mesh

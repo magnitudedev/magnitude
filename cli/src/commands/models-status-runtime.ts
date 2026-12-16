@@ -1,4 +1,5 @@
 import {
+  assessmentMetrics,
   catalogVariantOfFamily,
   customModelDrafterOffer,
   drafterWithheldNote,
@@ -22,6 +23,7 @@ import {
   removalKind,
   deriveHardwareRoles,
   formatModelParameters,
+  sortModelsBy,
   unsupportedLocalModelSourceTag,
   unsupportedReasonMessages,
   type MissingModelPart,
@@ -67,6 +69,7 @@ import {
   type JsonDocument,
   type JsonOption,
 } from "./output"
+import { ModelCommandError } from "./model-references"
 import {
   optional,
   plural,
@@ -217,10 +220,35 @@ const drafterSummary = (model: LocalModel): Option.Option<string> => Option.matc
       : Option.map(customModelDrafterOffer(model), ({ label }) => label),
 })
 
-/** Models on this computer or with local work. */
-const modelsForStatus = (models: readonly LocalModel[]): LocalModel[] => models
-  .filter((model) => Option.isSome(model.origin) || model.acquisitionState._tag !== "NotInstalled")
-  .sort((a, b) => formatLocalModelDisplayName(a).localeCompare(formatLocalModelDisplayName(b)) || a.modelId.localeCompare(b.modelId))
+export type ModelsListSort = "name" | "speed" | "size"
+
+const MODELS_LIST_SORTS: readonly ModelsListSort[] = ["name", "speed", "size"]
+
+const parseModelsListSort = (input: string | undefined): Effect.Effect<ModelsListSort, ModelCommandError> => {
+  if (input === undefined) return Effect.succeed("name")
+  const normalized = input.trim().toLowerCase()
+  return (MODELS_LIST_SORTS as readonly string[]).includes(normalized)
+    ? Effect.succeed(normalized as ModelsListSort)
+    : Effect.fail(new ModelCommandError({ message: `Sort must be one of: ${MODELS_LIST_SORTS.join(", ")}` }))
+}
+
+const localModelMetrics = (model: LocalModel) => {
+  const serving = Option.getOrUndefined(localModelServingState(model))
+  return assessmentMetrics(
+    serving?._tag === "Assessed" ? serving.assessment : null,
+    serving?._tag === "Assessing",
+    localModelSizeBytes(model),
+    formatLocalModelDisplayName(model),
+  )
+}
+
+/** Models on this computer or with local work, ordered by `sort` (ties broken alphabetically). */
+const modelsForStatus = (models: readonly LocalModel[], sort: ModelsListSort = "name"): LocalModel[] => {
+  const alphabetical = models
+    .filter((model) => Option.isSome(model.origin) || model.acquisitionState._tag !== "NotInstalled")
+    .sort((a, b) => formatLocalModelDisplayName(a).localeCompare(formatLocalModelDisplayName(b)) || a.modelId.localeCompare(b.modelId))
+  return sort === "name" ? alphabetical : [...sortModelsBy(alphabetical, sort, localModelMetrics)]
+}
 
 export interface ModelsListView {
   readonly models: readonly LocalModel[]
@@ -228,6 +256,7 @@ export interface ModelsListView {
   readonly hidden: readonly LocalModel[]
   readonly all: boolean
   readonly showHidden?: boolean
+  readonly sort?: ModelsListSort
   readonly preparation: LocalModelPreparation
   readonly warnings: readonly string[]
 }
@@ -253,8 +282,8 @@ export const renderPreparation = ({ assessment }: LocalModelPreparation, models:
   return `Assessment: ${status}`
 }
 
-export const renderModelsList = ({ models, unsupported, hidden, all, showHidden = false, preparation, warnings }: ModelsListView): string => {
-  const visible = modelsForStatus(models)
+export const renderModelsList = ({ models, unsupported, hidden, all, showHidden = false, sort = "name", preparation, warnings }: ModelsListView): string => {
+  const visible = modelsForStatus(models, sort)
   const includeHidden = all || showHidden
   const listed = includeHidden ? [...visible, ...hidden] : visible
   const isHidden = (model: LocalModel) => hidden.some(({ modelId }) => modelId === model.modelId)
@@ -321,7 +350,7 @@ export const ModelsListJsonSchema = Schema.Struct({
 export const modelsListJson = jsonDocument(ModelsListJsonSchema, (view: ModelsListView) => ({
   initializing: false,
   preparation: Option.some(view.preparation),
-  models: modelsForStatus(view.models),
+  models: modelsForStatus(view.models, view.sort ?? "name"),
   unsupported: view.unsupported,
   hidden: view.hidden,
   warnings: view.warnings,
@@ -623,6 +652,7 @@ export const readModelsList = (
   client: CliModelsClient,
   all: boolean,
   showHidden = false,
+  sort: ModelsListSort = "name",
 ): Effect.Effect<ModelsListResult, unknown> =>
   readCatalog(client).pipe(Effect.map((catalog): ModelsListResult => catalog._tag === "Initializing"
     ? { _tag: "Initializing" }
@@ -634,6 +664,7 @@ export const readModelsList = (
           hidden: catalog.hiddenLocalModels,
           all,
           showHidden,
+          sort,
           preparation: catalog.localModelPreparation,
           warnings: [...new Set(catalog.failures.map(({ message }) => message.trim()).filter(Boolean))],
         },
@@ -643,8 +674,11 @@ export const renderModelsListResult = (result: ModelsListResult): string => resu
   ? renderModelsList(result.view)
   : "Local models are initializing.\n"
 
-export const listModels = (options: JsonOption & { readonly all?: boolean; readonly hidden?: boolean } = {}) => commandEffect({
-  effect: withClient((client) => readModelsList(client, options.all === true, options.hidden === true)),
+export const listModels = (options: JsonOption & { readonly all?: boolean; readonly hidden?: boolean; readonly sort?: string } = {}) => commandEffect({
+  effect: Effect.gen(function* () {
+    const sort = yield* parseModelsListSort(options.sort)
+    return yield* withClient((client) => readModelsList(client, options.all === true, options.hidden === true, sort))
+  }),
   render: renderModelsListResult,
   json: asJson(options, modelsListResultJson),
 })

@@ -160,3 +160,57 @@ describe("offline Hugging Face search error", () => {
     expect((error as ModelSourceUnavailable).message).toBe("Hugging Face search failed. Check your connection and try again.")
   })
 })
+
+describe("Hugging Face search sort and filter", () => {
+  it("sorts and filters Hugging Face search results by speed and fit when requested", async () => {
+    const fitsCheck = (modelId: string, sizeBytes: number, speed: number) => ({
+      _tag: "Model" as const,
+      architecture: Option.some("qwen2"),
+      developer: Option.none(),
+      base: Option.none(),
+      variantOf: Option.none(),
+      unsupported: Option.none(),
+      recommended: Option.some({
+        modelId,
+        label: "Q4_K_M",
+        sizeBytes,
+        downloadBytes: sizeBytes,
+        assessment: {
+          _tag: "Fits" as const,
+          environmentId: "env",
+          profile: { contextLength: 32_768 },
+          served: { contextLength: 32_768 },
+          placement: { deviceBytes: sizeBytes, hostBytes: 0, diskBytes: 0, lookupDiskBytes: 0 },
+          memory: { totalRequiredBytes: sizeBytes, weightsBytes: sizeBytes, kvCacheBytes: 0, overheadBytes: 0 },
+          residency: {
+            _tag: "Resident" as const,
+            performance: { _tag: "Estimated" as const, samples: [{ contextTokens: 32_768, estimatedTokensPerSecond: speed }] },
+          },
+        },
+      }),
+    })
+    const client = {
+      models: {
+        searchHuggingFaceModels: () => Effect.succeed({
+          results: [
+            { repository: "org/slow-gguf", commit: "c1", displayName: "Slow 32B", downloads: 500, gated: false, private: false, uploader: "org", architecture: Option.none(), developer: Option.none(), base: Option.none(), versionCount: Option.some(4) },
+            { repository: "org/fast-gguf", commit: "c2", displayName: "Fast 4B", downloads: 100, gated: false, private: false, uploader: "org", architecture: Option.none(), developer: Option.none(), base: Option.none(), versionCount: Option.some(4) },
+          ],
+          nextCursor: Option.none(),
+        }),
+        checkHuggingFaceRepository: ({ repository }: { readonly repository: string }) => Effect.succeed(
+          repository === "org/slow-gguf"
+            ? fitsCheck("hf:org/slow-gguf/q4.gguf", 19e9, 18)
+            : fitsCheck("hf:org/fast-gguf/q4.gguf", 4e9, 76),
+        ),
+        getLocalEnvironment: () => Effect.succeed(makeHardware()),
+      },
+    } as unknown as CliModelsClient
+
+    const sorted = await Effect.runPromise(readSearch(client, "qwen", Option.none(), Option.none(), {
+      sort: "speed",
+      filter: { fitsOnly: true, minSpeed: 40 },
+    }))
+    expect(sorted.response.results.map(result => result.repository)).toEqual(["org/fast-gguf"])
+  })
+})

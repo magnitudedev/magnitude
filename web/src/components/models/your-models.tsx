@@ -1,12 +1,13 @@
 import { Fragment, useEffect, useRef, useState, type ReactNode } from "react"
 import { ArrowRightIcon, CaretDownIcon, CaretRightIcon, ChatCircleIcon, CheckIcon, CubeIcon, DotsThreeIcon, EyeIcon, EyeSlashIcon, FolderOpenIcon, FunnelSimpleIcon, MagnifyingGlassIcon, PlusIcon, TrashIcon, WarningCircleIcon } from "@phosphor-icons/react"
-import { formatContext, formatStorageSize } from "@magnitudedev/client-common"
+import { filterAndSortModels, formatContext, formatStorageSize, type LocalModelSort, type ModelMetrics } from "@magnitudedev/client-common"
 import { Button } from "../ui/button"
 import { Input } from "../ui/input"
 import { Dialog, DialogContent, DialogTitle } from "../ui/dialog"
 import { HuggingFaceLogo, LabLogo, modelLabs, type ModelLab } from "../model-logo"
 import { cn } from "@/lib/utils"
 import { ContextText, LabMark, PlacementBar, RepositoryLink, Speed, cardClass } from "./parts"
+import { ActiveControlDot, formatSortSummary, LOCAL_SORT_OPTIONS, ModelSortMenu } from "./sort-filter"
 import type { QuantView } from "./view"
 import { FailureDetails } from "../failure-details"
 
@@ -41,15 +42,30 @@ export interface UnrunnableFile {
 export interface ModelFilters {
   readonly lab: ModelLab | null
   readonly usOnly: boolean
+  readonly fitsOnly?: boolean
 }
+
+const ownedModelMetrics = (model: OwnedModel): ModelMetrics => ({
+  name: model.name,
+  sizeBytes: model.quant.sizeBytes,
+  fits: model.quant.fits,
+  measuring: model.quant.measuring,
+  speed: model.quant.speed,
+})
 
 const passes = (filters: ModelFilters, model: OwnedModel) =>
   (filters.lab === null || model.lab?.name === filters.lab.name) && (!filters.usOnly || model.country === "US")
 
-/** The models the list shows: those passing its filters whose text contains what was typed to find. */
-export const matchingModels = (models: readonly OwnedModel[], filters: ModelFilters, find: string): readonly OwnedModel[] => {
+/** The models the list shows: those passing its filters whose text contains what was typed to find, ordered by `sort`. */
+export const matchingModels = (
+  models: readonly OwnedModel[],
+  filters: ModelFilters,
+  find: string,
+  sort: LocalModelSort = "default",
+): readonly OwnedModel[] => {
   const needle = find.trim().toLowerCase()
-  return models.filter(model => passes(filters, model) && model.searchText.toLowerCase().includes(needle))
+  const matched = models.filter(model => passes(filters, model) && model.searchText.toLowerCase().includes(needle))
+  return filterAndSortModels(matched, { fitsOnly: filters.fitsOnly === true, minSpeed: null }, sort, ownedModelMetrics)
 }
 
 function useDismiss(open: boolean, close: () => void) {
@@ -84,19 +100,23 @@ function FindToggle({ value, onChange, placeholder }: { value: string; onChange:
   </span>
 }
 
-/** One small menu for both filters; what's chosen stays shown in the menu and as a count on the button. */
+/** One small menu for filters; what's chosen stays shown in the menu and as a count on the button. */
 function FilterMenu({ filters, setFilters, labs }: { filters: ModelFilters; setFilters: (filters: ModelFilters) => void; labs: readonly ModelLab[] }) {
   const [open, setOpen] = useState(false)
   const ref = useDismiss(open, () => setOpen(false))
-  const active = (filters.lab ? 1 : 0) + (filters.usOnly ? 1 : 0)
-  return <span ref={ref} className="relative">
-    <Button size="icon-sm" variant={active > 0 ? "secondary" : "ghost"} aria-label={active > 0 ? `Filter (${active} on)` : "Filter"} title="Filter" onClick={() => setOpen(value => !value)}><FunnelSimpleIcon /></Button>
-    {open && <div className="absolute right-0 top-8 z-20 w-56 rounded-lg border border-slate-200 bg-white p-1.5 text-[13px] text-slate-800 shadow-lg dark:border-slate-750 dark:bg-slate-850 dark:text-slate-200">
+  const active = (filters.lab ? 1 : 0) + (filters.usOnly ? 1 : 0) + (filters.fitsOnly ? 1 : 0)
+  return <span ref={ref} className="relative inline-flex">
+    <Button size="icon-sm" variant={active > 0 ? "secondary" : "ghost"} data-testid="local-models-filter" aria-label={active > 0 ? `Filter (${active} on)` : "Filter"} aria-haspopup="menu" aria-expanded={open} title="Filter" onClick={() => setOpen(value => !value)} className="relative">
+      <FunnelSimpleIcon />
+      {active > 0 && <ActiveControlDot />}
+    </Button>
+    {open && <div role="menu" aria-label="Filter your models" className="absolute right-0 top-8 z-30 w-56 rounded-lg border border-slate-200 bg-white p-1.5 text-[13px] text-slate-800 shadow-lg dark:border-slate-750 dark:bg-slate-850 dark:text-slate-200">
       <p className="px-2 pb-1 pt-1.5 text-[11px] font-medium text-slate-500">Lab</p>
       {[null, ...labs].map(lab => <button key={lab?.name ?? "any"} type="button" onClick={() => setFilters({ ...filters, lab })} className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left hover:bg-slate-100 dark:hover:bg-slate-800">
         {lab ? <LabLogo lab={lab} className="size-4" /> : <CubeIcon className="size-4 text-slate-400" />}{lab?.name ?? "Any lab"}{(filters.lab?.name ?? null) === (lab?.name ?? null) && <CheckIcon className="ml-auto size-3.5 text-blue-600" />}
       </button>)}
       <div className="my-1 border-t border-slate-200 dark:border-slate-750" />
+      <label className="flex cursor-pointer items-center gap-2 rounded px-2 py-1.5 hover:bg-slate-100 dark:hover:bg-slate-800"><input type="checkbox" checked={filters.fitsOnly === true} onChange={event => setFilters({ ...filters, fitsOnly: event.target.checked })} className="accent-blue-600" />Fits on this machine</label>
       <label className="flex cursor-pointer items-center gap-2 rounded px-2 py-1.5 hover:bg-slate-100 dark:hover:bg-slate-800"><input type="checkbox" checked={filters.usOnly} onChange={event => setFilters({ ...filters, usOnly: event.target.checked })} className="accent-blue-600" />Only US developers</label>
     </div>}
   </span>
@@ -344,12 +364,17 @@ export function YourModels({ models, action, onChatSettings, hasChatSettings, on
 }) {
   const [open, setOpen] = useState<string | null>(defaultOpen)
   const [find, setFind] = useState("")
-  const [filters, setFilters] = useState<ModelFilters>({ lab: null, usOnly: false })
+  const [filters, setFilters] = useState<ModelFilters>({ lab: null, usOnly: false, fitsOnly: false })
+  const [sort, setSort] = useState<LocalModelSort>("default")
   const labs = modelLabs.filter(lab => models.some(model => model.lab?.name === lab.name))
-  const shown = matchingModels(models, filters, find)
+  const shown = matchingModels(models, filters, find, sort)
+  const sortSummary = formatSortSummary(sort)
+  const countLabel = shown.length === models.length
+    ? (shown.length === 1 ? "1 downloaded model" : `${shown.length} downloaded models`)
+    : `Showing ${shown.length} of ${models.length} models`
   return <section aria-label="Your models">
-    <div className="mb-2 flex items-center justify-between gap-2 text-xs text-slate-500">
-      <span className="tabular-nums">{shown.length === 1 ? "1 downloaded model" : `${shown.length} downloaded models`}</span>
+    <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
+      <span className="tabular-nums">{sortSummary ? `${countLabel} · ${sortSummary}` : countLabel}</span>
       <div className="flex items-center gap-1">
         {onOpenFolders && (
           <Button size="sm" variant="ghost" onClick={onOpenFolders} className="h-7 gap-1.5 px-2 text-xs text-slate-500 hover:text-slate-800 dark:hover:text-slate-200">
@@ -358,6 +383,7 @@ export function YourModels({ models, action, onChatSettings, hasChatSettings, on
           </Button>
         )}
         <FindToggle value={find} onChange={setFind} placeholder="Find in your models" />
+        <ModelSortMenu value={sort} onChange={setSort} options={LOCAL_SORT_OPTIONS} label="Sort your models" testId="local-models-sort" />
         <FilterMenu filters={filters} setFilters={setFilters} labs={labs} />
       </div>
     </div>

@@ -1,7 +1,12 @@
 import {
+  assessmentMetrics,
   candidateDownloadBytes,
   deriveHardwareRoles,
+  EMPTY_PERFORMANCE_FILTER,
+  EXPLORE_MODEL_SORTS,
+  filterAndSortModels,
   formatQuantLabel,
+  isExploreModelSort,
   quantBitWidth,
   catalogVariantOfName,
   formatStorageSize,
@@ -13,6 +18,8 @@ import {
   searchResultUnsupportedMessage,
   unsupportedReasonGroupMessage,
   unsupportedReasonGroups,
+  type ExploreModelSort,
+  type ModelPerformanceFilter,
   type UnsupportedReasonGroup,
   unsupportedReasonMessages,
   type ServingMemory,
@@ -174,6 +181,31 @@ const parseSearchLimit = (input: string | undefined) => {
     : Effect.fail(new ModelCommandError({ message: `Limit must be an integer from 1 to ${SEARCH_LIMIT_MAXIMUM}` }))
 }
 
+const parseSearchSort = (input: string | undefined): Effect.Effect<ExploreModelSort, ModelCommandError> => {
+  if (input === undefined) return Effect.succeed("default")
+  const normalized = input.trim().toLowerCase()
+  return isExploreModelSort(normalized)
+    ? Effect.succeed(normalized)
+    : Effect.fail(new ModelCommandError({ message: `Sort must be one of: ${EXPLORE_MODEL_SORTS.join(", ")}` }))
+}
+
+const parseMinSpeed = (input: string | undefined): Effect.Effect<number | null, ModelCommandError> => {
+  if (input === undefined) return Effect.succeed(null)
+  const trimmed = input.trim()
+  const value = Number(trimmed)
+  return trimmed.length > 0 && Number.isFinite(value) && value >= 0
+    ? Effect.succeed(value)
+    : Effect.fail(new ModelCommandError({ message: "Minimum speed must be a non-negative number (tok/s)" }))
+}
+
+const checkedResultMetrics = (result: CheckedSearchResult) => {
+  if (Option.isSome(result.unsupported)) return null
+  return Option.match(result.recommended, {
+    onNone: () => null,
+    onSome: (recommended) => assessmentMetrics(recommended.assessment, false, recommended.sizeBytes, result.displayName),
+  })
+}
+
 /** `result` as its check found it; unchecked when the check failed, and nothing for a repository that holds no model. */
 const checkedResult = (client: CliModelsClient, result: HuggingFaceSearchResult) =>
   client.models.checkHuggingFaceRepository({ repository: result.repository, commit: result.commit, architecture: result.architecture, restricted: result.gated || result.private }).pipe(
@@ -199,6 +231,7 @@ export const readSearch = (
   query: string,
   limit: Option.Option<number>,
   cursor: Option.Option<string>,
+  options: { readonly sort?: ExploreModelSort; readonly filter?: ModelPerformanceFilter } = {},
 ) => Effect.all({
   page: client.models.searchHuggingFaceModels({ query, limit, cursor }).pipe(
     Effect.catchIf(
@@ -212,16 +245,21 @@ export const readSearch = (
   ),
   hardware: readHardware(client),
 }).pipe(Effect.flatMap(({ page, hardware }) => Effect.forEach(page.results, (result) => checkedResult(client, result), { concurrency: QUICK_SEARCH_CHECKS }).pipe(
-  Effect.map((checked): SearchView => ({
-    query,
-    response: { results: checked.flat(), nextCursor: page.nextCursor },
-    memory: deriveHardwareRoles(hardware).servingMemory,
-  })),
+  Effect.map((checked): SearchView => {
+    const sort = options.sort ?? "default"
+    const filter = options.filter ?? EMPTY_PERFORMANCE_FILTER
+    const results = filterAndSortModels(checked.flat(), filter, sort, checkedResultMetrics)
+    return {
+      query,
+      response: { results, nextCursor: page.nextCursor },
+      memory: deriveHardwareRoles(hardware).servingMemory,
+    }
+  }),
 )))
 
 export const searchHuggingFace = (
   query: string,
-  options: JsonOption & { readonly limit?: string; readonly more?: string } = {},
+  options: JsonOption & { readonly limit?: string; readonly more?: string; readonly sort?: string; readonly fits?: boolean; readonly minSpeed?: string } = {},
 ) => commandEffect({
   effect: Effect.gen(function* () {
     const trimmed = query.trim()
@@ -230,8 +268,11 @@ export const searchHuggingFace = (
       return yield* new ModelCommandError({ message: `Search query must be at most ${HUGGING_FACE_SEARCH_QUERY_MAXIMUM_BYTES} bytes` })
     }
     const limit = yield* parseSearchLimit(options.limit)
+    const sort = yield* parseSearchSort(options.sort)
+    const minSpeed = yield* parseMinSpeed(options.minSpeed)
+    const filter: ModelPerformanceFilter = { fitsOnly: options.fits === true, minSpeed }
     const cursor = Option.fromNullable(options.more).pipe(Option.filter((value) => value.length > 0))
-    return yield* withClient((client) => readSearch(client, trimmed, limit, cursor))
+    return yield* withClient((client) => readSearch(client, trimmed, limit, cursor, { sort, filter }))
   }),
   render: renderSearch,
   json: asJson(options, searchJson),

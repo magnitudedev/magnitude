@@ -1,6 +1,22 @@
 import { renderToStaticMarkup } from "react-dom/server"
 import { describe, expect, it } from "vitest"
-import { ExploreView, familySearchQuery, runnableSummary, type ExploreHuggingFaceAccess, type PopularHuggingFaceState, type RunnableFamily } from "./explore-view"
+import {
+  advanceFilterBackfill,
+  ExploreView,
+  exploreRowsView,
+  familySearchQuery,
+  FILTER_BACKFILL_TARGET,
+  initialFilterBackfillState,
+  matchingExplorePicks,
+  MAX_FILTER_BACKFILL_PAGES,
+  runnableSummary,
+  shouldAutoBackfillFiltered,
+  type ExploreHuggingFaceAccess,
+  type ExploreMore,
+  type ExploreRow,
+  type PopularHuggingFaceState,
+  type RunnableFamily,
+} from "./explore-view"
 import type { OfferedModel } from "./expanding-model"
 import type { QuantView } from "./view"
 
@@ -10,9 +26,10 @@ const render = (
   families: readonly RunnableFamily[] = [],
   huggingFace?: ExploreHuggingFaceAccess,
   owned: ReadonlySet<string> = new Set(),
+  extra?: Partial<Pick<Parameters<typeof ExploreView>[0], "defaultSort" | "defaultFilter">>,
 ) => renderToStaticMarkup(
   <ExploreView query={query} setQuery={() => {}} results={results} families={families} owned={owned}
-    download={() => null} useOpened={model => model} huggingFace={huggingFace} />,
+    download={() => null} useOpened={model => model} huggingFace={huggingFace} {...extra} />,
 )
 
 const makePick = (key: string, name: string, note?: string, overrides?: Partial<QuantView>) => {
@@ -211,5 +228,163 @@ describe("Explore models", () => {
     expect(html).toContain("Check again")
     expect(html).toContain("https://huggingface.co/google/gemma-4-31B-it")
     expect(html).not.toContain("Try again")
+  })
+
+  it("sorts and filters Hugging Face Explore rows by speed, fit, and size with unchecked and pending rows handled gracefully", () => {
+    const rowOf = (key: string, name: string, overrides: Partial<QuantView>): ExploreRow => ({
+      _tag: "Offered",
+      prefetched: false,
+      model: { ...makePick(key, name, undefined, overrides).model, key, catalog: false },
+    })
+    const slow = rowOf("unsloth/qwen4-32b", "Qwen4 32B", { speed: 18, sizeBytes: 19.8e9 })
+    const fast = rowOf("unsloth/qwen4-4b", "Qwen4 4B", { speed: 92, sizeBytes: 4.3e9 })
+    const midA = rowOf("unsloth/qwen4-35b-a3b", "Qwen4 35B-A3B", { speed: 49, sizeBytes: 21.2e9 })
+    const midB = rowOf("bartowski/qwen4-14b", "Qwen4 14B", { speed: 49, sizeBytes: 8.9e9 })
+    const pending = rowOf("unsloth/qwen4-pending", "Qwen4 Pending", { fits: true, measuring: true, speed: null, sizeBytes: 6e9 })
+    const tooBig = rowOf("unsloth/qwen4-72b", "Qwen4 72B", { fits: false, speed: null, sizeBytes: 44e9 })
+    const unchecked: ExploreRow = {
+      _tag: "Unchecked",
+      key: "org/gated-qwen",
+      name: "Gated Qwen",
+      lab: undefined,
+      gated: true,
+      retrying: false,
+      retry: () => {},
+    }
+    const rows = [slow, tooBig, unchecked, pending, midA, fast, midB]
+
+    expect(exploreRowsView(rows, { fitsOnly: false, minSpeed: null }, "speed").map(row => row._tag === "Offered" ? row.model.key : row.key)).toEqual([
+      "unsloth/qwen4-4b",
+      "unsloth/qwen4-35b-a3b",
+      "bartowski/qwen4-14b",
+      "unsloth/qwen4-32b",
+      "unsloth/qwen4-pending",
+      "unsloth/qwen4-72b",
+      "org/gated-qwen",
+    ])
+    expect(exploreRowsView(rows, { fitsOnly: true, minSpeed: 30 }, "speed").map(row => row._tag === "Offered" ? row.model.key : row.key)).toEqual([
+      "unsloth/qwen4-4b",
+      "unsloth/qwen4-35b-a3b",
+      "bartowski/qwen4-14b",
+    ])
+    expect(exploreRowsView(rows, { fitsOnly: true, minSpeed: null }, "size").map(row => row._tag === "Offered" ? row.model.key : row.key)).toEqual([
+      "unsloth/qwen4-4b",
+      "unsloth/qwen4-pending",
+      "bartowski/qwen4-14b",
+      "unsloth/qwen4-32b",
+      "unsloth/qwen4-35b-a3b",
+    ])
+
+    const slowPick = makePick("slow-pick", "Slow Pick", undefined, { speed: 18 })
+    const fastPick = makePick("fast-pick", "Fast Pick", undefined, { speed: 62 })
+    expect(matchingExplorePicks([slowPick, fastPick], { fitsOnly: false, minSpeed: 30 }).map(pick => pick.model.key)).toEqual(["fast-pick"])
+
+    const backfillingHtml = render(
+      "Qwen4",
+      { _tag: "Results", rows: [slow, tooBig, fast], more: { _tag: "Auto", onMore: () => {} } },
+      [],
+      undefined,
+      new Set(),
+      { defaultSort: "speed", defaultFilter: { fitsOnly: true, minSpeed: 30 } },
+    )
+    expect(backfillingHtml).toContain('data-testid="explore-sort"')
+    expect(backfillingHtml).toContain('data-testid="explore-filter"')
+    expect(backfillingHtml).toContain("Showing 1 of 3 results · Fits on this machine · ≥ 30 tok/s · Fastest first")
+    expect(backfillingHtml).toContain("Checking more models…")
+    expect(backfillingHtml).toContain("Qwen4 4B")
+    expect(backfillingHtml).not.toContain("Qwen4 32B")
+    expect(backfillingHtml).not.toContain("Qwen4 72B")
+    expect(nestsControls(backfillingHtml)).toBe(false)
+
+    const enoughMatches = Array.from({ length: FILTER_BACKFILL_TARGET }, (_, index) =>
+      rowOf(`unsloth/fast-${index}`, `Fast Model ${index}`, { speed: 50 + index, sizeBytes: 4e9 }),
+    )
+    const settledHtml = render(
+      "Qwen4",
+      { _tag: "Results", rows: [slow, ...enoughMatches], more: { _tag: "Auto", onMore: () => {} } },
+      [],
+      undefined,
+      new Set(),
+      { defaultSort: "speed", defaultFilter: { fitsOnly: true, minSpeed: 30 } },
+    )
+    expect(settledHtml).toContain("Check more results")
+    expect(settledHtml).not.toContain("Checking more models…")
+
+    const emptyHtml = render(
+      "Qwen4",
+      { _tag: "Results", rows: [slow, tooBig], more: null },
+      [],
+      undefined,
+      new Set(),
+      { defaultSort: "speed", defaultFilter: { fitsOnly: true, minSpeed: 60 } },
+    )
+    expect(emptyHtml).toContain("No loaded results match Fits on this machine · ≥ 60 tok/s")
+    expect(emptyHtml).toContain("Reset filters")
+  })
+
+  it("auto-backfills filtered Explore results up to 6 matches, stops once 6 match, halts at 3 pages, and resets on query or filter change", () => {
+    expect(FILTER_BACKFILL_TARGET).toBe(6)
+    expect(MAX_FILTER_BACKFILL_PAGES).toBe(3)
+
+    const autoMore: ExploreMore = { _tag: "Auto", onMore: () => {} }
+    const manualMore: ExploreMore = { _tag: "Manual", onMore: () => {} }
+    const checkingMore: ExploreMore = { _tag: "Checking" }
+
+    // Does not trigger when filter is off, loading/checking, no more results, >= 6 visible, or cap reached
+    expect(shouldAutoBackfillFiltered({ filterActive: false, visibleCount: 1, more: autoMore, backfillSteps: 0 })).toBe(false)
+    expect(shouldAutoBackfillFiltered({ filterActive: true, visibleCount: 1, more: checkingMore, backfillSteps: 0 })).toBe(false)
+    expect(shouldAutoBackfillFiltered({ filterActive: true, visibleCount: 1, more: null, backfillSteps: 0 })).toBe(false)
+    expect(shouldAutoBackfillFiltered({ filterActive: true, visibleCount: 6, more: autoMore, backfillSteps: 0 })).toBe(false)
+    expect(shouldAutoBackfillFiltered({ filterActive: true, visibleCount: 1, more: autoMore, backfillSteps: 3 })).toBe(false)
+    expect(shouldAutoBackfillFiltered({ filterActive: true, visibleCount: 5, more: manualMore, backfillSteps: 2 })).toBe(true)
+
+    // Case 1: stops immediately once >= 6 models match after 1 backfill step
+    let state = initialFilterBackfillState("search:qwen|1:30")
+    let step = advanceFilterBackfill(state, { scopeKey: "search:qwen|1:30", filterActive: true, visibleCount: 2, totalCount: 10, more: autoMore })
+    expect(step.triggerMore).toBe(true)
+    expect(step.state.steps).toBe(1)
+    // Re-running before the batch enters Checking does not double-trigger
+    const duplicate = advanceFilterBackfill(step.state, { scopeKey: "search:qwen|1:30", filterActive: true, visibleCount: 2, totalCount: 10, more: autoMore })
+    expect(duplicate.triggerMore).toBe(false)
+    expect(duplicate.state.steps).toBe(1)
+    // Batch enters Checking, then settles with 6 matches -> stops immediately
+    state = advanceFilterBackfill(step.state, { scopeKey: "search:qwen|1:30", filterActive: true, visibleCount: 2, totalCount: 10, more: checkingMore }).state
+    const reachedTarget = advanceFilterBackfill(state, { scopeKey: "search:qwen|1:30", filterActive: true, visibleCount: 6, totalCount: 20, more: autoMore })
+    expect(reachedTarget.triggerMore).toBe(false)
+    expect(reachedTarget.state.steps).toBe(1)
+
+    // Case 2: halts cleanly at MAX_FILTER_BACKFILL_PAGES = 3 when fewer than 6 match across pages
+    let cappedState = initialFilterBackfillState("search:huge|1:60")
+    let triggers = 0
+    for (let page = 1; page <= 5; page += 1) {
+      const settled = advanceFilterBackfill(cappedState, {
+        scopeKey: "search:huge|1:60",
+        filterActive: true,
+        visibleCount: 1,
+        totalCount: page * 10,
+        more: autoMore,
+      })
+      if (settled.triggerMore) triggers += 1
+      cappedState = advanceFilterBackfill(settled.state, {
+        scopeKey: "search:huge|1:60",
+        filterActive: true,
+        visibleCount: 1,
+        totalCount: page * 10,
+        more: checkingMore,
+      }).state
+    }
+    expect(triggers).toBe(3)
+    expect(cappedState.steps).toBe(3)
+
+    // Case 3: changing query or filter resets the backfill counter cleanly
+    const afterFilterChange = advanceFilterBackfill(cappedState, {
+      scopeKey: "search:huge|1:30",
+      filterActive: true,
+      visibleCount: 2,
+      totalCount: 50,
+      more: autoMore,
+    })
+    expect(afterFilterChange.triggerMore).toBe(true)
+    expect(afterFilterChange.state.steps).toBe(1)
   })
 })
