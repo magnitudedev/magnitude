@@ -19,8 +19,17 @@ impl JsonSchema {
     /// Admits a schema. The only failure is a schema that is not a valid JSON
     /// Schema or names a resource outside itself.
     pub fn new(mut source: Map<String, Value>) -> Result<Self, ChatError> {
-        normalize_schema_object(&mut source);
+        visit_schema_objects(&mut source, &mut |schema| {
+            schema.retain(|key, value| {
+                !(value.is_null() && NON_NULLABLE_SCHEMA_KEYWORDS.contains(&key.as_str()))
+            });
+        });
         let mut document = source.clone();
+        visit_schema_objects(&mut document, &mut |schema| {
+            if let Some(Value::String(pattern)) = schema.get_mut("pattern") {
+                normalize_nul_escape(pattern);
+            }
+        });
         if let Some(Value::String(dialect)) = source.get("$schema") {
             if jsonschema::Draft::from_schema_uri(dialect) == jsonschema::Draft::Unknown {
                 document.remove("$schema");
@@ -111,15 +120,16 @@ const SUBSCHEMA_KEYWORDS: &[&str] = &[
     "propertyNames",
 ];
 
-fn normalize_schema_object(schema: &mut Map<String, Value>) {
-    schema.retain(|key, value| {
-        !(value.is_null() && NON_NULLABLE_SCHEMA_KEYWORDS.contains(&key.as_str()))
-    });
+fn visit_schema_objects(
+    schema: &mut Map<String, Value>,
+    visit: &mut impl FnMut(&mut Map<String, Value>),
+) {
+    visit(schema);
     for &key in SCHEMA_MAP_KEYWORDS {
         if let Some(Value::Object(entries)) = schema.get_mut(key) {
             for subschema in entries.values_mut() {
                 if let Value::Object(map) = subschema {
-                    normalize_schema_object(map);
+                    visit_schema_objects(map, visit);
                 }
             }
         }
@@ -128,23 +138,45 @@ fn normalize_schema_object(schema: &mut Map<String, Value>) {
         if let Some(Value::Array(items)) = schema.get_mut(key) {
             for item in items {
                 if let Value::Object(map) = item {
-                    normalize_schema_object(map);
+                    visit_schema_objects(map, visit);
                 }
             }
         }
     }
     for &key in SUBSCHEMA_KEYWORDS {
         match schema.get_mut(key) {
-            Some(Value::Object(map)) => normalize_schema_object(map),
+            Some(Value::Object(map)) => visit_schema_objects(map, visit),
             Some(Value::Array(items)) if key == "items" => {
                 for item in items {
                     if let Value::Object(map) = item {
-                        normalize_schema_object(map);
+                        visit_schema_objects(map, visit);
                     }
                 }
             }
             _ => {}
         }
+    }
+}
+
+fn normalize_nul_escape(pattern: &mut String) {
+    // The validator accepts the hexadecimal spelling of the ECMA-262 NUL
+    // escape. Consume escaped pairs so a literal backslash stays literal.
+    let mut bytes = pattern.bytes().enumerate().peekable();
+    let mut normalized = String::new();
+    let mut start = 0;
+    while let Some((index, byte)) = bytes.next() {
+        if byte == b'\\'
+            && matches!(bytes.next(), Some((_, b'0')))
+            && !bytes.peek().is_some_and(|(_, next)| next.is_ascii_digit())
+        {
+            normalized.push_str(&pattern[start..index]);
+            normalized.push_str(r"\x00");
+            start = index + 2;
+        }
+    }
+    if start != 0 {
+        normalized.push_str(&pattern[start..]);
+        *pattern = normalized;
     }
 }
 
@@ -177,6 +209,40 @@ mod tests {
             panic!("schema fixtures are objects")
         };
         JsonSchema::new(source)
+    }
+
+    #[test]
+    fn ecma_patterns_are_admitted_and_enforced() {
+        let document = json!({
+            "type": "object",
+            "properties": {
+                "file_paths": {
+                    "type": "array",
+                    "items": {"type": "string", "pattern": r"^[^\0]*$"}
+                },
+                "name": {
+                    "type": "string",
+                    "pattern": r"^(?!\.\.?(?:\/|$))[A-Za-z0-9_\-.~:@+]{1,200}$"
+                },
+                "literal": {"type": "string", "pattern": r"^\\0$"}
+            }
+        });
+        let schema = admit(document.clone()).unwrap();
+        assert_eq!(schema.source(), document.as_object().unwrap());
+        assert!(schema
+            .violations(&json!({"file_paths": ["abc"], "name": "abc", "literal": r"\0"}))
+            .is_empty());
+
+        let violations = schema.violations(&json!({
+            "file_paths": ["a\u{0000}b"], "name": "..", "literal": "\u{0000}"
+        }));
+        for path in ["#/file_paths/0: ", "#/name: ", "#/literal: "] {
+            assert!(
+                violations.iter().any(|v| v.starts_with(path)),
+                "{violations:?}"
+            );
+        }
+        assert!(admit(json!({"type": "string", "pattern": r"\01"})).is_err());
     }
 
     #[test]
