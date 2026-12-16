@@ -824,7 +824,7 @@ projection dense for vulkan:
     let SPLITS = 1 for paired | segmented
     let SPLITS = SPLIT for single
     params (SIMDGROUPS in [16, 8, 4, 2, 32] default greatest where SIMDGROUPS == 2 or (SIMDGROUPS <= (16 - 8 * ORDERED_ANY) and SIMDGROUPS * 32 <= device.max_group_threads and (GATHERED == 1 or P * G * (1 - GATHERED) * tiles(W, ORDERED * ceil_div(N, 4 * SIMDGROUPS) + (1 - ORDERED) * ceil_div(N, SIMDGROUPS * (2 - ORDERED_ANY * (1 - ORDERED_ALL)))) >= 2 * device.units)),
-        ROWS in [1, 2, 4] default 1, arithmetic LANES in [16, 32] default (16 + 16 * ORDERED_ANY * (1 - ORDERED_ALL)),
+        ROWS in [1, 2, 4] default 1, arithmetic LANES in [8, 16, 32] default (16 + 16 * ORDERED_ANY * (1 - ORDERED_ALL) - 8 * (1 - ORDERED_ANY) * (1 - min(1, (K / P) / 257))),
         TILE_M in [128, 64, 32] default greatest where TILE_M == 64 or (device.matrix == 1 and TILE_M == 128 and ORDERED_ANY == 0 and (128 + 128) * 144 <= device.shared_bytes_per_group),
         TILE_N in [128, 64] default 128,
         SUB_M in [32, 16, 64] default greatest where SUB_M == 32 or (device.matrix == 1 and SUB_M == 64 and ORDERED_ANY == 0 and (128 + 128) * 144 <= device.shared_bytes_per_group),
@@ -832,6 +832,7 @@ projection dense for vulkan:
         form STAGE in [0, 1] default 0, form DECODE in [0, 1] default 0,
         arithmetic SPLIT in [1, 2, 4] default 1 for single)
     where dense_bytes(A) == 2
+    where (LANES != 8 or (ORDERED_ANY == 0 and K / P <= 512))
     where (STAGE == 0 or LANES < 32)
     where (ORDERED_ANY == 0 or SIMDGROUPS <= 16)
     where (ORDERED_ANY == 0 or (TILE_M == 64 and TILE_N == 128 and SUB_M == 32 and SUB_N == 32))

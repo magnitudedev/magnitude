@@ -375,11 +375,13 @@ void recurrent_advance_rows(recurrent_inputs in_, recurrent_slot slot, int begin
                 }
             }
             [[unroll]] for (uint r = 0u; r < RECURRENT_SPAN; ++r) {
-                float sum = weights[C - 1u] * inputs[r + C - 1u];
-                [[unroll]] for (uint tap = 0u; tap + 1u < RECURRENT_MAX_C; ++tap)
-                    if (tap + 1u < C)
-                        sum = seismic_fma_rn(weights[tap], inputs[r + tap], sum);
-                seismic_shared_f32[r * prepared_width + index] = seismic_div_rn(sum, 1.0 + exp(-sum));
+                if (int(r) < count) {
+                    float sum = weights[C - 1u] * inputs[r + C - 1u];
+                    [[unroll]] for (uint tap = 0u; tap + 1u < RECURRENT_MAX_C; ++tap)
+                        if (tap + 1u < C)
+                            sum = seismic_fma_rn(weights[tap], inputs[r + tap], sum);
+                    seismic_shared_f32[r * prepared_width + index] = seismic_div_rn(sum, 1.0 + exp(-sum));
+                }
             }
         }
         for (uint item = thread; item < uint(count) * RECURRENT_DECAYS; item += gl_WorkGroupSize.x) {
