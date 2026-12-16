@@ -1,6 +1,5 @@
 import { createRequire } from "node:module"
 import { dirname, join } from "node:path"
-import { createReadStream, createWriteStream } from "node:fs"
 import { Duplex } from "node:stream"
 import { Socket } from "node:net"
 import { DesktopChildEvent, DesktopOwnerCommand } from "@magnitudedev/acn-protocol/desktop-control"
@@ -32,6 +31,68 @@ export const installOwnerGuard = Effect.try({
   catch: error => new AcnOwnerUnavailable({ message: `Magnitude must be launched by its desktop owner: ${String(error)}` }),
 })
 
+const openUnixBunOwnerChannel = (): Duplex => {
+  // Bun cannot wrap an inherited fd with `net.Socket`, and `fs.createReadStream("", { fd: 3 })`
+  // leaves a blocking threadpool `read(3)` ref'd after `destroy()` on Linux, stalling process
+  // exit until SIGKILL. `Bun.file(3)` stream/writer cancels and releases fd 3 immediately.
+  const file = Bun.file(3)
+  const reader = file.stream().getReader()
+  const writer = file.writer()
+  let reading = false
+  let closed = false
+  const channel = new Duplex({
+    read() {
+      if (reading || closed) return
+      reading = true
+      void reader.read().then(
+        ({ done, value }) => {
+          reading = false
+          if (closed) return
+          if (done) {
+            channel.push(null)
+            return
+          }
+          channel.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength))
+        },
+        error => {
+          reading = false
+          if (!closed) channel.destroy(error instanceof Error ? error : new Error(String(error)))
+        },
+      )
+    },
+    write(chunk, _encoding, callback) {
+      if (closed) {
+        callback(new Error("Control channel is closed"))
+        return
+      }
+      try {
+        writer.write(chunk)
+        const flushed = writer.flush()
+        if (flushed instanceof Promise) {
+          void flushed.then(() => callback(), error => callback(error instanceof Error ? error : new Error(String(error))))
+        } else {
+          callback()
+        }
+      } catch (error) {
+        callback(error instanceof Error ? error : new Error(String(error)))
+      }
+    },
+    destroy(error, callback) {
+      closed = true
+      void reader.cancel().catch(() => {})
+      try {
+        const ended = writer.end()
+        if (ended instanceof Promise) void ended.catch(() => {})
+      } catch {
+        // Peer may already have closed fd 3.
+      }
+      callback(error)
+    },
+  })
+  channel.on("error", () => {})
+  return channel
+}
+
 const openOwnerChannel = process.platform === "win32" ? Effect.gen(function* () {
   const name = yield* Schema.decodeUnknown(Schema.String.pipe(Schema.maxLength(240), Schema.pattern(/^\\\\\.\\pipe\\magnitude-child-[0-9a-f-]+$/)))(process.env.MAGNITUDE_OWNER_PIPE).pipe(
     Effect.mapError(() => new AcnOwnerUnavailable({ message: "Missing the private control pipe of the process that owns the service." })),
@@ -45,19 +106,10 @@ const openOwnerChannel = process.platform === "win32" ? Effect.gen(function* () 
   }).pipe(Effect.timeoutFail({ duration: "10 seconds", onTimeout: () => new AcnOwnerUnavailable({ message: "The connection to the process that owns the service timed out." }) })),
   client => Effect.sync(() => client.destroy()))
 }) : Effect.acquireRelease(Effect.try({
-    // Bun cannot wrap an inherited descriptor with net.Socket; its fs streams support it.
-    // Attach a baseline error listener so destroying the Duplex during teardown never turns
-    // Bun's internal duplexify `AbortError` (or EPIPE after peer close) into an uncaught exception.
-    try: () => {
-      const socket = Duplex.from({
-        readable: createReadStream("", { fd: 3, autoClose: false }),
-        writable: createWriteStream("", { fd: 3, autoClose: false }),
-      })
-      socket.on("error", () => {})
-      return socket
-    },
+    try: () => typeof Bun !== "undefined"
+      ? openUnixBunOwnerChannel()
+      : new Socket({ fd: 3, readable: true, writable: true }),
     catch: error => new AcnOwnerUnavailable({ message: `Missing inherited desktop control channel: ${String(error)}` }),
-    // Destroying Bun's fs streams closes the descriptor despite `autoClose: false`.
   }), socket => Effect.sync(() => socket.destroy()))
 
 export const makeAcnOwnerControl: Effect.Effect<AcnOwnerControl, AcnOwnerUnavailable | JsonLineChannelFailed, Scope.Scope> = Effect.gen(function* () {
