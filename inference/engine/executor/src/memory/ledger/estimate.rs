@@ -370,6 +370,10 @@ pub struct Estimate {
     /// Additional backed non-`Records` `CacheKind::Spare` bytes in state pool
     /// blocks unlocked when backed `CacheKind::Prefix` evicts.
     prefix_unlocked_spare: u64,
+    /// Maximum net bytes evicting yielding `CacheKind::Prefix` entries (plus
+    /// any backed state-pool `Spare` unlocked by those yielding entries) can
+    /// release from `held()` (`State::yielding_prefix`).
+    yielding_prefix: u64,
     /// A change of the process's no reading shows yet.
     pending: bool,
     /// The store's readings so far with some of the process's bytes
@@ -656,12 +660,7 @@ impl Estimate {
         } else {
             0
         };
-        let prefix = if self.prefix_yields_to_bank {
-            self.releasable_prefix.saturating_add(self.prefix_unlocked_spare)
-        } else {
-            0
-        };
-        graph_slots.saturating_add(prefix)
+        graph_slots.saturating_add(self.yielding_prefix)
     }
 
     /// Holdings that compete with the elastic bank against `bank_budget()` /
@@ -1649,6 +1648,7 @@ impl State {
             releasable_prefix,
             releasable_spare,
             prefix_unlocked_spare,
+            yielding_prefix: self.yielding_prefix(),
             pending: self.journal.pending(),
             unobserved_readings: self.unobserved_readings,
             accounting_violations: self.accounting_violations,

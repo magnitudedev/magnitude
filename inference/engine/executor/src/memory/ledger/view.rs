@@ -220,6 +220,13 @@ impl Ledger {
         self.state().pool_releasing(PoolKey::of(class, self.rank))
     }
 
+    /// Whether `class`'s state pool currently holds at least one
+    /// `CacheKind::Prefix` entry whose per-byte [`Value`] yields to
+    /// `CacheKind::Bank`.
+    pub(crate) fn pool_prefix_yields_to_bank(&self, class: PoolClass) -> bool {
+        self.state().pool_prefix_yields_to_bank(PoolKey::of(class, self.rank))
+    }
+
     /// Reconcile any unreleasable residual `releasing` bytes on `class`'s
     /// granule pool entry back into `allocated` (and spare pool granules) once
     /// its holder has finished shrinking and no asynchronous pool block drop is

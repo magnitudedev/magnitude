@@ -3049,6 +3049,23 @@ impl StateSlabsInner {
             _ => {}
         }
     }
+
+    pub(super) fn history_prefix_held(&self) -> u64 {
+        self.history.prefix.held()
+    }
+
+    pub(super) fn recurrent_prefix_held(&self) -> u64 {
+        self.recurrent.prefix.held()
+    }
+
+    pub(super) fn value_prefix_pools(
+        &self,
+        history: crate::memory::ledger::Value,
+        recurrent: crate::memory::ledger::Value,
+    ) {
+        self.history.prefix.held.iter().for_each(|cached| cached.value(history));
+        self.recurrent.prefix.held.iter().for_each(|cached| cached.value(recurrent));
+    }
 }
 
 /// RAII guard keeping in-flight `provision_after_open` state demands protected
@@ -3384,10 +3401,25 @@ impl StateSlabs {
 
     /// Value the retained prefixes' cache (`Cached::value`): what the entry
     /// their holder evicts first saves ([`ExecutorDomain::value_cache`]).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn value_prefix(&mut self, value: crate::memory::ledger::Value) {
-        let inner = self.inner.borrow();
-        inner.history.prefix.held.iter().for_each(|cached| cached.value(value));
-        inner.recurrent.prefix.held.iter().for_each(|cached| cached.value(value));
+        self.inner.borrow().value_prefix_pools(value, value);
+    }
+
+    pub(super) fn value_prefix_pools(
+        &self,
+        history: crate::memory::ledger::Value,
+        recurrent: crate::memory::ledger::Value,
+    ) {
+        self.inner.borrow().value_prefix_pools(history, recurrent);
+    }
+
+    pub(super) fn history_prefix_held(&self) -> u64 {
+        self.inner.borrow().history_prefix_held()
+    }
+
+    pub(super) fn recurrent_prefix_held(&self) -> u64 {
+        self.inner.borrow().recurrent_prefix_held()
     }
 
     /// What yields took of the spare slabs that the stores still hold:

@@ -307,22 +307,25 @@ impl Ledger {
         // (`HostOverflowReclaimer`), which yields synchronously whenever
         // pinned `HostTier` expands into newly freed driver aperture.
         let reclaim_overflow = matches!(budget, AdmitBudget::Pinned);
-        self.admit_or_reclaim(AdmitPolicy {
-            at: None,
-            kind: CommittedKind::Backing(class),
-            bytes,
-            recurrent_bytes: 0,
-            exact_alloc: None,
-            of: |ck: CacheKind| {
-                ck == CacheKind::Spare
-                    || (reclaim_overflow && ck == CacheKind::Table)
-                    || (reclaim_graph && ck == CacheKind::GraphSlots)
-                    || (reclaim_prefix && ck == CacheKind::Prefix)
+        self.admit_or_reclaim_at(
+            super::relief::ReliefBoundary::BankIdle,
+            AdmitPolicy {
+                at: None,
+                kind: CommittedKind::Backing(class),
+                bytes,
+                recurrent_bytes: 0,
+                exact_alloc: None,
+                of: |ck: CacheKind| {
+                    ck == CacheKind::Spare
+                        || (reclaim_overflow && ck == CacheKind::Table)
+                        || (reclaim_graph && ck == CacheKind::GraphSlots)
+                        || (reclaim_prefix && ck == CacheKind::Prefix)
+                },
+                budget,
+                within_boundary: true,
+                allow_guarantee: false,
             },
-            budget,
-            within_boundary: true,
-            allow_guarantee: false,
-        })
+        )
     }
 
     /// Bytes `class`'s pool lacks in pooled holdings before allocating `bytes`

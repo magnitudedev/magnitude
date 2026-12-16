@@ -32,7 +32,7 @@ mod features;
 pub(crate) mod head;
 mod reader;
 mod serving_heap;
-pub use serving_heap::{DrafterYieldSignal, Followed, FrontRegime, StreamedVerifyPrior, TwoRowPricing, Yielded};
+pub use serving_heap::{DrafterYieldSignal, Followed, FrontRegime, PrefixValuation, StreamedVerifyPrior, TwoRowPricing, Yielded};
 pub(crate) mod in_flight;
 mod input;
 mod ownership;
@@ -831,6 +831,7 @@ pub(super) enum ParkPolicy {
 /// Owner-registered synchronous prefix evictor callback invoked by
 /// `PrefixReclaimer` during admission and idle relief.
 type PrefixEvictor = Rc<dyn Fn() -> bool>;
+type PrefixValuer = Rc<dyn Fn() -> Option<PrefixValuation>>;
 
 #[allow(clippy::too_many_arguments)]
 fn reclaim_idle_optional<F: ProgramFamily, T: Clone>(
@@ -1249,6 +1250,10 @@ pub struct ExecutorDomain<F: ProgramFamily = NativeFamily> {
     /// during admission and idle relief (returns `true` if one unpinned prefix
     /// entry was evicted and its checkpoint dropped).
     prefix_evictor: Rc<RefCell<Option<PrefixEvictor>>>,
+    /// Owner-registered synchronous prefix valuer queried after each eviction
+    /// inside `make_prefix_reclaimer` so `ReliefBoundary::BankIdle` reclaim
+    /// stops immediately once remaining retained prefixes outvalue `Bank`.
+    prefix_valuer: Rc<RefCell<Option<PrefixValuer>>>,
     /// When the last target selection was read to the host.
     selection_read: Option<Instant>,
     target_timing: Option<TargetHostTiming>,
@@ -1362,6 +1367,7 @@ impl<F: ProgramFamily> Drop for ExecutorDomain<F> {
         self.vision_component.revoke_reclaimers();
         self.state_slabs.revoke_reclaimers();
         self.prefix_evictor.borrow_mut().take();
+        self.prefix_valuer.borrow_mut().take();
         self.teardown = crate::memory::ledger::OpenChange::begin(self.resources.ledgers().changes());
         match self.conclude_chain() {
             Ok(()) => {}
@@ -4357,6 +4363,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         let wants_idle_class_gap = Rc::new(std::cell::Cell::new(false));
         let queue_pinned = Rc::new(std::cell::Cell::new(false));
         let prefix_evictor: Rc<RefCell<Option<PrefixEvictor>>> = Rc::new(RefCell::new(None));
+        let prefix_valuer: Rc<RefCell<Option<PrefixValuer>>> = Rc::new(RefCell::new(None));
         let target_store = Rc::clone(&target_state);
         let head_store = head_state.as_ref().map(|state| Rc::clone(state));
         let mut domain = Box::new(Self {
@@ -4381,6 +4388,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             queue: queue::Queue::Empty,
             queue_pinned,
             prefix_evictor,
+            prefix_valuer,
             selection_read: None,
             target_timing: None,
             trace_host_steps: std::env::var_os("MAGNITUDE_TRACE_HOST_STEP").is_some(),
@@ -4672,6 +4680,8 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             })
         };
 
+        let history_row_bytes_per_token = serving_heap::history_bytes_per_token(self.execution.resources());
+        let retained_entry_bytes = self.retained_entry_bytes();
         let make_prefix_reclaimer = |class: crate::memory::ledger::PoolClass| {
             let fam = Rc::downgrade(&self.family);
             let res = Rc::downgrade(&self.resources);
@@ -4680,6 +4690,8 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             let slabs = self.state_slabs.weak();
             let pinned = Rc::downgrade(&self.queue_pinned);
             let evictor = Rc::downgrade(&self.prefix_evictor);
+            let valuer = Rc::downgrade(&self.prefix_valuer);
+            let srv = Rc::downgrade(&self.served);
             crate::memory::ledger::LocalReclaimer::new(move |need, boundary| {
                 if boundary == crate::memory::ledger::ReliefBoundary::InFlight {
                     return Ok(crate::memory::ledger::ReclaimOutcome::Pending);
@@ -4704,9 +4716,15 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                     return Ok(crate::memory::ledger::ReclaimOutcome::AtFloor);
                 }
                 let head = head.as_ref().and_then(std::rc::Weak::upgrade);
+                let valuer_fn = valuer.upgrade().and_then(|v| v.borrow().clone());
+                let srv_rc = srv.upgrade();
+                let bank_gated = boundary == crate::memory::ledger::ReliefBoundary::BankIdle;
                 let mut total_returned = 0u64;
                 let mut any_releasing = false;
                 while total_returned < need {
+                    if bank_gated && !res.ledgers().device().pool_prefix_yields_to_bank(class) {
+                        break;
+                    }
                     if !(evict_one)() {
                         break;
                     }
@@ -4721,6 +4739,18 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                     )?;
                     total_returned = total_returned.saturating_add(returned);
                     any_releasing |= releasing;
+                    if let Some(ref valuer_fn) = valuer_fn {
+                        let seconds_per_token = srv_rc
+                            .as_ref()
+                            .and_then(|s| s.borrow().effective_prefill_seconds_per_token());
+                        serving_heap::apply_prefix_valuation(
+                            &slabs.borrow(),
+                            (valuer_fn)(),
+                            seconds_per_token,
+                            history_row_bytes_per_token,
+                            retained_entry_bytes,
+                        );
+                    }
                 }
                 if total_returned > 0 {
                     Ok(crate::memory::ledger::ReclaimOutcome::Reclaimed(total_returned))
@@ -4757,6 +4787,14 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     /// relief to evict one lowest-value unpinned prefix entry at a time.
     pub fn register_prefix_evictor(&self, evictor: Rc<dyn Fn() -> bool>) {
         *self.prefix_evictor.borrow_mut() = Some(evictor);
+    }
+
+    /// Register the scheduler's live prefix-valuation callback, invoked after
+    /// each eviction inside `make_prefix_reclaimer` so `ReliefBoundary::BankIdle`
+    /// reclaim re-values remaining entries immediately and stops as soon as
+    /// remaining retained prefixes outvalue `CacheKind::Bank`.
+    pub fn register_prefix_valuer(&self, valuer: Rc<dyn Fn() -> Option<PrefixValuation>>) {
+        *self.prefix_valuer.borrow_mut() = Some(valuer);
     }
 
     #[cfg(test)]

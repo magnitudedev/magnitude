@@ -1317,6 +1317,22 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 item.physical_duration += timing.finish;
             }
         }
+        if self.measures.is_some() {
+            let prefill_rows: u64 = pending
+                .iter()
+                .filter(|item| matches!(item.outcome, Outcome::Forward { .. }) && item.committed_rows > 1)
+                .map(|item| item.committed_rows as u64)
+                .sum();
+            if prefill_rows > 1 {
+                if let Some(duration) = pending
+                    .iter()
+                    .find(|item| matches!(item.outcome, Outcome::Forward { .. }) && item.committed_rows > 1)
+                    .map(|item| item.physical_duration.as_secs_f64())
+                {
+                    self.served.borrow_mut().record_prefill(prefill_rows, duration);
+                }
+            }
+        }
         self.target_timing = Some(timing);
         self.begin_host_turn(pending.iter().map(|item| item.request));
         if verified {

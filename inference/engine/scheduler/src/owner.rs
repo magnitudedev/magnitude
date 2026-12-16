@@ -1640,10 +1640,9 @@ pub trait MemoryHost {
     fn evict_one_prefix(&mut self) -> bool {
         false
     }
-    /// The retained prefix worth least: the prefill tokens it saves and its
-    /// hits since it was retained, which value the prefixes' cache
-    /// (`ExecutorDomain::value_cache`); none without one.
-    fn prefix_value(&self) -> Option<(u64, u64)>;
+    /// Live valuation summary of unsubmitted retained prefixes across both
+    /// state pools (`ExecutorDomain::value_cache`); none without one.
+    fn prefix_value(&self) -> Option<magnitude_executor::PrefixValuation>;
     /// The requests the host can evict now: the only ones a real
     /// shortage's relief names ([`Self::preempt`]).
     fn evictable(&self) -> BTreeSet<RequestId>;
@@ -1702,6 +1701,10 @@ impl<F: ProgramFamily> Owner<F> {
                 let held = pinned.borrow();
                 let evicted = cache.borrow_mut().evict_one(&held);
                 evicted
+            }));
+            let cache = std::rc::Rc::downgrade(&prefix_cache);
+            domain.register_prefix_valuer(std::rc::Rc::new(move || {
+                cache.upgrade().and_then(|cache| cache.borrow().valuation())
             }));
         }
         Ok(Self {
@@ -5216,11 +5219,8 @@ impl<F: ProgramFamily> MemoryHost for Service<F> {
         }
     }
 
-    fn prefix_value(&self) -> Option<(u64, u64)> {
-        self.prefix_cache
-            .borrow()
-            .least_expected_tokens()
-            .map(|expected| (expected.round() as u64, 1))
+    fn prefix_value(&self) -> Option<magnitude_executor::PrefixValuation> {
+        self.prefix_cache.borrow().valuation()
     }
 
     /// Those that can be evicted now ([`Self::can_evict`]); a chain's
@@ -7839,6 +7839,363 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
 
         assert_eq!(ledger.pool_releasing(PoolClass::HistoryState), 0);
         assert_eq!(ledger.pool_releasing(PoolClass::RecurrentState), 0);
+        drop(filler);
+    }
+
+    /// Regression for #632: a deep active conversation with multiple checkpoints
+    /// along one path (e.g. `UserBranch` at 1984 tokens + `Terminal` at 2048
+    /// tokens, only 64 tokens past its fallback) must NEVER have its shared
+    /// `HistoryState` valued by the 64-token leaf delta and bulk-evicted at idle
+    /// to speculatively grow the expert bank.
+    #[test]
+    fn multi_checkpoint_deep_active_prefix_is_not_wiped_by_short_leaf_delta() {
+        use magnitude_executor::memory::ledger::CacheKind;
+        use std::time::{Duration, Instant};
+
+        let mut definition = fixtures::tiny_definition();
+        definition.decoder.context_limit = 4096;
+        let vocabulary = definition.decoder.vocabulary as usize;
+        let backend = fixtures::bank_backends()
+            .into_iter()
+            .find(|backend| format!("{backend:?}") == "Cpu")
+            .expect("CPU backend available");
+        let base = fixtures::fixture_with_state_block_granules(
+            definition,
+            fixtures::limits(512, 1, false),
+            magnitude_executor::platform::DeviceRequest::Backend(backend),
+            2,
+        );
+        let (domain, bindings) = fixtures::banked_of(base, backend, 6, 4);
+        let limits = ServiceLimits {
+            prefill: PrefillAllowance::Explicit(512),
+            decode_tokens: 16,
+            decode_share: 0.5,
+            locality_seconds: 1.0,
+            conversations: std::num::NonZeroUsize::MIN,
+        };
+        let capacity = PrefixCacheCapacity {
+            max_entries: 4,
+            workload_state_bytes: u64::MAX,
+        };
+        let owner = Owner::with_prefix_cache_capacity(domain, bindings, limits, capacity, Arc::new(NoWakes)).unwrap();
+        let Owner { mut service, pipeline: Pipeline::Idle(mut bindings) } = owner else {
+            panic!("idle owner");
+        };
+
+        // Deep single-conversation turn (1984 tokens -> Turn 2 resumes and
+        // extends to 2048 tokens) with both a `UserBranch` checkpoint (1984
+        // tokens) and a fresh `Terminal` checkpoint (2048 tokens, only 64
+        // tokens past `UserBranch`).
+        let turn1 = RequestId::admitted();
+        service
+            .domain
+            .install_input(turn1, PreparedModelInput::continuation_only())
+            .unwrap();
+        let unchained = service.domain.unchained(&mut bindings).expect("unchained");
+        service.domain.open_state(unchained, turn1, None, 1984).unwrap();
+        bindings = advance_to_reservation(&mut service.domain, bindings, turn1, 1984);
+        let branch_resume = service.domain.resume_state(turn1).expect("branch resume state");
+        service.domain.close(turn1).unwrap();
+
+        let turn2 = RequestId::admitted();
+        service
+            .domain
+            .install_input(turn2, PreparedModelInput::continuation_only())
+            .unwrap();
+        let unchained = service.domain.unchained(&mut bindings).expect("unchained");
+        service.domain.open_state(unchained, turn2, Some(&branch_resume), 2048).unwrap();
+        let step = Operation::Forward {
+            request: turn2,
+            kind: magnitude_executor::WorkKind::Prefill,
+            tokens: vec![TokenId(1); 64],
+            position: 1984,
+            conditioning: None,
+            demand: magnitude_executor::batching::Demand::NONE,
+            select: Vec::new(),
+            committed: 64,
+            prime: None,
+            front: Vec::new(),
+            chain: None,
+        };
+        let reservation = service.domain.reserve(&mut bindings, std::slice::from_ref(&step)).unwrap();
+        let magnitude_executor::ReservedResources::Target(reservation) = reservation.into_resources() else {
+            panic!("target reservation");
+        };
+        let flight = service
+            .domain
+            .submit_target(bindings, &[step], reservation)
+            .unwrap_or_else(|err| panic!("submit failed: {}", err.error()));
+        let (outcomes, next) = service.domain.finish_target(flight).unwrap();
+        bindings = next;
+        for item in outcomes {
+            service.domain.reconcile(item, PhysicalDecision::rows(64)).unwrap();
+        }
+        let terminal_resume = service.domain.resume_state(turn2).expect("terminal resume state");
+        service.domain.close(turn2).unwrap();
+
+        let turn1_gen = make_gen_for(vocabulary, 2048, 16);
+        service
+            .prefix_cache
+            .borrow_mut()
+            .retain(
+                PrefixPath::of(&turn1_gen),
+                1984,
+                CachePoint::UserBranch,
+                std::rc::Rc::new(branch_resume),
+                MethodCheckpoint::Plain,
+            )
+            .expect("retain branch checkpoint");
+        service
+            .prefix_cache
+            .borrow_mut()
+            .retain(
+                PrefixPath::of(&turn1_gen),
+                2048,
+                CachePoint::Terminal,
+                std::rc::Rc::new(terminal_resume),
+                MethodCheckpoint::Plain,
+            )
+            .expect("retain terminal checkpoint");
+        service.domain.settle_state();
+
+        let ledger = fixtures::device_ledger(&service.domain);
+        let prefix_bytes = ledger.estimate().cache_of(CacheKind::Prefix);
+        assert!(prefix_bytes > 0, "precondition: retained prefix appears as CacheKind::Prefix");
+
+        let total = 8 * (1u64 << 30);
+        let start = Instant::now();
+        fixtures::read_device_with_pressure_reserve(&service.domain, total, start + Duration::from_millis(100));
+        fixtures::read_device_with_pressure_reserve(&service.domain, total, start + Duration::from_millis(200));
+
+        // Price bank step savings so that a 64-token leaf delta loses to Bank
+        // while the full 2048-token conversation path clearly beats Bank.
+        fixtures::price_growth(
+            &mut service.domain,
+            &mut bindings,
+            fixtures::misses_by(10, &[(1, 4), (4, 4)]),
+        );
+        let row = fixtures::bank_row(&service.domain);
+        let leave_free = (row * 2).saturating_sub(prefix_bytes.min(row * 2) / 2);
+        let filler_bytes = ledger.estimate().bank_free().saturating_sub(leave_free);
+        let filler = fixtures::take_committed_pageable(&service.domain, filler_bytes);
+        fixtures::read_device_with_pressure_reserve(&service.domain, total, start + Duration::from_millis(300));
+
+        // Calibrate decode steps so 64-token worth (32 tokens) < Bank < 2048-token worth (1024 tokens).
+        let single_step_per_byte = {
+            service.domain.served_round(true);
+            service.domain.value_cache(None).unwrap();
+            ledger.estimate().bank_value().seconds_per_byte()
+        };
+        assert!(single_step_per_byte > 0.0);
+        let prefill_tps = service
+            .domain
+            .serving_prior()
+            .unwrap()
+            .expect("prior")
+            .prefill_tokens_per_s;
+        let leaf_val_per_byte = (32.0 / prefill_tps) / (prefix_bytes as f64);
+        let full_val_per_byte = (1024.0 / prefill_tps) / (prefix_bytes as f64);
+        let target_val_per_byte = (leaf_val_per_byte * full_val_per_byte).sqrt();
+        let target_steps = ((target_val_per_byte / single_step_per_byte).ceil() as u64).max(2);
+        for _ in 1..target_steps {
+            service.domain.served_round(true);
+        }
+
+        let pv = service.prefix_value();
+        service.domain.value_cache(pv).unwrap();
+        let sizing = [BankTier::Bank, BankTier::Host].map(|tier| service.domain.sizing_terms(tier));
+        let _ = service.follow_cache_targets(&mut bindings, sizing).unwrap();
+
+        assert!(
+            ledger.estimate().cache_of(CacheKind::Prefix) > 0,
+            "#632: 2048-token active conversation must NOT be wiped by its 64-token leaf delta \
+             (prefix_bytes_before={prefix_bytes}, target_steps={target_steps}, \
+              leaf_v={leaf_val_per_byte:.3e}, full_v={full_val_per_byte:.3e})"
+        );
+        assert!(
+            service.prefix_cache.borrow().len() >= 1,
+            "#632: active conversation checkpoint must remain in PrefixCache"
+        );
+        drop(filler);
+    }
+
+    /// Regression for #632 (mixed multi-session): when a cold stale session
+    /// coexists with a fresh deep active session, Bank reclaim may evict the
+    /// cold session but MUST stop as soon as remaining `Prefix` outvalues Bank
+    /// instead of bulk-evicting the hot active session in the same loop.
+    #[test]
+    fn bank_reclaim_evicts_cold_session_prefix_without_wiping_hot_session_prefix() {
+        use magnitude_executor::memory::ledger::CacheKind;
+        use std::time::{Duration, Instant};
+
+        let mut definition = fixtures::tiny_definition();
+        definition.decoder.context_limit = 4096;
+        let vocabulary = definition.decoder.vocabulary as usize;
+        let backend = fixtures::bank_backends()
+            .into_iter()
+            .find(|backend| format!("{backend:?}") == "Cpu")
+            .expect("CPU backend available");
+        let base = fixtures::fixture_with_state_block_granules(
+            definition,
+            fixtures::limits(512, 1, false),
+            magnitude_executor::platform::DeviceRequest::Backend(backend),
+            1,
+        );
+        let (domain, bindings) = fixtures::banked_of(base, backend, 6, 4);
+        let limits = ServiceLimits {
+            prefill: PrefillAllowance::Explicit(512),
+            decode_tokens: 16,
+            decode_share: 0.5,
+            locality_seconds: 1.0,
+            conversations: std::num::NonZeroUsize::MIN,
+        };
+        let capacity = PrefixCacheCapacity {
+            max_entries: 4,
+            workload_state_bytes: u64::MAX,
+        };
+        let owner = Owner::with_prefix_cache_capacity(domain, bindings, limits, capacity, Arc::new(NoWakes)).unwrap();
+        let Owner { mut service, pipeline: Pipeline::Idle(mut bindings) } = owner else {
+            panic!("idle owner");
+        };
+
+        let make_gen_with = |tokens: Vec<TokenId>| {
+            let len = tokens.len();
+            let options = Options {
+                max_tokens: 16,
+                output_capacity: 4,
+                context_limit: 4096,
+                vocabulary,
+                stop_tokens: BTreeSet::new(),
+                suppressed_tokens: BTreeSet::new(),
+                sampling: Sampling::Greedy,
+                shaping: Shaping { temperature: 0.0, ..Default::default() },
+                seed: 0,
+                forced_quantum: 0,
+                method: MethodChoice::Plain,
+                end_of_generation: EndOfGeneration::Stop,
+                reasoning_budget: None,
+            };
+            Generation::new(tokens, InputLayout::new(len, vec![]).unwrap(), options, None).unwrap()
+        };
+
+        // Cold Session 1: 128 tokens, retained first, then aged across 30 missed lookups.
+        let cold_req = RequestId::admitted();
+        service
+            .domain
+            .install_input(cold_req, PreparedModelInput::continuation_only())
+            .unwrap();
+        let unchained = service.domain.unchained(&mut bindings).expect("unchained");
+        service.domain.open_state(unchained, cold_req, None, 128).unwrap();
+        bindings = advance_to_reservation(&mut service.domain, bindings, cold_req, 128);
+        let cold_resume = service.domain.resume_state(cold_req).expect("cold resume");
+        service.domain.close(cold_req).unwrap();
+        let cold_tokens: Vec<TokenId> = (0..128).map(|i| TokenId(((i * 3 + 1) % vocabulary) as u32)).collect();
+        let cold_gen = make_gen_with(cold_tokens);
+        service
+            .prefix_cache
+            .borrow_mut()
+            .retain(
+                PrefixPath::of(&cold_gen),
+                128,
+                CachePoint::Terminal,
+                std::rc::Rc::new(cold_resume),
+                MethodCheckpoint::Plain,
+            )
+            .expect("retain cold session");
+
+        // Age Cold Session 1 across 30 missed lookups so its chance decays to 1/32.
+        let miss_tokens: Vec<TokenId> = (0..128).map(|i| TokenId(((i * 5 + 2) % vocabulary) as u32)).collect();
+        let miss_gen = make_gen_with(miss_tokens);
+        for _ in 0..30 {
+            let _ = service
+                .prefix_cache
+                .borrow_mut()
+                .lookup(PrefixPath::of(&miss_gen), 128);
+        }
+
+        // Hot Session 2: 2048 tokens, freshly retained (chance = 1/2).
+        let hot_req = RequestId::admitted();
+        service
+            .domain
+            .install_input(hot_req, PreparedModelInput::continuation_only())
+            .unwrap();
+        let unchained = service.domain.unchained(&mut bindings).expect("unchained");
+        service.domain.open_state(unchained, hot_req, None, 2048).unwrap();
+        bindings = advance_to_reservation(&mut service.domain, bindings, hot_req, 2048);
+        let hot_resume = service.domain.resume_state(hot_req).expect("hot resume");
+        service.domain.close(hot_req).unwrap();
+        let hot_tokens: Vec<TokenId> = (0..2048).map(|i| TokenId(((i * 7 + 3) % vocabulary) as u32)).collect();
+        let hot_gen = make_gen_with(hot_tokens);
+        service
+            .prefix_cache
+            .borrow_mut()
+            .retain(
+                PrefixPath::of(&hot_gen),
+                2048,
+                CachePoint::Terminal,
+                std::rc::Rc::new(hot_resume),
+                MethodCheckpoint::Plain,
+            )
+            .expect("retain hot session");
+        service.domain.settle_state();
+
+        let ledger = fixtures::device_ledger(&service.domain);
+        let prefix_bytes_before = ledger.estimate().cache_of(CacheKind::Prefix);
+        assert!(prefix_bytes_before > 0);
+
+        let total = 8 * (1u64 << 30);
+        let start = Instant::now();
+        fixtures::read_device_with_pressure_reserve(&service.domain, total, start + Duration::from_millis(100));
+        fixtures::read_device_with_pressure_reserve(&service.domain, total, start + Duration::from_millis(200));
+        fixtures::price_growth(
+            &mut service.domain,
+            &mut bindings,
+            fixtures::misses_by(10, &[(1, 4), (4, 4)]),
+        );
+        let row = fixtures::bank_row(&service.domain);
+        let leave_free = (row * 2).saturating_sub(prefix_bytes_before.min(row * 2) / 2);
+        let filler_bytes = ledger.estimate().bank_free().saturating_sub(leave_free);
+        let filler = fixtures::take_committed_pageable(&service.domain, filler_bytes);
+        fixtures::read_device_with_pressure_reserve(&service.domain, total, start + Duration::from_millis(300));
+
+        // Calibrate decode steps so Bank beats Cold Session 1 (chance 1/32)
+        // while Hot Session 2 (2048 tokens, chance 1/2) beats Bank.
+        let single_step_per_byte = {
+            service.domain.served_round(true);
+            service.domain.value_cache(None).unwrap();
+            ledger.estimate().bank_value().seconds_per_byte()
+        };
+        let prefill_tps = service
+            .domain
+            .serving_prior()
+            .unwrap()
+            .expect("prior")
+            .prefill_tokens_per_s;
+        let cold_val_per_byte = ((128.0 / 32.0) / prefill_tps) / (prefix_bytes_before as f64);
+        let hot_val_per_byte = ((2048.0 / 2.0) / prefill_tps) / (prefix_bytes_before as f64);
+        let target_val_per_byte = (cold_val_per_byte * hot_val_per_byte).sqrt();
+        let target_steps = ((target_val_per_byte / single_step_per_byte).ceil() as u64).max(2);
+        for _ in 1..target_steps {
+            service.domain.served_round(true);
+        }
+
+        let pv = service.prefix_value();
+        service.domain.value_cache(pv).unwrap();
+        let sizing = [BankTier::Bank, BankTier::Host].map(|tier| service.domain.sizing_terms(tier));
+        let _ = service.follow_cache_targets(&mut bindings, sizing).unwrap();
+
+        // Cold Session 1 may be evicted, but Hot Session 2 MUST survive!
+        assert!(
+            service
+                .prefix_cache
+                .borrow()
+                .peek(PrefixPath::of(&hot_gen), 2048)
+                .is_some(),
+            "#632: Bank reclaim must stop after evicting Cold Session 1 and NEVER wipe Hot Session 2 \
+             (remaining_entries={}, prefix_bytes={})",
+            service.prefix_cache.borrow().len(),
+            ledger.estimate().cache_of(CacheKind::Prefix),
+        );
         drop(filler);
     }
 

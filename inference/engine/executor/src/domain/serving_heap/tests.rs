@@ -1474,7 +1474,9 @@ fn freshly_retained_zero_hit_prefix_is_valued_ahead_of_lower_value_bank_slot() {
         assert_eq!(ledger.estimate().cache_of(CacheKind::Prefix), prefix_bytes, "{backend:?}");
 
         // Value caches with a freshly retained prefix (`hits == 0`).
-        domain.value_cache(Some((10_000, 0))).unwrap();
+        domain
+            .value_cache(Some(super::PrefixValuation::from_tokens_hits(10_000, 0)))
+            .unwrap();
 
         // Relief past cheaper cache (Spare/GraphSlots) by half a bank slot must
         // take from the lower-value Bank and leave the zero-hit Prefix untouched.
@@ -4153,4 +4155,64 @@ fn decode_price_cache_cadence_and_invalidation() {
     assert!(cache.is_fresh(1, 16, 111));
     assert!(!cache.is_fresh(1, 16, 112), "must refresh once delta reaches stride");
     assert!(!cache.is_fresh(1, 16, 50), "live_steps reset must invalidate");
+}
+
+/// Regression for #632: when real observed prefill throughput is substantially
+/// slower than the optimistic short-depth resident prior (`Served::record_prefill`),
+/// `value_cache` must price `CacheKind::Prefix` using the observed prefill rate
+/// so deep/streamed prefixes are not undervalued by 10x+.
+#[test]
+fn observed_prefill_rate_prices_prefix_above_optimistic_resident_prior() {
+    use crate::domain::fixtures::{misses_at, price_growth};
+    use crate::memory::ledger::CacheKind;
+
+    for backend in bank_backends() {
+        let (mut domain, mut bindings) = banked(backend, 6, 4);
+        let ledger = domain.resources.ledgers().device().clone();
+        let start = Instant::now();
+        read(&ledger, start + Duration::from_millis(100));
+        read(&ledger, start + Duration::from_millis(200));
+
+        price_growth(&mut domain, &mut bindings, misses_at(2, 10));
+        domain.served_round(true);
+
+        let prefix_bytes = domain.retained_entry_bytes();
+        assert!(prefix_bytes > 0);
+        ledger.change(|_| domain.state_slabs.settle(&ledger, (prefix_bytes, prefix_bytes, 0, 0), (0, 0, 0, 0)));
+
+        let valuation = super::PrefixValuation::from_tokens_hits(10_000, 0);
+        domain.value_cache(Some(valuation)).unwrap();
+        let val_from_prior = ledger
+            .entries()
+            .into_iter()
+            .find(|e| e.holding == crate::memory::ledger::Holding::Cache(CacheKind::Prefix))
+            .expect("prefix entry")
+            .value
+            .seconds_per_byte();
+        assert!(val_from_prior > 0.0);
+
+        // Record a real deep/streamed prefill running 10x slower than the prior.
+        let prior_tps = domain
+            .serving_prior()
+            .unwrap()
+            .expect("prior")
+            .prefill_tokens_per_s;
+        let slow_seconds = 10_000.0 / (prior_tps / 10.0);
+        domain.served.borrow_mut().record_prefill(10_000, slow_seconds);
+
+        domain.value_cache(Some(valuation)).unwrap();
+        let val_from_observed = ledger
+            .entries()
+            .into_iter()
+            .find(|e| e.holding == crate::memory::ledger::Holding::Cache(CacheKind::Prefix))
+            .expect("prefix entry")
+            .value
+            .seconds_per_byte();
+
+        assert!(
+            val_from_observed >= val_from_prior * 9.0,
+            "{backend:?}: observed 10x slower prefill must raise prefix value ~10x \
+             (prior={val_from_prior:.3e}, observed={val_from_observed:.3e})"
+        );
+    }
 }

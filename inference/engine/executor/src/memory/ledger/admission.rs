@@ -477,7 +477,15 @@ impl State {
             .iter()
             .filter_map(|(id, entry)| {
                 let (kind, bytes, releasing) = match entry.holding {
-                    Holding::Cache(ck) if of(ck) && entry.bytes > 0 => (ck, entry.bytes, 0),
+                    Holding::Cache(ck) if of(ck) && entry.bytes > 0 => {
+                        if boundary == ReliefBoundary::BankIdle
+                            && matches!(ck, CacheKind::Prefix | CacheKind::GraphSlots)
+                            && !self.entry_yields_to_bank(ck, entry.value)
+                        {
+                            return None;
+                        }
+                        (ck, entry.bytes, 0)
+                    }
                     Holding::Pool(_) => {
                         let key = self.entry_pool_key(*id, entry.holding);
                         if key != own_pool && of(CacheKind::Spare) && (entry.bytes > 0 || entry.releasing > 0) {
@@ -517,13 +525,28 @@ impl State {
     /// Yield up to `bytes` of [`Reclaim::Unbacked`] cache entries matching `of`
     /// (entries that hold no physical memory of their own). Returns any
     /// remaining bytes not covered by unbacked cache.
-    fn give_unbacked(&mut self, mut bytes: u64, of: &impl Fn(CacheKind) -> bool, to: Holding, rank: u32) -> u64 {
+    fn give_unbacked(
+        &mut self,
+        mut bytes: u64,
+        of: &impl Fn(CacheKind) -> bool,
+        to: Holding,
+        rank: u32,
+        boundary: ReliefBoundary,
+    ) -> u64 {
         let to_key = to.pooled().then(|| to.pool_class_for_rank(rank).map(|c| PoolKey::of(c, rank))).flatten();
         let mut order: Vec<(Value, CacheKind, EntryId)> = self
             .held
             .iter()
             .filter_map(|(id, entry)| match (entry.holding, self.reclaim.get(id)) {
-                (Holding::Cache(kind), Some(Reclaim::Unbacked)) if of(kind) && entry.bytes > 0 => Some((entry.value, kind, *id)),
+                (Holding::Cache(kind), Some(Reclaim::Unbacked)) if of(kind) && entry.bytes > 0 => {
+                    if boundary == ReliefBoundary::BankIdle
+                        && matches!(kind, CacheKind::Prefix | CacheKind::GraphSlots)
+                        && !self.entry_yields_to_bank(kind, entry.value)
+                    {
+                        return None;
+                    }
+                    Some((entry.value, kind, *id))
+                }
                 _ => None,
             })
             .collect();
@@ -698,7 +721,7 @@ impl State {
             self.waiting = true;
             return ReclaimStep::Done(Err(Over { bytes: need_alloc }.of(store, policy.bytes)));
         }
-        let owed = self.give_unbacked(need_room, &policy.of, holding, rank);
+        let owed = self.give_unbacked(need_room, &policy.of, holding, rank, boundary);
         let short = if policy.allow_guarantee { owed.saturating_sub(free - beside) } else { owed };
         if short > 0 {
             self.waiting = true;
@@ -779,7 +802,18 @@ impl Ledger {
     /// returns [`Short`] for a real shortfall below floor), then inserts the
     /// committed entry under the lock.
     pub(super) fn admit_or_reclaim<F: Fn(CacheKind) -> bool>(&self, policy: AdmitPolicy<F>) -> Result<EntryId, Short> {
-        self.reclaim_until(ReliefBoundary::Idle, |state, exhausted, reclaimed, boundary| {
+        self.admit_or_reclaim_at(ReliefBoundary::Idle, policy)
+    }
+
+    /// Like [`Self::admit_or_reclaim`], running synchronous cache reclaim at
+    /// `boundary` (e.g. [`ReliefBoundary::BankIdle`] for speculative
+    /// `CacheKind::Bank` backing claims).
+    pub(super) fn admit_or_reclaim_at<F: Fn(CacheKind) -> bool>(
+        &self,
+        boundary: ReliefBoundary,
+        policy: AdmitPolicy<F>,
+    ) -> Result<EntryId, Short> {
+        self.reclaim_until(boundary, |state, exhausted, reclaimed, boundary| {
             state.try_admit(&self.store.identity, self.rank, &policy, exhausted, reclaimed, boundary)
         })
     }
@@ -920,7 +954,7 @@ impl Ledger {
             // unbacked room and physical `allocatable` actually cover.
             let physical_units = most.min(free.saturating_add(unbacked_room).min(estimate.allocatable()) / unit.get());
             let physical_bytes = physical_units * unit.get();
-            let owed = state.give_unbacked(physical_bytes.saturating_sub(free), &yielding, holding, self.rank);
+            let owed = state.give_unbacked(physical_bytes.saturating_sub(free), &yielding, holding, self.rank, boundary);
             assert_eq!(owed, 0, "free and unbacked cache cover the units counted from them");
             ReclaimStep::Done((state.insert_for_rank(holding, physical_bytes, self.rank), physical_units))
         })

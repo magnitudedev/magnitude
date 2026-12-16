@@ -537,6 +537,19 @@ impl State {
     ///    (disjoint from both `releasable_spare` and `releasable_prefix` so
     ///    `spare + prefix + prefix_unlocked_spare` never double-counts).
     pub(super) fn releasable_pooled_caches(&self) -> (u64, u64, u64) {
+        self.releasable_pooled_caches_filtered(false)
+    }
+
+    /// Maximum net bytes evicting yielding `CacheKind::Prefix` entries (plus
+    /// any backed `CacheKind::Spare` in the same pool blocks unlocked by those
+    /// yielding entries) can release from `held()` across all state pools,
+    /// keeping non-yielding `Prefix` entries pinned.
+    pub(super) fn yielding_prefix(&self) -> u64 {
+        let (_, prefix_rel, unlocked_spare) = self.releasable_pooled_caches_filtered(true);
+        prefix_rel.saturating_add(unlocked_spare)
+    }
+
+    fn releasable_pooled_caches_filtered(&self, only_yielding: bool) -> (u64, u64, u64) {
         let total_prefix = self.cache_of[CacheKind::Prefix.index()];
         let total_spare = self.cache_of[CacheKind::Spare.index()];
         if total_prefix == 0 && total_spare == 0 {
@@ -558,7 +571,11 @@ impl State {
             }
             let backed = matches!(self.reclaim.get(&id), Some(super::admission::Reclaim::Backed(_)));
             match entry.holding {
-                Holding::Cache(CacheKind::Prefix) => match self.entry_pool_key(id, entry.holding) {
+                Holding::Cache(CacheKind::Prefix) => {
+                    if only_yielding && !self.entry_yields_to_bank(CacheKind::Prefix, entry.value) {
+                        continue;
+                    }
+                    match self.entry_pool_key(id, entry.holding) {
                     Some(key) => {
                         if let Some(p) = by_pool.iter_mut().find(|p| p.key == key) {
                             p.prefix_held = p.prefix_held.saturating_add(entry.bytes);
@@ -575,7 +592,8 @@ impl State {
                         }
                     }
                     None => unpooled_prefix = unpooled_prefix.saturating_add(entry.bytes),
-                },
+                    }
+                }
                 Holding::Cache(CacheKind::Spare) => {
                     if let Some(key) = self.entry_pool_key(id, entry.holding) {
                         if !matches!(key, PoolKey::Records(_)) {
@@ -606,7 +624,9 @@ impl State {
                 let is_pinned_physical = matches!(
                     entry.holding,
                     Holding::Committed(CommittedKind::Request(_) | CommittedKind::Backing(_))
-                );
+                ) || (only_yielding
+                    && entry.holding == Holding::Cache(CacheKind::Prefix)
+                    && !self.entry_yields_to_bank(CacheKind::Prefix, entry.value));
                 if !is_pinned_physical {
                     continue;
                 }
@@ -692,23 +712,7 @@ impl State {
         )
     }
 
-    fn cache_kind_yields_to_bank(&self, other: CacheKind) -> bool {
-        let mut bank: Option<Value> = None;
-        let mut target: Option<Value> = None;
-        for entry in self.held.values() {
-            if entry.bytes == 0 {
-                continue;
-            }
-            match entry.holding {
-                Holding::Cache(CacheKind::Bank) => {
-                    bank = Some(bank.map_or(entry.value, |cur| cur.max(entry.value)));
-                }
-                Holding::Cache(kind) if kind == other => {
-                    target = Some(target.map_or(entry.value, |cur| cur.max(entry.value)));
-                }
-                _ => {}
-            }
-        }
+    fn bank_value_for(&self, other: CacheKind) -> Option<Value> {
         // Prefer the victim-specific marginal value of the bank's growth into
         // `other`'s actual releasable bytes over the average value of its
         // already-held hot slots.
@@ -717,12 +721,48 @@ impl State {
             CacheKind::Prefix => self.bank_marginal_prefix,
             _ => None,
         };
-        let bank = marginal.or(bank);
-        match (bank, target) {
-            (Some(bank), Some(target)) => target <= bank,
-            (None, Some(target)) => target == Value::NONE,
-            _ => true,
+        marginal.or_else(|| {
+            self.held
+                .values()
+                .filter(|entry| entry.bytes > 0 && entry.holding == Holding::Cache(CacheKind::Bank))
+                .map(|entry| entry.value)
+                .max()
+        })
+    }
+
+    /// Whether a single cache entry of `kind` with per-byte [`Value`] `value`
+    /// yields to `CacheKind::Bank` under the ledger's per-byte comparison.
+    pub(super) fn entry_yields_to_bank(&self, kind: CacheKind, value: Value) -> bool {
+        match self.bank_value_for(kind) {
+            Some(bank) => value <= bank,
+            None => value == Value::NONE,
         }
+    }
+
+    /// Whether state pool `key` currently holds at least one `CacheKind::Prefix`
+    /// entry whose per-byte [`Value`] yields to `CacheKind::Bank`.
+    pub(super) fn pool_prefix_yields_to_bank(&self, key: PoolKey) -> bool {
+        self.held.iter().any(|(&id, entry)| {
+            entry.bytes > 0
+                && entry.holding == Holding::Cache(CacheKind::Prefix)
+                && self.entry_pool_key(id, entry.holding) == Some(key)
+                && self.entry_yields_to_bank(CacheKind::Prefix, entry.value)
+        })
+    }
+
+    fn cache_kind_yields_to_bank(&self, other: CacheKind) -> bool {
+        let mut any_target = false;
+        let mut any_yields = false;
+        for entry in self.held.values() {
+            if entry.bytes == 0 || entry.holding != Holding::Cache(other) {
+                continue;
+            }
+            any_target = true;
+            if self.entry_yields_to_bank(other, entry.value) {
+                any_yields = true;
+            }
+        }
+        !any_target || any_yields
     }
 
     /// What `sequence`'s state is worth per byte: its reservation's

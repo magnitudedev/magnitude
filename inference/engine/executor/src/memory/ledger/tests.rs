@@ -6533,3 +6533,88 @@ fn issue_620_reserve_bypasses_guarantee_and_cap_and_classifies_structural_vs_liv
     let cap_live = crate::CapacityError::from_short(crate::ResourceKind::RequestState, &live_err);
     assert!(!cap_live.is_structural(), "transient live pinch must NOT be marked structural");
 }
+
+#[test]
+fn yielding_prefix_and_bank_idle_reclaim_gate_each_state_pool_independently() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const MIB: u64 = 1 << 20;
+    let (_scope, ledger, _pools) = host();
+    let start = Instant::now();
+    ledger.read(ledger.sampled(start), device(8 * GB, 8 * GB));
+
+    let bank = ledger
+        .cached_with(CacheKind::Bank, 2 * GB, Reclaim::Unbacked)
+        .expect("bank fits");
+    bank.value(Value::per_byte(2.0, NonZeroU64::new(GB).unwrap()));
+    ledger.set_bank_marginal_values(None, Some(Value::per_byte(2.0, NonZeroU64::new(GB).unwrap())));
+
+    let history_calls = Arc::new(AtomicUsize::new(0));
+    let h_calls = Arc::clone(&history_calls);
+    let history_reclaimer = LocalReclaimer::new(move |_need, _boundary| {
+        h_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(ReclaimOutcome::AtFloor)
+    });
+    let recurrent_calls = Arc::new(AtomicUsize::new(0));
+    let r_calls = Arc::clone(&recurrent_calls);
+    let recurrent_reclaimer = LocalReclaimer::new(move |_need, _boundary| {
+        r_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(ReclaimOutcome::AtFloor)
+    });
+
+    // Hot HistoryState prefix (value = 10.0/GB > Bank 2.0/GB) beside a cheap
+    // RecurrentState prefix (value = 0.5/GB <= Bank 2.0/GB).
+    let history_prefix = ledger
+        .cache_in_pool(
+            CacheKind::Prefix,
+            PoolClass::HistoryState,
+            2 * GB,
+            Reclaim::Backed(Arc::downgrade(&history_reclaimer) as std::sync::Weak<dyn CacheReclaimer>),
+        )
+        .expect("history prefix fits");
+    history_prefix.value(Value::per_byte(20.0, NonZeroU64::new(2 * GB).unwrap()));
+
+    let recurrent_prefix = ledger
+        .cache_in_pool(
+            CacheKind::Prefix,
+            PoolClass::RecurrentState,
+            256 * MIB,
+            Reclaim::Backed(Arc::downgrade(&recurrent_reclaimer) as std::sync::Weak<dyn CacheReclaimer>),
+        )
+        .expect("recurrent prefix fits");
+    recurrent_prefix.value(Value::per_byte(0.125, NonZeroU64::new(256 * MIB).unwrap()));
+
+    let est = ledger.estimate();
+    assert_eq!(est.releasable_prefix(), 2 * GB + 256 * MIB);
+    assert_eq!(
+        est.yielding_cache(),
+        256 * MIB,
+        "yielding_cache must include ONLY the yielding RecurrentState pool, never hot HistoryState"
+    );
+    assert!(!ledger.pool_prefix_yields_to_bank(PoolClass::HistoryState));
+    assert!(ledger.pool_prefix_yields_to_bank(PoolClass::RecurrentState));
+
+    // BankIdle reclaim must touch ONLY RecurrentState and NEVER invoke HistoryState's reclaimer.
+    let _ = ledger.reclaim_kinds(2 * GB, ReliefBoundary::BankIdle, |ck| ck == CacheKind::Prefix);
+    assert_eq!(
+        history_calls.load(Ordering::SeqCst),
+        0,
+        "BankIdle reclaim must never invoke HistoryState reclaimer when HistoryState outvalues Bank"
+    );
+    assert!(
+        recurrent_calls.load(Ordering::SeqCst) > 0,
+        "BankIdle reclaim may still invoke yielding RecurrentState reclaimer"
+    );
+
+    // Unconditional Idle reclaim (e.g. mandatory committed request admission)
+    // still reaches HistoryState cleanly.
+    let _ = ledger.reclaim_kinds(2 * GB, ReliefBoundary::Idle, |ck| ck == CacheKind::Prefix);
+    assert!(
+        history_calls.load(Ordering::SeqCst) > 0,
+        "unconditional Idle reclaim must still reach HistoryState"
+    );
+
+    drop(recurrent_prefix);
+    drop(history_prefix);
+    drop(bank);
+}

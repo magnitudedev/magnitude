@@ -845,6 +845,84 @@ impl<S> PrefixCache<S> {
         self.victim(|_| true).map(|index| self.worth(index))
     }
 
+    /// Live per-pool valuation summary of all unsubmitted retained entries:
+    /// - `entry_expected_tokens`: minimum marginal expected worth
+    ///   `saved_tokens * chance` across unsubmitted entries (prices one
+    ///   `RecurrentState` bank).
+    /// - `min_history_chance`: minimum subtree-propagated hit probability
+    ///   `max_{d in subtree(e)} chance(d)` across unsubmitted entries (prices
+    ///   shared `HistoryState` KV rows without diluting them behind short leaf
+    ///   checkpoints or stale ancestor checkpoints on an active conversation).
+    /// - `total_history_tokens`: sum of `saved_tokens` across unsubmitted entries.
+    /// - `min_history_path_tokens`: smallest total `saved_tokens` across
+    ///   disjoint unsubmitted root paths (used as the minimum `HistoryState`
+    ///   release unit in marginal bank counterfactuals).
+    pub fn valuation(&self) -> Option<magnitude_executor::PrefixValuation> {
+        let mut nodes: Vec<(u64, usize, Option<u64>, u64, f64)> = self
+            .entries
+            .iter()
+            .filter(|entry| entry.submitted == 0)
+            .map(|entry| {
+                let lookups = self.lookups - entry.lookups_at_retain;
+                let chance = (entry.hits + 1) as f64 / (lookups + 2) as f64;
+                (entry.id, entry.position(), entry.fallback_id, entry.saved_tokens as u64, chance)
+            })
+            .collect();
+        if nodes.is_empty() {
+            return None;
+        }
+        // `fallback_id` strictly decreases `position()`, so descending position
+        // is a topological order for propagating subtree hit probability upward.
+        nodes.sort_by(|a, b| b.1.cmp(&a.1));
+        let mut eff_chance: Vec<f64> = nodes.iter().map(|n| n.4).collect();
+        let mut entry_expected_tokens = f64::INFINITY;
+        let mut total_history_tokens = 0u64;
+        for i in 0..nodes.len() {
+            let (_, _, fallback_id, saved, chance) = nodes[i];
+            entry_expected_tokens = entry_expected_tokens.min(saved as f64 * chance);
+            total_history_tokens = total_history_tokens.saturating_add(saved);
+            if let Some(fb_id) = fallback_id {
+                if let Some(p) = nodes.iter().position(|n| n.0 == fb_id) {
+                    if eff_chance[i] > eff_chance[p] {
+                        eff_chance[p] = eff_chance[i];
+                    }
+                }
+            }
+        }
+        let min_history_chance = eff_chance.iter().copied().fold(f64::INFINITY, f64::min);
+
+        let mut root_tokens: Vec<(u64, u64)> = Vec::new();
+        for i in 0..nodes.len() {
+            let mut cur = i;
+            while let Some(fb_id) = nodes[cur].2 {
+                if let Some(parent) = nodes.iter().position(|n| n.0 == fb_id) {
+                    cur = parent;
+                } else {
+                    break;
+                }
+            }
+            let root_id = nodes[cur].0;
+            let saved = nodes[i].3;
+            if let Some((_, sum)) = root_tokens.iter_mut().find(|(id, _)| *id == root_id) {
+                *sum = sum.saturating_add(saved);
+            } else {
+                root_tokens.push((root_id, saved));
+            }
+        }
+        let min_history_path_tokens = root_tokens
+            .iter()
+            .map(|&(_, sum)| sum)
+            .min()
+            .unwrap_or(total_history_tokens);
+
+        Some(magnitude_executor::PrefixValuation {
+            entry_expected_tokens,
+            min_history_chance,
+            total_history_tokens,
+            min_history_path_tokens,
+        })
+    }
+
     /// The ledger took the retained prefixes' cache: drop the entry worth
     /// least without submitted uses, preferring one no live request holds
     /// (`held`, see [`Self::held`]): such an entry's rows are the holders'
@@ -992,6 +1070,15 @@ impl<S> PrefixCache<S> {
     fn remove_entry(&mut self, index: usize) {
         let min_hit = self.thresholds.min_prefix_hit;
         let removed = self.entries.remove(index);
+        // When a deeper checkpoint is evicted, future lookups that would have
+        // resumed from it fall back to `removed.fallback_id`: transfer recency
+        // so the surviving parent never appears artificially stale (#632).
+        if let Some(fb_id) = removed.fallback_id {
+            if let Some(fb) = self.entries.iter_mut().find(|entry| entry.id == fb_id) {
+                fb.lookups_at_retain = fb.lookups_at_retain.max(removed.lookups_at_retain);
+                fb.last_use = fb.last_use.max(removed.last_use);
+            }
+        }
         let removed_pos = removed.position();
         if removed_pos >= min_hit {
             let removed_method = std::mem::discriminant(&removed.method);
@@ -2496,6 +2583,57 @@ mod tests {
             assert!(lookup_any(&mut cache, &prompt_b).is_none());
         }
         assert!((cache.least_expected_tokens().unwrap() - 10.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn valuation_propagates_subtree_chance_and_transfers_recency_on_leaf_eviction() {
+        let mut cache = PrefixCache::new(capacity(8));
+        // Build one active conversation chain: U (1000) -> P (1100) -> T (1150).
+        let conv = text(1200, "conv");
+        let other = text(200, "other");
+        assert!(retain(&mut cache, &conv, 1000, rows(0..1000)));
+        // Age U across 10 unrelated lookups so U alone would look stale (1/12).
+        for _ in 0..10 {
+            let _ = lookup_any(&mut cache, &other);
+        }
+        assert!(retain(&mut cache, &conv, 1100, rows(0..1100)));
+        assert!(retain(&mut cache, &conv, 1150, rows(0..1150)));
+
+        let val = cache.valuation().expect("valuation present");
+        // Single-entry leaf worth is only 50 * 0.5 = 25 tokens,
+        // while shared HistoryState inherits T's fresh 0.5 chance across all 1150 tokens!
+        assert!((val.entry_expected_tokens - 25.0).abs() < 1e-9);
+        assert!((val.min_history_chance - 0.5).abs() < 1e-9);
+        assert_eq!(val.total_history_tokens, 1150);
+        assert_eq!(val.min_history_path_tokens, 1150);
+
+        // Add an older disjoint cold session: min_history_chance drops to the
+        // cold session's decayed probability while min_history_path_tokens reflects
+        // the cold session's smaller root path.
+        let mut mixed = PrefixCache::new(capacity(8));
+        let cold = text(200, "stale-session");
+        assert!(retain(&mut mixed, &cold, 200, rows(0..200)));
+        for _ in 0..20 {
+            let _ = lookup_any(&mut mixed, &other);
+        }
+        assert!(retain(&mut mixed, &conv, 1000, rows(0..1000)));
+        let v_mixed = mixed.valuation().expect("mixed valuation");
+        assert!((v_mixed.min_history_chance - (1.0 / 22.0)).abs() < 1e-9);
+        assert_eq!(v_mixed.min_history_path_tokens, 200);
+        // Evicting Cold Session immediately restores min_history_chance to 0.5!
+        assert!(mixed.evict_one(&BTreeSet::new()));
+        let v_after = mixed.valuation().expect("after cold eviction");
+        assert!((v_after.min_history_chance - 0.5).abs() < 1e-9);
+        assert_eq!(v_after.total_history_tokens, 1000);
+
+        // Evicting fresh leaves T and P transfers recency back to U so U
+        // keeps chance == 0.5 instead of reverting to 1/12!
+        assert!(cache.evict_one(&BTreeSet::new())); // drops T (50 tokens)
+        assert!(cache.evict_one(&BTreeSet::new())); // drops P (100 tokens)
+        assert_eq!(cache.len(), 1);
+        let v_u = cache.valuation().expect("surviving U valuation");
+        assert!((v_u.min_history_chance - 0.5).abs() < 1e-9);
+        assert!((v_u.entry_expected_tokens - 500.0).abs() < 1e-9);
     }
 }
 

@@ -569,12 +569,130 @@ pub(super) struct OptionalSlot<T: Clone> {
 /// uses each cache holding's value counts since it was retained
 /// (`memory::ledger::Value::recompute`). A component's count starts again
 /// as it loads again.
+/// Live valuation summary of unsubmitted retained prefixes across both state
+/// pools (`HistoryState` and `RecurrentState`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PrefixValuation {
+    /// Expected prefill tokens lost by evicting the single least-valuable
+    /// unsubmitted entry (`min_e (e.saved_tokens * chance(e))`): prices one
+    /// `RecurrentState` bank.
+    pub entry_expected_tokens: f64,
+    /// Minimum subtree-propagated hit probability across unsubmitted entries
+    /// (`min_e max_{d in subtree(e)} chance(d)`): prices shared `HistoryState`
+    /// KV rows without diluting them behind short leaf checkpoints or stale
+    /// ancestors on an active conversation path.
+    pub min_history_chance: f64,
+    /// Total unique history tokens across all unsubmitted entries
+    /// (`sum_e e.saved_tokens`).
+    pub total_history_tokens: u64,
+    /// Unique history tokens held by the smallest disjoint unsubmitted root
+    /// path, used as the minimum `HistoryState` release unit in
+    /// `ExecutorDomain::value_cache`'s marginal bank counterfactual.
+    pub min_history_path_tokens: u64,
+}
+
+impl PrefixValuation {
+    /// Single-entry valuation from saved tokens and observed hits (at least 1).
+    pub fn from_tokens_hits(tokens: u64, hits: u64) -> Self {
+        let uses = hits.max(1) as f64;
+        Self {
+            entry_expected_tokens: tokens as f64 * uses,
+            min_history_chance: uses,
+            total_history_tokens: tokens,
+            min_history_path_tokens: tokens,
+        }
+    }
+}
+
+/// Exact per-token `HistoryState` KV bytes across full/block-indexed history
+/// domains of `plan` (excluding fixed-length sliding windows and shared views).
+pub(super) fn history_bytes_per_token(plan: &crate::planning::ResourcePlan) -> f64 {
+    plan.target_state()
+        .domains
+        .iter()
+        .map(|d| match d.kind {
+            magnitude_state::HistoryDomainKind::Token => d.row_bytes as f64,
+            magnitude_state::HistoryDomainKind::Block { rate } if rate > 0 => d.row_bytes as f64 / rate as f64,
+            magnitude_state::HistoryDomainKind::Window { .. }
+            | magnitude_state::HistoryDomainKind::Block { .. }
+            | magnitude_state::HistoryDomainKind::Shared { .. } => 0.0,
+        })
+        .sum()
+}
+
+/// Single owner for stamping `CacheKind::Prefix` per-byte `Value` onto both
+/// `HistoryState` and `RecurrentState` slabs from `valuation` and the load's
+/// effective prefill cost (`seconds_per_token`). Called both by
+/// `ExecutorDomain::value_cache` and after each eviction inside
+/// `make_prefix_reclaimer` so `BankIdle` reclaim re-checks live remaining
+/// prefix value immediately.
+pub(super) fn apply_prefix_valuation(
+    slabs: &super::state::StateSlabsInner,
+    valuation: Option<PrefixValuation>,
+    seconds_per_token: Option<f64>,
+    history_row_bytes_per_token: f64,
+    retained_entry_bytes: u64,
+) {
+    let Some(val) = valuation else {
+        slabs.value_prefix_pools(Value::NONE, Value::NONE);
+        return;
+    };
+    let Some(s_per_tok) = seconds_per_token.filter(|&s| s.is_finite() && s > 0.0) else {
+        return;
+    };
+    let history_held = slabs.history_prefix_held();
+    let recurrent_held = slabs.recurrent_prefix_held();
+
+    let recurrent_val = if let Some(unit) = std::num::NonZeroU64::new(retained_entry_bytes) {
+        let entry_bytes = if recurrent_held > 0 {
+            std::num::NonZeroU64::new(unit.get().min(recurrent_held)).unwrap_or(unit)
+        } else {
+            unit
+        };
+        let seconds = (val.entry_expected_tokens * s_per_tok).max(0.0);
+        if seconds.is_finite() {
+            Value::per_byte(seconds, entry_bytes)
+        } else {
+            Value::NONE
+        }
+    } else {
+        Value::NONE
+    };
+
+    let history_val = if val.total_history_tokens > 0 && history_held > 0 {
+        let tokens_f = val.total_history_tokens as f64;
+        let bytes_per_token = (history_held as f64 / tokens_f).max(history_row_bytes_per_token);
+        let denom = (bytes_per_token * tokens_f).ceil().max(1.0) as u64;
+        let seconds = (val.min_history_chance * tokens_f * s_per_tok).max(0.0);
+        if let Some(bytes) = std::num::NonZeroU64::new(denom) {
+            if seconds.is_finite() {
+                Value::per_byte(seconds, bytes)
+            } else {
+                Value::NONE
+            }
+        } else {
+            Value::NONE
+        }
+    } else {
+        recurrent_val
+    };
+
+    slabs.value_prefix_pools(history_val, recurrent_val);
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Served {
     /// Decode steps: the bank's slots above its floor serve each.
     decode_steps: u64,
     /// Multi-place prompt groups opened: warm `GraphSlots` save their rebuild.
     pub(super) prompt_groups: u64,
+    /// Token-weighted EWMA of observed prefill seconds per token across
+    /// completed multi-row target forwards (`None` until measured).
+    prefill_seconds_per_token: Option<f64>,
+    /// Last modeled prior prefill seconds per token from `serving_prior_at`,
+    /// used as fallback until real prefill is observed and by synchronous
+    /// `BankIdle` prefix re-valuation inside `make_prefix_reclaimer`.
+    prior_prefill_seconds_per_token: Option<f64>,
     /// Exposed host wall `(observed_device_bytes, observed_seconds)` spent
     /// detaching/surrendering `GraphSlots` on the last release (`None` until
     /// measured at runtime). Discrete CUDA scales proportionally by
@@ -601,6 +719,42 @@ pub(super) struct Served {
 }
 
 impl Served {
+    /// Record an observed multi-row prefill forward (`tokens > 1`, positive
+    /// finite wall `seconds`) into the token-weighted EWMA of prefill cost so
+    /// deep/streamed prefix valuation tracks real recompute time rather than an
+    /// optimistic short-depth resident prior.
+    pub(super) fn record_prefill(&mut self, tokens: u64, seconds: f64) {
+        if tokens > 1 && seconds.is_finite() && seconds > 0.0 {
+            let sample = seconds / tokens as f64;
+            self.prefill_seconds_per_token = Some(match self.prefill_seconds_per_token {
+                None => sample,
+                Some(prev) => {
+                    let alpha = (tokens as f64 / (tokens as f64 + 4096.0)).clamp(0.05, 0.5);
+                    prev + alpha * (sample - prev)
+                }
+            });
+        }
+    }
+
+    pub(super) fn record_prior_prefill_rate(&mut self, prefill_tokens_per_s: f64) {
+        if prefill_tokens_per_s.is_finite() && prefill_tokens_per_s > 0.0 {
+            self.prior_prefill_seconds_per_token = Some(1.0 / prefill_tokens_per_s);
+        }
+    }
+
+    /// Effective prefill seconds per token: takes the slower (larger seconds
+    /// per token) of the observed prefill EWMA and the modeled resident prior,
+    /// so streamed/deep-context prefill slowdown is reflected faithfully without
+    /// short warm/toy launches undercutting the resident compute floor.
+    pub(super) fn effective_prefill_seconds_per_token(&self) -> Option<f64> {
+        match (self.prefill_seconds_per_token, self.prior_prefill_seconds_per_token) {
+            (Some(obs), Some(prior)) => Some(obs.max(prior)),
+            (Some(obs), None) => Some(obs),
+            (None, Some(prior)) => Some(prior),
+            (None, None) => None,
+        }
+    }
+
     /// Record an observed round-trip wall-clock rebuild penalty (seconds) for
     /// `IdleClass`, keeping the learned cost across future evictions.
     pub(super) fn record_idle_class_rebuild(&mut self, seconds: f64) {
@@ -1204,7 +1358,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             if spare_yields || gs_yields || prefix_yields {
                 reclaimed = reclaimed.saturating_add(device.reclaim_kinds(
                     dev_over,
-                    crate::memory::ledger::ReliefBoundary::Idle,
+                    crate::memory::ledger::ReliefBoundary::BankIdle,
                     |ck| {
                         (spare_yields && ck == CacheKind::Spare)
                             || (gs_yields && ck == CacheKind::GraphSlots)
@@ -1228,7 +1382,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 if host_over > 0 && (table_yields || gs_yields) {
                     reclaimed = reclaimed.saturating_add(host.reclaim_kinds(
                         host_over,
-                        crate::memory::ledger::ReliefBoundary::Idle,
+                        crate::memory::ledger::ReliefBoundary::BankIdle,
                         |ck| (table_yields && ck == CacheKind::Table) || (gs_yields && ck == CacheKind::GraphSlots),
                     ));
                 }
@@ -1529,7 +1683,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     ///   pay again, along the model store's read line, over its uses.
     /// A kind whose figures are not priced yet keeps the ledger's value of a
     /// new entry.
-    pub fn value_cache(&mut self, prefix: Option<(u64, u64)>) -> Result<(), DomainError> {
+    pub fn value_cache(&mut self, prefix: Option<PrefixValuation>) -> Result<(), DomainError> {
         let mut held_step_seconds = None;
         if let Some(bank) = self.family.expert_bank() {
             let device_ledger = self.resources.ledgers().device().clone();
@@ -1681,6 +1835,23 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                     // `host_slots` fixed; on UMA (`!plan.tiered()`), `host_slots`
                     // is 0 (`HeldSlots::unified`).
                     let host_slots = if plan.tiered() { bank.host_slots() } else { 0 };
+                    let host_reload_seconds = if plan.tiered() && host_slots > 0 {
+                        let read_line = self.expert_measures().and_then(|measures| measures.read.measured().copied());
+                        plan.host_charge(host_slots)
+                            .ok()
+                            .zip(read_line)
+                            .map_or(0.0, |(host_bytes, line)| line.seconds(host_bytes))
+                    } else {
+                        0.0
+                    };
+                    let history_held = self.state_slabs.history_prefix_held();
+                    let recurrent_held = self.state_slabs.recurrent_prefix_held();
+                    let min_history_path_bytes = prefix
+                        .filter(|v| v.total_history_tokens > 0 && history_held > 0)
+                        .map_or(0, |v| {
+                            ((u128::from(history_held) * u128::from(v.min_history_path_tokens))
+                                / u128::from(v.total_history_tokens)) as u64
+                        });
                     let floor_charge = charge(floor);
                     let current_charge = charge(current);
                     let lo_slots = if hold_without < current { hold_without } else { free_base };
@@ -1689,9 +1860,10 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                         // Price the physically surrendered victim extent:
                         // - `GraphSlots` (`evicts_graph_slots = true`) releases whole
                         //   (`release_unit == victim_bytes`).
-                        // - `Prefix` (`evicts_graph_slots = false`) uses `Reclaim::Deferred`
-                        //   and drops whole retained prefix entries (`release_unit`), so even
-                        //   a 1-byte shortfall pays at least one full `release_unit`!
+                        // - `Prefix` (`evicts_graph_slots = false`) drops whole retained
+                        //   prefix entries (or whole shared history paths when the
+                        //   shortfall exceeds `RecurrentState` holdings), so even a
+                        //   1-byte shortfall pays at least one full `release_unit`!
                         let marginal_for = |victim_bytes: u64, release_unit: u64, evicts_graph_slots: bool, uses: u64| -> Result<(Value, u64), DomainError> {
                             if victim_bytes == 0 {
                                 return Ok((Value::NONE, lo_slots));
@@ -1719,11 +1891,21 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                                 victim_bytes
                             } else if hi_slots > current {
                                 let needed_growth = charge(hi_slots).saturating_sub(current_charge);
-                                est.min_prefix_release(needed_growth, victim_bytes, release_unit, prefill_reserve)
+                                let unit = if needed_growth > recurrent_held && min_history_path_bytes > 0 {
+                                    release_unit.max(min_history_path_bytes).min(victim_bytes)
+                                } else {
+                                    release_unit
+                                };
+                                est.min_prefix_release(needed_growth, victim_bytes, unit, prefill_reserve)
                                     .unwrap_or(0)
                             } else {
                                 let target_above_floor = charge(hi_slots).saturating_sub(floor_charge);
-                                est.min_prefix_hold_release(target_above_floor, victim_bytes, release_unit)
+                                let unit = if target_above_floor > recurrent_held && min_history_path_bytes > 0 {
+                                    release_unit.max(min_history_path_bytes).min(victim_bytes)
+                                } else {
+                                    release_unit
+                                };
+                                est.min_prefix_hold_release(target_above_floor, victim_bytes, unit)
                                     .unwrap_or(0)
                             };
                             let Some(bytes) = std::num::NonZeroU64::new(surrendered) else {
@@ -1735,14 +1917,28 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                                 .expect("cached decode_price is available");
                             let saved = (at_lo - at_victim).max(0.0);
                             // Crossing the `Streamed -> Resident` cliff (`whole_at(hi_slots)`)
-                            // accelerates every future decode step across all turns, not just
-                            // a single request's per-turn horizon.
-                            let effective_uses = if !plan.whole_at(lo_slots) && plan.whole_at(hi_slots) {
+                            // accelerates every future decode step across all turns when
+                            // competing against idle `GraphSlots` (`evicts_graph_slots`).
+                            // Against active `Prefix` (`!evicts_graph_slots`), keep the
+                            // per-turn horizon `uses` AND deduct measured `HostTier` SSD
+                            // reload cost so transient idle excursions never wipe deep
+                            // conversation history or thrash a warm `HostTier`.
+                            let effective_uses = if evicts_graph_slots && !plan.whole_at(lo_slots) && plan.whole_at(hi_slots) {
                                 bank_uses.max(uses).max(1)
                             } else {
                                 uses.max(1)
                             };
-                            Ok((Value::recompute(saved, effective_uses, bytes), hi_slots))
+                            let teardown_penalty = if !evicts_graph_slots
+                                && hi_slots > current
+                                && !plan.whole_at(current)
+                                && plan.whole_at(hi_slots)
+                            {
+                                host_reload_seconds
+                            } else {
+                                0.0
+                            };
+                            let net_saved_total = (saved * effective_uses as f64 - teardown_penalty).max(0.0);
+                            Ok((Value::per_byte(net_saved_total, bytes), hi_slots))
                         };
                         let prefix_entry = self.retained_entry_bytes().min(prefix_total);
                         let prefix_unit = if prefix_entry > 0 { prefix_entry } else { prefix_total };
@@ -1813,9 +2009,19 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                                             .expect("cached decode_price is available");
                                         let saved = (at_lo - at_whole).max(0.0);
                                         if saved > 0.0 {
-                                            let cliff_val = Value::recompute(saved, bank_uses.max(1), total_surrendered);
-                                            gs_val = gs_val.max(cliff_val);
-                                            prefix_val = prefix_val.max(cliff_val);
+                                            let cliff_val_gs = Value::recompute(saved, bank_uses.max(1), total_surrendered);
+                                            gs_val = gs_val.max(cliff_val_gs);
+                                            let teardown_penalty = if combined_hi > current && !plan.whole_at(current) {
+                                                host_reload_seconds
+                                            } else {
+                                                0.0
+                                            };
+                                            let net_saved_prefix =
+                                                (saved * prefix_bank_uses.max(1) as f64 - teardown_penalty).max(0.0);
+                                            if net_saved_prefix > 0.0 {
+                                                let cliff_val_prefix = Value::per_byte(net_saved_prefix, total_surrendered);
+                                                prefix_val = prefix_val.max(cliff_val_prefix);
+                                            }
                                         }
                                     }
                                 }
@@ -1906,20 +2112,26 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             }
         }
         self.value_idle_class();
-        if let (Some((tokens, hits)), Some(bytes)) = (prefix, std::num::NonZeroU64::new(self.retained_entry_bytes())) {
-            let prefix_held = self.resources.ledgers().device().estimate().cache_of(CacheKind::Prefix);
-            let entry_bytes = if prefix_held > 0 {
-                std::num::NonZeroU64::new(bytes.get().min(prefix_held)).unwrap_or(bytes)
-            } else {
-                bytes
-            };
+        if let Some(prefix_val) = prefix {
             let rates = match held_step_seconds {
                 Some(seconds) => self.serving_prior_at(Some(seconds))?,
                 None => self.serving_prior()?,
             };
             if let Some(rates) = rates {
-                let seconds = tokens as f64 / rates.prefill_tokens_per_s;
-                self.state_slabs.value_prefix(Value::recompute(seconds, hits.max(1), entry_bytes));
+                self.served.borrow_mut().record_prior_prefill_rate(rates.prefill_tokens_per_s);
+            }
+            let seconds_per_token = self.served.borrow().effective_prefill_seconds_per_token();
+            let history_row_bytes = history_bytes_per_token(self.execution.resources());
+            let retained_entry_bytes = self.retained_entry_bytes();
+            let slabs_rc = self.state_slabs.weak().upgrade();
+            if let Some(slabs_rc) = slabs_rc {
+                apply_prefix_valuation(
+                    &slabs_rc.borrow(),
+                    Some(prefix_val),
+                    seconds_per_token,
+                    history_row_bytes,
+                    retained_entry_bytes,
+                );
             }
         }
         let read = self.expert_measures().and_then(|measures| measures.read.measured().copied());
