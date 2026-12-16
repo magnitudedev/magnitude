@@ -3395,7 +3395,9 @@ fn units_measure_baselines_before_search() {
 /// keeps the key.
 #[test]
 fn stored_attention_choice_must_admit_every_served_span_class() {
-    use super::attention::{AttentionMix, AttentionPrefillK8V4Tuning, PrefillListing};
+    use super::attention::{
+        AttentionMix, AttentionPrefillK8V4Tuning, AttentionSelection, PrefillListing,
+    };
     let Some(device) = metal() else { return };
     let charges = seismic::Charges::tally(&device);
     let (definition, load) = fixture_load();
@@ -3437,7 +3439,7 @@ fn stored_attention_choice_must_admit_every_served_span_class() {
         scopes: Vec::new(),
         epsilon: 1.0e-5,
         window: None,
-        selection: None,
+        selection: AttentionSelection::None,
         picked: None,
     });
     let implementation = seismic::generated::native_implementation::<

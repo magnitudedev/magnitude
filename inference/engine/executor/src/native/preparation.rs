@@ -6,8 +6,9 @@ use super::tuning::{
     attention::{
         AttentionDecodeK8V4Tuning, AttentionDecodeTuning, AttentionMix, AttentionOutputTuning,
         AttentionPrefillK8V4Tuning, AttentionPrefillTuning, AttentionProjectTuning,
-        AttentionRelBiasTuning, LowRankQueryProjectTuning, PooledProjectInput,
-        PooledProjectTuning, PrefillListing, PrefillRows, history_window, picked_rows,
+        AttentionRelBiasTuning, AttentionSelection, LowRankQueryProjectTuning,
+        PooledProjectInput, PooledProjectTuning, PrefillListing, PrefillRows, history_window,
+        picked_rows,
     },
     cases::{DenseExpandTuning, DenseOutputTuning, DenseUpTuning},
     ranged::{EVERY_ROW, narrow_served, union_range},
@@ -1690,13 +1691,19 @@ impl<'a> Preparation<'a> {
             epsilon,
             listing: PrefillListing::Every,
             window,
-            selection: binding.selection,
+            selection: binding
+                .selection
+                .map_or(AttentionSelection::None, AttentionSelection::Scored),
             picked: index_list,
         };
-        // The history's prefill reads every visible row (a selected read's
-        // classes without scoring too); its WorkList form is the selection's.
+        // The history's prefill reads every visible row (for a selected read,
+        // only classes without scoring, whose history never exceeds
+        // `(top + 1) * block - 1` tokens); its WorkList form is the
+        // selection's.
         let visible = || AttentionMix {
-            selection: None,
+            selection: binding
+                .selection
+                .map_or(AttentionSelection::None, AttentionSelection::Unscored),
             ..mix()
         };
         let append_statics =

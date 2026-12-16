@@ -813,6 +813,72 @@ impl EntryTuning for AttentionOutputTuning {
     generated_entry!(attention_output, this => this.elements());
 }
 
+/// How a fused attention tuning case participates in a selected layer's
+/// block-indexed read (`Selection::Own` / `Selection::Shared`).
+///
+/// At runtime (`native_target::run_block`, `native_head::submit`), a selected
+/// layer routes a launch to its WorkList (`B > 0`) prefill kernel iff some row
+/// sees more than `selection.indexer.top` complete blocks of
+/// `selection.shape.block` tokens (`selection_scores`), and otherwise reads
+/// every visible row through the unselected (`B = 0`) kernel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AttentionSelection {
+    /// The layer has no indexer selection: every visible row is read across
+    /// the full history window.
+    None,
+    /// The unscored (`B = 0`) kernel of a selected layer: used only when no
+    /// row exceeds `selection.indexer.top` complete blocks, so prior history
+    /// never exceeds `(top + 1) * block - 1` tokens.
+    Unscored(SelectionBinding),
+    /// The scored (`B > 0` WorkList) prefill kernel (or decode kernel reading
+    /// compacted selected spans) of a selected layer.
+    Scored(SelectionBinding),
+}
+
+impl AttentionSelection {
+    /// The maximum prior history length a launch can have without already
+    /// exceeding `top` complete blocks (`selection_scores`): `top` complete
+    /// blocks plus a `block - 1` tail. Any prior history at or above
+    /// `(top + 1) * block` already holds at least `top + 1` complete blocks
+    /// and therefore always scores.
+    pub(crate) fn unscored_history_limit(selection: SelectionBinding) -> u64 {
+        selection
+            .indexer
+            .top
+            .saturating_add(1)
+            .saturating_mul(selection.shape.block)
+            .saturating_sub(1)
+    }
+
+    /// Whether `launch` scores under `selection` (`selection_scores`): each
+    /// sequence in `launch` advances `launch.rows / launch.sequences` tokens
+    /// from `launch.history`, completing `(history + rows_per_seq) / block`
+    /// blocks; it scores when that exceeds `top`.
+    pub(crate) fn launch_scores(selection: SelectionBinding, launch: &Launch) -> bool {
+        let per_seq = launch.rows / launch.sequences.max(1);
+        let total_tokens = launch.history.saturating_add(per_seq);
+        total_tokens / selection.shape.block.max(1) > selection.indexer.top
+    }
+
+    /// The WorkList selection binding when this case runs the scored (`B > 0`)
+    /// form; none for unselected or unscored (`B = 0`) cases.
+    fn scored(self) -> Option<SelectionBinding> {
+        match self {
+            Self::Scored(selection) => Some(selection),
+            Self::None | Self::Unscored(_) => None,
+        }
+    }
+
+    /// Whether a prefill kernel with this selection role serves `launch`.
+    fn serves_prefill(self, launch: &Launch) -> bool {
+        match self {
+            Self::None => true,
+            Self::Unscored(selection) => !Self::launch_scores(selection, launch),
+            Self::Scored(selection) => Self::launch_scores(selection, launch),
+        }
+    }
+}
+
 /// What every fused attention entry tunes over.
 #[derive(Clone)]
 pub(crate) struct AttentionMix {
@@ -826,28 +892,43 @@ pub(crate) struct AttentionMix {
     /// see (the entry's `L`).
     pub listing: PrefillListing,
     /// The most history rows the layers the case binds keep
-    /// ([`history_window`]): its points see no longer history.
+    /// ([`history_window`]): identifies the physical history domain and bounds
+    /// its points.
     pub window: Option<u64>,
-    /// A selected read's indexer: the prefill then reads through its
-    /// WorkList bitmap (`B` words, static), tuned at the indexer's `top`
-    /// block density plus each row's tail.
-    pub selection: Option<SelectionBinding>,
+    /// How this case participates in a selected layer's read: `None` without
+    /// an indexer, `Unscored` for the `B = 0` kernel used while complete
+    /// blocks stay at or below `top`, and `Scored` for the `B > 0` WorkList
+    /// prefill (or decode reading compacted spans).
+    pub selection: AttentionSelection,
     /// The index-list source the layers' picks read ([`picked_rows`]):
     /// present exactly when the shape picks rows (`KS > 0`).
     pub picked: Option<PickedRows>,
 }
 
 impl AttentionMix {
+    /// The longest history length this tuning case can see: the physical
+    /// history window, further capped at the unscored selection threshold for
+    /// an unscored (`B = 0`) kernel of a selected layer.
+    fn context_window(&self) -> Option<u64> {
+        match self.selection {
+            AttentionSelection::Unscored(selection) => {
+                let limit = AttentionSelection::unscored_history_limit(selection);
+                Some(self.window.map_or(limit, |window| window.min(limit)))
+            }
+            AttentionSelection::None | AttentionSelection::Scored(_) => self.window,
+        }
+    }
+
     /// The prefill's WorkList bitmap words `B`: 0 for a read of every
     /// visible row.
     fn words(&self) -> u64 {
-        self.selection.map_or(0, |selection| selection.shape.words)
+        self.selection.scored().map_or(0, |selection| selection.shape.words)
     }
 
     /// The keys `BR` of a WorkList bitmap's block: 1 for a read of every
     /// visible row.
     fn block_keys(&self) -> u64 {
-        self.selection.map_or(1, |selection| selection.shape.block)
+        self.selection.scored().map_or(1, |selection| selection.shape.block)
     }
 
     /// The prefill's WorkList selection bitmap (`[rows, B]`), matching
@@ -856,7 +937,7 @@ impl AttentionMix {
     /// (so consecutive rows in a query tile share their selected blocks) plus
     /// every unit from its tail (`complete`) on.
     fn selection_bitmap(&self, row_keys: &[u64]) -> Vec<u32> {
-        let Some(selection) = self.selection else {
+        let Some(selection) = self.selection.scored() else {
             return Vec::new();
         };
         let words = selection.shape.words as usize;
@@ -1411,7 +1492,7 @@ impl AttentionMix {
                 *segments <= magnitude_state::MAX_HISTORY_SPANS.next_power_of_two() as u64
             })
             .collect::<Vec<_>>();
-        let selected = self.selection.into_iter().flat_map(|selection| {
+        let selected = self.selection.scored().into_iter().flat_map(|selection| {
             spans
                 .iter()
                 .map(move |&segments| (selected_segments(selection.indexer.top, segments), true))
@@ -1466,9 +1547,9 @@ impl AttentionMix {
     }
 
     fn bindings(&self) -> String {
-        match () {
+        let base = match () {
             _ if self.listing.lists() => format!("A={},L=1", self.activation.name()),
-            _ if self.selection.is_some() => {
+            _ if self.selection.scored().is_some() => {
                 format!(
                     "A={},B={},BR={}",
                     self.activation.name(),
@@ -1477,6 +1558,13 @@ impl AttentionMix {
                 )
             }
             _ => format!("A={}", self.activation.name()),
+        };
+        match self.selection {
+            AttentionSelection::Unscored(selection) => format!(
+                "{base},unscored={}",
+                AttentionSelection::unscored_history_limit(selection)
+            ),
+            AttentionSelection::None | AttentionSelection::Scored(_) => base,
         }
     }
 
@@ -1566,7 +1654,7 @@ impl AttentionMix {
             &tables.row_slots[..rows as usize],
         );
         let plane_rows = self.picked_plane_rows(point);
-        let selection_bits = if self.selection.is_some() {
+        let selection_bits = if self.selection.scored().is_some() {
             let row_keys = history_tables
                 .visible
                 .iter()
@@ -1706,7 +1794,8 @@ impl AttentionMix {
 /// The fused entries differ in the rows they serve and in their history
 /// planes; they share every other argument.
 macro_rules! mix_entry {
-    ($tuning:ident, $module:ident, $history:ty, $serves:expr, rows |$this:ident| $rows:expr,
+    ($tuning:ident, $module:ident, $history:ty, $serves:expr, $serves_selection:expr,
+     rows |$this:ident| $rows:expr,
      statics |$mix:ident| $statics:expr,
      |$case:ident| { $($plane:ident: $state:expr),* $(,)? }) => {
         impl $tuning {
@@ -1727,7 +1816,7 @@ macro_rules! mix_entry {
                     .collect::<Vec<_>>();
                 with_contexts(
                     limits,
-                    self.0.window,
+                    self.0.context_window(),
                     rows.into_iter().chain(across).collect(),
                 )
             }
@@ -1775,7 +1864,11 @@ macro_rules! mix_entry {
 
             fn invocation_rows(&self, launch: &Launch, representatives: &[u64]) -> Option<u64> {
                 let rows = launch.rows;
-                if rows == 0 || !($serves)(self, rows) || !self.0.listing.serves(launch) {
+                if rows == 0
+                    || !($serves)(self, rows)
+                    || !self.0.listing.serves(launch)
+                    || !($serves_selection)(self, launch)
+                {
                     return None;
                 }
                 if rows <= VERIFY_ROWS {
@@ -1865,6 +1958,7 @@ mix_entry!(
     attention_decode,
     DenseMixHistory,
     |_: &AttentionDecodeTuning, rows| decode_serves(rows),
+    |_: &AttentionDecodeTuning, _: &Launch| true,
     rows |_this| "",
     statics |_mix| [],
     |case| {
@@ -1887,6 +1981,7 @@ mix_entry!(
         PrefillRows::Prefill => rows > VERIFY_ROWS,
         PrefillRows::Decode => rows <= VERIFY_ROWS,
     },
+    |this: &AttentionPrefillTuning, launch: &Launch| this.0.selection.serves_prefill(launch),
     rows |this| match this.1 {
         PrefillRows::Prefill => String::new(),
         PrefillRows::Decode => format!(",M=1..{}", VERIFY_ROWS + 1),
@@ -1911,6 +2006,7 @@ mix_entry!(
     attention_decode_k8v4,
     AffineMixHistory,
     |_: &AttentionDecodeK8V4Tuning, rows| decode_serves(rows),
+    |_: &AttentionDecodeK8V4Tuning, _: &Launch| true,
     rows |_this| "",
     statics |_mix| [],
     |case| {
@@ -1925,6 +2021,7 @@ mix_entry!(
     attention_prefill_k8v4,
     AffineMixHistory,
     |_: &AttentionPrefillK8V4Tuning, rows| rows > VERIFY_ROWS,
+    |this: &AttentionPrefillK8V4Tuning, launch: &Launch| this.0.selection.serves_prefill(launch),
     rows |_this| "",
     statics |mix| [("B", mix.words()), ("BR", mix.block_keys())],
     |case| {
@@ -2288,7 +2385,7 @@ mod tests {
             scopes: Vec::new(),
             epsilon: 1.0e-5,
             window: None,
-            selection: None,
+            selection: AttentionSelection::None,
             picked: None,
         }
     }
@@ -2480,7 +2577,7 @@ mod tests {
             scopes: Vec::new(),
             epsilon: 1.0e-5,
             window: Some(128),
-            selection: None,
+            selection: AttentionSelection::None,
             picked: Some(picked),
         };
         let tuning = AttentionDecodeTuning(mix.clone());
@@ -2583,7 +2680,7 @@ mod tests {
             scopes: Vec::new(),
             epsilon: 1.0e-5,
             window: None,
-            selection: None,
+            selection: AttentionSelection::None,
             picked: None,
         };
         let tuning = AttentionPrefillK8V4Tuning(mix);
@@ -2661,7 +2758,7 @@ mod tests {
             scopes: Vec::new(),
             epsilon: 1.0e-5,
             window: None,
-            selection: None,
+            selection: AttentionSelection::None,
             picked: None,
         };
         assert!(mix.selection_bitmap(&[1024]).is_empty());
@@ -2669,7 +2766,7 @@ mod tests {
         let words = 2049u64;
         let block = 4u64;
         let top = 512u64;
-        mix.selection = Some(SelectionBinding {
+        mix.selection = AttentionSelection::Scored(SelectionBinding {
             shape: crate::SelectionShape { block, words },
             keys: crate::SelectionKeysBinding {
                 projection: Element::bf16(),
@@ -3125,5 +3222,205 @@ mod tests {
              ACC_F16=0 {ms_f32:.3} ms, ACC_F16=1 {ms_f16:.3} ms ({:.2}x)",
             ms_f32 / ms_f16
         );
+    }
+
+    /// For a selected-read layer (e.g. GLM-5.3-Flash: `top = 512` pools of
+    /// `block = 4` tokens, 1M context), the unscored (`B = 0`) prefill unit
+    /// never runs above `(top + 1) * block - 1` tokens of history, while the
+    /// scored (`B > 0`) WorkList prefill unit serves every launch that scores.
+    /// Bounding the unscored unit's points and routing demand by `launch_scores`
+    /// prevents tuning unselected `attention_prefill` at impossible 65K/1M
+    /// contexts while preserving full decode coverage (#648).
+    #[test]
+    fn selected_prefill_bounds_unscored_contexts_and_splits_demand() {
+        let selection = SelectionBinding {
+            shape: crate::SelectionShape {
+                block: 4,
+                words: 8192,
+            },
+            keys: crate::SelectionKeysBinding {
+                projection: Element::bf16(),
+                gate: Some(Element::bf16()),
+                place: true,
+                norm: Element::f32(),
+                token_norm: true,
+            },
+            indexer: crate::IndexerBinding {
+                input: magnitude_family_contracts::IndexerInput::QueryRank,
+                heads: 32,
+                width: 128,
+                top: 512,
+                query_norm: 0,
+                query: Element::bf16(),
+                head_weights: Some(Element::bf16()),
+                candidates: crate::planning::CandidatesBinding::All,
+                query_rounding: crate::RoundingArgs::NONE,
+                key_rounding: crate::RoundingArgs::NONE,
+            },
+        };
+        assert_eq!(AttentionSelection::unscored_history_limit(selection), 2051);
+
+        let base_mix = |role: AttentionSelection, window: Option<u64>| AttentionMix {
+            codec: magnitude_state::CodecSpec::stored_key(seismic::DType::BF16, 512),
+            listing: PrefillListing::Every,
+            activation: Element::bf16(),
+            shape: AttentionShape {
+                form: crate::planning::AttentionForm {
+                    gate: crate::planning::GateSpec::None,
+                    key_value: crate::planning::KeyValueSpec::Fresh {
+                        key: (),
+                        value: crate::planning::ValueSpec::StoredKey,
+                    },
+                    query_norm: false,
+                    key_norm: true,
+                    value_norm: false,
+                    sinks: false,
+                    rotary_adjacent: false,
+                    rotary_trailing: false,
+                    output_rotary: false,
+                    absorbed: Some(()),
+                },
+                key_rounding: crate::RoundingArgs::NONE,
+                widths: crate::planning::AttentionWidths {
+                    hidden: 4096,
+                    kv_heads: 1,
+                    group: 64,
+                    rotary_pairs: 0,
+                    width: 512,
+                    picks: 0,
+                },
+            },
+            scopes: Vec::new(),
+            epsilon: 1.0e-5,
+            window,
+            selection: role,
+            picked: None,
+        };
+
+        let limits = TuningLimits {
+            max_rows: 512,
+            max_pass_rows: 512,
+            max_projected_rows: 512,
+            context_tokens: 1_048_576,
+            image_cells: 0,
+        };
+
+        let unselected = AttentionPrefillTuning(
+            base_mix(AttentionSelection::None, None),
+            PrefillRows::Prefill,
+        );
+        let unscored = AttentionPrefillTuning(
+            base_mix(AttentionSelection::Unscored(selection), None),
+            PrefillRows::Prefill,
+        );
+        let scored = AttentionPrefillTuning(
+            base_mix(AttentionSelection::Scored(selection), None),
+            PrefillRows::Prefill,
+        );
+        let decode = AttentionDecodeTuning(base_mix(AttentionSelection::Scored(selection), None));
+
+        // Unscored binding is distinct from unselected (so hybrid models cannot
+        // collide on TuningKey) while keeping B = 0 and an empty bitmap.
+        assert_ne!(unscored.bindings(), unselected.bindings());
+        assert_eq!(unscored.0.words(), 0);
+        assert_eq!(unscored.0.block_keys(), 1);
+        assert!(unscored.0.selection_bitmap(&[4096]).is_empty());
+        assert_eq!(scored.0.words(), 8192);
+        assert_eq!(scored.0.block_keys(), 4);
+
+        // Unscored points never exceed `(top + 1) * block - 1 = 2051`.
+        let mut unscored_points = unscored.points(limits);
+        let unscored_contexts: std::collections::BTreeSet<u64> = unscored_points
+            .iter()
+            .map(|point| point.context.unwrap())
+            .collect();
+        assert_eq!(unscored_contexts, [0, 256, 2051].into());
+
+        // Scored points span the full context limit.
+        let mut scored_points = scored.points(limits);
+        let scored_contexts: std::collections::BTreeSet<u64> = scored_points
+            .iter()
+            .map(|point| point.context.unwrap())
+            .collect();
+        assert_eq!(
+            scored_contexts,
+            [0, 256, 4096, 16384, 65536, 1_048_576].into()
+        );
+
+        // Physical window smaller than unscored limit takes precedence without
+        // mutating `window`.
+        let narrow = base_mix(AttentionSelection::Unscored(selection), Some(1024));
+        assert_eq!(narrow.window, Some(1024));
+        assert_eq!(narrow.context_window(), Some(1024));
+        let wide = base_mix(AttentionSelection::Unscored(selection), Some(4096));
+        assert_eq!(wide.window, Some(4096));
+        assert_eq!(wide.context_window(), Some(2051));
+
+        // Partition prefill workload demand across unscored (`history < 2048`)
+        // and scored (`history >= 2048`), while decode serves all decode
+        // contexts.
+        let terms = super::super::workload::terms(limits, &[], false);
+        let graph = crate::programs::invocation_demand::GraphInvocationDemand::new(
+            crate::PlannedMethod::Plain,
+            terms.clone(),
+            None,
+            limits.max_rows,
+            limits.max_pass_rows,
+        );
+        let reps = |points: &[PointShape]| -> Vec<u64> {
+            let mut r: Vec<u64> = points.iter().map(|p| p.rows).collect();
+            r.sort_unstable();
+            r.dedup();
+            r
+        };
+        let unscored_reps = reps(&unscored_points);
+        let scored_reps = reps(&scored_points);
+        let unscored_calls = graph
+            .target
+            .represented(|launch| unscored.invocation_rows(launch, &unscored_reps));
+        let scored_calls = graph
+            .target
+            .represented(|launch| scored.invocation_rows(launch, &scored_reps));
+
+        assert!(
+            unscored_calls
+                .launches()
+                .all(|(launch, _)| launch.history < 2048)
+        );
+        assert!(
+            scored_calls
+                .launches()
+                .all(|(launch, _)| launch.history >= 2048)
+        );
+        assert!(unscored_calls.count(512) > 0.);
+        assert!(scored_calls.count(512) > 0.);
+
+        let mut objective = super::super::Objective::new(terms);
+        objective.measured = vec![1.; objective.terms.len()];
+        super::super::apply_invocation_counts(&mut unscored_points, &unscored_calls, &objective);
+        super::super::apply_invocation_counts(&mut scored_points, &scored_calls, &objective);
+
+        let weighted_contexts = |points: &[PointShape]| -> std::collections::BTreeSet<u64> {
+            points
+                .iter()
+                .filter(|point| point.weight > 0.)
+                .map(|point| point.context.unwrap())
+                .collect()
+        };
+        assert_eq!(weighted_contexts(&unscored_points), [0, 2051].into());
+        assert_eq!(weighted_contexts(&scored_points), [0, 4096, 65536].into());
+
+        // Decode serves both unscored and scored decode launches.
+        let decode_reps = reps(&decode.points(limits));
+        for history in [0, 2050, 2051, 4096, 65536] {
+            let launch = Launch {
+                term: 0,
+                rows: 1,
+                sequences: 1,
+                history,
+                projected: 1,
+            };
+            assert_eq!(decode.invocation_rows(&launch, &decode_reps), Some(1));
+        }
     }
 }
