@@ -1979,10 +1979,12 @@ impl ManagedModelCandidates {
         } else {
             let (paths, source) = self.candidate_header_source(target, drafter, method)?;
             let setup_environment = Arc::clone(environment);
-            let (prepared, fallback_context) = magnitude_service_utils::blocking::run(move || {
-                source.prepare(&paths, &setup_environment.setup.structure)
-            })
-            .await?;
+            let (prepared, fallback_context) = self
+                .assessor
+                .run_preparation(move || {
+                    source.prepare(&paths, &setup_environment.setup.structure)
+                })
+                .await?;
             Ok((Arc::new(prepared), fallback_context))
         }
     }

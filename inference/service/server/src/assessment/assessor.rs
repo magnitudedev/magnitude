@@ -133,6 +133,12 @@ pub struct ModelAssessor {
     /// concurrent subscribers cannot fan out and saturate desktop CPUs.
     background_concurrency: usize,
     background_permits: Arc<tokio::sync::Semaphore>,
+    /// Process-wide concurrency cap on synchronous symbolic-planner preparations
+    /// (`prepare_model_assessment*`). Kept separate from `background_permits` so leaf
+    /// preparations never deadlock when invoked from tasks that already hold a background
+    /// permit, while still bounding concurrent RPCs (such as Hugging Face recommendation
+    /// checks and multi-quant inspections) to `background_concurrency`.
+    preparation_permits: Arc<tokio::sync::Semaphore>,
 }
 
 impl ModelAssessor {
@@ -156,6 +162,7 @@ impl ModelAssessor {
             )),
             background_concurrency,
             background_permits: Arc::new(tokio::sync::Semaphore::new(background_concurrency)),
+            preparation_permits: Arc::new(tokio::sync::Semaphore::new(background_concurrency)),
         }
     }
 
@@ -168,6 +175,17 @@ impl ModelAssessor {
     /// Acquire one permit from the shared background assessment semaphore.
     pub(crate) async fn acquire_background_permit(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
         Arc::clone(&self.background_permits).acquire_owned().await.ok()
+    }
+
+    /// Execute one synchronous model-preparation closure on the blocking pool under the
+    /// process-wide `preparation_permits` cap, trimming freed heap pages before releasing
+    /// the permit.
+    pub(crate) async fn run_preparation<T, F>(&self, work: F) -> T
+    where
+        T: Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
+    {
+        run_with_preparation_permit(&self.preparation_permits, work).await
     }
 
     /// The environment new work is assessed in.
@@ -387,11 +405,12 @@ impl ModelAssessor {
         {
             let package =
                 engine_release_material(&bundle, &headers).map_err(assessment_drop_failure)?;
-            let prepared = magnitude_service_utils::blocking::run(move || {
-                prepare_model_assessment_from(&package, &headers, &structure)
-            })
-            .await
-            .map_err(preparation_failure)?;
+            let prepared = self
+                .run_preparation(move || {
+                    prepare_model_assessment_from(&package, &headers, &structure)
+                })
+                .await
+                .map_err(preparation_failure)?;
             return Ok(Arc::new(prepared));
         }
         let resolved = self
@@ -399,14 +418,15 @@ impl ModelAssessor {
             .await
             .map_err(assessment_drop_failure)?;
         let package = engine_material(&resolved).map_err(assessment_drop_failure)?;
-        let prepared = magnitude_service_utils::blocking::run(move || {
-            // The resolved material (a catalog bundle's materialized headers) lives until
-            // preparation has read it.
-            let _material = resolved;
-            prepare_model_assessment(&package, &structure)
-        })
-        .await
-        .map_err(preparation_failure)?;
+        let prepared = self
+            .run_preparation(move || {
+                // The resolved material (a catalog bundle's materialized headers) lives until
+                // preparation has read it.
+                let _material = resolved;
+                prepare_model_assessment(&package, &structure)
+            })
+            .await
+            .map_err(preparation_failure)?;
         Ok(Arc::new(prepared))
     }
 
@@ -1673,4 +1693,84 @@ mod tests {
         assert_eq!(evidence.context_tokens, 50_000);
         assert_eq!(evidence.estimated_tokens_per_second, 10.0);
     }
+
+    #[tokio::test]
+    async fn preparation_permit_bounds_concurrency_even_on_caller_cancellation() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        let permits = Arc::new(tokio::sync::Semaphore::new(1));
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(std::sync::Barrier::new(2));
+
+        // Start a first preparation and cancel its caller future while the blocking
+        // closure is still running. Because the permit moves into the blocking closure,
+        // a second caller must still wait until the first blocking closure exits.
+        let p1 = Arc::clone(&permits);
+        let a1 = Arc::clone(&active);
+        let pk1 = Arc::clone(&peak);
+        let s1 = Arc::clone(&started);
+        let r1 = Arc::clone(&release);
+        let cancelled = tokio::spawn(async move {
+            run_with_preparation_permit(&p1, move || {
+                let now = a1.fetch_add(1, Ordering::SeqCst) + 1;
+                pk1.fetch_max(now, Ordering::SeqCst);
+                s1.notify_one();
+                r1.wait();
+                a1.fetch_sub(1, Ordering::SeqCst);
+            })
+            .await
+        });
+        started.notified().await;
+        cancelled.abort();
+        let _ = cancelled.await;
+
+        let p2 = Arc::clone(&permits);
+        let a2 = Arc::clone(&active);
+        let pk2 = Arc::clone(&peak);
+        let second = tokio::spawn(async move {
+            run_with_preparation_permit(&p2, move || {
+                let now = a2.fetch_add(1, Ordering::SeqCst) + 1;
+                pk2.fetch_max(now, Ordering::SeqCst);
+                a2.fetch_sub(1, Ordering::SeqCst);
+            })
+            .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert!(
+            !second.is_finished(),
+            "second preparation started before cancelled blocking preparation released its permit"
+        );
+        release.wait();
+        second.await.expect("second preparation finished");
+        assert_eq!(peak.load(Ordering::SeqCst), 1);
+        assert_eq!(permits.available_permits(), 1);
+    }
+}
+
+async fn run_with_preparation_permit<T, F>(
+    permits: &Arc<tokio::sync::Semaphore>,
+    work: F,
+) -> T
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    let permit = Arc::clone(permits)
+        .acquire_owned()
+        .await
+        .expect("preparation semaphore is never closed");
+    // Move the permit into the blocking closure so cancelling the caller future (e.g. a
+    // search recommendation timeout) cannot release the permit before the blocking thread
+    // finishes and trims its heap.
+    magnitude_service_utils::blocking::run(move || {
+        let _permit = permit;
+        let output = work();
+        crate::allocator::release_now();
+        output
+    })
+    .await
 }
