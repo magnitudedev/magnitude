@@ -8738,10 +8738,12 @@ mod tests {
         };
 
         // 1. Final block plateau: partial penultimate (`experts - 1`) costs `R + S`
-        //    while whole (`experts`) costs `R < R + S`.
+        //    while whole (`experts`) costs `R < R + S` (4 layers × 128 experts =
+        //    512 granules keeps 508 and 512 on the exact same final CUDA VMM block
+        //    across fused/gate_up/down pools under capacity-aware sizing).
         let mut def = routed_fixture_definition(RoutedShape {
-            layers: 8,
-            experts: 64,
+            layers: 4,
+            experts: 128,
             selected: 4,
             hidden: 2048,
             intermediate: 1024,
@@ -10335,14 +10337,17 @@ mod tests {
 
         let whole = plan(None);
         let bank = whole.load().expert_bank().expect("routed load banks its experts");
-        let target_slots = (bank.floor() + bank.widest().get()) / 2;
-        let cap = whole
+        // Set `WeightBound::Cap` just below the full-window priced floor so
+        // `streaming -> streamed` must step down `window_slots` instead of
+        // refusing with `PlanError::WeightBound`.
+        let full_window_floor_bytes = whole
             .load()
             .clone()
-            .with_bank_slots(target_slots, bank.ceiling)
+            .with_bank_slots(bank.floor(), bank.ceiling)
             .unwrap()
             .weight_bytes()
             .unwrap();
+        let cap = full_window_floor_bytes.saturating_sub(1);
         let capped = plan(Some(crate::WeightBound::Cap(cap)));
         let capped_bank = capped.load().expert_bank().expect("capped load banks its experts");
         assert!(capped_bank.window_slots() < bank.window_slots(), "priced streaming must step down window_slots to satisfy WeightBound::Cap");
