@@ -11,7 +11,6 @@ import {
 } from "./model-commands"
 import { CustomModelCommands, type CustomModelCommandsApi } from "./custom-model-commands"
 import { LocalModels } from "./local-models"
-import { ModelSlotController } from "./model-slot-controller"
 
 const MODEL_A = "hf:owner/model-a-GGUF/model-a-test.gguf"
 const MODEL_B = "hf:owner/model-b-GGUF/model-b-test.gguf"
@@ -94,16 +93,14 @@ it("retries active and slot Stop against the exact stopping instance", async () 
   await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
     const commands = yield* ModelCommands
     yield* commands.stopActiveModel
-    yield* commands.stopSlot(PRIMARY_SLOT_ID)
   }).pipe(
     Effect.provide(ModelCommandsLive),
     Effect.provideService(CustomModelCommands, customCommands),
     Effect.provideService(LocalModels, localModels),
     Effect.provideService(IcnInstances, { get: Effect.succeed(snapshot) } as never),
     Effect.provideService(IcnClient, { models: { stopModelInstance: ({ path }: { path: { instance_id: string } }) => Effect.sync(() => { stopped.push(path.instance_id); return {} }) } } as never),
-    Effect.provideService(ModelSlotController, { state: Effect.succeed({ slots: { primary: { _tag: "ConfiguredLocal", selection: { providerModelId: MODEL_A } } } }) } as never),
   )))
-  expect(stopped).toEqual(["retained-instance", "retained-instance"])
+  expect(stopped).toEqual(["retained-instance"])
 })
 
 it("stops a model named by any ID form, and refuses one that isn't on this computer", async () => {
@@ -131,7 +128,6 @@ it("stops a model named by any ID form, and refuses one that isn't on this compu
     }) } as never),
     Effect.provideService(IcnInstances, { get: Effect.succeed(snapshot) } as never),
     Effect.provideService(IcnClient, { models: { stopModelInstance: ({ path }: { path: { instance_id: string } }) => Effect.sync(() => { stopped.push(path.instance_id); return {} }) } } as never),
-    Effect.provideService(ModelSlotController, {} as never),
   ))
   // A local model named under an older label or legacy alias is the same model.
   for (const model of [MODEL_A, UPGRADED_ALIAS, added, imported, olderLabel]) {
@@ -162,7 +158,6 @@ it("stops a running model before removing it, and removes an idle model without 
     Effect.provideService(LocalModels, localModels),
     Effect.provideService(IcnInstances, { get: Effect.succeed(snapshot) } as never),
     Effect.provideService(IcnClient, { models: { stopModelInstance: ({ path }: { path: { instance_id: string } }) => Effect.sync(() => { calls.push(`stop ${path.instance_id}`); return {} }) } } as never),
-    Effect.provideService(ModelSlotController, {} as never),
   ))
   await Effect.runPromise(remove(MODEL_A))
   await Effect.runPromise(remove(MODEL_B))
@@ -190,7 +185,6 @@ it("canonicalizes and delegates sync, downloadPart, cancelSync, and acknowledgeS
     Effect.provideService(LocalModels, localModels),
     Effect.provideService(IcnInstances, { get: Effect.succeed({ revision: 1, instances: [] }) } as never),
     Effect.provideService(IcnClient, {} as never),
-    Effect.provideService(ModelSlotController, {} as never),
   )))
   expect(result).toEqual({ synced: { outcome: "Installing" }, part: { started: true } })
   expect(customCalls).toEqual([
@@ -215,10 +209,6 @@ describe("load acknowledgement", () => {
         Effect.provideService(LocalModels, localModels),
         Effect.provideService(IcnInstances, { get: SubscriptionRef.get(instances), changes: instances.changes } as never),
         Effect.provideService(IcnClient, { models: { ensureModelInstance: ({ payload }: { payload: { modelId: string } }) => ensure(payload.modelId) } } as never),
-        Effect.provideService(ModelSlotController, {
-          state: Effect.succeed({ slots: { primary: { _tag: "ConfiguredLocal", selection: { providerModelId: MODEL_A } } } }),
-          refresh: Effect.sync(() => { slotsRefreshed.push("primary") }),
-        } as never),
       )))
     const publish = (snapshot: unknown) => SubscriptionRef.set(instances, decode(snapshot))
     return { run, publish, slotsRefreshed }
@@ -295,26 +285,12 @@ describe("load acknowledgement", () => {
     expect(outcome).toMatchObject({ _tag: "Left", left: { _tag: "LocalModelMutationFailed", code: "memory_shortage" } })
   })
 
-  it("acknowledges a slot load at admission and refreshes the slot", async () => {
-    const fixture = await loadFixture({ revision: 1, instances: [] }, () => Effect.never)
-    const outcome = await fixture.run((commands) => Effect.gen(function* () {
-      const load = yield* commands.loadSlot(PRIMARY_SLOT_ID).pipe(Effect.fork)
-      yield* Effect.yieldNow()
-      yield* fixture.publish(loading(2))
-      return yield* Fiber.join(load)
-    }))
-
-    expect(outcome).toMatchObject({ _tag: "Right", right: {} })
-    expect(fixture.slotsRefreshed).toEqual(["primary"])
-  })
-
   it("cancels prior warm demands when rapidly switching A -> B -> C without failing superseded callers", async () => {
     const { Deferred } = await import("effect")
     const { IcnClient, IcnInstances } = await import("@magnitudedev/icn")
     const { ModelInstancesSnapshot } = await import("@magnitudedev/icn-protocol/schemas")
     const { ModelIdSchema } = await import("@magnitudedev/acn-protocol")
     const { ModelCommands, ModelCommandsLive } = await import("./model-commands")
-    const { ModelSlotController } = await import("./model-slot-controller")
     const decode = Schema.decodeUnknownSync(ModelInstancesSnapshot)
     const modelB = "hf:test/model-b/model-b-q4.gguf"
     const modelC = "hf:test/model-c/model-c-q4.gguf"
@@ -369,8 +345,7 @@ describe("load acknowledgement", () => {
             ),
         },
       } as never),
-      Effect.provideService(ModelSlotController, {} as never),
-    ))
+      ))
 
     expect(outcome).toEqual({
       resA: {},
@@ -416,7 +391,6 @@ describe("load acknowledgement", () => {
     const { ModelInstancesSnapshot } = await import("@magnitudedev/icn-protocol/schemas")
     const { ModelIdSchema } = await import("@magnitudedev/acn-protocol")
     const { ModelCommands, ModelCommandsLive } = await import("./model-commands")
-    const { ModelSlotController } = await import("./model-slot-controller")
     const decode = Schema.decodeUnknownSync(ModelInstancesSnapshot)
     const modelB = "hf:test/model-b/model-b-q4.gguf"
     const instances = await Effect.runPromise(SubscriptionRef.make(decode({
@@ -506,8 +480,7 @@ describe("load acknowledgement", () => {
             Effect.sync(() => { stopped.push(path.instance_id); return {} }),
         },
       } as never),
-      Effect.provideService(ModelSlotController, {} as never),
-    ))
+      ))
 
     expect(outcome).toEqual({
       bOutcome: {},

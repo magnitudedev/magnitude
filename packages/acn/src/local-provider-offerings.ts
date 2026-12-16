@@ -1,5 +1,6 @@
 import { Context, Effect, Layer, Option, Stream } from "effect"
 import {
+  LOCAL_PROVIDER_ID,
   localModelAssessmentProfile,
   localModelAssessmentServedProfile,
   localModelProviderModelId,
@@ -13,9 +14,8 @@ import {
   type LocalModelsState,
   type LocalProviderOffering,
   type ProviderModelCatalogEntry,
+  type ProviderModelId,
 } from "@magnitudedev/acn-protocol"
-import type { ProviderModelId } from "@magnitudedev/providers/client"
-import { PROVIDER_ID as LOCAL_PROVIDER_ID } from "@magnitudedev/icn/provider"
 import { LocalModels } from "./local-models"
 
 export interface LocalProviderOfferingsApi {

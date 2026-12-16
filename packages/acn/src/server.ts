@@ -1,7 +1,8 @@
 import { BunSqliteDriverLayer } from "@magnitudedev/storage/sqlite/bun"
-import { ChatInferenceLive } from "./chat/inference"
-import { ChatServiceLive } from "./chat/service"
-import { ChatModelDefaultsStoreLive } from "./chat/model-defaults"
+import { AgentInferenceLive, SessionsLive } from "@magnitudedev/agent"
+import { AgentInferenceObserverLive, AgentSessionListObserverLive, AgentSkillsLive } from "./agent-host"
+import { skillCatalogLayer } from "./skills/service"
+import { ModelDefaultsStoreLive } from "./model-defaults"
 import {
   BunHttpServer,
   BunFileSystem,
@@ -34,11 +35,10 @@ import {
   Stream,
 } from "effect"
 import {
-  ChatStoreLive,
+  SessionStoreLive,
   StorageLive,
   GlobalStorage,
   makeGlobalStorage,
-  ProjectStorageLiveFromCwd,
   VersionLive,
   MagnitudeConfigSchema,
   readStructuredFile,
@@ -63,20 +63,13 @@ import {
   RemoteAcnRpcGroup,
   type AcnStoppingReason,
 } from "@magnitudedev/acn-protocol"
-import { IcnHardware, IcnInstances, IcnProcess, makeIcnProvider, ReleaseIcnInstallationError } from "@magnitudedev/icn"
+import { IcnHardware, IcnInstances, IcnProcess, ReleaseIcnInstallationError } from "@magnitudedev/icn"
 import { AcnBoundaryLive } from "./boundary/acn"
 import { defaultDataDir } from "./data-dir"
-import { ProviderModelCatalogLive } from "./provider-model-catalog"
-import { ModelSlotControllerLive } from "./model-slot-controller"
 import { ServingUsage, ServingUsageLive } from "./serving-usage"
 import { InferenceActivity, InferenceActivityLive, finishWithBody, type InferenceActivityApi } from "./inference-activity"
 import { makeUsageFetch, makeUsageWebSocket } from "./serving-usage-observer"
 import type { InferenceFetch } from "./inference-gateway"
-import {
-  ProviderClientRegistryLive,
-  SharedProviderClientLive,
-} from "./shared-client"
-import { ModelSelectionLive } from "./model-selection"
 import { makeAcnIcn } from "./icn"
 import { LocalModelSourcesLive } from "./local-model-sources"
 import { LocalModelsLive } from "./local-models"
@@ -85,15 +78,14 @@ import { RecommendationsLive } from "./recommendations"
 import { ModelCommandsLive } from "./model-commands"
 import { LocalProviderOfferingsLive } from "./local-provider-offerings"
 import type { AcnOwnerControl } from "./owned-control"
-import { LocalProviderResolverLive } from "./local-provider-resolver"
 import { LocalInferenceHardwareLive } from "./local-inference-hardware"
-import { CustomEndpointsLive } from "./custom-endpoints"
-import { CustomEndpointReconcilerLive } from "./custom-endpoint-reconciler"
 import { CustomModelsLive } from "./custom-models"
 import { CustomModelReconcilerLive } from "./custom-model-reconciler"
 import { HuggingFaceAccountLive, HuggingFaceOAuthConfigLive } from "./hugging-face-account"
 import { CustomModelCommandsLive } from "./custom-model-commands"
 import { ModelLocationsLive } from "./model-locations"
+import { FileMentionSearcherLive } from "./file-mention-searcher"
+import { FileSystemManagerLive } from "./file-system-manager"
 import { ACN_VERSION } from "./version"
 import { TracingLayer } from "./tracing"
 import {
@@ -310,32 +302,32 @@ const AcnProcessHandlersLive = Layer.scopedDiscard(
 export const acnRpcServerOptions = { disableFatalDefects: true } as const
 
 const AcnServicesLayer = (dataDir: string) => {
-  const storageBase = Layer.mergeAll(
-    VersionLive(ACN_VERSION),
-    ProjectStorageLiveFromCwd(process.cwd())
+  const storageLayer = StorageLive.pipe(Layer.provide(VersionLive(ACN_VERSION)))
+  const withSubscriptions = Layer.provideMerge(
+    AcnSubscriptionsLive,
+    Layer.provideMerge(FileSystemManagerLive, storageLayer),
   )
-  const storageLayer = StorageLive.pipe(Layer.provide(storageBase))
-  const withSubscriptions = Layer.provideMerge(AcnSubscriptionsLive, storageLayer)
   const withChanges = Layer.provideMerge(AcnChangesLive, withSubscriptions)
   const withHuggingFace = Layer.provideMerge(
     HuggingFaceAccountLive.pipe(Layer.provide(HuggingFaceOAuthConfigLive)),
     withChanges,
   )
   const localServices = addLocalInferenceServices(withHuggingFace, dataDir)
-  const withSharedClient = Layer.provideMerge(SharedProviderClientLive, localServices)
-  const withCatalog = Layer.provideMerge(ProviderModelCatalogLive, withSharedClient)
-  const withUsage = Layer.provideMerge(Layer.merge(ServingUsageLive, InferenceActivityLive), withCatalog)
-  const withInference = Layer.provideMerge(ChatInferenceLive, withUsage)
-  const withChats = Layer.provideMerge(
-    ChatServiceLive.pipe(Layer.provide(ChatStoreLive.pipe(Layer.provide(BunSqliteDriverLayer)))),
+  const withUsage = Layer.provideMerge(Layer.merge(ServingUsageLive, InferenceActivityLive), localServices)
+  const withSkills = Layer.provideMerge(skillCatalogLayer(dataDir), withUsage)
+  const withInference = Layer.provideMerge(
+    Layer.mergeAll(AgentInferenceLive, AgentInferenceObserverLive, AgentSessionListObserverLive, AgentSkillsLive),
+    withSkills,
+  )
+  const withSessions = Layer.provideMerge(
+    SessionsLive.pipe(Layer.provide(SessionStoreLive.pipe(Layer.provide(BunSqliteDriverLayer)))),
     withInference,
   )
-  const withModelCatalog = Layer.provideMerge(Layer.merge(ModelCatalogLive, RecommendationsLive), withChats)
-  const withModelSlots = Layer.provideMerge(ModelSlotControllerLive, withModelCatalog)
-  const withCustomModelReconciliation = Layer.provideMerge(CustomModelReconcilerLive, withModelSlots)
+  const withModelCatalog = Layer.provideMerge(Layer.merge(ModelCatalogLive, RecommendationsLive), withSessions)
+  const withCustomModelReconciliation = Layer.provideMerge(CustomModelReconcilerLive, withModelCatalog)
   const withCustomModelCommands = Layer.provideMerge(CustomModelCommandsLive, withCustomModelReconciliation)
   const withModelCommands = Layer.provideMerge(ModelCommandsLive, withCustomModelCommands)
-  return Layer.provideMerge(CustomEndpointReconcilerLive, withModelCommands)
+  return Layer.provideMerge(FileMentionSearcherLive, withModelCommands)
 }
 
 const addLocalInferenceServices = <A, E, R>(
@@ -343,17 +335,9 @@ const addLocalInferenceServices = <A, E, R>(
   dataDir: string
 ) => {
   const withIcn = Layer.provideMerge(makeAcnIcn(dataDir), base)
-  const withSelection = Layer.provideMerge(
-    ModelSelectionLive,
-    withIcn
-  )
-  const withCustomEndpoints = Layer.provideMerge(
-    CustomEndpointsLive,
-    withSelection,
-  )
   const withHardware = Layer.provideMerge(
     LocalInferenceHardwareLive,
-    withCustomEndpoints
+    withIcn
   )
   const withCustomModels = Layer.provideMerge(
     Layer.mergeAll(CustomModelsLive, ModelLocationsLive),
@@ -361,17 +345,7 @@ const addLocalInferenceServices = <A, E, R>(
   )
   const withCatalogAdapter = Layer.provideMerge(LocalModelSourcesLive, withCustomModels)
   const withLocalModels = Layer.provideMerge(LocalModelsLive, withCatalogAdapter)
-  const withOfferings = Layer.provideMerge(LocalProviderOfferingsLive, withLocalModels)
-  const withResolver = Layer.provideMerge(
-    LocalProviderResolverLive,
-    withOfferings
-  )
-  const withIcnProvider = Layer.provideMerge(makeIcnProvider(), withResolver)
-  const withProviderClients = Layer.provideMerge(
-    ProviderClientRegistryLive,
-    withIcnProvider
-  )
-  return withProviderClients
+  return Layer.provideMerge(LocalProviderOfferingsLive, withLocalModels)
 }
 
 /**
@@ -380,7 +354,7 @@ const addLocalInferenceServices = <A, E, R>(
  */
 /** Services that answer for the machine running this ACN: its settings and its harness configuration. */
 const withServerOwnedServices = <A, E, R>(base: Layer.Layer<A, E, R>, host: AcnHostApi, owner: AcnOwnerControl) =>
-  Layer.mergeAll(ServerSettingsLive, ChatModelDefaultsStoreLive, AcnHarnessConnectionsLive, Layer.succeed(AcnOwner, owner)).pipe(
+  Layer.mergeAll(ServerSettingsLive, ModelDefaultsStoreLive, AcnHarnessConnectionsLive, Layer.succeed(AcnOwner, owner)).pipe(
     Layer.provideMerge(base),
     Layer.provide(Layer.succeed(AcnHost, host)),
   )

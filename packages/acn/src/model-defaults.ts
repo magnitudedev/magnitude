@@ -2,12 +2,12 @@ import { FileSystem } from "@effect/platform"
 import { Context, Effect, Layer, Option, Schema, Stream } from "effect"
 import {
   canonicalLocalModelId,
-  Chat,
-  ChatModelDefaults,
-  ChatModelDefaultsFailed,
+  ModelDefaults,
+  ModelDefaultsFailed,
+  Session,
   type LocalModel,
   type ModelId,
-  type SavedChatModelDefaults,
+  type SavedModelDefaults,
   type ServingModelId,
 } from "@magnitudedev/acn-protocol"
 import {
@@ -17,25 +17,25 @@ import {
   makeGlobalStorage,
   readStructuredFile,
 } from "@magnitudedev/storage"
-import { AcnChanges } from "../changes"
-import { LocalModels } from "../local-models"
-import { AcnHost } from "../server-settings"
+import { AcnChanges } from "./changes"
+import { LocalModels } from "./local-models"
+import { AcnHost } from "./server-settings"
 
-export interface ChatModelDefaultsStoreApi {
-  readonly list: Effect.Effect<SavedChatModelDefaults, ChatModelDefaultsFailed>
-  readonly save: (model: ServingModelId, defaults: ChatModelDefaults) => Effect.Effect<void, ChatModelDefaultsFailed>
-  readonly clear: (model: ServingModelId) => Effect.Effect<void, ChatModelDefaultsFailed>
+export interface ModelDefaultsStoreApi {
+  readonly list: Effect.Effect<SavedModelDefaults, ModelDefaultsFailed>
+  readonly save: (model: ServingModelId, defaults: ModelDefaults) => Effect.Effect<void, ModelDefaultsFailed>
+  readonly clear: (model: ServingModelId) => Effect.Effect<void, ModelDefaultsFailed>
 }
-export class ChatModelDefaultsStore extends Context.Tag("ChatModelDefaultsStore")<
-  ChatModelDefaultsStore,
-  ChatModelDefaultsStoreApi
+export class ModelDefaultsStore extends Context.Tag("ModelDefaultsStore")<
+  ModelDefaultsStore,
+  ModelDefaultsStoreApi
 >() {}
 
-const decodeDefaults = Schema.decodeUnknownOption(ChatModelDefaults)
-const encodeDefaults = Schema.encodeSync(ChatModelDefaults)
+const decodeDefaults = Schema.decodeUnknownOption(ModelDefaults)
+const encodeDefaults = Schema.encodeSync(ModelDefaults)
 
 /** The saved entries this version can read; an entry it can't is left in the file and skipped. */
-export const readableModelDefaults = (entries: Readonly<Record<string, unknown>>): SavedChatModelDefaults =>
+export const readableModelDefaults = (entries: Readonly<Record<string, unknown>>): SavedModelDefaults =>
   Object.fromEntries(
     Object.entries(entries).flatMap(([model, value]) =>
       Option.match(decodeDefaults(value), {
@@ -68,8 +68,8 @@ export const canonicalizeModelDefaults = (
 }
 
 /** Saved model defaults live in config.json beside the other server settings. */
-export const ChatModelDefaultsStoreLive = Layer.scoped(
-  ChatModelDefaultsStore,
+export const ModelDefaultsStoreLive = Layer.scoped(
+  ModelDefaultsStore,
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem
     const host = yield* AcnHost
@@ -77,7 +77,7 @@ export const ChatModelDefaultsStoreLive = Layer.scoped(
     const localModels = yield* Effect.serviceOption(LocalModels)
     const storage = makeGlobalStorage({ root: host.dataDir })
     const config = yield* makeConfigStorage().pipe(Effect.provideService(GlobalStorage, storage))
-    const unwritable = () => new ChatModelDefaultsFailed({ reason: "unwritable" })
+    const unwritable = () => new ModelDefaultsFailed({ reason: "unwritable" })
     const update = (f: (saved: Readonly<Record<string, unknown>>) => Readonly<Record<string, unknown>>) =>
       config
         .update((current) => ({
@@ -86,7 +86,7 @@ export const ChatModelDefaultsStoreLive = Layer.scoped(
         }))
         .pipe(
           Effect.mapError(unwritable),
-          Effect.zipRight(changes.publish({ operation: Chat.listModelDefaults._tag }))
+          Effect.zipRight(changes.publish({ operation: Session.listModelDefaults._tag }))
         )
 
     if (Option.isSome(localModels)) {
@@ -107,13 +107,13 @@ export const ChatModelDefaultsStoreLive = Layer.scoped(
       )
     }
 
-    return ChatModelDefaultsStore.of({
+    return ModelDefaultsStore.of({
       list: readStructuredFile(storage.paths.configFile, MagnitudeConfigSchema.pick("chatModelDefaults")).pipe(
         Effect.provideService(FileSystem.FileSystem, fs),
-        Effect.mapError(() => new ChatModelDefaultsFailed({ reason: "unreadable" })),
+        Effect.mapError(() => new ModelDefaultsFailed({ reason: "unreadable" })),
         Effect.flatMap((result) =>
           result._tag === "Invalid"
-            ? Effect.fail(new ChatModelDefaultsFailed({ reason: "unreadable" }))
+            ? Effect.fail(new ModelDefaultsFailed({ reason: "unreadable" }))
             : Effect.succeed(
                 result._tag === "Missing"
                   ? {}

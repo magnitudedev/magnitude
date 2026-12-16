@@ -4,28 +4,27 @@ import { mkdtempSync, readFileSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { describe, expect, it } from "vitest"
-import { ServingModelId, type ChatModelDefaults } from "@magnitudedev/acn-protocol"
+import { ServingModelId, type ModelDefaults } from "@magnitudedev/acn-protocol"
 import { LOOPBACK_ONLY } from "@magnitudedev/storage"
-import { AcnChanges, AcnChangesLive } from "../changes"
-import { LocalModels } from "../local-models"
-import { AcnHost } from "../server-settings"
-import { ChatModelDefaultsStore, ChatModelDefaultsStoreLive } from "./model-defaults"
+import { AcnChanges, AcnChangesLive } from "./changes"
+import { LocalModels } from "./local-models"
+import { AcnHost } from "./server-settings"
+import { ModelDefaultsStore, ModelDefaultsStoreLive } from "./model-defaults"
 
-const layerFor = (dataDir: string) => ChatModelDefaultsStoreLive.pipe(
+const layerFor = (dataDir: string) => ModelDefaultsStoreLive.pipe(
   Layer.provideMerge(AcnChangesLive),
   Layer.provide(Layer.succeed(AcnHost, { dataDir, port: 10100, activeNetwork: LOOPBACK_ONLY, container: Option.none() })),
   Layer.provide(BunContext.layer),
 )
-const run = <A, E>(dataDir: string, effect: Effect.Effect<A, E, ChatModelDefaultsStore | AcnChanges>) =>
+const run = <A, E>(dataDir: string, effect: Effect.Effect<A, E, ModelDefaultsStore | AcnChanges>) =>
   Effect.runPromise(Effect.scoped(effect.pipe(Effect.provide(layerFor(dataDir)))))
 const fresh = () => mkdtempSync(join(tmpdir(), "magnitude-chat-model-defaults-"))
 
 const qwen = ServingModelId.make("qwen3.5-4b:gguf:q4")
 const lfm = ServingModelId.make("lfm3-1.7b:gguf:q8")
-const thinkingOff: ChatModelDefaults = {
+const thinkingOff: ModelDefaults = {
   reasoningEffort: Option.some("none"),
   settings: {
-    systemPrompt: "Answer briefly.",
     temperature: Option.some(0.7),
     maxOutputTokens: Option.none(),
     topP: Option.some(0.8),
@@ -41,19 +40,19 @@ const thinkingOff: ChatModelDefaults = {
 
 describe("chat model defaults", () => {
   it("has none until one is saved", async () => {
-    expect(await run(fresh(), Effect.flatMap(ChatModelDefaultsStore, (store) => store.list))).toEqual({})
+    expect(await run(fresh(), Effect.flatMap(ModelDefaultsStore, (store) => store.list))).toEqual({})
   })
 
   it("keeps each model's defaults, including thinking off, for the next start", async () => {
     const dataDir = fresh()
-    await run(dataDir, Effect.flatMap(ChatModelDefaultsStore, (store) => store.save(qwen, thinkingOff)))
-    const saved = await run(dataDir, Effect.flatMap(ChatModelDefaultsStore, (store) => store.list))
+    await run(dataDir, Effect.flatMap(ModelDefaultsStore, (store) => store.save(qwen, thinkingOff)))
+    const saved = await run(dataDir, Effect.flatMap(ModelDefaultsStore, (store) => store.list))
     expect(saved).toEqual({ [qwen]: thinkingOff })
   })
 
   it("saving one model leaves the others", async () => {
     const saved = await run(fresh(), Effect.gen(function* () {
-      const store = yield* ChatModelDefaultsStore
+      const store = yield* ModelDefaultsStore
       yield* store.save(qwen, thinkingOff)
       yield* store.save(lfm, { ...thinkingOff, reasoningEffort: Option.some("high") })
       return yield* store.list
@@ -63,7 +62,7 @@ describe("chat model defaults", () => {
 
   it("clearing removes only that model", async () => {
     const saved = await run(fresh(), Effect.gen(function* () {
-      const store = yield* ChatModelDefaultsStore
+      const store = yield* ModelDefaultsStore
       yield* store.save(qwen, thinkingOff)
       yield* store.save(lfm, thinkingOff)
       yield* store.clear(qwen)
@@ -75,7 +74,7 @@ describe("chat model defaults", () => {
   it("keeps the rest of config.json as it was", async () => {
     const dataDir = fresh()
     writeFileSync(join(dataDir, "config.json"), JSON.stringify({ appearance: "dark" }))
-    await run(dataDir, Effect.flatMap(ChatModelDefaultsStore, (store) => store.save(qwen, thinkingOff)))
+    await run(dataDir, Effect.flatMap(ModelDefaultsStore, (store) => store.save(qwen, thinkingOff)))
     expect(JSON.parse(readFileSync(join(dataDir, "config.json"), "utf8")).appearance).toBe("dark")
   })
 
@@ -83,7 +82,7 @@ describe("chat model defaults", () => {
     const dataDir = fresh()
     writeFileSync(join(dataDir, "config.json"), JSON.stringify({ chatModelDefaults: { [lfm]: { settings: { temperature: "hot" } } } }))
     const saved = await run(dataDir, Effect.gen(function* () {
-      const store = yield* ChatModelDefaultsStore
+      const store = yield* ModelDefaultsStore
       yield* store.save(qwen, thinkingOff)
       return yield* store.list
     }))
@@ -94,13 +93,13 @@ describe("chat model defaults", () => {
   it("tells other clients the defaults changed", async () => {
     const pokes = await run(fresh(), Effect.gen(function* () {
       const changes = yield* AcnChanges
-      const store = yield* ChatModelDefaultsStore
+      const store = yield* ModelDefaultsStore
       const received = yield* changes.stream.pipe(Stream.take(1), Stream.runCollect, Effect.fork)
       yield* Effect.sleep("10 millis")
       yield* store.save(qwen, thinkingOff)
       return Chunk.toReadonlyArray(yield* received.await.pipe(Effect.flatten))
     }))
-    expect(pokes).toEqual([{ operation: "ListChatModelDefaults" }])
+    expect(pokes).toEqual([{ operation: "ListModelDefaults" }])
   })
 
   it("migrates legacy catalog and retired custom aliases in chatModelDefaults to canonical hf IDs without clobbering existing entries", async () => {
@@ -132,7 +131,7 @@ describe("chat model defaults", () => {
     const canonicalCurrent = "hf:unsloth/Qwen3.5-4B-MTP-GGUF/Qwen3.5-4B-UD-Q4_K_XL.gguf"
     const canonicalRetired = "hf:unsloth/Qwen3.5-9B-GGUF/Qwen3.5-9B-UD-Q4_K_XL.gguf"
     await run(dataDir, Effect.gen(function* () {
-      const store = yield* ChatModelDefaultsStore
+      const store = yield* ModelDefaultsStore
       yield* store.save(qwen, thinkingOff)
       yield* store.save(ServingModelId.make("qwen3.5-9b:gguf:q4"), { ...thinkingOff, reasoningEffort: Option.some("high") })
     }))
@@ -151,9 +150,9 @@ describe("chat model defaults", () => {
     const migrated = await Effect.runPromise(Effect.scoped(
       Effect.gen(function* () {
         yield* Effect.sleep("40 millis")
-        const store = yield* ChatModelDefaultsStore
+        const store = yield* ModelDefaultsStore
         return yield* store.list
-      }).pipe(Effect.provide(ChatModelDefaultsStoreLive.pipe(
+      }).pipe(Effect.provide(ModelDefaultsStoreLive.pipe(
         Layer.provideMerge(AcnChangesLive),
         Layer.provide(localLayer),
         Layer.provide(Layer.succeed(AcnHost, { dataDir, port: 10100, activeNetwork: LOOPBACK_ONLY, container: Option.none() })),
