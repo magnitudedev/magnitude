@@ -745,6 +745,7 @@ impl ExecutionPlanDraft {
             bound,
             held,
             &whole_budget,
+            false,
             confirm,
             &mut figures,
         )? {
@@ -783,6 +784,7 @@ impl ExecutionPlanDraft {
                     bound,
                     held,
                     &whole_budget,
+                    false,
                     confirm,
                     &mut stepped_figures,
                 )? {
@@ -829,6 +831,7 @@ impl ExecutionPlanDraft {
                     bound,
                     held,
                     &whole_budget,
+                    false,
                     confirm,
                     &mut stepped_figures,
                 )? {
@@ -837,6 +840,38 @@ impl ExecutionPlanDraft {
                     }
                     Err(short) => keep_closer(&mut last_short, short),
                 }
+            }
+        }
+        // On unified memory (`whole_budget.host.is_none()`), where OS page cache
+        // can reclaim as elastic KV grows on demand, allow the startup-demand
+        // fallback only after full-demand resident placement (including the
+        // drafting-slot and prefill-row step-downs) did not fit live headroom.
+        // Never apply startup fallback on discrete GPUs (`host.is_some()`):
+        // external VRAM held by other GPU processes is not OS-reclaimable cache,
+        // and admitting `WholeForm::Resident` above live VRAM leaves no room for
+        // the elastic prefill arena or KV cache instead of stepping down or
+        // streaming cleanly through the host tier.
+        if whole_budget.host.is_none() && whole_budget.live_below_capacity() {
+            let mut fallback_figures = PlacementFigures {
+                pricing: self.device.graph_pricing,
+                form: None,
+                bank: None,
+                resident: None,
+            };
+            match self.try_place_whole_streamable(
+                &ceiling,
+                definition,
+                bound,
+                held,
+                &whole_budget,
+                true,
+                confirm,
+                &mut fallback_figures,
+            )? {
+                Ok((draft, charge, found)) => {
+                    return placed(fallback_figures, Placing::Whole { draft, charge, found });
+                }
+                Err(short) => keep_closer(&mut last_short, short),
             }
         }
         placed(figures, Placing::Short { ceiling, short: last_short })
@@ -850,13 +885,14 @@ impl ExecutionPlanDraft {
         bound: HeldBound,
         held: &mut HeldCharges<C>,
         whole_budget: &super::MemoryBudget,
+        allow_startup_fallback: bool,
         confirm: &mut impl FnMut(&Self, &AssessmentMemoryCharge) -> Result<Result<T, NonZeroU64>, E>,
         figures: &mut PlacementFigures,
     ) -> Result<Result<(Self, C, T), Option<(u64, u64)>>, E> {
         let mut last_short = None;
         let experts = ceiling.whole.bank().max_slots();
         let whole_cap = self.whole_pass_cap(definition)?;
-        if ceiling.whole.bank().whole_at(ceiling.ceiling) {
+        if !allow_startup_fallback && ceiling.whole.bank().whole_at(ceiling.ceiling) {
             let mut fitting = Vec::new();
             for pass in super::pass_ladder(ceiling.places.min(whole_cap)) {
                 let draft = ceiling.whole.resized(experts, experts, pass)?;
@@ -889,7 +925,9 @@ impl ExecutionPlanDraft {
             let fit = whole_budget.fit_whole_resident(&resident, charge.charge(), places)?;
             figures.resident = Some(Need { fit: Some(fit), terms: NeedTerms::of(&resident, charge.charge())? });
             if fit.short.is_some() {
-                if whole_budget.live_below_capacity()
+                if allow_startup_fallback
+                    && whole_budget.host.is_none()
+                    && whole_budget.live_below_capacity()
                     && whole_budget.fits_resident_capacity(&resident, charge.charge(), places)?
                 {
                     let startup_fit = whole_budget.fit_startup(&resident, charge.charge())?;
@@ -10357,5 +10395,129 @@ mod tests {
             "capped load weight_bytes ({}) must respect WeightBound::Cap({cap})",
             capped.load().weight_bytes().unwrap(),
         );
+    }
+
+    /// Regression: on a discrete GPU (`host.is_some()`), when external GPU
+    /// processes hold VRAM below structural capacity (`live_below_capacity()`),
+    /// `try_place_whole_streamable` must NEVER admit `WholeForm::Resident` via
+    /// `startup_fallback` above live VRAM. External discrete VRAM is not
+    /// OS-reclaimable page cache, so locking all experts resident above live
+    /// headroom leaves no room for KV cache or the elastic prefill arena
+    /// (causing `prefill_16k` OOMs) instead of stepping down or streaming.
+    #[test]
+    fn discrete_streamable_moe_never_takes_startup_fallback_above_live_vram() {
+        use crate::planning::fixtures::{descriptor, fixture_definition_of, streamed_experts_manifest};
+        use magnitude_family_contracts::{
+            ActivationFunction, ExpertSelection, FeedForwardUp, Operator, RouteNormalization, RoutedFfn, Router,
+            RouterInput, ScoreFunction,
+        };
+
+        let (_, _, device) = recorded(seismic::fixtures::recorded::rtx3090(), BackendName::Cuda, 64 << 30, RTX3090_CUDA_GRAPHS);
+        let (features, hidden, experts) = (512u64, 512u64, 64u64);
+        let ffn = |block: u64| {
+            let name = |part: &str| format!("blk.{block}.{part}");
+            Operator::RoutedFfn(Box::new(RoutedFfn {
+                experts,
+                selected: 2,
+                intermediate: features,
+                router: Router {
+                    weight: descriptor(&name("ffn_gate_inp"), &[experts, hidden]),
+                    input: RouterInput::Operator,
+                    score: ScoreFunction::Softmax,
+                    selection: ExpertSelection::TopK { bias: None },
+                    media_bias: None,
+                    normalization: RouteNormalization::Sum,
+                    scale: 1.0,
+                },
+                expert_up: FeedForwardUp::Gated {
+                    activation: ActivationFunction::Silu,
+                    limit: None,
+                    gate: descriptor(&name("ffn_gate_exps"), &[experts, features, hidden]),
+                    up: descriptor(&name("ffn_up_exps"), &[experts, features, hidden]),
+                },
+                expert_down: descriptor(&name("ffn_down_exps"), &[experts, hidden, features]),
+                expert_scale: None,
+                expert_output_norm: None,
+                input_basis: None,
+                latent: None,
+                shared: None,
+            }))
+        };
+        let mut definition = fixture_definition_of(hidden);
+        definition.decoder.context_limit = 262_144;
+        let blocks = &mut definition.decoder.blocks;
+        let first = blocks[0].clone();
+        blocks.extend(std::iter::repeat_n(first, 7));
+        for (block, layer) in blocks.iter_mut().enumerate() {
+            layer.sublayers[1].op = ffn(block as u64);
+        }
+        let manifest = streamed_experts_manifest(&definition);
+        let limits = crate::ResourceLimits {
+            max_launch_rows: 16,
+            max_prefill_rows: 256,
+            max_launch_slots: 1,
+            max_selected_rows: 16,
+            max_drafting_slots: 1,
+            exported_logits_rows: 0,
+            max_images_per_request: magnitude_artifacts::MAX_IMAGES_PER_REQUEST,
+            max_image_cells: 0,
+            lookahead: false,
+            chain_capacity: std::num::NonZeroUsize::MIN,
+            conversations: std::num::NonZeroUsize::MIN,
+        };
+        let prepared = ExecutionPlanner::prepare(
+            &device,
+            &manifest,
+            &definition,
+            ComponentSelection { head: false, vision: false },
+            ExecutionPath::Native,
+            PlannedMethod::Plain,
+            KvCodec::Dense,
+            limits,
+        )
+        .unwrap();
+        let stable_budget = super::MemoryBudget::of_stable(prepared.device()).unwrap();
+        let resident = prepared.held_whole_at(&definition, 1).unwrap();
+        let resident_charge = resident.memory_charge(&definition).unwrap();
+        let resident_dev = resident_charge
+            .resident_store_demands(prepared.device().topology(), prepared.device().executor(), true)
+            .unwrap()
+            .allocation_bytes();
+        let startup_dev = resident_charge
+            .startup_store_demands(prepared.device().topology(), prepared.device().executor())
+            .unwrap()
+            .allocation_bytes();
+        assert!(
+            resident_dev > startup_dev,
+            "fixture must have resident demand ({resident_dev}) > startup demand ({startup_dev})"
+        );
+        // Simulate a discrete GPU whose structural capacity easily holds the
+        // full resident workload, while an external GPU process holds enough
+        // VRAM to put live headroom strictly between `startup_dev` and `resident_dev`.
+        let mut tight_live = stable_budget;
+        tight_live.device.capacity = resident_dev + (512 << 20);
+        tight_live.device.available = startup_dev + (resident_dev - startup_dev) / 2;
+        assert!(tight_live.host.is_some(), "RTX 3090 CUDA must be a discrete Split budget");
+        assert!(tight_live.live_below_capacity());
+
+        let placed = prepared
+            .placed::<AssessmentMemoryCharge>(&definition, None, &synthetic(), &tight_live)
+            .unwrap();
+        match placed {
+            Placed::Whole(whole) => {
+                let fit = tight_live
+                    .for_streamable_whole()
+                    .fit_whole_resident(whole.draft(), whole.charge(), 1)
+                    .unwrap();
+                assert!(
+                    fit.short.is_none(),
+                    "discrete GPU Whole placement must fit full resident demand against live VRAM (short={:?}, needed={}, avail={})",
+                    fit.short,
+                    fit.needed,
+                    fit.available,
+                );
+            }
+            Placed::Short(_) => {}
+        }
     }
 }
