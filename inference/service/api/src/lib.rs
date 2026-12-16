@@ -3099,6 +3099,85 @@ mod tests {
         assert_eq!(protocol.status(), StatusCode::NOT_FOUND);
     }
 
+    /// The body limit is the router's, not a handler's: a payload one byte past
+    /// [`magnitude_serving::MAX_HTTP_BODY_BYTES`] is refused with `413` before the
+    /// protocol handler decodes it, while a payload of exactly the limit still
+    /// reaches one. Nothing mounts a CORS layer, so no response (or preflight)
+    /// carries its headers.
+    #[tokio::test]
+    async fn oversized_bodies_are_refused_and_no_cors_layer_is_mounted() {
+        let service = test_app(
+            AppState::new().with_model_controller(Arc::new(StubModelInstanceController)),
+        );
+        let post = |body: Vec<u8>| {
+            Request::post("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap()
+        };
+        // Exactly the limit reaches the handler, which answers for itself.
+        let mut at_limit = b"{\"model\":\"test-model\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"padding\":\"".to_vec();
+        at_limit.resize(magnitude_serving::MAX_HTTP_BODY_BYTES - 2, b' ');
+        at_limit.extend_from_slice(b"\"}");
+        assert_eq!(at_limit.len(), magnitude_serving::MAX_HTTP_BODY_BYTES);
+        let reached = service.clone().oneshot(post(at_limit)).await.unwrap();
+        assert_ne!(reached.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        // One byte more is refused, as a payload too large rather than as
+        // malformed JSON: the body is a valid request that only the limit rejects.
+        let mut oversized = b"{\"model\":\"test-model\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"padding\":\"".to_vec();
+        oversized.resize(magnitude_serving::MAX_HTTP_BODY_BYTES - 1, b' ');
+        oversized.extend_from_slice(b"\"}");
+        assert_eq!(oversized.len(), magnitude_serving::MAX_HTTP_BODY_BYTES + 1);
+        let refused = service.clone().oneshot(post(oversized.clone())).await.unwrap();
+        assert_eq!(refused.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let anthropic_refused = service
+            .clone()
+            .oneshot(
+                Request::post("/anthropic/v1/messages")
+                    .header("content-type", "application/json")
+                    .body(Body::from(oversized))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(anthropic_refused.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let anthropic_body: Value = serde_json::from_slice(
+            &anthropic_refused.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(anthropic_body["error"]["type"], "request_too_large");
+
+        let plain = service
+            .clone()
+            .oneshot(Request::get("/health").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert!(
+            plain
+                .headers()
+                .get(axum::http::header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .is_none()
+        );
+        let preflight = service
+            .oneshot(
+                Request::builder()
+                    .method("OPTIONS")
+                    .uri("/api/v1/instances")
+                    .header("origin", "https://example.invalid")
+                    .header("access-control-request-method", "GET")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            preflight
+                .headers()
+                .get(axum::http::header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .is_none()
+        );
+    }
+
     use magnitude_service_contracts::models::{
         CandidateFile, CandidateSource, DrafterCandidate, DrafterCategory, DrafterLineage,
         DrafterReference, DrafterVerdict, ExploreCatalog, ExploreResponse,

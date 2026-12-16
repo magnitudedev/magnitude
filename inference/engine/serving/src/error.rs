@@ -2,6 +2,7 @@
 //! status and one OpenAI-style error body (`{error: {message, type, param,
 //! code}}`); Anthropic and WebSocket framings are derived from that body.
 use axum::Json;
+use axum::extract::rejection::JsonRejection;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use magnitude_chat::{ChatError, output::JournalError};
@@ -167,6 +168,23 @@ impl ApiError {
 
     pub fn invalid(message: impl Into<String>) -> Self {
         Self::new(StatusCode::BAD_REQUEST, INVALID, "invalid_request", false, message.into())
+    }
+
+    /// The error for a JSON body axum refused: a body past the router's limit
+    /// keeps its own [`StatusCode::PAYLOAD_TOO_LARGE`], while malformed or
+    /// mistyped JSON is the client's invalid request.
+    pub fn from_json_rejection(error: JsonRejection) -> Self {
+        if error.status() == StatusCode::PAYLOAD_TOO_LARGE {
+            Self::new(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                INVALID,
+                "request_too_large",
+                false,
+                error.body_text(),
+            )
+        } else {
+            Self::invalid(error.body_text())
+        }
     }
 
     pub fn server(message: impl Into<String>) -> Self {

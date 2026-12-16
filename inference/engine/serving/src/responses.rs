@@ -1870,7 +1870,7 @@ pub async fn responses(
     headers: HeaderMap,
     payload: Result<Json<ResponseCreateRequest>, JsonRejection>,
 ) -> Result<Response, ApiError> {
-    let Json(request) = payload.map_err(|error| ApiError::invalid(error.body_text()))?;
+    let Json(request) = payload.map_err(ApiError::from_json_rejection)?;
     if request.stream {
         let sse_shutdown = state.shutdown();
         let stream = start_response_stream(state, &headers, request).await?;

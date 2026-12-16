@@ -1224,6 +1224,7 @@ fn anthropic_error_type(error: &ApiError) -> &'static str {
     match error.status.as_u16() {
         400 => "invalid_request_error",
         404 => "not_found_error",
+        413 => "request_too_large",
         429 => "rate_limit_error",
         529 => "overloaded_error",
         _ => "api_error",
@@ -1284,7 +1285,7 @@ pub async fn anthropic_count_tokens(
 ) -> Response {
     let request_id = state.next_id("req_icn_");
     let result = async {
-        let Json(request) = payload.map_err(|error| ApiError::invalid(error.body_text()))?;
+        let Json(request) = payload.map_err(ApiError::from_json_rejection)?;
         let adapted = adapt_input(request)?;
         let host = state
             .models
@@ -1333,7 +1334,7 @@ pub async fn anthropic_messages(
     let request = match payload {
         Ok(Json(request)) => request,
         Err(error) => {
-            return anthropic_error_response(request_id, ApiError::invalid(error.body_text()));
+            return anthropic_error_response(request_id, ApiError::from_json_rejection(error));
         }
     };
     match messages(state, headers, request, request_id.clone()).await {
