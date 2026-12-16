@@ -224,7 +224,7 @@ describe("inference command surface", () => {
       "memory show": { arguments: [], options: [] },
       "memory set": { arguments: [], options: ["--ram-max", "--ram-reserve", "--vram-max", "--vram-reserve", "--device"] },
       "memory reset": { arguments: [], options: [] },
-      "models list": { arguments: [], options: ["--all"] },
+      "models list": { arguments: [], options: ["--all", "--hidden"] },
       "models recommend": { arguments: [], options: ["--country", "--limit"] },
       "models search": { arguments: ["<query>"], options: ["--limit", "--more"] },
       "models show": { arguments: ["<model>"], options: [] },
@@ -892,6 +892,21 @@ describe("models list and show", () => {
     expect(output).toMatch(/DeepSeek V4 Flash\s+Ollama\s+No kernels for the deepseek4 architecture/)
     expect(output).toContain("Unhide a model: magnitude models unhide <model-id>")
     expect(output).not.toContain("List them")
+  })
+
+  it("lists hidden models under --hidden without listing unsupported models", () => {
+    const hiddenDownloaded = makeAddedModel()
+    const output = renderModelsList(statusView({
+      models: [makeFoundModel()],
+      unsupported: [makeUnsupportedLocalModel()],
+      hidden: [hiddenDownloaded],
+      showHidden: true,
+    }))
+    expect(output).toMatch(new RegExp(`Hidden\\s+${hiddenDownloaded.modelId}`))
+    expect(output).not.toContain("Can't run in Magnitude")
+    expect(output).toContain("1 other model on this computer can't run in Magnitude.")
+    expect(output).not.toContain("1 hidden model.")
+    expect(output).toContain("Unhide a model: magnitude models unhide <model-id>")
   })
 
   it("lists a hidden catalog model found in an external location under --all", () => {

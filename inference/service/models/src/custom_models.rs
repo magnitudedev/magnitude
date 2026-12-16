@@ -471,6 +471,18 @@ impl ModelDomainResolver {
             .unwrap_or(ContextChoice::Auto)
     }
 
+    /// Whether `model_id` is currently hidden from selection (and excluded from background assessments).
+    pub fn is_model_hidden(&self, model_id: &ModelId) -> bool {
+        self.local_projection()
+            .map(|projection| {
+                projection
+                    .hidden
+                    .iter()
+                    .any(|projected| projected.model.model_id == *model_id)
+            })
+            .unwrap_or(false)
+    }
+
     /// Republishes the local-models list after something it shows changed without the inventory.
     pub(crate) fn local_models_changed(&self) {
         self.local.generation.fetch_add(1, Ordering::AcqRel);
@@ -4907,6 +4919,8 @@ mod tests {
             [local_id(&folder.join("kept.gguf")).to_string()]
         );
         assert_eq!(ids(&listed.hidden), [hidden.to_string()]);
+        assert!(fixture.resolver.is_model_hidden(&hidden));
+        assert!(!fixture.resolver.is_model_hidden(&local_id(&folder.join("kept.gguf"))));
     }
 
     /// Only a `local:` ID's hash names the model: a hidden entry and a drafter choice stored under

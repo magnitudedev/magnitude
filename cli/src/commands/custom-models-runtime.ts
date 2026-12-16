@@ -203,7 +203,7 @@ export const manageModelContext = (
 const ModelIdJsonSchema = Schema.Struct({ modelId: ModelIdSchema })
 const modelIdJson = jsonDocument(ModelIdJsonSchema, (modelId: ModelId) => ({ modelId }))
 
-/** Found models whose files are only in an external location; the service refuses others. */
+/** Hides any model on this computer (downloaded or found) from selection without deleting its files. */
 export const hideModel = (modelInput: string, options: JsonOption = {}) => commandEffect({
   effect: withResolvedModelId(modelInput, (client, modelId) =>
     client.models.hideModel({ modelId }).pipe(Effect.as(modelId)),

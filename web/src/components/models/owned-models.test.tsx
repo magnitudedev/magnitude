@@ -36,6 +36,27 @@ describe("the user's models", () => {
     expect(html).not.toContain("No models match.")
   })
 
+  it("expands hidden downloaded models via the Hidden disclosure with Hidden badge, quant, Show, and Delete actions", () => {
+    const html = renderToStaticMarkup(
+      <OwnedModels
+        list={list}
+        empty={EMPTY}
+        hidden={[model]}
+        unrunnable={[]}
+        onUnhide={() => {}}
+        onDeleteHidden={() => {}}
+        hiddenDefaultOpen
+      />,
+    )
+    expect(html).toContain('aria-label="Filter"')
+    expect(html).not.toContain("Show hidden")
+    expect(html).toContain("Hidden (1)")
+    expect(html).toContain(">Hidden<")
+    expect(html).toContain("4-bit")
+    expect(html).toContain(">Show</button>")
+    expect(html).toContain(`aria-label="Delete ${model.name}"`)
+  })
+
   it("opens a model from its own button, with Load and More beside it rather than inside it", () => {
     const withActions = <YourModels models={[model]} action={() => <button type="button">Load</button>} onExploreQuants={() => {}} onRemove={() => {}} onDrafter={() => {}} onOpenFolders={() => {}} />
     const html = renderToStaticMarkup(withActions)

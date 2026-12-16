@@ -309,7 +309,21 @@ impl ModelInstances {
         &self,
         model_id: ModelId,
     ) -> Result<ResolvedResidencyTarget, InventoryError> {
-        let (target, _) = self.target_for(model_id.clone())?;
+        let (target, drafter_choice) = self.target_for(model_id.clone())?;
+        // Hidden models are excluded from background assessments, so explicit loads by ID
+        // resolve immediately (honoring any user-pinned fixed context) instead of waiting on
+        // an assessment that will never arrive.
+        if self
+            .environment
+            .model_variants
+            .is_model_hidden(&target.model_id)
+        {
+            let context_choice = self
+                .environment
+                .model_variants
+                .model_context_choice(&target.model_id);
+            return Ok(hidden_serving_target(target, drafter_choice, context_choice));
+        }
         let Some(assessments) = self.assessments.get() else {
             return Ok(target);
         };
@@ -881,6 +895,30 @@ fn memory_size(bytes: u64) -> String {
 /// `drafter_choice` is [`DrafterChoice::Auto`] or `context_choice` is [`ContextChoice::Auto`],
 /// so automatic drafter flips and live-headroom `Auto` step-downs reuse the ready instance
 /// across turns while explicit user changes trigger immediate replacement (#620).
+fn hidden_serving_target(
+    target: ResolvedResidencyTarget,
+    drafter_choice: DrafterChoice,
+    context_choice: ContextChoice,
+) -> ResolvedResidencyTarget {
+    match context_choice {
+        ContextChoice::Auto => target,
+        ContextChoice::Fixed { tokens } => {
+            let profile = ServingProfile {
+                context_length: tokens.min(target.configuration.profile.context_length),
+            };
+            residency_target(
+                target.model_id,
+                ModelServingConfiguration {
+                    profile,
+                    ..target.configuration
+                },
+                drafter_choice,
+                context_choice,
+            )
+        }
+    }
+}
+
 fn residency_target(
     model_id: ModelId,
     configuration: ModelServingConfiguration,
@@ -2903,6 +2941,58 @@ mod tests {
             ),
             ServedProfile::Assessing
         ));
+    }
+
+    #[test]
+    fn hidden_serving_target_respects_fixed_context_cap_and_preserves_auto() {
+        let id = model_id(MODEL);
+        let standalone = ModelServingConfiguration {
+            bundle: ServableModelBundle::Standalone {
+                package: test_package("target-v1"),
+            },
+            profile: ServingProfile { context_length: 131_072 },
+        };
+        let auto_target = residency_target(
+            id.clone(),
+            standalone.clone(),
+            DrafterChoice::Auto,
+            ContextChoice::Auto,
+        );
+        let resolved_auto = hidden_serving_target(
+            auto_target.clone(),
+            DrafterChoice::Auto,
+            ContextChoice::Auto,
+        );
+        assert_eq!(resolved_auto.configuration.profile.context_length, 131_072);
+
+        let fixed_choice = ContextChoice::Fixed { tokens: 32_768 };
+        let fixed_target = residency_target(
+            id.clone(),
+            standalone.clone(),
+            DrafterChoice::None,
+            fixed_choice,
+        );
+        let resolved_fixed = hidden_serving_target(
+            fixed_target,
+            DrafterChoice::None,
+            fixed_choice,
+        );
+        assert_eq!(resolved_fixed.configuration.profile.context_length, 32_768);
+
+        // Fixed context above native limit is clamped to the model's profile ceiling.
+        let clamped_choice = ContextChoice::Fixed { tokens: 262_144 };
+        let clamped_target = residency_target(
+            id,
+            standalone,
+            DrafterChoice::None,
+            clamped_choice,
+        );
+        let resolved_clamped = hidden_serving_target(
+            clamped_target,
+            DrafterChoice::None,
+            clamped_choice,
+        );
+        assert_eq!(resolved_clamped.configuration.profile.context_length, 131_072);
     }
 
     #[test]

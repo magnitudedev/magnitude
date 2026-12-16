@@ -1402,8 +1402,8 @@ export const LocalModelPreparationSchema = Schema.Struct({
 export type LocalModelPreparation = typeof LocalModelPreparationSchema.Type
 
 /**
- * `hidden` lists found models the user hid: custom models, and catalog models whose files are only in
- * an external location. They are never in `models` and never offered.
+ * `hidden` lists models on this computer the user hid from model selection (downloaded or found).
+ * Their files stay untouched; they are never in `models` and never offered in selection pickers.
  */
 export const LocalModelsStateSchema = Schema.Struct({
   preparation: LocalModelPreparationSchema,

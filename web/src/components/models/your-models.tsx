@@ -102,11 +102,35 @@ function FilterMenu({ filters, setFilters, labs }: { filters: ModelFilters; setF
   </span>
 }
 
+function DeleteModelDialog({ model, open, onOpenChange, onDelete }: {
+  model: OwnedModel
+  open: boolean
+  onOpenChange: (open: boolean) => void
+  onDelete: () => void
+}) {
+  return <Dialog open={open} onOpenChange={onOpenChange}>
+    <DialogContent showCloseButton={false}>
+      <DialogTitle className="font-heading text-base font-semibold">Delete {model.name}{model.quant.bits > 0 ? ` ${model.quant.bits}-bit` : ""}?</DialogTitle>
+      <p className="text-[13px] text-slate-600 dark:text-slate-400">This removes its {formatStorageSize(model.quant.sizeBytes)} of files from this computer.{model.unsupported === null && " You can download it again later."}</p>
+      <div className="flex justify-end gap-2">
+        <Button variant="ghost" onClick={() => onOpenChange(false)}>Cancel</Button>
+        <Button variant="destructive" onClick={() => { onOpenChange(false); onDelete() }}><TrashIcon />Delete</Button>
+      </div>
+    </DialogContent>
+  </Dialog>
+}
+
 /**
- * A model's ⋯ menu: its chat settings, other quants of it on Hugging Face, and taking this one away: a model found in
- * another app's folder is hidden at once (its files stay), a download is deleted once confirmed.
+ * A model's ⋯ menu: its chat settings, other quants of it on Hugging Face, hiding it from model selection
+ * without deleting its files, and (for models Magnitude downloaded) deleting its files once confirmed.
  */
-function ModelMenu({ model, onChatSettings, onExploreQuants, onRemove }: { model: OwnedModel; onChatSettings?: () => void; onExploreQuants: () => void; onRemove: () => void }) {
+function ModelMenu({ model, onChatSettings, onExploreQuants, onHide, onRemove }: {
+  model: OwnedModel
+  onChatSettings?: () => void
+  onExploreQuants: () => void
+  onHide: () => void
+  onRemove: () => void
+}) {
   const [open, setOpen] = useState(false)
   const [confirming, setConfirming] = useState(false)
   const ref = useDismiss(open, () => setOpen(false))
@@ -116,20 +140,13 @@ function ModelMenu({ model, onChatSettings, onExploreQuants, onRemove }: { model
     {open && <div className="absolute right-0 top-8 z-20 w-48 rounded-lg border border-slate-200 bg-white p-1 text-[13px] text-slate-800 shadow-lg dark:border-slate-750 dark:bg-slate-850 dark:text-slate-200">
       {onChatSettings && <button type="button" onClick={() => { setOpen(false); onChatSettings() }} className={item}><ChatCircleIcon className="size-3.5" />Chat settings</button>}
       <button type="button" onClick={() => { setOpen(false); onExploreQuants() }} className={item}><MagnifyingGlassIcon className="size-3.5" />Explore other quants</button>
-      {model.found
-        ? <button type="button" onClick={() => { setOpen(false); onRemove() }} className={item}><EyeSlashIcon className="size-3.5" />Hide</button>
-        : <button type="button" onClick={() => { setOpen(false); setConfirming(true) }} className={cn(item, "text-red-600 dark:text-red-400")}><TrashIcon className="size-3.5" />Delete…</button>}
+      <button type="button" onClick={() => { setOpen(false); onHide() }} className={item}><EyeSlashIcon className="size-3.5" />Hide model</button>
+      {!model.found && <>
+        <div className="my-1 border-t border-slate-200 dark:border-slate-750" />
+        <button type="button" onClick={() => { setOpen(false); setConfirming(true) }} className={cn(item, "text-red-600 dark:text-red-400")}><TrashIcon className="size-3.5" />Delete…</button>
+      </>}
     </div>}
-    <Dialog open={confirming} onOpenChange={setConfirming}>
-      <DialogContent showCloseButton={false}>
-        <DialogTitle className="font-heading text-base font-semibold">Delete {model.name}{model.quant.bits > 0 ? ` ${model.quant.bits}-bit` : ""}?</DialogTitle>
-        <p className="text-[13px] text-slate-600 dark:text-slate-400">This removes its {formatStorageSize(model.quant.sizeBytes)} of files from this computer.{model.unsupported === null && " You can download it again later."}</p>
-        <div className="flex justify-end gap-2">
-          <Button variant="ghost" onClick={() => setConfirming(false)}>Cancel</Button>
-          <Button variant="destructive" onClick={() => { setConfirming(false); onRemove() }}><TrashIcon />Delete</Button>
-        </div>
-      </DialogContent>
-    </Dialog>
+    {!model.found && <DeleteModelDialog model={model} open={confirming} onOpenChange={setConfirming} onDelete={onRemove} />}
   </span>
 }
 
@@ -230,19 +247,56 @@ export function Unrunnable({ files, title = "Doesn’t run in Magnitude yet" }: 
   </div>
 }
 
-export function Hidden({ models, onUnhide }: { models: readonly OwnedModel[]; onUnhide: (model: OwnedModel) => void }) {
-  const [open, setOpen] = useState(false)
+function HiddenRow({ model, onUnhide, onDelete }: {
+  model: OwnedModel
+  onUnhide: (model: OwnedModel) => void
+  onDelete?: (model: OwnedModel) => void
+}) {
+  const [confirming, setConfirming] = useState(false)
+  return <div className="flex items-center gap-4 px-4 py-2.5">
+    <LabMark lab={model.lab} className="size-7 opacity-60" />
+    <span className="min-w-0 flex-1">
+      <span className="flex items-center gap-2">
+        <span className="truncate text-[13px] font-medium text-slate-600 dark:text-slate-400">{model.name}</span>
+        <span className="shrink-0 rounded bg-slate-100 px-1.5 py-0.5 text-[11px] font-medium text-slate-500 dark:bg-slate-800 dark:text-slate-400">Hidden</span>
+      </span>
+      <span className="block truncate text-xs text-slate-500">
+        {model.quant.bits > 0 && <>{model.quant.bits}-bit · </>}
+        {model.quant.publisher ? `${model.quant.publisher} ` : ""}{model.quant.name}
+        {model.found && model.location && <> · {model.location}</>}
+      </span>
+    </span>
+    {model.quant.sizeBytes > 0 && (
+      <span className="shrink-0 text-right text-[13px] tabular-nums text-slate-500">{formatStorageSize(model.quant.sizeBytes)}</span>
+    )}
+    <span className="flex shrink-0 items-center gap-1.5">
+      <Button size="sm" variant="outline" onClick={() => onUnhide(model)}><EyeIcon />Show</Button>
+      {!model.found && onDelete && (
+        <Button size="icon-sm" variant="ghost" aria-label={`Delete ${model.name}`} title="Delete…" className="text-slate-400 hover:text-red-600 dark:hover:text-red-400" onClick={() => setConfirming(true)}>
+          <TrashIcon className="size-3.5" />
+        </Button>
+      )}
+    </span>
+    {!model.found && onDelete && (
+      <DeleteModelDialog model={model} open={confirming} onOpenChange={setConfirming} onDelete={() => onDelete(model)} />
+    )}
+  </div>
+}
+
+export function Hidden({ models, onUnhide, onDelete, defaultOpen = false }: {
+  models: readonly OwnedModel[]
+  onUnhide: (model: OwnedModel) => void
+  onDelete?: (model: OwnedModel) => void
+  defaultOpen?: boolean
+}) {
+  const [open, setOpen] = useState(defaultOpen)
   if (models.length === 0) return null
   return <div className="mt-3">
-    <button type="button" onClick={() => setOpen(value => !value)} className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-500 hover:text-slate-800 dark:hover:text-slate-200">
+    <button type="button" aria-expanded={open} onClick={() => setOpen(value => !value)} className="inline-flex cursor-pointer items-center gap-1.5 text-xs font-medium text-slate-500 hover:text-slate-800 dark:hover:text-slate-200">
       {open ? <CaretDownIcon className="size-3" /> : <CaretRightIcon className="size-3" />}Hidden ({models.length})
     </button>
     {open && <div className="mt-2 divide-y divide-slate-200 overflow-hidden rounded-xl border border-slate-200 bg-white dark:divide-slate-750 dark:border-slate-750 dark:bg-slate-850">
-      {models.map(model => <div key={model.modelId} className="flex items-center gap-4 px-4 py-2.5">
-        <LabMark lab={model.lab} className="size-7" />
-        <span className="min-w-0 flex-1"><span className="block truncate text-[13px] font-medium text-slate-600 dark:text-slate-400">{model.name}</span>{model.location && <span className="block truncate text-xs text-slate-500">{model.location}</span>}</span>
-        <Button size="sm" variant="outline" onClick={() => onUnhide(model)}><EyeIcon />Show</Button>
-      </div>)}
+      {models.map(model => <HiddenRow key={model.modelId} model={model} onUnhide={onUnhide} onDelete={onDelete} />)}
     </div>}
   </div>
 }
@@ -276,11 +330,12 @@ export function ExploreKickoutCard({ onExplore }: { onExplore: () => void }) {
  * The user's visible models: one row each, opened in place, with search and filters for this list only. It is shown
  * only while some model is visible, so "No models match." means the search or filters left none.
  */
-export function YourModels({ models, action, onChatSettings, hasChatSettings, onExploreQuants, onRemove, onDrafter, onContext, onQuickContext, onOpenFolders, defaultOpen = null }: {
+export function YourModels({ models, action, onChatSettings, hasChatSettings, onExploreQuants, onHide, onRemove, onDrafter, onContext, onQuickContext, onOpenFolders, defaultOpen = null }: {
   models: readonly OwnedModel[]; action: (model: OwnedModel) => ReactNode; onExploreQuants: (model: OwnedModel) => void
   /** Opens a model's chat settings; offered only where hasChatSettings says chat can use the model. */
   onChatSettings?: (model: OwnedModel) => void
   hasChatSettings?: (model: OwnedModel) => boolean
+  onHide?: (model: OwnedModel) => void
   onRemove: (model: OwnedModel) => void; onDrafter: (model: OwnedModel) => void
   onContext?: (model: OwnedModel) => void
   onQuickContext?: (model: OwnedModel, tokens: number) => void
@@ -326,7 +381,13 @@ export function YourModels({ models, action, onChatSettings, hasChatSettings, on
               <span className="text-right max-lg:hidden">{model.quant.fits && !model.quant.measuring && <Speed quant={model.quant} />}</span>
             </button>
             <span className="flex justify-end">{action(model)}</span>
-            <ModelMenu model={model} onChatSettings={onChatSettings && hasChatSettings?.(model) ? () => onChatSettings(model) : undefined} onExploreQuants={() => onExploreQuants(model)} onRemove={() => onRemove(model)} />
+            <ModelMenu
+              model={model}
+              onChatSettings={onChatSettings && hasChatSettings?.(model) ? () => onChatSettings(model) : undefined}
+              onExploreQuants={() => onExploreQuants(model)}
+              onHide={() => (onHide ?? onRemove)(model)}
+              onRemove={() => onRemove(model)}
+            />
           </div>
           {isOpen && <div className="px-4 pb-5 pl-[60px] pr-16"><Details model={model} onDrafter={() => onDrafter(model)} onContext={onContext ? () => onContext(model) : undefined} onQuickContext={onQuickContext ? (tokens) => onQuickContext(model, tokens) : undefined} /></div>}
         </div>

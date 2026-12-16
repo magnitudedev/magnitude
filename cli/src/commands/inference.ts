@@ -46,6 +46,7 @@ export const registerInferenceCommands = (program: Command): void => {
   models.command("list")
     .description("List the models on this computer with their quant, speed, context, source, and status")
     .option("--all", "Also list models that can't run and hidden models")
+    .option("--hidden", "Also list hidden models")
     .option("--json", JSON_HELP)
     .action((options) => loadRuntime().then(({ execute, listModels }) => execute(listModels(options))))
   models.command("recommend")
@@ -112,13 +113,13 @@ export const registerInferenceCommands = (program: Command): void => {
     .action((modelId, context, options) => loadRuntime().then(({ execute, manageModelContext }) =>
       execute(manageModelContext(modelId, context, options))))
   models.command("hide")
-    .description("Hide a model found on this computer; its files are untouched")
+    .description("Hide a model on this computer from model selection without deleting its files")
     .argument("<model-id>", "Canonical model ID from `magnitude models list`")
     .option("--json", JSON_HELP)
     .action((modelId, options) => loadRuntime().then(({ execute, hideModel }) => execute(hideModel(modelId, options))))
   models.command("unhide")
     .description("Show a hidden model again")
-    .argument("<model-id>", "Canonical model ID from `magnitude models list --all`")
+    .argument("<model-id>", "Canonical model ID from `magnitude models list --hidden` or `--all`")
     .option("--json", JSON_HELP)
     .action((modelId, options) => loadRuntime().then(({ execute, unhideModel }) => execute(unhideModel(modelId, options))))
 

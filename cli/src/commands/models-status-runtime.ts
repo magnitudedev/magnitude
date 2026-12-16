@@ -227,6 +227,7 @@ export interface ModelsListView {
   readonly unsupported: readonly UnsupportedLocalModel[]
   readonly hidden: readonly LocalModel[]
   readonly all: boolean
+  readonly showHidden?: boolean
   readonly preparation: LocalModelPreparation
   readonly warnings: readonly string[]
 }
@@ -252,18 +253,21 @@ export const renderPreparation = ({ assessment }: LocalModelPreparation, models:
   return `Assessment: ${status}`
 }
 
-export const renderModelsList = ({ models, unsupported, hidden, all, preparation, warnings }: ModelsListView): string => {
+export const renderModelsList = ({ models, unsupported, hidden, all, showHidden = false, preparation, warnings }: ModelsListView): string => {
   const visible = modelsForStatus(models)
-  const listed = all ? [...visible, ...hidden] : visible
+  const includeHidden = all || showHidden
+  const listed = includeHidden ? [...visible, ...hidden] : visible
   const isHidden = (model: LocalModel) => hidden.some(({ modelId }) => modelId === model.modelId)
+  const omitUnsupported = !all && unsupported.length > 0
+  const omitHidden = !includeHidden && hidden.length > 0
   const footer = [
     ...(all ? [] : [
       ...catalogComponentHints(visible),
-      ...(unsupported.length > 0
+      ...(omitUnsupported
         ? [`${plural(unsupported.length, "other model")} on this computer can't run in Magnitude.`]
         : []),
-      ...(hidden.length > 0 ? [`${plural(hidden.length, "hidden model")}.`] : []),
-      ...(unsupported.length > 0 || hidden.length > 0 ? ["List them: magnitude models list --all"] : []),
+      ...(omitHidden ? [`${plural(hidden.length, "hidden model")}.`] : []),
+      ...(omitUnsupported || omitHidden ? ["List them: magnitude models list --all"] : []),
     ]),
     ...warnings.map((message) => `Model warning: ${message}`),
     renderPreparation(preparation, [...models, ...hidden]),
@@ -301,7 +305,7 @@ export const renderModelsList = ({ models, unsupported, hidden, all, preparation
     "",
     ...footer,
     ...unsupportedSection,
-    ...(all && hidden.length > 0 ? ["", "Unhide a model: magnitude models unhide <model-id>"] : []),
+    ...(includeHidden && hidden.length > 0 ? ["", "Unhide a model: magnitude models unhide <model-id>"] : []),
   ].join("\n"))
 }
 
@@ -615,7 +619,11 @@ export const modelsListResultJson: JsonDocument<ModelsListResult> = {
     : Schema.encode(ModelsListJsonSchema)({ initializing: true, preparation: Option.none(), models: [], unsupported: [], hidden: [], warnings: [] }),
 }
 
-export const readModelsList = (client: CliModelsClient, all: boolean): Effect.Effect<ModelsListResult, unknown> =>
+export const readModelsList = (
+  client: CliModelsClient,
+  all: boolean,
+  showHidden = false,
+): Effect.Effect<ModelsListResult, unknown> =>
   readCatalog(client).pipe(Effect.map((catalog): ModelsListResult => catalog._tag === "Initializing"
     ? { _tag: "Initializing" }
     : {
@@ -625,6 +633,7 @@ export const readModelsList = (client: CliModelsClient, all: boolean): Effect.Ef
           unsupported: catalog.unsupportedLocalModels,
           hidden: catalog.hiddenLocalModels,
           all,
+          showHidden,
           preparation: catalog.localModelPreparation,
           warnings: [...new Set(catalog.failures.map(({ message }) => message.trim()).filter(Boolean))],
         },
@@ -634,8 +643,8 @@ export const renderModelsListResult = (result: ModelsListResult): string => resu
   ? renderModelsList(result.view)
   : "Local models are initializing.\n"
 
-export const listModels = (options: JsonOption & { readonly all?: boolean } = {}) => commandEffect({
-  effect: withClient((client) => readModelsList(client, options.all === true)),
+export const listModels = (options: JsonOption & { readonly all?: boolean; readonly hidden?: boolean } = {}) => commandEffect({
+  effect: withClient((client) => readModelsList(client, options.all === true, options.hidden === true)),
   render: renderModelsListResult,
   json: asJson(options, modelsListResultJson),
 })

@@ -113,12 +113,6 @@ const baseRelation: Record<Native.HuggingFaceBaseRelation, HuggingFaceBaseRelati
   unknown: "Unknown",
 }
 
-const managedHideRefusal = (modelId: ModelId) => new LocalModelMutationFailed({
-  code: "managed_model_not_hideable",
-  message: `${modelId} was added to Magnitude, so it can't be hidden. Remove it with \`magnitude models rm ${modelId}\` instead.`,
-  retryable: false,
-})
-
 export interface DrafterChoices {
   readonly candidates: readonly DrafterCandidate[]
   readonly entered: Option.Option<DrafterCandidate>
@@ -847,6 +841,7 @@ export const makeCustomModelCommandsLive = (
         onNone: () => current.added,
         onSome: (id) => withoutKey(current.added, id),
       }),
+      hidden: current.hidden.filter((hidden) => !sameModelId(hidden, modelId)),
     }] as const))
     yield* settle
     yield* pruneDrafters
@@ -1067,10 +1062,6 @@ export const makeCustomModelCommandsLive = (
     hide: (requested) => Effect.gen(function* () {
       const row = yield* rowFor(requested)
       const modelId = Option.match(row, { onNone: () => requested, onSome: (r) => r.modelId })
-      const config = yield* customModels.get
-      if (Option.isSome(addedModel(config, modelId)) || Option.exists(row, (r) => Option.exists(r.origin, (o) => o._tag === "Added"))) {
-        return yield* managedHideRefusal(modelId)
-      }
       if (Option.isNone(row) || Option.isNone(row.value.origin)) return yield* notFound(modelId)
       yield* customModels.modify((current) => Effect.succeed([undefined, isHidden(current, modelId)
         ? current

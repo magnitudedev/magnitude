@@ -1197,7 +1197,7 @@ describe("removal by origin", () => {
     expect(config.hidden).toEqual([])
   })
 
-  it("removes files and refuses hide for a retired model surfaced with Added origin outside config.added", async () => {
+  it("hides and then removes files (clearing hidden) for a retired model surfaced with Added origin outside config.added", async () => {
     const retiredId = ModelIdSchema.make("hf:openbmb/MiniCPM5-1B-GGUF/MiniCPM5-1B-Q4_K_M.gguf")
     const { run, recorded } = harness({
       config: customModelsConfig({ added: {} }),
@@ -1213,11 +1213,12 @@ describe("removal by origin", () => {
       })],
     })
     const result = await run((commands, models) => Effect.gen(function* () {
-      const hideRefusal = yield* commands.hide(retiredId).pipe(Effect.flip)
+      yield* commands.hide(retiredId)
+      const hiddenBeforeRemove = (yield* models.get).hidden
       yield* commands.remove(retiredId)
-      return { hideRefusal, config: yield* models.get }
+      return { hiddenBeforeRemove, config: yield* models.get }
     }))
-    expect(result.hideRefusal).toMatchObject({ code: "managed_model_not_hideable" })
+    expect(result.hiddenBeforeRemove).toEqual([retiredId])
     expect(recorded.removedFiles).toEqual([retiredId])
     expect(result.config.hidden).toEqual([])
   })
@@ -1239,19 +1240,30 @@ describe("removal by origin", () => {
     expect(refused).toMatchObject({ message: "Magnitude is still loading or stopping a model.", retryable: true })
   })
 
-  it("refuses to hide a model added from Hugging Face, and hides a found one", async () => {
-    const { run } = harness()
-    const result = await run((commands, models) => Effect.gen(function* () {
-      const added = yield* commands.hide(addedId).pipe(Effect.flip)
-      yield* commands.hide(foundId)
-      yield* commands.hide(foundId)
-      return { added, hidden: (yield* models.get).hidden }
-    }))
-    expect(result.added).toMatchObject({
-      code: "managed_model_not_hideable",
-      message: `${addedId} was added to Magnitude, so it can't be hidden. Remove it with \`magnitude models rm ${addedId}\` instead.`,
+  it("hides both a model downloaded from Hugging Face and a found one without deleting files", async () => {
+    const { run, recorded } = harness({
+      customModels: [
+        nativeCustomModel({
+          modelId: addedId,
+          origin: { _tag: "Added", repository: "owner/model-GGUF", commit: "c0ffee" },
+          files: [{ path: "/store/model-Q4_K_M.gguf", sizeBytes: 1_000 }],
+        }),
+        nativeCustomModel({ modelId: foundId }),
+      ],
     })
-    expect(result.hidden).toEqual([foundId])
+    const result = await run((commands, models) => Effect.gen(function* () {
+      yield* commands.hide(addedId)
+      yield* commands.hide(addedId)
+      yield* commands.hide(foundId)
+      yield* commands.hide(foundId)
+      const hidden = (yield* models.get).hidden
+      yield* commands.unhide(addedId)
+      return { hidden, afterUnhide: (yield* models.get).hidden, added: (yield* models.get).added }
+    }))
+    expect(result.hidden).toEqual([addedId, foundId])
+    expect(result.afterUnhide).toEqual([foundId])
+    expect(result.added[addedId]).toBeDefined()
+    expect(recorded.removedFiles).toEqual([])
   })
 
   it("unhides a hidden model", async () => {
@@ -1687,7 +1699,7 @@ describe("Explore models found elsewhere", () => {
   const owned = HuggingFaceFormModelIdSchema.make("hf:unsloth/Qwen3.6-27B-GGUF/Qwen3.6-27B-UD-Q4_K_XL.gguf")
   const cachePath = "/nonexistent-home/.cache/huggingface/hub/models--o--r/snapshots/c/m.gguf"
 
-  it("hides an Explore model found externally by its canonical ID, refuses one Magnitude owns, and unhides by alias", async () => {
+  it("hides both externally found and Magnitude-downloaded Explore models, and unhides by canonical ID or alias", async () => {
     const alias = "qwen3.6-35b-a3b:gguf:q4"
     const { run } = harness({
       exploreRows: [
@@ -1697,18 +1709,18 @@ describe("Explore models found elsewhere", () => {
     })
     const result = await run((commands, models) => Effect.gen(function* () {
       yield* commands.hide(external)
-      const refused = yield* commands.hide(owned).pipe(Effect.flip)
+      yield* commands.hide(owned)
       const hidden = (yield* models.get).hidden
       yield* commands.unhide(external)
+      yield* commands.unhide(owned)
       const afterUnhide = (yield* models.get).hidden
       yield* commands.hide(external)
       yield* commands.unhide(alias as ModelId)
-      return { refused, hidden, afterUnhide, afterAliasUnhide: (yield* models.get).hidden }
+      return { hidden, afterUnhide, afterAliasUnhide: (yield* models.get).hidden }
     }))
-    expect(result.hidden).toEqual([external])
-    expect(result.afterAliasUnhide).toEqual([])
-    expect(result.refused).toMatchObject({ code: "managed_model_not_hideable" })
+    expect(result.hidden).toEqual([external, owned])
     expect(result.afterUnhide).toEqual([])
+    expect(result.afterAliasUnhide).toEqual([])
   })
 
   it("hides an already hidden found Explore model again without change, and unhides it", async () => {
