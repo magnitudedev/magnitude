@@ -1,14 +1,14 @@
 import { describe, expect, it } from "vitest"
-import { titleOf } from "./session-record"
+import { titleOf } from "./record"
 
-describe("chat titles", () => {
+describe("session titles", () => {
   it("keep a short message whole, with its whitespace collapsed", () => {
     expect(titleOf("  Rename the\n\nphotos  ")).toBe("Rename the photos")
   })
 
   it("cut a long message at a word and mark the cut", () => {
-    const title = titleOf("Summarize the attached notes from the Q4 planning meeting and list every attendee with their role please.")
-    expect(title).toBe("Summarize the attached notes from the Q4 planning meeting and list every…")
+    const title = titleOf("Use the read tool on /Users/trg/MagnitudeAgentTest/Q4 planning.pdf and list the attendees please.")
+    expect(title).toBe("Use the read tool on /Users/trg/MagnitudeAgentTest/Q4 planning.pdf and list…")
     expect([...title].length).toBeLessThanOrEqual(80)
   })
 

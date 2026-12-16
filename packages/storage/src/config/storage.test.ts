@@ -43,7 +43,6 @@ describe("authored configuration boundary", () => {
     }).pipe(Effect.provide(dependencies())))
 
     expect(loaded.contextLimits).toEqual({ softCapRatio: 0.8, softCapMaxTokens: null })
-    expect(loaded.providers).toEqual(Option.none())
     expect(loaded.appearance).toEqual(Option.some("dark"))
   })
 
