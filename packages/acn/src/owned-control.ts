@@ -46,10 +46,16 @@ const openOwnerChannel = process.platform === "win32" ? Effect.gen(function* () 
   client => Effect.sync(() => client.destroy()))
 }) : Effect.acquireRelease(Effect.try({
     // Bun cannot wrap an inherited descriptor with net.Socket; its fs streams support it.
-    try: () => Duplex.from({
-      readable: createReadStream("", { fd: 3, autoClose: false }),
-      writable: createWriteStream("", { fd: 3, autoClose: false }),
-    }),
+    // Attach a baseline error listener so destroying the Duplex during teardown never turns
+    // Bun's internal duplexify `AbortError` (or EPIPE after peer close) into an uncaught exception.
+    try: () => {
+      const socket = Duplex.from({
+        readable: createReadStream("", { fd: 3, autoClose: false }),
+        writable: createWriteStream("", { fd: 3, autoClose: false }),
+      })
+      socket.on("error", () => {})
+      return socket
+    },
     catch: error => new AcnOwnerUnavailable({ message: `Missing inherited desktop control channel: ${String(error)}` }),
     // Destroying Bun's fs streams closes the descriptor despite `autoClose: false`.
   }), socket => Effect.sync(() => socket.destroy()))
