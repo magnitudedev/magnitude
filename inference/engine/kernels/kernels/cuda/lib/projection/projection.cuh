@@ -2480,14 +2480,28 @@ template <class W, bool S8> __host__ __device__ constexpr int coefficient_words(
     return W::BIAS || staged_multiplier<W, S8>() ? 2 : 1;
 }
 
+template <class W, bool DENSE = W::DENSE> struct IsDense16 {
+    static constexpr bool value = false;
+};
+template <class W> struct IsDense16<W, true> {
+    static constexpr bool value = W::WORDS == 1;
+};
+template <class W0, class W1, bool D0 = IsDense16<W0>::value, bool D1 = IsDense16<W1>::value>
+struct SameDense16 {
+    static constexpr bool value = false;
+};
+template <class W0, class W1> struct SameDense16<W0, W1, true, true> {
+    static constexpr bool value = Same<typename W0::Elem, typename W1::Elem>::value;
+};
+
 // Two 16-bit dense weight matrices packed vertically into one contiguous row
 // space `[0..w0.rows)` followed by `[w0.rows..w0.rows + w1.rows)`, so a small
 // trailing segment (e.g. `stream_mix_down` `inject` of 4 rows) shares the
 // previous segment's partial 128-row tile instead of launching a nearly empty
 // block column.
 template <class W0, class W1> struct ConcatDense16 {
-    static_assert(Same<typename W0::Elem, typename W1::Elem>::value,
-                  "ConcatDense16 requires matching 16-bit weight element types");
+    static_assert(SameDense16<W0, W1>::value,
+                  "ConcatDense16 requires matching 16-bit dense weight types");
     static constexpr bool DENSE = true;
     static constexpr int WORDS = 1;
     static constexpr int GROUPS = 0;
@@ -2511,20 +2525,6 @@ template <class W> struct IsConcatDense16 {
 };
 template <class W0, class W1> struct IsConcatDense16<ConcatDense16<W0, W1>> {
     static constexpr bool value = true;
-};
-
-template <class W, bool DENSE = W::DENSE> struct IsDense16 {
-    static constexpr bool value = false;
-};
-template <class W> struct IsDense16<W, true> {
-    static constexpr bool value = W::WORDS == 1;
-};
-template <class W0, class W1, bool D0 = IsDense16<W0>::value, bool D1 = IsDense16<W1>::value>
-struct SameDense16 {
-    static constexpr bool value = false;
-};
-template <class W0, class W1> struct SameDense16<W0, W1, true, true> {
-    static constexpr bool value = Same<typename W0::Elem, typename W1::Elem>::value;
 };
 
 template <int BM_, int WM_, int WN_, int STAGES_, bool ORDERED_ = false, int ROTATE_ = 1, int SPAN_ = 1,

@@ -246,13 +246,15 @@ struct MixPackedEpi {
 // splitting K across `gridDim.z` when the grid under-fills the device.
 // When both weights are 16-bit dense, `down` and `inject` are packed into one
 // contiguous column space so `inject` shares `down`'s partial trailing tile.
-template <class Shape, class Operands>
+template <class Shape, class Operands, class Seg>
 __device__ __forceinline__ void mix_gemm(const projection::u8 *staged, float *partials, unsigned M,
-                                         const Segments &segments) {
+                                         const Seg &segments) {
     extern __shared__ uint4 dynamic_shared[];
-    if constexpr (projection::SameDense16<packets::W0, packets::W1>::value) {
+    using W0 = typename projection::op::TypeAt<0, typename Seg::Weights>::type;
+    using W1 = typename projection::op::TypeAt<1, typename Seg::Weights>::type;
+    if constexpr (projection::SameDense16<W0, W1>::value) {
         seismic_dependency_start();
-        using PackedW = projection::ConcatDense16<packets::W0, packets::W1>;
+        using PackedW = projection::ConcatDense16<W0, W1>;
         using ActiveShape = projection::GemmActiveShape<Shape, PackedW, projection::NoWeight, false, Operands>;
         const projection::u64 total_cols = segments.rows[0] + segments.rows[1];
         const projection::u64 column = projection::gemm_column<ActiveShape>();

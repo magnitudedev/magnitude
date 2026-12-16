@@ -833,12 +833,14 @@ __device__ __forceinline__ void block_packed_codes(const Pro &pro, const float *
 // `ULEA` missing `ULEA.HI.X`.
 __device__ __forceinline__ u8 *advance_row_bytes(u8 *base, u64 bytes) {
     const u64 addr = reinterpret_cast<u64>(base);
-    u32 lo, hi;
     u64 sum;
-    asm("add.cc.u32 %1, %3, %5;\n\t"
-        "addc.u32 %2, %4, %6;\n\t"
-        "mov.b64 %0, {%1, %2};"
-        : "=l"(sum), "=&r"(lo), "=&r"(hi)
+    asm("{\n\t"
+        ".reg .u32 lo, hi;\n\t"
+        "add.cc.u32 lo, %1, %3;\n\t"
+        "addc.u32 hi, %2, %4;\n\t"
+        "mov.b64 %0, {lo, hi};\n\t"
+        "}"
+        : "=l"(sum)
         : "r"((u32)addr), "r"((u32)(addr >> 32)),
           "r"((u32)bytes), "r"((u32)(bytes >> 32)));
     return reinterpret_cast<u8 *>(sum);
