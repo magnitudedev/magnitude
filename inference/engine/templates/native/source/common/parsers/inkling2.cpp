@@ -30,9 +30,11 @@ common_chat_params common_chat_params_init_inkling2(const common_chat_template &
     const std::string END_SAMPLING = "<|content_model_end_sampling|>";
 
     auto has_tools           = inputs.tools.is_array() && !inputs.tools.empty();
-    auto has_response_format = inputs.json_schema.is_object() && !inputs.json_schema.empty();
+    auto has_response_format = has_json_schema(inputs);
+    auto has_tool_calls      = has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE;
+    auto require_tools       = has_tool_calls && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED;
     auto extract_reasoning   = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
-    auto include_grammar     = has_response_format || (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE);
+    auto include_grammar     = has_response_format || has_tool_calls;
 
     // Ensure historical tool call arguments are parsed JSON objects (the
     // template rejects strings), then let the shared image-marker renderer
@@ -123,18 +125,22 @@ common_chat_params common_chat_params_init_inkling2(const common_chat_template &
 
             auto unclosed_thinking = p.literal(MODEL_ROLE + THINKING) + reasoning_text + p.end();
 
+            auto response_text = p.eps();
             if (has_response_format) {
-                auto response_text = p.rule("response-format",
+                response_text = p.rule("response-format",
                     p.literal(MODEL_ROLE + TEXT) +
                     p.content(p.schema(p.json(), "response-format-schema", inputs.json_schema)) +
                     p.literal(END_MSG));
+            }
+
+            if (has_response_format && !has_tool_calls) {
                 return p.zero_or_more(thinking) + response_text + end_turn;
             }
 
             auto final_msg = p.rule("final",
                 p.literal(MODEL_ROLE + TEXT) + p.content(p.until(END_MSG)));
 
-            if (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE) {
+            if (has_tool_calls) {
                 auto tool_choice = p.choice();
                 foreach_function(inputs.tools, [&](const json & tool) {
                     const auto &      function  = tool.at("function");
@@ -158,8 +164,12 @@ common_chat_params common_chat_params_init_inkling2(const common_chat_template &
                 auto max_calls  = inputs.parallel_tool_calls ? -1 : 1;
                 auto tool_calls = p.trigger_rule("tool-call", p.repeat(tool_choice, 1, max_calls));
 
-                if (inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED) {
+                if (require_tools) {
                     return p.zero_or_more(thinking) + tool_calls + end_turn;
+                }
+
+                if (has_response_format) {
+                    return p.zero_or_more(thinking) + (tool_calls | response_text) + end_turn;
                 }
 
                 auto text_and_opt_calls = final_msg + p.optional(p.literal(END_MSG) + p.optional(tool_calls)) + end_turn;

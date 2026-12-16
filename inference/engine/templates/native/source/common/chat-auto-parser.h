@@ -242,6 +242,14 @@ struct parser_build_context {
     std::vector<unopened_text_rule> * unopened_rules       = nullptr;
     bool                              extracting_reasoning = false;
     bool                              reasoning_opened     = false;
+    // Omit trailing optspace on the closing reasoning delimiter when the caller
+    // places a single `p.space()` right after reasoning (e.g. response_format or
+    // required tool calls), preventing adjacent whitespace ambiguity in GBNF.
+    bool                              trim_reasoning_end   = false;
+    // When set on a tool turn (`tool_choice == AUTO` + `json_schema`), the turn
+    // ends with either >= 1 tool calls or this structured JSON response (with no
+    // free-text preamble and no unclosed reasoning).
+    std::optional<common_peg_parser>  response_format;
     const analyze_reasoning *         reasoning            = nullptr;
     const analyze_content *           content              = nullptr;
 

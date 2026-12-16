@@ -11,9 +11,12 @@ common_chat_params common_chat_params_init_muse_glimmer(const common_chat_templa
                                                                const autoparser::generation_params & inputs) {
     common_chat_params data;
 
-    auto has_tools = inputs.tools.is_array() && !inputs.tools.empty();
-    // Constrained grammar whenever tools are offered.
-    auto include_grammar = has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE;
+    auto has_tools           = inputs.tools.is_array() && !inputs.tools.empty();
+    auto has_response_format = has_json_schema(inputs);
+    auto has_tool_calls      = has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE;
+    auto require_tools       = has_tool_calls && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED;
+    // Constrained grammar whenever tools or JSON output are active.
+    auto include_grammar     = has_response_format || has_tool_calls;
 
     // The template has no reasoning switch. Its two controls are the reasoning
     // strength written into the system message and the recipient the model
@@ -59,7 +62,7 @@ common_chat_params common_chat_params_init_muse_glimmer(const common_chat_templa
         }
 
         data.prompt += data.generation_prompt;
-    } else if (reasoning_disabled && !include_grammar) {
+    } else if (reasoning_disabled && !has_tool_calls) {
         const std::string recipient = " to=user<|message|>";
         data.generation_prompt += recipient;
         data.prompt            += recipient;
@@ -83,7 +86,18 @@ common_chat_params common_chat_params_init_muse_glimmer(const common_chat_templa
         auto final_msg  = p.rule("final", recipient + p.literal("<|message|>") +
                                               p.content(p.until_one_of({ "<|eot|>", "<|eom|>" })));
 
-        if (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE) {
+        auto response_format = p.eps();
+        if (has_response_format) {
+            response_format = p.rule("response-format",
+                recipient + p.literal("<|message|>") +
+                p.content(p.schema(p.json(), "response-format-schema", inputs.json_schema)));
+        }
+
+        if (has_response_format && !has_tool_calls) {
+            return p.zero_or_more(start + analysis) + start + response_format + p.end();
+        }
+
+        if (has_tool_calls) {
             auto string_value = p.ac(
                 p.tool_arg_string_value(p.until("</atem:parameter>")) + p.tool_arg_close(p.literal("</atem:parameter>")),
                 "</atem:parameter>");
@@ -115,12 +129,21 @@ common_chat_params common_chat_params_init_muse_glimmer(const common_chat_templa
                     args = p.zero_or_more(p.choice(arg_rules) + p.space());
                 }
 
+                // The template addresses each tool call to `to=<name>` (distinct from
+                // `to=self` analysis and `to=user` answers). Keep permissive `until`
+                // in PEG parsing while spelling the exact recipient in GBNF so tool
+                // calls never overlap `to=self` or `to=user` in the grammar.
+                // Each argument owns the whitespace after it, so none precedes the
+                // close: adjacent optional spaces would read the same text many ways.
+                auto recipient_open = p.gbnf(
+                    p.literal(" to=") + p.until("<|message|>"),
+                    json(" to=" + name).dump());
                 auto tool_parser = p.tool(
-                    p.tool_open(p.literal(" to=") + p.until("<|message|>") +
+                    p.tool_open(recipient_open +
                                 p.literal("<|message|><atem:function_calls>") + p.space() +
-                                p.literal("<atem:invoke name=\"") + p.tool_name(p.literal(name)) + p.literal("\">") + p.space())
-                    << p.tool_args(args)
-                    << p.tool_close(p.literal("</atem:invoke>") + p.space() + p.literal("</atem:function_calls>")));
+                                p.literal("<atem:invoke name=\"") + p.tool_name(p.literal(name)) + p.literal("\">") + p.space()) +
+                    p.tool_args(args) +
+                    p.tool_close(p.literal("</atem:invoke>") + p.space() + p.literal("</atem:function_calls>")));
 
                 tool_choice |= p.rule("tool-" + name, tool_parser);
             });
@@ -130,8 +153,11 @@ common_chat_params common_chat_params_init_muse_glimmer(const common_chat_templa
                 : p.trigger_rule("tool-call", tool_choice);
 
 
-            if (inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED) {
+            if (require_tools) {
                 return p.zero_or_more(start + analysis) + start + tool_calls;
+            }
+            if (has_response_format) {
+                return p.zero_or_more(start + analysis) + start + (tool_calls | response_format) + p.end();
             }
             auto trailing_calls = p.optional(p.literal("<|eom|>") + start + tool_calls);
             // An analysis that never closes ends with the output; as the last

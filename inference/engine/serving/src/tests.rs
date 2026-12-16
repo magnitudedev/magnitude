@@ -3990,6 +3990,12 @@ mod issue_520_qwen_vision_http {
     }
 
     fn synthetic_qwen35_vision_host() -> Arc<HostArtifacts> {
+        synthetic_qwen35_host_with_template(
+            "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}",
+        )
+    }
+
+    fn synthetic_qwen35_host_with_template(template: &str) -> Arc<HostArtifacts> {
         let mut alphabet: Vec<u8> = (33..=126).chain(161..=172).chain(174..=255).collect();
         let mut codes: Vec<u32> = alphabet.iter().map(|&b| u32::from(b)).collect();
         let mut next = 256;
@@ -4016,7 +4022,6 @@ mod issue_520_qwen_vision_http {
         }
         let vocab = pieces.len() as u64;
         let token_types: Vec<u64> = (0..vocab).map(|i| if i >= 256 { 3 } else { 1 }).collect();
-        let template = "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}";
         let target_meta = vec![
             ("general.architecture", GgufVal::Str("qwen35".into())),
             ("qwen35.block_count", GgufVal::U64(2)),
@@ -4343,5 +4348,156 @@ mod issue_520_qwen_vision_http {
             !prompt.contains("MAGNITUDE_MEDIA"),
             "internal sentinel leaked into apply_template prompt: {prompt}"
         );
+    }
+
+    #[tokio::test]
+    async fn issue_644_tools_and_response_format_work_across_chat_completions_and_responses() {
+        let host = synthetic_qwen35_host_with_template(include_str!(
+            "../../templates/tests/assets/Qwen3.5-4B.jinja"
+        ));
+        let app = || {
+            router(Serving::new(Arc::new(HostBackedSource {
+                model: "qwen35-vl",
+                host: Arc::clone(&host),
+            })))
+        };
+
+        let chat_tools = json!([{
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "description": "Get weather for a city",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"city": {"type": "string"}},
+                    "required": ["city"]
+                }
+            }
+        }]);
+        let json_schema_format = json!({
+            "type": "json_schema",
+            "json_schema": {
+                "name": "weather_report",
+                "strict": true,
+                "schema": {
+                    "type": "object",
+                    "properties": {"summary": {"type": "string"}},
+                    "required": ["summary"],
+                    "additionalProperties": false
+                }
+            }
+        });
+        let json_object_format = json!({ "type": "json_object" });
+
+        // 1. /v1/chat/completions with tools + json_schema across auto / required / none.
+        for tool_choice in ["auto", "required", "none"] {
+            let reply = send(
+                app(),
+                "/v1/chat/completions",
+                &[],
+                json!({
+                    "model": "qwen35-vl",
+                    "messages": [{"role": "user", "content": "Weather in Paris?"}],
+                    "tools": chat_tools,
+                    "tool_choice": tool_choice,
+                    "response_format": json_schema_format,
+                    "max_tokens": 32
+                }),
+            )
+            .await;
+            assert_eq!(
+                reply.status,
+                StatusCode::OK,
+                "chat/completions tools + json_schema (tool_choice={tool_choice}) failed: {}",
+                reply.body
+            );
+        }
+
+        // 2. /v1/chat/completions with tools + json_object.
+        let reply = send(
+            app(),
+            "/v1/chat/completions",
+            &[],
+            json!({
+                "model": "qwen35-vl",
+                "messages": [{"role": "user", "content": "Weather in Paris?"}],
+                "tools": chat_tools,
+                "response_format": json_object_format,
+                "max_tokens": 32
+            }),
+        )
+        .await;
+        assert_eq!(
+            reply.status,
+            StatusCode::OK,
+            "chat/completions tools + json_object failed: {}",
+            reply.body
+        );
+
+        // 3. /v1/chat/completions with tools + raw GBNF grammar remains rejected.
+        let reply = send(
+            app(),
+            "/v1/chat/completions",
+            &[],
+            json!({
+                "model": "qwen35-vl",
+                "messages": [{"role": "user", "content": "Weather in Paris?"}],
+                "tools": chat_tools,
+                "response_format": { "type": "grammar", "grammar": "root ::= \"yes\"" },
+                "max_tokens": 32
+            }),
+        )
+        .await;
+        assert_eq!(
+            reply.status,
+            StatusCode::BAD_REQUEST,
+            "chat/completions tools + raw grammar must be rejected: {}",
+            reply.body
+        );
+
+        // 4. /v1/responses with tools + text.format = json_schema and json_object.
+        let responses_tools = json!([{
+            "type": "function",
+            "name": "get_weather",
+            "description": "Get weather for a city",
+            "parameters": {
+                "type": "object",
+                "properties": {"city": {"type": "string"}},
+                "required": ["city"]
+            }
+        }]);
+        for text_format in [
+            json!({
+                "type": "json_schema",
+                "name": "weather_report",
+                "strict": true,
+                "schema": {
+                    "type": "object",
+                    "properties": {"summary": {"type": "string"}},
+                    "required": ["summary"],
+                    "additionalProperties": false
+                }
+            }),
+            json!({ "type": "json_object" }),
+        ] {
+            let reply = send(
+                app(),
+                "/v1/responses",
+                &[],
+                json!({
+                    "model": "qwen35-vl",
+                    "input": "Weather in Paris?",
+                    "tools": responses_tools,
+                    "text": { "format": text_format }
+                }),
+            )
+            .await;
+            assert_eq!(
+                reply.status,
+                StatusCode::OK,
+                "/v1/responses tools + {text_format} failed: {}",
+                reply.body
+            );
+        }
     }
 }

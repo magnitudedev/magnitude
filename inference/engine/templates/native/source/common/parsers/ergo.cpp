@@ -49,9 +49,11 @@ common_chat_params common_chat_params_init_ergo(const common_chat_template &    
     };
 
     auto has_tools           = inputs.tools.is_array() && !inputs.tools.empty();
-    auto has_response_format = inputs.json_schema.is_object() && !inputs.json_schema.empty();
+    auto has_response_format = has_json_schema(inputs);
+    auto has_tool_calls      = has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE;
+    auto require_tools       = has_tool_calls && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED;
     auto extract_reasoning   = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
-    auto include_grammar     = has_response_format || (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE);
+    auto include_grammar     = has_response_format || has_tool_calls;
 
     if (inputs.has_continuation()) {
         const auto & msg = inputs.continue_msg;
@@ -95,15 +97,18 @@ common_chat_params common_chat_params_init_ergo(const common_chat_template &    
                 return generation_prompt + thinking + body + end_turn;
             };
 
+            auto response_json = p.eps();
             if (has_response_format) {
-                auto response = p.rule("response-format",
-                    p.space() +
+                response_json = p.rule("response-format",
                     p.content(p.schema(p.json(), "response-format-schema", inputs.json_schema)) +
                     p.space());
-                return wrap_with_reasoning(response, /* allow_unclosed = */ false);
             }
 
-            if (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE) {
+            if (has_response_format && !has_tool_calls) {
+                return wrap_with_reasoning(p.space() + response_json, /* allow_unclosed = */ false);
+            }
+
+            if (has_tool_calls) {
                 auto tool_choice = p.choice();
                 foreach_function(inputs.tools, [&](const json & tool) {
                     const auto &      function = tool.at("function");
@@ -124,8 +129,14 @@ common_chat_params common_chat_params_init_ergo(const common_chat_template &    
                     tool_choice |= p.rule("tool-" + name, tool_parser);
                 });
 
-                const int min_calls = inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED ? 1 : 0;
                 const int max_calls = inputs.parallel_tool_calls ? -1 : 1;
+                if (has_response_format && !require_tools) {
+                    auto required_calls = p.trigger_rule("tool-call",
+                        p.repeat(tool_choice + p.space(), 1, max_calls));
+                    return wrap_with_reasoning(p.space() + (required_calls | response_json), /* allow_unclosed = */ false);
+                }
+
+                const int min_calls = require_tools ? 1 : 0;
                 auto tool_calls     = p.trigger_rule("tool-call",
                     p.repeat(tool_choice + p.space(), min_calls, max_calls));
                 auto content        = p.rule("content-text",

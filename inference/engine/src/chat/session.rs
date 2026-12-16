@@ -530,7 +530,13 @@ impl Semantics {
                 }
                 Event::Finish { cause } => {
                     // Output that stopped early is incomplete, not nonconforming.
-                    if cause == TerminalCause::Natural {
+                    // When tools are combined with a JSON output schema, a turn that
+                    // emitted tool calls rather than a final JSON answer validates its
+                    // calls above and leaves content empty.
+                    if cause == TerminalCause::Natural
+                        && self.completed_calls == 0
+                        && self.calls.is_empty()
+                    {
                         if let Some(conformance) = self.schemas.output(&self.content) {
                             crate::telemetry::span_nonconforming_output("output", &conformance);
                         }
@@ -574,5 +580,150 @@ mod tests {
             termination(0, 0, None, FinishReason::Length),
             Termination::OutputLimit
         );
+    }
+
+    #[test]
+    fn semantics_tool_call_turn_with_json_schema_does_not_check_empty_content_as_output() {
+        use magnitude_chat::{
+            request::{
+                ChatInput, Conversation, Entry, OutputFormat, ToolDefinition, Tools, UserPart,
+            },
+            schema::JsonSchema,
+            BpeConfig, ByteBpeTokenizer, Normalization, PieceEncoding, PieceKind, PreparedChat,
+            ReasoningIntent, Split, SplitBehavior, TemplateBundle, TemplateSelection,
+            TemplateVariant, TokenId, ToolChoice,
+        };
+        use serde_json::{json, Value};
+        use std::collections::BTreeSet;
+
+        let mut bytes: Vec<u8> = (33..=126).chain(161..=172).chain(174..=255).collect();
+        let mut alphabet: Vec<u32> = bytes.iter().map(|&byte| u32::from(byte)).collect();
+        let mut next = 256u32;
+        for byte in 0..=255u8 {
+            if !bytes.contains(&byte) {
+                bytes.push(byte);
+                alphabet.push(next);
+                next += 1;
+            }
+        }
+        let mut pieces = vec![String::new(); 256];
+        for (byte, code) in bytes.into_iter().zip(alphabet) {
+            pieces[byte as usize] = char::from_u32(code).unwrap().to_string();
+        }
+        pieces.push("<|im_end|>".into());
+        let mut kinds = vec![PieceKind::Normal; 256];
+        kinds.push(PieceKind::Control);
+        let tokenizer = ByteBpeTokenizer::new(BpeConfig {
+            artifact_identity: "fixture".into(),
+            pieces,
+            kinds,
+            merges: vec![],
+            normalization: Normalization::None,
+            splits: vec![Split {
+                pattern: r".+|\s".into(),
+                behavior: SplitBehavior::Isolated,
+            }],
+            encoding: PieceEncoding::ByteLevel,
+            ignore_merges: false,
+            implicit_bos: None,
+            stop_tokens: BTreeSet::from([TokenId(256)]),
+            suppressed_tokens: BTreeSet::new(),
+        })
+        .unwrap();
+        let bundle = TemplateBundle::new(
+            vec![TemplateVariant {
+                name: "default".into(),
+                source: include_str!("../../templates/tests/assets/Qwen-Qwen3-0.6B.jinja").into(),
+                provenance: "test".into(),
+            }],
+            "default".into(),
+            [("eos_token".into(), "<|im_end|>".into())].into(),
+        )
+        .unwrap();
+        let Value::Object(tool_schema) = json!({
+            "type": "object",
+            "properties": {"city": {"type": "string"}},
+            "required": ["city"]
+        }) else {
+            unreachable!()
+        };
+        let Value::Object(out_schema) = json!({
+            "type": "object",
+            "properties": {"answer": {"type": "string"}},
+            "required": ["answer"]
+        }) else {
+            unreachable!()
+        };
+        let input = ChatInput {
+            conversation: Conversation::new(
+                None,
+                vec![Entry::User(vec![UserPart::Text("Hi".into())])],
+            )
+            .unwrap(),
+            tools: Tools::new(
+                vec![ToolDefinition {
+                    name: "get_weather".into(),
+                    description: None,
+                    parameters: JsonSchema::new(tool_schema).unwrap(),
+                }],
+                ToolChoice::Auto,
+                true,
+            )
+            .unwrap(),
+            reasoning: ReasoningIntent::ModelDefault,
+            output: OutputFormat::JsonSchema {
+                name: "answer".into(),
+                schema: JsonSchema::new(out_schema).unwrap(),
+            },
+            template_arguments: Default::default(),
+        };
+        let rendered = input.render(946684800, None).unwrap();
+        let prepared = PreparedChat::prepare(
+            &bundle,
+            &tokenizer,
+            &rendered.request,
+            &TemplateSelection::default(),
+        )
+        .unwrap();
+
+        // Tool-call branch: completes a tool call and finishes naturally with empty content.
+        let mut tool_sem = Semantics::new(OutputSchemas::new(&input, &prepared));
+        let produced = tool_sem
+            .translate(vec![
+                Event::ToolStart {
+                    index: 0,
+                    name: "get_weather".into(),
+                    id: None,
+                },
+                Event::ToolArguments {
+                    index: 0,
+                    text: r#"{"city":"Paris"}"#.into(),
+                },
+                Event::ToolComplete { index: 0 },
+                Event::Finish {
+                    cause: TerminalCause::Natural,
+                },
+            ])
+            .unwrap();
+        assert_eq!(tool_sem.completed_calls, 1);
+        assert!(tool_sem.calls.is_empty());
+        assert!(tool_sem.content.is_empty());
+        assert_eq!(produced.len(), 3);
+
+        // JSON-output branch: produces schema-valid JSON content with zero tool calls.
+        let mut json_sem = Semantics::new(OutputSchemas::new(&input, &prepared));
+        let produced = json_sem
+            .translate(vec![
+                Event::Content {
+                    text: r#"{"answer":"sunny"}"#.into(),
+                },
+                Event::Finish {
+                    cause: TerminalCause::Natural,
+                },
+            ])
+            .unwrap();
+        assert_eq!(json_sem.completed_calls, 0);
+        assert_eq!(json_sem.content, r#"{"answer":"sunny"}"#);
+        assert_eq!(produced.len(), 1);
     }
 }

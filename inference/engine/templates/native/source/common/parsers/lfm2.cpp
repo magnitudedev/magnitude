@@ -58,9 +58,11 @@ common_chat_params common_chat_params_init_lfm2(const common_chat_template &    
     }
 
     auto has_tools           = inputs.tools.is_array() && !inputs.tools.empty();
-    auto has_response_format = !inputs.json_schema.is_null() && inputs.json_schema.is_object();
+    auto has_response_format = has_json_schema(inputs);
+    auto has_tool_calls      = has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE;
+    auto require_tools       = has_tool_calls && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED;
     auto extract_reasoning   = supports_reasoning && inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
-    auto include_grammar   = has_response_format || (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE);
+    auto include_grammar     = has_response_format || has_tool_calls;
 
     if (inputs.has_continuation()) {
         const auto & msg = inputs.continue_msg;
@@ -103,10 +105,15 @@ common_chat_params common_chat_params_init_lfm2(const common_chat_template &    
             reasoning      = p.optional(p.rule("reasoning-block", THINK_START + reasoning_text + THINK_END));
         }
 
-        if (!has_tools || inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_NONE) {
+        auto response_format = p.eps();
+        if (has_response_format) {
+            response_format = p.rule("response-format",
+                p.content(p.schema(p.json(), "response-format-schema", inputs.json_schema)));
+        }
+
+        if (!has_tool_calls) {
             if (has_response_format) {
-                auto response_format = p.content(p.schema(p.json(), "response-format-schema", inputs.json_schema));
-                return generation_prompt + reasoning + response_format + end;
+                return generation_prompt + reasoning + p.space() + response_format + end;
             }
             return generation_prompt + reasoning + p.content(p.rest()) + end;
         }
@@ -118,14 +125,18 @@ common_chat_params common_chat_params_init_lfm2(const common_chat_template &    
             )
         );
 
+        if (has_response_format && !require_tools) {
+            return generation_prompt + reasoning + p.space() + (tool_calls | response_format) + end;
+        }
+
         // The whole completion is constrained: under auto, a turn may end without a call.
-        if (inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_REQUIRED) {
+        if (!require_tools) {
             tool_calls = p.optional(tool_calls);
         }
 
         auto content = p.text_before_calls(p.rule("content-text", p.content(p.until(TOOL_CALL_START))), inputs.tool_choice);
         auto preamble = reasoning + content;
-        if (extract_reasoning && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_REQUIRED) {
+        if (extract_reasoning && !require_tools) {
             // Text beginning with <think> reads as reasoning whenever it can, so
             // content that no reasoning precedes never begins with it.
             preamble = p.gbnf(preamble, "(reasoning-block content-text | " + UNTHOUGHT_TEXT + ")");
@@ -144,8 +155,7 @@ common_chat_params common_chat_params_init_lfm2(const common_chat_template &    
         data.grammar_lazy = false;  // Enforce the whole completion, including trigger bytes.
         data.grammar      = build_grammar([&](const common_grammar_builder & builder) {
             parser.build_grammar(builder, data.grammar_lazy);
-            if (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE &&
-                inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_REQUIRED && extract_reasoning) {
+            if (!has_response_format && has_tool_calls && !require_tools && extract_reasoning) {
                 unopened_text_grammar(builder, UNTHOUGHT_TEXT, THINK_START, TOOL_CALL_START, false);
             }
         });

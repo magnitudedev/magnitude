@@ -86,12 +86,14 @@ common_chat_params common_chat_params_init_deepseek_v3_2(const common_chat_templ
     }
 
     auto has_tools           = inputs.tools.is_array() && !inputs.tools.empty();
-    auto has_response_format = !inputs.json_schema.is_null() && inputs.json_schema.is_object();
+    auto has_response_format = has_json_schema(inputs);
     auto extract_reasoning   = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
-    auto include_grammar     = has_response_format || (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE);
+    bool has_tool_calls      = has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE;
+    bool require_tools       = has_tool_calls && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED;
+    auto include_grammar     = has_response_format || has_tool_calls;
 
     std::optional<json> additional_context;
-    if (is_v4 && has_response_format) {
+    if (is_v4 && has_response_format && !require_tools) {
         additional_context = json{ { "response_format", inputs.json_schema } };
     }
 
@@ -153,8 +155,6 @@ common_chat_params common_chat_params_init_deepseek_v3_2(const common_chat_templ
         data.prompt += data.generation_prompt;
     }
 
-    bool require_tools   = inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED;
-    bool has_tool_calls = has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE;
     const bool thinking = extract_reasoning && inputs.enable_thinking.value_or(true);
     const bool opened   = thinking &&
         data.generation_prompt.compare(opener.size(), THINK_START.size(), THINK_START) == 0;
@@ -257,12 +257,24 @@ common_chat_params common_chat_params_init_deepseek_v3_2(const common_chat_templ
                 : p.optional(p.rule("reasoning-block", p.literal(THINK_START) + p.until(THINK_END) + p.literal(THINK_END)));
         }
 
-        if (has_response_format) {
+        if (has_response_format && !require_tools) {
             auto response_format = p.rule("response-format",
                 p.literal("```json") + p.space() +
                 p.content(p.schema(p.json(), "response-format-schema", inputs.json_schema)) +
                 p.space() + p.literal("```"));
-            return generation_prompt + reasoning + response_format + end;
+            if (!has_tool_calls) {
+                auto rf_reasoning = opened
+                    ? p.rule("reasoning-block", THINK_START + thought_text + THINK_END)
+                    : reasoning;
+                return generation_prompt + rf_reasoning + p.space() + response_format + end;
+            }
+            if (opened) {
+                auto reasoning_text  = p.reasoning(p.until_one_of({ TC_SEPARATOR + FC_START, FC_START, THINK_END }));
+                auto after_reasoning = (THINK_END + p.space() + (obligatory_tool_calls | response_format))
+                                     | (p.optional(p.literal(TC_SEPARATOR)) + obligatory_tool_calls);
+                return generation_prompt + THINK_START + reasoning_text + after_reasoning + end;
+            }
+            return generation_prompt + reasoning + p.space() + (obligatory_tool_calls | response_format) + end;
         }
 
         if (!has_tool_calls) {

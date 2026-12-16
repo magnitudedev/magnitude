@@ -35,9 +35,11 @@ common_chat_params common_chat_params_init_minicpm5(const common_chat_template &
     };
 
     auto has_tools           = inputs.tools.is_array() && !inputs.tools.empty();
-    auto has_response_format = inputs.json_schema.is_object() && !inputs.json_schema.empty();
+    auto has_response_format = has_json_schema(inputs);
+    auto has_tool_calls      = has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE;
+    auto require_tools       = has_tool_calls && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED;
     auto extract_reasoning   = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
-    auto include_grammar     = has_response_format || (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE);
+    auto include_grammar     = has_response_format || has_tool_calls;
 
     if (inputs.has_continuation()) {
         const auto & msg = inputs.continue_msg;
@@ -61,12 +63,18 @@ common_chat_params common_chat_params_init_minicpm5(const common_chat_template &
             reasoning      = p.optional(p.rule("reasoning-block", ("<think>" << reasoning_text << "</think>") + p.space()));
         }
 
-        // Response format parser
+        auto response_format = p.eps();
         if (has_response_format) {
-            return generation_prompt + reasoning + p.content(p.schema(p.json(), "response-format", inputs.json_schema));
+            response_format = p.rule("response-format-block",
+                p.content(p.schema(p.json(), "response-format", inputs.json_schema)));
         }
 
-        if (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE) {
+        // Standalone response format parser
+        if (has_response_format && !has_tool_calls) {
+            return generation_prompt + reasoning + response_format + p.end();
+        }
+
+        if (has_tool_calls) {
             // CDATA lets a value carry characters that would otherwise close the tag (e.g.
             // </param>); capture the inner text only, excluding the CDATA markers.
             auto string_value = p.choice({
@@ -115,14 +123,17 @@ common_chat_params common_chat_params_init_minicpm5(const common_chat_template &
 
             auto max_calls  = inputs.parallel_tool_calls ? -1 : 1;
             auto tool_calls = p.trigger_rule("tool-call", p.repeat(tool_choice + p.space(), 1, max_calls));
+            if (has_response_format && !require_tools) {
+                return generation_prompt + reasoning + (tool_calls | response_format) + p.end();
+            }
             // The whole completion is constrained: under auto, a turn may end without a call.
-            if (inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_REQUIRED) {
+            if (!require_tools) {
                 tool_calls = p.optional(tool_calls);
             }
 
             auto content = p.text_before_calls(p.rule("content-text", p.content(p.until("<function"))), inputs.tool_choice);
             auto preamble = reasoning + content;
-            if (extract_reasoning && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_REQUIRED) {
+            if (extract_reasoning && !require_tools) {
                 // Text beginning with <think> reads as reasoning whenever it can, so
                 // content that no reasoning precedes never begins with it.
                 preamble = p.gbnf(preamble, "(reasoning-block content-text | " + MINICPM5_UNTHOUGHT_TEXT + ")");
@@ -144,9 +155,9 @@ common_chat_params common_chat_params_init_minicpm5(const common_chat_template &
         data.grammar_lazy = false;  // Enforce the whole completion, including trigger bytes.
         data.grammar      = build_grammar([&](const common_grammar_builder & builder) {
             parser.build_grammar(builder, data.grammar_lazy);
-            if (!has_response_format && has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE) {
+            if (has_tool_calls) {
                 unopened_text_grammar(builder, MINICPM5_RAW_VALUE, "<![CDATA[", "</param>", true);
-                if (extract_reasoning && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_REQUIRED) {
+                if (!has_response_format && extract_reasoning && !require_tools) {
                     unopened_text_grammar(builder, MINICPM5_UNTHOUGHT_TEXT, "<think>", "<function", false);
                 }
             }

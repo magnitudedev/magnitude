@@ -46,9 +46,11 @@ common_chat_params common_chat_params_init_ministral_3(const common_chat_templat
     }
 
     auto has_tools            = inputs.tools.is_array() && !inputs.tools.empty();
-    auto has_response_format  = inputs.json_schema.is_object() && !inputs.json_schema.empty();
+    auto has_response_format  = has_json_schema(inputs);
+    auto has_tool_calls       = has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE;
+    auto require_tools        = has_tool_calls && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED;
     auto extract_reasoning    = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
-    auto include_grammar      = true;
+    auto include_grammar      = has_response_format || has_tool_calls;
 
     data.supports_thinking  = true;
     data.thinking_start_tag = "[THINK]";
@@ -85,14 +87,20 @@ common_chat_params common_chat_params_init_ministral_3(const common_chat_templat
             reasoning      = p.optional(p.rule("reasoning-block", ("[THINK]" + reasoning_text + "[/THINK]") + p.space()));
         }
 
-        // Response format parser
+        auto response_format = p.eps();
         if (has_response_format) {
             // Ministral wants to emit json surrounded by code fences
-            return generation_prompt + (reasoning << "```json" << p.content(p.schema(p.json(), "response-format", inputs.json_schema)) << "```");
+            response_format = p.rule("response-format-block",
+                p.literal("```json") << p.content(p.schema(p.json(), "response-format", inputs.json_schema)) << p.literal("```"));
         }
 
-        // Tool call parser
-        if (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE) {
+        // Standalone response format parser
+        if (has_response_format && !has_tool_calls) {
+            return generation_prompt + reasoning + response_format + p.end();
+        }
+
+        // Tool call parser (optionally composed with response_format under AUTO)
+        if (has_tool_calls) {
             auto tool_choice = p.choice();
             foreach_function(inputs.tools, [&](const json & tool) {
                 const auto & function = tool.at("function");
@@ -104,8 +112,13 @@ common_chat_params common_chat_params_init_ministral_3(const common_chat_templat
                                                p.tool_args(p.schema(p.json(), "tool-" + name + "-schema", schema)));
             });
 
-            auto min_calls  = inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED ? 1 : 0;
             auto max_calls  = inputs.parallel_tool_calls ? -1 : 1;
+            if (has_response_format && !require_tools) {
+                auto required_calls = p.trigger_rule("tool-call", p.repeat("[TOOL_CALLS]" + tool_choice, 1, max_calls));
+                return generation_prompt + reasoning + (required_calls | response_format) + p.end();
+            }
+
+            auto min_calls  = require_tools ? 1 : 0;
             auto tool_calls = p.trigger_rule("tool-call", p.repeat("[TOOL_CALLS]" + tool_choice, min_calls, max_calls));
 
             auto content  = p.text_before_calls(p.rule("content-text", p.content(p.until("[TOOL_CALLS]"))), inputs.tool_choice);
@@ -133,9 +146,7 @@ common_chat_params common_chat_params_init_ministral_3(const common_chat_templat
 
         data.grammar = build_grammar([&](const common_grammar_builder & builder) {
             parser.build_grammar(builder, data.grammar_lazy);
-            if (!has_response_format && has_tools &&
-                inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE &&
-                inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_REQUIRED && extract_reasoning) {
+            if (!has_response_format && has_tool_calls && !require_tools && extract_reasoning) {
                 unopened_text_grammar(builder, MINISTRAL3_UNTHOUGHT_TEXT, "[THINK]", "[TOOL_CALLS]", false);
             }
         });
