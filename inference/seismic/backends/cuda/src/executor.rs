@@ -562,6 +562,15 @@ impl Device {
         device_free(&self.context)
     }
 
+    /// Classify a submission, copy, or transfer driver failure on this opened
+    /// device, attaching live [`Self::refusal_reading`] on
+    /// `CUDA_ERROR_OUT_OF_MEMORY` so callers treat WDDM/driver OOM during
+    /// stream enqueue as a typed capacity refusal rather than an unrecoverable
+    /// submission error (Issue #634).
+    pub(crate) fn classify_submission(&self, error: DriverError) -> ExecutionError {
+        classify_driver_error(error, 0, || self.refusal_reading())
+    }
+
     /// `cuMemGetInfo` on this opened context: device-wide free memory (other
     /// processes' and this process's allocations already excluded) and the
     /// total memory of the exposed device.
@@ -1260,7 +1269,7 @@ impl Submission {
     ) -> Result<(), ExecutionError> {
         let source = env.resolve_view(source)?;
         let destination = env.resolve_view(destination)?;
-        let _current = self.device.context.enter().map_err(submission_error)?;
+        let _current = self.device.context.enter().map_err(|e| self.device.classify_submission(e))?;
         let issue = self.device.context.enqueue();
         let count =
             usize::try_from(bytes).unwrap_or_else(|_| panic!("prepared CUDA copy exceeds usize"));
@@ -1277,7 +1286,7 @@ impl Submission {
                     ),
                     "device copy",
                 )
-                .map_err(submission_error)?;
+                .map_err(|e| self.device.classify_submission(e))?;
         }
         self.in_flight_uploads.mark_enqueued();
         Ok(())
@@ -1473,7 +1482,12 @@ fn counted_driver_memory(
 /// stated as the submission's failure.
 fn opening_error(error: DriverError) -> TargetError {
     let busy = error.is_busy();
-    let reason = submission_error(error).to_string();
+    let reason = if error.is_device_loss() {
+        ExecutionError::DeviceLost(error.to_string())
+    } else {
+        ExecutionError::SubmissionFailed(error.to_string())
+    }
+    .to_string();
     match busy {
         true => TargetError::DeviceBusy(reason),
         false => TargetError::DeviceUnavailable(reason),
@@ -1512,16 +1526,24 @@ pub fn wddm_non_local_headroom(
     seismic_topology::wddm_non_local_headroom(budget, current_usage, tracked_registered)
 }
 
-fn transfer_error(
+/// Single-owner CUDA driver error classifier for command, copy, transfer, and
+/// graph submission (matching Vulkan's `Device::classify`):
+/// - device/context loss -> [`ExecutionError::DeviceLost`]
+/// - `CUDA_ERROR_OUT_OF_MEMORY` -> [`ExecutionError::DeviceRefused`] so WDDM /
+///   driver OOM during `cuMemcpyDtoDAsync`, `cuLaunchKernel`, event recording,
+///   or transfer enqueues surfaces as a typed capacity refusal rather than an
+///   unrecoverable submission failure or cache-reclaim invariant panic (#634).
+/// - any other error -> [`ExecutionError::SubmissionFailed`].
+pub(crate) fn classify_driver_error(
     error: DriverError,
-    bytes: u64,
+    required: u64,
     reading: impl FnOnce() -> RefusalReading,
 ) -> ExecutionError {
     if error.is_device_loss() {
         ExecutionError::DeviceLost(error.to_string())
     } else if error.code == OUT_OF_MEMORY {
         ExecutionError::DeviceRefused {
-            required: bytes.max(1),
+            required,
             reading: reading(),
         }
     } else {
@@ -1529,12 +1551,16 @@ fn transfer_error(
     }
 }
 
-fn submission_error(error: DriverError) -> ExecutionError {
-    if error.is_device_loss() {
-        ExecutionError::DeviceLost(error.to_string())
-    } else {
-        ExecutionError::SubmissionFailed(error.to_string())
-    }
+fn transfer_error(
+    error: DriverError,
+    bytes: u64,
+    reading: impl FnOnce() -> RefusalReading,
+) -> ExecutionError {
+    classify_driver_error(error, bytes.max(1), reading)
+}
+
+pub(crate) fn submission_error(error: DriverError) -> ExecutionError {
+    classify_driver_error(error, 0, || RefusalReading::Unread)
 }
 fn synchronization_error(error: DriverError) -> ExecutionError {
     if error.is_device_loss() {
@@ -1734,6 +1760,62 @@ mod tests {
             transfer_error(generic, 12, || RefusalReading::Unread),
             ExecutionError::SubmissionFailed(_)
         ));
+    }
+
+    /// Regression for #634: CUDA stream/copy submission OOM (`CUDA_ERROR_OUT_OF_MEMORY`
+    /// during `cuMemcpyDtoDAsync` in `Pool::vacate_emptiest`, kernel launch, or transfer
+    /// enqueue) must classify as `ExecutionError::DeviceRefused` (never `SubmissionFailed`)
+    /// so `Pool::return_freed_inner` defers block vacation instead of panicking reclaim.
+    #[test]
+    fn submission_error_classifies_device_copy_oom_as_device_refused() {
+        use super::{classify_driver_error, submission_error, OUT_OF_MEMORY};
+        use seismic_compiler::errors::{ExecutionError, RefusalReading};
+
+        let copy_oom = DriverError {
+            operation: "device copy",
+            code: OUT_OF_MEMORY,
+            description: "out of memory".into(),
+        };
+        let unsized_refusal = submission_error(copy_oom.clone());
+        assert_eq!(
+            unsized_refusal.capacity_refusal(),
+            Some((0, 0)),
+            "CUDA device copy OOM must surface as a typed capacity refusal, got {unsized_refusal:?}"
+        );
+        assert!(matches!(
+            unsized_refusal,
+            ExecutionError::DeviceRefused {
+                required: 0,
+                reading: RefusalReading::Unread,
+            }
+        ));
+
+        let with_reading = classify_driver_error(copy_oom, 0, || RefusalReading::DeviceFree {
+            free: 0,
+            total: 32 << 30,
+        });
+        assert_eq!(with_reading.capacity_refusal(), Some((0, 0)));
+        assert!(matches!(
+            with_reading,
+            ExecutionError::DeviceRefused {
+                required: 0,
+                reading: RefusalReading::DeviceFree { free: 0, total },
+            } if total == (32 << 30)
+        ));
+
+        let lost = submission_error(DriverError {
+            operation: "device copy",
+            code: 700, // CUDA_ERROR_ILLEGAL_ADDRESS
+            description: "illegal address".into(),
+        });
+        assert!(matches!(lost, ExecutionError::DeviceLost(_)));
+
+        let invalid = submission_error(DriverError {
+            operation: "device copy",
+            code: 1, // CUDA_ERROR_INVALID_VALUE
+            description: "invalid value".into(),
+        });
+        assert!(matches!(invalid, ExecutionError::SubmissionFailed(_)));
     }
 
     #[test]

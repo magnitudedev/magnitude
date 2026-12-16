@@ -97,11 +97,7 @@ fn driver_failure(error: DriverError) -> NativeCompilationError {
 }
 
 fn submission(error: DriverError) -> ExecutionError {
-    if error.is_device_loss() {
-        ExecutionError::DeviceLost(error.to_string())
-    } else {
-        ExecutionError::SubmissionFailed(error.to_string())
-    }
+    crate::executor::submission_error(error)
 }
 
 impl DirectModule {
@@ -2275,7 +2271,7 @@ impl DirectBatch {
         };
         driver
             .check(status, "native kernel launch")
-            .map_err(submission)?;
+            .map_err(|e| self.device.classify_submission(e))?;
         self.fence.arm(&self.stream);
         Ok(())
     }
@@ -2292,11 +2288,14 @@ impl DirectBatch {
             .map_err(|_| ExecutionError::SubmissionFailed("a device copy exceeds the host's address space".into()))?;
         self.ensure_started()?;
         let context = self.device.context();
-        let _current = context.enter().map_err(submission)?;
+        let _current = context.enter().map_err(|e| self.device.classify_submission(e))?;
         // SAFETY: both ranges lie in live device allocations of this
         // context, which the caller keeps until the batch completes.
         let status = unsafe { context.enqueue().memcpy_device_async(destination, source, count, self.stream.raw()) };
-        context.driver.check(status, "device copy").map_err(submission)?;
+        context
+            .driver
+            .check(status, "device copy")
+            .map_err(|e| self.device.classify_submission(e))?;
         self.fence.arm(&self.stream);
         Ok(())
     }
@@ -2319,11 +2318,14 @@ impl DirectBatch {
             .map_err(|_| ExecutionError::SubmissionFailed("a host upload exceeds the host's address space".into()))?;
         self.ensure_started()?;
         let context = self.device.context();
-        let _current = context.enter().map_err(submission)?;
+        let _current = context.enter().map_err(|e| self.device.classify_submission(e))?;
         // SAFETY: caller upholds live pinned host `source` and device
         // `destination` for `count` bytes until the batch completes.
         let status = unsafe { context.enqueue().upload_async(destination, source.cast(), count, self.stream.raw()) };
-        context.driver.check(status, "host-to-device copy").map_err(submission)?;
+        context
+            .driver
+            .check(status, "host-to-device copy")
+            .map_err(|e| self.device.classify_submission(e))?;
         self.fence.arm(&self.stream);
         Ok(())
     }
@@ -2339,11 +2341,14 @@ impl DirectBatch {
         }
         self.ensure_started()?;
         let context = self.device.context();
-        let _current = context.enter().map_err(submission)?;
+        let _current = context.enter().map_err(|e| self.device.classify_submission(e))?;
         for (offset, half) in [(0, value as u32), (4, (value >> 32) as u32)] {
             // SAFETY: a word of a live device allocation of this context.
             let status = unsafe { context.enqueue().memset_d32_async(destination + offset, half, 1, self.stream.raw()) };
-            context.driver.check(status, "device word write").map_err(submission)?;
+            context
+                .driver
+                .check(status, "device word write")
+                .map_err(|e| self.device.classify_submission(e))?;
             self.fence.arm(&self.stream);
         }
         Ok(())
@@ -2592,7 +2597,7 @@ impl DirectBatch {
             if acquired_host_gated {
                 self.host_gated = None;
             }
-            return Err(submission(err));
+            return Err(self.device.classify_submission(err));
         }
         if is_host_gated {
             self.has_host_gated_work = true;
@@ -2853,14 +2858,14 @@ impl DirectBatch {
                         std::mem::forget(waited);
                     }
                     quarantine_execs(replayed);
-                    return Err(submission(error));
+                    return Err(device.classify_submission(error));
                 }
                 let sync = stream.synchronize();
                 Err(match sync {
                     Ok(()) => {
                         drop(host_gated);
                         drop(waited);
-                        submission(error)
+                        device.classify_submission(error)
                     }
                     Err(waited_err) => {
                         // Stream could not be fenced or synchronized: quarantine
@@ -2873,8 +2878,8 @@ impl DirectBatch {
                         }
                         quarantine_execs(replayed);
                         ExecutionError::IssueAndCompletionFailed {
-                            issue: Box::new(submission(error)),
-                            completion: Box::new(submission(waited_err)),
+                            issue: Box::new(device.classify_submission(error)),
+                            completion: Box::new(device.classify_submission(waited_err)),
                         }
                     }
                 })
@@ -3085,13 +3090,7 @@ fn graph_driver_error(
     reading: impl FnOnce() -> seismic_compiler::errors::RefusalReading,
     error: driver::DriverError,
 ) -> ExecutionError {
-    if error.is_device_loss() {
-        ExecutionError::DeviceLost(error.to_string())
-    } else if error.code == crate::executor::OUT_OF_MEMORY {
-        ExecutionError::DeviceRefused { required, reading: reading() }
-    } else {
-        submission(error)
-    }
+    crate::executor::classify_driver_error(error, required, reading)
 }
 
 #[cfg(test)]

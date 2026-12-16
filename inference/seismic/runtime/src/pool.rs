@@ -1765,6 +1765,10 @@ impl Slots {
             })
             .collect();
         let copy_written = {
+            #[cfg(test)]
+            if let Some(error) = self.inject_point_error.lock().expect("inject lock").clone() {
+                return Err((error.into(), vec![false; moved.len()]));
+            }
             let _repointed = self.repointed();
             match moves::try_submit_prepared(&self.device, &self.table, &copies, &move_permit) {
                 Ok(moves::MoveOutcome::Submitted(written)) => written,
@@ -4353,6 +4357,85 @@ mod tests {
         let table = slabs.table(0).unwrap().read_to_host().unwrap();
         let word_228 = u64::from_le_bytes(table[228 * 8..229 * 8].try_into().unwrap());
         assert_eq!(word_228, slabs.slots.absent, "Vulkan table entry 228 repaired to pool.absent");
+    }
+
+    /// Regression for #634: when `Slots::adopt` Phase 2 (`MoveStep::Copy`,
+    /// `cuMemcpyDtoDAsync` on CUDA) fails with `ExecutionError::DeviceRefused`
+    /// under WDDM/VRAM OOM during `Pool::return_freed_sync`, `return_freed_sync`
+    /// must keep any already-empty blocks returned, defer block vacation, and
+    /// return `Ok(returned)` rather than erroring and panicking ledger reclaim.
+    /// Once pressure clears, the next `return_freed_sync(0)` completes vacation
+    /// and returns the remaining owed block cleanly.
+    #[test]
+    fn return_freed_sync_defers_vacate_on_copy_device_refused_and_recovers() {
+        use seismic_compiler::errors::RefusalReading;
+        let catalog = crate::devices::Devices::discover(&[]).unwrap();
+        let topology = catalog.topology();
+        let id = topology
+            .executors()
+            .iter()
+            .find(|e| e.backend() == seismic_lang::registry::BackendName::Cuda)
+            .or_else(|| {
+                topology
+                    .executors()
+                    .iter()
+                    .find(|e| e.backend() == seismic_lang::registry::BackendName::Cpu)
+            })
+            .expect("CUDA or CPU device required")
+            .id();
+        let device = catalog.open(id).unwrap();
+        let store = topology.first_store(topology.executor(id).unwrap(), Contract::DeviceOnly).unwrap();
+        let tally = crate::memory::Tally::unbounded(topology.store_identity(store).unwrap());
+        let block = (1u64 << 18).max(Pool::native_allocations(&device).granularity.next_multiple_of(4 * BLOCK_ALIGNMENT));
+        let granule = block / 4; // 4 granules per block
+        let pool_charges = PoolCharges::one(&Charges::in_store(&device, Contract::DeviceOnly, Arc::new(tally.clone())));
+        let charges = crate::memory::Charges::tally(&device);
+        let pool = Pool::open(&pool_charges, Contract::DeviceOnly, granule, block).unwrap();
+        let absent_bytes = tally.held();
+        let i32s = seismic_lang::registry::dense(seismic_lang::types::DType::I32);
+        let geometry = SlabGeometry {
+            rows_per_slab: 4,
+            logical_rows: 12 * 4,
+            capacity: 12,
+            slab_bytes: BLOCK_ALIGNMENT,
+            slab_alignment: BLOCK_ALIGNMENT,
+            regions: vec![(i32s, vec![2], 0)],
+        };
+        let slabs = SlabStore::in_pool(&charges, &pool, geometry, &[]).unwrap();
+
+        // Allocate 3 blocks (slots 0..12):
+        // - Block 0 (slots 0..4): free slots 2, 3 -> 2 live, 2 free (target for vacation)
+        // - Block 1 (slots 4..8): free slots 5, 6, 7 -> 1 live (emptiest -> requires copy to vacate!)
+        // - Block 2 (slots 8..12): free all 4 slots 8..12 -> completely empty (returns without copy!)
+        assert_eq!(slabs.add_slabs(12, SlabFill::Unwritten).unwrap().len(), 12);
+        let held_after_alloc = tally.held();
+        assert!(held_after_alloc >= absent_bytes + 3 * block);
+        let block_held = (held_after_alloc - absent_bytes) / 3;
+        assert_eq!(held_after_alloc, absent_bytes + 3 * block_held);
+        assert_eq!(slabs.free_slabs(&[2, 3, 5, 6, 7, 8, 9, 10, 11]).unwrap(), 9);
+
+        // Inject CUDA `device copy` OOM (`DeviceRefused { required: 0, DeviceFree }`):
+        // Block 2 (empty) must return immediately without copying, while vacating
+        // Block 1 (which needs a copy) must defer cleanly with `Ok(block_held)`.
+        *slabs.slots.inject_point_error.lock().unwrap() = Some(ExecutionError::DeviceRefused {
+            required: 0,
+            reading: RefusalReading::DeviceFree { free: 0, total: 32 << 30 },
+        });
+        let returned = pool
+            .return_freed_sync(2 * block_held)
+            .expect("return_freed_sync must defer vacation on copy DeviceRefused instead of erroring");
+        assert_eq!(returned, block_held, "empty block must return even while vacation copy hits DeviceRefused");
+        assert_eq!(tally.held(), absent_bytes + 2 * block_held);
+        assert!(pool.owed() >= block_held, "remaining owed bytes stay queued for later drain");
+
+        // Clear OOM pressure and drain owed bytes: Block 1 now vacates into Block 0
+        // and drops cleanly, leaving only Block 0 + absent granule.
+        *slabs.slots.inject_point_error.lock().unwrap() = None;
+        let drained = pool
+            .return_freed_sync(0)
+            .expect("return_freed_sync(0) must vacate deferred block once pressure clears");
+        assert_eq!(drained, block_held);
+        assert_eq!(tally.held(), absent_bytes + block_held);
     }
 
     /// Regression for #527: on Vulkan, a pool shrink (`Pool::return_freed`)

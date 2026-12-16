@@ -269,6 +269,7 @@ pub(super) fn encode_moves_with(
         },
         MoveSubmitMode::Normal | MoveSubmitMode::NoHeldWait => None,
     };
+    let copies_only = !steps.iter().any(|step| matches!(step, MoveStep::Word { .. }));
     let mut batch = DirectBatch::unobserved(device, NativeStream::Compute)?;
     follow_fences(&mut batch, after)?;
     for (index, step) in steps.iter().enumerate() {
@@ -279,16 +280,44 @@ pub(super) fn encode_moves_with(
             MoveStep::Word { destination, offset, value } => batch.write_u64(address(destination, offset), value),
         };
         if let Err(error) = issued {
-            assert!(index == 0, "invariant violated: ordered moves failed after {index} of them were issued: {error}");
-            // Only waits on the fill stream were issued: the batch ends
-            // behind them.
-            drop(batch.abandon());
-            return Err(error);
+            if index == 0 {
+                // Only waits on the fill stream were issued: the batch ends
+                // behind them.
+                drop(batch.abandon());
+                return Err(error);
+            }
+            if copies_only {
+                // Phase 2 of `Slots::adopt` copies into unreferenced destination
+                // granules without touching live table pointers. Drain any
+                // already-enqueued copies before returning `Err(error)` so the
+                // caller can safely release destination granules under OOM (#634).
+                match batch.abandon() {
+                    Ok(Some(submission)) => {
+                        if submission.finish().is_err() {
+                            let _ = device.drain();
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(_) => {
+                        let _ = device.drain();
+                    }
+                }
+                return Err(error);
+            }
+            panic!("invariant violated: ordered moves failed after {index} of them were issued: {error}");
         }
     }
-    let committed = batch
-        .commit()
-        .unwrap_or_else(|error| panic!("invariant violated: ordered moves were issued but their end was not recorded: {error}"));
+    let committed = match batch.commit() {
+        Ok(committed) => committed,
+        Err(error) if copies_only => {
+            // `DirectBatch::commit` (`end(true)`) already synchronized the
+            // stream when event recording failed, so no copy remains in flight.
+            return Err(error);
+        }
+        Err(error) => {
+            panic!("invariant violated: ordered moves were issued but their end was not recorded: {error}");
+        }
+    };
     Ok(Some(Committed::Cuda(committed)))
 }
 
