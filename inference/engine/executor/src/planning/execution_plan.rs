@@ -9866,6 +9866,109 @@ mod tests {
         );
     }
 
+    /// Regression for #630: Windows 11 ARM64 RTX Spark N1X (`sm_121`, 96 GiB DXGI
+    /// GPU carve-out + 30.5 GiB Windows host RAM):
+    /// - `upload_covers_device_memory` is `false` on split-carveout N1X (while
+    ///   remaining `true` on non-carveout Linux GB10).
+    /// - Streamed MoE settlement places `bank_stores` on `Contract::DeviceOnly`
+    ///   (`cuMemAlloc` in the 96 GiB GPU pool, `mapped_bank == false`), skipping
+    ///   host-RAM `BankTable`s and keeping host-pinned `upload + shared` tiny so
+    ///   bank growth never exhausts Windows's 30.5 GiB host RAM.
+    /// - Configuring `--ram-max 24GiB` clamps `MemoryBudget` capacity and available
+    ///   budget to `<= 24 GiB` (never `24 + 96 = 120 GiB`).
+    #[test]
+    fn rtx_spark_n1x_windows_routes_bank_to_device_only_and_enforces_ram_max() {
+        use crate::planning::fixtures::{
+            LIMITS, RoutedShape, gemma_moe_fixture_manifest, routed_fixture_definition,
+        };
+        const GIB: u64 = 1 << 30;
+
+        let (gb10_topo, _, gb10_dev) = recorded(
+            seismic::fixtures::recorded::gb10(),
+            BackendName::Cuda,
+            0,
+            seismic::GraphCost::None,
+        );
+        assert!(gb10_topo.upload_covers_device_memory(&gb10_dev.info));
+
+        let (topology, status, device) = recorded(
+            seismic::fixtures::recorded::rtx_spark_n1x_windows(),
+            BackendName::Cuda,
+            0,
+            seismic::GraphCost::None,
+        );
+        assert!(topology.shared_ranges_lie_in_device_memory(&device.info));
+        assert!(!topology.upload_covers_device_memory(&device.info));
+
+        let budget = super::MemoryBudget::of_selected_stable(&device).unwrap();
+        assert!(
+            budget.capacity() > seismic::fixtures::RTX_SPARK_N1X_WINDOWS_DEDICATED,
+            "uncapped N1X stable budget ({}) must span past 96 GiB GPU carve-out",
+            budget.capacity(),
+        );
+
+        // `--ram-max 24GiB` MUST clamp both stable and live budgets to <= 24 GiB.
+        let mut capped_status = status.clone();
+        capped_status.sample.host.user_cap = Some(24 * GIB);
+        capped_status.sample.memory_limits.host.max_bytes = Some(24 * GIB);
+        let capped_stable =
+            super::MemoryBudget::stable(&topology, &device.info, &capped_status).unwrap();
+        assert!(
+            capped_stable.capacity() <= 24 * GIB && capped_stable.available() <= 24 * GIB,
+            "N1X --ram-max 24GiB stable budget must be <= 24 GiB, got cap={} avail={}",
+            capped_stable.capacity(),
+            capped_stable.available(),
+        );
+        let capped_live =
+            super::MemoryBudget::live_status(&topology, &device.info, &capped_status).unwrap();
+        assert!(
+            capped_live.capacity() <= 24 * GIB && capped_live.available() <= 24 * GIB,
+            "N1X --ram-max 24GiB live budget must be <= 24 GiB, got cap={} avail={}",
+            capped_live.capacity(),
+            capped_live.available(),
+        );
+
+        let definition = routed_fixture_definition(RoutedShape {
+            layers: 4,
+            experts: 64,
+            selected: 4,
+            hidden: 1024,
+            intermediate: 512,
+        });
+        let manifest = gemma_moe_fixture_manifest(&definition);
+        let draft = ExecutionPlanner::prepare(
+            &device,
+            &manifest,
+            &definition,
+            ComponentSelection { head: false, vision: false },
+            ExecutionPath::Native,
+            PlannedMethod::Plain,
+            KvCodec::Dense,
+            LIMITS,
+        )
+        .unwrap();
+
+        let cap = draft.load().weight_bytes().unwrap() * 3 / 4;
+        let streamed = draft
+            .streaming::<AssessmentMemoryCharge>(&definition, Some(super::WeightBound::Cap(cap)), &budget)
+            .unwrap()
+            .streamed(&definition, &synthetic(), &budget)
+            .expect("streamed MoE on Windows RTX Spark N1X must settle cleanly");
+        let bank = streamed.draft().load().expert_bank().unwrap();
+        assert_eq!(bank.placer(), crate::planning::Placer::Bank);
+        assert!(!bank.mapped_bank);
+        assert_eq!(bank.bank_contract(), seismic::Contract::DeviceOnly);
+        assert!(bank.tables.is_empty());
+        let host_pinned = streamed.charge().weight_demand.upload
+            + streamed.charge().weight_demand.shared
+            + streamed.charge().idle_class_demand.upload
+            + streamed.charge().idle_class_demand.shared;
+        assert!(
+            host_pinned < seismic::fixtures::RTX_SPARK_N1X_WINDOWS_HOST / 4,
+            "host-pinned upload+shared ({host_pinned}) must stay small relative to 30.5 GiB Windows host RAM",
+        );
+    }
+
     /// Issue #568 Pillar 3 (Planning & Admission `max_allocation_bytes` governance):
     /// when a model's `M = 512` `prefill_arena` exceeds a device's
     /// `max_allocation_bytes` while a smaller `row_classes` bucket fits,

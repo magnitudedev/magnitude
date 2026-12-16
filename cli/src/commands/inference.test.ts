@@ -1776,6 +1776,78 @@ describe("hardware output", () => {
     expect(JSON.parse(resetRes.stdout).mode).toBe("automatic")
   })
 
+  it("renders EFFECTIVE as 24 GB (not 120 GB) when --ram-max 24GiB is set on a 126 GB split-unified machine (#630)", async () => {
+    const GiB = 1024 ** 3
+    const system = LocalInferenceMemoryDomainIdSchema.make("system")
+    const gpuId = LocalInferenceDeviceIdSchema.make("cuda:0")
+    const accelId = LocalInferenceAcceleratorIdSchema.make("uuid:n1x")
+    const osRam = Math.round(30.5 * GiB)
+    const dedicated = 96 * GiB
+    const totalUnified = osRam + dedicated
+    const cap24 = 24 * GiB
+
+    const n1xHw = (): LocalInferenceHardware => ({
+      platform: "Windows",
+      architecture: "Arm64",
+      productName: Option.some("ASUS ProArt P16"),
+      identity: { _tag: "Unavailable", formFactor: "Portable" },
+      processor: Option.some("ARMv9"),
+      chipCores: 20,
+      logicalCpus: 20,
+      cpuPoolCores: 16,
+      totalSystemMemoryBytes: totalUnified,
+      accelerators: [{
+        acceleratorId: accelId,
+        name: "NVIDIA RTX Spark N1X",
+        executors: [{ deviceId: gpuId, backend: "cuda", memoryDomainIds: [system] }],
+      }],
+      activeDeviceId: gpuId,
+      activeDeviceIds: [gpuId],
+      deviceSelectionMode: "automatic",
+      memoryDomains: [{
+        memoryDomainId: system,
+        kind: "UnifiedMemory",
+        totalBytes: totalUnified,
+        availableBytes: Option.some(116 * GiB),
+        allocationCapacityBytes: cap24,
+        configuredLimit: { maxBytes: cap24 },
+      }],
+      modelStorage: Option.none(),
+    })
+
+    const client = {
+      models: { getLocalEnvironment: vi.fn(() => Effect.sync(n1xHw)) },
+      configuration: {
+        getMemoryLimits: vi.fn(() => Effect.succeed({ host: { maxBytes: cap24 } })),
+        setMemoryLimits: vi.fn(),
+      },
+    } as unknown as CliModelsClient
+
+    const showRes = await capture(() =>
+      showMemoryLimits().pipe(
+        Effect.provideService(CliModelsConnection, { connect: Effect.succeed(client) }),
+      ),
+    )
+    expect(showRes.stderr).toBe("")
+    expect(showRes.stdout).toContain("Memory limits: Custom")
+    expect(showRes.stdout).toContain("Unified memory")
+    expect(showRes.stdout).not.toContain("120 GB")
+    const jsonRes = await capture(() =>
+      showMemoryLimits({ json: true }).pipe(
+        Effect.provideService(CliModelsConnection, { connect: Effect.succeed(client) }),
+      ),
+    )
+    const parsed = JSON.parse(jsonRes.stdout)
+    expect(parsed.pools[0]).toMatchObject({
+      pool: "Unified memory",
+      kind: "UnifiedMemory",
+      physicalBytes: totalUnified,
+      effectiveBytes: cap24,
+      maxBytes: cap24,
+      reserveBytes: null,
+    })
+  })
+
   it("maps --device N to the same GPU order as devices list and devices set when raw GPU 2 is active (#588)", async () => {
     const system = LocalInferenceMemoryDomainIdSchema.make("system")
     const vramA = LocalInferenceMemoryDomainIdSchema.make("vram-a")

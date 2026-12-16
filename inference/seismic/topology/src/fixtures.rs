@@ -149,6 +149,13 @@ pub mod recorded {
         super::topology(&super::gb10())
     }
 
+    /// Windows 11 ARM64 RTX Spark N1X (`sm_121`, Issue #630): 128 GB physical
+    /// unified memory split into a 96 GiB DXGI dedicated GPU carve-out and
+    /// 30.5 GiB Windows host-visible RAM (`cuDeviceTotalMem` ~111.77 GiB).
+    pub fn rtx_spark_n1x_windows() -> DeviceTopology {
+        super::topology(&super::rtx_spark_n1x_windows())
+    }
+
     /// Strix Halo on Linux (#199, RADV heaps of report 42266).
     pub fn strix_halo_linux() -> DeviceTopology {
         super::topology(&super::strix_halo_linux())
@@ -619,6 +626,46 @@ pub fn gb10() -> Reports {
         NVIDIA_VULKAN_MAX_ALLOCATION,
         None,
     ));
+    reports
+}
+
+/// Windows 11 ARM64 RTX Spark N1X (`sm_121`, ASUS ProArt P16 H7607BA,
+/// Issue #630): 128 GB physical unified memory split by Windows/BIOS into a
+/// 96 GiB (`98,304 MiB`) DXGI dedicated GPU pool and 30.5 GiB Windows
+/// host-visible RAM (`GlobalMemoryStatusEx.ullTotalPhys = 32,742,236,160`).
+pub const RTX_SPARK_N1X_WINDOWS_HOST: u64 = 32_742_236_160;
+pub const RTX_SPARK_N1X_WINDOWS_DEDICATED: u64 = 98_304 << 20;
+pub const RTX_SPARK_N1X_WINDOWS_CUDA_TOTAL: u64 = 120_010_272_768;
+pub const RTX_SPARK_N1X_WINDOWS_UUID: [u8; 16] = [
+    0x63, 0x00, 0x12, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x06, 0x30,
+];
+pub const RTX_SPARK_N1X_WINDOWS_LUID: [u8; 8] = [0x30, 0x06, 0x12, 0x10, 0, 0, 0, 0];
+
+pub fn rtx_spark_n1x_windows() -> Reports {
+    let mut reports = windows_host(RTX_SPARK_N1X_WINDOWS_HOST, STRIX_HALO_WINDOWS_OS);
+    reports.adapters.push(AdapterReport {
+        luid: RTX_SPARK_N1X_WINDOWS_LUID,
+        dedicated: RTX_SPARK_N1X_WINDOWS_DEDICATED,
+        shared: RTX_SPARK_N1X_WINDOWS_HOST / 2,
+    });
+    reports.cuda.push(cuda(CudaReport {
+        uuid: RTX_SPARK_N1X_WINDOWS_UUID,
+        luid: Some(RTX_SPARK_N1X_WINDOWS_LUID),
+        name: "NVIDIA RTX Spark N1X".into(),
+        driver: "cuda driver 13.0".into(),
+        admission: Ok(()),
+        total: RTX_SPARK_N1X_WINDOWS_CUDA_TOTAL,
+        max_allocation: RTX_SPARK_N1X_WINDOWS_CUDA_TOTAL,
+        allocation_granularity: CUDA_DEVICE_GRANULARITY,
+        integrated: true,
+        prefers_direct_prefill: true,
+        l2: Some(GB10_CUDA_L2),
+        host_node: HostNode::Any,
+        memory: CudaMemory::Host,
+        kinds: Vec::new(),
+        properties: None,
+        peers: Vec::new(),
+    }));
     reports
 }
 

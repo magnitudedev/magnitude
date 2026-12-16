@@ -192,13 +192,19 @@ pub fn place(
 
 /// Whether `executor` on `topology` mirrors `Region::Upload` from pinned host
 /// memory into device-local VRAM (`Contract::DeviceOnly`) before GPU kernels
-/// read it: discrete CUDA GPUs (`BackendName::Cuda` whose `DeviceOnly` storage
-/// lies outside `HostRam`).
+/// read it: discrete CUDA GPUs (`BackendName::Cuda` whose physical device owns
+/// discrete memory across PCIe, matching runtime `!service.memory_is_host()`).
 pub fn mirrors_upload_to_device(
     topology: &crate::DeviceTopology,
     executor: &crate::Executor,
 ) -> bool {
     if executor.backend() != seismic_lang::registry::BackendName::Cuda {
+        return false;
+    }
+    if topology
+        .physical_device(executor.physical())
+        .is_some_and(|physical| physical.memory() == crate::DeviceMemory::Host)
+    {
         return false;
     }
     let host_ram = topology.host_ram().id();

@@ -1701,17 +1701,35 @@ impl ExpertBank {
                     return fits;
                 }
                 if unwired_uma {
+                    let is_wddm = device.is_wddm();
+                    let prefill_commit_reserve = prefill_idle_host_bytes
+                        .saturating_add(prefill_idle_class_bytes);
                     let sample_uma = || {
                         let estimate = ledger.estimate();
                         let sample = device.host_sample();
                         let live_grant = device.unified_heap_headroom();
-                        let headroom = estimate.live_uma_bank_headroom_with_grant(
+                        let raw_headroom = estimate.live_uma_bank_headroom_with_grant(
                             &sample,
                             live_grant,
                             prefill_idle_class_bytes,
                             0,
                             self_reserved_unbacked,
                         );
+                        // Under Windows WDDM, every `cuMemAlloc` / GPU allocation in an
+                        // OS-unmanaged carve-out still consumes Windows virtual commit charge
+                        // 1:1 while `with_dedicated_free` adds the carve-out atop host supply
+                        // (masking tight `commit_balance`). Bound growth by live Windows commit
+                        // headroom so bank growth never exhausts commit charge needed for
+                        // prefill, streamed table uploads, or WDDM submissions (#630).
+                        let headroom = if is_wddm {
+                            wddm_local_commit_bounded_headroom(
+                                raw_headroom,
+                                seismic::host_commit_headroom(),
+                                prefill_commit_reserve,
+                            )
+                        } else {
+                            raw_headroom
+                        };
                         let obs = UmaGuardSample {
                             headroom,
                             pressure: sample.pressure,

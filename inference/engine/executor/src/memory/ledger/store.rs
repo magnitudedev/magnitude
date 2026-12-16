@@ -1542,6 +1542,18 @@ pub(crate) fn device_grant(
             }
             seismic::GrantKind::HostLimit => {
                 let (limit, dedicated) = unified_totals(seismic::GrantKind::HostLimit);
+                if dedicated > 0 {
+                    if let Some(grant) = sample.grant {
+                        let left = grant.left.min(limit);
+                        let dedicated_left = grant.device_local_left.unwrap_or(left).min(dedicated);
+                        return DeviceGrant::HostBudget {
+                            capacity: limit,
+                            left,
+                            dedicated,
+                            dedicated_left,
+                        };
+                    }
+                }
                 DeviceGrant::HostLimit { limit, dedicated }
             }
             seismic::GrantKind::HostBudget => {
@@ -1811,6 +1823,107 @@ mod tests {
             .read_granted(&sample, grant);
         assert_eq!(reading.device.capacity(), expected_total);
         assert_eq!(reading.device.budget(), live_left);
+    }
+
+    /// Regression for #630: Windows 11 ARM64 RTX Spark N1X (`sm_121`, 30.5 GiB
+    /// Windows host RAM + 96 GiB DXGI GPU carve-out):
+    /// 1. When live carve-out headroom (`sample.grant`) is reported, `device_grant`
+    ///    upgrades `GrantKind::HostLimit` to `DeviceGrant::HostBudget` with exact
+    ///    `dedicated_left` so allocated GPU carve-out memory is never double-counted
+    ///    as phantom free host supply and bank growth stops cleanly before draining
+    ///    Windows host RAM.
+    /// 2. Setting `--ram-max 24GiB` (`user_cap = 24 GiB`) clamps `capacity()`,
+    ///    `budget()`, `bank_budget()`, and `live_uma_bank_headroom_with_grant()` to
+    ///    `<= 24 GiB` (NEVER `24 + 96 = 120 GiB`).
+    #[test]
+    fn windows_rtx_spark_n1x_tracks_live_carveout_and_enforces_ram_max_cap() {
+        const GIB: u64 = 1 << 30;
+        let topology = recorded::rtx_spark_n1x_windows();
+        let cuda = topology
+            .executors()
+            .iter()
+            .find(|exec| exec.backend() == BackendName::Cuda)
+            .expect("RTX Spark N1X Windows CUDA executor");
+        assert!(executor_shares_host(&topology, cuda));
+
+        let scope = Ledgers::new();
+        let host = windows_host_sample(
+            seismic::fixtures::RTX_SPARK_N1X_WINDOWS_HOST,
+            20 * GIB,
+        );
+        let mut sample = Sample::scripted(scope.changes(), host);
+        let live_left = 88 * GIB;
+        let live_ded_left = 72 * GIB;
+        sample.grant = Some(seismic::memory::Grant {
+            left: live_left,
+            device_local_left: Some(live_ded_left),
+            max_block_left: None,
+        });
+
+        let grant = device_grant(&topology, cuda, &sample);
+        match grant {
+            DeviceGrant::HostBudget { capacity, left, dedicated, dedicated_left } => {
+                assert_eq!(capacity, seismic::fixtures::RTX_SPARK_N1X_WINDOWS_CUDA_TOTAL);
+                assert_eq!(left, live_left);
+                assert_eq!(dedicated, seismic::fixtures::RTX_SPARK_N1X_WINDOWS_DEDICATED);
+                assert_eq!(dedicated_left, live_ded_left);
+            }
+            other => panic!("expected HostBudget for live split-carveout CUDA, got {other:?}"),
+        }
+
+        let (ledgers, reading) =
+            DeviceLedgers::unified_in(&scope, Arc::new(LoadShape { stores: Vec::new() }))
+                .read_granted(&sample, grant);
+        assert_eq!(
+            reading.device.capacity(),
+            seismic::fixtures::RTX_SPARK_N1X_WINDOWS_CUDA_TOTAL
+        );
+        assert_eq!(reading.device.budget(), live_left);
+
+        // When the 96 GiB carve-out is full (`device_local_left = 0`) and host RAM is tight
+        // (1 GiB free, below `cache_reserve`), `live_uma_bank_headroom_with_grant` MUST drop to 0
+        // instead of adding a phantom 96 GiB carve-out and exhausting Windows host RAM.
+        let tight_host = windows_host_sample(
+            seismic::fixtures::RTX_SPARK_N1X_WINDOWS_HOST,
+            GIB,
+        );
+        let exhausted_carveout = seismic::memory::Grant {
+            left: 16 * GIB,
+            device_local_left: Some(0),
+            max_block_left: None,
+        };
+        let headroom = reading.device.live_uma_bank_headroom_with_grant(
+            &tight_host,
+            Some(exhausted_carveout),
+            0,
+            0,
+            0,
+        );
+        assert_eq!(
+            headroom, 0,
+            "exhausted carve-out with tight Windows host RAM must yield 0 bank growth headroom"
+        );
+
+        // Bug 2 (#630): `--ram-max 24GiB` on 30.5 GiB + 96 GiB unified pool MUST clamp
+        // capacity, budget, elastic bank budget, and live incremental headroom to <= 24 GiB.
+        let mut capped_host = host;
+        capped_host.user_cap = Some(24 * GIB);
+        let mut capped_sample = Sample::scripted(scope.changes(), capped_host);
+        capped_sample.grant = sample.grant;
+        let capped_grant = device_grant(&topology, cuda, &capped_sample);
+        let capped_reading = ledgers.read_granted(&capped_sample, capped_grant);
+        assert_eq!(capped_reading.device.capacity(), 24 * GIB);
+        assert_eq!(capped_reading.device.budget(), 24 * GIB);
+        assert!(capped_reading.device.bank_budget() <= 24 * GIB);
+        assert!(
+            capped_reading.device.live_uma_bank_headroom_with_grant(
+                &capped_host,
+                capped_sample.grant,
+                0,
+                0,
+                0,
+            ) <= 24 * GIB
+        );
     }
 
     /// Every available executor of every recorded machine whose ledgers

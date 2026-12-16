@@ -855,6 +855,73 @@ pub mod device {
         driver.map(|(available, excess)| crate::HostTierHeadroom { available, excess })
     }
 
+    /// Derive a live unified CUDA grant `(left, device_local_left)` for a
+    /// split-carveout unified CUDA device (such as Windows WDDM RTX Spark N1X
+    /// with a 96 GiB DXGI GPU carve-out beside 30.5 GiB Windows host RAM,
+    /// Issue #630):
+    /// - `device_local_left` tracks only the genuinely unused bytes of the
+    ///   OS-unmanaged `dedicated` carve-out (bounded by both DXGI local
+    ///   headroom / usage and `cuMemGetInfo` usage) so allocated GPU carve-out
+    ///   memory and competing `dwm.exe` occupancy are never double-counted as
+    ///   phantom free host supply.
+    /// - `left` tracks overall live CUDA headroom across the device's full
+    ///   grant (`cuMemGetInfo().free_bytes`, bounded by live DXGI local
+    ///   headroom + any shared CUDA pool above `dedicated` so idle-process
+    ///   WDDM contention surfaces immediately).
+    /// - Returns `None` when `dedicated == 0` (non-carveout UMA CUDA such as
+    ///   Linux GB10) or when neither DXGI nor `cuMemGetInfo` answered.
+    pub(crate) fn cuda_carveout_grant(
+        dedicated: u64,
+        dxgi: Option<seismic_discovery::DxgiVideoMemory>,
+        cuda: Option<seismic_cuda::MemoryInfo>,
+    ) -> Option<crate::memory::Grant> {
+        if dedicated == 0 {
+            return None;
+        }
+        let dxgi = dxgi.filter(|d| d.budget > 0);
+        match (dxgi, cuda) {
+            (Some(d), Some(c)) => {
+                let cuda_used = c.total_bytes.saturating_sub(c.free_bytes);
+                let dxgi_headroom = d.headroom();
+                let device_local_left = dxgi_headroom
+                    .min(dedicated.saturating_sub(d.current_usage))
+                    .min(dedicated.saturating_sub(cuda_used))
+                    .min(c.free_bytes);
+                let dxgi_total_left = if d.budget <= dedicated {
+                    dxgi_headroom.saturating_add(c.total_bytes.saturating_sub(dedicated))
+                } else {
+                    dxgi_headroom
+                };
+                let left = c.free_bytes.min(dxgi_total_left);
+                Some(crate::memory::Grant {
+                    left,
+                    device_local_left: Some(device_local_left),
+                    max_block_left: None,
+                })
+            }
+            (Some(d), None) => {
+                let dxgi_headroom = d.headroom();
+                let device_local_left =
+                    dxgi_headroom.min(dedicated.saturating_sub(d.current_usage));
+                Some(crate::memory::Grant {
+                    left: dxgi_headroom,
+                    device_local_left: Some(device_local_left),
+                    max_block_left: None,
+                })
+            }
+            (None, Some(c)) => {
+                let cuda_used = c.total_bytes.saturating_sub(c.free_bytes);
+                let device_local_left = dedicated.saturating_sub(cuda_used).min(c.free_bytes);
+                Some(crate::memory::Grant {
+                    left: c.free_bytes,
+                    device_local_left: Some(device_local_left),
+                    max_block_left: None,
+                })
+            }
+            (None, None) => None,
+        }
+    }
+
     impl DeviceInner {
         /// The device did work, a submission or an allocation: its test
         /// ran there (`seismic_lang::registry::TestDevice::ran`).
@@ -1010,10 +1077,57 @@ pub mod device {
             }
             Some(crate::DeviceLocalHeadroom { budget, left })
         }
-        /// Live read-only Vulkan heap headroom (`left`, `device_local_left`,
-        /// `max_block_left`) on a unified Vulkan device (`DeviceMemory::Host`)
-        /// without mutating driver-memory charges, for per-block elastic bank
-        /// growth guards; `None` on discrete or non-Vulkan devices.
+        /// Dedicated OS-unmanaged carve-out bytes spanned by this unified
+        /// device's `DeviceOnly` placement (`StoreKind::DeviceMemory`), or `0`
+        /// on discrete devices and non-carveout UMA hosts (such as Linux GB10
+        /// or Apple Silicon).
+        fn unified_dedicated_carveout_bytes(&self) -> u64 {
+            let unified_host = self
+                .topology
+                .physical_device(self.info.physical())
+                .is_some_and(|physical| physical.memory() == seismic_topology::DeviceMemory::Host);
+            if !unified_host {
+                return 0;
+            }
+            self.info
+                .paths(seismic_topology::Contract::DeviceOnly)
+                .iter()
+                .filter_map(|id| self.topology.access_path(*id))
+                .filter(|path| {
+                    self.topology.store(path.store()).is_some_and(|store| {
+                        matches!(store.kind(), seismic_topology::StoreKind::DeviceMemory(_))
+                    })
+                })
+                .filter_map(|path| path.grant().map(|grant| grant.bytes.value))
+                .fold(0u64, u64::saturating_add)
+        }
+        /// Live GPU carve-out grant (`left`, `device_local_left`) for a
+        /// split-carveout unified CUDA device (`memory_is_host && dedicated > 0`,
+        /// e.g. Windows WDDM RTX Spark N1X with a 96 GiB GPU pool beside
+        /// 30.5 GiB Windows host RAM). Returns `None` on non-carveout UMA CUDA
+        /// (Linux GB10) where all memory is OS-managed host RAM tracked
+        /// directly by `HostSample`.
+        fn unified_cuda_carveout_grant(
+            &self,
+            opened: &crate::backends::CudaOpened,
+        ) -> Option<crate::memory::Grant> {
+            let dedicated = self.unified_dedicated_carveout_bytes();
+            if dedicated == 0 {
+                return None;
+            }
+            let service = opened.service();
+            let dxgi = service
+                .luid()
+                .and_then(seismic_discovery::dxgi_local_video_memory);
+            let cuda = service.memory_info().ok();
+            cuda_carveout_grant(dedicated, dxgi, cuda)
+        }
+        /// Live read-only unified device grant (`left`, `device_local_left`,
+        /// and optional `max_block_left`) on a unified Vulkan device or a
+        /// split-carveout unified CUDA device (`DeviceMemory::Host` with a
+        /// dedicated carve-out store) without mutating driver-memory charges,
+        /// for per-block elastic bank growth guards; `None` on discrete
+        /// devices, Metal, CPU, and non-carveout UMA CUDA (Linux GB10).
         pub fn unified_heap_headroom(&self) -> Option<crate::memory::Grant> {
             let unified_host = self
                 .topology
@@ -1032,6 +1146,7 @@ pub mod device {
                         max_block_left: Some(h.max_block_left),
                     })
                 }
+                OpenedKind::Cuda(opened) => self.unified_cuda_carveout_grant(opened),
                 _ => None,
             }
         }
@@ -1271,6 +1386,7 @@ pub mod device {
                         max_block_left: Some(h.max_block_left),
                     })
                 }
+                OpenedKind::Cuda(opened) => self.unified_cuda_carveout_grant(opened),
                 #[cfg(target_os = "macos")]
                 OpenedKind::Metal(opened) => {
                     opened.service().request_residency();
@@ -5149,6 +5265,101 @@ pub mod kernel {
             pool.wait_release_idle();
             assert_eq!(tally.held(), absent, "stale cached SlabReach must not keep freed pool blocks alive");
             assert_eq!(logical.extents(), &[16, 2]);
+        }
+
+        #[test]
+        fn cuda_carveout_grant_tracks_live_dedicated_and_total_headroom() {
+            const GIB: u64 = 1 << 30;
+            let dedicated = 96 * GIB;
+            let cuda_total = 112 * GIB;
+
+            // Non-carveout UMA CUDA (Linux GB10) returns None.
+            assert!(super::super::device::cuda_carveout_grant(
+                0,
+                None,
+                Some(seismic_cuda::MemoryInfo { free_bytes: 100 * GIB, total_bytes: 120 * GIB }),
+            )
+            .is_none());
+
+            // NUMA-style DXGI LOCAL (96 GiB carve-out) + CUDA total (112 GiB), 24 GiB allocated.
+            let grant = super::super::device::cuda_carveout_grant(
+                dedicated,
+                Some(seismic_discovery::DxgiVideoMemory {
+                    budget: dedicated,
+                    current_usage: 24 * GIB,
+                }),
+                Some(seismic_cuda::MemoryInfo {
+                    free_bytes: 88 * GIB,
+                    total_bytes: cuda_total,
+                }),
+            )
+            .expect("split-carveout CUDA grant");
+            assert_eq!(grant.device_local_left, Some(72 * GIB));
+            assert_eq!(grant.left, 88 * GIB);
+
+            // External `dwm.exe` lowers DXGI local budget by 10 GiB while idle `cuMemGetInfo` lags.
+            let contended = super::super::device::cuda_carveout_grant(
+                dedicated,
+                Some(seismic_discovery::DxgiVideoMemory {
+                    budget: 86 * GIB,
+                    current_usage: 24 * GIB,
+                }),
+                Some(seismic_cuda::MemoryInfo {
+                    free_bytes: 88 * GIB,
+                    total_bytes: cuda_total,
+                }),
+            )
+            .expect("contended grant");
+            assert_eq!(contended.device_local_left, Some(62 * GIB));
+            assert_eq!(contended.left, 78 * GIB);
+
+            // UMA-style DXGI LOCAL reporting full 112 GiB pool: `device_local_left` still
+            // subtracts `current_usage` from `dedicated` (never double-counting the 16 GiB
+            // shared overlap already counted in Windows host RAM).
+            let uma_dxgi = super::super::device::cuda_carveout_grant(
+                dedicated,
+                Some(seismic_discovery::DxgiVideoMemory {
+                    budget: cuda_total,
+                    current_usage: 24 * GIB,
+                }),
+                Some(seismic_cuda::MemoryInfo {
+                    free_bytes: 88 * GIB,
+                    total_bytes: cuda_total,
+                }),
+            )
+            .expect("UMA DXGI grant");
+            assert_eq!(uma_dxgi.device_local_left, Some(72 * GIB));
+            assert_eq!(uma_dxgi.left, 88 * GIB);
+
+            // Once all 96 GiB of the carve-out are allocated, `device_local_left` hits 0
+            // so `with_dedicated_free` adds zero phantom free supply atop Windows host RAM.
+            let carveout_full = super::super::device::cuda_carveout_grant(
+                dedicated,
+                Some(seismic_discovery::DxgiVideoMemory {
+                    budget: dedicated,
+                    current_usage: dedicated,
+                }),
+                Some(seismic_cuda::MemoryInfo {
+                    free_bytes: 16 * GIB,
+                    total_bytes: cuda_total,
+                }),
+            )
+            .expect("full carveout grant");
+            assert_eq!(carveout_full.device_local_left, Some(0));
+            assert_eq!(carveout_full.left, 16 * GIB);
+
+            // CUDA-only fallback (no DXGI) still deducts `cuda_used` from `dedicated`.
+            let cuda_only = super::super::device::cuda_carveout_grant(
+                dedicated,
+                None,
+                Some(seismic_cuda::MemoryInfo {
+                    free_bytes: 88 * GIB,
+                    total_bytes: cuda_total,
+                }),
+            )
+            .expect("CUDA-only fallback grant");
+            assert_eq!(cuda_only.device_local_left, Some(72 * GIB));
+            assert_eq!(cuda_only.left, 88 * GIB);
         }
     }
 }
