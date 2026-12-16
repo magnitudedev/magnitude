@@ -29,6 +29,12 @@ impl Fetched {
             // writes alone until the job ends (`Reader::submit`).
             unsafe { std::ptr::copy_nonoverlapping(bytes[part.from..].as_ptr(), part.sink.as_ptr(), part.length) };
         }
+        // Drain per-core x86 write-combining buffers when `part.sink` points
+        // into device-mapped `vkMapMemory` (`Contract::Upload`) storage before
+        // signaling completion to another thread or opening a GPU gate (#612).
+        if !piece.parts.is_empty() {
+            std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        }
         *scratch = Some(buffer);
     }
 }

@@ -2,8 +2,13 @@
 // into coherent scratch, in A, the last arriving workgroup of each channel tile
 // joining them (`lib/routed/output_sum.glsl`). The Vulkan form of
 // `cuda/routed_output.cu`.
-layout(buffer_reference, scalar, buffer_reference_align = 2) coherent buffer routed_output_coherent_u16 { uint16_t v; };
-layout(buffer_reference, scalar, buffer_reference_align = 4) coherent buffer routed_output_arrival_u32 { uint v; };
+// Under `#pragma use_vulkan_memory_model`, place `devicecoherent` directly on
+// the block member `v` (not `coherent` on the block, which emits QueueFamily
+// scope and omits Device-scope MakePointerAvailable/MakePointerVisible —
+// matching `lib/streaming/control.glsl` and `ROUTED_OUTPUT_ARRIVE_LAST`'s
+// `gl_ScopeDevice` barriers).
+layout(buffer_reference, scalar, buffer_reference_align = 2) buffer routed_output_coherent_u16 { devicecoherent uint16_t v; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer routed_output_arrival_u32 { devicecoherent uint v; };
 
 #define ROUTED_SOURCE_ROWS SEISMIC_DIM_XS
 #define ROUTED_PROJECTED_KIND ROUTED_ACT

@@ -842,16 +842,17 @@ impl ExecutionPlanDraft {
                 }
             }
         }
-        // On unified memory (`whole_budget.host.is_none()`), where OS page cache
+        // On OS-reclaimable unified memory (`whole_budget.allows_startup_fallback()`
+        // — macOS Metal `WiredUnified` and CPU-only `Host`), where OS page cache
         // can reclaim as elastic KV grows on demand, allow the startup-demand
         // fallback only after full-demand resident placement (including the
         // drafting-slot and prefill-row step-downs) did not fit live headroom.
-        // Never apply startup fallback on discrete GPUs (`host.is_some()`):
-        // external VRAM held by other GPU processes is not OS-reclaimable cache,
-        // and admitting `WholeForm::Resident` above live VRAM leaves no room for
-        // the elastic prefill arena or KV cache instead of stepping down or
-        // streaming cleanly through the host tier.
-        if whole_budget.host.is_none() && whole_budget.live_below_capacity() {
+        // Never apply startup fallback on discrete GPUs (`host.is_some()`) OR
+        // driver-grant-capped unwired unified APUs (Linux `amdgpu` TTM / Windows
+        // WDDM `UnwiredUnified`): kernel TTM/WDDM ceilings are not reclaimable OS
+        // page cache, and admitting non-elastic `WholeForm::Resident` above live
+        // headroom exhausts TTM/VRAM instead of streaming cleanly (#612).
+        if whole_budget.allows_startup_fallback() && whole_budget.live_below_capacity() {
             let mut fallback_figures = PlacementFigures {
                 pricing: self.device.graph_pricing,
                 form: None,
@@ -926,7 +927,7 @@ impl ExecutionPlanDraft {
             figures.resident = Some(Need { fit: Some(fit), terms: NeedTerms::of(&resident, charge.charge())? });
             if fit.short.is_some() {
                 if allow_startup_fallback
-                    && whole_budget.host.is_none()
+                    && whole_budget.allows_startup_fallback()
                     && whole_budget.live_below_capacity()
                     && whole_budget.fits_resident_capacity(&resident, charge.charge(), places)?
                 {
