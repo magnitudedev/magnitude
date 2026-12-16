@@ -1,38 +1,30 @@
 import { useEffect, useRef, useState } from "react"
 import { Result, useAtomSet, useAtomValue } from "@effect-atom/atom-react"
+import { Popover } from "@base-ui/react/popover"
 import { Option } from "effect"
 import type { ApplicationPage, MainPage } from "@magnitudedev/client-common"
-import { selectedChat, useAgentClient } from "@magnitudedev/client-common"
-import type { ChatSummary } from "@magnitudedev/sdk"
+import { selectedSession, useAgentClient } from "@magnitudedev/client-common"
+import { SESSION_TITLE_MAX_LENGTH, type SessionSummary } from "@magnitudedev/sdk"
 import { CircleNotchIcon, DotsThreeIcon, PencilSimpleIcon, TrashIcon } from "@phosphor-icons/react"
 import { ConfirmDialog } from "../confirm-dialog"
-import { CHAT_TITLE_MAX_LENGTH, renameOf } from "./rename"
+import { renameOf } from "./rename"
 import { ChatListSkeleton } from "./skeletons"
 
 const PAGE = 30
 
 export type SidebarServiceState = "starting" | "ready" | "unavailable"
 
-function Row({ chat, current, open }: { chat: ChatSummary; current: boolean; open: () => void }) {
+function Row({ session, current, open }: { session: SessionSummary; current: boolean; open: () => void }) {
   const client = useAgentClient()
-  const rename = useAtomSet(client.Chat.RenameChat)
-  const remove = useAtomSet(client.Chat.RemoveChat)
-  const select = useAtomSet(selectedChat)
-  const selected = useAtomValue(selectedChat)
+  const rename = useAtomSet(client.Session.RenameSession)
+  const remove = useAtomSet(client.Session.RemoveSession)
+  const select = useAtomSet(selectedSession)
+  const selected = useAtomValue(selectedSession)
   const [menu, setMenu] = useState(false)
   const [editing, setEditing] = useState<string | null>(null)
   const [confirming, setConfirming] = useState(false)
-  const menuRef = useRef<HTMLDivElement>(null)
-  useEffect(() => {
-    if (!menu) return
-    const close = (event: MouseEvent) => {
-      if (!menuRef.current?.contains(event.target as Node)) setMenu(false)
-    }
-    document.addEventListener("mousedown", close)
-    return () => document.removeEventListener("mousedown", close)
-  }, [menu])
   const save = (title: string) => {
-    Option.map(renameOf({ chatId: chat.id, from: chat.title }, title), rename)
+    Option.map(renameOf({ sessionId: session.id, from: session.title }, title), rename)
     setEditing(null)
   }
   return (
@@ -41,7 +33,7 @@ function Row({ chat, current, open }: { chat: ChatSummary; current: boolean; ope
         <input
           autoFocus
           aria-label="Chat name"
-          maxLength={CHAT_TITLE_MAX_LENGTH}
+          maxLength={SESSION_TITLE_MAX_LENGTH}
           className="chat-list-rename"
           value={editing}
           onChange={(event) => setEditing(event.target.value)}
@@ -52,38 +44,40 @@ function Row({ chat, current, open }: { chat: ChatSummary; current: boolean; ope
           }}
         />
       ) : (
-        <button type="button" className="chat-list-title" title={chat.title} onClick={open} aria-current={current ? "page" : undefined}>
-          <span className="min-w-0 flex-1 truncate">{chat.title}</span>
-          <span className="chat-list-status">{chat.running && <ChatInProgress />}</span>
+        <button type="button" className="chat-list-title" title={session.title} onClick={open} aria-current={current ? "page" : undefined}>
+          <span className="min-w-0 flex-1 truncate">{session.title}</span>
+          <span className="chat-list-status">{session.running && <ChatInProgress />}</span>
         </button>
       )}
       {editing === null && (
-        <div className="relative" ref={menuRef}>
-          <button type="button" aria-label={`Options for ${chat.title}`} aria-expanded={menu} className="chat-list-more" onClick={() => setMenu(!menu)}>
+        <Popover.Root open={menu} onOpenChange={setMenu}>
+          <Popover.Trigger aria-label={`Options for ${session.title}`} className="chat-list-more">
             <DotsThreeIcon weight="bold" />
-          </button>
-          {menu && (
-            <div role="menu" className="chat-list-menu">
-              <button type="button" role="menuitem" onClick={() => { setMenu(false); setEditing(chat.title) }}>
-                <PencilSimpleIcon /> Rename
-              </button>
-              <button type="button" role="menuitem" className="chat-list-danger" onClick={() => { setMenu(false); setConfirming(true) }}>
-                <TrashIcon /> Delete
-              </button>
-            </div>
-          )}
-        </div>
+          </Popover.Trigger>
+          <Popover.Portal>
+            <Popover.Positioner side="bottom" align="end" sideOffset={4} className="isolate z-50">
+              <Popover.Popup role="menu" className="chat-list-menu">
+                <button type="button" role="menuitem" onClick={() => { setMenu(false); setEditing(session.title) }}>
+                  <PencilSimpleIcon /> Rename
+                </button>
+                <button type="button" role="menuitem" className="chat-list-danger" onClick={() => { setMenu(false); setConfirming(true) }}>
+                  <TrashIcon /> Delete
+                </button>
+              </Popover.Popup>
+            </Popover.Positioner>
+          </Popover.Portal>
+        </Popover.Root>
       )}
       <ConfirmDialog
         open={confirming}
         onOpenChange={setConfirming}
         title="Delete this chat?"
-        description={`“${chat.title}” and its messages will be deleted.`}
+        description={`“${session.title}” and its messages will be deleted. Files the agent changed stay as they are.`}
         confirmLabel="Delete"
         destructive
         onConfirm={() => {
-          remove({ chatId: chat.id })
-          if (selected === chat.id) select(null)
+          remove({ sessionId: session.id })
+          if (selected === session.id) select(null)
           setConfirming(false)
         }}
       />
@@ -98,13 +92,12 @@ function ChatInProgress() {
 
 /**
  * The Chat tab's status: while another page shows, and with it no list of chats, a spinner while any recent chat has a
- * response in progress; on Chat, each chat's row shows its own. It reads the chat list's first page, which ACN tells
- * of each response's start and end, so it follows them without a timer.
+ * response in progress; on Chat, each chat's row shows its own.
  */
 export function ChatTabStatus({ page }: { page: MainPage }) {
   const client = useAgentClient()
-  const listed = useAtomValue(client.Chat.ListChats({ offset: 0, limit: PAGE })).result
-  return page !== "chat" && Result.isSuccess(listed) && listed.value.chats.some((chat) => chat.running) ? <ChatInProgress /> : null
+  const listed = useAtomValue(client.Session.ListSessions({ offset: 0, limit: PAGE })).result
+  return page !== "chat" && Result.isSuccess(listed) && listed.value.sessions.some((session) => session.running) ? <ChatInProgress /> : null
 }
 
 /**
@@ -143,9 +136,9 @@ function ChatListPage({ offset, last, more, navigate, onNavigate }: {
   onNavigate: (() => void) | undefined
 }) {
   const client = useAgentClient()
-  const listed = useAtomValue(client.Chat.ListChats({ offset, limit: PAGE })).result
-  const selected = useAtomValue(selectedChat)
-  const select = useAtomSet(selectedChat)
+  const listed = useAtomValue(client.Session.ListSessions({ offset, limit: PAGE })).result
+  const selected = useAtomValue(selectedSession)
+  const select = useAtomSet(selectedSession)
   const end = useRef<HTMLDivElement>(null)
   const hasMore = Result.isSuccess(listed) && listed.value.hasMore
   useEffect(() => {
@@ -158,15 +151,15 @@ function ChatListPage({ offset, last, more, navigate, onNavigate }: {
   if (Result.isInitial(listed)) return offset === 0 ? <ChatListSkeleton /> : <ChatListSkeleton rows={2} />
   if (Result.isFailure(listed)) return offset === 0 ? <p className="chat-list-empty">Couldn’t load chats.</p> : null
   if (!Result.isSuccess(listed)) return null
-  if (offset === 0 && listed.value.chats.length === 0) return <p className="chat-list-empty">No chats yet.</p>
+  if (offset === 0 && listed.value.sessions.length === 0) return <p className="chat-list-empty">No chats yet.</p>
   return <>
-    {listed.value.chats.map((chat) => (
+    {listed.value.sessions.map((session) => (
       <Row
-        key={chat.id}
-        chat={chat}
-        current={selected === chat.id}
+        key={session.id}
+        session={session}
+        current={selected === session.id}
         open={() => {
-          select(chat.id)
+          select(session.id)
           navigate("chat")
           onNavigate?.()
         }}

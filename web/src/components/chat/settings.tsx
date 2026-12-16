@@ -1,7 +1,7 @@
 import { formatStopSequences, parseStopSequences } from "./stop-sequences"
 import { useState, type ReactNode } from "react"
 import { Option } from "effect"
-import type { ChatDefaultsKey, ChatRequestSettings } from "@magnitudedev/client-common"
+import type { ChatDefaultsKey, SessionRequestSettings } from "@magnitudedev/client-common"
 import { CaretDownIcon, CaretRightIcon } from "@phosphor-icons/react"
 import { Input } from "../ui/input"
 import { none, number, value } from "./shared"
@@ -67,8 +67,8 @@ export function ChatSettingsFields({
   maxOutput,
   changed: differs,
 }: {
-  settings: ChatRequestSettings
-  patch: (change: Partial<ChatRequestSettings>) => void
+  settings: SessionRequestSettings
+  patch: (change: Partial<SessionRequestSettings>) => void
   context?: number
   contextLimit?: number
   contextMode?: "auto-native" | "auto-limited" | "custom"
@@ -132,16 +132,6 @@ export function ChatSettingsFields({
   )
   return (
     <>
-      <Setting title="System prompt" changed={changed("systemPrompt")}>
-        <textarea
-          aria-label="System prompt"
-          rows={4}
-          maxLength={65_536}
-          value={s.systemPrompt}
-          onChange={(e) => patch({ systemPrompt: e.target.value })}
-          className="w-full resize-y rounded-md border border-slate-300 bg-white px-2.5 py-2 text-[13px] leading-5 outline-none focus:border-blue-500 dark:border-slate-700 dark:bg-slate-900"
-        />
-      </Setting>
       <Setting
         title="Temperature"
         value={temperature}

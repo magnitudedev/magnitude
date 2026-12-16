@@ -4,12 +4,14 @@ import { Option, Schema } from "effect"
 import { describe, expect, it } from "vitest"
 import {
   AgentClientProvider,
-  selectedChat,
+  idleLive,
+  selectedSession,
   type AgentClient,
   type ApplicationSession,
+  type WatchedSession,
 } from "@magnitudedev/client-common"
 import { makeSetupModel, providerModelId } from "@magnitudedev/client-common/fixtures/model"
-import { ChatAssistantMessage, InferenceModelsResponseSchema, SessionId, type ChatUpdate, type LocalModelsState } from "@magnitudedev/sdk"
+import { InferenceModelsResponseSchema, ServingModelId, SessionId, StepId, TurnId, type LocalModelsState } from "@magnitudedev/sdk"
 import { SessionProvider } from "../session"
 import type { ServiceObservation } from "../service-view"
 import { ChatPage } from "./chat"
@@ -159,7 +161,7 @@ describe("ChatPage startup loading state", () => {
     defaults?: Result.Result<Record<string, never>, unknown>
     local?: Result.Result<LocalModelsState, unknown>
     chatId?: SessionId | null
-    watched?: Result.Result<ChatUpdate, unknown>
+    watched?: Result.Result<WatchedSession, unknown>
   }) => {
     const localModelsService = { state: Atom.make(local) }
     const client = {
@@ -167,23 +169,30 @@ describe("ChatPage startup loading state", () => {
       Models: {
         ListServableModels: () => Atom.make({ result: servable }),
       },
-      Chat: {
-        WatchChat: () => Atom.make({ result: watched }),
-        ListChatModelDefaults: () => Atom.make({ result: defaults }),
-        StartChat: Atom.make(Result.initial()),
-        SendChatMessage: Atom.make(Result.initial()),
-        RetryChatResponse: Atom.make(Result.initial()),
-        StopChatResponse: Atom.make(Result.initial()),
-        RenameChat: Atom.make(Result.initial()),
+      Files: {
+        SearchMentions: () => Atom.make({ result: Result.success({ candidates: [] }) }),
+      },
+      Skills: {
+        WatchSkills: () => Atom.make({ result: Result.success({ folders: [], skills: [] }) }),
+      },
+      Session: {
+        WatchSession: () => Atom.make({ result: watched }),
+        ListModelDefaults: () => Atom.make({ result: defaults }),
+        SendMessage: Atom.make(Result.initial()),
+        SendNow: Atom.make(Result.initial()),
+        WithdrawMessage: Atom.make(Result.initial()),
+        StopTurn: Atom.make(Result.initial()),
+        RenameSession: Atom.make(Result.initial()),
       },
     } as unknown as AgentClient
     const session = {
+      openPathDialog: Option.none(),
       navigate: () => {
         throw new Error("not expected during static render")
       },
     } as unknown as ApplicationSession
     return renderToStaticMarkup(
-      <RegistryProvider initialValues={[[selectedChat, chatId]]}>
+      <RegistryProvider initialValues={[[selectedSession, chatId]]}>
         <AgentClientProvider tag={client}>
           <SessionProvider session={session}>
             <ChatPage observation={observation} />
@@ -222,6 +231,17 @@ describe("ChatPage startup loading state", () => {
     expect(html).not.toMatch(/<(button|input|textarea|form)\b/)
   })
 
+  it("does not crash when local models settle before servable models arrive", () => {
+    const html = renderChat({
+      observation: { service: Result.success({ _tag: "Ready" }), tray: Option.none(), canRetry: true },
+      servable: Result.initial(),
+      defaults: Result.success({}),
+      local: Result.success(localState(true)),
+    })
+    expect(html).toContain("Loading chat…")
+    expect(html).toContain('data-slot="skeleton"')
+  })
+
   it("renders the interactive composer with the selected model once startup data has settled", () => {
     const html = renderChat({
       observation: { service: Result.success({ _tag: "Ready" }), tray: Option.none(), canRetry: true },
@@ -243,22 +263,31 @@ describe("ChatPage startup loading state", () => {
       models: [{ ...base, legacyAliases: [legacyAlias] }],
     }
     const servedHf = { ...inferenceModel, id: providerModelId, name: "Setup Model" } as unknown as typeof inferenceModel
-    const assistant = Schema.decodeUnknownSync(ChatAssistantMessage)({
-      type: "assistant",
-      id: "resp-1",
-      model: legacyAlias,
-      settings: { systemPrompt: "", stop: [] },
-      started: 100,
-      content: [{ type: "text", text: "Hello from the past", time: { started: 100, ended: 200 } }],
-      end: { time: 200, outcome: { type: "finished", finishReason: "stop" } },
-    })
     const chatId = SessionId.make("legacy-chat")
-    const watched: ChatUpdate = {
+    const watched: WatchedSession = {
       _tag: "open",
-      summary: { id: chatId, title: "Old chat", time: { created: 100, updated: 200 }, running: false },
-      messages: [assistant],
-      live: Option.none(),
-    } as unknown as ChatUpdate
+      view: {
+        session: { id: chatId, title: "Old chat", time: { created: 100, updated: 200 }, messageCount: 1, running: false },
+        model: Option.some(ServingModelId.make(legacyAlias)),
+        context: { used: 100, limit: Option.some(32768) },
+        transcript: {
+          entries: [
+            {
+              _tag: "step",
+              id: StepId.make("step-1"),
+              turnId: TurnId.make("turn-1"),
+              model: ServingModelId.make(legacyAlias),
+              started: 100,
+              parts: [{ _tag: "text", text: "Hello from the past", time: { started: 100, ended: 200 } }],
+              toolCalls: [],
+              end: Option.some({ time: 200, outcome: { _tag: "finished", finishReason: "stop" }, usage: Option.none(), timings: Option.none() }),
+            },
+          ],
+          pending: [],
+        },
+        live: idleLive,
+      },
+    }
     const html = renderChat({
       observation: { service: Result.success({ _tag: "Ready" }), tray: Option.none(), canRetry: true },
       servable: Result.success({ data: [servedHf] }),

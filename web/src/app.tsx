@@ -1,4 +1,6 @@
 import { ChatPage } from "./components/chat"
+import { SidePanel } from "./components/panel/side-panel"
+import { SkillsSettings } from "./components/skills-settings"
 import { ErrorBoundary } from "./components/error-boundary"
 import { ErrorNotice, NoticeAction } from "./components/error-notice"
 import { RestartNotice, reachableAt, restartReason } from "./components/restart-notice"
@@ -22,6 +24,7 @@ import {
   ChartBarIcon,
   GearSixIcon,
   HardDrivesIcon,
+  LightningIcon,
   SlidersIcon,
   WifiHighIcon,
   InfoIcon,
@@ -637,10 +640,11 @@ function SignOutRow() {
     alert={Result.isFailure(signingOut) && !signingOut.waiting ? <ErrorNotice title="Couldn’t sign out" description="Check that this device can still reach Magnitude, then try again." /> : undefined}
     control={<Button size="sm" variant="outline" disabled={signingOut.waiting} onClick={() => run()}>Sign out</Button>} />
 }
-type SettingsTab = "general" | "chat" | "storage" | "network" | "usage" | "about"
+type SettingsTab = "general" | "chat" | "skills" | "storage" | "network" | "usage" | "about"
 const settingsTabs: ReadonlyArray<{ readonly key: SettingsTab; readonly label: string; readonly icon: Icon }> = [
   { key: "general", label: "General", icon: SlidersIcon },
   { key: "chat", label: "Chat", icon: ChatCircleIcon },
+  { key: "skills", label: "Skills", icon: LightningIcon },
   { key: "storage", label: "Storage", icon: HardDrivesIcon },
   { key: "network", label: "Network", icon: WifiHighIcon },
   { key: "usage", label: "Usage", icon: ChartBarIcon },
@@ -710,6 +714,7 @@ function SettingsModal({ observation, initial, onClose }: { observation: Service
           >
             {tab === "general" && <><ThisMachine /><div className="mt-4" /><SettingsStatus observation={observation} /><SettingsGroup><ThemeRow /><LaunchAtLoginRow /><AutomaticUpdatesRow /><HuggingFaceRow /><ModelIdleTimeoutRow /></SettingsGroup></>}
             {tab === "chat" && <ChatModelSettings initialModel={shortcut ?? undefined} onOpenModels={() => { onClose(); navigate("models") }} />}
+            {tab === "skills" && <SkillsSettings onClose={onClose} />}
             {tab === "storage" && <SettingsGroup><ModelStorageRow /><ModelLocationsRow onManage={() => setLocations(true)} /></SettingsGroup>}
             {tab === "network" && <SettingsGroup><NetworkAccessRows /></SettingsGroup>}
             {tab === "usage" && <ServingUsage />}
@@ -822,11 +827,14 @@ export function AppShell({ page, navigate, platform, serviceState, footer, child
   return <div className={narrow ? "relative flex h-screen flex-col bg-slate-50 font-sans text-slate-900 dark:bg-slate-925 dark:text-slate-200" : "relative flex h-screen bg-slate-50 font-sans text-slate-900 dark:bg-slate-925 dark:text-slate-200"}>
     {narrow ? <NarrowBar open={open} onOpen={() => setOpen(true)} /> : <DockedSidebar page={page} navigate={navigate} platform={platform} serviceState={serviceState} />}
     <div className="flex min-h-0 min-w-0 flex-1 flex-col" inert={narrow && open}>
-      <main key={page} className="min-h-0 flex-1 overflow-y-auto">
-        <div data-page-content className={page === "chat" ? `mx-auto flex h-full w-full max-w-[min(100%,72rem)] flex-col px-4 pb-0 pt-5 md:px-10 ${platform === "win32" ? "md:pt-14" : "md:pt-9"}` : narrow ? "mx-auto w-full max-w-6xl px-4 pb-8 pt-5" : `mx-auto w-[calc(100vw-224px)] max-w-[min(100%,72rem)] px-10 pb-9 ${platform === "win32" ? "pt-14" : "pt-9"}`}>
-          {children}
-        </div>
-      </main>
+      <div className="relative flex min-h-0 flex-1">
+        <main key={page} className="min-h-0 min-w-0 flex-1 overflow-y-auto">
+          <div data-page-content className={page === "chat" ? `mx-auto flex h-full w-full max-w-[min(100%,72rem)] flex-col px-4 pb-0 pt-5 md:px-10 ${platform === "win32" ? "md:pt-14" : "md:pt-9"}` : narrow ? "mx-auto w-full max-w-6xl px-4 pb-8 pt-5" : `mx-auto w-[calc(100vw-224px)] max-w-[min(100%,72rem)] px-10 pb-9 ${platform === "win32" ? "pt-14" : "pt-9"}`}>
+            {children}
+          </div>
+        </main>
+        {page === "chat" && serviceState === "ready" && <SidePanel platform={platform} />}
+      </div>
       {footer}
     </div>
     {narrow && open && <NavigationDrawer page={page} navigate={navigate} serviceState={serviceState} onClose={() => setOpen(false)} />}

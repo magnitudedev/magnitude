@@ -82,6 +82,6 @@ export function useChatModels() {
     return limit !== undefined && limit > contextFor(model) ? limit : undefined
   }
   const active = Result.isSuccess(local) ? Option.flatMap(activeLocalModel(local.value), ({ model }) => localModelProviderModelId(model)) : Option.none<string>()
-  const preferred = Option.getOrUndefined(Option.filter(active, (id) => models.some((model) => model.id === id))) ?? models[0]?.id
+  const preferred: string | undefined = Option.getOrUndefined(Option.filter(active, (id) => models.some((model) => model.id === id))) ?? models.at(0)?.id
   return { result, local, models, preferred, resolveModelId, localFor, nameOf, contextFor, contextLimitFor }
 }

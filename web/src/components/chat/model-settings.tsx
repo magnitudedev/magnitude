@@ -1,14 +1,14 @@
 import { useRef, useState } from "react"
 import { Option, Schema } from "effect"
 import { Atom, Result, useAtomSet, useAtomValue } from "@effect-atom/atom-react"
-import { type InferenceModel, RequestedResponseSettings, type SavedChatModelDefaults, ServingModelId } from "@magnitudedev/sdk"
+import { type InferenceModel, RequestedTurnSettings, type SavedModelDefaults, ServingModelId } from "@magnitudedev/sdk"
 import {
   changedChatDefaults,
   chatModelDefaults,
   chatStartingSettings,
   reasoningEffortFor,
   reasoningLevels,
-  type ChatRequestSettings,
+  type SessionRequestSettings,
   localModelResidency,
   useAgentClient,
 } from "@magnitudedev/client-common"
@@ -36,7 +36,7 @@ export const chatSettingsTarget = Atom.keepAlive(Atom.make<string | null>(null))
 export function ChatModelSettings({ onOpenModels, initialModel }: { onOpenModels?: () => void; initialModel?: string } = {}) {
   const client = useAgentClient()
   const { result, local, models, localFor, nameOf, contextFor, contextLimitFor } = useChatModels()
-  const savedResult = useAtomValue(client.Chat.ListChatModelDefaults({})).result
+  const savedResult = useAtomValue(client.Session.ListModelDefaults({})).result
   const [chosen, setChosen] = useState<string | undefined>(undefined)
   // The model on show, so the default stays put when another model loads or a list refresh reorders the picker.
   const shown = useRef<string | undefined>(undefined)
@@ -85,23 +85,23 @@ export function ChatModelSettings({ onOpenModels, initialModel }: { onOpenModels
 /** One model's settings, saved a moment after each change; Reset returns it to its standard settings. */
 function ModelSettings({ model, saved, context, contextLimit, contextMode, onOpenModels }: {
   model: InferenceModel
-  saved: SavedChatModelDefaults
+  saved: SavedModelDefaults
   context: number
   contextLimit: number | undefined
   contextMode: "auto-native" | "auto-limited" | "custom"
   onOpenModels?: () => void
 }) {
   const client = useAgentClient()
-  const save = useAtomSet(client.Chat.SaveChatModelDefaults)
-  const clear = useAtomSet(client.Chat.ClearChatModelDefaults)
-  const saving = useAtomValue(client.Chat.SaveChatModelDefaults)
-  const [edits, setEdits] = useState<Partial<ChatRequestSettings>>({})
+  const save = useAtomSet(client.Session.SaveModelDefaults)
+  const clear = useAtomSet(client.Session.ClearModelDefaults)
+  const saving = useAtomValue(client.Session.SaveModelDefaults)
+  const [edits, setEdits] = useState<Partial<SessionRequestSettings>>({})
   const pending = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
-  const shown: ChatRequestSettings = { ...chatStartingSettings(model, saved), ...edits }
-  const valid = (settings: ChatRequestSettings) => Schema.is(Schema.typeSchema(RequestedResponseSettings))(settings)
+  const shown: SessionRequestSettings = { ...chatStartingSettings(model, saved), ...edits }
+  const valid = (settings: SessionRequestSettings) => Schema.is(Schema.typeSchema(RequestedTurnSettings))(settings)
   const standard = changedChatDefaults(shown, model, {})
   const customized = ServingModelId.make(model.id) in saved || standard.size > 0
-  const patch = (change: Partial<ChatRequestSettings>) => {
+  const patch = (change: Partial<SessionRequestSettings>) => {
     const next = { ...edits, ...change }
     setEdits(next)
     clearTimeout(pending.current)
