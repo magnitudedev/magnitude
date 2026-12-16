@@ -302,27 +302,15 @@ impl Stores {
         returned
     }
 
-    /// Return each pool's freed bytes to the OS, what a shrink freed per pool:
-    /// every empty block, then the emptiest emptied while those fall short
-    /// (`seismic::Pool::return_freed`). The total bytes returned.
-    fn return_freed_per_pool(&self, per_pool: &[u64]) -> Result<u64, TensorError> {
-        seismic::memory::assert_blocking_allocation_allowed("Stores::return_freed_per_pool");
-        let mut returned = 0u64;
-        for ((pool, _), &freed) in self.pools.iter().zip(per_pool) {
-            if freed > 0 || pool.owed() > 0 {
-                returned = returned.saturating_add(pool.return_freed(freed)?);
-            }
-        }
-        Ok(returned)
-    }
-
-    /// Drain settled blocks owed to the OS/driver across all pools.
+    /// Drain settled blocks owed to the OS/driver synchronously across all
+    /// pools so vacated `Slots::adopt` moves and `cuMemFree_v2` / device frees
+    /// finish before the next flight launches.
     fn drain_owed(&self) -> Result<u64, TensorError> {
         seismic::memory::assert_blocking_allocation_allowed("Stores::drain_owed");
         let mut returned = 0u64;
         for (pool, _) in &self.pools {
             if pool.owed() > 0 {
-                returned = returned.saturating_add(pool.return_freed(0)?);
+                returned = returned.saturating_add(pool.return_freed_sync(0)?);
             }
         }
         Ok(returned)
@@ -353,18 +341,24 @@ impl Stores {
         Ok(returned)
     }
 
-    /// Synchronously return each pool's `per_pool` released bytes, then any
-    /// remaining shortfall up to `need` across pools.
-    fn return_freed_sync_per_pool(&self, per_pool: &[u64], need: u64) -> Result<u64, TensorError> {
+    /// Synchronously return each pool's `per_pool` released bytes (and any
+    /// previously owed bytes), settling all `Slots::adopt` moves and physical
+    /// block frees (`cuMemFree_v2` / device release) before returning so
+    /// background pool drops never race against the next flight's transfer
+    /// queue or graph replays. When `need` is `Some`, also drains any remaining
+    /// shortfall up to `need` across pools.
+    fn return_freed_sync_per_pool(&self, per_pool: &[u64], need: Option<u64>) -> Result<u64, TensorError> {
         seismic::memory::assert_blocking_allocation_allowed("Stores::return_freed_sync_per_pool");
         let mut returned = 0u64;
         for ((pool, _), &freed) in self.pools.iter().zip(per_pool) {
-            if freed > 0 {
+            if freed > 0 || pool.owed() > 0 {
                 returned = returned.saturating_add(pool.return_freed_sync(freed)?);
             }
         }
-        if returned < need {
-            returned = returned.saturating_add(self.return_freed_sync(need - returned)?);
+        if let Some(need) = need {
+            if returned < need {
+                returned = returned.saturating_add(self.return_freed_sync(need - returned)?);
+            }
         }
         Ok(returned)
     }
@@ -1972,11 +1966,9 @@ impl ExpertBank {
             let after: u64 = after_per_pool.into_iter().sum();
             let released = charged.checked_sub(after).ok_or_else(|| DomainError::invariant("a shrink raised its records' charge"))?;
             self.cache.fit(holding, self.above_floor(tier, to));
-            let returned = match sync_need {
-                Some(need) => stores.return_freed_sync_per_pool(&released_per_pool, released.max(need)),
-                None => stores.return_freed_per_pool(&released_per_pool),
-            }
-            .map_err(|error| DomainError::invariant(format!("the expert bank's pool could not return a shrink's blocks: {error}")))?;
+            let returned = stores
+                .return_freed_sync_per_pool(&released_per_pool, sync_need.map(|need| released.max(need)))
+                .map_err(|error| DomainError::invariant(format!("the expert bank's pool could not return a shrink's blocks: {error}")))?;
             if !stores.any_releasing() {
                 self.cache.reconcile_records_releasing(tier);
             }

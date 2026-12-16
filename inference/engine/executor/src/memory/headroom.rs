@@ -126,14 +126,15 @@ pub(crate) fn discrete_device_safe_occupancy(
 /// excludes other processes' allocations (`others`), so subtracting Linux TTM's
 /// `external_used`-amplified 3 GiB spill ramp double-counts WDDM's ~2.1 GB
 /// desktop haircut and caps a 16 GB desktop GPU at ~10.94 GiB. Keeping a
-/// bounded VidMm residency/page-table/submission margin of
-/// `(process_budget / 16).clamp(512 MiB, 1024 MiB).min(process_budget)` below
-/// `process_budget` is continuous and strictly monotone in
-/// `process_budget`, protects 8 GiB WDDM laptop GPUs with 512 MiB headroom,
-/// and lets 16–32 GiB WDDM desktop GPUs hold ~13.8–30 GiB without thrashing.
+/// bounded VidMm residency/page-table/module-code margin of
+/// `(1024 MiB).min(process_budget / 4)` below `process_budget` is continuous
+/// and strictly monotone in `process_budget`, keeps 1 GiB of local VidMm
+/// headroom on 6–32 GiB WDDM GPUs (preventing WDDM VidMm from paging out CUDA
+/// module code/lookup tables during streamed-MoE `StateStore` growth on 8 GiB
+/// cards), and scales down proportionally on <=4 GiB adapters.
 pub(crate) fn wddm_local_cache_reserve(process_budget: u64) -> u64 {
     const MIB: u64 = 1 << 20;
-    (process_budget / 16).clamp(512 * MIB, 1024 * MIB).min(process_budget)
+    (1024 * MIB).min(process_budget / 4)
 }
 
 /// Single-owner elastic VRAM cache reserve policy for discrete device stores

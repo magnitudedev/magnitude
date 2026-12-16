@@ -114,21 +114,20 @@ mod m5_supply_derivation_tests {
     fn wddm_local_cache_reserve_is_monotone_continuous_and_bounded() {
         const MIB: u64 = 1 << 20;
         const GIB: u64 = 1 << 30;
-        // 8 GiB WDDM laptop GPU (~6-7.2 GiB DXGI budget): 512 MiB floor.
-        assert_eq!(wddm_local_cache_reserve(6 * GIB), 512 * MIB);
-        assert_eq!(wddm_local_cache_reserve(7_200 * MIB), 512 * MIB);
-        assert_eq!(wddm_local_cache_reserve(8 * GIB), 512 * MIB);
-        // 16 GiB WDDM desktop GPU (14.72 GB ≈ 14_038 MiB DXGI budget): linear budget / 16 (~877 MiB).
+        // 6-8 GiB WDDM GPU (~5-7.2 GiB DXGI budget): full 1024 MiB VidMm headroom
+        // so StateStore/module-code allocations never trigger WDDM paging stalls.
+        assert_eq!(wddm_local_cache_reserve(6 * GIB), 1024 * MIB);
+        assert_eq!(wddm_local_cache_reserve(7_200 * MIB), 1024 * MIB);
+        assert_eq!(wddm_local_cache_reserve(8 * GIB), 1024 * MIB);
+        // 16-32 GiB WDDM desktop GPU: capped at 1024 MiB (1 GiB).
         let dxgi_16g = 14_720_000_000u64;
-        assert_eq!(wddm_local_cache_reserve(dxgi_16g), dxgi_16g / 16);
-        assert!(wddm_local_cache_reserve(dxgi_16g) > 512 * MIB);
-        assert!(wddm_local_cache_reserve(dxgi_16g) < 1024 * MIB);
-        // 24-32 GiB desktop GPU: capped at 1024 MiB (1 GiB).
+        assert_eq!(wddm_local_cache_reserve(dxgi_16g), 1024 * MIB);
         assert_eq!(wddm_local_cache_reserve(16 * GIB), 1024 * MIB);
         assert_eq!(wddm_local_cache_reserve(24 * GIB), 1024 * MIB);
         assert_eq!(wddm_local_cache_reserve(32 * GIB), 1024 * MIB);
-        // Synthetic tiny budget never underflows.
-        assert_eq!(wddm_local_cache_reserve(256 * MIB), 256 * MIB);
+        // Tiny <=4 GiB adapter scales proportionally (25% of process_budget) and never underflows.
+        assert_eq!(wddm_local_cache_reserve(2 * GIB), 512 * MIB);
+        assert_eq!(wddm_local_cache_reserve(256 * MIB), 64 * MIB);
 
         // Continuity & monotonicity across clamping boundaries (512 MiB, 8 GiB, 16 GiB).
         let samples = [
@@ -166,8 +165,8 @@ mod m5_supply_derivation_tests {
         let ttm_safe = DiscreteCacheReservePolicy::TtmSpill.safe_occupancy(total_16g, others_wddm, dxgi_budget, 0);
         assert_eq!(wddm_safe, dxgi_budget - wddm_local_cache_reserve(dxgi_budget));
         assert!(
-            wddm_safe >= ttm_safe + 2_000_000_000,
-            "WddmLocal ({wddm_safe}) must reclaim >= 2.0 GB vs double-counted TtmSpill ({ttm_safe}) on 16 GB WDDM GPU"
+            wddm_safe >= ttm_safe + 1_900_000_000,
+            "WddmLocal ({wddm_safe}) must reclaim >= 1.9 GB vs double-counted TtmSpill ({ttm_safe}) on 16 GB WDDM GPU"
         );
     }
 }

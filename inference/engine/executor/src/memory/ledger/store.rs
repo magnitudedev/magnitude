@@ -2120,8 +2120,8 @@ mod tests {
         assert_eq!(est.hold_room(), safe_ceiling - committed);
         assert_eq!(
             dxgi_budget - safe_ceiling,
-            512 * MIB,
-            "8 GiB WDDM CUDA elastic ceiling ({safe_ceiling}) must leave 512 MiB VidMm headroom below {dxgi_budget}"
+            1024 * MIB,
+            "8 GiB WDDM CUDA elastic ceiling ({safe_ceiling}) must leave 1024 MiB VidMm headroom below {dxgi_budget}"
         );
 
         // Issue #382: when the competing GPU app exits and live DXGI local

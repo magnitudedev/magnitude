@@ -1486,7 +1486,7 @@ impl DirectGraphBuilder {
         // `cuStreamQuery == CUDA_SUCCESS` on WDDM.
         self.device.stream().synchronize().map_err(refused)?;
         self.device.stream().synchronize_direct().map_err(refused)?;
-        let launched = Event::new(self.device.context()).map_err(refused)?;
+        let launched = Event::sync_only(self.device.context()).map_err(refused)?;
         self.device.graphs().instantiated(&change, census)?;
         let exec = Arc::new(GraphExecOwner {
             exec: Some(exec),
@@ -2638,25 +2638,14 @@ impl DirectBatch {
         }
         self.fence.arm(&self.stream);
         graph.launched.record(&self.stream).map_err(submission)?;
-        if acquired_host_gated {
-            // Track flight completion with a pooled `CU_EVENT_DISABLE_TIMING`
-            // event (`cuEventQuery`) instead of `cuLaunchHostFunc` (which
-            // takes the driver context write-lock and can deadlock on WDDM).
-            let done = self
-                .device
-                .event_pool()
-                .acquire_stream_sync(self.stream.context())
-                .map_err(submission)?;
-            done.record(&self.stream).map_err(submission)?;
+        if is_host_gated {
             // On Windows WDDM, flush the compute stream immediately so a
-            // host-gated graph (`BatchMemOp(WAIT_VALUE_32)`) reaches the GPU
-            // before later layers in the same batch spin on `completed_gen`
-            // ahead of `DirectBatch::commit()`.
-            self.stream.flush_submission().map_err(submission)?;
-            if let Some(guard) = self.host_gated.take() {
-                guard.release_when(move || done.query().unwrap_or(true));
-            }
-        } else if is_host_gated {
+            // host-gated graph (`BatchMemOp(WAIT_VALUE_32)` or spinning
+            // `TimelineNode::Park`) reaches the GPU before later layers in
+            // the same batch spin ahead of `DirectBatch::commit()`.
+            // `self.host_gated` stays held across the batch and is released
+            // once in `DirectBatch::end()` via a single pooled `host_done`
+            // event (`cuEventQuery`).
             self.stream.flush_submission().map_err(submission)?;
         }
         Ok(())
