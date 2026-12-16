@@ -1224,6 +1224,7 @@ fn anthropic_error_type(error: &ApiError) -> &'static str {
     match error.status.as_u16() {
         400 => "invalid_request_error",
         404 => "not_found_error",
+        413 => "request_too_large",
         429 => "rate_limit_error",
         529 => "overloaded_error",
         _ => "api_error",

@@ -3128,8 +3128,24 @@ mod tests {
         oversized.resize(magnitude_serving::MAX_HTTP_BODY_BYTES - 1, b' ');
         oversized.extend_from_slice(b"\"}");
         assert_eq!(oversized.len(), magnitude_serving::MAX_HTTP_BODY_BYTES + 1);
-        let refused = service.clone().oneshot(post(oversized)).await.unwrap();
+        let refused = service.clone().oneshot(post(oversized.clone())).await.unwrap();
         assert_eq!(refused.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let anthropic_refused = service
+            .clone()
+            .oneshot(
+                Request::post("/anthropic/v1/messages")
+                    .header("content-type", "application/json")
+                    .body(Body::from(oversized))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(anthropic_refused.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let anthropic_body: Value = serde_json::from_slice(
+            &anthropic_refused.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(anthropic_body["error"]["type"], "request_too_large");
 
         let plain = service
             .clone()
