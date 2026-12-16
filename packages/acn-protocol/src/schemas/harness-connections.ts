@@ -1,5 +1,5 @@
 import { Schema } from "effect"
-import { ProviderModelIdSchema } from "@magnitudedev/ai/provider/model"
+import { ProviderModelIdSchema } from "./model-ids"
 
 export const HarnessIdSchema = Schema.Literal(
   "pi",

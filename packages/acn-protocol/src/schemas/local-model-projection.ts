@@ -1,5 +1,5 @@
 import { Option } from "effect"
-import type { ProviderModelId } from "@magnitudedev/ai/provider/model"
+import type { ProviderModelId } from "./model-ids"
 import {
   installedAcquisition,
   type DrafterCandidate,

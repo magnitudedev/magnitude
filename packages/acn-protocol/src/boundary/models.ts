@@ -2,7 +2,6 @@ import { ServingUsageRequest, ServingUsageSnapshot } from "../schemas/serving-us
 import { Rpc } from "@effect/rpc"
 import { replaySafe, atMostOnce } from "../transport/recovery"
 import { Option, Schema } from "effect"
-import { ProviderIdSchema } from "@magnitudedev/ai/provider/model"
 import { OpenAiModelsResponse } from "@magnitudedev/icn-protocol/schemas"
 import {
   CustomModelMutationError,
@@ -10,8 +9,6 @@ import {
   LocalModelMutationFailed,
   ModelCandidateError,
   ModelLocationError,
-  ModelPreferenceMutationFailed,
-  ModelSlotUpdateError,
   ModelVersionNotRunnable,
   ServableModelsUnavailable,
 } from "../errors"
@@ -37,12 +34,7 @@ import {
   ModelLocationSchema,
   ModelCatalogStateSchema,
   CountryCodeSchema,
-  ModelLoadPlanSchema,
   RecommendationsSchema,
-  ModelSlotsStateSchema,
-  ProviderModelIdentitySchema,
-  SlotIdSchema,
-  SlotSelectionSchema,
 } from "../schemas/model-state"
 
 const GetServingUsage = Rpc.make("GetServingUsage", { payload: ServingUsageRequest, success: ServingUsageSnapshot }).pipe(replaySafe)
@@ -70,40 +62,9 @@ const GetRecommendations = Rpc.make("GetRecommendations", {
   success: RecommendationsSchema,
 }).pipe(replaySafe)
 
-const GetSlots = Rpc.make("GetModelSlots", {
-  payload: Schema.Struct({}),
-  success: ModelSlotsStateSchema,
-}).pipe(replaySafe)
-
 const GetLocalEnvironment = Rpc.make("GetLocalInferenceEnvironment", {
   payload: Schema.Struct({}),
   success: LocalInferenceHardwareSchema,
-}).pipe(replaySafe)
-
-const RefreshCatalog = Rpc.make("RefreshModelCatalog", {
-  payload: Schema.Struct({
-    providerId: Schema.optionalWith(ProviderIdSchema, { as: "Option", exact: true }),
-  }),
-  success: Schema.Struct({}),
-  error: Schema.Never,
-}).pipe(atMostOnce)
-
-const AssignSlot = Rpc.make("AssignModelSlot", {
-  payload: Schema.Struct({ slotId: SlotIdSchema, selection: SlotSelectionSchema }),
-  success: Schema.Struct({}),
-  error: ModelSlotUpdateError,
-}).pipe(replaySafe)
-
-const ClearSlot = Rpc.make("ClearModelSlot", {
-  payload: Schema.Struct({ slotId: SlotIdSchema }),
-  success: Schema.Struct({}),
-  error: ModelSlotUpdateError,
-}).pipe(replaySafe)
-
-const SetFavorite = Rpc.make("SetModelFavorite", {
-  payload: Schema.Struct({ model: ProviderModelIdentitySchema, favorite: Schema.Boolean }),
-  success: Schema.Struct({}),
-  error: ModelPreferenceMutationFailed,
 }).pipe(replaySafe)
 
 /** A catalog model not yet on this computer that needs more memory than it can provide is refused (ModelVersionNotRunnable). */
@@ -163,24 +124,6 @@ const StopLocalModel = Rpc.make("StopLocalModel", {
   success: Schema.Struct({ stopped: Schema.Boolean }),
   error: LocalInferenceError,
 }).pipe(atMostOnce)
-
-const LoadSlot = Rpc.make("LoadModelSlot", {
-  payload: Schema.Struct({ slotId: SlotIdSchema }),
-  success: Schema.Struct({}),
-  error: LocalInferenceError,
-}).pipe(atMostOnce)
-
-const StopSlot = Rpc.make("StopModelSlot", {
-  payload: Schema.Struct({ slotId: SlotIdSchema }),
-  success: Schema.Struct({}),
-  error: LocalInferenceError,
-}).pipe(atMostOnce)
-
-const PreviewSlotLoad = Rpc.make("PreviewModelSlotLoad", {
-  payload: Schema.Struct({ slotId: SlotIdSchema }),
-  success: ModelLoadPlanSchema,
-  error: LocalInferenceError,
-}).pipe(replaySafe)
 
 const optional = <A, I, R>(schema: Schema.Schema<A, I, R>) =>
   Schema.optionalWith(schema, { as: "Option", exact: true })
@@ -336,12 +279,7 @@ export const Models = {
   listServableModels: ListServableModels,
   getCatalog: GetCatalog,
   getRecommendations: GetRecommendations,
-  getSlots: GetSlots,
   getLocalEnvironment: GetLocalEnvironment,
-  refreshCatalog: RefreshCatalog,
-  assignSlot: AssignSlot,
-  clearSlot: ClearSlot,
-  setFavorite: SetFavorite,
   syncLocalModel: SyncLocalModel,
   downloadModelPart: DownloadModelPart,
   cancelLocalModelSync: CancelLocalModelSync,
@@ -350,9 +288,6 @@ export const Models = {
   load: LoadLocalModel,
   stop: StopActiveLocalModel,
   stopModel: StopLocalModel,
-  loadSlot: LoadSlot,
-  stopSlot: StopSlot,
-  previewSlotLoad: PreviewSlotLoad,
   searchHuggingFaceModels: SearchHuggingFaceModels,
   checkHuggingFaceRepository: CheckHuggingFaceRepository,
   streamModelCandidateInspection: StreamModelCandidateInspection,

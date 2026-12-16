@@ -12,12 +12,31 @@ export type SessionId = typeof SessionId.Type
 export const MessageId = Schema.NonEmptyString.pipe(Schema.brand("MessageId"))
 export type MessageId = typeof MessageId.Type
 
-/** An image or document stored with a chat message. */
+export const TurnId = Schema.NonEmptyString.pipe(Schema.brand("TurnId"))
+export type TurnId = typeof TurnId.Type
+
+export const StepId = Schema.NonEmptyString.pipe(Schema.brand("StepId"))
+export type StepId = typeof StepId.Type
+
+export const ToolCallId = Schema.NonEmptyString.pipe(Schema.brand("ToolCallId"))
+export type ToolCallId = typeof ToolCallId.Type
+
+export const CompactionId = Schema.NonEmptyString.pipe(Schema.brand("CompactionId"))
+export type CompactionId = typeof CompactionId.Type
+
+/** An image or document stored with a session message. */
 export const AttachmentId = Schema.NonEmptyString.pipe(Schema.brand("AttachmentId"))
 export type AttachmentId = typeof AttachmentId.Type
 
+/** A client's Stop, so a repeated Stop finds its own effect instead of stopping a later turn. */
+export const StopId = Schema.NonEmptyString.pipe(Schema.brand("StopId"))
+export type StopId = typeof StopId.Type
+
 export const generateSessionId: Effect.Effect<SessionId> = Effect.sync(() => SessionId.make(createId()))
-
 export const generateMessageId: Effect.Effect<MessageId> = Effect.sync(() => MessageId.make(createId()))
-
+export const generateStopId: Effect.Effect<StopId> = Effect.sync(() => StopId.make(createId()))
+export const generateTurnId: Effect.Effect<TurnId> = Effect.sync(() => TurnId.make(createId()))
+export const generateStepId: Effect.Effect<StepId> = Effect.sync(() => StepId.make(createId()))
+export const generateToolCallId: Effect.Effect<ToolCallId> = Effect.sync(() => ToolCallId.make(createId()))
+export const generateCompactionId: Effect.Effect<CompactionId> = Effect.sync(() => CompactionId.make(createId()))
 export const generateAttachmentId: Effect.Effect<AttachmentId> = Effect.sync(() => AttachmentId.make(createId()))

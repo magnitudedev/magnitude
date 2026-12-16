@@ -36,8 +36,10 @@ describe("ACN boundary lifecycle policy", () => {
       "StreamChanges",
       "StreamModelCandidateInspection",
       "WatchApplicationOwner",
-      "WatchChat",
+      "WatchFile",
       "WatchHarnessConnections",
+      "WatchSession",
+      "WatchSkills",
     ])
   })
 

@@ -1,39 +1,12 @@
 import { Schema } from "effect"
-import { ProjectIdSchema } from "./schemas/project"
 import { RelativePathSchema } from "./schemas/paths"
-import { ProjectFileTextSnapshotSchema } from "./schemas/project-files"
-import { SlotIdSchema, UnsupportedReasonSchema } from "./schemas/model-state"
+import { UnsupportedReasonSchema } from "./schemas/model-state"
 import { HuggingFaceAccessSchema } from "./schemas/hugging-face"
 
 /** An operation whose handler failed: `operation` names it and `reason` says why. */
 export class OperationFailed extends Schema.TaggedError<OperationFailed>()(
   "OperationFailed",
   { operation: Schema.String, reason: Schema.String }
-) {}
-
-export class ProjectNotFound extends Schema.TaggedError<ProjectNotFound>()(
-  "ProjectNotFound",
-  { projectId: ProjectIdSchema },
-) {}
-
-export class ProjectStoreUnavailable extends Schema.TaggedError<ProjectStoreUnavailable>()(
-  "ProjectStoreUnavailable",
-  {},
-) {}
-
-export class InvalidProjectPageCursor extends Schema.TaggedError<InvalidProjectPageCursor>()(
-  "InvalidProjectPageCursor",
-  {},
-) {}
-
-export class InvalidProjectName extends Schema.TaggedError<InvalidProjectName>()(
-  "InvalidProjectName",
-  { name: Schema.String },
-) {}
-
-export class ProjectCwdAlreadyRegistered extends Schema.TaggedError<ProjectCwdAlreadyRegistered>()(
-  "ProjectCwdAlreadyRegistered",
-  { projectId: ProjectIdSchema, cwd: Schema.String },
 ) {}
 
 export class RevealUnsupported extends Schema.TaggedError<RevealUnsupported>()(
@@ -112,49 +85,16 @@ export class FileAlreadyExists extends Schema.TaggedError<FileAlreadyExists>()(
   { path: Schema.String },
 ) {}
 
-export class InvalidProjectFilePath extends Schema.TaggedError<InvalidProjectFilePath>()(
-  "InvalidProjectFilePath",
-  {
-    path: RelativePathSchema,
-    kind: Schema.Literal("empty_path", "escapes_root", "root_immovable"),
-  },
+/** The file changed on disk since the text being saved was read, so saving would overwrite that change. */
+export class FileChangedOnDisk extends Schema.TaggedError<FileChangedOnDisk>()(
+  "FileChangedOnDisk",
+  { path: Schema.String },
 ) {}
 
-export class ProjectFileNotFound extends Schema.TaggedError<ProjectFileNotFound>()(
-  "ProjectFileNotFound",
-  { path: RelativePathSchema },
-) {}
-
-export class ProjectFileAlreadyExists extends Schema.TaggedError<ProjectFileAlreadyExists>()(
-  "ProjectFileAlreadyExists",
-  { path: RelativePathSchema },
-) {}
-
-export class ProjectFileAccessDenied extends Schema.TaggedError<ProjectFileAccessDenied>()(
-  "ProjectFileAccessDenied",
-  {
-    path: RelativePathSchema,
-    kind: Schema.Literal(
-      "symlink",
-      "permission_denied",
-      "not_regular_file",
-      "not_directory",
-      "not_text",
-      "changed_on_disk",
-      "already_in_destination",
-      "self_move",
-    ),
-  },
-) {}
-
-export class ProjectFileTooLarge extends Schema.TaggedError<ProjectFileTooLarge>()(
-  "ProjectFileTooLarge",
-  { path: RelativePathSchema, size: Schema.Number },
-) {}
-
-export class ProjectFileChanged extends Schema.TaggedError<ProjectFileChanged>()(
-  "ProjectFileChanged",
-  { path: RelativePathSchema, current: ProjectFileTextSnapshotSchema },
+/** The file isn't UTF-8 text, so saving the text shown for it would change bytes the editor never showed. */
+export class FileNotEditable extends Schema.TaggedError<FileNotEditable>()(
+  "FileNotEditable",
+  { path: Schema.String },
 ) {}
 
 export class LocalModelMutationFailed extends Schema.TaggedError<LocalModelMutationFailed>()(
@@ -166,39 +106,8 @@ export class LocalModelMutationFailed extends Schema.TaggedError<LocalModelMutat
   },
 ) {}
 
-export class ModelSlotMutationRejected extends Schema.TaggedError<ModelSlotMutationRejected>()(
-  "ModelSlotMutationRejected",
-  {
-    slotId: SlotIdSchema,
-    message: Schema.String,
-  },
-) {}
-
-export class ModelSlotMutationFailed extends Schema.TaggedError<ModelSlotMutationFailed>()(
-  "ModelSlotMutationFailed",
-  {
-    slotId: SlotIdSchema,
-    code: Schema.String,
-    message: Schema.String,
-    retryable: Schema.Boolean,
-  },
-) {}
-
-export const ModelSlotUpdateError = Schema.Union(
-  ModelSlotMutationRejected,
-  ModelSlotMutationFailed,
-)
-export type ModelSlotUpdateError = Schema.Schema.Type<typeof ModelSlotUpdateError>
-
-export class ModelPreferenceMutationFailed extends Schema.TaggedError<ModelPreferenceMutationFailed>()(
-  "ModelPreferenceMutationFailed",
-  { message: Schema.String },
-) {}
-
 export const LocalInferenceError = Schema.Union(
   LocalModelMutationFailed,
-  ModelSlotMutationRejected,
-  ModelSlotMutationFailed,
 )
 export type LocalInferenceError = Schema.Schema.Type<typeof LocalInferenceError>
 
