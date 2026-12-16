@@ -2393,6 +2393,7 @@ impl ExpertBank {
                 let mut total_returned = 0u64;
                 let mut total_released = 0u64;
                 let mut evicted_any = false;
+                let mut transiently_unavailable = false;
                 let mut _traffic = None;
                 let initial_from = match tier {
                     BankTier::Bank => self.commitment().slots.load(Ordering::Acquire),
@@ -2466,26 +2467,27 @@ impl ExpertBank {
                     }
                     let evicting = self.evicting(tier);
                     let charged = stores.charged();
-                    let candidates = self
-                        .candidates(tier, (shallowest, deepest))
-                        .map_err(|error| ShrinkError::Reclaim(ReclaimError::Invariant(error.to_string())))?;
-                    let t_s = Instant::now();
-                    let outcome = self
-                        .watcher
-                        .shared()
-                        .shrink_outcome(evicting, candidates, None)
-                        .map_err(|e| ShrinkError::Reclaim(ReclaimError::Invariant(e)))?;
-                    shrink_ms += t_s.elapsed().as_secs_f64() * 1000.0;
-                    let Evicted { slots, records, .. } = match outcome {
-                        crate::experts::watcher::ShrinkOutcome::Evicted(evicted) => evicted,
-                        crate::experts::watcher::ShrinkOutcome::WritingBack => {
-                            wb_retries += 1;
-                            let t_q = Instant::now();
-                            self.watcher.shared().wait_traffic_quiet().map_err(|e| ShrinkError::Reclaim(ReclaimError::Invariant(e)))?;
-                            wait_quiet_ms += t_q.elapsed().as_secs_f64() * 1000.0;
-                            continue;
+                    let Evicted { slots, records, .. } = match sync_reclaim_evict_step(
+                        self.watcher.shared(),
+                        evicting,
+                        || {
+                            self.candidates(tier, (shallowest, deepest))
+                                .map_err(|error| error.to_string())
+                        },
+                        SYNC_RECLAIM_UNAVAILABLE_RETRIES,
+                        SYNC_RECLAIM_UNAVAILABLE_WAIT_STEP,
+                        &mut wb_retries,
+                        &mut wait_quiet_ms,
+                        &mut shrink_ms,
+                    )
+                    .map_err(|e| ShrinkError::Reclaim(ReclaimError::Invariant(e)))?
+                    {
+                        SyncEvictStep::Evicted(evicted) => evicted,
+                        SyncEvictStep::Pending => {
+                            transiently_unavailable = true;
+                            break;
                         }
-                        crate::experts::watcher::ShrinkOutcome::Unavailable => break,
+                        SyncEvictStep::AtFloor => break,
                     };
 
                     let to = slots as u64;
@@ -2529,12 +2531,96 @@ impl ExpertBank {
                         "expert bank reclaimed synchronously for admission"
                     );
                 }
-                let outcome = match total_returned {
-                    0 => ReclaimOutcome::AtFloor,
-                    n => ReclaimOutcome::Reclaimed(n),
+                let outcome = if total_returned > 0 {
+                    ReclaimOutcome::Reclaimed(total_returned)
+                } else if transiently_unavailable || stores.any_releasing() {
+                    ReclaimOutcome::Pending
+                } else {
+                    ReclaimOutcome::AtFloor
                 };
                 Ok(ShrinkOutcome::Reclaimed(outcome))
             }
+        }
+    }
+}
+
+/// Bounded retry budget for transient [`crate::experts::watcher::ShrinkOutcome::Unavailable`]
+/// (e.g. off-thread warming/DMA completion or retiring transport hit-pin/lease)
+/// during synchronous bank reclaim (`ShrinkRequest::SyncReclaim`). Event-driven
+/// via `Events::wait_at_most` so cleared pins wake immediately while held pins
+/// never busy-spin or block unboundedly.
+pub(in crate::experts) const SYNC_RECLAIM_UNAVAILABLE_RETRIES: u32 = 16;
+pub(in crate::experts) const SYNC_RECLAIM_UNAVAILABLE_WAIT_STEP: Duration = Duration::from_millis(5);
+
+/// Outcome of one synchronous eviction step inside [`ShrinkRequest::SyncReclaim`].
+pub(in crate::experts) enum SyncEvictStep {
+    Evicted(Evicted),
+    /// Transiently blocked past the bounded retry window (or a step began
+    /// concurrently): caller must report `ReclaimOutcome::Pending` when zero
+    /// bytes were returned, never `AtFloor` (#620).
+    Pending,
+    /// Permanently at floor (e.g. only quarantined slots remain above floor).
+    AtFloor,
+}
+
+impl std::fmt::Debug for SyncEvictStep {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Evicted(evicted) => f.debug_struct("Evicted").field("slots", &evicted.slots).finish(),
+            Self::Pending => f.write_str("Pending"),
+            Self::AtFloor => f.write_str("AtFloor"),
+        }
+    }
+}
+
+/// Drive `shared.shrink_outcome(evicting, ...)` through queued write-backs
+/// (`WritingBack`) and bounded event-driven retries over transient pins
+/// (`Unavailable`), returning [`SyncEvictStep::AtFloor`] immediately when
+/// permanently blocked so callers never busy-spin or misclassify transient
+/// unavailability as `AtFloor` (#620).
+#[allow(clippy::too_many_arguments)]
+pub(in crate::experts) fn sync_reclaim_evict_step(
+    shared: &crate::experts::watcher::Shared,
+    evicting: Evicting,
+    mut make_candidates: impl FnMut() -> Result<Candidates, String>,
+    max_unavailable_retries: u32,
+    unavailable_wait_step: Duration,
+    wb_retries: &mut u32,
+    wait_quiet_ms: &mut f64,
+    shrink_ms: &mut f64,
+) -> Result<SyncEvictStep, String> {
+    let mut unavailable_retries = 0u32;
+    loop {
+        let candidates = make_candidates()?;
+        let t_s = Instant::now();
+        let outcome = shared.shrink_outcome(evicting, candidates, None)?;
+        *shrink_ms += t_s.elapsed().as_secs_f64() * 1000.0;
+        match outcome {
+            crate::experts::watcher::ShrinkOutcome::Evicted(evicted) => return Ok(SyncEvictStep::Evicted(evicted)),
+            crate::experts::watcher::ShrinkOutcome::WritingBack => {
+                *wb_retries += 1;
+                let t_q = Instant::now();
+                shared.wait_traffic_quiet()?;
+                *wait_quiet_ms += t_q.elapsed().as_secs_f64() * 1000.0;
+            }
+            crate::experts::watcher::ShrinkOutcome::Unavailable => {
+                if unavailable_retries >= max_unavailable_retries || !shared.steps_idle() {
+                    return Ok(SyncEvictStep::Pending);
+                }
+                unavailable_retries += 1;
+                let t_q = Instant::now();
+                let seen = shared.events().seen();
+                if !shared.traffic_quiet() {
+                    if !shared.steps_idle() {
+                        return Ok(SyncEvictStep::Pending);
+                    }
+                    shared.wait_traffic_quiet()?;
+                } else {
+                    shared.events().wait_at_most(seen, unavailable_wait_step);
+                }
+                *wait_quiet_ms += t_q.elapsed().as_secs_f64() * 1000.0;
+            }
+            crate::experts::watcher::ShrinkOutcome::AtFloor => return Ok(SyncEvictStep::AtFloor),
         }
     }
 }

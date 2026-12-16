@@ -1555,6 +1555,12 @@ pub struct BetweenFlights {
     /// becomes resident anew until a reading finds none (the ordered
     /// response's second step, `MemoryResponse::admission_waits`).
     admission_waits: bool,
+    /// A synchronous cache reclaimer reported [`ReclaimOutcome::Pending`] while
+    /// idle (for example, transiently pinned bank slots or fenced GPU pool
+    /// blocks): keeps `check_no_unwakeable_wait` satisfied and schedules a
+    /// bounded timed reread wakeup whose arrival advances the epoch so parked
+    /// requests retry without busy-spinning (#620).
+    reclaim_pending: bool,
     /// Whether a memory reading is owed and whether the worker is waking from
     /// an idle [`Reread::Settled`] period.
     reading: ReadingState,
@@ -1587,6 +1593,7 @@ impl BetweenFlights {
             tiers: [const { TierResize { began: None, sized: None } }; BankTier::COUNT],
             measures: None,
             admission_waits: false,
+            reclaim_pending: false,
             reading: ReadingState::Owed,
             last_read_holdings: None,
             last_read_at: None,
@@ -1894,6 +1901,9 @@ impl<F: ProgramFamily> Owner<F> {
     /// run reads memory.
     pub fn reread(&mut self) {
         self.service.memory.reading.owe();
+        if std::mem::take(&mut self.service.memory.reclaim_pending) {
+            self.service.advance_epoch();
+        }
     }
 
     /// What the census counts moves only with: the generation of what the
@@ -2470,6 +2480,15 @@ impl<F: ProgramFamily> Service<F> {
         let reread = std::mem::replace(&mut self.reread, Reread::Unread);
         let reread = match in_flight || unload {
             true => Reread::Settled,
+            false if self.memory.reclaim_pending
+                && matches!(reread, Reread::Unread | Reread::Settled) =>
+            {
+                Reread::Stands {
+                    cost: Duration::from_millis(25),
+                    changed: true,
+                    ceiling: Some(Duration::from_millis(50)),
+                }
+            }
             false => reread,
         };
         Ran { in_flight, unload, reread }
@@ -2962,7 +2981,11 @@ trait MemoryStep: MemoryHost + Sized {
                 false => Relief::CacheOnly,
             };
             let Some(plan) = self.domain().plan_relief_excluding(capacity.resource, lacks, allow, exhausted) else {
-                return Ok(if any_pending { ReliefStep::Pending } else { ReliefStep::Exhausted });
+                if any_pending {
+                    self.memory().reclaim_pending = true;
+                    return Ok(ReliefStep::Pending);
+                }
+                return Ok(ReliefStep::Exhausted);
             };
             self.sync_pinned_prefixes();
             let owed = self.domain().execute_relief(plan);
@@ -2986,7 +3009,10 @@ trait MemoryStep: MemoryHost + Sized {
                 Yielded::Nothing => match owed.reclaimed > 0 || !owed.preempt.is_empty() {
                     true => return Ok(ReliefStep::Retry),
                     false if owed.yielded > 0 || newly_exhausted => continue,
-                    false if any_pending => return Ok(ReliefStep::Pending),
+                    false if any_pending => {
+                        self.memory().reclaim_pending = true;
+                        return Ok(ReliefStep::Pending);
+                    }
                     false => return Ok(ReliefStep::Exhausted),
                 },
             }
@@ -5085,6 +5111,7 @@ impl<F: ProgramFamily> Service<F> {
     /// invariant violation, never a silent park.
     fn check_no_unwakeable_wait(&self) {
         let under_way = self.memory.admission_waits
+            || self.memory.reclaim_pending
             || self.memory.reading.is_owed()
             || self.memory.tiers.iter().any(|tier| tier.began.is_some())
             || self.domain.releasing_slots();
@@ -7242,6 +7269,114 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
         assert!(
             bank_after < bank_before,
             "expert bank reclaimed synchronously ({bank_before} -> {bank_after})"
+        );
+    }
+
+    #[test]
+    fn pending_bank_reclaim_while_idle_schedules_reread_without_unwakeable_wait_panic() {
+        use magnitude_executor::memory::ledger::{
+            CacheKind, CacheReclaimer, Cached, Reclaim, ReclaimError, ReclaimOutcome, ReliefBoundary,
+        };
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct TransientBankReclaimer {
+            unpinned: Arc<AtomicBool>,
+            calls: Arc<AtomicUsize>,
+            cached: std::sync::Mutex<Option<Cached>>,
+            bytes: u64,
+        }
+
+        impl CacheReclaimer for TransientBankReclaimer {
+            fn reclaim(&self, _need: u64, boundary: ReliefBoundary) -> Result<ReclaimOutcome, ReclaimError> {
+                if boundary == ReliefBoundary::InFlight {
+                    return Ok(ReclaimOutcome::AtFloor);
+                }
+                self.calls.fetch_add(1, Ordering::AcqRel);
+                if !self.unpinned.load(Ordering::Acquire) {
+                    return Ok(ReclaimOutcome::Pending);
+                }
+                let released = self.cached.lock().unwrap().take();
+                Ok(if released.is_some() {
+                    ReclaimOutcome::Reclaimed(self.bytes)
+                } else {
+                    ReclaimOutcome::AtFloor
+                })
+            }
+        }
+
+        #[inline(never)]
+        fn build_owner() -> (Box<Owner<magnitude_executor::fixtures::TestFamily>>, usize) {
+            let mut definition = fixtures::tiny_definition();
+            definition.decoder.context_limit = 4096;
+            let vocabulary = definition.decoder.vocabulary as usize;
+            let backend = fixtures::bank_backends()
+                .into_iter()
+                .find(|backend| format!("{backend:?}") == "Cpu")
+                .expect("CPU backend available");
+            let (domain, bindings) = fixtures::fixture_with_state_block_granules(
+                definition,
+                fixtures::limits(512, 1, false),
+                magnitude_executor::platform::DeviceRequest::Backend(backend),
+                2,
+            );
+            let mut owner = Box::new(Owner::new(domain, bindings, limits(), Arc::new(NoWakes)).unwrap());
+            // Settle initial reading state so `reading.is_owed()` is false (true idle).
+            owner.service.memory.reading = ReadingState::Active;
+            (owner, vocabulary)
+        }
+
+        #[inline(never)]
+        fn step_owner(
+            owner: Box<Owner<magnitude_executor::fixtures::TestFamily>>,
+            now: u64,
+        ) -> (Box<Owner<magnitude_executor::fixtures::TestFamily>>, Ran) {
+            let (next, ran) = (*owner).run(now).expect("owner run succeeds");
+            (Box::new(next), ran)
+        }
+
+        let (mut owner, vocabulary) = build_owner();
+        let ledger = fixtures::device_ledger(&owner.service.domain);
+        let bank_bytes = 16 * 1024 * 1024u64;
+        let unpinned = Arc::new(AtomicBool::new(false));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let reclaimer = Arc::new(TransientBankReclaimer {
+            unpinned: Arc::clone(&unpinned),
+            calls: Arc::clone(&calls),
+            cached: std::sync::Mutex::new(None),
+            bytes: bank_bytes,
+        });
+        let cached = ledger
+            .cache(CacheKind::Drafter, bank_bytes, Reclaim::Backed(Arc::downgrade(&(Arc::clone(&reclaimer) as Arc<dyn CacheReclaimer>))))
+            .expect("cache entry fits");
+        *reclaimer.cached.lock().unwrap() = Some(cached);
+        let _room = fixtures::take_non_bank_room(&owner.service.domain);
+
+        let (id, _rx) = owner
+            .admit(make_gen_for(vocabulary, 512, 4), PreparedModelInput::continuation_only(), PrefixRetention::Transient, 4, 0)
+            .unwrap();
+        let (mut owner, ran) = step_owner(owner, 0);
+        assert!(
+            calls.load(Ordering::Acquire) >= 1,
+            "reclaimer must have been invoked during capacity relief"
+        );
+        assert!(
+            matches!(ran.reread, Reread::Stands { .. }),
+            "pending bank reclaim while idle must schedule a timed reread wake, got {:?}",
+            ran.reread
+        );
+        assert!(
+            owner.service.requests.contains_key(&id),
+            "lone request must wait for pending bank reclaim instead of failing with OOM"
+        );
+
+        // Once the transient pin clears and the scheduled reread wakes the
+        // owner, the request must retry, reclaim the bank cache, and launch.
+        unpinned.store(true, Ordering::Release);
+        owner.reread();
+        let (owner, ran2) = step_owner(owner, 1);
+        assert!(
+            ran2.in_flight || owner.service.requests.get(&id).is_none_or(|r| !matches!(r.state, State::Between(_, Stage::NonResident(Some(_))))),
+            "request must make progress once transient bank pin clears"
         );
     }
 

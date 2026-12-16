@@ -1889,9 +1889,12 @@ impl crate::memory::ledger::CacheReclaimer for FakeBankReclaimer {
                     cache.fit(crate::BankHolding::Experts, to.saturating_sub(1) * row);
                     Ok(returned)
                 })?;
-                match returned {
-                    0 => Ok(ReclaimOutcome::AtFloor),
-                    n => Ok(ReclaimOutcome::Reclaimed(n)),
+                if returned > 0 {
+                    Ok(ReclaimOutcome::Reclaimed(returned))
+                } else if self.slots.pool().releasing() {
+                    Ok(ReclaimOutcome::Pending)
+                } else {
+                    Ok(ReclaimOutcome::AtFloor)
                 }
             }
             crate::planning::BankTier::Host => {

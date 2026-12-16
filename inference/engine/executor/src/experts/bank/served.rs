@@ -89,9 +89,12 @@ impl CacheReclaimer for TableReclaimer {
                     .map_err(|error| ReclaimError::Invariant(error.to_string()))?;
                 Ok(returned)
             })?;
-        match returned {
-            0 => Ok(ReclaimOutcome::AtFloor),
-            n => Ok(ReclaimOutcome::Reclaimed(n)),
+        if returned > 0 {
+            Ok(ReclaimOutcome::Reclaimed(returned))
+        } else if bank.pool_releasing(tier).is_some() {
+            Ok(ReclaimOutcome::Pending)
+        } else {
+            Ok(ReclaimOutcome::AtFloor)
         }
     }
 }

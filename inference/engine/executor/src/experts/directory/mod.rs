@@ -4983,6 +4983,20 @@ impl Directory {
         self.bank.counts()
     }
 
+    /// Number of present (non-`Absent`) bank records in `group` that are not
+    /// permanently quarantined (`Record::Quarantined` or
+    /// `is_quarantined(record)`): the upper bound on records `group` can
+    /// eventually evict once all transient pins, in-flight DMA/copies,
+    /// landings, and running steps drain.
+    pub fn eventually_evictable_bank_records(&self, group: usize, mut is_quarantined: impl FnMut(usize) -> bool) -> usize {
+        self.bank
+            .records(group)
+            .iter()
+            .enumerate()
+            .filter(|&(record, &content)| !matches!(content, Record::Absent | Record::Quarantined) && !is_quarantined(record))
+            .count()
+    }
+
     /// The records group `group` evicts to hold `target` records
     /// ([`BankRecords::evictable`]), changing nothing yet: its free ones
     /// first, then those releasing, then the held ones least ranked first

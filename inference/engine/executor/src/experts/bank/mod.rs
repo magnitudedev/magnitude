@@ -30,6 +30,11 @@ use std::sync::{Arc, Mutex};
 use super::{copies, HostCompute, Machine};
 pub(crate) use resize::LiveBankStep;
 pub(in crate::experts) use resize::Stores;
+#[cfg(test)]
+pub(in crate::experts) use resize::{
+    SYNC_RECLAIM_UNAVAILABLE_RETRIES, SYNC_RECLAIM_UNAVAILABLE_WAIT_STEP, SyncEvictStep,
+    sync_reclaim_evict_step,
+};
 use resize::{Commitment, HostTier};
 use crate::storage_thread::StorageThread;
 pub use open::LoadPools;
