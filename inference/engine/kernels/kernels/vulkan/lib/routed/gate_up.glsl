@@ -19,6 +19,7 @@
 // choice's own row) and publishes at `outputs[r]` (0: the choice's
 // product), at activation-row bound `maxm`.
 void routed_gate_up_rows(const uint64_t choice, uint64_t rows, uint64_t outputs, uint count, const uint maxm) {
+    packets_stage_tables();
     const uint rows_per_tile = SEISMIC_SUBGROUPS * SEISMIC_TUNE_ROWS * (32u / SEISMIC_TUNE_LANES);
     const uint tile = gl_WorkGroupID.x;
     const uint hidden = uint(SEISMIC_DIM_H);
@@ -53,7 +54,7 @@ void routed_gate_up_rows(const uint64_t choice, uint64_t rows, uint64_t outputs,
         SEISMIC_PTR(SEISMIC_BUFFER_TIER_GATE)), source, PACKETS_W0_STACKED_ROWS, hidden);
     const projection_weights up = routed_expert_matrix(slab_experts(SEISMIC_PTR(SEISMIC_BUFFER_EXPERT_UP),
         SEISMIC_PTR(SEISMIC_BUFFER_TIER_UP)), source, PACKETS_W1_STACKED_ROWS, hidden);
-    projection_gemv(PACKETS_W0, PACKETS_W1, true, SEISMIC_TUNE_ROWS, SEISMIC_TUNE_LANES, maxm, false, false,
+    projection_gemv(PACKETS_W0, PACKETS_W1, true, SEISMIC_TUNE_ROWS, SEISMIC_TUNE_LANES, maxm, false, SEISMIC_TUNE_DECODE == 1,
         PROJECTION_NORM_NONE, x, out_, gate, up, count, uint(SEISMIC_DIM_F), hidden, tile);
 }
 
@@ -61,6 +62,7 @@ void routed_gate_up_rows(const uint64_t choice, uint64_t rows, uint64_t outputs,
 // (dispatched indirectly over only the active unique `(expert, source)` groups),
 // at activation-row bound `maxm`.
 void routed_gate_up_gathered_bounded(const uint maxm) {
+    packets_stage_tables();
     const routed_work_entry entry =
         routed_worklist_entry(SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_WORKLIST), gl_WorkGroupID.y);
     const uint rows_per_tile = SEISMIC_SUBGROUPS * SEISMIC_TUNE_ROWS * (32u / SEISMIC_TUNE_LANES);
@@ -92,7 +94,7 @@ void routed_gate_up_gathered_bounded(const uint maxm) {
             slice_x.rows += uint64_t(row_base) * 4ul;
             slice_out.outputs += uint64_t(row_base) * 4ul;
         }
-        projection_gemv(PACKETS_W0, PACKETS_W1, true, SEISMIC_TUNE_ROWS, SEISMIC_TUNE_LANES, maxm, false, false,
+        projection_gemv(PACKETS_W0, PACKETS_W1, true, SEISMIC_TUNE_ROWS, SEISMIC_TUNE_LANES, maxm, false, SEISMIC_TUNE_DECODE == 1,
             PROJECTION_NORM_NONE, slice_x, slice_out, gate, up, slice_m, uint(SEISMIC_DIM_F), hidden, tile);
         if (row_base + maxm < entry.count)
             barrier();

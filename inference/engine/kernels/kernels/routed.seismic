@@ -789,21 +789,28 @@ projection routed for cuda:
 projection routed for vulkan:
     let CHOICE_GROUPS = ceil_div(most(W, N), SIMDGROUPS * ROWS * 32 / LANES) for choice
     let CHOICE_GLOBALS = min(1, sum(W, min(1, operands(W)) * (1 - operands(W) / 3))) for choice
+    let TABLE_SUM = sum(W, form(W, TABLE))
+    let TABLE_REGION = min(1, TABLE_SUM) * (8 * ceil_div(TABLE_SUM, 8) + 4)
     let CHOICE_SHARED = 256 + 32 * CHOICE_GLOBALS + min(8 * ceil_div(WIDTH, 32), 288) * 72 for choice
+    let CHOICE_REGION = 8 * ceil_div(CHOICE_SHARED, 8) for choice
+    let CHOICE_HELD = CHOICE_REGION + TABLE_REGION * (1 - min(1, 16 * ceil_div(CHOICE_REGION + TABLE_REGION, 16) / (device.shared_bytes_per_group + 1))) for choice
     let SUMMED_GROUPS = ceil_div(most(W, N), SIMDGROUPS * ROWS * 32 / LANES) for summed
     let SUMMED_GLOBALS = min(1, sum(W, min(1, operands(W)) * (1 - operands(W) / 3))) for summed
     let SUMMED_SHARED = 256 + 32 * SUMMED_GLOBALS + min(ceil_div(most(W, WIDTH), 32), 288) * 72 for summed
+    let SUMMED_REGION = 8 * ceil_div(SUMMED_SHARED, 8) for summed
+    let SUMMED_HELD = SUMMED_REGION + TABLE_REGION * (1 - min(1, 16 * ceil_div(SUMMED_REGION + TABLE_REGION, 16) / (device.shared_bytes_per_group + 1))) for summed
     let GATHERED_SUMMED_SHARED = 256 + 32 * SUMMED_GLOBALS + min(8 * ceil_div(most(W, WIDTH), 32), 288) * 72 for summed
+    let GATHERED_SUMMED_REGION = 8 * ceil_div(GATHERED_SUMMED_SHARED, 8) for summed
+    let GATHERED_SUMMED_HELD = GATHERED_SUMMED_REGION + TABLE_REGION * (1 - min(1, 16 * ceil_div(GATHERED_SUMMED_REGION + TABLE_REGION, 16) / (device.shared_bytes_per_group + 1))) for summed
     let ROW_TILES = STACKED * B * ceil_div(T, TILE_M) + (1 - STACKED) * ceil_div(M, TILE_M) for grouped
     let GEMM_THREADS = TILE_M * TILE_N * 32 / (SUB_M * SUB_N) for grouped
     let GEMM_WIDE_K = min(1, device.shared_bytes_per_group / ((TILE_M + TILE_N) * 144)) for grouped
     let GEMM_REGION = (TILE_M + TILE_N) * (80 + 64 * GEMM_WIDE_K) for grouped
-    let TABLE_SUM = sum(W, form(W, TABLE)) for grouped
-    let TABLE_REGION = min(1, TABLE_SUM) * (8 * ceil_div(TABLE_SUM, 8) + 4) for grouped
     let GEMM_HELD = GEMM_REGION + TABLE_REGION * (1 - min(1, 16 * ceil_div(GEMM_REGION + TABLE_REGION, 16) / (device.shared_bytes_per_group + 1))) for grouped
     params (SIMDGROUPS in [2, 4, 8] default greatest where SIMDGROUPS * 32 <= device.max_group_threads and (SIMDGROUPS == 2 or ceil_div(most(W, N), SIMDGROUPS) * (K + SHARED) >= 2 * device.units) for choice | summed,
         ROWS in [1, 2, 4] default 1 for choice | summed,
         form GATHERED in [0, 1] default 1 for choice | summed,
+        form DECODE in [0, 1] default 0 for choice | summed,
         arithmetic LANES in [16, 32] default 16 for choice,
         arithmetic LANES in [8, 16, 32] default least where LANES == 32 or most(W, WIDTH) / (32 * LANES) <= 4 reference 32 for summed,
         TILE_M in [32, 64, 128] default 32 for grouped, TILE_N in [128, 64] default 128 for grouped,
@@ -833,22 +840,22 @@ projection routed for vulkan:
     launch choice for choice when (GATHERED == 0 or M <= 1 or M > VERIFY_ROWS or PER_ROW == 1) and (SHARED == 0 or M <= 1):
         threadgroups (CHOICE_GROUPS, M * K + SHARED, 1)
         threads_per_threadgroup (32 * SIMDGROUPS, 1, 1)
-        shared_bytes (CHOICE_SHARED)
+        shared_bytes (CHOICE_HELD)
     launch choice2 for choice when (GATHERED == 0 or PER_ROW == 1) and SHARED == 1 and M == 2:
         alike (choice)
         threadgroups (CHOICE_GROUPS, M * K + SHARED, 1)
         threads_per_threadgroup (32 * SIMDGROUPS, 1, 1)
-        shared_bytes (CHOICE_SHARED)
+        shared_bytes (CHOICE_HELD)
     launch choice4 for choice when (GATHERED == 0 or PER_ROW == 1) and SHARED == 1 and M >= 3 and M <= 4:
         alike (choice)
         threadgroups (CHOICE_GROUPS, M * K + SHARED, 1)
         threads_per_threadgroup (32 * SIMDGROUPS, 1, 1)
-        shared_bytes (CHOICE_SHARED)
+        shared_bytes (CHOICE_HELD)
     launch choice8 for choice when (GATHERED == 0 or M > VERIFY_ROWS or PER_ROW == 1) and SHARED == 1 and M >= 5:
         alike (choice)
         threadgroups (CHOICE_GROUPS, M * K + SHARED, 1)
         threads_per_threadgroup (32 * SIMDGROUPS, 1, 1)
-        shared_bytes (CHOICE_SHARED)
+        shared_bytes (CHOICE_HELD)
     launch gather for choice when GATHERED == 1 and M >= 2 and M <= VERIFY_ROWS and PER_ROW == 0:
         threadgroups (1, 1, 1)
         threads_per_threadgroup (64, 1, 1)
@@ -857,27 +864,27 @@ projection routed for vulkan:
         threadgroups (CHOICE_GROUPS, M * K + SHARED, 1)
         grid (gather_grid)
         threads_per_threadgroup (32 * SIMDGROUPS, 1, 1)
-        shared_bytes (CHOICE_SHARED)
+        shared_bytes (CHOICE_HELD)
     launch gathered4 for choice when GATHERED == 1 and PER_ROW == 0 and M >= 3 and M <= 4:
         alike (gathered2)
         threadgroups (CHOICE_GROUPS, M * K + SHARED, 1)
         grid (gather_grid)
         threads_per_threadgroup (32 * SIMDGROUPS, 1, 1)
-        shared_bytes (CHOICE_SHARED)
+        shared_bytes (CHOICE_HELD)
     launch gathered8 for choice when GATHERED == 1 and PER_ROW == 0 and M >= 5 and M <= VERIFY_ROWS:
         alike (gathered2)
         threadgroups (CHOICE_GROUPS, M * K + SHARED, 1)
         grid (gather_grid)
         threads_per_threadgroup (32 * SIMDGROUPS, 1, 1)
-        shared_bytes (CHOICE_SHARED)
+        shared_bytes (CHOICE_HELD)
     launch summed for summed when SHARED == 0 and (GATHERED == 0 or M <= 1 or M > VERIFY_ROWS):
         threadgroups (SUMMED_GROUPS, M, 1)
         threads_per_threadgroup (32 * SIMDGROUPS, 1, 1)
-        shared_bytes (SUMMED_SHARED)
+        shared_bytes (SUMMED_HELD)
     launch project for summed when SHARED == 1 and (GATHERED == 0 or M <= 1 or M > VERIFY_ROWS):
         threadgroups (SUMMED_GROUPS, M * (K + 1), 1)
         threads_per_threadgroup (32 * SIMDGROUPS, 1, 1)
-        shared_bytes (SUMMED_SHARED)
+        shared_bytes (SUMMED_HELD)
     launch gather for summed when GATHERED == 1 and M >= 2 and M <= VERIFY_ROWS:
         threadgroups (1, 1, 1)
         threads_per_threadgroup (64, 1, 1)
@@ -886,19 +893,19 @@ projection routed for vulkan:
         threadgroups (SUMMED_GROUPS, M * K + SHARED, 1)
         grid (gather_grid)
         threads_per_threadgroup (32 * SIMDGROUPS, 1, 1)
-        shared_bytes (GATHERED_SUMMED_SHARED)
+        shared_bytes (GATHERED_SUMMED_HELD)
     launch gathered4 for summed when GATHERED == 1 and M >= 3 and M <= 4:
         alike (gathered2)
         threadgroups (SUMMED_GROUPS, M * K + SHARED, 1)
         grid (gather_grid)
         threads_per_threadgroup (32 * SIMDGROUPS, 1, 1)
-        shared_bytes (GATHERED_SUMMED_SHARED)
+        shared_bytes (GATHERED_SUMMED_HELD)
     launch gathered8 for summed when GATHERED == 1 and M >= 5 and M <= VERIFY_ROWS:
         alike (gathered2)
         threadgroups (SUMMED_GROUPS, M * K + SHARED, 1)
         grid (gather_grid)
         threads_per_threadgroup (32 * SIMDGROUPS, 1, 1)
-        shared_bytes (GATHERED_SUMMED_SHARED)
+        shared_bytes (GATHERED_SUMMED_HELD)
     launch grids for grouped when STACKED == 1:
         threadgroups (1, 1, 1)
         threads_per_threadgroup (64, 1, 1)

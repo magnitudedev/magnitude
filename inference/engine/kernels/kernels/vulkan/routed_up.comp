@@ -4,6 +4,7 @@
 #if SEISMIC_STATIC_US != 0
 #define PROJECTION_SCALED
 #endif
+#define PACKETS_CONFIG_STAGED_TABLES 1
 #define KERNEL_A SEISMIC_ELEMENT_A
 #define KERNEL_W0 SEISMIC_EXPERT_UP
 #include "lib/core/activation.glsl"

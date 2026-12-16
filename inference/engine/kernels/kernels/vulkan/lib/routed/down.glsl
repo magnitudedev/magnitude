@@ -52,7 +52,7 @@ void routed_down_choice(const uint64_t m, const uint64_t k, const uint tile, out
         0ul, SEISMIC_PRODUCT_STRIDE_2, uint(SEISMIC_DIM_F), 0ul), DOWN_OPERANDS);
     const projection_weights down = routed_expert_matrix(slab_experts(SEISMIC_PTR(SEISMIC_BUFFER_EXPERT_DOWN),
         SEISMIC_PTR(SEISMIC_BUFFER_TIER_DOWN)), source, PACKETS_W0_STACKED_ROWS, uint(SEISMIC_DIM_F));
-    projection_gemv_sums(PACKETS_W0, PACKETS_W0, false, DOWN_R, DOWN_LANES, 1u, false, false, PROJECTION_NORM_NONE, x,
+    projection_gemv_sums(PACKETS_W0, PACKETS_W0, false, DOWN_R, DOWN_LANES, 1u, false, SEISMIC_TUNE_DECODE == 1, PROJECTION_NORM_NONE, x,
         down, down, 1u, hidden, uint(SEISMIC_DIM_F), tile, totals, unused);
 }
 
@@ -63,6 +63,7 @@ void routed_down_choice(const uint64_t m, const uint64_t k, const uint tile, out
 #ifdef ROUTED_PROJECTED_PUT
 // Workgroup (x, m)'s projections of every choice, each channel's by one lane.
 void routed_down_publish() {
+    packets_stage_tables();
     const uint tile = gl_WorkGroupID.x;
     const uint64_t m = gl_WorkGroupID.y;
     const uint hidden = uint(SEISMIC_DIM_H);
@@ -104,6 +105,7 @@ void routed_down_gather_worklist() {
 // Gathered projection launch at activation-row bound `maxm`: workgroup `(tile, u)`
 // projects unique expert `u` across all its choices in slices of at most `maxm` rows.
 void routed_down_gathered_bounded(const uint maxm) {
+    packets_stage_tables();
     const uint tile = gl_WorkGroupID.x;
     const uint hidden = uint(SEISMIC_DIM_H);
     const uint first = projection_gemv_first_row(DOWN_R, DOWN_LANES, tile);
@@ -133,7 +135,7 @@ void routed_down_gathered_bounded(const uint maxm) {
         const projection_prologue x = projection_operands(projection_plain(ROUTED_ACT,
             SEISMIC_PTR(SEISMIC_BUFFER_PRODUCT), row_stride, SEISMIC_PRODUCT_STRIDE_2,
             uint(SEISMIC_DIM_F), entry.rows + uint64_t(row_base) * 4ul), DOWN_OPERANDS);
-        projection_gemv_sums(PACKETS_W0, PACKETS_W0, false, DOWN_R, DOWN_LANES, maxm, false, false,
+        projection_gemv_sums(PACKETS_W0, PACKETS_W0, false, DOWN_R, DOWN_LANES, maxm, false, SEISMIC_TUNE_DECODE == 1,
             PROJECTION_NORM_NONE, x, down, down, slice_m, hidden, uint(SEISMIC_DIM_F), tile, totals, unused);
         for (uint i = 0u; i < maxm; ++i) {
             if (i < slice_m) {

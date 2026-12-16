@@ -34,6 +34,7 @@
 // A-rounded down projection, published through the includer's
 // ROUTED_PROJECTED_PUT(m, slot, n, value).
 void routed_output_projection() {
+    packets_stage_tables();
     const uint tile = gl_WorkGroupID.x;
     uint64_t m, choice;
     seismic_split(gl_WorkGroupID.y, SEISMIC_DIM_K + 1ul, m, choice);
@@ -76,7 +77,7 @@ void routed_output_projection() {
         width = uint(SEISMIC_DIM_S);
     }
     if (run) {
-        projection_gemv_sums(kind, kind, false, OUTPUT_R, OUTPUT_LANES, 1u, false, false,
+        projection_gemv_sums(kind, kind, false, OUTPUT_R, OUTPUT_LANES, 1u, false, SEISMIC_TUNE_DECODE == 1,
             PROJECTION_NORM_NONE, x, down, down, 1u, hidden, width, tile, totals, unused);
     }
     [[unroll]] for (uint r = 0u; r < OUTPUT_R; ++r) {
@@ -102,6 +103,7 @@ void routed_output_gather_worklist() {
 // projects unique expert `u < count` across all its choices in slices of at most
 // `maxm` rows, or the shared expert at `u == count` across all M rows.
 void routed_output_gathered_bounded(const uint maxm) {
+    packets_stage_tables();
     const uint tile = gl_WorkGroupID.x;
     const uint hidden = uint(SEISMIC_DIM_H);
     const uint first = projection_gemv_first_row(OUTPUT_R, OUTPUT_LANES, tile);
@@ -161,7 +163,7 @@ void routed_output_gathered_bounded(const uint maxm) {
             else
                 slice_x.x = stored_offset(slice_x.x, uint64_t(row_base) * slice_x.x0);
         }
-        projection_gemv_sums(kind, kind, false, OUTPUT_R, OUTPUT_LANES, maxm, false, false,
+        projection_gemv_sums(kind, kind, false, OUTPUT_R, OUTPUT_LANES, maxm, false, SEISMIC_TUNE_DECODE == 1,
             PROJECTION_NORM_NONE, slice_x, down, down, slice_m, hidden, width, tile, totals, unused);
         for (uint i = 0u; i < maxm; ++i) {
             if (i < slice_m) {

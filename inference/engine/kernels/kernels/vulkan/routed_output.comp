@@ -16,6 +16,7 @@ layout(buffer_reference, scalar, buffer_reference_align = 4) coherent buffer rou
             (ROUTED_PROJECTED_KIND == ELEMENT_BF16) ? seismic_f32_to_bf16(value) : seismic_f32_to_f16(value);          \
         routed_output_coherent_u16(ROUTED_PROJECTED_BASE + ROUTED_PROJECTED_INDEX(m, k, n) * 2ul).v = packed;          \
     } while (false)
+#define PACKETS_CONFIG_STAGED_TABLES 1
 #define KERNEL_A SEISMIC_ELEMENT_A
 #include "lib/routed/output.glsl"
 #include "lib/routed/output_sum.glsl"
