@@ -93,6 +93,20 @@ Some Linux desktops do not provide a supported tray host. Open Magnitude from th
 
 Check **Settings → Usage** to distinguish generation speed from time to first token. Loading, longer prompts, concurrent agents, and memory pressure can all affect response time. Try a smaller quant and reduce simultaneous work.
 
+## Requests fail with "nonfinite" or "device lost" on an AMD GPU
+
+On Linux, these errors usually mean the GPU stopped responding during a request, often on longer prompts and older cards such as the RX 400 and 500 series. Update Magnitude and your system's Mesa package first; both have fixed failures like this.
+
+If it keeps happening, check the kernel log for GPU timeouts and resets, such as `ring gfx timeout`:
+
+```sh
+journalctl -k -b | grep -iE "amdgpu.*(timeout|reset)"
+```
+
+If you restarted after the failure, use `-b -1` to read the previous boot.
+
+When you [report the problem](#report-a-problem), include that output, your Mesa version, and the prompt length that fails.
+
 ## Report a problem
 
 Include your app version, OS, hardware, the model involved, the exact error, and the steps to reproduce it. For Linux desktop issues, include your desktop environment and whether you use X11 or Wayland.

@@ -34,6 +34,14 @@ nvidia-smi
 
 On Linux and Windows, Magnitude uses Vulkan 1.1 or later for other GPUs. Use your system's graphics driver and Vulkan runtime. Magnitude does not use ROCm.
 
+On Linux, AMD GPUs use RADV, the Vulkan driver included with Mesa. Most distributions install it with the graphics stack, and you don't need AMDVLK or AMD's proprietary driver. To check that Magnitude sees the GPU, open **Settings → General → Your machine** or run:
+
+```sh
+magnitude hardware
+```
+
+Your GPU should be listed with **Vulkan acceleration · in use**. On a laptop with both integrated and dedicated graphics, both can appear; make sure the dedicated one is in use, or choose it with `magnitude devices set`.
+
 ## CPU only
 
 Magnitude runs models without a supported GPU, including on Intel Macs. It can't measure speed on every CPU, so recommendations may say a model fits with its speed unknown. Smaller models and quants respond faster.
