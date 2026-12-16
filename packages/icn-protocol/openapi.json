@@ -4607,6 +4607,42 @@
           }
         }
       },
+      "CustomTool": {
+        "type": "object",
+        "required": [
+          "name",
+          "input_schema"
+        ],
+        "properties": {
+          "type": {
+            "$ref": "#/components/schemas/CustomToolType"
+          },
+          "name": {
+            "type": "string"
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "input_schema": {
+            "type": "object",
+            "additionalProperties": {},
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "cache_control": {}
+        },
+        "additionalProperties": false
+      },
+      "CustomToolType": {
+        "type": "string",
+        "enum": [
+          "custom"
+        ]
+      },
       "DefaultGenerationSettings": {
         "type": "object",
         "required": [
@@ -12455,31 +12491,14 @@
         "additionalProperties": false
       },
       "Tool": {
-        "type": "object",
-        "required": [
-          "name",
-          "input_schema"
-        ],
-        "properties": {
-          "name": {
-            "type": "string"
+        "anyOf": [
+          {
+            "$ref": "#/components/schemas/CustomTool"
           },
-          "description": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "input_schema": {
-            "type": "object",
-            "additionalProperties": {},
-            "propertyNames": {
-              "type": "string"
-            }
-          },
-          "cache_control": {}
-        },
-        "additionalProperties": false
+          {
+            "type": "object"
+          }
+        ]
       },
       "ToolChoiceModeRequest": {
         "type": "string",

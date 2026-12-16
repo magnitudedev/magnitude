@@ -1214,6 +1214,130 @@ fn anthropic_attribution_recognition_is_strictly_positional() {
     assert_eq!(anthropic_system(json!(malformed)).as_deref(), Some(malformed));
 }
 
+#[test]
+fn anthropic_accepts_claude_code_artifact_patterns_and_skips_server_tools() {
+    let request = anthropic_request(json!({
+        "model": "test-model",
+        "max_tokens": 16,
+        "messages": [{ "role": "user", "content": "hi" }],
+        "tools": [
+            { "type": "web_search_20250305", "name": "web_search", "max_uses": 5 },
+            { "type": "web_fetch_20250910", "name": "web_fetch" },
+            { "type": "code_execution_20250522", "name": "code_execution" },
+            { "type": "bash_20250124", "name": "bash" },
+            { "type": "text_editor_20250728", "name": "str_replace_based_edit_tool" },
+            {
+                "name": "Artifact",
+                "description": "Create or update an artifact",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {
+                        "file_paths": {
+                            "type": "array",
+                            "items": { "type": "string", "pattern": r"^[^\0]*$" }
+                        }
+                    }
+                }
+            },
+            {
+                "type": "custom",
+                "name": "ArtifactData",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {
+                        "name": {
+                            "type": "string",
+                            "pattern": r"^(?!\.\.?(?:\/|$))[A-Za-z0-9_\-.~:@+]{1,200}$"
+                        }
+                    }
+                }
+            }
+        ]
+    }))
+    .unwrap();
+    let definitions = request.input.tools.definitions();
+    let names: Vec<&str> = definitions.iter().map(|tool| tool.name.as_str()).collect();
+    assert_eq!(names, ["Artifact", "ArtifactData"]);
+    assert!(definitions[0]
+        .parameters
+        .violations(&json!({ "file_paths": ["README.md"] }))
+        .is_empty());
+    assert!(!definitions[0]
+        .parameters
+        .violations(&json!({ "file_paths": ["bad\u{0000}path"] }))
+        .is_empty());
+
+    // A request declaring only server tools adapts cleanly with no executable definitions.
+    for tool_choice in [None, Some(json!({ "type": "auto" }))] {
+        let mut body = json!({
+            "model": "test-model",
+            "max_tokens": 16,
+            "messages": [{ "role": "user", "content": "hi" }],
+            "tools": [{ "type": "web_search_20250305", "name": "web_search" }]
+        });
+        if let Some(choice) = tool_choice {
+            body["tool_choice"] = choice;
+        }
+        let server_only = anthropic_request(body).unwrap();
+        assert!(server_only.input.tools.definitions().is_empty());
+    }
+
+    // `count_tokens` shares `Tool` deserialization with Messages.
+    assert!(serde_json::from_value::<anthropic::CountTokensRequest>(json!({
+        "model": "test-model",
+        "messages": [{ "role": "user", "content": "hi" }],
+        "tools": [
+            { "type": "web_search_20250305", "name": "web_search" },
+            { "name": "Read", "input_schema": { "type": "object" } }
+        ]
+    }))
+    .is_ok());
+}
+
+#[test]
+fn anthropic_rejects_malformed_custom_tools_and_names_offending_schema_tool() {
+    for (tool, expected) in [
+        (json!({ "name": "broken" }), "malformed custom tool declaration"),
+        (
+            json!({ "type": "custom", "name": "broken" }),
+            "malformed custom tool declaration",
+        ),
+        (
+            json!({ "type": null, "name": "broken" }),
+            "malformed custom tool declaration",
+        ),
+        (
+            json!({ "type": "custom", "input_schema": { "type": "object" } }),
+            "malformed custom tool declaration",
+        ),
+        (json!({ "type": "" }), "tool declaration type must not be empty"),
+        (json!({ "type": 42 }), "tool declaration type must be a string"),
+        (json!("not-an-object"), "tool declaration must be an object"),
+    ] {
+        let error = anthropic_request(json!({
+            "model": "test-model",
+            "max_tokens": 16,
+            "messages": [{ "role": "user", "content": "hi" }],
+            "tools": [tool]
+        }))
+        .unwrap_err();
+        assert_eq!(error.body.message, expected);
+    }
+
+    let schema_error = anthropic_request(json!({
+        "model": "test-model",
+        "max_tokens": 16,
+        "messages": [{ "role": "user", "content": "hi" }],
+        "tools": [{ "name": "BrokenTool", "input_schema": { "type": "integr" } }]
+    }))
+    .unwrap_err();
+    assert!(
+        schema_error.body.message.starts_with("tool `BrokenTool`: invalid JSON schema"),
+        "unexpected error message: {}",
+        schema_error.body.message
+    );
+}
+
 // Replay closure: an empty generation is emitted as an empty assistant turn in
 // each protocol's native shape, so that shape must replay, as nothing.
 #[test]
