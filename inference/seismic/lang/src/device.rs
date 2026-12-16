@@ -648,6 +648,7 @@ properties! {
         cooperative_matrix: Support,
         cooperative_matrix_f16_16x16x16: Support,
         integer_dot_product_4x8_mixed_signedness_accelerated: Support,
+        integer_dot_product_4x8_signed_accelerated: Support,
         shader_buffer_float32_atomic_add: Support,
         shader_shared_int64_atomics: Support,
         shader_denorm_preserve_float32: Support,
@@ -716,6 +717,7 @@ properties! {
         // 1024 threads, times 1024.
         registers_per_group: Measured = probe(register_file);
         mixed_dot: Support = query(integer_dot_product_4x8_mixed_signedness_accelerated);
+        signed_dot: Support = query(integer_dot_product_4x8_signed_accelerated);
         f32_atomic_add: Support = query(shader_buffer_float32_atomic_add);
         shared_int64_atomics: Support = query(shader_shared_int64_atomics);
         denorm_preserve_32: Support = query(shader_denorm_preserve_float32);
@@ -888,6 +890,9 @@ mod tests {
             Some(true)
         }
         fn integer_dot_product_4x8_mixed_signedness_accelerated(&self) -> Option<bool> {
+            Some(true)
+        }
+        fn integer_dot_product_4x8_signed_accelerated(&self) -> Option<bool> {
             Some(true)
         }
         fn shader_buffer_float32_atomic_add(&self) -> Option<bool> {

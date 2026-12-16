@@ -75,6 +75,14 @@
 #define PROJECTION_GEMM_LDA 40u
 #define PROJECTION_GEMM_PKTS 1u
 #endif
+#if !SEISMIC_HAS_MATRIX && defined(PROJECTION_GEMM_USE_DP4A) && PROJECTION_GEMM_USE_DP4A == 1
+#define PROJECTION_GEMM_DP4A 1
+#define PROJECTION_GEMM_DP4A_LDA_V4 (PROJECTION_GEMM_PKTS == 2u ? 5u : 3u)
+#define PROJECTION_GEMM_DP4A_LDA_U32 (PROJECTION_GEMM_DP4A_LDA_V4 * 4u)
+#define PROJECTION_GEMM_DP4A_SCALE_U32 (PROJECTION_GEMM_PKTS * 8u)
+#else
+#define PROJECTION_GEMM_DP4A 0
+#endif
 // The shape as unsigned constants.
 #define PROJECTION_TM uint(PROJECTION_GEMM_TM)
 #define PROJECTION_TN uint(PROJECTION_GEMM_TN)
@@ -124,7 +132,12 @@ float projection_gemm_scale[PROJECTION_GEMM_SCALES];
 // packet item j (one full 32-element packet per tile row; paired tiles split
 // [0, TN/2) for gate and [TN/2, TN) for up so no thread loads a packet twice
 // and no second packet array is needed).
+#if PROJECTION_GEMM_DP4A
+uvec2 projection_gemm_a[PROJECTION_GEMM_A_ITEMS];
+uint projection_gemm_a_scale[PROJECTION_GEMM_A_ITEMS];
+#else
 uvec4 projection_gemm_a[PROJECTION_GEMM_A_ITEMS];
+#endif
 packets_packet projection_gemm_w[PROJECTION_GEMM_B_ITEMS];
 bool projection_gemm_w_valid[PROJECTION_GEMM_B_ITEMS];
 
@@ -179,6 +192,29 @@ float projection_gemm_row_inv_scale(uint row) {
 // `projection_gemm_scan_rows` while NaNs can never be masked by `FMax`.
 void projection_gemm_load_a(projection_prologue in_, uint m0, uint m_rows, uint k0, const bool scaled,
     inout uint tile_max_bits) {
+#if PROJECTION_GEMM_DP4A
+    [[unroll]] for (uint j = 0u; j < PROJECTION_GEMM_A_ITEMS; ++j) {
+        const uint item = SEISMIC_THREAD + j * PROJECTION_GEMM_THREADS;
+        const uint row = item / PROJECTION_GEMM_A_STRIDE, column = k0 + 8u * (item % PROJECTION_GEMM_A_STRIDE);
+        vec4 even = vec4(0.0), odd = vec4(0.0);
+        if (row < PROJECTION_TM && m0 + row < m_rows && column < in_.columns) {
+            projection_load8(in_, m0 + row, column, 0.0, even, odd);
+        }
+        const vec4 ab = max(abs(even), abs(odd));
+        float m = max(max(ab.x, ab.y), max(ab.z, ab.w));
+        const bool bad_local = any(isnan(even)) || any(isnan(odd)) || any(isinf(even)) || any(isinf(odd));
+        const uint bad_u = bad_local ? 1u : 0u;
+        const uint bad_grp = bad_u | subgroupShuffleXor(bad_u, 1u) | subgroupShuffleXor(bad_u, 2u);
+        m = max(m, subgroupShuffleXor(m, 1u));
+        m = max(m, subgroupShuffleXor(m, 2u));
+        const bool ok_nz = bad_grp == 0u && m >= 1.17549435e-38;
+        const float inv = ok_nz ? seismic_div_rn(1.0, m) : 0.0;
+        projection_gemm_a[j] = uvec2(
+            packSnorm4x8(vec4(even.x, odd.x, even.y, odd.y) * inv),
+            packSnorm4x8(vec4(even.z, odd.z, even.w, odd.w) * inv));
+        projection_gemm_a_scale[j] = floatBitsToUint(bad_grp != 0u ? (m - m) : (m * (1.0 / 127.0)));
+    }
+#else
     [[unroll]] for (uint j = 0u; j < PROJECTION_GEMM_A_ITEMS; ++j) {
         const uint item = SEISMIC_THREAD + j * PROJECTION_GEMM_THREADS;
         const uint row = item / PROJECTION_GEMM_A_STRIDE, column = k0 + 8u * (item % PROJECTION_GEMM_A_STRIDE);
@@ -197,15 +233,33 @@ void projection_gemm_load_a(projection_prologue in_, uint m0, uint m_rows, uint 
             projection_gemm_a[j] = element_pack8(ELEMENT_F16, even, odd);
         }
     }
+#endif
 }
 
 void projection_gemm_store_a() {
+#if PROJECTION_GEMM_DP4A
+    [[unroll]] for (uint j = 0u; j < PROJECTION_GEMM_A_ITEMS; ++j) {
+        const uint item = SEISMIC_THREAD + j * PROJECTION_GEMM_THREADS;
+        const uint row = item / PROJECTION_GEMM_A_STRIDE;
+        if (row < PROJECTION_TM) {
+            const uint chunk = item % PROJECTION_GEMM_A_STRIDE;
+            const uint pkt = chunk / 4u;
+            const uint in_pkt = chunk % 4u;
+            const uint base = row * PROJECTION_GEMM_DP4A_LDA_U32;
+            seismic_shared_u32[base + pkt * 8u + in_pkt * 2u] = projection_gemm_a[j].x;
+            seismic_shared_u32[base + pkt * 8u + in_pkt * 2u + 1u] = projection_gemm_a[j].y;
+            if (in_pkt == 0u)
+                seismic_shared_u32[base + PROJECTION_GEMM_DP4A_SCALE_U32 + pkt] = projection_gemm_a_scale[j];
+        }
+    }
+#else
     [[unroll]] for (uint j = 0u; j < PROJECTION_GEMM_A_ITEMS; ++j) {
         const uint item = SEISMIC_THREAD + j * PROJECTION_GEMM_THREADS;
         const uint row = item / PROJECTION_GEMM_A_STRIDE;
         if (row < PROJECTION_TM)
             seismic_shared_uvec4[row * (PROJECTION_GEMM_LDA / 8u) + item % PROJECTION_GEMM_A_STRIDE] = projection_gemm_a[j];
     }
+#endif
 }
 
 // Load one step's whole 32-element packets for tile items [item_begin, item_end)
@@ -245,6 +299,52 @@ void projection_gemm_store_b_of(const int kind, const uint item_begin, const uin
         const uint in_block = local % (16u * PROJECTION_GEMM_PKTS);
         const uint pkt_local = in_block / 16u;
         const uint row_local = block16 * 16u + (in_block % 16u);
+#if PROJECTION_GEMM_DP4A
+        const uint row_v4 = b_word + (tile_row0 + row_local * spacing) * PROJECTION_GEMM_DP4A_LDA_V4;
+        const uint at = row_v4 + pkt_local * 2u;
+        const uint scale_u32 = row_v4 * 4u + PROJECTION_GEMM_DP4A_SCALE_U32 + pkt_local;
+        if (projection_gemm_w_valid[j]) {
+            uvec4 raw_lo, raw_hi;
+            float raw_scale;
+            if (packets_raw_s8(kind, projection_gemm_w[j], raw_lo, raw_hi, raw_scale)) {
+                seismic_shared_uvec4[at] = raw_lo;
+                seismic_shared_uvec4[at + 1u] = raw_hi;
+                seismic_shared_u32[scale_u32] = floatBitsToUint(raw_scale);
+            } else {
+                // Zero-spill two-pass symmetric INT8 quantization for dense/biased/multi-group weights
+                float mb = 0.0;
+                bool bad_b = false;
+                [[unroll]] for (uint s = 0u; s < 4u; ++s) {
+                    vec4 e, o;
+                    packets_values(kind, projection_gemm_w[j], s, e, o);
+                    if (any(isnan(e)) || any(isnan(o)) || any(isinf(e)) || any(isinf(o)))
+                        bad_b = true;
+                    const vec4 ab = max(abs(e), abs(o));
+                    mb = max(mb, max(max(ab.x, ab.y), max(ab.z, ab.w)));
+                }
+                const bool ok_b = !bad_b && mb >= 1.17549435e-38;
+                const float invb = ok_b ? seismic_div_rn(1.0, mb) : 0.0;
+                uvec4 q0, q1;
+                [[unroll]] for (uint s = 0u; s < 4u; ++s) {
+                    vec4 e, o;
+                    packets_values(kind, projection_gemm_w[j], s, e, o);
+                    const uint w0 = packSnorm4x8(vec4(e.x, o.x, e.y, o.y) * invb);
+                    const uint w1 = packSnorm4x8(vec4(e.z, o.z, e.w, o.w) * invb);
+                    if (s == 0u) { q0.x = w0; q0.y = w1; }
+                    else if (s == 1u) { q0.z = w0; q0.w = w1; }
+                    else if (s == 2u) { q1.x = w0; q1.y = w1; }
+                    else { q1.z = w0; q1.w = w1; }
+                }
+                seismic_shared_uvec4[at] = q0;
+                seismic_shared_uvec4[at + 1u] = q1;
+                seismic_shared_u32[scale_u32] = floatBitsToUint(bad_b ? (mb - mb) : (mb * (1.0 / 127.0)));
+            }
+        } else {
+            seismic_shared_uvec4[at] = uvec4(0u);
+            seismic_shared_uvec4[at + 1u] = uvec4(0u);
+            seismic_shared_u32[scale_u32] = 0u;
+        }
+#else
         const uint at = b_word + (tile_row0 + row_local * spacing) * (PROJECTION_GEMM_LDA / 8u) + pkt_local * 4u;
         if (projection_gemm_w_valid[j]) {
             [[unroll]] for (uint s = 0u; s < 4u; ++s) {
@@ -256,6 +356,7 @@ void projection_gemm_store_b_of(const int kind, const uint item_begin, const uin
             [[unroll]] for (uint s = 0u; s < 4u; ++s)
                 seismic_shared_uvec4[at + s] = uvec4(0u);
         }
+#endif
     }
 }
 
@@ -358,6 +459,117 @@ void projection_gemm_multiply(uint live) {
             }
         }
     }
+#elif PROJECTION_GEMM_DP4A
+    const uint lane = SEISMIC_LANE;
+    const uint lane_r = lane / 4u, lane_c = 2u * (lane % 4u);
+    const uint lda_v4 = PROJECTION_GEMM_DP4A_LDA_V4;
+    const uint lda_u32 = PROJECTION_GEMM_DP4A_LDA_U32;
+    const uint b0_v4 = PROJECTION_TM * lda_v4;
+    const uint b0_u32 = b0_v4 * 4u;
+    const uint bn = PROJECTION_WN / 32u;
+#if (PROJECTION_GEMM_WM / 32) * (PROJECTION_GEMM_WN / 32) > 4
+#error "dp4a GEMM supports at most 4 32x32 blocks per subgroup"
+#endif
+#define PROJECTION_GEMM_DP4A_BLOCK(BLOCK) \
+    do { \
+        const uint bi = (BLOCK) / bn, bj = (BLOCK) % bn; \
+        if (live > 2u * bi + 1u) { \
+            const uint r0 = row0 + 32u * bi + lane_r; \
+            const uint c0 = column0 + 32u * bj + lane_c; \
+            for (uint pkt = 0u; pkt < PROJECTION_GEMM_PKTS; ++pkt) { \
+                int acc[32]; \
+                [[unroll]] for (uint q = 0u; q < 32u; ++q) \
+                    acc[q] = 0; \
+                [[unroll]] for (uint k16 = 0u; k16 < 2u; ++k16) { \
+                    uvec4 aw[4]; \
+                    [[unroll]] for (uint i = 0u; i < 4u; ++i) \
+                        aw[i] = seismic_shared_uvec4[(r0 + 8u * i) * lda_v4 + pkt * 2u + k16]; \
+                    [[unroll]] for (uint h = 0u; h < 2u; ++h) { \
+                        uvec4 bw[4]; \
+                        [[unroll]] for (uint p = 0u; p < 2u; ++p) { \
+                            const uint col = c0 + 8u * (2u * h + p); \
+                            bw[2u * p] = seismic_shared_uvec4[b0_v4 + col * lda_v4 + pkt * 2u + k16]; \
+                            bw[2u * p + 1u] = seismic_shared_uvec4[b0_v4 + (col + 1u) * lda_v4 + pkt * 2u + k16]; \
+                        } \
+                        [[unroll]] for (uint w = 0u; w < 4u; ++w) \
+                            [[unroll]] for (uint i = 0u; i < 4u; ++i) \
+                                [[unroll]] for (uint j = 0u; j < 4u; ++j) \
+                                    acc[8u * i + 4u * h + j] = seismic_dp4a_s8(int(aw[i][w]), int(bw[j][w]), acc[8u * i + 4u * h + j]); \
+                    } \
+                } \
+                float sa[4]; \
+                [[unroll]] for (uint i = 0u; i < 4u; ++i) \
+                    sa[i] = uintBitsToFloat(seismic_shared_u32[(r0 + 8u * i) * lda_u32 + PROJECTION_GEMM_DP4A_SCALE_U32 + pkt]); \
+                [[unroll]] for (uint h = 0u; h < 2u; ++h) { \
+                    float sb[4]; \
+                    [[unroll]] for (uint p = 0u; p < 2u; ++p) { \
+                        const uint col = c0 + 8u * (2u * h + p); \
+                        sb[2u * p] = uintBitsToFloat(seismic_shared_u32[b0_u32 + col * lda_u32 + PROJECTION_GEMM_DP4A_SCALE_U32 + pkt]); \
+                        sb[2u * p + 1u] = uintBitsToFloat(seismic_shared_u32[b0_u32 + (col + 1u) * lda_u32 + PROJECTION_GEMM_DP4A_SCALE_U32 + pkt]); \
+                    } \
+                    [[unroll]] for (uint i = 0u; i < 4u; ++i) \
+                        [[unroll]] for (uint j = 0u; j < 4u; ++j) { \
+                            const uint off = 8u * i + 4u * h + j; \
+                            const float fdot = uintBitsToFloat(uint(acc[off] + 0x4b400000)) - 12582912.0; \
+                            projection_gemm_c[32u * (BLOCK) + off] = seismic_fma_rn(fdot, sa[i] * sb[j], projection_gemm_c[32u * (BLOCK) + off]); \
+                        } \
+                } \
+            } \
+        } else if (live > 2u * bi) { \
+            const uint r0 = row0 + 32u * bi + lane_r; \
+            const uint c0 = column0 + 32u * bj + lane_c; \
+            for (uint pkt = 0u; pkt < PROJECTION_GEMM_PKTS; ++pkt) { \
+                int acc[16]; \
+                [[unroll]] for (uint q = 0u; q < 16u; ++q) \
+                    acc[q] = 0; \
+                [[unroll]] for (uint k16 = 0u; k16 < 2u; ++k16) { \
+                    uvec4 aw[2]; \
+                    [[unroll]] for (uint i = 0u; i < 2u; ++i) \
+                        aw[i] = seismic_shared_uvec4[(r0 + 8u * i) * lda_v4 + pkt * 2u + k16]; \
+                    [[unroll]] for (uint h = 0u; h < 2u; ++h) { \
+                        uvec4 bw[4]; \
+                        [[unroll]] for (uint p = 0u; p < 2u; ++p) { \
+                            const uint col = c0 + 8u * (2u * h + p); \
+                            bw[2u * p] = seismic_shared_uvec4[b0_v4 + col * lda_v4 + pkt * 2u + k16]; \
+                            bw[2u * p + 1u] = seismic_shared_uvec4[b0_v4 + (col + 1u) * lda_v4 + pkt * 2u + k16]; \
+                        } \
+                        [[unroll]] for (uint w = 0u; w < 4u; ++w) \
+                            [[unroll]] for (uint i = 0u; i < 2u; ++i) \
+                                [[unroll]] for (uint j = 0u; j < 4u; ++j) \
+                                    acc[8u * i + 4u * h + j] = seismic_dp4a_s8(int(aw[i][w]), int(bw[j][w]), acc[8u * i + 4u * h + j]); \
+                    } \
+                } \
+                float sa[2]; \
+                [[unroll]] for (uint i = 0u; i < 2u; ++i) \
+                    sa[i] = uintBitsToFloat(seismic_shared_u32[(r0 + 8u * i) * lda_u32 + PROJECTION_GEMM_DP4A_SCALE_U32 + pkt]); \
+                [[unroll]] for (uint h = 0u; h < 2u; ++h) { \
+                    float sb[4]; \
+                    [[unroll]] for (uint p = 0u; p < 2u; ++p) { \
+                        const uint col = c0 + 8u * (2u * h + p); \
+                        sb[2u * p] = uintBitsToFloat(seismic_shared_u32[b0_u32 + col * lda_u32 + PROJECTION_GEMM_DP4A_SCALE_U32 + pkt]); \
+                        sb[2u * p + 1u] = uintBitsToFloat(seismic_shared_u32[b0_u32 + (col + 1u) * lda_u32 + PROJECTION_GEMM_DP4A_SCALE_U32 + pkt]); \
+                    } \
+                    [[unroll]] for (uint i = 0u; i < 2u; ++i) \
+                        [[unroll]] for (uint j = 0u; j < 4u; ++j) { \
+                            const uint off = 8u * i + 4u * h + j; \
+                            const float fdot = uintBitsToFloat(uint(acc[off] + 0x4b400000)) - 12582912.0; \
+                            projection_gemm_c[32u * (BLOCK) + off] = seismic_fma_rn(fdot, sa[i] * sb[j], projection_gemm_c[32u * (BLOCK) + off]); \
+                        } \
+                } \
+            } \
+        } \
+    } while (false)
+    PROJECTION_GEMM_DP4A_BLOCK(0u);
+#if (PROJECTION_GEMM_WM / 32) * (PROJECTION_GEMM_WN / 32) >= 2
+    PROJECTION_GEMM_DP4A_BLOCK(1u);
+#endif
+#if (PROJECTION_GEMM_WM / 32) * (PROJECTION_GEMM_WN / 32) >= 3
+    PROJECTION_GEMM_DP4A_BLOCK(2u);
+#endif
+#if (PROJECTION_GEMM_WM / 32) * (PROJECTION_GEMM_WN / 32) >= 4
+    PROJECTION_GEMM_DP4A_BLOCK(3u);
+#endif
+#undef PROJECTION_GEMM_DP4A_BLOCK
 #else
     const uint lane = SEISMIC_LANE;
     const uint lane_r = lane / 4u, lane_c = 2u * (lane % 4u);
@@ -435,7 +647,11 @@ void projection_gemm_k_loop(const int wk, const int uk, const bool paired, proje
     const uint total_items = PROJECTION_GEMM_PKTS * PROJECTION_TN;
     const uint count_items = paired ? total_items / 2u : total_items;
     const uint spacing = paired ? 2u : 1u;
+#if PROJECTION_GEMM_DP4A
+    const uint b_word = PROJECTION_TM * PROJECTION_GEMM_DP4A_LDA_V4;
+#else
     const uint b_word = PROJECTION_TM * (PROJECTION_GEMM_LDA / 8u);
+#endif
     [[unroll]] for (uint i = 0u; i < PROJECTION_GEMM_ACCUMULATORS; ++i) {
 #if SEISMIC_HAS_MATRIX
         projection_gemm_c[i] = matrix_zero();
@@ -513,6 +729,12 @@ void projection_gemm_accumulate(const int wk, const int uk, const bool paired, p
     const uint live = row_first >= live_limit ? 0u : min(PROJECTION_WM / 16u, (live_limit - row_first + 15u) / 16u);
     if (step_begin >= step_end)
         return;
+#if PROJECTION_GEMM_DP4A
+    uint ignored = 0u;
+    projection_gemm_k_loop(wk, uk, paired, in_, w, u, first, rows, m0, live_limit, k, step_begin, step_end, live,
+        false, ignored);
+    return;
+#endif
     const bool whole_k = step_begin == 0u && step_end * PROJECTION_GEMM_K >= k;
     if (in_.act == ELEMENT_BF16 && !whole_k) {
         projection_gemm_scan_rows(in_, m0, live_limit);
