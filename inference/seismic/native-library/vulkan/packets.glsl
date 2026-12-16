@@ -2066,3 +2066,82 @@ float packets_value_at(const int kind, packets_packet packet, uint i) {
     const float code = lane == 0u ? src.x : (lane == 1u ? src.y : (lane == 2u ? src.z : src.w));
     return packets_detail_value(kind, packet, i >> 3, code);
 }
+
+// Direct signed 8-bit 32-element packet view for dp4a GEMM:
+// handles q8g32s (zero-copy), iq3s (3-cycle integer two's-complement sign flip
+// over odd grid bytes 1..15, no 0x00 bytes so carry-free), and iq4xs
+// (reading CODEBOOKS_TABLE_* / staged LDS via packets_detail_codebook).
+
+bool packets_raw_s8(const int kind, packets_packet packet, out uvec4 lo, out uvec4 hi, out float scale) {
+#if PACKETS_DETAIL_SOME(PACKETS_DETAIL_SECOND_WORD) && PACKETS_DETAIL_ANY(SEISMIC_AXIS_CODES, SEISMIC_CODES_TWOS)
+    if (PACKETS_DETAIL_AXIS(kind, SEISMIC_AXIS_FORM) == SEISMIC_FORM_ROWS
+        && PACKETS_DETAIL_AXIS(kind, SEISMIC_AXIS_CODE_LOW_BITS) == 8
+        && PACKETS_DETAIL_AXIS(kind, SEISMIC_AXIS_CODE_HIGH_BITS) == 0
+        && PACKETS_DETAIL_AXIS(kind, SEISMIC_AXIS_CODES) == SEISMIC_CODES_TWOS
+        && PACKETS_DETAIL_AXIS(kind, SEISMIC_AXIS_COEFF_GROUP) >= 32
+        && !packets_biased(kind)) {
+        lo = packet.low;
+        hi = packet.second;
+        scale = packet.scale0;
+        return true;
+    }
+#endif
+#if PACKETS_DETAIL_ANY(SEISMIC_AXIS_CODES, SEISMIC_CODES_GRID) && PACKETS_DETAIL_ANY(SEISMIC_AXIS_CODES_GRID, SEISMIC_GRID_IQ3S) && PACKETS_DETAIL_ANY(SEISMIC_AXIS_CODES_GRID_SIGNS, SEISMIC_GRID_SIGNS_EXPLICIT8)
+    if (PACKETS_DETAIL_AXIS(kind, SEISMIC_AXIS_FORM) == SEISMIC_FORM_ROWS
+        && PACKETS_DETAIL_AXIS(kind, SEISMIC_AXIS_CODES) == SEISMIC_CODES_GRID
+        && PACKETS_DETAIL_AXIS(kind, SEISMIC_AXIS_CODES_GRID) == SEISMIC_GRID_IQ3S
+        && PACKETS_DETAIL_AXIS(kind, SEISMIC_AXIS_CODES_GRID_SIGNS) == SEISMIC_GRID_SIGNS_EXPLICIT8
+        && PACKETS_DETAIL_AXIS(kind, SEISMIC_AXIS_CODES_GRID_DELTA) == 0
+        && PACKETS_DETAIL_AXIS(kind, SEISMIC_AXIS_COEFF_GROUP) >= 32
+        && !packets_biased(kind)) {
+        [[unroll]] for (uint step = 0u; step < 4u; ++step) {
+            const uint entry = PACKETS_DETAIL_GRID_WHOLE_ENTRY(kind, packet, step);
+            const uvec2 pt = packets_detail_grid_point(kind, entry);
+            const uint signs = (entry >> PACKETS_DETAIL_GRID_SIGN_BIT(kind)) & PACKETS_DETAIL_GRID_SIGN_MASK(kind);
+            const uint s0 = signs & 0xfu;
+            const uint sm0 = ((s0 & 1u) | ((s0 & 2u) << 7u) | ((s0 & 4u) << 14u) | ((s0 & 8u) << 21u)) * 0xffu;
+            const uint w0 = (pt.x ^ sm0) + (sm0 & 0x01010101u);
+            const uint s1 = (signs >> 4u) & 0xfu;
+            const uint sm1 = ((s1 & 1u) | ((s1 & 2u) << 7u) | ((s1 & 4u) << 14u) | ((s1 & 8u) << 21u)) * 0xffu;
+            const uint w1 = (pt.y ^ sm1) + (sm1 & 0x01010101u);
+            if (step == 0u) { lo.x = w0; lo.y = w1; }
+            else if (step == 1u) { lo.z = w0; lo.w = w1; }
+            else if (step == 2u) { hi.x = w0; hi.y = w1; }
+            else { hi.z = w0; hi.w = w1; }
+        }
+        scale = packet.scale0;
+        return true;
+    }
+#endif
+#if PACKETS_DETAIL_ANY(SEISMIC_AXIS_CODES, SEISMIC_CODES_TABLE) && PACKETS_DETAIL_ANY(SEISMIC_AXIS_CODES_TABLE, SEISMIC_CODEBOOK_IQ4NL)
+    if (PACKETS_DETAIL_AXIS(kind, SEISMIC_AXIS_FORM) == SEISMIC_FORM_ROWS
+        && PACKETS_DETAIL_AXIS(kind, SEISMIC_AXIS_CODES) == SEISMIC_CODES_TABLE
+        && PACKETS_DETAIL_AXIS(kind, SEISMIC_AXIS_CODES_TABLE) == SEISMIC_CODEBOOK_IQ4NL
+        && PACKETS_DETAIL_AXIS(kind, SEISMIC_AXIS_CODE_LOW_BITS) == 4
+        && PACKETS_DETAIL_AXIS(kind, SEISMIC_AXIS_CODE_HIGH_BITS) == 0
+        && PACKETS_DETAIL_AXIS(kind, SEISMIC_AXIS_COEFF_GROUP) >= 32
+        && !packets_biased(kind)) {
+        [[unroll]] for (uint step = 0u; step < 4u; ++step) {
+            const uint wd = packet.low[step];
+            const uint w0 = (uint(int(packets_detail_codebook(kind, wd & 0xfu))) & 0xffu)
+                | ((uint(int(packets_detail_codebook(kind, (wd >> 4u) & 0xfu))) & 0xffu) << 8u)
+                | ((uint(int(packets_detail_codebook(kind, (wd >> 8u) & 0xfu))) & 0xffu) << 16u)
+                | ((uint(int(packets_detail_codebook(kind, (wd >> 12u) & 0xfu))) & 0xffu) << 24u);
+            const uint w1 = (uint(int(packets_detail_codebook(kind, (wd >> 16u) & 0xfu))) & 0xffu)
+                | ((uint(int(packets_detail_codebook(kind, (wd >> 20u) & 0xfu))) & 0xffu) << 8u)
+                | ((uint(int(packets_detail_codebook(kind, (wd >> 24u) & 0xfu))) & 0xffu) << 16u)
+                | ((uint(int(packets_detail_codebook(kind, (wd >> 28u) & 0xfu))) & 0xffu) << 24u);
+            if (step == 0u) { lo.x = w0; lo.y = w1; }
+            else if (step == 1u) { lo.z = w0; lo.w = w1; }
+            else if (step == 2u) { hi.x = w0; hi.y = w1; }
+            else { hi.z = w0; hi.w = w1; }
+        }
+        scale = packet.scale0;
+        return true;
+    }
+#endif
+    lo = uvec4(0u);
+    hi = uvec4(0u);
+    scale = 0.0;
+    return false;
+}

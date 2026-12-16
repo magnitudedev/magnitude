@@ -11074,3 +11074,161 @@ fn dense_projections_fused_static_rht_parity() {
         }
     }
 }
+
+#[test]
+fn vulkan_gemm_dp4a_nan_propagation_and_parity() {
+    let Some(device) = devices()
+        .into_iter()
+        .find(|device| device.backend() == BackendName::Vulkan)
+    else {
+        return;
+    };
+    let charges = seismic::Charges::tally(&device);
+    let rows = 48usize; // exercises both full 32-row block and sparse 16-row half-tile
+    let n = 128usize;
+    let k = 256usize;
+
+    let entry = project_rows::native_entry_with(project_rows::Elements {
+        A: Act::Bf16.element(),
+        W: Element::bf16(),
+        Y: Element::f32(),
+    });
+    let spec = NativeSpecialization::new()
+        .with_static("N", n as u64)
+        .with_static("K", k as u64)
+        .with_static("G", 1)
+        .with_static("WS", 0)
+        .with_param("DP4A", 1);
+    let kernel = match declared::prepared(&device, &entry, &spec) {
+        Ok(k) => k,
+        Err(e) if format!("{e:?}").contains("Inadmissible") => {
+            eprintln!("DP4A=1 inadmissible on this Vulkan device (matrix/non-dp4a/narrow-acc): {e:?}");
+            return;
+        }
+        Err(e) => panic!("DP4A=1 preparation failed unexpectedly: {e:?}"),
+    };
+
+    // 1. NaN in lane 3 (k = 31) of row 5, NaN in weight column 7 (k = 63),
+    //    and extreme finite BF16 (1e38) on row 9 (must not FTZ-underflow to 0).
+    let mut wt_vals = vec![0.0f32; n * k];
+    for r in 0..n {
+        for c in 0..k {
+            wt_vals[r * k + c] = (((r * 13 + c * 7) % 19) as f32 - 9.0) * 0.0625;
+        }
+    }
+    wt_vals[7 * k + 63] = f32::NAN;
+    let wt_tensor = act_tensor(&device, Act::Bf16, &[n, k], &wt_vals);
+
+    let mut src_vals = vec![0.0f32; rows * k];
+    for m in 0..rows {
+        for c in 0..k {
+            src_vals[m * k + c] = (((m * 11 + c * 5) % 17) as f32 - 8.0) * 0.125;
+        }
+    }
+    src_vals[5 * k + 31] = f32::NAN;
+    for c in 0..32 {
+        src_vals[9 * k + c] = if c == 0 { 1.0e38 } else { 0.0 };
+    }
+    for c in 32..k {
+        src_vals[9 * k + c] = 0.0;
+    }
+
+    let got = read_f32(
+        &kernel
+            .call(&charges, project_rows::Args {
+                source: &act_tensor(&device, Act::Bf16, &[rows, k], &src_vals),
+                weight: &wt_tensor,
+                weight_scale: &no_scale(&device),
+                weight_bound: &absent_bound(&device),
+            })
+            .expect("DP4A BF16 call failed")
+            .value,
+    );
+
+    let src_bf16: Vec<f32> = src_vals.iter().map(|&v| if v.is_nan() { v } else { bf16_round(v) }).collect();
+    let wt_bf16: Vec<f32> = wt_vals.iter().map(|&v| if v.is_nan() { v } else { bf16_round(v) }).collect();
+
+    for m in 0..rows {
+        for r in 0..n {
+            let actual = got[m * n + r];
+            if m == 5 || r == 7 {
+                assert!(actual.is_nan(), "DP4A must preserve NaN at ({m}, {r}), got {actual}");
+                continue;
+            }
+            assert!(actual.is_finite(), "DP4A non-finite at ({m}, {r}): {actual}");
+            let mut exact = 0.0f64;
+            let mut norm_a = 0.0f64;
+            let mut norm_w = 0.0f64;
+            for c in 0..k {
+                let a = f64::from(src_bf16[m * k + c]);
+                let w = f64::from(wt_bf16[r * k + c]);
+                exact += a * w;
+                norm_a += a * a;
+                norm_w += w * w;
+            }
+            if m == 9 {
+                let expected_scale = exact.abs();
+                if expected_scale > 0.0 {
+                    let rel = (f64::from(actual) - exact).abs() / expected_scale;
+                    assert!(rel < 0.05, "DP4A extreme BF16 FTZ mismatch at (9, {r}): got {actual}, exact {exact}");
+                }
+            } else {
+                let bound = 0.03 * (norm_a * norm_w).sqrt() + 1e-2;
+                let err = (f64::from(actual) - exact).abs();
+                assert!(err <= bound, "DP4A mismatch at ({m}, {r}): got {actual}, exact {exact}, err {err}, bound {bound}");
+            }
+        }
+    }
+
+    // 2. Quantized fast paths: q8g32s, iq3s, iq4xs (verifies packets_raw_s8 + CODEBOOKS_TABLE_*).
+    for (idx, repr) in [
+        Repr::Q8,
+        Repr::gguf(Encoding::Iq3S),
+        Repr::gguf(Encoding::Iq4Xs),
+        Repr::Q4k,
+    ].into_iter().enumerate() {
+        let mut rng = Rng::new(0x51a7_9b3du64 + idx as u64);
+        let w = weight(repr, n, k, 900 + idx as u64, 1.0);
+        let w_tensor = w.tensor(&device);
+        let a_host: Vec<f32> = (0..rows * k).map(|_| rng.symmetric()).collect();
+        let a_tensor = act_tensor(&device, Act::Bf16, &[rows, k], &a_host);
+        let q_entry = project_rows::native_entry_with(project_rows::Elements {
+            A: Act::Bf16.element(),
+            W: w_tensor.element(),
+            Y: Element::f32(),
+        });
+        let base_spec = NativeSpecialization::new()
+            .with_static("N", n as u64)
+            .with_static("K", k as u64)
+            .with_static("G", 1)
+            .with_static("WS", 0)
+            .with_static("WB", 0);
+        let ref_kernel = declared::prepared(&device, &q_entry, &base_spec.clone().with_param("DP4A", 0))
+            .expect("DP4A=0 prepare failed");
+        let dp4a_kernel = declared::prepared(&device, &q_entry, &base_spec.with_param("DP4A", 1))
+            .expect("DP4A=1 prepare failed");
+        let ref_out = read_f32(&ref_kernel.call(&charges, project_rows::Args {
+            source: &a_tensor,
+            weight: &w_tensor,
+            weight_scale: &no_scale(&device),
+            weight_bound: &absent_bound(&device),
+        }).expect("DP4A=0 call failed").value);
+        let dp4a_out = read_f32(&dp4a_kernel.call(&charges, project_rows::Args {
+            source: &a_tensor,
+            weight: &w_tensor,
+            weight_scale: &no_scale(&device),
+            weight_bound: &absent_bound(&device),
+        }).expect("DP4A=1 call failed").value);
+
+        let mut sq_err = 0.0f64;
+        let mut sq_ref = 0.0f64;
+        for (&r, &d) in ref_out.iter().zip(&dp4a_out) {
+            assert!(d.is_finite(), "{repr:?}: non-finite DP4A output {d}");
+            sq_err += f64::from(d - r).powi(2);
+            sq_ref += f64::from(r).powi(2);
+        }
+        let rel_rms = (sq_err / sq_ref.max(1e-12)).sqrt();
+        eprintln!("DP4A parity {repr:?}: rel_rms = {rel_rms:.6}");
+        assert!(rel_rms < 0.015, "{repr:?}: DP4A rel_rms {rel_rms} too high");
+    }
+}
