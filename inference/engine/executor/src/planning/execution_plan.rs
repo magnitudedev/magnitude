@@ -2269,7 +2269,7 @@ impl ExecutionPlanDraft {
         let floor_room = budget.room(&mandatory, &floor_charge)?;
         let fits_within = floor_bytes.saturating_add(floor_room);
         let whole_cap = whole.whole_pass_cap(definition)?;
-        let streamed_cap = whole.streamed_pass_cap(definition)?;
+        let streamed_tile_floor = whole.streamed_tile_pass_floor(definition)?;
         let current_paths_host = match budget.host {
             Some(_) => host_bytes_for_paths(
                 bank,
@@ -2308,7 +2308,7 @@ impl ExecutionPlanDraft {
             None
         };
         let mut chosen: Option<ChosenPassCandidate> = None;
-        for pass in super::pass_ladder((*places).min(streamed_cap)) {
+        for pass in super::pass_ladder(*places) {
             // On backends whose graphs cannot update in flight (CUDA), always
             // submit multi-launch prefill plans directly (`direct_prefill_once
             // = true`) rather than recording per-slot device graph executables:
@@ -2446,6 +2446,34 @@ impl ExecutionPlanDraft {
             let prefill_host = whole.bank().host_ceiling_at(prefill_slots).unwrap_or(0);
             let prefill_held = whole.bank().held_slots(prefill_slots, prefill_host);
             let evicted_bytes = reserved(bank_slots)?.saturating_sub(reserved(prefill_slots)?);
+            // Above the tile-saturation pass floor (`streamed_tile_floor`),
+            // wider passes continue reducing cold-expert storage I/O as
+            // `1 / pass` across long prompts (32K-128K+). Admit them only while
+            // `pass_working_set` stays within 30% of `serving_room` (retaining
+            // >= 70% of settled bank slots), never parks the drafter, and
+            // obeys the I/O conservation bound `2 * evicted_bytes <= unresident_bytes`
+            // (1x extra prefill misses + 1x post-prefill refill <= 1x eliminated
+            // unresident pass read). This prevents 1M-context prompt arenas
+            // from cannibalizing the bank (#378) while letting high-memory
+            // hosts (128-512 GB) prefill long prompts in 1-2 passes instead of
+            // 3-5 (#645).
+            if pass > streamed_tile_floor {
+                let unresident_bytes = reserved(whole.bank().max_slots())?
+                    .saturating_sub(reserved(bank_slots)?);
+                let exceeds_working_set_share =
+                    u128::from(pass_working_set) * 10 > u128::from(serving_room) * 3;
+                let starves_bank =
+                    u128::from(prefill_slots) * 10 < u128::from(bank_slots) * 7;
+                let exceeds_unresident_amortization =
+                    u128::from(evicted_bytes) * 2 > u128::from(unresident_bytes);
+                if parks_drafter
+                    || exceeds_working_set_share
+                    || starves_bank
+                    || exceeds_unresident_amortization
+                {
+                    break;
+                }
+            }
             let refill_seconds = prices.refill_seconds(evicted_bytes, whole.bank().tiered());
             let park_seconds = park_restore_s(park_host);
             let pass_form = magnitude_cost_model::PassForm {
@@ -2952,15 +2980,17 @@ impl ExecutionPlanDraft {
         Ok(PassLaunches::new(max))
     }
 
-    /// The prompt-group pass ceiling for a streamed (partial) expert bank:
-    /// enough launches to amortize cold-expert storage reads across 8
-    /// grouped-GEMM tiles per expert (`8 * whole_places`, clamped to `[16, 32]`
+    /// The tile-saturation prompt-group pass floor for a streamed (partial)
+    /// expert bank: enough launches to amortize grouped-GEMM tile padding
+    /// across 8 tiles per expert (`8 * whole_places`, clamped to `[16, 32]`
     /// launches, never below `whole_places`, and capped by
-    /// `prompt_places(definition)`). Beyond this width, cold-expert I/O
-    /// amortization is already >93% saturated while `GroupClass` activation
-    /// buffers and unslid tentative `Window` state slabs grow linearly with
-    /// context length.
-    fn streamed_pass_cap(&self, definition: &ModelDefinition) -> Result<PassLaunches, PlanError> {
+    /// `prompt_places(definition)`). Passes up to this floor are evaluated
+    /// purely by the cost model; passes above it are additionally gated on
+    /// `serving_room` working-set share, bank slot retention, and
+    /// `2 * evicted_bytes <= unresident_bytes` so high-memory hosts amortize
+    /// cold-expert storage I/O over long prompts without letting 1M-context
+    /// arenas cannibalize the resident expert bank (#378, #645).
+    fn streamed_tile_pass_floor(&self, definition: &ModelDefinition) -> Result<PassLaunches, PlanError> {
         let whole = self.whole_places(definition)?;
         let cap = whole
             .saturating_mul(8)
@@ -2971,7 +3001,7 @@ impl ExecutionPlanDraft {
         let max = usize::try_from(cap)
             .ok()
             .and_then(std::num::NonZeroUsize::new)
-            .expect("invariant violated: streamed_pass_cap is at least one launch");
+            .expect("invariant violated: streamed_tile_pass_floor is at least one launch");
         Ok(PassLaunches::new(max))
     }
 
@@ -9701,12 +9731,12 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(places.get(), 2048, "1M context has 2048 launches of 512 rows");
-        let streamed_cap = whole.streamed_pass_cap(&definition).unwrap();
+        let streamed_floor = whole.streamed_tile_pass_floor(&definition).unwrap();
         assert_eq!(
-            streamed_cap.get(),
+            streamed_floor.get(),
             16,
-            "256-expert K=8 streamed MoE must cap pass at 16 launches (8K tokens/pass), got {}",
-            streamed_cap.get()
+            "256-expert K=8 streamed MoE must have tile-saturation pass floor of 16 launches (8K tokens/pass), got {}",
+            streamed_floor.get()
         );
 
         let floor_slots = whole.bank().floor();
@@ -9756,9 +9786,8 @@ mod tests {
             bank.max_slots()
         );
         assert!(
-            bank.pass <= streamed_cap,
-            "streamed 1M-context MoE must bound pass <= {:?}, got {:?}",
-            streamed_cap,
+            bank.pass < pass315,
+            "streamed 1M-context MoE must never blow up to full-context pass (got {:?})",
             bank.pass
         );
         let settled_win = structure
@@ -9854,6 +9883,163 @@ mod tests {
             "budget between idle_16 ({idle_16}) and idle_16+win_16 ({}) must step pass below 16, got {:?}",
             idle_16 + win_16,
             window_bank.pass
+        );
+    }
+
+    /// Regression for issue #645: on a high-memory unified Apple Silicon host
+    /// (e.g., M5 Ultra 256 GB / 192 GiB wired Metal) streaming a large 1M-context
+    /// MoE (`384 experts, K=6`, DeepSeek V4.1 Flash geometry), `settle_bank`
+    /// must NOT hard-cap `pass` at `streamed_tile_pass_floor` (`32` launches =
+    /// 16K tokens/pass) when ample `serving_room` and large unresident expert
+    /// volume allow wider passes (`pass >= 64`) that cut cold long-prompt SSD
+    /// passes 2-3x while keeping `pass_working_set <= 30%` of `serving_room`,
+    /// retaining `>= 70%` of settled bank slots, and never evicting more
+    /// resident expert bytes than unresident expert bytes.
+    #[test]
+    fn high_memory_streamed_moe_scales_pass_above_tile_floor_within_working_set_budget() {
+        use crate::planning::fixtures::{
+            LIMITS, RoutedShape, gemma_moe_fixture_manifest, routed_fixture_definition,
+        };
+        use magnitude_family_contracts::{
+            HistoryRows, HistorySource, Operator, RowProducer, TokenDomain,
+        };
+
+        let (topology, _, device) = recorded(
+            seismic::fixtures::recorded::m4_pro(),
+            BackendName::Metal,
+            0,
+            seismic::GraphCost::None,
+        );
+        // 40-layer, 384-expert, K=6, H=5120, I=2304, 1M-context Window(128) MoE
+        // matching DeepSeek V4.1 Flash's routed geometry (~370 GiB total routed
+        // experts so 192 GiB wired Metal streams ~50% of experts).
+        let mut definition = routed_fixture_definition(RoutedShape {
+            layers: 40,
+            experts: 384,
+            selected: 6,
+            hidden: 5120,
+            intermediate: 2304,
+        });
+        definition.decoder.context_limit = 1_048_576;
+        for block in &mut definition.decoder.blocks {
+            for sublayer in &mut block.sublayers {
+                if let Operator::Attention(attn) = &mut sublayer.op {
+                    for src in &mut attn.history {
+                        if let HistorySource {
+                            rows: HistoryRows::Own(RowProducer::Projected(projected)),
+                            ..
+                        } = src
+                        {
+                            projected.domain = TokenDomain::Window { tokens: 128 };
+                        }
+                    }
+                }
+            }
+        }
+        let manifest = gemma_moe_fixture_manifest(&definition);
+        let draft = ExecutionPlanner::prepare(
+            &device,
+            &manifest,
+            &definition,
+            ComponentSelection { head: false, vision: false },
+            ExecutionPath::Native,
+            PlannedMethod::Plain,
+            KvCodec::Dense,
+            LIMITS,
+        )
+        .unwrap();
+
+        let m5_ultra_192gib = 192_u64 << 30;
+        let bound = HeldBound::of(None, m5_ultra_192gib);
+        let BankCeiling { whole, ceiling, places } = draft
+            .bank_ceiling(&definition, bound, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(places.get(), 2048);
+        let tile_floor = whole.streamed_tile_pass_floor(&definition).unwrap();
+        assert_eq!(
+            tile_floor.get(),
+            32,
+            "384E K=6 @ 512 rows has whole=4 and tile floor=32 launches, got {}",
+            tile_floor.get()
+        );
+
+        let ultra_budget = super::MemoryBudget::fixed(m5_ultra_192gib, None);
+        let (planned, ()) = draft
+            .with_held_experts(&definition, bound, &synthetic(), &ultra_budget, |_, _| {
+                Ok::<_, PlanError>(Ok(()))
+            })
+            .unwrap()
+            .unwrap();
+        let bank = planned.draft().load().expert_bank().unwrap();
+        assert!(
+            bank.slots < bank.max_slots(),
+            "192 GiB budget must stream 384E H=5120 I=2304 MoE ({} < {})",
+            bank.slots,
+            bank.max_slots()
+        );
+        assert!(
+            bank.pass > tile_floor,
+            "192 GiB high-memory streamed MoE must scale pass above tile floor ({tile_floor:?}) to avoid redundant long-prompt SSD passes, got {:?}",
+            bank.pass
+        );
+
+        let floor_slots = whole.bank().floor();
+        let mandatory_1 = whole.resized(floor_slots, ceiling, PassLaunches::FLOOR).unwrap();
+        let structure = crate::assessment::StructuralCharge::of(&definition, &mandatory_1).unwrap();
+        let floor_charge = structure.charge(&definition, &mandatory_1).unwrap();
+        let floor_bytes = floor_charge
+            .store_demands(&topology, mandatory_1.device().executor())
+            .unwrap()
+            .allocation_bytes();
+        let serving_room = m5_ultra_192gib
+            .saturating_sub(floor_bytes)
+            .saturating_add(
+                floor_charge
+                    .bank_growth_slack(&topology, mandatory_1.device().executor())
+                    .unwrap(),
+            );
+        let settled_win = structure
+            .chained_window_state_bytes(definition.decoder.context_limit, bank.pass)
+            .unwrap();
+        let working_set = bank.prefill_idle_class_bytes.saturating_add(settled_win);
+        let reserved = |slots| whole.bank().resident_charge(slots).unwrap();
+        let prefill_slots = slots_within(
+            serving_room.saturating_sub(working_set),
+            (floor_slots, ceiling),
+            &|s| Ok::<_, std::convert::Infallible>(reserved(s)),
+        )
+        .unwrap();
+        let evicted_bytes = reserved(bank.slots).saturating_sub(reserved(prefill_slots));
+        let unresident_bytes = reserved(bank.max_slots()).saturating_sub(reserved(bank.slots));
+        eprintln!(
+            "issue #645 192GiB M5 Ultra settled: pass={} working_set={:.2}GiB serving_room={:.2}GiB ({:.1}%) slots={}/{} ({:.1}%) prefill_slots={}/{} ({:.1}%) evicted={:.2}GiB unresident={:.2}GiB",
+            bank.pass.get(),
+            working_set as f64 / (1024.0 * 1024.0 * 1024.0),
+            serving_room as f64 / (1024.0 * 1024.0 * 1024.0),
+            100.0 * working_set as f64 / serving_room as f64,
+            bank.slots,
+            bank.max_slots(),
+            100.0 * bank.slots as f64 / bank.max_slots() as f64,
+            prefill_slots,
+            bank.slots,
+            100.0 * prefill_slots as f64 / bank.slots as f64,
+            evicted_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+            unresident_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+        );
+        assert!(
+            u128::from(working_set) * 10 <= u128::from(serving_room) * 3,
+            "prompt working set ({working_set}) must stay <= 30% of serving_room ({serving_room})"
+        );
+        assert!(
+            u128::from(prefill_slots) * 10 >= u128::from(bank.slots) * 7,
+            "prefill must retain >= 70% of settled bank slots ({prefill_slots} vs {})",
+            bank.slots
+        );
+        assert!(
+            u128::from(evicted_bytes) * 2 <= u128::from(unresident_bytes),
+            "2 * prefill eviction ({}) must not exceed unresident expert bytes ({unresident_bytes})",
+            evicted_bytes * 2
         );
     }
 
