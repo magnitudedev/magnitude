@@ -666,6 +666,27 @@ impl<'p> StepSubmitter<'p> {
         Ok(())
     }
 
+    /// Non-blockingly poll the `Compute` submission at `epoch` (`cuEventQuery`
+    /// on CUDA/WDDM). Returns `Ok(true)` once `epoch` has retired cleanly (and
+    /// advances `self.waited_epoch`), `Ok(false)` while still running, or `Err`
+    /// immediately if `epoch` faulted asynchronously on the GPU.
+    fn poll_epoch(&mut self, epoch: std::num::NonZeroU64) -> Result<bool, SubmitError> {
+        let epoch = epoch.get();
+        if self.waited_epoch >= epoch {
+            return Ok(true);
+        }
+        let Some(pos) = self.completions.iter().position(|(e, _)| *e == epoch) else {
+            return Ok(true);
+        };
+        if !self.completions[pos].1.is_complete() {
+            return Ok(false);
+        }
+        let (_, completion) = self.completions.remove(pos);
+        self.wait_completion(Some(completion))?;
+        self.waited_epoch = self.waited_epoch.max(epoch);
+        Ok(true)
+    }
+
     /// Wait on the host condvar for `Copies` async-DMA `PrefillFill` sync
     /// handles covering `(block, set, window)` and attach a cross-stream
     /// `cuStreamWaitEvent` (`follow_transfer`) before `Pass` runs on
@@ -725,11 +746,18 @@ impl<'p> StepSubmitter<'p> {
         }
         let mut tracked: Option<TrackedPrefillPass> = None;
         for pending in matching {
+            let front_epoch = pending.front_epoch;
             let ready = pending
                 .bank
                 .transport()
-                .take_prefill_sync(pending.layer, pending.sequence, pending.window)
-                .map_err(SubmitError::execution)?;
+                .take_prefill_sync_while(
+                    pending.layer,
+                    pending.sequence,
+                    pending.window,
+                    std::time::Duration::from_millis(2),
+                    || self.poll_epoch(front_epoch).map(|_| ()),
+                    SubmitError::execution,
+                )?;
             match &tracked {
                 Some(existing) => {
                     debug_assert_eq!(
@@ -3104,11 +3132,21 @@ impl NativeTargetProgram {
                                 "nested BeginDmaPassSet before EndDmaPassSet"
                             );
                             let mut tracked: Option<TrackedPrefillPass> = None;
+                            let front_epoch = std::num::NonZeroU64::new(submitter.flush_epoch);
                             for sequence in sequences {
                                 let dma_ready = bank
                                     .transport()
-                                    .take_prefill_sync(layer, sequence, window)
-                                    .map_err(|e| e.to_string())?;
+                                    .take_prefill_sync_while(
+                                        layer,
+                                        sequence,
+                                        window,
+                                        std::time::Duration::from_millis(2),
+                                        || match front_epoch {
+                                            Some(epoch) => submitter.poll_epoch(epoch).map(|_| ()).map_err(|e| e.to_string()),
+                                            None => Ok(()),
+                                        },
+                                        |e| e,
+                                    )?;
                                 match &tracked {
                                     Some(existing) => {
                                         debug_assert_eq!(

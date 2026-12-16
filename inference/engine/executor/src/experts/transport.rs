@@ -5357,11 +5357,57 @@ impl ExpertTransport {
         sequence: u64,
         window: u64,
     ) -> Result<PrefillReady, String> {
+        self.take_prefill_sync_while(
+            layer,
+            sequence,
+            window,
+            std::time::Duration::from_secs(3600),
+            || Ok(()),
+            |e| e,
+        )
+    }
+
+    /// Like [`Self::take_prefill_sync`], but wakes every `poll_interval` while
+    /// waiting (zero overhead on the fast path where `notify_all()` wakes
+    /// immediately) and runs `on_tick()` outside the prefill mutex so callers
+    /// can poll `Front(L)`'s GPU completion (`cuEventQuery` on CUDA/WDDM), kick
+    /// deferred WDDM command-buffer submission when no other stream queries are
+    /// active, and surface async GPU faults immediately instead of hanging until
+    /// watchdog timeout.
+    pub(crate) fn take_prefill_sync_while<E>(
+        &self,
+        layer: usize,
+        sequence: u64,
+        window: u64,
+        poll_interval: std::time::Duration,
+        mut on_tick: impl FnMut() -> Result<(), E>,
+        map_err: impl Fn(String) -> E,
+    ) -> Result<PrefillReady, E> {
+        struct WaitingSyncGuard<'a> {
+            prefill: &'a Mutex<PrefillRendezvous>,
+            key: (usize, u64, u64),
+            registered: bool,
+        }
+        impl Drop for WaitingSyncGuard<'_> {
+            fn drop(&mut self) {
+                if self.registered {
+                    let mut prefill = self.prefill.lock().expect("transport prefill rendezvous");
+                    if let Some(pos) = prefill.waiting_sync.iter().rposition(|&k| k == self.key) {
+                        prefill.waiting_sync.swap_remove(pos);
+                    }
+                }
+            }
+        }
+        let mut guard = WaitingSyncGuard {
+            prefill: &self.prefill,
+            key: (layer, sequence, window),
+            registered: false,
+        };
         let mut prefill = self.prefill.lock().expect("transport prefill rendezvous");
         loop {
             if let Some(ready) = prefill.syncs.remove(&(layer, sequence, window)) {
                 if let Some(reason) = prefill.poisoned_generations.get(&ready.generation) {
-                    return Err(reason.clone());
+                    return Err(map_err(reason.clone()));
                 }
                 if !ready.syncs.is_empty() {
                     self.prefill_dma_batches.fetch_add(1, Ordering::Relaxed);
@@ -5371,18 +5417,25 @@ impl ExpertTransport {
                 return Ok(ready);
             }
             if let Some(reason) = prefill.failed_steps.get(&sequence) {
-                return Err(reason.clone());
+                return Err(map_err(reason.clone()));
             }
             if let Some(reason) = &prefill.ended {
-                return Err(reason.clone());
+                return Err(map_err(reason.clone()));
             }
-            prefill.waiting_sync.push((layer, sequence, window));
-            prefill = self
+            if !guard.registered {
+                prefill.waiting_sync.push(guard.key);
+                guard.registered = true;
+            }
+            let (locked, timeout) = self
                 .prefill_ready
-                .wait(prefill)
+                .wait_timeout(prefill, poll_interval)
                 .expect("transport prefill rendezvous");
-            if let Some(pos) = prefill.waiting_sync.iter().rposition(|&k| k == (layer, sequence, window)) {
-                prefill.waiting_sync.swap_remove(pos);
+            if timeout.timed_out() {
+                drop(locked);
+                on_tick()?;
+                prefill = self.prefill.lock().expect("transport prefill rendezvous");
+            } else {
+                prefill = locked;
             }
         }
     }
@@ -7502,6 +7555,58 @@ mod tests {
         };
         assert_eq!(sync_err, "watcher stopped");
         assert_eq!(plan_err, "watcher stopped");
+    }
+
+    /// Regression test: `take_prefill_sync_while` invokes `on_tick` periodically
+    /// while waiting (allowing `StepSubmitter` to poll `Front(L)`'s GPU event
+    /// on WDDM CUDA), aborts cleanly and clears `waiting_sync` when `on_tick`
+    /// reports an async GPU fault, and still wakes immediately when
+    /// `publish_prefill_sync` delivers `PrefillReady`.
+    #[test]
+    fn take_prefill_sync_while_polls_on_tick_and_aborts_on_front_fault() {
+        let transport = ExpertTransport::new_registry_only();
+        let mut ticks = 0usize;
+        let err = match transport.take_prefill_sync_while(
+            12,
+            173,
+            0,
+            std::time::Duration::from_millis(1),
+            || {
+                ticks += 1;
+                if ticks >= 3 {
+                    Err("front gpu fault".to_string())
+                } else {
+                    Ok(())
+                }
+            },
+            |e| e,
+        ) {
+            Ok(_) => panic!("expected on_tick fault to abort wait"),
+            Err(err) => err,
+        };
+        assert_eq!(err, "front gpu fault");
+        assert_eq!(ticks, 3);
+        assert!(
+            transport.prefill_wait_progress().is_none(),
+            "waiting_sync guard must unregister on on_tick error"
+        );
+
+        let t2 = transport.clone();
+        let handle = std::thread::spawn(move || {
+            t2.take_prefill_sync_while(
+                12,
+                174,
+                0,
+                std::time::Duration::from_millis(2),
+                || Ok::<(), String>(()),
+                |e| e,
+            )
+        });
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        transport.publish_prefill_sync(12, 174, 0, ScratchGenId(42), Vec::new());
+        let ready = handle.join().unwrap().expect("expected PrefillReady");
+        assert_eq!(ready.generation, ScratchGenId(42));
+        assert!(transport.prefill_wait_progress().is_none());
     }
 
     /// Unified 3-tier `land_decode_misses_slot(..., preserve_back_sources = true)`

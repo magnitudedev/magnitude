@@ -1565,6 +1565,11 @@ impl Scratch {
                 layers.push(min_layer - 1);
             }
         }
+        if let Some(&max_layer) = layers.iter().max() {
+            if max_layer + 1 < core.layers.len() {
+                layers.push(max_layer + 1);
+            }
+        }
         layers.sort_unstable();
         layers.dedup();
         let first = serving.group.first();
