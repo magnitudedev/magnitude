@@ -1787,6 +1787,7 @@ fn evaluate_mesh_summary_for_fit(
         selected: &structure.devices,
         budget: &budget,
         per_rank_overhead: &overheads,
+        per_rank_banked_overhead: None,
         per_rank_costs: &cost_refs,
         group_links: links,
         model,
@@ -1899,6 +1900,7 @@ fn upgrade_streamed_fit_to_mesh(
         selected: &structure.devices,
         budget: &budget,
         per_rank_overhead: &overheads,
+        per_rank_banked_overhead: Some(&overheads),
         per_rank_costs: &cost_refs,
         group_links: links,
         model: model.clone(),
@@ -2122,7 +2124,29 @@ fn assess_mesh_pooled_fit(
         let shardable_kv = kv_bytes.saturating_sub(head_kv);
         let mut tier_model = model.clone();
         tier_model.rank0_unsharded_kv_bytes = head_kv;
-        let (min_bank_floor, per_rank_overhead) = match execution.minimum_bank_floor_and_overhead(
+        let resident_overhead = execution
+            .resident()
+            .and_then(|res| {
+                res.structure
+                    .charge_at_context_with_pricing(
+                        execution.definition(),
+                        u64::from(tier),
+                        &res.draft,
+                        pricing,
+                    )
+                    .ok()
+                    .and_then(|res_charge| {
+                        res_charge
+                            .device_overhead_bytes(&structure.topology, &structure.selected.info)
+                            .ok()
+                    })
+            })
+            .unwrap_or_else(|| {
+                charge
+                    .device_overhead_bytes(&structure.topology, &structure.selected.info)
+                    .unwrap_or(0)
+            });
+        let (min_bank_floor, banked_overhead) = match execution.minimum_bank_floor_and_overhead(
             u64::from(tier),
             &structure.topology,
             &structure.selected.info,
@@ -2134,16 +2158,16 @@ fn assess_mesh_pooled_fit(
                     b.floor_allocation_bytes(&structure.topology, &structure.selected.info)
                         .ok()
                 }),
-                charge
-                    .device_overhead_bytes(&structure.topology, &structure.selected.info)
-                    .unwrap_or(0),
+                resident_overhead,
             ),
         };
-        let overheads = vec![per_rank_overhead; structure.devices.len()];
+        let resident_overheads = vec![resident_overhead; structure.devices.len()];
+        let banked_overheads = vec![banked_overhead; structure.devices.len()];
         let input = crate::planning::build_placement_input(crate::planning::PlacementInputParams {
             selected: &structure.devices,
             budget: &budget,
-            per_rank_overhead: &overheads,
+            per_rank_overhead: &resident_overheads,
+            per_rank_banked_overhead: Some(&banked_overheads),
             per_rank_costs: &cost_refs,
             group_links: links.clone(),
             model: tier_model,
@@ -2165,7 +2189,7 @@ fn assess_mesh_pooled_fit(
                 execution,
                 tier,
                 &charge,
-                per_rank_overhead,
+                banked_overhead,
                 min_bank_floor.unwrap_or(0),
                 total_weights,
                 bank,
@@ -2198,7 +2222,7 @@ fn assess_mesh_pooled_fit(
             continue;
         }
         let Some((domains, breakdown)) =
-            build_mesh_domains_and_breakdown(&placement, per_rank_overhead, &rank_domains)
+            build_mesh_domains_and_breakdown(&placement, resident_overhead, &rank_domains)
         else {
             continue;
         };
@@ -5978,6 +6002,7 @@ mod tests {
             selected: &setup.structure.devices,
             budget: &budget,
             per_rank_overhead: &[128 << 20, 128 << 20],
+            per_rank_banked_overhead: None,
             per_rank_costs: &cost_refs,
             group_links: links,
             model: geom,
@@ -6252,6 +6277,7 @@ mod tests {
             selected: &structure.devices,
             budget: &budget,
             per_rank_overhead: &[per_rank_overhead; 2],
+            per_rank_banked_overhead: Some(&[per_rank_overhead; 2]),
             per_rank_costs: &cost_refs,
             group_links: links,
             model: model.clone(),

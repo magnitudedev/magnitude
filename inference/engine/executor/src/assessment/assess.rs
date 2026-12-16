@@ -432,6 +432,12 @@ impl PreparedExecutionAssessment {
         self.forms.primary()
     }
 
+    /// The unbanked resident form, when prepared alongside a banked form
+    /// ([`crate::FloorForms::resident`]).
+    pub fn resident(&self) -> Option<&crate::HeldForm> {
+        self.forms.resident()
+    }
+
     /// The primary form's plan ([`Self::primary`]).
     pub fn draft(&self) -> &ExecutionPlanDraft {
         &self.primary().draft

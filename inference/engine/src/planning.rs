@@ -1928,7 +1928,15 @@ pub fn model_geometry_from_load(
             WeightScope::Target | WeightScope::TargetSublayer(_) | WeightScope::TargetBranch { .. }
         );
         if !is_target {
-            rank0_aux_bytes = rank0_aux_bytes.saturating_add(resident_bytes);
+            // Keep `model_geometry_from_load` invariant between banked
+            // (`assessment.rs`) and unbanked (`planning.rs`) load plans when a
+            // head/draft routed layer is held `Holding::Banked`.
+            let aux_bytes = if matches!(w.holding, magnitude_executor::Holding::Banked { .. }) {
+                stored_bytes
+            } else {
+                resident_bytes
+            };
+            rank0_aux_bytes = rank0_aux_bytes.saturating_add(aux_bytes);
             continue;
         }
         if !seen_target.insert(w.descriptor.name.as_str()) {
@@ -2117,9 +2125,11 @@ pub fn requested_kv_plan(
     let budget = MemoryBudget::of_selected_stable(selected).map_err(ExecutionPlanningError::Plan)?;
     let policy = resident.policy();
     let capacity = magnitude_executor::ResourceCapacity {
-        domain_bytes: budget.available().max(1 << 30),
-        tensor_operations: magnitude_executor::TensorOperations::Absent,
-        allocations: seismic::NativeAllocations::EXACT,
+        domain_bytes: budget.capacity().max(1 << 30),
+        tensor_operations: magnitude_executor::TensorOperations::of(
+            resident.device().tensor_operations(),
+        ),
+        allocations: resident.device().allocations(),
     };
     let state_plan = magnitude_executor::ResourcePlanner::state_plan(
         &manifest.definition,
@@ -2275,6 +2285,13 @@ pub(crate) struct PlacementInputParams<'a> {
     /// Per-rank runtime/workspace/graph overhead bytes deducted from each rank's
     /// `vram_available_bytes` before `solve_placement`.
     pub per_rank_overhead: &'a [u64],
+    /// Optional per-rank banked runtime/workspace/graph overhead bytes for
+    /// bank-streamed MoE candidates. When `Some`, each rank's
+    /// [`magnitude_cost_model::DeviceCapability::streamed_vram_available_bytes`]
+    /// is populated as `store.available.saturating_sub(banked_overhead[r])`,
+    /// preserving exact per-rank budgets both when `banked_overhead > resident_overhead`
+    /// and when `banked_overhead < resident_overhead`.
+    pub per_rank_banked_overhead: Option<&'a [u64]>,
     /// Per-rank measured [`ExecutorCosts`] (peer `same_device_model` fallback is
     /// applied uniformly when an entry is `None`).
     pub per_rank_costs: &'a [Option<&'a magnitude_executor::assessment::ExecutorCosts>],
@@ -2324,8 +2341,13 @@ pub(crate) fn build_placement_input(
             let overhead = params.per_rank_overhead.get(idx).copied().unwrap_or(0);
             let avail = store.available.saturating_sub(overhead);
             let elastic_reserve = params.budget.rank_elastic_bank_reserve_bytes(idx);
-            device_capability_for_device(dev, avail, costs)
-                .with_elastic_bank_reserve(elastic_reserve)
+            let mut cap = device_capability_for_device(dev, avail, costs)
+                .with_elastic_bank_reserve(elastic_reserve);
+            if let Some(banked_overheads) = params.per_rank_banked_overhead {
+                let banked_oh = banked_overheads.get(idx).copied().unwrap_or(overhead);
+                cap = cap.with_streamed_vram_available(store.available.saturating_sub(banked_oh));
+            }
+            cap
         })
         .collect();
     if let (Some(moe), Some(floor_bytes)) = (
@@ -2343,6 +2365,28 @@ pub(crate) fn build_placement_input(
     }
 }
 
+fn device_overhead_from_structure(
+    definition: &magnitude_family_contracts::ModelDefinition,
+    resident: &magnitude_executor::ExecutionPlanDraft,
+    structure: &magnitude_executor::assessment::StructuralCharge,
+    dev: &SelectedDevice,
+) -> u64 {
+    structure
+        .charge_at_context_with_pricing(
+            definition,
+            definition.decoder.context_limit,
+            resident,
+            dev.graph_cost,
+        )
+        .ok()
+        .and_then(|charge| {
+            charge
+                .device_overhead_bytes(&dev.reading.topology, &dev.info)
+                .ok()
+        })
+        .unwrap_or(0)
+}
+
 fn device_overhead_for_resident(
     definition: &magnitude_family_contracts::ModelDefinition,
     resident: &magnitude_executor::ExecutionPlanDraft,
@@ -2350,22 +2394,9 @@ fn device_overhead_for_resident(
 ) -> u64 {
     magnitude_executor::assessment::StructuralCharge::of(definition, resident)
         .ok()
-        .and_then(|structure| {
-            structure
-                .charge_at_context_with_pricing(
-                    definition,
-                    definition.decoder.context_limit,
-                    resident,
-                    dev.graph_cost,
-                )
-                .ok()
+        .map_or(0, |structure| {
+            device_overhead_from_structure(definition, resident, &structure, dev)
         })
-        .and_then(|charge| {
-            charge
-                .device_overhead_bytes(&dev.reading.topology, &dev.info)
-                .ok()
-        })
-        .unwrap_or(0)
 }
 
 /// Derive the single-owner streamed `ExpertBank` floor VRAM charge and banked
@@ -2407,9 +2438,11 @@ fn head_workload_state_bytes_for_resident(
     };
     let policy = resident.policy();
     let capacity = magnitude_executor::ResourceCapacity {
-        domain_bytes: budget.available().max(1 << 30),
-        tensor_operations: magnitude_executor::TensorOperations::Absent,
-        allocations: seismic::NativeAllocations::EXACT,
+        domain_bytes: budget.capacity().max(1 << 30),
+        tensor_operations: magnitude_executor::TensorOperations::of(
+            resident.device().tensor_operations(),
+        ),
+        allocations: resident.device().allocations(),
     };
     magnitude_executor::ResourcePlanner::state_plan(
         &manifest.definition,
@@ -2464,15 +2497,25 @@ pub fn plan_mesh_execution<C: HeldCharge>(
         Some(resident) => model_geometry_from_load(&manifest.definition, resident.load()),
         None => model_geometry_from_manifest(&manifest.definition, &manifest.package),
     };
+    let primary_structure = primary_resident.as_ref().and_then(|resident| {
+        magnitude_executor::assessment::StructuralCharge::of(&manifest.definition, resident).ok()
+    });
     let (drafter_admitted, _) = crate::execution::admitted_sharded_drafter_method(manifest);
     if selected.len() >= 2 && !drafter_admitted {
         model.rank0_full_lm_head = false;
     }
     let head_kv_bytes = if drafter_admitted {
-        primary_resident
+        primary_structure
             .as_ref()
-            .map_or(0, |resident| {
-                head_workload_state_bytes_for_resident(manifest, resident, &selected[0])
+            .and_then(|structure| {
+                structure
+                    .head_state_bytes_at_context(manifest.definition.decoder.context_limit)
+                    .ok()
+            })
+            .unwrap_or_else(|| {
+                primary_resident.as_ref().map_or(0, |resident| {
+                    head_workload_state_bytes_for_resident(manifest, resident, &selected[0])
+                })
             })
             .min(target_kv_budget_bytes)
     } else {
@@ -2481,11 +2524,12 @@ pub fn plan_mesh_execution<C: HeldCharge>(
     let shardable_kv_budget_bytes = target_kv_budget_bytes.saturating_sub(head_kv_bytes);
     model.rank0_unsharded_kv_bytes = head_kv_bytes;
 
-    let primary_overhead = primary_resident
-        .as_ref()
-        .map_or(0, |resident| {
-            device_overhead_for_resident(&manifest.definition, resident, &selected[0])
-        });
+    let primary_overhead = match (primary_resident.as_ref(), primary_structure.as_ref()) {
+        (Some(resident), Some(structure)) => {
+            device_overhead_from_structure(&manifest.definition, resident, structure, &selected[0])
+        }
+        _ => 0,
+    };
     let per_rank_overhead: Vec<u64> = selected
         .iter()
         .enumerate()
@@ -2523,7 +2567,7 @@ pub fn plan_mesh_execution<C: HeldCharge>(
     let forced_streamed = matches!(manifest.plan_form, Some(PlanForm::Streamed));
     let mut min_streamed_bank_bytes: Option<u64> = None;
     let mut per_rank_banked_overhead = per_rank_overhead.clone();
-    let mut streamed_overhead_delta: u64 = 0;
+    let mut has_banked_overhead = false;
     if model.moe.is_some() {
         let supports_streaming = !forced_whole
             && selected.iter().all(|dev| {
@@ -2569,6 +2613,7 @@ pub fn plan_mesh_execution<C: HeldCharge>(
                 streamed_bank_floor_and_overhead(&manifest.definition, resident, &selected[0])
             });
             if let Some((primary_floor, primary_banked_oh)) = primary_banked {
+                has_banked_overhead = true;
                 min_streamed_bank_bytes = Some(primary_floor);
                 for (idx, dev) in selected.iter().enumerate() {
                     let (floor_b, banked_oh) = if idx == 0
@@ -2587,9 +2632,10 @@ pub fn plan_mesh_execution<C: HeldCharge>(
                     min_streamed_bank_bytes = Some(
                         min_streamed_bank_bytes.map_or(floor_b, |prev| prev.max(floor_b)),
                     );
-                    per_rank_banked_overhead[idx] = banked_oh.max(per_rank_overhead[idx]);
-                    streamed_overhead_delta = streamed_overhead_delta
-                        .max(banked_oh.saturating_sub(per_rank_overhead[idx]));
+                    // Preserve the exact tightest windowed banked overhead per rank
+                    // (matching `assessment.rs::assess_mesh_pooled_fit`) without
+                    // clamping up to `per_rank_overhead[idx]` when `banked_oh < resident_oh`.
+                    per_rank_banked_overhead[idx] = banked_oh;
                 }
             }
         }
@@ -2627,9 +2673,6 @@ pub fn plan_mesh_execution<C: HeldCharge>(
             if let Some(bw) = measured_transfer_bw {
                 moe.streamed_transfer_bytes_per_sec = bw;
             }
-            if !streamed_experts {
-                moe.streamed_overhead_delta_bytes = streamed_overhead_delta;
-            }
         }
     }
     let placement_overhead = if model
@@ -2641,6 +2684,7 @@ pub fn plan_mesh_execution<C: HeldCharge>(
     } else {
         &per_rank_overhead
     };
+    let placement_banked_overhead = has_banked_overhead.then_some(per_rank_banked_overhead.as_slice());
     let per_device_costs: Vec<Option<std::sync::Arc<magnitude_executor::assessment::ExecutorCosts>>> =
         selected
             .iter()
@@ -2664,6 +2708,7 @@ pub fn plan_mesh_execution<C: HeldCharge>(
         selected: &selected,
         budget: &initial_budget,
         per_rank_overhead: placement_overhead,
+        per_rank_banked_overhead: placement_banked_overhead,
         per_rank_costs: &per_rank_cost_refs,
         group_links,
         model,
@@ -2693,6 +2738,7 @@ pub fn plan_mesh_execution<C: HeldCharge>(
                 } else {
                     0
                 };
+                cap.streamed_vram_available_bytes = None;
             }
             magnitude_cost_model::solve_placement(&fallback_input).map_err(|e| {
                 ExecutionPlanningError::Plan(PlanError::ResourcePlanning(e.to_string()))
@@ -2756,21 +2802,51 @@ pub fn plan_mesh_execution<C: HeldCharge>(
             }
         }
         Err(placement_err) => {
-            // When resident placement is infeasible (e.g., a `PostNorm` MoE model whose
-            // unsliced weights exceed one GPU's VRAM and streams via `ExpertBank`, or a
-            // large MoE exceeding aggregate VRAM), attempt single-device `plan_execution`
-            // on candidate GPUs ordered by descending available VRAM so streamed single-
-            // device plans and `PlanError::Pending` / `InsufficientMemory` surface cleanly.
-            match try_single_device_candidates(None)? {
-                Some((idx, draft)) => {
-                    let placement = single_device_placement_for(idx, &draft, &input)?;
-                    (placement, Some(draft))
+            let multi_gpu_error = if selected.len() >= 2 && !input.group_links.is_empty() {
+                multi_gpu_infeasible_error(
+                    &placement_err,
+                    &initial_budget,
+                    &per_rank_overhead,
+                    &per_rank_banked_overhead,
+                )
+            } else {
+                None
+            };
+            let try_single = multi_gpu_error.is_none()
+                || single_device_could_plausibly_fit(
+                    &input,
+                    target_kv_budget_bytes,
+                    &initial_budget,
+                    &per_rank_overhead,
+                    &per_rank_banked_overhead,
+                    has_banked_overhead,
+                );
+            if try_single {
+                match try_single_device_candidates(None) {
+                    Ok(Some((idx, draft))) => {
+                        let placement = single_device_placement_for(idx, &draft, &input)?;
+                        (placement, Some(draft))
+                    }
+                    Err(pending @ ExecutionPlanningError::Plan(PlanError::Pending(_))) => {
+                        return Err(pending);
+                    }
+                    Err(single_err) => {
+                        return Err(multi_gpu_error.unwrap_or(single_err));
+                    }
+                    Ok(None) => {
+                        return Err(multi_gpu_error.unwrap_or_else(|| {
+                            ExecutionPlanningError::Plan(PlanError::ResourcePlanning(
+                                placement_err.to_string(),
+                            ))
+                        }));
+                    }
                 }
-                None => {
-                    return Err(ExecutionPlanningError::Plan(PlanError::ResourcePlanning(
+            } else {
+                return Err(multi_gpu_error.unwrap_or_else(|| {
+                    ExecutionPlanningError::Plan(PlanError::ResourcePlanning(
                         placement_err.to_string(),
-                    )));
-                }
+                    ))
+                }));
             }
         }
     };
@@ -2823,6 +2899,130 @@ pub fn plan_mesh_execution<C: HeldCharge>(
         min_streamed_bank_bytes: effective_min_streamed_bank_bytes,
         primary_draft,
     })
+}
+
+/// Convert a multi-GPU [`magnitude_cost_model::PlacementError::Infeasible`]
+/// shortage into a [`PlanError::Resource`] capacity error using pooled active
+/// multi-GPU VRAM totals (when aggregate demand exceeds aggregate live VRAM)
+/// or the bottleneck rank's physical VRAM totals (when an individual rank
+/// overflows despite aggregate slack), never falling back to a misleading
+/// single-card requirement on a multi-GPU system (issue #453).
+fn multi_gpu_infeasible_error(
+    placement_err: &magnitude_cost_model::PlacementError,
+    initial_budget: &magnitude_executor::MeshBudget,
+    per_rank_overhead: &[u64],
+    per_rank_banked_overhead: &[u64],
+) -> Option<ExecutionPlanningError> {
+    let magnitude_cost_model::PlacementError::Infeasible {
+        shortage: Some(shortage),
+        ..
+    } = placement_err
+    else {
+        return None;
+    };
+    if shortage.active_devices.len() < 2 {
+        return None;
+    }
+    let oh_for = |dev_idx: usize| -> u64 {
+        if shortage.streamed_experts {
+            per_rank_banked_overhead.get(dev_idx).copied().unwrap_or(0)
+        } else {
+            per_rank_overhead.get(dev_idx).copied().unwrap_or(0)
+        }
+    };
+    let total_oh: u64 = shortage
+        .active_devices
+        .iter()
+        .map(|&dev_idx| oh_for(dev_idx))
+        .fold(0u64, u64::saturating_add);
+    let pooled_required = shortage.total_required_bytes.saturating_add(total_oh);
+    let pooled_available: u64 = shortage
+        .active_devices
+        .iter()
+        .filter_map(|&dev_idx| initial_budget.devices.get(dev_idx).map(|d| d.available))
+        .fold(0u64, u64::saturating_add);
+    let (required, available) = if pooled_required > pooled_available {
+        (pooled_required, pooled_available)
+    } else {
+        let lim_oh = oh_for(shortage.limiting_device);
+        let lim_req = shortage.limiting_rank_required_bytes.saturating_add(lim_oh);
+        let lim_avail = initial_budget
+            .devices
+            .get(shortage.limiting_device)
+            .map_or(
+                shortage.limiting_rank_available_bytes.saturating_add(lim_oh),
+                |d| d.available,
+            );
+        (lim_req.max(lim_avail.saturating_add(1)), lim_avail)
+    };
+    Some(ExecutionPlanningError::Plan(PlanError::Resource(
+        magnitude_executor::CapacityError::new(
+            magnitude_executor::ResourceKind::DeviceMemory,
+            required,
+            available,
+        ),
+    )))
+}
+
+/// Conservative O(1) lower bound on whether any single candidate GPU could
+/// plausibly fit `input` (even after parking `rank0_auxiliary_weight_bytes` in
+/// host RAM on a single GPU). Prevents `plan_mesh_execution` from spending
+/// minutes running futile single-GPU bank-ladder searches across every card
+/// when full-context KV + mandatory non-expert weights already dwarf one GPU's
+/// VRAM (issue #453).
+fn single_device_could_plausibly_fit(
+    input: &magnitude_cost_model::PlacementInput,
+    target_kv_budget_bytes: u64,
+    initial_budget: &magnitude_executor::MeshBudget,
+    per_rank_overhead: &[u64],
+    per_rank_banked_overhead: &[u64],
+    has_banked_overhead: bool,
+) -> bool {
+    let max_single_avail = initial_budget
+        .devices
+        .iter()
+        .map(|d| d.available)
+        .max()
+        .unwrap_or(0);
+    let streamable = input
+        .model
+        .moe
+        .as_ref()
+        .is_some_and(|m| m.streamed_experts || m.allow_streamed_experts);
+    let target_only_weights = if streamable {
+        let mut streamed_model = input.model.clone();
+        if let Some(moe) = streamed_model.moe.as_mut() {
+            moe.streamed_experts = true;
+        }
+        streamed_model
+            .resident_weight_bytes()
+            .saturating_sub(streamed_model.rank0_auxiliary_weight_bytes)
+    } else {
+        input
+            .model
+            .resident_weight_bytes()
+            .saturating_sub(input.model.rank0_auxiliary_weight_bytes)
+    };
+    let bank_floor = if streamable {
+        input.model.moe.as_ref().map_or(0, |moe| {
+            moe.selected_experts
+                .min(moe.routed_experts)
+                .saturating_mul(moe.expert_bytes)
+                .max(moe.min_streamed_bank_bytes)
+        })
+    } else {
+        0
+    };
+    let min_overhead = if streamable && has_banked_overhead {
+        per_rank_banked_overhead.iter().copied().min().unwrap_or(0)
+    } else {
+        per_rank_overhead.iter().copied().min().unwrap_or(0)
+    };
+    let lower_bound = target_only_weights
+        .saturating_add(target_kv_budget_bytes)
+        .saturating_add(bank_floor)
+        .saturating_add(min_overhead);
+    lower_bound <= max_single_avail
 }
 
 /// Minimum synthetic VRAM floor needed by `single_device_placement_for` so a
@@ -4959,6 +5159,7 @@ mod tests {
                 selected: &selected[..p],
                 budget: &mesh_budget,
                 per_rank_overhead: &overheads,
+                per_rank_banked_overhead: None,
                 per_rank_costs: &no_costs,
                 group_links: std::collections::BTreeMap::new(),
                 model: geom.clone(),
@@ -5047,6 +5248,354 @@ mod tests {
         assert!(plan.is_single_device());
         assert!(plan.streamed_experts);
         assert_eq!(plan.active_devices, vec![0]);
+    }
+
+    /// Issue #453 follow-up regression (`2x RTX 3060 Ti 8 GB`, `8_084_258_816` B
+    /// usable per card, 44 GiB RAM):
+    /// 1. `build_placement_input` preserves exact `per_rank_banked_overhead` via
+    ///    `DeviceCapability::streamed_vram_available_bytes` even when
+    ///    `banked_overhead < resident_overhead` (never clamping up to resident).
+    /// 2. `plan_mesh_execution` pools both 8 GB cards for KV + weights that
+    ///    exceed a single card (`9 GiB` KV -> `P = 2`, never single-card OOM).
+    /// 3. When a load genuinely exceeds pooled `2x 8 GB` VRAM (`17 GiB` KV),
+    ///    `plan_mesh_execution` surfaces `PlanError::Resource(DeviceMemory)`
+    ///    reporting the pooled 2-card budget (`~16.17 GB`), never falling back
+    ///    to a misleading single-card `8.08 GB` shortage.
+    #[test]
+    fn two_x_8gb_multi_gpu_plan_mesh_execution_preserves_banked_overhead_and_pooled_shortage() {
+        use magnitude_cost_model::{InterconnectKind, LinkCurve};
+        use magnitude_executor::{
+            AssessmentMemoryCharge, ExecutionPath, ResourceKind,
+            fixtures::{streamed_experts_manifest, tiny_definition},
+            platform::{DeviceRequest, GraphPricing, ReleaseRate},
+        };
+        use magnitude_family_contracts::{
+            ActivationDType, ActivationFunction, Attention, AttentionGate, AttentionSinks, Block,
+            Decoder, EmbeddingScale, EntryForm, ExitForm, ExitNorm, ExpertSelection, FamilyId,
+            FeedForwardUp, HeadNorm, HistoryRows, HistorySource, InputNorm, InputSemantics,
+            MediaRowAttention, ModelDefinition, Operator, OutputForm, OutputProjection,
+            ProjectedRows, QueryKeys, QueryProjection, ResidualForm, RmsNorm, Rotary,
+            RouteNormalization, RoutedFfn, Router, RouterInput, RowProducer, RowRounding,
+            ScoreFunction, Sublayer, TokenDomain, ValueNorm, ValueSource, WeightDescriptor,
+        };
+
+        const GIB: u64 = 1 << 30;
+        const CARD_VRAM: u64 = 8_084_258_816;
+
+        let mut reports = seismic::fixtures::rtx3090_host();
+        reports.host.value = 44 * GIB;
+        let base_uuid = seismic::fixtures::rtx3090_uuid();
+        for i in 0..2u8 {
+            let mut uuid = base_uuid;
+            uuid[15] ^= i;
+            let mut cuda = seismic::fixtures::rtx3090_cuda(uuid);
+            cuda.total = CARD_VRAM;
+            cuda.max_allocation = CARD_VRAM;
+            cuda.memory = seismic::fixtures::CudaMemory::Own {
+                usable: Ok(CARD_VRAM),
+            };
+            reports.cuda.push(cuda);
+        }
+        let topo = seismic::fixtures::topology(&reports);
+        let now = std::time::Instant::now();
+        let status = seismic::Status {
+            sample: seismic::Sample {
+                taken: std::time::SystemTime::now(),
+                host: seismic::HostSample {
+                    at: now,
+                    page_bytes: 4_096,
+                    total: 44 * GIB,
+                    supply: seismic::Supply {
+                        free_beyond_target: (36 * GIB) as i64,
+                        clean_cache: 0,
+                        cold_reclaimable: 0,
+                    },
+                    reclaim_band: 0,
+                    counted: seismic::Counted {
+                        at: now,
+                        lag: std::time::Duration::ZERO,
+                    },
+                    cold: seismic::ColdPages::default(),
+                    evicted_anon: 0,
+                    swap_used: 0,
+                    own_reclaimed: None,
+                    wired: None,
+                    harm: None,
+                    pressure: Some(seismic::PressureLevel::Normal),
+                    psi_stall_us: None,
+                    lag: seismic::Lag {
+                        release: std::time::Duration::ZERO,
+                        growth: std::time::Duration::ZERO,
+                    },
+                    user_reserve: 0,
+                    user_cap: None,
+                },
+                volumes: Vec::new(),
+                executors: topo.executors().iter().map(seismic::Executor::id).collect(),
+                grants: Vec::new(),
+                memory_limits: seismic::MemoryLimits::default(),
+            },
+            runtime: Default::default(),
+        };
+        let release = ReleaseRate::of_machine(None);
+        let gpus: Vec<SelectedDevice> = topo
+            .executors()
+            .iter()
+            .filter(|e| e.backend() == seismic::BackendName::Cuda)
+            .map(|e| {
+                platform::selected(
+                    &topo,
+                    &status,
+                    &release,
+                    e.clone(),
+                    GraphPricing::Bound(seismic::unmeasured_graph_cost(e.backend())),
+                )
+            })
+            .collect();
+        assert_eq!(gpus.len(), 2);
+
+        // 2-layer MoE with `kv_heads = 2` so attention KV shards cleanly across 2 GPUs.
+        let hidden = 256u64;
+        let heads = 8u64;
+        let kv_heads = 2u64;
+        let head_dim = 64u64;
+        let vocab = 256u64;
+        let experts = 32u64;
+        let selected_experts = 4u64;
+        let exp_inter = 128u64;
+        let rms = |name: String, width: u64| RmsNorm {
+            weight: WeightDescriptor::stored(name, vec![width]),
+            epsilon: 1e-6,
+        };
+        let mut blocks = Vec::with_capacity(2);
+        for l in 0..2u64 {
+            let p = format!("blk.{l}.");
+            blocks.push(Block {
+                sublayers: vec![
+                    Sublayer {
+                        input: InputNorm::Rms(rms(format!("{p}attn_norm.weight"), hidden)),
+                        op: Operator::Attention(Box::new(Attention {
+                            heads,
+                            kv_heads,
+                            width: head_dim,
+                            query: QueryProjection::Full(WeightDescriptor::stored(
+                                format!("{p}attn_q.weight"),
+                                vec![heads * head_dim, hidden],
+                            )),
+                            query_keys: QueryKeys::Direct,
+                            gate: AttentionGate::None,
+                            query_norm: HeadNorm::None,
+                            history: vec![HistorySource::visible(HistoryRows::Own(
+                                RowProducer::Projected(ProjectedRows {
+                                    key: WeightDescriptor::stored(
+                                        format!("{p}attn_k.weight"),
+                                        vec![kv_heads * head_dim, hidden],
+                                    ),
+                                    value: ValueSource::Projected(WeightDescriptor::stored(
+                                        format!("{p}attn_v.weight"),
+                                        vec![kv_heads * head_dim, hidden],
+                                    )),
+                                    key_conv: None,
+                                    value_conv: None,
+                                    key_norm: HeadNorm::None,
+                                    value_norm: ValueNorm::None,
+                                    domain: TokenDomain::Token,
+                                    rounding: RowRounding::None,
+                                }),
+                            ))],
+                            rotary: Rotary::None,
+                            relative_bias: None,
+                            log_scale: None,
+                            scale: 1.0 / (head_dim as f64).sqrt(),
+                            media_rows: MediaRowAttention::Causal,
+                            sinks: AttentionSinks::None,
+                            output: OutputProjection::Full(WeightDescriptor::stored(
+                                format!("{p}attn_output.weight"),
+                                vec![hidden, heads * head_dim],
+                            )),
+                        })),
+                        post_conv: None,
+                        output: OutputForm::Residual,
+                    },
+                    Sublayer {
+                        input: InputNorm::Rms(rms(format!("{p}ffn_norm.weight"), hidden)),
+                        op: Operator::RoutedFfn(Box::new(RoutedFfn {
+                            experts,
+                            selected: selected_experts,
+                            intermediate: exp_inter,
+                            router: Router {
+                                weight: WeightDescriptor::stored(
+                                    format!("{p}ffn_gate_inp.weight"),
+                                    vec![experts, hidden],
+                                ),
+                                input: RouterInput::Operator,
+                                score: ScoreFunction::Softmax,
+                                selection: ExpertSelection::TopK { bias: None },
+                                media_bias: None,
+                                normalization: RouteNormalization::Sum,
+                                scale: 1.0,
+                            },
+                            expert_up: FeedForwardUp::Gated {
+                                activation: ActivationFunction::Silu,
+                                limit: None,
+                                gate: WeightDescriptor::stored(
+                                    format!("{p}ffn_gate_exps.weight"),
+                                    vec![experts, exp_inter, hidden],
+                                ),
+                                up: WeightDescriptor::stored(
+                                    format!("{p}ffn_up_exps.weight"),
+                                    vec![experts, exp_inter, hidden],
+                                ),
+                            },
+                            expert_down: WeightDescriptor::stored(
+                                format!("{p}ffn_down_exps.weight"),
+                                vec![experts, hidden, exp_inter],
+                            ),
+                            expert_scale: None,
+                            expert_output_norm: None,
+                            input_basis: None,
+                            latent: None,
+                            shared: None,
+                        })),
+                        post_conv: None,
+                        output: OutputForm::Residual,
+                    },
+                ],
+                transition: None,
+            });
+        }
+        let definition = ModelDefinition {
+            family: FamilyId("issue-453-two-x-8gb-test".into()),
+            artifact_identity: tiny_definition().artifact_identity,
+            inputs: InputSemantics { coordinate_axes: 1 },
+            decoder: Decoder {
+                activation_dtype: ActivationDType::BF16,
+                hidden,
+                vocabulary: vocab,
+                context_limit: 8192,
+                residual: ResidualForm::Single,
+                entry: EntryForm {
+                    embedding: WeightDescriptor::stored("token_embd.weight", vec![vocab, hidden]),
+                    scale: EmbeddingScale::Unit,
+                    norm: None,
+                    per_layer: None,
+                },
+                blocks,
+                exit: ExitForm {
+                    norm: ExitNorm::Rms(rms("output_norm.weight".into(), hidden)),
+                    output: WeightDescriptor::stored("output.weight", vec![vocab, hidden]),
+                    softcap: None,
+                    unpadded_vocabulary: None,
+                },
+            },
+            head: None,
+            vision: None,
+            draft: None,
+        };
+        let pkg = streamed_experts_manifest(&definition);
+        let model_policy = crate::options::ModelPolicy::default()
+            .resolve(&definition)
+            .unwrap();
+        let manifest = ExecutionManifest::new(
+            pkg,
+            definition.clone(),
+            model_policy,
+            crate::options::standard_service_limits(),
+            ExecutionPath::Native,
+            DeviceRequest::Automatic,
+            None,
+            None,
+            release,
+        )
+        .unwrap();
+
+        // 1. Verify `build_placement_input` preserves `banked_overhead < resident_overhead`.
+        let per_rank: Vec<MemoryBudget> = gpus
+            .iter()
+            .map(MemoryBudget::of_selected_live)
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let mesh_budget = magnitude_executor::MeshBudget::from_budgets(per_rank).unwrap();
+        let live_card_vram = mesh_budget.devices[0].available;
+        assert!(
+            live_card_vram > 6 * GIB && live_card_vram <= CARD_VRAM,
+            "expected ~8 GB live per-card VRAM, got {live_card_vram}"
+        );
+        assert_eq!(mesh_budget.devices[1].available, live_card_vram);
+        let resident = plan_resident(&manifest, &gpus[0]).unwrap();
+        let geom = model_geometry_from_load(&definition, resident.load());
+        let no_costs: Vec<Option<&magnitude_executor::assessment::ExecutorCosts>> = vec![None; 2];
+        let input = build_placement_input(PlacementInputParams {
+            selected: &gpus,
+            budget: &mesh_budget,
+            per_rank_overhead: &[2 * GIB, 2 * GIB],
+            per_rank_banked_overhead: Some(&[GIB, GIB]),
+            per_rank_costs: &no_costs,
+            group_links: std::collections::BTreeMap::new(),
+            model: geom,
+            target_kv_budget_bytes: 4 * GIB,
+            prefill_tokens: manifest.service.prefill_tokens() as u64,
+            min_streamed_bank_bytes: None,
+        });
+        for (r, cap) in input.devices.iter().enumerate() {
+            assert_eq!(
+                cap.vram_available_bytes,
+                live_card_vram - 2 * GIB,
+                "rank {r} resident budget must deduct resident overhead"
+            );
+            assert_eq!(
+                cap.streamed_vram_available_bytes,
+                Some(live_card_vram - GIB),
+                "rank {r} streamed budget must preserve exact lower banked overhead without clamping up"
+            );
+        }
+
+        // 2. KV budget exceeding 1 card (`9 GiB > 8.08 GB`) yet fitting pooled
+        //    `2x 8 GB` (`4.5 GiB/card`) must succeed on `P = 2`.
+        let mut links = std::collections::BTreeMap::new();
+        links.insert(
+            vec![0, 1],
+            LinkCurve::single_regime(InterconnectKind::HostStaged, 20e-6, 12e9, 18e-6),
+        );
+        let plan_p2 = plan_mesh_execution::<AssessmentMemoryCharge>(
+            &manifest,
+            gpus.clone(),
+            links.clone(),
+            9 * GIB,
+        )
+        .expect("9 GiB KV must pool across 2x 8 GB GPUs instead of failing against 1 card");
+        assert_eq!(plan_p2.placement.active_devices, vec![0, 1]);
+        assert_eq!(plan_p2.devices.len(), 2);
+
+        // 3. KV budget genuinely exceeding pooled `2x 8 GB` (`17 GiB > 16.17 GB`)
+        //    must report pooled 2-card VRAM (`2 * live_card_vram`), NOT single-card VRAM.
+        let err = plan_mesh_execution::<AssessmentMemoryCharge>(
+            &manifest,
+            gpus,
+            links,
+            17 * GIB,
+        )
+        .err()
+        .expect("17 GiB KV must be infeasible on 2x 8 GB");
+        match err {
+            ExecutionPlanningError::Plan(PlanError::Resource(cap)) => {
+                assert_eq!(cap.resource, ResourceKind::DeviceMemory);
+                assert_eq!(
+                    cap.available,
+                    2 * live_card_vram,
+                    "2-GPU shortage must report pooled 2-card available VRAM ({}), not single-card ({})",
+                    2 * live_card_vram,
+                    live_card_vram
+                );
+                assert!(
+                    cap.required > cap.available,
+                    "pooled required ({}) must exceed pooled available ({})",
+                    cap.required,
+                    cap.available
+                );
+            }
+            other => panic!("expected PlanError::Resource(DeviceMemory), got {other:?}"),
+        }
     }
 }
 
