@@ -1,7 +1,7 @@
 import { FileSystem } from "@effect/platform/FileSystem"
 import { Path } from "@effect/platform/Path"
 import { Effect, Exit, Option } from "effect"
-import { failure } from "./tool"
+import { failure, textBlock } from "./tool"
 
 /** An input path as an absolute one: `~` is the home folder, and a relative path is under it. */
 export const resolvePath = (input: string, homeDirectory: string) => Effect.map(Path, (path) => {
@@ -50,11 +50,11 @@ export const changeableFile = (target: string) => Effect.gen(function* () {
   const fs = yield* FileSystem
   const info = yield* fs.stat(target).pipe(Effect.catchAll(() => Effect.flatMap(nearMisses(target), (candidates) => Effect.fail(failure(
     `${target} does not exist.`,
-    candidates.length > 0 ? `Did you mean one of these?\n${candidates.join("\n")}` : "Create it with write.",
+    candidates.length > 0 ? { content: [textBlock(candidates.join("\n"))] } : {},
   )))))
   if (info.type === "Directory") return yield* Effect.fail(failure(`${target} is a folder.`))
   if (info.type !== "File") return yield* Effect.fail(failure(`${target} is not a regular file (it is a ${info.type}).`))
-  if ((info.mode & 0o200) === 0) return yield* Effect.fail(failure(`${target} is read-only.`, "Tell the user; change it only if they make it writable or ask you to."))
+  if ((info.mode & 0o200) === 0) return yield* Effect.fail(failure(`${target} is read-only.`))
   return info
 })
 

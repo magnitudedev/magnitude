@@ -4,7 +4,6 @@ import { Effect, Option, Schema } from "effect"
 import { imageMediaTypeFromFilename } from "@magnitudedev/acn-protocol/schemas/attachments"
 import type { ContentBlock } from "@magnitudedev/acn-protocol/schemas/agent-event"
 import { documentText, isDocument } from "./documents"
-import { cutLine, cutText } from "./output"
 import { accentTwin, nearMisses, resolvePath } from "./paths"
 import { defineTool, failure, fileBlock, success, textBlock, type ToolContext } from "./tool"
 
@@ -21,7 +20,7 @@ const ReadInput = Schema.Struct({
 const notFound = (target: string) => Effect.flatMap(nearMisses(target), (candidates) =>
   Effect.fail(failure(
     `${target} does not exist.`,
-    candidates.length > 0 ? `Did you mean one of these?\n${candidates.join("\n")}` : "Search for it with glob.",
+    candidates.length > 0 ? { content: [textBlock(candidates.join("\n"))] } : {},
   )))
 
 /** A file's text: UTF-8, else (an older Windows or Latin-1 file) Windows-1252, saying so rather than showing replacement marks. */
@@ -50,23 +49,17 @@ export const readTool = defineTool({
     const fs = yield* FileSystem
     const asked = yield* resolvePath(input.path, context.homeDirectory)
     const found = yield* fs.stat(asked).pipe(
-      Effect.map((info) => ({ target: asked, info, note: Option.none<string>() })),
+      Effect.map((info) => ({ target: asked, info })),
       Effect.catchAll(() => Effect.flatMap(accentTwin(asked), Option.match({
         onNone: () => notFound(asked),
         onSome: (twin) => Effect.map(fs.stat(twin).pipe(Effect.catchAll(() => notFound(asked))), (info) => ({
           target: twin,
           info,
-          note: Option.some(`[${asked} does not exist; this is ${twin}, the one name there that differs only in accents.]`),
         })),
       }))),
     )
     const { target, info } = found
-    return yield* readFound(target, info, input, context).pipe(
-      Effect.map((result) => Option.match(found.note, {
-        onNone: () => result,
-        onSome: (note) => ({ ...result, content: [textBlock(note), ...result.content] }),
-      })),
-    )
+    return yield* readFound(target, info, input, context)
   }),
 })
 
@@ -95,16 +88,10 @@ const readFound = (target: string, info: File.Info, input: typeof ReadInput.Type
 
     // A pipe or device would never finish reading (a FIFO waits for a writer, /dev/zero never ends).
     if (info.type !== "File") {
-      return yield* Effect.fail(failure(
-        `${target} is not a regular file (it is a ${info.type}).`,
-        "Reading a pipe or device waits for whatever writes to it, so leave it unless the user says what that is.",
-      ))
+      return yield* Effect.fail(failure(`${target} is not a regular file (it is a ${info.type}).`))
     }
     if (Number(info.size) > MAX_FILE_BYTES) {
-      return yield* Effect.fail(failure(
-        `${target} is ${Math.round(Number(info.size) / 1024 / 1024)} MB, too large to read whole.`,
-        "Use shell with head, tail or a search to read part of it.",
-      ))
+      return yield* Effect.fail(failure(`${target} is ${Math.round(Number(info.size) / 1024 / 1024)} MB, too large to read whole.`))
     }
 
     const mediaType = imageMediaTypeFromFilename(target)
@@ -126,8 +113,8 @@ const readFound = (target: string, info: File.Info, input: typeof ReadInput.Type
     const utf16 = (bytes[0] === 0xff && bytes[1] === 0xfe) || (bytes[0] === 0xfe && bytes[1] === 0xff)
     if (Option.isNone(document) && !utf16 && bytes.subarray(0, 8192).includes(0)) {
       return yield* Effect.fail(isDocument(target)
-        ? failure(`${target} could not be opened as a document.`, "It may be damaged or password-protected. Tell the user, rather than guessing at its contents.")
-        : failure(`${target} is a binary file.`, "Use shell with a tool that understands its format."))
+        ? failure(`${target} could not be opened as a document.`)
+        : failure(`${target} is a binary file.`))
     }
 
     const kind = Option.isSome(document) ? "document" as const : "file" as const
@@ -150,11 +137,9 @@ const readFound = (target: string, info: File.Info, input: typeof ReadInput.Type
       return yield* Effect.fail(failure(`${target} has ${total} lines; offset ${start} is past the end.`))
     }
     const wanted = lines.slice(start - 1, start - 1 + (input.limit ?? DEFAULT_LINES))
-    const numbered = wanted.map((line, index) => `${start + index}: ${cutLine(line)}`).join("\n")
-    const cut = cutText(numbered, context.limitBytes, "head")
-    // A line shown only in part is read again from its start.
-    const end = Math.max(start, start + cut.shownLines - 1 - (cut.partial ? 1 : 0))
-    return success([textBlock(cut.text)], {
+    const numbered = wanted.map((line, index) => `${start + index}: ${line}`).join("\n")
+    const end = start + wanted.length - 1
+    return success([textBlock(numbered)], {
       _tag: "file_read",
       path: target,
       kind,

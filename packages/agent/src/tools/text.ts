@@ -74,8 +74,6 @@ export const encodeTextFile = (text: string, format: TextFormat): Either.Either<
 /** Why text could not be stored in a file's encoding, for the model. */
 export const unencodable = (target: string, character: string) => `${target} is stored as Windows-1252, which has no "${character}".`
 
-export const UNENCODABLE_HINT = "Use characters it has, or ask the user whether to convert the file to UTF-8."
-
 const ESCAPES = /\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]/g
 
 /**

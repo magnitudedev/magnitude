@@ -56,11 +56,14 @@ export const fileBlock = (file: StoredFile): ContentBlock => ({
   file,
 })
 
-export const failure = (message: string, hint?: string, details?: ToolDetails) =>
+export const failure = (
+  message: string,
+  extra: { readonly content?: ReadonlyArray<ContentBlock>; readonly details?: ToolDetails } = {},
+) =>
   new ToolFailure({
     message,
-    content: hint === undefined ? undefined : [textBlock(hint)],
-    details,
+    content: extra.content !== undefined && extra.content.length > 0 ? extra.content : undefined,
+    details: extra.details,
   })
 
 export type ToolRequirements = FileSystem | Path | CommandExecutor

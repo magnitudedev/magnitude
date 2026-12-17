@@ -236,7 +236,7 @@ export const shellTool = defineTool({
     const path = yield* Path
     const cwd = yield* resolvePath(input.workdir ?? "~", context.homeDirectory)
     const folder = yield* fs.stat(cwd).pipe(Effect.mapError(() => failure(`The folder ${cwd} does not exist.`)))
-    if (folder.type !== "Directory") return yield* Effect.fail(failure(`${cwd} is a file, not a folder.`, "Set workdir to the folder that holds it."))
+    if (folder.type !== "Directory") return yield* Effect.fail(failure(`${cwd} is a file, not a folder.`))
 
     const blobsDir = blobsDirectory(path, context.sessionDirectory)
     yield* fs.makeDirectory(blobsDir, { recursive: true }).pipe(Effect.mapError(() => failure("The command's output could not be saved.")))

@@ -49,17 +49,14 @@ export const ripgrep = (args: ReadonlyArray<string>, cwd: string, limit: number)
     const unreadable = messages.filter((line) => /\(os error \d+\)$/.test(line))
     if (code === 2 && found.length === 0 && unreadable.length < messages.length) {
       const message = messages.slice(0, 6).join("\n")
-      return yield* Effect.fail(failure(
-        `The search failed: ${message || "ripgrep reported an error."}`,
-        ...(message.includes("regex parse error") ? ["The pattern is a regular expression: put a backslash before ( ) [ ] { } . * + ? | to match it as text, as in Total\\(."] : []),
-      ))
+      return yield* Effect.fail(failure(`The search failed: ${message || "ripgrep reported an error."}`))
     }
     return { lines: found, unreadable: unreadable.map((line) => {
       const match = /^(.*): ([^:]*?)\.? \(os error \d+\)$/.exec(line)
       return match === null ? line : `${resolve(cwd, match[1]!)} (${match[2]!.toLowerCase()})`
     }) }
   })).pipe(
-    Effect.timeoutFail({ duration: SEARCH_TIMEOUT, onTimeout: () => failure("The search took longer than 30 seconds.", "Search a narrower folder or pattern.") }),
+    Effect.timeoutFail({ duration: SEARCH_TIMEOUT, onTimeout: () => failure("The search took longer than 30 seconds.") }),
     Effect.mapError((error) => error._tag === "ToolFailure" ? error : failure(`The search failed: ${error.message}`)),
   )
   return lines

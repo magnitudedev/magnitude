@@ -6,6 +6,8 @@ import { SessionStoreCorrupt, SessionStoreIncompatible } from "./store"
 // The only mapping between an `events` row and an agent event. The row's `type` and `version`
 // columns own the event's type and schema version, and `created_at` owns its `time`; `data` holds the
 // rest of the encoded event and never repeats them.
+// V1 (14-event schema) is the first released session format; pre-release feature-branch logs are
+// disposable and not migrated.
 
 type Versioned = { readonly version: number; readonly value: unknown }
 type Type = AgentEvent["_tag"]

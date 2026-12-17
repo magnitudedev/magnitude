@@ -92,12 +92,21 @@ export const skillTool = defineTool({
       const names = context.skills.map((candidate) => candidate.name)
       return yield* Effect.fail(failure(
         `There is no skill named ${input.name}.`,
-        names.length > 0 ? `The available skills are: ${names.join(", ")}.` : "No skills are available now, so do the work without one.",
+        names.length > 0 ? { content: [textBlock(names.join("\n"))] } : {},
       ))
     }
-    const snapshot = yield* loadSkillSnapshot(skill.path, context.limitBytes).pipe(
-      Effect.mapError(() => failure(`The skill ${skill.name} could not be read from ${skill.path}.`, "Tell the user, and do the work without it.")),
+    const fs = yield* FileSystem
+    const path = yield* Path
+    const raw = yield* fs.readFileString(path.join(skill.path, "SKILL.md")).pipe(
+      Effect.mapError(() => failure(`The skill ${skill.name} could not be read from ${skill.path}.`)),
     )
-    return success([textBlock(renderSkillSnapshot(skill.name, skill.path, snapshot))])
+    const { found, more } = yield* skillFiles(skill.path)
+    // Persist raw facts (instructions body + optional supporting file list); truncation, spilling,
+    // and prompt framing happen via `boundToolOutput` and `request.ts`, never baked into events.
+    const blocks = [
+      textBlock(skillInstructions(raw)),
+      ...(found.length > 0 ? [textBlock(found.join("\n"), { truncated: more > 0 })] : []),
+    ]
+    return success(blocks)
   }),
 })

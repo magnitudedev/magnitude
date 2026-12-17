@@ -1,10 +1,10 @@
-import { mkdtemp, writeFile } from "node:fs/promises"
+import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { BunContext } from "@effect/platform-bun"
-import { DateTime, Effect, Layer, Option, Ref, Stream, SubscriptionRef } from "effect"
+import { DateTime, Effect, Either, Layer, Option, Ref, Schema, Stream, SubscriptionRef } from "effect"
 import { describe, expect, it } from "vitest"
-import type { AgentEvent, GenerationParams } from "@magnitudedev/acn-protocol/schemas/agent-event"
+import { AgentEvent, type GenerationParams } from "@magnitudedev/acn-protocol/schemas/agent-event"
 import { BlobId, CompactionId, MessageId, SessionId, StepId, ToolCallId, TurnId } from "@magnitudedev/acn-protocol/schemas/identifier"
 import { ServingModelId } from "@magnitudedev/acn-protocol/schemas/serving-usage"
 import * as Commands from "../src/commands"
@@ -12,7 +12,13 @@ import { AgentInference } from "../src/inference"
 import { buildRequest } from "../src/request"
 import { AgentEngineDefinition } from "../src/service"
 import { AgentSkills, CurrentSession, type EphemeralSkillsState, InferenceObserver, type StepConfig, type StepReportRef } from "../src/services"
-import type { WindowEntry, WindowState } from "../src/projections/window"
+import { sliceForCompaction, validateCompactionThrough, type WindowEntry, type WindowState } from "../src/projections/window"
+import { machineShell, type ToolContext } from "../src/tools"
+import { editTool } from "../src/tools/edit"
+import { boundToolOutput } from "../src/tools/output"
+import { readTool } from "../src/tools/read"
+import { skillTool } from "../src/tools/skill"
+import { writeTool } from "../src/tools/write"
 
 const stubRuntimeLayer = (dir: string) => Layer.mergeAll(
   BunContext.layer,
@@ -207,5 +213,148 @@ describe("crash recovery invariants", () => {
     expect(committed.some((e) => e._tag === "message_withdrawn")).toBe(false)
     const turnEnded = committed[1]!
     expect(turnEnded._tag === "turn_ended" && turnEnded.outcome._tag === "interrupted" && turnEnded.outcome.by).toBe("shutdown")
+  })
+})
+
+describe("Finding 2 & 3 encoded-row and compaction-boundary invariants", () => {
+  const encodeEvent = Schema.encodeSync(AgentEvent)
+  const toolCtx = (root: string, skills: ToolContext["skills"] = [], limitBytes = 64 * 1024): ToolContext => ({
+    callId: ToolCallId.make("c1"),
+    homeDirectory: root,
+    sessionDirectory: root,
+    limitBytes,
+    shell: machineShell(),
+    skills,
+    saveImage: () => Effect.die("unused"),
+    reportOutput: () => Effect.void,
+  })
+
+  it("persists zero generated guidance or duplicate content for clipped skill, failed read, verbatim write, and exact vs fuzzy edit", async () => {
+    const root = await mkdtemp(join(tmpdir(), "magnitude-encoded-"))
+    const t = DateTime.unsafeMake(1700000000000)
+
+    // 1. Clipped skill: raw instructions truncated via boundToolOutput + saved to blobs/, zero baked framing prose.
+    const skillDir = join(root, "skills", "long-skill")
+    await mkdir(skillDir, { recursive: true })
+    const longBody = "Follow rule A.\n" + "Detail line.\n".repeat(400)
+    await writeFile(join(skillDir, "SKILL.md"), `---\nname: long-skill\ndescription: Long\n---\n\n${longBody}`)
+    await writeFile(join(skillDir, "ref.md"), "ref")
+    const skillRes = await Effect.runPromise(
+      skillTool.execute({ name: "long-skill" }, toolCtx(root, [{ name: "long-skill", description: "Long", path: skillDir }])).pipe(Effect.provide(BunContext.layer)),
+    )
+    const boundedSkill = await Effect.runPromise(
+      boundToolOutput(skillRes.content, { sessionDirectory: root, limitBytes: 512, keep: "head" }).pipe(Effect.provide(BunContext.layer)),
+    )
+    const skillEncoded = JSON.stringify(encodeEvent({
+      _tag: "tool_call_ended",
+      time: t,
+      callId: ToolCallId.make("c-skill"),
+      outcome: { _tag: "completed", content: boundedSkill, details: skillRes.details },
+    }))
+    expect(skillEncoded).not.toContain("Skill: long-skill")
+    expect(skillEncoded).not.toContain("SKILL.md truncated")
+    expect(skillEncoded).not.toContain("[Other files")
+    expect(skillEncoded).toContain("\"truncated\":true")
+    const savedId = boundedSkill[0]!._tag === "text" ? Option.getOrThrow(boundedSkill[0]!.saved).id : ""
+    expect(await readFile(join(root, "blobs", savedId), "utf8")).toBe(longBody.trim())
+
+    // 2. Failed read: factual message only, no baked next-step advice.
+    const failedRead = await Effect.runPromise(
+      Effect.either(readTool.execute({ path: join(root, "missing.txt") }, toolCtx(root))).pipe(Effect.provide(BunContext.layer)),
+    )
+    expect(Either.isLeft(failedRead)).toBe(true)
+    if (Either.isLeft(failedRead)) {
+      const encoded = JSON.stringify(encodeEvent({
+        _tag: "tool_call_ended",
+        time: t,
+        callId: ToolCallId.make("c-read"),
+        outcome: {
+          _tag: "failed",
+          message: failedRead.left.message,
+          content: Option.fromNullable(failedRead.left.content),
+          details: Option.fromNullable(failedRead.left.details),
+        },
+      }))
+      expect(encoded).not.toContain("Search for it with glob")
+      expect(encoded).not.toContain("Use shell")
+    }
+
+    // 3. Verbatim write: no duplicated content in `after`.
+    const filePath = join(root, "hello.txt")
+    const writeRes = await Effect.runPromise(
+      writeTool.execute({ path: filePath, content: "alpha\nbeta\ngamma\n" }, toolCtx(root)).pipe(Effect.provide(BunContext.layer)),
+    )
+    const writeEncoded = JSON.stringify(encodeEvent({
+      _tag: "tool_call_ended",
+      time: t,
+      callId: ToolCallId.make("c-write"),
+      outcome: { _tag: "completed", content: writeRes.content, details: writeRes.details },
+    }))
+    expect(writeEncoded).not.toContain("alpha\\nbeta")
+    expect(writeEncoded).not.toContain("\"after\"")
+
+    // 4. Exact edit: omits redundant `before` and `after` (derived from call.input); fuzzy edit stores only differing `before`.
+    const exactRes = await Effect.runPromise(
+      editTool.execute({ path: filePath, oldString: "beta", newString: "BETA" }, toolCtx(root)).pipe(Effect.provide(BunContext.layer)),
+    )
+    const exactEncoded = JSON.stringify(encodeEvent({
+      _tag: "tool_call_ended",
+      time: t,
+      callId: ToolCallId.make("c-edit-exact"),
+      outcome: { _tag: "completed", content: exactRes.content, details: exactRes.details },
+    }))
+    expect(exactEncoded).not.toContain("\"before\"")
+    expect(exactEncoded).not.toContain("\"after\"")
+
+    await writeFile(filePath, "It\u2019s ready.\n")
+    const fuzzyRes = await Effect.runPromise(
+      editTool.execute({ path: filePath, oldString: "It's ready.", newString: "Done." }, toolCtx(root)).pipe(Effect.provide(BunContext.layer)),
+    )
+    const fuzzyEncoded = JSON.stringify(encodeEvent({
+      _tag: "tool_call_ended",
+      time: t,
+      callId: ToolCallId.make("c-edit-fuzzy"),
+      outcome: { _tag: "completed", content: fuzzyRes.content, details: fuzzyRes.details },
+    }))
+    expect(fuzzyEncoded).toContain("\"before\":\"It\u2019s ready.\"")
+    expect(fuzzyEncoded).not.toContain("\"after\"")
+  })
+
+  it("rejects open, missing, or regressing compaction boundaries and slices summary window strictly at through", () => {
+    const m1 = MessageId.make("m1")
+    const s1 = StepId.make("s1")
+    const m2 = MessageId.make("m2")
+    const openStep = StepId.make("s-open")
+    const entries: WindowEntry[] = [
+      { _tag: "user", messageId: m1, parts: [{ _tag: "text", text: "first" }] },
+      { _tag: "assistant", stepId: s1, model: ServingModelId.make("m"), text: "reply1", reasoning: "", toolCalls: [] },
+      { _tag: "user", messageId: m2, parts: [{ _tag: "text", text: "RETAINED_TAIL_TOKEN" }] },
+    ]
+    const state: WindowState = {
+      ...baseWindow(entries),
+      step: Option.some({ stepId: openStep, model: ServingModelId.make("m"), text: "", reasoning: "", toolCalls: [] }),
+    }
+    // Open step is rejected.
+    expect(Option.isNone(validateCompactionThrough(state, { _tag: "step", stepId: openStep }))).toBe(true)
+    // Missing ID is rejected.
+    expect(Option.isNone(validateCompactionThrough(state, { _tag: "message", messageId: MessageId.make("nope") }))).toBe(true)
+    // Valid boundary through s1 slices strictly before m2 (retained tail excluded!).
+    const sliced = sliceForCompaction(state, { _tag: "step", stepId: s1 })
+    expect(Option.isSome(sliced)).toBe(true)
+    expect(JSON.stringify(Option.getOrThrow(sliced).entries)).not.toContain("RETAINED_TAIL_TOKEN")
+    expect(JSON.stringify(Option.getOrThrow(sliced).entries)).toContain("reply1")
+
+    // Already compacted through s1 -> regressing to m1 or repeating s1 is rejected!
+    const compacted: WindowState = {
+      ...state,
+      summary: Option.some({
+        through: { _tag: "step", stepId: s1 },
+        content: [{ _tag: "text", text: "sum", saved: Option.none(), truncated: Option.none() }],
+      }),
+    }
+    expect(Option.isNone(validateCompactionThrough(compacted, { _tag: "message", messageId: m1 }))).toBe(true)
+    expect(Option.isNone(validateCompactionThrough(compacted, { _tag: "step", stepId: s1 }))).toBe(true)
+    // Advancing to m2 is accepted.
+    expect(Option.isSome(validateCompactionThrough(compacted, { _tag: "message", messageId: m2 }))).toBe(true)
   })
 })

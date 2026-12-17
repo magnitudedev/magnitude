@@ -68,8 +68,8 @@ describe("file tools", () => {
     })
     await writeFile(join(root, "notes", "résumé notes.md"), "Total(gross): 1840.75\n")
     const unaccented = await ok(readTool, { path: "~/notes/resumé notes.md" }, root)
-    expect(bodyText(unaccented)).toContain("the one name there that differs only in accents")
-    expect(bodyText(unaccented)).toContain("1: Total(gross): 1840.75")
+    expect(Option.getOrUndefined(unaccented.details)).toMatchObject({ _tag: "file_read", path: join(root, "notes", "résumé notes.md") })
+    expect(bodyText(unaccented)).toBe("1: Total(gross): 1840.75")
     const missing = await run(readTool, { path: "notes/plans.md" }, root)
     expect(Either.isLeft(missing) && failText(missing.left)).toContain("plan.md")
     const listing = await ok(readTool, { path: root }, root)
@@ -167,7 +167,8 @@ describe("file tools", () => {
     expect(bodyText(matches)).toContain(`${log}:2: at 10:30:00 ready`)
     const bad = await run(grepTool, { pattern: "foo(", path: root }, root)
     expect(Either.isLeft(bad) && failText(bad.left)).toContain("The search failed")
-    expect(Either.isLeft(bad) && failText(bad.left)).toContain("put a backslash before")
+    expect(Either.isLeft(bad) && failText(bad.left)).toContain("regex parse error")
+    expect(Either.isLeft(bad) && failText(bad.left)).not.toContain("put a backslash before")
     const none = await ok(grepTool, { pattern: "absent", path: root }, root)
     expect(Option.getOrUndefined(none.details)).toMatchObject({ _tag: "search", matches: 0 })
   })
@@ -270,16 +271,52 @@ describe("file tools", () => {
       const none = await ok(grepTool, { pattern: "absent", path: root }, root)
       await chmod(join(root, "locked"), 0o755)
       expect(Option.getOrUndefined(none.details)).toMatchObject({ _tag: "search", matches: 0 })
-      expect(bodyText(none)).toContain(`could not be opened, so they were not searched: ${join(root, "locked")} (permission denied)`)
+      expect(bodyText(none)).toBe(`${join(root, "locked")} (permission denied)`)
     }
   })
 
-  it("keeps grep's matches within the result's byte limit", async () => {
+  it("passes full long lines from read and grep to the shared capper without pre-cutting", async () => {
     const root = await mkdtemp(join(tmpdir(), "magnitude-tools-"))
-    await writeFile(join(root, "log.txt"), Array.from({ length: 90 }, (_, index) => `error ${index} ${"x".repeat(400)}`).join("\n"))
-    const limited = await Effect.runPromise(grepTool.execute({ pattern: "error" }, { ...context(root), limitBytes: 8 * 1024 }).pipe(Effect.provide(BunContext.layer)))
-    expect(new TextEncoder().encode(bodyText(limited)).length).toBeLessThanOrEqual(8 * 1024)
-    expect(Option.getOrUndefined(limited.details)).toMatchObject({ _tag: "search", truncated: true })
+    const longLine = `prefix_${"x".repeat(3_000)}_suffix`
+    await writeFile(join(root, "long.txt"), `${longLine}\n`)
+
+    // Within budget: full 3,000-char line reaches caller intact, no cut marker, no truncation, no spill.
+    const readRaw = await ok(readTool, { path: "long.txt" }, root)
+    const withinBudget = await Effect.runPromise(
+      boundToolOutput(readRaw.content, { sessionDirectory: root, limitBytes: 10 * 1024, keep: "head" }).pipe(Effect.provide(BunContext.layer)),
+    )
+    expect(withinBudget).toHaveLength(1)
+    expect(withinBudget[0]!._tag === "text" && withinBudget[0]!.text).toBe(`1: ${longLine}`)
+    expect(withinBudget[0]!._tag === "text" && Option.isNone(withinBudget[0]!.truncated)).toBe(true)
+    expect(withinBudget[0]!._tag === "text" && Option.isNone(withinBudget[0]!.saved)).toBe(true)
+
+    // Over budget: shared capper marks preview truncated, omits baked cut prose, and saves exact full selected text to blobs/.
+    const overBudget = await Effect.runPromise(
+      boundToolOutput(readRaw.content, { sessionDirectory: root, limitBytes: 1_024, keep: "head" }).pipe(Effect.provide(BunContext.layer)),
+    )
+    expect(overBudget).toHaveLength(1)
+    const overBlock = overBudget[0]!
+    expect(overBlock._tag).toBe("text")
+    if (overBlock._tag === "text") {
+      expect(Option.getOrUndefined(overBlock.truncated)).toBe(true)
+      expect(overBlock.text).not.toContain("[line cut")
+      expect(new TextEncoder().encode(overBlock.text).length).toBeLessThanOrEqual(1_024)
+      expect(Option.isSome(overBlock.saved)).toBe(true)
+      const savedText = await readFile(join(root, "blobs", Option.getOrThrow(overBlock.saved).id), "utf8")
+      expect(savedText).toBe(`1: ${longLine}`)
+    }
+
+    // Grep on a 1,000-char line: no 500-char pre-cut within budget, and spills cleanly over budget.
+    const grepLine = `needle_${"y".repeat(1_000)}_tail`
+    await writeFile(join(root, "log.txt"), `${grepLine}\n`)
+    const grepRaw = await ok(grepTool, { pattern: "needle", path: root }, root)
+    expect(bodyText(grepRaw)).toContain(grepLine)
+    const grepBounded = await Effect.runPromise(
+      boundToolOutput(grepRaw.content, { sessionDirectory: root, limitBytes: 256, keep: "head" }).pipe(Effect.provide(BunContext.layer)),
+    )
+    const grepBlock = grepBounded[0]!
+    expect(grepBlock._tag === "text" && Option.getOrUndefined(grepBlock.truncated)).toBe(true)
+    expect(grepBlock._tag === "text" && Option.isSome(grepBlock.saved)).toBe(true)
   })
 })
 
@@ -298,14 +335,18 @@ describe.runIf(process.platform === "win32")("shell on Windows", () => {
 })
 
 describe("output cuts and centralized capper", () => {
-  it("show part of a line too long for the limit instead of nothing", () => {
+  it("show part of a line too long for the limit instead of nothing, with no baked cut marker", () => {
     const line = `{"items":[${"1,".repeat(40_000)}"end"]}`
     const tail = cutText(`start\n${line}`, 8 * 1024, "tail")
-    expect(tail.text.startsWith("[line cut] ...")).toBe(true)
+    expect(tail.cut).toBe(true)
+    expect(tail.partial).toBe(true)
+    expect(tail.text).not.toContain("[line cut]")
     expect(tail.text.endsWith(`"end"]}`)).toBe(true)
+    expect(new TextEncoder().encode(tail.text).length).toBeLessThanOrEqual(8 * 1024)
     const head = cutText(`start\n${line}`, 8 * 1024, "head")
     expect(head.text.startsWith("start\n{\"items\":[1,1,")).toBe(true)
     expect(head.partial).toBe(true)
+    expect(head.text).not.toContain("[line cut]")
     expect(new TextEncoder().encode(head.text).length).toBeLessThanOrEqual(8 * 1024)
   })
 

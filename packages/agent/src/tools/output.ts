@@ -20,14 +20,12 @@ export interface Cut {
 
 const fits = (lines: ReadonlyArray<string>, limitBytes: number) => encoder.encode(lines.join("\n")).length <= limitBytes
 
-/** As much of a line as fits in `limitBytes` from the kept end, saying it was cut. */
+/** As much of a line as fits in `limitBytes` from the kept end, on a clean UTF-8 boundary (no baked cut prose). */
 const partOfLine = (line: string, limitBytes: number, keep: "head" | "tail") => {
-  const marker = "[line cut]"
   const bytes = encoder.encode(line)
-  const room = Math.max(0, limitBytes - marker.length - 4)
+  const room = Math.max(0, limitBytes)
   if (room === 0) return ""
-  const kept = decoder.decode(keep === "head" ? bytes.subarray(0, room) : bytes.subarray(bytes.length - room)).replace(/^\uFFFD+|\uFFFD+$/g, "")
-  return keep === "head" ? `${kept}... ${marker}` : `${marker} ...${kept}`
+  return decoder.decode(keep === "head" ? bytes.subarray(0, room) : bytes.subarray(bytes.length - room)).replace(/^\uFFFD+|\uFFFD+$/g, "")
 }
 
 /** The longest run of whole lines from the chosen end that fits the byte and line limits, and part of the next one when it alone is too long (`partial`). */
@@ -60,10 +58,6 @@ export const cutText = (text: string, limitBytes: number, keep: "head" | "tail")
   const kept = keep === "head" ? shown : shown.reverse()
   return { text: kept.join("\n"), shownLines: kept.length, totalLines: lines.length, cut: true, partial }
 }
-
-/** A line cut to at most `max` characters, saying so. */
-export const cutLine = (line: string, max = 2000) =>
-  line.length <= max ? line : `${line.slice(0, max)}... [line cut at ${max} characters]`
 
 export interface BoundOptions {
   readonly sessionDirectory: string

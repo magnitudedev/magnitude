@@ -1,8 +1,8 @@
 import { FileSystem } from "@effect/platform/FileSystem"
 import { Effect, Either, Option, Schema } from "effect"
 import { changeableFile, resolvePath, writeAtomically } from "./paths"
-import { decodeTextFile, encodeTextFile, UNENCODABLE_HINT, unencodable } from "./text"
-import { defineTool, failure, success } from "./tool"
+import { decodeTextFile, encodeTextFile, unencodable } from "./text"
+import { defineTool, failure, success, textBlock } from "./tool"
 
 const EditInput = Schema.Struct({
   path: Schema.String.annotations({ description: "Absolute path of the file to change. ~ is the home folder." }),
@@ -86,10 +86,10 @@ export const editTool = defineTool({
     yield* changeableFile(target)
     const bytes = yield* fs.readFile(target).pipe(Effect.mapError(() => failure(`${target} could not be read.`)))
     if (input.oldString === input.newString) return yield* Effect.fail(failure("oldString and newString are the same; nothing would change."))
-    if (input.oldString.length === 0) return yield* Effect.fail(failure("oldString is empty.", "To create a file use write."))
+    if (input.oldString.length === 0) return yield* Effect.fail(failure("oldString is empty."))
     const decoded = decodeTextFile(bytes)
     if (decoded === undefined) {
-      return yield* Effect.fail(failure(`${target} is a binary file, not text.`, "Use shell with a tool that understands its format."))
+      return yield* Effect.fail(failure(`${target} is a binary file, not text.`))
     }
     const { format } = decoded
 
@@ -104,14 +104,11 @@ export const editTool = defineTool({
       const hint = nearestLines(content, oldString)
       return yield* Effect.fail(failure(
         `oldString was not found in ${target}.`,
-        hint.length > 0 ? `The closest lines are:\n${hint}\nRead the file and copy the text exactly.` : "Read the file and copy the text exactly.",
+        hint.length > 0 ? { content: [textBlock(hint)] } : {},
       ))
     }
     if (matches.length > 1 && input.replaceAll !== true) {
-      return yield* Effect.fail(failure(
-        `oldString appears ${matches.length} times in ${target}.`,
-        "Include more surrounding lines so it appears once, or set replaceAll.",
-      ))
+      return yield* Effect.fail(failure(`oldString appears ${matches.length} times in ${target}.`))
     }
     const chosen = input.replaceAll === true ? matches : matches.slice(0, 1)
     let next = ""
@@ -122,12 +119,13 @@ export const editTool = defineTool({
     }
     next += content.slice(cursor)
     const encoded = yield* Either.match(encodeTextFile(next, format), {
-      onLeft: (character) => Effect.fail(failure(unencodable(target, character), UNENCODABLE_HINT)),
+      onLeft: (character) => Effect.fail(failure(unencodable(target, character))),
       onRight: Effect.succeed,
     })
     yield* writeAtomically(target, encoded).pipe(Effect.mapError((error) => failure(`${target} could not be written: ${error.message}`)))
 
     const startLine = lineOf(content, chosen[0]!.start)
+    const matched = content.slice(chosen[0]!.start, chosen[0]!.end)
     return success([], {
       _tag: "file_change",
       changes: [{
@@ -136,8 +134,8 @@ export const editTool = defineTool({
         lines: Option.some(newString.split("\n").length),
         replacements: Option.some(chosen.length),
         startLine: Option.some(startLine),
-        before: Option.some(content.slice(chosen[0]!.start, chosen[0]!.end)),
-        after: Option.some(newString),
+        before: matched !== input.oldString ? Option.some(matched) : Option.none(),
+        after: newString !== input.newString ? Option.some(newString) : Option.none(),
       }],
     })
   }),

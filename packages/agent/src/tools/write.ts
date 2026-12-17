@@ -1,10 +1,8 @@
 import { FileSystem } from "@effect/platform/FileSystem"
 import { Effect, Either, Option, Schema } from "effect"
 import { changeableFile, resolvePath, writeAtomically } from "./paths"
-import { decodeTextFile, encodeTextFile, PLAIN_TEXT, UNENCODABLE_HINT, unencodable } from "./text"
+import { decodeTextFile, encodeTextFile, PLAIN_TEXT, unencodable } from "./text"
 import { defineTool, failure, success } from "./tool"
-
-const DISPLAY_CHARS = 20_000
 
 const WriteInput = Schema.Struct({
   path: Schema.String.annotations({ description: "Absolute path of the file to write. ~ is the home folder." }),
@@ -29,7 +27,7 @@ export const writeTool = defineTool({
       // A replaced file keeps its own format: its encoding, its BOM, and its CRLF line endings.
       const format = yield* fs.readFile(target).pipe(Effect.map((bytes) => decodeTextFile(bytes)?.format ?? PLAIN_TEXT), Effect.orElseSucceed(() => PLAIN_TEXT))
       content = yield* Either.match(encodeTextFile(input.content, format), {
-        onLeft: (character) => Effect.fail(failure(unencodable(target, character), UNENCODABLE_HINT)),
+        onLeft: (character) => Effect.fail(failure(unencodable(target, character))),
         onRight: Effect.succeed,
       })
     }
@@ -44,7 +42,7 @@ export const writeTool = defineTool({
         replacements: Option.none(),
         startLine: Option.none(),
         before: Option.none(),
-        after: Option.some(input.content.slice(0, DISPLAY_CHARS)),
+        after: Option.none(),
       }],
     })
   }),

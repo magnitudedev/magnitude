@@ -76,19 +76,22 @@ describe("skills note", () => {
 })
 
 describe("skill tool", () => {
-  it("returns a skill's instructions without frontmatter, with its other files, matching the name in any case", async () => {
+  it("returns raw skill instructions and supporting file paths without baked framing, matching the name in any case", async () => {
     const root = await mkdtemp(join(tmpdir(), "magnitude-skill-tool-"))
     const notes = await makeSkill(root, "meeting-notes", "Notes", "# Meeting notes\nUse the template.", { "template.md": "## Attendees", "refs/style.md": "x", ".hidden": "x" })
     const result = await Effect.runPromise(skillTool.execute({ name: "Meeting-Notes" }, context(root, [notes])).pipe(Effect.provide(BunContext.layer)))
-    const text = result.content.map((b) => b._tag === "text" ? b.text : "").join("\n")
     expect(Option.isNone(result.details)).toBe(true)
-    expect(text).toContain(`Skill: meeting-notes (${notes.path})`)
-    expect(text).toContain("# Meeting notes\nUse the template.")
-    expect(text).not.toContain("description: Notes")
-    expect(text).toContain(join(notes.path, "template.md"))
-    expect(text).toContain(join(notes.path, "refs", "style.md"))
-    expect(text).not.toContain(".hidden")
-    expect(text).not.toContain(join(notes.path, "SKILL.md"))
+    expect(result.content).toHaveLength(2)
+    const body = result.content[0]!._tag === "text" ? result.content[0]!.text : ""
+    const files = result.content[1]!._tag === "text" ? result.content[1]!.text : ""
+    expect(body).toBe("# Meeting notes\nUse the template.")
+    expect(body).not.toContain("Skill: meeting-notes")
+    expect(body).not.toContain("description: Notes")
+    expect(files).not.toContain("[Other files")
+    expect(files).toContain(join(notes.path, "template.md"))
+    expect(files).toContain(join(notes.path, "refs", "style.md"))
+    expect(files).not.toContain(".hidden")
+    expect(files).not.toContain(join(notes.path, "SKILL.md"))
   })
 
   it("names the available skills when asked for one that is not offered", async () => {

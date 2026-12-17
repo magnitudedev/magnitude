@@ -2,7 +2,6 @@ import { FileSystem } from "@effect/platform/FileSystem"
 import { Path } from "@effect/platform/Path"
 import { Effect, Option, Schema } from "effect"
 import type { ContentBlock } from "@magnitudedev/acn-protocol/schemas/agent-event"
-import { cutLine, cutText } from "./output"
 import { resolvePath } from "./paths"
 import { ripgrep } from "./ripgrep"
 import { defineTool, failure, success, textBlock } from "./tool"
@@ -17,12 +16,9 @@ const folder = (input: string | undefined, homeDirectory: string) => Effect.gen(
   return target
 })
 
-/** What a search that found nothing passed over, so "no matches" is not read as "nowhere". */
-const skippedNote = (unreadable: ReadonlyArray<string>, hidden: boolean) => {
-  const skipped = hidden ? "Files ignored by .gitignore were not searched." : "Hidden folders and files ignored by .gitignore were not searched."
-  if (unreadable.length === 0) return skipped
-  return `Some paths could not be opened, so they were not searched: ${unreadable.slice(0, 5).join(", ")}${unreadable.length > 5 ? ` and ${unreadable.length - 5} more` : ""}. ${skipped}`
-}
+/** Unreadable paths encountered during a search, as raw lines (no baked prose). */
+const unreadableBlock = (unreadable: ReadonlyArray<string>): ReadonlyArray<ContentBlock> =>
+  unreadable.length > 0 ? [textBlock(unreadable.slice(0, 5).join("\n"))] : []
 
 /** A pattern that names hidden files or folders, such as `.env` or a `.github` folder, searches them, which ripgrep otherwise skips. */
 const hiddenFor = (pattern: string) => /(^|[\\/])\.[^./\\]/.test(pattern) ? ["--hidden"] : []
@@ -73,12 +69,11 @@ export const globTool = defineTool({
       )
     }, { concurrency: 16 })
     const sorted = withTimes.sort((left, right) => right.time - left.time).map(({ absolute }) => absolute)
-    const listed = cutText(sorted.slice(0, RESULT_LIMIT).join("\n"), context.limitBytes, "head")
-    const shown = listed.text.length === 0 ? [] : listed.text.split("\n")
-    const truncated = found.length > RESULT_LIMIT || listed.cut
+    const shown = sorted.slice(0, RESULT_LIMIT)
+    const truncated = found.length > RESULT_LIMIT
     const content: ReadonlyArray<ContentBlock> = shown.length > 0
       ? [textBlock(shown.join("\n"))]
-      : [textBlock(skippedNote(unreadable, hiddenFor(pattern).length > 0))]
+      : unreadableBlock(unreadable)
     return success(content, {
       _tag: "search",
       path: Option.some(root),
@@ -107,23 +102,22 @@ export const grepTool = defineTool({
     const fs = yield* FileSystem
     const target = yield* resolvePath(input.path ?? "~", context.homeDirectory)
     const info = yield* fs.stat(target).pipe(Effect.mapError(() => failure(`${target} does not exist.`)))
-    const args = ["-n", "--with-filename", "--no-heading", "--color", "never", "--max-columns", "500", ...(input.include === undefined ? [] : [...hiddenFor(input.include), "--iglob", input.include]), "-e", input.pattern, info.type === "Directory" ? "." : target]
+    const args = ["-n", "--with-filename", "--no-heading", "--color", "never", ...(input.include === undefined ? [] : [...hiddenFor(input.include), "--iglob", input.include]), "-e", input.pattern, info.type === "Directory" ? "." : target]
     const cwd = info.type === "Directory" ? target : context.homeDirectory
     const { lines, unreadable } = yield* ripgrep(args, cwd, RESULT_LIMIT)
     const path = yield* Path
     const matched = lines.slice(0, RESULT_LIMIT).map((line) => {
       const match = /^(.*?):(\d+):(.*)$/.exec(line)
-      if (match === null) return { file: "", text: cutLine(line, 500) }
+      if (match === null) return { file: "", text: line }
       const file = path.isAbsolute(match[1]!) ? match[1]! : path.join(cwd, match[1]!)
-      return { file, text: `${file}:${match[2]}: ${cutLine(match[3]!.trim(), 500)}` }
+      return { file, text: `${file}:${match[2]}: ${match[3]!.trim()}` }
     })
-    const listed = cutText(matched.map(({ text }) => text).join("\n"), context.limitBytes, "head")
-    const shown = listed.text.length === 0 ? [] : listed.text.split("\n")
-    const files = new Set(matched.slice(0, shown.length).map(({ file }) => file)).size
-    const truncated = lines.length > RESULT_LIMIT || listed.cut
+    const shown = matched.map(({ text }) => text)
+    const files = new Set(matched.map(({ file }) => file)).size
+    const truncated = lines.length > RESULT_LIMIT
     const content: ReadonlyArray<ContentBlock> = shown.length > 0
       ? [textBlock(shown.join("\n"))]
-      : [textBlock(skippedNote(unreadable, input.include !== undefined && hiddenFor(input.include).length > 0))]
+      : unreadableBlock(unreadable)
     return success(content, {
       _tag: "search",
       path: Option.some(target),

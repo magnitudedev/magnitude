@@ -183,7 +183,15 @@ const renderToolDetailsFraming = (
     case "search": {
       const scope = Option.match(details.path, { onNone: () => "", onSome: (p) => ` in ${p}` })
       if (details.matches === 0) {
-        return [pushText(`No matches found${scope}.`), ...contentParts]
+        const skipped = "Hidden folders and files ignored by .gitignore were not searched."
+        if (contentParts.length > 0) {
+          return [
+            pushText(`No matches found${scope}. Some paths could not be opened:`),
+            ...contentParts,
+            pushText(skipped),
+          ]
+        }
+        return [pushText(`No matches found${scope}. ${skipped}`)]
       }
       const plus = details.truncated ? "+" : ""
       const countText = `${details.matches}${plus} ${details.matches === 1 && !details.truncated ? "match" : "matches"}`
@@ -333,10 +341,39 @@ export const buildRequest = (input: RequestInput): Effect.Effect<Native.ChatComp
     }
   }
 
-  const renderToolOutcome = (started: boolean, outcome: ToolCallOutcome): Effect.Effect<ReadonlyArray<Part>> =>
+  const renderToolOutcome = (entry: Extract<WindowEntry, { _tag: "tool" }>): Effect.Effect<ReadonlyArray<Part>> =>
     Effect.gen(function* () {
+      const { started, outcome, name, input: rawInput } = entry
       switch (outcome._tag) {
         case "completed": {
+          if (name === "skill" && Option.isNone(outcome.details) && outcome.content.length > 0) {
+            const parsedName = (() => {
+              try {
+                const obj = JSON.parse(rawInput) as { name?: unknown }
+                return typeof obj?.name === "string" ? obj.name : ""
+              } catch {
+                return ""
+              }
+            })()
+            const [bodyBlock, filesBlock, ...rest] = outcome.content
+            const parts: Part[] = []
+            const bodyParts = yield* renderContentBlock(bodyBlock!)
+            if (parsedName.length > 0) parts.push({ type: "text", text: `Skill: ${parsedName}\n` })
+            parts.push(...bodyParts)
+            if (filesBlock !== undefined) {
+              if (filesBlock._tag === "text") {
+                const moreNote = Option.exists(filesBlock.truncated, Boolean) ? "\n[and more files in this folder]" : ""
+                parts.push({
+                  type: "text",
+                  text: `\n[Other files in this skill's folder, which you can read:]\n${filesBlock.text}${moreNote}`,
+                })
+              } else {
+                parts.push(...(yield* renderContentBlock(filesBlock)))
+              }
+            }
+            if (rest.length > 0) parts.push(...(yield* renderContentBlocks(rest)))
+            return parts
+          }
           const contentParts = yield* renderContentBlocks(outcome.content)
           return Option.match(outcome.details, {
             onNone: () => contentParts,
@@ -379,7 +416,7 @@ export const buildRequest = (input: RequestInput): Effect.Effect<Native.ChatComp
             : {}),
         })
       case "tool":
-        return Effect.map(renderToolOutcome(entry.started, entry.outcome), (parts): Message => ({
+        return Effect.map(renderToolOutcome(entry), (parts): Message => ({
           role: "tool",
           tool_call_id: entry.callId,
           content: collapseParts(parts),
