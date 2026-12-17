@@ -6247,8 +6247,11 @@ fn sweep_window(workers: usize) -> (usize, usize) {
 }
 
 fn default_sweep_window() -> (usize, usize) {
+    // Background tuning must not saturate the machine: cap the compile
+    // sweep at half the available cores (at least one) so the desktop
+    // stays responsive while kernels are measured and compiled.
     let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
-    sweep_window(workers)
+    sweep_window((workers / 2).max(1))
 }
 
 #[cfg(test)]
