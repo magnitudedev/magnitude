@@ -257,7 +257,7 @@ common_chat_params common_chat_params_init_qwen3_coder(const common_chat_templat
                 auto thought      = think_body + ((p.literal("</think>") + after_closed) |
                                                   (p.peek(p.literal("<tool_call>")) + calls_root));
                 auto body         = thinking_opened ? thought : (thought | after_closed);
-                std::string think             = "\"<think>\" space reasoning-text";
+                std::string think             = "\"<think>\" reasoning-text";
                 std::string after_closed_gbnf = "space (tool-call-root | response-format)";
                 std::string with_think        = think + " (\"</think>\" " + after_closed_gbnf + " | tool-call-root)";
                 std::string grammar           = thinking_opened ? with_think : "(" + with_think + " | " + after_closed_gbnf + ")";
@@ -267,18 +267,27 @@ common_chat_params common_chat_params_init_qwen3_coder(const common_chat_templat
             auto tool_calls = p.trigger_rule("tool-call-root", p.repeat(calls, min_calls, 1));
             auto content    = p.rule("content-text", p.content(p.until_one_of(tool_call_starts)));
 
+            // `content` is a greedy `until_one_of` scanner (matching all whitespace)
+            // and under `REQUIRED`, `text_before_calls` is already `p.space()`. Never
+            // append a redundant trailing `space` before `tool_calls`: it creates an
+            // ambiguous whitespace DFA state that defeats llguidance's bias cache and
+            // vocabulary slicer on every whitespace/content transition.
             auto body = reasoning_closed_in_prefix
-                ? (p.text_before_calls(content, inputs.tool_choice) << tool_calls)
-                : (reasoning << p.text_before_calls(content, inputs.tool_choice) << tool_calls);
+                ? (p.text_before_calls(content, inputs.tool_choice) + tool_calls)
+                : ((reasoning << p.text_before_calls(content, inputs.tool_choice)) + tool_calls);
             if (parse_reasoning) {
                 // GBNF has no lookahead. Reasoning closed implicitly by a tool
                 // call is exactly reasoning followed directly by the calls;
                 // rendering the peek as empty would let reasoning run into
                 // content and split a tool-call opener across both. Every
                 // way to reach the first call shares one path into the calls.
-                std::string think         = "\"<think>\" space reasoning-text";
+                // Neither `reasoning-text` nor `content-text` needs surrounding
+                // `space` in GBNF: both already match all whitespace, and
+                // trailing `space` creates a whitespace DFA state that defeats
+                // llguidance's bias cache and vocabulary slicer.
+                std::string think         = "\"<think>\" reasoning-text";
                 std::string closed        = think + " \"</think>\"";
-                std::string text          = min_calls == 0 ? " space content-text space" : " space";
+                std::string text          = min_calls == 0 ? " content-text" : " space";
                 std::string before_calls  = think + " (\"</think>\"" + text + ")?";
                 std::string without_calls = closed + text;
                 // Reasoning the generation prompt opens is only reasoning:

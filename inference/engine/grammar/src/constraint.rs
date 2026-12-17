@@ -7,6 +7,13 @@ use llguidance::Matcher;
 use magnitude_generation::Constraint;
 use std::{cell::RefCell, sync::Arc};
 
+/// Per-step matcher work counters from the most recent mask computation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MatchStats {
+    pub slices_applied: usize,
+    pub trie_nodes_walked: usize,
+}
+
 /// A bound grammar at an accepted position. Staging and forking copy the
 /// parser state and share the request's lexer, which only caches DFA states.
 pub struct GrammarConstraint {
@@ -62,6 +69,17 @@ impl GrammarConstraint {
     }
     pub fn stopped(&self) -> bool {
         self.terminal
+    }
+    /// Work counters from the matcher's most recent mask computation.
+    pub fn last_step_stats(&self) -> Result<MatchStats, GrammarError> {
+        let matcher = self.matcher.borrow();
+        let stats = matcher
+            .last_step_stats()
+            .map_err(|error| GrammarError::Binding(error.to_string()))?;
+        Ok(MatchStats {
+            slices_applied: stats.slices_applied,
+            trie_nodes_walked: stats.trie_nodes_walked,
+        })
     }
     fn compute_current_masked(&self) -> Result<Masked, GrammarError> {
         if let Some(masked) = self.cached_mask.borrow().as_ref() {

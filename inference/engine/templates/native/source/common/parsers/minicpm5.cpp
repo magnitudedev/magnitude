@@ -60,7 +60,7 @@ common_chat_params common_chat_params_init_minicpm5(const common_chat_template &
         auto reasoning_text = p.eps();
         if (extract_reasoning) {
             reasoning_text = p.reasoning(p.until("</think>"));
-            reasoning      = p.optional(p.rule("reasoning-block", ("<think>" << reasoning_text << "</think>") + p.space()));
+            reasoning      = p.optional(p.rule("reasoning-block", ("<think>" << (reasoning_text + "</think>")) + p.space()));
         }
 
         auto response_format = p.eps();

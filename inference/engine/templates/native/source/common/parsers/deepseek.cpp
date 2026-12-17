@@ -282,16 +282,19 @@ common_chat_params common_chat_params_init_deepseek_v3_2(const common_chat_templ
         }
 
         // Content may begin with anything, `<think>` included: the reasoning
-        // before it, if any, has closed.
+        // before it, if any, has closed. In PEG, `p.space()` consumes the `\n\n`
+        // separator before `FC_START` so it is excluded from `content`; in GBNF,
+        // `until` already matches all whitespace before `FC_START`, so emitting a
+        // trailing `space` would only create an ambiguous whitespace DFA state.
         auto content_before_tools = p.text_before_calls(
-            p.rule("content-text", p.content(p.until_one_of({ TC_SEPARATOR + FC_START, FC_START })) + p.space()),
+            p.rule("content-text", p.content(p.until_one_of({ TC_SEPARATOR + FC_START, FC_START })) + p.gbnf(p.space(), "")),
             inputs.tool_choice);
         if (opened) {
             // The end of output also ends the reasoning when no call is
             // required; as the last alternative, nothing follows it in the
             // grammar.
             auto reasoning_text = p.reasoning(p.until_one_of({ TC_SEPARATOR + FC_START, FC_START, THINK_END }));
-            auto after_reasoning = (THINK_END + content_before_tools + tool_calls) | (p.space() + obligatory_tool_calls);
+            auto after_reasoning = (THINK_END + content_before_tools + tool_calls) | (p.gbnf(p.space(), "") + obligatory_tool_calls);
             if (!require_tools) {
                 after_reasoning |= end;
             }

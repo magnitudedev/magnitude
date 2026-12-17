@@ -1118,3 +1118,97 @@ fn cached_forced_tokens_are_consistent_and_respect_limit() {
     assert!(next.forced(8).unwrap().is_empty());
     assert!(next.forced(8).unwrap().is_empty());
 }
+
+#[test]
+fn terms_absorb_redundant_space_and_left_factor_alternations_with_slicer_hits() {
+    // 1. Exact language + bit-exact mask equivalence against the character oracle
+    //    for both redundant space absorption around repeats and common-prefix
+    //    left-factoring across alternatives.
+    const REDUNDANT_SPACE_AND_ALT: &str = r#"root ::= "<t>" space body "</t>" space text calls | "<t>" space body "</t>" space text | "<t>" space body
+body ::= | [^<] body | "<" body_open
+body_open ::= | [^/<] body | "<" body_open | "/" body_slash
+body_slash ::= | [^t<] body | "<" body_open | "t" body_t
+body_t ::= | [^><] body | "<" body_open
+text ::= [a-zA-Z0-9_ ():=,.\n\t-]*
+calls ::= "<call>" [a-z]+ "</call>"
+space ::= | " " | "\n"{1,2} [ \t]{0,20}
+"#;
+    let report = check_language(
+        REDUNDANT_SPACE_AND_ALT,
+        &[
+            "<t>\nthinking\n</t>\ndef f(x):\n    return x\n",
+            "<t>ok</t>  hello  <call>run</call>",
+            "<t>unclosed reasoning",
+            "<t></t><call>go</call>",
+        ],
+        &[
+            "<t>ok</t>hello<call>123</call>",
+            "<t>ok</t><call></call>",
+            "no open tag",
+        ],
+    );
+    assert_eq!(report.character_lexemes, 0, "{report:?}");
+
+    // 2. Verify slicer hits and bias_cache hits (zero full-trie fallbacks) on a
+    //    2,000+-token vocabulary across whitespace <-> code transitions after `</t>`.
+    const TAG_FREE_UNFACTORED: &str = r#"root ::= "<t>" space body "</t>" space content calls | "<t>" space body "</t>" space content | "<t>" space body
+body ::= | [^<] body | "<" body_open
+body_open ::= | [^/<] body | "<" body_open | "/" body_slash
+body_slash ::= | [^t<] body | "<" body_open | "t" body_t
+body_t ::= | [^><] body | "<" body_open
+content ::= | [^<] content | "<" c_open
+c_open ::= | [^c<] content | "<" c_open | "c" c_c
+c_c ::= | [^><] content | "<" c_open
+calls ::= "<c>" [a-z]+ "</c>"
+space ::= | " " | "\n"{1,2} [ \t]{0,20}
+"#;
+    let table = MultiTokenTable::new(false);
+    let projection = table.len();
+    let mut vocab = Vocabulary::new(
+        table,
+        projection,
+        CacheLimits {
+            entries: 0,
+            bytes: 0,
+        },
+    )
+    .unwrap();
+    let grammar = compile(TAG_FREE_UNFACTORED).unwrap().grammar;
+    let mut state = vocab.bind(&grammar, &tokens("<t>")).unwrap();
+
+    // Advance through reasoning and closing tag into code with whitespace transitions.
+    state = state.advance(&tokens("plan\n</t>")).unwrap();
+    let _ = Constraint::mask(&state).unwrap();
+    let first_after_close = state.last_step_stats().unwrap();
+    assert!(
+        first_after_close.slices_applied >= 1,
+        "left-factored content branch must hit slicer after </t>, got {first_after_close:?}"
+    );
+    assert!(
+        first_after_close.trie_nodes_walked < 400,
+        "slicer must avoid full-trie walk (>4000 nodes), got {first_after_close:?}"
+    );
+
+    // Every subsequent code and whitespace token stays in the same DFA state:
+    // bias_cache hits with 0 trie nodes walked (zero full-trie fallbacks).
+    let code = "def merge_sort(arr):\n    return arr\n\n    # done\n";
+    let mut cache_hits = 0usize;
+    for tok in tokens(code) {
+        state = state.advance(&[tok]).unwrap();
+        let _ = Constraint::mask(&state).unwrap();
+        let stats = state.last_step_stats().unwrap();
+        if stats.trie_nodes_walked == 0 {
+            cache_hits += 1;
+        } else {
+            assert!(
+                stats.slices_applied >= 1 && stats.trie_nodes_walked < 400,
+                "unexpected full-trie walk on token {tok:?}: {stats:?}"
+            );
+        }
+    }
+    assert!(
+        cache_hits >= code.len() - 1,
+        "expected bias_cache hits across whitespace/code transitions, got {cache_hits}/{}",
+        code.len()
+    );
+}

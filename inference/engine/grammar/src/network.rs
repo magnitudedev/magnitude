@@ -44,8 +44,43 @@ impl CharSet {
         }
         Self(ranges)
     }
+    pub(crate) fn empty() -> Self {
+        Self(Vec::new())
+    }
+    pub(crate) fn singleton(ch: char) -> Self {
+        let scalar = ch as u32;
+        Self(vec![(scalar, scalar)])
+    }
     pub(crate) fn any() -> Self {
         Self::new(vec![(0, MAX_SCALAR)])
+    }
+    pub(crate) fn union(&self, other: &Self) -> Self {
+        if self.0.is_empty() {
+            return other.clone();
+        }
+        if other.0.is_empty() {
+            return self.clone();
+        }
+        let mut ranges = Vec::with_capacity(self.0.len() + other.0.len());
+        ranges.extend_from_slice(&self.0);
+        ranges.extend_from_slice(&other.0);
+        Self::new(ranges)
+    }
+    pub(crate) fn contains_scalar(&self, scalar: u32) -> bool {
+        let idx = self.0.partition_point(|&(start, _)| start <= scalar);
+        idx > 0 && scalar <= self.0[idx - 1].1
+    }
+    pub(crate) fn is_subset_of(&self, other: &Self) -> bool {
+        let mut j = 0;
+        for &(start, end) in &self.0 {
+            while j < other.0.len() && other.0[j].1 < start {
+                j += 1;
+            }
+            if j >= other.0.len() || other.0[j].0 > start || other.0[j].1 < end {
+                return false;
+            }
+        }
+        true
     }
     fn complement(&self) -> Self {
         let mut gaps = Vec::new();

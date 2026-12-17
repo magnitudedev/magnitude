@@ -232,6 +232,13 @@ to eliminate GBNF overlap and streaming retraction, omits redundant leading `spa
 wildcards in `muse-glimmer.cpp`, aligns Gemma 4's `REQUIRED` PEG parser with its GBNF, and gates
 DeepSeek V4/V4.1 `response_format` Jinja context injection on `!require_tools`.
 
+Patch 0046 removes redundant trailing/surrounding `space` around greedy `until`/`until_one_of`
+scanners in `qwen3-coder.cpp`, `deepseek.cpp`, `gigachat-v3.cpp`, and `minicpm5.cpp`, and filters
+subsumed superstring delimiters in `gbnf_excluding_grammar` (`common/peg-parser.cpp`). Appending
+`space` after a scanner that already matches all whitespace (or keeping a superstring delimiter
+starting with `\n\n` alongside its suffix) creates an ambiguous whitespace DFA state that defeats
+llguidance's `bias_cache` and `SlicedBiasComputer` on every whitespace/content transition.
+
 To refresh the extraction, use the provenance record and patch series in a maintainer workflow,
 then check in the resulting patched sources. Source preparation is deliberately not part of a
 consumer build.

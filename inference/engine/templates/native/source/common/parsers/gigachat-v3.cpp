@@ -65,7 +65,7 @@ common_chat_params common_chat_params_init_gigachat_v3(
                 ret = p.space() + (tool_calls | response_format) + p.end();
             } else {
                 auto tool_calls = p.trigger_rule("tool-call-root", p.repeat(tool_call, /* min = */ 0, /* max = */ max_calls));
-                ret = p.text_before_calls(p.content(p.until("<|message_sep|>\n\n")), inputs.tool_choice) << tool_calls;
+                ret = p.text_before_calls(p.content(p.until("<|message_sep|>\n\n")), inputs.tool_choice) + tool_calls;
             }
         } else if (has_response_format) {
             ret = p.space() + response_format + p.end();
