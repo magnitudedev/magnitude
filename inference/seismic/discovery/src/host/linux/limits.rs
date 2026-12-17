@@ -280,13 +280,15 @@ pub(super) fn oom_floor(limit_bytes: u64, swap_disabled: bool) -> u64 {
 /// which its siblings share: the visible level whose own
 /// `memory.limit_in_bytes` is that limit, else (the level is above the
 /// mount) the mount's root, the outermost visible; its clean file cache
-/// from that level's hierarchical (`total_`) counts (excluding
-/// `total_active_file` when swap is disabled, `memsw == limit`). None where
+/// from that level's hierarchical (`total_`) counts, with [`oom_floor`]
+/// reserving swapless headroom when `SwapTotal == 0`,
+/// `hierarchical_memsw_limit == limit`, or `memsw == limit`. None where
 /// the limit is the page counter's maximum ([`v1_unlimited_bytes`]) or a file
 /// is missing.
 fn v1_limit(sys: &impl Sys, mount: &CgroupMount, host_swap_disabled: bool) -> Option<Limit> {
     let own = mount.cgroup.join("memory.stat");
-    let limit_bytes = stat_field(&own, &sys.text(&own)?, "hierarchical_memory_limit")?;
+    let own_stat = sys.text(&own)?;
+    let limit_bytes = stat_field(&own, &own_stat, "hierarchical_memory_limit")?;
     if limit_bytes >= v1_unlimited_bytes(sys.page()) {
         return None;
     }
@@ -308,12 +310,10 @@ fn v1_limit(sys: &impl Sys, mount: &CgroupMount, host_swap_disabled: bool) -> Op
         "total_writeback",
     ];
     let swap_disabled = host_swap_disabled
+        || stat_field(&own, &own_stat, "hierarchical_memsw_limit") == Some(limit_bytes)
         || read_bytes(sys, &setter.join("memory.memsw.limit_in_bytes")) == Some(limit_bytes);
-    let reclaimable_bytes = clean_cache(
-        cache.map(|key| stat_field(&path, &stat, key)),
-        !swap_disabled,
-    )
-    .min(raw_used);
+    let reclaimable_bytes =
+        clean_cache(cache.map(|key| stat_field(&path, &stat, key))).min(raw_used);
     let floor_bytes = oom_floor(limit_bytes, swap_disabled);
     Some(Limit {
         kind: ProcessLimitKind::CgroupV1 {
@@ -334,10 +334,10 @@ fn v1_limit(sys: &impl Sys, mount: &CgroupMount, host_swap_disabled: bool) -> Op
 ///   `memory.max`: bounds unthrottled supply directly against `memory.current`
 ///   without subtracting [`oom_floor`] and without clamping hard capacity.
 ///
-/// Both share the level's clean file cache from `memory.stat` (with swapless
-/// `memory.max` crediting only cold `inactive_file`, keeping `active_file`
-/// untouched alongside [`oom_floor`]). Empty where both are `max` or missing
-/// (the root, or no memory controller), or where `memory.current` is missing.
+/// Both share the level's clean file cache (`active_file + inactive_file -
+/// file_dirty - file_writeback`) from `memory.stat`. Empty where both are
+/// `max` or missing (the root, or no memory controller), or where
+/// `memory.current` is missing.
 fn v2_limits(
     sys: &impl Sys,
     directory: &Path,
@@ -362,11 +362,10 @@ fn v2_limits(
     let cache = ["active_file", "inactive_file", "file_dirty", "file_writeback"];
     let stat = sys.text(&path);
     let file_counts = cache.map(|key| stat.as_deref().and_then(|stat| stat_field(&path, stat, key)));
+    let reclaimable_bytes = clean_cache(file_counts).min(raw_used);
     let mut out = Vec::new();
     if let Some(limit_bytes) = max_limit {
-        let swap_disabled = effective_swap_disabled;
-        let floor_bytes = oom_floor(limit_bytes, swap_disabled);
-        let reclaimable_bytes = clean_cache(file_counts, !swap_disabled).min(raw_used);
+        let floor_bytes = oom_floor(limit_bytes, effective_swap_disabled);
         out.push(Limit {
             kind: ProcessLimitKind::CgroupV2 {
                 cgroup: cgroup.to_owned(),
@@ -379,7 +378,6 @@ fn v2_limits(
     }
     if let Some(limit_bytes) = high_limit {
         if max_limit.is_none_or(|max_bytes| limit_bytes < max_bytes) {
-            let reclaimable_bytes = clean_cache(file_counts, true).min(raw_used);
             out.push(Limit {
                 kind: ProcessLimitKind::CgroupV2High {
                     cgroup: cgroup.to_owned(),
@@ -479,7 +477,6 @@ fn allowed_nodes(sys: &impl Sys, status: &str) -> Option<Limit> {
         cache += clean_cache(
             ["Active(file):", "Inactive(file):", "Dirty:", "Writeback:"]
                 .map(|name| kib_field(&meminfo, name)),
-            true,
         );
         misc_reclaimable = misc_reclaimable
             .saturating_add(super::memory::kernel_misc_reclaimable(Some(&meminfo)));

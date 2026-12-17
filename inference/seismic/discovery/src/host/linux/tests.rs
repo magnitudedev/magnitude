@@ -575,9 +575,9 @@ fn v2_headroom_credits_only_clean_file_cache() {
         assert_eq!(limits[0].scope(u64::MAX).supply.balance(), remaining);
     }
     // A real multi-GiB container reserves a 2 GiB OOM-safety floor below
-    // `memory.max`; when swap is disabled (`memory.swap.max = 0`), it also
-    // reserves the 4 GiB swapless floor and excludes `active_file` while
-    // keeping cold `inactive_file` invariant to non-LRU `file_mapped`.
+    // `memory.max`; when swap is disabled (`memory.swap.max = 0`), it raises
+    // the OOM-safety floor cap to 4 GiB while still crediting both clean
+    // `active_file` and `inactive_file` (invariant to non-LRU `file_mapped`).
     let limit = 30 * GB;
     let current = 20 * GB;
     machine.file("/sys/fs/cgroup/worker/memory.max", &format!("{limit}\n"));
@@ -598,7 +598,11 @@ fn v2_headroom_credits_only_clean_file_cache() {
     machine.file("/sys/fs/cgroup/worker/memory.swap.max", "0\n");
     let swapless = &limits(&*machine)[0];
     assert_eq!(swapless.used_bytes, current + limit / 12, "swapless OOM-safety floor reserved");
-    assert_eq!(swapless.reclaimable_bytes, 2 * GB, "swapless cgroup excludes active_file and retains cold inactive_file");
+    assert_eq!(
+        swapless.reclaimable_bytes,
+        4 * GB,
+        "swapless cgroup retains both clean active_file and inactive_file alongside swapless oom_floor"
+    );
     machine.file("/sys/fs/cgroup/worker/memory.swap.max", "max\n");
     // Small real container (128 MiB) scales proportionally without exceeding the limit.
     let small_limit = 128 * 1024 * 1024;
@@ -897,11 +901,12 @@ fn cgroup_growth_lag_is_zero_without_clean_cache() {
 /// Regression: CUDA `cuMemHostAlloc` (`shmem`) and `cuMemAllocManaged`
 /// (`nvidia-uvm` non-LRU `file_mapped`) both increment `file_mapped` in cgroup
 /// v2 `memory.stat` without adding pages to `active_file + inactive_file`.
-/// `v2_limits` must never subtract `file_mapped` from the file LRU; swapless
-/// containers instead protect hot mapped executables by excluding `active_file`
-/// alongside the swapless `oom_floor`.
+/// `v2_limits` must never subtract `file_mapped` from the file LRU, and
+/// swapless containers must keep crediting both clean `active_file` and
+/// `inactive_file` while protecting hot working sets via the swapless
+/// `oom_floor` (`min(limit / 12, 4 GiB)`).
 #[test]
-fn v2_clean_cache_is_invariant_to_non_lru_file_mapped_and_protects_swapless_active_file() {
+fn v2_clean_cache_is_invariant_to_non_lru_file_mapped_and_retains_swapless_active_file() {
     let machine = Machine::in_cgroup("v2-cuda-mapped", "0::/worker\n", V2_MOUNT);
     let limit = 45 * GB;
     let current = 40 * GB;
@@ -927,9 +932,14 @@ fn v2_clean_cache_is_invariant_to_non_lru_file_mapped_and_protects_swapless_acti
     machine.file("/sys/fs/cgroup/worker/memory.swap.max", "0\n");
     let swapless = &limits(&*machine)[0];
     assert_eq!(
+        swapless.used_bytes,
+        current + limit / 12,
+        "swapless cgroup reserves the swapless oom_floor"
+    );
+    assert_eq!(
         swapless.reclaimable_bytes,
-        inactive_file,
-        "swapless cgroup excludes active_file while retaining cold inactive_file under large file_mapped"
+        active_file + inactive_file,
+        "swapless cgroup credits both active_file and inactive_file under large non-LRU file_mapped"
     );
 }
 
@@ -1463,10 +1473,11 @@ fn linux_user_reserve_composes_with_cgroup_without_double_reserving_or_drift() {
 
 /// Swapless constraints inherit from both an ancestor cgroup (`memory.swap.max = 0`
 /// on `/parent` while child `/parent/worker` has `memory.swap.max = max`) and a
-/// swapless physical host (`SwapTotal: 0 kB`), applying BOTH the 4 GiB swapless
-/// `oom_floor` and `active_file` exclusion to the child cgroup.
+/// swapless physical host (`SwapTotal: 0 kB`), applying the 4 GiB swapless
+/// `oom_floor` to the child cgroup while continuing to credit clean
+/// `active_file + inactive_file` as reclaimable page cache.
 #[test]
-fn v2_cgroup_inherits_swapless_floor_and_active_file_exclusion_from_ancestor_and_host() {
+fn v2_cgroup_inherits_swapless_floor_from_ancestor_and_host_while_crediting_active_file() {
     let machine = Machine::in_cgroup("v2-swapless-inherit", "0::/parent/worker\n", V2_MOUNT);
     let limit = 60 * GB;
     let current = 40 * GB;
@@ -1484,7 +1495,11 @@ fn v2_cgroup_inherits_swapless_floor_and_active_file_exclusion_from_ancestor_and
     );
     let via_ancestor = &limits(&*machine)[0];
     assert_eq!(via_ancestor.used_bytes, current + 4 * GB, "inherits 4 GiB swapless floor from ancestor");
-    assert_eq!(via_ancestor.reclaimable_bytes, 6 * GB, "inherits active_file exclusion from ancestor");
+    assert_eq!(
+        via_ancestor.reclaimable_bytes,
+        10 * GB,
+        "credits both clean active_file and inactive_file alongside inherited swapless floor"
+    );
 
     // Clear ancestor swap.max, but disable swap on the physical host (`SwapTotal: 0 kB`).
     machine.file("/sys/fs/cgroup/parent/memory.swap.max", "max\n");
@@ -1494,5 +1509,73 @@ fn v2_cgroup_inherits_swapless_floor_and_active_file_exclusion_from_ancestor_and
     );
     let via_host = &limits(&*machine)[0];
     assert_eq!(via_host.used_bytes, current + 4 * GB, "inherits 4 GiB swapless floor from SwapTotal=0 host");
-    assert_eq!(via_host.reclaimable_bytes, 6 * GB, "inherits active_file exclusion from SwapTotal=0 host");
+    assert_eq!(
+        via_host.reclaimable_bytes,
+        10 * GB,
+        "credits both clean active_file and inactive_file on SwapTotal=0 host"
+    );
+}
+
+/// Regression for `rtx3060-demo` (Vast.ai Docker cgroup v1 container, 30.01 GiB
+/// `hierarchical_memory_limit == hierarchical_memsw_limit`, 8.40 GiB clean
+/// `total_active_file` from GGUF / build-artifact page cache, 0.27 GiB
+/// `total_inactive_file`, 1.42 GiB `total_mapped_file`):
+/// 1. Swapless cgroup v1 reserves `oom_floor(limit, true)` (`limit / 12` = 2.50 GiB)
+///    both when `memory.memsw.limit_in_bytes == limit` and when enforced above
+///    the mount via `hierarchical_memsw_limit == limit`.
+/// 2. Clean `total_active_file + total_inactive_file - total_dirty - total_writeback`
+///    is credited in full (invariant to `total_mapped_file`) so multi-GiB clean
+///    file cache is never stranded unreclaimed below `memory.limit_in_bytes`.
+#[test]
+fn v1_swapless_container_credits_active_file_and_reserves_swapless_floor() {
+    let machine = Machine::in_cgroup(
+        "v1-swapless-rtx3060",
+        "11:memory:/docker/abc\n0::/docker/abc\n",
+        "2010 2003 0:126 / /sys/fs/cgroup rw,nosuid,nodev,noexec,relatime - tmpfs tmpfs rw\n\
+         2021 2010 0:44 /docker/abc /sys/fs/cgroup/memory ro,nosuid,nodev,noexec,relatime - cgroup cgroup rw,memory\n",
+    );
+    let limit = 32_221_691_904u64; // 30.01 GiB
+    let active_file = 9_015_193_600u64; // 8.40 GiB
+    let inactive_file = 291_823_616u64; // 0.27 GiB
+    let mapped_file = 1_527_414_784u64; // 1.42 GiB
+    let dirty = 4_096u64;
+    let raw_used = 24_000_000_000u64;
+    machine.file("/sys/fs/cgroup/memory/memory.limit_in_bytes", &format!("{limit}\n"));
+    machine.file("/sys/fs/cgroup/memory/memory.memsw.limit_in_bytes", &format!("{limit}\n"));
+    machine.file("/sys/fs/cgroup/memory/memory.usage_in_bytes", &format!("{raw_used}\n"));
+    machine.file(
+        "/sys/fs/cgroup/memory/memory.stat",
+        &format!(
+            "hierarchical_memory_limit {limit}\n\
+             hierarchical_memsw_limit {limit}\n\
+             total_active_file {active_file}\n\
+             total_inactive_file {inactive_file}\n\
+             total_mapped_file {mapped_file}\n\
+             total_dirty {dirty}\n\
+             total_writeback 0\n"
+        ),
+    );
+    let expected_floor = limit / 12;
+    let expected_clean = active_file + inactive_file - dirty;
+    let cgroup = &limits(&*machine)[0];
+    assert_eq!(cgroup.floor_bytes, expected_floor, "swapless v1 cgroup reserves limit / 12 floor");
+    assert_eq!(cgroup.used_bytes, raw_used + expected_floor);
+    assert_eq!(
+        cgroup.reclaimable_bytes, expected_clean,
+        "swapless v1 cgroup credits active_file + inactive_file - dirty - writeback"
+    );
+
+    // Even when `memory.limit_in_bytes` / `memory.memsw.limit_in_bytes` at the
+    // visible mount root are unlimited (limit set by an ancestor above the
+    // container mount), `hierarchical_memsw_limit == hierarchical_memory_limit`
+    // still detects swapless mode and reserves the swapless floor.
+    let unlimited = v1_unlimited();
+    machine.file("/sys/fs/cgroup/memory/memory.limit_in_bytes", &format!("{unlimited}\n"));
+    machine.file("/sys/fs/cgroup/memory/memory.memsw.limit_in_bytes", &format!("{unlimited}\n"));
+    let from_ancestor = &limits(&*machine)[0];
+    assert_eq!(
+        from_ancestor.floor_bytes, expected_floor,
+        "ancestor-enforced hierarchical_memsw_limit == hierarchical_memory_limit reserves swapless floor"
+    );
+    assert_eq!(from_ancestor.reclaimable_bytes, expected_clean);
 }

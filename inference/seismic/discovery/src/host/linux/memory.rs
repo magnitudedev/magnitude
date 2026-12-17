@@ -68,7 +68,6 @@ pub(crate) fn sample_with_limits(sys: &impl Sys, limit: &StoreMemoryLimit) -> Ho
     let cold_machine = resolve(&[((), &|| field("Inactive(anon):"))], (), || 0).0;
     let file_clean = clean_cache(
         ["Active(file):", "Inactive(file):", "Dirty:", "Writeback:"].map(field),
-        true,
     );
     // When `/proc/meminfo` is virtualized by a container filesystem such as
     // `fuse.lxcfs` (Proxmox/LXC), `MemTotal`, `MemFree`, file LRU counts, and
@@ -628,7 +627,8 @@ fn refault_count(text: &str) -> Option<u64> {
 }
 
 /// Clean file page cache from its four LRU counts (`active`, `inactive`,
-/// `dirty`, `writeback`): 0 where any of the four primary counts is missing.
+/// `dirty`, `writeback`): `(active + inactive) - (dirty + writeback)`, or 0
+/// where any of the four primary counts is missing.
 ///
 /// Linux's `NR_FILE_MAPPED` (`Mapped:` in `/proc/meminfo`, `file_mapped` in
 /// cgroup v2 `memory.stat`, `total_mapped_file` in cgroup v1) counts not only
@@ -641,27 +641,25 @@ fn refault_count(text: &str) -> Option<u64> {
 /// real clean file cache to 0 once managed GPU memory exceeds cached file
 /// pages.
 ///
-/// Instead, follow the file LRU lists directly:
-/// - When `include_active` is `true` (host RAM, NUMA, or swap-enabled cgroup,
-///   where OS watermarks / `oom_floor` / `cache_reserve` already protect hot
-///   working-set pages): credit `(active + inactive) - (dirty + writeback)`.
-/// - When `include_active` is `false` (swapless hard cgroup where hot
-///   `active_file` executable/library refaults have no swap escape valve):
-///   credit only cold `inactive - (dirty + writeback)`, keeping 100% of
-///   `active_file` untouched alongside the swapless `oom_floor`.
-pub(super) fn clean_cache(
-    [active, inactive, dirty, writeback]: [Option<u64>; 4],
-    include_active: bool,
-) -> u64 {
+/// Both `active` and `inactive` file LRU lists are credited uniformly across
+/// host RAM, NUMA, and cgroups (including swapless hard cgroups): Linux's
+/// two-list LRU and MGLRU promote unmapped clean file cache (such as
+/// downloaded GGUF shards, build artifacts, and files read more than once) to
+/// `active_file`, where memcg reclaims it cleanly under pressure. Excluding
+/// `active_file` traps multi-GiB dead page cache in `memory.current` forever
+/// because usage stops below `memory.max` and reclaim never runs. Hot mapped
+/// executables, kernel slab/PTEs, and uncharged serving/driver RSS are instead
+/// protected by the single-owner OOM-safety reserve (`oom_floor`:
+/// `min(limit / 12, 4 GiB)` when swapless, `min(limit / 12, 2 GiB)` when
+/// swap-enabled) and OS watermarks.
+pub(super) fn clean_cache([active, inactive, dirty, writeback]: [Option<u64>; 4]) -> u64 {
     resolve(
         &[((), &|| {
-            let file_lru = if include_active {
-                active?.saturating_add(inactive?)
-            } else {
-                let _ = active?;
-                inactive?
-            };
-            Some(file_lru.saturating_sub(dirty?.saturating_add(writeback?)))
+            Some(
+                active?
+                    .saturating_add(inactive?)
+                    .saturating_sub(dirty?.saturating_add(writeback?)),
+            )
         })],
         (),
         || 0,

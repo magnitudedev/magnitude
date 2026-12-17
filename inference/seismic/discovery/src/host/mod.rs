@@ -324,9 +324,9 @@ pub struct Supply {
     /// `external_page_count`) above the larger of `vm.vm_page_xpmapped_min`
     /// and any temporary compression floor while the OS compresses others'
     /// memory;
-    /// Linux `Active(file) + Inactive(file) − Dirty − Writeback` on bare metal,
-    /// NUMA, and swap-enabled cgroups, and cold `inactive_file − file_dirty −
-    /// file_writeback` (excluding `active_file`) inside swapless hard cgroups;
+    /// Linux `Active(file) + Inactive(file) − Dirty − Writeback` uniformly
+    /// across bare metal, NUMA, and cgroups (protected by OS watermarks and
+    /// `oom_floor`);
     /// Windows reclaimable standby
     /// lists (`Normal Priority` + `Reserve`, keeping `Standby Cache Core`
     /// protected), bounded with free pages by available system commit.
