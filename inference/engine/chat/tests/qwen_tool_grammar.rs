@@ -8,7 +8,7 @@ use magnitude_chat::{
     SpecialTokens, TemplateBundle, TemplateSelection, TokenChatStream, TokenId, ToolChoice,
 };
 use magnitude_generation::Constraint;
-use magnitude_grammar::{CacheLimits, TokenTable, Vocabulary};
+use magnitude_grammar::{CacheLimits, Grammar, GrammarConstraint, TokenTable, Vocabulary};
 use serde_json::{json, Value};
 use std::{collections::BTreeSet, sync::Arc};
 use support::{byte_tokenizer, vocabulary};
@@ -585,6 +585,32 @@ impl BpeLikeTable {
         }
         out
     }
+
+    fn stop_token(&self) -> TokenId {
+        *self.stops.iter().next().unwrap()
+    }
+}
+
+fn decode_byte_tokens(tokens: &[TokenId]) -> String {
+    String::from_utf8(tokens.iter().map(|t| t.0 as u8).collect()).unwrap()
+}
+
+fn bind_bpe_constraint(
+    bpe_table: &Arc<BpeLikeTable>,
+    grammar: &Grammar,
+    prefix: &str,
+) -> GrammarConstraint {
+    let mut bpe_vocab = Vocabulary::new(
+        bpe_table.clone(),
+        bpe_table.len(),
+        CacheLimits {
+            entries: 0,
+            bytes: 0,
+        },
+    )
+    .unwrap();
+    let bpe_prefix = bpe_table.greedy_encode(prefix);
+    bpe_vocab.bind(grammar, &bpe_prefix).unwrap()
 }
 
 impl TokenTable for BpeLikeTable {
@@ -602,16 +628,16 @@ impl TokenTable for BpeLikeTable {
     }
 }
 
+/// reasoning=low + tool_choice=auto (both regular 4-tool and recursive OpenCode toolsets):
+/// After `</think>`, Python code with newlines, indentation, and `<` must NEVER fall back
+/// to full-trie walks on whitespace or normal code tokens, and whitespace<->code transitions
+/// must hit llguidance's bias_cache.
 #[test]
-fn qwen4_tool_grammar_slicer_and_cache_avoid_full_trie_walks() {
+fn qwen4_reasoning_low_auto_tools_avoid_full_trie_walks() {
     let byte_tok = byte_tokenizer("<|im_end|>");
     let bpe_table = BpeLikeTable::new();
     let bundle = qwen4();
 
-    // 1. reasoning=low + tool_choice=auto (both regular 4-tool and recursive OpenCode toolsets):
-    //    After `</think>`, Python code with newlines, indentation, and `<` must NEVER fall back
-    //    to full-trie walks on whitespace or normal code tokens, and whitespace<->code transitions
-    //    must hit llguidance's bias_cache.
     let python_after_think = "\n\ndef merge_sort(arr):\n    if len(arr) <= 1:\n        return arr\n    mid = len(arr) // 2\n    left = merge_sort(arr[:mid])\n    right = merge_sort(arr[mid:])\n    out = []\n    i = j = 0\n    while i < len(left) and j < len(right):\n        if left[i] <= right[j]:\n            out.append(left[i])\n            i += 1\n        else:\n            out.append(right[j])\n            j += 1\n    return out + left[i:] + right[j:]\n";
     let full_python_output = format!("Quick plan.\n</think>{python_after_think}");
 
@@ -637,25 +663,8 @@ fn qwen4_tool_grammar_slicer_and_cache_avoid_full_trie_walks() {
         assert_eq!(report.exhausted_questions, 0, "{label}: {report:?}");
 
         let plan = prepared.input().constraint.as_ref().unwrap();
-        let prefix_str = String::from_utf8(
-            plan.prefix
-                .iter()
-                .map(|t| t.0 as u8)
-                .collect::<Vec<_>>(),
-        )
-        .unwrap();
-
-        let mut bpe_vocab = Vocabulary::new(
-            bpe_table.clone(),
-            bpe_table.len(),
-            CacheLimits {
-                entries: 0,
-                bytes: 0,
-            },
-        )
-        .unwrap();
-        let bpe_prefix = bpe_table.greedy_encode(&prefix_str);
-        let mut state = bpe_vocab.bind(&plan.grammar, &bpe_prefix).unwrap();
+        let prefix_str = decode_byte_tokens(&plan.prefix);
+        let mut state = bind_bpe_constraint(&bpe_table, &plan.grammar, &prefix_str);
 
         // Walk through reasoning and closing tag, then inspect every single step after `</think>`.
         let think_toks = bpe_table.greedy_encode("Quick plan.\n</think>");
@@ -695,8 +704,10 @@ fn qwen4_tool_grammar_slicer_and_cache_avoid_full_trie_walks() {
             "{label}: expected high bias_cache hit rate across Python whitespace/code transitions, got {cache_hits}/{non_lt_steps}"
         );
         // Must accept stop token at end of Python response.
-        let stop = *bpe_table.stop_tokens().iter().next().unwrap();
-        assert!(state.advance(&[stop]).is_ok(), "{label}: rejected stop after Python");
+        assert!(
+            state.advance(&[bpe_table.stop_token()]).is_ok(),
+            "{label}: rejected stop after Python"
+        );
 
         // Verify parsed output splits reasoning & content cleanly.
         let (reasoning, content, calls) = parse_output(&prepared, &byte_tok, &full_python_output);
@@ -704,10 +715,17 @@ fn qwen4_tool_grammar_slicer_and_cache_avoid_full_trie_walks() {
         assert!(content.starts_with("def merge_sort(arr):"), "{content:?}");
         assert!(calls.is_empty());
     }
+}
 
-    // 2. reasoning=none + tool_choice=auto: pretty-printed JSON with frequent whitespace
-    //    tokens must NEVER fall back to full-trie walks and must hit bias_cache across all
-    //    whitespace transitions.
+/// reasoning=none + tool_choice=auto: pretty-printed JSON with frequent whitespace
+/// tokens must NEVER fall back to full-trie walks and must hit bias_cache across all
+/// whitespace transitions.
+#[test]
+fn qwen4_reasoning_none_auto_tools_hit_bias_cache_on_json() {
+    let byte_tok = byte_tokenizer("<|im_end|>");
+    let bpe_table = BpeLikeTable::new();
+    let bundle = qwen4();
+
     let pretty_json = "[\n  {\n    \"name\": \"Python\",\n    \"year\": 1991\n  },\n  {\n    \"name\": \"Rust\",\n    \"year\": 2015\n  }\n]";
     let mut json_req = ChatRequest::new(
         vec![json!({"role": "user", "content": "Output a JSON array."})],
@@ -722,30 +740,12 @@ fn qwen4_tool_grammar_slicer_and_cache_avoid_full_trie_walks() {
         PreparedChat::prepare(&bundle, &byte_tok, &json_req, &TemplateSelection::default())
             .unwrap();
     let json_plan = json_prepared.input().constraint.as_ref().unwrap();
-    let json_prefix_str = String::from_utf8(
-        json_plan
-            .prefix
-            .iter()
-            .map(|t| t.0 as u8)
-            .collect::<Vec<_>>(),
-    )
-    .unwrap();
+    let json_prefix_str = decode_byte_tokens(&json_plan.prefix);
     assert!(
         json_prefix_str.ends_with("<think></think>"),
         "expected closed empty think in prefix, got {json_prefix_str:?}"
     );
-    let mut bpe_vocab = Vocabulary::new(
-        bpe_table.clone(),
-        bpe_table.len(),
-        CacheLimits {
-            entries: 0,
-            bytes: 0,
-        },
-    )
-    .unwrap();
-    let mut json_state = bpe_vocab
-        .bind(&json_plan.grammar, &bpe_table.greedy_encode(&json_prefix_str))
-        .unwrap();
+    let mut json_state = bind_bpe_constraint(&bpe_table, &json_plan.grammar, &json_prefix_str);
     let json_toks = bpe_table.greedy_encode(pretty_json);
     let mut json_cache_hits = 0usize;
     for &tok in &json_toks {
@@ -767,11 +767,16 @@ fn qwen4_tool_grammar_slicer_and_cache_avoid_full_trie_walks() {
         json_toks.len(),
         "every token of pretty-printed JSON (no `<`) should hit bias_cache"
     );
-    let stop = *bpe_table.stop_tokens().iter().next().unwrap();
-    assert!(json_state.advance(&[stop]).is_ok());
+    assert!(json_state.advance(&[bpe_table.stop_token()]).is_ok());
+}
 
-    // 3. tool_choice=required (both reasoning=low and reasoning=none):
-    //    must reject free text before `<tool_call>`, accept valid calls, and parse them.
+/// tool_choice=required (both reasoning=low and reasoning=none):
+/// must reject free text before `<tool_call>`, accept valid calls, and parse them.
+#[test]
+fn qwen4_tool_choice_required_rejects_free_text_and_parses_calls() {
+    let byte_tok = byte_tokenizer("<|im_end|>");
+    let bundle = qwen4();
+
     for (reasoning, prefix_body, bad_body) in [
         (
             ReasoningIntent::Effort {
@@ -824,71 +829,62 @@ fn qwen4_tool_grammar_slicer_and_cache_avoid_full_trie_walks() {
             json!({"command": "ls -la"})
         );
     }
+}
 
-    // 4. Verify `<parameter=content>` XML string argument (`write_file`) accepts
-    //    multi-line Python code, parses cleanly, and hits bias_cache on non-newline tokens.
-    {
-        let mut req = ChatRequest::new(
-            vec![json!({"role": "user", "content": "Write merge_sort.py"})],
-            946684800,
-        );
-        req.tools = four_regular_tools();
-        req.tool_choice = ToolChoice::Auto;
-        req.reasoning = ReasoningIntent::Effort {
-            effort: "low".into(),
-        };
-        let prepared =
-            PreparedChat::prepare(&bundle, &byte_tok, &req, &TemplateSelection::default()).unwrap();
-        let plan = prepared.input().constraint.as_ref().unwrap();
-        let prefix_str = String::from_utf8(
-            plan.prefix.iter().map(|t| t.0 as u8).collect::<Vec<_>>(),
-        )
-        .unwrap();
-        let mut bpe_vocab = Vocabulary::new(
-            bpe_table.clone(),
-            bpe_table.len(),
-            CacheLimits {
-                entries: 0,
-                bytes: 0,
-            },
-        )
-        .unwrap();
-        let mut state = bpe_vocab
-            .bind(&plan.grammar, &bpe_table.greedy_encode(&prefix_str))
-            .unwrap();
-        let call_open = "Plan.</think><tool_call>\n<function=write_file>\n<parameter=path>\nmerge_sort.py\n</parameter>\n<parameter=content>\n";
-        let arg_code = "def merge_sort(arr):\n    if len(arr) <= 1:\n        return arr\n    mid = len(arr) // 2\n    return merge_sort(arr[:mid])";
-        let call_close = "\n</parameter>\n</function>\n</tool_call>";
-        state = state.advance(&bpe_table.greedy_encode(call_open)).unwrap();
-        let arg_toks = bpe_table.greedy_encode(arg_code);
-        let mut cached = 0usize;
-        for &tok in &arg_toks {
-            state = state.advance(&[tok]).unwrap();
-            let _ = Constraint::mask(&state).unwrap();
-            if state.last_step_stats().unwrap().trie_nodes_walked == 0 {
-                cached += 1;
-            }
+/// Verify `<parameter=content>` XML string argument (`write_file`) accepts
+/// multi-line Python code, parses cleanly, and hits bias_cache on non-newline tokens.
+#[test]
+fn qwen4_xml_string_parameter_hits_bias_cache_and_parses_multiline_code() {
+    let byte_tok = byte_tokenizer("<|im_end|>");
+    let bpe_table = BpeLikeTable::new();
+    let bundle = qwen4();
+
+    let mut req = ChatRequest::new(
+        vec![json!({"role": "user", "content": "Write merge_sort.py"})],
+        946684800,
+    );
+    req.tools = four_regular_tools();
+    req.tool_choice = ToolChoice::Auto;
+    req.reasoning = ReasoningIntent::Effort {
+        effort: "low".into(),
+    };
+    let prepared =
+        PreparedChat::prepare(&bundle, &byte_tok, &req, &TemplateSelection::default()).unwrap();
+    let plan = prepared.input().constraint.as_ref().unwrap();
+    let prefix_str = decode_byte_tokens(&plan.prefix);
+    let mut state = bind_bpe_constraint(&bpe_table, &plan.grammar, &prefix_str);
+
+    let call_open = "Plan.</think><tool_call>\n<function=write_file>\n<parameter=path>\nmerge_sort.py\n</parameter>\n<parameter=content>\n";
+    let arg_code = "def merge_sort(arr):\n    if len(arr) <= 1:\n        return arr\n    mid = len(arr) // 2\n    return merge_sort(arr[:mid])";
+    let call_close = "\n</parameter>\n</function>\n</tool_call>";
+    state = state.advance(&bpe_table.greedy_encode(call_open)).unwrap();
+    let arg_toks = bpe_table.greedy_encode(arg_code);
+    let mut cached = 0usize;
+    for &tok in &arg_toks {
+        state = state.advance(&[tok]).unwrap();
+        let _ = Constraint::mask(&state).unwrap();
+        if state.last_step_stats().unwrap().trie_nodes_walked == 0 {
+            cached += 1;
         }
-        assert!(
-            cached * 100 >= arg_toks.len() * 80,
-            "expected high bias_cache hit rate inside xml-arg-string, got {cached}/{}",
-            arg_toks.len()
-        );
-        state = state.advance(&bpe_table.greedy_encode(call_close)).unwrap();
-        let stop = *bpe_table.stop_tokens().iter().next().unwrap();
-        assert!(state.advance(&[stop]).is_ok());
-
-        let full_call = format!("{call_open}{arg_code}{call_close}");
-        let (reasoning, content, calls) = parse_output(&prepared, &byte_tok, &full_call);
-        assert_eq!(reasoning, "Plan.");
-        assert!(content.is_empty());
-        assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].0, "write_file");
-        assert_eq!(
-            serde_json::from_str::<Value>(&calls[0].1).unwrap(),
-            json!({"path": "merge_sort.py", "content": arg_code})
-        );
     }
+    assert!(
+        cached * 100 >= arg_toks.len() * 80,
+        "expected high bias_cache hit rate inside xml-arg-string, got {cached}/{}",
+        arg_toks.len()
+    );
+    state = state.advance(&bpe_table.greedy_encode(call_close)).unwrap();
+    assert!(state.advance(&[bpe_table.stop_token()]).is_ok());
+
+    let full_call = format!("{call_open}{arg_code}{call_close}");
+    let (reasoning, content, calls) = parse_output(&prepared, &byte_tok, &full_call);
+    assert_eq!(reasoning, "Plan.");
+    assert!(content.is_empty());
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].0, "write_file");
+    assert_eq!(
+        serde_json::from_str::<Value>(&calls[0].1).unwrap(),
+        json!({"path": "merge_sort.py", "content": arg_code})
+    );
 }
 
 fn parse_output(
