@@ -226,6 +226,67 @@ impl ExecutionFit {
     pub fn residency(&self) -> Residency {
         Residency::of_bank(self.bank.as_ref())
     }
+
+    /// Per-layer `(vram, host)` expert-bank holdings for pricing decode speed
+    /// at `(depth_tokens, sequences)`, sharing a single source of truth with
+    /// [`Self::placement`]:
+    ///
+    /// - Elastic banks verified to run whole-resident at short contexts
+    ///   (`runs_resident_at_short_context()`) report 100% device placement and
+    ///   project depth-dependent slots via
+    ///   [`PreparedExecutionAssessment::projected_held_slots_at_depth`].
+    /// - Partial-offload streamed banks (`!runs_resident_at_short_context()`)
+    ///   report [`Self::placement`] and [`ExpertShares`] at `fit.bank`'s
+    ///   served-context slots (`bank.slots`), so decode speed is priced at
+    ///   those same placed slots rather than fabricating higher VRAM residency
+    ///   from a shallower comparison depth. When `sequences > 1`, multi-sequence
+    ///   feasibility is still verified at `(depth_tokens, sequences)` via
+    ///   [`PreparedExecutionAssessment::settled_bank_at_depth`] and capped to
+    ///   `(bank.slots, bank.host_slots)`.
+    ///
+    /// Returns `Ok(None)` when this fit has no streamed bank or when the
+    /// requested `(depth_tokens, sequences)` workload is infeasible even at the
+    /// bank floor.
+    pub fn performance_held_slots_at_depth(
+        &self,
+        execution: &PreparedExecutionAssessment,
+        depth_tokens: u64,
+        sequences: u32,
+        pricing: crate::platform::GraphPricing,
+        topology: &DeviceTopology,
+        status: &Status,
+    ) -> Result<Option<HeldSlots>, AssessmentError> {
+        let Some(bank) = self.streamed_bank() else {
+            return Ok(None);
+        };
+        if self.runs_resident_at_short_context() {
+            return execution.projected_held_slots_at_depth(
+                bank,
+                depth_tokens,
+                sequences,
+                pricing,
+                topology,
+                status,
+            );
+        }
+        if sequences <= 1 {
+            return Ok(Some(bank.held_slots_runtime(bank.slots, bank.host_slots)));
+        }
+        let Some(settled) = execution.settled_bank_at_depth(
+            bank,
+            depth_tokens,
+            sequences,
+            pricing,
+            topology,
+            status,
+        )? else {
+            return Ok(None);
+        };
+        Ok(Some(bank.held_slots_runtime(
+            settled.slots.min(bank.slots),
+            settled.host_slots.min(bank.host_slots),
+        )))
+    }
 }
 
 /// How a fitting plan holds its routed experts.
@@ -3800,6 +3861,241 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(held_4k.host, 0, "unified memory HeldSlots must have zero host tier");
         assert!(held_4k.slots > bank.slots as usize);
+    }
+
+    /// Issue #413 (Bug #3): For a partial-offload streamed MoE
+    /// (`!runs_resident_at_short_context()`), `fit.placement` and `ExpertShares`
+    /// report `fit.bank.slots` at the configured served context. Pricing decode
+    /// speed at a 50K comparison depth must share that same `fit.bank` source of
+    /// truth rather than re-settling to ~200+ VRAM slots from 50K state — so a
+    /// squeezed 1M-context fit is strictly slower than a 128K-context fit and
+    /// agrees with its placement bar, while infeasible multi-sequence workloads
+    /// still return `None`.
+    #[test]
+    fn partial_offload_performance_held_slots_match_fitted_placement_across_contexts() {
+        use crate::planning::fixtures::RoutedShape;
+        use crate::platform::GraphPricing;
+        const GIB: u64 = 1 << 30;
+        const GRAPHS: seismic::GraphCost = seismic::GraphCost::Pooled {
+            graph: 92_663,
+            launch: 8_102,
+            granule: 2 << 20,
+        };
+        // 16 GiB discrete CUDA GPU with 64 GiB host RAM (RTX 4080 SUPER class).
+        let topology = seismic::fixtures::topology(&seismic::fixtures::rtx3090_granting(
+            seismic::BackendName::Cuda,
+            16 * GIB,
+        ));
+        let info = topology
+            .executors()
+            .iter()
+            .find(|executor| executor.backend() == seismic::BackendName::Cuda)
+            .unwrap()
+            .clone();
+        let status = Status {
+            sample: seismic::Sample {
+                taken: std::time::SystemTime::now(),
+                host: crate::memory::ledger::tests::host_sample(u64::MAX, 64 * GIB),
+                volumes: Vec::new(),
+                executors: topology.executors().iter().map(|executor| executor.id()).collect(),
+                grants: Vec::new(),
+                memory_limits: seismic::MemoryLimits::default(),
+            },
+            runtime: Default::default(),
+        };
+        let release = ReleaseRate::of_machine(None);
+        let device =
+            crate::platform::selected(&topology, &status, &release, info, GraphPricing::Measured(GRAPHS));
+
+        // Partial-offload MoE mirroring Qwen4 35B A3B on 16 GiB VRAM:
+        // 10 attention layers (10 GiB KV at 1M, 1.25 GiB at 128K), 256 experts,
+        // and >16 GiB total weights (`!short_context_resident`), so 1M squeezes
+        // the bank far below 128K's bank slots.
+        let shape = RoutedShape {
+            layers: 10,
+            experts: 256,
+            selected: 8,
+            hidden: 2048,
+            intermediate: 2048,
+        };
+        let prepared = prepare_routed_moe(&device, shape, 1_048_576);
+
+        let ExecutionAssessment::Fits(fit_1m) = assess_execution_fit_at_context(
+            1_048_576,
+            &prepared,
+            device.graph_cost,
+            &topology,
+            &status,
+            None,
+        )
+        .unwrap()
+        else {
+            panic!("partial-offload MoE fixture must fit 16 GiB at 1M via streamed bank");
+        };
+        let ExecutionAssessment::Fits(fit_128k) = assess_execution_fit_at_context(
+            131_072,
+            &prepared,
+            device.graph_cost,
+            &topology,
+            &status,
+            None,
+        )
+        .unwrap()
+        else {
+            panic!("partial-offload MoE fixture must fit 16 GiB at 128K via streamed bank");
+        };
+
+        assert!(
+            !fit_1m.runs_resident_at_short_context(),
+            "partial-offload MoE (>16 GiB weights) must not be short_context_resident at 1M"
+        );
+        assert!(
+            !fit_128k.runs_resident_at_short_context(),
+            "partial-offload MoE (>16 GiB weights) must not be short_context_resident at 128K"
+        );
+        let bank_1m = fit_1m.streamed_bank().expect("1M must stream");
+        let bank_128k = fit_128k.streamed_bank().expect("128K must stream");
+        assert!(
+            bank_1m.slots < bank_128k.slots,
+            "1M KV must squeeze VRAM slots ({}) strictly below 128K ({})",
+            bank_1m.slots,
+            bank_128k.slots
+        );
+        assert!(
+            fit_1m.placement.device_bytes < fit_128k.placement.device_bytes,
+            "1M GPU placement ({}) must be strictly smaller than 128K ({})",
+            fit_1m.placement.device_bytes,
+            fit_128k.placement.device_bytes
+        );
+
+        // At 50K comparison depth, performance_held_slots_at_depth matches the
+        // fitted placement bank rather than re-settling to 50K elastic slots.
+        let held_1m_at_50k = fit_1m
+            .performance_held_slots_at_depth(&prepared, 50_000, 1, device.graph_cost, &topology, &status)
+            .unwrap()
+            .expect("1-sequence 50K depth must be feasible");
+        let held_128k_at_50k = fit_128k
+            .performance_held_slots_at_depth(&prepared, 50_000, 1, device.graph_cost, &topology, &status)
+            .unwrap()
+            .expect("1-sequence 50K depth must be feasible");
+        assert_eq!(
+            held_1m_at_50k,
+            bank_1m.held_slots_runtime(bank_1m.slots, bank_1m.host_slots),
+            "1M partial-offload speed holdings at 50K must match 1M placement bank"
+        );
+        assert_eq!(
+            held_128k_at_50k,
+            bank_128k.held_slots_runtime(bank_128k.slots, bank_128k.host_slots),
+            "128K partial-offload speed holdings at 50K must match 128K placement bank"
+        );
+        assert!(held_1m_at_50k.slots < held_128k_at_50k.slots);
+
+        // Price both at 50K comparison depth: 1M must be strictly slower than 128K.
+        let costs = crate::assessment::synthetic::costs();
+        let figures = crate::assessment::synthetic::streamed_figures();
+        let crate::assessment::Priced::Measured(layers_1m) =
+            crate::assessment::streamed_layers(bank_1m, &costs, &figures)
+        else {
+            panic!("synthetic figures must produce measured streamed layers");
+        };
+        let crate::assessment::Priced::Measured(layers_128k) =
+            crate::assessment::streamed_layers(bank_128k, &costs, &figures)
+        else {
+            panic!("synthetic figures must produce measured streamed layers");
+        };
+        let priced_figures = costs.figures(&prepared.all_censuses());
+        let step_pricing = Pricing {
+            figures: &priced_figures,
+            lookahead: lookahead(prepared.draft()),
+        };
+        let compute_50k = prepared
+            .target_census()
+            .each(|census| magnitude_cost_model::step_seconds(census, &step_pricing, 1, 50_000))
+            .unwrap();
+        let tps_1m = 1.0
+            / layers_1m
+                .step_seconds(None, figures.read, &held_1m_at_50k, 1.0, compute_50k)
+                .total_seconds;
+        let tps_128k = 1.0
+            / layers_128k
+                .step_seconds(None, figures.read, &held_128k_at_50k, 1.0, compute_50k)
+                .total_seconds;
+        assert!(
+            tps_1m < tps_128k,
+            "squeezed 1M fit ({tps_1m:.2} tok/s at {} slots) must be strictly slower than 128K ({tps_128k:.2} tok/s at {} slots)",
+            bank_1m.slots,
+            bank_128k.slots
+        );
+
+        // Multi-sequence checks: feasible concurrency never exceeds bank.slots,
+        // and infeasible 8x 1M still propagates None without fabricating capacity.
+        if let Some(seq2) = fit_1m
+            .performance_held_slots_at_depth(&prepared, 50_000, 2, device.graph_cost, &topology, &status)
+            .unwrap()
+        {
+            assert!(
+                seq2.slots <= bank_1m.slots as usize,
+                "multi-sequence holdings ({}) must never exceed fitted bank slots ({})",
+                seq2.slots,
+                bank_1m.slots
+            );
+        }
+        assert!(
+            fit_1m
+                .performance_held_slots_at_depth(&prepared, 1_048_576, 8, device.graph_cost, &topology, &status)
+                .unwrap()
+                .is_none(),
+            "infeasible 8x 1M workload must propagate None"
+        );
+    }
+
+    /// Elastic banks verified to run whole-resident at short contexts
+    /// (`runs_resident_at_short_context()`) report 100% GPU placement and keep
+    /// depth-aware slot projection so 50K comparison speed stays consistent
+    /// with their 100% GPU placement (preserving Explore speed sorting #485).
+    #[test]
+    fn short_context_resident_performance_held_slots_preserve_depth_projection() {
+        use crate::planning::fixtures::RoutedShape;
+        let (topology, status, device) = rtx3090_cuda(64 << 30);
+        let shape = RoutedShape {
+            layers: 32,
+            experts: 64,
+            selected: 8,
+            hidden: 2048,
+            intermediate: 1024,
+        };
+        let prepared = prepare_routed_moe(&device, shape, 524_288);
+
+        let ExecutionAssessment::Fits(fit) = assess_execution_fit_at_context(
+            524_288,
+            &prepared,
+            device.graph_cost,
+            &topology,
+            &status,
+            None,
+        )
+        .unwrap()
+        else {
+            panic!("routed MoE fixture must fit RTX 3090 at 512K");
+        };
+        let bank = fit.streamed_bank().expect("512K KV forces streamed bank");
+        assert!(
+            fit.runs_resident_at_short_context(),
+            "small MoE on 24 GiB RTX 3090 must be short_context_resident"
+        );
+        assert_eq!(fit.placement.host_bytes, 0);
+        assert_eq!(fit.placement.disk_bytes, 0);
+
+        let held_50k = fit
+            .performance_held_slots_at_depth(&prepared, 50_000, 1, device.graph_cost, &topology, &status)
+            .unwrap()
+            .expect("50K depth must be feasible");
+        assert!(
+            held_50k.slots > bank.slots as usize,
+            "short_context_resident fit must project more slots at 50K ({}) than full-context 512K ({})",
+            held_50k.slots,
+            bank.slots
+        );
     }
 
     fn strix_halo_vulkan(host: u64) -> (DeviceTopology, Status, crate::platform::SelectedDevice) {

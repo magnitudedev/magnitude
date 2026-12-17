@@ -1239,8 +1239,8 @@ fn finish_tiers(
                     bank,
                     &request,
                     |depth| {
-                        let Some(projected) = execution.projected_held_slots_at_depth(
-                            bank,
+                        let Some(held) = fit.performance_held_slots_at_depth(
+                            execution,
                             u64::from(depth),
                             request.sequences,
                             pricing,
@@ -1249,7 +1249,7 @@ fn finish_tiers(
                         )? else {
                             return Ok(None);
                         };
-                        Ok(Some([projected, floor_held.clone()]))
+                        Ok(Some([held, floor_held.clone()]))
                     },
                     priced_bank,
                 )?;
