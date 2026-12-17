@@ -1,5 +1,8 @@
 import { Effect, Option } from "effect"
+import { homedir } from "node:os"
+import { join } from "node:path"
 import type { HarnessConnectionSpec } from "../contract"
+import { isExecutableFile } from "../executable"
 import type { HarnessConnectionPaths } from "../paths"
 import {
   LOCAL_TOKEN,
@@ -14,9 +17,69 @@ import {
   updateJsonc,
   valueAt,
   writeIfChanged,
+  type FallbackInstallation,
 } from "../shared"
 import { modelMaxTokens } from "../model-fields"
 import { enabledReasoningEfforts, supportsReasoningEffort } from "../reasoning"
+
+const CLINE_DESKTOP_PRODUCTS = ["Cline", "Cline Beta", "Cline Nightly"] as const
+
+/**
+ * Well-known Cline Desktop (Tauri v2) install locations when `cline` is not on `PATH` (#668).
+ * Bundled `cline-cli` sidecars are checked before GUI binaries so version probing stays safe
+ * and GUI desktop executables are never spawned with `--version`.
+ */
+export const findClineDesktopInstallation = (options?: {
+  readonly platform?: NodeJS.Platform
+  readonly environment?: Readonly<Record<string, string | undefined>>
+  readonly home?: string
+}): FallbackInstallation | undefined => {
+  const platform = options?.platform ?? process.platform
+  const environment = options?.environment ?? process.env
+  const home = options?.home ?? homedir()
+  const candidates: Array<FallbackInstallation> = []
+  if (platform === "win32") {
+    const localAppData = environment.LOCALAPPDATA?.trim() || join(home, "AppData", "Local")
+    const programFiles = environment.ProgramFiles?.trim()
+    const installRoots = CLINE_DESKTOP_PRODUCTS.flatMap((product) => [
+      join(localAppData, product),
+      join(localAppData, "Programs", product),
+      ...(programFiles ? [join(programFiles, product)] : []),
+    ])
+    for (const root of installRoots) {
+      candidates.push({ executable: join(root, "cline-cli.exe"), probeVersion: true })
+    }
+    for (const root of installRoots) {
+      candidates.push(
+        { executable: join(root, "Cline.exe"), probeVersion: false },
+        { executable: join(root, "cline-app.exe"), probeVersion: false },
+      )
+    }
+  } else if (platform === "darwin") {
+    const appRoots = CLINE_DESKTOP_PRODUCTS.flatMap((product) => [
+      `/Applications/${product}.app/Contents/MacOS`,
+      join(home, "Applications", `${product}.app`, "Contents", "MacOS"),
+    ])
+    for (const root of appRoots) {
+      candidates.push({ executable: join(root, "cline-cli"), probeVersion: true })
+    }
+    for (const root of appRoots) {
+      candidates.push(
+        { executable: join(root, "cline-app"), probeVersion: false },
+        { executable: join(root, "Cline"), probeVersion: false },
+      )
+    }
+  } else if (platform === "linux") {
+    candidates.push(
+      { executable: "/usr/bin/cline-cli", probeVersion: true },
+      { executable: "/opt/Cline/cline-cli", probeVersion: true },
+      { executable: "/usr/bin/cline-app", probeVersion: false },
+      { executable: "/opt/Cline/cline-app", probeVersion: false },
+      { executable: "/opt/Cline/Cline", probeVersion: false },
+    )
+  }
+  return candidates.find((candidate) => isExecutableFile(candidate.executable, platform))
+}
 
 const CLINE_EFFORTS = new Set(["minimal", "low", "medium", "high", "xhigh", "max"])
 
@@ -68,6 +131,7 @@ export const makeClineConnector = (paths: HarnessConnectionPaths, baseUrl = OPEN
   id: "cline",
   name: "Cline",
   executable: "cline",
+  fallbackInstallation: () => findClineDesktopInstallation(),
   skillInstallationTarget: "cline-user",
   configurationFiles: [paths.clineProviders, paths.clineModels],
   selectedModel: readOr(paths.clineProviders, "{}\n").pipe(Effect.map((source) =>

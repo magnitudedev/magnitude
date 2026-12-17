@@ -118,4 +118,93 @@ describe("findOpenCodeDesktopInstallation", () => {
       probeVersion: true,
     })
   })
+
+  it("detects OpenCode Windows Rune v2 installs under ai.opencode.desktop with opencode-desktop.exe", () => {
+    const home = mkdtempSync(join(tmpdir(), "magnitude-opencode-win-rune-"))
+    const localAppData = join(home, "AppData", "Local")
+    const runeGui = join(localAppData, "ai.opencode.desktop", "opencode-desktop.exe")
+    touch(runeGui)
+
+    expect(
+      findOpenCodeDesktopInstallation({ platform: "win32", environment: { LOCALAPPDATA: localAppData }, home }),
+    ).toEqual({ executable: runeGui, probeVersion: false })
+
+    const programsRuneGui = join(localAppData, "Programs", "ai.opencode.desktop", "opencode-desktop.exe")
+    touch(programsRuneGui)
+
+    expect(
+      findOpenCodeDesktopInstallation({ platform: "win32", environment: { LOCALAPPDATA: localAppData }, home }),
+    ).toEqual({ executable: programsRuneGui, probeVersion: false })
+  })
+
+  it("detects OpenCode Windows Electron installs under Programs\\@opencodedesktop and resources\\opencode-cli.exe", () => {
+    const home = mkdtempSync(join(tmpdir(), "magnitude-opencode-win-electron-"))
+    const localAppData = join(home, "AppData", "Local")
+    const electronGui = join(localAppData, "Programs", "@opencodedesktop", "OpenCode.exe")
+    touch(electronGui)
+
+    expect(
+      findOpenCodeDesktopInstallation({ platform: "win32", environment: { LOCALAPPDATA: localAppData }, home }),
+    ).toEqual({ executable: electronGui, probeVersion: false })
+
+    const resourcesCli = join(localAppData, "Programs", "@opencodedesktop", "resources", "opencode-cli.exe")
+    touch(resourcesCli)
+
+    expect(
+      findOpenCodeDesktopInstallation({ platform: "win32", environment: { LOCALAPPDATA: localAppData }, home }),
+    ).toEqual({ executable: resourcesCli, probeVersion: true })
+  })
+
+  it("detects OpenCode Windows Dev and Rune Beta variants", () => {
+    const home = mkdtempSync(join(tmpdir(), "magnitude-opencode-win-variants-"))
+    const localAppData = join(home, "AppData", "Local")
+    const betaGui = join(localAppData, "OpenCode (Rune) Beta", "opencode-desktop.exe")
+    touch(betaGui)
+
+    expect(
+      findOpenCodeDesktopInstallation({ platform: "win32", environment: { LOCALAPPDATA: localAppData }, home }),
+    ).toEqual({ executable: betaGui, probeVersion: false })
+
+    const devGui = join(localAppData, "Programs", "OpenCode Dev", "OpenCode Dev.exe")
+    touch(devGui)
+
+    expect(
+      findOpenCodeDesktopInstallation({ platform: "win32", environment: { LOCALAPPDATA: localAppData }, home }),
+    ).toEqual({ executable: devGui, probeVersion: false })
+  })
+
+  it("detects OpenCode macOS Dev/Rune bundles and Contents/Resources/opencode-cli sidecar", () => {
+    const home = mkdtempSync(join(tmpdir(), "magnitude-opencode-mac-variants-"))
+    restrictTo(home)
+    const devGui = join(home, "Applications", "OpenCode Dev.app", "Contents", "MacOS", "OpenCode Dev")
+    touch(devGui, true)
+
+    expect(
+      findOpenCodeDesktopInstallation({ platform: "darwin", environment: {}, home }),
+    ).toEqual({ executable: devGui, probeVersion: false })
+
+    const resourcesCli = join(home, "Applications", "OpenCode Dev.app", "Contents", "Resources", "opencode-cli")
+    touch(resourcesCli, true)
+
+    expect(
+      findOpenCodeDesktopInstallation({ platform: "darwin", environment: {}, home }),
+    ).toEqual({ executable: resourcesCli, probeVersion: true })
+  })
+
+  it("detects OpenCode Linux /usr/share sidecars and Rune/Dev GUI binaries", () => {
+    const home = mkdtempSync(join(tmpdir(), "magnitude-opencode-linux-share-"))
+    const present = new Set<string>(["/usr/bin/opencode-rune"])
+    vi.spyOn(executable, "isExecutableFile").mockImplementation((path) => present.has(path))
+
+    expect(findOpenCodeDesktopInstallation({ platform: "linux", environment: {}, home })).toEqual({
+      executable: "/usr/bin/opencode-rune",
+      probeVersion: false,
+    })
+
+    present.add("/usr/share/opencode/opencode-cli")
+    expect(findOpenCodeDesktopInstallation({ platform: "linux", environment: {}, home })).toEqual({
+      executable: "/usr/share/opencode/opencode-cli",
+      probeVersion: true,
+    })
+  })
 })
