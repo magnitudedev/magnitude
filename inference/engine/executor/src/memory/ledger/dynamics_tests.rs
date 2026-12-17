@@ -1720,3 +1720,159 @@ fn issue_614_macos_unwired_residency_reconciles_cold_compression_and_wired_grant
 
     ledger.change(|_| own_entry.freed(&own_entry.change(), 23 * GB, seismic::memory::Wiring::Wired));
 }
+
+/// Regression for Issue #614 leftover macOS ERROR log spam on 48 GiB unified
+/// RAM (M5 Max, Qwen4-35B-A3B Q8, ~36.7 GiB resident experts):
+/// 1. When `ceiling.wired >= wired_own` (`unwired == 0`, `pageable_resident == 0`
+///    — the normal steady state on Apple Silicon Metal with WindowServer/desktop
+///    IOGPU usage), `cold_reclaimable` from 1 s cached `host_statistics64`
+///    (skewing against live `vm.page_free_count` / `vm.page_pageable_external_count`
+///    clean cache) or from masked unwired pages in `inactive_count` must still
+///    be bounded by physical RAM conservation (`immediate_used - (resident + stored)`),
+///    never pushing `used < resident` or firing `accounting_violations`.
+/// 2. When macOS lets part of our advisory `MTLResidencySet` lapse and XNU
+///    compresses those `MAP_ANON` pages (`task_vm_info.compressed > 0`,
+///    `exact = true`) while other apps' IOGPU memory masks the lapse
+///    (`ceiling.wired >= wired_own`, so `unwired == 0` and `pageable == 0`),
+///    exact per-process `own_reclaimed.bytes` must be credited to `nonresident`
+///    instead of clamped to `0`, keeping `resident`, `others`, `supply`, and
+///    `magnitude hardware` reconciliation exact with zero `accounting_violations`.
+/// 3. Genuine accounting errors (`resident > immediate_used` with zero
+///    uncredited compression) still increment `accounting_violations`.
+#[test]
+fn issue_614_macos_48gb_masked_lapse_and_cold_skew_never_spam_accounting_violations() {
+    let total = 48 * GB;
+    let wired_limit = 37 * GB;
+    let reclaim_band = 512 * MB;
+    let ledger_held = 36 * GB + 716 * MB; // ~36.7 GiB resident model + experts
+
+    let scope = super::Ledgers::new();
+    let ledger = scope.ledger(seismic::StoreIdentity::HostRam, Arc::new(super::LoadShape { stores: Vec::new() }));
+
+    let host_sample = |at: Instant,
+                       free: u64,
+                       clean_cache: u64,
+                       cold_reclaimable: u64,
+                       iogpu_wired: u64,
+                       own_compressed: u64| seismic::HostSample {
+        at,
+        page_bytes: 16 * 1024,
+        total,
+        supply: seismic::Supply {
+            free_beyond_target: free as i64,
+            clean_cache,
+            cold_reclaimable,
+        },
+        reclaim_band,
+        counted: seismic::Counted { at, lag: Duration::from_secs(1) },
+        cold: seismic::ColdPages { machine: cold_reclaimable.saturating_mul(2), own: None },
+        evicted_anon: 0,
+        swap_used: 0,
+        own_reclaimed: Some(seismic::OwnReclaimed {
+            bytes: own_compressed,
+            stored: own_compressed / 4,
+            exact: true,
+        }),
+        wired: Some(seismic::WiredFigures {
+            limit: seismic::WiredLimit::Set(wired_limit),
+            wire_count: iogpu_wired,
+            at,
+        }),
+        harm: Some(seismic::Harm { machine: 0, own: 0 }),
+        pressure: Some(seismic::PressureLevel::Normal),
+        psi_stall_us: None,
+        lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
+        user_reserve: 0,
+        user_cap: None,
+    };
+
+    let own_entry = seismic::memory::Store::own(&ledger);
+    ledger
+        .change(|_| own_entry.take(&own_entry.change(), ledger_held, seismic::memory::Wiring::Wired))
+        .expect("own entry admits 36.7 GiB wired Metal residency");
+
+    // Case 1: Fully wired (`unwired == 0`, `pageable_resident == 0`,
+    // `iogpu_wired = 38.7 GiB >= 36.7 GiB`), live `free + clean_cache = 9 GiB`
+    // (`immediate_used = 39 GiB`, leaving 2.3 GiB outside our 36.7 GiB resident),
+    // while 1 s cached `host_statistics64` reports `cold_reclaimable = 4 GiB`
+    // (exceeding `immediate_used - resident = 2.3 GiB` by 1.7 GiB!).
+    let t1 = Instant::now();
+    let s1 = host_sample(t1, 3 * GB, 6 * GB, 4 * GB, ledger_held + 2 * GB, 0);
+    let est1 = ledger.read(
+        ledger.sampled(t1),
+        crate::memory::supply::Reading::unified(&s1, wired_limit),
+    );
+    assert_eq!(est1.unwired_shortfall(), 0);
+    assert_eq!(est1.accounting_violations(), 0, "stale cold_reclaimable with pageable_resident == 0 must not trip accounting_violations");
+    assert_eq!(est1.unobserved_resident(), 0);
+    assert_eq!(est1.others(), 0);
+    let hw_free1 = est1.reconcile_host_physical_free(&s1, total);
+    assert!(
+        total - hw_free1 >= ledger_held,
+        "reconciled hardware used ({}) must be >= resident ({ledger_held}) when pageable_resident == 0",
+        total - hw_free1
+    );
+
+    // Case 2: Masked partial residency lapse + XNU compression while
+    // `iogpu_wired >= wired_own` (`unwired == 0`): 3 GiB of our Metal buffers
+    // lapsed and XNU compressed 2.5 GiB of them into 640 MiB (`stored`), while
+    // WindowServer/desktop apps hold 3.5 GiB in IOGPU (`iogpu_wired = 37.2 GiB
+    // >= 36.7 GiB`). Live `free + clean_cache` rises to 12 GiB so
+    // `immediate_used = 36 GiB < ledger_held (36.7 GiB)`! Plus 3 GiB raw cold.
+    let compressed = 2 * GB + 512 * MB;
+    let stored = compressed / 4;
+    let expected_resident = ledger_held - compressed;
+    let t2 = t1 + Duration::from_secs(2);
+    let s2 = host_sample(t2, 6 * GB, 6 * GB, 3 * GB, ledger_held + 512 * MB, compressed);
+    let est2 = ledger.read(
+        ledger.sampled(t2),
+        crate::memory::supply::Reading::unified(&s2, wired_limit),
+    );
+    assert_eq!(est2.unwired_shortfall(), 0);
+    assert_eq!(
+        est2.nonresident(),
+        compressed,
+        "exact task_vm_info.compressed must be credited even when others_iogpu masks unwired == 0"
+    );
+    assert_eq!(est2.accounting_violations(), 0);
+    assert_eq!(est2.unobserved_resident(), 0);
+    assert_eq!(est2.others(), 0);
+    let hw_free2 = est2.reconcile_host_physical_free(&s2, total);
+    assert!(
+        total - hw_free2 >= expected_resident + stored,
+        "reconciled hardware used ({}) must preserve own resident + compressed store ({})",
+        total - hw_free2,
+        expected_resident + stored
+    );
+
+    // Case 3: Same masked compression with 2 GiB of genuine `others` in RAM
+    // (`immediate_used = expected_resident + stored + 2 GiB`, `cold = 0`):
+    // `others` stays exact at 2 GiB and `accounting_violations` remains 0.
+    let others_real = 2 * GB;
+    let immediate_free3 = total - (expected_resident + stored + others_real);
+    let t3 = t1 + Duration::from_secs(4);
+    let s3 = host_sample(t3, immediate_free3, 0, 0, ledger_held + 512 * MB, compressed);
+    let est3 = ledger.read(
+        ledger.sampled(t3),
+        crate::memory::supply::Reading::unified(&s3, wired_limit),
+    );
+    assert_eq!(est3.nonresident(), compressed);
+    assert_eq!(est3.others(), others_real);
+    assert_eq!(est3.accounting_violations(), 0);
+    assert_eq!(est3.unobserved_resident(), 0);
+
+    // Case 4: Genuine accounting violation — zero compression (`own_compressed = 0`),
+    // `free = 13 GiB` (`immediate_used = 35 GiB < ledger_held = 36.7 GiB`),
+    // `cold = 2 GiB`. Conservation caps `reconciled_cold` to 0 so the genuine
+    // 1.7 GiB discrepancy still trips `accounting_violations`.
+    let t4 = t1 + Duration::from_secs(6);
+    let s4 = host_sample(t4, 13 * GB, 0, 2 * GB, ledger_held + 2 * GB, 0);
+    let est4 = ledger.read(
+        ledger.sampled(t4),
+        crate::memory::supply::Reading::unified(&s4, wired_limit),
+    );
+    assert_eq!(est4.unobserved_resident(), ledger_held - 35 * GB);
+    assert_eq!(est4.accounting_violations(), 1);
+
+    ledger.change(|_| own_entry.freed(&own_entry.change(), ledger_held, seismic::memory::Wiring::Wired));
+}

@@ -1385,7 +1385,8 @@ impl Estimate {
     }
 
     /// Reconcile `host.supply.cold_reclaimable` against this ledger's own
-    /// resident/unwired pages via the single-owner conservation law
+    /// resident/unwired pages and compressed-store occupancy via the
+    /// single-owner conservation laws [`reconcile_own_residency`] and
     /// [`reconcile_unobserved_cold_supply`], shared across live wired headroom
     /// and `magnitude hardware` physical free reporting (#614).
     fn reconciled_cold_supply(&self, host: &seismic::HostSample, total_bytes: u64, immediate_free: i128) -> u64 {
@@ -1397,11 +1398,13 @@ impl Estimate {
             Some(wired) => self.wired.saturating_sub(wired.wire_count),
             None => 0,
         };
-        let actually_wired = self.wired.saturating_sub(unwired);
-        let pageable = self.allocated.saturating_sub(actually_wired);
-        let nonresident = host.own_reclaimed.map_or(0, |own| own.bytes.min(pageable));
-        let resident = self.allocated.saturating_sub(nonresident);
-        let pageable_resident = pageable.saturating_sub(nonresident);
+        let own = reconcile_own_residency(
+            self.allocated,
+            self.wired,
+            unwired,
+            host.wired.is_some(),
+            host.own_reclaimed,
+        );
         let own_idle = self.cache_of[CacheKind::Prefix.index()]
             .saturating_add(self.cache_of[CacheKind::Drafter.index()])
             .saturating_add(self.cache_of[CacheKind::Vision.index()])
@@ -1409,18 +1412,19 @@ impl Estimate {
         reconcile_unobserved_cold_supply(
             host.supply.cold_reclaimable,
             immediate_used,
-            resident,
-            pageable_resident,
+            own.resident,
+            own.stored,
+            own.pageable_resident,
             own_idle,
         )
     }
 
     /// Physical free bytes of host RAM from a fresh `host` sample reconciled
     /// against this ledger's resident memory via the same conservation law as
-    /// `State::cold_supply`: when this process holds unwired/pageable resident
-    /// pages (`pageable_resident > 0`) and the OS cannot isolate our own cold
-    /// pages (`host.cold.own.is_none()`), our own inactive pages are never
-    /// counted as free RAM in `magnitude hardware` (#614).
+    /// `State::cold_supply`: when the OS cannot isolate our own cold pages
+    /// (`host.cold.own.is_none()`), our own resident pages, compressed store,
+    /// and stale inactive snapshots are never counted as free RAM in
+    /// `magnitude hardware` (#614).
     pub fn reconcile_host_physical_free(&self, host: &seismic::HostSample, os_capacity: u64) -> u64 {
         let os_total = host.total.saturating_add(host.user_reserve).min(os_capacity);
         let immediate_free = i128::from(host.supply.free_beyond_target)
@@ -1738,18 +1742,19 @@ impl State {
         let figures = reading.supply();
         // None of the process's pages is supply (its cold pages are left
         // out of it below), but those the OS compressed or swapped out are
-        // in no figure of what the store uses either. The OS reports those
-        // where it can ([`Reading::own_reclaimed`]), counting anonymous
-        // memory the ledger does not hold beside the process's pageable
-        // bytes, so they are bounded by those; actually-wired bytes are never
-        // reclaimed, while any `unwired` shortfall (`wired_own - ceiling.wired`)
-        // IS physically pageable and compressible in the OS (#614).
-        let actually_wired = visible.wired.saturating_sub(unwired);
-        let pageable = visible.allocated.saturating_sub(actually_wired);
+        // in no figure of what the store uses either ([`reconcile_own_residency`]).
         let reclaimed = reading.own_reclaimed();
-        let nonresident = reclaimed.map_or(0, |own| own.bytes.min(pageable));
-        let resident = visible.allocated - nonresident;
-        let pageable_resident = pageable.saturating_sub(nonresident);
+        let own_residency = reconcile_own_residency(
+            visible.allocated,
+            visible.wired,
+            unwired,
+            reading.ceiling().is_some(),
+            reclaimed,
+        );
+        let nonresident = own_residency.nonresident;
+        let resident = own_residency.resident;
+        let stored = own_residency.stored;
+        let pageable_resident = own_residency.pageable_resident;
         let immediate_used = u64::try_from(
             (i128::from(reading.total())
                 - i128::from(figures.free_beyond_target)
@@ -1760,7 +1765,7 @@ impl State {
         // Others' cold pages are supply by the judgment of the readings
         // before this one: the boundary folds this reading below, with the
         // room the process's bytes in use leave, which the supply sets.
-        let reconciled_cold = self.cold_supply(&reading, figures, immediate_used, resident, pageable_resident);
+        let reconciled_cold = self.cold_supply(&reading, figures, immediate_used, resident, stored, pageable_resident);
         let rest = i64::try_from(reading.clean_cache_supply() + reconciled_cold).expect("a store's bytes fit i64");
         let supply = figures.free_beyond_target + rest;
         // What the store uses beyond its supply is others' and the
@@ -1790,6 +1795,11 @@ impl State {
                         unobserved,
                         resident,
                         used,
+                        allocated = visible.allocated,
+                        nonresident,
+                        immediate_used,
+                        reconciled_cold,
+                        unwired,
                         "the ledger holds bytes in RAM that the store's use does not, where the OS reports its own pages out of RAM exactly"
                     );
                 }
@@ -1805,7 +1815,6 @@ impl State {
         // RAM, in what the store uses and in no byte of `in_use`: its
         // figure is an estimate at the compressor's machine-wide ratio, so
         // others' are no less than none.
-        let stored = reclaimed.map_or(0, |own| own.stored.min(nonresident));
         let raw_others = (used - in_use).saturating_sub(stored);
         // Under a positive `lag.growth` (e.g. a Linux cgroup's 2 s memcg
         // flush), the OS may flush an own growth into `supply` earlier than
@@ -2002,6 +2011,7 @@ impl State {
         figures: seismic::Supply,
         immediate_used: u64,
         resident: u64,
+        stored: u64,
         pageable_resident: u64,
     ) -> u64 {
         let Some(paging) = reading.paging() else {
@@ -2010,8 +2020,9 @@ impl State {
         if paging.harm.is_none() || reading.reserve_policy_spec(u64::MAX).is_unwired_unified() {
             return 0;
         }
+        let max_others_resident = immediate_used.saturating_sub(resident.saturating_add(stored));
         match paging.own_cold {
-            Some(_) => figures.cold_reclaimable.min(paging.cold),
+            Some(_) => figures.cold_reclaimable.min(paging.cold).min(max_others_resident),
             None => {
                 let own_idle = self.cache_of[CacheKind::Prefix.index()]
                     .saturating_add(self.cache_of[CacheKind::Drafter.index()])
@@ -2021,6 +2032,7 @@ impl State {
                     figures.cold_reclaimable,
                     immediate_used,
                     resident,
+                    stored,
                     pageable_resident,
                     own_idle,
                 )
@@ -2029,27 +2041,92 @@ impl State {
     }
 }
 
+/// Reconciled view of this process's own ledgered allocations inside a host
+/// store reading: bytes held out of RAM by the OS (`nonresident`), bytes
+/// remaining uncompressed in RAM (`resident`), bytes of our compressed pages
+/// occupying the OS's in-RAM compressed store (`stored`), and known-pageable
+/// resident bytes (`pageable_resident`).
+///
+/// Single owner shared across [`State::read`] and
+/// [`Estimate::reconciled_cold_supply`] (#614).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct OwnResidency {
+    nonresident: u64,
+    resident: u64,
+    stored: u64,
+    pageable_resident: u64,
+}
+
+/// Reconcile this process's ledgered `allocated` / `wired` bytes against an
+/// optional OS per-process compression/swap report (`own_reclaimed`).
+///
+/// - For hard OS-pinned host memory (`advisory_wired == false`, e.g. CUDA
+///   `cudaHostAlloc` / `cuMemHostRegister`), wired bytes cannot be compressed
+///   or swapped by the OS, so `nonresident` is bounded by `pageable =
+///   allocated - (wired - unwired)`.
+/// - For advisory GPU residency ceilings (`advisory_wired == true`, Apple
+///   Silicon Metal `MTLResidencySet`), macOS can lapse residency and compress
+///   our `MAP_ANON` backing pages into `task_vm_info.compressed`
+///   (`own.exact == true`). Because the ceiling's wire count
+///   (`iogpu_in_use_memory`) is machine-wide (`our_wired + others_iogpu`),
+///   `unwired = wired_own.saturating_sub(ceiling.wired)` under-reports our true
+///   unwired bytes by up to `others_iogpu` (reading `0` whenever
+///   `others_iogpu >= true_unwired`). Exact per-process `own.bytes` is
+///   therefore credited directly against `allocated` so masked residency lapses
+///   never leave compressed bytes counted as resident (#614).
+fn reconcile_own_residency(
+    allocated: u64,
+    wired: u64,
+    unwired: u64,
+    advisory_wired: bool,
+    own_reclaimed: Option<seismic::OwnReclaimed>,
+) -> OwnResidency {
+    let actually_wired = wired.saturating_sub(unwired);
+    let pageable = allocated.saturating_sub(actually_wired);
+    let nonresident = own_reclaimed.map_or(0, |own| {
+        let compressible = if advisory_wired && own.exact {
+            allocated
+        } else {
+            pageable
+        };
+        own.bytes.min(compressible)
+    });
+    let resident = allocated - nonresident;
+    let stored = own_reclaimed.map_or(0, |own| own.stored.min(nonresident));
+    let pageable_resident = pageable.saturating_sub(nonresident);
+    OwnResidency {
+        nonresident,
+        resident,
+        stored,
+        pageable_resident,
+    }
+}
+
 /// Single-owner physical conservation bound on `cold_reclaimable` when the OS
 /// cannot isolate this process's own inactive anonymous pages (`own_cold == None`,
-/// e.g. macOS) and this process holds unwired/pageable resident memory
-/// (`pageable_resident > 0`):
-/// - subtracts our own unwired idle caches (`own_idle`, bounded by
-///   `pageable_resident`);
-/// - bounds the remainder by `immediate_used - resident` (the maximum resident
-///   RAM other processes can physically occupy), so our own unwired/lapsed
-///   pages on XNU's inactive queue are never credited as free supply or push
-///   `used = total - supply` below `resident` (#614).
+/// e.g. macOS):
+/// - subtracts our own known-pageable idle caches (`own_idle.min(pageable_resident)`);
+/// - unconditionally bounds the remainder by
+///   `immediate_used.saturating_sub(resident.saturating_add(stored))` (the
+///   maximum resident RAM outside our own uncompressed resident pages and our
+///   own compressed-store occupancy that other processes can physically occupy).
+///
+/// Enforcing this bound unconditionally (including when `pageable_resident == 0`)
+/// prevents both 1 s `host_statistics64` snapshot skew against live
+/// `vm.page_free_count` / `vm.page_pageable_external_count` and masked-lapse
+/// own pages in `inactive_count` from pushing `used = total - supply` below
+/// `resident`, while genuine accounting errors (`resident > immediate_used`)
+/// still produce `max_others_resident == 0` and report `accounting_violations`
+/// (#614).
 pub(crate) fn reconcile_unobserved_cold_supply(
     cold_reclaimable: u64,
     immediate_used: u64,
     resident: u64,
+    stored: u64,
     pageable_resident: u64,
     own_idle: u64,
 ) -> u64 {
-    let mut supply = cold_reclaimable.saturating_sub(own_idle.min(pageable_resident));
-    if pageable_resident > 0 {
-        let max_others_resident = immediate_used.saturating_sub(resident);
-        supply = supply.min(max_others_resident);
-    }
-    supply
+    let supply = cold_reclaimable.saturating_sub(own_idle.min(pageable_resident));
+    let max_others_resident = immediate_used.saturating_sub(resident.saturating_add(stored));
+    supply.min(max_others_resident)
 }
