@@ -1,5 +1,44 @@
 # @magnitudedev/cli
 
+## 0.3.36
+
+### Patch Changes
+
+- [`56dc530`](https://github.com/magnitudedev/magnitude/commit/56dc530f80e86634dc57ce7e8a05e9df48729550) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Sort local models by default order, estimated speed (`est. tok/s`), disk size, or name, and sort and filter Explore / Hugging Face results by hardware fit, minimum estimated speed (`≥ 10 / 30 / 60 tok/s`), or size (also available via `magnitude models list --sort` and `magnitude models search --sort --fits --min-speed`).
+
+- [`63a3e42`](https://github.com/magnitudedev/magnitude/commit/63a3e4236c155d1e39169969410921aa122700bd) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Allow hiding any downloaded model from model selection without deleting its files ([#641](https://github.com/magnitudedev/magnitude/issues/641)):
+
+  - Allow `magnitude models hide <model-id>` and `HideModel` RPC to hide Magnitude-downloaded models (as well as externally found models) while keeping their files, drafters, and settings intact; clean up `models.hidden` when a hidden downloaded model is later removed.
+  - Add `--hidden` flag to `magnitude models list` alongside `--all` to show hidden models, and resolve explicit loads/inference requests for hidden models immediately in ICN without waiting on skipped background assessments (respecting pinned fixed context choices).
+  - Add `Hide model` to the row `⋯` menu for all downloaded models in the Desktop/Web UI, enrich the expandable `Hidden` disclosure below the model list with a `Hidden` badge, quant/size details, one-click `Show`, and optional deletion, and offer one-click `Show in Your models` in Explore for already-downloaded hidden models.
+
+- [`ee92098`](https://github.com/magnitudedev/magnitude/commit/ee920980434c729ecaa0f823b12b5dd6beb60590) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix multi-GPU streamed MoE VRAM budget parity between assessment and load planning so 2× 8 GB setups preserve exact per-rank banked overhead, match KV/head-state sizing, and report pooled multi-GPU shortages instead of falling back to single-card searches ([#453](https://github.com/magnitudedev/magnitude/issues/453)).
+
+- [`60d84a6`](https://github.com/magnitudedev/magnitude/commit/60d84a612c6c15efdb30cdfc0c6eb4b2828814f2) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix Vulkan RADV unified APU coherency and Linux TTM memory overcommit follow-ups on issue [#612](https://github.com/magnitudedev/magnitude/issues/612):
+
+  - Emit Device-scope `devicecoherent` (`MakePointerAvailable`/`MakePointerVisible` + `NonPrivatePointer`) on `routed_output_coherent_u16` and `routed_output_arrival_u32` in `vulkan/routed_output.comp` (matching `ROUTED_OUTPUT_ARRIVE_LAST`'s `gl_ScopeDevice` barriers and `lib/streaming/control.glsl`), and add per-core `SeqCst` write-combining buffer drains after `seismic-io` bounced reads into `vkMapMemory` sinks (`file.rs`, `uring.rs`) and `experts/site.rs` host writes.
+  - Enforce the Linux `amdgpu` DRM aggregate pool ceiling (`mem_info_vram_total + mem_info_gtt_total`) inside opened Vulkan `Memory` headroom and block admission so overlapping RADV APU heaps cannot double-count free TTM room or spill past `ttm.pages_limit`, reserve proportional GTT submission headroom on multi-heap unified APUs instead of collapsing to 34 MiB on 512 MiB carve-out APUs, and disable whole-model `startup_fallback` above live headroom on `UnwiredUnified` APUs.
+
+- [`c6c6c25`](https://github.com/magnitudedev/magnitude/commit/c6c6c25edaf5e42f3dadfacf10080a1bad9b78f7) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Eliminate leftover macOS/Metal `magnitude_memory_reading` ERROR log spam (`the ledger holds bytes in RAM that the store's use does not`) under unified RAM ([#614](https://github.com/magnitudedev/magnitude/issues/614)):
+
+  - Unify per-process residency reconciliation into a single owner (`reconcile_own_residency`) shared by `State::read` and `Estimate::reconciled_cold_supply`, crediting exact per-process macOS compression (`task_vm_info.compressed`, `own_reclaimed.exact == true`) against advisory `HostGrant::Wired` (`MTLResidencySet`) allocations even when other apps' IOGPU memory (`others_iogpu`) masks a residency lapse behind `ceiling.wired >= wired_own` (`unwired == 0`).
+  - Enforce the physical RAM conservation bound (`cold_reclaimable <= immediate_used - (resident + stored)`) unconditionally in `reconcile_unobserved_cold_supply` and `State::cold_supply` (including when `pageable_resident == 0`), preventing 1 s `host_statistics64` snapshot skew and masked-lapse inactive pages from pushing `used < resident` while preserving genuine `accounting_violations` detection whenever `resident > immediate_used`.
+
+- [`b51d1fc`](https://github.com/magnitudedev/magnitude/commit/b51d1fccf5c659d911de58b7f3977a424e78b485) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix two follow-up regressions surfaced on issue [#620](https://github.com/magnitudedev/magnitude/issues/620):
+
+  - Distinguish transiently pinned/in-flight expert bank slots (`ShrinkOutcome::Unavailable`) from permanently quarantined slots (`ShrinkOutcome::AtFloor`) during synchronous bank reclaim (`SyncReclaim`), adding bounded event-driven retries and reporting `ReclaimOutcome::Pending` (with timed scheduler reread wakeups when idle) instead of falsely returning `AtFloor` and permanently excluding the elastic expert bank from capacity relief.
+  - Wait for pending hardware measurement / model assessment before refusing a fixed context size in `magnitude models context <id> <size>` (and `addHuggingFaceModel` / `sync`), preventing false `"That context size needs more memory than this computer can provide."` errors under conservative unmeasured bounds.
+
+- [`276eab8`](https://github.com/magnitudedev/magnitude/commit/276eab8dbfe28b4d7d765bd01e035fdb47b9e8d8) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Support combining `tools` with `response_format` (`json_schema` and `json_object`) on `/inference/v1/chat/completions` and `/v1/responses` across all chat template handlers and the generic autoparser, composing `tool_calls | response_format` under `tool_choice: auto`, enforcing tool calls under `required`, and guarding output schema conformance on tool-call turns ([#644](https://github.com/magnitudedev/magnitude/issues/644)).
+
+- [`1d448a9`](https://github.com/magnitudedev/magnitude/commit/1d448a9576a972540a035bb53da3dde73c4c94f7) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Bound unscored (`B = 0`) selected-read `attention_prefill` tuning contexts to `(top + 1) * block - 1` tokens and partition prefill workload demand between unscored and scored (`B > 0` WorkList) units, preventing Vulkan RADV GPU hangs from tuning unselected `attention_prefill` at impossible 65K/1M contexts on selected-attention models like GLM-5.3-Flash ([#648](https://github.com/magnitudedev/magnitude/issues/648)).
+
+- [`575f284`](https://github.com/magnitudedev/magnitude/commit/575f28463f768076b72297e19df64eebe7363d3f) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Relax the Vulkan device admission floor so `workgroupMemoryExplicitLayout8BitAccess` is no longer required (only base, 16-bit, and scalar explicit workgroup layout are required, and 8-bit access is enabled in `vkCreateDevice` only when reported supported), remove the unused `seismic_shared_u8` (`uint8_t`) Vulkan group-memory view, and forbid `OpCapability WorkgroupMemoryExplicitLayout8BitAccessKHR` in the Vulkan SPIR-V contract so Qualcomm Adreno X2-90 and other GPUs lacking 8-bit explicit workgroup layout can pass Vulkan admission and pipeline creation safely ([#653](https://github.com/magnitudedev/magnitude/issues/653)).
+
+- [`3285f37`](https://github.com/magnitudedev/magnitude/commit/3285f3705ed7c24882feea99b44b3fc85097ab2e) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Accept ECMA-262 regex patterns (such as `\0` escapes in Claude Code's `Artifact` tool) in JSON schemas and ignore non-custom Anthropic server/built-in tool declarations (such as `web_search_*`) on local Anthropic Messages endpoints ([#639](https://github.com/magnitudedev/magnitude/issues/639)).
+
+- [`fb688ff`](https://github.com/magnitudedev/magnitude/commit/fb688ff526740758f858948ad32f510fd111775a) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Allow streamed MoE prompt passes to scale beyond the 16-32 launch tile floor on high-memory hosts (such as 128-512 GB Apple Silicon systems) whenever the prompt working set stays within 30% of serving room, retains at least 70% of settled bank slots, and satisfies `2 * evicted_bytes <= unresident_bytes` ([#645](https://github.com/magnitudedev/magnitude/issues/645)).
+
 ## 0.3.35
 
 ### Patch Changes
