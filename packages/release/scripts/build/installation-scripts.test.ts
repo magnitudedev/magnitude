@@ -101,6 +101,15 @@ describe("installation script generation", () => {
     expect(script).toContain("Invoke-WithFileLockRetry { Remove-Item -LiteralPath $target -Recurse -Force -ErrorAction Stop }")
     expect(script).toContain("Stop any running Magnitude processes and run the installer again.")
   })
+  it("passes --version=<ver> as a single argument to _verify-windows-installation for both CLI-only and desktop installs in install.ps1", async () => {
+    const script = await Effect.runPromise(renderWindowsInstallationScript({ origin: "https://magnitude.dev", publisher: "Magnitude" }).pipe(Effect.provide(NodeContext.layer)))
+    expect(script).toContain("function Get-VerifySelector")
+    expect(script).toContain('return @("--version=$($script:RequestedVersion)")')
+    expect(script).not.toMatch(/@\(\s*['"]--version['"]\s*,/)
+    expect(script.match(/\$verifySelector = @\(Get-VerifySelector\)/g)).toHaveLength(2)
+    expect(script).toContain("Invoke-InstallerProcess $staged (@('_verify-windows-installation', $offerPath, $archive) + $verifySelector + @('cli-only'))")
+    expect(script).toContain("Invoke-InstallerProcess $verifier (@('_verify-windows-installation', $offerPath, $installer) + $verifySelector)")
+  })
   it("grants SYSTEM and Administrators full control alongside the current user on the protected launcher directory in install.ps1", async () => {
     const script = await Effect.runPromise(renderWindowsInstallationScript({ origin: "https://magnitude.dev", publisher: "Magnitude" }).pipe(Effect.provide(NodeContext.layer)))
     expect(script).toContain("[Security.Principal.WellKnownSidType]::LocalSystemSid")
