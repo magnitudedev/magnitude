@@ -1,39 +1,77 @@
 import { Schema } from "effect"
-import { ImageMediaType } from "./attachments"
 import { Millis, optional, tagged, versioned } from "./codec"
-import { AttachmentId, CompactionId, MessageId, StepId, StopId, ToolCallId, TurnId } from "./identifier"
+import { BlobId, CompactionId, MessageId, StepId, ToolCallId, TurnId } from "./identifier"
 import { ServingModelId } from "./serving-usage"
-import { ResponseFailure, ResponseReasoningEffort, ResponseTimings, ResponseUsage } from "./model-call"
-import { ToolDisplay } from "./tool-display"
+import { ModelFailure, ResponseReasoningEffort, ResponseTimings, ResponseUsage } from "./model-call"
+import { ToolDetails } from "./tool-display"
 
-// The observations an agent session's log is made of. These shapes are the stored format: a change
-// that old events do not decode under is a new version of that event's type, listed in its stored
-// schema below. Stored events constrain structure only; request limits are command policy.
+// The 14 persisted observations an agent session's log is made of.
+// Events store immutable facts once with zero duplication and zero baked prompt/UI prose.
+// On disk (`codec.ts`), Effect `_tag` -> `"type"`, `Option` -> present/omitted key, `DateTime.Utc` -> epoch ms.
 
 const finite = Schema.Number.pipe(Schema.finite())
 const integer = Schema.Number.pipe(Schema.int())
 const envelope = { time: Millis }
 
-export const SessionContext = Schema.Struct({
-  homeDirectory: Schema.String,
-  os: Schema.String,
-  shell: Schema.String,
-  date: Schema.String,
-  systemPrompt: Schema.String,
-  tools: Schema.String,
-})
-export type SessionContext = typeof SessionContext.Type
+export const LineRange = Schema.Struct({ start: Schema.Int, end: Schema.Int })
+export type LineRange = typeof LineRange.Type
 
-export const AgentModelCapabilities = Schema.Struct({
-  vision: Schema.Boolean,
-  tools: Schema.Boolean,
-  reasoning: Schema.Boolean,
-  contextLength: optional(Schema.NonNegativeInt),
+/** One session-owned file stored at `sessions/<sessionId>/blobs/<id>`. */
+export const StoredFile = Schema.Struct({
+  id: BlobId,
+  mediaType: Schema.String,
+  bytes: Schema.NonNegativeInt,
+  name: optional(Schema.String),
+  width: optional(Schema.NonNegativeInt),
+  height: optional(Schema.NonNegativeInt),
+  durationMs: optional(Schema.NonNegativeInt),
+  truncated: optional(Schema.Boolean),
 })
-export type AgentModelCapabilities = typeof AgentModelCapabilities.Type
+export type StoredFile = typeof StoredFile.Type
 
-/** The sampling settings a turn's steps are requested with. */
-export const TurnSettings = Schema.Struct({
+/** Universal ordered payload used in tool outputs, file mention snapshots, and compaction summaries. */
+export const ContentBlock = Schema.Union(
+  tagged("text", {
+    text: Schema.String,
+    saved: optional(StoredFile),
+    truncated: optional(Schema.Boolean),
+  }),
+  tagged("file", { file: StoredFile }),
+)
+export type ContentBlock = typeof ContentBlock.Type
+
+export const FileSnapshot = Schema.Struct({
+  content: Schema.Array(ContentBlock),
+})
+export type FileSnapshot = typeof FileSnapshot.Type
+
+export const DirectorySnapshot = Schema.Struct({
+  entries: Schema.Array(Schema.String),
+  truncated: optional(Schema.Boolean),
+})
+export type DirectorySnapshot = typeof DirectorySnapshot.Type
+
+export const SkillSnapshot = Schema.Struct({
+  skillMd: Schema.String,
+  skillMdTruncated: optional(Schema.Boolean),
+  files: Schema.Array(Schema.String),
+  filesTruncated: optional(Schema.Boolean),
+})
+export type SkillSnapshot = typeof SkillSnapshot.Type
+
+/** Ordered parts of a user message: typed text, uploaded files, `@` mentions, and `$` skills. */
+export const UserPart = Schema.Union(
+  tagged("text", { text: Schema.String }),
+  tagged("file", { file: StoredFile }),
+  tagged("file_mention", { path: Schema.String, range: optional(LineRange), snapshot: optional(FileSnapshot) }),
+  tagged("directory_mention", { path: Schema.String, snapshot: optional(DirectorySnapshot) }),
+  tagged("skill", { name: Schema.String, path: Schema.String, snapshot: optional(SkillSnapshot) }),
+)
+export type UserPart = typeof UserPart.Type
+
+/** Per-step model generation parameters; defaults encode cleanly as `{}`. */
+export const GenerationParams = Schema.Struct({
+  reasoningEffort: optional(ResponseReasoningEffort),
   temperature: optional(finite),
   maxOutputTokens: optional(integer),
   topP: optional(finite),
@@ -43,148 +81,112 @@ export const TurnSettings = Schema.Struct({
   presencePenalty: optional(finite),
   frequencyPenalty: optional(finite),
   seed: optional(integer),
-  stop: Schema.Array(Schema.String),
+  stop: optional(Schema.Array(Schema.String)),
 })
-export type TurnSettings = typeof TurnSettings.Type
+export type GenerationParams = typeof GenerationParams.Type
 
-export const LineRange = Schema.Struct({ start: Schema.Int, end: Schema.Int })
-export type LineRange = typeof LineRange.Type
-
-/** A saved image: its bytes are `attachments/<id>.<ext>` in the session's folder. */
-export const SavedImage = Schema.Struct({
-  id: AttachmentId,
-  name: Schema.String,
-  mediaType: ImageMediaType,
-  bytes: Schema.NonNegativeInt,
-  width: Schema.NonNegativeInt,
-  height: Schema.NonNegativeInt,
-})
-export type SavedImage = typeof SavedImage.Type
-
-/** What a user message carries besides its text, captured when it was sent. */
-export const Attachment = Schema.Union(
-  tagged("image", { image: SavedImage }),
-  tagged("text_file", { id: AttachmentId, name: Schema.String, bytes: Schema.NonNegativeInt, content: Schema.String }),
-  tagged("file", { id: AttachmentId, name: Schema.String, mediaType: Schema.String, bytes: Schema.NonNegativeInt }),
-  tagged("mentioned_file", { path: Schema.String, range: optional(LineRange), content: Schema.String, cut: Schema.Boolean }),
-  tagged("mentioned_directory", { path: Schema.String, listing: Schema.String }),
-  tagged("mentioned_image", { path: Schema.String, image: SavedImage }),
-  tagged("mentioned_other", { path: Schema.String }),
-  tagged("skill", { name: Schema.String, path: Schema.String, content: Schema.String }),
+/** Unified outcome vocabulary for turn completion. */
+export const TurnOutcome = Schema.Union(
+  tagged("completed", { limit: optional(Schema.Literal("tool_calls")) }),
+  tagged("failed", { reason: Schema.Literal("step_failed", "compaction_failed") }),
+  tagged("interrupted", { by: Schema.Literal("user", "shutdown") }),
 )
-export type Attachment = typeof Attachment.Type
+export type TurnOutcome = typeof TurnOutcome.Type
 
-export const ToolOutputCut = Schema.Struct({
-  path: Schema.String,
-  shownLines: Schema.NonNegativeInt,
-  totalLines: Schema.NonNegativeInt,
-})
-export type ToolOutputCut = typeof ToolOutputCut.Type
+/** Unified outcome vocabulary for step completion. */
+export const StepOutcome = Schema.Union(
+  tagged("completed", { finishReason: Schema.String }),
+  tagged("failed", { failure: ModelFailure }),
+  tagged("interrupted", {}),
+  tagged("steered", {}),
+)
+export type StepOutcome = typeof StepOutcome.Type
 
+/** Unified outcome vocabulary for tool execution. */
 export const ToolCallOutcome = Schema.Union(
-  tagged("success", {
-    modelText: Schema.String,
-    images: Schema.Array(SavedImage),
-    display: ToolDisplay,
-    cut: optional(ToolOutputCut),
+  tagged("completed", {
+    content: Schema.Array(ContentBlock),
+    details: optional(ToolDetails),
   }),
-  tagged("error", { modelText: Schema.String, message: Schema.String }),
+  tagged("failed", {
+    message: Schema.String,
+    content: optional(Schema.Array(ContentBlock)),
+    details: optional(ToolDetails),
+  }),
   tagged("interrupted", {
-    modelText: Schema.String,
-    by: Schema.Literal("user", "steer", "shutdown"),
-    started: Schema.Boolean,
+    content: optional(Schema.Array(ContentBlock)),
+    details: optional(ToolDetails),
   }),
 )
 export type ToolCallOutcome = typeof ToolCallOutcome.Type
 
-export const StepOutcome = Schema.Union(
-  tagged("finished", { finishReason: Schema.String }),
-  tagged("failed", { failure: ResponseFailure }),
-  tagged("interrupted", { by: Schema.Literal("user", "steer", "shutdown") }),
+/** Immutable logical boundary up through which a compaction summary replaces earlier conversation items. */
+export const CompactionThrough = Schema.Union(
+  tagged("step", { stepId: StepId }),
+  tagged("message", { messageId: MessageId }),
 )
-export type StepOutcome = typeof StepOutcome.Type
+export type CompactionThrough = typeof CompactionThrough.Type
 
+/** Unified outcome vocabulary for compaction. */
 export const CompactionOutcome = Schema.Union(
-  tagged("completed", { through: Schema.NonNegativeInt, summary: Schema.String, usage: optional(ResponseUsage) }),
-  tagged("failed", { failure: ResponseFailure }),
+  tagged("completed", {
+    through: CompactionThrough,
+    summary: Schema.NonEmptyArray(ContentBlock),
+  }),
+  tagged("failed", { failure: ModelFailure }),
   tagged("interrupted", {}),
 )
 export type CompactionOutcome = typeof CompactionOutcome.Type
 
-export const SessionStarted = tagged("session_started", { ...envelope, context: SessionContext })
+// --- Session (2) ---
+
+export const SessionStarted = tagged("session_started", { ...envelope })
 export type SessionStarted = typeof SessionStarted.Type
-
-export const ModelSelected = tagged("model_selected", {
-  ...envelope,
-  model: ServingModelId,
-  capabilities: AgentModelCapabilities,
-  cause: Schema.Literal("user", "observed"),
-})
-export type ModelSelected = typeof ModelSelected.Type
-
-/** A skill the agent may start, as it was offered: its name and description, and the folder holding its SKILL.md. */
-export const OfferedSkill = Schema.Struct({ name: Schema.String, description: Schema.String, path: Schema.String })
-export type OfferedSkill = typeof OfferedSkill.Type
-
-/** The skills the agent may start from here on, recorded before a turn whenever they differ from those last offered. */
-export const SkillsOffered = tagged("skills_offered", { ...envelope, skills: Schema.Array(OfferedSkill) })
-export type SkillsOffered = typeof SkillsOffered.Type
 
 export const SessionRenamed = tagged("session_renamed", { ...envelope, title: Schema.String })
 export type SessionRenamed = typeof SessionRenamed.Type
 
+// --- User Input (2) ---
+
 export const MessageSent = tagged("message_sent", {
   ...envelope,
   messageId: MessageId,
-  text: Schema.String,
-  attachments: Schema.Array(Attachment),
+  parts: Schema.Array(UserPart),
 })
 export type MessageSent = typeof MessageSent.Type
 
-export const MessagesWithdrawn = tagged("messages_withdrawn", {
+export const MessageWithdrawn = tagged("message_withdrawn", {
   ...envelope,
-  messageIds: Schema.Array(MessageId),
-  by: Schema.Literal("user", "stop"),
-})
-export type MessagesWithdrawn = typeof MessagesWithdrawn.Type
-
-export const TurnStarted = tagged("turn_started", {
-  ...envelope,
-  turnId: TurnId,
   messageId: MessageId,
-  reasoningEffort: optional(ResponseReasoningEffort),
-  settings: TurnSettings,
 })
+export type MessageWithdrawn = typeof MessageWithdrawn.Type
+
+// --- Turn (2) ---
+
+export const TurnStarted = tagged("turn_started", { ...envelope, turnId: TurnId })
 export type TurnStarted = typeof TurnStarted.Type
 
-export const TurnStopped = tagged("turn_stopped", {
+export const TurnEnded = tagged("turn_ended", { ...envelope, turnId: TurnId, outcome: TurnOutcome })
+export type TurnEnded = typeof TurnEnded.Type
+
+// --- Step (4) ---
+
+export const StepStarted = tagged("step_started", {
   ...envelope,
+  stepId: StepId,
   turnId: TurnId,
-  by: Schema.Literal("user", "shutdown"),
-  stopId: optional(StopId),
+  model: ServingModelId,
+  params: GenerationParams,
 })
-export type TurnStopped = typeof TurnStopped.Type
-
-export const Steered = tagged("steered", { ...envelope, messageId: MessageId })
-export type Steered = typeof Steered.Type
-
-export const StepStarted = tagged("step_started", { ...envelope, stepId: StepId, turnId: TurnId })
 export type StepStarted = typeof StepStarted.Type
 
-/** The deltas of one part, each exactly as received, with its arrival in ms after `time`. */
 export const StepOutput = tagged("step_output", {
   ...envelope,
   stepId: StepId,
   part: Schema.Literal("text", "reasoning"),
-  deltas: Schema.NonEmptyArray(Schema.String),
-  at: Schema.NonEmptyArray(Schema.NonNegativeInt),
-}).pipe(
-  Schema.filter((event) =>
-    event.at.length !== event.deltas.length
-      ? "Every delta has exactly one arrival time"
-      : event.at[0] === 0 || "The first delta arrives at the event's time"
-  )
-)
+  text: Schema.String,
+  durationMs: optional(Schema.NonNegativeInt),
+})
 export type StepOutput = typeof StepOutput.Type
 
 export const StepToolCall = tagged("step_tool_call", {
@@ -193,7 +195,6 @@ export const StepToolCall = tagged("step_tool_call", {
   callId: ToolCallId,
   name: Schema.String,
   input: Schema.String,
-  engineCallId: optional(Schema.String),
 })
 export type StepToolCall = typeof StepToolCall.Type
 
@@ -206,11 +207,19 @@ export const StepEnded = tagged("step_ended", {
 })
 export type StepEnded = typeof StepEnded.Type
 
+// --- Tool Execution (2) ---
+
 export const ToolCallStarted = tagged("tool_call_started", { ...envelope, callId: ToolCallId })
 export type ToolCallStarted = typeof ToolCallStarted.Type
 
-export const ToolCallEnded = tagged("tool_call_ended", { ...envelope, callId: ToolCallId, outcome: ToolCallOutcome })
+export const ToolCallEnded = tagged("tool_call_ended", {
+  ...envelope,
+  callId: ToolCallId,
+  outcome: ToolCallOutcome,
+})
 export type ToolCallEnded = typeof ToolCallEnded.Type
+
+// --- Compaction (2) ---
 
 export const CompactionStarted = tagged("compaction_started", { ...envelope, compactionId: CompactionId })
 export type CompactionStarted = typeof CompactionStarted.Type
@@ -219,19 +228,18 @@ export const CompactionEnded = tagged("compaction_ended", {
   ...envelope,
   compactionId: CompactionId,
   outcome: CompactionOutcome,
+  usage: optional(ResponseUsage),
+  timings: optional(ResponseTimings),
 })
 export type CompactionEnded = typeof CompactionEnded.Type
 
 export const AgentEvent = Schema.Union(
   SessionStarted,
-  ModelSelected,
   SessionRenamed,
-  SkillsOffered,
   MessageSent,
-  MessagesWithdrawn,
+  MessageWithdrawn,
   TurnStarted,
-  TurnStopped,
-  Steered,
+  TurnEnded,
   StepStarted,
   StepOutput,
   StepToolCall,
@@ -243,24 +251,38 @@ export const AgentEvent = Schema.Union(
 )
 export type AgentEvent = typeof AgentEvent.Type
 
+export const StoredAgentEventVersions: { readonly [Type in AgentEvent["_tag"]]: number } = {
+  session_started: 1,
+  session_renamed: 1,
+  message_sent: 1,
+  message_withdrawn: 1,
+  turn_started: 1,
+  turn_ended: 1,
+  step_started: 1,
+  step_output: 1,
+  step_tool_call: 1,
+  step_ended: 1,
+  tool_call_started: 1,
+  tool_call_ended: 1,
+  compaction_started: 1,
+  compaction_ended: 1,
+}
+
 export const StoredAgentEvents: {
   readonly [Type in AgentEvent["_tag"]]: Schema.Schema<Extract<AgentEvent, { _tag: Type }>, { readonly version: number; readonly value: unknown }>
 } = {
-  session_started: versioned({ version: 1, schema: SessionStarted }),
-  model_selected: versioned({ version: 1, schema: ModelSelected }),
-  session_renamed: versioned({ version: 1, schema: SessionRenamed }),
-  skills_offered: versioned({ version: 1, schema: SkillsOffered }),
-  message_sent: versioned({ version: 1, schema: MessageSent }),
-  messages_withdrawn: versioned({ version: 1, schema: MessagesWithdrawn }),
-  turn_started: versioned({ version: 1, schema: TurnStarted }),
-  turn_stopped: versioned({ version: 1, schema: TurnStopped }),
-  steered: versioned({ version: 1, schema: Steered }),
-  step_started: versioned({ version: 1, schema: StepStarted }),
-  step_output: versioned({ version: 1, schema: StepOutput }),
-  step_tool_call: versioned({ version: 1, schema: StepToolCall }),
-  step_ended: versioned({ version: 1, schema: StepEnded }),
-  tool_call_started: versioned({ version: 1, schema: ToolCallStarted }),
-  tool_call_ended: versioned({ version: 1, schema: ToolCallEnded }),
-  compaction_started: versioned({ version: 1, schema: CompactionStarted }),
-  compaction_ended: versioned({ version: 1, schema: CompactionEnded }),
+  session_started: versioned({ version: StoredAgentEventVersions.session_started, schema: SessionStarted }),
+  session_renamed: versioned({ version: StoredAgentEventVersions.session_renamed, schema: SessionRenamed }),
+  message_sent: versioned({ version: StoredAgentEventVersions.message_sent, schema: MessageSent }),
+  message_withdrawn: versioned({ version: StoredAgentEventVersions.message_withdrawn, schema: MessageWithdrawn }),
+  turn_started: versioned({ version: StoredAgentEventVersions.turn_started, schema: TurnStarted }),
+  turn_ended: versioned({ version: StoredAgentEventVersions.turn_ended, schema: TurnEnded }),
+  step_started: versioned({ version: StoredAgentEventVersions.step_started, schema: StepStarted }),
+  step_output: versioned({ version: StoredAgentEventVersions.step_output, schema: StepOutput }),
+  step_tool_call: versioned({ version: StoredAgentEventVersions.step_tool_call, schema: StepToolCall }),
+  step_ended: versioned({ version: StoredAgentEventVersions.step_ended, schema: StepEnded }),
+  tool_call_started: versioned({ version: StoredAgentEventVersions.tool_call_started, schema: ToolCallStarted }),
+  tool_call_ended: versioned({ version: StoredAgentEventVersions.tool_call_ended, schema: ToolCallEnded }),
+  compaction_started: versioned({ version: StoredAgentEventVersions.compaction_started, schema: CompactionStarted }),
+  compaction_ended: versioned({ version: StoredAgentEventVersions.compaction_ended, schema: CompactionEnded }),
 }

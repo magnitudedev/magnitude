@@ -1,7 +1,7 @@
 import { Schema } from "effect"
 import { JsonValueSchema } from "./json"
 import { optional, tagged } from "./codec"
-import { Attachment } from "./agent-event"
+import { UserPart } from "./agent-event"
 import { SessionId } from "./identifier"
 import { SessionView } from "./transcript"
 
@@ -28,8 +28,7 @@ export type SessionWatchEvent = typeof SessionWatchEvent.Type
 
 /** What a withdrawn message gives back to the composer. */
 export const WithdrawnMessage = Schema.Struct({
-  text: Schema.String,
-  attachments: Schema.Array(Attachment),
+  parts: Schema.Array(UserPart),
 })
 export type WithdrawnMessage = typeof WithdrawnMessage.Type
 
@@ -40,11 +39,11 @@ export const ToolOutputPage = Schema.Struct({
 })
 export type ToolOutputPage = typeof ToolOutputPage.Type
 
-export const AttachmentBytes = Schema.Struct({
+export const BlobBytes = Schema.Struct({
   mediaType: Schema.String,
   data: Schema.String,
 })
-export type AttachmentBytes = typeof AttachmentBytes.Type
+export type BlobBytes = typeof BlobBytes.Type
 
 export class SessionNotFound extends Schema.TaggedError<SessionNotFound>()("SessionNotFound", {
   sessionId: SessionId,
@@ -62,7 +61,7 @@ export const InvalidSessionReason = Schema.Literal(
   "no_such_message",
   "not_pending",
   "title_changed",
-  "attachment_rejected",
+  "blob_rejected",
   "no_such_output",
 )
 export type InvalidSessionReason = typeof InvalidSessionReason.Type
@@ -75,8 +74,8 @@ const invalidRequests: { readonly [Reason in InvalidSessionReason]: string } = {
   no_such_message: "This conversation has no such message.",
   not_pending: "This message was already delivered.",
   title_changed: "This conversation was renamed meanwhile. Rename it again from its current title.",
-  attachment_rejected: "An attachment could not be added to this message.",
-  no_such_output: "This tool call has no saved output.",
+  blob_rejected: "A file could not be added to this message.",
+  no_such_output: "This saved output is unavailable.",
 }
 
 export class InvalidSessionRequest extends Schema.TaggedError<InvalidSessionRequest>()("InvalidSessionRequest", {

@@ -57,3 +57,10 @@ export type SkillsSnapshot = typeof SkillsSnapshot.Type
 export class SkillsFailed extends Schema.TaggedError<SkillsFailed>()("SkillsFailed", {
   message: Schema.String,
 }) {}
+
+/** A skill currently offered to the agent (live ambient; never persisted as an event). */
+export interface OfferedSkill {
+  readonly name: string
+  readonly description: string
+  readonly path: string
+}

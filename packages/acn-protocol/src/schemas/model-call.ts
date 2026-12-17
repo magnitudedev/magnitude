@@ -11,33 +11,44 @@ const finite = Schema.Number.pipe(Schema.finite())
 export const ResponseReasoningEffort = Schema.String
 export type ResponseReasoningEffort = typeof ResponseReasoningEffort.Type
 
-/** Why a model call failed: each way one fails, with what it tells. */
-export const ResponseFailure = Schema.Union(
-  tagged("inference", { code: Schema.String, message: Schema.String, param: optional(Schema.String), retryable: Schema.Boolean }),
-  tagged("unreachable", { message: Schema.String }),
-  tagged("rejected", { message: Schema.String }),
-  tagged("storage", { message: Schema.String }),
-  tagged("protocol", { message: Schema.String })
+export const ModelFailureType = Schema.Literal(
+  "context_exceeded",
+  "model_unavailable",
+  "rate_limit",
+  "auth",
+  "transport",
+  "invalid_request",
+  "invalid_response",
+  "server",
+  "unknown",
 )
-export type ResponseFailure = typeof ResponseFailure.Type
+export type ModelFailureType = typeof ModelFailureType.Type
 
-/** What the engine counted of a call: the prompt's tokens, those found in the cache, those generated, and drafts. */
+/** Flat, provider-agnostic failure recorded on a failed model call (step or compaction). */
+export const ModelFailure = Schema.Struct({
+  type: ModelFailureType,
+  message: Schema.String,
+  retryable: Schema.Boolean,
+})
+export type ModelFailure = typeof ModelFailure.Type
+
+/** Unified token usage for a model call (subset semantics: cached/cacheWrite inside inputTokens, reasoning inside outputTokens). */
 export const ResponseUsage = Schema.Struct({
-  promptTokens: Schema.NonNegativeInt,
-  cachedTokens: Schema.NonNegativeInt,
-  completionTokens: Schema.NonNegativeInt,
+  inputTokens: Schema.NonNegativeInt,
+  outputTokens: Schema.NonNegativeInt,
+  cachedTokens: optional(Schema.NonNegativeInt),
+  cacheWriteTokens: optional(Schema.NonNegativeInt),
+  reasoningTokens: optional(Schema.NonNegativeInt),
   draftTokens: optional(Schema.NonNegativeInt),
-  draftAcceptedTokens: optional(Schema.NonNegativeInt),
+  acceptedDraftTokens: optional(Schema.NonNegativeInt),
 })
 export type ResponseUsage = typeof ResponseUsage.Type
 
-/** How long the engine spent on a call. */
+/** Optional engine timing breakdown for a model call. */
 export const ResponseTimings = Schema.Struct({
-  promptMs: finite,
-  predictedMs: finite,
-  samplerMs: finite,
-  parserMs: finite,
-  timeToFirstTokenMs: finite,
+  prefillMs: optional(finite),
+  decodeMs: optional(finite),
+  timeToFirstTokenMs: optional(finite),
 })
 export type ResponseTimings = typeof ResponseTimings.Type
 
@@ -59,7 +70,7 @@ export const ResponsePhase = Schema.Union(
   tagged("preparing", {}),
   tagged("model_loading", { stage: ModelLoadingStage }),
   tagged("prefill", {}),
-  tagged("generating", {})
+  tagged("generating", {}),
 )
 export type ResponsePhase = typeof ResponsePhase.Type
 
@@ -70,7 +81,7 @@ export const LiveProgress = Schema.Union(
     completedTokens: Schema.NonNegativeInt,
     totalTokens: Schema.NonNegativeInt,
     cachedTokens: Schema.NonNegativeInt,
-  })
+  }),
 )
 export type LiveProgress = typeof LiveProgress.Type
 
@@ -98,16 +109,24 @@ const rate = (tokens: number, ms: number) => (ms > 0 ? Option.some((tokens / ms)
 
 /** Output tokens a second, from the engine's report. */
 export const tokensPerSecond = ({ usage, timings }: EngineReport) =>
-  Option.flatMap(Option.all([usage, timings]), ([u, t]) => rate(u.completionTokens, t.predictedMs))
+  Option.flatMap(
+    Option.all([usage, Option.flatMap(timings, (t) => t.decodeMs)]),
+    ([u, decodeMs]) => rate(u.outputTokens, decodeMs),
+  )
 
 export const engineMetrics = (report: EngineReport): EngineMetrics => {
   const { usage, timings } = report
+  const decodeMs = Option.flatMap(timings, (t) => t.decodeMs)
+  const prefillMs = Option.flatMap(timings, (t) => t.prefillMs)
   return {
-    generationMs: Option.filter(Option.map(timings, (t) => t.predictedMs), (ms) => ms > 0),
+    generationMs: Option.filter(decodeMs, (ms) => ms > 0),
     tokensPerSecond: tokensPerSecond(report),
-    prefillTokensPerSecond: Option.flatMap(Option.all([usage, timings]), ([u, t]) => rate(u.promptTokens - u.cachedTokens, t.promptMs)),
-    inputTokens: Option.map(usage, (u) => u.promptTokens),
-    cachedTokens: Option.map(usage, (u) => u.cachedTokens),
-    outputTokens: Option.map(usage, (u) => u.completionTokens),
+    prefillTokensPerSecond: Option.flatMap(
+      Option.all([usage, prefillMs]),
+      ([u, ms]) => rate(u.inputTokens - Option.getOrElse(u.cachedTokens, () => 0), ms),
+    ),
+    inputTokens: Option.map(usage, (u) => u.inputTokens),
+    cachedTokens: Option.flatMap(usage, (u) => u.cachedTokens),
+    outputTokens: Option.map(usage, (u) => u.outputTokens),
   }
 }

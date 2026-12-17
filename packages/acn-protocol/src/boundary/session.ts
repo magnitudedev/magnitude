@@ -3,13 +3,13 @@ import { Schema } from "effect"
 import { replaySafe } from "../transport/recovery"
 import { ServableModelsUnavailable } from "../errors"
 import { optional } from "../schemas/codec"
-import { AttachmentId, MessageId, SessionId, StopId, ToolCallId } from "../schemas/identifier"
+import { BlobId, MessageId, SessionId, TurnId } from "../schemas/identifier"
 import { RawMentionOccurrence, RawMessageUploads } from "../schemas/attachments"
 import { ResponseReasoningEffort } from "../schemas/model-call"
 import { ServingModelId } from "../schemas/serving-usage"
 import { SessionPage } from "../schemas/transcript"
 import {
-  AttachmentBytes,
+  BlobBytes,
   InvalidSessionRequest,
   ModelDefaultsFailed,
   SessionNotFound,
@@ -43,6 +43,8 @@ export type RequestedTurnSettings = typeof RequestedTurnSettings.Type
 
 const sessionId = SessionId.pipe(Schema.maxLength(128))
 const messageId = MessageId.pipe(Schema.maxLength(128))
+const turnId = TurnId.pipe(Schema.maxLength(128))
+const blobId = BlobId.pipe(Schema.maxLength(128))
 const model = ServingModelId.pipe(Schema.maxLength(1024))
 const reasoningEffort = optional(ResponseReasoningEffort.pipe(Schema.maxLength(32)))
 
@@ -56,31 +58,27 @@ const text = Schema.String.pipe(Schema.maxLength(1_048_576))
 
 /**
  * A message to the session: it starts a turn when the session is idle, and joins the running turn
- * at its next step otherwise. The model is the session's for the next turn; reasoning and settings
- * apply to the turn the message starts.
+ * at its next step otherwise. The model and settings apply to the next step / turn.
  */
 export const SendMessagePayload = Schema.Struct({
   sessionId,
   messageId,
   text,
   uploads: RawMessageUploads,
-  savedAttachments: Schema.Array(AttachmentId).pipe(Schema.maxItems(20)),
+  savedBlobs: Schema.Array(blobId).pipe(Schema.maxItems(20)),
   mentions: Schema.Array(RawMentionOccurrence).pipe(Schema.maxItems(50)),
   model,
   reasoningEffort,
   settings: RequestedTurnSettings,
 }).pipe(Schema.filter((payload) =>
-  payload.text.trim().length > 0 || payload.uploads.length > 0 || payload.savedAttachments.length > 0 || "Enter a message first."))
+  payload.text.trim().length > 0 || payload.uploads.length > 0 || payload.savedBlobs.length > 0 || "Enter a message first."))
 export type SendMessagePayload = typeof SendMessagePayload.Type
 
 export const SessionMessagePayload = Schema.Struct({ sessionId, messageId })
 export type SessionMessagePayload = typeof SessionMessagePayload.Type
 
-export const StopTurnPayload = Schema.Struct({ sessionId, stopId: StopId.pipe(Schema.maxLength(128)) })
+export const StopTurnPayload = Schema.Struct({ sessionId, turnId })
 export type StopTurnPayload = typeof StopTurnPayload.Type
-
-export const SelectModelPayload = Schema.Struct({ sessionId, model })
-export type SelectModelPayload = typeof SelectModelPayload.Type
 
 /** The longest title a conversation can have. */
 export const SESSION_TITLE_MAX_LENGTH = 200
@@ -100,14 +98,14 @@ export type ListSessionsPayload = typeof ListSessionsPayload.Type
 
 export const ReadToolOutputPayload = Schema.Struct({
   sessionId,
-  callId: ToolCallId.pipe(Schema.maxLength(128)),
+  blobId,
   offset: Schema.NonNegativeInt,
   limit: Schema.Number.pipe(Schema.int(), Schema.between(1, 5000)),
 })
 export type ReadToolOutputPayload = typeof ReadToolOutputPayload.Type
 
-export const ReadAttachmentPayload = Schema.Struct({ sessionId, attachmentId: AttachmentId.pipe(Schema.maxLength(128)) })
-export type ReadAttachmentPayload = typeof ReadAttachmentPayload.Type
+export const ReadBlobPayload = Schema.Struct({ sessionId, blobId })
+export type ReadBlobPayload = typeof ReadBlobPayload.Type
 
 const failures = Schema.Union(SessionNotFound, InvalidSessionRequest, SessionStorageFailed)
 
@@ -129,22 +127,17 @@ export const Session = {
     success: Schema.Void,
     error: failures,
   }).pipe(replaySafe),
-  /** Takes a pending message back; its text and attachments return to the composer. */
+  /** Takes a pending message back; its parts return to the composer. */
   withdraw: Rpc.make("WithdrawMessage", {
     payload: SessionMessagePayload,
     success: WithdrawnMessage,
     error: failures,
   }).pipe(replaySafe),
-  /** Stops the running turn; its pending messages return to the composer. Stopping an idle session does nothing. */
+  /** Stops the running turn; its pending messages return to the composer. Stopping an idle or already-stopped turn returns its frozen withdrawn set. */
   stop: Rpc.make("StopTurn", {
     payload: StopTurnPayload,
     success: Schema.Array(WithdrawnMessage),
     error: failures,
-  }).pipe(replaySafe),
-  selectModel: Rpc.make("SelectModel", {
-    payload: SelectModelPayload,
-    success: Schema.Void,
-    error: Schema.Union(SessionNotFound, InvalidSessionRequest, ServableModelsUnavailable, SessionStorageFailed),
   }).pipe(replaySafe),
   rename: Rpc.make("RenameSession", {
     payload: RenameSessionPayload,
@@ -162,9 +155,9 @@ export const Session = {
     success: ToolOutputPage,
     error: failures,
   }).pipe(replaySafe),
-  readAttachment: Rpc.make("ReadAttachment", {
-    payload: ReadAttachmentPayload,
-    success: AttachmentBytes,
+  readBlob: Rpc.make("ReadBlob", {
+    payload: ReadBlobPayload,
+    success: BlobBytes,
     error: failures,
   }).pipe(replaySafe),
   listModelDefaults: Rpc.make("ListModelDefaults", {

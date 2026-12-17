@@ -1,15 +1,13 @@
 import { Schema } from "effect"
-import { LivePhase } from "./model-call"
+import { LivePhase, ResponseTimings, ResponseUsage } from "./model-call"
 import { optional, tagged } from "./codec"
-import { Attachment, CompactionOutcome, SavedImage, StepOutcome, ToolOutputCut } from "./agent-event"
+import { CompactionOutcome, StepOutcome, ToolCallOutcome, UserPart } from "./agent-event"
 import { CompactionId, MessageId, SessionId, StepId, ToolCallId, TurnId } from "./identifier"
 import { ServingModelId } from "./serving-usage"
-import { ResponseTimings, ResponseUsage } from "./model-call"
-import { ToolDisplay } from "./tool-display"
 
-// What a session's watchers see (spec 5.1): the transcript, its pending messages, and what is
-// happening now. It is a fold of the session's log; clients never see raw events. It is sent as
-// JSON patches over its decoded form, so it holds plain values only: times are epoch milliseconds.
+// What a session's watchers see: the transcript, its pending messages, and what is happening now.
+// It is a fold of the session's log; clients never see raw events. It is sent as JSON patches over
+// its decoded form, so it holds plain values only: times are epoch milliseconds.
 
 const Millis = Schema.NonNegative
 
@@ -26,24 +24,12 @@ export const OutputPart = Schema.Struct({
 })
 export type OutputPart = typeof OutputPart.Type
 
-export const ToolCallResult = Schema.Union(
-  tagged("success", {
-    display: ToolDisplay,
-    preview: Schema.String,
-    images: Schema.Array(SavedImage),
-    cut: optional(ToolOutputCut),
-  }),
-  tagged("error", { message: Schema.String }),
-  tagged("interrupted", { by: Schema.Literal("user", "steer", "shutdown"), started: Schema.Boolean }),
-)
-export type ToolCallResult = typeof ToolCallResult.Type
-
 export const ToolCallEntry = Schema.Struct({
   id: ToolCallId,
   name: Schema.String,
   input: Schema.String,
   started: optional(Millis),
-  end: optional(Schema.Struct({ time: Millis, result: ToolCallResult })),
+  end: optional(Schema.Struct({ time: Millis, outcome: ToolCallOutcome })),
 })
 export type ToolCallEntry = typeof ToolCallEntry.Type
 
@@ -58,8 +44,7 @@ export type StepEnd = typeof StepEnd.Type
 export const UserEntry = tagged("user", {
   id: MessageId,
   time: Millis,
-  text: Schema.String,
-  attachments: Schema.Array(Attachment),
+  parts: Schema.Array(UserPart),
 })
 export type UserEntry = typeof UserEntry.Type
 
@@ -77,7 +62,12 @@ export type StepEntry = typeof StepEntry.Type
 export const CompactionEntry = tagged("compaction", {
   id: CompactionId,
   started: Millis,
-  end: optional(Schema.Struct({ time: Millis, outcome: CompactionOutcome })),
+  end: optional(Schema.Struct({
+    time: Millis,
+    outcome: CompactionOutcome,
+    usage: optional(ResponseUsage),
+    timings: optional(ResponseTimings),
+  })),
 })
 export type CompactionEntry = typeof CompactionEntry.Type
 
@@ -87,7 +77,7 @@ export type ModelSwitchedEntry = typeof ModelSwitchedEntry.Type
 export const NoticeEntry = tagged("notice", {
   time: Millis,
   turnId: TurnId,
-  kind: Schema.Literal("stopped", "closed", "tool_limit", "failed"),
+  kind: Schema.Literal("stopped", "closed", "tool_limit", "failed", "compaction_failed"),
 })
 export type NoticeEntry = typeof NoticeEntry.Type
 
@@ -97,8 +87,7 @@ export type TranscriptEntry = typeof TranscriptEntry.Type
 export const PendingMessage = Schema.Struct({
   id: MessageId,
   time: Millis,
-  text: Schema.String,
-  attachments: Schema.Array(Attachment),
+  parts: Schema.Array(UserPart),
 })
 export type PendingMessage = typeof PendingMessage.Type
 
@@ -141,6 +130,7 @@ export type SessionSummary = typeof SessionSummary.Type
 
 export const SessionView = Schema.Struct({
   session: SessionSummary,
+  activeTurnId: optional(TurnId),
   model: optional(ServingModelId),
   context: ContextUsage,
   transcript: Transcript,

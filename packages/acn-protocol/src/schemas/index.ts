@@ -19,7 +19,19 @@ export * from "./remote-access"
 
 export * from "./identifier"
 export * from "./model-ids"
-export * from "./model-call"
+export {
+  ModelFailureType,
+  ModelFailure as ModelCallFailure,
+  ResponseUsage,
+  ResponseTimings,
+  decodeRate,
+  tokensPerSecond,
+  engineMetrics,
+  ResponseReasoningEffort,
+  ResponsePhase,
+  LiveProgress,
+  LivePhase,
+} from "./model-call"
 export * from "./tool-display"
 export * from "./agent-event"
 export * from "./transcript"

@@ -1,72 +1,57 @@
 import { Schema } from "effect"
 import { optional, tagged } from "./codec"
 
-// What a finished tool call shows the user, declared by each tool next to the text the model gets
-// (spec 3.2). Presentation (labels, icons, grouping, diffs) is computed from these by clients.
+// Optional typed execution details recorded alongside tool output ContentBlock[]s,
+// discriminated by world-level operation rather than tool name.
 
 const count = Schema.NonNegativeInt
 
-export const ReadDisplay = tagged("read", {
+export const FileChange = Schema.Struct({
   path: Schema.String,
-  kind: Schema.Literal("file", "directory", "image"),
-  startLine: count,
-  endLine: count,
-  totalLines: count,
+  type: Schema.Literal("create", "edit", "delete"),
+  lines: optional(count),
+  replacements: optional(count),
+  startLine: optional(count),
+  before: optional(Schema.String),
+  after: optional(Schema.String),
 })
+export type FileChange = typeof FileChange.Type
 
-export const WriteDisplay = tagged("write", {
+export const FileReadDetails = tagged("file_read", {
   path: Schema.String,
-  lines: count,
-  created: Schema.Boolean,
-  content: Schema.String,
+  kind: Schema.Literal("file", "directory", "image", "document"),
+  startLine: optional(count),
+  endLine: optional(count),
+  totalLines: optional(count),
 })
+export type FileReadDetails = typeof FileReadDetails.Type
 
-export const EditDisplay = tagged("edit", {
-  path: Schema.String,
-  oldString: Schema.String,
-  newString: Schema.String,
-  replacements: count,
-  startLine: count,
+export const FileChangeDetails = tagged("file_change", {
+  changes: Schema.NonEmptyArray(FileChange),
 })
+export type FileChangeDetails = typeof FileChangeDetails.Type
 
-export const GlobDisplay = tagged("glob", {
-  pattern: Schema.String,
-  path: Schema.String,
-  count,
-  truncated: Schema.Boolean,
-})
-
-export const GrepDisplay = tagged("grep", {
-  pattern: Schema.String,
-  path: Schema.String,
+export const SearchDetails = tagged("search", {
+  path: optional(Schema.String),
   matches: count,
-  files: count,
+  files: optional(count),
   truncated: Schema.Boolean,
 })
+export type SearchDetails = typeof SearchDetails.Type
 
-/** A command run, with the tail of its output as a terminal would show it; calls recorded before the output was kept have none. */
-export const ShellDisplay = tagged("shell", {
-  command: Schema.String,
-  workdir: Schema.String,
+export const CommandDetails = tagged("command", {
+  workdir: optional(Schema.String),
   exitCode: optional(Schema.Int),
+  signal: optional(Schema.String),
   durationMs: Schema.NonNegative,
   timedOut: Schema.Boolean,
-  output: optional(Schema.String),
 })
+export type CommandDetails = typeof CommandDetails.Type
 
-/** A skill the agent started: its name and the folder holding its SKILL.md. */
-export const SkillDisplay = tagged("skill", {
-  name: Schema.String,
-  path: Schema.String,
-})
-
-export const ToolDisplay = Schema.Union(
-  SkillDisplay,
-  ReadDisplay,
-  WriteDisplay,
-  EditDisplay,
-  GlobDisplay,
-  GrepDisplay,
-  ShellDisplay,
+export const ToolDetails = Schema.Union(
+  FileReadDetails,
+  FileChangeDetails,
+  SearchDetails,
+  CommandDetails,
 )
-export type ToolDisplay = typeof ToolDisplay.Type
+export type ToolDetails = typeof ToolDetails.Type

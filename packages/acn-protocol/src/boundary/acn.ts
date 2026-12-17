@@ -32,7 +32,17 @@ export const RemoteMagnitudeRpcs = {
   session: Session,
   connection: Connection,
   models: Models,
-  files: Files,
+  files: {
+    listFiles: Files.listFiles,
+    readFile: Files.readFile,
+    listDirectory: Files.listDirectory,
+    writeFile: Files.writeFile,
+    checkFileExists: Files.checkFileExists,
+    watchFile: Files.watchFile,
+    resolvePath: Files.resolvePath,
+    searchMentions: Files.searchMentions,
+    searchDirectories: Files.searchDirectories,
+  },
   changes: Changes,
   configuration: {
     getModelStorage: Configuration.getModelStorage,
