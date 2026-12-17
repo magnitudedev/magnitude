@@ -732,6 +732,21 @@ pub(super) fn grow_by_slots<S>(
     grow_by_slots_gated(stores, (from, to), records, joining, changes, post, (slots, rises, None), stop, begin, None, false, || 0)
 }
 
+/// Whether host-side `Slots::point_many` repoints of newly claimed
+/// `SlabFill::Unwritten` bank/host-tier records must be fenced at
+/// `ready_at = next_unbegun()` so already-submitted device batches (`< ready_at`)
+/// never read or write them:
+/// - Boundary-parked backends (`!parks_in_kernels`, Vulkan): already-submitted
+///   batches' leading `HOST_WRITE -> COMPUTE_SHADER` barrier has already run.
+/// - Backends where plain device loads do not observe concurrent host writes
+///   (`!plain_loads_read_host_writes`, Metal): newly allocated `SlabPool`
+///   `MTLBuffer` blocks are only resident for command buffers committed after
+///   `MTLResidencySet::commit()`, and cached lines of the slab address table
+///   inside an already-executing command buffer can still hold `pool.absent`.
+pub(super) const fn fence_host_repoints(backend: seismic::BackendName) -> bool {
+    !backend.parks_in_kernels() || !backend.plain_loads_read_host_writes()
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn grow_by_slots_gated<S>(
     stores: &Arc<Stores>,
@@ -821,13 +836,13 @@ pub(super) fn grow_by_slots_gated<S>(
             Err(refusal) => return Grown { at: reached, joined, cut: Cut::Refused(refusal), spent },
         };
         // If any group repointed its slab table via `moves::submit` on the
-        // device compute queue, or on boundary-parked backends
-        // (`fence_host_repoints`, i.e. `!parks_in_kernels` Vulkan) where even
-        // a host-written `Slots::point_many` update to a mapped `Contract::Upload`
-        // / `Contract::Shared` slab table is invisible to already-submitted
-        // batches (`< ready_at`) whose leading `HOST_WRITE -> COMPUTE_SHADER`
-        // barrier already executed, hold the new `SlabFill::Unwritten` records
-        // `Pending { ready_at }` until `Steps::frontier() >= ready_at`.
+        // device compute queue, or on backends where host-written
+        // `Slots::point_many` repoints are unsafe for already-submitted
+        // batches (`fence_host_repoints`: Vulkan `!parks_in_kernels`, and Metal
+        // `!plain_loads_read_host_writes` whose `MTLResidencySet::commit()`
+        // only covers command buffers committed after it), hold the new
+        // `SlabFill::Unwritten` records `Pending { ready_at }` until
+        // `Steps::frontier() >= ready_at`.
         let ready_at = if deferred || fence_host_repoints { next_unbegun() } else { 0 };
         let joining_at = Instant::now();
         spent.claim += joining_at - claiming;
@@ -1830,7 +1845,7 @@ impl ExpertBank {
                 BankTier::Host => Some(&host_guard),
                 BankTier::Bank => Some(&device_bank_guard),
             };
-            let fence_host_repoints = !device.backend().parks_in_kernels();
+            let fence_host_repoints = fence_host_repoints(device.backend());
             grow_by_slots_gated(
                 &stores,
                 (from, to),

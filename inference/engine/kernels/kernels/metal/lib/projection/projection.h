@@ -2317,7 +2317,9 @@ inline void gemm_tall_run(thread const In &in, thread const Weights<W> &w, threa
     if (stager)
         gemm_tall_stage_group<W, U, PAIRED, KS, NS, items>(w, u, first, rows, 0, true, stage, thread_index, runs);
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    uint start0 = min(row0, m_rows - 16u), start1 = min(row0 + 16u, m_rows - 16u);
+    const uint max_start = m_rows > 16u ? m_rows - 16u : 0u;
+    const uint start0 = min(row0, max_start), start1 = min(row0 + 16u, max_start);
+    const bool live1 = live && row0 + 16u < m_rows;
     device E *base = reinterpret_cast<device E *>(const_cast<device uchar *>(in.x));
     device E *base0 = base + ulong(start0) * in.stride0, *base1 = base + ulong(start1) * in.stride0;
     for (uint group = 0; group < groups; ++group) {
@@ -2330,10 +2332,12 @@ inline void gemm_tall_run(thread const In &in, thread const Weights<W> &w, threa
                 metal::array<int32_t, 2>{1, int32_t(gemm_tall_stage<KS>::pitch)});
             a_tensor a0(base0 + ulong(group * KS) * in.stride1, a_extents(),
                 metal::array<int32_t, 2>{int32_t(in.stride1), int32_t(in.stride0)});
-            a_tensor a1(base1 + ulong(group * KS) * in.stride1, a_extents(),
-                metal::array<int32_t, 2>{int32_t(in.stride1), int32_t(in.stride0)});
             op.run(a0, b, upper);
-            op.run(a1, b, lower);
+            if (live1) {
+                a_tensor a1(base1 + ulong(group * KS) * in.stride1, a_extents(),
+                    metal::array<int32_t, 2>{int32_t(in.stride1), int32_t(in.stride0)});
+                op.run(a1, b, lower);
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
@@ -2346,7 +2350,7 @@ inline void gemm_tall_run(thread const In &in, thread const Weights<W> &w, threa
                 continue;
             auto index = acc.get_multidimensional_index(e);
             uint m = start + uint(index[1]), n = uint(index[0]);
-            if (m < own)
+            if (m < own || m >= m_rows)
                 continue;
             if (!PAIRED)
                 emit(m - m0, n, acc[e], 0.0f);
@@ -2355,7 +2359,8 @@ inline void gemm_tall_run(thread const In &in, thread const Weights<W> &w, threa
         }
     };
     publish(row0, start0, upper);
-    publish(row0 + 16u, start1, lower);
+    if (live1)
+        publish(row0 + 16u, start1, lower);
 }
 #else
 template <typename A>

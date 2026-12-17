@@ -51,8 +51,21 @@ fn affine_encode[W, N, C](x: &tensor[W] f32, codes: &mut tensor[N] u32,
             if i < W:
                 low = min(low, x[i])
                 high = max(high, x[i])
-        let zero = f16(low)
-        let scale = f16((high - low) / f32(levels))
+        let mut zero = f16(low)
+        let mut scale = f16((high - low) / f32(levels))
+        if low > -inf and low < inf and high > -inf and high < inf:
+            let clow = select(low < -65504.0, -65504.0, select(low > 65504.0, 65504.0, low))
+            let chigh = select(high < -65504.0, -65504.0, select(high > 65504.0, 65504.0, high))
+            zero = f16(clow)
+            scale = f16((chigh - clow) / f32(levels))
+            if fma(f32(levels), f32(scale), f32(zero)) > 65504.0:
+                scale = f16((65504.0 - f32(zero)) / f32(levels))
+                if fma(f32(levels), f32(scale), f32(zero)) > 65504.0:
+                    let s = f32(scale)
+                    let bits = bitcast_u32(s)
+                    let exp = (bits >> u32(23)) & u32(255)
+                    let ulp = select((bits & u32(8388607)) != u32(0), bitcast_f32((exp - u32(10)) << u32(23)), bitcast_f32((exp - u32(11)) << u32(23)))
+                    scale = f16(s - ulp)
         let mut inverse = 0.0
         if f32(scale) > 0.0:
             inverse = 1.0 / f32(scale)

@@ -59,8 +59,22 @@ fn encode(x: &[f32], bits: u32) -> (Vec<u32>, Vec<u16>) {
     for (group, values) in x.chunks_exact(GROUP).enumerate() {
         let low = values.iter().copied().fold(f32::INFINITY, f32::min);
         let high = values.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-        let zero = f16_bits(low);
-        let scale = f16_bits((high - low) / levels as f32);
+        let (zero, scale) = if low.is_finite() && high.is_finite() {
+            let clow = low.clamp(-65504.0, 65504.0);
+            let chigh = high.clamp(-65504.0, 65504.0);
+            let zero = f16_bits(clow);
+            let base = f16_to_f32(zero);
+            let mut scale = f16_bits((chigh - clow) / levels as f32);
+            if (levels as f32).mul_add(f16_to_f32(scale), base) > 65504.0 {
+                scale = f16_bits((65504.0 - base) / levels as f32);
+                if (levels as f32).mul_add(f16_to_f32(scale), base) > 65504.0 {
+                    scale = scale.saturating_sub(1);
+                }
+            }
+            (zero, scale)
+        } else {
+            (f16_bits(low), f16_bits((high - low) / levels as f32))
+        };
         let inverse = if f16_to_f32(scale) > 0.0 {
             1.0 / f16_to_f32(scale)
         } else {
@@ -5413,4 +5427,128 @@ fn metal_direct_worklist_prefill_k8v4_matches_reference() {
         73,
         &[("default DIRECT split=256", None, 256)],
     );
+}
+
+/// Regression for Issue #606: BF16 attention with `ValueNorm::None` and
+/// `AffineK8V4` history must keep prefill and decode outputs finite when
+/// finite BF16 values approach or exceed the F16 maximum (65504):
+/// - `low = 0, high = 65500` where `f16((high - low) / 15) = 4368` previously
+///   overflowed `15 * 4368 = 65520 -> +Inf` in F16 `decode_pair` and poisoned
+///   causal-masked rows via `0.0 * +Inf = NaN`.
+/// - `|v| > 65504` (e.g. `-70000`, `+80000`, `+1_000_000`) previously produced
+///   infinite `zero` or `scale` in `affine_encode` / `quantize` (`0 * +Inf = NaN`).
+///
+/// Genuine upstream `NaN` must still propagate rather than being silently masked.
+#[test]
+fn affine_k8v4_large_bf16_values_stay_finite_in_prefill_and_decode() {
+    let geometry = Geometry { kv: 1, g: 4, p: 32, s: 64 }; // w = 128
+    let w = geometry.w();
+    let m = 8usize;
+    let hist = 4usize;
+    let rows = (0..m as i32)
+        .map(|row| Row {
+            spans: vec![(0, hist as i32)],
+            fresh: (0, row + 1),
+            destination: hist as i32 + row,
+            position: hist as i32 + row,
+        })
+        .collect::<Vec<_>>();
+
+    let all_devices = seismic_native_tests::devices(&[
+        BackendName::Metal,
+        BackendName::Cuda,
+        BackendName::Vulkan,
+        BackendName::Cpu,
+    ]);
+    for device in all_devices {
+        let backend = device.backend();
+        let configs: Vec<_> = prefill_configs(backend, geometry).into_iter().take(2).collect();
+        for &(label, low_v, high_v) in &[
+            ("f16-rounding-overshoot-65500", 0.0f32, 65500.0f32),
+            ("bf16-beyond-f16-max", -70000.0f32, 80000.0f32),
+            ("bf16-scale-overflow-1e6", 0.0f32, 1_000_000.0f32),
+        ] {
+            let mut case = Case::new(geometry, hist + m, 1, &rows, 606);
+            // Place extreme finite BF16 values in the last fresh row so earlier
+            // causal rows mask it with p = 0 and the last row attends to it.
+            let last = (m - 1) * geometry.kv * w;
+            for i in 0..GROUP {
+                case.value[last + i] = if i == 0 { low_v } else if i == 1 { high_v } else { 1.0 };
+            }
+            let encoded = Encoded::new(case);
+            for config in &configs {
+                let kernel = prefill_kernel(&device, geometry, config);
+                let mut bound = Bound::new(&device, &encoded);
+                let out = kernel
+                    .call(&bound.charges, prefill_args!(bound, encoded.case))
+                    .unwrap()
+                    .value;
+                let vals = bf16_values(&out);
+                let nonfinite = vals.iter().filter(|v| !v.is_finite()).count();
+                assert_eq!(
+                    nonfinite, 0,
+                    "{backend:?} {label} ({config:?}): attention_prefill_k8v4 produced {nonfinite}/{} non-finite outputs",
+                    vals.len()
+                );
+                // Also verify stored value coefficients are finite F16 values.
+                let v_coeffs = halves(&bound.value_coefficients);
+                for (idx, &bits) in v_coeffs.iter().enumerate() {
+                    let f = f16_to_f32(bits);
+                    assert!(
+                        f.is_finite(),
+                        "{backend:?} {label} ({config:?}): value_coefficients[{idx}] is non-finite (bits=0x{bits:04x})"
+                    );
+                }
+            }
+            // Follow with a decode step reading the appended large-value row from history.
+            let decode_rows = vec![Row {
+                spans: vec![(0, (hist + m) as i32)],
+                fresh: (0, 1),
+                destination: (hist + m) as i32,
+                position: (hist + m) as i32,
+            }];
+            let mut dec_case = Case::new(geometry, hist + m + 1, 1, &decode_rows, 607);
+            let hist_row = (hist + m - 1) * geometry.kv * w;
+            for i in 0..GROUP {
+                dec_case.history_value[hist_row + i] =
+                    if i == 0 { low_v } else if i == 1 { high_v } else { 1.0 };
+            }
+            let dec_encoded = Encoded::new(dec_case);
+            let dec_kernel = decode_kernel(&device, geometry, &[]);
+            let mut dec_bound = Bound::new(&device, &dec_encoded);
+            let dec_out = dec_kernel
+                .call(
+                    &dec_bound.charges,
+                    args!(attention_decode_k8v4, dec_bound, dec_encoded.case),
+                )
+                .unwrap()
+                .value;
+            let dec_vals = bf16_values(&dec_out);
+            let dec_nonfinite = dec_vals.iter().filter(|v| !v.is_finite()).count();
+            assert_eq!(
+                dec_nonfinite, 0,
+                "{backend:?} {label}: attention_decode_k8v4 produced {dec_nonfinite}/{} non-finite outputs",
+                dec_vals.len()
+            );
+        }
+
+        // Genuine NaN group in an attended value must still propagate (never masked).
+        let mut nan_case = Case::new(geometry, hist + m, 1, &rows, 608);
+        for i in 0..GROUP {
+            nan_case.value[i] = f32::NAN;
+        }
+        let nan_encoded = Encoded::new(nan_case);
+        let config = prefill_configs(backend, geometry).into_iter().next().unwrap();
+        let kernel = prefill_kernel(&device, geometry, &config);
+        let mut bound = Bound::new(&device, &nan_encoded);
+        let out = kernel
+            .call(&bound.charges, prefill_args!(bound, nan_encoded.case))
+            .unwrap()
+            .value;
+        let vals = bf16_values(&out);
+        assert!(
+            vals.iter().any(|v| v.is_nan()),
+            "{backend:?}: genuine NaN value group must propagate rather than being clamped"
+        );
+    }
 }

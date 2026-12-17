@@ -1647,8 +1647,15 @@ inline void prefill_prepare(Planes planes, device const Scalar *query,
         for (uint g = 0; g < G; ++g) {
             const ulong head = row * KV * G + kv_head * G + g;
             head_rotary<ATTENTION_QUERY_NORM>(query + head * ATTENTION_QUERY_STRIDE, query_norm, table, epsilon, lane, x);
-            for (uint i = 0; i < E; ++i)
-                queries[head * W + lane * E + i] = Operand(activation::Act::round(x[i]));
+            for (uint i = 0; i < E; ++i) {
+                float qv = activation::Act::round(x[i]);
+                if constexpr (metal::is_same<Operand, half>::value
+                    && !metal::is_same<activation::Act, element::F16>::value) {
+                    if (metal::isfinite(qv))
+                        qv = metal::clamp(qv, -65504.0f, 65504.0f);
+                }
+                queries[head * W + lane * E + i] = Operand(qv);
+            }
         }
     }
     if (!ATTENTION_FRESH)

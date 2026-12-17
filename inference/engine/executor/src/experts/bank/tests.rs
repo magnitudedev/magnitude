@@ -684,7 +684,20 @@ fn grow_by_slots_fences_host_repoints_on_boundary_parked_backends() {
     assert_eq!(
         *posted_ready.lock().unwrap(),
         vec![42, 42],
-        "boundary-parked growth must fence host-repointed slabs at next_unbegun even when device_repoints == 0"
+        "host-repoint fencing must hold newly grown slabs at next_unbegun even when device_repoints == 0"
     );
     changes.change(|_| drop(stores));
+}
+
+/// Regression for Issues #606 and #612: both Metal (per-CB `MTLResidencySet`
+/// snapshot + non-coherent plain loads) and Vulkan (boundary-parked
+/// submission barriers) must fence host-written `Slots::point_many` repoints
+/// of newly grown `SlabFill::Unwritten` records at `next_unbegun()`.
+#[test]
+fn fence_host_repoints_covers_metal_and_vulkan() {
+    use super::resize::fence_host_repoints;
+    assert!(fence_host_repoints(seismic::BackendName::Metal));
+    assert!(fence_host_repoints(seismic::BackendName::Vulkan));
+    assert!(!fence_host_repoints(seismic::BackendName::Cuda));
+    assert!(!fence_host_repoints(seismic::BackendName::Cpu));
 }

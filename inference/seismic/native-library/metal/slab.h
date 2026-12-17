@@ -46,9 +46,14 @@ inline typename detail::rebound<T, P>::type as(P bytes) {
     return reinterpret_cast<typename detail::rebound<T, P>::type>(bytes);
 }
 
+template <typename S = space<false>>
+inline ulong address(device const ulong *table, ulong slab_index) {
+    return reinterpret_cast<typename S::template pointer<const ulong>>(table)[slab_index];
+}
+
 template <typename T, typename S = space<false>>
 inline typename S::template pointer<T> region(device const ulong *table, ulong slab_index) {
-    return reinterpret_cast<typename S::template pointer<T>>(table[slab_index]);
+    return reinterpret_cast<typename S::template pointer<T>>(address<S>(table, slab_index));
 }
 
 // Where an expert-stacked weight's matrix is read for one use (a routed

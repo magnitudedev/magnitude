@@ -159,8 +159,27 @@ void history_quantize(const uint b, float x[ATTENTION_E], out uint w[HISTORY_LAN
             high = max(high, subgroupShuffleXor(high, offset));
         }
     }
-    const float zero = element_round(ELEMENT_F16, low);
-    const float scale = element_round(ELEMENT_F16, seismic_div_rn(high - low, float(levels)));
+    float zero, scale;
+    if (!isinf(low) && !isnan(low) && !isinf(high) && !isnan(high)) {
+        const float clow = clamp(low, -65504.0, 65504.0);
+        const float chigh = clamp(high, -65504.0, 65504.0);
+        zero = element_round(ELEMENT_F16, clow);
+        scale = element_round(ELEMENT_F16, seismic_div_rn(chigh - clow, float(levels)));
+        if (seismic_fma_rn(float(levels), scale, zero) > 65504.0) {
+            scale = element_round(ELEMENT_F16, seismic_div_rn(65504.0 - zero, float(levels)));
+            if (seismic_fma_rn(float(levels), scale, zero) > 65504.0) {
+                const uint bits = floatBitsToUint(scale);
+                const uint exp = (bits >> 23u) & 255u;
+                const float ulp = (bits & 0x7fffffu) != 0u
+                    ? uintBitsToFloat((exp - 10u) << 23u)
+                    : uintBitsToFloat((exp - 11u) << 23u);
+                scale = element_round(ELEMENT_F16, scale - ulp);
+            }
+        }
+    } else {
+        zero = element_round(ELEMENT_F16, low);
+        scale = element_round(ELEMENT_F16, seismic_div_rn(high - low, float(levels)));
+    }
     const float inverse = scale > 0.0 ? seismic_div_rn(1.0, scale) : 0.0;
     [[unroll]] for (uint j = 0u; j < HISTORY_LANE_WORDS; ++j)
         w[j] = 0u;
