@@ -2836,7 +2836,15 @@ impl Prefetch {
             return true;
         }
         let keep = self.reserve(core, true).0;
-        self.staging.records() > keep && core.directory.cover_pending()
+        if self.staging.records() <= keep {
+            return false;
+        }
+        core.directory.cover_pending_for(|group| {
+            core.groups.get(group).is_some_and(|g| g.tier.is_some())
+                && core.layers.iter().enumerate().any(|(layer_idx, layer)| {
+                    layer.group == group && core.table.staging_limit(layer_idx) > 0
+                })
+        })
     }
 
     /// Read `staged` ahead, `ahead` saying for what: into a staging record
@@ -2891,9 +2899,7 @@ impl Prefetch {
                         path_cost,
                     )
                 }
-                AheadClaim::None => {
-                    core.directory.claim_landing(target, expert, keep, ahead.taking(), (|_, _| (), |_, _| false))
-                }
+                AheadClaim::None => core.directory.claim_cover(target, expert, keep, ahead.taking()),
             };
             let Claim::Taken(grant) = claim else {
                 return Err(Short::Tier);

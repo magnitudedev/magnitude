@@ -109,9 +109,6 @@ pub struct StreamedVerifyPrior {
     /// `None` when the widest priced verify pass fits in VRAM or bank capacity
     /// is unavailable.
     pub vram_knee_rows: Option<usize>,
-    /// Whether the expert bank is actively running initial SSD -> RAM/VRAM
-    /// cover reads (`ElasticBank::cover_reading()`).
-    pub cover_reading: bool,
 }
 
 impl TwoRowPricing {
@@ -2738,7 +2735,6 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             accepts: regime.accepts,
             stand: regime.stand,
             vram_knee_rows,
-            cover_reading: bank.cover().reading,
         }))
     }
 

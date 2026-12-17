@@ -258,6 +258,14 @@ fn a_verify_pass_is_known_by_its_form() {
     assert!(!domain.verify_pass(&pass(WorkKind::Decode, 1, select_only, None)));
     assert!(!domain.verify_pass(&pass(WorkKind::Decode, 1, verify_demand, Some(crate::ChainEntry { position: 5 }))));
     assert!(!domain.verify_pass(&forward(RequestId(1), 0)));
+    // On non-fronting loads (e.g. DFlash2/DSpark), plain decode keeps
+    // `Demand::FEATURES` enabled (`taps() == true`), so it must NOT be
+    // classified as an untimed `FrontEntry::Verify` re-anchor pass; only a
+    // fronting load's 1-row feature-demanding transition is `verify_reanchor`.
+    assert_eq!(domain.is_verify_reanchor(false, false, true), domain.fronts());
+    assert!(!domain.is_verify_reanchor(true, false, true));
+    assert!(!domain.is_verify_reanchor(false, true, true));
+    assert!(!domain.is_verify_reanchor(false, false, false));
 }
 
 /// The owner's own work between flights (memory observation, and what it

@@ -2051,6 +2051,12 @@ struct DraftLoadState {
     /// VRAM/UMA back to the expert bank: suppresses neural drafting and head
     /// priming while keeping zero-cost `PLD` active.
     drafter_yielded: bool,
+    /// Whether the executor's expert bank is actively running initial SSD ->
+    /// RAM/VRAM cover reads (`ExecutorDomain::expert_cover().reading`).
+    /// Tracked independently of `Option<StreamedVerifyPrior>` so a transient
+    /// `None` prior (e.g. after a bank resize or cover-completion regime bump)
+    /// can never freeze `cover_reading = true`.
+    cover_reading: bool,
 }
 
 impl Default for DraftLoadState {
@@ -2075,6 +2081,7 @@ impl Default for DraftLoadState {
             last_draft_rate_tps: 0.0,
             last_plain_seconds: None,
             drafter_yielded: false,
+            cover_reading: false,
         }
     }
 }
@@ -2161,24 +2168,20 @@ impl DraftLoad {
                 .then_some(next_target_regime.0)
                 .flatten(),
         );
-        let cover_changed = match (state.verify_prior.as_ref(), prior.as_ref()) {
-            (Some(prev), Some(next)) => prev.cover_reading != next.cover_reading,
-            _ => false,
-        };
         let continuous_transition = match (state.verify_prior.as_ref(), prior.as_ref()) {
             (Some(prev), Some(next)) if prev_target_regime != next_target_regime => {
                 let prev_plain = prev.verify_seconds.first().copied().unwrap_or(0.0);
                 let next_plain = next.verify_seconds.first().copied().unwrap_or(0.0);
                 prev.structural_epoch == next.structural_epoch
-                    && prev.cover_reading == next.cover_reading
+                    && !state.cover_reading
                     && prev_plain > 0.0
                     && next_plain > 0.0
                     && (next_plain - prev_plain).abs() > 1e-12
             }
             _ => false,
         };
-        if prev_target_regime != next_target_regime || cover_changed {
-            if continuous_transition && !cover_changed {
+        if prev_target_regime != next_target_regime {
+            if continuous_transition {
                 let old_entries = std::mem::take(&mut state.target_costs);
                 let mut carried = BTreeMap::new();
                 let prev_prior = state.verify_prior.as_ref().expect("continuous_transition requires prev prior");
@@ -2210,13 +2213,6 @@ impl DraftLoad {
                     }
                 }
                 state.target_costs = carried;
-            } else if cover_changed {
-                state.target_costs.clear();
-                state.plain_seconds = 0.0;
-                state.streamed_draft_streak = 0;
-                state.streamed_plain_backoff = 0;
-                state.streamed_plain_settling = false;
-                state.last_plain_seconds = None;
             } else {
                 state
                     .target_costs
@@ -2278,6 +2274,29 @@ impl DraftLoad {
         self.lock().drafter_yielded
     }
 
+    /// Observe whether the expert bank is actively running initial SSD ->
+    /// RAM/VRAM cover reads. Always called on every decode step regardless of
+    /// whether `streamed_verify_prior()` is `Some` or `None`, so cover-read
+    /// deferral can never freeze across a transient `None` prior.
+    pub fn observe_cover_reading(&self, cover_reading: bool) {
+        let mut state = self.lock();
+        if state.cover_reading == cover_reading {
+            return;
+        }
+        state.cover_reading = cover_reading;
+        state.target_costs.clear();
+        state.plain_seconds = 0.0;
+        state.streamed_draft_streak = 0;
+        state.streamed_plain_backoff = 0;
+        state.streamed_plain_settling = false;
+        state.last_plain_seconds = None;
+    }
+
+    /// Whether the expert bank is currently reported as running cover reads.
+    pub fn cover_reading(&self) -> bool {
+        self.lock().cover_reading
+    }
+
     /// Snapshot of live adaptive drafting streaks and throughput for runtime
     /// drafter memory yield evaluation.
     pub fn runtime_stats(&self) -> DraftRuntimeStats {
@@ -2308,6 +2327,7 @@ pub struct DraftRuntimeStats {
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct DraftSummary {
     pub plain_rounds: u64,
+    pub cover_plain_rounds: u64,
     pub neural_rounds: u64,
     pub pld_rounds: u64,
     pub total_committed: u64,
@@ -2545,6 +2565,7 @@ pub struct DraftController {
     last_round_target_seconds: f64,
     last_round_was_neural: bool,
     last_round_was_pld: bool,
+    last_round_was_cover_plain: bool,
     last_round_was_plain_probe: bool,
     /// Pass 2 follow-up of a 2-pass plain probe started from drafting
     /// (`Switch::Leave`): Pass 1 absorbs the unpipelined transition (skipped
@@ -2620,6 +2641,7 @@ impl DraftController {
             last_round_target_seconds: 0.0,
             last_round_was_neural: false,
             last_round_was_pld: false,
+            last_round_was_cover_plain: false,
             last_round_was_plain_probe: false,
             plain_probe_followup: false,
         }
@@ -2978,7 +3000,25 @@ impl DraftController {
         self.last_round_target_seconds = 0.0;
         self.last_round_was_neural = false;
         self.last_round_was_pld = false;
+        self.last_round_was_cover_plain = false;
         self.last_round_was_plain_probe = false;
+        if self.load.lock().cover_reading {
+            // While initial SSD -> RAM/VRAM cover reads are actively warming
+            // the expert bank, run single-row plain decode so multi-row
+            // verification never multiplies cold SSD misses by 4-8x while the
+            // drafter's cross-attention KV cache stays warm via `taps() == true`.
+            self.switch = SwitchStage::Ready;
+            self.plain_probe_followup = false;
+            self.chosen = Some(false);
+            self.choice = RoundChoice {
+                generated: 0,
+                verified: 0,
+                look: false,
+            };
+            self.timing.expected = ExpectedLaunch::Target;
+            self.last_round_was_cover_plain = true;
+            return DraftDecision::Plain;
+        }
         if self.load.drafter_yielded() {
             self.switch = SwitchStage::Ready;
             self.plain_probe_followup = false;
@@ -3046,22 +3086,6 @@ impl DraftController {
                 }
             }
             drop(load);
-            self.chosen = Some(false);
-            self.choice = RoundChoice {
-                generated: 0,
-                verified: 0,
-                look: false,
-            };
-            self.timing.expected = ExpectedLaunch::Target;
-            return DraftDecision::Plain;
-        }
-        if self.load.lock().verify_prior.as_ref().is_some_and(|p| p.cover_reading) {
-            // While initial SSD -> RAM/VRAM cover reads are actively warming
-            // the expert bank, run single-row plain decode so multi-row neural
-            // verification never multiplies cold SSD misses by 4-8x while the
-            // drafter's cross-attention KV cache stays warm via `taps() == true`.
-            self.switch = SwitchStage::Ready;
-            self.plain_probe_followup = false;
             self.chosen = Some(false);
             self.choice = RoundChoice {
                 generated: 0,
@@ -3811,6 +3835,9 @@ impl DraftController {
             self.summary.neural_rounds += 1;
         } else {
             self.summary.plain_rounds += 1;
+            if self.last_round_was_cover_plain {
+                self.summary.cover_plain_rounds += 1;
+            }
         }
         let mut state = self.load.lock();
         if self.last_round_was_neural
@@ -3955,11 +3982,10 @@ impl DraftController {
             return;
         };
         let load_state = &mut *load;
-        let verify_prior = load_state.verify_prior.as_ref();
         // Never record cold SSD cover-read latencies into steady-state
         // `target_costs` / `last_plain_seconds` (or insert empty buckets) so a
         // 32 ms cold stall cannot poison `pure_verify(1)` once warming finishes.
-        if verify_prior.is_some_and(|p| p.cover_reading) {
+        if load_state.cover_reading {
             self.last_round_target_seconds = took;
             if size <= self.sequences.max(1) && self.choice.generated == 0 {
                 self.summary.plain_seconds += took;
@@ -3970,6 +3996,7 @@ impl DraftController {
             }
             return;
         }
+        let verify_prior = load_state.verify_prior.as_ref();
         let streamed = verify_prior.is_some()
             || load_state
                 .launch_prices

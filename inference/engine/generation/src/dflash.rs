@@ -160,6 +160,11 @@ impl Method for DFlash {
             adaptive.set_drafter_yielded(yielded);
         }
     }
+    fn observe_cover_reading(&self, cover_reading: bool) {
+        if let Some(adaptive) = &self.adaptive {
+            adaptive.observe_cover_reading(cover_reading);
+        }
+    }
     fn draft_runtime_stats(&self) -> Option<crate::DraftRuntimeStats> {
         self.adaptive.as_deref().map(DraftLoad::runtime_stats)
     }

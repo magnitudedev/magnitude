@@ -429,6 +429,10 @@ pub trait Method: Send + Sync {
     /// Notify the method whether the executor has runtime-yielded the drafter's
     /// memory back to the expert bank.
     fn observe_drafter_yielded(&self, _yielded: bool) {}
+    /// Notify the method whether the executor's expert bank is actively running
+    /// initial SSD -> RAM/VRAM cover reads (updated unconditionally on every
+    /// decode step, decoupled from `Option<StreamedVerifyPrior>`).
+    fn observe_cover_reading(&self, _cover_reading: bool) {}
     /// Live adaptive drafting snapshot for runtime drafter memory yield
     /// (`None` for fixed/non-adaptive methods).
     fn draft_runtime_stats(&self) -> Option<DraftRuntimeStats> {

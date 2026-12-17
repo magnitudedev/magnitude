@@ -3461,9 +3461,16 @@ impl<F: ProgramFamily> Service<F> {
                 .streamed_verify_prior(requests.len())
                 .map_err(|error| (None, classify_domain_error(error)))?;
             let partial_bank = self.domain.is_partial_expert_bank();
+            let cover_reading = self.domain.expert_cover().is_some_and(|cover| cover.reading);
             let prices = self.domain.launch_prices().cloned();
             for id in &requests {
                 let gen = self.requests[id].state.generation();
+                // Always propagate live `cover_reading` unconditionally on every
+                // decode step, decoupled from `Option<StreamedVerifyPrior>`, so
+                // a transient `None` prior on a partial bank (e.g. right after
+                // cover completion or a bank resize) can never freeze
+                // `cover_reading = true`.
+                gen.observe_cover_reading(cover_reading);
                 // On a partial expert bank, `streamed_verify_prior()` temporarily
                 // returns `None` right after a bank resize until the watcher
                 // observes its first post-resize shadow miss. Never wipe proven

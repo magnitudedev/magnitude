@@ -4797,19 +4797,20 @@ fn cover_reading_defers_neural_verify_and_never_poisons_steady_plain() {
     use crate::DraftDecision;
 
     let load = Arc::new(DraftLoad::default());
+    load.observe_cover_reading(true);
     load.observe_streamed(Some(StreamedVerifyPrior {
         regime_epoch: 1,
         structural_epoch: 1,
         verify_seconds: vec![0.010, 0.015, 0.020, 0.025],
-        cover_reading: true,
         ..Default::default()
     }));
     let mut ctrl = DraftController::new(5, Arc::clone(&load));
     let ctx = CONTEXT.next_power_of_two();
 
     // 1. While `cover_reading == true`, `generate_with_pld` runs single-row
-    //    plain decode (never amplifying cold SSD misses with multi-row verify)
-    //    and cold 32.5 ms stalls never pollute `target_costs`.
+    //    plain decode (never amplifying cold SSD misses with multi-row verify),
+    //    records `cover_plain_rounds`, and cold 32.5 ms stalls never pollute
+    //    `target_costs`.
     for _ in 0..4 {
         assert_eq!(
             ctrl.generate_with_pld(5, CONTEXT, true, 0),
@@ -4823,6 +4824,7 @@ fn cover_reading_defers_neural_verify_and_never_poisons_steady_plain() {
         );
         ctrl.committed(&[TokenId(42)]);
     }
+    assert_eq!(ctrl.summary().cover_plain_rounds, 4);
     assert!(
         load.lock().target_costs.get(&(TargetRegimeId(Some(1)), ctx, 1)).is_none(),
         "cold cover_reading stalls must never pollute target_costs"
@@ -4830,13 +4832,7 @@ fn cover_reading_defers_neural_verify_and_never_poisons_steady_plain() {
 
     // 2. Once `cover_reading` flips `true -> false`, `DraftController` resets
     //    cleanly and immediately enables neural drafting on the warm bank.
-    load.observe_streamed(Some(StreamedVerifyPrior {
-        regime_epoch: 1,
-        structural_epoch: 1,
-        verify_seconds: vec![0.010, 0.015, 0.020, 0.025],
-        cover_reading: false,
-        ..Default::default()
-    }));
+    load.observe_cover_reading(false);
     assert!(
         matches!(
             ctrl.generate_with_pld(5, CONTEXT, true, 0),
@@ -4846,17 +4842,79 @@ fn cover_reading_defers_neural_verify_and_never_poisons_steady_plain() {
     );
 }
 
+/// Regression for FIX-3b: `cover_reading` is tracked independently of
+/// `Option<StreamedVerifyPrior>` so:
+/// 1. Cold startup defers multi-row verify while `cover_reading == true` even
+///    before `streamed_verify_prior()` has returned `Some(...)`;
+/// 2. When cover finishes (`observe_cover_reading(false)`) while a partial
+///    bank's `streamed_verify_prior()` is transiently `None` (so `owner.rs`
+///    preserves the existing `verify_prior` without calling
+///    `observe_streamed_prior`), `cover_reading` clears immediately and
+///    neural drafting / PLD / Trigger A resume without ever locking out.
+#[test]
+fn cover_reading_clears_across_transient_none_prior_on_partial_bank() {
+    use crate::DraftDecision;
+
+    let load = Arc::new(DraftLoad::default());
+    let mut ctrl = DraftController::new(5, Arc::clone(&load));
+
+    // 1. Cold start: `verify_prior` is still `None`, but `cover_reading == true`
+    //    already defers neural/PLD verify immediately.
+    load.observe_cover_reading(true);
+    assert_eq!(
+        ctrl.generate_with_pld(5, CONTEXT, true, 4),
+        DraftDecision::Plain,
+        "cover_reading must defer both neural and PLD verify even before first StreamedVerifyPrior"
+    );
+    ctrl.timed(
+        TimedLaunch::Target,
+        Some(LaunchDuration::settled(Duration::from_micros(30_000))),
+        1,
+        1,
+    );
+    ctrl.committed(&[TokenId(1)]);
+    assert_eq!(ctrl.summary().cover_plain_rounds, 1);
+
+    // 2. Request 2 observes a streamed prior while cover is still running.
+    load.observe_streamed(Some(StreamedVerifyPrior {
+        regime_epoch: 1,
+        structural_epoch: 1,
+        verify_seconds: vec![0.010, 0.015, 0.020, 0.025],
+        ..Default::default()
+    }));
+    assert_eq!(
+        ctrl.generate_with_pld(5, CONTEXT, true, 4),
+        DraftDecision::Plain
+    );
+    ctrl.committed(&[TokenId(2)]);
+    assert_eq!(ctrl.summary().cover_plain_rounds, 2);
+
+    // 3. Cover finishes (`observe_cover_reading(false)`) while
+    //    `streamed_verify_prior()` returns `None` on a partial bank (so
+    //    `observe_streamed` is NOT called at all!). Drafting must resume
+    //    immediately on the very next decode round.
+    load.observe_cover_reading(false);
+    assert!(!load.cover_reading());
+    assert!(
+        matches!(
+            ctrl.generate_with_pld(5, CONTEXT, true, 0),
+            DraftDecision::Neural(g) if g > 0
+        ),
+        "neural drafting must resume immediately when cover_reading clears even without a new StreamedVerifyPrior"
+    );
+}
+
 #[test]
 fn dflash_adaptive_keeps_taps_on_plain_rounds_and_suppresses_when_yielded() {
     use crate::{DFlash, Method};
 
     let dflash = DFlash::new("dflash-taps-test", 5).unwrap().adaptive();
     // Force plain rounds via cover_reading while drafter is still live in VRAM.
+    dflash.observe_cover_reading(true);
     dflash.observe_streamed_prior(Some(StreamedVerifyPrior {
         regime_epoch: 1,
         structural_epoch: 1,
         verify_seconds: vec![0.010, 0.015, 0.020, 0.025],
-        cover_reading: true,
         ..Default::default()
     }));
     let state = dflash.create(None).unwrap();

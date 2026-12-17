@@ -5460,3 +5460,44 @@ fn disjoint_vram_plus_ram_cover_fills_all_non_vram_experts_without_thrash() {
         );
     }
 }
+
+/// `cover_pending_for` must return `false` when no eligible group has a
+/// pending cover read (e.g. when a group lacks a host tier or its staging
+/// limit cannot exceed the demand reserve), preventing `Prefetch::covering()`
+/// from reporting `reading == true` when `Prefetch::cover()` can issue zero
+/// reads.
+#[test]
+fn cover_pending_for_excludes_ineligible_groups() {
+    let map_words = magnitude_kernels::constants::MAP_WORDS;
+    let bank_maps = vec![StampedMap::new(cpu_words(&[8, map_words], 0))];
+    let tier_maps = vec![crate::experts::map::LandingMap::Tier(cpu_words(&[8], -1))];
+    let mut dir = Directory::new(
+        &[4],
+        &[0],
+        &[8],
+        HostTier {
+            records: vec![8],
+            lent: vec![0],
+            reserve: 0,
+            placement: Placement::Tier { bank_maps, tier_maps, lent: (0, 0), stage_slots: vec![0] },
+        },
+    );
+    assert!(dir.cover_pending(), "covering tier with 8 lacked experts is pending");
+    assert!(
+        !dir.cover_pending_for(|_| false),
+        "ineligible group must not report cover_pending"
+    );
+    assert!(
+        dir.cover_pending_for(|group| group == 0),
+        "eligible group 0 reports cover_pending"
+    );
+    // Once all 8 experts are landed, cover_pending_for is false even when eligible.
+    for e in 0..8 {
+        let Claim::Taken(grant) = dir.claim_cover(0, e, 0, Taking::Out) else {
+            panic!("expected slot for expert {e}");
+        };
+        grant.map();
+        dir.landed(0, HostRecord(grant.record()), e, None);
+    }
+    assert!(!dir.cover_pending_for(|group| group == 0));
+}

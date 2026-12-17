@@ -1808,6 +1808,12 @@ impl Generation {
         self.method_factory.observe_drafter_yielded(yielded);
     }
 
+    /// Notify this generation's method whether the executor's expert bank is
+    /// actively running initial SSD -> RAM/VRAM cover reads.
+    pub fn observe_cover_reading(&self, cover_reading: bool) {
+        self.method_factory.observe_cover_reading(cover_reading);
+    }
+
     /// Live adaptive drafting snapshot for runtime drafter memory yield.
     pub fn draft_runtime_stats(&self) -> Option<DraftRuntimeStats> {
         self.method_factory.draft_runtime_stats()
@@ -1848,13 +1854,14 @@ impl Generation {
             0.0
         };
         tracing::info!(
-            "draft summary (request {}): mode={} rounds={} (plain={} neural={} pld={}) committed={} verified={} accepted={} avg_acc={:.2} plain_ms={:.1} draft_ms={:.1} verify_ms={:.1} yielded={}",
+            "draft summary (request {}): mode={} rounds={} (plain={} neural={} pld={} cover_plain={}) committed={} verified={} accepted={} avg_acc={:.2} plain_ms={:.1} draft_ms={:.1} verify_ms={:.1} yielded={}",
             request.0,
             mode,
             total,
             summary.plain_rounds,
             summary.neural_rounds,
             summary.pld_rounds,
+            summary.cover_plain_rounds,
             summary.total_committed,
             summary.total_verified,
             summary.total_accepted,

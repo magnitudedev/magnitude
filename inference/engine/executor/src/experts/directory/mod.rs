@@ -1850,23 +1850,30 @@ impl Directory {
         out
     }
 
+    /// Whether any group satisfying `eligible` has a pending background cover
+    /// read (`Self::cover_order` would return an expert for it).
+    pub fn cover_pending_for(&self, eligible: impl Fn(usize) -> bool) -> bool {
+        self.should_cover()
+            && self.host.iter().enumerate().any(|(group, tier)| {
+                eligible(group)
+                    && if tier.covers() {
+                        tier.lacked() > 0
+                    } else {
+                        self.group_disjoint_covers(group)
+                            && tier.can_accept_disjoint_cover()
+                            && tier
+                                .lacking_unskipped(|staged| self.in_bank(staged.0, staged.1))
+                                .next()
+                                .is_some()
+                    }
+            })
+    }
+
     /// Whether a group whose store covers its experts outside lent records
     /// (or disjointly across VRAM + host tier with free/banked cover room
     /// available right now) lacks one, which the cover reads ([`Self::cover_order`]).
     pub fn cover_pending(&self) -> bool {
-        self.should_cover()
-            && self.host.iter().enumerate().any(|(group, tier)| {
-                if tier.covers() {
-                    tier.lacked() > 0
-                } else {
-                    self.group_disjoint_covers(group)
-                        && tier.can_accept_disjoint_cover()
-                        && tier
-                            .lacking_unskipped(|staged| self.in_bank(staged.0, staged.1))
-                            .next()
-                            .is_some()
-                }
-            })
+        self.cover_pending_for(|_| true)
     }
 
     /// The lender's bank group and its lent records `[0, count)`, beside a host
