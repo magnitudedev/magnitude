@@ -38,10 +38,15 @@ on:
         required: false
         default: false
         type: boolean
+  pull_request:
+    paths:
+      - ".github/workflows/bump-homebrew-cask.yml"
+      - "packages/release/scripts/build/homebrew-cask.ts"
+      - "packages/release/scripts/generate-homebrew-cask.ts"
 
 concurrency:
-  group: magnitude-homebrew-cask-bump
-  cancel-in-progress: false
+  group: magnitude-homebrew-cask-bump-${{ github.event_name == 'pull_request' && github.event.pull_request.number || 'release' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -58,21 +63,32 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.ref || 'main' }}
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || inputs.ref || 'main' }}
       - uses: Homebrew/actions/setup-homebrew@master
-      - name: Resolve stable release version
+      - name: Resolve stable release version and mode
         id: release
         shell: bash
         env:
+          EVENT_NAME: ${{ github.event_name }}
           INPUT_VERSION: ${{ inputs.version }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          version="${INPUT_VERSION:-$(jq -r '.version // empty' packages/launcher/package.json)}"
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            dry_run="true"
+            latest_tag="$(gh release view --repo "${GITHUB_REPOSITORY}" --json tagName --jq '.tagName // empty')"
+            version="${latest_tag#@magnitudedev/cli@}"
+          else
+            dry_run="${INPUT_DRY_RUN:-false}"
+            version="${INPUT_VERSION:-$(jq -r '.version // empty' packages/launcher/package.json)}"
+          fi
           if [[ ! "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
             echo "Homebrew cask bumps require a stable semver version (got '${version}')." >&2
             exit 1
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "dry_run=$dry_run" >> "$GITHUB_OUTPUT"
       - name: Tap homebrew/cask and check cask status
         id: cask
         shell: bash
@@ -92,15 +108,15 @@ jobs:
             echo "tap_repo=$tap_repo" >> "$GITHUB_OUTPUT"
           fi
       - name: Set up Bun for pre-submission cask validation
-        if: steps.cask.outputs.exists == 'false' && inputs.dry_run
+        if: steps.cask.outputs.exists == 'false' && steps.release.outputs.dry_run == 'true'
         uses: oven-sh/setup-bun@v2
         with:
           bun-version: ${{ env.BUN_VERSION }}
       - name: Install workspace dependencies for pre-submission validation
-        if: steps.cask.outputs.exists == 'false' && inputs.dry_run
+        if: steps.cask.outputs.exists == 'false' && steps.release.outputs.dry_run == 'true'
         run: bun install --frozen-lockfile
       - name: Validate generated cask before initial Homebrew/homebrew-cask submission
-        if: steps.cask.outputs.exists == 'false' && inputs.dry_run
+        if: steps.cask.outputs.exists == 'false' && steps.release.outputs.dry_run == 'true'
         shell: bash
         env:
           VERSION: ${{ steps.release.outputs.version }}
@@ -120,7 +136,7 @@ jobs:
           brew audit --cask --new --strict --online "$CASK_TOKEN"
           brew livecheck --cask "$CASK_TOKEN"
       - name: Fail if cask is not yet published in Homebrew/homebrew-cask
-        if: steps.cask.outputs.exists == 'false' && !inputs.dry_run
+        if: steps.cask.outputs.exists == 'false' && steps.release.outputs.dry_run != 'true'
         shell: bash
         run: |
           echo "Cask '${CASK_TOKEN}' does not exist in Homebrew/homebrew-cask yet." >&2
@@ -132,7 +148,7 @@ jobs:
         env:
           VERSION: ${{ steps.release.outputs.version }}
           CURRENT_VERSION: ${{ steps.cask.outputs.current_version }}
-          DRY_RUN: ${{ inputs.dry_run }}
+          DRY_RUN: ${{ steps.release.outputs.dry_run }}
           HOMEBREW_GITHUB_API_TOKEN: ${{ secrets.HOMEBREW_BUMP_TOKEN }}
           GH_TOKEN: ${{ secrets.HOMEBREW_BUMP_TOKEN || github.token }}
         run: |
