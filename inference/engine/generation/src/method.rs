@@ -500,6 +500,12 @@ pub trait MethodState {
     /// return the executor work that drafts them. A state decoding in front
     /// passes proposes nothing and is never asked ([`Self::front`]).
     fn propose(&mut self, request: RequestId, selects: &[SelectSpec]) -> Propose;
+    /// Return already-drafted proposals for this round within `limit`,
+    /// avoiding selection-control construction on the verify half of a
+    /// speculative round.
+    fn ready_proposals(&mut self, _limit: usize) -> Option<(Vec<TokenId>, Vec<Guess>)> {
+        None
+    }
     /// The next round of a state decoding in front passes
     /// ([`Method::decodes_two_rows`]), of pending token `pending`, its pass
     /// in the form `grant` gives; where its head trails the target, the

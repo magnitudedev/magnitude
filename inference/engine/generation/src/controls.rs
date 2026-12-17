@@ -149,9 +149,31 @@ impl Budget {
 pub(crate) struct Controlled {
     inner: Option<Box<dyn Constraint>>,
     suppressed: Option<Arc<BTreeSet<TokenId>>>,
+    /// All-ones mask over `0..vocabulary` with `suppressed` bits cleared,
+    /// shared across forks/stages so unconstrained rows avoid reallocation.
+    suppressed_base: Option<Arc<[u32]>>,
     budget: Option<Budget>,
     vocabulary: usize,
     position: usize,
+}
+
+fn is_unconstrained(mask: &[u32], vocabulary: usize) -> bool {
+    let full_words = vocabulary / 32;
+    let rem = vocabulary % 32;
+    mask.len() == vocabulary.div_ceil(32)
+        && mask[..full_words].iter().all(|&word| word == u32::MAX)
+        && (rem == 0 || {
+            let tail = (1u32 << rem) - 1;
+            (mask[full_words] & tail) == tail
+        })
+}
+
+fn full_vocabulary_mask(vocabulary: usize) -> Vec<u32> {
+    let mut mask = vec![u32::MAX; vocabulary.div_ceil(32)];
+    if vocabulary % 32 != 0 {
+        *mask.last_mut().unwrap() = (1u32 << (vocabulary % 32)) - 1;
+    }
+    mask
 }
 
 impl Controlled {
@@ -179,14 +201,50 @@ impl Controlled {
                 return Err("reasoning end tag cannot use a suppressed token".into());
             }
         }
+        let suppressed_base = (!suppressed.is_empty())
+            .then(|| {
+                let mut mask = full_vocabulary_mask(vocabulary);
+                for token in &suppressed {
+                    if let Some(word) = mask.get_mut(token.0 as usize / 32) {
+                        *word &= !(1 << (token.0 % 32));
+                    }
+                }
+                (!is_unconstrained(&mask, vocabulary)).then(|| Arc::from(mask))
+            })
+            .flatten();
         let position = inner.as_ref().map_or(0, |inner| inner.position());
         Ok(Some(Box::new(Self {
             inner,
             suppressed: (!suppressed.is_empty()).then(|| Arc::new(suppressed)),
+            suppressed_base,
             budget: budget.cloned().map(Budget::new),
             vocabulary,
             position,
         })))
+    }
+
+    fn apply_suppressed(&self, inner_mask: Option<Arc<[u32]>>) -> Option<Arc<[u32]>> {
+        let Some(suppressed) = &self.suppressed else {
+            return inner_mask;
+        };
+        let Some(inner) = inner_mask else {
+            return self.suppressed_base.clone();
+        };
+        let needs_clear = suppressed.iter().any(|token| {
+            inner
+                .get(token.0 as usize / 32)
+                .is_some_and(|word| word & (1 << (token.0 % 32)) != 0)
+        });
+        if !needs_clear {
+            return Some(inner);
+        }
+        let mut mask = inner.to_vec();
+        for token in suppressed.iter() {
+            if let Some(word) = mask.get_mut(token.0 as usize / 32) {
+                *word &= !(1 << (token.0 % 32));
+            }
+        }
+        Some(mask.into())
     }
 }
 
@@ -205,6 +263,7 @@ impl Constraint for Controlled {
         Box::new(Self {
             inner: self.inner.as_ref().map(|inner| inner.fork()),
             suppressed: self.suppressed.clone(),
+            suppressed_base: self.suppressed_base.clone(),
             budget: self.budget.clone(),
             vocabulary: self.vocabulary,
             position: self.position,
@@ -231,6 +290,7 @@ impl Constraint for Controlled {
         Ok(Box::new(Self {
             inner,
             suppressed: self.suppressed.clone(),
+            suppressed_base: self.suppressed_base.clone(),
             budget,
             vocabulary: self.vocabulary,
             position: self.position + tokens.len(),
@@ -290,16 +350,13 @@ impl Constraint for Controlled {
             }
             return Ok(single(self.vocabulary, token));
         }
-        let mut mask = match &self.inner {
-            Some(inner) => inner.mask()?.to_vec(),
-            None => {
-                let mut mask = vec![u32::MAX; self.vocabulary.div_ceil(32)];
-                if self.vocabulary % 32 != 0 {
-                    *mask.last_mut().unwrap() = (1u32 << (self.vocabulary % 32)) - 1;
-                }
-                mask
-            }
+        let Some(inner) = &self.inner else {
+            return Ok(self
+                .suppressed_base
+                .clone()
+                .unwrap_or_else(|| full_vocabulary_mask(self.vocabulary).into()));
         };
+        let mut mask = inner.mask()?.to_vec();
         if let Some(suppressed) = &self.suppressed {
             for token in suppressed.iter() {
                 if let Some(word) = mask.get_mut(token.0 as usize / 32) {
@@ -308,6 +365,126 @@ impl Constraint for Controlled {
             }
         }
         Ok(mask.into())
+    }
+
+    fn preview_masks(&self, proposal: &[TokenId]) -> Result<Vec<Option<Arc<[u32]>>>, String> {
+        let Some(inner) = &self.inner else {
+            let mut masks = Vec::with_capacity(proposal.len() + 1);
+            let mut budget = self.budget.clone();
+            for row in 0..=proposal.len() {
+                let row_mask = match budget.as_ref().and_then(Budget::forced_token) {
+                    Some(token) => Some(single(self.vocabulary, token)),
+                    None => self.suppressed_base.clone(),
+                };
+                masks.push(row_mask);
+                if row < proposal.len() {
+                    let token = proposal[row];
+                    let rejected = self
+                        .suppressed
+                        .as_ref()
+                        .is_some_and(|suppressed| suppressed.contains(&token))
+                        || budget
+                            .as_mut()
+                            .is_some_and(|budget| budget.accept(token).is_err());
+                    if rejected {
+                        let frozen = masks.last().cloned().unwrap();
+                        masks.resize(proposal.len() + 1, frozen);
+                        break;
+                    }
+                }
+            }
+            return Ok(masks);
+        };
+
+        // Determine the longest outer-valid prefix and whether the reasoning
+        // budget enters `Phase::Closing` anywhere along it. Outside `Closing`,
+        // the budget never restricts tokens or alters masks, so delegating
+        // directly to `inner.preview_masks` is bit-exact and zero-clone.
+        let mut valid_outer = 0;
+        let mut uses_closing = self
+            .budget
+            .as_ref()
+            .and_then(Budget::forced_token)
+            .is_some();
+        let mut budget_preview = self.budget.clone();
+        for &token in proposal {
+            if self
+                .suppressed
+                .as_ref()
+                .is_some_and(|suppressed| suppressed.contains(&token))
+            {
+                break;
+            }
+            if let Some(budget) = budget_preview.as_mut() {
+                if budget.accept(token).is_err() {
+                    break;
+                }
+                if budget.forced_token().is_some() {
+                    uses_closing = true;
+                }
+            }
+            valid_outer += 1;
+        }
+
+        if uses_closing {
+            // Budget is in or enters `Phase::Closing` alongside an inner
+            // constraint: run the exact `fork` + `stage` preview so budget
+            // transitions freeze at the exact point `inner` rejects, and
+            // closing tokens intersect with `inner`'s mask.
+            let mut masks = Vec::with_capacity(proposal.len() + 1);
+            if proposal.is_empty() {
+                let mask = self.mask()?;
+                masks.push((!is_unconstrained(&mask, self.vocabulary)).then_some(mask));
+                return Ok(masks);
+            }
+            let mut preview = self.fork();
+            let mut poisoned = false;
+            for row in 0..=proposal.len() {
+                let mask = preview.mask()?;
+                masks.push((!is_unconstrained(&mask, self.vocabulary)).then_some(mask));
+                if row < proposal.len() && !poisoned {
+                    match preview.stage(&proposal[row..row + 1]) {
+                        Ok(next) if next.position() == preview.position() + 1 => preview = next,
+                        Ok(_) => {
+                            return Err("constraint preview advanced to an invalid position".into());
+                        }
+                        Err(_) => poisoned = true,
+                    }
+                }
+            }
+            return Ok(masks);
+        }
+
+        let inner_masks = inner.preview_masks(&proposal[..valid_outer])?;
+        if inner_masks.len() != valid_outer + 1 {
+            return Err("constraint preview returned the wrong number of masks".into());
+        }
+        let mut masks = Vec::with_capacity(proposal.len() + 1);
+        let mut last_pair: Option<(Option<Arc<[u32]>>, Option<Arc<[u32]>>)> = None;
+        for inner_mask in inner_masks {
+            let applied = match &last_pair {
+                Some((prev_in, prev_out))
+                    if match (prev_in, &inner_mask) {
+                        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                        (None, None) => true,
+                        _ => false,
+                    } =>
+                {
+                    prev_out.clone()
+                }
+                _ => {
+                    let out = self.apply_suppressed(inner_mask.clone());
+                    last_pair = Some((inner_mask, out.clone()));
+                    out
+                }
+            };
+            masks.push(applied);
+        }
+        if masks.len() < proposal.len() + 1 {
+            let frozen = masks.last().cloned().unwrap();
+            masks.resize(proposal.len() + 1, frozen);
+        }
+        Ok(masks)
     }
 }
 
@@ -520,5 +697,94 @@ mod tests {
         let state = compose(&[1, 2]).stage(&[TokenId(1)]).unwrap();
         assert!(state.forced(8).unwrap().is_empty());
         assert!(allowed(&state.mask().unwrap()).is_empty());
+    }
+
+    fn reference_controlled_preview(
+        constraint: &dyn Constraint,
+        proposal: &[TokenId],
+    ) -> Vec<Vec<u32>> {
+        let mut preview = constraint.fork();
+        let mut poisoned = false;
+        let mut out = Vec::with_capacity(proposal.len() + 1);
+        for row in 0..=proposal.len() {
+            out.push(preview.mask().unwrap().to_vec());
+            if row < proposal.len() && !poisoned {
+                match preview.stage(&proposal[row..row + 1]) {
+                    Ok(next) => preview = next,
+                    Err(_) => poisoned = true,
+                }
+            }
+        }
+        out
+    }
+
+    fn expand_controlled(masks: &[Option<Arc<[u32]>>], vocabulary: usize) -> Vec<Vec<u32>> {
+        let full = full_vocabulary_mask(vocabulary);
+        masks
+            .iter()
+            .map(|entry| match entry {
+                Some(bits) => bits.to_vec(),
+                None => full.clone(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn controlled_preview_masks_matches_fork_stage_under_suppression_and_budget() {
+        let stops = BTreeSet::from([TokenId(13)]);
+        let never = BTreeSet::from([TokenId(7)]);
+        let vocab = 14;
+
+        // 1. Budget-only (no inner, no suppression): unconstrained rows return None,
+        //    closing rows return single end-tag token, wrong token freezes preview.
+        let budget_only = controlled(EndOfGeneration::Stop, Some(budget(2, true)));
+        let proposal = [TokenId(1), TokenId(2), TokenId(11), TokenId(12), TokenId(3)];
+        let preview = budget_only.preview_masks(&proposal).unwrap();
+        assert!(preview[0].is_none());
+        assert!(preview[1].is_none());
+        assert_eq!(allowed(preview[2].as_ref().unwrap()), vec![11]);
+        assert_eq!(allowed(preview[3].as_ref().unwrap()), vec![12]);
+        assert!(preview[4].is_none());
+        assert!(preview[5].is_none());
+        assert_eq!(
+            expand_controlled(&preview, vocab),
+            reference_controlled_preview(budget_only.as_ref(), &proposal)
+        );
+        // Wrong token while closing freezes at the closing mask.
+        let bad_close = [TokenId(1), TokenId(2), TokenId(5), TokenId(12)];
+        assert_eq!(
+            expand_controlled(&budget_only.preview_masks(&bad_close).unwrap(), vocab),
+            reference_controlled_preview(budget_only.as_ref(), &bad_close)
+        );
+
+        // 2. EOG suppression + never tokens + inner constraint:
+        //    suppressed token mid-proposal freezes, inner-rejected token mid-proposal freezes.
+        let inner = AllowSet {
+            allowed: [1, 2, 7, 11, 12, 13].into_iter().map(TokenId).collect(),
+            vocabulary: vocab,
+            position: 0,
+        };
+        let with_inner = Controlled::compose(
+            Some(Box::new(inner)),
+            EndOfGeneration::Suppress,
+            &stops,
+            &never,
+            Some(&budget(2, true)),
+            vocab,
+        )
+        .unwrap()
+        .unwrap();
+        for proposal in [
+            vec![TokenId(1)],                                           // stays in Reasoning (fast path)
+            vec![TokenId(1), TokenId(7), TokenId(2)],                   // hits suppressed token 7
+            vec![TokenId(1), TokenId(13), TokenId(2)],                  // hits suppressed stop 13
+            vec![TokenId(4), TokenId(1), TokenId(2)],                   // inner rejects 4 BEFORE budget expires!
+            vec![TokenId(1), TokenId(2), TokenId(11), TokenId(12)],     // crosses Closing with inner
+            vec![TokenId(1), TokenId(2), TokenId(5), TokenId(12)],      // wrong closing token with inner
+        ] {
+            let actual = expand_controlled(&with_inner.preview_masks(&proposal).unwrap(), vocab);
+            let expected = reference_controlled_preview(with_inner.as_ref(), &proposal);
+            assert_eq!(actual, expected, "mismatch for proposal {proposal:?}");
+        }
     }
 }

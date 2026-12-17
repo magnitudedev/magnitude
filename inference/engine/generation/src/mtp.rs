@@ -932,6 +932,51 @@ impl DrafterState {
     fn is_drafter_yielded(&self) -> bool {
         matches!(&self.width, WidthPolicy::Adaptive(control) if control.drafter_yielded())
     }
+
+    fn take_proposed(&mut self, limit: usize) -> Option<(Vec<TokenId>, Vec<Guess>)> {
+        let RoundStage::Proposed {
+            proposal,
+            neural_len: _,
+            verified,
+        } = &mut self.round
+        else {
+            return None;
+        };
+        // The verified prefix is all a round may accept; trailing
+        // proposals beyond `count` run as front rows when the sealed
+        // `DecodePassPlan` picks `F > 0` on a fronting target graph.
+        let count = match (&mut self.width, *verified) {
+            (_, Some(verified)) => verified,
+            (WidthPolicy::Adaptive(control), None) => control.verify(limit),
+            (WidthPolicy::Fixed(budget), None) => budget.verified,
+        }
+        .min(proposal.len())
+        .min(limit);
+        *verified = Some(count);
+        let front_count = if count == 0 {
+            0
+        } else {
+            match &self.width {
+                WidthPolicy::Adaptive(control) => {
+                    control.sealed_plan().map_or(0, |plan| plan.front)
+                }
+                WidthPolicy::Fixed(_) => 0,
+            }
+            .min(proposal.len().saturating_sub(count))
+            .min(limit.saturating_sub(count))
+        };
+        Some((
+            proposal[..count].to_vec(),
+            proposal[count..count + front_count]
+                .iter()
+                .copied()
+                .map(|token| Guess {
+                    token,
+                    kind: GuessKind::Chained,
+                })
+                .collect(),
+        ))
+    }
 }
 
 impl MethodState for DrafterState {
@@ -1267,49 +1312,17 @@ impl MethodState for DrafterState {
         Ok(effects)
     }
 
+    fn ready_proposals(&mut self, limit: usize) -> Option<(Vec<TokenId>, Vec<Guess>)> {
+        self.take_proposed(limit)
+    }
+
     fn propose(&mut self, request: RequestId, selects: &[SelectSpec]) -> Propose {
+        if let Some((acceptable, front)) = self.take_proposed(selects.len()) {
+            return Propose::Tokens { acceptable, front };
+        }
         let entry_bound = self.entry_bound();
         let generated = match &mut self.round {
-            RoundStage::Proposed {
-                proposal,
-                neural_len: _,
-                verified,
-            } => {
-                // The verified prefix is all a round may accept; trailing
-                // proposals beyond `count` run as front rows when the sealed
-                // `DecodePassPlan` picks `F > 0` on a fronting target graph.
-                let count = match (&mut self.width, *verified) {
-                    (_, Some(verified)) => verified,
-                    (WidthPolicy::Adaptive(control), None) => control.verify(selects.len()),
-                    (WidthPolicy::Fixed(budget), None) => budget.verified,
-                }
-                .min(proposal.len())
-                .min(selects.len());
-                *verified = Some(count);
-                let front_count = if count == 0 {
-                    0
-                } else {
-                    match &self.width {
-                        WidthPolicy::Adaptive(control) => {
-                            control.sealed_plan().map_or(0, |plan| plan.front)
-                        }
-                        WidthPolicy::Fixed(_) => 0,
-                    }
-                    .min(proposal.len().saturating_sub(count))
-                    .min(selects.len().saturating_sub(count))
-                };
-                return Propose::Tokens {
-                    acceptable: proposal[..count].to_vec(),
-                    front: proposal[count..count + front_count]
-                        .iter()
-                        .copied()
-                        .map(|token| Guess {
-                            token,
-                            kind: GuessKind::Chained,
-                        })
-                        .collect(),
-                };
-            }
+            RoundStage::Proposed { .. } => unreachable!("handled above"),
             RoundStage::Declined | RoundStage::Entering { .. } | RoundStage::Drafting(_) => {
                 return Propose::empty();
             }

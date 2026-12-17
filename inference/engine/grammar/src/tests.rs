@@ -771,3 +771,350 @@ fn constraint_advance_handles_terminal_stop_token_acceptance() {
         .unwrap();
     assert!(stopped_abc.stopped());
 }
+
+/// Multi-token vocabulary exercising BPE-like words, whitespace, newlines,
+/// JSON punctuation, `<...>` tags, and `[TOOL_CALLS]` alongside all 256 bytes.
+struct MultiTokenTable {
+    bytes: Vec<Vec<u8>>,
+    stops: BTreeSet<TokenId>,
+    unusable: BTreeSet<u32>,
+}
+
+impl MultiTokenTable {
+    fn new(include_unusable: bool) -> Arc<Self> {
+        let mut bytes: Vec<Vec<u8>> = (0..=255u8).map(|b| vec![b]).collect();
+        let extras: &[&[u8]] = &[
+            b"hello",
+            b" world",
+            b"the ",
+            b"function",
+            b".\n",
+            b"\n\n",
+            b"    ",
+            b"\"key\"",
+            b"\\n",
+            b"<t>",
+            b"</t>",
+            b"<think>",
+            b"</think>",
+            b"<tool_call>",
+            b"</tool_call>",
+            b"<c>",
+            b"[TOOL_CALLS]",
+            b"[abc]",
+            b"foo<bar",
+            b"bar[baz",
+            b"a\"b\\c",
+            b"12345",
+        ];
+        for extra in extras {
+            bytes.push(extra.to_vec());
+        }
+        // Add synthetic BPE-like word tokens to exercise trie slicing.
+        for i in 0..2000u32 {
+            bytes.push(format!(" w{i}").into_bytes());
+        }
+        let mut unusable = BTreeSet::new();
+        if include_unusable {
+            unusable.insert(bytes.len() as u32);
+            bytes.push(b"<unused>".to_vec());
+        }
+        let stop_id = TokenId(bytes.len() as u32);
+        bytes.push(b"<eos>".to_vec());
+        Arc::new(Self {
+            bytes,
+            stops: BTreeSet::from([stop_id]),
+            unusable,
+        })
+    }
+
+    fn stop_token(&self) -> TokenId {
+        *self.stops.iter().next().unwrap()
+    }
+}
+
+impl TokenTable for MultiTokenTable {
+    fn len(&self) -> usize {
+        self.bytes.len()
+    }
+    fn bytes(&self, token: TokenId) -> Option<&[u8]> {
+        if self.unusable.contains(&token.0) {
+            return None;
+        }
+        self.bytes.get(token.0 as usize).map(Vec::as_slice)
+    }
+    fn stop_tokens(&self) -> &BTreeSet<TokenId> {
+        &self.stops
+    }
+    fn encode(&self, text: &str) -> Result<Vec<TokenId>, String> {
+        Ok(text.bytes().map(|b| TokenId(b.into())).collect())
+    }
+}
+
+/// Reference preview matching the pre-optimization `fork` + `stage` loop.
+fn reference_preview_masks(
+    constraint: &GrammarConstraint,
+    proposal: &[TokenId],
+) -> Vec<Arc<[u32]>> {
+    let mut preview = constraint.fork();
+    let mut poisoned = false;
+    let mut out = Vec::with_capacity(proposal.len() + 1);
+    for row in 0..=proposal.len() {
+        out.push(Constraint::mask(&preview).unwrap());
+        if row < proposal.len() && !poisoned {
+            match preview.advance(&proposal[row..row + 1]) {
+                Ok(next) => preview = next,
+                Err(_) => poisoned = true,
+            }
+        }
+    }
+    out
+}
+
+fn expand_preview(masks: &[Option<Arc<[u32]>>], projection: usize) -> Vec<Vec<u32>> {
+    let mut full = vec![u32::MAX; projection.div_ceil(32)];
+    if projection % 32 != 0 {
+        *full.last_mut().unwrap() = (1u32 << (projection % 32)) - 1;
+    }
+    masks
+        .iter()
+        .map(|entry| match entry {
+            Some(bits) => bits.to_vec(),
+            None => full.clone(),
+        })
+        .collect()
+}
+
+#[test]
+fn tag_aware_slicer_matches_simple_slicer_bit_exact() {
+    let table = MultiTokenTable::new(true);
+    let projection = table.len() + 5;
+    let limits = CacheLimits {
+        entries: 0,
+        bytes: 0,
+    };
+    let mut sliced = Vocabulary::new(table.clone(), projection, limits).unwrap();
+    let mut simple = Vocabulary::new_with_simple_slicer(table, projection, limits).unwrap();
+
+    const MINISTRAL_LIKE: &str = r#"root ::= text ("[TOOL_CALLS]" "[" item "]")?
+text ::= | "[" open | [^[] text
+open ::= | "[" open | "T" text | [^\[T] text
+item ::= "\"" [^"]* "\""
+"#;
+    let grammars = [
+        (
+            REASONING_JSON,
+            vec![
+                "<t>thinking with \"quotes\" and\nnewlines<not-end</t>{\"k\":\"v\"}",
+                "<t>bad<",
+            ],
+        ),
+        (
+            SCANNED_CALLS,
+            vec!["free text\nwith spaces<c>(x)><c>((x))>", "bad<c>"],
+        ),
+        (
+            MINISTRAL_LIKE,
+            vec!["plain content\nwith <angles>[not-calls][TOOL_CALLS][\"ok\"]"],
+        ),
+    ];
+
+    for (gbnf, traces) in grammars {
+        let grammar = compile(gbnf).unwrap().grammar;
+        for text in traces {
+            assert_eq!(
+                masks(&mut sliced, &grammar, text),
+                masks(&mut simple, &grammar, text),
+                "tag-aware slicer diverged from simple slicer on {text:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn preview_masks_matches_fork_stage_bit_exact_and_preserves_state() {
+    let table = MultiTokenTable::new(true);
+    let stop = table.stop_token();
+    let unusable = TokenId(*table.unusable.iter().next().unwrap());
+    let projection = table.len() + 7;
+    let mut vocab = Vocabulary::new(
+        table,
+        projection,
+        CacheLimits {
+            entries: 0,
+            bytes: 0,
+        },
+    )
+    .unwrap();
+
+    // 1. Valid proposal, invalid mid-proposal, unusable token, and premature stop.
+    let grammar = compile(REASONING_JSON).unwrap().grammar;
+    let base = vocab.bind(&grammar, &tokens("<t>")).unwrap();
+    let untouched = base.fork();
+    let proposals: Vec<Vec<TokenId>> = vec![
+        vec![],
+        tokens("hello world\n</t>{\"a\":\"b\"}"),
+        tokens("ok</t>INVALID_TAIL"),
+        vec![TokenId(b'a' as u32), unusable, TokenId(b'b' as u32)],
+        vec![TokenId(b'a' as u32), stop, TokenId(b'b' as u32)],
+        {
+            let mut p = tokens("x</t>null");
+            p.push(stop);
+            p.push(TokenId(b'z' as u32));
+            p
+        },
+    ];
+    for proposal in &proposals {
+        let expected: Vec<Vec<u32>> = reference_preview_masks(&base, proposal)
+            .into_iter()
+            .map(|m| m.to_vec())
+            .collect();
+        let actual_opts = base.preview_masks(proposal).unwrap();
+        let actual = expand_preview(&actual_opts, projection);
+        assert_eq!(actual, expected, "preview_masks mismatch for {proposal:?}");
+        // Verify rollback restored exact original state and position.
+        assert_eq!(base.position(), untouched.position());
+        assert_eq!(base.stopped(), untouched.stopped());
+        assert_eq!(base.accepting().unwrap(), untouched.accepting().unwrap());
+        assert_eq!(
+            Constraint::mask(&base).unwrap().as_ref(),
+            Constraint::mask(&untouched).unwrap().as_ref()
+        );
+        assert_eq!(
+            base.forced(8).unwrap(),
+            untouched.forced(8).unwrap()
+        );
+    }
+    // Consecutive identical free-text masks reuse the same Arc allocation.
+    let free_text = base.preview_masks(&tokens("abcd")).unwrap();
+    assert!(Arc::ptr_eq(
+        free_text[0].as_ref().unwrap(),
+        free_text[1].as_ref().unwrap()
+    ));
+    assert!(Arc::ptr_eq(
+        free_text[1].as_ref().unwrap(),
+        free_text[4].as_ref().unwrap()
+    ));
+
+    // 2. Finite grammar: stop after last content token (parser stops on content token),
+    //    and preview when already stopped or already terminal.
+    let finite = compile(r#"root ::= "ab""#).unwrap().grammar;
+    let state = vocab.bind(&finite, &[]).unwrap();
+    let finite_proposals = [
+        vec![TokenId(b'a' as u32), TokenId(b'b' as u32), stop, TokenId(b'c' as u32)],
+        vec![TokenId(b'a' as u32), stop, TokenId(b'b' as u32)],
+    ];
+    for proposal in &finite_proposals {
+        let expected: Vec<Vec<u32>> = reference_preview_masks(&state, proposal)
+            .into_iter()
+            .map(|m| m.to_vec())
+            .collect();
+        let actual = expand_preview(&state.preview_masks(proposal).unwrap(), projection);
+        assert_eq!(actual, expected);
+    }
+    // Already at end-of-grammar (parser stopped, not yet terminal):
+    let at_end = state.advance(&tokens("ab")).unwrap();
+    let end_proposal = [stop, TokenId(b'x' as u32)];
+    let expected: Vec<Vec<u32>> = reference_preview_masks(&at_end, &end_proposal)
+        .into_iter()
+        .map(|m| m.to_vec())
+        .collect();
+    assert_eq!(
+        expand_preview(&at_end.preview_masks(&end_proposal).unwrap(), projection),
+        expected
+    );
+    // Still accepts stop after previewing.
+    let terminal = at_end.advance(&[stop]).unwrap();
+    assert!(terminal.stopped());
+    let term_proposal = [TokenId(b'a' as u32), stop];
+    let expected: Vec<Vec<u32>> = reference_preview_masks(&terminal, &term_proposal)
+        .into_iter()
+        .map(|m| m.to_vec())
+        .collect();
+    assert_eq!(
+        expand_preview(&terminal.preview_masks(&term_proposal).unwrap(), projection),
+        expected
+    );
+}
+
+#[test]
+fn unconstrained_projection_returns_none_mask_in_preview() {
+    // ByteTable with exact projection == table.len() (all 257 tokens usable, no padding).
+    // Note: bytes 0..=127 + valid UTF-8 sequences; use a small ASCII table so `.*`
+    // allows literally every token in `0..projection` including EOS.
+    struct AsciiTable {
+        bytes: Vec<Vec<u8>>,
+        stops: BTreeSet<TokenId>,
+    }
+    impl TokenTable for AsciiTable {
+        fn len(&self) -> usize {
+            self.bytes.len()
+        }
+        fn bytes(&self, token: TokenId) -> Option<&[u8]> {
+            self.bytes.get(token.0 as usize).map(Vec::as_slice)
+        }
+        fn stop_tokens(&self) -> &BTreeSet<TokenId> {
+            &self.stops
+        }
+        fn encode(&self, text: &str) -> Result<Vec<TokenId>, String> {
+            Ok(text
+                .bytes()
+                .map(|b| TokenId((b - b'a') as u32))
+                .collect())
+        }
+    }
+    let mut bytes: Vec<Vec<u8>> = (b'a'..=b'z').map(|b| vec![b]).collect();
+    let stop = TokenId(bytes.len() as u32);
+    bytes.push(b"<eos>".to_vec());
+    let table = Arc::new(AsciiTable {
+        bytes,
+        stops: BTreeSet::from([stop]),
+    });
+    let exact_proj = table.len();
+    let mut vocab = Vocabulary::new(
+        table.clone(),
+        exact_proj,
+        CacheLimits {
+            entries: 0,
+            bytes: 0,
+        },
+    )
+    .unwrap();
+    let any = compile(r#"root ::= [a-z]*"#).unwrap().grammar;
+    let state = vocab.bind(&any, &[]).unwrap();
+    let preview = state
+        .preview_masks(&[TokenId(0), TokenId(1), TokenId(2)])
+        .unwrap();
+    assert_eq!(preview.len(), 4);
+    assert!(
+        preview.iter().all(Option::is_none),
+        "all tokens in 0..projection are allowed, so preview must return None"
+    );
+
+    // With padded projection (unusable tokens beyond table.len()), must stay Some.
+    let mut padded_vocab = Vocabulary::new(
+        table,
+        exact_proj + 1,
+        CacheLimits {
+            entries: 0,
+            bytes: 0,
+        },
+    )
+    .unwrap();
+    let padded_state = padded_vocab.bind(&any, &[]).unwrap();
+    let padded_preview = padded_state.preview_masks(&[TokenId(0)]).unwrap();
+    assert!(padded_preview.iter().all(Option::is_some));
+}
+
+#[test]
+fn cached_forced_tokens_are_consistent_and_respect_limit() {
+    let mut vocab = vocabulary();
+    let grammar = compile(r#"root ::= "hello" ("a" | "b")"#).unwrap().grammar;
+    let state = vocab.bind(&grammar, &[]).unwrap();
+    assert_eq!(state.forced(2).unwrap(), tokens("he"));
+    assert_eq!(state.forced(5).unwrap(), tokens("hello"));
+    assert_eq!(state.forced(10).unwrap(), tokens("hello"));
+    let next = state.advance(&tokens("hello")).unwrap();
+    assert!(next.forced(8).unwrap().is_empty());
+    assert!(next.forced(8).unwrap().is_empty());
+}

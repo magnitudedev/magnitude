@@ -79,6 +79,37 @@ pub trait Constraint: Send {
     fn stage(&self, tokens: &[TokenId]) -> Result<Box<dyn Constraint>, String>;
     fn forced(&self, limit: usize) -> Result<Vec<TokenId>, String>;
     fn mask(&self) -> Result<std::sync::Arc<[u32]>, String>;
+    /// Preview selection masks for row `0` (current state) and rows
+    /// `1..=proposal.len()` after each accepted prefix of `proposal`, freezing
+    /// at the last valid state once any proposal token is rejected.
+    ///
+    /// A `None` entry means every token in the projection is allowed
+    /// (bit-exact unconstrained), allowing host-free lookahead pipelining.
+    fn preview_masks(
+        &self,
+        proposal: &[TokenId],
+    ) -> Result<Vec<Option<std::sync::Arc<[u32]>>>, String> {
+        let mut masks = Vec::with_capacity(proposal.len() + 1);
+        if proposal.is_empty() {
+            masks.push(Some(self.mask()?));
+            return Ok(masks);
+        }
+        let mut preview = self.fork();
+        let mut poisoned = false;
+        for row in 0..=proposal.len() {
+            masks.push(Some(preview.mask()?));
+            if row < proposal.len() && !poisoned {
+                match preview.stage(&proposal[row..row + 1]) {
+                    Ok(next) if next.position() == preview.position() + 1 => preview = next,
+                    Ok(_) => {
+                        return Err("constraint preview advanced to an invalid position".into());
+                    }
+                    Err(_) => poisoned = true,
+                }
+            }
+        }
+        Ok(masks)
+    }
 }
 
 /// Accepted token counts, including EOS and tokens suppressed by host stops.
@@ -876,7 +907,11 @@ impl Generation {
                         }
                         _ => max_drafts,
                     };
-                    let selects = self.proposal_selects(drafts)?;
+                    let selects = if self.method.trails() && !matches!(effective_grant, FrontGrant::Plain) {
+                        self.proposal_selects(drafts)?
+                    } else {
+                        Vec::new()
+                    };
                     let mut method = self.method.fork_transition();
                     let entry = method.front(request, pending, effective_grant, &selects)?;
                     let (next, sealed_pass) = match entry {
@@ -965,15 +1000,19 @@ impl Generation {
                     }
                     return Ok(next);
                 }
-                let selects = self.proposal_selects(limit)?;
-                let (proposal, front) = match self.method.propose(request, &selects) {
-                    Propose::Tokens { acceptable, front } => (acceptable, front),
-                    Propose::Pending(operations) if operations.is_empty() => {
-                        return Err("method returned an empty pending operation set".into());
-                    }
-                    Propose::Pending(operations) => {
-                        self.validate_method_operations(request, &operations)?;
-                        return Ok(NextRound::Method(operations));
+                let (proposal, front) = if let Some(ready) = self.method.ready_proposals(limit) {
+                    ready
+                } else {
+                    let selects = self.proposal_selects(limit)?;
+                    match self.method.propose(request, &selects) {
+                        Propose::Tokens { acceptable, front } => (acceptable, front),
+                        Propose::Pending(operations) if operations.is_empty() => {
+                            return Err("method returned an empty pending operation set".into());
+                        }
+                        Propose::Pending(operations) => {
+                            self.validate_method_operations(request, &operations)?;
+                            return Ok(NextRound::Method(operations));
+                        }
                     }
                 };
                 if proposal.len() > limit
@@ -1465,6 +1504,9 @@ impl Generation {
     /// select identical tokens). Proposal history is not previewed, and only
     /// the first proposal knows its grammar mask.
     fn proposal_selects(&self, count: usize) -> Result<Vec<SelectSpec>, String> {
+        if count == 0 {
+            return Ok(Vec::new());
+        }
         let history = self
             .options
             .shaping
@@ -1474,8 +1516,15 @@ impl Generation {
         let first_mask = self
             .constraint
             .as_ref()
-            .map(|constraint| constraint.mask())
-            .transpose()?;
+            .map(|constraint| -> Result<Option<Arc<[u32]>>, String> {
+                let mut masks = constraint.preview_masks(&[])?;
+                if masks.len() != 1 {
+                    return Err("constraint preview returned the wrong number of masks".into());
+                }
+                Ok(masks.pop().unwrap())
+            })
+            .transpose()?
+            .flatten();
         (0..count)
             .map(|index| {
                 Ok(SelectSpec {

@@ -5302,6 +5302,14 @@ impl NativeGraphFamilyActive<'_> {
     pub fn write_input(&mut self, port: &NativePort, bytes: &[u8]) -> Result<(), TensorError> {
         self.inner.write_input(port.inner, bytes)
     }
+    pub fn write_input_with(
+        &mut self,
+        port: &NativePort,
+        byte_len: usize,
+        fill: impl FnOnce(&mut [u8]),
+    ) -> Result<(), TensorError> {
+        self.inner.write_input_with(port.inner, byte_len, fill)
+    }
     pub fn attach(
         &mut self,
         bindings: NativeGraphBindings,
@@ -5383,6 +5391,14 @@ pub struct NativeGraphSlot {
 impl NativeGraphSlot {
     pub fn write_input(&mut self, port: &NativePort, bytes: &[u8]) -> Result<(), TensorError> {
         self.inner.write_input(port.inner, bytes)
+    }
+    pub fn write_input_with(
+        &mut self,
+        port: &NativePort,
+        byte_len: usize,
+        fill: impl FnOnce(&mut [u8]),
+    ) -> Result<(), TensorError> {
+        self.inner.write_input_with(port.inner, byte_len, fill)
     }
     pub fn attach(
         &mut self,

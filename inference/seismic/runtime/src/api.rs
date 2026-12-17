@@ -3463,6 +3463,59 @@ pub mod tensor {
             self.write_whole(bytes, true)
         }
 
+        /// Write a canonical, contiguous tensor's bytes directly into its
+        /// host-addressed upload buffer (or a fallback staging buffer if the
+        /// storage has no host address), waiting for device work unless `idle`
+        /// holds none can be in flight.
+        pub(crate) fn write_with(
+            &self,
+            idle: bool,
+            expected_bytes: usize,
+            fill: impl FnOnce(&mut [u8]),
+        ) -> Result<(), TensorError> {
+            match &self.backing {
+                TensorBacking::Slabs { .. } => {
+                    return Err(TensorError::SlabLayout(
+                        "a direct upload requires one contiguous allocation".into(),
+                    ));
+                }
+                TensorBacking::Plain { .. } | TensorBacking::Upload { .. } => {}
+            }
+            if self.is_read_only() {
+                return Err(TensorError::HostRegion("mapped tensor is read-only".into()));
+            }
+            let canonical = crate::layout::canonical(self.representation, &self.extents)?;
+            let actual = u64::try_from(expected_bytes).unwrap_or(u64::MAX);
+            if actual != canonical.byte_len {
+                return Err(TensorError::HostByteLength {
+                    expected: canonical.byte_len,
+                    actual,
+                });
+            }
+            if self.strides != canonical.strides || self.byte_len != canonical.byte_len {
+                return Err(TensorError::HostRegion(
+                    "a direct upload requires a canonical contiguous tensor".into(),
+                ));
+            }
+            self.wait_adopted()?;
+            let _guard = match idle {
+                true => self
+                    .allocation
+                    .try_acquire(true)
+                    .expect("storage written as idle is used by no device work in flight"),
+                false => self.allocation.acquire(true)?,
+            };
+            if let Some(base) = self.host_address() {
+                let dst = unsafe { std::slice::from_raw_parts_mut(base.as_ptr(), expected_bytes) };
+                fill(dst);
+                return Ok(());
+            }
+            let mut staging = vec![0u8; expected_bytes];
+            fill(&mut staging);
+            self.allocation.storage().write(self.byte_offset, &staging)?;
+            Ok(())
+        }
+
         /// Write `bytes` into an unslabbed view, waiting for every device use
         /// of its storage unless `idle` holds none can be in flight.
         fn write_whole(&self, bytes: &[u8], idle: bool) -> Result<(), TensorError> {
