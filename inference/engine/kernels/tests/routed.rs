@@ -18882,6 +18882,7 @@ fn streaming_stage_host_zero_e_respects_mask_hits() {
         let ready_gen = (ready_out[constants::READY_RING_READY_GEN as usize] as u32 as u64)
             | ((ready_out[constants::READY_RING_READY_GEN as usize + 1] as u32 as u64) << 32);
         let flags = ready_out[constants::READY_RING_FLAGS as usize];
+        let stage_count = ready_out[constants::READY_RING_STAGE_COUNT as usize];
         let gate_signalled = gate.signalled(gen).unwrap();
         let file_gate_signalled = file_gate.signalled(gen).unwrap();
         (
@@ -18890,30 +18891,293 @@ fn streaming_stage_host_zero_e_respects_mask_hits() {
             host_vals[..k as usize].to_vec(),
             ready_gen,
             flags,
+            stage_count,
             gate_signalled,
             file_gate_signalled,
         )
     };
 
     // Case 1: explicit direct-tier (`direct_tier == 1, mask_hits == 0`) with `E == 0`.
-    let (back_d, file_d, host_d, ready_gen_d, flags_d, gate_d, file_gate_d) = run_case(1, 0, 7);
+    let (back_d, file_d, host_d, ready_gen_d, flags_d, stage_count_d, gate_d, file_gate_d) = run_case(1, 0, 7);
     assert_eq!(back_d, vec![1, -5, 2], "direct-tier preserves VRAM hits and host-RAM in back_sources");
     assert_eq!(file_d, vec![-1, -1, -1], "direct-tier leaves file_sources empty when no file miss");
     assert_eq!(host_d, vec![-99, -99, -99], "direct-tier with no file/site work leaves front_sources_host untouched");
     assert_eq!(ready_gen_d, 0, "direct-tier with no file/site work must not wake DecodeReactor");
     assert_eq!(flags_d, 0);
+    assert_eq!(stage_count_d, 0, "direct-tier must publish stage_count == 0");
     assert!(gate_d, "direct-tier must self-signal land_gate");
     assert!(file_gate_d, "direct-tier must self-signal file_gate");
 
     // Case 2: non-direct (`direct_tier == 0, mask_hits == 1`) with `E == 0` (`stage_slots == 0`).
-    let (back_s, file_s, host_s, ready_gen_s, flags_s, gate_s, file_gate_s) = run_case(0, 1, 11);
+    let (back_s, file_s, host_s, ready_gen_s, flags_s, stage_count_s, gate_s, file_gate_s) = run_case(0, 1, 11);
     assert_eq!(back_s, vec![-1, -5, -1], "non-direct E==0 must mask VRAM hits and keep host-RAM for CE DMA");
     assert_eq!(file_s, vec![-1, -1, -1]);
     assert_eq!(host_s, vec![1, -5, 2], "non-direct E==0 must publish front_sources_host for DecodeReactor");
     assert_eq!(ready_gen_s, 11, "non-direct E==0 with host-RAM miss must wake DecodeReactor");
     assert_eq!(flags_s, constants::READY_FLAG_CE_DMA as i32, "non-direct E==0 must set READY_FLAG_CE_DMA");
+    assert_eq!(stage_count_s, 0, "CE DMA fallback must publish stage_count == 0");
     assert!(!gate_s, "non-direct E==0 must NOT self-signal land_gate");
     assert!(!file_gate_s, "non-direct E==0 must NOT self-signal file_gate");
+}
+
+/// CUDA `routed_stage_host` contract across multi-row bursts exceeding
+/// `DECODE_STAGE_SLOTS` (64) and CPU-sited SM staging:
+/// 1. `direct_tier == 1` with 75 unique host-RAM misses + CPU-sited (`M=9, K=10`):
+///    sets `READY_FLAG_CPU_SITED`, publishes `READY_RING_STAGE_COUNT == 0`, leaves
+///    `front_sources_host` untouched, and preserves all 75 `-2 - tr` records in
+///    `back_sources` with zero SMEM/scratch overflow.
+/// 2. `direct_tier == 0`, `E == 64` with 65 unique host-RAM misses (`> 64`):
+///    falls back cleanly to `READY_FLAG_CE_DMA` with `READY_RING_STAGE_COUNT == 0`,
+///    publishes `front_sources_host`, and preserves `-2 - tr` in `back_sources`.
+/// 3. `direct_tier == 0`, `E == 4`, `ce_min == 65` with 3 unique host-RAM misses +
+///    CPU-sited: SM-stages all 3 into `stage_base + 0..3`, sets
+///    `READY_FLAG_CPU_SITED`, publishes `READY_RING_STAGE_COUNT == 3`, and leaves
+///    `front_sources_host` untouched.
+#[test]
+fn streaming_stage_host_large_burst_and_stage_count() {
+    let Some(device) = streaming_device() else {
+        return;
+    };
+    if device.backend() != BackendName::Cuda {
+        return;
+    }
+    let charges = seismic::Charges::tally(&device);
+    let bf16 = seismic::Element::bf16();
+    let (f, h) = (64u64, 64u64);
+
+    // Cases 1 & 2: M = 9, K = 10 (90 choices, > DECODE_STAGE_SLOTS = 64).
+    let (m, k) = (9u64, 10u64);
+    let kernel_10 = routed_stage_host::native_for_device_with(
+        &device,
+        routed_stage_host::Elements { UG: bf16, UU: bf16, UD: bf16 },
+        &specialization_on(&device, &[("K", k)], &[]),
+    )
+    .unwrap();
+    let land_grid = i32_tensor(&device, &[3], &[0, 0, 0]);
+    let mut policy_data = vec![0i32; constants::POLICY_WORDS as usize];
+    policy_data[constants::POLICY_CE_MIN_EXPERTS as usize] = (constants::DECODE_STAGE_SLOTS + 1) as i32;
+    let policy = i32_tensor(&device, &[constants::POLICY_WORDS], &policy_data);
+    let step = shared_i32(&device, &[constants::STEP_WORDS], &step_words(21));
+
+    let tier_count = 80u64;
+    let tier_gate = seismic::Tensor::zeros(&charges, bf16, &[tier_count, f, h]).unwrap();
+    let tier_up = seismic::Tensor::zeros(&charges, bf16, &[tier_count, f, h]).unwrap();
+    let tier_down = seismic::Tensor::zeros(&charges, bf16, &[tier_count, h, f]).unwrap();
+
+    // Case 1: direct_tier = 1, E = 0, 75 unique host-RAM misses + 1 CPU-sited choice.
+    {
+        let choices = (m * k) as usize;
+        let mut front_data = vec![-1i32; (constants::SOURCE_ROWS as usize) * choices];
+        for c in 0..choices {
+            front_data[c] = if c < 75 { -2 - (c as i32) } else { (c - 75) as i32 };
+            front_data[choices + c] = if c == 89 { 0 } else { -1 };
+        }
+        let front_sources = i32_tensor(&device, &[constants::SOURCE_ROWS, m, k], &front_data);
+        let mut expert_gate = seismic::Tensor::zeros(&charges, bf16, &[0, f, h]).unwrap();
+        let mut expert_up = seismic::Tensor::zeros(&charges, bf16, &[0, f, h]).unwrap();
+        let mut expert_down = seismic::Tensor::zeros(&charges, bf16, &[0, h, f]).unwrap();
+        let gate = seismic::Timeline::<seismic::timeline::Gate>::new(&device).unwrap();
+        let file_gate = seismic::Timeline::<seismic::timeline::Gate>::new(&device).unwrap();
+        let gate_addr = gate.device_address().unwrap();
+        let file_gate_addr = file_gate.device_address().unwrap();
+        let gen = 31u64;
+        let mut ready_words = vec![0i32; constants::READY_RING_WORDS as usize];
+        ready_words[constants::READY_RING_GEN as usize] = gen as i32;
+        ready_words[constants::READY_RING_GEN as usize + 1] = (gen >> 32) as i32;
+        ready_words[constants::READY_RING_MASK_HITS as usize] = 0;
+        ready_words[constants::READY_RING_STAGE_BASE as usize] = 100;
+        ready_words[constants::READY_RING_GATE_ADDR as usize] = gate_addr as i32;
+        ready_words[constants::READY_RING_GATE_ADDR as usize + 1] = (gate_addr >> 32) as i32;
+        ready_words[constants::READY_RING_FILE_GATE_ADDR as usize] = file_gate_addr as i32;
+        ready_words[constants::READY_RING_FILE_GATE_ADDR as usize + 1] = (file_gate_addr >> 32) as i32;
+        let mut ready_slot = shared_i32(&device, &[constants::READY_RING_WORDS], &ready_words);
+        let init_sentinel = vec![-99i32; (constants::SOURCE_ROWS as usize) * choices];
+        let mut front_sources_host = shared_i32(&device, &[constants::SOURCE_ROWS, m, k], &init_sentinel);
+        let mut back_sources = i32_tensor(&device, &[constants::SOURCE_ROWS, m, k], &init_sentinel);
+        let mut file_sources = i32_tensor(&device, &[constants::SOURCE_ROWS, m, k], &init_sentinel);
+        kernel_10
+            .call(
+                &charges,
+                routed_stage_host::Args {
+                    front_sources: &front_sources,
+                    front_sources_host: &mut front_sources_host,
+                    back_sources: &mut back_sources,
+                    file_sources: &mut file_sources,
+                    policy: &policy,
+                    step: &step,
+                    land_grid: &land_grid,
+                    ready_slot: &mut ready_slot,
+                    tier_gate: &tier_gate,
+                    tier_up: &tier_up,
+                    tier_down: &tier_down,
+                    expert_gate: &mut expert_gate,
+                    expert_up: &mut expert_up,
+                    expert_down: &mut expert_down,
+                    direct_tier: 1,
+                },
+            )
+            .unwrap();
+        let ready_out = read_i32(&ready_slot);
+        let ready_gen = (ready_out[constants::READY_RING_READY_GEN as usize] as u32 as u64)
+            | ((ready_out[constants::READY_RING_READY_GEN as usize + 1] as u32 as u64) << 32);
+        assert_eq!(ready_gen, gen);
+        assert_eq!(ready_out[constants::READY_RING_FLAGS as usize], constants::READY_FLAG_CPU_SITED as i32);
+        assert_eq!(ready_out[constants::READY_RING_STAGE_COUNT as usize], 0, "direct_tier must publish stage_count == 0");
+        assert!(!gate.signalled(gen).unwrap());
+        let host_vals = read_i32(&front_sources_host);
+        assert_eq!(host_vals, init_sentinel, "direct_tier CPU-sited-only flight must not mirror front_sources_host");
+        let back_vals = read_i32(&back_sources);
+        assert_eq!(&back_vals[..choices], &front_data[..choices], "direct_tier must preserve all 75 host-RAM records");
+    }
+
+    // Case 2: direct_tier = 0, E = 64, 65 unique host-RAM misses (> DECODE_STAGE_SLOTS = 64).
+    {
+        let choices = (m * k) as usize;
+        let mut front_data = vec![-1i32; (constants::SOURCE_ROWS as usize) * choices];
+        for c in 0..choices {
+            front_data[c] = if c < 65 { -2 - (c as i32) } else { (c - 65) as i32 };
+            front_data[choices + c] = -1;
+        }
+        let front_sources = i32_tensor(&device, &[constants::SOURCE_ROWS, m, k], &front_data);
+        let e_cap = constants::DECODE_STAGE_SLOTS;
+        let mut expert_gate = seismic::Tensor::zeros(&charges, bf16, &[e_cap, f, h]).unwrap();
+        let mut expert_up = seismic::Tensor::zeros(&charges, bf16, &[e_cap, f, h]).unwrap();
+        let mut expert_down = seismic::Tensor::zeros(&charges, bf16, &[e_cap, h, f]).unwrap();
+        let gate = seismic::Timeline::<seismic::timeline::Gate>::new(&device).unwrap();
+        let file_gate = seismic::Timeline::<seismic::timeline::Gate>::new(&device).unwrap();
+        let gate_addr = gate.device_address().unwrap();
+        let file_gate_addr = file_gate.device_address().unwrap();
+        let gen = 37u64;
+        let mut ready_words = vec![0i32; constants::READY_RING_WORDS as usize];
+        ready_words[constants::READY_RING_GEN as usize] = gen as i32;
+        ready_words[constants::READY_RING_GEN as usize + 1] = (gen >> 32) as i32;
+        ready_words[constants::READY_RING_MASK_HITS as usize] = 1;
+        ready_words[constants::READY_RING_STAGE_BASE as usize] = 100;
+        ready_words[constants::READY_RING_GATE_ADDR as usize] = gate_addr as i32;
+        ready_words[constants::READY_RING_GATE_ADDR as usize + 1] = (gate_addr >> 32) as i32;
+        ready_words[constants::READY_RING_FILE_GATE_ADDR as usize] = file_gate_addr as i32;
+        ready_words[constants::READY_RING_FILE_GATE_ADDR as usize + 1] = (file_gate_addr >> 32) as i32;
+        let mut ready_slot = shared_i32(&device, &[constants::READY_RING_WORDS], &ready_words);
+        let init_sentinel = vec![-99i32; (constants::SOURCE_ROWS as usize) * choices];
+        let mut front_sources_host = shared_i32(&device, &[constants::SOURCE_ROWS, m, k], &init_sentinel);
+        let mut back_sources = i32_tensor(&device, &[constants::SOURCE_ROWS, m, k], &init_sentinel);
+        let mut file_sources = i32_tensor(&device, &[constants::SOURCE_ROWS, m, k], &init_sentinel);
+        kernel_10
+            .call(
+                &charges,
+                routed_stage_host::Args {
+                    front_sources: &front_sources,
+                    front_sources_host: &mut front_sources_host,
+                    back_sources: &mut back_sources,
+                    file_sources: &mut file_sources,
+                    policy: &policy,
+                    step: &step,
+                    land_grid: &land_grid,
+                    ready_slot: &mut ready_slot,
+                    tier_gate: &tier_gate,
+                    tier_up: &tier_up,
+                    tier_down: &tier_down,
+                    expert_gate: &mut expert_gate,
+                    expert_up: &mut expert_up,
+                    expert_down: &mut expert_down,
+                    direct_tier: 0,
+                },
+            )
+            .unwrap();
+        let ready_out = read_i32(&ready_slot);
+        let ready_gen = (ready_out[constants::READY_RING_READY_GEN as usize] as u32 as u64)
+            | ((ready_out[constants::READY_RING_READY_GEN as usize + 1] as u32 as u64) << 32);
+        assert_eq!(ready_gen, gen);
+        assert_eq!(ready_out[constants::READY_RING_FLAGS as usize], constants::READY_FLAG_CE_DMA as i32);
+        assert_eq!(ready_out[constants::READY_RING_STAGE_COUNT as usize], 0, ">64 unique host-RAM misses must fall back to CE DMA with stage_count == 0");
+        assert!(!gate.signalled(gen).unwrap());
+        let host_vals = read_i32(&front_sources_host);
+        assert_eq!(&host_vals[..choices], &front_data[..choices], "CE DMA fallback must publish front_sources_host");
+        let back_vals = read_i32(&back_sources);
+        for c in 0..choices {
+            let expected = if c < 65 { -2 - (c as i32) } else { -1 };
+            assert_eq!(back_vals[c], expected, "choice {c}: CE DMA fallback back_sources mismatch");
+        }
+    }
+
+    // Case 3: direct_tier = 0, E = 4, 3 unique host-RAM misses + CPU-sited + sm_beats_ce (ce_min = 65).
+    {
+        let (m3, k3) = (2u64, 3u64);
+        let kernel_3 = routed_stage_host::native_for_device_with(
+            &device,
+            routed_stage_host::Elements { UG: bf16, UU: bf16, UD: bf16 },
+            &specialization_on(&device, &[("K", k3)], &[]),
+        )
+        .unwrap();
+        let choices = (m3 * k3) as usize;
+        // 3 unique tier records: 2 (-4), 5 (-7), 2 (-4 dup), 1 (-3), plus 2 VRAM hits (0, 1).
+        let records = [-4i32, -7, -4, -3, 0, 1];
+        let mut front_data = vec![-1i32; (constants::SOURCE_ROWS as usize) * choices];
+        for c in 0..choices {
+            front_data[c] = records[c];
+            front_data[choices + c] = if c == 5 { 0 } else { -1 };
+        }
+        let front_sources = i32_tensor(&device, &[constants::SOURCE_ROWS, m3, k3], &front_data);
+        let mut expert_gate = seismic::Tensor::zeros(&charges, bf16, &[4, f, h]).unwrap();
+        let mut expert_up = seismic::Tensor::zeros(&charges, bf16, &[4, f, h]).unwrap();
+        let mut expert_down = seismic::Tensor::zeros(&charges, bf16, &[4, h, f]).unwrap();
+        let gate = seismic::Timeline::<seismic::timeline::Gate>::new(&device).unwrap();
+        let file_gate = seismic::Timeline::<seismic::timeline::Gate>::new(&device).unwrap();
+        let gate_addr = gate.device_address().unwrap();
+        let file_gate_addr = file_gate.device_address().unwrap();
+        let gen = 41u64;
+        let stage_base = 100i32;
+        let mut ready_words = vec![0i32; constants::READY_RING_WORDS as usize];
+        ready_words[constants::READY_RING_GEN as usize] = gen as i32;
+        ready_words[constants::READY_RING_GEN as usize + 1] = (gen >> 32) as i32;
+        ready_words[constants::READY_RING_MASK_HITS as usize] = 1;
+        ready_words[constants::READY_RING_STAGE_BASE as usize] = stage_base;
+        ready_words[constants::READY_RING_GATE_ADDR as usize] = gate_addr as i32;
+        ready_words[constants::READY_RING_GATE_ADDR as usize + 1] = (gate_addr >> 32) as i32;
+        ready_words[constants::READY_RING_FILE_GATE_ADDR as usize] = file_gate_addr as i32;
+        ready_words[constants::READY_RING_FILE_GATE_ADDR as usize + 1] = (file_gate_addr >> 32) as i32;
+        let mut ready_slot = shared_i32(&device, &[constants::READY_RING_WORDS], &ready_words);
+        let init_sentinel = vec![-99i32; (constants::SOURCE_ROWS as usize) * choices];
+        let mut front_sources_host = shared_i32(&device, &[constants::SOURCE_ROWS, m3, k3], &init_sentinel);
+        let mut back_sources = i32_tensor(&device, &[constants::SOURCE_ROWS, m3, k3], &init_sentinel);
+        let mut file_sources = i32_tensor(&device, &[constants::SOURCE_ROWS, m3, k3], &init_sentinel);
+        kernel_3
+            .call(
+                &charges,
+                routed_stage_host::Args {
+                    front_sources: &front_sources,
+                    front_sources_host: &mut front_sources_host,
+                    back_sources: &mut back_sources,
+                    file_sources: &mut file_sources,
+                    policy: &policy,
+                    step: &step,
+                    land_grid: &land_grid,
+                    ready_slot: &mut ready_slot,
+                    tier_gate: &tier_gate,
+                    tier_up: &tier_up,
+                    tier_down: &tier_down,
+                    expert_gate: &mut expert_gate,
+                    expert_up: &mut expert_up,
+                    expert_down: &mut expert_down,
+                    direct_tier: 0,
+                },
+            )
+            .unwrap();
+        let ready_out = read_i32(&ready_slot);
+        let ready_gen = (ready_out[constants::READY_RING_READY_GEN as usize] as u32 as u64)
+            | ((ready_out[constants::READY_RING_READY_GEN as usize + 1] as u32 as u64) << 32);
+        assert_eq!(ready_gen, gen);
+        assert_eq!(ready_out[constants::READY_RING_FLAGS as usize], constants::READY_FLAG_CPU_SITED as i32);
+        assert_eq!(ready_out[constants::READY_RING_STAGE_COUNT as usize], 3, "SM-staged CPU-sited flight must publish exact unique stage_count");
+        let host_vals = read_i32(&front_sources_host);
+        assert_eq!(host_vals, init_sentinel, "SM-staged CPU-sited-only flight must not mirror front_sources_host");
+        let back_vals = read_i32(&back_sources);
+        assert_eq!(
+            &back_vals[..choices],
+            &[stage_base, stage_base + 1, stage_base, stage_base + 2, -1, -1],
+            "SM-staged host-RAM misses must deduplicate into stage_base + 0..3"
+        );
+    }
 }
 
 /// CUDA direct-tier `DecodeBack` (`routed_gate_up_part`, `late == 3`) gated on

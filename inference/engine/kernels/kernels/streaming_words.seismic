@@ -197,6 +197,11 @@ const READY_RING_STAGE_BASE = 10
 const READY_RING_MASK_HITS = 11
 const READY_RING_READY_GEN = 12
 const READY_RING_FILE_GATE_ADDR = 14
+# Exact count of unique host-RAM experts SM-staged into tail VRAM scratch by
+# `routed_stage_host` (`0` under `direct_tier`, CE DMA, or hit-only flights;
+# `1..=DECODE_STAGE_SLOTS` when SM-staged). Single owner so `DecodeReactor`
+# never re-derives SM-staging counts from `front_sources_host`.
+const READY_RING_STAGE_COUNT = 16
 const READY_RING_WORDS = 32
 
 const READY_FLAG_FILE_PENDING = 1

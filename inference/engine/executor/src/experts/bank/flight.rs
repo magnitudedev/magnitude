@@ -7,7 +7,8 @@
 //!      backends so `routed_route_streamed`, `DecodeHits` (`late == 2`), and
 //!      `routed_down_project` run strictly in GPU L2/VRAM.
 //!    - `front_sources_host`: host-mapped pinned snapshot written by
-//!      `routed_stage_host` ONLY when waking `DecodeReactor`, ordered before
+//!      `routed_stage_host` ONLY when waking `DecodeReactor` for DMA/file work
+//!      (`READY_FLAG_FILE_PENDING | READY_FLAG_CE_DMA`), ordered before
 //!      `__threadfence_system()` + `st.release.sys` of `READY_RING_READY_GEN`.
 //!    - `back_sources`: Wave 1 (`DecodeBack_Host` / unmasked `back_sources_dev`).
 //!    - `file_sources`: Wave 2 (`DecodeBack_File` when `FlightMode::SplitWave`,

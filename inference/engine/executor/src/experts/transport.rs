@@ -2501,44 +2501,6 @@ impl ExpertTransport {
             .ok_or_else(|| format!("decode_ready_slot_words: slot {slot} out of bounds"))
     }
 
-    /// Count unique host-RAM miss records (`src <= -2`) across `words`,
-    /// bounded by the shared ABI cap `DECODE_STAGE_SLOTS_MAX`.
-    pub(crate) fn count_unique_host_ram_records(
-        words: impl IntoIterator<Item = i32>,
-        layer: usize,
-    ) -> u64 {
-        const CAP: usize = magnitude_cost_model::DECODE_STAGE_SLOTS_MAX as usize;
-        let mut seen = [0i32; CAP];
-        let mut n = 0usize;
-        for w in words {
-            if w <= -2 && !seen[..n].contains(&w) {
-                assert!(
-                    n < CAP,
-                    "self-gated SM host-RAM staging exceeded DECODE_STAGE_SLOTS_MAX ({CAP}) on layer {layer}"
-                );
-                seen[n] = w;
-                n += 1;
-            }
-        }
-        n as u64
-    }
-
-    /// Count unique host-RAM miss records (`src <= -2`) in `front_sources` for
-    /// self-gated SM-staging accounting (exact per-rank physical staging units).
-    pub(crate) fn count_unique_host_ram_front(&self, slot: usize, layer: usize, rows: u64) -> u64 {
-        let Some(dma) = &self.decode else {
-            return 0;
-        };
-        let Some(s) = dma.slots.get(slot) else {
-            return 0;
-        };
-        let count = (rows as usize) * dma.layer_selected(layer);
-        Self::count_unique_host_ram_records(
-            (0..count).map(|idx| s.front_sources_words.load(idx)),
-            layer,
-        )
-    }
-
     /// Bound `(front_sources, back_sources, file_sources, ready_slot)` tensor
     /// views for ring slot `slot` over `rows` rows of `layer` (sized to
     /// `layer`'s own `K` so banked draft layers with smaller `K` match their
