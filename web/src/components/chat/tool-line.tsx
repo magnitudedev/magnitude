@@ -2,13 +2,15 @@ import { useState } from "react"
 import { Option } from "effect"
 import { useAtomValue, Result } from "@effect-atom/atom-react"
 import type { BlobId, ContentBlock, SessionId, StoredFile, ToolCallEntry } from "@magnitudedev/sdk"
-import { editDiff, editLineCounts, printedOutput, toolLine, useAgentClient, type ToolKind, type ToolLine } from "@magnitudedev/client-common"
+import { editDiff, editLineCounts, printedOutput, resolvedFileChange, toolLine, useAgentClient, type ToolKind, type ToolLine } from "@magnitudedev/client-common"
 import {
   CaretDownIcon,
   CaretRightIcon,
   CheckIcon,
+  FileIcon,
   FilePlusIcon,
   FileTextIcon,
+  ImageIcon,
   MagnifyingGlassIcon,
   PencilSimpleIcon,
   StopCircleIcon,
@@ -79,42 +81,29 @@ function OutputPage({ sessionId, blobId, offset, last, more }: { sessionId: Sess
 
 const COMMAND_TAIL_LINES = 20
 
-/** Extracts preview text and the first spilled blob (if any) from `ContentBlock[]`. */
-const extractTextAndSaved = (blocks: ReadonlyArray<ContentBlock>): { readonly text: string; readonly saved: Option.Option<StoredFile>; readonly truncated: boolean } => {
-  const texts: string[] = []
-  let saved: Option.Option<StoredFile> = Option.none()
-  let truncated = false
-  for (const block of blocks) {
-    if (block._tag === "text") {
-      if (block.text.length > 0) texts.push(block.text)
-      if (Option.isNone(saved) && Option.isSome(block.saved)) saved = block.saved
-      if (Option.exists(block.truncated, Boolean)) truncated = true
-    } else {
-      const label = Option.getOrElse(block.file.name, () => block.file.id)
-      texts.push(`[${block.file.mediaType}: ${label}]`)
-    }
-  }
-  return { text: texts.join("\n"), saved, truncated }
-}
+const storedFileLabel = (file: StoredFile): string =>
+  Option.getOrElse(file.name, () => file.mediaType.startsWith("image/") ? "image" : file.id)
 
 /**
- * A command's output: its last lines, under a line standing for the ones collapsed above them. Showing all puts
+ * A command's text block: its last lines, under a line standing for the ones collapsed above them. Showing all puts
  * them back in place, read from the saved blob when the output was too long to keep.
  */
-function CommandOutput({ output, saved, truncated, sessionId }: { output: string; saved: Option.Option<StoredFile>; truncated: boolean; sessionId: SessionId }) {
+function CommandTextBlock({ block, sessionId }: { block: Extract<ContentBlock, { _tag: "text" }>; sessionId: SessionId }) {
   const [full, setFull] = useState(false)
-  const savedFile = Option.getOrUndefined(saved)
+  const savedFile = Option.getOrUndefined(block.saved)
   const savedTruncated = savedFile !== undefined && Option.exists(savedFile.truncated, Boolean)
+  const truncated = Option.exists(block.truncated, Boolean)
+  const output = block.text
   const lines = output.length > 0 ? output.split("\n") : []
   if (full) {
     return savedFile
       ? <FullOutput sessionId={sessionId} blobId={savedFile.id} />
       : <pre className="chat-tool-output chat-tool-output-whole">{output}</pre>
   }
-  if (output.length === 0 && !savedFile) return null
+  if (output.length === 0 && !savedFile && !truncated) return null
   const tail = lines.slice(-COMMAND_TAIL_LINES)
   const collapsed = lines.length - tail.length
-  const showExpand = collapsed > 0 || savedFile !== undefined || truncated
+  const showExpand = collapsed > 0 || savedFile !== undefined
   const expandLabel = savedFile !== undefined
     ? (savedTruncated ? "[Output truncated — show saved partial output]" : "[Output truncated — show full saved output]")
     : `[… ${collapsed.toLocaleString()} ${collapsed === 1 ? "line" : "lines"} collapsed, show all]`
@@ -126,12 +115,83 @@ function CommandOutput({ output, saved, truncated, sessionId }: { output: string
         </button>
       )}
       {tail.join("\n")}
+      {!showExpand && truncated && "\n[Output truncated]"}
     </pre>
   )
 }
 
-function ToolDetailsView({ call, sessionId, openFile, tail }: { call: ToolCallEntry; sessionId: SessionId; openFile: (path: string) => void; tail?: string }) {
+/** One non-command text block, with independent access to its own saved blob when spilled. */
+function TextBlockView({ block, sessionId }: { block: Extract<ContentBlock, { _tag: "text" }>; sessionId: SessionId }) {
   const [full, setFull] = useState(false)
+  const savedFile = Option.getOrUndefined(block.saved)
+  const truncated = Option.exists(block.truncated, Boolean)
+  if (full && savedFile) {
+    return <FullOutput sessionId={sessionId} blobId={savedFile.id} />
+  }
+  return (
+    <>
+      {block.text.length > 0 && <pre className="chat-tool-output">{block.text}</pre>}
+      {savedFile && (
+        <button type="button" className="chat-tool-open" onClick={() => setFull(true)}>
+          {Option.exists(savedFile.truncated, Boolean) ? "Show saved partial output" : "Show full output"}
+        </button>
+      )}
+      {!savedFile && truncated && <p className="chat-tool-note">Output truncated.</p>}
+    </>
+  )
+}
+
+/** Renders every recorded `ContentBlock` in exact order: text blocks (each with its own saved blob) and clickable file blocks. */
+function ContentBlocksView({
+  blocks,
+  sessionId,
+  openBlob,
+  command = false,
+}: {
+  blocks: ReadonlyArray<ContentBlock>
+  sessionId: SessionId
+  openBlob: (file: StoredFile) => void
+  command?: boolean
+}) {
+  if (blocks.length === 0) return null
+  return (
+    <>
+      {blocks.map((block, index) => {
+        if (block._tag === "file") {
+          const Icon = block.file.mediaType.startsWith("image/") ? ImageIcon : FileIcon
+          const label = storedFileLabel(block.file)
+          return (
+            <div key={`file-${block.file.id}-${index}`} className="my-1">
+              <span className="chat-chip">
+                <button type="button" className="chat-chip-open" onClick={() => openBlob(block.file)}>
+                  <Icon aria-hidden="true" />
+                  <span className="truncate">{label}</span>
+                </button>
+              </span>
+            </div>
+          )
+        }
+        return command
+          ? <CommandTextBlock key={`cmd-${index}`} block={block} sessionId={sessionId} />
+          : <TextBlockView key={`txt-${index}`} block={block} sessionId={sessionId} />
+      })}
+    </>
+  )
+}
+
+function ToolDetailsView({
+  call,
+  sessionId,
+  openFile,
+  openBlob,
+  tail,
+}: {
+  call: ToolCallEntry
+  sessionId: SessionId
+  openFile: (path: string) => void
+  openBlob: (file: StoredFile) => void
+  tail?: string
+}) {
   return Option.match(call.end, {
     onNone: () => (
       <>
@@ -141,37 +201,60 @@ function ToolDetailsView({ call, sessionId, openFile, tail }: { call: ToolCallEn
     ),
     onSome: ({ outcome }) => {
       if (outcome._tag === "failed") {
-        const extra = Option.map(outcome.content, extractTextAndSaved)
+        const isCommand = Option.exists(outcome.details, (d) => d._tag === "command")
         return (
           <>
             <p className="chat-tool-note">{outcome.message}</p>
-            {Option.isSome(extra) && extra.value.text.length > 0 && (
-              <pre className="chat-tool-output">{extra.value.text}</pre>
+            {Option.isSome(outcome.content) && (
+              <ContentBlocksView blocks={outcome.content.value} sessionId={sessionId} openBlob={openBlob} command={isCommand} />
             )}
           </>
         )
       }
       if (outcome._tag === "interrupted") {
-        return <p className="chat-tool-note">{Option.isSome(call.started) ? "Stopped before it finished." : "Not run."}</p>
+        const isCommand = Option.exists(outcome.details, (d) => d._tag === "command") || call.name === "shell"
+        return (
+          <>
+            <p className="chat-tool-note">{Option.isSome(call.started) ? "Stopped before it finished." : "Not run."}</p>
+            {Option.isSome(outcome.content) && (
+              <ContentBlocksView blocks={outcome.content.value} sessionId={sessionId} openBlob={openBlob} command={isCommand} />
+            )}
+          </>
+        )
       }
 
       const details = Option.getOrUndefined(outcome.details)
-      const { text, saved, truncated } = extractTextAndSaved(outcome.content)
-      const savedFile = Option.getOrUndefined(saved)
 
       if (details?._tag === "command") {
-        return <CommandOutput output={text} saved={saved} truncated={truncated} sessionId={sessionId} />
+        return <ContentBlocksView blocks={outcome.content} sessionId={sessionId} openBlob={openBlob} command />
       }
 
       if (details?._tag === "file_change") {
-        const change = details.changes[0]
-        if (Option.isSome(change.before) && Option.isSome(change.after)) {
-          return <DiffView oldString={change.before.value} newString={change.after.value} />
-        }
-        if (Option.isSome(change.after)) {
-          return <pre className="chat-tool-output">{change.after.value}</pre>
-        }
-        return text.length > 0 ? <pre className="chat-tool-output">{text}</pre> : null
+        const multi = details.changes.length > 1
+        return (
+          <>
+            {details.changes.map((change, index) => {
+              const resolved = resolvedFileChange(call, change, index)
+              return (
+                <div key={`${change.path}-${index}`} className="chat-tool-change">
+                  {multi && (
+                    <button type="button" className="chat-tool-open" onClick={() => openFile(change.path)}>
+                      {change.path}
+                    </button>
+                  )}
+                  {Option.isSome(resolved.before) && Option.isSome(resolved.after) ? (
+                    <DiffView oldString={resolved.before.value} newString={resolved.after.value} />
+                  ) : Option.isSome(resolved.after) ? (
+                    <pre className="chat-tool-output">{resolved.after.value}</pre>
+                  ) : Option.isSome(resolved.before) ? (
+                    <pre className="chat-tool-output">{resolved.before.value}</pre>
+                  ) : null}
+                </div>
+              )
+            })}
+            <ContentBlocksView blocks={outcome.content} sessionId={sessionId} openBlob={openBlob} />
+          </>
+        )
       }
 
       return (
@@ -179,13 +262,7 @@ function ToolDetailsView({ call, sessionId, openFile, tail }: { call: ToolCallEn
           {details?._tag === "file_read" && details.kind !== "directory" && (
             <button type="button" className="chat-tool-open" onClick={() => openFile(details.path)}>Open {details.path}</button>
           )}
-          {!full && text.length > 0 && <pre className="chat-tool-output">{text}</pre>}
-          {savedFile && !full && (
-            <button type="button" className="chat-tool-open" onClick={() => setFull(true)}>
-              {Option.exists(savedFile.truncated, Boolean) ? "Show saved partial output" : "Show full output"}
-            </button>
-          )}
-          {full && savedFile && <FullOutput sessionId={sessionId} blobId={savedFile.id} />}
+          <ContentBlocksView blocks={outcome.content} sessionId={sessionId} openBlob={openBlob} />
         </>
       )
     },
@@ -204,6 +281,7 @@ export function ToolLineRow({
   call,
   sessionId,
   openFile,
+  openBlob,
   tail,
   top = false,
   active,
@@ -213,6 +291,7 @@ export function ToolLineRow({
   call: ToolCallEntry
   sessionId: SessionId
   openFile: (path: string) => void
+  openBlob: (file: StoredFile) => void
   tail?: string
   top?: boolean
   active?: boolean
@@ -231,9 +310,9 @@ export function ToolLineRow({
       onNone: () => undefined,
       onSome: (d) => {
         if (d._tag !== "file_change") return undefined
-        const change = d.changes[0]
-        return Option.isSome(change.before) && Option.isSome(change.after)
-          ? editLineCounts(change.before.value, change.after.value)
+        const resolved = resolvedFileChange(call, d.changes[0], 0)
+        return Option.isSome(resolved.before) && Option.isSome(resolved.after)
+          ? editLineCounts(resolved.before.value, resolved.after.value)
           : undefined
       },
     })
@@ -259,7 +338,7 @@ export function ToolLineRow({
         </button>
       </div>
       {tail !== undefined && tail.length > 0 && !open && <pre className="chat-tool-tail">{tail.split("\n").slice(-6).join("\n")}</pre>}
-      {open && <div className="chat-tool-details"><ToolDetailsView call={call} sessionId={sessionId} openFile={openFile} tail={tail} /></div>}
+      {open && <div className="chat-tool-details"><ToolDetailsView call={call} sessionId={sessionId} openFile={openFile} openBlob={openBlob} tail={tail} /></div>}
     </div>
   )
 }

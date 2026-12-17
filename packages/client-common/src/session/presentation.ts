@@ -1,6 +1,7 @@
 import { Option } from "effect"
 import type {
   CompactionEntry,
+  FileChange,
   LiveState,
   ModelCallFailure,
   ModelSwitchedEntry,
@@ -39,6 +40,32 @@ const parseInput = (input: string): Record<string, unknown> => {
 }
 
 const text = (value: unknown) => typeof value === "string" ? value : undefined
+
+/**
+ * Resolves a `FileChange`'s effective `before`/`after` text for display: uses persisted overrides when
+ * present, otherwise derives ordinary exact-edit / verbatim-write text from the tool call's input.
+ */
+export const resolvedFileChange = (
+  call: Pick<ToolCallEntry, "name" | "input">,
+  change: FileChange,
+  index = 0,
+): { readonly before: Option.Option<string>; readonly after: Option.Option<string> } => {
+  if (index !== 0) return { before: change.before, after: change.after }
+  const input = parseInput(call.input)
+  if (call.name === "edit") {
+    return {
+      before: Option.orElse(change.before, () => Option.fromNullable(text(input.oldString))),
+      after: Option.orElse(change.after, () => Option.fromNullable(text(input.newString))),
+    }
+  }
+  if (call.name === "write") {
+    return {
+      before: change.before,
+      after: Option.orElse(change.after, () => Option.fromNullable(text(input.content))),
+    }
+  }
+  return { before: change.before, after: change.after }
+}
 
 /** A path's last part, for a short label. */
 export const baseName = (path: string) => path.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || path
@@ -151,8 +178,9 @@ export const toolLine = (call: ToolCallEntry): ToolLine => {
       const d = Option.getOrUndefined(details)
       const change = d?._tag === "file_change" ? d.changes[0] : undefined
       const resolvedPath = change?.path ?? pathInput
-      const counts = change !== undefined && Option.isSome(change.before) && Option.isSome(change.after)
-        ? editLineCounts(change.before.value, change.after.value)
+      const resolved = change !== undefined ? resolvedFileChange(call, change, 0) : undefined
+      const counts = resolved !== undefined && Option.isSome(resolved.before) && Option.isSome(resolved.after)
+        ? editLineCounts(resolved.before.value, resolved.after.value)
         : undefined
       const delta = counts ? ` +${counts.added} −${counts.removed}` : ""
       return line(done ? "Edited" : tone === "error" ? "Edit failed" : "Editing", resolvedPath && `${baseName(resolvedPath)}${delta}`, resolvedPath)

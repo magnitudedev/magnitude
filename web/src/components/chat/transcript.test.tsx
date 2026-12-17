@@ -1,14 +1,16 @@
 import { renderToStaticMarkup } from "react-dom/server"
 import { describe, expect, it } from "vitest"
 import { Option } from "effect"
-import type { LiveState, SessionId, StepEntry, ToolCallEntry, TranscriptEntry } from "@magnitudedev/sdk"
+import type { BlobId, LiveState, SessionId, StepEntry, StoredFile, ToolCallEntry, TranscriptEntry } from "@magnitudedev/sdk"
 import { idleLive } from "@magnitudedev/client-common"
 import { Transcript, type TranscriptActions } from "./transcript"
+import { ToolLineRow } from "./tool-line"
 
 const actions: TranscriptActions = {
   sessionId: "s" as SessionId,
   notify: () => {},
   openFile: () => {},
+  openBlob: () => {},
   openPart: () => {},
   modelName: (id) => id,
 }
@@ -125,5 +127,145 @@ describe("the transcript's activity rows and footer", () => {
     expect(stopped).toContain("Stopped summarizing")
     expect(stopped).not.toContain("Couldn&#x27;t summarize")
     expect(failed).toContain("Couldn&#x27;t summarize the earlier conversation")
+  })
+})
+
+describe("ToolLineRow preserves every recorded block, saved spill, interrupted/failed output, and multi-file change (Findings 2 & 6)", () => {
+  const blob = (id: string, mediaType: string, name?: string): StoredFile => ({
+    id: id as BlobId,
+    mediaType,
+    bytes: 128,
+    name: Option.fromNullable(name),
+    width: Option.none(),
+    height: Option.none(),
+    durationMs: Option.none(),
+    truncated: Option.none(),
+  })
+
+  const renderOpen = (call: ToolCallEntry) =>
+    renderToStaticMarkup(
+      <ToolLineRow call={call} sessionId={"s1" as SessionId} openFile={() => {}} openBlob={() => {}} open onToggle={() => {}} />,
+    )
+
+  it("renders two spilled text blocks with a clickable image chip between them in exact order", () => {
+    const call: ToolCallEntry = {
+      id: "c-multi" as never,
+      name: "custom",
+      input: "{}",
+      started: Option.some(0),
+      end: Option.some({
+        time: 1,
+        outcome: {
+          _tag: "completed",
+          content: [
+            { _tag: "text", text: "PART_ONE", saved: Option.some(blob("b1", "text/plain")), truncated: Option.some(true) },
+            { _tag: "file", file: blob("img1", "image/png", "chart.png") },
+            { _tag: "text", text: "PART_TWO", saved: Option.some(blob("b2", "text/plain")), truncated: Option.some(true) },
+          ],
+          details: Option.none(),
+        },
+      }),
+    }
+    const html = renderOpen(call)
+    const i1 = html.indexOf("PART_ONE")
+    const iImg = html.indexOf("chart.png")
+    const i2 = html.indexOf("PART_TWO")
+    expect(i1).toBeGreaterThan(-1)
+    expect(iImg).toBeGreaterThan(i1)
+    expect(i2).toBeGreaterThan(iImg)
+    expect(html.match(/Show full output/g)).toHaveLength(2)
+    expect(html).toContain("chat-chip-open")
+  })
+
+  it("renders partial output and saved spill on interrupted and failed tool outcomes", () => {
+    const interruptedCmd: ToolCallEntry = {
+      id: "c-int" as never,
+      name: "shell",
+      input: JSON.stringify({ command: "tail -f log" }),
+      started: Option.some(0),
+      end: Option.some({
+        time: 1,
+        outcome: {
+          _tag: "interrupted",
+          content: Option.some([{ _tag: "text", text: "PARTIAL_LINE_42", saved: Option.some(blob("b-int", "text/plain")), truncated: Option.some(true) }]),
+          details: Option.none(),
+        },
+      }),
+    }
+    const intHtml = renderOpen(interruptedCmd)
+    expect(intHtml).toContain("Stopped before it finished.")
+    expect(intHtml).toContain("PARTIAL_LINE_42")
+    expect(intHtml).toContain("show full saved output")
+
+    const failedWithSpill: ToolCallEntry = {
+      id: "c-fail" as never,
+      name: "custom",
+      input: "{}",
+      started: Option.some(0),
+      end: Option.some({
+        time: 1,
+        outcome: {
+          _tag: "failed",
+          message: "Command failed",
+          content: Option.some([{ _tag: "text", text: "STDERR_HEAD", saved: Option.some(blob("b-fail", "text/plain")), truncated: Option.some(true) }]),
+          details: Option.none(),
+        },
+      }),
+    }
+    const failHtml = renderOpen(failedWithSpill)
+    expect(failHtml).toContain("Command failed")
+    expect(failHtml).toContain("STDERR_HEAD")
+    expect(failHtml).toContain("Show full output")
+  })
+
+  it("renders all files in a multi-file change and derives exact-edit diffs from call input", () => {
+    const multiChange: ToolCallEntry = {
+      id: "c-patch" as never,
+      name: "apply_patch",
+      input: "{}",
+      started: Option.some(0),
+      end: Option.some({
+        time: 1,
+        outcome: {
+          _tag: "completed",
+          content: [],
+          details: Option.some({
+            _tag: "file_change",
+            changes: [
+              { path: "/repo/first.ts", type: "edit", lines: Option.some(1), replacements: Option.some(1), startLine: Option.some(1), before: Option.some("old1"), after: Option.some("new1") },
+              { path: "/repo/second.ts", type: "edit", lines: Option.some(1), replacements: Option.some(1), startLine: Option.some(1), before: Option.some("old2"), after: Option.some("new2") },
+            ],
+          }),
+        },
+      }),
+    }
+    const multiHtml = renderOpen(multiChange)
+    expect(multiHtml).toContain("/repo/first.ts")
+    expect(multiHtml).toContain("/repo/second.ts")
+    expect(multiHtml).toContain("new1")
+    expect(multiHtml).toContain("new2")
+    expect(multiHtml.match(/chat-tool-diff/g)).toHaveLength(2)
+
+    const exactEdit: ToolCallEntry = {
+      id: "c-exact" as never,
+      name: "edit",
+      input: JSON.stringify({ path: "/repo/calc.ts", oldString: "return a - b", newString: "return a * b" }),
+      started: Option.some(0),
+      end: Option.some({
+        time: 1,
+        outcome: {
+          _tag: "completed",
+          content: [],
+          details: Option.some({
+            _tag: "file_change",
+            changes: [{ path: "/repo/calc.ts", type: "edit", lines: Option.some(1), replacements: Option.some(1), startLine: Option.some(5), before: Option.none(), after: Option.none() }],
+          }),
+        },
+      }),
+    }
+    const exactHtml = renderOpen(exactEdit)
+    expect(exactHtml).toContain("chat-tool-diff")
+    expect(exactHtml).toContain("return a - b")
+    expect(exactHtml).toContain("return a * b")
   })
 })

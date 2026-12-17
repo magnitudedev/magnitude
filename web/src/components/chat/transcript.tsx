@@ -26,6 +26,7 @@ export interface TranscriptActions {
   readonly sessionId: SessionId
   readonly notify: (text: string) => void
   readonly openFile: (path: string) => void
+  readonly openBlob: (file: StoredFile) => void
   readonly openPart: (part: Exclude<UserPart, { _tag: "text" }>) => void
   readonly modelName: (id: string) => string
 }
@@ -165,7 +166,7 @@ function ActivityRow({ item, live, actions }: { item: Extract<TimelineItem, { _t
   const tailFor = (callId: string) => Option.match(live.toolOutput, { onNone: () => undefined, onSome: (output) => output.callId === callId ? output.tail : undefined })
   const only = item.items.length === 1 ? item.items[0]! : undefined
   if (only?._tag === "call") {
-    return <ToolLineRow call={only.call} sessionId={actions.sessionId} openFile={actions.openFile} tail={tailFor(only.call.id)} top active={item.running} open={open} onToggle={() => setOpen((value) => !value)} />
+    return <ToolLineRow call={only.call} sessionId={actions.sessionId} openFile={actions.openFile} openBlob={actions.openBlob} tail={tailFor(only.call.id)} top active={item.running} open={open} onToggle={() => setOpen((value) => !value)} />
   }
   if (only?._tag === "thought") return <ThoughtRow thought={only} active={item.running} top open={open} onToggle={() => setOpen((value) => !value)} />
   const latest = item.items.at(-1)!
@@ -196,7 +197,7 @@ function ActivityRow({ item, live, actions }: { item: Extract<TimelineItem, { _t
       {open && (
         <div className="chat-tool-details">
           {item.items.map((entry) => entry._tag === "call"
-            ? <ToolLineRow key={entry.call.id} call={entry.call} sessionId={actions.sessionId} openFile={actions.openFile} tail={tailFor(entry.call.id)} />
+            ? <ToolLineRow key={entry.call.id} call={entry.call} sessionId={actions.sessionId} openFile={actions.openFile} openBlob={actions.openBlob} tail={tailFor(entry.call.id)} />
             : <ThoughtRow key={entry.key} thought={entry} active={entry.active} top={false} />)}
         </div>
       )}

@@ -114,12 +114,50 @@ const formatMentionToken = (part: Extract<UserPart, { _tag: "file_mention" | "di
   }
 }
 
+let nextMentionSeq = 1
+const nextMentionOccurrenceId = (): string => `restored:${nextMentionSeq++}`
+
+/**
+ * Merges two drafts (`prefix` before `suffix`) in one routine:
+ * - Joins non-empty text with `\n\n` and shifts every inline mention range in `suffix` by the prefix offset.
+ * - Guarantees every mention `occurrenceId` in the merged draft is unique across repeated restorations.
+ */
+export const mergeDrafts = (prefix: SessionDraft, suffix: SessionDraft): SessionDraft => {
+  const hasPrefix = prefix.text.length > 0
+  const hasSuffix = suffix.text.length > 0
+  const text = hasPrefix && hasSuffix ? `${prefix.text}\n\n${suffix.text}` : hasPrefix ? prefix.text : suffix.text
+  const offset = hasPrefix && hasSuffix ? prefix.text.length + 2 : 0
+
+  const usedIds = new Set<string>()
+  const mentions: RawMentionOccurrence[] = []
+  for (const occurrence of prefix.mentions) {
+    const occurrenceId = usedIds.has(occurrence.occurrenceId) ? nextMentionOccurrenceId() : occurrence.occurrenceId
+    usedIds.add(occurrenceId)
+    mentions.push(occurrenceId === occurrence.occurrenceId ? occurrence : { ...occurrence, occurrenceId })
+  }
+  for (const occurrence of suffix.mentions) {
+    const occurrenceId = usedIds.has(occurrence.occurrenceId) ? nextMentionOccurrenceId() : occurrence.occurrenceId
+    usedIds.add(occurrenceId)
+    const placement = occurrence.placement._tag === "inline" && offset > 0
+      ? { _tag: "inline" as const, start: occurrence.placement.start + offset, end: occurrence.placement.end + offset }
+      : occurrence.placement
+    mentions.push({ ...occurrence, occurrenceId, placement })
+  }
+
+  return {
+    settings: { ...prefix.settings, ...suffix.settings },
+    text,
+    uploads: [...prefix.uploads, ...suffix.uploads],
+    saved: [...prefix.saved, ...suffix.saved],
+    mentions,
+  }
+}
+
 /** Losslessly reconstructs composer text, inline mentions, and saved blobs from withdrawn `UserPart[]` messages. */
 export const restoreToDraft = (draft: SessionDraft, returned: ReadonlyArray<WithdrawnMessage>): SessionDraft => {
   let text = ""
   const mentions: RawMentionOccurrence[] = []
   const saved: StoredFile[] = []
-  let seq = 0
 
   returned.forEach((message, messageIndex) => {
     if (messageIndex > 0 && text.length > 0) text += "\n\n"
@@ -137,7 +175,7 @@ export const restoreToDraft = (draft: SessionDraft, returned: ReadonlyArray<With
           text += token
           const end = text.length
           mentions.push({
-            occurrenceId: `restored:${seq++}`,
+            occurrenceId: nextMentionOccurrenceId(),
             attachment: Option.match(part.range, {
               onNone: () => ({ type: "mention_file" as const, path: part.path }),
               onSome: (range) => ({ type: "mention_file_range" as const, path: part.path, startLine: range.start, endLine: range.end }),
@@ -152,7 +190,7 @@ export const restoreToDraft = (draft: SessionDraft, returned: ReadonlyArray<With
           text += token
           const end = text.length
           mentions.push({
-            occurrenceId: `restored:${seq++}`,
+            occurrenceId: nextMentionOccurrenceId(),
             attachment: { type: "mention_directory", path: part.path },
             placement: { _tag: "inline", start, end },
           })
@@ -164,7 +202,7 @@ export const restoreToDraft = (draft: SessionDraft, returned: ReadonlyArray<With
           text += token
           const end = text.length
           mentions.push({
-            occurrenceId: `restored:${seq++}`,
+            occurrenceId: nextMentionOccurrenceId(),
             attachment: { type: "mention_skill", path: part.path, name: part.name },
             placement: { _tag: "inline", start, end },
           })
@@ -174,31 +212,5 @@ export const restoreToDraft = (draft: SessionDraft, returned: ReadonlyArray<With
     }
   })
 
-  if (draft.text.length > 0) {
-    const offset = text.length > 0 ? text.length + 2 : 0
-    text = text.length > 0 ? `${text}\n\n${draft.text}` : draft.text
-    for (const existing of draft.mentions) {
-      mentions.push(
-        existing.placement._tag === "inline"
-          ? {
-              ...existing,
-              placement: {
-                _tag: "inline",
-                start: existing.placement.start + offset,
-                end: existing.placement.end + offset,
-              },
-            }
-          : existing,
-      )
-    }
-  } else {
-    mentions.push(...draft.mentions)
-  }
-
-  return {
-    ...draft,
-    text,
-    saved: [...saved, ...draft.saved],
-    mentions,
-  }
+  return mergeDrafts({ text, settings: {}, uploads: [], saved, mentions }, draft)
 }

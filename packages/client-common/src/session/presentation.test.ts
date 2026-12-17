@@ -1,7 +1,8 @@
 import { Option } from "effect"
 import { describe, expect, it } from "vitest"
 import type { StepEntry, ToolCallEntry, TranscriptEntry } from "@magnitudedev/sdk"
-import { activitySummary, blockSummary, duration, editDiff, editLineCounts, idleLive, printedOutput, thoughtLabel, thoughtMs, timeline, toolLine, type TimelineItem } from "./presentation"
+import { emptyDraft, mergeDrafts, restoreToDraft } from "./draft"
+import { activitySummary, blockSummary, duration, editDiff, editLineCounts, idleLive, printedOutput, resolvedFileChange, thoughtLabel, thoughtMs, timeline, toolLine, type TimelineItem } from "./presentation"
 
 const live = idleLive
 
@@ -269,5 +270,81 @@ describe("activity rows and the turn footer", () => {
     ]
     const ends = timeline(entries, live, false).flatMap((item) => item._tag === "turn_end" ? [duration(Option.getOrThrow(item.ended) - item.started)] : [])
     expect(ends).toEqual(["5s", "1m 15s"])
+  })
+})
+
+describe("resolvedFileChange (Finding 2) and draft merging/restoration (Finding 7)", () => {
+  it("derives exact-edit diffs and verbatim-write content from call input, using overrides only when persisted", () => {
+    const exactEdit = call(
+      "e1",
+      "edit",
+      { path: "/repo/a.ts", oldString: "const x = 1", newString: "const x = 2\nconst y = 3" },
+      done({
+        _tag: "file_change",
+        changes: [{ path: "/repo/a.ts", type: "edit", lines: Option.some(2), replacements: Option.some(1), startLine: Option.some(1), before: Option.none(), after: Option.none() }],
+      }),
+    )
+    expect(toolLine(exactEdit).target).toEqual(Option.some("a.ts +2 −1"))
+
+    const writeCall = call(
+      "w1",
+      "write",
+      { path: "/repo/b.ts", content: "export const b = 42\n" },
+      done({
+        _tag: "file_change",
+        changes: [{ path: "/repo/b.ts", type: "create", lines: Option.some(1), replacements: Option.none(), startLine: Option.none(), before: Option.none(), after: Option.none() }],
+      }),
+    )
+    const writeChange = Option.getOrThrow(writeCall.end).outcome
+    if (writeChange._tag !== "completed" || Option.isNone(writeChange.details) || writeChange.details.value._tag !== "file_change") throw new Error("expected file_change")
+    const resolved = resolvedFileChange(writeCall, writeChange.details.value.changes[0]!, 0)
+    expect(Option.getOrUndefined(resolved.after)).toBe("export const b = 42\n")
+  })
+
+  it("shifts inline mention offsets on failed-send merge and assigns unique occurrence IDs across repeated withdrawals", () => {
+    // 1. User sent `current` ("Check @a.ts"), which failed while user typed `typed` ("Also see @b.ts").
+    const current = {
+      ...emptyDraft,
+      text: "Check @a.ts",
+      mentions: [{ occurrenceId: "m-1", attachment: { type: "mention_file" as const, path: "a.ts" }, placement: { _tag: "inline" as const, start: 6, end: 11 } }],
+    }
+    const typed = {
+      ...emptyDraft,
+      text: "Also see @b.ts",
+      mentions: [{ occurrenceId: "m-2", attachment: { type: "mention_file" as const, path: "b.ts" }, placement: { _tag: "inline" as const, start: 9, end: 14 } }],
+    }
+    let merged = mergeDrafts(current, typed)
+    expect(merged.text).toBe("Check @a.ts\n\nAlso see @b.ts")
+
+    // 2. Restore two more withdrawn messages separately, each with an inline mention.
+    merged = restoreToDraft(merged, [{
+      parts: [
+        { _tag: "text", text: "First " },
+        { _tag: "file_mention", path: "/c.ts", range: Option.none(), snapshot: Option.none() },
+      ],
+    }])
+    merged = restoreToDraft(merged, [{
+      parts: [
+        { _tag: "text", text: "Zero " },
+        { _tag: "file_mention", path: "/d.ts", range: Option.none(), snapshot: Option.none() },
+      ],
+    }])
+
+    // Every mention must have a unique occurrenceId AND point to its exact token substring!
+    const ids = merged.mentions.map((m) => m.occurrenceId)
+    expect(new Set(ids).size).toBe(4)
+    for (const m of merged.mentions) {
+      expect(m.placement._tag).toBe("inline")
+      if (m.placement._tag === "inline") {
+        const slice = merged.text.slice(m.placement.start, m.placement.end)
+        expect(slice).toBe(`@${m.attachment.path}`)
+      }
+    }
+
+    // Removing one mention by occurrenceId leaves the other 3 intact!
+    const removedId = merged.mentions[1]!.occurrenceId
+    const remaining = merged.mentions.filter((m) => m.occurrenceId !== removedId)
+    expect(remaining).toHaveLength(3)
+    expect(remaining.map((m) => m.attachment.path)).toEqual(["/d.ts", "a.ts", "b.ts"])
   })
 })

@@ -7,6 +7,7 @@ import {
   ServingModelId,
   type PendingMessage,
   type SessionId,
+  type StoredFile,
   type UserEntry,
   type UserPart,
   type WithdrawnMessage,
@@ -19,6 +20,7 @@ import {
   idleLive,
   localModelResidency,
   reasoningEffortFor,
+  mergeDrafts,
   restoreToDraft,
   selectedSession,
   sessionDraft,
@@ -202,13 +204,7 @@ function ChatView({
     } catch {
       failed(registry.get(client.Session.SendMessage))
       const typed = registry.get(draftAtom)
-      setDraft({
-        ...current,
-        text: [current.text, typed.text].filter((text) => text.length > 0).join("\n\n"),
-        uploads: [...current.uploads, ...typed.uploads],
-        saved: [...current.saved, ...typed.saved],
-        mentions: [...current.mentions, ...typed.mentions],
-      })
+      setDraft(mergeDrafts(current, typed))
     }
   }
   const returnToComposer = (messages: ReadonlyArray<WithdrawnMessage>) => {
@@ -238,6 +234,10 @@ function ChatView({
   }
   const openInPanel = useOpenInPanel()
   const openFile = useCallback((path: string) => openInPanel({ _tag: "path", path }), [openInPanel])
+  const openBlob = useCallback((file: StoredFile) => {
+    if (!id) return
+    openInPanel({ _tag: "blob", sessionId: id, file })
+  }, [id, openInPanel])
   const openPart = useCallback((part: Exclude<UserPart, { _tag: "text" }>) => {
     if (!id) return
     switch (part._tag) {
@@ -303,7 +303,7 @@ function ChatView({
           <div ref={scroller} onScroll={followScroll} onClickCapture={holdPlace} className="chat-scroll relative min-h-0 flex-1 overflow-y-auto">
             {id && Result.isInitial(watched) && opening?.sessionId === id ? (
               <div className="mx-auto max-w-[760px] space-y-5 pb-8 pt-7 pr-1">
-                <Transcript entries={[opening.entry]} live={idleLive} running actions={{ sessionId: id, notify: setNotice, openFile, openPart, modelName: modelLabel }} />
+                <Transcript entries={[opening.entry]} live={idleLive} running actions={{ sessionId: id, notify: setNotice, openFile, openBlob, openPart, modelName: modelLabel }} />
               </div>
             ) : loadingConversation ? (
               <ChatTranscriptSkeleton />
@@ -321,7 +321,7 @@ function ChatView({
                   entries={view.transcript.entries}
                   live={view.live}
                   running={running}
-                  actions={{ sessionId: view.session.id, notify: setNotice, openFile, openPart, modelName: modelLabel }}
+                  actions={{ sessionId: view.session.id, notify: setNotice, openFile, openBlob, openPart, modelName: modelLabel }}
                 />
               </div>
             )}
