@@ -64,7 +64,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || inputs.ref || 'main' }}
-      - uses: Homebrew/actions/setup-homebrew@master
+      - uses: Homebrew/actions/setup-homebrew@main
       - name: Resolve stable release version and mode
         id: release
         shell: bash
@@ -122,6 +122,7 @@ jobs:
           VERSION: ${{ steps.release.outputs.version }}
           TAP_REPO: ${{ steps.cask.outputs.tap_repo }}
           GH_TOKEN: ${{ github.token }}
+          HOMEBREW_GITHUB_API_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           manifest="${RUNNER_TEMP}/magnitude-release.json"
@@ -135,6 +136,9 @@ jobs:
           brew style --cask "$CASK_TOKEN"
           brew audit --cask --new --strict --online "$CASK_TOKEN"
           brew livecheck --cask "$CASK_TOKEN"
+          brew install --cask "$CASK_TOKEN"
+          "$(brew --prefix)/bin/magnitude" --version
+          brew uninstall --cask "$CASK_TOKEN"
       - name: Fail if cask is not yet published in Homebrew/homebrew-cask
         if: steps.cask.outputs.exists == 'false' && steps.release.outputs.dry_run != 'true'
         shell: bash
