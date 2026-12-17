@@ -630,6 +630,12 @@ impl<S> PrefixCache<S> {
         self.thresholds = thresholds;
     }
 
+    /// See the field doc: changed since a prior read means an entry was
+    /// inserted meanwhile, so a path's best match may have deepened.
+    pub const fn insertion_epoch(&self) -> u64 {
+        self.insertion_epoch
+    }
+
     pub const fn max_entries(&self) -> usize {
         self.capacity.max_entries
     }
@@ -640,12 +646,6 @@ impl<S> PrefixCache<S> {
 
     pub fn len(&self) -> usize {
         self.entries.len()
-    }
-
-    /// See the field doc: changed since a prior read means an entry was
-    /// inserted meanwhile, so a path's best match may have deepened.
-    pub const fn insertion_epoch(&self) -> u64 {
-        self.insertion_epoch
     }
 }
 
