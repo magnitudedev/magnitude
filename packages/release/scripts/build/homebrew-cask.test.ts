@@ -34,11 +34,11 @@ describe("Homebrew cask generation", () => {
       'url "https://github.com/magnitudedev/magnitude/releases/download/%40magnitudedev%2Fcli%40#{version}/magnitude-desktop-darwin-#{arch}.dmg",',
     )
     expect(rendered.content).toContain('verified: "github.com/magnitudedev/magnitude/"')
-    expect(rendered.content).toContain("regex(/^@magnitudedev\\/cli@v?(\\d+(?:\\.\\d+)+)$/i)")
+    expect(rendered.content).toContain("regex(%r{^@magnitudedev/cli@v?(\\d+(?:\\.\\d+)+)$}i)")
     expect(rendered.content).toContain("strategy :github_latest")
     expect(rendered.content).toContain("no_autobump! because: :bumped_by_upstream")
     expect(rendered.content).toContain("auto_updates true")
-    expect(rendered.content).toContain('depends_on macos: ">= :sequoia"')
+    expect(rendered.content).toContain("depends_on macos: :sequoia")
     expect(rendered.content).toContain('app "Magnitude.app"')
     expect(rendered.content).toContain('binary "#{appdir}/Magnitude.app/Contents/Resources/magnitude"')
     expect(rendered.content).toContain('uninstall quit: "dev.magnitude.desktop"')

@@ -92,6 +92,8 @@ jobs:
       - name: Tap homebrew/cask and check cask status
         id: cask
         shell: bash
+        env:
+          HOMEBREW_NO_INSTALL_FROM_API: "1"
         run: |
           set -euo pipefail
           brew tap --force homebrew/cask
@@ -123,6 +125,7 @@ jobs:
           TAP_REPO: ${{ steps.cask.outputs.tap_repo }}
           GH_TOKEN: ${{ github.token }}
           HOMEBREW_GITHUB_API_TOKEN: ${{ github.token }}
+          HOMEBREW_NO_INSTALL_FROM_API: "1"
         run: |
           set -euo pipefail
           manifest="${RUNNER_TEMP}/magnitude-release.json"
@@ -154,6 +157,7 @@ jobs:
           CURRENT_VERSION: ${{ steps.cask.outputs.current_version }}
           DRY_RUN: ${{ steps.release.outputs.dry_run }}
           HOMEBREW_GITHUB_API_TOKEN: ${{ secrets.HOMEBREW_BUMP_TOKEN }}
+          HOMEBREW_NO_INSTALL_FROM_API: "1"
           GH_TOKEN: ${{ secrets.HOMEBREW_BUMP_TOKEN || github.token }}
         run: |
           set -euo pipefail

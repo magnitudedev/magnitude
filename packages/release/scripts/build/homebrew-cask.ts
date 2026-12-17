@@ -56,7 +56,7 @@ export interface HomebrewCaskFile {
 }
 
 const escapeRegex = (value: string): string =>
-  value.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&")
+  value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
 
 /** Extract the macOS arm64/x64 DMG checksums and version from a release manifest. */
 export const homebrewCaskInputFromManifest = (
@@ -109,14 +109,14 @@ export const renderHomebrewCask = (raw: HomebrewCaskInputEncoded): HomebrewCaskF
     "",
     "  livecheck do",
     "    url :url",
-    `    regex(/^${tagRegexPrefix}v?(\\d+(?:\\.\\d+)+)$/i)`,
+    `    regex(%r{^${tagRegexPrefix}v?(\\d+(?:\\.\\d+)+)$}i)`,
     "    strategy :github_latest",
     "  end",
     "",
     "  no_autobump! because: :bumped_by_upstream",
     "",
     "  auto_updates true",
-    `  depends_on macos: ">= :${macosCodename}"`,
+    `  depends_on macos: :${macosCodename}`,
     "",
     `  app "${MACOS_APP_NAME}"`,
     `  binary "#{appdir}/${MACOS_APP_NAME}/Contents/Resources/magnitude"`,
