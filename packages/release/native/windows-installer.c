@@ -314,10 +314,11 @@ __declspec(dllexport) DWORD WINAPI BeginReplacement(LPCWSTR path, LPCWSTR oldVer
       !path || !oldVersion || !newVersion) return ERROR_INVALID_PARAMETER;
   DWORD error = retain_installation_parent(path);
   if (!error) error = require_absent_child(stageDirectory, L"previous");
-  if (!error) error = open_installation_directory(path, DELETE, &previousDirectory);
-  if (!error) error = open_without_reparse(stageDirectory, L"payload", READ_CONTROL | DELETE | FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES,
+  if (!error) error = open_installation_directory(path, DELETE | WRITE_DAC, &previousDirectory);
+  if (!error) error = magnitude_upgrade_private_directory(previousDirectory);
+  if (!error) error = open_without_reparse(stageDirectory, L"payload", READ_CONTROL | WRITE_DAC | DELETE | FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES,
     FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_DIRECTORY_FILE, &replacementDirectory);
-  if (!error) error = magnitude_validate_private_directory(replacementDirectory);
+  if (!error) error = magnitude_upgrade_private_directory(replacementDirectory);
   installation_inventory oldInventory = {0}, newInventory = {0};
   if (!error) error = read_inventory(previousDirectory, &oldInventory);
   if (!error && wcscmp(oldInventory.version, oldVersion)) error = ERROR_INVALID_DATA;
@@ -699,11 +700,11 @@ __declspec(dllexport) DWORD WINAPI CreateStage(LPCWSTR path, LPWSTR output, DWOR
   SECURITY_ATTRIBUTES attributes = {sizeof(attributes), descriptor, FALSE};
   if (!CreateDirectoryW(container, &attributes) && GetLastError() != ERROR_ALREADY_EXISTS) error = GetLastError();
   if (!error) {
-    stageDirectory = CreateFileW(container, READ_CONTROL | FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY | FILE_ADD_SUBDIRECTORY,
+    stageDirectory = CreateFileW(container, READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY | FILE_ADD_SUBDIRECTORY,
       FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
       FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
     if (stageDirectory == INVALID_HANDLE_VALUE) error = GetLastError();
-    else error = magnitude_validate_private_directory(stageDirectory);
+    else error = magnitude_upgrade_private_directory(stageDirectory);
   }
   BOOL needsMarker = FALSE;
   if (!error) error = check_stage_marker(stageDirectory, container, &needsMarker);
@@ -794,24 +795,26 @@ __declspec(dllexport) DWORD WINAPI RecoverReplacement(LPCWSTR path, LPCWSTR regi
   WCHAR parent[32768], container[32768], payload[32768];
   DWORD error = stage_paths(path, parent, container, payload);
   if (error) return error;
-  error = open_installation_directory(container, 0, &stageDirectory);
+  error = open_installation_directory(container, WRITE_DAC, &stageDirectory);
   if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) return ERROR_SUCCESS;
   if (error) return error;
   error = check_stage_marker(stageDirectory, container, NULL);
   if (error) { CloseHandle(stageDirectory); stageDirectory = INVALID_HANDLE_VALUE; return error; }
-  error = open_without_reparse(stageDirectory, L"previous", READ_CONTROL | DELETE | FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES,
+  error = open_without_reparse(stageDirectory, L"previous", READ_CONTROL | WRITE_DAC | DELETE | FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES,
     FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_DIRECTORY_FILE, &previousDirectory);
   if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) {
     CloseHandle(stageDirectory); stageDirectory = INVALID_HANDLE_VALUE; return ERROR_SUCCESS;
   }
   if (!error && !registeredVersion[0]) error = ERROR_INVALID_DATA;
-  if (!error) error = magnitude_validate_private_directory(previousDirectory);
+  if (!error) error = magnitude_upgrade_private_directory(stageDirectory);
+  if (!error) error = magnitude_upgrade_private_directory(previousDirectory);
   installation_inventory previous = {0}, current = {0};
   DWORD previousRead = error ? error : read_inventory(previousDirectory, &previous);
   BOOL currentMissing = FALSE;
   if (!error) {
-    error = open_installation_directory(path, DELETE, &replacementDirectory);
+    error = open_installation_directory(path, DELETE | WRITE_DAC, &replacementDirectory);
     if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) { currentMissing = TRUE; error = ERROR_SUCCESS; }
+    else if (!error) error = magnitude_upgrade_private_directory(replacementDirectory);
   }
   if (!error && !currentMissing) error = read_inventory(replacementDirectory, &current);
   if (!error && !currentMissing) error = inspect_inventory(replacementDirectory, &current, FALSE);

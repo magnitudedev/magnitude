@@ -278,15 +278,24 @@ public static extern IntPtr SendMessageTimeout(IntPtr window, uint message, UInt
     [Console]::Error.WriteLine('Could not announce the PATH change; sign out and back in if new terminals do not find magnitude.')
   }
 }
-# The desktop installer publishes its launcher only into a folder that this user alone may access (a protected
-# DACL with one inheritable full-control entry), so the CLI-only install gives the shared slot the same DACL.
+# The desktop installer publishes its launcher only into a private folder (protected DACL granting full control
+# to this user plus SYSTEM and BUILTIN\Administrators so AV filter drivers and OS services can inspect renames
+# while other local users remain excluded), so the CLI-only install gives the shared slot the same DACL.
 function Initialize-CommandDirectory {
   [IO.Directory]::CreateDirectory($commandDirectory) | Out-Null
   $user = [Security.Principal.WindowsIdentity]::GetCurrent().User
+  $system = New-Object Security.Principal.SecurityIdentifier([Security.Principal.WellKnownSidType]::LocalSystemSid, $null)
+  $admins = New-Object Security.Principal.SecurityIdentifier([Security.Principal.WellKnownSidType]::BuiltinAdministratorsSid, $null)
   $security = New-Object Security.AccessControl.DirectorySecurity
   $security.SetOwner($user)
   $security.SetAccessRuleProtection($true, $false)
   $security.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($user, 'FullControl', 'ContainerInherit, ObjectInherit', 'None', 'Allow')))
+  if ($user -ne $system) {
+    $security.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($system, 'FullControl', 'ContainerInherit, ObjectInherit', 'None', 'Allow')))
+  }
+  if ($user -ne $admins) {
+    $security.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($admins, 'FullControl', 'ContainerInherit, ObjectInherit', 'None', 'Allow')))
+  }
   # Set-Acl also writes the audit list, which needs a privilege standard users lack; Windows PowerShell has the
   # DirectoryInfo method, PowerShell 7 the extension.
   $directory = [IO.DirectoryInfo]::new($commandDirectory)

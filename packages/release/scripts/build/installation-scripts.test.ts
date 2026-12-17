@@ -101,6 +101,15 @@ describe("installation script generation", () => {
     expect(script).toContain("Invoke-WithFileLockRetry { Remove-Item -LiteralPath $target -Recurse -Force -ErrorAction Stop }")
     expect(script).toContain("Stop any running Magnitude processes and run the installer again.")
   })
+  it("grants SYSTEM and Administrators full control alongside the current user on the protected launcher directory in install.ps1", async () => {
+    const script = await Effect.runPromise(renderWindowsInstallationScript({ origin: "https://magnitude.dev", publisher: "Magnitude" }).pipe(Effect.provide(NodeContext.layer)))
+    expect(script).toContain("[Security.Principal.WellKnownSidType]::LocalSystemSid")
+    expect(script).toContain("[Security.Principal.WellKnownSidType]::BuiltinAdministratorsSid")
+    expect(script).toContain("$security.SetAccessRuleProtection($true, $false)")
+    expect(script).toContain("FileSystemAccessRule($user, 'FullControl', 'ContainerInherit, ObjectInherit', 'None', 'Allow')")
+    expect(script).toContain("FileSystemAccessRule($system, 'FullControl', 'ContainerInherit, ObjectInherit', 'None', 'Allow')")
+    expect(script).toContain("FileSystemAccessRule($admins, 'FullControl', 'ContainerInherit, ObjectInherit', 'None', 'Allow')")
+  })
   it("pins publisher configuration and emits valid shell syntax", async () => {
     const script = await Effect.runPromise(render())
     expect(script).not.toContain("@MAGNITUDE_")
