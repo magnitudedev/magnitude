@@ -60,4 +60,4 @@ input preparation → model input → request admission
 | [Scheduling](scheduling.md) | Service policy, capacity, execution ownership |
 | [Generation](generation.md) | Proposals, acceptance, constraints, output, replay |
 | [Chat](chat.md) | Templates, tokenizer, tools/thinking, parsing, serving |
-| [Seismic runtime](../seismic/runtime.md) | Physical allocation, binding, submission, completion |
+| [Seismic runtime](../seismic/execution/overview.md) | Physical allocation, binding, submission, completion |
