@@ -1136,16 +1136,29 @@ impl ExpertBankPlan {
     /// double-buffered (`CONVERTER_SLOTS = 2`) discrete CUDA CE DMA H2D VRAM
     /// raw stage, or `None` (zero staging charge, SM-pull fallback) when:
     /// - disabled (non-CUDA, unified memory, whole-resident, or tight-VRAM
-    ///   `slots < 32`),
+    ///   `ceiling < 32`),
     /// - measured link/device rates (`self.prefill_stage`) are missing,
     /// - even `k = 1` exceeds one settled expert slot (`slot_bytes()`), or
     /// - `H2D_service (with HostTier CE contention) + VRAM_local_convert` does
     ///   not materially beat measured host-mapped `SM_pull_service`.
+    ///
+    /// Admitted for streamed banks (`!self.whole() && !self.resident`) even
+    /// when `self.may_hold_homes()` is true: an elastic bank that starts
+    /// partial (under competing desktop VRAM or long-context KV) or shrinks
+    /// during prefill still streams cold experts and needs CE DMA H2D instead
+    /// of falling back to 2.6× slower SM-pull, while its aligned double-buffer
+    /// footprint stays strictly within one settled slot (`slot_bytes()`).
     pub fn vram_stage_half_bytes(&self) -> Result<Option<(u64, RecordTensors<u64>)>, String> {
+        self.vram_stage_half_bytes_at(self.whole() || self.resident)
+    }
+
+    pub(crate) fn vram_stage_half_bytes_at(
+        &self,
+        whole: bool,
+    ) -> Result<Option<(u64, RecordTensors<u64>)>, String> {
         if !self.tier_copy_dma()
             || self.backend != seismic::BackendName::Cuda
-            || self.whole()
-            || self.may_hold_homes()
+            || whole
             || self.ceiling < 32
         {
             return Ok(None);
@@ -1244,7 +1257,14 @@ impl ExpertBankPlan {
     }
 
     fn vram_stage_allocations(&self) -> Result<Option<RecordTensors<BankAllocation>>, String> {
-        let Some((_, halves)) = self.vram_stage_half_bytes()? else {
+        self.vram_stage_allocations_at(self.whole() || self.resident)
+    }
+
+    fn vram_stage_allocations_at(
+        &self,
+        whole: bool,
+    ) -> Result<Option<RecordTensors<BankAllocation>>, String> {
+        let Some((_, halves)) = self.vram_stage_half_bytes_at(whole)? else {
             return Ok(None);
         };
         let allocs = halves.try_map(|_, half| {
@@ -1257,6 +1277,27 @@ impl ExpertBankPlan {
             })
         })?;
         Ok(Some(allocs))
+    }
+
+    /// Physical device bytes of `BankLayout::vram_stage` (`0` when whole,
+    /// non-CUDA, unified, unmeasured, or SM-pull fallback).
+    pub(crate) fn vram_stage_bytes(&self) -> Result<u64, String> {
+        self.vram_stage_bytes_at(self.whole() || self.resident)
+    }
+
+    /// [`Self::vram_stage_bytes`] evaluated for whether the bank is `whole`.
+    pub(crate) fn vram_stage_bytes_at(&self, whole: bool) -> Result<u64, String> {
+        let Some(allocs) = self.vram_stage_allocations_at(whole)? else {
+            return Ok(0);
+        };
+        let mut total = 0u64;
+        for (_, alloc) in allocs.iter() {
+            let bytes = alloc.storage_demand(self.host())?.device;
+            total = total
+                .checked_add(bytes)
+                .ok_or_else(|| "vram stage bytes overflow".to_owned())?;
+        }
+        Ok(total)
     }
 }
 

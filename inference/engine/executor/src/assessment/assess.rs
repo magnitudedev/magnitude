@@ -992,11 +992,16 @@ impl BankSlotModel {
             device: bank.shared_decode_stage_bytes()?,
             ..ClaimDemand::default()
         };
+        let initial_vram_stage = ClaimDemand {
+            device: bank.vram_stage_bytes()?,
+            ..ClaimDemand::default()
+        };
         let bank_storage_base = initial_storage
             .checked_minus(initial_places_demand)
             .and_then(|d| d.checked_minus(initial_paths_demand))
             .and_then(|d| d.checked_minus(initial_pooled_demand))
             .and_then(|d| d.checked_minus(initial_shared_stage))
+            .and_then(|d| d.checked_minus(initial_vram_stage))
             .ok_or_else(|| "bank storage base underflows".to_owned())?;
 
         let non_bank_device_allocations = load.non_bank_device_allocations()?;
@@ -1080,12 +1085,17 @@ impl BankSlotModel {
             device: bank.shared_decode_stage_bytes()?,
             ..ClaimDemand::default()
         };
+        let vram_stage = ClaimDemand {
+            device: bank.vram_stage_bytes()?,
+            ..ClaimDemand::default()
+        };
         self.target_base_weight_demand
             .checked_plus(self.bank_storage_base)
             .and_then(|d| d.checked_plus(places_demand))
             .and_then(|d| d.checked_plus(paths_demand))
             .and_then(|d| d.checked_plus(pooled_demand))
             .and_then(|d| d.checked_plus(shared_stage))
+            .and_then(|d| d.checked_plus(vram_stage))
             .ok_or_else(|| "weight demand overflows".to_owned())
     }
 

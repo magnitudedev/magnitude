@@ -3539,6 +3539,59 @@ impl AssessmentMemoryCharge {
             .ok_or_else(|| "short-context decode steady charge overflows".to_owned())
     }
 
+    /// Irreducible steady-state allocation-store bytes at zero elastic KV
+    /// (`startup_state_bytes` instead of full `state_bytes`) and without a
+    /// yieldable drafter head (`head_dev + head_binding_constants`), when an
+    /// elastic bank holds `extra_bank_bytes` above its planned slots.
+    ///
+    /// Represents the physical lower bound on device memory required to hold
+    /// those bank slots at runtime even when `others == 0`, KV cache is empty,
+    /// all prefill/prefix caches are evicted, and any drafter head yields.
+    pub(crate) fn min_reachable_bank_steady_bytes(
+        &self,
+        extra_bank_bytes: u64,
+        topology: &DeviceTopology,
+        executor: &Executor,
+    ) -> Result<u64, String> {
+        let unallocated_kv = self.state_bytes.saturating_sub(self.startup_state_bytes);
+        let unified_host = is_unified_host(topology, executor);
+        if let Some(components) = self.components {
+            let peaks = self.phase_peaks(components, topology, executor)?;
+            let yieldable_head = if components.has_head(self.bounds.head_upload_peak_bytes) {
+                let head_dev = if unified_host {
+                    components
+                        .head
+                        .checked_bytes()
+                        .ok_or_else(|| "unified head weight demand overflows".to_owned())?
+                } else {
+                    StoreDemands::from_claim_demand(topology, executor, components.head)?
+                        .device_bytes()
+                };
+                head_dev.saturating_add(components.head_binding_constants)
+            } else {
+                0
+            };
+            let device = peaks
+                .decode_steady
+                .saturating_sub(unallocated_kv)
+                .saturating_sub(yieldable_head)
+                .checked_add(extra_bank_bytes)
+                .ok_or_else(|| "minimum reachable bank steady device charge overflows".to_owned())?;
+            return if unified_host {
+                device
+                    .checked_add(self.host_bytes()?)
+                    .ok_or_else(|| "minimum reachable bank steady unified charge overflows".to_owned())
+            } else {
+                Ok(device)
+            };
+        }
+        self.store_demands(topology, executor)?
+            .allocation_bytes()
+            .saturating_sub(unallocated_kv)
+            .checked_add(extra_bank_bytes)
+            .ok_or_else(|| "minimum reachable bank steady charge overflows".to_owned())
+    }
+
     /// Device-side runtime overhead (prepared programs, graph pools, recorded
     /// graphs, workspace, device process bytes, and loading peaks) excluding
     /// resident weights and workload state.

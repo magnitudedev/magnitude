@@ -2284,6 +2284,10 @@ impl ExpertBankPlan {
             demand,
             ClaimDemand { device: self.shared_decode_stage_bytes()?, ..ClaimDemand::default() },
         )?;
+        let demand = sub(
+            demand,
+            ClaimDemand { device: self.vram_stage_bytes()?, ..ClaimDemand::default() },
+        )?;
         let places_demand = self.places_storage_demand(places)?;
         let paths_demand = self.paths_layout_demand(paths)?;
         let pooled_demand = self.pooled_demand_at(slots, paths)?;
@@ -2291,11 +2295,16 @@ impl ExpertBankPlan {
             device: self.shared_decode_stage_bytes_at(self.whole_at(slots) || self.may_hold_homes())?,
             ..ClaimDemand::default()
         };
+        let vram_stage = ClaimDemand {
+            device: self.vram_stage_bytes_at(self.whole_at(slots) || self.resident)?,
+            ..ClaimDemand::default()
+        };
         demand
             .checked_plus(places_demand)
             .and_then(|d| d.checked_plus(paths_demand))
             .and_then(|d| d.checked_plus(pooled_demand))
             .and_then(|d| d.checked_plus(shared_stage))
+            .and_then(|d| d.checked_plus(vram_stage))
             .ok_or_else(|| "bank storage demand overflows".to_owned())
     }
 }
