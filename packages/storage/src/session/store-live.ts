@@ -17,7 +17,7 @@ import {
   SessionStoreUnavailable,
   sessionStoreVersion,
 } from "./store"
-import { StoredAgentEvent } from "./stored-event"
+import { decodeStoredEventRow, StoredAgentEvent } from "./stored-event"
 
 // A session file's format has one owner, its `user_version`, which is `sessionStoreVersion` for this
 // format. Any addition to the stored shape bumps `sessionStoreVersion` and adds the upgrade from the
@@ -87,7 +87,8 @@ const failed = (error: DatabaseError | ParseResult.ParseError): Effect.Effect<ne
   error._tag === "ParseError" ? corrupt(error) : unavailable(error)
 
 const encodeEvent = (event: AgentEvent) => Effect.catchAll(Schema.encode(StoredAgentEvent)(event), rejected)
-const decodeEvents = Schema.decodeUnknown(Schema.Array(StoredAgentEvent))
+const decodeEvents = (rows: ReadonlyArray<unknown>) =>
+  Effect.forEach(rows, decodeStoredEventRow).pipe(Effect.catchAll(raise))
 const decodePosition = Schema.decodeUnknown(Positioned)
 const decodeMeta = Schema.decodeUnknown(Schema.Array(MetaRow))
 const decodeRecord = Schema.decodeUnknown(SessionRecord)
@@ -102,14 +103,14 @@ const checkFormat = (db: SqliteConnection) => transaction(db, Effect.gen(functio
   if (found === 0 && present.length === 0) return yield* apply(schema)
   const recognised = Option.exists(Array.get(formats, found - 1), (expected) =>
     expected.length === present.length && expected.every((table) => present.includes(table)))
-  if (!recognised) return yield* new SessionStoreIncompatible({ format: Option.some({ version: found, tables: present }) })
+  if (!recognised) return yield* new SessionStoreIncompatible({ reason: { _tag: "Format", format: { version: found, tables: present } } })
   if (found < sessionStoreVersion) yield* apply(earlier.slice(found - 1).flatMap((upgrade) => upgrade.statements))
 })).pipe(Effect.catchAll((error): Effect.Effect<never, SessionStoreError> => {
   switch (error._tag) {
     case "SessionStoreIncompatible":
       return raise(error)
     case "SqliteDriverNotADatabase":
-      return raise(new SessionStoreIncompatible({ format: Option.none() }))
+      return raise(new SessionStoreIncompatible({ reason: { _tag: "NotADatabase" } }))
     default:
       return failed(error)
   }
@@ -189,8 +190,8 @@ export const SessionStoreLive = Layer.scoped(
                   decodeEvents(rows),
                   rows.length < page
                     ? Effect.succeed(Option.none<number>())
-                    : Effect.map(decodePosition(rows[rows.length - 1]), ({ position }) => Option.some(position)),
-                ]).pipe(Effect.catchAll(corrupt))),
+                    : Effect.map(decodePosition(rows[rows.length - 1]), ({ position }) => Option.some(position)).pipe(Effect.catchAll(corrupt)),
+                ])),
                 Effect.map(([events, next]) => [Chunk.fromIterable(events), next] as const),
               ))
           : Stream.empty)),

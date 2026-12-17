@@ -1,5 +1,5 @@
 import { Array, DateTime, Option } from "effect"
-import type { AgentEvent, MessageSent } from "@magnitudedev/acn-protocol/schemas/agent-event"
+import type { AgentEvent, MessageSent, UserPart } from "@magnitudedev/acn-protocol/schemas/agent-event"
 import type { SessionId } from "@magnitudedev/acn-protocol/schemas/identifier"
 import type { SessionRecord } from "./store"
 
@@ -18,6 +18,38 @@ export const titleOf = (text: string) => {
   return `${(word > titleLength / 2 ? head.slice(0, word) : head).replace(/[\s,.;:–—-]+$/, "")}…`
 }
 
+const basenameOf = (filePath: string): string => {
+  const trimmed = filePath.replace(/[\\/]+$/, "")
+  const slash = Math.max(trimmed.lastIndexOf("/"), trimmed.lastIndexOf("\\"))
+  return slash >= 0 ? trimmed.slice(slash + 1) : trimmed
+}
+
+/** Readable text extracted from ordered `UserPart[]` for deriving a default session title. */
+export const titleFromParts = (parts: ReadonlyArray<UserPart>): string => {
+  const primary = parts
+    .map((part) => {
+      switch (part._tag) {
+        case "text":
+          return part.text
+        case "file_mention":
+        case "directory_mention":
+          return `@${basenameOf(part.path)}`
+        case "skill":
+          return `$${part.name}`
+        case "file":
+          return ""
+      }
+    })
+    .join(" ")
+    .replace(/\s+/g, " ")
+    .trim()
+  if (primary.length > 0) return titleOf(primary)
+  const fileNames = parts
+    .flatMap((part) => (part._tag === "file" ? [Option.getOrElse(part.file.name, () => part.file.mediaType)] : []))
+    .join(", ")
+  return titleOf(fileNames)
+}
+
 const isMessage = (event: AgentEvent): event is MessageSent => event._tag === "message_sent"
 
 /** The record a commit leaves: the session's own, or the one its first commit creates, with the commit applied. */
@@ -28,7 +60,10 @@ export const committedRecord = (
 ): Option.Option<SessionRecord> => {
   const base = Option.orElse(current, () => Option.map(Array.head(events), (first): SessionRecord => ({
     id,
-    title: Option.match(Array.findFirst(events, isMessage), { onNone: () => "New conversation", onSome: (message) => titleOf(message.text) || "New conversation" }),
+    title: Option.match(Array.findFirst(events, isMessage), {
+      onNone: () => "New conversation",
+      onSome: (message) => titleFromParts(message.parts) || "New conversation",
+    }),
     time: { created: first.time, updated: first.time },
     messageCount: 0,
   })))

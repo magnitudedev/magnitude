@@ -19,20 +19,37 @@ export interface SessionFileFormat {
   readonly tables: ReadonlyArray<string>
 }
 
-/** The file is not a session file of this format or an earlier one. */
+export type SessionIncompatibility =
+  | { readonly _tag: "NotADatabase" }
+  | { readonly _tag: "Format"; readonly format: SessionFileFormat }
+  | { readonly _tag: "NewerEvent"; readonly eventType: string; readonly version: number }
+
+/** The file is not a session file of this format or an earlier one, or contains events from a newer version. */
 export class SessionStoreIncompatible extends Data.TaggedError("SessionStoreIncompatible")<{
-  readonly format: Option.Option<SessionFileFormat>
+  readonly reason: SessionIncompatibility
 }> {
   override get message(): string {
-    return Option.match(this.format, {
-      onNone: () => "Not a session file: not a SQLite database",
-      onSome: ({ version, tables }) =>
-        `Not a session file of this format or an earlier one: version ${version}, tables ${tables.length === 0 ? "none" : tables.join(", ")}`,
-    })
+    switch (this.reason._tag) {
+      case "NotADatabase":
+        return "Not a session file: not a SQLite database"
+      case "Format": {
+        const { version, tables } = this.reason.format
+        return `Not a session file of this format or an earlier one: version ${version}, tables ${tables.length === 0 ? "none" : tables.join(", ")}`
+      }
+      case "NewerEvent":
+        return `Session contains an event from a newer Magnitude version: ${this.reason.eventType} v${this.reason.version}`
+    }
   }
 
   get newer(): boolean {
-    return Option.exists(this.format, ({ version }) => version > sessionStoreVersion)
+    switch (this.reason._tag) {
+      case "NotADatabase":
+        return false
+      case "Format":
+        return this.reason.format.version > sessionStoreVersion
+      case "NewerEvent":
+        return true
+    }
   }
 }
 
