@@ -1,0 +1,173 @@
+name: Bump Homebrew cask
+
+# Opens a version-bump PR on Homebrew/homebrew-cask for stable releases immediately after
+# publication so macOS users get new releases without waiting for BrewTestBot's schedule.
+# Safe to re-run: exits cleanly when the cask is already at the requested version or an open
+# bump PR already exists.
+on:
+  workflow_call:
+    inputs:
+      version:
+        required: true
+        type: string
+      ref:
+        description: Released commit whose generator script is used during dry-run validation
+        required: true
+        type: string
+      dry_run:
+        description: Validate or dry-run the bump without opening a PR on Homebrew/homebrew-cask
+        required: false
+        default: false
+        type: boolean
+    secrets:
+      HOMEBREW_BUMP_TOKEN:
+        required: false
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Stable release version to bump to (defaults to packages/launcher/package.json on ref)
+        required: false
+        type: string
+      ref:
+        description: Commit or branch in magnitudedev/magnitude
+        required: false
+        default: main
+        type: string
+      dry_run:
+        description: Validate or dry-run the bump without opening a PR on Homebrew/homebrew-cask
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: magnitude-homebrew-cask-bump
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  BUN_VERSION: "1.4.2"
+  CASK_TOKEN: magnitude
+  HOMEBREW_NO_AUTO_UPDATE: "1"
+  HOMEBREW_NO_INSTALL_FROM_API: "1"
+
+jobs:
+  bump:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || 'main' }}
+      - uses: Homebrew/actions/setup-homebrew@master
+      - name: Resolve stable release version
+        id: release
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          version="${INPUT_VERSION:-$(jq -r '.version // empty' packages/launcher/package.json)}"
+          if [[ ! "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "Homebrew cask bumps require a stable semver version (got '${version}')." >&2
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Tap homebrew/cask and check cask status
+        id: cask
+        shell: bash
+        run: |
+          set -euo pipefail
+          brew tap --force homebrew/cask
+          tap_repo="$(brew --repository homebrew/cask)"
+          cask_file="${tap_repo}/Casks/m/${CASK_TOKEN}.rb"
+          if [ -f "$cask_file" ]; then
+            current_version="$(brew info --cask --json=v2 "$CASK_TOKEN" | jq -r '.casks[0].version // empty')"
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "current_version=$current_version" >> "$GITHUB_OUTPUT"
+            echo "tap_repo=$tap_repo" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "current_version=" >> "$GITHUB_OUTPUT"
+            echo "tap_repo=$tap_repo" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Set up Bun for pre-submission cask validation
+        if: steps.cask.outputs.exists == 'false' && inputs.dry_run
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+      - name: Install workspace dependencies for pre-submission validation
+        if: steps.cask.outputs.exists == 'false' && inputs.dry_run
+        run: bun install --frozen-lockfile
+      - name: Validate generated cask before initial Homebrew/homebrew-cask submission
+        if: steps.cask.outputs.exists == 'false' && inputs.dry_run
+        shell: bash
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+          TAP_REPO: ${{ steps.cask.outputs.tap_repo }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          manifest="${RUNNER_TEMP}/magnitude-release.json"
+          gh release download "@magnitudedev/cli@${VERSION}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --pattern "magnitude-release.json" \
+            --output "$manifest"
+          bun run packages/release/scripts/generate-homebrew-cask.ts \
+            --manifest "$manifest" \
+            --out "$TAP_REPO"
+          brew style --cask "$CASK_TOKEN"
+          brew audit --cask --new --strict --online "$CASK_TOKEN"
+          brew livecheck --cask "$CASK_TOKEN"
+      - name: Fail if cask is not yet published in Homebrew/homebrew-cask
+        if: steps.cask.outputs.exists == 'false' && !inputs.dry_run
+        shell: bash
+        run: |
+          echo "Cask '${CASK_TOKEN}' does not exist in Homebrew/homebrew-cask yet." >&2
+          echo "Submit the initial cask PR first (generate it with packages/release/scripts/generate-homebrew-cask.ts)." >&2
+          exit 1
+      - name: Bump Homebrew/homebrew-cask
+        if: steps.cask.outputs.exists == 'true'
+        shell: bash
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+          CURRENT_VERSION: ${{ steps.cask.outputs.current_version }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          HOMEBREW_GITHUB_API_TOKEN: ${{ secrets.HOMEBREW_BUMP_TOKEN }}
+          GH_TOKEN: ${{ secrets.HOMEBREW_BUMP_TOKEN || github.token }}
+        run: |
+          set -euo pipefail
+          if [ "$CURRENT_VERSION" = "$VERSION" ]; then
+            echo "Homebrew cask '${CASK_TOKEN}' is already at ${VERSION}; nothing to do."
+            exit 0
+          fi
+
+          if [ "$DRY_RUN" != "true" ]; then
+            if [ -z "$HOMEBREW_GITHUB_API_TOKEN" ]; then
+              echo "HOMEBREW_BUMP_TOKEN secret is required to open a PR on Homebrew/homebrew-cask." >&2
+              exit 1
+            fi
+            existing_pr="$(
+              gh pr list \
+                --repo Homebrew/homebrew-cask \
+                --state open \
+                --search "${CASK_TOKEN} ${VERSION} in:title" \
+                --json number,title,url \
+                --jq 'first | select(. != null) | "\(.number) \(.url)"'
+            )"
+            if [ -n "$existing_pr" ]; then
+              echo "Open PR for ${CASK_TOKEN} ${VERSION} already exists: ${existing_pr}"
+              exit 0
+            fi
+            git config --global user.name "github-actions[bot]"
+            git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          fi
+
+          args=(
+            --version "$VERSION"
+            --no-browse
+          )
+          if [ "$DRY_RUN" = "true" ]; then
+            args+=(--dry-run --verbose)
+          fi
+          brew bump-cask-pr "${args[@]}" "$CASK_TOKEN"
