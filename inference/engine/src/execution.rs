@@ -994,6 +994,11 @@ fn stage_sharded_mesh_ranks(
         let (resident_draft, planned_draft, planned_load) = if needs_bank_planning {
             let mut rank_manifest = manifest.clone();
             rank_manifest.definition = (*sharded_def).clone();
+            // Pin every rank's bank planning to the shared `chunk_rows` so
+            // single-rank `promote_streamed_prefill` never inflates one rank's
+            // scratch or disagrees on `pass` / `pass_experts_shared` across ranks.
+            rank_manifest.service.prefill =
+                magnitude_scheduler::PrefillAllowance::Explicit(manifest.service.prefill_tokens());
             let sharded_resident_draft = (*base_draft)
                 .clone()
                 .with_sharded_load(&sharded_def, (*sharded_load).clone())
@@ -1070,6 +1075,8 @@ fn stage_sharded_mesh_ranks(
                 .map_err(|e| plan_load_error(e, &selected))?;
             let mut rank_manifest = manifest.clone();
             rank_manifest.definition = (*sharded_def).clone();
+            rank_manifest.service.prefill =
+                magnitude_scheduler::PrefillAllowance::Explicit(manifest.service.prefill_tokens());
             let re_form = if sharded_load.expert_bank().is_some_and(|b| !b.whole()) {
                 // Preserve streamed bank form committed in `reconcile_streamed_bank`
                 // so rank `sharded_load` never silently drops its `ExpertBank`

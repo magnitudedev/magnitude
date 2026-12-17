@@ -511,8 +511,8 @@ fn load_mesh_worker(
             let census = AllocationCensus {
                 stores: sharded.store_allocations(),
                 serving: magnitude_scheduler::serving::ServingCensus {
-                    group_places: std::num::NonZeroUsize::MIN,
-                    group_capacity: service.conversations,
+                    group_places: sharded.group_places(),
+                    group_capacity: sharded.group_capacity().max(service.conversations),
                     experts: None,
                 },
             };

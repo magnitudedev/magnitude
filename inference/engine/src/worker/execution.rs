@@ -1264,6 +1264,15 @@ pub(crate) trait ShardedExecutorOps {
     }
     fn store_allocations(&self) -> Vec<magnitude_executor::StoreAllocation>;
     fn observe_memory(&self) -> Vec<magnitude_executor::platform::DomainReading>;
+    fn group_places(&self) -> std::num::NonZeroUsize {
+        std::num::NonZeroUsize::MIN
+    }
+    fn group_places_for(&self, _decode_waiting: bool) -> std::num::NonZeroUsize {
+        self.group_places()
+    }
+    fn group_capacity(&self) -> std::num::NonZeroUsize {
+        self.group_places()
+    }
     fn poll_streamed_banks(
         &mut self,
         _make_wake: &dyn Fn() -> magnitude_executor::CompletionWake,
@@ -1389,6 +1398,18 @@ impl ShardedExecutorOps for ShardedMeshExecutor {
 
     fn observe_memory(&self) -> Vec<magnitude_executor::platform::DomainReading> {
         ShardedMeshExecutor::observe_memory(self)
+    }
+
+    fn group_places(&self) -> std::num::NonZeroUsize {
+        ShardedMeshExecutor::group_places(self)
+    }
+
+    fn group_places_for(&self, decode_waiting: bool) -> std::num::NonZeroUsize {
+        ShardedMeshExecutor::group_places_for(self, decode_waiting)
+    }
+
+    fn group_capacity(&self) -> std::num::NonZeroUsize {
+        ShardedMeshExecutor::group_capacity(self)
     }
 
     fn poll_streamed_banks(
@@ -2399,8 +2420,8 @@ impl<E: ShardedExecutorOps> Driven for ShardedExecutionOwner<E> {
                     stores: executor.store_allocations(),
                     readings: executor.observe_memory(),
                     serving: ServingCensus {
-                        group_places: std::num::NonZeroUsize::MIN,
-                        group_capacity: self.service.conversations,
+                        group_places: executor.group_places(),
+                        group_capacity: executor.group_capacity().max(self.service.conversations),
                         experts: None,
                     },
                 })
@@ -2577,13 +2598,23 @@ impl<E: ShardedExecutorOps> Driven for ShardedExecutionOwner<E> {
             self.maybe_poll_streamed_banks();
             return Ok(self.bank_reread());
         }
+        let decode_waiting = self.active.iter().any(|r| {
+            r.output.is_empty()
+                && !r.output.has_pending_finish()
+                && r.generation.resident_position() >= r.generation.prompt().len()
+        });
+        let prefill_places = self
+            .executor
+            .as_ref()
+            .map(|ex| ex.group_places_for(decode_waiting).get())
+            .unwrap_or(1);
         let allowance = clamped_sharded_round_allowance(
             &req.generation,
             req.retain,
             &req.branches,
             req.prompt_boundary_retained,
             self.prefix_cache.thresholds().min_prefix_hit,
-            self.service.prefill_tokens(),
+            self.service.prefill_tokens().saturating_mul(prefill_places),
             self.service.decode_tokens,
         );
         let req_held_ids: BTreeSet<u64> = if req.retain {
@@ -6980,6 +7011,281 @@ mod tests {
         assert_eq!(
             classify_sharded_request_error("deferred prefill priming".into()),
             RequestError::Input("deferred prefill priming".into()),
+        );
+    }
+
+    #[test]
+    fn sharded_owner_multi_place_prefill_allowance_shrinks_on_decode_and_preserves_boundary() {
+        use magnitude_artifacts::InputLayout;
+        use magnitude_executor::Shaping;
+        use magnitude_family_contracts::PreparedModelInput;
+        use magnitude_generation::{EndOfGeneration, GenerationSeed, MethodChoice, Options};
+        use std::num::NonZeroUsize;
+        use std::task::{Context, Poll};
+
+        struct MultiPlaceTestExecutor {
+            inner: Box<magnitude_executor::ShardedMeshExecutor>,
+            places: NonZeroUsize,
+            recorded_token_lens: Vec<usize>,
+        }
+
+        impl ShardedExecutorOps for MultiPlaceTestExecutor {
+            fn is_quarantined(&self) -> bool { self.inner.is_quarantined() }
+            fn hidden(&self) -> u64 { self.inner.hidden() }
+            fn supports_vision(&self) -> bool { false }
+            fn encode_vision(&mut self, _: &magnitude_family_contracts::PreparedVisionInput) -> Result<Vec<u8>, String> { Err("no vision".into()) }
+            fn supports_drafter(&self) -> bool { false }
+            fn drafter_domain_id(&self) -> Option<ResourceDomainId> { None }
+            fn mesh_state_occupied_bytes(&self) -> u64 { self.inner.mesh_state_occupied_bytes() }
+            fn reclaim_state_pools(&mut self) -> u64 { self.inner.reclaim_state_pools() }
+            fn reclaim_under_pressure(&mut self) -> u64 { self.inner.reclaim_under_pressure() }
+            fn store_allocations(&self) -> Vec<magnitude_executor::StoreAllocation> { self.inner.store_allocations() }
+            fn observe_memory(&self) -> Vec<magnitude_executor::platform::DomainReading> { self.inner.observe_memory() }
+            fn group_places(&self) -> NonZeroUsize { self.places }
+            fn group_places_for(&self, decode_waiting: bool) -> NonZeroUsize {
+                if decode_waiting { NonZeroUsize::MIN } else { self.places }
+            }
+            fn group_capacity(&self) -> NonZeroUsize { self.places }
+            fn create_sequence(&mut self) -> Result<MeshSequenceState, String> { self.inner.create_sequence() }
+            fn create_head_sequence(&self) -> Result<magnitude_state::SequenceState, String> { self.inner.create_head_sequence() }
+            fn step_drafter(
+                &mut self,
+                head_seq: magnitude_state::SequenceState,
+                op: &Operation,
+            ) -> Result<
+                (magnitude_state::SequenceState, magnitude_executor::Outcome),
+                (Option<magnitude_state::SequenceState>, String),
+            > {
+                self.inner.step_drafter(head_seq, op)
+            }
+            fn reconcile_head_sequence(
+                &self,
+                head_seq: magnitude_state::SequenceState,
+                pos: usize,
+            ) -> Result<magnitude_state::SequenceState, String> {
+                self.inner.reconcile_head_sequence(head_seq, pos)
+            }
+            fn step_verify_with_conditioning(
+                &mut self,
+                seq: MeshSequenceState,
+                tokens: &[i32],
+                coords: Option<&[[i32; 3]]>,
+                conditioning: Option<&[ConditioningOverlay<'_>]>,
+                committed: usize,
+                acceptable: usize,
+                out_rows: usize,
+                collect_full_logits: bool,
+                capture_features: bool,
+                launch_work: magnitude_executor::LaunchWork,
+            ) -> Result<
+                (
+                    magnitude_executor::mesh::sharded::MeshVerifyAdvance,
+                    magnitude_executor::MeshVerifyOutput,
+                ),
+                (MeshSequenceState, String),
+            > {
+                self.inner.step_verify_with_conditioning(
+                    seq, tokens, coords, conditioning, committed, acceptable,
+                    out_rows, collect_full_logits, capture_features, launch_work,
+                )
+            }
+            fn commit_verify(
+                &mut self,
+                adv: magnitude_executor::mesh::sharded::MeshVerifyAdvance,
+                accepted: usize,
+            ) -> Result<MeshSequenceState, String> {
+                self.inner.commit_verify(adv, accepted)
+            }
+            fn abort_verify(
+                &mut self,
+                adv: magnitude_executor::mesh::sharded::MeshVerifyAdvance,
+            ) -> MeshSequenceState {
+                self.inner.abort_verify(adv)
+            }
+            fn step_tokens_with_work_recoverable(
+                &mut self,
+                seq: MeshSequenceState,
+                tokens: &[i32],
+                coords: Option<&[[i32; 3]]>,
+                conditioning: Option<&[ConditioningOverlay<'_>]>,
+                collect_full_logits: bool,
+                launch_work: magnitude_executor::LaunchWork,
+            ) -> Result<(MeshSequenceState, magnitude_executor::MeshStepOutput), (MeshSequenceState, String)> {
+                self.recorded_token_lens.push(tokens.len());
+                self.inner.step_tokens_with_work_recoverable(
+                    seq, tokens, coords, conditioning, collect_full_logits, launch_work,
+                )
+            }
+        }
+
+        let fixture = TestShardedMmFixture::new();
+        let places = NonZeroUsize::new(4).unwrap();
+        let exec = Box::new(MultiPlaceTestExecutor {
+            inner: fixture.build_executor(false, 256),
+            places,
+            recorded_token_lens: Vec::new(),
+        });
+        let service = ServiceLimits {
+            prefill: magnitude_scheduler::PrefillAllowance::Explicit(64),
+            decode_tokens: 16,
+            decode_share: 0.5,
+            locality_seconds: 1.0,
+            conversations: NonZeroUsize::new(2).unwrap(),
+        };
+        let mut owner = ShardedExecutionOwner::new(
+            exec,
+            Arc::new(Plain),
+            service,
+            Arc::new(TestShardedRecordingWakes),
+            16 << 20,
+            4,
+        );
+
+        // 1. Observe must expose the executor's `group_places` and `group_capacity`.
+        let WorkerReply::Observed { serving, .. } =
+            owner.command(WorkerCommand::Observe, 0).unwrap()
+        else {
+            panic!("expected Observed");
+        };
+        assert_eq!(serving.group_places, places);
+        assert_eq!(serving.group_capacity, places);
+
+        let make_seed = |prompt_len: usize, max_tokens: usize| {
+            let prompt: Vec<TokenId> = (0..prompt_len).map(|i| TokenId((i % 31 + 1) as u32)).collect();
+            let layout = InputLayout::new(prompt.len(), Vec::new()).unwrap();
+            let opts = Options {
+                vocabulary: 32,
+                max_tokens,
+                context_limit: 256,
+                output_capacity: 32,
+                sampling: Sampling::Greedy,
+                shaping: Shaping {
+                    temperature: 0.0,
+                    ..Shaping::default()
+                },
+                suppressed_tokens: BTreeSet::new(),
+                stop_tokens: BTreeSet::new(),
+                seed: 0,
+                forced_quantum: 0,
+                method: MethodChoice::Plain,
+                end_of_generation: EndOfGeneration::Stop,
+                reasoning_budget: None,
+            };
+            GenerationSeed::new(prompt, layout, opts, None).unwrap()
+        };
+
+        let waker = Waker::from(Arc::new(TestShardedNoopWake));
+        let mut cx = Context::from_waker(&waker);
+
+        // 2. Transient 180-token prompt (`64 < 180 <= 4 * 64`) must run in ONE
+        //    multi-place prefill round rather than three 64-token chunks.
+        let WorkerReply::Admitted { receiver: mut rx1, .. } = owner
+            .command(
+                WorkerCommand::Admit(AdmitRequest {
+                    seed: make_seed(180, 1),
+                    input: PreparedModelInput::continuation_only(),
+                    retention: PrefixRetention::Transient,
+                    output_capacity: 16,
+                }),
+                1,
+            )
+            .unwrap()
+        else {
+            panic!("Admit 1 must succeed");
+        };
+        owner.run(2).unwrap();
+        while let Poll::Ready(Some(_)) = rx1.poll_next(&mut cx) {}
+        owner.run(3).unwrap();
+        assert_eq!(
+            owner.executor.as_ref().unwrap().recorded_token_lens,
+            vec![180],
+            "transient 180-token prompt must execute in a single multi-place round"
+        );
+
+        // 3. Retained 180-token prompt clamps to `prompt_boundary = 179` on the
+        //    first multi-place round (still > 64) and runs the final 1 token next.
+        owner.executor.as_mut().unwrap().recorded_token_lens.clear();
+        let WorkerReply::Admitted { receiver: mut rx2, .. } = owner
+            .command(
+                WorkerCommand::Admit(AdmitRequest {
+                    seed: make_seed(180, 1),
+                    input: PreparedModelInput::continuation_only(),
+                    retention: PrefixRetention::Retain {
+                        cache_points: vec![],
+                        user_branch: None,
+                        partition: Some("multi-place-test".into()),
+                    },
+                    output_capacity: 16,
+                }),
+                4,
+            )
+            .unwrap()
+        else {
+            panic!("Admit 2 must succeed");
+        };
+        for tick in 5..10 {
+            owner.run(tick).unwrap();
+            while let Poll::Ready(Some(_)) = rx2.poll_next(&mut cx) {}
+            if owner.active.is_empty() {
+                break;
+            }
+        }
+        assert_eq!(
+            owner.executor.as_ref().unwrap().recorded_token_lens,
+            vec![179, 1],
+            "retained 180-token prompt must clamp to prompt_boundary (179) in one multi-place round + 1 tail"
+        );
+
+        // 4. When a second active request is in decode, `decode_waiting == true`
+        //    shrinks the new prompt's round allowance back to `1 * 64 = 64`.
+        owner.executor.as_mut().unwrap().recorded_token_lens.clear();
+        let WorkerReply::Admitted { receiver: mut rx_dec, .. } = owner
+            .command(
+                WorkerCommand::Admit(AdmitRequest {
+                    seed: make_seed(4, 3),
+                    input: PreparedModelInput::continuation_only(),
+                    retention: PrefixRetention::Transient,
+                    output_capacity: 16,
+                }),
+                11,
+            )
+            .unwrap()
+        else {
+            panic!("Admit decode req must succeed");
+        };
+        // Finish the 4-token prompt so `rx_dec` is now waiting in decode.
+        owner.run(12).unwrap();
+        while let Poll::Ready(Some(_)) = rx_dec.poll_next(&mut cx) {}
+        owner.executor.as_mut().unwrap().recorded_token_lens.clear();
+
+        let WorkerReply::Admitted { receiver: mut rx_pre, .. } = owner
+            .command(
+                WorkerCommand::Admit(AdmitRequest {
+                    seed: make_seed(140, 1),
+                    input: PreparedModelInput::continuation_only(),
+                    retention: PrefixRetention::Transient,
+                    output_capacity: 16,
+                }),
+                13,
+            )
+            .unwrap()
+        else {
+            panic!("Admit prefill req must succeed");
+        };
+        // Run ticks until both complete; the first prefill chunk for `rx_pre`
+        // while `rx_dec` is waiting in decode must be clamped to 64 (not 140).
+        for tick in 14..32 {
+            owner.run(tick).unwrap();
+            while let Poll::Ready(Some(_)) = rx_dec.poll_next(&mut cx) {}
+            while let Poll::Ready(Some(_)) = rx_pre.poll_next(&mut cx) {}
+            if owner.active.is_empty() {
+                break;
+            }
+        }
+        let recorded = &owner.executor.as_ref().unwrap().recorded_token_lens;
+        assert!(
+            recorded.contains(&64),
+            "prefill while a decode request is waiting must shrink to 1*64=64 tokens; got {recorded:?}"
         );
     }
 }
