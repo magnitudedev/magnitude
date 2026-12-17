@@ -5027,3 +5027,496 @@ fn issue_649_mixed_f_gt_0_slow_ssd_verify_calibrates_v1_and_switches_to_plain() 
         "crossing into a new context_class in the same streamed regime must stay plain instead of regressing to 532ms drafting (got {post_crossing_plain}/10 plain rounds)"
     );
 }
+
+/// Regression for FIX-3 (T5 on RTX 3060 12 GB + 32 GB RAM, Qwen4-35B NVFP4 + DFlash2):
+/// When short cold-start requests record proven cold-SSD verify latency (~150 ms)
+/// while HostTier is still warming (`plain_ms ~ 95-115 ms`), and HostTier then
+/// warms up (`plain_ms ~ 19-20 ms`, warm `verify_ms ~ 36-38 ms`) within the SAME
+/// `regime_epoch`, DFlash MUST recover and never permanently lock out in:
+/// 1. The same short context class (`ctx = 128`);
+/// 2. Larger context classes (`code:4k` `ctx = 4096`, `21.6K` `ctx = 32768`);
+/// 3. Returning to the short context class (`ctx = 128`) after `4K` warmed up;
+/// 4. Both `vram_knee_rows = None` and `vram_knee_rows = Some(2)`.
+#[test]
+fn t5_cold_ssd_short_context_recovers_after_host_tier_warms_across_same_and_larger_contexts() {
+    for vram_knee_rows in [None, Some(2)] {
+        let prior = StreamedVerifyPrior {
+            regime_epoch: 1,
+            verify_seconds: vec![0.020, 0.024, 0.028, 0.031, 0.034, 0.037, 0.040, 0.043],
+            vram_knee_rows,
+            ..Default::default()
+        };
+
+        // --- Subcase A: Recovery inside the SAME short context class (`ctx = 128`) ---
+        {
+            let load = Arc::new(DraftLoad::default());
+            load.observe_streamed(Some(prior.clone()));
+            {
+                let mut state = load.lock();
+                let drafts = state.draft_costs.entry((DraftRegimeId(None), 128, 1)).or_default();
+                for g in [1usize, 3, 7] {
+                    drafts.insert(g, super::Durations::settled(&[(1, 0.003), (2, 0.003), (3, 0.003)]));
+                }
+                let short_tc = state.target_costs.entry((TargetRegimeId(Some(1)), 128, 1)).or_default();
+                // Cold-SSD proven verify(8) = 152 ms and cold plain(1) = 105 ms.
+                short_tc.insert_pure(
+                    8,
+                    super::Durations::settled(&[(1, 0.148), (2, 0.161), (3, 0.152)]),
+                );
+                short_tc.insert_pure(
+                    1,
+                    super::Durations::settled(&[(4, 0.115), (5, 0.105), (6, 0.095)]),
+                );
+                state.rounds = 6;
+            }
+            // HostTier warms: plain decode drops from ~105 ms -> 19-20 ms.
+            let mut ctrl = DraftController::new(7, Arc::clone(&load));
+            // Seed realistic 4/7 acceptance.
+            let block7: Vec<TokenId> = (1..=7).map(TokenId).collect();
+            for _ in 0..4 {
+                ctrl.drafted(7, &block7, None);
+                ctrl.committed(&[TokenId(1), TokenId(2), TokenId(3), TokenId(4), TokenId(99)]);
+            }
+            // Feed 3 warm plain samples (19-20 ms) triggering cold_to_warm_cliff on V(1).
+            for _ in 0..3 {
+                let g = ctrl.generate(0, 100, true);
+                assert_eq!(g, 0);
+                ctrl.timed(
+                    TimedLaunch::Target,
+                    Some(LaunchDuration::settled(Duration::from_millis(19))),
+                    1,
+                    1,
+                );
+                ctrl.committed(&[TokenId(1)]);
+            }
+            // Now allow drafting in the SAME short context (`ctx = 128`): DFlash must
+            // recover immediately and sustain neural drafting on warm 36 ms verify!
+            let mut neural_rounds = 0usize;
+            for _ in 0..12 {
+                let g = ctrl.generate(7, 100, true);
+                if g == 0 {
+                    ctrl.timed(
+                        TimedLaunch::Target,
+                        Some(LaunchDuration::settled(Duration::from_millis(19))),
+                        1,
+                        1,
+                    );
+                    ctrl.committed(&[TokenId(1)]);
+                } else {
+                    neural_rounds += 1;
+                    ctrl.timed(
+                        TimedLaunch::Draft,
+                        Some(LaunchDuration::settled(Duration::from_millis(3))),
+                        1,
+                        g,
+                    );
+                    ctrl.drafted(g, &block7[..g], None);
+                    let v = ctrl.verify(7);
+                    ctrl.timed(
+                        TimedLaunch::Target,
+                        Some(LaunchDuration::settled(Duration::from_millis(36))),
+                        1,
+                        v + 1,
+                    );
+                    let mut committed = block7[..v.min(4)].to_vec();
+                    committed.push(TokenId(99));
+                    ctrl.committed(&committed);
+                }
+            }
+            assert!(
+                neural_rounds >= 10,
+                "same short context must recover DFlash once HostTier warms (knee={vram_knee_rows:?}, got {neural_rounds}/12 neural rounds)"
+            );
+        }
+
+        // --- Subcase B: Cold short ctx (128) -> warm 4K (4096) -> warm 21.6K (32768) -> back to short ctx (128) ---
+        {
+            let load = Arc::new(DraftLoad::default());
+            load.observe_streamed(Some(prior.clone()));
+            {
+                let mut state = load.lock();
+                let drafts = state.draft_costs.entry((DraftRegimeId(None), 128, 1)).or_default();
+                for g in [1usize, 3, 7] {
+                    drafts.insert(g, super::Durations::settled(&[(1, 0.003), (2, 0.003), (3, 0.003)]));
+                }
+                let short_tc = state.target_costs.entry((TargetRegimeId(Some(1)), 128, 1)).or_default();
+                // Req 1-2 short context recorded cold-SSD verify(8) = 155 ms and cold plain(1) = 105 ms.
+                short_tc.insert_pure(
+                    8,
+                    super::Durations::settled(&[(1, 0.148), (2, 0.161), (3, 0.155)]),
+                );
+                short_tc.insert_pure(
+                    1,
+                    super::Durations::settled(&[(4, 0.110), (5, 0.105), (6, 0.098)]),
+                );
+                state.rounds = 6;
+            }
+            let block7: Vec<TokenId> = (1..=7).map(TokenId).collect();
+
+            // Request 3: `code:4k` (`pos = 4000`, `ctx = 4096`) after HostTier warmed during prefill.
+            let mut ctrl_4k = DraftController::new(7, Arc::clone(&load));
+            for _ in 0..4 {
+                ctrl_4k.drafted(7, &block7, None);
+                ctrl_4k.committed(&[TokenId(1), TokenId(2), TokenId(3), TokenId(4), TokenId(99)]);
+            }
+            // Simulate 3 initial warm plain rounds in `ctx = 4096` (e.g. if plain ran first at 19 ms)
+            // so `own_target()` holds warm V(1) = 19 ms while `tc_128` holds cold V(8) = 155 ms.
+            for _ in 0..3 {
+                let g = ctrl_4k.generate(0, 4000, true);
+                assert_eq!(g, 0);
+                ctrl_4k.timed(
+                    TimedLaunch::Target,
+                    Some(LaunchDuration::settled(Duration::from_millis(19))),
+                    1,
+                    1,
+                );
+                ctrl_4k.committed(&[TokenId(1)]);
+            }
+            let mut neural_4k = 0usize;
+            for step in 0..20 {
+                let g = ctrl_4k.generate(7, 4000 + step, true);
+                if g == 0 {
+                    ctrl_4k.timed(
+                        TimedLaunch::Target,
+                        Some(LaunchDuration::settled(Duration::from_millis(19))),
+                        1,
+                        1,
+                    );
+                    ctrl_4k.committed(&[TokenId(1)]);
+                } else {
+                    neural_4k += 1;
+                    ctrl_4k.timed(
+                        TimedLaunch::Draft,
+                        Some(LaunchDuration::settled(Duration::from_millis(3))),
+                        1,
+                        g,
+                    );
+                    ctrl_4k.drafted(g, &block7[..g], None);
+                    let v = ctrl_4k.verify(7);
+                    ctrl_4k.timed(
+                        TimedLaunch::Target,
+                        Some(LaunchDuration::settled(Duration::from_millis(38))),
+                        1,
+                        v + 1,
+                    );
+                    let mut committed = block7[..v.min(4)].to_vec();
+                    committed.push(TokenId(99));
+                    ctrl_4k.committed(&committed);
+                }
+            }
+            assert!(
+                neural_4k >= 16,
+                "code:4k must invalidate carried-over cold short-context verify(8)=155ms once 4K plain warms to 19ms (knee={vram_knee_rows:?}, got {neural_4k}/20 neural rounds)"
+            );
+
+            // Request 4: `21.6K` (`pos = 22000`, `ctx = 32768`) must inherit warm 4K timings immediately.
+            let mut ctrl_21k = DraftController::new(7, Arc::clone(&load));
+            let mut neural_21k = 0usize;
+            for step in 0..12 {
+                let g = ctrl_21k.generate(7, 22_000 + step, true);
+                if g == 0 {
+                    ctrl_21k.timed(
+                        TimedLaunch::Target,
+                        Some(LaunchDuration::settled(Duration::from_millis(21))),
+                        1,
+                        1,
+                    );
+                    ctrl_21k.committed(&[TokenId(1)]);
+                } else {
+                    neural_21k += 1;
+                    ctrl_21k.timed(
+                        TimedLaunch::Draft,
+                        Some(LaunchDuration::settled(Duration::from_millis(3))),
+                        1,
+                        g,
+                    );
+                    ctrl_21k.drafted(g, &block7[..g], None);
+                    let v = ctrl_21k.verify(7);
+                    ctrl_21k.timed(
+                        TimedLaunch::Target,
+                        Some(LaunchDuration::settled(Duration::from_millis(42))),
+                        1,
+                        v + 1,
+                    );
+                    let mut committed = block7[..v.min(4)].to_vec();
+                    committed.push(TokenId(99));
+                    ctrl_21k.committed(&committed);
+                }
+            }
+            assert!(
+                neural_21k >= 10,
+                "21.6K request must draft actively using warm 4K timings (knee={vram_knee_rows:?}, got {neural_21k}/12 neural rounds)"
+            );
+
+            // Request 5: Returning to short context (`pos = 100`, `ctx = 128`) must immediately
+            // see that longer context (`4K`) proved verify(8) much faster (38 ms vs 155 ms)
+            // and draft on round 1 without getting stuck on cold 155 ms!
+            let mut ctrl_short = DraftController::new(7, Arc::clone(&load));
+            let g_short = ctrl_short.generate(7, 100, true);
+            assert!(
+                g_short > 0,
+                "returning to short ctx=128 after 4K proved warm 38ms must draft immediately (knee={vram_knee_rows:?}, got g={g_short})"
+            );
+        }
+    }
+}
+
+/// Regression for FIX-3 (already-warm V(1) + background HostTier warming in the
+/// `gain == 0` absorbing-state lockout):
+/// Even when `V(1)` is ALREADY warm (`20 ms` = 50 tok/s, never drifting down)
+/// and cold-SSD verify (`130-165 ms`) makes `best(all_right) = 8 / 168 ms = 47.6 < 50 tok/s`
+/// (`gain == 0`, so `LOOK_SHARE` is permanently `None`!), AND cold verify was even
+/// confirmed slow once at round 7 while HostTier was still half-cold:
+/// bounded staleness re-probe (`VERIFY_REPROBE_BASE_ROUNDS = 64`) MUST:
+/// 1. Allow `plain_streak >= 32` uninterrupted (preserving Trigger A);
+/// 2. Fire a `look = true` re-probe at age 64;
+/// 3. Clear the stale `165 ms` median immediately on a warm `72 ms` sample
+///    (`0.44x` — NOT `< 0.4x` `cold_to_warm_cliff`, proving `corroborated_warmup`
+///    works on staleness re-probes!) in both the SAME context and `code:4k`.
+#[test]
+fn t5_cold_ssd_verify_with_already_warm_plain_recovers_via_bounded_reprobe() {
+    for target_pos in [100usize, 4000usize] {
+        let load = Arc::new(DraftLoad::default());
+        load.observe_streamed(Some(StreamedVerifyPrior {
+            regime_epoch: 1,
+            verify_seconds: vec![0.020, 0.028, 0.036, 0.044, 0.052, 0.060, 0.068, 0.075],
+            vram_knee_rows: Some(2),
+            ..Default::default()
+        }));
+        {
+            let mut state = load.lock();
+            let drafts = state.draft_costs.entry((DraftRegimeId(None), 128, 1)).or_default();
+            for g in [1usize, 3, 7] {
+                drafts.insert(g, super::Durations::settled(&[(1, 0.003), (2, 0.003), (3, 0.003)]));
+            }
+            let short_tc = state.target_costs.entry((TargetRegimeId(Some(1)), 128, 1)).or_default();
+            // V(1) is ALREADY warm at 20 ms (50 tok/s, never drifts down!), while cold-SSD
+            // multi-row verify (130-165 ms) makes even 100% acceptance lose to plain (gain == 0)
+            // and was confirmed slow at round 7 while HostTier was still warming.
+            for (rows, cold_s, confirm_s) in [(2usize, 0.130, 0.132), (4, 0.148, 0.150), (8, 0.165, 0.168)] {
+                let mut d = super::Durations::settled(&[(1, cold_s), (2, cold_s), (3, cold_s)]);
+                d.record(7, confirm_s, false);
+                short_tc.insert_pure(rows, d);
+            }
+            short_tc.insert_pure(
+                1,
+                super::Durations::settled(&[(4, 0.020), (5, 0.020), (6, 0.020)]),
+            );
+            state.rounds = 7;
+        }
+
+        let block7: Vec<TokenId> = (1..=7).map(TokenId).collect();
+        let mut ctrl = DraftController::new(7, Arc::clone(&load));
+        // Seed 4/7 acceptance (5.0 tokens/round):
+        // - Cold 165 ms: 5.0 / 168 ms = 29.8 tok/s << 50 tok/s (and even all_right = 47.6 < 50!).
+        // - Warm 72 ms (0.44x of 165 ms): 5.0 / 75 ms = 66.7 tok/s >> 50 tok/s!
+        for _ in 0..4 {
+            ctrl.drafted(7, &block7, None);
+            ctrl.committed(&[TokenId(1), TokenId(2), TokenId(3), TokenId(4), TokenId(99)]);
+        }
+
+        let mut first_reprobe_step = None;
+        let mut neural_after_recovery = 0usize;
+        let mut max_plain_streak = 0u64;
+        for step in 0..90usize {
+            let g = ctrl.generate(7, target_pos + step, true);
+            max_plain_streak = max_plain_streak.max(ctrl.runtime_stats().plain_streak);
+            if g == 0 {
+                ctrl.timed(
+                    TimedLaunch::Target,
+                    Some(LaunchDuration::settled(Duration::from_millis(20))),
+                    1,
+                    1,
+                );
+                ctrl.committed(&[TokenId(1)]);
+            } else {
+                if first_reprobe_step.is_none() {
+                    assert!(
+                        ctrl.choice().look,
+                        "first staleness re-probe at pos={target_pos} step={step} must be marked look=true"
+                    );
+                    first_reprobe_step = Some(step);
+                }
+                if step >= 70 {
+                    neural_after_recovery += 1;
+                }
+                ctrl.timed(
+                    TimedLaunch::Draft,
+                    Some(LaunchDuration::settled(Duration::from_millis(3))),
+                    1,
+                    g,
+                );
+                ctrl.drafted(g, &block7[..g], None);
+                let v = ctrl.verify(7);
+                ctrl.timed(
+                    TimedLaunch::Target,
+                    Some(LaunchDuration::settled(Duration::from_millis(72))),
+                    1,
+                    v + 1,
+                );
+                let mut committed = block7[..v.min(4)].to_vec();
+                committed.push(TokenId(99));
+                ctrl.committed(&committed);
+            }
+        }
+        assert!(
+            max_plain_streak >= 32,
+            "pos={target_pos}: must allow uninterrupted plain_streak >= 32 before bounded re-probe (got {max_plain_streak})"
+        );
+        assert!(
+            first_reprobe_step.is_some_and(|s| (60..=68).contains(&s)),
+            "pos={target_pos}: bounded staleness re-probe must fire around round 64 (got {first_reprobe_step:?})"
+        );
+        assert!(
+            neural_after_recovery >= 16,
+            "pos={target_pos}: once warm 72ms verify is observed, DFlash must permanently recover (got {neural_after_recovery}/20 neural rounds)"
+        );
+    }
+}
+
+/// Verifies that FIX-3 preserves `#649` Trigger A runtime drafter yield on genuinely
+/// losing streamed drafters:
+/// 1. `plain_streak` cleanly reaches `>= 32` uninterrupted (Trigger A fires cleanly);
+/// 2. Without yield, staleness re-probes back off exponentially (`64 -> 128 -> 256`),
+///    staying `>= 97%` plain and marking every periodic re-probe `choice.look == true`;
+/// 3. After Trigger A yields for 512 decode steps and restores (`set_drafter_yielded(false)`),
+///    the restored drafter actually runs a live re-probe instead of staying stuck on
+///    512-round-old timings, and recovers if latency warmed during the yield.
+#[test]
+fn genuinely_losing_streamed_drafter_preserves_trigger_a_streak_backs_off_and_reprobes_after_yield() {
+    let load = Arc::new(DraftLoad::default());
+    load.observe_streamed(Some(StreamedVerifyPrior {
+        regime_epoch: 1,
+        verify_seconds: vec![0.084, 0.110, 0.130, 0.145, 0.155, 0.165, 0.175, 0.185],
+        vram_knee_rows: None,
+        ..Default::default()
+    }));
+    {
+        let mut state = load.lock();
+        let drafts = state.draft_costs.entry((DraftRegimeId(None), 1024, 1)).or_default();
+        for g in [1usize, 3, 7] {
+            drafts.insert(g, super::Durations::settled(&[(1, 0.020), (2, 0.020), (3, 0.020)]));
+        }
+        let tc = state.target_costs.entry((TargetRegimeId(Some(1)), 1024, 1)).or_default();
+        tc.insert_pure(
+            1,
+            super::Durations::settled(&[(1, 0.084), (2, 0.084), (3, 0.084)]),
+        );
+        // Genuinely slow SSD verify (680 ms so even 100% acceptance 8/700ms = 11.4 < 11.9 plain,
+        // isolating the exact 64 -> 128 -> 256 bounded staleness re-probe cadence).
+        for rows in [2usize, 4, 8] {
+            tc.insert_pure(
+                rows,
+                super::Durations::settled(&[(4, 0.680), (5, 0.680), (6, 0.680)]),
+            );
+        }
+        state.rounds = 6;
+    }
+
+    let block7: Vec<TokenId> = (1..=7).map(TokenId).collect();
+    let mut ctrl = DraftController::new(7, Arc::clone(&load));
+    for step in 0..4 {
+        ctrl.drafted(7, &block7, None);
+        let acc = if step % 2 == 0 { 1 } else { 2 };
+        let mut c = block7[..acc].to_vec();
+        c.push(TokenId(99));
+        ctrl.committed(&c);
+    }
+
+    // Phase 1: 300 unyielded rounds on a genuinely losing drafter (532 ms vs 84 ms plain).
+    let mut plain_rounds = 0usize;
+    let mut probe_steps = Vec::new();
+    let mut max_plain_streak = 0u64;
+    for step in 0..300usize {
+        let g = ctrl.generate(7, 900, true);
+        max_plain_streak = max_plain_streak.max(ctrl.runtime_stats().plain_streak);
+        if g == 0 {
+            plain_rounds += 1;
+            ctrl.timed(
+                TimedLaunch::Target,
+                Some(LaunchDuration::settled(Duration::from_millis(84))),
+                1,
+                1,
+            );
+            ctrl.committed(&[TokenId(1)]);
+        } else {
+            assert!(
+                ctrl.choice().look,
+                "periodic re-probe on genuinely losing drafter at step {step} must set look=true"
+            );
+            probe_steps.push(step);
+            ctrl.timed(
+                TimedLaunch::Draft,
+                Some(LaunchDuration::settled(Duration::from_millis(20))),
+                1,
+                g,
+            );
+            ctrl.drafted(g, &block7[..g], None);
+            let v = ctrl.verify(7);
+            ctrl.timed(
+                TimedLaunch::Target,
+                Some(LaunchDuration::settled(Duration::from_millis(680))),
+                1,
+                v + 1,
+            );
+            ctrl.committed(&[TokenId(1), TokenId(99)]);
+        }
+    }
+    assert!(
+        max_plain_streak >= 32,
+        "genuinely losing drafter must reach Trigger A plain_streak >= 32 cleanly (got {max_plain_streak})"
+    );
+    assert!(
+        plain_rounds >= 292,
+        "exponential backoff (64 -> 128 -> 256) must keep genuinely losing drafter >= 97% plain (got {plain_rounds}/300, probes={probe_steps:?})"
+    );
+    assert!(
+        probe_steps.len() <= 3,
+        "300 rounds with 64 -> 128 -> 256 backoff must take at most 3 probes (got {probe_steps:?})"
+    );
+
+    // Phase 2: Trigger A yields for 512 plain decode steps, then restores (`set_drafter_yielded(false)`).
+    load.set_drafter_yielded(true);
+    for _ in 0..512 {
+        let g = ctrl.generate(7, 900, true);
+        assert_eq!(g, 0);
+        ctrl.timed(
+            TimedLaunch::Target,
+            Some(LaunchDuration::settled(Duration::from_millis(84))),
+            1,
+            1,
+        );
+        ctrl.committed(&[TokenId(1)]);
+    }
+    load.set_drafter_yielded(false);
+
+    // Restored drafter must immediately run a live re-probe (`look = true`) instead of
+    // silently reusing 512-round-old 532 ms timings, and recover when warm verify = 110 ms!
+    let g_reprobe = ctrl.generate(7, 900, true);
+    assert!(
+        g_reprobe > 0 && ctrl.choice().look,
+        "Trigger A restore after 512 steps must immediately run a live re-probe (got g={g_reprobe}, look={})",
+        ctrl.choice().look
+    );
+    ctrl.timed(
+        TimedLaunch::Draft,
+        Some(LaunchDuration::settled(Duration::from_millis(20))),
+        1,
+        g_reprobe,
+    );
+    ctrl.drafted(g_reprobe, &block7[..g_reprobe], None);
+    let v = ctrl.verify(7);
+    ctrl.timed(
+        TimedLaunch::Target,
+        Some(LaunchDuration::settled(Duration::from_millis(110))),
+        1,
+        v + 1,
+    );
+    ctrl.committed(&[TokenId(1), TokenId(2), TokenId(3), TokenId(99)]);
+
+    let g_after = ctrl.generate(7, 900, true);
+    assert!(
+        g_after > 0,
+        "warm post-yield re-probe (110 ms vs stale 532 ms) must clear stale timings and resume drafting (got g={g_after})"
+    );
+}
