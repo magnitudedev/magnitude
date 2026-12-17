@@ -622,7 +622,25 @@ impl State {
         };
         let external = policy.bytes.saturating_sub(own_spare);
         if external == 0 {
-            return ReclaimStep::Done(Ok(self.insert_split(holding, policy.bytes, policy.recurrent_bytes, rank)));
+            let within_bank_ceiling = match policy.budget {
+                AdmitBudget::Store => true,
+                AdmitBudget::Bank | AdmitBudget::Pinned => {
+                    let budget = match policy.budget {
+                        AdmitBudget::Bank => estimate.bank_budget(),
+                        AdmitBudget::Pinned => estimate.pinned_budget(),
+                        AdmitBudget::Store => unreachable!(),
+                    };
+                    let limit = if policy.within_boundary {
+                        estimate.cap().map_or(budget, |cap| budget.min(cap))
+                    } else {
+                        budget
+                    };
+                    estimate.held_now() <= limit && estimate.physical_resident() <= limit
+                }
+            };
+            if within_bank_ceiling {
+                return ReclaimStep::Done(Ok(self.insert_split(holding, policy.bytes, policy.recurrent_bytes, rank)));
+            }
         }
         let alloc_needed = match policy.exact_alloc {
             Some(exact) => exact,
@@ -684,7 +702,41 @@ impl State {
         } else {
             0
         };
-        let candidates = self.reclaim_candidates(own_pool, &policy.of, need_alloc > 0, exhausted, boundary);
+        let reserve_alloc_need = if matches!(policy.budget, AdmitBudget::Store) && policy.at.is_none() {
+            let reserve_ceiling = estimate.admission_reserve_ceiling();
+            if reserve_ceiling < budget {
+                estimate
+                    .physical_resident()
+                    .saturating_add(alloc_needed)
+                    .saturating_sub(reserve_ceiling)
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        let need_reserve = if matches!(policy.budget, AdmitBudget::Store) && policy.at.is_none() {
+            let reserve_ceiling = estimate.admission_reserve_ceiling();
+            if reserve_ceiling < budget {
+                let reserve_held = if policy.exact_alloc.is_some() {
+                    held_now.saturating_add(external).saturating_sub(reserve_ceiling)
+                } else {
+                    held_now.saturating_add(alloc_needed).saturating_sub(reserve_ceiling)
+                };
+                reserve_alloc_need.max(reserve_held)
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        let candidates = self.reclaim_candidates(
+            own_pool,
+            &policy.of,
+            need_alloc > 0 || reserve_alloc_need > 0,
+            exhausted,
+            boundary,
+        );
         let reclaimable_room: u64 = candidates.iter().map(|c| c.bytes).sum();
         let reclaimable_shed: u64 = candidates.iter().map(|c| c.releasing).sum::<u64>().min(estimate.shed());
         let max_reclaimable_held = reclaimable_room.saturating_add(reclaimable_shed);
@@ -701,8 +753,9 @@ impl State {
 
         let need_room = external.saturating_sub(beside).max(need_budget_alloc).max(need_cap);
         let need_reclaim = need_room.max(need_alloc);
+        let need_backed = need_reclaim.max(need_reserve);
 
-        if need_reclaim == 0 {
+        if need_backed == 0 {
             return ReclaimStep::Done(Ok(self.insert_split(holding, policy.bytes, policy.recurrent_bytes, rank)));
         }
 
@@ -710,7 +763,11 @@ impl State {
             CandidateReclaim::Backed(reclaimer) => Some((c.id, reclaimer)),
             CandidateReclaim::Unbacked => None,
         }) {
-            return ReclaimStep::Reclaim { id, reclaimer, need: need_reclaim };
+            return ReclaimStep::Reclaim { id, reclaimer, need: need_backed };
+        }
+
+        if need_reclaim == 0 {
+            return ReclaimStep::Done(Ok(self.insert_split(holding, policy.bytes, policy.recurrent_bytes, rank)));
         }
 
         // No live reclaimer remains: only `Reclaim::Unbacked` cache (which
@@ -853,7 +910,17 @@ impl Ledger {
                 .saturating_add(estimate.credited())
                 .saturating_add(alloc_bytes)
                 .saturating_sub(estimate.budget());
-            if need_alloc == 0 {
+            let reserve_ceiling = estimate.admission_reserve_ceiling();
+            let need_reserve = if reserve_ceiling < estimate.budget() {
+                estimate
+                    .physical_resident()
+                    .saturating_add(alloc_bytes)
+                    .saturating_sub(reserve_ceiling)
+            } else {
+                0
+            };
+            let need_backed = need_alloc.max(need_reserve);
+            if need_backed == 0 {
                 return ReclaimStep::Done(Ok(None));
             }
             let candidates = state.reclaim_candidates(Some(key), &|_| true, true, exhausted, boundary);
@@ -861,7 +928,10 @@ impl Ledger {
                 CandidateReclaim::Backed(reclaimer) => Some((c.id, reclaimer)),
                 CandidateReclaim::Unbacked => None,
             }) {
-                return ReclaimStep::Reclaim { id, reclaimer, need: need_alloc };
+                return ReclaimStep::Reclaim { id, reclaimer, need: need_backed };
+            }
+            if need_alloc == 0 {
+                return ReclaimStep::Done(Ok(None));
             }
             state.waiting = true;
             ReclaimStep::Done(Err(Over { bytes: need_alloc }.of(&self.store.identity, alloc_bytes)))
@@ -940,15 +1010,34 @@ impl Ledger {
             let budget = estimate.budget();
             let need_held = estimate.held_now().saturating_add(bytes).saturating_sub(budget);
             let need_alloc = estimate.allocated().saturating_add(estimate.credited()).saturating_add(bytes).saturating_sub(budget);
-            let need_reclaim = bytes.saturating_sub(free).max(need_held).max(need_alloc);
-            if need_reclaim == 0 {
+            let need_hard = bytes.saturating_sub(free).max(need_held).max(need_alloc);
+            let reserve_ceiling = estimate.admission_reserve_ceiling();
+            let need_reserve = if reserve_ceiling < budget {
+                estimate
+                    .held_now()
+                    .saturating_add(bytes)
+                    .saturating_sub(reserve_ceiling)
+                    .max(
+                        estimate
+                            .physical_resident()
+                            .saturating_add(bytes)
+                            .saturating_sub(reserve_ceiling),
+                    )
+            } else {
+                0
+            };
+            let need_backed = need_hard.max(need_reserve);
+            if need_backed == 0 {
                 return ReclaimStep::Done((state.insert_for_rank(holding, bytes, self.rank), units));
             }
             if let Some((id, reclaimer)) = candidates.into_iter().find_map(|c| match c.reclaim {
                 CandidateReclaim::Backed(reclaimer) => Some((c.id, reclaimer)),
                 CandidateReclaim::Unbacked => None,
             }) {
-                return ReclaimStep::Reclaim { id, reclaimer, need: need_reclaim };
+                return ReclaimStep::Reclaim { id, reclaimer, need: need_backed };
+            }
+            if need_hard == 0 {
+                return ReclaimStep::Done((state.insert_for_rank(holding, bytes, self.rank), units));
             }
             // No live reclaimer remains: admit only as many units as free +
             // unbacked room and physical `allocatable` actually cover.

@@ -457,6 +457,19 @@ impl Estimate {
         self.read.credited
     }
 
+    /// Live physical bytes of this process resident in the store: `allocated`
+    /// less pages known nonresident or unobserved at the latest reading, plus
+    /// grants' `credited` bytes. Equals `read.in_use()` at the reading instant
+    /// (so `physical_resident() - bank_hold_ceiling()` equals the exact reserve
+    /// deficit `reserve - supply`), and immediately reflects subsequent
+    /// allocations and frees before the next OS reading.
+    pub(crate) fn physical_resident(&self) -> u64 {
+        self.allocated
+            .saturating_sub(self.read.nonresident)
+            .saturating_sub(self.read.unobserved)
+            .saturating_add(self.read.credited)
+    }
+
     /// The store's supply at the reading (§4.2): free memory less the OS's
     /// target, clean cache and, once harm is judged, cold reclaimable pages;
     /// below zero where the OS has fallen below its target by more than the
@@ -828,6 +841,42 @@ impl Estimate {
     /// reclaim_band, wired_cap)` on wired unified Metal stores.
     pub fn bank_hold_ceiling(&self) -> u64 {
         self.headroom(false).elastic_bank_hold_ceiling
+    }
+
+    /// Bytes by which live physical residency exceeds `min(bank_hold_ceiling(), cap())`:
+    /// on Windows WDDM discrete devices (`WddmLocal`), equals `wddm_reserve - live_left`
+    /// at the reading instant; on Linux Vulkan (`TtmSpill`), equals TTM spill excess;
+    /// on Linux CUDA (`Fixed`), equals external-context headroom deficit; on UMA/Metal,
+    /// equals compaction / wired / reclaim-band excess.
+    pub fn bank_reserve_excess(&self) -> u64 {
+        let ceiling = self.bank_hold_ceiling();
+        let limit = self.read.cap.map_or(ceiling, |cap| ceiling.min(cap));
+        self.physical_resident().saturating_sub(limit)
+    }
+
+    /// Ceiling that runtime committed admissions (`AdmitBudget::Store`)
+    /// proactively preserve by reclaiming backed elastic cache before eating
+    /// into the store's reserve band:
+    /// - On discrete device stores (`StoreReserveKind::Discrete`: Windows WDDM
+    ///   `WddmLocal`, Linux Vulkan `TtmSpill`, Linux CUDA `Fixed`), which have
+    ///   no OS paging/pressure `Boundary`, returns [`Self::bank_hold_ceiling`]
+    ///   so committed KV/scratch/component allocations never silently push VRAM
+    ///   into WDDM VidMm or AMDGPU TTM paging while backed elastic cache sits
+    ///   above floor.
+    /// - On host-backed stores (`Host`, `WiredUnified`, `UnwiredUnified`),
+    ///   where OS paging/pressure `Boundary` governs shortages and elastic
+    ///   cache follows `bank_hold_ceiling()` at flight boundaries, returns
+    ///   [`Self::budget`].
+    ///
+    /// Mandatory committed admission refusal (`Err(Short)`) always remains
+    /// bounded by full [`Self::budget`] once backed cache is exhausted.
+    pub(super) fn admission_reserve_ceiling(&self) -> u64 {
+        match self.read.policy.kind {
+            StoreReserveKind::Discrete { .. } => self.bank_hold_ceiling(),
+            StoreReserveKind::Host { .. }
+            | StoreReserveKind::WiredUnified { .. }
+            | StoreReserveKind::UnwiredUnified { .. } => self.budget(),
+        }
     }
 
     /// Room available to elastic bank growth under `rise` (host supply pulse)

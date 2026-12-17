@@ -3502,3 +3502,248 @@ fn issue_614_returning_bank_spare_does_not_cascade_shrink_table() {
     drop(bank_entry);
     drop(committed);
 }
+
+/// Issue #413 Bug #2 regression: exact telemetry reproduction of WDDM VidMm
+/// headroom exhaustion with non-releasing multi-pool `bank_spare` fragmentation
+/// (`inference.log` lines 19687-19739):
+/// 1. Sub-block WDDM dip (`req 2`, `live_left = 1022 MB < wddm_reserve = 1074 MB`,
+///    deficit = 52 MB < block): forbids growth (`177 -> 180` blocked) without
+///    thrash-shrinking.
+/// 2. Reserve breach (`req 3`, `live_left = 921 MB < wddm_reserve = 1074 MB`,
+///    deficit = 153 MB >= block) with 400 MiB non-releasing `bank_spare`:
+///    shrinks cleanly (`177 -> 173`) instead of attempting doomed growth!
+/// 3. Post-shrink steady state (`173` slots, `live_left = 1116 MB >= 1074 MB`,
+///    300 MiB residual `bank_spare`): holds rock-steady at `173` with zero
+///    grow/shrink oscillation!
+/// 4. Mid-interval live DXGI snapback (`device_local_headroom` drops below
+///    `wddm_reserve` before the next ledger reading): immediately triggers shrink.
+/// 5. Fenced async block release (`records_releasing = true`): returns `None`,
+///    preserving Issue #614 zero-cascade behavior.
+#[test]
+fn issue_413_bug2_wddm_vidmm_reserve_breach_with_bank_spare_shrinks_and_never_oscillates() {
+    use crate::memory::ledger::{CacheKind, CommittedKind, DeviceGrant, DeviceLedgers, Ledgers, LoadShape, PoolClass, Sample};
+    use crate::memory::supply::DiscreteCacheReservePolicy;
+    use std::num::NonZeroU64;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    const MIB: u64 = 1 << 20;
+    const GIB: u64 = 1 << 30;
+    const TOTAL: u64 = 16 * GIB;
+    const WDDM_RESERVE: u64 = 1024 * MIB; // 1,073,741,824
+    const SLOT_BYTES: u64 = 46 * MIB; // matches Qwen4-35B-A3B iq3_xxs (~45.8 MiB/slot)
+    const BLOCK_BYTES: u64 = 128 * MIB;
+    const FLOOR: u64 = 0;
+    const CEILING: u64 = 256;
+
+    let scope = Ledgers::new();
+    let shape = Arc::new(LoadShape { stores: Vec::new() });
+    let t0 = Instant::now();
+    let mk_host = |at: Instant| seismic::HostSample {
+        at,
+        page_bytes: 4096,
+        total: 64 * GIB,
+        supply: seismic::Supply { free_beyond_target: (32 * GIB) as i64, clean_cache: 0, cold_reclaimable: 0 },
+        reclaim_band: 0,
+        counted: seismic::Counted { at, lag: Duration::ZERO },
+        cold: seismic::ColdPages::default(),
+        evicted_anon: 0,
+        swap_used: 0,
+        own_reclaimed: None,
+        wired: None,
+        harm: None,
+        pressure: None,
+        psi_stall_us: None,
+        lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
+        user_reserve: 0,
+        user_cap: None,
+    };
+
+    let s0 = Sample::scripted(scope.changes(), mk_host(t0));
+    let (ledgers, _) = DeviceLedgers::discrete_in(&scope, shape).read_granted(
+        &s0,
+        DeviceGrant::Own {
+            capacity: TOTAL,
+            free: 14 * GIB,
+            cache_reserve: WDDM_RESERVE,
+            reserve_policy: DiscreteCacheReservePolicy::WddmLocal,
+        },
+    );
+    let ledger = ledgers.device().clone();
+    let records_pool = ledger
+        .pool_block(PoolClass::PRIMARY_RECORDS, NonZeroU64::new(BLOCK_BYTES).unwrap())
+        .blocks;
+
+    // req 3 layout: committed = 4.39 GB, bank = 177 slots (~8.14 GB),
+    // persistent multi-pool bank_spare = 400 MiB -> total allocated = ~12.93 GB.
+    let committed_bytes = 4_394_503_856u64;
+    let committed = ledger
+        .change(|keeping| ledger.claim_at(&keeping.claims(), None, CommittedKind::Load, committed_bytes))
+        .expect("committed fits");
+    ledger
+        .change(|_| committed.entry().take(&committed.entry().change(), committed_bytes, seismic::memory::Wiring::Pageable))
+        .expect("committed allocated");
+
+    let at_177 = 177u64;
+    let bank_bytes = at_177 * SLOT_BYTES;
+    let bank_spare = 400 * MIB;
+    let bank_claim = ledger
+        .change(|keeping| ledger.backing(&keeping.claims(), PoolClass::PRIMARY_RECORDS, bank_bytes))
+        .expect("bank fits");
+    ledger
+        .change(|_| records_pool.take(&records_pool.change(), bank_bytes + bank_spare, seismic::memory::Wiring::Pageable))
+        .expect("records pool allocated");
+    let mut bank_entry = bank_claim.into_backed_cache(CacheKind::Bank, crate::memory::ledger::Reclaim::Unbacked);
+
+    let read_live_left = |at: Instant, live_left: u64| {
+        let s = Sample::scripted(scope.changes(), mk_host(at));
+        ledgers.read_granted(
+            &s,
+            DeviceGrant::Own {
+                capacity: TOTAL,
+                free: live_left,
+                cache_reserve: WDDM_RESERVE,
+                reserve_policy: DiscreteCacheReservePolicy::WddmLocal,
+            },
+        );
+    };
+
+    // Case 1 (req 2, line 19690): sub-block dip `live_left = 1,022,144,512`
+    // (51.6 MB < 128 MiB block). Must hold at 177 (NO shrink thrash AND NO
+    // doomed 177 -> 180 growth!).
+    let req2_left = 1_022_144_512u64;
+    read_live_left(t0 + Duration::from_secs(1), req2_left);
+    let est_req2 = ledger.estimate();
+    assert_eq!(est_req2.bank_spare(), bank_spare);
+    assert_eq!(est_req2.bank_reserve_excess(), WDDM_RESERVE - req2_left);
+    let room_req2 = bank_physical_headroom(&est_req2, false, None).expect("excess > 0");
+    assert_eq!(room_req2.available, 0);
+    assert_eq!(room_req2.excess, WDDM_RESERVE - req2_left);
+    let targets_req2 = [HoldingTarget {
+        holding: BankHolding::Experts,
+        tier: BankTier::Bank,
+        at: at_177,
+        owed: 0,
+        prefill_reserve: 0,
+        device_headroom: Some(room_req2),
+        shape: BankShape::new(BLOCK_BYTES, FLOOR, CEILING, CEILING),
+        charge: Box::new(|s| s * SLOT_BYTES),
+    }];
+    let derived_req2 = derive(&ledgers, &targets_req2);
+    assert_eq!(
+        derived_req2[0].1, at_177,
+        "sub-block WDDM dip (52 MB < 128 MiB block) must hold steady at 177 without shrinking or attempting doomed 177 -> 180 growth"
+    );
+
+    // Case 2 (req 3, line 19702): `live_left = 920,956,928` (152.8 MB >= 128 MiB
+    // block) with 400 MiB `bank_spare`. Old code saw `external_over == 0` and
+    // tried to GROW `177 -> 180`; fixed code MUST SHRINK cleanly so
+    // `live_left >= wddm_reserve`!
+    let req3_left = 920_956_928u64;
+    let req3_deficit = WDDM_RESERVE - req3_left; // 152,784,896
+    read_live_left(t0 + Duration::from_secs(2), req3_left);
+    let est_req3 = ledger.estimate();
+    assert_eq!(est_req3.bank_reserve_excess(), req3_deficit);
+    let room_req3 = bank_physical_headroom(&est_req3, false, None).expect("excess > 0");
+    assert_eq!(room_req3.available, 0);
+    assert_eq!(room_req3.excess, req3_deficit);
+    let targets_req3 = [HoldingTarget {
+        holding: BankHolding::Experts,
+        tier: BankTier::Bank,
+        at: at_177,
+        owed: 0,
+        prefill_reserve: 0,
+        device_headroom: Some(room_req3),
+        shape: BankShape::new(BLOCK_BYTES, FLOOR, CEILING, CEILING),
+        charge: Box::new(|s| s * SLOT_BYTES),
+    }];
+    let derived_req3 = derive(&ledgers, &targets_req3);
+    let target_after_req3 = derived_req3[0].1;
+    assert!(
+        target_after_req3 < at_177,
+        "req 3 WDDM breach (153 MB >= 128 MiB block) MUST shrink bank below 177, got {target_after_req3}"
+    );
+    let freed_by_shrink = (at_177 - target_after_req3) * SLOT_BYTES;
+    assert!(
+        freed_by_shrink >= req3_deficit,
+        "shrink ({at_177} -> {target_after_req3}, freeing {freed_by_shrink} B) must cover full WDDM deficit ({req3_deficit} B)"
+    );
+
+    // Case 3 (post-shrink non-oscillation): apply the shrink `177 -> target_after_req3`,
+    // leaving `live_left = req3_left + freed_by_shrink >= wddm_reserve` (+32 MiB
+    // margin) AND residual 300 MiB `bank_spare`. Next derive MUST hold steady
+    // at `target_after_req3` (NO ping-pong regrowth into `bank_spare`!).
+    let shrunk_bytes = target_after_req3 * SLOT_BYTES;
+    let residual_spare = 300 * MIB;
+    let pool_drop = (bank_bytes + bank_spare) - (shrunk_bytes + residual_spare);
+    bank_entry.shrink_to(shrunk_bytes);
+    ledger.change(|_| records_pool.freed(&records_pool.change(), pool_drop, seismic::memory::Wiring::Pageable));
+    // Advance past peak_rise decay so calm steady-state headroom reflects
+    // exact `post_shrink_left - WDDM_RESERVE = 42 MiB` (excluding `bank_spare`).
+    let post_shrink_left = WDDM_RESERVE + 42 * MIB;
+    read_live_left(t0 + Duration::from_secs(3), post_shrink_left);
+    read_live_left(t0 + Duration::from_secs(120), post_shrink_left);
+    let est_post = ledger.estimate();
+    assert_eq!(est_post.bank_reserve_excess(), 0);
+    assert_eq!(est_post.bank_spare(), residual_spare);
+    assert_eq!(est_post.peak_guarantee(), 0);
+    let room_post = bank_physical_headroom(&est_post, false, None).expect("bank_spare > 0 bounds growth");
+    assert_eq!(room_post.excess, 0);
+    assert_eq!(
+        room_post.available,
+        42 * MIB,
+        "available physical growth room must exclude non-releasing bank_spare (300 MiB)"
+    );
+    let targets_post = [HoldingTarget {
+        holding: BankHolding::Experts,
+        tier: BankTier::Bank,
+        at: target_after_req3,
+        owed: 0,
+        prefill_reserve: 0,
+        device_headroom: Some(room_post),
+        shape: BankShape::new(BLOCK_BYTES, FLOOR, CEILING, CEILING),
+        charge: Box::new(|s| s * SLOT_BYTES),
+    }];
+    let derived_post = derive(&ledgers, &targets_post);
+    assert_eq!(
+        derived_post[0].1, target_after_req3,
+        "post-shrink bank with 42 MiB true headroom and 300 MiB residual bank_spare must hold steady (zero oscillation)"
+    );
+
+    // Case 4 (live WDDM DXGI snapback between readings): ledger reading still
+    // shows `post_shrink_left >= wddm_reserve`, yet live DXGI reports
+    // `live_left = 800 MiB < 1024 MiB` (`excess = 224 MiB >= block`). Must shrink!
+    let live_snap = seismic::DeviceLocalHeadroom {
+        budget: 14 * GIB,
+        left: 800 * MIB,
+    };
+    let room_snap = bank_physical_headroom(&est_post, false, Some(live_snap)).expect("live DXGI excess");
+    assert_eq!(room_snap.available, 0);
+    assert_eq!(room_snap.excess, WDDM_RESERVE - 800 * MIB);
+    let targets_snap = [HoldingTarget {
+        holding: BankHolding::Experts,
+        tier: BankTier::Bank,
+        at: target_after_req3,
+        owed: 0,
+        prefill_reserve: 0,
+        device_headroom: Some(room_snap),
+        shape: BankShape::new(BLOCK_BYTES, FLOOR, CEILING, CEILING),
+        charge: Box::new(|s| s * SLOT_BYTES),
+    }];
+    let derived_snap = derive(&ledgers, &targets_snap);
+    assert!(
+        derived_snap[0].1 < target_after_req3,
+        "live DXGI snapback below wddm_reserve must shrink immediately even before next ledger read"
+    );
+
+    // Case 5 (Issue #614 safety): while `records_releasing == true`,
+    // `bank_physical_headroom` returns `None` so returning blocks never
+    // trigger a cascading shrink.
+    assert!(
+        bank_physical_headroom(&est_req3, true, Some(live_snap)).is_none(),
+        "records_releasing == true must suppress physical excess shrink (Issue #614)"
+    );
+
+    drop(bank_entry);
+    drop(committed);
+}

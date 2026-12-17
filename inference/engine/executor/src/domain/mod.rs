@@ -1517,7 +1517,26 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         bank: &dyn ElasticBank,
         read: impl FnOnce(&[(&crate::experts::derived::HoldingTarget<'_>, u64)]) -> R,
     ) -> Result<R, DomainError> {
-        let holdings = bank.targets()?;
+        let mut holdings = bank.targets()?;
+        let pending_idle_class = if self.wants_idle_class_gap.get() {
+            let dev_est = self.resources.ledgers().of(crate::planning::BankTier::Bank).estimate();
+            if dev_est.graph_slots_yield_to_bank() {
+                self.idle_class
+                    .bytes()
+                    .min(dev_est.cache_of(crate::memory::ledger::CacheKind::GraphSlots))
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        attach_bank_physical_headroom(
+            self.resources.ledgers(),
+            bank,
+            self.domain.device().device_local_headroom(),
+            pending_idle_class,
+            &mut holdings,
+        );
         let reserve = self.head_component.parked_bytes();
         Ok(read(&crate::experts::derived::derive_with_device_reserve(
             self.resources.ledgers(),
@@ -1535,6 +1554,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         derived_targets_for(
             self.resources.ledgers(),
             bank,
+            self.domain.device().device_local_headroom(),
             self.head_component.parked_bytes(),
         )
     }
@@ -1948,14 +1968,45 @@ struct StoreAnswer<'d> {
     owed: crate::memory::ledger::Owed,
 }
 
+/// Attach single-owner live physical reserve headroom/excess onto the first
+/// `BankTier::Bank` holding in `holdings` (excluding any `pending_idle_class`
+/// already waiting for a quiet gap to detach).
+fn attach_bank_physical_headroom(
+    ledgers: &crate::memory::ledger::DeviceLedgers,
+    bank: &dyn ElasticBank,
+    live_device_local: Option<seismic::DeviceLocalHeadroom>,
+    pending_idle_class: u64,
+    holdings: &mut [crate::experts::derived::HoldingTarget<'_>],
+) {
+    let bank_est = ledgers.of(crate::planning::BankTier::Bank).estimate();
+    let Some(mut room) = crate::experts::derived::bank_physical_headroom(
+        &bank_est,
+        bank.records_releasing(crate::planning::BankTier::Bank),
+        live_device_local,
+    ) else {
+        return;
+    };
+    if pending_idle_class > 0 {
+        room.excess = room.excess.saturating_sub(pending_idle_class);
+    }
+    if let Some(target) = holdings
+        .iter_mut()
+        .find(|target| target.tier == crate::planning::BankTier::Bank && target.device_headroom.is_none())
+    {
+        target.device_headroom = Some(room);
+    }
+}
+
 /// Each of `bank`'s holdings beside its derived target, as the bank follows
 /// it (`experts::derived::derive_with_device_reserve`).
 fn derived_targets_for(
     ledgers: &crate::memory::ledger::DeviceLedgers,
     bank: &dyn ElasticBank,
+    live_device_local: Option<seismic::DeviceLocalHeadroom>,
     device_growth_reserve: u64,
 ) -> Result<Vec<crate::experts::derived::DerivedTarget>, DomainError> {
-    let holdings = bank.targets()?;
+    let mut holdings = bank.targets()?;
+    attach_bank_physical_headroom(ledgers, bank, live_device_local, 0, &mut holdings);
     Ok(crate::experts::derived::derive_with_device_reserve(ledgers, &holdings, device_growth_reserve)
         .iter()
         .map(|(target, slots)| crate::experts::derived::DerivedTarget {
@@ -2154,7 +2205,7 @@ impl<'d> MemoryProbe<'d> {
         drop(self.answer(
             &std::collections::BTreeSet::new(),
             crate::memory::ledger::ReliefBoundary::InFlight,
-            || derived_targets_for(self.ledgers, bank, 0).unwrap_or_default(),
+            || derived_targets_for(self.ledgers, bank, None, 0).unwrap_or_default(),
         ));
         match before - bank_cache() {
             0 => None,

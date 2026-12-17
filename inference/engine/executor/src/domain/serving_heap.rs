@@ -1323,34 +1323,46 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             let allow_disk_fill = self.requests.is_empty();
             let _ = bank.settle_homes(self.resources.ledgers(), allow_disk_fill)?;
         }
-        let mut next = self.next_bank_move(bank)?;
-        if matches!(next, Some((_, BankMove::Shrink { .. })))
-            && self.reclaim_over_bank_ceiling() > 0
-        {
-            next = self.next_bank_move(bank)?;
-        }
-        match next {
-            None => {
-                let _ = self.reclaim_over_bank_ceiling();
-                Ok(Followed::Holds)
-            }
+        // Before deriving the next bank move, synchronously reclaim any
+        // lower-value yielding caches (`Spare`, `GraphSlots`, `Prefix`) and
+        // already-free `Records` pool blocks when holdings sit above the
+        // elastic bank hold ceiling (`min(bank_hold_ceiling, cap)`). Running
+        // this BEFORE `next_bank_move` ensures an over-ceiling store with
+        // yielding cache or unreturned `bank_spare` never skips reclamation
+        // and loops on doomed `BankMove::Grow` attempts.
+        let _ = self.reclaim_over_bank_ceiling(bank)?;
+        match self.next_bank_move(bank)? {
+            None => Ok(Followed::Holds),
             Some((holding, BankMove::Shrink { to })) => self.shrink_expert_bank_to(bindings, holding, to, wake).map(Followed::Shrank),
             Some((holding, BankMove::Grow { to })) => self.grow_expert_bank(holding, to, super::GrowthMode::Serving, wake, slot_wake).map(Followed::Grew),
         }
     }
 
-    /// Synchronously reclaim yielding caches (`GraphSlots`, `Prefix`) through
-    /// the uniform ledger reclaimer when total store holdings sit above the
-    /// elastic bank hold ceiling (`min(bank_hold_ceiling, cap)` /
-    /// `min(pinned_budget, cap)`). Returns the total bytes reclaimed.
-    fn reclaim_over_bank_ceiling(&self) -> u64 {
+    /// Synchronously reclaim yielding caches (`Spare`, `GraphSlots`, `Prefix`)
+    /// and flush any already-free whole `Records` pool blocks when total store
+    /// holdings or live physical residency sit above the elastic bank hold
+    /// ceiling (`min(bank_hold_ceiling, cap)` / `min(pinned_budget, cap)`).
+    /// Returns the total bytes reclaimed.
+    fn reclaim_over_bank_ceiling(&self, bank: &dyn super::ElasticBank) -> Result<u64, DomainError> {
         let mut reclaimed = 0u64;
         let ledgers = self.resources.ledgers();
         let device = ledgers.device();
         let dev_est = device.estimate();
         let dev_ceiling = dev_est.bank_hold_ceiling();
         let dev_limit = dev_est.cap().map_or(dev_ceiling, |cap| dev_ceiling.min(cap));
-        let dev_over = dev_est.held_now().saturating_sub(dev_limit);
+        let wddm_live_excess = if dev_est.is_wddm_local() {
+            self.domain.device().device_local_headroom().map_or(0, |live| {
+                crate::memory::supply::wddm_local_cache_reserve(live.budget)
+                    .saturating_sub(live.left)
+            })
+        } else {
+            0
+        };
+        let dev_over = dev_est
+            .held_now()
+            .saturating_sub(dev_limit)
+            .max(dev_est.bank_reserve_excess())
+            .max(wddm_live_excess);
         if dev_over > 0 {
             let spare_yields = dev_est.releasable_spare() > 0;
             let gs_yields = dev_est.graph_slots_yield_to_bank();
@@ -1366,12 +1378,23 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                     },
                 ));
             }
+            if !bank.records_releasing(crate::planning::BankTier::Bank) {
+                let after = device.estimate();
+                let remaining = after
+                    .bank_reserve_excess()
+                    .max(wddm_live_excess.saturating_sub(reclaimed));
+                if remaining > 0 && after.bank_spare() > 0 {
+                    reclaimed = reclaimed.saturating_add(
+                        bank.return_free_blocks(crate::planning::BankTier::Bank, remaining)?,
+                    );
+                }
+            }
         }
         let host = ledgers.host();
         if host.store() != device.store() {
             let host_est = host.estimate();
             let has_host_cache = host_est.cache_of(CacheKind::Table) > 0
-                || self.family.expert_bank().is_some_and(|bank| bank.host_slots() > 0);
+                || bank.host_slots() > 0;
             if has_host_cache {
                 let host_limit = host_est
                     .cap()
@@ -1388,7 +1411,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 }
             }
         }
-        reclaimed
+        Ok(reclaimed)
     }
 
     /// Shrink the state stores and return vacated physical state-pool blocks to

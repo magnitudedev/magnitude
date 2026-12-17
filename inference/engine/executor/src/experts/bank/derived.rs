@@ -491,6 +491,78 @@ pub struct HoldingTarget<'a> {
     pub charge: Box<dyn Fn(u64) -> u64 + 'a>,
 }
 
+/// Single-owner live physical headroom and reserve-excess guard for
+/// `BankTier::Bank` holdings (`HoldingTarget::device_headroom`):
+/// - Returns `None` while `records_releasing` is `true` (fenced async drops
+///   are already returning `bank_spare` blocks to the OS, Issue #614) so
+///   transient returning blocks never trigger a cascading shrink.
+/// - Computes `excess` as the maximum of ledger physical reserve overshoot
+///   (`estimate.bank_reserve_excess()`) and any live WDDM DXGI reserve
+///   deficit (`wddm_local_cache_reserve(live.budget) - live.left`).
+/// - When `excess > 0`, returns `available = 0, excess` so growth is strictly
+///   forbidden while live physical residency breaches the store's reserve
+///   ceiling and `derive_with_device_reserve` shrinks the bank by `excess`
+///   (respecting the standard `block_bytes` hysteresis).
+/// - When `excess == 0` and non-releasing `bank_spare > 0` (or a live WDDM
+///   DXGI reading is available), bounds `available` by genuine physical
+///   headroom plus immediately reclaimable yielding cache
+///   (`limit - physical_resident - rise + yielding_cache + releasable_spare`),
+///   preventing post-shrink multi-pool `bank_spare` fragmentation from
+///   oscillating back into doomed growth attempts.
+pub fn bank_physical_headroom(
+    estimate: &Estimate,
+    records_releasing: bool,
+    live_device_local: Option<seismic::DeviceLocalHeadroom>,
+) -> Option<seismic::HostTierHeadroom> {
+    if records_releasing {
+        return None;
+    }
+    let ceiling = estimate.bank_hold_ceiling();
+    let limit = estimate.cap().map_or(ceiling, |cap| ceiling.min(cap));
+    let ledger_excess = estimate.bank_reserve_excess();
+    let live_wddm = if estimate.is_wddm_local() {
+        live_device_local.map(|live| {
+            let reserve = crate::memory::supply::wddm_local_cache_reserve(live.budget);
+            (live.left, reserve)
+        })
+    } else {
+        None
+    };
+    let live_excess = live_wddm.map_or(0, |(left, reserve)| reserve.saturating_sub(left));
+    let excess = ledger_excess.max(live_excess);
+    if excess > 0 {
+        return Some(seismic::HostTierHeadroom {
+            available: 0,
+            excess,
+        });
+    }
+    if estimate.bank_spare() == 0 && live_wddm.is_none() {
+        return None;
+    }
+    let rise = estimate.guarantee().max(estimate.peak_guarantee());
+    let reclaimable = estimate
+        .yielding_cache()
+        .saturating_add(estimate.releasable_spare());
+    let ledger_avail = limit
+        .saturating_sub(estimate.physical_resident())
+        .saturating_sub(rise)
+        .saturating_add(reclaimable);
+    let available = match live_wddm {
+        Some((left, reserve)) => {
+            let live_avail = left
+                .saturating_sub(reserve)
+                .saturating_sub(rise)
+                .saturating_add(reclaimable);
+            ledger_avail.min(live_avail)
+        }
+        None => ledger_avail,
+    };
+    Some(seismic::HostTierHeadroom {
+        available,
+        excess: 0,
+    })
+}
+
 /// Each of `targets` with its derived target, read from `ledgers` now: in
 /// each store, the room its estimate leaves the bank's cache
 /// (`Estimate::target`), shared by the store's holdings in `targets'`
@@ -551,15 +623,25 @@ pub fn derive_with_device_reserve<'t>(
             } else {
                 let hold_ceiling = estimate.bank_hold_ceiling();
                 let limit = estimate.cap().map_or(hold_ceiling, |cap| hold_ceiling.min(cap));
-                let grow_room = if estimate.is_unwired_unified_host() {
+                let mut hold_room = estimate.hold_room();
+                let mut grow_room = if estimate.is_unwired_unified_host() {
                     let planned = members.iter().map(|target| target.prefill_reserve).max().unwrap_or(0);
                     estimate.unwired_uma_grow_room(planned, 0)
                 } else {
                     estimate.grow_room()
                 }
                 .saturating_sub(device_growth_reserve);
-                let external_over = estimate.held_non_yielding().saturating_sub(limit);
-                (estimate.hold_room(), grow_room, external_over)
+                let mut external_over = estimate.held_non_yielding().saturating_sub(limit);
+                if let Some(device_room) = members.iter().find_map(|target| target.device_headroom) {
+                    let device_grow = total_above_floor.saturating_add(device_room.available);
+                    grow_room = grow_room.min(device_grow);
+                    if device_room.excess > 0 {
+                        let device_hold = total_above_floor.saturating_sub(device_room.excess);
+                        hold_room = hold_room.min(device_hold);
+                        external_over = external_over.max(device_room.excess);
+                    }
+                }
+                (hold_room, grow_room, external_over)
             };
             // A sub-block deficit (`0 < deficit < block`) sheds a whole block
             // only when the store's physical bank holdings actually exceed

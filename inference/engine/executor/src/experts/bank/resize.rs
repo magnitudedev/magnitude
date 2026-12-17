@@ -1129,6 +1129,19 @@ impl ExpertBank {
         }
         let mut targets = Vec::with_capacity(2);
         if !self.plan.resident {
+            let mut bank_est = ledgers.of(BankTier::Bank).estimate();
+            if !self.stores.any_releasing() && bank_est.bank_spare() > 0 {
+                let excess = bank_est.bank_reserve_excess();
+                if excess > 0 && self.return_free_blocks(BankTier::Bank, excess)? > 0 {
+                    changed = true;
+                    bank_est = ledgers.of(BankTier::Bank).estimate();
+                }
+            }
+            let bank_headroom = crate::experts::derived::bank_physical_headroom(
+                &bank_est,
+                self.stores.any_releasing(),
+                self.device.device_local_headroom(),
+            );
             let bank_block = self.plan.tier_block_bytes(BankTier::Bank);
             let floor = counts.floor();
             targets.push(crate::experts::derived::HoldingTarget {
@@ -1139,7 +1152,7 @@ impl ExpertBank {
                     .cache
                     .deficit(BankHolding::Experts, self.above_floor(BankTier::Bank, at)),
                 prefill_reserve: self.plan.prefill_idle_class_bytes,
-                device_headroom: None,
+                device_headroom: bank_headroom,
                 shape: crate::experts::derived::BankShape::new(
                     bank_block,
                     floor,
@@ -2125,6 +2138,60 @@ impl ExpertBank {
     /// [`ElasticBank::running_begun`](crate::domain::ElasticBank::running_begun).
     pub(super) fn take_running_begun(&self) -> Option<RunningBegun> {
         self.commitment().running.take()
+    }
+
+    /// Synchronously return up to `need` bytes of already-free whole/vacatable
+    /// blocks from `tier`'s records pools to the OS without evicting any
+    /// resident bank slots. Requires `steps_idle()` and no active resize or
+    /// async block release on `tier`.
+    pub(super) fn return_free_blocks(&self, tier: BankTier, need: u64) -> Result<u64, DomainError> {
+        if need == 0 || !self.watcher.shared().steps_idle() {
+            return Ok(0);
+        }
+        let (stores, reclaim_lock): (Arc<Stores>, Arc<Mutex<()>>) = match tier {
+            BankTier::Bank => {
+                if self.resizing() {
+                    return Ok(0);
+                }
+                (self.stores.clone(), self.commitment().reclaim_lock.clone())
+            }
+            BankTier::Host => {
+                if self.host_growing() || self.host_backing() {
+                    return Ok(0);
+                }
+                match self.host() {
+                    Some(host) => (host.stores.clone(), host.commitment.reclaim_lock.clone()),
+                    None => return Ok(0),
+                }
+            }
+        };
+        let _reclaim_lock = reclaim_lock.lock().expect("bank reclaim");
+        if stores.any_releasing() {
+            return Ok(0);
+        }
+        let mut returned = self.cache.changes().clone().back(|_| stores.return_empty_blocks());
+        if returned < need && (stores.has_free_block() || stores.has_owed()) {
+            let _traffic = self.watcher.shared().hold_traffic();
+            self.watcher
+                .shared()
+                .wait_traffic_quiet()
+                .map_err(DomainError::invariant)?;
+            let more = self
+                .cache
+                .changes()
+                .clone()
+                .back(|_| stores.return_freed_sync(need - returned))
+                .map_err(|error| {
+                    DomainError::invariant(format!(
+                        "the {tier:?} pool could not return free blocks: {error}"
+                    ))
+                })?;
+            returned = returned.saturating_add(more);
+        }
+        if returned > 0 && !stores.any_releasing() {
+            self.cache.reconcile_records_releasing(tier);
+        }
+        Ok(returned)
     }
 
     /// Synchronously reclaim at least `need` bytes of `tier`'s bank cache back

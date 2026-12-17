@@ -3096,11 +3096,20 @@ fn continuous_marginal_valuation_prevents_bank_budget_thrash_with_prefix_and_idl
         drop(prefix);
 
         // Now place a low-rebuild-cost `IdleClass` (`GraphSlots`, `2 * row`)
-        // inside `budget() - bank_budget()` beside the full 4-slot bank.
+        // inside `budget() - bank_budget()` beside the full 4-slot bank
+        // (admitted while budget had room, then pushed into the reserve band
+        // when DXGI tightens `budget` back to `total`).
         domain.with_family_mut(|f| f.release_group_retired = true);
+        let wide_total = total + prefix_bytes;
+        let alloc_before_idle = ledger.estimate().allocated();
+        ledger.read(
+            ledger.sampled(start + Duration::from_millis(350)),
+            Reading::device(wide_total, wide_total.saturating_sub(alloc_before_idle), NO_LAG)
+                .with_reserve_policy(crate::memory::supply::DiscreteCacheReservePolicy::WddmLocal),
+        );
         let idle_claim = ledger
             .change(|keeping| ledger.claim_at(&keeping.claims(), None, CommittedKind::GroupClass, prefix_bytes))
-            .expect("idle graph slots fit inside budget");
+            .expect("idle graph slots fit inside wide bank_budget");
         ledger
             .change(|_| idle_claim.entry().take(&idle_claim.entry().change(), prefix_bytes, seismic::memory::Wiring::Pageable))
             .expect("idle graph slots allocate");
@@ -4216,5 +4225,140 @@ fn observed_prefill_rate_prices_prefix_above_optimistic_resident_prior() {
             "{backend:?}: observed 10x slower prefill must raise prefix value ~10x \
              (prior={val_from_prior:.3e}, observed={val_from_observed:.3e})"
         );
+    }
+}
+
+/// Issue #413 Bug #2 end-to-end `ExecutorDomain::follow_cache_targets`
+/// regression: when WDDM `live_left` drops below `wddm_reserve` by >= 1 bank
+/// block while non-releasing `bank_spare` and an `AtFloor` (pinned) yielding
+/// `Prefix` sit in VRAM:
+/// 1. `follow_cache_targets()` MUST NOT skip reclamation or attempt doomed
+///    bank growth (`Followed::Grew`);
+/// 2. It MUST shrink the bank (`Followed::Shrank(BankStep::Begun(_))`) so
+///    `live_left` returns `>= wddm_reserve`;
+/// 3. Subsequent `follow_cache_targets()` calls MUST hold steady
+///    (`Followed::Holds`) with zero grow/shrink oscillation.
+#[test]
+fn issue_413_bug2_follow_cache_targets_shrinks_on_wddm_breach_and_never_oscillates() {
+    use crate::domain::fixtures::{misses_at, price_growth};
+    use crate::memory::ledger::{CacheKind, CommittedKind, LocalReclaimer, Reclaim, ReclaimOutcome, Value};
+
+    for backend in bank_backends() {
+        let (mut domain, mut bindings) = banked(backend, 6, 4);
+        let row = bank_row(&domain);
+        let ledger = domain.resources.ledgers().device().clone();
+        let start = Instant::now();
+        let total = 8 * (1u64 << 30);
+        let wddm_reserve = crate::memory::supply::wddm_local_cache_reserve(total);
+        let read_wddm_with_others = |at: Instant, others: u64| {
+            let alloc = ledger.estimate().allocated();
+            let free = total.saturating_sub(others).saturating_sub(alloc);
+            ledger.read(
+                ledger.sampled(at),
+                Reading::device(total, free, NO_LAG)
+                    .with_reserve_policy(crate::memory::supply::DiscreteCacheReservePolicy::WddmLocal),
+            );
+        };
+        read_wddm_with_others(start + Duration::from_millis(100), 0);
+        read_wddm_with_others(start + Duration::from_millis(200), 0);
+
+        price_growth(&mut domain, &mut bindings, misses_at(2, 10));
+        domain.served.borrow_mut().decode_steps = 500;
+
+        // Park a pinned (`AtFloor`) cold Prefix cache (`2 * row`) + committed
+        // baseline filling `bank_budget()`.
+        let pinned_prefix = LocalReclaimer::new(|_, _| Ok(ReclaimOutcome::AtFloor));
+        let prefix_bytes = row * 2;
+        let prefix = ledger
+            .cache(
+                CacheKind::Prefix,
+                prefix_bytes,
+                Reclaim::Backed(
+                    std::sync::Arc::downgrade(&pinned_prefix)
+                        as std::sync::Weak<dyn crate::memory::ledger::CacheReclaimer>,
+                ),
+            )
+            .expect("prefix fits");
+        prefix.value(Value::recompute(
+            0.000_001,
+            1,
+            std::num::NonZeroU64::new(prefix_bytes).unwrap(),
+        ));
+
+        let filler_bytes = ledger.estimate().bank_free();
+        let filler = ledger
+            .change(|keeping| ledger.claim_at(&keeping.claims(), None, CommittedKind::Load, filler_bytes))
+            .expect("filler fits bank_budget");
+        ledger
+            .change(|_| filler.entry().take(&filler.entry().change(), filler_bytes, seismic::memory::Wiring::Pageable))
+            .expect("filler allocates");
+
+        // Now tighten WDDM `live_left` to exactly `wddm_reserve - 2 * row`
+        // (simulating DXGI budget tightening / exogenous VRAM rise pushing
+        // `live_left < wddm_reserve` while pinned cold Prefix remains).
+        let breach_others = total
+            .saturating_sub(ledger.estimate().allocated())
+            .saturating_sub(wddm_reserve.saturating_sub(2 * row));
+        read_wddm_with_others(start + Duration::from_millis(300), breach_others);
+        domain.value_cache(None).unwrap();
+        let pre = ledger.estimate();
+        assert!(
+            pre.supply() < wddm_reserve as i64,
+            "{backend:?}: precondition live_left ({}) must be below wddm_reserve ({wddm_reserve})",
+            pre.supply()
+        );
+        assert!(
+            pre.bank_reserve_excess() >= row,
+            "{backend:?}: precondition bank_reserve_excess ({}) must be >= 1 block ({row})",
+            pre.bank_reserve_excess()
+        );
+
+        let step = domain
+            .follow_cache_targets(&mut bindings, wake(), wake())
+            .unwrap();
+        assert!(
+            matches!(step, Followed::Shrank(BankStep::Begun(_))),
+            "{backend:?}: WDDM reserve breach >= 1 block MUST shrink bank instead of holding or growing ({step:?})"
+        );
+        for _ in 0..16 {
+            if domain.advance_expert_bank(wake()).unwrap().is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        read_wddm_with_others(start + Duration::from_millis(400), breach_others);
+        let post = ledger.estimate();
+        assert_eq!(
+            post.bank_reserve_excess(),
+            0,
+            "{backend:?}: post-shrink bank_reserve_excess must drop to 0 (supply={}, wddm_reserve={wddm_reserve})",
+            post.supply()
+        );
+        assert!(
+            post.supply() >= crate::memory::supply::wddm_local_cache_reserve(post.budget()) as i64,
+            "{backend:?}: post-shrink live_left ({}) must be >= wddm_reserve ({})",
+            post.supply(),
+            crate::memory::supply::wddm_local_cache_reserve(post.budget())
+        );
+
+        // Repeated follow_cache_targets calls once `live_left >= wddm_reserve`
+        // and no unbacked prefix sits over `bank_budget` must hold steady
+        // (`Followed::Holds`) with zero grow/shrink oscillation.
+        drop(prefix);
+        read_wddm_with_others(start + Duration::from_millis(500), breach_others);
+        domain.value_cache(None).unwrap();
+        for _ in 0..3 {
+            let next = domain
+                .follow_cache_targets(&mut bindings, wake(), wake())
+                .unwrap();
+            assert_eq!(
+                next,
+                Followed::Holds,
+                "{backend:?}: post-shrink bank must hold steady with zero grow/shrink oscillation"
+            );
+        }
+
+        drop(filler);
     }
 }

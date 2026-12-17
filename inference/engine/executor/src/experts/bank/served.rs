@@ -754,6 +754,10 @@ impl ElasticBank for ServedBank {
         self.bank.pool_releasing(tier).is_some()
     }
 
+    fn return_free_blocks(&self, tier: BankTier, need: u64) -> Result<u64, DomainError> {
+        self.bank.return_free_blocks(tier, need)
+    }
+
     fn residency(&self) -> Result<ExpertResidency, DomainError> {
         let tables = self
             .tables

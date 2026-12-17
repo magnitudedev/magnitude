@@ -277,6 +277,13 @@ pub trait ElasticBank {
         false
     }
 
+    /// Synchronously return up to `need` bytes of already-free whole/vacatable
+    /// blocks from `tier`'s records pools to the OS without evicting any
+    /// resident bank slots. Returns the bytes physically returned.
+    fn return_free_blocks(&self, _tier: crate::planning::BankTier, _need: u64) -> Result<u64, super::DomainError> {
+        Ok(0)
+    }
+
     /// Where the load's routed experts are now ([`ExpertResidency`]), each
     /// holding with its last finished resize ([`Self::record_resize`]).
     fn residency(&self) -> Result<ExpertResidency, super::DomainError>;

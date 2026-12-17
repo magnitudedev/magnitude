@@ -216,14 +216,25 @@ impl State {
         // The one bound on an allocation: the bytes the budget leaves beside
         // what the process has allocated. A claim holding cache it took in
         // process allocates it only once its holder freed it.
-        let allocatable = self.estimate_at(at, 0).allocatable();
+        let estimate = self.estimate_at(at, 0);
+        let allocatable = estimate.allocatable();
         if bytes > allocatable {
             return Err(seismic::memory::Refused { required: bytes, available: allocatable });
         }
         match entry.holding {
             _ if lacks == 0 => {}
             Holding::Pool(_) => {
-                let free = self.free_for(at, entry.holding, lacks, 0);
+                let mut free = self.free_for(at, entry.holding, lacks, 0);
+                if let Some(limit) = self.elastic_records_pool_limit(entry.holding, &estimate) {
+                    let phys_room = limit.saturating_sub(estimate.physical_resident());
+                    if bytes > phys_room {
+                        return Err(seismic::memory::Refused {
+                            required: bytes,
+                            available: phys_room,
+                        });
+                    }
+                    free = free.min(limit.saturating_sub(estimate.held_now()));
+                }
                 if free < lacks {
                     return Err(seismic::memory::Refused {
                         required: bytes,
@@ -295,7 +306,17 @@ impl State {
             return Err(seismic::memory::Refused { required: bytes, available: allocatable });
         }
         if lacks > 0 {
-            let free = self.free_for(at, entry.holding, lacks, 0);
+            let mut free = self.free_for(at, entry.holding, lacks, 0);
+            if let Some(limit) = self.elastic_records_pool_limit(entry.holding, &est) {
+                let phys_room = limit.saturating_sub(est.physical_resident());
+                if bytes > phys_room {
+                    return Err(seismic::memory::Refused {
+                        required: bytes,
+                        available: phys_room,
+                    });
+                }
+                free = free.min(limit.saturating_sub(est.held_now()));
+            }
             let unclaimed = free.min(est.budget().saturating_sub(est.held_now().saturating_add(est.credited())));
             if lacks > unclaimed {
                 return Err(seismic::memory::Refused {
@@ -310,6 +331,26 @@ impl State {
         self.allocate(id, entry.allocated + bytes);
         self.wire(id, bytes, wiring);
         Ok(())
+    }
+
+    /// Physical and holding ceiling for an elastic `PoolClass::Records(_)`
+    /// block allocation once optional bank/table cache above mandatory
+    /// `BankFloor` is held: `min(bank_hold_ceiling(), cap())`. Prevents
+    /// multi-pool block slack (`bank_spare`) from allocating past the store's
+    /// discrete/UMA reserve band during `ExpertBank::grow` and immediately
+    /// triggering a `bank_reserve_excess()` rebound shrink oscillation.
+    fn elastic_records_pool_limit(&self, holding: Holding, estimate: &super::estimate::Estimate) -> Option<u64> {
+        if !matches!(holding, Holding::Pool(PoolClass::Records(_))) {
+            return None;
+        }
+        if self.cache_of[super::CacheKind::Bank.index()]
+            .saturating_add(self.cache_of[super::CacheKind::Table.index()])
+            == 0
+        {
+            return None;
+        }
+        let ceiling = estimate.bank_hold_ceiling();
+        Some(estimate.cap().map_or(ceiling, |cap| ceiling.min(cap)))
     }
 
     /// `bytes` entry `id`'s holder allocated more are wired, where
