@@ -452,6 +452,23 @@ pub fn start<M: MeasuredMachine>(
     magnitude_service_utils::owner::Owner,
 ) {
     let (status, receiver) = watch::channel(MeasurementStatus::stored(stored));
+    // Measuring saturates the CPU (kernel runs plus tuning compiles).
+    // That is the user's decision, not the program's: background
+    // measurement is opt-in via MAGNITUDE_MEASURE_MACHINE=1 and off by
+    // default, so browsing the catalog never grills the machine.
+    // Stored measurements still price the catalog; speeds simply stay
+    // unmeasured until the user opts in.
+    if std::env::var("MAGNITUDE_MEASURE_MACHINE").as_deref() != Ok("1") {
+        let owner = magnitude_service_utils::owner::spawn(
+            "the measurement job (disabled)",
+            async move {
+                let _ = (machine, device, settled, status);
+                let mut shutdown = shutdown;
+                let _ = shutdown.wait_for(|stopped| *stopped).await;
+            },
+        );
+        return (receiver, owner);
+    }
     let owner = magnitude_service_utils::owner::spawn(
         "the measurement job",
         run(machine, device, settled, shutdown, status),
