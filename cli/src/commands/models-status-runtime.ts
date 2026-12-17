@@ -110,7 +110,7 @@ const modelMutation = (
 export const cancelDownload = (modelInput: string, options: JsonOption = {}) => modelMutation(
   modelInput,
   (client, modelId) => client.models.cancelLocalModelSync({ modelId }),
-  (modelId) => `Cancelled work for ${modelId}.\n`,
+  (modelId) => `Cancelled work for ${modelId}\n`,
   options,
 )
 
@@ -124,7 +124,7 @@ export const renderRemoval = (
     case "hide": return `Hid ${modelId} from Magnitude. Its files are untouched.\nUnhide it: magnitude models unhide ${modelId}\n`
     default: return isRecommended
       ? `Removed ${modelId} from this computer.\nYou can download it again with \`magnitude models pull ${modelId}\`.\n`
-      : `Removed ${modelId}.\nMagnitude deleted only its own copy; files other apps manage are untouched.\n`
+      : `Removed ${modelId}\nMagnitude deleted only its own copy; files other apps manage are untouched.\n`
   }
 }
 
@@ -686,7 +686,7 @@ export const listModels = (options: JsonOption & { readonly all?: boolean; reado
 export const loadInstance = (modelInput: string, options: JsonOption = {}) => modelMutation(
   modelInput,
   (client, modelId) => client.models.load({ modelId }),
-  (modelId) => `Load requested for ${modelId}.\nCheck progress: magnitude models show ${modelId}\n`,
+  (modelId) => `Load requested for ${modelId}\nCheck progress: magnitude models show ${modelId}\n`,
   options,
 )
 
@@ -701,7 +701,7 @@ export const stopInstance = (modelInput?: string, options: JsonOption = {}) => m
       effect: withResolvedModelId(modelInput, (client, modelId) =>
         client.models.stopModel({ modelId }).pipe(Effect.map(({ stopped }) => ({ modelId, stopped }))),
       ),
-      render: ({ modelId, stopped }) => stopped ? `Stopped ${modelId}.\n` : `${modelId} wasn't running.\n`,
+      render: ({ modelId, stopped }) => stopped ? `Stopped ${modelId}\n` : `${modelId} wasn't running.\n`,
       json: asJson(options, jsonDocument(
         Schema.Struct({ modelId: ModelIdSchema, stopped: Schema.Boolean }),
         (result: { readonly modelId: ModelId; readonly stopped: boolean }) => result,

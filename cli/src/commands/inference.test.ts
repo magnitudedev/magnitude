@@ -560,7 +560,7 @@ describe("pull and model mutations", () => {
 
   it("prints the chosen version, drafter, and model ID", () => {
     expect(renderPull({ _tag: "HuggingFace", repository: TEST_REPOSITORY, versionRequested: false, added: added("Started") })).toBe([
-      `Downloading ${TEST_REPOSITORY}:Q4_K_P (the recommended version).`,
+      `Downloading ${TEST_REPOSITORY}:Q4_K_P (the recommended version)`,
       "Drafter: Magnitude DFlash for Qwen Test",
       `Model ID: ${ADDED_MODEL_ID}`,
       `Check progress: magnitude models show ${ADDED_MODEL_ID}`,
@@ -582,20 +582,20 @@ describe("pull and model mutations", () => {
     const modelId = makeCatalogModel().modelId
     expect(renderPull({ _tag: "Model", modelId, outcome: "AlreadyCurrent" })).toBe(`${modelId} is already installed and up to date.\n`)
     expect(renderPull({ _tag: "Model", modelId, outcome: "Installing" }))
-      .toBe(`Downloading ${modelId}.\nCheck progress: magnitude models show ${modelId}\n`)
+      .toBe(`Downloading ${modelId}\nCheck progress: magnitude models show ${modelId}\n`)
     expect(renderPull({ _tag: "Model", modelId, outcome: "Updating" }))
-      .toBe(`Updating ${modelId}.\nCheck progress: magnitude models show ${modelId}\n`)
+      .toBe(`Updating ${modelId}\nCheck progress: magnitude models show ${modelId}\n`)
     expect(renderPull({ _tag: "Model", modelId: ADDED_MODEL_ID, outcome: "Installing" }))
-      .toBe(`Downloading ${ADDED_MODEL_ID}.\nCheck progress: magnitude models show ${ADDED_MODEL_ID}\n`)
+      .toBe(`Downloading ${ADDED_MODEL_ID}\nCheck progress: magnitude models show ${ADDED_MODEL_ID}\n`)
     expect(renderPull({ _tag: "Model", modelId: ADDED_MODEL_ID, outcome: "DownloadingDrafter" }))
-      .toContain(`Downloading the drafter for ${ADDED_MODEL_ID}.`)
+      .toBe(`Downloading the drafter for ${ADDED_MODEL_ID}\nCheck progress: magnitude models show ${ADDED_MODEL_ID}\n`)
     expect(renderPull({ _tag: "Model", modelId: ADDED_MODEL_ID, outcome: "AlreadyCurrent" }))
       .toBe(`${ADDED_MODEL_ID} is already installed and up to date.\n`)
   })
 
   it("renders drafter and removal acknowledgements", () => {
     const modelId = LocalFormModelIdSchema.make("local:my-finetune-q4_k_m:bbbbbbbbbbbb")
-    expect(renderSetDrafter({ modelId, drafter: Option.none(), drafterDownloadStarted: false })).toBe(`Turned off the drafter for ${modelId}.\n`)
+    expect(renderSetDrafter({ modelId, drafter: Option.none(), drafterDownloadStarted: false })).toBe(`Turned off the drafter for ${modelId}\n`)
     expect(renderSetDrafter({ modelId, drafter: Option.none(), drafterDownloadStarted: false }, "Auto"))
       .toBe(`No drafter is known to work with ${modelId}, so it runs without one.\n`)
     expect(renderRemoval(modelId, Option.some("hide")))
@@ -603,11 +603,11 @@ describe("pull and model mutations", () => {
     expect(renderRemoval(FOUND_MODEL_ID, Option.some("hide")))
       .toContain(`Hid ${FOUND_MODEL_ID} from Magnitude. Its files are untouched.`)
     expect(renderRemoval(ADDED_MODEL_ID, Option.some("delete")))
-      .toContain("Magnitude deleted only its own copy")
+      .toBe(`Removed ${ADDED_MODEL_ID}\nMagnitude deleted only its own copy; files other apps manage are untouched.\n`)
     expect(renderSetDrafter({ modelId, drafter: Option.some(makeDrafterCandidate()), drafterDownloadStarted: true }))
       .toContain(`Downloading the drafter.\nCheck progress: magnitude models show ${modelId}`)
     const onDisk = renderSetDrafter({ modelId, drafter: Option.some(makeDrafterCandidate({ onThisComputer: false })), drafterDownloadStarted: false })
-    expect(onDisk).toBe(`Drafter for ${modelId}: ${makeDrafterCandidate().name}.\n`)
+    expect(onDisk).toBe(`Drafter for ${modelId}: ${makeDrafterCandidate().name}\n`)
     expect(onDisk).not.toContain("Downloading")
   })
 
@@ -807,6 +807,19 @@ describe("pull and model mutations", () => {
       modelId: FOUND_MODEL_ID,
       drafter: { _tag: "Reference", reference: catalog.reference },
     })
+  })
+
+  it("reports a missing drafter reference without a trailing period", async () => {
+    const { client, models } = fakeClient({
+      listDrafterCandidates: () => Effect.succeed({ candidates: [], entered: Option.none() }),
+      setModelDrafter: () => Effect.succeed({ drafter: Option.none() }),
+    })
+    const result = await run(setDrafter(client, FOUND_MODEL_ID, drafterArgument("z-lab/Missing-DFlash/d.gguf")))
+    expect(result).toMatchObject({
+      _tag: "Left",
+      left: { message: "Magnitude couldn't find a drafter at z-lab/Missing-DFlash/d.gguf" },
+    })
+    expect(models.setModelDrafter).not.toHaveBeenCalled()
   })
 
   it("sets a built-in drafter without a lookup", async () => {
@@ -1379,7 +1392,7 @@ describe("drafter updates", () => {
     expect(models.syncLocalModel).toHaveBeenCalledWith({ modelId: FOUND_MODEL_ID, context: Option.none() })
     expect(result).toMatchObject({ _tag: "Right", right: { _tag: "Model", modelId: FOUND_MODEL_ID, outcome: "Updating" } })
     expect(renderPull({ _tag: "Model", modelId: FOUND_MODEL_ID, outcome: "Updating" }))
-      .toBe(`Updating ${FOUND_MODEL_ID}.\nCheck progress: magnitude models show ${FOUND_MODEL_ID}\n`)
+      .toBe(`Updating ${FOUND_MODEL_ID}\nCheck progress: magnitude models show ${FOUND_MODEL_ID}\n`)
     expect(renderPull({ _tag: "Model", modelId: FOUND_MODEL_ID, outcome: "AlreadyCurrent" }))
       .toBe(`${FOUND_MODEL_ID} is already installed and up to date.\n`)
     expect(encode(pullJson, { _tag: "Model", modelId: FOUND_MODEL_ID, outcome: "AlreadyCurrent" }))

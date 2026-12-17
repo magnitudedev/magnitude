@@ -126,12 +126,12 @@ describe("model mutations accept hf: and local: IDs", () => {
   it.each(MODEL_IDS)("models cancel with a %s ID", async (_, modelId) => {
     const { text, json, models } = await runBoth({ cancelLocalModelSync: succeed() }, (options) => cancelDownload(modelId, options))
     expect(models.cancelLocalModelSync).toHaveBeenCalledWith({ modelId })
-    expect(text).toBe(`Cancelled work for ${modelId}.\n`)
+    expect(text).toBe(`Cancelled work for ${modelId}\n`)
     expect(json).toEqual({ modelId })
   })
 
   it.each([
-    ["hf:owner/repo/selector", makeAddedModel(), `Removed ${ADDED_MODEL_ID}.\nMagnitude deleted only its own copy; files other apps manage are untouched.\n`],
+    ["hf:owner/repo/selector", makeAddedModel(), `Removed ${ADDED_MODEL_ID}\nMagnitude deleted only its own copy; files other apps manage are untouched.\n`],
     ["local:<label>:<hash>", makeFolderModel(), `Hid ${FOLDER_MODEL_ID} from Magnitude. Its files are untouched.\nUnhide it: magnitude models unhide ${FOLDER_MODEL_ID}\n`],
   ] as const)("models rm with a %s ID", async (_, model, expected) => {
     const { text, json, models } = await runBoth({
@@ -146,7 +146,7 @@ describe("model mutations accept hf: and local: IDs", () => {
   it.each(MODEL_IDS)("models load with a %s ID", async (_, modelId) => {
     const { text, json, models } = await runBoth({ load: succeed() }, (options) => loadInstance(modelId, options))
     expect(models.load).toHaveBeenCalledWith({ modelId })
-    expect(text).toBe(`Load requested for ${modelId}.\nCheck progress: magnitude models show ${modelId}\n`)
+    expect(text).toBe(`Load requested for ${modelId}\nCheck progress: magnitude models show ${modelId}\n`)
     expect(json).toEqual({ modelId })
   })
 
@@ -166,7 +166,7 @@ describe("model mutations accept hf: and local: IDs", () => {
     const { text, json, models } = await runBoth({ stopModel: succeed({ stopped: true }), stop: succeed() }, (options) => stopInstance(` ${modelId} `, options))
     expect(models.stopModel).toHaveBeenCalledWith({ modelId })
     expect(models.stop).not.toHaveBeenCalled()
-    expect(text).toBe(`Stopped ${modelId}.\n`)
+    expect(text).toBe(`Stopped ${modelId}\n`)
     expect(json).toEqual({ modelId, stopped: true })
   })
 
@@ -246,7 +246,7 @@ describe("model mutations accept hf: and local: IDs", () => {
       setModelDrafter: succeed({ drafter: Option.none(), drafterDownloadStarted: false }),
     }, (options) => setModelDrafter(modelId, "none", options))
     expect(models.setModelDrafter).toHaveBeenCalledWith({ modelId, drafter: { _tag: "None" } })
-    expect(text).toBe(`Turned off the drafter for ${modelId}.\n`)
+    expect(text).toBe(`Turned off the drafter for ${modelId}\n`)
     expect(json).toEqual({ modelId, drafterDownloadStarted: false })
   })
 
@@ -257,7 +257,7 @@ describe("model mutations accept hf: and local: IDs", () => {
     }, (options) => setModelDrafter(modelId, "auto", options))
     expect(models.setModelDrafter).toHaveBeenCalledWith({ modelId, drafter: { _tag: "Auto" } })
     expect(text).toBe([
-      `Drafter for ${modelId}: ${drafter.name}.`,
+      `Drafter for ${modelId}: ${drafter.name}`,
       "Downloading the drafter.",
       `Check progress: magnitude models show ${modelId}`,
       "",

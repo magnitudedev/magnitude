@@ -584,7 +584,7 @@ const lookUpDrafter = (
     ?? candidates.find(({ category }) => category === "Other")
     ?? candidates.find((candidate) => drafterReferenceMatches(reference, candidate.reference))
   if (found === undefined) {
-    return Effect.fail(new ModelCommandError({ message: `Magnitude couldn't find a drafter at ${reference}.` }))
+    return Effect.fail(new ModelCommandError({ message: `Magnitude couldn't find a drafter at ${reference}` }))
   }
   if (found.verdict._tag === "Rejected") {
     return Effect.fail(new ModelCommandError({
@@ -625,9 +625,9 @@ export type PullResult = typeof PullResultSchema.Type
 
 const syncStarted = (modelId: string, outcome: Exclude<LocalModelSyncOutcome, "AlreadyCurrent">): string => {
   const started = {
-    Installing: `Downloading ${modelId}.`,
-    Updating: `Updating ${modelId}.`,
-    DownloadingDrafter: `Downloading the drafter for ${modelId}.`,
+    Installing: `Downloading ${modelId}`,
+    Updating: `Updating ${modelId}`,
+    DownloadingDrafter: `Downloading the drafter for ${modelId}`,
   }[outcome]
   return `${started}\nCheck progress: magnitude models show ${modelId}\n`
 }
@@ -639,7 +639,7 @@ export const renderPull = (result: PullResult): string => {
   if (result._tag === "Part") {
     const name = modelPartName(result.part).toLowerCase()
     return result.started
-      ? `Downloading only the ${name} for ${result.modelId}.\nCheck progress: magnitude models show ${result.modelId}\n`
+      ? `Downloading only the ${name} for ${result.modelId}\nCheck progress: magnitude models show ${result.modelId}\n`
       : `${result.modelId} already has its ${name}. Nothing to download.\n`
   }
   const { added } = result
@@ -648,7 +648,7 @@ export const renderPull = (result: PullResult): string => {
   const drafter = `Drafter: ${Option.match(added.drafter, { onNone: () => "none", onSome: ({ name }) => name })}`
   const progress = `Check progress: magnitude models show ${added.modelId}`
   if (added.outcome === "Started") return ensureTrailingNewline([
-    `Downloading ${name}${choice}.`,
+    `Downloading ${name}${choice}`,
     drafter,
     `Model ID: ${added.modelId}`,
     progress,
