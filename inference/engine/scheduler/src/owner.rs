@@ -1412,6 +1412,38 @@ fn trace_flights_enabled() -> bool {
     *ENABLED.get_or_init(|| std::env::var_os("MAGNITUDE_TRACE_FLIGHTS").is_some())
 }
 
+/// Prefix cache pinning state shared with the domain's synchronous
+/// `PrefixReclaimer` without borrowing `Service`.
+#[derive(Default)]
+struct PinnedPrefixes {
+    /// Prefix entry IDs held by live resident requests (soft preference:
+    /// evicted last under genuine capacity deficits).
+    held: BTreeSet<u64>,
+    /// Prefix entry ID whose `Rc<ResumeState>` is actively pinned on the stack
+    /// during `open_state_at` (hard exclusion: evicting it while the stack `Rc`
+    /// lives frees zero bytes and would orphan or prematurely destroy the hit).
+    opening: Option<u64>,
+}
+
+/// RAII guard clearing [`PinnedPrefixes::opening`] when `open_state_at` exits.
+struct OpeningPrefixGuard {
+    pinned: std::rc::Rc<std::cell::RefCell<PinnedPrefixes>>,
+}
+
+impl Drop for OpeningPrefixGuard {
+    fn drop(&mut self) {
+        self.pinned.borrow_mut().opening = None;
+    }
+}
+
+/// Prefix metadata captured atomically from a [`PrefixHit`] before calling
+/// `open_state_at`, eliminating any post-open re-lookup into `prefix_cache`.
+struct OpenedPrefix {
+    id: u64,
+    position: usize,
+    method: magnitude_generation::MethodCheckpoint,
+}
+
 /// Everything the owner holds except its pipeline.
 struct Service<F: ProgramFamily> {
     scheduler: Scheduler,
@@ -1420,10 +1452,10 @@ struct Service<F: ProgramFamily> {
     epoch: AvailabilityEpoch,
     now: u64,
     prefix_cache: std::rc::Rc<std::cell::RefCell<PrefixCache<std::rc::Rc<ResumeState>>>>,
-    /// Snapshot of prefix entry IDs currently held by live resident requests,
-    /// read by the domain's synchronous `PrefixReclaimer` without borrowing
-    /// `Service`.
-    pinned_prefixes: std::rc::Rc<std::cell::RefCell<BTreeSet<u64>>>,
+    /// Snapshot of prefix entry IDs currently held by live resident requests
+    /// (plus any prefix actively being opened in `open_state_at`), read by the
+    /// domain's synchronous `PrefixReclaimer` without borrowing `Service`.
+    pinned_prefixes: std::rc::Rc<std::cell::RefCell<PinnedPrefixes>>,
     /// What the owner holds of memory between flights ([`between_flights`]).
     memory: BetweenFlights,
     /// The model unloaded for memory since the run last asked
@@ -1697,7 +1729,7 @@ impl<F: ProgramFamily> Owner<F> {
         // The OS's pressure events wake the owner, whose run reads memory.
         domain.watch_pressure(wakes.pressure());
         let prefix_cache = std::rc::Rc::new(std::cell::RefCell::new(PrefixCache::new(capacity)));
-        let pinned_prefixes = std::rc::Rc::new(std::cell::RefCell::new(BTreeSet::new()));
+        let pinned_prefixes = std::rc::Rc::new(std::cell::RefCell::new(PinnedPrefixes::default()));
         {
             let cache = std::rc::Rc::downgrade(&prefix_cache);
             let pinned = std::rc::Rc::downgrade(&pinned_prefixes);
@@ -1705,8 +1737,10 @@ impl<F: ProgramFamily> Owner<F> {
                 let (Some(cache), Some(pinned)) = (cache.upgrade(), pinned.upgrade()) else {
                     return false;
                 };
-                let held = pinned.borrow();
-                let evicted = cache.borrow_mut().evict_one(&held);
+                let pinned = pinned.borrow();
+                let evicted = cache
+                    .borrow_mut()
+                    .evict_one_excluding(&pinned.held, pinned.opening);
                 evicted
             }));
             let cache = std::rc::Rc::downgrade(&prefix_cache);
@@ -2211,7 +2245,7 @@ impl<F: ProgramFamily> Service<F> {
     }
 
     fn sync_pinned_prefixes(&self, members: Option<&BTreeMap<RequestId, Member>>) {
-        *self.pinned_prefixes.borrow_mut() = self.held_entries(members);
+        self.pinned_prefixes.borrow_mut().held = self.held_entries(members);
     }
 
     /// Whether `peer` is a live, prefix-compatible producer still computing
@@ -3552,35 +3586,39 @@ impl<F: ProgramFamily> Service<F> {
                 let Some(unchained) = this.domain.unchained(bindings) else {
                     return Ok(Ok(None));
                 };
-                let hit = match prefix {
+                let matched = match prefix {
                     true => this
                         .prefix_cache
                         .borrow_mut()
                         .lookup(PrefixPath::of(&generation), generation.resume_bound())
-                        .map_err(invariant("prefix cache"))?,
+                        .map_err(invariant("prefix cache"))?
+                        .map(|hit| {
+                            (
+                                OpenedPrefix {
+                                    id: hit.id(),
+                                    position: hit.position(),
+                                    method: hit.method().clone(),
+                                },
+                                std::rc::Rc::clone(hit.state()),
+                            )
+                        }),
                     false => None,
                 };
-                let from_state = match hit {
-                    Some(hit) => Some((
-                        std::rc::Rc::clone(
-                            this.prefix_cache
-                                .borrow()
-                                .entry(hit)
-                                .map_err(invariant("prefix cache"))?
-                                .state(),
-                        ),
-                        hit.position(),
-                    )),
-                    None => None,
-                };
                 this.sync_pinned_prefixes(None);
-                if let Some(hit) = hit {
-                    this.pinned_prefixes.borrow_mut().insert(hit.id());
-                }
-                let from = from_state
+                let _opening_guard = matched.as_ref().map(|(opened, _)| {
+                    let mut pinned = this.pinned_prefixes.borrow_mut();
+                    pinned.held.insert(opened.id);
+                    pinned.opening = Some(opened.id);
+                    OpeningPrefixGuard {
+                        pinned: std::rc::Rc::clone(&this.pinned_prefixes),
+                    }
+                });
+                let from = matched
                     .as_ref()
-                    .map(|(state, pos)| (state.as_ref(), *pos));
-                Ok(this.domain.open_state_at(unchained, id, from, rows).map(|encodes| Some((hit, encodes))))
+                    .map(|(opened, state)| (state.as_ref(), opened.position));
+                let opened = this.domain.open_state_at(unchained, id, from, rows);
+                let opened_prefix = matched.map(|(opened, _)| opened);
+                Ok(opened.map(|encodes| Some((opened_prefix, encodes))))
             };
         let first = open(self, bindings).map_err(fatal)?;
         // Protect the idle drafter only when this request actually uses
@@ -3628,7 +3666,7 @@ impl<F: ProgramFamily> Service<F> {
                 )
                 .map_err(fatal)?;
         }
-        let (hit, encodes) = match relieved.current {
+        let (opened_prefix, encodes) = match relieved.current {
             Ok(Some(opened)) => opened,
             Ok(None) => return Ok(Residency::Waiting(generation, Wait { at: self.epoch, on: WaitsOn::Chain })),
             // New work waits for memory a change of ours will free.
@@ -3644,12 +3682,8 @@ impl<F: ProgramFamily> Service<F> {
                 return Ok(Residency::Failed(generation));
             }
         };
-        let resumed = match hit {
-            Some(hit) => self
-                .prefix_cache
-                .borrow()
-                .entry(hit)
-                .and_then(|cached| generation.resume_at(Some((hit.position(), cached.method())))),
+        let resumed = match &opened_prefix {
+            Some(prefix) => generation.resume_at(Some((prefix.position, &prefix.method))),
             None => generation.resume_at(None),
         };
         if let Err(error) = resumed {
@@ -3671,7 +3705,7 @@ impl<F: ProgramFamily> Service<F> {
             return Err(fatal(invariant("stored table prefetch")(error)));
         }
         if let Some(prefix) = &mut record.prefix {
-            prefix.source = hit.map(|hit| hit.id());
+            prefix.source = opened_prefix.map(|prefix| prefix.id);
         }
         // Its host answers it admitted only now: one refused before this
         // never was.
@@ -4036,11 +4070,14 @@ impl<F: ProgramFamily> Service<F> {
             let held = self.held_entries(Some(&round.members));
             while matches!(current, Err(DomainError::StateCeiling { .. })) {
                 let released = self.prefix_cache.borrow_mut().release_unspared(&held);
-                assert!(
-                    released,
-                    "invariant violated: StateCeiling returned with no unspared prefix entry left to release"
-                );
                 current = self.fits(bindings, round, &group_);
+                if !released {
+                    assert!(
+                        !matches!(current, Err(DomainError::StateCeiling { .. })),
+                        "invariant violated: StateCeiling returned with no unspared prefix entry left to release"
+                    );
+                    break;
+                }
             }
         }
         // Optional drafter binding/work relieves cache only — never preempt
@@ -4135,7 +4172,7 @@ impl<F: ProgramFamily> Service<F> {
         group_: &OperationGroup,
     ) -> Result<(), DomainError> {
         let held = self.held_entries(Some(&round.members));
-        *self.pinned_prefixes.borrow_mut() = held.clone();
+        self.pinned_prefixes.borrow_mut().held = held.clone();
         let ceiling = {
             let cache = self.prefix_cache.borrow();
             cache
@@ -6413,10 +6450,12 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
         assert!(served.snapshot(id).is_none(), "the stopped request is retired");
         assert!(retirement.poll(Waker::noop()).is_ready());
         let sharing = prompt();
-        let hit = served.service.prefix_cache.borrow_mut().lookup(PrefixPath::of(&sharing), PROMPT).unwrap().expect("its prompt work is cached");
+        let mut cache = served.service.prefix_cache.borrow_mut();
+        let hit = cache.lookup(PrefixPath::of(&sharing), PROMPT).unwrap().expect("its prompt work is cached");
         assert_eq!(hit.position(), reached, "cached where it reached");
-        let cached = served.service.prefix_cache.borrow().entry(hit).unwrap().state().position();
+        let cached = hit.state().position();
         assert_eq!(cached, hit.position(), "the cached state holds exactly the prefix it is cached as");
+        drop(cache);
         drop(owner);
         std::fs::remove_dir_all(&directory).expect("the fixture's directory is removed");
     }
@@ -8331,6 +8370,214 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
             service.prefix_cache.borrow().len(),
             ledger.estimate().cache_of(CacheKind::Prefix),
         );
+        drop(filler);
+    }
+
+    /// Regression test: when opening a request that hits the sole cached prefix
+    /// entry under a discrete VRAM pressure reserve (`admission_reserve_ceiling() < budget()`),
+    /// `open_state_at` triggers synchronous `CacheKind::Prefix` reclaim while
+    /// `from_state: Rc<ResumeState>` is pinned on the stack.
+    ///
+    /// Previously:
+    /// 1. `PrefixCache::evict_one(&held)` fell back to evicting the matched
+    ///    prefix hit itself even though `from_state` kept the `Rc` alive (0 bytes
+    ///    freed),
+    /// 2. `open_state_at` succeeded (`need_reclaim == 0`), and
+    /// 3. `make_resident` failed on a TOCTOU re-lookup `prefix_cache.entry(hit)`
+    ///    with `internal engine failure: residency: prefix hit is no longer cached`.
+    #[test]
+    fn make_resident_survives_synchronous_prefix_reclaim_during_open_state_at() {
+        use magnitude_executor::memory::ledger::CacheKind;
+        use std::time::{Duration, Instant};
+
+        let mut definition = fixtures::tiny_definition();
+        definition.decoder.context_limit = 4096;
+        let vocabulary = definition.decoder.vocabulary as usize;
+        let backend = fixtures::bank_backends()
+            .into_iter()
+            .find(|backend| format!("{backend:?}") == "Cpu")
+            .expect("CPU backend available");
+        let (domain, bindings) = fixtures::fixture_with_state_block_granules(
+            definition,
+            fixtures::limits(512, 1, false),
+            magnitude_executor::platform::DeviceRequest::Backend(backend),
+            1,
+        );
+        let limits = ServiceLimits {
+            prefill: PrefillAllowance::Explicit(512),
+            decode_tokens: 16,
+            decode_share: 0.5,
+            locality_seconds: 1.0,
+            conversations: std::num::NonZeroUsize::MIN,
+        };
+        let capacity = PrefixCacheCapacity {
+            max_entries: 4,
+            workload_state_bytes: u64::MAX,
+        };
+        let owner = Owner::with_prefix_cache_capacity(domain, bindings, limits, capacity, Arc::new(NoWakes)).unwrap();
+        let Owner { mut service, pipeline: Pipeline::Idle(mut bindings) } = owner else {
+            panic!("idle owner");
+        };
+
+        let make_gen_with = |tokens: Vec<TokenId>| {
+            let len = tokens.len();
+            let options = Options {
+                max_tokens: 16,
+                output_capacity: 4,
+                context_limit: 4096,
+                vocabulary,
+                stop_tokens: BTreeSet::new(),
+                suppressed_tokens: BTreeSet::new(),
+                sampling: Sampling::Greedy,
+                shaping: Shaping { temperature: 0.0, ..Default::default() },
+                seed: 0,
+                forced_quantum: 0,
+                method: MethodChoice::Plain,
+                end_of_generation: EndOfGeneration::Stop,
+                reasoning_budget: None,
+            };
+            Generation::new(tokens, InputLayout::new(len, vec![]).unwrap(), options, None).unwrap()
+        };
+
+        // 1. Retain one 512-token prefix checkpoint as the sole entry in `prefix_cache`
+        //    (spanning multiple KV slabs so an interior fork at 256 still leaves
+        //    tail slabs registered under `CacheKind::Prefix` when `open_state_at`
+        //    enters `back_reservation`).
+        let seed_req = RequestId::admitted();
+        service
+            .domain
+            .install_input(seed_req, PreparedModelInput::continuation_only())
+            .unwrap();
+        let unchained = service.domain.unchained(&mut bindings).expect("unchained");
+        service.domain.open_state(unchained, seed_req, None, 512).unwrap();
+        bindings = advance_to_reservation(&mut service.domain, bindings, seed_req, 512);
+        let seed_resume = service.domain.resume_state(seed_req).expect("seed resume");
+        service.domain.close(seed_req).unwrap();
+        let mut seed_tokens: Vec<TokenId> = (0..256)
+            .map(|i| TokenId(((i * 7 + 3) % vocabulary) as u32))
+            .collect();
+        let shared_tokens = seed_tokens.clone();
+        seed_tokens.extend((0..256).map(|i| TokenId(((i * 11 + 5) % vocabulary) as u32)));
+        let seed_gen = make_gen_with(seed_tokens);
+        service
+            .prefix_cache
+            .borrow_mut()
+            .retain(
+                PrefixPath::of(&seed_gen),
+                512,
+                CachePoint::Terminal,
+                std::rc::Rc::new(seed_resume),
+                MethodCheckpoint::Plain,
+            )
+            .expect("retain prefix");
+        service.domain.settle_state();
+
+        // 2. Open the discrete VRAM pressure reserve band (`bank_hold_ceiling() < budget()`).
+        //    Take committed filler up to `bank_hold_ceiling()` (without crossing it, so
+        //    `CacheKind::Prefix` stays registered), then drop `total` slightly on the
+        //    next device reading (modeling external VRAM / reserve tightening) so
+        //    `allocated` sits cleanly inside `(bank_hold_ceiling(), budget())`.
+        //    When Turn 3 opens, `open_state_at`'s `device().reserve(...)` sees
+        //    `need_reclaim == 0` and `need_reserve > 0` and invokes synchronous
+        //    `CacheKind::Prefix` reclaim while `from_state` is pinned on the stack.
+        let ledger = fixtures::device_ledger(&service.domain);
+        assert!(
+            ledger.estimate().cache_of(CacheKind::Prefix) > 0,
+            "precondition: retained prefix must register CacheKind::Prefix"
+        );
+        let total = 8 * (1u64 << 30);
+        let start = Instant::now();
+        fixtures::read_device_with_pressure_reserve(&service.domain, total, start + Duration::from_millis(100));
+        fixtures::read_device_with_pressure_reserve(&service.domain, total, start + Duration::from_millis(200));
+        let est_before = ledger.estimate();
+        assert!(
+            est_before.bank_hold_ceiling() < est_before.budget(),
+            "precondition: discrete pressure reserve must open bank_hold_ceiling < budget"
+        );
+        let filler_bytes = est_before
+            .bank_hold_ceiling()
+            .saturating_sub(est_before.allocated())
+            .saturating_sub(64 * (1u64 << 20));
+        assert!(filler_bytes > 0, "precondition: filler needed to approach bank_hold_ceiling");
+        let filler = fixtures::take_committed_pageable(&service.domain, filler_bytes);
+        let reserve_band = est_before.budget() - est_before.bank_hold_ceiling();
+        let tighter_total = total.saturating_sub(reserve_band / 2 + 64 * (1u64 << 20));
+        fixtures::read_device_with_pressure_reserve(
+            &service.domain,
+            tighter_total,
+            start + Duration::from_millis(300),
+        );
+
+        let est_ready = ledger.estimate();
+        assert!(
+            est_ready.allocated() > est_ready.bank_hold_ceiling()
+                && est_ready.allocated() < est_ready.budget(),
+            "precondition: allocated ({}) must sit in (bank_hold_ceiling={}, budget={})",
+            est_ready.allocated(),
+            est_ready.bank_hold_ceiling(),
+            est_ready.budget(),
+        );
+        assert!(
+            est_ready.cache_of(CacheKind::Prefix) > 0,
+            "precondition: prefix cache still holds backed slabs before Turn 3 open"
+        );
+
+        // 3. Admit a follow-up request sharing the 256-token prefix whose opening
+        //    reservation (`rows = 3071`, past the 1-launch `request_slot`) needs
+        //    fresh committed room and new state slabs, triggering synchronous
+        //    `CacheKind::Prefix` reclaim inside `open_state_at`.
+        let mut turn_tokens = shared_tokens;
+        turn_tokens.extend((0..2816).map(|i| TokenId(((i * 5 + 1) % vocabulary) as u32)));
+        let turn_gen = make_gen_with(turn_tokens);
+        let (turn_id, _rx) = service
+            .admit(
+                turn_gen,
+                PreparedModelInput::continuation_only(),
+                PrefixRetention::Retain {
+                    cache_points: Vec::new(),
+                    user_branch: None,
+                    partition: None,
+                },
+                1,
+                0,
+                None,
+            )
+            .expect("admit follow-up turn");
+        let request = service.requests.remove(&turn_id).expect("request admitted");
+        let mut record = request.record;
+        let State::Between(generation, Stage::NonResident(_)) = request.state else {
+            panic!("expected NonResident turn");
+        };
+
+        let residency = match service.make_resident(turn_id, &mut record, generation, &mut bindings) {
+            Ok(residency) => residency,
+            Err((_, err)) => panic!("make_resident failed fatally: {err:?}"),
+        };
+        match residency {
+            Residency::Resident(generation, _) => {
+                assert_eq!(
+                    generation.resident_position(),
+                    256,
+                    "follow-up turn must resume from the matched 256-token prefix"
+                );
+                assert_eq!(
+                    service.prefix_cache.borrow().len(),
+                    1,
+                    "matched prefix hit whose Rc is pinned on the stack during open_state_at must not be evicted for 0 bytes freed"
+                );
+            }
+            Residency::Failed(_) => {
+                panic!(
+                    "make_resident failed instead of resuming matched prefix: {:?}",
+                    record.error
+                );
+            }
+            Residency::Waiting(_, wait) => {
+                panic!("make_resident unexpectedly waited: {wait:?}");
+            }
+        }
+
+        let _ = service.domain.release_state(&[turn_id]);
         drop(filler);
     }
 

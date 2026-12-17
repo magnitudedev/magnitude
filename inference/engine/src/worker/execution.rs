@@ -708,40 +708,69 @@ fn admit_sharded_prefix(
     };
 
     let (seq, source, resumed_pos) = if retain {
-        let hit = prefix_cache.lookup(path, generation.resume_bound())?;
-        if let Some(hit) = hit {
+        let first = prefix_cache.lookup(path, generation.resume_bound())?.map(|hit| {
             let hit_id = hit.id();
             let hit_pos = hit.position();
-            let method_ckpt = prefix_cache.entry(hit)?.method().clone();
-            let seq = loop {
-                let entry = prefix_cache.entry(hit)?;
-                let res = if hit_pos == entry.state().position() {
-                    Ok(entry.state().fork())
-                } else {
-                    entry.state().fork_at(hit_pos)
+            let method_ckpt = hit.method().clone();
+            let res = if hit_pos == hit.state().position() {
+                Ok(hit.state().fork())
+            } else {
+                hit.state().fork_at(hit_pos)
+            };
+            (hit_id, hit_pos, method_ckpt, res)
+        });
+        match first {
+            Some((hit_id, hit_pos, method_ckpt, Ok(seq))) => {
+                if let Err(err) = generation.resume_at(Some((hit_pos, &method_ckpt))) {
+                    drop(seq);
+                    return Err(err);
+                }
+                (seq, Some(hit_id), hit_pos)
+            }
+            Some((mut active_id, _, _, Err(mut err))) => loop {
+                if !is_sharded_state_pressure_error(&err) {
+                    return Err(err);
+                }
+                let held_set = held(prefix_cache);
+                if !prefix_cache.evict_one_excluding(&held_set, Some(active_id)) {
+                    if prefix_cache.evict_one(&held_set) {
+                        generation.resume_at(None)?;
+                        break (create_fresh_with_eviction(prefix_cache)?, None, 0);
+                    }
+                    return Err(err);
+                }
+                let Some((id, pos, method_ckpt, res)) =
+                    prefix_cache.peek(path, generation.resume_bound()).map(|(entry, pos)| {
+                        let method_ckpt = entry.method().clone();
+                        let res = if pos == entry.state().position() {
+                            Ok(entry.state().fork())
+                        } else {
+                            entry.state().fork_at(pos)
+                        };
+                        (entry.id(), pos, method_ckpt, res)
+                    })
+                else {
+                    generation.resume_at(None)?;
+                    break (create_fresh_with_eviction(prefix_cache)?, None, 0);
                 };
                 match res {
-                    Ok(seq) => break seq,
-                    Err(err) => {
-                        if is_sharded_state_pressure_error(&err) {
-                            let mut held_set = held(prefix_cache);
-                            held_set.insert(hit_id);
-                            if prefix_cache.evict_one(&held_set) {
-                                continue;
-                            }
+                    Ok(seq) => {
+                        if let Err(resume_err) = generation.resume_at(Some((pos, &method_ckpt))) {
+                            drop(seq);
+                            return Err(resume_err);
                         }
-                        return Err(err);
+                        break (seq, Some(id), pos);
+                    }
+                    Err(next_err) => {
+                        active_id = id;
+                        err = next_err;
                     }
                 }
-            };
-            if let Err(err) = generation.resume_at(Some((hit_pos, &method_ckpt))) {
-                drop(seq);
-                return Err(err);
+            },
+            None => {
+                generation.resume_at(None)?;
+                (create_fresh_with_eviction(prefix_cache)?, None, 0)
             }
-            (seq, Some(hit_id), hit_pos)
-        } else {
-            generation.resume_at(None)?;
-            (create_fresh_with_eviction(prefix_cache)?, None, 0)
         }
     } else {
         generation.resume_at(None)?;

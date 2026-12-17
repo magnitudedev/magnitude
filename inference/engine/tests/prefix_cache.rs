@@ -1075,7 +1075,7 @@ mod mesh_checkpoint_prefix_cache {
             .unwrap()
             .expect("endpoint hit");
         assert_eq!(hit.position(), 128);
-        let forked = cache.entry(hit).unwrap().state().fork();
+        let forked = hit.state().fork();
         assert_eq!(forked.position(), 128);
         assert_eq!(forked.rank_count(), 2);
         mesh.close(forked);
@@ -1088,8 +1088,7 @@ mod mesh_checkpoint_prefix_cache {
             .unwrap()
             .expect("interior hit");
         assert_eq!(interior_hit.position(), 96);
-        let entry = cache.entry(interior_hit).unwrap();
-        let interior_forked = entry.state().fork_at(interior_hit.position()).unwrap();
+        let interior_forked = interior_hit.state().fork_at(interior_hit.position()).unwrap();
         assert_eq!(interior_forked.position(), 96);
         assert_eq!(interior_forked.rank_count(), 2);
         mesh.close(interior_forked);

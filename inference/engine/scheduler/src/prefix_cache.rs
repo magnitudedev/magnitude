@@ -417,20 +417,29 @@ pub enum CachePoint {
 }
 
 /// A match produced by [`PrefixCache::lookup`]: the entry's path is a prefix
-/// of the queried path, ending at an exact boundary of it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PrefixHit {
-    id: u64,
+/// A matched cached prefix entry and the position on the queried path at which
+/// the caller resumes. Borrows the entry directly from [`PrefixCache`], making
+/// it impossible to hold a hit across a cache mutation or eviction.
+pub struct PrefixHit<'a, S> {
+    entry: &'a CachedPrefix<S>,
     position: usize,
 }
 
-impl PrefixHit {
-    pub const fn id(self) -> u64 {
-        self.id
+impl<'a, S> PrefixHit<'a, S> {
+    pub const fn id(&self) -> u64 {
+        self.entry.id
     }
 
-    pub const fn position(self) -> usize {
+    pub const fn position(&self) -> usize {
         self.position
+    }
+
+    pub const fn state(&self) -> &'a S {
+        &self.entry.state
+    }
+
+    pub const fn method(&self) -> &'a MethodCheckpoint {
+        &self.entry.method
     }
 }
 
@@ -484,6 +493,10 @@ pub struct CachedPrefix<S> {
 }
 
 impl<S> CachedPrefix<S> {
+    pub const fn id(&self) -> u64 {
+        self.id
+    }
+
     pub const fn state(&self) -> &S {
         &self.state
     }
@@ -551,13 +564,6 @@ impl<S> PrefixCache<S> {
     pub fn len(&self) -> usize {
         self.entries.len()
     }
-
-    pub fn entry(&self, hit: PrefixHit) -> Result<&CachedPrefix<S>, String> {
-        self.entries
-            .iter()
-            .find(|entry| entry.id == hit.id)
-            .ok_or_else(|| "prefix hit is no longer cached".to_owned())
-    }
 }
 
 impl<S: PrefixState> PrefixCache<S> {
@@ -571,7 +577,7 @@ impl<S: PrefixState> PrefixCache<S> {
     /// (`PrefixState::forkable_at`). Entries in submitted use are hits too:
     /// every hit forks shared claims. Only positions below `bound` qualify:
     /// a resumed request must still compute the row it samples from.
-    pub fn lookup(&mut self, path: PrefixPath, bound: usize) -> Result<Option<PrefixHit>, String> {
+    pub fn lookup(&mut self, path: PrefixPath, bound: usize) -> Result<Option<PrefixHit<'_, S>>, String> {
         self.lookups = self
             .lookups
             .checked_add(1)
@@ -584,7 +590,7 @@ impl<S: PrefixState> PrefixCache<S> {
         entry.last_use = last_use;
         entry.hits += 1;
         Ok(Some(PrefixHit {
-            id: entry.id,
+            entry: &self.entries[index],
             position,
         }))
     }
@@ -930,8 +936,18 @@ impl<S> PrefixCache<S> {
     /// resume from. Returns whether an entry was eligible; the slabs settle
     /// with what the drop released.
     pub fn evict_one(&mut self, held: &BTreeSet<u64>) -> bool {
-        let unused = self.victim(|entry| !held.contains(&entry.id));
-        match unused.or_else(|| self.victim(|_| true)) {
+        self.evict_one_excluding(held, None)
+    }
+
+    /// Like [`Self::evict_one`], additionally excluding `protected` from
+    /// eviction even as a last-resort fallback. Used while an entry's `Rc`
+    /// state is actively pinned on the caller's stack during admission
+    /// (`open_state_at`), where removing the entry from the cache cannot
+    /// release any physical rows or banks until the caller exits.
+    pub fn evict_one_excluding(&mut self, held: &BTreeSet<u64>, protected: Option<u64>) -> bool {
+        let eligible = |entry: &CachedPrefix<S>| protected != Some(entry.id);
+        let unused = self.victim(|entry| eligible(entry) && !held.contains(&entry.id));
+        match unused.or_else(|| self.victim(eligible)) {
             Some(index) => {
                 self.remove_entry(index);
                 true
@@ -1342,7 +1358,7 @@ mod tests {
             .inserted()
     }
 
-    fn lookup_any(cache: &mut PrefixCache<Rows>, owned: &Owned) -> Option<PrefixHit> {
+    fn lookup_any<'a>(cache: &'a mut PrefixCache<Rows>, owned: &Owned) -> Option<PrefixHit<'a, Rows>> {
         cache.lookup(owned.path(), usize::MAX).unwrap()
     }
 
@@ -1390,10 +1406,11 @@ mod tests {
         assert!(retain(&mut cache, &first, 100, rows(0..100)));
         let shared = lookup_any(&mut cache, &chat(100, 2, 130)).unwrap();
         assert_eq!(shared.position(), 100);
+        let shared_id = shared.id();
         for question in 2..6 {
             assert!(retain(&mut cache, &chat(100, question, 130), 120, rows(0..120)));
         }
-        let resumed = BTreeSet::from([shared.id()]);
+        let resumed = BTreeSet::from([shared_id]);
         while cache.release_unspared(&resumed) {}
         assert!(cache.holds(chat(100, 9, 130).path(), 100));
         // With no request resuming from it, it is the first released.
@@ -1402,9 +1419,9 @@ mod tests {
         // A capacity deficit prefers any other entry, and takes it last.
         let mut cache = PrefixCache::new(capacity(16));
         assert!(retain(&mut cache, &first, 100, rows(0..100)));
-        let shared = lookup_any(&mut cache, &chat(100, 2, 130)).unwrap();
+        let shared_id = lookup_any(&mut cache, &chat(100, 2, 130)).unwrap().id();
         assert!(retain(&mut cache, &chat(100, 2, 130), 120, rows(0..120)));
-        let resumed = BTreeSet::from([shared.id()]);
+        let resumed = BTreeSet::from([shared_id]);
         assert!(cache.evict_one(&resumed));
         assert!(cache.holds(chat(100, 9, 130).path(), 100));
         assert!(cache.evict_one(&resumed));
@@ -1424,12 +1441,15 @@ mod tests {
             let mut cache = PrefixCache::new(capacity(16));
             assert!(retain(&mut cache, &text(100, "x"), 99, rows(0..99)));
             let turn = text(130, "x");
-            let resumed = lookup_any(&mut cache, &turn).unwrap();
-            assert_eq!(resumed.position(), 99);
+            let resumed_id = {
+                let resumed = lookup_any(&mut cache, &turn).unwrap();
+                assert_eq!(resumed.position(), 99);
+                resumed.id()
+            };
             assert!(retain(&mut cache, &turn, 129, rows(0..129)));
             assert!(retain(&mut cache, &text(100, "y"), 99, rows(500..599)));
             assert!(retain(&mut cache, &text(120, "y"), 119, rows(600..719)));
-            (cache, turn, resumed.id())
+            (cache, turn, resumed_id)
         };
         let next_turn = text(160, "x");
         let (mut cache, turn, source) = build();
@@ -1523,7 +1543,7 @@ mod tests {
 
         let hit = lookup_any(&mut cache, &target).unwrap();
         assert_eq!(hit.position(), 80);
-        assert_eq!(cache.entry(hit).unwrap().state(), &rows(0..80));
+        assert_eq!(hit.state(), &rows(0..80));
         assert!(lookup_any(&mut cache, &text(63, "artifact")).is_none());
         assert!(lookup_any(&mut cache, &text(96, "other")).is_none());
         // A resumed request must compute the row it samples from: only
@@ -1554,7 +1574,7 @@ mod tests {
         let next = tokens(next.into_iter().map(|token| token.0).collect());
         let hit = lookup_any(&mut cache, &next).unwrap();
         assert_eq!(hit.position(), 72);
-        assert_eq!(cache.entry(hit).unwrap().state(), &rows(0..72));
+        assert_eq!(hit.state(), &rows(0..72));
     }
 
     /// Shared system prompt, divergent questions: a state at the end of the
@@ -1635,7 +1655,7 @@ mod tests {
         // Its own partition resumes as before, and branches with a live peer.
         let second = chat(200, 2, 250);
         let hit = cache.lookup(second.within(&a), usize::MAX).unwrap();
-        assert_eq!(hit.map(PrefixHit::position), Some(200));
+        assert_eq!(hit.map(|h| h.position()), Some(200));
         assert_eq!(
             second.within(&a).shared_with_prompt_of(first.within(&a)),
             200
@@ -1656,7 +1676,7 @@ mod tests {
         let in_b = |entry: &&CachedPrefix<Rows>| entry.key.partition.as_ref() == Some(&b);
         assert_eq!(cache.entries.iter().find(in_b).unwrap().saved_tokens, 260);
         let hit = cache.lookup(first.within(&b), usize::MAX).unwrap();
-        assert_eq!(hit.map(PrefixHit::position), Some(260));
+        assert_eq!(hit.map(|h| h.position()), Some(260));
         assert!(lookup_any(&mut cache, &first).is_none());
 
         // Unpartitioned requests share with each other alone.
@@ -1729,7 +1749,7 @@ mod tests {
             cache
                 .lookup(path, usize::MAX)
                 .unwrap()
-                .map(PrefixHit::position)
+                .map(|h| h.position())
         };
         assert_eq!(at(&mut cache, diverged.within(&a)), Some(3000));
         assert_eq!(at(&mut cache, diverged.within(&b)), Some(1024));
@@ -1979,15 +1999,17 @@ mod tests {
         assert!(retain(&mut cache, &first, 64, rows(0..64)));
         assert!(retain(&mut cache, &second, 64, rows(100..164)));
         let first_hit = lookup_any(&mut cache, &first).unwrap();
-        cache.begin_submitted(first_hit.id()).unwrap();
+        let (first_id, first_pos) = (first_hit.id(), first_hit.position());
+        cache.begin_submitted(first_id).unwrap();
         // Concurrent requests share an entry in submitted use.
-        assert_eq!(lookup_any(&mut cache, &first), Some(first_hit));
+        let again = lookup_any(&mut cache, &first).unwrap();
+        assert_eq!((again.id(), again.position()), (first_id, first_pos));
         assert!(retain(&mut cache, &third, 64, rows(200..264)));
         assert_eq!(cache.len(), 2);
         assert!(!referenced(100));
         assert!(lookup_any(&mut cache, &second).is_none());
         assert!(lookup_any(&mut cache, &third).is_some());
-        cache.end_submitted(first_hit.id()).unwrap();
+        cache.end_submitted(first_id).unwrap();
         assert!(lookup_any(&mut cache, &first).is_some());
     }
 
@@ -2011,9 +2033,12 @@ mod tests {
         assert_eq!(cache.len(), 2);
         assert!(!referenced(1080), "80 saves 16 tokens beyond 64; 100 saves 20, 64 saves 64");
         assert!(referenced(1064) && referenced(1100));
-        let hit = lookup_any(&mut cache, &owned).unwrap();
-        assert_eq!(hit.position(), 100);
-        cache.begin_submitted(hit.id()).unwrap();
+        let hit_id = {
+            let hit = lookup_any(&mut cache, &owned).unwrap();
+            assert_eq!(hit.position(), 100);
+            hit.id()
+        };
+        cache.begin_submitted(hit_id).unwrap();
         cache.evict_all();
         assert_eq!(cache.len(), 1);
         assert!(!referenced(1064) && referenced(1100));
@@ -2161,8 +2186,8 @@ mod tests {
         let first = text(64, "first");
         let second = text(64, "second");
         assert!(retain(&mut cache, &first, 64, rows(0..1)));
-        let hit = lookup_any(&mut cache, &first).unwrap();
-        cache.begin_submitted(hit.id()).unwrap();
+        let hit_id = lookup_any(&mut cache, &first).unwrap().id();
+        cache.begin_submitted(hit_id).unwrap();
         assert!(!retain(&mut cache, &second, 64, rows(1..2)));
         assert_eq!(cache.len(), 1);
         assert!(lookup_any(&mut cache, &second).is_none());
@@ -2237,16 +2262,19 @@ mod tests {
         // Rollback when capacity is full of submitted entries must restore saved_tokens.
         let mut bounded = PrefixCache::new(capacity(1));
         assert!(retain(&mut bounded, &owned, 160, rows(10..11)));
-        let hit = lookup_any(&mut bounded, &owned).unwrap();
-        bounded.begin_submitted(hit.id()).unwrap();
+        let hit_id = lookup_any(&mut bounded, &owned).unwrap().id();
+        bounded.begin_submitted(hit_id).unwrap();
         assert!(!retain(&mut bounded, &owned, 100, rows(11..12)));
         assert_invariants(&bounded);
         assert_eq!(bounded.entries[0].saved_tokens, 160);
 
         // evict_all recomputes saved_tokens for surviving submitted entries.
-        let hit = lookup_any(&mut cache, &owned).unwrap();
-        assert_eq!(hit.position(), 160);
-        cache.begin_submitted(hit.id()).unwrap();
+        let hit_id = {
+            let hit = lookup_any(&mut cache, &owned).unwrap();
+            assert_eq!(hit.position(), 160);
+            hit.id()
+        };
+        cache.begin_submitted(hit_id).unwrap();
         cache.evict_all();
         assert_invariants(&cache);
         assert_eq!(cache.len(), 1);
@@ -2351,7 +2379,7 @@ mod tests {
 
         // Plain request diverging at 180 forks the deeper Plain KV entry at 180.
         let hit = cache.lookup(diverged.path(), diverged.prompt.len()).unwrap();
-        assert_eq!(hit.map(PrefixHit::position), Some(180));
+        assert_eq!(hit.map(|h| h.position()), Some(180));
 
         // MTP request must NEVER interior-fork a Plain entry or vice versa.
         let mtp = MethodChoice::Mtp { proposals: 2 };
@@ -2382,7 +2410,7 @@ mod tests {
         assert!(hybrid_cache.retain(base.path(), 120, CachePoint::Branch, rows(0..12), MethodCheckpoint::Plain).unwrap().inserted());
         assert!(hybrid_cache.retain(base.path(), 260, CachePoint::Terminal, rows(0..26), MethodCheckpoint::Plain).unwrap().inserted());
         let hit = hybrid_cache.lookup(diverged.path(), diverged.prompt.len()).unwrap();
-        assert_eq!(hit.map(PrefixHit::position), Some(120));
+        assert_eq!(hit.map(|h| h.position()), Some(120));
     }
 
     #[test]
@@ -2520,8 +2548,8 @@ mod tests {
             .lookup(prompt.path(), prompt.prompt.len())
             .unwrap()
             .expect("lookup must match peek");
-        assert_eq!(hit.id, retained_id);
-        assert_eq!(hit.position, 64);
+        assert_eq!(hit.id(), retained_id);
+        assert_eq!(hit.position(), 64);
         assert_eq!(cache.lookups, lookups_before + 1);
         assert_eq!(cache.entries[0].hits, hits_before + 1);
     }
@@ -2634,6 +2662,42 @@ mod tests {
         let v_u = cache.valuation().expect("surviving U valuation");
         assert!((v_u.min_history_chance - 0.5).abs() < 1e-9);
         assert!((v_u.entry_expected_tokens - 500.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn evict_one_excluding_protects_opening_entry_while_evicting_unheld_then_other_held() {
+        let mut cache = PrefixCache::new(capacity(8));
+        let opening = text(80, "opening");
+        let other_held = text(200, "other-held");
+        let unheld = text(300, "unheld");
+        assert!(retain(&mut cache, &opening, 80, rows(0..80)));
+        assert!(retain(&mut cache, &other_held, 200, rows(1000..1200)));
+        assert!(retain(&mut cache, &unheld, 300, rows(2000..2300)));
+
+        let opening_id = lookup_any(&mut cache, &opening).unwrap().id();
+        let other_held_id = lookup_any(&mut cache, &other_held).unwrap().id();
+        let held = BTreeSet::from([other_held_id]);
+
+        // 1. Prefers unheld entry first even though `opening` has fewer tokens.
+        assert!(cache.evict_one_excluding(&held, Some(opening_id)));
+        assert_eq!(cache.len(), 2);
+        assert!(cache.holds(opening.path(), 80));
+        assert!(cache.holds(other_held.path(), 200));
+        assert!(!cache.holds(unheld.path(), 300));
+
+        // 2. Falls back to other `held` entry next, still protecting `opening_id`.
+        assert!(cache.evict_one_excluding(&held, Some(opening_id)));
+        assert_eq!(cache.len(), 1);
+        assert!(cache.holds(opening.path(), 80));
+        assert!(!cache.holds(other_held.path(), 200));
+
+        // 3. Refuses to evict `opening_id` while it is protected.
+        assert!(!cache.evict_one_excluding(&held, Some(opening_id)));
+        assert_eq!(cache.len(), 1);
+
+        // 4. Once unprotected (`None`), `evict_one` evicts it cleanly.
+        assert!(cache.evict_one(&BTreeSet::from([opening_id])));
+        assert_eq!(cache.len(), 0);
     }
 }
 
