@@ -2208,16 +2208,20 @@ impl<F: ProgramFamily> Service<F> {
         }
         // When retained checkpoints are endpoint-only (hybrid/recurrent or
         // sliding-window models, or drafter-coupled states where interior
-        // forking is impossible), plan chunk-aligned periodic interior
+        // forking is impossible), plan pass-aligned periodic interior
         // checkpoints so a follow-up request sharing a long single-message
         // document prefix with a different trailing question hits the deepest
-        // stride checkpoint instead of cold-prefilling from token 0 (#532).
+        // stride checkpoint instead of cold-prefilling from token 0 (#532),
+        // without ever splitting a streamed MoE prompt-group pass.
         let endpoint_only = !self.domain.supports_unbounded_interior_fork()
             || path.method() != MethodChoice::Plain;
         if endpoint_only && self.prefix_cache.borrow().max_entries() > 0 {
-            let stride = crate::prefix_cache::periodic_checkpoint_stride(
-                self.scheduler.limits().prefill_tokens(),
-            );
+            let chunk_rows = self
+                .domain
+                .fitting_prefill_rows(self.scheduler.limits().prefill_tokens().max(1))
+                .max(1);
+            let pass_tokens = chunk_rows.saturating_mul(self.domain.prompt_group_places().get());
+            let stride = crate::prefix_cache::periodic_checkpoint_stride(pass_tokens);
             let cache = self.prefix_cache.borrow();
             crate::prefix_cache::plan_periodic_checkpoints(
                 &mut branches,
@@ -9572,7 +9576,372 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
         assert_eq!(
             dflash_plan.branches,
             BTreeSet::from([2048, 4096]),
-            "endpoint-only DFlash prompt must plan chunk-aligned periodic interior checkpoints"
+            "endpoint-only DFlash prompt must plan pass-aligned periodic interior checkpoints"
+        );
+    }
+
+    /// Regression test for FIX-2 (#532): periodic interior checkpoints must align
+    /// to the domain's prompt-group pass width (`chunk_rows * prompt_group_places`)
+    /// so streamed MoE passes (`pass=8` -> 4096, `pass=16` -> 8192) are never split,
+    /// while dynamically returning to responsive `2048`-token checkpoints once an
+    /// elastic bank becomes wholly resident (`all_whole_published == true`).
+    #[test]
+    fn issue_532_streamed_moe_pass_alignment_and_adaptive_bank_transition() {
+        let backend = fixtures::bank_backends()
+            .into_iter()
+            .find(|b| format!("{b:?}") == "Cpu")
+            .expect("CPU backend available");
+
+        let make_owner = |chain_capacity: usize, context_limit: u64, banked: bool| {
+            let mut definition = fixtures::tiny_definition();
+            definition.decoder.context_limit = context_limit;
+            let base = fixtures::fixture_of(
+                definition,
+                fixtures::limits(512, chain_capacity, false),
+                None,
+                false,
+                magnitude_executor::platform::DeviceRequest::Backend(backend),
+            );
+            let (domain, bindings) = if banked {
+                fixtures::banked_of(base, backend, 8, 4)
+            } else {
+                base
+            };
+            let svc_limits = ServiceLimits {
+                prefill: PrefillAllowance::Explicit(512),
+                decode_tokens: 16,
+                decode_share: 0.5,
+                locality_seconds: 1.0,
+                conversations: std::num::NonZeroUsize::MIN,
+            };
+            Owner::with_prefix_cache_capacity(
+                domain,
+                bindings,
+                svc_limits,
+                PrefixCacheCapacity {
+                    max_entries: 32,
+                    workload_state_bytes: u64::MAX,
+                },
+                Arc::new(NoWakes),
+            )
+            .unwrap()
+        };
+
+        let vocabulary = fixtures::tiny_definition().decoder.vocabulary as usize;
+        let make_prompt = |len: usize| {
+            let prompt: Vec<TokenId> = (0..len).map(|i| TokenId((i % vocabulary) as u32)).collect();
+            let layout = InputLayout::new(len, vec![]).unwrap();
+            let coordinates = magnitude_generation::PromptCoordinates::linear(len).unwrap();
+            (prompt, layout, coordinates)
+        };
+
+        // 1. Streamed MoE pass=8 (8 * 512 = 4096): 20K prompt checkpoints at exact
+        //    pass boundaries {4096, 8192, 12288, 16384}.
+        let mut owner_p8 = make_owner(8, 32_768, true);
+        assert_eq!(owner_p8.service.domain.prompt_group_places().get(), 8);
+        let (p20k, l20k, c20k) = make_prompt(20_000);
+        let path_20k = PrefixPath::new(
+            None,
+            &p20k,
+            &[],
+            &l20k,
+            &c20k,
+            MethodChoice::DFlash { proposals: 4 },
+        );
+        let plan_20k = owner_p8.service.plan_branches(path_20k, p20k.len() - 1, &[], None);
+        assert_eq!(
+            plan_20k.branches,
+            BTreeSet::from([4096, 8192, 12288, 16384]),
+            "pass=8 streamed MoE must align periodic checkpoints to 4096-token passes"
+        );
+
+        // Once the elastic bank finishes growing whole (`all_whole_published`),
+        // `prompt_group_places` drops to 1 (`RunStage::Resident`) and the SAME
+        // owner immediately switches to responsive 2048-token checkpoints.
+        fixtures::set_bank_all_whole(&owner_p8.service.domain, true);
+        assert_eq!(owner_p8.service.domain.prompt_group_places().get(), 1);
+        let (p5k, l5k, c5k) = make_prompt(5000);
+        let path_5k = PrefixPath::new(
+            None,
+            &p5k,
+            &[],
+            &l5k,
+            &c5k,
+            MethodChoice::DFlash { proposals: 4 },
+        );
+        let plan_whole = owner_p8.service.plan_branches(path_5k, p5k.len() - 1, &[], None);
+        assert_eq!(
+            plan_whole.branches,
+            BTreeSet::from([2048, 4096]),
+            "elastic bank grown whole must return to responsive 2048-token checkpoints"
+        );
+
+        // 2. Streamed MoE pass=16 (16 * 512 = 8192):
+        //    - 6.7K prompt fits in ONE pass -> zero interior checkpoints.
+        //    - 27K prompt checkpoints at exact pass boundaries {8192, 16384, 24576}.
+        let mut owner_p16 = make_owner(16, 32_768, true);
+        assert_eq!(owner_p16.service.domain.prompt_group_places().get(), 16);
+        let (p6k7, l6k7, c6k7) = make_prompt(6700);
+        let path_6k7 = PrefixPath::new(
+            None,
+            &p6k7,
+            &[],
+            &l6k7,
+            &c6k7,
+            MethodChoice::DFlash { proposals: 4 },
+        );
+        let plan_6k7 = owner_p16.service.plan_branches(path_6k7, p6k7.len() - 1, &[], None);
+        assert!(
+            plan_6k7.branches.is_empty(),
+            "6.7K prompt under pass=16 (8192 tok) must not plan interior checkpoints, got {:?}",
+            plan_6k7.branches
+        );
+
+        let (p27k, l27k, c27k) = make_prompt(27_000);
+        let path_27k = PrefixPath::new(
+            None,
+            &p27k,
+            &[],
+            &l27k,
+            &c27k,
+            MethodChoice::DFlash { proposals: 4 },
+        );
+        let plan_27k = owner_p16.service.plan_branches(path_27k, p27k.len() - 1, &[], None);
+        assert_eq!(
+            plan_27k.branches,
+            BTreeSet::from([8192, 16384, 24576]),
+            "27K prompt under pass=16 must align periodic checkpoints to 8192-token passes"
+        );
+    }
+
+    /// End-to-end scheduler regression test for FIX-2 (#532): on an endpoint-only
+    /// (sliding-window) banked model with `pass=8` (8 * 512 = 4096 tok/pass),
+    /// running a 20K-token prompt with periodic checkpoints enabled opens the
+    /// EXACT same number of prompt groups as a no-checkpoint baseline (zero split
+    /// passes), retains checkpoints at `{4096, 8192}`, and lets a Turn-2 edited
+    /// prompt resume at `8192`.
+    #[test]
+    fn issue_532_periodic_checkpoints_never_split_streamed_prompt_groups_and_reuse_turn2() {
+        use magnitude_family_contracts::{HistoryRows, Operator, RowProducer, TokenDomain};
+
+        #[inline(never)]
+        fn make_window_owner() -> Box<Owner<fixtures::TestFamily>> {
+            let backend = fixtures::bank_backends()
+                .into_iter()
+                .find(|b| format!("{b:?}") == "Cpu")
+                .expect("CPU backend available");
+            let mut definition = fixtures::tiny_definition();
+            definition.decoder.context_limit = 24_576;
+            for block in &mut definition.decoder.blocks {
+                for sublayer in &mut block.sublayers {
+                    if let Operator::Attention(attn) = &mut sublayer.op {
+                        for src in &mut attn.history {
+                            if let HistoryRows::Own(RowProducer::Projected(proj)) = &mut src.rows {
+                                proj.domain = TokenDomain::Window { tokens: 256 };
+                            }
+                        }
+                    }
+                }
+            }
+            let base = fixtures::fixture_of(
+                definition,
+                fixtures::limits(512, 8, false),
+                None,
+                false,
+                magnitude_executor::platform::DeviceRequest::Backend(backend),
+            );
+            let (domain, bindings) = fixtures::banked_of(base, backend, 8, 4);
+            let svc_limits = ServiceLimits {
+                prefill: PrefillAllowance::Explicit(512),
+                decode_tokens: 16,
+                decode_share: 0.5,
+                locality_seconds: 1.0,
+                conversations: std::num::NonZeroUsize::MIN,
+            };
+            Box::new(
+                Owner::with_prefix_cache_capacity(
+                    domain,
+                    bindings,
+                    svc_limits,
+                    PrefixCacheCapacity {
+                        max_entries: 16,
+                        workload_state_bytes: u64::MAX,
+                    },
+                    Arc::new(NoWakes),
+                )
+                .unwrap(),
+            )
+        }
+
+        #[inline(never)]
+        fn make_gen(tokens: Vec<TokenId>, vocabulary: usize) -> Generation {
+            let len = tokens.len();
+            let options = Options {
+                max_tokens: 1,
+                output_capacity: 4,
+                context_limit: 24_576,
+                vocabulary,
+                stop_tokens: BTreeSet::new(),
+                suppressed_tokens: BTreeSet::new(),
+                sampling: Sampling::Greedy,
+                shaping: Shaping {
+                    temperature: 0.0,
+                    ..Default::default()
+                },
+                seed: 0,
+                forced_quantum: 0,
+                method: MethodChoice::Plain,
+                end_of_generation: EndOfGeneration::Stop,
+                reasoning_budget: None,
+            };
+            Generation::new(tokens, InputLayout::new(len, vec![]).unwrap(), options, None).unwrap()
+        }
+
+        #[inline(never)]
+        fn step_owner(owner: Box<Owner<fixtures::TestFamily>>, tick: u64) -> Box<Owner<fixtures::TestFamily>> {
+            let (next, _ran) = (*owner).run(tick).expect("owner run succeeds");
+            Box::new(next)
+        }
+
+        #[inline(never)]
+        fn drive_prefill_to(
+            mut owner: Box<Owner<fixtures::TestFamily>>,
+            id: RequestId,
+            target_pos: usize,
+        ) -> Box<Owner<fixtures::TestFamily>> {
+            for tick in 0..10_000u64 {
+                if owner
+                    .snapshot(id)
+                    .is_some_and(|s| s.resident_position >= target_pos)
+                {
+                    break;
+                }
+                owner = step_owner(owner, tick);
+            }
+            assert_eq!(
+                owner.snapshot(id).expect("request live").resident_position,
+                target_pos,
+                "prefill must reach target position {target_pos}"
+            );
+            owner
+        }
+
+        #[inline(never)]
+        fn run_baseline(prompt: &[TokenId], vocabulary: usize, stop_at: usize) -> u64 {
+            let mut baseline = make_window_owner();
+            assert!(!baseline.service.domain.supports_unbounded_interior_fork());
+            assert_eq!(baseline.service.domain.prompt_group_places().get(), 8);
+            let (base_id, _rx_base) = baseline
+                .admit(
+                    make_gen(prompt.to_vec(), vocabulary),
+                    PreparedModelInput::continuation_only(),
+                    PrefixRetention::Transient,
+                    4,
+                    0,
+                )
+                .unwrap();
+            let baseline = drive_prefill_to(baseline, base_id, stop_at);
+            baseline.service.domain.served_prompt_groups()
+        }
+
+        let vocabulary = fixtures::tiny_definition().decoder.vocabulary as usize;
+        // 20,000 tokens at pass=8 (4096 tok/pass): driving prefill to 12,288
+        // completes 3 full 4096-token passes (`0..4096`, `4096..8192`,
+        // `8192..12288`) and opens the 4th (`12288..16384`) without reaching the
+        // prompt's final sampling row.
+        let prompt_len = 20_000usize;
+        let stop_at = 12_288usize;
+        let prompt1: Vec<TokenId> = (0..prompt_len)
+            .map(|i| TokenId(((i * 7 + 3) % vocabulary) as u32))
+            .collect();
+
+        let baseline_groups = run_baseline(&prompt1, vocabulary, stop_at);
+        assert!(
+            baseline_groups >= 3,
+            "12,288 reconciled tokens at pass=8 (4096 tok) must open at least 3 prompt groups, got {baseline_groups}"
+        );
+
+        // Retained with pass-aligned periodic checkpoints: must open the EXACT
+        // same number of prompt groups as the no-checkpoint baseline.
+        let mut retained = make_window_owner();
+        let (id1, _rx1) = retained
+            .admit(
+                make_gen(prompt1.clone(), vocabulary),
+                PreparedModelInput::continuation_only(),
+                PrefixRetention::Retain {
+                    cache_points: Vec::new(),
+                    user_branch: None,
+                    partition: None,
+                },
+                4,
+                0,
+            )
+            .unwrap();
+        assert_eq!(
+            retained.service.requests[&id1]
+                .record
+                .prefix
+                .as_ref()
+                .unwrap()
+                .branches,
+            BTreeSet::from([4096, 8192, 12_288, 16_384]),
+            "20,000-token prompt at pass=8 must plan periodic checkpoints at 4096, 8192, 12288, 16384"
+        );
+        let mut retained = drive_prefill_to(retained, id1, stop_at);
+        let retained_groups = retained.service.domain.served_prompt_groups();
+        assert_eq!(
+            retained_groups, baseline_groups,
+            "pass-aligned periodic checkpoints must not split streamed prompt groups (baseline={baseline_groups}, retained={retained_groups})"
+        );
+        retained.stop(id1);
+        retained = step_owner(retained, 10_001);
+        retained = step_owner(retained, 10_002);
+
+        // Verify pass-boundary checkpoints {4096, 8192} were retained and a
+        // Turn-2 prompt sharing the first 9,000 tokens resumes directly at 8192.
+        let mut prompt2 = prompt1;
+        for tok in &mut prompt2[9000..] {
+            *tok = TokenId((tok.0 + 1) % vocabulary as u32);
+        }
+        let gen2 = make_gen(prompt2, vocabulary);
+        assert!(
+            retained
+                .service
+                .prefix_cache
+                .borrow()
+                .holds(PrefixPath::of(&gen2), 4096),
+            "pass-boundary checkpoint at 4096 must be cached"
+        );
+        assert!(
+            retained
+                .service
+                .prefix_cache
+                .borrow()
+                .holds(PrefixPath::of(&gen2), 8192),
+            "pass-boundary checkpoint at 8192 must be cached"
+        );
+        let (id2, _rx2) = retained
+            .admit(
+                gen2,
+                PreparedModelInput::continuation_only(),
+                PrefixRetention::Retain {
+                    cache_points: Vec::new(),
+                    user_branch: None,
+                    partition: None,
+                },
+                4,
+                10_003,
+            )
+            .unwrap();
+        let retained = step_owner(retained, 10_004);
+        let snap2 = retained.snapshot(id2).expect("Turn 2 live");
+        assert!(
+            snap2.resident_position >= 8192,
+            "Turn-2 edit past 8192 must resume from the pass-aligned periodic checkpoint at 8192"
+        );
+        assert_eq!(
+            snap2.cached_tokens, 8192,
+            "Turn-2 edit past 8192 must report exactly 8192 cached tokens"
         );
     }
 }

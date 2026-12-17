@@ -660,6 +660,7 @@ fn admit_sharded_prefix(
     prefix_cache: &mut PrefixCache<MeshCheckpoint>,
     generation: &mut Generation,
     retention: PrefixRetention,
+    pass_tokens: usize,
     held: impl Fn(&PrefixCache<MeshCheckpoint>) -> BTreeSet<u64>,
     mut create_fresh: impl FnMut() -> Result<MeshSequenceState, String>,
 ) -> Result<ShardedPrefixPlan, String> {
@@ -787,7 +788,7 @@ fn admit_sharded_prefix(
         let endpoint_only =
             !seq.supports_unbounded_interior_fork() || path.method() != MethodChoice::Plain;
         if endpoint_only && prefix_cache.max_entries() > 0 {
-            let stride = magnitude_scheduler::prefix_cache::periodic_checkpoint_stride(1);
+            let stride = magnitude_scheduler::prefix_cache::periodic_checkpoint_stride(pass_tokens);
             magnitude_scheduler::prefix_cache::plan_periodic_checkpoints(
                 &mut planned,
                 path,
@@ -2257,10 +2258,16 @@ impl<E: ShardedExecutorOps> Driven for ShardedExecutionOwner<E> {
                         )));
                     };
                     let active = &self.active;
+                    let pass_tokens = self
+                        .service
+                        .prefill_tokens()
+                        .max(1)
+                        .saturating_mul(executor.group_places().get());
                     admit_sharded_prefix(
                         &mut self.prefix_cache,
                         &mut generation,
                         effective_retention,
+                        pass_tokens,
                         |cache| Self::held_entries_with(cache, active, None),
                         || executor.create_sequence(),
                     )
@@ -3412,6 +3419,7 @@ mod tests {
                 user_branch: Some(72),
                 partition: Some("conv-a".into()),
             },
+            512,
             |_| BTreeSet::new(),
             || mesh.create().map_err(|e| e.to_string()),
         )
@@ -3514,6 +3522,7 @@ mod tests {
                 user_branch: None,
                 partition: Some("conv-a".into()),
             },
+            512,
             |_| BTreeSet::new(),
             || mesh.create().map_err(|e| e.to_string()),
         )
@@ -3538,6 +3547,7 @@ mod tests {
                 user_branch: None,
                 partition: Some("conv-b".into()),
             },
+            512,
             |_| BTreeSet::new(),
             || mesh.create().map_err(|e| e.to_string()),
         )
@@ -3659,6 +3669,7 @@ mod tests {
                 user_branch: None,
                 partition: Some("conv-a".into()),
             },
+            512,
             |_| BTreeSet::new(),
             || mesh.create().map_err(|e| e.to_string()),
         )
@@ -3706,6 +3717,7 @@ mod tests {
             &mut cache,
             &mut gen_b,
             PrefixRetention::Transient,
+            512,
             |_| BTreeSet::new(),
             || {
                 attempts += 1;
@@ -3931,6 +3943,7 @@ mod tests {
             &mut cache,
             &mut safe_drafter_gen,
             PrefixRetention::Transient,
+            512,
             |_| BTreeSet::new(),
             || mesh.create().map_err(|e| e.to_string()),
         )
@@ -3942,6 +3955,195 @@ mod tests {
         assert!(safe_plan.branches.is_empty());
 
         mesh.close(safe_plan.seq);
+        cache.evict_all();
+        drop(cache);
+        drop(mesh);
+    }
+
+    #[test]
+    fn sharded_periodic_checkpoints_align_to_streamed_pass_without_splitting_rounds() {
+        use magnitude_artifacts::InputLayout;
+        use magnitude_generation::{EndOfGeneration, MethodChoice, Options, Sampling};
+        use magnitude_state::{
+            BankCapacity, CodecSpec, ComponentDescriptor, HistoryDomainLayout, HistoryDomainPlan,
+            LayerRef, MeshStateStore, StateStore,
+        };
+        use seismic::DType;
+
+        let catalog = seismic::Devices::discover(&[]).expect("discover devices");
+        let granule = 1u64 << 20;
+        let context_capacity = 32_768usize;
+        let mut _devices = Vec::with_capacity(2);
+        let mut bindings = Vec::with_capacity(2);
+        for _ in 0..2 {
+            let (device, tally) = seismic::testing::open_backend_tallied(
+                &catalog,
+                seismic::BackendName::Cpu,
+                Default::default(),
+            )
+            .expect("open CPU backend");
+            let entry: Arc<dyn seismic::memory::Entry> = Arc::new(tally);
+            let charges = seismic::PoolCharges::one(
+                &device.charges_in(seismic::Contract::DeviceOnly, entry),
+            );
+            let pool = seismic::Pool::open(
+                &charges,
+                seismic::Contract::DeviceOnly,
+                granule,
+                granule,
+            )
+            .expect("open pool");
+            // Sliding-window domain forces endpoint-only checkpoints
+            // (`!seq.supports_unbounded_interior_fork()`).
+            let domains = vec![HistoryDomainPlan {
+                layout: HistoryDomainLayout::Window {
+                    rows: 256,
+                    components: vec![ComponentDescriptor::new(
+                        LayerRef::Target(0),
+                        CodecSpec::dense(DType::F16, 64, 64),
+                        2,
+                    )
+                    .unwrap()],
+                },
+                logical_rows: context_capacity,
+            }];
+            let (_store, rank_bindings) = StateStore::new(
+                &seismic::Charges::tally(&device),
+                pool,
+                context_capacity,
+                context_capacity,
+                domains,
+                Vec::new(),
+                BankCapacity {
+                    active: 4,
+                    in_flight: 4,
+                    retained: 8,
+                },
+            )
+            .expect("create rank store");
+            _devices.push(std::rc::Rc::new(device));
+            bindings.push(rank_bindings);
+        }
+        let mesh = MeshStateStore::new(bindings).expect("create 2-rank mesh store");
+        let mut cache: PrefixCache<MeshCheckpoint> = PrefixCache::new(PrefixCacheCapacity {
+            max_entries: 32,
+            workload_state_bytes: u64::MAX,
+        });
+
+        let make_gen = |len: usize| -> Generation {
+            let prompt: Vec<TokenId> = (0..len).map(|i| TokenId((i % 1024) as u32)).collect();
+            let layout = InputLayout::new(len, vec![]).unwrap();
+            let opts = Options {
+                max_tokens: 4,
+                output_capacity: 16,
+                context_limit: context_capacity,
+                vocabulary: 16_384,
+                stop_tokens: BTreeSet::new(),
+                suppressed_tokens: BTreeSet::new(),
+                sampling: Sampling::Greedy,
+                shaping: magnitude_executor::Shaping {
+                    temperature: 0.0,
+                    ..magnitude_executor::Shaping::default()
+                },
+                seed: 0,
+                forced_quantum: 0,
+                method: MethodChoice::Plain,
+                end_of_generation: EndOfGeneration::Stop,
+                reasoning_budget: None,
+            };
+            Generation::new(prompt, layout, opts, None).unwrap()
+        };
+
+        let retain = || PrefixRetention::Retain {
+            cache_points: Vec::new(),
+            user_branch: None,
+            partition: None,
+        };
+
+        // 1. Resident sharded (1 place * 512 = 512): responsive 2048-token checkpoints.
+        let mut gen_res = make_gen(6700);
+        let plan_res = admit_sharded_prefix(
+            &mut cache,
+            &mut gen_res,
+            retain(),
+            512,
+            |_| BTreeSet::new(),
+            || mesh.create().map_err(|e| e.to_string()),
+        )
+        .unwrap();
+        assert!(!plan_res.seq.supports_unbounded_interior_fork());
+        assert_eq!(plan_res.branches, vec![2048, 4096, 6144]);
+        mesh.close(plan_res.seq);
+
+        // 2. Streamed MoE pass=16 (16 * 512 = 8192): 6.7K prompt fits in 1 pass
+        //    with zero interior checkpoints; 27K prompt checkpoints at exact pass
+        //    boundaries [8192, 16384, 24576].
+        let mut gen_6k7 = make_gen(6700);
+        let plan_6k7 = admit_sharded_prefix(
+            &mut cache,
+            &mut gen_6k7,
+            retain(),
+            8192,
+            |_| BTreeSet::new(),
+            || mesh.create().map_err(|e| e.to_string()),
+        )
+        .unwrap();
+        assert!(plan_6k7.branches.is_empty());
+        mesh.close(plan_6k7.seq);
+
+        let mut gen_27k = make_gen(27_000);
+        let plan_27k = admit_sharded_prefix(
+            &mut cache,
+            &mut gen_27k,
+            retain(),
+            8192,
+            |_| BTreeSet::new(),
+            || mesh.create().map_err(|e| e.to_string()),
+        )
+        .unwrap();
+        assert_eq!(plan_27k.branches, vec![8192, 16384, 24576]);
+        mesh.close(plan_27k.seq);
+
+        // 3. Streamed MoE pass=8 (8 * 512 = 4096): 20K prompt checkpoints at
+        //    [4096, 8192, 12288, 16384] and takes the EXACT same prefill round
+        //    allowances/count as a no-periodic-branch baseline (zero split passes).
+        let mut gen_20k = make_gen(20_000);
+        let plan_20k = admit_sharded_prefix(
+            &mut cache,
+            &mut gen_20k,
+            retain(),
+            4096,
+            |_| BTreeSet::new(),
+            || mesh.create().map_err(|e| e.to_string()),
+        )
+        .unwrap();
+        assert_eq!(plan_20k.branches, vec![4096, 8192, 12288, 16384]);
+        mesh.close(plan_20k.seq);
+
+        let count_prefill_rounds = |prompt_len: usize, pass_tokens: usize, branches: &[usize]| {
+            let mut pos = 0usize;
+            let mut rounds = Vec::new();
+            let prompt_boundary = prompt_len - 1;
+            while pos < prompt_boundary {
+                let next_branch = branches.iter().copied().find(|&b| b > pos);
+                let stop = [next_branch, Some(prompt_boundary)].into_iter().flatten().min().unwrap();
+                let step = pass_tokens.min(stop - pos);
+                rounds.push(step);
+                pos += step;
+            }
+            rounds
+        };
+        assert_eq!(
+            count_prefill_rounds(20_000, 4096, &plan_20k.branches),
+            count_prefill_rounds(20_000, 4096, &[]),
+            "pass=8 periodic checkpoints must not split sharded prefill passes"
+        );
+        assert_eq!(
+            count_prefill_rounds(27_000, 8192, &plan_27k.branches),
+            count_prefill_rounds(27_000, 8192, &[]),
+            "pass=16 periodic checkpoints must not split sharded prefill passes"
+        );
+
         cache.evict_all();
         drop(cache);
         drop(mesh);

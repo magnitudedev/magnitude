@@ -1527,6 +1527,12 @@ pub fn host_tier(domain: &mut ExecutorDomain<TestFamily>, ceiling: u64) {
     domain.with_family_mut(|f| f.bank.as_mut().expect("a banked fixture").host_ceiling = ceiling);
 }
 
+/// Set whether `domain`'s fake bank reports `all_whole_published() == true`
+/// (`RunStage::Resident` whole-bank residency).
+pub fn set_bank_all_whole(domain: &ExecutorDomain<TestFamily>, whole: bool) {
+    domain.family.bank.as_ref().expect("a banked fixture").set_all_whole(whole);
+}
+
 /// The fake bank of `domain` ([`banked`]).
 #[cfg(test)]
 pub(crate) fn fake_bank(domain: &ExecutorDomain<TestFamily>) -> &FakeBank {
