@@ -188,9 +188,11 @@ pub struct ResidentTarget {
     /// The expert bank of a load that streams its routed experts: it holds
     /// the banked expert stacks, which `sublayers` does not.
     pub(crate) bank: Option<std::sync::Arc<crate::experts::ExpertBank>>,
-    /// Ledgers captured when this target opened on `ResidencyStore::for_target`
-    /// or `prepare_target_bank`, enabling deferred/post-load host-tier backing.
-    pub(crate) ledgers: Option<crate::memory::ledger::DeviceLedgers>,
+    /// Device ledgers of the residency store that imported this target,
+    /// retained unconditionally so executors always acquire thread ownership
+    /// (`Changes::own`), reconcile memory readings, and manage deferred
+    /// host-tier backing on both banked and non-banked targets.
+    pub(crate) ledgers: crate::memory::ledger::DeviceLedgers,
     /// The residency cache that imported the target: its target imports'
     /// bytes, as imported, are the target's resident imports' (a streamed
     /// table's stagings at the floor's class; those it holds beyond it for
@@ -465,7 +467,7 @@ pub(crate) fn import_target(
         } else {
             None
         },
-        ledgers: residency.ledgers().cloned(),
+        ledgers: residency.ledgers().clone(),
         imports: residency.imports(),
     })
 }
@@ -1024,12 +1026,12 @@ mod tests {
                 )
             })
             .expect("host_tables");
-        let mut store = ResidencyStore::for_component(
+        let mut store = ResidencyStore::for_target_without_bank(
             Rc::new(device.clone()),
             Rc::new(attested),
             execution_plan,
             ResourceDomainId::new("test-expert-owned-rank-0").expect("domain_id"),
-            ledgers.changes().clone(),
+            &ledgers,
             pools,
         )
         .expect("ResidencyStore");

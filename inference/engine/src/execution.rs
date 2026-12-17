@@ -1548,7 +1548,7 @@ fn load_sharded_rank(
             Rc::clone(&attested_rc),
             execution_plan.clone(),
             domain_id.clone(),
-            ledgers.changes().clone(),
+            &ledgers,
             pools.clone(),
         )
         .map_err(|e| internal(e.to_string()))?;
@@ -1767,15 +1767,18 @@ fn load_sharded_rank(
             .map_err(|e| import_refused(&e, &device, &ledgers))?;
         (target, store)
     } else {
-        let mut store = ResidencyStore::for_component(
+        let mut store = ResidencyStore::for_target_without_bank(
             Rc::new(device.clone()),
             Rc::clone(&attested_rc),
             execution_plan.clone(),
             domain_id.clone(),
-            ledgers.changes().clone(),
+            &ledgers,
             pools,
         )
         .map_err(|e| import_refused(&e.into(), &device, &ledgers))?;
+        if let Some(cache) = &manifest.kernel_cache {
+            store.keep_table_rows(cache.join("table-rows"));
+        }
         let target = store
             .load_target_without_bank_for_owned_experts(
                 &charges,
@@ -3655,7 +3658,7 @@ fn assemble_domain(
                 programs.clone(),
                 execution_plan.clone(),
                 resource_identity.clone(),
-                startup.ledgers.changes().clone(),
+                &startup.ledgers,
                 pools.clone(),
             )?;
             ComponentLoader::vision(store, definition.clone(), package.clone())

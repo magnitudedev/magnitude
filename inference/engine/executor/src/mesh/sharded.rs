@@ -2776,6 +2776,10 @@ impl ShardedVisionRuntime {
         self.program.is_some()
     }
 
+    pub(crate) fn changes(&self) -> std::sync::Arc<crate::memory::ledger::Changes> {
+        self.loader.changes()
+    }
+
     pub(crate) fn binding_constant_allocations(&self) -> Result<Vec<u64>, String> {
         self.loader.binding_constant_allocations()
     }
@@ -3019,6 +3023,10 @@ impl ShardedDrafterRuntime {
 
     pub fn is_bound(&self) -> bool {
         self.program.is_some()
+    }
+
+    pub(crate) fn changes(&self) -> std::sync::Arc<crate::memory::ledger::Changes> {
+        self.loader.changes()
     }
 
     pub(crate) fn binding_constant_allocations(&self) -> Result<Vec<u64>, String> {
@@ -13740,9 +13748,25 @@ impl ShardedMeshExecutor {
                 },
             );
         }
+        for r in &ranks {
+            if let Some(vision) = r.vision.as_deref() {
+                assert!(
+                    Arc::ptr_eq(&vision.changes(), r.resident.ledgers.changes()),
+                    "invariant violated: rank {} vision loader uses a different ledger scope than its resident target",
+                    r.rank
+                );
+            }
+            if let Some(drafter) = r.drafter.as_deref() {
+                assert!(
+                    Arc::ptr_eq(&drafter.changes(), r.resident.ledgers.changes()),
+                    "invariant violated: rank {} drafter loader uses a different ledger scope than its resident target",
+                    r.rank
+                );
+            }
+        }
         let ledger_owners: Vec<crate::memory::ledger::Owner> = ranks
             .iter()
-            .filter_map(|r| r.resident.ledgers.as_ref().map(|l| l.changes().own()))
+            .map(|r| r.resident.ledgers.changes().own())
             .collect();
         let exec = Self {
             device_group: std::mem::ManuallyDrop::new(device_group),
@@ -13798,7 +13822,8 @@ impl ShardedMeshExecutor {
         let catalog = self.cached_catalog().cloned();
         let mesh_occupied = self.mesh_state.occupied_bytes();
         for (rank_idx, rank) in self.ranks.iter().enumerate() {
-            if let (Some(bank), Some(ledgers)) = (&rank.bank, &rank.resident.ledgers) {
+            if let Some(bank) = &rank.bank {
+                let ledgers = &rank.resident.ledgers;
                 if let Some(catalog) = catalog.as_ref() {
                     if let Some(sample) = Sample::try_now(
                         ledgers.changes(),
@@ -13829,7 +13854,6 @@ impl ShardedMeshExecutor {
                 r.bank
                     .as_ref()
                     .is_some_and(|b| b.has_planned_host_tier())
-                    && r.resident.ledgers.is_some()
             })
             .count()
             .max(1);
@@ -13840,9 +13864,13 @@ impl ShardedMeshExecutor {
                 .saturating_add(upload)
         });
         for rank in self.ranks.iter() {
-            if let (Some(bank), Some(ledgers)) = (&rank.bank, &rank.resident.ledgers) {
-                bank.begin_host_backing_shared(ledgers, shared_host_ranks, extra_host_reserve)
-                    .map_err(|e| format!("rank {} begin_host_backing: {e}", rank.rank))?;
+            if let Some(bank) = &rank.bank {
+                bank.begin_host_backing_shared(
+                    &rank.resident.ledgers,
+                    shared_host_ranks,
+                    extra_host_reserve,
+                )
+                .map_err(|e| format!("rank {} begin_host_backing: {e}", rank.rank))?;
             }
         }
         Ok(())
@@ -14047,12 +14075,10 @@ impl ShardedMeshExecutor {
         let Some(rank) = self.ranks.get(rank_idx) else {
             return 0;
         };
-        let Some(ledgers) = rank.resident.ledgers.as_ref() else {
-            return 0;
-        };
         if rank.bank.is_none() {
             return 0;
         }
+        let ledgers = &rank.resident.ledgers;
         let reclaimed = ledgers
             .device()
             .reclaim(need_bytes, crate::memory::ledger::ReliefBoundary::Idle);
@@ -14321,9 +14347,10 @@ impl ShardedMeshExecutor {
         let mut active = false;
         let mut opportunity = false;
         for (rank_idx, rank) in self.ranks.iter().enumerate() {
-            let (Some(bank), Some(ledgers)) = (&rank.bank, &rank.resident.ledgers) else {
+            let Some(bank) = &rank.bank else {
                 continue;
             };
+            let ledgers = &rank.resident.ledgers;
             let before_slots = bank.slots();
             let before_host = bank.host_slots();
             if let Some(catalog) = catalog.as_ref() {
@@ -14505,7 +14532,7 @@ impl ShardedMeshExecutor {
         let host_estimate = self
             .ranks
             .first()
-            .and_then(|r| r.resident.ledgers.as_ref().map(|ledgers| ledgers.host().estimate()));
+            .map(|r| r.resident.ledgers.host().estimate());
         let mut readings = Vec::new();
         for r in self.ranks.iter() {
             let result = match host_estimate.as_ref() {
@@ -29799,15 +29826,15 @@ mod tests {
                     )
                 })
                 .expect("claim weights");
-            let mut store = ResidencyStore::for_component(
+            let mut store = ResidencyStore::for_target_without_bank(
                 Rc::new(device.clone()),
                 Rc::clone(&attested_rc),
                 execution_plan,
                 domain_id,
-                ledgers.changes().clone(),
+                &ledgers,
                 pools,
             )
-            .expect("ResidencyStore::for_component");
+            .expect("ResidencyStore::for_target_without_bank");
             let owned_experts = shard_plan.ranks[rank]
                 .expert
                 .as_ref()
@@ -30776,12 +30803,12 @@ mod tests {
                         )
                     })
                     .expect("claim weights");
-                let mut store = ResidencyStore::for_component(
+                let mut store = ResidencyStore::for_target_without_bank(
                     Rc::new(device.clone()),
                     Rc::clone(&attested_rc),
                     execution_plan,
                     domain_id,
-                    ledgers.changes().clone(),
+                    &ledgers,
                     pools,
                 )
                 .expect("ResidencyStore");

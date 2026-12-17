@@ -1059,7 +1059,7 @@ fn bind_domain(
             programs.clone(),
             (*execution).clone(),
             identity,
-            ledgers.changes().clone(),
+            &ledgers,
             pools.clone(),
         )
         .unwrap_or_else(|error| panic!("{backend:?}: {error}"));
@@ -1087,7 +1087,7 @@ fn bind_domain(
             programs.clone(),
             (*execution).clone(),
             ResourceDomainId::new("loaded-vision").unwrap(),
-            resources.ledgers().changes().clone(),
+            resources.ledgers(),
             pools.clone(),
         )
         .unwrap();

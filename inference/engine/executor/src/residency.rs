@@ -1097,14 +1097,11 @@ pub struct ResidencyStore {
     kept_table_rows: Option<std::path::PathBuf>,
     /// What the job stored of the bank's CPU sites.
     cpu_site: crate::assessment::StoredCpuSite,
-    /// The changes of the load's ledgers' scope, which the expert bank
-    /// holds each memory change of with its record from its open
-    /// (`memory::ledger::Changing`).
-    changes: std::sync::Arc<crate::memory::ledger::Changes>,
-    /// The device ledgers captured for target bank creation so callers like
-    /// `ShardedMeshExecutor` can start deferred/planned host-tier backing on
-    /// the rank's `ExpertBank` without re-opening ledgers.
-    ledgers: Option<crate::memory::ledger::DeviceLedgers>,
+    /// The device ledgers of this store's load scope: single source of truth
+    /// for both the scope's [`crate::memory::ledger::Changes`] coordinator and
+    /// post-load operations (thread ownership, deferred host-tier backing,
+    /// bank settling/reclaim, reconciled memory observation).
+    ledgers: crate::memory::ledger::DeviceLedgers,
     /// The claim to a linked host tier's load-time slots, which the bank
     /// allocates as each backs from its open: held exactly where the plan's
     /// bank has host slots ([`crate::memory::ledger::DeviceLedgers::host_backing`]),
@@ -1151,18 +1148,16 @@ impl ResidencyStore {
             programs,
             execution,
             domain,
-            ledgers.changes().clone(),
-            Some(ledgers.clone()),
+            ledgers.clone(),
             None,
             pools,
         )
     }
 
-    /// Construct a target residency store for the two-phase streamed-bank
-    /// import (`load_target_without_bank` -> `release_upload` ->
-    /// `prepare_target_bank` -> `open_target_bank`): `weights` holds only
-    /// non-banked target weights beside the transient upload window, so bank
-    /// record and host-tier splits happen later on the bank's own `Held` claim.
+    /// Construct a target residency store for a target without an open expert
+    /// bank (either whole-resident non-banked targets or the first phase of a
+    /// two-phase streamed-bank import: `load_target_without_bank` ->
+    /// `release_upload` -> `prepare_target_bank` -> `open_target_bank`).
     pub fn for_target_without_bank(
         device: Rc<Device>,
         programs: Rc<crate::native::AttestedPrograms>,
@@ -1176,8 +1171,7 @@ impl ResidencyStore {
             programs,
             execution,
             domain,
-            ledgers.changes().clone(),
-            Some(ledgers.clone()),
+            ledgers.clone(),
             None,
             pools,
         )
@@ -1195,18 +1189,18 @@ impl ResidencyStore {
         drop(self.upload.get_mut().take());
     }
 
-    /// The store of a component that opens no expert bank (the vision
-    /// tower's): its plan holds none, so no bank opens through it, with or
-    /// without a host tier's backing.
+    /// The store of an optional component that opens no expert bank (e.g., the
+    /// vision tower): its plan strips any expert bank, while retaining
+    /// `ledgers` so every store and component loader shares one ledger scope.
     pub fn for_component(
         device: Rc<Device>,
         programs: Rc<crate::native::AttestedPrograms>,
         execution: ExecutionPlan,
         domain: ResourceDomainId,
-        changes: std::sync::Arc<crate::memory::ledger::Changes>,
+        ledgers: &crate::memory::ledger::DeviceLedgers,
         pools: crate::experts::LoadPools,
     ) -> Result<Self, WeightImportError> {
-        Self::make(device, programs, execution.without_expert_bank(), domain, changes, None, None, pools)
+        Self::make(device, programs, execution.without_expert_bank(), domain, ledgers.clone(), None, pools)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1215,8 +1209,7 @@ impl ResidencyStore {
         programs: Rc<crate::native::AttestedPrograms>,
         execution: ExecutionPlan,
         domain: ResourceDomainId,
-        changes: std::sync::Arc<crate::memory::ledger::Changes>,
-        ledgers: Option<crate::memory::ledger::DeviceLedgers>,
+        ledgers: crate::memory::ledger::DeviceLedgers,
         host_backing: Option<crate::memory::ledger::Claim>,
         pools: crate::experts::LoadPools,
     ) -> Result<Self, WeightImportError> {
@@ -1239,7 +1232,6 @@ impl ResidencyStore {
             import_progress: None,
             kept_table_rows: None,
             cpu_site: Default::default(),
-            changes,
             ledgers,
             host_backing,
             upload: RefCell::new(None),
@@ -1290,9 +1282,14 @@ impl ResidencyStore {
         self.resident.clone()
     }
 
-    /// Device ledgers captured when this store was opened for a target bank.
-    pub(crate) fn ledgers(&self) -> Option<&crate::memory::ledger::DeviceLedgers> {
-        self.ledgers.as_ref()
+    /// Device ledgers of this store's load scope.
+    pub(crate) fn ledgers(&self) -> &crate::memory::ledger::DeviceLedgers {
+        &self.ledgers
+    }
+
+    /// Changes coordinator of this store's ledgers' scope.
+    pub(crate) fn changes(&self) -> &std::sync::Arc<crate::memory::ledger::Changes> {
+        self.ledgers.changes()
     }
 
     pub fn import_report(&self) -> ImportReport {
@@ -1641,7 +1638,7 @@ impl ResidencyStore {
             lines,
             &self.cpu_site,
             self.pools.clone(),
-            (self.changes.clone(), self.host_backing.take()),
+            (self.changes().clone(), self.host_backing.take()),
             place_process,
             home_importer,
         )?;
@@ -2330,7 +2327,7 @@ impl ResidencyStore {
                 .split_bank_growth_records(bank_claim, execution.load())
                 .map_err(crate::ResidencyError::Invalid)?;
         }
-        self.ledgers = Some(ledgers.clone());
+        self.ledgers = ledgers.clone();
         self.execution = execution;
         Ok(())
     }
@@ -2346,6 +2343,7 @@ impl ResidencyStore {
         target.bank = self
             .open_expert_bank(charges, package.target(), package.draft())
             .map_err(crate::ResidencyError::from)?;
+        target.ledgers = self.ledgers.clone();
         Ok(())
     }
 
@@ -2608,6 +2606,11 @@ impl<T: Clone> ComponentLoader<T> {
         store.resident.bytes(store.importer)
     }
 
+    /// The ledger `Changes` coordinator of this component's residency store.
+    pub(crate) fn changes(&self) -> std::sync::Arc<crate::memory::ledger::Changes> {
+        self.store.borrow().changes().clone()
+    }
+
     /// Drop the imports the component brought into its cache; another
     /// component's it found there stay resident with their storage identity.
     pub fn unload(&self) {
@@ -2616,7 +2619,7 @@ impl<T: Clone> ComponentLoader<T> {
         }
         let store = self.store.borrow();
         // The import's free and its claims' release are one change.
-        store.changes.clone().change(|_| {
+        store.changes().clone().change(|_| {
             store.resident.release(store.importer);
             self.claims.borrow_mut().clear();
         });
@@ -2641,7 +2644,7 @@ impl<T: Clone> ComponentLoader<T> {
         };
         *self.cached.borrow_mut() = None;
         let store = self.store.borrow();
-        store.changes.clone().change(|_| {
+        store.changes().clone().change(|_| {
             store.resident.release(store.importer);
             self.claims.borrow_mut().clear();
         });
@@ -2706,7 +2709,7 @@ impl<T: Clone> ComponentLoader<T> {
             Err(error) => {
                 *self.cached.borrow_mut() = None;
                 let store = self.store.borrow();
-                store.changes.clone().change(|_| {
+                store.changes().clone().change(|_| {
                     store.resident.release(importer);
                 });
                 Err((error, parked))
@@ -2816,7 +2819,7 @@ impl<T: Clone> ComponentLoader<T> {
                 // never poison `self.cached` on transient allocation, capacity,
                 // or submit refusals so a retry after VRAM reclaim can succeed.
                 let store = self.store.borrow();
-                store.changes.clone().change(|_| {
+                store.changes().clone().change(|_| {
                     store.resident.release(store.importer);
                 });
                 let transient = matches!(

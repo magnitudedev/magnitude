@@ -4194,7 +4194,7 @@ mod tests {
                     Rc::clone(&attested_rc),
                     (*exec_plan).clone(),
                     domain_id.clone(),
-                    ledgers.changes().clone(),
+                    &ledgers,
                     pools.clone(),
                 )
                 .unwrap();
@@ -4229,12 +4229,12 @@ mod tests {
                     )
                 })
                 .unwrap();
-            let mut store = ResidencyStore::for_component(
+            let mut store = ResidencyStore::for_target_without_bank(
                 Rc::new(device.clone()),
                 Rc::clone(&attested_rc),
                 (*exec_plan).clone(),
                 domain_id,
-                ledgers.changes().clone(),
+                &ledgers,
                 pools,
             )
             .unwrap();

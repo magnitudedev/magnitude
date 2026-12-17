@@ -1452,12 +1452,12 @@ fn non_cuda_p2_sharded_mesh_executor_prefill_and_decode_matches_p1() {
                 )
             })
             .expect("host_tables");
-        let mut store = ResidencyStore::for_component(
+        let mut store = ResidencyStore::for_target_without_bank(
             Rc::new(device.clone()),
             Rc::clone(&attested_rc),
             execution_plan,
             domain_id,
-            ledgers.changes().clone(),
+            &ledgers,
             pools,
         )
         .expect("ResidencyStore");
@@ -1873,12 +1873,12 @@ fn non_cuda_p3_full_model_resident_dense_ffn_matches_p1() {
                 )
             })
             .expect("host_tables");
-        let mut store = ResidencyStore::for_component(
+        let mut store = ResidencyStore::for_target_without_bank(
             Rc::new(device.clone()),
             Rc::clone(&attested_rc),
             execution_plan,
             domain_id,
-            ledgers.changes().clone(),
+            &ledgers,
             pools,
         )
         .expect("ResidencyStore");
@@ -2480,7 +2480,7 @@ fn non_cuda_p2_sharded_vision_encode_and_overlay_matches_p1() {
                 Rc::clone(&attested_rc),
                 execution_plan.clone(),
                 domain_id.clone(),
-                ledgers.changes().clone(),
+                &ledgers,
                 pools.clone(),
             )
             .expect("vision ResidencyStore");
@@ -2515,12 +2515,12 @@ fn non_cuda_p2_sharded_vision_encode_and_overlay_matches_p1() {
                 )
             })
             .expect("host_tables");
-        let mut store = ResidencyStore::for_component(
+        let mut store = ResidencyStore::for_target_without_bank(
             Rc::new(device.clone()),
             Rc::clone(&attested_rc),
             execution_plan,
             domain_id,
-            ledgers.changes().clone(),
+            &ledgers,
             pools,
         )
         .expect("ResidencyStore");
@@ -2828,6 +2828,7 @@ fn build_p2_cpu_sharded_executor(
 
     let numerical_profile = crate::ResolvedNumericalProfile::standard();
     let scope = crate::memory::ledger::Ledgers::new();
+    scope.changes().strict();
     let mut rank_inits = Vec::with_capacity(2);
     for ((rank, device, base_draft, sharded_def, sharded_load), readout_vocab) in
         staged.into_iter().zip(readout_vocabs)
@@ -2895,12 +2896,12 @@ fn build_p2_cpu_sharded_executor(
                 )
             })
             .expect("host_tables");
-        let mut store = ResidencyStore::for_component(
+        let mut store = ResidencyStore::for_target_without_bank(
             Rc::new(device.clone()),
             Rc::clone(&attested_rc),
             execution_plan,
             domain_id,
-            ledgers.changes().clone(),
+            &ledgers,
             pools,
         )
         .expect("ResidencyStore");
@@ -3918,6 +3919,7 @@ fn p4_sharded_dflash2_shared_output_prepare_bind_and_draft() {
 
     let numerical_profile = crate::ResolvedNumericalProfile::standard();
     let scope = crate::memory::ledger::Ledgers::new();
+    scope.changes().strict();
     let mut rank_inits = Vec::with_capacity(P);
     for ((rank, device, method, base_draft, sharded_def, sharded_load), readout_vocab) in
         staged.into_iter().zip(readout_vocabs)
@@ -3992,7 +3994,7 @@ fn p4_sharded_dflash2_shared_output_prepare_bind_and_draft() {
                 Rc::clone(&attested_rc),
                 execution_plan.clone(),
                 domain_id.clone(),
-                ledgers.changes().clone(),
+                &ledgers,
                 pools.clone(),
             )
             .expect("drafter store");
@@ -4031,12 +4033,12 @@ fn p4_sharded_dflash2_shared_output_prepare_bind_and_draft() {
                 )
             })
             .expect("host_tables");
-        let mut store = ResidencyStore::for_component(
+        let mut store = ResidencyStore::for_target_without_bank(
             Rc::new(device.clone()),
             Rc::clone(&attested_rc),
             execution_plan.clone(),
             domain_id,
-            ledgers.changes().clone(),
+            &ledgers,
             pools,
         )
         .expect("target store");
@@ -5018,15 +5020,15 @@ fn inkling2_looped_nvfp4_mxfp8_expert_owned_p2_parity() {
                     )
                 })
                 .expect("host_tables");
-            let mut store = ResidencyStore::for_component(
+            let mut store = ResidencyStore::for_target_without_bank(
                 Rc::new(device.clone()),
                 Rc::clone(&attested_rc),
                 execution_plan,
                 domain_id,
-                ledgers.changes().clone(),
+                &ledgers,
                 pools,
             )
-            .expect("ResidencyStore::for_component");
+            .expect("ResidencyStore::for_target_without_bank");
             let resident = store
                 .load_target_without_bank_for_owned_experts(
                     &charges,
@@ -5593,6 +5595,7 @@ fn p2_sharded_dflash2_multi_token_prefill_speculative_decode_shared_workspace_an
 
     let numerical_profile = crate::ResolvedNumericalProfile::standard();
     let scope = crate::memory::ledger::Ledgers::new();
+    scope.changes().strict();
     let mut rank_inits = Vec::with_capacity(P);
     for ((rank, device, method, base_draft, sharded_def, sharded_load), readout_vocab) in
         staged.into_iter().zip(readout_vocabs)
@@ -5665,7 +5668,7 @@ fn p2_sharded_dflash2_multi_token_prefill_speculative_decode_shared_workspace_an
                 Rc::clone(&attested_rc),
                 execution_plan.clone(),
                 domain_id.clone(),
-                ledgers.changes().clone(),
+                &ledgers,
                 pools.clone(),
             )
             .expect("drafter store");
@@ -5704,12 +5707,12 @@ fn p2_sharded_dflash2_multi_token_prefill_speculative_decode_shared_workspace_an
                 )
             })
             .expect("host_tables");
-        let mut store = ResidencyStore::for_component(
+        let mut store = ResidencyStore::for_target_without_bank(
             Rc::new(device.clone()),
             Rc::clone(&attested_rc),
             execution_plan.clone(),
             domain_id,
-            ledgers.changes().clone(),
+            &ledgers,
             pools,
         )
         .expect("target store");
@@ -6207,4 +6210,326 @@ fn p2_qwen4exp_low_rank_hc_rank1_execution_planner_prepares_both_ranks() {
             }
         }
     }
+}
+
+/// Regression test for the `P >= 2` non-banked multi-GPU ledger-owner panic:
+/// when all ranks fit whole-resident without an `ExpertBank`, each rank's
+/// `ResidencyStore` / `ResidentTarget` must still retain its `DeviceLedgers`
+/// so `ShardedMeshExecutor::load` registers thread `Owner` guards on the
+/// execution worker thread after per-rank loader guards drop.
+///
+/// In a strict `Ledgers` scope (matching `Ledgers::process()`), verifies:
+/// 1. `changes.change(...)` succeeds on the execution worker thread while the
+///    non-banked `ShardedMeshExecutor` is live (covering lazy rank-0 drafter
+///    and vision `ComponentLoader` error/unload rollbacks).
+/// 2. `changes.change(...)` from a different thread still panics.
+/// 3. After dropping the executor, `changes.change(...)` on the worker thread
+///    panics (no leaked `Owner` entries).
+#[test]
+fn non_banked_sharded_executor_owns_ledgers_on_worker_thread_in_strict_scope() {
+    use crate::domain::fixtures::loaded::fixture_with;
+    use crate::memory::{
+        ledger::{CommittedKind, DeviceLedgers, LoadShape},
+        ClaimDemand,
+    };
+    use crate::planning::fixtures::{fixture_definition, fixture_manifest};
+    use crate::{
+        AttestedPrograms, ComponentSelection, DeviceReader, ExecutionPath, ExecutionPlanner,
+        LoadPools, MachineReading, PlannedMethod, ResidencyStore, ResourceDomainId,
+        ResourcePlanner, TuningContext, TuningSettings, UnpreparedUnits, UnreportedTuning,
+    };
+    use magnitude_cost_model::{
+        solve_placement, DeviceCapability, InterconnectKind, LinkCurve, ModelGeometry,
+        PlacementInput, WorkloadPrior,
+    };
+    use magnitude_family_contracts::{WeightKind, WeightRole, WeightScope};
+    use magnitude_state::KvCodec;
+    use seismic::{BackendName, Charges, Grid};
+    use std::rc::Rc;
+
+    struct CleanupDir(std::path::PathBuf);
+    impl Drop for CleanupDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let handle = std::thread::Builder::new()
+        .name("test-magnitude-execution".into())
+        .spawn(move || {
+            let f32_manifest = |def: &magnitude_family_contracts::ModelDefinition| {
+                let mut m = fixture_manifest(def);
+                let mut offset = 0u64;
+                for t in &mut m.target.tensors {
+                    t.encoding = Encoding::F32;
+                    t.nbytes = t.shape.iter().product::<u64>() * 4;
+                    t.offset = offset;
+                    offset += t.nbytes;
+                }
+                m
+            };
+            let mut def_f16 = fixture_definition();
+            def_f16.decoder.activation_dtype = magnitude_family_contracts::ActivationDType::F16;
+            let (directory, definition, package) =
+                fixture_with("non-banked-ledger-owner", def_f16, f32_manifest);
+            let _cleanup = CleanupDir(directory);
+
+            let catalog = seismic::Devices::discover(&[]).expect("discover devices");
+            let cpu0 = crate::test_support::open_backend(&catalog, BackendName::Cpu)
+                .expect("open CPU rank 0");
+            let cpu1 = crate::test_support::open_backend(&catalog, BackendName::Cpu)
+                .expect("open CPU rank 1");
+            let devices = vec![cpu0, cpu1];
+            let device_group = DeviceGroup::from_devices(devices.clone())
+                .expect("DeviceGroup::from_devices P=2 CPU");
+
+            let vocab = definition.decoder.vocabulary;
+            let hidden = definition.decoder.hidden;
+            let layers = definition.decoder.blocks.len() as u64;
+            let dev_cap = DeviceCapability::measured(100e9, 1e12, 4u64 << 30, 5e-6);
+            let geom = ModelGeometry::dense(hidden, 128, 1, 2, layers, vocab, 4.0, 64);
+            let link = LinkCurve::single_regime(InterconnectKind::NvLink, 0.0, 1e12, 0.0);
+            let mut placement = solve_placement(&PlacementInput::two_device(
+                [dev_cap.clone(), dev_cap],
+                link,
+                geom,
+                64 << 20,
+                WorkloadPrior::default(),
+            ))
+            .expect("solve P=2 placement");
+            placement.sublayers.attention.q_head_ranges = vec![
+                magnitude_cost_model::IndexRange::new(0, 1),
+                magnitude_cost_model::IndexRange::new(1, 2),
+            ];
+            placement.sublayers.attention.kv_head_ranges = vec![
+                magnitude_cost_model::IndexRange::new(0, 1),
+                magnitude_cost_model::IndexRange::new(0, 1),
+            ];
+            placement.sublayers.attention.kv_replicated = true;
+            placement.sublayers.vocab.ranges = vec![
+                magnitude_cost_model::IndexRange::new(0, vocab / 2),
+                magnitude_cost_model::IndexRange::new(vocab / 2, vocab),
+            ];
+
+            let mut shard_plan =
+                MeshShardPlan::from_definition(&definition, &placement).expect("MeshShardPlan");
+            let target_artifact = package.target();
+            let resolve_encoding =
+                |w: &crate::WeightPlan| -> Result<(Encoding, Option<Grid>), crate::PlanError> {
+                    let info = target_artifact
+                        .tensor(&w.descriptor.name)
+                        .map_err(|e| crate::PlanError::ResourcePlanning(e.to_string()))?;
+                    Ok((info.encoding, None))
+                };
+
+            let release = crate::platform::ReleaseRate::of_machine(None);
+            let selected_cpu = crate::platform::select_device(
+                &catalog,
+                ExecutionPath::Native,
+                crate::platform::DeviceRequest::Backend(BackendName::Cpu),
+                &release,
+            )
+            .expect("select CPU device");
+            let pkg_manifest = package.manifest();
+            let max_rows = definition.decoder.context_limit;
+
+            let mut staged = Vec::with_capacity(2);
+            for (rank, device) in devices.iter().enumerate() {
+                let base_draft = ExecutionPlanner::prepare(
+                    &selected_cpu,
+                    &pkg_manifest,
+                    &definition,
+                    ComponentSelection {
+                        head: false,
+                        vision: false,
+                    },
+                    ExecutionPath::Native,
+                    PlannedMethod::Plain,
+                    KvCodec::Dense,
+                    default_sharded_limits(max_rows),
+                )
+                .expect("prepare base draft");
+                let sharded_def = shard_model_definition(&definition, &shard_plan, rank)
+                    .expect("shard_model_definition");
+                let sharded_load = base_draft
+                    .load()
+                    .sliced_for_rank(&shard_plan, rank, &resolve_encoding)
+                    .expect("sliced_for_rank");
+                staged.push((rank, device.clone(), base_draft, sharded_def, sharded_load));
+            }
+
+            let output_role = WeightRole {
+                scope: WeightScope::Target,
+                kind: WeightKind::Output,
+            };
+            let output_plans: Vec<&crate::WeightPlan> = staged
+                .iter()
+                .map(|(_, _, _, _, load)| {
+                    load.weights()
+                        .find(|w| w.role == output_role)
+                        .expect("output weight plan")
+                })
+                .collect();
+            let (_, readout_vocabs) =
+                resolve_readout_vocab(&mut shard_plan, &output_plans, |r, start, end| {
+                    output_plans[r]
+                        .resident
+                        .can_slice_leading(&output_plans[r].shape, start, end)
+                })
+                .expect("resolve_readout_vocab");
+
+            let numerical_profile = crate::ResolvedNumericalProfile::standard();
+            let ledgers_scope = crate::memory::ledger::Ledgers::new();
+            // Enforce production `Ledgers::process()` owner-thread invariant.
+            ledgers_scope.changes().strict();
+
+            let mut rank_inits = Vec::with_capacity(2);
+            for ((rank, device, base_draft, sharded_def, sharded_load), readout_vocab) in
+                staged.into_iter().zip(readout_vocabs)
+            {
+                let state_plan = plan_sharded_state(
+                    &sharded_def,
+                    &sharded_load,
+                    KvCodec::Dense,
+                    max_rows,
+                    1u64 << 30,
+                )
+                .expect("plan_sharded_state");
+                let draft = base_draft
+                    .with_sharded_load(&sharded_def, sharded_load.clone())
+                    .expect("with_sharded_load");
+                let charges = Charges::tally(&device);
+                let owned_experts = shard_plan.ranks[rank].physical_owned_experts_len();
+                let prepare_def = definition_for_readout_prepare_with_owned(
+                    &sharded_def,
+                    readout_vocab,
+                    owned_experts,
+                )
+                .expect("prepare_def");
+                let attested = AttestedPrograms::prepare_draft(
+                    &draft,
+                    &charges,
+                    TuningContext {
+                        definition: &prepare_def,
+                        weights: package.as_ref(),
+                        observer: &UnreportedTuning,
+                        cache: None,
+                        numerical_profile,
+                        settings: TuningSettings::STANDARD,
+                    },
+                    UnpreparedUnits::ServeDefaults,
+                )
+                .expect("prepare_draft");
+                let resources =
+                    ResourcePlanner::plan_sharded(state_plan.clone()).expect("plan_sharded");
+                let execution_plan = draft.admit(resources).expect("admit");
+                assert!(
+                    execution_plan.load().expert_bank().is_none(),
+                    "test must exercise the non-banked sharded rank path"
+                );
+                let attested_rc = Rc::new(attested);
+                let reader = DeviceReader::open(
+                    Rc::new(MachineReading::new(Rc::new(
+                        seismic::Devices::discover(&[]).expect("discover"),
+                    ))),
+                    release,
+                    Rc::new(device.clone()),
+                )
+                .expect("DeviceReader");
+                let (ledgers, reading) = reader.read_opened(DeviceLedgers::open_in_rank(
+                    &ledgers_scope,
+                    &device,
+                    std::sync::Arc::new(LoadShape { stores: Vec::new() }),
+                    rank as u32,
+                ));
+                // Matches `load_sharded_rank`: this guard drops at the end of the
+                // rank-loading scope before `ShardedMeshExecutor::load` runs.
+                let _loader_owner = ledgers.changes().own();
+                let pools = LoadPools::open_at(&device, &ledgers, Some(&reading), &execution_plan)
+                    .expect("pools");
+                let domain_id =
+                    ResourceDomainId::new(format!("non-banked-rank-{rank}")).expect("domain_id");
+                let host_tables = ledgers
+                    .changes()
+                    .back(|claiming| {
+                        ledgers.claim_at(
+                            &claiming,
+                            &reading,
+                            &device,
+                            CommittedKind::Component,
+                            ClaimDemand::default(),
+                        )
+                    })
+                    .expect("host_tables");
+                let mut store = ResidencyStore::for_target_without_bank(
+                    Rc::new(device.clone()),
+                    Rc::clone(&attested_rc),
+                    execution_plan,
+                    domain_id,
+                    &ledgers,
+                    pools,
+                )
+                .expect("ResidencyStore");
+                let resident = store
+                    .load_target_without_bank_for_owned_experts(
+                        &charges,
+                        &sharded_def,
+                        package.as_ref(),
+                        &host_tables,
+                        Box::new(|_, _| {}),
+                        owned_experts,
+                    )
+                    .expect("load_target_without_bank_for_owned_experts");
+                rank_inits.push(ShardedRankInit {
+                    rank,
+                    device,
+                    definition: sharded_def,
+                    load_plan: sharded_load,
+                    resident,
+                    attested: attested_rc,
+                    state_plan,
+                    readout_vocab,
+                    vision: None,
+                    drafter: None,
+                });
+            }
+
+            // All `_loader_owner` guards have dropped; `ShardedMeshExecutor::load`
+            // must acquire its own `Owner` guards for every non-banked rank.
+            let mesh = ShardedMeshExecutor::load(device_group, shard_plan, rank_inits, 256)
+                .expect("ShardedMeshExecutor::load P=2 non-banked");
+
+            // 1. Owner's change on the worker thread while `mesh` is alive must succeed
+            //    (this is the exact `Changes::change` path hit by lazy drafter/vision
+            //    `ComponentLoader` rollback/unload on `magnitude-execution`).
+            let entered = ledgers_scope.changes().change(|_| true);
+            assert!(entered);
+
+            // 2. Owner's change from an unrelated thread must still fail strictly.
+            let foreign_changes = ledgers_scope.changes().clone();
+            let foreign_result = std::thread::spawn(move || {
+                foreign_changes.change(|_| ());
+            })
+            .join();
+            assert!(
+                foreign_result.is_err(),
+                "owner's change off the executor thread must still panic in strict mode"
+            );
+
+            // 3. Dropping `mesh` must drop all `_ledger_owners` cleanly so no stale
+            //    thread ownership remains.
+            drop(mesh);
+            let after_drop = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                ledgers_scope.changes().change(|_| ());
+            }));
+            assert!(
+                after_drop.is_err(),
+                "owner's change after dropping ShardedMeshExecutor must panic in strict mode"
+            );
+        })
+        .expect("spawn worker thread");
+
+    handle
+        .join()
+        .expect("non-banked sharded executor worker thread panicked");
 }
