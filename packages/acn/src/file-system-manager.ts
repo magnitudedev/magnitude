@@ -1,5 +1,5 @@
-import * as Command from "@effect/platform/Command"
-import * as CommandExecutor from "@effect/platform/CommandExecutor"
+import { spawn } from "node:child_process"
+import { existsSync } from "node:fs"
 import type { PlatformError } from "@effect/platform/Error"
 import * as FileSystem from "@effect/platform/FileSystem"
 import * as Path from "@effect/platform/Path"
@@ -16,8 +16,6 @@ import {
   PathNotDirectory,
   PathNotFile,
   RelativePathSchema,
-  RevealFailed,
-  RevealUnsupported,
   type AbsolutePath,
   type DirectoryPath,
   type RelativePath,
@@ -149,9 +147,11 @@ export interface FileSystemManager {
    */
   readonly watchHostFile: (path: AbsolutePath) => Stream.Stream<FileWatchEvent>
   readonly listHostSubdirectories: (parent: AbsolutePath) => Effect.Effect<SubdirectoryListing>
-  readonly revealDirectory: (
-    path: DirectoryPath,
-  ) => Effect.Effect<void, RevealUnsupported | RevealFailed>
+  /** Hands a path to the operating system's file opener, or reveals it in the file manager. */
+  readonly openPath: (
+    path: string,
+    reveal: boolean,
+  ) => Effect.Effect<void, FileNotFound | FileSystemUnavailable>
 }
 
 export const FileSystemManager = Context.GenericTag<FileSystemManager>("acn/FileSystemManager")
@@ -161,13 +161,12 @@ const decodeDirectoryPath = Schema.decodeUnknown(DirectoryPathSchema)
 export const FileSystemManagerLive: Layer.Layer<
   FileSystemManager,
   never,
-  FileSystem.FileSystem | Path.Path | CommandExecutor.CommandExecutor
+  FileSystem.FileSystem | Path.Path
 > = Layer.effect(
   FileSystemManager,
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem
     const paths = yield* Path.Path
-    const executor = yield* CommandExecutor.CommandExecutor
     const homeDirectory = process.env.HOME ?? process.env.USERPROFILE ?? null
 
     const unavailable = (path: string) => (_error: PlatformError) =>
@@ -556,17 +555,16 @@ export const FileSystemManagerLive: Layer.Layer<
       }),
       watchHostFile,
       listHostSubdirectories,
-      revealDirectory: Effect.fn("acn.file-system-manager.reveal-directory")(function* (cwd) {
-        const command = process.platform === "darwin"
-          ? Command.make("open", "-R", cwd)
-          : process.platform === "linux"
-            ? Command.make("xdg-open", cwd)
-            : null
-        if (command === null) return yield* new RevealUnsupported()
-        const exitCode = yield* Effect.scoped(
-          executor.start(command).pipe(Effect.flatMap((process) => process.exitCode)),
-        ).pipe(Effect.mapError(() => new RevealFailed({ path: cwd })))
-        if (exitCode !== 0) return yield* new RevealFailed({ path: cwd })
+      openPath: Effect.fn("acn.file-system-manager.open-path")(function* (target, reveal) {
+        if (!existsSync(target)) return yield* new FileNotFound({ path: target })
+        const [command, args]: [string, ReadonlyArray<string>] =
+          process.platform === "darwin" ? ["open", reveal ? ["-R", target] : [target]]
+          : process.platform === "win32" ? ["explorer.exe", [reveal ? `/select,${target}` : target]]
+          : ["xdg-open", [reveal ? paths.dirname(target) : target]]
+        yield* Effect.try({
+          try: () => spawn(command, args, { detached: true, stdio: "ignore" }).unref(),
+          catch: () => new FileSystemUnavailable({ path: target }),
+        })
       }),
     })
   }),

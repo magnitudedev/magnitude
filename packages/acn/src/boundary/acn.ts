@@ -1,11 +1,9 @@
 import { AgentInference, Sessions } from "@magnitudedev/agent";
 import { ModelDefaultsStore } from "../model-defaults";
 import { ServingUsage } from "../serving-usage";
-import { AcnRpcGroup, FileNotFound, FileSystemUnavailable } from "@magnitudedev/acn-protocol";
-import { spawn } from "node:child_process";
-import { existsSync } from "node:fs";
+import { AcnRpcGroup } from "@magnitudedev/acn-protocol";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { Cause, Chunk, Effect, Stream } from "effect";
 import { InferenceActivity } from "../inference-activity";
 import { ACN_VERSION } from "../version";
@@ -27,21 +25,6 @@ import { HuggingFaceAccount } from "../hugging-face-account";
 
 /** A file request's folder, where `~` is the home folder of the user running Magnitude. */
 const homeRelative = (cwd: string) => cwd === "~" ? homedir() : cwd.startsWith("~/") ? join(homedir(), cwd.slice(2)) : cwd;
-
-/** Hands a path to the operating system's file opener, or reveals it in the file manager. */
-const launchOpener = (path: string, reveal: boolean) => {
-  const target = homeRelative(path);
-  const [command, args]: [string, ReadonlyArray<string>] =
-    process.platform === "darwin" ? ["open", reveal ? ["-R", target] : [target]]
-    : process.platform === "win32" ? ["explorer.exe", [reveal ? `/select,${target}` : target]]
-    : ["xdg-open", [reveal ? dirname(target) : target]];
-  return Effect.suspend(() => existsSync(target) ? Effect.void : Effect.fail(new FileNotFound({ path }))).pipe(
-    Effect.zipRight(Effect.try({
-      try: () => spawn(command, args, { detached: true, stdio: "ignore" }).unref(),
-      catch: () => new FileSystemUnavailable({ path }),
-    })),
-  );
-};
 
 /** Exhaustive server implementation of the composed ACN boundary. */
 export const AcnBoundaryLive = AcnRpcGroup.toLayer(Effect.gen(function* () {
@@ -105,13 +88,12 @@ export const AcnBoundaryLive = AcnRpcGroup.toLayer(Effect.gen(function* () {
       )),
       SendNow: ({ sessionId, messageId }) => observeRpcDefects("SendNow", sessions.sendNow(sessionId, messageId)),
       WithdrawMessage: ({ sessionId, messageId }) => observeRpcDefects("WithdrawMessage", sessions.withdraw(sessionId, messageId)),
-      StopTurn: ({ sessionId, stopId }) => observeRpcDefects("StopTurn", sessions.stop(sessionId, stopId)),
-      SelectModel: ({ sessionId, model }) => observeRpcDefects("SelectModel", sessions.selectModel(sessionId, model)),
+      StopTurn: ({ sessionId, turnId }) => observeRpcDefects("StopTurn", sessions.stop(sessionId, turnId)),
       RenameSession: ({ sessionId, from, title }) => observeRpcDefects("RenameSession", sessions.rename(sessionId, from, title)),
       RemoveSession: ({ sessionId }) => observeRpcDefects("RemoveSession", sessions.remove(sessionId)),
       WatchSession: ({ sessionId }) => observeRpcStreamDefects("WatchSession", sessions.watch(sessionId)),
-      ReadToolOutput: ({ sessionId, callId, offset, limit }) => observeRpcDefects("ReadToolOutput", sessions.readToolOutput(sessionId, callId, offset, limit)),
-      ReadAttachment: ({ sessionId, attachmentId }) => observeRpcDefects("ReadAttachment", sessions.readAttachment(sessionId, attachmentId)),
+      ReadToolOutput: ({ sessionId, blobId, offset, limit }) => observeRpcDefects("ReadToolOutput", sessions.readToolOutput(sessionId, blobId, offset, limit)),
+      ReadBlob: ({ sessionId, blobId }) => observeRpcDefects("ReadBlob", sessions.readBlob(sessionId, blobId)),
       ListModelDefaults: () => observeRpcDefects("ListModelDefaults", modelDefaults.list),
       SaveModelDefaults: ({ model, defaults }) => observeRpcDefects("SaveModelDefaults", modelDefaults.save(model, defaults)),
       ClearModelDefaults: ({ model }) => observeRpcDefects("ClearModelDefaults", modelDefaults.clear(model)),
@@ -351,9 +333,9 @@ export const AcnBoundaryLive = AcnRpcGroup.toLayer(Effect.gen(function* () {
       SearchDirectories: ({ query, limit }) =>
         observeRpcDefects("SearchDirectories", fileMentionSearcher.searchDirectories({ query, limit })),
 
-      OpenPath: ({ path }) => observeRpcDefects("OpenPath", launchOpener(path, false)),
+      OpenPath: ({ path }) => observeRpcDefects("OpenPath", fileSystemManager.openPath(homeRelative(path), false)),
 
-      RevealPath: ({ path }) => observeRpcDefects("RevealPath", launchOpener(path, true)),
+      RevealPath: ({ path }) => observeRpcDefects("RevealPath", fileSystemManager.openPath(homeRelative(path), true)),
 
       // Streams
       StreamChanges: () => observeRpcStreamDefects("StreamChanges", changes.stream),

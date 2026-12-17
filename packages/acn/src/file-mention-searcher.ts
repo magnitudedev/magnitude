@@ -15,11 +15,9 @@ import {
   FileAccessDenied,
   FileNotFound,
   type InvalidDirectoryPath,
-  type MentionAttachment,
   type MentionCandidate,
   type PathNotDirectory,
   type PathNotFile,
-  type RawMentionOccurrence,
   type ReadFileResult,
   type ResolvePathResult,
   type SearchDirectoriesResult,
@@ -28,9 +26,8 @@ import {
 } from "@magnitudedev/acn-protocol"
 import { createHash } from "node:crypto"
 import { homedir } from "node:os"
-import { createId } from "@magnitudedev/generate-id"
 import { resolveRgPath } from "@magnitudedev/ripgrep"
-import { Chunk, Context, Data, Effect, Layer, Option, Stream } from "effect"
+import { Chunk, Context, Effect, Layer, Option, Stream } from "effect"
 import { FileSystemManager, type ResolveContainedPathError } from "./file-system-manager"
 
 export type TraversalError =
@@ -54,12 +51,6 @@ export type ReadHostFileError =
   | FileAccessDenied
   | PathNotFile
   | FileSystemUnavailable
-
-/** A client supplied an impossible mention span (ACN-internal, not wire). */
-export class InvalidMentionPlacement extends Data.TaggedError("InvalidMentionPlacement")<{
-  readonly start: number
-  readonly end: number
-}> {}
 
 export interface FileMentionSearcher {
   readonly listFiles: (cwd: DirectoryPath, request: {
@@ -103,12 +94,6 @@ export interface FileMentionSearcher {
     cwd: DirectoryPath,
     path: string,
   ) => Stream.Stream<WatchFileEvent, InvalidDirectoryPath>
-  readonly collectMentionOccurrences: (input: {
-    readonly cwd: DirectoryPath
-    readonly scratchpadPath: string
-    readonly content: string
-    readonly provided: ReadonlyArray<RawMentionOccurrence>
-  }) => Effect.Effect<ReadonlyArray<RawMentionOccurrence>, InvalidMentionPlacement>
 }
 
 export const FileMentionSearcher = Context.GenericTag<FileMentionSearcher>(
@@ -121,8 +106,6 @@ export const FileMentionSearcher = Context.GenericTag<FileMentionSearcher>(
 
 /** The SHA-256 (hex) of text as UTF-8, which is how a client names the version of a file it edited. */
 const sha256 = (text: string) => createHash("sha256").update(text, "utf8").digest("hex")
-
-const TRAILING_PUNCTUATION = new Set([".", ",", ";", "!", "?", ")", "]", "}"])
 
 const BINARY_EXTENSIONS = new Set([
   ".exe", ".dll", ".so", ".o", ".pyc", ".class", ".jar", ".zip", ".tar", ".gz", ".bin", ".dat",
@@ -252,125 +235,6 @@ function isPathPrefix(query: string): boolean {
     || query.includes("/")
 }
 
-// ---------------------------------------------------------------------------
-// Pure mention-text helpers
-// ---------------------------------------------------------------------------
-
-function looksFileLike(raw: string): boolean {
-  return raw.includes("/")
-    || raw.includes(".")
-    || raw.includes("~")
-    || /:\d+(?:-\d+)?$/.test(raw)
-}
-
-function maskCode(text: string): string {
-  // Mention placements use JavaScript string offsets (UTF-16 code units).
-  // split("") preserves that coordinate system; spreading would collapse
-  // surrogate pairs and shift every span after an astral character.
-  const chars = text.split("")
-  let index = 0
-  let inFence = false
-  let lineStart = true
-
-  while (index < chars.length) {
-    if (lineStart) {
-      const rest = chars.slice(index).join("")
-      if (/^([ \t]*)(```|~~~)/.test(rest)) inFence = !inFence
-    }
-    if (inFence) {
-      if (chars[index] !== "\n") chars[index] = " "
-      lineStart = chars[index] === "\n"
-      index++
-      continue
-    }
-    if (chars[index] === "`") {
-      const start = index
-      index++
-      while (index < chars.length && chars[index] !== "`") index++
-      if (index < chars.length) {
-        for (let masked = start; masked <= index; masked++) {
-          if (chars[masked] !== "\n") chars[masked] = " "
-        }
-        index++
-        continue
-      }
-    }
-    lineStart = chars[index] === "\n"
-    index++
-  }
-  return chars.join("")
-}
-
-function stripTrailingPunctuation(raw: string): string {
-  let value = raw
-  while (value.length > 0 && TRAILING_PUNCTUATION.has(value[value.length - 1] ?? "")) {
-    value = value.slice(0, -1)
-  }
-  return value
-}
-
-interface InlineMentionCandidate {
-  readonly raw: string
-  readonly start: number
-  readonly end: number
-}
-
-function extractInlineMentionCandidates(text: string): InlineMentionCandidate[] {
-  const masked = maskCode(text)
-  const candidates: InlineMentionCandidate[] = []
-  const regex = /(^|[\s([{])@([^\s<>"'`]+)/g
-  let match: RegExpExecArray | null
-  while ((match = regex.exec(masked)) !== null) {
-    const raw = match[2]
-    if (!raw || !looksFileLike(raw)) continue
-    const start = match.index + (match[1]?.length ?? 0)
-    const stripped = stripTrailingPunctuation(raw)
-    candidates.push({ raw, start, end: start + 1 + stripped.length })
-  }
-  return candidates
-}
-
-function expandExplicitMentionRange(mention: MentionAttachment): MentionAttachment {
-  if (mention.type !== "mention_file_range") return mention
-  const range = expandLineRange({ start: mention.startLine, end: mention.endLine })
-  return { ...mention, startLine: range.start, endLine: range.end }
-}
-
-function overlaps(start: number, end: number, otherStart: number, otherEnd: number): boolean {
-  return start < otherEnd && otherStart < end
-}
-
-type InlineOccurrence = RawMentionOccurrence & {
-  readonly placement: { readonly _tag: "inline"; readonly start: number; readonly end: number }
-}
-
-const isInline = (occurrence: RawMentionOccurrence): occurrence is InlineOccurrence =>
-  occurrence.placement._tag === "inline"
-
-const validateProvidedOccurrences = (
-  content: string,
-  provided: ReadonlyArray<RawMentionOccurrence>,
-): Effect.Effect<ReadonlyArray<RawMentionOccurrence>, InvalidMentionPlacement> =>
-  Effect.gen(function* () {
-    const inline = provided.filter(isInline).sort(
-      (left, right) => left.placement.start - right.placement.start,
-    )
-    let previousEnd = -1
-    for (const occurrence of inline) {
-      const { start, end } = occurrence.placement
-      if (
-        !Number.isInteger(start) || !Number.isInteger(end)
-        || start < 0 || end <= start || end > content.length
-        || start < previousEnd
-        || !content.slice(start, end).startsWith(occurrence.attachment.type === "mention_skill" ? "$" : "@")
-      ) {
-        return yield* new InvalidMentionPlacement({ start, end })
-      }
-      previousEnd = end
-    }
-    return [...inline, ...provided.filter((item) => item.placement._tag === "trailing")]
-  })
-
 export const FileMentionSearcherLive: Layer.Layer<
   FileMentionSearcher,
   never,
@@ -463,50 +327,6 @@ export const FileMentionSearcherLive: Layer.Layer<
       Effect.suspend(() => fileSystem.inspectPath(AbsolutePathSchema.make(path))).pipe(
         Effect.map((inspection) => inspection._tag === "directory"),
       )
-
-    /** Lexical prefix containment (used for mention resolution allowances). */
-    const isUnderPrefix = (absolute: string, prefix: string): boolean => {
-      const relative = paths.relative(prefix, absolute)
-      return relative === "" || (relative !== ".." && !relative.startsWith(`..${paths.sep}`))
-    }
-
-    const resolveInlineMention = (
-      cwd: DirectoryPath,
-      scratchpadPath: string,
-      candidate: string,
-    ): Effect.Effect<MentionAttachment | null> =>
-      Effect.gen(function* () {
-        const attempts = [candidate]
-        const stripped = stripTrailingPunctuation(candidate)
-        if (stripped !== candidate) attempts.push(stripped)
-
-        for (const attempt of attempts) {
-          const parsed = parsePathAndRange(attempt)
-          if (!parsed.path || !looksFileLike(parsed.path)) continue
-          const resolved = yield* fileSystem.resolveHostPath(cwd, parsed.path, {
-            expandHome: true,
-          }).pipe(Effect.option)
-          if (Option.isNone(resolved)) continue
-          const allowed = isUnderPrefix(resolved.value, cwd)
-            || (scratchpadPath !== "" && isUnderPrefix(resolved.value, scratchpadPath))
-          if (!allowed) continue
-          const inspection = yield* fileSystem.inspectPath(resolved.value)
-          if (inspection._tag === "directory") {
-            return { type: "mention_directory", path: parsed.path }
-          }
-          if (inspection._tag === "file") {
-            return parsed.lineRange !== undefined
-              ? {
-                  type: "mention_file_range",
-                  path: parsed.path,
-                  startLine: parsed.lineRange.start,
-                  endLine: parsed.lineRange.end,
-                }
-              : { type: "mention_file", path: parsed.path }
-          }
-        }
-        return null
-      })
 
     return FileMentionSearcher.of({
       listFiles,
@@ -756,44 +576,6 @@ export const FileMentionSearcherLive: Layer.Layer<
             )
           }),
         ),
-      ),
-
-      collectMentionOccurrences: Effect.fn("acn.file-mention-searcher.collect-mention-occurrences")(
-        function* (input) {
-          const validated = (yield* validateProvidedOccurrences(input.content, input.provided))
-            .map((occurrence) => ({
-              ...occurrence,
-              attachment: expandExplicitMentionRange(occurrence.attachment),
-            }))
-          const inline = validated.filter(isInline)
-          const discovered: InlineOccurrence[] = []
-
-          for (const candidate of extractInlineMentionCandidates(input.content)) {
-            const taken = inline.some((occurrence) => overlaps(
-              candidate.start,
-              candidate.end,
-              occurrence.placement.start,
-              occurrence.placement.end,
-            ))
-            if (taken) continue
-            const resolved = yield* resolveInlineMention(
-              input.cwd,
-              input.scratchpadPath,
-              candidate.raw,
-            )
-            if (resolved === null) continue
-            discovered.push({
-              occurrenceId: createId(),
-              attachment: resolved,
-              placement: { _tag: "inline", start: candidate.start, end: candidate.end },
-            })
-          }
-
-          const orderedInline: RawMentionOccurrence[] = [...inline, ...discovered]
-            .sort((left, right) => left.placement.start - right.placement.start)
-          const trailing = validated.filter((item) => item.placement._tag === "trailing")
-          return [...orderedInline, ...trailing]
-        },
       ),
     })
   }),
