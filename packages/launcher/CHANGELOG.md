@@ -1,5 +1,27 @@
 # @magnitudedev/cli
 
+## 0.3.37
+
+### Patch Changes
+
+- [`8802ae7`](https://github.com/magnitudedev/magnitude/commit/8802ae7a71a955b49f7d20674785a36c921da4e6) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Enforce discrete VRAM reserve ceilings (including Windows WDDM VidMm local reserve and Linux CUDA/Vulkan headroom) during committed admission and elastic bank sizing by proactively reclaiming backed elastic bank slots and returning free pool blocks before device memory enters OS paging or OOM ([#413](https://github.com/magnitudedev/magnitude/issues/413)).
+
+- [`d175840`](https://github.com/magnitudedev/magnitude/commit/d1758406312e4db33251fcd7ee1f8bf4804dc54c) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Admit CUDA CE DMA H2D VRAM raw staging for partial elastic expert banks and tighten unreachable `bank.ceiling` bounds to physically reachable device memory so streamed MoE models do not silently disable CE DMA or over-reserve unreachable home-slot ceilings ([#413](https://github.com/magnitudedev/magnitude/issues/413)).
+
+- [`fb4559e`](https://github.com/magnitudedev/magnitude/commit/fb4559e1ac764dc231f31204d20858ace4e1431d) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Align partial-offload streamed MoE decode speed estimates (`performance_held_slots_at_depth`) with the fit's placed served-context bank slots instead of projecting extra VRAM residency from a shallower comparison depth, while keeping short-context whole-resident depth projection and multi-sequence feasibility checks intact ([#413](https://github.com/magnitudedev/magnitude/issues/413)).
+
+- [`80d6def`](https://github.com/magnitudedev/magnitude/commit/80d6def44752425e2f00924b90612303fcf02d2c) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix a process-aborting `Changes::begin` ledger-owner panic on multi-GPU (`P >= 2`) models whose weights fit whole-resident without a streamed expert bank (such as Qwen 3.8 Flash Next 180B Q2_0 on 2× RTX 3090 with MTP enabled): retain `DeviceLedgers` unconditionally in `ResidencyStore` and `ResidentTarget` so `ShardedMeshExecutor` always registers execution-thread ledger `Owner` guards across every rank (and verifies lazy rank-0 drafter/vision component loaders share that owned ledger scope).
+
+- [`eefb42a`](https://github.com/magnitudedev/magnitude/commit/eefb42a3ebd948cfc5a450ae3c32920399e70a1a) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix a deterministic `HTTP 500: internal engine failure: residency: prefix hit is no longer cached` error when synchronous `CacheKind::Prefix` admission reclaim fires while opening a request that matched a cached prefix (such as multi-turn sessions under Windows WDDM VRAM reserve enforcement):
+
+  - Return borrowed `PrefixHit<'_, S>` views directly from `PrefixCache::lookup` and remove `PrefixCache::entry(hit)`, eliminating the `"prefix hit is no longer cached"` TOCTOU path by construction across both `Service::make_resident` and `admit_sharded_prefix`.
+  - Protect the prefix entry actively being opened (`PinnedPrefixes::opening` via `PrefixCache::evict_one_excluding` and an RAII guard) while its `Rc<ResumeState>` is pinned on the stack during `open_state_at`, preventing futile zero-byte eviction of the matched hit while allowing post-open relief to evict it cleanly if `open_state_at` fails with a capacity shortfall.
+  - Handle synchronous prefix eviction during `provision` before `StateCeiling` re-checks without asserting on empty unspared entries.
+
+- [`20d0514`](https://github.com/magnitudedev/magnitude/commit/20d05144044702b535f4528afbf113a5d35c6740) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix two Linux/CUDA streamed-MoE issues affecting tight-memory hosts and swapless containers:
+  - Credit clean `active_file` page cache uniformly across swapless Linux cgroups (v1 and v2) while keeping the swapless `oom_floor` reserve and non-LRU `file_mapped` invariance, recovering multi-GiB of unmapped GGUF/file cache that was previously trapped in `active_file`.
+  - Publish `READY_RING_STAGE_COUNT` directly from `routed_stage_host` (CUDA and Vulkan) instead of re-deriving SM-staged counts on CPU in `DecodeReactor`, fixing a `DECODE_STAGE_SLOTS_MAX (64)` panic on multi-row `direct_tier` speculative verify steps (such as Qwen 3.8 Flash Next) and eliminating a slot-reuse race and `self_gated_experts` telemetry miscount.
+
 ## 0.3.36
 
 ### Patch Changes
