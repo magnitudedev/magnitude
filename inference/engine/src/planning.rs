@@ -4327,6 +4327,7 @@ mod tests {
                     },
                     user_reserve: 0,
                     user_cap: None,
+                    commit_headroom: None,
                 },
                 volumes: Vec::new(),
                 executors: topo.executors().iter().map(seismic::Executor::id).collect(),
@@ -4575,6 +4576,7 @@ mod tests {
             },
             user_reserve: 0,
             user_cap: None,
+            commit_headroom: None,
         };
         seismic::Status {
             sample: seismic::Sample {
@@ -5101,6 +5103,7 @@ mod tests {
                     },
                     user_reserve: 0,
                     user_cap: None,
+                    commit_headroom: None,
                 },
                 volumes: Vec::new(),
                 executors: cuda_execs.iter().map(seismic::Executor::id).collect(),
@@ -5329,6 +5332,7 @@ mod tests {
                     },
                     user_reserve: 0,
                     user_cap: None,
+                    commit_headroom: None,
                 },
                 volumes: Vec::new(),
                 executors: topo.executors().iter().map(seismic::Executor::id).collect(),

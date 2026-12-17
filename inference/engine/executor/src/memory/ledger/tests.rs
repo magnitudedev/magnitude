@@ -111,6 +111,7 @@ pub(crate) fn host_sample(total: u64, available: u64) -> seismic::HostSample {
         lag: NOW,
         user_reserve: 0,
         user_cap: None,
+        commit_headroom: None,
     }
 }
 
@@ -1980,6 +1981,7 @@ fn linux_unified_host_prices_cuda_and_vulkan_grants_without_wired_figures() {
         lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
         user_reserve: 0,
         user_cap: None,
+        commit_headroom: None,
     };
 
     // Unified CUDA on GB10: `path.grant()` is `CudaTotalMemory` (`GB10_CUDA_TOTAL`), `wired` is `None`.
@@ -5441,6 +5443,7 @@ fn wired_metal_admits_in_ram_cold_while_unwired_uma_excludes_swap_cold_reclaimab
         lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
         user_reserve: 0,
         user_cap: None,
+        commit_headroom: None,
     };
     ledger.read(ledger.sampled(at), Reading::unified(&sample, 48 * GB));
 
@@ -6460,6 +6463,7 @@ fn issue_620_reserve_bypasses_guarantee_and_cap_and_classifies_structural_vs_liv
             lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
             user_reserve: 0,
             user_cap: cap_user,
+            commit_headroom: None,
         });
         ledger.read(ledger.sampled(at), r);
     };

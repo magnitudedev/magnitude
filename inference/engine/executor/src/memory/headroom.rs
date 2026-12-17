@@ -244,7 +244,6 @@ pub(crate) fn parse_linux_uma_reserve(
 /// Scales at `total / 32` clamped to `[512 MiB, 2 GiB]` (capped at `total / 4`
 /// for small synthetic test stores), keeping `cache_reserve > 0` so Windows
 /// UMA participates in `Estimate::is_unwired_unified_host()`.
-#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
 pub(crate) fn windows_uma_bank_reserve(total: u64) -> u64 {
     const MIN: u64 = 512 << 20;
     const MAX: u64 = 2 << 30;

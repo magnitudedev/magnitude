@@ -303,6 +303,11 @@ pub struct HostSample {
     /// memory), from configured `MemoryLimits::host.max_bytes`. Never shifts
     /// `used = total - supply`.
     pub user_cap: Option<u64>,
+    /// Remaining OS virtual commit headroom above the safety floor (and user
+    /// reserve, or above zero inside an isolated job-object commit limit) on
+    /// platforms where GPU allocations consume host virtual commit 1:1 (Windows
+    /// WDDM); `None` on Linux and macOS.
+    pub commit_headroom: Option<u64>,
 }
 
 /// What the OS can give a taker without writing anyone's dirty data, in

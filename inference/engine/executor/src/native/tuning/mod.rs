@@ -4290,7 +4290,7 @@ enum MandatoryFormed {
 
 impl Staff {
     fn of(device: Device) -> Self {
-        let workers = Arc::new(seismic::Workers::of_the_host());
+        let workers = device.formation_workers();
         device.staff(Some(workers.clone()));
         Self { device, workers }
     }

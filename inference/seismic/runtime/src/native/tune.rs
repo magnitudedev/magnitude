@@ -3499,7 +3499,7 @@ pub fn tune(request: TuneRequest<'_, '_>) -> Result<TuningResult, TuneError> {
         }
     }
     let _staffed = device.programs.workers().is_none().then(|| {
-        device.staff(Some(Arc::new(Workers::of_the_host())));
+        device.staff(Some(device.formation_workers()));
         Staffed(device)
     });
     let request = UnitRequest {

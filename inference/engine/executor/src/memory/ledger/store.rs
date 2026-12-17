@@ -1741,6 +1741,7 @@ mod tests {
             lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
             user_reserve: 0,
             user_cap: None,
+            commit_headroom: None,
         }
     }
 

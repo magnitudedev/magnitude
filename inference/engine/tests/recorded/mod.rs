@@ -88,6 +88,7 @@ fn recorded_setup(
         lag: seismic::Lag { release: at_once, growth: at_once },
         user_reserve: 0,
         user_cap: None,
+        commit_headroom: None,
     };
     let status = seismic::Status {
         sample: seismic::Sample {

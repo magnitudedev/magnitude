@@ -1746,7 +1746,7 @@ impl ExpertBank {
                         let headroom = if is_wddm {
                             wddm_local_commit_bounded_headroom(
                                 raw_headroom,
-                                seismic::host_commit_headroom(),
+                                sample.commit_headroom.or_else(seismic::host_commit_headroom),
                                 prefill_commit_reserve,
                             )
                         } else {
@@ -3004,6 +3004,7 @@ mod rise_gate_tests {
                 lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
                 user_reserve: 0,
                 user_cap: None,
+                commit_headroom: None,
             }
         };
 
@@ -3125,6 +3126,7 @@ mod rise_gate_tests {
             lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
             user_reserve: 0,
             user_cap: None,
+            commit_headroom: None,
         };
 
         let ledgers = Ledgers::scripted(move || t0);
@@ -3682,6 +3684,7 @@ mod rise_gate_tests {
             lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
             user_reserve: 0,
             user_cap,
+            commit_headroom: None,
         };
 
         let scope = Ledgers::scripted(move || t0);

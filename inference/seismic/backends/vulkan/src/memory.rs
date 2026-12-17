@@ -1283,14 +1283,26 @@ impl Memory {
             }
         };
         let mandatory_submission = matches!(pool.charged, Charged::Staging);
-        for candidate in &pool.passable {
+        for (idx, candidate) in pool.passable.iter().enumerate() {
             let room = self.candidate_block_room(pool, candidate, &snap);
             if least > room {
                 continue;
             }
             let holding = match charge(candidate, room) {
                 Ok(holding) => holding,
-                Err(error) if error.capacity_refusal().is_some() => continue,
+                Err(error) if error.capacity_refusal().is_some() => {
+                    let cand_store = stores.pool(pool, candidate);
+                    let any_distinct_remaining = pool.passable[idx + 1..]
+                        .iter()
+                        .chain(std::iter::once(&pool.last))
+                        .any(|other| !Arc::ptr_eq(cand_store, stores.pool(pool, other)));
+                    if !should_fallback_on_charge_refusal(any_distinct_remaining) {
+                        let error = self.tag_heap_refusal(candidate.heap, error);
+                        self.log_terminal_refusal("pool_block", *candidate, least, &snap.budgets, &error);
+                        return Err(error);
+                    }
+                    continue;
+                }
                 Err(error) => return Err(error),
             };
             match create_block(
@@ -1303,8 +1315,14 @@ impl Memory {
                 holding,
             ) {
                 Ok(created) => return Ok(created),
-                Err(error) if error.capacity_refusal().is_some() => {}
-                Err(error) => return Err(error),
+                Err(error) if !should_fallback_on_block_error(&error) => {
+                    if error.capacity_refusal().is_some() {
+                        let fresh = crate::device::heap_budgets(&self.instance, self.physical);
+                        self.log_terminal_refusal("pool_block", *candidate, least, &fresh, &error);
+                    }
+                    return Err(error);
+                }
+                Err(_) => {}
             }
         }
         let room = self.candidate_block_room(pool, &pool.last, &snap);
@@ -1614,7 +1632,14 @@ impl Memory {
             let change = entry.change();
             let charge = match Charge::take(&change, entry, bytes, Wiring::Pageable) {
                 Ok(charge) => charge,
-                Err(_) => continue,
+                // Every candidate in `block_kinds` charges the exact same caller
+                // `entry` for `bytes`: retrying `last` (e.g. non-device-local
+                // `heap[0]`) cannot succeed and would misattribute the refusal.
+                Err(refused) => {
+                    let error = self.tag_heap_refusal(pool.heap, ExecutionError::from(refused));
+                    self.log_terminal_refusal("granule_block", pool, required, &budgets, &error);
+                    return Err(error);
+                }
             };
             match create_block(
                 self,
@@ -1629,8 +1654,14 @@ impl Memory {
                     debug_assert!(carved.is_none());
                     return Ok(Range { pool: None, block, offset: 0, bytes });
                 }
-                Err(error) if error.capacity_refusal().is_some() => continue,
-                Err(error) => return Err(error),
+                Err(error) if !should_fallback_on_block_error(&error) => {
+                    if error.capacity_refusal().is_some() {
+                        let fresh = crate::device::heap_budgets(&self.instance, self.physical);
+                        self.log_terminal_refusal("granule_block", pool, required, &fresh, &error);
+                    }
+                    return Err(error);
+                }
+                Err(_) => continue,
             }
         }
 
@@ -1914,6 +1945,34 @@ fn submit_reserve_bytes(staging_bytes: u64, upload_bytes: u64, command_bytes: u6
     staging_bytes
         .saturating_add(upload_bytes)
         .saturating_add(command_bytes)
+}
+
+/// Whether a ledger capacity refusal on a passable (preferred) pool candidate
+/// should fall through to remaining candidates: only when at least one
+/// remaining candidate charges a distinct ledger store (e.g. a discrete GPU
+/// spilling from VRAM to host RAM). On unified APUs where `passable` and
+/// `last` charge the exact same ledger store, retrying `last` cannot succeed
+/// and would misattribute the refusal to non-device-local `heap[0]`.
+fn should_fallback_on_charge_refusal(any_distinct_remaining: bool) -> bool {
+    any_distinct_remaining
+}
+
+/// Whether a block allocation failure on a passable (preferred) candidate
+/// should fall through to a later fallback candidate (such as non-device-local
+/// `heap[0]`): only for device-side capacity refusals (`VK_ERROR_OUT_OF_DEVICE_MEMORY`,
+/// heap budget/reserve). Never fall through on `RefusalReading::Host`
+/// (`VK_ERROR_OUT_OF_HOST_MEMORY` / `ERROR_MEMORY_MAP_FAILED`) or non-capacity
+/// errors, because retrying a host-backed fallback heap when host memory or
+/// Windows virtual commit is already exhausted only worsens host OOM.
+fn should_fallback_on_block_error(error: &ExecutionError) -> bool {
+    error.capacity_refusal().is_some()
+        && !matches!(
+            error,
+            ExecutionError::DeviceRefused {
+                reading: RefusalReading::Host,
+                ..
+            }
+        )
 }
 
 /// Gate opening a new block on `pool.last`: non-staging storage pools enforce
@@ -4080,5 +4139,55 @@ mod tests {
             ),
             tiny_base_submit
         );
+    }
+
+    /// Issue #568: a same-store ledger refusal or `VK_ERROR_OUT_OF_HOST_MEMORY`
+    /// (`RefusalReading::Host`) on a preferred `DEVICE_LOCAL` candidate must
+    /// short-circuit immediately instead of falling through to host-backed
+    /// `heap[0]` (`dl=false`), while distinct-store discrete spill and pure
+    /// `DEVICE_LOCAL` exhaustion still fall through.
+    #[test]
+    fn passable_candidate_refusal_short_circuits_same_store_and_host_oom() {
+        assert!(
+            !should_fallback_on_charge_refusal(false),
+            "same-store unified ledger refusal must not fall through to heap[0]"
+        );
+        assert!(
+            should_fallback_on_charge_refusal(true),
+            "distinct-store discrete VRAM refusal may still fall through to host tier"
+        );
+
+        let host_oom = ExecutionError::DeviceRefused {
+            required: 16 << 20,
+            reading: RefusalReading::Host,
+        };
+        assert!(
+            !should_fallback_on_block_error(&host_oom),
+            "VK_ERROR_OUT_OF_HOST_MEMORY must abort immediately instead of retrying host-backed heap[0]"
+        );
+        let fatal = ExecutionError::AllocationFailed("device lost".into());
+        assert!(!should_fallback_on_block_error(&fatal));
+
+        let device_oom = ExecutionError::DeviceRefused {
+            required: 16 << 20,
+            reading: RefusalReading::HeapReserve {
+                heap: 1,
+                budget: 96 << 30,
+                usage: 95 << 30,
+                reserve: 512 << 20,
+            },
+        };
+        assert!(
+            should_fallback_on_block_error(&device_oom),
+            "pure DEVICE_LOCAL heap exhaustion may still fall through to next candidate"
+        );
+        let heap_budget = ExecutionError::DeviceRefused {
+            required: 16 << 20,
+            reading: RefusalReading::HeapBudget {
+                budget: 96 << 30,
+                usage: 96 << 30,
+            },
+        };
+        assert!(should_fallback_on_block_error(&heap_budget));
     }
 }

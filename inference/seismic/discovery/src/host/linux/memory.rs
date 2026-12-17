@@ -242,6 +242,7 @@ pub(crate) fn sample_with_limits(sys: &impl Sys, limit: &StoreMemoryLimit) -> Ho
         },
         user_reserve,
         user_cap,
+        commit_headroom: None,
     }
 }
 

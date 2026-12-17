@@ -283,6 +283,7 @@ fn bank_regrows_immediately_from_ledger_valuation_after_shrink() {
             lag: NO_LAG,
             user_reserve: 0,
             user_cap: None,
+            commit_headroom: None,
         };
         ledger.read(ledger.sampled(at), Reading::host(&sample));
     };
@@ -1308,6 +1309,7 @@ fn post_warmup_settled_read_absorbs_load_overhead_without_poisoning_pinned_headr
         lag: NO_LAG,
         user_reserve: 0,
         user_cap: None,
+        commit_headroom: None,
     };
 
     let scope = Ledgers::new();

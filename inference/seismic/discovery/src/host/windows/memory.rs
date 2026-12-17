@@ -375,15 +375,12 @@ pub(super) fn live_pagefile_expansion_room(total_phys: u64) -> u64 {
 ///   pagefile expansion cannot raise the job ceiling, so `effective_avail` is
 ///   `min(ullAvailPageFile, job_commit_left)` and `reserve = 0`.
 /// - Outside a job commit limit, adds `sys.pagefile_expansion_room(ullTotalPhys)`
-///   whenever `always_query_expansion` is true or current `ullAvailPageFile`
-///   would otherwise constrain physical RAM supply or trigger commit pressure,
-///   preserving `reserve = floor`.
+///   to `ullAvailPageFile` and preserves `reserve = floor`.
 fn effective_commit(
     sys: &impl Sys,
     status: &MEMORYSTATUSEX,
     floor: u64,
     limits: &[Limit],
-    always_query_expansion: bool,
 ) -> (u64, u64) {
     let job_commit_left = limits
         .iter()
@@ -393,13 +390,7 @@ fn effective_commit(
     if let Some(job_left) = job_commit_left {
         return (status.ullAvailPageFile.min(job_left), 0);
     }
-    let expansion = if always_query_expansion
-        || status.ullAvailPageFile <= status.ullAvailPhys.saturating_add(floor)
-    {
-        sys.pagefile_expansion_room(status.ullTotalPhys)
-    } else {
-        0
-    };
+    let expansion = sys.pagefile_expansion_room(status.ullTotalPhys);
     (status.ullAvailPageFile.saturating_add(expansion), floor)
 }
 
@@ -411,7 +402,7 @@ pub(crate) fn commit_headroom(sys: &impl Sys) -> Option<u64> {
     let status = sys.memory_status();
     let limits = job_limits(sys, &status);
     let floor = windows_floor(status.ullTotalPhys);
-    let (effective_avail, reserve) = effective_commit(sys, &status, floor, &limits, true);
+    let (effective_avail, reserve) = effective_commit(sys, &status, floor, &limits);
     Some(effective_avail.saturating_sub(reserve))
 }
 
@@ -437,7 +428,7 @@ pub(crate) fn sample_with_limits(sys: &impl Sys, limit: &StoreMemoryLimit) -> Ho
     let limits = job_limits(sys, &status);
     let floor = windows_floor(status.ullTotalPhys);
     let (effective_avail_commit, commit_reserve) =
-        effective_commit(sys, &status, floor, &limits, false);
+        effective_commit(sys, &status, floor, &limits);
     let low_memory = sys.low_memory();
     let pressure = if floor > 0
         && (effective_avail_commit <= floor / 2 || (low_memory && status.ullAvailPhys <= floor))
@@ -528,6 +519,11 @@ pub(crate) fn sample_with_limits(sys: &impl Sys, limit: &StoreMemoryLimit) -> Ho
         },
         user_reserve,
         user_cap,
+        commit_headroom: Some(
+            effective_avail_commit
+                .saturating_sub(commit_reserve)
+                .saturating_sub(user_reserve),
+        ),
     }
 }
 

@@ -733,3 +733,49 @@ fn windows_user_reserve_bounds_commit_without_false_pressure_or_drift() {
     assert_eq!(below_reserve.pressure, Some(PressureLevel::Normal));
     assert_eq!(below_reserve.supply.total(), 0);
 }
+
+/// Issue #568: Windows `HostSample::commit_headroom` always captures effective
+/// virtual commit (including growable pagefile expansion even when current
+/// `ullAvailPageFile > ullAvailPhys + floor`, as on asymmetric 96/32 BIOS-split
+/// APUs), deducts configured `user_reserve`, and respects Windows Job Object
+/// commit limits.
+#[test]
+fn windows_host_sample_populates_commit_headroom_with_pagefile_and_job_limits() {
+    let mut halo = Machine::new();
+    halo.status.ullTotalPhys = 32 * GB;
+    halo.status.ullAvailPhys = 24 * GB;
+    halo.status.ullTotalPageFile = 48 * GB;
+    halo.status.ullAvailPageFile = 40 * GB;
+    halo.counters = Some(Counters {
+        free_zero: 10 * GB,
+        standby_core: GB,
+        standby_reclaimable: 13 * GB,
+    });
+    halo.pagefile_expansion = 60 * GB;
+
+    let floor = windows_floor(32 * GB); // 256 MiB
+    let taken = sample(&halo);
+    assert_eq!(
+        taken.commit_headroom,
+        Some(100 * GB - floor),
+        "commit_headroom must include pagefile expansion room even when ullAvailPageFile > ullAvailPhys"
+    );
+    assert_eq!(commit_headroom(&halo), Some(100 * GB - floor));
+
+    // User reserve deducts `extra = reserve - floor` from `commit_headroom` too.
+    let limit = seismic_topology::StoreMemoryLimit {
+        max_bytes: Some(90 * GB),
+        reserve_bytes: Some(4 * GB),
+    };
+    let reserved = memory::sample_with_limits(&halo, &limit);
+    assert_eq!(reserved.commit_headroom, Some(100 * GB - 4 * GB));
+
+    // Inside a Job Object commit limit, pagefile expansion is ignored.
+    let mut jobbed = halo.in_job(JOB_OBJECT_LIMIT_JOB_MEMORY, |job| {
+        job.JobMemoryLimit = 12 * GB as usize
+    });
+    jobbed.status.ullTotalPageFile = 12 * GB;
+    jobbed.status.ullAvailPageFile = 5 * GB;
+    let job_sample = sample(&jobbed);
+    assert_eq!(job_sample.commit_headroom, Some(5 * GB));
+}

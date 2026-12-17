@@ -105,6 +105,10 @@ fn partition_mesh_host_budget(mut budget: MemoryBudget, ranks: usize) -> MemoryB
         unified.available /= p;
         unified.capacity /= p;
     }
+    if let Some(os) = &mut budget.unified_os_ram {
+        os.available /= p;
+        os.capacity /= p;
+    }
     budget
 }
 
@@ -1177,7 +1181,10 @@ pub fn search_sharded_mesh(
         return Ok((0, 0));
     }
 
-    let workers = Arc::new(seismic::Workers::of_the_host());
+    let workers = staged_ranks.first().map_or_else(
+        || Arc::new(seismic::Workers::of_the_host()),
+        |(_, dev, ..)| dev.formation_workers(),
+    );
     let staffed_devices: Vec<seismic::Device> = staged_ranks
         .iter()
         .map(|(_, dev, ..)| {
@@ -1327,7 +1334,10 @@ pub(crate) fn load_sharded_mesh_executor_in(
     // Staff every rank's device with the host compiler worker pool for parallel
     // kernel compilation across `prepare_draft` and `ShardedMeshExecutor::load`
     // (matching `P = 1` `prepare()`), then release the pool once loaded.
-    let workers = Arc::new(seismic::Workers::of_the_host());
+    let workers = staged_ranks.first().map_or_else(
+        || Arc::new(seismic::Workers::of_the_host()),
+        |(_, dev, ..)| dev.formation_workers(),
+    );
     let staffed_devices: Vec<seismic::Device> = staged_ranks
         .iter()
         .map(|(_, dev, ..)| {
@@ -2717,7 +2727,7 @@ fn prepare_from_planned(
     } = *planned;
     progress(LoadProgress::Initializing);
     let preparing = Instant::now();
-    let workers = Arc::new(seismic::Workers::of_the_host());
+    let workers = opened.device().formation_workers();
     opened.device().staff(Some(workers.clone()));
     let report =
         tuning_report(manifest, TracedWork::Load, &numerical_profile, opened.device(), progress)?;
@@ -6182,6 +6192,7 @@ mod tests {
             lag,
             user_reserve: 0,
             user_cap: None,
+            commit_headroom: None,
         };
         let shape = Arc::new(LoadShape { stores: Vec::new() });
         let base_free = total as i64 / 2;
@@ -7469,6 +7480,7 @@ mod tests {
             },
             user_reserve: 0,
             user_cap: None,
+            commit_headroom: None,
         };
         let sample = magnitude_executor::memory::ledger::Sample::scripted(scope.changes(), host);
         let (ledgers, _) = DeviceLedgers::discrete_in(

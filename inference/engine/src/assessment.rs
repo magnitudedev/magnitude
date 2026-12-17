@@ -5195,6 +5195,7 @@ mod tests {
             },
             user_reserve: 0,
             user_cap: None,
+            commit_headroom: None,
         };
         Status {
             sample: seismic::Sample {

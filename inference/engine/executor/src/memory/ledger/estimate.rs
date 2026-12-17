@@ -113,6 +113,7 @@ mod m5_estimate_derivation_tests {
             lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
             user_reserve: 0,
             user_cap: None,
+            commit_headroom: None,
         };
         let dxgi_bumped = 15_765_368_832u64;
         let dxgi_normal = 14_720_036_864u64;
@@ -152,6 +153,110 @@ mod m5_estimate_derivation_tests {
             est.live_wddm_bank_headroom(dxgi_normal, snapped_left, 0),
             0,
             "must stop immediately with 0 overshoot when DXGI.Budget snaps back"
+        );
+    }
+
+    /// Issue #568: on asymmetric BIOS-split Windows Strix Halo (96 GiB BIOS
+    /// VRAM + 31.78 GiB OS RAM + `--ram-max 90G`), `Estimate` must report
+    /// OS-managed RAM separately (`os_ram_capacity` / `os_ram_room`) and
+    /// `live_uma_bank_headroom_with_grant` must stop optional bank growth when
+    /// EITHER Windows physical OS RAM collapses below `windows_uma_bank_reserve`
+    /// (even with a 300 GB pagefile and 20 GiB free in `heap[1]`) OR Windows
+    /// virtual commit headroom is exhausted.
+    #[test]
+    fn live_uma_bank_headroom_stops_when_os_ram_or_commit_exhausted_on_strix_halo_96_32() {
+        use crate::memory::ledger::{DeviceGrant, DeviceLedgers, Ledgers, LoadShape, Sample};
+        use std::sync::Arc;
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+
+        let scope = Ledgers::new();
+        let now = Instant::now();
+        let os_ram = 34_118_959_104u64; // ~31.78 GiB
+        let dedicated = 96 * GIB; // 103,079,215,104 B
+        let heap1_budget = 97_925_251_072u64; // 91.20 GiB
+        let heap0_budget = 16_206_505_984u64; // 15.09 GiB
+
+        let mk_host = |os_free: u64, commit: u64| seismic::HostSample {
+            at: now,
+            page_bytes: 4096,
+            total: os_ram,
+            // Mirrors `windows::memory::sample_with_limits`, which bounds
+            // `HostSample::supply` to `min(phys_balance, commit_balance)`.
+            supply: seismic::Supply {
+                free_beyond_target: os_free.min(commit) as i64,
+                clean_cache: 0,
+                cold_reclaimable: 0,
+            },
+            reclaim_band: 0,
+            counted: seismic::Counted { at: now, lag: Duration::ZERO },
+            cold: seismic::ColdPages::default(),
+            evicted_anon: 0,
+            swap_used: 0,
+            own_reclaimed: None,
+            wired: None,
+            harm: None,
+            pressure: Some(seismic::PressureLevel::Normal),
+            psi_stall_us: None,
+            lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
+            user_reserve: 0,
+            user_cap: Some(90 * GIB),
+            commit_headroom: Some(commit),
+        };
+
+        let init_host = mk_host(18 * GIB, 200 * GIB);
+        let sample = Sample::scripted(scope.changes(), init_host);
+        let (ledgers, _) = DeviceLedgers::unified_in(&scope, Arc::new(LoadShape { stores: Vec::new() }))
+            .read_granted(
+                &sample,
+                DeviceGrant::HostBudget {
+                    capacity: heap1_budget + heap0_budget,
+                    left: heap1_budget + heap0_budget,
+                    dedicated,
+                    dedicated_left: heap1_budget,
+                },
+            );
+        let est = ledgers.device().estimate();
+        assert_eq!(est.dedicated(), dedicated);
+        assert_eq!(est.os_ram_capacity(), os_ram);
+        assert_eq!(est.os_ram_room(), 18 * GIB);
+
+        let live_grant = Some(seismic::memory::Grant {
+            left: 20 * GIB + heap0_budget,
+            device_local_left: Some(20 * GIB),
+            max_block_left: Some(20 * GIB),
+        });
+
+        // 1. Healthy OS RAM (18 GiB) + healthy commit (200 GiB) + 20 GiB free on heap[1]: admits growth.
+        let healthy = est.live_uma_bank_headroom_with_grant(&init_host, live_grant, 0, 0, 0);
+        assert!(healthy >= 15 * GIB, "healthy Strix Halo 96/32 must admit bank growth, got {healthy}");
+
+        // 2. OS physical RAM collapses to 500 MiB (< windows_uma_bank_reserve(31.78 GiB) ~1017 MiB)
+        //    even with a 300 GB pagefile (200 GiB commit) and 20 GiB free on heap[1]: stops at 0.
+        let starved_os = mk_host(500 * MIB, 200 * GIB);
+        assert_eq!(
+            est.live_uma_bank_headroom_with_grant(&starved_os, live_grant, 0, 0, 0),
+            0,
+            "optional bank growth must stop when Windows physical OS RAM collapses below OS reserve even with a 300 GB pagefile"
+        );
+
+        // 3. Moderate commit ceiling (15 GiB) with 10 GiB OS RAM + 20 GiB free on heap[1]:
+        //    must cap combined supply at exactly `15 GiB - cache_reserve` (never 30 GiB).
+        let moderate_commit = mk_host(10 * GIB, 15 * GIB);
+        let bounded = est.live_uma_bank_headroom_with_grant(&moderate_commit, live_grant, 0, 0, 0);
+        assert_eq!(
+            bounded,
+            15 * GIB - est.cache_reserve(),
+            "Windows virtual commit (15 GiB) must cap UMA bank headroom to exact 15 GiB - cache_reserve"
+        );
+
+        // 4. Exhausted Windows commit (1 GiB, below 2 GiB cache_reserve) with 20 GiB free
+        //    on heap[1]: must stop at 0 rather than letting `with_dedicated_free` add +20 GiB.
+        let tight_commit = mk_host(18 * GIB, GIB);
+        assert_eq!(
+            est.live_uma_bank_headroom_with_grant(&tight_commit, live_grant, 0, 0, 0),
+            0,
+            "optional bank growth must stop when Windows virtual commit headroom falls below reserve"
         );
     }
 }
@@ -240,6 +345,10 @@ pub(super) struct Read {
     /// Immediate non-swapping supply (`Reading::immediate_supply`): excludes
     /// swap/compressor-backed `cold_reclaimable` pages.
     immediate_supply: i64,
+    /// Immediate non-swapping supply of OS-managed host RAM alone
+    /// (`Reading::os_immediate_supply`), before folding in any OS-unmanaged
+    /// BIOS-dedicated VRAM carve-out.
+    os_immediate_supply: i64,
     /// OS/container reserve that unreclaimable pinned host allocations must
     /// leave untouched (`Reading::pinned_reserve(unit)`): 0 on device stores.
     pinned_reserve: u64,
@@ -566,6 +675,31 @@ impl Estimate {
         self.read
             .user_cap
             .map_or(self.read.total, |cap| self.read.total.min(cap))
+    }
+
+    /// OS-unmanaged BIOS-dedicated VRAM bytes folded into this unified store
+    /// (`Reading::dedicated`); `0` on non-carveout stores.
+    pub fn dedicated(&self) -> u64 {
+        self.read.dedicated
+    }
+
+    /// Structural capacity of OS-managed host RAM (`total - dedicated`,
+    /// bounded by `user_cap`) on asymmetric BIOS-split UMA hosts where host
+    /// heap / runtime / pipelines cannot reside in BIOS-dedicated VRAM.
+    pub fn os_ram_capacity(&self) -> u64 {
+        let os_total = self.read.total.saturating_sub(self.read.dedicated);
+        self.read
+            .user_cap
+            .map_or(os_total, |cap| os_total.min(cap))
+    }
+
+    /// Live immediate non-swapping room in OS-managed host RAM alone
+    /// (`max(0, os_immediate_supply)` bounded by [`Self::os_ram_capacity`]).
+    /// Never credits BIOS-dedicated VRAM onto OS host RAM.
+    pub fn os_ram_room(&self) -> u64 {
+        let avail = u64::try_from(self.read.os_immediate_supply.max(0))
+            .expect("a store's bytes fit u64");
+        avail.min(self.os_ram_capacity())
     }
 
     /// Room in the store's own supply without the wired GPU grant ceiling:
@@ -1343,7 +1477,14 @@ impl Estimate {
             None => (self.read.dedicated_free, self.read.grant, None),
         };
         let newly_evicted = sample.evicted_anon.saturating_sub(self.read.evicted_anon);
-        let immediate_supply = Reading::host(sample)
+        let os_reading = Reading::host(sample);
+        if self.read.dedicated > 0 {
+            let os_reserve = crate::memory::headroom::windows_uma_bank_reserve(sample.total);
+            if os_reading.immediate_supply() < i64::try_from(os_reserve).unwrap_or(i64::MAX) {
+                return 0;
+            }
+        }
+        let immediate_supply = os_reading
             .with_dedicated_free(self.read.dedicated, dedicated_free)
             .immediate_supply();
         let headroom = self.unwired_uma_incremental_headroom_with_grant(
@@ -2006,6 +2147,7 @@ impl State {
             dedicated_free: reading.dedicated_free(),
             supply,
             immediate_supply,
+            os_immediate_supply: reading.os_immediate_supply(),
             pinned_reserve,
             cache_reserve,
             policy,

@@ -205,9 +205,18 @@ pub struct Reading {
     dedicated: u64,
     /// Unallocated portion of [`Self::dedicated`] folded into
     /// `supply.free_beyond_target` (bounded by live device-local Vulkan heap
-    /// headroom so already-allocated or `dwm.exe`-occupied dedicated VRAM is
-    /// never double-counted as free supply).
+    /// headroom and OS virtual commit headroom so already-allocated,
+    /// `dwm.exe`-occupied, or commit-unbacked dedicated VRAM is never
+    /// double-counted as free supply).
     dedicated_free: u64,
+    /// Immediate non-swapping OS-managed host RAM supply (`free_beyond_target
+    /// + clean_cache`) captured BEFORE [`Self::with_dedicated_free`] folds in
+    /// OS-unmanaged BIOS-dedicated VRAM; `0` on non-host device stores.
+    os_immediate_supply: i64,
+    /// Remaining OS virtual commit headroom (`HostSample::commit_headroom`) on
+    /// platforms where GPU allocations consume host virtual commit 1:1
+    /// (Windows WDDM); `None` on Linux/macOS and non-host device stores.
+    commit_headroom: Option<u64>,
     supply: seismic::Supply,
     /// The OS's active reclaim band above the floor already subtracted from
     /// `supply.free_beyond_target` (`0` on non-host device stores).
@@ -312,10 +321,14 @@ impl Reading {
     pub fn host(sample: &seismic::HostSample) -> Self {
         let supply = sample.supply.total();
         assert!(supply <= sample.total, "invariant violated: host RAM's supply reads {supply} of {} total", sample.total);
+        let clean = i64::try_from(sample.supply.clean_cache).expect("a store's bytes fit i64");
+        let os_immediate_supply = sample.supply.free_beyond_target.saturating_add(clean);
         Self {
             total: sample.total,
             dedicated: 0,
             dedicated_free: 0,
+            os_immediate_supply,
+            commit_headroom: sample.commit_headroom,
             supply: sample.supply,
             reclaim_band: sample.reclaim_band,
             cache_reserve: 0,
@@ -420,12 +433,24 @@ impl Reading {
     /// `dedicated_free` (clamped to `dedicated`) of the OS-unmanaged dedicated
     /// carve-out (e.g. `dedicated.min(device_local_left)` on 2-heap Windows
     /// Vulkan APUs). Keeps `total = os_ram + dedicated` constant while adding
-    /// only genuinely free dedicated VRAM to `supply.free_beyond_target`, so
-    /// already-allocated dedicated VRAM and competing `dwm.exe` occupancy are
+    /// only genuinely free dedicated VRAM to `supply.free_beyond_target`,
+    /// bounded by `self.commit_headroom` on Windows WDDM (where every
+    /// `vkAllocateMemory` / `cuMemAlloc` in BIOS-dedicated VRAM still consumes
+    /// Windows virtual commit 1:1), so already-allocated dedicated VRAM,
+    /// competing `dwm.exe` occupancy, and exhausted Windows virtual commit are
     /// never erased into `others == 0` or phantom `immediate_supply`.
     pub fn with_dedicated_free(mut self, dedicated: u64, dedicated_free: u64) -> Self {
         if dedicated > 0 {
-            let free = dedicated_free.min(dedicated);
+            let max_add = match self.commit_headroom {
+                Some(commit) => {
+                    let os_imm = i128::from(self.supply.free_beyond_target)
+                        + i128::from(self.supply.clean_cache);
+                    let os_pos = u64::try_from(os_imm.max(0)).unwrap_or(u64::MAX);
+                    commit.saturating_sub(os_pos)
+                }
+                None => u64::MAX,
+            };
+            let free = dedicated_free.min(dedicated).min(max_add);
             self.dedicated = self.dedicated.saturating_add(dedicated);
             self.dedicated_free = self.dedicated_free.saturating_add(free);
             self.total = self.total.saturating_add(dedicated);
@@ -446,6 +471,12 @@ impl Reading {
 
     pub(crate) fn dedicated_free(&self) -> u64 {
         self.dedicated_free
+    }
+
+    /// Immediate non-swapping OS-managed host RAM supply before folding in any
+    /// OS-unmanaged BIOS-dedicated VRAM carve-out.
+    pub(crate) fn os_immediate_supply(&self) -> i64 {
+        self.os_immediate_supply
     }
 
     /// A device store's reading: `free` of `capacity` its grant leaves
@@ -488,6 +519,8 @@ impl Reading {
             total,
             dedicated: 0,
             dedicated_free: 0,
+            os_immediate_supply: 0,
+            commit_headroom: None,
             supply,
             reclaim_band: 0,
             cache_reserve: 0,
@@ -2212,5 +2245,80 @@ Node 0, zone   Normal
             Some(expected_cap),
             "same open harmed step must never double-subtract its own eviction overshoot"
         );
+    }
+
+    /// Issue #568: on Windows WDDM asymmetric BIOS-split APUs (96 GiB BIOS
+    /// VRAM + 31.78 GiB OS RAM), every `vkAllocateMemory` / `cuMemAlloc` in
+    /// BIOS VRAM still consumes Windows virtual commit 1:1. `with_dedicated_free`
+    /// must bound combined immediate supply by `HostSample::commit_headroom`,
+    /// keep `used = total - supply` drift-free as allocations consume commit
+    /// 1:1, and never lift negative OS supply when commit is exhausted.
+    #[test]
+    fn with_dedicated_free_bounds_by_wddm_commit_headroom_with_zero_drift() {
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        let now = Instant::now();
+        let os_ram = 34_118_959_104u64; // ~31.78 GiB (bogdanvarlamov Strix Halo 96/32)
+        let dedicated = 96 * GIB; // 103,079,215,104 B
+        let dedicated_budget = 97_925_251_072u64; // 91.20 GiB
+
+        let mk_sample = |os_free: i64, commit: Option<u64>| seismic::HostSample {
+            at: now,
+            page_bytes: 4096,
+            total: os_ram,
+            supply: seismic::Supply {
+                free_beyond_target: os_free,
+                clean_cache: 0,
+                cold_reclaimable: 0,
+            },
+            reclaim_band: 0,
+            counted: seismic::Counted { at: now, lag: Duration::ZERO },
+            cold: seismic::ColdPages::default(),
+            evicted_anon: 0,
+            swap_used: 0,
+            own_reclaimed: None,
+            wired: None,
+            harm: None,
+            pressure: Some(seismic::PressureLevel::Normal),
+            psi_stall_us: None,
+            lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
+            user_reserve: 0,
+            user_cap: Some(90 * GIB),
+            commit_headroom: commit,
+        };
+
+        // 1. Tight Windows commit (55 GiB) bounds combined immediate_supply to 55 GiB
+        //    even though `os_free (20 GiB) + dedicated_budget (91.2 GiB) = 111.2 GiB`.
+        let s0 = mk_sample((20 * GIB) as i64, Some(55 * GIB));
+        let r0 = Reading::host(&s0).with_dedicated_free(dedicated, dedicated_budget);
+        assert_eq!(r0.total(), os_ram + dedicated);
+        assert_eq!(r0.os_immediate_supply(), (20 * GIB) as i64);
+        assert_eq!(r0.dedicated_free(), 35 * GIB);
+        assert_eq!(r0.immediate_supply(), (55 * GIB) as i64);
+        let used0 = i128::from(r0.total()) - r0.supply().signed_total();
+
+        // 2. Allocating 10 GiB in BIOS VRAM reduces both `dedicated_free` and
+        //    Windows `commit_headroom` by 10 GiB -> `used = total - supply` grows
+        //    by exactly +10 GiB (zero accounting drift for `others = used - in_use`).
+        let s1 = mk_sample((20 * GIB) as i64, Some(45 * GIB));
+        let r1 = Reading::host(&s1).with_dedicated_free(dedicated, dedicated_budget - 10 * GIB);
+        assert_eq!(r1.immediate_supply(), (45 * GIB) as i64);
+        let used1 = i128::from(r1.total()) - r1.supply().signed_total();
+        assert_eq!(used1 - used0, i128::from(10 * GIB));
+
+        // 3. With a 300 GB pagefile (`commit_headroom = 280 GiB`), dedicated_free
+        //    is unconstrained by commit while `os_immediate_supply` stays exact.
+        let s_big_pf = mk_sample((20 * GIB) as i64, Some(280 * GIB));
+        let r_big_pf = Reading::host(&s_big_pf).with_dedicated_free(dedicated, dedicated_budget);
+        assert_eq!(r_big_pf.dedicated_free(), dedicated_budget);
+        assert_eq!(r_big_pf.immediate_supply(), (20 * GIB + dedicated_budget) as i64);
+        assert_eq!(r_big_pf.os_immediate_supply(), (20 * GIB) as i64);
+
+        // 4. Exhausted commit (`0`) with negative OS supply (`-100 MiB`) adds 0
+        //    dedicated free and never lifts supply back to positive.
+        let s_zero = mk_sample(-(100 * MIB as i64), Some(0));
+        let r_zero = Reading::host(&s_zero).with_dedicated_free(dedicated, dedicated_budget);
+        assert_eq!(r_zero.dedicated_free(), 0);
+        assert_eq!(r_zero.immediate_supply(), -(100 * MIB as i64));
     }
 }

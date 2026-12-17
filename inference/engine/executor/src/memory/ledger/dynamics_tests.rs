@@ -253,6 +253,7 @@ impl Os {
             lag: self.lag,
             user_reserve: 0,
             user_cap: None,
+            commit_headroom: None,
         }
     }
 }
@@ -1656,6 +1657,7 @@ fn issue_614_macos_unwired_residency_reconciles_cold_compression_and_wired_grant
         lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
         user_reserve: 0,
         user_cap: None,
+        commit_headroom: None,
     };
 
     // Seed 23 GiB of wired allocations via the device's own entry before the
@@ -1784,6 +1786,7 @@ fn issue_614_macos_48gb_masked_lapse_and_cold_skew_never_spam_accounting_violati
         lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
         user_reserve: 0,
         user_cap: None,
+        commit_headroom: None,
     };
 
     let own_entry = seismic::memory::Store::own(&ledger);
