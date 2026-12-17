@@ -1,4 +1,4 @@
-import { mkdtemp } from "node:fs/promises"
+import { mkdir, mkdtemp, readdir, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { BunContext } from "@effect/platform-bun"
@@ -290,7 +290,7 @@ describe("turn control", () => {
     const all = Effect.runSync(Ref.get(requests))
     const followUp = JSON.stringify(all[1]!.messages)
     expect(followUp.length / 3).toBeLessThan(contextLength)
-    expect(followUp).toContain("Continue reading with offset")
+    expect(followUp).toContain("Output truncated; full output saved at")
   })
 
   it("stops a step in its first of three calls: that call stopped, the others not run, the step interrupted", async () => {
@@ -414,12 +414,18 @@ describe("turn control", () => {
     expect(Effect.runSync(Ref.get(requests))).toHaveLength(3)
   })
 
-  it("compacts a conversation that outgrew the context, keeping the newest messages verbatim", async () => {
-    const { layer, requests } = await harness([answers("First answer."), answers("Second answer."), answers("SUMMARY: the user asked three things."), answers("Third answer.")], 4000)
+  it("compacts a conversation that outgrew the context, keeping the newest messages verbatim and excluding the retained tail from the summary request", async () => {
+    const TAIL_UNIQUE = "RETAINED_TAIL_UNIQUE_TOKEN_7741"
+    const { layer, requests } = await harness([
+      answers("First answer."),
+      answers(`Second answer with ${TAIL_UNIQUE}.`),
+      answers("SUMMARY: the user asked earlier things."),
+      answers("Third answer."),
+    ], 4000)
     const view = await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
-      yield* send("m1", "First question")
+      yield* send("m1", "First question " + "with older background ".repeat(400))
       yield* until((current) => !current.session.running && current.transcript.entries.length >= 2)
-      yield* send("m2", "Second question")
+      yield* send("m2", `Second question before ${TAIL_UNIQUE}`)
       yield* until((current) => !current.session.running && current.transcript.entries.length >= 4)
       yield* send("m3", "Third question " + "with a lot of detail ".repeat(800))
       return yield* until((current) => !current.session.running && current.transcript.entries.some((entry) => entry._tag === "compaction" && Option.isSome(entry.end)) && current.transcript.entries.filter((entry) => entry._tag === "step").length === 3)
@@ -428,12 +434,114 @@ describe("turn control", () => {
     expect(compaction?._tag === "compaction" && Option.exists(compaction.end, (end) => end.outcome._tag === "completed")).toBe(true)
     const all = Effect.runSync(Ref.get(requests))
     expect(all).toHaveLength(4)
-    const summary = all[2]!.messages
-    expect(JSON.stringify(summary.slice(0, all[1]!.messages.length))).toBe(JSON.stringify(all[1]!.messages))
-    expect(JSON.stringify(summary.at(-1))).toContain("Write a summary")
-    const last = JSON.stringify(all[3]!.messages)
-    expect(last).toContain("SUMMARY: the user asked three things.")
-    expect(last).toContain("Third question")
+    const summaryJson = JSON.stringify(all[2]!.messages)
+    // Summary request preserves the prefix of the earlier conversation up to `through`, NEVER includes the retained tail!
+    expect(summaryJson).toContain("First question")
+    expect(summaryJson).not.toContain(TAIL_UNIQUE)
+    expect(JSON.stringify(all[2]!.messages.at(-1))).toContain("Write a summary")
+    // Post-compaction request contains the summary AND the retained tail exactly once (not duplicated!).
+    const lastJson = JSON.stringify(all[3]!.messages)
+    expect(lastJson).toContain("SUMMARY: the user asked earlier things.")
+    expect(lastJson.split(TAIL_UNIQUE).length - 1).toBe(2) // once in m2 user message, once in s2 assistant reply — NOT in summary!
+    expect(lastJson).toContain("Third question")
+  })
+
+  it("never strands a turn running when a pending message is withdrawn at the step-end boundary (Finding 4)", async () => {
+    const releaseFinish = Deferred.unsafeMake<void>(undefined as never)
+    const root = await mkdtemp(join(tmpdir(), "magnitude-agent-withdraw-race-"))
+    const inference = AgentInference.of({
+      models: Effect.sync(() => modelsWith(32768)),
+      generate: () => Stream.concat(
+        Stream.fromIterable([chunk({ content: "Finishing..." })]),
+        Stream.unwrap(Effect.as(Deferred.await(releaseFinish), Stream.fromIterable([chunk({}, "stop")]))),
+      ),
+    })
+    const layer = SessionsLive.pipe(Layer.provide(Layer.mergeAll(
+      SessionStoreLive.pipe(Layer.provide(Layer.mergeAll(Layer.succeed(GlobalStorage, makeGlobalStorage({ root })), BunSqliteDriverLayer, BunContext.layer))),
+      Layer.succeed(AgentInference, inference),
+      Layer.succeed(InferenceObserver, { hold: Effect.void, record: () => Effect.void }),
+      Layer.succeed(SessionListObserver, { changed: Effect.void }),
+      Layer.succeed(AgentSkills, { offered: Effect.succeed([]) }),
+      BunContext.layer,
+    )))
+
+    const view = await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+      yield* send("m1", "Start work")
+      yield* until((current) => current.session.running && current.transcript.entries.some((e) => e._tag === "step"))
+      // Queue m2 while step 1 is streaming.
+      yield* send("m2", "Queued message to withdraw right at finish")
+      yield* until((current) => current.transcript.pending.some((p) => p.id === MessageId.make("m2")))
+      // Race withdrawal and step completion simultaneously!
+      yield* Effect.all([
+        Deferred.succeed(releaseFinish, undefined),
+        Effect.flatMap(Sessions, (sessions) => sessions.withdraw(sessionId, MessageId.make("m2"))),
+      ], { concurrency: "unbounded" })
+      // Regardless of ordering, the turn MUST settle to idle (never stranded running with no scheduled step).
+      return yield* until((current) => !current.session.running, "5 seconds")
+    }).pipe(Effect.provide(layer))))
+    expect(view.session.running).toBe(false)
+    expect(view.transcript.pending).toHaveLength(0)
+  })
+
+  it("cleans orphan .tmp files on idle session open and gives only the accepted concurrent retry ownership of blobs and settings (Finding 5)", async () => {
+    const { layer, requests, root } = await harness([answers("Done.")], 32768)
+    const dupId = MessageId.make("dup-msg-1")
+    const uploadA = { type: "raw_text_file" as const, data: Buffer.from("PAYLOAD_A").toString("base64"), filename: "a.txt" }
+    const uploadB = { type: "raw_text_file" as const, data: Buffer.from("PAYLOAD_B").toString("base64"), filename: "b.txt" }
+
+    // 1. Seed an orphan `.tmp` file in an idle session's `blobs/` directory BEFORE opening it!
+    const blobsDir = join(root, "sessions", sessionId, "blobs")
+    await mkdir(blobsDir, { recursive: true })
+    await writeFile(join(blobsDir, "crashed-idle-upload.tmp"), "partial")
+
+    const view = await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+      const sessions = yield* Sessions
+      // 2. Fire two concurrent retries with the SAME messageId, different uploads, and different models!
+      yield* Effect.all([
+        sessions.send({
+          sessionId,
+          messageId: dupId,
+          text: "hello A",
+          uploads: [uploadA],
+          savedBlobs: [],
+          mentions: [],
+          model,
+          reasoningEffort: Option.none(),
+          settings,
+        }),
+        sessions.send({
+          sessionId,
+          messageId: dupId,
+          text: "hello B",
+          uploads: [uploadB],
+          savedBlobs: [],
+          mentions: [],
+          model: bigModel,
+          reasoningEffort: Option.none(),
+          settings,
+        }),
+      ], { concurrency: "unbounded" })
+      return yield* until((current) => !current.session.running && current.transcript.entries.some((e) => e._tag === "step" && Option.isSome(e.end)))
+    }).pipe(Effect.provide(layer))))
+
+    // Exactly ONE user message persisted.
+    const users = view.transcript.entries.filter((e) => e._tag === "user")
+    expect(users).toHaveLength(1)
+    const acceptedUser = users[0]!
+    expect(acceptedUser._tag).toBe("user")
+    const referencedBlobIds = acceptedUser._tag === "user"
+      ? acceptedUser.parts.flatMap((p) => (p._tag === "file" ? [p.file.id] : []))
+      : []
+    expect(referencedBlobIds).toHaveLength(1)
+
+    // `blobs/` contains ZERO `.tmp` files AND ONLY the single blob referenced by the accepted send (losing retry's blob removed!).
+    const onDisk = await readdir(blobsDir)
+    expect(onDisk).toEqual(referencedBlobIds)
+
+    // The step's model matches whichever send actually won acceptance!
+    const acceptedWasA = acceptedUser._tag === "user" && acceptedUser.parts.some((p) => p._tag === "text" && p.text.includes("hello A"))
+    const sentReq = Effect.runSync(Ref.get(requests))[0]!
+    expect(Option.getOrUndefined(sentReq.model)).toBe(acceptedWasA ? model : bigModel)
   })
 
   it("falls back cleanly to plain chat without tools when the model does not support tool calling", async () => {

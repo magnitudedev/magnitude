@@ -2,7 +2,7 @@ import { homedir, release } from "node:os"
 import { FileSystem } from "@effect/platform/FileSystem"
 import { Path } from "@effect/platform/Path"
 import { Cause, Clock, DateTime, Duration, Effect, Either, Option, ParseResult, Ref, Schema, SubscriptionRef } from "effect"
-import type { EventSettlementError, ProjectionReader, WorkerInterruption } from "@magnitudedev/event-engine"
+import type { EventSettlementError, ProjectionReader, WorkerInterruption, WorkerTransact } from "@magnitudedev/event-engine"
 import type {
   AgentEvent,
   ContentBlock,
@@ -45,6 +45,8 @@ import {
   estimatedPromptTokens,
   fitForSummary,
   selectCompactionThrough,
+  sliceForCompaction,
+  validateCompactionThrough,
   visibleEntries,
   Window,
   type WindowState,
@@ -66,6 +68,7 @@ import { boundToolOutput } from "./tools/output"
 // call outcome, and explicitly emits `turn_ended` on completion or failure.
 
 type Emit = (event: AgentEvent) => Effect.Effect<void, EventSettlementError | SessionStoreError>
+type Transact = WorkerTransact<AgentEvent, EventSettlementError | SessionStoreError>
 type Restore = <A, E, R>(effect: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R>
 
 const now = Effect.map(Clock.currentTimeMillis, (millis) => DateTime.unsafeMake(millis))
@@ -181,23 +184,29 @@ const invalidInput = (name: string, error: ParseResult.ParseError | Error) =>
     ? `Invalid input for ${name}: ${ParseResult.TreeFormatter.formatErrorSync(error)}`
     : `Invalid input for ${name}: the arguments are not valid JSON (${error.message}).`
 
-const endStep = (emit: Emit, stepId: StepId, outcome: StepOutcome, report: Option.Option<Report>) =>
-  Effect.flatMap(now, (time) => emit({
-    _tag: "step_ended",
-    time,
-    stepId,
-    outcome,
-    usage: Option.map(report, (r) => r.usage),
-    timings: Option.map(report, (r) => r.timings),
-  }))
+const stepEndedEvent = (time: DateTime.Utc, stepId: StepId, outcome: StepOutcome, report: Option.Option<Report>): AgentEvent => ({
+  _tag: "step_ended",
+  time,
+  stepId,
+  outcome,
+  usage: Option.map(report, (r) => r.usage),
+  timings: Option.map(report, (r) => r.timings),
+})
 
-/** Emits `turn_ended` only if `turnId` is still the active running turn (never double-emits). */
-const endTurnIfRunning = (read: ProjectionReader, emit: Emit, turnId: TurnId, outcome: TurnOutcome) =>
-  Effect.gen(function* () {
-    const turn = runningTurn(yield* read.get(Turn))
-    if (Option.isNone(turn) || turn.value.turnId !== turnId) return
-    yield* emit({ _tag: "turn_ended", time: yield* now, turnId, outcome })
-  })
+/** Atomically emits `turn_ended` under the acceptance lock only if `turnId` is still running. */
+const endTurnIfRunning = (transact: Transact, turnId: TurnId, outcome: TurnOutcome) =>
+  transact(({ read }) =>
+    Effect.gen(function* () {
+      const turn = runningTurn(yield* read.get(Turn))
+      if (Option.isNone(turn) || turn.value.turnId !== turnId) {
+        return { events: [], result: undefined }
+      }
+      return {
+        events: [{ _tag: "turn_ended", time: yield* now, turnId, outcome }],
+        result: undefined,
+      }
+    }),
+  )
 
 const takeStepReport = (current: CurrentSession, stepId: StepId): Effect.Effect<Option.Option<Report>> =>
   Effect.map(Ref.getAndSet(current.stepReport, Option.none()), (stored) =>
@@ -237,37 +246,46 @@ const classifyInterruption = (
     }),
   )
 
-/** Ends an interrupted open step: closes every unended call, closes the step (`steered` vs `interrupted`), and on `shutdown` closes the turn. */
+/** Atomically ends an interrupted open step: closes every unended call, closes the step (`steered` vs `interrupted`), and on `shutdown` closes the turn. */
 const endInterruptedStep = (
   current: CurrentSession,
-  read: ProjectionReader,
-  emit: Emit,
+  transact: Transact,
   stepId: StepId,
   turnId: TurnId,
   kind: InterruptKind,
 ) =>
   Effect.gen(function* () {
-    const step = yield* read.get(Step)
-    for (const call of unendedCalls(step)) {
-      yield* emit({
-        _tag: "tool_call_ended",
-        time: yield* now,
-        callId: call.callId,
-        outcome: { _tag: "interrupted", content: Option.none(), details: Option.none() },
-      })
-    }
     const report = yield* takeStepReport(current, stepId)
-    const outcome: StepOutcome = kind === "steer" ? { _tag: "steered" } : { _tag: "interrupted" }
-    yield* endStep(emit, stepId, outcome, report)
-    if (kind === "shutdown") {
-      yield* endTurnIfRunning(read, emit, turnId, { _tag: "interrupted", by: "shutdown" })
-    }
+    yield* transact(({ read }) =>
+      Effect.gen(function* () {
+        const step = yield* read.get(Step)
+        const turn = runningTurn(yield* read.get(Turn))
+        const time = yield* now
+        const events: AgentEvent[] = []
+        if (Option.isSome(step.step) && step.step.value.stepId === stepId) {
+          for (const call of unendedCalls(step)) {
+            events.push({
+              _tag: "tool_call_ended",
+              time,
+              callId: call.callId,
+              outcome: { _tag: "interrupted", content: Option.none(), details: Option.none() },
+            })
+          }
+          const outcome: StepOutcome = kind === "steer" ? { _tag: "steered" } : { _tag: "interrupted" }
+          events.push(stepEndedEvent(time, stepId, outcome, report))
+        }
+        if (kind === "shutdown" && Option.isSome(turn) && turn.value.turnId === turnId) {
+          events.push({ _tag: "turn_ended", time, turnId, outcome: { _tag: "interrupted", by: "shutdown" } })
+        }
+        return { events, result: undefined }
+      }),
+    )
   })
 
 const finishInterruptedStep = <E>(
   current: CurrentSession,
   read: ProjectionReader,
-  emit: Emit,
+  transact: Transact,
   stepId: StepId,
   turnId: TurnId,
   interruption: Effect.Effect<Option.Option<WorkerInterruption>>,
@@ -275,7 +293,7 @@ const finishInterruptedStep = <E>(
 ) =>
   Effect.flatMap(classifyInterruption(read, interruption), Option.match({
     onNone: () => Cause.isInterruptedOnly(cause) ? Effect.void : Effect.die(Cause.squash(cause)),
-    onSome: (kind) => endInterruptedStep(current, read, emit, stepId, turnId, kind),
+    onSome: (kind) => endInterruptedStep(current, transact, stepId, turnId, kind),
   }))
 
 const silent: CallHooks<never> = {
@@ -437,6 +455,7 @@ const runCompaction = (args: {
   readonly turnId: TurnId
   readonly read: ProjectionReader
   readonly emit: Emit
+  readonly transact: Transact
   readonly update: (ambient: typeof ActivityAmbient, value: Option.Option<any>) => Effect.Effect<void, EventSettlementError | SessionStoreError>
   readonly interruption: Effect.Effect<Option.Option<WorkerInterruption>>
   readonly restore: Restore
@@ -445,9 +464,10 @@ const runCompaction = (args: {
     const window = yield* args.read.get(Window)
     const keepTail = compactionTailTokens(Option.getOrUndefined(args.config.capabilities.contextLength))
     const through = selectCompactionThrough(window, keepTail)
-    if (Option.isNone(through)) {
+    const summaryWindow = Option.flatMap(through, (boundary) => sliceForCompaction(window, boundary))
+    if (Option.isNone(through) || Option.isNone(summaryWindow)) {
       if (args.forced) {
-        yield* endTurnIfRunning(args.read, args.emit, args.turnId, { _tag: "failed", reason: "compaction_failed" })
+        yield* endTurnIfRunning(args.transact, args.turnId, { _tag: "failed", reason: "compaction_failed" })
         return "stop_turn" as const
       }
       return "continue" as const
@@ -459,7 +479,7 @@ const runCompaction = (args: {
 
     const skills = yield* freezeEphemeralSkills(
       args.current,
-      window,
+      summaryWindow.value,
       Option.getOrUndefined(args.config.capabilities.contextLength),
     )
     const summaryBudget = Option.match(args.config.capabilities.contextLength, {
@@ -467,6 +487,7 @@ const runCompaction = (args: {
       onSome: (limit) => summaryBudgetTokens(limit, args.prefixTokens),
     })
 
+    // Slice strictly at `through` BEFORE building the summary request so retained tail entries are never summarized.
     const summarize = (budget: number) => Effect.gen(function* () {
       const request = yield* buildRequest({
         host: args.host,
@@ -474,7 +495,7 @@ const runCompaction = (args: {
         model: args.config.model,
         capabilities: args.config.capabilities,
         params: { ...args.config.params, reasoningEffort: Option.none() },
-        window: fitForSummary(window, budget),
+        window: fitForSummary(summaryWindow.value, budget),
         skills,
         sessionDirectory: args.current.directory,
         extra: [{ role: "user", content: COMPACTION_INSTRUCTION }],
@@ -498,39 +519,51 @@ const runCompaction = (args: {
     if (outcome._tag === "Failure") {
       if (Cause.isInterruptedOnly(outcome.cause)) {
         const kind = yield* classifyInterruption(args.read, args.interruption)
-        yield* args.emit({
-          _tag: "compaction_ended",
-          time: yield* now,
-          compactionId,
-          outcome: { _tag: "interrupted" },
-          usage: Option.none(),
-          timings: Option.none(),
-        })
-        if (Option.contains(kind, "shutdown")) {
-          yield* endTurnIfRunning(args.read, args.emit, args.turnId, { _tag: "interrupted", by: "shutdown" })
-        }
+        yield* args.transact(({ read }) =>
+          Effect.gen(function* () {
+            const time = yield* now
+            const turn = runningTurn(yield* read.get(Turn))
+            const events: AgentEvent[] = [{
+              _tag: "compaction_ended",
+              time,
+              compactionId,
+              outcome: { _tag: "interrupted" },
+              usage: Option.none(),
+              timings: Option.none(),
+            }]
+            if (Option.contains(kind, "shutdown") && Option.isSome(turn) && turn.value.turnId === args.turnId) {
+              events.push({ _tag: "turn_ended", time, turnId: args.turnId, outcome: { _tag: "interrupted", by: "shutdown" } })
+            }
+            return { events, result: undefined }
+          }),
+        )
         return "stop_turn" as const
       }
-      yield* args.emit({
-        _tag: "compaction_ended",
-        time: yield* now,
-        compactionId,
-        outcome: {
-          _tag: "failed",
-          failure: {
-            type: "invalid_request",
-            message: "The summary request could not be built.",
-            retryable: false,
-          },
-        },
-        usage: Option.none(),
-        timings: Option.none(),
-      })
-      if (args.forced) {
-        yield* endTurnIfRunning(args.read, args.emit, args.turnId, { _tag: "failed", reason: "compaction_failed" })
-        return "stop_turn" as const
-      }
-      return "continue" as const
+      return yield* args.transact(({ read }) =>
+        Effect.gen(function* () {
+          const time = yield* now
+          const turn = runningTurn(yield* read.get(Turn))
+          const events: AgentEvent[] = [{
+            _tag: "compaction_ended",
+            time,
+            compactionId,
+            outcome: {
+              _tag: "failed",
+              failure: {
+                type: "invalid_request",
+                message: "The summary request could not be built.",
+                retryable: false,
+              },
+            },
+            usage: Option.none(),
+            timings: Option.none(),
+          }]
+          if (args.forced && Option.isSome(turn) && turn.value.turnId === args.turnId) {
+            events.push({ _tag: "turn_ended", time, turnId: args.turnId, outcome: { _tag: "failed", reason: "compaction_failed" } })
+          }
+          return { events, result: args.forced ? ("stop_turn" as const) : ("continue" as const) }
+        }),
+      )
     }
 
     const report = outcome.value.result.report
@@ -539,46 +572,92 @@ const runCompaction = (args: {
       const failure = outcome.value._tag === "failed"
         ? outcome.value.failure
         : { type: "invalid_response" as const, message: "The model returned an empty summary.", retryable: true }
-      yield* args.emit({
-        _tag: "compaction_ended",
-        time: yield* now,
-        compactionId,
-        outcome: { _tag: "failed", failure },
-        usage: Option.map(report, (r) => r.usage),
-        timings: Option.map(report, (r) => r.timings),
-      })
-      if (args.forced) {
-        yield* endTurnIfRunning(args.read, args.emit, args.turnId, { _tag: "failed", reason: "compaction_failed" })
-        return "stop_turn" as const
-      }
-      return "continue" as const
+      return yield* args.transact(({ read }) =>
+        Effect.gen(function* () {
+          const time = yield* now
+          const turn = runningTurn(yield* read.get(Turn))
+          const events: AgentEvent[] = [{
+            _tag: "compaction_ended",
+            time,
+            compactionId,
+            outcome: { _tag: "failed", failure },
+            usage: Option.map(report, (r) => r.usage),
+            timings: Option.map(report, (r) => r.timings),
+          }]
+          if (args.forced && Option.isSome(turn) && turn.value.turnId === args.turnId) {
+            events.push({ _tag: "turn_ended", time, turnId: args.turnId, outcome: { _tag: "failed", reason: "compaction_failed" } })
+          }
+          return { events, result: args.forced ? ("stop_turn" as const) : ("continue" as const) }
+        }),
+      )
     }
 
     const summaryBlocks: readonly [ContentBlock, ...ContentBlock[]] = [textBlock(summaryText)]
-    yield* args.emit({
-      _tag: "compaction_ended",
-      time: yield* now,
-      compactionId,
-      outcome: { _tag: "completed", through: through.value, summary: summaryBlocks },
-      usage: Option.map(report, (r) => r.usage),
-      timings: Option.map(report, (r) => r.timings),
-    })
-    return "continue" as const
+    // Validate `through` against the live Window under the acceptance lock BEFORE committing `compaction_ended`.
+    return yield* args.transact(({ read }) =>
+      Effect.gen(function* () {
+        const time = yield* now
+        const [liveWindow, turnState] = yield* Effect.all([read.get(Window), read.get(Turn)])
+        const valid = validateCompactionThrough(liveWindow, through.value)
+        if (Option.isNone(valid)) {
+          const events: AgentEvent[] = [{
+            _tag: "compaction_ended",
+            time,
+            compactionId,
+            outcome: {
+              _tag: "failed",
+              failure: {
+                type: "invalid_request",
+                message: "The compaction boundary is no longer valid.",
+                retryable: false,
+              },
+            },
+            usage: Option.map(report, (r) => r.usage),
+            timings: Option.map(report, (r) => r.timings),
+          }]
+          const running = runningTurn(turnState)
+          if (args.forced && Option.isSome(running) && running.value.turnId === args.turnId) {
+            events.push({ _tag: "turn_ended", time, turnId: args.turnId, outcome: { _tag: "failed", reason: "compaction_failed" } })
+          }
+          return { events, result: args.forced ? ("stop_turn" as const) : ("continue" as const) }
+        }
+        return {
+          events: [{
+            _tag: "compaction_ended",
+            time,
+            compactionId,
+            outcome: { _tag: "completed", through: through.value, summary: summaryBlocks },
+            usage: Option.map(report, (r) => r.usage),
+            timings: Option.map(report, (r) => r.timings),
+          }],
+          result: "continue" as const,
+        }
+      }),
+    )
   })
 
 export const TurnWorker = AgentEngine.Worker.define({
   name: "TurnWorker",
   reads: [Session, Turn, Step, Window],
   handlers: (on) => [
-    // Messages sent while a turn ended by itself are answered in a new turn.
-    on.signal(DeliveryNeeded, ({ read, emit }) => Effect.gen(function* () {
-      const state = yield* read.get(Turn)
-      if (Option.isSome(runningTurn(state)) || state.pending.length === 0) return
-      yield* emit({ _tag: "turn_started", time: yield* now, turnId: yield* generateTurnId })
-    })),
+    // Messages sent while a turn ended by itself are answered in a new turn (atomic under acceptance lock).
+    on.signal(DeliveryNeeded, ({ transact }) =>
+      transact(({ read }) =>
+        Effect.gen(function* () {
+          const state = yield* read.get(Turn)
+          if (Option.isSome(runningTurn(state)) || state.pending.length === 0) {
+            return { events: [], result: undefined }
+          }
+          return {
+            events: [{ _tag: "turn_started", time: yield* now, turnId: yield* generateTurnId }],
+            result: undefined,
+          }
+        }),
+      ),
+    ),
 
     // Runs optional retry backoff, optional pre-step compaction, and the step's model call.
-    on.signal(StepRequested, ({ signal, read, emit, update, interruption }) => Effect.uninterruptibleMask((restore) => Effect.gen(function* () {
+    on.signal(StepRequested, ({ signal, read, emit, transact, update, interruption }) => Effect.uninterruptibleMask((restore) => Effect.gen(function* () {
       const { turnId, delayMs } = signal.payload
       const initialTurn = runningTurn(yield* read.get(Turn))
       if (Option.isNone(initialTurn) || initialTurn.value.turnId !== turnId || Option.isSome(initialTurn.value.step)) return
@@ -592,7 +671,7 @@ export const TurnWorker = AgentEngine.Worker.define({
         if (waited._tag === "Failure") {
           const kind = yield* classifyInterruption(read, interruption)
           if (Option.contains(kind, "shutdown")) {
-            yield* endTurnIfRunning(read, emit, turnId, { _tag: "interrupted", by: "shutdown" })
+            yield* endTurnIfRunning(transact, turnId, { _tag: "interrupted", by: "shutdown" })
           }
           return
         }
@@ -603,7 +682,7 @@ export const TurnWorker = AgentEngine.Worker.define({
       if (resolvedConfig._tag === "Failure") {
         const kind = yield* classifyInterruption(read, interruption)
         if (Option.contains(kind, "shutdown")) {
-          yield* endTurnIfRunning(read, emit, turnId, { _tag: "interrupted", by: "shutdown" })
+          yield* endTurnIfRunning(transact, turnId, { _tag: "interrupted", by: "shutdown" })
         }
         if (Option.contains(kind, "steer")) {
           // Retry fetching config uninterruptibly or let Turn continue if still running.
@@ -647,6 +726,7 @@ export const TurnWorker = AgentEngine.Worker.define({
           turnId,
           read,
           emit,
+          transact,
           update,
           interruption,
           restore,
@@ -654,13 +734,22 @@ export const TurnWorker = AgentEngine.Worker.define({
         if (decision === "stop_turn") return
       }
 
-      // Verify turn is still running right before emitting `step_started`.
-      const preStepTurn = runningTurn(yield* read.get(Turn))
-      if (Option.isNone(preStepTurn) || preStepTurn.value.turnId !== turnId || Option.isSome(preStepTurn.value.step)) return
-
+      // Verify turn is still running right before emitting `step_started` (atomic under acceptance lock).
       const stepId: StepId = yield* generateStepId
       yield* Ref.set(current.stepReport, Option.none())
-      yield* emit({ _tag: "step_started", time: yield* now, stepId, turnId, model: config.model, params: config.params })
+      const started = yield* transact(({ read: txRead }) =>
+        Effect.gen(function* () {
+          const preStepTurn = runningTurn(yield* txRead.get(Turn))
+          if (Option.isNone(preStepTurn) || preStepTurn.value.turnId !== turnId || Option.isSome(preStepTurn.value.step)) {
+            return { events: [], result: false }
+          }
+          return {
+            events: [{ _tag: "step_started", time: yield* now, stepId, turnId, model: config.model, params: config.params }],
+            result: true,
+          }
+        }),
+      )
+      if (!started) return
 
       const recordCalls = (calls: ReadonlyArray<AssembledCall>) =>
         Effect.forEach(
@@ -713,52 +802,83 @@ export const TurnWorker = AgentEngine.Worker.define({
           tools: true,
         }).pipe(Effect.either)
         if (Either.isLeft(built)) {
-          yield* endStep(
-            emit,
-            stepId,
-            {
-              _tag: "failed",
-              failure: {
-                type: "invalid_request",
-                message: "This request could not be built for the model.",
-                retryable: false,
-              },
-            },
-            Option.none(),
+          yield* transact(({ read: txRead }) =>
+            Effect.gen(function* () {
+              const time = yield* now
+              const turn = runningTurn(yield* txRead.get(Turn))
+              const events: AgentEvent[] = [
+                stepEndedEvent(
+                  time,
+                  stepId,
+                  {
+                    _tag: "failed",
+                    failure: {
+                      type: "invalid_request",
+                      message: "This request could not be built for the model.",
+                      retryable: false,
+                    },
+                  },
+                  Option.none(),
+                ),
+              ]
+              if (Option.isSome(turn) && turn.value.turnId === turnId) {
+                events.push({ _tag: "turn_ended", time, turnId, outcome: { _tag: "failed", reason: "step_failed" } })
+              }
+              return { events, result: undefined }
+            }),
           )
-          yield* endTurnIfRunning(read, emit, turnId, { _tag: "failed", reason: "step_failed" })
           return
         }
 
         const outcome = yield* restore(callModel(built.right, { id: `step:${stepId}`, model: config.model }, hooks))
         if (outcome._tag === "failed") {
-          const turnBeforeEnd = runningTurn(yield* read.get(Turn))
-          const nextFailures = Option.match(turnBeforeEnd, { onNone: () => MAX_CONSECUTIVE_FAILURES, onSome: (t) => t.failures + 1 })
-          yield* endStep(emit, stepId, { _tag: "failed", failure: outcome.failure }, outcome.result.report)
-          const willRetry = retryable(outcome.failure) && nextFailures < MAX_CONSECUTIVE_FAILURES
-          if (!willRetry) {
-            yield* endTurnIfRunning(read, emit, turnId, { _tag: "failed", reason: "step_failed" })
-          }
+          yield* transact(({ read: txRead }) =>
+            Effect.gen(function* () {
+              const time = yield* now
+              const turn = runningTurn(yield* txRead.get(Turn))
+              const nextFailures = Option.match(turn, { onNone: () => MAX_CONSECUTIVE_FAILURES, onSome: (t) => t.failures + 1 })
+              const willRetry = retryable(outcome.failure) && nextFailures < MAX_CONSECUTIVE_FAILURES
+              const events: AgentEvent[] = [
+                stepEndedEvent(time, stepId, { _tag: "failed", failure: outcome.failure }, outcome.result.report),
+              ]
+              if (!willRetry && Option.isSome(turn) && turn.value.turnId === turnId) {
+                events.push({ _tag: "turn_ended", time, turnId, outcome: { _tag: "failed", reason: "step_failed" } })
+              }
+              return { events, result: undefined }
+            }),
+          )
           return
         }
 
         const { result } = outcome
         if (result.calls.length === 0) {
-          const turnBeforeEnd = yield* read.get(Turn)
-          const running = runningTurn(turnBeforeEnd)
-          const atCap = Option.exists(running, (t) => t.toolCalls >= MAX_TOOL_CALLS_PER_TURN)
-          const hasPending = turnBeforeEnd.pending.length > 0
-          yield* endStep(
-            emit,
-            stepId,
-            { _tag: "completed", finishReason: Option.getOrElse(result.finishReason, () => "stop") },
-            result.report,
+          // Decide continuation vs terminal `turn_ended` atomically with `step_ended` under the acceptance lock,
+          // so a concurrent `WithdrawMessage` can never strand a turn running with no scheduled next step.
+          yield* transact(({ read: txRead }) =>
+            Effect.gen(function* () {
+              const time = yield* now
+              const turnState = yield* txRead.get(Turn)
+              const running = runningTurn(turnState)
+              const atCap = Option.exists(running, (t) => t.toolCalls >= MAX_TOOL_CALLS_PER_TURN)
+              const hasPending = turnState.pending.length > 0
+              const events: AgentEvent[] = [
+                stepEndedEvent(
+                  time,
+                  stepId,
+                  { _tag: "completed", finishReason: Option.getOrElse(result.finishReason, () => "stop") },
+                  result.report,
+                ),
+              ]
+              if (Option.isSome(running) && running.value.turnId === turnId) {
+                if (atCap) {
+                  events.push({ _tag: "turn_ended", time, turnId, outcome: { _tag: "completed", limit: Option.some("tool_calls") } })
+                } else if (!hasPending) {
+                  events.push({ _tag: "turn_ended", time, turnId, outcome: { _tag: "completed", limit: Option.none() } })
+                }
+              }
+              return { events, result: undefined }
+            }),
           )
-          if (atCap) {
-            yield* endTurnIfRunning(read, emit, turnId, { _tag: "completed", limit: Option.some("tool_calls") })
-          } else if (!hasPending) {
-            yield* endTurnIfRunning(read, emit, turnId, { _tag: "completed", limit: Option.none() })
-          }
           return
         }
 
@@ -768,14 +888,14 @@ export const TurnWorker = AgentEngine.Worker.define({
       yield* step.pipe(
         Effect.catchAllCause((cause) =>
           Cause.isInterrupted(cause)
-            ? finishInterruptedStep(current, read, emit, stepId, turnId, interruption, cause)
+            ? finishInterruptedStep(current, read, transact, stepId, turnId, interruption, cause)
             : Effect.failCause(cause),
         ),
       )
     }))),
 
-    // Runs one recorded tool call; the last call's end ends the step (and ends the turn if tool-call cap hit).
-    on.signal(ToolCallReady, ({ signal, read, emit, update, interruption }) => Effect.uninterruptibleMask((restore) => Effect.gen(function* () {
+    // Runs one recorded tool call; the last call's end ends the step (and ends the turn if tool-call cap hit) atomically.
+    on.signal(ToolCallReady, ({ signal, read, emit, transact, update, interruption }) => Effect.uninterruptibleMask((restore) => Effect.gen(function* () {
       const { stepId, callId } = signal.payload
       const runningStep = Option.filter((yield* read.get(Step)).step, (step) => step.stepId === stepId)
       const call = Option.flatMap(runningStep, (step) => Option.fromNullable(step.calls.find((candidate) => candidate.callId === callId && !candidate.ended)))
@@ -788,20 +908,29 @@ export const TurnWorker = AgentEngine.Worker.define({
       const before = yield* classifyInterruption(read, interruption)
       if (Option.isSome(before)) {
         if (turnId !== undefined) {
-          yield* endInterruptedStep(current, read, emit, stepId, turnId, before.value)
+          yield* endInterruptedStep(current, transact, stepId, turnId, before.value)
         } else {
-          // Turn already ended via StopTurn; still close unended calls and step cleanly.
-          const step = yield* read.get(Step)
-          for (const pendingCall of unendedCalls(step)) {
-            yield* emit({
-              _tag: "tool_call_ended",
-              time: yield* now,
-              callId: pendingCall.callId,
-              outcome: { _tag: "interrupted", content: Option.none(), details: Option.none() },
-            })
-          }
+          // Turn already ended via StopTurn; still close unended calls and step atomically.
           const report = yield* takeStepReport(current, stepId)
-          yield* endStep(emit, stepId, { _tag: "interrupted" }, report)
+          yield* transact(({ read: txRead }) =>
+            Effect.gen(function* () {
+              const step = yield* txRead.get(Step)
+              const time = yield* now
+              const events: AgentEvent[] = []
+              if (Option.isSome(step.step) && step.step.value.stepId === stepId) {
+                for (const pendingCall of unendedCalls(step)) {
+                  events.push({
+                    _tag: "tool_call_ended",
+                    time,
+                    callId: pendingCall.callId,
+                    outcome: { _tag: "interrupted", content: Option.none(), details: Option.none() },
+                  })
+                }
+                events.push(stepEndedEvent(time, stepId, { _tag: "interrupted" }, report))
+              }
+              return { events, result: undefined }
+            }),
+          )
         }
         return
       }
@@ -819,24 +948,40 @@ export const TurnWorker = AgentEngine.Worker.define({
         )
         const reportOutput = (tail: string) => update(ActivityAmbient, Option.some({ _tag: "tool_output", callId, tail })).pipe(Effect.ignore)
         const executed = yield* executeTool(call.value, host.homeDirectory, skills, limitBytes, reportOutput, restore)
-        yield* emit({ _tag: "tool_call_ended", time: yield* now, callId, outcome: executed })
 
-        const afterStep = yield* read.get(Step)
-        if (unendedCalls(afterStep).length === 0) {
-          const report = yield* takeStepReport(current, stepId)
-          const turnBeforeEnd = runningTurn(yield* read.get(Turn))
-          const atCap = Option.exists(turnBeforeEnd, (t) => t.toolCalls >= MAX_TOOL_CALLS_PER_TURN)
-          yield* endStep(emit, stepId, { _tag: "completed", finishReason: "tool_calls" }, report)
-          if (atCap) {
-            yield* endTurnIfRunning(read, emit, turnId, { _tag: "completed", limit: Option.some("tool_calls") })
-          }
+        const report = yield* Ref.get(current.stepReport)
+        const stepReport = Option.flatMap(report, (value) =>
+          value.stepId === stepId ? Option.some({ usage: value.usage, timings: value.timings }) : Option.none(),
+        )
+        const closedStep = yield* transact(({ read: txRead }) =>
+          Effect.gen(function* () {
+            const time = yield* now
+            const [stepState, turnState] = yield* Effect.all([txRead.get(Step), txRead.get(Turn)])
+            const remaining = unendedCalls(stepState).filter((candidate) => candidate.callId !== callId)
+            const events: AgentEvent[] = [
+              { _tag: "tool_call_ended", time, callId, outcome: executed },
+            ]
+            if (remaining.length === 0 && Option.isSome(stepState.step) && stepState.step.value.stepId === stepId) {
+              const running = runningTurn(turnState)
+              const atCap = Option.exists(running, (t) => t.toolCalls >= MAX_TOOL_CALLS_PER_TURN)
+              events.push(stepEndedEvent(time, stepId, { _tag: "completed", finishReason: "tool_calls" }, stepReport))
+              if (atCap && Option.isSome(running) && running.value.turnId === turnId) {
+                events.push({ _tag: "turn_ended", time, turnId, outcome: { _tag: "completed", limit: Option.some("tool_calls") } })
+              }
+              return { events, result: true }
+            }
+            return { events, result: false }
+          }),
+        )
+        if (closedStep) {
+          yield* Ref.set(current.stepReport, Option.none())
         }
       })
 
       yield* run.pipe(
         Effect.catchAllCause((cause) =>
           Cause.isInterrupted(cause)
-            ? finishInterruptedStep(current, read, emit, stepId, turnId, interruption, cause)
+            ? finishInterruptedStep(current, read, transact, stepId, turnId, interruption, cause)
             : Effect.failCause(cause),
         ),
       )

@@ -36,6 +36,7 @@ export type Rejection = "no_such_message" | "not_pending" | "title_changed"
 export interface SendInput {
   readonly messageId: MessageId
   readonly parts: ReadonlyArray<UserPart>
+  readonly onAccept?: Effect.Effect<void>
 }
 
 /** Whether this message was already sent: a replay finds its own effect. */
@@ -44,10 +45,12 @@ export const sent = (current: States, messageId: MessageId) => HashSet.has(curre
 /**
  * Sends a message. A session that does not exist starts with `session_started`.
  * An idle session starts a new turn; a running turn takes the message as pending.
+ * Returns `true` when this call accepted and emitted `message_sent`, or `false` on an idempotent replay.
  */
-export const send = (input: SendInput): Command<never> => (read) => Effect.gen(function* () {
+export const send = (input: SendInput): Command<never, boolean> => (read) => Effect.gen(function* () {
   const current = yield* states(read)
-  if (sent(current, input.messageId)) return accept([])
+  if (sent(current, input.messageId)) return accept([], false)
+  if (input.onAccept !== undefined) yield* input.onAccept
   const time = yield* DateTime.now
   const message: AgentEvent = { _tag: "message_sent", time, messageId: input.messageId, parts: input.parts }
   const turnStarted = Effect.map(generateTurnId, (turnId): AgentEvent => ({
@@ -56,10 +59,10 @@ export const send = (input: SendInput): Command<never> => (read) => Effect.gen(f
     turnId,
   }))
   if (!exists(current.session)) {
-    return accept([{ _tag: "session_started", time }, message, yield* turnStarted])
+    return accept([{ _tag: "session_started", time }, message, yield* turnStarted], true)
   }
-  if (Option.isSome(runningTurn(current.turn))) return accept([message])
-  return accept([message, yield* turnStarted])
+  if (Option.isSome(runningTurn(current.turn))) return accept([message], true)
+  return accept([message, yield* turnStarted], true)
 })
 
 const pendingMessage = (current: States, messageId: MessageId): Option.Option<WithdrawnMessage> =>

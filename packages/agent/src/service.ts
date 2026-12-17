@@ -12,6 +12,7 @@ import {
   Duration,
   Effect,
   Either,
+  Exit,
   Fiber,
   HashMap,
   Layer,
@@ -348,10 +349,9 @@ export const SessionsLive = Layer.scoped(
             commit: (events) => Effect.zipRight(log.commit(events), SubscriptionRef.update(record, (current) => committedSessionRecord(sessionId, current, events))),
           },
           recover: (context) =>
-            Effect.tap(Commands.recover(context), (ended) =>
-              ended
-                ? Effect.zipRight(cleanOrphanBlobTemps(directory).pipe(Effect.provide(platform)), listChanged)
-                : Effect.void,
+            Effect.zipRight(
+              cleanOrphanBlobTemps(directory).pipe(Effect.provide(platform)),
+              Effect.tap(Commands.recover(context), (ended) => (ended ? listChanged : Effect.void)),
             ),
         })).pipe(
           Effect.provideService(CurrentSession, {
@@ -485,22 +485,40 @@ export const SessionsLive = Layer.scoped(
         }).pipe(Effect.provide(platform))
 
         const params = toGenerationParams(request.reasoningEffort, request.settings)
-        yield* Ref.set(instance.config, Option.some({ model: request.model, params, capabilities }))
-        yield* SubscriptionRef.set(instance.contextLimit, capabilities.contextLength)
-
         const wasNew = !exists(current.session)
-        // Roll back newly written blobs if committing the `message_sent` event fails!
-        yield* decide(
+        let priorConfig: Option.Option<StepConfig> | undefined
+        let priorLimit: Option.Option<number> | undefined
+        // Give only the accepted send ownership of its blobs and live model settings:
+        // - If committing fails or is interrupted, remove newly written blobs and restore prior live settings.
+        // - If a concurrent retry already committed `messageId`, `accepted` is `false`, live config
+        //   is untouched, and the losing retry's unreferenced blobs are removed immediately.
+        const accepted = yield* decide(
           instance,
           request.sessionId,
           instance.facade.mutations.run(Commands.send({
             messageId: request.messageId,
             parts: materialized.parts,
+            onAccept: Effect.gen(function* () {
+              priorConfig = yield* Ref.getAndSet(instance.config, Option.some({ model: request.model, params, capabilities }))
+              priorLimit = yield* SubscriptionRef.getAndSet(instance.contextLimit, capabilities.contextLength)
+            }),
           })),
         ).pipe(
-          Effect.onError(() => removeBlobs(directory, materialized.createdBlobIds).pipe(Effect.provide(platform))),
+          Effect.onExit((exit) =>
+            Exit.isFailure(exit)
+              ? Effect.all([
+                  removeBlobs(directory, materialized.createdBlobIds).pipe(Effect.provide(platform)),
+                  priorConfig !== undefined ? Ref.set(instance.config, priorConfig) : Effect.void,
+                  priorLimit !== undefined ? SubscriptionRef.set(instance.contextLimit, priorLimit) : Effect.void,
+                ], { discard: true })
+              : Effect.void,
+          ),
           Effect.catchTag("SessionNotFound", () => Effect.fail(new SessionStorageFailed({ reason: "unavailable" }))),
         )
+        if (!accepted) {
+          yield* removeBlobs(directory, materialized.createdBlobIds).pipe(Effect.provide(platform))
+          return
+        }
         if (wasNew) yield* listChanged
       }).pipe(
         Effect.catchTag("AttachmentRejected", (error) => Effect.fail(invalid("blob_rejected", error.detail))),

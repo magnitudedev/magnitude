@@ -1,6 +1,6 @@
 import { FileSystem } from "@effect/platform/FileSystem"
 import { Path } from "@effect/platform/Path"
-import { Effect, Option } from "effect"
+import { Effect, Exit, Option } from "effect"
 import type { StoredFile } from "@magnitudedev/acn-protocol/schemas/agent-event"
 import { type BlobId, generateBlobId } from "@magnitudedev/acn-protocol/schemas/identifier"
 
@@ -37,7 +37,7 @@ export const writeBlobAtomically = (sessionDirectory: string, input: WriteBlobIn
     yield* fs.makeDirectory(dir, { recursive: true })
     yield* fs.writeFile(tmp, input.bytes).pipe(
       Effect.andThen(fs.rename(tmp, final)),
-      Effect.onError(() => fs.remove(tmp).pipe(Effect.ignore)),
+      Effect.onExit((exit) => Exit.isFailure(exit) ? fs.remove(tmp).pipe(Effect.ignore) : Effect.void),
     )
     return {
       id,

@@ -362,13 +362,8 @@ export const Window = AgentEngine.Projection.singleton({
           forcedCompaction: false,
         })
       }
-      const nextIndex = resolveCompactionIndex(state.entries, event.outcome.through)
-      const currentIndex = Option.match(state.summary, {
-        onNone: () => 0,
-        onSome: (existing) => resolveCompactionIndex(state.entries, existing.through) ?? 0,
-      })
-      // Validate closed unit in scope + monotonicity across repeated compactions.
-      if (nextIndex === undefined || nextIndex < currentIndex || !isClosedUnit(state, event.outcome.through)) {
+      const nextIndex = validateCompactionThrough(state, event.outcome.through)
+      if (Option.isNone(nextIndex)) {
         return Projection.set<WindowState>({
           ...state,
           summarizing: Option.none(),
@@ -376,7 +371,7 @@ export const Window = AgentEngine.Projection.singleton({
         })
       }
       const summaryChars = event.outcome.summary.reduce((sum, block) => sum + contentBlockChars(block), 0)
-      const tailChars = state.entries.slice(nextIndex).reduce((sum, entry) => sum + charsOf(entry), 0)
+      const tailChars = state.entries.slice(nextIndex.value).reduce((sum, entry) => sum + charsOf(entry), 0)
       return Projection.set<WindowState>({
         ...state,
         summarizing: Option.none(),
@@ -395,6 +390,38 @@ export const compactionStartIndex = (state: WindowState): number =>
     onNone: () => 0,
     onSome: ({ through }) => resolveCompactionIndex(state.entries, through) ?? 0,
   })
+
+/**
+ * Single validator for a `CompactionThrough` boundary: resolves its exclusive slice index in `state.entries`,
+ * requiring that it refers to a closed logical unit strictly advancing past any existing compaction boundary.
+ */
+export const validateCompactionThrough = (
+  state: WindowState,
+  through: CompactionThrough,
+): Option.Option<number> => {
+  const nextIndex = resolveCompactionIndex(state.entries, through)
+  const currentIndex = compactionStartIndex(state)
+  if (nextIndex === undefined || nextIndex <= currentIndex || !isClosedUnit(state, through)) {
+    return Option.none()
+  }
+  return Option.some(nextIndex)
+}
+
+/**
+ * Slices `state` at the validated `through` boundary so the summarization request covers ONLY the
+ * prefix being replaced (`[currentIndex, nextIndex)`) and never the retained verbatim tail.
+ */
+export const sliceForCompaction = (
+  state: WindowState,
+  through: CompactionThrough,
+): Option.Option<WindowState> =>
+  Option.map(validateCompactionThrough(state, through), (nextIndex): WindowState => ({
+    ...state,
+    entries: state.entries.slice(0, nextIndex),
+    pending: [],
+    step: Option.none(),
+    openCalls: [],
+  }))
 
 /** The entries the next request carries, after any compaction's summary. */
 export const visibleEntries = (state: WindowState): ReadonlyArray<WindowEntry> =>

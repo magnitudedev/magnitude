@@ -1,7 +1,7 @@
 import { isUtf8 } from "node:buffer"
 import { FileSystem } from "@effect/platform/FileSystem"
 import { Path } from "@effect/platform/Path"
-import { Data, Effect, Option } from "effect"
+import { Data, Effect, Exit, Option } from "effect"
 import type { ContentBlock, StoredFile, UserPart } from "@magnitudedev/acn-protocol/schemas/agent-event"
 import {
   imageMediaTypeFromFilename,
@@ -252,6 +252,6 @@ export const materializeMessage = (input: {
     })
 
     return yield* work.pipe(
-      Effect.onError(() => removeBlobs(input.sessionDirectory, createdBlobIds)),
+      Effect.onExit((exit) => Exit.isFailure(exit) ? removeBlobs(input.sessionDirectory, createdBlobIds) : Effect.void),
     )
   })
