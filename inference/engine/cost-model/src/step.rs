@@ -604,7 +604,7 @@ mod tests {
     /// of nothing.
     fn unified() -> ExpertLines {
         let none = PassLine { weights: Nanoseconds::try_from(0).unwrap(), row: Nanoseconds::try_from(0).unwrap() };
-        ExpertLines { host: HostLines { cpu: None, memory: None, joint_memory: None, landing: None, record_bytes: 2_000_000 }, gpu: GpuLines { link: none, resident: none, moves: Moves::NONE, baseline_dma: None, contended_link: None } }
+        ExpertLines { host: HostLines { cpu: None, memory: None, joint_memory: None, landing: None, record_bytes: 2_000_000 }, gpu: GpuLines { link: none, resident: none, moves: Moves::NONE, baseline_dma: None, baseline_resident: None, baseline_contended_dma: None, contended_link: None } }
     }
 
     fn landed_host() -> FileLine {

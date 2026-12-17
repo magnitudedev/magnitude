@@ -48,7 +48,7 @@ pub use bank::{BankPrices, PassForm, PassLayers, PathRecords, Prior, PriorOverfl
 pub use census::{Census, Kind, LayerCall, LaunchCounts, RoutedCall, RoutedKind};
 pub use compute::{step_seconds, ExpertPass, HostReads};
 pub use expert_lines::{
-    CpuLines, CpuLinesError, Exposed, ExpertLines, GpuLines, Hits, HostLines, LandingLine, LineError, Miss, Moves, Nanoseconds, Pass, PassLine,
+    BusBaseline, CpuLines, CpuLinesError, Exposed, ExpertLines, GpuLines, Hits, HostLines, LandingLine, LineError, Miss, Moves, Nanoseconds, Pass, PassLine,
     PolicyLayout, RowCost, RowLine, Sample, ServedMisses, Site, SiteLines,
 };
 pub use launch::{FrontRoutes, LaunchPrices, TargetCensus};

@@ -215,13 +215,29 @@ pub enum DecodeDmaMode {
     Layer,
 }
 
+/// Scale an uncontended in-place link cost `link_ns` by the measured PCIe
+/// contention slowdown ratio `contended_dma_ns / dma_ns`, preserving at least
+/// the additive DMA contention delta `contended_dma_ns - dma_ns`.
+fn contended_in_place_ns(link_ns: f64, dma_ns: f64, contended_dma_ns: f64) -> f64 {
+    let delta_ns = (contended_dma_ns - dma_ns).max(0.0);
+    let additive = link_ns + delta_ns;
+    let proportional = if dma_ns.is_finite() && dma_ns > 0.0 {
+        link_ns * (contended_dma_ns / dma_ns).max(1.0)
+    } else {
+        additive
+    };
+    proportional.max(additive).max(link_ns)
+}
+
 /// Layer `lines` as both runtime assignment and pre-load streamed assessment
 /// price them beside measured `TierCopyCosts`:
 /// - Populates `host.joint_memory` from `copy.concurrent_host_byte_seconds`.
 /// - Raises in-place `gpu.link.weights` to measured `routed_zerocopy_byte_seconds`.
 /// - For `DecodeDmaMode::Layer`, prices `gpu.link.weights` at CE DMA + resident
 ///   when faster than zero-copy.
-/// - Populates `gpu.contended_link` from `copy.concurrent_dma_byte_seconds`.
+/// - Populates `gpu.contended_link` and `gpu.baseline_contended_dma` from
+///   `copy.concurrent_dma_byte_seconds` (exact DMA + resident when DMA-priced,
+///   proportionally scaled by `contended_dma_ns / dma_ns` for in-place links).
 /// - For `DecodeDmaMode::BankOnly`, clears `host.cpu` when DMA-priced contention
 ///   suppresses CPU-site.
 pub fn decode_dma_lines(
@@ -265,7 +281,7 @@ pub fn decode_dma_lines(
             dma_priced.gpu.link.weights = ns;
         }
     }
-    if (uses_dma_link || copy.concurrent_host_byte_seconds.is_some())
+    if (uses_dma_link || copy.concurrent_host_byte_seconds.is_some() || contended_dma_ns.is_some())
         && dma_ns.is_finite()
         && dma_ns > 0.0
     {
@@ -280,13 +296,22 @@ pub fn decode_dma_lines(
         let contended_ns = if uses_dma_link {
             contended_dma_ns + dma_priced.gpu.resident.weights.get()
         } else {
-            dma_priced.gpu.link.weights.get() + (contended_dma_ns - dma_ns).max(0.0)
+            contended_in_place_ns(dma_priced.gpu.link.weights.get(), dma_ns, contended_dma_ns)
         };
         let contended_ns = contended_ns.max(dma_priced.gpu.link.weights.get());
         dma_priced.gpu.contended_link = Some(Nanoseconds::saturating(contended_ns * 1e-9));
-        let in_place_contended = (lines.gpu.link.weights.get() + (contended_dma_ns - dma_ns).max(0.0))
-            .max(lines.gpu.link.weights.get());
+        // Pin pure contended DMA directly from the hardware probe so
+        // `effective_cpu_for`'s aggregate-throughput gate stays immune to
+        // runtime `passed()` OLS noise on `resident.weights` / `link.weights`.
+        dma_priced.gpu.baseline_contended_dma = Some(Nanoseconds::saturating(contended_dma_ns * 1e-9));
+
+        let in_place_contended = contended_in_place_ns(lines.gpu.link.weights.get(), dma_ns, contended_dma_ns);
         lines.gpu.contended_link = Some(Nanoseconds::saturating(in_place_contended * 1e-9));
+        let base_res_ns = lines.gpu.baseline_resident_ns();
+        let base_dma_ns = lines.gpu.dma_ns();
+        let base_contended_link_ns = contended_in_place_ns(base_dma_ns + base_res_ns, dma_ns, contended_dma_ns);
+        let base_contended_dma_ns = (base_contended_link_ns - base_res_ns).max(base_dma_ns);
+        lines.gpu.baseline_contended_dma = Some(Nanoseconds::saturating(base_contended_dma_ns * 1e-9));
     }
     match mode {
         DecodeDmaMode::Layer => dma_priced,
@@ -340,6 +365,178 @@ mod tests {
         let cheaper = PassLine { weights: Nanoseconds::saturating(lines.gpu.resident.nanoseconds(1.) * 1e-9 / 2.), ..lines.gpu.resident };
         let under = ExpertLines { gpu: GpuLines { link: cheaper, ..flat.gpu }, ..flat };
         assert_eq!(copy_hits(&under, &copy, idle), None);
+    }
+
+    /// Regression for the `rtx3060-demo` (RTX 3060 12 GB + Ryzen 5 3600 Zen 2,
+    /// PCIe 4.0 x16, Qwen 4 35B A3B NVFP4) `cpu_site` positive-feedback spiral:
+    /// at load time (`t_dma = 139.6 µs`, `t_contended_dma = 168.43 µs`,
+    /// `t_joint = 65.4 µs`, `cpu.one = 1,400 µs`, `resident = 15 µs`), the
+    /// aggregate-throughput gate suppresses CPU-site (`effective_cpu() == None`).
+    /// Runtime block-OLS inflation via `passed()` pushing `resident.weights`
+    /// past the `47.4 µs` crossover (80 µs, or even 450 µs flipping
+    /// `uses_dma_link == false`) and `link.weights` to 400–500 µs must NEVER
+    /// re-enable CPU-site in `DecodeDmaMode::BankOnly` or `DecodeDmaMode::Layer`.
+    #[test]
+    fn rtx3060_demo_passed_ols_inflation_never_re_enables_cpu_site_spiral() {
+        use magnitude_cost_model::{Hits, Miss, Moves, Pass, RowCost, RowLine, Site};
+        const RECORD: u64 = 3_000_000;
+        let ns = |v: u32| Nanoseconds::try_from(v).unwrap();
+        let t_dma_s = 139.6e-6;
+        let t_contended_dma_s = 168.43e-6;
+        let t_joint_s = 65.4e-6;
+        let transfer = ReadLine::new(0.0, t_dma_s / RECORD as f64).unwrap();
+        let copy = super::super::TierCopyCosts {
+            blocks: 0,
+            whole_seconds: 0.0,
+            stall_share: 0.0,
+            transfer,
+            back: transfer,
+            concurrent_host_byte_seconds: Some(t_joint_s / RECORD as f64),
+            concurrent_dma_byte_seconds: Some(t_contended_dma_s / RECORD as f64),
+            routed_zerocopy_byte_seconds: None,
+        };
+        let load = ExpertLines {
+            host: HostLines {
+                cpu: Some(CpuLines {
+                    expert: RowLine { one: ns(1_400_000), row: RowCost::Measured(ns(5_000)) },
+                    handshake: ns(10_000),
+                }),
+                memory: Some(ns(65_400)),
+                joint_memory: None,
+                landing: None,
+                record_bytes: RECORD,
+            },
+            gpu: GpuLines {
+                link: PassLine { weights: ns(250_000), row: ns(100) },
+                resident: PassLine { weights: ns(15_000), row: ns(100) },
+                moves: Moves::NONE,
+                baseline_dma: None,
+                baseline_resident: None,
+                baseline_contended_dma: None,
+                contended_link: None,
+            },
+        };
+
+        // Load-time: both BankOnly and Layer suppress CPU-site.
+        for mode in [DecodeDmaMode::BankOnly, DecodeDmaMode::Layer] {
+            assert_eq!(decode_dma_lines(load, Some(&copy), mode).effective_cpu(), None, "load-time mode={mode:?}");
+        }
+
+        // Moderate OLS inflation (`resident = 80 µs > 47.4 µs`, `link = 400 µs`)
+        // and extreme OLS inflation (`resident = 450 µs`, `link = 500 µs`, which
+        // makes `dma_ns + resident >= zc_ns` so `uses_dma_link == false`).
+        let inflated_moderate = load.passed(Some([10e-6, 80e-6, 400e-6, 50e-6]));
+        let inflated_extreme = inflated_moderate.passed(Some([10e-6, 450e-6, 500e-6, 50e-6]));
+        let hits = [Hits { experts: 2., rows: 1. }];
+        let wide_verify_misses = vec![Miss { rows: 1., ready_seconds: 0. }; 20];
+
+        for (label, passed_lines) in [("moderate", inflated_moderate), ("extreme", inflated_extreme)] {
+            let bank_only = decode_dma_lines(passed_lines, Some(&copy), DecodeDmaMode::BankOnly);
+            assert_eq!(bank_only.host.cpu, None, "{label}: BankOnly must clear host.cpu");
+            assert_eq!(bank_only.effective_cpu(), None, "{label}: BankOnly must keep CPU-site suppressed");
+            let served = bank_only.serve(Pass::Decode, &hits, &wide_verify_misses);
+            assert_eq!(
+                served.sites.iter().filter(|&&s| s == Site::Cpu).count(),
+                0,
+                "{label}: BankOnly must assign 0 CPU experts on wide verify burst"
+            );
+
+            let layer = decode_dma_lines(passed_lines, Some(&copy), DecodeDmaMode::Layer);
+            assert_eq!(layer.effective_cpu(), None, "{label}: Layer must keep CPU-site suppressed");
+            let served_layer = layer.serve(Pass::Decode, &hits, &wide_verify_misses);
+            assert_eq!(
+                served_layer.sites.iter().filter(|&&s| s == Site::Cpu).count(),
+                0,
+                "{label}: Layer must assign 0 CPU experts on wide verify burst"
+            );
+        }
+    }
+
+    /// When CPU-site IS legitimately admitted (e.g. fast AVX-512 CPU beside
+    /// PCIe Gen4 DMA), `decode_dma_lines` scales in-place zero-copy
+    /// `contended_link` proportionally by `contended_dma_ns / dma_ns` (rather
+    /// than adding a small fixed DMA delta), preserves the additive floor when
+    /// `link < dma_ns`, and keeps `effective_cpu()` invariant across runtime
+    /// `passed()` OLS updates.
+    #[test]
+    fn decode_dma_lines_scales_in_place_contended_link_proportionally() {
+        use magnitude_cost_model::{Moves, RowCost, RowLine};
+        const RECORD: u64 = 3_000_000;
+        let ns = |v: u32| Nanoseconds::try_from(v).unwrap();
+        let t_dma_s = 139.6e-6;
+        let t_contended_dma_s = 168.43e-6;
+        let t_joint_s = 65.4e-6;
+        let ratio = t_contended_dma_s / t_dma_s;
+        let transfer = ReadLine::new(0.0, t_dma_s / RECORD as f64).unwrap();
+        let copy = super::super::TierCopyCosts {
+            blocks: 0,
+            whole_seconds: 0.0,
+            stall_share: 0.0,
+            transfer,
+            back: transfer,
+            concurrent_host_byte_seconds: Some(t_joint_s / RECORD as f64),
+            concurrent_dma_byte_seconds: Some(t_contended_dma_s / RECORD as f64),
+            routed_zerocopy_byte_seconds: None,
+        };
+        let load = ExpertLines {
+            host: HostLines {
+                cpu: Some(CpuLines {
+                    expert: RowLine { one: ns(120_000), row: RowCost::Measured(ns(2_000)) },
+                    handshake: ns(10_000),
+                }),
+                memory: Some(ns(65_400)),
+                joint_memory: None,
+                landing: None,
+                record_bytes: RECORD,
+            },
+            gpu: GpuLines {
+                link: PassLine { weights: ns(300_000), row: ns(100) },
+                resident: PassLine { weights: ns(15_000), row: ns(100) },
+                moves: Moves::NONE,
+                baseline_dma: None,
+                baseline_resident: None,
+                baseline_contended_dma: None,
+                contended_link: None,
+            },
+        };
+        let passed = load.passed(Some([10e-6, 80e-6, 400e-6, 50e-6]));
+
+        for mode in [DecodeDmaMode::BankOnly, DecodeDmaMode::Disabled] {
+            let load_adj = decode_dma_lines(load, Some(&copy), mode);
+            let passed_adj = decode_dma_lines(passed, Some(&copy), mode);
+
+            let eff_load = load_adj.effective_cpu().expect("fast CPU must be admitted at load time");
+            let eff_passed = passed_adj.effective_cpu().expect("fast CPU must remain admitted after passed()");
+            assert_eq!(
+                eff_passed, eff_load,
+                "mode={mode:?}: passed() OLS noise must not alter effective_cpu()"
+            );
+
+            // Proportional scaling on load-time 300 µs and runtime 400 µs zero-copy links.
+            let want_load = (300_000.0 * ratio).round();
+            let got_load = load_adj.gpu.contended_link.unwrap().get();
+            assert!((got_load - want_load).abs() <= 1.0, "mode={mode:?}: load contended_link {got_load} vs {want_load}");
+
+            let want_passed = (400_000.0 * ratio).round();
+            let got_passed = passed_adj.gpu.contended_link.unwrap().get();
+            assert!(
+                (got_passed - want_passed).abs() <= 1.0,
+                "mode={mode:?}: passed contended_link {got_passed} vs proportional {want_passed}"
+            );
+            assert!(
+                got_passed > 400_000.0 + 50_000.0,
+                "proportional contention (+20.65% -> ~482.6 µs) must exceed legacy additive (+28.8 µs -> 428.8 µs)"
+            );
+        }
+
+        // Additive floor check when in-place link < dma_ns (100 µs < 139.6 µs).
+        let fast_link = ExpertLines {
+            gpu: GpuLines { link: PassLine { weights: ns(100_000), row: ns(100) }, ..load.gpu },
+            ..load
+        };
+        let fast_adj = decode_dma_lines(fast_link, Some(&copy), DecodeDmaMode::Disabled);
+        let want_floor = (100_000.0_f64 + (168_430.0 - 139_600.0)).round();
+        assert!((fast_adj.gpu.contended_link.unwrap().get() - want_floor).abs() <= 1.0);
     }
 
 
@@ -450,6 +647,8 @@ mod tests {
                         resident: PassLine { weights: ns(1_000, 10_000), row: ns(0, 5_000) },
                         moves: Moves { link: ns(0, 300_000), records: 0. },
                         baseline_dma: None,
+                        baseline_resident: None,
+                        baseline_contended_dma: None,
                         contended_link: match case % 2 {
                             0 => None,
                             _ => Some(ns(20_000, 260_000)),

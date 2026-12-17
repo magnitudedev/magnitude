@@ -2716,6 +2716,8 @@ fn deepseek_v41_rtx5090_8_group_all_five_invariants() {
             resident: PassLine { weights: ns(resident_ns), row: ns(100) },
             moves: Moves::NONE,
             baseline_dma: None,
+            baseline_resident: None,
+            baseline_contended_dma: None,
             contended_link: None,
         },
     };

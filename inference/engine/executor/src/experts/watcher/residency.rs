@@ -1738,6 +1738,8 @@ mod tests {
                 resident: PassLine { weights: ns(15_000), row: ns(1_000) },
                 moves: Moves::NONE,
                 baseline_dma: None,
+                baseline_resident: None,
+                baseline_contended_dma: None,
                 contended_link: None,
             },
             host: HostLines {
@@ -1778,6 +1780,8 @@ mod tests {
                 resident: PassLine { weights: ns(2_000), row: ns(1_000) },
                 moves: Moves::NONE,
                 baseline_dma: None,
+                baseline_resident: None,
+                baseline_contended_dma: None,
                 contended_link: None,
             },
             host: HostLines {
@@ -1851,6 +1855,8 @@ mod tests {
                 resident: PassLine { weights: ns(40_000), row: ns(1_000) },
                 moves: Moves::NONE,
                 baseline_dma: None,
+                baseline_resident: None,
+                baseline_contended_dma: None,
                 contended_link: None,
             },
             host: HostLines {
@@ -1935,6 +1941,8 @@ mod tests {
                 resident: PassLine { weights: ns(5_000), row: ns(100) },
                 moves: Moves::NONE,
                 baseline_dma: None,
+                baseline_resident: None,
+                baseline_contended_dma: None,
                 contended_link: None,
             },
             host: HostLines {
