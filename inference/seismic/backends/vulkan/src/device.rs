@@ -2664,11 +2664,9 @@ impl Inner {
         shader_fma.float32 = properties.fma_32.holds().into();
         shader_fma.float64 = info.shader_fma().float64.into();
 
-        let mut explicit = vk::PhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR::default()
-            .workgroup_memory_explicit_layout(true)
-            .workgroup_memory_explicit_layout_scalar_block_layout(true)
-            .workgroup_memory_explicit_layout8_bit_access(true)
-            .workgroup_memory_explicit_layout16_bit_access(true);
+        let mut explicit = device_info::explicit_layout_features(
+            info.workgroup_memory_explicit_layout_8_bit_access,
+        );
         let mut cooperative =
             vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default().cooperative_matrix(true);
         let mut atomic_float = vk::PhysicalDeviceShaderAtomicFloatFeaturesEXT::default()

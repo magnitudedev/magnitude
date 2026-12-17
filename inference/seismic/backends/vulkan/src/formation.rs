@@ -2772,4 +2772,60 @@ void main() { SEISMIC_KERNEL(); }
             vk::PipelineCreateFlags::empty()
         );
     }
+
+    /// Regression for Issue #653: Vulkan formation must reject any GLSL shader
+    /// whose SPIR-V declares `OpCapability WorkgroupMemoryExplicitLayout8BitAccessKHR`
+    /// (`4429`) while accepting base, 16-bit, and scalar explicit-layout shared
+    /// blocks without emitting that capability.
+    #[test]
+    fn formation_forbids_8bit_explicit_workgroup_layout_and_allows_16_and_32bit() {
+        const OP_CAPABILITY: u32 = 17;
+        let shader_for = |elem: &str| {
+            format!(
+                "\
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_shared_memory_block : require
+layout(local_size_x = 32) in;
+layout(push_constant, scalar) uniform push_t {{ uint64_t a; }};
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer out_u32 {{ uint v[]; }};
+shared s_t {{ {elem} s[32]; }};
+void probe() {{
+    const uint i = gl_LocalInvocationIndex;
+    s[i] = {elem}(i);
+    barrier();
+    out_u32(a).v[i] = uint(s[31u - i]);
+}}
+void main() {{ SEISMIC_KERNEL(); }}
+"
+            )
+        };
+
+        let rejected = compile(&shader_for("uint8_t"), "probe", ENVIRONMENT)
+            .expect_err("uint8_t explicit-layout shared block must fail the Vulkan contract");
+        let message = rejected.to_string();
+        assert!(
+            message.contains("WorkgroupMemoryExplicitLayout8BitAccessKHR"),
+            "expected WorkgroupMemoryExplicitLayout8BitAccessKHR violation, got: {message}"
+        );
+
+        for elem in ["uint16_t", "uint"] {
+            let module = compile(&shader_for(elem), "probe", ENVIRONMENT)
+                .unwrap_or_else(|error| panic!("{elem} explicit-layout shared block failed: {error}"));
+            validate(&module)
+                .unwrap_or_else(|error| panic!("{elem} module failed spirv-val: {error}"));
+            let instructions = seal::instructions(&module).expect("valid module");
+            assert!(
+                !instructions.iter().any(|i| {
+                    i.opcode == OP_CAPABILITY
+                        && module[i.start + 1]
+                            == seal::CAPABILITY_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_8_BIT_ACCESS
+                }),
+                "{elem} module must not emit OpCapability WorkgroupMemoryExplicitLayout8BitAccessKHR"
+            );
+        }
+    }
 }

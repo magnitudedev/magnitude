@@ -439,6 +439,11 @@ pub struct DeviceInfo {
     /// accepts `VkMemoryPriorityAllocateInfoEXT` to order VRAM residency
     /// under pressure (hot state > committed weights > elastic caches).
     pub memory_priority: bool,
+    /// `VK_KHR_workgroup_memory_explicit_layout`'s optional
+    /// `workgroupMemoryExplicitLayout8BitAccess`: not part of the Vulkan floor
+    /// (Issue #653, Qualcomm Adreno X2-90) and only enabled in `vkCreateDevice`
+    /// when reported supported by the physical device.
+    pub workgroup_memory_explicit_layout_8_bit_access: bool,
     /// Whether the cooperative-matrix path is formed ([`matrix_path`], the
     /// temporary performance rule).
     pub matrix_path: bool,
@@ -815,6 +820,32 @@ pub(crate) const FLOOR_EXTENSIONS: [&CStr; 2] = [
     ash::ext::memory_budget::NAME,
 ];
 
+/// Whether `VK_KHR_workgroup_memory_explicit_layout` meets the Vulkan floor:
+/// base, 16-bit, and scalar block layout. 8-bit access is intentionally not
+/// required (e.g. Qualcomm Adreno X2-90, Issue #653) because no Vulkan kernel
+/// uses 8-bit explicit-layout workgroup blocks and `seal::contract` forbids
+/// `OpCapability WorkgroupMemoryExplicitLayout8BitAccessKHR`.
+pub(crate) fn workgroup_memory_explicit_layout_floor(
+    features: &vk::PhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR<'_>,
+) -> bool {
+    features.workgroup_memory_explicit_layout == vk::TRUE
+        && features.workgroup_memory_explicit_layout16_bit_access == vk::TRUE
+        && features.workgroup_memory_explicit_layout_scalar_block_layout == vk::TRUE
+}
+
+/// The `VkPhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR` chained into
+/// `vkCreateDevice`: always enables the floor features (base, 16-bit, scalar)
+/// and enables 8-bit access only when the physical device reports supporting it.
+pub(crate) fn explicit_layout_features(
+    eight_bit_access: bool,
+) -> vk::PhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR<'static> {
+    vk::PhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR::default()
+        .workgroup_memory_explicit_layout(true)
+        .workgroup_memory_explicit_layout_scalar_block_layout(true)
+        .workgroup_memory_explicit_layout8_bit_access(eight_bit_access)
+        .workgroup_memory_explicit_layout16_bit_access(true)
+}
+
 fn text(raw: &[std::ffi::c_char]) -> String {
     // SAFETY: Vulkan fixed-size name arrays are NUL-terminated.
     unsafe { CStr::from_ptr(raw.as_ptr()) }
@@ -1068,6 +1099,9 @@ pub(crate) fn describe(
         side_family,
         pipeline_statistics: executables.pipeline_executable_info == vk::TRUE,
         memory_priority: memory_priority.memory_priority == vk::TRUE,
+        workgroup_memory_explicit_layout_8_bit_access: on(
+            explicit.workgroup_memory_explicit_layout8_bit_access,
+        ),
         matrix_path: has_matrix_path,
         luid: (v11.device_luid_valid == vk::TRUE).then_some(v11.device_luid),
         pci: has_pci_bus_info.then_some(PciLocation {
@@ -1113,7 +1147,10 @@ pub(crate) fn describe(
         ("subgroup operations in compute", v11.subgroup_supported_stages.contains(vk::ShaderStageFlags::COMPUTE)),
         ("basic, vote, arithmetic, ballot, shuffle, shuffle-relative, clustered and quad subgroup operations", v11.subgroup_supported_operations.contains(subgroup_operations)),
         ("VK_KHR_workgroup_memory_explicit_layout", has(FLOOR_EXTENSIONS[0])),
-        ("workgroupMemoryExplicitLayout (base, 8-bit, 16-bit, scalar)", on(explicit.workgroup_memory_explicit_layout) && on(explicit.workgroup_memory_explicit_layout8_bit_access) && on(explicit.workgroup_memory_explicit_layout16_bit_access) && on(explicit.workgroup_memory_explicit_layout_scalar_block_layout)),
+        (
+            "workgroupMemoryExplicitLayout (base, 16-bit, scalar)",
+            workgroup_memory_explicit_layout_floor(&explicit),
+        ),
         ("VK_EXT_memory_budget", has(FLOOR_EXTENSIONS[1])),
         ("RTE rounding for fp32", on(v12.shader_rounding_mode_rte_float32)),
         ("SignedZeroInfNanPreserve for fp32", on(v12.shader_signed_zero_inf_nan_preserve_float32)),
@@ -1488,6 +1525,7 @@ mod tests {
             side_family: None,
             pipeline_statistics: false,
             memory_priority: false,
+            workgroup_memory_explicit_layout_8_bit_access: false,
             matrix_path: true,
             luid: None,
             pci: None,
@@ -1568,5 +1606,45 @@ mod tests {
         let passed_target = FormationTarget::of(&passed_props, true, false, true);
         assert!(passed_target.float16);
         assert_eq!(passed_target.subgroup_lanes, 64);
+    }
+
+    /// Regression for Issue #653: Qualcomm Adreno X2-90 exposes base, 16-bit,
+    /// and scalar `workgroupMemoryExplicitLayout` without 8-bit access. It must
+    /// satisfy the floor and leave `workgroupMemoryExplicitLayout8BitAccess`
+    /// disabled in `vkCreateDevice` while enabling it where supported.
+    #[test]
+    fn workgroup_memory_explicit_layout_floor_accepts_adreno_without_8bit_access() {
+        let adreno = vk::PhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR::default()
+            .workgroup_memory_explicit_layout(true)
+            .workgroup_memory_explicit_layout_scalar_block_layout(true)
+            .workgroup_memory_explicit_layout16_bit_access(true)
+            .workgroup_memory_explicit_layout8_bit_access(false);
+        assert!(
+            workgroup_memory_explicit_layout_floor(&adreno),
+            "base + 16-bit + scalar explicit layout without 8-bit access must pass the floor"
+        );
+
+        let full = adreno.workgroup_memory_explicit_layout8_bit_access(true);
+        assert!(workgroup_memory_explicit_layout_floor(&full));
+
+        for missing in [
+            adreno.workgroup_memory_explicit_layout(false),
+            adreno.workgroup_memory_explicit_layout16_bit_access(false),
+            adreno.workgroup_memory_explicit_layout_scalar_block_layout(false),
+        ] {
+            assert!(
+                !workgroup_memory_explicit_layout_floor(&missing),
+                "missing base, 16-bit, or scalar explicit layout must fail the floor"
+            );
+        }
+
+        let create_without_8bit = explicit_layout_features(false);
+        assert_eq!(create_without_8bit.workgroup_memory_explicit_layout, vk::TRUE);
+        assert_eq!(create_without_8bit.workgroup_memory_explicit_layout16_bit_access, vk::TRUE);
+        assert_eq!(create_without_8bit.workgroup_memory_explicit_layout_scalar_block_layout, vk::TRUE);
+        assert_eq!(create_without_8bit.workgroup_memory_explicit_layout8_bit_access, vk::FALSE);
+
+        let create_with_8bit = explicit_layout_features(true);
+        assert_eq!(create_with_8bit.workgroup_memory_explicit_layout8_bit_access, vk::TRUE);
     }
 }
