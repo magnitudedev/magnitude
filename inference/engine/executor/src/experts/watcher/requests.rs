@@ -298,7 +298,7 @@ impl Requests {
             return Poll::Off;
         }
         let steps = &self.shared.steps;
-        let should_poll = (!self.shared.parks.kept
+        let should_poll = (!self.shared.parks.kept()
             && steps.in_flight() > 0
             && (!residency.all_resolved() || steps.scratch_running()))
             || residency.scratch.clearing()

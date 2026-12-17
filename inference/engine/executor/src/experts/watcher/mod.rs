@@ -654,7 +654,7 @@ impl Shared {
     /// When the host reads a step's request: at a park where parks are
     /// submission boundaries, as it is written where kernels wait in place.
     pub(super) fn notice(&self) -> crate::assessment::Notice {
-        match self.parks.kept {
+        match self.parks.kept() {
             true => crate::assessment::Notice::Parked,
             false => crate::assessment::Notice::Written,
         }
@@ -1374,7 +1374,7 @@ impl Watcher {
             let watched = shared.clone();
             watcher.copies = copies.start(move || watched.life.stopping())?;
         }
-        if shared.parks.kept {
+        if shared.parks.kept() {
             watcher.keeper = Some(Parks::keep(shared.parks.clone())?);
         }
         Ok(watcher)

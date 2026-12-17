@@ -674,6 +674,28 @@ impl ExpertBank {
         self.watcher.shared().wake_site_noticer();
     }
 
+    /// Record that unified `DecodeFront` for `(layer, sequence)` has completed
+    /// on the GPU on a boundary-parked backend (`parks.kept()`), exposing its
+    /// `BankPart::Front` ring. Notifies `events` only when `layer`'s front ring
+    /// actually published `sequence` (front/hybrid passes), avoiding condvar
+    /// wakeups on plain/verify-only steps (`front == 0`).
+    pub(crate) fn mark_decode_front_visible_if_kept(&self, layer: usize, sequence: u64) {
+        let shared = self.watcher.shared();
+        if !shared.parks.kept() {
+            return;
+        }
+        shared.parks.mark_decode_front_visible_quiet(layer, sequence);
+        if let Some(layer_layout) = self.layout.layers.get(layer) {
+            let seq_word = layer_layout
+                .front
+                .load_acquire(magnitude_kernels::constants::RING_SEQUENCE * 4)
+                .unwrap_or(0) as i32;
+            if seq_word == super::watcher::low_word(sequence) {
+                shared.events().notify();
+            }
+        }
+    }
+
     /// Service residual `HOST_WORK` (`FILE_PENDING`, `CPU_SITED`, or `CE_DMA`
     /// overflow) for one unified streamed decode flight after `routed_stage_host`
     /// published `ready_ring[slot]`, preserving any SM-staged `back_sources`

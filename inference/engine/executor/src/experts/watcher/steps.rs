@@ -1134,7 +1134,6 @@ impl Steps {
     /// begins only once the step a flight before it ended), far fewer than
     /// 2^32, so at most one has it; none where that step has ended, or none
     /// such has begun.
-    #[cfg(test)]
     pub(in crate::experts) fn of_low_word(&self, low: i32) -> Option<Step> {
         let state = self.lock();
         let span = state.frontier..=state.last;

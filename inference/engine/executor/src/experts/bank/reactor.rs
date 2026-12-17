@@ -1214,12 +1214,22 @@ fn reactor_loop_with_retire(
                 // Fast path when `routed_stage_host` already classified all
                 // GPU-executed misses as VRAM hits, direct-tier zero-copy
                 // reads, or SM-staged: wake the CPU site noticer if inline
-                // CPU-sited experts were emitted, then open this mode's
-                // gate(s) with zero DMA — propagating any gate signal error
-                // as a terminal flight error.
-                if (flags & (READY_FLAG_CPU_SITED as i32)) != 0 {
+                // CPU-sited experts were emitted, expose the completed
+                // `DecodeFront` boundary on boundary-parked backends (Vulkan,
+                // `land_gate_dev_addr == 0`) BEFORE releasing `land_gate` so
+                // `Prefetch::read_rings` observes `decode_front_visible`
+                // strictly before any subsequent layer can enter, then open
+                // this mode's gate(s) with zero DMA — propagating any gate
+                // signal error as a terminal flight error.
+                let cpu_sited = (flags & (READY_FLAG_CPU_SITED as i32)) != 0;
+                if cpu_sited || gates.land_gate_dev_addr == 0 {
                     if let Some(bank) = shared.bank.get().and_then(Weak::upgrade) {
-                        bank.wake_site_noticer();
+                        if cpu_sited {
+                            bank.wake_site_noticer();
+                        }
+                        if gates.land_gate_dev_addr == 0 {
+                            bank.mark_decode_front_visible_if_kept(layer, sequence);
+                        }
                     }
                 }
                 if let Err(err) = mode.signal_zero_dma(&gates, cursor) {

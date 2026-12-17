@@ -279,6 +279,11 @@ impl ResizeHandoff {
         self.pending.load(std::sync::atomic::Ordering::Acquire)
     }
 
+    #[cfg(test)]
+    pub(super) fn set_pending_for_test(&self, pending: bool) {
+        self.pending.store(pending, std::sync::atomic::Ordering::Release);
+    }
+
     /// The currently outstanding resize ask `(seq, posted_at, kind)`, if any.
     pub(super) fn waiting(&self) -> Option<(u64, Instant, &'static str)> {
         self.resize.lock().expect("watcher resize").waiting
