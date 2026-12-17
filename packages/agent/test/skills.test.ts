@@ -2,12 +2,12 @@ import { mkdir, mkdtemp, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { BunContext } from "@effect/platform-bun"
-import { Effect, Either, Ref } from "effect"
+import { Effect, Either, Option, Ref } from "effect"
 import { describe, expect, it } from "vitest"
-import type { OfferedSkill } from "@magnitudedev/acn-protocol"
 import { ToolCallId } from "@magnitudedev/acn-protocol/schemas/identifier"
-import { materializeMentions } from "../src/attachments"
-import { skillsNote } from "../src/prompt"
+import { materializeMessage } from "../src/attachments"
+import { skillsDiffNote, skillsNote } from "../src/prompt"
+import type { OfferedSkill } from "../src/services"
 import { machineShell } from "../src/tools/shell-select"
 import { skillInstructions, skillTool } from "../src/tools/skill"
 import type { ToolContext } from "../src/tools/tool"
@@ -35,24 +35,41 @@ const context = (root: string, skills: ReadonlyArray<OfferedSkill>): ToolContext
   reportOutput: () => Effect.void,
 })
 
-const converse = async (root: string, skills: Ref.Ref<ReadonlyArray<OfferedSkill>>, turns: Parameters<typeof run>[0]["turns"], scripts: Parameters<typeof run>[0]["scripts"], before?: (turn: number) => Effect.Effect<void>) =>
-  (await run({ root, skills, turns, scripts, ...(before ? { before } : {}) })).map((request) => request.messages as ReadonlyArray<Message>)
+const converse = async (
+  root: string,
+  skills: Ref.Ref<ReadonlyArray<OfferedSkill>>,
+  turns: Parameters<typeof run>[0]["turns"],
+  scripts: Parameters<typeof run>[0]["scripts"],
+  before?: (turn: number) => Effect.Effect<void>,
+) => (await run({ root, skills, turns, scripts, ...(before ? { before } : {}) })).map((request) => request.messages as ReadonlyArray<Message>)
 
 describe("skills note", () => {
   const skill = (name: string, description: string): OfferedSkill => ({ name, description, path: `/skills/${name}` })
 
-  it("lists each skill by name and says when none are left", () => {
+  it("lists each skill by name and omits the note when none are installed", () => {
     const note = skillsNote([skill("meeting-notes", "Turn a transcript into notes."), skill("house-style", "Write in the house style.")], 32_768)
     expect(note).toContain("- meeting-notes: Turn a transcript into notes.")
     expect(note).toContain("- house-style: Write in the house style.")
     expect(note).toContain("call the skill tool")
-    expect(skillsNote([], 32_768)).toMatch(/No skills are available now/)
+    expect(skillsNote([], 32_768)).toBeUndefined()
+  })
+
+  it("computes minimal mid-session diff notes when skills change", () => {
+    const a = skill("meeting-notes", "Notes")
+    const b = skill("riddle", "Riddles")
+    expect(skillsDiffNote([a], [a], 32_768)).toBeUndefined()
+    const added = skillsDiffNote([a], [a, b], 32_768)
+    expect(added).toContain("Now available:")
+    expect(added).toContain("- riddle: Riddles")
+    const removed = skillsDiffNote([a, b], [b], 32_768)
+    expect(removed).toContain("No longer available: meeting-notes.")
   })
 
   it("shortens descriptions to fit a small context", () => {
     const many = Array.from({ length: 40 }, (_, index) => skill(`skill-${index}`, "word ".repeat(200)))
     const note = skillsNote(many, 8_192)
-    expect(note.length).toBeLessThan(8_192 * 0.04 * 4 + 2_000)
+    expect(note).toBeDefined()
+    expect(note!.length).toBeLessThan(8_192 * 0.04 * 4 + 2_000)
     expect(note).toContain("- skill-39: ")
     expect(note).toContain("…")
   })
@@ -63,21 +80,27 @@ describe("skill tool", () => {
     const root = await mkdtemp(join(tmpdir(), "magnitude-skill-tool-"))
     const notes = await makeSkill(root, "meeting-notes", "Notes", "# Meeting notes\nUse the template.", { "template.md": "## Attendees", "refs/style.md": "x", ".hidden": "x" })
     const result = await Effect.runPromise(skillTool.execute({ name: "Meeting-Notes" }, context(root, [notes])).pipe(Effect.provide(BunContext.layer)))
-    expect(result.modelText).toContain(`Skill: meeting-notes (${notes.path})`)
-    expect(result.modelText).toContain("# Meeting notes\nUse the template.")
-    expect(result.modelText).not.toContain("description: Notes")
-    expect(result.modelText).toContain(join(notes.path, "template.md"))
-    expect(result.modelText).toContain(join(notes.path, "refs", "style.md"))
-    expect(result.modelText).not.toContain(".hidden")
-    expect(result.modelText).not.toContain(join(notes.path, "SKILL.md"))
+    const text = result.content.map((b) => b._tag === "text" ? b.text : "").join("\n")
+    expect(Option.isNone(result.details)).toBe(true)
+    expect(text).toContain(`Skill: meeting-notes (${notes.path})`)
+    expect(text).toContain("# Meeting notes\nUse the template.")
+    expect(text).not.toContain("description: Notes")
+    expect(text).toContain(join(notes.path, "template.md"))
+    expect(text).toContain(join(notes.path, "refs", "style.md"))
+    expect(text).not.toContain(".hidden")
+    expect(text).not.toContain(join(notes.path, "SKILL.md"))
   })
 
   it("names the available skills when asked for one that is not offered", async () => {
     const root = await mkdtemp(join(tmpdir(), "magnitude-skill-tool-"))
     const notes = await makeSkill(root, "meeting-notes", "Notes", "Body")
     const result = await Effect.runPromise(Effect.either(skillTool.execute({ name: "riddle" }, context(root, [notes]))).pipe(Effect.provide(BunContext.layer)))
-    expect(Either.isLeft(result) && result.left.modelText).toContain("There is no skill named riddle.")
-    expect(Either.isLeft(result) && result.left.modelText).toContain("meeting-notes")
+    expect(Either.isLeft(result)).toBe(true)
+    if (Either.isLeft(result)) {
+      expect(result.left.message).toContain("There is no skill named riddle.")
+      const hint = (result.left.content ?? []).map((b) => b._tag === "text" ? b.text : "").join("\n")
+      expect(hint).toContain("meeting-notes")
+    }
   })
 
   it("strips frontmatter with a byte order mark and Windows line endings", () => {
@@ -86,27 +109,52 @@ describe("skill tool", () => {
 })
 
 describe("a picked skill", () => {
-  it("goes with the message as its instructions, or as a missing path when its file is gone", async () => {
+  it("captures raw SKILL.md + files in SkillSnapshot, or snapshot: None when missing", async () => {
     const root = await mkdtemp(join(tmpdir(), "magnitude-skill-mention-"))
-    const style = await makeSkill(root, "house-style", "Style", "Use British spelling.")
+    const style = await makeSkill(root, "house-style", "Style", "Use British spelling.", { "examples.md": "colour" })
     const mention = (path: string, name: string) => ({ occurrenceId: path, attachment: { type: "mention_skill" as const, path, name }, placement: { _tag: "trailing" as const } })
-    const attachments = await Effect.runPromise(materializeMentions(join(root, ".session"), root, [mention(style.path, "house-style"), mention(join(root, "gone"), "gone")] as never).pipe(Effect.provide(BunContext.layer)))
-    expect(attachments[0]).toMatchObject({ _tag: "skill", name: "house-style", path: style.path, content: "Use British spelling." })
-    expect(attachments[1]).toMatchObject({ _tag: "mentioned_other" })
+    const { parts } = await Effect.runPromise(
+      materializeMessage({
+        sessionDirectory: join(root, ".session"),
+        homeDirectory: root,
+        text: "",
+        uploads: [],
+        mentions: [mention(style.path, "house-style"), mention(join(root, "gone"), "gone")],
+      }).pipe(Effect.provide(BunContext.layer)),
+    )
+    expect(parts[0]?._tag).toBe("skill")
+    if (parts[0]?._tag === "skill") {
+      expect(parts[0].name).toBe("house-style")
+      expect(Option.isSome(parts[0].snapshot)).toBe(true)
+      if (Option.isSome(parts[0].snapshot)) {
+        expect(parts[0].snapshot.value.skillMd).toContain("Use British spelling.")
+        expect(parts[0].snapshot.value.files).toEqual([join(style.path, "examples.md")])
+      }
+    }
+    expect(parts[1]?._tag).toBe("skill")
+    if (parts[1]?._tag === "skill") {
+      expect(Option.isNone(parts[1].snapshot)).toBe(true)
+    }
   })
 })
 
 describe("skills in a session", () => {
-  it("offers the skills before the first request, runs the skill tool, and offers them again only when they change", async () => {
+  it("snapshots baseline skills on open, preserves KV prefix cache, and appends a step-boundary diff when skills change", async () => {
     const root = await mkdtemp(join(tmpdir(), "magnitude-skill-session-"))
     const notes = await makeSkill(root, "meeting-notes", "Turn a meeting transcript into notes.", "Write the notes under Decisions and Actions.")
     const riddle = await makeSkill(root, "riddle", "Answer only in riddles.", "Rhyme.")
     const offered = Ref.unsafeMake<ReadonlyArray<OfferedSkill>>([notes])
-    const requests = await converse(root, offered, [{ text: "Make notes from this meeting.", requests: 2 }, { text: "Thanks.", requests: 3 }, { text: "Again.", requests: 4 }], [
-      [chunk({ role: "assistant", tool_calls: [{ index: 0, id: "k1", type: "function", function: { name: "skill", arguments: JSON.stringify({ name: "meeting-notes" }) } }] }), chunk({}, "tool_calls")],
-      [chunk({ content: "Decisions: none." }), chunk({}, "stop")],
-      [chunk({ content: "You're welcome." }), chunk({}, "stop")],
-    ], (index) => index === 2 ? Ref.set(offered, [notes, riddle]) : Effect.void)
+    const requests = await converse(
+      root,
+      offered,
+      [{ text: "Make notes from this meeting.", requests: 2 }, { text: "Thanks.", requests: 3 }, { text: "Again.", requests: 4 }],
+      [
+        [chunk({ role: "assistant", tool_calls: [{ index: 0, id: "k1", type: "function", function: { name: "skill", arguments: JSON.stringify({ name: "meeting-notes" }) } }] }), chunk({}, "tool_calls")],
+        [chunk({ content: "Decisions: none." }), chunk({}, "stop")],
+        [chunk({ content: "You're welcome." }), chunk({}, "stop")],
+      ],
+      (index) => index === 2 ? Ref.set(offered, [notes, riddle]) : Effect.void,
+    )
     expect(requests.length).toBeGreaterThanOrEqual(3)
     const first = requests[0]!
     const noteIndex = first.findIndex((message) => textOf(message).includes("- meeting-notes: Turn a meeting transcript into notes."))
@@ -114,16 +162,19 @@ describe("skills in a session", () => {
     expect(noteIndex).toBeGreaterThanOrEqual(0)
     expect(noteIndex).toBeLessThanOrEqual(userIndex)
     expect(JSON.stringify(first)).not.toContain("riddle")
+
     const tool = requests[1]!.find((message) => message.role === "tool")
     expect(textOf(tool!)).toContain("Write the notes under Decisions and Actions.")
-    const notesIn = (messages: ReadonlyArray<Message>) => messages.filter((message) => textOf(message).includes("These skills are available now")).length
-    expect(notesIn(requests[2]!)).toBe(1)
+
+    // Prefix stays byte-identical on turn 2 and turn 3 (diff note appended at step boundary!).
     const last = requests.at(-1)!
-    expect(notesIn(last)).toBe(2)
-    expect(textOf(last.findLast((message) => textOf(message).includes("These skills are available now"))!)).toContain("- riddle: Answer only in riddles.")
+    expect(JSON.stringify(last.slice(0, requests[2]!.length))).toBe(JSON.stringify(requests[2]!))
+    const diffMessage = last.findLast((message) => textOf(message).includes("Available skills changed:"))
+    expect(diffMessage).toBeDefined()
+    expect(textOf(diffMessage!)).toContain("- riddle: Answer only in riddles.")
   })
 
-  it("sends a picked skill's instructions with the message", async () => {
+  it("sends a picked skill's instructions with frontmatter stripped at render time", async () => {
     const root = await mkdtemp(join(tmpdir(), "magnitude-skill-session-"))
     const style = await makeSkill(root, "house-style", "Write in the house style.", "Sign off as Best, Sam.")
     const offered = Ref.unsafeMake<ReadonlyArray<OfferedSkill>>([])
@@ -132,5 +183,6 @@ describe("skills in a session", () => {
     const user = requests[0]!.findLast((message) => message.role === "user")!
     expect(textOf(user)).toContain("[Skill: house-style")
     expect(textOf(user)).toContain("Sign off as Best, Sam.")
+    expect(textOf(user)).not.toContain("description: Write in the house style.")
   })
 })

@@ -1,10 +1,8 @@
 import { Effect, Option } from "effect"
 import { Ambient, EventEngine, type EventSettlementError, isEventSettlementError } from "@magnitudedev/event-engine"
-import type { AgentEvent, TurnSettings } from "@magnitudedev/acn-protocol/schemas/agent-event"
-import type { LivePhase, ResponseReasoningEffort } from "@magnitudedev/acn-protocol/schemas/model-call"
-import type { StepId, ToolCallId } from "@magnitudedev/acn-protocol/schemas/identifier"
-import type { ResponseTimings, ResponseUsage } from "@magnitudedev/acn-protocol/schemas/model-call"
-import type { TurnId } from "@magnitudedev/acn-protocol/schemas/identifier"
+import type { AgentEvent } from "@magnitudedev/acn-protocol/schemas/agent-event"
+import type { LivePhase, ResponseTimings, ResponseUsage } from "@magnitudedev/acn-protocol/schemas/model-call"
+import type { StepId, ToolCallId, TurnId } from "@magnitudedev/acn-protocol/schemas/identifier"
 import type { SessionStoreError } from "@magnitudedev/storage"
 
 /** The agent engine family: one session's events, stored in the session's file. */
@@ -32,14 +30,11 @@ export const StepRequested = AgentEngine.Signal.define<{ readonly turnId: TurnId
 /** The turn went idle: its last step ended without continuing, or it was stopped. */
 export const TurnIdle = AgentEngine.Signal.define<{ readonly turnId: TurnId }>({ name: "TurnIdle" })
 
-/** A turn ended by itself (a failure, the tool-call cap) while messages were pending, so a new turn delivers them. */
-export const DeliveryNeeded = AgentEngine.Signal.define<{ readonly reasoningEffort: Option.Option<ResponseReasoningEffort>; readonly settings: TurnSettings }>({ name: "DeliveryNeeded" })
+/** A turn ended by itself (normal completion, failure, or tool-call cap) while messages were pending, so a new turn delivers them. */
+export const DeliveryNeeded = AgentEngine.Signal.define<{ readonly reason: "pending_messages" }>({ name: "DeliveryNeeded" })
 
 /** A recorded tool call's input is complete, so it can run. */
 export const ToolCallReady = AgentEngine.Signal.define<{ readonly stepId: StepId; readonly callId: ToolCallId }>({ name: "ToolCallReady" })
-
-/** The conversation must be summarized before the next step: it crossed the soft limit, or the engine refused it as too long (`forced`). */
-export const CompactionNeeded = AgentEngine.Signal.define<{ readonly forced: boolean }>({ name: "CompactionNeeded" })
 
 /**
  * Settles an effect over the agent engine's state. Every projection read names a projection of the

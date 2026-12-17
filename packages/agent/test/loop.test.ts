@@ -73,7 +73,7 @@ describe("agent loop", () => {
     const view = await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
       const sessions = yield* Sessions
       yield* sessions.send({
-        sessionId, messageId: MessageId.make("m1"), text: "What is in notes.txt?", uploads: [], savedAttachments: [], mentions: [],
+        sessionId, messageId: MessageId.make("m1"), text: "What is in notes.txt?", uploads: [], savedBlobs: [], mentions: [],
         model, reasoningEffort: Option.none(), settings,
       })
       const compiled = compilePatchMap(SessionViewSchema)
@@ -96,7 +96,7 @@ describe("agent loop", () => {
     const first = steps[0]!
     expect(first._tag === "step" && first.toolCalls[0]?.name).toBe("read")
     const call = first._tag === "step" ? first.toolCalls[0]! : undefined
-    expect(Option.isSome(call!.end) && call!.end.value.result._tag).toBe("success")
+    expect(Option.isSome(call!.end) && call!.end.value.outcome._tag).toBe("completed")
     const second = steps[1]!
     expect(second._tag === "step" && second.parts.map((part) => part.text).join("")).toBe("The file has three lines.")
     expect(view.session.running).toBe(false)

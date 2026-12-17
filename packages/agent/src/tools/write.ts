@@ -1,5 +1,5 @@
 import { FileSystem } from "@effect/platform/FileSystem"
-import { Effect, Either, Schema } from "effect"
+import { Effect, Either, Option, Schema } from "effect"
 import { changeableFile, resolvePath, writeAtomically } from "./paths"
 import { decodeTextFile, encodeTextFile, PLAIN_TEXT, UNENCODABLE_HINT, unencodable } from "./text"
 import { defineTool, failure, success } from "./tool"
@@ -35,12 +35,17 @@ export const writeTool = defineTool({
     }
     yield* writeAtomically(target, content).pipe(Effect.mapError((error) => failure(`${target} could not be written: ${error.message}`)))
     const lines = input.content.length === 0 ? 0 : input.content.replace(/\r?\n$/, "").split("\n").length
-    return success(`${existed ? "Wrote" : "Created"} ${target} (${lines} ${lines === 1 ? "line" : "lines"}).`, {
-      _tag: "write",
-      path: target,
-      lines,
-      created: !existed,
-      content: input.content.slice(0, DISPLAY_CHARS),
+    return success([], {
+      _tag: "file_change",
+      changes: [{
+        path: target,
+        type: existed ? "edit" : "create",
+        lines: Option.some(lines),
+        replacements: Option.none(),
+        startLine: Option.none(),
+        before: Option.none(),
+        after: Option.some(input.content.slice(0, DISPLAY_CHARS)),
+      }],
     })
   }),
 })

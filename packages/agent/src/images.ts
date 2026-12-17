@@ -1,14 +1,11 @@
-import { FileSystem } from "@effect/platform/FileSystem"
-import { Path } from "@effect/platform/Path"
 import { Effect, Option } from "effect"
 import {
-  canonicalExtensionForImageMediaType,
   imageMediaTypeFromFilename,
   type ImageMediaType,
   MAX_IMAGE_FILE_UPLOAD_BYTES,
 } from "@magnitudedev/acn-protocol/schemas/attachments"
-import { generateAttachmentId } from "@magnitudedev/acn-protocol/schemas/identifier"
-import type { SavedImage } from "@magnitudedev/acn-protocol/schemas/agent-event"
+import type { StoredFile } from "@magnitudedev/acn-protocol/schemas/agent-event"
+import { writeBlobAtomically } from "./blobs"
 import { failure } from "./tools/tool"
 
 /** Matches `inference/engine/artifacts/src/preprocessing.rs` (`MAX_IMAGE_DIMENSION`, `ASPECT_LIMIT`). */
@@ -77,34 +74,35 @@ export const imageInfo = (bytes: Uint8Array): Option.Option<{ readonly mediaType
   return Option.none()
 }
 
-/** Saves image bytes into the session's `attachments/` folder, once, as they enter history. */
-export const saveImage = (sessionDirectory: string, image: { readonly name: string; readonly bytes: Uint8Array }) => Effect.gen(function* () {
-  const fs = yield* FileSystem
-  const path = yield* Path
+/** Validates and atomically saves image bytes into `sessions/<sessionId>/blobs/<id>`. */
+export const saveImage = (sessionDirectory: string, image: { readonly name?: string; readonly bytes: Uint8Array }) => Effect.gen(function* () {
+  const label = image.name ?? "image"
   if (image.bytes.byteLength > MAX_IMAGE_FILE_UPLOAD_BYTES) {
-    return yield* Effect.fail(failure(`${image.name} is larger than 8 MB, so it cannot be shown to the model.`))
+    return yield* Effect.fail(failure(`${label} is larger than 8 MB, so it cannot be shown to the model.`))
   }
   const info = yield* Option.match(imageInfo(image.bytes), {
-    onNone: () => Option.match(Option.fromNullable(imageMediaTypeFromFilename(image.name)), {
-      onNone: () => Effect.fail(failure(`${image.name} is not an image the model can view.`)),
-      onSome: () => Effect.fail(failure(`${image.name} could not be decoded as an image.`)),
+    onNone: () => Option.match(Option.fromNullable(image.name === undefined ? null : imageMediaTypeFromFilename(image.name)), {
+      onNone: () => Effect.fail(failure(`${label} is not an image the model can view.`)),
+      onSome: () => Effect.fail(failure(`${label} could not be decoded as an image.`)),
     }),
     onSome: Effect.succeed,
   })
   // `magnitude-inference` decodes PNG, JPEG, and WebP only (`image` crate features).
   if (info.mediaType === "image/gif") {
-    return yield* Effect.fail(failure(`${image.name} is a GIF, which local models cannot view. Attach PNG, JPEG, or WebP images.`))
+    return yield* Effect.fail(failure(`${label} is a GIF, which local models cannot view. Attach PNG, JPEG, or WebP images.`))
   }
   if (
     info.width > MAX_IMAGE_DIMENSION ||
     info.height > MAX_IMAGE_DIMENSION ||
     Math.max(info.width, info.height) / Math.min(info.width, info.height) > MAX_IMAGE_ASPECT_RATIO
   ) {
-    return yield* Effect.fail(failure(`${image.name} has unsupported dimensions (${info.width}×${info.height}).`))
+    return yield* Effect.fail(failure(`${label} has unsupported dimensions (${info.width}×${info.height}).`))
   }
-  const id = yield* generateAttachmentId
-  const directory = path.join(sessionDirectory, "attachments")
-  yield* fs.makeDirectory(directory, { recursive: true }).pipe(Effect.mapError(() => failure("The image could not be saved.")))
-  yield* fs.writeFile(path.join(directory, `${id}.${canonicalExtensionForImageMediaType(info.mediaType)}`), image.bytes).pipe(Effect.mapError(() => failure("The image could not be saved.")))
-  return { id, name: image.name, mediaType: info.mediaType, bytes: image.bytes.byteLength, width: info.width, height: info.height } satisfies SavedImage
+  return yield* writeBlobAtomically(sessionDirectory, {
+    bytes: image.bytes,
+    mediaType: info.mediaType,
+    name: image.name,
+    width: info.width,
+    height: info.height,
+  }).pipe(Effect.mapError(() => failure("The image could not be saved.")))
 })

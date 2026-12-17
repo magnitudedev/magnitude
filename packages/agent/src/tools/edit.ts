@@ -1,5 +1,5 @@
 import { FileSystem } from "@effect/platform/FileSystem"
-import { Effect, Either, Schema } from "effect"
+import { Effect, Either, Option, Schema } from "effect"
 import { changeableFile, resolvePath, writeAtomically } from "./paths"
 import { decodeTextFile, encodeTextFile, UNENCODABLE_HINT, unencodable } from "./text"
 import { defineTool, failure, success } from "./tool"
@@ -53,7 +53,6 @@ const lineTolerantMatches = (content: string, oldString: string): ReadonlyArray<
   }
   return matches
 }
-
 
 const lineOf = (content: string, index: number) => content.slice(0, index).split("\n").length
 
@@ -129,15 +128,17 @@ export const editTool = defineTool({
     yield* writeAtomically(target, encoded).pipe(Effect.mapError((error) => failure(`${target} could not be written: ${error.message}`)))
 
     const startLine = lineOf(content, chosen[0]!.start)
-    const endLine = startLine + newString.split("\n").length - 1
-    const replaced = chosen.length === 1 ? "1 occurrence" : `${chosen.length} occurrences`
-    return success(`Edited ${target}: replaced ${replaced} (lines ${startLine}-${endLine}).`, {
-      _tag: "edit",
-      path: target,
-      oldString: content.slice(chosen[0]!.start, chosen[0]!.end),
-      newString,
-      replacements: chosen.length,
-      startLine,
+    return success([], {
+      _tag: "file_change",
+      changes: [{
+        path: target,
+        type: "edit",
+        lines: Option.some(newString.split("\n").length),
+        replacements: Option.some(chosen.length),
+        startLine: Option.some(startLine),
+        before: Option.some(content.slice(chosen[0]!.start, chosen[0]!.end)),
+        after: Option.some(newString),
+      }],
     })
   }),
 })

@@ -1,8 +1,15 @@
-import type { OfferedSkill, SessionContext } from "@magnitudedev/acn-protocol/schemas/agent-event"
+import type { OfferedSkill } from "./services"
 import { CHARS_PER_TOKEN } from "./policy"
 
 // The system prompt: one short, static text, the same for every session, so the prefix stays cached.
-// Machine-specific facts go in the first user message instead.
+// Live host facts (homeDirectory, os, shell, date) come from HostContext ambients at request-build time.
+
+export interface HostContext {
+  readonly homeDirectory: string
+  readonly os: string
+  readonly shell: string
+  readonly date: string
+}
 
 export const SYSTEM_PROMPT = `You are Magnitude, an assistant that works on the user's own computer. You run entirely on their machine with a local model.
 
@@ -22,8 +29,8 @@ Lines in square brackets inside tool results, such as [Exit code 0. Took 1.2 s.]
 /** Fallback system prompt when the selected local model does not support tool calling. */
 export const PLAIN_SYSTEM_PROMPT = `You are Magnitude, a helpful assistant running entirely on the user's own computer with a local model. Keep replies clear and concise.`
 
-/** The first user message: the machine's facts, written once when the session starts. */
-export const environmentMessage = (context: SessionContext) => `<system-reminder>
+/** The opening environment reminder built from live host ambients. */
+export const environmentMessage = (context: HostContext) => `<system-reminder>
 Home folder: ${context.homeDirectory}
 Operating system: ${context.os}
 Shell: ${context.shell}
@@ -41,21 +48,52 @@ export const SUMMARY_PREAMBLE = "The following is a summary of the earlier conve
 /** The skill list's share of the model's context, at most: long descriptions are cut to fit it. */
 const SKILL_LIST_SHARE = 0.04
 
+const formatSkillLine = (skill: OfferedSkill, perSkill: number) => {
+  const description = skill.description.length > perSkill ? `${skill.description.slice(0, perSkill - 1).trimEnd()}…` : skill.description
+  return `- ${skill.name}: ${description}`
+}
+
 /**
- * The skills the agent may start, as the note that offers them: each skill's name and what it is for, cut to
- * a size the model's context can spare, and what to do with them. An empty list says there are none now.
+ * The opening skills note snapshotted at cold session open or right after compaction.
+ * Returns `undefined` when no skills are installed (avoiding unnecessary reminder noise).
  */
-export const skillsNote = (skills: ReadonlyArray<OfferedSkill>, contextLength: number | undefined) => {
-  if (skills.length === 0) return "No skills are available now. Ignore any skills listed earlier in this conversation."
+export const skillsNote = (skills: ReadonlyArray<OfferedSkill>, contextLength: number | undefined): string | undefined => {
+  if (skills.length === 0) return undefined
   const budget = Math.max(600, Math.floor((contextLength ?? 128_000) * SKILL_LIST_SHARE * CHARS_PER_TOKEN))
   const perSkill = Math.max(60, Math.floor(budget / skills.length) - 30)
-  const line = (skill: OfferedSkill) => {
-    const description = skill.description.length > perSkill ? `${skill.description.slice(0, perSkill - 1).trimEnd()}…` : skill.description
-    return `- ${skill.name}: ${description}`
-  }
   return [
     "Skills are written instructions for particular kinds of work. When the user's request matches a skill below, call the skill tool with its name before you start, then follow what it says until the work is done.",
-    "These skills are available now (any listed earlier no longer apply):",
-    ...skills.map(line),
+    "These skills are available now:",
+    ...skills.map((skill) => formatSkillLine(skill, perSkill)),
   ].join("\n")
+}
+
+/**
+ * Tiny step-boundary diff note emitted ephemerally when installed/enabled skills change mid-session,
+ * preserving 100% of the KV prefix cache.
+ */
+export const skillsDiffNote = (
+  previous: ReadonlyArray<OfferedSkill>,
+  next: ReadonlyArray<OfferedSkill>,
+  contextLength: number | undefined,
+): string | undefined => {
+  const prevByName = new Map(previous.map((s) => [s.name, s]))
+  const nextByName = new Map(next.map((s) => [s.name, s]))
+  const addedOrChanged = next.filter((s) => {
+    const old = prevByName.get(s.name)
+    return old === undefined || old.description !== s.description || old.path !== s.path
+  })
+  const removed = previous.filter((s) => !nextByName.has(s.name))
+  if (addedOrChanged.length === 0 && removed.length === 0) return undefined
+  const budget = Math.max(600, Math.floor((contextLength ?? 128_000) * SKILL_LIST_SHARE * CHARS_PER_TOKEN))
+  const perSkill = Math.max(60, Math.floor(budget / Math.max(1, next.length)) - 30)
+  const lines: string[] = ["Available skills changed:"]
+  if (addedOrChanged.length > 0) {
+    lines.push("Now available:")
+    for (const skill of addedOrChanged) lines.push(formatSkillLine(skill, perSkill))
+  }
+  if (removed.length > 0) {
+    lines.push(`No longer available: ${removed.map((s) => s.name).join(", ")}.`)
+  }
+  return lines.join("\n")
 }

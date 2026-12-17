@@ -4,15 +4,16 @@ import { join } from "node:path"
 import { BunContext } from "@effect/platform-bun"
 import { Effect, Either, Option } from "effect"
 import { describe, expect, it } from "vitest"
-import { ToolCallId } from "@magnitudedev/acn-protocol/schemas/identifier"
-import { materializeMentions, materializeUploads } from "../src/attachments"
+import type { ContentBlock } from "@magnitudedev/acn-protocol/schemas/agent-event"
+import { BlobId, ToolCallId } from "@magnitudedev/acn-protocol/schemas/identifier"
+import { materializeMessage } from "../src/attachments"
 import { editTool } from "../src/tools/edit"
-import { capResult, cutText } from "../src/tools/output"
+import { boundToolOutput, cutText } from "../src/tools/output"
 import { readTool } from "../src/tools/read"
 import { globTool, grepTool } from "../src/tools/search"
 import { shellTool } from "../src/tools/shell"
 import { machineShell } from "../src/tools/shell-select"
-import type { Tool, ToolContext } from "../src/tools/tool"
+import { type Tool, type ToolContext, type ToolFailure, type ToolSuccess } from "../src/tools/tool"
 import { writeTool } from "../src/tools/write"
 
 const context = (root: string): ToolContext => ({
@@ -29,9 +30,22 @@ const context = (root: string): ToolContext => ({
 const run = <I>(tool: Tool<I>, input: I, root: string) =>
   Effect.runPromise(Effect.either(tool.execute(input, context(root))).pipe(Effect.provide(BunContext.layer)))
 
+const failText = (error: ToolFailure) =>
+  [error.message, ...(error.content ?? []).map((b) => b._tag === "text" ? b.text : "")].join(" ")
+
+const bodyText = (result: ToolSuccess) =>
+  result.content.map((b) => b._tag === "text" ? b.text : "").join("\n")
+
+const firstSaved = (result: ToolSuccess) => {
+  for (const block of result.content) {
+    if (block._tag === "text" && Option.isSome(block.saved)) return block.saved.value
+  }
+  return undefined
+}
+
 const ok = async <I>(tool: Tool<I>, input: I, root: string) => {
   const result = await run(tool, input, root)
-  if (Either.isLeft(result)) throw new Error(result.left.modelText)
+  if (Either.isLeft(result)) throw new Error(failText(result.left))
   return result.right
 }
 
@@ -39,18 +53,28 @@ describe("file tools", () => {
   it("writes, reads with line numbers and pages, and finds near misses", async () => {
     const root = await mkdtemp(join(tmpdir(), "magnitude-tools-"))
     const written = await ok(writeTool, { path: "notes/plan.md", content: "one\ntwo\nthree" }, root)
-    expect(written.modelText).toBe(`Created ${join(root, "notes/plan.md")} (3 lines).`)
+    expect(Option.getOrUndefined(written.details)).toMatchObject({
+      _tag: "file_change",
+      changes: [{ path: join(root, "notes/plan.md"), type: "create", lines: Option.some(3) }],
+    })
     const read = await ok(readTool, { path: "~/notes/plan.md", offset: 2, limit: 1 }, root)
-    expect(read.modelText).toContain("2: two")
-    expect(read.modelText).toContain("Continue reading with offset: 3")
+    expect(bodyText(read)).toContain("2: two")
+    expect(Option.getOrUndefined(read.details)).toMatchObject({
+      _tag: "file_read",
+      kind: "file",
+      startLine: Option.some(2),
+      endLine: Option.some(2),
+      totalLines: Option.some(3),
+    })
     await writeFile(join(root, "notes", "résumé notes.md"), "Total(gross): 1840.75\n")
     const unaccented = await ok(readTool, { path: "~/notes/resumé notes.md" }, root)
-    expect(unaccented.modelText).toContain("the one name there that differs only in accents")
-    expect(unaccented.modelText).toContain("1: Total(gross): 1840.75")
+    expect(bodyText(unaccented)).toContain("the one name there that differs only in accents")
+    expect(bodyText(unaccented)).toContain("1: Total(gross): 1840.75")
     const missing = await run(readTool, { path: "notes/plans.md" }, root)
-    expect(Either.isLeft(missing) && missing.left.modelText).toContain("plan.md")
+    expect(Either.isLeft(missing) && failText(missing.left)).toContain("plan.md")
     const listing = await ok(readTool, { path: root }, root)
-    expect(listing.modelText).toContain("notes/")
+    expect(bodyText(listing)).toContain("notes/")
+    expect(Option.getOrUndefined(listing.details)).toMatchObject({ _tag: "file_read", kind: "directory" })
   })
 
   it("edits exactly once, keeps CRLF, tolerates curly quotes, and refuses ambiguous matches", async () => {
@@ -58,11 +82,15 @@ describe("file tools", () => {
     const file = join(root, "letter.txt")
     await writeFile(file, "Dear Sam,\r\nIt’s ready.\r\nIt’s ready.\r\nBest\r\n")
     const ambiguous = await run(editTool, { path: file, oldString: "It's ready.", newString: "Done." }, root)
-    expect(Either.isLeft(ambiguous) && ambiguous.left.modelText).toContain("appears 2 times")
-    await ok(editTool, { path: file, oldString: "Dear Sam,\nIt's ready.", newString: "Dear Sam,\nIt is done." }, root)
+    expect(Either.isLeft(ambiguous) && failText(ambiguous.left)).toContain("appears 2 times")
+    const edited = await ok(editTool, { path: file, oldString: "Dear Sam,\nIt's ready.", newString: "Dear Sam,\nIt is done." }, root)
+    expect(Option.getOrUndefined(edited.details)).toMatchObject({
+      _tag: "file_change",
+      changes: [{ path: file, type: "edit", replacements: Option.some(1) }],
+    })
     expect(await readFile(file, "utf8")).toBe("Dear Sam,\r\nIt is done.\r\nIt’s ready.\r\nBest\r\n")
     const miss = await run(editTool, { path: file, oldString: "Regards", newString: "x" }, root)
-    expect(Either.isLeft(miss) && miss.left.modelText).toContain("was not found")
+    expect(Either.isLeft(miss) && failText(miss.left)).toContain("was not found")
   })
 
   it("edits through a link, keeps permissions and a BOM, leaves mixed line endings, and edits a Windows-1252 file in Windows-1252", async () => {
@@ -93,12 +121,11 @@ describe("file tools", () => {
     const latin = join(root, "latin1.csv")
     await writeFile(latin, Buffer.from("café,3.50\r\ncrème brûlée,6.00\r\n\x81\r\n", "latin1"))
     const shown = await ok(readTool, { path: latin }, root)
-    expect(shown.modelText).toContain("1: café")
-    expect(shown.modelText).toContain("not UTF-8: shown as Windows-1252")
+    expect(bodyText(shown)).toContain("1: café")
     await ok(editTool, { path: latin, oldString: "crème brûlée,6.00", newString: "crème brûlée,6.50" }, root)
     expect(await readFile(latin)).toEqual(Buffer.from("café,3.50\r\ncrème brûlée,6.50\r\n\x81\r\n", "latin1"))
     const arrow = await run(editTool, { path: latin, oldString: "3.50", newString: "3.50 → 4.00" }, root)
-    expect(Either.isLeft(arrow) && arrow.left.modelText).toContain("is stored as Windows-1252, which has no \"→\"")
+    expect(Either.isLeft(arrow) && failText(arrow.left)).toContain("is stored as Windows-1252, which has no \"→\"")
     await ok(writeTool, { path: latin, content: "café,4.00\n" }, root)
     expect(await readFile(latin)).toEqual(Buffer.from("café,4.00\r\n", "latin1"))
 
@@ -124,10 +151,11 @@ describe("file tools", () => {
     await writeFile(join(root, "budget-2026.csv"), "rent,1200\nfood,400\n")
     await writeFile(join(root, "todo.md"), "- pay rent\n")
     const found = await ok(globTool, { pattern: "**/*budget*" }, root)
-    expect(found.modelText).toContain("budget-2026.csv")
+    expect(bodyText(found)).toContain("budget-2026.csv")
+    expect(Option.getOrUndefined(found.details)).toMatchObject({ _tag: "search", matches: 1, truncated: false })
     const matches = await ok(grepTool, { pattern: "rent" }, root)
-    expect(matches.modelText).toContain("2 matches in 2 files")
-    expect(matches.modelText).toContain(`${join(root, "todo.md")}:1: - pay rent`)
+    expect(Option.getOrUndefined(matches.details)).toMatchObject({ _tag: "search", matches: 2, files: Option.some(2) })
+    expect(bodyText(matches)).toContain(`${join(root, "todo.md")}:1: - pay rent`)
   })
 
   it("searches one file with its path on each match, and reports a bad pattern instead of no matches", async () => {
@@ -135,28 +163,33 @@ describe("file tools", () => {
     const log = join(root, "log.txt")
     await writeFile(log, "start\nat 10:30:00 ready\nat 11:00:00 ready\n")
     const matches = await ok(grepTool, { pattern: "ready", path: log }, root)
-    expect(matches.modelText).toContain("2 matches in 1 file:")
-    expect(matches.modelText).toContain(`${log}:2: at 10:30:00 ready`)
+    expect(Option.getOrUndefined(matches.details)).toMatchObject({ _tag: "search", matches: 2, files: Option.some(1) })
+    expect(bodyText(matches)).toContain(`${log}:2: at 10:30:00 ready`)
     const bad = await run(grepTool, { pattern: "foo(", path: root }, root)
-    expect(Either.isLeft(bad) && bad.left.modelText).toContain("The search failed")
-    expect(Either.isLeft(bad) && bad.left.modelText).toContain("put a backslash before")
+    expect(Either.isLeft(bad) && failText(bad.left)).toContain("The search failed")
+    expect(Either.isLeft(bad) && failText(bad.left)).toContain("put a backslash before")
     const none = await ok(grepTool, { pattern: "absent", path: root }, root)
-    expect(none.modelText).toContain("No matches for absent")
+    expect(Option.getOrUndefined(none.details)).toMatchObject({ _tag: "search", matches: 0 })
   })
 
   it("reads UTF-16 and empty files, counts a final line break as ending the last line, and refuses a pipe", async () => {
     const root = await mkdtemp(join(tmpdir(), "magnitude-tools-"))
     await writeFile(join(root, "out.txt"), Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from("héllo\r\nwörld\r\n", "utf16le")]))
-    expect((await ok(readTool, { path: "out.txt" }, root)).modelText).toContain("(lines 1-2 of 2, UTF-16)\n1: héllo\n2: wörld")
+    expect(bodyText(await ok(readTool, { path: "out.txt" }, root))).toBe("1: héllo\n2: wörld")
     await writeFile(join(root, "empty.txt"), "")
-    expect((await ok(readTool, { path: "empty.txt" }, root)).modelText).toBe(`${join(root, "empty.txt")} is empty.`)
+    const empty = await ok(readTool, { path: "empty.txt" }, root)
+    expect(empty.content).toEqual([])
+    expect(Option.getOrUndefined(empty.details)).toMatchObject({ _tag: "file_read", totalLines: Option.some(0) })
     await writeFile(join(root, "two.txt"), "a\nb\n")
-    expect((await ok(readTool, { path: "two.txt" }, root)).modelText).toBe(`${join(root, "two.txt")} (lines 1-2 of 2)\n1: a\n2: b`)
-    expect((await ok(writeTool, { path: "three.txt", content: "a\nb\nc\n" }, root)).modelText).toContain("(3 lines)")
+    const two = await ok(readTool, { path: "two.txt" }, root)
+    expect(bodyText(two)).toBe("1: a\n2: b")
+    expect(Option.getOrUndefined(two.details)).toMatchObject({ _tag: "file_read", startLine: Option.some(1), endLine: Option.some(2), totalLines: Option.some(2) })
+    const three = await ok(writeTool, { path: "three.txt", content: "a\nb\nc\n" }, root)
+    expect(Option.getOrUndefined(three.details)).toMatchObject({ _tag: "file_change", changes: [{ lines: Option.some(3) }] })
     if (process.platform !== "win32") {
       Bun.spawnSync(["mkfifo", join(root, "pipe")])
       const pipe = await run(readTool, { path: "pipe" }, root)
-      expect(Either.isLeft(pipe) && pipe.left.modelText).toContain("is not a regular file")
+      expect(Either.isLeft(pipe) && failText(pipe.left)).toContain("is not a regular file")
     }
   })
 
@@ -174,9 +207,9 @@ describe("file tools", () => {
       await writeFile(locked, "keep\n")
       await chmod(locked, 0o444)
       const edited = await run(editTool, { path: locked, oldString: "keep", newString: "lose" }, root)
-      expect(Either.isLeft(edited) && edited.left.modelText).toContain("is read-only")
+      expect(Either.isLeft(edited) && failText(edited.left)).toContain("is read-only")
       const written = await run(writeTool, { path: locked, content: "lose\n" }, root)
-      expect(Either.isLeft(written) && written.left.modelText).toContain("is read-only")
+      expect(Either.isLeft(written) && failText(written.left)).toContain("is read-only")
       expect(await readFile(locked, "utf8")).toBe("keep\n")
     }
   })
@@ -207,9 +240,9 @@ describe("file tools", () => {
     await writeFile(join(root, "app", ".git", "config"), "x")
     for (const pattern of ["*", "**"]) {
       const found = await ok(globTool, { pattern }, root)
-      expect(found.modelText).toContain(join(root, "app", "index.js"))
-      expect(found.modelText).not.toContain("node_modules")
-      expect(found.modelText).not.toContain(".git")
+      expect(bodyText(found)).toContain(join(root, "app", "index.js"))
+      expect(bodyText(found)).not.toContain("node_modules")
+      expect(bodyText(found)).not.toContain(".git")
     }
   })
 
@@ -219,25 +252,25 @@ describe("file tools", () => {
     await writeFile(join(root, "Scan 2026.PDF"), "x")
     await writeFile(join(root, "app", ".env"), "KEY=1\n")
     await writeFile(join(root, "app", ".git", ".env"), "KEY=2\n")
-    expect((await ok(globTool, { pattern: "**/*.pdf" }, root)).modelText).toContain("Scan 2026.PDF")
+    expect(bodyText(await ok(globTool, { pattern: "**/*.pdf" }, root))).toContain("Scan 2026.PDF")
     const env = await ok(globTool, { pattern: "**/.env" }, root)
-    expect(env.modelText).toContain(join(root, "app", ".env"))
-    expect(env.modelText).not.toContain(".git")
+    expect(bodyText(env)).toContain(join(root, "app", ".env"))
+    expect(bodyText(env)).not.toContain(".git")
   })
 
   it("finds files from a glob given as a full path, and says what a search that found nothing passed over", async () => {
     const root = await mkdtemp(join(tmpdir(), "magnitude-tools-"))
     await mkdir(join(root, "Documents"))
     await writeFile(join(root, "Documents", "lease.pdf"), "x")
-    expect((await ok(globTool, { pattern: join(root, "Documents", "*.pdf") }, root)).modelText).toContain("1 file matches *.pdf")
-    expect((await ok(globTool, { pattern: "~/Documents/*.pdf" }, root)).modelText).toContain(join(root, "Documents", "lease.pdf"))
+    expect(Option.getOrUndefined((await ok(globTool, { pattern: join(root, "Documents", "*.pdf") }, root)).details)).toMatchObject({ _tag: "search", matches: 1 })
+    expect(bodyText(await ok(globTool, { pattern: "~/Documents/*.pdf" }, root))).toContain(join(root, "Documents", "lease.pdf"))
     if (process.platform !== "win32") {
       await mkdir(join(root, "locked"))
       await chmod(join(root, "locked"), 0o000)
       const none = await ok(grepTool, { pattern: "absent", path: root }, root)
       await chmod(join(root, "locked"), 0o755)
-      expect(none.modelText).toContain("No matches for absent")
-      expect(none.modelText).toContain(`could not be opened, so they were not searched: ${join(root, "locked")} (permission denied)`)
+      expect(Option.getOrUndefined(none.details)).toMatchObject({ _tag: "search", matches: 0 })
+      expect(bodyText(none)).toContain(`could not be opened, so they were not searched: ${join(root, "locked")} (permission denied)`)
     }
   })
 
@@ -245,8 +278,8 @@ describe("file tools", () => {
     const root = await mkdtemp(join(tmpdir(), "magnitude-tools-"))
     await writeFile(join(root, "log.txt"), Array.from({ length: 90 }, (_, index) => `error ${index} ${"x".repeat(400)}`).join("\n"))
     const limited = await Effect.runPromise(grepTool.execute({ pattern: "error" }, { ...context(root), limitBytes: 8 * 1024 }).pipe(Effect.provide(BunContext.layer)))
-    expect(new TextEncoder().encode(limited.modelText).length).toBeLessThan(8 * 1024 + 200)
-    expect(limited.modelText).toContain("[More matches; narrow the pattern, path or include]")
+    expect(new TextEncoder().encode(bodyText(limited)).length).toBeLessThanOrEqual(8 * 1024)
+    expect(Option.getOrUndefined(limited.details)).toMatchObject({ _tag: "search", truncated: true })
   })
 })
 
@@ -257,14 +290,14 @@ describe.runIf(process.platform === "win32")("shell on Windows", () => {
     await writeFile(join(root, "orphan.ps1"), `$PID | Set-Content -Path '${pidFile}'\nStart-Sleep 60\n`)
     await writeFile(join(root, "middle.ps1"), `Start-Process powershell -WindowStyle Hidden -ArgumentList '-NoProfile','-File','${join(root, "orphan.ps1")}'\n`)
     const ran = await ok(shellTool, { command: `& powershell -NoProfile -File '${join(root, "middle.ps1")}'; Start-Sleep 30`, timeout: 8000 }, root)
-    expect(ran.modelText).toContain("timed out")
+    expect(Option.getOrUndefined(ran.details)).toMatchObject({ _tag: "command", timedOut: true })
     const pid = Number((await readFile(pidFile, "utf8")).trim())
     await new Promise((resolve) => setTimeout(resolve, 1000))
     expect(() => process.kill(pid, 0)).toThrow()
   }, 30_000)
 })
 
-describe("output cuts", () => {
+describe("output cuts and centralized capper", () => {
   it("show part of a line too long for the limit instead of nothing", () => {
     const line = `{"items":[${"1,".repeat(40_000)}"end"]}`
     const tail = cutText(`start\n${line}`, 8 * 1024, "tail")
@@ -275,61 +308,129 @@ describe("output cuts", () => {
     expect(head.partial).toBe(true)
     expect(new TextEncoder().encode(head.text).length).toBeLessThanOrEqual(8 * 1024)
   })
-})
 
-describe("result backstop", () => {
-  it("cuts any result to its limit at a line, saying how much was shown", () => {
-    const text = Array.from({ length: 200 }, (_, index) => `line ${index} ${"é".repeat(50)}`).join("\n")
-    const capped = capResult(text, 4096)
-    expect(new TextEncoder().encode(capped).length).toBeLessThan(4096 + 100)
-    expect(capped).toMatch(/\n\[Output cut: showing the first 4 KB of \d+ KB\]$/)
-    expect(capped).not.toContain("�")
-    expect(capResult("short", 4096)).toBe("short")
-    expect(capResult("x".repeat(10_000), 4096).startsWith("x".repeat(4096))).toBe(true)
+  it("spills oversized text blocks to blobs/, leaves file blocks untouched, and preserves zero-budget text blocks in position", async () => {
+    const root = await mkdtemp(join(tmpdir(), "magnitude-capper-"))
+    const fileBlock: ContentBlock = {
+      _tag: "file",
+      file: {
+        id: BlobId.make("img1"),
+        mediaType: "image/png",
+        bytes: 123,
+        name: Option.some("chart.png"),
+        width: Option.some(10),
+        height: Option.some(10),
+        durationMs: Option.none(),
+        truncated: Option.none(),
+      },
+    }
+    const big1 = Array.from({ length: 100 }, (_, i) => `block1 line ${i} ${"a".repeat(60)}`).join("\n")
+    const big2 = "second text block that gets zero remaining budget"
+    const bounded = await Effect.runPromise(
+      boundToolOutput(
+        [
+          { _tag: "text", text: big1, saved: Option.none(), truncated: Option.none() },
+          fileBlock,
+          { _tag: "text", text: big2, saved: Option.none(), truncated: Option.none() },
+        ],
+        { sessionDirectory: root, limitBytes: 2048, keep: "head" },
+      ).pipe(Effect.provide(BunContext.layer)),
+    )
+    expect(bounded).toHaveLength(3)
+    // Block 0: cut + spilled to blobs/<id>
+    expect(bounded[0]?._tag).toBe("text")
+    if (bounded[0]?._tag === "text") {
+      expect(new TextEncoder().encode(bounded[0].text).length).toBeLessThanOrEqual(2048)
+      expect(Option.exists(bounded[0].truncated, Boolean)).toBe(true)
+      expect(Option.isSome(bounded[0].saved)).toBe(true)
+      if (Option.isSome(bounded[0].saved)) {
+        expect(await readFile(join(root, "blobs", bounded[0].saved.value.id), "utf8")).toBe(big1)
+      }
+    }
+    // Block 1: file block untouched in exact position
+    expect(bounded[1]).toEqual(fileBlock)
+    // Block 2: text block received remaining or zero budget and stays in exact position
+    expect(bounded[2]?._tag).toBe("text")
+
+    // Exact zero-budget test: first block consumes the entire budget
+    const exactZero = await Effect.runPromise(
+      boundToolOutput(
+        [
+          { _tag: "text", text: "a".repeat(100), saved: Option.none(), truncated: Option.none() },
+          fileBlock,
+          { _tag: "text", text: "overflow block", saved: Option.none(), truncated: Option.none() },
+        ],
+        { sessionDirectory: root, limitBytes: 100, keep: "head" },
+      ).pipe(Effect.provide(BunContext.layer)),
+    )
+    expect(exactZero[1]).toEqual(fileBlock)
+    expect(exactZero[2]?._tag).toBe("text")
+    if (exactZero[2]?._tag === "text") {
+      expect(exactZero[2].text).toBe("")
+      expect(Option.exists(exactZero[2].truncated, Boolean)).toBe(true)
+      expect(Option.isSome(exactZero[2].saved)).toBe(true)
+      if (Option.isSome(exactZero[2].saved)) {
+        expect(await readFile(join(root, "blobs", exactZero[2].saved.value.id), "utf8")).toBe("overflow block")
+      }
+    }
   })
 })
 
 describe("shell", () => {
-  it("returns output, exit code and duration, and stops a command at its timeout", async () => {
+  it("returns structured command details, exit code and duration, and stops a command at its timeout", async () => {
     const root = await mkdtemp(join(tmpdir(), "magnitude-tools-"))
     const ran = await ok(shellTool, { command: "echo hello; exit 3" }, root)
-    expect(ran.modelText).toContain("hello")
-    expect(ran.modelText).toContain("[Exit code 3.")
-    expect(ran.display._tag === "shell" && Option.getOrUndefined(ran.display.exitCode)).toBe(3)
+    expect(bodyText(ran)).toBe("hello")
+    expect(Option.getOrUndefined(ran.details)).toMatchObject({
+      _tag: "command",
+      exitCode: Option.some(3),
+      timedOut: false,
+    })
     const slow = await ok(shellTool, { command: "sleep 30", timeout: 500 }, root)
-    expect(slow.modelText).toContain("timed out")
+    expect(Option.getOrUndefined(slow.details)).toMatchObject({ _tag: "command", timedOut: true })
   }, 15_000)
 
-  it.runIf(process.platform !== "win32")("shows output as a terminal leaves it, names a signal, refuses a file as workdir, and caps a flood's saved copy", async () => {
+  it.runIf(process.platform !== "win32")("shows output as a terminal leaves it, names a signal, refuses a file as workdir, and caps a flood's saved blob with truncated: true", async () => {
     const root = await mkdtemp(join(tmpdir(), "magnitude-tools-"))
     const drawn = await ok(shellTool, { command: "printf '\\033[31mred\\033[0m\\n'; for i in 1 2 3; do printf '\\r%d%%' $((i*33)); done; printf '\\ndone\\n'" }, root)
-    expect(drawn.modelText.startsWith("red\n99%\ndone\n[Exit code 0.")).toBe(true)
-    expect(drawn.modelText).not.toContain("carriage returns")
-    expect(Option.isNone(drawn.cut)).toBe(true)
+    expect(bodyText(drawn)).toBe("red\n99%\ndone")
+    expect(firstSaved(drawn)).toBeUndefined()
+
     const classic = await ok(shellTool, { command: "printf 'id,name\\rr1,alice\\rr2,bob\\r'" }, root)
-    expect(classic.modelText).toContain("Lines separated by lone carriage returns are shown as the last of them")
-    // The user sees the output itself; the exit status and where the output is saved are told to the model only.
-    expect([drawn.display._tag === "shell" && drawn.display.output, classic.display._tag === "shell" && classic.display.output])
-      .toEqual([Option.some("red\n99%\ndone"), Option.some("r2,bob")])
-    expect(Option.isSome(classic.cut) && await readFile(classic.cut.value.path, "utf8")).toBe("id,name\rr1,alice\rr2,bob\r")
-    expect((await ok(shellTool, { command: "kill -SEGV $$" }, root)).modelText).toContain("[Ended by signal SIGSEGV.")
+    expect(bodyText(classic)).toBe("r2,bob")
+    const classicSaved = firstSaved(classic)
+    expect(classicSaved).toBeDefined()
+    expect(Option.isNone(classicSaved!.truncated)).toBe(true)
+    expect(await readFile(join(root, ".session", "blobs", classicSaved!.id), "utf8")).toBe("id,name\rr1,alice\rr2,bob\r")
+
+    const segv = await ok(shellTool, { command: "kill -SEGV $$" }, root)
+    expect(Option.getOrUndefined(segv.details)).toMatchObject({ _tag: "command", signal: Option.some("SIGSEGV") })
+
     await writeFile(join(root, "notes.txt"), "x")
     const file = await run(shellTool, { command: "pwd", workdir: "notes.txt" }, root)
-    expect(Either.isLeft(file) && file.left.modelText).toContain("is a file, not a folder")
+    expect(Either.isLeft(file) && failText(file.left)).toContain("is a file, not a folder")
+
     const started = Date.now()
     const flood = await ok(shellTool, { command: "yes", timeout: 2000 }, root)
     expect(Date.now() - started).toBeLessThan(15_000)
-    expect(flood.modelText).toContain("its first 64 MB are saved to")
-    expect(Option.isSome(flood.cut) && (await stat(flood.cut.value.path)).size).toBe(64 * 1024 * 1024)
+    const floodSaved = firstSaved(flood)
+    expect(floodSaved).toBeDefined()
+    expect(Option.exists(floodSaved!.truncated, Boolean)).toBe(true)
+    expect(floodSaved!.bytes).toBe(64 * 1024 * 1024)
+    expect((await stat(join(root, ".session", "blobs", floodSaved!.id))).size).toBe(64 * 1024 * 1024)
   }, 30_000)
 
-  it.runIf(process.platform !== "win32")("returns once the shell exits, leaving a process it started in the background running", async () => {
+  it.runIf(process.platform !== "win32")("returns once the shell exits, leaving a process it started in the background running and marking drained blob truncated", async () => {
     const root = await mkdtemp(join(tmpdir(), "magnitude-tools-"))
     const started = Date.now()
     const ran = await ok(shellTool, { command: "sleep 20 & echo started $!", timeout: 10_000 }, root)
     expect(Date.now() - started).toBeLessThan(5_000)
-    expect(ran.modelText).toContain("[Exit code 0.")
-    const pid = Number(/started (\d+)/.exec(ran.modelText)?.[1])
+    expect(Option.getOrUndefined(ran.details)).toMatchObject({ _tag: "command", exitCode: Option.some(0) })
+    const saved = firstSaved(ran)
+    // Pipe drain cutoff before EOF marks capture as incomplete (`saved.truncated === Some(true)`).
+    expect(saved).toBeDefined()
+    expect(Option.exists(saved!.truncated, Boolean)).toBe(true)
+    const pid = Number(/started (\d+)/.exec(bodyText(ran))?.[1])
     expect(() => process.kill(pid, 0)).not.toThrow()
     process.kill(pid, "SIGKILL")
   }, 15_000)
@@ -348,25 +449,57 @@ describe("shell", () => {
   }, 15_000)
 })
 
-describe("uploads", () => {
-  it("keeps a text file in another encoding as a saved file instead of refusing the message", async () => {
+describe("uploads and mentions materialization", () => {
+  it("stores every upload atomically in blobs/<id> (including text files in other encodings)", async () => {
     const root = await mkdtemp(join(tmpdir(), "magnitude-tools-"))
     const latin1 = Buffer.from([0x6e, 0x61, 0x6d, 0x65, 0x0a, 0x4a, 0x6f, 0x73, 0xe9, 0x0a])
-    const [attachment] = await Effect.runPromise(materializeUploads(root, [{ type: "raw_text_file", data: latin1.toString("base64"), filename: "people.csv" }]).pipe(Effect.provide(BunContext.layer)))
-    expect(attachment).toMatchObject({ _tag: "file", name: "people.csv", bytes: 10 })
-    expect(await readFile(join(root, "attachments", `${(attachment as { id: string }).id}.csv`))).toEqual(latin1)
+    const { parts, createdBlobIds } = await Effect.runPromise(
+      materializeMessage({
+        sessionDirectory: root,
+        homeDirectory: root,
+        text: "",
+        uploads: [{ type: "raw_text_file", data: latin1.toString("base64"), filename: "people.csv" }],
+        mentions: [],
+      }).pipe(Effect.provide(BunContext.layer)),
+    )
+    expect(createdBlobIds).toHaveLength(1)
+    expect(parts[0]?._tag).toBe("file")
+    if (parts[0]?._tag === "file") {
+      expect(parts[0].file.name).toEqual(Option.some("people.csv"))
+      expect(parts[0].file.bytes).toBe(10)
+      expect(await readFile(join(root, "blobs", parts[0].file.id))).toEqual(latin1)
+    }
   })
-})
 
-describe("mentions", () => {
-  it.runIf(process.platform !== "win32")("include a text file's lines and only name a pipe or a large file", async () => {
+  it.runIf(process.platform !== "win32")("captures snapshots for text files, omits snapshots for pipes/large files, and deduplicates by resolved path + range", async () => {
     const root = await mkdtemp(join(tmpdir(), "magnitude-tools-"))
-    await writeFile(join(root, "notes.txt"), "one\ntwo\n")
+    await writeFile(join(root, "notes.txt"), "one\ntwo\nthree\nfour\n")
     Bun.spawnSync(["mkfifo", join(root, "events.pipe")])
     Bun.spawnSync(["truncate", "-s", "20M", join(root, "movie.mov")])
-    const mention = (path: string) => ({ occurrenceId: path, attachment: { type: "mention_file" as const, path }, placement: { _tag: "inline" as const, start: 0, end: 1 } })
-    const attachments = await Effect.runPromise(materializeMentions(join(root, ".session"), root, ["notes.txt", "events.pipe", "movie.mov"].map(mention)).pipe(Effect.provide(BunContext.layer)))
-    expect(attachments[0]).toMatchObject({ _tag: "mentioned_file", content: "1: one\n2: two" })
-    expect(attachments.slice(1).map((attachment) => attachment._tag)).toEqual(["mentioned_other", "mentioned_other"])
+    const mentions = [
+      { occurrenceId: "1", attachment: { type: "mention_file_range" as const, path: "notes.txt", startLine: 1, endLine: 2 }, placement: { _tag: "trailing" as const } },
+      { occurrenceId: "2", attachment: { type: "mention_file_range" as const, path: "notes.txt", startLine: 3, endLine: 4 }, placement: { _tag: "trailing" as const } },
+      { occurrenceId: "3", attachment: { type: "mention_file_range" as const, path: "notes.txt", startLine: 1, endLine: 2 }, placement: { _tag: "trailing" as const } },
+      { occurrenceId: "4", attachment: { type: "mention_file" as const, path: "events.pipe" }, placement: { _tag: "trailing" as const } },
+      { occurrenceId: "5", attachment: { type: "mention_file" as const, path: "movie.mov" }, placement: { _tag: "trailing" as const } },
+    ]
+    const { parts } = await Effect.runPromise(
+      materializeMessage({
+        sessionDirectory: join(root, ".session"),
+        homeDirectory: root,
+        text: "",
+        uploads: [],
+        mentions,
+      }).pipe(Effect.provide(BunContext.layer)),
+    )
+    expect(parts).toHaveLength(5)
+    // Different ranges of the same file BOTH get snapshots (dedup by path + range!)
+    expect(parts[0]?._tag === "file_mention" && Option.isSome(parts[0].snapshot)).toBe(true)
+    expect(parts[1]?._tag === "file_mention" && Option.isSome(parts[1].snapshot)).toBe(true)
+    // Duplicate (path + range) keeps inline reference with snapshot: None
+    expect(parts[2]?._tag === "file_mention" && Option.isNone(parts[2].snapshot)).toBe(true)
+    // Pipe and oversized file have snapshot: None
+    expect(parts[3]?._tag === "file_mention" && Option.isNone(parts[3].snapshot)).toBe(true)
+    expect(parts[4]?._tag === "file_mention" && Option.isNone(parts[4].snapshot)).toBe(true)
   })
 })

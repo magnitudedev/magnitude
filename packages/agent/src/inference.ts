@@ -2,14 +2,11 @@ import { Context, Data, Effect, Layer, Option, Stream } from "effect"
 import { IcnClient, type IcnClientService } from "@magnitudedev/icn"
 import * as Native from "@magnitudedev/icn-protocol/schemas"
 import { ServableModelsUnavailable } from "@magnitudedev/acn-protocol"
-import type { ResponseFailure } from "@magnitudedev/acn-protocol/schemas/model-call"
+import type { ModelFailure, ModelFailureType } from "@magnitudedev/acn-protocol/schemas/model-call"
 
-/** How a request to the inference service fails: the service's error, an unreachable service, or a request refused before sending. */
-type InferenceFailure = Extract<ResponseFailure, { readonly _tag: "inference" | "unreachable" | "rejected" }>
-
-/** A request to the inference service failed. */
+/** A request to the inference service failed with a normalized `ModelFailure`. */
 export class InferenceFailed extends Data.TaggedError("InferenceFailed")<{
-  readonly error: InferenceFailure
+  readonly error: ModelFailure
 }> {}
 
 export interface AgentInference {
@@ -18,12 +15,15 @@ export interface AgentInference {
 }
 export const AgentInference = Context.GenericTag<AgentInference>("@magnitudedev/agent/AgentInference")
 
-/** The service could not be reached, or its stream broke or was malformed. */
-const unreachable = (message: string) => new InferenceFailed({ error: { _tag: "unreachable", message } })
+const LOAD_CODES = /^(worker_|device_|model_load|invalid_model|unsupported_model|model_not_found)/
 
 /** The request, as built from the response's settings, is not one the inference API accepts. */
 export const requestRejected = new InferenceFailed({
-  error: { _tag: "rejected", message: "These settings could not be used for this model." },
+  error: {
+    type: "invalid_request",
+    message: "These settings could not be used for this model.",
+    retryable: false,
+  },
 })
 
 type ChatCompletion = ReturnType<IcnClientService["chat"]["createChatCompletion"]>
@@ -32,29 +32,68 @@ type ClientError =
   | Effect.Effect.Error<ChatCompletion>
   | Stream.Stream.Error<Effect.Effect.Success<ChatCompletion>["events"]>
 
+const classifyRemoteError = (code: string, type: string, message: string): { readonly failureType: ModelFailureType; readonly retryable: boolean } => {
+  if (code === "context_length_exceeded") {
+    return { failureType: "context_exceeded", retryable: false }
+  }
+  if (LOAD_CODES.test(code) || message.includes("during load")) {
+    return { failureType: "model_unavailable", retryable: type === "server_error" }
+  }
+  if (code === "rate_limit_exceeded" || type === "rate_limit_error") {
+    return { failureType: "rate_limit", retryable: true }
+  }
+  if (type === "authentication_error" || code === "invalid_api_key" || code === "unauthorized") {
+    return { failureType: "auth", retryable: false }
+  }
+  if (type === "invalid_request_error") {
+    return { failureType: "invalid_request", retryable: false }
+  }
+  if (type === "server_error") {
+    return { failureType: "server", retryable: true }
+  }
+  return { failureType: "unknown", retryable: false }
+}
+
 /**
- * The client's error as the failure it is: the one place the chat-completions error object is read.
- * The service gives every failure another attempt could pass, such as memory still held by other work
- * or a worker that ended, the `server_error` type, whether it answers with a status or mid-stream.
+ * Normalizes every engine/provider/transport/protocol error once at the inference boundary
+ * into `ModelFailure { type, message, retryable }`.
  */
 export const inferenceFailed = (error: ClientError): InferenceFailed => {
   switch (error._tag) {
     case "GeneratedClientRemoteError": {
-      const { code, message, param, type } = error.body.error
+      const { code, message, type } = error.body.error
+      const { failureType, retryable } = classifyRemoteError(code, type, message)
       return new InferenceFailed({
-        error: { _tag: "inference", code, message, param: Option.flatMap(param, Option.fromNullable), retryable: type === "server_error" },
+        error: { type: failureType, message, retryable },
       })
     }
     case "GeneratedClientTransportError":
-      return unreachable(
-        error.cause instanceof Error && error.cause.message.length > 0
-          ? `The inference service could not be reached: ${error.cause.message}`
-          : "The inference service could not be reached."
-      )
+      return new InferenceFailed({
+        error: {
+          type: "transport",
+          message:
+            error.cause instanceof Error && error.cause.message.length > 0
+              ? `The inference service could not be reached: ${error.cause.message}`
+              : "The inference service could not be reached.",
+          retryable: true,
+        },
+      })
     case "GeneratedClientInvalidResponseError":
-      return unreachable(`The inference service sent a malformed response: ${error.message}`)
+      return new InferenceFailed({
+        error: {
+          type: "invalid_response",
+          message: `The inference service sent a malformed response: ${error.message}`,
+          retryable: true,
+        },
+      })
     case "GeneratedClientIncompleteStreamError":
-      return unreachable("The inference stream ended before it was complete.")
+      return new InferenceFailed({
+        error: {
+          type: "invalid_response",
+          message: "The inference stream ended before it was complete.",
+          retryable: true,
+        },
+      })
     case "GeneratedClientInputError":
       return requestRejected
   }

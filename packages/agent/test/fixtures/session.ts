@@ -1,7 +1,7 @@
 import { BunContext } from "@effect/platform-bun"
 import { Effect, Layer, Option, Ref, Schedule, Schema, Stream } from "effect"
 import * as Native from "@magnitudedev/icn-protocol/schemas"
-import type { OfferedSkill } from "@magnitudedev/acn-protocol"
+import type { OfferedSkill } from "../../src/services"
 import { MessageId, SessionId } from "@magnitudedev/acn-protocol/schemas/identifier"
 import { ServingModelId } from "@magnitudedev/acn-protocol/schemas/serving-usage"
 import { GlobalStorage, makeGlobalStorage, SessionStoreLive } from "@magnitudedev/storage"
@@ -91,7 +91,7 @@ export const converse = async (conversation: Conversation): Promise<ReadonlyArra
     for (const [index, turn] of turns.entries()) {
       yield* (conversation.before ?? (() => Effect.void))(index)
       yield* sessions.send({
-        sessionId, messageId: MessageId.make(`m${index}`), text: turn.text, uploads: [], savedAttachments: [], mentions: (turn.mentions ?? []) as never,
+        sessionId, messageId: MessageId.make(`m${index}`), text: turn.text, uploads: [], savedBlobs: [], mentions: (turn.mentions ?? []) as never,
         model, reasoningEffort: Option.none(), settings,
       })
       yield* Ref.get(requests).pipe(

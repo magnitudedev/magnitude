@@ -1,9 +1,14 @@
+import { Effect, Option } from "effect"
+import type { ContentBlock } from "@magnitudedev/acn-protocol/schemas/agent-event"
+import { writeBlobAtomically } from "../blobs"
 import { OUTPUT_LINE_LIMIT } from "../policy"
 
-// Cutting a result once, when it is recorded, by the tool that knows its output (cowork 6b). Shell
-// keeps the tail, because errors come last; files and listings keep the head.
+// Centralized tool-output bounding over `ContentBlock[]` (for all tools: built-ins, errors,
+// interruptions, and future MCP tools). Spills oversized text blocks to `blobs/`, leaves `file`
+// blocks untouched in place, and preserves zero-budget text blocks in position.
 
 const encoder = new TextEncoder()
+const decoder = new TextDecoder()
 
 export interface Cut {
   readonly text: string
@@ -20,7 +25,8 @@ const partOfLine = (line: string, limitBytes: number, keep: "head" | "tail") => 
   const marker = "[line cut]"
   const bytes = encoder.encode(line)
   const room = Math.max(0, limitBytes - marker.length - 4)
-  const kept = new TextDecoder().decode(keep === "head" ? bytes.subarray(0, room) : bytes.subarray(bytes.length - room)).replace(/^�+|�+$/g, "")
+  if (room === 0) return ""
+  const kept = decoder.decode(keep === "head" ? bytes.subarray(0, room) : bytes.subarray(bytes.length - room)).replace(/^\uFFFD+|\uFFFD+$/g, "")
   return keep === "head" ? `${kept}... ${marker}` : `${marker} ...${kept}`
 }
 
@@ -40,8 +46,11 @@ export const cutText = (text: string, limitBytes: number, keep: "head" | "tail")
       // A line too long for the room left (minified JSON, a one-line log) is shown in part rather than not at all.
       const room = limitBytes - bytes
       if (shown.length < OUTPUT_LINE_LIMIT && (shown.length === 0 || room > 1024)) {
-        shown.push(partOfLine(line, room, keep))
-        partial = true
+        const piece = partOfLine(line, room, keep)
+        if (piece.length > 0) {
+          shown.push(piece)
+          partial = true
+        }
       }
       break
     }
@@ -56,17 +65,75 @@ export const cutText = (text: string, limitBytes: number, keep: "head" | "tail")
 export const cutLine = (line: string, max = 2000) =>
   line.length <= max ? line : `${line.slice(0, max)}... [line cut at ${max} characters]`
 
-const decoder = new TextDecoder()
+export interface BoundOptions {
+  readonly sessionDirectory: string
+  readonly limitBytes: number
+  readonly keep?: "head" | "tail"
+}
 
 /**
- * The backstop over every result, whatever tool made it: the head within `limitBytes`, cut at a line where
- * one is near, so no result exceeds the limit by mistake.
+ * Single centralized output-bounding pass over `ContentBlock[]` for every tool call outcome.
+ * - `file` blocks are left untouched in place (never consume text byte budget).
+ * - `text` blocks that exceed remaining byte or line budget are cut inline and their full text is
+ *   spilled atomically to `sessions/<sessionId>/blobs/<id>` (unless `block.saved` already exists).
+ * - If a non-empty `text` block receives zero remaining budget, it is preserved in exact position as
+ *   `{ _tag: "text", text: "", saved?, truncated: Some(true) }`.
  */
-export const capResult = (text: string, limitBytes: number): string => {
-  const bytes = encoder.encode(text)
-  if (bytes.length <= limitBytes) return text
-  const kept = decoder.decode(bytes.subarray(0, limitBytes)).replace(/�+$/, "")
-  const lastLine = kept.lastIndexOf("\n")
-  const head = lastLine >= kept.length / 2 ? kept.slice(0, lastLine) : kept
-  return `${head}\n[Output cut: showing the first ${Math.ceil(encoder.encode(head).length / 1024)} KB of ${Math.ceil(bytes.length / 1024)} KB]`
-}
+export const boundToolOutput = (
+  blocks: ReadonlyArray<ContentBlock>,
+  options: BoundOptions,
+) =>
+  Effect.gen(function* () {
+    let remaining = Math.max(0, options.limitBytes)
+    const keep = options.keep ?? "head"
+    const bounded: ContentBlock[] = []
+
+    for (const block of blocks) {
+      if (block._tag === "file") {
+        bounded.push(block)
+        continue
+      }
+
+      const rawBytes = encoder.encode(block.text)
+      const lineCount = block.text.length === 0 ? 0 : block.text.split("\n").length
+      if (rawBytes.length <= remaining && lineCount <= OUTPUT_LINE_LIMIT) {
+        remaining = Math.max(0, remaining - rawBytes.length)
+        bounded.push(block)
+        continue
+      }
+
+      // Spill full text to blobs/ if the tool has not already saved a fuller copy (e.g. shell raw stream).
+      const saved = Option.isSome(block.saved)
+        ? block.saved
+        : yield* writeBlobAtomically(options.sessionDirectory, {
+            bytes: rawBytes,
+            mediaType: "text/plain",
+          }).pipe(Effect.option)
+
+      if (remaining <= 0) {
+        bounded.push({
+          _tag: "text",
+          text: "",
+          saved,
+          truncated: Option.some(true),
+        })
+        continue
+      }
+
+      const cut = cutText(block.text, remaining, keep)
+      const cutBytes = encoder.encode(cut.text).length
+      // Ensure we never exceed remaining even when a single line had to be hard-cut.
+      const finalText = cutBytes <= remaining
+        ? cut.text
+        : decoder.decode(encoder.encode(cut.text).subarray(0, remaining)).replace(/\uFFFD+$/, "")
+      remaining = Math.max(0, remaining - encoder.encode(finalText).length)
+      bounded.push({
+        _tag: "text",
+        text: finalText,
+        saved,
+        truncated: Option.some(true),
+      })
+    }
+
+    return bounded as ReadonlyArray<ContentBlock>
+  })

@@ -1,10 +1,9 @@
 import { DateTime, Effect, Either, HashMap, HashSet, Option } from "effect"
 import type { ProjectionReader, ProjectionReadError, Transaction } from "@magnitudedev/event-engine"
-import type { AgentEvent, Attachment, AgentModelCapabilities, OfferedSkill, SessionContext, TurnSettings } from "@magnitudedev/acn-protocol/schemas/agent-event"
-import { generateTurnId, type MessageId, type StopId } from "@magnitudedev/acn-protocol/schemas/identifier"
-import type { ServingModelId } from "@magnitudedev/acn-protocol/schemas/serving-usage"
+import type { AgentEvent, UserPart } from "@magnitudedev/acn-protocol/schemas/agent-event"
+import { generateTurnId, type MessageId, type TurnId } from "@magnitudedev/acn-protocol/schemas/identifier"
 import type { WithdrawnMessage } from "@magnitudedev/acn-protocol/schemas/session"
-import { exists, Session, skillsChange, type SessionState } from "./projections/session"
+import { currentTitle, exists, Session, type SessionState } from "./projections/session"
 import { Seen, type SeenState } from "./projections/seen"
 import { Step, unendedCalls } from "./projections/step"
 import { runningTurn, Turn, type TurnState } from "./projections/turn"
@@ -36,53 +35,39 @@ export type Rejection = "no_such_message" | "not_pending" | "title_changed"
 
 export interface SendInput {
   readonly messageId: MessageId
-  readonly text: string
-  readonly attachments: ReadonlyArray<Attachment>
-  readonly model: ServingModelId
-  readonly capabilities: AgentModelCapabilities
-  readonly reasoningEffort: Option.Option<string>
-  readonly settings: TurnSettings
-  readonly context: SessionContext
-  readonly skills: ReadonlyArray<OfferedSkill>
+  readonly parts: ReadonlyArray<UserPart>
 }
 
 /** Whether this message was already sent: a replay finds its own effect. */
 export const sent = (current: States, messageId: MessageId) => HashSet.has(current.seen.messages, messageId)
 
 /**
- * Sends a message. A session that does not exist starts with it. An idle session starts a turn with
- * it, switching to the given model first if it differs; a running turn takes it as pending, delivered
- * at its next step, and the model applies to the next turn. A turn it starts first records the skills on offer if they changed.
+ * Sends a message. A session that does not exist starts with `session_started`.
+ * An idle session starts a new turn; a running turn takes the message as pending.
  */
 export const send = (input: SendInput): Command<never> => (read) => Effect.gen(function* () {
   const current = yield* states(read)
   if (sent(current, input.messageId)) return accept([])
   const time = yield* DateTime.now
-  const message: AgentEvent = { _tag: "message_sent", time, messageId: input.messageId, text: input.text, attachments: input.attachments }
+  const message: AgentEvent = { _tag: "message_sent", time, messageId: input.messageId, parts: input.parts }
   const turnStarted = Effect.map(generateTurnId, (turnId): AgentEvent => ({
     _tag: "turn_started",
     time,
     turnId,
-    messageId: input.messageId,
-    reasoningEffort: input.reasoningEffort,
-    settings: input.settings,
   }))
-  const selected: AgentEvent = { _tag: "model_selected", time, model: input.model, capabilities: input.capabilities, cause: "user" }
   if (!exists(current.session)) {
-    return accept([{ _tag: "session_started", time, context: input.context }, selected, message, ...skillsChange(current.session, input.skills, time), yield* turnStarted])
+    return accept([{ _tag: "session_started", time }, message, yield* turnStarted])
   }
   if (Option.isSome(runningTurn(current.turn))) return accept([message])
-  const switching = !Option.contains(current.session.model, input.model)
-  return accept([...(switching ? [selected] : []), message, ...skillsChange(current.session, input.skills, time), yield* turnStarted])
+  return accept([message, yield* turnStarted])
 })
 
 const pendingMessage = (current: States, messageId: MessageId): Option.Option<WithdrawnMessage> =>
   Option.map(Option.fromNullable(current.seen.pending.find((message) => message.messageId === messageId)), (message) => ({
-    text: message.text,
-    attachments: message.attachments,
+    parts: message.parts,
   }))
 
-/** Takes a pending message back, returning its text and attachments to the composer. Withdrawing it again returns them again. */
+/** Takes a pending message back, returning its `parts` to the composer. Withdrawing it again returns them again. */
 export const withdraw = (messageId: MessageId): Command<Rejection, WithdrawnMessage> => (read) => Effect.gen(function* () {
   const current = yield* states(read)
   if (!sent(current, messageId)) return reject<Rejection>("no_such_message")
@@ -91,97 +76,119 @@ export const withdraw = (messageId: MessageId): Command<Rejection, WithdrawnMess
   return yield* Option.match(pendingMessage(current, messageId), {
     onNone: () => Effect.succeed(reject<Rejection>("not_pending")),
     onSome: (message) => Effect.map(DateTime.now, (time) =>
-      accept<WithdrawnMessage>([{ _tag: "messages_withdrawn", time, messageIds: [messageId], by: "user" }], message)),
+      accept<WithdrawnMessage>([{ _tag: "message_withdrawn", time, messageId }], message)),
   })
 })
 
 /**
- * Stops the running turn and withdraws every pending message, returned to the composer. The turn's
- * lane is interrupted in the same step; its handler records how the step and its calls ended.
- * Stopping an idle session does nothing, and a repeated Stop returns what it returned the first time.
+ * Stops the running turn identified by `turnId` and withdraws every pending message, returning them to the composer.
+ * Idempotent by `turnId`: retried calls return the exact withdrawn set frozen at the stop transaction,
+ * and late requests for an older `turnId` cannot affect a newer turn.
  */
-export const stop = (stopId: StopId): Command<never, ReadonlyArray<WithdrawnMessage>> => (read) => Effect.gen(function* () {
+export const stop = (turnId: TurnId): Command<never, ReadonlyArray<WithdrawnMessage>> => (read) => Effect.gen(function* () {
   const current = yield* states(read)
-  const again = HashMap.get(current.seen.stops, stopId)
+  const again = HashMap.get(current.seen.stops, turnId)
   if (Option.isSome(again)) return accept([], again.value)
   const turn = runningTurn(current.turn)
-  if (Option.isNone(turn)) return accept<ReadonlyArray<WithdrawnMessage>>([], [])
+  if (Option.isNone(turn) || turn.value.turnId !== turnId) return accept<ReadonlyArray<WithdrawnMessage>>([], [])
   const time = yield* DateTime.now
   const pending = current.seen.pending
   return {
     events: [
-      { _tag: "turn_stopped", time, turnId: turn.value.turnId, by: "user", stopId: Option.some(stopId) },
-      ...(pending.length > 0
-        ? [{ _tag: "messages_withdrawn", time, messageIds: pending.map((message) => message.messageId), by: "stop" } as AgentEvent]
-        : []),
+      { _tag: "turn_ended", time, turnId, outcome: { _tag: "interrupted", by: "user" } },
     ],
     interrupts: [TurnWorker],
-    result: Either.right(pending.map((message) => ({ text: message.text, attachments: message.attachments }))),
+    result: Either.right(pending.map((message) => ({ parts: message.parts }))),
   }
 })
 
-/** Ends the running step at once so the next step delivers this pending message. Sending it now again does nothing. */
-export const sendNow = (messageId: MessageId): Command<Rejection> => (read) => Effect.gen(function* () {
+/**
+ * Steers the running turn so the next step delivers `messageId` immediately:
+ * - When a step or compaction is open: commits zero events and interrupts `TurnWorker` while `Turn` stays `running`.
+ * - When no step or compaction is open (e.g. `TurnWorker` sleeping in retry backoff): returns `"wake_backoff"`
+ *   so the service cancels the backoff sleep cleanly without interrupting a step or emitting a bogus `step_ended`.
+ */
+export const sendNow = (messageId: MessageId): Command<Rejection, "noop" | "interrupted" | "wake_backoff"> => (read) => Effect.gen(function* () {
   const current = yield* states(read)
   if (!sent(current, messageId)) return reject<Rejection>("no_such_message")
-  if (HashSet.has(current.seen.steered, messageId)) return accept([])
-  if (Option.isNone(pendingMessage(current, messageId))) return accept([])
+  if (Option.isNone(pendingMessage(current, messageId))) return accept([], "noop")
   const turn = runningTurn(current.turn)
-  if (Option.isNone(turn) || turn.value.steered) return accept([])
-  const time = yield* DateTime.now
-  const steered: AgentEvent = { _tag: "steered", time, messageId }
-  return Option.isSome(turn.value.step)
-    ? { events: [steered], interrupts: [TurnWorker], result: Either.void }
-    : accept([steered])
+  if (Option.isNone(turn)) return accept([], "noop")
+  if (Option.isNone(turn.value.step) && Option.isNone(current.window.summarizing)) {
+    return accept([], "wake_backoff")
+  }
+  return { events: [], interrupts: [TurnWorker], result: Either.right("interrupted") }
 })
 
-/** Switches the session's model while it is idle; a running turn keeps its model, and the next send carries the new one. */
-export const selectModel = (model: ServingModelId, capabilities: AgentModelCapabilities): Command<never> => (read) => Effect.gen(function* () {
-  const current = yield* states(read)
-  if (Option.isSome(runningTurn(current.turn)) || Option.contains(current.session.model, model)) return accept([])
-  const time = yield* DateTime.now
-  return accept([{ _tag: "model_selected", time, model, capabilities, cause: "user" }])
-})
-
-/** Renames from the title the client saw: renaming to the current title does nothing, and from a stale one is refused. */
-export const rename = (input: { readonly from: string; readonly title: string; readonly current: string }): Command<Rejection> => () => Effect.gen(function* () {
-  if (input.current === input.title) return accept([])
-  if (input.current !== input.from) return reject<Rejection>("title_changed")
+/** Renames from the title the client saw, reading authoritative current title inside the transaction lock. */
+export const rename = (input: { readonly from: string; readonly title: string }): Command<Rejection> => (read) => Effect.gen(function* () {
+  const session = yield* read.get(Session)
+  const current = currentTitle(session)
+  if (current === input.title) return accept([])
+  if (current !== input.from) return reject<Rejection>("title_changed")
   const time = yield* DateTime.now
   return accept([{ _tag: "session_renamed", time, title: input.title }])
 })
 
 /**
- * Recovery on open: a turn found running belonged to a runtime that is gone. A summary in progress,
- * every recorded call without an end, and the step are ended as closed by shutdown, then the turn is
- * stopped. A clean quit and a crash end the same way, and the agent does not resume on its own.
+ * Recovery on open: closes EVERY open `compaction_started`, `tool_call_started`, `step_started`,
+ * and `turn_started` regardless of `Turn` state (covering crashes after `StopTurn` committed
+ * `turn_ended` before open children settled). Never auto-replays started tool calls and never
+ * withdraws pending messages on shutdown.
  */
 export const recover = ({ read, emit }: { readonly read: ProjectionReader; readonly emit: (event: AgentEvent) => Effect.Effect<void, any> }) =>
   Effect.gen(function* () {
-    const current = yield* states(read)
-    const turn = runningTurn(current.turn)
-    if (Option.isNone(turn)) return false
+    const [turnState, stepState, windowState] = yield* Effect.all([
+      read.get(Turn),
+      read.get(Step),
+      read.get(Window),
+    ])
+    const openCompaction = windowState.summarizing
+    const openStep = stepState.step
+    const openTurn = runningTurn(turnState)
+    if (Option.isNone(openCompaction) && Option.isNone(openStep) && Option.isNone(openTurn)) return false
+
     const time = yield* DateTime.now
-    if (Option.isSome(current.window.summarizing)) {
-      yield* emit({ _tag: "compaction_ended", time, compactionId: current.window.summarizing.value, outcome: { _tag: "interrupted" } })
+    if (Option.isSome(openCompaction)) {
+      yield* emit({
+        _tag: "compaction_ended",
+        time,
+        compactionId: openCompaction.value,
+        outcome: { _tag: "interrupted" },
+        usage: Option.none(),
+        timings: Option.none(),
+      })
     }
-    if (Option.isSome(turn.value.step)) {
-      const stepId = turn.value.step.value
-      for (const call of unendedCalls(yield* read.get(Step))) {
+    if (Option.isSome(openStep)) {
+      const stepId = openStep.value.stepId
+      for (const call of unendedCalls(stepState)) {
         yield* emit({
           _tag: "tool_call_ended",
           time,
           callId: call.callId,
           outcome: {
             _tag: "interrupted",
-            modelText: call.started ? "[Stopped: Magnitude closed before it finished.]" : "[Not run: Magnitude closed before it started.]",
-            by: "shutdown",
-            started: call.started,
+            content: Option.none(),
+            details: Option.none(),
           },
         })
       }
-      yield* emit({ _tag: "step_ended", time, stepId, outcome: { _tag: "interrupted", by: "shutdown" }, usage: Option.none(), timings: Option.none() })
+      yield* emit({
+        _tag: "step_ended",
+        time,
+        stepId,
+        outcome: { _tag: "interrupted" },
+        usage: Option.none(),
+        timings: Option.none(),
+      })
     }
-    yield* emit({ _tag: "turn_stopped", time, turnId: turn.value.turnId, by: "shutdown", stopId: Option.none() })
+    if (Option.isSome(openTurn)) {
+      yield* emit({
+        _tag: "turn_ended",
+        time,
+        turnId: openTurn.value.turnId,
+        outcome: { _tag: "interrupted", by: "shutdown" },
+      })
+    }
     return true
   })

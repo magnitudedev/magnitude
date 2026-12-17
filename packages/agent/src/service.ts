@@ -1,18 +1,35 @@
-import { homedir, release } from "node:os"
-import { capabilitiesOf as servedCapabilities } from "./capabilities"
+import { homedir } from "node:os"
 import type { CommandExecutor } from "@effect/platform/CommandExecutor"
 import { FileSystem } from "@effect/platform/FileSystem"
 import { Path } from "@effect/platform/Path"
-import { Cause, Context, Data, DateTime, Effect, Either, HashMap, Layer, Option, Stream, SubscriptionRef } from "effect"
+import {
+  Cause,
+  Clock,
+  Context,
+  Data,
+  DateTime,
+  Deferred,
+  Duration,
+  Effect,
+  Either,
+  Fiber,
+  HashMap,
+  Layer,
+  Option,
+  Queue,
+  Ref,
+  Stream,
+  SubscriptionRef,
+} from "effect"
 import type { Closure, EngineClosed, EventSettlementError } from "@magnitudedev/event-engine"
 import { ServableModelsUnavailable } from "@magnitudedev/acn-protocol"
 import type { RawMentionOccurrence, RawMessageUpload } from "@magnitudedev/acn-protocol/schemas/attachments"
-import { canonicalExtensionForImageMediaType } from "@magnitudedev/acn-protocol/schemas/attachments"
-import type { Attachment, AgentModelCapabilities, SessionContext, TurnSettings } from "@magnitudedev/acn-protocol/schemas/agent-event"
-import type { AttachmentId, MessageId, SessionId, StopId, ToolCallId } from "@magnitudedev/acn-protocol/schemas/identifier"
+import type { GenerationParams } from "@magnitudedev/acn-protocol/schemas/agent-event"
+import type { BlobId, MessageId, SessionId, TurnId } from "@magnitudedev/acn-protocol/schemas/identifier"
+import type { RequestedTurnSettings } from "@magnitudedev/acn-protocol/boundary/session"
 import type { ServingModelId } from "@magnitudedev/acn-protocol/schemas/serving-usage"
 import {
-  type AttachmentBytes,
+  type BlobBytes,
   InvalidSessionRequest,
   type InvalidSessionReason,
   SessionNotFound,
@@ -24,21 +41,23 @@ import {
 import { SessionView, type SessionPage, type SessionSummary } from "@magnitudedev/acn-protocol/schemas/transcript"
 import { committedSessionRecord, isSessionStoreError, SessionStore, type SessionRecord, type SessionStoreError } from "@magnitudedev/storage"
 import { compilePatchMap, patchStream } from "@magnitudedev/utils/patch"
-import { AttachmentRejected, materializeMentions, materializeUploads } from "./attachments"
+import { AttachmentRejected, materializeMessage } from "./attachments"
+import { blobFilePath, cleanOrphanBlobTemps, removeBlobs } from "./blobs"
+import { capabilitiesOf as servedCapabilities, observedCapabilities } from "./capabilities"
 import * as Commands from "./commands"
 import { AgentEngine, settled } from "./engine"
 import { AgentInference } from "./inference"
 import { makeInstances } from "./instances"
-
+import { tokensOfChars } from "./policy"
 import { SYSTEM_PROMPT } from "./prompt"
 import { Live } from "./projections/live"
 import { Seen } from "./projections/seen"
-import { Session, type SessionState } from "./projections/session"
+import { exists, Session } from "./projections/session"
 import { Step } from "./projections/step"
 import { runningTurn, Turn, type TurnState } from "./projections/turn"
 import { Transcript } from "./projections/transcript"
-import { estimatedPromptTokens, Window, type WindowState } from "./projections/window"
-import { AgentSkills, CurrentSession, InferenceObserver } from "./services"
+import { estimatedPromptTokens, Window } from "./projections/window"
+import { AgentSkills, type BackoffWake, CurrentSession, InferenceObserver, type StepConfig } from "./services"
 import { machineShell, renderToolDefinitions } from "./tools"
 import { TurnWorker } from "./worker"
 
@@ -47,11 +66,11 @@ export interface SendRequest {
   readonly messageId: MessageId
   readonly text: string
   readonly uploads: ReadonlyArray<RawMessageUpload>
-  readonly savedAttachments: ReadonlyArray<AttachmentId>
+  readonly savedBlobs: ReadonlyArray<BlobId>
   readonly mentions: ReadonlyArray<RawMentionOccurrence>
   readonly model: ServingModelId
   readonly reasoningEffort: Option.Option<string>
-  readonly settings: TurnSettings
+  readonly settings: RequestedTurnSettings
 }
 
 type Failures = SessionNotFound | InvalidSessionRequest | SessionStorageFailed
@@ -61,13 +80,12 @@ export interface Sessions {
   readonly send: (request: SendRequest) => Effect.Effect<void, InvalidSessionRequest | ServableModelsUnavailable | SessionStorageFailed>
   readonly sendNow: (sessionId: SessionId, messageId: MessageId) => Effect.Effect<void, Failures>
   readonly withdraw: (sessionId: SessionId, messageId: MessageId) => Effect.Effect<WithdrawnMessage, Failures>
-  readonly stop: (sessionId: SessionId, stopId: StopId) => Effect.Effect<ReadonlyArray<WithdrawnMessage>, Failures>
-  readonly selectModel: (sessionId: SessionId, model: ServingModelId) => Effect.Effect<void, Failures | ServableModelsUnavailable>
+  readonly stop: (sessionId: SessionId, turnId: TurnId) => Effect.Effect<ReadonlyArray<WithdrawnMessage>, Failures>
   readonly rename: (sessionId: SessionId, from: string, title: string) => Effect.Effect<void, Failures>
   readonly remove: (sessionId: SessionId) => Effect.Effect<void, SessionStorageFailed>
   readonly watch: (sessionId: SessionId) => Stream.Stream<SessionWatchEvent, SessionNotFound | SessionStorageFailed>
-  readonly readToolOutput: (sessionId: SessionId, callId: ToolCallId, offset: number, limit: number) => Effect.Effect<ToolOutputPage, Failures>
-  readonly readAttachment: (sessionId: SessionId, attachmentId: AttachmentId) => Effect.Effect<AttachmentBytes, Failures>
+  readonly readToolOutput: (sessionId: SessionId, blobId: BlobId, offset: number, limit: number) => Effect.Effect<ToolOutputPage, Failures>
+  readonly readBlob: (sessionId: SessionId, blobId: BlobId) => Effect.Effect<BlobBytes, Failures>
 }
 export const Sessions = Context.GenericTag<Sessions>("@magnitudedev/agent/Sessions")
 
@@ -111,6 +129,14 @@ const AgentFacade = AgentEngine.Facade.define({
   }),
   queries: ({ read }) => ({
     states: () => settled(Commands.states(read)),
+    running: () => settled(Effect.map(read.get(Turn), (turn) => Option.isSome(runningTurn(turn)))),
+    durable: () => settled(Effect.all({
+      session: read.get(Session),
+      turn: read.get(Turn),
+      window: read.get(Window),
+      transcript: read.get(Transcript),
+    })),
+    live: () => settled(read.get(Live)),
     view: () => settled(Effect.all({
       session: read.get(Session),
       turn: read.get(Turn),
@@ -125,6 +151,27 @@ type Parts = Effect.Effect.Success<ReturnType<ReturnType<typeof AgentFacade.make
 
 const ms = (time: DateTime.Utc) => DateTime.toEpochMillis(time)
 
+const defaultPrefixTokens = (() => {
+  const shell = machineShell()
+  return tokensOfChars(SYSTEM_PROMPT.length + renderToolDefinitions(shell).length + 180)
+})()
+
+const toGenerationParams = (
+  reasoningEffort: Option.Option<string>,
+  settings: RequestedTurnSettings,
+): GenerationParams => ({
+  reasoningEffort,
+  temperature: settings.temperature,
+  maxOutputTokens: settings.maxOutputTokens,
+  topP: settings.topP,
+  topK: settings.topK,
+  minP: settings.minP,
+  repetitionPenalty: settings.repetitionPenalty,
+  presencePenalty: settings.presencePenalty,
+  frequencyPenalty: settings.frequencyPenalty,
+  seed: settings.seed,
+  stop: settings.stop.length > 0 ? Option.some(settings.stop) : Option.none(),
+})
 
 const summaryOf = (record: SessionRecord, turn: TurnState): SessionSummary => ({
   id: record.id,
@@ -134,12 +181,13 @@ const summaryOf = (record: SessionRecord, turn: TurnState): SessionSummary => ({
   running: Option.isSome(runningTurn(turn)),
 })
 
-const viewOf = (record: SessionRecord, parts: Parts): SessionView => ({
+const viewOf = (record: SessionRecord, parts: Parts, contextLimit: Option.Option<number>): SessionView => ({
   session: summaryOf(record, parts.turn),
+  activeTurnId: Option.map(runningTurn(parts.turn), (turn) => turn.turnId),
   model: parts.session.model,
   context: {
-    used: estimatedPromptTokens(parts.window),
-    limit: Option.flatMap(parts.session.capabilities, (capabilities) => capabilities.contextLength),
+    used: estimatedPromptTokens(parts.window, defaultPrefixTokens),
+    limit: contextLimit,
   },
   transcript: parts.transcript,
   live: parts.live,
@@ -147,8 +195,78 @@ const viewOf = (record: SessionRecord, parts: Parts): SessionView => ({
 
 const viewPatches = compilePatchMap(SessionView)
 
+/**
+ * Display-rate throttle (~50ms / 20Hz) for WatchSession triggers:
+ * - `"immediate"` (durable event / record / context-limit change) emits right away, cancelling any pending trailing timer.
+ * - `"throttled"` (live ActivityAmbient delta) emits at most once per `intervalMs` with a guaranteed trailing flush.
+ */
+const WATCH_THROTTLE_MS = 50
+
+const rateLimitTriggers = (
+  source: Stream.Stream<"immediate" | "throttled", never, never>,
+  intervalMs: number,
+): Stream.Stream<void, never, never> =>
+  Stream.unwrapScoped(Effect.gen(function* () {
+    const out = yield* Queue.unbounded<Option.Option<void>>()
+    let lastEmit = 0
+    let pendingTimer: Option.Option<Fiber.RuntimeFiber<void, never>> = Option.none()
+
+    const emitNow = Effect.gen(function* () {
+      if (Option.isSome(pendingTimer)) {
+        yield* Fiber.interruptFork(pendingTimer.value)
+        pendingTimer = Option.none()
+      }
+      lastEmit = yield* Clock.currentTimeMillis
+      yield* Queue.offer(out, Option.some(undefined))
+    })
+
+    const scheduleTrailing = Effect.gen(function* () {
+      if (Option.isSome(pendingTimer)) return
+      const now = yield* Clock.currentTimeMillis
+      const wait = Math.max(0, intervalMs - (now - lastEmit))
+      if (wait === 0) {
+        yield* emitNow
+        return
+      }
+      const timer = yield* Effect.forkScoped(
+        Effect.sleep(Duration.millis(wait)).pipe(
+          Effect.andThen(Effect.gen(function* () {
+            pendingTimer = Option.none()
+            lastEmit = yield* Clock.currentTimeMillis
+            yield* Queue.offer(out, Option.some(undefined))
+          })),
+        ),
+      )
+      pendingTimer = Option.some(timer)
+    })
+
+    yield* Effect.forkScoped(
+      source.pipe(
+        Stream.runForEach((kind) => (kind === "immediate" ? emitNow : scheduleTrailing)),
+        Effect.ensuring(
+          Effect.gen(function* () {
+            if (Option.isSome(pendingTimer)) {
+              yield* Fiber.interruptFork(pendingTimer.value)
+              pendingTimer = Option.none()
+              yield* Queue.offer(out, Option.some(undefined))
+            }
+            yield* Queue.offer(out, Option.none())
+          }),
+        ),
+      ),
+    )
+
+    return Stream.fromQueue(out).pipe(
+      Stream.takeWhile(Option.isSome),
+      Stream.map(() => undefined),
+    )
+  }))
+
 interface Instance {
   readonly record: SubscriptionRef.SubscriptionRef<Option.Option<SessionRecord>>
+  readonly config: Ref.Ref<Option.Option<StepConfig>>
+  readonly contextLimit: SubscriptionRef.SubscriptionRef<Option.Option<number>>
+  readonly backoff: BackoffWake
   readonly closed: Effect.Effect<Closure<SessionStoreError>>
   readonly removed: Effect.Effect<void, SessionStorageFailed>
   readonly facade: ReturnType<typeof AgentFacade.make>
@@ -158,6 +276,47 @@ interface Instance {
 }
 
 class ModelRejected extends Data.TaggedError("ModelRejected")<{ readonly reason: InvalidSessionReason }> {}
+
+const makeBackoffWake = (): Effect.Effect<BackoffWake> =>
+  Effect.gen(function* () {
+    const state = yield* Ref.make<{ readonly pendingWake: boolean; readonly waiter: Option.Option<Deferred.Deferred<void>> }>({
+      pendingWake: false,
+      waiter: Option.none(),
+    })
+    return {
+      wake: Effect.gen(function* () {
+        const waiter = yield* Ref.modify(state, (current) =>
+          Option.match(current.waiter, {
+            onSome: (deferred) => [Option.some(deferred), { pendingWake: false, waiter: Option.none() }] as const,
+            onNone: () => [Option.none<Deferred.Deferred<void>>(), { pendingWake: true, waiter: Option.none() }] as const,
+          }),
+        )
+        if (Option.isSome(waiter)) yield* Deferred.succeed(waiter.value, undefined)
+      }),
+      wait: (delayMs) =>
+        Effect.gen(function* () {
+          const deferred = yield* Deferred.make<void>()
+          const alreadyWoken = yield* Ref.modify(state, (current) =>
+            current.pendingWake
+              ? [true, { pendingWake: false, waiter: Option.none() }] as const
+              : [false, { pendingWake: false, waiter: Option.some(deferred) }] as const,
+          )
+          if (alreadyWoken) return
+          yield* Effect.raceFirst(
+            Effect.sleep(Duration.millis(delayMs)),
+            Deferred.await(deferred),
+          ).pipe(
+            Effect.ensuring(
+              Ref.update(state, (current) =>
+                Option.exists(current.waiter, (w) => w === deferred)
+                  ? { ...current, waiter: Option.none() }
+                  : current,
+              ),
+            ),
+          )
+        }),
+    }
+  })
 
 export const SessionsLive = Layer.scoped(
   Sessions,
@@ -175,30 +334,67 @@ export const SessionsLive = Layer.scoped(
     const instances = yield* makeInstances({
       open: (sessionId: SessionId, removed: Effect.Effect<void, SessionStoreError>) => Effect.gen(function* () {
         const record = yield* SubscriptionRef.make(yield* store.record(sessionId))
+        const config = yield* Ref.make(Option.none<StepConfig>())
+        const ephemeralSkills = yield* Ref.make(Option.none<import("./services").EphemeralSkillsState>())
+        const stepReport = yield* Ref.make(Option.none<import("./services").StepReportRef>())
+        const contextLimit = yield* SubscriptionRef.make(Option.none<number>())
+        const backoff = yield* makeBackoffWake()
+        const directory = store.directory(sessionId)
         const log = store.session(sessionId)
+
         const runtime = yield* settled(AgentEngineDefinition.open({
           store: {
             read: log.read,
             commit: (events) => Effect.zipRight(log.commit(events), SubscriptionRef.update(record, (current) => committedSessionRecord(sessionId, current, events))),
           },
-          recover: (context) => Effect.tap(Commands.recover(context), (ended) => ended ? listChanged : Effect.void),
+          recover: (context) =>
+            Effect.tap(Commands.recover(context), (ended) =>
+              ended
+                ? Effect.zipRight(cleanOrphanBlobTemps(directory).pipe(Effect.provide(platform)), listChanged)
+                : Effect.void,
+            ),
         })).pipe(
-          Effect.provideService(CurrentSession, { id: sessionId, directory: store.directory(sessionId) }),
+          Effect.provideService(CurrentSession, {
+            id: sessionId,
+            directory,
+            config,
+            skills: ephemeralSkills,
+            stepReport,
+            contextLimit,
+            backoff,
+          }),
           Effect.provideService(AgentInference, inference),
           Effect.provideService(InferenceObserver, observer),
           Effect.provideService(AgentSkills, skills),
           Effect.provide(platform),
         )
+
         const facade = AgentFacade.make({ runtime })
-        // The list follows each turn starting or ending and each change to the record.
-        yield* Effect.forkScoped(facade.queries.view.changes().pipe(
-          Stream.map((parts) => Option.isSome(runningTurn(parts.turn))),
+
+        // Dedicated Turn-only running subscription for list updates (never reads all projections on token deltas).
+        yield* Effect.forkScoped(facade.queries.running.changes().pipe(
           Stream.changes,
           Stream.drop(1),
           Stream.runForEach(() => listChanged),
         ))
+
+        // Populate live contextLimit non-blockingly for reopened sessions with an existing model.
+        yield* Effect.forkScoped(Effect.gen(function* () {
+          const current = yield* facade.queries.states.get()
+          if (Option.isNone(current.session.model)) return
+          const caps = yield* observedCapabilities(current.session.model.value).pipe(
+            Effect.provideService(AgentInference, inference),
+          )
+          if (Option.isSome(caps)) {
+            yield* SubscriptionRef.set(contextLimit, caps.value.contextLength)
+          }
+        }).pipe(Effect.ignore))
+
         return {
           record,
+          config,
+          contextLimit,
+          backoff,
           closed: runtime.closed,
           removed: Effect.mapError(removed, storageFailed),
           facade,
@@ -237,11 +433,11 @@ export const SessionsLive = Layer.scoped(
       )
 
     const existing = (instance: Instance, sessionId: SessionId) => Effect.flatMap(instance.facade.queries.states.get(), (current) =>
-      Option.isSome(current.session.context) ? Effect.succeed(current) : Effect.fail(new SessionNotFound({ sessionId })))
+      exists(current.session) ? Effect.succeed(current) : Effect.fail(new SessionNotFound({ sessionId })))
 
     const rejected = (rejection: Commands.Rejection) => invalid(rejection)
 
-    /** The model's capabilities, from what inference serves. */
+    /** The model's live capabilities, from what inference serves now. */
     const capabilitiesOf = (model: ServingModelId, reasoningEffort: Option.Option<string>) => Effect.gen(function* () {
       const served = yield* inference.models
       const found = served.data.find((candidate) => candidate.id === model)
@@ -257,31 +453,6 @@ export const SessionsLive = Layer.scoped(
       return servedCapabilities(found)
     }).pipe(Effect.catchTag("ModelRejected", (error) => Effect.fail(invalid(error.reason))))
 
-    const sessionContext = Effect.sync((): SessionContext => {
-      const shell = machineShell()
-      return {
-        homeDirectory: homedir(),
-        os: `${process.platform === "darwin" ? "macOS" : process.platform === "win32" ? "Windows" : "Linux"} (${release()})`,
-        shell: shell.name,
-        date: new Date().toISOString().slice(0, 10),
-        systemPrompt: SYSTEM_PROMPT,
-        tools: renderToolDefinitions(shell),
-      }
-    })
-
-    const attachmentFile = (sessionId: SessionId, attachment: Attachment) => {
-      const folder = path.join(store.directory(sessionId), "attachments")
-      switch (attachment._tag) {
-        case "image":
-        case "mentioned_image":
-          return Option.some({ file: path.join(folder, `${attachment.image.id}.${canonicalExtensionForImageMediaType(attachment.image.mediaType)}`), mediaType: attachment.image.mediaType as string })
-        case "file":
-          return Option.some({ file: path.join(folder, attachment.id + path.extname(attachment.name)), mediaType: attachment.mediaType })
-        default:
-          return Option.none()
-      }
-    }
-
     const listed = (record: SessionRecord): Effect.Effect<SessionSummary> =>
       Effect.flatMap(instances.current(record.id), Option.match({
         onNone: () => Effect.succeed(summaryOf(record, { turn: { _tag: "idle" }, pending: [] })),
@@ -292,67 +463,105 @@ export const SessionsLive = Layer.scoped(
       list: (offset, limit) => Effect.mapError(store.page({ offset, limit: limit + 1 }), storageFailed).pipe(
         Effect.flatMap((records) => Effect.map(Effect.forEach(records.slice(0, limit), listed), (sessions): SessionPage => ({ sessions, hasMore: records.length > limit }))),
       ),
+
       send: (request) => withSession(request.sessionId, (instance) => Effect.gen(function* () {
         const current = yield* instance.facade.queries.states.get()
         if (Commands.sent(current, request.messageId)) return
         const capabilities = yield* capabilitiesOf(request.model, request.reasoningEffort)
         const directory = store.directory(request.sessionId)
-        const context = yield* Option.match(current.session.context, { onSome: Effect.succeed, onNone: () => sessionContext })
-        const uploaded = yield* materializeUploads(directory, request.uploads).pipe(Effect.provide(platform))
-        const saved = yield* Effect.forEach(request.savedAttachments, (id) => Option.match(HashMap.get(current.session.attachments, id), {
-          onNone: () => Effect.fail(new AttachmentRejected({ detail: "An attachment is no longer saved in this conversation." })),
-          onSome: Effect.succeed,
-        }))
-        const mentioned = yield* materializeMentions(directory, context.homeDirectory, request.mentions).pipe(Effect.provide(platform))
-        const wasNew = Option.isNone(current.session.context)
-        yield* decide(instance, request.sessionId, instance.facade.mutations.run(Commands.send({
-          messageId: request.messageId,
+        const reusedFiles = yield* Effect.forEach(request.savedBlobs, (id) =>
+          Option.match(HashMap.get(current.session.blobs, id), {
+            onNone: () => Effect.fail(new AttachmentRejected({ detail: "An attachment is no longer saved in this conversation." })),
+            onSome: Effect.succeed,
+          }),
+        )
+        const materialized = yield* materializeMessage({
+          sessionDirectory: directory,
+          homeDirectory: homedir(),
           text: request.text,
-          attachments: [...saved, ...uploaded, ...mentioned],
-          model: request.model,
-          capabilities,
-          reasoningEffort: request.reasoningEffort,
-          settings: request.settings,
-          context,
-          skills: yield* skills.offered,
-        }))).pipe(Effect.catchTag("SessionNotFound", () => Effect.fail(new SessionStorageFailed({ reason: "unavailable" }))))
+          uploads: request.uploads,
+          mentions: request.mentions,
+          reusedFiles,
+        }).pipe(Effect.provide(platform))
+
+        const params = toGenerationParams(request.reasoningEffort, request.settings)
+        yield* Ref.set(instance.config, Option.some({ model: request.model, params, capabilities }))
+        yield* SubscriptionRef.set(instance.contextLimit, capabilities.contextLength)
+
+        const wasNew = !exists(current.session)
+        // Roll back newly written blobs if committing the `message_sent` event fails!
+        yield* decide(
+          instance,
+          request.sessionId,
+          instance.facade.mutations.run(Commands.send({
+            messageId: request.messageId,
+            parts: materialized.parts,
+          })),
+        ).pipe(
+          Effect.onError(() => removeBlobs(directory, materialized.createdBlobIds).pipe(Effect.provide(platform))),
+          Effect.catchTag("SessionNotFound", () => Effect.fail(new SessionStorageFailed({ reason: "unavailable" }))),
+        )
         if (wasNew) yield* listChanged
       }).pipe(
-        Effect.catchTag("AttachmentRejected", (error) => Effect.fail(invalid("attachment_rejected", error.detail))),
+        Effect.catchTag("AttachmentRejected", (error) => Effect.fail(invalid("blob_rejected", error.detail))),
       )),
-      sendNow: (sessionId, messageId) => withSession(sessionId, (instance) => Effect.zipRight(existing(instance, sessionId),
-        decide(instance, sessionId, instance.facade.mutations.run(Commands.sendNow(messageId))).pipe(Effect.mapError((error) => typeof error === "string" ? rejected(error) : error)))),
-      withdraw: (sessionId, messageId) => withSession(sessionId, (instance) => Effect.zipRight(existing(instance, sessionId),
-        decide(instance, sessionId, instance.facade.mutations.run(Commands.withdraw(messageId))).pipe(Effect.mapError((error) => typeof error === "string" ? rejected(error) : error)))),
-      stop: (sessionId, stopId) => withSession(sessionId, (instance) => Effect.zipRight(existing(instance, sessionId),
-        decide(instance, sessionId, instance.facade.mutations.run(Commands.stop(stopId))))),
-      selectModel: (sessionId, model) => withSession(sessionId, (instance) => Effect.gen(function* () {
+
+      sendNow: (sessionId, messageId) => withSession(sessionId, (instance) => Effect.gen(function* () {
         yield* existing(instance, sessionId)
-        const capabilities = yield* capabilitiesOf(model, Option.none())
-        yield* decide(instance, sessionId, instance.facade.mutations.run(Commands.selectModel(model, capabilities)))
+        const outcome = yield* decide(instance, sessionId, instance.facade.mutations.run(Commands.sendNow(messageId))).pipe(
+          Effect.mapError((error) => typeof error === "string" ? rejected(error) : error),
+        )
+        if (outcome === "wake_backoff") yield* instance.backoff.wake
       })),
+
+      withdraw: (sessionId, messageId) => withSession(sessionId, (instance) => Effect.zipRight(
+        existing(instance, sessionId),
+        decide(instance, sessionId, instance.facade.mutations.run(Commands.withdraw(messageId))).pipe(
+          Effect.mapError((error) => typeof error === "string" ? rejected(error) : error),
+        ),
+      )),
+
+      stop: (sessionId, turnId) => withSession(sessionId, (instance) => Effect.zipRight(
+        existing(instance, sessionId),
+        decide(instance, sessionId, instance.facade.mutations.run(Commands.stop(turnId))),
+      )),
+
       rename: (sessionId, from, title) => withSession(sessionId, (instance) => Effect.gen(function* () {
         yield* existing(instance, sessionId)
-        const record = yield* SubscriptionRef.get(instance.record)
-        const current = Option.match(record, { onNone: () => "", onSome: (found) => found.title })
-        yield* decide(instance, sessionId, instance.facade.mutations.run(Commands.rename({ from, title, current }))).pipe(
+        yield* decide(instance, sessionId, instance.facade.mutations.run(Commands.rename({ from, title }))).pipe(
           Effect.mapError((error) => typeof error === "string" ? rejected(error) : error),
         )
         yield* listChanged
       })),
+
       remove: (sessionId) => instances.remove(sessionId).pipe(Effect.mapError(storageFailed), Effect.ensuring(listChanged)),
+
       watch: (sessionId) => Stream.unwrapScoped(Effect.gen(function* () {
         const instance = yield* Effect.mapError(instances.get(sessionId), storageFailed)
-        const triggers = Stream.merge(
-          Stream.map(instance.facade.queries.view.changes(), () => undefined),
-          Stream.map(instance.record.changes, () => undefined),
+        const immediate = Stream.merge(
+          Stream.map(instance.facade.queries.durable.changes(), () => "immediate" as const),
+          Stream.merge(
+            Stream.map(instance.record.changes, () => "immediate" as const),
+            Stream.map(instance.contextLimit.changes, () => "immediate" as const),
+          ),
           { haltStrategy: "left" },
         )
+        const throttled = Stream.map(instance.facade.queries.live.changes(), () => "throttled" as const)
+        const triggers = rateLimitTriggers(
+          Stream.merge(immediate, throttled, { haltStrategy: "left" }),
+          WATCH_THROTTLE_MS,
+        )
         const views = triggers.pipe(
-          Stream.mapEffect(() => Effect.all([SubscriptionRef.get(instance.record), instance.facade.queries.view.get()])),
-          Stream.mapEffect(([record, parts]) => Option.match(record, {
+          Stream.mapEffect(() =>
+            Effect.all([
+              SubscriptionRef.get(instance.record),
+              instance.facade.queries.view.get(),
+              SubscriptionRef.get(instance.contextLimit),
+            ]),
+          ),
+          Stream.mapEffect(([record, parts, limit]) => Option.match(record, {
             onNone: () => Effect.fail(new SessionNotFound({ sessionId })),
-            onSome: (found) => Effect.succeed(viewOf(found, parts)),
+            onSome: (found) => Effect.succeed(viewOf(found, parts, limit)),
           })),
         )
         const events = patchStream(views as Stream.Stream<never, SessionNotFound>, viewPatches as never).pipe(
@@ -376,28 +585,25 @@ export const SessionsLive = Layer.scoped(
         }))
         return Stream.concat(events, ending)
       })),
-      readToolOutput: (sessionId, callId, offset, limit) => withSession(sessionId, (instance) => Effect.gen(function* () {
+
+      readToolOutput: (sessionId, blobId, offset, limit) => withSession(sessionId, (instance) => Effect.gen(function* () {
         const current = yield* existing(instance, sessionId)
-        const entry = current.window.entries.find((candidate) => candidate._tag === "tool" && candidate.callId === callId)
-        if (entry === undefined || entry._tag !== "tool") return yield* Effect.fail(invalid("no_such_output"))
-        const saved = path.join(store.directory(sessionId), "outputs", `${callId}.txt`)
-        const text = yield* fs.readFileString(saved).pipe(Effect.orElseSucceed(() => entry.modelText))
+        const blob = HashMap.get(current.session.blobs, blobId)
+        if (Option.isNone(blob)) return yield* Effect.fail(invalid("no_such_output"))
+        const file = blobFilePath(path, store.directory(sessionId), blobId)
+        const text = yield* fs.readFileString(file).pipe(Effect.mapError(() => invalid("no_such_output", "The saved output file is missing.")))
         const lines = text.split("\n")
         return { text: lines.slice(offset, offset + limit).join("\n"), offset, totalLines: lines.length } satisfies ToolOutputPage
       })),
-      readAttachment: (sessionId, attachmentId) => withSession(sessionId, (instance) => Effect.gen(function* () {
+
+      readBlob: (sessionId, blobId) => withSession(sessionId, (instance) => Effect.gen(function* () {
         const current = yield* existing(instance, sessionId)
-        const attachment = HashMap.get(current.session.attachments, attachmentId)
-        if (Option.isNone(attachment)) return yield* Effect.fail(invalid("attachment_rejected", "No such attachment."))
-        if (attachment.value._tag === "text_file") {
-          return { mediaType: "text/plain", data: Buffer.from(attachment.value.content).toString("base64") } satisfies AttachmentBytes
-        }
-        const located = attachmentFile(sessionId, attachment.value)
-        if (Option.isNone(located)) return yield* Effect.fail(invalid("attachment_rejected", "This attachment has no saved file."))
-        const bytes = yield* fs.readFile(located.value.file).pipe(Effect.mapError(() => invalid("attachment_rejected", "The attachment's file is missing.")))
-        return { mediaType: located.value.mediaType, data: Buffer.from(bytes).toString("base64") } satisfies AttachmentBytes
+        const blob = HashMap.get(current.session.blobs, blobId)
+        if (Option.isNone(blob)) return yield* Effect.fail(invalid("blob_rejected", "No such file in this conversation."))
+        const file = blobFilePath(path, store.directory(sessionId), blobId)
+        const bytes = yield* fs.readFile(file).pipe(Effect.mapError(() => invalid("blob_rejected", "The saved file is missing.")))
+        return { mediaType: blob.value.mediaType, data: Buffer.from(bytes).toString("base64") } satisfies BlobBytes
       })),
     })
   }),
 )
-

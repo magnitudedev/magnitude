@@ -1,10 +1,11 @@
 import { FileSystem } from "@effect/platform/FileSystem"
 import { Path } from "@effect/platform/Path"
-import { Effect, Schema } from "effect"
+import { Effect, Option, Schema } from "effect"
+import type { ContentBlock } from "@magnitudedev/acn-protocol/schemas/agent-event"
 import { cutLine, cutText } from "./output"
 import { resolvePath } from "./paths"
 import { ripgrep } from "./ripgrep"
-import { defineTool, failure, success } from "./tool"
+import { defineTool, failure, success, textBlock } from "./tool"
 
 const RESULT_LIMIT = 100
 
@@ -18,9 +19,9 @@ const folder = (input: string | undefined, homeDirectory: string) => Effect.gen(
 
 /** What a search that found nothing passed over, so "no matches" is not read as "nowhere". */
 const skippedNote = (unreadable: ReadonlyArray<string>, hidden: boolean) => {
-  const skipped = hidden ? " Files ignored by .gitignore were not searched." : " Hidden folders and files ignored by .gitignore were not searched."
+  const skipped = hidden ? "Files ignored by .gitignore were not searched." : "Hidden folders and files ignored by .gitignore were not searched."
   if (unreadable.length === 0) return skipped
-  return ` Some paths could not be opened, so they were not searched: ${unreadable.slice(0, 5).join(", ")}${unreadable.length > 5 ? ` and ${unreadable.length - 5} more` : ""}.${skipped}`
+  return `Some paths could not be opened, so they were not searched: ${unreadable.slice(0, 5).join(", ")}${unreadable.length > 5 ? ` and ${unreadable.length - 5} more` : ""}. ${skipped}`
 }
 
 /** A pattern that names hidden files or folders, such as `.env` or a `.github` folder, searches them, which ripgrep otherwise skips. */
@@ -75,10 +76,16 @@ export const globTool = defineTool({
     const listed = cutText(sorted.slice(0, RESULT_LIMIT).join("\n"), context.limitBytes, "head")
     const shown = listed.text.length === 0 ? [] : listed.text.split("\n")
     const truncated = found.length > RESULT_LIMIT || listed.cut
-    const text = shown.length === 0
-      ? `No files match ${pattern} under ${root}.${skippedNote(unreadable, hiddenFor(pattern).length > 0)}`
-      : [`${shown.length}${truncated ? "+" : ""} ${shown.length === 1 && !truncated ? "file matches" : "files match"} ${pattern} under ${root}:`, ...shown, ...(truncated ? ["[More files match; narrow the pattern or path]"] : [])].join("\n")
-    return success(text, { _tag: "glob", pattern, path: root, count: shown.length, truncated })
+    const content: ReadonlyArray<ContentBlock> = shown.length > 0
+      ? [textBlock(shown.join("\n"))]
+      : [textBlock(skippedNote(unreadable, hiddenFor(pattern).length > 0))]
+    return success(content, {
+      _tag: "search",
+      path: Option.some(root),
+      matches: shown.length,
+      files: Option.none(),
+      truncated,
+    })
   }),
 })
 
@@ -114,9 +121,15 @@ export const grepTool = defineTool({
     const shown = listed.text.length === 0 ? [] : listed.text.split("\n")
     const files = new Set(matched.slice(0, shown.length).map(({ file }) => file)).size
     const truncated = lines.length > RESULT_LIMIT || listed.cut
-    const text = shown.length === 0
-      ? `No matches for ${input.pattern} in ${target}.${skippedNote(unreadable, input.include !== undefined && hiddenFor(input.include).length > 0)}`
-      : [`${shown.length}${truncated ? "+" : ""} ${shown.length === 1 && !truncated ? "match" : "matches"} in ${files} ${files === 1 ? "file" : "files"}:`, ...shown, ...(truncated ? ["[More matches; narrow the pattern, path or include]"] : [])].join("\n")
-    return success(text, { _tag: "grep", pattern: input.pattern, path: target, matches: shown.length, files, truncated })
+    const content: ReadonlyArray<ContentBlock> = shown.length > 0
+      ? [textBlock(shown.join("\n"))]
+      : [textBlock(skippedNote(unreadable, input.include !== undefined && hiddenFor(input.include).length > 0))]
+    return success(content, {
+      _tag: "search",
+      path: Option.some(target),
+      matches: shown.length,
+      files: Option.some(files),
+      truncated,
+    })
   }),
 })

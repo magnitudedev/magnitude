@@ -1,7 +1,13 @@
-import { Array as Arr, Clock, Duration, Effect, Option, Queue, Stream, Take } from "effect"
+import { Clock, Duration, Effect, Option, Queue, Stream, Take } from "effect"
 import type * as Native from "@magnitudedev/icn-protocol/schemas"
-import type { LivePhase, LiveProgress, ResponsePhase } from "@magnitudedev/acn-protocol/schemas/model-call"
-import type { ResponseFailure, ResponseTimings, ResponseUsage } from "@magnitudedev/acn-protocol/schemas/model-call"
+import type {
+  LivePhase,
+  LiveProgress,
+  ModelFailure,
+  ResponsePhase,
+  ResponseTimings,
+  ResponseUsage,
+} from "@magnitudedev/acn-protocol/schemas/model-call"
 import type { ServingModelId } from "@magnitudedev/acn-protocol/schemas/serving-usage"
 import { AgentInference, InferenceFailed } from "./inference"
 import { InferenceObserver } from "./services"
@@ -17,7 +23,6 @@ export interface Report {
 }
 
 export interface AssembledCall {
-  readonly engineId: Option.Option<string>
   readonly name: string
   readonly input: string
 }
@@ -25,8 +30,8 @@ export interface AssembledCall {
 export interface Group {
   readonly part: "text" | "reasoning"
   readonly started: number
-  readonly deltas: Arr.NonEmptyArray<string>
-  readonly at: Arr.NonEmptyArray<number>
+  readonly text: string
+  readonly durationMs: number
 }
 
 export interface CallHooks<E> {
@@ -48,7 +53,7 @@ export interface CallResult {
 
 export type CallOutcome =
   | { readonly _tag: "finished"; readonly result: CallResult }
-  | { readonly _tag: "failed"; readonly failure: ResponseFailure; readonly result: CallResult }
+  | { readonly _tag: "failed"; readonly failure: ModelFailure; readonly result: CallResult }
 
 const phaseOf = (progress: Native.ChatCompletionProgress): ResponsePhase => {
   switch (progress.phase) {
@@ -78,18 +83,18 @@ const progressOf = (progress: Native.ChatCompletionProgress): Option.Option<Live
 
 export const reportOf = (timings: Native.Timings): Report => ({
   usage: {
-    promptTokens: timings.prompt_n + timings.cache_n,
-    cachedTokens: timings.cache_n,
-    completionTokens: timings.predicted_n,
-    draftTokens: timings.draft_n,
-    draftAcceptedTokens: timings.draft_n_accepted,
+    inputTokens: timings.prompt_n + timings.cache_n,
+    outputTokens: timings.predicted_n,
+    cachedTokens: timings.cache_n > 0 ? Option.some(timings.cache_n) : Option.none(),
+    cacheWriteTokens: Option.none(),
+    reasoningTokens: Option.none(),
+    draftTokens: Option.filter(timings.draft_n, (n) => n > 0),
+    acceptedDraftTokens: Option.filter(timings.draft_n_accepted, (n) => n > 0),
   },
   timings: {
-    promptMs: timings.prompt_ms,
-    predictedMs: timings.predicted_ms,
-    samplerMs: timings.sampler_ms,
-    parserMs: timings.parser_ms,
-    timeToFirstTokenMs: timings.time_to_first_token_ms,
+    prefillMs: Option.some(timings.prompt_ms),
+    decodeMs: Option.some(timings.predicted_ms),
+    timeToFirstTokenMs: Option.some(timings.time_to_first_token_ms),
   },
 })
 
@@ -103,7 +108,7 @@ export const callModel = <E>(request: Native.ChatCompletionRequest, usage: { rea
   let report: Option.Option<Report> = Option.none()
   let firstOutput: Option.Option<number> = Option.none()
   let text = ""
-  const calls: { engineId: Option.Option<string>; name: string; input: string }[] = []
+  const calls: { name: string; input: string }[] = []
 
   const flush = Effect.suspend(() => Option.match(group, {
     onNone: () => Effect.void,
@@ -113,8 +118,8 @@ export const callModel = <E>(request: Native.ChatCompletionRequest, usage: { rea
   const output = (part: "text" | "reasoning", delta: string, now: number) => Effect.gen(function* () {
     if (Option.exists(group, (open) => open.part !== part || now - open.started >= groupSpan)) yield* flush
     group = Option.some(Option.match(group, {
-      onNone: (): Group => ({ part, started: now, deltas: [delta], at: [0] }),
-      onSome: (open): Group => ({ ...open, deltas: [...open.deltas, delta], at: [...open.at, now - open.started] }),
+      onNone: (): Group => ({ part, started: now, text: delta, durationMs: 0 }),
+      onSome: (open): Group => ({ ...open, text: open.text + delta, durationMs: Math.max(0, Math.round(now - open.started)) }),
     }))
     firstOutput = Option.orElse(firstOutput, () => Option.some(now - started))
     if (part === "text") text += delta
@@ -136,8 +141,7 @@ export const callModel = <E>(request: Native.ChatCompletionRequest, usage: { rea
     const content = Option.filter(Option.flatMap(choice.delta.content, Option.fromNullable), (value) => value.length > 0)
     if (Option.isSome(content)) yield* output("text", content.value, now)
     for (const delta of Option.getOrElse(choice.delta.tool_calls, () => [])) {
-      const call = calls[delta.index] ?? (calls[delta.index] = { engineId: Option.none(), name: "", input: "" })
-      if (Option.isSome(delta.id)) call.engineId = delta.id
+      const call = calls[delta.index] ?? (calls[delta.index] = { name: "", input: "" })
       const fn = Option.getOrUndefined(delta.function)
       if (fn !== undefined) {
         if (Option.isSome(fn.name)) call.name += fn.name.value
@@ -178,7 +182,15 @@ export const callModel = <E>(request: Native.ChatCompletionRequest, usage: { rea
     yield* flush
     return Option.isSome(finishReason)
       ? { _tag: "finished", result: result() } as CallOutcome
-      : { _tag: "failed", failure: { _tag: "unreachable", message: "The inference stream ended before the response finished." }, result: result() } as CallOutcome
+      : {
+          _tag: "failed",
+          failure: {
+            type: "invalid_response",
+            message: "The inference stream ended before the response finished.",
+            retryable: true,
+          },
+          result: result(),
+        } as CallOutcome
   })).pipe(
     Effect.catchIf((error): error is InferenceFailed => error instanceof InferenceFailed, (failed) => Effect.as(flush, { _tag: "failed", failure: failed.error, result: result() } as CallOutcome)),
     Effect.onInterrupt(() => Effect.ignore(Effect.zipRight(flush, Effect.uninterruptible(hooks.interrupted(completeCalls()))))),
@@ -188,10 +200,10 @@ export const callModel = <E>(request: Native.ChatCompletionRequest, usage: { rea
     id: usage.id,
     model: usage.model,
     completedAt,
-    input: Option.getOrNull(Option.map(report, (r) => r.usage.promptTokens)),
-    cached: Option.getOrNull(Option.map(report, (r) => r.usage.cachedTokens)),
-    output: Option.getOrNull(Option.map(report, (r) => r.usage.completionTokens)),
-    generationMs: Option.getOrNull(Option.map(report, (r) => r.timings.predictedMs)),
+    input: Option.getOrNull(Option.map(report, (r) => r.usage.inputTokens)),
+    cached: Option.getOrNull(Option.flatMap(report, (r) => r.usage.cachedTokens)),
+    output: Option.getOrNull(Option.map(report, (r) => r.usage.outputTokens)),
+    generationMs: Option.getOrNull(Option.flatMap(report, (r) => r.timings.decodeMs)),
     firstTokenMs: Option.getOrNull(firstOutput),
     complete: outcome._tag === "finished",
   })

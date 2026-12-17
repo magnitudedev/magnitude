@@ -1,15 +1,18 @@
 import { FileSystem } from "@effect/platform/FileSystem"
 import { Path } from "@effect/platform/Path"
-import { Effect, Schema } from "effect"
-import { defineTool, failure, success } from "./tool"
+import { Effect, Option, Schema } from "effect"
+import type { SkillSnapshot } from "@magnitudedev/acn-protocol/schemas/agent-event"
+import { cutText } from "./output"
+import { defineTool, failure, success, textBlock } from "./tool"
 
 const SkillInput = Schema.Struct({
   name: Schema.String.annotations({ description: "The name of a skill from the list of available skills." }),
 })
 
-/** The most files of a skill's folder listed for the model; a larger folder says how many more it holds. */
+/** The most files of a skill's folder listed for the model; a larger folder sets `filesTruncated`. */
 const MAX_LISTED_FILES = 60
 const MAX_DEPTH = 3
+const DEFAULT_SKILL_MD_LIMIT_BYTES = 50 * 1024
 
 const FRONTMATTER = /^﻿?---[ \t]*\r?\n[\s\S]*?\r?\n---[ \t]*(?:\r?\n|$)/
 
@@ -39,6 +42,41 @@ const skillFiles = (folder: string) => Effect.gen(function* () {
   return { found, more }
 })
 
+/**
+ * Shared skill loader used by both `$skill` user mentions and the `skill` tool.
+ * Captures raw `SKILL.md` (with separate `skillMdTruncated` flag) and supporting `files[]`
+ * (with separate `filesTruncated` flag).
+ */
+export const loadSkillSnapshot = (folder: string, limitBytes = DEFAULT_SKILL_MD_LIMIT_BYTES) =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem
+    const path = yield* Path
+    const raw = yield* fs.readFileString(path.join(folder, "SKILL.md"))
+    const cut = cutText(raw, limitBytes, "head")
+    const { found, more } = yield* skillFiles(folder)
+    return {
+      skillMd: cut.text,
+      skillMdTruncated: cut.cut ? Option.some(true) : Option.none(),
+      files: found,
+      filesTruncated: more > 0 ? Option.some(true) : Option.none(),
+    } satisfies SkillSnapshot
+  })
+
+/** Deterministic prompt/tool rendering for a loaded skill snapshot. */
+export const renderSkillSnapshot = (name: string, folder: string, snapshot: SkillSnapshot): string => {
+  const body = skillInstructions(snapshot.skillMd)
+  const truncatedNote = Option.exists(snapshot.skillMdTruncated, Boolean)
+    ? `\n[SKILL.md truncated; read ${folder}/SKILL.md for the rest]`
+    : ""
+  const files = snapshot.files.length === 0 ? "" : [
+    "",
+    "[Other files in this skill's folder, which you can read:]",
+    ...snapshot.files,
+    ...(Option.exists(snapshot.filesTruncated, Boolean) ? ["[and more files in this folder]"] : []),
+  ].join("\n")
+  return `Skill: ${name} (${folder})\n\n${body}${truncatedNote}${files}`
+}
+
 export const skillTool = defineTool({
   name: "skill",
   description: () => [
@@ -48,8 +86,6 @@ export const skillTool = defineTool({
   ].join(" "),
   input: SkillInput,
   execute: (input, context) => Effect.gen(function* () {
-    const fs = yield* FileSystem
-    const path = yield* Path
     const wanted = input.name.trim().toLowerCase()
     const skill = context.skills.find((candidate) => candidate.name.toLowerCase() === wanted)
     if (skill === undefined) {
@@ -59,19 +95,9 @@ export const skillTool = defineTool({
         names.length > 0 ? `The available skills are: ${names.join(", ")}.` : "No skills are available now, so do the work without one.",
       ))
     }
-    const text = yield* fs.readFileString(path.join(skill.path, "SKILL.md")).pipe(
+    const snapshot = yield* loadSkillSnapshot(skill.path, context.limitBytes).pipe(
       Effect.mapError(() => failure(`The skill ${skill.name} could not be read from ${skill.path}.`, "Tell the user, and do the work without it.")),
     )
-    const { found, more } = yield* skillFiles(skill.path)
-    const files = found.length === 0 ? "" : [
-      "",
-      "[Other files in this skill's folder, which you can read:]",
-      ...found,
-      ...(more > 0 ? [`[and ${more} more]`] : []),
-    ].join("\n")
-    return success(
-      `Skill: ${skill.name} (${skill.path})\n\n${skillInstructions(text)}${files}`,
-      { _tag: "skill", name: skill.name, path: skill.path },
-    )
+    return success([textBlock(renderSkillSnapshot(skill.name, skill.path, snapshot))])
   }),
 })

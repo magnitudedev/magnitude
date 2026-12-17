@@ -1,18 +1,21 @@
 import { spawn, type ChildProcess } from "node:child_process"
-import { createWriteStream } from "node:fs"
+import { createWriteStream, unlink } from "node:fs"
 import { StringDecoder } from "node:string_decoder"
 import { FileSystem } from "@effect/platform/FileSystem"
 import { Path } from "@effect/platform/Path"
 import { Duration, Effect, Option, Runtime, Schema } from "effect"
+import type { ContentBlock, StoredFile } from "@magnitudedev/acn-protocol/schemas/agent-event"
+import { generateBlobId } from "@magnitudedev/acn-protocol/schemas/identifier"
+import { blobFilePath, blobsDirectory } from "../blobs"
 import { SHELL_DEFAULT_TIMEOUT_MS, SHELL_MAX_TIMEOUT_MS } from "../policy"
 import { cutText } from "./output"
 import { resolvePath } from "./paths"
 import { redrawsHideText, terminalText } from "./text"
-import { defineTool, failure, type ShellInfo, success, type ToolContext } from "./tool"
+import { defineTool, failure, type ShellInfo, success, textBlock, type ToolContext } from "./tool"
 import { jobFor, type WindowsJob } from "./windows-job"
 
 // PowerShell writes to a pipe in the console's code page, and decodes the programs it runs the same way, so
-// non-ASCII text arrives garbled ("h�llo"). Every command first switches both to UTF-8.
+// non-ASCII text arrives garbled ("hllo"). Every command first switches both to UTF-8.
 const WINDOWS_UTF8 = "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $OutputEncoding = [Console]::OutputEncoding\n"
 
 const KILL_GRACE = Duration.seconds(2)
@@ -67,11 +70,15 @@ interface Ran {
   readonly timedOut: boolean
   readonly output: string
   readonly trimmed: boolean
-  readonly savedAll: boolean
+  readonly actualWrittenBytes: number
+  readonly hitByteLimit: boolean
+  readonly shortWrite: boolean
+  readonly drainedBeforeEof: boolean
+  readonly writeFailed: boolean
   readonly durationMs: number
 }
 
-const run = (shell: ShellInfo, command: string, cwd: string, timeoutMs: number, outputFile: string, context: ToolContext) =>
+const run = (shell: ShellInfo, command: string, cwd: string, timeoutMs: number, tmpFile: string, context: ToolContext) =>
   Effect.flatMap(Effect.runtime<never>(), (runtime) => Effect.async<Ran, never>((resume) => {
     const started = Date.now()
     let child: ChildProcess
@@ -84,20 +91,40 @@ const run = (shell: ShellInfo, command: string, cwd: string, timeoutMs: number, 
         stdio: ["ignore", "pipe", "pipe"],
       })
     } catch (error) {
-      resume(Effect.succeed({ exitCode: Option.none(), signal: Option.none(), timedOut: false, output: `${shell.name} could not be started: ${error instanceof Error ? error.message : String(error)}`, trimmed: false, savedAll: true, durationMs: 0 }))
+      resume(Effect.succeed({
+        exitCode: Option.none(),
+        signal: Option.none(),
+        timedOut: false,
+        output: `${shell.name} could not be started: ${error instanceof Error ? error.message : String(error)}`,
+        trimmed: false,
+        actualWrittenBytes: 0,
+        hitByteLimit: false,
+        shortWrite: false,
+        drainedBeforeEof: false,
+        writeFailed: true,
+        durationMs: 0,
+      }))
       return
     }
-    const file = createWriteStream(outputFile)
-    // Output can still arrive after a Stop has closed the file (a process printing as it shuts down), and the
-    // file can fail (a full disk): neither may reach the stream, whose error would otherwise go uncaught.
+    const file = createWriteStream(tmpFile)
+    // Output can still arrive after a Stop has closed the file, and disk writes can fail:
+    // track exact queued/written bytes and error state so `StoredFile` never misreports capture completeness.
     let fileOpen = true
-    file.on("error", () => { fileOpen = false })
+    let writeFailed = false
+    let queuedWriteBytes = 0
+    let hitByteLimit = false
+    let drainedBeforeEof = false
+
+    file.on("error", () => {
+      fileOpen = false
+      writeFailed = true
+    })
     const closeFile = (then: () => void = () => {}) => {
       if (!fileOpen) return then()
       fileOpen = false
       file.end(then)
     }
-    let savedBytes = 0
+
     const job = shell.windows && child.pid !== undefined ? jobFor(child.pid) : undefined
     const dismissWatcher = watchForOrphan(child)
     const kill = () => {
@@ -119,8 +146,17 @@ const run = (shell: ShellInfo, command: string, cwd: string, timeoutMs: number, 
     }
     const decoders = { stdout: new StringDecoder("utf8"), stderr: new StringDecoder("utf8") }
     const collect = (decoder: StringDecoder) => (chunk: Buffer) => {
-      if (fileOpen && savedBytes < SAVED_BYTES_LIMIT) file.write(chunk.subarray(0, SAVED_BYTES_LIMIT - savedBytes))
-      savedBytes += chunk.length
+      if (fileOpen && !writeFailed) {
+        const room = SAVED_BYTES_LIMIT - queuedWriteBytes
+        if (room > 0) {
+          const slice = chunk.length <= room ? chunk : chunk.subarray(0, room)
+          if (slice.length < chunk.length) hitByteLimit = true
+          queuedWriteBytes += slice.length
+          file.write(slice)
+        } else {
+          hitByteLimit = true
+        }
+      }
       output += decoder.write(chunk)
       if (output.length > 2 * KEPT_CHARS) {
         output = output.slice(-KEPT_CHARS)
@@ -144,15 +180,23 @@ const run = (shell: ShellInfo, command: string, cwd: string, timeoutMs: number, 
       output += decoders.stdout.end() + decoders.stderr.end()
       job?.close()
       dismissWatcher()
-      closeFile(() => resume(Effect.succeed({
-        exitCode: Option.fromNullable(code),
-        signal: Option.fromNullable(signal),
-        timedOut,
-        output,
-        trimmed,
-        savedAll: savedBytes <= SAVED_BYTES_LIMIT,
-        durationMs: Date.now() - started,
-      })))
+      closeFile(() => {
+        const actualWrittenBytes = writeFailed ? 0 : file.bytesWritten
+        const shortWrite = !writeFailed && actualWrittenBytes < queuedWriteBytes
+        resume(Effect.succeed({
+          exitCode: Option.fromNullable(code),
+          signal: Option.fromNullable(signal),
+          timedOut,
+          output,
+          trimmed,
+          actualWrittenBytes,
+          hitByteLimit,
+          shortWrite,
+          drainedBeforeEof,
+          writeFailed,
+          durationMs: Date.now() - started,
+        }))
+      })
     }
     child.on("error", (error) => {
       output += `\n${error.message}`
@@ -160,18 +204,19 @@ const run = (shell: ShellInfo, command: string, cwd: string, timeoutMs: number, 
     })
     child.on("exit", (code, signal) => {
       drain = setTimeout(() => {
+        drainedBeforeEof = true
         child.stdout?.destroy()
         child.stderr?.destroy()
         finish(code, signal)
       }, DRAIN_AFTER_EXIT_MS)
     })
     child.on("close", (code, signal) => finish(code, signal))
-    // An interrupted call (Stop, Send now, shutdown) ends the whole process tree.
+    // An interrupted call (Stop, Send now, shutdown) ends the whole process tree and cleans up temp output.
     return Effect.sync(() => {
       clearTimeout(timer)
       clearTimeout(drain)
       kill()
-      closeFile()
+      closeFile(() => unlink(tmpFile, () => {}))
     })
   }))
 
@@ -192,40 +237,60 @@ export const shellTool = defineTool({
     const cwd = yield* resolvePath(input.workdir ?? "~", context.homeDirectory)
     const folder = yield* fs.stat(cwd).pipe(Effect.mapError(() => failure(`The folder ${cwd} does not exist.`)))
     if (folder.type !== "Directory") return yield* Effect.fail(failure(`${cwd} is a file, not a folder.`, "Set workdir to the folder that holds it."))
-    const outputs = path.join(context.sessionDirectory, "outputs")
-    yield* fs.makeDirectory(outputs, { recursive: true }).pipe(Effect.mapError(() => failure("The command's output could not be saved.")))
-    const outputFile = path.join(outputs, `${context.callId}.txt`)
+
+    const blobsDir = blobsDirectory(path, context.sessionDirectory)
+    yield* fs.makeDirectory(blobsDir, { recursive: true }).pipe(Effect.mapError(() => failure("The command's output could not be saved.")))
+    const blobId = yield* generateBlobId
+    const finalFile = blobFilePath(path, context.sessionDirectory, blobId)
+    const tmpFile = `${finalFile}.tmp`
+
     const timeoutMs = Math.min(input.timeout ?? SHELL_DEFAULT_TIMEOUT_MS, SHELL_MAX_TIMEOUT_MS)
-    const ran = yield* run(context.shell, input.command, cwd, timeoutMs, outputFile, context)
-    const cut = cutText(terminalText(ran.output).replace(/\s+$/, ""), context.limitBytes, "tail")
+    const ran = yield* run(context.shell, input.command, cwd, timeoutMs, tmpFile, context)
+    const cleaned = terminalText(ran.output).replace(/\s+$/, "")
+    const cut = cutText(cleaned, context.limitBytes, "tail")
     const shortened = cut.cut || ran.trimmed
-    // A lone carriage return redraws a line (a progress bar), but some files end their lines with it alone (an old
-    // Mac CSV); when that hides text, the output as it was printed stays saved and the model is told.
     const redrawn = redrawsHideText(ran.output)
-    if (!shortened && !redrawn) yield* fs.remove(outputFile).pipe(Effect.ignore)
-    const took = `Took ${(ran.durationMs / 1000).toFixed(1)} s.`
-    const status = ran.timedOut
-      ? `[Stopped after ${(timeoutMs / 1000).toFixed(0)} s: the command timed out. ${took}]`
-      : Option.isSome(ran.exitCode)
-      ? `[Exit code ${ran.exitCode.value}. ${took}]`
-      : Option.isSome(ran.signal)
-      ? `[Ended by signal ${ran.signal.value}. ${took}]`
-      : `[No exit code. ${took}]`
-    const saved = ran.savedAll ? `full output saved to ${outputFile}` : `its first ${SAVED_BYTES_LIMIT / 1024 / 1024} MB are saved to ${outputFile}`
-    const marker = shortened
-      ? `\n[Output cut: showing the last ${cut.shownLines} ${ran.trimmed ? "lines" : `of ${cut.totalLines} lines`}; ${saved}]`
-      : redrawn
-      ? `\n[Lines separated by lone carriage returns are shown as the last of them; the output as printed is saved to ${outputFile}]`
-      : ""
-    const body = cut.text.length > 0 ? `${cut.text}\n` : ""
-    return success(`${body}${status}${marker}`, {
-      _tag: "shell",
-      command: input.command,
-      workdir: cwd,
-      exitCode: ran.exitCode,
-      durationMs: ran.durationMs,
-      timedOut: ran.timedOut,
-      output: Option.some(cut.text),
-    }, shortened || redrawn ? { cut: { path: outputFile, shownLines: cut.shownLines, totalLines: cut.totalLines } } : {})
+    const captureIncomplete = ran.hitByteLimit || ran.shortWrite || ran.drainedBeforeEof
+    const wantBlob = (shortened || redrawn || captureIncomplete) && !ran.writeFailed && ran.actualWrittenBytes > 0
+
+    let saved: Option.Option<StoredFile> = Option.none()
+    if (wantBlob) {
+      const renamed = yield* fs.rename(tmpFile, finalFile).pipe(
+        Effect.as(true),
+        Effect.catchAll(() => fs.remove(tmpFile).pipe(Effect.ignore, Effect.as(false))),
+      )
+      if (renamed) {
+        saved = Option.some({
+          id: blobId,
+          mediaType: "text/plain",
+          bytes: ran.actualWrittenBytes,
+          name: Option.none(),
+          width: Option.none(),
+          height: Option.none(),
+          durationMs: Option.none(),
+          truncated: captureIncomplete ? Option.some(true) : Option.none(),
+        })
+      }
+    } else {
+      yield* fs.remove(tmpFile).pipe(Effect.ignore)
+    }
+
+    const content: ReadonlyArray<ContentBlock> =
+      cut.text.length > 0 || Option.isSome(saved) || shortened
+        ? [textBlock(cut.text, { saved: Option.getOrUndefined(saved), truncated: shortened })]
+        : []
+
+    return success(
+      content,
+      {
+        _tag: "command",
+        workdir: Option.some(cwd),
+        exitCode: ran.exitCode,
+        signal: ran.signal,
+        durationMs: Math.max(0, Math.round(ran.durationMs)),
+        timedOut: ran.timedOut,
+      },
+      { keep: "tail" },
+    )
   }),
 })

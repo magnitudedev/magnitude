@@ -1,74 +1,105 @@
-import { type DateTime, HashMap, Option, Schema } from "effect"
+import { HashMap, Option, Schema } from "effect"
 import { Projection } from "@magnitudedev/event-engine"
-import { Attachment, AgentModelCapabilities, OfferedSkill, SessionContext, type AgentEvent } from "@magnitudedev/acn-protocol/schemas/agent-event"
-import { AttachmentId } from "@magnitudedev/acn-protocol/schemas/identifier"
+import { type ContentBlock, GenerationParams, StoredFile, type UserPart } from "@magnitudedev/acn-protocol/schemas/agent-event"
+import { BlobId } from "@magnitudedev/acn-protocol/schemas/identifier"
 import { ServingModelId } from "@magnitudedev/acn-protocol/schemas/serving-usage"
+import { titleFromParts } from "@magnitudedev/storage"
 import { AgentEngine } from "../engine"
 
 export const SessionState = Schema.Struct({
-  context: Schema.Option(SessionContext),
+  started: Schema.Boolean,
   model: Schema.Option(ServingModelId),
-  capabilities: Schema.Option(AgentModelCapabilities),
+  params: Schema.Option(GenerationParams),
   title: Schema.Option(Schema.String),
-  attachments: Schema.HashMap({ key: AttachmentId, value: Attachment }),
-  skills: Schema.Array(OfferedSkill),
+  initialTitle: Schema.Option(Schema.String),
+  blobs: Schema.HashMap({ key: BlobId, value: StoredFile }),
 })
 export type SessionState = typeof SessionState.Type
 
-const sameSkills = (left: ReadonlyArray<OfferedSkill>, right: ReadonlyArray<OfferedSkill>) =>
-  left.length === right.length && left.every((skill, index) => {
-    const other = right[index]!
-    return skill.name === other.name && skill.description === other.description && skill.path === other.path
-  })
+const collectBlobsFromBlocks = (
+  blocks: ReadonlyArray<ContentBlock>,
+  into: HashMap.HashMap<BlobId, StoredFile>,
+): HashMap.HashMap<BlobId, StoredFile> =>
+  blocks.reduce((map, block) => {
+    switch (block._tag) {
+      case "file":
+        return HashMap.set(map, block.file.id, block.file)
+      case "text":
+        return Option.match(block.saved, {
+          onNone: () => map,
+          onSome: (file) => HashMap.set(map, file.id, file),
+        })
+    }
+  }, into)
 
-/** The event recording the skills on offer when they differ from those last offered, for the turn about to start. */
-export const skillsChange = (state: SessionState, offered: ReadonlyArray<OfferedSkill>, time: DateTime.Utc): ReadonlyArray<AgentEvent> =>
-  sameSkills(offered, state.skills) ? [] : [{ _tag: "skills_offered", time, skills: offered }]
+const collectBlobsFromParts = (
+  parts: ReadonlyArray<UserPart>,
+  into: HashMap.HashMap<BlobId, StoredFile>,
+): HashMap.HashMap<BlobId, StoredFile> =>
+  parts.reduce((map, part) => {
+    switch (part._tag) {
+      case "file":
+        return HashMap.set(map, part.file.id, part.file)
+      case "file_mention":
+        return Option.match(part.snapshot, {
+          onNone: () => map,
+          onSome: (snapshot) => collectBlobsFromBlocks(snapshot.content, map),
+        })
+      default:
+        return map
+    }
+  }, into)
 
-/** The session's fixed context, its current model and capabilities, its title, its saved attachments and the skills last offered. */
+/**
+ * Pure durable session metadata folded solely from `events.sqlite` (zero host I/O, zero ambients):
+ * whether the session exists, last used model/params, authoritative title, and every `StoredFile`
+ * blob referenced by the session so `ReadBlob` and `ReadToolOutput` can validate blob ownership.
+ */
 export const Session = AgentEngine.Projection.singleton({
   name: "Session",
   state: SessionState,
   initial: {
-    context: Option.none(),
+    started: false,
     model: Option.none(),
-    capabilities: Option.none(),
+    params: Option.none(),
     title: Option.none(),
-    attachments: HashMap.empty(),
-    skills: [],
+    initialTitle: Option.none(),
+    blobs: HashMap.empty(),
   } as SessionState,
   handlers: (on) => [
-    on.event("session_started", ({ event, state }) => Projection.set<SessionState>({ ...state, context: Option.some(event.context) })),
-    on.event("model_selected", ({ event, state }) => Projection.set<SessionState>({
-      ...state,
-      model: Option.some(event.model),
-      capabilities: Option.some(event.capabilities),
-    })),
+    on.event("session_started", ({ state }) => Projection.set<SessionState>({ ...state, started: true })),
     on.event("session_renamed", ({ event, state }) => Projection.set<SessionState>({ ...state, title: Option.some(event.title) })),
-    on.event("skills_offered", ({ event, state }) => Projection.set<SessionState>({ ...state, skills: event.skills })),
     on.event("message_sent", ({ event, state }) => Projection.set<SessionState>({
       ...state,
-      attachments: event.attachments.reduce((all, attachment) => Option.match(attachmentId(attachment), {
-        onNone: () => all,
-        onSome: (id) => HashMap.set(all, id, attachment),
-      }), state.attachments),
+      initialTitle: Option.orElse(state.initialTitle, () => {
+        const derived = titleFromParts(event.parts)
+        return derived.length > 0 ? Option.some(derived) : Option.none()
+      }),
+      blobs: collectBlobsFromParts(event.parts, state.blobs),
     })),
+    on.event("step_started", ({ event, state }) => Projection.set<SessionState>({
+      ...state,
+      model: Option.some(event.model),
+      params: Option.some(event.params),
+    })),
+    on.event("tool_call_ended", ({ event, state }) => {
+      const blocks = event.outcome._tag === "completed"
+        ? event.outcome.content
+        : Option.getOrElse(event.outcome.content, () => [] as ReadonlyArray<ContentBlock>)
+      const nextBlobs = collectBlobsFromBlocks(blocks, state.blobs)
+      return nextBlobs === state.blobs ? Projection.keep : Projection.set<SessionState>({ ...state, blobs: nextBlobs })
+    }),
+    on.event("compaction_ended", ({ event, state }) => {
+      if (event.outcome._tag !== "completed") return Projection.keep
+      const nextBlobs = collectBlobsFromBlocks(event.outcome.summary, state.blobs)
+      return nextBlobs === state.blobs ? Projection.keep : Projection.set<SessionState>({ ...state, blobs: nextBlobs })
+    }),
   ],
 })
 
 /** Whether the session exists: its log begins with `session_started`. */
-export const exists = (state: SessionState) => Option.isSome(state.context)
+export const exists = (state: SessionState) => state.started
 
-/** The saved file an attachment names, if it has one. */
-export const attachmentId = (attachment: Attachment): Option.Option<AttachmentId> => {
-  switch (attachment._tag) {
-    case "image":
-    case "mentioned_image":
-      return Option.some(attachment.image.id)
-    case "text_file":
-    case "file":
-      return Option.some(attachment.id)
-    default:
-      return Option.none()
-  }
-}
+/** Authoritative current title of the session inside the transaction lock. */
+export const currentTitle = (state: SessionState): string =>
+  Option.getOrElse(Option.orElse(state.title, () => state.initialTitle), () => "New conversation")

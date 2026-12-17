@@ -1,8 +1,7 @@
 import { Option, Schema } from "effect"
 import { Projection } from "@magnitudedev/event-engine"
 import { StepId, ToolCallId } from "@magnitudedev/acn-protocol/schemas/identifier"
-import { ResponseTimings, ResponseUsage } from "@magnitudedev/acn-protocol/schemas/model-call"
-import { ActivityAmbient, AgentEngine, ToolCallReady } from "../engine"
+import { AgentEngine, ToolCallReady } from "../engine"
 
 export const StepCall = Schema.Struct({
   callId: ToolCallId,
@@ -16,7 +15,6 @@ export type StepCall = typeof StepCall.Type
 const RunningStep = Schema.Struct({
   stepId: StepId,
   calls: Schema.Array(StepCall),
-  report: Schema.Option(Schema.Struct({ usage: ResponseUsage, timings: ResponseTimings })),
 })
 export type RunningStep = typeof RunningStep.Type
 
@@ -35,27 +33,27 @@ const withCall = (state: StepState, callId: ToolCallId, change: (call: StepCall)
     onSome: (step) => Projection.set<StepState>({ step: Option.some({ ...step, calls: step.calls.map((call) => call.callId === callId ? change(call) : call) }) }),
   })
 
-/** The running step, its tool calls and the model's last report; a call whose input is recorded complete is ready to run. */
+/**
+ * Pure durable projection of the currently open step and its tool calls (zero ambients).
+ * Emits `ToolCallReady` as each `step_tool_call` is recorded.
+ */
 export const Step = AgentEngine.Projection.singleton({
   name: "Step",
   state: StepState,
   initial: { step: Option.none() } as StepState,
   emits: [ToolCallReady],
   handlers: (on) => [
-    on.event("step_started", ({ event }) => Projection.set<StepState>({ step: Option.some({ stepId: event.stepId, calls: [], report: Option.none() }) })),
+    on.event("step_started", ({ event }) => Projection.set<StepState>({ step: Option.some({ stepId: event.stepId, calls: [] }) })),
     on.event("step_tool_call", ({ event, state, emit }) => {
       emit(ToolCallReady, { stepId: event.stepId, callId: event.callId })
-      return withStep(state, event.stepId, (step) => ({ ...step, calls: [...step.calls, { callId: event.callId, name: event.name, input: event.input, started: false, ended: false }] }))
+      return withStep(state, event.stepId, (step) => ({
+        ...step,
+        calls: [...step.calls, { callId: event.callId, name: event.name, input: event.input, started: false, ended: false }],
+      }))
     }),
     on.event("tool_call_started", ({ event, state }) => withCall(state, event.callId, (call) => ({ ...call, started: true }))),
     on.event("tool_call_ended", ({ event, state }) => withCall(state, event.callId, (call) => ({ ...call, ended: true }))),
     on.event("step_ended", () => Projection.set<StepState>({ step: Option.none() })),
-    on.ambient(ActivityAmbient, ({ value, state }) => {
-      const activity = Option.getOrUndefined(value)
-      return activity?._tag === "report"
-        ? withStep(state, activity.stepId, (step) => ({ ...step, report: Option.some({ usage: activity.usage, timings: activity.timings }) }))
-        : Projection.keep
-    }),
   ],
 })
 

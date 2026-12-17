@@ -1,12 +1,57 @@
-import { Context, type Effect, type Scope } from "effect"
-import type { SessionId } from "@magnitudedev/acn-protocol/schemas/identifier"
+import { Context, type Deferred, type Effect, type Option, type Ref, type Scope, type SubscriptionRef } from "effect"
+import type { GenerationParams } from "@magnitudedev/acn-protocol/schemas/agent-event"
+import type { SessionId, StepId } from "@magnitudedev/acn-protocol/schemas/identifier"
+import type { ResponseTimings, ResponseUsage } from "@magnitudedev/acn-protocol/schemas/model-call"
 import type { ServingModelId } from "@magnitudedev/acn-protocol/schemas/serving-usage"
-import type { OfferedSkill } from "@magnitudedev/acn-protocol/schemas/agent-event"
+import type { AgentModelCapabilities } from "./capabilities"
 
-/** The session an engine instance runs: its identity and the folder it keeps its files in. */
+/** A skill currently offered to the agent (live ambient; never persisted as an event). */
+export interface OfferedSkill {
+  readonly name: string
+  readonly description: string
+  readonly path: string
+}
+
+/** Live per-step model, generation params, and observed capabilities (never persisted outside `step_started.{model,params}`). */
+export interface StepConfig {
+  readonly model: ServingModelId
+  readonly params: GenerationParams
+  readonly capabilities: AgentModelCapabilities
+}
+
+/** Ephemeral in-memory skills baseline + step-boundary diffs for 100% KV prefix-cache preservation without persisting `skills_offered`. */
+export interface EphemeralSkillsDiff {
+  readonly atEntryCount: number
+  readonly text: string
+}
+
+export interface EphemeralSkillsState {
+  readonly epoch: string
+  readonly baseline: ReadonlyArray<OfferedSkill>
+  readonly current: ReadonlyArray<OfferedSkill>
+  readonly diffs: ReadonlyArray<EphemeralSkillsDiff>
+}
+
+export interface StepReportRef {
+  readonly stepId: StepId
+  readonly usage: ResponseUsage
+  readonly timings: ResponseTimings
+}
+
+export interface BackoffWake {
+  readonly wake: Effect.Effect<void>
+  readonly wait: (delayMs: number) => Effect.Effect<void>
+}
+
+/** The session an engine instance runs: its identity, folder, and ephemeral runtime refs. */
 export interface CurrentSession {
   readonly id: SessionId
   readonly directory: string
+  readonly config: Ref.Ref<Option.Option<StepConfig>>
+  readonly skills: Ref.Ref<Option.Option<EphemeralSkillsState>>
+  readonly stepReport: Ref.Ref<Option.Option<StepReportRef>>
+  readonly contextLimit: SubscriptionRef.SubscriptionRef<Option.Option<number>>
+  readonly backoff: BackoffWake
 }
 export const CurrentSession = Context.GenericTag<CurrentSession>("@magnitudedev/agent/CurrentSession")
 

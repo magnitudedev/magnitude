@@ -1,4 +1,4 @@
-import type { ResponseFailure } from "@magnitudedev/acn-protocol/schemas/model-call"
+import type { ModelFailure } from "@magnitudedev/acn-protocol/schemas/model-call"
 
 /** Consecutive failed model calls after which a turn ends failed. */
 export const MAX_CONSECUTIVE_FAILURES = 5
@@ -6,23 +6,11 @@ export const MAX_CONSECUTIVE_FAILURES = 5
 /** The wait before the next attempt after `failures` consecutive failed model calls. */
 export const retryDelayMs = (failures: number) => Math.min(30_000, 1_000 * 2 ** Math.max(0, failures - 1))
 
-/** The engine's failure for a prompt longer than the loaded context, which compaction answers. */
-export const exceedsContext = (failure: ResponseFailure) =>
-  failure._tag === "inference" && failure.code === "context_length_exceeded"
+/** The normalized failure for a prompt longer than the loaded context, which compaction answers. */
+export const exceedsContext = (failure: ModelFailure) => failure.type === "context_exceeded"
 
-/** Whether another attempt could pass: the service unreachable or restarting, a broken stream, a transient engine error, or a prompt compaction can shorten. */
-export const retryable = (failure: ResponseFailure) => {
-  switch (failure._tag) {
-    case "unreachable":
-    case "protocol":
-      return true
-    case "inference":
-      return failure.retryable || exceedsContext(failure)
-    case "rejected":
-    case "storage":
-      return false
-  }
-}
+/** Whether another attempt could pass: a retryable failure or a context-exceeded prompt compaction can shorten. */
+export const retryable = (failure: ModelFailure) => failure.retryable || exceedsContext(failure)
 
 /** The share of the model's context after which the conversation is compacted before the next step. */
 export const COMPACTION_RATIO = 0.85

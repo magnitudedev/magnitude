@@ -2,12 +2,13 @@ import type { CommandExecutor } from "@effect/platform/CommandExecutor"
 import type { FileSystem } from "@effect/platform/FileSystem"
 import type { Path } from "@effect/platform/Path"
 import { Data, type Effect, Option, type Schema } from "effect"
-import type { OfferedSkill, SavedImage, ToolOutputCut } from "@magnitudedev/acn-protocol/schemas/agent-event"
+import type { ContentBlock, StoredFile } from "@magnitudedev/acn-protocol/schemas/agent-event"
 import type { ToolCallId } from "@magnitudedev/acn-protocol/schemas/identifier"
-import type { ToolDisplay } from "@magnitudedev/acn-protocol/schemas/tool-display"
+import type { ToolDetails } from "@magnitudedev/acn-protocol/schemas/tool-display"
 import { makeJsonSchema } from "@magnitudedev/utils/schema"
+import type { OfferedSkill } from "../services"
 
-/** What a tool call may use beyond its input: where it runs, where its saved output goes, its result's limit, and the skills on offer. */
+/** What a tool call may use beyond its input: where it runs, where its blobs go, its result's limit, and the skills on offer. */
 export interface ToolContext {
   readonly callId: ToolCallId
   readonly homeDirectory: string
@@ -15,7 +16,7 @@ export interface ToolContext {
   readonly limitBytes: number
   readonly shell: ShellInfo
   readonly skills: ReadonlyArray<OfferedSkill>
-  readonly saveImage: (image: { readonly name: string; readonly bytes: Uint8Array }) => Effect.Effect<SavedImage, ToolFailure>
+  readonly saveImage: (image: { readonly name?: string; readonly bytes: Uint8Array }) => Effect.Effect<StoredFile, ToolFailure>
   readonly reportOutput: (tail: string) => Effect.Effect<void>
 }
 
@@ -26,22 +27,41 @@ export interface ShellInfo {
   readonly windows: boolean
 }
 
-/** A finished call: the text the model gets, any images, what the user sees, and where a cut output was saved. */
+/** A finished call: ordered `ContentBlock[]` payload, optional structured `ToolDetails`, and optional truncation preference. */
 export interface ToolSuccess {
-  readonly modelText: string
-  readonly images: ReadonlyArray<SavedImage>
-  readonly display: ToolDisplay
-  readonly cut: Option.Option<ToolOutputCut>
+  readonly content: ReadonlyArray<ContentBlock>
+  readonly details: Option.Option<ToolDetails>
+  readonly keep?: "head" | "tail"
 }
 
-/** A call that could not do its work: `modelText` tells the model what failed and what to try. */
+/** A call that could not do its work: `message` is the summary; optional `content` gives hints or partial output. */
 export class ToolFailure extends Data.TaggedError("ToolFailure")<{
   readonly message: string
-  readonly modelText: string
+  readonly content?: ReadonlyArray<ContentBlock>
+  readonly details?: ToolDetails
 }> {}
 
-export const failure = (message: string, hint?: string) =>
-  new ToolFailure({ message, modelText: hint === undefined ? message : `${message} ${hint}` })
+export const textBlock = (
+  text: string,
+  extra: { readonly saved?: StoredFile; readonly truncated?: boolean } = {},
+): ContentBlock => ({
+  _tag: "text",
+  text,
+  saved: Option.fromNullable(extra.saved),
+  truncated: extra.truncated ? Option.some(true) : Option.none(),
+})
+
+export const fileBlock = (file: StoredFile): ContentBlock => ({
+  _tag: "file",
+  file,
+})
+
+export const failure = (message: string, hint?: string, details?: ToolDetails) =>
+  new ToolFailure({
+    message,
+    content: hint === undefined ? undefined : [textBlock(hint)],
+    details,
+  })
 
 export type ToolRequirements = FileSystem | Path | CommandExecutor
 
@@ -54,11 +74,14 @@ export interface Tool<Input = any> {
 
 export const defineTool = <Input>(tool: Tool<Input>): Tool<Input> => tool
 
-export const success = (modelText: string, display: ToolDisplay, extra: { readonly images?: ReadonlyArray<SavedImage>; readonly cut?: ToolOutputCut } = {}): ToolSuccess => ({
-  modelText,
-  images: extra.images ?? [],
-  display,
-  cut: Option.fromNullable(extra.cut),
+export const success = (
+  content: ReadonlyArray<ContentBlock>,
+  details?: ToolDetails,
+  extra: { readonly keep?: "head" | "tail" } = {},
+): ToolSuccess => ({
+  content,
+  details: Option.fromNullable(details),
+  keep: extra.keep,
 })
 
 /** A tool's definition as the engine's `tools` entry, with machine-specific text filled in. */

@@ -1,8 +1,15 @@
 import { Effect, Option } from "effect"
 import type * as Native from "@magnitudedev/icn-protocol/schemas"
-import type { AgentModelCapabilities } from "@magnitudedev/acn-protocol/schemas/agent-event"
 import type { ServingModelId } from "@magnitudedev/acn-protocol/schemas/serving-usage"
 import { AgentInference } from "./inference"
+
+/** Live model capabilities observed from inference (never persisted in events). */
+export interface AgentModelCapabilities {
+  readonly vision: boolean
+  readonly tools: boolean
+  readonly reasoning: boolean
+  readonly contextLength: Option.Option<number>
+}
 
 /** What a served model can do for the agent, as inference reports it for the model it would load or has loaded. */
 export const capabilitiesOf = (model: Native.OpenAiModel): AgentModelCapabilities => ({
